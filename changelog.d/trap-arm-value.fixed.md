@@ -1,0 +1,1 @@
+- A conditional with a `__builtin_trap()` or `__builtin_unreachable()` arm whose value is used compiles: the build stopped with "a phi with an operand for a block that does not jump to it" (`std::bitset` and `std::regex` of GCC 16).

@@ -689,6 +689,7 @@ module Qbe
       header
       allocs
       escape_slots if @facts.callees.any? { |raw, _| RETURNS_TWICE.key?(raw) }
+      drop_halted_edges
       plan_phis
       moved, late = late_increments
       @prof_pad_used = false
@@ -1765,6 +1766,23 @@ end
       end
     end
 
+    # A block with a trap or unreachable is cut there (emit), so the jump at its end is not written: no phi may name the block.
+    # `c ? x : (__builtin_trap(), 0)` has such a phi. A phi with no operand left is in a block that nothing reaches.
+    def drop_halted_edges
+      halted = {}
+      @blocks.each { |b| halted[b[1].to_s] = true if b.drop(2).any? { |it| it[0] == "trap" || it[0] == "unreachable" } }
+      return if halted.empty?
+
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          it = b[k]
+          b[k] = it[0, 3] + it.drop(3).reject { |pred, _| halted[pred.to_s] } if it[0] == "phi"
+          k += 1
+        end
+      end
+    end
+
     # Checks that need no emission: a switch's targets may not repeat where a phi reads them, and a phi operand that is an
     # expression is computed at the end of its predecessor, so the phi reads a temporary.
     def plan_phis
@@ -2277,6 +2295,8 @@ end
     def item_lines(item)
       case head(item)
       when "phi"
+        return @lines << "  #{reg(item[1])} =#{Qbe.cls(item[2])} copy 0" if item.size == 3 # no block jumps here
+
         pairs = item[3..].map do |pred, v|
           text = phi_computed?(v) ? reg(@phi_expr.fetch([@cur, pred.to_s, item[1]])) : op(v)
           "#{phi_placeholder(@cur, pred)} #{text}"
