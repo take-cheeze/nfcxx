@@ -1,0 +1,1 @@
+- `-fborrowck` reports heap memory that one round of a counted loop frees and the next uses, and a `delete` under a test of a known integer.

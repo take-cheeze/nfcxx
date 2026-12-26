@@ -1536,7 +1536,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
 
 /* (borrow-layout (struct "N") SIZE ALIGN (field "F" OFF TYPE)...): which bytes of a struct are fields, so a borrow of
    the whole struct does not require its padding initialized (docs/notes/pathb-borrowck.md, "Semantic struct layouts").
-   Printed at the end of the module for each struct a slot holds or points to, and for the structs among its fields. A
+   Printed at the end of the module for each struct a slot holds or points to or a function's result points to, and for the structs among its fields. A
    struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
    are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
@@ -2005,6 +2005,28 @@ static void ir_fact_first_use(a_variable_ptr var, const char *op)
   if (ir_decl_top != NULL && ir_decl_top->var == var) ir_decl_top->lazy = ir_labels_scanned;
 }
 
+/* A local with no initializer that no stmk_decl of its block declares: the declaration in `if (long v; f() && (v = g()) != 0)`. Its
+   first use may be on one path only, so it is declared where its block starts. */
+static void ir_fact_block_vars(a_statement_ptr blk, int d)
+{
+  a_variable_ptr var;
+  if (!IR_SCOPE_FACTS() || blk->variant.block.extra_info == NULL || blk->variant.block.extra_info->assoc_scope == NULL) return;
+  for (var = blk->variant.block.extra_info->assoc_scope->nonstatic_variables; var != NULL; var = var->next) {
+    a_statement_ptr s;
+    int declared = 0;
+    if (!ir_fact_var(var) || var->source_corresp.name == NULL || var->init_kind != initk_none || ir_is_ref_type(var->type)) continue;
+    for (s = blk->variant.block.statements; s != NULL && !declared; s = s->next) {
+      an_il_entity_list_entry_ptr entry;
+      if (s->kind != stmk_decl) continue;
+      for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next)
+        if (entry->entity.kind == iek_variable && (a_variable_ptr)entry->entity.ptr == var) declared = 1;
+    }
+    if (declared) continue;
+    ir_depth = d;
+    (void)ir_var_addr(var, var->type, 0); /* (ir_fact_first_use) */
+  }
+}
+
 /* AddressSanitizer's use after scope (NFCXX_IR_SCOPES=1 without the borrow facts): a compound literal, `(int[]){...}`, lives as long as
    the block that holds it, as a local does. The front end lowers it to a compiler temporary: an unnamed lowering-generated variable
    on the variable list of the scope of the block (the one a C back end declares it in, at the top of that block). Nothing a back end
@@ -2202,6 +2224,24 @@ static a_variable_ptr ir_obj_arg(an_expr_node_ptr arg)
   pt = skip_typerefs(arg->type);
   if (!ir_fact_var(var) || pt->kind != tk_pointer || !ir_is_class_type(var->type)) return NULL;
   return skip_typerefs(pt->variant.pointer.type) == skip_typerefs(var->type) ? var : NULL;
+}
+
+/* The variable node of ir_obj_arg where a cast takes the const off a const temporary's address or off the temporary itself, NULL
+   otherwise: the facts below, and the landing pads' calls, name the object's slot, not a register with its address. */
+static an_expr_node_ptr ir_obj_arg_uncast(an_expr_node_ptr arg)
+{
+  an_expr_node_ptr v = arg;
+  int casts = 0;
+  a_type_ptr pt;
+  for (; v != NULL && v->kind == enk_operation; v = v->variant.operation.operands) {
+    if (v->variant.operation.kind == eok_cast || v->variant.operation.kind == eok_lvalue_cast ||
+        v->variant.operation.kind == eok_lvalue_adjust) casts++;
+    else if (v->variant.operation.kind != eok_address_of) return NULL;
+  }
+  if (casts == 0 || v == NULL || v->kind != enk_variable) return NULL;
+  pt = skip_typerefs(arg->type);
+  if (!ir_fact_var(v->variant.variable.ptr) || pt->kind != tk_pointer || !ir_is_class_type(v->variant.variable.ptr->type)) return NULL;
+  return skip_typerefs(pt->variant.pointer.type) == skip_typerefs(v->variant.variable.ptr->type) ? v : NULL;
 }
 
 /* 1 for a call of a complete-object destructor (dtor) or constructor of the class of its first argument. */
@@ -2717,24 +2757,71 @@ typedef struct ir_reg_at {
   const char *op;
 } ir_reg_at;
 
+/* The destination slots of the whole-object copies of a constant image, `(copy N $"S" @...)`, in the text: spans of it, found in
+   one pass (a function of a megabyte has thousands of objects). */
+typedef struct ir_image_dest { const char *op; size_t n; } ir_image_dest;
+
+static ir_image_dest *ir_image_copies(const char *data, size_t len, int *count)
+{
+  ir_image_dest *out = NULL;
+  int n = 0, cap = 0;
+  size_t i = 0;
+  while (i < len) {
+    const char *nl = (const char *)memchr(data + i, '\n', len - i);
+    size_t eol = nl != NULL ? (size_t)(nl - data) : len, p = i;
+    while (p < eol && data[p] == ' ') p++;
+    if (eol - p > 6 && strncmp(data + p, "(copy ", 6) == 0) {
+      const char *to = (const char *)memchr(data + p + 6, ' ', eol - p - 6);
+      const char *end = to != NULL && to + 1 < data + eol && to[1] == '$' ? (const char *)memchr(to + 1, ' ', (size_t)(data + eol - to - 1)) : NULL;
+      if (end != NULL && end + 1 < data + eol && end[1] == '@') {
+        if (n == cap) {
+          cap = cap == 0 ? 4 : cap * 2;
+          out = (ir_image_dest *)realloc(out, (size_t)cap * sizeof *out);
+          if (out == NULL) abort();
+        }
+        out[n].op = to + 1;
+        out[n].n = (size_t)(end - to - 1);
+        n++;
+      }
+    }
+    i = eol + 1;
+  }
+  *count = n;
+  return out;
+}
+
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
   ir_reg_at *regs = NULL;
   int n = 0, cap = 0, j;
+  int nimages = 0;
+  ir_image_dest *images;
   *count = 0;
-  if (!ir_borrow) return NULL;
+  if (!ir_borrow || ir_obl_n == 0) return NULL;
+  images = ir_image_copies(data, len, &nimages);
   for (j = 0; j < ir_obl_n; j++) {
     const char *op = ir_obl[j];
     char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
     size_t i = 0;
-    int live = 0;
-    if (ir_line_mentions(data, 0, len, mark)) continue; /* registered by a constructor call or a declaration */
+    int live = 0, image = 0;
+    if (ir_line_mentions(data, 0, len, mark)) { /* registered by a constructor call or a declaration */
+      /* ... but `c ? T{} : f()` can make a temporary by a copy of a constant image too */
+      int k;
+      for (k = 0; k < nimages && !image; k++)
+        image = strlen(op) == images[k].n && strncmp(op, images[k].op, images[k].n) == 0;
+      if (!image || ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
+    }
     while (i < len) {
       size_t eol = i, p;
       while (eol < len && data[eol] != '\n') eol++;
       p = i;
       while (p < eol && data[p] == ' ') p++;
       if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
+      if (image) {
+        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
+        size_t ol = strlen(op);
+        live = to == NULL || (size_t)(data + eol - to) < ol + 4 || strncmp(to + 1, op, ol) != 0 || strncmp(to + 1 + ol, " @", 2) != 0;
+      }
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
       } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
@@ -2753,6 +2840,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       i = eol + 1;
     }
   }
+  free(images);
   *count = n;
   return regs;
 }
@@ -6820,9 +6908,11 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     if (ir_borrow) for (arg = ir_operand(e, 1); arg != NULL; arg = arg->next) nargs++;
     for (arg = ir_operand(e, 1), idx = 0; arg != NULL; arg = arg->next, idx++) {
       if (hid_dest && idx == 0) continue; /* the destination: (sret ...) above */
-      ir_val a = ir_rval(arg);
+      an_expr_node_ptr obj = ir_borrow && idx == 0 && !agg_ret && !x87_ret ? ir_obj_arg_uncast(arg) : NULL;
+      ir_val a = obj != NULL ? ir_mk_value(ir_lval(obj).s, arg->type) : ir_rval(arg);
       if (ir_borrow && nrref < 32 && ir_is_rref_type(ir_arg_param_type(f, idx, nargs))) rref[nrref++] = a.s;
-      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' && (obj_var = ir_obj_arg(arg)) != NULL) obj_op = a.s;
+      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' &&
+          (obj_var = obj != NULL ? obj->variant.variable.ptr : ir_obj_arg(arg)) != NULL) obj_op = a.s;
       if (ir_a64_on()) {
         char c = 0;
         if (ir_a64_letter(a.t, &c)) {
@@ -10106,6 +10196,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_omp_scope *omp_mark = ir_omp_enter(s->variant.block.extra_info != NULL ? s->variant.block.extra_info->assoc_scope : NULL);
       ir_note(1, stmk_block, 1);
       ir_line(d, "(block");
+      ir_fact_block_vars(s, d + 1);
       ir_nest_block(s, d + 1);
       ir_stmt_list(s->variant.block.statements, d + 1);
       ir_omp_leave(omp_mark);
@@ -10775,6 +10866,7 @@ static void ir_function(a_routine_ptr rout)
   fputs("\n  (ret ", nf_out);
   if (ir_is_memval(ret)) fputs("void", nf_out); /* the result goes through (sret ...) or the trailing pointer */
   else nf_put_unqualified_type(skip_typerefs(ret));
+  if (!ir_is_memval(ret)) ir_layout_note(ret); /* (a pointer that is only handed on: no slot has its type) */
   fputs(")\n  (params", nf_out);
   ir_buf_end(&hdr);
 

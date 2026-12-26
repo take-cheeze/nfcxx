@@ -168,6 +168,25 @@ static int ir_eh_pad_id(unsigned long region, ir_eh_frame *frame)
   return ++ir_eh_npad;
 }
 
+/* The try around code in REGION that the text has in FRAME. A return, break, continue or goto out of a try destroys the objects
+   declared outside it too: EDG then sets the region outside such an object's, while the text is still in the try. Its
+   catch clauses do not take what that destructor throws ([except.handle]), and its unwind would destroy the object again.
+   So a frame is left when REGION is one of those around its entry region. */
+static ir_eh_frame *ir_eh_frame_at(unsigned long region, ir_eh_frame *frame)
+{
+  for (; frame != NULL; frame = frame->parent) {
+    unsigned long r = frame->entry_region;
+    int guard = 0;
+    if (r == region) return frame;
+    while (r != region && r != null_eh_region_number) {
+      if (r >= (unsigned long)ir_eh_nrt || guard++ > 100000) return frame;
+      r = ir_eh_rt[r].next;
+    }
+    if (r != region) return frame;
+  }
+  return NULL;
+}
+
 /* (eh-state N) at each change. Not only when it differs from the last one in the text: the state is the state of the
    control flow (a block begins in its predecessor's state, scripts/pathb-ssa.rb), and the code after a branch that
    returned can be back in a state the text left before the branch. */
@@ -175,7 +194,7 @@ static void ir_eh_sync(void)
 {
   int id;
   if (!exceptions_enabled) return;      /* the regions are there for the cleanup attribute only (nfcxx_cleanup_seen) */
-  id = ir_eh_pad_id(ir_eh_region, ir_eh_cur);
+  id = ir_eh_pad_id(ir_eh_region, ir_eh_frame_at(ir_eh_region, ir_eh_cur));
   ir_eh_on = 1;
   ir_eh_last = id;
   ir_emit(ir_fmt("(eh-state %d)", id));
@@ -692,17 +711,18 @@ static ir_val ir_eh_construct(an_expr_node_ptr e)
       return ir_mk_void();
     case leck_internal_try: {
       an_expr_node_ptr tryx = e->variant.lowered_eh.variant.try_and_catch_expr;
-      ir_eh_frame *f;
+      ir_eh_frame *f, *outer;
       if (tryx == NULL || tryx->next == NULL) return ir_gap(e->type, "internal try", 2, (int)e->kind);
       f = (ir_eh_frame *)calloc(1, sizeof *f);
-      f->parent = ir_eh_cur;
+      f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
       f->entry_region = ir_eh_region;
       f->id = ++ir_eh_nframe;
       f->action = tryx->next;
+      outer = ir_eh_cur;
       ir_eh_cur = f;
       ir_eh_sync();
       (void)ir_rval(tryx);
-      ir_eh_cur = f->parent;
+      ir_eh_cur = outer;
       ir_eh_sync();
       return ir_mk_void();
     }
@@ -744,9 +764,9 @@ static ir_val ir_eh_throw(an_expr_node_ptr e)
        the eh.thrown slot. The operand is written to a buffer first: one that makes no call (throw 42) throws nothing,
        and gets neither the frame nor the slot. */
     ir_buf ob;
-    ir_eh_frame *f = (ir_eh_frame *)calloc(1, sizeof *f);
+    ir_eh_frame *f = (ir_eh_frame *)calloc(1, sizeof *f), *outer = ir_eh_cur;
     int npad0 = ir_eh_npad, last0 = ir_eh_last;
-    f->parent = ir_eh_cur;
+    f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
     f->entry_region = ir_eh_region;
     f->id = ++ir_eh_nframe;
     f->free_thr = 1;
@@ -755,7 +775,7 @@ static ir_val ir_eh_throw(an_expr_node_ptr e)
     ir_eh_cur = f;
     ir_eh_sync();
     (void)ir_rval(tsp->expr);
-    ir_eh_cur = f->parent;
+    ir_eh_cur = outer;
     ir_buf_end(&ob);
     fflush(ob.f);
     thr_calls = ob.data != NULL && strstr(ob.data, "(call ") != NULL;
@@ -807,7 +827,7 @@ static void ir_eh_try(a_statement_ptr s, int d)
 {
   a_try_supplement_ptr tsp = s->variant.try_block;
   a_handler_ptr h;
-  ir_eh_frame *f;
+  ir_eh_frame *f, *outer = ir_eh_cur;
   int k, id;
   char *end;
   for (h = tsp->handlers, k = 0; h != NULL; h = h->next) k++;
@@ -817,7 +837,7 @@ static void ir_eh_try(a_statement_ptr s, int d)
   }
   f = (ir_eh_frame *)calloc(1, sizeof *f);
   ir_eh_on = 1;
-  f->parent = ir_eh_cur;
+  f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
   f->entry_region = ir_eh_region;
   f->id = id = ++ir_eh_nframe;
   end = ir_fmt("eh.e.%d", id);
@@ -830,7 +850,7 @@ static void ir_eh_try(a_statement_ptr s, int d)
   ir_depth = d;
   ir_eh_sync();
   ir_stmt(tsp->statement, d);
-  ir_eh_cur = f->parent;
+  ir_eh_cur = outer;
   ir_eh_region = f->entry_region;
   ir_depth = d;
   ir_eh_sync();
