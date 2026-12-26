@@ -11,6 +11,8 @@ A custom node has its definition in the model, as a function of standard operato
 filter and image size. So a runtime needs no kernel for it, and may have one (tools/vision-ops).
 
 The filters are listed in lean/Vision/Text.lean. This file only puts the lines that vision_onnx answers into a protobuf.
+The operators for colours and sizes (CvtColor, InRange, Resize; scale) read and write several planes. They are not proved:
+scripts/vision_resize.py and scripts/vision_swscale.py write them, and tests compare them with OpenCV and ffmpeg.
 Images are one plane of 8-bit pixels, [1, 1, H, W]. VISION_ONNX=PATH names the compiler (default: the lake build,
 `cd lean && lake build vision_onnx`).
 """
@@ -22,6 +24,10 @@ import sys
 import numpy as np
 import onnx
 from onnx import TensorProto, checker, helper, numpy_helper, shape_inference
+
+import vision_ints
+import vision_resize
+import vision_swscale
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TYPES = {"u8": np.uint8, "i8": np.int8, "i32": np.int32, "i64": np.int64}
@@ -93,12 +99,42 @@ OPS = {
 }
 
 
+# Those that are written in scripts, on planes: (domain, name) -> (attributes, f(Ints, planes, attributes) -> planes)
+WRITTEN = {(d, n): v for d, m in ((CV, vision_resize), (FF, vision_swscale)) for n, v in m.WRITTEN.items()}
+
+
 def custom_node(domain, name, inp, out, **attrs):
-    """A node of the operator; its attributes are all given, as in `--ops`."""
-    want = OPS[domain, name][0]
+    """A node of the operator; its attributes are all given, as in `--ops`. inp, out: a name, or the names of the planes."""
+    want = (WRITTEN if (domain, name) in WRITTEN else OPS)[domain, name][0]
     if set(attrs) != set(want):
         raise ValueError(f"{domain}::{name} has the attributes {', '.join(want) or 'none'}")
-    return helper.make_node(name, [inp], [out], domain=domain, **attrs)
+    return helper.make_node(name, *([v] if isinstance(v, str) else list(v) for v in (inp, out)), domain=domain, **attrs)
+
+
+def attributes(node):
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    return {k: v.decode() if isinstance(v, bytes) else v for k, v in attrs.items()}
+
+
+def is_written(node):
+    return (node.domain, node.op_type) in WRITTEN
+
+
+def write(node, sizes, prefix="", names=None):
+    """(sizes of the results, nodes, initializers) of a node of WRITTEN for inputs of these sizes. names: (inputs, outputs)"""
+    ins, outs = names or (list(node.input), list(node.output))
+    want, f = WRITTEN[node.domain, node.op_type]
+    attrs = attributes(node)
+    if set(attrs) != set(want):
+        raise ValueError(f"{node.domain}::{node.op_type} has the attributes {', '.join(want)}")
+    g = vision_ints.Ints(prefix)
+    try:
+        got = f(g, [g.image(n, s) for n, s in zip(ins, sizes)], attrs)
+    except OverflowError as e:
+        raise ValueError(f"{node.op_type}: these weights leave 32 bits ({e})") from None
+    if len(got) != len(outs):
+        raise ValueError(f"{node.domain}::{node.op_type} has {len(got)} outputs here, not {len(outs)}")
+    return [v.size for v in got], *g.finish(got, outs)
 
 
 def filter_of(node):
@@ -106,8 +142,7 @@ def filter_of(node):
     if (node.domain, node.op_type) not in OPS:
         raise ValueError(f"no operator {node.domain}::{node.op_type}")
     want, line = OPS[node.domain, node.op_type]
-    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
-    attrs = {k: v.decode() if isinstance(v, bytes) else v for k, v in attrs.items()}
+    attrs = attributes(node)
     if set(attrs) != set(want) or len(node.input) != 1 or len(node.output) != 1:
         raise ValueError(f"{node.domain}::{node.op_type} has one input, one output and the attributes "
                          f"{', '.join(want) or 'none'}")
@@ -298,6 +333,9 @@ def define(model):
         if node.domain not in DOMAINS:
             continue
         size = sizes.image(node.input[0])
+        if is_written(node):
+            _define_written(out, node, sizes, done)
+            continue
         line = filter_of(node)
         key = (node.domain, node.op_type, line, tuple(size))
         if key not in done:
@@ -315,6 +353,22 @@ def define(model):
     _import_domains(out)
     checker.check_model(out)
     return out
+
+
+def _define_written(out, node, sizes, done):
+    each = [sizes.image(i) for i in node.input]
+    key = (node.domain, node.op_type, repr(sorted(attributes(node).items())), repr(each), len(node.output))
+    if key not in done:
+        names = [f"x{i}" for i in range(len(node.input))], [f"y{i}" for i in range(len(node.output))]
+        out_sizes, nodes, inits = write(node, each, names=names)
+        body = [helper.make_node("Constant", [], [t.name], value=t) for t in inits] + nodes
+        overload = f"{each[0][0]}x{each[0][1]}_{len(done)}"
+        out.functions.append(helper.make_function(node.domain, node.op_type, *names, body, [helper.make_opsetid("", OPSET)],
+                                                  attributes=list(WRITTEN[node.domain, node.op_type][0]), overload=overload))
+        done[key] = overload, out_sizes
+    node.overload, out_sizes = done[key]
+    for name, size in zip(node.output, out_sizes):
+        sizes.set(name, size)
 
 
 def lower(model):
@@ -340,10 +394,18 @@ def lower(model):
         if node.domain not in DOMAINS:
             nodes.append(node)
             continue
+        if is_written(node):
+            size, new, inits = write(node, [sizes.image(i) for i in node.input], f"vision_{count}_{node.output[0]}_")
+            count += 1
+            nodes += new
+            out.graph.initializer.extend(inits)
+            for name, s in zip(node.output, size):
+                sizes.set(name, s)
+            continue
         chain = [node]
         while chain[-1].output[0] not in inside and len(readers.get(chain[-1].output[0], [])) == 1:
             j = readers[chain[-1].output[0]][0]
-            if out.graph.node[j].domain not in DOMAINS:
+            if out.graph.node[j].domain not in DOMAINS or is_written(out.graph.node[j]):
                 break
             taken.add(j)
             chain.append(out.graph.node[j])
@@ -354,7 +416,7 @@ def lower(model):
         nodes += new
         out.graph.initializer.extend(inits)
         sizes.set(end, size)
-    gone = {n.output[0] for n in model.graph.node if n.domain in DOMAINS} - {o for n in nodes for o in n.output}
+    gone = {o for n in model.graph.node if n.domain in DOMAINS for o in n.output} - {o for n in nodes for o in n.output}
     values = [v for v in out.graph.value_info if v.name not in gone]
     nodes = [onnx.NodeProto.FromString(n.SerializeToString()) for n in nodes]
     del out.graph.node[:], out.graph.value_info[:]
@@ -378,7 +440,7 @@ def main():
     ap.add_argument("filter", nargs="*")
     a = ap.parse_args()
     if a.ops:
-        for (domain, name), (attrs, _) in OPS.items():
+        for (domain, name), (attrs, _) in (OPS | WRITTEN).items():
             print(f"{domain}::{name}({', '.join(attrs)})")
         return
     if not a.o or bool(a.lower or a.define) == bool(a.size):

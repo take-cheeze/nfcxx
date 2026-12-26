@@ -48,11 +48,14 @@ def by_ort(model, images):
     opts = ort.SessionOptions()
     opts.log_severity_level, opts.intra_op_num_threads = 3, 1
     s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
-    return [v[0, 0] for v in s.run(None, {i.name: x[None, None] for i, x in zip(s.get_inputs(), images)})]
+    got = s.run(None, {i.name: x[None, None] if x.ndim == 2 else x[None] for i, x in zip(s.get_inputs(), images)})
+    return [v[0, 0] if v.shape[1] == 1 else v[0] for v in got]
 
 
-def by_code(model, images, threads=2, flags=None):
-    got = vision_host.load(model, threads, flags)(*images)
+def by_code(model, images, threads=2):
+    """Compiled for one of BUILDS, which the size chooses."""
+    how = list(BUILDS)[sum(i.size for i in images) % len(BUILDS)] if os.uname().machine == "x86_64" else "this machine"
+    got = vision_host.load(model, threads, BUILDS[how])(*images)
     return list(got) if isinstance(got, tuple) else [got]
 
 
@@ -83,49 +86,108 @@ COMMANDS += [("yuv420p", "negate=components=y"), ("yuv422p", "negate=components=
 GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"), ("yuv420p", "[a]vflip;[0:v]hflip[a]")]
 
 
-def command(fmt, w, h, graph, option="-vf"):
+# Conversions and scaling, with what follows the filters on the command line
+SCALES = [(f, c, "") for f, c in (
+    ("yuv420p", "scale=97:41"), ("yuv420p", "scale=iw*2:ih*2:flags=bilinear"), ("yuv420p", "scale=20:-2"), ("yuv420p", "scale=w=-4:h=in_h/2"),
+    ("yuv420p", "scale=hd720:force_original_aspect_ratio=decrease,crop=100:80"), ("yuv422p", "scale=60:60:force_original_aspect_ratio=increase:force_divisible_by=8"),
+    ("yuv420p", "scale=40x30,negate"), ("yuv420p", "scale=w=trunc(ih/3)*2:h=ow/a"), ("gbrp", "scale=33:0"),
+    ("yuv420p", "format=gray,scale=30:30"), ("yuv420p", "scale=30:30,hflip,format=gray"), ("yuv420p", "scale=30:30,format=gbrp,negate=components=r"),
+    ("yuv420p", "scale=31:30:flags=lanczos:param0=2,scale=50:50:flags=bicubic:param0=0:param1=0.75"), ("yuv420p", "scale=out_range=full,scale=40:40"),
+    ("yuv420p", "scale=in_range=tv:out_range=pc,format=yuv444p,scale=31:29"), ("yuv420p", "scale=in_range=full,format=gbrp"),
+    ("rgb24", "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv444p"),
+    ("yuv444p", "scale=in_color_matrix=bt709,format=gbrp"), ("yuv420p", "scale=50:44:in_color_matrix=bt2020:flags=+full_chroma_int,format=bgr24"),
+    ("gbrp", "crop=52:66,scale=in_color_matrix=smpte240m,format=yuv420p,negate"), ("rgb24", "hflip,transpose=1,crop=20:21,negate,lutrgb=r=val/2"), ("bgr24", "lut=c0=val/2,vflip"),
+    ("rgb24", "format=gbrp,erosion,format=rgb24"), ("bgr24", "format=rgb24"), ("yuv420p", "format=yuv422p|yuv420p"), ("yuv440p", "format=yuv420p"),
+    ("yuv422p", "crop=52:66,format=rgb24"), ("yuv420p", "crop=52:66,format=bgr24"), ("yuv444p", "format=rgb24"), ("gray", "format=rgb24,format=gray"))]
+SCALES += [("yuv420p", "", "-s 40x30"), ("yuv420p", "hflip", "-s 40x30 -pix_fmt gbrp"), ("gbrp", "crop=52:67", "-pix_fmt yuv420p -sws_flags area"),
+           ("yuv420p", "scale=30:20,format=yuv444p", "-sws_flags bilinear+accurate_rnd"), ("yuv420p", "scale=30:20:flags=area", "-s 41x31 -sws_flags lanczos")]
+
+
+def random_scales(r):
+    """Chains of conversions and scaling with all flags, for frames of a random size."""
+    formats = ["gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp", "rgb24", "bgr24"]
+    for _ in range(int(os.environ.get("SCALES", "150"))):
+        size, parts = (r.randint(8, 150), r.randint(8, 70)), []
+        for _ in range(r.randint(1, 3)):
+            kind = r.choice(["scale", "scale", "scale", "format", "plain"])
+            if kind == "scale":
+                o = r.choice(["", f"{r.randint(8, 150)}:{r.randint(8, 70)}", f"iw:{r.randint(8, 70)}", f"{r.randint(8, 150)}:ih", f"{r.randint(8, 100)}:-1"])
+                o = [o] if o else []
+                if r.random() < .7:
+                    flags = r.choice(["bicubic", "bilinear", "neighbor", "area", "bicublin", "gauss", "sinc", "lanczos", "spline", "experimental"])
+                    o.append(f"flags={flags}{r.choice(['', '', '+accurate_rnd', '+bitexact', '+full_chroma_int', '+full_chroma_inp'])}")
+                for k, vs in (("in_range", ("full", "limited")), ("out_range", ("full", "limited")), ("in_color_matrix", ("bt709", "bt2020", "fcc"))):
+                    if r.random() < .15:
+                        o.append(f"{k}={r.choice(vs)}")
+                parts.append("scale=" + ":".join(o) if o else "scale")
+            elif kind == "plain":
+                parts.append(r.choice(["hflip", "negate", "crop=iw-2:ih-3"]))
+            if kind != "plain" and r.random() < .7:
+                parts.append("format=" + r.choice(formats))
+        yield r.choice(formats), ",".join(parts), "-vf", "", size
+
+
+def command(fmt, w, h, graph, option="-vf", after=""):
     out = ["-map", "[out]"] if graph.endswith("[out]") else []
-    return ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", "-", option, graph, *out, "-f", "rawvideo", "-"]
+    graph = [option, graph] if graph else []
+    return ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", "-", *graph, *out, *after.split(), "-f", "rawvideo", "-"]
 
 
 def commands():
     like = vision_ffmpeg.probe(FFMPEG)
     have = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout.split()
-    cases = [(f, c, "-vf") for f, c in COMMANDS] + [(f, c, "-filter_complex") for f, c in GRAPHS]
+    cases = [(f, c, "-vf", "", (53, 67)) for f, c in COMMANDS] + [(f, c, "-filter_complex", "", (53, 67)) for f, c in GRAPHS]
+    cases += [(f, c, "-vf", after, (53, 67)) for f, c, after in SCALES]
+    maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
+    cases += maybe
     left = [c for c in cases if any(n in c[1] and n not in have for n in vision_ffmpeg.FILTERS)]
     if left:
         print(f"{len(left)} commands have filters that this ffmpeg was built without")
 
     def one(case):
-        fmt, graph, option = case
-        w, h = 53, 67
-        cmd = command(fmt, w, h, graph, option)
+        try:
+            return case, against(case)
+        except (ValueError, subprocess.CalledProcessError) as e:
+            return case, str(e)
+
+    def against(case):
+        fmt, graph, option, after, (w, h) = case
+        cmd = command(fmt, w, h, graph, option, after)
         try:
             model = vision_ffmpeg.to_model(cmd, like=like)
             custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
         except ValueError as e:
-            return case, str(e)
-        first = vision_ffmpeg.Frame(fmt, w, h)
-        rng = np.random.default_rng(5)
-        x = [rng.integers(0, 256, first.size(p), dtype=np.uint8) for p in range(len(first.sub))]
+            return None if case in maybe else str(e)
+        rng = np.random.default_rng(w * h)
+        x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
+        if w % 2 and case in maybe:  # the greatest differences between neighbours
+            x = [np.where(p < 128, 0, 255).astype(np.uint8) for p in x]
         run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
         want, got = np.frombuffer(run.stdout, np.uint8), by_ort(model, x)
         flat = np.concatenate([g.ravel() for g in got])
         if run.returncode or not np.array_equal(flat, want):
-            return case, f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
-        return case, "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
+            return f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
+        return "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        for (fmt, graph, _), why in pool.map(one, [c for c in cases if c not in left]):
-            expect(f"{fmt} {graph}", not why, why)
+        no = 0
+        for (fmt, graph, _, after, size), why in pool.map(one, [c for c in cases if c not in left]):
+            if why is None:
+                no += 1
+            else:
+                expect(f"{fmt} {size} {graph} {after}", not why, why)
+    print(f"{no} of {len(maybe)} random chains of scale and format have no model")
 
-    for text in ("scale=20:20", "crop=10:10:n:0", "crop=100:10", "erosion=coordinates=7", "dilation=threshold0=9", "format=yuv420p", "negate=enable='gt(t,3)'",
+    for text in ("crop=10:10:n:0", "crop=100:10", "erosion=coordinates=7", "dilation=threshold0=9", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
+                 "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
+                 "format=rgb24,limiter=9", "format=nv12", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
-    for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 3x3 b",
-                 "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt yuv420p b", "ffmpeg -s 9x9 -pix_fmt gray -i a -i c b", "ffmpeg -s 9x9 -pix_fmt gray -i a b c",
-                 "ffmpeg -s 9x9 -pix_fmt gray -i a -sws_flags area b"):
+    for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 0x3 b",
+                 "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt nv12 b", "ffmpeg -s 9x9 -color_range pc -pix_fmt yuv420p -i a -s 3x3 b",
+                 "ffmpeg -s 9x9 -pix_fmt gray -i a -filter_complex scale=20:20 -sws_flags area b", "ffmpeg -s 9x9 -pix_fmt gray -i a -i c b", "ffmpeg -s 9x9 -pix_fmt gray -i a b c",
+                 "ffmpeg -s 9x9 -pix_fmt gray -i a -sws_flags fast_bilinear -s 20x20 b"):
         refused(text, lambda t=text: vision_ffmpeg.to_model(t))
     m = vision_ffmpeg.to_model("ffmpeg -y -i in.mp4 -an -filter:v 'format=gray, negate' -c:v libx264 -crf 20 out.mp4", (40, 30))
     x = check.rng.integers(0, 256, (30, 40), dtype=np.uint8)
@@ -165,6 +227,41 @@ def functions():
     return one, two
 
 
+def colour_functions():
+    """Functions of an image of three channels."""
+    def skin(cv, a):
+        return cv.morphologyEx(cv.inRange(cv.cvtColor(a, cv.COLOR_BGR2HSV), (0, 40, 60), (25, 180, 255)), cv.MORPH_OPEN, None)
+
+    def luma(cv, a):
+        y, cr, cb = cv.split(cv.cvtColor(a, cv.COLOR_BGR2YCrCb))
+        return cv.cvtColor(cv.merge([cv.GaussianBlur(y, (5, 5), 0), cr, cb]), cv.COLOR_YCrCb2BGR)
+    out = {
+        "nothing": lambda cv, a: a, "blur": lambda cv, a: cv.GaussianBlur(a, (5, 5), 0), "a channel": lambda cv, a: a[..., 1], "a part of one": lambda cv, a: a[3:40, 5:, 2],
+        "cut": lambda cv, a: a[3:40, ::-1], "T": lambda cv, a: cv.transpose(a), "erode": lambda cv, a: cv.erode(~a, None),
+        "threshold": lambda cv, a: cv.threshold(a, 99, 255, cv.THRESH_BINARY)[1], "border": lambda cv, a: cv.copyMakeBorder(a, 1, 2, 3, 4, cv.BORDER_REFLECT_101),
+        "max": lambda cv, a: cv.max(a, cv.blur(a, (3, 3))), "subtract": lambda cv, a: cv.subtract(a, cv.flip(a, 1)), "grey": lambda cv, a: cv.cvtColor(cv.cvtColor(a, cv.COLOR_BGR2GRAY), cv.COLOR_GRAY2BGR),
+        "skin": skin, "luma": luma, "grey and small": lambda cv, a: cv.resize(cv.cvtColor(a, cv.COLOR_BGR2GRAY), (24, 31)),
+        "thumbnail": lambda cv, a: cv.cvtColor(cv.resize(cv.GaussianBlur(a, (3, 3), 0), (26, 33), interpolation=cv.INTER_AREA), cv.COLOR_BGR2RGB) if a.shape[0] == 66 else a,
+        "in range": lambda cv, a: cv.inRange(a, (10, 20, 30), (200, 255, 99)), "a colour and its grey": lambda cv, a: (cv.flip(a, 0), cv.cvtColor(a, cv.COLOR_RGB2GRAY))}
+    out |= {k: lambda cv, a, k=k: cv.cvtColor(a, getattr(cv, "COLOR_" + k)) for k in vision_cv._COLOURS if not k.startswith("GRAY")}
+    return out
+
+
+def resizing(r):
+    """[name, function, images]: every interpolation, up and down, by whole and other factors."""
+    def f(size, kind):
+        return lambda cv, a: cv.resize(a, size, interpolation=getattr(cv, kind))
+    for i in range(int(os.environ.get("SIZES", "60"))):
+        kind = list(vision_cv._INTER.values())[i % 7]
+        if kind in ("INTER_CUBIC", "INTER_LANCZOS4"):
+            continue
+        h, w, dh, dw = (r.choice([1, 2, 7, 16, 33, 64, 65, 90, 200]) if r.random() < .5 else r.randint(2, 200) for _ in range(4))
+        if kind == "INTER_AREA" and (h > dh or w > dw) or r.random() < .2:
+            h, w = dh * r.randint(1, 5), dw * r.randint(1, 5)
+        x = np.random.default_rng(i).integers(0, 256, (h, w, 3) if i % 3 == 0 and min(h, dh) > 1 else (h, w), dtype=np.uint8)
+        yield f"{kind} {x.shape} to {dw}x{dh}", f((dw, dh), kind), [x]
+
+
 def opencv():
     import cv2
     one, two = functions()
@@ -179,12 +276,25 @@ def opencv():
         shapes = [i.shape for i in images]
         model = vision_cv.trace(f, *shapes)
         ok = standard(model) and same(by_ort(model, images), want)
-        return name, ok, same(by_ort(vision_cv.trace(f, *shapes, custom=True), images), want), same(by_code(model, images), want)
+        try:
+            code = same(by_code(model, images), want)
+        except ValueError as e:
+            name, code = f"{name}: {e}", False
+        return name, ok, same(by_ort(vision_cv.trace(f, *shapes, custom=True), images), want), code
     cases = [(n, f, [a]) for n, f in one.items()] + [(n, f, [every, every.T.copy()]) for n, f in two.items()]
+    b = np.random.default_rng(8).integers(0, 256, (66, 52, 3), dtype=np.uint8)
+    cases += [(f"{n} of colours", f, [b]) for n, f in colour_functions().items()] + list(resizing(random.Random(6)))
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for name, *oks in pool.map(run, cases):
             for how, ok in zip(("lowered", "custom", "code"), oks):
                 expect(f"cv2 {name} ({how})", ok)
+
+    level = np.arange(256, dtype=np.uint8)
+    colours = np.stack(np.meshgrid(level, level, level, indexing="ij"), -1).reshape(4096, 4096, 3)
+    for k in vision_cv._COLOURS:
+        if not k.startswith("GRAY"):
+            f = lambda cv, a, k=k: cv.cvtColor(a, getattr(cv, "COLOR_" + k))  # noqa: E731
+            expect(f"{k} of all colours", np.array_equal(vision_cv.jit(functools.partial(f, vision_cv))(colours), f(cv2, colours)))
 
     fast = vision_cv.jit(functools.partial(one["document"], vision_cv), 3)
     for x in (a, a[:40], a):
@@ -195,8 +305,12 @@ def opencv():
         "a size without a form": lambda v: vision_cv.GaussianBlur(v, (9, 9), 0), "thirds": lambda v: vision_cv.filter2D(v, -1, np.ones((3, 3)) / 9),
         "a step": lambda v: v[::2], "a cross": lambda v: vision_cv.erode(v, np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]])),
         "sizes": lambda v: vision_cv.add(v, v[:9]), "pixels": lambda v: np.sum(v), "a constant border": lambda v: vision_cv.copyMakeBorder(v, 1, 1, 1, 1, 0),
-        "a fraction": lambda v: vision_cv.add(v, 0.5)}.items():
+        "a fraction": lambda v: vision_cv.add(v, 0.5), "cubic": lambda v: vision_cv.resize(v, (20, 20), interpolation=vision_cv.INTER_CUBIC),
+        "area of broken factors": lambda v: vision_cv.resize(v, (30, 30), interpolation=vision_cv.INTER_AREA), "colours of grey": lambda v: vision_cv.cvtColor(v, 6),
+        "broken sizes": lambda v: vision_cv.resize(v, None, fx=0.33, fy=0.33), "two channels": lambda v: vision_cv.merge([v, v])}.items():
         refused(name, lambda f=f: vision_cv.trace(f, size))
+    refused("a number and colours", lambda: vision_cv.trace(lambda v: vision_cv.add(v, 9), (40, 40, 3)))
+    refused("two channels in", lambda: vision_cv.trace(lambda v: v, (40, 40, 2)))
 
 
 # --- The generated code

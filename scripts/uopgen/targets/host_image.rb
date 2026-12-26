@@ -6,6 +6,7 @@
 #   - Gather, Slice, Reshape and Concat only change those functions, so the strips and halos an ONNX runtime needs are gone;
 #   - a kernel that is a product is two passes; a rescaling is a product and a shift, found by a search and checked on every sum;
 #   - every value has the range of what it can be, and gets the narrowest type that holds it;
+#   - a sum over pixels at uneven distances, which resizing is, is a permutation and a product of pairs for each block of a row;
 #   - a value that is read once is part of its reader's loop; others keep the few rows their readers still need, so a chain of
 #     filters runs a row at a time in the L1 cache. The rows are divided among threads.
 #
@@ -17,41 +18,54 @@ module UopGen
     OM = OnnxModel
     class Error < ArgumentError; end
 
-    # An expression. op: load (stage, rows, cols), const, table (an Array), and arithmetic; lo..hi: the values it can have
+    # An expression. op: load (stage, rows, cols), const, coef (a number for each row or column), table (an Array), and
+    # arithmetic; lo..hi: the values it can have; each: [axis, least, greatest], the same for each row or column
     class Expr
-      attr_reader :op, :args, :arg, :lo, :hi
+      attr_reader :op, :args, :arg, :lo, :hi, :each
 
-      def initialize(op, args, arg, lo, hi)
-        @op, @args, @arg, @lo, @hi = op, args, arg, lo, hi
+      def initialize(op, args, arg, lo, hi, each = nil)
+        @op, @args, @arg, @lo, @hi, @each = op, args, arg, lo, hi, each
       end
 
-      def loads(out = [])
-        op == :load ? out << self : args.each { |a| a.loads(out) }
+      def leaves(kind, out = [])
+        op == kind ? out << self : args.each { |a| a.leaves(kind, out) }
         out
       end
+
+      def loads = leaves(:load)
+      def coefs = leaves(:coef)
 
       def table? = op == :table || args.any?(&:table?)
     end
 
     # rows, cols: for each row and column of the reader the one that is read
     Load = Struct.new(:stage, :rows, :cols)
+    Coef = Struct.new(:axis, :list) # axis: 2, a number for each row; 3, for each column
 
-    # A plane that is computed. kind: input, rows (expr), transpose (of src). full: it is kept whole, not a few rows of it
+    # A plane that is computed. kind: input, rows (expr), transpose (of src). full: it is kept whole, not a few rows of it.
+    # Of rows, in place of expr: stack, Stages one above the other; pack, the Expr of each colour of [1, H, W, C];
+    # fir, a Fir. All of them have w numbers in a row
     class Stage
-      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out
+      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :pack, :fir
 
-      def initialize(id, kind, h, w, expr: nil, src: nil, lo: 0, hi: 255)
-        @id, @kind, @h, @w, @expr, @src = id, kind, h, w, expr, src
+      def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, pack: nil, fir: nil, lo: 0, hi: 255)
+        @id, @kind, @h, @w, @expr, @src, @stack, @pack, @fir = id, kind, h, w, expr, src, stack, pack, fir
         @lo, @hi = expr ? [expr.lo, expr.hi] : [lo, hi]
         @full = kind != :rows
         @ring = 1
       end
 
+      def exprs = stack ? stack.flat_map(&:exprs) : pack || [expr || fir&.load].compact
       def type = HostImage.type(lo, hi)
     end
 
-    # A tensor of the graph: [1, c, n, w] with its c * n rows one after the other, or of any shape if it is one constant (h nil)
-    Value = Struct.new(:shape, :expr, :float) do
+    # Column x is the sum of coefs[j][x] * the pixel at cols[j][x], and bias, >> shift, cut to lo..hi. load: the row that is read.
+    # coefs nil: the pixel at cols[0][x]
+    Fir = Struct.new(:load, :cols, :coefs, :bias, :shift, :lo, :hi)
+
+    # A tensor of the graph: [1, c, n, w] with its c * n rows one after the other, or of any shape if it is one constant (h nil).
+    # planes: the values of the colours, of [1, C, H, W]; packed: the same for [1, H, W, C]
+    Value = Struct.new(:shape, :expr, :float, :planes, :packed) do
       def rows = shape[1] * shape[2]
       def cols = shape[3]
     end
@@ -69,6 +83,7 @@ module UopGen
 
     def const(v) = Expr.new(:const, [], v, v, v)
     def load(stage, rows, cols) = Expr.new(:load, [], Load.new(stage, rows, cols), stage.lo, stage.hi)
+    def coef(axis, list) = list.uniq.size == 1 ? const(list[0]) : Expr.new(:coef, [], Coef.new(axis, list), list.min, list.max, [axis, list, list])
 
     def table(values, a)
       seen = values[a.lo..a.hi]
@@ -86,6 +101,9 @@ module UopGen
       when :or then x | y
       when :xor then x ^ y
       when :shr then x >> y
+      when :div then x / y
+      when :mulh then (x * y) >> 16
+      when :eq then x == y ? 1 : 0
       when :gt then x > y ? 1 : 0
       when :sel then x.zero? ? z : y
       end
@@ -95,13 +113,20 @@ module UopGen
       return const(apply(op, *a.map(&:arg))) if a.all? { |x| x.op == :const }
 
       x, y, z = a
+      if (e = simpler(op, x, y))
+        return e
+      end
+
+      each = along(op, x, y)
       lo, hi = case op
                when :add then [x.lo + y.lo, x.hi + y.hi]
                when :sub then [spread?(x, y) ? 0 : x.lo - y.hi, x.hi - y.lo]
                when :mul then [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi].minmax
                when :min, :max then [apply(op, x.lo, y.lo), apply(op, x.hi, y.hi)]
                when :shr then [x.lo >> y.arg, x.hi >> y.arg]
-               when :gt then [0, 1]
+               when :div then [x.lo / y.arg, x.hi / y.arg]
+               when :mulh then [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi].minmax.map { |v| v >> 16 }
+               when :gt, :eq then [0, 1]
                when :sel then [[y.lo, z.lo].min, [y.hi, z.hi].max]
                when :and, :or, :xor
                  raise Error, "bits of a negative number" if x.lo.negative? || y.lo.negative?
@@ -111,7 +136,54 @@ module UopGen
       return x if op == :min && x.hi <= y.lo || op == :max && x.lo >= y.hi
       return y if op == :min && y.hi <= x.lo || op == :max && y.lo >= x.hi
 
-      Expr.new(op, a, nil, lo, hi)
+      lo, hi = [lo, each[1].min].max, [hi, each[2].max].min if each
+      Expr.new(op, a, nil, lo, hi, each)
+    end
+
+    def constant?(e) = e.op == :const
+
+    # The same with fewer operations, or nil. A division that rounds down is written as (x + k * n) / n - k in ONNX
+    def simpler(op, x, y)
+      return alu(op, y, x) if %i[add mul eq].include?(op) && constant?(x) && !constant?(y)
+      return alu(:mulh, x.args[0], x.args[1]) if op == :shr && y.arg == 16 && x.op == :mul && x.args.all? { |a| a.lo >= -32_768 && a.hi <= 32_767 }
+
+      if op == :sub && y.op == :mul && constant?(y.args[1]) && (q = y.args[0]).op == :shr && same?(q.args[0], x) && y.args[1].arg == 1 << q.args[1].arg
+        return Expr.new(:and, [x, const(y.args[1].arg - 1)], nil, 0, y.args[1].arg - 1)
+      end
+      return nil unless constant?(y)
+
+      case op
+      when :sub then alu(:add, x, const(-y.arg)) if x.op != :max && !x.table?
+      when :mul then x if y.arg == 1
+      when :shr, :div
+        x if y.arg == (op == :shr ? 0 : 1)
+      when :add
+        if y.arg.zero? then x
+        elsif x.op == :add && constant?(x.args[1]) then alu(:add, x.args[0], const(x.args[1].arg + y.arg))
+        elsif x.op == :shr && x.args[0].op == :add && constant?(c = x.args[0].args[1]) && (d = c.arg + (y.arg << x.args[1].arg)).abs < c.arg.abs
+          alu(:shr, alu(:add, x.args[0].args[0], const(d)), x.args[1])
+        end
+      end
+    end
+
+    # the least and the greatest value for each row or column, where the numbers of one are in it
+    def along(op, x, y)
+      axis, = x.each || y&.each
+      return nil if axis.nil? || !%i[add sub mul mulh shr].include?(op) || [x, y].any? { |e| e.each && e.each[0] != axis }
+
+      n = (x.each || y.each)[1].size
+      (a, b), (c, d) = [x, y].map { |e| e.each ? e.each[1..] : [[e.lo] * n, [e.hi] * n] }
+      ends = Array.new(n) do |i|
+        case op
+        when :add then [a[i] + c[i], b[i] + d[i]]
+        when :sub then [a[i] - d[i], b[i] - c[i]]
+        when :shr then [a[i] >> c[i], b[i] >> c[i]]
+        else
+          v = [a[i] * c[i], a[i] * d[i], b[i] * c[i], b[i] * d[i]].minmax
+          op == :mul ? v : v.map { |p| p >> 16 }
+        end
+      end
+      [axis, ends.map(&:first), ends.map(&:last)]
     end
 
     # x is the greater and y the lesser of the same two
@@ -133,17 +205,26 @@ module UopGen
       end
     end
 
-    # f on each load, for the same expression elsewhere
-    def map_loads(e, &f)
+    # f on each load, for the same expression elsewhere; g on each coef
+    def map_loads(e, g = nil, &f)
       return f.call(e) if e.op == :load
+      return g ? g.call(e) : e if e.op == :coef
       return e if e.op == :const
 
-      Expr.new(e.op, e.args.map { |a| map_loads(a, &f) }, e.arg, e.lo, e.hi)
+      Expr.new(e.op, e.args.map { |a| map_loads(a, g, &f) }, e.arg, e.lo, e.hi)
+    end
+
+    # what loads that are a pixel for each number are in memory: every step-th from first on, or nil
+    def stride(cols)
+      return 1 if cols.size < 2
+
+      d = cols[1] - cols[0]
+      d if d != 0 && d.abs <= 4 && cols.each_cons(2).all? { |a, b| b - a == d }
     end
 
     # a table of a pixel, with what is around it, is one table
     def fold(e)
-      return e unless e.table?
+      return e unless e.table? && e.coefs.empty? && e.hi <= 255 && e.lo >= 0
 
       l = e.loads
       return e unless l.uniq { |x| [x.arg.stage, x.arg.rows, x.arg.cols] }.size == 1 && l[0].lo >= 0 && l[0].hi <= 255
@@ -244,12 +325,14 @@ module UopGen
         @g = graph
         @constants = OnnxGraph::Constants.new(graph)
         @uses = OnnxGraph.uses(graph)
-        @stages, @inputs, @values = [], [], {}
+        @stages, @inputs, @values, @planes = [], [], {}, {}
         graph.inputs.each do |v|
-          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W]" unless v.dtype == OM::UINT8 && plane?(v.dims)
+          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || colours?(v.dims))
 
-          @inputs << add(:input, v.dims[2], v.dims[3])
-          @values[v.name] = Value.new(v.dims, whole(@inputs[-1]))
+          h, w, c = plane?(v.dims) ? v.dims[2, 2] : v.dims[1, 3]
+          @inputs << add(:input, h, w * (c || 1))
+          (@packed ||= []) << @inputs[-1] if c
+          @values[v.name] = c ? Value.new(v.dims, nil, nil, nil, unpacked(@inputs[-1], c)) : Value.new(v.dims, whole(@inputs[-1]))
         end
         graph.nodes.each { |n| node(n) }
         @outputs = graph.outputs.map { |v| output(v.name) }
@@ -258,6 +341,12 @@ module UopGen
       private
 
       def plane?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] == 1 && d.min.positive?
+
+      def colours?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] > 1 && d[3] == 3
+
+      def unpacked(stage, n)
+        Array.new(n) { |c| Value.new([1, 1, stage.h, stage.w / n], HostImage.load(stage, (0...stage.h).to_a, (c...stage.w).step(n).to_a)) }
+      end
 
       def add(kind, h, w, **more)
         @stages << Stage.new(@stages.size, kind, h, w, **more)
@@ -268,14 +357,80 @@ module UopGen
 
       # the value as a plane that is computed, not as a formula
       def staged(v)
-        return v if v.expr.op == :load
+        image(v)
+        return packed?(v.expr) ? Value.new(v.shape, line(v.expr)) : v if v.expr.op == :load
 
         Value.new(v.shape, whole(rows_of(v.expr, v.rows, v.cols)))
       end
 
+      # one colour of an image of three
+      def packed?(load) = @packed&.include?(load.arg.stage)
+
+      def image(v) = v.expr || raise(Error, "a colour image where a plane is needed")
+
+      # A load of pixels that are next to each other in memory. Others are brought together first, once for all their readers;
+      # so are the rows that several rows of the result read
+      def line(l)
+        a = l.arg
+        return l if HostImage.stride(a.cols)&.abs == 1 || (a.cols.each_cons(2).count { |x, y| (y - x).abs != 1 } * 8 < a.cols.size)
+
+        rows = a.rows.uniq
+        from = HostImage.load(a.stage, rows, a.cols)
+        how = HostImage.stride(a.cols) ? { expr: from } : { fir: Fir.new(from, [a.cols]), lo: l.lo, hi: l.hi }
+        s = @planes[[a.stage.id, rows, a.cols]] ||= add(:rows, rows.size, a.cols.size, **how)
+        at = rows.each_with_index.to_h
+        HostImage.load(s, a.rows.map { |r| at[r] }, (0...a.cols.size).to_a)
+      end
+
+      # The sums over pixels at uneven distances in e become stages; the other pixels at such places are brought together
+      def lines(e)
+        return HostImage.stride(e.arg.cols) ? e : line(e) if e.op == :load
+        return e if e.op == :const || e.op == :coef || e.loads.empty?
+        return resampled(e) || Expr.new(e.op, e.args.map { |a| lines(a) }, e.arg, e.lo, e.hi) if e.coefs.any? { |c| c.arg.axis == 3 }
+
+        Expr.new(e.op, e.args.map { |a| lines(a) }, e.arg, e.lo, e.hi)
+      end
+
+      # e as a load of a Fir: min and max around a shift of a sum of products
+      def resampled(e)
+        x, lo, hi, shift, bias = e, -2**31, 2**31 - 1, 0, 0
+        while %i[min max].include?(x.op) && x.args[1].op == :const
+          x.op == :min ? hi = [hi, x.args[1].arg].min : lo = [lo, x.args[1].arg].max
+          return nil if x.op == :max && x.args[1].arg > hi
+
+          x = x.args[0]
+        end
+        x, shift = x.args[0], x.args[1].arg if x.op == :shr
+        terms, todo = [], [x]
+        while (t = todo.shift)
+          case t.op
+          when :add then todo.concat(t.args)
+          when :const then bias += t.arg
+          when :load then terms << [t, 1]
+          when :mul
+            return nil unless t.args[0].op == :load && %i[const coef].include?(t.args[1].op) && (t.args[1].op == :const || t.args[1].arg.axis == 3)
+
+            terms << [t.args[0], t.args[1].op == :const ? t.args[1].arg : t.args[1].arg.list]
+          else return nil
+          end
+        end
+        l = terms[0][0]
+        n = l.arg.cols.size
+        coefs = terms.map { |_, k| k.is_a?(Array) ? k : [k] * n }
+        return nil unless terms.all? { |t, _| t.arg.stage == l.arg.stage && t.arg.rows == l.arg.rows } && coefs.all? { |k| k.min >= -32_768 && k.max <= 32_767 } &&
+                          l.lo >= -32_768 && l.hi <= 32_767
+
+        order = terms.each_index.sort_by { |i| terms[i][0].arg.cols[n / 2] }
+        s = add(:rows, l.arg.rows.size, n, lo: e.lo, hi: e.hi,
+                                            fir: Fir.new(l, order.map { |i| terms[i][0].arg.cols }, order.map { |i| coefs[i] }, bias, shift, lo, hi))
+        whole(s)
+      end
+
       # A stage for e. Tables have a loop of their own, over a row as it is in memory
       def rows_of(e, h, w)
-        e = split(HostImage.fold(e), h, w, true)
+        e = lines(split(HostImage.fold(e), h, w, true))
+        return e.arg.stage if e.op == :load && e.arg.stage.fir && e.arg.stage.equal?(@stages[-1]) && e.arg.rows == (0...h).to_a && e.arg.cols == (0...w).to_a
+
         cols = e.loads.map { |l| l.arg.cols }.uniq
         if cols.size > 1 && cols.all? { |c| c[w / 2] < c[w / 2 - 1] }
           # a window over a mirrored image: the loop is fast from left to right, and mirroring the row costs little
@@ -286,10 +441,10 @@ module UopGen
       end
 
       def split(e, h, w, root = false)
-        return e if e.op == :load || e.op == :const
+        return e if %i[load const coef].include?(e.op)
 
         a = e.args.map { |x| split(x, h, w) }
-        if e.op == :table
+        if e.op == :table && e.lo >= 0 && e.hi <= 255 && a[0].hi <= 255
           x = a[0]
           plain = x.op == :load && x.arg.cols == (x.arg.cols[0]...x.arg.cols[0] + w).to_a && BYTES[x.arg.stage.type] == 1
           a[0] = whole(add(:rows, h, w, expr: x)) unless plain
@@ -301,7 +456,9 @@ module UopGen
 
       def output(name)
         v = value(name)
-        raise Error, "the output #{name} is no image" unless v.shape.size == 4 && plane?(v.shape) && !v.float
+        return packed(name, v) if v.packed
+
+        raise Error, "the output #{name} is no image" unless v.shape.size == 4 && plane?(v.shape) && !v.float && v.expr
 
         raise Error, "the output #{name} is not uint8" unless v.expr.lo >= 0 && v.expr.hi <= 255 && uint8?(name)
 
@@ -314,20 +471,35 @@ module UopGen
         s
       end
 
+      def packed(name, v)
+        es = v.packed.map do |c|
+          # with tables, or weights for the row, each plane first: gcc makes slow code of a loop that also mixes them
+          apart = c.expr.table? || c.expr.coefs.any?
+          apart ? whole(rows_of(c.expr, c.rows, c.cols)) : lines(split(HostImage.fold(c.expr), c.rows, c.cols))
+        end
+        raise Error, "the output #{name} is not uint8" unless es.all? { |e| e.lo >= 0 && e.hi <= 255 } && uint8?(name)
+
+        s = add(:rows, v.shape[1], v.shape[2] * v.shape[3], pack: es)
+        s.full = true
+        s.out = @out_count = (@out_count || -1) + 1
+        s
+      end
+
       def uint8?(name) = (o = @g.outputs.find { |x| x.name == name }) && o.dtype == OM::UINT8
 
       def read?(stage)
-        @stages.any? { |s| s.src == stage || s.expr&.loads&.any? { |l| l.arg.stage == stage } }
+        @stages.any? { |s| s.src == stage || s.exprs.any? { |e| e.loads.any? { |l| l.arg.stage == stage } } }
       end
 
       def value(name)
         @values[name] ||= begin
           c = @constants[name] or raise Error, "no value #{name}"
-          raise Error, "the constant #{name} is no single number" unless c.data.size == 1
+          raise Error, "the constant #{name} is no integer" unless c.data.all?(Integer)
 
-          x = c.data[0]
-          raise Error, "the constant #{name} is no integer" unless x.is_a?(Integer)
-          Value.new(c.dims, HostImage.const(x))
+          if c.data.size == 1 then Value.new(c.dims, HostImage.const(c.data[0]))
+          elsif c.dims.size == 4 && (axis = [2, 3].find { |a| c.dims[a] == c.data.size }) then Value.new(c.dims, HostImage.coef(axis, c.data))
+          else raise Error, "the constant #{name} is no number, row or column"
+          end
         end
       end
 
@@ -339,13 +511,24 @@ module UopGen
         raise Error, "the operator #{n.domain}::#{n.op_type}" unless n.domain.empty? && respond_to?("on_#{n.op_type}", true)
 
         v = send("on_#{n.op_type}", n)
-        v = staged(v) if @uses[n.outputs[0]] > 1 && !v.float && v.expr.op != :const && v.shape.size == 4
-        @values[n.outputs[0]] = v
+        n.outputs.zip(v.is_a?(Array) ? v : [v]) do |name, x|
+          x = staged(x) if @uses[name] > 1 && !x.float && x.expr && !cheap?(x.expr) && x.shape.size == 4
+          @values[name] = x
+        end
+      end
+
+      # less work to do again than to keep: up to two operations on a pixel and numbers
+      def cheap?(e, most = 2)
+        e.args.empty? || (most.positive? && !e.table? && e.args[1..].all? { |a| a.op == :const } && cheap?(e.args[0], most - 1))
       end
 
       # rows and columns through an expression's loads
       def moved(v, shape, rows: nil, cols: nil)
-        Value.new(shape, HostImage.map_loads(v.expr) do |l|
+        there = lambda do |c|
+          index = c.arg.axis == 2 ? rows : cols
+          index ? HostImage.coef(c.arg.axis, index.map { |i| c.arg.list[i] }) : c
+        end
+        Value.new(shape, HostImage.map_loads(v.expr, there) do |l|
           a = l.arg
           HostImage.load(a.stage, rows ? rows.map { |r| a.rows[r] } : a.rows, cols ? cols.map { |c| a.cols[c] } : a.cols)
         end)
@@ -360,7 +543,8 @@ module UopGen
         raise Error, "#{n.op_type} reads past the edge" unless index.all? { |i| i.between?(0, size - 1) }
 
         # a row that is read more than once, by overlapping strips, is computed once
-        v = staged(v) if v.expr.op != :load && index.uniq.size < index.size
+        v = staged(v) if image(v).op != :load && (index.uniq.size < index.size || v.expr.coefs.any?)
+        v = Value.new(v.shape, line(v.expr)) if v.expr.op == :load && packed?(v.expr)
         s[axis] = index.size
         moved(v, s, (axis == 2 ? :rows : :cols) => index)
       end
@@ -370,7 +554,7 @@ module UopGen
         if axis.zero? && (c = @constants[n.inputs[0]])
           at = value(n.inputs[1])
           raise Error, "a table of the shape #{c.dims}" unless c.dims.size == 1 && c.data.all?(Integer)
-          raise Error, "a table's index is outside of it" unless at.expr.lo >= 0 && at.expr.hi < c.data.size && c.data.size <= 256
+          raise Error, "a table's index is outside of it" unless at.expr.lo >= 0 && at.expr.hi < c.data.size && c.data.size <= 65_536
 
           return Value.new(at.shape, HostImage.table(c.data, at.expr))
         end
@@ -388,12 +572,12 @@ module UopGen
         axes.each_with_index do |a, k|
           a %= 4
           size = v.shape[a]
-          raise Error, "Slice with the step #{steps[k]}" unless steps[k] == 1
+          raise Error, "Slice with the step #{steps[k]}" unless steps[k].positive?
 
           from, to = [starts[k], ends[k]].map { |x| (x.negative? ? x + size : x).clamp(0, size) }
           raise Error, "an empty Slice" unless from < to
 
-          v = pick(n, v, a, (from...to).to_a) unless from.zero? && to == size
+          v = pick(n, v, a, (from...to).step(steps[k]).to_a) unless from.zero? && to == size && steps[k] == 1
         end
         v
       end
@@ -407,8 +591,53 @@ module UopGen
         Value.new(s, v.expr)
       end
 
+      # planes of [1, C, H, W]
+      def on_Split(n)
+        v = value(n.inputs[0])
+        ok = v.planes && n["axis"] == 1 && n.outputs.size == v.planes.size && (n.inputs[1].to_s.empty? || list(n.inputs[1]).all?(1))
+        raise Error, "Split of #{v.shape}" unless ok
+
+        v.planes
+      end
+
+      def on_ConstantOfShape(n)
+        fill = n["value"] ? OnnxGraph.const(n["value"]).data[0] : 0
+        raise Error, "ConstantOfShape of #{fill}" unless fill.is_a?(Integer)
+
+        Value.new(list(n.inputs[0]), HostImage.const(fill))
+      end
+
+      # of a column to an image
+      def on_Expand(n)
+        v = value(n.inputs[0])
+        s = list(n.inputs[1])
+        ok = s.size == 4 && s[0, 2] == [1, 1] && v.expr && (v.expr.op == :const || (v.expr.op == :coef && v.expr.arg.axis == 2 && s[2] == v.shape[2]))
+        raise Error, "Expand of #{v.shape} to #{s}" unless ok
+
+        Value.new(s, v.expr)
+      end
+
+      # One image above the other
+      def above(vs)
+        raise Error, "Concat of #{vs.map(&:shape)}" unless vs.all? { |v| image(v) && plane?(v.shape) } && vs.map { |v| v.shape[3] }.uniq.size == 1
+
+        parts = vs.map do |v|
+          s = rows_of(v.expr, v.rows, v.cols)
+          @stages.delete_if { |x| x.equal?(s) }
+          s
+        end
+        s = add(:rows, vs.sum(&:rows), vs[0].cols, stack: parts, lo: parts.map(&:lo).min, hi: parts.map(&:hi).max)
+        Value.new([1, 1, s.h, s.w], whole(s))
+      end
+
       def on_Concat(n)
-        vs = n.inputs.map { |i| staged(value(i)) }
+        vs = n.inputs.map { |i| value(i) }
+        return above(vs) if n["axis"] % 4 == 2
+        if n["axis"] % 4 == 1 && vs.all? { |v| v.expr && plane?(v.shape) } && vs.map(&:shape).uniq.size == 1
+          return Value.new([1, vs.size, *vs[0].shape[2, 2]], nil, nil, vs)
+        end
+
+        vs = vs.map { |v| staged(v) }
         a = vs.map { |v| v.expr.arg }
         ok = n["axis"] % 4 == 3 && a.all? { |x| x.stage == a[0].stage && x.rows == a[0].rows } && vs.map { |v| v.shape[0, 3] }.uniq.size == 1
         raise Error, "Concat of different images" unless ok
@@ -419,6 +648,9 @@ module UopGen
 
       def on_Transpose(n)
         v = value(n.inputs[0])
+        return Value.new(v.shape.values_at(0, 3, 1, 2), nil, nil, v.packed) if v.packed && n["perm"] == [0, 3, 1, 2]
+        return Value.new(v.shape.values_at(0, 2, 3, 1), nil, nil, nil, v.planes) if v.planes && n["perm"] == [0, 2, 3, 1]
+
         raise Error, "Transpose with perm #{n["perm"]} of #{v.shape}" unless n["perm"] == [0, 1, 3, 2] && v.shape[1] == 1
 
         v = staged(v)
@@ -432,9 +664,10 @@ module UopGen
       end
 
       def join(op, vs)
-        vs.each { |v| raise Error, "arithmetic on floats" if v.float }
+        vs.each { |v| raise Error, "arithmetic on floats" if v.float || !image(v) }
         shape = vs.map(&:shape).max_by { |s| s.reduce(1, :*) }
-        vs.each { |v| raise Error, "#{v.shape} with #{shape}" unless v.shape == shape || v.expr.op == :const }
+        fits = ->(v) { v.expr.op == :const || (v.expr.op == :coef && [2, 3].all? { |a| v.shape[a] == (a == v.expr.arg.axis ? shape[a] : 1) }) }
+        vs.each { |v| raise Error, "#{v.shape} with #{shape}" unless v.shape == shape || fits.(v) }
         Value.new(shape, HostImage.alu(op, *vs.map(&:expr)))
       end
 
@@ -453,6 +686,7 @@ module UopGen
       def on_BitwiseOr(n) = two(n, :or)
       def on_BitwiseXor(n) = two(n, :xor)
       def on_Greater(n) = two(n, :gt)
+      def on_Equal(n) = two(n, :eq)
       def on_Where(n) = two(n, :sel)
 
       # On int32, as scripts/vision_cv.py writes them: the values' types are not kept here, only their ranges
@@ -460,9 +694,19 @@ module UopGen
       def on_Sub(n) = int32(two(n, :sub))
       def on_Mul(n) = int32(two(n, :mul))
 
+      def on_Div(n)
+        x, y = n.inputs.map { |i| value(i) }
+        ok = y.expr&.op == :const && y.expr.arg.positive? && image(x).lo >= 0
+        raise Error, "Div of what may be negative, or not by a number" unless ok
+
+        k = y.expr.arg
+        s = k.bit_length - 1
+        k == 1 << s ? join(:shr, [x, Value.new([], HostImage.const(s))]) : join(:div, [x, y])
+      end
+
       def on_BitwiseNot(n)
         v = value(n.inputs[0])
-        raise Error, "BitwiseNot of what may be no uint8" unless v.expr.lo >= 0 && v.expr.hi <= 255 && v.expr.op != :const
+        raise Error, "BitwiseNot of what may be no uint8" unless image(v).lo >= 0 && v.expr.hi <= 255 && (v.expr.op != :const || v.shape.size == 4)
 
         join(:sub, [Value.new([], HostImage.const(255)), v])
       end
@@ -582,13 +826,23 @@ module UopGen
       # the rows of a stage that a row of s reads: [stage, least of each row, greatest of each row]
       def self.needs(s)
         @needs ||= {}.compare_by_identity
-        @needs[s] ||= s.expr.loads.group_by { |l| l.arg.stage }.map do |p, ls|
+        return @needs[s] ||= stacked(s) if s.stack
+
+        @needs[s] ||= s.exprs.flat_map(&:loads).group_by { |l| l.arg.stage }.map do |p, ls|
           lists = ls.map { |l| l.arg.rows }.uniq
           [p, lists.size == 1 ? lists[0] : lists.transpose.map(&:min), lists.size == 1 ? lists[0] : lists.transpose.map(&:max)]
         end
       end
 
-      def sources(s) = s.src ? [s.src] : s.expr ? Plan.needs(s).map(&:first) : []
+      # nil for the rows that do not read it
+      def self.stacked(s)
+        each = s.stack.map { |x| needs(x) }
+        each.flat_map { |n| n.map(&:first) }.uniq.map do |p|
+          [p, *[1, 2].map { |k| s.stack.zip(each).flat_map { |x, n| n.find { |q, *| q.equal?(p) }&.at(k) || [nil] * x.h } }]
+        end
+      end
+
+      def sources(s) = s.src ? [s.src] : s.kind == :rows ? Plan.needs(s).map(&:first) : []
 
       private
 
@@ -618,7 +872,7 @@ module UopGen
           at, low = {}.compare_by_identity, {}.compare_by_identity
           run = lambda do |s, y|
             Plan.needs(s).each do |p, lo, hi|
-              next if p.full
+              next if p.full || lo[y].nil?
               return p if low[p] && lo[y] < low[p]
 
               low[p] = lo[y]
@@ -660,15 +914,21 @@ module UopGen
         temps = @plan.stages.select { |s| s.full && s.kind != :input && s.out.nil? }
         rings = rows.reject(&:full)
         @c << PRELUDE
+        @c << FIR if rows.any? { |s| s.fir || s.stack&.any?(&:fir) }
         @c << "typedef struct {\n  const uint8_t *const *in; uint8_t *const *out;"
         temps.each { |s| @c << "  #{s.type} *t#{s.id};" }
+        @firs = rows.flat_map { |s| s.stack ? s.stack.each_with_index.filter_map { |x, i| "fir#{s.id}_#{i}" if x.fir } : s.fir ? ["fir#{s.id}"] : [] }
+        @firs.each { |f| @c << "  const image_fir *#{f};" }
         rings.each { |s| @c << "  int n#{s.id}; #{s.type} r#{s.id}[#{s.ring}][#{pitch(s)}] __attribute__((aligned(64)));" }
         @c << "} C;\n"
-        rows.each { |s| stage(s) }
+        rows.each do |s|
+          s.stack&.each_with_index { |x, i| stage(x, "#{s.id}_#{i}") }
+          s.stack ? stacked(s) : stage(s)
+        end
         levels
         size = temps.map { |s| "  if (!(p->temp[#{temps.index(s)}] = aligned_alloc(64, #{(s.h * pitch(s) * BYTES[s.type] + 63) / 64 * 64}))) return 0;" }
-        set = temps.map { |s| "    c->t#{s.id} = p->temp[#{temps.index(s)}];" }
-        @c << format(API, temps: temps.size, allocate: size.join("\n"), set: set.join("\n"),
+        set = temps.map { |s| "    c->t#{s.id} = p->temp[#{temps.index(s)}];" } + @firs.each_with_index.map { |f, i| "    c->#{f} = p->temp[#{temps.size + i}];" }
+        @c << format(API, temps: temps.size + @firs.size, allocate: (size + @firs.each_with_index.map { |f, i| "  if (!(p->temp[#{temps.size + i}] = #{f}_new())) return 0;" }).join("\n"), set: set.join("\n"),
                           calls: @plan.levels.each_index.map { |i| "    level#{i}(c, t, n);\n    #pragma omp barrier" }.join("\n"),
                           inputs: @r.inputs.size, outputs: @r.outputs.size)
         @c.join("\n") + "\n"
@@ -688,13 +948,13 @@ module UopGen
         end
       end
 
-      # [from, to, slopes]: the longest part in which every list goes up or down by one
+      # [from, to, slopes]: the longest part in which every list goes up or down by a step of its own
       def straight(lists, n)
         a, b, slopes = 0, 1, [1] * lists.size
         from, now = 0, nil
         (1...n).each do |i|
           step = lists.map { |l| l[i] - l[i - 1] }
-          if step.any? { |d| d.abs != 1 } then from, now = i, nil
+          if step.any? { |d| d.zero? || d.abs > 4 } then from, now = i, nil
           elsif step != now then from, now = i - 1, step
           end
           a, b, slopes = from, i + 1, now if now && i + 1 - from > b - a
@@ -702,7 +962,14 @@ module UopGen
         [a, b, slopes]
       end
 
-      def at(l, a, slope, v) = slope == 1 ? offset(v, l[a] - a) : "#{l[a] + a} - #{v}"
+      def at(l, a, slope, v)
+        case slope
+        when 1 then offset(v, l[a] - a)
+        when -1 then "#{l[a] + a} - #{v}"
+        else offset("#{slope} * #{v}", l[a] - slope * a)
+        end
+      end
+
       def offset(v, o) = o.zero? ? v : "#{v} #{o.negative? ? "-" : "+"} #{o.abs}"
 
       def ints(name, l)
@@ -713,6 +980,10 @@ module UopGen
       def rows(s, lists, names)
         a, b, slope = straight(lists, s.h)
         @c << "  int #{names.join(", ")};"
+        if (b - a) * 4 < s.h # few of them: a table for all
+          names.each_with_index { |v, i| @c << ints("#{v}t", lists[i]) }
+          return @c << "  #{names.map { |v| "#{v} = #{v}t[y];" }.join(" ")}"
+        end
         fast = names.each_with_index.map { |v, i| "#{v} = #{at(lists[i], a, slope[i], "y")};" }.join(" ")
         return @c << "  #{fast}" if a.zero? && b == s.h
 
@@ -722,18 +993,46 @@ module UopGen
         @c << "  else { const int e = y < #{a} ? y : y - #{b - a}; #{names.map { |v| "#{v} = #{v}t[e];" }.join(" ")} }"
       end
 
-      def stage(s)
-        loads = s.expr.loads.uniq { |l| [l.arg.stage.id, l.arg.rows, l.arg.cols] }
+      # The rows of the images one above the other
+      def stacked(s)
+        @c << "// #{s.h} x #{s.w} #{s.type}#{s.full ? "" : ", #{s.ring} rows kept"}"
+        @c << "static void row#{s.id}(C *c, int y, #{s.type} *restrict d) {"
+        raise Error, "images of different types one above the other" unless s.stack.map(&:type).uniq == [s.type]
+
+        top = 0
+        s.stack.each_with_index do |x, i|
+          @c << "  if (y >= #{top} && y < #{top + x.h}) row#{s.id}_#{i}(c, y - #{top}, d);"
+          top += x.h
+        end
+        @c << "}\n"
+      end
+
+      def key(l) = [l.arg.stage.id, l.arg.rows, l.arg.cols]
+
+      def stage(s, id = s.id)
+        exprs = s.exprs
+        w = s.pack ? s.w / s.pack.size : s.w
+        loads = exprs.flat_map(&:loads).uniq { |l| key(l) }
+        coefs = exprs.flat_map(&:coefs).map(&:arg).uniq
         lists = loads.map { |l| l.arg.rows }.uniq
         body = []
         @c << "// #{s.h} x #{s.w} #{s.type}#{s.full ? "" : ", #{s.ring} rows kept"}"
-        table = s.expr.op == :table
-        unless table || s.expr.op == :load
-          names = loads.each_index.map { |i| "v#{i}" }
-          @c << "static inline #{s.type} f#{s.id}(#{loads.each_with_index.map { |l, i| "#{l.arg.stage.type} v#{i}" }.join(", ")}) { return (#{s.type})#{code(s.expr, loads, names)}; }"
+        fir(s, id) if s.fir
+        table = s.expr&.op == :table && s.type == "uint8_t" && s.expr.args[0].op == :load && loads[0].arg.stage.type == "uint8_t"
+        plain = ->(e) { e.op == :load || (e.op == :const && !s.pack) }
+        params = loads.each_with_index.map { |l, i| "#{l.arg.stage.type} v#{i}" } + coefs.each_with_index.map { |k, i| "#{number(k)} k#{i}" }
+        exprs.each_with_index do |e, i|
+          next if table || plain.(e)
+
+          e.leaves(:table).each { |t| lut(t) }
+          @c << "static inline #{s.type} f#{id}_#{i}(#{params.join(", ")}) { return (#{s.type})#{code(e, loads, coefs)}; }"
         end
-        @c << "static void row#{s.id}(C *c, int y, #{s.type} *restrict d) {"
+        @c << "static void row#{id}(C *c, int y, #{s.type} *restrict d) {"
         rows(s, lists, lists.each_index.map { |i| "y#{i}" }) unless lists.empty?
+        coefs.each_with_index do |k, i|
+          @c << ints("w#{i}", k.list).sub("static const int", "static const #{number(k)}")
+          @c << "  const #{number(k)} k#{i} = w#{i}[y];" if k.axis == 2
+        end
         Plan.needs(s).each do |p, *|
           next if p.full
 
@@ -746,46 +1045,92 @@ module UopGen
         ptr.each_with_index { |(p, y), i| body << "  const #{p.type} *restrict p#{i} = #{row(p, "y#{y}")};" }
         of = loads.map { |l| ptr.index([l.arg.stage, lists.index(l.arg.rows)]) }
         cols = loads.map { |l| l.arg.cols }
-        if table
+        if s.fir
+          body << "  fir#{id}_row(c->fir#{id}, d, p0);"
+        elsif table
           t = s.expr.arg + [0] * (256 - s.expr.arg.size)
           body << "  static const uint8_t t[256] __attribute__((aligned(64))) = {#{t.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
           body << "  image_table(d, p0 + #{cols[0][0]}, t, #{s.w});"
-        elsif loads.empty?
-          body << "  memset(d, #{s.expr.arg}, #{s.w});"
+        elsif loads.empty? && coefs.none? { |k| k.axis == 3 } && s.type == "uint8_t"
+          body << "  (void)c; (void)y;"
+          body << "  memset(d, #{s.expr.op == :const ? s.expr.arg : "f#{id}_0(#{coefs.each_index.map { |i| "k#{i}" }.join(", ")})"}, #{s.w});"
         else
-          f = s.expr.op == :load ? ->(v) { v[0] } : ->(v) { "f#{s.id}(#{v.join(", ")})" }
-          a, b, slope = straight(cols, s.w)
-          rest = [*0...a, *b...s.w]
+          # the numbers from which each result is made: v of the loads, x of the column
+          each = lambda do |v, x, d|
+            at = v + coefs.each_with_index.map { |k, i| k.axis == 2 ? "k#{i}" : "w#{i}[#{x}]" }
+            exprs.each_with_index.map do |e, i|
+              r = if e.op == :load then v[loads.index { |l| key(l) == key(e) }]
+                  elsif plain.(e) then e.arg.to_s
+                  else "f#{id}_#{i}(#{at.join(", ")})"
+                  end
+              "d[#{s.pack ? "#{exprs.size} * (#{d}) + #{i}" : d}] = #{r};"
+            end.join(" ")
+          end
+          a, b, slope = cols.empty? ? [0, w, []] : straight(cols, w)
+          rest = [*0...a, *b...w]
           unless rest.empty?
             uniq = cols.uniq
             uniq.each_with_index { |l, i| body << ints("x#{i}", rest.map { |x| l[x] }) }
             v = loads.each_index.map { |i| "p#{of[i]}[x#{uniq.index(cols[i])}[k]]" }
-            body << "  for (int k = 0; k < #{rest.size}; k++) d[k < #{a} ? k : k + #{b - a}] = #{f.(v)};"
+            x = "k < #{a} ? k : k + #{b - a}"
+            body << "  for (int k = 0; k < #{rest.size}; k++) { #{each.(v, x, x)} }"
           end
-          if s.expr.op == :load && slope == [1] && BYTES[s.type] == 1 && b > a
+          if s.expr&.op == :load && slope == [1] && BYTES[s.type] == 1 && b > a
             body << "  memcpy(d + #{a}, p0 + #{cols[0][a]}, #{b - a});"
           elsif b > a
             v = loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], "x")}]" }
-            body << "  #pragma GCC ivdep\n  for (int x = #{a}; x < #{b}; x++) d[x] = #{f.(v)};"
+            body << "  #pragma GCC ivdep\n  for (int x = #{a}; x < #{b}; x++) { #{each.(v, "x", "x")} }"
           end
         end
         @c.concat(body) << "}\n"
       end
 
-      SIGN = { add: "+", sub: "-", mul: "*", and: "&", or: "|", xor: "^", shr: ">>" }.freeze
+      def number(coef) = HostImage.type([coef.list.min, 0].min, [coef.list.max, 256].max)
+
+      # a table that is read inside of an expression
+      def lut(e)
+        @luts ||= {}
+        return if @luts[e.arg]
+
+        @luts[e.arg] = "lut#{@luts.size}"
+        @c << ints(@luts[e.arg], e.arg).strip
+      end
+
+      def fir(s, id)
+        f = s.fir
+        n = f.cols.size
+        from = f.load.arg.stage
+        @c << ints("fir#{id}_x", f.cols.flatten).strip
+        @c << ints("fir#{id}_k", (f.coefs || [[0]]).flatten).strip.sub("const int ", "const int16_t ")
+        size = BYTES[from.type]
+        lo, hi = [f.lo || s.lo, s.lo].max, [f.hi || s.hi, s.hi].min
+        @c << "static image_fir *fir#{id}_new(void) { return image_fir_new(#{s.w}, #{from.w}, #{f.coefs ? n : 0}, #{size}, fir#{id}_x, fir#{id}_k); }"
+        @c << "static void fir#{id}_row(const image_fir *f, #{s.type} *restrict d, const #{from.type} *restrict s) {"
+        @c << if f.coefs
+                "  IMAGE_FIR(#{s.type}, #{from.type}, #{s.w}, #{from.w}, #{n}, #{f.bias}, #{f.shift}, #{lo}, #{hi}, fir#{id}_x, fir#{id}_k)"
+              else
+                "  IMAGE_PICK(#{s.type}, #{s.w}, fir#{id}_x)"
+              end
+        @c << "}"
+      end
+
+      SIGN = { add: "+", sub: "-", mul: "*", and: "&", or: "|", xor: "^", shr: ">>", div: "/" }.freeze
 
       # Each operation in the type that holds its operands and its result
-      def code(e, loads, names)
+      def code(e, loads, coefs)
         case e.op
         when :const then return e.arg.to_s
-        when :load
-          return names[loads.index { |l| l.arg.stage == e.arg.stage && l.arg.rows == e.arg.rows && l.arg.cols == e.arg.cols }]
+        when :coef then return "k#{coefs.index(e.arg)}"
+        when :load then return "v#{loads.index { |l| key(l) == key(e) }}"
         end
-        a = e.args.map { |x| code(x, loads, names) }
+        a = e.args.map { |x| code(x, loads, coefs) }
         t = HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max)
         case e.op
         when :min, :max then "image_#{e.op}_#{t}(#{a.join(", ")})"
         when :gt then "(#{a[0]} > #{a[1]})"
+        when :eq then "(#{a[0]} == #{a[1]})"
+        when :table then "#{@luts[e.arg]}[#{a[0]}]"
+        when :mulh then "((int16_t)(((int32_t)(int16_t)#{a[0]} * (int16_t)#{a[1]}) >> 16))"
         when :sel then "(#{a[0]} ? #{a[1]} : #{a[2]})"
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
         else "((#{t})(#{t == "int32_t" ? a.map { |x| "(int32_t)#{x}" }.join(" #{SIGN[e.op]} ") : a.join(" #{SIGN[e.op]} ")}))"
@@ -884,6 +1229,130 @@ module UopGen
 
     C
 
+    # Resampling a row. A block is the numbers of one vector of 32 bits; for each two of the sum's pixels a permutation brings them
+    # from a window of the row to where one product takes them. A block whose pixels are too far apart for that is done one by one
+    FIR = <<~'C'
+      #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+      #define IMAGE_LANES 16
+      #define IMAGE_WINDOW 64
+      #define IMAGE_REACH 128
+      #elif defined(__AVX2__)
+      #define IMAGE_LANES 4
+      #define IMAGE_WINDOW 16
+      #define IMAGE_REACH 16
+      #endif
+      // at: the first byte of the windows, -1: none. which: the bytes in it. k: the weights
+      typedef struct { int pairs; int32_t *at; uint8_t *which; int16_t *k; } image_fir;
+
+      // n: the numbers of a sum, 0: each is one pixel; size: the bytes of a pixel
+      static image_fir *image_fir_new(int w, int from, int n, int size, const int *x, const int16_t *k) {
+      #ifndef IMAGE_LANES
+        (void)w; (void)from; (void)n; (void)size; (void)x; (void)k;
+        return calloc(1, sizeof(image_fir));
+      #else
+        const int lanes = n ? IMAGE_LANES : IMAGE_WINDOW / size, pairs = n ? (n + 1) / 2 : 1, blocks = (w + lanes - 1) / lanes, wide = IMAGE_WINDOW,
+                  reach = n ? wide : IMAGE_REACH;
+        const size_t head = (sizeof(image_fir) + 63) / 64 * 64, parts = (size_t)blocks * pairs, ats = (parts * 4 * 4 + 63) / 64 * 64;
+        char *m = aligned_alloc(64, head + ats + (parts * wide * 2 + 63) / 64 * 64);
+        if (!m) return 0;
+        memset(m, 0, head + ats + (parts * wide * 2 + 63) / 64 * 64);
+        image_fir *f = (image_fir *)m;
+        f->pairs = pairs; f->at = (int32_t *)(m + head); f->which = (uint8_t *)(m + head + ats); f->k = (int16_t *)(f->which + parts * wide);
+        for (int b = 0; b < blocks; b++)
+          for (int p = 0; p < pairs; p++) {
+            const size_t i = (size_t)b * pairs + p;
+            int lo = from, hi = 0;
+            for (int j = 0; j < (n ? 2 : 1); j++)
+              for (int l = 0; l < lanes && b * lanes + l < w; l++) {
+                const int t = 2 * p + j, c = b * lanes + l;
+                if (t >= n && n) continue;
+                if (n && !k[t * w + c]) continue;
+                if (x[t * w + c] < lo) lo = x[t * w + c];
+                if (x[t * w + c] > hi) hi = x[t * w + c];
+              }
+            if (lo > hi) lo = hi = 0;
+            if (lo * size > from * size - reach) lo = from - reach / size;
+            f->at[i] = lo < 0 || (hi - lo + 1) * size > reach || (b + 1) * lanes > w ? -1 : lo;
+            if (f->at[i] < 0) { f->at[(size_t)b * pairs] = -1; continue; }
+            for (int l = 0; l < lanes; l++)
+              for (int j = 0; j < (n ? 2 : 1); j++) {
+                const int t = 2 * p + j, c = b * lanes + l;
+                const int used = !n || (t < n && k[t * w + c]);
+                const int at = used ? x[t * w + c] - lo : 0;
+                if (!n) for (int q = 0; q < size; q++) f->which[i * wide + l * size + q] = (uint8_t)(at * size + q);
+                else {
+                  // the upper byte of an 8-bit pixel is cleared by a mask, or by an index that pshufb takes for 0
+                  f->which[i * wide + 4 * l + 2 * j] = (uint8_t)(at * size);
+                  f->which[i * wide + 4 * l + 2 * j + 1] = size == 2 ? (uint8_t)(at * 2 + 1) : 0x80;
+                  f->k[i * (wide / 2) + 2 * l + j] = used ? k[t * w + c] : 0;
+                }
+              }
+          }
+        return f;
+      #endif
+      }
+
+      #define IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) { \
+          int32_t v = (BIAS); \
+          for (int j = 0; j < (N); j++) v += (int32_t)(K)[j * (W) + x] * s[(X)[j * (W) + x]]; \
+          v >>= (SHIFT); v = v < (LO) ? (LO) : v; d[x] = (D)(v > (HI) ? (HI) : v); }
+
+      #if defined(IMAGE_LANES) && IMAGE_LANES == 16
+      #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { \
+          const int32_t *at = f->at; const uint8_t *which = f->which; const int16_t *k = f->k; \
+          const __mmask64 m = sizeof(S) == 1 ? 0x5555555555555555ull : ~0ull; \
+          for (int x = 0; x < (W); x += 16, at += f->pairs, which += 64 * f->pairs, k += 32 * f->pairs) { \
+            if (*at < 0) { const int e = x + 16 < (W) ? x + 16 : (W); for (int b = x; b < e; b++) { const int x = b; IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) } continue; } \
+            __m512i v = _mm512_set1_epi32(BIAS); \
+            for (int p = 0; p < ((N) + 1) / 2; p++) \
+              v = _mm512_add_epi32(v, _mm512_madd_epi16(_mm512_maskz_permutexvar_epi8(m, _mm512_load_si512(which + 64 * p), \
+                                                                                      _mm512_loadu_si512(s + at[p])), _mm512_load_si512(k + 32 * p))); \
+            v = _mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32(v, SHIFT), _mm512_set1_epi32(LO)), _mm512_set1_epi32(HI)); \
+            if (sizeof(D) == 1) _mm_storeu_si128((__m128i *)(d + x), _mm512_cvtepi32_epi8(v)); \
+            else if (sizeof(D) == 2) _mm256_storeu_si256((__m256i *)(d + x), _mm512_cvtepi32_epi16(v)); \
+            else _mm512_storeu_si512(d + x, v); \
+          } }
+      #elif defined(IMAGE_LANES)
+      #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { \
+          const int32_t *at = f->at; const uint8_t *which = f->which; const int16_t *k = f->k; \
+          const int q = f->pairs; \
+          for (int x = 0; x < (W); x += 8, at += 2 * q, which += 32 * q, k += 16 * q) { \
+            if (*at < 0 || x + 8 > (W) || at[q] < 0) { \
+              const int e = x + 8 < (W) ? x + 8 : (W); for (int b = x; b < e; b++) { const int x = b; IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) } continue; } \
+            __m256i v = _mm256_set1_epi32(BIAS); \
+            for (int p = 0; p < ((N) + 1) / 2; p++) { \
+              const __m256i r = _mm256_loadu2_m128i((const __m128i *)(s + at[q + p]), (const __m128i *)(s + at[p])); \
+              const __m256i i = _mm256_loadu2_m128i((const __m128i *)(which + 16 * (q + p)), (const __m128i *)(which + 16 * p)); \
+              const __m256i c = _mm256_loadu2_m128i((const __m128i *)(k + 8 * (q + p)), (const __m128i *)(k + 8 * p)); \
+              v = _mm256_add_epi32(v, _mm256_madd_epi16(_mm256_shuffle_epi8(r, i), c)); \
+            } \
+            v = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(v, SHIFT), _mm256_set1_epi32(LO)), _mm256_set1_epi32(HI)); \
+            int32_t t[8]; \
+            if (sizeof(D) == 4) _mm256_storeu_si256((__m256i *)(d + x), v); \
+            else { _mm256_storeu_si256((__m256i *)t, v); for (int l = 0; l < 8; l++) d[x + l] = (D)t[l]; } \
+          } }
+      #else
+      #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { (void)f; for (int x = 0; x < (W); x++) IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) }
+      #endif
+
+      #if defined(IMAGE_LANES)
+      #if IMAGE_LANES == 16
+      #define IMAGE_MOVE(D, A, I) _mm512_storeu_si512(D, _mm512_permutex2var_epi8(_mm512_loadu_si512(A), _mm512_load_si512(I), _mm512_loadu_si512((const char *)(A) + 64)))
+      #else
+      #define IMAGE_MOVE(D, A, I) _mm_storeu_si128((__m128i *)(D), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(A)), _mm_load_si128((const __m128i *)(I))))
+      #endif
+      #define IMAGE_PICK(D, W, X) { \
+          const int n = IMAGE_WINDOW / (int)sizeof(D); \
+          for (int x = 0, b = 0; x < (W); x += n, b++) { \
+            if (f->at[b] >= 0) IMAGE_MOVE(d + x, s + f->at[b], f->which + (size_t)b * IMAGE_WINDOW); \
+            else for (int e = x; e < x + n && e < (W); e++) d[e] = s[(X)[e]]; \
+          } }
+      #else
+      #define IMAGE_PICK(D, W, X) { (void)f; for (int x = 0; x < (W); x++) d[x] = s[(X)[x]]; }
+      #endif
+
+    C
+
     API = <<~C
       typedef struct { int threads; C **c; void *temp[%<temps>d + 1]; } image_plan;
 
@@ -916,7 +1385,7 @@ module UopGen
         return 0;
       }
 
-      // The planes in the order of the model's inputs and outputs, without gaps between the rows
+      // The images in the order of the model's inputs and outputs, without gaps between the rows
       void image_run(image_plan *p, const uint8_t *const in[%<inputs>d], uint8_t *const out[%<outputs>d]) {
         #pragma omp parallel num_threads(p->threads)
         {

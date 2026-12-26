@@ -37,9 +37,9 @@ def median_ms(f, n):
     return float(np.median(out)) * 1e3
 
 
-def ffmpeg_ms(chain):
+def ffmpeg_ms(chain, fmt="gray", after="null"):
     cmd = [os.environ.get("FFMPEG", "ffmpeg"), "-hide_banner", "-filter_threads", str(THREADS), "-f", "lavfi", "-i",
-           f"testsrc2=s={W}x{H}:r=60:d=0.7", "-vf", f"format=gray,bench=start,{chain},bench=stop", "-f", "null", "-"]
+           f"testsrc2=s={W}x{H}:r=60:d=0.7", "-vf", f"format={fmt},bench=start,{chain},{after},bench=stop", "-f", "null", "-"]
     err = subprocess.run(cmd, capture_output=True, text=True, check=True).stderr
     return float(re.findall(r"avg:([0-9.]+)", err)[-1]) * 1e3
 
@@ -116,6 +116,44 @@ def main():
         assert all(np.array_equal(f(cv2, *images), g) for g in [s.run(None, feed)[0][0, 0], *(c(*images) for c in codes)]), name
         cv, o, *c = (median_ms(g, 25) for g in (lambda: f(cv2, *images), lambda: s.run(None, feed), *(functools.partial(c, *images) for c in codes)))
         print(f"{name:52s} {'':8s} {cv:8.2f} {o:8.2f} {c[0]:8.3f}  {c[1]:8.3f} {c[2]:7.3f} {o / c[0]:9.1f}x", flush=True)
+    colours_and_sizes(cv2, x)
+
+
+def colours_and_sizes(cv2, x):
+    import vision_cv
+    import vision_ffmpeg
+
+    def row(name, model, images, want, ff=None, cv=None):
+        codes = [vision_host.load(model, THREADS), vision_host.load(model, 1), vision_host.load(model, THREADS, ["-O3", "-mavx2", "-fopenmp"])]
+        s = session(model)
+        feed = {i.name: v[None, None] if v.ndim == 2 else v[None] for i, v in zip(s.get_inputs(), images)}
+        for c in codes:
+            got = c(*images)
+            assert np.array_equal(np.concatenate([g.ravel() for g in (got if isinstance(got, tuple) else (got,))]), want), name
+        o, *c = (median_ms(g, 15) for g in (lambda: s.run(None, feed), *(functools.partial(c, *images) for c in codes)))
+        a, v = ff() if ff else None, median_ms(cv, 25) if cv else None
+        a, v = (f"{t:.2f}" if t else "-" for t in (a, v))
+        print(f"{name:52s} {a:>8s} {v:>8s} {o:8.2f} {c[0]:8.3f}  {c[1]:8.3f} {c[2]:7.3f} {o / c[0]:9.1f}x", flush=True)
+
+    print(f"\n{'colours and sizes':52s} {'ffmpeg':>8s} {'OpenCV':>8s} {'ONNX':>8s}     code  1 thread    AVX2  ONNX/code")
+    rng = np.random.default_rng(1)
+    for fmt, chain, then in (("yuv420p", "scale=1280:720", "yuv420p"), ("yuv420p", "scale=1280:720:flags=bilinear", "yuv420p"),
+                             ("yuv420p", "scale=3840:2160", "yuv420p"), ("yuv420p", "scale=640:360:flags=area", "yuv420p"),
+                             ("yuv420p", "scale=1280:720:flags=lanczos+accurate_rnd", "yuv420p"), ("yuv420p", "scale", "rgb24"),
+                             ("gbrp", "scale", "yuv420p"), ("yuv420p", "scale=1280:720", "gbrp")):
+        images = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, W, H).shape()]
+        cmd = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{W}x{H}", "-i", "-", "-vf", f"{chain},format={then}", "-f", "rawvideo", "-"]
+        want = subprocess.run([os.environ.get("FFMPEG", "ffmpeg"), *cmd[1:]], input=b"".join(i.tobytes() for i in images), capture_output=True, check=True).stdout
+        row(f"{fmt} {chain} {then}", vision_ffmpeg.to_model(cmd), images, np.frombuffer(want, np.uint8), lambda: ffmpeg_ms(chain, fmt, f"format={then}"))
+    b = rng.integers(0, 256, (H, W, 3), dtype=np.uint8)
+    for name, i, f in (("BGR2GRAY", b, lambda cv, a: cv.cvtColor(a, cv.COLOR_BGR2GRAY)), ("BGR2YCrCb", b, lambda cv, a: cv.cvtColor(a, cv.COLOR_BGR2YCrCb)),
+                       ("YCrCb2BGR", b, lambda cv, a: cv.cvtColor(a, cv.COLOR_YCrCb2BGR)), ("BGR2HSV", b, lambda cv, a: cv.cvtColor(a, cv.COLOR_BGR2HSV)),
+                       ("resize to 1280x720", x, lambda cv, a: cv.resize(a, (1280, 720))), ("resize to 3840x2160", x, lambda cv, a: cv.resize(a, (3840, 2160))),
+                       ("resize to 640x360, INTER_AREA", x, lambda cv, a: cv.resize(a, (640, 360), interpolation=cv.INTER_AREA)),
+                       ("resize to 1280x720, INTER_NEAREST", x, lambda cv, a: cv.resize(a, (1280, 720), interpolation=cv.INTER_NEAREST)),
+                       ("resize to 1280x720, 3 channels", b, lambda cv, a: cv.resize(a, (1280, 720))),
+                       ("BGR2GRAY, resize to 1280x720, GaussianBlur 5", b, lambda cv, a: cv.GaussianBlur(cv.resize(cv.cvtColor(a, cv.COLOR_BGR2GRAY), (1280, 720)), (5, 5), 0))):
+        row(name, vision_cv.trace(functools.partial(f, vision_cv), i.shape), [i], f(cv2, i).ravel(), cv=lambda: f(cv2, i))
 
 
 if __name__ == "__main__":

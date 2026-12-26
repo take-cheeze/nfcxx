@@ -4,7 +4,7 @@
     vision_host.py MODEL.onnx -o kernel.c        the C program (docs/notes/uop-host-image.md)
     vision_host.py MODEL.onnx -o kernel.so       compiled for this machine
 
-    run = vision_host.load(model, threads=4)     from Python: images in, images out, arrays of shape [H, W]
+    run = vision_host.load(model, threads=4)     from Python: images in, images out, arrays of shape [H, W] or [H, W, 3]
 """
 import argparse
 import ctypes
@@ -45,7 +45,9 @@ class load:  # noqa: N801
     def __init__(self, model, threads=None, flags=None):
         self.plan = None
         self.source = render(model)
-        size = lambda v: tuple(d.dim_value for d in v.type.tensor_type.shape.dim)[2:]  # noqa: E731
+        def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, 3] of three
+            d = tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
+            return d[2:] if d[1] == 1 else d[1:]
         const = {t.name for t in model.graph.initializer}
         self.inputs = [size(v) for v in model.graph.input if v.name not in const]
         self.outputs = [size(v) for v in model.graph.output]

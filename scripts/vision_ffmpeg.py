@@ -7,9 +7,13 @@
         --like FFMPEG   the edges and the rdiv of `convolution` as this program has them (default: the source of 6.1.1)
 
 The model has an input and an output of [1, 1, H, W] for each plane: x and y for gray, else x0, x1, x2 and y0, y1, y2 in
-ffmpeg's order (Y U V; G B R). It takes the frames as the filters get them: decoded, and converted by a `format` that the
-filters begin with. What would make other pixels than the model is refused, by name: filters and options that are not
-known here, a conversion, a scaling, an expression that depends on time.
+ffmpeg's order (Y U V; G B R); rgb24 and bgr24 frames are one image [1, H, W, 3]. It takes the frames as they are decoded,
+in the format that the command names, or if it names none in the first `format` of the filters.
+
+`scale`, a `format` that converts, and the output's -s and -pix_fmt are nfcxx.ffmpeg::scale, with -sws_flags. A frame that
+a decoder marks as of the full range, or of another matrix than BT.601, needs in_range and in_color_matrix in `scale`: the
+command does not show such marks. What would make other pixels than the model is refused, by name: filters and options that
+are not known here, an expression that depends on time.
 """
 import argparse
 import math
@@ -19,14 +23,17 @@ import subprocess
 import sys
 
 import numpy as np
-from onnx import helper
+from onnx import TensorProto, helper
 
 import vision_onnx
+import vision_swscale
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
            "yuv420p": ([(0, 0), (1, 1), (1, 1)], "yuv", True), "yuv422p": ([(0, 0), (1, 0), (1, 0)], "yuv", True),
-           "yuv444p": ([(0, 0)] * 3, "yuv", True), "yuv440p": ([(0, 0), (0, 1), (0, 1)], "yuv", True)}
+           "yuv444p": ([(0, 0)] * 3, "yuv", True), "yuv440p": ([(0, 0), (0, 1), (0, 1)], "yuv", True),
+           "rgb24": ([(0, 0)] * 3, "rgb", False), "bgr24": ([(0, 0)] * 3, "bgr", False)}
+RGB, PACKED = ("gbrp", "rgb24", "bgr24"), ("rgb24", "bgr24")
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
 
@@ -264,7 +271,15 @@ def _options(name, args, order, constants=None):
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
 
 class Frame:
+    """What the filters so far make of a frame: `nodes` that end in the planes `names`, then `lines` for each plane."""
+
     def __init__(self, fmt, w, h):
+        self.first = (fmt, w, h)
+        self.nodes, self.count, self.full = [], 0, None  # full: the range that the last `scale` marked the frame with
+        self._be(fmt, w, h)
+        self.names = _names("x", len(self.sub))
+
+    def _be(self, fmt, w, h):
         self.fmt, self.w, self.h = ALIAS.get(fmt, fmt), w, h
         self.sub, self.comps, self.limited = FORMATS[fmt]
         self.lines = [[] for _ in self.sub]
@@ -273,9 +288,53 @@ class Frame:
         sw, sh = self.sub[p]
         return -(-self.h >> sh), -(-self.w >> sw)
 
+    def shape(self):
+        """The shape of a frame as an array, for a packed format; else one for each plane."""
+        return [(self.h, self.w, 3)] if self.fmt in PACKED else [self.size(p) for p in range(len(self.sub))]
+
     def all(self, *lines):
         for own in self.lines:
             own += lines
+
+    def _name(self):
+        self.count += 1
+        return f"t{self.count}"
+
+    def flush(self):
+        """The planes' lines as nodes."""
+        for p, lines in enumerate(self.lines):
+            for line in lines:
+                out = self._name()
+                node = vision_onnx.node_of(line, self.names[p], out)
+                if node.op_type == "LUT":
+                    node = vision_onnx.custom_node(vision_onnx.FF, "lut", self.names[p], out, table=list(node.attribute[0].ints))
+                self.nodes.append(node)
+                self.names[p] = out
+        self.lines = [[] for _ in self.sub]
+
+    def scale(self, fmt, w, h, flags, **more):
+        """more: in_range and out_range (None, or 1 for full), in_matrix and out_matrix (None: not given), params"""
+        o = {"in_range": None, "out_range": None, "in_matrix": "auto", "out_matrix": None, "params": [math.nan] * 2} | more
+        if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
+            return
+        self.flush()
+        grey = self.fmt == "gray"
+        source = next(int(v) for v in (o["in_range"], self.full, grey) if v is not None)
+        if grey and not source:
+            raise ValueError("scale: gray frames of the limited range")
+        full = int(fmt == "gray") if o["out_range"] is None else o["out_range"]
+        outs = [self._name() for _ in FORMATS[fmt][0]]
+        self.nodes.append(vision_onnx.custom_node(
+            vision_onnx.FF, "scale", self.names, outs, width=w, height=h, flags="+".join(sorted(vision_swscale.parse_flags(flags))),
+            in_format=self.fmt, out_format=fmt, in_range=source, out_range=full, in_matrix=o["in_matrix"],
+            out_matrix=o["out_matrix"] or o["in_matrix"], params=o["params"]))
+        self.names = outs
+        self._be(fmt, w, h)
+        self.full = bool(full)
+
+
+def _names(v, n):
+    return [v] if n == 1 else [f"{v}{p}" for p in range(n)]
 
 
 def _table(values):
@@ -288,9 +347,16 @@ def _integer(d, what):
     return d
 
 
+def _planar(f, name):
+    if f.fmt in PACKED:
+        raise ValueError(f"{name} would convert {f.fmt}")
+
+
 def _negate(f, args, _):
     o = _options("negate", args, ["components", "negate_alpha"])
     rgb = f.fmt == "gbrp"
+    if "components" in o:
+        _planar(f, "negate of some components")
     flags = {c: i for i, c in enumerate("yuv")} | {c: "gbr".index(c) for c in "rgb"}
     if "components" in o:
         names = o["components"].split("+")
@@ -316,7 +382,7 @@ def _lut(f, args, _):
         return scaled(e, 4.5 * v if v < 0.018 else 1.099 * math.pow(v, 1.0 / g) - 0.099)
     funcs = {"gammaval": lambda e, g: scaled(e, math.pow(level(e), g)), "gammaval709": bt709}
     for p in range(len(f.lines)):
-        comp = {"g": 1, "b": 2, "r": 0}[f.comps[p]] if f.fmt == "gbrp" else p
+        comp = "rgb".index(f.comps[p]) if f.fmt in RGB else p
         text = o.get(["c0", "c1", "c2"][comp], "clipval")
         e = Expression(text, ("w", "h", "val", "maxval", "minval", "negval", "clipval"), funcs)
         lo, hi = (16, 240 if p else 235) if f.limited else (0, 255)
@@ -330,6 +396,7 @@ def _lut(f, args, _):
 
 
 def _limiter(f, args, _):
+    _planar(f, "limiter")
     o = _options("limiter", args, ["min", "max", "planes"])
     lo, hi, planes = (int(_number(o.get(k, d))) for k, d in (("min", "0"), ("max", "65535"), ("planes", "15")))
     lo, hi = min(lo, 255), min(hi, 255)
@@ -394,6 +461,7 @@ def _crop(f, args, _):
 
 
 def _convolution(f, args, like):
+    _planar(f, "convolution")
     o = _options("convolution", args, [f"{p}{k}" for k in ("m", "rdiv", "bias", "mode") for p in range(4)])
     border, reads_rdiv = like
     for p, own in enumerate(f.lines):
@@ -418,6 +486,7 @@ def _convolution(f, args, like):
 
 def _neighbour(line):
     def add(f, args, _):
+        _planar(f, line[3:])
         o = _options(line[3:], args, ["coordinates", *(f"threshold{i}" for i in range(4))])
         if _number(o.get("coordinates", "255")) != 255:
             raise ValueError("only all 8 coordinates")
@@ -431,28 +500,109 @@ def _neighbour(line):
     return add
 
 
+_SCALE = ["w/width", "h/height", "flags", "interl", "size/s", "in_color_matrix", "out_color_matrix", "in_range", "out_range",
+          "force_original_aspect_ratio", "force_divisible_by", "param0", "param1", "eval"]
+_RANGES = dict.fromkeys(("auto", "unknown", "0"), None) | dict.fromkeys(("full", "jpeg", "pc", "2"), 1) | dict.fromkeys(("limited", "mpeg", "tv", "1"), 0)
+
+
+def _near(a, b, c):
+    """av_rescale: a * b / c, halves away from 0."""
+    return (a * b + c // 2) // c
+
+
+def _scale(f, args, flags, fmt):
+    """fmt: the pixel format that what follows wants."""
+    o = _options("scale", args, _SCALE)
+    if o.get("interl", "0") not in ("0", "false", "no", "off") or o.get("eval", "init") not in ("init", "0"):
+        raise ValueError("scale: only frames that are not interlaced, and eval=init")
+    if "w" in o and "h" not in o and "size" not in o:
+        o["size"] = o.pop("w")
+    if "size" in o:
+        if "w" in o or "h" in o:
+            raise ValueError("scale: a size, and a width or a height")
+        o["w"], o["h"] = map(str, parse_size(o["size"]))
+    sub, to = (tuple(max(s[i] for s in FORMATS[x][0]) for i in (0, 1)) for x in (f.fmt, fmt))
+    env = dict.fromkeys(("out_w", "ow", "out_h", "oh"), float(-2 ** 31))
+    env |= {"in_w": f.w, "iw": f.w, "in_h": f.h, "ih": f.h, "a": f.w / f.h, "hsub": 1 << sub[0], "vsub": 1 << sub[1],
+            "ohsub": 1 << to[0], "ovsub": 1 << to[1]}
+    ew, eh = Expression(o.get("w", "iw"), env), Expression(o.get("h", "ih"), env)
+
+    def let(names, e, else_):
+        v = int(_integer(e(env), "scale: a size")) or else_
+        env.update(dict.fromkeys(names, float(v)))
+        return v
+    let(("out_w", "ow"), ew, f.w)
+    h = let(("out_h", "oh"), eh, f.h)
+    w = let(("out_w", "ow"), ew, f.w)
+    by_w, by_h = max(-w, 1), max(-h, 1)
+    if w < 0 and h < 0:
+        w, h = f.w, f.h
+    if w < 0:
+        w = _near(h, f.w, f.h * by_w) * by_w
+    if h < 0:
+        h = _near(w, f.h, f.w * by_h) * by_h
+    keep, by = o.get("force_original_aspect_ratio", "0"), int(_number(o.get("force_divisible_by", "1")))
+    keep = {"disable": "0", "decrease": "1", "increase": "2"}.get(keep, keep)
+    if keep not in ("0", "1", "2") or not 1 <= by <= 256:
+        raise ValueError("scale: force_original_aspect_ratio or force_divisible_by")
+    if keep != "0":
+        fit = _near(h, f.w, f.h * by) * by, _near(w, f.h, f.w * by) * by
+        w, h = (min if keep == "1" else max)(fit[0], w), (min if keep == "1" else max)(fit[1], h)
+        up = by - 1 if keep == "2" else 0
+        w, h = (w + up) // by * by, (h + up) // by * by
+    ranges = {}
+    for k in ("in_range", "out_range"):
+        if o.get(k, "auto") not in _RANGES:
+            raise ValueError(f"scale: {k}={o[k]}")
+        ranges[k] = _RANGES[o.get(k, "auto")]
+    for k in ("in_color_matrix", "out_color_matrix"):
+        if k in o and o[k] not in vision_swscale.MATRICES:
+            raise ValueError(f"scale: {k}={o[k]}")
+    if w < 1 or h < 1 or w * h > 2 ** 28:
+        raise ValueError(f"scale to {w}x{h}")
+    f.scale(fmt, w, h, o.get("flags", flags), **ranges, in_matrix=o.get("in_color_matrix", "auto"), out_matrix=o.get("out_color_matrix"),
+            params=[_number(o[k]) if k in o else math.nan for k in ("param0", "param1")])
+
+
 FILTERS = {"negate": _negate, "lut": _lut, "lutyuv": _lut, "lutrgb": _lut, "limiter": _limiter, "hflip": _plain("hflip"),
            "vflip": _plain("vflip"), "transpose": _transpose, "crop": _crop, "convolution": _convolution,
            "erosion": _neighbour("ff.erosion"), "dilation": _neighbour("ff.dilation"), "null": _plain(), "copy": _plain()}
 
 
-def filters(text, w=None, h=None, fmt=None, like=("ffmpeg", False)):
-    """A filter graph's text -> the Frame it answers, for frames of w x h in the pixel format fmt."""
-    chain, frame = parse_graph(text) if text else [], None
-    for name, args in chain:
+def _format(name, args, now):
+    """The pixel format that a `format` leaves frames of the format `now` in."""
+    o = _options(name, args, ["pix_fmts"])
+    fmts = [ALIAS.get(v, v) for v in o.get("pix_fmts", "").split("|")]
+    if name == "noformat" or (now not in fmts and len(fmts) != 1):
+        raise ValueError(f"{name}={args} chooses what to convert {now or 'the frames'} to")
+    fmt = now if now in fmts else fmts[0]
+    if fmt not in FORMATS:
+        raise ValueError(f"the pixel format {fmt} is not supported (there are {', '.join(FORMATS)})")
+    return fmt
+
+
+def filters(text, w=None, h=None, fmt=None, like=("ffmpeg", False), after=(), flags=""):
+    """A filter graph's text -> the Frame it answers, for frames of w x h in the pixel format fmt.
+    after: more filters [(name, arguments)]; flags: -sws_flags."""
+    chain, frame = [*(parse_graph(text) if text else []), *after], None
+    for i, (name, args) in enumerate(chain):
         if name in ("format", "noformat"):
-            o = _options(name, args, ["pix_fmts"])
-            fmts = [ALIAS.get(v, v) for v in o.get("pix_fmts", "").split("|")]
-            now = frame.fmt if frame else fmt
-            if name == "noformat" or (now and now not in fmts) or (not now and len(fmts) != 1):
-                raise ValueError(f"{name}={args} would convert {now or 'the frames'}")
-            fmt = now or fmts[0]
+            if frame is None and fmt is None:
+                fmt = _format(name, args, None)
+                continue
+            frame = frame or _frame(fmt, w, h)
+            frame.scale(_format(name, args, frame.fmt), frame.w, frame.h, flags)
             continue
         if frame is None:
             frame = _frame(fmt, w, h)
+        if name == "scale":  # it converts to what the next `format` wants, if no other `scale` can
+            until = next((n for n, _ in chain[i + 1:] if n in ("format", "noformat", "scale")), None)
+            args_ = next((a for n, a in chain[i + 1:] if n == until), "")
+            _scale(frame, args, flags, frame.fmt if until in (None, "scale") else _format(until, args_, frame.fmt))
+            continue
         if name not in FILTERS:
-            raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(FILTERS))})")
-        if name == {"yuv": "lutrgb", "rgb": "lutyuv"}["rgb" if frame.fmt == "gbrp" else "yuv"] or (name == "lutyuv" and frame.fmt == "gray"):
+            raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted([*FILTERS, 'format', 'scale']))})")
+        if name == {"yuv": "lutrgb", "rgb": "lutyuv"}["rgb" if frame.fmt in RGB else "yuv"] or (name == "lutyuv" and frame.fmt == "gray"):
             raise ValueError(f"{name} would convert {frame.fmt}")
         try:
             FILTERS[name](frame, args, like)
@@ -477,7 +627,8 @@ def _frame(fmt, w, h):
 SWITCHES = "y n hide_banner nostdin stats nostats an sn dn shortest re noautorotate".split()
 VALUES = """v loglevel c codec c:v codec:v vcodec c:a codec:a acodec b b:v b:a crf q q:v qp preset tune profile:v level g bf threads
 filter_threads filter_complex_threads f r framerate ss t to frames frames:v vframes loop stream_loop movflags map metadata
-benchmark_format fps_mode vsync color_range colorspace color_primaries color_trc""".split()
+benchmark_format fps_mode vsync""".split()
+MARKS = "color_range colorspace color_primaries color_trc".split()  # of the output: they are written, not applied
 SIZES = {"qcif": "176x144", "cif": "352x288", "vga": "640x480", "svga": "800x600", "xga": "1024x768", "hd480": "852x480",
          "hd720": "1280x720", "hd1080": "1920x1080", "uhd2160": "3840x2160"}
 
@@ -490,12 +641,13 @@ def parse_size(text):
 
 
 def parse_command(command):
-    """An ffmpeg command, as text or as arguments -> {"graph", "size", "pix_fmt"} (None: it does not say)."""
+    """An ffmpeg command, as text or as arguments -> {"graph", "size", "pix_fmt"} (None: it does not say), "after": the
+    filters that the output's -s and -pix_fmt are, and "flags"."""
     args = shlex.split(command) if isinstance(command, str) else list(command)
     if args and re.search(r"(^|/)ffmpeg[^/]*$", args[0]) and not args[0].startswith("-"):
         args = args[1:]
-    got, before, inp, outs = {"graph": "", "size": None, "pix_fmt": None}, True, None, 0
-    out_fmt = None
+    got, before, inp, outs = {"graph": "", "size": None, "pix_fmt": None, "flags": ""}, True, None, 0
+    out_fmt = out_size = simple = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -520,11 +672,16 @@ def parse_command(command):
                 raise ValueError(f"{a} is not for the output")
             if got["graph"]:
                 raise ValueError("filters given twice")
-            got["graph"] = value
+            got["graph"], simple = value, name.startswith(("vf", "filter:"))
         elif name in ("s", "video_size", "s:v"):
-            if not before:
-                raise ValueError(f"{a} for the output scales the frames")
-            got["size"] = parse_size(value)
+            if before:
+                got["size"] = parse_size(value)
+            else:
+                out_size = parse_size(value)
+        elif name == "sws_flags" and not before:
+            got["flags"] = value
+        elif name in MARKS and not before:
+            pass
         elif name in ("pix_fmt", "pixel_format"):
             if before:
                 got["pix_fmt"] = ALIAS.get(value, value)
@@ -539,7 +696,10 @@ def parse_command(command):
     m = re.search(r"(?:^|[=:])(?:s|size)=(\w+)", inp)
     if got["size"] is None and m and "=" in inp:  # a source of lavfi
         got["size"] = parse_size(m[1])
-    return got | {"out_fmt": out_fmt}
+    if got["flags"] and got["graph"] and not simple:
+        raise ValueError("-sws_flags with -filter_complex")
+    after = [("scale", "%d:%d" % out_size)] if out_size else []
+    return got | {"after": after + ([("format", out_fmt)] if out_fmt else [])}
 
 
 def to_model(command, size=None, custom=False, like=("ffmpeg", False)):
@@ -548,28 +708,33 @@ def to_model(command, size=None, custom=False, like=("ffmpeg", False)):
     if size and c["size"] and tuple(size) != c["size"]:
         raise ValueError(f"the command's size is {c['size'][0]}x{c['size'][1]}")
     w, h = c["size"] or size or (None, None)
-    frame = filters(c["graph"], w, h, c["pix_fmt"], like)
-    if c["out_fmt"] not in (None, frame.fmt):
-        raise ValueError(f"-pix_fmt {c['out_fmt']} converts the filters' {frame.fmt}")
-    return frame_model(frame, w, h, custom)
+    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"]), custom)
 
 
-def frame_model(frame, w, h, custom=False):
-    first, n = Frame(frame.fmt, w, h), len(frame.lines)
-    nodes, ins, outs = [], [], []
-    for p, lines in enumerate(frame.lines):
-        x, y = ("x", "y") if n == 1 else (f"x{p}", f"y{p}")
-        ins.append(vision_onnx.image(x, first.size(p)))
-        outs.append(vision_onnx.image(y, frame.size(p)))
-        names = [x, *(f"{y}_{i}" for i in range(1, len(lines))), y]
-        for i, line in enumerate(lines):
-            node = vision_onnx.node_of(line, names[i], names[i + 1])
-            if node.op_type == "LUT":
-                node = vision_onnx.custom_node(vision_onnx.FF, "lut", names[i], names[i + 1], table=list(node.attribute[0].ints))
-            nodes.append(node)
-        if not lines:
-            nodes.append(helper.make_node("Identity", [x], [y]))
-    graph = helper.make_graph(nodes, "ffmpeg", ins, outs)
+def frame_model(frame, custom=False):
+    first = Frame(*frame.first)
+    frame.flush()
+
+    def ends(f, v):
+        if f.fmt in PACKED:
+            return [helper.make_tensor_value_info(v, TensorProto.UINT8, [1, f.h, f.w, 3])]
+        return [vision_onnx.image(n, f.size(p)) for p, n in enumerate(_names(v, len(f.sub)))]
+    outs, nodes = _names("y", len(frame.sub)), list(frame.nodes)
+    made, new = {o for n in nodes for o in n.output}, {}
+    for name, out in zip(frame.names, outs):
+        if name in made and name not in new:
+            new[name] = out
+        else:
+            nodes.append(helper.make_node("Identity", [name], [out]))
+    for n in nodes:
+        n.input[:] = [new.get(i, i) for i in n.input]
+        n.output[:] = [new.get(o, o) for o in n.output]
+    if first.fmt in PACKED:  # [1, H, W, 3] -> three planes
+        nodes = [helper.make_node("Transpose", ["x"], ["x_planes"], perm=[0, 3, 1, 2]),
+                 helper.make_node("Split", ["x_planes"], _names("x", 3), axis=1, num_outputs=3)] + nodes
+    if frame.fmt in PACKED:
+        nodes += [helper.make_node("Concat", outs, ["y_planes"], axis=1), helper.make_node("Transpose", ["y_planes"], ["y"], perm=[0, 2, 3, 1])]
+    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x"), ends(frame, "y"))
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     return (vision_onnx.define if custom else vision_onnx.lower)(model)
 

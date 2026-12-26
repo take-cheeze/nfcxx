@@ -5,7 +5,7 @@
 # and by nfcxx's (LeanPathB -> lean_lower -> QBE, as a library), and must agree. Then check.py compares what the models
 # compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
-# front.py compares the models of ffmpeg commands and of traced OpenCV functions with those programs, and the code that
+# front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
 # scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.

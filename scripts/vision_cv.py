@@ -10,10 +10,13 @@
     model = cv2.trace(edges, (1080, 1920), custom=True)    # nodes of nfcxx.opencv, with their definitions
     fast = cv2.jit(edges)                                  # fast(numpy image): compiled for its size at the first call
 
-The functions have OpenCV's names, arguments and results, bit for bit, for 8-bit images of one channel. An argument for
-which that is not so is refused with a ValueError. A function of one image is a node of a custom domain, whose lowering is
-proved (lean/Vision); one of two images is written in standard operators here, and tested on every pair of pixels.
-An Image can also be cut (`img[10:50, 20:]`), mirrored (`img[::-1]`), and has `~img`, `img.T` and `img.shape`.
+The functions have OpenCV's names, arguments and results, bit for bit, for 8-bit images of one or three channels (a shape
+of (rows, columns, 3); in the model [1, rows, columns, 3]). An argument for which that is not so is refused with a
+ValueError. A function of one image is a node of a custom domain, whose lowering is proved (lean/Vision), but for cvtColor,
+inRange and resize: those (scripts/vision_resize.py) and the functions of two images are written in standard operators and
+tested, the latter on every pair of pixels, cvtColor on every colour.
+An Image can also be cut (`img[10:50, 20:]`), mirrored (`img[::-1]`), and has `~img`, `img.T` and `img.shape`; of three
+channels, `img[..., 0]` is one of them.
 """
 import builtins
 
@@ -21,6 +24,7 @@ import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
 import vision_onnx
+import vision_resize
 
 BORDER_CONSTANT, BORDER_REPLICATE, BORDER_REFLECT, BORDER_WRAP, BORDER_REFLECT_101 = 0, 1, 2, 3, 4
 BORDER_REFLECT101 = BORDER_DEFAULT = BORDER_REFLECT_101
@@ -29,6 +33,12 @@ MORPH_ERODE, MORPH_DILATE, MORPH_OPEN, MORPH_CLOSE, MORPH_GRADIENT, MORPH_TOPHAT
 MORPH_RECT = 0
 ROTATE_90_CLOCKWISE, ROTATE_180, ROTATE_90_COUNTERCLOCKWISE = range(3)
 _BORDERS = {BORDER_REPLICATE: "replicate", BORDER_REFLECT: "reflect", BORDER_WRAP: "wrap", BORDER_REFLECT_101: "reflect101"}
+INTER_NEAREST, INTER_LINEAR, INTER_CUBIC, INTER_AREA, INTER_LANCZOS4, INTER_LINEAR_EXACT, INTER_NEAREST_EXACT = range(7)
+_INTER = {v: k for k, v in globals().items() if k.startswith("INTER_")}
+_COLOURS = {"BGR2GRAY": 6, "RGB2GRAY": 7, "GRAY2BGR": 8, "BGR2RGB": 4, "BGR2YCrCb": 36, "RGB2YCrCb": 37, "YCrCb2BGR": 38, "YCrCb2RGB": 39,
+            "BGR2HSV": 40, "RGB2HSV": 41, "BGR2HSV_FULL": 66, "RGB2HSV_FULL": 67, "BGR2YUV": 82, "RGB2YUV": 83, "YUV2BGR": 84, "YUV2RGB": 85}
+globals().update({"COLOR_" + k: v for k, v in _COLOURS.items()})
+COLOR_GRAY2RGB, COLOR_RGB2BGR = 8, 4
 _THRESH = ("binary", "binary_inv", "trunc", "tozero", "tozero_inv")
 
 
@@ -51,16 +61,32 @@ class _Graph:
 
 
 class Image:
-    """An image of a function being traced. shape: (rows, columns)."""
-    dtype, ndim = np.dtype(np.uint8), 2
+    """An image of a function being traced. names: of its planes, one for each channel. shape: (rows, columns), or
+    (rows, columns, 3)."""
+    dtype = np.dtype(np.uint8)
 
-    def __init__(self, graph, name, shape):
-        self.graph, self.name, self.shape = graph, name, tuple(int(v) for v in shape)
+    def __init__(self, graph, names, size):
+        self.graph, self.names, self.size = graph, [names] if isinstance(names, str) else list(names), tuple(int(v) for v in size[:2])
 
-    def _node(self, name, shape=None, domain=vision_onnx.CV, **attrs):
-        out = self.graph.name()
-        self.graph.nodes.append(vision_onnx.custom_node(domain, name, self.name, out, **attrs))
-        return Image(self.graph, out, shape or self.shape)
+    @property
+    def shape(self):
+        return self.size if len(self.names) == 1 else (*self.size, len(self.names))
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def _node(self, name, size=None, domain=vision_onnx.CV, **attrs):
+        """The operator on each plane."""
+        outs = [self.graph.name() for _ in self.names]
+        self.graph.nodes += [vision_onnx.custom_node(domain, name, i, o, **attrs) for i, o in zip(self.names, outs)]
+        return Image(self.graph, outs, size or self.size)
+
+    def _whole(self, name, channels, **attrs):
+        """The operator on all planes at once."""
+        outs = [self.graph.name() for _ in range(channels)]
+        self.graph.nodes.append(vision_onnx.custom_node(vision_onnx.CV, name, self.names, outs, **attrs))
+        return Image(self.graph, outs, self.size)
 
     def _lut(self, values):
         return self._node("LUT", table=[int(v) for v in values])
@@ -77,10 +103,14 @@ class Image:
 
     def __getitem__(self, key):
         key = key if isinstance(key, tuple) else (key, slice(None))
+        if len(self.names) > 1 and len(key) in (2, 3) and isinstance(key[-1], (int, np.integer)) and (key[0] is Ellipsis or len(key) == 3):
+            _want(-len(self.names) <= key[-1] < len(self.names), f"the channel {key[-1]}")
+            one = Image(self.graph, self.names[key[-1]], self.size)
+            return one if key[0] is Ellipsis else one[key[:2]]
         if len(key) != 2 or not all(isinstance(k, slice) for k in key):
             raise ValueError("an image is cut by one or two slices")
         at, flip = [], []
-        for k, n in zip(key, self.shape):
+        for k, n in zip(key, self.size):
             r = range(n)[k]
             if r.step not in (1, -1) or not len(r):
                 raise ValueError(f"the slice {k} of {n}: only parts that are not empty, and steps of 1 and -1")
@@ -88,7 +118,7 @@ class Image:
             flip.append(r.step == -1)
         (y, h), (x, w) = at
         img = self
-        if (h, w) != self.shape:
+        if (h, w) != self.size:
             img = img._node("crop", (h, w), vision_onnx.FF, y=y, x=x, h=h, w=w)
         for code, on in enumerate(flip):
             img = img._node("Flip", flipCode=code) if on else img
@@ -122,7 +152,7 @@ def bitwise_not(src):
 
 
 def LUT(src, lut):  # noqa: N802
-    lut = np.asarray(lut)
+    lut = np.asarray(lut)  # the same table for each channel
     _want(lut.dtype == np.uint8 and lut.size == 256, "LUT: a table of 256 uint8")
     return src._lut(lut.ravel())
 
@@ -142,7 +172,7 @@ def flip(src, flipCode):  # noqa: N803
 
 
 def transpose(src):
-    return src._node("Transpose", src.shape[::-1])
+    return src._node("Transpose", src.size[::-1])
 
 
 def rotate(src, rotateCode):  # noqa: N803
@@ -154,7 +184,7 @@ def rotate(src, rotateCode):  # noqa: N803
 
 def copyMakeBorder(src, top, bottom, left, right, borderType):  # noqa: N802, N803
     _want(borderType in _BORDERS, "copyMakeBorder: not the border of a constant")
-    return src._node("CopyMakeBorder", (src.shape[0] + top + bottom, src.shape[1] + left + right), top=top, bottom=bottom,
+    return src._node("CopyMakeBorder", (src.size[0] + top + bottom, src.size[1] + left + right), top=top, bottom=bottom,
                      left=left, right=right, borderType=_BORDERS[borderType])
 
 
@@ -229,6 +259,50 @@ def morphologyEx(src, op, kernel, iterations=1):  # noqa: N802
             lambda: subtract(src, d(e(src))), lambda: subtract(e(d(src)), src))[op]()
 
 
+# --- Colours and sizes
+
+def split(src):
+    return [Image(src.graph, n, src.size) for n in src.names]
+
+
+def merge(mv):
+    _want(len(mv) == 3 and all(isinstance(v, Image) and len(v.names) == 1 for v in mv), "merge: three images of one channel")
+    _want(len({v.size for v in mv}) == 1 and all(v.graph is mv[0].graph for v in mv), "merge: images of one size")
+    return Image(mv[0].graph, [v.names[0] for v in mv], mv[0].size)
+
+
+def cvtColor(src, code):  # noqa: N802
+    name = next((k for k, v in _COLOURS.items() if v == code), None)
+    _want(name in vision_resize.COLOURS, f"cvtColor: only {', '.join('COLOR_' + k for k in _COLOURS)}")
+    _want(len(src.names) == (1 if name == "GRAY2BGR" else 3), f"cvtColor: COLOR_{name} of {len(src.names)} channels")
+    if name in ("GRAY2BGR", "BGR2RGB"):
+        return Image(src.graph, src.names * 3 if name == "GRAY2BGR" else src.names[::-1], src.size)
+    return src._whole("CvtColor", 1 if name.endswith("GRAY") else 3, code=name)
+
+
+def inRange(src, lowerb, upperb):  # noqa: N802
+    n = len(src.names)
+
+    def bound(b):
+        b = [b] if isinstance(b, (int, float, np.integer, np.floating)) else [v.item() if hasattr(v, "item") else v for v in b]
+        _want(len(b) == n and all(float(v).is_integer() for v in b), f"inRange: {n} whole numbers for each bound")
+        return [int(v) for v in b]
+    return src._whole("InRange", 1, lowerb=bound(lowerb), upperb=bound(upperb))
+
+
+def resize(src, dsize, fx=0, fy=0, interpolation=INTER_LINEAR):
+    _want(interpolation in _INTER, "resize: the interpolation")
+    if dsize is None:
+        _want(fx > 0 and fy > 0, "resize: a size, or factors")
+        dsize = round(src.size[1] * fx), round(src.size[0] * fy)
+        exact = (dsize[0] / src.size[1], dsize[1] / src.size[0]) == (fx, fy)
+        _want(exact, "resize: only factors that give whole sizes; give the size instead")
+    else:
+        _want(fx == 0 and fy == 0, "resize: a size, or factors")
+    w, h = (int(v) for v in dsize)
+    return src._node("Resize", (h, w), width=w, height=h, interpolation=_INTER[interpolation])
+
+
 # --- Two images, or an image and a number
 
 def _two(a, b, of, nodes):
@@ -236,10 +310,11 @@ def _two(a, b, of, nodes):
     if not isinstance(a, Image) or not isinstance(b, Image):
         img, k, left = (a, b, True) if isinstance(a, Image) else (b, a, False)
         _want(isinstance(img, Image) and isinstance(k, (int, np.integer)), "two images, or one and a whole number")
+        _want(len(img.names) == 1, "a number with an image of three channels: cv2 takes it for the first channel only")
         return img._lut([int(np.clip(of(v, int(k)) if left else of(int(k), v), 0, 255)) for v in range(256)])
     _want(a.shape == b.shape, f"images of {a.shape} and {b.shape}")
     _want(a.graph is b.graph, "images of two functions")
-    return Image(a.graph, nodes(a.graph, a.name, b.name), a.shape)
+    return Image(a.graph, [nodes(a.graph, x, y) for x, y in zip(a.names, b.names)], a.size)
 
 
 def _wide(op, cut):
@@ -286,33 +361,46 @@ bitwise_xor = _bits("BitwiseXor", lambda a, b: a ^ b)
 # --- Models
 
 def trace(function, *shapes, custom=False):
-    """The model of a function of images of these shapes, (rows, columns) each. Its inputs are x (or x0, x1, ...) and its
-    outputs y (or y0, ..., when it answers a tuple), of the shape [1, 1, rows, columns]."""
+    """The model of a function of images of these shapes, (rows, columns) or (rows, columns, 3) each. Its inputs are x (or
+    x0, x1, ...) and its outputs y (or y0, ..., when it answers a tuple), of the shape [1, 1, rows, columns], or
+    [1, rows, columns, 3]."""
     g = _Graph()
     names = ["x"] if len(shapes) == 1 else [f"x{i}" for i in range(len(shapes))]
-    got = function(*(Image(g, n, s) for n, s in zip(names, shapes)))
+    images = []
+    for n, s in zip(names, shapes):
+        _want(len(s) == 2 or (len(s) == 3 and s[2] == 3 and s[0] > 1), f"an image of the shape {tuple(s)}")
+        planes = [n] if len(s) == 2 else [f"{n}_{c}" for c in range(3)]
+        if len(s) == 3:
+            g.nodes += [helper.make_node("Transpose", [n], [n + "_planes"], perm=[0, 3, 1, 2]),
+                        helper.make_node("Split", [n + "_planes"], planes, axis=1, num_outputs=3)]
+        images.append(Image(g, planes, s))
+    got = function(*images)
     got = got if isinstance(got, (tuple, list)) else (got,)
     _want(got and all(isinstance(v, Image) and v.graph is g for v in got), "the function answers no image")
+    _want(all(len(v.names) == 1 or v.size[0] > 1 for v in got), "a colour image of one row, which a model could not tell from a grey one")
     outs = ["y"] if len(got) == 1 else [f"y{i}" for i in range(len(got))]
-    made = {n.output[0]: n for n in g.nodes}
-    taken = {}
+    made, taken = {o for n in g.nodes for o in n.output}, {}
     for v, y in zip(got, outs):
-        if v.name in made and v.name not in taken:
-            taken[v.name] = y
+        if len(v.names) == 3:
+            g.nodes += [helper.make_node("Concat", v.names, [y + "_planes"], axis=1),
+                        helper.make_node("Transpose", [y + "_planes"], [y], perm=[0, 2, 3, 1])]
+        elif v.names[0] in made and v.names[0] not in taken:
+            taken[v.names[0]] = y
         else:  # an input, or an image that is answered twice
-            g.nodes.append(helper.make_node("Identity", [v.name], [y]))
+            g.nodes.append(helper.make_node("Identity", v.names, [y]))
     for n in g.nodes:
         n.input[:] = [taken.get(i, i) for i in n.input]
         n.output[:] = [taken.get(o, o) for o in n.output]
     needed, nodes = set(outs), []  # what the function did not use is left out
     for n in reversed(g.nodes):
-        if n.output[0] in needed:
+        if needed.intersection(n.output):
             needed.update(n.input)
             nodes.append(n)
-    graph = helper.make_graph(nodes[::-1], getattr(function, "__name__", "f"),
-                              [vision_onnx.image(n, s) for n, s in zip(names, shapes)],
-                              [vision_onnx.image(y, v.shape) for v, y in zip(got, outs)],
-                              [t for k, t in g.inits.items() if k in needed])
+
+    def value(name, shape):
+        return helper.make_tensor_value_info(name, TensorProto.UINT8, [1, 1, *shape] if len(shape) == 2 else [1, *shape])
+    graph = helper.make_graph(nodes[::-1], getattr(function, "__name__", "f"), [value(n, s) for n, s in zip(names, shapes)],
+                              [value(y, v.shape) for v, y in zip(got, outs)], [t for k, t in g.inits.items() if k in needed])
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     return (vision_onnx.define if custom else vision_onnx.lower)(model)
 

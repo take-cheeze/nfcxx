@@ -1,8 +1,8 @@
 # uint8 image graphs as host code (`scripts/uopgen/targets/host_image.rb`)
 
 How much faster than ONNX Runtime can the models of [vision-onnx.md](vision-onnx.md) run, with the same pixels? 6 to 150
-times on a CPU. ONNX has no cheap way to say what a filter does, so the models cut images in strips, copy halos and
-keep every step's whole image. A generator that sees the graph need not.
+times on a CPU for filters, and about 30 to 170 times for colours and sizes. ONNX has no cheap way to say what a filter
+does, so the models cut images in strips, copy halos and keep every step's whole image. A generator that sees the graph need not.
 
     scripts/vision_host.py m.onnx -o kernel.c      # or .so
     run = vision_host.load(model, threads=4); y = run(x)
@@ -21,6 +21,10 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
 - **Tables.** What is around a table is folded into it, and it runs as `vpermi2b` (AVX-512 VBMI), 16 `vpshufb` (AVX2) or a loop.
 - **Fusion.** A value that is read once is computed in its reader's loop. Others keep the last rows that their readers need (the
   plan runs the rows to find how many), so a chain goes through the L1 cache a row at a time. A transposition, or a value read out of order, is a whole image.
+- **Resampling.** The pixels of a sum that resizing makes lie at uneven distances, which a compiler turns into single loads. For each
+  block of 16 results and each two weights a table has a permutation (`vpermb`, or `vpshufb` with AVX2) that brings the pixels to one
+  `vpmaddwd`. A block whose pixels are farther apart than a register is done one by one. Weights that change by the row are one number a row.
+- **Colours.** Packed pixels are loads with a step of 3, and a result of three channels is one loop.
 - **Mirrored windows** are computed from left to right and the row is mirrored: gcc's code for the other way was 4 times slower.
 - **Threads.** OpenMP, a band of rows each.
 
@@ -44,6 +48,27 @@ on which numbers move by a third between runs). `AVX2` is the same program compi
 
 The kernels are ffmpeg's `convolution` and OpenCV's `filter2D`, which know nothing of the product; `GaussianBlur` and `blur` do.
 Compiling takes a quarter of a second to a second, by the machine's `cc`.
+
+Colours and sizes, from 1080p, in the same way (another run; the ffmpeg here is Ubuntu's 6.1.1 build):
+
+| | ffmpeg | OpenCV | ONNX Runtime | code | on 1 thread | AVX2 |
+|---|---|---|---|---|---|---|
+| `scale=1280:720`, yuv420p, bicubic | 1.31 | | 39.8 | 0.26 | 0.97 | 0.63 |
+| the same, bilinear | 0.63 | | 20.5 | 0.19 | 0.51 | 0.47 |
+| `scale=3840:2160`, yuv420p, bicubic | 2.24 | | 104 | 0.83 | 2.46 | 1.22 |
+| `scale=1280:720`, lanczos, `accurate_rnd` | 1.54 | | 50.2 | 0.55 | 2.04 | 0.99 |
+| yuv420p to rgb24 | 0.67 | | 21.5 | 0.20 | 0.60 | 0.32 |
+| gbrp to yuv420p | 1.92 | | 53.5 | 0.64 | 2.35 | 1.04 |
+| `BGR2GRAY` | | 0.17 | 5.15 | 0.19 | 0.64 | 0.28 |
+| `BGR2YCrCb` | | 0.48 | 173 | 0.38 | 1.40 | 0.84 |
+| `BGR2HSV` | | 0.45 | 59.9 | 0.56 | 2.00 | 1.40 |
+| `resize` to 1280x720, gray | | 0.30 | 7.30 | 0.081 | 0.22 | 0.13 |
+| `resize` to 1280x720, 3 channels | | 0.59 | 21.4 | 0.59 | 1.36 | 0.63 |
+| gray, `resize`, 5x5 Gaussian | | 0.77 | 14.4 | 0.29 | 1.08 | 0.69 |
+
+2 to 5 times faster than ffmpeg's hand-written assembly. Against OpenCV it depends: a gray `resize` is 4 times faster, `BGR2GRAY`, `BGR2HSV`
+and a `resize` of three channels are not. ONNX Runtime has a whole image of 32-bit numbers for each step of such a graph, which is most of its
+time; that of `cvtColor` varied between processes (planes in place of packed pixels, `BGR2YCrCb`: 24 ms on one thread).
 
 ## What holds it up
 

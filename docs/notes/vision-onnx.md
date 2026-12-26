@@ -8,7 +8,8 @@ bit, and proves it. The definitions that are proved are the ones that run, as in
     tests/lean-pathb/vision/run.sh       # proofs, nfcxx's build against Lean's, and every pixel against the real programs
     tests/lean-pathb/vision/bench.py     # the table below
 
-The filters are listed in `lean/Vision/Text.lean`.
+The filters are listed in `lean/Vision/Text.lean`. Colours and sizes are not among them: they are written in Python and tested, not
+proved ("Colours and sizes" below).
 
 ## What is proved, and what is not
 
@@ -108,11 +109,16 @@ it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
     scripts/vision_ffmpeg.py -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
 
 reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph with its quoting, and expressions, the
-last after `eval.c` and the filters after their sources; `front.py` runs the same commands with ffmpeg. The model takes the frames as the filters get them, a
-plane an input: gray, planar YUV and planar RGB, 8 bits. Filters: `negate lut lutyuv lutrgb limiter hflip vflip transpose crop
-convolution erosion dilation null copy format`. What would change pixels and is not known is refused by name, options too:
-`-s` after the input, a `format` that converts, `enable`, a crop that moves. `--like FFMPEG` asks a binary how its
-`convolution` treats the right edge and `rdiv`, in which builds differ. The model does not see a rotation in a file's metadata.
+last after `eval.c` and the filters after their sources; `front.py` runs the same commands with ffmpeg. The model takes the frames as they
+are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`. Filters:
+`negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation scale format null copy`, and the output's `-s`,
+`-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
+scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, in which builds differ. The model does
+not see a file's metadata: a rotation, or a mark that the frames have the full range or another matrix than BT.601 (say so in `scale`).
+
+That is 16 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 5%, on 8 of its pixel
+formats. The next ones that would cost little are those made of what is here: `pad`, `eq`, `boxblur`, `avgblur`, `sobel`, `prewitt`,
+`colorchannelmixer`, `extractplanes`, `shuffleplanes`, `hstack`, `vstack`, `blend`, `threshold`.
 
 `scripts/vision_cv.py` has OpenCV's functions on images that record what is done with them:
 
@@ -122,7 +128,29 @@ convolution erosion dilation null copy format`. What would change pixels and is 
     fast = cv2.jit(edges)                        # numpy in and out, as native code
 
 Both give `ai.onnx` operators only, unless asked for custom ones. A function of two images (`add`, `subtract`, `absdiff`,
-`max`, `min`, `bitwise_*`) is written in standard operators in `vision_cv.py`: not proved, but tested on all 65536 pairs.
+`max`, `min`, `bitwise_*`) is written in standard operators in `vision_cv.py`: not proved, but tested on all 65536 pairs. An image may
+have three channels, `[1, H, W, 3]` in the model; filters run on each.
+
+## Colours and sizes
+
+`nfcxx.opencv::CvtColor`, `InRange` and `Resize` and `nfcxx.ffmpeg::scale` read and write several planes. Their definitions are exact integer
+arithmetic in `ai.onnx` operators (`scripts/vision_ints.py` keeps the range of every value, and refuses what could leave int32), written
+after the C and the assembly. The programs round in ways that a formula does not give:
+
+- **OpenCV** (`vision_resize.py`): `cvtColor` between BGR, RGB, gray, YCrCb and YUV, and to HSV, equal on all 2^24 colours; `resize` with
+  `INTER_NEAREST`, `LINEAR`, `AREA`, `LINEAR_EXACT` and `NEAREST_EXACT`. `INTER_LINEAR` drops 4 bits after the columns and 16 of each
+  product after the rows. `INTER_CUBIC`, `INTER_LANCZOS4`, `INTER_AREA` with broken factors, and HSV to BGR are computed in floating point, by code that
+  depends on the machine: refused.
+- **ffmpeg** (`vision_swscale.py`): `initFilter`'s weights for ten algorithms (`bicubic bilinear area neighbor bicublin gauss sinc lanczos
+  spline experimental`), the ranges, matrices and chroma positions, and the flags that choose the rounding. Without `accurate_rnd` the
+  columns are the sum of the upper halves of 16-bit products, but the last two rows of the frame are done by other code that rounds
+  differently, so the model does them apart. yuv420p to rgb24 of the same size is a third way (`yuv_2_rgb.asm`), and so is RGB whose sum
+  leaves 32 bits. This is x86-64 with AVX2; other processors have other assembly for the default flags.
+- Refused: `fast_bilinear`, one YUV matrix to another, RGB of an odd width to a chroma of half of it (swscale reads past the row), bgr24 where
+  MMX writes it, more than 8 bits.
+
+`front.py` compares every option above with the programs, and 150 random chains of `scale` and `format` (`SCALES=n SEED=s` for others).
+Two ffmpegs, stock 6.1.1 and Ubuntu's, agreed with the models and with the native code on 1289 more.
 
 ## As native code
 
@@ -131,7 +159,7 @@ Both give `ai.onnx` operators only, unless asked for custom ones. A function of 
 
 ## Not there
 
-Colour conversion and anything else across planes, resizing, more than 8 bits, float kernels (`gblur`, `unsharp`,
+More than 8 bits, alpha, semi-planar formats (nv12), float kernels (`gblur`, `unsharp`,
 `filter2D` with a divisor that is no power of two), `medianBlur`, borders of a constant colour, and an ffmpeg filter that
 runs the graph.
 
