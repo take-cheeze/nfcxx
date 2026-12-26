@@ -2753,12 +2753,48 @@ typedef struct ir_reg_at {
   const char *op;
 } ir_reg_at;
 
+/* The destination slots of the whole-object copies of a constant image, `(copy N $"S" @...)`, in the text: spans of it, found in
+   one pass (a function of a megabyte has thousands of objects). */
+typedef struct ir_image_dest { const char *op; size_t n; } ir_image_dest;
+
+static ir_image_dest *ir_image_copies(const char *data, size_t len, int *count)
+{
+  ir_image_dest *out = NULL;
+  int n = 0, cap = 0;
+  size_t i = 0;
+  while (i < len) {
+    const char *nl = (const char *)memchr(data + i, '\n', len - i);
+    size_t eol = nl != NULL ? (size_t)(nl - data) : len, p = i;
+    while (p < eol && data[p] == ' ') p++;
+    if (eol - p > 6 && strncmp(data + p, "(copy ", 6) == 0) {
+      const char *to = (const char *)memchr(data + p + 6, ' ', eol - p - 6);
+      const char *end = to != NULL && to + 1 < data + eol && to[1] == '$' ? (const char *)memchr(to + 1, ' ', (size_t)(data + eol - to - 1)) : NULL;
+      if (end != NULL && end + 1 < data + eol && end[1] == '@') {
+        if (n == cap) {
+          cap = cap == 0 ? 4 : cap * 2;
+          out = (ir_image_dest *)realloc(out, (size_t)cap * sizeof *out);
+          if (out == NULL) abort();
+        }
+        out[n].op = to + 1;
+        out[n].n = (size_t)(end - to - 1);
+        n++;
+      }
+    }
+    i = eol + 1;
+  }
+  *count = n;
+  return out;
+}
+
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
   ir_reg_at *regs = NULL;
   int n = 0, cap = 0, j;
+  int nimages = 0;
+  ir_image_dest *images;
   *count = 0;
-  if (!ir_borrow) return NULL;
+  if (!ir_borrow || ir_obl_n == 0) return NULL;
+  images = ir_image_copies(data, len, &nimages);
   for (j = 0; j < ir_obl_n; j++) {
     const char *op = ir_obl[j];
     char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
@@ -2766,8 +2802,10 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
     int live = 0, image = 0;
     if (ir_line_mentions(data, 0, len, mark)) { /* registered by a constructor call or a declaration */
       /* ... but `c ? T{} : f()` can make a temporary by a copy of a constant image too */
-      if (ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
-      image = 1;
+      int k;
+      for (k = 0; k < nimages && !image; k++)
+        image = strlen(op) == images[k].n && strncmp(op, images[k].op, images[k].n) == 0;
+      if (!image || ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
     }
     while (i < len) {
       size_t eol = i, p;
@@ -2798,6 +2836,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       i = eol + 1;
     }
   }
+  free(images);
   *count = n;
   return regs;
 }
