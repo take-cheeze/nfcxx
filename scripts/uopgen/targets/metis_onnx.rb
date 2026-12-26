@@ -201,7 +201,8 @@ module UopGen
       end
 
       def quantize(n)
-        return @const[n.outputs[0]] = const(n.inputs[0]) if const(n.inputs[0]) # rounding a constant to its own scale
+        c = shared(n) { @const.quantized(n) }
+        return @const[n.outputs[0]] = c if c
         s, z, type = shared(n) { @const.quant(n.inputs[1], n.inputs[2]) }.to_a
         fail!(n, "a scale for each channel of an activation") if s.size > 1
         lo, hi = { OM::UINT8 => [0, 255], OM::INT8 => [-128, 127] }[type] || fail!(n, "to data type #{type}: only 8 bits")

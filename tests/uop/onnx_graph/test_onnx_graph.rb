@@ -78,6 +78,15 @@ refused("scales that fit no axis", /scales of 3/) { dq.(%w[w s3], axis: 0) }
 refused("a computed scale", /the scale t is not a constant/) { dq.(%w[w t]) }
 refused("a computed zero point", /the zero point t is not a constant/) { dq.(%w[w s t]) }
 check(c.quant("s", nil).to_a == [[0.5], [0], OM::UINT8] && c.quant("s", "zi").to_a == [[0.5], [-3], OM::INT8], "Quant's dtype is its zero point's")
+# floats to 8 bits: half to even, saturated
+c["f"] = OG::Const.new([2, 3], [0.25, 0.75, 1.0, -100.0, 3.1, 500.0], nil, nil, OM::FLOAT)
+qu = ->(ins, **a) { c.quantized(node("QuantizeLinear", ins, "r", **a)) }
+got = qu.(%w[f s zi])
+check(got.data == [-3, -1, -1, -128, 3, 127] && got.dtype == OM::INT8 && got.scale.nil?, "to int8: #{got}")
+got = qu.(%w[f s2 z2], axis: 0)
+check(got.data == [1, 3, 3, -51, 1, 127], "to int8, a scale for each row: #{got}")
+check(qu.(%w[f s]).data == [0, 2, 2, 0, 6, 255], "to uint8: #{qu.(%w[f s])}")
+check(qu.(%w[x s]).nil?, "an activation is not quantized here")
 # a type that a Constant node's zero point has, not only an initializer's
 c = OG::Constants.new(graph([node("Constant", [], "z", value: tensor("", OM::INT8, [], [-3], "c*"))], tensors))
 check(c.quant("s", "z").dtype == OM::INT8, "the dtype of a Constant node's zero point")

@@ -9,6 +9,7 @@ own over the graph. What does not depend on the target is in `scripts/uopgen/tar
   - `Constants.new(graph)[name]`: a constant's numbers (`Const`), from an initializer or a `Constant` node, of any type that has numbers here
     (Float16 too); nil if the value is computed. It is read once, and its data is frozen.
   - `Constants#quant(scale, zero)`: a node's scale and zero point; `#dequantized(node)`: a constant behind a `DequantizeLinear`, per tensor or
+    along an axis; `#quantized(node)`: one behind a `QuantizeLinear`.
   - `window(node, spatial, kernel)`: strides, dilations and padding of a convolution or pooling, with defaults and `auto_pad` resolved.
   - `same_pads`: that alone. `scripts/onnx_legalize.py` has it in Python; both are tested on `tests/uop/onnx_graph/same_pads.json`.
   - `uses(graph)`: how often a value is read or returned.

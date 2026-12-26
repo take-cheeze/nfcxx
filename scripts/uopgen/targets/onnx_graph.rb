@@ -117,19 +117,39 @@ module UopGen
         Quant.new(s.data, z.data, z.dtype || dtype)
       end
 
+      # the result of a QuantizeLinear of a constant, nil: it is not of one. Stored numbers without a scale, as an initializer has them
+      def quantized(node)
+        c = self[node.inputs[0]] or return nil
+        q = quant(node.inputs[1], node.inputs[2])
+        least, most = { OM::UINT8 => [0, 255], OM::INT8 => [-128, 127] }[q.dtype]
+        raise Error, "to data type #{q.dtype}: only 8 bits" unless least
+
+        each = along(node, c, q)
+        data = c.floats.each_with_index.map { |v, i| ((v / q.scales[each.call(i, q.scales)]).round(half: :even) + q.zeros[each.call(i, q.zeros)]).clamp(least, most) }
+        Const.new(c.dims, data.freeze, nil, nil, q.dtype)
+      end
+
       # the result of a DequantizeLinear of a constant, nil: it is not of one
       def dequantized(node)
         c = self[node.inputs[0]] or return nil
         q = quant(node.inputs[1], node.inputs[2], c.dtype)
-        s, z = q.scales, q.zeros
-        axis = (node["axis"] || 1) % [c.dims.size, 1].max
-        unless [1, c.dims[axis]].include?(s.size) && [1, s.size].include?(z.size)
-          raise Error, "a constant's scales of #{s.size}, zero points of #{z.size}"
-        end
+        each = along(node, c, q)
+        data = q.zeros.all?(&:zero?) ? c.data : c.data.each_with_index.map { |v, i| v - q.zeros[each.call(i, q.zeros)] }
+        Const.new(c.dims, data, q.scales, q.scales.size == 1 ? nil : axis_of(node, c), c.dtype)
+      end
 
-        inner = (c.dims[axis + 1..] || []).reduce(1, :*)
-        data = z.all?(&:zero?) ? c.data : c.data.each_with_index.map { |v, i| v - (z.size == 1 ? z[0] : z[i / inner % z.size]) }
-        Const.new(c.dims, data, s, s.size == 1 ? nil : axis, c.dtype)
+      private
+
+      def axis_of(node, const) = (node["axis"] || 1) % [const.dims.size, 1].max
+
+      # -> which of the scales (or zero points) the i-th number has
+      def along(node, const, quant)
+        axis = axis_of(node, const)
+        s, z = quant.scales.size, quant.zeros.size
+        raise Error, "a constant's scales of #{s}, zero points of #{z}" unless [1, const.dims[axis]].include?(s) && [1, s].include?(z)
+
+        inner = (const.dims[axis + 1..] || []).reduce(1, :*)
+        ->(i, list) { list.size == 1 ? 0 : i / inner % list.size }
       end
     end
 
