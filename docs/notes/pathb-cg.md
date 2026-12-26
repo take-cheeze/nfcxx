@@ -37,7 +37,11 @@ Forms that only hand-written IL has, and what becomes of them:
 
 ## The stages
 
-One function at a time (`ir.h` has the data):
+One function at a time (`ir.h` has the data); on inputs of at least 64 KiB with at least four functions, `main.cpp`
+compiles and emits functions in parallel across up to 8 worker threads (`-j N` or `PATHB_CG_THREADS=N` overrides),
+scheduled largest-first with per-function float constant pools merged in input order so the output is byte-identical
+to `-j 1`. In `opt.cpp`, loop-only passes (`hoist`, `reduce`, `heads`, `vectorize`, `hoist_syms`, `hoist_loads`,
+`ivsr`) are skipped when the function has no loops.
 
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.

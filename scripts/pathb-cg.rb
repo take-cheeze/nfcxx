@@ -48,9 +48,9 @@ module PathbCg
     srcs = sources.grep(/\.cpp\z/)
     objs = srcs.map { |s| "#{tmp}/#{File.basename(s, '.cpp')}.o" }
     # (nothing of the compiler's goes to the standard output, which is a caller's value)
-    ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", "-c", s, "-o", o, out: :err) } }.map(&:value).all?
+    ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", "-pthread", "-c", s, "-o", o, out: :err) } }.map(&:value).all?
     static = RUBY_PLATFORM.include?("darwin") ? [] : %w[-static-libstdc++ -static-libgcc] # (Apple's clang has neither)
-    unless ok && system(*cxx, *static, *objs, "-o", "#{tmp}/pathb-cg", out: :err)
+    unless ok && system(*cxx, "-pthread", *static, *objs, "-o", "#{tmp}/pathb-cg", out: :err)
       FileUtils.touch("#{BIN}.failed")
       return nil
     end

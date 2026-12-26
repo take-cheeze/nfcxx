@@ -2796,6 +2796,12 @@ static void hoist_syms(Fn &f, const Options &opt) {
   }
 }
 
+static bool has_loops(const Fn &f) {
+  for (int32_t bi : f.order)
+    if (f.blk[bi].loop == bi) return true;
+  return false;
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -2820,37 +2826,45 @@ void optimize(Module &m, Fn &f) {
     }
   }
   place(f);
-  hoist(f);
-  if (reduce(f)) {
-    {   // (the first values are sums and products like others: the same ones are one, by 8 is a shift)
-      Opt o(f, opt.ptr());
-      o.gvn();
-      if (o.changed) {
-        prune_edges(f);
-        repair(f);
+  bool loops = has_loops(f);
+  if (loops) {
+    hoist(f);
+    if (reduce(f)) {
+      {   // (the first values are sums and products like others: the same ones are one, by 8 is a shift)
+        Opt o(f, opt.ptr());
+        o.gvn();
+        if (o.changed) {
+          prune_edges(f);
+          repair(f);
+        }
       }
+      place(f);
+      hoist(f);   // (and may be made before the loop around)
+      loops = has_loops(f);
     }
-    place(f);
-    hoist(f);   // (and may be made before the loop around)
   }
-  if (ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips))) {
+  if (f.order.size() > 1 && ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips))) {
     repair(f);
     place(f);
+    loops = has_loops(f);
   }
-  if (opt.vec && !opt.nofp && heads(f)) {
+  if (loops && opt.vec && !opt.nofp && heads(f)) {
     repair(f);
     place(f);
+    loops = has_loops(f);
   }
   bool vec = false;
-  if (profitable(opt, {16, 120, 1}) && vectorize(f, opt)) {
+  if (loops && profitable(opt, {16, 120, 1}) && vectorize(f, opt)) {
     repair(f);
     place(f);
     vec = true;
+    loops = has_loops(f);
   }
   if (straight(f, opt)) {
     repair(f);
     place(f);
     vec = true;
+    loops = has_loops(f);
   }
   if (vec) {
     Opt o(f, opt.ptr(), &m);
@@ -2858,6 +2872,7 @@ void optimize(Module &m, Fn &f) {
     if (o.changed) {
       prune_edges(f);
       repair(f);
+      loops = has_loops(f);
     }
   }
   if (opt.arch == R64) {
@@ -2868,15 +2883,19 @@ void optimize(Module &m, Fn &f) {
     prune_edges(f);
     repair(f);
     place(f);
+    loops = has_loops(f);
   }
-  hoist_syms(f, opt);
-  if (hoist_loads(f, opt)) {
-    repair(f);
-    place(f);
-  }
-  if (ivsr(f, opt)) {
-    repair(f);
-    place(f);
+  if (loops) {
+    hoist_syms(f, opt);
+    if (hoist_loads(f, opt)) {
+      repair(f);
+      place(f);
+      loops = has_loops(f);
+    }
+    if (loops && ivsr(f, opt)) {
+      repair(f);
+      place(f);
+    }
   }
   if (!f.leaf && !f.variadic && !f.ehtab) {
     bool hascall = false;

@@ -428,7 +428,22 @@ usage() { # STATUS PATTERN ARGUMENTS...
   "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
 }
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
-  usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+
+# parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with float constants and loops
+ruby -e '
+  400.times do |i|
+    puts "export function d $f_#{i}(d %x, l %n) {\n@start\n  %c0 =w csgtl %n, 0\n  jnz %c0, @loop, @done"
+    puts "@loop\n  %i =l phi @start 0, @loop %i1\n  %s =d phi @start d_#{i + 1}.5, @loop %s1"
+    puts "  %s1 =d add %s, %x\n  %i1 =l add %i, 1\n  %c =w csltl %i1, %n\n  jnz %c, @loop, @done"
+    puts "@done\n  %r =d phi @start d_0.25, @loop %s1\n  ret %r\n}"
+  end
+' > "$work/par.il"
+if "$cg" -V -j 1 -o "$work/par1.s" "$work/par.il" && "$cg" -V -j 4 -o "$work/par4.s" "$work/par.il" && cmp -s "$work/par1.s" "$work/par4.s"; then
+  echo "ok parallel codegen (-j 1 == -j 4)"
+else
+  echo "FAIL parallel codegen (-j 1 != -j 4)"; fail=1
+fi
 
 # values that change places, in slots near and far (swap.rb)
 for n in 24 300; do
