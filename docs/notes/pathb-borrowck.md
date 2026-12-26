@@ -4418,6 +4418,14 @@ key's erase releases nothing that the walk can name. The step of a loop is walke
 of an `if` that ends it, each `continue`; 8 at most), so `if (c) s.erase(it);` before a `++it` in the `for` is reported although the
 other branch keeps the iterator. That is still an error whenever the line is reached.
 
+**An element copied into its own container.** `v.push_back(v[i])`, and the `push_front`, `emplace_back` and `emplace_front` of a vector or a
+deque, must read the element before they move the others. The element's loan does not conflict with such a call's write, and it ends
+there: `int &r = v[0]; v.push_back(r); return r;` is `inactive-loan` (`tests/borrowck/cases/element_ok.cpp`, `element_bad.cpp`).
+
+**A variable that an `if` or `switch` declares with no value** (`if (long v; f() && (v = g()) != 0)`): no declaration statement of its block
+names it, and the front end wrote its `(decl ...)` at the first use, here on one path only, so that the use after the condition was
+`use-after-scope`. It is written at the start of the block now (`ir_fact_block_vars`, `be/nfcxx_ir.c`).
+
 Not reported: an iterator of a vector's `erase` or of `clear()`, a reference to an element after its iterator was erased by key, a
 reference member that is copied from one object to another's, and an object that a container of `unique_ptr`s released.
 

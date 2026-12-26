@@ -5577,9 +5577,29 @@ class LocalLifetime
       # a returned alias of it) is a borrow of the header, and conflicts as before.
       next if @header_read && read && @owned_src_loans[id]
       next if read && borrowing != 'exclusive' && @own_range_loans && @own_range_loans[id]
+      next if @copied_elems && @copied_elems[id]
       loan_conflict(label, id, state, !read || borrowing == 'exclusive') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
+  end
+
+  COPIES_ELEMENT = %w[E9push_backE E10push_frontE E12emplace_backI E13emplace_frontI].freeze
+
+  # `v.push_back(v[i])`: the library must read the element before it moves the others, so the element's loan does not conflict with
+  # the call's write of the container, and it ends there. The loans of the call's own arguments, by name, or nil.
+  def copied_elements(name, resolved, args, state)
+    return nil if @rust || !name.start_with?('_ZNSt6vectorI', '_ZNSt5dequeI') || COPIES_ELEMENT.none? { |m| name.include?(m) }
+    roots = {}
+    resolved[0][2].each { |pl| roots[pl[1]] = true }
+    ids = {}
+    args.each_with_index do |a, index|
+      next if index == 0 || !a.is_a?(String)
+      (state['value:' + a] || []).each do |v|
+        id = owned_loan(base_origin(v))
+        ids[id] = true if id && @owned_src_loans[id] && roots[@loans[id][0]]
+      end
+    end
+    ids.empty? ? nil : ids
   end
 
   # The owned pointers given through one of the loans IDS become pointers through an ended loan, unless they name an
@@ -7249,7 +7269,9 @@ class LocalLifetime
     # that provably select another element do not conflict with it (see elem_disjoint?).
     @elem_new = elem_desc_for(summary, args, state)
     @own_range_loans = nil
+    copied = copied_elements(x[2].name, resolved, args, state)
     resolved.each_with_index do |(mode, ty, places, deep), index|
+      @copied_elems = index == 0 ? copied : nil
       # A closure's read of the container the algorithm walks does not conflict with the loans of the call's own iterators: the
       # algorithm never resizes it, so what the closure reads stays where it is (a write of it still conflicts).
       @own_range_loans = mode == 'read' && index >= summary[:args].length && SYSTEM_CALLABLE.key?(x[2].name) ? callable_range_loans(summary, resolved, state) : nil
@@ -7373,6 +7395,12 @@ class LocalLifetime
         end
       end
       end
+    end
+    @copied_elems = nil
+    copied&.each_key do |id|
+      next if contract_loan?(id) || !(state['loan:' + id] || []).include?('active')
+      state['loan:' + id] = state['loan:' + id].map { |t| t == 'active' ? 'inferred-ended' : t }.uniq.sort
+      invalidate_pointers(state, ['loan:' + id], 'expired:' + id)
     end
     implicit = @implicit_loans[x.object_id] || {}
     # (into K OFF SOURCE): the pointer at OFF of argument K's one place now points into the source. It is a store of
@@ -8149,7 +8177,7 @@ class LocalLifetime
   # The statement X, which was refused, as opaque: its effects may have been applied in part.
   def assume_statement(x, state)
     @creating_loan = @taking_address = @header_read = @bytes_unchecked = @uninit_refuses = false
-    @elem_new = @own_range_loans = @success_pending = nil
+    @elem_new = @own_range_loans = @copied_elems = @success_pending = nil
     call = call_in(x)
     if call
       args = call.drop(bh(call) == 'call' ? 3 : 5)

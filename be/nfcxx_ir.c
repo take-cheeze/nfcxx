@@ -2001,6 +2001,28 @@ static void ir_fact_first_use(a_variable_ptr var, const char *op)
   if (ir_decl_top != NULL && ir_decl_top->var == var) ir_decl_top->lazy = ir_labels_scanned;
 }
 
+/* A local with no initializer that no stmk_decl of its block declares: the declaration in `if (long v; f() && (v = g()) != 0)`. Its
+   first use may be on one path only, so it is declared where its block starts. */
+static void ir_fact_block_vars(a_statement_ptr blk, int d)
+{
+  a_variable_ptr var;
+  if (!IR_SCOPE_FACTS() || blk->variant.block.extra_info == NULL || blk->variant.block.extra_info->assoc_scope == NULL) return;
+  for (var = blk->variant.block.extra_info->assoc_scope->nonstatic_variables; var != NULL; var = var->next) {
+    a_statement_ptr s;
+    int declared = 0;
+    if (!ir_fact_var(var) || var->source_corresp.name == NULL || var->init_kind != initk_none || ir_is_ref_type(var->type)) continue;
+    for (s = blk->variant.block.statements; s != NULL && !declared; s = s->next) {
+      an_il_entity_list_entry_ptr entry;
+      if (s->kind != stmk_decl) continue;
+      for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next)
+        if (entry->entity.kind == iek_variable && (a_variable_ptr)entry->entity.ptr == var) declared = 1;
+    }
+    if (declared) continue;
+    ir_depth = d;
+    (void)ir_var_addr(var, var->type, 0); /* (ir_fact_first_use) */
+  }
+}
+
 /* AddressSanitizer's use after scope (NFCXX_IR_SCOPES=1 without the borrow facts): a compound literal, `(int[]){...}`, lives as long as
    the block that holds it, as a local does. The front end lowers it to a compiler temporary: an unnamed lowering-generated variable
    on the variable list of the scope of the block (the one a C back end declares it in, at the top of that block). Nothing a back end
@@ -9921,6 +9943,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_omp_scope *omp_mark = ir_omp_enter(s->variant.block.extra_info != NULL ? s->variant.block.extra_info->assoc_scope : NULL);
       ir_note(1, stmk_block, 1);
       ir_line(d, "(block");
+      ir_fact_block_vars(s, d + 1);
       ir_nest_block(s, d + 1);
       ir_stmt_list(s->variant.block.statements, d + 1);
       ir_omp_leave(omp_mark);
