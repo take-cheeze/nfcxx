@@ -334,6 +334,28 @@ edit.call("class_decl.c", [
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#include "overload.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
    "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nvoid nfcxx_omp_instantiated(a_routine_ptr r);\nvoid nfcxx_omp_instance_variants(void);\nEND_EDG_NAMESPACE\n", 1],
+  # The substitution of a function type stops at its first failure (CWG 1227): a trailing return type after a parameter that failed can hold what
+  # is an error outside the immediate context (asio's `post(io_context &, f)` before C++20).
+  ["        if (!is_partial_order_check && rtsp->trailing_return_type) {\n          new_return_type = copy_return",
+   "        if (!is_partial_order_check && rtsp->trailing_return_type && *copy_error) {\n          new_return_type = error_type();\n" \
+   "        } else if (!is_partial_order_check && rtsp->trailing_return_type) {\n          new_return_type = copy_return", 1],
+  [/^a_symbol_ptr find_template_variable\(/,
+   "/* Whether the declared type of the primary template has no valid substitution of the arguments. A partial specialization has its own type. */\n" \
+   "static a_boolean nfcxx_variable_type_fails(a_symbol_ptr template_sym, a_template_symbol_supplement_ptr tssp, a_template_arg_ptr args)\n{\n" \
+   "  a_template_ptr templ = tssp->il_template_entry;\n  a_variable_ptr proto;\n  a_boolean copy_error = FALSE;\n  a_ctws_state state;\n" \
+   "  if (templ == NULL || tssp->partial_specializations != NULL) return FALSE;\n" \
+   "  proto = templ->prototype_instantiation.variable;\n" \
+   "  if (proto == NULL || proto->type == NULL || !is_template_dependent_type(proto->type) || proto->declared_with_auto_type_specifier ||\n" \
+   "      proto->declared_with_decltype_auto || proto->declared_with_class_template_placeholder) return FALSE;\n" \
+   "  init_ctws_state(&state);\n" \
+   "  (void)copy_type_with_substitution(proto->type, args, templ_params_of(template_sym), &pos_curr_token, CTWS_NO_OPTIONS, &copy_error, &state);\n" \
+   "  return copy_error;\n}\n\na_symbol_ptr find_template_variable(", 1],
+  # A variable template specialization whose type has no valid substitution is a substitution failure where it is named, not an error in its
+  # declaration (range-v3's `concepts::requires_<B>`, of type `enable_if_t<B, int>`).
+  ["                                           list_for_instantiation, diagnose)) {\n      err = TRUE;\n    }  /* if */\n    if (err) {\n      if (list_copied) {\n        free_template_arg_list(list_for_instantiation);\n      }  /* if */\n      free_template_arg_list(*new_templ_arg_list);\n      *new_templ_arg_list = NULL;\n      goto done;",
+   "                                           list_for_instantiation, diagnose)) {\n      err = TRUE;\n" \
+   "    } else if (!is_nonreal && !diagnose && nfcxx_variable_type_fails(template_sym, tssp, list_for_instantiation)) {\n      err = TRUE;\n" \
+   "    }  /* if */\n    if (err) {\n      if (list_copied) {\n        free_template_arg_list(list_for_instantiation);\n      }  /* if */\n      free_template_arg_list(*new_templ_arg_list);\n      *new_templ_arg_list = NULL;\n      goto done;", 1],
   # `template <class D> constexpr decltype(H<int>::table) H<int, D>::table;`, which C++11 needs for a constexpr array of a template (dragonbox,
   # in yaml-cpp): the member's own type says array<int, hi - lo + 1>, with a size that depends for EDG and not for gcc and clang. Both types
   # are of one template and one of them depends, so an instance tells whether they agree.
