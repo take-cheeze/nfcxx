@@ -1,4 +1,5 @@
-"""Native Pulsar2 builds of elementwise ops, RMSNorm and Softmax, for ``norm_gen.py``.
+"""Native Pulsar2 builds of elementwise ops, RMSNorm, Softmax and MatMul, for
+``norm_gen.py`` and ``matmul_gen.py``.
 
 Usage::
 
@@ -9,8 +10,8 @@ Usage::
 
 ``AMP`` is in percent. ``OP`` is ``add`` and ``mul`` of two inputs,
 ``square``, ``mean`` (last axis, kept), ``sqrt``, ``addc`` (a constant scalar),
-``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), ``matmul`` (two
-activations, ``[R, K]`` by ``[K, 128]``), ``softmax`` (last axis), or ``rms``:
+``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), ``matmul<N>`` (two
+activations, ``[R, K]`` by ``[K, N]``), ``softmax`` (last axis), or ``rms``:
 ``y = x / sqrt(mean(x * x) + eps) * g`` with constants ``eps`` and ``g [K]``, the
 form of PLaMo's norms. Each goes to ``ROOT/<op>_r<R>k<K>_s<SEED>_a<AMP>_b<BITS>_npu<CORES>``.
 """
@@ -40,7 +41,7 @@ if _HERE not in sys.path:
 IMAGE = "pulsar2:7.0-lite"
 MIN_FREE = 25 << 30
 EPS = 1e-6
-NAME = re.compile(r"([a-z]+)_r(\d+)k(\d+)_s(\d+)_a(\d+)_b(\d+)_npu([13])$")
+NAME = re.compile(r"([a-z]+[0-9]*)_r(\d+)k(\d+)_s(\d+)_a(\d+)_b(\d+)_npu([13])$")
 
 
 def case_name(op, rows, k, seed=1, amp=100, bits=16, cores=1) -> str:
@@ -89,12 +90,12 @@ def graph(op: str, rows: int, k: int, seed: int) -> tuple[list, dict, dict, list
         ]
         const = {"eps": np.float32(EPS), "g": gamma(k, seed)}
         return nodes, const | axes, {"a": x}, x
-    if op == "matmul":  # b [K, 128]
+    if op.startswith("matmul"):
         return (
             [node("MatMul", ["a", "b"], ["y"])],
             {},
-            {"a": x, "b": [k, 128]},
-            [rows, 128],
+            {"a": x, "b": [k, int(op[6:])]},
+            [rows, int(op[6:])],
         )
     if op == "softmax":
         return [node("Softmax", ["a"], ["y"], axis=-1)], {}, {"a": x}, x
@@ -206,6 +207,10 @@ def generated(name: str, cal: dict, **kw) -> onnx.ModelProto:
     op, rows, k, seed, _, _, cores = parse_name(name)
     if op == "rms":
         return ng.rms_model(k, gamma(k, seed), EPS, cal, rows, cores, **kw)
+    if op.startswith("matmul"):
+        import matmul_gen as mg
+
+        return mg.matmul_model(rows, k, int(op[6:]), cal, **kw)
     if op in ("add", "mul"):
         return ng.binary_model(op.capitalize(), [rows, k], cal, **kw)
     if op == "softmax":
@@ -223,14 +228,15 @@ def device(root: str, names: list[str], inputs: int = 3) -> int:
         path = os.path.join(d, "generated.axmodel")
         onnx.save(generated(name, calibration(d)), path)
         native = os.path.join(d, "out", "compiled.axmodel")
-        shapes, rng, same = graph(op, rows, k, seed)[2], np.random.default_rng(77), 0
+        _, shapes, out = graph(op, rows, k, seed)[1:]
+        rng, same, size = np.random.default_rng(77), 0, 4 * int(np.prod(out))
         for _ in range(inputs):
             x = {n: sample(n, s, amp, rng).tobytes() for n, s in shapes.items()}
             a, b = (pd.run_on_device_with_inputs(p, x) for p in (native, path))
             if a.error or b.error:
                 print(name, "device error:", (a.error or b.error)[-300:], flush=True)
                 break
-            same += a.outputs[0] == b.outputs[0] and len(b.outputs[0]) == 4 * rows * k
+            same += a.outputs[0] == b.outputs[0] and len(b.outputs[0]) == size
         bad += same != inputs
         print(f"{name}: {same}/{inputs} outputs bit-identical", flush=True)
     return 1 if bad else 0
