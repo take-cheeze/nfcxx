@@ -1087,6 +1087,9 @@ struct Alloc_ {
       if (b.jreg) b.jreg = reg[b.jreg] + 1;
       b.ins = o;
     }
+    // (what the last block leaves in registers when it does not return: edges() takes a register of a phi for one that its block's entry says)
+    for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
+    busy = 0;
   }
   std::vector<int> mark;
   std::vector<char> dead_;
