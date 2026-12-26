@@ -936,6 +936,28 @@ Return type, or the type that it is where it is a decltype of an expression with
 static a_boolean deduce_one_parameter(
 ~, 1],
   ["      arg_type = operand->type;\n", "      arg_type = nfcxx_known_type(operand->type);\n", 1]])
+edit.call("class_decl.c", [
+  # The defaults of an inherited constructor are copied when its class's fixups run, or early for an overload set in a class
+  # that is still open. The constructor that it is copied from can be inherited too, and wait for its own copy
+  # (range-v3: mixin<B> : B, with B::B from basic_mixin, inside another class)
+  ["  check_assertion(brp != NULL);\n  if (is_copy_or_move_ctor) {\n    /* Copy/move constructors can only be inherited",
+   "  check_assertion(brp != NULL);\n" \
+   "  if (brp->is_inheriting_ctor) {\n" \
+   "    a_type_ptr  parent = parent_class_of(brp);\n" \
+   "    if (class_symbol_supp(symbol_for(parent))->routine_fixup_list != NULL) {\n" \
+   "      a_type_qualifier_set  *p_quals = NULL;\n" \
+   "      push_class_and_template_reactivation_scope(\n" \
+   "                               parent, is_unspecialized_template_class(parent),\n" \
+   "                               /*extend_namespace=*/TRUE);\n" \
+   "      copy_inh_ctor_default_args_if_needed(brp,\n" \
+   "                                           is_copy_constructor(\n" \
+   "                                             brp, parent, p_quals,\n" \
+   "                                             /*include_move_ctors=*/TRUE,\n" \
+   "                                             /*is_declarative_context=*/TRUE));\n" \
+   "      pop_class_reactivation_scope();\n" \
+   "    }  /* if */\n" \
+   "  }  /* if */\n" \
+   "  if (is_copy_or_move_ctor) {\n    /* Copy/move constructors can only be inherited", 1]], patched: true)
 edit.call("scope_stk.c", [
   # The body of a generic lambda in a block with `using namespace r;`, instantiated from a template of r: the block was entered
   # again with r's scope before it, and only then set to follow the file's. A namespace in r that is visible with r (unnamed,
