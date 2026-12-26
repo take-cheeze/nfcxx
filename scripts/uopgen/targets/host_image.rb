@@ -10,7 +10,9 @@
 #   - a value that is read once is part of its reader's loop; others keep the few rows their readers still need, so a chain of
 #     filters runs a row at a time in the L1 cache. The rows are divided among threads.
 #
-# Everything is integers, so the program's result is the model's, not an approximation. What is not known here is refused.
+# Almost everything is integers, so the program's result is the model's, not an approximation. Floats are float32 with one
+# rounding for each operation, as in ONNX: the C compiler must not contract them (scripts/vision_host.py has the flags).
+# What is not known here is refused.
 require_relative "onnx_graph"
 
 module UopGen
@@ -43,19 +45,19 @@ module UopGen
     Coef = Struct.new(:axis, :list) # axis: 2, a number for each row; 3, for each column
 
     # A plane that is computed. kind: input, rows (expr), transpose (of src). full: it is kept whole, not a few rows of it.
-    # Of rows, in place of expr: stack, Stages one above the other; pack, the Expr of each colour of [1, H, W, C];
-    # fir, a Fir. All of them have w numbers in a row
+    # Of rows, in place of expr: stack, Stages one above the other; beside, Stages next to each other; pack, the Expr of
+    # each colour of [1, H, W, C]; fir, a Fir. All of them have w numbers in a row
     class Stage
-      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :pack, :fir
+      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :beside, :pack, :fir
 
-      def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, pack: nil, fir: nil, lo: 0, hi: 255)
-        @id, @kind, @h, @w, @expr, @src, @stack, @pack, @fir = id, kind, h, w, expr, src, stack, pack, fir
+      def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, beside: nil, pack: nil, fir: nil, lo: 0, hi: 255)
+        @id, @kind, @h, @w, @expr, @src, @stack, @beside, @pack, @fir = id, kind, h, w, expr, src, stack, beside, pack, fir
         @lo, @hi = expr ? [expr.lo, expr.hi] : [lo, hi]
         @full = kind != :rows
         @ring = 1
       end
 
-      def exprs = stack ? stack.flat_map(&:exprs) : pack || [expr || fir&.load].compact
+      def exprs = (stack || beside)&.flat_map(&:exprs) || pack || [expr || fir&.load].compact
       def type = HostImage.type(lo, hi)
     end
 
@@ -73,11 +75,12 @@ module UopGen
     MAX_RING = 64
     TYPES = [["uint8_t", 0, 255], ["int8_t", -128, 127], ["uint16_t", 0, 65_535], ["int16_t", -32_768, 32_767],
              ["int32_t", -2**31, 2**31 - 1], ["int64_t", -2**63, 2**63 - 1]].freeze
-    BYTES = { "uint8_t" => 1, "int8_t" => 1, "uint16_t" => 2, "int16_t" => 2, "int32_t" => 4, "int64_t" => 8 }.freeze
+    BYTES = { "uint8_t" => 1, "int8_t" => 1, "uint16_t" => 2, "int16_t" => 2, "int32_t" => 4, "int64_t" => 8, "float" => 4 }.freeze
 
     module_function
 
-    def type(lo, hi) = (TYPES.find { |_, a, b| a <= lo && hi <= b } or raise Error, "a value outside of 64 bits").first
+    # the bounds of a float are Floats
+    def type(lo, hi) = lo.is_a?(Float) ? "float" : (TYPES.find { |_, a, b| a <= lo && hi <= b } or raise Error, "a value outside of 64 bits").first
 
     # --- expressions, with their ranges
 
@@ -106,6 +109,17 @@ module UopGen
       when :eq then x == y ? 1 : 0
       when :gt then x > y ? 1 : 0
       when :sel then x.zero? ? z : y
+      # Of float32. In double precision and then rounded once more, one operation answers what it does in float32
+      when :fadd then f32(x + y)
+      when :fsub then f32(x - y)
+      when :fmul then f32(x * y)
+      when :fdiv then f32(x / y)
+      when :fsqrt then f32(Math.sqrt(x))
+      when :fmin then x < y ? x : y
+      when :fmax then x > y ? x : y
+      when :float then f32(x.to_f)
+      when :trunc then x.truncate
+      else raise Error, "no value of #{op}"
       end
     end
 
@@ -141,6 +155,35 @@ module UopGen
     end
 
     def constant?(e) = e.op == :const
+    def float?(e) = e.lo.is_a?(Float)
+    def f32(x) = [x].pack("e").unpack1("e")
+
+    # Of float32. Rounding keeps the order, so the rounded ends are the ends of what is rounded
+    def float(op, *a)
+      x, y = a
+      ends = ->(&f) { [x.lo, x.hi].product([y.lo, y.hi]).map { |p, q| f.(p, q) }.minmax }
+      lo, hi = case op
+               when :fadd then [x.lo + y.lo, x.hi + y.hi]
+               when :fsub then [x.lo - y.hi, x.hi - y.lo]
+               when :fmul then x.equal?(y) ? [x.lo.positive? || x.hi.negative? ? [x.lo**2, x.hi**2].min : 0.0, [x.lo**2, x.hi**2].max] : ends.call { |p, q| p * q }
+               when :fdiv
+                 raise Error, "a division by what may be 0" unless y.lo.positive? || y.hi.negative?
+
+                 ends.call { |p, q| p / q }
+               when :fsqrt
+                 raise Error, "the root of what may be negative" if x.lo.negative?
+
+                 [Math.sqrt(x.lo), Math.sqrt(x.hi)]
+               when :fmin then [[x.lo, y.lo].min, [x.hi, y.hi].min]
+               when :fmax then [[x.lo, y.lo].max, [x.hi, y.hi].max]
+               when :float then [x.lo.to_f, x.hi.to_f]
+               when :trunc then return Expr.new(op, a, nil, x.lo.truncate, x.hi.truncate)
+               end
+      lo, hi = f32(lo), f32(hi)
+      raise Error, "a float that may be infinite" unless lo.finite? && hi.finite?
+
+      a.all? { |e| constant?(e) } ? const(lo) : Expr.new(op, a, nil, lo, hi)
+    end
 
     # The same with fewer operations, or nil. A division that rounds down is written as (x + k * n) / n - k in ONNX
     def simpler(op, x, y)
@@ -224,7 +267,7 @@ module UopGen
 
     # a table of a pixel, with what is around it, is one table
     def fold(e)
-      return e unless e.table? && e.coefs.empty? && e.hi <= 255 && e.lo >= 0
+      return e unless e.table? && !float?(e) && e.coefs.empty? && e.hi <= 255 && e.lo >= 0
 
       l = e.loads
       return e unless l.uniq { |x| [x.arg.stage, x.arg.rows, x.arg.cols] }.size == 1 && l[0].lo >= 0 && l[0].hi <= 255
@@ -494,7 +537,8 @@ module UopGen
       def value(name)
         @values[name] ||= begin
           c = @constants[name] or raise Error, "no value #{name}"
-          raise Error, "the constant #{name} is no integer" unless c.data.all?(Integer)
+          floats = c.data.size == 1 && c.data[0].is_a?(Float) && c.data[0].finite? && HostImage.f32(c.data[0]) == c.data[0]
+          raise Error, "the constant #{name} is no integer" unless floats || c.data.all?(Integer)
 
           if c.data.size == 1 then Value.new(c.dims, HostImage.const(c.data[0]))
           elsif c.dims.size == 4 && (axis = [2, 3].find { |a| c.dims[a] == c.data.size }) then Value.new(c.dims, HostImage.coef(axis, c.data))
@@ -617,15 +661,28 @@ module UopGen
         Value.new(s, v.expr)
       end
 
-      # One image above the other
-      def above(vs)
-        raise Error, "Concat of #{vs.map(&:shape)}" unless vs.all? { |v| image(v) && plane?(v.shape) } && vs.map { |v| v.shape[3] }.uniq.size == 1
-
-        parts = vs.map do |v|
+      # The stages of images that are parts of one
+      def parts(vs)
+        vs.map do |v|
           s = rows_of(v.expr, v.rows, v.cols)
           @stages.delete_if { |x| x.equal?(s) }
           s
         end
+      end
+
+      def beside(vs)
+        parts = parts(vs)
+        raise Error, "images of different types next to each other" unless parts.map(&:type).uniq.size == 1
+
+        s = add(:rows, vs[0].rows, vs.sum(&:cols), beside: parts, lo: parts.map(&:lo).min, hi: parts.map(&:hi).max)
+        Value.new([1, 1, s.h, s.w], whole(s))
+      end
+
+      # One image above the other
+      def above(vs)
+        raise Error, "Concat of #{vs.map(&:shape)}" unless vs.all? { |v| image(v) && plane?(v.shape) } && vs.map { |v| v.shape[3] }.uniq.size == 1
+
+        parts = parts(vs)
         s = add(:rows, vs.sum(&:rows), vs[0].cols, stack: parts, lo: parts.map(&:lo).min, hi: parts.map(&:hi).max)
         Value.new([1, 1, s.h, s.w], whole(s))
       end
@@ -637,10 +694,12 @@ module UopGen
           return Value.new([1, vs.size, *vs[0].shape[2, 2]], nil, nil, vs)
         end
 
+        raise Error, "Concat of #{vs.map(&:shape)}" unless n["axis"] % 4 == 3 && vs.map { |v| v.shape[0, 3] }.uniq.size == 1
+        return beside(vs) if vs.all? { |v| image(v) && plane?(v.shape) } && !(vs.all? { |v| v.expr.op == :load } && vs.map { |v| [v.expr.arg.stage, v.expr.arg.rows] }.uniq.size == 1)
+
         vs = vs.map { |v| staged(v) }
         a = vs.map { |v| v.expr.arg }
-        ok = n["axis"] % 4 == 3 && a.all? { |x| x.stage == a[0].stage && x.rows == a[0].rows } && vs.map { |v| v.shape[0, 3] }.uniq.size == 1
-        raise Error, "Concat of different images" unless ok
+        raise Error, "Concat of different images" unless a.all? { |x| x.stage == a[0].stage && x.rows == a[0].rows }
 
         cols = a.flat_map(&:cols)
         Value.new([*vs[0].shape[0, 3], cols.size], HostImage.load(a[0].stage, a[0].rows, cols))
@@ -665,15 +724,22 @@ module UopGen
 
       def join(op, vs)
         vs.each { |v| raise Error, "arithmetic on floats" if v.float || !image(v) }
+        both = (op == :sel ? vs[1..] : vs).map { |v| HostImage.float?(v.expr) }
+        raise Error, "floats with integers" if both.uniq.size > 1
         shape = vs.map(&:shape).max_by { |s| s.reduce(1, :*) }
         fits = ->(v) { v.expr.op == :const || (v.expr.op == :coef && [2, 3].all? { |a| v.shape[a] == (a == v.expr.arg.axis ? shape[a] : 1) }) }
         vs.each { |v| raise Error, "#{v.shape} with #{shape}" unless v.shape == shape || fits.(v) }
-        Value.new(shape, HostImage.alu(op, *vs.map(&:expr)))
+        es = vs.map(&:expr)
+        return Value.new(shape, HostImage.alu(op, *es)) unless both[0]
+        return Value.new(shape, Expr.new(op, es, nil, 0, 1)) if %i[gt eq].include?(op)
+        return Value.new(shape, Expr.new(op, es, nil, [es[1].lo, es[2].lo].min, [es[1].hi, es[2].hi].max)) if op == :sel
+
+        Value.new(shape, HostImage.float(:"f#{op}", *es))
       end
 
       # the type of the result must hold it, or the operator wraps
       def int32(v)
-        raise Error, "a sum outside of int32" unless v.expr.lo >= -2**31 && v.expr.hi < 2**31
+        raise Error, "a sum outside of int32" unless HostImage.float?(v.expr) || v.expr.lo >= -2**31 && v.expr.hi < 2**31
 
         v
       end
@@ -696,6 +762,8 @@ module UopGen
 
       def on_Div(n)
         x, y = n.inputs.map { |i| value(i) }
+        return join(:div, [x, y]) if HostImage.float?(image(x))
+
         ok = y.expr&.op == :const && y.expr.arg.positive? && image(x).lo >= 0
         raise Error, "Div of what may be negative, or not by a number" unless ok
 
@@ -719,13 +787,25 @@ module UopGen
 
       def on_Cast(n)
         v = value(n.inputs[0])
+        if !v.float && n["to"] == OM::FLOAT
+          return HostImage.float?(image(v)) ? v : Value.new(v.shape, HostImage.float(:float, v.expr))
+        end
+        # towards 0, as C does
+        v = Value.new(v.shape, HostImage.float(:trunc, v.expr)) if !v.float && HostImage.float?(image(v))
         range = { OM::UINT8 => [0, 255], OM::INT32 => [-2**31, 2**31 - 1], OM::INT64 => [-2**63, 2**63 - 1] }[n["to"]]
         raise Error, "Cast to the type #{n["to"]}" unless range && !v.float && v.expr.lo >= range[0] && v.expr.hi <= range[1]
 
         v
       end
 
-      def f32(x) = [x].pack("e").unpack1("e")
+      def f32(x) = HostImage.f32(x)
+
+      def on_Sqrt(n)
+        v = value(n.inputs[0])
+        raise Error, "Sqrt of integers" unless !v.float && HostImage.float?(image(v))
+
+        Value.new(v.shape, HostImage.float(:fsqrt, v.expr))
+      end
 
       def on_DequantizeLinear(n)
         v = value(n.inputs[0])
@@ -888,11 +968,21 @@ module UopGen
             end
             nil
           end
-          group[0].h.times do |y|
+          all = lambda do |y|
             group.each do |s|
               bad = run.(s, y) or next
               bad.full = true
               return false
+            end
+            true
+          end
+          seen = Array.new(group[0].h) { |y| all.(y) ? at.dup : (return false) }
+          # A thread may start at any row, and then needs more rows at once than one that comes from above, until it is where that is
+          (1...group[0].h).each do |start|
+            at, low = {}.compare_by_identity, {}.compare_by_identity
+            (start...group[0].h).each do |y|
+              return false unless all.(y)
+              break if at.size == seen[y].size && at.all? { |p, n| seen[y][p] == n }
             end
           end
         end
@@ -914,16 +1004,16 @@ module UopGen
         temps = @plan.stages.select { |s| s.full && s.kind != :input && s.out.nil? }
         rings = rows.reject(&:full)
         @c << PRELUDE
-        @c << FIR if rows.any? { |s| s.fir || s.stack&.any?(&:fir) }
+        @c << FIR if rows.any? { |s| s.fir || (s.stack || s.beside)&.any?(&:fir) }
         @c << "typedef struct {\n  const uint8_t *const *in; uint8_t *const *out;"
         temps.each { |s| @c << "  #{s.type} *t#{s.id};" }
-        @firs = rows.flat_map { |s| s.stack ? s.stack.each_with_index.filter_map { |x, i| "fir#{s.id}_#{i}" if x.fir } : s.fir ? ["fir#{s.id}"] : [] }
+        @firs = rows.flat_map { |s| (p = s.stack || s.beside) ? p.each_with_index.filter_map { |x, i| "fir#{s.id}_#{i}" if x.fir } : s.fir ? ["fir#{s.id}"] : [] }
         @firs.each { |f| @c << "  const image_fir *#{f};" }
         rings.each { |s| @c << "  int n#{s.id}; #{s.type} r#{s.id}[#{s.ring}][#{pitch(s)}] __attribute__((aligned(64)));" }
         @c << "} C;\n"
         rows.each do |s|
-          s.stack&.each_with_index { |x, i| stage(x, "#{s.id}_#{i}") }
-          s.stack ? stacked(s) : stage(s)
+          (s.stack || s.beside)&.each_with_index { |x, i| stage(x, "#{s.id}_#{i}") }
+          s.stack || s.beside ? joined(s) : stage(s)
         end
         levels
         size = temps.map { |s| "  if (!(p->temp[#{temps.index(s)}] = aligned_alloc(64, #{(s.h * pitch(s) * BYTES[s.type] + 63) / 64 * 64}))) return 0;" }
@@ -993,11 +1083,18 @@ module UopGen
         @c << "  else { const int e = y < #{a} ? y : y - #{b - a}; #{names.map { |v| "#{v} = #{v}t[e];" }.join(" ")} }"
       end
 
-      # The rows of the images one above the other
-      def stacked(s)
+      # The rows of the images one above the other, or next to each other
+      def joined(s)
         @c << "// #{s.h} x #{s.w} #{s.type}#{s.full ? "" : ", #{s.ring} rows kept"}"
         @c << "static void row#{s.id}(C *c, int y, #{s.type} *restrict d) {"
-        raise Error, "images of different types one above the other" unless s.stack.map(&:type).uniq == [s.type]
+        raise Error, "images of different types in one" unless (s.stack || s.beside).map(&:type).uniq == [s.type]
+
+        left = 0
+        s.beside&.each_with_index do |x, i|
+          @c << "  row#{s.id}_#{i}(c, y, d#{" + #{left}" if left.positive?});"
+          left += x.w
+        end
+        return @c << "}\n" if s.beside
 
         top = 0
         s.stack.each_with_index do |x, i|
@@ -1060,7 +1157,7 @@ module UopGen
             at = v + coefs.each_with_index.map { |k, i| k.axis == 2 ? "k#{i}" : "w#{i}[#{x}]" }
             exprs.each_with_index.map do |e, i|
               r = if e.op == :load then v[loads.index { |l| key(l) == key(e) }]
-                  elsif plain.(e) then e.arg.to_s
+                  elsif plain.(e) then literal(e.arg)
                   else "f#{id}_#{i}(#{at.join(", ")})"
                   end
               "d[#{s.pack ? "#{exprs.size} * (#{d}) + #{i}" : d}] = #{r};"
@@ -1116,16 +1213,22 @@ module UopGen
 
       SIGN = { add: "+", sub: "-", mul: "*", and: "&", or: "|", xor: "^", shr: ">>", div: "/" }.freeze
 
+      def literal(v) = v.is_a?(Float) ? format("%af", v) : v.to_s
+
       # Each operation in the type that holds its operands and its result
       def code(e, loads, coefs)
         case e.op
-        when :const then return e.arg.to_s
+        when :const then return literal(e.arg)
         when :coef then return "k#{coefs.index(e.arg)}"
         when :load then return "v#{loads.index { |l| key(l) == key(e) }}"
         end
         a = e.args.map { |x| code(x, loads, coefs) }
-        t = HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max)
+        t = HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max) unless [e, *e.args].any? { |x| HostImage.float?(x) }
         case e.op
+        when :float, :trunc then "((#{e.op == :float ? "float" : "int32_t"})#{a[0]})"
+        when :fsqrt then "__builtin_sqrtf(#{a[0]})"
+        when :fmin, :fmax then "image_#{e.op.to_s[1..]}_float(#{a.join(", ")})"
+        when :fadd, :fsub, :fmul, :fdiv then "(#{a.join(" #{SIGN[e.op.to_s[1..].to_sym]} ")})"
         when :min, :max then "image_#{e.op}_#{t}(#{a.join(", ")})"
         when :gt then "(#{a[0]} > #{a[1]})"
         when :eq then "(#{a[0]} == #{a[1]})"
@@ -1180,7 +1283,7 @@ module UopGen
       #define EXTREMES(T) \\
         static inline T image_min_##T(T a, T b) { return a < b ? a : b; } \\
         static inline T image_max_##T(T a, T b) { return a > b ? a : b; }
-      EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t)
+      EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t) EXTREMES(float)
 
       static inline void image_table(uint8_t *restrict d, const uint8_t *restrict s, const uint8_t *t, int n) {
         int x = 0;

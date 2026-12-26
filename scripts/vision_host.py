@@ -17,6 +17,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
+# what float32 needs to be ONNX's: no product and sum in one step. The other two change no result, and let roots be vectors
+FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math"]
 
 
 def render(model):
@@ -35,7 +37,7 @@ def build(source, out, flags=None):
     flags = FLAGS if flags is None else flags
     if os.uname().machine not in ("x86_64", "i686"):
         flags = [f for f in flags if not f.startswith("-mprefer")]
-    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
+    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, *FLOATS, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
                    input=source, text=True, check=True)
 
 

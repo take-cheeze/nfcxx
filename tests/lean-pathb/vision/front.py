@@ -2,17 +2,22 @@
 """The front ends (scripts/vision_ffmpeg.py, scripts/vision_cv.py) against the programs they stand for, and the code of
 scripts/uopgen/targets/host_image.rb against ONNX Runtime. Every pixel must be equal.
 
-    front.py [commands] [opencv] [code]     (default: all; FFMPEG=PATH is the ffmpeg to compare with)
+    front.py [commands] [opencv] [code]     (default: all; FFMPEG=PATH is the ffmpeg to compare with, ONLY=REGEX the commands,
+                                            KEEP=FOLDER keeps the compiled code for the next run)
 
 commands: the model of an ffmpeg command, against ffmpeg running that command. opencv: a function traced by vision_cv,
 against the same function with cv2. Both by ONNX Runtime and by generated code. code: every filter of check.py and random
 chains, compiled for this machine, for AVX2 and for plain x86-64 (the tables and transpositions differ), on 1 to 5 threads.
 """
 import functools
+import hashlib
 import os
 import random
+import re
+import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -21,6 +26,7 @@ import onnxruntime as ort
 import check
 import vision_cv
 import vision_ffmpeg
+import vision_ffmpeg_text
 import vision_host
 import vision_onnx
 
@@ -33,7 +39,7 @@ def expect(name, ok, why=""):
     count += 1
     if not ok:
         bad += 1
-        print(f"FAIL {name[:110]} {why}")
+        print(f"FAIL {name[:400]} {why}")
 
 
 def refused(name, f):
@@ -44,6 +50,23 @@ def refused(name, f):
         expect(name, True)
 
 
+def kept(build, d):
+    """vision_host.build that keeps what it makes in the folder d: the C compiler is most of the time of these tests."""
+    def f(source, out, flags=None):
+        key = os.path.join(d, hashlib.sha256(repr((source, flags, vision_host.FLAGS, vision_host.FLOATS, os.environ.get("CC"))).encode()).hexdigest())
+        if not os.path.exists(key):
+            build(source, out, flags)
+            shutil.copy(out, f"{key}.{os.getpid()}.{threading.get_ident()}")
+            os.replace(f"{key}.{os.getpid()}.{threading.get_ident()}", key)
+        shutil.copy(key, out)
+    return f
+
+
+if os.environ.get("KEEP"):
+    os.makedirs(os.environ["KEEP"], exist_ok=True)
+    vision_host.build = kept(vision_host.build, os.environ["KEEP"])
+
+
 def by_ort(model, images):
     opts = ort.SessionOptions()
     opts.log_severity_level, opts.intra_op_num_threads = 3, 1
@@ -52,8 +75,9 @@ def by_ort(model, images):
     return [v[0, 0] if v.shape[1] == 1 else v[0] for v in got]
 
 
-def by_code(model, images, threads=2):
-    """Compiled for one of BUILDS, which the size chooses."""
+def by_code(model, images, threads=None):
+    """Compiled for one of BUILDS and run on 2 to 5 threads, which the size chooses."""
+    threads = threads or sum(i.size for i in images) // 7 % 4 + 2
     how = list(BUILDS)[sum(i.size for i in images) % len(BUILDS)] if os.uname().machine == "x86_64" else "this machine"
     got = vision_host.load(model, threads, BUILDS[how])(*images)
     return list(got) if isinstance(got, tuple) else [got]
@@ -84,6 +108,50 @@ COMMANDS += [(f, c) for f in ("yuv420p", "yuv444p", "gbrp") for c in (
 COMMANDS += [("yuv420p", "negate=components=y"), ("yuv422p", "negate=components=u+v,vflip"), ("gbrp", "negate=components=r,lutrgb=g=val/3:b=17"),
              ("yuv444p", "lutyuv=u=128:v=128"), ("yuv422p", "crop=30:21:7:7,hflip"), ("yuv440p", "crop=33:20,negate")]
 GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"), ("yuv420p", "[a]vflip;[0:v]hflip[a]")]
+
+# The operators of scripts/vision_filters.py: formats, filters. SIZE are frames whose planes have no odd size.
+SIZE = (56, 68)
+YUV, GREY = ("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("gray", "gbrp", "yuv420p", "yuv422p")
+WRITTEN = [(f, c) for fs, cs in (
+    (("gray", "yuv420p", "yuv422p", "yuv444p"), (
+        "eq", "eq=contrast=1.5:brightness=-0.1", "eq=contrast=-3:saturation=2.5", "eq=gamma=1.7:gamma_r=0.6:gamma_b=1.3", "eq=contrast=9:gamma=0.4:gamma_weight=0.3")),
+    (("gbrp", "rgb24", "bgr24"), (
+        "colorlevels=rimin=0.1:gimax=0.7:bomin=0.2:romax=0.5", "colorlevels=rimin=0.9:rimax=0.2", "curves=vintage", "curves=all='0/0 0.3/0.7 1/1':interp=pchip",
+        "curves=r='0.2/0.9 0.5/0.1 0.8/0.7':g='0.4/0.3':master='0/0.1 1/0.8'", "curves=preset=strong_contrast:blue='0/1 1/0':interp=1", "curves=cross_process,curves=negative",
+        "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131", "colorchannelmixer=rr=-1.3:bg=2", "colorbalance=rs=.3:gm=-.4:bh=.6:rm=1", "colorbalance=bs=-1:gh=-0.77",
+        "vibrance=0.7", "vibrance=-1.3:rbal=2:gbal=-3:bbal=0.4:alternate=1", "colorcontrast=rc=.5:gm=-.3:by=1:rcw=.7:gmw=.2:byw=1", "colorcontrast=rc=-.8:rcw=1:pl=.6")),
+    (GREY, (
+        "boxblur", "boxblur=3:1", "boxblur=lr=min(cw\\,ch)/5:lp=3:cr=1:cp=1", "avgblur", "avgblur=5:sizeY=2", "avgblur=40:planes=5", "median", "median=planes=1",
+        "erosion=coordinates=7", "erosion=coordinates=90:threshold0=30:threshold1=9", "dilation=threshold0=9", "dilation=coordinates=129:threshold2=0", "inflate", "inflate=threshold0=20",
+        "deflate,inflate=threshold1=0", "deflate=threshold0=3", "prewitt", "prewitt=scale=0.3:delta=17.5", "sobel", "sobel=scale=1.7", "sobel=planes=1:delta=20", "roberts=scale=2:delta=0.1",
+        "scharr", "scharr=0xF:3:9", "kirsch", "kirsch=scale=0.2:delta=9", "pixelize", "pixelize=5:7:min", "pixelize=w=9:h=30:mode=max:planes=3", "pixelize=200:200",
+        "pad=iw+20:ih+10:4:6", "pad=w=100:h=ow*3/4:x=(ow-iw)/2:y=(oh-ih)/2:color=0x336699", "pad=90:0:-1:0:Orange", "fillborders=4:6:2:8", "fillborders=5:3:7:1:mirror", "fillborders=5:3:7:2:reflect",
+        "fillborders=8:6:4:2:mode=wrap", "fillborders=8:6:4:2:mode=fixed:color=red", "fillborders=8:6:4:9:mode=fade:color=0x80c0e0", "field", "field=bottom", "il=d:d", "il=l=i:c=i:ls=1:cs=1",
+        "il=d:d:ls=1", "il=ls=1", "lut=val/2,boxblur=1,hflip,avgblur=2,erosion", "setsar=1,setdar=16/9,setfield=tff,median")),
+    (YUV, (
+        "unsharp", "unsharp=3:7:-1.3:5:5:0.8", "unsharp=13:9:1.5", "hue=s=0", "hue=h=40:s=1.7:b=-2", "hue=H=PI/3", "chromashift=3:-2:-4:1", "chromashift=cbh=-7:crv=6:edge=wrap", "swapuv,shuffleplanes=0:2:1:0",
+        "colorcorrect=.1:-.2:.3:.05:1.4", "colorcorrect=saturation=-2", "drawbox=10:12:30:20:red@0.4", "drawbox=x=5:y=3:w=21:h=13:color=yellow:t=fill", "drawbox=7:9:11:13:invert:2,drawgrid=w=11:h=9:c=blue@.3",
+        "drawbox=x=-5:y=ih-h-t:w=iw/2:h=0x15:t=5", "drawgrid=x=3:y=1:w=iw/3:h=ih/4:t=2:c=invert", "setrange=full,format=gbrp", "setparams=range=tv:colorspace=bt709,format=rgb24")),
+    (("rgb24", "bgr24"), ("drawbox=10:12:30:20:red@0.4", "drawgrid=w=11:h=9:c=blue@.3,drawbox=c=invert:t=4", "field,il=d", "pad=80:70:5:3:teal", "extractplanes=g,avgblur")),
+    (("yuv420p", "yuv422p", "yuv444p"), ("colormatrix=bt709:bt601", "colormatrix=smpte240m:bt2020", "colormatrix=bt470:fcc,format=gbrp", "colormatrix=bt601:bt709,scale=40:40,format=rgb24")),
+    (("gbrp",), ("rgbashift=rh=3:gv=-4:bh=-2", "rgbashift=5:1:-9:0:0:7:edge=wrap", "shuffleplanes=2:0:1:0"))) for f in fs for c in cs]
+# Several branches. In a graph %s is the mode, or what is under test.
+MODES = """addition grainmerge and average burn darken difference grainextract divide dodge exclusion extremity freeze glow hardlight hardmix heat lighten linearlight multiply
+multiply128 negation normal or overlay phoenix pinlight reflect screen softlight subtract vividlight xor softdifference geometric harmonic hardoverlay""".split()
+TWO = "split[a][b];[b]vflip,lut=255-val[c];[a][c]"
+BRANCHES = [(f, TWO + c) for f in ("gray", "gbrp", "yuv420p") for c in (
+    "blend=all_mode=normal:all_opacity=0.3", "blend=c0_mode=screen:c0_opacity=.7:c1_mode=lighten", "blend=all_expr='A*0.7+B*.3'", "blend=c0_expr=if(gt(A\\,B)\\,A\\,B):c1_expr=(TOP+BOTTOM)/2",
+    "lut2='(x+y)/2':c1=max(x\\,y)", "lut2=c0=abs(x-y)+w/10", "hstack", "vstack,hflip", "maskedthreshold=40", "maskedthreshold=mode=diff:threshold=20:planes=1")]
+PAIRS = [("gray", f"split[a][b];[b]transpose[c];[a][c]blend=all_mode={m}{o}") for m in MODES for o in ("", ":all_opacity=0.6")]  # of all pixels
+PAIRS += [("gray", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("blend=all_mode=glow:all_opacity=0", "maskedthreshold=9", "maskedthreshold=9:1:diff", "blend=all_opacity=.77")]
+BRANCHES += [(f, "split=3[a][b][c];[b]vflip[d];[c]hflip,avgblur[e];[a][d][e]" + c) for f in ("gray", "yuv422p", "gbrp") for c in (
+    "maskedmin", "maskedmax=planes=1", "maskedmerge", "hstack=3", "vstack=inputs=3", "xstack=inputs=3:layout=0_0|w0_0|0_h0:fill=blue", "xstack=inputs=3:layout=0_0|0_h0|0_h0+h1")]
+BRANCHES += [("yuv420p", "split=4[a][b][c][d];[b]vflip[e];[c]lut=val/2[f];[d]negate[g];[a][e][f][g]" + c) for c in ("threshold", "xstack=inputs=4:grid=2x2")]
+BRANCHES += [(f"yuv{n}p", f"split[a][b];[b]crop=24:20,negate[c];[a][c]overlay={c}:format=yuv{n}") for n in (420, 422, 444) for c in ("5:7", "x=W-w-3:y=(H-h)/2", "-10:-3", "W-9:H-7", "500:0")]
+BRANCHES += [("yuv420p", c) for c in (
+    "extractplanes=y", "extractplanes=u+v[a][b];[a][b]hstack", "extractplanes=y+u+v[y][u][v];[v]negate[w];[y][u][w]mergeplanes=0x001020:yuv420p", "split[a][b];[b]swapuv[c];[a][c]mergeplanes=0x000112:yuv420p",
+    "split[a][b];[b]scale=iw/2:ih/2,hflip[c];[a][c]overlay=W-w:H-h", "split[a],hflip[b];[b][a]vstack", "format=gbrp,extractplanes=r+g+b[r][g][b];[r][g][b]mergeplanes=0x102000:format=gbrp,format=yuv444p",
+    "split[a][b];[a]format=gray[c];[b]format=gray,sobel[d];[c][d]blend=all_mode=lighten", "split[a][b];[a]boxblur=2[c];[b][c]blend=all_mode=grainextract,format=yuv444p")]
 
 
 # Conversions and scaling, with what follows the filters on the command line
@@ -127,8 +195,54 @@ def random_scales(r):
         yield r.choice(formats), ",".join(parts), "-vf", "", size
 
 
+def random_filters(r):
+    """The operators of vision_filters with random options, two or three in a row, for frames of a random size."""
+    def n(*of):
+        return r.randint(*of)
+
+    def x(lo, hi):
+        return f"{r.uniform(lo, hi):.3f}"
+
+    def some(names, value):
+        return ":".join(f"{k}={value()}" for k in names.split() if r.random() < .5)
+
+    def place():
+        return r.choice([str(n(-20, 90)), "(W-w)/2", "ih-20", "iw/3", "0"])
+    colour = lambda: r.choice(["red", "0x123456", "#fedcba@0.3", "white@0.77", "navy@.5"])  # noqa: E731
+    make = {
+        "eq": lambda: some("contrast brightness saturation gamma gamma_r gamma_g gamma_b gamma_weight", lambda: x(-1, 3)),
+        "boxblur": lambda: f"{n(0, 6)}:{n(0, 3)}:{n(0, 4)}:{n(0, 3)}", "avgblur": lambda: f"{n(1, 30)}:{n(1, 15)}:{n(0, 30)}",
+        "unsharp": lambda: f"{n(1, 7) * 2 + 1}:{n(1, 5) * 2 + 1}:{x(-2, 5)}:{n(1, 5) * 2 + 1}:{n(1, 5) * 2 + 1}:{x(-2, 5)}",
+        "erosion": lambda: f"{n(0, 255)}:{n(0, 99)}:{n(0, 300)}", "dilation": lambda: f"{n(0, 255)}:{n(0, 99)}:{n(0, 300)}",
+        "inflate": lambda: f"{n(0, 9)}:{n(0, 300)}", "deflate": lambda: f"{n(0, 9)}:{n(0, 300)}",
+        "prewitt": lambda: f"{n(1, 15)}:{x(0, 3)}:{x(-60, 60)}", "roberts": lambda: f"15:{x(0, 9)}:{x(-60, 60)}", "scharr": lambda: f"7:{x(0, 3)}:{x(-60, 60)}",
+        "kirsch": lambda: f"15:{x(0, 1)}:{x(-60, 60)}", "sobel": lambda: f"15:{x(0, 3)}", "pixelize": lambda: f"{n(1, 40)}:{n(1, 40)}:{r.choice(['avg', 'min', 'max'])}",
+        "pad": lambda: f"iw+{n(0, 30)}:ih+{n(0, 30)}:{n(0, 15)}:{n(0, 15)}:{colour()}",
+        "fillborders": lambda: f"{n(0, 9)}:{n(0, 9)}:{n(0, 9)}:{n(0, 9)}:{r.choice('smear mirror fixed reflect wrap fade'.split())}:{colour()}",
+        "chromashift": lambda: ":".join(str(n(-9, 9)) for _ in range(4)) + r.choice([":wrap", ""]), "rgbashift": lambda: ":".join(str(n(-9, 9)) for _ in range(6)) + ":0:0" + r.choice([":wrap", ""]),
+        "field": lambda: r.choice(["top", "bottom"]), "il": lambda: f"{r.choice('nid')}one:{r.choice('id')}".replace("ione", "i").replace("done", "d") + r.choice(["", ":ls=1", ":cs=1"]),
+        "drawbox": lambda: f"{n(-9, 40)}:{n(-9, 40)}:{n(0, 50)}:{n(0, 50)}:{r.choice([colour(), 'invert'])}:{n(1, 9)}",
+        "drawgrid": lambda: f"{n(-9, 40)}:{n(-9, 40)}:{n(3, 50)}:{n(3, 50)}:{r.choice([colour(), 'invert'])}:{n(1, 5)}",
+        "hue": lambda: f"h={x(-400, 400)}:s={x(-10, 10)}:b={x(-10, 10)}", "colorcorrect": lambda: ":".join(x(-1, 1) for _ in range(4)) + ":" + x(-3, 3),
+        "colormatrix": lambda: "{}:{}".format(*r.sample(["bt709", "fcc", "bt601", "smpte240m", "bt2020"], 2)), "colorlevels": lambda: some("rimin gimin bimin romin bomin", lambda: x(0, .4)) + ":gimax=" + x(.5, 1),
+        "curves": lambda: f"all='0/{x(0, 1)} {x(.1, .4)}/{x(0, 1)} {x(.5, .9)}/{x(0, 1)} 1/{x(0, 1)}':interp={r.choice(['natural', 'pchip'])}",
+        "colorchannelmixer": lambda: some("rr rg rb gr gg gb br bg bb", lambda: x(-2, 2)), "colorbalance": lambda: some("rs gs bs rm gm bm rh gh bh", lambda: x(-1, 1)),
+        "vibrance": lambda: f"{x(-2, 2)}:{x(-3, 3)}:{x(-3, 3)}:{x(-3, 3)}:alternate={n(0, 1)}", "colorcontrast": lambda: f"{x(-1, 1)}:{x(-1, 1)}:{x(-1, 1)}:{x(0, 1)}:{x(0, 1)}:{x(0, 1)}:{x(0, 1)}",
+        "median": lambda: "", "hflip": lambda: "", "transpose": lambda: ""}
+    for _ in range(int(os.environ.get("FILTERS", "250"))):
+        fmt = r.choice(["gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp", "gbrp", "rgb24", "bgr24"])
+        has = [k for k in make if fmt in vision_ffmpeg.vision_ffmpeg_filters.FILTERS.get(k, ([fmt],))[0]]
+        text = ",".join("=".join(filter(None, (k, make[k]()))) for k in r.choices(has, k=n(1, 3)))
+        if fmt != "rgb24" and r.random() < .3:
+            text = f"split[a][b];[b]{text}[c];[a][c]" + r.choice(["blend=all_mode=" + r.choice(MODES) + ":all_opacity=" + x(0, 1), "maskedthreshold=" + str(n(0, 99)), "hstack", "vstack",
+                                                                   f"overlay={place()}:{place()}:format={fmt[:-1]}"])
+        yield fmt, text, "-filter_complex", "", (n(16, 90), n(16, 70))
+
+
 def command(fmt, w, h, graph, option="-vf", after=""):
     out = ["-map", "[out]"] if graph.endswith("[out]") else []
+    # with several threads these two read rows of another width than the frame's, if the filter makes a new frame (6.1.1)
+    out += ["-filter_threads", "1", "-filter_complex_threads", "1"] if re.search("vibrance|colorlevels", graph) else []
     graph = [option, graph] if graph else []
     return ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", "-", *graph, *out, *after.split(), "-f", "rawvideo", "-"]
 
@@ -138,11 +252,19 @@ def commands():
     have = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout.split()
     cases = [(f, c, "-vf", "", (53, 67)) for f, c in COMMANDS] + [(f, c, "-filter_complex", "", (53, 67)) for f, c in GRAPHS]
     cases += [(f, c, "-vf", after, (53, 67)) for f, c, after in SCALES]
+    # an image of two rows on the way: the second thread needs all of them at once
+    cases.append(("bgr24", "scale=15:-1:flags=sinc+full_chroma_int,scale=27:-1:flags=spline,format=yuv444p,scale=iw:70:flags=sinc,format=yuv420p", "-vf", "", (62, 10)))
+    cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
+    cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
+    maybe += random_filters(random.Random(int(os.environ.get("SEED", "4"))))
     cases += maybe
-    left = [c for c in cases if any(n in c[1] and n not in have for n in vision_ffmpeg.FILTERS)]
+    left = [c for c in cases if any(f[0] not in have for chain in vision_ffmpeg_text.parse_graph(c[1]) for f in chain)]
     if left:
         print(f"{len(left)} commands have filters that this ffmpeg was built without")
+
+    only = os.environ.get("ONLY")
+    cases = [c for c in cases if c not in left and (not only or re.search(only, c[1]))]
 
     def one(case):
         try:
@@ -160,6 +282,8 @@ def commands():
             return None if case in maybe else str(e)
         rng = np.random.default_rng(w * h)
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
+        if (h, w) == (256, 256):
+            x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))]
         if w % 2 and case in maybe:  # the greatest differences between neighbours
             x = [np.where(p < 128, 0, 255).astype(np.uint8) for p in x]
         run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
@@ -170,17 +294,17 @@ def commands():
         return "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         no = 0
-        for (fmt, graph, _, after, size), why in pool.map(one, [c for c in cases if c not in left]):
+        for (fmt, graph, _, after, size), why in pool.map(one, cases):
             if why is None:
                 no += 1
             else:
                 expect(f"{fmt} {size} {graph} {after}", not why, why)
-    print(f"{no} of {len(maybe)} random chains of scale and format have no model")
+    print(f"{no} of {len(maybe)} random chains have no model")
 
-    for text in ("crop=10:10:n:0", "crop=100:10", "erosion=coordinates=7", "dilation=threshold0=9", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
+    for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
                  "format=rgb24,limiter=9", "format=nv12", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
-                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "boxblur=99", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
