@@ -774,6 +774,11 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 /* String#each_char without a block: an Array of the one-byte Strings of recv */
 void mrbbc_str_chars(MV *dst, const MV *recv);
+/* CRuby's UTF-8 Strings from here on: lengths and indices in characters, inspect and case mappings by Unicode (the
+ * closed-world prelude's __utf8_strings) */
+void mrbbc_utf8_strings(void);
+/* the prelude's unicode_normalize (argv: the String, the form's number, whether only to ask) */
+void mrbbc_normalize(MV *dst, const MV *argv, long argc);
 void mrbbc_str_lines(MV *dst, const MV *recv);
 /* the case mappings with CRuby option arguments (argv: the receiver and argc - 1 options; which: enum mrbbc_str_mut) */
 void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which);

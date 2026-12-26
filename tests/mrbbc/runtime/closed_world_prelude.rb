@@ -7,6 +7,10 @@
 # CRuby itself must NOT load this file: its own core has the real methods (scripts/mrbbc-eval-units.rb discover without
 # --interp skips it).
 
+# A UTF-8 String counts its characters (length, [], index, inspect, upcase, ...), as CRuby's does; without the prelude the
+# runtime's Strings count bytes, as the pinned mruby's do (mrbrt.c, utf8_strings).
+__utf8_strings
+
 # The text the runtime reads is UTF-8 and is never transcoded: a program may restate that (rails.rb sets both), nothing else.
 class Encoding
   def self.default_external = UTF_8
@@ -656,13 +660,13 @@ class Range
   def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
 
   def min_by(count = nil, &block)
-    return to_enum(:min_by) unless block
+    return count ? to_enum(:min_by, count) : to_enum(:min_by) unless block
 
     count ? to_a.min_by(count, &block) : to_a.min_by(&block)
   end
 
   def max_by(count = nil, &block)
-    return to_enum(:max_by) unless block
+    return count ? to_enum(:max_by, count) : to_enum(:max_by) unless block
 
     count ? to_a.max_by(count, &block) : to_a.max_by(&block)
   end
@@ -921,13 +925,6 @@ class String
     me = self
     me.__core__to_s
   end
-  def byteindex(pattern, offset = 0)
-    offset += bytesize if offset < 0
-    return nil if offset < 0 || offset > bytesize
-
-    before, found, = byteslice(offset, bytesize - offset).partition(pattern)
-    found.empty? && !(pattern.is_a?(String) && pattern.empty?) ? nil : offset + before.bytesize
-  end
 
   def chr = self[0, 1]
 
@@ -974,13 +971,22 @@ class String
     self
   end
 
-  def unicode_normalize(form = :nfc)
-    return dup if ascii_only?
+  private def __normalize(form, ask)
+    index = %i[nfc nfd nfkc nfkd].index(form)
+    raise ArgumentError, "Invalid normalization form #{form}." unless index
 
-    raise NotImplementedError, "String#unicode_normalize(#{form.inspect}) of a non-ASCII String is not in a closed program"
+    case encoding
+    when Encoding::UTF_8 then __mrbbc_normalize(index, ask)
+    when Encoding::US_ASCII then ask ? true : dup
+    else raise Encoding::CompatibilityError, "Unicode Normalization not appropriate for #{encoding}"
+    end
   end
 
-  def unicode_normalized?(form = :nfc) = unicode_normalize(form) == self
+  def unicode_normalize(form = :nfc) = __normalize(form, false)
+
+  def unicode_normalize!(form = :nfc) = replace(__normalize(form, false))
+
+  def unicode_normalized?(form = :nfc) = __normalize(form, true)
 
   def succ! = replace(succ)
 
@@ -997,6 +1003,14 @@ class String
   def __super__reverse!; me = self; me.__core__reverse!; end
 
   # delete, count of several sets (a character of every one of them), and of a splat
+  def __super__lines(separator = $/, chomp: false, &block); me = self
+    found = chomp ? me.each_line(separator, chomp: true).to_a : me.each_line(separator).to_a
+    return found unless block
+
+    found.each(&block)
+    me
+  end
+
   def __super__delete(*sets); me = self
     raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if sets.empty?
     return me.__core__delete(sets[0]) if sets.size == 1
@@ -1016,10 +1030,15 @@ class String
   end
 
   def dump
-    text = b.inspect.gsub('\\e', '\\x1B')
-    raise NotImplementedError, "String#dump of a non-ASCII String is not in a closed program" unless ascii_only?
+    # (the characters of a UTF-8 String past ASCII are \u escapes, any other byte past it is \xNN)
+    return b.inspect if ascii_only? || encoding != Encoding::UTF_8
 
-    text
+    chars.map do |char|
+      if char.ascii_only? then char == "#" ? char : char.b.inspect[1..-2]
+      elsif !char.valid_encoding? then char.b.inspect[1..-2]
+      else format(char.ord > 0xffff ? "\\u{%X}" : "\\u%04X", char.ord)
+      end
+    end.join.gsub(/#(?=[{$@])/) { "\\#" }.then { |text| "\"#{text}\"" }
   end
 end
 
@@ -2030,7 +2049,7 @@ class BasicSocket
   def gets(separator = "\n", limit = nil, chomp: false)
     __check
     mark = separator.to_s.b
-    at = @rbuf.index(mark)
+    at = @rbuf.byteindex(mark)
     until at || (limit && @rbuf.bytesize >= limit)
       data = __mrbbc_sock(2, @fd, 16384)
       break if data.nil?
@@ -2038,7 +2057,7 @@ class BasicSocket
         __mrbbc_sock(5, @fd, false, nil)
       else
         @rbuf = @rbuf + data
-        at = @rbuf.index(mark)
+        at = @rbuf.byteindex(mark)
       end
     end
     return nil if @rbuf.empty?
@@ -3722,11 +3741,11 @@ class Hash
   def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
   def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
   def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
-  def __super__select!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__select!(&run) }.to_enum(:each) unless block; me.__core__select!(&block); end
-  def __super__filter!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__filter!(&run) }.to_enum(:each) unless block; me.__core__filter!(&block); end
-  def __super__keep_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__keep_if(&run) }.to_enum(:each) unless block; me.__core__keep_if(&block); end
-  def __super__delete_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__delete_if(&run) }.to_enum(:each) unless block; me.__core__delete_if(&block); end
-  def __super__transform_values(&block); me = self; return Enumerator::Producer.new { |run| me.__core__transform_values(&run) }.to_enum(:each) unless block; me.__core__transform_values(&block); end
+  def __super__select!(&block); me = self; return me.to_enum(:select!) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return me.to_enum(:filter!) unless block; me.__core__filter!(&block); end
+  def __super__keep_if(&block); me = self; return me.to_enum(:keep_if) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return me.to_enum(:delete_if) unless block; me.__core__delete_if(&block); end
+  def __super__transform_values(&block); me = self; return me.to_enum(:transform_values) unless block; me.__core__transform_values(&block); end
   def __super__transform_keys(names = nil, &block); me = self
     copy = {}
     me.__core__each_pair { |key, value| copy[names&.key?(key) ? names[key] : (block ? block.call(key) : key)] = value }
@@ -3762,8 +3781,16 @@ class Hash
   def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
   def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
   def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
-  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
-  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__min_by(count = nil, &block); me = self
+    return count ? me.to_enum(:min_by, count) : me.to_enum(:min_by) unless block
+
+    count ? me.__core__min_by(count, &block) : me.__core__min_by(&block)
+  end
+  def __super__max_by(count = nil, &block); me = self
+    return count ? me.to_enum(:max_by, count) : me.to_enum(:max_by) unless block
+
+    count ? me.__core__max_by(count, &block) : me.__core__max_by(&block)
+  end
   def __super__sum(init = 0, &block); me = self; me.to_a.sum(init, &block); end
   def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
   def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
@@ -3867,20 +3894,20 @@ class Array
   def __super__reverse_each(&block); me = self; return me.to_enum(:reverse_each) unless block; me.__core__reverse_each(&block); end
   def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
   def __super__collect(&block); me = self; return me.to_enum(:collect) unless block; me.__core__collect(&block); end
-  def __super__map!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__map!(&run) }.to_enum(:each) unless block; me.__core__map!(&block); end
+  def __super__map!(&block); me = self; return me.to_enum(:map!) unless block; me.__core__map!(&block); end
   def __super__collect!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__collect!(&run) }.to_enum(:each) unless block; me.__core__collect!(&block); end
   def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
   def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
-  def __super__select!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__select!(&run) }.to_enum(:each) unless block; me.__core__select!(&block); end
-  def __super__filter!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__filter!(&run) }.to_enum(:each) unless block; me.__core__filter!(&block); end
+  def __super__select!(&block); me = self; return me.to_enum(:select!) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return me.to_enum(:filter!) unless block; me.__core__filter!(&block); end
   def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
-  def __super__reject!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__reject!(&run) }.to_enum(:each) unless block; me.__core__reject!(&block); end
-  def __super__keep_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__keep_if(&run) }.to_enum(:each) unless block; me.__core__keep_if(&block); end
-  def __super__delete_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__delete_if(&run) }.to_enum(:each) unless block; me.__core__delete_if(&block); end
+  def __super__reject!(&block); me = self; return me.to_enum(:reject!) unless block; me.__core__reject!(&block); end
+  def __super__keep_if(&block); me = self; return me.to_enum(:keep_if) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return me.to_enum(:delete_if) unless block; me.__core__delete_if(&block); end
   def __super__flat_map(&block); me = self; return me.to_enum(:flat_map) unless block; me.__core__flat_map(&block); end
   def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.__core__filter_map(&block); end
   def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.__core__sort_by(&block); end
-  def __super__sort_by!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__sort_by!(&run) }.to_enum(:each) unless block; me.__core__sort_by!(&block); end
+  def __super__sort_by!(&block); me = self; return me.to_enum(:sort_by!) unless block; me.__core__sort_by!(&block); end
   def __super__tally; me = self; me.__core__tally; end
   def __super__grep(pattern, &block); me = self; block ? me.__core__grep(pattern, &block) : me.__core__grep(pattern); end
   def __super__grep_v(pattern, &block); me = self; block ? me.__core__grep_v(pattern, &block) : me.__core__grep_v(pattern); end
@@ -3893,8 +3920,16 @@ class Array
   def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
   def __super__detect(&block); me = self; return me.to_enum(:detect) unless block; me.__core__detect(&block); end
   def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
-  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
-  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__min_by(count = nil, &block); me = self
+    return count ? me.to_enum(:min_by, count) : me.to_enum(:min_by) unless block
+
+    count ? me.__core__min_by(count, &block) : me.__core__min_by(&block)
+  end
+  def __super__max_by(count = nil, &block); me = self
+    return count ? me.to_enum(:max_by, count) : me.to_enum(:max_by) unless block
+
+    count ? me.__core__max_by(count, &block) : me.__core__max_by(&block)
+  end
   def __super__to_a; me = self; me.__core__to_a; end
   def __super__to_s; me = self; me.__core__to_s; end
   def __super__inspect; me = self; me.__core__inspect; end
@@ -4093,4 +4128,491 @@ def Regexp.try_convert(value)
   return value if value.is_a?(Regexp)
 
   raise NotImplementedError, "Regexp.try_convert of an object with a to_regexp is not lowered yet" if value.respond_to?(:to_regexp)
+end
+
+# Methods of the core classes that the runtime has no builtin for. A name that a builtin has as well is not defined here: every send
+# of it would then be a lookup.
+class Array
+  def bsearch(&block)
+    return to_enum(:bsearch) unless block
+
+    index = bsearch_index(&block)
+    index && self[index]
+  end
+
+  def bsearch_index(&block)
+    return to_enum(:bsearch_index) unless block
+
+    Range.__bsearch(0, size) { |index| block.call(self[index]) }
+  end
+
+  def fetch_values(*indexes, &block) = indexes.map { |index| block ? fetch(index, &block) : fetch(index) }
+
+  def intersect?(other)
+    raise TypeError, "no implicit conversion of #{other.nil? ? "nil" : other.class} into Array" unless other.is_a?(Array)
+
+    !(self & other).empty?
+  end
+
+  def intersection(*others) = others.inject(uniq) { |left, other| left & other }
+
+  def rfind(if_none = nil, &block)
+    return if_none.nil? ? to_enum(:rfind) : to_enum(:rfind, if_none) unless block
+
+    index = size
+    while (index -= 1) >= 0
+      index = size - 1 if index >= size
+      value = self[index]
+      return value if block.call(value)
+    end
+    if_none&.call
+  end
+
+  def chain(*others) = Enumerator::Chain.new(self, *others)
+end
+
+class Hash
+  def chain(*others) = Enumerator::Chain.new(self, *others)
+
+  def rehash = replace(to_a.to_h)
+end
+
+class Range
+  # the first index in from...to that the block says true (find-minimum) or 0 (find-any) of
+  def self.__bsearch(from, to)
+    found = nil
+    while from < to
+      middle = from + (to - from) / 2
+      answer = yield middle
+      case answer
+      when true
+        found = middle
+        to = middle
+      when false, nil then from = middle + 1
+      when Numeric
+        return middle if answer == 0
+
+        answer < 0 ? to = middle : from = middle + 1
+      else raise TypeError, "wrong argument type #{answer.class} (must be numeric, true, false or nil)"
+      end
+    end
+    found
+  end
+
+  def bsearch(&block)
+    return to_enum(:bsearch) unless block
+
+    first = self.begin
+    last = self.end
+    return __bsearch_float(first, last, &block) if first.is_a?(Float) || last.is_a?(Float)
+    raise TypeError, "can't do binary search for #{(first || last).class}" unless (first || last).is_a?(Integer)
+
+    if last.nil?
+      step = 1
+      until [true, 0].include?(answer = block.call(first + step)) || (answer.is_a?(Numeric) && answer < 0)
+        first += step
+        step *= 2
+      end
+      last = first + step + 1
+    elsif first.nil?
+      step = 1
+      until [false, nil, 0].include?(answer = block.call(last - step)) || (answer.is_a?(Numeric) && answer > 0)
+        last -= step
+        step *= 2
+      end
+      first = last - step
+      last += 1 unless exclude_end?
+    else
+      last += 1 unless exclude_end?
+    end
+    Range.__bsearch(first, last, &block)
+  end
+
+  # (over the Floats in their order as 64-bit integers, as CRuby searches them)
+  private def __bsearch_float(first, last, &block)
+    order = lambda { |number|
+      bits = [number].pack("G").unpack1("q>")
+      bits < 0 ? -(bits & 0x7fffffffffffffff) : bits
+    }
+    number = lambda { |place| place < 0 ? -[-place].pack("q>").unpack1("G") : [place].pack("q>").unpack1("G") }
+    from = order.call(first ? first.to_f : -Float::INFINITY)
+    to = order.call(last ? last.to_f : Float::INFINITY)
+    found = Range.__bsearch(from, exclude_end? ? to : to + 1) { |place| block.call(number.call(place)) }
+    found && number.call(found)
+  end
+
+  def chain(*others) = Enumerator::Chain.new(self, *others)
+end
+
+# several collections one after another
+class Enumerator::Chain
+  include Enumerable
+
+  def initialize(*parts) = @parts = parts
+
+  def each(*args, &block)
+    return to_enum(:each, *args) unless block
+
+    @parts.each { |part| part.each(*args, &block) }
+    self
+  end
+
+  def size
+    total = 0
+    @parts.each do |part|
+      count = part.size
+      return count if count.nil? || (count.is_a?(Float) && count.infinite?)
+
+      total += count
+    end
+    total
+  end
+
+  def rewind
+    @parts.reverse_each { |part| part.rewind if part.respond_to?(:rewind) }
+    self
+  end
+
+  def inspect = "#<Enumerator::Chain: [#{@parts.map(&:inspect).join(", ")}]>"
+
+  def to_s = inspect
+end
+
+def Enumerator.product(*lists, &block)
+  rows = [[]]
+  lists.each { |list| rows = rows.flat_map { |row| list.to_a.map { |value| row + [value] } } }
+  return rows.each unless block
+
+  rows.each(&block)
+end
+
+class Set
+  def find_all(&block) = block ? to_a.select(&block) : to_enum(:find_all)
+
+  def classify(&block)
+    return to_enum(:classify) unless block
+
+    groups = {}
+    each { |value| (groups[block.call(value)] ||= self.class.new) << value }
+    groups
+  end
+
+  def divide(&block)
+    return to_enum(:divide) unless block
+    raise NotImplementedError, "Set#divide with a block of two arguments is not in a closed program" if block.arity == 2
+
+    Set.new(classify(&block).values)
+  end
+
+  # keeps the elements the block says keep of; nil when none went and it is a bang method
+  private def __keep(bang, keep, block)
+    gone = to_a.reject { |value| block.call(value) ? keep : !keep }
+    gone.each { |value| delete(value) }
+    bang && gone.empty? ? nil : self
+  end
+
+  def select!(&block) = block ? __keep(true, true, block) : to_enum(:select!)
+
+  def filter!(&block) = block ? __keep(true, true, block) : to_enum(:filter!)
+
+  def keep_if(&block) = block ? __keep(false, true, block) : to_enum(:keep_if)
+
+  def reject!(&block) = block ? __keep(true, false, block) : to_enum(:reject!)
+
+  def delete_if(&block) = block ? __keep(false, false, block) : to_enum(:delete_if)
+
+  def map!(&block) = block ? replace(to_a.map(&block)) : to_enum(:map!)
+
+  def collect!(&block) = block ? replace(to_a.map(&block)) : to_enum(:collect!)
+
+  def replace(other)
+    values = other.to_a
+    clear
+    values.each { |value| add(value) }
+    self
+  end
+
+  def reset = replace(to_a)
+
+  def flatten!
+    return nil unless any? { |value| value.is_a?(Set) }
+
+    replace(flatten)
+  end
+
+  def tally(*into) = to_a.tally(*into)
+
+  def take_while(&block) = block ? to_a.take_while(&block) : to_enum(:take_while)
+
+  def drop_while(&block) = block ? to_a.drop_while(&block) : to_enum(:drop_while)
+
+  def find_index(*value, &block) = value.empty? ? to_a.find_index(&block) : to_a.index(value[0])
+
+  def min_by(count = nil, &block)
+    return count ? to_enum(:min_by, count) : to_enum(:min_by) unless block
+
+    count ? to_a.min_by(count, &block) : to_a.min_by(&block)
+  end
+
+  def max_by(count = nil, &block)
+    return count ? to_enum(:max_by, count) : to_enum(:max_by) unless block
+
+    count ? to_a.max_by(count, &block) : to_a.max_by(&block)
+  end
+
+  def reverse_each(&block)
+    return to_a.reverse_each unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def chain(*others) = Enumerator::Chain.new(self, *others)
+end
+
+class MatchData
+  def string = (pre_match + self[0] + post_match).freeze
+
+  private def __group(group)
+    return group if group.is_a?(Integer) && group.abs < size
+    raise IndexError, "index #{group} out of matches" if group.is_a?(Integer)
+    raise IndexError, "undefined group name reference: #{group}" unless names.include?(group.to_s)
+
+    group
+  end
+
+  def byteoffset(group)
+    from, to = offset(__group(group))
+    return [nil, nil] unless from
+
+    text = string
+    [text[0, from].bytesize, text[0, to].bytesize]
+  end
+
+  def bytebegin(group) = byteoffset(group)[0]
+
+  def byteend(group) = byteoffset(group)[1]
+
+  def match(group) = self[__group(group)]
+
+  def match_length(group) = match(group)&.length
+
+  def deconstruct_keys(keys)
+    raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.nil? || keys.is_a?(Array)
+    return named_captures(symbolize_names: true) if keys.nil?
+
+    found = {}
+    keys.each do |key|
+      raise TypeError, "wrong argument type #{key.class} (expected Symbol)" unless key.is_a?(Symbol)
+      break unless names.include?(key.name)
+
+      found[key] = self[key]
+    end
+    found
+  end
+end
+
+class Regexp
+  def named_captures
+    found = {}
+    source.scan(/\\.|\(\?<([A-Za-z_]\w*)>/m).flatten.compact.each_with_index { |name, index| (found[name] ||= []) << index + 1 }
+    found
+  end
+
+  def casefold? = options & 1 != 0
+
+  def fixed_encoding? = !source.ascii_only?
+
+  def encoding = source.ascii_only? ? Encoding::US_ASCII : Encoding::UTF_8
+
+  def timeout = nil
+
+  # (a back reference keeps a match from running in linear time)
+  def self.linear_time?(pattern, *) = !(pattern.is_a?(Regexp) ? pattern.source : pattern).match?(/\\[1-9k]/)
+end
+
+class Encoding
+  def names
+    case self
+    when UTF_8 then %w[UTF-8 CP65001 locale external filesystem]
+    when BINARY then %w[ASCII-8BIT BINARY]
+    when US_ASCII then %w[US-ASCII ASCII ANSI_X3.4-1968 646]
+    else [name]
+    end
+  end
+
+  # the encoding that a String of both would have, or nil
+  def self.compatible?(left, right)
+    encodings = [left, right].map do |value|
+      case value
+      when Encoding then value
+      when String, Symbol, Regexp then value.encoding
+      end
+    end
+    return nil if encodings.include?(nil)
+    return encodings[0] if encodings[0] == encodings[1]
+
+    texts = [left, right].map { |value| value.is_a?(String) || value.is_a?(Symbol) ? value.to_s : nil }
+    return encodings[0] if texts[1]&.empty?
+    return texts[1] && texts[0].ascii_only? ? encodings[0] : encodings[1] if texts[0]&.empty?
+    # (an ASCII-only String goes with any encoding; an Encoding or a Regexp only as US-ASCII)
+    plain = [left, right].map.with_index { |_, index| texts[index] ? texts[index].ascii_only? : encodings[index] == US_ASCII }
+    return encodings[0] if plain[1]
+
+    plain[0] ? encodings[1] : nil
+  end
+end
+
+module Math
+  def self.ldexp(fraction, exponent) = fraction.to_f * 2.0**exponent.to_i
+end
+
+class Integer
+  def ceildiv(other) = -div(0 - other)
+
+  def allbits?(mask) = self & mask == mask
+
+  def anybits?(mask) = self & mask != 0
+
+  def nobits?(mask) = self & mask == 0
+
+  def self.try_convert(value)
+    return value if value.is_a?(Integer)
+    return nil unless value.respond_to?(:to_int)
+
+    number = value.to_int
+    return number if number.nil? || number.is_a?(Integer)
+
+    raise TypeError, "can't convert #{value.class} to Integer (#{value.class}#to_int gives #{number.class})"
+  end
+end
+
+class Rational
+  def magnitude = abs
+
+  def quo(other) = self / other
+
+  def fdiv(other) = to_f / other
+end
+
+class Float
+  def quo(other) = self / other
+end
+
+class NilClass
+  def rationalize(_eps = nil) = Rational(0, 1)
+
+  def to_c = Complex(0, 0)
+end
+
+class Complex
+  def quo(other) = self / other
+
+  def fdiv(other) = Complex(real.fdiv(other), imaginary.fdiv(other))
+
+  def magnitude = abs
+
+  def to_c = self
+
+  def finite? = real.finite? && imaginary.finite?
+
+  def infinite? = real.infinite? || imaginary.infinite? ? 1 : nil
+
+  def denominator = real.denominator.lcm(imaginary.denominator)
+
+  def numerator
+    common = denominator
+    Complex(real.numerator * (common / real.denominator), imaginary.numerator * (common / imaginary.denominator))
+  end
+
+  def coerce(other)
+    return [other, self] if other.is_a?(Complex)
+    return [Complex(other, 0), self] if other.is_a?(Numeric)
+
+    raise TypeError, "#{other.class} can't be coerced into Complex"
+  end
+end
+
+class String
+  def append_as_bytes(*parts)
+    kept = encoding
+    force_encoding(Encoding::BINARY)
+    parts.each do |part|
+      case part
+      when Integer then self << (part & 0xff)
+      when String then self << part.b
+      else
+        force_encoding(kept)
+        raise TypeError, "wrong argument type #{part.class} (expected String or Integer)"
+      end
+    end
+    force_encoding(kept)
+  end
+
+  def dedup = -self
+
+  def each_codepoint(&block)
+    return to_enum(:each_codepoint) unless block
+
+    codepoints.each(&block)
+    self
+  end
+
+  def sum(bits = 16)
+    total = 0
+    each_byte { |byte| total += byte }
+    bits > 0 ? total & ((1 << bits) - 1) : total
+  end
+
+  def to_c
+    number = '(?:\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?(?:/\d+)?)'
+    value = lambda { |text|
+      next 0 if text.nil? || text.empty?
+      next Integer("#{text}1") if ["+", "-"].include?(text)
+      next text.to_r if text.include?("/")
+
+      text.match?(/[.eE]/) ? text.to_f : text.to_i
+    }
+    case self
+    when /\A\s*([-+]?#{number})@([-+]?#{number})/ then Complex.polar(value.call($1), value.call($2))
+    when /\A\s*([-+]?#{number})?([-+]#{number}?)[ij]/ then Complex(value.call($1), value.call($2))
+    when /\A\s*(#{number})?[ij]/ then Complex(0, $1 ? value.call($1) : 1)
+    when /\A\s*([-+]?#{number})/ then Complex(value.call($1), 0)
+    else Complex(0, 0)
+    end
+  end
+end
+
+class Struct
+  def deconstruct_keys(keys)
+    raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.nil? || keys.is_a?(Array)
+    return to_h if keys.nil?
+    return {} if keys.size > size
+
+    found = {}
+    keys.each do |key|
+      break unless key.is_a?(Integer) ? key < size && key >= -size : members.include?(key.is_a?(String) ? key.to_sym : key)
+
+      found[key] = self[key]
+    end
+    found
+  end
+end
+
+class Data
+  def deconstruct_keys(keys)
+    raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.nil? || keys.is_a?(Array)
+
+    keys ? to_h.slice(*keys) : to_h
+  end
+end
+
+class Time
+  def deconstruct_keys(keys)
+    raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.nil? || keys.is_a?(Array)
+
+    all = { year: year, month: month, day: day, yday: yday, wday: wday, hour: hour, min: min, sec: sec, subsec: subsec, dst: dst?,
+            zone: zone }
+    keys ? all.slice(*keys) : all
+  end
 end

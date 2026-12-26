@@ -407,10 +407,17 @@ RT_SHARED int lazy_value(const MV *v);
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 RT_SHARED void lazy_of(MV *dst, const MV *recv);
-RT_SHARED void count_set(unsigned char table[256], const MStr *set);
 RT_SHARED long utf8_span(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
 RT_SHARED long str_char_span(const MStr *s, long i);
+static long str_char_count(const MStr *s);
+static long str_byte_at(const MStr *s, long n);
+/* String#length, and the character that starts at the byte offset at: in bytes unless str_by_char */
+static long str_length(const MStr *s) { return str_by_char(s) ? str_char_count(s) : s->len; }
+static long str_char_index(const MStr *s, long at);
+#if !MRBBC_NO_REGEXP
+static void str_case_map(MV *dst, const MV *recv, int which, int fold, int turkic);
+#endif
 
 
 static void hash_dirty(MHash *h);
@@ -1785,6 +1792,13 @@ static int str_ascii_only(const MStr *s) {
   if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
   return 1;
 }
+/* The closed-world prelude asks for CRuby's Strings (closed_world_prelude.rb's __utf8_strings, which the lowering makes this
+ * call): the length, indices and offsets of a UTF-8 String count its characters, its inspect shows the printable ones and
+ * its case mappings are Unicode's. Without it they are the pinned mruby's (a build without MRB_UTF8_STRING): bytes. */
+static int utf8_strings = 0;
+void mrbbc_utf8_strings(void) { utf8_strings = 1; }
+/* whether s has characters of more than one byte that count as one */
+RT_SHARED int str_by_char(const MStr *s) { return utf8_strings && s->enc == MRBBC_ENC_UTF8 && !str_ascii_only(s); }
 /* whether that is known already, or a few bytes away: for a new String made of others, which can then keep it */
 static int str_ascii_known(const MStr *s) {
   return (!str_is_view(s) && s->ascii_len == s->len) || (s->len <= 16 && str_ascii_only(s));
@@ -10395,10 +10409,24 @@ static int sym_special_global(const char *m) {
   }
   return *m == '\0';
 }
+RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
+/* whether String#inspect shows the UTF-8 character as it is */
+static int char_prints(unsigned long cp) {
+#if MRBBC_NO_REGEXP
+  return cp >= 0xA0 || (cp >= 0x20 && cp < 0x7F);
+#else
+  return ONIGENC_IS_CODE_PRINT(ONIG_ENCODING_UTF8, (OnigCodePoint)cp);
+#endif
+}
 static int symname_plain(const char *name) {
-  /* This runtime follows the reference's byte-string build: non-ASCII names inspect as escaped, quoted strings. */
+  /* The reference's byte-string build inspects a non-ASCII name as an escaped, quoted String; with utf8_strings its printing
+   * characters are letters, as CRuby has them. */
   const unsigned char *byte;
-  for (byte = (const unsigned char *)name; *byte != '\0'; byte++) if (*byte >= 0x80) return 0;
+  for (byte = (const unsigned char *)name; *byte != '\0'; byte++) if (*byte >= 0x80) {
+    const long span = utf8_strings ? utf8_span((const char *)byte, (long)strlen((const char *)byte)) : 0;
+    if (span < 2 || !char_prints(utf8_codepoint((const char *)byte, span))) return 0;
+    byte += span - 1;
+  }
   const char *m = name;
   int localid = 0;
   if (*m == '\0') return 0;
@@ -10471,11 +10499,49 @@ id:
 
 /* hex: the case of a \xNN escape: CRuby's upper case for a String, mruby's lower case for a Symbol's name (sym_inspect) */
 static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper);
-static void inspect_bytes(Buf *b, const char *s, long n) { inspect_bytes_hex(b, s, n, 1); }
+
+/* one character of a UTF-8 String#inspect as CRuby shows it: itself when it prints, else \uXXXX or \u{X} */
+static void inspect_char(Buf *b, const char *p, long span) {
+  const unsigned long cp = utf8_codepoint(p, span);
+  char h[16];
+  if (char_prints(cp)) {
+    buf_put(b, p, (size_t)span);
+    return;
+  }
+  snprintf(h, sizeof h, cp > 0xFFFF ? "\\u{%lX}" : "\\u%04lX", cp);
+  buf_str(b, h);
+}
+static void inspect_run(Buf *b, const char *s, long n, int upper);
+/* String#inspect of n bytes in the encoding enc: by characters with the closed world's Strings (utf8_strings), else by bytes */
+static void inspect_text(Buf *b, const char *s, long n, int enc, int upper) {
+  long k = 0, from = 0;
+  if (!utf8_strings || enc != MRBBC_ENC_UTF8) {
+    inspect_bytes_hex(b, s, n, upper);
+    return;
+  }
+  buf_char(b, '"');
+  while (k < n) {
+    const unsigned char c = (unsigned char)s[k];
+    const long span = c >= 0x80 ? utf8_span(s + k, n - k) : 1;
+    if (span > 0 && (c >= 0x80 || c == 0x7F || (c < 0x20 && c != 033 && !(c >= 7 && c <= 13)))) {
+      inspect_run(b, s + from, k - from, 1);
+      inspect_char(b, s + k, span);
+      from = k + span;
+    }
+    k += span > 0 ? span : 1;
+  }
+  inspect_run(b, s + from, n - from, 1);
+  buf_char(b, '"');
+}
 
 static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
-  long k;
   buf_char(b, '"');
+  inspect_run(b, s, n, upper);
+  buf_char(b, '"');
+}
+/* inspect_bytes_hex's text between the quotes */
+static void inspect_run(Buf *b, const char *s, long n, int upper) {
+  long k;
   for (k = 0; k < n; k++) {
     unsigned char c = (unsigned char)s[k];
     switch (c) {
@@ -10503,7 +10569,6 @@ static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
         }
     }
   }
-  buf_char(b, '"');
 }
 
 /* The arrays being inspected, so that an array that contains itself prints as mruby prints it ("[...]"). */
@@ -10736,14 +10801,17 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       buf_str(b, h);
       break;
     }
-    case MRBBC_STR: inspect_bytes(b, str_of(v)->p, str_of(v)->len); break;
+    case MRBBC_STR: inspect_text(b, str_of(v)->p, str_of(v)->len, str_of(v)->enc, 1); break;
     case MRBBC_SYM:
       /* mruby's sym_inspect: the name with no quotes when it is a plain one, else the String#inspect of the name */
       buf_char(b, ':');
       if (symname_plain(sym_of(v))) buf_str(b, sym_of(v));
       else if (strstr(sym_of(v), "\xC0\x80") != NULL) {
         MV t = sym_string(v);  /* (a NUL byte of the name is stored as C0 80: the String has the NUL) */
-        inspect_bytes_hex(b, str_of(&t)->p, str_of(&t)->len, 0);
+        inspect_text(b, str_of(&t)->p, str_of(&t)->len, str_of(&t)->enc, 0);
+      } else if (utf8_strings) {
+        MV t = sym_string(v);
+        inspect_text(b, str_of(&t)->p, str_of(&t)->len, str_of(&t)->enc, 1);
       } else inspect_bytes_hex(b, sym_of(v), (long)strlen(sym_of(v)), 0);
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
@@ -12523,8 +12591,7 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
       if (depth >= 8 || !key_code_items(a->items, a->len, &c, depth)) return 0;
       break;
     }
-#if !MRBBC_GC_MMTK
-    /* a class or module is the key it is (key_eql's same_value). The collector does not move it. */
+    /* a class or module is the key it is (key_eql's same_value). No collector moves it (MMTk's plan is a non-moving one). */
     case MRBBC_CLS: c = (uint64_t)(uintptr_t)ptr_of(x) >> 4; break;
     case MRBBC_OBJ: {
       /* key_eql's cases in its order. The kinds it compares by value in ways of their own keep no code. An instance whose
@@ -12558,7 +12625,6 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
       }
       break;
     }
-#endif
     default: return 0;
   }
   *out = key_code_mix(c, t);
@@ -13330,17 +13396,16 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     }
     case MRBBC_A_DELETE: {
       if (tag_of(recv) == MRBBC_STR) {
-        /* String#delete(set): a new String without the characters of the set (String#count's set, ASCII) */
-        unsigned char table[256];
+        /* String#delete(set): a new String without the characters of the set */
+        StrSets sets;
         const MStr *t = str_of(recv);
         Buf b = BUF_INIT;
         long i;
-        count_set(table, str_of(conv_arg(&args[0], MRBBC_STR)));
+        str_sets(&sets, &args[0], 1);
         for (i = 0; i < t->len;) {
           long span = t->enc == MRBBC_ENC_UTF8 ? utf8_span(t->p + i, t->len - i) : 1;
           if (span < 1) span = 1;
-          /* a multi-byte character is in a negated set only (the set is ASCII) */
-          if (!(span == 1 ? table[(unsigned char)t->p[i]] : table[0x80])) buf_put(&b, t->p + i, (size_t)span);
+          if (!str_sets_have(&sets, t, i, span)) buf_put(&b, t->p + i, (size_t)span);
           i += span;
         }
         result = new_str_enc(t->enc, b.p ? b.p : "", (long)b.n);
@@ -14425,6 +14490,10 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
     rc_fput(dst, int_value(result));
     return;
   }
+  if (tag_of(a) == MRBBC_BIG && tag_of(b) == MRBBC_INT && int_of(b) >= 0) {
+    big_pow(dst, a, int_of(b));
+    return;
+  }
 #ifndef MRBBC_USED_POW
 #define MRBBC_USED_POW 1
 #endif
@@ -15480,7 +15549,7 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
   switch (which) {
     case MRBBC_RX_EQQ:
     case MRBBC_RX_MATCH_P: out = bool_value(at >= 0); break;
-    case MRBBC_RX_MATCH_OP: out = at >= 0 ? int_value(at) : nil_value(); break;
+    case MRBBC_RX_MATCH_OP: out = at >= 0 ? int_value(str_char_index(str_of(&text), at)) : nil_value(); break;
     default: out = last_match_v; break;
   }
   rx_region_free(region);
@@ -15531,7 +15600,7 @@ static void match_inspect(Buf *b, const MV *v) {
   const MStr *s = str_of(&m->str);
   long k;
   buf_str(b, "#<MatchData ");
-  inspect_bytes(b, s->p + m->pos[0], m->pos[1] - m->pos[0]);
+  inspect_text(b, s->p + m->pos[0], m->pos[1] - m->pos[0], s->enc, 1);
   for (k = 1; k < m->n; k++) {
     char h[32];
     const char *name = m->names; /* (a named group by its name: the names and their numbers follow one another) */
@@ -15549,7 +15618,7 @@ static void match_inspect(Buf *b, const MV *v) {
       buf_str(b, h);
     }
     if (m->pos[2 * k] < 0) buf_str(b, "nil");
-    else inspect_bytes(b, s->p + m->pos[2 * k], m->pos[2 * k + 1] - m->pos[2 * k]);
+    else inspect_text(b, s->p + m->pos[2 * k], m->pos[2 * k + 1] - m->pos[2 * k], s->enc, 1);
   }
   buf_char(b, '>');
 }
@@ -15646,6 +15715,16 @@ RT_SHARED long str_char_span(const MStr *s, long i) {
 static long str_char_count(const MStr *s) {
   long i = 0, n = 0;
   while (i < s->len) {
+    i += str_char_span(s, i);
+    n++;
+  }
+  return n;
+}
+
+static long str_char_index(const MStr *s, long at) {
+  long i = 0, n = 0;
+  if (!str_by_char(s)) return at;
+  while (i < at) {
     i += str_char_span(s, i);
     n++;
   }
@@ -16004,7 +16083,7 @@ static int ary_index(const MAry *a, long idx, long *out) {
   return 1;
 }
 
-/* Integer Range slicing is byte based for String, like the pinned non-UTF8 mruby build. Clamp before adding one
+/* Integer Range slicing is byte based for String, like the pinned non-UTF8 mruby build (str_by_char: by characters). Clamp before adding one
  * to an inclusive upper bound, so INT64_MAX and negative/endless bounds cannot overflow. */
 /* The part of n items that the range first..last (each an Integer or nil) picks: 0 when it starts outside of them */
 static int slice_bounds(const MV *rfirst, const MV *rlast, int exclude, long n, long *off, long *len) {
@@ -16025,6 +16104,17 @@ static int slice_bounds(const MV *rfirst, const MV *rlast, int exclude, long n, 
   return 1;
 }
 
+/* the count characters of s from start (bytes unless str_by_char), which are inside it */
+static MV str_part_chars(const MStr *s, long start, long count) {
+  if (str_by_char(s)) {
+    long end;
+    start = str_byte_at(s, start);
+    for (end = start; count > 0 && end < s->len; count--) end += str_char_span(s, end);
+    count = end - start;
+  }
+  return str_part(s, start, count);
+}
+
 static void range_slice(MV *dst, const MV *recv, const MV *index) {
   MV roots[3];
   MrbbcGCFrame frame;
@@ -16039,9 +16129,9 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
   if ((tag_of(&range->first) == MRBBC_INT && int_of(&range->first) == INT64_MIN) ||
       (tag_of(&range->last) == MRBBC_INT && int_of(&range->last) == INT64_MIN))
     mrbbc_raise("RangeError", "integer out of range");
-  n = tag_of(&roots[0]) == MRBBC_STR ? str_of(&roots[0])->len : ary_of(&roots[0])->len;
+  n = tag_of(&roots[0]) == MRBBC_STR ? str_length(str_of(&roots[0])) : ary_of(&roots[0])->len;
   if (slice_bounds(&range->first, &range->last, range->exclude, n, &off, &len)) {
-    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), off, len));
+    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part_chars(str_of(&roots[0]), off, len));
     else {
       rc_fput(&roots[2], new_ary_value(len));
       for (i = off; i < off + len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
@@ -16068,10 +16158,16 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 }
 
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
-/* String#[] of an Integer: the byte at the index as a new String of the receiver's encoding tag, nil outside */
+/* String#[] of an Integer: the byte (str_by_char: the character) at the index as a new String of the receiver's encoding tag, nil outside */
 static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
   const MStr *s = str_of(recv);
   long i = index_long(idx);
+  if (str_by_char(s)) {
+    if (i < 0) i += str_char_count(s);
+    if (i >= 0) i = str_byte_at(s, i);
+    rc_fput(dst, i >= 0 && i < s->len ? new_str_enc(s->enc, s->p + i, str_char_span(s, i)) : nil_value());
+    return;
+  }
   if (i < 0) i += s->len;
   rc_fput(dst, i >= 0 && i < s->len ? new_str_enc(s->enc, s->p + i, 1) : nil_value());
 }
@@ -16107,10 +16203,10 @@ int mrbbc_slice_at(MV *a, int exclude) {
   long off, len, i;
   if (!slice_bound(a + 1) || !slice_bound(a + 2)) return 0;
   if (is_str(a) ? str_of(a)->sub != 0 : (x = plain_ary(a)) == NULL || ary_cls(a) != NULL) return 0;
-  if (!slice_bounds(a + 1, a + 2, exclude, x != NULL ? x->len : str_of(a)->len, &off, &len)) {
+  if (!slice_bounds(a + 1, a + 2, exclude, x != NULL ? x->len : str_length(str_of(a)), &off, &len)) {
     rc_fput(a, nil_value());
   } else if (x == NULL) {
-    mv_fstore(a, str_part(str_of(a), off, len));
+    mv_fstore(a, str_part_chars(str_of(a), off, len));
   } else {
     rc_fput(a + 1, new_ary_value(len));
     for (i = off; i < off + len; i++) mrbbc_ary_push(a + 1, &ary_of(a)->items[i]);
@@ -16397,7 +16493,7 @@ static void aset_range(const MV *recv, const MV *idx, const MV *v, long len) {
 static void str_aset(const MV *recv, const MV *idx, const MV *v) {
   MV start = *idx, count = int_value(1), out = nil_value();
   if (tag_of(idx) == MRBBC_RANGE) {
-    aset_range(recv, idx, v, str_of(recv)->len);
+    aset_range(recv, idx, v, str_char_count(str_of(recv)));
     return;
   }
   if (tag_of(idx) == MRBBC_STR) {
@@ -16405,8 +16501,8 @@ static void str_aset(const MV *recv, const MV *idx, const MV *v) {
     long i = 0;
     while (i + t->len <= s->len && memcmp(s->p + i, t->p, (size_t)t->len) != 0) i++;
     if (i + t->len > s->len) mrbbc_raise("IndexError", "string not matched");
-    start = int_value(i);
-    count = int_value(t->len);
+    start = int_value(match_char_offset(s, i));  /* (str_splice counts characters) */
+    count = int_value(str_char_count(t));
   } else if (tag_of(idx) == MRBBC_REGEXP) {
     /* the first match, which is the last match ($~) then */
     OnigRegion *region = rx_region_new();
@@ -16414,8 +16510,8 @@ static void str_aset(const MV *recv, const MV *idx, const MV *v) {
     const long at = regex_search(rx_of(idx), recv, 0, region);
     if (at >= 0) m = new_match(recv, idx, region);
     set_last_match(&m);
-    start = int_value(at);
-    count = int_value(at < 0 ? 0 : region->end[0] - at);
+    start = int_value(at < 0 ? at : match_char_offset(str_of(recv), at));
+    count = int_value(at < 0 ? 0 : match_char_offset(str_of(recv), region->end[0]) - int_of(&start));
     rx_region_free(region);
     if (at < 0) mrbbc_raise("IndexError", "regexp not matched");
   } else if (tag_of(idx) != MRBBC_INT) {
@@ -17560,11 +17656,12 @@ int mrbbc_chr_at(const MV *a) {
   if (!is_str(a) || tag_of(a + 1) != MRBBC_INT) return -1;
   s = str_of(a);
   i = index_long(a + 1);
+  if (str_by_char(s)) return -1;
   if (i < 0) i += s->len;
   return s->sub || i < 0 || i >= s->len ? -1 : (unsigned char)s->p[i];
 }
 int mrbbc_chr_at0(const MV *s) {
-  return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 ? (unsigned char)str_of(s)->p[0] : -1;
+  return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 && !str_by_char(str_of(s)) ? (unsigned char)str_of(s)->p[0] : -1;
 }
 int mrbbc_chr_enc_at(const MV *a) {
   const int ch = mrbbc_chr_at(a);
@@ -17668,7 +17765,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
   }
   if (is_str(recv)) {
     switch (m) {
-      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: case MRBBC_M_BYTESIZE: mv_fstore(dst, int_value(str_of(recv)->len)); return;
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: mv_fstore(dst, int_value(str_length(str_of(recv)))); return;
+      case MRBBC_M_BYTESIZE: mv_fstore(dst, int_value(str_of(recv)->len)); return;
       case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(str_of(recv)->len == 0)); return;
       case MRBBC_M_TO_S:
         if (str_of(recv)->sub) break; /* (a copy) */
@@ -17913,6 +18011,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       r = *recv;
       break;
     case MRBBC_M_TO_S:
+      if (tag_of(recv) == MRBBC_MATCH) {
+        r = match_group(recv, 0); /* what it matched */
+        break;
+      }
       if (is_encoding_object(recv)) {
         mrbbc_getiv(&r, recv, "@name");
         break;
@@ -18064,12 +18166,12 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         r = int_value(ary_of(&items)->len);
         break;
       }
-      if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
+      if (tag_of(recv) == MRBBC_STR) r = int_value(str_length(str_of(recv)));
       else if (tag_of(recv) == MRBBC_ARY) r = int_value(ary_of(recv)->len);
       else if (tag_of(recv) == MRBBC_HASH) r = int_value(hash_of(recv)->len);
       else if (tag_of(recv) == MRBBC_SYM) {
         MV t = sym_string(recv);
-        r = int_value(str_of(&t)->len);
+        r = int_value(str_length(str_of(&t)));
       }
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
       else if (m == MRBBC_M_SIZE && stat_obj_p(recv)) stat_read(&r, recv, "size");  /* File::Stat#size */
@@ -18130,6 +18232,15 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_EVEN_P:
     case MRBBC_M_ODD_P:
       /* Integer#even? and odd? (an Integer only; a Float has neither) */
+      if (tag_of(recv) == MRBBC_BIG) {
+        MBig x;
+        int odd;
+        bn_of(&x, recv);
+        odd = x.n > 0 && (x.d[0] & 1);
+        bn_free(&x);
+        r = bool_value(odd == (m == MRBBC_M_ODD_P));
+        break;
+      }
       if (tag_of(recv) != MRBBC_INT) no_method(m == MRBBC_M_EVEN_P ? "even?" : "odd?", recv);
       r = bool_value(((int_of(recv) % 2) == 0) == (m == MRBBC_M_EVEN_P));
       break;
@@ -18464,6 +18575,12 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       }
       if (tag_of(recv) != MRBBC_STR) no_method("ord", recv);
       if (str_of(recv)->len == 0) mrbbc_raise("ArgumentError", "empty string");
+      if (str_by_char(str_of(recv))) {
+        const long span = utf8_span(str_of(recv)->p, str_of(recv)->len);
+        if (span < 1) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
+        r = int_value((int64_t)utf8_codepoint(str_of(recv)->p, span));
+        break;
+      }
       r = int_value((unsigned char)str_of(recv)->p[0]);
       break;
     case MRBBC_M_MAX: {
@@ -19230,6 +19347,23 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
           rc_fput(dst, nil_value());
           return;
         }
+#if !MRBBC_NO_REGEXP
+        if (which == MRBBC_S_CASECMP_P && (str_by_char(str_of(recv)) || str_by_char(str_of(arg))) &&
+            str_of(recv)->enc == MRBBC_ENC_UTF8 && str_of(arg)->enc == MRBBC_ENC_UTF8) {
+          /* casecmp? of Strings that are not all ASCII: the case-folded ones are equal */
+          MV folded[3];
+          MrbbcGCFrame cf;
+          mrbbc_gc_enter(&cf, folded, 3);
+          mv_fstore(&folded[2], *arg);
+          str_case_map(&folded[0], recv, MRBBC_S_DOWNCASE, 1, 0);
+          str_case_map(&folded[1], &folded[2], MRBBC_S_DOWNCASE, 1, 0);
+          k = str_of(&folded[0])->len == str_of(&folded[1])->len &&
+              memcmp(str_of(&folded[0])->p, str_of(&folded[1])->p, (size_t)str_of(&folded[0])->len) == 0;
+          mrbbc_gc_leave(&cf);
+          rc_fput(dst, bool_value((int)k));
+          return;
+        }
+#endif
         q = str_of(arg)->p;
         n = str_of(arg)->len;
         common = len < n ? len : n;
@@ -20083,6 +20217,12 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) 
   len = str_of(recv)->len;
   if (which == MRBBC_S_CHOP || which == MRBBC_S_CHOP_BANG) {
     long cut = len == 0 ? 0 : len - 1;
+    if (len > 0 && str_by_char(str_of(recv))) {
+      /* the whole last character */
+      long at = cut;
+      while (at > 0 && len - at < 4 && ((unsigned char)p[at] & 0xC0) == 0x80) at--;
+      if (utf8_span(p + at, len - at) == len - at) cut = at;
+    }
     if (len > 1 && p[len - 1] == '\n' && p[len - 2] == '\r') cut = len - 2;
     if (bang) {
       if (len == 0) {
@@ -20151,7 +20291,81 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) 
 /* strip, lstrip, rstrip and the case mappings downcase, upcase, capitalize and swapcase, and their bang forms
  * (lower_send's str_mut): the bang forms mutate the receiver (a FrozenError, even with no change) and give nil with no
  * change; the others copy. Whitespace is C isspace; case folds ASCII only, as mruby does. */
-void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
+#if !MRBBC_NO_REGEXP
+/* CRuby lowers each capital sigma (U+03A3) to U+03C3, also at the end of a word, where Unicode's mapping gives U+03C2. The
+ * k-th sigma of either kind in the result is the k-th sigma of the receiver, as no other character maps to one. */
+static void final_sigmas(const MStr *from, Buf *out) {
+  const unsigned char *p = (const unsigned char *)from->p;
+  size_t at = 0;
+  long i;
+  for (i = 0; i + 1 < from->len; i++) {
+    if (!(p[i] == 0xCE && p[i + 1] == 0xA3) && !(p[i] == 0xCF && (p[i + 1] == 0x82 || p[i + 1] == 0x83))) continue;
+    while (at + 1 < out->n) {
+      unsigned char *q = (unsigned char *)out->p + at;
+      if ((q[0] == 0xCE && q[1] == 0xA3) || (q[0] == 0xCF && (q[1] == 0x82 || q[1] == 0x83))) break;
+      at++;
+    }
+    if (at + 1 < out->n && p[i] == 0xCE && (unsigned char)out->p[at + 1] == 0x82) out->p[at + 1] = (char)0x83;
+    at += 2;
+    i++;
+  }
+}
+
+/* the Unicode case mapping of a UTF-8 String (Naraku's tables); which is an MRBBC_S_DOWNCASE and so on, or its bang form (nil
+ * when nothing changed); fold asks for the case folding of downcase(:fold) */
+static void str_case_map(MV *dst, const MV *recv, int which, int fold, int turkic) {
+  const int bang = which >= MRBBC_S_DOWNCASE_BANG;
+  const int base = bang ? which - (MRBBC_S_DOWNCASE_BANG - MRBBC_S_DOWNCASE) : which;
+  const nk_case_map_op_t op = fold ? NK_CASE_MAP_FOLD : base == MRBBC_S_DOWNCASE ? NK_CASE_MAP_DOWNCASE :
+                              base == MRBBC_S_UPCASE ? NK_CASE_MAP_UPCASE : base == MRBBC_S_CAPITALIZE ? NK_CASE_MAP_CAPITALIZE :
+                              NK_CASE_MAP_SWAPCASE;
+  const long len = str_of(recv)->len;
+  const size_t cap = nk_encoding_case_map_bound(&nk_encoding_utf_8, op, (size_t)len);
+  Buf out = BUF_INIT;
+  nk_case_map_t r;
+  out.p = alloc(cap + 1);
+  out.cap = cap + 1;
+  r = nk_encoding_case_map(&nk_encoding_utf_8, NK_CHARSET_COMPAT, op, turkic ? NK_CASE_MAP_LOCALE_TURKIC : NK_CASE_MAP_LOCALE_NONE,
+                           NULL, (const uint8_t *)str_of(recv)->p, (size_t)len, (uint8_t *)out.p, cap);
+  out.n = r.written;
+  if (r.read == (size_t)len && op != NK_CASE_MAP_UPCASE && op != NK_CASE_MAP_FOLD) final_sigmas(str_of(recv), &out);
+  if (r.read != (size_t)len) {
+    buf_release(&out);
+    mrbbc_raise("ArgumentError", "input string invalid");
+  }
+  if (!bang) rc_fput(dst, new_str_enc(MRBBC_ENC_UTF8, out.p, (long)out.n));
+  else if (!r.modified) rc_fput(dst, nil_value());
+  else str_store(dst, (MV *)recv, &out, MRBBC_ENC_UTF8);
+  buf_release(&out);
+}
+
+/* the prelude's String#unicode_normalize: argv[0] the UTF-8 String, argv[1] the form (0 to 3: NFC, NFD, NFKC, NFKD), argv[2]
+ * whether only to ask (unicode_normalized?) */
+void mrbbc_normalize(MV *dst, const MV *argv, long argc) {
+  (void)argc;
+  const MStr *s = str_of(&argv[0]);
+  const nk_normalization_form_t form = (nk_normalization_form_t)int_of(&argv[1]);
+  const uint8_t *p = (const uint8_t *)s->p;
+  if (tag_of(&argv[2]) == MRBBC_TRUE) {
+    bool yes = false;
+    if (nk_encoding_is_normalized(&nk_encoding_utf_8, NK_CHARSET_COMPAT, form, p, (size_t)s->len, &yes) != NK_SUCCESS)
+      mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
+    rc_fput(dst, bool_value(yes));
+  } else {
+    const size_t cap = nk_encoding_normalize_bound(&nk_encoding_utf_8, form, (size_t)s->len);
+    char *to = alloc(cap + 1);
+    const nk_normalize_t r = nk_encoding_normalize(&nk_encoding_utf_8, NK_CHARSET_COMPAT, form, p, (size_t)s->len, (uint8_t *)to, cap);
+    if (r.read == (size_t)s->len) rc_fput(dst, new_str_enc(MRBBC_ENC_UTF8, to, (long)r.written));
+    free(to);
+    if (r.read != (size_t)s->len) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
+  }
+}
+#endif
+
+static void str_mut(MV *dst, const MV *recv, int which, int ascii);
+void mrbbc_str_mut(MV *dst, const MV *recv, int which) { str_mut(dst, recv, which, 0); }
+/* ascii: the case methods map the ASCII letters alone */
+static void str_mut(MV *dst, const MV *recv, int which, int ascii) {
   const char *p;
   long len, from = 0, to;
   int bang = which == MRBBC_S_STRIP_BANG || which == MRBBC_S_LSTRIP_BANG || which == MRBBC_S_RSTRIP_BANG ||
@@ -20209,6 +20423,12 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
     rc_fput(dst, new_str_enc(str_of(recv)->enc, p + from, to - from));
     return;
   }
+#if !MRBBC_NO_REGEXP
+  if (!ascii && str_by_char(str_of(recv))) {
+    str_case_map(dst, recv, which, 0, 0);
+    return;
+  }
+#endif
   {
     /* the case mappings: a changed byte count, or -1 when nothing changes (a bang then gives nil) */
     long k = 0, changed = 0;
@@ -20340,9 +20560,15 @@ void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which) {
   }
   if (bang) check_mutable(recv);
   if (ascii || str_of(recv)->enc != MRBBC_ENC_UTF8) {
-    mrbbc_str_mut(dst, recv, which);
+    str_mut(dst, recv, which, 1);
     return;
   }
+#if !MRBBC_NO_REGEXP
+  if (str_by_char(str_of(recv))) {
+    str_case_map(dst, recv, which, case_opt_sym(&argv[1], "fold"), turkic);
+    return;
+  }
+#endif
   p = (const unsigned char *)str_of(recv)->p;
   len = str_of(recv)->len;
   for (i = 0; i < len;) {
@@ -20591,6 +20817,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
      * after the offset, the last start at or before it (past the end clamps to the end, before the start finds nothing). */
     const char *q;
     long nlen, from;
+    const long chars = str_length(str_of(recv)); /* the offsets count characters (str_by_char) */
     if (which != MRBBC_S_BYTESLICE && tag_of(first) == MRBBC_REGEXP) {
       /* index(regexp[, offset]): the start of the first match at or after the offset, which sets $~ (nil when none);
        * rindex: of the last one at or before it (the end by default, and past the end) */
@@ -20598,28 +20825,30 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       MV m = nil_value();
       long at = -1;
       int mark = gc_protect(&m);
-      from = n == 2 ? (long)str_to_index(second) : which == MRBBC_S_INDEX ? 0 : len;
-      if (from < 0) from += len;
-      if (which == MRBBC_S_RINDEX && from > len) from = len;
+      from = n == 2 ? (long)str_to_index(second) : which == MRBBC_S_INDEX ? 0 : chars;
+      if (from < 0) from += chars;
+      if (which == MRBBC_S_RINDEX && from > chars) from = chars;
+      if (chars != len && from >= 0) from = from > chars ? len + 1 : str_byte_at(str_of(recv), from);
       region = rx_region_new();
       if (from >= 0 && from <= len) at = which == MRBBC_S_INDEX ? regex_search(rx_of(first), recv, from, region) : regex_rsearch(rx_of(first), recv, from, region);
       if (at >= 0) m = new_match(recv, first, region);
       rx_region_free(region);
       set_last_match(&m);
       gc_unprotect(mark);
-      rc_fput(dst, at < 0 ? nil_value() : int_value(at));
+      rc_fput(dst, at < 0 ? nil_value() : int_value(str_char_index(str_of(recv), at)));
       return;
     }
     first = conv_arg(first, MRBBC_STR);
     q = str_of(first)->p;
     nlen = str_of(first)->len;
-    from = n == 2 ? (long)str_to_index(second) : (which == MRBBC_S_INDEX ? 0 : len);
-    if (from < 0) from += len;
+    from = n == 2 ? (long)str_to_index(second) : (which == MRBBC_S_INDEX ? 0 : chars);
+    if (from < 0) from += chars;
+    if (chars != len && from >= 0) from = from > chars ? len + 1 : str_byte_at(str_of(recv), from);
     if (which == MRBBC_S_INDEX) {
       long at;
       if (from < 0) at = -1;
       else at = str_search(p, len, q, nlen, from);
-      rc_fput(dst, at < 0 ? nil_value() : int_value(at));
+      rc_fput(dst, at < 0 ? nil_value() : int_value(str_char_index(str_of(recv), at)));
       return;
     }
     {
@@ -20630,15 +20859,15 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       }
       if (from > len) from = len;
       if (nlen == 0) {
-        rc_fput(dst, int_value(from));
+        rc_fput(dst, int_value(str_char_index(str_of(recv), from)));
         return;
       }
       /* the last start at or before the offset */
-      start = from - nlen + 1;
+      start = from;
       if (start > len - nlen) start = len - nlen;
       for (k = start; k >= 0; k--) {
         if (memcmp(p + k, q, (size_t)nlen) == 0) {
-          rc_fput(dst, int_value(k));
+          rc_fput(dst, int_value(str_char_index(str_of(recv), k)));
           return;
         }
       }
@@ -20848,7 +21077,7 @@ void mrbbc_intern(MV *dst, const MV *string) {
         Buf b = BUF_INIT;
         char *msg;
         buf_str(&b, str->enc == MRBBC_ENC_UTF8 ? "invalid symbol in encoding UTF-8 :" : "invalid symbol in encoding US-ASCII :");
-        inspect_bytes_hex(&b, str->p, str->len, 1);
+        inspect_text(&b, str->p, str->len, str->enc, 1);
         buf_char(&b, '\0');
         msg = malloc(b.n);
         if (msg != NULL) memcpy(msg, b.p, b.n);
@@ -26602,6 +26831,16 @@ typedef struct EnumBi {
   MV *st; /* st[0] the slice, the window or the method's value, st[1] the object of with_object, st[2] the result of the block */
 } EnumBi;
 
+/* The methods that change an Array or a Hash by the block's values, or look for one (enumbi_own_run): what kind it is, 0 for
+ * another method */
+enum { EO_SELECT = 1, EO_REJECT, EO_SORT, EO_INDEX, EO_VALUES };
+static int enumbi_own(const char *key) {
+  if (in_name_list(" select! filter! keep_if ", key)) return EO_SELECT;
+  if (in_name_list(" reject! delete_if ", key)) return EO_REJECT;
+  if (strcmp(key, "sort_by!") == 0) return EO_SORT;
+  if (strcmp(key, "find_index") == 0 || strcmp(key, "index") == 0) return EO_INDEX;
+  return strcmp(key, "transform_values") == 0 ? EO_VALUES : 0;
+}
 static int enumbi_kind(const char *key, long nargs) {
   if (nargs == 0 && (strcmp(key, "each") == 0 || strcmp(key, "each_entry") == 0 || strcmp(key, "reverse_each") == 0 ||
                      strcmp(key, "each_index") == 0 || strcmp(key, "each_char") == 0 || strcmp(key, "each_byte") == 0 ||
@@ -26628,7 +26867,9 @@ static int enumbi_kind(const char *key, long nargs) {
     int i;
     for (i = 0; names[i] != NULL; i++)
       if (strcmp(key, names[i]) == 0) return EB_VALUE;
+    if (enumbi_own(key) != 0) return EB_VALUE;
   }
+  if (nargs == 1 && (strcmp(key, "min_by") == 0 || strcmp(key, "max_by") == 0)) return EB_VALUE;
   return -1;
 }
 
@@ -26638,6 +26879,7 @@ static int enumbi_known(const MV *recv, const char *key, long nargs) {
   if (kind < 0) return 0;
   if (kind == EB_THEN) return 1;
   if (strcmp(key, "step") == 0) return tag_of(recv) == MRBBC_INT;
+  if (kind == EB_VALUE && nargs == 1) return tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || is_set(recv);
   if (tag_of(recv) == MRBBC_STR) return strcmp(key, "each_char") == 0 || strcmp(key, "each_byte") == 0 || strcmp(key, "each_line") == 0;
   if (tag_of(recv) == MRBBC_INT) return strcmp(key, "times") == 0 || strcmp(key, "upto") == 0 || strcmp(key, "downto") == 0;
   if (strcmp(key, "upto") == 0 || strcmp(key, "downto") == 0) return 0;
@@ -26647,6 +26889,12 @@ static int enumbi_known(const MV *recv, const char *key, long nargs) {
   if (strcmp(key, "each_pair") == 0 && enumobj_mixin(recv)) return 1;
   if (strcmp(key, "each_key") == 0 || strcmp(key, "each_value") == 0 || strcmp(key, "each_pair") == 0) return tag_of(recv) == MRBBC_HASH;
   if (strcmp(key, "each_index") == 0 || strcmp(key, "map!") == 0) return tag_of(recv) == MRBBC_ARY;
+  if (kind == EB_VALUE && enumbi_own(key) != 0) {
+    const int own = enumbi_own(key);
+    if (own == EO_INDEX && strcmp(key, "find_index") == 0) return tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || enumobj_value(recv);
+    if (own == EO_INDEX || own == EO_SORT) return tag_of(recv) == MRBBC_ARY;
+    return tag_of(recv) == MRBBC_HASH || (own != EO_VALUES && tag_of(recv) == MRBBC_ARY);
+  }
   /* (a Set's is a Set, a Lazy's a Lazy) */
   if ((kind == EB_SELECT || kind == EB_REJECT) && (is_set(recv) || lazy_value(recv))) return 0;
   if (ENUM_MIXIN && tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) return kind == EB_EACH;
@@ -26841,6 +27089,76 @@ static void enumbi_value(MV *dst, const MV *recv, const char *key, const MV *blk
   mrbbc_gc_leave(&frame);
 }
 
+/* recv.key { block } of a method of enumbi_own: the elements that stay (EO_SELECT, EO_REJECT) or their order (EO_SORT) go back
+ * into recv, the value is recv, or nil for a bang form that changed nothing */
+static void enumbi_own_run(MV *dst, const MV *recv, const char *key, const MV *blk) {
+  MV r[7];
+  MrbbcGCFrame frame;
+  const int own = enumbi_own(key), hash = tag_of(recv) == MRBBC_HASH;
+  long i, n, kept = 0;
+  mrbbc_gc_enter(&frame, r, 7);
+  rc_fput(&r[0], *recv);
+  rc_fput(&r[1], *blk);
+  if (own != EO_INDEX && own != EO_VALUES) check_mutable(&r[0]);
+  if (own == EO_SORT) {
+    MV name = sym_value(intern("sort_by"));
+    r[5] = name;
+    if (!mrbbc_enum_named(&r[2], &r[0], &r[5], &r[1])) mrbbc_raise("NotImplementedError", "an Enumerator with a block of this kind is not lowered yet");
+    if (!mrbbc_unwinding()) mrbbc_send1_more(dst, &r[0], &r[2], MRBBC_S1_REPLACE);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  rc_fput(&r[2], enum_elements(&r[0], key));
+  if (hash && own != EO_INDEX) mrbbc_hash_new(&r[3], 0);
+  else rc_fput(&r[3], new_ary_value(0));
+  n = mrbbc_unwinding() ? 0 : ary_of(&r[2])->len;
+  rc_fput(&r[6], own == EO_INDEX ? nil_value() : own == EO_VALUES ? r[3] : r[0]);
+  for (i = 0; i < n; i++) {
+    int yes;
+    rc_fput(&r[4], ary_of(&r[2])->items[i]);
+    if (hash && own == EO_VALUES) {
+      rc_fput(&r[4], ary_of(&r[4])->items[1]);
+      if (enumbi_call(&r[5], &r[1], &r[4], NULL, 1)) break;
+      mrbbc_hash_set(&r[3], &ary_of(&ary_of(&r[2])->items[i])->items[0], &r[5]);
+      continue;
+    }
+    if (hash && own != EO_INDEX ? enumbi_call(&r[5], &r[1], &ary_of(&r[4])->items[0], &ary_of(&r[4])->items[1], 2)
+                                : enumbi_call(&r[5], &r[1], &r[4], NULL, 1)) break;
+    yes = tag_of(&r[5]) != MRBBC_NIL && tag_of(&r[5]) != MRBBC_FALSE;
+    if (own == EO_INDEX) {
+      if (!yes) continue;
+      rc_fput(&r[6], int_value(i));
+      break;
+    }
+    if (yes != (own == EO_SELECT)) continue;
+    kept++;
+    if (hash) mrbbc_hash_set(&r[3], &ary_of(&r[4])->items[0], &ary_of(&r[4])->items[1]);
+    else mrbbc_ary_push(&r[3], &r[4]);
+  }
+  if (!mrbbc_unwinding()) {
+    if (own == EO_SELECT || own == EO_REJECT) {
+      if (kept != n && !hash) {
+        mrbbc_send1_more(&r[5], &r[0], &r[3], MRBBC_S1_REPLACE);
+      } else if (kept != n) {
+        /* (the pairs that go are deleted, so that the Hash keeps its default and its order) */
+        for (i = 0; i < n; i++) {
+          MHash *h = hash_of(&r[0]);
+          long k;
+          rc_fput(&r[4], ary_of(&ary_of(&r[2])->items[i])->items[0]);
+          if (hash_index(hash_of(&r[3]), &r[4]) >= 0 || (k = hash_index(h, &r[4])) < 0) continue;
+          hash_index_remove(h, k);
+          memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+          memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+          h->len--;
+        }
+      }
+      if (kept == n && key[strlen(key) - 1] == '!') rc_fput(&r[6], nil_value());
+    }
+    rc_fput(dst, r[6]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 /* recv.key(*args) { block }, for a known builtin producer (enumbi_known). dst is the method's value. */
 static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args, long nargs, const MV *blk) {
   MV roots[8];
@@ -26848,8 +27166,17 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
   EnumBi b;
   int kind = enumbi_kind(key, nargs);
   long i;
+  if (kind == EB_VALUE && nargs == 1) { /* min_by(n), max_by(n) */
+    mrbbc_gc_enter(&frame, roots, 2);
+    enumbi_elements(&roots[0], recv, key, &args[0]);
+    mrbbc_blk_misc(&roots[1], &roots[0], blk, args, 1, key[1] == 'a' ? MRBBC_B_MAX_BY : MRBBC_B_MIN_BY);
+    if (!mrbbc_unwinding()) rc_fput(dst, roots[1]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (kind == EB_VALUE) {
-    enumbi_value(dst, recv, key, blk);
+    if (enumbi_own(key) != 0 && !(enumobj_value(recv))) enumbi_own_run(dst, recv, key, blk);
+    else enumbi_value(dst, recv, key, blk);
     return;
   }
   mrbbc_gc_enter(&frame, roots, 8);
@@ -28596,6 +28923,18 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     mrbbc_iter(dst, &vals[1], blk, method);
     if (method == MRBBC_I_EACH) rc_fput(dst, vals[0]);
     mrbbc_gc_leave(&rframe);
+    return;
+  }
+  if (method == MRBBC_I_EACH_CHAR && is_str(recv) && str_by_char(str_of(recv))) {
+    MV cv[3];
+    MrbbcGCFrame cf;
+    mrbbc_gc_enter(&cf, cv, 3);
+    mv_fstore(&cv[0], *recv);
+    mv_fstore(&cv[1], *blk);
+    mrbbc_send0(&cv[2], &cv[0], MRBBC_M_CHARS);
+    mrbbc_iter(dst, &cv[2], &cv[1], MRBBC_I_EACH);
+    if (!mrbbc_unwinding()) rc_fput(dst, cv[0]);
+    mrbbc_gc_leave(&cf);
     return;
   }
   int chars = method == MRBBC_I_EACH_CHAR;
@@ -31633,12 +31972,16 @@ void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value)
     index = conv_arg(index, MRBBC_INT);
     value = conv_arg(value, MRBBC_STR);
     check_mutable(recv);
-    len = str_of(recv)->len;
+    len = str_length(str_of(recv));
     orig_idx = int_of(index);
     idx = orig_idx < 0 ? len + orig_idx + 1 : orig_idx;
     if (idx < 0 || idx > len) {
       snprintf(msg, sizeof msg, "index %lld out of string", (long long)orig_idx);
       mrbbc_raise("IndexError", msg);
+    }
+    if (str_by_char(str_of(recv))) {
+      idx = str_byte_at(str_of(recv), (long)idx);
+      len = str_of(recv)->len;
     }
     mrbbc_gc_enter(&frame, roots, 3);
     rc_fput(&roots[0], *recv);
@@ -32510,6 +32853,21 @@ static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const
     no_method("<<", &roots[0]);
   }
   integer = tag_of(&roots[1]) == MRBBC_INT;
+  if (integer && utf8_strings && str_of(&roots[0])->enc == MRBBC_ENC_UTF8 && int_of(&roots[1]) >= 0x80 &&
+      int_of(&roots[1]) <= 0x10FFFF) {
+    /* the character of a code point */
+    const uint32_t cp = (uint32_t)int_of(&roots[1]);
+    Buf b = BUF_INIT;
+    if (cp >= 0xD800 && cp < 0xE000) {
+      char message[64];
+      snprintf(message, sizeof message, "invalid codepoint 0x%lX in UTF-8", (unsigned long)cp);
+      mrbbc_raise("RangeError", message);
+    }
+    case_opt_put(&b, cp);
+    rc_fput(&roots[1], new_str_enc(MRBBC_ENC_UTF8, b.p, (long)b.n));
+    buf_release(&b);
+    integer = 0;
+  }
   if (integer) {
     int64_t code = int_of(&roots[1]);
     if (code < 0 || code > 255) {
@@ -42163,7 +42521,108 @@ static int succ_alnum(char *c) {
 }
 static int is_digit_c(char c) { return c >= '0' && c <= '9'; }
 static int is_alpha_c(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+#if !MRBBC_NO_REGEXP
+/* a character as span bytes at p, and its code point (one of a broken sequence: -1) */
+static long succ_code(const char *p, long span) {
+  return utf8_span(p, span) == span ? (long)utf8_codepoint(p, span) : -1;
+}
+/* the next code point whose UTF-8 has as many bytes, or -1 after the last (CRuby's enc_succ_char) */
+static long succ_next(long cp, long span) {
+  static const long last[] = {0, 0x7F, 0x7FF, 0xFFFF, 0x10FFFF};
+  return cp == last[span] ? -1 : cp == 0xD7FF ? 0xE000 : cp + 1;
+}
+static long succ_prev(long cp, long span) {
+  static const long first[] = {0, 0, 0x80, 0x800, 0x10000};
+  return cp == first[span] ? -1 : cp == 0xE000 ? 0xD7FF : cp - 1;
+}
+static int succ_ctype(long cp, OnigCtype type) { return ONIGENC_IS_CODE_CTYPE(ONIG_ENCODING_UTF8, (OnigCodePoint)cp, type); }
+/* CRuby's enc_succ_alnum_char: the next code point of the same kind (a digit or a letter); *wrapped when the run of its kind
+ * starts again at the result (carry: what a carry out of it inserts); -1 when it is neither, or alone of its kind */
+static long succ_alnum_code(long cp, long span, int *wrapped, long *carry) {
+  const OnigCtype type = succ_ctype(cp, ONIGENC_CTYPE_DIGIT) ? ONIGENC_CTYPE_DIGIT : ONIGENC_CTYPE_ALPHA;
+  long to = cp, k;
+  *wrapped = 0;
+  if (!succ_ctype(cp, type)) return -1;
+  for (k = 0; k < 2 && to >= 0; k++) { /* (over a gap of one) */
+    to = succ_next(to, span);
+    if (to >= 0 && succ_ctype(to, type)) return to;
+  }
+  for (to = cp; (k = succ_prev(to, span)) >= 0 && succ_ctype(k, type);) to = k;
+  if (to == cp) return -1;
+  *wrapped = 1;
+  *carry = type == ONIGENC_CTYPE_DIGIT ? succ_next(to, span) : to;
+  return to;
+}
+/* String#succ of a String with a character past ASCII */
+static MV str_succ_chars(const MStr *s) {
+  const long n = s->len;
+  char *b = alloc((size_t)n + 1);
+  Buf out = BUF_INIT, one = BUF_INIT;
+  long i, from, last = -1, carry_at = -1, carry = 1;
+  int not_char = 0, done = 0;
+  MV r;
+  memcpy(b, s->p, (size_t)n);
+  for (i = n; i > 0 && !done; i = from) {
+    long cp, to, c = 0;
+    int wrapped;
+    for (from = i - 1; from > 0 && i - from < 4 && ((unsigned char)b[from] & 0xC0) == 0x80; from--) {}
+    if (succ_code(b + from, i - from) < 0) from = i - 1; /* (a byte of a broken sequence) */
+    if (not_char && last >= 0) {
+      const char at = b[last], now = b[from];
+      if (is_alpha_c(at) ? is_digit_c(now) : is_digit_c(at) ? is_alpha_c(now) : 0) break;
+    }
+    cp = succ_code(b + from, i - from);
+    if (cp < 0) continue;
+    to = succ_alnum_code(cp, i - from, &wrapped, &c);
+    not_char = to < 0;
+    if (to < 0) continue;
+    one.n = 0;
+    case_opt_put(&one, (uint32_t)to);
+    memcpy(b + from, one.p, one.n);
+    if (wrapped) {
+      last = carry_at = from;
+      carry = c;
+    } else {
+      done = 1;
+    }
+  }
+  if (last < 0 && !done) {
+    /* no letter or digit: the last character goes up, and a carry to the one before it */
+    static const long first[] = {0, 0, 0x80, 0x800, 0x10000};
+    for (i = n; i > 0 && !done; i = from) {
+      long cp, to;
+      for (from = i - 1; from > 0 && i - from < 4 && ((unsigned char)b[from] & 0xC0) == 0x80; from--) {}
+      if (succ_code(b + from, i - from) < 0) from = i - 1;
+      cp = succ_code(b + from, i - from);
+      if (cp < 0) continue;
+      to = succ_next(cp, i - from);
+      done = to >= 0;
+      one.n = 0;
+      case_opt_put(&one, (uint32_t)(done ? to : first[i - from]));
+      memcpy(b + from, one.p, one.n);
+      carry_at = from;
+    }
+  }
+  if (carry_at < 0) carry_at = 0; /* (a String of broken bytes alone) */
+  if (!done) {
+    buf_put(&out, b, (size_t)carry_at);
+    case_opt_put(&out, (uint32_t)carry);
+    buf_put(&out, b + carry_at, (size_t)(n - carry_at));
+    r = new_str_enc(s->enc, out.p, (long)out.n);
+  } else {
+    r = new_str_enc(s->enc, b, n);
+  }
+  free(b);
+  buf_release(&out);
+  buf_release(&one);
+  return r;
+}
+#endif
+
 static MV str_succ(const MStr *s) {
+#if !MRBBC_NO_REGEXP
+  if (str_by_char(s)) return str_succ_chars(s);
+#endif
   long n = s->len, i, carry_pos = -1;
   char *b = (char *)malloc((size_t)n + 2), ins = 0;
   MV r;
@@ -42653,9 +43112,9 @@ static void str_to_i_base(MV *dst, const MStr *s, int64_t base) {
   bn_free(&acc);
 }
 
-/* String#count's character set: a table of the bytes it names (ranges a-z, a leading ^ negates when more follows). An
+/* The character set of String#count, delete and squeeze, by bytes: a table of the bytes it names (ranges a-z, a leading ^ negates when more follows). An
  * ASCII set only. */
-RT_SHARED void count_set(unsigned char table[256], const MStr *set) {
+static void count_set(unsigned char table[256], const MStr *set) {
   long i = 0;
   int neg = 0, b;
   memset(table, 0, 256);
@@ -42674,6 +43133,70 @@ RT_SHARED void count_set(unsigned char table[256], const MStr *set) {
   }
   if (neg)
     for (b = 0; b < 256; b++) table[b] = !table[b];
+}
+
+/* the next character of the set at *at: a byte, or with characters (str_by_char) a code point. A backslash takes the next
+ * character as it is. */
+static uint32_t set_char(const MStr *set, long *at) {
+  long span;
+  uint32_t cp;
+  if (set->p[*at] == '\\' && *at + 1 < set->len) ++*at;
+  span = str_by_char(set) ? utf8_span(set->p + *at, set->len - *at) : 1;
+  if (span < 1) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
+  cp = span == 1 ? (unsigned char)set->p[*at] : (uint32_t)utf8_codepoint(set->p + *at, span);
+  *at += span;
+  return cp;
+}
+/* a character of the set and the one its range ends with (itself without a range) */
+static void set_range(const MStr *set, long *at, uint32_t *lo, uint32_t *hi) {
+  *lo = *hi = set_char(set, at);
+  if (*at + 1 < set->len && set->p[*at] == '-') {
+    ++*at;
+    *hi = set_char(set, at);
+    if (*lo > *hi) {
+      char msg[96];
+      if (*lo < 0x80) snprintf(msg, sizeof msg, "invalid range \"%c-%c\" in string transliteration", (int)*lo, (int)*hi);
+      else snprintf(msg, sizeof msg, "invalid range in string transliteration");
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+}
+static int set_has(const MStr *set, uint32_t cp) {
+  const int neg = set->len > 1 && set->p[0] == '^';
+  long at = neg;
+  while (at < set->len) {
+    uint32_t lo, hi;
+    set_range(set, &at, &lo, &hi);
+    if (cp >= lo && cp <= hi) return !neg;
+  }
+  return neg;
+}
+/* The characters that are in each of the n sets (any one with no set) */
+RT_SHARED void str_sets(StrSets *x, const MV *sets, long n) {
+  long k;
+  int c;
+  memset(x->table, 1, sizeof x->table);
+  x->n = n;
+  if (n > (long)(sizeof x->sets / sizeof x->sets[0])) mrbbc_raise("NotImplementedError", "this many character sets are not lowered yet");
+  for (k = 0; k < n; k++) {
+    unsigned char table[256];
+    x->sets[k] = conv_arg(&sets[k], MRBBC_STR);
+    if (utf8_strings) for (c = 0; c < 256; c++) table[c] = (unsigned char)set_has(str_of(x->sets[k]), (uint32_t)c);
+    else count_set(table, str_of(x->sets[k]));
+    for (c = 0; c < 256; c++) x->table[c] = x->table[c] && table[c];
+  }
+}
+/* whether the character of span bytes at offset at of s is in them */
+RT_SHARED int str_sets_have(const StrSets *x, const MStr *s, long at, long span) {
+  long k;
+  uint32_t cp;
+  if (span == 1 && (!str_by_char(s) || (unsigned char)s->p[at] < 0x80)) return x->table[(unsigned char)s->p[at]];
+  if (!utf8_strings) return x->table[0x80]; /* (the sets are ASCII: it is in a negated one only) */
+  if (utf8_span(s->p + at, s->len - at) != span) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
+  cp = (uint32_t)utf8_codepoint(s->p + at, span);
+  for (k = 0; k < x->n; k++)
+    if (!set_has(str_of(x->sets[k]), cp)) return 0;
+  return 1;
 }
 
 /* The one-argument builtins (mrbbc_send1_more, by code): String#to_i(base), count(obj) of an Array (==) or a String (its
@@ -42715,17 +43238,15 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       return;
     case MRBBC_S1_COUNT:
       if (tag_of(recv) == MRBBC_STR) {
-        unsigned char table[256];
+        StrSets sets;
         const MStr *s;
-        arg = conv_arg(arg, MRBBC_STR);
-        count_set(table, str_of(arg));
+        str_sets(&sets, arg, 1);
         s = str_of(recv);
         n = 0;
         for (i = 0; i < s->len;) {
           long span = s->enc == MRBBC_ENC_UTF8 ? utf8_span(s->p + i, s->len - i) : 1;
           if (span < 1) span = 1;
-          /* a multi-byte character is in a negated set only (the set is ASCII) */
-          if (span == 1 ? table[(unsigned char)s->p[i]] : table[0x80]) n++;
+          if (str_sets_have(&sets, s, i, span)) n++;
           i += span;
         }
         rc_fput(dst, int_value(n));
@@ -45375,8 +45896,9 @@ static void core_batch(MV *dst, const MV *recv, const MV *blk, const MV *args, l
       return;
     case MRBBC_CM_BYTEINDEX:
     case MRBBC_CM_BYTERINDEX: {
-      /* index and rindex count bytes already; an offset inside a character is CRuby's IndexError */
+      /* an offset inside a character is CRuby's IndexError */
       const char *name = which == MRBBC_CM_BYTEINDEX ? "byteindex" : "byterindex";
+      const int fn = which == MRBBC_CM_BYTEINDEX ? MRBBC_S_INDEX : MRBBC_S_RINDEX;
       if (tag_of(recv) != MRBBC_STR) no_method(name, recv);
       if (nargs == 2 && str_of(recv)->enc == MRBBC_ENC_UTF8) {
         int64_t at = int_arg(&args[1]);
@@ -45387,7 +45909,25 @@ static void core_batch(MV *dst, const MV *recv, const MV *blk, const MV *args, l
           mrbbc_raise("IndexError", msg);
         }
       }
-      mrbbc_str_idx(dst, recv, &args[0], nargs, nargs == 2 ? &args[1] : NULL, which == MRBBC_CM_BYTEINDEX ? MRBBC_S_INDEX : MRBBC_S_RINDEX);
+      if (str_by_char(str_of(recv))) {
+        /* index and rindex count characters here: the offset and what they give are turned into theirs and back */
+        MV from = nil_value(), out = nil_value();
+        if (nargs == 2) {
+          const long len = str_of(recv)->len;
+          int64_t at = int_arg(&args[1]);
+          if (at < 0) at += len;
+          if (at < 0 || (at > len && fn == MRBBC_S_INDEX)) {
+            rc_fput(dst, nil_value());
+            return;
+          }
+          from = int_value(str_char_index(str_of(recv), at > len ? len : (long)at));
+        }
+        mrbbc_str_idx(&out, recv, &args[0], nargs, nargs == 2 ? &from : NULL, fn);
+        if (tag_of(&out) == MRBBC_INT) out = int_value(str_byte_at(str_of(recv), (long)int_of(&out)));
+        rc_fput(dst, out);
+        return;
+      }
+      mrbbc_str_idx(dst, recv, &args[0], nargs, nargs == 2 ? &args[1] : NULL, fn);
       return;
     }
     case MRBBC_CM_SINGLETON_METHODS:

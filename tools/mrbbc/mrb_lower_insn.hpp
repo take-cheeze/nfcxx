@@ -2286,8 +2286,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
           break;
         }
+        // closed_world_prelude.rb's switch to CRuby's UTF-8 Strings (characters, not bytes)
+        if (name == "__utf8_strings" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
+          c.line("(eval (call void &\"mrbbc_utf8_strings\"))");
+          break;
+        }
         // closed_world_prelude.rb's syscalls (mrbbc_sock) and thread switches (mrbbc_thread), with self's vector
-        if ((name == "__mrbbc_sock" || name == "__mrbbc_thread") && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+        if ((name == "__mrbbc_sock" || name == "__mrbbc_thread" || name == "__mrbbc_normalize") && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
           const CallArgs ca = emit_call_args(c, "sockargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
           c.line("(eval (call void &\"" + name.substr(2) + "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);

@@ -1254,6 +1254,9 @@ bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.cou
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
 // have a switch of their own are off.
 bool g_compact = false;
+// The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
+// only the runtime does (mrbrt.c, str_by_char), so no site reads them from the object.
+bool g_utf8_strings = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
@@ -2322,7 +2325,7 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
 // that is lowered for size (--compact) keeps the call.
 std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx, bool enc) {
   const std::string got = c.fresh();
-  if (g_compact || !ary_index_inline()) {
+  if (g_compact || g_utf8_strings || !ary_index_inline()) {
     c.line("(let " + got + " int (call int &\"" + (enc ? "mrbbc_chr_enc_at" : "mrbbc_chr_at") + (idx.empty() ? "0" : "") + "\" " + recv + "))");
     return got;
   }
@@ -2360,7 +2363,8 @@ std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx,
 // String's size is its bytes', as mrbbc_send0 gives it), or recv.bytesize when it is a String (str), then a jump to `done`.
 void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
   int opened = 0;
-  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened, !str);
+  const bool array = !str && g_utf8_strings;  // (a String's size is the runtime's)
+  const std::string p = open_if_kind(c, recv, array ? kGcAry : kGcStr, array ? kTagAry : kTagStr, opened, !str && !array);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -7527,8 +7531,15 @@ std::size_t irep_count(const mrb::Irep &irep) {
 }
 constexpr std::size_t kCompactIreps = 20000;
 
+// Whether the body or one inside it names the symbol.
+bool irep_names(const mrb::Irep &irep, const std::string &name) {
+  return std::find(irep.syms.begin(), irep.syms.end(), name) != irep.syms.end() ||
+         std::any_of(irep.reps.begin(), irep.reps.end(), [&](const mrb::Irep &r) { return irep_names(r, name); });
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
   LowerOptions options = given;
+  g_utf8_strings = irep_names(module.root, "__utf8_strings");
   g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;

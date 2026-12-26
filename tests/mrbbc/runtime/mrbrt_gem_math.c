@@ -2,6 +2,20 @@
  * #includes it; with -DMRBBC_SEPARATE_GEMS=1 it is an object of its own, which a build without the gem leaves out. */
 #include "mrbrt_internal.h"
 
+/* Math.gamma: the factorials that a double holds are exact, as CRuby's table has them; a negative whole number has no value */
+static double math_gamma(double x) {
+  if (x == 0.0) return signbit(x) ? -INFINITY : INFINITY;
+  if (x == floor(x)) {
+    if (x < 0) mrbbc_raise("Math::DomainError", "Numerical argument is out of domain - gamma");
+    if (x <= 23.0) {
+      double r = 1.0, k;
+      for (k = 2.0; k < x; k += 1.0) r *= k;
+      return r;
+    }
+  }
+  return tgamma(x);
+}
+
 /* Math's one-argument functions (Math.sqrt(x), log2, ...), by name: x is an Integer or a Float, as CRuby's Float(); a
  * value outside the function's domain is Math::DomainError. */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
@@ -10,7 +24,10 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
       {"log", log, 0, INFINITY},     {"log2", log2, 0, INFINITY},         {"log10", log10, 0, INFINITY},
       {"sin", rt_sin, -INFINITY, INFINITY}, {"cos", rt_cos, -INFINITY, INFINITY}, {"tan", tan, -INFINITY, INFINITY},
       {"asin", asin, -1, 1},         {"acos", acos, -1, 1},               {"atan", atan, -INFINITY, INFINITY},
-      {"sinh", sinh, -INFINITY, INFINITY}, {"cosh", cosh, -INFINITY, INFINITY}, {"tanh", tanh, -INFINITY, INFINITY}};
+      {"sinh", sinh, -INFINITY, INFINITY}, {"cosh", cosh, -INFINITY, INFINITY}, {"tanh", tanh, -INFINITY, INFINITY},
+      {"asinh", asinh, -INFINITY, INFINITY}, {"acosh", acosh, 1, INFINITY}, {"atanh", atanh, -1, 1},
+      {"erf", erf, -INFINITY, INFINITY},     {"erfc", erfc, -INFINITY, INFINITY}, {"gamma", math_gamma, -HUGE_VAL, INFINITY},
+      {"log1p", log1p, -1, INFINITY},        {"expm1", expm1, -INFINITY, INFINITY}};
   size_t i;
   double x;
   char msg[160];
@@ -26,6 +43,33 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
   else {
     snprintf(msg, sizeof msg, "can't convert %s into Float", tag_of(arg) == MRBBC_NIL ? "nil" : type_text(arg));
     mrbbc_raise("TypeError", msg);
+  }
+  if (strcmp(name, "frexp") == 0 || strcmp(name, "lgamma") == 0) {
+    /* a pair: the fraction and the exponent; log(|gamma(x)|) and gamma's sign */
+    MV roots[2];
+    MrbbcGCFrame frame;
+    int part = 1;
+    const int gamma = name[0] == 'l';
+    double r;
+    if (gamma && isinf(x) && x < 0) mrbbc_raise("Math::DomainError", "Numerical argument is out of domain - lgamma");
+    if (!gamma) r = frexp(x, &part);
+    else if (x == 0.0) { r = INFINITY; part = signbit(x) ? -1 : 1; }
+    else {
+      r = lgamma(x);
+      /* gamma is negative between -1 and 0, -3 and -2, and so on */
+      if (x < 0 && x != floor(x) && fmod(floor(x), 2.0) != 0) part = -1;
+    }
+    mrbbc_gc_enter(&frame, roots, 2);
+    roots[0] = nil_value();
+    roots[1] = nil_value();
+    mv_fstore(&roots[0], new_ary_value(2));
+    mv_fstore(&roots[1], flt_value(r));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+    mv_fstore(&roots[1], int_value(part));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+    mv_fstore(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+    return;
   }
   for (i = 0; i < sizeof fns / sizeof fns[0]; i++) {
     if (fns[i].name[0] != name[0] || strcmp(fns[i].name, name) != 0) continue; /* (the first byte tells most apart) */
