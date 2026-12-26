@@ -49,7 +49,7 @@ module Nfld
   # An input file's section that goes to the output. addr is its place once the layout is made.
   class Section
     attr_accessor :obj, :name, :type, :flags, :size, :align, :pos, :rela, :out, :addr, :live, :records, :data,
-                  :group, :followers, :functions, :packed, :marked, :strings, :sources
+                  :group, :followers, :functions, :packed, :marked, :strings, :sources, :entsize
 
     def initialize(obj, name, type, flags, size, align, pos)
       @obj = obj
@@ -72,6 +72,7 @@ module Nfld
       @marked = false
       @strings = nil    # its strings' places in the merged section, which this one's addr is the start of (StringPlaces),
       @sources = nil    # and the merged section's inputs
+      @entsize = 0      # (sh_entsize: the size of what a SHF_MERGE section is made of)
     end
   end
 
@@ -182,7 +183,7 @@ module Nfld
 
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
-    attr_reader :name, :data, :base, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses
+    attr_reader :name, :data, :base, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
     attr_accessor :exec_stack, :archive
 
     def initialize(name, data, base, size)
@@ -192,6 +193,7 @@ module Nfld
       @size = size
       @exec_stack = false
       @archive = nil # (the name of the archive it is a member of)
+      @groups = []   # its COMDAT groups: [the number of the symbol that names it, its sections]
       @addresses = [] # (of its symbols by number, as relocations ask for them)
       raise Error, "#{name}: not an ELF file" unless size >= 64 && data.byteslice(base, 4) == "\x7fELF".b
       unless data.getbyte(base + 4) == 2 && data.getbyte(base + 5) == 1 && u16(18) == 62
@@ -253,8 +255,8 @@ module Nfld
             raise Error, "#{@name}: an object of link-time optimization (gcc -flto), which has no code: compile it without -flto or " \
                          "with -ffat-lto-objects"
           elsif flags & SHF_EXCLUDE == 0 && name != ".note.gnu.property" && type != 0x6fff4c03 # (.llvm_addrsig)
-            flags &= ~SHF_STRINGS if flags & SHF_STRINGS == SHF_STRINGS && heads[h + 7] > 1 # (strings of wider characters stay)
             s = Section.new(self, name, type, flags, size, heads[h + 6], pos)
+            s.entsize = heads[h + 7]
             @sections[i] = s
             ordered << s << link if flags & SHF_LINK_ORDER != 0 && link != 0
             if flags & SHF_COMPRESSED != 0
@@ -307,6 +309,7 @@ module Nfld
           groups[name] = true
           members = words.drop(1).map { |m| @sections[m] }.compact
           members.each { |s| s.group = members }
+          @groups << [sym, members]
         end
       end
     end
@@ -493,7 +496,7 @@ module Nfld
   class Options
     attr_accessor :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
-                  :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :stack_size, :sysroot, :keep_boundaries
+                  :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries
 
     def initialize
       @out = "a.out"
@@ -534,6 +537,7 @@ module Nfld
       @excluded = []      # --exclude-libs: archives' names, or ALL
       @unresolved = :error  # an undefined symbol of a program: :error, :warn or :ignore
       @muldefs = false
+      @relocatable = false  # -r
       @stack_size = 0
       @sysroot = ""
       @keep_boundaries = true # -z nostart-stop-gc: a section whose __start_ is used stays
@@ -709,12 +713,22 @@ module Nfld
       when "-thread-count" then o.jobs = value.(a).to_i
       when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/, /\A-rpath-link=/,
            /\A-compress-debug-sections/ then nil
-      when "-r", "-relocatable", "-i", "-T", "-script", /\A-script=/, "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
+      when "-r", "-relocatable", "-i" then o.relocatable = true
+      when "-T", "-script", /\A-script=/, "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
         raise Error, "#{a}: not supported yet"
       when /\A-./ then raise Error, "unknown option #{a}"
       else o.inputs << [:file, a]
       end
       i += 1
+    end
+    if o.relocatable
+      raise Error, "-r with -shared" if o.shared
+      raise Error, "-r with --gc-sections: not supported" if o.gc
+      raise Error, "-r with -Map: not supported" unless o.map.nil?
+      o.static = true
+      o.pie = false
+      o.inputs.unshift([:static, true])
+      o.inputs.reject! { |kind, what| kind == :static && !what }
     end
     o.pie = false if o.shared
     o
@@ -1111,19 +1125,7 @@ module Nfld
     end
 
     def link
-      @o.undefined.each { |n| reference(global(n), false) }
-      reference(global(@o.entry), false) unless @shared
-      @o.defsyms.each do |name, value|
-        s = global(name)
-        s.kind = STRONG
-        s.assigned = true
-        s.file = nil
-        s.version = nil
-        value.scan(DEFSYM_NAME) { |n| reference(global(n), false) }
-      end
-      read_inputs
-      settle_libraries
-      check
+      read_all
       make_common
       assign_defsyms
       check
@@ -1138,6 +1140,22 @@ module Nfld
       check
       write
       write_map unless @o.map.nil?
+    end
+
+    def read_all
+      @o.undefined.each { |n| reference(global(n), false) }
+      reference(global(@o.entry), false) unless @shared || @o.relocatable
+      @o.defsyms.each do |name, value|
+        s = global(name)
+        s.kind = STRONG
+        s.assigned = true
+        s.file = nil
+        s.version = nil
+        value.scan(DEFSYM_NAME) { |n| reference(global(n), false) }
+      end
+      read_inputs
+      settle_libraries
+      check
     end
 
     def error(text)
@@ -1211,7 +1229,7 @@ module Nfld
         add_archive(Archive.new(path, data), whole)
       elsif data.start_with?("\x7fELF".b)
         if data.byteslice(16, 2) == "\x03\0".b
-          raise Error, "#{path}: a shared library in a -static link" if @o.static
+          raise Error, "#{path}: a shared library in a #{@o.relocatable ? "-r" : "-static"} link" if @o.static
           add_library(SharedFile.new(path, data))
         else
           add_object(ObjectFile.new(path, data, 0, data.bytesize))
@@ -1339,7 +1357,8 @@ module Nfld
         w = symtab[3 * i]
         name = obj.symbol_name(i)
         version = nil
-        if w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
+        if @o.relocatable && w >> 48 != 0 then nil # (its name as it is)
+        elsif w >> 48 != 0 && name.include?("@") # (.symver: name@VERSION, or name@@VERSION for the one that `name` means)
           name, version = name.split(/@+/, 2) if name.include?("@@")
           version ||= name[/@(.*)/, 1]
         elsif w >> 48 == 0 && !@o.wraps.empty?
@@ -1355,6 +1374,7 @@ module Nfld
         s.other = other if other != 0 && (s.other == 0 || other < s.other)
         section = shndx == 0 || shndx >= 0xff00 ? nil : obj.sections[shndx]
         if shndx == 0 || (shndx < 0xff00 && (section.nil? || !section.live)) # (a dropped group's: the kept one defines it)
+          s.type = STT_TLS if @o.relocatable && s.kind < WEAK && w >> 32 & 15 == STT_TLS # (the next linker wants it said)
           reference(s, weak)
         else
           raise Error, "#{obj.name}: symbol #{s.name} in section #{shndx}" if shndx >= 0xff00 && shndx != SHN_ABS && shndx != SHN_COMMON
@@ -1657,7 +1677,7 @@ module Nfld
     end
 
     def strings?(s)
-      s.flags & SHF_STRINGS == SHF_STRINGS && s.flags & SHF_WRITE == 0 && s.type == SHT_PROGBITS && s.rela.nil? && s.size > 0 &&
+      s.flags & SHF_STRINGS == SHF_STRINGS && s.entsize <= 1 && s.flags & SHF_WRITE == 0 && s.type == SHT_PROGBITS && s.rela.nil? && s.size > 0 &&
         s.strings.nil? && s.obj.ends_in_zero?(s)
     end
 
@@ -3113,6 +3133,233 @@ module Nfld
     end
   end
 
+  # -r: one object of several. The sections of the same name and kind follow each other, those of a COMDAT group stay apart with
+  # their group, and the relocations stay, with the symbols' new numbers.
+  class PartialLinker < Linker
+    SHF_GROUP = 0x200
+
+    def link
+      read_all
+      assign_defsyms
+      check
+      assign
+      number_symbols
+      tables = @kept.map { |out| relocation_table(out) }
+      check
+      write(tables)
+    end
+
+    # The output's sections, in the order in which the inputs have them
+    def assign
+      @kept = []
+      kinds = {}
+      @objects.each do |obj|
+        linked = {} # (SHF_LINK_ORDER: what a section goes with)
+        obj.sections.each { |s| s&.followers&.each { |f| linked[f] = s } }
+        obj.sections.each do |s|
+          next if s.nil? || !s.live
+          next if @o.strip > 0 && s.flags & SHF_ALLOC == 0 && s.name.start_with?(".debug", ".zdebug", ".stab", ".line", ".gdb_index")
+          s.flags &= ~SHF_GROUP if s.group.nil?
+          align = s.align
+          unless s.name != ".eh_frame" || s.group
+            split_eh_frame(s)
+            close_eh_frame(s)
+          end
+          key = [s.name, s.type, s.flags, s.entsize]
+          out = s.group || linked.key?(s) ? nil : kinds[key]
+          if out.nil?
+            out = OutSection.new(s.name, s.type, s.flags, 0)
+            out.entsize = s.entsize
+            out.link = linked[s]
+            @kept << out
+            out.info = @kept.size # (the number of its symbol)
+            kinds[key] = out unless s.group || linked.key?(s)
+          end
+          s.out = out
+          s.addr = Nfld.align(out.size, s.align)
+          out.size = s.addr + s.size
+          out.align = align if align > out.align
+          out.inputs << s
+        end
+      end
+      @groups_kept = @objects.flat_map { |obj| obj.groups.map { |sym, members| [obj, sym, members.reject { |s| s.out.nil? }] } }
+      @groups_kept.reject! { |_, _, members| members.empty? }
+      @kept.each_with_index { |out, i| out.index = 1 + @groups_kept.size + i }
+    end
+
+    # The symbol table: a symbol for each section, the files' own, then the globals that a file names. dyn: a symbol's number
+    def number_symbols
+      strtab = "\0".b
+      words = [0] * 6
+      @kept.each { |out| words << 0 << (3 | out.index << 16) << 0 << 0 << 0 << 0 }
+      @objects.each do |obj|
+        i = 1
+        while i < obj.first_global
+          w = obj.symtab[3 * i]
+          sym = obj.symbol(i)
+          if w >> 32 & 15 != STT_SECTION && sym.kind >= WEAK && (sym.section.nil? || !sym.section.out.nil?)
+            sym.dyn = words.size / 6
+            add_symbol(words, strtab, obj.symbol_name(i), sym, w >> 32 & 255, w >> 40 & 255)
+          end
+          i += 1
+        end
+      end
+      @groups_kept.each_with_index do |(obj, number, _), i| # (a name for a group only, which gas has in the group's section)
+        sym = obj.symbol(number)
+        next if number >= obj.first_global || sym.dyn >= 0 || obj.symtab[3 * number] >> 32 & 15 == STT_SECTION
+        sym.dyn = words.size / 6
+        words << add_string(strtab, obj.symbol_name(number)) << (1 + i << 16) << 0 << 0 << 0 << 0
+      end
+      @locals = words.size / 6
+      @objects.each { |obj| obj.symbols.drop(obj.first_global).each { |sym| add_global(words, strtab, sym) } }
+      @o.defsyms.each { |name, _| add_global(words, strtab, @globals[name]) }
+      @o.undefined.each { |name| add_global(words, strtab, @globals[name]) }
+      @symtab = words.pack("V*")
+      @strtab = strtab
+    end
+
+    def add_global(words, strtab, sym)
+      return if sym.dyn >= 0
+      sym.dyn = words.size / 6
+      if sym.kind == COMMON
+        words << add_string(strtab, sym.name) << (1 << 4 | sym.type | sym.other << 8 | SHN_COMMON << 16) <<
+          sym.value << 0 << (sym.size & 0xffffffff) << (sym.size >> 32)
+      elsif sym.kind < WEAK || (!sym.section.nil? && sym.section.out.nil?)
+        words << add_string(strtab, sym.name) << ((sym.weak_ref ? 2 : 1) << 4 | (sym.type == STT_TLS ? STT_TLS : 0) | sym.other << 8) << 0 << 0 << 0 << 0
+      else
+        add_symbol(words, strtab, sym.name, sym, (sym.kind == WEAK ? 2 : sym.unique ? 10 : 1) << 4 | sym.type, sym.other)
+      end
+    end
+
+    def relocation_table(out)
+      table = "".b
+      out.inputs.each do |s|
+        next if s.rela.nil?
+        rels = relocations(s)
+        if s.records.nil?
+          renumber(s, rels, 0, rels.size, s.addr)
+        else
+          kept = []
+          s.records.each do |rec|
+            next unless rec.live
+            renumber(s, rels, rec.rel_from, rec.rel_to, s.addr + rec.new_pos - rec.pos)
+            kept.concat(rels[rec.rel_from...rec.rel_to])
+          end
+          rels = kept
+        end
+        table << rels.pack("q<*")
+      end
+      table
+    end
+
+    # The relocations rels[i...n]: their places are `by` further, and a section's own symbol is the output section's.
+    def renumber(s, rels, i, n, by)
+      obj = s.obj
+      while i < n
+        rels[i] += by
+        info = rels[i + 1]
+        number = info >> 32
+        if number != 0
+          sym = obj.symbol(number)
+          to = sym.dyn
+          if sym.name.nil? && sym.type == STT_SECTION
+            of = sym.section
+            to = -1
+            if sym.kind >= WEAK && !of.out.nil?
+              to = of.out.info
+              rels[i + 2] += of.addr
+            end
+          end
+          if to >= 0
+            rels[i + 1] = to << 32 | info & 0xffffffff
+          else # (what debug information says about a dropped function)
+            error("undefined symbol a dropped section of the file, used in #{obj.name}(#{s.name})") if s.flags & SHF_ALLOC != 0
+            rels[i + 1] = 0
+            rels[i + 2] = 0
+          end
+        end
+        i += 3
+      end
+    end
+
+    def write(tables)
+      File.delete(@o.out) if File.file?(@o.out)
+      File.binwrite(@o.out, "")
+      write_object(tables)
+    rescue Error, SystemCallError
+      File.delete(@o.out) if File.file?(@o.out)
+      raise
+    end
+
+    def write_object(tables)
+      @names = "\0".b
+      @heads = "\0".b * 64
+      @at = 64
+      with_table = @kept.zip(tables).reject { |_, table| table.empty? }
+      numbers = {} # (an output section -> its relocations' section)
+      with_table.each_with_index { |(out, _), i| numbers[out] = 1 + @groups_kept.size + @kept.size + i }
+      note = 1 + @groups_kept.size + @kept.size + with_table.size
+      @groups_kept.each do |obj, number, members|
+        sym = obj.symbol(number)
+        named = sym.name.nil? && sym.type == STT_SECTION ? sym.section.out.info : sym.dyn
+        raise Error, "#{obj.name}: a section group without a name" if named < 0
+        outs = members.map(&:out).uniq
+        words = [1] + outs.map(&:index) + outs.filter_map { |out| numbers[out] }
+        put(".group", SHT_GROUP, 0, words.pack("V*"), 4, 4, note + 1, named)
+      end
+      @kept.each do |out|
+        link = out.link.nil? || out.link.out.nil? ? 0 : out.link.out.index
+        put(out.name, out.type, out.flags, out.type == SHT_NOBITS ? nil : contents(out), out.align, out.entsize, link, 0, out.size)
+      end
+      with_table.each do |out, table|
+        put(".rela#{out.name}", SHT_RELA, 0x40 | out.flags & SHF_GROUP, table, 8, 24, note + 1, out.index)
+      end
+      put(".note.GNU-stack", SHT_PROGBITS, @o.exec_stack ? SHF_EXEC : 0, "", 1)
+      put(".symtab", 2, 0, @symtab, 8, 24, note + 2, @locals)
+      put(".strtab", 3, 0, @strtab, 1)
+      put(".shstrtab", 3, 0, "", 1)
+      count = @heads.bytesize / 64
+      raise Error, "more than 65279 sections" if count >= 0xff00
+      at = @heads.bytesize - 64 # (its own names are known now)
+      @heads[at + 24, 16] = [@at, @names.bytesize].pack("Q<Q<")
+      File.binwrite(@o.out, @names, @at)
+      place = Nfld.align(@at + @names.bytesize, 8)
+      File.binwrite(@o.out, @heads, place)
+      head = "\x7fELF\x02\x01\x01".b + (@gnu_abi ? "\x03".b : "\0".b) + "\0".b * 8 +
+             [1, 62, 1, 0, 0, place, 0, 64, 0, 0, 64, count, count - 1].pack("vvVQ<Q<Q<Vvvvvvv")
+      File.binwrite(@o.out, head, 0)
+    end
+
+    # The next section: its bytes (nil: it has none) and its header
+    def put(name, type, flags, bytes, align, entsize = 0, link = 0, info = 0, size = bytes.bytesize)
+      @at = Nfld.align(@at, align)
+      @heads << [add_string(@names, name), type, flags, 0, @at, size, link, info, align, entsize].pack("VVQ<Q<Q<Q<VVQ<Q<")
+      return if bytes.nil? || bytes.empty?
+      File.binwrite(@o.out, bytes, @at)
+      @at += size
+    end
+
+    def contents(out)
+      text = "".b
+      out.inputs.each do |s|
+        text << "\0".b * (s.addr - text.bytesize) if s.addr > text.bytesize
+        if s.records.nil?
+          text << s.obj.bytes(s)
+        else
+          s.records.each { |rec| text << record(s, rec) if rec.live }
+        end
+      end
+      text
+    end
+
+    # A record of .eh_frame, which says how far before it its CIE is
+    def record(s, rec)
+      bytes = s.obj.data.byteslice(s.pos + rec.pos, rec.size)
+      put32(bytes, 4, rec.new_pos + 4 - rec.cie.new_pos) unless rec.cie.nil?
+      bytes
+    end
+  end
+
   def self.main(argv)
     if argv == ["--version"] || argv == ["-v"] || argv == ["-V"]
       puts "nfld (nfcxx) x86-64 ELF linker; takes GNU ld's options"
@@ -3120,7 +3367,7 @@ module Nfld
     end
     options = parse(argv)
     raise Error, "no input files" if options.inputs.none? { |kind, _| kind == :file || kind == :lib }
-    Linker.new(options).link
+    (options.relocatable ? PartialLinker.new(options) : Linker.new(options)).link
     0
   rescue Error, SystemCallError => e
     $stderr.puts "nfld: #{e.message}"

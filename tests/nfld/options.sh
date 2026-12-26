@@ -287,5 +287,71 @@ END
   (cd gomod && go build -ldflags "-linkmode=external -extldflags '-B $repo/scripts/nfld-bin'" -o ../goprog .) 2> err && says "a Go program with cgo" "go 5" ./goprog || { bad "go build"; head -5 err; }
 fi
 
+# -r: one object of several, which every linker takes
+cat > rel.h <<'END'
+template <class T> struct Seen { static int count; int n; Seen(int x) : n(x) { count += x; } ~Seen() { count--; } };
+template <class T> int Seen<T>::count = 5;
+extern thread_local int mine; extern int early; int other(int); int hidden() __attribute__((visibility("hidden")));
+extern "C" int tentative(); extern "C" int maybe() __attribute__((weak));
+END
+cat > rel1.cpp <<'END'
+#include "rel.h"
+#include <cstdio>
+#include <stdexcept>
+static const char *text = "the same words";
+int main() {
+  Seen<int> a(3);
+  try { other(-1); } catch (const std::runtime_error &e) { printf("%s ", e.what()); }
+  int sum = other(4);
+  printf("%d %d %d %d %d %s %d\n", sum, Seen<int>::count, mine, early, hidden(), text, tentative());
+  return maybe ? 1 : 0;
+}
+END
+cat > rel2.cpp <<'END'
+#include "rel.h"
+#include <stdexcept>
+thread_local int mine = 7;
+int early;
+struct Order { Order(int n) { early = early * 10 + n; } };
+__attribute__((init_priority(300))) static Order late(2);
+__attribute__((init_priority(200))) static Order first(1);
+const char *words = "the same words";
+int hidden() { return 9; }
+int other(int x) { Seen<int> s(x); if (x < 0) throw std::runtime_error("thrown"); mine++; return s.n + Seen<int>::count; }
+END
+printf 'int buffer[4]; int tentative(void) { buffer[1] += 6; return buffer[1] + (int)sizeof buffer; }\n' > relc.c
+printf 'int buffer[4]; int unused_common[100];\n' > reld.c
+[ -z "$native" ] || NFCXX_NFLD_BACKEND=mrbbc # (same_bytes, below, compares it with Ruby)
+gcc -fcommon -O1 -c relc.c reld.c; rm -f librel.a; ar rcs librel.a relc.o
+for cxx in g++ clang++; do
+  command -v $cxx > /dev/null || continue
+  for flags in "-O0 -fPIC" "-O2 -g -fPIC -ffunction-sections" "-O1 -g -gz -fPIC"; do
+    # shellcheck disable=SC2086
+    $cxx $flags -c rel1.cpp rel2.cpp || { bad "-r: $cxx $flags: compile"; continue; }
+    $cxx -o relprog rel1.o rel2.o relc.o && want=$(./relprog) || { bad "-r: $cxx $flags: the reference"; continue; }
+    $cxx "${nfld[@]}" -r -o rel.o rel1.o rel2.o reld.o -L. -Wl,-lrel || { bad "-r: $cxx $flags"; continue; }
+    says "-r: $cxx $flags: readelf's warnings" "" sh -c 'readelf -aW rel.o 2>&1 > /dev/null'
+    $cxx "${nfld[@]}" -r -o again.o rel.o || bad "-r: of its own output" # (one object goes through as it is)
+    for by in "" "${nfld[*]}" -fuse-ld=lld -fuse-ld=gold "${nfld[*]} -static" "${nfld[*]} -Wl,--gc-sections"; do
+      [ "$by" != -fuse-ld=lld ] || command -v ld.lld > /dev/null || continue
+      [ "$by" != -fuse-ld=gold ] || command -v ld.gold > /dev/null || continue
+      for o in rel.o again.o; do
+        # shellcheck disable=SC2086
+        $cxx $by -o relprog $o && says "-r: $cxx $flags, then '$by' of $o" "$want" ./relprog || bad "-r: $cxx $flags, then '$by'"
+      done
+    done
+    says "-r: a stripped one has no debug sections" "0" sh -c "$cxx ${nfld[*]} -r -Wl,-S -o rels.o rel1.o rel2.o && readelf -SW rels.o | grep -c '[.]debug_'"
+  done
+done
+says "-r: commons stay" "COM" sh -c "readelf -sW rel.o | awk '\$8 == \"unused_common\" { print \$7 }'"
+says "-r: a weak reference stays one" "w maybe" sh -c "nm rel.o | sed -n 's/^ *//;/maybe/p'"
+says "-r: names with versions stay" "f@@V1" sh -c "echo '__asm__(\".symver g, f@@@V1\"); void g(void) {}' | gcc -xc -fPIC -c -o relv.o - && gcc ${nfld[*]} -r -o relw.o relv.o && nm relw.o | sed -n 's/.* \(f@.*\)/\1/p'"
+export NFCXX_NFLD_BACKEND=ruby
+same_bytes -r rel1.o rel2.o reld.o -L. -Wl,-lrel
+refuses "-r with -shared" -r -shared rel1.o
+refuses "-r with --gc-sections" -r --gc-sections rel1.o
+gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
+refuses "duplicate symbol main" -r rel1.o rel.o
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

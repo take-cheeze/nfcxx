@@ -6,8 +6,10 @@ ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL $*"; }
 export NFCXX_NFLD_BACKEND=ruby
 nfld=(-B "$repo/scripts/nfld-bin")
+# NFLD_REQUIRE_TOOLS: compilers whose absence is a failure rather than fewer tests (CI)
+for tool in ${NFLD_REQUIRE_TOOLS:-}; do command -v "$tool" > /dev/null || bad "$tool is not on PATH"; done
 echo 'int main(void) { return 0; }' > probe.c
-gcc -static -o probe probe.c 2> /dev/null || { echo "nfld: skipped (no static C library)"; exit 0; }
+gcc -static -o probe probe.c 2> /dev/null || { [ -z "${NFLD_REQUIRE_TOOLS:-}" ] || { echo "FAIL no static C library"; exit 1; }; echo "nfld: skipped (no static C library)"; exit 0; }
 
 # same NAME DRIVER MODE OBJECTS...: linked twice, run twice
 same() {

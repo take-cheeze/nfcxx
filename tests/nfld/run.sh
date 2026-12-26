@@ -108,7 +108,7 @@ gcc -m32 -c -o m32.o t2.c 2> /dev/null && refuses "not a file for little-endian 
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-refuses "-r: not supported yet" -r t1.o
+refuses "-T: not supported yet" -T script t1.o
 refuses "cannot open x" -shared --version-script=x t1.o
 echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
 echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c
