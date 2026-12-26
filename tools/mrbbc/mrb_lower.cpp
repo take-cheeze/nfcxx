@@ -699,8 +699,9 @@ struct Shared {
   // writes once), by full name; the order the load-time code runs its instructions in
   struct ClosedDef {
     bool eligible = false, imm = false;
-    int imm_kind = 0;        // an immediate: 0 an Integer (word), 1 nil, 2 true, 3 false
+    int imm_kind = 0;        // an immediate: 0 an Integer (word), 1 nil, 2 true, 3 false, 4 a Symbol (sym)
     long long word = 0;
+    std::string sym;
     std::size_t first = SIZE_MAX;  // the load-order number of the first unconditional definition
     std::string why;         // not eligible: why
   };
@@ -877,6 +878,7 @@ struct ClosedRes {
   int kind = 0;  // 0 a lookup, 1 an immediate, 2 a global
   int imm_kind = 0;
   long long word = 0;
+  std::string sym;
   int gid = -1;
   std::string why;
 };
@@ -1829,7 +1831,8 @@ void store_small(Ctx &c, const std::string &dst, const std::string &r) {
 }
 
 // dst = the integer constant v: inline when the layout holds it, else a boxed integer made by the runtime.
-bool emit_closed(Ctx &c, const ClosedRes &cr, std::uint32_t reg);
+void emit_symbol(Ctx &c, Shared &sh, const std::string &dst, const std::string &name);
+bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg);
 void store_int_const(Ctx &c, const std::string &dst, long long v) {
   if (dst == "$\"visibility\"") c.vis_guess = static_cast<int>(v);
   if (!word_layout()) {
@@ -1847,10 +1850,12 @@ void store_int_const(Ctx &c, const std::string &dst, long long v) {
 
 // --closed-consts: R[reg] = the constant a ClosedRes resolves (an immediate stored, or the global its definition wrote loaded);
 // false when the read stays a lookup.
-bool emit_closed(Ctx &c, const ClosedRes &cr, std::uint32_t reg) {
+bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg) {
   if (cr.kind == 1) {
     if (cr.imm_kind == 0) {
       store_int_const(c, c.reg(reg), cr.word);
+    } else if (cr.imm_kind == 4) {
+      emit_symbol(c, sh, c.reg(reg), cr.sym);
     } else {
       const std::string p = c.fresh();
       c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(reg) + " 0))");

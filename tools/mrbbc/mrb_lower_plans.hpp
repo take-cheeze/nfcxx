@@ -3513,7 +3513,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           o << "  (set " << reg(a) << " " << v << ")\n";
           break;
         }
-        if (cr.kind != 1 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
+        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
         o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
           << "))\n";
         break;

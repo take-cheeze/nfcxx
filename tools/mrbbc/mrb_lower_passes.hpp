@@ -2618,6 +2618,7 @@ ClosedRes closed_for_def(Shared &sh, const mrb::Irep &irep, std::size_t pc, cons
     r.kind = 1;
     r.imm_kind = d.imm_kind;
     r.word = d.word;
+    r.sym = d.sym;
     return r;
   }
   auto g = sh.cslot_id.find(def);
@@ -2990,6 +2991,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     bool imm = false;
     int imm_kind = 0;
     long long word = 0;
+    std::string sym;
   };
   std::map<std::string, Site> sites;
   std::size_t counter = 0;
@@ -3040,13 +3042,19 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
           st.first = std::min(st.first, seq);
         }
         long long v = 0;
-        if (in.op == mrb::OP_SETCONST && i > 0 && insns[i - 1].ext == 0 && !insns[i - 1].args.empty() &&
-            insns[i - 1].args[0] == in.args[0] && landing.count(in.pc) == 0) {
-          const mrb::Insn &w = insns[i - 1];
+        const std::size_t prev = before(insns, i);
+        if (in.op == mrb::OP_SETCONST && prev < insns.size() && !insns[prev].args.empty() &&
+            insns[prev].args[0] == in.args[0] && landing.count(in.pc) == 0 &&
+            (prev + 1 == i || landing.count(insns[i - 1].pc) == 0)) {
+          const mrb::Insn &w = insns[prev];
           if (loadi_value(w, v)) st.imm = true, st.imm_kind = 0, st.word = v;
           else if (w.op == mrb::OP_LOADNIL) st.imm = true, st.imm_kind = 1;
           else if (w.op == mrb::OP_LOADTRUE) st.imm = true, st.imm_kind = 2;
           else if (w.op == mrb::OP_LOADFALSE) st.imm = true, st.imm_kind = 3;
+          else if (w.op == mrb::OP_LOADSYM) {
+            std::string name = sym_at(irep, w.args.at(1), w.pc);
+            if (name.find('\0') == std::string::npos) st.imm = true, st.imm_kind = 4, st.sym = std::move(name);
+          }
         }
       }
       if (in.op == mrb::OP_EXEC) walk(irep.reps.at(in.args.at(1)), ctx && !conditional(in.pc));
@@ -3067,6 +3075,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
       d.imm = st.imm;
       d.imm_kind = st.imm_kind;
       d.word = st.word;
+      d.sym = st.sym;
     } else if (st.sets > 1) d.why = "assigned more than once";
     else d.why = "defined conditionally";
     d.first = st.first;
@@ -6116,7 +6125,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         // (the type test after it reads the constant, a core class's only in its slow path; any other is a closed one)
         const std::set<std::size_t> landing = landing_pcs(body, e->insns);
         const ClassTest t = qi + 1 < e->insns.size() ? class_test(sh, body, e->insns, landing, qi + 1) : ClassTest();
-        if (!(t.found() && !t.eqq && t.get == qi)) emit_closed(c, closed_const(sh, body, q.pc, sym_at(body, x[1], q.pc)), x[0]);
+        if (!(t.found() && !t.eqq && t.get == qi)) emit_closed(c, sh, closed_const(sh, body, q.pc, sym_at(body, x[1], q.pc)), x[0]);
         break;
       }
       case mrb::OP_SEND: {
@@ -6132,7 +6141,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         int which = 0;
         reflection_method(sym_at(body, x[1], q.pc), which);
         const std::string cname = sym_at(body, g.args[1], g.pc);
-        const bool ready = t.kind == kClassApart && emit_closed(c, closed_const(sh, body, g.pc, cname), g.args[0]);
+        const bool ready = t.kind == kClassApart && emit_closed(c, sh, closed_const(sh, body, g.pc, cname), g.args[0]);
         if (ready || t.kind != kClassApart) emit_class_test(c, t, x[0], ok, !sh.basic_object);
         const auto scope = sh.lexical.find(&body);
         if (ready) {

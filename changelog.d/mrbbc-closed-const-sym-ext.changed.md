@@ -1,0 +1,1 @@
+- **mrbbc (`--closed-consts`):** Inline single-assignment `Symbol` constants (`OP_LOADSYM`) at their read sites and use `before(insns, i)` in `closed_const_prepare` so immediate constants whose `OP_SETCONST` carries an `OP_EXT*` prefix (past symbol 255 in an irep) also inline instead of allocating `mrbbc_cslots` RAM slots and boot writes.
