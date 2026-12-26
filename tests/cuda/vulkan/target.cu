@@ -1,6 +1,7 @@
 // The Vulkan target's own cases (tests/cuda/vulkan/run.sh). Each kernel is one that was wrong once; the host computes the
 // same values and compares.
 #include <cuda_runtime.h>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +75,38 @@ __global__ void ring(unsigned *word, unsigned v) { if (threadIdx.x == 0) *word =
 // Launched by its address, from a file of another compiler (host.cpp).
 __global__ void put(int *p, int v) { p[blockIdx.x * blockDim.x + threadIdx.x] = v; }
 cudaError_t from_host(const void *kernel, int *p, int v);
+
+// Directed rounding (Mesa takes double(float(d)) for d, and so rounded to the nearest), and the floor of a product rounded down.
+__global__ void rounded(const float *x, const float *y, const float *z, float *out) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  const float a = x[i], b = y[i], c = z[i];
+  out[i] = __fmaf_rd(a, b, c);
+  out[N + i] = __fadd_rd(a, b);
+  out[2 * N + i] = __fsub_rd(a, b);
+  out[3 * N + i] = __fadd_ru(a, b);
+  out[4 * N + i] = __fsub_ru(a, b);
+  out[5 * N + i] = floorf(__fmaf_rd(a, b, c));
+}
+
+// Tensor cores' products in a loop, of whole numbers: operand B set before it (its shuffles are made there), set before it on two paths,
+// and changed in it. 16 x 8 x 8, a warp each; the host does the same.
+__device__ void mma(float (&c)[4], unsigned a0, unsigned a1, unsigned b) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %7, %7, %7};"
+               : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3]) : "r"(a0), "r"(a1), "r"(b), "f"(0.0f));
+}
+__global__ void products(const unsigned *a, const unsigned *b, float *out, int turns, int how) {
+  const unsigned lane = threadIdx.x, w = blockIdx.x;
+  unsigned v = b[w * 32 + lane];
+  if (how == 1 && w % 2 == 1) v = b[(w - 1) * 32 + lane];
+  float sum[4] = {0, 0, 0, 0};
+  for (int k = 0; k < turns; k++) {
+    float c[4];
+    mma(c, a[(k * 2) * 32 + lane], a[(k * 2 + 1) * 32 + lane], v);
+    for (int i = 0; i < 4; i++) sum[i] += c[i];
+    if (how == 2) v = b[((w + k + 1) % 8) * 32 + lane];
+  }
+  for (int i = 0; i < 4; i++) out[(w * 32 + lane) * 4 + i] = sum[i];
+}
 
 static int failed = 0;
 static void check(const char *name, unsigned wrong) {
@@ -210,6 +243,69 @@ int main() {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (*(volatile unsigned *)host != 5u && std::chrono::steady_clock::now() < end) {}
     check("a word that the host watches", *(volatile unsigned *)host != 5u);
+  }
+  {
+    std::vector<float> x(N), y(N), z(N);
+    unsigned seed = 1;
+    auto word = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto value = [&](int span) { return std::ldexp((float)(int)((word() >> 7) - (1 << 24)), (int)(word() >> 16) % span - 24); };   // (sums of more than 53 bits below)
+    for (unsigned i = 0; i < N; i++) {
+      x[i] = value(8), y[i] = value(8), z[i] = value(12);
+      if (i % 8 == 0) z[i] = -(float)((double)x[i] * y[i]) + (float)(i % 5);   // near a whole number
+      if (i % 8 == 2) z[i] = std::ldexp(z[i], i % 16 == 2 ? 80 : -80), y[i] = std::ldexp(y[i], i % 32 < 16 ? 60 : -60);
+      if (i % 8 == 1) x[i] = (float)(int)(i % 64) - 32, y[i] = (float)(int)(i % 9) - 4, z[i] = 3.0f;   // exact
+    }
+    const float edge[] = {0.0f, -0.0f, INFINITY, -INFINITY, 3.4028235e38f, -3.4028235e38f, 1.17549435e-38f, 1.0f};
+    for (unsigned i = 0; i < 64; i++) x[i] = edge[i / 8], y[i] = edge[i % 8], z[i] = 1.0f;
+    float *o = up(std::vector<float>(6 * N));
+    rounded<<<N / 256, 256>>>(up(x), up(y), up(z), o);
+    const auto r = down(o, 6 * N);
+    auto same = [](float a, float b) { return a == b || (a != a && b != b); };
+    const char *names[] = {"fma down", "sum down", "difference down", "sum up", "difference up", "floor of an fma down"};
+    for (unsigned k = 0; k < 6; k++) {
+      wrong = 0;
+      std::fesetround(k == 3 || k == 4 ? FE_UPWARD : FE_DOWNWARD);
+      for (unsigned i = 0; i < N; i++) {
+        volatile float a = x[i], b = y[i], c = z[i];
+        volatile float e = k == 0 || k == 5 ? std::fma(a, b, c) : k == 1 || k == 3 ? a + b : a - b;
+        wrong += !same(r[k * N + i], k == 5 ? std::floor((float)e) : (float)e);
+      }
+      std::fesetround(FE_TONEAREST);
+      check(names[k], wrong);
+    }
+  }
+  {
+    constexpr unsigned W = 8, T = 5;
+    auto half = [](int v) {   // a whole number, |v| < 16, as fp16
+      if (!v) return 0u;
+      unsigned m = v < 0 ? -v : v, e = 0;
+      while (m >> (e + 1)) e++;
+      return (v < 0 ? 0x8000u : 0u) | (e + 15) << 10 | ((m << (10 - e)) & 0x3ff);
+    };
+    std::vector<int> av(T * 2 * 32 * 2), bv(W * 32 * 2);
+    for (size_t i = 0; i < av.size(); i++) av[i] = (int)(i * 7919 % 31) - 15;
+    for (size_t i = 0; i < bv.size(); i++) bv[i] = (int)(i * 104729 % 29) - 14;
+    std::vector<unsigned> a(av.size() / 2), b(bv.size() / 2);
+    for (size_t i = 0; i < a.size(); i++) a[i] = half(av[2 * i]) | half(av[2 * i + 1]) << 16;
+    for (size_t i = 0; i < b.size(); i++) b[i] = half(bv[2 * i]) | half(bv[2 * i + 1]) << 16;
+    const char *names[] = {"products, B set before the loop", "products, B set on two paths", "products, B changed in the loop"};
+    for (int how = 0; how < 3; how++) {
+      float *o = up(std::vector<float>(W * 32 * 4));
+      products<<<W, 32>>>(up(a), up(b), o, (int)T, how);
+      const auto r = down(o, W * 32 * 4);
+      wrong = 0;
+      for (unsigned w = 0; w < W; w++) for (unsigned lane = 0; lane < 32; lane++) for (unsigned i = 0; i < 4; i++) {
+        const unsigned g = lane / 4, col = 2 * (lane % 4) + i % 2;   // row g (+ 8 for i >= 2) and column of the element
+        int sum = 0;
+        for (unsigned k = 0; k < T; k++) {
+          const unsigned from = how == 1 ? w - w % 2 : how == 2 && k ? (w + k) % W : w;
+          for (unsigned c = 0; c < 8; c++)
+            sum += av[((k * 2 + i / 2) * 32 + g * 4 + c / 2) * 2 + c % 2] * bv[(from * 32 + col * 4 + c / 2) * 2 + c % 2];
+        }
+        wrong += r[(w * 32 + lane) * 4 + i] != (float)sum;
+      }
+      check(names[how], wrong);
+    }
   }
   return failed;
 }
