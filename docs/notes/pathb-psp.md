@@ -77,8 +77,19 @@ The stages are those of C-SKY ([pathb-cg.md](pathb-cg.md), "C-SKY"), in `csky-lo
   The FPU's instructions, `HI` and `LO`, and a number of two instructions are left to the assembler's `reorder`
   mode. Of the 40,711 empty slots of the world below, 5,857 are left (`psp-gcc -Os`: 4,299).
 - One copy of a return that restores registers; the others jump to it.
+- A small branch that only chooses a value is `movn` or `movz` (`ifconvert`, as on the machines that have conditional
+  moves): by the value that is compared with 0, the `xor` of the two that are compared, or a `slt`; a side that is 0 is
+  `$0`.
+- Blocks that do the same and go on to the same places are one (`merge` in `opt.cpp`, for this target only): what
+  differs between them, such as the number that a call takes, is a phi, when the block is longer than twice its phis.
+  The ends of two blocks are cut off and merged the same way when they are longer than their phis, the longest such end
+  first. A direct call stays one: blocks that call different functions are not merged. This is what a C compiler's
+  cross-jumping does; mrbbc's lowering writes the same call sequence at every send of a method.
+- The address of a frame slot and a number of 16 bits take no register over a call (`regalloc.cpp`): they are one
+  instruction wherever they are made, where a register that a call keeps costs its store and load in the frame.
+  Without that, the merged blocks' longer lives cost more than the merging saves (100 KB of the world below).
 - Exception tables are as `psp-g++` writes them (the personality and the types indirect and absolute, not relative).
-- No tail calls (as C-SKY), no conditional moves, no `__builtin_return_address`, `__builtin_frame_address`,
+- No tail calls (as C-SKY), no `__builtin_return_address`, `__builtin_frame_address`,
   `__builtin_setjmp` or `__builtin_unwind_init` (refused), no inline assembly (`pathb-ssa-build` refuses an asm block).
 
 ## Tests
@@ -94,7 +105,10 @@ without them:
 - random signatures (`abi.rb`) between the IL and `psp-gcc`'s C, both ways: scalars, narrow ones, aggregates, variadic;
 - a jump table, values that change places in near and far slots (`swap.rb`), and `tests/il/csky/eh.ssa` with its C++
   driver: exceptions thrown by `psp-g++`'s code, caught and
-  passed on by landing pads.
+  passed on by landing pads;
+- `tests/pathb-cg/psp/small.ssa`: stores that move behind a join or are written over, conditional moves, and three ways
+  that end with the same call, whose text has to have that call once and the conditional moves (the same functions with
+  64-bit addresses are `cases/store-sink.ssa`, for the other targets).
 
 1,000 random programs and 500 sets of signatures passed (`PATHB_CG_SEED=1000 PATHB_CG_FUZZ=1000`).
 
@@ -139,3 +153,20 @@ reads, which `tools/pathb-cg` does not. `pathb-ssa-build --gc-data` leaves those
 (`scripts/wio/mrbbc_names.rb`, rpg-maker-clone's test for `Regexp`). What is left of the difference is that all the data
 is in `.data` here, and that `psp-gcc` merges equal strings. With the default
 lowering the code is larger than `-Os`'s: 13,836 bytes against 12,081 for one small program.
+
+A later world of rpg-maker-clone (the same lowering; its C through `psp-gcc -Os` is 3,435,888 bytes of code, 3,734,813
+loaded), the IL of `--gc-data` through `tools/pathb-cg` alone, in bytes of code:
+
+| | `.text` | all that is loaded |
+|---|---|---|
+| as above | 3,187,684 | 3,474,421 |
+| stores of both sides of a join as one behind it (`sink`) | 3,176,264 | 3,463,001 |
+| conditional moves | 3,167,760 | 3,454,497 |
+| a value of one bit against 0, not against the bit | 3,139,232 | 3,425,969 |
+| stores that a later one writes over (`overwritten`) | 3,108,276 | 3,395,013 |
+| no register over a call for a slot's address or a small number | 3,101,884 | 3,388,621 |
+| blocks that do the same as one, and their ends | 3,066,764 | 3,353,501 |
+
+That is 10.2 % less than `psp-gcc -Os` loads. Where `psp-gcc`'s function is still the smaller one (1,900 of them, by
+100 KB in all) no single cause is left that stands out: it keeps fewer registers that the function has to save, and
+forwards more of what was stored.

@@ -301,7 +301,7 @@ struct MipsEmit : Emit {
     else if (m == "mtc1") l.use = n ? regs[0] : 0, l.def = n > 1 ? regs[1] : 0;
     else if (m.size() > 2 && m[0] == 'c' && m[1] == '.') l.use = all(0), l.xdef = 2;
     else if (m == "cfc1") l.def = n ? regs[0] : 0, l.xuse = 2;
-    else if (m == "ins") l.def = n ? regs[0] : 0, l.use = all(0);   // (the rest of its register stays)
+    else if (is(m, {"ins", "movn", "movz"})) l.def = n ? regs[0] : 0, l.use = all(0);   // (the rest of its register stays, or all of it)
     else if (is(m, {"li", "lui", "move", "addiu", "addu", "subu", "and", "or", "xor", "nor", "andi", "ori", "xori", "sll", "srl", "sra", "sllv", "srlv",
                     "srav", "slt", "sltu", "slti", "sltiu", "seb", "seh", "ext", "mfc1", "mov.s", "neg.s", "add.s", "sub.s", "mul.s", "div.s",
                     "cvt.s.w", "trunc.w.s"}))
@@ -565,6 +565,7 @@ struct MipsEmit : Emit {
         two(i.sign ? "mult" : "multu", i.a, i.b);
         return op("mfhi"), r(i.d), nl();
       case MSet: return set(i);
+      case MCmov: return three(i.cc == CcE ? "movz" : "movn", i.d, i.b, i.mem.base);   // (d is a)
       case MCvt:
         if (isfreg(i.d - 1)) return two("mtc1", i.a, F10), two("cvt.s.w", i.d, F10);
         return two("trunc.w.s", F10, i.a), two("mfc1", i.d, F10);
