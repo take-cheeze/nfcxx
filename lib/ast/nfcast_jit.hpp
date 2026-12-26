@@ -50,6 +50,9 @@ struct Code {
   int state_regs[3] = {-1, -1, -1};  // FOR_INT: the registers of the next value of the variable, the count, and the step; FOR_FLT: the
                                      // registers of the next value, the limit and the step (doubles)
   int ctx_reg = -1;       // the word that holds the address of the run's context (run() stores it; the calls use it), or -1
+  // The word the code tests at its loop edges, or -1 when it has no safe points (a loop that cannot allocate). Not zero: a safe point
+  // of the collector may be due, and the code leaves through a SAFEPOINT site. run() and the helpers that allocate set it.
+  int gc_word = -1;
   // The math library functions the code runs as operations and reaches through a binding (`local floor = math.floor`): entry_ok checks
   // that the binding holds the function (native_math_op gives OP). KIND: 0 upvalue IDX of the frame's closure, 1 the global NAME, 2 the
   // local in slot IDX (in a Cell if CELL), 3 the field FIELD of the table the global NAME holds (`math.floor`).
@@ -82,12 +85,14 @@ struct Code {
   //    integers, a table element or a vararg of another kind than the local it goes to). Nothing of the statement the operation is in
   //    has taken effect (no call of it has run, its stores come last), so the interpreter runs CHAIN from that statement, and the loop
   //    goes on in the interpreter from the next iteration, as after a CALL.
+  //  - SAFEPOINT: not a deopt. The code left at a loop edge because a safe point of the collector may be due (GC_WORD). run() runs
+  //    the safe point (the locals are written back first, for the error it can raise) and the code goes on at Site::entry.
   struct LineBytes {  // guest bytes read and written on a line
     int line;
     std::uint32_t lb, sb;
   };
   struct Site {
-    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3, FINISH = 4 };
+    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3, FINISH = 4, SAFEPOINT = 5 };
     Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node; FINISH: null
     int kind = RAISE;
     bool stmt = false;  // RAISE: the unit is a statement (exec), else an expression or condition (eval)

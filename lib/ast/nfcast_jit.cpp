@@ -128,7 +128,18 @@ struct JitCtx {
   Frame* f;
   std::exception_ptr err;
   Value cached;
+  std::int64_t* gc_flag = nullptr;  // the word of REGS the code tests at its loop edges (Code::gc_word), or null: see "Safe points"
 };
+
+// Safe points (docs/notes/ast.md, "JIT", "Allocation and safe points"). The collector runs only at safe points, and an allocation
+// never collects (nfcast_core.cpp), so a helper that allocates for the code (jit_store_helper, a callee of jit_call_helper) needs
+// nothing rooted. What the interpreter has and the code did not is the safe point at the end of each iteration (loop_edge). The code
+// of a loop that can allocate has it at the same places: a test of the word Code::gc_word of REGS, which a helper sets when a safe
+// point would collect (safepoint_due), and when it is set the code leaves through a SAFEPOINT site, run() runs the safe point and
+// the code goes on. The flag only says "look": safepoint() decides. This marks it after something that may have allocated.
+static inline void gc_mark(JitCtx* c) {
+  if (c->gc_flag && safepoint_due(*c->f->S)) *c->gc_flag = 1;
+}
 
 // What the call helper returns (in RAX and RDX): the word of the result, and a status: 0 the result is the kind the code expects (or
 // no kind is expected), 1 the callee raised an error (in the context), 2 the result is of another kind (in the context).
@@ -155,6 +166,7 @@ JitRet jit_call_helper(JitCtx* c, Node* site, const std::int64_t* args, std::int
       }
     }
     Value r = jit_call_value(*c->f, site, av, static_cast<int>(n));
+    gc_mark(c);  // the callee may have allocated: the interpreter's safe point at the end of this iteration would see it
     int want = static_cast<int>(flags & 3);
     if (want == 0) return JitRet{0, 0};
     if (want == 1 && r.t == T_INT) return JitRet{r.i, 0};
@@ -257,6 +269,10 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
   }
   JitCtx ctx{&f, nullptr, Value()};
   if (c.ctx_reg >= 0) R[c.ctx_reg] = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(&ctx));
+  if (c.gc_word >= 0) {
+    ctx.gc_flag = &R[c.gc_word];
+    gc_mark(&ctx);  // (with State::gc_stress: every edge is a safe point that collects)
+  }
   for (std::size_t k = 0; k < c.in_slots.size(); ++k) R[c.in_regs[k]] = value_word(f.base[c.in_slots[k]]);
   if (c.kind == TierLoopState::FOR_INT) {
     R[c.state_regs[0]] = st.i;
@@ -299,9 +315,20 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
       std::size_t r = static_cast<std::size_t>(s.bail_regs[k]);
       f.base[s.bail_slots[k]] = word_value(c.reg_float[r] != 0, R[s.bail_regs[k]]);
     }
-    if (s.kind == Code::Site::CALL) {  // a callee's error, or a result of another kind: the interpreter goes on from here, not the code
-      if (ctx.err) std::rethrow_exception(ctx.err);  // the loop is left, as the interpreter leaves it
-      return finish_call(f, c, s, ctx, R, st);
+    // An error a helper caught (a callee's, or the allocation's of a store that grows a table): the loop is left, as the
+    // interpreter leaves it, with the locals as they were at the operation.
+    if (ctx.err) std::rethrow_exception(ctx.err);
+    if (s.kind == Code::Site::CALL) return finish_call(f, c, s, ctx, R, st);  // a result of another kind: the interpreter goes on from here
+    if (s.kind == Code::Site::SAFEPOINT) {
+      // A loop edge at which a safe point may collect. The frame holds every collectable value of the loop (its tables are live-ins,
+      // which the code never assigns; its other words are numbers), and the locals were written back above for the one error a safe
+      // point raises ("not enough memory", under State::memory_limit), which leaves the loop here as it leaves the interpreter's.
+      *ctx.gc_flag = 0;
+      ++f.S->stats.jit_safepoints;
+      safepoint(*f.S);
+      gc_mark(&ctx);
+      entry = s.entry;
+      continue;
     }
     ++bailouts;
     if (s.kind == Code::Site::FINISH) return finish_call(f, c, s, ctx, R, st);
@@ -310,8 +337,10 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
     if (s.kind == Code::Site::STMT) {
       s.node->exec(f);
       entry = s.entry;
+      gc_mark(&ctx);  // the unit may have allocated (a store that the interpreter made)
     } else if (s.kind == Code::Site::COND) {
       entry = s.node->eval(f).truthy() ? s.entry : s.entry_false;
+      gc_mark(&ctx);
     } else {
       // The unit raises the error of its operation (the same message, at the same line: the operation sets the line before it raises).
       if (s.stmt) s.node->exec(f);
@@ -373,6 +402,28 @@ double jit_log(double x) { return std::log(x); }
 double jit_atan2(double y, double x) { return std::atan2(y, x); }
 double jit_cfmod(double x, double y) { return std::fmod(x, y); }  // math.fmod of floats: C's fmod, not the `%` of jit_fmod
 
+// A store `t[key] = v` that the code does not make in place (the key is not in 1..asize: an append, a store that grows the array
+// part, a key of the hash part), for a table without a metatable: the interpreter's own store (SetIndexArr::put calls set_int for
+// every integer key). V is its tag and its payload word. It may allocate, and that never collects; the safe point is the loop
+// edge's (gc_mark). 1 when the allocation raised an error (in the context: run() raises it once the code has left), else 0.
+std::int64_t jit_store_helper(JitCtx* c, Table* t, std::int64_t key, std::int64_t tag, std::int64_t payload) {
+  State& S = *c->f->S;
+  try {
+    Value v;
+    v.t = static_cast<Tag>(tag);
+    v.i = payload;
+    t->set_int(S, key, v);
+  } catch (...) {
+    c->err = std::current_exception();
+    return 1;
+  }
+  ++S.stats.jit_grows;
+  gc_mark(c);
+  return 0;
+}
+// `#t` of a table without a metatable whose array part ends in a nil: the interpreter's border.
+std::int64_t jit_tab_len(const Table* t) { return t->length(); }
+
 std::int64_t bits_of(double d) {
   std::int64_t w;
   std::memcpy(&w, &d, sizeof w);
@@ -388,7 +439,7 @@ using x86::xmm;
 
 // The instructions of the code, by their AT&T names (looked up once): the bytes come from the assembler's encoder.
 struct Insns {
-  x86::Mnemonic addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
+  x86::Mnemonic addl{"addl"}, addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
       cvtsi2sdq{"cvtsi2sdq"}, cvttsd2siq{"cvttsd2siq"}, cmovlq{"cmovlq"}, cmovgq{"cmovgq"}, maxsd{"maxsd"}, minsd{"minsd"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
       movl{"movl"}, movq{"movq"}, movzbl{"movzbl"}, mulsd{"mulsd"}, negq{"negq"}, notq{"notq"}, orq{"orq"}, pop{"popq"}, push{"pushq"},
       ret{"ret"}, sarq{"sarq"}, shlq{"shlq"}, shrq{"shrq"}, sqrtsd{"sqrtsd"}, subq{"subq"}, subsd{"subsd"}, testl{"testl"}, testq{"testq"},
@@ -562,6 +613,11 @@ class Asm {
   void movzx_eax_mem8(int base) { put(in.movzbl, {mem(base), r32(RAX)}); }  // movzx eax, byte [base] (base RCX or RDX)
   void cmp_eax_imm8(std::uint8_t v) { put(in.cmpl, {imm(static_cast<std::int8_t>(v)), r32(RAX)}); }
   void test_eax_eax() { put(in.testl, {r32(RAX), r32(RAX)}); }
+  void movzx_r32_mem8(int reg, int base, std::int32_t disp) { put(in.movzbl, {mem(base, disp), r32(reg)}); }  // movzx r32, byte [base+disp]
+  void test_r32(int reg) { put(in.testl, {r32(reg), r32(reg)}); }
+  void cmp_r32_mem(int reg, int base, std::int32_t disp) { put(in.cmpl, {mem(base, disp), r32(reg)}); }  // flags of r32 - dword [base+disp]
+  void cmp32_mem_imm0(int base, std::int32_t disp) { put(in.cmpl, {imm(0), mem(base, disp)}); }  // cmp dword [base+disp], 0
+  void inc32_mem(int base, std::int32_t disp) { put(in.addl, {imm(1), mem(base, disp)}); }  // add dword [base+disp], 1
   void cmp_rr(int x, int y) { put(in.cmpq, {r64(y), r64(x)}); }  // flags of X - Y (64-bit)
   void add_rr(int dst, int src) { put(in.addq, {r64(src), r64(dst)}); }  // dst += src (64-bit)
   void sub_r_imm8(int r, std::uint8_t v) { put(in.subq, {imm(static_cast<std::int8_t>(v)), r64(r)}); }  // r -= imm8 (64-bit)
@@ -758,14 +814,14 @@ class Asm {
 // (Table derives from GCObject and both hold fields, so it is not standard layout: its offsets are taken from the address of each field
 // in a table's memory, which is only named here, never read.)
 struct TableOffsets {
-  std::int32_t arr, asize, meta, absent;
+  std::int32_t arr, asize, meta, absent, acap, hused;
 };
 static TableOffsets table_offsets() {
   alignas(Table) static unsigned char mem[sizeof(Table)];
   Table* t = reinterpret_cast<Table*>(mem);
   const unsigned char* base = mem;
   auto at = [base](const void* p) { return static_cast<std::int32_t>(static_cast<const unsigned char*>(p) - base); };
-  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent)};
+  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent), at(&t->acap), at(&t->hused)};
 }
 static const TableOffsets kTableOff = table_offsets();
 // The same for the frame's extra arguments (a named vararg read, K_VAINDEX): Frame::va and Frame::nva. The run's context (JitCtx) has
@@ -878,6 +934,38 @@ struct Gen {
     a.cmp_word_imm32(tierup_word, static_cast<std::int32_t>(tierup < INT32_MAX ? tierup : INT32_MAX));
     a.jcc(CC_GE, tierup_stub);
     return true;
+  }
+  // Safe points (see gc_mark). MAY_ALLOC: the loop has a statement that can allocate (collect() finds a table store or a call).
+  // GROW_OK: a store outside the array part is made by the helper (off in a count run, which keeps the deopt and its accounting).
+  // GC_WORD: the word the edges test (Code::gc_word; in memory always, its tests are not counted as references), or -1 for a loop
+  // with no safe points. STRESS: the State collects at every safe point, so every loop gets them (the tests run that way).
+  bool may_alloc = false, grow_ok = true, stress = false;
+  int gc_word = -1;
+  // The safe point of a loop edge: where the interpreter's loop_edge is (after an iteration, when the loop goes on). The flags are
+  // dead and nothing is pushed there. When the word is set the code leaves through the site's stub, which writes the locals back,
+  // and comes back at the entry bound here.
+  void safepoint() {
+    if (gc_word < 0 || !ok) return;
+    if (a.pushes() != 0) {
+      fail("internal: values pushed at a loop edge");
+      return;
+    }
+    Code::Site s;
+    s.kind = Code::Site::SAFEPOINT;
+    for (const auto& kv : reg_of) {
+      if (is_tab(kv.second)) continue;  // a table: the frame holds it
+      s.bail_slots.push_back(kv.first);
+      s.bail_regs.push_back(kv.second);
+    }
+    s.line = line_stack.empty() ? 0 : line_stack.back();
+    int resume = a.label();
+    entries.push_back(resume);
+    s.entry = static_cast<int>(entries.size());
+    sites.push_back(s);
+    stubs.push_back(a.label());
+    a.cmp_word_imm32(gc_word, 0);
+    deopt_jump(CC_NE, static_cast<int>(sites.size()));
+    a.bind(resume);
   }
   std::set<int> callee_slots;   // the frame slots used as the function of a call: never a register
   static constexpr int WANT_DISCARD = 2;  // call_expr: the result is not used
@@ -1081,6 +1169,7 @@ struct Gen {
     if (v.kind == TierView::K_DECL || v.kind == TierView::K_FOR)
       for (int s : v.slots) declared.insert(s);
     if (v.kind == TierView::K_BIND) declared.insert(v.slot);  // a hidden slot: a local of the loop, declared where it is bound
+    if (v.kind == TierView::K_SETINDEX || v.kind == TierView::K_CALL) may_alloc = true;  // (a math operation too: it does no harm)
     for (Node* k : v.kids) collect(k);
     for (Node* k : v.blocks) collect(k);
     collect(v.els);
@@ -1144,7 +1233,8 @@ struct Gen {
       case TierView::K_ARITH:
         return arith(v);
       case TierView::K_UNARY: {
-        if (v.op != AR_BNOT && v.op != AR_UNM) return failt("an operator outside the subset (not, length)");
+        if (v.op == OPX_LEN) return length_of(v.kids[0]);
+        if (v.op != AR_BNOT && v.op != AR_UNM) return failt("an operator outside the subset (not)");
         int t = expr(v.kids[0]);
         if (t == TY_NONE) return TY_NONE;
         if (v.op == AR_BNOT) {
@@ -1375,6 +1465,41 @@ struct Gen {
     }
     return expr(n);
   }
+  // `#t` for a live-in table without a metatable, into RAX: the interpreter's Table::length. That is asize unless the array part ends
+  // in a nil, where the helper finds the border. A metatable (a __len may answer) is a deopt, of the same kind as a table read's: the
+  // unit's own in a condition or a table store, else a FINISH site (the value goes to a local, and a __len gives any kind).
+  int length_of(Node* n) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    if (!tab_ok && !finish_k) {
+      if (count::enabled()) return failt("a table's length read into a local, in a count run");
+      finish_k = finish_site();
+      if (!finish_k) return TY_NONE;
+    }
+    int tr = table_of(n);
+    if (tr < 0) return TY_NONE;
+    int done = a.label();
+    a.load(RDX, tr);
+    a.cmp64_mem_imm0(RDX, kTableOff.meta);
+    if (!tdeopt(CC_NE)) return TY_NONE;
+    a.load32_mem(RAX, RDX, kTableOff.asize);  // (zero-extended)
+    a.test_eax_eax();
+    a.jcc(CC_E, done);
+    a.load64_mem(RCX, RDX, kTableOff.arr);
+    a.mov_rr_pub(R10, RAX);
+    a.shl_r_imm8(R10, 4);
+    a.add_rr(RCX, R10);
+    a.movzx_r32_mem8(R10, RCX, -static_cast<std::int32_t>(sizeof(Value)));  // the tag of arr[asize - 1]
+    a.test_r32(R10);
+    a.jcc(CC_NE, done);
+    a.mov_rr_pub(RDI, RDX);
+    call_c(reinterpret_cast<std::uintptr_t>(&jit_tab_len));
+    a.bind(done);
+    return TY_INT;
+  }
   // A constant float, or a local of the loop or a live-in that holds a float (the kind a table read beside it is taken as).
   bool is_float_leaf(Node* n) {
     TierView v;
@@ -1424,7 +1549,41 @@ struct Gen {
     a.sub_r_imm8(R10, 1);
     a.load32_mem(RCX, RDX, kTableOff.asize);
     a.cmp_rr(R10, RCX);
-    if (!tdeopt(CC_AE)) return false;  // outside 1..asize: the hash part, or a grow
+    int fast = -1, done = -1;
+    if (!grow_ok) {
+      if (!tdeopt(CC_AE)) return false;  // outside 1..asize: the hash part, or a grow
+    } else {
+      // Outside 1..asize (unsigned: key-1 >= asize): the interpreter's own store, through the helper (an append, a grow, the hash
+      // part). It may allocate; nothing is live in a caller-saved register after it (the statement ends here), and the collector
+      // is not run by it (see gc_mark). An error of the allocation leaves through the unit's site, where run() raises it.
+      // An append with room (the key is asize + 1, asize < acap, nothing waits in the hash part, and the value is not nil) is
+      // set_int's own steps in place: the element is written at arr[asize] and asize is one more. Nothing is allocated.
+      fast = a.label();
+      done = a.label();
+      int call = a.label();
+      a.jcc(CC_B, fast);
+      a.jcc(CC_NE, call);                         // not asize + 1
+      a.cmp_r32_mem(RCX, RDX, kTableOff.acap);
+      a.jcc(CC_AE, call);                         // the array part is full: it grows
+      a.cmp32_mem_imm0(RDX, kTableOff.hused);
+      a.jcc(CC_NE, call);                         // keys of the hash part may move over (absorb)
+      a.test_r32(R8);
+      a.jcc(CC_E, call);                          // a nil: no store
+      a.inc32_mem(RDX, kTableOff.asize);
+      a.jmp(fast);
+      a.bind(call);
+      if (ctx_word < 0) ctx_word = new_reg(false);
+      a.mov_rr_pub(RSI, RDX);  // the table
+      a.mov_rr_pub(RDX, RAX);  // the key
+      a.mov_rr_pub(RCX, R8);   // the tag
+      a.mov_rr_pub(R8, R9);    // the payload
+      a.load(RDI, ctx_word);
+      call_c(reinterpret_cast<std::uintptr_t>(&jit_store_helper));
+      a.test_rax_rax();
+      if (!tdeopt(CC_NE)) return false;
+      a.jmp(done);
+      a.bind(fast);
+    }
     a.load64_mem(RCX, RDX, kTableOff.arr);
     a.shl_r_imm8(R10, 4);
     a.add_rr(RCX, R10);
@@ -1432,6 +1591,7 @@ struct Gen {
     a.store8_mem(RCX, 0, R8);
     a.store64_mem(RCX, 8, R9);
     a.store8_imm_mem(RDX, kTableOff.absent, 0);
+    if (done >= 0) a.bind(done);
     return true;
   }
 
@@ -2439,10 +2599,15 @@ struct Gen {
     if (!tierup_check()) return false;
     if (!branch(v.cond, false, exit)) return false;
     breaks.push_back(exit);
-    conts.push_back(top);
+    int cont = gc_word >= 0 ? a.label() : top;  // a `continue` passes the safe point of the edge too
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
     conts.pop_back();
     breaks.pop_back();
+    if (gc_word >= 0) {
+      a.bind(cont);
+      safepoint();
+    }
     a.jmp(top);
     a.bind(exit);
     a.leave_loop();
@@ -2462,6 +2627,7 @@ struct Gen {
     breaks.pop_back();
     a.bind(cont);
     if (!branch(v.cond, true, exit)) return false;
+    safepoint();
     a.jmp(top);
     a.bind(exit);
     a.leave_loop();
@@ -2481,6 +2647,7 @@ struct Gen {
     else a.mov_imm(RCX, step_const);
     a.add_rax_rcx();
     a.store(hi, RAX);
+    safepoint();  // (the interpreter's loop has none after its last iteration)
     a.jmp(top);
   }
 
@@ -2597,6 +2764,7 @@ struct Gen {
     breaks.pop_back();
     a.bind(cont);
     fincrement(hi, hs);
+    safepoint();  // (the interpreter's float loop has it before its test)
     next_continue(hi, hl, hs, top);
     a.bind(done);
     a.leave_loop();
@@ -2669,6 +2837,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   TierView v;
   tier_view(loop, v);
   g.collect(loop);
+  if (g.grow_ok && (g.may_alloc || g.stress)) g.gc_word = g.new_reg(false);  // (not in a count run: its code is as it was)
   Gen::AtLine at(g, loop);  // the prologue, the loop's own test and step, the exits and the stubs are the loop header's line
   g.a.prologue();
   // The entries (see Code::Site): the prologue jumps to the dispatch at the end of the code, which goes to the top of the loop (entry 0)
@@ -2730,6 +2899,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.breaks.pop_back();
     g.a.bind(cont);
     g.fincrement(hi, hs);
+    g.safepoint();
     g.a.bind(check);
     g.next_continue(hi, hl, hs, top);
     g.a.bind(done);
@@ -2880,6 +3050,8 @@ static const char* helper_name(std::uintptr_t fn) {
       {reinterpret_cast<std::uintptr_t>(&jit_log), "nfcast::jit::jit_log"},
       {reinterpret_cast<std::uintptr_t>(&jit_atan2), "nfcast::jit::jit_atan2"},
       {reinterpret_cast<std::uintptr_t>(&jit_cfmod), "nfcast::jit::jit_cfmod"},
+      {reinterpret_cast<std::uintptr_t>(&jit_store_helper), "nfcast::jit::jit_store_helper"},
+      {reinterpret_cast<std::uintptr_t>(&jit_tab_len), "nfcast::jit::jit_tab_len"},
   };
   for (const auto& h : helpers)
     if (h.fn == fn) return h.name;
@@ -3158,6 +3330,8 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   Gen g1;
   g1.fr = &f;
   g1.tierup = tierup;
+  g1.grow_ok = !count::enabled();
+  g1.stress = f.S->gc_stress;
   Code c1;
   c1.kind = kind;
   if (!top_level(g1, loop, kind, c1) || !g1.a.finish()) {
@@ -3185,6 +3359,8 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     gp.reset(new Gen());
     gp->fr = &f;
     gp->tierup = tierup;
+    gp->grow_ok = g1.grow_ok;
+    gp->stress = g1.stress;
     gp->a.set_phys(phys);
     if (attempt == 0) gp->a.set_targets(targets);
     code.reset(new Code());
@@ -3213,6 +3389,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->math_guards = g.math_guards;
   code->native_ops = g.native_ops;
   code->tierup_word = g.tierup_word;
+  code->gc_word = g.gc_word;
   code->reg_float = g.flt;
   code->reg_tab = g.tab;
   code->sites = g.sites;
