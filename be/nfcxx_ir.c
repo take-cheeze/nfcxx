@@ -4541,6 +4541,13 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
       {
         /* `reinterpret_cast<unsigned&>(f)` (a float): the lvalue is the operand's, read as the adjusted type. */
         ir_val base = ir_lval(a0);
+        /* `static_cast<Fn&&>(f)` (std::move of a function), whose type is the decayed pointer by now: the value is the function's address, nothing is
+           read. `reinterpret_cast<Ptr&>(f)` does read. */
+        if (base.t != NULL && skip_typerefs(base.t)->kind == tk_routine && e->type != NULL && skip_typerefs(e->type)->kind == tk_pointer &&
+            skip_typerefs(skip_typerefs(e->type)->variant.pointer.type)->kind == tk_routine &&
+            (e->orig_lvalue_type == NULL || skip_typerefs(e->orig_lvalue_type)->kind == tk_routine)) {
+          return ir_mk_value(base.s, e->type);
+        }
         if (base.bf_unit == 0 && e->type != NULL && base.t != NULL && !ir_is_memval(base.t) && !ir_is_memval(e->type) &&
             strcmp(ir_valtext(base.t), ir_valtext(e->type)) != 0) {
           base = ir_mk_addr(base.s, e->type, base.vol);
