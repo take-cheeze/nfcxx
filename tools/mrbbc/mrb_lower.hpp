@@ -116,6 +116,10 @@ struct LowerOptions {
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
+  // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
+  // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
+  bool jump_thread = true;
+  bool cmp_direct = true;
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;

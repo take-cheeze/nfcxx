@@ -202,6 +202,7 @@ ut::Tensor Lowerer::get(int id) {
     if (memo_.count(v) || !seen.insert(v).second) continue;
     need.push_back(v);
     if (g_.initializer(v) != nullptr || g_.producer(v) < 0) continue;
+    if (as_inputs_.count(v) || !g_.nodes()[static_cast<size_t>(g_.producer(v))].domain.empty()) continue;
     for (int in : g_.nodes()[static_cast<size_t>(g_.producer(v))].inputs)
       if (in >= 0 && g_.initializer(in) == nullptr) stack.push_back(in);
   }
@@ -223,8 +224,11 @@ ut::Tensor Lowerer::lower_one(int id) {
     for (const Scalar& s : a->data) uniform = uniform && s == a->data[0];
     // a constant tensor with all elements equal is a Const (it folds); anything else is a buffer
     out = uniform ? ut::Tensor(&s_, s_.graph().constant(a->data[0], a->shape)) : s_.from(*a);
-  } else if (g_.producer(id) < 0) {
+  } else if (g_.producer(id) < 0 || as_inputs_.count(id)) {
     out = s_.placeholder(v.name, v.shape, v.dtype);
+  } else if (!g_.nodes()[static_cast<size_t>(g_.producer(id))].domain.empty()) {
+    const Node& n = g_.nodes()[static_cast<size_t>(g_.producer(id))];
+    throw Error("hir: " + n.domain + "::" + n.op + " is a custom operator, which has no lowering: run the graph in steps (evaluate_steps, CudaGraph)");
   } else {
     const Node& n = g_.nodes()[static_cast<size_t>(g_.producer(id))];
     const std::string& op = n.op;

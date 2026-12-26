@@ -4446,6 +4446,126 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
   return live;
 }
 
+CmpDirect cmp_direct(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing, std::size_t i,
+                     bool rets = false) {
+  CmpDirect d;
+  if (!g_cmp_direct || !word_layout() || i + 2 >= insns.size() || insns[i].args.empty()) return d;
+  long long v = 0;
+  auto load = [&](std::size_t j) { return insns[j].op == mrb::OP_MOVE || loadi_value(insns[j], v); };
+  if (!load(i)) return d;
+  std::size_t right = i;
+  unsigned a = 0;
+  if (insns[i].op == mrb::OP_MOVE && i + 3 < insns.size() && load(i + 1) && insns[i + 1].args[0] == insns[i].args[0] + 1) {
+    right = i + 1;
+    a = insns[i].args[0];
+    d.lhs = insns[i].args[1];
+  } else if (insns[i].args[0] > 0) {
+    a = d.lhs = insns[i].args[0] - 1;
+  }
+  const mrb::Insn &r = insns[right], &cmp = insns[right + 1], &jump = insns[right + 2];
+  if (!comparison_op(cmp.op) || cmp.args.at(0) != a || a < irep.nlocals || d.lhs > a) return d;
+  d.ret = rets && jump.op == mrb::OP_RETURN;
+  if ((!d.ret && jump.op != mrb::OP_JMPIF && jump.op != mrb::OP_JMPNOT) || jump.args.at(0) != a) return d;
+  // (what jumps to the last instruction finds it lowered as it is)
+  for (std::size_t j = i + 1; j <= right + 1; ++j) {
+    if (landing.count(insns[j].pc) != 0) return d;
+  }
+  if (r.op == mrb::OP_MOVE) {
+    if (r.args[1] >= a) return d;
+    d.rhs = r.args[1];
+  } else {
+    loadi_value(r, d.k);
+    d.imm = true;
+  }
+  d.a = a;
+  d.op = cmp.op == mrb::OP_EQ ? kOpEq : cmp.op == mrb::OP_LT ? kOpLt : cmp.op == mrb::OP_LE ? kOpLe : cmp.op == mrb::OP_GT ? kOpGt : kOpGe;
+  d.cmp = right + 1;
+  if (d.ret) {
+    d.jump = right + 2;
+    return d;
+  }
+  const std::vector<std::vector<bool>> &live = arrs_liveness(irep, insns);
+  const std::size_t to = jump_target(jump, s16(jump.args.at(1)));
+  auto dead = [&](std::size_t j) { return a + 1 >= live[j].size() || !live[j][a + 1]; };
+  std::size_t t = 0;
+  while (t < insns.size() && insns[t].pc != to) ++t;
+  if (t == insns.size() || !dead(t) || !dead(right + 3)) return d;
+  d.taken = t;
+  d.at_taken = live[t].at(a);
+  d.at_fall = live[right + 3].at(a);
+  d.jump = right + 2;
+  return d;
+}
+
+// The comparison of two small integers, then `edge` with its truth: code that ends in a goto. small_a, small_b: proved so.
+// With neither to test, nothing falls through.
+void emit_cmp_direct(Ctx &c, const CmpDirect &d, const std::function<void(bool)> &edge, bool small_a, bool small_b) {
+  const std::string w = wty();
+  const std::string x = load_word(c, c.reg(d.lhs));
+  const std::string y = d.imm ? wconst(static_cast<long long>(static_cast<unsigned long long>(d.k) << 1) | 1) : load_word(c, c.reg(d.rhs));
+  const bool test_a = !small_a, test_b = !d.imm && !small_b;
+  std::string both = test_a ? x : y;
+  if (test_a && test_b) {
+    both = c.fresh();
+    c.line("(let " + both + " " + w + " (and " + w + " " + x + " " + y + "))");
+  }
+  if (test_a || test_b) c.line("(if " + word_is_int(c, both) + " (then");
+  const bool swap = d.op == kOpGt || d.op == kOpGe;  // (the words order as the integers do)
+  const std::string r = c.fresh();
+  c.line("(let " + r + " bool (" + (d.op == kOpEq ? "eq" : d.op == kOpLt || d.op == kOpGt ? "lt.s" : "le.s") + " " + w + " " + (swap ? y : x) +
+         " " + (swap ? x : y) + "))");
+  c.line("(if " + r + " (then");
+  edge(true);
+  c.line("))");
+  edge(false);
+  if (test_a || test_b) c.line("))");
+}
+
+// CMP_DIRECT in a body CALL_INLINE lowers (emit_inline_call): the group that starts at qi, if one does.
+void inline_cmp_direct(Ctx &c, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing, std::size_t qi,
+                       const std::function<std::string(std::size_t)> &label_of, const std::function<void(bool)> &ret, CmpDirect &group,
+                       std::string &done) {
+  if (!int_inline_here(c)) return;
+  const CmpDirect d = cmp_direct(body, insns, landing, qi, true);
+  if (d.jump == 0) return;
+  const mrb::Insn &j = insns[d.jump];
+  group = d;
+  done = done_label(c);
+  emit_cmp_direct(c, d, [&](bool truth) {
+    if (d.ret) return ret(truth);
+    const bool taken = truth == (j.op == mrb::OP_JMPIF);
+    const mrb::Insn &next = insns[taken ? d.taken : d.jump + 1];
+    if (next.op == mrb::OP_RETURN && next.args.at(0) == d.a) return ret(truth);
+    if (taken ? d.at_taken : d.at_fall) store_tag(c, c.reg(d.a), truth ? kTagTrue : kTagFalse);
+    c.line("(goto " + (taken ? label_of(next.pc) : done) + ")");
+  }, false, false);
+}
+
+// INLINE_COND: `if pred?(x)`, a call or an == whose result the conditional jump right after it tests. When CALL_INLINE lowers
+// the callee here, a return of true, false or nil goes to the jump's target or past it (Ctx::icond), and so does the answer
+// of a character's byte (emit_answer).
+struct IcondSite {
+  Ctx::InlineCond to;
+  std::size_t jump = 0;       // the jump's index (0: none)
+  std::string taken, past;    // the labels: before the jump's own code for its target, and past the jump
+};
+
+bool icond_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, bool &taken_live, bool &fall_live) {
+  if (!g_cmp_direct || !word_layout() || i + 2 >= insns.size()) return false;
+  const mrb::Insn &in = insns[i], &jump = insns[i + 1];
+  if (in.op != mrb::OP_EQ && in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SSEND0) return false;
+  const unsigned a = in.args.at(0);
+  if ((jump.op != mrb::OP_JMPIF && jump.op != mrb::OP_JMPNOT) || jump.args.at(0) != a || a < irep.nlocals) return false;
+  const std::vector<std::vector<bool>> &live = arrs_liveness(irep, insns);
+  const std::size_t to = jump_target(jump, s16(jump.args.at(1)));
+  std::size_t t = 0;
+  while (t < insns.size() && insns[t].pc != to) ++t;
+  if (t == insns.size()) return false;
+  taken_live = live[t].at(a);
+  fall_live = live[i + 2].at(a);
+  return true;
+}
+
 // Whether anything may read R(slot), the register a method's ENTER copies its block to: an instruction of the method (reg_use),
 // a super (which passes the block on), a call by name that sees the frame, or a block under the method (GETUPVAR, SETUPVAR, a
 // yield, a zsuper).
@@ -9303,7 +9423,7 @@ struct ChrSite {
   std::string var;
   bool zero = false;          // a GETIDX0, of R[src]
   unsigned reg = 0, src = 0;  // the GETIDX's register
-  unsigned local = 0;         // CHR_LOCAL: the value is a MOVE of this local, not a GETIDX's
+  unsigned local = 0;         // CHR_LOCAL: the value is a MOVE of this local, not a GETIDX's (var has its encoding too)
 };
 // CHR_LOCAL: `c = s[i]` of a local c that no block sees, in a function with no catch table. For a String and an Integer in
 // range no String is made: var[c] holds its byte and encoding (mrbbc_chr_enc_at) and the register true, which is what a jump on
@@ -9317,8 +9437,27 @@ struct ChrLocals {
   // and those `when`s' String literals -> the same one
   std::map<std::size_t, std::string> subject, when;
 };
-// R[r] (and cmp, unless it is empty) = whether the byte of the site is its literal, or is not (neg)
-void emit_chr_eq(Ctx &c, const ChrSite &s, unsigned r, bool neg, const std::string &cmp) {
+// The answer t (a bool) of the operator whose result is R[r]: to where the jump after it goes (INLINE_COND), or R[r] (and cmp,
+// unless it is empty) = t and to `done`.
+void emit_answer(Ctx &c, const std::string &t, unsigned r, const std::string &cmp, const std::string &done) {
+  auto side = [&](bool yes) {
+    if (c.icond == nullptr || (yes ? c.icond->yes_live : c.icond->no_live)) store_tag(c, c.reg(r), yes ? kTagTrue : kTagFalse);
+    if (c.icond != nullptr) c.line("(goto " + (yes ? c.icond->yes : c.icond->no) + ")");
+  };
+  c.line("(if " + t + " (then");
+  side(true);
+  c.line(") (else");
+  side(false);
+  c.line("))");
+  if (c.icond != nullptr) {
+    c.icond->used = true;
+    return;
+  }
+  if (!cmp.empty()) c.line("(set " + cmp + " " + t + ")");
+  c.line("(goto " + done + ")");
+}
+// Whether the byte of the site is its literal, or is not (neg), as R[r]'s answer
+void emit_chr_eq(Ctx &c, const ChrSite &s, unsigned r, bool neg, const std::string &cmp, const std::string &done) {
   const std::string t = c.fresh();
   if (s.lit.size() == 1) {
     c.line("(let " + t + " bool (" + (neg ? "ne" : "eq") + " int " + s.var + " (const int " +
@@ -9326,12 +9465,7 @@ void emit_chr_eq(Ctx &c, const ChrSite &s, unsigned r, bool neg, const std::stri
   } else {
     c.line("(let " + t + " bool (const bool " + (neg ? "1" : "0") + "))");
   }
-  c.line("(if " + t + " (then");
-  store_tag(c, c.reg(r), kTagTrue);
-  c.line(") (else");
-  store_tag(c, c.reg(r), kTagFalse);
-  c.line("))");
-  if (!cmp.empty()) c.line("(set " + cmp + " " + t + ")");
+  emit_answer(c, t, r, cmp, done);
 }
 // ARY_OPERAND: a literal array that is only the right operand of the ==, !=, +, [], key?, include? or concat right after its ARRAY. The
 // ARRAY emits nothing: its n items stay in their registers R[at's a + 1] .. (or are String literals in the packed table

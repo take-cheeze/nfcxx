@@ -55,6 +55,9 @@ A value of class `w` has zeros in the high half of its register when an instruct
 `extuw` on that ground (`bits`). Constants of class `w` are kept sign-extended, so one that takes the place of such a value where
 it is used as a long is extended with zeros (`find` with a class).
 
+Two `and`s with constants are one. A value that can have only one bit set (`x & 4`) and is compared with that bit is compared with 0
+instead, which the selection takes as a `test` of the bit and a jump: the tests of tags and flags have this form.
+
 `%r11` and `%xmm15` are never allocated. A cycle of moves holds one value in one of them; moves between two slots of the same cycle
 go through the other.
 

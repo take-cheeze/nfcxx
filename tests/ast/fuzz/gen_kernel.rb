@@ -11,6 +11,13 @@
 # The draws come from Rng (mruby-random's Random seeded by SEED), not from Python's random module, so the program for a given seed is not
 # the Python original's; the grammar and the order of the draws are the same. With no SEGMENTS argument the count of segments
 # is drawn, as in the original.
+# FUZZ_MATH=1 in the environment adds calls of the math library functions the tier runs as operations (floor, ceil, min, max, abs,
+# fmod, tointeger, sqrt, sin, cos, exp, log, atan), through upvalues of the chunk and as fields of `math`. It is off by default so
+# that a seed gives the program it always gave (the calls take draws).
+# FUZZ_TABLES=1 adds, after everything else, functions whose loops append to tables and store into them (`t[#t + 1] = v`, a store
+# at a key inside the array part, stores and nils at keys of the hash part), read elements in conditions and into sums, and take
+# lengths: the machine-code tier makes those stores through the interpreter's own routine, with a safe point at the loop edges.
+# Off by default, and drawn last, so that a seed gives the program it always gave.
 
 # Seeded draws: mruby-random's Random, seeded by SEED. The helpers keep the names the generator calls.
 class Rng
@@ -100,6 +107,39 @@ def vars_of(env, t)
   r
 end
 
+MATH = ENV['FUZZ_MATH'] == '1'
+
+# A math function by its name: an upvalue of the chunk (`mfloor`), or the field (`math.floor`).
+def mname(n)
+  RND.random < 0.3 ? 'math.' + n : 'm' + n
+end
+
+# A call of a math library function whose result is of type T (i or f) when its arguments are what the grammar says; a float beyond
+# the integers in floor, ceil and tointeger gives a float or nil instead, which the compiled code must leave to the interpreter.
+def math_expr(env, t, depth, self_fn)
+  g = lambda { |tt| gen_expr(env, tt, depth - 1, self_fn) }
+  k = RND.random
+  if t == 'i'
+    return format('%s(%s)', mname(RND.choice(['floor', 'ceil'])), g.call('f')) if k < 0.25
+    return format('%s(%s * 0.25)', mname(RND.choice(['floor', 'ceil'])), g.call('i')) if k < 0.35
+    return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('i')) if k < 0.55
+    return format('%s(%s, %s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('i'), g.call('i')) if k < 0.65
+    return format('%s(%s)', mname('abs'), g.call('i')) if k < 0.75
+    if k < 0.9
+      d = RND.random < 0.6 ? RND.choice(['3', '7', '-2', '1', '-1']) : g.call('i')
+      return format('%s(%s, %s)', mname('fmod'), g.call('i'), d)
+    end
+    return format('%s(%s)', mname('tointeger'), g.call('i'))
+  end
+  return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('f'), g.call('f')) if k < 0.2
+  return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('f')) if k < 0.28
+  return format('%s(%s)', mname('abs'), g.call('f')) if k < 0.36
+  return format('%s(%s, %s)', mname('fmod'), g.call(RND.choice(['f', 'i'])), g.call('f')) if k < 0.48
+  return format('%s(%s)', mname('sqrt'), g.call(RND.choice(['f', 'i']))) if k < 0.58
+  return format('%s(%s, %s)', mname('atan'), g.call('f'), g.call(RND.choice(['f', 'i']))) if k < 0.66
+  format('%s(%s)', mname(RND.choice(['sin', 'cos', 'exp', 'log', 'atan'])), g.call(RND.choice(['f', 'f', 'i'])))
+end
+
 def gen_expr(env, t, depth, self_fn = nil)
   # An expression of static type T (i, f, b, or n: an integer or a float, as it falls).
   if t == 'n'
@@ -109,6 +149,7 @@ def gen_expr(env, t, depth, self_fn = nil)
       return RND.choice(vs) unless vs.empty?
     end
   end
+  return math_expr(env, t, depth, self_fn) if MATH && t != 'b' && depth > 0 && RND.random < 0.22
   leaf = depth <= 0 || RND.random < 0.18
   if t == 'b'
     if leaf
@@ -420,8 +461,9 @@ def arg_for(t, wrong)
   RND.choice(['true', 'false'])
 end
 
-def seg_loop(env, ret, indent)
-  # A loop statement for an on-stack-replacement segment: the kind and the counts vary, the body is random.
+def seg_loop(env, ret, indent, tab = false)
+  # A loop statement for an on-stack-replacement segment: the kind and the counts vary, the body is random. TAB: statements on the
+  # tables of a table segment come before and after it (tab_stmt).
   pad = '  ' * indent
   e2 = env.dup
   v = fresh('c')
@@ -431,7 +473,20 @@ def seg_loop(env, ret, indent)
   elsif kind == 'forflt'
     e2[v] = 'f'
   end
-  body = gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([2, 3, 4]))
+  if tab
+    parts = []
+    RND.choice([1, 2, 3]).times { parts << tab_stmt(e2, pad + '  ') }
+    if RND.random < 0.4
+      parts << gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([1, 2]))
+    else
+      vs = e2.keys.select { |x| e2[x] == 'i' && x != v && x != 'a' && x != 'b' }
+      parts << format('%s  %s = %s', pad, RND.choice(vs), tab_expr(e2, 'i', 2)) unless vs.empty?
+    end
+    RND.choice([0, 1, 2]).times { parts << tab_stmt(e2, pad + '  ') }
+    body = parts.join("\n")
+  else
+    body = gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([2, 3, 4]))
+  end
   if kind == 'for'
     return format("%sfor %s = %s, %s do\n%s\n%send", pad, v, RND.choice(['1', '0', '-2', '3']), RND.choice(['1', '2', '3', '7', '20', '50']), body, pad)
   end
@@ -500,6 +555,70 @@ def gen_segment(idx)
   [name, lines.join("\n")]
 end
 
+TABLES = ENV['FUZZ_TABLES'] == '1'
+
+# One statement on the tables of a table segment. `ta` holds integers and floats and never has a hole (its length is the same in
+# every Lua): appends, and stores at keys inside it. `tb` holds integers only. `th` is written at any key and with nils, and only
+# its truth and its values at given keys are read, never its length. `tf` (a float) and `tn` (an integer) take the sums.
+# An expression of type T (i or f) over the locals of ENV and literals only: no upvalue, global or call, which the machine-code
+# tier refuses in a loop, so that most of these loops are compiled.
+def tab_expr(env, t, depth)
+  vs = env.keys.select { |v| env[v] == t }
+  return (vs.empty? || RND.random < 0.3 ? lit(t) : RND.choice(vs)) if depth <= 0 || RND.random < 0.3
+  l = tab_expr(env, t, depth - 1)
+  k = RND.random
+  if t == 'i'
+    return format('(%s %s %s)', l, RND.choice(['+', '-', '*', '&', '|', '~']), tab_expr(env, 'i', depth - 1)) if k < 0.6
+    return format('(%s %s %s)', l, RND.choice(['//', '%']), RND.choice(['3', '7', '-2', '16'])) if k < 0.85
+    return format('(%s << %s)', l, RND.choice(['1', '3', '62']))
+  end
+  return format('(%s %s %s)', l, RND.choice(['+', '-', '*', '/']), tab_expr(env, RND.choice(['f', 'f', 'i']), depth - 1)) if k < 0.85
+  format('(%s / %s)', tab_expr(env, 'i', depth - 1), RND.choice(['4', '0.5', '3']))
+end
+
+def tab_stmt(env, pad)
+  ex = lambda { |t| RND.random < 0.15 ? gen_expr(env, t, 2, nil) : tab_expr(env, t, 2) }
+  ka = lambda { format('(%s) %% #ta + 1', ex.call('i')) }
+  kb = lambda { format('(%s) %% #tb + 1', ex.call('i')) }
+  kh = lambda { format('(%s) %% 23 - 5', ex.call('i')) }
+  k = RND.random
+  return format('%sta[#ta + 1] = %s', pad, ex.call(RND.choice(['i', 'f']))) if k < 0.2
+  return format('%stb[#tb + 1] = %s', pad, ex.call('i')) if k < 0.3
+  return format('%sta[%s] = %s', pad, ka.call, ex.call(RND.choice(['i', 'f']))) if k < 0.42
+  return format('%stb[%s] = tb[%s]', pad, kb.call, kb.call) if k < 0.5
+  return format('%sth[%s] = %s', pad, kh.call, RND.random < 0.2 ? 'nil' : ex.call('i')) if k < 0.62
+  return format('%sif th[%s] then tn = tn + 1 end', pad, kh.call) if k < 0.7
+  return format('%stf = tf + ta[%s]', pad, ka.call) if k < 0.8
+  return format('%stn = tn + tb[%s]', pad, kb.call) if k < 0.88
+  return format('%sif ta[%s] < %s then ta[#ta + 1] = #tb end', pad, ka.call, ex.call(RND.choice(['i', 'f']))) if k < 0.95
+  format('%sif #ta < %s then tb[#tb + 1] = #ta end', pad, RND.choice(['10', '40', '90']))
+end
+
+def gen_tab_segment(idx)
+  # A function whose loops write tables (see tab_stmt), called three times: its results are the lengths, the sums of the elements
+  # read back in order, and its locals.
+  name = format('tseg%d', idx)
+  CUR_LEVEL[0] = 99
+  BUDGET[0] = 2
+  SELF_BUDGET[0] = 0
+  env = { 'a' => RND.choice(['i', 'f']), 'b' => RND.choice(['i', 'f']) }
+  lines = ['local function ' + name + '(a, b)', '  local ta, tb, th = {1, 2.5, 3}, {4, 5}, {}', '  local tf, tn = 0.0, 0']
+  RND.choice([1, 2, 3]).times do
+    t = RND.choice(['i', 'f', 'n'])
+    n = fresh('s')
+    lines << format('  local %s = %s', n, gen_expr(env, t == 'n' ? 'i' : t, 2, nil))
+    env[n] = t
+  end
+  RND.choice([1, 2, 2, 3]).times { lines << seg_loop(env, nil, 1, true) }
+  lines << '  local r = 0.0'
+  lines << '  for k = 1, #ta do r = r + ta[k] end'
+  lines << '  for k = 1, #tb do tn = tn + tb[k] end'
+  lines << '  for k = -5, 20 do local v = th[k] if v then tn = tn + v end end'
+  lines << ('  return #ta, #tb, r, tn, tf, ' + env.keys.join(', '))
+  lines << 'end'
+  [name, lines.join("\n")]
+end
+
 def mutate_ups
   u, t = RND.choice(UPS)
   t = RND.choice(['i', 'f', 'b']) if RND.random < 0.15  # a different type: the compiled code assumed the old one
@@ -508,6 +627,10 @@ def mutate_ups
 end
 
 out = ['local function show(...) print(...) end', 'local u1, u2, u3 = 7, 2.5, true', 'g1, g2 = 5, 0.5']
+if MATH
+  out << 'local mfloor, mceil, mmin, mmax, mabs, mfmod, mtointeger = math.floor, math.ceil, math.min, math.max, math.abs, math.fmod, math.tointeger'
+  out << 'local msqrt, msin, mcos, mexp, mlog, matan = math.sqrt, math.sin, math.cos, math.exp, math.log, math.atan'
+end
 NFUNCS.times do |i|
   f, text = gen_func(i)
   text = text.sub('local function', 'function') if RND.random < 0.3  # a global function: called through the globals table
@@ -540,6 +663,15 @@ seg_count.times do |i|
     out << mutate_ups if RND.random < 0.3
     out << format('show("%s", pcall(%s, %s, %s))', name, name, a, b)
     out << 'show("ups", u1, u2, u3, g1, g2)'
+  end
+end
+if TABLES
+  RND.choice([1, 2, 3]).times do |i|
+    name, text = gen_tab_segment(i)
+    out << text
+    3.times do
+      out << format('show("%s", pcall(%s, %s, %s))', name, name, arg_for(RND.choice(['i', 'f']), false), arg_for(RND.choice(['i', 'f']), false))  # (a kind the function was not written for is fine: the loops are compiled for what they find)
+    end
   end
 end
 print(out.join("\n") + "\n")

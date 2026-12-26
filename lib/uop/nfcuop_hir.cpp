@@ -160,23 +160,36 @@ Graph Graph::bind(const Bindings& b) const {
   }
   for (const std::string& s : syms)
     if (!b.count(s)) throw Error("hir: bind: the symbol " + s + " has no binding");
+  return rebuilt(&b, nullptr);
+}
+
+Graph Graph::with_nodes(const std::function<Node(const Node&)>& f) const { return rebuilt(nullptr, &f); }
+
+Graph Graph::rebuilt(const Bindings* b, const std::function<Node(const Node&)>* f) const {
   // Values are created in id order, so each gets the id it has here; a node is added when its output is reached.
   Graph g;
   for (size_t id = 0; id < values_.size(); id++) {
     const Value& v = values_[id];
     int nid;
     if (producer_[id] >= 0) {
-      const Node& n = nodes_[static_cast<size_t>(producer_[id])];
-      nid = g.add_node_named(n.op, n.inputs, n.attrs, v.name, n.name);
+      const Node& old = nodes_[static_cast<size_t>(producer_[id])];
+      if (static_cast<int>(id) != old.output) continue;   // added with the node's first output
+      const Node n = f ? (*f)(old) : old;
+      if (!n.domain.empty()) {
+        std::vector<std::string> names;
+        for (int o : old.outputs) names.push_back(values_[static_cast<size_t>(o)].name);
+        nid = g.add_custom_node(n.domain, n.op, n.inputs, n.attrs, names, n.name)[0];
+      } else nid = g.add_node_named(n.op, n.inputs, n.attrs, v.name, n.name);
     } else if (const Array* a = initializer(static_cast<int>(id))) {
       nid = g.add_initializer(v.name, *a);
     } else {
       Dims d = dims_of(v);
       for (Dim& x : d)
-        if (x.is_symbol()) x = Dim(b.at(pure_symbol(x)));   // an input's dimension is a symbol (add_symbolic_input)
+        if (b && x.is_symbol()) x = Dim(b->at(pure_symbol(x)));   // an input's dimension is a symbol (add_symbolic_input)
       nid = g.add_symbolic_input(v.name, v.dtype, d);
     }
-    if (nid != static_cast<int>(id)) throw Error("hir: bind: value " + v.name + " got another id");
+    if (nid != static_cast<int>(id) || (producer_[id] >= 0 && g.nodes_.back().outputs.size() != nodes_[static_cast<size_t>(producer_[id])].outputs.size()))
+      throw Error("hir: copying the graph: value " + v.name + " got another id, or its node another number of outputs");
   }
   return g;
 }
@@ -878,12 +891,67 @@ int Graph::add_node_named(const std::string& op, std::vector<int> inputs, std::v
   while (!n.inputs.empty() && n.inputs.back() < 0) n.inputs.pop_back();  // trailing omitted optionals
   Value v = infer(*this, n);
   n.output = new_value(out_name, v.dtype, dims_of(v));
+  n.outputs = {n.output};
+  append(std::move(n), node_name);
+  return nodes_.back().output;
+}
+
+void Graph::append(Node n, const std::string& node_name) {
   n.name = node_name.empty() || node_names_.count(node_name) ? "node_" + std::to_string(nodes_.size()) : node_name;   // an imported node keeps its name
   while (node_names_.count(n.name)) n.name += "_";
   node_names_[n.name] = 1;
-  producer_[n.output] = static_cast<int>(nodes_.size());
+  for (int o : n.outputs) producer_[static_cast<size_t>(o)] = static_cast<int>(nodes_.size());
   nodes_.push_back(std::move(n));
-  return nodes_.back().output;
+}
+
+// ---- custom operators ----
+
+static std::map<std::pair<std::string, std::string>, CustomOp>& custom_ops() {
+  static std::map<std::pair<std::string, std::string>, CustomOp> m;
+  return m;
+}
+
+void register_custom_op(const std::string& domain, const std::string& op, CustomOp impl) {
+  if (domain.empty() || domain == "ai.onnx") throw Error("hir: a custom operator needs a domain of its own (" + op + ")");
+  if (!impl.infer) throw Error("hir: the custom operator " + domain + "::" + op + " has no shape inference");
+  custom_ops()[{domain, op}] = std::move(impl);
+}
+
+const CustomOp* find_custom_op(const std::string& domain, const std::string& op) {
+  auto it = custom_ops().find({domain, op});
+  return it == custom_ops().end() ? nullptr : &it->second;
+}
+
+std::vector<int> Graph::add_custom_node(const std::string& domain, const std::string& op, std::vector<int> inputs, std::vector<Attribute> attrs,
+                                        const std::vector<std::string>& out_names, const std::string& node_name) {
+  const std::string what = domain + "::" + op;
+  const CustomOp* c = find_custom_op(domain, op);
+  if (!c) throw Error("hir: the custom operator " + what + " is not registered");
+  Node n;
+  n.op = op;
+  n.domain = domain;
+  n.inputs = std::move(inputs);
+  n.attrs = std::move(attrs);
+  std::vector<TensorType> in;
+  for (int id : n.inputs) in.push_back({value(id).dtype, dims(id)});   // an omitted input is an Error: there are no optional ones
+  const std::vector<TensorType> out = c->infer(n, in);
+  if (out.empty()) throw Error(what + ": no outputs");
+  if (out_names.size() > out.size()) throw Error(what + ": has " + std::to_string(out.size()) + " outputs, given " + std::to_string(out_names.size()) + " names");
+  const std::vector<std::pair<int, int>> in_place = c->in_place ? c->in_place(n) : std::vector<std::pair<int, int>>();
+  for (const auto& p : in_place) {
+    if (p.first < 0 || p.second < 0 || p.first >= static_cast<int>(out.size()) || p.second >= static_cast<int>(in.size())) throw Error(what + ": in_place names no output or no input");
+    for (const auto& q : in_place)
+      if (&q != &p && (q.first == p.first || q.second == p.second)) throw Error(what + ": in_place names an output or an input twice");
+    const TensorType &o = out[static_cast<size_t>(p.first)], &i = in[static_cast<size_t>(p.second)];
+    if (o.dtype != i.dtype || o.shape != i.shape) throw Error(what + ": output " + std::to_string(p.first) + " is in the place of input " + std::to_string(p.second) + ", of another type");
+  }
+  for (size_t k = 0; k < out_names.size(); k++)   // before anything is added
+    if (!out_names[k].empty() && (names_.count(out_names[k]) || std::count(out_names.begin(), out_names.end(), out_names[k]) > 1)) throw Error("hir: duplicate value name " + out_names[k]);
+  for (size_t k = 0; k < out.size(); k++) n.outputs.push_back(new_value(k < out_names.size() ? out_names[k] : "", out[k].dtype, out[k].shape));
+  n.output = n.outputs[0];
+  const std::vector<int> ids = n.outputs;
+  append(std::move(n), node_name);
+  return ids;
 }
 
 // ---- text ----
@@ -893,7 +961,8 @@ std::string Graph::str() const {
   for (int in : inputs_) out += "input %" + values_[in].name + " : " + name(values_[in].dtype) + to_string(dims_of(values_[in])) + "\n";
   for (const auto& kv : inits_) out += "const %" + values_[kv.first].name + " : " + name(kv.second.dtype) + to_string(kv.second.shape) + "\n";
   for (const Node& n : nodes_) {
-    out += "%" + values_[n.output].name + " = " + n.op + "(";
+    for (size_t k = 0; k < n.outputs.size(); k++) out += (k ? ", %" : "%") + values_[static_cast<size_t>(n.outputs[k])].name;
+    out += " = " + (n.domain.empty() ? "" : n.domain + "::") + n.op + "(";
     for (size_t k = 0; k < n.inputs.size(); k++) out += (k ? ", " : "") + (n.inputs[k] < 0 ? std::string("_") : "%" + values_[n.inputs[k]].name);
     out += ")";
     for (const Attribute& a : n.attrs) {
@@ -905,7 +974,11 @@ std::string Graph::str() const {
       else if (a.kind == AttrKind::Tensor) out += std::string(name(a.t.dtype)) + to_string(a.t.shape);
       else out += "\"" + a.s + "\"";
     }
-    out += " : " + std::string(name(values_[n.output].dtype)) + to_string(dims_of(values_[n.output])) + "\n";
+    for (size_t k = 0; k < n.outputs.size(); k++) {
+      const Value& v = values_[static_cast<size_t>(n.outputs[k])];
+      out += (k ? ", " : " : ") + std::string(name(v.dtype)) + to_string(dims_of(v));
+    }
+    out += "\n";
   }
   return out;
 }
@@ -1006,20 +1079,24 @@ std::string Graph::to_onnx(const std::vector<int>& outputs, const std::string& g
   }
   std::vector<bool> need_node(nodes_.size(), false);
   for (size_t k = nodes_.size(); k-- > 0;) {  // nodes are in topological order
-    if (!need_values.count(nodes_[k].output)) continue;
+    bool needed = false;
+    for (int o : nodes_[k].outputs) needed = needed || need_values.count(o) != 0;
+    if (!needed) continue;
     need_node[k] = true;
     for (int in : nodes_[k].inputs) if (in >= 0) need_values.insert(in);
   }
   PB graph;
+  std::set<std::string> domains;
   for (size_t k = 0; k < nodes_.size(); k++) {
     if (!need_node[k]) continue;
     const Node& n = nodes_[k];
-    if (!is_onnx_operator(n.op)) throw Error("hir: " + n.op + " has no ONNX operator, so the graph cannot be exported to ONNX");
+    if (n.domain.empty() && !is_onnx_operator(n.op)) throw Error("hir: " + n.op + " has no ONNX operator, so the graph cannot be exported to ONNX");
     PB node;
     for (int in : n.inputs) node.bytes(1, in < 0 ? "" : values_[in].name);
-    node.bytes(2, values_[n.output].name);
+    for (int o : n.outputs) node.bytes(2, values_[static_cast<size_t>(o)].name);
     node.bytes(3, n.name);
     node.bytes(4, n.op);
+    if (!n.domain.empty()) { node.bytes(7, n.domain); domains.insert(n.domain); }
     for (const Attribute& a : n.attrs) {
       PB at;
       at.bytes(1, a.name);
@@ -1051,6 +1128,12 @@ std::string Graph::to_onnx(const std::vector<int>& outputs, const std::string& g
   model.bytes(2, "nfcuop");
   model.msg(7, graph);
   model.msg(8, opset);
+  for (const std::string& d : domains) {
+    PB own;
+    own.bytes(1, d);
+    own.i64(2, 1);
+    model.msg(8, own);
+  }
   for (const auto& kv : poly) {  // metadata_props: the text of each polynomial dim_param
     PB entry;
     entry.bytes(1, "nfcuop.dim_expr." + kv.second);
