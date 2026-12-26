@@ -7032,6 +7032,31 @@ class LocalLifetime
     bh(x[1]) == 'ptr' ? ['external'] : []
   end
 
+  MAX_ELEMENTS = 64
+
+  # The constructor that __cxa_vec_ctor(PLACE, N, SIZE, CTOR, DTOR) runs for each of N elements, where both are known, N is small and no
+  # destructor would run (the elements' ends are not followed); else nil.
+  def element_constructor(x)
+    return nil unless x.length == 8 && bh(x[7]) == 'null' && [x[4], x[5]].all? { |c| bh(c) == 'const' && c.length == 3 }
+    c = x[6]
+    d = c.is_a?(String) ? @register_defs[c] : nil
+    c = d[0][3] if d && d.length == 1 && d[0].length == 4
+    c = c[2] if bh(c) == 'bitcast' && c.length == 3
+    return nil unless c.is_a?(IRSym) && c.sig == '&'
+    made = @call_effects.lookup(c.name)
+    return nil unless made && !made[:throws] && made[:result] == 'void' && made[:args].length == 1 && %w[init write].include?(made[:args][0][0])
+    n = const_int(x[4])
+    size = const_int(x[5])
+    n && n > 0 && n <= MAX_ELEMENTS && size == type_width(made[:args][0][1]) ? c : nil
+  end
+
+  def construct_elements(x, state)
+    ctor = element_constructor(x)
+    size = const_int(x[5])
+    const_int(x[4]).times { |i| apply_call_effects(['call', 'void', ctor, ['offset', x[3], (i * size).to_s]], state) }
+    []
+  end
+
   def access_copied(a, state)
     value(a[2], state).each { |v| access(v, state, true, nil, type_width(a[1]), a[1]) }
   end
@@ -7050,6 +7075,7 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     unless summary
+      return construct_elements(x, state) if x[2].name == '__cxa_vec_ctor' && element_constructor(x)
       return apply_apart_call(x, state) if apart_call?(x, state)
       @no_contract = x[2].name
       raise BorrowRefused, 'calls require lifetime/effect contracts'
@@ -7181,6 +7207,12 @@ class LocalLifetime
       if (mode == 'addr' || (mode == 'init' && summary[:optional].include?(i))) && origins.empty?
         # A null pointer (an allocator's unused hint, strtol's absent end pointer): there is no place, and the callee does not access it.
         resolved << [mode, ty, []]
+        next
+      end
+      if bh(arg) == 'null' && !summary[:declared] && %w[read write].include?(mode)
+        # A null constant for an argument that the body, whose summary this is, reads or writes: the check of the body took it as an
+        # object that no other argument reaches, which holds for none too. It is no local's address, so it counts as external memory.
+        resolved << [mode, ty, [], deep, true, ['external']]
         next
       end
       # A pointer to ended storage or through an ended loan is an error at the call.
@@ -8355,6 +8387,11 @@ class LocalLifetime
         end
         return []
       end
+      if bh(x) == 'bfload' && x.length == 6 && external_only?(value(x[3], state))
+        # A bit-field of external memory: a scalar that no layout is needed for, since nothing of that memory is tracked.
+        access('external', state, true)
+        return []
+      end
       raise BorrowRefused, "expression #{bh(x)}" unless allowed.include?(bh(x))
       # Comparing addresses reads no memory and its result has no provenance.
       if bh(x[1]) == 'ptr' && %w[eq ne lt.u le.u gt.u ge.u].include?(bh(x))
@@ -8791,6 +8828,11 @@ class LocalLifetime
       # to the source, which stays a live object that its destructor still ends. It is not an ownership move.
     else
       return state if @assume && %w[likely unlikely].include?(bh(x))
+      if bh(x) == 'bfstore' && x.length == 7 && external_only?(value(x[3], state)) # (as bfload)
+        access('external', state, false)
+        value(x[6], state)
+        return state
+      end
       raise BorrowRefused, "statement #{bh(x)}"
     end
     state
