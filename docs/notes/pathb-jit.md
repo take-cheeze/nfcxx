@@ -134,7 +134,7 @@ What it costs (`tests/pathb-jit/bench.sh`: million instructions of one call, cou
 | `kind(200)` (a loop of a call through a pointer) | 2.80 | 4.60 | 4.80 | 5.80 |
 | `kfib(32)`, ms | 8.8 | 13.0 | 13.8 | 13.8 |
 | `kdot(20000)`, ms | 10.2 | 10.2 | 10.3 | 10.3 |
-| `kmatmul(100)`, ms | 6.5 | 3.8 | 7.3 | 7.3 |
+| `kmatmul(100)`, ms | 4.4 | 4.5 | 7.1 | 7.1 |
 | `kcollatz(300)`, ms | 57.6 | 54.6 | 54.0 | 53.9 |
 | `kinl(20000)`, ms | 100.9 | 110.7 | 112.0 | 112.1 |
 | `kind(20000)`, ms | 60.0 | 69.2 | 75.1 | 80.6 |
@@ -246,8 +246,9 @@ assembler's 2.5 ms, the lines that are found again are a quarter; the rest is wr
 name a symbol (jumps and calls), each of which can get a short path of its own in the assembler, as a byte of data on a line has.
 
 `big.ssa` is all loops over arrays, which `hoist` and `reduce` (`opt.cpp`) work on: 1.7 ms of its 13.4 are theirs. For that, the product of two 48x48 matrices of
-doubles (`kmatmul` of `tests/pathb-jit/host/kernels.ssa`) is 4.63 million instructions for 5 times where it was 6.81, and 6.5 ms for 100 times where it took 8.2. The same
-code takes 3.8 ms in another place in memory (with the profile on, or compiled again): why is not known, and no difference in ms alone says much of the code. `eh.ssa` has few such loops and takes what it took.
+doubles (`kmatmul` of `tests/pathb-jit/host/kernels.ssa`) is 4.63 million instructions for 5 times where it was 6.81, and 6.5 ms for 100 times where it took 8.2. The place of a
+loop in memory made as much of a difference, 3.8 to 6.5 ms for the same code; a small loop no longer crosses a line of the cache (`pathb-cg.md`, "The stages"), and it takes 4.4 ms.
+Differences of some percent in ms alone say little of the code. `eh.ssa` has few such loops and takes what it took.
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
 afterwards is in "After the link", what the code can count in "Profile", and what is done with that in "A hot function again".

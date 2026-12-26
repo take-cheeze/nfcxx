@@ -53,6 +53,10 @@ One function at a time (`ir.h` has the data):
    registers in a walk over the dominator tree, with hints for calls, two-address forms and phis; moves on edges in parallel;
    slots shared by phis; constants made anew instead of spilled.
 5. `emit.h`: names, the order of the blocks and the exception tables; `x64-emit.cpp` and `a64-emit.cpp`: the frame and the text.
+   On x86-64 a loop without another in it, of up to 64 bytes, does not cross from one line of the cache to the next (`tight`): `.p2align 6,,SIZE-1`, by
+   an estimate of its size, goes to the next line only from where it would. Otherwise a loop starts at a multiple of 16. The product of two matrices
+   (35 bytes, 8 instructions, no value that waits for another) took from 3.8 to 6.5 ms by the place of its loop alone; the addresses of its data did
+   not matter. Loops that wait for a chain of additions (`kdot`) or for calls do not notice.
 
 A value of class `w` has zeros in the high half of its register when an instruction with a 32-bit result made it; `opt.cpp` drops
 `extuw` on that ground (`bits`). Constants of class `w` are kept sign-extended, so one that takes the place of such a value where

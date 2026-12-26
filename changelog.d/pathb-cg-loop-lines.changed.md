@@ -1,0 +1,1 @@
+- `tools/pathb-cg` (x86-64): a loop of up to 64 bytes without another in it does not cross from one 64-byte line of the cache to the next. A tight loop took up to 1.7 times as long where it did, by its place alone: the product of two matrices of doubles in `tools/pathb-jit` takes 4.4 ms where it took 6.5.
