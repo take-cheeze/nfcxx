@@ -54,6 +54,9 @@ validation layer checks every device pointer with these settings (`VK_LAYER_SETT
 - **A vote and the test after it (NVIDIA 620.70).** `while (any(c)) if (c) …` with one value for both `c` never ends. The source has two
   comparisons, and spirv-opt's `redundancy-elimination` makes them one. So glslc runs with `-O0`. The drivers optimize for themselves:
   the SSIM kernel of InstantGS takes the same time either way, on both devices.
+- **A load after the end of a loop (lavapipe, Mesa 25.2.8).** The body goes on after the last lane has left the loop, and a load from an
+  address that all lanes share is not masked: `for (i = 0; i < n; i++) s += p[i];` reads `p[n]`, a fault when no page follows the buffer.
+  With `NFCXX_VK_ANY_SUBGROUP=1` the runtime puts a page after each buffer on a device without subgroups of 32.
 - **`fma` (Mesa).** It may be split into a product and a sum. The runtime turns it into `OpFmaKHR` where `VK_KHR_shader_fma` exists.
 
 A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a

@@ -335,6 +335,9 @@ struct Ctx {
   bool create(size_t size, bool cached, Buf &b) {
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bc.size = std::max<size_t>(16, (size + 3) / 4 * 4);
+    // Mesa's CPU device goes on with a loop's body after the last lane has left, and does not mask a load from an address that all lanes
+    // share: `for (i = 0; i < n; i++) s += p[i];` reads p[n]. The page after a buffer may not be there.
+    if (!has_warps) bc.size += 4096;
     bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (vkCreateBuffer(dev, &bc, nullptr, &b.buffer) != VK_SUCCESS) return false;
     VkMemoryRequirements rq;
