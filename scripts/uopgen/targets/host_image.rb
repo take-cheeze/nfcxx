@@ -1255,11 +1255,22 @@ module UopGen
         when :eq then "(#{a[0]} == #{a[1]})"
         when :table then "#{@luts[e.arg]}[#{a[0]}]"
         when :mulh then "((int16_t)(((int32_t)(int16_t)#{a[0]} * (int16_t)#{a[1]}) >> 16))"
-        when :sel then "(#{a[0]} ? #{a[1]} : #{a[2]})"
+        when :sel then chosen(e, a)
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
         else "((#{t})(#{t == "int32_t" ? a.map { |x| "(int32_t)#{x}" }.join(" #{SIGN[e.op]} ") : a.join(" #{SIGN[e.op]} ")}))"
         end
       end
+
+      # gcc makes branches of a choice in a choice, and then no vectors. So the outer one is made with bits
+      def chosen(e, a)
+        c, *ends = e.args
+        plain = ends.any? { |x| HostImage.float?(x) } || ends.none? { |x| chooses?(x) } || c.lo.negative? || c.hi > 1
+        return "(#{a[0]} ? #{a[1]} : #{a[2]})" if plain
+
+        "image_choose_#{HostImage.type(ends.map(&:lo).min, ends.map(&:hi).max)}(#{a.join(", ")})"
+      end
+
+      def chooses?(e) = e.op == :sel || e.args.any? { |x| chooses?(x) }
 
       def levels
         @plan.levels.each_with_index do |group, i|
@@ -1302,6 +1313,7 @@ module UopGen
       #endif
 
       #define EXTREMES(T) \\
+        static inline T image_choose_##T(int c, T a, T b) { return (T)(b ^ ((a ^ b) & -(T)c)); } \\
         static inline T image_min_##T(T a, T b) { return a < b ? a : b; } \\
         static inline T image_max_##T(T a, T b) { return a > b ? a : b; }
       EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t)

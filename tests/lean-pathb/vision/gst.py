@@ -140,7 +140,9 @@ def main():
         _, so = model("yuv420p", 64, 48, "negate", "r")
         other = os.path.join(d, "other.so")
         subprocess.run(["cc", "-shared", "-x", "c", "-", "-o", other], input="int x;", text=True, check=True)
+        _, over_time = model("yuv420p", 64, 48, "yadif", "t")
         for name, args, why in (
+                ("a filter over time", [*source, "visionfilter", "location=" + over_time, "!", "fakesink"], "over time"),
                 ("any size", [*source, "visionfilter", "location=" + so, "!", "fakesink"], None),
                 ("another size", [*source, "video/x-raw,format=I420,width=66,height=48", "!", "visionfilter", "location=" + so, "!", "fakesink"], "could not link|negotiat"),
                 ("another format", [*source, "video/x-raw,format=RGB,width=64,height=48", "!", "visionfilter", "location=" + so, "!", "fakesink"], "could not link|negotiat"),

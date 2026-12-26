@@ -7,7 +7,7 @@
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
 # front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
 # scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime. video.py compares whole commands, with files (scripts/vision_run.py),
-# and gst.py pipelines with the GStreamer element of tools/vision-gst, where GStreamer and its headers are installed.
+# frames.py the filters over time on short videos, and gst.py pipelines with the GStreamer element of tools/vision-gst, where GStreamer and its headers are installed.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -49,7 +49,10 @@ for part in ffmpeg opencv; do
   if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
     python3 "$here/check.py" "$part" > "$work/$part" 2>&1 & pids+=("$!:$part")
     front=opencv; [ "$part" = ffmpeg ] && front=commands
-    if [ "$part" = ffmpeg ]; then python3 "$here/video.py" > "$work/video" 2>&1 & pids+=("$!:video"); fi
+    if [ "$part" = ffmpeg ]; then
+      python3 "$here/video.py" > "$work/video" 2>&1 & pids+=("$!:video")
+      python3 "$here/frames.py" > "$work/frames" 2>&1 & pids+=("$!:frames")
+    fi
     python3 "$here/front.py" "$front" > "$work/front-$part" 2>&1 & pids+=("$!:front-$part")
   else
     echo "skipped: $part (needs onnx, onnxruntime and $part)"

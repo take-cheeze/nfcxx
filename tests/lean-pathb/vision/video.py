@@ -22,6 +22,7 @@ SOURCES = {
     "full.mkv": "-f lavfi -i testsrc2=s=160x120:r=50 -t 1 -c:v ffv1 -pix_fmt yuv420p -color_range pc",
     "rgb.mkv": "-f lavfi -i testsrc=s=161x121:r=10 -t 1 -c:v ffv1 -pix_fmt gbrp",
     "vfr.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -vf setpts=PTS+gt(N\\,5)*3/25/TB -fps_mode passthrough -c:v ffv1 -pix_fmt yuv420p",
+    "field.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -c:v ffv1 -pix_fmt yuv420p -vf setfield=bff -field_order bb",
 }
 COMMANDS = [
     "-i hd.mp4 -vf unsharp,scale=160:90 -c:v libx264 -crf 18 OUT.mp4", "-i hd.mp4 -vf hflip -c:v ffv1 -c:a copy OUT.mkv", "-i hd.mp4 -vf scale=200:-2,format=yuv444p -c:v ffv1 -an OUT.mkv",
@@ -31,8 +32,16 @@ COMMANDS = [
     "-i sd.mkv -vf crop=100:80,transpose=1 -c:v libx264 OUT.mp4", "-i sd.mkv -vf pad=200:160:-1:-1:navy -c:v ffv1 OUT.mkv", "-i sd.mkv -vf scale=80:60 -c:v rawvideo OUT.avi",
     "-i full.mkv -vf scale=80:60 -c:v ffv1 OUT.mkv", "-i full.mkv -vf boxblur -c:v ffv1 OUT.mkv", "-i full.mkv -vf format=gbrp -c:v ffv1 OUT.mkv",
     "-i rgb.mkv -vf vibrance=1 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate,format=gbrp -c:v ffv1 OUT.mkv",
+    # over time
+    "-i hd.mp4 -vf yadif -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf yadif=1 -c:v libx264 OUT.mp4", "-i sd.mkv -vf bwdif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf w3fdif,scale=80:60 -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -vf tmix=5 -c:v libx264 OUT.mp4", "-i sd.mkv -vf tmedian=2 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf atadenoise -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf dedot -t 0.5 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf tblend=all_mode=difference -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,format=gbrp,tlut2=c0=(x+y)/2 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf amplify -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf framestep=3 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf shuffleframes=1|0 -c:v ffv1 -an OUT.mkv",
+    "-i sd.mkv -vf tile=5x1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tile=5x5 -frames:v 1 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf interlace -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -vf tinterlace=merge -c:v ffv1 OUT.mkv", "-i sd.mkv -vf separatefields -c:v ffv1 OUT.mkv", "-i sd.mkv -vf weave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf doubleweave -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf phase=t,hflip -c:v ffv1 OUT.mkv", "-i sd.mkv -vf kerndeint -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif=parity=bff -c:v ffv1 OUT.mkv",
 ]
-REFUSED = ["-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i hd.mp4 -vf fps=10 OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
+REFUSED = ["-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i hd.mp4 -vf fps=10 OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
 
 
 def ff(*args):

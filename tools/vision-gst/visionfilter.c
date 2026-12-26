@@ -89,6 +89,8 @@ static void load(VisionFilter *f) {
   char in[16], out[16];
   if (!f->create || !f->run || !f->destroy || !video)
     f->error = g_strdup_printf("%s was not made by scripts/vision_ffmpeg.py", f->location);
+  else if (dlsym(f->lib, "image_window"))
+    f->error = g_strdup_printf("%s has filters over time: a frame of it is made of several, and this element gives it one", f->location);
   else if (sscanf(video, "%15s %dx%d %15s %dx%d %d %d", in, &f->in.width, &f->in.height, out, &f->out.width, &f->out.height, &f->full, &f->matrix) != 8)
     f->error = g_strdup_printf("%s: the frames are '%s'", f->location, video);
   else if (!(f->in.format = format_of(in)) || !(f->out.format = format_of(out)))

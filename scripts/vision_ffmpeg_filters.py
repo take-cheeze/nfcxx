@@ -4,6 +4,7 @@ FILTERS is name -> (pixel formats, order of the options, f(frames, options) -> f
 In a format that is not named ffmpeg would convert the frames first, so there the filter is refused. All from the source of
 libavfilter 6.1.1.
 """
+import hashlib
 import math
 import re
 
@@ -16,6 +17,10 @@ P4 = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")
 PLANAR, RGBS = ("gray", "gbrp", *P4), ("gbrp", "rgb24", "bgr24")
 ALL = (*PLANAR, "rgb24", "bgr24")
 f32 = np.float32
+
+
+class Results(list):
+    """Frames that a filter makes one after the other, not for outputs of its own."""
 
 
 def pads(name, args):
@@ -541,6 +546,166 @@ def _mergeplanes(fs, o):
             raise ValueError(f"the plane {k} of the input {s} as the plane {p} of {fmt}")
     out.names = [fs[s].names[k] for s, k in m]
     return out
+
+
+def pick(fs, p, rows=(-1,), cols=(-1,)):
+    """The plane p of the first frame becomes these rows and columns (-1: all) of the planes p of all, one below the other."""
+    fs[0].on([p], "pick", others=fs[1:], rows=[int(i) for i in rows], cols=[int(i) for i in cols])
+
+
+def _fieldorder(f, o):
+    if any(sh for _, sh in f.sub):
+        raise ValueError(f"it would convert {f.fmt}")
+    want = _choice(o, "order", "tff", {"tff": "tff", "bff": "bff", "1": "tff", "0": "bff"})
+    if f.interlaced() in (None, want):
+        return
+    if f.h < 3:
+        raise ValueError(f"{f.h} rows")
+    y = np.arange(f.h)
+    for p in range(len(f.sub)):
+        pick([f], p, np.where(y + 1 < f.h, y + 1, y - 2) if want == "tff" else np.where(y > 0, y - 1, 2))
+    f.field = want
+
+
+class _Random:
+    """av_lfg."""
+
+    def __init__(self, seed):
+        self.state, self.index = [0] * 64, 0
+        tmp = bytes(16)
+        for i in range(8, 64, 4):
+            tmp = seed.to_bytes(4, "little") + bytes([i]) + tmp[5:]
+            tmp = hashlib.md5(tmp).digest()
+            self.state[i:i + 4] = [int.from_bytes(tmp[k:k + 4], "little") for k in range(0, 16, 4)]
+
+    def get(self):
+        s, i = self.state, self.index
+        s[i & 63] = (s[i - 24 & 63] + s[i - 55 & 63]) & 0xffffffff
+        self.index += 1
+        return s[i & 63]
+
+
+def _shufflepixels(f, o):
+    inverse = _choice(o, "direction", "forward", {"forward": 0, "inverse": 1, "0": 0, "1": 1})
+    axis = _choice(o, "mode", "horizontal", {"horizontal": 3, "0": 3, "vertical": 2, "1": 2})
+    size, seed = (_int(o, "width", 10, 1, 8000) if axis == 3 else _int(o, "height", 10, 1, 8000)), _int(o, "seed", -1, -1, 2 ** 32 - 1)
+    if seed < 0:
+        raise ValueError("a random seed: give one")
+    n = f.w if axis == 3 else f.h
+    blocks, r, at, order = -(-n // size), _Random(seed), 0, []
+    used, out = set(), [0] * n
+    while at < n:
+        k = r.get() % blocks
+        if k in used:
+            continue
+        used.add(k)
+        width = min(size, n - at if inverse else n - k * size)
+        for i in range(width):
+            a, b = (k * size + i, at + i) if inverse else (at + i, k * size + i)
+            if a >= n:
+                raise ValueError(f"{n} pixels in blocks of {size}: the last one is written behind the frame")
+            out[a] = b
+        at += width
+    for p in range(len(f.sub)):
+        pick([f], p, **{"cols" if axis == 3 else "rows": out})
+
+
+def _pseudocolor(f, o):
+    if _choice(o, "preset", "none", {"none": -1, "-1": -1}) != -1:
+        return
+    index, opacity = _int(o, "index", 0, 0, 3), f32(_float(o, "opacity", 1, 0, 1))
+    if index >= len(f.sub):
+        raise ValueError(f"the plane {index} of {f.fmt}")
+    base, x = f.fork(), np.arange(256)
+    env = {"w": f.w, "h": f.h} | {f"{c}min": 16.0 for c in "yuv"} | {"ymax": 235.0, "umax": 240.0, "vmax": 240.0, "amin": 0.0, "amax": 255.0}
+    names = base.names
+    for p, (sw, sh) in enumerate(f.sub):
+        e = Expression(o.get(f"c{p}", "val"), ("val", *env))
+        t = np.array([whole(float(f32(e(env | {"val": float(v)}))), f"c{p} of {v}") for v in range(256)])
+        src, i = np.meshgrid(x, x, indexing="ij")[::-1]  # as a table of lut2: src + 256 * i
+        v = t[i]
+        a, b = src.astype(f32), v.astype(f32)
+        got = np.where((v >= 0) & (v <= 255), np.trunc(a + (b - a) * opacity), src).astype(int)
+        if got.min() < 0 or got.max() > 255:
+            raise ValueError("what leaves 0..255")
+        (h, w), g = f.size(p), base.fork()
+        if base.size(index) != (h, w):
+            iw, ih = f.sub[index]
+            rows, cols = (np.arange(n) << s >> i_ for n, s, i_ in ((h, sh, ih), (w, sw, iw)))
+            if rows[-1] >= base.size(index)[0] or cols[-1] >= base.size(index)[1]:
+                raise ValueError("an odd size")
+            pick([g], index, rows, cols)
+        g.names = [g.names[index] if k == p else n for k, n in enumerate(names)]
+        if opacity == 1 and ((t >= 0) & (t <= 255)).all():
+            f.flush()
+            f.names[p] = g.names[p]
+            _is(t, f, p)
+        else:
+            _both([f, g], "lut2", p, table=[int(k) for k in got.ravel()])
+
+
+def _super2xsai(f, o):
+    f.on(range(3), "super2xsai")
+    f.w, f.h = 2 * f.w, 2 * f.h
+
+
+def _lut1d(f, o):
+    how = _choice(o, "interp", "linear", {str(i): n for i, n in enumerate(_INTERP1)} | {n: n for n in _INTERP1})
+    if "file" in o:
+        lut, scale = _read_lut1d(o["file"])
+    else:
+        lut, scale = [(np.arange(32) * f32(1. / 31)).astype(f32)] * 3, [f32(1)] * 3
+    n = len(lut[0])
+    for p, t, k in zip(_rgb(f), lut, scale):
+        s = np.arange(256).astype(f32) * (k / f32(255) * f32(n - 1))
+        prev = s.astype(int)
+        after = np.minimum(prev + 1, n - 1)
+        d = s - prev.astype(f32)
+        y0, y1, y2, y3 = t[np.maximum(prev - 1, 0)], t[prev], t[after], t[np.minimum(after + 1, n - 1)]
+        if how == "nearest":
+            v = t[(s + .5).astype(int)]
+        elif how in ("linear", "cosine"):
+            m = d if how == "linear" else ((f32(1) - np.cos((d.astype(float) * math.pi).astype(f32))) * f32(.5)).astype(f32)
+            v = y1 + (y2 - y1) * m
+        elif how == "cubic":
+            a0 = y3 - y2 - y0 + y1
+            v = a0 * d * (d * d) + (y0 - y1 - a0) * (d * d) + (y2 - y0) * d + y1
+        else:
+            c1, c2, c3 = f32(.5) * (y2 - y0), y0 - f32(2.5) * y1 + f32(2) * y2 - f32(.5) * y3, f32(.5) * (y3 - y0) + f32(1.5) * (y1 - y2)
+            v = ((c3 * d + c2) * d + c1) * d + y1
+        _is(np.clip(np.trunc(v * f32(255)), 0, 255), f, p)
+
+
+_INTERP1 = ("nearest", "linear", "cubic", "cosine", "spline")
+
+
+def _read_lut1d(path):
+    """A .cube file with LUT_1D_SIZE -> (the values for R, G and B, the scales of what is looked up)."""
+    if not path.lower().endswith((".cube", ".1dlut")):
+        raise ValueError(f"the file {path}: only .cube")
+    try:
+        with open(path) as file:
+            lines = [s.strip() for s in file]
+    except OSError as e:
+        raise ValueError(str(e)) from None
+    lo, hi, size, rows = [f32(0)] * 3, [f32(1)] * 3, 0, []
+    for s in lines:
+        words = s.split()
+        if not size:
+            size = int(words[1]) if words and words[0] == "LUT_1D_SIZE" else 0
+        elif len(rows) == size:
+            break
+        elif s.startswith("DOMAIN_MIN "):
+            lo = [f32(v) for v in words[1:4]]
+        elif s.startswith("DOMAIN_MAX "):
+            hi = [f32(v) for v in words[1:4]]
+        elif s.startswith("LUT_1D_INPUT_RANGE "):
+            lo, hi = ([f32(v)] * 3 for v in words[1:3])
+        elif words and words[0][0] not in "#T":
+            rows.append([f32(v) for v in words[:3]])
+    if not 2 <= size <= 65536 or len(rows) != size or any(len(r) != 3 or not np.isfinite(r).all() for r in rows) or not np.isfinite([lo, hi]).all():
+        raise ValueError(f"the file {path}: no table LUT_1D_SIZE")
+    return list(np.array(rows, dtype=f32).T), [f32(min(max(1. / float(b - a), 0), 1)) if b != a else f32(1) for a, b in zip(lo, hi)]
 
 
 def _field(f, o):
@@ -1079,7 +1244,8 @@ def _xmedian(fs, o):
     return f
 
 
-def _mix(fs, o):
+def _mix(fs, o, over_time=False):
+    """over_time: as tmix, which answers the rounded mean if all weights are the same."""
     _alike(fs)
     text = [f32(number(t)) for t in re.split(r"[ |]+", o.get("weights", "1 1").strip(" |"))][:len(fs)]
     weights = text + [text[-1]] * (len(fs) - len(text))
@@ -1087,13 +1253,14 @@ def _mix(fs, o):
     for w in weights:
         total = total + w
     scale = f32(_float(o, "scale", 0, 0, 32767))
+    mean = over_time and len(set(weights)) == 1 and total and (not scale or scale == f32(1) / total)
     if not scale and not total:
         raise ValueError("weights that sum to 0")
     scale = scale or f32(1) / total
     bits = _int(o, "planes", 15, 0, 15)
     for p in range(len(fs[0].sub)):
         if bits >> (0 if fs[0].fmt in ("rgb24", "bgr24") else p) & 1:
-            _both(fs, "mix", p, weights=[float(w) for w in weights], scale=float(scale))
+            _both(fs, "mean", p) if mean else _both(fs, "mix", p, weights=[float(w) for w in weights], scale=float(scale))
     return fs[0]
 
 
@@ -1178,8 +1345,20 @@ def _setrange(f, o):
         f.full = bool(v)
 
 
+_FIELD = {"auto": None, "-1": None} | dict.fromkeys(("bff", "0"), "bff") | dict.fromkeys(("tff", "1"), "tff") | dict.fromkeys(("prog", "2"), "")
+
+
+def _setfield(key):
+    def add(f, o):
+        v = _choice(o, key, "auto", _FIELD)
+        if v is not None:
+            f.field = v or None
+    return add
+
+
 def _setparams(f, o):
     _setrange(f, o)
+    _setfield("field_mode")(f, o)
     v = _choice(o, "colorspace", "auto", _SPACE)
     if v is not None:
         f.matrix = v
@@ -1254,7 +1433,12 @@ FILTERS = {
     "lut2": (PLANAR, ["c0", "c1", "c2", "c3", "d", "eof_action", "shortest", "repeatlast"], _lut2),
     "maskedmin": (PLANAR, ["planes"], _masked("maskedmin")), "maskedmax": (PLANAR, ["planes"], _masked("maskedmax")), "maskedmerge": (PLANAR, ["planes"], _masked("maskedmerge")),
     "maskedthreshold": (PLANAR, ["threshold", "planes", "mode"], _masked("maskedthreshold")), "threshold": (PLANAR, ["planes"], _masked("threshold")),
+    "fieldorder": (ALL, ["order"], one(_fieldorder)),
+    "shufflepixels": (("gray", "gbrp", "yuv444p"), ["direction/d", "mode/m", "width/w", "height/h", "seed/s"], one(_shufflepixels)),
+    "pseudocolor": (("gray", "gbrp", "yuv420p", "yuv422p", "yuv444p"), ["c0", "c1", "c2", "c3", "index/i", "preset/p", "opacity"], one(_pseudocolor)),
+    "super2xsai": (("rgb24", "bgr24"), [], one(_super2xsai)),
+    "lut1d": (RGBS, ["file", "interp"], one(_lut1d)),
     "setsar": (ALL, ["sar/ratio/r", "max"], one(_nothing)), "setdar": (ALL, ["dar/ratio/r", "max"], one(_nothing)),
-    "setfield": (ALL, ["mode"], one(_nothing)), "setrange": (ALL, ["range"], one(_setrange)),
+    "setfield": (ALL, ["mode"], one(_setfield("mode"))), "setrange": (ALL, ["range"], one(_setrange)),
     "setparams": (ALL, ["field_mode", "range", "color_primaries", "color_trc", "colorspace"], one(_setparams)),
 }

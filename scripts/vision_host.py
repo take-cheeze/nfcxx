@@ -33,8 +33,8 @@ def render(model):
                              capture_output=True, text=True)
     if got.returncode:
         raise ValueError(got.stderr.strip())
-    video = [p.value for p in model.metadata_props if p.key == "video"]  # what vision_ffmpeg.py says of the frames
-    return got.stdout + "".join(f'\nconst char image_video[] = "{v}";\n' for v in video)
+    # what vision_ffmpeg.py says of the frames, and if there are several, of which ones they are
+    return got.stdout + "".join(f'\nconst char image_{p.key}[] = "{p.value}";\n' for p in model.metadata_props if p.key in ("video", "window"))
 
 
 def build(source, out, flags=None):

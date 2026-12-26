@@ -111,6 +111,7 @@ GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"),
 
 # The operators of scripts/vision_filters.py: formats, filters. SIZE are frames whose planes have no odd size.
 SIZE = (56, 68)
+CURVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "curve.cube")
 YUV, GREY = ("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("gray", "gbrp", "yuv420p", "yuv422p")
 WRITTEN = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "yuv422p", "yuv444p"), (
@@ -142,7 +143,14 @@ WRITTEN = [(f, c) for fs, cs in (
     (("gbrp", "rgb24", "bgr24"), ("colortemperature", "colortemperature=1500", "colortemperature=12000:.7:1", "colortemperature=3300:pl=.4")),
     (YUV, ("colorize", "colorize=200:.8:.3:.6", "colorize=310:0:.7:0")),
     (("yuv420p", "yuv422p", "yuv444p"), ("chromahold=red:.3", "chromahold=0x80a0c0:.1:.3", "chromahold=0x80a0c0:.2:.1:yuv=1")),
-    (("gbrp",), ("rgbashift=rh=3:gv=-4:bh=-2", "rgbashift=5:1:-9:0:0:7:edge=wrap", "shuffleplanes=2:0:1:0"))) for f in fs for c in cs]
+    (("gbrp",), ("rgbashift=rh=3:gv=-4:bh=-2", "rgbashift=5:1:-9:0:0:7:edge=wrap", "shuffleplanes=2:0:1:0")),
+    (("rgb24", "bgr24", "gbrp"), ("lut1d", "lut1d=interp=nearest", "lut1d=interp=cubic") + tuple(f"lut1d={CURVE}:{i}" for i in ("linear", "cosine", "cubic", "spline", "nearest"))),
+    (("rgb24", "bgr24"), ("super2xsai", "hflip,super2xsai,crop=60:60")),
+    (("gray", "gbrp", "yuv444p"), ("shufflepixels=seed=3", "shufflepixels=inverse:w=7:s=0", "shufflepixels=m=vertical:h=4:s=4294967295", "shufflepixels=1:1:h=17:s=12")),
+    (("rgb24", "gbrp", "yuv422p", "yuv444p"), ("setfield=tff,fieldorder=bff", "setparams=bff,fieldorder", "fieldorder=bff", "setfield=tff,setfield=prog,fieldorder=bff")),
+    (("gbrp", "yuv420p", "yuv422p", "yuv444p"), ("pseudocolor=c0=val/2+30:c1=255-val:c2=val", "pseudocolor='if(between(val,50,200),255-val,-1):val:val*1.5:i=1:opacity=.4'",
+                                                 "pseudocolor=ymax-val:umin+val/2:val*2:i=2")),
+    (("gray",), ("pseudocolor='val*val/99'", "pseudocolor=opacity=.3:c0=255-val"))) for f in fs for c in cs]
 # Several branches. In a graph %s is the mode, or what is under test.
 MODES = """addition grainmerge and average burn darken difference grainextract divide dodge exclusion extremity freeze glow hardlight hardmix heat lighten linearlight multiply
 multiply128 negation normal or overlay phoenix pinlight reflect screen softlight subtract vividlight xor softdifference geometric harmonic hardoverlay""".split()
@@ -184,7 +192,7 @@ SCALES = [(f, c, "") for f, c in (
     ("rgb24", "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv444p"),
     ("yuv444p", "scale=in_color_matrix=bt709,format=gbrp"), ("yuv420p", "scale=50:44:in_color_matrix=bt2020:flags=+full_chroma_int,format=bgr24"),
     ("gbrp", "crop=52:66,scale=in_color_matrix=smpte240m,format=yuv420p,negate"), ("rgb24", "hflip,transpose=1,crop=20:21,negate,lutrgb=r=val/2"), ("bgr24", "lut=c0=val/2,vflip"),
-    ("rgb24", "format=gbrp,erosion,format=rgb24"), ("bgr24", "format=rgb24"), ("yuv420p", "format=yuv422p|yuv420p"), ("yuv440p", "format=yuv420p"),
+    ("rgb24", "format=gbrp,erosion,format=rgb24"), ("bgr24", "format=rgb24"), ("yuv420p", "format=yuv422p|yuv420p"), ("yuv440p", "format=yuv420p"), ("yuv422p", "noformat=yuv420p|gray,hflip"), ("gray", "noformat=yuv420p"), ("yuv420p", "scale=40:30,noformat=gbrp"),
     ("yuv422p", "crop=52:66,format=rgb24"), ("yuv420p", "crop=52:66,format=bgr24"), ("yuv444p", "format=rgb24"), ("gray", "format=rgb24,format=gray"))]
 SCALES += [("yuv420p", "", "-s 40x30"), ("yuv420p", "hflip", "-s 40x30 -pix_fmt gbrp"), ("gbrp", "crop=52:67", "-pix_fmt yuv420p -sws_flags area"),
            ("yuv420p", "scale=30:20,format=yuv444p", "-sws_flags bilinear+accurate_rnd"), ("yuv420p", "scale=30:20:flags=area", "-s 41x31 -sws_flags lanczos")]
@@ -267,7 +275,8 @@ def random_filters(r):
 def command(fmt, w, h, graph, option="-vf", after=""):
     out = ["-map", "[out]"] if graph.endswith("[out]") else []
     # with several threads these two read rows of another width than the frame's, if the filter makes a new frame (6.1.1)
-    out += ["-filter_threads", "1", "-filter_complex_threads", "1"] if re.search("vibrance|colorlevels", graph) else []
+    # and pseudocolor starts at a row of the other plane that is none of its own, unless the threads' parts are even
+    out += ["-filter_threads", "1", "-filter_complex_threads", "1"] if re.search("vibrance|colorlevels|pseudocolor", graph) else []
     graph = [option, graph] if graph else []
     return ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", "-", *graph, *out, *after.split(), "-f", "rawvideo", "-"]
 
@@ -334,8 +343,8 @@ def commands():
 
     for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
-                 "format=rgb24,limiter=9", "format=nv12", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
-                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "boxblur=99", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
+                 "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
+                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
                  "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
                  "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)"):

@@ -148,6 +148,11 @@ class Ints:
         ins = [self.int(x) if isinstance(x, Val) else self.const(x) for x in (yes, no)]
         return self._new(a, min(e[0] for e in ends), max(e[1] for e in ends), "Where", test, *ins)
 
+    def above(self, a, b, yes, no):
+        """yes where a > b, else no: Reals or numbers a and b, images yes and no."""
+        x, y = (v.name if isinstance(v, Real) else self.const(v, np.float32) for v in (a, b))
+        return self._new(yes, min(yes.lo, no.lo), max(yes.hi, no.hi), "Where", self.op("Greater", x, y), self.int(yes), self.int(no))
+
     def table(self, values, a):
         """values[a], for a table of numbers."""
         assert a.lo >= 0 and a.hi < len(values)

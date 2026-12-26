@@ -109,33 +109,37 @@ it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
     scripts/vision_ffmpeg.py -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
 
 reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph with its quoting, and expressions, the
-last after `eval.c` and the filters after their sources; `front.py` runs the same commands with ffmpeg. The model takes the frames as they
+last after `eval.c` and the filters after their sources; `front.py` and `frames.py` run the same commands with ffmpeg. The model takes the frames as they
 are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`. Filters:
 those of the table below, and the output's `-s`, `-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
-scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, and by
-which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), in which builds differ. The model does
+scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, by
+which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), and which rows `bwdif` makes without the
+frames around it at the ends of a video, in which builds differ. The model does
 not see a file's metadata: a rotation, or a mark that the frames have the full range or another matrix than BT.601 (say so in `scale`).
 
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect` |
+| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai` |
 | windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch` |
-| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold` |
-| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il drawbox drawgrid` |
+| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d pseudocolor` |
+| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
+| frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
+| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 
-That is 84 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 28%, on 8 of its pixel
+That is 111 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 37%, on 8 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
+`vision_ffmpeg_filters.py`, and for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
-the models are what one thread gives. Not there: what needs other frames (`tmix`, `fade` by time, deinterlacers, denoisers), `overlay` with
-alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `monochrome`, tables from files (`lut3d`).
+the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
+other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on the time (`fade`) or on
+what the filter made before (`hqdn3d`, `lagfun`, `estdif`), modes that choose by looking at the picture (`phase=A`), `overlay` with alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `monochrome`, tables from files (`lut3d`).
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
 shared machine). Filters that ffmpeg has only in C gain most; against its hand-written SSE2 of `removegrain` the search for the closest pixel loses:
@@ -149,6 +153,40 @@ shared machine). Filters that ffmpeg has only in C gain most; against its hand-w
 | `xmedian` of 3 | 56.5 | 0.4 | `scroll=hpos=.3` | 0.4 | 0.5 |
 | `chromahold=red:.3:.1` | 3.6 | 0.5 | `swaprect` | 0.6 | 0.4 |
 
+### Filters over time
+
+A model stays a function, without memory: what such a filter makes of frame *t* is made of the frames around it, and these are inputs,
+`x0@-1` for the first plane of the frame before. Everything in front of the filter is in the model once for each of them. A filter that
+makes several frames of one group (`yadif=1`, `telecine`) has outputs `y0`, `y0@1`. The property `window` says how a video of *n* frames is
+run, and `vision_ffmpeg.groups(model, n)` is that as code, for each run the numbers of its input frames and how many results there are:
+
+    yadif=1          frames=-1,0,1 first=0 step=1 after=0,0 ... end=1      the first and the last frame are their own neighbours
+    tmedian          frames=0,1,2 ...  after=2                             two results less than frames
+    atadenoise       frames=-4,...,4   ... end=4                           behind the end ffmpeg takes frame n - 4 again and again
+    bwdif            ... edges=first,last                                  other models for the ends: `to_model(..., edge=["first"])`
+
+`tblend`, `tmedian`, `tile` and the like go behind another filter over time; one that repeats the first or the last frame (`tmix`,
+`yadif`) does not, because it would repeat what the other makes. `tile` with frames left over, `atadenoise` on fewer frames than it needs (6.1.1 hangs)
+and deinterlacers that ask each frame for its field order are refused; `setfield`, `setparams` or `parity=` answer that.
+
+`frames.py` compares every frame with ffmpeg, on videos of 1 to 12 frames. Milliseconds for a 1080p yuv420p frame, one run on a shared machine,
+stock 6.1.1 less the time of `null`; the deinterlacers have hand-written vector code there, and stay ahead of what gcc makes of ours:
+
+| | code, 1 thread | 4 threads | ffmpeg, 1 thread | 4 threads |
+|---|---|---|---|---|
+| `yadif` | 3.7 | 2.5 | 3.1 | 1.7 |
+| `bwdif=0` | 2.7 | 1.7 | 1.3 | 0.9 |
+| `w3fdif=mode=0` | 2.2 | 2.6 | 1.7 | 0.8 |
+| `kerndeint` | 0.9 | 0.6 | 9.3 | 7.4 |
+| `atadenoise` | 4.4 | 1.2 | 8.3 | 2.7 |
+| `dedot` | 1.2 | 0.5 | 16.0 | 4.9 |
+| `amplify` | 1.5 | 0.4 | 20.2 | 7.3 |
+| `tmix=5` | 0.8 | 0.3 | 5.3 | 2.0 |
+| `tmedian` | 0.5 | 0.2 | 48.2 | 16.5 |
+| `tblend=all_mode=difference` | 0.4 | 0.1 | 0.4 | 0.3 |
+| `interlace` | 0.3 | 0.1 | 0.3 | 0.3 |
+| `super2xsai`, rgb24 (one frame) | 37.8 | 10.0 | 18.3 | 5.1 |
+
 ## Decoding and encoding
 
 An ONNX model has no files, no streams and no memory from frame to frame, so the codecs stay in ffmpeg and the model is between two of them:
@@ -159,7 +197,8 @@ An ONNX model has no files, no streams and no memory from frame to frame, so the
 
 The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
-Refused: `-ss`, `-r`, `-map`, `fps`, frames that are not at equal times, more than one input, and formats that the models do not have.
+Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `fps`, `untile`
+(ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, more than one input, and formats that the models do not have.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
 script, the two probes and the C compiler in it, 1 to 4 s for any length:
@@ -195,7 +234,7 @@ A model is for one format and one size, so these are the element's only caps, an
 The library says them itself (`image_video`, from the `video` property of the model). Times, frame rate and the pixels' aspect pass as they are,
 also when the filters change the aspect (`transpose`, `scale` in one direction); colorimetry passes between Y'CbCr formats, with what the
 filters make of it. `threads` share each frame. Planes whose rows have gaps are copied. Not there: yuv440p, which GStreamer does not have,
-other memory than the CPU's, filters with several inputs, a size that changes, and a conversion to RGB by the matrix that the caps name: the
+other memory than the CPU's, filters with several inputs, filters over time (the element refuses such a library), a size that changes, and a conversion to RGB by the matrix that the caps name: the
 model has BT.601 unless the filters say another (`scale=in_color_matrix=bt709`), and HD video is mostly BT.709.
 
 `gst.py` compares 12 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is

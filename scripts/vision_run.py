@@ -9,10 +9,13 @@
 
 The output has the pixels, times and marks that the command itself makes. For that the decoder's and the encoder's formats are read
 from two runs of ffmpeg on one frame. What would come out otherwise is refused: options that vision_ffmpeg.py does not know,
-seeking, -map, a change of the frame rate, and a video whose frames are not one after the other at equal times.
+seeking, -map, -r, and a video whose frames are not one after the other at equal times. Filters over time (yadif, tmix, tile) get
+the frames around each one, and may make more or fewer frames than there are.
 """
 import argparse
 import fcntl
+import fractions
+import functools
 import os
 import queue
 import re
@@ -66,7 +69,7 @@ class Video:
     """What ffmpeg prints of a stream of video."""
 
     def __init__(self, line):
-        m = re.search(r"Video: \S+.*?, (\w+)(?:\(([^)]*)\))?, (\d+)x(\d+)(?: \[SAR (\d+:\d+))?", line)
+        m = re.search(r"Video: \S+.*?, (\w+)(?:\(((?:[^()]|\([^)]*\))*)\))?, (\d+)x(\d+)(?: \[SAR (\d+:\d+))?", line)
         if not m:
             raise ValueError(f"the line '{line.strip()}' is not understood")
         self.fmt, self.w, self.h, self.sar = m[1], int(m[3]), int(m[4]), m[5]
@@ -137,20 +140,32 @@ class Job:
         after = c["after"] + ([("format", want.planar)] if want.fmt not in PADDED else [])
         if have.planar not in vision_ffmpeg.FORMATS or want.planar not in vision_ffmpeg.FORMATS:
             raise ValueError(f"from {have.fmt} to {want.fmt}: there are {', '.join(vision_ffmpeg.FORMATS)}")
-        frame = vision_ffmpeg.filters(c["graph"], have.w, have.h, have.planar, vision_ffmpeg.probe(self.ffmpeg), after, c["flags"],
-                                      full=have.full, matrix=MATRIX.get(have.colour[0]))
+        # Which of the frames are marked as interlaced, only the decoder knows
+        like = vision_ffmpeg.probe(self.ffmpeg)
+        make = functools.partial(vision_ffmpeg.filters, c["graph"], have.w, have.h, have.planar, like, after, c["flags"],
+                                 full=have.full, matrix=MATRIX.get(have.colour[0]), field="?" if have.field else None)
+        frames = make()
+        frame = frames[0] if isinstance(frames, list) else frames
+        if isinstance(frames, list) and len({f.field for f in frames}) > 1:
+            raise ValueError("frames that are not all marked with the same field order")
         if "yuvj" in have.fmt + want.fmt and (have.fmt[:4] != want.fmt[:4] or any(n.op_type == "scale" for n in frame.nodes)):
             raise ValueError(f"a conversion from {have.fmt} to {want.fmt}")
         names = [f[0] for chain in vision_ffmpeg_text.parse_graph(c["graph"]) for f in chain] + [n for n, _ in after]
         last = {n: i for i, n in enumerate(names)}
+        if "untile" in names:
+            raise ValueError("untile: ffmpeg says of each of its frames that it is there as long as the whole one was")
         if have.fmt in PADDED and any(n.op_type == "scale" for n in frame.nodes):
             raise ValueError(f"a conversion from {have.fmt}")
         if want.fmt in PADDED and (frame.fmt not in vision_ffmpeg.RGB or last.get("scale", -1) > last.get("format", -1)):
             raise ValueError(f"a conversion to {want.fmt}: end the filters with format=gbrp")
         if (frame.w, frame.h) != (want.w, want.h):
             raise ValueError(f"the model's frames are {frame.w}x{frame.h}, those of ffmpeg {want.w}x{want.h}")
-        self.model = vision_ffmpeg.frame_model(frame)
-        pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", self.rate, "-i", "pipe:0"]
+        self.model = vision_ffmpeg.frame_model(frames)
+        self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
+        self.window = w = vision_ffmpeg.window(self.model)
+        rate = fractions.Fraction(self.rate) * len(w["after"]) / w["step"][0]
+        start = (w["first"][0] + w["late"][0]) / fractions.Fraction(self.rate)
+        pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", f"{rate.numerator}/{rate.denominator}", *(["-itsoffset", f"{float(start):.9f}"] if start else []), "-i", "pipe:0"]
         maps = ["-map", "0:v:0", *(a for s in self.others for a in ("-map", f"1:{s}")), "-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:0", f"1:s:{first}",
                 "-disposition:0", "default" if want.default else "0"]
         self.encode = [self.ffmpeg, "-v", "error", *self.flags, *pipe, *self.input, *maps, "-vf", ",".join(want.marks()), *self.options, self.out]
@@ -173,48 +188,70 @@ class Job:
         """Decodes, filters and encodes at the same time -> (frames, seconds, seconds of all threads in the model).
         Each thread has a frame of its own: rows of one frame for each would wait for one another whenever ffmpeg has the cores."""
         threads = threads or os.cpu_count()
-        kernels = [vision_host.load(self.model, 1)]
-        kernels += [kernels[0].twin() for _ in range(threads - 1)]
+        kernels = {(): vision_host.load(self.model, 1)}
+        kernels |= {(e,): vision_host.load(self.edge((e,)), 1) for e in self.window["edges"]}
+        inputs, outputs, making = kernels[()].inputs, kernels[()].outputs, threading.Lock()
+        size = len(_frame(outputs)[0]) // len(self.window["after"])  # of one result
+        per = len(inputs) // len(self.window["frames"])  # planes of one frame
         start, spent = time.time(), [0.0] * threads
         dec = subprocess.Popen(self.decode, stdout=subprocess.PIPE, bufsize=0)
         enc = subprocess.Popen(self.encode, stdin=subprocess.PIPE, bufsize=0)
         for pipe in (dec.stdout, enc.stdin):
             _wide(pipe)
-        ready, idle, free, stop, errors = queue.Queue(), queue.Queue(), queue.Queue(), threading.Event(), []
-        done, news, frames = {}, threading.Condition(), None  # number -> result, until it is its turn
-        for q, shapes in ((idle, kernels[0].inputs), (free, kernels[0].outputs)):
-            for _ in range(threads + 2):
-                q.put(_frame(shapes))
+        ready, free, stop, errors = queue.Queue(), queue.Queue(), threading.Event(), []
+        room = threading.Semaphore(threads + 1)  # for what is in `ready`: the decoder is not to run ahead
+        done, news = {}, threading.Condition()  # number -> result, until it is its turn
+        for _ in range(threads + 2):
+            free.put(_frame(outputs))
+        store = _Store(inputs[:per])
 
         def read():
-            n = 0
-            try:
-                while not stop.is_set():
-                    f = idle.get()
+            n = 0  # frames that were read
+            ended = False
+
+            def have(i):
+                nonlocal n, ended
+                while n <= i and not ended:
+                    f = store.new(n)
                     got = _fill(dec.stdout, f[0])
-                    if got != len(f[0]):
-                        if got and not stop.is_set():
-                            raise ValueError(f"the decoder's last frame has {got} of {len(f[0])} bytes")
+                    ended = got != len(f[0])
+                    if ended and got and not stop.is_set():
+                        raise ValueError(f"the decoder's last frame has {got} of {len(f[0])} bytes")
+                    n += not ended
+                return min(n, i + 1)
+            m = 0
+            try:
+                for numbers, count, edges in vision_ffmpeg.groups(self.model, have):
+                    room.acquire()
+                    if stop.is_set():
                         break
-                    ready.put((n, f))
-                    n += 1
+                    ready.put((m, (numbers, store.use(numbers), count, tuple(edges))))
+                    m += 1
+                    w = self.window
+                    store.drop(min(w["first"][0] + m * w["step"][0] + min(w["frames"]), n - w["end"][0]))
             finally:
-                for _ in kernels:
-                    ready.put((n, None))
+                for _ in range(threads):
+                    ready.put((m, None))
 
         def work(i):
-            while True:
+            own = {k: v.twin() for k, v in kernels.items()}
+            while not stop.is_set():
                 g = free.get()  # first: so the frame whose turn it is always has memory for its result
-                n, f = ready.get()
-                if f is not None:
+                n, group = ready.get()
+                if group is not None:
+                    room.release()
+                    numbers, planes, count, edges = group
+                    if edges not in own:  # of a video so short that its first frame is its last one
+                        with making:
+                            own[edges] = vision_host.load(self.edge(edges), 1)
                     t = time.time()
-                    kernels[i](*f[1], out=g[1])
+                    own[edges](*(p for f in planes for p in f), out=g[1])
                     spent[i] += time.time() - t
-                    idle.put(f)
+                    store.done(numbers)
                 with news:
-                    done[n] = g if f is not None else None
+                    done[n] = (g, count) if group is not None else None
                     news.notify()
-                if f is None:
+                if group is None:
                     return
 
         def guard(f, *args):
@@ -228,27 +265,29 @@ class Job:
         workers = [threading.Thread(target=guard, args=(read,))] + [threading.Thread(target=guard, args=(work, i)) for i in range(threads)]
         for t in workers:
             t.start()
-        frames = 0
+        turn = frames = 0
         try:
             while True:
                 with news:
-                    news.wait_for(lambda: frames in done or errors)
+                    news.wait_for(lambda: turn in done or errors)
                     if errors:
                         break
-                    g = done.pop(frames)
-                if g is None:
+                    got = done.pop(turn)
+                if got is None:
                     break
-                _drain(enc.stdin, g[0])
-                frames += 1
+                g, count = got
+                _drain(enc.stdin, g[0][:count * size])
+                turn += 1
+                frames += count
                 free.put(g)
         except BrokenPipeError:  # it has what it wants (-t, -frames:v), or it failed: its exit code says so
             stop.set()
         early = stop.is_set()
         if early:
             dec.kill()
-            idle.put(_frame(kernels[0].inputs))
-            for _ in kernels:
-                free.put(_frame(kernels[0].outputs))
+            room.release()
+            for _ in range(threads):
+                free.put(_frame(outputs))
         try:
             enc.stdin.close()
         except BrokenPipeError:
@@ -262,6 +301,41 @@ class Job:
         if codes[1] or (codes[0] and not early):
             raise ValueError(f"ffmpeg failed: decoder {codes[0]}, encoder {codes[1]}")
         return frames, time.time() - start, sum(spent)
+
+
+class _Store:
+    """The frames of the video that are still needed, by their numbers. The memory of the others is used again."""
+
+    def __init__(self, shapes):
+        self.shapes, self.frames, self.users, self.spare, self.kept, self.lock = shapes, {}, {}, [], 0, threading.Lock()
+
+    def new(self, n):
+        with self.lock:
+            self.frames[n] = f = self.spare.pop() if self.spare else _frame(self.shapes)
+            self.users[n] = 0
+        return f
+
+    def use(self, numbers):
+        with self.lock:
+            for n in numbers:
+                self.users[n] += 1
+            return [self.frames[n][1] for n in numbers]
+
+    def done(self, numbers):
+        with self.lock:
+            for n in numbers:
+                self.users[n] -= 1
+            self._sweep()
+
+    def drop(self, below):
+        """The reader will not ask for frames before this one any more."""
+        with self.lock:
+            self.kept = below
+            self._sweep()
+
+    def _sweep(self):
+        for n in [n for n in self.frames if n < self.kept and not self.users[n]]:
+            self.spare.append(self.frames.pop(n))
 
 
 def _without(args, names):
