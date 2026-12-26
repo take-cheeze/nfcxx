@@ -115,6 +115,7 @@ const SendRow kSendRows[] = {
     {"scrub", 0, 0, 1, "mrbbc_str_scrub", "rron", 0, ' '},
     {"scrub!", 0, 0, 1, "mrbbc_str_scrub_bang", "rron", 0, 'u'},
     {"setbyte", 0, 2, 2, "mrbbc_str_setbyte", "rr12", 0, ' '},
+    {"bytesplice", 0, 3, 3, "mrbbc_str_bytesplice", "rr123", 0, ' '},
     {"instance_eval", 1, 0, 0, "mrbbc_instance_eval", "rrb", 0, 'b'},
     {"then yield_self", 1, 0, 0, "mrbbc_then", "rrb", 0, 'b'},
     // (a break takes loop's value, any other pending exit passes through)

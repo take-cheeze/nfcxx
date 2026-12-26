@@ -153,5 +153,48 @@ for args in "-Wl,--gc-sections,--build-id,-Map=out.map,--hash-style=both gc.o" "
   same_bytes $args
 done
 
+# --sysroot: -L=DIR and a script's absolute names are inside it
+mkdir -p root/lib; echo 'int in_root = 1;' > in-root.c; gcc -c in-root.c && ar rcs root/lib/libreal.a in-root.o; echo 'GROUP ( /lib/libreal.a )' > root/lib/libscript.a
+echo 'extern int in_root; void _start(void) { in_root++; }' > use-root.c; gcc -fno-pic -c use-root.c
+ruby "$repo/scripts/nfld.rb" -o rooted use-root.o --sysroot="$work/root" -L=/lib -lscript && says "--sysroot" "in_root" sh -c "nm rooted | sed -n 's/.* D //p' | grep in_root"
+echo 'V { extern "C++" { "f(int)"; }; };' > cxx.map; refuses 'extern "C++" is not supported' -shared --version-script=cxx.map in-root.o
+
+# other compilers' own ways to call a linker, where they are installed: rustc (a cdylib has a version script), Go with cgo
+if command -v rustc > /dev/null; then
+  cat > r.rs <<'END'
+use std::{collections::HashMap, panic, thread};
+fn main() {
+    let mut m = HashMap::new();
+    for w in "a b a c".split(' ') { *m.entry(w).or_insert(0) += 1; }
+    let sum: i32 = (0..4).map(|i| thread::spawn(move || i * i)).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).sum();
+    panic::set_hook(Box::new(|_| {}));
+    println!("{} {} {}", m["a"], sum, panic::catch_unwind(|| { panic!("boom") }).is_err());
+}
+END
+  echo '#[no_mangle] pub extern "C" fn twice(x: i32) -> i32 { format!("{}", x).len() as i32 + x * 2 }' > rl.rs
+  printf '#include <stdio.h>\nint twice(int); int main(void) { printf("%%d\\n", twice(21)); return 0; }\n' > userl.c
+  rust=(-C linker=gcc -C "link-arg=-B$repo/scripts/nfld-bin" -C link-self-contained=no)
+  rustc -O r.rs -o rprog "${rust[@]}" 2> err && says "a Rust program" "2 14 true" ./rprog || { bad "rustc"; head -5 err; }
+  rustc --crate-type cdylib rl.rs -o librl.so "${rust[@]}" 2> err && gcc "${nfld[@]}" -o userl userl.c -L. -lrl -Wl,-rpath,'$ORIGIN' &&
+    says "a Rust cdylib" "44" ./userl && says "what it exports" "twice" sh -c "nm -D --defined-only librl.so | sed 's/.* //'" || { bad "rustc --crate-type cdylib"; head -5 err; }
+fi
+if command -v go > /dev/null; then
+  mkdir -p gomod gocache; cat > gomod/main.go <<'END'
+package main
+
+// static int add(int a, int b) { return a + b; }
+import "C"
+import "fmt"
+
+func main() {
+	c := make(chan int)
+	go func() { c <- int(C.add(2, 3)) }()
+	fmt.Println("go", <-c)
+}
+END
+  echo 'module x' > gomod/go.mod
+  (cd gomod && go build -ldflags "-linkmode=external -extldflags '-B $repo/scripts/nfld-bin'" -o ../goprog .) 2> err && says "a Go program with cgo" "go 5" ./goprog || { bad "go build"; head -5 err; }
+fi
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -25,6 +25,24 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   models (`TLSGD`, `TLSLD`) become local-exec in a program, or initial-exec for a library's variable; a shared library keeps them.
 - IFUNCs through a PLT entry each and `IRELATIVE` relocations, in a static program between `__rela_iplt_start` and `__rela_iplt_end`.
 - Read-only, code and data segments, RELRO, a symbol table, debug information as it comes; `-s`, `-S`.
+- Thin archives, and debug sections compressed with zlib (`Nfld::Inflate`, as mrbbc's runtime has no Zlib).
+
+rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
+
+## Options that builds use
+
+- `--gc-sections`, `--print-gc-sections`: a section stays when the entry, `-u`, a name that other files can see, a constructor, a note
+  or a retained section (`__attribute__((retain))`) reaches it through relocations. A function's `.eh_frame` record and its
+  exception table live and go with it, a COMDAT group goes as a whole, and `__start_NAME` keeps every section `NAME`
+  (`-z start-stop-gc`: it does not). Debug information does not keep anything; what it says about a dropped function becomes 0.
+- `--version-script`: hidden names, versions with the ones they follow (`.gnu.version_d`), `.symver`'s `name@V` and `name@@V`. Patterns of
+  C++ names as they are written (`extern "C++"`) are refused.
+- `--dynamic-list`, `--export-dynamic-symbol`, `--exclude-libs`.
+- `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
+  `--warn-unresolved-symbols` (such a name is 0).
+- `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
+- `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
+- TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
 
 ## Dynamic linking
 
@@ -41,11 +59,10 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
 
 ## What it does not do
 
-An error: `-r`, linker, version and dynamic list scripts (a library's own symbols have no versions), `--exclude-libs`, `--defsym`,
-`--wrap`, other machines, compressed debug sections, LTO objects, `TLSDESC`, relocations of read-only sections (`-z notext`).
+An error: `-r`, linker scripts, other machines, debug sections compressed with zstd, LTO objects, relocations of read-only sections
+(`-z notext`), objects of more than 65279 sections.
 
-Accepted and ignored: `--gc-sections` (the output is larger), `--build-id`, `-O`, `--hash-style` (always `gnu`),
-`--compress-debug-sections`. Equal strings are not merged. A name that a shared library needs and no input has is not reported.
+Accepted and ignored: `-O`, `--compress-debug-sections` (the output is larger), `--icf=safe`. Equal strings are not merged. A name that a shared library needs and no input has is not reported.
 
 `gcc -fuse-ld=` takes a fixed list of names, so nfcxx's `NFCXX_LD` cannot select nfld with gcc as its linker driver.
 
@@ -65,7 +82,7 @@ program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9 million relocations, 
 | nfld, native | 0.48 s | 0.031 s |
 | nfld, Ruby 3.3 | 2.13 s | 0.13 s |
 
-One thread of mold is five times as fast as nfld on the large program, so threads are not what nfld lacks first. Of its time about
+@@SPEED@@One thread of mold is five times as fast as nfld on the large program, so threads are not what nfld lacks first. Of its time about
 half is applying relocations, 95% of which are debug information's `R_X86_64_64` and `R_X86_64_32`, and a quarter is reading the
 inputs into Strings of its own (mold and lld map the files). A relocation's bytes are stored one at a time (`Linker#put32`,
 `put64`), each with the tests of `String#setbyte`.

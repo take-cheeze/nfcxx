@@ -2263,6 +2263,19 @@ Integers, the index is in range, the String is neither frozen nor static (bits 2
 Every other case, and every error, is `mrbbc_str_setbyte`'s. A method of the program named `setbyte` is found before this code, as
 for the call. The size builds (`--compact`) keep the call.
 
+**A packed Integer stored in place** (WORD_STORE, `word_store`). In `s.bytesplice(at, 4, [v].pack("V"))` the ARRAY, the STRING, the `pack` and
+the `bytesplice` are four instructions in a row whose temporaries nothing else sees. Before the ARRAY, `mrbbc_str_store` tries to
+store the little-endian word (`V`, `L<`, `l<`: 4 bytes; `Q<`, `q<`: 8); when it did, the code goes past the `bytesplice`, whose value, the
+String, is already in its register. It stores only in a binary String that owns its bytes and is not frozen, at a place wholly
+inside, with a length equal to the format's size and an Integer that is no Bignum. Anything else is left to the four instructions,
+which are lowered as anywhere, so an error is the calls' own. The rule holds when `pack` and `bytesplice` are the core's
+(`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
+never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
+
+A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
+scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
+while it runs, as a mapping would show the change (or fault past the end of a file that was cut).
+
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.
 

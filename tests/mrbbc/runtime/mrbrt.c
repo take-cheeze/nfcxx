@@ -34276,12 +34276,32 @@ static void host_put_bytes(int fd, const char *p, long len) {
 /* The rest of fd as a String in dst. size is the file's size when known (else -1): the bytes are then read straight into a
  * String of that size, so a whole-file read holds one copy of the file rather than a doubling buffer and a String made from
  * it (a small heap's largest blocks); bytes past it, a file that grew, take the buffered path. */
+#if defined(MRBBC_MAP_READS) && defined(__linux__)
+/* -DMRBBC_MAP_READS=1, for a program whose large input files do not change while it runs (a linker): the String of a whole
+ * file of 1 MiB or more is the file mapped into memory, which is neither copied nor unmapped before the end. The bytes of the
+ * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other. */
+static int host_map(MV *dst, int fd, long long size) {
+  void *m;
+  if (size < 1048576 || size > (long long)(UINT32_MAX - sizeof(MStr) - 1) || size % sysconf(_SC_PAGESIZE) == 0) return 0;
+  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+  if (m == MAP_FAILED) return 0;
+  rc_fput(dst, new_str_static_value((const char *)m, (long)size));
+  return 1;
+}
+#endif
 static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   Buf b = BUF_INIT;
   char chunk[HOST_READ_CHUNK];
   long n = 0, got = 0;
   int closed = 0;
   MStr *s = NULL;
+#if defined(MRBBC_MAP_READS) && defined(__linux__)
+  if (owned && host_map(dst, fd, size)) {
+    closed = mrbbc_uv_close(fd);
+    if (closed < 0) host_error(closed);
+    return;
+  }
+#endif
   if (size > 0 && size <= (long long)(UINT32_MAX - sizeof(MStr) - 1) && (unsigned long long)size <= (unsigned long long)LONG_MAX) {
     s = new_str_storage((long)size);  /* (exactly the file's bytes and the NUL) */
     s->len = 0;
@@ -34310,6 +34330,13 @@ static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   buf_release(&b);
 }
 static void host_read(MV *dst, int fd, int owned) { host_read_sized(dst, fd, owned, -1); }
+/* The file at path, open at its start on fd, which is closed */
+static void host_read_whole(MV *dst, int fd, const char *path) {
+  long long size = -1;
+  int kind = 0;
+  if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
+  host_read_sized(dst, fd, 1, size);
+}
 
 /* owned 1: the descriptor is closed after the write; 2: it is an IO's (a pipe's, say), whose reader may be gone (Errno::EPIPE) */
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
@@ -34881,13 +34908,10 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
   {
-    long long size = -1;
-    int kind = 0;
-    if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
     mrbbc_gc_enter(&frame, roots, 6);
     rc_fput(&roots[0], args[0]);
     rc_fput(&roots[1], *blk);
-    host_read_sized(&roots[2], fd, 1, size);
+    host_read_whole(&roots[2], fd, path);
     if (bom && str_of(&roots[2])->len >= 3 && memcmp(str_of(&roots[2])->p, "\xef\xbb\xbf", 3) == 0)
       rc_fput(&roots[2], new_str_value(str_of(&roots[2])->p + 3, str_of(&roots[2])->len - 3));
   }
@@ -36880,7 +36904,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
     if (is_file && (strcmp(name, "read") == 0 || strcmp(name, "binread") == 0) && argc == 1) {
       fd = mrbbc_uv_open(path, 0);
       if (fd < 0) host_open_error(fd, path);
-      host_read(dst, fd, 1);
+      host_read_whole(dst, fd, path);
       if (bin) str_of(dst)->enc = MRBBC_ENC_BINARY; /* binread's String is ASCII-8BIT */
     } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) && argc == 2) {
       rc_fput(&roots[2], to_s_string(&roots[2])); /* (before the destination is opened, which truncates it) */
@@ -48709,6 +48733,72 @@ static void str_replace_bytes(const MV *recv, long at, long count, const MV *val
   mrbbc_str_resize(&roots[0], total);
   memcpy(str_of(&roots[0])->p, out->p, (size_t)total);
   mrbbc_gc_leave(&frame);
+}
+
+/* String#bytesplice(start, length, replacement): the String itself (CRuby's; the forms with a Range or a part of the replacement are not lowered) */
+static int splice_inside_char(const MStr *s, long at) {
+  return s->enc == MRBBC_ENC_UTF8 && at > 0 && at < s->len && ((unsigned char)s->p[at] & 0xC0) == 0x80;
+}
+void mrbbc_str_bytesplice(MV *dst, const MV *recv, const MV *at, const MV *count, const MV *value) {
+  long long i, n;
+  const MStr *s, *v;
+  char msg[96];
+  if (tag_of(recv) != MRBBC_STR) no_method("bytesplice", recv);
+  value = conv_arg(value, MRBBC_STR);
+  i = str_to_index(at);
+  n = str_to_index(count);
+  s = str_of(recv);
+  v = str_of(value);
+  if (n < 0) {
+    snprintf(msg, sizeof msg, "negative length %lld", n);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (i < -(long long)s->len || i > s->len) {
+    snprintf(msg, sizeof msg, "index %lld out of string", i);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (i < 0) i += s->len;
+  if (n > s->len - i) n = s->len - i;
+  if (splice_inside_char(s, (long)i) || splice_inside_char(s, (long)(i + n))) {
+    snprintf(msg, sizeof msg, "offset %lld does not land on character boundary", splice_inside_char(s, (long)i) ? i : i + n);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (s->enc != v->enc && !str_ascii_only(v)) mrbbc_raise("NotImplementedError", "bytesplice of a String with another encoding is not lowered yet");
+  if (v->len - n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
+  check_mutable(recv);
+  {
+    MV self = *recv;
+    str_replace_bytes(recv, (long)i, (long)n, value);
+    rc_fput(dst, self);
+  }
+}
+/* WORD_STORE: a[0].bytesplice(a[1], a[2], [a[3]].pack(...)) for a little-endian Integer of size bytes (V, L<, l<, Q<, q<),
+ * with neither the Array nor the String made. 1 when it was done: a[0] is a binary String that owns its bytes, the Integers
+ * are not Bignums and the place is all inside it. Any other case, and every error, is the calls'. */
+int mrbbc_str_store(const MV *a, int size) {
+  MStr *s;
+  unsigned char *p;
+  int64_t at;
+  uint64_t v;
+  if (!is_str(a) || tag_of(a + 1) != MRBBC_INT || tag_of(a + 2) != MRBBC_INT || tag_of(a + 3) != MRBBC_INT) return 0;
+  s = str_of(a);
+  if (HDR(s)->frozen || HDR(s)->stack || str_borrowed(s) || s->sub || s->enc != MRBBC_ENC_BINARY || int_of(a + 2) != size) return 0;
+  at = int_of(a + 1);
+  if (at < 0 || at > (int64_t)s->len - size) return 0;
+  v = (uint64_t)int_of(a + 3);
+  p = (unsigned char *)s->p + at;
+  s->ascii_len = 0;
+  p[0] = (unsigned char)v;
+  p[1] = (unsigned char)(v >> 8);
+  p[2] = (unsigned char)(v >> 16);
+  p[3] = (unsigned char)(v >> 24);
+  if (size == 8) {
+    p[4] = (unsigned char)(v >> 32);
+    p[5] = (unsigned char)(v >> 40);
+    p[6] = (unsigned char)(v >> 48);
+    p[7] = (unsigned char)(v >> 56);
+  }
+  return 1;
 }
 
 /* String#[]=(start, length, replacement), in characters */

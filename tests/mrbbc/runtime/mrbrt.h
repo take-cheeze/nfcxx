@@ -794,6 +794,7 @@ void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opt
 void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
+void mrbbc_str_bytesplice(MV *dst, const MV *recv, const MV *at, const MV *count, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
 enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED, MRBBC_S_PRIVATE_METHOD_DEFINED,
@@ -1070,6 +1071,7 @@ int mrbbc_slice_at(MV *a, int exclude);
  * not frozen, to append). mrbbc_strcat_lit is mrbbc_strcat of the literal. */
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
+int mrbbc_str_store(const MV *a, int size);
 int mrbbc_add_lit(MV *a, const char *p, long n);
 /* a[0] + a[1] of two Strings of one encoding or of two Arrays, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
  * else 0 with nothing done. */

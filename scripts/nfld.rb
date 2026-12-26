@@ -2308,15 +2308,11 @@ module Nfld
     end
 
     def put32(out, at, v)
-      out.setbyte(at, v & 255)
-      out.setbyte(at + 1, v >> 8 & 255)
-      out.setbyte(at + 2, v >> 16 & 255)
-      out.setbyte(at + 3, v >> 24 & 255)
+      out.bytesplice(at, 4, [v].pack("V")) # (one store when mrbbc compiles it: WORD_STORE)
     end
 
     def put64(out, at, v)
-      put32(out, at, v & 0xffffffff)
-      put32(out, at + 4, v >> 32 & 0xffffffff)
+      out.bytesplice(at, 8, [v].pack("Q<"))
     end
 
     def put_bytes(out, at, bytes) = bytes.each_with_index { |b, i| out.setbyte(at + i, b) unless b.nil? }
