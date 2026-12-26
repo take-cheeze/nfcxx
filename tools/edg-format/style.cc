@@ -1,0 +1,542 @@
+#include "style.h"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+
+namespace edgfmt {
+
+static std::string to_lower(std::string s) {
+  for (char &c : s) c = (char)std::tolower((unsigned char)c);
+  return s;
+}
+
+static std::string trim(const std::string &s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace((unsigned char)s[a])) a++;
+  size_t b = s.size();
+  while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
+  return s.substr(a, b - a);
+}
+
+static bool file_exists(const std::string &path) {
+  struct stat st;
+  return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void add_default_statement_macros(FormatStyle &out) {
+  static const char *kDefault[] = {
+      "BEGIN_EDG_NAMESPACE", "END_EDG_NAMESPACE", "USING_NAMESPACE_EDG",
+      "EXTERN_C_BEGIN",      "EXTERN_C_END",      "Q_OBJECT",
+      "Q_GADGET",            "Q_NAMESPACE",       "MRB_BEGIN_DECL",
+      "MRB_END_DECL",
+  };
+  for (const char *m : kDefault) out.statement_macros.insert(m);
+}
+
+bool get_predefined_style(const std::string &name, FormatStyle &out) {
+  std::string low = to_lower(name);
+  out = FormatStyle{};
+  add_default_statement_macros(out);
+  if (low == "llvm") {
+    out.based_on_style = "LLVM";
+    out.indent_width = 2;
+    out.continuation_indent_width = 4;
+    out.column_limit = 80;
+    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.break_before_braces = BraceBreakingStyle::Attach;
+    return true;
+  }
+  if (low == "google") {
+    out.based_on_style = "Google";
+    out.indent_width = 2;
+    out.continuation_indent_width = 4;
+    out.column_limit = 80;
+    out.access_modifier_offset = -1;
+    out.indent_case_labels = true;
+    out.pointer_alignment = PointerAlignmentStyle::Left;
+    out.break_before_braces = BraceBreakingStyle::Attach;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    return true;
+  }
+  if (low == "chromium") {
+    get_predefined_style("Google", out);
+    out.based_on_style = "Chromium";
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    return true;
+  }
+  if (low == "mozilla") {
+    out.based_on_style = "Mozilla";
+    out.indent_width = 2;
+    out.continuation_indent_width = 2;
+    out.column_limit = 80;
+    out.pointer_alignment = PointerAlignmentStyle::Left;
+    out.break_before_braces = BraceBreakingStyle::Linux;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    return true;
+  }
+  if (low == "webkit") {
+    out.based_on_style = "WebKit";
+    out.indent_width = 4;
+    out.continuation_indent_width = 4;
+    out.column_limit = 0;
+    out.pointer_alignment = PointerAlignmentStyle::Left;
+    out.break_before_braces = BraceBreakingStyle::Linux;
+    out.break_before_binary_operators = BinaryOperatorBreakStyle::All;
+    out.namespace_indentation = NamespaceIndentationKind::Inner;
+    return true;
+  }
+  if (low == "microsoft") {
+    out.based_on_style = "Microsoft";
+    out.indent_width = 4;
+    out.continuation_indent_width = 4;
+    out.column_limit = 120;
+    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.break_before_braces = BraceBreakingStyle::Allman;
+    return true;
+  }
+  if (low == "gnu") {
+    out.based_on_style = "GNU";
+    out.indent_width = 2;
+    out.continuation_indent_width = 4;
+    out.column_limit = 79;
+    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.break_before_braces = BraceBreakingStyle::GNU;
+    out.space_before_parens = SpaceBeforeParensStyle::Always;
+    out.break_before_binary_operators = BinaryOperatorBreakStyle::All;
+    return true;
+  }
+  if (low == "nfcxx") {
+    /* Matches nfcxx's C/C++ style in be/ and lib/: 2-space indent, 120-col limit,
+       right-aligned pointers, Linux braces (new line before { on functions, attached
+       on control statements), aligned trailing comments, no include reordering. */
+    out.based_on_style = "nfcxx";
+    out.indent_width = 2;
+    out.continuation_indent_width = 2;
+    out.column_limit = 120;
+    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.break_before_braces = BraceBreakingStyle::Linux;
+    out.indent_case_labels = true;
+    out.align_trailing_comments = true;
+    out.spaces_before_trailing_comments = 2;
+    out.sort_includes = IncludeSortStyle::Never;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::WithoutElse;
+    out.allow_short_blocks_on_a_single_line = ShortBlockStyle::Empty;
+    return true;
+  }
+  if (low == "rmc") {
+    /* Matches rmc / mrbbc C/mruby style: 2-space indent, 100-col limit,
+       right-aligned pointers, attached braces, no include reordering. */
+    out.based_on_style = "rmc";
+    out.indent_width = 2;
+    out.continuation_indent_width = 2;
+    out.column_limit = 100;
+    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.break_before_braces = BraceBreakingStyle::Attach;
+    out.indent_case_labels = false;
+    out.sort_includes = IncludeSortStyle::Never;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Empty;
+    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::WithoutElse;
+    out.allow_short_blocks_on_a_single_line = ShortBlockStyle::Empty;
+    return true;
+  }
+  return false;
+}
+
+static bool parse_bool(const std::string &v, bool &out) {
+  std::string low = to_lower(v);
+  if (low == "true" || low == "yes" || low == "1") {
+    out = true;
+    return true;
+  }
+  if (low == "false" || low == "no" || low == "0") {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
+static bool apply_kv(const std::string &key, const std::string &val,
+                     FormatStyle &s, std::string &err) {
+  std::string v = trim(val);
+  if (v.size() >= 2 && ((v.front() == '\'' && v.back() == '\'') ||
+                        (v.front() == '"' && v.back() == '"'))) {
+    v = v.substr(1, v.size() - 2);
+  }
+  if (key == "BasedOnStyle") {
+    if (!get_predefined_style(v, s)) {
+      err = "Unknown BasedOnStyle: " + v;
+      return false;
+    }
+    return true;
+  }
+  if (key == "IndentWidth") {
+    s.indent_width = std::max(0, std::stoi(v));
+    return true;
+  }
+  if (key == "TabWidth") {
+    s.tab_width = std::max(1, std::stoi(v));
+    return true;
+  }
+  if (key == "ContinuationIndentWidth") {
+    s.continuation_indent_width = std::max(0, std::stoi(v));
+    return true;
+  }
+  if (key == "ColumnLimit") {
+    s.column_limit = std::max(0, std::stoi(v));
+    return true;
+  }
+  if (key == "AccessModifierOffset") {
+    s.access_modifier_offset = std::stoi(v);
+    return true;
+  }
+  if (key == "MaxEmptyLinesToKeep") {
+    s.max_empty_lines_to_keep = std::max(0, std::stoi(v));
+    return true;
+  }
+  if (key == "UseTab") {
+    std::string low = to_lower(v);
+    if (low == "never") s.use_tab = UseTabStyle::Never;
+    else if (low == "forindentation" || low == "forcontinuationandindentation")
+      s.use_tab = UseTabStyle::ForIndentation;
+    else if (low == "always") s.use_tab = UseTabStyle::Always;
+    return true;
+  }
+  if (key == "BreakBeforeBraces") {
+    std::string low = to_lower(v);
+    if (low == "attach" || low == "mozilla") s.break_before_braces = BraceBreakingStyle::Attach;
+    else if (low == "allman") s.break_before_braces = BraceBreakingStyle::Allman;
+    else if (low == "linux" || low == "webkit") s.break_before_braces = BraceBreakingStyle::Linux;
+    else if (low == "stroustrup") s.break_before_braces = BraceBreakingStyle::Stroustrup;
+    else if (low == "gnu") s.break_before_braces = BraceBreakingStyle::GNU;
+    return true;
+  }
+  if (key == "PointerAlignment") {
+    std::string low = to_lower(v);
+    if (low == "left") s.pointer_alignment = PointerAlignmentStyle::Left;
+    else if (low == "right") s.pointer_alignment = PointerAlignmentStyle::Right;
+    else if (low == "middle") s.pointer_alignment = PointerAlignmentStyle::Middle;
+    return true;
+  }
+  if (key == "SpaceBeforeParens") {
+    std::string low = to_lower(v);
+    if (low == "never") s.space_before_parens = SpaceBeforeParensStyle::Never;
+    else if (low == "always") s.space_before_parens = SpaceBeforeParensStyle::Always;
+    else s.space_before_parens = SpaceBeforeParensStyle::ControlStatements;
+    return true;
+  }
+  if (key == "NamespaceIndentation") {
+    std::string low = to_lower(v);
+    if (low == "none") s.namespace_indentation = NamespaceIndentationKind::None;
+    else if (low == "inner") s.namespace_indentation = NamespaceIndentationKind::Inner;
+    else if (low == "all") s.namespace_indentation = NamespaceIndentationKind::All;
+    return true;
+  }
+  if (key == "SortIncludes") {
+    std::string low = to_lower(v);
+    if (low == "never" || low == "false") s.sort_includes = IncludeSortStyle::Never;
+    else if (low == "caseinsensitive") s.sort_includes = IncludeSortStyle::CaseInsensitive;
+    else s.sort_includes = IncludeSortStyle::CaseSensitive;
+    return true;
+  }
+  if (key == "AllowShortFunctionsOnASingleLine") {
+    std::string low = to_lower(v);
+    if (low == "none") s.allow_short_functions_on_a_single_line = ShortFunctionStyle::None;
+    else if (low == "empty") s.allow_short_functions_on_a_single_line = ShortFunctionStyle::Empty;
+    else if (low == "inline" || low == "inlineonly")
+      s.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    else s.allow_short_functions_on_a_single_line = ShortFunctionStyle::All;
+    return true;
+  }
+  if (key == "AllowShortIfStatementsOnASingleLine") {
+    std::string low = to_lower(v);
+    if (low == "never" || low == "false")
+      s.allow_short_if_statements_on_a_single_line = ShortIfStyle::Never;
+    else if (low == "withoutelse")
+      s.allow_short_if_statements_on_a_single_line = ShortIfStyle::WithoutElse;
+    else
+      s.allow_short_if_statements_on_a_single_line = ShortIfStyle::Always;
+    return true;
+  }
+  if (key == "AllowShortBlocksOnASingleLine") {
+    std::string low = to_lower(v);
+    if (low == "never" || low == "false")
+      s.allow_short_blocks_on_a_single_line = ShortBlockStyle::Never;
+    else if (low == "empty")
+      s.allow_short_blocks_on_a_single_line = ShortBlockStyle::Empty;
+    else
+      s.allow_short_blocks_on_a_single_line = ShortBlockStyle::Always;
+    return true;
+  }
+  if (key == "BreakBeforeBinaryOperators") {
+    std::string low = to_lower(v);
+    if (low == "none") s.break_before_binary_operators = BinaryOperatorBreakStyle::None;
+    else if (low == "nonassignment")
+      s.break_before_binary_operators = BinaryOperatorBreakStyle::NonAssignment;
+    else
+      s.break_before_binary_operators = BinaryOperatorBreakStyle::All;
+    return true;
+  }
+  if (key == "IndentCaseLabels") {
+    parse_bool(v, s.indent_case_labels);
+    return true;
+  }
+  if (key == "SpaceAfterCStyleCast") {
+    parse_bool(v, s.space_after_c_style_cast);
+    return true;
+  }
+  if (key == "SpaceInEmptyParentheses") {
+    parse_bool(v, s.space_in_empty_parentheses);
+    return true;
+  }
+  if (key == "SpacesInParentheses") {
+    parse_bool(v, s.spaces_in_parentheses);
+    return true;
+  }
+  if (key == "SpacesInAngles") {
+    parse_bool(v, s.spaces_in_angles);
+    return true;
+  }
+  if (key == "AlignAfterOpenBracket") {
+    std::string low = to_lower(v);
+    s.align_after_open_bracket = (low != "dontalign" && low != "false");
+    return true;
+  }
+  if (key == "AlignTrailingComments") {
+    std::string low = to_lower(v);
+    s.align_trailing_comments = (low != "false" && low != "never");
+    return true;
+  }
+  if (key == "SpacesBeforeTrailingComments") {
+    s.spaces_before_trailing_comments = std::max(1, std::stoi(v));
+    return true;
+  }
+  if (key == "StatementMacros") {
+    /* Inline list: [FOO, BAR] */
+    if (v.size() >= 2 && v.front() == '[' && v.back() == ']') {
+      std::string inner = v.substr(1, v.size() - 2);
+      size_t pos = 0;
+      while (pos < inner.size()) {
+        size_t c = inner.find(',', pos);
+        std::string item = trim(c == std::string::npos ? inner.substr(pos)
+                                                       : inner.substr(pos, c - pos));
+        if (item.size() >= 2 && ((item.front() == '\'' && item.back() == '\'') ||
+                                 (item.front() == '"' && item.back() == '"'))) {
+          item = item.substr(1, item.size() - 2);
+        }
+        if (!item.empty()) s.statement_macros.insert(item);
+        pos = (c == std::string::npos) ? inner.size() : c + 1;
+      }
+    }
+    return true;
+  }
+  if (key == "IndentPPDirectives") {
+    std::string low = to_lower(v);
+    s.indent_pp_directives = (low != "none" && low != "false");
+    return true;
+  }
+  /* Ignore unknown clang-format keys gracefully so real-world .clang-format
+     files (e.g. 3rd/mir/.clang-format) work out of the box. */
+  return true;
+}
+
+bool parse_style_yaml(const std::string &text, FormatStyle &style, std::string &err) {
+  std::string t = trim(text);
+  if (t.empty()) return true;
+
+  /* Inline JSON/YAML flow mapping: {BasedOnStyle: LLVM, IndentWidth: 4} */
+  if (t.front() == '{' && t.back() == '}') {
+    std::string body = t.substr(1, t.size() - 2);
+    size_t pos = 0;
+    while (pos < body.size()) {
+      size_t comma = body.find(',', pos);
+      std::string item = (comma == std::string::npos) ? body.substr(pos)
+                                                      : body.substr(pos, comma - pos);
+      pos = (comma == std::string::npos) ? body.size() : comma + 1;
+      item = trim(item);
+      if (item.empty()) continue;
+      size_t colon = item.find(':');
+      if (colon == std::string::npos) continue;
+      std::string k = trim(item.substr(0, colon));
+      std::string v = trim(item.substr(colon + 1));
+      if (!apply_kv(k, v, style, err)) return false;
+    }
+    return true;
+  }
+
+  /* Line-oriented YAML (.clang-format) */
+  std::istringstream iss(text);
+  std::string line;
+  std::string active_list_key;
+  while (std::getline(iss, line)) {
+    /* Strip comments */
+    size_t hash = line.find('#');
+    if (hash != std::string::npos) line = line.substr(0, hash);
+    std::string trimmed = trim(line);
+    if (trimmed.empty() || trimmed == "---" || trimmed == "...") continue;
+    /* YAML list items under e.g. StatementMacros: */
+    if (trimmed.front() == '-') {
+      if (active_list_key == "StatementMacros") {
+        std::string item = trim(trimmed.substr(1));
+        if (item.size() >= 2 && ((item.front() == '\'' && item.back() == '\'') ||
+                                 (item.front() == '"' && item.back() == '"'))) {
+          item = item.substr(1, item.size() - 2);
+        }
+        if (!item.empty()) style.statement_macros.insert(item);
+      }
+      continue;
+    }
+    size_t colon = trimmed.find(':');
+    if (colon == std::string::npos) continue;
+    std::string k = trim(trimmed.substr(0, colon));
+    std::string v = trim(trimmed.substr(colon + 1));
+    if (v.empty()) {
+      active_list_key = k;
+      continue;
+    }
+    active_list_key.clear();
+    if (!apply_kv(k, v, style, err)) return false;
+  }
+  return true;
+}
+
+static bool find_config_file(const std::string &filename, std::string &found_path) {
+  std::string dir = filename;
+  size_t slash = dir.find_last_of('/');
+  if (slash == std::string::npos) {
+    dir = ".";
+  } else if (slash == 0) {
+    dir = "/";
+  } else {
+    dir = dir.substr(0, slash);
+  }
+
+  /* Canonicalize starting directory if possible */
+  char *rp = realpath(dir.c_str(), nullptr);
+  if (rp) {
+    dir = rp;
+    free(rp);
+  }
+
+  for (;;) {
+    std::string cand1 = dir + "/.clang-format";
+    if (file_exists(cand1)) {
+      found_path = cand1;
+      return true;
+    }
+    std::string cand2 = dir + "/_clang-format";
+    if (file_exists(cand2)) {
+      found_path = cand2;
+      return true;
+    }
+    if (dir == "/" || dir.empty() || dir == ".") break;
+    size_t p = dir.find_last_of('/');
+    if (p == std::string::npos) break;
+    dir = (p == 0) ? "/" : dir.substr(0, p);
+  }
+  return false;
+}
+
+bool resolve_style(const std::string &style_arg, const std::string &fallback_style,
+                   const std::string &filename, FormatStyle &out, std::string &err) {
+  if (!get_predefined_style(fallback_style.empty() ? "LLVM" : fallback_style, out)) {
+    err = "Unknown fallback style: " + fallback_style;
+    return false;
+  }
+  if (style_arg.empty() || style_arg == "file") {
+    std::string cfg;
+    if (find_config_file(filename.empty() ? "." : filename, cfg)) {
+      std::ifstream ifs(cfg);
+      std::stringstream ss;
+      ss << ifs.rdbuf();
+      return parse_style_yaml(ss.str(), out, err);
+    }
+    return true;
+  }
+  if (style_arg.rfind("file:", 0) == 0) {
+    std::string cfg = style_arg.substr(5);
+    std::ifstream ifs(cfg);
+    if (!ifs) {
+      err = "Cannot open style file: " + cfg;
+      return false;
+    }
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    return parse_style_yaml(ss.str(), out, err);
+  }
+  if (style_arg.front() == '{') {
+    return parse_style_yaml(style_arg, out, err);
+  }
+  if (get_predefined_style(style_arg, out)) {
+    return true;
+  }
+  err = "Unknown style: " + style_arg;
+  return false;
+}
+
+std::string dump_style_yaml(const FormatStyle &s) {
+  std::ostringstream os;
+  os << "---\n";
+  os << "BasedOnStyle: " << s.based_on_style << "\n";
+  os << "IndentWidth: " << s.indent_width << "\n";
+  os << "TabWidth: " << s.tab_width << "\n";
+  os << "ContinuationIndentWidth: " << s.continuation_indent_width << "\n";
+  os << "ColumnLimit: " << s.column_limit << "\n";
+  os << "AccessModifierOffset: " << s.access_modifier_offset << "\n";
+  os << "MaxEmptyLinesToKeep: " << s.max_empty_lines_to_keep << "\n";
+  os << "UseTab: "
+     << (s.use_tab == UseTabStyle::Never
+             ? "Never"
+             : (s.use_tab == UseTabStyle::Always ? "Always" : "ForIndentation"))
+     << "\n";
+  os << "BreakBeforeBraces: "
+     << (s.break_before_braces == BraceBreakingStyle::Attach
+             ? "Attach"
+             : (s.break_before_braces == BraceBreakingStyle::Allman
+                    ? "Allman"
+                    : (s.break_before_braces == BraceBreakingStyle::Linux
+                           ? "Linux"
+                           : (s.break_before_braces == BraceBreakingStyle::Stroustrup
+                                  ? "Stroustrup"
+                                  : "GNU"))))
+     << "\n";
+  os << "PointerAlignment: "
+     << (s.pointer_alignment == PointerAlignmentStyle::Left
+             ? "Left"
+             : (s.pointer_alignment == PointerAlignmentStyle::Right ? "Right" : "Middle"))
+     << "\n";
+  os << "SpaceBeforeParens: "
+     << (s.space_before_parens == SpaceBeforeParensStyle::Always
+             ? "Always"
+             : (s.space_before_parens == SpaceBeforeParensStyle::Never
+                    ? "Never"
+                    : "ControlStatements"))
+     << "\n";
+  os << "NamespaceIndentation: "
+     << (s.namespace_indentation == NamespaceIndentationKind::None
+             ? "None"
+             : (s.namespace_indentation == NamespaceIndentationKind::Inner ? "Inner" : "All"))
+     << "\n";
+  os << "SortIncludes: "
+     << (s.sort_includes == IncludeSortStyle::Never
+             ? "Never"
+             : (s.sort_includes == IncludeSortStyle::CaseInsensitive ? "CaseInsensitive"
+                                                                     : "CaseSensitive"))
+     << "\n";
+  os << "IndentCaseLabels: " << (s.indent_case_labels ? "true" : "false") << "\n";
+  os << "SpaceAfterCStyleCast: " << (s.space_after_c_style_cast ? "true" : "false") << "\n";
+  os << "SpaceInEmptyParentheses: " << (s.space_in_empty_parentheses ? "true" : "false") << "\n";
+  os << "SpacesInParentheses: " << (s.spaces_in_parentheses ? "true" : "false") << "\n";
+  os << "SpacesInAngles: " << (s.spaces_in_angles ? "true" : "false") << "\n";
+  os << "AlignAfterOpenBracket: " << (s.align_after_open_bracket ? "Align" : "DontAlign") << "\n";
+  os << "AlignTrailingComments: " << (s.align_trailing_comments ? "true" : "false") << "\n";
+  os << "SpacesBeforeTrailingComments: " << s.spaces_before_trailing_comments << "\n";
+  os << "IndentPPDirectives: " << (s.indent_pp_directives ? "BeforeHash" : "None") << "\n";
+  os << "...\n";
+  return os.str();
+}
+
+} // namespace edgfmt
