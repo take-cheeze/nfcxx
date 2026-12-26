@@ -102,13 +102,13 @@ counters by default, so that MIR could compile the hot functions again.
 
 | compile | pathb-jit | with 2 threads | with 1 thread | sljit | sljit with counters | MIR `-O0` | MIR `-O2` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `big.ssa` | 4.0 | 7.4 | 11.7 | 3.8 | 5.4 | 41 | 91 |
+| `big.ssa` | 4.5 | 8.0 | 13.4 | 3.8 | 5.4 | 41 | 91 |
 | `eh.ssa` | 4.0 | 6.7 | 11.7 | 5.2 | 6.2 | 33 | 66 |
 | one function | 0.05 | 0.05 | 0.05 | 0.07 | | 0.21 | 0.29 |
 | `big.ssa` from the cache | 0.24 | | | 0.51 | | | |
 | `eh.ssa` from the cache | 0.40 | | | 0.78 | | | |
 
-One thread alone needs 2.3 to 3.1 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+One thread alone needs 2.3 to 3.5 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
 Where one thread's time goes (ms a unit, `big.ssa` and `eh.ssa`): reading the IL 2.1 and 2.2, SSA 0.7 and 1.0, the optimizer 1.0 and 1.0, instruction selection 0.9 and 0.8,
 register allocation 3.9 and 2.9, writing the assembly 0.8 and 0.7, the assembler 1.9 and 2.7. Half a millisecond more was the system's: a block of more than 8 KB was
 malloc's, which maps and unmaps the large ones (the text, the object, a section's bytes) each time; a thread keeps the last ones it freed now (`alloc.cpp`). No function has more than 5% of the instructions (callgrind). The assembler
@@ -118,5 +118,8 @@ pieces noting a name and operands as they print, a session of the assembler that
 took 13.2 ms where the text takes 12.4. A repeated line costs about 55 ns to write and 40 ns to find, and operands as data cost as much to pass, compare and encode. Of the
 assembler's 2.5 ms, the lines that are found again are a quarter; the rest is writing the object (0.8 ms), the directives (unwind information above all) and the lines that
 name a symbol (jumps and calls), each of which can get a short path of its own in the assembler, as a byte of data on a line has.
+
+`big.ssa` is all loops over arrays, which `hoist` and `reduce` (`opt.cpp`) work on: 1.7 ms of its 13.4 are theirs. For that, the product of two 48x48 matrices of
+doubles (`kmatmul` of `tests/pathb-jit/host/kernels.ssa`, 100 times) runs in 6.5 ms where it took 8.2, which is what MIR `-O2` took. `eh.ssa` has few such loops and takes what it took.
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link, once.
