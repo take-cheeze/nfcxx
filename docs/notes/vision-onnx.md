@@ -69,6 +69,40 @@ On a CPU: against ffmpeg yes for kernels, most where ffmpeg has no SIMD (5x5 and
 dilation; no for general tables and flips. Against OpenCV no, but for the 7x7 kernel. What ONNX adds beside that is that the
 filters can run on a GPU or an NPU, in one graph with a network behind them; that has not been measured.
 
+## Custom operators
+
+A filter can also stay one node, of the domain `nfcxx.opencv` or `nfcxx.ffmpeg` (`scripts/vision_onnx.py --ops` lists them):
+
+    scripts/vision_onnx.py --custom -o m.onnx "1080 1920" hflip "cv.gaussian 5"    # a node for each filter
+    scripts/vision_onnx.py --define in.onnx -o m.onnx                              # any model with such nodes
+    scripts/vision_onnx.py --lower in.onnx -o m.onnx                               # to standard operators, fused
+
+Each node has its definition in the model: a function whose body is what the proved compiler answers for that filter alone.
+A runtime that inlines functions needs nothing else. The body depends on the image's size, so there is one overload for
+each operator, attributes and size (IR version 10), and the size must be fixed in the model. `calls_correct` proves that
+the functions one after the other compute the filters; by `compile_correct` the fused graph then computes the same.
+
+`tools/vision-ops` has kernels for ONNX Runtime, by OpenCV, for all but `nfcxx.ffmpeg::convolution`. ONNX Runtime takes the
+kernel where there is one and the definition elsewhere. The kernels are not proved; `custom.py` compares them with the
+definitions. The library is linked with `nodelete`: ONNX Runtime unloads it with the last session, while OpenCV's threads
+still run, and the process crashed.
+
+Milliseconds a 1080p frame, in one run (the ffmpeg column is stock 6.1.1):
+
+| filter | ffmpeg | OpenCV | standard, fused | custom, with kernels |
+|---|---|---|---|---|
+| `dilation` | 4.23 | 0.29 | 2.25 | 0.27 |
+| `erosion,dilation` | 6.54 | 0.59 | 4.54 | 0.51 |
+| `lut`, a square | 0.51 | 0.24 | 4.80 | 0.40 |
+| `hflip` | 0.20 | 0.16 | 2.31 | 1.01 |
+| `negate`, `lut`, twice | 1.50 | 0.58 | 1.82 | 1.23 |
+| 5x5 `convolution` (no kernel) | 7.98 | 1.43 | 1.65 | 1.58 |
+
+Nodes with kernels are not fused with each other. The domains are nfcxx's own: neither project defines ONNX operators here.
+
+`rdiv` and `bias` are floats of the node, and `rdiv` is the one in effect. `Crop` has no `nfcxx.opencv` operator: in OpenCV
+it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
+
 ## Not there
 
 Colour conversion and anything else across planes, resizing, more than 8 bits, float kernels (`gblur`, `unsharp`,

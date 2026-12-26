@@ -3,7 +3,8 @@
 #
 # Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the compiler (vision_onnx)
 # and by nfcxx's (LeanPathB -> lean_lower -> QBE, as a library), and must agree. Then check.py compares what the models
-# compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed.
+# compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
+# operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -22,6 +23,15 @@ fail=0
 
 # The comparisons run beside the build below.
 pids=()
+if python3 -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
+  if [ -n "${ORT_INCLUDE:-}" ]; then
+    if sh "$root/tools/vision-ops/build.sh" "$work/vision_ops.so" > "$work/log" 2>&1; then export VISION_OPS="$work/vision_ops.so"
+    else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-ops"; fail=1; fi
+  fi
+  python3 "$here/custom.py" > "$work/custom" 2>&1 & pids+=("$!:custom")
+else
+  echo "skipped: custom (needs onnx and onnxruntime)"
+fi
 for part in ffmpeg opencv; do
   module=numpy; [ "$part" = opencv ] && module=cv2
   if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
@@ -31,7 +41,7 @@ for part in ffmpeg opencv; do
   fi
 done
 
-{ echo "import Vision"; for t in lower_correct fuse_correct compile_correct; do echo "#print axioms Nfcxx.Vision.$t"; done; } > "$work/Axioms.lean"
+{ echo "import Vision"; for t in lower_correct fuse_correct compile_correct calls_correct; do echo "#print axioms Nfcxx.Vision.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |
      grep -v 'depends on axioms: \[[, ]*\]$\|does not depend on any axioms$'; then

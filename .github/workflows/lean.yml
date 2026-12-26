@@ -14,6 +14,7 @@ on:
       - "tests/lean-pathb/**"
       - "scripts/lean-pathb-run.sh"
       - "scripts/vision_onnx.py"
+      - "tools/vision-ops/**"
       - "scripts/pathb-qbe-emit.rb"
       - "scripts/pathb-cg.rb"
       - "tools/pathb-cg/**"
@@ -75,7 +76,12 @@ jobs:
 
       - name: The proved filters against ffmpeg and OpenCV
         run: |
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg libopencv-imgproc-dev
+          export ORT_INCLUDE="$RUNNER_TEMP/ort"
+          mkdir -p "$ORT_INCLUDE"
+          for f in c_api cxx_api cxx_inline float16 ep_c_api ep_device_ep_metadata_keys error_code; do
+            curl -sSfL -o "$ORT_INCLUDE/onnxruntime_$f.h" "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/session/onnxruntime_$f.h"
+          done
           python3 -m venv "$RUNNER_TEMP/vision"
           "$RUNNER_TEMP/vision/bin/pip" install -q onnx==1.24.0 onnxruntime==1.29.0 opencv-python-headless
           PATH="$RUNNER_TEMP/vision/bin:$PATH" bash tests/lean-pathb/vision/run.sh

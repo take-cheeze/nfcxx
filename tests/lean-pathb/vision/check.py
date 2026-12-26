@@ -31,7 +31,7 @@ def onnx_run(x, filters):
     opts.log_severity_level = 3
     model = vision_onnx.build(x.shape, filters)
     s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
-    return s.run(None, {"v0": x[None, None]})[0][0, 0]
+    return s.run(None, {"x": x[None, None]})[0][0, 0]
 
 
 def ffmpeg_run(x, chain, shape=None):

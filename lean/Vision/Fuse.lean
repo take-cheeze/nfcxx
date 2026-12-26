@@ -210,4 +210,31 @@ theorem compile_correct (rt : Bool) {ops : List Op} {x : Img} {h w : Nat} {ns : 
   · rw [← fuse_correct hx]; exact lower_correct rt hx e
   · cases e
 
+/-- The filters as calls, one after the other, each of its own nodes on the result of the one before: a graph of custom
+operators whose function bodies are what `compile` answers for each alone. -/
+def calls (rt : Bool) : Nat → Nat → List Op → Ten → Option Ten
+  | _, _, [], X => some X
+  | h, w, o :: os, X => match compile h w [o] with
+    | some ns => calls rt (outH h w o) (outW h w o) os ((run rt ns [X]).getD 0 none')
+    | none => none
+
+/-- The calls compute the filters too, and so the same as the fused nodes of `compile` for the whole list. -/
+theorem calls_correct (rt : Bool) : ∀ {ops : List Op} {x : Img} {h w : Nat} {Y : Ten}, x.Is h w →
+    calls rt h w ops x.ten = some Y → Y = (evalOps ops x).ten
+  | [], _, _, _, _, _, e => by injection e with e; exact e.symm
+  | o :: os, x, h, w, Y, hx, e => by
+    unfold calls at e
+    split at e
+    · next ns hn =>
+      obtain ⟨env, he⟩ := compile_correct rt hx hn
+      rw [he] at e
+      have ok : okOp h w o = true := by
+        unfold compile at hn
+        split at hn
+        · next ok => simp only [okOps, Bool.and_eq_true] at ok; exact ok.1
+        · cases hn
+      show Y = (evalOps os (evalOp o x)).ten
+      exact calls_correct rt (evalOp_is hx ok) e
+    · cases e
+
 end Nfcxx.Vision
