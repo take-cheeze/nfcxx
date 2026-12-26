@@ -123,7 +123,8 @@ NO_EFFECT_F = %w[-fno-strict-aliasing -fwrapv -fno-strict-overflow].freeze
 # Link options passed to the linker unchanged (the bash ld+= group after -l and -L).
 LD_PASS = %w[-static -rdynamic -pie -no-pie -s -nostdlib -nostartfiles -nodefaultlibs -static-libgcc -shared-libgcc
              -pthread -Bstatic -Bdynamic -symbolic -r].freeze
-LD_PATTERNS = %w[-Wl,* -fuse-ld=*].freeze
+# (-B...: a prefix for the tools that gcc runs, which -Bsymbolic-functions is as well: Meson's checks take it as a link option.)
+LD_PATTERNS = %w[-Wl,* -fuse-ld=* -B*].freeze
 
 GCCONLY_PATTERNS = %w[
   -funsigned-char -fshort-enums -fpack-struct* -ftrapv -fgnu89-inline -fms-extensions -fplan9-extensions

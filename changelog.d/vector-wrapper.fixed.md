@@ -1,0 +1,1 @@
+- A class of at most 16 bytes that holds a vector (`struct { __m128i v; }`) can be passed and returned by value between the functions of a unit (simdjson, rapidfuzz).

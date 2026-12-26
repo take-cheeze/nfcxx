@@ -6657,14 +6657,15 @@ static int ir_sig_has_f128(a_type_ptr ft)
 }
 
 /* Does a routine type take or return a vector? (an SSE register in the C convention: docs/notes/pathb-vectors.md) */
+static int ir_is_vec_agg(a_type_ptr t);
 static int ir_sig_has_vec(a_type_ptr ft)
 {
   a_param_type_ptr p;
   if (ft == NULL) return 0;
-  if (ir_is_vec(ft->variant.routine.return_type)) return 1;
+  if (ir_is_vec(ft->variant.routine.return_type) || ir_is_vec_agg(ft->variant.routine.return_type)) return 1;
   if (ft->variant.routine.extra_info == NULL) return 0;
   for (p = ft->variant.routine.extra_info->param_type_list; p != NULL; p = p->next)
-    if (ir_is_vec(p->type)) return 1;
+    if (ir_is_vec(p->type) || ir_is_vec_agg(p->type)) return 1;
   return 0;
 }
 
@@ -7379,6 +7380,8 @@ static int ir_leaves_have_m(const ir_leaf *lv, int n)
   return 0;
 }
 
+static const char ir_why_vec[] = "vector";
+
 /* The scalars of t at offset base: 1 on success, else 0 with the reason in *why. */
 static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, int *n, const char **why)
 {
@@ -7513,10 +7516,24 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
       free(cl);
       return 1;
     }
+    case tk_vector:
+      *why = ir_why_vec;
+      return 0;
     default:
       *why = "type kind";
       return 0;
   }
+}
+
+/* An aggregate of at most 16 bytes with a vector in it (`struct { __m128i v; }`): of class SSE in the C convention, which the leaves do
+   not describe. Between Path B routines it goes as a vector does, in memory (docs/notes/pathb-vectors.md). */
+static int ir_is_vec_agg(a_type_ptr t)
+{
+  ir_leaf lv[IR_LEAF_MAX];
+  int n = 0;
+  const char *why = "";
+  if (!ir_is_aggregate(t) || ir_size_of(t) > 16) return 0;
+  return !ir_abi_collect(t, 0, lv, &n, &why) && why == ir_why_vec;
 }
 
 /* va_arg of a struct, class or union by value, System V x86-64. The va_list is the 24-byte tag { unsigned gp_offset;
@@ -7819,7 +7836,9 @@ static void ir_abi_note(a_type_ptr t)
   fprintf(nf_out, "(abi-type \"%s\" %llu %llu", q1 + 1, size, align);
   if (size > 16) {
     fputs(" (memory))\n", nf_out);
-  } else if (!ir_abi_collect(s, 0, lv, &n, &why)) {
+  } else if (!ir_abi_collect(s, 0, lv, &n, &why) && why == ir_why_vec) {
+    fputs(" (memory))\n", nf_out);
+  } else if (*why != '\0') {
     fprintf(nf_out, " (unsupported \"%s\"))\n", why);
   } else if (ir_leaves_unaligned(lv, n)) {
     /* a packed struct with a member off its alignment (libc's epoll_event: a u64 at 4) is MEMORY (System V psABI

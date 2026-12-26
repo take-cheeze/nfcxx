@@ -483,6 +483,13 @@ edit.call("il.c", [
   ["  if (imaginary_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return NULL;\n  if (imaginary_types[kind] != NULL) {\n", 1]], patched: true)
 edit.call("types.c", [
   [%(#include "trans_corresp.h"\n), %(#include "trans_corresp.h"\n#{cint}), 1],
+  # The variable of a structured binding may be bound to a reference member (the `node &second` of an iterator's pair), whose object
+  # is of any derived class: a virtual call through it is not a call of the static type's function.
+  ["  if (con_is_exact_addr_of_variable(constant, &var,\n                                    /*array_decay_allowed=*/TRUE)) {\n",
+   "  if (con_is_exact_addr_of_variable(constant, &var,\n                                    /*array_decay_allowed=*/TRUE) &&\n      !var->is_struct_binding) {\n", 1],
+  ["        complete_object_type = node_variable(node)->type;\n        break;\n",
+   "        if (node_variable(node)->is_struct_binding) {\n          suppress_subtree_walk = TRUE;\n          break;\n        }\n" \
+   "        complete_object_type = node_variable(node)->type;\n        break;\n", 1],
   ["        size = flt_type_size[(int)type_ptr->variant.float_kind];\n        switch (type_ptr->variant.float_kind) {\n",
    "        if (is_cint_kind(type_ptr->variant.float_kind)) {\n" \
    "          get_integer_size_and_alignment(nfcxx_cint_int(type_ptr->variant.float_kind), &size, &alignment);\n" \
@@ -733,8 +740,57 @@ edit.call("class_decl.c", [["    attach_decl_attributes(dps, (a_boolean)func_inf
 # -fno-rtti: a virtual function table has a null pointer to its type information, as gcc's (a class that is thrown keeps its own)
 edit.call("lower_il.c", [["#if ABI_CHANGES_FOR_RTTI\n      if (generate_rtti_typeinfo) {\n        /* A pointer to a typeinfo variable is put",
                           "#if ABI_CHANGES_FOR_RTTI\n      if (rtti_enabled) {\n        /* A pointer to a typeinfo variable is put", 1]], patched: true)
+# std::meta::identifier_of and display_string_of: EDG keeps ö of an identifier as \u00f6; the program is given its UTF-8, as by GCC
+edit.call("interpret.c", [
+  ["static a_boolean make_reflective_string_view(\n",
+   "static a_const_char *nfcxx_ucn_to_utf8(a_const_char *str)\n{\n" \
+   "  static char *buf;\n  static size_t cap;\n  size_t n = strlen(str) + 1;\n  char *o;\n" \
+   "  if (strstr(str, \"\\\\u\") == NULL && strstr(str, \"\\\\U\") == NULL) return str;\n" \
+   "  if (n > cap) buf = (char *)realloc(buf, cap = n * 2);\n  if (buf == NULL) return str;\n" \
+   "  for (o = buf; *str != 0;) {\n" \
+   "    int digits = str[0] != '\\\\' ? 0 : str[1] == 'u' ? 4 : str[1] == 'U' ? 8 : 0, k = 0;\n    unsigned long c = 0;\n" \
+   "    while (k < digits && isxdigit((unsigned char)str[2 + k])) k++;\n" \
+   "    if (digits != 0 && k == digits) {\n" \
+   "      for (k = 0; k < digits; k++) c = c * 16 + (unsigned long)(str[2 + k] <= '9' ? str[2 + k] - '0' : (str[2 + k] | 32) - 'a' + 10);\n" \
+   "      o += unicode_to_utf8(c, (unsigned char *)o);\n      str += 2 + digits;\n" \
+   "    } else {\n      if (*str == '\\\\' && str[1] != 0) *o++ = *str++;   /* (an escaped backslash of a literal in the text) */\n      *o++ = *str++;\n    }\n" \
+   "  }\n  *o = 0;\n  return buf;\n}\n\n\nstatic a_boolean make_reflective_string_view(\n", 1],
+  ["  a_byte_count  length = (a_byte_count)strlen(str);\n  a_byte        *chars;\n",
+   "  a_const_char  *text = nfcxx_ucn_to_utf8(str);\n  a_byte_count  length = (a_byte_count)strlen(text);\n  a_byte        *chars;\n" \
+   "  a_boolean     nfcxx_unsigned = skip_typerefs(char_type) == skip_typerefs(eff_char8_t_type());\n", 1],
+  ["      set_integer_value(value, (a_host_large_integer)str[k]);\n",
+   "      set_integer_value(value, nfcxx_unsigned ? (a_host_large_integer)(unsigned char)text[k] : (a_host_large_integer)text[k]);\n", 1],
+  # An evaluation that fails inside a constructor leaves the storage stack of the failed part, whose list of destructions does not have
+  # the entry saved before it (a long static const array of structs of std::string in C++20 ran off its end).
+  ["  while (*p_dlist != saved_dlist) {\n    a_constexpr_destruction  *dlist = *p_dlist;\n    if (dlist->dip == NULL) {\n",
+   "  while (*p_dlist != saved_dlist && *p_dlist != NULL) {\n    a_constexpr_destruction  *dlist = *p_dlist;\n    if (dlist->dip == NULL) {\n", 1],
+  # a narrow character is signed in the interpreter; the name given to data_member_spec is spelled as the lexer spells identifiers
+  ["  conv_integer_value_to_host_large_integer(cp, /*is_signed=*/FALSE, &val,\n                                           &ovfl);\n  check_assertion(!ovfl);\n  return val;\n",
+   "  conv_integer_value_to_host_large_integer(cp, /*is_signed=*/TRUE, &val,\n                                           &ovfl);\n  check_assertion(!ovfl);\n  return val;\n", 1],
+  ["                                       &call_node->position, &spec->name);\n        break;\n",
+   "                                       &call_node->position, &spec->name);\n" \
+   "        if (result && spec->name != NULL) {\n          sizeof_t len = strlen(spec->name), k;\n" \
+   "          for (k = 0; k < len && (unsigned char)spec->name[k] < 0x80; k++) {}\n" \
+   "          if (k < len) {\n            a_const_char *id = make_canonical_identifier(spec->name, &len, /*force_ucn=*/FALSE);\n" \
+   "            char *copy = alloc_text_of_string_literal(len + 1);\n            memcpy(copy, id, len);\n            copy[len] = 0;\n" \
+   "            spec->name = copy;\n          }\n        }\n        break;\n", 1],
+  # (the two views of a name have elements of different values: each its own array)
+  ["  get_mapped_ptr(&persistent_map, str, chars);\n  if (chars == NULL) {\n    an_integer_value  *value;\n",
+   "  if (nfcxx_unsigned) str++;\n  get_mapped_ptr(&persistent_map, str, chars);\n  if (chars == NULL) {\n    an_integer_value  *value;\n", 1],
+  ["      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/FALSE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n",
+   "      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/TRUE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n", 1]], patched: true)
 edit.call("expr.c", [
   [%(#include "statements.h"\n), %(#include "statements.h"\n#{pretty}), 1],
+  # A pointer to member function that is a constant, cast with no object, (void *)(&C::f): GCC gives the address of C::f, virtual or not
+  # (libstdc++'s time_get::get compares with it).
+  ["    if (bound_function_selector->is_dummy_lvalue) {\n      expr_pos_warning(ec_conv_of_unbound_pm_to_func_ptr",
+   "    if (bound_function_selector->is_dummy_lvalue && is_constant_node(pm_node) &&\n" \
+   "        constant_is(node_constant(pm_node), ck_ptr_to_member) && node_constant(pm_node)->variant.ptr_to_member.is_function_ptr &&\n" \
+   "        node_constant(pm_node)->variant.ptr_to_member.variant.routine != NULL) {\n" \
+   "      an_expr_node_ptr addr = function_rvalue_expr(node_constant(pm_node)->variant.ptr_to_member.variant.routine);\n" \
+   "      make_expression_operand(add_cast_if_necessary(addr, type_cast_to), operand);\n" \
+   "      restore_operand_details(operand, &orig_operand);\n      operand->bound_function = FALSE;\n    }\n" \
+   "    if (bound_function_selector->is_dummy_lvalue) {\n      expr_pos_warning(ec_conv_of_unbound_pm_to_func_ptr", 1],
   # A lambda in the operand of __builtin_constant_p (Catch2's CHECK) is one before C++20 too: GCC does not call the operand unevaluated.
   ["  } else if (!lambda_allowed_in_uneval_context &&\n             !curr_expr_is_potentially_evaluated()) {\n",
    "  } else if (!lambda_allowed_in_uneval_context && nfcxx_constant_p_depth == 0 &&\n             !curr_expr_is_potentially_evaluated()) {\n", 1],

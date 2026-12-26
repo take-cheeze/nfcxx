@@ -1,3 +1,4 @@
+// PATHB-ONLY: the options of the pragma on templates
 // X86-ONLY: function templates and member templates under #pragma GCC target have its options in their instances, as simdjson's have
 // EXPECT: 0
 #include <immintrin.h>
