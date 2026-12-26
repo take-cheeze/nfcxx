@@ -1,0 +1,23 @@
+# skip arm64_apple
+# Data references of 32 bits: the memory is in the first 2 GB then (which a process on macOS has not).
+
+data $low = align 4 { w 41, w 42 }
+data $narrow = align 4 { w $low, w $low + 4, h 0, b 0, b 0 }
+
+export function w $narrow_sum() {
+@start
+	%a =w loadw $narrow
+	%al =l extuw %a
+	%v0 =w loadw %al
+	%q =l add $narrow, 4
+	%b =w loadw %q
+	%bl =l extuw %b
+	%v1 =w loadw %bl
+	%s =w add %v0, %v1
+	ret %s
+}
+
+# >>> driver
+# extern int narrow_sum(void);
+# int main(void) { return narrow_sum() != 83; }
+# <<<

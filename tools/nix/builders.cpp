@@ -97,7 +97,8 @@ struct Log {   // the build's output: kept as that of a local build, printed wit
   int fd;
   Str name;
   std::deque<Str> last;
-  Log(const Str &drv, const Str &n) : name(n) {
+  Watched seen;
+  Log(const Str &drv, const Str &n, const Str &machine) : name(n), seen(BuildWatch::build, "building '" + drv + "' on '" + machine + "'", {drv, machine}) {
     Str f = buildLogFile(drv);
     mkdirs(dirName(f));
     fd = open(f.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -109,8 +110,9 @@ struct Log {   // the build's output: kept as that of a local build, printed wit
     std::lock_guard<std::mutex> g(mu);
     Str t = l + "\n";
     if (fd >= 0 && write(fd, t.data(), t.size()) < 0) {}
-    if (startsWith(l, "@nix ")) return;
-    if (conf.printLogs) logMsg(name + "> " + l);
+    if (startsWith(l, "@nix ")) return tellPhase(seen.id, l);
+    if (watch) watch->line(seen.id, l);
+    else if (conf.printLogs) logMsg(name + "> " + l);
     last.push_back(l);
     if (last.size() > 25) last.pop_front();
   }
@@ -120,7 +122,7 @@ struct Log {   // the build's output: kept as that of a local build, printed wit
 bool BuildNeeds::local() const {
   if (builtin) return true;
   if (system != conf.system && std::find(conf.extraPlatforms.begin(), conf.extraPlatforms.end(), system) == conf.extraPlatforms.end()) return false;
-  return std::all_of(features.begin(), features.end(), [](auto &f) { return conf.systemFeatures.count(f); });
+  return std::all_of(features.begin(), features.end(), [](auto &f) { return conf.systemFeatures.count(f) || (f == "ca-derivations" && conf.features.count(f)); });
 }
 size_t builderSlots() {
   size_t n = 0;
@@ -184,17 +186,22 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
   Derivation d = store.readDrv(drv);
   std::vector<std::unique_ptr<PathLock>> locks;
   StrSet outs, inputs = d.inputSrcs;
-  for (auto &[k, o] : d.outputs) outs.insert(o.path);
+  const bool floating = d.floating();   // only the build shows what its outputs are
+  for (auto &[k, o] : d.outputs) outs.insert(floating ? drv + "." + k : o.path);
   for (auto &o : outs) locks.push_back(std::make_unique<PathLock>(o));
-  if (std::all_of(outs.begin(), outs.end(), [](auto &o) { return store.valid(o); })) return true;
+  if (std::all_of(d.outputs.begin(), d.outputs.end(), [&](auto &o) {
+        auto p = store.outputPath(drv, o.first);
+        return p && store.valid(*p);
+      })) return true;
   for (auto &[k, os] : d.inputDrvs)
     for (auto &o : os) inputs.insert(store.builtPath(k, o));
   inputs = store.closure(inputs);
 
-  Log log(drv, d.name);
+  Log log(drv, d.name, m.name);
   std::unique_ptr<RemoteStore> r;
   try {
     r = connectRemote(m.uri, [&](const Str &l) { log.line(l); });
+    r->noSigs = true;   // as in Nix: inputs that were built here have none
   } catch (Error &e) {
     std::lock_guard<std::mutex> g(mu);
     auto &x = machines()[(size_t)p.machine];
@@ -202,11 +209,11 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
     if (!x.gone) warnMsg(Str(e.what()) + said + "; it gets no builds");
     return x.gone = true, false;
   }
-  logMsg("building '" + drv + "' on '" + m.name + "'...");
+  if (!watch) logMsg("building '" + drv + "' on '" + m.name + "'...");
   auto fail = [&](const Str &e) {
     Str t = "build of '" + drv + "' on '" + m.name + "' failed: " + e;
     std::lock_guard<std::mutex> g(log.mu);
-    if (!conf.printLogs && !log.last.empty() && e.find("log lines:") == Str::npos) {
+    if ((!conf.printLogs || (watch && !watch->shows())) && !log.last.empty() && e.find("log lines:") == Str::npos) {
       t += ";\n       last " + std::to_string(log.last.size()) + " log lines:";
       for (auto &l : log.last) t += "\n       > " + l;
       t += "\n       For full logs, run:\n         nfcxx nix log " + drv;
@@ -229,6 +236,15 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
     d.inputDrvs.clear(), d.inputSrcs = inputs;
     BuildReply b = r->build(drv, d);
     if (!b.ok()) throw Error(b.error);
+    if (floating) {
+      outs.clear();
+      for (auto &[k, o] : d.outputs) {
+        auto x = b.outputs.find(k);
+        if (x == b.outputs.end()) throw Error("it does not say what the output '" + k + "' is");
+        if (storeName(x->second.path) != outputName(d.name, k)) throw Error("'" + x->second.path + "' is not a name for the output '" + k + "'");
+        outs.insert(o.path = x->second.path);
+      }
+    }
     // the outputs. A machine that the user has named as a builder is trusted to have built them, as in Nix; what can be checked is
     auto infos = r->infos(outs, false);
     StrSet left = outs;
@@ -244,21 +260,25 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
           wait |= x != o.path && left.count(x);
         }
         if (wait) continue;
-        i.deriver = drv, i.ca = "", i.ultimate = false;
+        i.deriver = drv, i.ultimate = false;
+        if (!floating) i.ca = "";
+        else if (!i.contentAddressed() || !startsWith(i.ca, caText(o.method(), {o.algo(), ""})))
+          throw Error("the output '" + o.path + "' is not named by its contents as the derivation wants it");
         if (d.fixed()) {
-          bool rec = startsWith(o.hashAlgo, "r:");
-          i.ca = "fixed:" + Str(rec ? "r:" : "") + parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo).algo + ":" +
-                 parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo).base32();
+          i.ca = caText(o.method(), parseHash(o.hash, o.algo()));
           if (!i.refs.empty() || !i.contentAddressed()) throw Error("the output '" + o.path + "' is not what its hash says");
         }
         if (!store.valid(o.path)) {
           logMsg("copying path '" + o.path + "' from '" + m.name + "'...");
-          r->get(i, [&](const Source &s) { receivePath(i, s, true); });
+          r->get(i, [&](const Source &s) { receivePath(i, s, !floating); });
         }
         left.erase(o.path);
       }
       if (left.size() == before) throw Error("its outputs refer to each other in a circle");
     }
+    for (auto &[k, o] : d.outputs)
+      if (d.impure()) store.noteImpure(drv, k, o.path);
+      else if (floating) store.addRealisation({store.realisationId(drv, k), k, o.path, {}});
   } catch (Error &e) {
     r.reset();   // the last lines
     throw fail(e.what());

@@ -9,11 +9,15 @@
 #define _DEFAULT_SOURCE 1 /* flock(2), DT_ constants */
 #endif
 #include "mrbrt_uv.h"
+/* A host without child processes, poll or signals: Emscripten's, and the PSP's newlib (rpg-maker-clone's player). */
+#if defined(__EMSCRIPTEN__) || defined(__PSP__)
+#define MRBBC_POSIX_NO_CHILD 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
-#ifndef __EMSCRIPTEN__
+#ifndef MRBBC_POSIX_NO_CHILD
 #include <poll.h>
 #endif
 #include <signal.h>
@@ -23,7 +27,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#ifndef __EMSCRIPTEN__
+#ifndef MRBBC_POSIX_NO_CHILD
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
@@ -66,6 +70,7 @@ int mrbbc_uv_test(const char *path, const char *method) {
   struct stat st;
   if (strcmp(method, "executable?") == 0) return access(path, X_OK) == 0;
   if (strcmp(method, "readable?") == 0) return access(path, R_OK) == 0;
+  if (strcmp(method, "writable?") == 0) return access(path, W_OK) == 0;
   if (stat(path, &st) != 0) return 0;
   if (strcmp(method, "file?") == 0) return S_ISREG(st.st_mode) ? 1 : 0;
   if (strcmp(method, "directory?") == 0) return S_ISDIR(st.st_mode) ? 1 : 0;
@@ -265,7 +270,7 @@ nomem:
 int mrbbc_uv_fnmatch(const char *pattern, const char *name) { return fnmatch(pattern, name, FNM_PERIOD) == 0; }
 
 /* ---- child processes ---- */
-#ifdef __EMSCRIPTEN__
+#ifdef MRBBC_POSIX_NO_CHILD
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status) {
   (void)opts; (void)pid; (void)status;
   cap->out = cap->err = NULL;
@@ -615,6 +620,7 @@ int mrbbc_uv_errno_known(const char *name) {
 }
 
 int mrbbc_uv_symlink(const char *from, const char *to) { return symlink(from, to) == 0 ? 0 : FAIL(); }
+int mrbbc_uv_link(const char *from, const char *to) { return link(from, to) == 0 ? 0 : FAIL(); }
 int mrbbc_uv_writable_dir(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
@@ -658,6 +664,9 @@ int mrbbc_uv_readlink(const char *path, char **out) {
   }
 }
 long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) {
+#ifdef __PSP__ /* (no signals, so no SIGPIPE to keep away) */
+  return mrbbc_uv_write(fd, data, size);
+#else
   struct sigaction ignore, saved;
   long result;
   memset(&ignore, 0, sizeof ignore);
@@ -667,6 +676,7 @@ long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) {
   result = mrbbc_uv_write(fd, data, size);
   sigaction(SIGPIPE, &saved, NULL);
   return result;
+#endif
 }
 int mrbbc_uv_fd_flags(int fd) {
   int r = fcntl(fd, F_GETFL);
@@ -687,7 +697,7 @@ int mrbbc_uv_syscall(const long *args, int n, long *result) {
   return -ENOSYS;
 #endif
 }
-#ifdef __EMSCRIPTEN__
+#ifdef MRBBC_POSIX_NO_CHILD
 int mrbbc_uv_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
 int mrbbc_uv_fork(void) { return -ENOSYS; }
 int mrbbc_uv_can_fork(void) { return 0; }
@@ -714,6 +724,18 @@ int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (
 long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_sock_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_unix_listen(const char *path) { (void)path; return -ENOSYS; }
+int mrbbc_uv_unix_connect(const char *path, double timeout) { (void)path; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_accept(int fd) { (void)fd; return -ENOSYS; }
+int mrbbc_uv_socketpair(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_shutdown(int fd, int how) { (void)fd; (void)how; return -ENOSYS; }
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
+  (void)argv; (void)env; (void)fds; (void)pgroup; (void)cwd;
+  return -ENOSYS;
+}
+int mrbbc_uv_kill(int pid, int sig) { (void)pid; (void)sig; return -ENOSYS; }
+int mrbbc_uv_waitpid(int pid, int *raw) { (void)pid; (void)raw; return -ENOSYS; }
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
   (void)fd; (void)level; (void)option; (void)value;
   return -ENOSYS;

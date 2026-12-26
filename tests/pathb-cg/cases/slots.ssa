@@ -1,0 +1,108 @@
+# Slots that only loads and stores use become temporaries (promote.cpp), whatever the loads make of what was stored; the others stay memory:
+# one whose address goes elsewhere, one with accesses of two sizes, and one that is read as a part of what it holds.
+
+export function l $ext(w %a, w %b) {
+@start
+	%b1 =l alloc4 1
+	%h =l alloc4 2
+	%w =l alloc4 4
+	%k =l alloc4 4
+	storeb %b, %b1
+	storeh %b, %h
+	storew %b, %w
+	storew 7, %k
+	jnz %a, @then, @join
+@then
+	storeb 200, %b1
+	storeh 40000, %h
+	storew 3000000000, %w
+	storew 4294967289, %k
+@join
+	%r0 =l loadsb %b1
+	%r1 =l loadub %b1
+	%r2 =w loadsh %h
+	%r3 =w loaduh %h
+	%r4 =l loadsw %w
+	%r5 =l loaduw %w
+	%r6 =w loadw %w
+	%r7 =l loadsw %k
+	call $show(l %r0, l %r1, w %r2, w %r3, l %r4, l %r5, w %r6, l %r7)
+	ret 0
+}
+
+# the bits of a float as an integer and the other way, a loop that stores, and the value of an iteration before
+export function l $loop(w %n) {
+@start
+	%i =l alloc4 4
+	%d =l alloc8 8
+	%old =l alloc8 8
+	%f =l alloc4 4
+	%never =l alloc8 8
+	storew 0, %i
+	stored d_1.5, %d
+	storel 0, %old
+	stores s_0.5, %f
+@head
+	%i1 =w loadw %i
+	%c =w csltw %i1, %n
+	jnz %c, @body, @end
+@body
+	%l1 =l loadl %d
+	storel %l1, %old
+	%d1 =d loadd %d
+	%d2 =d mul %d1, d_-3
+	stored %d2, %d
+	%f1 =s loads %f
+	%f2 =s add %f1, %f1
+	stores %f2, %f
+	%i2 =w add %i1, 1
+	storew %i2, %i
+	jmp @head
+@end
+	%b =l loadl %d
+	%o =l loadl %old
+	%g =w loadw %f
+	%h =d loadd %old
+	call $bits(l %b, l %o, w %g, d %h)
+	ret 0
+}
+
+export function w $kept(w %a) {
+@start
+	%out =l alloc4 4
+	%two =l alloc4 4
+	%mid =l alloc4 4
+	storew %a, %out
+	storew %a, %two
+	storew %a, %mid
+	call $inc(l %out)
+	storeb 1, %two
+	%m1 =l add %mid, 1
+	%m =w loadub %m1
+	%x =w loadw %out
+	%y =w loadw %two
+	%r =w add %x, %y
+	%r1 =w add %r, %m
+	ret %r1
+}
+
+# >>> driver
+# #include <stdio.h>
+# #include <string.h>
+# extern long ext(int, int), loop(int);
+# extern int kept(int);
+# void show(long a, long b, int c, int d, long e, long f, int g, long h) { printf("%ld %ld %d %d %ld %ld %d %ld\n", a, b, c, d, e, f, g, h); }
+# void bits(long b, long o, int g, double h) { double x, y; float z; memcpy(&x, &b, 8); memcpy(&y, &o, 8); memcpy(&z, &g, 4); printf("%g %g %g %g\n", x, y, z, h); }
+# void inc(int *p) { ++*p; }
+# int main() { ext(0, -2); ext(0, 0x12345681); ext(1, 5); loop(0); loop(1); loop(4); printf("%d\n", kept(0x1200)); }
+# <<<
+
+# >>> output
+# -2 254 -2 65534 -2 4294967294 -2 7
+# -127 129 22145 22145 305419905 305419905 305419905 7
+# -56 200 -25536 40000 -1294967296 3000000000 -1294967296 -7
+# 1.5 0 0.5 0
+# -4.5 1.5 1 1.5
+# 121.5 -40.5 8 -40.5
+# 9236
+# <<<

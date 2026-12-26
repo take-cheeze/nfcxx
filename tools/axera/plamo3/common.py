@@ -150,7 +150,7 @@ def block_mask(p, rows=1):
     return mk
 
 
-def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
+def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new, shared=0):
     """Greedy decoding of prompts[order], at most ``lanes`` of them at once, over one shared cache, for run_bulk.py.
 
     step(spec, want, base) runs one pass of ``rows`` rows whose row r writes its K/V to slot base + r. spec[r] is
@@ -160,14 +160,23 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
     A pass may cover slots in use: the row on such a slot computes again what the slot holds (its token at its position,
     seeing its text's slots before it), so the cache never needs compacting. Each pass takes the run of ``rows`` slots
     with the fewest in use (the first from where the last pass ended), puts one row for every decoding text first, then
-    prompt tokens in admission order, on its free slots. A text is admitted while the expected sizes (prompt plus as many
-    new tokens, up to ``new``) of the texts held fit the ``slots_seen`` slots a pass sees. If every slot is in use, the
-    text admitted last gives up its slots and starts again later, and no text is admitted until one finishes.
+    prompt tokens in admission order, on its free slots. A text is admitted while the expected sizes of the texts held fit
+    the ``slots_seen`` slots a pass sees. The expected size is the prompt plus half of the new tokens it may get (as many
+    as the prompt has, up to ``new``): the texts held are at different points of their output, so together they hold about
+    half of it. If every slot is in use, the text admitted last gives up its slots and starts again later, and no text is
+    admitted until one finishes.
+
+    ``shared``: the first ``shared`` tokens are the same in every prompt (the chat template's start). A pass of their own
+    computes them once into slots 0 .. shared - 1, which every text then sees as its first positions and no text frees
+    (their rows are text -1).
     Returns ({text: new tokens}, stats)."""
     import collections
 
+    assert shared <= rows and all(prompts[i][:shared] == prompts[order[0]][:shared] and len(prompts[i]) > shared for i in order)
+    head = list(prompts[order[0]][:shared]) if order else []
+
     def expected(i):
-        return len(prompts[i]) + min(new, len(prompts[i]))
+        return len(prompts[i]) - shared + min(new, len(prompts[i])) // 2
 
     owner = [None] * slots_seen  # slot -> (text, position)
     pending = collections.deque(order)
@@ -177,8 +186,13 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
     hold = False  # after an eviction, admit nothing until a text finishes
 
     def drop(i):
-        for c in live.pop(i)["slot"]:
+        for c in live.pop(i)["slot"][shared:]:
             owner[c] = None
+
+    if shared:
+        step([(head[r], r, -1, [], list(range(r + 1))) if r < shared else None for r in range(rows)], [], 0)
+        owner[:shared] = [(-1, q) for q in range(shared)]
+        passes, ptr = 1, shared
 
     while pending or live:
         while pending and len(live) < lanes and not (hold and live):
@@ -186,7 +200,7 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
             if live and sum(expected(j) for j in live) + expected(i) > slots_seen - rows:
                 break
             pending.popleft()
-            live[i] = {"toks": list(prompts[i]) + outs[i], "slot": []}
+            live[i] = {"toks": list(prompts[i]) + outs[i], "slot": list(range(shared))}
         busy = np.convolve(np.array([o is not None for o in owner], int), np.ones(rows, int), "valid")
         if busy.min() == rows:
             i = list(live)[-1]
@@ -203,7 +217,7 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
             st = live[i]
             k = min(len(st["toks"]) - len(st["slot"]), len(free) - len(news))
             news += [(i, len(st["slot"]) + j) for j in range(k)]
-        # the rows whose next token is wanted take the lowest free rows: the head reads the rows in groups (run_bulk.py)
+        # the rows whose next token is wanted take the lowest free rows: the head reads one run of rows (run_bulk.py)
         wanted = [(i, p) for i, p in news if p == len(live[i]["toks"]) - 1]
         rest = [x for x in news if x not in set(wanted)]  # noqa: C401 (news is at most a pass of rows)
         at = dict(zip(wanted + rest, free))  # (text, position) -> row
@@ -216,8 +230,7 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
         for r in range(rows):
             if owner[base + r] is not None:
                 i, q = owner[base + r]
-                st = live[i]
-                spec[r] = (st["toks"][q], q, i, st["slot"][:q], [r])
+                spec[r] = (head[q], q, -1, list(range(q)), [r]) if i < 0 else (live[i]["toks"][q], q, i, live[i]["slot"][:q], [r])
                 redone += 1
         got = step(spec, sorted(want), base)
         passes, used = passes + 1, used + len(news)
@@ -235,6 +248,23 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
         ptr = base + max(free[: len(news)], default=-1) + 1  # the rest of the window was padding: the next pass may start on it
     return outs, {"passes": passes, "rows_per_pass": round(used / max(passes, 1), 1), "redone_per_pass": round(redone / max(passes, 1), 1),
                   "evictions": evictions}  # fmt: skip
+
+
+def bulk_rows(prompts, choices, slots, new, shared=0, ratio=0.8):
+    """The pass width of ``choices`` ({rows: (ms a pass, texts decoding at once)}) that gets ``prompts`` through
+    bulk_decode soonest, for run_bulk.py --build auto. It runs the scheduler on a stand-in model that gives each text
+    ``ratio`` new tokens for every prompt token of its own: short texts fill a wide pass, long ones are bound by the
+    ``slots`` of the cache and only pay for it."""
+    want = [max(1, min(new, round(ratio * (len(p) - shared)))) for p in prompts]
+
+    def step(spec, rows, base):
+        return {r: STOP[0] if spec[r][1] + 2 - len(prompts[spec[r][2]]) >= want[spec[r][2]] else 0 for r in rows}
+
+    def secs(rows):
+        ms, lanes = choices[rows]
+        return bulk_decode(step, prompts, list(range(len(prompts))), lanes, rows, slots - rows, new, min(shared, rows))[1]["passes"] * ms
+
+    return min(sorted(choices), key=secs)
 
 
 def float_greedy(m, name, ids, new):

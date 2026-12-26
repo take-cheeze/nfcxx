@@ -12,6 +12,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "hexagon-llm" / "common"))  # plamo3_reference, llm_reference
 import chain_design as C
+from rows_design import Launches
 from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
@@ -75,53 +76,25 @@ class HostBuf:
         self.a = raw[o:o + n * 4].view(np.float32)
 
 
-class FusedRows:
-    """rows_design.py's launches (an xclbin and hardware context of their own), with ChainRows' interface: an arena a
-    stream; W is a launch's weight buffer.  result() -> (q/k/v or logits [groups][16][16], residual stream)"""
+def rows_dir(bdir, rows):
+    """where the fused kinds for `rows` rows a launch are"""
+    return Path(bdir) if rows == 16 else Path(bdir) / f"rows{rows}"
 
-    def __init__(self, bdir, streams):
-        import pyxrt
-        import rows_design as D
-        from xdna_rt import Runner
-        self.D, self.nt, self.dirs = D, D.NT, pyxrt.xclBOSyncDirection
-        self.rt = Runner(Path(bdir) / "rmid" / "final.xclbin")
-        for k in D.KINDS:
-            self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
-        self.ar = [self.rt.buf(0, D.ARENA * 4, np.float32) for _ in range(streams)]
-        for b in self.ar:
-            b.a[:] = 0
-            b.to_dev()
 
-    def weight(self, kind, gains, mats):
-        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(*self.D.KINDS[kind]))
-        b.a[:self.D.HEADB] = self.D.pack_head(kind, gains)
-        b.a[self.D.HEADB:] = np.concatenate(mats, 1).reshape(-1)
-        b.to_dev()
-        return b
+class FusedRows(Launches):
+    """rows_design.py's launches, with ChainRows' interface"""
 
-    def start(self, s, name, W):
-        D, b = self.D, self.ar[s]
-        off, n = (D.A_H, C.HID * D.NT) if name == "rfirst" else (D.A_XO, C.ATTN * D.NT // 2)
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, n * 4, off * 4)
-        return self.rt.start(name, b, W)
+    def __init__(self, bdir, streams, rows=16):
+        super().__init__(rows_dir(bdir, rows), streams)
 
     def result(self, s, name, run):
-        import pyxrt
-        st = run.wait(60000)
-        if st != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
-            raise RuntimeError(f"{name}: {st}")
-        D, b = self.D, self.ar[s]
-        n = (C.VOCAB if name == "rlast" else C.QKV) * D.NT
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, D.A_Y * 4)
-        if name == "rlast":
-            b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, C.HID * D.NT * 4, D.A_H * 4)
-        return b.a[D.A_Y:D.A_Y + n]
+        return super().result(s, name, run, stream=name == "rlast")
 
 
 class ChainModel:
-    def __init__(self, ckpt, qdir, bdir, streams=8, npu_attn=True, chain=True):
+    def __init__(self, ckpt, qdir, bdir, streams=8, npu_attn=True, chain=True, rows=16):
         """chain=False: only the fused multi-row launches (rows_design.py; prompt and draft-tree passes, no step()):
-        one hardware context and one copy of the weights"""
+        one hardware context and one copy of the weights; rows: a fused launch's"""
         import plamo3_reference as R
         import pyxrt
         from xdna_rt import Runner
@@ -150,9 +123,9 @@ class ChainModel:
                 self.tok.a[C.TOKK[k] * C.PIECE:][:C.CFGN].view(np.int32)[:] = C.cfg_words(k)
             self.tok.to_dev()
         self.pre = None
-        self.fused = (Path(bdir) / "rmid").exists()
+        self.fused = (rows_dir(bdir, rows) / "rmid").exists()
         if self.fused:
-            self.pre = FusedRows(bdir, streams)
+            self.pre = FusedRows(bdir, streams, rows)
             R = self.pre.nt
             self.st = [dict(qkv=np.zeros((R, C.QKV), np.float32), att=np.zeros((R, C.ATTN), np.uint16),
                             zero=np.zeros(R, np.float32)) for _ in range(streams)]
@@ -240,14 +213,13 @@ class ChainModel:
                                 C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last]))
 
     def _fused_weights(self, Z, zh):
-        D, L, zero = self.pre.D, self.R.L, np.zeros(C.HID, np.float32)
-        m = lambda i, k, *o: D.pack(Z[i][k + "_q"], Z[i][k + "_s"].reshape(-1), *o)
-        out = [self.pre.weight("rfirst", (zero, zero, zero, self.g0), [m(0, "qkv")])]
+        L, mat = self.R.L, lambda z, k: (z[k + "q"], z[k + "s"].reshape(-1))
+        out = [self.pre.weight("rfirst", {"qkv": mat(Z[0], "qkv_")}, {"next": self.g0})]
         for i in range(L):
-            hq, hs, hn = zh["q"], zh["s"].reshape(-1), C.VOCAB // D.HEAD_PARTS
-            nxt = [m(i + 1, "qkv")] if i + 1 < L else [D.pack(hq[j:j + hn], hs[j:j + hn]) for j in range(0, C.VOCAB, hn)]
-            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", self.gains[i],
-                                       [m(i, "o"), *[m(i, "gu", D.gu_order(j)) for j in range(D.GU_PARTS)], m(i, "d")] + nxt))
+            m = {k: mat(Z[i], k + "_") for k in ("o", "gu", "d")}
+            m.update({"qkv": mat(Z[i + 1], "qkv_")} if i + 1 < L else {"head": mat(zh, "")})
+            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", m,
+                                       dict(zip(("post_mixer", "pre_mlp", "post_mlp", "next"), self.gains[i]))))
         return out
 
     def _pass_fused(self, s, toks, pos, logits, tree=None, segs=None):
@@ -263,15 +235,21 @@ class ChainModel:
             pos + (int(tree[1][j]) if tree else j) for j in range(n)]
         tabs = [self._rope_cs(q) for q in at]
         cs = [np.stack([t[k] for t in tabs]) for k in (0, 1)]
+        if segs:
+            sa = np.array([x for _, x, _, _ in segs] + [n], np.int32)
+            sp = np.array([q for *_, q in segs], np.int32)
         raw = yield "rfirst", self.fw[0]
         for i in range(r.L):
             o.finish_rows(P(raw), C.QKV, D.NT, n, P(st["zero"]), P(one), P(st["qkv"]), C.QKV)
             if segs is None:
                 self._attn(i, P(st["qkv"]), pos, n, cs, P(st["att"]), tree)
             else:
-                for kv, x, y, q in segs:
-                    self._attn(i, P(st["qkv"]) + x * C.QKV * 4, q, y - x, [c[x:] for c in cs],
-                               P(st["att"]) + x * C.ATTN * 2, cache=kv[i])
+                full = (i + 1) % r.pattern == 0
+                kv = np.array([v[i].a.ctypes.data for v, *_ in segs], np.uintp)
+                rc = o.attn_texts(len(segs), P(sa), P(sp), P(kv), P(st["qkv"]), r.nh, r.nkv, r.hd,
+                                  0 if full or r.window is None else r.window, P(cs[1 if full else 0]), P(self.qn1[i]),
+                                  P(self.kn1[i]), C.NB, float(self.scale), P(st["att"]))
+                assert rc == 0, "hostops.c: unsupported attention shape"
             o.stage_blk(P(st["att"]), n, D.NT, C.ATTN, P(a) + D.A_XO * 4)
             if i + 1 == r.L and not logits:  # the last layer's keys and values are in: nothing else is needed
                 return None
@@ -307,10 +285,10 @@ class ChainModel:
             out.append(np.concatenate([c, c, -sn, sn]).astype(np.float32))
         return out
 
-    def _attn(self, i, qkv, pos0, rows, cs, out, tree=None, cache=None):
+    def _attn(self, i, qkv, pos0, rows, cs, out, tree=None):
         """layer i's attention of positions pos0 .. pos0+rows-1 (hostops.c): qkv [rows][4096] (address) -> k/v into
         the cache, bf16 [rows][3072] into out; cs: (local, full) rope tables, [rows][256] each; tree: the rows'
-        (visibility bits, depths) if they are a draft tree; cache: another text's than the model's own"""
+        (visibility bits, depths) if they are a draft tree"""
         r = self.R
         full = (i + 1) % r.pattern == 0
         window = 0 if full or r.window is None else r.window
@@ -318,11 +296,9 @@ class ChainModel:
             self._cache_sync(self.dev_dirty, False)
             self.dev_dirty = None
         rc = self.ops.attn_rows(qkv, rows, r.nh, r.nkv, r.hd, pos0, window, cs[1 if full else 0].ctypes.data,
-                                self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, (cache or self.cache[i]).a.ctypes.data,
+                                self.qn1[i].ctypes.data, self.kn1[i].ctypes.data, self.cache[i].a.ctypes.data,
                                 C.NB, float(self.scale), out, *([x.ctypes.data for x in tree] if tree else (None, None)))
         assert rc == 0, "hostops.c: unsupported attention shape"
-        if cache is not None:
-            return
         self.host_dirty = self._grow(self.host_dirty, pos0, pos0 + rows)
 
     def load_medusa(self, path):
@@ -588,16 +564,17 @@ class ChainModel:
         return self._result(last)
 
 
-def _hostops():
-    """hostops.c, built on first use (gcc) next to the source"""
+def _hostops(hd=128):
+    """hostops.c for heads of hd, built on first use (gcc) next to the source"""
     import ctypes, subprocess
-    src, so = HERE / "hostops.c", HERE / "hostops.so"
+    src, so = HERE / "hostops.c", HERE / ("hostops.so" if hd == 128 else f"hostops{hd}.so")
     if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
         subprocess.run(["gcc", "-O3", "-march=native", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math",
-                        "-fopenmp", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
+                        "-fopenmp", "-shared", "-fPIC", f"-DHD={hd}", "-o", str(so), str(src), "-lm"], check=True)
     lib = ctypes.CDLL(str(so))
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, I, F, P, P, P], I),
+           "attn_texts": ([I, P, P, P, P, I, I, I, I, P, P, P, I, F, P], I),
            "stage_blk": ([P, I, I, I, P], None),
            "draft": ([P, I, P, P, P, P, P, I, F, I, P, P], None),
            "move_kv": ([P, I, I, I, I], None),
@@ -707,7 +684,7 @@ def decode(m, ids, lg, max_new, spec=False, on_logits=None):
 
 
 def translate_bulk(m, prompts, max_new, streams=2):
-    """greedy decoding of many prompts (token lists) on the fused rows: a pass's 16 rows are of any texts, one for each
+    """greedy decoding of many prompts (token lists) on the fused rows: a pass's rows are of any texts, one for each
     text that decodes, the rest for prompts; a finished text's slot goes to the next one.  `streams` passes, each with
     slots of its own, overlap: one's attention runs on the host during another's launch.  (outputs, passes, rows used)"""
     R, todo, out = m.pre.nt, collections.deque(enumerate(prompts)), [None] * len(prompts)
@@ -767,9 +744,10 @@ def cmd_bulk(a):
     texts = [t.rstrip("\n") for t in open(a.input)]
     lines = [i for i, t in enumerate(texts) if t.strip()]
     todo = tokenizer_call(a.checkpoint, "encode", [prompt(texts[i], a.target) for i in lines]) if lines else []
-    m = ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams, chain=False)
+    m = ChainModel(a.checkpoint, a.qdir, a.bdir, streams=a.streams, chain=False, rows=32)
+    assert m.fused, "bulk needs the fused kinds for 32 rows: plamo3_chain.py build"
     if "HOSTOPS_THREADS" not in os.environ:
-        m.ops.hostops_threads(4)  # 16 rows of attention a launch: 176 tokens/s, 117 on one thread
+        m.ops.hostops_threads(4)  # a launch's rows of attention: 1.5x the tokens/s of one thread (16 rows)
     t0 = time.time()
     out, passes, used = translate_bulk(m, todo, a.max_new, a.streams)
     dt, n, np_ = time.time() - t0, sum(map(len, out)), sum(map(len, todo))
@@ -840,7 +818,7 @@ def main():
     r.add_argument("--spec", action="store_true", help="prompt-lookup drafts verified in multi-row passes")
     r.add_argument("--medusa", metavar="HEADS.npz", help="draft trees from Medusa heads (npu-zenpu/plamo3/medusa_train.py)")
     r.add_argument("--host-attn", action="store_true", help="decode attention on the host between launches")
-    k = sp.add_parser("bulk", help="translate a file's lines, 16 texts a pass (needs the fused kinds)")
+    k = sp.add_parser("bulk", help="translate a file's lines, up to 32 texts a pass (needs the fused kinds)")
     for x in ("checkpoint", "qdir", "bdir", "input", "output"):
         k.add_argument(x)
     k.add_argument("--target", default="en")
@@ -862,7 +840,8 @@ def main():
         iron.set_current_device(NPU2())
         C.build(a.bdir)
         import rows_design
-        rows_design.build(a.bdir)
+        for rows in (16, 32):
+            rows_design.build(rows_dir(a.bdir, rows), rows)
     else:
         cmd_run(a)
 

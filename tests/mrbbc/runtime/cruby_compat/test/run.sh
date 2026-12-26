@@ -16,7 +16,7 @@ ruby_cmd=${RUBY_CMD:-bundle exec ruby}
 cruby=${CRUBY:-ruby}
 cd "$root"
 scripts/setup-mrbbc.sh >/dev/null
-scripts/setup-qbe.sh >/dev/null
+scripts/mrbbc-codegen --check
 onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
@@ -50,6 +50,8 @@ run_one() {
   local xflags=("$@") xlibs=() files=()
   for f in "$@"; do case $f in -l*|-Wl,*) xlibs+=("$f") ;; esac; done  # link flags, on both sides
   if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
+  # shellcheck disable=SC2206 # (a source may be a glob)
+  files=(${files[@]})
   mkdir -p "$w/cruby" "$w/mrbbc"
   # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
   # nio4r_ext.c includes ../libev/ev.c) resolves through the sibling directories of the extension, linked into $w
@@ -63,7 +65,7 @@ run_one() {
   # its directory is an rpath too: CRuby's own loader (nix) does not search the system's libraries
   local cxxlib=""
   for c in "${files[@]}"; do case "$c" in *.cc|*.cpp) cxxlib="\$LIBS << ' -lstdc++'; \$LDFLAGS << ' -Wl,-rpath,$(dirname "$(c++ -print-file-name=libstdc++.so.6)")'" ;; esac; done
-  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n%s\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "$cxxlib" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n\$CXXFLAGS = \$CXXFLAGS.to_s + ' %s'\n%s\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "${xflags[*]}" "$cxxlib" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
   # a gem's extconf.h (mkmf's create_header: its configuration results, here the -D flags) is generated for both sides
   write_extconf "$w/cruby" "${xflags[@]}"
   # a test with a `system` file runs the CRuby side on the system's own copy of the extension (digest: its Init functions are
@@ -96,7 +98,7 @@ run_one() {
   cat "$app" >> "$w/mrbbc/program.rb"
   MRBBC_CLOSED_REQUIRES=1 BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
-  build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
+  scripts/mrbbc-codegen "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
   local objs=() link=cc
   # a flag with a quoted string value is written \"..\" for mkmf's Makefile (the shell takes the backslashes out there); the compiler is run
@@ -166,7 +168,10 @@ while read -r -u 3 test gem version sum dir init srcs extra; do
     fi
     rm -rf "$g.tmp" && mkdir -p "$g.tmp" && tar -xOf "$gems/$gem-$version.gem" data.tar.gz | tar -xz -C "$g.tmp" && mv "$g.tmp" "$g"
   fi
+  # a static library that a flag names in another gem beside this one (mini_racer's V8, 200 MB): run where that gem is
+  lib=$(printf '%s\n' ${extra//@GEM@/$g} | sed -n 's/^-Wl,\(\/.*\.a\)$/\1/p')
+  if [ -n "$lib" ] && [ ! -f "$lib" ]; then echo "cruby-compat $test: not run, there is no $lib"; continue; fi
   # shellcheck disable=SC2086
-  run_one "$test" "$g/$dir" "$here/$test/app.rb" "$init" "$srcs" $extra
+  run_one "$test" "$g/$dir" "$here/$test/app.rb" "$init" "$srcs" ${extra//@GEM@/$g}
 done 3< "$here/gems.txt"
 exit $failed

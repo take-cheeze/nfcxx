@@ -75,7 +75,6 @@ Dir.mktmpdir('mrbbc-driver-tokens') do |dir|
     end
     {
       'block' => ['"a".each_byte(&1)', 'TypeError'],
-      'nil_block' => ['"a".each_byte(&nil)', 'NotImplementedError'],
       'receiver' => ['[1].each_byte { |byte| byte }', 'NoMethodError'],
       'copy_receiver' => ['[1].b', 'NoMethodError']
     }.each do |name, (body, error)|
@@ -86,6 +85,13 @@ Dir.mktmpdir('mrbbc-driver-tokens') do |dir|
       raise "#{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
       MrbbcHarness.synchronize { primitive_checks += 1 }
     end
+    # each_byte(&nil) is each_byte without a block: an Enumerator
+    test = File.join(layout_dir, 'nil_block.rb')
+    File.write(test, "p \"ab\".each_byte(&nil).to_a\n")
+    exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "nil_block-#{value}"), value: value)
+    out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+    raise "nil_block: #{out.inspect} #{err}" unless status.success? && out == "[97, 98]\n"
+    MrbbcHarness.synchronize { primitive_checks += 1 }
     { 'arity' => '"a".each_byte(1) { 0 }', 'copy_arity' => '"a".b(1)' }.each do |name, body|
       test = File.join(layout_dir, "#{name}.rb")
       File.write(test, body + "\n")

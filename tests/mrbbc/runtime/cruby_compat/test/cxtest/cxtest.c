@@ -83,6 +83,16 @@ static VALUE cx_encoding(VALUE self, VALUE s) {
                               INT2FIX(rb_enc_str_asciionly_p(s)));
 }
 
+/* a buffer that takes the encoding of the first bytes that are not ASCII (rb_enc_str_buf_cat, Nokogiri's HTML5 serializer) */
+static VALUE cx_enc_buf(VALUE self, VALUE s, VALUE more) {
+  VALUE out = rb_str_buf_new(16);
+  rb_enc_str_buf_cat(out, "<", 1, rb_utf8_encoding());
+  VALUE before = rb_str_dup(out);
+  rb_enc_str_buf_cat(out, RSTRING_PTR(s), RSTRING_LEN(s), rb_enc_get(s));
+  rb_enc_str_buf_cat(out, RSTRING_PTR(more), RSTRING_LEN(more), rb_enc_get(more));
+  return rb_ary_new_from_args(2, before, out);
+}
+
 /* ---- arrays and hashes ---- */
 static int cx_pair(VALUE key, VALUE value, VALUE acc) {
   rb_ary_push(acc, rb_ary_new_from_args(2, key, value));
@@ -167,6 +177,17 @@ static VALUE cx_ensure(VALUE self, VALUE arg) {
   rb_gc_register_address(&cx_ensure_log);
   return rb_ensure(cx_body, arg, cx_ensurer, rb_str_new_cstr("ensured"));
 }
+/* a block's break or return passes an rb_protect (a method is called before rb_jump_tag passes it on) and an rb_ensure */
+static VALUE cx_yielder(VALUE arg) { return rb_yield(arg); }
+static VALUE cx_protect_yield(VALUE self, VALUE arg) {
+  int state = 0;
+  VALUE r = rb_protect(cx_yielder, arg, &state);
+  rb_funcall(arg, rb_intern("<<"), 1, INT2FIX(state != 0));
+  if (state) rb_jump_tag(state);
+  return r;
+}
+static VALUE cx_yield_ensurer(VALUE arg) { return rb_funcall(arg, rb_intern("<<"), 1, INT2FIX(9)); }
+static VALUE cx_ensure_yield(VALUE self, VALUE arg) { return rb_ensure(cx_yielder, arg, cx_yield_ensurer, arg); }
 static VALUE cx_ensure_log_get(VALUE self) { return cx_ensure_log; }
 
 /* ---- a class with typed data, an allocator and a mark function ---- */
@@ -202,6 +223,17 @@ static VALUE counter_incr(VALUE self) {
   if (rb_block_given_p()) rb_yield(LONG2NUM(c->count));
   return self;
 }
+static VALUE counter_set_step(VALUE self, VALUE step) {
+  counter_get(self)->count += NUM2LONG(step);
+  return step;
+}
+static VALUE cx_time(VALUE self, VALUE sec, VALUE nsec, VALUE offset) {
+  struct timespec ts;
+  ts.tv_sec = NUM2LONG(sec);
+  ts.tv_nsec = NUM2LONG(nsec);
+  return rb_time_timespec_new(&ts, NIL_P(offset) ? INT_MAX - 1 : NUM2INT(offset));
+}
+static VALUE cx_time_nano(VALUE self, VALUE sec, VALUE nsec) { return rb_time_nano_new(NUM2LONG(sec), NUM2LONG(nsec)); }
 static VALUE counter_count(VALUE self) { return LONG2NUM(counter_get(self)->count); }
 static VALUE counter_to_s(VALUE self) {
   counter_t *c = counter_get(self);
@@ -211,6 +243,9 @@ static VALUE counter_make(VALUE klass, VALUE n) {
   VALUE obj = rb_class_new_instance(1, &n, klass);
   return obj;
 }
+
+/* an exception that C makes with its class's new (Oj's parse errors) */
+static VALUE cx_new_error(VALUE self, VALUE klass, VALUE text) { return rb_class_new_instance(1, &text, klass); }
 
 /* ---- a plain class with attributes and constants ---- */
 static VALUE point_init(VALUE self, VALUE x, VALUE y) {
@@ -309,6 +344,19 @@ static VALUE cx_gc_words(VALUE self) {
   return r;
 }
 
+/* rb_call_super: into a program's method (a module prepended to a program's class), another C method, and a singleton's */
+static VALUE loud_greet(int argc, VALUE *argv, VALUE self) {
+  return rb_str_append(rb_str_dup(rb_call_super(argc, argv)), rb_str_new_cstr("!"));
+}
+static VALUE counter3_init(VALUE self) {
+  VALUE three = INT2FIX(3);
+  return rb_call_super(1, &three);
+}
+static VALUE counter4_s_make(VALUE self, VALUE n) {
+  n = INT2FIX(FIX2INT(n) * 2);
+  return rb_call_super(1, &n);
+}
+
 void Init_cxtest(void) {
   id_call = rb_intern("call");
   id_to_s = rb_intern("to_s");
@@ -328,6 +376,7 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "str", cx_str, 1);
   rb_define_module_function(mCx, "upcase_in_place", cx_upcase_in_place, 1);
   rb_define_module_function(mCx, "encoding", cx_encoding, 1);
+  rb_define_module_function(mCx, "enc_buf", cx_enc_buf, 2);
   rb_define_module_function(mCx, "collections", cx_collections, 2);
   rb_define_module_function(mCx, "call", cx_call, 3);
   rb_define_module_function(mCx, "each_twice", cx_each_twice, 1);
@@ -338,6 +387,8 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "protect", cx_protect, 1);
   rb_define_module_function(mCx, "rescue", cx_rescue, 1);
   rb_define_module_function(mCx, "ensure", cx_ensure, 1);
+  rb_define_module_function(mCx, "protect_yield", cx_protect_yield, 1);
+  rb_define_module_function(mCx, "ensure_yield", cx_ensure_yield, 1);
   rb_define_module_function(mCx, "ensure_log", cx_ensure_log_get, 0);
   rb_define_module_function(mCx, "keep", cx_keep, 1);
   rb_define_module_function(mCx, "kept", cx_kept, 0);
@@ -350,16 +401,20 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "block_wrap", cx_block_wrap, 1);
   rb_define_module_function(mCx, "block_raise", cx_block_raise, 1);
   rb_define_module_function(mCx, "iterate", cx_iterate, 1);
+  rb_define_module_function(mCx, "new_error", cx_new_error, 2);
   rb_define_module_function(mCx, "make_proc", cx_make_proc, 1);
   rb_define_module_function(mCx, "catch_it", cx_catch_it, 1);
   rb_define_module_function(mCx, "throw_it", cx_throw_it, 2);
   rb_define_module_function(mCx, "gc_words", cx_gc_words, 0);
+  rb_define_module_function(mCx, "time", cx_time, 3);
+  rb_define_module_function(mCx, "time_nano", cx_time_nano, 2);
 
   cCounter = rb_define_class_under(mCx, "Counter", rb_cObject);
   rb_define_alloc_func(cCounter, counter_alloc);
   rb_define_method(cCounter, "initialize", counter_init, -1);
   rb_define_method(cCounter, "incr", counter_incr, 0);
   rb_define_method(cCounter, "count", counter_count, 0);
+  rb_define_method(cCounter, "step=", counter_set_step, 1);
   rb_define_method(cCounter, "to_s", counter_to_s, 0);
   rb_define_singleton_method(cCounter, "make", counter_make, 1);
   rb_define_alias(cCounter, "value", "count");
@@ -369,4 +424,13 @@ void Init_cxtest(void) {
   rb_define_attr(cPoint, "x", 1, 0);
   rb_define_attr(cPoint, "y", 1, 1);
   rb_define_method(cPoint, "norm1", point_norm1, 0);
+  rb_define_method(cPoint, "format", point_norm1, 0);
+
+  VALUE mLoud = rb_define_module_under(mCx, "Loud");
+  rb_define_method(mLoud, "greet", loud_greet, -1);
+  rb_define_method(mLoud, "missing_super", loud_greet, -1);
+  VALUE cCounter3 = rb_define_class_under(mCx, "Counter3", cCounter);
+  rb_define_method(cCounter3, "initialize", counter3_init, 0);
+  VALUE cCounter4 = rb_define_class_under(mCx, "Counter4", cCounter);
+  rb_define_singleton_method(cCounter4, "make", counter4_s_make, 1);
 }

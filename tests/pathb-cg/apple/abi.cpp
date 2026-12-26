@@ -1,5 +1,5 @@
-// The calling convention of arm64 macOS between Path B and clang (apple/abi.c): small arguments on the stack have their own size, and an
-// aggregate that is aligned on 16 bytes skips no register. tests/pathb-cg/cross.sh arm64_apple.
+// The calling convention of macOS between Path B and clang (apple/abi.c): small arguments on the stack have their own size, and an
+// aggregate that is aligned on 16 bytes skips no register. tests/pathb-cg/cross.sh arm64_apple, amd64_apple.
 #define L long,long,long,long,long,long,long,long
 struct alignas(16) Q { long a, b; };
 extern "C" int k(L,char a,short b,unsigned char c,bool d,int e,float f,signed char g);

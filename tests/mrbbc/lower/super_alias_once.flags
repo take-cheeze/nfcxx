@@ -1,0 +1,1 @@
+--shared-dispatch --sym-names --native-method=send_action

@@ -24,7 +24,7 @@ or Gleam, and it does not specialize an interpreter.
 | Piece | Where it comes from |
 | --- | --- |
 | Parsing, types, pattern-match compilation, optimization, `.beam` files | `erlc`, `elixirc`, `gleam build --target erlang` (which writes `.erl` and calls `erlc`) |
-| IR, QBE IL, assembly | Path B (`scripts/pathb-qbe-emit.rb`, `3rd/qbe`); `ocamlbc` needed no emitter change |
+| IR, QBE IL, assembly | Path B (`scripts/pathb-qbe-emit.rb`, QBE); `ocamlbc` needed no emitter change |
 | Terms, GC, BIFs, scheduler, ports, ets, binaries, the `.beam` loader | OTP's erts, built from a pinned release (OTP-29.2 in the spike), with two small patches |
 | Chunk reader, instruction decoding, lowering to IR, region table, driver | **new** (`tools/beambc`, `scripts/nfcxx-beam.rb`) |
 | Runtime glue: attaching lowered functions to loaded modules, resume stubs, yields | **new** (`tools/beambc/runtime/`; the spike's `beambc_probe.c` is the first sketch) |
@@ -234,7 +234,7 @@ This is a record of what was done, not a script that has been run end to end.
 ### erts built with nfcc
 
 `nfcc` (Path B and QBE) was set up in the same session (`git submodule update --init --depth 1 3rd/qbe 3rd/edg`,
-`scripts/setup-qbe.sh`, `scripts/setup-pathb.sh`, `scripts/setup-edg.sh`; the last gives the `libC.a` that nfcc links
+`scripts/setup-pathb.sh`, `scripts/setup-edg.sh`; the last gives the `libC.a` that nfcc links
 with) and pointed at the OTP-29.2 emulator: `make ... CC=nfcc EMU_CC=nfcc`. The emulator's Makefile hard-codes
 `EMU_CC = gcc` for `beam_emu.c`, the interpreter loop, so that one needs the override too.
 

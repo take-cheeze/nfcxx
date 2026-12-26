@@ -28,6 +28,7 @@ static const Named named[] = {
     {"2x2 maximum, 32 channels", {28, 28, 32, 32, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 5, false, false, true, true}},
     {"sum, 32 channels", {28, 28, 32, 32, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 10, true, false, true, false, true}},
     {"5x5, image of 1 to 32", {27, 30, 1, 32, 5, 5, 1, 1, 2, 2, 2, 2, 7, 0, 2, 9, false, true}},    // its lines at any address
+    {"1x1, 8 to 64", {28, 28, 8, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 5, true}}, // a step for a sum: 4 kernels at a time at most
 };
 static const int NAMED = sizeof named / sizeof *named;
 
@@ -53,8 +54,8 @@ static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *opera
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
             for (int rs = 0; rs < l.rows() * l.columns(); rs++)
-                for (int k = group; k < group + 8 && k < l.kernels(); k++)
-                    for (int b = 0; b < 8; b++) *weight++ = k < l.k && l.weight_at(k, a, rs, b, column, channel) ? random_bits() >> 8 : 0;
+                for (int slot = group; slot < group + l.slots(group); slot++)
+                    for (int b = 0; b < 8; b++) *weight++ = l.weight_at(group, slot, a, rs, b, column, channel) ? random_bits() >> 8 & 255 : 0;
     for (int k = 0; k < l.kernels(); k++) operand[2 * k] = pick(-300, 300), operand[2 * k + 1] = pick(1, 20);
 }
 
@@ -68,8 +69,8 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
                   const int8_t *other = nullptr) {
     const int ow = l.ow(), oh = l.oh();
     for (int k = 0; k < l.k; k++) {
-        const int group = k & ~7, in_group = l.kernels() - group < 8 ? l.kernels() - group : 8;
-        const int8_t *w0 = weight + group * l.kernel_bytes() + (k - group) * 8;
+        const int group = k & ~7, in_group = l.slots(group);
+        const int8_t *w0 = weight + group * l.kernel_bytes() + l.slot_of(k) * 8;
         // An image's weight of row r, column s and channel c: the row's last is at the end of its atom.
         auto image_sum = [&](int r, int s, const int8_t *pixel) {
             const int back = l.kw - 1 - s, a = back / l.pixels(), end = 8 - back % l.pixels() * l.c;
@@ -81,7 +82,7 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
         for (int oy = 0; oy < oh; oy++)
             for (int ox = 0; ox < ow; ox++) {
                 int32_t sum = l.max ? INT32_MIN : 0;
-                const int8_t *w = w0 + k % 8;
+                const int8_t *w = l.wide() ? weight + group * l.kernel_bytes() + k % 8 : w0 + k % 8; // depthwise: packed, or in its slot
                 for (int r = 0; l.depthwise && r < l.rows(); r++)
                     for (int s = 0; s < l.kw; s++, w += in_group * 8) {
                         const int y = oy * l.sy - l.top + (l.sum ? 0 : r), x = ox * l.sx - l.left + s;

@@ -145,6 +145,7 @@ struct LowerOptions {
   // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
   // default; --no-type-flow disables it.
   bool type_flow = true;
+  bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;

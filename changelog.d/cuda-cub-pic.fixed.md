@@ -1,0 +1,1 @@
+- cuda: a shared library can use the device-wide CUB functions: their archive is position-independent.

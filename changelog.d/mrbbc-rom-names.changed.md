@@ -1,0 +1,1 @@
+- mrbbc: with `--no-sym-names`, the names a program hands over as strings (instance variables, constants) are found in its ROM table instead of being kept again in RAM.

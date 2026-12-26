@@ -6,15 +6,14 @@
 # (lean-pathb-run.sh -l) that a host without a Lean runtime calls through leanrt_call_string. On every case in cases/
 # the three must print the same lines, and those must be the lines in the .want file.
 #
-# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+# Exit 77 (skip) when lean, lake, or ruby is not available.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
-   [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb/autograd: need lean, lake, ruby, and QBE"
+   [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/autograd: need lean, lake, and ruby"
   exit 77
 fi
 (cd "$root/lean" && lake build Autograd LeanPathB onnx_autograd >/dev/null) || { echo "FAIL: lake build"; exit 1; }

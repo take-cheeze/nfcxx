@@ -42,7 +42,7 @@ static int run_tests(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string inc = argc > 1 ? argv[1] : ".";
   nfceval::Engine eng;
-  std::printf("-- route: %s\n", eng.route() == nfceval::Engine::Route::qbemir ? "qbemir (in process)" : "shared object");
+  std::printf("-- route: %s\n", eng.route() == nfceval::Engine::Route::jit ? "jit (in process)" : "shared object");
   eng.add_flag("-I" + inc);
   eng.include("<vector>");
   eng.include("<stdexcept>");
@@ -143,10 +143,10 @@ static int run_tests(int argc, char** argv) {
     eng2.bind_method("Counter_bump", &Counter::bump);
     CHECK(eng2.eval<int>("counter * 2") == 42);
     CHECK(eng2.compiles() == 0 && eng2.loads() == 1);
-    // qbemir: the machine code too comes from the cache (the first engine's call saved it), nothing compiled by MIR
-    if (eng2.route() == nfceval::Engine::Route::qbemir) {
+    // jit: the machine code too comes from the cache (the first engine saved it), nothing is compiled
+    if (eng2.route() == nfceval::Engine::Route::jit) {
       CHECK(eng2.jit_cached() > 0 && eng2.jit_compiled() == 0);
-      if (eng2.jit_compiled() != 0) std::printf("qbemir: %lu cached, %lu compiled\n", eng2.jit_cached(), eng2.jit_compiled());
+      if (eng2.jit_compiled() != 0) std::printf("jit: %lu cached, %lu compiled\n", eng2.jit_cached(), eng2.jit_compiled());
     }
   }
 
@@ -200,11 +200,12 @@ static int run_tests(int argc, char** argv) {
   try {
     eng.eval<int>("std::vector<int> v(3); (void)v.at(9); return 0;");
   } catch (const nfceval::RuntimeError& e) {
-    got = std::string(e.what()).find("vector::_M_range_check") != std::string::npos;
+    // (libstdc++'s message, or libc++'s: "vector")
+    got = std::string(e.what()).find("vector::_M_range_check") != std::string::npos || std::string(e.what()) == "vector";
   }
   CHECK(got);
 
-  // A bound host function throws through the snippet's frames: Path B's code (a shared object, or qbemir's in process, with its
+  // A bound host function throws through the snippet's frames: Path B's code (a shared object, or the JIT's in process, with its
   // unwind tables registered) unwinds with the host's own runtime. The gcc backend's snippets use EDG's runtime (docs/notes/eval.md).
   const char* be = std::getenv("NFCXX_BACKEND");
   if (!(be && std::string(be) == "gcc")) {
@@ -314,8 +315,8 @@ static int run_tests(int argc, char** argv) {
     CHECK(e4.eval<int>("return 5;") == 5);
     CHECK(dtors == 3);
 
-    if (e4.route() == nfceval::Engine::Route::qbemir) {
-      std::printf("-- forget, qbemir: code that registers a thread_local destructor stays loaded\n");
+    if (e4.route() == nfceval::Engine::Route::jit) {
+      std::printf("-- forget, jit: code that registers a thread_local destructor stays loaded\n");
       const char* tl = "struct D { int* p; ~D() { ++*p; } }; static thread_local D t{&dtors}; return t.p == &dtors;";
       e4.set_max_loaded(0);
       CHECK(e4.eval<bool>(tl));

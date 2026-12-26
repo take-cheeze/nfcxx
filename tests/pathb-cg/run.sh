@@ -1,13 +1,13 @@
 #!/bin/bash
-# tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): QBE's tests and those in cases/
-# through it; random functions (fuzz.rb), whose results have to be QBE's; random
-# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; a module of which QBE gets a part; and the
-# driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
+# tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): the tests of the IL (tests/il) and those in cases/
+# through it; random functions (fuzz.rb), whose results have to be those of the C++ that il-c.rb makes of them; random
+# signatures (abi.rb), whose callers and callees are the C compiler's too; random loops (loops.rb), vectorized; input that is not
+# the IL; and the driver, with and without -g.
 #   tests/pathb-cg/run.sh   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "pathb-cg: skipped (needs x86-64 Linux)"; exit 0; }
-[ -x build/qbe/qbe ] || { echo "pathb-cg: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
+. tests/pathb-cg/ref.sh
 cg=$(ruby scripts/pathb-cg.rb) || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 jobs=${JOBS:-$(nproc)}
@@ -17,35 +17,51 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
   else echo "ok $1: $(grep -c '^ok' "$2") pass"; fi
 }
 export repo work cg
-# (a function that fails, and is not one that the tool refuses, is an error)
-printf '#!/bin/sh\nNFCXX_PATHB_CG=strict exec "%s" "--qbe=%s/build/qbe/qbe" "$@"\n' "$cg" "$repo" > "$work/pathb-cg"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$cg" > "$work/pathb-cg"
 chmod +x "$work/pathb-cg"
 
-# QBE's test script writes to one place in /tmp: each test gets its own
-sed -e 's|^dir=.*|dir=$repo/3rd/qbe/tools|' -e 's|^tmp=.*|tmp=$TMPDIR/qbe|' 3rd/qbe/tools/test.sh > "$work/test.sh"
+# the script of the IL's tests writes to one place in /tmp: each test gets its own
+sed -e 's|^dir=.*|dir=$repo/tests/il/tools|' -e 's|^tmp=.*|tmp=$TMPDIR/qbe|' tests/il/tools/test.sh > "$work/test.sh"
 ssa() {
   TMPDIR=$(mktemp -d "$work/t.XXXXXX"); export TMPDIR
-  if out=$(cd "$repo/3rd/qbe" && bin=$work/pathb-cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
+  if out=$(cd "$repo/tests/il" && bin=$work/pathb-cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
   else printf 'FAIL %s\n%s\n' "$1" "$out"; fi
   rm -rf "$TMPDIR"
 }
 export -f ssa
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
+ls "$repo"/tests/il/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
   xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")"' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
-mkdir "$work/v"; cp "$work/test.sh" "$work/v/"; printf '#!/bin/sh\nexec "%s" -V "$@"\n' "$work/pathb-cg" > "$work/v/pathb-cg"; chmod +x "$work/v/pathb-cg"
-ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa |
-  xargs -P "$jobs" -I{} bash -c 'work=$work/v ssa "$1" > "$(mktemp "$work/vssa.XXXXXX")"' _ {}
-cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
+cat "$work"/ssa.* > "$work/ssa"; result "tests/il and cases/" "$work/ssa"
+avx=; grep -qw avx2 /proc/cpuinfo && avx=-Y || echo "skipped: loops of 32-byte vectors (needs AVX2)"
+export avx
+for y in "" $avx; do
+  v=$work/v$y; mkdir "$v"; cp "$work/test.sh" "$v/"; printf '#!/bin/sh\nexec "%s" -V -F %s "$@"\n' "$work/pathb-cg" "$y" > "$v/pathb-cg"; chmod +x "$v/pathb-cg"
+  ls "$repo"/tests/il/vec-*.ssa "$repo"/tests/il/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa |
+    v=$v xargs -P "$jobs" -I{} bash -c 'work=$v ssa "$1" > "$(mktemp "$v/ssa.XXXXXX")"' _ {}
+  cat "$v"/ssa.* > "$v/ssa"; result "tests/il's loops, vectorized${y:+ ($y)}" "$v/ssa"
+done
+
+# temporaries in memory, as mrbbc's lowering writes them, take no room in the frame once they are values: 4000 of them in a function that
+# is 2000 calls deep would need 64 MB
+awk 'BEGIN {
+  print "export function w $deep(w %n) {\n@start"
+  for (i = 0; i < 4000; i++) print "\t%s" i " =l alloc8 8"
+  print "\t%v0 =l extsw %n"
+  for (i = 0; i < 4000; i++) print "\tstorel %v" i ", %s" i "\n\t%l" i " =l loadl %s" i "\n\t%v" i + 1 " =l add %l" i ", " i % 7
+  print "\tjnz %n, @more, @end\n@more\n\t%m =w sub %n, 1\n\t%r =w call $deep(w %m)\n\tret %r\n@end\n\t%e =w copy %v4000\n\tret %e\n}"
+}' > "$work/deep.ssa"
+echo 'int deep(int); int main(void) { return deep(2000) != 11994; }' > "$work/deep.c"
+if "$work/pathb-cg" -o "$work/deep.s" "$work/deep.ssa" && cc -o "$work/deep" "$work/deep.c" "$work/deep.s" && (ulimit -s 8192; "$work/deep"); then
+  echo "ok temporaries in memory: small frames"
+else echo "FAIL temporaries in memory: large frames"; fail=1; fi
 
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
-  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; *) opt= ;; esac
-  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
-    cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
-  timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
-  timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
-  if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
+  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; 6) opt="-V $avx" ;; *) opt= ;; esac
+  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
+    cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
+  timeout 20 "$p.x" > "$p.xo" 2> /dev/null; echo "status $?" >> "$p.xo"
+  if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
   rm -f "$p".*
 }
 export -f fuzz
@@ -54,14 +70,11 @@ seq "$from" $((from + ${PATHB_CG_FUZZ:-200} - 1)) |
   xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 
-# the calling convention: the same signatures compiled by this, by QBE and by the C compiler, which call each other
+# the calling convention: the same signatures compiled by this, twice, and by the C compiler, which call each other
 abi() {
-  local p=$work/a$1 x
+  local p=$work/a$1
   ruby tests/pathb-cg/abi.rb "$1" 10 "$p" && "$work/pathb-cg" -o "$p.x1.s" "$p.il" && "$work/pathb-cg" -o "$p.x2.s" "$p.2.il" &&
-    build/qbe/qbe -o "$p.q2.s" "$p.2.il" || { echo "FAIL seed $1"; return; }
-  for x in x q; do
-    cc -O1 -w -no-pie -o "$p.$x" "$p.c" "$p.x1.s" "$p.${x}2.s" && timeout 20 "$p.$x" > "$p.o" || { echo "FAIL seed $1 ($x)"; head -5 "$p.o"; return; }
-  done
+    cc -O1 -w -no-pie -o "$p.x" "$p.c" "$p.x1.s" "$p.x2.s" && timeout 20 "$p.x" > "$p.o" || { echo "FAIL seed $1"; head -5 "$p.o"; return; }
   echo "ok seed $1"
   rm -f "$p".*
 }
@@ -69,27 +82,41 @@ export -f abi
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
 
-# loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized.
+# loops of vectors: what they leave in memory has to be what il-c.rb's scalar loops leave. Most are vectorized. With -Y: behind an
+# instruction that writes the high half of a register comes vzeroupper before a call, a return or an instruction of SSE.
+cat > "$work/dirty.awk" <<'EOF'
+/^[^ \t.#\/].*:$/ { dirty = 0 }
+/ymm/ { dirty = 1 }
+/vzeroupper/ { dirty = 0 }
+dirty && (/\t(call|ret)/ || /^\t[^v.][a-z0-9]* .*xmm/) { print FNR ": " $0; bad = 1 }
+END { exit bad }
+EOF
+as=$(ruby scripts/qbe-as.rb) || as=
+export as
 loops() {
-  local p=$work/l$1 n
-  ruby tests/pathb-cg/loops.rb "$1" 40 > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" -V -F -o "$p.x.s" "$p.il" &&
-    cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
-  timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
-  n=$(grep -c 'movups %xmm\|pshufd \$238' "$p.x.s")
-  if ! cmp -s "$p.qo" "$p.xo"; then echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6
-  elif [ "$n" -lt 15 ]; then echo "FAIL seed $1: only $n vector stores and sums"
+  local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
+  case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight ;; *) opt="-V $avx" exact=straight ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
+    cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
+  timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
+  n=$(grep -c 'movups %[xy]mm\|pshufd \$238\|vpmaskmov' "$p.x.s")
+  if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6
+  elif ! awk -f "$work/dirty.awk" "$p.x.s" > "$p.w"; then echo "FAIL seed $1: no vzeroupper"; head -3 "$p.w"
+  elif [ -n "$as" ] && ! "$as" -o "$p.o" "$p.x.s" 2> "$p.w"; then echo "FAIL seed $1: qbe-as"; head -3 "$p.w"
+  elif [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"
   else echo "ok seed $1"; fi
   rm -f "$p".*
 }
 export -f loops
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
-# an index that is extended without its sign in a loop that counts with one may step by 4 GB once: no vectors
+# an index that is extended without its sign in a loop that counts with one may step by 4 GB once: a comparison more, of its last value (that the
+# loop is right then: cases/vec-edge.ssa)
 loop() { # EXT START CC
   printf 'export function $f(l %%a, w %%s, w %%n) {\n@b\n\tjmp @h\n@h\n\t%%i =w phi @b %s, @l %%j\n\t%%c =w %s %%i, %%n\n\tjnz %%c, @l, @e\n@l\n\t%%x =l %s %%i\n\t%%o =l mul %%x, 4\n\t%%p =l add %%a, %%o\n\tstorew 7, %%p\n\t%%j =w add %%i, 1\n\tjmp @h\n@e\n\tret\n}\n' "$2" "$3" "$1" |
-    "$work/pathb-cg" -V | grep -c 'movups %xmm'
+    "$work/pathb-cg" -V > "$work/index.s"; echo "$(grep -c 'movups %xmm' "$work/index.s")$(grep -q '^.cmpq' "$work/index.s" && echo +)"
 }
-for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 0" "extsw %s cnew 0"; do
+for c in "extsw %s csltw 1" "extuw %s csltw 1+" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 1+" "extsw %s cnew 1+"; do
   set -- $c
   if [ "$(loop "$1" "$2" "$3")" = "$4" ]; then echo "ok $c"; else echo "FAIL $c"; fi
 done > "$work/index"; result "loops whose index is extended" "$work/index"
@@ -148,22 +175,11 @@ options() {
     "$work/pathb-cg" -N -o "$work/null.s" "$work/null.il" && "$work/pathb-cg" -o "$work/kept.s" "$work/null.il" && grep -q pathb_check "$work/kept.s" &&
       case $f in gone*) ! grep -q pathb_check "$work/null.s" ;; *) grep -q pathb_check "$work/null.s" ;; esac && echo "ok -N $f" || echo "FAIL -N $f"
   done
-  # (values in slots that change places)
-  ruby -e 'n = 24; puts "export function w $main() {\n@s"; n.times { |i| puts "  %a#{i} =l call $id(l #{i})" }
-    puts "@l"; n.times { |i| puts "  %x#{i} =l phi @s %a#{i}, @l %x#{i ^ 1}" }
-    puts "  %i =l phi @s 0, @l %j\n  %j =l add %i, 1\n  %c =w cultl %j, 6\n  jnz %c, @l, @e\n@e\n  %s0 =l copy 0"
-    n.times { |i| puts "  %t#{i} =l mul %s#{i}, 3\n  %s#{i + 1} =l add %t#{i}, %x#{i}" }
-    want = (0...n).reduce(0) { |s, i| (s * 3 + (i ^ 1)) % 2**64 }
-    puts "  %w =w cnel %s#{n}, #{want}\n  ret %w\n}\nexport function l $id(l %x) {\n@s\n  ret %x\n}"' > "$work/opt2.il"
-  "$work/pathb-cg" -n -o "$work/opt.s" "$work/opt2.il" && ! grep -q xmm "$work/opt.s" && grep -q 'popq [-0-9]' "$work/opt.s" &&
-    cc -no-pie -o "$work/opt" "$work/opt.s" && "$work/opt" && echo "ok -n: spilled values" || echo "FAIL -n: spilled values"
 }
 options > "$work/options" 2>&1; result "options" "$work/options"
 
-# QBE is not run when nothing is refused; the data is written as it writes it
+# the text of data
 data() {
-  local f
-  printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"
   cat > "$work/data.il" <<'EOF'
 data $a = { w 1 -2 s_1.5, d d_-2.25, b "x\"y\n" 0 255, h -1 }
 export thread data $t = align 32 { z 100 }
@@ -171,32 +187,113 @@ section "my.sec" "aw" data $s = { l $a+8 $"q u", z 3, z 5, b -1, z 2 }
 common data $c = align 4 { z 12 }
 thread data $u = { l -9223372036854775808 }
 EOF
-  build/qbe/qbe "$work/data.il" | grep -v GNU-stack > "$work/data.q"
-  NFCXX_PATHB_CG=strict "$cg" "--qbe=$work/noqbe" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
-  cmp "$work/data.q" "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff "$work/data.q" "$work/data.x"; }
+  "$cg" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
+  cmp tests/pathb-cg/data.out "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff tests/pathb-cg/data.out "$work/data.x"; }
 }
 data > "$work/data" 2>&1; result "data" "$work/data"
 
-# a function that is refused is QBE's, its neighbours are ours, and they call each other
-cat > "$work/part.il" <<'EOF'
-export function w $second(w %n, ...) {
+# a landing pad has the variables as they are at the call that throws, also those in slots (promote.cpp)
+cat > "$work/pad.il" <<'EOF'
+export function w $f(w %a) {
 @start
-	%big =l alloc8 5000000000
-	%ap =l alloc8 32
-	vastart %ap
-	%a =w vaarg %ap
-	ret %a
-}
-export function w $main() {
-@start
-	%r =w call $second(w 1, ..., w 42)
-	%c =w cnew %r, 42
-	ret %c
+	ehtype 1 0
+	%v =l alloc4 4
+	storew 1, %v
+	jmp @one
+@one
+	ehunwind @pad
+	call $may(w 0)
+	storew 2, %v
+	call $may(w %a)
+	storew 3, %v
+	call $may(w 5)
+	%r =w loadw %v
+	ret %r
+@pad
+	ehpad 0 1
+	%p =l ehptr
+	%q =l call $__cxa_begin_catch(l %p)
+	call $__cxa_end_catch()
+	%s =w loadw %v
+	%s1 =w mul %s, 100
+	ret %s1
 }
 EOF
-if NFCXX_PATHB_CG=strict,stats "$cg" --qbe=build/qbe/qbe -o "$work/part.s" "$work/part.il" 2> "$work/part.err" &&
-   grep -q '1 compiled, 1 refused' "$work/part.err" && cc -o "$work/part" "$work/part.s" && "$work/part"; then echo "ok a part of the module"
-else echo "FAIL a part of the module"; cat "$work/part.err"; fail=1; fi
+printf 'extern "C" int f(int); static int n;\nextern "C" void may(int x) { if (x == 1 || (x == 5 && n)) throw x; }\n%s\n' \
+  'int main() { int a = f(0), b = f(1); n = 1; return !(a == 3 && b == 200 && f(0) == 300); }' > "$work/pad.cpp"
+if "$cg" -o "$work/pad.s" "$work/pad.il" && c++ -o "$work/pad" "$work/pad.cpp" "$work/pad.s" && "$work/pad"; then echo "ok slots in a landing pad"
+else echo "FAIL slots in a landing pad"; fail=1; fi
+
+# forms of the exception tables that the emitter does not write
+pads() {
+  local o
+  for o in "" -U "-G all" -n; do
+    "$cg" $o -o "$work/pads.s" tests/pathb-cg/pads.il && c++ -no-pie -w -o "$work/pads" tests/pathb-cg/pads.cpp "$work/pads.s" &&
+      "$work/pads" > "$work/pads.o" 2>&1; diff "$work/pads.o" tests/pathb-cg/pads.out && echo "ok pads $o" || echo "FAIL pads $o"
+  done
+}
+pads > "$work/pads.log" 2>&1; result "landing pads" "$work/pads.log"
+
+# what is not the IL: a message with the line, and no output
+bad() { # LINE MESSAGE TEXT (with \n and \t)
+  printf "$3" > "$work/bad.il"; rm -f "$work/bad.s"
+  if "$cg" ${4-} -o "$work/bad.s" "$work/bad.il" 2> "$work/bad.err" || [ -e "$work/bad.s" ] || ! grep -q "^pathb-cg: $work/bad.il:$1: .*$2" "$work/bad.err"; then echo "FAIL $2 ($3): $(cat "$work/bad.err")"
+  else echo "ok $2"; fi
+}
+{
+  f='function w $f(w %%a, d %%x) {\n@s\n'
+  bad 1 "data, type or function expected" 'dat $a = { w 1 }\n'
+  bad 2 "invalid size specifier q" 'data $a = {\n q 1 }\n'
+  bad 1 "only one section" 'section "a" section "b" data $a = { w 1 }\n'
+  bad 1 "only data and functions" 'export type :a = { w }\n'
+  bad 1 "only data may be thread-local" 'thread function $f() {\n@s\n ret\n}\n'
+  bad 1 "strings only supported" 'data $a = { w "a" }\n'
+  bad 1 "invalid alignment" 'data $a = align 3 { w 1 }\n'
+  bad 1 "unterminated string" 'data $a = { b "a }\n'
+  bad 3 "undefined type :b" 'type :a = { w }\n\nfunction $f(:b %%x) {\n@s\n ret\n}\n'
+  bad 5 "a value of 2 GB or more" 'type :a = align 1 { 9223372036854775807 }\ntype :b = { w, l 9223372036854775807, :a 3 }\nfunction $f(l %%x) {\n@s\n call $g(:b %%x)\n ret\n}\n'
+  bad 1 "dark types need alignment" 'type :a = { 8 }\n'
+  bad 3 "unknown keyword frob" "$f"' %%b =w frob %%a\n ret %%b\n}\n'
+  bad 3 "%b has no definition" "$f"' ret %%b\n}\n'
+  bad 3 "%x of class d is used as one of class w" "$f"' ret %%x\n}\n'
+  bad 4 "definitions of several classes for %a" "$f"' %%b =w add %%a, 1\n %%a =d copy %%x\n ret %%b\n}\n'
+  bad 3 "rem has no result of class d" "$f"' %%b =d rem %%x, %%x\n ret 0\n}\n'
+  bad 3 "invalid floating point constant" "$f"' %%b =d add %%x, d_1.5e\n ret 0\n}\n'
+  bad 3 "invalid blit size" "$f"' blit $a, $b, -1\n ret 0\n}\n'
+  bad 3 "the end of the line expected" "$f"' ret 0 1\n}\n'
+  bad 4 "a label expected" "$f"' ret 0\n ret 1\n}\n'
+  bad 4 "the last block has no jump" "$f"' %%b =w add %%a, 1\n}\n'
+  bad 3 "@t is not defined" "$f"' jmp @t\n}\n'
+  bad 3 "a jump to the first block" "$f"' jmp @s\n}\n'
+  bad 5 "a block defined twice" "$f"' jmp @t\n@t\n@t\n ret 0\n}\n'
+  bad 4 "a phi that is not at the start" "$f"' %%b =w copy 1\n %%c =w phi\n ret 0\n}\n'
+  bad 5 "a phi without an operand for each" "$f"' jnz %%a, @t, @u\n@t\n %%c =w phi\n ret %%c\n@u\n ret 0\n}\n'
+  bad 5 "for a block that does not jump" "$f"' jmp @t\n@t\n %%c =w phi @t 1\n ret %%c\n}\n'
+  bad 5 "two operands of a phi" "$f"' jmp @t\n@t\n %%c =w phi @s 1, @s 2\n ret %%c\n}\n'
+  bad 3 "a variadic call with an environment" "$f"' call $g(env $a, w 1, ...)\n ret 0\n}\n'
+  bad 3 "environment arguments are not supported on i386" "$f"' call $g(env $a, w 1)\n ret 0\n}\n' "-t i386"
+  bad 4 "a jump to the landing pad @p" "$f"' call $g()\n jmp @p\n@p\n ehpad 1\n ret 0\n}\n'
+  bad 3 "@p, which is no landing pad" "$f"' ehunwind @p\n call $g()\n ret 0\n@p\n ret 1\n}\n'
+  bad 5 "@t is no landing pad" "$f"' jmp @t\n@t\n %%p =l ehptr\n ret 0\n}\n'
+  bad 6 "@eh.lp together with" "$f"' ehnoexcept\n call $g()\n ret 0\n@eh.lp\n ret 0\n}\n'
+  bad 1 "a function without a block" 'function $f() { }\n'
+  bad 5 "} expected" "$f"' ret 0\n@t\n'
+} > "$work/bad" 2>&1; result "errors" "$work/bad"
+usage() { # STATUS PATTERN ARGUMENTS...
+  local st=$1 p=$2; shift 2
+  "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
+}
+{ usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
+  usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+
+# values that change places, in slots near and far (swap.rb)
+for n in 24 300; do
+  ruby tests/pathb-cg/swap.rb $n > "$work/swap.il"
+  for o in -n ""; do
+    "$cg" $o -o "$work/swap.s" "$work/swap.il" && { [ -z "$o" ] || { ! grep -q xmm "$work/swap.s" && grep -q 'popq [-0-9]' "$work/swap.s"; }; } &&
+      cc -no-pie -o "$work/swap" "$work/swap.s" && "$work/swap" && echo "ok $n $o" || echo "FAIL $n $o"
+  done
+done > "$work/swaps" 2>&1; result "values that change places" "$work/swaps"
 
 # the driver
 if [ -x build/pathb/cmake/bin/cpfe ]; then
@@ -213,13 +310,15 @@ int main(void) {
   return 0;
 }
 EOF
-  # who makes the code: this by default, QBE when it is asked for (this one's labels are .Lxbb)
-  for c in "default::1" "own:own:1" "qbe:qbe:0"; do
-    IFS=: read -r name set own <<< "$c"
-    NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
-    if [ "$(grep -q '\.Lxbb' "$work/w.s" && echo 1 || echo 0)" = "$own" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
+  # who makes the code: this by default, or the one that NFCXX_QBE names (here one that says so, and is this)
+  printf '#!/bin/sh\necho run >> "%s/qbe.log"\nexec "%s" "$@"\n' "$work" "$cg" > "$work/aqbe"; chmod +x "$work/aqbe"
+  for c in "default::0" "another:$work/aqbe:1"; do
+    IFS=: read -r name set other <<< "$c"
+    rm -f "$work/qbe.log" "$work/w.s"
+    NFCXX_QBE=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
+    if grep -q '\.Lxbb' "$work/w.s" && [ "$([ -e "$work/qbe.log" ] && echo 1 || echo 0)" = "$other" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
   done
-  export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
+  export NFCXX_PATHB_FALLBACK=error
   if ./nfcc -O2 -c "$work/d.c" -o "$work/d.o" 2> "$work/d.err" && ./nfcc -O2 -g -c "$work/d.c" -o "$work/dg.o" 2>> "$work/d.err" &&
      cc -o "$work/d" "$work/d.o" && [ "$("$work/d")" = 6789.5 ] && ./nfcc -O2 -S "$work/d.c" -o "$work/d.s" &&
      grep -q '\.Lxbb' "$work/d.s"; then   # (its own labels)
@@ -227,5 +326,9 @@ EOF
     if cmp "$work/d.text" "$work/dg.text" && readelf -S "$work/dg.o" | grep -q '\.debug_line'; then echo "ok the driver"
     else echo "FAIL the driver with -g"; fail=1; fi
   else echo "FAIL the driver"; tail -5 "$work/d.err"; fail=1; fi
+  # --avx2
+  echo 'void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; }' > "$work/y.c"
+  if ruby scripts/pathb-cc.rb --vectorize --avx2 "$work/y.c" -o "$work/y.o" 2> "$work/d.err" && objdump -d "$work/y.o" | grep -q 'vpaddd.*ymm'; then echo "ok the driver: --avx2"
+  else echo "FAIL the driver: --avx2"; tail -5 "$work/d.err"; fail=1; fi
 fi
 exit $fail

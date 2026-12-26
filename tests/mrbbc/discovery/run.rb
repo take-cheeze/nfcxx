@@ -49,10 +49,33 @@ Dir.mktmpdir('world-discovery') do |dir|
   input = report['inputs'].find { |file| file['path'] == '$WORLD/Gemfile.lock' }
   assert(input['sha256'] == Digest::SHA256.file(File.join(world, 'Gemfile.lock')).hexdigest, 'lockfile fingerprint missing')
   assert(report['recorder_features'].any? { |file| file['path'].include?('json') }, 'recorder dependencies not separated')
+  # json's own `singleton_class.class_eval` of a string ran before the world's boot: the world uses that json too
+  own = report['recorder_compilations'].select { |event| event['receiver'] == '#<Class:JSON>' }
+  assert(!own.empty? && own.all? { |event| File.file?(File.join(dir, event['source'])) }, 'the strings the recorder\'s libraries evaluate are not recorded')
   first = report
   _, err, status = run.call
   assert(status.success?, err)
   assert(JSON.parse(File.read(manifest)) == first, 'same world did not produce the same manifest')
+
+  # --probe: what a use of the booted world loads and generates is recorded, and the probe itself is not
+  File.write(File.join(world, 'late.rb'), "class Late\n  def attributes = self.class.class_eval(\"def fast = 5\") && fast\nend\n")
+  File.write(entry, "autoload :Late, File.expand_path('../late.rb', __dir__)\n")
+  File.write(File.join(dir, 'probe.rb'), "eval('1')\nLate.new.attributes == 5 or raise 'probe'\n")
+  probed = [RbConfig.ruby, runner, '--root', 'world', '--output', 'observed.json', '--probe', 'probe.rb']
+  _, err, status = Open3.capture3(*probed, chdir: dir)
+  report = JSON.parse(File.read(manifest))
+  assert(status.success? && report['entry_returned'], "probe failed: #{err}")
+  events = report['compilations'].map { |event| [event['kind'], event['path'][/[a-z]+\.rb/], event['receiver']] }
+  assert(events == [['file', 'environment.rb', nil], ['file', 'late.rb', nil], ['eval', 'late.rb', 'Late']], "the probe's use is not recorded: #{events}")
+  _, _, status = run.call
+  assert(status.success? && JSON.parse(File.read(manifest))['compilations'].size == 1, 'a boot without a probe uses the world')
+
+  # a string evaluated in a class without a name: what the class finds constants in
+  File.write(entry, "module Near; IN = 1; end\nklass = Class.new { include Near; const_set(:OWN, 2) }\nklass.class_eval('def a = IN')\nNear.class_eval('def b = IN')\n")
+  _, err, status = run.call
+  scopes = JSON.parse(File.read(manifest))['compilations'].select { |event| event['kind'] == 'eval' }.map { |event| event['receiver_scope'] }
+  assert(status.success? && scopes.size == 2 && scopes[1].nil? && scopes[0]['constants'] == ['OWN'] && scopes[0]['ancestors'].first(2) == %w[Near Object],
+         "the scope of an anonymous class: #{scopes} #{err}")
 
   File.write(entry, <<~'SOURCE')
     unless ENV['DISCOVERY_FIXTURE_RESTARTED']

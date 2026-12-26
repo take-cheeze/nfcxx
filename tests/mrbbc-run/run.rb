@@ -6,7 +6,7 @@
 # into the test's directory): a first run is interpreted, with CRuby's output, $0 and status, while the native build goes
 # on, and the next run is native; a refused script still runs under CRuby; a host that does not take the IR leaves the run
 # to the native build.
-#   ruby tests/mrbbc-run/run.rb   (needs what scripts/setup-mrbbc-scripts.sh needs; skips with 77 without QBE or the gems,
+#   ruby tests/mrbbc-run/run.rb   (needs what scripts/setup-mrbbc-scripts.sh needs; skips with 77 without a code generator or the gems,
 #                                  MRBBC_RUN_TEST_REQUIRE=1 makes that a failure)
 require "fileutils"
 require "open3"
@@ -14,9 +14,9 @@ require "tmpdir"
 
 root = File.expand_path("../..", __dir__)
 RUN = File.join(root, "scripts/mrbbc-run")
-unless File.executable?(File.join(root, "build/qbe/qbe")) && system("bundle", "exec", "ruby", "-e", "require 'prism'",
+unless system(File.join(root, "scripts/mrbbc-codegen"), "--check") && system("bundle", "exec", "ruby", "-e", "require 'prism'",
                                                                        chdir: root, out: File::NULL, err: File::NULL)
-  puts "mrbbc-run: skipped (needs QBE, scripts/setup-qbe.sh, and the bundler gems)"
+  puts "mrbbc-run: skipped (needs a code generator, above, and the bundler gems)"
   exit(ENV["MRBBC_RUN_TEST_REQUIRE"] == "1" ? 1 : 77)
 end
 
@@ -59,6 +59,16 @@ Dir.mktmpdir("mrbbc-run-test") do |dir|
          e && File.executable?(File.join(e, "program")) && !File.exist?(File.join(e, "refused")) &&
          File.binread(File.join(e, "program"), 4) == "\x7FELF".b)
   expect("cache directories are private", e && (File.stat(cache).mode & 0o077).zero? && (File.stat(e).mode & 0o077).zero?)
+
+  # 1b. MRBBC_BACKEND=c: the program compiled as C, in an entry of its own, with the same output
+  cenv = { "MRBBC_BACKEND" => "c" }
+  viac = run.call(prog, "20", "4", "x y", stdin: "a b c", extra: cenv)
+  expect("the C backend matches CRuby", viac == first, viac.inspect)
+  expect("the C backend has its own entry", entries.call.size == 2 && File.executable?(File.join(e, "program")))
+  hitc = run.call(prog, "15", stdin: "", extra: cenv.merge("RUBY" => "/bin/false"))
+  expect("the C backend's hit runs without Ruby", hitc == ["fib(15) = 610; 0 words; []\n", "", 0], hitc.inspect)
+  bad = run.call(prog, "1", extra: { "MRBBC_BACKEND" => "llvm", "MRBBC_RUN" => "mrbbc" })
+  expect("an unknown backend is an error", bad[2] != 0 && bad[1].include?("MRBBC_BACKEND"), bad.inspect)
 
   # 2. cache hit: the launcher runs the program itself (a Ruby start would fail with RUBY=/bin/false)
   hit = run.call(prog, "15", stdin: "", extra: { "RUBY" => "/bin/false" })

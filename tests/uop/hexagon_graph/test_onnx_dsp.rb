@@ -139,9 +139,9 @@ rescue OD::Error => e
 end
 fresh = -> { OM.parse(fix["q4_8x256x512"]["model"].unpack1("m")) }
 x = fresh.call
-x.graph.nodes[0].op_type = "Relu"
+x.graph.nodes[0].op_type = "Det"
 x.graph.nodes[0].domain = ""
-refused(x, "Relu")
+refused(x, "Det")
 x = fresh.call
 x.graph.nodes[0].attrs["bits"] = 8
 refused(x, "bits 8")
@@ -153,5 +153,14 @@ check(OD.q4_kernel(48, 256, 64)[1].include?("j->bank_tiles = 2 * ng;") && !OD.q4
 x = fresh.call
 x.graph.inputs[0].dims = ["batch", 256]
 refused(x, "dynamic shape")
+
+# Softmax(q @ k * 0.125 + m) @ v with a key head for each of 12 query heads (q [12, 1, 8, 64], keys [12, 1, 64, 96]): the fused
+# attention too (the mask's stride along the axis of size 1 does not matter)
+g1 = "CA46hgIKEQoBcQoBaxIBcyIGTWF0TXVsCg4KAXMKAWMSAXQiA011bAoOCgF0CgFtEgF1IgNBZGQKJQoBdRIBcCIHU29mdG1heCoUCgRheGlzGP" \
+     "///////////wGgAQIKEQoBcAoBdhIBeSIGTWF0TXVsEgFnKgsQAUIBY0oEAAAAPlobCgFxEhYKFAgBEhAKAggMCgIIAQoCCAgKAghAWhsKAWsS" \
+     "FgoUCAESEAoCCAwKAggBCgIIQAoCCGBaEwoBbRIOCgwIARIICgIICAoCCGBaGwoBdhIWChQIARIQCgIIDAoCCAEKAghgCgIIQGIbCgF5EhYKFA" \
+     "gBEhAKAggMCgIIAQoCCAgKAghAQgQKABAX"
+names = OD.capture(UopGen::OnnxModel.parse(g1.unpack1("m")))[0].calls.map(&:name)
+check(names.size == 1 && names[0].start_with?("nx_attention_12x8x96x64"), "attention with one query head a key head: #{names}")
 
 puts "test_onnx_dsp: #{$checks} checks passed"

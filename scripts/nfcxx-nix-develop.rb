@@ -14,7 +14,7 @@ class NixDevelop
   CHECKS = %w[allowedReferences allowedRequisites disallowedReferences disallowedRequisites].freeze
   FIXED = %w[outputHash outputHashAlgo outputHashMode].freeze
 
-  # ARGS: drv, profile (a link to keep the environment with, or ""), json, command (or nil), hostBash (or ""),
+  # ARGS: drv, profile (whether to keep the environment in one), json, command (or nil), hostBash (or ""),
   # phase (or ""), redirects (name, path and dir of each), nixShell (nil, or pure, interactive, command (or nil), shell (or ""))
   def initialize(host, args)
     @host = host
@@ -50,7 +50,7 @@ class NixDevelop
     bash = @args["hostBash"].empty? ? @bash : @args["hostBash"]
     bash = @old["shell"] if @old && !@old["shell"].empty?
     start = @old && @old["pure"] ? "" : "[ -n \"$PS1\" ] && [ -e ~/.bashrc ] && source ~/.bashrc\n"
-    out.write(start + remove + script + "SHELL=#{NixUtil.shell_quote(bash)}\n" + (@old ? prompt : ""))
+    out.write(start + remove + script + "SHELL=#{NixUtil.shell_quote(bash)}\n" + (@old ? prompt : settings_prompt))
     out.close
     { "command" => [bash, "--rcfile", file], "env" => { "SHELL" => bash } }
   end
@@ -77,6 +77,15 @@ class NixDevelop
   end
 
   # nix-shell's, and its --command: that ends the shell unless it returns
+  # bash-prompt, bash-prompt-prefix and bash-prompt-suffix, also of the flake itself
+  def settings_prompt
+    set = "[ -n \"$PS1\" ] && "
+    text = @args["prompt"].nil? ? "" : set + "PS1=#{NixUtil.shell_quote(@args["prompt"])}\n"
+    text += set + "PS1=#{NixUtil.shell_quote(@args["promptPrefix"])}\"$PS1\"\n" unless @args["promptPrefix"].empty?
+    text += set + "PS1+=#{NixUtil.shell_quote(@args["promptSuffix"])}\n" unless @args["promptSuffix"].empty?
+    text
+  end
+
   def prompt
     text = "[ -n \"${NIX_SHELL_PRESERVE_PROMPT-}\" ] || PS1='\\n\\[\\e[1;32m\\][nix-shell:\\w]\\$\\[\\e[0m\\] '\n"
     @old["command"] ? text + @old["command"] + "\nexit\n" : text
@@ -86,6 +95,7 @@ class NixDevelop
     drv = @host.ask("derivation", { "path" => @args["drv"] })
     @bash = drv["builder"]
     unless File.basename(@bash) == "bash"
+      return without_builder(drv) if @old
       raise NixError, "'nix develop' only works on derivations that use 'bash' as their builder"
     end
     name = drv["name"] + "-env"
@@ -108,7 +118,19 @@ class NixDevelop
     # a variable may hold any bytes, JSON only UTF-8: then each byte goes through as the character with its number
     @env = text.dup.force_encoding("UTF-8").valid_encoding? ? JSON.parse(text.force_encoding("UTF-8")) : narrow(JSON.parse(text.bytes.pack("U*")))
     like_nix_shell(drv) if @old
-    @host.ask("addRoot", { "link" => @args["profile"], "path" => path }) unless @args["profile"].empty?
+    @host.ask("addToProfile", { "path" => path }) if @args["profile"]
+  end
+
+  # nix-shell takes any builder: the shell then has just what the derivation says
+  def without_builder(drv)
+    @bash = @args["hostBash"]
+    raise NixError, "'nix-shell' needs a 'bash' in PATH for a derivation whose builder is not one" if @bash.empty?
+    values = @host.ask("buildInputs", { "path" => @args["drv"] })
+    variables = { "IN_NIX_SHELL" => { "type" => "exported", "value" => "" }, "NIX_STORE" => { "type" => "exported", "value" => "/nix/store" } }
+    values.keys.sort.each { |key| variables[key] = { "type" => "exported", "value" => values[key] } }
+    @env = { "variables" => variables, "bashFunctions" => {} }
+    @outputs = {}
+    like_nix_shell(drv)
   end
 
   # nix-shell's environment has the derivation's own name and outputs

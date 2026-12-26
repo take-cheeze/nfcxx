@@ -6,12 +6,15 @@ on:
   pull_request:
     paths:
       - "tools/nix/**"
+      - "lib/ast/nix/**"
+      - "tests/nfcast-nix/**"
       - "tests/nix/**"
       - "scripts/nfcxx-nix.rb"
       - "scripts/nfcxx-nix-*"
       - "scripts/nfcxx-mrbbc*"
       - "scripts/setup-sqlite.rb"
       - "scripts/setup-zstd.rb"
+      - "scripts/setup-curl.rb"
       - "nfcxx"
       - ".github/workflows/nix.yml"
   workflow_dispatch:
@@ -29,9 +32,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev liblzma-dev
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake liblzma-dev
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The interpreter of the language alone, with the sanitizers
+        run: NFCAST_NIX_SANITIZE=1 tests/nfcast-nix/run.sh
       - run: git clone -q --depth 1 --branch 2.34.6 https://github.com/NixOS/nix "$RUNNER_TEMP/nix"
       - run: NIX_SRC=$RUNNER_TEMP/nix NFCXX_NIX_BACKEND=ruby tests/nix/run.sh
 
@@ -45,7 +50,7 @@ jobs:
         with:
           ruby-version: "4.0"
           bundler-cache: true
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev liblzma-dev libuv1-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake libssl-dev liblzma-dev libuv1-dev pkg-config
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Restore mrbbc_lower
@@ -57,10 +62,9 @@ jobs:
           key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
       - name: Build the native helper
         run: |
-          git submodule update --init --depth 1 3rd/naraku 3rd/qbe
+          git submodule update --init --depth 1 3rd/naraku
           [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
           scripts/setup-mrbbc.sh
-          scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper
       - run: NFCXX_NIX_BACKEND=mrbbc tests/nix/run.sh

@@ -1,0 +1,1 @@
+- mrbbc's Hash looks where the last lookup found its key before it computes the key's code, and a store after a missed lookup reuses the lookup's code. `each` and `map` of an Array start with less work, also in a program that has an Enumerable class of its own (docs/notes/mrbbc-pathb.md).

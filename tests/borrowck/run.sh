@@ -35,11 +35,27 @@ if $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/ok.o" 2>/dev/null && $nfcxx "$t
   ok "-c route builds a clean object that links and runs"
 else bad "-c route: clean object"; fi
 
-# 6. A construct the checker refuses is a note, and the program is built unchecked.
+# 6. A call without a contract is a note, and the rest of the function is checked; with NFCXX_BORROWCK_ASSUME=0 the function is refused.
 if $nfcxx -fborrowck "$cases/refused.cpp" "$cases/callee.cpp" -o "$tmp/refused" 2>"$tmp/err" && "$tmp/refused"; then
-  grep -q 'borrow check not run (refused)' "$tmp/err" && ok "refused construct is a note and the program builds" \
-    || bad "refused construct: no note"
-else bad "refused construct did not build"; cat "$tmp/err"; fi
+  grep -q 'borrow check partly checked: 1 of 1 functions' "$tmp/err" && ok "a call without a contract is a note and the program builds" \
+    || { bad "call without a contract: no note"; cat "$tmp/err"; }
+else bad "call without a contract did not build"; cat "$tmp/err"; fi
+if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/refused.o" 2>"$tmp/err" && grep -q 'borrow check not run (refused)' "$tmp/err"
+then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"
+then ok "valid programs with calls that have no contract build"; else bad "opaque_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/large_local_error.cpp" -o "$tmp/large.o" 2>"$tmp/err"; then bad "a dangling pointer next to a large local was built"
+elif grep -q 'borrow check error' "$tmp/err"; then ok "a function with a large local is checked"; else bad "large_local_error.cpp"; cat "$tmp/err"; fi
+
+# The CI gate (scripts/pathb-borrowck-gate.sh) counts what became of each function: a clean file passes, and an error fails it.
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/ok.cpp" > "$tmp/err" 2>&1 && grep -q '^PASS .*checked ([1-9][0-9]* functions, 0 refused' "$tmp/err"
+then ok "the CI gate passes a clean file"; else bad "the CI gate on ok.cpp"; cat "$tmp/err"; fi
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/dangle.cpp" > "$tmp/err" 2>&1; then bad "the CI gate passed dangle.cpp"
+elif grep -q '^FAIL .*lifetime error ([1-9]' "$tmp/err"; then ok "the CI gate fails on a lifetime error"; else bad "the CI gate on dangle.cpp"; cat "$tmp/err"; fi
+
+# What only the driver's view finds (a function that calls something without a contract) is a warning of the gate, not a failure.
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/large_local_error.cpp" > "$tmp/err" 2>&1 && grep -q '^WARN ' "$tmp/err" && grep -q 'use-after-scope: inner' "$tmp/err"
+then ok "the CI gate warns of what -fborrowck finds"; else bad "the CI gate on large_local_error.cpp"; cat "$tmp/err"; fi
 
 # 7. The compile cache keeps a checked object under its own key: one built without the flag is not taken back with it, one that was
 # checked is, and a failed check stores nothing.
@@ -78,7 +94,7 @@ else bad "set base member did not build"; cat "$tmp/err"; fi
 
 # 11. The gate loads the string summaries (scripts/pathb-string.effects): strlen is checked, not a refusal note.
 if $nfcxx -fborrowck "$cases/string_effects.cpp" -o "$tmp/strfx" 2>"$tmp/err" && "$tmp/strfx"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "strlen call: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "strlen call: refused by the gate"; cat "$tmp/err"
   else ok "strlen is checked with the string summaries"; fi
 else bad "string_effects.cpp did not build and run"; cat "$tmp/err"; fi
 
@@ -94,7 +110,7 @@ else bad "temp_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
 # 13. std::string through the trusted contracts of its system-header functions: the program is checked in full (no
 #     refusal note), and a pointer into a string's buffer that outlives the string fails the build.
 if $nfcxx -fborrowck "$cases/std_string.cpp" -o "$tmp/sstr" 2>"$tmp/err" && "$tmp/sstr"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "std::string program: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "std::string program: refused by the gate"; cat "$tmp/err"
   else ok "a std::string program is checked through the string contracts"; fi
 else bad "std_string.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/std_string_dangle.cpp" -o "$tmp/sdg" 2>"$tmp/err"; then bad "a dangling c_str() was built"
@@ -104,7 +120,7 @@ else bad "std_string_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
 # 14. std::vector<int> and std::unique_ptr through the templates of scripts/pathb-containers.effects; a pointer to an
 #     element used after a push_back (which may move the elements) fails the build.
 if $nfcxx -fborrowck "$cases/vector_ok.cpp" -o "$tmp/vok" 2>"$tmp/err" && "$tmp/vok"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "vector program: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "vector program: refused by the gate"; cat "$tmp/err"
   else ok "a std::vector and std::unique_ptr program is checked through the container templates"; fi
 else bad "vector_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err"; then bad "an invalidated element pointer was built"
@@ -114,7 +130,7 @@ else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 # 15. std::map, std::set and std::runtime_error through scripts/pathb-stdlib.effects; a pointer to a mapped value used
 #     after clear() (which frees the node) fails the build.
 if $nfcxx -fborrowck "$cases/map_ok.cpp" -o "$tmp/mok" 2>"$tmp/err" && "$tmp/mok"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "map program: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "map program: refused by the gate"; cat "$tmp/err"
   else ok "a std::map, std::set and std::runtime_error program is checked through the stdlib contracts"; fi
 else bad "map_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/map_invalidate.cpp" -o "$tmp/minv" 2>"$tmp/err"; then bad "a mapped-value pointer used after clear() was built"
@@ -125,7 +141,7 @@ else bad "map_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 #     buffer, snprintf and fprintf(stderr, ...) are checked, not refused; memcpy from a partly written source is an
 #     uninitialized read that fails the build.
 if $nfcxx -fborrowck "$cases/memcpy_ok.cpp" -o "$tmp/memok" 2>"$tmp/err" && "$tmp/memok" 2>/dev/null; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "memcpy/snprintf/fprintf: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "memcpy/snprintf/fprintf: refused by the gate"; cat "$tmp/err"
   else ok "memcpy, snprintf and fprintf(stderr) are checked"; fi
 else bad "memcpy_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/memcpy_uninit.cpp" -o "$tmp/memun" 2>"$tmp/err"; then bad "memcpy of an uninitialized source was built"
@@ -134,7 +150,7 @@ elif grep -q 'uninitialized: src' "$tmp/err"; then ok "memcpy of an uninitialize
 # 17. std::vector iterators through the iterator contracts of scripts/pathb-containers.effects: a range-based for and an
 #     iterator loop are checked in full, and a push_back inside a range-based for over the same vector fails the build.
 if $nfcxx -fborrowck "$cases/vector_range_for.cpp" -o "$tmp/vrf" 2>"$tmp/err" && "$tmp/vrf"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "range-based for over a vector: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "range-based for over a vector: refused by the gate"; cat "$tmp/err"
   else ok "a range-based for over a std::vector is checked through the iterator contracts"; fi
 else bad "vector_range_for.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/vector_iter_invalidate.cpp" -o "$tmp/vii" 2>"$tmp/err"; then bad "an invalidated iterator was built"
@@ -145,7 +161,7 @@ else bad "vector_iter_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 #     fields"): methods that reach what their object's reference members refer to, and a method dereferencing an external
 #     field, are checked in full; a local's address stored into an external field fails the build.
 if $nfcxx -fborrowck "$cases/members_ok.cpp" -o "$tmp/mem" 2>"$tmp/err" && "$tmp/mem"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "reference members and external fields: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "reference members and external fields: refused by the gate"; cat "$tmp/err"
   else ok "reference members and an external field are checked"; fi
 else bad "members_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/members_external_local.cpp" -o "$tmp/mel" 2>"$tmp/err"; then bad "a local address in an external field was built"
@@ -158,14 +174,14 @@ else bad "members_external_local.cpp: no diagnostic"; cat "$tmp/err"; fi
 #     flags, so the programs are checked in full.
 for c in bind_ok libc_process conditional_temporaries libc_convert; do
   if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then
-    if grep -q 'borrow check not run' "$tmp/err"; then bad "$c.cpp: refused by the gate"; cat "$tmp/err"
+    if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "$c.cpp: refused by the gate"; cat "$tmp/err"
     else ok "$c.cpp is checked"; fi
   else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
 done
 
 # Valid C++ that was reported once (docs/notes/pathb-borrowck.md, "Valid C++"), and the wrong programs next to it.
 if $nfcxx -fborrowck "$cases/valid_cxx.cpp" -o "$tmp/vcx" 2>"$tmp/err" && "$tmp/vcx"; then
-  if grep -q 'borrow check not run' "$tmp/err"; then bad "valid_cxx.cpp: refused by the gate"; cat "$tmp/err"
+  if grep -q 'borrow check not run\|partly checked' "$tmp/err"; then bad "valid_cxx.cpp: refused by the gate"; cat "$tmp/err"
   else ok "arrays set in loops, jumps into a scope, references to temporaries and thrown pointers are no errors"; fi
 else bad "valid_cxx.cpp did not build and run"; cat "$tmp/err"; fi
 # The front end crashes on this one, with or without the flag: gcc builds it, and a note says that it was not checked.
@@ -177,6 +193,11 @@ while read -r c want; do
   if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err"; then bad "$c.cpp was built"
   elif grep -q "$want" "$tmp/err"; then ok "$c.cpp fails the build ($want)"; else bad "$c.cpp: no '$want'"; cat "$tmp/err"; fi
 done <<'LIST'
+opaque_past use-after-scope: gone
+opaque_arg use-after-scope: gone
+opaque_uninit uninitialized: x
+opaque_vector loan-conflict: v
+opaque_guard use-after-scope: here
 jump_uninit uninitialized: x
 ref_temp_past use-after-scope: tmp
 ref_temp_call inactive-loan: .*pass
@@ -185,6 +206,46 @@ throw_temp_past use-after-scope: tmp
 member_temp_past use-after-scope: tmp
 member_ptr_temp use-after-scope: tmp
 LIST
+
+# Heap memory after its release (--heap-use), and values that keep a dead address: each error at its place, and no other.
+for c in valid_heap valid_lists; do
+  if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then ok "$c.cpp builds and runs"
+  else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
+done
+for c in heap_bugs dangling_values; do
+  if $nfcxx -fborrowck -c "$cases/$c.cpp" -o "$tmp/$c.o" 2>"$tmp/err"; then bad "$c.cpp was built"; fi
+  grep -oE '_Z[0-9]+[a-z_]+[^ ]*: [a-z-]+: .* at .*:[0-9]+$' "$tmp/err" | sed -E 's/^_Z[0-9]+([a-z_]+)i: ([a-z-]+): ([^ ]*).*:([0-9]+)$/\1 \2 \3 \4/' | sort >"$tmp/$c.got"
+done
+sort >"$tmp/heap_bugs.want" <<'LIST'
+use use-after-free p 9
+twice double-free p 10
+member use-after-free h 11
+walk use-after-free p 15
+callee use-after-free p 19
+mallocd use-after-free p 20
+moved use-after-move a 21
+unique_scope use-after-free a 22
+unique_reset use-after-free a 23
+shared_temp use-after-free tmp 24
+LIST
+sort >"$tmp/dangling_values.want" <<'LIST'
+list_assigned inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 9
+partly_constant use-after-scope tmp 10
+in_struct return-local-address k 11
+list_returned return-local-address tmp 12
+by_reference return-local-address k 13
+beside_volatile use-after-scope k 14
+through_call inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 16
+passed_late inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 18
+temp_string loan-conflict tmp.1 19
+temp_in_arm loan-conflict tmp.3 20
+temp_of_max use-after-scope tmp 21
+temp_of_max use-after-scope tmp.2 21
+one_reserve loan-conflict s 22
+LIST
+for c in heap_bugs dangling_values; do
+  if diff "$tmp/$c.want" "$tmp/$c.got"; then ok "$c.cpp: each error is reported at its place"; else bad "$c.cpp: other errors than the listed"; fi
+done
 
 # A local that only some path to its read sets: an error with -fborrowck-init, not with -fborrowck.
 if $nfcxx -fborrowck "$cases/maybe_uninit.cpp" -o "$tmp/mu" 2>"$tmp/err" && "$tmp/mu"; then ok "a local that may be set builds with -fborrowck"
@@ -198,11 +259,66 @@ then ok "-fborrowck=warn warns and builds"; else bad "-fborrowck=warn on dangle.
 if $nfcxx -fborrowck=warn -c "$cases/refused.cpp" -o "$tmp/w2.o" 2>"$tmp/err" && [ -s "$tmp/w2.o" ] && [ ! -s "$tmp/err" ]
 then ok "-fborrowck=warn says nothing of a refused construct"; else bad "-fborrowck=warn on refused.cpp"; cat "$tmp/err"; fi
 
+# One parse prints both IRs (pathb-dump.rb --borrow-out): each is what a run of its own prints.
+dump() { scripts/pathb-dump.rb --ir "$@" "$cases/valid_cxx.cpp" 2>/dev/null; }
+dump --ir-fresh --ir-noinline >"$tmp/ir1"; dump --borrow --ir-loc >"$tmp/ir2"; dump --ir-fresh --ir-noinline --borrow-out="$tmp/ir4" >"$tmp/ir3"
+for _ in $(seq 200); do [ -e "$tmp/ir4" ] && break; sleep 0.05; done   # (written beside the compile, which does not wait for it)
+if [ -s "$tmp/ir1" ] && [ -s "$tmp/ir2" ] && cmp -s "$tmp/ir1" "$tmp/ir3" && cmp -s "$tmp/ir2" "$tmp/ir4"
+then ok "one parse prints the compile's IR and the checker's"; else bad "--borrow-out differs from two runs"; fi
+# With -fopenmp the check has a parse of its own.
+if $nfcxx -fborrowck -fopenmp "$cases/valid_cxx.cpp" -o "$tmp/omp" 2>"$tmp/err" && "$tmp/omp"; then ok "-fopenmp"; else bad "-fopenmp on valid_cxx.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -fopenmp -c "$cases/dangle.cpp" -o "$tmp/omp.o" 2>/dev/null; then bad "-fopenmp: dangle.cpp was built"; else ok "-fopenmp: a lifetime error"; fi
+
 # A failed check leaves the object that was there, and no other file.
 mkdir "$tmp/keep"; echo old > "$tmp/keep/x.o"
 $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "dangle.cpp was built"
 if [ "$(cat "$tmp/keep/x.o")" = old ] && [ "$(ls "$tmp/keep")" = x.o ]; then ok "a failed check leaves the output as it was"
 else bad "a failed check changed the output"; ls -l "$tmp/keep"; fi
+
+# Kept results (--cache=DIR, NFCXX_BORROWCK_CACHE): the caller's text is the same in both programs, what its callee returns is not, so
+# neither may be judged by what was kept of the other. Lines before a function change nothing.
+kept="$tmp/kept"
+caller='int *caller() { int local = 1; return pick(&local); }'
+printf 'int global;\nint *pick(int *p) { return *p ? &global : nullptr; }\n%s\n' "$caller" > "$tmp/keep_ok.cpp"
+printf 'int global;\nint *pick(int *p) { return *p ? p : nullptr; }\n%s\n' "$caller" > "$tmp/keep_bad.cpp"
+for round in cold kept; do
+  if NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep.o" 2>"$tmp/err"; then ok "cache ($round): a valid program"
+  else bad "cache ($round): a valid program"; cat "$tmp/err"; fi
+  if NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err"; then bad "cache ($round): a dangling pointer was built"
+  elif grep -q '_Z6callerv: inactive-loan' "$tmp/err"; then ok "cache ($round): the callee's change is seen"; else bad "cache ($round): no diagnostic"; cat "$tmp/err"; fi
+done
+entries=$(find "$kept" -type f | wc -l)
+[ "$entries" -gt 0 ] && ok "cache: results are kept" || bad "cache: nothing was kept"
+sed -i '1i // a line\n// and another' "$tmp/keep_ok.cpp"
+NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep.o" 2>"$tmp/err" || bad "cache: moved lines"
+[ "$(find "$kept" -type f | wc -l)" = "$entries" ] && ok "cache: moved lines keep the results" || bad "cache: moved lines made new entries"
+# (a damaged entry is not used)
+find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
+NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
+
+# The checker gives the same answer with a cache that other programs filled (their functions have the same names) and with several
+# processes (--jobs): a program large enough for them, with one error in it.
+ruby -e 'puts "int sink;"
+500.times { |i| puts "static int *step#{i}(int *p, int n) { int a = n, b = 2; for (int k = 0; k < n; k++) { a += b * k; if (a > *p) b = a - *p; else *p += b; } sink = a; return #{i == 0 ? "p" : "step#{i - 1}(p, a)"}; }" }
+puts "int *last() { int local = 1; return step499(&local, 2); }"' > "$tmp/many.cpp"
+scripts/pathb-dump.rb --ir --borrow -std=c++20 "$tmp/many.cpp" > "$tmp/many.ir" 2> "$tmp/err" || bad "jobs: the front end failed"
+check() { local out=$1 ir=$2 rc=0; shift 2; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --assume-calls "$@" "$ir" > "$out" 2> "$out.err" || rc=$?; echo "rc $rc" >> "$out"; }
+mkdir -p "$tmp/shared"
+check "$tmp/one" "$tmp/many.ir"
+check "$tmp/three" "$tmp/many.ir" --jobs 3
+check "$tmp/both" "$tmp/many.ir" --jobs 3 --cache "$tmp/shared"
+check "$tmp/again" "$tmp/many.ir" --jobs 3 --cache "$tmp/shared"
+TMPDIR=/nonexistent check "$tmp/nodir" "$tmp/many.ir" --jobs 3
+grep -q 'rc 1' "$tmp/one" && grep -q '^_Z4lastv: inactive-loan' "$tmp/one" && ok "jobs: the error is found" || { bad "jobs: no error"; tail -3 "$tmp/one"; }
+for how in three both again nodir; do
+  cmp -s "$tmp/one" "$tmp/$how" && cmp -s "$tmp/one.err" "$tmp/$how.err" && ok "jobs: the same answer ($how)" || bad "jobs: another answer ($how)"
+done
+same=0
+for ir in tests/pathb-borrow/summaries/*.ir tests/pathb-borrow/inferred/*.ir; do
+  check "$tmp/plain" "$ir"; check "$tmp/first" "$ir" --cache "$tmp/shared"; check "$tmp/second" "$ir" --cache "$tmp/shared"
+  if cmp -s "$tmp/plain" "$tmp/first" && cmp -s "$tmp/plain" "$tmp/second"; then same=$((same + 1)); else bad "shared cache: $ir"; fi
+done
+[ "$same" -gt 0 ] && ok "shared cache: $same programs have the same answers"
 
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.

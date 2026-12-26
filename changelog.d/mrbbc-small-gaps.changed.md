@@ -1,0 +1,1 @@
+- Compiled Ruby negates a small integer in place, reads `Math` as a core constant and finds its functions faster, and grows arrays from 8 items.

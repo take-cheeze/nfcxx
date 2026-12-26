@@ -138,7 +138,7 @@ class NixLater
 end
 
 class NixLocker
-  # FLAGS: update, write, recreate, commit; updates, the paths of inputs to update; overrides, [path, reference] pairs, whose
+  # FLAGS: update, write, recreate, commit, strict (a lock file that cannot be written is an error); updates, the paths of inputs to update; overrides, [path, reference] pairs, whose
   # relative paths are from base; reference and output, lock files to read and write in place of the flake's, or ""
   def initialize(host, fetcher, flags)
     @host = host
@@ -174,7 +174,12 @@ class NixLocker
     if changed && !@flags["update"]
       raise NixError, "flake '#{NixRef.show(input)}' requires lock file changes but they're not allowed due to '--no-update-lock-file'"
     end
-    if !@flags["output"].empty? && @flags["write"] then NixUtil.write_whole(@flags["output"], NixUtil.pretty(after) + "\n")
+    open = @flags["write"] && changed && !@host.ask("allowDirtyLocks") ? unlocked(root) : nil
+    if open
+      text = "ot writing lock file of flake '#{NixRef.show(input)}' because it has an unlocked input ('#{open}')"
+      raise NixError, "N#{text}. Use '--allow-dirty-locks' to allow this anyway." if @flags["strict"]
+      NixUtil.warning("n#{text}")
+    elsif !@flags["output"].empty? && @flags["write"] then NixUtil.write_whole(@flags["output"], NixUtil.pretty(after) + "\n")
     elsif changed && write(input, dir, after, NixLockFile.difference(old, root))
       source = with_self(@fetcher.fetch(input, true), input, flake["self"])   # it now has the new lock file
     end
@@ -195,6 +200,19 @@ class NixLocker
     return @fetcher.fetch(again, true) if changed
     own.each { |key, value| source.locked[key] = value }
     source
+  end
+
+  # the first input below NODE that is an uncommitted work tree, or nil: nobody else could get it
+  def unlocked(node)
+    node.names.each do |name|
+      child = node.inputs[name]
+      next if child.is_a?(Array)
+      locked = child.locked
+      return NixRef.show(locked) if locked && %w[git hg].include?(locked["type"]) && !locked["rev"]
+      found = unlocked(child)
+      return found if found
+    end
+    nil
   end
 
   # whether the lock file was written
@@ -219,7 +237,8 @@ class NixLocker
     NixUtil.write_whole(file, NixUtil.pretty(lock) + "\n")
     NixUtil.warning("#{had ? "updating" : "creating"} lock file '#{file}':\n#{difference.strip}")
     name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"
-    message = "flake.lock: #{had ? "Update" : "Add"}\n\nFlake lock file updates:\n\n#{difference}"
+    summary = @flags["summary"].empty? ? "flake.lock: #{had ? "Update" : "Add"}" : @flags["summary"]
+    message = "#{summary}\n\nFlake lock file updates:\n\n#{difference}"
     @fetcher.hg_add(base, name, @flags["commit"] ? message : nil) if at["type"] == "hg"
     if at["type"] == "git"   # an untracked file would not be part of the flake
       @fetcher.try(["git", "-C", base, "add", "--intent-to-add", "--force", "--", name])

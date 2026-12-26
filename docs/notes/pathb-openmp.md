@@ -52,16 +52,22 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - Directives: `parallel`, `for`, `simd`, `loop`, `sections`, `single`, `master`, `masked`, `scope`, `critical`, `atomic`, `barrier`, `flush`, `ordered`
   (also with `depend(source)`, `depend(sink: ...)`, and `doacross(...)` with `omp_cur_iteration`), `task`, `taskloop`, `taskgroup`, `taskwait`, `taskyield`, `cancel`, `cancellation point`,
   `teams`, `distribute`, `target` and its `data`, `enter data`, `exit data` and `update` forms, `threadprivate`, `declare reduction`,
-  `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
+  `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `stripe`, `reverse`, `interchange`, `fuse`, `split`, `taskgraph`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
   and the combined forms.
 - Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max`, also as `N::operator+`, and the program's own, on scalars, `_Complex`
   objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
-  ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads` (also `strict: N` with `message` and `severity`), `if`, `allocate`, `apply` of the loop transformations, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. libgomp gets the numbers of
   `device` and `if` (`ir_omp_device`), so `OMP_TARGET_OFFLOAD=mandatory` stops the programs that it stops with GCC. A scalar that no clause names is
   `firstprivate` in the region.
 - `collapse` also takes loops whose bounds depend on an outer loop's variable (`ir_omp_skewed`): the iterations are counted by running the
   loops without their body, and a thread finds the first of its part the same way.
+- `collapse` takes loops with other statements between them (OpenMP 5.0; GCC 13 does not). The nest is then lowered as loops in each other
+  (`ir_omp_walk_loop`), so these statements run once for each iteration of the loop outside, and once more where another thread or chunk goes
+  on with that iteration. OpenMP leaves the number open, up to once for each iteration of the innermost loop. The bounds are read before the
+  nest, so one that names a variable made between the loops is refused. When a bound depends on the variable of a loop outside
+  (`ir_omp_walk_skewed`), the iterations are counted while the nest runs, and an iteration of an outer loop that has none of the thread's is
+  left out with the statements between.
 - The step of a loop may be a sum (`i = i - 12 + 2`, `i = 1 - 6 + 7 + i`: `ir_omp_sum`), a call or a volatile variable. It is computed once.
 - Loops over class iterators and ranges are written again in the front end as loops over a number (`nfcxx_omp_rewrite_loop`), when the first
   value has a class type. The program's variables are set in the innermost loop; with `ordered(n)` after each loop that `collapse` does not
@@ -79,13 +85,14 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `declare reduction` is made into functions that are declared where the line stands (`nfcxx_omp_reduction_text`), also when it is the last line of
   a class, a namespace or the file (`nfcxx_omp_at_end`), and before the type is complete. One for a base of the item's class gets the base in
   the object, whose other parts are only made and destroyed (`nfcxx_omp_reduction_calls`). On a `_Complex` object the front end writes the
-  operation (`nfcxx_omp_complex`).
+  operation (`nfcxx_omp_complex`); an integer `_Complex` works too (`docs/notes/pathb-cint.md`).
 - A loop's variable can be a member of the object (`ir_omp_counts`).
 - Task reductions go through libgomp's registry, so a task in another function finds them: `taskgroup` and `taskloop` register the items
   (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
   `in_reduction` asks for the thread's copy (`GOMP_task_reduction_remap`). A byte after each copy says that it has been made; the thread
   itself looks at it too, since it can run tasks of the next loop while it is still in the barrier before that loop.
-- An array of variable length is copied by its elements, in memory from `malloc` (`ir_omp_vla`; the front end writes the count, `VN:ITEM`). A
+- An array of variable length is copied by its elements, in memory from `malloc` (`ir_omp_vla`; the front end writes the count, `VN:ITEM`); objects
+  of a class are made, assigned and destroyed one by one (`ir_omp_class_all`). A
   task's copy is made by the thread that makes the task, and the task frees it.
 - A shared variable that a task only reads, and that nothing takes the address of, is passed by value (`only_read?` in
   `scripts/pathb-omp.rb`) when no task writes it. GCC does the same, and programs rely on it for the variable of the loop that makes the tasks.
@@ -98,8 +105,13 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `depend(iterator(...), ...)`: the front end writes the code that counts the items and fills libgomp's array, a statement expression with
   the iterators as loops (`nfcxx_omp_depend_iterators`). The array is `malloc`'s, freed after the call that takes it.
 - `declare variant(F) match(...)` before a function, also one of a namespace or a class: a direct call of the function calls `F` where the
-  selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
-  constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
+  selector matches (`ir_omp_variant_of`, in `ir_call`), as GCC 13 chooses it: of the selectors that match, one that is a part of another is
+  out, then the highest score wins, and of equal ones the last line (for an instance of a template the first). Constructs, `kind`, `arch` and
+  `isa` have scores of their own (`nfcxx_omp_matches`). `construct` selectors are matched against `target`, `teams`, `parallel`, `for` and
+  `simd` around the call in its function, inside of the innermost `target`; a function between `declare target` and its end is in a
+  `target`, and a variant is in the constructs of its own selector. `isa` is what the function is compiled for, with its `target` attribute.
+  A `kind`, `arch`, `isa`, `vendor` or `extension` that is not known matches nothing. A variant for `construct={simd(CLAUSES)}` is for the
+  vector clones of a function, which are not made, so it is never called (GCC calls it only in those). In C++ `F` is the function with that name and the type of the base function; among
   several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
 - A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. In a lambda that holds
   for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
@@ -108,13 +120,34 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - In C++ the parts of such a body, before and after the `scan` line, become blocks (`nfcxx_omp_part_scan`), so an object made in one is
   destroyed at its end.
 - `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive, a `taskloop` or another `tile` before it takes; `unroll partial(N)` before a loop is a
-  tile of one loop, and any other `unroll` leaves the loop as it is.
+  tile of one loop, and any other `unroll` leaves the loop as it is. `stripe`, `reverse`, `interchange` and `fuse` (OpenMP 6.0) are made the same
+  way (`kind` of `ir_omp_tiles`), and can stand under each other; `fuse` takes a block of loops, and only a loop directive or another of these
+  can stand before it.
+- `split counts(...)` and the clause `apply` (OpenMP 6.0): a loop that `apply` names and that only runs backwards has a mark in `back`, and
+  `ir_omp_tile_run` turns its numbers round. Another directive for the first of the outer loops (`tile ... apply(grid: interchange)`) is the
+  same as one written before the line (`under` of `ir_omp_dir`). The parts of a `split` are one loop, whose iterations are turned round in
+  the parts that run backwards, so the body is there once.
+- `num_threads(strict: N)`: each thread compares the size of the team first; if it is another, thread 0 calls `GOMP_error` (or `GOMP_warning`)
+  and the others wait for it. `taskgraph` is a `taskgroup` whose tasks are made each time, nothing is recorded. `threadset`,
+  `replayable`, `transparent(omp_not_impex)` and `original(shared)` or `original(default)` in a reduction change nothing here
+  (`nfcxx_omp_plainer` takes them out).
 - A template's variant is named in the body of each instance, as a hidden call with the function's parameters (`nfcxx_omp_name_variants`), so
-  `v<T>` is instantiated and means what it does there. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
+  `v<T>` is instantiated and means what it does there. An instance without a body, or with a parameter that has no name, gets its variant
+  after the instantiations (`nfcxx_omp_undefined_variants`). An explicit specialization has only the variants of its own lines.
+  Lines before an explicit instantiation (`template int f<1>(int);`) are for that instance only, and their names are looked up there, in
+  the scope of the function (`nfcxx_omp_instance_variants`). A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
 - `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
-  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
+  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type. An operator gets an ordinary name. Of a
+  template, each instance is paired with the variant's instance of the same type after the instantiations (`nfcxx_omp_between_instances`), if the
+  two templates have the same type; an instance without one keeps the base.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
-  choice or that off. `adjust_args` changes nothing on the host.
+  choice or that off; when they depend on the running program, the call is written for each value (`ir_omp_dispatch`). `adjust_args` changes
+  nothing on the host.
+- `[[omp::directive(D)]]` and `[[omp::sequence(...)]]` (C++, as GCC 13) are made pragmas in the lexer (`nfcxx_omp_attributes`): `get_token`
+  reads a list of attributes that has one ahead, keeps the other attributes, and puts `#pragma omp D` on the token that follows. So they work
+  wherever a pragma works, and `declare variant` also after the name in a declarator, where it belongs to that declaration alone
+  (`nfcxx_omp_declarator`; a template keeps it for its instances).
+- A line whose first word starts no directive of OpenMP is ignored with a warning, as with GCC (`nfcxx_omp_no_directive`).
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
   `isa` (x86: what gcc's macros, such as `__AVX2__`, say), `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
   while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
@@ -125,13 +158,19 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   after an iteration the program notes its number. At the end the threads compare theirs under libgomp's lock, with a number in memory
   that they share. A write through a pointer to `x` or in a function that is called does not count (the standard leaves it undefined).
   With `scan` the two passes over the loop are merged one after the other.
-- `default(private)` and `default(firstprivate)` on `parallel` and `teams` both give each thread the value from before; for `private` it is
-  no defined value anyway. The front end names the objects of classes in a `private` or `firstprivate` clause (`nfcxx_omp_defaults`).
+- A bit-field in a clause has a variable of its own for each construct (`ir_omp_object`, `bits`), an object of the declared type whose low bits
+  are the value; `ir_omp_bits_sync` reads and writes the member itself. Tasks find a reduction of it by the address of the variable that the
+  group has registered, so `in_reduction` takes the same one (`held`). A task in another function than its group cannot, with GCC neither.
+- libgomp 13 can hang in a later `parallel` after a `taskgroup` with `task_reduction`, or a `taskloop` with `reduction`, outside of any region, with GCC's code too.
+- `default(private)` and `default(firstprivate)` both give each thread or task the value from before; for `private` it is
+  no defined value anyway. The front end names the objects of classes and the arrays of variable length in a `private` or `firstprivate` clause (`nfcxx_omp_defaults`).
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
   allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
   The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
-  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope.
+  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope. An object that is made by code has the memory
+  from its declaration on, before the constructor (`ir_omp_declared`), and the program stops (`abort`) when the allocator has another value at
+  the directive. An exception gives its memory back too, unless it comes from the object's own constructor.
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
@@ -149,27 +188,41 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 
 - `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `linear` on `distribute simd` of a variable that is not the loop's;
   a reduction of a type that is not arithmetic without a `declare reduction`, one for a base of the item's class with `initializer(omp_priv = X)`
-  (GCC refuses that too) or where several bases have one, loops of a `collapse` with something else between them.
+  (GCC refuses that too) or where several bases have one. Loops of a `collapse` with something else between them when a bound
+  depends on it, or with `inscan`.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
-  the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
+  the host); `begin declare variant` around an explicit specialization, a conversion function, a virtual or friend function, a
+  constructor or a destructor, in a class template, or around a function that has no base outside of it. A call through a pointer
   or a virtual call chooses no variant.
-- `metadirective` with a selector that is not known (on arm64 also `isa`); one with a condition that is not constant and no statement after it.
-- The `allocate` directive with an allocator that is not predefined for a variable that is static, a reference, an array of variable length or
-  an object of a class with a constructor, destructor or copy operation; outside of a function an `align` that is not a number.
+- `metadirective` with a selector that is not known.
+- The `allocate` directive with an allocator that is not predefined for a variable that is static or a reference,
+  for an array of variable length of objects with a constructor, destructor or copy operation, and for such an object when something else than
+  declarations of the directive's own variables is between its declaration and the directive (unless the allocator is a constant); an `align` that
+  is not constant.
+- In C, a directive that has a statement (`parallel`, `single`, ...) before a declaration, which is no statement there; GCC refuses it too. In
+  C++ it is one, and is put in a block of its own (`nfcxx_omp_declaration_block`).
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
-- `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
-- `novariants` and `nocontext` with something other than a number, in a file with variants.
-- A copy of an array of variable length whose elements are objects of a class.
+- `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` that
+  leaves loops out when another directive takes the fused loop, and `split` when another directive would take its loops. In `apply`, a directive
+  that is more than `reverse`, `nothing` or a `tile` or `unroll` of one loop for another loop than the first of the outer ones.
+- `num_threads` with a list, `transparent` with another value than `omp_not_impex`, `original(private)`, `induction`, `dyn_groupprivate`,
+  `flatten` and `workdistribute`.
+- A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.
+- `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 981 give the same exit status and output as with GCC, 7 are refused
-(5 of them for reductions of an integer `_Complex`), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
+are a good check. They are GPL, so they are not here. In December 2026: 986 give the same exit status and output as with GCC, 2 are refused
+(`udr-6.C` and its copy, on purpose), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.
+
+Its compile-only tests (`gcc.dg/gomp`, `g++.dg/gomp`, `c-c++-common/gomp`) are 919 runs here, without those that check for an error. In December
+2026: 905 compile, and the other 14 do not compile with GCC itself here. The functions that the objects call are the same as in GCC's, but for
+what inlining and vector clones change.
 
 ## Tests
 

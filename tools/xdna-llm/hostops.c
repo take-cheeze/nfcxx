@@ -19,16 +19,22 @@ static inline uint16_t bf16(float f) {
   return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
-#define HD 128  // PLaMo 3's head size (attn_rows checks it)
+#ifndef HD
+#define HD 128  // the head size (attn_rows checks it); a build a size
+#endif
 static inline float vexpf(float x);
 
-// y = rope(x * rms(x)^-1 * gain); cs: cos [HD] then the signed sin [HD] (-sin for the first half)
+// y = rope(x * rms(x)^-1 * gain), without the norm if gain is 0; cs: cos [HD] then the signed sin [HD] (-sin for the first half)
 static void norm_rope(const float *x, const float *gain, const float *cs, float *y) {
-  float ss = 0.0f;
-  for (int d = 0; d < HD; d++) ss += x[d] * x[d];
-  float r = 1.0f / sqrtf(ss / HD + 1e-6f);
   float t[HD];
-  for (int d = 0; d < HD; d++) t[d] = x[d] * r * gain[d];
+  if (gain) {
+    float ss = 0.0f;
+    for (int d = 0; d < HD; d++) ss += x[d] * x[d];
+    float r = 1.0f / sqrtf(ss / HD + 1e-6f);
+    for (int d = 0; d < HD; d++) t[d] = x[d] * r * gain[d];
+  } else {
+    memcpy(t, x, sizeof t);
+  }
   for (int d = 0; d < HD / 2; d++) y[d] = t[d] * cs[d] + t[d + HD / 2] * cs[HD + d];
   for (int d = HD / 2; d < HD; d++) y[d] = t[d] * cs[d] + t[d - HD / 2] * cs[HD + d];
 }
@@ -98,7 +104,7 @@ static inline __attribute__((always_inline)) void dots(const float *const *q, in
 // softmax(q K^T * scale) V, bf16 out, of nq queries (q[i], out[i]: [HD]) on KV head h's slots lo .. lo+n-1, all at once,
 // a cache block at a time: its k and v are converted once.  Query i sees slot t if t >= from[i] and (t < pos0 or bit
 // t - pos0 of vis[i]).
-#define QMAX (16 * 8)
+#define QMAX (32 * 8)
 static void attend(const float *const *q, int nq, uint16_t *c, int nb, int h, int lo, int n, int pos0, const int *from,
                    const uint32_t *vis, float scale, uint16_t *const *out) {
   int b0 = lo / KB, b1 = (lo + n - 1) / KB, ns = (b1 - b0 + 1) * KB;
@@ -169,12 +175,14 @@ static void attend(const float *const *q, int nq, uint16_t *c, int nb, int h, in
 int attn_rows(const float *qkv, int rows, int nh, int nkv, int hd, int pos0, int window, const float *cs,
               const float *qn, const float *kn, uint16_t *cache, int nb, float scale, uint16_t *out,
               const uint32_t *vis, const int *depth) {
-  if (hd != HD || nh > 32 || rows > 16 || nh / nkv * rows > QMAX || pos0 + rows > (nb - 1) * KB) return -1;
+  if (hd != HD || nh > 32 || rows > 32 || nh / nkv * rows > QMAX || pos0 + rows > (nb - 1) * KB) return -1;
   int g = nh / nkv, w = (nh + 2 * nkv) * HD;
-  static float q[16 * 32 * HD];
+  static float q[32 * 32 * HD];
+#pragma omp threadprivate(q)
+  float *qs = q;  // the calling thread's
   for (int j = 0; j < rows; j++) {
     const float *x = qkv + (size_t)j * w, *c = cs + (size_t)j * 2 * HD;
-    for (int h = 0; h < nh; h++) norm_rope(x + h * HD, qn, c, q + ((size_t)j * nh + h) * HD);
+    for (int h = 0; h < nh; h++) norm_rope(x + h * HD, qn, c, qs + ((size_t)j * nh + h) * HD);
     for (int h = 0; h < nkv; h++) {
       int p = pos0 + j;
       uint16_t *b = kblk(cache, nb, h, p);
@@ -203,12 +211,26 @@ int attn_rows(const float *qkv, int rows, int nh, int nkv, int hd, int pos0, int
     for (int j = 0; j < rows; j++)
       for (int e = 0; e < g; e++) {
         size_t o = ((size_t)j * nh + h * g + e) * HD;
-        qp[j * g + e] = q + o;
+        qp[j * g + e] = qs + o;
         op[j * g + e] = out + o;
       }
     attend(qp, rows * g, cache, nb, h, lo, pos0 + rows - lo, pos0, from, see, scale, op);
   }
   return 0;
+}
+
+// attn_rows for n texts (bulk translation), the texts in parallel: text i has rows at[i] .. at[i + 1] - 1 of qkv, cs and
+// out, positions pos[i].. and a cache of its own
+int attn_texts(int n, const int *at, const int *pos, uint16_t *const *cache, const float *qkv, int nh, int nkv, int hd,
+               int window, const float *cs, const float *qn, const float *kn, int nb, float scale, uint16_t *out) {
+  int rc = 0, th = nthreads();
+#pragma omp parallel for schedule(dynamic, 1) num_threads(th) reduction(| : rc)
+  for (int i = 0; i < n; i++) {
+    size_t a = at[i];
+    rc |= attn_rows(qkv + a * (nh + 2 * nkv) * hd, at[i + 1] - at[i], nh, nkv, hd, pos[i], window, cs + a * 2 * hd, qn, kn,
+                    cache[i], nb, scale, out + a * nh * hd, 0, 0);
+  }
+  return rc;
 }
 
 // a draft tree's kept rows: slot pos0 + src of one layer's cache moves to slot pos0 + dst, every KV head
@@ -220,7 +242,7 @@ void move_kv(uint16_t *cache, int nb, int nkv, int from, int to) {
 }
 
 #define KC 512
-#define NTMAX 16
+#define NTMAX 32
 #define KMAX 20480
 
 static inline float bf16f(uint16_t b) {

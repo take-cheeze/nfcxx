@@ -33,4 +33,10 @@ for g in range(C // 8):
     got = sum(blocks[i:i + H, j:j + W // 4] @ m[g, 3 * i + j] for i in range(7) for j in range(3)) + bias[g, :32, 1]
     assert (got.reshape(H, W // 4, 8, 4).transpose(2, 0, 1, 3).reshape(8, H, W) == want[8 * g:8 * g + 8]).all()
 assert (bias[:, :, 0] == 0).all() and (bias[:, 32:] == 0).all()
+
+k, b = rng.standard_normal((96, 3, 4, 4)).astype(np.float32), rng.standard_normal(96).astype(np.float32)
+x = rng.integers(0, 256, (3, 4, 4))
+want = np.einsum("ncyx,cyx->n", k, (x / 255 - export.MEAN[:, None, None]) / export.STD[:, None, None]) + b
+m, c = export.pixel_stem(k, b)
+assert abs(m @ x.reshape(-1) + c - want).max() < 1e-4
 print("test_export: ok")

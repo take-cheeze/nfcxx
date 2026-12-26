@@ -54,9 +54,10 @@ for be in $backends; do
   for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp; do   # compile in parallel
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-    job "$o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
+    job "$o" env NFCXX_BACKEND=$be NFCXX_BORROWCK=warn ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
   done
   jobs_ok "${objs[@]}" || bad=1
+  cat "$out"/*.log | grep -E 'warning: borrow check:$|^[^ "]+: [a-z-]+: .* at .*:[0-9]+$'   # (Path B: -fborrowck=warn; it fails no build)
   if [ $bad = 1 ]; then echo "FAIL $be ast (build)"; cat "$out"/*.log | grep -v prelinker | head -40; fail=1; continue; fi
   eng=(); drv=(); tie=(); jt=()
   for o in "${objs[@]}"; do

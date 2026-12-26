@@ -58,8 +58,8 @@ long mrbbc_uv_write(int fd, const char *data, unsigned int size) {
 int mrbbc_uv_test(const char *path, const char *method) {
   uv_fs_t req;
   int result;
-  if (strcmp(method, "executable?") == 0 || strcmp(method, "readable?") == 0) {
-    result = uv_fs_access(NULL, &req, path, strcmp(method, "readable?") == 0 ? 4 /* R_OK */ : 1 /* X_OK */, NULL);
+  if (strcmp(method, "executable?") == 0 || strcmp(method, "readable?") == 0 || strcmp(method, "writable?") == 0) {
+    result = uv_fs_access(NULL, &req, path, method[0] == 'r' ? 4 /* R_OK */ : method[0] == 'w' ? 2 /* W_OK */ : 1 /* X_OK */, NULL);
     uv_fs_req_cleanup(&req);
     return result == 0;
   }
@@ -221,14 +221,16 @@ int mrbbc_uv_realpath(const char *path, char **out) {
   return result < 0 ? result : 0;
 }
 
+/* readlink(2) of path through libuv: as mrbbc_uv_realpath */
 int mrbbc_uv_readlink(const char *path, char **out) {
   uv_fs_t req;
   int result = uv_fs_readlink(NULL, &req, path, NULL);
   *out = NULL;
   if (result >= 0) {
-    *out = malloc(strlen(req.ptr) + 1);
+    const char *p = req.ptr;
+    *out = malloc(strlen(p) + 1);
     if (*out == NULL) result = UV_ENOMEM;
-    else strcpy(*out, req.ptr);
+    else strcpy(*out, p);
   }
   uv_fs_req_cleanup(&req);
   return result < 0 ? result : 0;
@@ -488,11 +490,83 @@ static UvChild *child_start(const MrbbcUvChildOpts *o, const int fds[3], int *er
   return c;
 }
 
+#ifndef _WIN32
+extern char **environ;
+/* spawn with what libuv has no option for: a process group, and descriptors past the standard streams. It is a forked child
+ * (child_reap_forked) that tells why it could not become the command through a pipe its exec closes. */
+static int child_fork_exec(const MrbbcUvChildOpts *o, int *pid) {
+  const int n = o->keep_n + 3;
+  UvChild *c = calloc(1, sizeof *c);
+  int err_p[2], e = 0, i;
+  ssize_t r;
+  pid_t child;
+  if (c == NULL) return -ENOMEM;
+  if (pipe(err_p) != 0) {
+    e = -errno;
+    free(c);
+    return e;
+  }
+  fcntl(err_p[0], F_SETFD, FD_CLOEXEC);
+  fcntl(err_p[1], F_SETFD, FD_CLOEXEC);
+  child = fork();
+  if (child == 0) {
+    int from[MRBBC_UV_KEEP + 3], to[MRBBC_UV_KEEP + 3], above = 3, fd;
+    to[0] = 0, to[1] = 1, to[2] = 2;
+    from[0] = o->in_fd, from[1] = o->out_fd, from[2] = o->err_fd;
+    for (i = 3; i < n; i++) to[i] = o->keep[i - 3][0], from[i] = o->keep[i - 3][1];
+    for (i = 0; i < n; i++) if (to[i] >= above) above = to[i] + 1;
+    if (o->pgroup > 0 && setpgid(0, o->pgroup - 1) != 0) goto fail;
+    /* first above every descriptor the child gets, so that no dup2 below takes another's */
+    if ((fd = fcntl(err_p[1], F_DUPFD_CLOEXEC, above)) < 0) goto fail;
+    err_p[1] = fd;
+    for (i = 0; i < n; i++)
+      if ((from[i] = fcntl(from[i], F_DUPFD_CLOEXEC, above)) < 0) goto fail;
+    if (o->close_others)
+      for (fd = 3; fd < above; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    for (i = 0; i < n; i++)
+      if (dup2(from[i], to[i]) < 0) goto fail;
+    if (o->close_others) {
+      const long most = sysconf(_SC_OPEN_MAX);
+      for (fd = above; fd < (most < 0 || most > 65536 ? 65536 : most); fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (o->cwd != NULL && chdir(o->cwd) != 0) goto fail;
+    if (o->env != NULL) environ = o->env;
+    execvp(o->file, o->args);
+  fail:
+    e = errno;
+    while (write(err_p[1], &e, sizeof e) < 0 && errno == EINTR) {}
+    _exit(127);
+  }
+  e = child < 0 ? errno : 0;
+  close(err_p[1]);
+  if (child > 0) {
+    do r = read(err_p[0], &e, sizeof e);
+    while (r < 0 && errno == EINTR);
+    if (r <= 0) e = 0;
+    else while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+  }
+  close(err_p[0]);
+  if (e != 0) {
+    free(c);
+    return -e;
+  }
+  c->pid = (int)child;
+  c->forked = 1;
+  c->next = uv_children;
+  uv_children = c;
+  *pid = c->pid;
+  return 0;
+}
+#endif
+
 /* Kernel#spawn: the child's standard streams are the host's; its status waits in its record for mrbbc_uv_child_wait. 0 and
  * *pid, or a negative error code (the program not found, ...). */
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
   const int fds[3] = {opts->in_fd, opts->out_fd, opts->err_fd};
   int err;
+#ifndef _WIN32
+  if (opts->keep_n > 0 || opts->pgroup > 0 || opts->close_others) return child_fork_exec(opts, pid);
+#endif
   UvChild *c = child_start(opts, fds, &err);
   if (c == NULL) return err;
   *pid = c->pid;
@@ -764,6 +838,13 @@ int mrbbc_uv_symlink(const char *from, const char *to) {
   return result;
 }
 
+int mrbbc_uv_link(const char *from, const char *to) {
+  uv_fs_t req;
+  int result = uv_fs_link(NULL, &req, from, to, NULL);
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
 int mrbbc_uv_writable_dir(const char *path) {
   uv_fs_t req;
   int result = uv_fs_stat(NULL, &req, path, NULL), dir = result == 0 && S_ISDIR(req.statbuf.st_mode);
@@ -783,8 +864,8 @@ int mrbbc_uv_mkdtemp(char *tmpl) {
 }
 
 #ifndef _WIN32
+#include <sys/wait.h>
 #include <unistd.h>
-extern char **environ;
 /* libuv has no exec: the calls are the host's */
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
@@ -874,6 +955,7 @@ int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return UV_EN
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 
 int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) {
   struct addrinfo hints, *list, *a;
@@ -886,6 +968,70 @@ int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) 
     if (getnameinfo(a->ai_addr, a->ai_addrlen, ips[n], MRBBC_UV_ADDR, NULL, 0, NI_NUMERICHOST) == 0) n++;
   freeaddrinfo(list);
   return n;
+}
+
+int mrbbc_uv_sock_pipe(int fds[2]) {
+  int i;
+  if (pipe(fds) != 0) return -errno;
+  for (i = 0; i < 2; i++) {
+    fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+  }
+  return 0;
+}
+
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
+  int err_p[2], i, e = 0;
+  ssize_t r;
+  pid_t child;
+  if (pipe(err_p) != 0) return -errno;
+  fcntl(err_p[1], F_SETFD, FD_CLOEXEC);
+  /* (the child's ends block, as a program expects of its standard streams) */
+  for (i = 0; i < 3; i++)
+    if (fds[i] >= 0) fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) & ~O_NONBLOCK);
+  child = fork();
+  if (child == 0) {
+    int to[3];
+    close(err_p[0]);
+    if (pgroup) setpgid(0, 0);
+    /* first above the standard streams, so that no dup2 below takes another's descriptor */
+    for (i = 0; i < 3; i++) {
+      to[i] = fds[i] < 0 ? -1 : fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
+      if (fds[i] >= 0 && to[i] < 0) goto fail;
+    }
+    for (i = 0; i < 3; i++)
+      if (to[i] >= 0 && dup2(to[i], i) < 0) goto fail;
+    if (cwd != NULL && chdir(cwd) != 0) goto fail;
+    for (i = 0; env[i] != NULL; i++) {
+      char *eq = strchr(env[i], '=');
+      if (eq == NULL) unsetenv(env[i]);
+      else putenv(env[i]);
+    }
+    execvp(argv[0], argv);
+  fail:
+    e = errno;
+    while (write(err_p[1], &e, sizeof e) < 0 && errno == EINTR) {}
+    _exit(127);
+  }
+  e = child < 0 ? errno : 0;
+  close(err_p[1]);
+  if (child > 0) {
+    do r = read(err_p[0], &e, sizeof e);
+    while (r < 0 && errno == EINTR);
+    if (r <= 0) e = 0;
+    else while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+  }
+  close(err_p[0]);
+  return e != 0 ? -e : (int)child;
+}
+
+int mrbbc_uv_kill(int pid, int sig) { return kill(pid, sig) == 0 ? 0 : -errno; }
+
+int mrbbc_uv_waitpid(int pid, int *raw) {
+  int r;
+  do r = (int)waitpid(pid, raw, WNOHANG);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? -errno : r == 0 ? -EAGAIN : 0;
 }
 
 int mrbbc_uv_wait(int fd, int writing, double timeout) {
@@ -926,10 +1072,71 @@ int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) {
   return -err;
 }
 
+static int sock_own(int fd) { /* a socket as every one here is: non-blocking, closed in a child */
+  if (fd < 0) return -errno;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+static int unix_address(struct sockaddr_un *a, const char *path) {
+  memset(a, 0, sizeof *a);
+  a->sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof a->sun_path) return -ENAMETOOLONG;
+  strcpy(a->sun_path, path);
+  return 0;
+}
+int mrbbc_uv_unix_listen(const char *path) {
+  struct sockaddr_un a;
+  int fd, e = unix_address(&a, path);
+  if (e < 0) return e;
+  if ((fd = sock_own(socket(AF_UNIX, SOCK_STREAM, 0))) < 0) return fd;
+  if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(fd, SOMAXCONN) == 0) return fd;
+  e = -errno;
+  close(fd);
+  return e;
+}
+int mrbbc_uv_unix_connect(const char *path, double timeout) {
+  struct sockaddr_un a;
+  int fd, e = unix_address(&a, path);
+  double waited = 0;
+  if (e < 0) return e;
+  if ((fd = sock_own(socket(AF_UNIX, SOCK_STREAM, 0))) < 0) return fd;
+  while (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+    /* (a listener whose queue is full is EAGAIN, which nothing tells the end of) */
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN || (timeout >= 0 && waited >= timeout)) {
+      e = errno == EAGAIN ? -ETIMEDOUT : -errno;
+      close(fd);
+      return e;
+    }
+    poll(NULL, 0, 5);
+    waited += 0.005;
+  }
+  return fd;
+}
+int mrbbc_uv_accept(int fd) {
+  int r;
+  do r = accept(fd, NULL, NULL);
+  while (r < 0 && (errno == EINTR || errno == ECONNABORTED));
+  if (r < 0 && errno == EWOULDBLOCK) return -EAGAIN;
+  return sock_own(r);
+}
+int mrbbc_uv_socketpair(int fds[2]) {
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return -errno;
+  sock_own(fds[0]);
+  sock_own(fds[1]);
+  return 0;
+}
+int mrbbc_uv_shutdown(int fd, int how) { return shutdown(fd, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR) == 0 ? 0 : -errno; }
+
 long mrbbc_uv_recv(int fd, char *data, long size) {
   ssize_t n;
   do n = recv(fd, data, (size_t)size, 0);
   while (n < 0 && errno == EINTR);
+  if (n < 0 && errno == ENOTSOCK) {
+    do n = read(fd, data, (size_t)size);
+    while (n < 0 && errno == EINTR);
+  }
   return n < 0 ? -(errno == EWOULDBLOCK ? EAGAIN : errno) : (long)n;
 }
 
@@ -942,6 +1149,16 @@ long mrbbc_uv_send(int fd, const char *data, long size) {
 #endif
   do n = send(fd, data, (size_t)size, flags);
   while (n < 0 && errno == EINTR);
+  if (n < 0 && errno == ENOTSOCK) {
+    void (*old)(int) = signal(SIGPIPE, SIG_IGN); /* (a closed pipe is EPIPE, not a signal) */
+    do n = write(fd, data, (size_t)size);
+    while (n < 0 && errno == EINTR);
+    if (old != SIG_ERR) {
+      const int e = errno;
+      signal(SIGPIPE, old);
+      errno = e;
+    }
+  }
   return n < 0 ? -(errno == EWOULDBLOCK ? EAGAIN : errno) : (long)n;
 }
 

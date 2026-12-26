@@ -19,6 +19,7 @@ if [ -z "${MPY_CROSS:-}" ] || [ ! -x "$MPY_CROSS" ] || [ -z "${MICROPY:-}" ] || 
   echo "mpy-lower: skipped (set MPY_CROSS and MICROPY to mpy-cross and the reference micropython)"
   exit 77
 fi
+codegen=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 c++ -std=c++17 -Wall -Wextra -o "$work/lower" "$root/tools/mpy/mpy_reader.cpp" "$root/tools/mpy/mpy_lower.cpp" \
   "$root/tools/common/stack_slots.cpp" "$root/tools/mpy/mpy_lower_main.cpp" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/rt.o" "$dir/runtime/mpy_rt.c" || exit 1
@@ -34,8 +35,8 @@ for src in "$dir"/lower/*.py; do
     || { echo "FAIL $base: lowering refused: $(cat "$work/$base.err")"; fail=1; continue; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "FAIL $base: emitter: $(cat "$work/$base.err")"; fail=1; continue; }
-  "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" \
-    || { echo "FAIL $base: qbe: $(cat "$work/$base.err")"; fail=1; continue; }
+  "$codegen" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" \
+    || { echo "FAIL $base: pathb-cg: $(cat "$work/$base.err")"; fail=1; continue; }
   cc -o "$work/$base.bin" "$work/$base.s" "$work/rt.o" "$work/driver.o" -lm || { echo "FAIL $base: link"; fail=1; continue; }
   got=$("$work/$base.bin" 2>&1)
   want=$("$MICROPY" -c "import sys; sys.path.insert(0,'$work/$base'); import $base; print($base.result)" 2>&1)
@@ -71,8 +72,8 @@ for src in "$dir"/lower/rterr/*.py; do
     || { echo "FAIL rterr/$base: lowering refused: $(cat "$work/rterr/$base.err")"; fail=1; continue; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/rterr/$base.ir" > "$work/rterr/$base.ssa" 2> "$work/rterr/$base.err" \
     || { echo "FAIL rterr/$base: emitter: $(cat "$work/rterr/$base.err")"; fail=1; continue; }
-  "$root/build/qbe/qbe" "$work/rterr/$base.ssa" > "$work/rterr/$base.s" 2> "$work/rterr/$base.err" \
-    || { echo "FAIL rterr/$base: qbe: $(cat "$work/rterr/$base.err")"; fail=1; continue; }
+  "$codegen" "$work/rterr/$base.ssa" > "$work/rterr/$base.s" 2> "$work/rterr/$base.err" \
+    || { echo "FAIL rterr/$base: pathb-cg: $(cat "$work/rterr/$base.err")"; fail=1; continue; }
   cc -o "$work/rterr/$base.bin" "$work/rterr/$base.s" "$work/rt.o" "$work/driver.o" -lm || { echo "FAIL rterr/$base: link"; fail=1; continue; }
   got=$("$work/rterr/$base.bin" 2>&1)
   status=$?

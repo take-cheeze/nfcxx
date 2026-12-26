@@ -14,6 +14,7 @@
 require "fileutils"
 require "json"
 require "set"
+require_relative "../stream_plan"
 
 module UopGen
   module DSPGraph
@@ -341,12 +342,7 @@ module UopGen
         placed = []
         stable_sort(live.keys.reject { |r| blob_off.key?(regions[r]) || pinned.include?(r) }) { |r| [live[r][0]] }.each do |r|
           size, (f, l) = rnd(nb.(regions[r])), live[r]
-          busy = placed.reject { |_, _, f2, l2| l2 < f || l < f2 }.map { |o, sz, *| [o, o + sz] }.sort
-          off = 0
-          busy.each do |lo, hi|
-            break if off + size <= lo
-            off = [off, hi].max
-          end
+          off = Arena.first_fit(placed.reject { |_, _, f2, l2| l2 < f || l < f2 }.map { |o, sz, *| [o, o + sz] }, size)
           placed << [off, size, f, l]
           reg_off[r] = off
           arena = [arena, off + size].max
@@ -357,7 +353,7 @@ module UopGen
       vtcm_off, vtcm_bytes = {}, 0
       vkb = hmx ? Integer(env.fetch("DSP_GRAPH_VTCM_KB", "0")) : 0
       if vkb.positive?
-        uses, whole, narrow, weight, rawt, res = {}, Set.new, Set.new, Hash.new(0), Set.new, {}
+        uses, whole, narrow, weight, rawt, res, paged = {}, Set.new, Set.new, Hash.new(0), Set.new, {}, Set.new
         calls.each_with_index do |c, n|
           resident(c.src).each do |j, p|
             next if j >= c.args.size
@@ -370,6 +366,7 @@ module UopGen
             m ? m[1].split(",").map(&:to_i) : []
           end.to_set
           tiles = listed(c.src, "hmx-tile")
+          listed(c.src, "vtcm-page").each { |j| paged << rid[c.args[j][0]] } # (a vgather's table: in one page of VTCM's mapping)
           c.args.each_with_index do |a, j|
             r = rid[a[0]]
             (uses[r] ||= []) << n
@@ -387,14 +384,9 @@ module UopGen
             !blob_off.key?(regions[r]) && rnd(nb.(regions[r])) <= vkb * 1024
         end
         vplaced = {}
-        align = ->(r) { rawt.include?(r) ? 2048 : ALIGN }
+        align = ->(r) { paged.include?(r) ? VTAB_BYTES : rawt.include?(r) ? 2048 : ALIGN }
         fit = lambda do |size, f, l, al|
-          busy = vplaced.reject { |_, (_, _, f2, l2)| l2 < f || l < f2 }.values.map { |o, sz, *| [o, o + sz] }.sort
-          off = 0
-          busy.each do |lo, hi|
-            break if off + size <= lo
-            off = -((-[off, hi].max).div(al)) * al
-          end
+          off = Arena.first_fit(vplaced.reject { |_, (_, _, f2, l2)| l2 < f || l < f2 }.values.map { |o, sz, *| [o, o + sz] }, size, al)
           off + size <= vkb * 1024 ? off : nil
         end
         traffic = ->(r) { weight[r] * nb.(regions[r]) }
@@ -719,11 +711,12 @@ module UopGen
         /* FastRPC skel around a dsp_graph_v65.py program (k<n>.c + graph.h). The weights (blob.bin) are uploaded once by load() and read
          * in place; every other region is allocated once and zeroed. run() executes a batch of calls on a graph thread with a large stack
          * (generated kernels can need 20+ KB of frame; FastRPC's own thread has 16 KB). A DSP_THREADS kernel's core_id slices go to a
-         * pool: the graph thread and threads-1 helpers, woken by a qurt barrier. From v65 on QuRT context-switches HVX itself, so every
+         * pool: the graph thread and threads-1 helpers, that poll, then sleep on a futex. From v65 on QuRT context-switches HVX itself, so every
          * participant can take an HVX context without deadlocking on the two a v65 cDSP has. */
         #include <stdlib.h>
         #include <string.h>
         #include "qurt.h"
+        #include "qurt_futex.h"
         #include "AEEStdErr.h"
         #ifdef G_HMX
         #include "HAP_power.h"
@@ -762,6 +755,20 @@ module UopGen
         #endif
         void g_hmx_lock(void) { HAP_compute_res_hmx_lock(g_hmx_rt.ctx); }
         void g_hmx_unlock(void) { HAP_compute_res_hmx_unlock(g_hmx_rt.ctx); }
+        /* can a vgather read a table there: VTCM, and within one page */
+        int g_in_vtcm(const void* p) { return (uintptr_t)p - (uintptr_t)__hmx_vtcm < __hmx_vtcm_size && !((uintptr_t)p & (128 * 1024 - 1)); }
+        static volatile int g_dyn;
+        /* a buffer for slice core (0 .. 3) of a threaded HVX kernel while it runs: a quarter of the HMX kernels' pool, or null. The HMX kernels
+         * that keep tables in the pool make them again */
+        void* g_scratch(int core, unsigned bytes) {
+          const unsigned part = G_VTCM_KB * 1024 / 4;
+          if (!__hmx_vtcm || g_dyn || bytes > part) return 0;
+          __hmx_gen++;
+          return __hmx_vtcm + core * part;
+        }
+        #else
+        int g_in_vtcm(const void* p) { (void)p; return 0; }
+        void* g_scratch(int core, unsigned bytes) { (void)core; (void)bytes; return 0; }
         #endif
         #ifdef G_VTCM_BYTES
         /* a program with vgather kernels (DSP_V65_VGATHER): the constant 128 KB tables they look up are copied into VTCM once, after the
@@ -808,7 +815,22 @@ module UopGen
         static char g_hstack[POOL_MAX][HELPER_STACK] __attribute__((aligned(128)));
         static qurt_thread_t g_htid[POOL_MAX];
         static int g_pool_n = 1;  /* participants, the graph thread included */
-        static qurt_barrier_t g_go, g_done;
+        /* A call is short and the next one follows at once, so a thread that waits polls for ~50 us before it sleeps on the futex (a
+         * qurt_barrier_wait each way cost ~4 us a call). The polls are bounded: with more threads than the cDSP has, the others get theirs. */
+        #define SPINS 3000
+        static unsigned g_seq, g_left;  /* the work's number; the helpers that are not done with it */
+        static unsigned g_seq_sleepers, g_left_sleepers;
+        static void wait_change(unsigned* p, unsigned* sleepers, unsigned old) {
+          for (int i = 0; i < SPINS; i++) {
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != old) return;
+            __asm__ volatile("pause(#8)");
+          }
+          __atomic_fetch_add(sleepers, 1, __ATOMIC_SEQ_CST);
+          while (__atomic_load_n(p, __ATOMIC_SEQ_CST) == old) qurt_futex_wait(p, (int)old);
+          __atomic_fetch_sub(sleepers, 1, __ATOMIC_SEQ_CST);
+        }
+        static void changed(unsigned* p, unsigned* sleepers) { if (__atomic_load_n(sleepers, __ATOMIC_SEQ_CST)) qurt_futex_wake(p, 8); }
+        static qurt_sem_t g_gate;  /* the helpers wait here until all of them exist */
         static void (*volatile g_fn)(unsigned char**, int);
         static unsigned char** volatile g_fR;
         static volatile int g_fn_n, g_quit;
@@ -818,24 +840,34 @@ module UopGen
 
         static void helper(void* arg) {
           int me = (int)(uintptr_t)arg;
+          qurt_sem_down(&g_gate);
+          if (g_quit) qurt_thread_exit(0);  /* not every helper could be created */
           qurt_hvx_lock(QURT_HVX_MODE_128B);
-          for (;;) {
-            qurt_barrier_wait(&g_go);
+          for (unsigned seq = 0;; seq++) {
+            wait_change(&g_seq, &g_seq_sleepers, seq);
             if (g_quit) break;
             if (g_dyn) for (int c; (c = g_claim()) < g_fn_n; ) g_fn(g_fR, c);
             else for (int c = me; c < g_fn_n; c += g_pool_n) g_fn(g_fR, c);
-            qurt_barrier_wait(&g_done);
+            __atomic_fetch_sub(&g_left, 1, __ATOMIC_SEQ_CST);
+            changed(&g_left, &g_left_sleepers);
           }
           qurt_hvx_unlock();
           qurt_thread_exit(0);
         }
 
+        static void pool_go(void) {
+          __atomic_store_n(&g_left, g_pool_n - 1, __ATOMIC_RELAXED);
+          __atomic_fetch_add(&g_seq, 1, __ATOMIC_SEQ_CST);
+          changed(&g_seq, &g_seq_sleepers);
+        }
+        static void pool_wait(void) { for (unsigned n; (n = __atomic_load_n(&g_left, __ATOMIC_ACQUIRE)); ) wait_change(&g_left, &g_left_sleepers, n); }
+
         static void g_parallel(void (*f)(unsigned char**, int), unsigned char** R, int n) {
           if (g_pool_n <= 1) { for (int c = 0; c < n; c++) f(R, c); return; }
           g_fn = f, g_fR = R, g_fn_n = n;
-          qurt_barrier_wait(&g_go);
+          pool_go();
           for (int c = 0; c < n; c += g_pool_n) f(R, c);
-          qurt_barrier_wait(&g_done);
+          pool_wait();
         }
 
         #ifdef G_HMX
@@ -844,10 +876,10 @@ module UopGen
         static void g_parallel_hmx(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**)) {
           if (g_pool_n <= 1) { g_parallel(f, R, n); g_hmx_lock(); h(R); g_hmx_unlock(); return; }
           g_fn = f, g_fR = R, g_fn_n = n, g_next = 0, g_dyn = 1;
-          qurt_barrier_wait(&g_go);
+          pool_go();
           g_hmx_lock(); h(R); g_hmx_unlock();
           for (int c; (c = g_claim()) < n; ) f(R, c);
-          qurt_barrier_wait(&g_done);
+          pool_wait();
           g_dyn = 0;
         }
 
@@ -859,19 +891,19 @@ module UopGen
         void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**), unsigned char** hR) {
           if (g_pool_n <= 1) { h(hR); for (int c = 0; c < n; c++) f(R, c); return; }
           g_fn = f, g_fR = R, g_fn_n = n, g_next = 0, g_dyn = 1;
-          qurt_barrier_wait(&g_go);
+          pool_go();
           h(hR);
           for (int c; (c = g_claim()) < n; ) f(R, c);
-          qurt_barrier_wait(&g_done);
+          pool_wait();
           g_dyn = 0;
         }
 
         static void pool_stop(void) {
           if (g_pool_n <= 1) return;
           g_quit = 1;
-          qurt_barrier_wait(&g_go);
+          pool_go();
           for (int i = 1; i < g_pool_n; i++) { int st; qurt_thread_join(g_htid[i], &st); }
-          qurt_barrier_destroy(&g_go); qurt_barrier_destroy(&g_done);
+          qurt_sem_destroy(&g_gate);
           g_pool_n = 1, g_quit = 0;
         }
 
@@ -881,14 +913,22 @@ module UopGen
           if (n == g_pool_n) return 0;
           pool_stop();
           if (n == 1) return 0;
-          qurt_barrier_init(&g_go, n); qurt_barrier_init(&g_done, n);
-          g_pool_n = n;
+          g_seq = 0; qurt_sem_init_val(&g_gate, 0);
           for (int i = 1; i < n; i++) {
             qurt_thread_attr_t ta; qurt_thread_attr_init(&ta);
             qurt_thread_attr_set_stack_addr(&ta, g_hstack[i]); qurt_thread_attr_set_stack_size(&ta, HELPER_STACK);
             qurt_thread_attr_set_priority(&ta, qurt_thread_get_priority(qurt_thread_get_id()));
-            if (qurt_thread_create(&g_htid[i], &ta, helper, (void*)(uintptr_t)i)) return -1;
+            if (qurt_thread_create(&g_htid[i], &ta, helper, (void*)(uintptr_t)i)) {  /* the DSP process is out of threads */
+              g_quit = 1;
+              if (i > 1) qurt_sem_add(&g_gate, i - 1);
+              for (int k = 1; k < i; k++) { int st; qurt_thread_join(g_htid[k], &st); }
+              qurt_sem_destroy(&g_gate);
+              g_quit = 0;
+              return -1;
+            }
           }
+          g_pool_n = n;
+          qurt_sem_add(&g_gate, n - 1);
           return 0;
         }
 
@@ -923,7 +963,9 @@ module UopGen
         #define G_PERF()
         #define G_PERF_RELEASE()
         #endif
-        int tg_graph_open(const char* uri, remote_handle64* h) { G_PERF(); *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
+        static int g_opens;  /* handles on this program: its memory and threads go with the last one */
+        static void release_memory(void);
+        int tg_graph_open(const char* uri, remote_handle64* h) { G_PERF(); g_opens++; *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
         int tg_graph_close(remote_handle64 h) {
           G_VTCM_RELEASE(); G_PERF_RELEASE();
         #ifdef G_KEEP_HMX
@@ -932,6 +974,7 @@ module UopGen
         #ifdef G_HMX
           if (g_hmx_powered) { HAP_power_destroy(&g_hmx_power_ctx); g_hmx_powered = 0; }
         #endif
+          if (g_opens > 0 && --g_opens == 0) { pool_stop(); release_memory(); }
           free((void*)(uintptr_t)h); return 0;
         }
 
@@ -957,6 +1000,16 @@ module UopGen
         #ifdef G_HMX
         static unsigned char *g_gvtcm_ddr, *g_gvtcm_raw;  /* the VTCM regions' DDR fallback, once a larger VTCM request was refused */
         #endif
+        static unsigned char* g_iter_out;  /* the outputs of a call's runs (tg_graph_run flags bits 24-30) */
+        static void release_memory(void) {
+          free(g_blob_raw), g_blob_raw = 0, g_blob = 0, g_blob_total = g_blob_loaded = 0;
+          free(g_raw), g_raw = 0;
+          free(g_iter_out), g_iter_out = 0;
+        #ifdef G_HMX
+          free(g_gvtcm_raw), g_gvtcm_raw = g_gvtcm_ddr = 0;
+        #endif
+        }
+
         static int regions(void) {
           if (g_raw) return 0;
           size_t total = 128;

@@ -1,0 +1,28 @@
+(function "after_label"
+  (ret int)
+  (params (param %0 "i" int))
+  (slot "r" int 4 4)
+  (store int $"r" (const int 1))
+  (let %1 bool (eq int %0 (const int 3)))
+  (if %1 (then (goto "l")))
+  (store int $"r" (const int 2))
+  (label "l")
+  (let %2 int (load int $"r"))
+  (return %2))
+(function "into_case"
+  (ret int)
+  (params (param %0 "i" int))
+  (slot "r" int 4 4)
+  (slot "k" int 4 4)
+  (store int $"k" (const int 7))
+  (store int $"r" (const int 1))
+  (switch %0
+    (body
+      (case (const int 3))
+      (store int $"r" (const int 2))
+      (case (const int 4))
+      (let %1 int (load int $"r"))
+      (let %2 int (load int $"k"))
+      (let %3 int (wadd int %1 %2))
+      (return %3)))
+  (return (const int 0)))

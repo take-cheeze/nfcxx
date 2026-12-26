@@ -3,10 +3,6 @@
 # CRuby boot discovery. Observe compilation rather than wrapping require_relative: a wrapper changes its caller's
 # directory. script_compiled also observes autoload, load and generated eval code. This is an observed world, not a
 # proof of closure; a compiled script may fail while executing, and unused autoloads remain unvisited.
-require 'json'
-require 'digest'
-require 'rbconfig'
-require 'fileutils'
 
 module WorldDiscovery
   # The class or instance a string eval runs in. A class_eval, module_eval or instance_eval call is reported by a TracePoint
@@ -26,8 +22,83 @@ module WorldDiscovery
     end
   end
 
+  # What an anonymous class or module finds a constant in, besides Object: the names of its ancestors, and the constants of those that
+  # have no name (itself among them). nil for one with a name, and for an object.
+  def self.anonymous_scope(receiver)
+    return unless Module === receiver && Module.instance_method(:name).bind_call(receiver).nil?
+
+    named, unnamed = Module.instance_method(:ancestors).bind_call(receiver).partition { |mod| Module.instance_method(:name).bind_call(mod) }
+    { 'ancestors' => named.map { |mod| Module.instance_method(:name).bind_call(mod) },
+      'constants' => unnamed.flat_map { |mod| Module.instance_method(:constants).bind_call(mod, false) }.map(&:to_s).uniq }
+  end
+
+  # Where a file's load began: the file whose top level (its class and module bodies included) was running, and the lines of the
+  # statements it was at, the outermost first (`module A` at 3, a constant that autoloads at 9: [3, 9]). A closed program's source
+  # list cuts the file there. nil for the first load.
+  TOP_LEVEL = /\A(?:(?:block|rescue|ensure)(?: \(\d+ levels\))? in )?<(?:top \(required\)|main|class:.*|module:.*)>\z/m
+  def self.load_site(locations)
+    at = locations.index { |l| TOP_LEVEL.match?(l.label) } or return
+    path = locations[at].absolute_path || locations[at].path
+    lines = []
+    locations[at..].each do |l|
+      break if (l.absolute_path || l.path) != path
+
+      lines.unshift(l.lineno) if TOP_LEVEL.match?(l.label)
+      break if l.label == '<top (required)>' || l.label == '<main>'
+    end
+    { 'path' => path, 'lines' => lines }
+  end
+
+  # The two TracePoints of an observation, disabled; each compilation is added to EVENTS, a generated one with its text. Core Ruby
+  # only: it runs before the recorder's own libraries are loaded.
+  def self.traces(events)
+    # the class_eval-style calls in progress, innermost last: a string compiled at a call's site is its string
+    eval_calls = []
+    calls = TracePoint.new(:c_call, :c_return) do |event|
+      next unless EVAL_CALLS.include?(event.method_id)
+      if event.event == :c_call
+        eval_calls << { 'method' => event.method_id, 'path' => event.path, 'line' => event.lineno,
+                        'receiver' => receiver_name(event.self), 'receiver_kind' => event.method_id == :instance_eval ? 'instance' : 'module',
+                        'receiver_scope' => anonymous_scope(event.self) }
+      elsif eval_calls.last && eval_calls.last['method'] == event.method_id
+        eval_calls.pop
+      end
+    end
+    trace = TracePoint.new(:script_compiled) do |event|
+      seq = event.instruction_sequence
+      generated = event.eval_script
+      # the class_eval-style call whose site compiled this string (the call's own file and line)
+      call = generated && eval_calls.last
+      call = nil unless call && call['path'] == event.path && call['line'] == event.lineno
+      events << {
+        'kind' => generated ? 'eval' : 'file',
+        'path' => seq.absolute_path || seq.path,
+        'caller' => event.path,
+        'line' => event.lineno,
+        'text' => generated,
+        'within' => generated ? nil : load_site(caller_locations),
+        'receiver' => call && call['receiver'],
+        'receiver_kind' => call && call['receiver_kind'],
+        'receiver_scope' => call && call['receiver_scope']
+      }.compact
+    end
+    [calls, trace]
+  end
+
+  # The strings the recorder's own libraries evaluate as they load. The world uses these libraries too (a boot's `require 'json'`
+  # finds it loaded), so without this record the manifest would lack code the world runs.
+  RECORDER_EVENTS = []
+  own = traces(RECORDER_EVENTS)
+  own.each(&:enable)
+  require 'json'
+  require 'digest'
+  Digest::SHA256 # loaded when first named
+  require 'rbconfig'
+  require 'fileutils'
+  own.reverse_each(&:disable)
+
   class Recorder
-    def initialize(root:, entry:, output:, pin: nil, overlay: nil)
+    def initialize(root:, entry:, output:, pin: nil, overlay: nil, probe: nil)
       @root = File.realpath(root)
       @entry = File.expand_path(entry, @root)
       raise ArgumentError, 'entry must be inside the world root' unless @entry.start_with?(@root + '/')
@@ -35,10 +106,14 @@ module WorldDiscovery
       @output = File.expand_path(output)
       @pin = pin
       @overlay = overlay && File.expand_path(overlay)
+      # a script that uses what the entry booted (a request to its application), so that the code only a use generates or loads
+      # is recorded too. Its own compilation is not part of the world.
+      @probe = probe && File.realpath(probe)
       @events = []
       # The text of every eval-generated compilation, one file per SHA-256 (eval-sources/ next to the manifest): the
       # closed world compiles these statically in place of the eval.
       @eval_dir = File.join(File.dirname(@output), 'eval-sources')
+      @missing = []
       @initial_load_path = $LOAD_PATH.dup
       @environment = %w[RAILS_ENV RACK_ENV LOAD_PLUGINS DISABLE_BOOTSNAP BUNDLE_WITH BUNDLE_WITHOUT BUNDLE_FROZEN BUNDLE_GEMFILE BUNDLE_PATH GEM_HOME GEM_PATH LD_LIBRARY_PATH DISCOURSE_REDIS_HOST DISCOURSE_REDIS_PORT DISCOURSE_MESSAGE_BUS_REDIS_HOST DISCOURSE_MESSAGE_BUS_REDIS_PORT DISCOURSE_DB_HOST DISCOURSE_DB_PORT DISCOURSE_DB_NAME].to_h do |key|
         [key, ENV[key]]
@@ -50,46 +125,19 @@ module WorldDiscovery
     def run
       completed = false
       failure = nil
-      # the class_eval-style calls in progress, innermost last: a string compiled at a call's site is its string
-      eval_calls = []
-      calls = TracePoint.new(:c_call, :c_return) do |event|
-        next unless EVAL_CALLS.include?(event.method_id)
-        if event.event == :c_call
-          eval_calls << { 'method' => event.method_id, 'path' => event.path, 'line' => event.lineno,
-                          'receiver' => WorldDiscovery.receiver_name(event.self), 'receiver_kind' => event.method_id == :instance_eval ? 'instance' : 'module' }
-        elsif eval_calls.last && eval_calls.last['method'] == event.method_id
-          eval_calls.pop
-        end
-      end
-      trace = TracePoint.new(:script_compiled) do |event|
-        seq = event.instruction_sequence
-        generated = event.eval_script
-        sha = generated && Digest::SHA256.hexdigest(generated)
-        if generated
-          FileUtils.mkdir_p(@eval_dir)
-          target = File.join(@eval_dir, "#{sha}.rb")
-          File.binwrite(target, generated) unless File.exist?(target)
-        end
-        # the class_eval-style call whose site compiled this string (the call's own file and line)
-        call = generated && eval_calls.last
-        call = nil unless call && call['path'] == event.path && call['line'] == event.lineno
-        @events << {
-          'kind' => generated ? 'eval' : 'file',
-          'path' => seq.absolute_path || seq.path,
-          'caller' => event.path,
-          'line' => event.lineno,
-          'source_sha256' => sha,
-          'source_bytes' => generated && generated.bytesize,
-          'source' => generated && "eval-sources/#{sha}.rb",
-          'receiver' => call && call['receiver'],
-          'receiver_kind' => call && call['receiver_kind']
-        }.compact
+      calls, trace = WorldDiscovery.traces(@events)
+      # the features a require could not load (an optional extension or gem: `require 'x' rescue LoadError`)
+      absent = TracePoint.new(:raise) do |event|
+        error = event.raised_exception
+        @missing << error.path if error.is_a?(LoadError) && error.path.is_a?(String) && !@missing.include?(error.path)
       end
       begin
         Dir.chdir(@root) do
           calls.enable
           trace.enable
+          absent.enable
           load @entry
+          load @probe if @probe
           completed = true
         end
       rescue Exception => error # Preserve LoadError, SyntaxError, SystemExit and the original process failure.
@@ -97,8 +145,10 @@ module WorldDiscovery
         failure['status'] = error.status if error.is_a?(SystemExit)
         raise
       ensure
+        absent.disable
         trace.disable
         calls.disable
+        @events.reject! { |event| event['path'] == @probe || (event['kind'] == 'eval' && event['caller'] == @probe) } if @probe
         write_manifest(completed, failure)
       end
     end
@@ -215,10 +265,24 @@ module WorldDiscovery
       paths.select { |path| File.file?(path) }.uniq.sort.map { |path| file_record(path) }
     end
 
-    def write_manifest(completed, failure)
-      events = @events.each_with_index.map do |event, index|
-        event.merge('order' => index, 'path' => logical(event['path']), 'caller' => logical(event['caller']))
+    # The manifest's rows of the events: a generated text goes to a file named by its SHA-256
+    def compilations(events)
+      events.each_with_index.map do |event, index|
+        row = event.reject { |key, _| key == 'text' }
+        if (text = event['text'])
+          sha = Digest::SHA256.hexdigest(text)
+          FileUtils.mkdir_p(@eval_dir)
+          target = File.join(@eval_dir, "#{sha}.rb")
+          File.binwrite(target, text) unless File.exist?(target)
+          row.merge!('source_sha256' => sha, 'source_bytes' => text.bytesize, 'source' => "eval-sources/#{sha}.rb")
+        end
+        row['within'] = row['within'].merge('path' => logical(row['within']['path'])) if row['within']
+        row.merge('order' => index, 'path' => logical(event['path']), 'caller' => logical(event['caller']))
       end
+    end
+
+    def write_manifest(completed, failure)
+      events = compilations(@events)
       features = ($LOADED_FEATURES - @baseline).map { |path| file_record(path) }
       scripts = @events.select { |event| event['kind'] == 'file' }.map { |event| event['path'] }.uniq
       gems = defined?(Gem) ? Gem.loaded_specs.values.sort_by(&:name).map do |spec|
@@ -238,6 +302,7 @@ module WorldDiscovery
         'failure' => failure,
         'root' => @root,
         'entry' => logical(@entry),
+        'probe' => @probe && Digest::SHA256.file(@probe).hexdigest,
         'pin' => @pin,
         'ruby' => { 'engine' => RUBY_ENGINE, 'version' => RUBY_VERSION, 'platform' => RUBY_PLATFORM, 'description' => RUBY_DESCRIPTION },
         'environment' => @environment,
@@ -250,7 +315,10 @@ module WorldDiscovery
         'load_path' => @initial_load_path.map { |path| logical(path) },
         'final_load_path' => $LOAD_PATH.map { |path| logical(path) },
         'recorder_features' => @baseline.map { |path| file_record(path) },
+        'recorder_compilations' => compilations(RECORDER_EVENTS.select { |event| event['kind'] == 'eval' }),
         'loaded_features' => features,
+        # (one that raised and loaded later, once rubygems had activated its gem, is not missing)
+        'missing_features' => @missing.reject { |m| $LOADED_FEATURES.any? { |f| f.end_with?("/#{m}.rb", "/#{m}.so", "/#{m}") } }.map { |path| logical(path) },
         'scripts' => scripts.map { |path| file_record(path) },
         'compilations' => events,
         'methods' => completed ? method_table : [],

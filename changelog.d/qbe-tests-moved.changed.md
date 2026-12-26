@@ -1,0 +1,1 @@
+- No test suite or CI job needs the QBE binary: the tests of the IL are in `tests/il`, `scripts/csky-outline.py` is in the tree, and `tools/qbe-as` is checked on the output of `tools/pathb-cg`.

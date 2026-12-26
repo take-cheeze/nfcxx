@@ -38,6 +38,8 @@ end
 # nfcc's start: the environment decides the backend, the host's answers are asked when needed (the version, the host preprocessor)
 def front_setup(config)
   env = config[:env]
+  maps = ARGV.grep(/\A-f(?:file|macro|debug)-prefix-map=./)   # (as scripts/nfcxx.rb)
+  ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *maps].join("\n") unless maps.empty?
   uname = Etc.uname
   host = ENV["NFCC_HOST_CC"].to_s
   host = "cc" if host.empty?
@@ -52,19 +54,20 @@ def front_setup(config)
   edg = ENV["EDG_BUILD"].to_s
   env.edg_build = edg unless edg.empty?
 
-  # the backend, as nfcc chooses it: Path B on x86-64 or arm64 Linux when the harness and QBE are built, else gcc
+  # the backend, as nfcc chooses it: Path B on x86-64 or arm64 Linux when the harness is built, else gcc
   backend = ENV["NFCXX_BACKEND"].to_s
   fallback = ENV["NFCXX_PATHB_FALLBACK"].to_s
   if backend.empty?
     cpfe = ENV["PATHB_CPFE"].to_s
     cpfe = File.join(ROOT, "build/pathb/cmake/bin/cpfe") if cpfe.empty?
     pathb_ready = uname[:sysname] == "Linux" && %w[x86_64 aarch64 arm64].include?(uname[:machine]) &&
-                  File.executable?(cpfe) && File.executable?(File.join(ROOT, "build/qbe/qbe")) &&
-                  File.executable?(File.join(ROOT, "scripts/pathb-cc.rb"))
+                  File.executable?(cpfe) && File.executable?(File.join(ROOT, "scripts/pathb-cc.rb"))
     if pathb_ready
       backend = "pathb"
       fallback = "gcc" if fallback.empty?
       ENV["NFCXX_PATHB_FALLBACK"] = fallback
+    elsif fallback == "none"
+      abort("nfcc: NFCXX_PATHB_FALLBACK=none, and Path B is not built (scripts/setup-pathb.sh)")
     else
       backend = "gcc"
     end
@@ -78,6 +81,7 @@ def front_setup(config)
   # the values nfcc asks the host or a helper for, when a command needs them
   env.ldrt = lambda do
     out = IO.popen([File.join(ROOT, "scripts/pathb-ldrt.rb")], &:read)
+    abort("nfcc: scripts/pathb-ldrt.rb failed") if out.empty?
     out.sub(/\n+\z/, "")
   end
   env.dumpfullversion = lambda do

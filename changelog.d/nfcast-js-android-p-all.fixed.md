@@ -1,0 +1,1 @@
+- nfcast-js builds for Android: a constant had the name of a macro in Linux's `<linux/wait.h>`.

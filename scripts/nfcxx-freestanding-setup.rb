@@ -17,7 +17,7 @@ module NfcxxFreestanding
 
   # host-sys.rb's answer, run with the environment the driver has so far (a --cosmo's NFCXX_SYS_INCLUDES, as the bash exports it)
   def host_sys(root, command, env = ENV)
-    ruby = env["RUBY"] || ENV["RUBY"] || "ruby"
+    ruby = env["RUBY"] || ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby")   # (a compiled build has no RbConfig)
     # (the compiled host-sys when it is built and fresh, scripts/nfcxx-mrbbc.rb)
     cmd = NfcxxMrbbc.script_command("host-sys.rb", ruby, ENV.to_h.merge(env.to_h), root: root)
     out = IO.popen(env.to_h, [*cmd, command], err: File::NULL, &:read)

@@ -1,0 +1,7 @@
+# FILE.EXT | TEXT OF THE MESSAGE | PROGRAM
+c | _Complex can only be used with floating-point types | _Complex _Bool a;
+c | complex integral types are not supported | _Complex __int128 a;
+c | extra text after expected end of number | _Complex int a = 1ii;
+c | division by zero | _Complex int a = 1i / 0;
+c | complex type is not allowed | _Complex int a; int f(void) { return a < 1; }
+cpp | user-defined literal operator not found | int a = (int)__real(5i);

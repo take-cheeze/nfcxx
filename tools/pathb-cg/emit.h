@@ -1,24 +1,87 @@
 // What the texts of all targets have in common: names and lines, the order of the blocks, and the exception tables.
 #pragma once
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string_view>
+#include <type_traits>
 
 #include "ir.h"
 
 namespace cg {
 
+inline std::string dwref(const std::string &s) { return s[0] == '"' ? "\"DW.ref." + s.substr(1) : "DW.ref." + s; }   // (as emit_ref defines it)
+
+// The text of a function while it is written: what the emitters use of a string, inline (std::string's own are calls), with room that
+// is asked for once a piece.
+class Text {
+  char *b = nullptr, *p = nullptr, *e = nullptr;
+  void grow(size_t n) {
+    const size_t at = (size_t)(p - b), cap = std::max((size_t)(e - b) * 2, at + n + 4096);
+    char *q = (char *)realloc(b, cap);
+    if (!q) throw std::bad_alloc();
+    b = q, p = q + at, e = q + cap;
+  }
+
+ public:
+  Text() = default;
+  Text(const Text &) = delete;
+  Text &operator=(const Text &) = delete;
+  ~Text() { free(b); }
+  void room(size_t n) {
+    if ((size_t)(e - p) < n) grow(n);
+  }
+  Text &append(const char *s, size_t n) {
+    room(n);
+    memcpy(p, s, n);
+    p += n;
+    return *this;
+  }
+  Text &append(const std::string &s, size_t at, size_t n) { return append(s.data() + at, n); }
+  Text &operator+=(char c) {
+    room(1);
+    *p++ = c;
+    return *this;
+  }
+  Text &operator+=(const char *s) { return append(s, strlen(s)); }
+  Text &operator+=(const std::string &s) { return append(s.data(), s.size()); }
+  Text &operator+=(std::string_view s) { return append(s.data(), s.size()); }
+  size_t size() const { return (size_t)(p - b); }
+  const char *data() const { return b; }
+  char &back() { return p[-1]; }
+  void resize(size_t n) {   // (to less)
+    p = b + n;
+  }
+  void insert(size_t at, const char *s) {
+    const size_t n = strlen(s);
+    room(n);
+    memmove(b + at + n, b + at, (size_t)(p - b) - at);
+    memcpy(b + at, s, n);
+    p += n;
+  }
+  void swap(Text &x) { std::swap(b, x.b), std::swap(p, x.p), std::swap(e, x.e); }
+};
+
 struct Emit {
   const Module &m;
   MFn &f;
-  std::string &o;
+  Text o;
+  std::string &dest;   // where the text goes at the end
   std::vector<std::string> &refs;
   bool apple, win;           // Mach-O, PE
   int label;                 // the number of the first block's label
   bool leaf;                 // it has no frame pointer
   int32_t frame = 0;         // what is subtracted from rsp
   std::vector<std::pair<int, int32_t>> saves;   // callee-saved registers and their places
-  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), apple(mod.opt.apple), win(mod.opt.win), label(l), leaf(fn.f->leaf) {}
+  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), dest(s), refs(rf), apple(mod.opt.apple), win(mod.opt.win), label(l), leaf(fn.f->leaf) {}
 
-  void t(const char *s) { o += s; }
+  ~Emit() { dest.append(o.data(), o.size()); }
+
+  // (a literal's length is known where it is written)
+  template <size_t N> void t(const char (&s)[N]) { o.append(s, N - 1); }
+  template <size_t N> void t(char (&s)[N]) { o += (const char *)s; }   // (a buffer, not a literal)
+  template <class T, class = std::enable_if_t<std::is_same_v<T, const char *> || std::is_same_v<T, char *>>> void t(T s) { o += s; }
   void n(int64_t v) {
     char b[24];
     char *p = b + 24;
@@ -41,7 +104,7 @@ struct Emit {
 
   int32_t loc = 0;   // the line that the text is at
   void line(int32_t l) {
-    if (!l || l == loc) return;
+    if (!l || l == loc || m.opt.plain) return;
     loc = l;
     t("\t.loc ");
     n(f.f->file);
@@ -51,7 +114,7 @@ struct Emit {
     nl();
   }
 
-  // ---- the exception tables: the Itanium C++ ABI's, as QBE writes them (3rd/qbe/emit.c), with labels .Lxeh... of the function's
+  // ---- the exception tables: the Itanium C++ ABI's, as QBE writes them (emit.c), with labels .Lxeh... of the function's
   // number, which is the label of its first block
 
   struct Site {
@@ -120,12 +183,12 @@ struct Emit {
     auto acts = [&](const Pad &p) { return p.act.size() + (p.specs.empty() && !fn.ehspec.empty() ? 1 : 0); };
     // (Mach-O: with a name that is not local before it, as clang's, or the assembler takes the functions' addresses of it for others)
     if (apple) t("\t.section __TEXT,__gcc_except_tab\n\t.p2align 2\nGCC_except_tablex"), n(label), t(":\n");
-    else if (win) t("\t.seh_handler __gxx_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n\t.p2align 2\n");
+    else if (win) t("\t.seh_handler "), t(fn.ehc ? "__gcc" : "__gxx"), t("_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n\t.p2align 2\n");
     else t("\t.section .gcc_except_table,\"a\",@progbits\n\t.p2align 2\n");
     mark("L");
     t(":\n\t.byte 0xff\n");           // no LPStart: the pads are offsets from the function
     if (types) {
-      t("\t.byte 0x9b\n");            // the types: indirect, pcrel, sdata4
+      t(m.opt.mips ? "\t.byte 0x80\n" : "\t.byte 0x9b\n");   // the types: indirect, pcrel, sdata4 (mips, as its gcc: indirect and absolute)
       leb("T", -1, "Tb", -1);
       mark("Tb");
       t(":\n");
@@ -182,16 +245,18 @@ struct Emit {
         ref(fn.ehty[i]);
         if (apple) {   // the pointer that the linker makes, relative to here
           mark("Y", (int32_t)i);
-          t(":\n\t.long "), sym(fn.ehty[i]), t("@GOT-"), mark("Y", (int32_t)i), nl();
+          t(":\n\t.long "), sym(fn.ehty[i]);
+          if (m.opt.arch == X64) t("@GOTPCREL+4\n");
+          else t("@GOT-"), mark("Y", (int32_t)i), nl();
           continue;
         }
         if (win) {
           t("\t.long "), mark("Y", (int32_t)i), t("-.\n");
           continue;
         }
-        t("\t.long DW.ref.");
-        o += fn.ehty[i];
-        t("-.\n");
+        t("\t.long ");
+        o += dwref(fn.ehty[i]);
+        t(m.opt.mips ? "\n" : "-.\n");
       }
       mark("T");
       t(":\n");
@@ -213,7 +278,7 @@ struct Emit {
         if (!fn.ehty[i].empty()) t("\t.data\n\t.p2align 3\n"), mark("Y", (int32_t)i), t(":\n\t.quad "), o += fn.ehty[i], nl();
       t("\t.text\n");
     }
-    ref("__gxx_personality_v0");
+    ref(fn.ehc ? "__gcc_personality_v0" : "__gxx_personality_v0");
   }
   void speclabel(int32_t k, int32_t j) {
     mark("S", k);
@@ -226,7 +291,7 @@ struct Emit {
     int32_t to = b;
     for (int k = 0; k < 64; k++) {
       const MBlk &x = f.blk[to];
-      if (!x.ins.empty() || x.jt != Jjmp || x.pad >= 0) return to;
+      if (!x.ins.empty() || x.zero || x.jt != Jjmp || x.pad >= 0) return to;
       to = x.s1;
     }
     return b;   // (a loop of nothing, or a chain that long)
@@ -256,12 +321,11 @@ struct Emit {
     if (fn.exported) t(".globl "), sym(fn.name), nl();
     sym(fn.name);
     t(":\n");
-    cfi = m.opt.unwind && !leaf && !win;
-    seh = m.opt.unwind && !leaf && win;
+    cfi = (m.opt.unwind || fn.ehtab) && !leaf && !win;   // (nothing gets to a landing pad without them)
+    seh = (m.opt.unwind || fn.ehtab) && !leaf && win;
     if (seh) t("\t.seh_proc "), o += fn.name, nl();
     if (cfi) t("\t.cfi_startproc\n");
     if (fn.ehtab && !leaf) {
-      if (!cfi && !seh) throw Refuse{"exception tables without unwind tables"};
       eh = fn.ehnoexc || !fn.ehspec.empty();
       for (const MBlk &b : f.blk) eh = eh || b.eh >= 0;
       for (const MCallInfo &c : f.calls) eh = eh || c.eh == EhTerm;
@@ -271,7 +335,11 @@ struct Emit {
       if (win) t(":\n");
       else {
         // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
-        t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
+        t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, "
+          : m.opt.mips ? fn.ehc ? ":\n\t.cfi_personality 0x80, DW.ref.__gcc_personality_v0\n\t.cfi_lsda 0, "
+                                : ":\n\t.cfi_personality 0x80, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0, "
+          : fn.ehc ? ":\n\t.cfi_personality 0x9b, DW.ref.__gcc_personality_v0\n\t.cfi_lsda 0x1b, "
+                   : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
         mark("L");
         nl();
       }
@@ -328,7 +396,7 @@ struct Emit {
       t(".type "), o += fn.name, t(", @function\n");
       t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();
     }
-    if (!jumptables.empty() && m.opt.csky) t("\t.section .rodata."), bare(), t(",\"a\"\n"), o += jumptables, t("\t.text\n");
+    if (!jumptables.empty() && (m.opt.csky || m.opt.mips)) t("\t.section .rodata."), bare(), t(",\"a\"\n"), o += jumptables, t("\t.text\n");
     else if (!jumptables.empty()) t(apple ? "\t.section __DATA,__const\n" : "\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
     if (eh) tables();
     t("/* end function "), o += fn.name, t(" */\n\n");
@@ -340,5 +408,6 @@ void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<
 void a64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void r64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void csky_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
+void mips_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 
 }  // namespace cg

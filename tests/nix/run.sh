@@ -19,6 +19,7 @@ trap '[ -n "$tmp" ] && chmod -R u+w "$tmp" 2>/dev/null; rm -rf "${tmp:?}"' EXIT
 N=$root/build/nfcnix
 export NFCXX_NIX_STORE=$tmp/store HOME=$tmp/home XDG_CONFIG_HOME=$tmp/home/.config XDG_CACHE_HOME=$tmp/home/.cache
 unset XDG_DATA_HOME NIX_PATH NIX_CONFIG
+mkdir $tmp/conf; echo 'extra-experimental-features = nix-command flakes' > $tmp/conf/nix.conf; export NIX_CONF_DIR=$tmp/conf   # not the settings of this machine
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
 export GIT_AUTHOR_DATE='2024-01-02T03:04:05Z' GIT_COMMITTER_DATE='2024-01-02T03:04:05Z'
 mkdir -p "$HOME"
@@ -128,6 +129,10 @@ mkdir $tmp/repl; cd $tmp/repl
 echo '{ x ? 2 }: { inherit x; f = { v }: v; }' > repl.nix
 echo '{ outputs = { self }: { v = 4; t = derivation { name = "t"; system = builtins.currentSystem or "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo hi > $out" ]; }; }; }' > flake.nix
 eq "repl" "$(cat $t/repl.expected)" "$($N repl < $t/repl.in 2>&1 | tail -n +3)"
+eq "repl, with a collection at each allocation" "$(cat $t/repl.expected)" "$(NFCXX_NIX_TEST_GC=1 $N repl < $t/repl.in 2>&1 | tail -n +3)"
+eq "repl: values stay through collections" "$(printf '%s\n' '"n1000"' 4 7 3)" \
+   "$(printf '%s\n' 'big = builtins.genList (x: "n${toString x}") 2000' ':lf .' ':l repl.nix' 'k = f { v = 7; }' 'builtins.elemAt big 1000' v k ':r' 'big = 3' ':lf .' big |
+      NFCXX_NIX_TEST_GC=50 $N repl 2>/dev/null | grep -v '^$\|^Nix\|^Type')"
 if command -v nix >/dev/null; then
   eq "repl prints what stock Nix does" "$(nix --extra-experimental-features 'nix-command flakes' repl < $t/repl.in 2>&1 | tail -n +3 | sed 's/\x1b\[[0-9;]*m//g')" \
      "$(cat $t/repl.expected)"
@@ -184,12 +189,18 @@ git add . && git commit -qm 1
 eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; cd $tmp/locks; $t/locks.sh $N 2>&1)"
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
+eq "settings, log formats, hooks, restricted evaluation and the debugger" "$(cat $t/settings.expected)" "$(mkdir $tmp/settings; cd $tmp/settings; $t/settings.sh $N 2>&1)"
+# one at a time on a machine: the collector sees the store paths in all processes, also those of another run
+gcLock=/tmp/nfcxx-nix-daemon-test-$UID.lock
+eq "--eval-store, copies to profiles, rewriting between stores and the roots daemon" "$(cat $t/stores.expected)" "$(mkdir $tmp/stores; cd $tmp/stores; flock $gcLock $t/stores.sh $N 2>&1)"
+eq "downloads from a server that behaves badly" "$(cat $t/web.expected)" "$(mkdir $tmp/web; cd $tmp/web; $t/web.sh $N 2>&1)"
 # other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
 stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
 sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
 part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
 eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
 [ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
+[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock $gcLock $t/daemon.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -250,6 +261,9 @@ eq "develop: phases" "unpacked rc 0 conf rc 0 made 1 $PWD/outputs/out rc 0 rc 0 
 has "develop: a phase that is not there" "no phase 'nope'" "$($N develop -f shell.nix --phase nope 2>&1)"
 has "develop: a phase and a command" "both '--command' and '--phase'" "$($N develop -f shell.nix --build -c true 2>&1)"; has "phases are develop's" "unrecognised flag" "$($N build --check 2>&1)"
 o=$($N develop -f shell.nix --redirect t ./mine -c bash -c 'echo "t=$t"' 2>&1); has "develop: redirect" "t=$PWD/mine" "$o"; has "develop: redirect says so" "redirecting '/nix/store/" "$o"
+if command -v script >/dev/null; then
+  has "develop: the prompt's settings" "[pre PS post]" "$(echo exit | script -qec "$N develop -f shell.nix --option bash-prompt PS --option bash-prompt-prefix '[pre ' --option bash-prompt-suffix ' post]'" /dev/null 2>&1)"
+fi
 has "print-dev-env: redirect" "t='$PWD/mine'" "$($N print-dev-env -f shell.nix --redirect t mine 2>&1)"
 has "redirect: a path that is not used" "is not used" "$($N print-dev-env -f shell.nix --redirect alt mine 2>&1)"; has "redirect and --json" "does not apply" "$($N print-dev-env -f shell.nix --json --redirect t mine 2>&1)"
 n() { $root/nfcxx nix-shell "$@" </dev/null 2>err || { local rc=$?; cat err; return $rc; }; }   # its messages only when it fails
@@ -434,10 +448,10 @@ has "copy --to DIR: no signature" "lacks a signature by a trusted key" "$($N cop
 $N copy --to "local?root=$s3" --no-check-sigs $top 2>err; eq "copy --to DIR" "$($N path-info -r $top) 0" "$($N --store $s3 path-info -r $top 2>&1) $($N --store $s3 store verify --all --no-trust >err 2>&1; echo $?)"
 $N --store $PWD/s4 copy --from $s3 --all --no-check-sigs 2>err; eq "copy --from DIR" "$($N path-info -r $top)" "$($N --store $PWD/s4 path-info --all 2>&1)"
 $N copy --from $s3 --to "$u/two?compression=none" --no-check-sigs $top 2>err; eq "copy --from DIR --to file://" "$(ls cache-none/*.narinfo | xargs -n1 basename) StoreDir: /nix/store" "$(ls two/*.narinfo | xargs -n1 basename) $(cat two/nix-cache-info)"
-for x in "--to ftp://h|the store 'ftp://h' is not supported" "--to s3://b/c|bad bucket name" "--from $s3 --to unix:///x|no client of the daemon" "|you must pass" "--to $u/z?x=1|parameter 'x'" \
+for x in "--to ftp://h|the store 'ftp://h' is not supported" "--to s3://b/c|bad bucket name" "--from $s3 --to unix:///x|cannot connect to 'unix:///x'" "|you must pass" "--to $u/z?x=1|parameter 'x'" \
   "--substitute-on-destination --to $s3|is for copies to ssh://"; do
   has "copy ${x%%|*}" "${x#*|}" "$($N copy ${x%%|*} $d 2>&1)"; done
-has "--store URL" "is not supported" "$($N --store https://example.org path-info $d 2>&1)"; [ ! -e https: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
+has "--store URL" "is not supported" "$($N --store ftp://example.org path-info $d 2>&1)"; [ ! -e ftp: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
 # damage: verify, repair from a cache and by a build, optimise, delete
 harm() { chmod u+w $s2$1 $s2$1/s; echo bad >> $s2$1/s; }; w() { $N --store $s2 "${own[@]}" "$@" 2>&1; }
 harm $d; o=$(w store verify $d; echo rc $?); has "store verify" "was modified! expected hash" "$o"; has "store verify: status" "rc 1" "$o"
@@ -536,7 +550,7 @@ eq "ca: gc keeps a root and what is known of it" "1 one" "$(grep -c ^building <<
 c top >/dev/null; $N store make-content-addressed --impure -f ca.nix top ia > rew 2>&1; r=$(sed -n "s/^rewrote '.*-top' to '\(.*\)'/\1/p" rew); i=$(sed -n "s/^rewrote '.*-ia' to '\(.*\)'/\1/p" rew)
 if [ "$(uname -m)" = x86_64 ]; then eq "make-content-addressed" /nix/store/ycdg1bsixnsdfvkwhfwnp4wvj369607l-top "$r"; fi
 has "make-content-addressed: references" "$i /nix/store/" "$(cat $NFCXX_NIX_STORE$r)"; has "make-content-addressed: itself" "$i/x /nix/store/bxmmr41x9c9n77x15xklpqwpv1rrma88-leaf" "$(cat $NFCXX_NIX_STORE$i/x)"
-has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"; has "make-content-addressed --to" "is not supported" "$($N store make-content-addressed --to x $r 2>&1)"
+has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"
 eq "make-content-addressed: trusted by the contents" 0 "$($N copy --to $tmp/ca5 $r >/dev/null 2>&1; echo $?)"
 # impure
 a=$(c imp on fixedOn -L); eq "impure: the network" "$(cut -d: -f1 /proc/net/dev | sed 1,2d | xargs)" "$(sed -n 's/^imp> *\([^ |]*\)$/\1/p' err | xargs)"; b=$(c imp on); eq "impure: one build for all" "$(cat $NFCXX_NIX_STORE$(sed -n 1p <<<"$b"))" "$(cat $NFCXX_NIX_STORE$(sed -n 2p <<<"$b"))"
@@ -557,7 +571,7 @@ printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift 2\nexport NFCXX_N
 o=$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca7 ce one user user2 'multi^*' c1 c2 --builders "there $($N eval --impure --raw --expr builtins.currentSystem) - 2" --max-jobs 2)
 eq "ca: with a builder" "$(c one user user2 'multi^*' c1 c2)" "$(grep ^/nix/store/ <<<"$o" | head -n 9)"
 eq "ca: what the builder gets" "user on 'ssh://there'" "$(sed -n "s/^building '.*-\([a-z0-9]*\)\.drv' on/\1 on/p" <<<"$o" | sed 's/\.\.\.$//')"
-has "ca: no build here" "which remote builders do not get" "$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca8 ce one --builders there --max-jobs 0)"
+has "ca: no build here" "with the system features 'ca-derivations'" "$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca8 ce one --builders there --max-jobs 0)"
 has "ca: copy by ssh" "does not get to know that '/nix/store/6r2iy86mpsrlyhz18a9ydvsf3qsybjw2-one'" "$(PATH=$tmp/ca-ssh/bin:$PATH $N copy --to ssh://there --impure -f ca.nix one 2>&1)"
 eq "ca: the store is whole" 0 "$($N store verify --all --no-trust > verify 2>&1; echo $?)"
 if command -v nix >/dev/null; then
@@ -618,6 +632,12 @@ build-users-group ="; exec $X daemon > daemon.log 2>&1) & daemon=$!
   js=(); for i in 1 2 3 4; do ours $i same > o$i & js+=($!); theirs $i same > t$i & js+=($!); done; wait "${js[@]}"
   eq "daemon: the same path at once" "$(for i in 1 2 3 4; do tail -n1 o$i; done)" "$(for i in 1 2 3 4; do tail -n1 t$i; done)"
   eq "daemon: built by one of the two" 1111 "$(for i in 1 2 3 4; do cat o$i t$i | grep -c "^building" | tr -d '\n'; done)"
+  u=unix://$NIX_DAEMON_SOCKET_PATH; e="(import $tmp/s.nix \"z\").same"
+  has "--store of a daemon: info" "Trusted: 1" "$($N --store $u store info 2>&1)"
+  o=$(NFCXX_NIX_STORE=$tmp/away $N build --store $u --print-out-paths --impure --expr "$e" 2>/dev/null)
+  eq "--store of a daemon: built there" "$o there not-here" "$($N eval --raw --impure --expr "$e.outPath") $([ -e "$NFCXX_NIX_STORE$o" ] && echo there) $([ -n "$o" ] && [ ! -e "$tmp/away$o" ] && echo not-here)"
+  eq "--store of a daemon: path-info, log" "$o yes" "$($N path-info --store $u $o) $(NFCXX_NIX_STORE=$tmp/away $N copy --from $u --no-check-sigs $o 2>/dev/null; [ -e "$tmp/away$o" ] && echo yes)"
+  has "--store of a daemon: limits" "timed out after 1 seconds" "$($N build --store $u --timeout 1 --impure --expr "(import $tmp/s.nix \"y\").long" 2>&1)"
   theirs g long > t & j=$!; until grep -q "building.*long" t; do sleep 0.1; done; sleep 0.5; $N store gc > gc.out 2>&1; wait $j
   has "daemon: our gc during its build" "-longg" "$(tail -n1 t)"
   ours h long > o & j=$!; until grep -q "building.*long" o; do sleep 0.1; done; $X store gc --store "unix://$NIX_DAEMON_SOCKET_PATH" > gc.out 2>&1; wait $j
@@ -637,19 +657,86 @@ if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
     has "unprivileged user: copy" "rc 0" "$o"; has "unprivileged user: optimise" "hard-linking" "$o"; fi
 fi
 
+# --- nix-store and other low-level commands; Git's hashes ---------------------------------------------------------------
+if [ "$(uname -m)" = x86_64 ]; then
+  eq "nix-store, nix-hash, nix-copy-closure, --parse, --xml and Git's hashes are stock Nix's" "$(cat $t/store.expected)" "$(mkdir $tmp/low; cd $tmp/low; $t/store.sh $N 2>&1)"
+  ( export NFCXX_NIX_STORE=$tmp/low/store; cd $tmp/low; drv=$($N nix-instantiate b.nix -A c 2>/dev/null)
+    into() { NFCXX_NIX_STORE=$tmp/low/$1 $N "${@:2}"; }
+    $N nix-store --export $($N nix-store -qR $drv) > drvs; into third nix-store --import < drvs | wc -l; into third nix-build $drv --no-out-link 2>/dev/null
+    # a derivation that names the output of another one
+    f=/nix/store/$(printf '%032d' 0)-x.drv; { $N nix-store --dump-db $drv; } | sed "s,^$drv$,$f," > reg
+    sed "s,/nix/store/[a-z0-9]*-c\",/nix/store/$(printf '%032d' 1)-c\",g" store$drv > store$f; $N nix-store --register-validity --reregister --hash-given < reg 2>&1
+    rm store$f; b=$($N nix-build b.nix -A b --no-out-link 2>/dev/null); echo "b: $(into far nix-store -q --size $b) $($N nix-store -q --size $b)"
+    echo "a builder that closes its output: $($N nix-build --timeout 1 -E 'derivation { name = "quiet"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exec >&- 2>&-; while :; do :; done" ]; }' 2>&1; echo $?)" ) > low.out
+  has "a build's time ends when it has closed its output too" "timed out after 1 seconds
+101" "$(cat low.out)"
+  has "nix-store --import: derivations" "3
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c" "$(cat low.out)"
+  has "nix-store --register-validity: a derivation with a wrong output" "has incorrect output" "$(cat low.out)"
+  has "nix-copy-closure --include-outputs" "b: 168 168" "$(cat low.out)"
+fi
+
 # --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
 eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
+eq "stores elsewhere, nar, config, logs, signatures and limits are stock Nix's" "$(cat $t/place.expected)" "$(mkdir $tmp/place $tmp/place-store; cd $tmp/place; NFCXX_NIX_STORE=$tmp/place-store $t/place.sh $N 2>&1)"
+cd $tmp/place; mkdir there bin; ln -s $N bin/nix-store   # another machine that has only nfcxx: an ssh that stays here
+printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift 2; exec sh -c "$*"\n' > bin/ssh; chmod +x bin/ssh
+u="ssh://x?remote-store=$PWD/there"; o=$(PATH=$PWD/bin:$PATH $N build --store "$u" -f d.nix b --print-out-paths 2>err)
+eq "build --store ssh://" "$o yes no" "$($N eval --raw -f d.nix b.outPath) $([ -n "$o" ] && [ -e there$o ] && echo yes) $([ -e $NFCXX_NIX_STORE$o ] || echo no)"
+has "build --store ssh://: limits go along" "timed out after 1 seconds" "$(PATH=$PWD/bin:$PATH $N build --store "$u" -f d.nix slow --timeout 1 2>&1)"
+has "build --store: a failure there" "rc 1" "$(PATH=$PWD/bin:$PATH $N build --store "$u" --expr 'derivation { name = "f"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 3" ]; }' --impure 2>&1; echo rc $?)"
+NFCXX_NIX_STORE=$PWD/there NIX_DAEMON_SOCKET_PATH=$PWD/sock $N daemon 2>daemon.log & daemon=$!   # our client and our daemon
+until [ -S sock ] || ! kill -0 $daemon 2>/dev/null; do sleep 0.05; done; u=unix://$PWD/sock; sed -i 's/echo other; echo/echo hello again; echo/' d.nix
+o=$($N build --store $u -f d.nix b --print-out-paths 2>err)
+eq "our daemon: build, log" "yes no hello again" "$([ -n "$o" ] && [ -e there$o ] && echo yes) $([ -e $NFCXX_NIX_STORE$o ] || echo no) $(NFCXX_NIX_STORE=$PWD/there $N log $o)"
+has "our daemon: limits" "timed out after 1 seconds" "$($N build --store $u -f d.nix slow --timeout 1 2>&1)"
+has "our daemon: the log's size" "wrote more than 1000 bytes" "$($N build --store $u -f d.nix loud --option max-build-log-size 1000 2>&1)"
+kill $daemon; wait $daemon
+has "--store elsewhere: not for all commands" "does not work with '--store file:///x'" "$($N develop --store file:///x 2>&1)"
+has "config show: no secrets" "access-tokens = github.com=(hidden)" "$($N config show --access-tokens github.com=SECRET)"
+has "config check" "[PASS] The store can be written." "$($N config check)"
 cd $tmp/misc
 eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
-mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage; do ln -s $N bin/$c; done
+mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure nix-env nix-channel; do ln -s $N bin/$c; done
 eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
-for l in "nix-store --tree" "nix-store --import" "nix-instantiate --parse one.nix" "nix-prefetch-url -A x" "nix-prefetch-url mirror://gnu/x" "nix-build --hash-algo md5"; do
+for l in "nix-store --tree" "nix-store --list" "nix-copy-closure" "nix-build --hash-algo md5"; do
   o=$($N $l 2>&1); rc=$?; [ $rc = 1 ] && [[ $o == *error:* ]] && ok "$l: an error" || bad "$l: an error" "rc $rc $o"; done
+eq "the old commands: nix-hash" "$($N nix-hash one.nix) $($N nix-hash one.nix)" "$(bin/nix-hash one.nix) $($root/nfcxx nix-hash one.nix)"
 # garbage: what a link or a profile holds stays
 ( export NFCXX_NIX_STORE=$PWD/gc; $N nix-build -A a -o kept >/dev/null 2>&1; b=$($N nix-build -E "$(sed 's/-c. "echo hi/&x/;s/hi/other/' one.nix)" --no-out-link 2>/dev/null)
   $N nix-collect-garbage -d > gc.log 2>&1; echo "$? $(cat kept 2>/dev/null) $([ -e $NFCXX_NIX_STORE$b ] && echo there || echo gone)" > gc.out )
 eq "nix-collect-garbage" "0 a dflt gone" "$(cat gc.out)"
 eq "nix-store --dump, --add" "$($N hash path one.nix)" "$($N path-info --json $($N nix-store --add one.nix) 2>/dev/null | python3 -c 'import json, sys; print(*[v["narHash"] for v in json.load(sys.stdin).values()])')"
+
+# --- nix-env, nix-channel, --profile ------------------------------------------------------------------------------------
+eq "nix-env, nix-channel and --profile are stock Nix's" "$(cat $t/env.expected)" "$(mkdir $tmp/nixenv; cd $tmp/nixenv; $t/env.sh $N 2>&1)"
+mkdir $tmp/nixenv2; cd $tmp/nixenv2; before=$NFCXX_NIX_STORE; export NFCXX_NIX_STORE=$PWD/store   # its profile is not one of `nix profile`
+s=$NFCXX_NIX_STORE; p=$PWD/p; bin=$s/bin; nixenv() { $N nix-env -f ../nixenv/pkgs.nix "$@" 2>>log; }
+rm -f $bin/*; o=$($N nix-env -f ../nixenv/pkgs.nix -iA bar 2>&1); has "nix-env: says where the commands are" "PATH='$bin':" "$o"
+eq "nix-env: links of its name, a command from outside" "bar-0.1 bar-0.1 out" "$($tmp/misc/bin/nix-env -q) $($bin/bar-out)"
+nixenv -p $p -iA baz foo; eq "nix-env -p: its commands" "baz out foo-1.0 out bar-man bar-out" "$($PWD/p-bin/baz-out) $($PWD/p-bin/foo-out) $(echo $(ls $bin))"
+nixenv -p $p -e foo; nixenv -S $p; eq "nix-env -S: the profile of the others too" "baz baz-out baz-out baz" "$(nixenv -q) $(echo $(ls $bin)) $(ls p-bin) $($N profile list | sed -n 's/^Name: *//p')"
+nixenv -p /nix/var/nix/profiles/profile -iA clash; nixenv --rollback; eq "nix-env -S: STORE/bin is for the one in use" "baz-out foo-out" "$(echo $(ls $bin))"
+echo 'let d = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/bash"; args = [ ]; }; in { a = d "a"; b = d "b"; }' > dev.nix
+for a in a a b; do $N develop --profile $PWD/dev -f dev.nix $a -c true 2>>err; done; $N print-dev-env -f dev.nix a --profile $PWD/dev >>err 2>&1; $N nix-env -p $PWD/dev --rollback 2>>err
+eq "develop --profile: generations" "dev-1-link dev-2-link dev-3-link dev-2-link" "$(echo $(ls -d dev-*) $(readlink dev))"
+# the collector: what each generation holds stays, until it is deleted
+live() { for l in p-*-link dev-*-link; do [ ! -L $l ] || { [ -e "$l" ] && echo $l; }; done | xargs; }
+$N store gc > gc.log 2>&1; eq "profiles: kept by gc" "p-1-link p-2-link dev-1-link dev-2-link dev-3-link foo-1.0 out" "$(live) $(p-1-link/bin/foo-out >/dev/null 2>&1; $N enter -- $PWD/p-1-link/bin/foo-out)"
+ln -s /none q-1-link; nixenv -p $PWD/other -iA foo; mv other other.old   # neither is a profile
+$N nix-collect-garbage --delete-older-than 1d > gc.log 2>&1; eq "nix-collect-garbage --delete-older-than: what is newer stays" "p-1-link p-2-link dev-1-link dev-2-link dev-3-link" "$(live)"
+o=$($N nix-collect-garbage -d --dry-run 2>&1); has "nix-collect-garbage -d --dry-run" "would remove profile version 2" "$o"; $N nix-collect-garbage -d > gc.log 2>&1
+eq "nix-collect-garbage -d: all profiles" "p-1-link dev-2-link other-1-link q-1-link foo-1.0 out" "$(live) $(ls -d other-1-link q-1-link | xargs) $($bin/foo-out)"
+for l in $s/nix/var/nix/profiles/channels-*-link; do echo $l; done | wc -l > n; eq "nix-collect-garbage -d: the channels" 1 "$(cat n)"; nixenv -S /nix/var/nix/profiles/profile
+# channels and archives are not trusted
+x="file://$PWD/srv"; mkdir -p srv/{link,up,abs} up; ln -s /etc srv/up/top; tar cJf srv/link/nixexprs.tar.xz -C srv/up top; echo > up/f
+tar cJPf srv/up/nixexprs.tar.xz -C up ../up/f; tar cJPf srv/abs/nixexprs.tar.xz $PWD/up/f; rm -r up
+for a in link up abs; do $N nix-channel --add $x/$a h > /dev/null; $N nix-channel --update h > out 2>&1; rc=$?; l=$(readlink $s$(readlink $s/nix/var/nix/profiles/$(readlink $s/nix/var/nix/profiles/channels))/h)
+  # refused (GNU tar), or unpacked without what leads out (a tar that rewrites such names)
+  if [ -n "$l" ]; then [ -z "$(find "$s$l" -type l)" ]; else [ $rc != 0 ] && grep -q "^error: " out; fi && [ ! -e up ] && ok "nix-channel: a tarball with '$a' stays in its place" || bad "nix-channel: a tarball with '$a' stays in its place" "$rc $l $(cat out)"; done
+printf 'file:///x ../../x\n' > $HOME/.nix-channels; has "nix-channel: a name in the file" "invalid channel identifier" "$($N nix-channel --update 2>&1)"
+printf -- '--output=/x y\n' > $HOME/.nix-channels; has "nix-channel: a URL in the file" "invalid channel URL" "$($N nix-channel --update 2>&1)"; rm $HOME/.nix-channels
+cd $tmp/misc; export NFCXX_NIX_STORE=$before
 # fetchClosure: what would have to be rewritten
 has "fetchClosure: only with the feature" "missing" "$($N eval --expr 'builtins.fetchClosure { }' 2>&1)"
 # nix-shell with the URL of a tarball; nix edit
@@ -699,6 +786,9 @@ else
     devShells.default = p.mkShell { packages = [ p.jq ]; }; }); }
 F
   $N flake lock 2>err; has "online: lock" '"rev"' "$(cat flake.lock 2>/dev/null || cat err)"
+  o=$(export NFCXX_NIX_STORE=$tmp/envstore; ($N nix-channel --add ${channel%/*} nixpkgs; $N nix-channel --update; $N nix-env -iA nixpkgs.hello; $N nix-env -qaP -A nixpkgs.jq; $NFCXX_NIX_STORE/bin/hello; $N eval --impure --raw --expr '(import <nixpkgs> { }).hello.name') 2>&1)
+  has "online: nix-channel" "unpacking 1 channels" "$o"; has "online: nix-env -iA nixpkgs.hello" "Hello, world!" "$o"; has "online: nix-env -qaP" "nixpkgs.jq  jq-" "$o"
+  rm -f $HOME/.nix-channels
   # independent work on one store, at the same time
   o=$tmp/online; mkdir $o
   drvs="with import (fetchTarball \"$channel\") { }; lib.concatMapStringsSep \"\n\" (p: p.drvPath) [ hello python3 firefox ghc rustc gnome-shell pkgsCross.aarch64-multiplatform.hello pkgsStatic.jq ]"

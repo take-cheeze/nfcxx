@@ -3,7 +3,8 @@
 #
 # Opt-in Path B driver (docs/notes/pathb-ssa-build.md): a Path B IR file (the `pathb-dump --ir` text, see
 # docs/notes/pathb-stage2.md) through the SSA converter (scripts/pathb-ssa.rb), the e-graph pass
-# (scripts/pathb-egraph.rb) and the QBE emitter (scripts/pathb-ssa-qbe.rb), then QBE (build/qbe/qbe) to assembly.
+# (scripts/pathb-egraph.rb) and the QBE emitter (scripts/pathb-ssa-qbe.rb), then tools/pathb-cg to assembly
+# (docs/notes/pathb-cg.md).
 # Nothing calls this by default; the default Path B flow does not use it.
 #
 #   scripts/pathb-ssa-build [-o OUT.s] [--no-opt] FILE.ir
@@ -13,9 +14,9 @@
 # that was not emitted get an undefined symbol at link time, so status 3 output is not a complete program.
 #
 # Exit status: 0 every function emitted; 1 error (conversion, optimization, or QBE failed); 2 usage;
-# 3 some functions not emitted (listed on stderr; the assembly has the others).
+# 3 some functions not emitted (listed on stderr; the assembly has the others); 98 an error of tools/pathb-cg.
 #
-# --qbe=PATH (or NFCXX_QBE) overrides the QBE binary (default build/qbe/qbe under the repository root); the flag wins.
+# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that code generator in place of tools/pathb-cg, with the same arguments.
 
 # YJIT, where the Ruby has it (3.3 or later, built with it): about a quarter less time (docs/notes/pathb-ssa-build.md,
 # "Performance"). PATHB_SSA_NO_YJIT=1 keeps the interpreter. A Ruby without YJIT runs as before.
@@ -240,10 +241,11 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_PARTIAL = 3
+EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not try gcc then)
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--own-codegen] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -256,23 +258,21 @@ $qbe_path = nil
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
 $function_sections = false   # --function-sections, --data-sections: see with_sections
 $data_sections = false
+$gc_data = false             # --gc-data: see without_unused_data
 $il_path = nil
-$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's qbemir route, docs/notes/eval.md)
+$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's jit route, docs/notes/eval.md)
 $target_win = false   # --target=amd64_win: Windows x64, as PATHB_QBE_TARGET=amd64_win
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
 
-def qbe_binary
-  $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
-end
-
-# --own-codegen: the code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md); it gives QBE what it does not
-# compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
-$own_codegen = false
-def pathb_cg_binary
-  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
+# What turns the IL into assembly: tools/pathb-cg (docs/notes/pathb-cg.md), or the one that --qbe= or NFCXX_QBE names
+def codegen_binary
+  return $qbe_path if $qbe_path
+  return ENV["NFCXX_QBE"] unless ENV["NFCXX_QBE"].to_s.empty?
 
   exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
-  error_exit("--own-codegen: no #{exe} (scripts/pathb-cg.rb builds it)") unless File.executable?(exe)
+  # (scripts/pathb-cc.rb has built it and looked at its sources' times)
+  Open3.capture3("ruby", File.expand_path("pathb-cg.rb", __dir__), "--quiet") unless File.executable?(exe)
+  error_exit("no #{exe}, and scripts/pathb-cg.rb cannot build it") unless File.executable?(exe)
   exe
 end
 
@@ -388,14 +388,18 @@ def arm64_target?(target)
   target.start_with?("arm64")
 end
 
+def apple?(target)
+  target.end_with?("_apple")
+end
+
 def arm64_apple?(target)
-  arm64_target?(target) && target.end_with?("_apple")
+  arm64_target?(target) && apple?(target)
 end
 
 # The directives that make the symbol SYM (as the IL names it) a weak definition in the target's assembler. Apple's has no
 # .weak: .globl and .weak_definition, on the name with the underscore QBE puts on every symbol there.
 def weak_lines(sym, target, defined = true)
-  return [".weak #{sym}"] unless target.end_with?("_apple")
+  return [".weak #{sym}"] unless apple?(target)
   return ["\t.weak_reference _#{sym}"] unless defined
   ["\t.globl _#{sym}", "\t.weak_definition _#{sym}"]
 end
@@ -407,7 +411,7 @@ def apple_refusal(il, target)
     ifunc = il.scan(/^# pathb-alias ifunc (\S+) /).flatten.first
     return ifunc ? "ifunc #{ifunc}: PE has no indirect function symbol" : nil
   end
-  return nil unless target.end_with?("_apple")
+  return nil unless apple?(target)
 
   ifunc = il.scan(/^# pathb-alias ifunc (\S+) /).flatten.first
   return "ifunc #{ifunc}: Mach-O has no indirect function symbol" if ifunc
@@ -429,6 +433,32 @@ CSKY_HELPERS = {
   "vasink_s" => ["__pathb_vasink_s", ["rts"]],
 }.freeze
 
+# The PSP's: as csky's. (The assembler fills the delay slots.)
+MIPS_HELPERS = {
+  "barrier" => ["__pathb_barrier", ["jr\t$31"]],
+  "escape" => ["__pathb_escape", ["jr\t$31"]],
+  "fence" => ["__pathb_fence", ["jr\t$31"]],
+  "check" => ["__pathb_check", ["beq\t$4, $0, 1f", "j\tabort", "1:", "jr\t$31"]],
+  "vasink_w" => ["__pathb_vasink_w", ["jr\t$31"]],
+  "vasink_l" => ["__pathb_vasink_l", ["jr\t$31"]],
+  "vasink_d" => ["__pathb_vasink_d", ["jr\t$31"]],
+  "vasink_s" => ["__pathb_vasink_s", ["jr\t$31"]],
+}.freeze
+# x86-64 macOS: the lines of a helper of ASM_HELPERS, or of the thunks for long double (x87_thunks_asm), in Mach-O's terms: no symbol types or
+# sizes, .weak_definition, .private_extern, and names with an underscore.
+def macho_lines(lines)
+  lines.reject { |l| l.match?(/\A\t?\.(type|size) /) }.flat_map do |l|
+    if (m = l.match(/\A\t?\.(weak|hidden|globl) (\S+)\z/))
+      next ["\t.globl _#{m[2]}", "\t.weak_definition _#{m[2]}"] if m[1] == "weak"
+
+      next ["\t.#{m[1] == "hidden" ? "private_extern" : "globl"} _#{m[2]}"]
+    end
+    next ["_#{l}"] if l.match?(/\A[A-Za-z_]/)
+
+    [l.sub(/\.L(?=\w)/, "L").sub(/\bcall ([A-Za-z_][\w.$]*)(@PLT)?\z/) { "call _#{Regexp.last_match(1)}" }]
+  end
+end
+
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
   if target.start_with?("csky")
@@ -436,6 +466,11 @@ def asm_helper(name, target)
     return [] if name == "retaddr" || name == "frameaddr"
 
     sym, body = CSKY_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on csky") }
+    return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
+           body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
+  end
+  if target.start_with?("mips")
+    sym, body = MIPS_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on mips_psp") }
     return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
            body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
   end
@@ -475,15 +510,7 @@ def asm_helper(name, target)
   end
   unless arm64_target?(target)
     lines = ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") }
-    return lines unless target == "amd64_apple"
-
-    # Mach-O: no ELF symbol type or size, an underscore before each name, and L, not .L, for a local label
-    sym = lines.find { |l| l.start_with?("\t.weak ") }.split[1]
-    return lines.reject { |l| l.start_with?("\t.type ", "\t.size ") }.flat_map do |l|
-      next ["\t.globl _#{sym}", "\t.weak_definition _#{sym}"] if l == "\t.weak #{sym}"
-
-      [l == "#{sym}:" ? "_#{l}" : l.sub("call abort", "callq _abort").gsub(".Lpathb", "Lpathb")]
-    end
+    return apple?(target) ? macho_lines(lines) : lines
   end
   sym, body = ARM64_HELPERS.fetch(name) { error_exit("no arm64 assembly helper for #{name}") }
   apple = arm64_apple?(target)
@@ -582,7 +609,7 @@ def win_comdat!(asm, il)
   done
 end
 
-# Windows x64: QBE reads the address of an extern object from a cell .refptr.SYM (3rd/qbe, amd64/emit.c). The cells of the module,
+# Windows x64: QBE reads the address of an extern object from a cell .refptr.SYM (its amd64/emit.c). The cells of the module,
 # each a COMDAT of its own, as MinGW's gcc writes them.
 def win_refptrs(asm)
   asm.scan(/^\tmovq \.refptr\.([^\s(]+)\(%rip\)/).flatten.uniq.flat_map do |sym|
@@ -665,19 +692,19 @@ end
 def marker_asm(il, target, qbe_asm)
   # Apple: a weak name the unit defines (a label of the assembly, or an alias) is .weak_definition, else .weak_reference.
   defined = {}
-  if target.end_with?("_apple")
+  if apple?(target)
     qbe_asm.each_line { |l| defined[l.chomp.chop] = true if l.end_with?(":\n") && !l.start_with?("\t") }
     il.scan(/^# pathb-alias \S+ (\S+) /).flatten.each { |name| defined["_" + name] = true }
     il.scan(/^# pathb-hidden-entry (\S+) /).flatten.each { |name| defined["_" + name] = true }
   end
   comdat = target == "amd64_win" ? win_comdat!(qbe_asm, il) : {}
   weak = il.scan(/^# pathb-weak (\S+)$/).flatten.uniq.reject { |sym| comdat.key?(sym) }
-  weak = weak.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !target.end_with?("_apple")) }
+  weak = weak.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !apple?(target)) }
   helpers = il.scan(/^# pathb-asm (\S+)$/).flatten.uniq.flat_map { |h| asm_helper(h, target) }
   # `# pathb-alias KIND NAME TARGET [weak]` (one per IR alias form, from scripts/pathb-qbe-emit.rb's append_weak): a
   # global symbol NAME that is TARGET, typed by KIND (function, object or ifunc). QBE has no aliases, so this is the .set.
   # Apple: the same .set on the underscore names, no .type (an ifunc is refused by apple_refusal).
-  apple = target.end_with?("_apple")
+  apple = apple?(target)
   aliases = il.scan(/^# pathb-alias (\S+) (\S+) (\S+)( weak)?$/).flat_map do |kind, name, alias_target, weak|
     if apple
       next ["\t.globl _#{name}", "\t.set _#{name}, _#{alias_target}"] + (weak ? ["\t.weak_definition _#{name}"] : [])
@@ -694,7 +721,7 @@ def marker_asm(il, target, qbe_asm)
   startup = il.scan(/^# pathb-startup (\S+) (\d+) (\S+)$/).flat_map do |sect, prio, sym|
     # Mach-O (Apple): the table is the __mod_init_func / __mod_term_func section that dyld runs, its entries name the
     # underscore symbols QBE gives every function, and the priority is not kept (Mach-O runs them in link order).
-    if target.end_with?("_apple")
+    if apple
       mo = sect == ".fini_array" ? ["__DATA,__mod_term_func", "mod_term_funcs"] : ["__DATA,__mod_init_func", "mod_init_funcs"]
       next ["\t.section #{mo[0]},#{mo[1]}", "\t.balign 8", "\t.quad _#{sym}"]
     end
@@ -983,6 +1010,46 @@ def with_sections(il, functions, data)
   end
 end
 
+# --gc-data: the IL without the objects of the unit's own (no export, no section of its own, not thread-local) that nothing in it
+# names, and those that only such objects name. A C compiler leaves an unreferenced static object out; tools/pathb-cg writes what
+# it is given, and a linker without --gc-sections keeps it (mrbbc's lowering names every symbol in a string of its own beside
+# the blob of all names: 78 KB of rpg-maker-clone's PSP world). A name is counted wherever it stands, also in the text of a
+# string, so more may stay than has to. Only a name of letters, digits, _ and . is looked at.
+UNIT_DATA = /^data \$("[^"\n]+"|[^\s(=]+) =[^\n]*\n/
+IL_NAME = /\$(?:"[^"\n]+"|[A-Za-z0-9_.]+)/
+
+def without_unused_data(il)
+  count = {}
+  il.scan(UNIT_DATA) { |(name)| count[name.delete('"')] = 0 if name.delete('"').match?(/\A[A-Za-z0-9_.]+\z/) }
+  return il if count.empty?
+
+  il.scan(IL_NAME) do |t|
+    name = t.delete('$"')
+    count[name] += 1 if count.key?(name)
+  end
+  dead = count.select { |_, n| n == 1 }
+  return il if dead.empty?
+
+  loop do   # (what a dropped object names is named once less)
+    more = {}
+    il = il.gsub(UNIT_DATA) do |line|
+      own = Regexp.last_match(1).delete('"')
+      next line unless dead.key?(own)
+
+      line.scan(IL_NAME) do |t|
+        name = t.delete('$"')
+        next if name == own || !count.key?(name) || dead.key?(name)
+
+        more[name] = true if (count[name] -= 1) == 1
+      end
+      ""
+    end
+    return il if more.empty?
+
+    dead = more
+  end
+end
+
 # The tables QBE writes after a function (a switch's jump table, the unwinder's call-site table) in one section for the whole unit,
 # each moved to a section of the function's own (.data.rel.ro.NAME, .gcc_except_table.NAME, as gcc's): a table refers to its
 # function, so one table in use would otherwise keep every function that has one.
@@ -1007,13 +1074,8 @@ def assemble(il)
   File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
-  codegen = qbe_binary
-  if (own = pathb_cg_binary)
-    qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
-    qbe_args.unshift("--qbe=#{codegen}")
-    codegen = own
-  end
-  asm, err, st = Open3.capture3(codegen, *qbe_args, "-", stdin_data: il)
+  qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+  asm, err, st = Open3.capture3(codegen_binary, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
 
   [$function_sections ? with_table_sections(asm) : asm, nil]
@@ -1142,14 +1204,13 @@ while args.first&.start_with?("-") && args.first != "-"
   case flag
   when "-o" then output = args.shift or usage_exit
   when "--no-opt" then no_opt = true
-  when "--own-codegen" then $own_codegen = true
   when "--no-prune" then no_prune = true
   when /\A--keep=(.+)\z/ then keep_file = $1   # (read after the functions that are live without it: see below)
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
   when "--no-unwind" then $qbe_flags << "-U"
-  when "--no-sibling-calls" then $qbe_flags << "-S"   # no tail calls (scripts/qbe-amd64.patch)
+  when "--no-sibling-calls" then $qbe_flags << "-S"   # no tail calls (tools/pathb-cg -S)
   when "--stack-protector=strong" then $qbe_flags.push("-G", "strong"); Qbe.guard = true
   when "--stack-protector=all" then $qbe_flags.push("-G", "all"); Qbe.guard = true
   when "--vectorize" then $qbe_flags << "-V"
@@ -1158,6 +1219,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true
   when "--data-sections" then $data_sections = true
+  when "--gc-data" then $gc_data = true
   when "--safe" then safe = true
   when "--asan" then asan = true
   when "--profile" then prof = true   # the profiler hooks (docs/notes/profiler.md, "Path B")
@@ -1166,7 +1228,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--pic" then pic = true
   when "--no-pie" then no_pie = true   # -fno-PIE: a function address is the symbol, not a cell
   when "--trap-checks" then trap_checks = true   # a failed check is the trap instruction, not a call of abort (no libc)
-  when /\A--target=(i386|i386_regparm3|csky|csky_fpu)\z/ then $target32 = $1
+  when /\A--target=(i386|i386_regparm3|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
   when "--target=amd64_win" then $target_win = true
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
@@ -1187,20 +1249,18 @@ Qbe.debug_lines = debug_lines
 Qbe.pic = pic
 Qbe.trap_checks = trap_checks
 Qbe.no_pie = no_pie && !pic   # -fPIC wins
-Qbe.darwin = pathb_host_config("host_os").include?("darwin") || arm64_apple?(qbe_target)
+Qbe.darwin = pathb_host_config("host_os").include?("darwin") || apple?(qbe_target)
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as qbemir's aarch64 tests do).
+# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as tests/pathb-jit does).
 Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64_target?(qbe_target)
 # Windows x64: through a .refptr.SYM cell, as MinGW's gcc (win_refptrs): the object may be a DLL's.
 Qbe.win64 = qbe_target == "amd64_win"
 rv64 = qbe_target == "rv64"
 Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
-# QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
-Qbe.xadd = !Qbe.aarch64 && !rv64
-Qbe.cmpxchg = !Qbe.aarch64 && !rv64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
-# QBE's jtab (a jump table) is amd64 only (the arm64 backend refuses it): other targets keep the decision tree.
-Qbe.jtab = !Qbe.aarch64 && !rv64
+# Where a plain load is no acquire and a plain store no release
+Qbe.weak_order = arm64_target?(qbe_target) || rv64
+Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = true
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
@@ -1210,8 +1270,9 @@ first_line = ir_text[0, ir_text.index("\n") || ir_text.size]
 $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
 csky = $target32 == "csky" || $target32 == "csky_fpu"
+mips = $target32 == "mips_psp"
 $uchar = csky
-$word_structs = csky
+$word_structs = csky || mips
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: --target=amd64_win or PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
@@ -1224,8 +1285,10 @@ if $ilp32
   $qbe_flags += ["-t", $target32]
   # QBE's csky target has jump tables and unwind tables; CK803 has no atomic instructions, so those are libatomic calls
   Qbe.csky = csky
+  Qbe.mips = mips
   Qbe.hardfp = $target32 == "csky_fpu"
-  Qbe.xadd = Qbe.cmpxchg = false if Qbe.csky
+  Qbe.xadd = Qbe.cmpxchg = false if Qbe.strict
+  Qbe.jtab = true if mips
   $qbe_flags << "-m16" if m16
 end
 # The x87 ABI thunks (`(x87-thunk ...)` forms: long double through the x87 helpers) are generated by scripts/
@@ -1265,7 +1328,7 @@ if keep_file
   end
 end
 direct = !no_opt && !$ssa_form_hooks   # each function is optimized as it is converted
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky, direct, later)
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips, direct, later)
 later&.call if keep_file   # (no function was left to ask for: the second prune, and the writer, still need it read)
 phase_lap("SSA convert", direct ? "egraph" : nil)
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
@@ -1299,7 +1362,7 @@ end
 ssa_forms = nil
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
-if csky
+if csky || mips
   ir_forms.select { |f| head(f) == "function" }.each do |f|
     name, text = PathbCskyDispatch.il(f, ->(raw) { Qbe.symbol(raw).delete_prefix("$") })
     dispatch[name] = [f, text] if name
@@ -1403,7 +1466,13 @@ unless x86_asm.empty? || x87_target_x86_64?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double ABI thunks (x87) are x86-64 assembly; target is #{x87_target_name}"
   return EXIT_PARTIAL
 end
+if $gc_data
+  il = without_unused_data(il)
+  phase_lap("unused data")
+end
 phase_lap("IL markers")
+# (--il-only: tools/pathb-jit reads it, for which the thunks, appended to the assembly below, are part of the IL)
+il << "# pathb-text #{[x87_asm].pack("m0")}\n" if $il_only && !x87_asm.empty?
 File.write($il_path, il) if $il_path
 phase_lap("IL write")
 if $il_only
@@ -1413,7 +1482,10 @@ if $il_only
 end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
-error_exit("QBE failed: #{qbe_err.lines.first&.strip}") if asm.nil?
+if asm.nil?
+  warn "pathb-ssa-build: #{qbe_err.lines.first&.strip}"
+  return qbe_err.include?("not supported on i386") ? EXIT_ERROR : EXIT_CODEGEN   # (the first is a refusal: NFCXX_PATHB_FALLBACK=gcc has gcc for it)
+end
 # -mno-sse: QBE has no switch to avoid SSE and x87 (-n only keeps integer moves out of %xmm15), so the code it wrote is checked, as
 # scripts/qbe-cc does. The inline asm thunks and the long double helpers appended below are the program's own, as with gcc.
 if no_fp && (hit = asm.lines.grep(/%[xyz]mm\d|%st\b|%st\(|^\s+f[a-z]+\s/).first)
@@ -1427,7 +1499,7 @@ end
 asm = dbg_file_locs(asm)
 asm = tls_wrapper_entries(asm, arm64_apple?(qbe_target)) if qbe_target.end_with?("_apple")
 asm += marker_asm(il, qbe_target, asm)
-asm += x87_asm
+asm += qbe_target == "amd64_apple" ? macho_lines(x87_asm.lines(chomp: true)).map { |l| "#{l}\n" }.join : x87_asm
 if arm64_apple?(qbe_target)
   # Each symbol starts a piece of its own for the linker, as in clang's objects. Without this ld refuses an inline function's
   # static variable that two units define, and a strong definition next to a weak one, and ld -r mixes up the exception

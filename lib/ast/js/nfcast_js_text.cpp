@@ -14,7 +14,8 @@ namespace js {
 
 static void* num(std::intptr_t n) { return reinterpret_cast<void*>(n); }
 static int which(void* data) { return static_cast<int>(reinterpret_cast<std::intptr_t>(data)); }
-static Value str_of(StateImpl& I, std::u16string s) { return sv(I.new_str(std::move(s))); }
+static Value str_of(StateImpl& I, std::u16string&& s) { return sv(I.new_str(std::move(s))); }
+static Value str_of(StateImpl& I, std::u16string_view s) { return sv(I.new_str(s)); }
 
 // ---- String ----
 
@@ -36,7 +37,7 @@ static bool this_str(StateImpl& I, const CallArgs& a, Str*& s) {
   StateImpl& I = *S.I; \
   Str* self;           \
   TRY(this_str(I, a, self)); \
-  const std::u16string& s = self->s
+  std::u16string_view s = self->s
 
 static bool int_arg(StateImpl& I, Value v, double dflt, double& out) {
   if (v.is_undefined()) {
@@ -52,7 +53,7 @@ FN(string_ctor) {
   if (a.argc > 0) {
     if (a.argv[0].t == T_SYM && !a.is_construct()) {
       Symbol* y = static_cast<Symbol*>(a.argv[0].p);
-      s = I.new_str(u"Symbol(" + (y->desc ? y->desc->s.get() : std::u16string()) + u")");
+      s = I.new_str(u"Symbol(" + (y->desc ? y->desc->s.str() : std::u16string()) + u")");
     } else {
       TRY(I.to_str(a.argv[0], s));
     }
@@ -85,7 +86,7 @@ FN(string_fromCharCode) {
       r.push_back(static_cast<char16_t>(n & 0xffff));
     }
   }
-  return NRes::ret(str_of(I, r));
+  return NRes::ret(str_of(I, std::move(r)));
 }
 
 FN(string_toString);
@@ -99,7 +100,7 @@ FN(string_charAt) {
   if (what == 3 && i < 0) i += static_cast<double>(s.size());
   if (i < 0 || i >= static_cast<double>(s.size())) return NRes::ret(what == 0 ? sv(I.a_empty) : what == 1 ? Value::number(NAN) : Value());
   std::size_t k = static_cast<std::size_t>(i);
-  if (what == 0 || what == 3) return NRes::ret(str_of(I, std::u16string(1, s[k])));
+  if (what == 0 || what == 3) return NRes::ret(sv(I.char_str(s[k])));
   std::uint32_t c = s[k];
   if (what == 2 && c >= 0xd800 && c < 0xdc00 && k + 1 < s.size() && s[k + 1] >= 0xdc00 && s[k + 1] < 0xe000) c = 0x10000 + ((c - 0xd800) << 10) + (s[k + 1] - 0xdc00);
   return NRes::ret(Value::number(c));
@@ -115,7 +116,7 @@ FN(string_indexOf) {
     if (m.is_undefined() ? as_obj(a[0])->cls == C_REGEXP : I.truthy(m)) return S.error("TypeError", "First argument must not be a regular expression");
   }
   TRY(I.to_str(a[0], needle));
-  const std::u16string& n = needle->s;
+  std::u16string_view n = needle->s;
   int what = which(data);
   double len = static_cast<double>(s.size()), pos;
   if (what == 1) {
@@ -177,7 +178,7 @@ FN(string_normalize) {
   bool compat = form == u"NFKC" || form == u"NFKD";
   if (!compat && form != u"NFC" && form != u"NFD") return S.error("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
   unicode_normalize(s, compat, form.back() == 'C', r);
-  return NRes::ret(str_of(I, r));
+  return NRes::ret(str_of(I, std::move(r)));
 }
 
 static bool is_space(char16_t c) {
@@ -210,9 +211,9 @@ FN(string_split) {
   }
   Str* sep;
   TRY(I.to_str(a[0], sep));
-  const std::u16string& d = sep->s;
+  std::u16string_view d = sep->s;
   if (d.empty()) {
-    for (std::size_t i = 0; i < s.size() && static_cast<double>(r->elems.size()) < limit; i++) r->elems.push_back(str_of(I, std::u16string(1, s[i])));
+    for (std::size_t i = 0; i < s.size() && static_cast<double>(r->elems.size()) < limit; i++) r->elems.push_back(sv(I.char_str(s[i])));
     return NRes::ret(ov(r));
   }
   std::size_t at = 0;
@@ -237,7 +238,7 @@ FN(string_repeat) {
   if (s.empty()) n = 0;
   r.reserve(s.size() * static_cast<std::size_t>(n));
   for (double i = 0; i < n; i++) r += s;
-  return NRes::ret(str_of(I, r));
+  return NRes::ret(str_of(I, std::move(r)));
 }
 
 FN(string_pad) {
@@ -256,19 +257,19 @@ FN(string_pad) {
   std::u16string pad;
   while (pad.size() < need) pad += fill;
   pad.resize(need);
-  return NRes::ret(str_of(I, data ? s + pad : pad + s));
+  return NRes::ret(str_of(I, data ? std::u16string(s) + pad : pad.append(s)));
 }
 
 FN(string_concat) {
   STR_THIS;
-  std::u16string r = s;
+  std::u16string r(s);
   for (int i = 0; i < a.argc; i++) {
     Str* x;
     TRY(I.to_str(a.argv[i], x));
     r += x->s;
     if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
   }
-  return NRes::ret(str_of(I, r));
+  return NRes::ret(str_of(I, std::move(r)));
 }
 
 // replace (data null) and replaceAll with a string pattern; the replacement is a string ($$ and $& are expanded) or a
@@ -279,7 +280,7 @@ FN(string_replace) {
   TRY(I.to_str(a[0], pat));
   bool fn = I.is_callable(a[1]);
   if (!fn) TRY(I.to_str(a[1], rep));
-  const std::u16string& p = pat->s;
+  std::u16string_view p = pat->s;
   std::u16string r;
   std::size_t at = 0;
   for (;;) {
@@ -293,7 +294,7 @@ FN(string_replace) {
       TRY(I.to_str(out, o));
       r += o->s;
     } else {
-      const std::u16string& t = rep->s;
+      std::u16string_view t = rep->s;
       for (std::size_t i = 0; i < t.size() && r.size() <= kMaxStr; i++) {
         if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '$') r.push_back('$'), i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '&') r += p, i++;
@@ -312,14 +313,14 @@ FN(string_replace) {
   }
   if (at <= s.size()) r += s.substr(at);
   if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
-  return NRes::ret(str_of(I, r));
+  return NRes::ret(str_of(I, std::move(r)));
 }
 
 FN(string_localeCompare) {
   STR_THIS;
   Str* o;
   TRY(I.to_str(a[0], o));
-  auto ascii = [](const std::u16string& t) { return std::all_of(t.begin(), t.end(), [](char16_t u) { return u < 128; }); };
+  auto ascii = [](std::u16string_view t) { return std::all_of(t.begin(), t.end(), [](char16_t u) { return u < 128; }); };
   int c;
   if (ascii(s) && ascii(o->s)) {
     c = s.compare(o->s);
@@ -588,7 +589,7 @@ FN(global_parseInt) {
   TRY(I.to_str(a[0], s));
   std::int32_t radix = 0;
   if (!a[1].is_undefined()) TRY(I.to_int32(a[1], radix));
-  const std::u16string& w = s->s;
+  std::u16string_view w = s->s;
   std::size_t i = 0;
   while (i < w.size() && is_space(w[i])) i++;
   bool neg = false;
@@ -620,7 +621,7 @@ FN(symbol_toString) {
   Symbol* y = static_cast<Symbol*>(v.p);
   if (which(data) == 1) return NRes::ret(y->desc ? sv(y->desc) : Value());
   if (which(data) == 2) return NRes::ret(v);
-  return NRes::ret(str_of(I, u"Symbol(" + (y->desc ? y->desc->s.get() : std::u16string()) + u")"));
+  return NRes::ret(str_of(I, u"Symbol(" + (y->desc ? y->desc->s.str() : std::u16string()) + u")"));
 }
 
 // ---- Math ----
@@ -748,7 +749,7 @@ struct JsonOut {
   std::u16string out, gap;
   std::vector<Object*> stack;
 
-  void quote(const std::u16string& s) {
+  void quote(std::u16string_view s) {
     out.push_back('"');
     for (std::size_t i = 0; i < s.size(); i++) {
       std::size_t run = i;
@@ -894,7 +895,7 @@ struct JsonOut {
 
 struct JsonIn {
   StateImpl& I;
-  const std::u16string& s;
+  std::u16string_view s;
   std::size_t i = 0;
   int depth = 0;
   bool records = false;  // value() also describes what it read: see json_records
@@ -990,8 +991,8 @@ struct JsonIn {
           i++;
           if (!value(v, sub)) return false;
           Key key = I.key_of(k);
-          if (!I.add_known(o, k, v) && !I.define_own(o, key, v, P_ALL)) return false;
-          if (sub && !I.define_own(as_obj(kids), key, inner, P_ALL)) return false;
+          if (!I.add_known(o, k, v) && !I.define_own(o, key, v, P_DATA)) return false;
+          if (sub && !I.define_own(as_obj(kids), key, inner, P_DATA)) return false;
           ws();
           if (i < s.size() && s[i] == ',') {
             i++;
@@ -1136,7 +1137,7 @@ FN(json_raw) {
   StateImpl& I = *S.I;
   Str* s;
   TRY(I.to_str(a[0], s));
-  const std::u16string& t = s->s;
+  std::u16string_view t = s->s;
   auto space = [](char16_t c) { return c == 9 || c == 10 || c == 13 || c == 32; };
   if (t.empty() || space(t.front()) || space(t.back())) return S.error("SyntaxError", "JSON.rawJSON: the text is empty or has white space at an end");
   Value v;

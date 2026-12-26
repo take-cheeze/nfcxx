@@ -4,6 +4,8 @@
 #pragma once
 #include <stdint.h>
 
+#define ROW (KERNELS == 4 ? 64 : 8 * KERNELS) // bytes of a row of the weights' memory
+
 struct Layer {
     int w, h, c, k, kw, kh, sx, sy, left, right, top, bottom, pad, clip, bias_shift, shift;
     bool relu;
@@ -25,14 +27,28 @@ struct Layer {
     int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
-    int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
-    int kernel_bytes() const { return columns() * rows() * atoms() * 8; }
+    int taps() const { return columns() * rows() * atoms(); } // steps of a sum
+    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out, but of no image. A row of
+    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, their 8 weights and nothing
+    // behind them that is used. Without wide a row's second half is not used.
+    bool wide() const { return KERNELS == 4 && !image && taps() > 1; }
+    int at_once() const { return wide() ? 8 : KERNELS; }
+    int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
+    int kernel_bytes() const { return taps() * (ROW / at_once()); }
+    int in_group(int group) const { return kernels() - group < 8 ? kernels() - group : 8; }
+    // Of 8 bytes, for each step of a group's kernels, and which kernel has slot n of them (the layer's kernels and slots counted): -1 for none.
+    int slots(int group) const { return KERNELS == 4 ? (wide() ? 8 : in_group(group) * 2) : in_group(group); }
+    int kernel_of(int group, int n) const { return KERNELS != 4 || wide() ? n : (n - group) % 8 < 4 ? group + (n - group) / 8 * 4 + (n - group) % 8 : -1; }
+    int slot_of(int k) const { return KERNELS != 4 || wide() ? k % 8 : k % 8 / 4 * 8 + k % 4; } // in its group
     bool weights_fit() const { return kernels() * kernel_bytes() <= WEIGHTS; } // all at once
     int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
     int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
-    // Which weight of kernel n is at byte `b` of its atom `a` in column `s`: false for none, which has to be 0.
-    bool weight_at(int n, int a, int s, int b, int &column, int &channel) const {
+    // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s`: false for none, which has to be 0.
+    bool weight_at(int group, int slot, int a, int s, int b, int &column, int &channel) const {
+        if (wide() && depthwise) return column = s, channel = slot + b, slot == group && channel < k;
+        const int n = kernel_of(group, slot);
+        if (n < 0 || n >= k) return false;
         if (depthwise) return column = s, channel = n, b == n % 8;
         column = image ? kw - 1 - a * pixels() - (7 - b) / c : s;
         channel = image ? c - 1 - (7 - b) % c : a * 8 + b;
@@ -54,7 +70,7 @@ struct Plan {
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
-    const long steps = (long)l.kernels() / KERNELS * ow * oh * (l.kernel_bytes() / 8), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long steps = (long)l.kernels() / l.at_once() * ow * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
     Plan best;
     long least = 0;
     for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 4; mode++) {
@@ -96,7 +112,7 @@ struct Ran {
     X(arg_kw, ARG_KW) X(arg_kh, ARG_KH) X(arg_sx, ARG_SX) X(arg_sy, ARG_SY) X(arg_left, ARG_LEFT) X(arg_top, ARG_TOP) X(arg_ow, ARG_OW) \
     X(arg_oh, ARG_OH) X(arg_out_surface, ARG_OUT_SURFACE) X(arg_pad, ARG_PAD) X(arg_clip, ARG_CLIP) X(arg_bias_shift, ARG_BIAS_SHIFT) \
     X(arg_shift, ARG_SHIFT) X(arg_relu, ARG_RELU) X(arg_weight_row, ARG_WEIGHT_ROW) X(arg_depthwise, ARG_DEPTHWISE) X(arg_max, ARG_MAX) \
-    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
+    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
     X(dma_feature_more, DMA_FEATURE_MORE) X(dma_feature_stride, DMA_FEATURE_STRIDE) X(dma_feature_window, DMA_FEATURE_WINDOW) \
     X(dma_feature_line, DMA_FEATURE_LINE) X(dma_weight_base, DMA_WEIGHT_BASE) X(dma_weight_load, DMA_WEIGHT_LOAD) \
     X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
@@ -134,7 +150,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == 46 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == 47 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -166,7 +182,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
     r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.sx, r.arg_sy = l.sy;
     r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
     r.arg_ow = ow, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
-    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy;
+    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
     r.dma_out_stride = ow * oh * 8;
@@ -179,7 +195,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         const int part = by_strip ? i % parts : i / strips, strip = by_strip ? i / parts : i % strips;
         const int k = part * p.kernels, y = strip * p.lines;
         const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
-        r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / (8 * KERNELS) : 0);
+        r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / ROW : 0);
         r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : k * l.kernel_bytes()));
         r.dma_weight_load = kept ? (i == 0 ? load : 0) : resident ? (i == 0 ? kernels * l.kernel_bytes() : 0) : strip == 0 ? count * l.kernel_bytes() : 0;
         r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = i == 0 || (by_strip ? parts > 1 : strip == 0) ? count * 4 : 0;
@@ -208,7 +224,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         if (swap && r.dma_operand_load) operand_half ^= 1;
         if (p.wait < 2 && i > 0) out_half ^= 1;
         r.dma_feature_at = in_half * (FEATURES / 8), r.arg_corner += in_half * (FEATURES / 16);
-        r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / (8 * KERNELS));
+        r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / ROW);
         r.dma_operand_at = r.arg_first_kernel = operand_half * (OPERANDS / 4);
         r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
         r.dma_wait = i == 0 ? 2 : p.wait; // the first may need what the layer before stores last

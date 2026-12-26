@@ -1,14 +1,17 @@
 # Builds build/nfcnix, "nfcxx nix" (docs/notes/nix.md). Run: ninja -C tools/nix
-# CXX and CXXFLAGS come from the environment. Needs the development files of OpenSSL's libcrypto and liblzma.
-# SQLite and zstd are the repository's bundles, built here with the host's compiler (downloads, pinned by hash).
+# CXX and CXXFLAGS come from the environment. Needs the development files of liblzma, and CMake for the first build.
+# SQLite, zstd and libcurl with AWS-LC (TLS and libcrypto) are the repository's bundles, built here with the host's compiler (downloads,
+# pinned by hash).
 ninja_required_version = 1.7
 root = ../..
 builddir = $root/build/nfcnix.o
 sqlite = $root/build/sqlite/gcc
 zstd = $root/build/zstd/gcc
+curl = $root/build/curl
+lang = $root/lib/ast/nix
 
 rule cxx
-  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -isystem $sqlite -isystem $zstd -MD -MF $out.d -c -o $out $in
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -I$lang -isystem $sqlite -isystem $zstd -isystem $curl/include -MD -MF $out.d -c -o $out $in
   description = CXX $out
   depfile = $out.d
   deps = gcc
@@ -16,18 +19,26 @@ rule bundle
   command = NFCXX_BACKEND=gcc $in
   description = BUNDLE $out
 rule link
-  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -lcrypto -llzma -ldl -pthread && mv -f $out.tmp $out
+  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -llzma -ldl -pthread && mv -f $out.tmp $out
   description = LINK $out
 
 build $sqlite/libsqlite3.a | $sqlite/sqlite3.h: bundle $root/scripts/setup-sqlite.rb
 build $zstd/libzstd.a | $zstd/zstd.h: bundle $root/scripts/setup-zstd.rb
-build $builddir/util.o: cxx util.cpp
+build $curl/libcurl.a $curl/libssl.a $curl/libcrypto.a $curl/libnghttp2.a: bundle $root/scripts/setup-curl.rb
+build $builddir/util.o: cxx util.cpp || $curl/libcrypto.a
+build $builddir/settings.o: cxx settings.cpp
+build $builddir/log.o: cxx log.cpp
+build $builddir/web.o: cxx web.cpp || $curl/libcurl.a
 build $builddir/host.o: cxx host.cpp
 build $builddir/store.o: cxx store.cpp || $sqlite/sqlite3.h
-build $builddir/parser.o: cxx parser.cpp
-build $builddir/eval.o: cxx eval.cpp
+build $builddir/nfcast_nix_text.o: cxx $lang/nfcast_nix_text.cpp
+build $builddir/nfcast_nix_state.o: cxx $lang/nfcast_nix_state.cpp
+build $builddir/nfcast_nix_parse.o: cxx $lang/nfcast_nix_parse.cpp
+build $builddir/nfcast_nix_eval.o: cxx $lang/nfcast_nix_eval.cpp
+build $builddir/nfcast_nix_lib.o: cxx $lang/nfcast_nix_lib.cpp
+build $builddir/nfcast_nix_toml.o: cxx $lang/nfcast_nix_toml.cpp
+build $builddir/nfcast_nix_gc.o: cxx $lang/nfcast_nix_gc.cpp
 build $builddir/builtins.o: cxx builtins.cpp
-build $builddir/toml.o: cxx toml.cpp
 build $builddir/fetch.o: cxx fetch.cpp
 build $builddir/flake.o: cxx flake.cpp
 build $builddir/download.o: cxx download.cpp
@@ -38,18 +49,27 @@ build $builddir/shell.o: cxx shell.cpp
 build $builddir/storecmd.o: cxx storecmd.cpp
 build $builddir/copy.o: cxx copy.cpp || $zstd/zstd.h
 build $builddir/remote.o: cxx remote.cpp
+build $builddir/elsewhere.o: cxx elsewhere.cpp
 build $builddir/serve.o: cxx serve.cpp
+build $builddir/daemon.o: cxx daemon.cpp
 build $builddir/builders.o: cxx builders.cpp
 build $builddir/webcache.o: cxx webcache.cpp
 build $builddir/closure.o: cxx closure.cpp
 build $builddir/old.o: cxx old.cpp
 build $builddir/nixstore.o: cxx nixstore.cpp
+build $builddir/nixops.o: cxx nixops.cpp
+build $builddir/show.o: cxx show.cpp
+build $builddir/env.o: cxx env.cpp
+build $builddir/profile.o: cxx profile.cpp
 build $builddir/search.o: cxx search.cpp
 build $builddir/repl.o: cxx repl.cpp
 build $builddir/lineedit.o: cxx lineedit.cpp
 build $builddir/main.o: cxx main.cpp
-build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
+build $root/build/nfcnix: link $builddir/util.o $builddir/settings.o $builddir/log.o $builddir/host.o $builddir/store.o $builddir/builtins.o $
+  $builddir/nfcast_nix_text.o $builddir/nfcast_nix_state.o $builddir/nfcast_nix_parse.o $builddir/nfcast_nix_eval.o $builddir/nfcast_nix_lib.o $builddir/nfcast_nix_toml.o $builddir/nfcast_nix_gc.o $
   $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
-  $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/serve.o $builddir/builders.o $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
-  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+  $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/elsewhere.o $builddir/serve.o $builddir/daemon.o $builddir/builders.o $
+  $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
+  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/nixops.o $builddir/show.o $builddir/env.o $builddir/profile.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a $
+  $builddir/web.o $curl/libcurl.a $curl/libssl.a $curl/libcrypto.a $curl/libnghttp2.a
 default $root/build/nfcnix

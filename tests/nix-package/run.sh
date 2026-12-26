@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# The flake's package and nfcxxStdenv (docs/notes/nix-package.md), built with "nfcxx nix": the pinned revisions, the package, a program (its
+# output, its run-time dependencies, the same output from a second build) and the packages of nix/checks.nix with their tests.
+# Needs a network the first time, and user namespaces. NFCXX_NIX_STORE: the store to use (default: the user's).
+#   NIXPKGS=DIR   a nixpkgs tree in place of the locked one
+#   CHECKS="..."  the packages of nix/checks.nix to build (default: all)
+cd "$(dirname "$0")/../.."
+root=$PWD fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; [ -z "${2:-}" ] || tail -25 <<<"$2" | cut -c1-400; fail=1; }
+ruby scripts/nix-pins.rb --check || fail=1
+[ "${1:-}" != --pins ] || exit $fail
+./nfcxx nix --version > /dev/null || exit 1
+N=$root/build/nfcnix
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) ]; }"
+else src="(builtins.getFlake \"git+file://$root\").legacyPackages.x86_64-linux"; fi
+cat > "$tmp/t.nix" <<NIX
+let pkgs = $src; in {
+  inherit (pkgs) nfcxx;
+  prog = import $root/tests/nix-package/prog.nix { inherit pkgs; };
+  checks = import $root/nix/checks.nix pkgs;
+}
+NIX
+build() { "$N" build --impure -f "$tmp/t.nix" "$@" 2>&1; }
+
+out=$(build nfcxx -o "$tmp/nfcxx") && ok "the package" || { bad "the package" "$out"; exit 1; }
+out=$(build prog -o "$tmp/prog") && ok "a program" || bad "a program" "$out"
+out=$("$N" shell --impure -f "$tmp/t.nix" prog -c x 2>&1)
+[ "$out" = $'n.cpp 3\n1 Jan  1 1980' ] && ok "its output" || bad "its output" "$out"
+out=$("$N" path-info -r "$tmp/prog" 2>&1)
+if grep -qE 'nfcxx-0|gcc-[0-9.]+$|-dev$' <<<"$out"; then bad "its run-time dependencies: no compiler" "$out"; else ok "its run-time dependencies: no compiler"; fi
+out=$(build prog --rebuild -o "$tmp/again") && ok "a second build gives the same" || bad "a second build gives the same" "$out"
+for p in ${CHECKS:-$("$N" eval --impure --raw -f "$tmp/t.nix" checks --apply 'c: toString (builtins.attrNames c)')}; do
+  out=$(build "checks.$p" -o "$tmp/$p") && ok "$p, with its tests" || bad "$p, with its tests" "$out"
+done
+exit $fail

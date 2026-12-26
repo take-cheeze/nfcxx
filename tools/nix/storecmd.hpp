@@ -10,8 +10,9 @@ struct StoreOpts {
   bool executable = false, unpack = false, noCheckSigs = false, substituteThere = false;
   int sigsNeeded = 0;
   std::optional<uint64_t> max;
-  Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
-  Strs exclude;
+  Str show;   // gc: "roots", "live" or "dead" are shown and nothing is deleted
+  Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink, profile;
+  Strs exclude, substituters;   // of search; of copy-sigs
 };
 extern StoreOpts S;
 
@@ -33,9 +34,29 @@ int cmdCopy(const Strs &pos);
 // copies of these, which are a closure, under the names of their contents: old path -> new. TREE gives the files of one, perhaps in its directory
 StrMap makeContentAddressed(const std::map<Str, PathInfo> &infos, const std::function<Str(const PathInfo &, const TmpDir &)> &tree);
 void serveArgs(Strs &in);   // "nix-store --serve [--write]" as a subcommand of "store"
+// the garbage collector for a client of the daemon, and its roots: what each is, and its path
+enum class Collect { live, dead, deleteDead, these };   // Nix's numbers
+struct Collected {
+  StrSet paths;
+  uint64_t freed = 0;
+};
+Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd);
+std::map<Str, Str> collectorRoots(int lockFd);
+void optimisePaths(const Strs &paths);   // the setting auto-optimise-store
+std::map<Str, Strs> signaturesFrom(const Str &uri, const StrSet &paths);   // those that the store at URI has
+extern bool askRootsDaemon;   // the store parameter use-roots-daemon
+StrSet runningRoots();        // what running programs use
+Strs rootsOfDaemon();         // daemon.cpp: what a "store roots-daemon" says of them
+int rootsDaemon();
+void makeRoom(int lockFd);          // the settings min-free and max-free
+extern pid_t collectorClient;   // its arguments do not count as a use of what they name, nor those of the processes above it
+std::pair<uint64_t, size_t> optimiseStore();   // the bytes freed, and the files that were linked
 int copyPeer();   // the other local store's side of a copy
 
+std::map<Str, StrSet> gcRoots();   // valid paths, and the links and processes that keep them
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation
+// "path-info" of PS; OTHER: what is known of these and their closures, when it is not this store that has them
+int showPathInfo(const StrSet &ps, const std::map<Str, PathInfo> *other = nullptr);
 std::pair<Str, Hash> prefetchFile(const Str &url);   // "store prefetch-file": the store path and the hash
 Strs inOrder(const StrSet &paths);                   // each after those that it refers to
 Str showSize(int64_t bytes);                         // "1.5 MiB"

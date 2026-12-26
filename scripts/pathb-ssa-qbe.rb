@@ -6,7 +6,7 @@
 # scalars, arithmetic, comparisons, integer conversions, loads and stores of scalar objects, phi, branches and return.
 # A function outside the subset raises QbeUnsupported; nothing is emitted for it.
 #
-#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/qbe/qbe FILE.qbe > FILE.s
+#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/pathb-cg/pathb-cg FILE.qbe > FILE.s
 #
 require_relative "pathb-ssa"
 require_relative "pathb-nothrow"
@@ -194,7 +194,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
@@ -213,9 +213,13 @@ module Qbe
   # PROF_PAD. Only a C++ unit can throw into the profiled function; a C object refers to no personality (libstdc++ is not linked).
   self.cxx = false
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
-  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
+  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
+  self.mips = false      # the PSP's Allegrex (--target=mips_psp): as csky, but a long long and a double are aligned on 8
+  # csky and mips_psp: a 32-bit target of tools/pathb-cg that traps an access off its alignment, and has exception tables, jump tables
+  # and emulated thread-local storage
+  def self.strict = csky || mips
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
@@ -252,9 +256,9 @@ module Qbe
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
 
-  # The class of a parameter or an argument. Darwin's arm64 convention packs the ones on the stack: a byte or a halfword there
-  # takes its own size, so it has QBE's class of that size (the value is extended in a register, as everywhere).
-  def param_cls(t) = (darwin && aarch64 && t && PACKED[unqual(t)]) || cls(t)
+  # The class of a parameter, and of an argument for Darwin. On arm64 a byte or a halfword has the class of its size: Darwin packs the
+  # ones on the stack, and elsewhere (AAPCS64) the caller leaves anything in the bits above it, so the callee has to extend it.
+  def param_cls(t) = (aarch64 && t && PACKED[unqual(t)]) || cls(t)
 
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
@@ -1192,7 +1196,7 @@ module Qbe
         a = 16 if rank && rank[i] > 0
         # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
         # alignment: every object of the frame is at least word aligned
-        a = 4 if Qbe.csky && a < 4
+        a = 4 if Qbe.strict && a < 4
         # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
         # make every such slot a dynamic allocation
         a = 4 if Qbe.csky && a == 8
@@ -1465,7 +1469,10 @@ end
         # (offset BASE BYTES) has its byte count as a literal; (index BASE N SCALE) an operand that must have folded to a const
         # (an inlined parameter: `&((const char *)boot_cpu_data.x86_capability)[bit >> 3]` is an offset and then an index).
         if head(rv) == "offset"
-          step = rv[2]
+          return nil if rv[2].is_a?(String) && rv[2].start_with?("%")
+          return nil if rv[2].is_a?(Array) && head(rv[2]) != "const"
+
+          step = rv[2].is_a?(Array) ? rv[2][2] : rv[2]
         else
           return nil unless head(rv[2]) == "const"
 
@@ -1530,6 +1537,7 @@ end
       # startup_gdt_descr (.init.data) would be in .text.
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
+      raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
       name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
@@ -1658,7 +1666,7 @@ end
       @form.drop(2).each do |p|
         next unless p.is_a?(Array)
         # QBE's i386 target writes no exception tables (no CFI either): an exception would reach std::terminate
-        if Qbe.ptr32 && !Qbe.csky && %w[eh-types eh-noexcept eh-spec].include?(head(p))
+        if Qbe.ptr32 && !Qbe.strict && %w[eh-types eh-noexcept eh-spec].include?(head(p))
           raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)"
         end
 
@@ -1913,14 +1921,14 @@ end
       # Dense: a jump table (QBE's jtab), GCC's rule of 8 table entries per case label, from five labels up (docs/notes/
       # pathb-switch.md). 32-bit operands only: the index is the operand less the lowest value, a 32-bit value.
       span = ranges.empty? ? 0 : ranges[-1][1] - ranges[0][0] + 1
-      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.strict) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
       # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
       # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
       # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
-      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.strict) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default, true)
         return
       end
@@ -2186,7 +2194,7 @@ end
           end
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
-          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
+          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.strict
           if info[:thread] && Qbe.win64
             return @tls_cache[x.raw] if @tls_cache.key?(x.raw)
 
@@ -2278,7 +2286,7 @@ end
       when "eh-unwind" then @lines << "  ehunwind #{item[1] == "0" ? "0" : "@#{block_label(item[1])}"}"
       when "prof-unwind" then @lines << "  ehunwind @#{PROF_PAD}"
       when "eh-pad"
-        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.csky
+        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.strict
         @lines << "  ehpad #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
       # the pad's own dynamic exception specification (ehspecpad: its chain ends with this list's filter), in its own block
       when "eh-spec-pad" then @lines << "  ehspecpad @#{block_label(@cur)} #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
@@ -2309,11 +2317,11 @@ end
         dst = op(item[2])
         n = Qbe.int_lit(item[1])
         # csky: QBE cannot see that a blit's pointers are aligned and copies bytes; the IR says they are
-        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
+        if Qbe.strict && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
           word_copy_lines(src, dst, n)
           return
         # csky: a packed aggregate's words are not where a load may read them
-        elsif Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
+        elsif Qbe.strict && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
           # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
           # before one is written, as a blit does
           if n <= 64
@@ -2369,6 +2377,11 @@ end
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
 
+        # A thread fence (be/nfcxx_ir.c: an `or` of 0 to a word of its own, that returns void) orders nothing but itself there.
+        if special && Qbe.weak_order && unqual(item[1][1]) == "void" && item[1][2].raw.delete('"') == "__atomic_fetch_or_4"
+          fence_lines
+          return
+        end
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
         if special && atomic_fetch?(item[1])
           atomic_fetch_lines(fresh, nil, item[1])
@@ -2401,7 +2414,7 @@ end
           # Keeping the address local lets QBE share result slots across calls.
           if sret.size.to_i <= 4096
             # csky: words, where both are word aligned (see "copy")
-            if Qbe.csky && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
+            if Qbe.strict && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
               word_copy_lines(t, dest, sret.size)
             else
               copy_lines(t, dest, sret.size)
@@ -2613,7 +2626,7 @@ end
           @lines << "  #{raw} =s #{call_text(rv)}"
           f16_from_sse(dst, raw)
         elsif special && atomic_load?(rv)
-          @lines << "  #{dst} =#{ATOMIC_LOAD_OP[rv[2].raw.delete('"')[-1]]} #{op(rv[3])}"
+          @lines << "  #{dst} =#{atomic_load_op(rv)} #{op(rv[3])}"
         elsif special && atomic_small_result?(rv)
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
@@ -2700,6 +2713,9 @@ end
       when "unaligned-ptr" then @lines << "  #{dst} =#{Qbe.kp} copy #{op(rv[2])}"
       when "bfload", "bfload.v" then bfload_lines(dst, rv)
       when "offset"
+        # (mrbbc's lowering has byte counts that are operands: an index of bytes)
+        return index_lines(dst, ["index", rv[1], rv[2], "1"]) if rv[2].is_a?(Array) || (rv[2].is_a?(String) && rv[2].start_with?("%"))
+
         base = op(rv[1])
         if Qbe.safe
           sum = fresh
@@ -3679,7 +3695,7 @@ end
       [op, size]
     end
 
-    # On with the fork's xadd of 3rd/qbe a5fa6c2 or later: the old value is in the result's register (the isel), a load is not forwarded
+    # On: the old value is in the result's register (the isel), a load is not forwarded
     # across the locked add (load.c), and the add is kept when its old value is unused (a shared_ptr's count). Before them the
     # lowering read a stale register (tests/cases/qbe_atomics.cpp, tests/pathb-qbe/cases/gaps_atomic.cpp), and was off.
     ATOMIC_XADD = true
@@ -3715,7 +3731,8 @@ end
     # __atomic_load_N (N = 1, 2, 4 or 8): a plain load, which on x86 is already acquire (and sequentially consistent with the
     # locked stores and exchanges the lowering uses), whatever the memory order: a load has no order that x86 must fence. The
     # order is not evaluated then, so it must have no call in it (a std::atomic::load with a runtime order passes a variable).
-    # Only without --safe.
+    # Only without --safe. Where loads are weaker (Qbe.weak_order), only a relaxed one is plain: the others are tools/pathb-cg's aload
+    # (sequentially consistent), or libatomic's for QBE.
     ATOMIC_LOAD = %w[__atomic_load_1 __atomic_load_2 __atomic_load_4 __atomic_load_8].freeze
     ATOMIC_LOAD_OP = { "1" => "w loadub", "2" => "w loaduh", "4" => "w loadw", "8" => "l loadl" }.freeze
 
@@ -3723,12 +3740,20 @@ end
       f = c[2]
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
+      return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
       # evaluated, so a call in it would lose its effects.
       return !contains_call?(c[4]) unless head(c[4]) == "const"
       %w[0 1 2 3 4 5].include?(c[4][2].to_s)
+    end
+
+    def atomic_relaxed?(order) = head(order) == "const" && order[2].to_s == "0"
+
+    def atomic_load_op(c)
+      o = ATOMIC_LOAD_OP[c[2].raw.delete('"')[-1]]
+      Qbe.weak_order && !atomic_relaxed?(c[4]) ? "#{o[0, 2]}a#{o[2..]}" : o
     end
 
     # Whether a form (an operand or an expression) holds a call, which may have effects that dropping the call would lose.
@@ -3742,6 +3767,7 @@ end
     # __atomic_store_N (N = 1, 2, 4, 8) with a constant order: a plain store, which on x86 is already a release store. A
     # sequentially consistent store (order 5) needs a full barrier after it: a locked add of 0 (xadd) on the object, or for 1 and
     # 2 bytes on the aligned 4-byte word that holds it (adding 0 changes no byte; the word is in the object's page).
+    # Qbe.weak_order: an astore, unless it is relaxed.
     ATOMIC_STORE_OP = { "1" => "storeb", "2" => "storeh", "4" => "storew", "8" => "storel" }.freeze
 
     def atomic_store?(c)
@@ -3768,8 +3794,9 @@ end
     def atomic_store_lines(c)
       size = c[2].raw.delete('"')[-1]
       addr = op(c[3])
-      @lines << "  #{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
-      return unless atomic_store_seq_cst?(c)
+      a = Qbe.weak_order && !atomic_relaxed?(c[5]) ? "a" : ""
+      @lines << "  #{a}#{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
+      return if Qbe.weak_order || !atomic_store_seq_cst?(c)
 
       if size == "1" || size == "2"
         word = fresh
@@ -3896,7 +3923,7 @@ end
     # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
     # operand, or nil when C is no such call.
     def small_memcpy(c)
-      return nil unless (Qbe.csky || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless (Qbe.strict || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
       return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
 
       src = op(c[4])
@@ -4088,14 +4115,21 @@ end
   def abi_types(forms)
     abi = {}
     decls = []
+    texts = {}
     forms.each do |f|
       next unless head(f) == "abi-type"
 
       name = name_of(f[1])
+      # A name has one shape: a second, other one would give the values of the first type the wrong registers.
+      text = f.flatten.map { |x| name_of(x) }.join(" ")
+      raise QbeUnsupported, "abi-type #{name}: two shapes" if texts.key?(name) && texts[name] != text
+      next if texts.key?(name)
+
+      texts[name] = text
       size = int_lit(f[2])
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"
-      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (3rd/qbe, amd64/winabi.c)
+      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (its amd64/winabi.c)
       spec = f[4]
       # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32; crossbeam's
       # CachePadded in mrustc's C: align 128) is passed as a pointer to the caller's copy, and this route only loads and
@@ -4120,7 +4154,7 @@ end
           raise QbeUnsupported, "abi-type #{name}: bad leaf" unless head(lf) == "leaf" && lf.length == 3
 
           if ptr32 && %w[l d s].include?(lf[2])
-            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (3rd/qbe/doc/i386.txt).
+            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (docs/il/i386.txt).
             leaves << [int_lit(lf[1]), "w"]
             leaves << [int_lit(lf[1]) + 4, "w"] unless lf[2] == "s"
           else
@@ -4747,7 +4781,7 @@ end
 
   # The part of a module that every function shares: the data of its globals and the references a function may make
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
-  # A volatile load is one of our QBE's volatile loads (scripts/qbe-amd64.patch), which no pass merges, moves or removes. A
+  # A volatile load is one of tools/pathb-cg's volatile loads, which no pass merges, moves or removes. A
   # volatile store is a call of a helper, one function per store operation (a call is kept in order and not removed), and so
   # is a volatile load of more than a word on a 32-bit target, where QBE takes the two halves apart.
   VOLATILE_LOADS = {

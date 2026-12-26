@@ -237,6 +237,7 @@ class Plan:
     def __init__(self, session: AXSession, tag: str = ""):
         self.s, self.tag, self.lines = session, tag, []
         self._n = itertools.count()
+        self._inline: list = []  # the inline reads' bytes, in plan order
 
     def execute(self, m: Model) -> Plan:
         self.lines.append(f"X {m.id}")
@@ -268,17 +269,26 @@ class Plan:
         )
         return self
 
-    def read(self, buf: int, nbytes: int, offset: int = 0) -> str:
+    def read(self, buf: int, nbytes: int, offset: int = 0, inline: bool = False) -> str | int:
         """Download ``nbytes`` of ``buf + offset`` when the plan runs; returns
-        the key for ``result``."""
+        the key for ``result``. ``inline`` (at most 1024 bytes): the bytes come
+        back in the plan's reply, not through a file on the share (about 3 ms
+        less a read)."""
+        if inline:
+            self.lines.append(f"r {buf} {int(offset)} {int(nbytes)}")
+            self._inline.append(None)
+            return len(self._inline) - 1
         name = f"t/r{self.tag}_{next(self._n)}.bin"
         self.lines.append(
             f"R {buf} {int(offset)} {int(nbytes)} {self.s.guest_dir}/{name}"
         )
         return name
 
-    def result(self, key: str, dtype, shape=None) -> np.ndarray:
-        a = np.fromfile(os.path.join(self.s.host_dir, key), dtype=dtype)
+    def result(self, key, dtype, shape=None) -> np.ndarray:
+        if isinstance(key, int):
+            a = np.frombuffer(self._inline[key], dtype=dtype)
+        else:
+            a = np.fromfile(os.path.join(self.s.host_dir, key), dtype=dtype)
         return a.reshape(shape) if shape is not None else a
 
 
@@ -510,10 +520,9 @@ class AXSession:
         path = os.path.join(self.host_dir, "t", f"plan{plan.tag}.txt")
         with open(path, "w") as f:
             f.write("\n".join(plan.lines) + "\n")
-        ex, total, *parts = (
-            int(v)
-            for v in self._cmd(f"PLAN {self.guest_dir}/t/plan{plan.tag}.txt").split()[1:]
-        )
+        words = self._cmd(f"PLAN {self.guest_dir}/t/plan{plan.tag}.txt").split()
+        ex, total, *parts = (int(v) for v in words[1:8])
+        plan._inline[:] = [bytes.fromhex(w) for w in words[8:]]
         # microseconds of the last plan by kind; "file" (the share's files) is part of write and read
         self.plan_us = dict(zip(("bind", "copy", "write", "read", "file"), parts), exec=ex, total=total)
         self.exec_us += ex

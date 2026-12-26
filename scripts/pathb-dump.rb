@@ -25,6 +25,8 @@ gnu_std = false   # -std=gnu++NN, -std=gnuNN: not EDG's strict mode, which defin
 user_gnu = []
 fe_dialect = "g++"
 files = []
+given_dirs = []       # the include directories and the forced includes as given (HostSys.file_spelling)
+given_includes = []
 user_opts = []
 mode = "il"
 hosted = ENV["PATHB_HOSTED"].to_s.empty? ? "1" : ENV["PATHB_HOSTED"]
@@ -56,6 +58,8 @@ while i < args.size
   when "--ir-fresh" then env["NFCXX_IR_FRESH"] = "1"
   when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
   when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
+  # --borrow-out=FILE: what --borrow --ir-loc prints goes to FILE besides, from the same parse (be/nfcxx_ir.c nfcxx_ir_back_end)
+  when /\A--borrow-out=/ then env["NFCXX_IR_BORROW_OUT"] = HostSys.abs_path(arg.delete_prefix("--borrow-out="))
   when "--proof"
     env["NFCXX_IR_PROOF"] = "1"
     env["NFCXX_IR_NSW"] = "1"
@@ -89,7 +93,9 @@ while i < args.size
     std = "--#{arg.delete_prefix("-std=")}"
     gnu_std = false
   when /\A-std=/ then die("pathb-dump: unknown standard #{arg.delete_prefix("-std=")}")
-  when /\A-I./ then user_opts << "-I#{HostSys.abs_path(arg.delete_prefix("-I"))}"
+  when /\A-I./
+    given_dirs << arg.delete_prefix("-I")
+    user_opts << "-I#{HostSys.abs_path(arg.delete_prefix("-I"))}"
   when /\A-[DU]./ then user_opts << arg
   when "--modules" then user_opts << "--modules"
   when "--modules_directory", "--create_module_interface"
@@ -103,6 +109,7 @@ while i < args.size
   when "-ftrivial-auto-var-init=uninitialized" then env["NFCXX_IR_AUTO_INIT"] = nil
   when "-isystem", "-idirafter"
     v = need.("#{arg} needs a directory")
+    given_dirs << v
     (arg == "-isystem" ? isys : idafter) << "--sys_include=#{HostSys.abs_path(v)}"
   when /\A-isystem./ then isys << "--sys_include=#{HostSys.abs_path(arg.delete_prefix("-isystem"))}"
   when /\A-idirafter./ then idafter << "--sys_include=#{HostSys.abs_path(arg.delete_prefix("-idirafter"))}"
@@ -117,6 +124,7 @@ while i < args.size
   when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"
     v = need.("-include needs a file")
+    given_includes << v if File.exist?(v)
     # gcc looks for FILE in the working directory first, then along the include path (-I, -isystem): a name that is not
     # there is left as it is for the front end to search
     user_opts.push("--preinclude", File.exist?(v) ? HostSys.abs_path(v) : v)
@@ -262,6 +270,7 @@ files.each do |file|
   f = if File.exist?(file) then File.realpath(file)
       else "#{File.realpath(File.dirname(file))}/#{File.basename(file)}" rescue File.expand_path(file)
       end
+  env["NFCXX_FILE_SPELLING"] = HostSys.file_spelling([file, *given_includes], given_dirs)
   run = lambda do |used|
     cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, *(gnu_std ? ["--no_strict_gnu"] : []), dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
            *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]

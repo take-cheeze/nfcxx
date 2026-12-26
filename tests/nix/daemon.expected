@@ -1,0 +1,418 @@
+by a socket
+listening on 'DIR/d1/nix/var/nix/daemon-socket/socket'
+600
+error: the socket 'DIR/d1/nix/var/nix/daemon-socket/socket' is in use by another daemon
+$ copy --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+error: 'ssh-ng://there' says: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --no-check-sigs --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+$ copy --from ssh-ng://there STORE-multi-dev
+copying 3 paths from 'ssh-ng://there'...
+error: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --no-check-sigs --from ssh-ng://there STORE-multi-dev
+copying 3 paths from 'ssh-ng://there'...
+$ store verify --all --no-trust
+$ copy --no-check-sigs --all --from ssh-ng://there
+copying 0 paths from 'ssh-ng://there'...
+d1: exit 0, 0 sockets
+1 listening on 'DIR/d1/nix/var/nix/daemon-socket/socket'
+d1/nix/var/nix/daemon-socket/socket
+d1: exit 0, 0 sockets
+error: 'DIR/d1/nix/var/nix/daemon-socket/socket' exists and is not a socket
+$ copy --no-check-sigs --to ssh-ng://there STORE-multi-dev
+copying 0 paths to 'ssh-ng://there'...
+by ssh-ng
+$ copy --no-check-sigs --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+$ copy --from ssh-ng://there STORE-multi-dev
+copying 3 paths from 'ssh-ng://there'...
+error: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --no-check-sigs --all --from ssh-ng://there
+copying 3 paths from 'ssh-ng://there'...
+$ store verify --all --no-trust
+$ copy --from ssh-ng://there STORE-none
+error: path 'STORE-none' is not valid in 'ssh-ng://there'
+$ path-info --sigs STORE-multi-dev
+STORE-multi-dev	
+these 2 derivations will be built:
+  STORE-depr.drv
+  STORE-multir.drv
+building 'STORE-depr.drv' on 'ssh-ng://there'...
+copying path 'STORE-depr' from 'ssh-ng://there'...
+building 'STORE-multir.drv' on 'ssh-ng://there'...
+multir> hello log
+multir> built
+copying path 'STORE-multir' from 'ssh-ng://there'...
+copying path 'STORE-multir-dev' from 'ssh-ng://there'...
+STORE-multir-dev
+STORE-multir
+$ log --impure -f b.nix --argstr x r multi
+hello log
+built
+building 'STORE-badr.drv' on 'ssh-ng://there'...
+error: build of 'STORE-badr.drv' on 'ssh-ng://there' failed: builder for 'STORE-badr.drv' failed with exit code 3;
+       last 1 log lines:
+       > going wrong
+       For full logs, run:
+         nfcxx nix log STORE-badr.drv
+content-addressed and impure
+STORE-flat
+STORE-imp
+STORE-on
+STORE-one
+STORE-one-lib
+STORE-text
+STORE-user
+building 'STORE-flat.drv' on 'ssh-ng://there'...
+building 'STORE-imp.drv' on 'ssh-ng://there'...
+building 'STORE-on.drv' on 'ssh-ng://there'...
+building 'STORE-one.drv' on 'ssh-ng://there'...
+building 'STORE-text.drv' on 'ssh-ng://there'...
+building 'STORE-user.drv' on 'ssh-ng://there'...
+STORE-one-lib
+STORE-one
+STORE-user
+STORE-text
+STORE-flat
+dep flat imp on one one-lib text user
+$ store verify --all --no-trust
+the same as when built here
+error: build of 'STORE-text.drv' on 'ssh-ng://there' failed: experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it
+by ssh://
+STORE-imp
+STORE-one
+STORE-one-lib
+building 'STORE-dep.drv' on 'ssh://there'...
+building 'STORE-imp.drv' on 'ssh://there'...
+building 'STORE-one.drv' on 'ssh://there'...
+what outputs are
+[]
+  STORE-dep.drv
+  STORE-one.drv
+  STORE-user.drv
+STORE-user
+building 'STORE-dep.drv'...
+building 'STORE-one.drv'...
+building 'STORE-user.drv'...
+these 3 derivations will be built:
+warning: ignoring 'STORE-dep' from 'ssh-ng://there': it lacks a signature by a trusted key
+warning: ignoring 'STORE-user' from 'ssh-ng://there': it lacks a signature by a trusted key
+warning: ignoring what a binary cache says to be output 'out' of 'STORE-one.drv', 'STORE-one': neither that nor the path has a signature by a trusted key
+[require-sigs = false]
+  STORE-one.drv
+  STORE-user.drv
+STORE-user
+these 2 derivations will be built:
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+$ copy --no-check-sigs --to ssh-ng://there --impure -f b.nix one user
+copying 3 paths to 'ssh-ng://there'...
+STORE-one
+STORE-user
+not trusted
+$ copy --no-check-sigs --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+error: 'ssh-ng://there' says: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+error: 'ssh-ng://there' says: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --to ssh-ng://there STORE-multi-dev
+copying 3 paths to 'ssh-ng://there'...
+$ copy --to ssh-ng://there --impure -f b.nix one
+copying 1 paths to 'ssh-ng://there'...
+error: 'ssh-ng://there' says: cannot register realisation 'ID!out' ('STORE-one') because neither it nor its path has a signature by a trusted key
+an old client: closes
+unknown request: "invalid operation 99: the daemon of nfcxx nix does not have it", and closes
+obsolete request: "invalid operation 5: the daemon of nfcxx nix does not have it", and closes
+no store path: "bad request from the other side: '/etc/passwd' is not a store path", and closes
+a path that leads out: "bad request from the other side: '/nix/store/../../etc/passwd' is not a store path", and closes
+a long string: "bad request from the other side: a string of 1152921504606846976 bytes", and closes
+a name that leads out: "name '../x' contains illegal character '/'", and goes on
+an unknown kind: "unknown kind of content address 'x'", and goes on
+no archive: "bad archive: a string is too long", and goes on
+an archive that ends early: "the client's data ends early", and goes on
+a reference that is not there: "cannot add 'x' because the reference '/nix/store/HASH-x' is not valid", and goes on
+a derivation with a false path: "derivation 'x' has a wrong path for its output 'out'", and goes on
+a derivation that is none: "error parsing derivation: unexpected text at byte 0", and goes on
+no signature: "cannot add path '/nix/store/HASH-x' because it lacks a signature by a trusted key", and goes on
+no signature, of many: "cannot add path '/nix/store/HASH-x' because it lacks a signature by a trusted key", and goes on
+a derivation as it is: "you are not privileged to build input-addressed derivations", and goes on
+a repair: "repairing is not allowed because you are not in 'trusted-users'", and goes on
+repairs: "you are not privileged to repair paths", and goes on
+a root: "you are not privileged to create perm roots\n\nhint: you can just do this client-side without special privileges, and probably want to do that instead.", and goes on
+a relative root: "'x/../y' is not a full path", and goes on
+no liveness: "you are not allowed to ignore liveness", and goes on
+a log: "you are not privileged to add logs", and goes on
+  message: "warning: ignoring the client-specified setting 'require-sigs', because it is a restricted setting and you are not a trusted user\n"
+  message: "warning: ignoring untrusted substituter 'https://example.org', you are not a trusted user\n"
+settings: ok, and goes on
+a realisation: "cannot register realisation 'sha256:0000000000000000000000000000000000000000000000000000000000000000!out' because '/nix/store/HASH-x' is not valid", and goes on
+$ store verify --all --no-trust
+u1: exit 0, 0 sockets
+1 error: the client's version of the protocol is not supported: it needs Nix 2.4 or later
+who is trusted
+[] (trusted)
+[me] (trusted)
+[@mine] (trusted)
+[*] (trusted)
+[none @none]
+several clients
+$ store verify --all --no-trust
+$ store gc
+3 store paths deleted, 0.1 KiB freed
+1 store paths deleted
+p1: exit 0, 0 sockets
+p1: exit 0, 0 sockets
+stock Nix
+unix://DIR/x1/nix/var/nix/daemon-socket/socket?root=DIR/x1
+$ store info
+Store URL: unix://DIR/x1/nix/var/nix/daemon-socket/socket?root=DIR/x1
+Version: 2.34.6
+Trusted: 1
+$ build --impure -f b.nix -L --no-link --print-out-paths multi^*
+these 2 derivations will be built:
+  STORE-dep.drv
+  STORE-multi.drv
+building 'STORE-dep.drv'...
+building 'STORE-multi.drv'...
+multi> hello log
+multi> built
+STORE-multi-dev
+STORE-multi
+  STORE-after.drv
+  STORE-bad.drv
+$ build --impure -f b.nix --no-link --keep-going bad after
+> going wrong
+For full logs, run:
+building 'STORE-bad.drv'...
+error: 'STORE-after.drv' was not built because of the other errors
+error: build of 'STORE-bad.drv^out', 'STORE-after.drv^out' failed
+error: builder for 'STORE-bad.drv' failed with exit code 3;
+last 1 log lines:
+nfcxx nix log STORE-bad.drv
+these 2 derivations will be built:
+  STORE-flat.drv
+  STORE-imp.drv
+  STORE-on.drv
+  STORE-one.drv
+  STORE-text.drv
+  STORE-user.drv
+$ build --impure -f b.nix --no-link --print-out-paths one^* user text flat imp on
+STORE-flat
+STORE-imp
+STORE-on
+STORE-one
+STORE-one-lib
+STORE-text
+STORE-user
+building 'STORE-flat.drv'...
+building 'STORE-imp.drv'...
+building 'STORE-on.drv'...
+building 'STORE-one.drv'...
+building 'STORE-text.drv'...
+building 'STORE-user.drv'...
+these 6 derivations will be built:
+$ build --impure -f b.nix --no-link --rebuild dep
+  STORE-m1.drv
+  STORE-m2.drv
+  STORE-m3.drv
+  STORE-many.drv
+$ build --impure -f b.nix --no-link --dry-run many
+these 4 derivations will be built:
+  STORE-m1.drv
+  STORE-m2.drv
+  STORE-m3.drv
+  STORE-many.drv
+$ build --impure -f b.nix --no-link --max-jobs 3 many
+building 'STORE-m1.drv'...
+building 'STORE-m2.drv'...
+building 'STORE-m3.drv'...
+building 'STORE-many.drv'...
+these 4 derivations will be built:
+$ store add h
+STORE-h
+$ store add --mode flat b.nix
+STORE-b.nix
+$ store add --mode text b.nix
+STORE-b.nix
+$ store add --hash-algo sha512 h
+STORE-h
+$ store sign -k sec STORE-multi-dev
+added 1 signatures
+$ path-info --sigs STORE-multi-dev
+STORE-multi-dev	ultimate KEY
+$ store path-from-hash-part qibdprwcscapcbvja4ff5y5mkyfmj5jy
+STORE-multi-dev
+$ nix-store -q --referrers STORE-multi-dev
+$ nix-store -q --deriver STORE-multi-dev
+STORE-multi.drv
+$ nix-store -q --valid-derivers STORE-multi-dev
+STORE-multi.drv
+$ nix-store -q --references STORE-multi-dev
+STORE-multi
+$ nix-store -q --outputs STORE-multi.drv
+STORE-multi-dev
+STORE-multi
+$ realisation info --impure -f b.nix one
+ID!lib STORE-one-lib
+ID!out STORE-one
+$ store verify --all --no-trust
+$ store optimise
+$ nix-store --verify --check-contents
+copied
+this derivation will be built:
+  STORE-deproot.drv
+building 'STORE-deproot.drv'...
+$ nix-store --gc --print-roots
+"DIR/h/r" -> STORE-deproot
+$ store delete STORE-deproot
+$ nix-store --gc --print-live
+$ store delete STORE-multi-dev
+1 store paths deleted, 0.0 KiB freed
+$ store gc
+36 store paths deleted
+$ path-info --all
+copying 3 paths...
+copying path 'STORE-dep' to 'unix://DIR/x1/nix/var/nix/daemon-socket/socket'...
+copying path 'STORE-multi' to 'unix://DIR/x1/nix/var/nix/daemon-socket/socket'...
+copying path 'STORE-multi-dev' to 'unix://DIR/x1/nix/var/nix/daemon-socket/socket'...
+ssh-ng://there
+$ store info
+Store URL: ssh-ng://there
+Version: 2.34.6
+Trusted: 1
+$ build --impure -f b.nix -L --no-link --print-out-paths multi^*
+these 2 derivations will be built:
+  STORE-dep.drv
+  STORE-multi.drv
+building 'STORE-dep.drv'...
+building 'STORE-multi.drv'...
+multi> hello log
+multi> built
+STORE-multi-dev
+STORE-multi
+  STORE-after.drv
+  STORE-bad.drv
+$ build --impure -f b.nix --no-link --keep-going bad after
+> going wrong
+For full logs, run:
+building 'STORE-bad.drv'...
+error: 'STORE-after.drv' was not built because of the other errors
+error: build of 'STORE-bad.drv^out', 'STORE-after.drv^out' failed
+error: builder for 'STORE-bad.drv' failed with exit code 3;
+last 1 log lines:
+nfcxx nix log STORE-bad.drv
+these 2 derivations will be built:
+  STORE-flat.drv
+  STORE-imp.drv
+  STORE-on.drv
+  STORE-one.drv
+  STORE-text.drv
+  STORE-user.drv
+$ build --impure -f b.nix --no-link --print-out-paths one^* user text flat imp on
+STORE-flat
+STORE-imp
+STORE-on
+STORE-one
+STORE-one-lib
+STORE-text
+STORE-user
+building 'STORE-flat.drv'...
+building 'STORE-imp.drv'...
+building 'STORE-on.drv'...
+building 'STORE-one.drv'...
+building 'STORE-text.drv'...
+building 'STORE-user.drv'...
+these 6 derivations will be built:
+$ build --impure -f b.nix --no-link --rebuild dep
+  STORE-m1.drv
+  STORE-m2.drv
+  STORE-m3.drv
+  STORE-many.drv
+$ build --impure -f b.nix --no-link --dry-run many
+these 4 derivations will be built:
+  STORE-m1.drv
+  STORE-m2.drv
+  STORE-m3.drv
+  STORE-many.drv
+$ build --impure -f b.nix --no-link --max-jobs 3 many
+building 'STORE-m1.drv'...
+building 'STORE-m2.drv'...
+building 'STORE-m3.drv'...
+building 'STORE-many.drv'...
+these 4 derivations will be built:
+$ store add h
+STORE-h
+$ store add --mode flat b.nix
+STORE-b.nix
+$ store add --mode text b.nix
+STORE-b.nix
+$ store add --hash-algo sha512 h
+STORE-h
+$ store sign -k sec STORE-multi-dev
+added 1 signatures
+$ path-info --sigs STORE-multi-dev
+STORE-multi-dev	ultimate KEY
+$ store path-from-hash-part qibdprwcscapcbvja4ff5y5mkyfmj5jy
+STORE-multi-dev
+$ nix-store -q --referrers STORE-multi-dev
+$ nix-store -q --deriver STORE-multi-dev
+STORE-multi.drv
+$ nix-store -q --valid-derivers STORE-multi-dev
+STORE-multi.drv
+$ nix-store -q --references STORE-multi-dev
+STORE-multi
+$ nix-store -q --outputs STORE-multi.drv
+STORE-multi-dev
+STORE-multi
+$ realisation info --impure -f b.nix one
+ID!lib STORE-one-lib
+ID!out STORE-one
+$ store verify --all --no-trust
+$ store optimise
+$ nix-store --verify --check-contents
+copied
+this derivation will be built:
+  STORE-deproot.drv
+building 'STORE-deproot.drv'...
+$ nix-store --gc --print-live
+$ store delete STORE-multi-dev
+1 store paths deleted, 0.0 KiB freed
+$ store gc
+36 store paths deleted
+$ path-info --all
+copying 3 paths...
+copying path 'STORE-dep' to 'ssh-ng://there'...
+copying path 'STORE-multi' to 'ssh-ng://there'...
+copying path 'STORE-multi-dev' to 'ssh-ng://there'...
+4 STORE-many
+x1: exit 0, 0 sockets
+not trusted
+Trusted: 0
+error: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+warning: ignoring the client-specified setting 'require-sigs', because it is a restricted setting and you are not a trusted user
+these 2 derivations will be built:
+  STORE-dep.drv
+  STORE-multi.drv
+building 'STORE-dep.drv'...
+building 'STORE-multi.drv'...
+STORE-multi-dev
+STORE-multi
+x3: exit 0, 0 sockets
+as a builder of stock Nix
+STORE-multi
+STORE-multi-dev
+STORE-one
+STORE-one-lib
+STORE-user
+building 'STORE-dep.drv' on 'ssh-ng://there'...
+building 'STORE-dep.drv'...
+building 'STORE-multi.drv' on 'ssh-ng://there'...
+building 'STORE-multi.drv'...
+building 'STORE-one.drv' on 'ssh-ng://there'...
+building 'STORE-one.drv'...
+building 'STORE-user.drv' on 'ssh-ng://there'...
+building 'STORE-user.drv'...
+end of stock

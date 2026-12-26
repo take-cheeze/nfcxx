@@ -17,11 +17,12 @@ from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc import SoCIORegion, SoCRegion
 from litex.soc.integration.soc_core import SoCMini
 from litex.soc.interconnect import wishbone
-from migen import Cat, ClockDomain, ClockSignal
+from migen import Cat, ClockDomain, ClockSignal, If, Signal
 from veryl_litex import add_kernel, registers_in_pads
 
 kind, out, *kernels = sys.argv[1:]
 sram = int(os.environ.get("SRAM", "0x2000"), 0)
+variant = os.environ.get("CPU_VARIANT", "standard")
 direct = any(kernel.startswith("sdram:") for kernel in kernels)
 if kind == "board":
     from litex_boards.targets import sipeed_tang_nano_20k as target
@@ -46,7 +47,7 @@ if kind == "board":
             def add_sdram(self, *args, **kwargs):
                 super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
     soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=sram,
-                  sys_clk_freq=int(float(os.environ.get("CLOCK", "48")) * 1e6))
+                  sys_clk_freq=int(float(os.environ.get("CLOCK", "48")) * 1e6), cpu_variant=variant)
     if "PADS" in os.environ:
         registers_in_pads(soc.platform, ["serial_tx", "serial_rx", "O_sdram_cke"])
 elif kind == "cpu":
@@ -55,7 +56,7 @@ elif kind == "cpu":
     from litex.soc.integration.soc_core import SoCCore
     pins = [("clk", 0, Pins(1)), ("rst", 0, Pins(1)), ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1)))]
     platform = GowinPlatform("GW2AR-LV18QN88C8/I7", pins, devicename="GW2AR-18C", toolchain="apicula")
-    soc = SoCCore(platform, clk_freq=int(48e6), cpu_type="vexriscv", integrated_rom_size=0x20000, integrated_sram_size=sram,
+    soc = SoCCore(platform, clk_freq=int(48e6), cpu_type="vexriscv", cpu_variant=variant, integrated_rom_size=0x20000, integrated_sram_size=sram,
                   uart_baudrate=3000000)
     soc.cd_sys = ClockDomain()
     soc.comb += [soc.cd_sys.clk.eq(platform.request("clk")), soc.cd_sys.rst.eq(platform.request("rst"))]
@@ -78,6 +79,18 @@ else:
     refuses = wishbone.Interface(data_width=32, address_width=32, addressing="word") # LiteX acknowledges where there is nothing
     soc.comb += refuses.err.eq(refuses.cyc & refuses.stb)
     soc.bus.add_slave("refuses", refuses, SoCRegion(origin=0x50000000, size=0x1000, cached=False))
+if variant == "lite":
+    # Without a data cache the bus's answer goes through the CPU to its next fetch in the same cycle, 17 to 19 ns with the bus's grant and
+    # decoder before it. Here it is a cycle later, from registers.
+    cpu, slow = soc.bus.masters["cpu_bus1"], wishbone.Interface(data_width=32, address_width=32, addressing="word")
+    answered = Signal()
+    soc.comb += [getattr(slow, n).eq(getattr(cpu, n)) for n in ("adr", "dat_w", "sel", "we", "cti", "bte")]
+    soc.comb += [slow.cyc.eq(cpu.cyc & ~answered), slow.stb.eq(cpu.stb & ~answered), answered.eq(cpu.ack | cpu.err)]
+    soc.sync += [
+        cpu.ack.eq(slow.cyc & slow.stb & slow.ack), cpu.err.eq(slow.cyc & slow.stb & slow.err),
+        If(slow.ack, cpu.dat_r.eq(slow.dat_r)),
+    ]
+    soc.bus.masters["cpu_bus1"] = slow
 added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
 window, overlap = {"conv": "feature"}, {"conv": "out", "chain": "out"}
 for kernel in kernels:

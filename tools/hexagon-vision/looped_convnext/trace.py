@@ -21,7 +21,7 @@ def main():
     t = (t - t.min()) / 19.2  # us
     tt, tj = t[:len(tasks)], t[len(tasks):]
     end = t.max()
-    print("%.0f us; HVX tasks busy %.0f of %.0f thread-us, HMX busy %.0f us" % (end, np.ptp(tt, 1).sum(), 3 * end, np.ptp(tj, 1).sum()))
+    print("%.0f us; HVX tasks busy %.0f of %.0f thread-us (the matrix thread's included), HMX busy %.0f us" % (end, np.ptp(tt, 1).sum(), 4 * end, np.ptp(tj, 1).sum()))
     busy, count = collections.Counter(), collections.Counter()
     for k, (a, b) in zip(tasks, tt):
         busy[k[1], KINDS[k[0]]] += b - a

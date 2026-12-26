@@ -21,6 +21,7 @@ LEAN_PATH="$LEAN_PATH_LIB" lean RealAOT.lean -c aot.c || { echo "FAIL: aot C"; e
 tc=$(lean --print-prefix)
 cc -O2 -DNDEBUG -o "$work/aot" "$work/aot.c" -I"$tc/include" -L"$tc/lib/lean" -lleanshared -Wl,-rpath,"$tc/lib/lean" -lpthread -lm || exit 1
 fail=0
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")} || exit 1
 for w in tree list acc; do
   # ours: the lowering of the dump (the same build recipe as the lower/run.sh suite)
   lcnf="$work/$w.lcnf"
@@ -35,7 +36,7 @@ for w in tree list acc; do
   fi
   "$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null && ruby_yjit="--yjit"
   "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$w.ir" > "$work/$w.ssa" && \
-    "${QBE:-$root/build/qbe/qbe}" "$work/$w.ssa" > "$work/$w.s" && \
+    "$qbe" "$work/$w.ssa" > "$work/$w.s" && \
     cc -O2 -c -DLEANRT_HAVE_GMP -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c" && \
     cc -O2 -pthread -DLEANRT_HAVE_GMP -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" && \
     cc -rdynamic -o "$work/$w.bin" "$work/$w.s" "$work/leanrt.o" "$work/driver.o" -lgmp -ldl -pthread -lm || { echo "FAIL: build $w"; fail=1; continue; }

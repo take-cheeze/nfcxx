@@ -1,7 +1,7 @@
 name: Toolchain
 description: >
-  Install the build tools, set up sccache, and provide build/edg (the EDG front end) and, optionally, build/qbe
-  and build/pathb-ldrt. Each is restored from the Actions cache when its inputs are unchanged and built
+  Install the build tools, set up sccache, and provide build/edg (the EDG front end) and Path B's code
+  generator (build/pathb-cg, with build/pathb-ldrt). Each is restored from the Actions cache when its inputs are unchanged and built
   otherwise, so one workflow run (or one push) pays for the build and every other job and workflow reuses it. The
   caller sets SCCACHE_GHA_ENABLED and CMAKE_*_COMPILER_LAUNCHER, as before.
 
@@ -12,8 +12,8 @@ inputs:
   packages:
     description: Extra apt packages, space separated.
     default: ""
-  qbe:
-    description: Also provide QBE (scripts/setup-qbe.sh).
+  pathb-cg:
+    description: Provide Path B's code generator (scripts/pathb-cg.rb; needs ruby).
     default: "true"
 
 runs:
@@ -48,8 +48,9 @@ runs:
       id: key
       shell: bash
       run: |
-        echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh') }}" >> "$GITHUB_OUTPUT"
-        echo "qbe=$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-*.patch', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
+        echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
+        # (the compiler too: the drivers' compiled helpers record a digest of the executable)
+        echo "cg=$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')-${{ hashFiles('tools/pathb-cg/**', 'scripts/pathb-cg.rb', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
 
     - name: Restore the EDG front end
       id: edg
@@ -65,17 +66,20 @@ runs:
       shell: bash
       run: scripts/setup-edg.sh
 
-    - name: Restore QBE
-      id: qbe
-      if: inputs.qbe == 'true'
+    - name: Restore Path B's code generator
+      id: cg
+      if: inputs.pathb-cg == 'true'
       uses: actions/cache@v6
       with:
         path: |
-          build/qbe
+          build/pathb-cg
           build/pathb-ldrt
-        key: ${{ inputs.cache-prefix }}qbe-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.qbe }}
+        key: ${{ inputs.cache-prefix }}pathb-cg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.cg }}
 
-    - name: Build QBE
-      if: inputs.qbe == 'true' && steps.qbe.outputs.cache-hit != 'true'
+    # (a restored one is these sources' build, but older than the checkout's files)
+    - name: Build Path B's code generator
+      if: inputs.pathb-cg == 'true'
       shell: bash
-      run: scripts/setup-qbe.sh
+      run: |
+        [ ! -f build/pathb-cg/pathb-cg ] || touch build/pathb-cg/pathb-cg
+        ruby scripts/pathb-cg.rb

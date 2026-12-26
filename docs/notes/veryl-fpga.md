@@ -88,11 +88,13 @@ With `dma="sdram"` the copies use a port of their own to LiteDRAM: the same regi
 in `main_ram` (elsewhere is status 3), its data has to be 32 bits a cycle, and the SoC must have no L2 cache
 (`add_sdram(l2_cache_size=0)`), as the copies would go behind its back. LiteX gives this board a write-back L2 of 128 bytes. Over
 the bus every fourth word misses in it, and a line that is about to be overwritten is read first: 512 bytes to and from the
-SDRAM take about 940 cycles. Over the port they take about 190. LiteX's options for bursts in the L2 save only 20 of the 940.
+SDRAM take about 940 cycles. Over the port they take about 190. LiteX's options for bursts in the L2 save only 20 of the 940. The requests
+go to the port through a buffer of one, so that LiteDRAM's grant does not come back into the copier in the same cycle.
 
 With `overlap="out"` as well, for a kernel that only writes the memory `out` and only reads its others, the copies for the runs before and
 after go on while the kernel runs. Each memory then has one port for the kernel and one for the copier, in as many block RAMs as before, and
-none for the CPU: the kernel's memories are not on the bus.
+none for the CPU: the kernel's memories are not on the bus. A memory the kernel reads, of 512 rows or less, is in block RAMs 32 bits wide,
+which hold 512 rows of that; the others are in ones of 16 bits, with a write enable for each byte. Rows may have up to 512 bits.
 
 ```
 while (!conv_ready_read()) {}       // the registers are free: the run before has begun

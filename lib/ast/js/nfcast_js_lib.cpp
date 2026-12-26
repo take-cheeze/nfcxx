@@ -175,7 +175,7 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
   // What the object refuses: a new property when it is not extensible, a change to a non-configurable one.
   bool no = false;
   if (typed) {
-    no = !have || accessor || (fl & P_ALL) != (old & P_ALL);
+    no = !have || accessor || (fl & P_DATA) != (old & P_DATA);
     if (!no && !(old & P_WRITABLE)) no = has_value && !same_value(value, cur);
     else if (!no) return !has_value || ta_put_index(I, o, k.index, value);
     if (!no) return true;
@@ -351,14 +351,14 @@ bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out) {
   if (!r) return true;
   Object* d = I.new_object();
   if (r == 2) {
-    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
-    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_DATA);
+    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_DATA);
   } else {
-    I.add_prop(d, I.a_value, v, P_ALL);
-    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_ALL);
+    I.add_prop(d, I.a_value, v, P_DATA);
+    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_DATA);
   }
-  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_ALL);
-  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_ALL);
+  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_DATA);
+  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_DATA);
   out = ov(d);
   return true;
 }
@@ -596,7 +596,7 @@ FN(function_bind) {
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
   if (!target->materialized && !target->is_proxy) {
     f->length = std::max(0, target->length - std::max(0, a.argc - 1));
-    f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
+    f->name = I.new_str(u"bound " + (target->name ? target->name->s.str() : std::u16string()));
     return NRes::ret(ov(f));
   }
   double len = 0;
@@ -606,7 +606,7 @@ FN(function_bind) {
   if (have) TRY(I.get(a.this_val, I.a_length, own));
   if (have && own.t == T_NUM && own.n == own.n) len = std::max(0.0, std::trunc(own.n) - std::max(0, a.argc - 1));
   TRY(I.get(a.this_val, I.a_name, name));
-  f->name = I.new_str(u"bound " + (name.t == T_STR ? as_str(name)->s.get() : std::u16string()));
+  f->name = I.new_str(u"bound " + (name.t == T_STR ? as_str(name)->s.str() : std::u16string()));
   I.materialize(f);
   I.set_data(f, "length", Value::number(len), P_CONFIG);
   return NRes::ret(ov(f));
@@ -1007,8 +1007,8 @@ FN(iter_next_fn) {
   bool done;
   TRY(I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done));
   Object* r = I.new_object();
-  I.add_prop(r, I.a_value, v, P_ALL);
-  I.add_prop(r, I.a_done, Value::boolean(done), P_ALL);
+  I.add_prop(r, I.a_value, v, P_DATA);
+  I.add_prop(r, I.a_done, Value::boolean(done), P_DATA);
   return NRes::ret(ov(r));
 }
 

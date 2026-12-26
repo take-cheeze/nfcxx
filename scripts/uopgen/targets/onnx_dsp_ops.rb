@@ -98,6 +98,22 @@ module UopGen
       static inline vf vmaxall(vf v) { FOLD(v, VMAX); return v; }
     C
 
+    # around a kernel (and its helpers, which are not inlined into it otherwise) that uses IEEE dot products (Q6_Vsf_vdmpyacc)
+    IEEE_ON = "#pragma clang attribute push(__attribute__((target(\"hvx-ieee-fp\"))), apply_to = function)\n"
+    IEEE_OFF = "#pragma clang attribute pop\n"
+
+    # DDR -> L2, a row of len floats ahead (short rows: 8 KB of them at a time), for kernels over n floats, more than the L2 keeps;
+    # "" for others. The thread's first rows are fetched too
+    def self.next_row(ptr, len, n)
+      return "" if n * 4 < 256 * 1024 || !(len * 4).between?(128, 32_640) || n % len != 0
+
+      g = [8192 / (len * 4), 1].max
+      box = "(128ull << 32) | (128ull << 16) | #{(g * len * 4 + 127) / 128}ull"
+      at = g == 1 ? "" : "(u - lo) % #{g} == 0 && "
+      "if (u == lo) __asm__ volatile(\"l2fetch(%0, %1)\" ::\"r\"(#{ptr}), \"r\"(#{box}));\n" \
+        "if (#{at}u + #{g} < hi) __asm__ volatile(\"l2fetch(%0, %1)\" ::\"r\"(#{ptr} + #{g * len}), \"r\"(#{box}));"
+    end
+
     def self.fmt(x)
       x = x.to_f
       return(x.positive? ? "__builtin_inff()" : "-__builtin_inff()") if x.infinite?
@@ -115,7 +131,7 @@ module UopGen
 
     # a kernel's source: the prelude, `noinline` signature over its buffers (out first, then the core id when threaded) and
     # a loop over this thread's units u (`unit` is the C of one unit); the name gets the hash of the source
-    def self.kernel(base, params, units, unit, threads: 0, pre: "")
+    def self.kernel(base, params, units, unit, threads: 0, pre: "", more: "", ieee: false)
       sig = params.each_with_index.map do |(ty, n), j|
         "#{ty}* restrict __attribute__((align_value(4))) data#{j}_#{n}"
       end
@@ -127,7 +143,7 @@ module UopGen
                 "  const int lo = 0, hi = #{units};\n"
               end
       body = "#{pre}#{range}  for (int u = lo; u < hi; u++) {\n#{unit.gsub(/^/, "    ")}\n  }\n"
-      core = "#{PRELUDE}\n__attribute__((noinline)) void KNAME(#{sig.join(", ")}) {\n#{body}}\n"
+      core = "#{ieee ? PRELUDE.sub("typedef float vf ", "#{IEEE_ON}typedef float vf ") : PRELUDE}#{more}\n__attribute__((noinline)) void KNAME(#{sig.join(", ")}) {\n#{body}}\n#{IEEE_OFF if ieee}"
       name = "#{base}_#{Digest::SHA256.hexdigest(core)[0, 8]}"
       [name, core.sub("KNAME", name), threads]
     end
@@ -169,7 +185,7 @@ module UopGen
 
     # ***** elementwise expressions *****
     # expr: a tree [:in, j] | [:const, x] | [:acc] (a matmul's accumulator) | [op, a, b] / [op, a] over op in :add :sub :mul
-    # :div :neg :sigmoid
+    # :div :neg :sigmoid :exp :erf
 
     # the expression as HVX qf32 arithmetic: [C, form], form :sf (an IEEE vector) or :qf (qf32); the operations convert only
     # where an operation needs IEEE input (exp's argument, the reciprocal's estimate). loads: vf expressions (IEEE), :acc a qf32
@@ -214,10 +230,32 @@ module UopGen
         [fa == :sf ? "sneg(#{a})" : "Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_vzero(), #{a})", fa]
       when :sigmoid
         a, fa = sub.(e[1])
-        ["qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(qexp_s(sneg(#{ss.(a, fa)})), qsplat(1.0f)))", :qf]
+        # (within e^-80 .. e^80: qrecip_q's estimate for a number past 2^126 is a negative one)
+        ["qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(qexp_s((HVX_Vector)__builtin_elementwise_max(__builtin_elementwise_min((vf)sneg(#{ss.(a, fa)}), vsplat(80.0f)), vsplat(-80.0f))), qsplat(1.0f)))", :qf]
+      when :exp then ["qexp_s(#{ss.(*sub.(e[1]))})", :qf]
+      when :erf then ["qerf_s(#{ss.(*sub.(e[1]))})", :sf]
       else raise Error, "elementwise op #{e[0]}"
       end
     end
+
+    # erf (Abramowitz and Stegun 7.1.26: within 1.5e-7): 1 - t p(t) exp(-x^2), t = 1 / (1 + 0.3275911 |x|), with x's sign
+    ERF = <<~C
+      static inline HVX_Vector qerf_s(HVX_Vector x) {
+        const HVX_Vector sign = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000)), a = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF));
+        const HVX_Vector t = s_of(qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(a, qsplat(0.3275911f)), qsplat(1.0f))));
+        HVX_Vector p = q_of(qsplat(1.061405429f));
+        p = QMAC(p, t, -1.453152027f);
+        p = QMAC(p, t, 1.421413741f);
+        p = QMAC(p, t, -0.284496736f);
+        p = QMAC(p, t, 0.254829592f);
+        const HVX_Vector e = s_of(qexp_s(sneg(s_of(Q6_Vqf32_vmpy_VsfVsf(a, a)))));
+        const HVX_Vector r = s_of(Q6_Vqf32_vmpy_VsfVsf(s_of(Q6_Vqf32_vmpy_VsfVsf(s_of(p), t)), e));
+        return Q6_V_vxor_VV(s_of(Q6_Vqf32_vsub_VsfVsf(qsplat(1.0f), r)), sign);
+      }
+    C
+
+    # the C an expression needs beside PRELUDE (which stays the fork's)
+    def self.uses_more(e) = e.flatten.include?(:erf) ? ERF : ""
 
     # q_expr's value as a vf (IEEE)
     def self.vf_expr(e, loads)
@@ -240,6 +278,7 @@ module UopGen
       unit << "float* o = data0_#{n} + #{offset_c("u", outer, ost)};\n"
       if vec
         loads = ins.each_index.map { |j| st[j].last.to_i.zero? ? "vsplat(in#{j}[0])" : "LD(in#{j} + k)" }
+        ins.each_index { |j| unit << next_row("in#{j}", inner, n) << "\n" if ins[j] == out }
         # unrolled: one vector's exp / reciprocal is a long dependent chain of qf32 ops, and four independent ones interleave
         unit << "#pragma clang loop unroll_count(4)\n" if (inner % 128).zero?
         unit << "for (int k = 0; k < #{inner}; k += 32) ST(o + k, #{vf_expr(expr, loads)});"
@@ -248,7 +287,7 @@ module UopGen
         unit << "for (int k = 0; k < #{inner}; k++) o[k] = #{vf_expr(expr, loads)}[0];"
       end
       kernel("nx_ew_#{out.join("x")}", [["float", n], *ins.map { |s| ["float", s.reduce(1, :*)] }], units, unit,
-             threads: threads(units, n))
+             threads: threads(units, n), more: uses_more(expr))
     end
 
     # out = expr(inputs) with fp16 rows in and out: input j's row u is len elements at starts[j] of a row of pitches[j] (a Split's
@@ -284,6 +323,7 @@ module UopGen
       unit = <<~C.chomp
         const float* x = data1_#{n} + u * #{len};
         float* y = data0_#{n} + u * #{len};
+        #{next_row("x", len, n)}
         vf acc = vsplat(0.0f);
         for (int k = 0; k < #{len}; k += 32) { vf v = LD(x + k); acc += v * v; }
         vf s = vrsqrt(vsum(acc) * vsplat(#{fmt(1.0 / len)}) + vsplat(#{fmt(eps)}));
@@ -477,6 +517,180 @@ module UopGen
       C
       kernel("nx_attention_#{groups}x#{m}x#{n}x#{d}", [["float", no], ["float", na], ["float", nk], ["float", nmask], ["float", nv],
                                                       ["float", stride * h * n]], stride, unit, threads: nt)
+    end
+
+    # ***** fp16 KV caches (OnnxDSP.capture kv16: true) *****
+    # The caches' own layouts, so that Q6_Vsf_vdmpyacc (each float32 lane += two fp16 products) reads them as they lie:
+    #   keys   [g, n / 32, k / 2, 32, 2]: a block of 32 slots' keys is k / 2 vectors back to back, a lane one slot's components 2i, 2i + 1
+    #   values [g, n / 2, d, 2]: two neighbouring slots' value vectors, interleaved
+    # An all-zero cache is all zeros in either layout. The dot product needs the compiler's hvx-ieee-fp, which changes what plain
+    # float vector operators compile to (and breaks the other kernels): on for this kernel alone, which uses intrinsics instead.
+    KV16_PRE = <<~C
+      #define DMAC(acc, a, b) (acc = Q6_Vsf_vdmpyacc_VsfVhfVhf(acc, a, b))
+      #define MULS(a, b) s_of(Q6_Vqf32_vmpy_VsfVsf((HVX_Vector)(a), b))
+      /* 64 floats -> fp16, in order; and two vectors' lanes interleaved */
+      static inline HVX_Vector hf_pair(HVX_Vector even, HVX_Vector odd) { return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q_of(odd), q_of(even))); }
+      static inline HVX_Vector hf_of(HVX_Vector a, HVX_Vector b) { HVX_VectorPair w = Q6_W_vdeal_VVR(b, a, -4); return hf_pair(Q6_V_lo_W(w), Q6_V_hi_W(w)); }
+    C
+
+    # the new rows' keys x [g, ni, k] into the key cache at slots idx [ni]
+    def self.kv16_put_keys(g, k, n, ni)
+      raise Error, "fp16 key cache: #{k} components (% 64), #{n} slots (% 32)" unless (k % 64).zero? && (n % 32).zero?
+
+      unit = <<~C.chomp
+        unsigned* d = (unsigned*)data0_#{g * k * n} + u * #{n * k / 2};
+        const float* x = data2_#{g * ni * k} + u * #{ni * k};
+        unsigned h[#{k / 2}] __attribute__((aligned(128)));
+        for (int r = 0; r < #{ni}; r++) {
+          int i = (int)data1_#{ni}[r];
+          if (i < 0) i += #{n};
+          unsigned* t = d + (i >> 5) * #{16 * k} + (i & 31);
+          if (r + 1 < #{ni}) { int j = (int)data1_#{ni}[r + 1]; if (j < 0) j += #{n};
+            __asm__ volatile("l2fetch(%0, %1)" ::"r"(d + (j >> 5) * #{16 * k}), "r"(#{(128 << 16) | (128 << 8) | (k / 2)})); }
+          for (int c = 0; c < #{k}; c += 64) *(HVX_Vector*)(h + c / 2) = hf_of((HVX_Vector)LD(x + r * #{k} + c), (HVX_Vector)LD(x + r * #{k} + c + 32));
+          for (int c = 0; c < #{k / 2}; c++) t[c * 32] = h[c];
+        }
+      C
+      kernel("nx_kv16_keys_#{g}x#{ni}x#{k}", [["float", g * k * n], ["long long", ni], ["float", g * ni * k]], g, unit, threads: threads(g, g * ni * k), more: KV16_PRE)
+    end
+
+    # the new rows' values x [g, ni, d] into the value cache at slots idx [ni]
+    def self.kv16_put_values(g, n, d, ni)
+      raise Error, "fp16 value cache: #{d} components (% 32), #{n} slots (% 2)" unless (d % 32).zero? && n.even?
+
+      unit = <<~C.chomp
+        const HVX_VectorPred lo = Q6_Q_vand_VR(Q6_V_vsplat_R(0x0000ffff), 0x01010101);
+        HVX_Vector* v = (HVX_Vector*)((short*)data0_#{g * n * d} + u * #{n * d});
+        const float* x = data2_#{g * ni * d} + u * #{ni * d};
+        for (int r = 0; r < #{ni}; r++) {
+          int i = (int)data1_#{ni}[r];
+          if (i < 0) i += #{n};
+          HVX_Vector* t = v + (i >> 1) * #{d / 32};
+          for (int c = 0; c < #{d / 32}; c++) {
+            const HVX_Vector a = (HVX_Vector)LD(x + r * #{d} + 32 * c), h = hf_pair(a, a);
+            t[c] = (i & 1) ? Q6_V_vmux_QVV(lo, t[c], h) : Q6_V_vmux_QVV(lo, h, t[c]);
+          }
+        }
+      C
+      kernel("nx_kv16_values_#{g}x#{ni}x#{d}", [["float", g * n * d], ["long long", ni], ["float", g * ni * d]], g, unit, threads: threads(g, g * ni * d), more: KV16_PRE)
+    end
+
+    # attention_rows over fp16 caches: a tile is one mask row's h query heads over that row's open blocks
+    def self.attention_kv16(groups, m, mr, k, n, d, scale)
+      h = attention_by_row(m, mr, n)
+      raise Error, "fp16 caches: #{m} query rows over #{mr} mask rows and #{n} slots (512 or more, 2 to 8 query heads a key head)" unless h
+      raise Error, "fp16 caches: #{k} key and #{d} value components (% 64)" unless (k % 64).zero? && (d % 64).zero? && (n % 32).zero?
+
+      nb = n / 32
+      nt = threads(mr, THREAD_MIN)
+      stride = [nt, 1].max
+      na, nk, nmask, nv, no = groups * m * k, groups * k * n, mr * n, groups * n * d, groups * m * d
+      cv = 2
+      ind = ->(text, sp) { text.gsub(/^/, " " * sp).lstrip }
+      acc = ->(c) { (0...h).flat_map { |r| (0...c).map { |j| "c#{r}_#{j} = Q6_V_vzero()" } }.join(", ") }
+      scores = lambda do |bs|
+        fma = (0...h).map { |r| "{ const HVX_Vector a = Q6_V_vsplat_R(Q[#{r * k / 2} + kk]); #{(0...bs).map { |j| "DMAC(c#{r}_#{j}, a, b#{j});" }.join(" ")} }" }
+        out = (0...h).flat_map do |r|
+          (0...bs).map { |j| "S[#{r * nb} + e + #{j}] = (vf)s_of(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c#{r}_#{j}, sc), m#{j}));" }
+        end
+        <<~C.chomp
+          const HVX_Vector #{(0...bs).map { |j| "*B#{j} = B + bl[e + #{j}] * #{k / 2}" }.join(", ")};
+          const HVX_Vector #{(0...bs).map { |j| "m#{j} = (HVX_Vector)LD(M + bl[e + #{j}] * 32)" }.join(", ")};
+          HVX_Vector #{acc.(bs)};
+          for (int kk = 0; kk < #{k / 2}; kk++) {
+            const HVX_Vector #{(0...bs).map { |j| "b#{j} = B#{j}[kk]" }.join(", ")};
+            #{fma.join("
+  ")}
+          }
+          #{out.join("
+")}
+        C
+      end
+      pv = (0...h).map { |r| "{ const HVX_Vector a = Q6_V_vsplat_R(P[#{r * nb * 16} + e * 16 + j]); #{(0...cv).map { |q| "DMAC(c#{r}_#{q}, a, v#{q});" }.join(" ")} }" }
+      pst = (0...h).flat_map { |r| (0...cv).map { |q| "ST(O + #{r * mr * d} + dc * 32 + #{32 * q}, (vf)c#{r}_#{q});" } }
+      unit = <<~C.chomp
+        const HVX_Vector sc = qsplat(#{format("%.9gf", scale)});
+        const HVX_VectorPred last = Q6_Q_not_Q(Q6_Q_vsetq_R(124)); /* lane 31 */
+        for (int r0 = u; r0 < #{mr}; r0 += #{stride}) {
+          const float* M = data3_#{nmask} + r0 * #{n};
+          vf* S = (vf*)(data5_#{stride * h * n} + u * #{h * n});
+          int* P = (int*)S; /* (the softmax weights' fp16 pairs take the scores' place) */
+          int Q[#{h * k / 2}] __attribute__((aligned(128)));
+          if (r0 == u) __asm__ volatile("l2fetch(%0, %1)" ::"r"(M), "r"(#{(128 << 16) | (128 << 8) | nb}));
+          if (r0 + #{stride} < #{mr}) __asm__ volatile("l2fetch(%0, %1)" ::"r"(M + #{stride * n}), "r"(#{(128 << 16) | (128 << 8) | nb}));
+          int bl[#{nb}], nl = 0;
+          /* (32 blocks' maxima shifted into one vector: reading a scalar back waits for the vector store, once per 32) */
+          for (int b = 0; b < #{nb}; b += 32) {
+            const int c = #{nb} - b < 32 ? #{nb} - b : 32;
+            HVX_Vector top = Q6_V_vzero();
+            for (int i = 0; i < c; i++) top = Q6_V_valign_VVI(top, top, 4), top = Q6_V_vmux_QVV(last, (HVX_Vector)vmaxall((vf)LD(M + 32 * (b + i))), top);
+            float x[32] __attribute__((aligned(128)));
+            *(HVX_Vector*)x = top;
+            for (int i = 0; i < c; i++) { bl[nl] = b + i; nl += x[32 - c + i] > -1e6f; }
+          }
+          if (nl == 0) for (; nl < #{nb}; nl++) bl[nl] = nl;
+          /* the open blocks of a cache (each block's vectors lie back to back) to the L2, run by run */
+          #define FETCH(p, vecs) do { \
+            for (int e = 0, w; e < nl; e += w) { \
+              for (w = 1; e + w < nl && bl[e + w] == bl[e] + w; w++) {} \
+              const unsigned long long bx = (128ull << 32) | (128ull << 16) | (unsigned)(w * (vecs)); \
+              __asm__ volatile("l2fetch(%0, %1)" ::"r"((p) + bl[e] * (vecs)), "r"(bx)); \
+            } } while (0)
+          for (int g = 0; g < #{groups}; g++) {
+            const HVX_Vector* B = (const HVX_Vector*)data2_#{nk} + g * #{n * k / 64};
+            const HVX_Vector* V = (const HVX_Vector*)data4_#{nv} + g * #{n * d / 64};
+            const float* A = data1_#{na} + g * #{m * k} + r0 * #{k};
+            float* O = data0_#{no} + g * #{m * d} + r0 * #{d};
+            FETCH(B, #{k / 2});
+            for (int r = 0; r < #{h}; r++)
+              for (int c = 0; c < #{k}; c += 64)
+                *(HVX_Vector*)(Q + r * #{k / 2} + c / 2) = hf_of((HVX_Vector)LD(A + r * #{mr * k} + c), (HVX_Vector)LD(A + r * #{mr * k} + c + 32));
+            int e = 0;
+            for (; e + 2 <= nl; e += 2) {
+              #{ind.(scores.(2), 6)}
+            }
+            for (; e < nl; e++) {
+              #{ind.(scores.(1), 6)}
+            }
+            FETCH(V, #{d / 2});
+            for (int r = 0; r < #{h}; r++) {
+              vf* s = S + r * #{nb};
+              vf mx = s[0];
+              for (int b = 1; b < nl; b++) mx = VMAX(mx, s[b]);
+              mx = vmaxall(mx);
+              HVX_Vector acc = Q6_V_vzero();
+              for (int b = 0; b < nl; b++) {
+                s[b] = (vf)s_of(qexp_s(s_of(Q6_Vqf32_vsub_VsfVsf((HVX_Vector)s[b], (HVX_Vector)mx))));
+                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, (HVX_Vector)s[b]);
+              }
+              for (int w = 64; w >= 4; w >>= 1) acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, w));
+              const HVX_Vector inv = s_of(qrecip_q(acc));
+              HVX_Vector* p = (HVX_Vector*)(P + r * #{nb * 16});
+              for (int b = 0; b < nl; b += 2) {
+                const HVX_Vector y = hf_of(MULS(s[b], inv), b + 1 < nl ? MULS(s[b + 1], inv) : Q6_V_vzero());
+                p[b / 2] = y;
+              }
+            }
+            for (int dc = 0; dc < #{d / 32}; dc += #{cv}) {
+              HVX_Vector #{acc.(cv)};
+              for (e = 0; e < nl; e++) {
+                const HVX_Vector* vb = V + bl[e] * #{d / 2} + dc;
+                for (int j = 0; j < 16; j++) {
+                  const HVX_Vector #{(0...cv).map { |q| "v#{q} = vb[j * #{d / 32} + #{q}]" }.join(", ")};
+                  #{pv.join("
+        ")}
+                }
+              }
+              #{pst.join("
+      ")}
+            }
+          }
+          #undef FETCH
+        }
+      C
+      kernel("nx_attention_kv16_#{groups}x#{m}x#{n}x#{d}", [["float", no], ["float", na], ["float", nk], ["float", nmask], ["float", nv],
+                                                           ["float", stride * h * n]], stride, unit, threads: nt,
+             more: KV16_PRE, ieee: true)
     end
 
     def self.attention(groups, m, mr, k, n, d, scale, aligned: {})
@@ -807,6 +1021,12 @@ module UopGen
     # v68's qf32 add / subtract and the conversion back to IEEE are not exact: x + 0 comes back a unit in the last place off
     # (-1 -> -0.9999999, 1 -> 1.0000001), and truncation would then turn -1 (a padding row's position) into 0 and a token id
     # 59581 into 59580. So a value within 8 units in the last place of an integer is that integer; others truncate.
+    # Gather of single floats from a list of nrow (indices clamped to it, as above)
+    def self.gather_floats(nidx, nrow)
+      unit = "long long i = data2_#{nidx}[u];\ndata0_#{nidx}[u] = data1_#{nrow}[i < 0 ? 0 : i >= #{nrow} ? #{nrow - 1} : i];"
+      kernel("nx_gather_#{nidx}of#{nrow}", [["float", nidx], ["float", nrow], ["long long", nidx]], nidx, unit)
+    end
+
     def self.cast_f32_i64(n)
       kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, <<~C.chomp)
         const float x = data1_#{n}[u], r = __builtin_rintf(x);

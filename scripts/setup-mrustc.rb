@@ -3,10 +3,11 @@
 # Rebuild when the pinned source tree changes. MRUSTC_REPO overrides the fork URL.
 #   FORCE=1        rebuild the compiler and the library
 #   PARLEVEL=<n>   parallel jobs (default: the number of CPUs)
-#   MRUSTC_SEED=0  leave what a machine's first build makes to that build (scripts/seed-mrustc.rb, which needs QBE)
+#   MRUSTC_SEED=0  leave what a machine's first build makes to that build (scripts/seed-mrustc.rb, which needs tools/pathb-cg)
 # Needs the mrustc build dependencies: a C++14 compiler, GNU make, patch, curl, pkg-config and libz (see its README).
 require "etc"
 require "fileutils"
+require_relative "pathb-cg"
 
 $stdout.sync = true
 root = File.expand_path("..", File.dirname(__FILE__))
@@ -36,7 +37,7 @@ helpers = lambda do
   session = "#{root}/scripts/setup-mrustc-session.sh"
   if RUBY_PLATFORM.include?("linux") && File.executable?(session) && File.file?("#{src}/.obj/main.o")
     system(session) || warn("setup-mrustc: mrustc-session build skipped")
-    if ENV["MRUSTC_SEED"] != "0" && File.executable?(ENV.fetch("NFCXX_QBE", "#{root}/build/qbe/qbe"))
+    if ENV["MRUSTC_SEED"] != "0" && PathbCg.build
       system("ruby", "#{root}/scripts/seed-mrustc.rb") || warn("setup-mrustc: the first build of a program will take longer")
     end
   end

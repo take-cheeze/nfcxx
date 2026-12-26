@@ -15,7 +15,7 @@
 #   - the cache: one entry per IR, a directory another user could write to is refused (the program runs interpreted);
 #   - several modules in one runtime, loaded at run time through the mruby API (multi.sh).
 # NFCAST_RB_ONLY=PATTERN runs only the lower programs whose name matches the shell pattern. Exit 77 (skip) without mrbc_rb
-# (Prism; run under bundle exec), QBE or the mruby tool.
+# (Prism; run under bundle exec) or the mruby tool.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # mrbc_rb, unless MRBC names another mrbc: the value programs are compiled up front by bin/mrbc_rb_batch (see "precompile")
@@ -23,9 +23,9 @@ mrbc_batch=
 [ -z "${MRBC:-}" ] && mrbc_batch=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb_batch
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
-QBE=${QBE:-$root/build/qbe/qbe}
+QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if [ ! -x "$MRBC" ] || [ ! -x "$QBE" ] || [ ! -x "$root/build/mruby-tool/bin/mruby" ]; then
-  echo "nfcast-rb: skipped (needs mrbc_rb, QBE at $QBE and the mruby tool)"
+  echo "nfcast-rb: skipped (needs mrbc_rb, a code generator at $QBE and the mruby tool)"
   exit 77
 fi
 export QBE

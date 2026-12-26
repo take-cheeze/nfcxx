@@ -4,7 +4,8 @@
 # an ONNX model onnxsim has simplified (int4 weights as com.microsoft::MatMulNBits: onnxsim.fuse_dequantize_matmul_nbits) ->
 # a standalone DSP program, packed as a `tghx-<arch>` artifact for onnx-remote-hexagon-worker.
 #
-#   compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx]
+#   compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx] [--kv16]
+#   (--kv16: the KV caches in fp16 and in the attention kernel's own layout; the host may only send them as zeros, or empty)
 #   (--keep-hmx: VTCM and the HMX context stay acquired between runs; only for a program the worker runs alone)
 #
 # scripts/uopgen/targets/onnx_dsp.rb builds the kernel calls, dsp_graph.rb emits them and builds the FastRPC skel. Needs
@@ -17,6 +18,7 @@ require_relative "../../../scripts/uopgen/targets/onnx_dsp"
 arch = "v68"
 keep = nil
 keep_hmx = false
+kv16 = false
 args = []
 it = ARGV.each
 loop do
@@ -25,16 +27,17 @@ loop do
   when "--arch" then arch = it.next
   when "--keep" then keep = it.next
   when "--keep-hmx" then keep_hmx = true
+  when "--kv16" then kv16 = true
   else args << a
   end
 end
-abort "usage: compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx]" unless [2, 3].include?(args.size)
+abort "usage: compile_nfcxx.rb INPUT.onnx OUTPUT.tghx [MANIFEST.json] [--arch v68] [--keep DIR] [--keep-hmx] [--kv16]" unless [2, 3].include?(args.size)
 input, output, manifest = args
 
 work = keep || Dir.mktmpdir("nfcxx-dsp-", ENV.fetch("TMPDIR", "/tmp"))
 begin
   FileUtils.mkdir_p(work)
-  info = UopGen::OnnxDSP.compile(input, output, work, arch: arch, keep_hmx: keep_hmx)
+  info = UopGen::OnnxDSP.compile(input, output, work, arch: arch, keep_hmx: keep_hmx, kv16: kv16)
   warn "emitted #{info[:calls]} calls (#{info[:threaded_calls]} threaded), #{info[:kernels]} kernels, hmx=#{info[:hmx]}, " \
        "#{(info[:blob] / 1e6).round(1)} MB weights -> #{output} (#{(File.size(output) / 1e6).round(1)} MB)"
   if manifest
@@ -50,7 +53,7 @@ begin
                      "weights_bytes" => info[:blob], "scratch_bytes" => info[:scratch] }
     ))
   end
-rescue UopGen::OnnxDSP::Error, UopGen::OnnxModel::Error => e
+rescue UopGen::OnnxDSP::Error, UopGen::OnnxDSPOps::Error, UopGen::OnnxDSPConv::Error, UopGen::OnnxModel::Error => e
   abort "compile_nfcxx: #{e.message}"
 ensure
   FileUtils.rm_rf(work) unless keep

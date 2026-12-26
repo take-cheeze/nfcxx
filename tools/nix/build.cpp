@@ -1,10 +1,12 @@
 #include "build.hpp"
 #include "storecmd.hpp"
+#include "web.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <lzma.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -24,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -31,7 +34,7 @@
 #include <unordered_map>
 
 // --- decompression ---
-std::atomic<bool> builderFailed;
+std::atomic<int> builderFailed;
 
 namespace {
 struct Reader {
@@ -125,6 +128,7 @@ struct NarInfo {
   PathInfo info;
   Str cache, url, compression;
   uint64_t fileSize = 0;
+  Str fileHash;
 };
 std::unordered_map<Str, std::optional<NarInfo>> narInfos;
 bool onlyCopy = false, copyRefs = true;   // set by copyFromCache()
@@ -147,6 +151,7 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
       if (k == "StorePath") n.info.path = v;
       else if (k == "URL") n.url = v;
       else if (k == "Compression") n.compression = v;
+      else if (k == "FileHash") n.fileHash = v;
       else if (k == "FileSize") n.fileSize = std::stoull(v);
       else if (k == "NarHash") n.info.hash = parseHash(v);
       else if (k == "NarSize") n.info.narSize = std::stoull(v);
@@ -170,15 +175,7 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
 // takes those that another machine has out of TODO
 void queryRemote(const Str &cache, Strs &todo);
 
-static Strs withLogin(Strs curl) {
-  for (auto &x : curlLogin()) curl.push_back(x);
-  return curl;
-}
-static Strs withArgs(const Strs &more, Strs curl) {
-  curl.insert(curl.end(), more.begin(), more.end());
-  return curl;
-}
-// asks the caches about PATHS, many in one curl process
+// asks the caches about PATHS, all at the same time
 void queryNarInfos(const StrSet &paths) {
   Strs todo;
   for (auto &p : paths)
@@ -206,39 +203,29 @@ void queryNarInfos(const StrSet &paths) {
     }
     const Str &base = web.base;
     TmpDir t;
-    Str cfg = web.config;
-    for (auto &p : todo) {
-      Str h = p.substr(11, 32);
-      cfg += "url = \"" + base + "/" + h + ".narinfo\"\noutput = \"" + hostPath(t.path) + "/" + h + "\"\n";
-    }
-    RunOpts o;
-    o.input = cfg;
-    auto r = hostTry(withArgs(web.args, {"curl", "--silent", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent",
-                                "nfcxx-nix", "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}), o);
+    std::vector<WebReq> q;
+    for (auto &p : todo) q.push_back(webReq(web, base + "/" + p.substr(11, 32) + ".narinfo")), q.back().output = t.path + "/" + p.substr(11, 32);
+    auto r = webRun(q);
     Strs left;
-    std::unordered_map<Str, Str> code;
-    for (auto &l : splitStr(r.out, '\n')) {
-      auto w = words(l);
-      if (w.size() == 3) code[baseName(w[2]).substr(0, 32)] = w[0] + " " + w[1];
-    }
     Str bad;
-    for (auto &p : todo) {
-      Str h = p.substr(11, 32), f = t.path + "/" + h;
-      auto &c = code[h];
-      if (endsWith(c, " 0") && exists(f)) {
-        if (auto n = parseNarInfo(readFile(f), p, web.s3 ? cache : base)) {
+    for (size_t i = 0; i < todo.size(); i++) {
+      const Str &p = todo[i];
+      const WebAnswer &a = r[i];
+      if (!a.code) {
+        if (auto n = parseNarInfo(readFile(q[i].output), p, web.s3 ? cache : base)) {
           narInfos[p] = n;
           continue;
         }
-      } else if (!startsWith(c, "404") && !startsWith(c, "403") && !startsWith(c, "410") && !(startsWith(base, "file://") && endsWith(c, " 37"))) bad = c;
+      } else if (a.status != 404 && a.status != 403 && a.status != 410 && a.code != 37) bad = a.error;   // 37: no such file
       left.push_back(p);
     }
-    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + web.name + "' about some paths (HTTP status and curl exit code: " + bad + ")");
+    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + web.name + "' about some paths: " + bad);
     todo = left;
   }
   for (auto &p : todo) narInfos[p] = {};
 }
 
+void withRemote(const Str &uri, const std::function<void(RemoteStore &)> &f);
 // what the caches say that outputs of derivations were, by "ID!OUTPUT"
 std::map<Str, std::optional<Realisation>> realisationInfos;
 void queryRealisations(const StrSet &ids) {
@@ -248,40 +235,48 @@ void queryRealisations(const StrSet &ids) {
   if (!conf.offline && conf.substitute)
     for (auto &cache : conf.substituters) {
       if (todo.empty()) break;
-      if (!startsWith(cache, "http://") && !startsWith(cache, "https://") && !startsWith(cache, "file://") && !startsWith(cache, "s3://")) continue;   // machines do not tell
-      Str base = cache.substr(0, cache.find('?')), cfg;
-      TmpDir t;
-      if (startsWith(cache, "s3://")) {
-        WebCache c = webCache(cache);
+      if (isRemoteUri(cache)) {
         try {
-          parallelFor(todo.size(), 8, [&](size_t n) {
-            if (auto s = webGet(c, "realisations/" + todo[n] + ".doi")) writeFile(t.path + "/" + std::to_string(n), *s);
+          withRemote(cache, [&](RemoteStore &r) {
+            std::erase_if(todo, [&](const Str &i) {
+              size_t e = i.find('!');
+              auto x = r.realisation(i.substr(0, e), i.substr(e + 1));
+              if (x) realisationInfos[i] = x;
+              return x.has_value();
+            });
           });
         } catch (Error &e) {
           warnMsg(e.what());
         }
+        continue;
       }
-      for (size_t n = 0; n < todo.size(); n++)
-        cfg += "url = \"" + base + "/realisations/" + todo[n] + ".doi\"\noutput = \"" + hostPath(t.path) + "/" + std::to_string(n) + "\"\n";
-      RunOpts o;
-      o.input = cfg;
-      RunResult r;
-      if (!startsWith(cache, "s3://")) r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3",
-                                  "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--write-out", "%{exitcode} %{url}\\n",
-                                  "--config", "-"}), o);
-      StrSet whole;
-      for (auto &l : splitStr(r.out, '\n'))
-        if (startsWith(l, "0 ")) whole.insert(baseName(l.substr(2)));
+      if (!startsWith(cache, "http://") && !startsWith(cache, "https://") && !startsWith(cache, "file://") && !startsWith(cache, "s3://")) continue;
+      TmpDir t;
+      WebCache web;
+      std::vector<WebAnswer> r;
+      try {
+        StrMap ignored;
+        web = webCache(cache, startsWith(cache, "s3://") ? nullptr : &ignored);
+        std::vector<WebReq> q;
+        for (auto &i : todo) {
+          q.push_back(webReq(web, web.base + "/realisations/" + (web.s3 ? percentEncode(i, "/") : i) + ".doi"));
+          q.back().output = t.path + "/" + std::to_string(q.size() - 1);
+        }
+        r = webRun(q);
+      } catch (Error &e) {
+        warnMsg(e.what());
+        continue;
+      }
       Strs left;
       for (size_t n = 0; n < todo.size(); n++) {
         Str f = t.path + "/" + std::to_string(n);
-        if ((startsWith(cache, "s3://") || whole.count(todo[n] + ".doi")) && exists(f)) try {
+        if (!r[n].code) try {
             auto x = Realisation::parse(Json::parse(readFile(f)));
             if (x.id + "!" + x.out != todo[n]) throw Error("it is for another derivation");
             realisationInfos[todo[n]] = x;
             continue;
           } catch (Error &e) {
-            warnMsg("bad realisation '" + todo[n] + "' in " + base + ": " + e.what());
+            warnMsg("bad realisation '" + todo[n] + "' in " + web.name + ": " + e.what());
           }
         left.push_back(todo[n]);
       }
@@ -349,16 +344,9 @@ void readArchive(const NarInfo &n, const std::function<void(const Source &)> &us
   bool whole = n.url.find("://") != Str::npos;
   if (whole && web.s3) throw Error("the archive of '" + p + "' is said to be at another place than the bucket");
   Str url = whole ? n.url : web.base + "/" + n.url;
-  int in[2];
-  if (pipe2(in, O_CLOEXEC) < 0) sysErr("creating a pipe");
-  Str cfg = web.config + curlLine("url", url);   // may have secrets, so it is no argument
-  bool sent = cfg.size() < 32768 && write(in[1], cfg.data(), cfg.size()) == (ssize_t)cfg.size();   // fits into the pipe
-  close(in[1]);
-  Strs args{"curl", "--silent", "--show-error", "--fail", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
-            "--user-agent", "nfcxx-nix", "--config", "-"};
-  HostPipe c(withArgs(web.args, args), in[0]);
-  close(in[0]);
-  if (!sent) throw Error("the URL of '" + p + "' is too long");
+  WebReq q = webReq(web, url);
+  q.stall = 60;
+  WebPipe c(q);
   FdReader raw(c.fd);
   std::unique_ptr<Reader> dec;
   std::unique_ptr<HostPipe> prog;
@@ -379,8 +367,8 @@ void readArchive(const NarInfo &n, const std::function<void(const Source &)> &us
   } catch (Error &e) {
     bad = e, failed = true;
   }
-  if (int st = c.wait()) throw Error("unable to download '" + (web.s3 || whole ? url : web.name + "/" + n.url) + "' (curl exit code " +
-      std::to_string(st) + ")");
+  if (WebAnswer a = c.wait(); a.code && !(failed && a.code == 23))   // 23: we stopped reading
+    throw Error("unable to download '" + (web.s3 || whole ? url : web.name + "/" + n.url) + "': " + a.error);
   if (failed) throw bad;
   check();
 }
@@ -395,9 +383,12 @@ void download(const NarInfo &n, bool repair = false) {
     if (narHash(p, &size) == n.info.hash) return canonicalise(p);
   }
   if (verbosity) logMsg("copying path '" + p + "' from '" + n.cache + "'...");
+  const Str from = n.cache.substr(0, n.cache.find('?'));
+  Watched seen(BuildWatch::copyPath, "copying path '" + p + "' from '" + from + "'", {p, from, storeRoot});
   for (int attempt = 1;; attempt++) try {
       TmpDir t;
-      readArchive(n, [&](const Source &s) { narRestore(s, t.path + "/x"); });
+      Copied some{seen.id, n.info.narSize};
+      readArchive(n, [&](const Source &s) { narRestore(some.of(s), t.path + "/x"); });
       checkContents(n.info, t.path + "/x");
       if (repair) replacePath(t.path + "/x", p), store.update(n.info);
       else installPath(t.path + "/x", p);
@@ -466,7 +457,7 @@ void bindTo(const Mount &m) {
   }
 }
 struct Sandbox {
-  Str root, builder;
+  Str root, builder, dir = "/build", shm = "size=" + conf.text("sandbox-dev-shm-size");
   Strs args;
   StrMap env;
   std::vector<Mount> mounts;
@@ -508,7 +499,7 @@ struct Sandbox {
   for (auto *d : {"null", "zero", "full", "random", "urandom", "tty"}) bindTo({Str("/dev/") + d, dev + "/" + d, false});
   if (s.kvm && access("/dev/kvm", F_OK) == 0) bindTo({"/dev/kvm", dev + "/kvm", false});
   mkdir((dev + "/shm").c_str(), 0777);
-  if (mount("none", (dev + "/shm").c_str(), "tmpfs", 0, "size=50%") < 0) childFail("mounting /dev/shm");
+  if (mount("none", (dev + "/shm").c_str(), "tmpfs", 0, s.shm.c_str()) < 0) childFail("mounting /dev/shm");
   mkdir((dev + "/pts").c_str(), 0755);
   if (mount("none", (dev + "/pts").c_str(), "devpts", 0, "newinstance,mode=0620,ptmxmode=0666") == 0) {
     if (symlink("pts/ptmx", (dev + "/ptmx").c_str()) < 0) childFail("ptmx");
@@ -518,7 +509,7 @@ struct Sandbox {
   // a container that masks parts of /proc does not allow a new one: the host's is bound then
   if (mount("none", (s.root + "/proc").c_str(), "proc", 0, nullptr) < 0 && mount("/proc", (s.root + "/proc").c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0)
     childFail("mounting /proc");
-  if (chdir(s.root.c_str()) < 0 || syscall(SYS_pivot_root, ".", ".") < 0 || umount2(".", MNT_DETACH) < 0 || chdir("/build") < 0) childFail("entering the root");
+  if (chdir(s.root.c_str()) < 0 || syscall(SYS_pivot_root, ".", ".") < 0 || umount2(".", MNT_DETACH) < 0 || chdir(s.dir.c_str()) < 0) childFail("entering the root");
   if (s.linux32) personality(PER_LINUX32);
   int cur = personality(0xffffffff);
   if (cur != -1) personality((unsigned long)cur | ADDR_NO_RANDOMIZE);
@@ -694,8 +685,10 @@ struct TmpBuild {   // kept when asked: a failed build's directory
   Str path;
   bool keep = false;
   TmpBuild() {
-    mkdirs("/nix/var/nix/builds");
-    Str t = "/nix/var/nix/builds/nfcxx-XXXXXX";
+    const Str dir = conf.text("build-dir");
+    if (!dir.empty() && dir[0] != '/') throw Error("setting 'build-dir' needs an absolute path, not '" + dir + "'");
+    Str t = (dir.empty() ? "/nix/var/nix/builds" : dir) + "/nfcxx-XXXXXX";
+    mkdirs(dirName(t));
     if (!mkdtemp(t.data())) sysErr("creating a build directory");
     path = t;
   }
@@ -764,7 +757,16 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   TmpDir t;
   log("downloading '" + url + "'...\n");
   Str f = t.path + "/f";
-  hostRun(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--url", url}));
+  WebReq q;
+  q.output = f;
+  bool have = false;
+  if (auto &o = d.outputs.begin()->second; !o.hash.empty() && o.hashAlgo.find(':') == Str::npos)   // servers that have files by their hash
+    for (auto &m : conf.items("hashed-mirrors")) {
+      q.url = m + (endsWith(m, "/") ? "" : "/") + o.hashAlgo + "/" + o.hash;
+      if ((have = !webRun(q).code)) break;
+    }
+  q.url = url;
+  if (WebAnswer a = have ? WebAnswer() : webRun(q); a.code) throw Error("unable to download '" + url + "': " + a.error);
   if (d.get("unpack") == "1") {
     int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
     char m[6] = {};
@@ -805,7 +807,49 @@ void noteRealisations(const Str &drv) {   // of the outputs that are there; stoc
     if (auto p = store.outputPath(drv, k); p && store.valid(*p)) store.addRealisation({store.realisationId(drv, k), k, *p, {}});
 }
 
+std::mutex buildersMu;
+std::set<pid_t> builders;
+std::atomic<bool> stopped;
+
 // DRVPATH is one that does not have to be resolved
+// post-build-hook: a program of the host, for which an "nfcxx nix" that it starts has this store
+void postBuild(const Str &drv, const Strs &made) {
+  if (conf.postBuildHook.empty()) return;
+  RunOpts o;
+  o.env = {{"DRV_PATH", drv}, {"OUT_PATHS", joinStr(" ", made)}, {"NFCXX_NIX_STORE", storeRoot}};
+  RunResult r = hostTry({conf.postBuildHook}, o);
+  for (auto &l : splitStr(r.out + r.err, '\n'))
+    if (!l.empty() && (r.status || conf.printLogs || verbosity)) logMsg("post-build-hook: " + l);
+  if (r.status) throw Error("program '" + conf.postBuildHook + "' (the post-build-hook) failed with exit code " + std::to_string(r.status));
+}
+// pre-build-hook: its output is commands with arguments, a line each, that end with an empty line. There is one
+Strs preBuild(const Str &drv, const Str &root) {
+  const Str hook = conf.text("pre-build-hook");
+  if (hook.empty()) return {};
+  RunOpts o;
+  o.inheritErr = true;
+  o.env = {{"NFCXX_NIX_STORE", storeRoot}};
+  Strs r;
+  bool paths = false;
+  for (auto &l : splitStr(hostRun({hook, drv, hostPath(root)}, o), '\n')) {
+    if (paths && !l.empty()) r.push_back(l);
+    else if (paths) paths = false;
+    else if (l == "extra-sandbox-paths" || l == "extra-chroot-dirs") paths = true;
+    else if (!l.empty()) throw Error("unknown pre-build hook command '" + l + "'");
+  }
+  return r;
+}
+// diff-hook: shows how two results of a build differ
+void showDiff(const Str &was, const Str &now, const Str &drv, const Str &tmp) {
+  const Str hook = conf.text("diff-hook");
+  if (!conf.on("run-diff-hook") || hook.empty()) return;
+  RunOpts o;
+  o.cwd = "/", o.env = {{"NFCXX_NIX_STORE", storeRoot}};
+  RunResult r = hostTry({hook, hostPath(was), hostPath(now), drv, hostPath(tmp)}, o);
+  for (auto &l : splitStr(r.out + r.err, '\n'))
+    if (!l.empty()) logMsg(l);
+  if (r.status) logMsg("error: the diff-hook '" + hook + "' failed with exit code " + std::to_string(r.status));
+}
 void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   const Derivation &d = store.readDrv(drvPath);
   const bool floating = d.floating();
@@ -830,13 +874,15 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   bool isBuiltin = startsWith(d.builder, "builtin:");
   if (!isBuiltin) {
     if (d.system != conf.system && std::find(conf.extraPlatforms.begin(), conf.extraPlatforms.end(), d.system) == conf.extraPlatforms.end())
-      throw Error("a '" + d.system + "' is required to build '" + drvPath + "', but I am a '" + conf.system + "'");
+      builderFailed |= 100, throw Error("a '" + d.system + "' is required to build '" + drvPath + "', but I am a '" + conf.system + "'");
     if (auto fs = at.list("requiredSystemFeatures"))
       for (auto &f : *fs)
         if (!conf.systemFeatures.count(f)) throw Error("the system feature '" + f + "' is required to build '" + drvPath + "', but it is not in 'system-features'");
     if (at.flag("__noChroot")) throw Error("derivation '" + drvPath + "' has '__noChroot' set, which nfcxx nix does not support: every build is sandboxed");
   }
-  if (!serving) logMsg((check ? "checking outputs of '" : "building '") + drvPath + "'...");
+  if (stopped) throw Error("the build of '" + drvPath + "' was stopped");
+  Watched seen(BuildWatch::build, (check ? "checking outputs of '" : "building '") + drvPath + "'", {drvPath, ""});
+  if (!serving && !watch) logMsg((check ? "checking outputs of '" : "building '") + drvPath + "'...");
 
   StrSet inputs = d.inputSrcs;
   for (auto &[k, l] : d.inputDrvs)
@@ -847,8 +893,10 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   TmpBuild tmp;
   std::unique_ptr<TmpDir> renamed;
   Str root = tmp.path + "/root";
+  const Str dir = canonPath(conf.text("sandbox-build-dir"));
+  if (dir.size() < 2 || startsWith(dir + "/", "/nix/")) throw Error("setting 'sandbox-build-dir' has invalid value '" + dir + "'");
   mkdirs("/nix/var/log/nix/drvs/" + baseName(drvPath).substr(0, 2));
-  int lf = open(logFile(drvPath).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  int lf = !conf.on("keep-build-log") ? -1 : open(logFile(drvPath).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   std::deque<Str> last;
   Str line;
   auto log = [&](const Str &s) {
@@ -861,27 +909,38 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
       size_t cr = line.rfind('\r');
       if (cr != Str::npos) line = line.substr(cr + 1);
       if (!startsWith(line, "@nix ")) {
-        if (conf.printLogs || serving) logMsg(serving ? line : d.name + "> " + line);
+        if (watch) watch->line(seen.id, line);
+        else if (conf.printLogs || serving) logMsg(serving ? line : d.name + "> " + line);
         last.push_back(line);
-        if (last.size() > 25) last.pop_front();
-      }
+        if (last.size() > (size_t)conf.logLines) last.pop_front();
+      } else tellPhase(seen.id, line);
       line.clear();
     }
   };
   int status = 0;
+  Str over;   // the limit that the builder went over
   if (isBuiltin) {
-    if (d.builder != "builtin:fetchurl") throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
     mkdirs(root + storeDir);
-    fetchurlBuiltin(d, root + outs.at("out"), log);
+    if (!outs.count("out")) throw Error("a builtin builder needs the output 'out'");
+    const Str &out = outs.at("out"), dest = root + out;
+    try {
+      if (d.builder == "builtin:fetchurl") fetchurlBuiltin(d, dest, log);
+      else if (d.builder == "builtin:buildenv") buildEnvBuiltin(d, dest, out);
+      else if (d.builder == "builtin:unpack-channel") unpackChannelBuiltin(d, dest, root + dir + "/channel");
+      else throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
+    } catch (Error &) {
+      builderFailed |= 100;
+      throw;
+    }
   } else {
     Sandbox s;
-    s.root = root;
+    s.root = root, s.dir = dir;
     s.network = d.fixed() || d.impure();
     s.linux32 = d.system == "i686-linux" && conf.system != "i686-linux";
     if (auto fs = at.list("requiredSystemFeatures")) s.kvm = std::count(fs->begin(), fs->end(), "kvm");
-    for (auto *x : {"/nix/store", "/build", "/tmp", "/etc", "/dev", "/proc", "/bin", "/usr"}) mkdirs(root + x);
+    for (auto *x : {"/nix/store", dir.c_str(), "/tmp", "/etc", "/dev", "/proc", "/bin", "/usr"}) mkdirs(root + x);
     chmod((root + "/tmp").c_str(), 01777);
-    writeFile(root + "/etc/passwd", "root:x:0:0:Nix build user:/build:/noshell\nnixbld:x:1000:100:Nix build user:/build:/noshell\nnobody:x:65534:65534:Nobody:/:/noshell\n");
+    writeFile(root + "/etc/passwd", "root:x:0:0:Nix build user:" + dir + ":/noshell\nnixbld:x:1000:100:Nix build user:" + dir + ":/noshell\nnobody:x:65534:65534:Nobody:/:/noshell\n");
     writeFile(root + "/etc/group", "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n");
     writeFile(root + "/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
     if (s.network) {
@@ -892,18 +951,20 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     }
     for (auto &p : inputs) s.mounts.push_back({p, root + p, true});
     bool haveSh = false;
-    for (auto &x : conf.sandboxPaths) {
+    auto mount = [&](const Str &x) {
       size_t e = x.find('=');
       Str to = e == Str::npos ? x : x.substr(0, e), from = e == Str::npos ? x : x.substr(e + 1);
       if (endsWith(from, "?")) {
         from.pop_back();
         if (e == Str::npos) to = from;
-        if (!exists(from)) continue;
+        if (!exists(from)) return;
       }
       mkdirs(dirName(root + to));
       s.mounts.push_back({from, root + to, true});
       haveSh |= to == "/bin/sh";
-    }
+    };
+    for (auto &x : conf.sandboxPaths) mount(x);
+    for (auto &l : preBuild(drvPath, root)) mount(l);
     Str sh = sandboxShell();
     if (!haveSh && !sh.empty() && store.valid(sh)) s.mounts.push_back({sh + "/bin/busybox", root + "/bin/sh", true});
 
@@ -929,31 +990,33 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
           js[k] = closureJson(store.closure(ps));
         }
       js = Json::parse(rw(js.dump()));
-      writeFile(root + "/build/.attrs.json", js.dump());
-      writeFile(root + "/build/.attrs.sh", attrsShell(js));
-      s.env["NIX_ATTRS_JSON_FILE"] = "/build/.attrs.json", s.env["NIX_ATTRS_SH_FILE"] = "/build/.attrs.sh";
+      writeFile(root + dir + "/.attrs.json", js.dump());
+      writeFile(root + dir + "/.attrs.sh", attrsShell(js));
+      s.env["NIX_ATTRS_JSON_FILE"] = dir + "/.attrs.json", s.env["NIX_ATTRS_SH_FILE"] = dir + "/.attrs.sh";
     } else {
       StrSet asFile;
       for (auto &x : words(d.get("passAsFile"))) asFile.insert(x);
       for (auto &[k, v] : d.env)
         if (asFile.count(k)) {
           Str n = ".attr-" + hashString("sha256", k).base32();
-          writeFile(root + "/build/" + n, rw(v));
-          s.env[k + "Path"] = "/build/" + n;
+          writeFile(root + dir + "/" + n, rw(v));
+          s.env[k + "Path"] = dir + "/" + n;
         } else s.env[k] = rw(v);
       auto g = words(d.get("exportReferencesGraph"));
       for (size_t i = 0; i + 1 < g.size(); i += 2) {
         if (g[i].find('/') != Str::npos) throw Error("invalid file name '" + g[i] + "' in 'exportReferencesGraph'");
-        writeFile(root + "/build/" + g[i], registrationText(store.closure({toStorePath(g[i + 1])})));
+        writeFile(root + dir + "/" + g[i], registrationText(store.closure({toStorePath(g[i + 1])})));
       }
     }
-    for (auto *k : {"NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"}) s.env[k] = "/build";
+    for (auto *k : {"NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"}) s.env[k] = dir;
     s.env["NIX_LOG_FD"] = "2", s.env["TERM"] = "xterm-256color";
     if (d.fixed()) s.env["NIX_OUTPUT_CHECKED"] = "1";
     if (s.network) {
+      const StrMap set = conf.feature("configurable-impure-env") ? conf.pairs("impure-env") : StrMap();
       if (auto vars = at.list("impureEnvVars"))
         for (auto &v : *vars)
-          if (const char *x = getenv(v.c_str())) s.env[v] = x;
+          if (auto i = set.find(v); i != set.end()) s.env[v] = i->second;
+          else if (const char *x = getenv(v.c_str())) s.env[v] = x;
       // the host's certificates, when it has its own (a proxy that ends TLS), at a path the sandbox can hold
       for (auto *v : {"NIX_SSL_CERT_FILE", "SSL_CERT_FILE"}) {
         const char *x = getenv(v);
@@ -972,32 +1035,70 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     pid_t pid = fork();
     if (pid < 0) sysErr("fork");
     if (!pid) sandboxChild(s, p[1]);
+    {
+      std::lock_guard<std::mutex> g(buildersMu);
+      builders.insert(pid);
+      if (stopped) kill(pid, SIGKILL);
+    }
     close(p[1]);
     char b[65536];
     ssize_t n;
-    while ((n = read(p[0], b, sizeof b)) != 0) {
-      if (n > 0) log(Str(b, (size_t)n));
-      else if (errno != EINTR) break;
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const double start = now();
+    double heard = start;
+    uint64_t bytes = 0;
+    const bool limits = conf.timeout || conf.maxSilent;
+    auto stop = [&](const Str &why) { over = why, kill(pid, SIGKILL); };   // what it runs dies with it, and then the pipe ends
+    auto left = [&] {   // seconds until a limit is reached; stops the builder then
+      const double t = now(), all = conf.timeout ? start + (double)conf.timeout - t : 1e6, quiet = conf.maxSilent ? heard + (double)conf.maxSilent - t : 1e6;
+      if (over.empty() && std::min(all, quiet) <= 0) {
+        builderFailed |= 101;
+        stop("timed out after " + std::to_string(all <= 0 ? conf.timeout : conf.maxSilent) + " seconds" + (all <= 0 ? "" : " of silence"));
+      }
+      return over.empty() ? std::min({all, quiet, 1e6}) : 1e6;
+    };
+    for (;;) {
+      pollfd f{p[0], POLLIN, 0};
+      if (const double t = left(); poll(&f, 1, (int)(t * 1000) + 1) == 0) continue;
+      if ((n = read(p[0], b, sizeof b)) == 0) break;
+      if (n < 0 && errno != EINTR) break;
+      if (n < 0 || !over.empty()) continue;
+      heard = now(), bytes += (uint64_t)n, log(Str(b, (size_t)n));
+      if (conf.maxLog && bytes > conf.maxLog) stop("wrote more than " + std::to_string(conf.maxLog) + " bytes of log output");
     }
     close(p[0]);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    // without taking its number, which may be another's afterwards. The limits also count for a builder that has closed its output
+    for (siginfo_t si{};;) {
+      const int r = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | (limits ? WNOHANG : 0));
+      if (r < 0 ? errno != EINTR : si.si_pid != 0) break;
+      if (!r) left(), usleep(5000);
+    }
+    {
+      std::lock_guard<std::mutex> g(buildersMu);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      builders.erase(pid);
+    }
     if (!line.empty()) log("\n");
   }
   slot.release();
   if (lf >= 0) close(lf);
   auto tail = [&] {
     Str r;
-    if (!conf.printLogs && !serving && !last.empty()) {
+    if ((!conf.printLogs || (watch && !watch->shows())) && !serving && !last.empty()) {
       r = ";\n       last " + std::to_string(last.size()) + " log lines:";
       for (auto &l : last) r += "\n       > " + l;
-      r += "\n       For full logs, run:\n         nfcxx nix log " + drvPath;
+      if (conf.on("keep-build-log")) r += "\n       For full logs, run:\n         nfcxx nix log " + drvPath;
     }
-    if (tmp.keep) r += "\n       the build directory was kept: " + hostPath(root + "/build");
+    if (tmp.keep) r += "\n       the build directory was kept: " + hostPath(root + dir);
     return r;
   };
+  if (!over.empty()) {
+    tmp.keep = conf.keepFailed;
+    throw Error("builder for '" + drvPath + "' " + over + tail());
+  }
   if (status) {
     tmp.keep = conf.keepFailed;
-    builderFailed = true;
+    builderFailed |= 100;
     throw Error("builder for '" + drvPath + "' failed " + (WIFEXITED(status) ? "with exit code " + std::to_string(WEXITSTATUS(status)) : "due to signal " + std::to_string(WTERMSIG(status))) + tail());
   }
 
@@ -1039,7 +1140,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   }
   auto contents = [&](const Str &method, const Str &algo, const Str &k, const Str &self, const StrMap &rewrite) {   // their hash
     struct stat st;
-    if (method != "nar" && (lstat(files[k].c_str(), &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IXUSR)))
+    if (method != "nar" && method != "git" && (lstat(files[k].c_str(), &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IXUSR)))
       throw Error("output path '" + outs[k] + "' should be a non-executable regular file since recursive hashing is not enabled"
                   " (one of outputHashMode={flat,text} is true)");
     if (method == "nar" && algo == "sha256" && self.empty() && rewrite.empty()) return made[k].hash;
@@ -1050,7 +1151,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     PathInfo &i = made[k];
     Hash got = contents(o.method(), o.algo(), k, "", {});
     if (got.hex() != o.hash)
-      throw Error("hash mismatch in fixed-output derivation '" + drvPath + "':\n         specified: " + parseHash(o.hash, o.algo()).sri() +
+      builderFailed |= 102, throw Error("hash mismatch in fixed-output derivation '" + drvPath + "':\n         specified: " + parseHash(o.hash, o.algo()).sri() +
                   "\n            got:    " + got.sri());
     if (!i.refs.empty()) throw Error("fixed-output derivation '" + drvPath + "' is not allowed to refer to other store paths, but its output"
         " refers to:\n  " + joinStr("\n  ", Strs(i.refs.begin(), i.refs.end())));
@@ -1088,7 +1189,8 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
       Str have = store.builtPath(drvPath, k);
       if (!repair.empty() && have != repair) continue;
       if (have != i.path || !(store.query(have)->hash == i.hash)) {
-        tmp.keep = conf.keepFailed;
+        tmp.keep = conf.keepFailed, builderFailed |= 104;
+        showDiff(have, files[k], drvPath, root + dir);
         throw Error("derivation '" + drvPath + "' may not be deterministic: output '" + have + "' differs" +
                     (tmp.keep ? " from '" + hostPath(root + outs[k]) + "'" : ""));
       }
@@ -1097,6 +1199,10 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     return;
   }
   for (auto &[k, i] : made) checkRefs(at, k, i, made);
+  for (auto &f : conf.secretKeys)
+    for (auto k = SecretKey::parse(readFile(f)); auto &[o, i] : made) i.sigs.push_back(k.sign(i.fingerprint()));
+  Strs built;   // for the hook
+  for (auto &[k, i] : made) built.push_back(i.path);
   if (floating) {   // other derivations may have the same outputs
     for (auto &k : order) {
       PathInfo &i = made[k];
@@ -1106,6 +1212,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     for (auto &[k, i] : made)
       if (d.impure()) store.noteImpure(drvPath, k, i.path);
       else store.addRealisation({store.realisationId(drvPath, k), k, i.path, {}});
+    postBuild(drvPath, built);
     return;
   }
   std::vector<PathInfo> reg;
@@ -1113,6 +1220,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     if (!store.valid(i.path)) installPath(files[k], i.path), reg.push_back(i);
   store.registerPaths(reg);
   noteRealisations(drvPath);
+  postBuild(drvPath, built);
 }
 }  // namespace
 
@@ -1142,40 +1250,80 @@ void unzstd(const Str &from, const Str &to) {
 }
 
 bool serving = false;
+BuildWatch *watch = nullptr;
+void tellPhase(uint64_t id, const Str &line) {
+  if (watch) try {
+      Json j = Json::parse(line.substr(5));
+      if (auto *p = j.get("phase"); p && j.str("action") == "setPhase") watch->phase(id, p->s);
+    } catch (Error &) {   // a builder can write anything
+    }
+}
+void stopBuilds() {
+  std::lock_guard<std::mutex> g(buildersMu);
+  stopped = true;
+  for (pid_t p : builders) kill(p, SIGKILL);
+}
+std::map<Str, std::pair<PathInfo, uint64_t>> offered(const StrSet &paths) {
+  queryNarInfos(paths);
+  std::map<Str, std::pair<PathInfo, uint64_t>> r;
+  for (auto &p : paths)
+    if (auto &n = narInfos[p]) r[p] = {n->info, n->fileSize};
+  return r;
+}
 Str buildLogFile(const Str &drv) { return logFile(drv); }
 static BuildNeeds needsOf(const Str &drv) {
   const Derivation &d = store.readDrv(drv);
   DrvAttrs at(d);
   BuildNeeds n{d.system, {}, startsWith(d.builder, "builtin:"), at.flag("preferLocalBuild")};
   if (auto l = at.list("requiredSystemFeatures")) n.features = *l;
+  if (d.floating() || d.impure()) n.features.push_back("ca-derivations");   // as in Nix: a machine must say that it has it
   return n;
 }
-BuildReply buildFor(const Str &drv, const Derivation &d) {
-  bool all = true;
-  for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
-  if (all) return {2, ""};
+BuildReply buildFor(const Str &drvPath, const Derivation &d) {
+  Str drv = drvPath;
+  auto outputs = [&] {
+    std::map<Str, Realisation> r;
+    for (auto &[k, o] : d.outputs) r[k] = {store.realisationId(drv, k), k, store.builtPath(drv, k), {}};
+    return r;
+  };
+  if (!d.floating()) {
+    bool all = !d.outputs.empty();
+    for (auto &[k, o] : d.outputs) all &= !o.path.empty() && store.valid(o.path);
+    if (all) return {2, "", {}};
+  }
+  struct Forget {   // D, which is not the file DRV: what was read of it before, or is afterwards, is that file
+    Str drv = {};
+    void now() {
+      std::lock_guard<std::recursive_mutex> g(store.mu);
+      if (!drv.empty()) store.drvs.erase(drv), store.hashes.erase(drv), store.ids.erase(drv);
+    }
+    ~Forget() { now(); }
+  } forget;
   try {
     for (auto &p : d.inputSrcs)
       if (!store.valid(p)) throw Error("the input '" + p + "' of '" + drv + "' is not valid");
-    for (auto &[k, o] : d.outputs) {
-      if (o.path.empty())
-        throw Error("derivation '" + drv + "' has no path for its output '" + k + "': an nfcxx nix builds content-addressed derivations only for itself");
-      if (o.hash.empty()) continue;
-      bool rec = startsWith(o.hashAlgo, "r:");
-      if (!d.fixed() || makeFixedPath(rec, parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo), d.name) != o.path)
-        throw Error("derivation '" + drv + "' has a wrong path for its output '" + k + "'");
-    }
-    Str sh = sandboxShell();
-    if (conf.sandboxPaths.empty() && !sh.empty()) substitutePaths({sh});
-    {
+    if (d.floating()) {   // its own name, by its contents: what it makes is noted for that
+      needFeature(d.impure() ? "impure-derivations" : "ca-derivations");
+      store.checkOutputs(d);
+      drv = store.addDerivation(d);
+    } else {
+      for (auto &[k, o] : d.outputs) {
+        if (o.path.empty()) throw Error("derivation '" + drv + "' has no path for its output '" + k + "'");
+        if (o.hash.empty()) continue;
+        if (!d.fixed() || makeCaPath(o.method(), parseHash(o.hash, o.algo()), d.name, {}, false) != o.path)
+          throw Error("derivation '" + drv + "' has a wrong path for its output '" + k + "'");
+      }
+      forget.drv = drv, forget.now();
       std::lock_guard<std::recursive_mutex> g(store.mu);
       store.drvs[drv] = d;
     }
+    Str sh = sandboxShell();
+    if (conf.sandboxPaths.empty() && !sh.empty()) substitutePaths({sh});
     buildDrv(drv, false, "");
+    return {0, "", outputs()};
   } catch (Error &e) {
-    return {3, e.what()};   // a permanent failure
+    return {3, e.what(), {}};   // a permanent failure
   }
-  return {0, ""};
 }
 void substitutePaths(const StrSet &paths) {
   StrSet have;
@@ -1188,6 +1336,11 @@ void substitutePaths(const StrSet &paths) {
     } catch (Error &e) {
       warnMsg(e.what());
     }
+}
+StrSet inCache(StrSet paths) {
+  queryNarInfos(paths);
+  std::erase_if(paths, [](const Str &p) { return !narInfos[p]; });
+  return paths;
 }
 std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs) {
   conf.substituters = {url}, conf.substitute = true, onlyCopy = true;
@@ -1262,6 +1415,21 @@ void repairPath(const Str &p) {
   throw Error("cannot repair path '" + p + "': no binary cache has it, and the derivation that made it is not in the store");
 }
 
+void keepLog(const Str &drv, const Str &text) {
+  if (!isStorePath(drv) || !endsWith(drv, ".drv")) throw Error("'" + drv + "' is not a derivation");
+  Str f = logFile(drv), t = f + ".tmp-" + std::to_string(getpid());
+  mkdirs(dirName(f));
+  writeFile(t, text);
+  if (rename(t.c_str(), f.c_str()) < 0) sysErr("creating '" + f + "'");
+}
+Json inCacheAs(const Str &path) {
+  Json j = Json::object();
+  auto n = narInfos.find(path);
+  if (n == narInfos.end() || !n->second) return j;
+  j["url"] = n->second->url, j["compression"] = n->second->compression, j["downloadSize"] = Json(n->second->fileSize);
+  if (!n->second->fileHash.empty()) j["downloadHash"] = parseHash(n->second->fileHash, "sha256").sri();
+  return j;
+}
 Str buildLog(const Str &drv) {
   Str f = logFile(drv);
   return exists(f) ? readFile(f) : "";
@@ -1274,8 +1442,23 @@ static Str mib(uint64_t n) {
 }
 
 static std::atomic<bool> copyFailed;
+static StrMap buildErrors;
+std::optional<Str> buildError(const Str &drv) {
+  std::lock_guard<std::mutex> g(buildersMu);
+  auto i = buildErrors.find(drv);
+  if (i == buildErrors.end()) return {};
+  return i->second;
+}
 static void realiseOnce(const StrSet &want, const BuildOpts &opt);
+bool repairWanted = false;
 void realise(const StrSet &want, const BuildOpts &opt) {
+  if (repairWanted && !opt.dryRun && !opt.rebuild)
+    for (auto &w : want) {
+      const size_t e = w.rfind('!');
+      if (e != Str::npos && w.find('!') != e) continue;   // of a derivation that is itself built
+      if (auto p = e == Str::npos ? std::optional(w) : store.outputPath(w.substr(0, e), w.substr(e + 1)); p && store.valid(*p)) repairPath(*p);
+    }
+  buildErrors.clear();
   for (;;) try {
       copyFailed = false;
       return realiseOnce(want, opt);
@@ -1370,9 +1553,15 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
           for (auto &o : outs) needDrv(*p, o);
         continue;
       }
-      if (!store.valid(ref)) throw Error("derivation '" + ref + "' is not in the store");
+      if (!store.valid(ref)) {
+        if (opt.missing) {
+          opt.missing->unknown.insert(ref);
+          continue;
+        }
+        throw Error("derivation '" + ref + "' is not in the store");
+      }
       const Derivation &d = store.readDrv(ref);
-      const bool ask = DrvAttrs(d).flag("allowSubstitutes", true);
+      const bool ask = conf.on("always-allow-substitutes") || DrvAttrs(d).flag("allowSubstitutes", true);
       Open x{ref, {}, {}};
       for (auto &o : outs) {
         auto p = store.outputPath(ref, o);
@@ -1429,7 +1618,9 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     for (auto &p : absent) {
       if (narInfos[p]) take(p);
       else if (Str dr = onlyCopy ? "" : store.outputDeriver(p); !dr.empty()) planBuild(dr);
-      else if (p != sandboxShell()) throw Error("path '" + p + (onlyCopy ? "' is not in '" +
+      else if (p == sandboxShell()) continue;
+      else if (opt.missing) opt.missing->unknown.insert(p);
+      else throw Error("path '" + p + (onlyCopy ? "' is not in '" +
           conf.substituters[0].substr(0, conf.substituters[0].find('?')) + "'"
           : "' does not exist in the store, and no binary cache has it"));
     }
@@ -1438,14 +1629,20 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
   for (auto &b : build)
     for (auto &[k, o] : store.readDrv(b).outputs) copy.erase(o.path);
 
-  if (!build.empty() && (opt.dryRun || verbosity || build.size() > 1)) {
+  if (opt.missing) {
+    opt.missing->build = build, opt.missing->copy = copy;
+    for (auto &p : copy) opt.missing->download += narInfos[p]->fileSize, opt.missing->unpacked += narInfos[p]->info.narSize;
+    return;
+  }
+  const bool say = opt.dryRun || conf.on("print-missing");
+  if (say && !build.empty() && (opt.dryRun || verbosity || build.size() > 1)) {
     Str m = build.size() == 1 ? "this derivation will be built:" : "these " + std::to_string(build.size()) + " derivations will be built:";
     for (auto &b : build) m += "\n  " + b;
     logMsg(m);
   }
   if (opt.dryRun)
     for (auto &l : later) logMsg("'" + replaceAll(l, "!", "^") + "' is a derivation that is not made yet: what it needs is not listed");
-  if (!copy.empty()) {
+  if (say && !copy.empty()) {
     uint64_t dl = 0, un = 0;
     for (auto &p : copy) dl += narInfos[p]->fileSize, un += narInfos[p]->info.narSize;
     Str m = (copy.size() == 1 ? "this path" : "these " + std::to_string(copy.size()) + " paths") + " will be fetched (" + mib(dl) + " download, " + mib(un) + " unpacked)";
@@ -1456,6 +1653,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     logMsg(m);
   }
   if (opt.dryRun) return;
+  if (watch) watch->expect(BuildWatch::build, build.size()), watch->expect(BuildWatch::copyPath, copy.size());
 
   if (!copy.empty()) {
     // copied in parallel; a path is registered once all that it refers to is
@@ -1542,10 +1740,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
       auto leads = [&](const Str &x) { return later.count(x) || store.readDrv(x).needsResolve(); };
       for (auto it = ready.begin(); it != ready.end() && b.empty(); it++) try {
           if (leads(*it)) place = BuildPlace{};
-          else if (const Derivation &d = store.readDrv(*it); rebuild.count(*it) || d.floating() || d.impure()) {   // always here
-            BuildNeeds n = needsOf(*it);
-            if (!rebuild.count(*it) && builderSlots() && (!n.local() || !conf.maxJobs))
-              throw Error("derivation '" + *it + "' is content-addressed or impure, which remote builders do not get from nfcxx nix, and cannot be built here");
+          else if (rebuild.count(*it)) {   // always here
             if (here < std::max(1, conf.maxJobs)) place = BuildPlace{};
           } else place = placeFor(*it, needsOf(*it), (size_t)std::max(0, here.load()));
           if (place) b = *it;
@@ -1582,6 +1777,10 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
           if (waits[u].erase(b), waits[u].empty()) ready.push_back(u);
       } else {
         errors.push_back(err);
+        {
+          std::lock_guard<std::mutex> g(buildersMu);
+          buildErrors.emplace(b, err);
+        }
         if (!conf.keepGoing) ready.clear();
       }
       cv.notify_all();

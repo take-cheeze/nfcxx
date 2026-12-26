@@ -19,6 +19,7 @@
 #   pathb (default on x86-64 Linux, unless cosmo, --emit-c, --target, -E, -M or -shared is
 #                  asked for; --backend=pathb, or NFCXX_PATH=b): EDG lowered IL -> typed IR -> QBE, no generated C. Hosted programs, and freestanding ones on x86-64 and aarch64 Linux and arm64 macOS.
 #                  A program it does not build is built with the gcc backend instead (docs/notes/pathb-default.md).
+#                  NFCXX_PATHB_FALLBACK=none: it is an error instead (docs/notes/reproducible.md).
 #   gcc (default elsewhere, and for the options above): EDG's generated C through the host compiler (scripts/gcc-cc.rb)
 #   gcc:           generated C -> gcc -O2 -fwrapv -fno-strict-aliasing
 #                  Needs the Path B harness (scripts/setup-pathb.sh, PATHB_CPFE/PATHB_BASE); docs/notes/pathb-hosted.md.
@@ -92,6 +93,10 @@
 #                  inlined across translation units. -fno-lto undoes it. x86-64 and arm64 Linux, arm64 macOS. On the gcc backend it is gcc's -flto.
 #                  -fno-fat-lto-objects (NFCXX_LTO_SLIM=1): the object is the IR alone, about a tenth of the compile's
 #                  time, and only a link with -flto can use it. docs/notes/pathb-lto.md, tests/lto/run.sh.
+#                  Device code of .cu files, on both back ends: kernels can call __device__ functions of other files
+#                  (docs/notes/cuda-lto.md).
+#   -ffile-prefix-map=OLD=NEW, -fmacro-prefix-map=, -fdebug-prefix-map=: the file names in the program and its debug information;
+#                  SOURCE_DATE_EPOCH: __DATE__ and __TIME__ (docs/notes/reproducible.md).
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
 #                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized
@@ -130,6 +135,11 @@ if borrowck
   ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
   ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
 end
+# The checker keeps its results beside the compile cache's objects (scripts/pathb-cc.rb, borrowck_cache): --cache=DIR is told here.
+if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && ENV["NFCXX_BORROWCK_CACHE"].to_s.empty?
+  given = ARGV.reverse.find { |a| a.start_with?("--cache=") }.to_s.delete_prefix("--cache=")
+  ENV["NFCXX_BORROWCK_CACHE"] = File.join(File.absolute_path(given), "borrowck") unless given.empty?
+end
 # -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).
 # Exported as NFCXX_LTO for scripts/pathb-cc.rb (a compile stores the unit's IR in its object) and for the Path B link, which
 # merges the objects that carry IR (scripts/pathb-lto.rb). The option stays on the command line: the routes accept it, and it
@@ -142,6 +152,14 @@ ENV["NFCXX_LTO_MODE"] = lto_flag == "-flto=thin" ? "thin" : "full" if lto_flag &
 # and symbols and no code (NFCXX_LTO_SLIM for scripts/pathb-cc.rb), and the link compiles it.
 slim_flag = ARGV.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }
 ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_flag
+# -ffile-prefix-map=OLD=NEW and its macro and debug forms: NFCXX_PREFIX_MAP, for the front ends (be/nfcxx_repro.h), the assembler
+# and gcc-cc.rb. They are taken off the command line here (the compile cache's key has the variable), but not for -E, which the
+# host compiler does.
+prefix_maps = ARGV.grep(/\A-f(?:file|macro|debug)-prefix-map=./)
+unless prefix_maps.empty?
+  ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *prefix_maps].join("\n")   # the variable's first: the last match wins
+  ARGV.reject! { |a| prefix_maps.include?(a) } unless ARGV.include?("-E")
+end
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }
 ARGV.reject! { |a| a == "-fproof" || a == "-fno-proof" }
 if proof_flag

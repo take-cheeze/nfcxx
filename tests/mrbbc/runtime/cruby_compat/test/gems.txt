@@ -2,15 +2,16 @@
 # versions, checked against the .gem's SHA-256, unpacked under build/cruby_compat/gems (CRUBY_COMPAT_GEMS overrides).
 # Neither side runs a gem's extconf.rb: CRuby's build is a generated `create_makefile(INIT)`, so a gem's configuration
 # results are given here as CFLAGS.
-# columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, or - for all *.c) CFLAGS...
+# columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, globs allowed, or - for all *.c) CFLAGS...
+# (@GEM@ in a flag is the gem's directory)
 unf_ext     unf_ext    0.0.9.1 926114a858934126c6bbfd3254347dadb5dae354711869368c0f75e3765fc6e9 ext/unf_ext unf_ext unf.cc -DHAVE_RUBY_ENCODING_H=1
 fast_blank  fast_blank 1.0.1 269fc30414fed4e6403bc4a49081e1ea539f8b9226e59276ed1efaefabaa17ea ext/fast_blank fast_blank -
 cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526debf7f0a0e6f8bb ext/cgi/escape escape -
 puma_http11 puma       8.2.0 236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde ext/puma_http11 puma_http11 http11_parser.c,puma_http11.c
 redcarpet   redcarpet  3.6.1 d444910e6aa55480c6bcdc0cdb057626e8a32c054c29e793fa642ba2f155f445 ext/redcarpet redcarpet -
 msgpack     msgpack    1.8.7 dfefec761b5f9047e6e8d95d2c7f8af4b3725d984a01942adc533aa819a2df33 ext/msgpack msgpack - -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_RB_PROC_CALL_WITH_BLOCK -DHAVE_RB_GC_MARK_LOCATIONS -DHASH_ASET_DEDUPE=0 -DSTR_UMINUS_DEDUPE_FROZEN=0
-json_parser json 2.10.2 34e0eada93022b2a0a3345bb0b5efddb6e9ff5be7c48e409cfb54ff8a36a8b06 ext/json/ext/parser parser - -std=c99 -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_STRNLEN -DHAVE_RB_HASH_BULK_INSERT
-json_generator json 2.10.2 34e0eada93022b2a0a3345bb0b5efddb6e9ff5be7c48e409cfb54ff8a36a8b06 ext/json/ext/generator generator - -std=c99 -DJSON_GENERATOR
+json_parser json 2.21.2 1f1d3b7cf2b3ba1a69beca0bb6db13d5438b80bff3cd54cdaaa620b9b07c1c6a ext/json/ext/parser parser - -std=c99 -DHAVE_RB_ENC_INTERNED_STR -DHAVE_RB_STR_TO_INTERNED_STR -DHAVE_RB_HASH_NEW_CAPA -DHAVE_RB_HASH_BULK_INSERT -DHAVE_CONST_RUBY_TYPED_EMBEDDABLE
+json_generator json 2.21.2 1f1d3b7cf2b3ba1a69beca0bb6db13d5438b80bff3cd54cdaaa620b9b07c1c6a ext/json/ext/generator generator - -std=c99 -DHAVE_CONST_RUBY_TYPED_EMBEDDABLE -DJSON_GENERATOR
 yajl        yajl-ruby 1.4.3 8c974d9c11ae07b0a3b6d26efea8407269b02e4138118fbe3ef0d2ec9724d1d2 ext/yajl yajl - -Wno-declaration-after-statement -DHAVE_RUBY_ENCODING_H
 oj          oj        3.16.11 2aab609d2bc896529bd3c70d737f591c13932a640ba6164a0f7e414efdb052b1 ext/oj oj - -DRUBY_TYPE=ruby -DRUBY_RUBY -DRUBY_VERSION=3.4.9 -DRUBY_VERSION_MAJOR=3 -DRUBY_VERSION_MINOR=4 -DRUBY_VERSION_MICRO=9 -DIS_WINDOWS=0 -DRSTRUCT_LEN_RETURNS_INTEGER_OBJECT=0 -DHAVE_STPCPY=1 -DHAVE_PTHREAD_MUTEX_INIT=1 -DHAVE_GETRLIMIT=1 -DHAVE_RB_ENC_INTERNED_STR=1
 cbor        cbor      0.5.9.6 434a147658dd1df24ec9e7b3297c1fd4f8a691c97d0e688b3049df8e728b2114 ext/cbor cbor - -std=c99 -DHAVE_RB_STR_REPLACE=1 -DHAVE_RB_INTEGER_UNPACK=1 -DHAVE_RB_INTERN_STR=1 -DHAVE_RB_SYM2STR=1 -DHAVE_RB_STR_INTERN=1 -DHAVE_RUBY_ST_H=1
@@ -33,3 +34,13 @@ pg          pg             1.7.0  f7b536501284e883d4c9ef86dbde0313063e4aaafc2357
 rinku       rinku          2.0.6  8b60670e3143f3db2b37efa262971ce3619ec23092045498ef9f077d82828d7d ext/rinku rinku -
 smarter_json smarter_json  1.2.6  6638a2d23954e26d268212b4c8f5b9871d31b72f3d169371cca1082c1a722b45 ext/smarter_json smarter_json -
 ed25519     ed25519        1.4.0  16e97f5198689a154247169f3453ef4cfd3f7a47481fde0ae33206cdfdcac506 ext/ed25519_ref10 ed25519_ref10 -
+landlock    landlock       0.6.0  fb8ae70640636a170770dcd28c77a5a0e29d4edce29f9f421b6d641f02f6f3b6 ext/landlock landlock landlock.c -D_GNU_SOURCE -DHAVE_LINUX_LANDLOCK_H -DHAVE_LINUX_SECCOMP_H -DHAVE_LINUX_FILTER_H -DHAVE_SYS_PRCTL_H -DHAVE_SYS_SYSCALL_H -DHAVE_SYS_RESOURCE_H -DHAVE_FCNTL_H
+erb_escape  erb        6.0.7  c5ca6dc25b0ef974a44dc8f59fe847577122483b1968a38dec305c60bf91ee92 ext/erb/escape escape -
+# nokogiri: against the system's libxml2 and libxslt, and the gem's own Gumbo parser
+nokogiri    nokogiri       1.19.7 abe94507c54cb18f872777b16bdca4aad32b1abdc4c52fe843f1c80fbdf992b8 ext/nokogiri nokogiri *.c,../../gumbo-parser/src/*.c -I@GEM@/gumbo-parser/src -I/usr/include/libxml2 -DHAVE_RB_CATEGORY_WARNING -DNOKOGIRI_OTHER_LIBRARY_VERSIONS=\"\" -lexslt -lxslt -lxml2
+# psych: against the system's libyaml
+psych       psych          5.3.1 eb7a57cef10c9d70173ff74e739d843ac3b2c019a003de48447b2963d81b1974 ext/psych psych - -lyaml
+# google-protobuf: its C half with the bundled upb and utf8_range
+protobuf    google-protobuf 4.36.2 2f8daff50ae14aad36ab0ccdcf284065fa71d726c444efe114e6db82ffe62494 ext/google/protobuf_c protobuf_c protobuf.c,convert.c,defs.c,message.c,repeated_field.c,map.c,ruby-upb.c,shared_convert.c,shared_message.c,third_party/utf8_range/utf8_range.c -DNDEBUG -D_GNU_SOURCE -I@GEM@/ext/google/protobuf_c/third_party/utf8_range
+# mini_racer: V8 is the static library of the libv8-node gem, which has to be beside it (the test is left out where it is not)
+mini_racer  mini_racer      0.22.1 c0a7baa4035fe57488bf9856bdafb657c99997cbe0441b1838cfd886fe21518a ext/mini_racer_extension mini_racer_extension mini_racer_extension.c,mini_racer_v8.cc -std=c++20 -fno-rtti -fno-exceptions -fno-strict-aliasing -I@GEM@/../libv8-node-24.12.0.1-x86_64-linux/vendor/v8/include -Wl,@GEM@/../libv8-node-24.12.0.1-x86_64-linux/vendor/v8/x86_64-linux/libv8/obj/libv8_monolith.a -lpthread

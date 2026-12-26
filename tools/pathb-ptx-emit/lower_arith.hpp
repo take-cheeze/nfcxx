@@ -206,7 +206,13 @@ class FnCtx {
   std::string load_space_of(const std::string &areg, std::string &at);
   // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
+  // (the name may be a register with the parameter-space address: an element at an index known only when it runs)
   std::map<std::string, std::pair<std::string, long long>> param_addr;
+  // [NAME+OFFSET] of a register in param_addr, K bytes on, or ""
+  std::string param_at(const std::string &areg, long long k) const {
+    auto it = param_addr.find(areg);
+    return it == param_addr.end() ? "" : "[" + it->second.first + "+" + std::to_string(it->second.second + k) + "]";
+  }
   std::string trace_scope;  // the inlined function whose body is being compiled (LOCAL_TRACE): the owner of a slot name
   // register => its value as a sum (Lin), for the element addresses (lower_mem's index): an int that is another plus a
   // constant (S + K), a multiple of one (M * S + M * K), a sum of two (S1 + S2 + K), a product with a register ((r + c) * n:
@@ -294,6 +300,9 @@ class FnCtx {
   std::map<std::string, RegInfo> sra_fields;
   std::set<std::string> carrier_slots;
   std::map<std::string, std::string> carrier_val;
+  std::map<std::string, std::set<std::string>> carrier_vals;  // the tokens stored in each carrier so far
+  // slot_consts holds a carrier's token too (its hash, with this size), so that the joins of paths apply to it
+  static constexpr long long kCarrierSize = -1;
   // The alias token of x (a slot in sra_slots, or a register holding a token), or "" when x is not one.
   std::string token_value(const Node &x) const;
   // The alias token of a let's value (the address of a field, a copy of a token, a load of a carrier), or "".
@@ -335,6 +344,8 @@ class FnCtx {
   void int_convert(const std::string &dest, const Ty &ty, const std::string &a, const Ty &aty);
   void float_to_int(const std::string &dest, const Ty &ty, const std::string &a, const Ty &aty);
   void canon(const std::string &dest, const Ty &t);
+  // the register that rval just gave a value of its type's canonical form (a move of one): canon has nothing to do
+  std::string canonical_;
 
   // The Ruby's rval branches for the memory forms: load, load.v, bitcast (to a pointer), offset and index. Returns false
   // when h is not one of them.

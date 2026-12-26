@@ -63,6 +63,12 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     done, and no fetch is started while another still runs (one head ahead: 1.21 ms; this way 0.75, at 1920 slots). A cache
     length that is a power of two puts every key row in the same few L2 sets: 1.45 ms at 2048 slots, 1.05 at 1920 with the
     same kernel. So use another multiple of 32.
+    `--kv16` (`compile(..., kv16: true)`): the caches are states only the fused attention reads and only slot scatters write, so
+    they can take the kernel's own layout: keys `[g, n / 32, k / 2, 32, 2]` and values `[g, n / 2, d, 2]` in fp16, whose pairs
+    `Q6_Vsf_vdmpyacc_VsfVhfVhf` multiplies and adds straight into IEEE float32. 64 rows over 4224 slots: attention 1.93 -> 0.71 ms,
+    the cache writes 0.55 -> 0.15 ms. That instruction needs `hvx-ieee-fp`, which gives the qf32 kernels wrong results when it is
+    set for the whole file: a `#pragma clang attribute` turns it on around this kernel and its helpers only (helpers outside it
+    are not inlined). The compile refuses caches with other readers, fewer than 512 slots, or a host that would have to know the layout.
   - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
     only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
     `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
@@ -74,6 +80,8 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     for the elements at or above the k-th largest (24 x 107520, k = 4: 0.46 ms). `ArgMax` of an fp16 product is its k = 1. `Concat` along the leading axis.
   - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
     independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
+  - Norms and elementwise kernels over more than 256 KB fetch their next row (short rows: 8 KB of them) into the L2 while they
+    compute this one. 64 x 2560: rms 270 -> 146 us, residual add 261 -> 136 us, the same bits.
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
   - A kernel whose work is at least 8K elements splits its rows over the program's 4-thread pool.
   - HVX has no float division, square root or exp: a reciprocal is a bit estimate and three Newton steps, 1/sqrt the same
@@ -114,6 +122,112 @@ rows; a scatter would write only those).
 `mk_layer_fixture.py`): the kernels it picks, the dataflow, the in-place caches, the output layout and program lines, and
 with `CLANG` set that every kernel compiles for v68 HVX. The values are checked on the board: qemu does not run HVX qf32.
 
+## Convolutional models
+
+`scripts/uopgen/targets/onnx_dsp_conv.rb` (2026-12-25). Models from onnxmodelzoo, simplified by onnxsim and compiled by
+`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 200 or 300 Imagenette images.
+"First version" is the same path before the work under "What made them faster":
+
+| | first version | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
+|---|---:|---:|---:|---:|
+| ResNet-18 | 4.1 ms | 2.0 ms | 300 of 300 | 235 / 235 |
+| ResNet-18, a batch of 4 | 12.2 ms | 6.9 ms | 300 of 300 | 235 / 235 |
+| MobileNetV2 1.0 | 4.6 ms | 1.4 ms | 300 of 300 | 240 / 240 |
+| ResNet-50 | 7.2 ms | 3.9 ms | 300 of 300 | 261 / 261 |
+| ResNet-50-D (average pools) | 8.2 ms | 4.3 ms | 200 of 200 | 174 / 174 |
+| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 5.2 ms | 200 of 200 | 180 / 180 |
+| ShuffleNetV2 1.0 | 2.6 ms | 1.1 ms | 299 of 300 | 241 / 241 |
+| MobileNetV3-Large 1.0 | 5.2 ms | 1.8 ms | 300 of 300 | 254 / 254 |
+| EfficientNet-B0 | 9.9 ms | 2.4 ms | 300 of 300 | 256 / 256 |
+| DenseNet-121 | 11.2 ms | 4.0 ms | 200 of 200 | 161 / 161 |
+| DeiT-Tiny | 7.7 ms | 2.2 ms | 300 of 300 | 230 / 230 |
+
+- **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
+  shuffle away.
+- **A convolution is a matrix product**: 32 output pixels a tile, the kernel's taps times the input's channel blocks as its inputs. It
+  runs in steps: while the HMX does one, the other threads bring in the operands of the next and write out the last one's result.
+  A Relu, a Clip from 0 and the Add of a residual are part of the writing.
+- **The first layer** has 3 channels, so its kernel's columns become channels too (7 x 3 = 21): 4.4 -> 1.2 ms for ResNet-18's.
+- **Depthwise convolutions and pools** run on the HVX threads.
+- **Groups**: an output block (32 channels) reads the input blocks its groups span: one for ResNeXt's.
+- **A batch** is more pixels: a plane holds one image after another, so a tile may span two.
+- **Views** (`onnx_dsp_views.rb`): Reshape, Transpose, Slice, Split, Squeeze, Gather by constants and Concat along the channels only note where
+  a tensor's elements lie in the maps. A channel shuffle is then one selection of channels, and a DenseNet's Concat is read block by block by
+  the kernel that follows it. Only a shape that mixes channels and pixels in one axis goes through float32.
+- **Elementwise ops** (`onnx_dsp_maps.rb`) are joined into one expression and computed when something else reads it: Concat,
+  BatchNormalization and Relu are one kernel. Operands may be maps, a value a channel, or one pixel an image (squeeze and excite).
+- **A transformer's [N, tokens, C]** is a map whose pixels are the tokens. An attention's heads are ranges of its channels, and each head's
+  products run on the HMX with one computed matrix as the weights. LayerNormalization and Softmax run over a pixel's channels.
+- **Patches** (a stride equal to the kernel, a transformer's first layer): a patch's numbers become one pixel's channels, then a 1x1 product.
+
+### What made them faster
+
+- **Maps in the VTCM between kernels.** `dsp_graph.rb` places regions there by their lifetimes if every kernel that touches one allows it
+  (`/* vtcm-access: .. */`). The HMX's own pool is 3 MB of the 8; 2 to 3.5 MB measure the same.
+- **Results over operands** (`OnnxDSP.in_place`): an elementwise kernel, or a convolution's residual, writes into an operand nothing reads again.
+- **Functions by vgather.** sigmoid, exp, Gelu and expressions with them are a table of all 65536 fp16 values, made once a program and loaded
+  into the VTCM once a run. A table must not cross a 128 KB page (`/* vtcm-page: .. */`). Lanes past a map's last channel all hold the same
+  number, and 64 reads of one bank take as many turns: they get other indices (144 channels: 123 -> 57 us; 33 since a thread starts 16 gathers before it reads the first). Without VTCM the kernel computes.
+- **Operands of a product.** Preparing them was index arithmetic, not copying: about 480 cycles a tile. The runs of pixels are now found once
+  a job. Weights come by user DMA (DDR to VTCM 23 GB/s; l2fetch and three threads 14), so the threads have the maps to themselves.
+- **Tiles of whole rows** (`OnnxDSPConv::Slide`). A tile of 32 pixels in raster order needs its operands made for every tap. A tile that holds
+  whole output rows (56 pixels: two tiles a row; 14: rows r and r + 7 in one) has the operands of the tile a row lower but for one input
+  row, so a 3x3 kernel's operands lie once in the VTCM, `[tile column][input row][dx][block]`, and an output's 36 tiles are a window that slides down. The
+  weights are `[tap][block]` then. It costs the lanes past a row's end; the planner takes the cheaper way (one image, no dilation, one group).
+  DenseNet's 128 x 56 x 56 -> 32: 153 -> 89 us.
+- **Rows side by side.** A depthwise convolution interleaves two rows of its window (8 bits: four) and multiplies pairs (quadruples) of taps at
+  once, a pixel a vector. A max pool takes the rows' maximum first.
+- **16-bit arithmetic** in Softmax, LayerNormalization and `x * k + b` within bounds (`Maps.linear`: BatchNormalization with its Relu).
+- **Shuffles in registers.** A transpose's five shuffle steps over an array of vectors, stored and loaded again each step, took 20 cycles a shuffle.
+  Three steps of 8 vectors and two of 4 with everything in registers (`OnnxDSPConv.turn`): the first layer's input 250 -> 100 us, a
+  197 x 197 matrix's transpose 50 -> 4 us.
+- **The thread pool polls** for about 50 us before it sleeps on a futex; two qurt barriers cost 4 us a call. Language models and Looped ConvNeXt
+  give the same bits in the same time as before.
+
+Traps: `Q6_Vhf_vcvt_VsfVsf(a, b)` puts a in the even lanes, the opposite of `Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo))`. An emulator
+written from the wrong assumption agreed with the wrong kernel; only the board showed it.
+
+What did not help: rows of a depthwise kernel in the VTCM instead of the stack (6 %; a branch a pixel in the loop that made them was the cost,
+packets and not memory being what the threads run out of), small products on one thread (slower).
+
+What is left (us a run): convolutions whose time is reading their weights from the DDR (512 x 7 x 7 -> 512: 210 for 4.6 MB), EfficientNet's
+depthwise 730 and maps 560, DeiT's softmax 390 (36 calls, one a head) and norms 275, DenseNet's maps 1100.
+
+### Quantized to 8 bits
+
+A model with QuantizeLinear / DequantizeLinear pairs (onnxruntime's `quantize_static` with `QuantFormat.QDQ`; uint8 or int8 maps, int8
+weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Against onnxruntime with the same quantized model, 100 to 300 images:
+
+| | first version | time on the DSP | in fp16 | same class | top-1 of 1000, DSP / onnxruntime |
+|---|---:|---:|---:|---:|---:|
+| ResNet-18 | 2.9 ms | 1.1 ms | 2.0 ms | 296 of 300 | 236 / 238 |
+| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 1.0 ms | 1.4 ms | 273 of 300 | 235 / 233 |
+| ResNet-50 | 5.6 ms | 2.2 ms | 3.9 ms | 295 of 300 | 260 / 258 |
+| ShuffleNetV2 1.0 | 2.2 ms | 0.83 ms | 1.1 ms | 287 of 300 | 238 / 242 |
+| MobileNetV3-Large 1.0 | 4.9 ms | 1.7 ms | 1.8 ms | 179 of 200 | 163 / 161 |
+| DeiT-Tiny | 6.1 ms | 2.8 ms | 2.2 ms | 179 of 200 | 148 / 149 |
+| EfficientNet-B0 | 8.6 ms | 3.5 ms | 2.4 ms | 98 of 150 | 53 / 49 |
+| DenseNet-121 | 9.3 ms | 4.8 ms | 4.0 ms | 53 of 100 | 15 / 14 |
+
+The last three are now faster in fp16: their softmax, products of maps and Concats of other scales go through fp16 and back.
+
+onnxruntime with and without its graph optimizations gives this MobileNetV2 the same class for 139 of 150 images (141 for MobileNetV3, 139 for DeiT,
+130 for EfficientNet, 131 for DenseNet): their layers amplify a difference of one step. This quantization also ruins the last two (they are
+right for about 5 of 6 images in float32), so their rows say nothing about use. Each layer alone, from onnxruntime's inputs, is exact or within
+1 step for the first 22 of both.
+
+- **The HMX** multiplies 64 pixels x 32 uint8 inputs by 32 int8 weights for each of 32 outputs in 8.0 ns (fp16: 32 pixels in 12.1 ns).
+  It scales the sums to 8 bits by a table; the scale has 11 bits, so 2 % of the results are off by 1 and none by more.
+- **On the HVX**: depthwise convolutions, Add and MaxPool. An expression of one map (sigmoid, hard swish, Gelu) is a table of 256 bytes, a Concat of
+  parts with other scales a table a part; products of maps are computed in float and rounded once. The rest (means, softmax, products of two
+  computed matrices, average pools, a Relu alone, an Add that something reads
+  before it is quantized) is done in fp16 between two conversions.
+- **Traps**: a qf32 sum loses the last bit of a float, so rounding to an integer needs fraction bits to spare; the difference of two close
+  fp16 values in qf16 loses its low bits. 1 / (1 + exp(-x)) was garbage below x = -87, where the reciprocal's first estimate is negative.
+
+`tests/uop/hexagon_graph/test_onnx_dsp_conv.rb` and `test_onnx_dsp_maps.rb` compile whole programs for the host, with the HVX intrinsics and the HMX written in C, and
+compare them with the ops done plainly.
+
 ## Checked against the fork
 
 The kernels and their sources are written the way the fork's renderer writes them for these ops. For the same model, nfcxx
@@ -140,7 +254,9 @@ while nfcxx passes the product on directly.
 
 ## Next
 
-- The same `--std` form for `qwen3/export_blocks.py`, then drop the fork path (`compile_v69.sh`) from `tools/hexagon-llm`.
+- Qwen3 and Llama compile through `tools/hexagon-llm/common/decoder_onnx.py` (2026-12-25); drop the fork path (`compile_v69.sh`)
+  from `tools/hexagon-llm`.
+- Matrices whose inputs are not a multiple of 128 (pad the codes and the operand) or are more than 10240 (split the product).
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
-- Move the QDQ CNN path the same way (`QLinearConv` and a table-lookup op from onnxsim, `hmx_qconv.rb` in nfcxx).
+- The heads of an attention as one call each for scores, softmax and values, instead of one a head.

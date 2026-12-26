@@ -11,7 +11,7 @@ buffer) at 80,959 LUTs and 100.5 block RAMs of 36 Kbit on a ZCU102. A GW2AR-18 h
 
 `tests/veryl/nvdla/run.sh` (7 s) compares it with a naive convolution on plain arrays: 3000 random layers for the host's build
 and 2500 for the module in Verilator, each with 1, 2 and 4 kernels at a time. Everything the layouts leave open is
-filled with junk. 18 changed versions of the source, and a module made of one of them, have to fail.
+filled with junk. 27 changed versions of the source, and a module made of one of them, have to fail.
 
 ## What it does
 
@@ -31,13 +31,27 @@ line and surface strides and the shifts are arguments; bias and multiplier are 1
 With `depthwise` each group of 8 kernels takes the next surface as its input. A kernel whose only weights that are not 0 are those of its
 own channel is then a depthwise convolution, and with weights of 1 and a multiplier and shift for 1 / (width * height) the average of a
 pooling. With `max` too, the maximum of the products takes the place of their sum: a maximum pooling. All of these compute `KERNELS`
-products a cycle, not 8 times as many.
+products a cycle, not 8 times as many, or with `wide` 8.
+
+### 8 kernels a step
+
+With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once: 64 products a cycle, not 32, with 32 more multipliers. A row
+of the weights' memory then has 64 bytes, 8 channels of each of the 8 kernels, and half as many rows: the same block RAMs. With `depthwise`
+it is 8 products a cycle, not 4, the first kernel's 8 multipliers, and the 8 weights are a row's first bytes. Without `wide` the second half
+of a row is not used.
+
+Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
+behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for kernels of 1x1 with
+8 channels or less or depthwise, and for images. A run takes one cycle more.
+
+(Before the rows were wider, `wide` was for weights of 4 bits, two kernels' in a byte. It was as quick as this is with 8 bits, and cost accuracy:
+below.)
 
 ## Cycles
 
 `steps + 13`, checked for each layer of the test, with
 
-    steps = kernels / KERNELS * output width * output height * kernel width * kernel height * ceil(channels / 8)
+    steps = kernels / KERNELS (8 with wide) * output width * output height * kernel width * kernel height * ceil(channels / 8)
 
 (kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
 the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
@@ -93,6 +107,9 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | 4 kernels at a time | 14,353 | 2,768 | 6,626 | 46 | 12 | 32 | 53.3 |
 | the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
 | the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
+| with `wide` | 16,598 | 3,080 | 8,660 | 46 | 12 | 64 | 60.8 |
+| the same with the lite CPU (below) | 15,963 | 3,020 | 8,337 | 40 | 8 | 64 | |
+| 8 kernels of 8 bits a step, rows of 64 bytes of weights | 16,388 | 3,036 | 8,608 | 40 | 8 | 64 | |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
@@ -146,6 +163,48 @@ nothing else is said. Two things were in the way:
 | MobileNetV2 | 16,752,256 | 349 | 16,769,523 | 266 |
 
 All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
+
+### The lite CPU and 54 MHz with 4 kernels at a time
+
+With `wide` the SoC could seldom be placed: of 8 seeds, 2. The chip has 24 blocks for multipliers, and one holds 2 MULT18X18 or 4 MULT9X9, not
+both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 of the CPU) fit into 6, but nextpnr puts them where the wires are
+short, often one to a block, and does not move them when the small ones find no place. Giving them places beforehand fails too: it does not
+place the cells that belong to a multiplier with it. 4-bit products of LUTs cost 1,900 LUT4 for half of them.
+
+So `run.sh` takes LiteX's `lite` VexRiscv for 4 kernels at a time (`CPU_VARIANT=standard` for the other): it multiplies with an adder, a bit a
+cycle, which leaves 8 MULT18X18, and then the small ones have their 16 blocks wherever those are. It is 400 LUT4 smaller and has no
+data cache, so 6 block RAMs are free again. Two things came with it:
+
+- Without the data cache the answer of the bus goes through the CPU to its next fetch in the same cycle: 17 to 19 ns with the bus's arbiter and
+  decoder before it. `soc.py` gives the CPU's data bus a register on the way back for this variant, a cycle for each access.
+- The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
+  The analyser's figures for all builds with this CPU, in MHz:
+
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step |
+  | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 |
+  | 54 | | 54.2, 63.3 |
+
+  nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asks for 54 MHz with 4
+  kernels at a time (`CLOCK=N` for another). LiteDRAM's `cmd_buffer_buffered` gave 61.9 and 58.2 for 60.
+
+The copier's requests to the SDRAM's port also go through a buffer now (`stream.Buffer`), as the path from LiteDRAM's grant through `ready` back
+into the copier was 17.5 ns in one placement.
+
+The networks do not notice the CPU: it writes registers and waits. MobileNetV2, then with 4 bits in all layers of 1x1, took 10,135,355 cycles an image with it
+and 10,144,226 with the standard one, ResNet-8 490,445 and 490,013. What the CPU computes itself is almost 3 times slower (the first layer of the test in
+plain C++: 47.1 million cycles, not 16.8).
+
+On the board, all as the host computed:
+
+- with 4 bits, the build for 63 MHz that reached them: 60 layers and the test of the SDRAM, ResNet-8 200 images 20 times, MobileNetV2 in three
+  versions 8 images 25 times, 50,000 images of digits; the three for 60 MHz: the layers and the test of the SDRAM on each, and one of the networks
+  on each;
+- with 8 kernels of 8 bits a step, two of the builds for 60 MHz, which the analyser has at 57: the layers and the test of the SDRAM on both,
+  ResNet-8 200 images 20 times on both, MobileNetV2 8 images 25 times on one and 50,000 images of digits on the other; the two for 54 MHz:
+  the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times
+  on the other.
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -256,6 +315,14 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | the first version | 22,026,177 |
 | a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so the input is copied once and not for each part of the kernels; the firmware writes only the registers that change from a run to the next, from a list it makes once | 20,735,971 |
 | the copies go on while the module computes, as above | 16,752,256 |
+| the SDRAM's clock for 63 MHz, a cycle more for each read | 16,769,523 |
+| 8 depthwise kernels a step | 14,535,067 |
+| 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
+
+The last is 202 ms at the 54 MHz that `run.sh` asks for with 4 kernels at a time. Of its cycles the layers of 1x1 take about 6 million, the
+depthwise ones 3.2 million, which the 8 bytes a cycle of the input's memory limit, and the first layer 0.8 million. ResNet-8 takes 299,356
+cycles, 5.5 ms, and the digit network 14,313, 0.27 ms. At 60 MHz, where two builds passed everything on the board but the analyser sees 57,
+MobileNetV2 is 182 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
@@ -266,6 +333,23 @@ The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this 
 
 onnxsim's calibration by the mean square error did best on 1000 other images: 776 right, 778 in float32, 765 with the zoo's own int8 file. Its
 ranges by minimum and maximum gave 749. Its equalization of weights across layers leaves depthwise layers and Relu6 out, so it does nothing here.
+
+Weights of 4 bits were tried for the layers of 1x1, when the module took 8 kernels a step only with them (10,144,226 cycles with all 35 of
+them and 12,917,293 with the 9 that have 60,000 weights or more; that version is in the history of `quantize.py`). onnxsim's quantizer has 8
+bits only, and its methods of rounding are not for convolutions. All layers of 1x1 with 4 bits had 77.13 % of the 2825 images right by
+onnxruntime, 1.6 points less than with 8: 154 images were wrong that had been right, and 114 the other way round. The layers with few weights
+are what it costs, and they are at the front, where the images are large and most of the time goes. The 9 large ones alone showed no loss
+(79.36 %). On the 1000 other images, all layers of 1x1 with 4 bits:
+
+| Rounding | Right of 1000 |
+| --- | --- |
+| to nearest, the scale with the least square error of the weights | 495 |
+| the bias makes up for the mean of the change | 702 |
+| GPTQ: the weights that are still to be rounded make up for the error of those before, by how the inputs go together | 763 |
+| the scale with the least error of the output | 767 |
+| (8 bits, onnxsim) | 776 |
+
+onnxruntime's optimizations change how some layers round, for int8 by 19 of the 2825 images. The table of the 2825 is without them, that of the 1000 with.
 
 ## Not covered
 
