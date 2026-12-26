@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <string>
 
@@ -183,7 +184,9 @@ inline long long hot(void* user, const char* function, const void*, std::size_t)
   Adapt* ad = static_cast<Adapt*>(user);
   if (ad->entry == function) return 0;  // (new code would be the same without its six instructions of counting, for a third of a millisecond)
   if (!__atomic_load_n(&ad->ready, __ATOMIC_ACQUIRE) || pthread_mutex_trylock(&ad->lock) != 0) return ad->period;
+  int e = errno;  // the snippet's, which has called nothing here that could set it
   ad->api->tier(ad->ctx, function, ad->size);  // refused (a function that has no slot): it keeps its code, and is not asked again
+  errno = e;
   pthread_mutex_unlock(&ad->lock);
   return 0;
 }

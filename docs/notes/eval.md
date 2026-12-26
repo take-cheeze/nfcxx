@@ -45,8 +45,8 @@ Finding the driver, hashing a source, the per-user cache directory, running the 
 4. `dlopen(RTLD_NOW | RTLD_LOCAL)` once per distinct source per engine; handles stay open until the destructor
    `dlclose`s them. `nfceval_entry` is looked up with `dlsym`.
 5. An engine remembers the hash of each snippet by its text and result type until a binding's declaration, the prelude, a flag, the
-   driver or the route changes, so a further `eval` of a loaded snippet neither writes the source nor hashes it (60 thousand
-   instructions of the 64 thousand that such an `eval` took). Binding another object of the same type keeps it.
+   driver or the route changes, so a further `eval` of a loaded snippet neither writes the source nor hashes it (50 thousand
+   instructions of the 53 thousand that such an `eval` of `x * 2 + 1` took). Binding another object of the same type keeps it.
 6. Bound functions are called through `R (*thunk)(void* state, A...)` pointers with the argument types spelled in the
    source; the host side of the thunk calls the stored callable (a heap copy kept by the engine).
 
@@ -179,8 +179,8 @@ x86-64, arm64 or riscv64. `tests/eval/run.sh` runs the whole host test on it for
 
 | | `x * 2 + 1` | `std::string`, `throw` and `catch` | per eval |
 |---|---|---|---|
-| shared object, cold | 1.2 s | 1.4 s | 0.45 us |
-| jit, cold | 1.1 s | 1.2 s | 0.43 us |
+| shared object, cold | 1.2 s | 1.4 s | 0.39 us |
+| jit, cold | 1.1 s | 1.2 s | 0.25 us |
 | shared object, warm | 0.1 ms | 0.1 ms | |
 | jit, warm | 0.5 ms | 0.3 ms | |
 | jit, the IL cached and the code not (28 functions compiled) | 1.1 ms | 1.6 ms | |
@@ -206,12 +206,12 @@ best of 7 runs of 200 on a busy machine; the instructions are the measure):
 
 | snippet | as it is | adaptive | us | us, adaptive |
 |---|---:|---:|---:|---:|
-| `helpers`: two small functions of the prelude in the loop | 1.204 | 1.204 | 87 | 85 |
-| `kernel`: a loop without calls | 35.87 | 35.97 | 3240 | 2970 |
-| `fnptr`: a function pointer from a table | 1.404 | 1.204 | 106 | 45 to 89 |
-| `virtual`: a virtual function | 2.204 | 1.904 | 121 | 67 |
-| `function`: a `std::function` | 5.004 | 3.004 | 353 | 205 |
-| `vector`: two `std::vector<long>` | 4.206 | 4.206 | 300 | 300 |
+| `helpers`: two small functions of the prelude in the loop | 1.204 | 1.204 | 81 | 84 |
+| `kernel`: a loop without calls | 35.87 | 35.97 | 3020 | 2880 |
+| `fnptr`: a function pointer from a table | 1.404 | 1.204 | 100 | 44 |
+| `virtual`: a virtual function | 2.204 | 1.904 | 114 | 66 |
+| `function`: a `std::function` | 5.004 | 3.004 | 336 | 199 |
+| `vector`: two `std::vector<long>` | 4.206 | 4.206 | 292 | 292 |
 
 So it pays for a snippet that runs long, or often, and calls through a function pointer, a virtual function or a `std::function` (a seventh to
 two fifths of the instructions, and more of the time: the processor no longer waits for the call's target), and for nothing else. That is
@@ -221,8 +221,8 @@ why it is opt-in. What it costs:
   pointer (`fnptr`'s and `function`'s loops take twice the instructions until then, `kernel`'s a tenth more);
 - each exported function is reached through a slot, two instructions more at a call (`function`: 14% more instructions before it is compiled
   again);
-- compiling a function again takes 0.15 to 0.3 ms, once, whether or not anything was inlined (`vector`: 11 functions, nothing gained);
-- loading a snippet takes a third longer when its code is not in the cache (28 functions: 3.3 ms for 2.4), and the same when it is.
+- compiling a function again takes 0.1 to 0.5 ms, once, in the thread that runs it, whether or not anything was inlined (`vector`: 11 functions, nothing gained);
+- loading a snippet takes a quarter longer when its code is not in the cache (the two snippets of `bench.cpp`: 3.1 ms for 2.5), and about the same when it is.
 
 A function is not replaced while it runs (pathb-jit.md): a snippet whose one `eval` is one long loop gets new code at the next `eval`.
 
@@ -239,7 +239,7 @@ calls `pathb_jit_tier`. Two things had to change in what the library is given, b
 
 - **Threads.** The library calls `hot` in the thread that runs the code. An engine is for one thread at a time, but a snippet may start
   threads or leave a pointer to one of its functions in the host, so each snippet has a lock for the calls on its context; a thread that
-  finds it taken asks again after another `period`. `tests/eval/host.cpp` makes one function hot in two threads at once.
+  finds it taken asks again after another `period`. The snippet's `errno` is kept over the compile. `tests/eval/host.cpp` makes one function hot in two threads at once.
 - **Caches.** The IL has another key (the source differs), and the library's code cache has the settings in its key. The code that
   `pathb_jit_tier` makes is not cached: a new process counts again.
 - **`forget`** frees the context with all that was compiled again; the functions stay counted in `jit_tiered()`.

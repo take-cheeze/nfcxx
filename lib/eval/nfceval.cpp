@@ -147,7 +147,7 @@ struct Engine::Impl {
   Impl() { adapt_from_env(&adapt_period, &adapt_size); }
   bool adaptive() const { return route == Route::jit && adapt_period; }
   // The key of each snippet evaluated since the configuration last changed, by its result type and text: a further eval of a loaded snippet
-  // then neither writes its source nor hashes it, which was all but a twentieth of its cost (60 thousand instructions).
+  // then neither writes its source nor hashes it, which was nine tenths of its cost (50 thousand instructions).
   std::map<std::string, std::string> memo;
   std::string memo_backend;  // NFCXX_BACKEND when the keys were made (it is part of a shared object's key)
 

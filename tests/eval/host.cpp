@@ -459,6 +459,24 @@ static int run_tests(int argc, char** argv) {
     CHECK(bad[0] == 0 && bad[1] == 0);
     CHECK(e5.jit_tiered() > again);
 
+    std::printf("-- jit, adaptive: errno, and code that runs in constructors and destructors\n");
+    {
+      nfceval::Engine e8;
+      long ended = 0;
+      e8.set_jit_adapt(20, 64);
+      e8.bind("ended", ended);
+      e8.prelude("#include <errno.h>\nstatic long up(long x) { return x + 1; }\nstatic long (*const ups[2])(long) = {up, up};\n"
+                 "__attribute__((noinline)) static long spin(long k) { long s = 0; for (long i = 0; i < k; ++i) s += ups[k & 1](i); return s; }\n"
+                 "__attribute__((noinline)) static long last(long k) { long s = 0; for (long i = 0; i < k; ++i) s += ups[k & 1](i); return s; }\n"
+                 "struct Life { long at; long* out; Life() : at(0), out(nullptr) { for (int i = 0; i < 9; ++i) at += spin(10); }\n"
+                 "  ~Life() { if (out) for (int i = 0; i < 9; ++i) *out += last(10); } };\nstatic Life life;\n");
+      const char* text = "life.out = &ended; long bad = life.at != 9 * 55; for (int i = 0; i < 60; ++i) { errno = 77; bad += spin(10) != 55; bad += errno != 77; } return bad;";
+      CHECK(e8.eval<long>(text) == 0);
+      CHECK(e8.jit_tiered() > 0);
+      CHECK(e8.forget<long>(text));  // the destructor's function gets hot while the code is being released
+      CHECK(ended == 9 * 55);
+    }
+
     std::printf("-- jit, adaptive off: nothing is compiled again\n");
     nfceval::Engine e6;
     e6.set_jit_adapt(0);
