@@ -252,8 +252,56 @@ layer as before and prints a time for each. Of MobileNetV2's 64 first runs 23 ha
 | ResNet-8 | 263,201 | 253,562 |
 | digits | 10,664 | 10,146 |
 
-What is left for MobileNetV2 is words: in the first layers and the last, copies alone take longer than the sums. A depthwise layer and the
-1x1 layer behind it in one pass, without the SDRAM between them, would save the most of them, and is not done.
+What was left for MobileNetV2 is words: in the first layers and the last, copies alone take longer than the sums.
+
+### Two layers in turns
+
+16 of MobileNetV2's layers are of 1x1 and make 6 times as many channels as they get, and a depthwise layer takes these. What is between
+the two was the largest tensor around, stored and loaded again. But 8 channels of it need only 8 kernels of the first layer, and the second makes
+its own 8 channels from only those. So the two take turns (`Pair` and `prepare_pair()` in `driver.h`): a run of the 1x1 layer for 8 kernels, one of
+the depthwise layer for the same 8, and so on. The first one's input stays in the module's memory for all of them, and between them is a place for 8
+channels, no more.
+
+The module writes that place itself. Its writes to `out` are words of 32 bits, as the copier's to `feature` are, so a run can send them into that memory
+instead, from a place on that `dma_out_into` has (`into` of `add_kernel`). `conv.cpp` is the same. The copier uses the same port, but a run
+after such a one loads no input, so there is nothing to arbitrate.
+
+If the input does not fit with that place, `prepare_pair()` goes by strips of the second layer's output, and the lines between the layers that two
+strips need are computed twice: 1.24 times as many as there are at 112x112, 1.25 at 56x56, 1.14 at 28x28 and at 14x14 with 96
+channels, 1.07 to 1.11 for those three with a stride of 2, and none twice in the seven pairs whose input fits. The runs of the 1x1 layer are long and have large weights, those of the depthwise layer are short, at 7x7 189
+cycles against 980 for the 1x1 layer's; so each run loads weights for the layer of the run before it, a turn ahead, and the large ones come while
+the long run computes. Before that the pairs at 7x7 were slower than the layers on their own (174,951 cycles, 156,759 and now 147,749).
+
+`cnn.cpp` makes a pair where nothing else reads what is between the two, the estimates say that it is quicker, and the output does not lie over the
+input, which `onnx-nvdla.rb` now sees to. `PAIRS=0` makes none. MobileNetV2 copies 3.35 million words an image, not 5.18, in 4836 runs, not 3324.
+In simulation, with a wait after each pair:
+
+| pairs of layers | on their own | in turns | of that computing |
+| --- | --- | --- | --- |
+| 112x112, 16 to 96 channels, stride 2 | 793,976 | 662,943 | 611,520 |
+| 56x56, 24 to 144 | 442,523 | 410,069 | 391,392 |
+| the same, stride 2 | 340,003 | 296,924 | 277,452 |
+| 28x28, 32 to 192, two | 353,374 | 311,113 | 297,312 |
+| the same, stride 2 | 134,363 | 119,165 | 112,032 |
+| 14x14, 64 to 384, four | 526,499 | 454,118 | 435,840 |
+| 14x14, 96 to 576, two | 518,347 | 506,775 | 492,480 |
+| the same, stride 2 | 236,263 | 219,373 | 208,440 |
+| 7x7, 160 to 960, three | 470,297 | 443,271 | 431,640 |
+
+The whole network takes 7,080,800 cycles in simulation, 7,468,444 with `PAIRS=0`, and 7,078,468 on the board, 118.0 ms at 60 MHz: 8 images 25 times, all
+outputs exact.
+
+The SoC has 85 LUTs more in Yosys's count (11,881) and 26 flip-flops. Of four seeds asked for 60 MHz the second found no legal placement, and the others have
+62.6, 61.9 and 60.0 by the analyser. The first of them, which looks the best, sent nothing at all on the board, in two tries with a good build between them. Why is
+not known. The analyser cannot follow all of nextpnr's long wires and takes the ends behind them as without delay: 336 in that
+build, more than in any of ten others (159 to 260). So a seed has to run on the board before it is one to use; `run.sh` now takes 3.
+
+`layers.cpp` has 12 random pairs behind its layers, most of them in several strips. ResNet-8 has no pairs and takes 255,065 cycles on the board, where it
+took 253,562; in simulation it is 12 more than before, so that may be where its data are in the SDRAM's rows, which was not looked into.
+
+The layers' own times are now within a few percent of their computing but for the last one, whose weights take 321,602 cycles longer to load than it
+computes, the 1x1 layer from 960 to 320 channels (102,338), and the first two after the image (122,834), which are a depthwise layer and a 1x1 layer that makes fewer channels: such two
+have all channels between them, not 8, and so are no pair here.
 
 ## An image as the input
 
@@ -314,7 +362,7 @@ data cache, so 6 block RAMs are free again. Two things came with it:
 
   The longest path of the last column is the SDRAM controller's in all of them, from a bank's open row through the choice of the next command
   back to that bank's queue, and how long it is depends on the placement more than on what was asked for: nextpnr does not get to 60 by its
-  own count in any of them (54.8 to 57.5). So `run.sh` asks for 60 and for seed 2 with 4 kernels at a time, which has 61.6, and another
+  own count in any of them (54.8 to 57.5). So `run.sh` asked for 60 and for seed 2 with 4 kernels at a time, which had 61.6 (3 now, "Two layers in turns"), and another
   version of the SoC wants the analyser's word on its seeds again.
 
   nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asked for 54 MHz with 4
@@ -461,11 +509,12 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | the copier reads the runs' registers, and what is with it ("The CPU's reads of the SDRAM") | 7,596,090 |
 | the input's memory is a ring | 7,487,802 |
 | a layer begins in the one before | 7,461,650 |
+| a 1x1 layer and the depthwise one behind it in turns | 7,078,468 |
 
-The last is 124 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
-of which the depthwise layers were 2.6; they are 1.1 now, 5.7 in all, and what most of them wait for is the copying of their input and
-output: 3.5 million words are loaded and 1.7 stored, of which the last layer's weights are 0.32. 64 products in every cycle
-would be 4.7 million. ResNet-8 takes 253,562 cycles, 4.2 ms, and the digit network 10,146, 0.17 ms.
+The last is 118 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.5 million words
+are loaded and 0.9 stored, of which the last layer's weights are 0.32. 64 products in every cycle
+would be 4.7 million. ResNet-8 takes 255,065 cycles, 4.3 ms, and the digit network 10,153, 0.17 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

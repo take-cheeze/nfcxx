@@ -39,6 +39,10 @@ before and after go on while the kernel runs. The CPU has no access to the kerne
     NAME_dma_wait      0: load while the run before may go on, 1: not before it is finished, 2: nor before its output is stored
 A run begins when it is loaded, the one before is finished and the output of the one before that is stored. So what a run loads or writes
 has to be somewhere else than what the run before it uses, or dma_wait not 0.
+With add_kernel(..., overlap="P", into="Q"), where the kernel writes P 32 bits at a time and Q has rows of 32 bits or more, a run can write into Q instead of
+P, for a run after it to read:
+    NAME_dma_P_into    0: the run writes P; else 1 + twice the place in Q, in words of 32 bits, where P's begin. Behind Q's end is its start.
+The run after it may load nothing into Q, for the copier has the same way in.
 With dma="sdram" too, the copier can write the registers of the runs itself, from a list in main_ram, so that the CPU does not read that
 from the SDRAM while the copies go on (each of its reads holds them up for about 10 cycles):
     NAME_list_base     where the list begins, in words of 32 bits: for each run pairs of a register's address, as the CPU has it, and its
@@ -150,9 +154,11 @@ class OverlapRAM(LiteXModule):
         rows = max(((used or depth) * width + row - 1) // row, 1)
         self.size = rows * row // 8
         self.addr, self.rdata = Signal(max=max(depth, 2)), Signal(width)
-        self.we, self.wdata = Signal(lanes), Signal(width)
+        self.we, self.wdata, self.elsewhere = Signal(lanes), Signal(width), Signal() # elsewhere: what the kernel writes is for another memory
         self.dma_adr, self.dma_we, self.dma_dat_w, self.dma_dat_r = Signal(30), Signal(), Signal(32), Signal(32)
         self.dma_row_we, self.dma_row = Signal(), Signal(row)
+        # The kernel's way in where another memory's writes can go here: while `into` is high it has the port to write, not the copier.
+        self.into, self.into_adr, self.into_we, self.into_dat_w = Signal(), Signal(30), Signal(), Signal(32)
 
         # # #
 
@@ -161,21 +167,25 @@ class OverlapRAM(LiteXModule):
         column_read, word_read = Signal.like(column), Signal.like(word)
         of_kernel, of_copier = Signal(max=max(rows, 2)), Signal(max=max(rows, 2)) # rows
         data, enable, row_read = Signal(row), Signal(row // 8), Signal(row)
+        copier_adr = Mux(self.into, self.into_adr, self.dma_adr)
         self.comb += [
             column.eq(self.addr[:col_bits] if col_bits else 0), of_kernel.eq(self.addr[col_bits:]),
-            word.eq(self.dma_adr[:word_bits] if word_bits else 0), of_copier.eq(self.dma_adr[word_bits:]),
+            word.eq(copier_adr[:word_bits] if word_bits else 0), of_copier.eq(copier_adr[word_bits:]),
         ]
         self.sync += [column_read.eq(column), word_read.eq(word)]
         if written:
             self.comb += [
                 data.eq(Replicate(self.wdata, per_row)),
-                enable.eq(Cat(*[Replicate(self.we[i], width // lanes // 8) for i in range(lanes)]) << (column * (width // 8))),
+                enable.eq(Cat(*[Replicate(self.we[i] & ~self.elsewhere, width // lanes // 8) for i in range(lanes)]) << (column * (width // 8))),
                 self.dma_dat_r.eq(Array(row_read[i * 32:(i + 1) * 32] for i in range(words))[word_read]),
             ]
         else:
             self.comb += [
                 If(self.dma_row_we, data.eq(self.dma_row), enable.eq(2**len(enable) - 1),
-                ).Else(data.eq(Replicate(self.dma_dat_w, words)), enable.eq(Replicate(self.dma_we, 4) << (word * 4))),
+                ).Else(
+                    data.eq(Replicate(Mux(self.into, self.into_dat_w, self.dma_dat_w), words)),
+                    enable.eq(Replicate(Mux(self.into, self.into_we, self.dma_we), 4) << (word * 4)),
+                ),
                 self.rdata.eq(Array(row_read[i * width:(i + 1) * width] for i in range(per_row))[column_read]),
             ]
         # As in KernelRAM, but what the copier writes a word at a time is in memories of 32 bits if they have 512 rows or less: a block RAM
@@ -196,7 +206,7 @@ class VerylKernel(LiteXModule):
     """The kernel in the file `veryl`, compiled to SystemVerilog in `build_dir`. With `dma`, `dma_bus` is the bus master
     of its copies; with `port`, a 32-bit LiteDRAMNativePort whose memory is `region` of the bus, they go there instead."""
 
-    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None, strided=(), window=None, overlap=None):
+    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None, strided=(), window=None, overlap=None, into=None):
         with open(veryl) as f:
             text = f.read()
         module = re.search(r"^module (\w+) \(\n(.*?)^\) \{", text, re.M | re.S)
@@ -276,6 +286,18 @@ class VerylKernel(LiteXModule):
         if window and (not dma or window not in memories or len(self.rams[window].dma_row) == 32):
             raise ValueError(f"veryl_litex: no window for {window}, which is not a memory with copies and rows of 64 bits or more")
 
+        if into:
+            if not overlap or into == overlap or into not in memories or ports[f"o_{overlap}_wdata"][2] != 32:
+                raise ValueError(f"veryl_litex: no into={into}, which is not a memory with copies, or {name} does not write 32 bits at a time")
+            place_into, now_into = Signal(31), Signal(31)
+            csr = CSR(32, name=f"dma_{overlap}_into")
+            setattr(self, csr.name, csr)
+            source, target = self.rams[overlap], self.rams[into]
+            self.sync += [If(csr.re, place_into.eq(csr.r)), If(go, now_into.eq(place_into))]
+            self.comb += [
+                target.into.eq(now_into[0]), target.into_adr.eq(now_into[1:] + source.addr), target.into_we.eq(source.we[0]),
+                target.into_dat_w.eq(source.wdata), source.elsewhere.eq(now_into[0]),
+            ]
         if overlap: # what to store after the run and what is being stored; as a last place in the lists, for the copier
             stored_from = memories.index(overlap)
             of_run, of_store = [], []
@@ -586,11 +608,12 @@ class VerylKernel(LiteXModule):
         platform.add_source(os.path.join(project, "target", f"{name}.sv"))
 
 
-def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), window=None, overlap=None):
+def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), window=None, overlap=None, into=None):
     """Put the kernel in the SoC: its CSRs under its name, each memory port as a bus region NAME_PORT, if the SoC has
     interrupts its event as the interrupt NAME, and with `dma` its copier as the bus master NAME_dma or, if that is "sdram", as
     a port of soc.sdram. `strided` are the memory ports whose copies can be of several blocks,
-    `window` is the one that can be loaded with the rows of an image, `overlap` the one the kernel writes, for runs that overlap."""
+    `window` is the one that can be loaded with the rows of an image, `overlap` the one the kernel writes, for runs that overlap,
+    and `into` one that it can write instead."""
     port = region = None
     if dma == "sdram":
         region = soc.bus.regions["main_ram"]
@@ -599,7 +622,7 @@ def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), win
         if soc.sdram.crossbar.controller.data_width != 32 or region.origin % region.size:
             raise ValueError('veryl_litex: dma="sdram" needs an SDRAM of 32 bits a cycle, at a multiple of its size')
         port = soc.sdram.crossbar.get_port()
-    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window, overlap)
+    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window, overlap, into)
     soc.add_module(name=kernel.kernel, module=kernel)
     if hasattr(kernel, "write_valid"): # the copier's register writes go where the CPU's do, in the cycles between those
         add_csr_bridge = soc.add_csr_bridge

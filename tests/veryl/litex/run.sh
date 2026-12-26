@@ -6,18 +6,19 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60 (and seed 2). COPIES=dma is for copies over the bus there;
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60 (and seed 3). COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
 # and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
 # CONV=1, 2 or 4 with CPU=1 or TTY=: the convolution of tests/veryl/nvdla with that many kernels at a time instead, on LAYERS (60)
-# layers.
+# layers. The simulation runs PARTS (6) shares of them at the same time.
 # CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
 # (100 simulated, 1000 on the board) of the test set, PASSES (1) times. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
 # ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
 # TIMES=1, with CNN: each layer waits for the end of the one before, for a time of each.
+# PAIRS=0, with CNN: each layer on its own, none in turns with the next.
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
@@ -62,11 +63,12 @@ if [ -n "${CONV:-}" ]; then
     # 8 seeds. The lite one has none. It has no data cache either, and its own longest path and the SDRAM controller's are 15
     # to 18 ns, by the placement: of 3 seeds asked for 60 MHz none reached them by the analyser of gowin-rs-flow (56.9 to 57.8),
     # though the two that were tried passed on the board. With the larger memories 4 of 4 did (60.9 to 62.7), and 2 of 2 asked for 54
-    # had 65.9 and 61.6. As it is now, seeds 1 to 4 have 60.0, 61.6, 58.6 and 61.7, and asked for 57 the first two have 59.8 and 55.0: so 60
-    # and seed 2. A changed SoC wants its seeds looked at again (docs/notes/veryl-nvdla.md).
-    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-2}
+    # had 65.9 and 61.6. As it is now, seeds 1 to 4 have 60.0, 61.6, 58.6 and 61.7, and asked for 57 the first two have 59.8 and 55.0: so 60.
+    # With layers in turns seed 2 has no legal placement, 1, 3 and 4 have 62.6, 61.9 and 60.0, but 1 sends nothing on the board: so seed 3. A
+    # changed SoC wants its seeds looked at again, and run (docs/notes/veryl-nvdla.md).
+    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-3}
   fi
-  export CLOCK=${CLOCK:-63}
+  export CLOCK=${CLOCK:-63} CONV
   sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
   lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
@@ -76,7 +78,7 @@ if [ -n "${CONV:-}" ]; then
   "${CXX:-g++}" -std=c++20 -O2 -DEXPECTED "${sizes[@]/#/-D}" -x c++ "$here/../nvdla/layers.h" -o "$tmp/answers"
   "$tmp/answers" >"$tmp/answers.bin"
   kernels=("@$tmp/conv.veryl")
-  if [ -z "$tty" ]; then parts=6; fi # most of the simulated time is the CPU's, to make the data
+  if [ -z "$tty" ]; then parts=${PARTS:-6}; fi # most of the simulated time is the CPU's, to make the data
   run_firmware="${tty:+#define STRESS}
 #define FIRST 0
 #define ANSWERS \"$tmp/answers.bin\"
@@ -108,6 +110,7 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
 #define PASSES ${PASSES:-1}
 #define TIMES ${TIMES:-0}
+#define PAIRS ${PAIRS:-1}
 #define CPU_PRODUCTS $([ -n "$tty" ] && echo 20000000 || echo 1000000)
 #include \"$here/cnn.cpp\""
   fi
