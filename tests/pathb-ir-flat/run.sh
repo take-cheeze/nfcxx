@@ -175,7 +175,7 @@ if grep -q '^FAIL' "$work"/*.res; then
 fi
 grep -q 'function "unused"' "$work/0.got" && { echo "FAIL: an unused function was kept"; exit 1; }
 # the hand-written callees are inlined
-grep -q '"r.i[0-9]*"' "$work/1.a.got" && grep -q 'eh-resume-outer' "$work/1.a.got" && grep -q '"done.i' "$work/1.a.got" ||
+grep -q '"r.i[0-9]*"' "$work/1.a.got" && grep -q 'eh-resume-outer' "$work/1.a.got" && grep -q '"inl.done.i' "$work/1.a.got" ||
   { echo "FAIL: inline.ir was not inlined"; exit 1; }
 # and the other passes found something to do
 cat "$work"/*.got | grep -q '"pc.v.1"' || { echo "FAIL: no pure call was memoised"; exit 1; }

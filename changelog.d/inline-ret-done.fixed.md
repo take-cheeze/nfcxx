@@ -1,0 +1,1 @@
+- A function with returns in its middle and a local named `ret` or `done`, inlined: the local shared the storage of the inliner's result slot or done flag (wrong results, or a saved register overwritten).

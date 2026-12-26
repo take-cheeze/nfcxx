@@ -812,6 +812,8 @@ EOF2
       ok "default: a unit Path B refuses is made by gcc" || bad "default: a unit Path B refuses is made by gcc" ""
   fi
 fi
+printf 'int main(void) { return 0; }\n' > "$tmp/bprefix.c"
+if out=$("$nfcc" "$tmp/bprefix.c" -Bsymbolic-functions -o "$tmp/bprefix" 2>&1) && "$tmp/bprefix"; then ok "-B... at the link, as gcc"; else bad "-B... at the link, as gcc" "$out"; fi
 if out=$(NFCXX_BACKEND=qbe "$nfcc" --version 2>&1); then bad "NFCXX_BACKEND=qbe is refused" "$out"
 elif grep -q "unknown NFCXX_BACKEND 'qbe'" <<<"$out"; then ok "NFCXX_BACKEND=qbe is refused"; else bad "NFCXX_BACKEND=qbe is refused" "$out"; fi
 echo "nfcc pathb: $pass passed, $fail failed"

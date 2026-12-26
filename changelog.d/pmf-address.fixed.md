@@ -1,0 +1,1 @@
+- `std::get_time` crashed: the cast of a constant pointer to member function with no object, `(void *)(&C::f)`, is the address of the function for a virtual one too, as with GCC (CLI11's date example).

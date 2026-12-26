@@ -1,0 +1,1 @@
+- `nfcxx -Qunused-arguments` warns that the option is unknown, so that a CMake check of it fails as with GCC (zstd).

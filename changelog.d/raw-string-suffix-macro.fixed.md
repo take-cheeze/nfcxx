@@ -1,0 +1,1 @@
+- A raw string literal of several lines with a suffix (`R"(..)"sv`), as an argument of a macro, had `\n` as two characters at its line ends.

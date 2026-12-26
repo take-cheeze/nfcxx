@@ -1,0 +1,1 @@
+- The intrinsics of `<immintrin.h>` and `<arm_neon.h>` in C: `_mm_loadu_si128` and the others were undefined symbols at the link.
