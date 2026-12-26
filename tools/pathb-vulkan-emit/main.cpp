@@ -218,6 +218,19 @@ struct Fn {
   std::set<string> callees;
   std::set<string> data_used;
 
+  // Where the statements are: a stretch of a list without labels or cases, so that control goes through all of it or leaves the list.
+  struct Stretch { int up, loops; };
+  struct Place { int stretch, order; };
+  std::vector<Stretch> stretches;
+  struct Def { const Node *value; Place at; };
+  std::map<string, std::vector<Def>> defs;           // of the registers and of the slots, in the order of the text
+  struct Use { const Node *x; Place at; };
+  std::vector<Use> mmas, floors;
+  std::map<const Node *, const Node *> floor_of;     // the operand of a floor: the call of fma, rounded down, that it is the value of
+  std::map<const Node *, string> weight_of;          // the operand B of an mma: the register or slot that has its value before the loop
+  std::map<string, string> lanes_of;                 // such a register or slot: the variable with its words from the other lanes
+  std::set<string> weights;                          // all of them
+
   Shader *sh = nullptr;
   std::ostringstream out;
   std::vector<string> decls;
@@ -310,6 +323,14 @@ struct Fn {
     }
     for (const Node *s : body) scan(*s);
     for (const Node *s : body) uses(*s);
+    std::vector<const Node *> all;
+    for (const Node *s : body) {
+      if (head_of(*s) == "block") flatten(*s, 1, all);
+      else all.push_back(s);
+    }
+    int order = 0;
+    places(all, -1, 0, order);
+    share();
     // A kernel's aggregate that nothing changes needs no copy, which is slow when each thread makes one of some hundred bytes. Only
     // arguments in a buffer: push constants may be indexed only by a value that all threads share.
     if (kernel && !args_inline())
@@ -363,6 +384,120 @@ struct Fn {
       callees.insert(at(x, 2).text);
     }
     for (const Node &c : x.items) scan(c);
+  }
+  void places(const std::vector<const Node *> &l, int up, int loops, int &order) {
+    auto fresh = [&] { stretches.push_back({up, loops}); return static_cast<int>(stretches.size()) - 1; };
+    int here = fresh();
+    auto define = [&](const string &n, const Node *v) { defs[n].push_back({v, {here, order}}); };
+    for (const Node *x : l) {
+      const string &h = head_of(*x);
+      order++;
+      if (h == "label" || h == "case" || h == "default") {
+        here = fresh();
+      } else if (h == "let") {
+        const Node &v = at(*x, 3);
+        define(at(*x, 1).text, &v);
+        if (head_of(v) == "call" && at(v, 2).text == "__nfcxx_floorf" && v.items.size() == 4) floors.push_back({&at(v, 3), {here, order}});
+      } else if (h == "set") {
+        define(at(*x, 1).text, nullptr);
+      } else if (h == "store" || h == "store.v") {
+        if (is_sym(at(*x, 2), '$')) define(at(*x, 2).text, &at(*x, 3));
+      } else if (h == "ptx-asm" && at(*x, 1).text.find("mma.sync.aligned.m16n8k") != string::npos) {
+        mmas.push_back({x, {here, order}});
+      } else if (h == "if" || h == "loop" || h == "switch") {
+        for (const Node &c : x->items) {
+          const string &p = head_of(c);
+          if (p != "then" && p != "else" && p != "body" && p != "step") continue;
+          std::vector<const Node *> in;
+          flatten(c, 1, in);
+          places(in, here, loops + (h == "loop"), order);
+        }
+      }
+    }
+  }
+  // Control that is at b went through a before, in the same turn of every loop around a.
+  bool dominates(const Place &a, const Place &b) const {
+    if (a.order >= b.order) return false;
+    for (int s = b.stretch; s >= 0; s = stretches[static_cast<size_t>(s)].up) if (s == a.stretch) return true;
+    return false;
+  }
+  // What sets n for a use at b: its one definition, on the way to b, or the last of several, in the same stretch as b.
+  const Def *reaching(const string &n, const Place &b) const {
+    auto d = defs.find(n);
+    if (d == defs.end()) return nullptr;
+    if (d->second.size() == 1) return dominates(d->second[0].at, b) ? &d->second[0] : nullptr;
+    const Def *last = nullptr;
+    for (const Def &e : d->second) if (e.at.order < b.order) last = &e;
+    return last && last->at.stretch == b.stretch ? last : nullptr;
+  }
+  // The registers and slots that v has its value from, the nearest first. Each is set on the way to the next and to `at`, so all these
+  // definitions have the same value there.
+  struct Copy { string name; const Def *def; };
+  std::vector<Copy> copies(const Node *v, const Place &at) const {
+    std::vector<Copy> r;
+    Place next = at;
+    while (r.size() < 256) {
+      string n;
+      if (is_reg(*v)) {
+        n = v->text;
+        if (is_ptr(regs.at(n).ty)) break;
+      } else if (head_of(*v) == "load" && is_sym(at_(*v, 2), '$')) {
+        n = at_(*v, 2).text;
+        auto sl = slots.find(n);
+        if (sl == slots.end() || !sl->second.whole || sl->second.escapes || !sl->second.ty || is_ptr(*sl->second.ty)) break;
+      } else {
+        break;
+      }
+      const Def *d = reaching(n, next);
+      if (!d || !d->value || !dominates(d->at, at)) break;
+      r.push_back({n, d});
+      next = d->at;
+      v = d->value;
+    }
+    return r;
+  }
+  static const Node &at_(const Node &x, size_t i) { return at(x, i); }
+  void share() {
+    // Operand B of an mma is often the same in every turn of a loop. Its words are needed from other lanes, by shuffles that are slow on
+    // AMD and that no driver takes out of the loop, so they are made where the value is set. All lanes take part in an mma, so all are there.
+    for (const Use &m : mmas) {
+      const bool wide = m.x->items.size() == 13;
+      for (size_t i = wide ? 10 : 8; i < (wide ? 12u : 9u) && i < m.x->items.size(); i++) {
+        const Node &v = at(at(*m.x, i), 2);
+        if (!is_reg(v)) continue;
+        auto loops = [&](const Place &p) { return stretches[static_cast<size_t>(p.stretch)].loops; };
+        const Copy *best = nullptr;   // in the fewest loops, and of those the first
+        const std::vector<Copy> cs = copies(&v, m.at);
+        for (const Copy &c : cs)
+          if (defs.at(c.name).size() == 1 && loops(c.def->at) < loops(m.at) && (!best || loops(c.def->at) <= loops(best->def->at))) best = &c;
+        if (!best) continue;
+        weight_of[&v] = best->name;
+        weights.insert(best->name);
+      }
+    }
+    for (const Use &f : floors) {
+      const std::vector<Copy> c = copies(f.x, f.at);
+      if (c.empty()) continue;
+      const Def &d = *c.back().def;
+      if (head_of(*d.value) != "call" || at(*d.value, 2).text != "__nfcxx_ffma_rm" || d.value->items.size() != 6) continue;
+      bool same = true;   // the operands have the same values at the floor
+      for (size_t i = 3; i < 6; i++) {
+        const Node &x = at(*d.value, i);
+        if (is_reg(x)) { auto e = defs.find(x.text); same = same && e != defs.end() && e->second.size() == 1 && dominates(e->second[0].at, d.at); }
+        else same = same && head_of(x) == "const";
+      }
+      if (same) floor_of[f.x] = d.value;
+    }
+  }
+  void share_weight(const string &n, const string &var, const Ty &t) {
+    if (!weights.count(n)) return;
+    string &v = lanes_of[n];
+    if (v.empty()) {
+      v = "mb" + num(static_cast<ll>(lanes_of.size()));
+      decls.push_back("uint " + v + "[8];");
+    }
+    line(v + " = " + helper("mma_lanes") + "(" + bits(var, scalar(t), "uint") + ");");
+    sh->warp = true;
   }
   std::optional<Bound> object(const Node &v) {
     if (is_sym(v, '$')) return Bound{v.text, Priv};
@@ -1095,6 +1230,11 @@ struct Fn {
 
     // float operations of one rounding, which are not contracted
     static const std::set<string> rn = {"fadd_rn", "fsub_rn", "fmul_rn", "fdiv_rn", "ffma_rm", "fadd_rm", "fsub_rm", "fadd_rp", "fsub_rp", "ffma_rn"};
+    // floor of a product and sum that is rounded down: the nearest value has the same floor, unless it is a whole number itself. So the
+    // doubles, slow on most devices, are seldom needed
+    if (b == "floorf" && a.size() == 1)
+      if (auto d = floor_of.find(a[0]); d != floor_of.end())
+        return res(helper("floor_fma_rm") + "(" + val(at(*d->second, 3), kF32) + ", " + val(at(*d->second, 4), kF32) + ", " + val(at(*d->second, 5), kF32) + ")", kF32);
     if (b == "fmaf") return res(helper("ffma_rn") + "(" + f(0) + ", " + f(1) + ", " + f(2) + ")", kF32);
     if (rn.count(b)) {
       string l = f(0);
@@ -1209,8 +1349,14 @@ struct Fn {
       sh->warp = true;
       const bool wide = o.size() == 11;
       const string r = temp("vec4");
-      line(r + " = " + helper("mma16x8") + "(uvec4(" + in(4, kU32) + ", " + in(5, kU32) + ", " + (wide ? in(6, kU32) + ", " + in(7, kU32) : string("0u, 0u")) + "), uvec2(" +
-           in(wide ? 8 : 6, kU32) + ", " + (wide ? in(9, kU32) : string("0u")) + ")) + vec4(" + in(wide ? 10 : 7, kF32) + ");");
+      auto lanes = [&](size_t i) {
+        const Node &x = at(*o.at(i), 2);
+        if (auto w = weight_of.find(&x); w != weight_of.end())
+          if (auto l = lanes_of.find(w->second); l != lanes_of.end()) return l->second;
+        return helper("mma_lanes") + "(" + in(i, kU32) + ")";
+      };
+      line(r + " = " + helper(wide ? "mma16" : "mma8") + "(" + (wide ? "uvec4(" : "uvec2(") + in(4, kU32) + ", " + in(5, kU32) + (wide ? ", " + in(6, kU32) + ", " + in(7, kU32) : string()) + "), " +
+           lanes(wide ? 8 : 6) + (wide ? ", " + lanes(9) : string()) + ") + vec4(" + in(wide ? 10 : 7, kF32) + ");");
       for (size_t i = 0; i < 4; i++) set(i, r + "[" + num(static_cast<ll>(i)) + "]", kF32);
       return;
     }
@@ -1227,6 +1373,7 @@ struct Fn {
     }
     const Val x = rval(v, t);
     line(r.var + " = " + conv(Val{conv(x, t), t}, r.ty) + ";");
+    share_weight(reg, r.var, r.ty);
   }
   static bool has_continue(const Node &x) {   // one that is of the loop around x
     const string &h = head_of(x);
@@ -1384,6 +1531,7 @@ struct Fn {
         store(p, t, as(ptr(at(s, 3)), sl && sl->whole ? sl->sp : m.local_ptr_in_memory ? Any : Global), h == "store.v");
       } else {
         store(p, t, val(at(s, 3), t), h == "store.v");
+        if (is_sym(at(s, 2), '$') && weights.count(at(s, 2).text)) { const Slot &sl = slot(p.slot); share_weight(at(s, 2).text, sl.var, *sl.ty); }
       }
     } else if (h == "copy") {
       const ll n = int_of(at(s, 1));
@@ -1467,6 +1615,7 @@ struct Fn {
     decls.clear();
     flags.clear();
     cons.clear();
+    lanes_of.clear();
     nid = 0;
     for (const string &n : slot_order) {
       Slot &s = slots[n];
@@ -1589,24 +1738,32 @@ const std::vector<std::pair<string, string>> kHelpers = {
     {"fsqrt_rn", "float fsqrt_rn(float x) {\n  if (!(x > 0.0) || isinf(x)) return sqrt(x);\n  float k = 1.0;\n"
                  "  if (x < 1e-30) { x *= 18446744073709551616.0; k = 2.3283064365386962890625e-10; }\n"
                  "  precise float s = sqrt(x);\n  s = ffma_rn(ffma_rn(-s, s, x), 0.5 / s, s);\n  s = ffma_rn(ffma_rn(-s, s, x), 0.5 / s, s);\n  return s * k;\n}\n"},
-    // mma.sync m16n8k16 (and k8, with zeros for the rest): lane 4g + t has A's rows g (x, z) and g + 8 (y, w) at columns
-    // 2t, 2t + 1 (x, y) and those + 8 (z, w), B's column g at rows 2t, 2t + 1 (x) and those + 8 (y), and the product's
-    // rows g and g + 8 at columns 2t and 2t + 1
-    {"mma16x8", "vec4 mma16x8(uvec4 a, uvec2 b) {\n  uint l = gl_SubgroupInvocationID, t = l & 3u;\n  vec4 r = vec4(0.0);\n  for (uint s = 0u; s < 4u; s++) {\n"
-                "    uvec4 x = subgroupShuffle(a, (l & ~3u) + s);\n    uvec2 p = subgroupShuffle(b, 8u * t + s), q = subgroupShuffle(b, 8u * t + 4u + s);\n"
-                "    vec2 p0 = unpackHalf2x16(p.x), p1 = unpackHalf2x16(p.y), q0 = unpackHalf2x16(q.x), q1 = unpackHalf2x16(q.y);\n"
-                "    vec2 u = unpackHalf2x16(x.x), v = unpackHalf2x16(x.y), w = unpackHalf2x16(x.z), z = unpackHalf2x16(x.w);\n"
-                "    r += vec4(dot(u, p0) + dot(w, p1), dot(u, q0) + dot(w, q1), dot(v, p0) + dot(z, p1), dot(v, q0) + dot(z, q1));\n  }\n  return r;\n}\n"},
-    // the exact value (to a double's 53 bits), rounded down or up from the nearest float
+    // mma.sync m16n8k16 and k8: lane 4g + t has A's rows g (x, z) and g + 8 (y, w) at columns
+    // 2t, 2t + 1 (x, y) and those + 8 (z, w), B's column g at rows 2t, 2t + 1 (its first word) and those + 8 (the second), and the
+    // product's rows g and g + 8 at columns 2t and 2t + 1. mma_lanes: a word of B from the lanes of columns 2t and 2t + 1
+    {"mma_lanes", "uint[8] mma_lanes(uint b) {\n  uint t = 8u * (gl_SubgroupInvocationID & 3u), r[8];\n"
+                  "  for (uint s = 0u; s < 8u; s++) r[s] = subgroupShuffle(b, t + s);\n  return r;\n}\n"},
+    {"mma8", "vec4 mma8(uvec2 a, uint b[8]) {\n  uint l = gl_SubgroupInvocationID & ~3u;\n  vec4 r = vec4(0.0);\n  for (uint s = 0u; s < 4u; s++) {\n"
+             "    uvec2 x = subgroupShuffle(a, l + s);\n    vec2 p = unpackHalf2x16(b[s]), q = unpackHalf2x16(b[4u + s]), u = unpackHalf2x16(x.x), v = unpackHalf2x16(x.y);\n"
+             "    r += vec4(dot(u, p), dot(u, q), dot(v, p), dot(v, q));\n  }\n  return r;\n}\n"},
+    {"mma16", "vec4 mma16(uvec4 a, uint b[8], uint c[8]) { return mma8(a.xy, b) + mma8(a.zw, c); }\n"},
+    // the exact value, d + e (d the nearest double), rounded down or up from the nearest float
+    // (Mesa takes double(float(d)) for d, and so double(f) > d for false: f is compared as the sum of two parts)
     {"round_down", "float next_down(float x) { int i = floatBitsToInt(x); return x == 0.0 ? uintBitsToFloat(0x80000001u) : intBitsToFloat(i > 0 ? i - 1 : i + 1); }\n"
-                   "float round_down(double d) { float f = float(d); return double(f) > d ? next_down(f) : f; }\n"},
+                   "float round_down(double d, double e) {\n  float f = float(d);\n  if (isnan(f) || isinf(f)) return isinf(d) || isnan(f) || f < 0.0 ? f : next_down(f);\n"
+                   "  float h = uintBitsToFloat(floatBitsToUint(f) & 0xfffff000u);\n  precise float l = f - h;\n  precise double b = double(h) + double(l);\n"
+                   "  return b > d || (b == d && e < 0.0) ? next_down(f) : f;\n}\n"},
     {"fsqrt_rp", "float fsqrt_rp(float x) { float s = fsqrt_rn(x); return double(s) * double(s) < double(x) ? -next_down(-s) : s; }\n"},
     {"fsqrt_rm", "float fsqrt_rm(float x) { float s = fsqrt_rn(x); return double(s) * double(s) > double(x) ? next_down(s) : s; }\n"},
-    {"ffma_rm", "float ffma_rm(float a, float b, float c) { precise double d = double(a) * double(b) + double(c); return round_down(d); }\n"},
-    {"fadd_rm", "float fadd_rm(float a, float b) { return round_down(double(a) + double(b)); }\n"},
-    {"fsub_rm", "float fsub_rm(float a, float b) { return round_down(double(a) - double(b)); }\n"},
-    {"fadd_rp", "float fadd_rp(float a, float b) { return -round_down(-double(a) - double(b)); }\n"},
-    {"fsub_rp", "float fsub_rp(float a, float b) { return -round_down(double(b) - double(a)); }\n"}};
+    {"ffma_rm", "float ffma_rm(float a, float b, float c) {\n  precise double p = double(a) * double(b), d = p + double(c);\n"
+               "  bool o = abs(p) >= abs(double(c));\n  precise double g = o ? p : double(c), s = o ? double(c) : p, e = s - (d - g);\n  return round_down(d, e);\n}\n"},
+    {"floor_fma_rm", "float floor_fma_rm(float a, float b, float c) {\n  float r = ffma_rn(a, b, c), f = floor(r);\n  if (f == r) f = floor(ffma_rm(a, b, c));\n  return f;\n}\n"},
+    // the nearest sum f, and the sign of what it lacks: small - (f - big) is exact
+    {"fadd_rm", "float fadd_rm(float a, float b) {\n  precise float f = a + b;\n  if (isnan(f) || isinf(f)) return isnan(f) || isinf(a) || isinf(b) || f < 0.0 ? f : next_down(f);\n"
+                "  bool o = abs(a) >= abs(b);\n  precise float g = o ? a : b, s = o ? b : a, e = s - (f - g);\n  return e < 0.0 ? next_down(f) : f;\n}\n"},
+    {"fsub_rm", "float fsub_rm(float a, float b) { return fadd_rm(a, -b); }\n"},
+    {"fadd_rp", "float fadd_rp(float a, float b) { return -fadd_rm(-a, -b); }\n"},
+    {"fsub_rp", "float fsub_rp(float a, float b) { return -fadd_rm(-a, b); }\n"}};
 
 const char *kHead = R"(#version 460
 #extension GL_EXT_buffer_reference : require
@@ -1783,6 +1940,9 @@ int run(const Input &in) {
     for (const char *h : {"fsqrt_rp", "fsqrt_rm"}) if (sh.helpers.count(h)) sh.helpers.insert({"fsqrt_rn", "round_down"});
     if (sh.helpers.count("fdiv_rn")) sh.helpers.insert("fdiv_core");
     if (sh.helpers.count("fdiv_rn") || sh.helpers.count("fsqrt_rn")) sh.helpers.insert("ffma_rn");
+    if (sh.helpers.count("floor_fma_rm")) sh.helpers.insert({"ffma_rn", "ffma_rm"});
+    if (sh.helpers.count("mma16")) sh.helpers.insert("mma8");
+    for (const char *h : {"fsub_rm", "fadd_rp", "fsub_rp"}) if (sh.helpers.count(h)) sh.helpers.insert("fadd_rm");
     for (const char *h : {"ffma_rm", "fadd_rm", "fsub_rm", "fadd_rp", "fsub_rp"}) if (sh.helpers.count(h)) sh.helpers.insert("round_down");
     if (sh.any) { sh.priv = sh.consts = true; }
     const string file = "k" + num(static_cast<ll>(index++)) + ".comp";
