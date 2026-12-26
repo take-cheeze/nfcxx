@@ -199,13 +199,21 @@ struct Alloc_ {
           for (int32_t v : bi[p].wexit) seen[v]++;
         }
     }
+    // the values that are live in the loop and not read there: as many stay as it has registers for next to its own. (What is made anew
+    // is in none: `pressure` does not count it either.)
+    int room[2] = {0, 0};
+    if (header) {
+      const Loop &l = loops[k];
+      for (int c = 0; c < 2; c++) room[c] = (l.call ? __builtin_popcountll(mc.saved & mc.regs[c]) : mc.count[c] - 2) - l.press[c];
+      for (const Live &x : bi[k].in)
+        if (x.dist >= LoopExit && !remat[x.v]) room[kind(f.cls[x.v])]++;
+    }
     auto consider = [&](int32_t v, int32_t dist, int in) {
       int c = kind(f.cls[v]);
       int32_t key = dist;
       if (header) {
         if (dist >= LoopExit) {   // not read in the loop: only where the loop has room
-          const Loop &l = loops[k];
-          if (l.call ? !kept(v) || l.press[c] > __builtin_popcountll(mc.saved & mc.regs[c]) : l.press[c] > mc.count[c] - 2) return;
+          if (room[c] <= 0 || remat[v] || (loops[k].call && !kept(v))) return;
         } else if (c == 1 && !kept(v) && loops[k].call && dist > 24)
           return;
       } else {
@@ -244,6 +252,7 @@ struct Alloc_ {
       std::sort(cand[c].begin(), cand[c].end(), [](const Cand &a, const Cand &d) { return a.key < d.key || (a.key == d.key && a.v < d.v); });
       for (const Cand &x : cand[c]) {
         if ((int)inr[c].size() >= mc.count[c]) break;
+        if (header && x.key >= LoopExit && room[c]-- <= 0) break;   // (the nearest first)
         take(x.v);
       }
     }
@@ -260,7 +269,8 @@ struct Alloc_ {
       const MBlk &b = f.blk[k];
       if (b.loop < 0) continue;
       Loop l;
-      for (const Live &x : bi[k].in) l.press[kind(f.cls[x.v])]++;
+      for (const Live &x : bi[k].in)
+        if (!remat[x.v]) l.press[kind(f.cls[x.v])]++;
       for (const MIns &i : b.ins)
         if (i.op == MCall) l.call = true;
       // (the header of the loop around a loop is the loop of a block before its header)

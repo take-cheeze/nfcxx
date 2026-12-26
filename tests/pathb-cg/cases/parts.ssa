@@ -1,0 +1,198 @@
+# Loads of a part of what was stored: a load may take the bits of a wider value, a field that was stored last, or what a copy brought.
+
+type :two = align 8 { l 3 }
+
+export
+function w $f(l %x) {
+@start
+	%s =l alloc8 24
+	%t =l alloc8 24
+	%b =l alloc4 1
+	%k =l alloc8 8
+	call $see(l %s, l %t, l %k)
+	# each byte, half and word of a long, with a sign and without
+	storel %x, %s
+	%s1 =l add %s, 1
+	%s4 =l add %s, 4
+	%s6 =l add %s, 6
+	%s7 =l add %s, 7
+	%b0 =w loadub %s
+	%b1 =w loadsb %s1
+	%b7 =l loadsb %s7
+	%h6 =w loadsh %s6
+	%u6 =l loaduh %s6
+	%w0 =w loadw %s
+	%w4 =l loadsw %s4
+	%v4 =l loaduw %s4
+	%c1 =w ceqw %b0, 136
+	%c2 =w ceqw %b1, 119
+	%c3 =w ceql %b7, -15
+	%c4 =w ceqw %h6, -3614
+	%c5 =w ceql %u6, 61922
+	%c6 =w ceqw %w0, 1432778632
+	%c7 =w ceql %w4, -236792875
+	%c8 =w ceql %v4, 4058174421
+	# of a number
+	storel -2, %k
+	%k1 =l add %k, 1
+	%k4 =l add %k, 4
+	%n1 =w loadub %k1
+	%n4 =l loadsw %k4
+	%c9 =w ceqw %n1, 255
+	%c10 =w ceql %n4, -1
+	# the copy of a structure whose second byte was stored last, by a copy of one byte, and what two copies bring
+	storeb 5, %b
+	storel 1, %t
+	%t1 =l add %t, 1
+	blit %b, %t1, 1
+	%l =l loadl %t
+	storel %l, %s
+	%y =w loadub %s1
+	%z =w loadub %s
+	%c11 =w ceqw %y, 5
+	%c12 =w ceqw %z, 1
+	%t8 =l add %t, 8
+	%t16 =l add %t, 16
+	storel %x, %t8
+	storel 7, %t16
+	blit %t, %s, 24
+	storeb 9, %t8
+	%s8 =l add %s, 8
+	%s9 =l add %s, 9
+	%s16 =l add %s, 16
+	%m8 =w loadub %s8
+	%m9 =w loadub %s9
+	%m16 =l loadl %s16
+	%c13 =w ceqw %m8, 136
+	%c14 =w ceqw %m9, 119
+	%c15 =w ceql %m16, 7
+	# a store through another pointer to the same memory ends what is known
+	storel %x, %s
+	%q =l call $get()
+	storeb 3, %q
+	%o =w loadub %s
+	%c16 =w ceqw %o, 3
+	%r =w call $all(w %c1, w %c2, w %c3, w %c4, w %c5, w %c6, w %c7, w %c8, w %c9, w %c10, w %c11, w %c12, w %c13, w %c14, w %c15, w %c16)
+	storel 11, %s
+	storel 12, %s8
+	storel 13, %s16
+	%g =w call $two(:two %s)
+	%e =w and %r, %g
+	ret %e
+}
+
+# what is known goes into a loop that does not change it, and not into one that does: by a store to a pointer that may be the same, by a call;
+# a comparison that was made before is decided behind it, and only there
+export
+function l $loops(l %p, l %q, l %n) {
+@start
+	%own =l alloc8 8
+	storel 5, %own
+	%a =l loadl %p
+	jmp @one
+@one
+	%i =l phi @start 0, @one1 %i1
+	%s =l phi @start 0, @one1 %s1
+	%x =l loadl %p
+	%c =w cultl %i, %x
+	jnz %c, @one0, @two
+@one0
+	%o =l loadl %own
+	%c2 =w cultl %i, %x
+	jnz %c2, @one1, @never
+@one1
+	%s1 =l add %s, %o
+	%i1 =l add %i, 1
+	jmp @one
+@never
+	hlt
+@two
+	%j =l phi @one 0, @two1 %j1
+	%t =l phi @one %s, @two1 %t1
+	%y =l loadl %p
+	%t1 =l add %t, %y
+	%z =l add %y, 100
+	storel %z, %q
+	%c3 =w cultl %i, %x
+	jnz %c3, @never, @two1
+@two1
+	%j1 =l add %j, 1
+	%c4 =w cultl %j1, %n
+	jnz %c4, @two, @three0
+@three0
+	%k0 =l loadl %p
+	jmp @three
+@three
+	%k =l phi @three0 0, @three %k1
+	%u =l phi @three0 %t1, @three %u1
+	%v =l loadl %p
+	%u1 =l add %u, %v
+	call $more()
+	%k1 =l add %k, 1
+	%c5 =w cultl %k1, %n
+	jnz %c5, @three, @end
+@end
+	%r =l add %u1, %k0
+	ret %r
+}
+
+# values that live around a loop which has registers for some of them
+export
+function l $around(l %a, l %b, l %c, l %d, l %e, l %n) {
+@start
+	%f =l mul %a, 3
+	%g =l mul %b, 5
+	%h =l mul %c, 7
+	%i0 =l mul %d, 9
+	%j =l mul %e, 11
+	%k =l add %a, %e
+	%l =l add %b, %d
+	jmp @loop
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 1, @loop %s3
+	%s1 =l mul %s, 31
+	%s2 =l add %s1, %i
+	%s3 =l xor %s2, %a
+	%i1 =l add %i, 1
+	%t =w cultl %i1, %n
+	jnz %t, @loop, @end
+@end
+	%r1 =l add %s3, %f
+	%r2 =l xor %r1, %g
+	%r3 =l add %r2, %h
+	%r4 =l xor %r3, %i0
+	%r5 =l add %r4, %j
+	%r6 =l xor %r5, %k
+	%r7 =l add %r6, %l
+	%r8 =l add %r7, %b
+	%r9 =l xor %r8, %c
+	%r10 =l add %r9, %d
+	%r11 =l add %r10, %e
+	ret %r11
+}
+
+# >>> driver
+# typedef unsigned long long U;
+# typedef struct { long long a, b, c; } two_t;
+# static void *where; extern int f(U); extern U around(U, U, U, U, U, U);
+# void see(void *s, void *t, void *k) { where = s; (void)t; (void)k; }
+# void *get(void) { return where; }
+# int all(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k, int l, int m, int n, int o, int p) {
+# 	return a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p; }
+# int two(two_t t) { return t.a == 11 && t.b == 12 && t.c == 13; }
+# static U ref(U a, U b, U c, U d, U e, U n) {
+# 	U s = 1, i; for (i = 0; i < n; i++) s = (s * 31 + i) ^ a;
+# 	return (((((((((s + a * 3) ^ b * 5) + c * 7) ^ d * 9) + e * 11) ^ (a + e)) + (b + d)) + b) ^ c) + d + e; }
+# static long long g; extern long long loops(long long *, long long *, long long); void more(void) { g += 7; }
+# static long long loop(int same) {
+# 	long long h = 0, r, w = 0, i, n = 4; g = 3; r = loops(&g, same ? &g : &h, n); g = 3;
+# 	for (i = 0; i < g; i++) w += 5;
+# 	for (i = 0; i < n; i++) { w += g; if (same) g += 100; }
+# 	w += g; for (i = 0; i < n; i++) { w += g; more(); }
+# 	return r - w; }
+# int main() {
+# 	if (loop(0) || loop(1)) return 2;
+# 	if (!f(0xf1e2d3d555667788ull)) return 1;
+# 	return around(1, 2, 3, 4, 5, 9) != ref(1, 2, 3, 4, 5, 9); }
+# <<<

@@ -60,6 +60,7 @@ check fn_items tests/mrustc/fn_items.rs "$(< tests/mrustc/fn_items.want)"
 # Runtime checks: threads and atomics, file I/O, a child process, a hash map, float formatting,
 # and 128-bit integers, then the clock, loopback networking, a signal handler, dynamic loading, and checked arithmetic.
 check threads tests/mrustc/threads.rs "4000 6 [0, 10, 20, 30]"
+check spin_wait tests/mrustc/spin_wait.rs "woke true"
 check fsio tests/mrustc/fsio.rs $'"hello file\\nline two\\n" 20
 true'
 check proc tests/mrustc/proc.rs $'0 "from child\\n"'

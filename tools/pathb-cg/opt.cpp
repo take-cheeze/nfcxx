@@ -2,6 +2,7 @@
 // twice, multiplications and divisions by constants, and small branches as conditional moves. (scripts/pathb-egraph.rb has done most of what
 // can be done on the program's own operations; what is here is mainly what the emitter's IL adds: address arithmetic, extensions, copies.)
 #include <algorithm>
+#include <unordered_map>
 
 #include "ir.h"
 
@@ -291,10 +292,11 @@ namespace {
 int64_t trunc(int64_t v, uint8_t c) { return c == W ? (int64_t)(int32_t)v : v; }
 
 struct Opt {
+  const Module &m;
   Fn &f;
   std::vector<Ref> rep;   // what a temporary is replaced by (0: itself)
   const uint8_t P;        // the class of an address
-  Opt(Fn &fn, uint8_t p) : f(fn), rep(fn.tmp.size(), 0), P(p) {}
+  Opt(const Module &mod, Fn &fn, uint8_t p) : m(mod), f(fn), rep(fn.tmp.size(), 0), P(p) {}
 
   Ref find(Ref r) {
     while (r > 0 && r < (Ref)rep.size() && rep[r]) r = rep[r];
@@ -620,7 +622,8 @@ struct Opt {
     int64_t off = 0;
     Ref root, val;
     uint8_t size, cls;
-    bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls; }
+    bool store;                          // a store left it
+    bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls && store == o.store; }
   };
   std::vector<std::vector<Held>> held;   // at the end of each block
   std::vector<Held> now;
@@ -668,8 +671,8 @@ struct Opt {
   void barrier() {   // what others may write
     now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return !local(h.root) || escaped[h.root]; }), now.end());
   }
-  void hold(Ref at, uint8_t size, uint8_t cls, Ref val) {
-    Held h{0, 0, val, size, cls};
+  void hold(Ref at, uint8_t size, uint8_t cls, Ref val, bool store) {
+    Held h{0, 0, val, size, cls, store};
     if (!val || !where(at, &h.root, &h.off)) return;
     if (now.size() >= 48) now.erase(now.begin());
     now.push_back(h);
@@ -699,32 +702,147 @@ struct Opt {
       i.b = 0;
       return 0;
     }
+    if (!isfp(i.cls)) part(i, root, off);
     return 0;
+  }
+  int shift = 0;        // by how much the operand of what `part` made of a load has to be shifted to the right before it
+  int64_t moved = 0;    // the instructions that made room for such shifts
+  // SIZE bytes at AT in the value of H, when it was loaded from (or is stored at) another place too where just those are known: the copy of
+  // a structure one of whose fields was stored last. The field's value is then all that is used, and not the read of the whole, which
+  // would have to wait for the stores before it: a processor does not put a value together from two of them.
+  Ref piece(const Held &h, int64_t at, uint8_t size) {
+    for (const Held &g : now) {
+      if (g.val != h.val || g.val < 0 || isfp(g.cls) || g.size < at + size || (g.root == h.root && g.off == h.off)) continue;
+      for (const Held &e : now)
+        if (e.root == g.root && e.off == g.off + at && e.size == size && !isfp(e.cls)) return e.val;
+    }
+    return 0;
+  }
+  // The load I of a part of a wider value that is known becomes the extension of those bits. Not of the upper ones of a value that was
+  // loaded: reading them from the memory as well takes fewer instructions. (All of the targets have the low byte first.)
+  void part(Ins &i, Ref root, int64_t off) {
+    for (size_t k = now.size(); k-- > 0;) {
+      const Held &h = now[k];
+      if (h.root != root || h.size <= i.size || off < h.off || off + i.size > h.off + h.size) continue;
+      if (isfp(h.cls)) return;
+      const int by = (int)(off - h.off) * 8;
+      if (Ref r = piece(h, off - h.off, i.size)) i.a = r;
+      else if (h.val < 0) {
+        if (!f.isnum(h.val)) return;
+        i.a = f.number((int64_t)((uint64_t)f.num(h.val) >> by));
+      } else {
+        if (isfp(f.tmp[h.val].cls) || (by && (!h.store || moved > 1 << 20))) return;
+        i.a = h.val;
+        shift = by;
+      }
+      i.op = Ext;
+      i.acls = W;
+      i.sign = i.sign && !(i.size == 4 && i.cls == W);   // (that is the low half as it is)
+      i.b = 0;
+      return;
+    }
+  }
+  // Before instruction K of block B, whose operand is that of the shift.
+  void shifted(int32_t bi, size_t k) {
+    std::vector<Ins> &v = f.blk[bi].ins;
+    Ins s;
+    s.op = Shr;
+    s.a = v[k].a;
+    s.b = f.number(shift);
+    s.cls = s.acls = f.tmp[s.a].cls;
+    s.to = v[k].a = f.newtmp(s.cls);
+    s.loc = v[k].loc;
+    f.tmp[s.to].blk = bi;
+    v.insert(v.begin() + k, s);
+    for (size_t n = k; n < v.size(); n++)
+      if (v[n].to > 0 && v[n].op != Nop) f.tmp[v[n].to].ins = (int32_t)n;
+    moved += (int64_t)(v.size() - k);
+    rep.resize(f.tmp.size(), 0);
+    shift = 0;
   }
   void enter(int32_t bi) {   // what all predecessors leave
     now.clear();
     const Blk &b = f.blk[bi];
     if (b.pad >= 0 || b.pred.empty()) return;
-    for (int32_t p : b.pred)
-      if (f.blk[p].rpo >= b.rpo || f.blk[p].rpo < 0) return;
-    now = held[b.pred[0]];
-    for (size_t k = 1; k < b.pred.size() && !now.empty(); k++) {
-      const std::vector<Held> &o = held[b.pred[k]];
-      now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return std::find(o.begin(), o.end(), h) == o.end(); }), now.end());
+    bool any = false;
+    body.clear();
+    for (int32_t p : b.pred) {
+      if (f.blk[p].rpo < 0) return now.clear();
+      if (f.blk[p].rpo >= b.rpo) {   // from the end of a loop
+        if (!inside(bi, p)) return now.clear();
+        body.push_back(p);
+        continue;
+      }
+      const std::vector<Held> &o = held[p];
+      if (any) now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return std::find(o.begin(), o.end(), h) == o.end(); }), now.end());
+      else now = o;
+      any = true;
+    }
+    if (!body.empty()) around(bi);
+  }
+  // Into a loop goes what is known before it and nothing in it may write. (A loop that waits for another thread reads its memory with
+  // vload or a call, and nothing is known behind those.) The blocks of the loop: from its ends back to the header.
+  std::vector<int32_t> body, seen;
+  bool inside(int32_t h, int32_t b) const { return f.blk[h].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[h].dpost; }
+  void around(int32_t h) {
+    seen.resize(f.blk.size(), -1);
+    seen[h] = h;
+    for (int32_t p : body) seen[p] = h;
+    if (std::find(body.begin(), body.end(), h) == body.end()) body.push_back(h);
+    for (size_t k = 0; k < body.size() && !now.empty(); k++) {
+      const Blk &b = f.blk[body[k]];
+      if (b.pad >= 0) return now.clear();
+      for (const Ins &i : b.ins) changes(i);
+      if (body[k] == h) continue;
+      for (int32_t p : b.pred)
+        if (seen[p] != h) seen[p] = h, body.push_back(p);
     }
   }
-  void memory(Ins &i) {   // the effect of I, whose operands are the new ones
+  void changes(const Ins &i) {
     switch (i.op) {
-      case Store:
-        clobber(i.b, i.size);
-        return hold(i.b, i.size, i.cls, i.a);
-      case Load: return hold(i.a, i.size, i.cls, i.to);
+      case Store: return clobber(i.b, i.size);
       case Maskstore: return clobber(i.b, 32);
       case Blit: return clobber(i.b, i.aux);
       case Xadd: case Cmpxchg0: case Cmpxchg1:
         barrier();
         return clobber(i.op == Cmpxchg1 ? 0 : i.a, 8);
-      case Call: case Vastart: case Vload: return barrier();   // (a loop that waits for one reads its other memory again each time)
+      case Call: case Vastart: case Vload: return barrier();
+    }
+  }
+  // Whether N bytes at R were stored in parts of 8 bytes or less, by what is known: a copy that reads 16 of them at once would have to wait
+  // until both stores are in the cache, and they wait for each instruction before them.
+  bool parts(Ref r, int64_t n) {
+    Ref root = 0;
+    int64_t off = 0;
+    return n >= 16 && n <= 64 && where(r, &root, &off) &&
+           std::any_of(now.begin(), now.end(), [&](const Held &h) { return h.store && h.root == root && h.off >= off && h.off + h.size <= off + n; });
+  }
+  void copied(Ins &i) {   // what is known of its source is of the copy too
+    i.sign = parts(i.a, i.aux);
+    std::vector<Held> of;
+    Held to{};
+    Ref root = 0;
+    int64_t off = 0;
+    if (where(i.a, &root, &off) && where(i.b, &to.root, &to.off))
+      for (const Held &h : now)
+        if (h.root == root && h.off >= off && h.off + h.size <= off + i.aux) of.push_back(h);
+    clobber(i.b, i.aux);
+    for (Held &h : of) {
+      h.root = to.root;
+      h.off += to.off - off;
+      h.store = i.sign;
+      if (now.size() >= 48) now.erase(now.begin());
+      now.push_back(h);
+    }
+  }
+  void memory(Ins &i) {   // the effect of I, whose operands are the new ones
+    switch (i.op) {
+      case Store:
+        changes(i);
+        return hold(i.b, i.size, i.cls, i.a, true);
+      case Load: return hold(i.a, i.size, i.cls, i.to, false);
+      case Blit: return copied(i);
+      default: return changes(i);
     }
   }
   void locals() {
@@ -810,7 +928,10 @@ struct Opt {
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
-          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? P : a.cls);
+          for (Arg &a : c.args) {
+            a.r = find(a.r, a.type >= 0 ? P : a.cls);
+            if (a.type >= 0) a.parts = parts(a.r, (int64_t)m.types[a.type].size);
+          }
           barrier();
           continue;
         }
@@ -818,6 +939,9 @@ struct Opt {
           if (Ref r = forward(i)) {
             rep[i.to] = r;
             i.op = Nop;
+            continue;
+          } else if (shift) {
+            shifted(bi, k--);   // (the shift is next)
             continue;
           }
         memory(i);
@@ -852,9 +976,9 @@ struct Opt {
       if (b.jarg) {
         b.jarg = find(b.jarg, b.jt == Jret && f.rettype < 0 ? f.ret : (uint8_t)W);
         if (b.jt == Jnz) {
-          // jnz of a comparison with 0
-          if (f.isnum(b.jarg)) {
-            int32_t s = (int32_t)f.num(b.jarg) != 0 ? b.s1 : b.s2, o = s == b.s1 ? b.s2 : b.s1;
+          const int is = f.isnum(b.jarg) ? (int32_t)f.num(b.jarg) != 0 : known(b.jarg, bi);
+          if (is >= 0) {
+            int32_t s = is ? b.s1 : b.s2, o = s == b.s1 ? b.s2 : b.s1;
             b.jt = Jjmp;
             b.s1 = s;
             b.s2 = -1;
@@ -864,7 +988,9 @@ struct Opt {
             b.jt = Jjmp;
             b.s2 = -1;
             b.jarg = 0;
-          }
+          } else
+            for (int32_t s : {b.s1, b.s2})
+              if (f.blk[s].pred.size() == 1) went[b.jarg].push_back({s, s == b.s1});
         }
       }
     }
@@ -874,6 +1000,20 @@ struct Opt {
         for (Ref &r : p.arg) r = find(r, p.cls);
   }
   bool changed = false;
+  // What branches decide: the blocks that only the one side of a jnz leads to, by its condition. A bounds check that is made again behind
+  // itself, on numbers that came from memory, is such a branch.
+  struct Went {
+    int32_t b;
+    bool is;
+  };
+  std::unordered_map<Ref, std::vector<Went>> went;
+  int known(Ref c, int32_t b) const {   // 1, 0 or -1: not known
+    auto it = went.find(c);
+    if (it != went.end())
+      for (const Went &w : it->second)
+        if (inside(w.b, b)) return w.is;
+    return -1;
+  }
   static bool pure(uint8_t op) {
     switch (op) {
       case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Maskload: case Maskstore: return false;
@@ -1378,7 +1518,7 @@ void unused(Fn &f) {
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
-    Opt o(f, opt.ptr());
+    Opt o(m, f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1386,7 +1526,7 @@ void optimize(Module &m, Fn &f) {
     }
   }
   {
-    Opt o(f, opt.ptr());
+    Opt o(m, f, opt.ptr());
     if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
@@ -1412,7 +1552,7 @@ void optimize(Module &m, Fn &f) {
       vec = true;
     }
   if (vec) {
-    Opt o(f, opt.ptr());
+    Opt o(m, f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1421,7 +1561,7 @@ void optimize(Module &m, Fn &f) {
   }
   if (opt.arch == R64) {
     place(f);
-    Opt(f, L).widths();
+    Opt(m, f, L).widths();
   }
   if (opt.faults && NullChecks{m, f, {}}.run()) {
     prune_edges(f);
