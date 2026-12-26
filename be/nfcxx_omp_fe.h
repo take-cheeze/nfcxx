@@ -2892,23 +2892,59 @@ static int nfcxx_omp_first_line(const a_pending_pragma_list &l, const char *want
     const char *p = spp->pragma_text, *w = want;
     if ((*n)++ > 0) continue;
     if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
-    while (*w != '\0' && strcmp(nfcxx_omp_word(&p), nfcxx_omp_word(&w)) == 0) ;
-    yes |= *w == '\0';
+    for (yes = 1; yes && *w != '\0'; ) yes = strcmp(nfcxx_omp_word(&p), nfcxx_omp_word(&w)) == 0;
   }
   return yes;
 }
 
+static int nfcxx_omp_counts(char *v);
+/* Takes the first directive of a cached list out; its text is remembered as read. */
+static char *nfcxx_omp_take_line(a_pending_pragma_list *l)
+{
+  a_pending_pragma_list left;
+  char *text = NULL;
+  for (a_shared_pending_pragma &spp : *l) {
+    if (text == NULL) {
+      nfcxx_omp_text *t = nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text);
+      text = nfcxx_omp_cat(spp->pragma_text, (char *)NULL);
+      t->text = nfcxx_omp_cat("omp nothing", (char *)NULL);
+      t->bound = 1;
+    } else left.push_back(spp);
+  }
+  l->clear();
+  for (a_shared_pending_pragma &spp : left) l->push_back(spp);
+  return text;
+}
+
 /* C++: the two parts of the body of a loop with an `inscan` reduction, before and after the `scan` line, become blocks of their own: they run
-   apart, so the objects of one are no objects of the other (gcc has the same scopes). */
+   apart, so the objects of one are no objects of the other (gcc has the same scopes).
+   `scan init_complete` ends an initialization phase, whose variables only the input phase uses. It becomes the start of that: which comes first
+   when `inclusive`, and after the scan phase when `exclusive`. */
 static void nfcxx_omp_part_scan(void)
 {
   a_token_cache body, out;
   a_source_position pos = pos_curr_token;
-  int i, k = 0, n, at = -1, open = -1, close = -1, depth;
+  int i, k = 0, n, at = -1, open = -1, close = -1, init = -1, depth;
   nfcxx_omp_take_statement(&body);
   n = (int)body.length();
-  for (i = 0; i < n && at < 0; i++) if (body[(size_t)i]->is_pragma() && nfcxx_omp_first_line(*body[(size_t)i]->get_pragma_list(), "scan", &k) && k == 1) at = i;
-  for (i = at - 1, depth = 0; i >= 0 && open < 0; i--) {
+  for (i = 0; i < n && at < 0; i++) {
+    a_pending_pragma_list *l;
+    const char *arg;
+    if (!body[(size_t)i]->is_pragma() || !nfcxx_omp_first_line(*(l = body[(size_t)i]->get_pragma_list()), "scan", &k)) continue;
+    if (init < 0 && (arg = strstr((*l)[0]->pragma_text, "init_complete")) != NULL && strstr(arg, "clusive") == NULL) {
+      arg += strlen("init_complete");
+      arg += strspn(arg, " \t\n");
+      if (*arg != '(' ? *arg == '\0' : nfcxx_omp_counts(nfcxx_omp_trim(arg + 1, nfcxx_omp_upto(arg + 1, "", 0))) >= 0) init = i;
+    } else if (k == 1) at = i;
+  }
+  if (at >= 0 && init >= 0) {
+    a_pending_pragma_list *l = body[(size_t)init]->get_pragma_list();
+    const char *arg = strchr((*l)[0]->pragma_text, '(');
+    int move = strstr((*body[(size_t)at]->get_pragma_list())[0]->pragma_text, "exclusive") != NULL && (arg == NULL || nfcxx_omp_counts(nfcxx_omp_trim(arg + 1, nfcxx_omp_upto(arg + 1, "", 0))) == 1);
+    (void)nfcxx_omp_take_line(l);
+    if (!move) init = -1 - init;
+  } else init = n;
+  for (i = (init >= 0 && init < n ? init : at) - 1, depth = 0; i >= 0 && open < 0; i--) {
     a_token_kind t = body[(size_t)i]->get_kind();
     if (body[(size_t)i]->is_pragma()) continue;
     if (t == tok_rbrace) depth++;
@@ -2920,14 +2956,33 @@ static void nfcxx_omp_part_scan(void)
     if (t == tok_lbrace) depth++;
     else if (t == tok_rbrace && depth-- == 0) close = i;
   }
-  if (open < 0 || close < 0) {
-    nfcxx_omp_part all = { 0, n };
-    nfcxx_omp_put(&out, body, all);
+  if (init < 0) init = -1 - init;
+  else if (init < n && open >= 0 && close >= 0) {
+    nfcxx_omp_part a = { 0, open + 1 }, before = { open + 1, init }, scan = { init + (body[(size_t)init]->get_pragma_list()->is_empty() ? 1 : 0), at }, c = { at, at + 1 }, input = { at + 1, close }, e = { close, n };
+    nfcxx_omp_put(&out, body, a);
+    nfcxx_omp_put(&out, "{", &pos);
+    nfcxx_omp_put(&out, body, scan);
+    nfcxx_omp_put(&out, "}", &pos);
+    nfcxx_omp_put(&out, body, c);
+    nfcxx_omp_put(&out, "{", &pos);
+    nfcxx_omp_put(&out, body, before);
+    nfcxx_omp_put(&out, body, input);
+    nfcxx_omp_put(&out, "}", &pos);
+    nfcxx_omp_put(&out, body, e);
+    rescan_cached_tokens(&out);
+    return;
+  }
+  if (open < 0 || close < 0 || C_mode()) {
+    nfcxx_omp_part b = { 0, n };
+    if (init < n && body[(size_t)init]->get_pragma_list()->is_empty()) { b.b = init; nfcxx_omp_put(&out, body, b); b.a = init + 1; b.b = n; }
+    nfcxx_omp_put(&out, body, b);
   } else {
-    nfcxx_omp_part a = { 0, open + 1 }, b = { open + 1, at }, c = { at, at + 1 }, d = { at + 1, close }, e = { close, n };
+    int gone = init < n && body[(size_t)init]->get_pragma_list()->is_empty() ? init : at;
+    nfcxx_omp_part a = { 0, open + 1 }, b = { open + 1, gone }, b2 = { gone + 1, at }, c = { at, at + 1 }, d = { at + 1, close }, e = { close, n };
     nfcxx_omp_put(&out, body, a);
     nfcxx_omp_put(&out, "{", &pos);
     nfcxx_omp_put(&out, body, b);
+    nfcxx_omp_put(&out, body, b2);
     nfcxx_omp_put(&out, "}", &pos);
     nfcxx_omp_put(&out, body, c);
     nfcxx_omp_put(&out, "{", &pos);
@@ -3479,6 +3534,442 @@ static void nfcxx_omp_declaration_block(a_pending_pragma_list *list)
   rescan_cached_tokens(&out);
 }
 
+/* ---- the compound constructs of OpenMP 6.0 ---- */
+
+/* The constructs that a clause can be on, "|parallel|teams|", or NULL: a clause that is not known here. */
+static const char *nfcxx_omp_on(const char *w)
+{
+  static const char *const t[][2] = {
+    { "|if|", "|parallel|teams|task|taskloop|target|simd|" }, { "|num_threads|proc_bind|copyin|message|severity|safesync|", "|parallel|" }, { "|num_teams|", "|teams|" },
+    { "|thread_limit|", "|teams|target|" }, { "|default|", "|parallel|teams|task|taskloop|" }, { "|shared|", "|parallel|teams|task|taskloop|" },
+    { "|private|", "|parallel|teams|for|sections|single|scope|distribute|loop|simd|task|taskloop|target|" },
+    { "|firstprivate|", "|parallel|teams|for|sections|single|scope|distribute|task|taskloop|target|" }, { "|lastprivate|", "|for|sections|loop|distribute|taskloop|simd|" },
+    { "|reduction|", "|parallel|teams|for|sections|scope|loop|simd|taskloop|" }, { "|in_reduction|", "|target|task|taskloop|" },
+    { "|map|device|defaultmap|is_device_ptr|has_device_addr|uses_allocators|device_type|", "|target|" }, { "|depend|", "|target|task|" }, { "|nowait|", "|target|for|sections|single|scope|" },
+    { "|priority|", "|target|task|taskloop|" }, { "|final|untied|mergeable|threadset|transparent|replayable|", "|task|taskloop|" }, { "|detach|affinity|", "|task|" },
+    { "|grainsize|num_tasks|nogroup|", "|taskloop|" }, { "|filter|", "|masked|" }, { "|copyprivate|", "|single|" }, { "|schedule|ordered|", "|for|" }, { "|dist_schedule|", "|distribute|" },
+    { "|collapse|induction|", "|for|distribute|loop|taskloop|simd|" }, { "|order|", "|for|distribute|loop|simd|" }, { "|linear|", "|for|distribute|simd|" }, { "|bind|", "|loop|" },
+    { "|simdlen|safelen|aligned|nontemporal|", "|simd|" },
+  };
+  size_t i;
+  for (i = 0; i < sizeof t / sizeof *t; i++) if (nfcxx_omp_in(w, t[i][0])) return t[i][1];
+  return NULL;
+}
+
+enum { NFCXX_OMP_PARTS = 8 };
+typedef struct nfcxx_omp_leaves {      /* one of the directives that a compound one becomes */
+  char *words, *plain;                 /* "|parallel|for|", "parallel for" */
+  nfcxx_omp_str out;                   /* its clauses */
+  char *copies;                        /* "|x|y|": what they give it a copy of */
+} nfcxx_omp_leaves;
+
+static int nfcxx_omp_meet(const char *a, const char *b)      /* have two lists of words one in common? */
+{
+  for (a++; *a != '\0'; a = strchr(a, '|') + 1) if (nfcxx_omp_in(nfcxx_omp_trim(a, strchr(a, '|')), b)) return 1;
+  return 0;
+}
+
+/* The variable that an item of a list is about: `a` of `a[0:n]`, `*a` and `(a)`. */
+static char *nfcxx_omp_base(const char *item)
+{
+  item += strspn(item, " \t\n(*&");
+  return nfcxx_omp_word(&item);
+}
+
+/* Where the list of a clause starts: after its modifiers. */
+static const char *nfcxx_omp_list_at(const char *arg)
+{
+  const char *p = arg, *c;
+  while (*(c = nfcxx_omp_upto(p, ":", 0)) == ':') {
+    if (c[1] == ':') { p = c + 2; continue; }
+    return c + 1;
+  }
+  return arg;
+}
+
+/* The items of the list at p that are, or are not, in names. */
+static char *nfcxx_omp_items(const char *p, const char *names, int in)
+{
+  char *r = nfcxx_omp_cat("", (char *)NULL);
+  const char *e;
+  for (; *p != '\0'; p = *e == ',' ? e + 1 : e) {
+    char *item;
+    e = nfcxx_omp_upto(p, ",", 0);
+    item = nfcxx_omp_trim(p, e);
+    if (item[0] != '\0' && nfcxx_omp_in(nfcxx_omp_base(item), names) == in) r = nfcxx_omp_cat(r, r[0] != '\0' ? ", " : "", item, (char *)NULL);
+  }
+  return r;
+}
+
+/* The directive with these words, as the parts that the back end knows: 0 when it knows the whole, or when it is none that OpenMP has. */
+static int nfcxx_omp_divide(char *const *w, int n, int always, nfcxx_omp_leaves *part)
+{
+  int i, k = 0, some = always;
+  for (i = 0; i < n; i++) {
+    const char *prev = i > 0 ? w[i - 1] : "", *next = i + 1 < n ? w[i + 1] : "";
+    int j;
+    for (j = 0; j < i; j++) if (strcmp(w[i], w[j]) == 0) return 0;
+    if (i > 0 && nfcxx_omp_in(w[i], "|for|sections|single|scope|loop|masked|master|") && strcmp(prev, "parallel") != 0 && !(strcmp(w[i], "loop") == 0 && strcmp(prev, "teams") == 0)) return 0;
+    if (i > 0 && strcmp(w[i], "distribute") == 0 && strcmp(prev, "teams") != 0) return 0;
+    if (i > 0 && strcmp(w[i], "target") == 0 && !nfcxx_omp_in(prev, "|parallel|single|masked|master|task|")) return 0;
+    if (i > 0 && strcmp(w[i], "teams") == 0 && strcmp(prev, "target") != 0) return 0;
+    if (i > 0 && strcmp(w[i], "simd") == 0 && nfcxx_omp_in(prev, "|teams|sections|scope|")) return 0;
+    if (next[0] != '\0' && nfcxx_omp_in(w[i], "|sections|scope|loop|simd|")) return 0;
+    if (next[0] != '\0' && nfcxx_omp_in(w[i], "|for|taskloop|") && strcmp(next, "simd") != 0) return 0;
+    if (strcmp(w[i], "distribute") == 0 && next[0] != '\0' && strcmp(next, "simd") != 0 && (strcmp(next, "parallel") != 0 || i + 2 >= n || strcmp(w[i + 2], "for") != 0)) return 0;
+    if (n > 1) {
+      some |= nfcxx_omp_in(w[i], "|single|scope|task|") || (i > 0 && strcmp(w[i], "target") == 0);
+      some |= strcmp(w[i], "taskloop") == 0 && i > 0 && !nfcxx_omp_in(prev, "|masked|master|");
+      some |= strcmp(w[i], "parallel") == 0 && i > 0 && !nfcxx_omp_in(prev, "|target|distribute|");
+      some |= strcmp(w[i], "simd") == 0 && nfcxx_omp_in(prev, "|parallel|masked|master|");
+    }
+  }
+  if (!some) return 0;
+  for (i = 0; i < n; i++) {
+    int with = i > 0 && ((nfcxx_omp_in(w[i], "|for|sections|loop|") && (strcmp(w[i - 1], "parallel") == 0 || strcmp(w[i - 1], "teams") == 0)) || strcmp(w[i], "distribute") == 0 ||
+                         (strcmp(w[i], "parallel") == 0 && strcmp(w[i - 1], "distribute") == 0) || (strcmp(w[i], "simd") == 0 && nfcxx_omp_in(w[i - 1], "|for|distribute|taskloop|")));
+    if (!with) {
+      if (k == NFCXX_OMP_PARTS) return 0;
+      memset(&part[k], 0, sizeof part[k]);
+      part[k].words = part[k].copies = nfcxx_omp_cat("|", (char *)NULL);
+      part[k++].plain = nfcxx_omp_cat("", (char *)NULL);
+    }
+    part[k - 1].words = nfcxx_omp_cat(part[k - 1].words, w[i], "|", (char *)NULL);
+    part[k - 1].plain = nfcxx_omp_cat(part[k - 1].plain, with ? " " : "", w[i], (char *)NULL);
+  }
+  return k;
+}
+
+static void nfcxx_omp_give(nfcxx_omp_leaves *l, const char *w, const char *arg)
+{
+  char *c = arg != NULL ? nfcxx_omp_cat(" ", w, "(", arg, ")", (char *)NULL) : nfcxx_omp_cat(" ", w, (char *)NULL);
+  const char *p, *e;
+  nfcxx_omp_add(&l->out, c, strlen(c));
+  if (arg == NULL || !nfcxx_omp_in(w, "|private|firstprivate|lastprivate|reduction|in_reduction|linear|")) return;
+  p = strcmp(w, "linear") == 0 ? arg : nfcxx_omp_list_at(arg);
+  for (; *p != '\0' && *p != ':'; p = *e == ',' ? e + 1 : e) {
+    char *n;
+    e = nfcxx_omp_upto(p, ",:", 0);
+    if ((n = nfcxx_omp_base(nfcxx_omp_trim(p, e)))[0] != '\0') l->copies = nfcxx_omp_cat(l->copies, n, "|", (char *)NULL);
+  }
+}
+
+/* `parallel single`, `teams parallel for`, `target task`: any construct with the next one directly in it can be one directive (6.0, 19.1). It
+   becomes one directive for each part, whose clauses are those that 19.2 gives it. always: also when the back end knows the whole. */
+static void nfcxx_omp_split(a_pending_pragma_list *list, int always)
+{
+  a_pending_pragma_list out;
+  int some = 0;
+  for (a_shared_pending_pragma &spp : *list) {
+    const char *p = spp->pragma_text;
+    nfcxx_omp_leaves part[NFCXX_OMP_PARTS];
+    char *w[16], *dir, *shared, *said, *last, *maps, *late;
+    int n = 0, k, i;
+    if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) { out.push_back(spp); continue; }
+    for (;;) {
+      const char *q = p + strspn(p, " \t\n");
+      char *x = nfcxx_omp_word(&q);
+      if (n == 16 || !nfcxx_omp_in(x, "|parallel|teams|target|task|taskloop|for|sections|single|scope|simd|loop|distribute|masked|master|") || (q[strspn(q, " \t\n")] == '(' && n > 0)) break;
+      w[n++] = x;
+      p = q;
+    }
+    { const char *q = p; if (nfcxx_omp_in(nfcxx_omp_word(&q), "|data|enter|exit|update|")) n = 0; }
+    if (n < 2 || (k = nfcxx_omp_divide(w, n, always && strstr(spp->pragma_text, "taskloop") != NULL, part)) < 2) { out.push_back(spp); continue; }
+    dir = nfcxx_omp_cat("|", (char *)NULL);
+    for (i = 0; i < n; i++) dir = nfcxx_omp_cat(dir, w[i], "|", (char *)NULL);
+    shared = said = last = maps = late = nfcxx_omp_cat("|", (char *)NULL);
+    for (int round = 0; round < 3; round++) {      /* the lists of `map` and `lastprivate`, the clauses, and `shared` and `allocate`, which depend on the copies */
+      const char *z, *a, *q;
+      for (q = p; *q != '\0'; ) {
+        const char *r = q, *on, *c;
+        char *x, *arg = NULL, *to = NULL;
+        int first = -1, inner = -1, given = 0;
+        if (strchr(" \t\n,", *q) != NULL) { q++; continue; }
+        x = nfcxx_omp_word(&r);
+        if (x[0] == '\0') { if (round == 1) nfcxx_omp_add(&part[k - 1].out, q, 1); q++; continue; }
+        a = r + strspn(r, " \t\n");
+        if (*a == '(' && *(z = nfcxx_omp_upto(a + 1, "", 0)) == ')') { arg = nfcxx_omp_trim(a + 1, z); r = z + 1; }
+        q = r;
+        if (round == 0) {
+          if (arg != NULL && nfcxx_omp_in(x, "|map|lastprivate|"))
+            for (c = nfcxx_omp_list_at(arg); *c != '\0'; ) {
+              const char *e = nfcxx_omp_upto(c, ",", 0);
+              char *name = nfcxx_omp_base(nfcxx_omp_trim(c, e));
+              if (x[0] == 'm') maps = nfcxx_omp_cat(maps, name, "|", (char *)NULL); else last = nfcxx_omp_cat(last, name, "|", (char *)NULL);
+              c = *e == ',' ? e + 1 : e;
+            }
+          continue;
+        }
+        if ((round == 2) != nfcxx_omp_in(x, "|shared|allocate|")) continue;
+        if (strcmp(x, "allocate") == 0 && arg != NULL) {
+          const char *l = nfcxx_omp_list_at(arg);
+          for (i = 0; i < k; i++) {
+            char *mine = nfcxx_omp_items(l, part[i].copies, 1);
+            if (mine[0] != '\0') nfcxx_omp_give(&part[i], x, nfcxx_omp_cat(nfcxx_omp_trim(arg, l), l > arg ? " " : "", mine, (char *)NULL));
+            given |= mine[0] != '\0';
+          }
+          if (!given) nfcxx_omp_give(&part[k - 1], x, arg);
+          continue;
+        }
+        on = nfcxx_omp_on(x);
+        /* `private(parallel: x)`: that part alone */
+        if (arg != NULL && *(c = nfcxx_omp_upto(arg, ":", 0)) == ':' && c[1] != ':') {
+          int after = nfcxx_omp_in(x, "|default|");
+          const char *m = after ? c + 1 : arg, *e, *end = after ? arg + strlen(arg) : c;
+          for (; m < end && to == NULL; m = *e == ',' ? e + 1 : e) {
+            char *t;
+            e = nfcxx_omp_upto(m, ",", 0);
+            if (e > end) e = end;
+            t = nfcxx_omp_trim(m, e);
+            if (nfcxx_omp_is_part(t, dir) && !(strcmp(t, "simd") == 0 && strcmp(x, "schedule") == 0) && !nfcxx_omp_in(x, "|linear|map|aligned|depend|")) to = t;
+            if (e == end) break;
+          }
+        }
+        for (i = 0; i < k; i++)
+          if (to != NULL ? nfcxx_omp_is_part(to, part[i].words) : on != NULL && nfcxx_omp_meet(on, part[i].words)) { if (first < 0) first = i; inner = i; }
+        if (first < 0) { nfcxx_omp_give(&part[k - 1], x, arg); continue; }      /* the back end refuses it */
+        if (to != NULL) { nfcxx_omp_give(&part[inner], x, arg); continue; }
+        if (arg != NULL && strcmp(x, "shared") == 0) {
+          for (c = arg; *c != '\0'; ) { const char *e = nfcxx_omp_upto(c, ",", 0); said = nfcxx_omp_cat(said, nfcxx_omp_base(nfcxx_omp_trim(c, e)), "|", (char *)NULL); c = *e == ',' ? e + 1 : e; }
+          for (i = first; i <= inner; i++)
+            if (nfcxx_omp_meet(on, part[i].words)) { char *mine = nfcxx_omp_items(arg, part[i].copies, 0); if (mine[0] != '\0') nfcxx_omp_give(&part[i], x, mine); }
+          continue;
+        }
+        if (nfcxx_omp_in(x, "|private|linear|induction|")) { nfcxx_omp_give(&part[inner], x, arg); continue; }
+        if (nfcxx_omp_in(x, "|nowait|thread_limit|")) { nfcxx_omp_give(&part[strcmp(x, "nowait") == 0 ? first : inner], x, arg); continue; }
+        for (i = first; i <= inner; i++) {
+          char *mine = arg;
+          const char *ws = part[i].words;
+          if (!nfcxx_omp_meet(on, ws)) continue;
+          if (arg != NULL && strcmp(x, "firstprivate") == 0) {
+            if (strcmp(ws, "|teams|") == 0 && nfcxx_omp_in("distribute", dir)) continue;
+            if (strcmp(ws, "|parallel|") == 0 && nfcxx_omp_meet("|taskloop|for|sections|single|scope|", dir)) continue;
+            if (strcmp(ws, "|target|") == 0) mine = nfcxx_omp_items(nfcxx_omp_items(nfcxx_omp_list_at(arg), maps, 0), last, 0);
+            if (mine[0] == '\0') continue;
+          }
+          if (arg != NULL && strcmp(x, "reduction") == 0) {
+            const char *l = nfcxx_omp_list_at(arg);
+            if (strcmp(ws, "|parallel|") == 0 && nfcxx_omp_meet("|for|sections|loop|taskloop|scope|", dir)) continue;
+            if (strcmp(ws, "|teams|") == 0 && nfcxx_omp_in("loop", dir)) continue;
+            c = nfcxx_omp_upto(arg, ",", 0);
+            if (i < inner && *c == ',' && c < l && strcmp(nfcxx_omp_trim(arg, c), "task") == 0) mine = nfcxx_omp_trim(c + 1, c + strlen(c));      /* `task` is for the innermost one */
+          }
+          nfcxx_omp_give(&part[i], x, mine);
+        }
+        if (arg != NULL && nfcxx_omp_in(x, "|firstprivate|lastprivate|reduction|linear|")) {      /* where they make no copy, the variable is the one outside */
+          const char *e;
+          for (c = nfcxx_omp_list_at(arg); *c != '\0'; c = *e == ',' ? e + 1 : e) {
+            char *item, *name;
+            a_symbol_ptr sym;
+            e = nfcxx_omp_upto(c, ",", 0);
+            item = nfcxx_omp_trim(c, e);
+            name = nfcxx_omp_base(item);
+            if (name[0] == '\0' || ((sym = nfcxx_omp_name_symbol(name)) != NULL && symbol_is(sym, sk_field))) continue;
+            shared = nfcxx_omp_in(name, shared) ? shared : nfcxx_omp_cat(shared, name, "|", (char *)NULL);
+            if (x[0] != 'f' && nfcxx_omp_in("target", dir) && !nfcxx_omp_in(name, maps)) { maps = nfcxx_omp_cat(maps, name, "|", (char *)NULL); late = nfcxx_omp_cat(late, late[1] != '\0' ? ", " : "", item, (char *)NULL); }
+          }
+        }
+      }
+    }
+    for (i = 0; i < k; i++) {
+      const char *s, *e;
+      char *names = nfcxx_omp_cat("", (char *)NULL);
+      a_shared_pending_pragma line(pragma_description_for_pragma_kind[(int)pk_unrecognized]);
+      if (i < k - 1 && nfcxx_omp_in(part[i].plain, "|parallel|teams|"))
+        for (s = shared + 1; *s != '\0'; s = e + 1) {
+          char *name = nfcxx_omp_trim(s, e = strchr(s, '|'));
+          if (!nfcxx_omp_in(name, part[i].copies) && !nfcxx_omp_in(name, said)) names = nfcxx_omp_cat(names, names[0] != '\0' ? ", " : "", name, (char *)NULL);
+        }
+      nfcxx_omp_add(&part[i].out, "", 0);
+      line->id_position = line->pragma_position = spp->id_position;
+      line->is_function_style_pragma = TRUE;
+      line->pragma_text = nfcxx_omp_cat("omp ", part[i].plain, part[i].out.s, names[0] != '\0' ? " shared(" : "", names, names[0] != '\0' ? ")" : "",
+                                        strcmp(part[i].plain, "target") == 0 && late[1] != '\0' ? " map(tofrom: " : "", strcmp(part[i].plain, "target") == 0 ? late + 1 : "",
+                                        strcmp(part[i].plain, "target") == 0 && late[1] != '\0' ? ")" : "", (char *)NULL);
+      nfcxx_omp_note(line->id_position.seq, line->id_position.column, line->pragma_text)->text = (char *)line->pragma_text;
+      out.push_back(line);
+    }
+    some = 1;
+  }
+  if (!some) return;
+  list->clear();
+  for (a_shared_pending_pragma &spp : out) list->push_back(spp);
+}
+
+/* ---- task_iteration ---- */
+
+/* The `for` (current token) of a taskloop has `task_iteration` in its body. */
+static int nfcxx_omp_has_iteration(a_pending_pragma_list *list)
+{
+  a_token_cache all;
+  int some = 0, i, n;
+  for (a_shared_pending_pragma &spp : *list) some |= spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && nfcxx_omp_says(spp->pragma_text, "|taskloop|");
+  if (!some || curr_token != tok_for) return 0;
+  nfcxx_omp_take_statement(&all);
+  some = 0;
+  for (i = 0; i < (int)all.length() && !some; i++) some = all[(size_t)i]->is_pragma() && nfcxx_omp_first_line(*all[(size_t)i]->get_pragma_list(), "task_iteration", &n);
+  rescan_cached_tokens(&all);
+  return some;
+}
+
+/* The clauses of `task_iteration` at p for the task of an iteration. Its `if` says if the dependences are there. NULL: not supported. */
+static char *nfcxx_omp_iteration(const char *p)
+{
+  static int serial;
+  char *r = nfcxx_omp_cat("", (char *)NULL), *when = NULL, num[32];
+  int round;
+  for (round = 0; round < 2; round++) {
+    const char *q, *a, *z, *c;
+    for (q = p; *q != '\0'; q = z + 1) {
+      char *w, *arg;
+      q += strspn(q, " \t\n,");
+      if (*q == '\0') break;
+      w = nfcxx_omp_word(&q);
+      a = q + strspn(q, " \t\n");
+      if (!nfcxx_omp_in(w, "|if|depend|affinity|") || *a != '(' || *(z = nfcxx_omp_upto(a + 1, "", 0)) != ')') return NULL;
+      arg = nfcxx_omp_trim(a + 1, z);
+      if (w[0] == 'i') {
+        c = nfcxx_omp_upto(arg, ":?", 0);
+        when = *c == ':' && strcmp(nfcxx_omp_trim(arg, c), "task_iteration") == 0 ? nfcxx_omp_trim(c + 1, c + strlen(c)) : arg;
+      } else if (round == 1) {
+        if (w[0] == 'd' && when != NULL) {
+          const char *k = arg;
+          sprintf(num, "__nfcxx_omp_if%d", ++serial);
+          if (strcmp(nfcxx_omp_word(&k), "iterator") == 0 && k[strspn(k, " \t\n")] == '(') {
+            k += strspn(k, " \t\n") + 1;
+            c = nfcxx_omp_upto(k, "", 0);
+            arg = nfcxx_omp_cat("iterator(", nfcxx_omp_trim(k, c), ", int ", num, " = 0:((", when, ") ? 1 : 0)", c, (char *)NULL);
+          } else arg = nfcxx_omp_cat("iterator(int ", num, " = 0:((", when, ") ? 1 : 0)), ", arg, (char *)NULL);
+        }
+        r = nfcxx_omp_cat(r, " ", w, "(", arg, ")", (char *)NULL);
+      }
+    }
+  }
+  return r;
+}
+
+/* A taskloop with `task_iteration`: libgomp's has no dependences. Each iteration becomes a task of its own, as an implementation may do where no
+   clause says how many there are:
+     #pragma omp taskgroup task_reduction(...)
+     for (HEAD) #pragma omp task CLAUSES depend(...) in_reduction(...) firstprivate(i)
+       BODY
+   A variable of the loop that is declared outside of it is one of the block around: `{ __typeof__(i) i; for (i = ...`. */
+static int nfcxx_omp_rewrite_iteration(a_pending_pragma_list *list)
+{
+  a_pending_pragma *loop = NULL;
+  a_pending_pragma_list *outer = new a_pending_pragma_list(), *inner = new a_pending_pragma_list();
+  a_token_cache all, out;
+  a_source_position pos = pos_curr_token;
+  char *task = nfcxx_omp_cat("", (char *)NULL), *group = nfcxx_omp_cat("", (char *)NULL), *vars = nfcxx_omp_cat("", (char *)NULL), *more = nfcxx_omp_cat("", (char *)NULL), *open = nfcxx_omp_cat("{ ", (char *)NULL);
+  const char *p;
+  int loops = 1, nogroup = 0, bad = 0, i, body = -1, depth, n;
+  size_t at_body;
+  nfcxx_omp_move *m1, *m2;
+  nfcxx_omp_part part;
+  for (a_shared_pending_pragma &spp : *list)
+    if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL && nfcxx_omp_says(spp->pragma_text, "|taskloop|")) { if (loop != NULL) return 0; loop = spp.ptr(); }
+    else if (loop != NULL) return 0;
+    else outer->push_back(spp);
+  if (loop == NULL) return 0;
+  p = loop->pragma_text;
+  (void)nfcxx_omp_word(&p);
+  if (strcmp(nfcxx_omp_word(&p), "taskloop") != 0) return 0;
+  while (*p != '\0') {
+    const char *a, *z;
+    char *w, *arg = NULL;
+    if (strchr(" \t\n,", *p) != NULL) { p++; continue; }
+    w = nfcxx_omp_word(&p);
+    a = p + strspn(p, " \t\n");
+    if (*a == '(' && *(z = nfcxx_omp_upto(a + 1, "", 0)) == ')') { arg = nfcxx_omp_trim(a + 1, z); p = z + 1; }
+    if (strcmp(w, "nogroup") == 0) { int k = arg != NULL ? nfcxx_omp_counts(arg) : 1; if (k < 0) return 0; nogroup = k; }
+    else if (strcmp(w, "collapse") == 0 && arg != NULL) loops = (int)nfcxx_omp_constant(arg, 0);
+    else if (strcmp(w, "grainsize") == 0 && arg != NULL) { const char *c = nfcxx_omp_upto(arg, ":", 0); if (nfcxx_omp_constant(*c == ':' ? nfcxx_omp_trim(c + 1, c + strlen(c)) : arg, 0) != 1) return 0; }
+    else if (strcmp(w, "reduction") == 0 && arg != NULL) {
+      const char *c = nfcxx_omp_upto(arg, ",", 0);
+      if (c < nfcxx_omp_list_at(arg) && strcmp(nfcxx_omp_trim(arg, c), "default") == 0) arg = nfcxx_omp_trim(c + 1, c + strlen(c));
+      group = nfcxx_omp_cat(group, " task_reduction(", arg, ")", (char *)NULL);
+      task = nfcxx_omp_cat(task, " in_reduction(", arg, ")", (char *)NULL);
+    } else if (strcmp(w, "if") == 0 && arg != NULL) {
+      const char *c = nfcxx_omp_upto(arg, ":?", 0);
+      task = nfcxx_omp_cat(task, " if(", *c == ':' && strcmp(nfcxx_omp_trim(arg, c), "taskloop") == 0 ? nfcxx_omp_trim(c + 1, c + strlen(c)) : arg, ")", (char *)NULL);
+    } else if (nfcxx_omp_in(w, "|final|untied|mergeable|default|private|firstprivate|shared|in_reduction|priority|allocate|threadset|transparent|replayable|"))
+      task = nfcxx_omp_cat(task, " ", w, arg != NULL ? "(" : "", arg != NULL ? arg : "", arg != NULL ? ")" : "", (char *)NULL);
+    else return 0;
+  }
+  if (loops < 1 || (nogroup && group[0] != '\0')) return 0;
+  nfcxx_omp_take_statement(&all);
+  for (i = 0; i < (int)all.length() && loops > 0 && !bad; i++) {      /* the heads of the loops, and the variables that they set */
+    int from, name = -1, set = -1;
+    if (all[(size_t)i]->is_pragma() || all[(size_t)i]->get_kind() != tok_for) continue;
+    while (i < (int)all.length() && !(!all[(size_t)i]->is_pragma() && all[(size_t)i]->get_kind() == tok_lparen)) i++;
+    for (depth = 0, from = i + 1; i < (int)all.length(); i++) {
+      a_token_kind t;
+      if (all[(size_t)i]->is_pragma()) continue;
+      t = all[(size_t)i]->get_kind();
+      if (t == tok_lparen) depth++;
+      else if (t == tok_rparen && --depth == 0) break;
+      else if (depth == 1 && set < 0 && t == tok_semicolon) set = -2;
+      else if (depth == 1 && set == -1 && t == tok_assign) set = i;
+      else if (depth == 1 && set == -1 && all[(size_t)i]->is_identifier()) name = i;
+    }
+    if (set < 0 || name != set - 1) bad = 1;
+    else {
+      const char *id = all[(size_t)name]->get_symbol_locator()->symbol_header->identifier;
+      vars = nfcxx_omp_cat(vars, vars[0] != '\0' ? ", " : "", id, (char *)NULL);
+      if (name == from) open = nfcxx_omp_cat(open, "__typeof__(", id, ") ", id, "; ", (char *)NULL);
+    }
+    if (--loops == 0) body = i + 1;
+  }
+  for (i = 0; i < (int)all.length() && !bad; i++)
+    while (all[(size_t)i]->is_pragma() && nfcxx_omp_first_line(*all[(size_t)i]->get_pragma_list(), "task_iteration", &n)) {
+      const char *q = nfcxx_omp_take_line(all[(size_t)i]->get_pragma_list());
+      char *c;
+      (void)nfcxx_omp_word(&q);
+      (void)nfcxx_omp_word(&q);
+      more = nfcxx_omp_cat(more, " ", (c = nfcxx_omp_iteration(q)) != NULL ? c : q, (char *)NULL);      /* NULL: `task` refuses the clause */
+    }
+  if (bad || body < 0 || body >= (int)all.length()) { rescan_cached_tokens(&all); return 0; }
+  nfcxx_omp_put(&out, open, &pos);
+  part.a = 0;
+  part.b = body;
+  nfcxx_omp_put(&out, all, part);
+  at_body = out.length();
+  nfcxx_omp_put(&out, "{", &pos);
+  for (i = body; i < (int)all.length(); i++) {
+    if (all[(size_t)i]->is_pragma() && all[(size_t)i]->get_pragma_list()->is_empty()) continue;
+    part.a = i;
+    part.b = i + 1;
+    nfcxx_omp_put(&out, all, part);
+  }
+  nfcxx_omp_put(&out, "} }", &pos);
+  {
+    a_shared_pending_pragma line(pragma_description_for_pragma_kind[(int)pk_unrecognized]);
+    line->id_position = line->pragma_position = loop->id_position;
+    line->is_function_style_pragma = TRUE;
+    line->pragma_text = nfcxx_omp_cat("omp task", task, more, " firstprivate(", vars, ")", (char *)NULL);
+    nfcxx_omp_note(line->id_position.seq, line->id_position.column, line->pragma_text)->text = (char *)line->pragma_text;
+    inner->push_back(line);
+  }
+  if ((m1 = (nfcxx_omp_move *)calloc(1, sizeof *m1)) == NULL || (m2 = (nfcxx_omp_move *)calloc(1, sizeof *m2)) == NULL) abort();
+  if (!nogroup) {
+    a_shared_pending_pragma line(pragma_description_for_pragma_kind[(int)pk_unrecognized]);
+    line->id_position = line->pragma_position = loop->id_position;
+    line->is_function_style_pragma = TRUE;
+    line->pragma_text = nfcxx_omp_cat("omp taskgroup", group, (char *)NULL);
+    outer->push_back(line);
+  }
+  m1->at = out[0]->get_starting_seq_number();      /* the block: a variable of its own is private in what is around */
+  m1->list = outer;
+  m2->at = out[at_body]->get_starting_seq_number();
+  m2->list = inner;
+  m1->fresh = m2->fresh = 1;
+  m2->next = nfcxx_omp_moved;
+  m1->next = m2;
+  nfcxx_omp_moved = m1;
+  rescan_cached_tokens(&out);
+  return 1;
+}
+
 static void nfcxx_omp_prepare(void);
 static void nfcxx_omp_prepare(void)
 {
@@ -3521,6 +4012,11 @@ static void nfcxx_omp_prepare(void)
   if (!again)
     for (a_shared_pending_pragma &spp : *kept)
       if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_declare_block(spp->pragma_text);
+  if (!again) {
+    int iterates = nfcxx_omp_has_iteration(kept);
+    nfcxx_omp_split(kept, iterates);
+    if (iterates && nfcxx_omp_rewrite_iteration(kept)) { nfcxx_omp_prepare(); return; }
+  }
   if (!again)
     for (a_shared_pending_pragma &spp : *kept) {
       const char *p = spp->pragma_text;
@@ -3530,7 +4026,7 @@ static void nfcxx_omp_prepare(void)
       spp->pragma_text = n;
     }
   if (!again && nfcxx_omp_rewrite_induction(kept)) { nfcxx_omp_prepare(); return; }
-  if (!C_mode() && !again && curr_token == tok_for)
+  if (!again && curr_token == tok_for)
     for (a_shared_pending_pragma &spp : *kept) {
       const char *p = spp->pragma_text;
       if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0 || (p = strstr(p, "inscan")) == NULL) continue;

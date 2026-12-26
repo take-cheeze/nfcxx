@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
 # prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so are scan2.out, as gcc 13's program crashes, and
-# tile*.out, between*.out, reorder.out, runtime.out, directives.out, apply.out, induct*.out, underscore.out, modifiers.out, macrolines.out, ownreduction.out, categories.out, strict.out, numthreads.out, alloc{vlaobj,vlac}.out and meta*.out, as gcc 13 does not have these directives, taskalloc.out, which gcc 13 crashes on, and variant3.out, whose move-only parameter it refuses; tile.c's order of the iterations is clang's; allmemory.out is by hand: gcc 13 does not wait for every task there; so is the last number of copyref.out: gcc 13 does not align the copies there; nested.out is by hand: gcc 13 crashes on a nested function in a loop, and one in a region sees the variable outside of it, not the copy; vla.out is ours
+# tile*.out, between*.out, reorder.out, runtime.out, directives.out, apply.out, induct*.out, underscore.out, modifiers.out, macrolines.out, compound.out, taskiteration.out, scaninit*.out, ownreduction.out, categories.out, strict.out, numthreads.out, numthreadslist.out, alloc{vlaobj,vlac}.out and meta*.out, as gcc 13 does not have these directives, taskalloc.out, which gcc 13 crashes on, and variant3.out, whose move-only parameter it refuses; tile.c's order of the iterations is clang's; allmemory.out is by hand: gcc 13 does not wait for every task there; so is the last number of copyref.out: gcc 13 does not align the copies there; nested.out is by hand: gcc 13 crashes on a nested function in a loop, and one in a region sees the variable outside of it, not the copy; vla.out is ours
 # with the taskloop that gcc 13 crashes on, the rest compared with gcc). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
@@ -38,7 +38,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp strict.c betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp induct.c inductcxx.cpp inductmore.cpp underscore.cpp modifiers.c macrolines.c ownreduction.cpp categories.cpp allocvlaobj.cpp allocvlac.c numthreads.c; do
+         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp strict.c betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp induct.c inductcxx.cpp inductmore.cpp underscore.cpp modifiers.c macrolines.c compound.cpp taskiteration.cpp scaninit.c scaninitcxx.cpp ownreduction.cpp categories.cpp allocvlaobj.cpp allocvlac.c numthreads.c numthreadslist.cpp; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 for o in 0 2; do
@@ -134,6 +134,15 @@ for n in 1 2; do
 done
 printf 'int f1();\nint f2();\nint main() { return f1() == 11 && f2() == 22 ? 0 : 1; }\n' > "$w/twofiles3.cpp"
 if ./nfcxx --backend=pathb -O0 -fopenmp "$w/twofiles1.cpp" "$w/twofiles2.cpp" "$w/twofiles3.cpp" -o "$w/twofiles" > "$w/twofiles.log" 2>&1 && "$w/twofiles"; then echo "ok twofiles"; else echo "FAIL twofiles: $(head -3 "$w/twofiles.log")"; fi > "$w/twofiles.result"
+
+# num_threads(A, B, C), with the region that gets C in another file; a program without a list has nothing of be/nfcxx_ompnest.c, so any
+# linker can link it
+printf 'void note();\nvoid inner() {\n#pragma omp parallel\n  {\n    note();\n#pragma omp parallel\n    note();\n  }\n}\n' > "$w/nest1.cpp"
+printf '#include <omp.h>\nint c[4];\nvoid inner();\nvoid note() {\n#pragma omp atomic\n  c[omp_get_level()]++;\n}\nint main() {\n  omp_set_dynamic(0);\n  omp_set_max_active_levels(4);\n#pragma omp parallel num_threads(2, 3, 2)\n  inner();\n  return c[2] == 6 && c[3] == 12 ? 0 : 1;\n}\n' > "$w/nest2.cpp"
+printf 'void note() {}\nvoid inner();\nint main() { inner(); }\n' > "$w/nest3.cpp"
+if ./nfcxx --backend=pathb -fopenmp "$w/nest1.cpp" "$w/nest2.cpp" -o "$w/nest" > "$w/nest.log" 2>&1 && "$w/nest"; then echo "ok num_threads list in two files"; else echo "FAIL num_threads list in two files: $(head -3 "$w/nest.log")"; fi > "$w/nest.result"
+if ./nfcxx --backend=pathb -fopenmp -c "$w/nest1.cpp" -o "$w/nest1.o" > "$w/nestg.log" 2>&1 && ./nfcxx --backend=pathb -fopenmp -c "$w/nest3.cpp" -o "$w/nest3.o" >> "$w/nestg.log" 2>&1 &&
+   g++ -fopenmp "$w/nest1.o" "$w/nest3.o" -o "$w/nestg" >> "$w/nestg.log" 2>&1 && "$w/nestg"; then echo "ok linked by g++"; else echo "FAIL linked by g++: $(head -3 "$w/nestg.log")"; fi > "$w/nestg.result"
 
 # num_threads(strict: N) ends the program where there are fewer threads
 printf 'int main() {\n  const char *s = "the end";\n#pragma omp parallel num_threads(2)\n#pragma omp parallel num_threads(strict: 2) message(s)\n  __builtin_puts("went on");\n}\n' > "$w/strict1.cpp"

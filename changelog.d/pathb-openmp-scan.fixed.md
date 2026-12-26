@@ -1,0 +1,1 @@
+- Path B, C++: a loop with `reduction(inscan, ...)` and another OpenMP directive before the `scan` line did not compile.

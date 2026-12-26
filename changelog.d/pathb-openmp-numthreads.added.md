@@ -1,0 +1,1 @@
+- Path B's OpenMP takes a list of any length in `num_threads(A, B, C, ...)`, one number for each level of nested regions, also with `strict`.
