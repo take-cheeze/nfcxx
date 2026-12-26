@@ -1,0 +1,44 @@
+# The address of m[j][k] is (m + k * 4) + j * 8. In the loop of k its first part becomes a pointer that steps (`ivsr`); the loop of j around it
+# must not take that pointer for a value from before the loop, or its own pointer starts from what is not made yet.
+export
+function w $total(l %m, w %n) {
+@start
+@outer
+	%j =w phi @start 0, @next %j1
+	%s =w phi @start 0, @next %si
+	%c =w csltw %j, %n
+	jnz %c, @first, @end
+@first
+@inner
+	%k =w phi @first 0, @body %k1
+	%si =w phi @first %s, @body %s1
+	%d =w csltw %k, 2
+	jnz %d, @body, @next
+@body
+	%kl =l extsw %k
+	%k4 =l mul %kl, 4
+	%p =l add %m, %k4
+	%jl =l extsw %j
+	%j8 =l mul %jl, 8
+	%q =l add %p, %j8
+	%v =w loadw %q
+	%t =w mul %si, 10
+	%s1 =w add %t, %v
+	%k1 =w add %k, 1
+	jmp @inner
+@next
+	%j1 =w add %j, 1
+	jmp @outer
+@end
+	ret %s
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int total(int *, int);
+# int main(void) { int m[] = { 1, 2, 3, 4, 5, 6 }; printf("%d %d\n", total(m, 3), total(m, 1)); return 0; }
+# <<<
+
+# >>> output
+# 123456 12
+# <<<

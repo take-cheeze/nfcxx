@@ -48,6 +48,7 @@ enum Op : uint8_t {
   Maskload, Maskstore,   // AVX, RVV: the elements (of size bytes) at a (at b, of the vector a) whose lane of the mask b (aux) has its high bit
                          // (RVV: acls lanes; without a mask, each second element from there on)
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
+  Rol,                   // x86-64: rotate left by constant
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {

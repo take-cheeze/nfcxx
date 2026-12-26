@@ -1,0 +1,51 @@
+export function l $sum(l %x, w %n) {
+@start
+@loop
+	%i =w phi @start 0, @body %i1
+	%s =l phi @start 0, @body %s1
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%e =l extsw %i
+	%v =l add %x, %e
+	%s1 =l add %s, %v
+	%i1 =w add %i, 1
+	jmp @loop
+@end
+	ret %s
+}
+
+# A loop whose count is only for `base + i * size` ends where that is its last value (`ivsr`). The base is any number: from a negative one the sum
+# goes past 0, so which is the smaller one says nothing.
+export function l $steps(l %x, w %n) {
+@start
+@loop
+	%i =w phi @start 0, @body %i1
+	%s =l phi @start 0, @body %s1
+	%c =w csltw %i, 10
+	jnz %c, @body, @end
+@body
+	%e =l extsw %i
+	%m =l mul %e, 24
+	%v =l add %x, %m
+	%s1 =l add %s, %v
+	%i1 =w add %i, 1
+	jmp @loop
+@end
+	ret %s
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern long long sum(long long, int), steps(long long, int);
+# int main(void) {
+# 	printf("%lld %lld %lld %lld\n", sum(-5, 10), sum(3, 4), sum(3, -1), sum(3, 0));
+# 	printf("%lld %lld\n", steps(-100, 0), steps(7, 0));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# -5 18 0 0
+# 80 1150
+# <<<

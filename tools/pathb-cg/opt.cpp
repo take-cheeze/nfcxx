@@ -643,8 +643,14 @@ struct Opt {
     bool store;                          // a store left it
     bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls && store == o.store; }
   };
+  struct JoinHeld {
+    int64_t off = 0;
+    Ref root, v0, v1;
+    uint8_t size, cls;
+  };
   std::vector<std::vector<Held>> held;   // at the end of each block
   std::vector<Held> now;
+  std::vector<JoinHeld> jnow;
   // of an alloc: its address is used for more than loads and stores; the memory is read
   std::vector<char> escaped, isread;
 
@@ -684,14 +690,23 @@ struct Opt {
   void clobber(Ref at, int64_t size) {
     Ref root = 0;
     int64_t off = 0;
-    if (!where(at, &root, &off)) return now.clear();
+    if (!where(at, &root, &off)) {
+      now.clear();
+      jnow.clear();
+      return;
+    }
     now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) {
       if (h.root == root) return h.off < off + size && off < h.off + h.size;
       return !apart(h.root, root);
     }), now.end());
+    jnow.erase(std::remove_if(jnow.begin(), jnow.end(), [&](const JoinHeld &h) {
+      if (h.root == root) return h.off < off + size && off < h.off + h.size;
+      return !apart(h.root, root);
+    }), jnow.end());
   }
   void barrier() {   // what others may write
     now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return !local(h.root) || escaped[h.root]; }), now.end());
+    jnow.erase(std::remove_if(jnow.begin(), jnow.end(), [&](const JoinHeld &h) { return !local(h.root) || escaped[h.root]; }), jnow.end());
   }
   void hold(Ref at, uint8_t size, uint8_t cls, Ref val, bool store) {
     Held h{0, 0, val, size, cls, store};
@@ -700,7 +715,7 @@ struct Opt {
     now.push_back(h);
   }
   // The load I becomes its value (which is returned), or an operation on it (I is then that), or stays (0).
-  Ref forward(Ins &i) {
+  Ref forward(Ins &i, int32_t bi) {
     Ref root = 0;
     int64_t off = 0;
     if (!where(i.a, &root, &off)) return 0;
@@ -723,6 +738,36 @@ struct Opt {
       i.a = h.val;
       i.b = 0;
       return 0;
+    }
+    /* Diamond store-to-load forwarding: materialize a Phi when both predecessors stored
+     * to the same (root, off, size, cls) with different values. */
+    for (size_t k = jnow.size(); k-- > 0;) {
+      const JoinHeld &jh = jnow[k];
+      if (jh.root != root || jh.off != off || jh.size != i.size || jh.cls != i.cls) continue;
+      if (!(i.size == 8 || isfp(i.cls) || (i.size == 4 && i.cls == W))) continue;
+      auto fit = [&](Ref v) -> Ref {
+        if (v < 0) {
+          if (i.size == 4 && i.cls == W) return f.isnum(v) ? f.number((int32_t)f.num(v)) : P == W ? v : 0;
+          return find(v, i.cls);
+        }
+        return f.tmp[v].cls == i.cls ? v : 0;
+      };
+      Ref a0 = fit(jh.v0), a1 = fit(jh.v1);
+      if (!a0 || !a1) continue;
+      Blk &b = f.blk[bi];
+      Ref nt = f.newtmp(i.cls);
+      if (rep.size() < f.tmp.size()) rep.resize(f.tmp.size(), 0);
+      Phi p;
+      p.to = nt;
+      p.cls = i.cls;
+      p.blk = {b.pred[0], b.pred[1]};
+      p.arg = {a0, a1};
+      b.phi.push_back(std::move(p));
+      f.tmp[nt].blk = bi;
+      now.push_back({jh.off, jh.root, nt, jh.size, jh.cls, false});
+      jnow.erase(jnow.begin() + k);
+      changed = true;
+      return nt;
     }
     if (!isfp(i.cls)) part(i, root, off);
     return 0;
@@ -786,6 +831,7 @@ struct Opt {
   }
   void enter(int32_t bi) {   // what all predecessors leave
     now.clear();
+    jnow.clear();
     const Blk &b = f.blk[bi];
     if (b.pad >= 0 || b.pred.empty()) return;
     bool any = false;
@@ -802,7 +848,18 @@ struct Opt {
       else now = o;
       any = true;
     }
-    if (!body.empty()) around(bi);
+    if (!body.empty()) return around(bi);
+    if (b.pred.size() == 2) {
+      const std::vector<Held> &h0 = held[b.pred[0]], &h1 = held[b.pred[1]];
+      for (const Held &x : h0) {
+        if (std::find(now.begin(), now.end(), x) != now.end()) continue;
+        for (const Held &y : h1)
+          if (y.root == x.root && y.off == x.off && y.size == x.size && y.cls == x.cls && y.val != x.val) {
+            jnow.push_back({x.off, x.root, x.val, y.val, x.size, x.cls});
+            break;
+          }
+      }
+    }
   }
   // Into a loop goes what is known before it and nothing in it may write. (A loop that waits for another thread reads its memory with
   // vload or a call, and nothing is known behind those.) The blocks of the loop: from its ends back to the header.
@@ -1073,7 +1130,7 @@ struct Opt {
           continue;
         }
         if (i.op == Load)
-          if (Ref r = forward(i)) {
+          if (Ref r = forward(i, bi)) {
             rep[i.to] = r;
             i.op = Nop;
             continue;
@@ -2221,6 +2278,520 @@ void unused(Fn &f) {
   }
 }
 
+// Target-aware register-pressure and speed/size cost model for loop passes.
+// Estimates live integer registers (header phis + loop-invariant uses + scratch)
+// against the target's allocatable GPR budget so hoisting and IVSR never induce
+// spills in register-heavy loops and never bloat cold blocks.
+static int gpr_budget(const Options &opt) {
+  if (opt.ia32) return 5;
+  if (opt.csky || opt.mips) return 10;
+  if (opt.arch == A64 || opt.arch == R64) return 24;
+  return 13;   // x86-64: 14 allocatable GPRs minus 1 scratch headroom
+}
+
+static int loop_gpr_headroom(const Fn &f, const Options &opt, int32_t h,
+                             const std::vector<int32_t> &body,
+                             const std::vector<int32_t> &mark) {
+  auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+  int live = 2;   // baseline intra-block scratch temps
+  for (const Phi &p : f.blk[h].phi)
+    if (!isfp(p.cls)) live++;
+  std::vector<char> seen(f.tmp.size(), 0);
+  auto count_inv = [&](Ref r) {
+    if (r <= 0 || seen[r]) return;
+    if (isfp(f.tmp[r].cls)) return;
+    if (!inloop(f.tmp[r].blk)) {
+      seen[r] = 1;
+      live++;
+    }
+  };
+  for (int32_t bi : body) {
+    const Blk &bb = f.blk[bi];
+    for (const Phi &p : bb.phi)
+      for (Ref a : p.arg) count_inv(a);
+    for (const Ins &i : bb.ins) {
+      if (i.op == Nop) continue;
+      count_inv(i.a);
+      count_inv(i.b);
+      if (i.op == Select || i.op == Maskstore) count_inv(i.aux);
+    }
+    if (bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) count_inv(bb.jarg);
+  }
+  int budget = gpr_budget(opt);
+  return live < budget ? budget - live : 0;
+}
+
+// Hoist loop-invariant Loads from the header of a write-free loop into its
+// single unconditional preheader. Only header loads are moved, so a 0-trip loop
+// never executes a load it would not already have executed.
+static bool hoist_loads(Fn &f, const Options &opt) {
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  std::vector<int32_t> mark(f.blk.size(), -1), work, body;
+  bool any = false;
+  for (size_t oi = f.order.size(); oi-- > 0;) {
+    int32_t h = f.order[oi];
+    Blk &hb = f.blk[h];
+    if (hb.loop != h || hb.wide || hb.cold || hb.eh >= 0) continue;
+    int32_t pre = -1, npre = 0;
+    work.clear();
+    for (int32_t p : hb.pred) {
+      if (dom(h, p)) work.push_back(p);
+      else pre = p, npre++;
+    }
+    if (work.empty() || npre != 1 || f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0) continue;
+    body.clear();
+    mark[h] = h;
+    body.push_back(h);
+    while (!work.empty()) {
+      int32_t b = work.back();
+      work.pop_back();
+      if (mark[b] == h) continue;
+      mark[b] = h;
+      body.push_back(b);
+      for (int32_t p : f.blk[b].pred) work.push_back(p);
+    }
+    auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+    bool writes = false;
+    for (int32_t b : body) {
+      for (const Ins &i : f.blk[b].ins) {
+        switch (i.op) {
+          case Store: case Blit: case Call: case Xadd: case Cmpxchg0: case Cmpxchg1:
+          case Maskstore: case Vload: case Vastart: case Alloc:
+            writes = true;
+            break;
+          default: break;
+        }
+        if (writes) break;
+      }
+      if (writes) break;
+    }
+    if (writes) continue;
+    int headroom = loop_gpr_headroom(f, opt, h, body, mark);
+    for (Ins &i : hb.ins) {
+      if (i.op != Load) continue;
+      if (i.a > 0 && inloop(f.tmp[i.a].blk)) continue;
+      if (!isfp(i.cls)) {
+        if (headroom <= 0) continue;
+        headroom--;
+      }
+      f.blk[pre].ins.push_back(i);
+      f.tmp[i.to].blk = pre;
+      i.op = Nop;
+      any = true;
+    }
+  }
+  return any;
+}
+
+// Induction variable strength reduction + end-pointer comparison for counted
+// loops `for (int i = 0; i < n; i++)` on 64-bit targets. Turns repeated
+// `base + extsw(i) * sc` into a pointer phi `p += sc` and replaces `i < n`
+// with `p != base + max(n, 0) * sc` when `i` has no other uses.
+static bool ivsr(Fn &f, const Options &opt) {
+  if (opt.words()) return false;
+  count_uses(f);
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  std::vector<int32_t> mark(f.blk.size(), -1), work, body;
+  bool any = false;
+
+  for (size_t oi = f.order.size(); oi-- > 0;) {
+    int32_t h = f.order[oi];
+    Blk &hb = f.blk[h];
+    if (hb.loop != h || hb.wide || hb.cold || hb.eh >= 0 || hb.jt != Jnz) continue;
+
+    int32_t pre = -1, npre = 0, latch = -1, nlatch = 0;
+    for (int32_t p : hb.pred) {
+      if (dom(h, p)) latch = p, nlatch++;
+      else pre = p, npre++;
+    }
+    if (npre != 1 || nlatch != 1 || latch == h) continue;
+    if (f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0) continue;
+    if (f.blk[latch].jt != Jjmp || f.blk[latch].s1 != h || f.blk[latch].eh >= 0) continue;
+
+    // Collect natural loop body
+    body.clear();
+    mark[h] = h;
+    body.push_back(h);
+    work.clear();
+    work.push_back(latch);
+    while (!work.empty()) {
+      int32_t b = work.back();
+      work.pop_back();
+      if (mark[b] == h) continue;
+      mark[b] = h;
+      body.push_back(b);
+      for (int32_t p : f.blk[b].pred) work.push_back(p);
+    }
+    auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+
+    bool hascall = false;
+    for (int32_t b : body)
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Call) { hascall = true; break; }
+    if (hascall) continue;
+
+    // Find header Cmp(CcL, W, iv, bound) feeding hb.jarg
+    int hcmp_idx = -1;
+    for (size_t j = 0; j < hb.ins.size(); j++)
+      if (hb.ins[j].op == Cmp && hb.ins[j].to == hb.jarg && hb.ins[j].cc == CcL && hb.ins[j].acls == W && f.tmp[hb.ins[j].to].nuse == 1) {
+        hcmp_idx = (int)j;
+        break;
+      }
+    if (hcmp_idx < 0 || hb.ins[hcmp_idx].a <= 0) continue;
+    Ref iv = hb.ins[hcmp_idx].a, bound = hb.ins[hcmp_idx].b;
+    if (bound > 0 && inloop(f.tmp[bound].blk)) continue;
+
+    // Verify iv is a header phi: iv = phi(pre: 0, latch: iv_next) with iv_next = Add(iv, 1)
+    int iv_phi_idx = -1;
+    Ref iv_next = 0;
+    for (size_t pi = 0; pi < hb.phi.size(); pi++) {
+      const Phi &p = hb.phi[pi];
+      if (p.to != iv || p.cls != W || p.blk.size() != 2) continue;
+      Ref init = 0, lat = 0;
+      for (size_t a = 0; a < 2; a++) {
+        if (p.blk[a] == pre) init = p.arg[a];
+        else if (p.blk[a] == latch) lat = p.arg[a];
+      }
+      if (init < 0 && f.isnum(init) && f.num(init) == 0 && lat > 0) {
+        iv_phi_idx = (int)pi;
+        iv_next = lat;
+      }
+      break;
+    }
+    if (iv_phi_idx < 0) continue;
+    int32_t inc_blk = f.tmp[iv_next].blk, inc_idx = f.tmp[iv_next].ins;
+    if (!inloop(inc_blk) || inc_idx < 0 || !dom(inc_blk, latch)) continue;
+    const Ins &inc_chk = f.blk[inc_blk].ins[inc_idx];
+    if (inc_chk.op != Add || inc_chk.cls != W) continue;
+    if (!((inc_chk.a == iv && f.isnum(inc_chk.b) && f.num(inc_chk.b) == 1) ||
+          (inc_chk.b == iv && f.isnum(inc_chk.a) && f.num(inc_chk.a) == 1))) continue;
+
+    // Helper: check whether Ref r is used outside the loop
+    auto used_outside = [&](Ref r) {
+      for (int32_t bi : f.order) {
+        if (inloop(bi)) continue;
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) return true;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r || i.b == r || ((i.op == Select || i.op == Maskstore) && i.aux == r)) return true;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) return true;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) return true;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) return true;
+      }
+      return false;
+    };
+
+    // Match address expressions `Add(base, scale(extsw(iv)))` inside the loop
+    auto match_scaled_iv = [&](Ref r, int64_t &sc) -> bool {
+      if (r <= 0 || !inloop(f.tmp[r].blk) || f.tmp[r].ins < 0) return false;
+      const Ins &d = f.blk[f.tmp[r].blk].ins[f.tmp[r].ins];
+      if (d.op == Ext && d.cls == L && d.size == 4 && d.sign && d.a == iv) {
+        sc = 1;
+        return true;
+      }
+      if ((d.op == Shl || d.op == Mul) && d.cls == L && d.a > 0 && f.isnum(d.b) && inloop(f.tmp[d.a].blk) && f.tmp[d.a].ins >= 0) {
+        const Ins &e = f.blk[f.tmp[d.a].blk].ins[f.tmp[d.a].ins];
+        if (e.op == Ext && e.cls == L && e.size == 4 && e.sign && e.a == iv) {
+          int64_t v = f.num(d.b);
+          if (d.op == Shl && v >= 0 && v <= 8) { sc = 1LL << v; return true; }
+          if (d.op == Mul && v > 0 && v <= 256) { sc = v; return true; }
+        }
+      }
+      return false;
+    };
+
+    struct Cand {
+      int32_t blk;
+      size_t idx;
+      Ref base;
+      int64_t sc;
+      Ref to;
+    };
+    std::vector<Cand> cands;
+    for (int32_t bi : body) {
+      Blk &bb = f.blk[bi];
+      for (size_t j = 0; j < bb.ins.size(); j++) {
+        const Ins &i = bb.ins[j];
+        if (i.op != Add || i.cls != L || used_outside(i.to)) continue;
+        int64_t sc = 0;
+        Ref base = 0;
+        if (match_scaled_iv(i.b, sc) && i.a > 0 && !inloop(f.tmp[i.a].blk)) base = i.a;
+        else if (match_scaled_iv(i.a, sc) && i.b > 0 && !inloop(f.tmp[i.b].blk)) base = i.b;
+        else continue;
+        cands.push_back({bi, j, base, sc, i.to});
+      }
+    }
+    if (cands.empty()) continue;
+
+    // Prioritize scaled groups (sc > 1 saves ~2 insns/iter vs ~1 for sc == 1)
+    // and cap total groups to available GPR headroom (+1 because iv/base are freed).
+    int headroom = loop_gpr_headroom(f, opt, h, body, mark) + 1;
+    int max_groups = std::min(4, std::max(1, headroom));
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand &x, const Cand &y) {
+      return (x.sc > 1) > (y.sc > 1);
+    });
+
+    // Group by (base, sc), bounded by max_groups
+    struct Group {
+      Ref base;
+      int64_t sc;
+      Ref pv, pnext;
+    };
+    std::vector<Group> groups;
+    for (const Cand &c : cands) {
+      int gi = -1;
+      for (size_t g = 0; g < groups.size(); g++)
+        if (groups[g].base == c.base && groups[g].sc == c.sc) { gi = (int)g; break; }
+      if (gi < 0) {
+        if ((int)groups.size() >= max_groups) continue;
+        Ref pv = f.newtmp(L), pnext = f.newtmp(L);
+        gi = (int)groups.size();
+        groups.push_back({c.base, c.sc, pv, pnext});
+      }
+      // Replace all uses of c.to in the loop with groups[gi].pv
+      Ref oldr = c.to, newr = groups[gi].pv;
+      for (int32_t bi : body) {
+        Blk &bb = f.blk[bi];
+        for (Phi &p : bb.phi)
+          for (Ref &a : p.arg)
+            if (a == oldr) a = newr;
+        for (Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == oldr) i.a = newr;
+          if (i.b == oldr) i.b = newr;
+          if ((i.op == Select || i.op == Maskstore) && i.aux == oldr) i.aux = newr;
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == oldr) bb.jarg = newr;
+      }
+      f.blk[c.blk].ins[c.idx].op = Nop;
+    }
+    if (groups.empty()) continue;
+
+    // Emit pointer phis in h and increments in latch
+    for (const Group &g : groups) {
+      Phi np;
+      np.to = g.pv;
+      np.cls = L;
+      np.blk = {pre, latch};
+      np.arg = {g.base, g.pnext};
+      f.blk[h].phi.push_back(std::move(np));
+      Ins step;
+      step.op = Add;
+      step.cls = L;
+      step.to = g.pnext;
+      step.a = g.pv;
+      step.b = f.number(g.sc);
+      f.blk[latch].ins.push_back(step);
+    }
+
+    // Clean dead pure instructions in the loop so iv's use count is exact
+    auto used_anywhere = [&](Ref r) {
+      for (int32_t bi : f.order) {
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) return true;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r || i.b == r || ((i.op == Select || i.op == Maskstore) && i.aux == r)) return true;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) return true;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) return true;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) return true;
+      }
+      return false;
+    };
+    bool dce;
+    do {
+      dce = false;
+      for (int32_t bi : body) {
+        for (Ins &i : f.blk[bi].ins) {
+          if (i.op == Ext || i.op == Shl || i.op == Mul || i.op == Add) {
+            if (i.to > 0 && !used_anywhere(i.to)) {
+              i.op = Nop;
+              dce = true;
+            }
+          }
+        }
+      }
+    } while (dce);
+
+    // End-pointer comparison: if iv is only used by hcmp and inc_ins, and iv_next
+    // is only used by hb.phi[iv_phi_idx], replace `iv < bound` with `pv < end`.
+    auto count_ref = [&](Ref r) {
+      int n = 0;
+      for (int32_t bi : f.order) {
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) n++;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r) n++;
+          if (i.b == r) n++;
+          if ((i.op == Select || i.op == Maskstore) && i.aux == r) n++;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) n++;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) n++;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) n++;
+      }
+      return n;
+    };
+
+    if (count_ref(iv) == 2 && count_ref(iv_next) == 1) {
+      const Group &g = groups[0];
+      Ref end = 0;
+      if (bound < 0 && f.isnum(bound)) {
+        int64_t N = f.num(bound);
+        if (N >= 0 && N <= INT32_MAX) {
+          end = f.newtmp(L);
+          Ins e;
+          e.op = Add; e.cls = L; e.to = end; e.a = g.base; e.b = f.number(N * g.sc);
+          f.blk[pre].ins.push_back(e);
+        }
+      } else if (bound > 0 && f.tmp[bound].cls == W && opt.arch != R64) {
+        Ref pos = f.newtmp(W), nc = f.newtmp(W), n64 = f.newtmp(L);
+        Ins c0, s0, ex0, ad0;
+        c0.op = Cmp; c0.cls = W; c0.acls = W; c0.cc = CcG; c0.to = pos; c0.a = bound; c0.b = f.number(0);
+        s0.op = Select; s0.cls = W; s0.to = nc; s0.a = bound; s0.b = f.number(0); s0.aux = pos;
+        ex0.op = Ext; ex0.cls = L; ex0.size = 4; ex0.sign = true; ex0.to = n64; ex0.a = nc;
+        f.blk[pre].ins.push_back(c0);
+        f.blk[pre].ins.push_back(s0);
+        f.blk[pre].ins.push_back(ex0);
+        Ref off = n64;
+        if (g.sc > 1) {
+          off = f.newtmp(L);
+          Ins sc0;
+          sc0.cls = L; sc0.to = off; sc0.a = n64;
+          if ((g.sc & (g.sc - 1)) == 0) {
+            int sh = 0;
+            while ((1LL << sh) < g.sc) sh++;
+            sc0.op = Shl; sc0.b = f.number(sh);
+          } else {
+            sc0.op = Mul; sc0.b = f.number(g.sc);
+          }
+          f.blk[pre].ins.push_back(sc0);
+        }
+        end = f.newtmp(L);
+        ad0.op = Add; ad0.cls = L; ad0.to = end; ad0.a = g.base; ad0.b = off;
+        f.blk[pre].ins.push_back(ad0);
+      }
+      if (end) {
+        Ins &hc = f.blk[h].ins[hcmp_idx];
+        hc.cc = CcNE;   // (the base may be any number: base + i * sc may pass 0 on its way to the end, but it meets the end exactly)
+        hc.acls = L;
+        hc.a = g.pv;
+        hc.b = end;
+        f.blk[inc_blk].ins[inc_idx].op = Nop;
+        f.blk[h].phi.erase(f.blk[h].phi.begin() + iv_phi_idx);
+      }
+    }
+    any = true;
+    count_uses(f);
+    place(f);   // (the loops around ask where the new values are made)
+  }
+  return any;
+}
+
+// Hoist loop-invariant symbol addresses used in Add inside call-free loops into
+// the loop preheader so x64-isel can fold scaled indices (base, idx, scale) and
+// avoid repeating `lea sym(%rip)` on every iteration.
+static void hoist_syms(Fn &f, const Options &opt) {
+  if (opt.words() || opt.abs) return;
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  std::vector<int32_t> mark(f.blk.size(), -1), work, body;
+  for (size_t oi = f.order.size(); oi-- > 0;) {
+    int32_t h = f.order[oi];
+    if (f.blk[h].loop != h || f.blk[h].cold) continue;
+    int32_t pre = -1, npre = 0;
+    work.clear();
+    for (int32_t p : f.blk[h].pred) {
+      if (dom(h, p)) work.push_back(p);
+      else pre = p, npre++;
+    }
+    if (work.empty() || npre != 1 || f.blk[pre].eh >= 0) continue;
+    body.clear();
+    mark[h] = h;
+    body.push_back(h);
+    while (!work.empty()) {
+      int32_t b = work.back();
+      work.pop_back();
+      if (mark[b] == h) continue;
+      mark[b] = h;
+      body.push_back(b);
+      for (int32_t p : f.blk[b].pred) work.push_back(p);
+    }
+    bool call = false;
+    for (int32_t b : body)
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Call) { call = true; break; }
+    if (call) continue;
+    int max_hoist = std::min(4, loop_gpr_headroom(f, opt, h, body, mark));
+    if (max_hoist <= 0) continue;
+    // Rank symbols by use count in the loop so the hottest ones get registers first
+    std::vector<std::pair<Ref, int>> sym_uses;
+    auto tally = [&](Ref r) {
+      if (r >= 0) return;
+      const Con &c = f.con[~r];
+      if (c.sym < 0 || c.thread) return;
+      for (auto &kv : sym_uses)
+        if (f.con[~kv.first] == c) { kv.second++; return; }
+      sym_uses.push_back({r, 1});
+    };
+    for (int32_t b : body)
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Add && i.cls == L) {
+          tally(i.a);
+          tally(i.b);
+        }
+    if (sym_uses.empty()) continue;
+    std::stable_sort(sym_uses.begin(), sym_uses.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+    if ((int)sym_uses.size() > max_hoist) sym_uses.resize(max_hoist);
+    std::vector<std::pair<Ref, Ref>> hoisted;   // (sym_con, tmp)
+    for (auto &kv : sym_uses) {
+      Ref r = kv.first;
+      Ref t = f.newtmp(L);
+      Ins cp;
+      cp.op = Copy;
+      cp.cls = L;
+      cp.to = t;
+      cp.a = r;
+      f.blk[pre].ins.push_back(cp);
+      f.tmp[t].blk = pre;
+      hoisted.push_back({r, t});
+    }
+    auto replace = [&](Ref &r) {
+      if (r >= 0) return;
+      const Con &c = f.con[~r];
+      if (c.sym < 0 || c.thread) return;
+      for (auto &kv : hoisted)
+        if (f.con[~kv.first] == c) { r = kv.second; return; }
+    };
+    for (int32_t b : body)
+      for (Ins &i : f.blk[b].ins)
+        if (i.op == Add && i.cls == L) {
+          replace(i.a);
+          replace(i.b);
+        }
+  }
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -2289,6 +2860,25 @@ void optimize(Module &m, Fn &f) {
     prune_edges(f);
     repair(f);
     place(f);
+  }
+  hoist_syms(f, opt);
+  if (hoist_loads(f, opt)) {
+    repair(f);
+    place(f);
+  }
+  if (ivsr(f, opt)) {
+    repair(f);
+    place(f);
+  }
+  if (!f.leaf && !f.variadic && !f.ehtab) {
+    bool hascall = false;
+    for (int32_t bi : f.order)
+      for (const Ins &i : f.blk[bi].ins)
+        if (i.op == Call || i.op == Tlv || i.op == Vastart || (i.op == Alloc && bi != 0)) {   // (Tlv: Apple's thread-local data, whose address is a call's result)
+          hascall = true;
+          break;
+        }
+    if (!hascall) f.leaf = true;
   }
   if (opt.mips) merge(f, opt.ptr());
   frame(m, f);
