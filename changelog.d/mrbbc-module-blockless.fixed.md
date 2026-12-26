@@ -1,0 +1,1 @@
+- nfcast-rb World: a call of an iterator's name without a block (`battler.index`, `x.find`) reaches the method of a class that a later load defines, instead of raising NoMethodError.
