@@ -13429,6 +13429,7 @@ def main(argv)
       if per_function
         $stderr.puts "FNDONE\t#{bname(f[1])}"
         found.each { |e| $stderr.puts "FNERROR\t#{bname(f[1])}\t#{e}" }
+        $stderr.puts "FNPARTLY\t#{bname(f[1])}\t#{assumed}" if assumed
       end
       errors.concat(found)
       partly << assumed if assumed
