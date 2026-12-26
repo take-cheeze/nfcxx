@@ -100,6 +100,7 @@ tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit statu
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 scripts/pathb-jit.rb      # Path B's IL to machine code in memory: no assembler, linker or dlopen (build/pathb-jit; docs/notes/pathb-jit.md)
 tests/pathb-jit/all.sh    # it on the tests of the IL, C++ programs, exceptions, threads, its code cache and gdb (PATHB_JIT_ARCH=aarch64|riscv64: with qemu)
+tests/pathb-jit/bench.sh  # the instructions its kernels run, as they are and with what "After the link" of the note adds (callgrind; prints a table)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

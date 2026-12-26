@@ -9,7 +9,7 @@ from the IL for each. Those, `scripts/setup-qbe-mir.sh` and the `QBEMIR_*` varia
 
 ```
 ruby scripts/pathb-jit.rb        # build/pathb-jit: libpathb-jit.so, libpathb-jit.a, pathb-jit, libnfcxxld.so
-build/pathb-jit/pathb-jit [--time] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
+build/pathb-jit/pathb-jit [--time] [--slots] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
 tests/pathb-jit/all.sh           # the tests; PATHB_JIT_ARCH=aarch64 or riscv64: with that machine's cross compilers and qemu
 ```
 
@@ -21,7 +21,7 @@ scripts/pathb-jit.rb` builds `build/pathb-jit-riscv64`.
 ## The library
 
 `tools/pathb-jit/pathb-jit.h` has the interface. A `PathbJit` is a context: add units of IL text (`pathb_jit_add_il`), link once (`pathb_jit_link`), run the constructors
-(`pathb_jit_init`), and take addresses (`pathb_jit_sym`). Contexts are independent, and any number of them may be used in any number of threads. An error is a message with the
+(`pathb_jit_init`), and take addresses (`pathb_jit_sym`). More units can come later ("After the link"). Contexts are independent, and any number of them may be used in any number of threads. An error is a message with the
 unit's name and the line (`pathb_jit_error`), and the process goes on.
 
 - A name that the units do not define is looked up with `dlsym`; two units with a local function of the same name have one each.
@@ -61,6 +61,48 @@ first asks, and it is freed when the thread ends, after the destructors of `thre
 
 Small vectors that are made and dropped took a quarter of the compile time with `malloc`. `tools/pathb-cg/alloc.cpp` has a `new` and `delete` of its own with lists of free blocks by size, without locks,
 for a thread while a `cg::Heap` lives; the `pathb-cg` program uses it too. In `libpathb-jit.a` they are not there, as they would be the host's.
+
+## After the link
+
+A context can get more units while its code runs, and a function can get other code (`tests/pathb-jit/host/update.cpp`).
+
+- `pathb_jit_update(j, NAME, TEXT, LEN)` compiles and loads one more unit, and gives its number. It may name what the earlier units export; what no unit has is looked
+  up with `dlsym`, as at the link. Its constructors run there, when `pathb_jit_init` was called.
+- With `pathb_jit_slots(j, 1)`, before the first unit, an exported function of the new unit that an earlier unit exports is new code for that function. Without it that is
+  an error, as is a second definition of data or of a function that is not code of Path B's (inline asm). A weak definition of something an earlier unit has is the earlier
+  one's, as for a linker. A function that is not exported belongs to its unit: a later unit's function of that name is another one, and it cannot get new code.
+- `pathb_jit_remove(j, UNIT)` frees a later unit: its destructors run (each later unit has a `__dso_handle` of its own), the unwind tables and the debugger's entries go,
+  and the memory is unmapped. It refuses a unit that a slot still has code of, one that a later unit names something of, and one that imports `atexit` or the like.
+  `pathb_jit_collect(j)` frees all later units that export no name of their own and whose code no slot has: the ones that an update replaced.
+  `pathb_jit_units` counts the units and their memory.
+
+**How a call reaches a function.** With slots, each exported function of Path B's code has a stub (`jmp *slot(%rip)`; `adrp`, `ldr`, `br` on AArch64; `auipc`, `ld`, `jr` on
+RISC-V) and a slot, a word of the unit's data with the address of the function's code. The stub is the function's address for everything: a call from another unit, a
+pointer in code or data, `pathb_jit_sym`, the constructors' table. So a pointer that was taken before an update runs the new code, and two pointers to a function are
+equal whatever code it has. New code is one atomic store to the slot; no code is rewritten, and a frame that is in the old code ends there. Only the unwind tables and
+the debugger's symbols name the code itself. A call of a function of the same unit reads the slot itself (`mov slot(%rip), %r11; call *%r11`), which saves the stub's
+jump; the unit's symbol for that is `__pathb_jit_slot.NAME`. A later unit's calls do the same when the slot is within reach of the instruction (the loader asks for
+memory near it), and go through the stubs otherwise. A tail call is a jump to the stub, for which the unit's exported functions are compiled as names of another unit.
+The code cache's key has the two settings.
+
+What the indirection costs, in instructions of one call (callgrind, `tests/pathb-jit/bench.sh`) and in time (x86-64, ms, the best of 9 runs of 15 calls):
+
+| | as it is | all functions exported | with slots, through the stub (a build without the slot read) | with slots |
+|---|---:|---:|---:|---:|
+| `kfib(27)`, million instructions | 9.22 | 9.22 | 9.85 | 10.49 |
+| `kfib(32)`, ms | | 8.85 | 12.9 | 9.7 |
+| `kdot(500)`, `kmatmul(5)`, `kcollatz(20)`, million instructions | 3.09, 6.81, 17.30 | the same | the same | the same |
+
+A call costs one instruction more through the stub and two more with the slot read, but the stub's jump is a second branch whose target the processor has to predict:
+`kfib`, which does nothing but call, is 46% slower through the stub and 10% slower with the slot read. Code without calls of exported functions is the same. So slots
+are off by default, and a function that is not exported never has one.
+
+**What the host promises** when it removes or collects a unit: no thread is in the unit's code, nor between the read of a slot and the call (a thread that has been
+outside the context's code since the update is in neither), and no address of the unit's data or of its own functions is kept anywhere. The library does not look
+at stacks. `pathb_jit_update` and the others are for one thread at a time, as all calls on a context are; the other threads may run the code meanwhile.
+
+Not done: a function's `static` data is the unit's, so new code starts with new data; thread-local variables of an earlier unit are reached (through the call above),
+but a thread's block of a removed unit is freed only when that thread ends (the calling thread's at once).
 
 ## macOS
 
@@ -114,4 +156,5 @@ register allocation 4.3 and 2.9, writing the assembly 1.0 and 0.8, the assembler
 keeps the bytes of each instruction line that names no symbol, by the line's text (`Asm::instruction`): a unit has a few hundred different ones, so nine in ten lines are
 not parsed. The text between the two is still a quarter of the time; less of it needs the code generator to hand the assembler instructions, labels and data, not text.
 
-qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link, once.
+qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
+afterwards is in "After the link".

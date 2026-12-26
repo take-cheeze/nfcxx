@@ -46,6 +46,23 @@ void pathb_jit_threads(PathbJit *, int n);
 /* Whether debuggers are told of the code (GDB's JIT interface), before pathb_jit_link. By default when PATHB_JIT_GDB=1 is in the environment, or
    the process is traced and it is not 0. */
 void pathb_jit_gdb(PathbJit *, int on);
+/* Before the first unit: each exported function is reached through a slot, so that pathb_jit_update can give it other code. A call of it
+   from the units' code, a pointer to it and pathb_jit_sym all have the address of a stub, which jumps to what the slot holds. */
+void pathb_jit_slots(PathbJit *, int on);
+/* After pathb_jit_link: one more unit, compiled and loaded now. It may name what the earlier units export. An exported function of it that an
+   earlier unit exports as well is new code for that function, which needs pathb_jit_slots: one store to the slot, and every later call runs the new
+   code; a frame that is in the old code stays there. Other threads may run the code meanwhile. What else an earlier unit has defined, the
+   unit may define weakly (the earlier one is used) and not otherwise. After pathb_jit_init its constructors run here.
+   The unit's number (1 or more), or -1 (pathb_jit_error), and then nothing has changed. */
+int pathb_jit_update(PathbJit *, const char *name, const char *text, size_t len);
+/* Frees a unit of pathb_jit_update: its code, data, unwind tables and what a debugger was told, after its destructors. The caller promises that
+   no thread is in its code and that no address of its code or data is kept (the address of a function that an earlier unit exported is not one).
+   0; or -1 (pathb_jit_error), and it stays: a slot of an earlier unit has its code, or a later unit names something that it exports. */
+int pathb_jit_remove(PathbJit *, int unit);
+/* The same for every unit that exports no name of its own and whose code no slot has any more: what pathb_jit_update replaced. How many went. */
+int pathb_jit_collect(PathbJit *);
+/* How many units of pathb_jit_update there are, and (BYTES, if not null) the memory of all code and data of the context. */
+size_t pathb_jit_units(PathbJit *, size_t *bytes);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

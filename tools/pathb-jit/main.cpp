@@ -1,6 +1,6 @@
 // pathb-jit: runs IL files in this process (docs/notes/pathb-jit.md).
 //
-//   pathb-jit [--time] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]
+//   pathb-jit [--time] [--slots] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]
 //   pathb-jit --cache-trim DIR
 //
 // The exit status is that of their main; 2: usage or a file; 3: IL that does not compile or link.
@@ -30,7 +30,7 @@ double now() {
 }
 
 int usage() {
-  fputs("usage: pathb-jit [--time] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]\n"
+  fputs("usage: pathb-jit [--time] [--slots] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]\n"
         "       pathb-jit --cache-trim DIR\n", stderr);
   return 2;
 }
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
   std::vector<const char *> files;
   const char *cache = nullptr;
   int threads = 0, a = 1;
-  bool timing = false;
+  bool timing = false, slots = false;
   if (argc == 3 && !strcmp(argv[1], "--cache-trim")) {
     if (!pathb_jit_cache_trim(argv[2], 0)) return 0;
     fprintf(stderr, "pathb-jit: cannot read the cache %s\n", argv[2]);
@@ -61,6 +61,7 @@ int main(int argc, char **argv) {
     const std::string s = argv[a];
     if (s == "--") break;
     if (s == "--time") timing = true;
+    else if (s == "--slots") slots = true;
     else if (s == "--cache" && a + 1 < argc) cache = argv[++a];
     else if (s == "--threads" && a + 1 < argc) threads = atoi(argv[++a]);
     else if (s.compare(0, 2, "-l") == 0 && (s.size() > 2 || a + 1 < argc)) {   // a library whose symbols the code may use: a name or a file
@@ -74,6 +75,7 @@ int main(int argc, char **argv) {
   PathbJit *j = pathb_jit_new();
   if (cache && pathb_jit_cache(j, cache)) return fprintf(stderr, "pathb-jit: %s\n", pathb_jit_error(j)), 2;
   pathb_jit_threads(j, threads);
+  pathb_jit_slots(j, slots);
   std::vector<std::string> text(files.size());
   for (size_t k = 0; k < files.size(); k++)
     if (!slurp(files[k], text[k])) return fprintf(stderr, "pathb-jit: cannot read %s\n", files[k]), 2;

@@ -51,6 +51,13 @@ void options(cg::Options &o) {
 #endif
 }
 
+// Where the temporaries of block B are defined, after instructions were put into it.
+void defs(cg::Fn &f, int32_t b) {
+  std::vector<cg::Ins> &v = f.blk[b].ins;
+  for (size_t n = 0; n < v.size(); n++)
+    if (cg::Ref t = v[n].to; t > 0 && v[n].op != cg::Nop) f.tmp[t].blk = b, f.tmp[t].ins = (int32_t)n;
+}
+
 // ---- thread-local data: its address is a call's result (tls.cpp), one per variable, where all uses are after it
 
 void thread_locals(cg::Module &m, cg::Fn &f) {
@@ -111,9 +118,31 @@ void thread_locals(cg::Module &m, cg::Fn &f) {
     i[1].op = Add, i[1].cls = L, i[1].to = to, i[1].a = base, i[1].b = f.number(k.v);
     std::vector<Ins> &v = f.blk[at].ins;
     v.insert(v.begin(), i, i + (k.v ? 2 : 1));
-    for (size_t n = 0; n < v.size(); n++)
-      if (Ref t = v[n].to; t > 0 && v[n].op != Nop) f.tmp[t].blk = at, f.tmp[t].ins = (int32_t)n;
+    defs(f, at);
     f.leaf = false;
+  }
+}
+
+// ---- calls of the unit's functions that have a slot (pathb_jit_slots): the call reads the slot, which saves the stub's jump
+
+void slot_calls(cg::Module &m, cg::Fn &f, const std::unordered_set<std::string_view> &exported) {
+  using namespace cg;
+  for (size_t at = 0; at < f.blk.size(); at++) {
+    Blk &b = f.blk[at];
+    const size_t before = b.ins.size();
+    for (size_t k = 0; k < b.ins.size(); k++) {
+      if (b.ins[k].op != Call || b.ins[k].a >= 0) continue;
+      const Con c = f.con[~b.ins[k].a];
+      if (c.sym < 0 || c.v || c.thread || !exported.count(m.syms[(size_t)c.sym])) continue;
+      const std::string s = m.syms[(size_t)c.sym];
+      Con slot;
+      slot.sym = m.sym(s[0] == '"' ? "\"__pathb_jit_slot." + s.substr(1) : "__pathb_jit_slot." + s);
+      Ins l;
+      l.op = Load, l.cls = L, l.size = 8, l.to = f.newtmp(L), l.a = f.addcon(slot), l.loc = b.ins[k].loc;
+      b.ins[k].a = l.to;
+      b.ins.insert(b.ins.begin() + (long)k++, l);
+    }
+    if (b.ins.size() != before) defs(f, (int32_t)at);
   }
 }
 
@@ -188,6 +217,7 @@ struct Item {
 struct Scan {
   std::vector<Item> items;
   std::unordered_set<std::string_view> names;   // of what is defined
+  std::unordered_set<std::string_view> exported;   // of those the exported functions
 };
 void scan(std::string_view t, Scan &s) {
   const char *p = t.data(), *const e = p + t.size();
@@ -217,6 +247,7 @@ void scan(std::string_view t, Scan &s) {
     if (p >= e) return;
     const char *at = p;
     Item::Kind k = Item::Common;
+    bool exported = false;
     for (;;) {
       blanks();
       if (p < e && *p == '"') {   // a section's name or flags
@@ -226,7 +257,10 @@ void scan(std::string_view t, Scan &s) {
       std::string_view w = word();
       if (w == "function") k = Item::Function;
       else if (w == "data") k = Item::Data;
-      else if (w == "export" || w == "thread" || w == "common" || w == "section") continue;
+      else if (w == "export") {
+        exported = true;
+        continue;
+      } else if (w == "thread" || w == "common" || w == "section") continue;
       else if (w == "dbgfile") {
         blanks();
         if (p < e) quoted();
@@ -242,6 +276,7 @@ void scan(std::string_view t, Scan &s) {
           if (p < e && *p == '"') quoted();
           else word();
           s.names.insert({b, (size_t)(p - b)});
+          if (exported && k == Item::Function) s.exported.insert({b, (size_t)(p - b)});
         }
         if (k == Item::Function) {   // its last line begins with }
           // (memchr: the C library's memmem takes several times as long for two bytes)
@@ -276,7 +311,7 @@ struct Part {
   Object o;
 };
 
-void make(const Unit &u, const Scan &s, Part &p) {
+void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
   cg::Module m;
   cg::Input in;
   cg::Pool pool;
@@ -326,14 +361,16 @@ void make(const Unit &u, const Scan &s, Part &p) {
     in.at = 0;
     try {
       for (cg::Fn f; cg::next_function(m, in, out, f);) {
-        // What the unit does not define may be anywhere: its address is in a slot.
+        // What the unit does not define may be anywhere: its address is in a slot. With cfg.slots an exported function of the unit is like that:
+        // its address is its stub's (load.cpp), which also a jump of a tail call has to go to (the assembler binds a jump to a name of its section).
         known.resize(m.syms.size());
         for (cg::Con &x : f.con) {
           if (x.sym < 0) continue;
           char &is = known[(size_t)x.sym];
-          if (!is) is = s.names.count(m.syms[(size_t)x.sym]) ? 1 : 2;
+          if (!is) is = !s.names.count(m.syms[(size_t)x.sym]) || (cfg.slots && s.exported.count(m.syms[(size_t)x.sym])) ? 2 : 1;
           x.ext = is == 2;
         }
+        if (cfg.slotcalls) slot_calls(m, f, s.exported);
         b.push_back({in.fn, std::move(f), {}});
         if (b.size() >= Batch) finish();
       }
@@ -366,7 +403,7 @@ int processors() {
 
 }  // namespace
 
-std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions) {
+std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg) {
   constexpr size_t least = 12 << 10;   // bytes of IL, below which another thread costs more than it saves
   std::vector<Scan> scans(units.size());
   std::vector<Part> parts;
@@ -396,7 +433,7 @@ std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int 
   auto run = [&]() {
     cg::Heap heap;
     for (size_t k; (k = next.fetch_add(1)) < parts.size();) try {
-        make(units[parts[k].unit], scans[parts[k].unit], parts[k]);
+        make(units[parts[k].unit], scans[parts[k].unit], parts[k], cfg);
       } catch (...) {
         std::lock_guard<std::mutex> g(lock);
         if (k < which) which = k, failed = std::current_exception();

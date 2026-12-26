@@ -28,7 +28,12 @@ unsigned char *Region::gotslot(uint64_t addr) {
 #if defined __x86_64__
 
 const unsigned machine = EM_X86_64;
-const size_t stubsize = 8;
+const size_t stubsize = 8, slotstubsize = 8;
+
+void slotstub(unsigned char *s, const unsigned char *slot) {   // jmp *slot(%rip)
+  memcpy(s, "\xff\x25", 2), wr<int32_t>(s + 2, (int32_t)(slot - (s + 6)));
+  s[6] = s[7] = 0xcc;
+}
 
 unsigned char *Region::stub(Target &t) {   // jmp *slot(%rip)
   bool made = t.stub >= 0;
@@ -79,7 +84,15 @@ void relocate(Region &g, const Relocs &r, const std::string &where) {
 #elif defined __aarch64__
 
 const unsigned machine = EM_AARCH64;
-const size_t stubsize = 16;
+const size_t stubsize = 16, slotstubsize = 16;
+
+void slotstub(unsigned char *s, const unsigned char *slot) {   // adrp x16, slot; ldr x16, [x16, low 12 bits of slot]; br x16
+  const int64_t pages = (((int64_t)slot & ~(int64_t)0xfff) - ((int64_t)s & ~(int64_t)0xfff)) >> 12;
+  wr<uint32_t>(s, 0x90000010u | ((uint32_t)pages & 3) << 29 | ((uint32_t)(pages >> 2) & 0x7ffff) << 5);
+  wr<uint32_t>(s + 4, 0xf9400210u | (uint32_t)(((uint64_t)slot & 0xfff) >> 3) << 10);
+  wr<uint32_t>(s + 8, 0xd61f0200u);
+  wr<uint32_t>(s + 12, 0xd503201fu);
+}
 
 unsigned char *Region::stub(Target &t) {   // ldr x16, 8; br x16; the address
   bool made = t.stub >= 0;
@@ -155,7 +168,15 @@ void relocate(Region &g, const Relocs &r, const std::string &where) {
 #elif defined __riscv && __riscv_xlen == 64
 
 const unsigned machine = EM_RISCV;
-const size_t stubsize = 24;
+const size_t stubsize = 24, slotstubsize = 16;
+
+void slotstub(unsigned char *s, const unsigned char *slot) {   // auipc t1, slot; ld t1, its low 12 bits(t1); jr t1
+  const int64_t v = (int64_t)slot - (int64_t)s;
+  wr<uint32_t>(s, 0x00000317u | ((uint32_t)((v + 0x800) >> 12) & 0xfffff) << 12);
+  wr<uint32_t>(s + 4, 0x00033303u | ((uint32_t)v & 0xfff) << 20);
+  wr<uint32_t>(s + 8, 0x00030067u);
+  wr<uint32_t>(s + 12, 0x00000013u);
+}
 
 unsigned char *Region::stub(Target &t) {   // auipc t1, 0; ld t1, 16(t1); jr t1; nop; the address
   bool made = t.stub >= 0;

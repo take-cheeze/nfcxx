@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <unordered_set>
 
 #include "jit.h"
 
@@ -15,7 +16,7 @@ namespace pjit {
 
 namespace {
 
-constexpr char TlsPrefix[] = "__pathb_jit_tls.";   // (compile.cpp)
+constexpr char TlsPrefix[] = "__pathb_jit_tls.", SlotPrefix[] = "__pathb_jit_slot.";   // (compile.cpp)
 
 // ---- what Path B's code calls that no library has: scripts/pathb-ssa-build's ASM_HELPERS, which it adds to a unit's assembly
 
@@ -74,6 +75,8 @@ struct Def {
   Target *t = nullptr;
   uint32_t obj = 0, sym = 0;
   bool weak = false, tls = false, common = false;
+  bool fn = false;               // code that Path B's code generator made, under an exported name
+  const Name *old = nullptr;     // what an earlier unit of the context has under the name
 };
 using Defs = std::unordered_map<std::string_view, Def>;
 
@@ -110,7 +113,24 @@ struct Loader {
   };
   std::vector<Edge> edges;
 
+  const Names *before = nullptr; // the names of the context's earlier units
+  bool slots = false;
+  // The functions that all code reaches through a stub: those with a slot here, and those that an earlier unit has a slot for. BODIES: where their code is.
+  std::unordered_map<Target *, uint32_t> slotof;
+  std::unordered_map<Target *, uint64_t> bodies;
+  std::deque<Target> shadows;
+  size_t slotstubs = 0, slotdata = 0;
+  std::vector<Image *> uses;
+
   Loader(Image &i, const Marks &k) : im(i), marks(k) {}
+  const Name *earlier(std::string_view n) const {
+    if (!before) return nullptr;
+    auto it = before->find(std::string(n));
+    return it == before->end() ? nullptr : &it->second;
+  }
+  void use(const Name &n) {
+    if (std::find(uses.begin(), uses.end(), n.owner) == uses.end()) uses.push_back(n.owner);
+  }
   Target *fresh(uint64_t addr = 0) {
     targets.emplace_back();
     targets.back().addr = addr;
@@ -165,6 +185,7 @@ struct Loader {
         Def d;
         d.obj = k, d.sym = i, d.common = y.st_shndx == SHN_COMMON;
         d.tls = type == STT_TLS || (y.st_shndx < b.eh->e_shnum && b.sh[y.st_shndx].sh_flags & SHF_TLS);
+        d.fn = !b.o->text && bind != STB_LOCAL && y.st_shndx < b.eh->e_shnum && b.sh[y.st_shndx].sh_flags & SHF_EXECINSTR;
         const std::string_view n = b.str + y.st_name;
         if (bind == STB_LOCAL) {
           d.t = b.t[i] = fresh();
@@ -187,7 +208,23 @@ struct Loader {
       if (!to) throw Failed("the alias " + a.name + " of " + a.target + ", which is not there");
       if (!global.emplace(a.name, *to).second) throw Failed(a.name + " is defined twice");
     }
+    // A name that an earlier unit has: a weak definition is the earlier one, as for a linker; another is new code for a function with a slot.
+    std::unordered_set<Target *> olds;
+    for (auto &g : global) {
+      Def &d = g.second;
+      d.old = earlier(g.first);
+      if (!d.old) continue;
+      use(*d.old);
+      olds.insert(d.t);
+      if (d.weak && !d.tls && !d.old->tls) continue;
+      if (!d.old->slot || !d.fn || d.weak)
+        throw Failed(std::string(g.first) + " is defined by an earlier unit" + (d.fn && !d.old->tls && !d.old->slot ? ", without a slot (pathb_jit_slots)" : ""));
+    }
+    nold = olds.size();
+    for (auto &g : global)   // (the alias of an earlier unit's function is that function)
+      if (slots && g.second.fn && !olds.count(g.second.t)) slotof.emplace(g.second.t, (uint32_t)slotof.size());
   }
+  size_t nold = 0;
   std::vector<Def> own;     // the local definitions (the assembler's labels have the same names in several objects)
   uint64_t size(const Def &d) const { return objs[d.obj].sym[d.sym].st_size; }
   Def *find(uint32_t unit, std::string_view n) {
@@ -212,8 +249,27 @@ struct Loader {
           b.t[i] = d->t;
           continue;
         }
+        if (starts(n, SlotPrefix)) {
+          Def *d = find(b.o->unit, n.substr(sizeof SlotPrefix - 1));
+          if (d && d->old && d->old->slot) {   // (an earlier unit's, which has to be near enough for the instruction that reads it)
+            b.t[i] = fresh((uint64_t)d->old->slot);
+            reads.push_back(b.t[i]->addr);
+            continue;
+          }
+          const auto s = d ? slotof.find(d->t) : slotof.end();
+          if (s == slotof.end()) throw NoSlotCalls("no slot of " + std::string(n.substr(sizeof SlotPrefix - 1)));
+          b.t[i] = fresh(s->second);
+          slotasks.push_back(b.t[i]);
+          continue;
+        }
         if (starts(n, TlsPrefix)) {
           Def *d = find(b.o->unit, n.substr(sizeof TlsPrefix - 1));
+          if (const Name *e = d ? nullptr : earlier(n.substr(sizeof TlsPrefix - 1)); e && e->tls) {
+            im.vars.push_back(std::make_unique<TlsVar>(TlsVar{&e->owner->tls, (size_t)e->addr}));
+            b.t[i] = fresh((uint64_t)im.vars.back().get());
+            use(*e);
+            continue;
+          }
           if (!d || !d->tls) throw Failed("the thread-local variable " + std::string(n.substr(sizeof TlsPrefix - 1)) + " is defined by no unit (one of the process is not supported)");
           im.vars.push_back(std::make_unique<TlsVar>(TlsVar{&im.tls, 0}));
           asks.push_back({im.vars.back().get(), *d});
@@ -230,6 +286,8 @@ struct Loader {
     Def d;
   };
   std::vector<Ask> asks;
+  std::vector<uint64_t> reads;      // the slots of earlier units that the code reads
+  std::vector<Target *> slotasks;   // the symbols that are slots: addr is the slot's number until all have addresses
   Target null;
   Target *outside(std::string_view n, bool weak) {
     if (n == "__dso_handle") return fresh((uint64_t)im.dso);
@@ -238,6 +296,11 @@ struct Loader {
       if (n == k && im.keep.empty()) im.keep = k;
     for (const Builtin &b : builtins)
       if (n == b.name) return fresh((uint64_t)b.addr);
+    if (const Name *e = earlier(n)) {
+      if (e->tls) throw Failed("a reference to the thread-local variable " + std::string(n) + " of a form that is not supported");
+      use(*e);
+      return fresh(e->addr);
+    }
     for (bool stop : {false, true}) {
       std::string_view p = stop ? "__stop_" : "__start_";
       if (!starts(n, p)) continue;
@@ -265,7 +328,7 @@ struct Loader {
   void place() {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     std::stable_sort(secs.begin(), secs.end(), [](const Sec &a, const Sec &b) { return a.kind != b.kind ? a.kind < b.kind : a.group < b.group; });
-    size_t end = 0, align = page, ngot = external.size() + im.vars.size(), k = 0;
+    size_t end = 0, align = page, ngot = external.size() + nold + im.vars.size(), k = 0;
     for (const Obj &b : objs)
       for (uint32_t i = 0; i < b.eh->e_shnum; i++) {
         const Elf64_Shdr &s = b.sh[i];
@@ -294,9 +357,11 @@ struct Loader {
     }
     if (!frames.empty()) listsize = end - listed, put(4, 4);
     // (each symbol that is not in the memory has a stub and a slot at most)
-    region.stubs = put(stubsize * external.size(), 16);
+    region.stubs = put(stubsize * (external.size() + nold), 16);
+    slotstubs = put(slotstubsize * slotof.size(), 16);
     region.got = put(8 * ngot, 8);
     end = written = round(end, page);
+    slotdata = put(8 * slotof.size(), 8);
     for (; k < secs.size() && secs[k].kind == 1; k++) {
       Obj &b = objs[secs[k].obj];
       const Elf64_Shdr &s = b.sh[secs[k].sec];
@@ -352,10 +417,20 @@ struct Loader {
     else if (near)
       for (int64_t off : {(int64_t)1 << 30, -((int64_t)1 << 30)})
         if (at((near & ~(uint64_t)(page - 1)) + (uint64_t)off, [&](uint64_t g) { return (int64_t)(g - near) == (int32_t)(g - near); })) break;
+    else if (!reads.empty())   // (where the kernel puts it by itself is next to the earlier units, nearly always)
+      for (int64_t off : {(int64_t)0, (int64_t)1 << 28, -((int64_t)1 << 28)}) {
+        const uint64_t slot = reads[0];
+        if (off ? at((slot & ~(uint64_t)(page - 1)) + (uint64_t)off, [](uint64_t) { return true; }) : at(0, [](uint64_t) { return true; })) {
+          if (const int64_t d = (int64_t)((uint64_t)m - slot); d > -((int64_t)1 << 30) && d < ((int64_t)1 << 30) - (int64_t)im.len) break;
+          munmap(m, im.len), m = MAP_FAILED;
+        }
+      }
     if (m == MAP_FAILED) m = mmap(nullptr, im.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) throw Failed("no memory for the code");
     im.mem = (unsigned char *)m;
     region.mem = (unsigned char *)round((size_t)m, align);
+    for (uint64_t a : reads)
+      if (const int64_t d = (int64_t)(a - (uint64_t)m); d < -((int64_t)1 << 30) || d > ((int64_t)1 << 30) - (int64_t)im.len) throw NoSlotCalls("a slot is too far away");
   }
 
   uint64_t address(const Def &d) const {
@@ -372,7 +447,17 @@ struct Loader {
   void addresses() {
     for (auto &g : global) g.second.t->addr = g.second.common ? g.second.t->addr + (uint64_t)region.mem : address(g.second);
     for (const Def &d : own) d.t->addr = address(d);
+    // From here on the address of a function with a slot is its stub's.
+    for (auto &g : global) {
+      Def &d = g.second;
+      if (!d.old) continue;
+      if (!bodies.emplace(d.t, d.t->addr).second) throw Failed(std::string(g.first) + " is another name of a function that an earlier unit has");
+      if (!d.weak) im.replaces.emplace_back(g.first, d.t->addr);
+      d.t->addr = d.old->addr;
+    }
+    for (const auto &s : slotof) bodies.emplace(s.first, s.first->addr), s.first->addr = (uint64_t)region.mem + slotstubs + slotstubsize * s.second;
     for (const Ask &a : asks) a.v->off = a.d.t->addr;
+    for (Target *t : slotasks) t->addr = (uint64_t)region.mem + slotdata + 8 * t->addr;
     for (const Edge &e : edges) {
       uint64_t lo = UINT64_MAX, hi = 0;
       for (const Sec &s : secs) {
@@ -389,6 +474,11 @@ struct Loader {
       const Obj &b = objs[s.obj];
       const Elf64_Shdr &h = b.sh[s.sec];
       if (s.kind < 2 && h.sh_type != SHT_NOBITS) memcpy(region.mem + b.at[s.sec], b.o->elf.data() + h.sh_offset, h.sh_size);
+    }
+    for (const auto &s : slotof) {
+      unsigned char *slot = region.mem + slotdata + 8 * (size_t)s.second;
+      memcpy(slot, &bodies.at(s.first), 8);
+      slotstub(region.mem + slotstubs + slotstubsize * s.second, slot);
     }
     for (const Obj &b : objs) relocs(b, false, nullptr);
   }
@@ -407,6 +497,14 @@ struct Loader {
       r.n = s.sh_size / sizeof *r.rel;
       r.t = b.t.data();
       r.nt = b.nsym;
+      // The unwind tables and what a debugger reads are of the code, not of its stub.
+      std::vector<Target *> code;
+      if (!bodies.empty() && (others || !strcmp(b.name(to), ".eh_frame"))) {
+        code = b.t;
+        for (Target *&t : code)
+          if (auto it = bodies.find(t); it != bodies.end()) shadows.push_back(*t), shadows.back().addr = it->second, shadows.back().stub = -1, t = &shadows.back();
+        r.t = code.data();
+      }
       for (size_t k = 0; k < r.n; k++) {
         const size_t y = ELF64_R_SYM(r.rel[k].r_info), n = relsize((unsigned)ELF64_R_TYPE(r.rel[k].r_info));
         if (y >= r.nt || n > r.size || r.rel[k].r_offset > r.size - n) throw Failed(where(b, to) + "a bad relocation");
@@ -438,7 +536,13 @@ struct Loader {
     im.locals.resize(local.size());
     for (size_t u = 0; u < local.size(); u++)
       for (auto &l : local[u]) add(im.locals[u], l);
-    for (auto &g : global) add(im.globals, g);
+    for (auto &g : global) {
+      if (g.second.old) continue;   // (the earlier unit's)
+      add(im.globals, g);
+      const auto s = slotof.find(g.second.t);
+      im.exports.push_back({std::string(g.first), g.second.t->addr, s == slotof.end() ? nullptr : (uint64_t *)(region.mem + slotdata + 8 * (size_t)s->second), g.second.tls});
+    }
+    im.uses = std::move(uses);
   }
   void add(std::unordered_map<std::string, uint64_t> &to, const Defs::value_type &d) {
     if (d.second.tls) im.tlsvars.emplace(d.first, d.second.t->addr);
@@ -464,14 +568,15 @@ struct Loader {
 
 }  // namespace
 
-void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &m, bool gdb) {
+void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &m, bool gdb, const Names *before, bool slots) {
   Loader l(im, m);
   l.local.resize(units);
-  im.tls.id = tls_id();
+  l.before = before, l.slots = slots;
   l.open(all);
   l.define();
   l.resolve();
   l.place();
+  im.tls.id = im.tls.size ? tls_id() : NoTls;   // (a unit that takes the place of another has none, mostly)
   l.addresses();
   l.fill();
   if (l.written && mprotect(l.region.mem, l.written, PROT_READ | PROT_EXEC)) throw Failed("the memory cannot be made executable");

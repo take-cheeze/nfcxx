@@ -37,9 +37,12 @@ one() {
   flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
   # shellcheck disable=SC2086
   env ${jitenv[@]+"${jitenv[@]}"} NFCXX_PATH=b NFCXX_PATHB_IL=1 ./nfcxx $flags -c "$f" -o "$d/$n.ssa" > "$d/err" 2>&1 || { echo "FAIL $n (nfcxx): $(head -1 "$d/err")"; return; }
-  (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
-  got=$?
-  if [ $((got & 255)) = $((want & 255)) ]; then echo "ok $n"; else echo "FAIL $n: $got, not $want: $(head -1 "$d/jiterr")"; fi
+  for how in "" --slots; do   # (--slots: each exported function through a slot, pathb_jit_slots)
+    (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $how $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
+    got=$?
+    [ $((got & 255)) = $((want & 255)) ] || { echo "FAIL $n${how:+ ($how)}: $got, not $want: $(head -1 "$d/jiterr")"; return; }
+  done
+  echo "ok $n"
 }
 export -f one
 libs="${jitlib[*]-} -l libstdc++.so.6 -l libatomic.so.1"

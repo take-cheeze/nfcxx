@@ -19,6 +19,11 @@ struct Failed : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// load: the unit's calls cannot read the slots (Config::slotcalls); without that it may load.
+struct NoSlotCalls : Failed {
+  using Failed::Failed;
+};
+
 // ---- compile.cpp: IL to objects
 
 struct Object {
@@ -53,12 +58,19 @@ std::string elf_of(const std::string &object);   // macho.cpp
 #else
 inline const std::string &elf_of(const std::string &object) { return object; }
 #endif
-std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions);
+// What changes the code that is made of a unit: the code cache's key has it.
+struct Config {
+  bool slots = false;      // the exported functions of a unit are reached through a slot each (pathb_jit_slots)
+  bool slotcalls = false;  // and a call of one in its unit reads the slot itself
+  std::string key() const { return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : ""); }
+};
+std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg);
 
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.
 
+constexpr size_t NoTls = (size_t)-1;
 struct Tls {
-  size_t id = 0, size = 0, align = 1;
+  size_t id = NoTls, size = 0, align = 1;
   std::string image;       // the first bytes; the others are 0
 };
 struct TlsVar {
@@ -88,6 +100,17 @@ struct Target {            // what a symbol of an object stands for
   bool tls = false;
 };
 struct Region;             // reloc.cpp
+struct Image;
+
+// An exported name of a context, whose units are loaded one after another (pathb_jit_update): each is an Image.
+struct Name {
+  uint64_t addr = 0;       // of a function with a slot: its stub's, which is the function's address for all code. tls: the place in owner's block
+  uint64_t *slot = nullptr;   // where the stub reads the address of the function's current code
+  Image *owner = nullptr;  // whose memory addr and slot are in
+  Image *body = nullptr;   // whose code the slot has
+  bool tls = false;
+};
+using Names = std::unordered_map<std::string, Name>;
 
 struct Image {
   unsigned char *mem = nullptr;
@@ -106,13 +129,27 @@ struct Image {
   Frames frames;                         // registered with the unwinder, if there is a list
   std::vector<void *> debug;             // entries of GDB's JIT interface
   std::string keep;                      // an import that registers a handler which cannot run early
-  void *dso = nullptr;                   // the context's __dso_handle
+  void *dso = nullptr;                   // the code's __dso_handle
+  // A unit that came after the link:
+  struct Export {
+    std::string name;
+    uint64_t addr;
+    uint64_t *slot;
+    bool tls;
+  };
+  std::vector<Export> exports;           // the exported names that it is the first to define
+  std::vector<std::pair<std::string, uint64_t>> replaces;   // its code for functions of earlier units that have a slot
+  std::vector<Image *> uses;             // the earlier units whose names its code has the addresses of
+  size_t bodies = 0;                     // the slots whose code is here
+  bool begun = false;                    // its constructors ran
+  char handle = 0;                       // its address is dso
   Image() = default;
   Image(const Image &) = delete;
   Image &operator=(const Image &) = delete;
   ~Image();
 };
-void load(Image &im, const std::vector<Object> &objs, size_t units, const Marks &m, bool gdb);
+// BEFORE: the names of the context's earlier units. SLOTS: each exported function gets a stub and a slot.
+void load(Image &im, const std::vector<Object> &objs, size_t units, const Marks &m, bool gdb, const Names *before, bool slots);
 
 // ---- gdb.cpp
 
@@ -122,7 +159,7 @@ void gdb_remove(void *);
 
 // ---- cache.cpp
 
-std::string cache_key(const std::vector<Unit> &units);                          // the file's name
+std::string cache_key(const std::vector<Unit> &units, const std::string &config);   // the file's name; CONFIG: Config::key
 bool cache_load(const std::string &dir, const std::string &key, std::vector<Object> &objs, size_t *functions);
 void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions);
 int cache_trim(const char *dir, unsigned long long max, const char *keep);
@@ -138,7 +175,8 @@ struct Region {
   unsigned char *gotslot(uint64_t addr);
   unsigned char *stub(Target &t);
 };
-extern const size_t stubsize;
+extern const size_t stubsize, slotstubsize;
+void slotstub(unsigned char *stub, const unsigned char *slot);   // the code that jumps to the address in SLOT, which may change at any time
 bool wants_got(unsigned type);          // whether the relocation needs a slot even when the symbol is defined in its object
 bool wants_near(unsigned type);         // whether the symbol has to be within 2 GB, or so, of the code
 bool wants_low(unsigned type);          // whether the symbol's address has to be a 32-bit number
