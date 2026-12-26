@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RoiAlign in a SHAVE kernel of ours (roialign.c), checked against a float64 reference and timed on the NPU.
 
-  python3 examples/roialign.py --movi-root ~/movitools/MVC_DEPEND --wine-host host --side 128 --boxes 330
+  python3 examples/roialign.py --movi-root ~/movitools/MVC_DEPEND --wine-host host --side 64 --boxes 100
 
 The kernel's own time is the slope over repeats inside one inference, so transfers are not in it; the time of one
 inference is printed too. `--host-only` checks the packed sampling table alone, without NPU or MoviTools.
@@ -17,7 +17,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-MAGIC, BINS, TAPS = 0x3A7C5D21, 7, 4
+MAGIC, BINS, TAPS, LANES = 0x3A7C5D21, 7, 4, 32
 
 
 def axis(low, high, side):
@@ -34,7 +34,7 @@ def axis(low, high, side):
 def pack(image, boxes):
     """The kernel's input for a map [side, side, channels] and boxes [n, (x0, y0, x1, y1)]."""
     side = image.shape[0]
-    parts = [np.array([MAGIC, 0, 0, 0], np.uint32).view(np.int16), image.astype(np.float16).reshape(-1).view(np.int16)]
+    parts = [np.array([MAGIC] + [0] * 15, np.uint32).view(np.int16), image.astype(np.float16).reshape(-1).view(np.int16)]
     for x0, y0, x1, y1 in boxes.astype(float):
         for low, high in ((y0, y1), (x0, x1)):
             index, weight = axis(low, high, side)
@@ -44,8 +44,8 @@ def pack(image, boxes):
 
 def unpack_and_run(packed, side, boxes, channels):
     """What the kernel computes, from its packed input, in float64."""
-    at = 8 + side * side * channels
-    image = packed[8:at].reshape(side, side, channels).astype(float)
+    at = LANES + side * side * channels
+    image = packed[LANES:at].reshape(side, side, channels).astype(float)
     table = packed[at:at + boxes * 16 * BINS].view(np.int16).reshape(boxes, 4, BINS, TAPS)
     weight = table.view(np.float16).astype(float)
     out = np.empty((boxes, BINS, BINS, channels))
@@ -84,13 +84,13 @@ def main():
     p.add_argument("--wine-host", type=pathlib.Path, help="directory holding npubuild.exe")
     p.add_argument("--side", type=int, default=64)
     p.add_argument("--boxes", type=int, default=100)
-    p.add_argument("--vectors", type=int, default=1, help="channels / 8")
+    p.add_argument("--vectors", type=int, default=1, help="channels / 32")
     p.add_argument("--bench", type=int, default=40)
     p.add_argument("--host-only", action="store_true")
     p.add_argument("--work", type=pathlib.Path, default=pathlib.Path("roialign-run"))
     a = p.parse_args()
 
-    channels = 8 * a.vectors
+    channels = LANES * a.vectors
     r = np.random.default_rng(0)
     image = r.normal(size=(a.side, a.side, channels)).astype(np.float16).astype(float)
     corner = r.uniform(-3, a.side * 0.75, (a.boxes, 2))  # some boxes leave the map

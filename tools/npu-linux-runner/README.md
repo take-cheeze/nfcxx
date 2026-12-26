@@ -78,7 +78,7 @@ show what a rewrite would gain there.
 with pointers into the middle of the buffers; the kernel uses that to share the boxes between the two SHAVEs of a tile.
 
 ```sh
-python3 examples/roialign.py --movi-root ~/movitools/MVC_DEPEND --wine-host host --side 128 --boxes 330
+python3 examples/roialign.py --movi-root ~/movitools/MVC_DEPEND --wine-host host --side 64 --boxes 100
 python3 examples/roialign.py --host-only     # the packed table against the definition, without NPU or MoviTools
 ```
 
@@ -86,12 +86,14 @@ Measured on takecheeze-h8, error 0.0006 (root mean square, relative to a float64
 
 | boxes, map, channels | 1 SHAVE | 2 SHAVEs | one inference with 2 |
 | --- | --- | --- | --- |
-| 330, 128x128, 8 | 1.27 ms | 0.73 ms | 1.80 ms |
-| 100, 64x64, 32 | 1.96 ms | 0.95 ms | 2.46 ms |
+| 100, 64x64, 32 | 0.62 ms | 0.41 ms | 0.69 ms |
+| 60, 32x32, 64 | 0.56 ms | 0.38 ms | 0.66 ms |
 
-Scaled up to 256 channels, that is 23 ms and 8 ms of kernel time. The driver's own RoiAlign takes 3379 ms and 871 ms, and
-onnxruntime on the CPU 26 to 29 ms and 3 to 6 ms. So the driver's kernel is what is slow, but for work that starts and ends
-on the host the CPU stays the better place.
+Scaled up to 256 channels, 100 boxes are 3.2 ms of kernel time and 5.5 ms with transfers. The driver's own RoiAlign takes
+871 ms, and onnxruntime on the CPU 3 to 6 ms. So the driver's kernel is what is slow, but for work that starts and ends on
+the host the CPU is as good. The map and the results have to fit one tile's memory (200704 fp16 elements each).
+
+A vector instruction takes 32 fp16 lanes (512 bits): the same kernel with vectors of 8 took 0.95 ms on two SHAVEs.
 
 ## Larger kernels: growing the code window
 
