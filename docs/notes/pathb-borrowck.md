@@ -4518,6 +4518,28 @@ decide. From the state before a loop it walks up to three rounds one by one, and
 that could leave the loop is decided, with no jump taken. So `for (int i = 0; i < 2; i++) { n += *p; if (i == 0) delete p; }` is reported, and a
 loop whose length depends on a call or an argument is not walked this way. A new value gets another number in each round.
 
+**Tests that go together** (`PathFacts`, `SummaryInference#confirmed`). The loan checker joins the states of the paths that meet, so
+`if (c) p = &k; ... if (c) use(p);` was reported on the path that no run takes. A C++ function with errors is therefore checked a second
+time on a graph in which paths are kept apart by what is known on them: the constants and comparisons that locals and scalar members of
+locals hold, and the outcome of earlier tests of the same values. An arm (or a `switch` case) that contradicts them is left out, and only an
+error that both runs find is reported. What is known of a local ends at each write of it, and, once its address was given away (other
+than to a callee that only reads it and gives no pointer back), at each call and each store through a pointer. Where a statement would get more
+than 24 copies (4 on a second try), a function has over 20,000 statements or the graph 60,000, or the second run is refused, the first
+run's errors stand. So a test of a value in memory that is reached through a pointer is not known to go with another, and
+these valid programs are still reported: a test that calls a function again (`if (big(n)) p = &k; ... if (!big(n)) use(p);`), a flag that is an
+element of an array or of a `vector<bool>`, and `if (v.capacity() == before) use(p);` after a `push_back`.
+
+**Storage that is used again.** Placement new in the storage of a local whose object was destroyed (also `std::construct_at`, or another
+function that is given the address and is no other member of the class) gives the local an object again, whose destructor is due at the end of the scope.
+References to the storage are good for the new object. Pointers to what the old object owned are not.
+
+**Containers that are moved** (`TakesBuffer`). The move constructor, move assignment and swap of a `vector`, `deque`, `list`, `map`, `set` and
+their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
+that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
+found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
+were found before, when every such pointer counted as dead: a vector moved into an `optional` that dies first, or into an element of
+a `vector<vector<int>>` that grows. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+
 ### What a vector's elements point to
 
 `tests/borrowck/cases/element_target_bad.cpp` and `element_target_ok.cpp`; with `--heap-use`, so in the gate only.
