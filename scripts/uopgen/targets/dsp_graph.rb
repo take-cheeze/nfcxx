@@ -339,14 +339,10 @@ module UopGen
           end
         end
         pinned = [*in_ids.map { |i| rid[i] }, rid[out_id]].to_set
-        placed = []
-        stable_sort(live.keys.reject { |r| blob_off.key?(regions[r]) || pinned.include?(r) }) { |r| [live[r][0]] }.each do |r|
-          size, (f, l) = rnd(nb.(regions[r])), live[r]
-          off = Arena.first_fit(placed.reject { |_, _, f2, l2| l2 < f || l < f2 }.map { |o, sz, *| [o, o + sz] }, size)
-          placed << [off, size, f, l]
-          reg_off[r] = off
-          arena = [arena, off + size].max
-        end
+        order = stable_sort(live.keys.reject { |r| blob_off.key?(regions[r]) || pinned.include?(r) }) { |r| [live[r][0]] }
+        at, bytes = Arena.place(order.map { |r| [r, rnd(nb.(regions[r])), *live[r]] })
+        reg_off.update(at)
+        arena = [arena, bytes].max
       end
 
       # DSP_GRAPH_VTCM_KB (HMX programs): intermediates placed in VTCM past the HMX tile pool, by liveness

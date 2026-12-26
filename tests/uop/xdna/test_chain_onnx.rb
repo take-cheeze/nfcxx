@@ -224,6 +224,13 @@ check(l[0][:mats].values_at("gate", "up").map { |w| w[:name] } == %w[l0.gate.w l
   m = Gemma.new(act: act, gated: false).import
   check(m[:spec] == spec[[f, "a"], true] && m[:model][:layers][0][:mats]["up"][:name] == "l0.gate.w", "#{f} without a gate")
 end
+hard = ["*", "a", ["min", ["max", ["+", ["*", "a", 1.0 / 6], 0.5], 0.0], 1.0]]
+check(Gemma.new(act: ["HardSwish", {}, ""], gated: false).import[:spec] == spec[hard, true], "a hard swish")
+check(Gemma.new(act: ["LeakyRelu", { "alpha" => 0.25 }, ""], gated: false).import[:spec] == spec[["max", "a", ["*", "a", 0.25]], true], "a leaky relu")
+d = Gemma.new(act: ["Relu", {}, ""], gated: false)
+{ "zero" => 0.0, "six" => 6.0 }.each { |n, v| d.g.initializers[n] = OM::Tensor.new(n, OM::FLOAT, [], [v].pack("e")) }
+2.times { |i| d["l#{i}.act"].then { |n| n.op_type, n.inputs = "Clip", [n.inputs[0], "zero", "six"] } }
+check(d.import[:spec] == spec[["min", ["max", "a", 0.0], 6.0], true], "a relu6")
 gemma = lambda do |msg, pattern, **o, &change|
   d = Gemma.new(**o)
   change&.call(d)
@@ -236,6 +243,7 @@ gemma = lambda do |msg, pattern, **o, &change|
   raise "FAIL: accepted #{msg}"
 end
 gemma.call("a clip that acts", /no norm after|readers/, clip: 100.0)
+gemma.call("a steep leaky relu", /slope 2/, act: ["LeakyRelu", { "alpha" => 2.0 }, ""])
 gemma.call("another approximation", /approximate/, act: ["Gelu", { "approximate" => "quick" }, ""])
 gemma.call("a norm of only one sum", /only one of/) do |d|
   2.times do |i|

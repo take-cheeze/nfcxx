@@ -8,6 +8,7 @@
 # logits; the NPU gets what is between two attentions, tools/xdna-llm/decoder_xdna.py does the attention on the host.
 # Nothing is guessed: an unknown op, attribute or shape on the way, or an op beside it that reads any of its values,
 # is an error.
+require_relative "../expr"
 require_relative "onnx_model"
 require_relative "xdna_map"
 
@@ -267,7 +268,12 @@ module UopGen
           [n["approximate"] == "tanh" ? "gelu_tanh" : "gelu", x]
         when ["com.microsoft", "FastGelu"] then take(n) && ["gelu_tanh", x]
         when ["com.microsoft", "Gelu"] then take(n) && ["gelu", x]
+        when *%w[HardSwish HardSigmoid LeakyRelu Clip Neg Exp].map { |o| ["", o] }
+          take(n, { "alpha" => nil, "beta" => nil })
+          XdnaMap.from_shared(Expr.from_onnx(n, [x], ->(c) { scalar(@g.initializers[c]) }))
         end
+      rescue Expr::Error, XdnaMap::Error => e
+        fail!(e.message)
       end
 
       # the element-wise value v of the matmuls' results names {value => "a"..} -> its expression; nodes: those on the way
@@ -276,7 +282,7 @@ module UopGen
 
         n = @by[v] or fail!("#{v}: not of the MLP")
         nodes << n
-        fail!("#{what(n)}: more than one input or output") unless n.outputs.size == 1 && n.inputs.size <= 2
+        fail!("#{what(n)}: more than one input or output") unless n.outputs.size == 1 && (n.inputs.size <= 2 || n.op_type == "Clip")
         if n.op_type == "Mul" && n.domain.empty?
           take(n)
           x, y = n.inputs.map { |i| expr(i, names, nodes) }.sort_by { |e| e.is_a?(Array) ? 0 : 1 }
@@ -284,7 +290,7 @@ module UopGen
 
           return ["*", x, y]
         end
-        fail!("#{what(n)}: not an activation") unless n.inputs.size == 1
+        fail!("#{what(n)}: not an activation") unless n.inputs.size == 1 || n.op_type == "Clip"
         activation(n, expr(n.inputs[0], names, nodes)) || fail!("#{what(n)}: not an activation")
       end
 

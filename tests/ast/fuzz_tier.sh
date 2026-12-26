@@ -12,6 +12,12 @@
 #   LUA=/path/to/lua                 the reference (default: built from build/poly-lua/src like regen.sh does)
 #   NFCXX_BACKEND=gcc|qbe            back end that builds the driver (default gcc)
 #   NFCAST_TIER_CACHE=dir            the tier's cache (default: the library's)
+#   FUZZ_MATH=1                      the kernels also call the math library functions the tier runs as operations (gen_kernel.rb)
+#   NFCAST_TIER_JIT=pathb|il         the tier's route (docs/notes/ast.md, "Compiling"); with il the summary says how many units were
+#                                    written as IL and how many were left to the other routes
+#   FUZZ_JIT=1                       the driver runs with --jit, so the loops go to the machine-code tier first
+#   FUZZ_TABLES=1                    functions whose loops append to tables, store into them and take their lengths (gen_kernel.rb)
+#   NFCAST_GC_STRESS=1               (the engine's) a collection at every safe point, those of the machine code's loop edges too
 cd "$(dirname "$0")/../.."
 seeds=${1:-30}; nf=${2:-10}; first=${3:-1}
 lua=${LUA:-}
@@ -26,15 +32,17 @@ NFCXX_BACKEND=$be ./nfcxx -O2 -I lib/ast tests/ast/driver.cpp lib/ast/nfcast_cor
   lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp -o "$tmp/driver" || exit 1
 norm() { sed -E 's/0x[0-9a-f]{6,}/ADDR/g; s/-nan/nan/g' "$1"; }   # the sign of a NaN is not something the tier promises
 export NFCXX="$PWD/nfcxx" NFCXX_BACKEND=$be
-bad=0; compiled=0; calls=0; osr=0
+bad=0; compiled=0; calls=0; osr=0; il=0; ilfb=0
 for seed in $(seq "$first" $((first + seeds - 1))); do
   scripts/mrb.rb tests/ast/fuzz/gen_kernel.rb "$seed" "$nf" > "$tmp/p.lua"
   timeout 20 "$lua" "$tmp/p.lua" > "$tmp/ref.raw" 2>&1 || { echo "skip seed $seed: the reference takes too long"; continue; }
   norm "$tmp/ref.raw" > "$tmp/ref.out"
-  NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 timeout 300 "$tmp/driver" --stats "$tmp/p.lua" > "$tmp/tier.raw" 2> "$tmp/tier.err"; norm "$tmp/tier.raw" > "$tmp/tier.out"
+  NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 timeout 300 "$tmp/driver" ${FUZZ_JIT:+--jit} --stats "$tmp/p.lua" > "$tmp/tier.raw" 2> "$tmp/tier.err"; norm "$tmp/tier.raw" > "$tmp/tier.out"
   st=$(grep '^tier:' "$tmp/tier.err")
   c=$(sed -E 's/.*compiled=([0-9]+).*/\1/' <<<"$st"); k=$(sed -E 's/.* calls=([0-9]+).*/\1/' <<<"$st")
   compiled=$((compiled + ${c:-0})); calls=$((calls + ${k:-0}))
+  i=$(grep '^tier-il:' "$tmp/tier.err"); il=$((il + $(sed -n -E 's/.* il_units=([0-9]+).*/\1/p' <<<"$i" | grep . || echo 0)))
+  ilfb=$((ilfb + $(sed -n -E 's/.* il_fallbacks=([0-9]+).*/\1/p' <<<"$i" | grep . || echo 0)))
   o=$(grep '^tier-osr:' "$tmp/tier.err" | sed -E 's/.* runs=([0-9]+).*/\1/'); osr=$((osr + ${o:-0}))
   if ! cmp -s "$tmp/ref.out" "$tmp/tier.out"; then
     NFCAST_TIER=0 timeout 60 "$tmp/driver" "$tmp/p.lua" > "$tmp/off.raw" 2>&1; norm "$tmp/off.raw" > "$tmp/off.out"
@@ -43,5 +51,5 @@ for seed in $(seq "$first" $((first + seeds - 1))); do
     cp "$tmp/p.lua" "/tmp/nfcast-tier-fuzz-fail-$seed.lua"; echo "  program kept as /tmp/nfcast-tier-fuzz-fail-$seed.lua"
   fi
 done
-[ $bad = 0 ] && echo "ok   tier fuzz: $seeds seeds of $nf functions on $be, no mismatch ($compiled functions and loops compiled, $calls calls ran as native code, $osr loops taken over by native code)" || echo "FAIL tier fuzz: $bad program(s) differ"
+[ $bad = 0 ] && echo "ok   tier fuzz: $seeds seeds of $nf functions on $be, no mismatch ($compiled functions and loops compiled, $calls calls ran as native code, $osr loops taken over by native code${NFCAST_TIER_JIT:+; route $NFCAST_TIER_JIT}$([ $((il + ilfb)) -gt 0 ] && echo ", $il units written as IL and $ilfb left to the other routes"))" || echo "FAIL tier fuzz: $bad program(s) differ"
 exit $((bad != 0))

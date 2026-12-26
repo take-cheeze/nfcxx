@@ -19,7 +19,7 @@ int main(void) { int s = 0, n = 0, x = 0;
   n += omp_get_num_threads();
  }
  printf("%d\n", n);
-#pragma omp parallel num_threads(strict: 2) if(0)
+#pragma omp parallel num_threads(strict: 2) if(0) severity(warning) message("one")
  x = omp_get_num_threads();
  printf("%d\n", x);
  int d = 0, e = 0;

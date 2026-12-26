@@ -434,9 +434,20 @@ struct Alloc_ {
           int nd = (x.d && kind(f.cls[x.d]) == c) + (x.d2 && kind(f.cls[x.d2]) == c);
           while ((int)inr[c].size() + nd > mc.count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
         }
-        if (x.op == MCall)
+        if (x.op == MCall) {
+          // mips: an address in the frame, or a small number, is one instruction wherever it is made: it takes no register over
+          // the call (which would be one that the function has to save), and is made again behind it
+          std::vector<int32_t> again;
           for (auto &w : inr)
-            for (int32_t v : w) cross[v] = 1;
+            for (int32_t v : w) {
+              const MIns *m = remat[v] ? &made[remat[v] - 1] : nullptr;
+              if (mc.arch == MP && m && !m->fp && v != x.d && v != x.d2 &&
+                  ((m->op == MImm && m->imm >= -32768 && m->imm < 65536) || (m->op == MLea && m->mem.slot >= 0)))
+                again.push_back(v);
+              else cross[v] = 1;
+            }
+          for (int32_t v : again) event(i, EvictAfter, v);
+        }
         if (x.d) {
           nu[x.d] = dn;
           if (dn < Inf) take(x.d);

@@ -135,6 +135,43 @@ struct MipsSel : Sel {
     return CcNE;
   }
   void select1(MIns &, const Ins &) override { throw Error{"a conditional move"}; }
+  // Conditional moves are movn and movz, by a register that is zero or not: of an equality the difference of its operands (or
+  // the one that is compared with 0), else the comparison's value. The side that is 0 is the zero register's.
+  int32_t selects(const Blk &b, int32_t p) override {
+    const Ref c = b.ins[p].aux;
+    for (;; p--) {
+      const Ins &i = b.ins[p];
+      if (need[i.to]) {
+        MIns o = make(MCmov, W, i.to);
+        o.tied = true;
+        o.cc = CcNE;
+        Ref moved = i.a, kept = i.b;
+        if (zero(kept) && !zero(moved)) std::swap(moved, kept), o.cc = CcE;
+        Ins *d = def(c);
+        int64_t v = 0;
+        int32_t diff = 0;
+        if (d && d->op == Cmp && !isfp(d->acls) && (d->cc == CcE || d->cc == CcNE)) {
+          if (d->cc == CcE) o.cc = o.cc == CcE ? CcNE : CcE;
+          if (num(d->b, &v) && v == 0) o.mem.base = use(d->a, W);
+          else o.mem.base = diff = newv(W);
+        } else {
+          o.mem.base = use(c, W);
+        }
+        o.b = reg(moved);
+        o.a = use(kept, W);
+        out(o);
+        if (diff) {
+          if (num(d->b, &v) && u16(v)) withimm(MAlu, AluXor, diff, d->a, v);
+          else {
+            int32_t y = use(d->b, W), x = use(d->a, W);
+            binary(MAlu, AluXor, W, diff, x, y);
+          }
+        }
+      }
+      if (!p || b.ins[p - 1].op != Select || b.ins[p - 1].aux != c) break;
+    }
+    return p;
+  }
 
   // ---- instructions
 

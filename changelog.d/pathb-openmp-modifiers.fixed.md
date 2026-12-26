@@ -1,0 +1,1 @@
+- Path B's OpenMP: `nowait(0)` and `nogroup(0)` were read as `nowait` and `nogroup`, `defaultmap(self: scalar)` lost what the region writes, the category of `default` and `defaultmap` was ignored, and a loop with `ordered(1)` and an `ordered` block inside hung. A directive that a macro makes with others could be lost when the front end changed its text.

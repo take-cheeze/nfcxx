@@ -179,7 +179,7 @@ ANEModule::~ANEModule() = default;
 std::shared_ptr<ANEModule> ANEModule::build(const CoreMLProgram& p) {
   std::string why;
   if (!framework(&why)) throw Error("ANEModule: " + why);
-  if (!p.half) throw Error("ANEModule: the program needs Float32 or Bool inputs or outputs, rendered with CoreMLOptions::ane");
+  if (!p.ane) throw Error("ANEModule: the program must be rendered with CoreMLOptions::ane");
   objc::Pool pool;
   std::shared_ptr<ANEModule> m(new ANEModule());
   m->prog_ = p;

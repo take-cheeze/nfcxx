@@ -199,7 +199,7 @@ struct Sel {
   virtual ~Sel() = default;
 
   // The conditional moves that end at P and have one condition; returns the first one's place.
-  int32_t selects(const Blk &b, int32_t p) {
+  virtual int32_t selects(const Blk &b, int32_t p) {
     size_t from = cur->ins.size();
     int32_t c = b.ins[p].aux;
     for (;; p--) {

@@ -1,0 +1,13 @@
+static 125 1
+dynamic 85 180 1
+power 2 9.53674e-07
+collapse -87 1
+pointer a-b-c-d-e-f-g-h-i-j- 80
+simd 43 1
+taskloop 204 1
+teams 81 1
+distribute 161 1
+walk 121 -38 1
+walk 80 86 9 1
+array 81 86 3 1
+none 8
