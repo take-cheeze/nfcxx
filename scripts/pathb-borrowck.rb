@@ -11691,14 +11691,28 @@ class HeapUse
   USED = ['used', nil].freeze
   MAX_DEPTH = 60
 
-  attr_reader :errors
+  attr_reader :errors, :engaged
 
-  def initialize(functions)
+  # ENGAGED: the offset of the flag in a std::optional<T>, by T as a name spells it (engaged_flags).
+  def initialize(functions, engaged = {})
     @functions = {}
+    @engaged = engaged
     functions.each { |f| @functions[bname(f[1])] = f if f[1].is_a?(IRStr) }
     @summaries = {}
     @errors = []
     @depth = 0
+  end
+
+  OPTIONAL_BASE = '_ZSt22_Optional_payload_baseI'
+
+  def self.engaged_flags(forms)
+    out = {}
+    forms.each do |f|
+      next unless bh(f) == 'borrow-layout' && bh(f[1]) == 'struct' && f[1][1].to_s.start_with?(OPTIONAL_BASE)
+      flag = f.find { |x| bh(x) == 'field' && x[1].to_s == '_M_engaged' }
+      out[f[1][1].to_s[OPTIONAL_BASE.length..-2]] = flag[2].to_i if flag
+    end
+    out
   end
 
   def run
@@ -12033,6 +12047,8 @@ class HeapWalk
     @keys = {}     # the number of a key's value => its place among the references to a map's elements
     @moved = {}    # the numbers of the vectors' buffers that went from one vector to another
     @owned_in = {} # a local vector of unique_ptrs => the numbers of the objects that were seen in its elements
+    @flags = {}   # the offsets of a place's bool members, a std::optional's flag among them, that the walk knows
+    @optionals = {}
   end
 
   # An iterator of a container that keeps each element in a node of its own holds one pointer, to the node; erasing it frees the node.
@@ -12044,6 +12060,8 @@ class HeapWalk
   MAX_TAILS = 8
 
   MAKERS = %w[_ZSt11make_uniqueI _ZSt11make_sharedI].freeze
+  SIZES = { 'bool' => 1, 'char' => 1, 'signed_char' => 1, 'unsigned_char' => 1, 'short' => 2, 'unsigned_short' => 2, 'int' => 4, 'unsigned_int' => 4,
+            'float' => 4, 'long' => 8, 'unsigned_long' => 8, 'long_long' => 8, 'unsigned_long_long' => 8, 'double' => 8 }.freeze
   # The forms that read or write no memory, or that the walk knows.
   PURE = %w[iconv eq ne index const lt.u lt.s lt.f le.u le.s le.f eh-sel eh-exc wadd wmul wsub wneg pdiff and or xor not cshl cshr cdiv crem
             fconv cf2i alloca p2i i2p u2f fadd fsub fmul fdiv fneg null load bitcast offset bfload eh-tid eh-match].to_h { |n| [n, true] }.freeze
@@ -12138,6 +12156,11 @@ class HeapWalk
         if bh(e) == 'call' && e.length == 5 && e[2].is_a?(IRSym) && owner_member(e[2].name) == 'assign'
           return scan_address(x[1], e[3], 0)
         end
+        if bh(e) == 'call' && e.length >= 4 && e[2].is_a?(IRSym) && (op = optional_member(e[2].name)) && %w[use assign clear value].include?(op[0])
+          e.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if op[0] == 'value'
+          # the optional again, or its value, which is at its start
+          return scan_address(x[1], e[3], 0)
+        end
         # (++it gives `it` again)
         return scan_address(x[1], e[3], 0) if bh(e) == 'call' && e.length == 4 && e[2].is_a?(IRSym) && node_member(e[2].name) == 'step'
       end
@@ -12151,7 +12174,7 @@ class HeapWalk
         end
         return
       end
-    when 'copy', 'move', 'zero-fill', 'decl', 'scope-end', 'drop-live', 'drop-state', 'drop-state-if-live', 'slot', 'drop-obligation', 'loc'
+    when 'copy', 'move', 'zero-fill', 'decl', 'scope-end', 'drop-live', 'drop-state', 'drop-state-if-live', 'slot', 'drop-obligation', 'loc', 'nonnull', 'rref-arg'
       return
     when 'call'
       callee = x[2].is_a?(IRSym) && x[2].sig == '&' ? x[2].name : nil
@@ -12165,6 +12188,11 @@ class HeapWalk
       if callee && map_member(callee)
         @keyed = true if map_member(callee) == 'at'
         x.drop(map_member(callee) == 'other' ? 4 : 5).each { |y| y.is_a?(Array) ? scan(y) : escape(y) }
+        return
+      end
+      if callee && optional_member(callee)
+        # (no member keeps the optional's address; the value may keep one of another argument)
+        x.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if optional_member(callee)[0] == 'value'
         return
       end
       if callee && node_member(callee)
@@ -12280,6 +12308,8 @@ class HeapWalk
 
   # Forget the pointers of a place that overlap WIDTH bytes at OFF (all of them when OFF is nil).
   def forget(root, off, width, state)
+    flags = @flags[root]
+    flags&.each { |o| state.delete('~' + root + ':' + o.to_s) if off.nil? || (o < off + width && off <= o) }
     list = @offs[root]
     return unless list
     list.each { |o| state.delete(root + ':' + o.to_s) if off.nil? || (o < off + width && off < o + 8) }
@@ -12592,14 +12622,15 @@ class HeapWalk
     ptr = bh(unconst(x[1])) == 'ptr'
     use(value(x[2]), state) unless a
     element_use(x[2], state) if @points
-    forget(a[0], a[1], ptr ? 8 : 16, state) if a
+    forget(a[0], a[1], ptr ? 8 : SIZES[x[1].is_a?(String) ? x[1] : ''] || 16, state) if a
     forget_reachable(state) if a.nil? || reachable?(a[0])
     if @keyed && a && !ptr
       v = bh(x[3]) == 'const' ? ['#' + x[3][2].to_s, 0] : value(x[3])
       keep(a, v, state) if v && a[1]
     end
-    return unless ptr
     at = place(x[2])
+    keep_flag(at, HeapUse::NULL_VALUE, state) if at && x[1] == 'bool' && bh(x[3]) == 'const' && x[3][2] == '0'
+    return unless ptr
     v = value(x[3])
     @shared.delete(v[0]) if v && (at.nil? || reachable?(at[0]))
     return unless at && v
@@ -12623,9 +12654,116 @@ class HeapWalk
         held << [d[1] + o - s[1], v] if v && o >= s[1] && o + 8 <= s[1] + size
       end
     end
+    flags = held_flags(place(dest), place(from), size, state)
     forget(d[0], d[1] && size ? d[1] : nil, size || 0, state) if d
     forget_reachable(state) if d.nil? || reachable?(d[0])
     held.each { |o, v| keep([d[0], o], v, state) }
+    flags.each { |to, v| keep_flag(to, v, state) }
+  end
+
+  # What is known of the bool at the place AT, as of a pointer: HeapUse::NULL_VALUE where it is false, else a number that a test may
+  # tell something of.
+  def kept_flag(at, state)
+    v = state['~' + at[0] + ':' + at[1].to_s]
+    v.nil? || (v[2] && v[2] != epoch(state)) ? nil : v
+  end
+
+  def keep_flag(at, v, state)
+    list = (@flags[at[0]] ||= [])
+    list << at[1] unless list.include?(at[1])
+    state['~' + at[0] + ':' + at[1].to_s] = [v[0], v[1], reachable?(at[0]) ? epoch(state) : nil]
+  end
+
+  # The flags in the SIZE bytes at FROM as a copy of them to the place TO has them: [[PLACE, VALUE]...].
+  def held_flags(to, from, size, state)
+    out = []
+    return out unless to && from && to[1] && from[1] && size && @flags[from[0]]
+    @flags[from[0]].each do |o|
+      v = kept_flag([from[0], o], state)
+      out << [[to[0], to[1] + o - from[1]], v] if v && o >= from[1] && o < from[1] + size
+    end
+    out
+  end
+
+  # What a function does with a std::optional, [KIND, the offset of its flag], nil for one that is no member or keeps what it is
+  # given: 'use' (* and ->), 'test' (has_value, bool), 'none' (== nullopt), 'some' (!= nullopt), 'empty' (the constructors with no
+  # value, reset), 'clear' (= nullopt), 'copy', 'assign', 'value' (a constructor, assignment or emplace from anything else), or 'end'.
+  def optional_member(name)
+    @optionals[name] = optional_kind(name) unless @optionals.key?(name)
+    @optionals[name]
+  end
+
+  OPTIONAL_MEMBERS = [%w[EdeEv use], %w[EptEv use], %w[EcvbEv test], %w[E9has_valueEv test], %w[EC1Ev empty], %w[EC1ESt9nullopt_t empty],
+                      %w[E5resetEv empty], %w[EaSESt9nullopt_t clear], %w[ED1Ev end], %w[ED2Ev end]].freeze
+
+  def optional_kind(name)
+    if name.start_with?('_ZSteqI', '_ZStneI') && name.end_with?('EbRKSt8optionalIT_ESt9nullopt_t')
+      # (a type with substitutions is spelled in another way there)
+      type = name[7...-('EbRKSt8optionalIT_ESt9nullopt_t'.length)]
+      return @owner.engaged.key?(type) && !type.match?(/S[0-9A-Z]*_/) ? [name.start_with?('_ZSteqI') ? 'none' : 'some', @owner.engaged[type]] : nil
+    end
+    at = name.index('St8optionalI')
+    return nil unless at && %w[_ZN _ZNK _ZNR _ZNO _ZNKR _ZNKO].include?(name[0, at])
+    rest = name[(at + 12)..-1]
+    OPTIONAL_MEMBERS.each do |suffix, kind|
+      return optional_type(rest[0...-suffix.length], kind) if rest.end_with?(suffix)
+    end
+    # The parameter is the optional's own type, spelled as a substitution.
+    [%w[EC1ERK copy], %w[EC1EO copy], %w[EaSERK assign], %w[EaSEO assign]].each do |part, kind|
+      cut = rest.rindex(part)
+      return optional_type(rest[0, cut], kind) if cut && rest[(cut + part.length)..-1].match?(/\AS[0-9A-Z]*_\z/)
+    end
+    %w[EC1I EaSI E7emplaceI].each do |part|
+      cut = rest.index(part)
+      while cut
+        return ['value', @owner.engaged[rest[0, cut]]] if @owner.engaged.key?(rest[0, cut])
+        cut = rest.index(part, cut + 1)
+      end
+    end
+    nil
+  end
+
+  def optional_type(type, kind)
+    @owner.engaged.key?(type) ? [kind, @owner.engaged[type]] : nil
+  end
+
+  def optional_call(op, args, reg, state)
+    kind = op[0]
+    at = place(args[0])
+    flag = at && [at[0], at[1] + op[1]]
+    v = flag && kept_flag(flag, state)
+    case kind
+    when 'use'
+      report_empty(args[0], at) if v && (null?(v) || (state['!' + v[0]] || [])[0] == 'null')
+    when 'test', 'none', 'some'
+      return unless reg && flag
+      if v.nil?
+        v = fresh
+        keep_flag(flag, v, state)
+      end
+      @conds[reg] = [v, kind != 'none']
+    else
+      from = %w[copy assign].include?(kind) ? place(args[1]) : nil
+      v = from && kept_flag([from[0], from[1] + op[1]], state)
+      # (the value's own constructor, assignment or destructor may run)
+      forget_reachable(state)
+      forget(at[0], at[1], op[1] + 1, state) if at
+      keep_flag(flag, v, state) if flag && v
+      keep_flag(flag, HeapUse::NULL_VALUE, state) if flag && %w[empty clear].include?(kind)
+    end
+    @regs[reg] = value(args[0]) if reg && %w[use assign clear value].include?(kind) && !@addrs[reg] && value(args[0])
+  end
+
+  def report_empty(x, at)
+    name = title(x)
+    if name.nil? && at[0].start_with?('*')
+      param = @form[3].find { |p| bh(p) == 'param' && p[1] == at[0][1..-1] }
+      name = @names[at[0][1..-1]] || (param && param[2].to_s)
+    end
+    name ||= 'a std::optional'
+    msg = "#{@name}: empty-optional: #{name}"
+    msg += " at #{@loc[0]}:#{@loc[1]}" if @loc
+    @errors << msg unless @errors.include?(msg)
   end
 
   # A read or a write through X, a pointer that comes from an element of a local vector: an error where each local that the vector was
@@ -12664,6 +12802,8 @@ class HeapWalk
     return vector_call(op, args, reg, state) if op
     op = callee && map_member(callee)
     return map_call(op, args, reg, state, callee.include?('EixEO')) if op && op != 'other'
+    op = callee && optional_member(callee)
+    return optional_call(op, args, reg, state) if op
     op = callee && node_member(callee)
     return node_call(op, args, reg, state) if op
     op = callee && owner_member(callee)
@@ -13184,7 +13324,7 @@ def main(argv)
   # A refusal of one function does not hide a lifetime error in another: each function is checked on its own,
   # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = signature_errors || []
-  errors.concat(HeapUse.new(functions).run.errors) if heap_use
+  errors.concat(HeapUse.new(functions, HeapUse.engaged_flags(forms)).run.errors) if heap_use
   if per_function
     errors.each { |e| $stderr.puts "FNERROR\t#{e.split(': ', 2)[0]}\t#{e}" }
   end

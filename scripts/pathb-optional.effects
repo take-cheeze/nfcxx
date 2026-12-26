@@ -1,6 +1,7 @@
 ; Trusted contracts of std::optional<T>'s members, for the build gate (scripts/pathb-cc.rb --borrow-gate) only: they say nothing of an
-; empty optional, whose value operator* and value() must not give, so a check that claims that every read is of an initialized
-; object does without this file and refuses those calls (docs/notes/pathb-borrowck.md, "Spans, optionals and erased iterators").
+; empty optional, whose value operator* and operator-> must not give, so a check that claims that every read is of an initialized
+; object does without this file and refuses those calls. The gate's walk (--heap-use) reports a read of an optional that is known to be
+; empty, empty-optional (docs/notes/pathb-borrowck.md, "Spans, optionals and erased iterators").
 ;
 ; operator*, operator-> and value() return the address of the stored value, inside the object.
 (system-effects "_ZNRSt8optionalI" "EdeEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))

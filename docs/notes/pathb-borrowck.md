@@ -4379,8 +4379,9 @@ two names of one pointer are the same number, and marks a number as released at 
 A call of a function of the program that releases its parameter on each path counts too. It reports
 
 - `use-after-free: NAME`, a load, store or dereference through a released pointer,
-- `double-free: NAME`, and
-- `use-after-move: NAME`, a dereference of a `unique_ptr` that was moved from, released or reset.
+- `double-free: NAME`,
+- `use-after-move: NAME`, a dereference of a `unique_ptr` that was moved from, released or reset, and
+- `empty-optional: NAME`, a read of a `std::optional` that is empty ("Spans, optionals and erased iterators").
 
 A number is released only where it is on every path, and a place keeps its number only while nothing else may write it: a call, or a
 store through a pointer that is not known, forgets each place whose address is known elsewhere, and a loop forgets at its head what it
@@ -4405,8 +4406,15 @@ made from, and its iterators and elements give that pointer on. `initializer_lis
 
 **Optionals.** `scripts/pathb-optional.effects` is read by the gate only (`scripts/pathb-cc.rb` gives it with `--assume-calls`). An
 optional of a pointer or a `string_view` keeps what it is made from, and `*o`, `o->` and `value()` are the address inside the object. The
-contracts say nothing of the engaged flag, so a read of an empty optional is **not** reported. A check that claims that each read is of an
-initialized object must not use the file, and refuses the calls as before.
+contracts say nothing of the engaged flag. A check that claims that each read is of an initialized object must not use the file, and
+refuses the calls as before.
+The flag is followed by `HeapWalk` (`--heap-use`), as a pointer that may be null is: `*o` or `o->` of an optional that is empty on every
+path to it is `empty-optional: o`. It is empty where the code clears its flag (the front end writes a constructor with no value so), after
+`reset()`, `= std::nullopt` and a copy or a move from an empty one, and where a test (`!o`, `!o.has_value()`, `o == std::nullopt`) says so.
+Anything else that may write it (a call that is given its address, a loop that names it, another path) makes it unknown, and nothing is
+reported. `value()` throws, so it is no error, and an optional that was moved from keeps its value, as the standard has it.
+Not reported: a read on one path only of an optional that another path filled, one whose address went to an unknown call before
+(`swap` too), a test kept in a variable (`bool b = !o;`), and `== std::nullopt` of a type whose name repeats a part of itself.
 As a union's written member is not known, a callee that writes a union leaves each of its bytes "maybe set": no `uninitialized` then.
 
 **Several places.** A reference that may name one of several places and has no loan of its own is of unknown memory in the gate, where the
