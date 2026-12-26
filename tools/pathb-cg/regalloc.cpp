@@ -970,7 +970,24 @@ struct Alloc_ {
   std::vector<int32_t> after, reload;
   std::vector<std::pair<int32_t, int8_t>> newreg;
 
+  // MFn::webs: a phi and its arguments are live across a call when one of them is, so that all of them ask for a register that a call keeps.
+  void webs() {
+    for (bool more = true; more;) {
+      more = false;
+      for (const MBlk &b : f.blk)
+        for (const MPhi &p : b.phi) {
+          bool c = cross[p.d];
+          for (const MPhiArg &a : p.arg) c = c || (a.v && cross[a.v]);
+          if (!c) continue;
+          if (!cross[p.d]) cross[p.d] = 1, more = true;
+          for (const MPhiArg &a : p.arg)
+            if (a.v && !cross[a.v]) cross[a.v] = 1, more = true;
+        }
+    }
+  }
+
   void assign() {
+    if (f.webs) webs();
     hints();
     bytewise_values();
     std::vector<MIns> o;

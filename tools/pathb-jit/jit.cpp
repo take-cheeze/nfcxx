@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <new>
 
 #include "../pathb-cg/alloc.h"
@@ -25,6 +26,27 @@ struct PathbJit {
   struct {
     size_t functions = 0, calls = 0, guards = 0;
   } tiers;
+  // pathb_jit_osr: the continuations by the function's record and the block; code 0: there is none, and nothing is tried again
+  struct Cont {
+    uint64_t code = 0;
+    Image *image = nullptr;
+    std::string function;
+  };
+  std::map<std::pair<uint64_t, long long>, Cont> conts;
+  int osr = -1;            // the size that their calls are inlined up to
+  size_t made = 0, refused = 0, entered = 0;
+  // The code calls the library when a count runs out at a loop, in any thread: what changes the context holds the lock, and BUSY says that
+  // the thread which holds it is in the middle of a change (the code that it runs then, a constructor, is not given a continuation).
+  pthread_mutex_t lock;
+  int busy = 0;
+  PathbJit() {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&lock, &a);
+    pthread_mutexattr_destroy(&a);
+  }
+  ~PathbJit() { pthread_mutex_destroy(&lock); }
   std::string error, dir;
   size_t functions = 0;
   int threads = 0, gdb = -1;
@@ -33,7 +55,19 @@ struct PathbJit {
 };
 
 namespace {
+struct Locked {
+  PathbJit *j;
+  explicit Locked(PathbJit *x) : j(x) {
+    pthread_mutex_lock(&j->lock);
+    j->busy++;
+  }
+  ~Locked() {
+    j->busy--;
+    pthread_mutex_unlock(&j->lock);
+  }
+};
 template <class F> int guarded(PathbJit *j, F f) {
+  Locked locked(j);
   cg::Heap heap;
   try {
     f();
@@ -76,7 +110,7 @@ void publish(PathbJit *j, Image &im) {
   if (!im.records.empty()) {
     pthread_mutex_lock(&j->profile.lock);
     try {
-      for (const auto &r : im.records) j->profile.functions.emplace(r.first, r.second);
+      for (const auto &r : im.records) j->profile.functions.emplace(r.record, Profile::Counted{r.name, &im, r.unit});
     } catch (...) {
       pthread_mutex_unlock(&j->profile.lock);
       throw;
@@ -93,7 +127,7 @@ void publish(PathbJit *j, Image &im) {
 void forget(PathbJit *j, Image &im) {
   if (!im.records.empty()) {
     pthread_mutex_lock(&j->profile.lock);
-    for (const auto &r : im.records) j->profile.functions.erase(r.first);
+    for (const auto &r : im.records) j->profile.functions.erase(r.record);
     pthread_mutex_unlock(&j->profile.lock);
   }
   for (const Image::Export &e : im.exports) {
@@ -138,8 +172,8 @@ std::string held(PathbJit *j, const Image &im) {
     return "it has the current code of a function";
   }
   for (size_t k = 0; k < j->added.size(); k++)
-    if (const Image *o = j->added[k].get(); o && o != &im && std::find(o->uses.begin(), o->uses.end(), &im) != o->uses.end())
-      return "unit " + std::to_string(k + 1) + " uses what it defines";
+    if (const Image *o = j->added[k].get(); o && o != &im && !(o->cont && o->origin == &im) && std::find(o->uses.begin(), o->uses.end(), &im) != o->uses.end())
+      return "unit " + std::to_string(k + 1) + " uses what it defines";   // (its functions' continuations go with it)
   return {};
 }
 // The slot of a function gets the code AT of the image IN.
@@ -166,11 +200,145 @@ int install(PathbJit *j, std::unique_ptr<Image> im) {
 }
 
 void drop(PathbJit *j, std::unique_ptr<Image> &im) {
+  // the continuations of its functions first, and what is known of the continuations of its records
+  for (std::unique_ptr<Image> &o : j->added)
+    if (o && o != im && o->cont && o->origin == im.get()) drop(j, o);
+  for (auto it = j->conts.begin(); it != j->conts.end();) {
+    const bool own = it->second.image == im.get() || (it->first.first >= (uint64_t)im->mem && it->first.first < (uint64_t)im->mem + im->len);
+    it = own ? j->conts.erase(it) : std::next(it);
+  }
   forget(j, *im);
   __cxa_finalize(im->dso);   // (what its code registered, whether or not it had constructors)
   im.reset();
 }
+
+// Whether a continuation is the one that frames are still given.
+bool current(PathbJit *j, const Image &im) {
+  for (const auto &c : j->conts)
+    if (c.second.image == &im) return true;
+  return false;
+}
+
+// What pathb_jit_tier and pathb_jit_osr know of a function of the unit UNIT of FROM before they compile it again.
+void known(PathbJit *j, const Image &from, uint32_t unit, int size, Tier &t) {
+  // what its indirect calls called
+  const auto &own = from.locals[unit];
+  if (const auto r = own.find(ProfPrefix + t.function); r != own.end() && size > 0) {
+    const Record *rec = (const Record *)r->second;
+    for (size_t k = 0; k < rec->sites; k++) {
+      const uint64_t callee = (uint64_t)__atomic_load_n(&rec->site[k].callee, __ATOMIC_RELAXED);
+      t.sites.emplace_back();
+      if (!callee || rec->site[k].changes != 1) continue;
+      for (const auto &l : own)   // a function of the unit: its own, or one that it exports
+        if (l.second == callee) t.sites.back() = l.first;
+      if (const char *e = pathb_jit_name(j, (void *)callee); e && t.sites.back().empty()) t.sites.back() = e;
+    }
+  }
+  for (const Image::Export &e : from.exports)
+    if (const auto it = j->names.find(e.name); e.slot && e.unit == unit && it != j->names.end() && it->second.source == &from && it->second.code == e.code)
+      t.current.insert(e.name);
+}
+
+// The function alone as a unit, loaded: the marks are of the unit's text.
+std::unique_ptr<Image> again(PathbJit *j, const Image &from, uint32_t unit, Tier &t) {
+  Config cfg = j->cfg;
+  cfg.profile = 0;
+  Marks m;
+  const std::vector<Unit> one{from.sources[unit]};
+  {
+    Marks all;
+    marks(one, all);
+    for (const auto &w : all.weak)
+      if (w.first != t.function) m.weak.insert(w);   // (the function's own definition here is not a second one that gives way)
+  }
+  for (;;) {
+    Tier made = t;
+    const std::vector<Object> o{tier(one[0], made, cfg)};
+    auto im = std::make_unique<Image>();
+    im->dso = &im->handle;
+    im->profile = &j->profile;
+    im->origin = &from, im->origin_unit = unit;
+    try {
+      load(*im, o, 1, m, j->gdb < 0 ? gdb_wanted() : j->gdb != 0, &j->names, j->cfg.slots);
+      im->inlined = made.inlined;
+      t = std::move(made);
+      if (std::find(im->uses.begin(), im->uses.end(), &from) == im->uses.end() && &from != j->image.get()) im->uses.push_back(const_cast<Image *>(&from));
+      return im;
+    } catch (const NoSlotCalls &) {
+      if (!cfg.slotcalls) throw;
+      cfg.slotcalls = false;
+    }
+  }
+}
+
+// pathb_jit_osr: the code of the continuation of the function with RECORD at BLOCK, made when it is asked for first. Null: the frame stays where
+// it is, and its count is what the record has then.
+void *continuation(void *context, void *record, long long block) {
+  PathbJit *j = (PathbJit *)context;
+  Record *r = (Record *)record;
+  const long long retry = j->cfg.profile > 0 ? j->cfg.profile : 1000;
+  if (pthread_mutex_trylock(&j->lock)) {   // (a change is under way: the loop asks again later)
+    __atomic_store_n(&r->count, retry, __ATOMIC_RELAXED);
+    return nullptr;
+  }
+  uint64_t code = 0;
+  bool asked = false;
+  if (!j->busy && j->osr >= 0 && !j->ended) {
+    asked = true;
+    j->busy++;
+    cg::Heap heap;
+    try {
+      const auto key = std::make_pair((uint64_t)record, block);
+      auto it = j->conts.find(key);
+      if (it == j->conts.end()) {
+        it = j->conts.emplace(key, PathbJit::Cont()).first;
+        try {
+          Profile::Counted fn;
+          pthread_mutex_lock(&j->profile.lock);
+          if (const auto f = j->profile.functions.find((uint64_t)record); f != j->profile.functions.end()) fn = f->second;
+          pthread_mutex_unlock(&j->profile.lock);
+          if (fn.name.empty() || fn.unit >= fn.image->sources.size()) throw Failed("the IL is not kept");
+          Tier t;
+          t.function = fn.name, t.size = (size_t)j->osr, t.block = (int32_t)block;
+          known(j, *fn.image, fn.unit, j->osr, t);
+          const auto n = j->names.find(fn.name);
+          t.self = n != j->names.end() && n->second.source == fn.image && n->second.unit == fn.unit;
+          std::unique_ptr<Image> im = again(j, *fn.image, fn.unit, t);
+          im->cont = true;
+          const auto at = im->locals[0].find(t.symbol);
+          if (at == im->locals[0].end()) throw Failed("no continuation in its unit");
+          it->second.code = at->second, it->second.image = im.get(), it->second.function = fn.name;
+          j->tiers.calls += t.calls, j->tiers.guards += t.guards;
+          install(j, std::move(im));
+          j->made++;
+        } catch (const std::exception &e) {
+          j->refused++;
+          if (const char *d = getenv("PATHB_JIT_DEBUG"); d && *d) fprintf(stderr, "pathb-jit: no continuation: %s\n", e.what());
+        }
+      }
+      code = it->second.code;
+      if (code) j->entered++;
+    } catch (...) {
+    }
+    j->busy--;
+  }
+  pthread_mutex_unlock(&j->lock);
+  if (code) {   // the frame leaves; the function itself is asked for at its next entry
+    __atomic_store_n(&r->count, 1, __ATOMIC_RELAXED);
+    return (void *)code;
+  }
+  if (asked) pathb_jit_hot_(record);   // as at an entry: the host is told, and gives the next count
+  else __atomic_store_n(&r->count, retry, __ATOMIC_RELAXED);
+  return nullptr;
+}
 }  // namespace
+
+extern "C" void *pathb_jit_osr_(void *record, long long block) {
+  Profile *p = ((Record *)record)->profile;
+  if (p && p->osr) return p->osr(p->context, record, block);
+  pathb_jit_hot_(record);
+  return nullptr;
+}
 
 // A count ran out. It is set high first: the other threads go on, and the function may be this one again.
 extern "C" void pathb_jit_hot_(void *record) {
@@ -181,7 +349,7 @@ extern "C" void pathb_jit_hot_(void *record) {
   std::string name;
   pthread_mutex_lock(&p->lock);
   try {
-    if (auto it = p->functions.find((uint64_t)record); it != p->functions.end()) name = it->second;
+    if (auto it = p->functions.find((uint64_t)record); it != p->functions.end()) name = it->second.name;
   } catch (...) {
   }
   pthread_mutex_unlock(&p->lock);
@@ -224,9 +392,24 @@ void pathb_jit_profile(PathbJit *j, long long period, int what, PathbJitHot hot,
 }
 
 const char *pathb_jit_name(PathbJit *j, void *address) {
+  Locked locked(j);
   for (const auto &n : j->names)
     if (!n.second.tls && n.second.addr == (uint64_t)address) return n.first.c_str();
   return nullptr;
+}
+
+void pathb_jit_osr(PathbJit *j, int size) {
+  if (j->image || !j->units.empty()) return;
+  j->osr = size < 0 ? -1 : size;
+  j->cfg.osr = size >= 0;
+  j->profile.osr = continuation, j->profile.context = j;
+}
+
+void pathb_jit_osr_stats(PathbJit *j, size_t *made, size_t *refused, size_t *entered) {
+  Locked locked(j);
+  if (made) *made = j->made;
+  if (refused) *refused = j->refused;
+  if (entered) *entered = j->entered;
 }
 
 void pathb_jit_slots(PathbJit *j, int on) {
@@ -265,6 +448,12 @@ int pathb_jit_update(PathbJit *j, const char *name, const char *text, size_t len
     for (const auto &r : i.replaces) {
       Name &n = j->names.find(r.first)->second;
       n.source = &i, n.unit = 0, n.code = r.second;
+      // (and no frame of the old code is given a continuation any more, nor one that has the function's old code inside)
+      for (auto c = j->conts.begin(); c != j->conts.end();) {
+        const Image *of = c->second.image;
+        const bool old = of && (c->second.function == r.first || std::find(of->inlined.begin(), of->inlined.end(), r.first) != of->inlined.end());
+        c = old ? j->conts.erase(c) : std::next(c);
+      }
       // What has the function's old code inside is not the function's code any more: the slot goes back to the code as the IL said it last.
       for (std::unique_ptr<Image> &t : j->added)
         if (t && t.get() != &i && std::find(t->inlined.begin(), t->inlined.end(), r.first) != t->inlined.end())
@@ -286,51 +475,9 @@ int pathb_jit_tier(PathbJit *j, const char *function, int size) {
     Tier t;
     t.function = function;
     t.size = size > 0 ? (size_t)size : 0;
-    // what its indirect calls called
-    const auto &own = from.locals[n.unit];
-    if (const auto r = own.find(ProfPrefix + t.function); r != own.end() && size > 0) {
-      const Record *rec = (const Record *)r->second;
-      for (size_t k = 0; k < rec->sites; k++) {
-        const uint64_t callee = (uint64_t)__atomic_load_n(&rec->site[k].callee, __ATOMIC_RELAXED);
-        t.sites.emplace_back();
-        if (!callee || rec->site[k].changes != 1) continue;
-        for (const auto &l : own)   // a function of the unit: its own, or one that it exports
-          if (l.second == callee) t.sites.back() = l.first;
-        if (const char *e = pathb_jit_name(j, (void *)callee); e && t.sites.back().empty()) t.sites.back() = e;
-      }
-    }
-    for (const Image::Export &e : from.exports)
-      if (const auto it = j->names.find(e.name); e.slot && e.unit == n.unit && it != j->names.end() && it->second.source == &from && it->second.code == e.code)
-        t.current.insert(e.name);
-    Config cfg = j->cfg;
-    cfg.profile = 0;
-    Marks m;
-    const std::vector<Unit> one{from.sources[n.unit]};   // (the marks are of its text)
-    {
-      Marks all;
-      marks(one, all);
-      for (const auto &w : all.weak)
-        if (w.first != t.function) m.weak.insert(w);   // (the function's own definition here is not a second one that gives way)
-    }
-    std::unique_ptr<Image> im;
-    for (;;) {
-      Tier made = t;
-      const std::vector<Object> o{tier(one[0], made, cfg)};
-      im = std::make_unique<Image>();
-      im->dso = &im->handle;
-      im->profile = &j->profile;
-      im->origin = &from, im->origin_unit = n.unit;
-      try {
-        load(*im, o, 1, m, j->gdb < 0 ? gdb_wanted() : j->gdb != 0, &j->names, j->cfg.slots);
-        im->inlined = std::move(made.inlined);
-        j->tiers.calls += made.calls, j->tiers.guards += made.guards;
-        break;
-      } catch (const NoSlotCalls &) {
-        if (!cfg.slotcalls) throw;
-        cfg.slotcalls = false;
-      }
-    }
-    if (std::find(im->uses.begin(), im->uses.end(), n.source) == im->uses.end() && n.source != j->image.get()) im->uses.push_back(n.source);
+    known(j, from, n.unit, size, t);
+    std::unique_ptr<Image> im = again(j, from, n.unit, t);
+    j->tiers.calls += t.calls, j->tiers.guards += t.guards;
     j->tiers.functions++;
     id = install(j, std::move(im));
   });
@@ -354,17 +501,19 @@ int pathb_jit_remove(PathbJit *j, int unit) {
 
 int pathb_jit_collect(PathbJit *j) {
   int n = 0;
+  Locked locked(j);
   cg::Heap heap;
   for (bool more = true; more;) {   // (again: one that only a unit that went has used)
     more = false;
     for (std::unique_ptr<Image> &im : j->added)
-      if (im && !im->bodies && im->exports.empty() && !source(j, *im) && held(j, *im).empty()) drop(j, im), n++, more = true;
+      if (im && !im->bodies && im->exports.empty() && !source(j, *im) && !(im->cont && current(j, *im)) && held(j, *im).empty()) drop(j, im), n++, more = true;
   }
   while (!j->added.empty() && !j->added.back()) j->added.pop_back();   // (the numbers of the last ones are given again)
   return n;
 }
 
 size_t pathb_jit_units(PathbJit *j, size_t *bytes) {
+  Locked locked(j);
   size_t n = 0, b = j->image ? j->image->len : 0;
   for (const std::unique_ptr<Image> &im : j->added)
     if (im) n++, b += im->len;
@@ -373,6 +522,7 @@ size_t pathb_jit_units(PathbJit *j, size_t *bytes) {
 }
 
 void *pathb_jit_sym(PathbJit *j, const char *name) {
+  Locked locked(j);
   if (!j->image) return nullptr;
   const std::string n = name;
   if (auto g = j->names.find(n); g != j->names.end()) {
@@ -395,6 +545,7 @@ void *pathb_jit_sym(PathbJit *j, const char *name) {
 }
 
 void pathb_jit_init(PathbJit *j) {
+  Locked locked(j);
   if (!j->image || j->begun) return;
   j->begun = true;
   begin(j, *j->image);
@@ -403,6 +554,7 @@ void pathb_jit_init(PathbJit *j) {
 }
 
 int pathb_jit_fini(PathbJit *j) {
+  Locked locked(j);
   if (!j->begun || j->ended) return 0;
   const std::string *keep = &j->image->keep;
   for (const std::unique_ptr<Image> &im : j->added)

@@ -60,7 +60,7 @@ struct Builtin {
   void *addr;
 };
 const Builtin builtins[] = {
-    {"__pathb_jit_tls_get", (void *)tls_get}, {"__pathb_jit_hot", (void *)pathb_jit_hot_}, {"__pathb_barrier", (void *)nothing}, {"__pathb_escape", (void *)nothing},
+    {"__pathb_jit_tls_get", (void *)tls_get}, {"__pathb_jit_hot", (void *)pathb_jit_hot_}, {"__pathb_jit_osr", (void *)pathb_jit_osr_}, {"__pathb_barrier", (void *)nothing}, {"__pathb_escape", (void *)nothing},
     {"__pathb_vasink_w", (void *)nothing}, {"__pathb_vasink_l", (void *)nothing}, {"__pathb_vasink_s", (void *)nothing},
     {"__pathb_vasink_d", (void *)nothing}, {"__pathb_fence", (void *)fence}, {"__pathb_rdtsc", (void *)ticks}, {"pathb_check", (void *)check},
     {"__pathb_retaddr", (void *)pathb_jit_retaddr}, {"__pathb_frameaddr", (void *)pathb_jit_frameaddr}, {"__pathb_sp", (void *)pathb_jit_sp}};
@@ -550,7 +550,7 @@ struct Loader {
     for (size_t u = 0; u < local.size(); u++)
       for (auto &l : local[u]) {
         add(im.locals[u], l);
-        if (starts(l.first, ProfPrefix)) im.records.emplace_back(l.second.t->addr, l.first.substr(sizeof ProfPrefix - 1));
+        if (starts(l.first, ProfPrefix)) im.records.push_back({l.second.t->addr, std::string(l.first.substr(sizeof ProfPrefix - 1)), (uint32_t)u});
       }
     for (auto &g : global) {
       if (g.second.old) continue;   // (the earlier unit's)

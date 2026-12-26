@@ -135,6 +135,8 @@ void thread_locals(cg::Module &m, cg::Fn &f) {
 void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) {
   using namespace cg;
   const std::string name = f.name[0] == '"' ? "\"__pathb_jit_prof." + f.name.substr(1) : "__pathb_jit_prof." + f.name;
+  OsrPlan plan;   // (of the function as it was read: pathb_jit_osr makes the continuation of that)
+  bool osr = cfg.osr && cfg.loops && !osr_plan(m, f, plan);
   Con rec;
   rec.sym = m.sym(name);
   auto field = [&](int64_t off) {
@@ -169,27 +171,8 @@ void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) 
   }
   // the ends of loops: the count only, as a call there would have every value of the loop live across it
   const size_t n = f.blk.size();
-  std::vector<char> state(n, 0), back(n, 0);   // state: 1 on the way from the entry to here, 2 done
-  if (cfg.loops) {
-    std::vector<std::pair<int32_t, std::vector<int32_t>>> way;
-    auto enter = [&](int32_t at) {
-      state[(size_t)at] = 1;
-      way.emplace_back(at, std::vector<int32_t>());
-      f.blk[at].succs([&](int32_t to) { way.back().second.push_back(to); });
-    };
-    enter(0);
-    while (!way.empty()) {
-      if (way.back().second.empty()) {
-        state[(size_t)way.back().first] = 2;
-        way.pop_back();
-        continue;
-      }
-      const int32_t to = way.back().second.back();
-      way.back().second.pop_back();
-      if (state[(size_t)to] == 1) back[(size_t)way.back().first] = 1;
-      else if (!state[(size_t)to]) enter(to);
-    }
-  }
+  std::vector<char> back(n, 0), head(n, 0);
+  if (cfg.loops) loop_ends(f, back, head);
   bool plain = true;
   for (const Param &q : f.params) plain = plain && q.cls <= D && f.tmp[q.r].cls == q.cls;   // (not: a vector; a temporary that is a w and an l)
   // In a function with loops the count is a temporary from the entry on, which a loop's end takes one from and a return writes back: the count in
@@ -197,10 +180,12 @@ void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) 
   // calls and other threads count meanwhile is lost then; the count only has to run out some time.
   Ref count = 0;
   if (plain && std::find(back.begin(), back.end(), 1) != back.end()) count = f.newtmp(L), f.again.push_back(count);
+  osr = osr && count;
   for (size_t at = 0; at < n; at++) {
     Blk &b = f.blk[at];
     std::vector<Ins> v;
-    if (back[at] && count) {
+    if (back[at] && osr) {   // (counted where the round starts, below)
+    } else if (back[at] && count) {
       Ins i;
       i.op = Sub, i.cls = L, i.to = count, i.a = count, i.b = f.number(1);
       v.push_back(i);
@@ -289,6 +274,91 @@ void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) 
     h.jt = Jjmp, h.s1 = then, h.cold = true;
     f.leaf = false;
     defs(f, 0), defs(f, hot), defs(f, then);
+  }
+  // pathb_jit_osr. A block that a jump goes back to begins, behind its phis, with
+  //     count = count - 1; if (count == 0) { buffer = the live temporaries; code = __pathb_jit_osr(record, block);
+  //                                          if (code) return code(buffer); the live temporaries = buffer; count = the record's }
+  // The temporaries are read again behind the call, as the parameters are at the entry: none of them is live across it, so the loop keeps its
+  // registers. The call of the continuation is one block for all loops of the function.
+  if (osr) {
+    size_t most = 1;
+    for (size_t k = 0; k < plan.heads.size(); k++)
+      if (plan.can[k]) most = std::max(most, plan.live[k].size());
+    Ins room;
+    room.op = Alloc, room.cls = L, room.size = 8, room.to = f.newtmp(L), room.a = f.number(8 * (int64_t)most);
+    {
+      std::vector<Ins> &v = f.blk[0].ins;
+      size_t k = 0;
+      while (k < v.size() && v[k].op == Alloc) k++;
+      v.insert(v.begin() + (long)k, room);
+    }
+    const Ref buf = room.to, code = f.newtmp(L);
+    f.again.push_back(code);
+    Con fn;
+    fn.sym = m.sym("__pathb_jit_osr");
+    fn.ext = true;
+    const Ref helper = f.addcon(fn);
+    int32_t go = -1;
+    for (size_t k = 0; k < plan.heads.size(); k++) {
+      const int32_t h = plan.heads[k], rest = cut(f, h, 0);
+      {
+        Ins i;
+        i.op = Sub, i.cls = L, i.to = count, i.a = count, i.b = f.number(1);
+        f.blk[h].ins.push_back(i);
+      }
+      if (!plan.can[k]) continue;
+      const int32_t cold = (int32_t)f.blk.size(), again = cold + 1;
+      f.blk.resize(f.blk.size() + (go < 0 ? 3 : 2));
+      if (go < 0) go = again + 1;
+      Blk &b = f.blk[h], &c = f.blk[cold], &a = f.blk[again];
+      // (a test for 0, which the subtraction's flags have: the count is above 0 before it, as the entry sees to)
+      const Ref more = ins(b.ins, Cmp, W, count, f.number(0));
+      b.ins.back().cc = CcNE, b.ins.back().acls = L;
+      b.jt = Jnz, b.jarg = more, b.s1 = rest, b.s2 = cold;
+      std::vector<Ref> place;
+      for (size_t t = 0; t < plan.live[k].size(); t++) {
+        const uint8_t cl = f.tmp[plan.live[k][t]].cls;
+        place.push_back(t ? ins(c.ins, Add, L, buf, f.number(8 * (int64_t)t)) : buf);
+        ins(c.ins, Store, cl, plan.live[k][t], place[t]);
+        c.ins.back().size = cl == W || cl == S ? 4 : 8;
+      }
+      CallInfo ci;
+      ci.eh = EhNever;
+      ci.args.push_back({L, -1, field(0)});
+      ci.args.push_back({L, -1, f.number(h)});
+      Ins call;
+      call.op = Call, call.cls = L, call.to = code, call.a = helper, call.aux = (int32_t)f.calls.size();
+      f.calls.push_back(std::move(ci));
+      c.ins.push_back(call);
+      const Ref any = ins(c.ins, Cmp, W, code, f.number(0));
+      c.ins.back().cc = CcNE, c.ins.back().acls = L;
+      c.jt = Jnz, c.jarg = any, c.s1 = go, c.s2 = again, c.rare = true;
+      for (size_t t = 0; t < plan.live[k].size(); t++) {
+        const Ref r = plan.live[k][t];
+        const uint8_t cl = f.tmp[r].cls;
+        Ins i;
+        i.op = Load, i.cls = cl, i.to = r, i.a = place[t], i.size = cl == W || cl == S ? 4 : 8;
+        a.ins.push_back(i);
+        if (std::find(f.again.begin(), f.again.end(), r) == f.again.end()) f.again.push_back(r);
+      }
+      {
+        Ins i;
+        i.op = Load, i.cls = L, i.size = 8, i.to = count, i.a = field(0);
+        a.ins.push_back(i);
+      }
+      a.jt = Jjmp, a.s1 = rest, a.rare = true;
+    }
+    if (go >= 0) {
+      Blk &g = f.blk[go];
+      CallInfo ci;
+      ci.args.push_back({L, -1, buf});
+      Ins call;
+      call.op = Call, call.cls = f.ret == None ? (uint8_t)W : f.ret, call.to = f.ret == None ? 0 : f.newtmp(f.ret), call.a = code, call.aux = (int32_t)f.calls.size();
+      f.calls.push_back(std::move(ci));
+      g.ins.push_back(call);
+      g.jt = Jret, g.jarg = call.to, g.rare = true;
+    }
+    redefine(f);
   }
   records += "data $" + name + " = align 8 { l " + std::to_string(cfg.profile) + ", l $__pathb_jit_profile, l " + std::to_string(sites) + ", l 0";
   if (sites) records += ", z " + std::to_string(16 * sites);
@@ -497,6 +567,7 @@ struct Maker {
   std::vector<std::string> refs;
   int labels = 0;
   bool vectors = false;
+  bool webs = false;   // cg::MFn::webs for the functions: the code tests its counts in loops (pathb_jit_osr)
   size_t functions = 0;
   // Each stage goes over a batch of functions before the next one starts: the processor's caches keep a stage's code (it is a tenth faster).
   static constexpr size_t Batch = 48;
@@ -527,7 +598,10 @@ struct Maker {
       cg::promote(x.f, cg::L);
     });
     each([&](One &x) { cg::optimize(m, x.f); });
-    each([&](One &x) { x.mf = cg::select(m, x.f, pool); });
+    each([&](One &x) {
+      x.mf = cg::select(m, x.f, pool);
+      x.mf.webs = webs;
+    });
     each([&](One &x) {
       vectors = vectors || x.mf.vector;
       cg::allocate(x.mf);
@@ -575,6 +649,7 @@ struct Maker {
 
 void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
   Maker k(u);
+  k.webs = cfg.profile && cfg.loops && cfg.osr;
   std::vector<char> known;   // by symbol: 1 of the unit, 2 not
   for (size_t n = 0; n < p.to; n++) {
     if (n < p.from && s.items[n].kind != Item::Common) continue;
@@ -626,7 +701,7 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
   };
   const auto self = item(t.function);
   cg::Fn hot;
-  if (self == s.functions.end() || !read(self->second, hot) || !hot.exported) throw Failed(u.name + ": no exported function " + t.function);
+  if (self == s.functions.end() || !read(self->second, hot) || !(hot.exported || t.block >= 0)) throw Failed(u.name + ": no exported function " + t.function);
   const cg::Fn first = hot;
   const bool selfok = inline_callee(k.m, first) && inline_size(first) <= t.size;
   std::unordered_map<size_t, std::unique_ptr<cg::Fn>> read_;   // by item; null: not one to inline
@@ -668,6 +743,30 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
           if (const auto it = item(t.sites[n]); it != s.functions.end() && callee(it->second)) sites.push_back({(int32_t)b, i, it->second});
         n++;
       }
+  // pathb_jit_osr: from here on the function is its continuation, whose entry is another block
+  std::vector<char> reached(hot.blk.size(), 1);
+  if (t.block >= 0) {
+    if (hot.exported && cfg.slots && !t.self) throw Failed(u.name + ": " + t.function + " has other code now");
+    OsrPlan plan;
+    if (const char *why = osr_plan(k.m, hot, plan)) throw Failed(u.name + ": no continuation of " + t.function + ": " + why);
+    const size_t at = (size_t)(std::find(plan.heads.begin(), plan.heads.end(), t.block) - plan.heads.begin());
+    if (at >= plan.heads.size() || !plan.can[at]) throw Failed(u.name + ": no continuation of " + t.function + " at block " + std::to_string(t.block));
+    osr_continuation(hot, plan, at);
+    t.symbol = symbol(hot.name);
+    sites.erase(std::remove_if(sites.begin(), sites.end(), [](const Site &x) { return x.b == 0; }), sites.end());
+    // (what the new entry does not reach is not compiled: nothing is inlined there)
+    std::fill(reached.begin(), reached.end(), 0);
+    std::vector<int32_t> todo{0};
+    reached[0] = 1;
+    while (!todo.empty()) {
+      const int32_t b = todo.back();
+      todo.pop_back();
+      hot.blk[(size_t)b].succs([&](int32_t to) {
+        if (!reached[(size_t)to]) reached[(size_t)to] = 1, todo.push_back(to);
+      });
+    }
+    sites.erase(std::remove_if(sites.begin(), sites.end(), [&](const Site &x) { return !reached[(size_t)x.b]; }), sites.end());
+  }
   for (size_t x = sites.size(); x-- > 0;) {
     const cg::Fn &c = *callee(sites[x].at);
     cg::Con target;
@@ -680,7 +779,9 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
     if (direct >= 0 && put(direct, 0, sites[x].at, c, nullptr)) t.guards++, t.calls--;
   }
   // the calls of the unit's functions, and then those in what that brought
-  std::vector<std::pair<int32_t, int32_t>> where{{0, (int32_t)hot.blk.size()}}, next;
+  std::vector<std::pair<int32_t, int32_t>> where, next;
+  for (int32_t b = 0, to = (int32_t)hot.blk.size(), all = (int32_t)reached.size(); b < to; b++)
+    if (b >= all || reached[(size_t)b]) where.emplace_back(b, b + 1);   // (the blocks behind ALL: of the tests above)
   for (int depth = 0; depth < 2; depth++) {
     sites.clear();
     for (const auto &w : where)

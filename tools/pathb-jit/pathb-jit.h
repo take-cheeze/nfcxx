@@ -88,6 +88,16 @@ const char *pathb_jit_name(PathbJit *, void *address);
    tests so far. */
 int pathb_jit_tier(PathbJit *, const char *name, int size);
 void pathb_jit_tier_stats(PathbJit *, size_t *functions, size_t *calls, size_t *guards);
+/* On-stack replacement, before the first unit; SIZE below 0: none. It needs the profile with PATHB_JIT_LOOPS. The count is then tested at the start
+   of each round of a loop as well. When it runs out there, the frame leaves the counting code: the library compiles the function's continuation
+   at that block (the function from that block on, without counts, with the inlining of pathb_jit_tier and SIZE), the frame calls it with its
+   live values and returns what it returns. HOT is not called then, but at the function's next entry. A function that cannot be left (variadic,
+   a structure as its result, landing pads, room on the stack that is not a constant, setjmp, its frame's address) has no such test: its loops
+   count as without this. The continuations are units of the context: pathb_jit_collect frees those that no frame is given any more, pathb_jit_remove those of
+   the unit that it frees. With it the code may call the library from any thread, so the context's other functions may be called while code runs,
+   one thread at a time as before. pathb_jit_osr_stats: continuations made, refused, and frames that left. */
+void pathb_jit_osr(PathbJit *, int size);
+void pathb_jit_osr_stats(PathbJit *, size_t *made, size_t *refused, size_t *entered);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

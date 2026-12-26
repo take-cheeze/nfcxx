@@ -70,9 +70,10 @@ struct Config {
   long long profile = 0;   // not 0: each function counts its entries down from this (pathb_jit_profile)
   bool loops = false;      // and the ends of its loops, with the test there too
   bool sites = false;      // and it records the callees of its indirect calls
+  bool osr = false;        // with loops: the count is tested at the start of a loop's round, where the frame can go over to new code (pathb_jit_osr)
   std::string key() const {
     return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : "") +
-           (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") : "");
+           (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") + (loops && osr ? "osr " : "") : "");
   }
 };
 std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg);
@@ -85,6 +86,10 @@ struct Tier {
   std::unordered_set<std::string> current;   // the unit's exported functions whose code is still what the unit says (another one is not inlined)
   size_t calls = 0, guards = 0;          // what was done: calls inlined, and sites that got a test and the callee inlined
   std::vector<std::string> inlined;      // the exported functions among the inlined ones
+  // pathb_jit_osr: not the function but its continuation at the block BLOCK (osr.cpp), a function of the unit alone under the name SYMBOL
+  int32_t block = -1;
+  bool self = false;                     // the function, if it is exported and has a slot, still has the code that the unit says
+  std::string symbol;
 };
 Object tier(const Unit &u, Tier &t, const Config &cfg);
 
@@ -94,6 +99,7 @@ Object tier(const Unit &u, Tier &t, const Config &cfg);
 namespace cg {
 struct Module;
 struct Fn;
+using Ref = int32_t;
 }
 namespace pjit {
 size_t inline_size(const cg::Fn &f);
@@ -101,6 +107,20 @@ bool inline_callee(const cg::Module &m, const cg::Fn &c);
 bool inline_call(cg::Fn &f, int32_t at, size_t k, const cg::Fn &c, int32_t *first, int32_t *last);
 int32_t guard_call(cg::Fn &f, int32_t at, size_t k, int32_t target);
 void redefine(cg::Fn &f);
+int32_t cut(cg::Fn &f, int32_t at, size_t k);
+
+// ---- osr.cpp
+
+constexpr size_t OsrMost = 256;         // more live temporaries than these at a block: no frame leaves there
+struct OsrPlan {
+  std::vector<int32_t> heads;           // the blocks that a jump goes back to, in the order of the blocks
+  std::vector<std::vector<cg::Ref>> live;   // of each: the temporaries that are live behind its phis, by number: the buffer has 8 bytes for each
+  std::vector<char> can;                // of each: whether a frame can leave there
+};
+void loop_ends(const cg::Fn &f, std::vector<char> &back, std::vector<char> &head);
+const char *osr_plan(const cg::Module &m, const cg::Fn &f, OsrPlan &p);   // null, or why no frame of the function can leave it
+std::string osr_name(const std::string &function, int32_t block);
+void osr_continuation(cg::Fn &f, const OsrPlan &p, size_t k);
 
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.
 
@@ -192,7 +212,13 @@ struct Image {
   bool begun = false;                    // its constructors ran
   char handle = 0;                       // its address is dso
   Profile *profile = nullptr;            // the context's, for code that counts
-  std::vector<std::pair<uint64_t, std::string>> records;   // the functions that count: the record's address and the name
+  struct Counts {
+    uint64_t record;
+    std::string name;
+    uint32_t unit;
+  };
+  std::vector<Counts> records;           // the functions that count: the record's address, the name and the unit
+  bool cont = false;                     // of pathb_jit_osr: a continuation of a function of origin
   Image() = default;
   Image(const Image &) = delete;
   Image &operator=(const Image &) = delete;
@@ -207,10 +233,18 @@ struct Profile {           // of a context
   long long (*hot)(void *user, const char *function, const void *sites, size_t n) = nullptr;   // PathbJitHot
   void *user = nullptr;
   pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-  std::unordered_map<uint64_t, std::string> functions;   // by the address of the function's record
+  struct Counted {
+    std::string name;
+    Image *image;
+    uint32_t unit;
+  };
+  std::unordered_map<uint64_t, Counted> functions;   // by the address of the function's record
+  void *(*osr)(void *context, void *record, long long block) = nullptr;   // pathb_jit_osr: the continuation's code, or null
+  void *context = nullptr;
 };
 constexpr char ProfPrefix[] = "__pathb_jit_prof.";
 extern "C" void pathb_jit_hot_(void *record);   // what the code calls when a count runs out (__pathb_jit_hot)
+extern "C" void *pathb_jit_osr_(void *record, long long block);   // and when it runs out at the start of a loop's round (__pathb_jit_osr)
 
 // ---- gdb.cpp
 
