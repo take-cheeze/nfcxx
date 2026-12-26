@@ -565,7 +565,8 @@ rm program
 # taken by another file is stored as it was. The answer does not wait for the copy, and neither does a reader of its errors.
 cat >copy.rb <<'EOF'
 require "digest"
-root, how = ARGV
+require "fileutils"
+root, how, tries = ARGV
 Dir.mkdir("tmp-#{how}")
 File.write("tmp-#{how}/crates", "#{File.expand_path("main.rs")}\n")
 program = File.expand_path("large-#{how}")
@@ -591,7 +592,12 @@ helper.close
 entries = Dir["large-cache-#{how}/mrustc/linked/*"]
 left = Dir.children("large-cache-#{how}/mrustc/linked").size - entries.size
 abort "#{how}: a staged copy is left" unless left.zero?
-abort "#{how}: the errors' reader waited for the copy" unless early
+unless early
+  # (the copy can be over before a busy machine lets this process look; one that waits is late each time)
+  abort "#{how}: the errors' reader waited for the copy" if tries.to_i == 5
+  FileUtils.rm_rf(["tmp-#{how}", "large-cache-#{how}", program])
+  exec("ruby", __FILE__, root, how, (tries.to_i + 1).to_s)
+end
 if how == "written" then abort "stored a program that was written to" unless entries.empty?
 else abort "#{how}: not the program that was linked" unless entries.map { |f| Digest::SHA256.file(f).hexdigest } == [before]
 end

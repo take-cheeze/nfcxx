@@ -12,14 +12,18 @@ mkdir "$tmp/work" "$tmp/snapshot"
 seed() {
   local status=0
   TMPDIR=$tmp/work ruby "$root/scripts/seed-mrustc.rb" || status=$?
+  # (a build's directory is removed by a process of its own, which can end after the build)
+  local tries=100
+  while [ -n "$(ls "$tmp/work")" ] && [ $((tries -= 1)) -gt 0 ]; do sleep 0.1; done
   [ -z "$(ls "$tmp/work")" ] || fail "left behind: $(ls "$tmp/work")"
   return $status
 }
-out=$(seed)
+out=$(seed) || fail "the first run: $out"
 [[ $out == *"are compiled" ]] || fail "$out"
 stored=$(find "$tmp/snapshot/asm" -type f | wc -l)
 [ "$stored" -ge 1000 ] || fail "only $stored entries"
-[[ $(seed) == *"compiled already" ]] || fail "filled again"
+out=$(seed) || fail "the second run: $out"
+[[ $out == *"compiled already" ]] || fail "filled again: $out"
 
 cat >"$tmp/program.rs" <<'EOF'
 use std::collections::HashMap;

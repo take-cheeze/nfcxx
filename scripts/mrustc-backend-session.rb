@@ -240,7 +240,10 @@ def spare_child(ssa_fn_cache, ssa_helper = nil, ssa_flags = nil)
     PathbSsaApart.prepare(ssa_helper, ssa_flags, MEMO_DIR) if ssa_helper
     $answers_assembled = true
     fields = read_request(requests)
-    exit!(0) unless fields   # (the worker has ended, or has learned something since)
+    unless fields   # (the worker has ended, or has learned something since)
+      PathbSsaApart.drop   # (it would still write its output, into the directory that the worker removes next)
+      exit!(0)
+    end
     requests.close
     child_status(fields[0], answer) { yield fields }
   end
@@ -288,6 +291,7 @@ def child_status(err_log, answer = nil)
     answer.close
     MonomirMemo.save_used(used_file) if status.zero?
   end
+  PathbSsaApart.drop   # (one that the build did not need, or that a failure left)
   exit!(status)
 end
 
