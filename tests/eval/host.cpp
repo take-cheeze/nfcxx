@@ -1,5 +1,7 @@
 // nfceval host test: exit status 0 when every check passes. Run by tests/eval/run.sh, which sets
 // NFCEVAL_CACHE, NFCXX, NFCXX_BACKEND and passes the include directory of vec3.hpp as argv[1].
+#include <pthread.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -27,6 +29,20 @@ static double scale_fn(double v) { return v * 10.0; }
 static int calls = 0;
 static int bump_global(int a, int b) { ++calls; return a + b; }
 static void say(const std::string& s) { std::printf("say: %s\n", s.c_str()); }
+
+// The adaptive mode's test: a function of a snippet, called by two threads at once.
+typedef long (*WorkFn)(long);
+static WorkFn work_fn;
+static void* work_thread(void* arg) {
+  long bad = 0;
+  for (long k = 0; k < 400; ++k) bad += work_fn(50 + k % 2) != (k % 2 ? 51 * 50 / 2 + 51 : 50 * 49 / 2 + 50);
+  *static_cast<long*>(arg) = bad;
+  return nullptr;
+}
+static long thrower(long x) {
+  if (x < 0) throw std::runtime_error("host: negative");
+  return x;
+}
 
 static int run_tests(int argc, char** argv);
 int main(int argc, char** argv) {
@@ -323,6 +339,150 @@ static int run_tests(int argc, char** argv) {
       CHECK(!e4.forget<bool>(tl));
       CHECK(e4.eval<bool>(tl));
     }
+  }
+
+  std::printf("-- the same text again: after another object, another type, a flag, a prelude, a forget and an unbind\n");
+  {
+    nfceval::Engine e7;
+    int a = 3, b = 4;
+    double d = 1.5;
+    const char* text = "v * 2\n#ifdef PLUS\n+ PLUS\n#endif";
+    e7.bind("v", a);
+    CHECK(e7.eval<long>(text) == 6);
+    unsigned c = e7.compiles(), l = e7.loads();
+    CHECK(e7.eval<long>(text) == 6);
+    e7.bind("v", b);  // the same declaration: the same code
+    CHECK(e7.eval<long>(text) == 8);
+    CHECK(e7.compiles() == c && e7.loads() == l);
+    e7.bind("v", d);
+    CHECK(e7.eval<long>(text) == 3);
+    CHECK(e7.loads() == l + 1);
+    e7.bind("v", a);
+    e7.bind("w", b);
+    CHECK(e7.eval<long>(text) == 6);
+    e7.add_flag("-DPLUS=1");
+    CHECK(e7.eval<long>(text) == 7);
+    e7.prelude("#undef PLUS\n#define PLUS 5");
+    CHECK(e7.eval<long>(text) == 11);
+    l = e7.loads();
+    CHECK(e7.forget<long>(text));
+    CHECK(e7.eval<long>(text) == 11);
+    CHECK(e7.loads() == l + 1);
+    CHECK(e7.eval<int>(text) == 11);  // another result type is another snippet
+    CHECK(e7.loads() == l + 2);
+    e7.unbind("v");
+    bool refused = false;
+    try {
+      e7.eval<long>(text);
+    } catch (const nfceval::CompileError&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
+
+  if (eng.route() == nfceval::Engine::Route::jit) {
+    std::printf("-- jit, adaptive: hot functions are compiled again, with the callee of a call through a pointer inlined\n");
+    nfceval::Engine e5;
+    e5.set_jit_adapt(50, 64);
+    long n = 0, lim = 1000;
+    e5.bind("n", n);
+    e5.bind("lim", lim);
+    e5.bind_fn("thrower", &thrower);
+    e5.prelude("static long add1(long x) { return x + 1; }\nstatic long dbl(long x) { return 2 * x; }\n"
+               "static long (*const tab[2])(long) = {add1, dbl};\n"
+               "struct Shape { virtual long area(long) const = 0; virtual ~Shape() {} };\n"
+               "struct Sq : Shape { long area(long x) const override { return x * x; } };\n"
+               "struct Tri : Shape { long area(long x) const override { return x * x / 2; } };\n"
+               "static const Shape* pick(long k) { static Sq s; static Tri t; return k & 1 ? (const Shape*)&t : &s; }\n"
+               "static long chk(long x) { if (x < 0) throw std::runtime_error(\"negative\"); return x + 1; }\n"
+               "static long (*const one[2])(long) = {chk, add1};\n"
+               "typedef long (*WorkFn)(long);\n"
+               "static long work(long k) { long (*f)(long) = tab[0]; long s = 0; for (long i = 0; i < k; ++i) s += f(i); return s; }\n");
+    const char* ptr = "long (*f)(long) = tab[n & 1]; long s = 0; for (long i = 0; i < n; ++i) s += f(i); return s;";
+    const char* virt = "const Shape* p = pick(n); long s = 0; for (long i = 0; i < n; ++i) s += p->area(i); return s;";
+    // one callee while the counts run out (n is even), then the other one as well
+    for (long k = 0; k < 60; ++k) {
+      n = k < 30 ? 100 : 100 + k % 2;
+      long a = 0, b = 0;
+      for (long i = 0; i < n; ++i) a += n & 1 ? 2 * i : i + 1, b += n & 1 ? i * i / 2 : i * i;
+      CHECK(e5.eval<long>(ptr) == a);
+      CHECK(e5.eval<long>(virt) == b);
+    }
+    unsigned long again = e5.jit_tiered();
+    CHECK(again > 0);
+    std::printf("   %lu functions compiled again\n", again);
+
+    std::printf("-- jit, adaptive: exceptions through code that was compiled again\n");
+    const char* thr = "long s = 0; for (long i = 0; i < 100; ++i) s += one[0](lim - i); return s;";
+    const char* caught = "long s = 0; try { for (long i = 0; i < 100; ++i) s += one[0](lim - i); } catch (const std::exception&) { s = -1; } return s;";
+    const char* host = "long s = 0; for (long i = 0; i < 100; ++i) s += thrower(lim - i); return s;";
+    for (int k = 0; k < 20; ++k) {
+      CHECK(e5.eval<long>(thr) == 100 * 1001 - 4950);
+      CHECK(e5.eval<long>(caught) == 100 * 1001 - 4950);
+      CHECK(e5.eval<long>(host) == 100 * 1000 - 4950);
+    }
+    CHECK(e5.jit_tiered() > again);
+    lim = 50;
+    for (int k = 0; k < 3; ++k) {
+      bool threw = false;
+      try {
+        e5.eval<long>(thr);
+      } catch (const nfceval::RuntimeError& e) {
+        threw = std::string(e.what()) == "negative";
+      }
+      CHECK(threw);
+      CHECK(e5.eval<long>(caught) == -1);
+      threw = false;
+      try {
+        e5.eval<long>(host);
+      } catch (const nfceval::RuntimeError& e) {
+        threw = std::string(e.what()) == "host: negative";
+      }
+      CHECK(threw);
+    }
+
+    std::printf("-- jit, adaptive: forget, and the snippet again\n");
+    again = e5.jit_tiered();
+    n = 100;
+    CHECK(e5.forget<long>(ptr));
+    CHECK(e5.jit_tiered() == again);  // those of a forgotten snippet stay counted
+    for (int k = 0; k < 30; ++k) CHECK(e5.eval<long>(ptr) == 5050);
+    CHECK(e5.jit_tiered() > again);
+
+    std::printf("-- jit, adaptive: a function of the snippet gets hot in two threads at once\n");
+    work_fn = e5.eval<WorkFn>("return &work;", "WorkFn");
+    again = e5.jit_tiered();
+    pthread_t t[2];
+    long bad[2] = {-1, -1};
+    for (int k = 0; k < 2; ++k) CHECK(pthread_create(&t[k], nullptr, &work_thread, &bad[k]) == 0);
+    for (int k = 0; k < 2; ++k) pthread_join(t[k], nullptr);
+    CHECK(bad[0] == 0 && bad[1] == 0);
+    CHECK(e5.jit_tiered() > again);
+
+    std::printf("-- jit, adaptive: errno, and code that runs in constructors and destructors\n");
+    {
+      nfceval::Engine e8;
+      long ended = 0;
+      e8.set_jit_adapt(20, 64);
+      e8.bind("ended", ended);
+      e8.prelude("#include <errno.h>\nstatic long up(long x) { return x + 1; }\nstatic long (*const ups[2])(long) = {up, up};\n"
+                 "__attribute__((noinline)) static long spin(long k) { long s = 0; for (long i = 0; i < k; ++i) s += ups[k & 1](i); return s; }\n"
+                 "__attribute__((noinline)) static long last(long k) { long s = 0; for (long i = 0; i < k; ++i) s += ups[k & 1](i); return s; }\n"
+                 "struct Life { long at; long* out; Life() : at(0), out(nullptr) { for (int i = 0; i < 9; ++i) at += spin(10); }\n"
+                 "  ~Life() { if (out) for (int i = 0; i < 9; ++i) *out += last(10); } };\nstatic Life life;\n");
+      const char* text = "life.out = &ended; long bad = life.at != 9 * 55; for (int i = 0; i < 60; ++i) { errno = 77; bad += spin(10) != 55; bad += errno != 77; } return bad;";
+      CHECK(e8.eval<long>(text) == 0);
+      CHECK(e8.jit_tiered() > 0);
+      CHECK(e8.forget<long>(text));  // the destructor's function gets hot while the code is being released
+      CHECK(ended == 9 * 55);
+    }
+
+    std::printf("-- jit, adaptive off: nothing is compiled again\n");
+    nfceval::Engine e6;
+    e6.set_jit_adapt(0);
+    e6.bind("n", n);
+    for (int k = 0; k < 30; ++k) CHECK(e6.eval<long>("long s = 0; for (long i = 0; i < n; ++i) s += i; return s;") == 4950);
+    CHECK(e6.jit_tiered() == 0);
   }
 
   if (failures) std::printf("%d check(s) failed\n", failures);

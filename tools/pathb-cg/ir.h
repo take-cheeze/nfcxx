@@ -141,6 +141,7 @@ struct Blk {
   int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
   int32_t dpre = 0, dpost = 0;   // the dominator tree's walk
   bool cold = false;
+  bool rare = false;             // set by who made the block (tools/pathb-jit: the calls of its counts): build_cfg takes it for cold
   int32_t wide = 0;              // the loop of 32-byte vectors that it is of (vec.cpp), or 0: its instructions are VEX ones
   bool zero = false;             // the last of them: its end clears the high halves of the registers
   template <class F> void succs(F f) const {
@@ -482,6 +483,9 @@ struct MFn {
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;
   bool nofp = false, guard = false;
+  // tools/pathb-jit sets it for code that counts: there a value that a loop does not change is a phi of itself and of what a rare path reads
+  // again, and the registers of the phis have to agree where only the last one is live across a call.
+  bool webs = false;
   bool pop = false;              // MCallInfo::pop, of this function
   size_t locals = 0;             // the objects before the allocator's slots
   // Whether object a is further away from the guard word than b: the values are, then what no pointer of the program is for (a variadic

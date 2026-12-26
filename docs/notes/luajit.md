@@ -327,7 +327,8 @@ results as strings, `strtoull`'s wrap, `sqrtf` and `fmaf` with floats), and chec
 - LuaJIT 2.1's `goto` and labels, which nfcast also lacks as a Lua 5.4 feature.
 - In the tiers (docs/notes/ast.md, "Limits" and "Table elements"): stores into tables in the C tier, which would need a way to
   undo them when a run is abandoned. The JIT's machine code appends and grows tables and has safe points now, and a loop has up
-  to four versions of its code (docs/notes/ast.md, "Allocation and safe points" and "Versions"); a table constructor or a string
-  made in a compiled loop is still refused, since the new value would have to sit in a frame slot at the safe point.
+  to four versions of its code (docs/notes/ast.md, "Allocation and safe points" and "Versions"). It makes tables with constructors
+  and keeps each in a frame slot, and it reads and writes fields ("Tables made in the loop", "Fields"); a string or a closure made
+  in a compiled loop is still refused.
 - From the roadmap: the pattern-matching rewrite and a JSON module could be done in nfcast's library. The rest belongs to
   LuaJIT's own implementation.

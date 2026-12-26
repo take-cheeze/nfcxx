@@ -12,7 +12,8 @@
 //
 // Soundness. The compiled code has no side effects until it ends: it reads its arguments and the free variables it was given at entry,
 // works on copies of the locals and of the upvalues it assigns (the engine writes those back when the run has ended), and returns one
-// number. So whatever it assumed and finds untrue (an argument of another type than the one it was compiled for, a
+// number. The one exception are its stores into tables: each is logged first, and an abandoned run is undone from the log (docs/notes/
+// ast.md, "Table stores in the C tier"). So whatever it assumed and finds untrue (an argument of another type than the one it was compiled for, a
 // callee that is another function now, an integer division by zero, a recursion deeper than the interpreter allows) is handled by
 // abandoning the run (a longjmp to the entry) and doing the whole call again in the interpreter, which then produces the result,
 // the error text and the position exactly as it would have without a tier. The arithmetic itself is the interpreter's
@@ -160,7 +161,7 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
 // Table::asize, taken from the addresses of the fields in a probe object, and a Value of 16 bytes with its tag (a byte) first and
 // its payload at 8. A build that lays them out otherwise does not lower table elements.
 struct TableLayout {
-  long arr, asize;
+  long arr, asize, meta, acap, hused;
   bool ok;
 };
 const TableLayout& table_layout() {
@@ -172,21 +173,36 @@ const TableLayout& table_layout() {
     TableLayout l;
     l.arr = static_cast<long>(reinterpret_cast<unsigned char*>(&t->arr) - tm);
     l.asize = static_cast<long>(reinterpret_cast<unsigned char*>(&t->asize) - tm);
+    l.meta = static_cast<long>(reinterpret_cast<unsigned char*>(&t->meta) - tm);
+    l.acap = static_cast<long>(reinterpret_cast<unsigned char*>(&t->acap) - tm);
+    l.hused = static_cast<long>(reinterpret_cast<unsigned char*>(&t->hused) - tm);
     l.ok = sizeof(Value) == 16 && reinterpret_cast<unsigned char*>(&v->t) == vm && reinterpret_cast<unsigned char*>(&v->i) == vm + 8 &&
-           sizeof(Tag) == 1 && sizeof(t->asize) == 4 && sizeof(unsigned) == 4;
+           sizeof(Tag) == 1 && sizeof(t->asize) == 4 && sizeof(unsigned) == 4 && sizeof(t->meta) == 8 && sizeof(void*) == 8 && sizeof(t->acap) == 4 &&
+           sizeof(t->hused) == 4 && T_NIL == 0;
+    nfcr_W one;  // (an entry of the undo log has the tag in the low byte of a word: kLogAppend)
+    one.i = 1;
+    unsigned char low;
+    std::memcpy(&low, &one, 1);
+    l.ok = l.ok && low == 1;
     return l;
   }();
   return L;
 }
 bool table_layout_ok() { return table_layout().ok; }
 
+// The third word of an entry of the undo log (nfcr_Ctx::log) is the first of the old Value: its tag in the low byte. This is a nil
+// with a mark above it: the store was an append that made the array part one longer and nothing else, so undoing it makes the array
+// part one shorter again, and `#t` is then what it was also for a table with holes.
+const long kLogAppend = 256;
+
 // ---- the lowered form ------------------------------------------------------------------------------------------------------------
 // A function as the tier sees it: expressions and statements over numbered variables (a slot of the interpreter's frame is reused
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}; Index: `t[k]`, kids = {t, k}
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal, Index } k = Const;
+  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}; Index: `t[k]`, kids = {t, k};
+  // Len: `#t`, kids = {t}
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal, Index, Len } k = Const;
   int id = 0;
   int line = 0;
   int op = 0;
@@ -203,7 +219,8 @@ struct IExpr {
 };
 
 struct IStmt {
-  enum K { Block, Decl, Assign, If, While, Repeat, For, Return, Break, CallStat, Continue } k = Block;
+  // Store: `t[k] = v`, exprs = {t, k, v}
+  enum K { Block, Decl, Assign, If, While, Repeat, For, Return, Break, CallStat, Continue, Store } k = Block;
   int line = 0;
   std::vector<int> vars;
   std::vector<IExpr*> exprs;    // Decl, Assign: values; If: conditions; While, Repeat: the condition; For: start, limit, step; Return: 0 or 1; CallStat: the call
@@ -345,6 +362,8 @@ struct UnitMeta {
   int nsites = 0;  // the words after the free variables that count (0 unless tier_counts)
   int nnat = 0;  // natives the unit calls: a run of such a unit has buffers of its own (a native may run other compiled code)
   int max_nslots = 0;
+  bool stores = false;  // the unit stores into tables: its runs have the undo log (nfcr_Ctx::log)
+  bool lens = false;    // the unit takes the length of a table (store_call)
 };
 
 // ---- the state of the tier -----------------------------------------------------------------------------------------------------
@@ -475,6 +494,13 @@ struct TierState {
   std::vector<Closure*> closbuf;
   std::vector<std::pair<Cell*, bool>> cellbuf;  // the cells a run can reach, and whether it assigns them
   std::vector<std::pair<Cell*, bool>> extrabuf; // the same for the locals a loop hands over
+  // Table stores (docs/notes/ast.md, "Table stores in the C tier"): the undo log of the run that is storing (four words a store; a
+  // unit that stores calls no native, so no other run starts inside it), and what its last checkpoint kept: the free variables'
+  // words, the live locals and the state of the loop.
+  std::vector<nfcr_W> slog;
+  bool slog_busy = false;
+  std::vector<nfcr_W> ckfv;
+  nfcr_W ckw[2 * kMaxLive + 4];
 };
 
 namespace {
@@ -554,6 +580,8 @@ struct Unit {
   int nsites = 0;
   int nnat = 0;
   int max_nslots = 0;
+  bool stores = false;  // a function of the unit stores into a table (IStmt::Store)
+  bool lens = false;    // and one takes the length of a table (IExpr::Len)
   Node* osr_loop = nullptr;  // a unit for on-stack replacement: the loop that its first function is (the closure is the one that runs it)
   int osr_style = 0;         //   its TierLoopState::Kind
   Frame* osr_frame = nullptr;  //   the frame of the running function (while the unit is built: the locals that hold functions are read there)
@@ -975,8 +1003,15 @@ struct Builder {
         return e;
       }
       case TV::K_UNARY: {
-        if (v.op != AR_UNM && v.op != AR_BNOT && v.op != OPX_NOT) return fail.set("the length operator"), nullptr;
-        IExpr* e = mk_expr(IExpr::Unary, v.line);
+        if (v.op == OPX_LEN) {  // of a table: Table::length (docs/notes/ast.md, "Table elements in the C tier")
+          // (a count run counts what the interpreter reads for it)
+          if (tier_counts()) return fail.set("the length operator, in a count run"), nullptr;
+          if (!table_layout_ok()) return fail.set("the length operator: the layout of a table or a value is not the one the code reads"), nullptr;
+          U.lens = true;
+        } else if (v.op != AR_UNM && v.op != AR_BNOT && v.op != OPX_NOT) {
+          return fail.set("a unary operator the tier does not lower"), nullptr;
+        }
+        IExpr* e = mk_expr(v.op == OPX_LEN ? IExpr::Len : IExpr::Unary, v.line);
         e->op = v.op;
         IExpr* c = expr(v.kids[0]);
         if (!c) return nullptr;
@@ -1194,6 +1229,19 @@ struct Builder {
         s->vars.push_back(var);
         return s;
       }
+      case TV::K_SETINDEX: {  // `t[k] = v`, a store at an integer key (docs/notes/ast.md, "Table stores in the C tier")
+        // (a count run counts the bytes of the store on its line, which the code does not)
+        if (tier_counts()) return fail.set("a table store, in a count run"), nullptr;
+        if (!table_layout_ok()) return fail.set("a table store: the layout of a table or a value is not the one the code writes"), nullptr;
+        IStmt* s = mk_stmt(IStmt::Store, v.line);
+        for (Node* k : v.kids) {
+          IExpr* e = expr(k);
+          if (!e) return nullptr;
+          s->exprs.push_back(e);
+        }
+        U.stores = true;
+        return s;
+      }
       case TV::K_BREAK: return mk_stmt(IStmt::Break, v.line);
       case TV::K_CONTINUE: return mk_stmt(IStmt::Continue, v.line);
       case TV::K_CALL: {
@@ -1232,6 +1280,12 @@ bool build_unit(State& S, Unit& U, Closure* cl, Fail& f, Node* osr_loop = nullpt
   U.nfv = base;
   U.nsites = sbase;
   U.nnat = nbase;
+  // A native may do anything, and what it did is replayed when the run is abandoned; a store is undone. The two together would need
+  // the order of both kept, so such a unit is not compiled.
+  if (U.stores && U.nnat) {
+    f.set("a table store in code that calls a native function");
+    return false;
+  }
   return true;
 }
 
@@ -1578,11 +1632,20 @@ struct Infer {
           bad(I, "an indexed value that is not a table");
           return Y_UNK;
         }
-        if (b != Y_I) {
+        if (b != Y_I && b != Y_N) {  // (an N: an integer, or a float with an integer value, which is that key; any other abandons the run)
           bad(I, "a table element at a key that is not an integer");
           return Y_UNK;
         }
         return Y_N;
+      }
+      case IExpr::Len: {
+        Ty a = ex(I, e->kids[0]);
+        if (a == Y_UNK) return Y_UNK;
+        if (a != Y_T) {
+          bad(I, "the length of a value that is not a table");
+          return Y_UNK;
+        }
+        return Y_I;
       }
       case IExpr::Coal: {  // `a ?? b`: a value is never nil, so the result is a; a call that returns nothing is nil, and the result b
         Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
@@ -1711,6 +1774,14 @@ struct Infer {
       case IStmt::Break: break;
       case IStmt::Continue: break;
       case IStmt::CallStat: ex(I, s->exprs[0]); break;
+      case IStmt::Store: {  // a number into a table at an integer key
+        Ty a = ex(I, s->exprs[0]), b = ex(I, s->exprs[1]), c = ex(I, s->exprs[2]);
+        if (a == Y_UNK || b == Y_UNK || c == Y_UNK) break;
+        if (a != Y_T) bad(I, "a store into a value that is not a table");
+        else if (b != Y_I && b != Y_N) bad(I, "a table store at a key that is not an integer");
+        else if (!is_num(c)) bad(I, "a table store of a value that is not a number");
+        break;
+      }
     }
   }
 
@@ -1916,7 +1987,8 @@ struct Gen {
   }
 
   bool impure(const IExpr* e) {
-    if (e->k == IExpr::Call || e->k == IExpr::NCall || e->k == IExpr::Index) return true;  // (an element read can abandon the run)
+    if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
+    if (e->k == IExpr::Index || e->k == IExpr::Len) return true;  // (can abandon the run, and a call after it may change the table)
     if (count && e->site >= 0) return true;  // a global read that is counted: in its place, and not dropped
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
@@ -2009,9 +2081,73 @@ struct Gen {
            "  if (i >= (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ")) nfct_bail(cx);\n"
            "  const unsigned char* e = *(const unsigned char* const*)(tb + " + num(L.arr) + ") + i * 16u;\n"
            "  if (e[0] == " + num(T_INT) + ") n.w.i = *(const nfcr_i64*)(e + 8);\n"
-           "  else if (e[0] == " + num(T_FLT) + ") { n.w.d = *(const double*)(e + 8); n.f = 1; }\n"
+           "  else if (e[0] == " + num(T_FLT) + ") { n.w.i = *(const nfcr_i64*)(e + 8); n.f = 1; }\n"  // (the bits, as nfct_st writes them: one type for the payload)
            "  else nfct_bail(cx);\n"
            "  return n;\n}\n";
+  }
+
+  // `#t` (IExpr::Len): Table::length, the border in the array part. A metatable (it may have a __len) abandons the run.
+  static std::string len_helper() {
+    const TableLayout& L = table_layout();
+    return "static nfcr_i64 nfct_len(nfcr_Ctx* cx, nfcr_i64 t) {\n"
+           "  const unsigned char* tb = (const unsigned char*)t;\n"
+           "  if (*(void* const*)(tb + " + num(L.meta) + ") != 0) nfct_bail(cx);\n"
+           "  nfcr_u64 n = (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ");\n"
+           "  const unsigned char* ar = *(const unsigned char* const*)(tb + " + num(L.arr) + ");\n"
+           "  if (n == 0 || ar[(n - 1u) * 16u] != 0) return (nfcr_i64)n;\n"
+           "  nfcr_u64 lo = 0;\n"
+           "  while (n - lo > 1) {\n"
+           "    nfcr_u64 m = lo + (n - lo) / 2;\n"
+           "    if (ar[(m - 1u) * 16u] == 0) n = m;\n"
+           "    else lo = m;\n  }\n"
+           "  return (nfcr_i64)lo;\n}\n";
+  }
+
+  // The store of a table element (IStmt::Store; docs/notes/ast.md, "Table stores in the C tier"). In place when the table has no
+  // metatable, the undo log has room and the key is in the array part, or one past its end with room there and nothing in the hash
+  // part (what Table::set_int does for an append that neither allocates nor takes keys over from the hash part): what the key had
+  // (the element, or nil) goes into the log (the engine puts it back when the run is abandoned) and the new element is written, its
+  // tag as a byte and its payload. Every other store is the engine's (nfcr_Ctx::tset), which abandons the run for a table with a
+  // metatable or a log that cannot grow.
+  static std::string store_helper() {
+    const TableLayout& L = table_layout();
+    return "static void nfct_st(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k, nfcr_i64 w, nfcr_i64 tag) {\n"
+           "  unsigned char* tb = (unsigned char*)t;\n"
+           "  nfcr_u64 i = (nfcr_u64)k - 1u;\n"
+           "  if (*(void* const*)(tb + " + num(L.meta) + ") == 0 && cx->logn < cx->logcap) {\n"
+           "    nfcr_u64 n = (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ");\n"
+           "    unsigned char* ar = *(unsigned char* const*)(tb + " + num(L.arr) + ");\n"
+           "    nfcr_W* l = cx->log + cx->logn * 4;\n"
+           "    if (i < n) {\n"
+           "      unsigned char* e = ar + i * 16u;\n"
+           "      l[0].i = t;\n      l[1].i = k;\n      l[2].i = e[0];\n      l[3].i = *(const nfcr_i64*)(e + 8);\n"
+           "      cx->logn = cx->logn + 1;\n"
+           "      e[0] = (unsigned char)tag;\n      *(nfcr_i64*)(e + 8) = w;\n"
+           "      return;\n    }\n"
+           "    if (i == n && n < (nfcr_u64)*(const unsigned*)(tb + " + num(L.acap) + ") && *(const unsigned*)(tb + " + num(L.hused) + ") == 0) {\n"
+           "      unsigned char* e = ar + i * 16u;\n"
+           "      l[0].i = t;\n      l[1].i = k;\n      l[2].i = " + num(kLogAppend) + ";\n      l[3].i = 0;\n"
+           "      cx->logn = cx->logn + 1;\n"
+           "      e[0] = (unsigned char)tag;\n      *(nfcr_i64*)(e + 8) = w;\n"
+           "      *(unsigned*)(tb + " + num(L.asize) + ") = (unsigned)(n + 1u);\n"
+           "      return;\n    }\n"
+           "  }\n"
+           "  if (cx->tset(cx, t, k, w, tag)) nfct_bail(cx);\n}\n"
+           "static void nfct_sti(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k, nfcr_i64 v) { nfct_st(cx, t, k, v, " + num(T_INT) + "); }\n"
+           "static void nfct_stf(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k, double v) { nfcr_W x; x.d = v; nfct_st(cx, t, k, x.i, " + num(T_FLT) + "); }\n"
+           "static void nfct_stn(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k, nfcr_N v) { nfct_st(cx, t, k, v.w.i, v.f ? " + num(T_FLT) + " : " + num(T_INT) + "); }\n";
+  }
+
+  // The checkpoint of a loop that was taken over and whose unit stores into tables, at the top of an iteration: once the undo log
+  // holds nfcr_Ctx::logck stores, the live locals go into nfcr_Ctx::ck as writeback() puts them into O, then the state of a `for`
+  // (STATE writes it, into the words after them), and the engine empties the log. A run that is abandoned later goes on in the
+  // interpreter from there.
+  bool checkpoints() { return U.stores && inst_idx == 0 && is_osr(); }
+  void checkpoint(const std::string& state = std::string()) {
+    if (!checkpoints()) return;
+    cur += "if (cx->logn >= cx->logck) {\nnfcr_W* o = cx->ck;\n";
+    writeback();
+    cur += state + "cx->ckpt(cx);\n}\n";
   }
 
   // A helper of the math operations, emitted once per unit and only when used (so a unit without them has the text it always had).
@@ -2150,7 +2286,12 @@ struct Gen {
       case IExpr::Index: {
         std::vector<std::string> o = operands(e->kids);
         if (!nhelpers.count("0idx")) nhelpers["0idx"] = index_helper();
-        return "nfct_idx(cx, " + o[0] + ", " + o[1] + ")";
+        return "nfct_idx(cx, " + o[0] + ", " + toi(o[1], ty(e->kids[1])) + ")";
+      }
+      case IExpr::Len: {
+        std::string t = ex(e->kids[0]);
+        if (!nhelpers.count("0len")) nhelpers["0len"] = len_helper();
+        return "nfct_len(cx, " + t + ")";
       }
       case IExpr::Coal: {
         if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
@@ -2366,10 +2507,12 @@ struct Gen {
       case IStmt::While: {
         std::string c;
         std::string pre = capture([&] { c = cond(s->exprs[0]); });
-        if (pre.empty()) {
+        if (pre.empty() && !(s->osr && checkpoints())) {
           cur += "while (" + c + ") {\n";
         } else {
-          cur += "for (;;) {\n" + pre + "if (!" + c + ") break;\n";
+          cur += "for (;;) {\n";
+          if (s->osr) checkpoint();  // before the test, where the interpreter goes on
+          cur += pre + "if (!" + c + ") break;\n";
         }
         loop_body(s);
         cur += "}\n";
@@ -2377,6 +2520,7 @@ struct Gen {
       }
       case IStmt::Repeat: {
         cur += "for (;;) {\n";
+        if (s->osr) checkpoint();
         loop_body(s);
         std::string c = cond(s->exprs[0]);
         cur += "if (" + c + ") break;\n}\n";
@@ -2421,6 +2565,15 @@ struct Gen {
       case IStmt::CallStat: {
         std::string v = ex(s->exprs[0]);
         cur += v + ";\n";
+        break;
+      }
+      case IStmt::Store: {  // the table, the key and the value in that order, each in a temporary, then the store
+        std::vector<std::string> o = operands(s->exprs);
+        if (!nhelpers.count("0st")) nhelpers["0st"] = store_helper();
+        Ty vt = ty(s->exprs[2]);
+        std::string a = tmp(), b = tmp(), c = tmp();
+        cur += "nfcr_i64 " + a + " = " + o[0] + ";\nnfcr_i64 " + b + " = " + toi(o[1], ty(s->exprs[1])) + ";\n" + ty_c(vt) + " " + c + " = " + o[2] + ";\n";
+        cur += std::string(vt == Y_I ? "nfct_sti" : vt == Y_F ? "nfct_stf" : "nfct_stn") + "(cx, " + a + ", " + b + ", " + c + ");\n";
         break;
       }
     }
@@ -2586,11 +2739,16 @@ struct Gen {
     Ty vt = inst().vty[static_cast<std::size_t>(s->vars[0])];
     std::string var = vname(s->vars[0]);
     if (s->osr == 2) {
-      cur += "{\nnfcr_i64 ox = e0;\nnfcr_u64 oc = e1;\nnfcr_i64 os = e2;\nfor (;;) {\n" + var + " = " + conv("ox", Y_I, vt) + ";\n";
+      std::string at = num(2 * proto().nparams), at1 = num(2 * proto().nparams + 1);
+      cur += "{\nnfcr_i64 ox = e0;\nnfcr_u64 oc = e1;\nnfcr_i64 os = e2;\nfor (;;) {\n";
+      checkpoint("o[" + at + "].i = ox;\no[" + at1 + "].i = (nfcr_i64)oc;\n");  // the iteration about to run, and how many follow it
+      cur += var + " = " + conv("ox", Y_I, vt) + ";\n";
       loop_body(s);
       cur += "if (oc-- == 0) break;\nox = nfcr_add(ox, os);\n}\n}\n";
     } else {
-      cur += "{\ndouble ox = e0;\ndouble ol = e1;\ndouble os = e2;\nfor (; os > 0 ? ox <= ol : ol <= ox; ox += os) {\n" + var + " = " + conv("ox", Y_F, vt) + ";\n";
+      cur += "{\ndouble ox = e0;\ndouble ol = e1;\ndouble os = e2;\nfor (; os > 0 ? ox <= ol : ol <= ox; ox += os) {\n";
+      checkpoint("o[" + num(2 * proto().nparams) + "].d = ox;\n");
+      cur += var + " = " + conv("ox", Y_F, vt) + ";\n";
       loop_body(s);
       cur += "}\n}\n";
     }
@@ -3458,6 +3616,8 @@ UnitMeta make_meta(const Unit& U) {
   if (tier_counts()) m.nsites = U.nsites;
   m.nnat = U.nnat;
   m.max_nslots = U.max_nslots;
+  m.stores = U.stores;
+  m.lens = U.lens;
   return m;
 }
 
@@ -3703,6 +3863,11 @@ struct NativeRun {
   std::vector<Closure*> clos;
   std::vector<nfcr_W> fv;
   const char* fault = nullptr;  // an inconsistency found during the run, raised once it is over
+  // A run of a unit that stores into tables (store_call, store_ckpt):
+  bool lens = false;                   // the unit takes lengths too
+  std::vector<nfcr_W>* fvp = nullptr;  // the free variables' words, which a checkpoint copies
+  bool log_full = false;               // the undo log reached TierOptions::store_log
+  bool ck = false;                     // a checkpoint was made (the loop's state then is in the TierState)
 };
 
 void release(State& S, TierCall& c) {
@@ -3827,6 +3992,113 @@ int native_call(nfcr_Ctx* cx, nfcr_i64 k, const nfcr_W* a, nfcr_W* r) {
   }
 }
 
+// ---- table stores (docs/notes/ast.md, "Table stores in the C tier") --------------------------------------------------------------
+// nfcr_Ctx::tset: a store that compiled code does not make in place. The table has a metatable: the run is abandoned (the
+// interpreter looks for __newindex). Else the store is the interpreter's, Table::set_int, after the value the key has now went into
+// the undo log; it may grow the array part or the hash part (an allocation, which never collects). Nonzero (abandon the run) also
+// when the log is full and may not grow, and when the allocation raised an error: the interpreter raises it again.
+int store_call(nfcr_Ctx* cx, nfcr_i64 tw, nfcr_i64 k, nfcr_i64 w, nfcr_i64 tag) {
+  NativeRun& R = *static_cast<NativeRun*>(cx->host);
+  State& S = *R.S;
+  TierState* T = S.tier;
+  Table* t = reinterpret_cast<Table*>(tw);
+  if (t->meta) return 1;
+  if (cx->logn >= cx->logcap) {
+    std::size_t cap = static_cast<std::size_t>(cx->logcap), max = T->opt.store_log;
+    if (cap >= max) {
+      R.log_full = true;
+      return 1;
+    }
+    std::size_t ncap = cap ? cap * 2 : 256;
+    if (ncap > max) ncap = max;
+    try {
+      T->slog.resize(4 * ncap);
+    } catch (...) {  // (nothing may be thrown through the compiled code)
+      return 1;
+    }
+    cx->log = T->slog.data();
+    cx->logcap = static_cast<nfcr_i64>(ncap);
+  }
+  Value old = t->get_int(k);
+  std::uint32_t size = t->asize;
+  const bool append = k == static_cast<nfcr_i64>(size) + 1;
+  // An append that takes keys over from the hash part is not undone to the letter (they stay in the array part), which only `#t` of a
+  // table with holes shows: the interpreter makes it where a length is taken.
+  if (append && R.lens && t->hused && !t->get_int(k + 1).is_nil()) return 1;
+  nfcr_W* l = cx->log + 4 * cx->logn;
+  l[0].i = tw;
+  l[1].i = k;
+  std::memcpy(&l[2], &old, sizeof old);
+  l[2].i &= 0xff;  // (the bytes after the tag are not part of the value)
+  ++cx->logn;
+  Value v;
+  v.t = static_cast<Tag>(tag);
+  v.i = w;
+  try {
+    t->set_int(S, k, v);
+  } catch (...) {
+    return 1;
+  }
+  if (append && t->asize == size + 1) l[2].i = kLogAppend;
+  ++S.stats.tier_store_calls;
+  return 0;
+}
+
+// nfcr_Ctx::ckpt: the loop is at the top of an iteration and has put its live locals and its state into nfcr_Ctx::ck. The stores
+// made so far stay, whatever happens: the log is emptied, and the free variables' words are kept as they are now (the upvalues the
+// code assigned get these values if the run is abandoned).
+void store_ckpt(nfcr_Ctx* cx) {
+  NativeRun& R = *static_cast<NativeRun*>(cx->host);
+  R.S->tier->ckfv = *R.fvp;
+  R.ck = true;
+  cx->logn = 0;
+}
+
+// The fields of the context for stores, before a run of a unit with the meta data M. OSR: the unit is a loop that was taken over,
+// which makes checkpoints.
+void store_begin(TierState* T, NativeRun& R, nfcr_Ctx& cx, const UnitMeta& m, std::vector<nfcr_W>& fvb, bool osr) {
+  cx.log = nullptr;
+  cx.logn = 0;
+  cx.logcap = 0;
+  cx.logck = NFCR_INT_MAX;
+  cx.ck = T->ckw;
+  cx.tset = store_call;
+  cx.ckpt = store_ckpt;
+  if (!m.stores) return;
+  std::size_t cap = T->slog.size() / 4;
+  if (cap > T->opt.store_log) cap = T->opt.store_log;
+  cx.log = T->slog.data();
+  cx.logcap = static_cast<nfcr_i64>(cap);
+  if (osr) {  // (at most half of the log, so that an iteration has the other half)
+    unsigned ck = std::min(T->opt.store_ckpt, T->opt.store_log / 2);
+    cx.logck = ck ? ck : 1;
+  }
+  R.fvp = &fvb;
+  R.lens = m.lens;
+  T->slog_busy = true;
+}
+
+// The run has ended. ABANDONED: the stores in the log are undone, the last first, each by putting back what the key had (a key
+// that was not there gets nil, and an append makes the array part shorter again: kLogAppend).
+void store_end(State& S, nfcr_Ctx& cx, const UnitMeta& m, bool abandoned) {
+  if (!m.stores) return;
+  S.tier->slog_busy = false;
+  if (!abandoned) return;
+  for (nfcr_i64 i = cx.logn; i-- > 0;) {
+    const nfcr_W* l = cx.log + 4 * i;
+    Table* t = reinterpret_cast<Table*>(l[0].i);
+    if (l[2].i == kLogAppend && l[1].i == static_cast<nfcr_i64>(t->asize)) {
+      --t->asize;
+      continue;
+    }
+    Value old;
+    std::memcpy(&old, &l[2], sizeof old);
+    t->set_int(S, l[1].i, old);
+  }
+  S.stats.tier_store_undone += static_cast<std::uint64_t>(cx.logn);
+  cx.logn = 0;
+}
+
 // A deeper recursion than the value stack of the interpreter could hold must be left to the interpreter, which reports it.
 bool stack_room(State& S, const UnitMeta& m) {
   long avail = static_cast<long>(S.stack_end - S.top);
@@ -3846,7 +4118,7 @@ void name_tier_sites(TierState* T, Version* v) {
 
 bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& out) {
   TierState* T = S.tier;
-  if (S.depth >= S.max_depth || !stack_room(S, v->meta)) {
+  if (S.depth >= S.max_depth || !stack_room(S, v->meta) || (v->meta.stores && T->slog_busy)) {
     ++S.stats.tier_bailouts;
     ++S.stats.tier_guard_misses;
     return false;
@@ -3871,16 +4143,22 @@ bool run_version(State& S, Version* v, Closure* cl, const nfcr_W* argv, Rets& ou
   cx.tgt = 0;
   cx.ncall = native_call;
   cx.host = &R;
+  store_begin(T, R, cx, v->meta, fvb, false);
   nfcr_W r;
   r.i = 0;
   int rc = v->run(&cx, argv, &r);
   ++v->runs;
   if (natives) end_native_run(S, R, rc != 0);
+  store_end(S, cx, v->meta, rc != 0);
   if (rc != 0) {
     ++v->aborts;
     ++S.stats.tier_aborts;
     ++S.stats.tier_bailouts;
     if (v->aborts >= 8 && v->aborts * 4 > v->runs) v->st = Version::Dead;  // it mostly fails: stop trying
+    if (R.log_full) {  // a call stores more than the log may hold: the function stays interpreted, and its loops are taken over
+      v->st = Version::Dead;
+      note(T, "a version is given up: %s", std::string("its stores do not fit the undo log"));
+    }
     return false;
   }
   commit(v->meta, clos, fvb);
@@ -4025,8 +4303,10 @@ void osr_request(State& S, TierProto* tp, TierLoop* tl, Frame& f, Node* loop, in
 
 // Runs the compiled loop V from the state ST: 1 when it ran to the end and the live locals are written back, 2 when it ran into a
 // `return` (the value is pushed on the frame's results), 0 when it did not run. Nothing is touched then: the compiled loop works on
-// copies, has no side effects, and the interpreter goes on from where it was.
-int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
+// copies and its stores into tables are undone, and the interpreter goes on from where it was. 3: the run was abandoned after a
+// checkpoint (a loop that stores into tables), and the interpreter goes on from there: the locals and the upvalues have the values
+// they had at the checkpoint, the stores made since are undone, and ST is the state of the loop then.
+int osr_run(State& S, Frame& f, Version* v, TierLoopState& st) {
   TierState* T = S.tier;
   std::size_t n = v->sig.size();
   std::vector<std::pair<Cell*, bool>>& extra = T->extrabuf;
@@ -4039,6 +4319,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   std::vector<Closure*>& clos = natives ? R.clos : T->closbuf;
   std::vector<nfcr_W>& fvb = natives ? R.fv : T->fvbuf;
   const char* why = S.depth >= S.max_depth ? "the depth" : !stack_room(S, v->meta) ? "the stack" : !(bind)(S, f.cl, v->meta, clos, fvb, &f, &extra, natives ? &R.nats : nullptr) ? "a binding" : nullptr;
+  if (!why && v->meta.stores && T->slog_busy) why = "the undo log";
   if (why) {
     ++S.stats.tier_osr_bailouts;
     ++v->runs;  // a guard that keeps failing (a cell reached in two ways, say) is given up like a run that keeps being abandoned
@@ -4073,28 +4354,48 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   cx.tgt = 0;
   cx.ncall = native_call;
   cx.host = &R;
+  store_begin(T, R, cx, v->meta, fvb, true);
   int rc = v->run(&cx, argv, out);  // 0: the loop ended, 1: the run was abandoned, 2: the function returned
   ++v->runs;
   if (natives) end_native_run(S, R, rc == 1);
+  store_end(S, cx, v->meta, rc == 1);
+  // The live locals get the values in W (also when the function returns: a closure may hold the cell of a local).
+  auto locals_back = [&](const nfcr_W* w) {
+    for (std::size_t k = 0; k < n; ++k) {
+      Value& x = v->in_cell[k] ? static_cast<Cell*>(f.base[v->in_slots[k]].o)->v : f.base[v->in_slots[k]];
+      switch (v->out_ty[k]) {
+        case Y_I: x = Value::integer(w[2 * k].i); break;
+        case Y_F: x = Value::number(w[2 * k].d); break;
+        case Y_B: x = Value::boolean(w[2 * k].i != 0); break;
+        case Y_T: break;  // a table: the loop cannot assign the local, and the frame holds it
+        default: x = w[2 * k + 1].i ? Value::number(w[2 * k].d) : Value::integer(w[2 * k].i); break;
+      }
+    }
+  };
   if (rc == 1) {
     ++v->aborts;
     ++S.stats.tier_osr_bailouts;
-    note(T, "loop: a run was abandoned%s", std::string());
+    note(T, "loop: a run was abandoned%s", std::string(R.ck ? " after a checkpoint" : ""));
     if (v->aborts >= 8 && v->aborts * 4 > v->runs) v->st = Version::Dead;
-    return 0;
+    if (R.log_full) {  // one iteration stores more than the log may hold: the loops inside it are taken over instead
+      v->st = Version::Dead;
+      note(T, "a loop's version is given up: %s", std::string("the stores of an iteration do not fit the undo log"));
+    }
+    if (!R.ck) return 0;
+    ++S.stats.tier_osr_resumes;
+    commit(v->meta, clos, T->ckfv);
+    locals_back(T->ckw);
+    if (st.kind == TierLoopState::FOR_INT) {
+      st.i = T->ckw[2 * n].i;
+      st.count = static_cast<std::uint64_t>(T->ckw[2 * n + 1].i);
+    } else if (st.kind == TierLoopState::FOR_FLT) {
+      st.d = T->ckw[2 * n].d;
+    }
+    return 3;
   }
   ++S.stats.tier_osr_runs;
   commit(v->meta, clos, fvb);
-  for (std::size_t k = 0; k < n; ++k) {  // also when the function returns: a closure may hold the cell of a local
-    Value& x = v->in_cell[k] ? static_cast<Cell*>(f.base[v->in_slots[k]].o)->v : f.base[v->in_slots[k]];
-    switch (v->out_ty[k]) {
-      case Y_I: x = Value::integer(out[2 * k].i); break;
-      case Y_F: x = Value::number(out[2 * k].d); break;
-      case Y_B: x = Value::boolean(out[2 * k].i != 0); break;
-      case Y_T: break;  // a table: the loop cannot assign the local, and the frame holds it
-      default: x = out[2 * k + 1].i ? Value::number(out[2 * k].d) : Value::integer(out[2 * k].i); break;
-    }
-  }
+  locals_back(out);
   if (rc != 2) return 1;
   switch (v->ret) {  // the function returns
     case Y_I: f.rets->push(Value::integer(out[2 * n].i)); break;
@@ -4350,13 +4651,20 @@ int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bo
     if (have_sig) {
       Version* v = find_osr_version(tl, sig, st.kind);
       if (v && v->st == Version::Ready) {
-        if (int r = osr_run(S, f, v, st)) return r;
+        int r = osr_run(S, f, v, st);
+        if (r == 1 || r == 2) return r;
         tl->blocked = true;  // abandoned, or a guard failed: the interpreter goes on, and does not try again at every edge
-        return 0;
+        return r;            // (3: from the checkpoint the run made, which is in ST)
       }
     }
   }
   if (edge && tl->edges >= tl->next_try && tl->vers.size() < kMaxVersions && !counting(T)) {
+    // A version for these types is there already (it is being built, was refused, failed or was given up, or its run has just been
+    // abandoned): the request would lower the loop only to find it.
+    if (tl->in_known && (have_sig || osr_signature(f, tl->in_slots, tl->in_cell, sig)) && find_osr_version(tl, sig, st.kind)) {
+      tl->edges = 0;
+      return 0;
+    }
     Proto* p = f.cl->proto;
     TierProto* tp = p->tier ? p->tier : new_tier_proto(S, p);
     osr_request(S, tp, tl, f, loop, st.kind);
@@ -4365,8 +4673,10 @@ int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bo
     if (tl->in_known && osr_signature(f, tl->in_slots, tl->in_cell, sig)) {
       Version* v = find_osr_version(tl, sig, st.kind);
       if (v && v->st == Version::Ready) {
-        if (int r = osr_run(S, f, v, st)) return r;
+        int r = osr_run(S, f, v, st);
+        if (r == 1 || r == 2) return r;
         tl->blocked = true;
+        return r;
       }
     }
   }
@@ -4391,6 +4701,8 @@ void tier_init_from_env(State& S) {
   if (const char* d = std::getenv("NFCAST_TIER_DIRECT")) o.direct = !(d[0] == '0' && !d[1]);
   if (const char* g = std::getenv("NFCAST_TIER_UPGRADE")) o.upgrade = !(g[0] == '0' && !g[1]);
   if (const char* x = std::getenv("NFCAST_TIER_IL_MAX")) o.il_max = static_cast<unsigned>(std::atol(x));
+  if (const char* x = std::getenv("NFCAST_TIER_STORE_LOG")) o.store_log = static_cast<unsigned>(std::atol(x));
+  if (const char* x = std::getenv("NFCAST_TIER_STORE_CKPT")) o.store_ckpt = static_cast<unsigned>(std::atol(x));
   S.enable_tier(o);
 }
 

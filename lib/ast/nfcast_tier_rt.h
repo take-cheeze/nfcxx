@@ -235,7 +235,22 @@ typedef struct nfcr_Ctx {
   // the unit's natives) with the arguments in A, two words each (the value, and its kind: 0 an integer, 1 a float, 2 a boolean),
   // and puts the result in R the same way. Nonzero: the run must be abandoned (the engine has kept what the native did).
   int (*ncall)(struct nfcr_Ctx* cx, nfcr_i64 k, const nfcr_W* a, nfcr_W* r);
-  void* host;          // the engine's, for ncall
+  void* host;          // the engine's, for ncall, tset and ckpt
+  // Stores into tables (docs/notes/ast.md, "Table stores in the C tier"). A store into the array part of a table without a metatable
+  // is made in place, after the element it replaces went into the undo log: four words, the table, the key and the two words of the
+  // old element. Every other store (a key outside the array part, a table with a metatable, a full log) is tset(cx, t, k, w, tag):
+  // the engine logs and makes it with the interpreter's Table::set_int, W and TAG being the payload and the tag of the new element.
+  // Nonzero: the run must be abandoned. The engine undoes what is in the log when a run is abandoned.
+  nfcr_W* log;
+  nfcr_i64 logn;       // entries in the log
+  nfcr_i64 logcap;     // entries it has room for
+  // A loop that was taken over makes a checkpoint at the top of an iteration once the log holds LOGCK entries: it puts the live
+  // locals (as at the end of the loop) and the state of a `for` into CK and calls ckpt(cx), which empties the log. A run that is
+  // abandoned after that goes on in the interpreter from the checkpoint.
+  nfcr_i64 logck;
+  nfcr_W* ck;
+  int (*tset)(struct nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k, nfcr_i64 w, nfcr_i64 tag);
+  void (*ckpt)(struct nfcr_Ctx* cx);
 } nfcr_Ctx;
 
 #endif  // NFCAST_TIER_RT_H
