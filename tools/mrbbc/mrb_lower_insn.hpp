@@ -2172,7 +2172,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
                    sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
           }
-          emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+          const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+          // the method found may be a native one or, for a module, another module's (a World's Kernel#sleep, called from a
+          // later module): the runtime's dispatch runs it, as the branches above run only this program's own
+          if ((g_module_mode || sh.native_names.count(name) != 0) && !shared_handled)
+            emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
           if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
           else emit_unwind_check(c);
           const std::string missing = c.fresh();
