@@ -522,6 +522,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (!members.empty()) {
         if (kwinit != 0) sh.struct_kwinit[{&irep, in.pc}] = kwinit;
         auto &site = sh.struct_sites[{&irep, in.pc}];
+        const auto pk = sh.struct_packed.find({&irep, in.pc});
+        const std::size_t pk_site = pk == sh.struct_packed.end() ? 0 : sh.packed_index.emplace(pk->first, sh.packed_index.size()).first->second;
+        long pk_end = 0;
+        std::size_t pk_at = 0;
         for (const std::string &m : members) {
           const int get = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -530,6 +534,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.methods.push_back(nullptr);
           sh.accessors[set] = {"@" + m, true};
           site.emplace_back(m, get, set);
+          sh.struct_acc.insert({get, set});
+          if (pk != sh.struct_packed.end()) {  // (the offsets are mrbbc_struct_pack's)
+            const int kind = pk->second.at(pk_at++);
+            const long size = packed_bytes(kind), off = (pk_end + size - 1) / size * size;
+            sh.packed_acc[get] = sh.packed_acc[set] = {pk_site, off, kind};
+            pk_end = off + size;
+          }
           sh.defined.insert(m);
           if (m == "freeze") sh.freeze_other = true;
           sh.defined.insert(m + "=");
@@ -932,7 +943,131 @@ std::string attr_fn(const Shared &sh, int m) {
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
 // function, whose shared mrbbc_getiv has no cell. The lookup chose the accessor and checked the count, as before; the
 // accessor's mrbbc_method_frame (an alias's owner taken) still runs.
+// PACKED_DIRECT: the packed member's accessor m on the object whose address is at argv, an instance of its class or of a
+// subclass: the bytes read or written in place, then a jump to done. What it leaves to the code after it, with nothing
+// changed: an instance that does not keep its bytes after its header (nslot is not 0), an f32, an Integer outside the small
+// range, a write to a frozen object, and a value the member does not take as it is.
+constexpr int kPkF32 = 8, kPkF64 = 9;
+constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+bool ivar_direct_on();
+bool packed_direct(const Shared &sh, int m) {
+  const auto it = sh.packed_acc.find(m);
+  return it != sh.packed_acc.end() && it->second.kind != kPkF32 && ivar_direct_on() && !g_shared_dispatch;
+}
+void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret, const std::string &argv, const std::string &val,
+                        bool give, const std::string &done) {
+  const auto &pk = sh.packed_acc.at(m);
+  const bool uns = pk.kind % 2 == 0;
+  const long bytes = packed_bytes(pk.kind);
+  const std::string pp = c.fresh(), o = c.fresh(), np = c.fresh(), ns = c.fresh(), own = c.fresh(), mp = c.fresh();
+  const auto let = [&](const std::string &r, const std::string &ty, const std::string &e) { c.line("(let " + r + " " + ty + " " + e + ")"); };
+  const auto shift = [](int n) { return " (const int " + std::to_string(n) + ")"; };
+  let(pp, "(ptr (ptr unsigned_char))", "(offset " + argv + " 0)");
+  let(o, "(ptr unsigned_char)", "(load (ptr unsigned_char) " + pp + ")");
+  let(np, "(ptr unsigned_char)", "(offset " + o + " " + num(kObjNslot) + ")");
+  let(ns, "unsigned_char", "(load unsigned_char " + np + ")");
+  let(own, "bool", "(eq unsigned_char " + ns + " (const unsigned_char 0))");
+  c.line("(if " + own + " (then");
+  const std::string ty = pk.kind == kPkF64 ? "double" : bytes == 1 ? "unsigned_char" : bytes == 2 ? "short" : bytes == 4 ? "int" : "long";
+  let(mp, "(ptr " + ty + ")", "(offset " + o + " " + num(kObjSlots + pk.off) + ")");
+  if (!sh.accessors.at(m).second) {
+    const std::string raw = c.fresh();
+    let(raw, ty, "(load " + ty + " " + mp + ")");
+    if (pk.kind == kPkF64) {
+      if (give) c.line(fret_give_ir(raw));
+      else c.line("(eval (call void &\"mrbbc_flt_box\" " + ret + " " + raw + "))");
+      c.line("(goto " + done + ")))");
+      return;
+    }
+    std::string v = raw;
+    if (bytes < 8) {
+      v = c.fresh();
+      let(v, "long", "(iconv long " + raw + ")");
+      if (bytes == 1 && !uns) {  // (a byte loads unsigned)
+        const std::string up = c.fresh(), down = c.fresh();
+        let(up, "long", "(wshl long " + v + shift(56) + ")");
+        let(down, "long", "(cshr long " + up + shift(56) + ")");
+        v = down;
+      } else if (bytes > 1 && uns) {
+        const std::string low = c.fresh();
+        let(low, "long", "(and long " + v + " (const long " + (bytes == 2 ? "65535" : "4294967295") + "))");
+        v = low;
+      }
+    } else {
+      // (the word's range: an Integer outside it is a Bignum. A u64 with its top bit set is negative here)
+      const std::string t = c.fresh(), in = c.fresh();
+      if (uns) let(t, "long", "(wadd long " + v + " (const long 0))");
+      else let(t, "long", "(wadd long " + v + " (const long 4611686018427387904))");
+      if (uns) let(in, "bool", "(lt.u long " + t + " (const long 4611686018427387904))");
+      else let(in, "bool", "(le.s long (const long 0) " + t + ")");
+      c.line("(if " + in + " (then");
+    }
+    const std::string two = c.fresh(), w = c.fresh(), dp = c.fresh();
+    let(two, "long", "(wshl long " + v + shift(1) + ")");
+    let(w, "long", "(or long " + two + " (const long 1))");
+    let(dp, "(ptr long)", "(offset " + ret + " 0)");
+    c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
+    c.line(bytes == 8 ? "))))" : "))");
+    return;
+  }
+  const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  let(fp, "(ptr unsigned_char)", "(offset " + o + " -" + std::to_string(kFlagsBeforeObject) + ")");
+  let(f, "unsigned_char", "(load unsigned_char " + fp + ")");
+  let(fm, "unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))");
+  let(thawed, "bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))");
+  c.line("(if " + thawed + " (then");
+  const std::string w = load_word(c, val);
+  if (pk.kind == kPkF64) {
+    const std::string d = c.fresh();
+    let(d, "double", "(i2f double (const long 0))");
+    const std::string is = word_flt(c, val, w, d);
+    c.line("(if " + is + " (then (store double " + mp + " " + d + ")");
+  } else {
+    const std::string is = word_is_int(c, w), i = c.fresh();
+    c.line("(if " + is + " (then");
+    let(i, "long", "(cshr long " + w + shift(1) + ")");
+    std::string in;
+    if (pk.kind != 7) {
+      in = c.fresh();
+      if (bytes == 8) {
+        let(in, "bool", "(le.s long (const long 0) " + i + ")");
+      } else {
+        std::string at = i;
+        const long long span = 1LL << (8 * bytes);
+        if (!uns) {
+          at = c.fresh();
+          let(at, "long", "(wadd long " + i + " (const long " + std::to_string(span / 2) + "))");
+        }
+        let(in, "bool", "(lt.u long " + at + " (const long " + std::to_string(span) + "))");
+      }
+      c.line("(if " + in + " (then");
+    }
+    std::string raw = i;
+    if (bytes < 8) {
+      raw = c.fresh();
+      let(raw, ty, "(iconv " + ty + " " + i + ")");
+    }
+    c.line("(store " + ty + " " + mp + " " + raw + ")");
+  }
+  const std::string dp = c.fresh();
+  let(dp, "(ptr long)", "(offset " + ret + " 0)");
+  c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
+  c.line(pk.kind == kPkF64 || pk.kind == 7 ? "))))))" : "))))))))");
+}
+
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
+  // (after a class test that failed the lookup found it on a subclass: rare, so the runtime's call alone)
+  if (packed_direct(sh, m) && !c.packed_tested) {
+    const std::string done = done_label(c), v = c.fresh();
+    c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+    if (sh.accessors.at(m).second) c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+    emit_packed_direct(c, sh, m, ret, argv, v, give && flt_inline(), done);
+    c.packed_tested = true;
+    emit_accessor_inline(c, sh, m, ret, argv, give);
+    c.packed_tested = false;
+    c.line("(label " + done + ")");
+    return;
+  }
   const auto &acc = sh.accessors.at(m);
   const std::string sym = sym_ns_arg(sh, acc.first);
   const std::string whole = attr_fn(sh, m);
@@ -1077,7 +1212,6 @@ bool fret_reader(Shared &sh, int m) {
 // in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
 // not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
 // mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
-constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
 std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
   const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
@@ -6482,6 +6616,27 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
   return arms;
 }
 
+// PACKED_DIRECT: the accessors of name that the exact instances of a Struct.packed class run, one a site of the program, when no
+// other method of the name can be found on one: every program method of the name is a Struct's accessor (no def, attr_* or
+// define_method of it, so no singleton method, module or reopened class has one), and RECV_GUARD's gates hold.
+std::vector<int> packed_guard_arms(const Shared &sh, const std::string &name, unsigned n) {
+  std::vector<int> arms;
+  if (sh.packed_acc.empty() || !g_recv_guards || !bindable_name(sh, name) || g_chain_unknown_global ||
+      g_binding.foreign_singletons.count(name) != 0 || sh.visibility_all || sh.visibility_names.count(name) != 0 ||
+      !sh.visibility_complex.empty())
+    return arms;
+  for (const auto &h : sh.hidden_methods)
+    if (h.second == name) return arms;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return arms;
+  for (const int m : std::set<int>(named->second.begin(), named->second.end())) {
+    if (sh.struct_acc.count(m) == 0) return {};
+    if (packed_direct(sh, m) && sh.accessors.at(m).second == (n == 1)) arms.push_back(m);
+  }
+  if (arms.size() > kGuardClasses) arms.clear();
+  return arms;
+}
+
 // The one program method of name every class a proven instance (kind fact) may be of finds, with those classes, or -1: an arm of
 // recv_guard_arms whose test the fact answers. The tests are the arms' own, without their limit.
 int proven_arm(const Shared &sh, int fact, const std::string &name, unsigned n, std::vector<std::string> &classes) {
@@ -6525,6 +6680,11 @@ std::string class_cell(Ctx &c, const std::string &cls) {
 }
 
 void class_cells_data(Shared &sh) {
+  if (!sh.packed_index.empty() && ivar_direct_on()) {  // (PACKED_DIRECT: the class each site made last, mrbbc_struct_pack_cell)
+    const std::string bytes = std::to_string(sh.packed_index.size() * g_pointer_bytes);
+    sh.data << "(global \"mrbbc_pkcls\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes
+            << " (static) (init (zero 0 " << bytes << ")))\n";
+  }
   if (g_binding.cells.empty()) return;
   const std::string bytes = std::to_string(g_binding.cells.size() * g_pointer_bytes);
   sh.data << "(global \"mrbbc_clsw\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes

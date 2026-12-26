@@ -552,6 +552,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              num(std::get<1>(members[m])) + ") (const long " + num(std::get<2>(members[m])) + ")))");
       c.line("(eval (call void &\"mrbbc_struct_pack\" " + c.reg(a) + " (const int " + num(pk->second[m]) + ")))");
     }
+    if (ivar_direct_on()) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset @\"mrbbc_pkcls\" " +
+             std::to_string(sh.packed_index.at({&c.irep, in.pc}) * g_pointer_bytes) + "))");
+      c.line("(eval (call void &\"mrbbc_struct_pack_cell\" " + c.reg(a) + " " + p + "))");
+    }
     return;
   }
   // (any other call of a `packed` the program does not define: the members and their types must be known here, as the
@@ -814,6 +820,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
       emit_arm(m, classes, sfx, true);
       g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
+  // PACKED_DIRECT: a member of a Struct.packed class: the receiver's class word tested for the class each site made, then the
+  // bytes in place. A receiver of another class, or an access the bytes alone do not do, takes the send as it was.
+  if (guard_site && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
+      (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
+    if (const std::vector<int> arms = packed_guard_arms(sh, name, n); !arms.empty()) {
+      const std::string word = obj_cls_word(c, c.reg(a)), done = done_label(c);
+      for (const int m : arms) {
+        const std::string p = c.fresh(), w = c.fresh(), eq = c.fresh();
+        c.line("(let " + p + " (ptr long) (offset @\"mrbbc_pkcls\" " + std::to_string(sh.packed_acc.at(m).site * g_pointer_bytes) + "))");
+        c.line("(let " + w + " long (load long " + p + "))");
+        c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+        c.line("(if " + eq + " (then");
+        esc_send_hook(c, "", name, a, n, m);
+        emit_packed_direct(c, sh, m, c.reg(a), c.reg(a), n == 1 ? c.reg(a + 1) : "", c.fret_acc && c.fret_name == name && flt_inline(), done);
+        c.line("))");
+      }
+      c.packed_tested = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "k", closed_blk);
+      c.packed_tested = false;
+      c.line("(label " + done + ")");
       return;
     }
   }

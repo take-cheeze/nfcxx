@@ -596,6 +596,22 @@ else
   fail=1
 fi
 
+# PACKED_DIRECT: a Struct.packed member read in place under a test of the class word its site stored (mrbbc_pkcls): the one
+# use of the table that stores the word, and one for each guarded send. A name another method of the program has takes no guard,
+# and an undef_method or an alias_method takes them all away.
+if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
+  packed_uses() {
+    "$MRBC" -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
+    shift
+    "$work/lower" --value=8 --pointer=8 "$@" "$work/packed_uses.rite" 2> /dev/null | grep -c '(offset @"mrbbc_pkcls"'
+  }
+  got="$(packed_uses packed_direct_names) $(packed_uses packed_direct_names --no-recv-guards) $(packed_uses packed_direct_undef)"
+  if [ "$got" != "2 1 1" ] || ! [ "$(packed_uses packed_direct)" -gt "$(packed_uses packed_direct --no-recv-guards)" ]; then
+    echo "FAIL packed direct: uses of the packed classes' words [$got], expected 2 1 1, and more with guards in packed_direct"
+    fail=1
+  fi
+fi
+
 if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&

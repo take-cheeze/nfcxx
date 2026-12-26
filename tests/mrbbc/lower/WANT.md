@@ -160,6 +160,6 @@ The rterr/ programs whose .want is a conversion, frozen, index, shift, fiber or 
 nil_range, ensure_int, fiber_exception, fiber_transfer_errors, join_mruby_coercion, kwsplat_empty and local_jump_error_rescue are CRuby's runs (its `__to_int` and `&nil` lines aside).
 join_strs has CRuby's error message, and range_values its `(nil..nil)`; the rest of both is the pinned mruby's (sizes count bytes there).
 core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#inspect answers "[...]" to a super in inspect, and its Array subclass takes no instance variable).
-packed_struct, packed_struct_mixed and rterr/packed_struct_ivar_set use `Struct.packed`, an extension of mrbbc no Ruby has
-(docs/notes/mrbbc-packed-struct.md): the two value programs are CRuby's run with `tools/mrbbc/packed_struct.rb` loaded (its
+packed_struct, packed_struct_mixed, packed_direct, packed_direct_names, packed_direct_undef and rterr/packed_struct_ivar_set use `Struct.packed`, an extension of mrbbc no Ruby has
+(docs/notes/mrbbc-packed-struct.md): the value programs are CRuby's run with `tools/mrbbc/packed_struct.rb` loaded (its
 definition of the method), and the error is the closed world's NotImplementedError.

@@ -567,7 +567,7 @@ typedef struct MConst {
 /* PACKED_STRUCT (mrbrt.c): the byte layout of the members of a Struct.packed class: member i (the ivar key smembers[i], its
  * symbol) is the bytes of its type (MRBBC_PK_*) at off; size is the bytes of an instance's members, a multiple of align. */
 typedef struct PkField { const char *ivar; long sym; uint32_t off; uint8_t kind; } PkField;
-typedef struct PkLayout { long n; uint32_t end, size, align; PkField f[]; } PkLayout;
+typedef struct PkLayout { struct MClass **cell; /* the lowered code's word of the class, or NULL */ long n; uint32_t end, size, align; PkField f[]; } PkLayout;
 /* The parts of a class few classes have: written through cls_x, which makes the record, and read through cls_xr, which gives
  * an empty one while there is none. */
 typedef struct MClassX {

@@ -551,6 +551,12 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> struct_kwinit;  // the ones with keyword_init: (struct_names)
   // PACKED_STRUCT: the Struct.packed sites (packed_names), which are struct_sites too: each member's type code
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<int>> struct_packed;
+  // PACKED_DIRECT: a packed member's accessor (its method number): its site's index in mrbbc_pkcls (packed_index), the member's
+  // offset in the bytes and its type code
+  struct PackedMember { std::size_t site; long off; int kind; };
+  std::map<int, PackedMember> packed_acc;
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> packed_index;
+  std::set<int> struct_acc;  // the accessors of every struct_sites site
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
@@ -998,6 +1004,7 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
@@ -4952,6 +4959,7 @@ int packed_kind(const std::string &type) {
     if (type == kinds[k]) return k;
   return -1;
 }
+long packed_bytes(int kind) { return kind == 8 ? 4 : kind == 9 ? 8 : 1L << (kind / 2); }
 std::vector<std::string> packed_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
                                       std::vector<int> *kinds = nullptr) {
   const mrb::Insn &in = insns[i];

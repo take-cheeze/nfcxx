@@ -40,10 +40,29 @@ them, as it does for `Struct.new(:a, :b)` (`packed_names` in `mrb_lower.cpp`, a 
 (`tests/mrbbc/lower/err/packed_struct_computed.rb`, `packed_struct_type.rb`). A program's own `packed`, `to_bytes` or
 `from_bytes` method stays the program's.
 
-No new static rule binds anything: a member's accessor is an ordinary Struct accessor, and every read and write reaches the
+A member's accessor is an ordinary Struct accessor, and a read or write that is not made in place (below) reaches the
 runtime's instance variable calls, which test the receiver. `tests/mrbbc/lower/packed_struct_mixed.rb` runs one call site
 with packed instances, plain Struct instances and `attr_accessor` objects in turn, a redefined reader, a writer reached
 through `public_send`, and reflection.
+
+## Reads and writes in place (PACKED_DIRECT)
+
+With 8-byte values and pointers the lowered code reads and writes a member's bytes itself (`emit_packed_direct`), in two places:
+
+- **At the call, before any lookup.** The receiver's class word is compared with the class the `Struct.packed` site made
+  (`mrbbc_pkcls`, one word a site, stored by `mrbbc_struct_pack_cell` and cleared when the class is freed). A match means an
+  exact instance, whose accessor is known only if nothing else can answer the name, so `packed_guard_arms` asks for all of it:
+  every method of the name in the program is a Struct's accessor (no `def`, `attr_*` or singleton method anywhere), no
+  visibility declaration names it, and RECV_GUARD's gates hold (no alias, `undef_method`, `prepend`, `extend`, `define_method`
+  or refinement). Up to four packed classes may share a name. `--no-recv-guards` turns it off.
+- **After the lookup.** The method number found is the member's accessor, so the receiver has the member at its offset whatever
+  its class is; this serves subclasses and the programs the gates above refuse.
+
+Both leave the access to the runtime when an instance's bytes do not follow its header (`nslot` is not 0), for an `f32`, for an
+Integer outside the small range, for a write to a frozen instance, and for a value the member does not take as it is.
+`--no-ic`, `--no-ivar-direct`, `--shared-dispatch`, module mode and the other value layouts use the runtime's calls only.
+`tests/mrbbc/lower/packed_direct.rb` has the static path; `packed_direct_names.rb` and `packed_direct_undef.rb` break its
+assumption, and `run.sh` counts the class tests in all three.
 
 ## How the runtime keeps it
 
@@ -65,16 +84,17 @@ through `public_send`, and reflection.
 
 | | time | peak memory |
 |---|---|---|
-| `Struct.new` | 5.2 s | 281 MB |
-| `Struct.packed` | 5.1 s | 151 MB |
+| `Struct.new` | 5.4 s | 281 MB |
+| `Struct.packed`, `--no-recv-guards` | 2.8 s | 151 MB |
+| `Struct.packed` | 1.8 s | 151 MB |
 
 ## Not done
 
-- A direct load or store in the lowered code where the receiver's class is proven. Today every member access is a call of
-  the runtime; that is what would make it faster than a plain Struct, not only smaller.
 - A packed Array of records in one buffer, and a view over a String's bytes without a copy.
 - A byte order other than the host's, and members that are byte arrays or nested records.
 - A world image of a program with a packed class is refused (NotImplementedError when the image is written): the image has
   no form for the layout or the bytes.
 - Under `MRBBC_GC_MMTK` a member read that makes an object can collect while the Struct code holds unrooted values (MMTk
   starts its own collections); the default collector does not.
+- A method of a packed class that names `@member` itself reads the member, as in a plain Struct class of mrbbc; in CRuby it is a
+  separate instance variable.

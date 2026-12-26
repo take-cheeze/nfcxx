@@ -1614,6 +1614,7 @@ void mrbbc_struct_named(const MV *cls, const MV *name);
 enum { MRBBC_PK_U8, MRBBC_PK_I8, MRBBC_PK_U16, MRBBC_PK_I16, MRBBC_PK_U32, MRBBC_PK_I32, MRBBC_PK_U64, MRBBC_PK_I64,
        MRBBC_PK_F32, MRBBC_PK_F64 };
 void mrbbc_struct_pack(const MV *cls, int kind);
+void mrbbc_struct_pack_cell(const MV *cls, void *cell);
 /* dst = recv.to_bytes: a binary String of the bytes of a packed instance's members (the layout's size, padding 0).
  * dst = argv[0].from_bytes(argv[1][, argv[2]]): a new instance of the packed class whose members are the bytes of the
  * String at the offset (0 without one); ArgumentError when the String is shorter. initialize does not run. */

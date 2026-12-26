@@ -5497,6 +5497,7 @@ static void inherit_members(MClass *c, const MClass *sup) {
     x->pk = malloc(bytes);
     if (x->pk == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     memcpy(x->pk, l, bytes);
+    x->pk->cell = NULL; /* (its own class's word) */
     c->is_packed = 1;
   }
 }
@@ -8283,8 +8284,20 @@ void mrbbc_struct_pack(const MV *cls, int kind) {
   l->size = (l->end + l->align - 1) / l->align * l->align;
   l->n = n + 1;
   x->pk = l;
+  l->cell = NULL;
   c->is_packed = 1;
 }
+/* PACKED_DIRECT: the class at cls is complete: its address goes to the site's word, which the lowered code compares with a
+ * receiver's class before it reads the bytes itself (mrb_lower.cpp's emit_packed_direct). The word is 0 again once the class is freed. */
+void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
+  MClass *c = cls_of(cls);
+  cls_x(c)->pk->cell = cell;
+  *(MClass **)cell = c;
+}
+#if UINTPTR_MAX > 0xffffffffu
+/* (the lowered code's kObjNslot and kObjSlots: the bytes are at o + 1) */
+typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 ? 1 : -1];
+#endif
 
 /* dst = the member f of the packed object self (dst may be self). A Float, and an Integer outside the small range, is a
  * new object: it is made without collecting (the next allocation collects), as ary_flt_seen makes its boxes, because the
@@ -38897,6 +38910,7 @@ static void free_object(GCHdr *h) {
       if (((MClass *)p)->x != NULL) {
         MClassX *x = ((MClass *)p)->x;
         free((void *)x->smembers);
+        if (x->pk != NULL && x->pk->cell != NULL && *x->pk->cell == (MClass *)p) *x->pk->cell = NULL;
         free(x->pk);
         free(x->incs);
         free(x->pres);
