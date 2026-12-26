@@ -18,6 +18,10 @@
 # at a key inside the array part, stores and nils at keys of the hash part), read elements in conditions and into sums, and take
 # lengths: the machine-code tier makes those stores through the interpreter's own routine, with a safe point at the loop edges.
 # Off by default, and drawn last, so that a seed gives the program it always gave.
+# FUZZ_CTORS=1 adds, after those, functions whose loops make tables (constructors with positional and keyed items, in locals of
+# the loop, in a local of the function, and as elements of an array), read and write their elements and fields, and read records
+# out of an array into a local: the machine-code tier makes the tables through the interpreter's constructor and keeps each in a
+# frame slot (docs/notes/ast.md, "Tables made in the loop", "Fields"). Off by default, and drawn after the tables.
 
 # Seeded draws: mruby-random's Random, seeded by SEED. The helpers keep the names the generator calls.
 class Rng
@@ -463,7 +467,7 @@ end
 
 def seg_loop(env, ret, indent, tab = false)
   # A loop statement for an on-stack-replacement segment: the kind and the counts vary, the body is random. TAB: statements on the
-  # tables of a table segment come before and after it (tab_stmt).
+  # tables of a table segment come before and after it (tab_stmt; ctor_stmt when TAB is :ctor).
   pad = '  ' * indent
   e2 = env.dup
   v = fresh('c')
@@ -475,14 +479,14 @@ def seg_loop(env, ret, indent, tab = false)
   end
   if tab
     parts = []
-    RND.choice([1, 2, 3]).times { parts << tab_stmt(e2, pad + '  ') }
+    RND.choice([1, 2, 3]).times { parts << (tab == :ctor ? ctor_stmt(e2, pad + '  ') : tab_stmt(e2, pad + '  ')) }
     if RND.random < 0.4
       parts << gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([1, 2]))
     else
       vs = e2.keys.select { |x| e2[x] == 'i' && x != v && x != 'a' && x != 'b' }
       parts << format('%s  %s = %s', pad, RND.choice(vs), tab_expr(e2, 'i', 2)) unless vs.empty?
     end
-    RND.choice([0, 1, 2]).times { parts << tab_stmt(e2, pad + '  ') }
+    RND.choice([0, 1, 2]).times { parts << (tab == :ctor ? ctor_stmt(e2, pad + '  ') : tab_stmt(e2, pad + '  ')) }
     body = parts.join("\n")
   else
     body = gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([2, 3, 4]))
@@ -619,6 +623,64 @@ def gen_tab_segment(idx)
   [name, lines.join("\n")]
 end
 
+CTORS = ENV['FUZZ_CTORS'] == '1'
+
+# One statement on the tables of a constructor segment. `ps` is an array of records {x = integer, y = float, integer}, never
+# empty; `rec` is one such record and `cur` another, which the loop assigns; `tf` (a float) and `tn` (an integer) take the sums.
+# The other tables are locals of the statement.
+def ctor_stmt(env, pad)
+  ex = lambda { |t| tab_expr(env, t, 2) }
+  kp = lambda { format('(%s) %% #ps + 1', ex.call('i')) }
+  rc = lambda { format('{x = %s, y = %s, %s}', ex.call('i'), ex.call('f'), ex.call('i')) }
+  k = RND.random
+  if k < 0.12
+    return format('%sdo local p = {%s, %s, %s} p[%s] = p[1] + %s tn = tn + p[1] + p[3] tf = tf + p[2] end', pad, ex.call('i'), ex.call('f'), ex.call('i'),
+                  RND.choice(['1', '3']), ex.call('i'))
+  end
+  return format('%sps[#ps + 1] = %s', pad, rc.call) if k < 0.2
+  return format('%sps[%s] = %s', pad, kp.call, RND.random < 0.3 ? 'cur' : rc.call) if k < 0.28
+  if k < 0.4
+    return format('%sdo local p = ps[%s] p.x = p.x + %s p.y = p.y * 0.5 + %s tf = tf + p.y tn = tn + p[1] end', pad, kp.call, ex.call('i'), ex.call('f'))
+  end
+  return format('%srec.x = rec.x + %s', pad, ex.call('i')) if k < 0.46
+  return format('%srec.y = rec.y * 0.25 + %s', pad, ex.call('f')) if k < 0.52
+  return format('%sps[%s].y = %s', pad, kp.call, ex.call('f')) if k < 0.58
+  return format('%stn = tn + ps[%s].x', pad, kp.call) if k < 0.64
+  if k < 0.72
+    return format('%sdo local q = {} q[1] = %s q[2] = %s q[#q + 1] = q[1] tn = tn + #q + q[3] tf = tf + q[2] end', pad, ex.call('i'), ex.call('f'))
+  end
+  return format('%sif rec.x > %s then rec.n = (rec.n or 0) + 1 cur = rec end', pad, ex.call('i')) if k < 0.78
+  return format('%scur = %s', pad, rc.call) if k < 0.86
+  return format('%stf = tf + cur.y + cur[1]', pad) if k < 0.9
+  if k < 0.96
+    return format('%sdo local p = {a = %s, b = %s, %s} p.c = p.a + p[1] tn = tn + p.c tf = tf + p.b end', pad, ex.call('i'), ex.call('f'), ex.call('i'))
+  end
+  format('%sdo local p = cur local q = {p, rec, %s} tn = tn + #q + q[3] + q[1].x tf = tf + q[2].y end', pad, ex.call('i'))
+end
+
+def gen_ctor_segment(idx)
+  # A function whose loops make tables (see ctor_stmt), called three times: its results are the count of records, the sums of
+  # their fields read back in order, and its locals.
+  name = format('cseg%d', idx)
+  CUR_LEVEL[0] = 99
+  BUDGET[0] = 2
+  SELF_BUDGET[0] = 0
+  env = { 'a' => RND.choice(['i', 'f']), 'b' => RND.choice(['i', 'f']) }
+  lines = ['local function ' + name + '(a, b)', '  local ps, rec, cur = {{x = 1, y = 0.5, 2}}, {x = 3, y = 1.5, 4}, {x = 5, y = 2.5, 6}', '  local tf, tn = 0.0, 0']
+  RND.choice([1, 2]).times do
+    t = RND.choice(['i', 'f'])
+    n = fresh('s')
+    lines << format('  local %s = %s', n, tab_expr(env, t, 2))
+    env[n] = t
+  end
+  RND.choice([1, 2, 2, 3]).times { lines << seg_loop(env, nil, 1, :ctor) }
+  lines << '  local rx, ry = 0, 0.0'
+  lines << '  for k = 1, #ps do local p = ps[k] rx = rx + p.x + p[1] ry = ry + p.y end'
+  lines << ('  return #ps, rx, ry, tn, tf, rec.x, rec.y, rec.n, cur.x, cur.y, cur[1], ' + env.keys.join(', '))
+  lines << 'end'
+  [name, lines.join("\n")]
+end
+
 def mutate_ups
   u, t = RND.choice(UPS)
   t = RND.choice(['i', 'f', 'b']) if RND.random < 0.15  # a different type: the compiled code assumed the old one
@@ -671,6 +733,15 @@ if TABLES
     out << text
     3.times do
       out << format('show("%s", pcall(%s, %s, %s))', name, name, arg_for(RND.choice(['i', 'f']), false), arg_for(RND.choice(['i', 'f']), false))  # (a kind the function was not written for is fine: the loops are compiled for what they find)
+    end
+  end
+end
+if CTORS
+  RND.choice([1, 2, 3]).times do |i|
+    name, text = gen_ctor_segment(i)
+    out << text
+    3.times do
+      out << format('show("%s", pcall(%s, %s, %s))', name, name, arg_for(RND.choice(['i', 'f']), false), arg_for(RND.choice(['i', 'f']), false))
     end
   end
 end

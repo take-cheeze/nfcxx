@@ -532,9 +532,11 @@ void cond_jump(BcRun& r, bool cond, const L::Insn& i) {
 // An arithmetic instruction with an immediate or a constant: the MMBINI or MMBINK after it (MM) gives the operator, the operand
 // register (A) and the order the metamethod sees (k: the operands were swapped, as Lua does for a commutative operator whose
 // constant comes first); the number is the same either way. Lua writes `a - 1` as ADDI with -1, so the operator is MM's.
-Value arith_mm(BcRun& r, const L::Insn& mm, const Value& imm, Node* nreg) {
+// But for a number less zero it is the addition ADDI makes: -0.0 - 0 is 0.0 (Node::sub_zero, the same in a program from source).
+Value arith_mm(BcRun& r, const L::Insn& mm, const Value& imm, Node* nreg, bool addi = false) {
   Value a = rd(r.R, mm.A());
   int op = tm_to_arith(static_cast<int>(mm.C()));
+  if (addi && op == AR_SUB && imm.i == 0 && a.t == T_FLT) op = AR_ADD;
   return mm.k() ? bc_arith(r.S, op, imm, a, nullptr, nreg) : bc_arith(r.S, op, a, imm, nreg, nullptr);
 }
 
@@ -709,7 +711,7 @@ Value arith_mm(BcRun& r, const L::Insn& mm, const Value& imm, Node* nreg) {
     case L::SHRI:
     case L::SHLI: {
       const L::Insn mm = code[pc];
-      wr(R, A, arith_mm(r, mm, Value::integer(mm.sB()), op_name(r, 0, mm.A(), false)));
+      wr(R, A, arith_mm(r, mm, Value::integer(mm.sB()), op_name(r, 0, mm.A(), false), i.op() == L::ADDI));
       ++pc;
       break;
     }
