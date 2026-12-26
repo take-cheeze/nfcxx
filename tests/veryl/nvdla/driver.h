@@ -18,20 +18,26 @@ struct Layer {
     // The sum of two tensors of the same shape, each times a weight: a depthwise kernel of two rows, the first in one of them and the second
     // in the other. depthwise is set, c == k and all of the kernel's size and stride 1. A kernel's weights are two atoms.
     bool sum;
+    // All kernels have the same weights, as a pooling has (depthwise, of 1): a part's are those of the first, which alone are loaded.
+    bool pool;
+    bool shared() const { return pool && depthwise && k % 8 == 0; }
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
     int pixels() const { return image ? 8 / c : 1; }
     int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : surfaces(); } // that a step's kernel row or column needs
     int surfaces() const { return (c + 7) / 8; }
-    int columns() const { return image ? 1 : kw; }                                    // steps along a kernel's row, for each of them
+    // conv.cpp's: a step for each row of a depthwise kernel of 3x3, and a sum for each column of the input from the kernel's last one on.
+    bool slide() const { return KERNELS == 4 && depthwise && !max && !sum && kw == 3 && kh == 3; }
+    int sums() const { return slide() ? (ow() - 1) * sx + 3 : ow(); }                 // of a line of the output
+    int columns() const { return image || slide() ? 1 : kw; }                         // steps along a kernel's row, for each of them
     int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
     int taps() const { return columns() * rows() * atoms(); } // steps of a sum
-    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out, but of no image. A row of
-    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, their 8 weights and nothing
-    // behind them that is used. Without wide a row's second half is not used.
-    bool wide() const { return KERNELS == 4 && !image && taps() > 1; }
+    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out. A row of
+    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, its weight and 7 of 0
+    // (with slide the row's three, the last column first, and 5). Without wide a row's second half is not used.
+    bool wide() const { return KERNELS == 4 && taps() > 1; }
     int at_once() const { return wide() ? 8 : KERNELS; }
     int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
     int kernel_bytes() const { return taps() * (ROW / at_once()); }
@@ -46,7 +52,7 @@ struct Layer {
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
     // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s`: false for none, which has to be 0.
     bool weight_at(int group, int slot, int a, int s, int b, int &column, int &channel) const {
-        if (wide() && depthwise) return column = s, channel = slot + b, slot == group && channel < k;
+        if (wide() && depthwise) return column = slide() ? 2 - b : s, channel = slot, slot < k && b < (slide() ? 3 : 1);
         const int n = kernel_of(group, slot);
         if (n < 0 || n >= k) return false;
         if (depthwise) return column = s, channel = n, b == n % 8;
@@ -64,19 +70,29 @@ struct Plan {
     // stored.
     int wait = 2;
     bool half_feature = false;
+    // With wait 0: a run that loads weights waits as with 1, so these and the operands need no half of their memories, and a part of the
+    // kernels may fill them. The runs behind it in the part load only their input, beside the one before.
+    bool weights_wait = false;
 };
 
-// The quickest, by an estimate.
+// The quickest, by an estimate: of the copies a word takes 9/8 of a cycle to load or store, as measured (the SDRAM's rows and
+// refreshes, and where a block begins). A run's loads go on while the run before computes, and its stores while the next one does, by `wait`;
+// what the first loads and the last stores has nothing beside it, so fewer runs than the memories allow are not always quicker, and the
+// lines of a strip are halved while that helps.
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
-    const long steps = (long)l.kernels() / l.at_once() * ow * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long steps = (long)l.kernels() / l.at_once() * l.sums() * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const bool resident = l.weights_fit() || l.shared(), by_strip = resident && !l.depthwise; // prepare()'s
+    const int jump = l.w * l.h < 128 ? l.w * l.h / 16 : 8; // cycles from a block of the input to the next: few if both are in a row of the SDRAM
     Plan best;
     long least = 0;
-    for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 4; mode++) {
-        const bool half = mode == 0, overlap = mode < 2;
+    for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 5; mode++) {
+        const bool apart = mode == 4, half = mode == 0 || apart, overlap = mode < 2 || apart; // apart: weights_wait
         const long parts = (l.k + k - 1) / k;
-        if (overlap && parts > 1 && (k > OPERANDS / 4 || (!l.weights_fit() && k * l.kernel_bytes() > WEIGHTS / 2))) continue;
+        const long weights = (l.shared() ? k : l.kernels()) * l.kernel_bytes() / 4;
+        if (apart && (resident || parts == 1)) continue;
+        if (overlap && !apart && parts > 1 && (k > OPERANDS / 4 || (!resident && k * l.kernel_bytes() > WEIGHTS / 2))) continue;
         const int in_lines = (half ? FEATURES / 2 : FEATURES) / l.line_bytes(k);
         int by_input = l.h <= in_lines ? oh : in_lines < l.kh ? 0 : (in_lines - l.kh) / l.sy + 1;
         if (l.image && l.line() * l.c > 1023) by_input = 0; // the registers of the window
@@ -84,17 +100,33 @@ inline Plan plan(const Layer &l) {
         int lines = (mode < 3 ? OUTS / 2 : OUTS) / (ow * k);
         if (lines > by_input) lines = by_input;
         if (lines > oh) lines = oh;
-        if (lines == 0) continue;
-        const long strips = (oh + lines - 1) / lines, runs = parts * strips;
-        if (mode == 1 && (strips > 1 || (l.depthwise && parts > 1))) continue; // the input would not stay
-        const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
-        const long loads = (strips == 1 || l.depthwise || l.weights_fit() ? 1 : parts) * (l.h + again) * line_cost * (l.sum ? 2 : 1) +
-                           l.kernels() * l.kernel_bytes() / 4 + runs * (50 + 8 * l.atoms());
-        const long stores = outputs + runs * (30 + k), computing = steps + runs * 20, copies = loads + stores;
-        const long cost = overlap     ? (copies > computing ? copies : computing) + (copies + computing) / runs
-                          : mode == 2 ? loads + (stores > computing ? stores : computing) + stores / runs
-                                      : copies + computing + runs * 100;
-        if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, least = cost;
+        for (long before = 0; lines > 0; lines = (lines + 1) / 2) {
+            const long strips = (oh + lines - 1) / lines, runs = parts * strips;
+            if (mode == 1 && (strips > 1 || (l.depthwise && parts > 1))) break; // the input would not stay
+            if (apart && strips == 1) { // every run would wait
+                if (lines == 1) break;
+                continue;
+            }
+            const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
+            const long times = strips == 1 || l.depthwise || resident ? 1 : parts;               // the input is loaded
+            long input = times * (l.h + again) * line_cost * (l.sum ? 2 : 1);
+            if (!l.image) input += input / 8; // an image's bytes come one a cycle
+            const long once = mode == 1 ? input : 0; // before the first run
+            const long loads = input - once + weights * 9 / 8 + runs * (50 + jump * l.atoms());
+            const long stores = outputs * 9 / 8 + runs * (30 + k), computing = steps + runs * 20;
+            // Of a run, or with by_strip of a strip's first, which alone loads the input.
+            const long groups = by_strip && mode != 1 ? strips : runs, others = runs / groups - 1;
+            const long load = loads / groups, store = stores / runs, compute = computing / runs;
+            const long both = load + store, longer = compute > store ? compute : store;
+            const long alone = weights * 9 / 8 / parts, beside = (loads - weights * 9 / 8) / runs + store; // a part's weights; a run's other copies
+            const long cost = apart       ? parts * (alone + beside + strips * (compute > beside ? compute : beside)) + store
+                              : overlap   ? once + groups * ((compute > both ? compute : both) + others * longer) + load + store
+                              : mode == 2 ? groups * (load + longer + others * longer) + store
+                                          : loads + stores + computing + runs * 100;
+            if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, best.weights_wait = apart, least = cost;
+            if (lines == 1 || (before && cost >= before)) break;
+            before = cost;
+        }
     }
     return best;
 }
@@ -112,7 +144,8 @@ struct Ran {
     X(arg_kw, ARG_KW) X(arg_kh, ARG_KH) X(arg_sx, ARG_SX) X(arg_sy, ARG_SY) X(arg_left, ARG_LEFT) X(arg_top, ARG_TOP) X(arg_ow, ARG_OW) \
     X(arg_oh, ARG_OH) X(arg_out_surface, ARG_OUT_SURFACE) X(arg_pad, ARG_PAD) X(arg_clip, ARG_CLIP) X(arg_bias_shift, ARG_BIAS_SHIFT) \
     X(arg_shift, ARG_SHIFT) X(arg_relu, ARG_RELU) X(arg_weight_row, ARG_WEIGHT_ROW) X(arg_depthwise, ARG_DEPTHWISE) X(arg_max, ARG_MAX) \
-    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
+    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) \
+    X(arg_slide, ARG_SLIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
     X(dma_feature_more, DMA_FEATURE_MORE) X(dma_feature_stride, DMA_FEATURE_STRIDE) X(dma_feature_window, DMA_FEATURE_WINDOW) \
     X(dma_feature_line, DMA_FEATURE_LINE) X(dma_weight_base, DMA_WEIGHT_BASE) X(dma_weight_load, DMA_WEIGHT_LOAD) \
     X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
@@ -150,7 +183,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == 47 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == 48 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -179,9 +212,9 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
              bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr) {
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
     Run r = {};
-    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.sx, r.arg_sy = l.sy;
+    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
     r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
-    r.arg_ow = ow, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
+    r.arg_ow = l.sums(), r.arg_slide = l.slide() ? l.sx : 0, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
     r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
@@ -198,6 +231,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / ROW : 0);
         r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : k * l.kernel_bytes()));
         r.dma_weight_load = kept ? (i == 0 ? load : 0) : resident ? (i == 0 ? kernels * l.kernel_bytes() : 0) : strip == 0 ? count * l.kernel_bytes() : 0;
+        if (l.shared() && !kept) r.arg_weight_row = 0, r.dma_weight_base = (uint32_t)weight, r.dma_weight_load = i == 0 ? count * l.kernel_bytes() : 0;
         r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = i == 0 || (by_strip ? parts > 1 : strip == 0) ? count * 4 : 0;
         r.dma_out_more = (count + 7) / 8 - 1;
         if (l.depthwise) r.dma_feature_more = r.dma_out_more;
@@ -220,14 +254,14 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         // Where things are in the module's memories: what is copied goes into the half that the run before does not use.
         const bool swap = p.wait == 0 && i > 0;
         if (swap && p.half_feature && r.dma_feature_load) in_half ^= 1;
-        if (swap && r.dma_weight_load) weight_half ^= 1;
-        if (swap && r.dma_operand_load) operand_half ^= 1;
+        if (swap && r.dma_weight_load && !p.weights_wait) weight_half ^= 1;
+        if (swap && r.dma_operand_load && !p.weights_wait) operand_half ^= 1;
         if (p.wait < 2 && i > 0) out_half ^= 1;
         r.dma_feature_at = in_half * (FEATURES / 8), r.arg_corner += in_half * (FEATURES / 16);
         r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / ROW);
         r.dma_operand_at = r.arg_first_kernel = operand_half * (OPERANDS / 4);
         r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
-        r.dma_wait = i == 0 ? 2 : p.wait; // the first may need what the layer before stores last
+        r.dma_wait = i == 0 ? 2 : p.weights_wait && r.dma_weight_load ? 1 : p.wait; // the first may need what the layer before stores last
         to_run(r);
     }
 }

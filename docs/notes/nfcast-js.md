@@ -213,6 +213,8 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   function with nothing to set up but its frame is made in the loop.
 - `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
   formula evaluated again is only run.
+- `SCRIPT_CACHE`: `State::exec`, an indirect `eval` and `Function` keep the code of the last 64 short sources, by realm and
+  file name; a probe the host runs every frame is compiled once.
 - `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
   search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
   `match`, `replace`, `split`, `search` and `test` run in one native call each. `SPAN`: a loop over one character

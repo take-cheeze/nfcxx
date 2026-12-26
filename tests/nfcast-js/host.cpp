@@ -37,6 +37,42 @@ static std::string show(State& S, const Result& r) {
 
 static std::string run(State& S, const char* src) { return show(S, S.exec(src, "host.js")); }
 
+// SCRIPT_CACHE: a source run again is not compiled again, and nothing but the time it takes may show it.
+static void test_repeated_scripts() {
+  State S;
+  setup(S);
+  for (int i = 0; i < 3; i++) {
+    CHECK(run(S, "n = typeof n === 'undefined' ? 1 : n + 1") == std::to_string(i + 1), "runs each time");
+    CHECK(run(S, "/a/g.lastIndex += 1") == "1", "a new RegExp each time");
+    CHECK(run(S, "made = typeof made === 'undefined' ? [] : made; made.push(function () {}); made[made.length - 1] !== made[made.length - 2]") == "true", "a new closure");
+    CHECK(run(S, "strs = typeof strs === 'undefined' ? [] : strs; strs.push((function (t) { return t })`x`); strs[strs.length - 1] !== strs[strs.length - 2]") == "true",
+          "a new strings array");
+    CHECK(run(S, "K0 = typeof K1 === 'undefined' ? null : K1; K1 = class { #p = 1; static has(o) { return #p in o } }; K0 && K0.has(new K1)") == (i ? "false" : "null"),
+          "a private name of its own");
+    CHECK(run(S, "(0, eval)('var fromEval = 1; fromEval')") == "1", "indirect eval");
+    CHECK(run(S, "var fromEval = 1; fromEval") == "1", "the same text as a script");
+    CHECK(run(S, i ? "delete globalThis.once" : "globalThis.once = 1") == (i ? "true" : "1") && run(S, "typeof once") == (i ? "undefined" : "number"), "a global that went away");
+  }
+  CHECK(run(S, "let single = 1; single") == "1", "let");
+  CHECK(run(S, "let single = 1; single").rfind("!SyntaxError", 0) == 0, "let twice: %s", run(S, "let single = 1; single").c_str());
+  Result a = S.exec("null.x", "one.js"), b = S.exec("null.x", "two.js");
+  CHECK(a.stack.find("one.js") != std::string::npos && b.stack.find("two.js") != std::string::npos, "each file's name: %s %s", a.stack.c_str(), b.stack.c_str());
+  CHECK(S.exec("1 +").parse_error && S.exec("1 +").parse_error, "a syntax error twice");
+  // another realm runs the text against its own globals
+  CHECK(run(S, "where = 'first'; where") == "first" && run(S, "typeof where") == "string", "the first realm");
+  int other = S.create_realm(), was = S.enter_realm(other);
+  CHECK(run(S, "typeof where") == "undefined", "the other realm: %s", run(S, "typeof where").c_str());
+  S.enter_realm(was);
+  CHECK(run(S, "typeof where") == "string", "back in the first");
+  // more texts than are kept, with collections in between
+  for (int round = 0; round < 2; round++)
+    for (int i = 0; i < 200; i++) {
+      std::string src = "(function () { return [" + std::to_string(i) + "].map(function (x) { return x + 1 })[0] })()";
+      CHECK(run(S, src.c_str()) == std::to_string(i + 1), "text %d", i);
+      if (i % 50 == 0) S.collect();
+    }
+}
+
 static void test_values() {
   State S;
   setup(S);
@@ -322,6 +358,7 @@ static void test_embedding() {
 
 int main() {
   test_values();
+  test_repeated_scripts();
   test_natives();
   test_host_objects();
   test_limits();
