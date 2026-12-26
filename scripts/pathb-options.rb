@@ -145,8 +145,9 @@ module PathbOptions
 
   # the options this file decides: -f* and --*. The others in the link's list (-l, -L, -static, -s, ...) are the linker's.
   # A -Q... (clang's -Qunused-arguments) is one too: gcc does not have it, and a configure check asks (CMake takes the warning for a no).
+  # So is a -wd981 (Intel's: gcc has -w alone, and the link that gcc does refuses it).
   def verdict(option)
-    return :ignored if option.start_with?("-Q") && option.size > 2
+    return :ignored if option.start_with?("-Q", "-w") && option.size > 2 && !option.start_with?("-wrapper")
     return :ok unless option.start_with?("-f") || option.start_with?("--")
     return :refuse if match?(REFUSED, option)
     return :ok if AUTO_INIT.include?(option) || CHAR_SIGN.include?(option)

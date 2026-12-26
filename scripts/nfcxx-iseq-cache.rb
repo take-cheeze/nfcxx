@@ -18,6 +18,10 @@ module NfcxxIseqCacheOpt
   RUBYOPT = if ENV["NFCXX_ISEQ_CACHE"] != "0" && !File.expand_path(__FILE__).match?(/\s/) && defined?(RubyVM::InstructionSequence)
               "-r#{File.expand_path(__FILE__)}"
             end
+
+  # The RUBYOPT entry that has a child read text as UTF-8: in the C locale (a build sandbox) it is US-ASCII, and the IR of a
+  # program with an identifier such as `größe` was refused. None when OPTIONS name an encoding, which Ruby takes once only.
+  def self.encoding(options) = options.to_s.split.any? { |o| o.match?(/\A-(?:-e.*encoding|E|U|K)/) } ? [] : ["-EUTF-8"]
 end
 
 if NfcxxIseqCacheOpt::RUBYOPT && RubyVM::InstructionSequence.respond_to?(:load_from_binary) &&

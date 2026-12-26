@@ -139,6 +139,14 @@ edit.call("macro.c", [
   # gcc has __has_cpp_attribute in C too
   ["  if (C_dialect == C_dialect_cplusplus &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol",
    "  if ((C_dialect == C_dialect_cplusplus || gcc_mode) &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol", 1],
+  # The names cxx_* of __has_feature and __has_extension are C++'s: in C gcc knows cxx_binary_literals only (the table's flags are for
+  # both languages: upb takes cxx_alignof for the keyword alignof). gcc also knows `tls`.
+  ["        if (feature != NULL) {\n          feature_supported = (feature->enabled != NULL && *feature->enabled);\n",
+   "        if (gcc_mode || gpp_mode) {\n" \
+   "          if (C_mode() && strncmp(feature_name, \"cxx_\", 4) == 0 && strcmp(feature_name, \"cxx_binary_literals\") != 0) feature = NULL, feature_name = NULL;\n" \
+   "          else if (strcmp(feature_name, \"tls\") == 0) feature = NULL, feature_name = NULL, feature_supported = TRUE;\n" \
+   "        }\n" \
+   "        if (feature_name == NULL) {\n        } else if (feature != NULL) {\n          feature_supported = (feature->enabled != NULL && *feature->enabled);\n", 1],
   # C has no token `::`: the text has two `:` with a separator between
   ["    p = macro_arg->expanded_text;\n    end_of_arg = p + macro_arg->expanded_len;\n",
    "    p = macro_arg->expanded_text;\n    end_of_arg = p + macro_arg->expanded_len;\n" \
@@ -936,6 +944,182 @@ Return type, or the type that it is where it is a decltype of an expression with
 static a_boolean deduce_one_parameter(
 ~, 1],
   ["      arg_type = operand->type;\n", "      arg_type = nfcxx_known_type(operand->type);\n", 1]])
+# Static objects of reflection and class values as template arguments have gcc's names. An object first named in a template argument was
+# `__V1`, a weak symbol that another unit's first object has too, and the linker made them one.
+edit.call("lower_name.c", [
+  ["static a_constant_ptr mangled_braced_expression(a_constant_ptr           con,\n                                                a_mangling_control_block *mctl)\n/*\nDesignated",
+   %q~/* nfcxx: the names of class values as template arguments, as gcc has them */
+
+/* Is an element all zero? An element of a union that is named is one, whatever it holds. */
+static a_boolean nfcxx_zero_element(a_constant_ptr cp)
+{
+  a_constant_ptr ep;
+  switch (cp->kind) {
+    case ck_integer:
+      return cmplit_integer_constant(cp, (a_host_large_integer)0) == 0;
+    case ck_float: {
+      a_float_kind fk = skip_typerefs(cp->type)->variant.float_kind;
+      return fp_is_zero_constant(fk, &cp->variant.float_value) && !fp_signbit(fk, &cp->variant.float_value);
+    }
+    case ck_ptr_to_member:
+      return pm_constant_is_null(cp);
+    case ck_init_repeat:
+      return nfcxx_zero_element(cp->variant.init_repeat.constant);
+    case ck_designator:
+      return !cp->variant.designator.is_field_designator;
+    case ck_aggregate:
+      for (ep = cp->variant.aggregate.first_constant; ep != NULL; ep = ep->next) {
+        if (!nfcxx_zero_element(ep)) return FALSE;
+      }
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+static a_constant_ptr mangled_braced_expression(a_constant_ptr con, a_mangling_control_block *mctl);
+
+/* The elements up to the last that is not zero. A character of an array of bytes is unsigned and has the array's `const`. */
+static void nfcxx_mangled_value_list(a_constant_ptr con, a_mangling_control_block *mctl)
+{
+  a_type_ptr      type = skip_typerefs(con->type), etype = NULL;
+  a_constant_ptr  cp, last = NULL;
+  a_boolean       done = FALSE, bytes = FALSE;
+
+  for (cp = con->variant.aggregate.first_constant; cp != NULL; cp = cp->next) {
+    if (!nfcxx_zero_element(cp)) last = cp;
+  }
+  if (last == NULL) return;
+  if (type->kind == (a_type_kind)tk_array) {
+    a_type_ptr u;
+    etype = type->variant.array.element_type;
+    u = skip_typerefs(etype);
+    if (u->kind == (a_type_kind)tk_integer && !u->variant.integer.enum_type && !is_bool_type(u)) {
+      bytes = u->size == 1;
+      if (!bytes && !(nfcxx_text_object && (u->variant.integer.wchar_t_type || u->variant.integer.char16_t_type ||
+                                            u->variant.integer.char32_t_type))) etype = NULL;
+    } else {
+      etype = NULL;
+    }
+  } else if (type->kind == (a_type_kind)tk_union && con->variant.aggregate.first_constant->kind != (a_constant_repr_kind)ck_designator) {
+    a_field_ptr field = type->variant.class_struct_union.field_list;
+    while (field != NULL && field->is_bit_field && field->source_corresp.name == NULL) field = field->next;
+    if (field != NULL && field->source_corresp.name != NULL) {
+      add_str_to_mangled_name("di", mctl);
+      mangled_name_with_length(unmangled_name_of(&field->source_corresp), mctl);
+    }
+  }
+  for (cp = con->variant.aggregate.first_constant; cp != NULL && !done;) {
+    done = cp == last || (cp->kind == (a_constant_repr_kind)ck_designator && cp->next == last);
+    if (etype != NULL && (cp->kind == (a_constant_repr_kind)ck_integer ||
+                          (cp->kind == (a_constant_repr_kind)ck_init_repeat &&
+                           cp->variant.init_repeat.constant->kind == (a_constant_repr_kind)ck_integer))) {
+      a_boolean       repeat = cp->kind == (a_constant_repr_kind)ck_init_repeat;
+      a_constant_ptr  ip = repeat ? cp->variant.init_repeat.constant : cp;
+      a_targ_size_t   n = repeat ? cp->variant.init_repeat.count : 1;
+      for (; n > 0; n--) {
+        a_number_buffer value = decimal_str_for_integer_constant(ip);
+        if (!bytes) {   /* gcc writes the bytes of a wide string, up to the last that is not zero */
+          unsigned long v = strtoul(value.as_temp_characters(), NULL, 10);
+          int k, size = (int)skip_typerefs(etype)->size;
+          for (k = 0; k < size && !(done && n == 1 && v == 0); k++, v >>= 8) {
+            add_to_mangled_name('L', mctl);
+            mangled_encoding_for_type(etype, mctl);
+            add_number_to_mangled_name(v & 0xff, mctl);
+            add_to_mangled_name('E', mctl);
+          }
+          continue;
+        }
+        add_to_mangled_name('L', mctl);
+        mangled_encoding_for_type(etype, mctl);
+        if (value[0] == '-') {
+          add_number_to_mangled_name((unsigned long)(256 - atol(value.as_temp_characters() + 1)), mctl);
+        } else {
+          add_str_to_mangled_name(value.as_temp_characters(), mctl);
+        }
+        add_to_mangled_name('E', mctl);
+      }
+      cp = cp->next;
+    } else {
+      cp = mangled_braced_expression(cp, mctl);
+    }
+  }
+}
+
+/* A static object as a template argument: gcc writes its whole symbol like an identifier, with its length. That symbol is made
+   with substitutions of its own, so the ones of the name around it are put aside. */
+static void nfcxx_mangled_static_object(a_variable_ptr variable, a_mangling_control_block *mctl)
+{
+  a_substitution_ptr  sp;
+  a_boolean           saved_list = nfcxx_value_list, saved_text = nfcxx_text_object;
+  char                *name;
+
+  for (sp = mctl->first_substitution; sp != NULL; sp = sp->next) {
+    substitution_cache[subst_hash(sp->entity)] = NULL;
+    ((a_source_correspondence*)sp->entity)->on_mangling_substitution_list = FALSE;
+  }
+  nfcxx_value_list = nfcxx_text_object = FALSE;
+  name = strdup(get_mangled_variable_name(variable));
+  nfcxx_value_list = saved_list;
+  nfcxx_text_object = saved_text;
+  for (sp = mctl->first_substitution; sp != NULL; sp = sp->next) {
+    a_substitution_ptr *head = &substitution_cache[subst_hash(sp->entity)];
+    sp->next_bucket = *head;
+    *head = sp;
+    ((a_source_correspondence*)sp->entity)->on_mangling_substitution_list = TRUE;
+  }
+  if (name != NULL) mangled_name_with_length(name, mctl);
+  free(name);
+}
+
+
+~ +
+   "static a_constant_ptr mangled_braced_expression(a_constant_ptr           con,\n                                                a_mangling_control_block *mctl)\n/*\nDesignated", 1],
+  ["static void mangled_name_with_length(a_const_char             *name,\n                                     a_mangling_control_block *mctl);\n",
+   "static void mangled_name_with_length(a_const_char             *name,\n                                     a_mangling_control_block *mctl);\n" \
+   "/* nfcxx_value_list: the list being written is of a class value (not a compound literal of an expression in a signature);\n" \
+   "   nfcxx_text_object: of a static object that is a string */\n" \
+   "STATIC_THREAD a_boolean nfcxx_value_list = FALSE, nfcxx_text_object = FALSE;\n" \
+   "static void nfcxx_mangled_static_object(a_variable_ptr variable, a_mangling_control_block *mctl);\n" \
+   "static void nfcxx_mangled_value_list(a_constant_ptr con, a_mangling_control_block *mctl);\n", 1],
+  ["  if (!has_name(variable) &&\n      !struct_binding_container_needs_mangling(variable)) {\n    /* An anonymous union can",
+   "  if (!has_name(variable) && !variable->is_template_param_object &&\n      !struct_binding_container_needs_mangling(variable)) {\n    /* An anonymous union can", 1],
+  ["  if (!suppress_address_of && !is_any_reference_type(con->type)) {\n", "  if (!suppress_address_of && (nfcxx_value_list || !is_any_reference_type(con->type))) {\n", 1],
+  ["    if (is_pointer_type(con->type)) {\n      /* Add an initial \"address of\" mangling. */\n",
+   "    if (nfcxx_value_list || is_pointer_type(con->type)) {\n      /* Add an initial \"address of\" mangling. */\n", 1],
+  ["    /* Give a variable proper mangling (earlier versions mangled just the\n       name, which is incomplete).  The earlier code is maintained for\n       backward compatibility. */\n" \
+   "    mangled_variable_name_with_possible_qualification(variable, mctl);\n",
+   "    if (variable->is_template_param_object) nfcxx_mangled_static_object(variable, mctl);\n" \
+   "    else mangled_variable_name_with_possible_qualification(variable, mctl);\n", 1],
+  ["    add_str_to_mangled_name(\"tl\", mctl);\n    mangled_encoding_for_type(type, mctl);\n",
+   "    a_boolean value_list = nfcxx_value_list;\n    add_str_to_mangled_name(\"tl\", mctl);\n" \
+   "    nfcxx_value_list = FALSE;\n    mangled_encoding_for_type(type, mctl);\n    nfcxx_value_list = value_list;\n", 1],
+  ["    if (con->kind == (a_constant_repr_kind)ck_aggregate) {\n      /* Mangle a list of constants in the aggregate. */\n",
+   "    if (con->kind == (a_constant_repr_kind)ck_aggregate && nfcxx_value_list) {\n      nfcxx_mangled_value_list(con, mctl);\n" \
+   "    } else if (con->kind == (a_constant_repr_kind)ck_aggregate) {\n      /* Mangle a list of constants in the aggregate. */\n", 1],
+  ["        mangled_braced_init_list((an_expr_node_ptr)NULL, con, con->type, mctl);\n",
+   "        a_boolean value_list = nfcxx_value_list;\n        if (!in_dependent_expr) nfcxx_value_list = TRUE;\n" \
+   "        mangled_braced_init_list((an_expr_node_ptr)NULL, con, con->type, mctl);\n        nfcxx_value_list = value_list;\n", 1],
+  ["    mangled_encoding_for_constant(((a_variable_ptr)scp)->initializer.constant,\n                                  /*old_form=*/FALSE,\n                                  /*in_dependent_expr=*/FALSE,\n" \
+   "                                  /*suppress_address_of=*/FALSE,\n                                  mctl);\n    add_to_mangled_name('E', mctl);\n  } else {\n    /* Output the name of the member/variable. */\n",
+   "    nfcxx_text_object = is_array_type(((a_variable_ptr)scp)->type);\n" \
+   "    mangled_encoding_for_constant(((a_variable_ptr)scp)->initializer.constant,\n                                  /*old_form=*/FALSE,\n                                  /*in_dependent_expr=*/FALSE,\n" \
+   "                                  /*suppress_address_of=*/FALSE,\n                                  mctl);\n    nfcxx_text_object = FALSE;\n    add_to_mangled_name('E', mctl);\n  } else {\n    /* Output the name of the member/variable. */\n", 1]], patched: true)
+edit.call("interpret.c", [
+  # std::define_static_string took what is before the first null character: only the one that ends a string literal is dropped
+  ["  a_boolean       stop_at_null;\n", "  a_targ_size_t   nfcxx_end;\n  a_boolean       stop_at_null;\n", 1],
+  ["    if (builder->stop_at_null && is_zero_constant(con)) {\n",
+   "    if (builder->stop_at_null && builder->count + 1 == builder->nfcxx_end && is_zero_constant(con)) {\n", 1],
+  ["    builder.stop_at_null = is_string;\n",
+   "    builder.stop_at_null = is_string;\n" \
+   "    builder.nfcxx_end = plan == NULL ? range_type->variant.array.variant.number_of_elements : 0;\n", 1]], patched: true)
+# Identifiers are kept in UTF-8, which is what gcc's symbols have: `größe` was gr_u00f6_u00dfe, and 15 long in a mangled name
+edit.call("host_envir.h", [
+  ["#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS FALSE\n", "#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS TRUE\n", 1]])
+# The -m options of the unit, for the vector helpers it calls (be/nfcxx_ir.c, ir_vh_unit_target)
+edit.call("fe_wrapup.c", [
+  ["#include \"pch.h\"\n", "#include \"pch.h\"\n#define NFCXX_OMP_WRAPUP 1\n#{inc}", 1],
+  ["  if (list_macro_definitions) {\n", "  nfcxx_omp_find_isas();\n  if (list_macro_definitions) {\n", 1]])
 edit.call("class_decl.c", [
   # The defaults of an inherited constructor are copied when its class's fixups run, or early for an overload set in a class
   # that is still open. The constructor that it is copied from can be inherited too, and wait for its own copy
