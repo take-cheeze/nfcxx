@@ -20,7 +20,7 @@ int main(void) {
   for (int i = 0; i < 5000; i++) sum += common_big[i] + common_one;
   printf("%d %d %d %d\n", from_archive(), weakly_wanted(), only_weak ? only_weak() : -1, nowhere ? 1 : 0);
   printf("%d %d %d %s %d\n", sum, (int)((uintptr_t)aligned % 4096), (int)((uintptr_t)tls_aligned % 256), tls_aligned, tls_zero);
-  printf("%d %d %d\n", chosen(), pointer(), pointer == chosen);
+  printf("%d %d\n", chosen(), pointer()); /* (not whether they are equal: in a PIE of GNU ld they are not) */
   printf("%c%c%c %d\n", __ehdr_start[1], __ehdr_start[2], __ehdr_start[3],
          __ehdr_start < _etext && _etext < __bss_start && __bss_start < _end);
   return 0;

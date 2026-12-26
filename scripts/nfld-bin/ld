@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nfld as the linker of a compiler driver: gcc -B scripts/nfld-bin -static ... (docs/notes/nfld.md). The native build
+# nfld as the linker of a compiler driver: gcc -B scripts/nfld-bin ... (docs/notes/nfld.md). The native build
 # (scripts/setup-mrbbc-scripts.rb --script=nfld) when it is fresh, else Ruby; NFCXX_NFLD_BACKEND=ruby or mrbbc picks one.
 root=$(cd "$(dirname "$0")/../.." && pwd -P) || exit 1
 exe=$root/build/mrbbc-scripts/nfld
