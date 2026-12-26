@@ -29,6 +29,7 @@ static const Named named[] = {
     {"sum, 32 channels", {28, 28, 32, 32, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 10, true, false, true, false, true}},
     {"5x5, image of 1 to 32", {27, 30, 1, 32, 5, 5, 1, 1, 2, 2, 2, 2, 7, 0, 2, 9, false, true}},    // its lines at any address
     {"1x1, 8 to 64", {28, 28, 8, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 5, true}}, // a step for a sum: 4 kernels at a time at most
+    {"1x1, 600 to 88", {5, 6, 600, 88, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 13, false}}, // in the way of driver.h's Relay with 4
 };
 static const int NAMED = sizeof named / sizeof *named;
 
@@ -36,6 +37,13 @@ static const int NAMED = sizeof named / sizeof *named;
 static Layer layer(int i) {
     random_state = 1 + i * 0x9e3779b9u;
     if (i < NAMED) return named[i].l;
+    // Every sixth is one for Relay with 4 kernels at a time.
+    while (KERNELS == 4 && i % 6 == 5) {
+        Layer l{pick(1, 16), pick(2, 12), pick(200, 1000), pick(40, 120), 1, 1, 1, 1};
+        l.clip = pick(0, 3), l.bias_shift = pick(0, 5), l.shift = pick(9, 14), l.relu = pick(0, 1);
+        const Relay r = relay(l);
+        if (l.macs() < 2000000 && r.lines && r.cost <= plan(l).cost) return l; // the same ones with RELAYS=0
+    }
     for (;;) {
         const bool image = pick(0, 1), depthwise = !image && pick(0, 1);
         Layer l{pick(1, 40), pick(1, 40), pick(1, image ? 4 : 40), pick(1, 40), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};

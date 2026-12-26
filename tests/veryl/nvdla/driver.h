@@ -4,6 +4,9 @@
 #pragma once
 #include <stdint.h>
 
+#ifndef RELAYS
+#define RELAYS 1 // 0: no layer in the way of Relay
+#endif
 #define ROW (KERNELS == 4 ? 64 : 8 * KERNELS) // bytes of a row of the weights' memory
 
 struct Layer {
@@ -62,6 +65,100 @@ struct Layer {
     }
 };
 
+// A layer of 1x1 whose weights do not fit in the module at once and whose input does not either: groups of 8 kernels relieve one another. The
+// weights' memory has a place for `slots` of them and the input's for two strips of `lines` lines or more. The strips come around again and again, a
+// group stays until it has had each once, and its weights' place is then for the next one, which is loaded beside the computing and starts with
+// whichever strip is there.
+struct Relay {
+    int lines = 0; // 0: not for this layer
+    int slots = 0;
+    // A strip has at least so many groups and waits for them, and one more after each 4 strips until it has all `slots`: groups that came together
+    // would leave together, and then nothing computes while the next ones are loaded.
+    int first = 0;
+    long cost = 0; // as Plan's
+};
+// A run of it: 8 kernels on a strip, and what is loaded for those behind it. Places in the input's memory are atoms, which go around its end.
+struct Leg {
+    int group, slot, strip, at;
+    int in_strip, in_at, in_surface, in_surfaces;   // these surfaces of a strip, if there are any
+    int next_group, next_slot, next_row, next_rows; // these rows of a group's weights, if there are any, and with the last ones its operands
+};
+// Calls to(leg) for each run and returns the cost: what is loaded before a run is what the run before it leaves time for, by plan()'s estimates.
+template <typename To> long legs(const Layer &l, const Relay &p, To to) {
+    const int groups = l.kernels() / 8, strips = (l.h + p.lines - 1) / p.lines, rows = 8 * l.kernel_bytes() / ROW, surfaces = l.surfaces();
+    const auto atoms_of = [&](int period) { return l.w * (period % strips < strips - 1 ? p.lines : l.h - (strips - 1) * p.lines); }; // of a surface
+    const int jump = l.w * l.h < 128 ? l.w * l.h / 16 : 8, row_cost = ROW / 4 * 9 / 8;
+    // period: of its last run; since: that in which it began to come; free: the first run whose loads may write there
+    struct { int group = -1, rows = 0, left = 0, period = -1, since = 0, free = 0; } slots[8];
+    int coming = -1, started = 0, through = 0, run = 0; // coming: the slot being loaded
+    int in = 0, there = 0, in_at = 0, at = 0;           // the period whose strip is being loaded, how many surfaces are, and its place and this period's
+    long begin = 0, end = 0, copier = 0;                // the run before's, and until when the copier has work
+    for (int period = 0; through < groups; at += atoms_of(period) * surfaces, period++) for (int nth = 0;; nth++) {
+        const int using_period = nth || !period ? period : period - 1; // the run before's
+        if (coming < 0 && started < groups) for (int i = 0; i < p.slots && coming < 0; i++)
+            if (slots[i].group < 0 && slots[i].free <= run) slots[i].group = started++, slots[i].rows = 0, slots[i].left = strips, slots[i].since = period, coming = i;
+        int now = -1, last = 0; // the one that leaves first, so that its place is free early; the last period that is needed for sure
+        for (int i = 0; i < p.slots; i++) if (slots[i].group >= 0) {
+            const bool ready = i != coming && (slots[i].left == strips || slots[i].period != period);
+            const int until = i == coming || ready ? period + slots[i].left - 1 : period + slots[i].left;
+            if (until > last) last = until;
+            if (ready && (now < 0 || slots[i].left < slots[now].left)) now = i;
+        }
+        if (now < 0 && coming >= 0 && (nth == 0 || (nth < p.first + period / 4 && nth < p.slots))) now = coming; // waits for it
+        if (now < 0) break;
+        Leg leg = {slots[now].group, now, period % strips, at, 0, 0, 0, 0, 0, 0, 0, 0};
+        long from = copier > begin ? copier : begin, time = end - from; // the copier's until the run can begin
+        const auto load = [&](int left, int each, bool all) {
+            int n = all ? left : time <= 10 ? 0 : (time - 10) / each;
+            if (n > left) n = left;
+            if (n) time -= n * each + 10, from += n * each + 10;
+            return n;
+        };
+        const auto load_strip = [&] {
+            if (in > last && started == groups) return;
+            int room = FEATURES / 8; // behind the strips from the one that the run before uses on
+            for (int i = using_period; i < in; i++) room -= atoms_of(i) * surfaces;
+            room = room < 0 ? 0 : room / atoms_of(in);
+            const int left = (room < surfaces ? room : surfaces) - there;
+            leg.in_strip = in % strips, leg.in_at = in_at, leg.in_surface = there;
+            leg.in_surfaces = left <= 0 ? 0 : load(left, atoms_of(in) * 2 * 9 / 8 + jump, in == period);
+            if ((there += leg.in_surfaces) == surfaces) in_at += atoms_of(in) * surfaces, in++, there = 0;
+        };
+        // What is needed first is loaded first: this period's strip, a group that began to come before this period, whose first run is this one's last,
+        // the next strip.
+        const bool late = in > period && coming >= 0 && (slots[coming].since < period || in > period + 1);
+        if (!late) load_strip();
+        if (coming >= 0) {
+            leg.next_group = slots[coming].group, leg.next_slot = coming, leg.next_row = slots[coming].rows;
+            leg.next_rows = load(rows - slots[coming].rows, row_cost, now == coming);
+            if ((slots[coming].rows += leg.next_rows) == rows) coming = -1;
+        }
+        if (late) load_strip();
+        const int atoms = atoms_of(period);
+        const long can = end > from ? end : from;
+        copier = can + (run ? atoms * 2 * 9 / 8 + 38 : 0), begin = can, end = can + atoms * surfaces + 20; // the output of the run before
+        to(leg);
+        slots[now].period = period;
+        if (--slots[now].left == 0) slots[now].group = -1, slots[now].free = run + 2, through++;
+        run++;
+    }
+    return end + l.w * p.lines * 2 * 9 / 8 + 38;
+}
+inline Relay relay(const Layer &l) {
+    Relay best;
+    if (KERNELS != 4 || l.depthwise || l.image || !l.wide() || l.kw != 1 || l.kh != 1 || l.sx != 1 || l.sy != 1 || l.left || l.right || l.top || l.bottom) return best;
+    Relay p;
+    p.lines = FEATURES / 2 / l.line_bytes(8), p.slots = WEIGHTS / (8 * l.kernel_bytes());
+    if (p.lines > OUTS / 2 / (l.w * 8)) p.lines = OUTS / 2 / (l.w * 8);
+    if (p.slots > 8) p.slots = 8;
+    if (p.lines <= 0 || p.lines >= l.h || p.slots < 2 || l.weights_fit()) return best;
+    for (p.first = 1; p.first <= 3 && p.first <= p.slots; p.first++) {
+        p.cost = legs(l, p, [](const Leg &) {});
+        if (!best.lines || p.cost < best.cost) best = p;
+    }
+    return best;
+}
+
 struct Plan {
     int kernels = 0; // at a time, a multiple of 8; 0: the layer cannot be split enough
     int lines = 0;   // of the output at a time
@@ -74,6 +171,7 @@ struct Plan {
     // kernels may fill them. The runs behind it in the part load only their input, beside the one before.
     bool weights_wait = false;
     long cost = 0; // the estimate, in cycles
+    Relay relay;   // with lines: this in place of all of the above
 };
 
 // The quickest, by an estimate: of the copies a word takes 9/8 of a cycle to load or store, as measured (the SDRAM's rows and
@@ -131,6 +229,8 @@ inline Plan plan(const Layer &l) {
             before = cost;
         }
     }
+    const Relay other = RELAYS ? relay(l) : Relay();
+    if (best.kernels && other.lines && other.cost < best.cost) best.relay = other, best.cost = other.cost;
     return best;
 }
 
@@ -288,6 +388,47 @@ inline Run whole(const Layer &l) {
     return r;
 }
 
+// prepare() for a layer in the way of Relay.
+template <typename To>
+void prepare_relay(const Layer &l, const Relay &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run, Chain *chain) {
+    Chain own;
+    if (!chain) chain = &own;
+    const Run same = whole(l);
+    const int size = 8 * l.kernel_bytes();
+    // It begins where the layer before has nothing, if there is such a place.
+    int turn = 0;
+    for (int i = 0; i < p.slots; i++) if (!Chain::Span{i * size, size}.meets(chain->weight, WEIGHTS)) { turn = i; break; }
+    const int free = (chain->feature.at + chain->feature.size + 7) / 8; // atoms
+    const int operands = (chain->operand.at + chain->operand.size + 31) / 32;
+    int out_half = chain->out.at < OUTS / 2;
+    bool first = true;
+    legs(l, p, [&](const Leg &leg) {
+        const auto lines_of = [&](int strip) { const int left = l.h - strip * p.lines; return left < p.lines ? left : p.lines; };
+        const auto row_of = [&](int slot) { return (slot + turn) % p.slots * size / ROW; };
+        const auto operand_of = [&](int slot) { return (slot + operands) % (OPERANDS / 16); }; // of 8 kernels
+        const int lines = lines_of(leg.strip), atoms = l.w * lines, in = l.w * lines_of(leg.in_strip), at = (free + leg.at) & (FEATURES / 8 - 1);
+        Run r = same;
+        r.arg_kernels = 8, r.arg_h = r.arg_oh = lines, r.arg_surface = r.arg_out_surface = atoms, r.arg_corner = at;
+        r.arg_weight_row = row_of(leg.slot), r.arg_first_kernel = operand_of(leg.slot) * 8;
+        r.dma_feature_base = (uint32_t)(feature + (leg.in_surface * l.h + leg.in_strip * p.lines) * l.w * 8);
+        r.dma_feature_load = leg.in_surfaces ? in * 8 : 0, r.dma_feature_more = leg.in_surfaces ? leg.in_surfaces - 1 : 0;
+        r.dma_feature_at = ((free + leg.in_at + leg.in_surface * in) & (FEATURES / 8 - 1)) * 2;
+        r.dma_weight_base = (uint32_t)(weight + leg.next_group * size + leg.next_row * ROW), r.dma_weight_load = leg.next_rows * ROW;
+        r.dma_weight_at = (row_of(leg.next_slot) + leg.next_row) * (ROW / 4);
+        r.dma_operand_base = (uint32_t)(operand + leg.next_group * 16), r.dma_operand_at = operand_of(leg.next_slot) * 8;
+        r.dma_operand_load = leg.next_rows && leg.next_row + leg.next_rows == size / ROW ? 32 : 0;
+        r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
+        r.dma_out_base = (uint32_t)(out + (leg.group * l.h + leg.strip * p.lines) * l.w * 8), r.dma_out_store = atoms * 8;
+        Chain next = *chain;
+        next.feature = {at * 8, atoms * l.atoms() * 8}, next.weight = {row_of(leg.slot) * ROW, size};
+        next.operand = {operand_of(leg.slot) * 32, 32}, next.out = {out_half * (OUTS / 2), atoms * 8}, out_half ^= 1;
+        r.dma_wait = first ? 2 : 0;
+        link(*chain, next, {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride}, first, r);
+        first = false;
+        to_run(r);
+    });
+}
+
 // Calls to(run) for each run of the layer, in order. Runs may be kept and executed again, for other data at the same addresses.
 // With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
 // (those of all layers, with the first; 0 for none).
@@ -298,6 +439,7 @@ inline Run whole(const Layer &l) {
 template <typename To>
 void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run,
              bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr, Chain *chain = nullptr) {
+    if (p.relay.lines) return prepare_relay(l, p.relay, feature, weight, operand, out, to_run, chain);
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
     Run r = whole(l);
     // Of the two loops the one over the kernels is outside, and each part's weights are copied once, or if all of them fit at once, it is inside,

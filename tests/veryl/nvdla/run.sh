@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The NVDLA-style convolution (docs/notes/veryl-nvdla.md) with 1, 2 and 4 kernels at a time, as the host C++ compiler builds it
 # and as Verilator runs the module scripts/pathb-veryl-emit.rb makes of it, against a naive convolution. Then changed
-# versions of it, which have to fail. The host part needs only g++; the rest skips unless scripts/setup-pathb.sh and
+# versions of it, which have to fail; and the runs of driver.h for some layers (relay.cpp). The host part needs only g++; the rest skips unless scripts/setup-pathb.sh and
 # scripts/setup-veryl.rb have run and verilator is there.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -67,6 +67,23 @@ wide_changes=( # with 4 kernels at a time
   'wide-row|#define ROW 64|#define ROW 32'
   'wide-rest|rest = kernels - at_once|rest = kernels - KERNELS'
 )
+relay() { # name, driver.h: relay.cpp with it
+  local d=$tmp/$1.d name
+  mkdir "$d"
+  cp "$here/layers.h" "$here/relay.cpp" "$d"
+  cp "$2" "$d/driver.h"
+  { echo '#include <stdint.h>'
+    for name in $(grep -o 'X([a-z_]*, [A-Z_]*)' "$2" | sed 's/X(\(.*\), .*/\1/') start; do
+      echo "static void conv_${name}_write(uint32_t) {}"
+      echo "#define CSR_CONV_${name^^}_ADDR 0"
+    done
+    for name in ready status cycles; do echo "static uint32_t conv_${name}_read() { return 1; }"; done
+    echo '#define CSR_CONV_DMA_OUT_STRIDE_SIZE 1'
+  } >"$d/registers.h"
+  # -fpermissive: the SDRAM's addresses have 32 bits
+  "$cxx" -std=c++20 -O1 -w -fpermissive -DKERNELS=4 -DFEATURES=16384 -DWEIGHTS=32768 -DOPERANDS=128 -DOUTS=8192 '-DREGISTERS="registers.h"' \
+    "$d/relay.cpp" -o "$d/relay" && "$d/relay"
+}
 pids=() names=()
 start() { # name, command...
   local name=$1; shift
@@ -84,6 +101,14 @@ change_one() { # kernels at a time, change
 }
 for change in "${changes[@]}"; do change_one 1 "$change"; done
 for change in "${wide_changes[@]}"; do change_one 4 "$change"; done
+start relay relay relay "$here/driver.h"
+for change in 'relay-place|.free = run + 2|.free = run + 1' 'relay-room|int i = using_period|int i = period' 'relay-late|jump, in == period|jump, false'; do
+  IFS='|' read -r name from to <<<"$change"
+  source=$(<"$here/driver.h")
+  printf '%s\n' "${source/"$from"/"$to"}" >"$tmp/$name.h"
+  ! cmp -s "$here/driver.h" "$tmp/$name.h" || { echo "FAIL: nothing to change for $name"; exit 1; }
+  start "not-$name" relay "not-$name" "$tmp/$name.h"
+done
 hardware=1
 for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do [ -x "$need" ] || { echo "skip the modules: no $need"; hardware=0; }; done
 command -v verilator >/dev/null || { echo "skip the modules: no verilator"; hardware=0; }
@@ -98,7 +123,7 @@ for i in "${!pids[@]}"; do
   last=$(tail -n 1 "$tmp/$name.out")
   case $name in
     not-*) # it has to fail, and by a wrong output or one too many
-      if [ $result != 0 ] && [[ $last == "FAIL: "*" is "*", not "* || $last == "FAIL: wrote out["* ]]; then echo "ok: $name is found"
+      if [ $result != 0 ] && [[ $last == "FAIL: "*" is "*", not "* || $last == "FAIL: wrote out["* || $last == "FAIL: "*" words are wrong" ]]; then echo "ok: $name is found"
       else echo "FAIL: $name: $last"; status=1; fi ;;
     *) echo "$name: $last"; [ $result = 0 ] || { cat "$tmp/$name.out"; status=1; } ;;
   esac

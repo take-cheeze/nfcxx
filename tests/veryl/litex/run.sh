@@ -19,6 +19,7 @@
 # ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
 # TIMES=1, with CNN: each layer waits for the end of the one before, for a time of each.
 # PAIRS=0, with CNN: each layer on its own, none in turns with the next.
+# RELAYS=0, with CONV or CNN: no groups of kernels that relieve one another (Relay in ../nvdla/driver.h).
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
@@ -69,7 +70,7 @@ if [ -n "${CONV:-}" ]; then
     export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-3}
   fi
   export CLOCK=${CLOCK:-63} CONV
-  sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
+  sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60} RELAYS=${RELAYS:-1})
   lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
   ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "-DFEATURES=$features" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
