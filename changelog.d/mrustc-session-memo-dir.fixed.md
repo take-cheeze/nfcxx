@@ -1,0 +1,1 @@
+- A `mrustc-session.rb` that ends right after a build no longer leaves its `nfcxx-memo-*` directory behind.

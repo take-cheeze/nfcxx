@@ -203,13 +203,21 @@ struct Alloc_ {
           for (int32_t v : bi[p].wexit) seen[v]++;
         }
     }
+    // the values that are live in the loop and not read there: as many stay as it has registers for next to its own. (What is made anew
+    // is in none: `pressure` does not count it either.)
+    int room[2] = {0, 0};
+    if (header) {
+      const Loop &l = loops[k];
+      for (int c = 0; c < 2; c++) room[c] = (l.call ? __builtin_popcountll(mc.saved & mc.regs[c]) : mc.count[c] - 2) - l.press[c];
+      for (const Live &x : bi[k].in)
+        if (x.dist >= LoopExit && !remat[x.v]) room[kind(f.cls[x.v])]++;
+    }
     auto consider = [&](int32_t v, int32_t dist, int in) {
       int c = kind(f.cls[v]);
       int32_t key = dist;
       if (header) {
         if (dist >= LoopExit) {   // not read in the loop: only where the loop has room
-          const Loop &l = loops[k];
-          if (l.call ? !kept(v) || l.press[c] > __builtin_popcountll(mc.saved & mc.regs[c]) : l.press[c] > mc.count[c] - 2) return;
+          if (room[c] <= 0 || remat[v] || (loops[k].call && !kept(v))) return;
         } else if (c == 1 && !kept(v) && loops[k].call && dist > 24)
           return;
       } else {
@@ -248,6 +256,7 @@ struct Alloc_ {
       std::sort(cand[c].begin(), cand[c].end(), [](const Cand &a, const Cand &d) { return a.key < d.key || (a.key == d.key && a.v < d.v); });
       for (const Cand &x : cand[c]) {
         if ((int)inr[c].size() >= mc.count[c]) break;
+        if (header && x.key >= LoopExit && room[c]-- <= 0) break;   // (the nearest first)
         take(x.v);
       }
     }
@@ -264,7 +273,8 @@ struct Alloc_ {
       const MBlk &b = f.blk[k];
       if (b.loop < 0) continue;
       Loop l;
-      for (const Live &x : bi[k].in) l.press[kind(f.cls[x.v])]++;
+      for (const Live &x : bi[k].in)
+        if (!remat[x.v]) l.press[kind(f.cls[x.v])]++;
       for (const MIns &i : b.ins)
         if (i.op == MCall) l.call = true;
       // (the header of the loop around a loop is the loop of a block before its header)
@@ -365,7 +375,7 @@ struct Alloc_ {
         if (x.d) dn = next.back(), next.pop_back();
         if (x.d2) dn2 = next.back(), next.pop_back();
         // an address or a number that is not read here, or only behind a call: made where it is
-        if (x.d && remat[x.d] && !x.fp && (x.op == MImm || x.op == MLea) && !x.tied && !soon(b, i, dn)) {
+        if (x.d && remat[x.d] && !x.fp && (x.op == MImm || (x.op == MLea && !hoisted[x.d])) && !x.tied && !soon(b, i, dn)) {
           x.op = MGone;
           nu[x.d] = dn;
           continue;
@@ -630,7 +640,7 @@ struct Alloc_ {
         });
         if ((x.tied || x.op == MAdd || x.op == MMov) && x.a && x.d) {
           if (hint[x.d] != NoReg && hint[x.a] == NoReg) hint[x.a] = hint[x.d];
-          if (!hintv[x.a]) hintv[x.a] = hintv[x.d];
+          if (!hintv[x.a] && !(x.op == MAdd && x.b && hintv[x.d] == x.b)) hintv[x.a] = hintv[x.d];
         }
       }
     }
@@ -863,7 +873,8 @@ struct Alloc_ {
     for (int32_t v : dying) unset(v);
     if (d) {
       if (!tied) {
-        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
+        if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
+        else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
         else dr = pick(d, 0);
       }
       set(d, dr);
@@ -981,7 +992,24 @@ struct Alloc_ {
   std::vector<int32_t> after, reload;
   std::vector<std::pair<int32_t, int8_t>> newreg;
 
+  // MFn::webs: a phi and its arguments are live across a call when one of them is, so that all of them ask for a register that a call keeps.
+  void webs() {
+    for (bool more = true; more;) {
+      more = false;
+      for (const MBlk &b : f.blk)
+        for (const MPhi &p : b.phi) {
+          bool c = cross[p.d];
+          for (const MPhiArg &a : p.arg) c = c || (a.v && cross[a.v]);
+          if (!c) continue;
+          if (!cross[p.d]) cross[p.d] = 1, more = true;
+          for (const MPhiArg &a : p.arg)
+            if (a.v && !cross[a.v]) cross[a.v] = 1, more = true;
+        }
+    }
+  }
+
   void assign() {
+    if (f.webs) webs();
     hints();
     bytewise_values();
     std::vector<MIns> o;
@@ -1081,9 +1109,12 @@ struct Alloc_ {
       if (b.jreg) b.jreg = reg[b.jreg] + 1;
       b.ins = o;
     }
+    // (what the last block leaves in registers when it does not return: edges() takes a register of a phi for one that its block's entry says)
+    for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
+    busy = 0;
   }
   std::vector<int> mark;
-  std::vector<char> dead_;
+  std::vector<char> dead_, hoisted;
   bool lives(int32_t, int32_t, int32_t v) const { return !dead_[v]; }
 
   // The moves between the blocks.
@@ -1213,22 +1244,36 @@ struct Alloc_ {
     if (!f.blk[0].pred.empty()) throw Error{"a jump to the entry block"};
     // what is as cheap to make again as to load
     dead_.assign(nv, 1);
+    hoisted.assign(nv, 0);
+    std::vector<int32_t> defdepth(nv, -1), usedepth(nv, -1);
     isphi.assign(nv, 0);
     mark.assign(nv, NoReg);
     for (const MBlk &b : f.blk) {
-      if (b.jreg) dead_[b.jreg] = 0;
+      if (b.jreg) {
+        dead_[b.jreg] = 0;
+        if (b.depth > usedepth[b.jreg]) usedepth[b.jreg] = b.depth;
+      }
       for (const MPhi &p : b.phi)
         for (const MPhiArg &a : p.arg)
-          if (a.v) dead_[a.v] = 0;
+          if (a.v) {
+            dead_[a.v] = 0;
+            if (b.depth > usedepth[a.v]) usedepth[a.v] = b.depth;
+          }
       for (const MIns &i : b.ins) {
-        uses(i, [&](int32_t v, int8_t, int) { dead_[v] = 0; });
+        uses(i, [&](int32_t v, int8_t, int) {
+          dead_[v] = 0;
+          if (b.depth > usedepth[v]) usedepth[v] = b.depth;
+        });
         if (!i.d || i.d2 || i.mem.base || i.mem.index) continue;
         if (i.op == MImm || (i.op == MLea && i.mem.on) || (i.op == MLoad && i.mem.fcon >= 0)) {
           made.push_back(i);
           remat[i.d] = (int32_t)made.size();
+          if (i.op == MLea && i.mem.sym >= 0) defdepth[i.d] = b.depth;
         }
       }
     }
+    for (int32_t v = 0; v < nv; v++)
+      if (defdepth[v] >= 0 && usedepth[v] > defdepth[v]) hoisted[v] = 1;
     liveness();
     for (const MBlk &b : f.blk)
       if (b.zero) succs(b, [&](int32_t s) {

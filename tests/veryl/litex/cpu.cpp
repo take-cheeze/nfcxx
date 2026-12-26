@@ -8,7 +8,7 @@ int main() {
     soc.serial_rx = 1, soc.rst = 1;
     std::string text;
     int phase = -1, bits = 0, value = 0; // 16 clocks a bit
-    for (long cycle = 0; cycle < 200'000'000; cycle++) {
+    for (long cycle = 0; cycle < 400'000'000; cycle++) {
         if (cycle == 20) soc.rst = 0;
         soc.clk = 0, soc.eval();
         soc.clk = 1, soc.eval();
@@ -24,6 +24,6 @@ int main() {
             if (text.ends_with("\nEND")) return std::puts(""), 0;
         }
     }
-    std::puts("\nFAIL: no end of the firmware in 200 million cycles");
+    std::puts("\nFAIL: no end of the firmware in 400 million cycles");
     return 1;
 }

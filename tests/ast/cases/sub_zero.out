@@ -1,0 +1,19 @@
+0.0	0.0	-0.0	0.0	-0.0	0.0	0.0	0.0	0.0	0.0
+0.0	0.0	0.0	0.0	-0.0	inf	-inf
+0.0	-0.0	float
+0.0	0.0	float
+5	5	integer
+2.5	2.5	float
+-0.0	0.0	0	16	5	integer
+sub:0	add:0	sub:0	sub:0.0
+false	sub_zero.lua:14: attempt to perform arithmetic on a nil value
+false	sub_zero.lua:15: attempt to perform arithmetic on a nil value (field 'f')
+false	sub_zero.lua:16: attempt to sub a 'string' with a 'number'
+false	sub_zero.lua:17: attempt to perform arithmetic on a table value
+0.0	0.0	-1.5	inf
+-0.0	-inf
+0.0	0
+0.0	7
+-0.0	0.0
+0.0	0.0	-0.0
+-0.0	0.0

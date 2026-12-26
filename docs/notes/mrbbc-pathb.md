@@ -2257,6 +2257,12 @@ runtime call, whose own first test this repeats, so there is no closed-world con
 name, this is the branch in which the lookup did not find it. The byte is widened with `iconv`, which the C emitter takes for an
 unsigned char only.
 
+**`String#setbyte` in place** (`emit_str_setbyte`). `s.setbyte(i, v)` stores the byte where the registers hold a String and two small
+Integers, the index is in range, the String is neither frozen nor static (bits 2 and 32 of the header's flags) and it owns its bytes
+(its capacity is not 0: a borrowed String copies them at its first write). It clears `MStr.ascii_len`, as `check_mutable` does.
+Every other case, and every error, is `mrbbc_str_setbyte`'s. A method of the program named `setbyte` is found before this code, as
+for the call. The size builds (`--compact`) keep the call.
+
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.
 
@@ -6006,7 +6012,7 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   fibers needs the same from its core's `_sbrk`.
 - The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
-  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`); an object allocation that finds no memory collects (at the point where the
+  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`, and at most `-DMRBBC_GC_MAX_THRESHOLD=bytes`, unset by default); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
   the next collection, so dropped fibers are collected before the heap runs out.
 

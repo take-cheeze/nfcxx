@@ -1,0 +1,2634 @@
+# llvm-objdump -d -z --no-show-raw-insn of one core program of tools/xdna-llm (PLaMo 3, launch rfirst, core 1,3),
+# compiled by Peano (clang 22.0.0, Xilinx/llvm-aie b0d37423). The fixture of test_isa.rb.
+Disassembly of section .text:
+
+00000000 <__start>:
+       0:      	jl	#0x3220
+       6:      	movxm	sp, #0x70000
+       c:      	nop
+       e:      	nop
+      10:      	nop
+      12:      	nop
+      14:      	nopa	;		nopb	;		nopm	;		nopv
+
+00000020 <main>:
+      20:      	nopa	;		nopb	;		nops	;		paddxm	 [sp], #0xc0;		nopv
+      30:      	st	 r14, [sp, #-28]
+      34:      	st	 r15, [sp, #-24]
+      38:      	st	 r9, [sp, #-48]
+      3c:      	st	 r8, [sp, #-52]
+      40:      	st	 r10, [sp, #-44]
+      44:      	st	 p6, [sp, #-20]
+      48:      	st	 p7, [sp, #-16]
+      4c:      	st	 lr, [sp, #-56]
+      50:      	st	 r11, [sp, #-40]
+      54:      	mova	r0, #0x0;		st	 r12, [sp, #-36];		movxm	p0, #0x7f080
+      60:      	mova	r14, #-0x1;		st	 r13, [sp, #-32];		movx	r3, #0x0;		mov	r2, #0x0
+      6c:      	mova	r15, #0x1;		st	 r0, [sp, #-184];		movxm	r10, #0x7e880
+      78:      	mova	r9, #0x0;		st	 r0, [sp, #-188];		movxm	p6, #0x77ac0
+      84:      	mova	r8, #0x0;		st	 p0, [sp, #-60];		movxm	p7, #0x7f880
+
+00000090 <.LBB0_1>:
+      90:      	lda	 r11, [sp, #-188];		nopb	;		nopx
+      98:      	lda	 r0, [sp, #-60];		st	 r3, [sp, #-64]
+      9e:      	st	 r2, [sp, #-68]
+      a2:      	nop
+      a4:      	jl	#0x1610
+      aa:      	movxm	p1, #0x77900
+      b0:      	acq	#0x33, r14
+      b4:      	eq	 r27, r11, r15
+      b8:      	sel.nez	 r0, r0, r10, r27
+      bc:      	mov	p0, r0
+      c0:      	rel	#0x32, r15
+      c4:      	add	r0, r11, #0x1
+      c8:      	movxm	r12, #0x7f080
+      ce:      	movxm	p1, #0x70c00
+      d4:      	acq	#0x33, r14
+      d8:      	lt	 r27, r15, r0
+      dc:      	jl	#0x16f0
+      e2:      	sel.nez	 r13, r9, r0, r27
+      e6:      	movxm	r0, #0x1a00
+      ec:      	eq	 r27, r13, r15
+      f0:      	mova	r1, #0x0;		sel.nez	 r4, r12, r10, r27
+      f6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     100:      	nopa	;		nopb	;		rel	#0x32, r15
+     108:      	nop
+     10a:      	add	r0, r13, #0x1
+     10e:      	movxm	p1, #0x70c00
+     114:      	acq	#0x33, r14
+     118:      	lt	 r27, r15, r0
+     11c:      	jl	#0x16f0
+     122:      	sel.nez	 r13, r9, r0, r27
+     126:      	movxm	r0, #0x1a00
+     12c:      	eq	 r27, r13, r15
+     130:      	mova	r1, #0x1;		sel.nez	 r4, r12, r10, r27
+     136:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     140:      	nopa	;		nopb	;		rel	#0x32, r15
+     148:      	nop
+     14a:      	add	r0, r13, #0x1
+     14e:      	movxm	p1, #0x70c00
+     154:      	acq	#0x33, r14
+     158:      	lt	 r27, r15, r0
+     15c:      	jl	#0x16f0
+     162:      	sel.nez	 r13, r9, r0, r27
+     166:      	movxm	r0, #0x1a00
+     16c:      	eq	 r27, r13, r15
+     170:      	mova	r1, #0x2;		sel.nez	 r4, r12, r10, r27
+     176:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     180:      	nopa	;		nopb	;		rel	#0x32, r15
+     188:      	nop
+     18a:      	add	r0, r13, #0x1
+     18e:      	movxm	p1, #0x70c00
+     194:      	acq	#0x33, r14
+     198:      	lt	 r27, r15, r0
+     19c:      	jl	#0x16f0
+     1a2:      	sel.nez	 r13, r9, r0, r27
+     1a6:      	movxm	r0, #0x1a00
+     1ac:      	eq	 r27, r13, r15
+     1b0:      	mova	r1, #0x3;		sel.nez	 r4, r12, r10, r27
+     1b6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     1c0:      	nopa	;		nopb	;		rel	#0x32, r15
+     1c8:      	nop
+     1ca:      	add	r0, r13, #0x1
+     1ce:      	movxm	p1, #0x70c00
+     1d4:      	acq	#0x33, r14
+     1d8:      	lt	 r27, r15, r0
+     1dc:      	jl	#0x16f0
+     1e2:      	sel.nez	 r13, r9, r0, r27
+     1e6:      	movxm	r0, #0x1a00
+     1ec:      	eq	 r27, r13, r15
+     1f0:      	mova	r1, #0x4;		sel.nez	 r4, r12, r10, r27
+     1f6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     200:      	nopa	;		nopb	;		rel	#0x32, r15
+     208:      	nop
+     20a:      	add	r0, r13, #0x1
+     20e:      	movxm	p1, #0x70c00
+     214:      	acq	#0x33, r14
+     218:      	lt	 r27, r15, r0
+     21c:      	jl	#0x16f0
+     222:      	sel.nez	 r13, r9, r0, r27
+     226:      	movxm	r0, #0x1a00
+     22c:      	eq	 r27, r13, r15
+     230:      	mova	r1, #0x5;		sel.nez	 r4, r12, r10, r27
+     236:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     240:      	nopa	;		nopb	;		rel	#0x32, r15
+     248:      	nop
+     24a:      	add	r0, r13, #0x1
+     24e:      	movxm	p1, #0x70c00
+     254:      	acq	#0x33, r14
+     258:      	lt	 r27, r15, r0
+     25c:      	jl	#0x16f0
+     262:      	sel.nez	 r13, r9, r0, r27
+     266:      	movxm	r0, #0x1a00
+     26c:      	eq	 r27, r13, r15
+     270:      	mova	r1, #0x6;		sel.nez	 r4, r12, r10, r27
+     276:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     280:      	nopa	;		nopb	;		rel	#0x32, r15
+     288:      	nop
+     28a:      	add	r0, r13, #0x1
+     28e:      	movxm	p1, #0x70c00
+     294:      	acq	#0x33, r14
+     298:      	lt	 r27, r15, r0
+     29c:      	jl	#0x16f0
+     2a2:      	sel.nez	 r13, r9, r0, r27
+     2a6:      	movxm	r0, #0x1a00
+     2ac:      	eq	 r27, r13, r15
+     2b0:      	mova	r1, #0x7;		sel.nez	 r4, r12, r10, r27
+     2b6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     2c0:      	nopa	;		nopb	;		rel	#0x32, r15
+     2c8:      	nop
+     2ca:      	add	r0, r13, #0x1
+     2ce:      	movxm	p1, #0x70c00
+     2d4:      	acq	#0x33, r14
+     2d8:      	lt	 r27, r15, r0
+     2dc:      	jl	#0x16f0
+     2e2:      	sel.nez	 r13, r9, r0, r27
+     2e6:      	movxm	r0, #0x1a00
+     2ec:      	eq	 r27, r13, r15
+     2f0:      	mova	r1, #0x8;		sel.nez	 r4, r12, r10, r27
+     2f6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     300:      	nopa	;		nopb	;		rel	#0x32, r15
+     308:      	nop
+     30a:      	add	r0, r13, #0x1
+     30e:      	movxm	p1, #0x70c00
+     314:      	acq	#0x33, r14
+     318:      	lt	 r27, r15, r0
+     31c:      	jl	#0x16f0
+     322:      	sel.nez	 r13, r9, r0, r27
+     326:      	movxm	r0, #0x1a00
+     32c:      	eq	 r27, r13, r15
+     330:      	mova	r1, #0x9;		sel.nez	 r4, r12, r10, r27
+     336:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     340:      	nopa	;		nopb	;		rel	#0x32, r15
+     348:      	nop
+     34a:      	add	r0, r13, #0x1
+     34e:      	movxm	p1, #0x70c00
+     354:      	acq	#0x33, r14
+     358:      	lt	 r27, r15, r0
+     35c:      	jl	#0x16f0
+     362:      	sel.nez	 r13, r9, r0, r27
+     366:      	movxm	r0, #0x1a00
+     36c:      	eq	 r27, r13, r15
+     370:      	mova	r1, #0xa;		sel.nez	 r4, r12, r10, r27
+     376:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     380:      	nopa	;		nopb	;		rel	#0x32, r15
+     388:      	nop
+     38a:      	add	r0, r13, #0x1
+     38e:      	movxm	p1, #0x70c00
+     394:      	acq	#0x33, r14
+     398:      	lt	 r27, r15, r0
+     39c:      	jl	#0x16f0
+     3a2:      	sel.nez	 r13, r9, r0, r27
+     3a6:      	movxm	r0, #0x1a00
+     3ac:      	eq	 r27, r13, r15
+     3b0:      	mova	r1, #0xb;		sel.nez	 r4, r12, r10, r27
+     3b6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     3c0:      	nopa	;		nopb	;		rel	#0x32, r15
+     3c8:      	nop
+     3ca:      	add	r0, r13, #0x1
+     3ce:      	movxm	p1, #0x70c00
+     3d4:      	acq	#0x33, r14
+     3d8:      	lt	 r27, r15, r0
+     3dc:      	jl	#0x16f0
+     3e2:      	sel.nez	 r13, r9, r0, r27
+     3e6:      	movxm	r0, #0x1a00
+     3ec:      	eq	 r27, r13, r15
+     3f0:      	mova	r1, #0xc;		sel.nez	 r4, r12, r10, r27
+     3f6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     400:      	nopa	;		nopb	;		rel	#0x32, r15
+     408:      	nop
+     40a:      	add	r0, r13, #0x1
+     40e:      	movxm	p1, #0x70c00
+     414:      	acq	#0x33, r14
+     418:      	lt	 r27, r15, r0
+     41c:      	jl	#0x16f0
+     422:      	sel.nez	 r13, r9, r0, r27
+     426:      	movxm	r0, #0x1a00
+     42c:      	eq	 r27, r13, r15
+     430:      	mova	r1, #0xd;		sel.nez	 r4, r12, r10, r27
+     436:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     440:      	nopa	;		nopb	;		rel	#0x32, r15
+     448:      	nop
+     44a:      	add	r0, r13, #0x1
+     44e:      	movxm	p1, #0x70c00
+     454:      	acq	#0x33, r14
+     458:      	lt	 r27, r15, r0
+     45c:      	jl	#0x16f0
+     462:      	sel.nez	 r13, r9, r0, r27
+     466:      	movxm	r0, #0x1a00
+     46c:      	eq	 r27, r13, r15
+     470:      	mova	r1, #0xe;		sel.nez	 r4, r12, r10, r27
+     476:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     480:      	nopa	;		nopb	;		rel	#0x32, r15
+     488:      	nop
+     48a:      	add	r0, r13, #0x1
+     48e:      	movxm	p1, #0x70c00
+     494:      	acq	#0x33, r14
+     498:      	lt	 r27, r15, r0
+     49c:      	jl	#0x16f0
+     4a2:      	sel.nez	 r13, r9, r0, r27
+     4a6:      	movxm	r0, #0x1a00
+     4ac:      	eq	 r27, r13, r15
+     4b0:      	mova	r1, #0xf;		sel.nez	 r4, r12, r10, r27
+     4b6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     4c0:      	nopa	;		nopb	;		rel	#0x32, r15
+     4c8:      	nop
+     4ca:      	add	r0, r13, #0x1
+     4ce:      	movxm	p1, #0x70c00
+     4d4:      	acq	#0x33, r14
+     4d8:      	lt	 r27, r15, r0
+     4dc:      	jl	#0x16f0
+     4e2:      	sel.nez	 r13, r9, r0, r27
+     4e6:      	movxm	r0, #0x1a00
+     4ec:      	eq	 r27, r13, r15
+     4f0:      	mova	r1, #0x10;		sel.nez	 r4, r12, r10, r27
+     4f6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     500:      	nopa	;		nopb	;		rel	#0x32, r15
+     508:      	nop
+     50a:      	add	r0, r13, #0x1
+     50e:      	movxm	p1, #0x70c00
+     514:      	acq	#0x33, r14
+     518:      	lt	 r27, r15, r0
+     51c:      	jl	#0x16f0
+     522:      	sel.nez	 r13, r9, r0, r27
+     526:      	movxm	r0, #0x1a00
+     52c:      	eq	 r27, r13, r15
+     530:      	mova	r1, #0x11;		sel.nez	 r4, r12, r10, r27
+     536:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     540:      	nopa	;		nopb	;		rel	#0x32, r15
+     548:      	nop
+     54a:      	add	r0, r13, #0x1
+     54e:      	movxm	p1, #0x70c00
+     554:      	acq	#0x33, r14
+     558:      	lt	 r27, r15, r0
+     55c:      	jl	#0x16f0
+     562:      	sel.nez	 r13, r9, r0, r27
+     566:      	movxm	r0, #0x1a00
+     56c:      	eq	 r27, r13, r15
+     570:      	mova	r1, #0x12;		sel.nez	 r4, r12, r10, r27
+     576:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     580:      	nopa	;		nopb	;		rel	#0x32, r15
+     588:      	nop
+     58a:      	add	r0, r13, #0x1
+     58e:      	movxm	p1, #0x70c00
+     594:      	acq	#0x33, r14
+     598:      	lt	 r27, r15, r0
+     59c:      	jl	#0x16f0
+     5a2:      	sel.nez	 r13, r9, r0, r27
+     5a6:      	movxm	r0, #0x1a00
+     5ac:      	eq	 r27, r13, r15
+     5b0:      	mova	r1, #0x13;		sel.nez	 r4, r12, r10, r27
+     5b6:      	mova	r3, #0x140;		movx	r2, #0x5;		mov	p0, r4
+     5c0:      	nopa	;		nopb	;		rel	#0x32, r15;		nopm	;		nops
+     5ce:      	add	r0, r13, #0x1
+     5d2:      	lt	 r27, r15, r0
+     5d6:      	mova	r27, #0x0;		sel.nez	 r11, r9, r0, r27;		mov	r12, #0x0
+
+000005e0 <.LBB0_2>:
+     5e0:      	st	 r27, [sp, #-188];		eq	 r27, r11, r15
+     5e6:      	movxm	r0, #0x7f080
+     5ec:      	st	 r0, [sp, #-192];		movxm	r13, #0x7e880
+     5f6:      	movxm	p1, #0x70c00
+     5fc:      	jl	#0x16f0
+     602:      	movxm	r3, #0x500
+     608:      	acq	#0x33, r14
+     60c:      	sel.nez	 r1, r0, r13, r27
+     610:      	movxm	r0, #0x1500
+     616:      	mova	r2, #0x5;		movs	p0, r1;		mov	r1, r12
+     620:      	lda	 r11, [sp, #-192];		add	r0, r11, #0x1
+     626:      	movxm	p1, #0x70c00
+     62c:      	movxm	r3, #0x500
+     632:      	lt	 r27, r15, r0
+     636:      	rel	#0x32, r15
+     63a:      	sel.nez	 r10, r9, r0, r27
+     63e:      	jl	#0x16f0
+     644:      	movxm	r0, #0x1500
+     64a:      	acq	#0x33, r14
+     64e:      	eq	 r27, r10, r15
+     652:      	sel.nez	 r4, r11, r13, r27
+     656:      	mova	r2, #0x5;		or	 r1, r12, r15;		mov	p0, r4
+     660:      	nopa	;		nopb	;		nops	;		rel	#0x32, r15;		nopm	;		nopv
+     670:      	add	r0, r10, #0x1
+     674:      	movxm	p1, #0x70c00
+     67a:      	movxm	r3, #0x500
+     680:      	acq	#0x33, r14
+     684:      	lt	 r27, r15, r0
+     688:      	sel.nez	 r10, r9, r0, r27
+     68c:      	jl	#0x16f0
+     692:      	mova	r0, #0x2;		eq	 r27, r10, r15
+     698:      	or	 r1, r12, r0
+     69c:      	movxm	r0, #0x1500
+     6a2:      	sel.nez	 r4, r11, r13, r27
+     6a6:      	mova	r2, #0x5;		or	 r11, r13, r13;		mov	p0, r4
+     6b0:      	lda	 r0, [sp, #-192];		nopb	;		nops	;		add	r0, r10, #0x1;		nopm	;		nopv
+     6c0:      	movxm	p1, #0x70c00
+     6c6:      	movxm	r3, #0x500
+     6cc:      	lt	 r27, r15, r0
+     6d0:      	rel	#0x32, r15
+     6d4:      	sel.nez	 r13, r9, r0, r27
+     6d8:      	eq	 r27, r13, r15
+     6dc:      	jl	#0x16f0
+     6e2:      	acq	#0x33, r14
+     6e6:      	mova	r0, #0x3;		sel.nez	 r1, r0, r11, r27
+     6ec:      	or	 r10, r12, r0
+     6f0:      	movxm	r0, #0x1500
+     6f6:      	mova	r2, #0x5;		movs	p0, r1;		mov	r1, r10
+     700:      	lda	 r27, [sp, #-188];		nopb	;		nops	;		nopxm	;		nopv
+     710:      	nop
+     712:      	nop
+     714:      	add	r0, r13, #0x1
+     718:      	mova	r1, #0x4f;		lt	 r27, r15, r0
+     71e:      	ltu	 r1, r10, r1
+     722:      	sel.nez	 r11, r9, r0, r27
+     726:      	sel.eqz	 r1, r1, r9, r27
+     72a:      	jnz	 r1, #0x5e0
+     730:      	nop
+     732:      	mova	r0, #0x4;		add	r12, r12, #0x4
+     738:      	ltu	 r0, r12, r0
+     73c:      	rel	#0x32, r15
+     740:      	add	 r27, r27, r0
+     744:      	nop
+     746:      	movxm	p0, #0x77900
+     74c:      	lda	 r2, [p0, #0]
+     750:      	nop
+     752:      	nop
+     754:      	nop
+     756:      	nop
+     758:      	nop
+     75a:      	nop
+     75c:      	ge	 r0, r9, r2
+     760:      	jnz	 r0, #0x1460
+     766:      	nop
+     768:      	nop
+     76a:      	nop
+     76c:      	nop
+     76e:      	st	 r11, [sp, #-188]
+     772:      	j	#0x7d0
+     778:      	nop
+     77a:      	nop
+     77c:      	mova	r0, #-0x1f
+     780:      	st	 r2, [sp, #-76];		ashl	 r0, r2, r0
+     786:      	mova	r4, #0x0;		st	 r0, [sp, #-72];		movx	r5, #0x0
+
+00000790 <.LBB0_5>:
+     790:      	lda	 r5, [sp, #-80];		nopx
+     796:      	lda	 r4, [sp, #-84]
+     79a:      	lda	 r2, [sp, #-76]
+     79e:      	lda	 r3, [sp, #-72]
+     7a2:      	nop
+     7a4:      	nop
+     7a6:      	nop
+     7a8:      	ltu	 r0, r5, r15
+     7ac:      	add	 r4, r4, r0
+     7b0:      	ltu	 r0, r5, r2
+     7b4:      	lt	 r1, r4, r3
+     7b8:      	eq	 r27, r4, r3
+     7bc:      	sel.nez	 r0, r0, r1, r27
+     7c0:      	jz	 r0, #0x1460
+     7c6:      	nop
+     7c8:      	nop
+     7ca:      	nop
+     7cc:      	nop
+     7ce:      	nop
+
+000007d0 <.LBB0_6>:
+     7d0:      	nopa	;		nopb	;		nops	;		add	r1, r5, #0x1;		nopm	;		nopv
+     7e0:      	mova	r2, #0x2;		movxm	p0, #0x77900
+     7ea:      	st	 r1, [sp, #-80];		lshl	 r1, r1, r2
+     7f0:      	mov	dj0, r1
+     7f4:      	lda	 r3, [p0, dj0]
+     7f8:      	nop
+     7fa:      	nop
+     7fc:      	nop
+     7fe:      	nop
+     800:      	nop
+     802:      	nop
+     804:      	ge	 r1, r9, r3
+     808:      	jnz	 r1, #0x790
+     80e:      	nop
+     810:      	nop
+     812:      	nop
+     814:      	nop
+     816:      	st	 r4, [sp, #-84]
+     81a:      	lshl	 r0, r5, r2
+     81e:      	mov	m0, r0
+     822:      	mova	m0, #0x24;		paddb	 [p0], m0
+     828:      	mova	m0, #0x20;		paddb	 [p0], m0
+     82e:      	lda	 r1, [p0], m0
+     832:      	lda	 r2, [p0], m0
+     836:      	lda	 r4, [p0], m0
+     83a:      	lda	 r5, [p0], m0
+     83e:      	lda	 r6, [p0], m0
+     842:      	lda	 r7, [p0], m0
+     846:      	lda	 r16, [p0], m0
+     84a:      	lda	 r19, [p0], m0;		st	 r3, [sp, #-108]
+     850:      	lda	 r0, [p0], m0;		st	 r1, [sp, #-172]
+     856:      	lda	 r0, [p0], m0;		st	 r2, [sp, #-168]
+     85c:      	st	 r4, [sp, #-164]
+     860:      	lda	 r13, [p0, #0];		st	 r5, [sp, #-148]
+     866:      	st	 r6, [sp, #-160]
+     86a:      	st	 r7, [sp, #-156]
+     86e:      	st	 r16, [sp, #-192]
+     872:      	st	 r0, [sp, #-144]
+     876:      	mova	r0, #-0x1f;		st	 r0, [sp, #-140]
+     87c:      	st	 r19, [sp, #-152];		ashl	 r17, r3, r0
+     882:      	st	 r13, [sp, #-100];		ashl	 r4, r4, r0
+     888:      	st	 r17, [sp, #-104];		ashl	 r17, r1, r0
+     88e:      	st	 r4, [sp, #-96];		ashl	 r4, r6, r0
+     894:      	st	 r4, [sp, #-92];		j	#0x910
+     89e:      	st	 r17, [sp, #-136];		ashl	 r4, r7, r0
+     8a4:      	st	 r4, [sp, #-132];		ashl	 r17, r2, r0
+     8aa:      	st	 r17, [sp, #-124];		ashl	 r4, r19, r0
+     8b0:      	st	 r4, [sp, #-128];		ashl	 r0, r13, r0
+     8b6:      	mova	r4, #0x0;		st	 r0, [sp, #-88];		movx	r7, #0x0
+
+000008c0 <.LBB0_8>:
+     8c0:      	lda	 r4, [sp, #-116];		nopb	;		nopxm	;		nops
+     8ce:      	nop
+     8d0:      	lda	 r7, [sp, #-112]
+     8d4:      	lda	 r3, [sp, #-108]
+     8d8:      	lda	 r2, [sp, #-104]
+     8dc:      	nop
+     8de:      	nop
+     8e0:      	add	r4, r4, #0x1
+     8e4:      	ltu	 r0, r4, r15
+     8e8:      	add	 r7, r7, r0
+     8ec:      	ltu	 r0, r4, r3
+     8f0:      	lt	 r1, r7, r2
+     8f4:      	lda	 r2, [sp, #-168];		eq	 r27, r7, r2
+     8fa:      	lda	 r1, [sp, #-172];		sel.nez	 r0, r0, r1, r27
+     900:      	jz	 r0, #0x790
+     906:      	nop
+     908:      	nop
+     90a:      	nop
+     90c:      	nop
+     90e:      	nop
+
+00000910 <.LBB0_9>:
+     910:      	nopa	;		nopb	;		nops	;		ge	 r0, r9, r1;		nopm	;		nopv
+     920:      	lda	 r11, [sp, #-188];		jz	 r0, #0x11f0
+     92a:      	nop
+     92c:      	nop
+     92e:      	st	 r4, [sp, #-116]
+     932:      	st	 r7, [sp, #-112]
+     936:      	mova	r4, #0x0;		st	 r8, [sp, #-120];		movx	r3, #0x0
+
+00000940 <.LBB0_10>:
+     940:      	lda	 r0, [sp, #-164];		nopb	;		nops	;		nopxm	;		nopv
+     950:      	nop
+     952:      	nop
+     954:      	nop
+     956:      	nop
+     958:      	nop
+     95a:      	lda	 r8, [sp, #-120]
+     95e:      	lda	 r13, [sp, #-96];		ge	 r0, r9, r0
+     964:      	jnz	 r0, #0xa60
+     96a:      	nop
+     96c:      	nop
+     96e:      	mova	r12, #0x0;		movx	r10, #0x0
+     974:      	movxm	p6, #0x77ac0
+     97a:      	movxm	p7, #0x7f880
+
+00000980 <.LBB0_11>:
+     980:      	nopa	;		nopb	;		nops	;		jl	#0x1cf0;		nopv
+     990:      	eq	 r27, r8, r15;		mov	r0, p6
+     996:      	acq	#0x30, r14;		mov	r1, p7
+     99c:      	movxm	p0, #0x70c00
+     9a2:      	sel.nez	 r2, r0, r1, r27
+     9a6:      	mova	r1, #0x0;		movx	r0, #0x0;		mov	p1, r2
+     9b0:      	nopa	;		rel	#0x31, r15;		nopm
+     9ba:      	add	r0, r8, #0x1
+     9be:      	movxm	r1, #0x7e880
+     9c4:      	movxm	p1, #0x7f8c0
+     9ca:      	acq	#0x33, r14
+     9ce:      	lt	 r27, r15, r0
+     9d2:      	jl	#0x1ec0
+     9d8:      	sel.nez	 r8, r9, r0, r27
+     9dc:      	eq	 r27, r11, r15
+     9e0:      	movxm	r0, #0x7f080
+     9e6:      	sel.nez	 r1, r0, r1, r27
+     9ea:      	mova	r0, #0x0;		mov	p0, r1
+     9f0:      	nopa	;		nopb	;		rel	#0x32, r15
+     9f8:      	nop
+     9fa:      	nop
+     9fc:      	nop
+     9fe:      	lda	 r0, [sp, #-148]
+     a02:      	jl	#0x21c0
+     a08:      	add	r0, r11, #0x1
+     a0c:      	movxm	p0, #0x70c00
+     a12:      	movxm	p1, #0x7f8c0
+     a18:      	lt	 r27, r15, r0
+     a1c:      	sel.nez	 r11, r9, r0, r27
+     a20:      	lda	 r0, [sp, #-164];		nopb	;		nops	;		nopxm	;		nopv
+     a30:      	nopx
+     a34:      	add	r10, r10, #0x1
+     a38:      	ltu	 r0, r10, r15
+     a3c:      	add	 r12, r12, r0
+     a40:      	lt	 r1, r12, r13
+     a44:      	eq	 r27, r12, r13
+     a48:      	ltu	 r0, r10, r0
+     a4c:      	sel.nez	 r0, r0, r1, r27
+     a50:      	jnz	 r0, #0x980
+     a56:      	nop
+     a58:      	nop
+     a5a:      	nop
+     a5c:      	nop
+     a5e:      	nop
+
+00000a60 <.LBB0_12>:
+     a60:      	lda	 r0, [sp, #-160];		nopb	;		nopx
+     a68:      	nop
+     a6a:      	nop
+     a6c:      	nop
+     a6e:      	nop
+     a70:      	nop
+     a72:      	nop
+     a74:      	ge	 r0, r9, r0
+     a78:      	jnz	 r0, #0xaf0
+     a7e:      	nop
+     a80:      	nop
+     a82:      	nop
+     a84:      	nop
+     a86:      	lda	 r13, [sp, #-92];		movx	r12, #0x0;		mov	r10, #0x0
+
+00000a90 <.LBB0_13>:
+     a90:      	nopa	;		nopb	;		nops	;		jl	#0x2350;		nopv
+     aa0:      	nopx
+     aa4:      	nop
+     aa6:      	nop
+     aa8:      	nop
+     aaa:      	movxm	p0, #0x70c00
+     ab0:      	lda	 r0, [sp, #-160];		nopb	;		nops	;		nopxm	;		nopv
+     ac0:      	nopx
+     ac4:      	add	r10, r10, #0x1
+     ac8:      	ltu	 r0, r10, r15
+     acc:      	add	 r12, r12, r0
+     ad0:      	lt	 r1, r12, r13
+     ad4:      	eq	 r27, r12, r13
+     ad8:      	ltu	 r0, r10, r0
+     adc:      	sel.nez	 r0, r0, r1, r27
+     ae0:      	jnz	 r0, #0xa90
+     ae6:      	nop
+     ae8:      	nop
+     aea:      	nop
+     aec:      	nop
+     aee:      	nop
+
+00000af0 <.LBB0_14>:
+     af0:      	lda	 r0, [sp, #-156];		nopb	;		nopxm
+     afc:      	nop
+     afe:      	nop
+     b00:      	nop
+     b02:      	nop
+     b04:      	nop
+     b06:      	nop
+     b08:      	ge	 r0, r9, r0
+     b0c:      	jnz	 r0, #0xe30
+     b12:      	nop
+     b14:      	nop
+     b16:      	nop
+     b18:      	nop
+     b1a:      	mova	r4, #0x0;		movx	r3, #0x0
+
+00000b20 <.LBB0_15>:
+     b20:      	st	 r4, [sp, #-176]
+     b24:      	st	 r3, [sp, #-180]
+     b28:      	eq	 r27, r8, r15;		mov	r0, p6
+     b2e:      	jl	#0x1cf0
+     b34:      	movxm	p0, #0x70c00
+     b3a:      	acq	#0x30, r14;		mov	r1, p7
+     b40:      	sel.nez	 r2, r0, r1, r27
+     b44:      	movxm	r0, #0x1500
+     b4a:      	mova	r1, #0x0;		mov	p1, r2
+     b50:      	nopa	;		nopb	;		rel	#0x31, r15
+     b58:      	add	r0, r8, #0x1
+     b5c:      	movxm	r1, #0x7e880
+     b62:      	movxm	p1, #0x7f8c0
+     b68:      	st	 r11, [sp, #-188];		lt	 r27, r15, r0
+     b6e:      	sel.nez	 r8, r9, r0, r27
+     b72:      	jl	#0x1ec0
+     b78:      	eq	 r27, r11, r15
+     b7c:      	acq	#0x33, r14
+     b80:      	movxm	r0, #0x7f080
+     b86:      	sel.nez	 r1, r0, r1, r27
+     b8a:      	mova	r0, #0x0;		mov	p0, r1
+     b90:      	nopa	;		rel	#0x32, r15
+     b96:      	nop
+     b98:      	nop
+     b9a:      	mova	r27, #0x0;		movx	r12, #0x0
+
+00000ba0 <.LBB0_16>:
+     ba0:      	lda	 r1, [sp, #-192]
+     ba4:      	jl	#0x2430
+     baa:      	nop
+     bac:      	nop
+     bae:      	movxm	p0, #0x70c00
+     bb4:      	movxm	p1, #0x7f8c0
+     bba:      	or	 r0, r12, r12;		mov	r11, r27
+     bc0:      	nopa	;		nopb	;		nops	;		jl	#0x2580;		nopv
+     bd0:      	eq	 r27, r8, r15;		mov	r13, p6
+     bd6:      	acq	#0x30, r14;		mov	r10, p7
+     bdc:      	movxm	p0, #0x70c00
+     be2:      	sel.nez	 r0, r13, r10, r27
+     be6:      	mova	r1, #0x0;		movs	p1, r0;		mov	r0, r12
+     bf0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     c00:      	nop
+     c02:      	add	r0, r8, #0x1
+     c06:      	movxm	p0, #0x70c00
+     c0c:      	acq	#0x30, r14
+     c10:      	jl	#0x2580
+     c16:      	lt	 r27, r15, r0
+     c1a:      	sel.nez	 r8, r9, r0, r27
+     c1e:      	eq	 r27, r8, r15
+     c22:      	sel.nez	 r0, r13, r10, r27
+     c26:      	mova	r1, #0x1;		movs	p1, r0;		mov	r0, r12
+     c30:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     c40:      	nop
+     c42:      	add	r0, r8, #0x1
+     c46:      	movxm	p0, #0x70c00
+     c4c:      	acq	#0x30, r14
+     c50:      	jl	#0x2580
+     c56:      	lt	 r27, r15, r0
+     c5a:      	sel.nez	 r8, r9, r0, r27
+     c5e:      	eq	 r27, r8, r15
+     c62:      	sel.nez	 r0, r13, r10, r27
+     c66:      	mova	r1, #0x2;		movs	p1, r0;		mov	r0, r12
+     c70:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     c80:      	nop
+     c82:      	add	r0, r8, #0x1
+     c86:      	movxm	p0, #0x70c00
+     c8c:      	acq	#0x30, r14
+     c90:      	jl	#0x2580
+     c96:      	lt	 r27, r15, r0
+     c9a:      	sel.nez	 r8, r9, r0, r27
+     c9e:      	eq	 r27, r8, r15
+     ca2:      	sel.nez	 r0, r13, r10, r27
+     ca6:      	mova	r1, #0x3;		movs	p1, r0;		mov	r0, r12
+     cb0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     cc0:      	nop
+     cc2:      	add	r0, r8, #0x1
+     cc6:      	movxm	p0, #0x70c00
+     ccc:      	acq	#0x30, r14
+     cd0:      	jl	#0x2580
+     cd6:      	lt	 r27, r15, r0
+     cda:      	sel.nez	 r8, r9, r0, r27
+     cde:      	eq	 r27, r8, r15
+     ce2:      	sel.nez	 r0, r13, r10, r27
+     ce6:      	mova	r1, #0x4;		movs	p1, r0;		mov	r0, r12
+     cf0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     d00:      	nop
+     d02:      	add	r0, r8, #0x1
+     d06:      	movxm	p0, #0x70c00
+     d0c:      	acq	#0x30, r14
+     d10:      	jl	#0x2580
+     d16:      	lt	 r27, r15, r0
+     d1a:      	sel.nez	 r8, r9, r0, r27
+     d1e:      	eq	 r27, r8, r15
+     d22:      	sel.nez	 r0, r13, r10, r27
+     d26:      	mova	r1, #0x5;		movs	p1, r0;		mov	r0, r12
+     d30:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     d40:      	nop
+     d42:      	add	r0, r8, #0x1
+     d46:      	movxm	p0, #0x70c00
+     d4c:      	acq	#0x30, r14
+     d50:      	jl	#0x2580
+     d56:      	lt	 r27, r15, r0
+     d5a:      	sel.nez	 r8, r9, r0, r27
+     d5e:      	eq	 r27, r8, r15
+     d62:      	sel.nez	 r0, r13, r10, r27
+     d66:      	mova	r1, #0x6;		movs	p1, r0;		mov	r0, r12
+     d70:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     d80:      	nop
+     d82:      	add	r0, r8, #0x1
+     d86:      	movxm	p0, #0x70c00
+     d8c:      	acq	#0x30, r14
+     d90:      	jl	#0x2580
+     d96:      	lt	 r27, r15, r0
+     d9a:      	sel.nez	 r8, r9, r0, r27
+     d9e:      	eq	 r27, r8, r15
+     da2:      	sel.nez	 r0, r13, r10, r27
+     da6:      	mova	r1, #0x7;		movs	p1, r0;		mov	r0, r12
+     db0:      	nopa	;		add	r0, r8, #0x1;		nopm
+     dba:      	lt	 r27, r15, r0
+     dbe:      	mova	r0, #0x4;		sel.nez	 r8, r9, r0, r27
+     dc4:      	ltu	 r0, r12, r0;		mov	r27, r11
+     dca:      	sel.eqz	 r0, r0, r9, r27
+     dce:      	jnz	 r0, #0xba0
+     dd4:      	nop
+     dd6:      	rel	#0x31, r15
+     dda:      	add	r12, r12, #0x1
+     dde:      	ltu	 r1, r12, r15
+     de2:      	add	 r27, r11, r1
+     de6:      	lda	 r3, [sp, #-180]
+     dea:      	nop
+     dec:      	lda	 r4, [sp, #-176]
+     df0:      	lda	 r2, [sp, #-132]
+     df4:      	nop
+     df6:      	lda	 r0, [sp, #-156]
+     dfa:      	nop
+     dfc:      	add	r3, r3, #0x1
+     e00:      	ltu	 r0, r3, r15
+     e04:      	add	 r4, r4, r0
+     e08:      	lda	 r1, [sp, #-188];		lt	 r1, r4, r2
+     e0e:      	eq	 r27, r4, r2
+     e12:      	ltu	 r0, r3, r0
+     e16:      	sel.nez	 r0, r0, r1, r27
+     e1a:      	jnz	 r0, #0xb20
+     e20:      	nop
+     e22:      	nop
+     e24:      	add	r1, r1, #0x1
+     e28:      	lt	 r27, r15, r1
+     e2c:      	sel.nez	 r11, r9, r1, r27
+
+00000e30 <.LBB0_18>:
+     e30:      	lda	 r10, [sp, #-152];		nopb	;		nopx
+     e38:      	nop
+     e3a:      	nop
+     e3c:      	nop
+     e3e:      	nop
+     e40:      	nop
+     e42:      	nop
+     e44:      	ge	 r0, r9, r10
+     e48:      	jnz	 r0, #0x10d0
+     e4e:      	nop
+     e50:      	nop
+     e52:      	nop
+     e54:      	nop
+     e56:      	mova	r11, #0x0;		st	 r11, [sp, #-188];		movx	r2, #0x0
+
+00000e60 <.LBB0_19>:
+     e60:      	lda	 r0, [sp, #-144];		nopb	;		nopxm
+     e6c:      	nop
+     e6e:      	nop
+     e70:      	lda	 r1, [sp, #-140]
+     e74:      	jl	#0x26a0
+     e7a:      	nop
+     e7c:      	nop
+     e7e:      	mul	r12, r0, r2
+     e82:      	st	 r2, [sp, #-180];		movxm	p0, #0x70c00
+     e8c:      	mov	r0, r12
+     e90:      	nopa	;		nopb	;		nops	;		jl	#0x2580;		nopv
+     ea0:      	eq	 r27, r8, r15;		mov	r13, p6
+     ea6:      	acq	#0x30, r14;		mov	r10, p7
+     eac:      	movxm	p0, #0x70c00
+     eb2:      	sel.nez	 r0, r13, r10, r27
+     eb6:      	mova	r1, #0x0;		movs	p1, r0;		mov	r0, r12
+     ec0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     ed0:      	nop
+     ed2:      	add	r0, r8, #0x1
+     ed6:      	movxm	p0, #0x70c00
+     edc:      	acq	#0x30, r14
+     ee0:      	jl	#0x2580
+     ee6:      	lt	 r27, r15, r0
+     eea:      	sel.nez	 r8, r9, r0, r27
+     eee:      	eq	 r27, r8, r15
+     ef2:      	sel.nez	 r0, r13, r10, r27
+     ef6:      	mova	r1, #0x1;		movs	p1, r0;		mov	r0, r12
+     f00:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     f10:      	nop
+     f12:      	add	r0, r8, #0x1
+     f16:      	movxm	p0, #0x70c00
+     f1c:      	acq	#0x30, r14
+     f20:      	jl	#0x2580
+     f26:      	lt	 r27, r15, r0
+     f2a:      	sel.nez	 r8, r9, r0, r27
+     f2e:      	eq	 r27, r8, r15
+     f32:      	sel.nez	 r0, r13, r10, r27
+     f36:      	mova	r1, #0x2;		movs	p1, r0;		mov	r0, r12
+     f40:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     f50:      	nop
+     f52:      	add	r0, r8, #0x1
+     f56:      	movxm	p0, #0x70c00
+     f5c:      	acq	#0x30, r14
+     f60:      	jl	#0x2580
+     f66:      	lt	 r27, r15, r0
+     f6a:      	sel.nez	 r8, r9, r0, r27
+     f6e:      	eq	 r27, r8, r15
+     f72:      	sel.nez	 r0, r13, r10, r27
+     f76:      	mova	r1, #0x3;		movs	p1, r0;		mov	r0, r12
+     f80:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     f90:      	nop
+     f92:      	add	r0, r8, #0x1
+     f96:      	movxm	p0, #0x70c00
+     f9c:      	acq	#0x30, r14
+     fa0:      	jl	#0x2580
+     fa6:      	lt	 r27, r15, r0
+     faa:      	sel.nez	 r8, r9, r0, r27
+     fae:      	eq	 r27, r8, r15
+     fb2:      	sel.nez	 r0, r13, r10, r27
+     fb6:      	mova	r1, #0x4;		movs	p1, r0;		mov	r0, r12
+     fc0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+     fd0:      	nop
+     fd2:      	add	r0, r8, #0x1
+     fd6:      	movxm	p0, #0x70c00
+     fdc:      	acq	#0x30, r14
+     fe0:      	jl	#0x2580
+     fe6:      	lt	 r27, r15, r0
+     fea:      	sel.nez	 r8, r9, r0, r27
+     fee:      	eq	 r27, r8, r15
+     ff2:      	sel.nez	 r0, r13, r10, r27
+     ff6:      	mova	r1, #0x5;		movs	p1, r0;		mov	r0, r12
+    1000:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+    1010:      	nop
+    1012:      	add	r0, r8, #0x1
+    1016:      	movxm	p0, #0x70c00
+    101c:      	acq	#0x30, r14
+    1020:      	jl	#0x2580
+    1026:      	lt	 r27, r15, r0
+    102a:      	sel.nez	 r8, r9, r0, r27
+    102e:      	eq	 r27, r8, r15
+    1032:      	sel.nez	 r0, r13, r10, r27
+    1036:      	mova	r1, #0x6;		movs	p1, r0;		mov	r0, r12
+    1040:      	nopa	;		rel	#0x31, r15;		nopm
+    104a:      	nop
+    104c:      	nop
+    104e:      	add	r0, r8, #0x1
+    1052:      	lda	 r10, [sp, #-152];		movxm	p0, #0x70c00
+    105c:      	lt	 r27, r15, r0
+    1060:      	jl	#0x2580
+    1066:      	sel.nez	 r8, r9, r0, r27
+    106a:      	acq	#0x30, r14
+    106e:      	eq	 r27, r8, r15
+    1072:      	sel.nez	 r0, r13, r10, r27
+    1076:      	mova	r1, #0x7;		movs	p1, r0;		mov	r0, r12
+    1080:      	lda	 r2, [sp, #-180];		nopb	;		nopx
+    1088:      	nop
+    108a:      	nop
+    108c:      	nop
+    108e:      	lda	 r3, [sp, #-128];		add	r0, r8, #0x1
+    1094:      	lt	 r27, r15, r0
+    1098:      	sel.nez	 r8, r9, r0, r27
+    109c:      	add	r2, r2, #0x1
+    10a0:      	ltu	 r0, r2, r15
+    10a4:      	add	 r11, r11, r0
+    10a8:      	ltu	 r0, r2, r10
+    10ac:      	lt	 r1, r11, r3
+    10b0:      	eq	 r27, r11, r3
+    10b4:      	sel.nez	 r0, r0, r1, r27
+    10b8:      	jnz	 r0, #0xe60
+    10be:      	nop
+    10c0:      	nop
+    10c2:      	nop
+    10c4:      	nop
+    10c6:      	rel	#0x31, r15
+    10ca:      	nop
+    10cc:      	nop
+    10ce:      	nop
+
+000010d0 <.LBB0_21>:
+    10d0:      	lda	 r13, [sp, #-100];		nopxm
+    10da:      	nop
+    10dc:      	nop
+    10de:      	nop
+    10e0:      	nop
+    10e2:      	nop
+    10e4:      	nop
+    10e6:      	ge	 r0, r9, r13
+    10ea:      	jnz	 r0, #0x8c0
+    10f0:      	nop
+    10f2:      	nop
+    10f4:      	nop
+    10f6:      	lda	 r11, [sp, #-88]
+    10fa:      	mova	r10, #0x0;		movx	r12, #0x0
+
+00001100 <.LBB0_22>:
+    1100:      	nopa	;		nopb	;		nops	;		jl	#0x31f0;		nopv
+    1110:      	eq	 r27, r8, r15;		mov	r0, p6
+    1116:      	acq	#0x30, r14;		mov	r1, p7
+    111c:      	movxm	p0, #0x70c00
+    1122:      	nopa	;		sel.nez	 r0, r0, r1, r27
+    1128:      	movs	p1, r0;		mov	r0, r12
+    1130:      	nopa	;		add	r0, r8, #0x1;		nopm
+    113a:      	add	r12, r12, #0x1
+    113e:      	lt	 r27, r15, r0
+    1142:      	sel.nez	 r8, r9, r0, r27
+    1146:      	ltu	 r0, r12, r15
+    114a:      	add	 r10, r10, r0
+    114e:      	ltu	 r0, r12, r13
+    1152:      	lt	 r1, r10, r11
+    1156:      	eq	 r27, r10, r11
+    115a:      	sel.nez	 r0, r0, r1, r27
+    115e:      	jnz	 r0, #0x1100
+    1164:      	nop
+    1166:      	rel	#0x31, r15
+    116a:      	nop
+    116c:      	nop
+    116e:      	nop
+    1170:      	j	#0x8c0
+    1176:      	nop
+    1178:      	nop
+    117a:      	nop
+    117c:      	nop
+    117e:      	nop
+
+00001180 <.LBB0_23>:
+    1180:      	lda	 r2, [sp, #-184];		nopb	;		nops	;		nopxm	;		nopv
+    1190:      	lda	 r9, [sp, #-172];		nopx
+    1196:      	lda	 r3, [sp, #-188]
+    119a:      	lda	 r8, [sp, #-168];		movx	r12, #0x0
+
+000011a0 <.LBB0_24>:
+    11a0:      	lda	 r4, [sp, #-180];		nopxm
+    11aa:      	nop
+    11ac:      	lda	 r2, [sp, #-136]
+    11b0:      	nop
+    11b2:      	nop
+    11b4:      	add	r3, r3, #0x1
+    11b8:      	ltu	 r0, r3, r15
+    11bc:      	add	 r4, r4, r0
+    11c0:      	lda	 r1, [sp, #-176];		st	 r2, [sp, #-184];		ltu	 r0, r3, r9
+    11ca:      	lt	 r1, r4, r2
+    11ce:      	eq	 r27, r4, r2
+    11d2:      	sel.nez	 r0, r0, r1, r27
+    11d6:      	jz	 r0, #0x940
+    11dc:      	nop
+    11de:      	nop
+    11e0:      	add	r1, r1, #0x1
+    11e4:      	lt	 r27, r15, r1;		mov	r2, r8
+    11ea:      	mova	r9, #0x0;		sel.nez	 r11, r12, r1, r27
+
+000011f0 <.LBB0_25>:
+    11f0:      	nopa	;		nopb	;		st	 r4, [sp, #-180];		nopxm	;		nopv
+    1200:      	st	 r3, [sp, #-188];		eq	 r27, r11, r15
+    1206:      	movxm	r12, #0x7f080
+    120c:      	jl	#0x17a0
+    1212:      	movxm	r10, #0x7e880
+    1218:      	acq	#0x33, r14
+    121c:      	movxm	p1, #0x78000
+    1222:      	sel.nez	 r1, r12, r10, r27
+    1226:      	mova	r0, #0x0;		ge	 r8, r9, r2;		mov	p0, r1
+    1230:      	rel	#0x32, r15
+    1234:      	nop
+    1236:      	add	r0, r11, #0x1
+    123a:      	movxm	p1, #0x78000
+    1240:      	acq	#0x33, r14
+    1244:      	jl	#0x17a0
+    124a:      	lt	 r27, r15, r0
+    124e:      	sel.nez	 r13, r9, r0, r27
+    1252:      	eq	 r27, r13, r15
+    1256:      	sel.nez	 r1, r12, r10, r27
+    125a:      	mova	r0, #0x1;		mov	p0, r1
+    1260:      	rel	#0x32, r15
+    1264:      	nop
+    1266:      	add	r0, r13, #0x1
+    126a:      	movxm	p1, #0x78000
+    1270:      	acq	#0x33, r14
+    1274:      	jl	#0x17a0
+    127a:      	lt	 r27, r15, r0
+    127e:      	sel.nez	 r13, r9, r0, r27
+    1282:      	eq	 r27, r13, r15
+    1286:      	sel.nez	 r1, r12, r10, r27
+    128a:      	mova	r0, #0x2;		mov	p0, r1
+    1290:      	rel	#0x32, r15
+    1294:      	nop
+    1296:      	add	r0, r13, #0x1
+    129a:      	movxm	p1, #0x78000
+    12a0:      	acq	#0x33, r14
+    12a4:      	jl	#0x17a0
+    12aa:      	lt	 r27, r15, r0
+    12ae:      	sel.nez	 r13, r9, r0, r27
+    12b2:      	eq	 r27, r13, r15
+    12b6:      	sel.nez	 r1, r12, r10, r27
+    12ba:      	mova	r0, #0x3;		mov	p0, r1
+    12c0:      	rel	#0x32, r15
+    12c4:      	nop
+    12c6:      	add	r0, r13, #0x1
+    12ca:      	movxm	p1, #0x78000
+    12d0:      	acq	#0x33, r14
+    12d4:      	jl	#0x17a0
+    12da:      	lt	 r27, r15, r0
+    12de:      	sel.nez	 r13, r9, r0, r27
+    12e2:      	eq	 r27, r13, r15
+    12e6:      	sel.nez	 r1, r12, r10, r27
+    12ea:      	mova	r0, #0x4;		mov	p0, r1
+    12f0:      	rel	#0x32, r15
+    12f4:      	nop
+    12f6:      	add	r0, r13, #0x1
+    12fa:      	movxm	p1, #0x78000
+    1300:      	acq	#0x33, r14
+    1304:      	jl	#0x17a0
+    130a:      	lt	 r27, r15, r0
+    130e:      	sel.nez	 r13, r9, r0, r27
+    1312:      	eq	 r27, r13, r15
+    1316:      	sel.nez	 r1, r12, r10, r27
+    131a:      	mova	r0, #0x5;		mov	p0, r1
+    1320:      	rel	#0x32, r15
+    1324:      	nop
+    1326:      	add	r0, r13, #0x1
+    132a:      	movxm	p1, #0x78000
+    1330:      	acq	#0x33, r14
+    1334:      	jl	#0x17a0
+    133a:      	lt	 r27, r15, r0
+    133e:      	sel.nez	 r13, r9, r0, r27
+    1342:      	eq	 r27, r13, r15
+    1346:      	sel.nez	 r1, r12, r10, r27
+    134a:      	mova	r0, #0x6;		mov	p0, r1
+    1350:      	nopa	;		nopb	;		nops	;		rel	#0x32, r15;		nopm	;		nopv
+    1360:      	add	r0, r13, #0x1
+    1364:      	lt	 r27, r15, r0
+    1368:      	sel.nez	 r0, r9, r0, r27
+    136c:      	st	 r0, [sp, #-176]
+    1370:      	nop
+    1372:      	jl	#0x17a0
+    1378:      	movxm	p1, #0x78000
+    137e:      	acq	#0x33, r14
+    1382:      	eq	 r27, r0, r15
+    1386:      	sel.nez	 r1, r12, r10, r27
+    138a:      	mova	r0, #0x7;		mov	p0, r1
+    1390:      	nopa	;		jnz	 r8, #0x1180
+    139a:      	nop
+    139c:      	rel	#0x32, r15
+    13a0:      	nop
+    13a2:      	nop
+    13a4:      	nop
+    13a6:      	lda	 r2, [sp, #-184]
+    13aa:      	lda	 r9, [sp, #-172]
+    13ae:      	lda	 r8, [sp, #-168]
+    13b2:      	lda	 r11, [sp, #-124]
+    13b6:      	lda	 r3, [sp, #-188];		movxm	p7, #0x7d840
+    13c0:      	mova	r13, #0x0;		movxm	p6, #0x7c800
+    13ca:      	movx	r12, #0x0;		mov	r10, #0x0
+
+000013d0 <.LBB0_27>:
+    13d0:      	nopa	;		nopb	;		nops	;		eq	 r27, r2, r15;		mov	r0, p7;		nopv
+    13e0:      	nopa	;		acq	#0x35, r14;		mov	r1, p6
+    13ea:      	jl	#0x1950
+    13f0:      	movxm	p1, #0x78000
+    13f6:      	movxm	p2, #0x70c00
+    13fc:      	or	 r14, r2, r2;		mov	r2, r13
+    1402:      	sel.nez	 r0, r0, r1, r27
+    1406:      	movs	p0, r0;		or	 r1, r9, r9;		mov	r0, r3
+    1410:      	nopa	;		add	r0, r14, #0x1
+    1416:      	add	r13, r13, #0x1
+    141a:      	lt	 r27, r15, r0
+    141e:      	sel.nez	 r2, r12, r0, r27
+    1422:      	ltu	 r0, r13, r15
+    1426:      	add	 r10, r10, r0
+    142a:      	ltu	 r0, r13, r8
+    142e:      	lt	 r1, r10, r11
+    1432:      	lda	 r3, [sp, #-188];		eq	 r27, r10, r11
+    1438:      	sel.nez	 r0, r0, r1, r27
+    143c:      	jnz	 r0, #0x13d0
+    1442:      	nop
+    1444:      	rel	#0x34, r15
+    1448:      	nop
+    144a:      	nop
+    144c:      	mova	r14, #-0x1
+    1450:      	j	#0x11a0
+    1456:      	nop
+    1458:      	nop
+    145a:      	nop
+    145c:      	nop
+    145e:      	nop
+
+00001460 <.LBB0_28>:
+    1460:      	mova	r27, #0x0;		nopb	;		nops	;		movx	r12, #0x150;		nopm	;		nopv
+
+00001470 <.LBB0_29>:
+    1470:      	nopa	;		nopb	;		nopx	;		mov	r10, p6
+    147c:      	jl	#0x31f0
+    1482:      	eq	 r27, r8, r15;		mov	r11, r27
+    1488:      	acq	#0x30, r14;		mov	r13, p7
+    148e:      	movxm	p0, #0x70c00
+    1494:      	sel.nez	 r0, r10, r13, r27
+    1498:      	movs	p1, r0;		mov	r0, r12
+    14a0:      	rel	#0x31, r15
+    14a4:      	nop
+    14a6:      	add	r0, r8, #0x1
+    14aa:      	movxm	p0, #0x70c00
+    14b0:      	acq	#0x30, r14
+    14b4:      	jl	#0x31f0
+    14ba:      	lt	 r27, r15, r0
+    14be:      	sel.nez	 r8, r9, r0, r27
+    14c2:      	eq	 r27, r8, r15
+    14c6:      	sel.nez	 r1, r10, r13, r27
+    14ca:      	or	 r0, r12, r15;		mov	p1, r1
+    14d0:      	nopa	;		nopb	;		nops	;		rel	#0x31, r15;		nopm	;		nopv
+    14e0:      	nopx
+    14e4:      	add	r0, r8, #0x1
+    14e8:      	movxm	p0, #0x70c00
+    14ee:      	acq	#0x30, r14
+    14f2:      	jl	#0x31f0
+    14f8:      	lt	 r27, r15, r0
+    14fc:      	sel.nez	 r8, r9, r0, r27
+    1500:      	eq	 r27, r8, r15
+    1504:      	mova	r0, #0x2;		sel.nez	 r1, r10, r13, r27
+    150a:      	or	 r0, r12, r0;		mov	p1, r1
+    1510:      	nopa	;		nopb	;		rel	#0x31, r15;		nopm
+    151c:      	nop
+    151e:      	add	r0, r8, #0x1
+    1522:      	movxm	p0, #0x70c00
+    1528:      	acq	#0x30, r14
+    152c:      	lt	 r27, r15, r0
+    1530:      	jl	#0x31f0
+    1536:      	sel.nez	 r8, r9, r0, r27
+    153a:      	eq	 r27, r8, r15
+    153e:      	mova	r1, #0x3;		sel.nez	 r0, r10, r13, r27
+    1544:      	or	 r10, r12, r1
+    1548:      	movs	p1, r0;		mov	r0, r10
+    1550:      	nopa	;		nopb	;		nops	;		add	r0, r8, #0x1;		nopm	;		nopv
+    1560:      	lt	 r27, r15, r0
+    1564:      	mova	r1, #0x19f;		sel.nez	 r8, r9, r0, r27
+    156a:      	ltu	 r1, r10, r1;		mov	r27, r11
+    1570:      	sel.eqz	 r1, r1, r9, r27
+    1574:      	jnz	 r1, #0x1470
+    157a:      	nop
+    157c:      	add	r12, r12, #0x4
+    1580:      	mova	r0, #0x4;		rel	#0x31, r15
+    1586:      	ltu	 r0, r12, r0
+    158a:      	add	 r27, r11, r0
+    158e:      	nop
+    1590:      	lda	 r2, [sp, #-68]
+    1594:      	nop
+    1596:      	lda	 r3, [sp, #-64]
+    159a:      	nop
+    159c:      	nop
+    159e:      	nop
+    15a0:      	movxm	r1, #0x7fffffff
+    15a6:      	add	r2, r2, #0x1
+    15aa:      	ltu	 r0, r2, r15
+    15ae:      	add	 r3, r3, r0
+    15b2:      	xor	 r0, r2, r14
+    15b6:      	xor	 r1, r3, r1
+    15ba:      	or	 r0, r0, r1
+    15be:      	jnz	 r0, #0x90
+    15c4:      	nop
+    15c6:      	nop
+    15c8:      	nop
+    15ca:      	nop
+    15cc:      	movxm	r10, #0x7e880
+    15d2:      	lda	 p7, [sp, #-16]
+    15d6:      	lda	 p6, [sp, #-20]
+    15da:      	lda	 r15, [sp, #-24]
+    15de:      	lda	 r14, [sp, #-28]
+    15e2:      	lda	 lr, [sp, #-56]
+    15e6:      	lda	 r13, [sp, #-32]
+    15ea:      	lda	 r12, [sp, #-36]
+    15ee:      	lda	 r11, [sp, #-40]
+    15f2:      	lda	 r10, [sp, #-44]
+    15f6:      	lda	 r9, [sp, #-48]
+    15fa:      	lda	 r8, [sp, #-52]
+    15fe:      	ret	lr
+    1602:      	nop
+    1604:      	nop
+    1606:      	nop
+    1608:      	paddxm	 [sp], #-0xc0
+    160e:      	nop
+
+00001610 <rcfg_c>:
+    1610:      	mova	r1, #0x1c;		nopb	;		movxm	ls, #0x1670;		nops
+    161e:      	mova	r1, #0x2;		movx	r0, #0x3;		add.nc	lc, r1, #-0x1
+    1628:      	lshl	 r3, r0, r1
+    162c:      	add	r5, r3, #-0xc
+    1630:      	add	r5, r3, #-0x8;		mov	dj2, r5
+    1636:      	lda	 r2, [p0, dj2];		add	r5, r3, #-0x4;		mov	dj1, r5
+    1640:      	lda	 r2, [p0, dj1];		add	r0, r0, #0x4;		mov	dj3, r5
+    164a:      	lda	 r2, [p0, dj3];		mov	dj0, r3
+    1650:      	lda	 r2, [p0, dj0];		nopb	;		nops	;		movxm	le, #0x16c0;		nopv
+    1660:      	nopa	;		nopb	;		nops	;		nopx	;		mov	crrnd, #0xc;		nopv
+
+00001670 <.LBB0_1>:
+    1670:      	nopa	;		nopb	;		nops	;		lshl	 r3, r0, r1;		nopm	;		nopv
+    1680:      	nopa	;		nopb	;		nops	;		add	r5, r3, #-0xc;		nopm	;		nopv
+    1690:      	st	 r2, [p1, dj2];		add	r5, r3, #-0x8;		mov	dj2, r5
+    169a:      	lda	 r2, [p0, dj2];		st	 r2, [p1, dj1];		add	r5, r3, #-0x4;		mov	dj1, r5
+    16a6:      	lda	 r2, [p0, dj1];		st	 r2, [p1, dj3];		add	r0, r0, #0x4;		mov	dj3, r5
+    16b2:      	lda	 r2, [p0, dj3];		st	 r2, [p1, dj0];		mov	dj0, r3
+    16bc:      	lda	 r2, [p0, dj0]
+
+000016c0 <.L_LEnd0>:
+    16c0:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    16d0:      	nopa	;		nopxm
+    16da:      	st	 r2, [p1, dj2]
+    16de:      	st	 r2, [p1, dj1]
+    16e2:      	st	 r2, [p1, dj3]
+    16e6:      	st	 r2, [p1, dj0]
+    16ea:      	nop
+    16ec:      	ret	lr
+
+000016f0 <pick_c>:
+    16f0:      	nopa	;		mul	r5, r3, r2
+    16f6:      	movx	r4, #0x9
+    16fa:      	mova	r4, #0x2;		lshl	 r1, r1, r4
+    1700:      	lshl	 r6, r0, r4
+    1704:      	msc	r1, r1, r3, r2
+    1708:      	sub	 r0, r5, r1
+    170c:      	mova	r2, #0x1f0;		add	 r3, r0, r3;		mov	m0, r6
+    1716:      	padda	 [p1], m0;		movx	r6, #0x1;		mov	r5, #0x0
+
+00001720 <.LBB0_1>:
+    1720:      	nopa	;		nopb	;		nops	;		ge	 r7, r5, r0;		nopm	;		nopv
+    1730:      	nopa	;		lt	 r16, r5, r3
+    1736:      	and	 r7, r7, r16
+    173a:      	xor	 r7, r7, r6
+    173e:      	jnz	 r7, #0x1770
+    1744:      	nop
+    1746:      	nop
+    1748:      	nop
+    174a:      	nop
+    174c:      	nop
+    174e:      	lshl	 r7, r5, r4
+    1752:      	mov	dj0, r7
+    1756:      	vldb	 x0, [p0, dj0]
+    175a:      	nop
+    175c:      	nop
+    175e:      	nop
+    1760:      	add	 r7, r1, r5
+    1764:      	lshl	 r7, r7, r4
+    1768:      	mov	dj0, r7
+    176c:      	vst	 x0, [p1, dj0]
+
+00001770 <.LBB0_3>:
+    1770:      	nopa	;		nopb	;		nops	;		ltu	 r7, r5, r2;		nopm	;		nopv
+    1780:      	jnz	 r7, #0x1720
+    1786:      	nop
+    1788:      	nop
+    178a:      	nop
+    178c:      	nop
+    178e:      	add	r5, r5, #0x10
+    1792:      	ret	lr
+    1796:      	nop
+    1798:      	nop
+    179a:      	nop
+    179c:      	nop
+    179e:      	nop
+
+000017a0 <ldxs_c>:
+    17a0:      	nopa	;		nopb	;		nops	;		movxm	p2, #0x7f980;		nopv
+    17b0:      	padda	 [p2], #-0x80
+    17b4:      	vlda	 bmll0, [p2], #0x40
+    17b8:      	vlda	 bmlh0, [p2], #0x40
+    17bc:      	vlda	 bmhl0, [p2, #0x0]
+    17c0:      	vlda	 bmhh0, [p2, #0x40]
+    17c4:      	nop
+    17c6:      	mova	r1, #0x120;		movx	r4, #0x30c;		mov	r3, #0x80
+    17d0:      	mova	r2, #0x2;		mul	r5, r0, r1;		mov	r7, #0x100
+    17da:      	movxm	r0, #0x900
+    17e0:      	mova	dc0, #0x0;		lshl	 r6, r5, r2;		mov	crrnd, #0xc
+    17ea:      	mova	r1, #0x8;		movx	r17, #0x1;		mov	m0, r6
+    17f4:      	padda	 [p1], m0;		vconv.bfp16ebs8.fp32	 ex0, dm0;		movx	r6, #0x7;		mov	r5, #0x1
+
+00001800 <.LBB0_1>:
+    1800:      	nopa	;		nopb	;		nopx	;		mov	r16, dc0
+    180c:      	mul	r18, r16, r0
+    1810:      	lshl	 r16, r16, r6;		mov	p3, p0
+    1816:      	movs	m0, r16;		lshl	 r18, r18, r2;		mov	r16, r17
+    1820:      	padda	 [p3], m0;		movx	r17, #-0x80;		mov	m0, r18
+    182a:      	movs	p2, p1;		lshl	 r18, r17, r5;		mov	p4, p3
+    1834:      	padda	 [p2], m0;		add	 r18, r18, r7
+    183a:      	add	 r17, r17, r3;		mov	m0, r18
+    1840:      	paddb	 [p4], m0
+    1844:      	vlda.conv.fp32.bf16	 cml2, [p4, #0x0]
+    1848:      	vlda.conv.fp32.bf16	 cmh2, [p4, #0x40]
+    184c:      	nop
+    184e:      	nop
+    1850:      	nop
+    1852:      	lshl	 r18, r17, r5;		mov	p4, p3
+    1858:      	add	 r18, r18, r7
+    185c:      	add	 r17, r17, r3;		mov	m0, r18
+    1862:      	paddb	 [p4], m0;		vconv.bfp16ebs8.fp32	 ex4, dm2
+    1868:      	vlda.conv.fp32.bf16	 cml2, [p4, #0x0]
+    186c:      	vlda.conv.fp32.bf16	 cmh2, [p4, #0x40]
+    1870:      	movxm	ls, #0x1890
+    1876:      	mova	r26, #0x0;		add.nc	lc, r1, #-0x2;		vmsc.f	dm3, dm2, ex4, ex0, r4
+    1880:      	nopa	;		nopb	;		vst.push.576	 ex4, [p2, sf, r26];		movxm	le, #0x18f0;		nopv
+
+00001890 <.LBB0_2>:
+    1890:      	nopa	;		nopb	;		vst.flush.512	 [p2, sf, r26];		lshl	 r18, r17, r5;		mov	p4, p3;		nopv
+    18a0:      	nopa	;		nopb	;		nops	;		add	 r18, r18, r7;		nopm	;		nopv
+    18b0:      	nopa	;		nopb	;		nops	;		add	 r17, r17, r3;		mov	m0, r18;		nopv
+    18c0:      	nopa	;		paddb	 [p4], m0;		vconv.bfp16ebs8.fp32	 ex4, dm2;		nopxm	;		nopv
+    18d0:      	vlda.conv.fp32.bf16	 cml2, [p4, #0x0];		nopb	;		vst.push.576.conv.bfp16ebs8.fp32	 dm3, [p2, sf, r26];		nopxm	;		nopv
+    18e0:      	vlda.conv.fp32.bf16	 cmh2, [p4, #0x40];		vst.flush.512.conv	 [p2, sf, r26];		nopx
+    18ea:      	nop
+    18ec:      	vmsc.f	dm3, dm2, ex4, ex0, r4
+
+000018f0 <.L_LEnd0>:
+    18f0:      	nopa	;		nopb	;		vst.push.576	 ex4, [p2, sf, r26];		nopxm	;		nopv
+    1900:      	mova	dc0, #0x1;		vst.flush.512	 [p2, sf, r26]
+    1906:      	mova	r17, #0x0
+    190a:      	nop
+    190c:      	vconv.bfp16ebs8.fp32	 ex4, dm2
+    1910:      	vst.push.576.conv.bfp16ebs8.fp32	 dm3, [p2, sf, r26]
+    1914:      	vst.flush.512.conv	 [p2, sf, r26]
+    1918:      	nop
+    191a:      	vmsc.f	dm3, dm2, ex4, ex0, r4
+    191e:      	vst.push.576	 ex4, [p2, sf, r26]
+    1922:      	vst.flush.512	 [p2, sf, r26]
+    1926:      	nop
+    1928:      	nop
+    192a:      	nop
+    192c:      	vst.push.576.conv.bfp16ebs8.fp32	 dm3, [p2, sf, r26];		jnz	 r16, #0x1800
+    1936:      	vst.flush.512.conv	 [p2, sf, r26]
+    193a:      	nop
+    193c:      	nop
+    193e:      	nop
+    1940:      	nop
+    1942:      	ret	lr
+    1946:      	nop
+    1948:      	nop
+    194a:      	nop
+    194c:      	nop
+    194e:      	nop
+
+00001950 <gemms_c>:
+    1950:      	movxm	dj0, #0x1000
+    1956:      	vlda	 bmll0, [p0, dj0]
+    195a:      	nop
+    195c:      	nop
+    195e:      	movxm	r3, #0x3f80
+    1964:      	movxm	r4, #0x42800000
+    196a:      	vbcst.32	 x4, r4
+    196e:      	vmov	bmll1, x4
+    1972:      	vmov	bmlh1, x4
+    1976:      	mova	dc0, #0x0;		vconv.bf16.fp32	 wl2, bmll0;		vbcst.16	 x0, r3
+    1980:      	mova	r3, #0x33c;		movx	r6, #0x40;		vmov	cmh1, cml1
+    198a:      	mova	r7, #0x30c;		movxm	r5, #0x900;		vmsc.f	dm0, dm0, x2, x0, r3
+    1996:      	mova	r16, #0xa;		vconv.bfp16ebs8.fp32	 ex4, dm1;		paddxm	 [sp], #0x240
+    19a2:      	mova	r18, #0x1;		lshl	 r2, r2, r16;		mov	crunpacksize, #0x0
+    19ac:      	mova	r19, #0x0;		add	r16, r1, #-0x1;		mov	p3, sp
+    19b6:      	mova	r1, #0x9;		movs	p5, p0;		movx	r4, #0x8;		mov	m0, r2
+    19c2:      	mova	m0, #-0x240;		paddb	 [p2], m0;		eq	 r16, r0, r16;		mov	el9, el4;		st	 p6, [sp, #-64]
+    19d0:      	padda	 [p3], m0;		nopb	;		vconv.bf16.fp32	 wl6, bmll0;		movx	r2, #0x2;		mov	eh9, eh4;		vclr	dm0
+
+000019e0 <.LBB0_1>:
+    19e0:      	nopa	;		nopb	;		jz	 r0, #0x1a30;		nops
+    19ee:      	nop
+    19f0:      	mov	r17, dc0
+    19f4:      	lshl	 r17, r17, r1
+    19f8:      	movs	p4, p2;		mov	m0, r17;		vmov.d	dm1, dm0
+    1a02:      	padda	 [p4], m0;		mov	r17, r18;		vmov.d	dm2, dm0
+    1a0c:      	mov	p0, p4
+    1a10:      	vlda	 bmll2, [p0], #0x40
+    1a14:      	vlda	 bmlh2, [p0], #0x40
+    1a18:      	vlda	 bmhl2, [p0], #0x40
+    1a1c:      	vlda	 bmhh2, [p0], #0x40
+    1a20:      	vlda	 bmll1, [p0], #0x40
+    1a24:      	vlda	 bmlh1, [p0], #0x40
+    1a28:      	vlda	 bmhl1, [p0, #0x0]
+    1a2c:      	vlda	 bmhh1, [p0, #0x40]
+
+00001a30 <.LBB0_3>:
+    1a30:      	nopx	;		mov	r18, dc0
+    1a36:      	mul	r18, r18, r5;		mov	p6, p5
+    1a3c:      	vldb.unpack	 x4, unpacksign1, [p6], #0x20
+    1a40:      	vldb.unpack	 x9, unpacksign1, [p6], #0x20;		lshl	 r18, r18, r2
+    1a46:      	movs	p0, p1;		vldb.unpack	 x5, unpacksign1, [p6], #0x20;		mov	m0, r18
+    1a50:      	padda	 [p0], m0;		vldb.unpack	 x1, unpacksign1, [p6], #0x20;		mov	r24, r19
+    1a5a:      	vldb.fill.512	 [p0, lf0, r24]
+    1a5e:      	vldb.pop.576	 ex8, [p0, lf0, r24]
+    1a62:      	vldb.fill.512	 [p0, lf0, r24]
+    1a66:      	vldb.pop.576	 ex10, [p0, lf0, r24]
+    1a6a:      	vldb.fill.512	 [p0, lf0, r24]
+    1a6e:      	vldb.pop.576	 ex7, [p0, lf0, r24]
+    1a72:      	add.nc	lc, r6, #-0x2
+    1a76:      	vldb.fill.512	 [p0, lf0, r24];		movxm	ls, #0x1aa0
+    1a80:      	nopa	;		vldb.pop.576	 ex3, [p0, lf0, r24];		nops	;		movxm	le, #0x1af0;		nopv
+    1a90:      	nopa	;		nopb	;		nops	;		nopx	;		vmov	ex11, ex4;		vmac.f	dm2, dm2, ex8, ex4, r7
+
+00001aa0 <.LBB0_4>:
+    1aa0:      	nopa	;		nopb	;		nops	;		nopx	;		vmov	x4, x9;		nopv
+    1ab0:      	nopa	;		vldb.unpack	 x5, unpacksign1, [p6], #0x20;		nops	;		nopxm	;		nopv
+    1ac0:      	vlda.fill.512	 [p0, lf0, r24];		vldb.unpack	 x1, unpacksign1, [p6], #0x20;		nopx	;		vmov	x11, x5;		vmac.f	dm4, dm1, ex8, ex4, r7
+    1ace:      	vldb.pop.576	 ex7, [p0, lf0, r24];		vmov	ex8, ex7;		vmac.f	dm3, dm2, ex10, ex11, r7
+    1ad8:      	vmov	x4, x11
+    1adc:      	vldb.fill.512	 [p0, lf0, r24];		vmov	x9, x1;		vmac.f	dm1, dm4, ex10, ex4, r7
+    1ae6:      	vldb.pop.576	 ex3, [p0, lf0, r24];		vmov	ex10, ex3;		vmac.f	dm2, dm3, ex8, ex4, r7
+
+00001af0 <.L_LEnd2>:
+    1af0:      	nopa	;		nopb	;		nops	;		nopx	;		vmov	ex11, ex4;		nopv
+    1b00:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    1b10:      	vmac.f	dm2, dm2, ex10, ex4, r7
+    1b14:      	vmov	x4, x5;		vmac.f	dm1, dm1, ex8, ex9, r7
+    1b1c:      	nop
+    1b1e:      	mov	el8, el4;		vmac.f	dm2, dm2, ex7, ex4, r7
+    1b26:      	mov	eh8, eh4;		vmac.f	dm1, dm1, ex10, ex9, r7
+    1b2e:      	vmov	x8, x1
+    1b32:      	vmac.f	dm2, dm2, ex3, ex4, r7
+    1b36:      	vmac.f	dm1, dm1, ex7, ex8, r7
+    1b3a:      	nop
+    1b3c:      	nop
+    1b3e:      	vmac.f	dm1, dm1, ex3, ex8, r7
+    1b42:      	mov	p0, p4
+    1b46:      	vst	 bmll2, [p0], #0x40
+    1b4a:      	vst	 bmlh2, [p0], #0x40
+    1b4e:      	vst	 bmhl2, [p0], #0x40;		jz	 r16, #0x1cc0
+    1b58:      	vst	 bmhh2, [p0], #0x40
+    1b5c:      	vst	 bmll1, [p0], #0x40
+    1b60:      	vst	 bmlh1, [p0], #0x40
+    1b64:      	vst	 bmhl1, [p0, #0x0]
+    1b68:      	vst	 bmhh1, [p0, #0x40]
+    1b6c:      	mova	r18, #-0x10
+    1b70:      	lshl	 r19, r18, r2
+    1b74:      	add	 r19, r19, r6
+    1b78:      	movs	dj0, r19;		add	r18, r18, #0x10
+    1b7e:      	vldb	 x8, [p4, dj0]
+    1b82:      	nop
+    1b84:      	nop
+    1b86:      	add.nc	lc, r4, #-0x1
+    1b8a:      	movxm	ls, #0x1ba0
+    1b90:      	nopa	;		nopb	;		nops	;		movxm	le, #0x1c00;		nopv
+
+00001ba0 <.LBB0_7>:
+    1ba0:      	nopa	;		nopb	;		nops	;		lshl	 r19, r18, r2;		nopm	;		nopv
+    1bb0:      	nopa	;		nopb	;		vst	 x8, [p3, dj0];		add	 r19, r19, r6;		nopm	;		nopv
+    1bc0:      	nopa	;		nopb	;		movs	dj0, r19;		add	r18, r18, #0x10;		nopm	;		nopv
+    1bd0:      	nopa	;		vldb	 x8, [p4, dj0];		nops	;		nopxm	;		nopv
+    1be0:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    1bf0:      	nopa	;		nopb	;		nopxm
+    1bfc:      	nop
+    1bfe:      	nop
+
+00001c00 <.L_LEnd1>:
+    1c00:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    1c10:      	mova	r25, #0x0;		nopb	;		nops	;		movx	r24, #0x0;		add.nc	lc, r4, #0x0;		nopv
+    1c20:      	nopa	;		nopb	;		vst	 x8, [p3, dj0];		movxm	ls, #0x1c40;		nopv
+    1c30:      	nopa	;		nopb	;		nops	;		movxm	le, #0x1ca0;		nopv
+
+00001c40 <.LBB0_9>:
+    1c40:      	nopa	;		nopb	;		lshl	 r18, r25, r2
+    1c48:      	movs	p0, p3;		mov	dj0, r18
+    1c50:      	padda	 [p0], #0x100;		vldb	 wl1, [p3, dj0]
+    1c56:      	vlda	 wh1, [p0, dj0]
+    1c5a:      	nop
+    1c5c:      	nop
+    1c5e:      	nop
+    1c60:      	nop
+    1c62:      	nop
+    1c64:      	nop
+    1c66:      	vmov	bmhh4, x1
+    1c6a:      	nop
+    1c6c:      	vconv.bf16.fp32	 wl3, bmhh4
+    1c70:      	nop
+    1c72:      	vmsc.f	dm1, dm3, x3, x0, r3
+    1c76:      	vmov	bmll3, x1
+    1c7a:      	vmul.f	dm2, x3, x2, r3
+    1c7e:      	nop
+    1c80:      	nop
+    1c82:      	vmac.f	dm2, dm2, x3, x6, r3
+    1c86:      	vconv.bf16.fp32	 wl5, bmll1
+    1c8a:      	nop
+    1c8c:      	vmac.f	dm2, dm2, x5, x2, r3
+    1c90:      	nop
+    1c92:      	nop
+    1c94:      	nop
+    1c96:      	lshl	 r18, r24, r2
+    1c9a:      	add	r25, r25, #0x8;		mov	dj0, r18
+
+00001ca0 <.L_LEnd0>:
+    1ca0:      	nopa	;		nopb	;		vst	 bmll2, [p4, dj0];		add	r24, r24, #0x10;		nopm	;		nopv
+    1cb0:      	mova	r19, #0x0;		nopb	;		nops	;		nopxm	;		nopv
+
+00001cc0 <.LBB0_11>:
+    1cc0:      	nopa	;		nopb	;		jnz	 r17, #0x19e0
+    1ccc:      	nop
+    1cce:      	nop
+    1cd0:      	nop
+    1cd2:      	nop
+    1cd4:      	mova	dc0, #0x1;		movx	r18, #0x0
+    1cda:      	lda	 p6, [sp, #-64]
+    1cde:      	ret	lr
+    1ce2:      	nop
+    1ce4:      	nop
+    1ce6:      	nop
+    1ce8:      	paddxm	 [sp], #-0x240
+    1cee:      	nop
+
+00001cf0 <pss_c>:
+    1cf0:      	mova	r4, #0x100;		movx	r2, #0x5;		nopm
+    1cfa:      	mova	r16, #0x9;		movx	r6, #0x3c;		mov	r5, #0xb
+    1d04:      	mova	r7, #0x2;		movxm	r3, #0x3f80
+    1d0e:      	mova	r19, #0x0;		lshl	 r17, r0, r7;		mov	r18, #0xa
+    1d18:      	mova	r3, #0x33c;		lshl	 r18, r1, r18;		vbcst.16	 x0, r3
+    1d22:      	mova	r1, #0x0;		movx	r0, #0x7;		mov	m0, r17
+    1d2c:      	padda	 [p0], m0;		movx	r17, #0x10;		mov	m0, r18
+    1d36:      	padda	 [p0], m0;		movx	r18, #0x4;		vbcst.32	 x2, r1
+
+00001d40 <.LBB0_1>:
+    1d40:      	nopa	;		nopb	;		lshl	 r20, r1, r7;		nopm	;		nops
+    1d4e:      	mova	r20, #0x0;		mov	m0, r20
+    1d54:      	lshl	 r21, r20, r7;		mov	p2, p0
+    1d5a:      	padda	 [p2], m0;		movs	dj0, r21;		add	 r20, r20, r4
+    1d64:      	vlda	 bmll0, [p2, dj0]
+    1d68:      	nop
+    1d6a:      	nop
+    1d6c:      	nop
+    1d6e:      	nop
+    1d70:      	nop
+    1d72:      	add.nc	lc, r2, #-0x1
+    1d76:      	vconv.bf16.fp32	 wl8, bmll0;		movxm	ls, #0x1da0
+    1d80:      	nopa	;		nopb	;		nops	;		movxm	le, #0x1df0;		nopv
+    1d90:      	nopa	;		nopb	;		nops	;		nopx	;		vmov	bmll4, x2;		vmsc.f	dm1, dm0, x8, x0, r3
+
+00001da0 <.LBB0_2>:
+    1da0:      	nopa	;		nopb	;		nops	;		lshl	 r21, r20, r7;		nopm	;		nopv
+    1db0:      	nopa	;		nopb	;		movs	dj0, r21;		add	 r20, r20, r4;		nopm	;		vmac.f	dm2, dm4, x8, x8, r3
+    1dc0:      	vlda	 bmll0, [p2, dj0];		nopb	;		nops	;		nopxm	;		nopv
+    1dd0:      	nopa	;		nopxm
+    1dda:      	nop
+    1ddc:      	vconv.bf16.fp32	 wl10, bmll1
+    1de0:      	nop
+    1de2:      	vmac.f	dm3, dm2, x8, x10, r3
+    1de6:      	nop
+    1de8:      	vconv.bf16.fp32	 wl8, bmll0
+    1dec:      	vmac.f	dm4, dm3, x8, x10, r3
+
+00001df0 <.L_LEnd0>:
+    1df0:      	nopa	;		nopb	;		nops	;		nopxm	;		vmsc.f	dm1, dm0, x8, x0, r3
+    1e00:      	nopa	;		nopb	;		nops	;		lshl	 r20, r19, r7;		nopm	;		nopv
+    1e10:      	add	r19, r19, #0x1;		mov	dj0, r20;		vmac.f	dm2, dm4, x8, x8, r3
+    1e1a:      	eq	 r22, r19, r17
+    1e1e:      	nop
+    1e20:      	add	r1, r1, #0x10
+    1e24:      	vconv.bf16.fp32	 wl10, bmll1
+    1e28:      	nop
+    1e2a:      	vmac.f	dm3, dm2, x8, x10, r3
+    1e2e:      	nop
+    1e30:      	nop
+    1e32:      	vmac.f	dm4, dm3, x8, x10, r3
+    1e36:      	nop
+    1e38:      	nop
+    1e3a:      	nop
+    1e3c:      	nop
+    1e3e:      	nop
+    1e40:      	vmov	x4, bmll4;		vadd.f	dm0, dm4, dm1, r6
+    1e48:      	vshuffle	bmll1, x4, x4, r5
+    1e4c:      	nop
+    1e4e:      	nop
+    1e50:      	nop
+    1e52:      	nop
+    1e54:      	vmov	x4, bmll0;		vadd.f	dm0, dm0, dm1, r6
+    1e5c:      	vshuffle	bmll1, x4, x4, r16
+    1e60:      	nop
+    1e62:      	nop
+    1e64:      	nop
+    1e66:      	nop
+    1e68:      	vmov	x4, bmll0;		vadd.f	dm0, dm0, dm1, r6
+    1e70:      	vshuffle	bmll1, x4, x4, r0
+    1e74:      	nop
+    1e76:      	nop
+    1e78:      	nop
+    1e7a:      	nop
+    1e7c:      	vmov	x4, bmll0;		vadd.f	dm0, dm0, dm1, r6
+    1e84:      	vshuffle	bmll1, x4, x4, r2
+    1e88:      	nop
+    1e8a:      	nop
+    1e8c:      	nop
+    1e8e:      	nop
+    1e90:      	vmov	x4, bmll0
+    1e94:      	vmov	x5, bmlh0
+    1e98:      	vshuffle	x4, x4, x5, r18
+    1e9c:      	vextract.32	 r21, x4, #0x0, vaddsign1
+    1ea0:      	jz	 r22, #0x1d40
+    1ea6:      	st	 r21, [p1, dj0]
+    1eaa:      	nop
+    1eac:      	nop
+    1eae:      	nop
+    1eb0:      	nop
+    1eb2:      	ret	lr
+    1eb6:      	nop
+    1eb8:      	nop
+    1eba:      	nop
+    1ebc:      	nop
+    1ebe:      	nop
+
+00001ec0 <rmsi_c>:
+    1ec0:      	nopa	;		nopb	;		nops	;		movxm	r1, #0x3f80;		nopv
+    1ed0:      	movxm	r3, #0x3fc00000
+    1ed6:      	movxm	ls, #0x1f70
+    1edc:      	movxm	le, #0x1f80
+    1ee2:      	mova	r5, #0x1f;		nopb	;		paddxm	 [sp], #0x80
+    1eee:      	add.nc	lc, r5, #-0x2
+    1ef2:      	vbcst.16	 x0, r1
+    1ef6:      	movxm	r1, #0x39cccccd
+    1efc:      	vbcst.32	 x4, r1
+    1f00:      	movxm	r1, #0x358637bd
+    1f06:      	vmov	bmll4, x4
+    1f0a:      	vbcst.32	 x6, r1
+    1f0e:      	vlda	 bmll3, [p0, #0x0];		movxm	r1, #0x3f000000
+    1f18:      	vbcst.32	 x2, r1
+    1f1c:      	vmov	bmll2, x6
+    1f20:      	vmov	bmll0, x2
+    1f24:      	vmov	bmlh0, x2
+    1f28:      	mova	r3, #0x2;		vst	 bmll0, [sp, #-0x80];		movx	r4, #0x0;		vbcst.32	 x6, r3
+    1f34:      	mova	r5, #0x40;		vst	 bmlh0, [sp, #-0x40];		lshl	 r6, r4, r3;		vmov	bmlh4, x4
+    1f40:      	add	 r6, r6, r5;		vmov	bmlh2, bmll2
+    1f46:      	movs	dj0, r6;		add	r4, r4, #0x10;		vmov	bmll0, x6
+    1f50:      	vlda	 bmll1, [p0, dj0];		lshl	 r6, r4, r3;		vmov	bmlh0, x6
+    1f5a:      	mova	r2, #0x33c;		add	 r6, r6, r5;		vmov	cmh2, cml2
+    1f64:      	mova	r1, #0x3c;		movs	dj0, r6;		add	r4, r4, #0x10;		vmov	cmh0, cml0
+
+00001f70 <.LBB0_1>:
+    1f70:      	vlda	 bmll1, [p0, dj0];		nopb	;		lshl	 r6, r4, r3
+    1f78:      	add	 r6, r6, r5;		vadd.f	dm3, dm3, dm1, r1
+
+00001f80 <.L_LEnd1>:
+    1f80:      	nopa	;		nopb	;		movs	dj0, r6;		add	r4, r4, #0x10;		nopm	;		nopv
+    1f90:      	vlda	 bmll1, [p0, dj0];		nopx	;		add.nc	lc, r3, #0x0
+    1f9a:      	movxm	ls, #0x20b0;		vadd.f	dm3, dm3, dm1, r1
+    1fa4:      	vlda	 bmll1, [sp, #-0x80];		movxm	le, #0x2190
+    1fae:      	vlda	 bmlh1, [sp, #-0x40]
+    1fb2:      	vadd.f	dm3, dm3, dm1, r1
+    1fb6:      	nop
+    1fb8:      	nop
+    1fba:      	nop
+    1fbc:      	nop
+    1fbe:      	vmov	bmhl1, x4
+    1fc2:      	nop
+    1fc4:      	vconv.bf16.fp32	 wl4, bmhl1
+    1fc8:      	nop
+    1fca:      	vmsc.f	dm4, dm4, x4, x0, r2
+    1fce:      	vconv.bf16.fp32	 wl6, bmll3
+    1fd2:      	nop
+    1fd4:      	vmsc.f	dm3, dm3, x6, x0, r2
+    1fd8:      	nop
+    1fda:      	vmul.f	dm4, x6, x4, r2
+    1fde:      	vconv.bf16.fp32	 wl8, bmll4
+    1fe2:      	nop
+    1fe4:      	vmac.f	dm4, dm4, x6, x8, r2
+    1fe8:      	vconv.bf16.fp32	 wl6, bmll3
+    1fec:      	nop
+    1fee:      	vmac.f	dm3, dm4, x6, x4, r2
+    1ff2:      	nop
+    1ff4:      	nop
+    1ff6:      	nop
+    1ff8:      	nop
+    1ffa:      	nop
+    1ffc:      	vmov	bmlh3, bmll3
+    2000:      	vadd.f	dm2, dm3, dm2, r1
+    2004:      	vmov	cmh3, cml3
+    2008:      	nop
+    200a:      	nop
+    200c:      	nop
+    200e:      	nop
+    2010:      	vmov	x6, bmll2
+    2014:      	vextract.64	 r17:r16, x6, #0x2, vaddsign1
+    2018:      	vextract.64	 r19:r18, x6, #0x3, vaddsign1
+    201c:      	vextract.64	 r21:r20, x6, #0x4, vaddsign1
+    2020:      	vextract.64	 r5:r4, x6, #0x0, vaddsign1
+    2024:      	vconv.bf16.fp32	 wl4, bmll2;		vextract.64	 r23:r22, x6, #0x5, vaddsign1
+    202c:      	invsqrt	 r4, r4;		vextract.64	 r7:r6, x6, #0x1, vaddsign1
+    2032:      	invsqrt	 r5, r5;		vextract.64	 r25:r24, x6, #0x6, vaddsign1;		vmsc.f	dm3, dm2, x4, x0, r2
+    203c:      	invsqrt	 r6, r6;		vextract.64	 r27:r26, x6, #0x7, vaddsign1
+    2042:      	invsqrt	 r7, r7;		vmov	bmll2, x2
+    2048:      	invsqrt	 r16, r16;		vpush.hi.32	 x6, x0, r4
+    204e:      	invsqrt	 r4, r17;		vpush.hi.32	 x6, x6, r5
+    2054:      	invsqrt	 r5, r18;		vpush.hi.32	 x6, x6, r6
+    205a:      	invsqrt	 r6, r19;		vpush.hi.32	 x6, x6, r7
+    2060:      	invsqrt	 r7, r20;		vpush.hi.32	 x6, x6, r16
+    2066:      	invsqrt	 r16, r21;		vpush.hi.32	 x6, x6, r4
+    206c:      	invsqrt	 r4, r22;		vpush.hi.32	 x6, x6, r5
+    2072:      	vconv.bf16.fp32	 wl2, bmll2;		invsqrt	 r5, r23;		vpush.hi.32	 x6, x6, r6
+    207c:      	invsqrt	 r6, r24;		vpush.hi.32	 x6, x6, r7
+    2082:      	invsqrt	 r7, r25;		vpush.hi.32	 x6, x6, r16;		vmsc.f	dm1, dm1, x2, x0, r2
+    208c:      	invsqrt	 r16, r26;		vpush.hi.32	 x6, x6, r4
+    2092:      	invsqrt	 r4, r27;		vpush.hi.32	 x6, x6, r5
+    2098:      	vpush.hi.32	 x6, x6, r6
+    209c:      	vpush.hi.32	 x8, x6, r7
+    20a0:      	vconv.bf16.fp32	 wl6, bmll3;		vpush.hi.32	 x10, x8, r16
+    20a8:      	vconv.bf16.fp32	 wl8, bmll1;		vpush.hi.32	 x3, x10, r4
+
+000020b0 <.LBB0_3>:
+    20b0:      	nopa	;		nopb	;		nopx	;		vmov	bmhh4, x3
+    20bc:      	nop
+    20be:      	vconv.bf16.fp32	 wl3, bmhh4
+    20c2:      	vmov	bmll3, x3
+    20c6:      	vmsc.f	dm1, dm3, x3, x0, r2
+    20ca:      	nop
+    20cc:      	nop
+    20ce:      	nop
+    20d0:      	nop
+    20d2:      	vmul.f	dm2, x4, x3, r2
+    20d6:      	vconv.bf16.fp32	 wl5, bmll1
+    20da:      	nop
+    20dc:      	vmac.f	dm2, dm2, x4, x5, r2
+    20e0:      	nop
+    20e2:      	nop
+    20e4:      	vmac.f	dm2, dm2, x6, x3, r2
+    20e8:      	nop
+    20ea:      	nop
+    20ec:      	nop
+    20ee:      	nop
+    20f0:      	nop
+    20f2:      	vconv.bf16.fp32	 wl7, bmll2
+    20f6:      	nop
+    20f8:      	vmsc.f	dm3, dm2, x7, x0, r2
+    20fc:      	nop
+    20fe:      	vmul.f	dm4, x7, x3, r2
+    2102:      	nop
+    2104:      	nop
+    2106:      	vmac.f	dm4, dm4, x7, x5, r2
+    210a:      	vconv.bf16.fp32	 wl9, bmll3
+    210e:      	nop
+    2110:      	vmac.f	dm4, dm4, x9, x3, r2
+    2114:      	nop
+    2116:      	nop
+    2118:      	nop
+    211a:      	nop
+    211c:      	nop
+    211e:      	vconv.bf16.fp32	 wl11, bmll4
+    2122:      	nop
+    2124:      	vmsc.f	dm1, dm4, x11, x0, r2
+    2128:      	nop
+    212a:      	vmul.f	dm2, x11, x2, r2
+    212e:      	nop
+    2130:      	nop
+    2132:      	vmac.f	dm2, dm2, x11, x8, r2
+    2136:      	vconv.bf16.fp32	 wl10, bmll1
+    213a:      	nop
+    213c:      	vmac.f	dm1, dm2, x10, x2, r2
+    2140:      	nop
+    2142:      	nop
+    2144:      	nop
+    2146:      	nop
+    2148:      	nop
+    214a:      	vmov	bmlh1, bmll1
+    214e:      	vsub.f	dm3, dm0, dm1, r1
+    2152:      	vmov	cmh1, cml1
+    2156:      	nop
+    2158:      	nop
+    215a:      	nop
+    215c:      	nop
+    215e:      	vconv.bf16.fp32	 wl1, bmll3
+    2162:      	nop
+    2164:      	vmsc.f	dm4, dm3, x1, x0, r2
+    2168:      	nop
+    216a:      	nop
+    216c:      	nop
+    216e:      	nop
+    2170:      	vmul.f	dm1, x3, x1, r2
+    2174:      	vconv.bf16.fp32	 wl7, bmll4
+    2178:      	nop
+    217a:      	vmac.f	dm1, dm1, x3, x7, r2
+    217e:      	nop
+    2180:      	nop
+    2182:      	vmac.f	dm1, dm1, x5, x1, r2
+    2186:      	nop
+    2188:      	nop
+    218a:      	nop
+    218c:      	nop
+    218e:      	nop
+
+00002190 <.L_LEnd0>:
+    2190:      	nopa	;		nopb	;		nops	;		nopx	;		vmov	x3, bmll1;		nopv
+    21a0:      	nopa	;		nopb	;		ret	lr
+    21a8:      	mova	r1, #0x6
+    21ac:      	lshl	 r0, r0, r1
+    21b0:      	mov	dj0, r0
+    21b4:      	vst	 bmll1, [p1, dj0];		paddxm	 [sp], #-0x80
+    21be:      	nop
+
+000021c0 <resr_c>:
+    21c0:      	nopa	;		nopb	;		nops	;		movxm	r2, #0x3f80;		nopv
+    21d0:      	movxm	r3, #0x500
+    21d6:      	mova	r1, #0x50;		movxm	dj0, #0x6800
+    21e0:      	mova	r5, #0x3c;		mul	r7, r0, r1;		mov	r4, #0x2
+    21ea:      	movx	r6, #0x100;		vbcst.16	 x0, r2
+    21f0:      	mova	r1, #0x10;		lshl	 r7, r7, r4;		mov	r0, #0x33c
+    21fa:      	mova	r7, #0x0;		movs	p2, p0;		movx	r2, #0x0;		mov	m0, r7
+    2206:      	padda	 [p2], m0;		movxm	m0, #0x5400
+
+00002210 <.LBB0_1>:
+    2210:      	nopa	;		nopb	;		lshl	 r16, r2, r4;		nopm
+    221c:      	movs	p3, p2;		mov	m1, r16
+    2224:      	padda	 [p3], m1
+    2228:      	vlda	 bmll0, [p3, dj0]
+    222c:      	nop
+    222e:      	nop
+    2230:      	nop
+    2232:      	nop
+    2234:      	nop
+    2236:      	nop
+    2238:      	vconv.bf16.fp32	 wl2, bmll0
+    223c:      	nop
+    223e:      	vmsc.f	dm0, dm0, x2, x0, r0
+    2242:      	nop
+    2244:      	nop
+    2246:      	add.nc	lc, r1, #0x0
+    224a:      	movxm	ls, #0x2260
+    2250:      	movxm	le, #0x2310
+    2256:      	mova	r17, #0x0;		vconv.bf16.fp32	 wl4, bmll0;		mov	r16, r7
+
+00002260 <.LBB0_2>:
+    2260:      	nopa	;		nopb	;		lshl	 r18, r17, r4;		nopm	;		nops
+    226e:      	mov	dj1, r18
+    2272:      	lda	 r18, [p1, dj1]
+    2276:      	nop
+    2278:      	nop
+    227a:      	nop
+    227c:      	lshl	 r19, r16, r4
+    2280:      	mov	dj1, r19
+    2284:      	vlda	 bmll4, [p0, dj1]
+    2288:      	vbcst.32	 x9, r18
+    228c:      	vmov	bmhh1, x9
+    2290:      	nop
+    2292:      	vconv.bf16.fp32	 wl11, bmhh1
+    2296:      	nop
+    2298:      	vmsc.f	dm2, dm0, x11, x0, r0
+    229c:      	vconv.bf16.fp32	 wl6, bmll4;		vmov	bmll0, x9
+    22a4:      	nop
+    22a6:      	vmsc.f	dm3, dm4, x6, x0, r0
+    22aa:      	nop
+    22ac:      	vmul.f	dm4, x6, x11, r0
+    22b0:      	vconv.bf16.fp32	 wl8, bmll2
+    22b4:      	nop
+    22b6:      	vmac.f	dm4, dm4, x6, x8, r0
+    22ba:      	vconv.bf16.fp32	 wl10, bmll3
+    22be:      	nop
+    22c0:      	vmac.f	dm4, dm4, x10, x11, r0
+    22c4:      	nop
+    22c6:      	nop
+    22c8:      	nop
+    22ca:      	nop
+    22cc:      	nop
+    22ce:      	vconv.bf16.fp32	 wl1, bmll4
+    22d2:      	nop
+    22d4:      	vmsc.f	dm0, dm4, x1, x0, r0
+    22d8:      	nop
+    22da:      	vmul.f	dm1, x1, x2, r0
+    22de:      	nop
+    22e0:      	mov	p3, p0
+    22e4:      	paddb	 [p3], m0;		mov	m1, r19;		vmac.f	dm1, dm1, x1, x4, r0
+    22ee:      	paddb	 [p3], m1;		vconv.bf16.fp32	 wl3, bmll0
+    22f4:      	vlda	 bmll2, [p3, #0x0]
+    22f8:      	vmac.f	dm1, dm1, x3, x2, r0
+    22fc:      	nop
+    22fe:      	nop
+    2300:      	vadd.f	dm1, dm1, dm2, r5
+    2304:      	nop
+    2306:      	nop
+    2308:      	nop
+    230a:      	nop
+    230c:      	add	r17, r17, #0x1
+
+00002310 <.L_LEnd0>:
+    2310:      	nopa	;		nopb	;		vst	 bmll1, [p3, #0x0];		add	r16, r16, #0x10;		nopm	;		nopv
+    2320:      	nopa	;		nopb	;		add	 r7, r7, r6;		nopm
+    232c:      	eq	 r16, r7, r3
+    2330:      	jz	 r16, #0x2210
+    2336:      	nop
+    2338:      	nop
+    233a:      	nop
+    233c:      	nop
+    233e:      	add	r2, r2, #0x10
+    2342:      	ret	lr
+    2346:      	nop
+    2348:      	nop
+    234a:      	nop
+    234c:      	nop
+    234e:      	nop
+
+00002350 <addr_c>:
+    2350:      	mova	r3, #-0x10;		nopb	;		movx	r2, #0x50;		nopm	;		nops
+    235e:      	mova	r1, #0x2;		movxm	m0, #0x5400
+    2368:      	mova	r2, #0x40;		lshl	 r4, r3, r1;		add.nc	lc, r2, #-0x1
+    2372:      	add	 r4, r4, r2;		mov	p1, p0
+    2378:      	padda	 [p1], m0;		movs	dj0, r4;		mov	m1, r4
+    2382:      	vlda	 bmll0, [p0, dj0];		paddb	 [p1], m1
+    2388:      	vlda	 bmll1, [p1, #0x0]
+    238c:      	nop
+    238e:      	nop
+    2390:      	mova	r0, #0x3c
+    2394:      	vadd.f	dm0, dm1, dm0, r0
+    2398:      	nop
+    239a:      	movxm	ls, #0x23c0
+    23a0:      	nopa	;		nopb	;		nops	;		movxm	le, #0x2410;		nopv
+    23b0:      	nopa	;		nopb	;		nops	;		add	r3, r3, #0x10;		nopm	;		nopv
+
+000023c0 <.LBB0_1>:
+    23c0:      	nopa	;		nopb	;		nops	;		lshl	 r4, r3, r1;		nopm	;		nopv
+    23d0:      	nopa	;		nopb	;		vst	 bmll0, [p1, #0x0];		add	 r4, r4, r2;		mov	p1, p0;		nopv
+    23e0:      	padda	 [p1], m0;		nopb	;		movs	dj0, r4;		nopx	;		mov	m1, r4;		nopv
+    23f0:      	vlda	 bmll3, [p0, dj0];		paddb	 [p1], m1;		nopxm
+    23fc:      	vlda	 bmll4, [p1, #0x0]
+    2400:      	nop
+    2402:      	nop
+    2404:      	nop
+    2406:      	vadd.f	dm0, dm4, dm3, r0
+    240a:      	nop
+    240c:      	nop
+    240e:      	nop
+
+00002410 <.L_LEnd0>:
+    2410:      	nopa	;		nopb	;		nops	;		add	r3, r3, #0x10;		nopm	;		nopv
+    2420:      	ret	lr
+    2424:      	nop
+    2426:      	nop
+    2428:      	nop
+    242a:      	vst	 bmll0, [p1, #0x0]
+    242e:      	nop
+
+00002430 <nxr_c>:
+    2430:      	mova	r2, #0x50;		nopxm
+    243a:      	mul	r2, r1, r2
+    243e:      	nop
+    2440:      	mova	r1, #0x2
+    2444:      	mova	r3, #0x6;		lshl	 r2, r2, r1
+    244a:      	movs	p2, p0;		lshl	 r2, r0, r3;		mov	m0, r2
+    2454:      	padda	 [p2], m0;		mov	m0, r2
+    245a:      	padda	 [p2], m0;		movxm	dj0, #0x6800
+    2464:      	vlda	 bmll0, [p2, dj0]
+    2468:      	nop
+    246a:      	nop
+    246c:      	nop
+    246e:      	nop
+    2470:      	mov	crrnd, #0xc
+    2474:      	movxm	r2, #0x3f80
+    247a:      	vconv.bf16.fp32	 wl2, bmll0;		vbcst.16	 x0, r2
+    2482:      	mova	r2, #0x33c
+    2486:      	vmsc.f	dm0, dm0, x2, x0, r2
+    248a:      	nop
+    248c:      	mova	r4, #0x10;		movxm	ls, #0x24c0
+    2496:      	mova	r3, #0xa;		movxm	le, #0x2560
+    24a0:      	mova	r4, #0x0;		lshl	 r0, r0, r3;		add.nc	lc, r4, #0x0
+    24aa:      	mova	r0, #0x0;		movx	r3, #0x1;		mov	m0, r0
+    24b4:      	padda	 [p0], m0;		vconv.bf16.fp32	 wl4, bmll0;		movxm	dj0, #0x5400
+
+000024c0 <.LBB0_1>:
+    24c0:      	nopa	;		lshl	 r5, r4, r1;		nopm
+    24ca:      	movs	dj1, r5
+    24ce:      	lda	 r5, [p1, dj1]
+    24d2:      	nop
+    24d4:      	nop
+    24d6:      	lshl	 r6, r0, r1;		mov	p2, p0
+    24dc:      	mov	m0, r6
+    24e0:      	paddb	 [p2], m0
+    24e4:      	vlda	 bmll2, [p2, dj0]
+    24e8:      	vbcst.32	 x9, r5
+    24ec:      	vmov	bmhh4, x9
+    24f0:      	nop
+    24f2:      	vconv.bf16.fp32	 wl11, bmhh4
+    24f6:      	nop
+    24f8:      	vmsc.f	dm0, dm3, x11, x0, r2
+    24fc:      	vconv.bf16.fp32	 wl6, bmll2;		vmov	bmll3, x9
+    2504:      	nop
+    2506:      	vmsc.f	dm1, dm2, x6, x0, r2
+    250a:      	nop
+    250c:      	vmul.f	dm2, x6, x11, r2
+    2510:      	vconv.bf16.fp32	 wl8, bmll0
+    2514:      	nop
+    2516:      	vmac.f	dm2, dm2, x6, x8, r2
+    251a:      	vconv.bf16.fp32	 wl10, bmll1
+    251e:      	nop
+    2520:      	vmac.f	dm2, dm2, x10, x11, r2
+    2524:      	nop
+    2526:      	nop
+    2528:      	nop
+    252a:      	nop
+    252c:      	nop
+    252e:      	vconv.bf16.fp32	 wl1, bmll2
+    2532:      	nop
+    2534:      	vmsc.f	dm3, dm2, x1, x0, r2
+    2538:      	nop
+    253a:      	vmul.f	dm4, x1, x2, r2
+    253e:      	nop
+    2540:      	nop
+    2542:      	vmac.f	dm4, dm4, x1, x4, r2
+    2546:      	vconv.bf16.fp32	 wl3, bmll3
+    254a:      	nop
+    254c:      	vmac.f	dm4, dm4, x3, x2, r2
+    2550:      	nop
+    2552:      	nop
+    2554:      	nop
+    2556:      	lshl	 r5, r0, r3
+    255a:      	add	r4, r4, #0x1;		mov	dj1, r5
+
+00002560 <.L_LEnd0>:
+    2560:      	nopa	;		nopb	;		vst.conv.bf16.fp32	 bmll4, [p0, dj1];		add	r0, r0, #0x10;		nopm	;		nopv
+    2570:      	nopa	;		ret	lr
+    2576:      	nop
+    2578:      	nop
+    257a:      	nop
+    257c:      	nop
+    257e:      	nop
+
+00002580 <emx_c>:
+    2580:      	mova	r2, #0xa;		nopb	;		nops	;		movxm	ls, #0x2640;		nopv
+    2590:      	mova	r2, #0x7;		nopb	;		lshl	 r0, r0, r2;		nopm	;		nops
+    259e:      	mova	r3, #0x180;		lshl	 r2, r1, r2
+    25a4:      	mova	r3, #-0x1f;		and	 r2, r2, r3
+    25aa:      	mova	r4, #-0x1e;		ashl	 r3, r1, r3
+    25b0:      	lshl	 r3, r3, r4
+    25b4:      	mova	r3, #-0x2;		movs	m0, r0;		add	 r1, r1, r3;		mov	r0, #0x4
+    25c0:      	ashl	 r1, r1, r3;		add.nc	lc, r0, #-0x2
+    25c6:      	padda	 [p0], m0;		lshl	 r1, r1, r0;		mov	m0, r2
+    25d0:      	mova	r1, #0x0;		paddb	 [p0], m0;		movx	r0, #0x1;		mov	m0, r1
+    25dc:      	lshl	 r2, r1, r0
+    25e0:      	add	r3, r1, #0x10
+    25e4:      	padda	 [p0], m0;		lshl	 r2, r1, r0;		mov	dj0, r2
+    25ee:      	vldb.128	 wh0, [p0, dj0];		add	r2, r1, #0x8;		mov	dj0, r2
+    25f8:      	lshl	 r1, r3, r0
+    25fc:      	mov	dj1, r1
+    2600:      	nopa	;		vldb.128	 wh4, [p0, dj1];		nops	;		movxm	le, #0x2670;		nopv
+    2610:      	nopa	;		nopb	;		nops	;		add	r1, r3, #0x10;		nopm	;		nopv
+    2620:      	nopa	;		nopb	;		nops	;		lshl	 r3, r2, r0;		nopm	;		nopv
+    2630:      	nopa	;		nopb	;		nops	;		add	r2, r2, #0x8;		mov	dj1, r3;		nopv
+
+00002640 <.LBB0_1>:
+    2640:      	nopa	;		nopb	;		nops	;		lshl	 r3, r1, r0;		nopm	;		nopv
+    2650:      	nopa	;		nopb	;		vst.128	 wh0, [p1, dj0];		nopx	;		mov	dj0, r3;		nopv
+    2660:      	vldb.128	 wh4, [p0, dj0]
+    2664:      	add	r1, r1, #0x10;		vmov	wh0, wh4
+    266a:      	lshl	 r3, r2, r0;		mov	dj0, dj1
+
+00002670 <.L_LEnd0>:
+    2670:      	nopa	;		nopb	;		nops	;		add	r2, r2, #0x8;		mov	dj1, r3;		nopv
+    2680:      	nopa	;		nopb	;		nops	;		ret	lr;		nopm	;		nopv
+    2690:      	nopx
+    2694:      	nop
+    2696:      	vst.128	 wh0, [p1, dj0]
+    269a:      	vst.128	 wh4, [p1, dj1]
+    269e:      	nop
+
+000026a0 <mapr_c>:
+    26a0:      	nopa	;		nopb	;		nops	;		movxm	r1, #0x5301;		nopv
+    26b0:      	nopa	;		paddxm	 [sp], #0xa40
+    26ba:      	mov	p1, sp
+    26be:      	mov	p2, sp
+    26c2:      	st	 p6, [sp, #-68];		mov	crrnd, #0xc
+    26ca:      	st	 r10, [sp, #-92];		mov	p6, sp
+    26d2:      	st	 r11, [sp, #-88];		vbcst.16	 x2, r1
+    26da:      	st	 r12, [sp, #-84];		movxm	r1, #0x4b01
+    26e4:      	st	 r15, [sp, #-72];		vbcst.16	 x0, r1
+    26ec:      	mova	r8, #0x0;		st	 r8, [sp, #-100];		movxm	r1, #0x3fb8aa3b
+    26f8:      	st	 r14, [sp, #-76];		vbcst.16	 x10, r8
+    2700:      	st	 r13, [sp, #-80];		vconv.fp32.bf16	cml0, x2
+    2708:      	st	 p7, [sp, #-64];		vbcst.32	 x4, r1
+    2710:      	st	 lr, [sp, #-104];		movxm	r1, #-0x3d040000
+    271a:      	st	 r9, [sp, #-96];		vconv.fp32.bf16	cml1, x0
+    2722:      	mova	r1, #0x7f;		vst	 x10, [sp, #-0x600];		vbcst.32	 x6, r1
+    272c:      	vst	 bmll0, [sp, #-0x380];		vbcst.32	 x1, r1
+    2734:      	vst	 bmlh0, [sp, #-0x340];		movxm	r1, #0x3f317218
+    273e:      	vst	 x4, [sp, #-0x5c0];		vmov	bmll2, x6
+    2746:      	vst	 bmll1, [sp, #-0x300];		vmov	bmlh2, x6
+    274e:      	vst	 bmlh1, [sp, #-0x2c0];		vbcst.32	 x3, r1
+    2756:      	vst	 x6, [sp, #-0x580];		movxm	r1, #0x3c06355b
+    2760:      	vst	 x1, [sp, #-0x540];		vbcst.32	 x5, r1
+    2768:      	vst	 bmll2, [sp, #-0x280];		movxm	r1, #0x3f800000
+    2772:      	vst	 bmlh2, [sp, #-0x240];		vmov	cmh2, cml2
+    277a:      	vst	 x3, [sp, #-0x500];		vbcst.32	 x2, r1
+    2782:      	vst	 x5, [sp, #-0x4c0];		vmov	bmll3, x2
+    278a:      	vst	 bmhl2, [sp, #-0x200];		vmov	bmlh3, x2
+    2792:      	mova	r1, #0xa;		vst	 bmhh2, [sp, #-0x1c0];		mov	p7, sp
+    279c:      	vst	 bmll3, [sp, #-0x480];		lshl	 r0, r0, r1;		vmov	cmh3, cml3;		vclr	dm3
+    27a8:      	vst	 bmlh3, [sp, #-0x440];		mov	m0, r0
+    27b0:      	padda	 [p0], m0;		vst	 bmhl3, [sp, #-0x400];		movxm	m0, #-0xa40
+    27bc:      	padda	 [p1], m0;		vst	 bmhh3, [sp, #-0x3c0];		movxm	m0, #-0x940
+    27c8:      	padda	 [p2], m0;		st	 p1, [sp, #-128];		movxm	r13, #0x7fffffff
+    27d4:      	mova	r11, #0x2;		st	 p2, [sp, #-124];		movx	r10, #0x3c;		vbcst.32	 x8, r8
+    27e0:      	mova	r15, #0x40;		vst	 bmll3, [sp, #-0x180];		movx	r12, #0x3;		mov	s0, r8
+    27ec:      	mova	r14, #0x1;		vst	 bmlh3, [sp, #-0x140];		movxm	m0, #-0x840
+    27f8:      	padda	 [p6], m0;		vst	 bmhl3, [sp, #-0x100];		movxm	m0, #-0x740
+    2804:      	padda	 [p7], m0;		vst	 bmhh3, [sp, #-0xc0];		movx	r0, #0x4;		mov	p3, p0
+
+00002810 <.LBB0_1>:
+    2810:      	mova	r0, #0x4;		st	 r0, [sp, #-108];		nopx
+    281a:      	mova	r0, #-0x10;		add.nc	lc, r0, #-0x1
+    2820:      	lshl	 r6, r0, r11
+    2824:      	add	 r6, r6, r15
+    2828:      	nop
+    282a:      	nop
+    282c:      	add	r0, r0, #0x10
+    2830:      	nop
+    2832:      	nop
+    2834:      	nop
+    2836:      	nop
+    2838:      	nop
+    283a:      	movs	dj0, r6
+    283e:      	vldb	 x9, [p3, dj0];		vst	 x4, [p2, dj0]
+    2844:      	nop
+    2846:      	nop
+    2848:      	nop
+    284a:      	mov	r1, s0
+    284e:      	movxm	ls, #0x28e0
+    2854:      	movxm	le, #0x29a0
+    285a:      	vextract.32	 r6, x9, #0x0, vaddsign1
+    285e:      	vextract.32	 r20, x9, #0x1, vaddsign1
+    2862:      	st	 r1, [sp, #-116];		and	 r6, r6, r13;		vextract.32	 r1, x9, #0x2, vaddsign1
+    286c:      	and	 r20, r20, r13;		vextract.32	 r6, x9, #0x3, vaddsign1
+    2872:      	and	 r1, r1, r13;		vpush.hi.32	 x6, x11, r6
+    2878:      	and	 r6, r6, r13;		vextract.32	 r20, x9, #0x4, vaddsign1
+    287e:      	vpush.hi.32	 x11, x6, r20
+    2882:      	and	 r20, r20, r13;		vextract.32	 r1, x9, #0x5, vaddsign1
+    2888:      	vpush.hi.32	 x6, x11, r1
+    288c:      	and	 r1, r1, r13;		vextract.32	 r6, x9, #0x6, vaddsign1
+    2892:      	vpush.hi.32	 x11, x6, r6
+    2896:      	and	 r6, r6, r13;		vextract.32	 r20, x9, #0x7, vaddsign1
+    289c:      	vpush.hi.32	 x6, x11, r20
+    28a0:      	and	 r20, r20, r13;		vextract.32	 r1, x9, #0x8, vaddsign1
+    28a6:      	vpush.hi.32	 x11, x6, r1
+    28aa:      	and	 r1, r1, r13;		vextract.32	 r6, x9, #0x9, vaddsign1
+    28b0:      	vpush.hi.32	 x6, x11, r6
+    28b4:      	st	 p0, [sp, #-112];		and	 r6, r6, r13;		vextract.32	 r20, x9, #0xa, vaddsign1
+    28be:      	vst	 x8, [sp, #-0x640];		vpush.hi.32	 x11, x6, r20
+    28c6:      	and	 r22, r20, r13;		vextract.32	 r20, x9, #0xb, vaddsign1
+    28cc:      	vpush.hi.32	 x1, x11, r1
+    28d0:      	and	 r1, r20, r13;		vextract.32	 r6, x9, #0xc, vaddsign1
+    28d6:      	vpush.hi.32	 x6, x1, r6
+    28da:      	and	 r20, r6, r13;		vextract.32	 r22, x9, #0xd, vaddsign1
+
+000028e0 <.LBB0_2>:
+    28e0:      	nopa	;		lshl	 r6, r0, r11;		vpush.hi.32	 x1, x6, r22
+    28ea:      	add	 r6, r6, r15;		vextract.32	 r22, x9, #0xe, vaddsign1
+    28f0:      	and	 r1, r22, r13;		vpush.hi.32	 x6, x1, r1
+    28f6:      	and	 r22, r22, r13;		vextract.32	 r20, x9, #0xf, vaddsign1
+    28fc:      	add	r0, r0, #0x10;		vpush.hi.32	 x0, x6, r20
+    2902:      	and	 r20, r20, r13;		vpush.hi.32	 x7, x0, r1
+    2908:      	vpush.hi.32	 x2, x7, r22
+    290c:      	vpush.hi.32	 x9, x2, r20
+    2910:      	nop
+    2912:      	vst	 x9, [p1, dj0]
+    2916:      	movs	dj0, r6
+    291a:      	vldb	 x9, [p3, dj0];		vst	 x4, [p2, dj0]
+    2920:      	nop
+    2922:      	nop
+    2924:      	nop
+    2926:      	nop
+    2928:      	nop
+    292a:      	nop
+    292c:      	vextract.32	 r6, x9, #0x0, vaddsign1
+    2930:      	vextract.32	 r20, x9, #0x1, vaddsign1
+    2934:      	and	 r6, r6, r13;		vextract.32	 r1, x9, #0x2, vaddsign1
+    293a:      	and	 r20, r20, r13;		vextract.32	 r6, x9, #0x3, vaddsign1
+    2940:      	and	 r1, r1, r13;		vpush.hi.32	 x6, x11, r6
+    2946:      	and	 r6, r6, r13;		vextract.32	 r20, x9, #0x4, vaddsign1
+    294c:      	vpush.hi.32	 x11, x6, r20
+    2950:      	and	 r20, r20, r13;		vextract.32	 r1, x9, #0x5, vaddsign1
+    2956:      	vpush.hi.32	 x6, x11, r1
+    295a:      	and	 r1, r1, r13;		vextract.32	 r6, x9, #0x6, vaddsign1
+    2960:      	vpush.hi.32	 x11, x6, r6
+    2964:      	and	 r6, r6, r13;		vextract.32	 r20, x9, #0x7, vaddsign1
+    296a:      	vpush.hi.32	 x6, x11, r20
+    296e:      	and	 r20, r20, r13;		vextract.32	 r1, x9, #0x8, vaddsign1
+    2974:      	vpush.hi.32	 x11, x6, r1
+    2978:      	and	 r1, r1, r13;		vextract.32	 r6, x9, #0x9, vaddsign1
+    297e:      	vpush.hi.32	 x6, x11, r6
+    2982:      	and	 r6, r6, r13;		vextract.32	 r20, x9, #0xa, vaddsign1
+    2988:      	vpush.hi.32	 x11, x6, r20
+    298c:      	and	 r22, r20, r13;		vextract.32	 r20, x9, #0xb, vaddsign1
+    2992:      	vpush.hi.32	 x1, x11, r1
+    2996:      	and	 r1, r20, r13;		vextract.32	 r6, x9, #0xc, vaddsign1
+    299c:      	vpush.hi.32	 x6, x1, r6
+
+000029a0 <.L_LEnd4>:
+    29a0:      	nopa	;		nopb	;		nops	;		and	 r20, r6, r13;		vextract.32	 r22, x9, #0xd, vaddsign1;		nopv
+    29b0:      	lda	 p2, [sp, #-124];		nopb	;		movs	p0, p2;		movx	r0, #0x0;		vpush.hi.32	 x1, x6, r22;		nopv
+    29c0:      	nopa	;		nopb	;		nopx	;		vextract.32	 r22, x9, #0xe, vaddsign1;		st	 p3, [sp, #-120]
+    29ce:      	and	 r1, r22, r13;		vpush.hi.32	 x6, x1, r1
+    29d4:      	and	 r22, r22, r13;		vextract.32	 r20, x9, #0xf, vaddsign1
+    29da:      	lda	 p1, [sp, #-128];		vpush.hi.32	 x0, x6, r20
+    29e0:      	and	 r20, r20, r13;		vpush.hi.32	 x7, x0, r1
+    29e6:      	vpush.hi.32	 x2, x7, r22
+    29ea:      	vpush.hi.32	 x9, x2, r20
+    29ee:      	jl	#0x3150
+    29f4:      	vst	 x9, [p1, dj0]
+    29f8:      	nop
+    29fa:      	nop
+    29fc:      	nop
+    29fe:      	nop
+    2a00:      	lda	 p0, [sp, #-128]
+    2a04:      	vlda	 x6, [sp, #-0x580]
+    2a08:      	vlda	 x8, [sp, #-0x640]
+    2a0c:      	vlda	 x10, [sp, #-0x600]
+    2a10:      	vlda	 x1, [sp, #-0x540]
+    2a14:      	vlda	 x3, [sp, #-0x500]
+    2a18:      	vlda	 x5, [sp, #-0x4c0]
+    2a1c:      	lda	 r1, [sp, #-116]
+    2a20:      	vlda	 bmll3, [sp, #-0x380]
+    2a24:      	lda	 p1, [sp, #-124];		movxm	ls, #0x2a50
+    2a2e:      	vlda	 bmlh3, [sp, #-0x340];		movxm	le, #0x2ba0
+    2a38:      	vlda	 bmll4, [sp, #-0x300];		mov	s1, #0x10
+    2a3e:      	mova	r0, #0x4;		mov	s2, #0x17
+    2a44:      	vlda	 bmlh4, [sp, #-0x2c0];		add.nc	lc, r0, #0x0
+    2a4a:      	mova	r0, #-0x10;		mov	s3, r1
+
+00002a50 <.LBB0_4>:
+    2a50:      	vlda	 bmll1, [sp, #-0x180];		nopb	;		nops	;		lshl	 r1, r0, r11;		nopm	;		nopv
+    2a60:      	vlda	 bmlh1, [sp, #-0x140];		nopb	;		add	 r1, r1, r15;		movs	p2, p1
+    2a6c:      	vlda	 bmhl1, [sp, #-0x100];		movs	m0, r1
+    2a72:      	vlda	 bmhh1, [sp, #-0xc0];		paddb	 [p2], m0
+    2a78:      	vlda	 bmll0, [p2, #0x0]
+    2a7c:      	vlda	 bmll1, [sp, #-0x280]
+    2a80:      	vlda	 bmlh1, [sp, #-0x240]
+    2a84:      	vlda	 bmhl1, [sp, #-0x200]
+    2a88:      	vlda	 bmhh1, [sp, #-0x1c0];		vsub.f	dm2, dm1, dm0, r10
+    2a90:      	nop
+    2a92:      	nop
+    2a94:      	nop
+    2a96:      	vsub.f	dm1, dm2, dm1, r10
+    2a9a:      	nop
+    2a9c:      	nop
+    2a9e:      	nop
+    2aa0:      	nop
+    2aa2:      	nop
+    2aa4:      	vconv.bf16.fp32	 wl8, bmll1
+    2aa8:      	nop
+    2aaa:      	vlt.bf16	 r16, x8, x10
+    2aae:      	vmov	x7, bmll2
+    2ab2:      	vsel.32	 x9, x7, x6, r16;		vadd.f	dm2, dm0, dm3, r10
+    2aba:      	vmov	bmll0, x9
+    2abe:      	nop
+    2ac0:      	vsub	dm2, dm2, dm3, r8
+    2ac4:      	nop
+    2ac6:      	nop
+    2ac8:      	mov	crsrsmode, #0x0
+    2acc:      	movs	dj0, r1;		mov	r1, crsat
+    2ad4:      	mov	crsat, #0x1
+    2ad8:      	vsrs.2x	x11, cml2, s3, srssign1
+    2adc:      	nop
+    2ade:      	nop
+    2ae0:      	mov	crupsmode, #0x0
+    2ae4:      	vups.2x	cml1, x11, s3, upssign1;		vadd	dm1, dm1, dm3, r8
+    2aec:      	nop
+    2aee:      	vsub.f	dm1, dm1, dm3, r10
+    2af2:      	nop
+    2af4:      	nop
+    2af6:      	vsub.f	dm1, dm0, dm1, r10
+    2afa:      	nop
+    2afc:      	nop
+    2afe:      	vadd.f	dm1, dm1, dm4, r10
+    2b02:      	nop
+    2b04:      	nop
+    2b06:      	vsub	dm1, dm1, dm4, r8
+    2b0a:      	nop
+    2b0c:      	vneg	dm2, dm1, r8
+    2b10:      	nop
+    2b12:      	nop
+    2b14:      	nop
+    2b16:      	vsrs.2x	x0, cml1, s3, srssign0
+    2b1a:      	nop
+    2b1c:      	vsrs.2x	x2, cml2, s3, srssign0;		mov	crupsmode, #0x1
+    2b24:      	vups.4x	dm1, x11, s1, upssign1
+    2b28:      	vups.4x	dm2, x0, s3, upssign0;		vadd	dm1, dm1, dm2, r11
+    2b30:      	nop
+    2b32:      	vups.4x	dm2, x2, s3, upssign0;		vsub	dm1, dm1, dm2, r11
+    2b3a:      	nop
+    2b3c:      	nop
+    2b3e:      	nop
+    2b40:      	nop
+    2b42:      	mov	crsrsmode, #0x1
+    2b46:      	vsrs.2x	x4, cml1, s3, srssign1
+    2b4a:      	nop
+    2b4c:      	mov	crupsmode, #0x0
+    2b50:      	mov	crsat, r1
+    2b54:      	vshuffle	x7, x4, x0, r12
+    2b58:      	vshuffle	x9, x4, x0, r11
+    2b5c:      	vups.2x	cml2, x7, s3, upssign1;		vadd	dm2, dm2, dm3, r8
+    2b64:      	vups.2x	cml1, x9, s3, upssign0;		vadd	dm1, dm1, dm4, r8
+    2b6c:      	vsub.f	dm2, dm2, dm3, r10
+    2b70:      	vsub.f	dm1, dm1, dm4, r10
+    2b74:      	nop
+    2b76:      	nop
+    2b78:      	vadd.f	dm1, dm1, dm2, r10
+    2b7c:      	nop
+    2b7e:      	nop
+    2b80:      	vadd.32	 x11, x4, x1;		vsub.f	dm1, dm0, dm1, r10
+    2b88:      	mov	crupsmode, #0x1
+    2b8c:      	vups.2x	cmh4, x11, s2, upssign1
+    2b90:      	vst	 x3, [p0, dj0]
+    2b94:      	vst	 x5, [p6, dj0];		mov	s0, r8
+    2b9c:      	vst.srs.2x	 cmh4, s0, srssign1, [p7, dj0]
+
+00002ba0 <.L_LEnd3>:
+    2ba0:      	nopa	;		nopb	;		vst	 bmll1, [p2, #0x0];		add	r0, r0, #0x10;		nopm	;		nopv
+    2bb0:      	nopa	;		nopb	;		jl	#0x3150
+    2bbc:      	nop
+    2bbe:      	nop
+    2bc0:      	nop
+    2bc2:      	vst	 x8, [sp, #-0x640];		mov	r9, p0
+    2bca:      	mova	r0, #0x0;		mov	p2, p0
+    2bd0:      	jl	#0x3150
+    2bd6:      	nopx
+    2bda:      	nop
+    2bdc:      	nop
+    2bde:      	movs	p0, p6;		movxm	r0, #0x3d2eab0a
+    2be8:      	movs	p1, r9;		mov	p2, p6
+    2bf0:      	jl	#0x3150
+    2bf6:      	nopx
+    2bfa:      	nop
+    2bfc:      	nop
+    2bfe:      	movs	p0, p6;		movxm	r0, #0x3e2ad038
+    2c08:      	movs	p1, p6;		mov	p2, r9
+    2c10:      	jl	#0x3150
+    2c16:      	nopx
+    2c1a:      	nop
+    2c1c:      	nop
+    2c1e:      	movs	p0, p6;		movxm	r0, #0x3effea2d
+    2c28:      	movs	p1, p6;		mov	p2, r9
+    2c30:      	jl	#0x3150
+    2c36:      	nopx
+    2c3a:      	nop
+    2c3c:      	nop
+    2c3e:      	movs	p0, p6;		movxm	r0, #0x3f7ffec1
+    2c48:      	movs	p1, p6;		mov	p2, r9
+    2c50:      	jl	#0x3150
+    2c56:      	nopx
+    2c5a:      	nop
+    2c5c:      	nop
+    2c5e:      	movs	p0, r9;		movxm	r0, #0x3f800021
+    2c68:      	movs	p1, p6;		mov	p2, r9
+    2c70:      	nopa	;		nopb	;		jl	#0x3150
+    2c7c:      	nop
+    2c7e:      	nop
+    2c80:      	nop
+    2c82:      	mov	p0, p7
+    2c86:      	mova	r0, #0x0;		movs	p1, r9;		mov	p2, p7
+    2c90:      	vlda	 bmll1, [sp, #-0x480];		nopb	;		nops	;		nopxm	;		nopv
+    2ca0:      	mova	r4, #-0x10;		nopb	;		movx	r0, #0x4
+    2ca8:      	vlda	 bmlh1, [sp, #-0x440];		lshl	 r0, r4, r11;		add.nc	lc, r0, #-0x1
+    2cb2:      	vlda	 bmhl1, [sp, #-0x400];		add	 r0, r0, r15
+    2cb8:      	vlda	 bmhh1, [sp, #-0x3c0];		mov	dj0, r0
+    2cbe:      	vlda	 bmll0, [p7, dj0]
+    2cc2:      	nop
+    2cc4:      	nop
+    2cc6:      	nop
+    2cc8:      	vadd.f	dm4, dm0, dm1, r10
+    2ccc:      	nop
+    2cce:      	nop
+    2cd0:      	nop
+    2cd2:      	movxm	ls, #0x2cf0
+    2cd8:      	movxm	le, #0x2da0
+    2cde:      	vmov	x10, bmll4
+    2ce2:      	vextract.64	 r3:r2, x10, #0x6, vaddsign1
+    2ce6:      	lda	 p0, [sp, #-128];		add	r4, r4, #0x10;		vextract.64	 r1:r0, x10, #0x7, vaddsign1
+
+00002cf0 <.LBB0_6>:
+    2cf0:      	nopa	;		nopb	;		nopx	;		vextract.64	 r17:r16, x10, #0x0, vaddsign1
+    2cfc:      	vextract.64	 r7:r6, x10, #0x5, vaddsign1
+    2d00:      	inv	 r5, r16;		vextract.64	 r19:r18, x10, #0x1, vaddsign1
+    2d06:      	inv	 r16, r17;		vextract.64	 r21:r20, x10, #0x4, vaddsign1
+    2d0c:      	inv	 r17, r18;		vextract.64	 r23:r22, x10, #0x2, vaddsign1
+    2d12:      	inv	 r18, r19;		vextract.64	 r25:r24, x10, #0x3, vaddsign1
+    2d18:      	inv	 r5, r22;		vpush.hi.32	 x10, x0, r5
+    2d1e:      	inv	 r16, r23;		vpush.hi.32	 x1, x10, r16
+    2d24:      	inv	 r17, r24;		vpush.hi.32	 x3, x1, r17
+    2d2a:      	inv	 r18, r25;		vpush.hi.32	 x5, x3, r18
+    2d30:      	inv	 r5, r20;		vpush.hi.32	 x7, x5, r5
+    2d36:      	inv	 r16, r21;		vpush.hi.32	 x9, x7, r16
+    2d3c:      	inv	 r6, r6;		vpush.hi.32	 x11, x9, r17
+    2d42:      	inv	 r7, r7;		vpush.hi.32	 x0, x11, r18
+    2d48:      	inv	 r2, r2;		vpush.hi.32	 x2, x0, r5
+    2d4e:      	inv	 r3, r3;		vpush.hi.32	 x4, x2, r16
+    2d54:      	inv	 r0, r0;		vpush.hi.32	 x6, x4, r6
+    2d5a:      	inv	 r1, r1;		vpush.hi.32	 x8, x6, r7
+    2d60:      	vpush.hi.32	 x8, x8, r2
+    2d64:      	vpush.hi.32	 x8, x8, r3
+    2d68:      	vpush.hi.32	 x8, x8, r0
+    2d6c:      	lshl	 r0, r4, r11;		vpush.hi.32	 x8, x8, r1
+    2d72:      	vst	 bmll4, [p0, dj0];		add	 r0, r0, r15
+    2d78:      	vst	 x8, [p6, dj0];		mov	dj0, r0
+    2d80:      	vlda	 bmll3, [p7, dj0]
+    2d84:      	nop
+    2d86:      	nop
+    2d88:      	nop
+    2d8a:      	vadd.f	dm4, dm3, dm1, r10
+    2d8e:      	nop
+    2d90:      	nop
+    2d92:      	nop
+    2d94:      	nop
+    2d96:      	nop
+    2d98:      	vmov	x10, bmll4
+    2d9c:      	vextract.64	 r1:r0, x10, #0x7, vaddsign1
+
+00002da0 <.L_LEnd2>:
+    2da0:      	nopa	;		nopb	;		nops	;		add	r4, r4, #0x10;		vextract.64	 r3:r2, x10, #0x6, vaddsign1;		nopv
+    2db0:      	nopa	;		nopb	;		nopx	;		vextract.64	 r7:r6, x10, #0x0, vaddsign1
+    2dbc:      	vextract.64	 r19:r18, x10, #0x3, vaddsign1
+    2dc0:      	inv	 r6, r6;		vextract.64	 r17:r16, x10, #0x1, vaddsign1
+    2dc6:      	inv	 r7, r7;		vextract.64	 r21:r20, x10, #0x4, vaddsign1
+    2dcc:      	inv	 r16, r16;		vextract.64	 r5:r4, x10, #0x2, vaddsign1
+    2dd2:      	inv	 r17, r17;		vextract.64	 r23:r22, x10, #0x5, vaddsign1
+    2dd8:      	inv	 r4, r4;		vpush.hi.32	 x0, x0, r6
+    2dde:      	inv	 r5, r5;		vpush.hi.32	 x0, x0, r7
+    2de4:      	inv	 r6, r18;		vpush.hi.32	 x0, x0, r16
+    2dea:      	inv	 r7, r19;		vpush.hi.32	 x0, x0, r17
+    2df0:      	inv	 r16, r20;		vpush.hi.32	 x0, x0, r4
+    2df6:      	inv	 r4, r21;		vpush.hi.32	 x0, x0, r5
+    2dfc:      	inv	 r5, r22;		vpush.hi.32	 x0, x0, r6
+    2e02:      	inv	 r6, r23;		vpush.hi.32	 x0, x0, r7
+    2e08:      	inv	 r2, r2;		vpush.hi.32	 x0, x0, r16
+    2e0e:      	inv	 r3, r3;		vpush.hi.32	 x0, x0, r4
+    2e14:      	vpush.hi.32	 x0, x0, r5
+    2e18:      	inv	 r0, r0;		vpush.hi.32	 x0, x0, r6
+    2e1e:      	inv	 r1, r1;		vpush.hi.32	 x0, x0, r2
+    2e24:      	vpush.hi.32	 x0, x0, r3
+    2e28:      	jl	#0x3150
+    2e2e:      	vpush.hi.32	 x0, x0, r0
+    2e32:      	vpush.hi.32	 x0, x0, r1
+    2e36:      	vst	 bmll4, [p0, dj0];		mov	p1, p0
+    2e3e:      	vst	 x0, [p6, dj0];		mov	r9, p0
+    2e46:      	movs	p2, p6;		movxm	r0, #-0x40000000
+    2e50:      	nopa	;		nopb	;		jl	#0x3150
+    2e5c:      	nop
+    2e5e:      	nop
+    2e60:      	nop
+    2e62:      	mov	p0, p6
+    2e66:      	mova	r0, #0x0;		movs	p1, r9;		mov	p2, p6
+    2e70:      	nopa	;		nopb	;		jl	#0x3150
+    2e7c:      	nop
+    2e7e:      	nop
+    2e80:      	nop
+    2e82:      	mov	p0, p7
+    2e86:      	mova	r0, #0x0;		movs	p1, p7;		mov	p2, p6
+    2e90:      	lda	 p2, [sp, #-120];		nopb	;		nops	;		nopxm	;		nopv
+    2ea0:      	nop
+    2ea2:      	vlda	 bmll2, [sp, #-0x180]
+    2ea6:      	mova	r1, #-0x10;		movx	r0, #0x4
+    2eac:      	vlda	 bmlh2, [sp, #-0x140];		lshl	 r0, r1, r11;		add.nc	lc, r0, #-0x2
+    2eb6:      	vlda	 bmhl2, [sp, #-0x100];		add	 r0, r0, r15
+    2ebc:      	vlda	 bmhh2, [sp, #-0xc0];		mov	dj0, r0
+    2ec2:      	vlda	 bmll0, [p2, dj0]
+    2ec6:      	nop
+    2ec8:      	nop
+    2eca:      	vlda	 x4, [sp, #-0x640]
+    2ece:      	vlda	 x8, [sp, #-0x600];		add	r0, r1, #0x10;		mov	m0, r0;		vsub.f	dm1, dm0, dm2, r10
+    2eda:      	lshl	 r1, r0, r11;		mov	p0, p7
+    2ee0:      	padda	 [p0], m0;		add	 r1, r1, r15
+    2ee6:      	vlda	 x1, [p6, dj0];		vldb	 x3, [p0, #0x0];		mov	dj0, r1
+    2ef0:      	vlda	 bmlh3, [p2, dj0]
+    2ef4:      	nop
+    2ef6:      	vconv.bf16.fp32	 wl4, bmll1;		movxm	ls, #0x2f30
+    2f00:      	nopa	;		nopb	;		nops	;		movxm	le, #0x2f70;		nopv
+    2f10:      	nopa	;		nopb	;		nops	;		nopx	;		vge.bf16	 r16, x4, x8;		nopv
+    2f20:      	nopa	;		nopb	;		nops	;		add	r0, r0, #0x10;		mov	m0, r1;		nopv
+
+00002f30 <.LBB0_8>:
+    2f30:      	nopa	;		nopb	;		nops	;		nopx	;		vsel.32	 x10, x3, x1, r16;		nopv
+    2f40:      	vmov	bmll4, bmlh3;		vsub.f	dm0, dm4, dm2, r10
+    2f48:      	vst	 x10, [p0, #0x0];		lshl	 r1, r0, r11;		mov	p0, p7
+    2f52:      	padda	 [p0], m0;		vldb	 x1, [p6, dj0];		add	 r1, r1, r15
+    2f5a:      	vldb	 x3, [p0, #0x0];		mov	dj0, r1
+    2f60:      	vlda	 bmlh3, [p2, dj0]
+    2f64:      	nop
+    2f66:      	vconv.bf16.fp32	 wl4, bmll0
+    2f6a:      	nop
+    2f6c:      	vge.bf16	 r16, x4, x8
+
+00002f70 <.L_LEnd1>:
+    2f70:      	nopa	;		nopb	;		movs	m0, r1;		add	r0, r0, #0x10;		nopm	;		nopv
+    2f80:      	nopa	;		nopb	;		nopx	;		vsel.32	 x0, x3, x1, r16;		nops
+    2f8e:      	vmov	bmll0, bmlh3;		vsub.f	dm0, dm0, dm2, r10
+    2f96:      	vst	 x0, [p0, #0x0];		mov	p0, p7
+    2f9e:      	padda	 [p0], m0
+    2fa2:      	vlda	 x0, [p6, dj0];		vldb	 x2, [p0, #0x0]
+    2fa8:      	nop
+    2faa:      	nop
+    2fac:      	vconv.bf16.fp32	 wl4, bmll0
+    2fb0:      	nop
+    2fb2:      	vge.bf16	 r16, x4, x8
+    2fb6:      	vmov	wh6, wh4
+    2fba:      	vsel.32	 x0, x2, x0, r16
+    2fbe:      	vst	 x6, [sp, #-0x640]
+    2fc2:      	vst	 x0, [p0, #0x0];		jl	#0x3150
+    2fcc:      	nop
+    2fce:      	nop
+    2fd0:      	nop
+    2fd2:      	mov	r9, p2
+    2fd6:      	mova	r0, #0x0;		movs	p1, p7;		mov	p0, p7
+    2fe0:      	nopa	;		nopb	;		nops	;		jl	#0x3150;		nopv
+    2ff0:      	nopa	;		nopx
+    2ff6:      	nop
+    2ff8:      	movs	p2, r9;		movxm	m0, #0x400
+    3002:      	padda	 [p2], m0
+    3006:      	mova	r0, #0x0;		movs	p0, p7;		mov	p1, p7
+    3010:      	vlda	 bmll3, [sp, #-0x180]
+    3014:      	mova	r0, #0x4
+    3018:      	mova	r0, #-0x10;		add.nc	lc, r0, #-0x1
+    301e:      	vlda	 bmlh3, [sp, #-0x140];		add	r0, r0, #0x10
+    3024:      	vlda	 bmhl3, [sp, #-0x100];		lshl	 r1, r0, r11
+    302a:      	vlda	 bmhh3, [sp, #-0xc0];		movs	dj0, r1;		lshl	 r1, r0, r14
+    3034:      	vlda	 bmll2, [p7, dj0];		mov	dj0, r1
+    303a:      	nop
+    303c:      	nop
+    303e:      	lda	 p0, [sp, #-112]
+    3042:      	vsub.f	dm4, dm3, dm2, r10
+    3046:      	nop
+    3048:      	nop
+    304a:      	movxm	ls, #0x3060
+    3050:      	nopa	;		nopb	;		nops	;		movxm	le, #0x30c0;		nopv
+
+00003060 <.LBB0_10>:
+    3060:      	nopa	;		nopb	;		nops	;		add	r0, r0, #0x10;		nopm	;		nopv
+    3070:      	nopa	;		nopb	;		vst.conv.bf16.fp32	 bmll4, [p0, dj0];		lshl	 r1, r0, r11;		nopm	;		nopv
+    3080:      	nopa	;		nopb	;		movs	dj0, r1;		lshl	 r1, r0, r14;		nopm	;		nopv
+    3090:      	vlda	 bmll2, [p7, dj0];		nopb	;		nops	;		nopx	;		mov	dj0, r1;		nopv
+    30a0:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    30b0:      	nopx
+    30b4:      	nop
+    30b6:      	vsub.f	dm4, dm3, dm2, r10
+    30ba:      	nop
+    30bc:      	nop
+    30be:      	nop
+
+000030c0 <.L_LEnd0>:
+    30c0:      	nopa	;		nopb	;		nops	;		nopxm	;		nopv
+    30d0:      	lda	 r0, [sp, #-108];		nopb	;		nopxm
+    30dc:      	lda	 p3, [sp, #-120];		vst.conv.bf16.fp32	 bmll4, [p0, dj0]
+    30e2:      	lda	 r1, [sp, #-116];		paddb	 [p0], #0x80
+    30e8:      	vlda	 x4, [sp, #-0x5c0]
+    30ec:      	vlda	 x8, [sp, #-0x640]
+    30f0:      	lda	 p1, [sp, #-128]
+    30f4:      	lda	 p2, [sp, #-124]
+    30f8:      	add	r0, r0, #-0x1
+    30fc:      	padda	 [p3], #0x100;		jnz	 r0, #0x2810
+    3106:      	mov	s0, r1
+    310a:      	nop
+    310c:      	nop
+    310e:      	nop
+    3110:      	nop
+    3112:      	lda	 p7, [sp, #-64]
+    3116:      	lda	 p6, [sp, #-68]
+    311a:      	lda	 r15, [sp, #-72]
+    311e:      	lda	 r14, [sp, #-76]
+    3122:      	lda	 lr, [sp, #-104]
+    3126:      	lda	 r13, [sp, #-80]
+    312a:      	lda	 r12, [sp, #-84]
+    312e:      	lda	 r11, [sp, #-88]
+    3132:      	lda	 r10, [sp, #-92]
+    3136:      	lda	 r9, [sp, #-96]
+    313a:      	lda	 r8, [sp, #-100]
+    313e:      	ret	lr
+    3142:      	nop
+    3144:      	nop
+    3146:      	nop
+    3148:      	paddxm	 [sp], #-0xa40
+    314e:      	nop
+
+00003150 <_ZL5fma64PfPKfS1_f>:
+    3150:      	vlda	 bmll0, [p1], #0x40;		nopb	;		nopx
+    3158:      	vlda	 bmll1, [p2], #0x40
+    315c:      	vlda	 bmlh1, [p2], #0x40
+    3160:      	vlda	 bmhl1, [p2, #0x0]
+    3164:      	vlda	 bmhh1, [p2, #0x40]
+    3168:      	vlda	 bmlh0, [p1], #0x40
+    316c:      	vlda	 bmhl0, [p1, #0x0]
+    3170:      	vlda	 bmhh0, [p1, #0x40]
+    3174:      	nop
+    3176:      	movxm	r1, #0x3f80
+    317c:      	vconv.bf16.fp32	 x0, cml1;		vbcst.16	 x4, r1
+    3184:      	vconv.bf16.fp32	 x1, cmh1;		vmov	x5, x4
+    318c:      	mova	r1, #0x33c
+    3190:      	vconv.bf16.fp32	 x2, cml0;		vmsc.f	dm1, dm1, y0, y2, r1
+    3198:      	vconv.bf16.fp32	 x3, cmh0
+    319c:      	nop
+    319e:      	vbcst.32	 x4, r0;		vmsc.f	dm0, dm0, y1, y2, r1
+    31a6:      	vmov	bmll2, x4
+    31aa:      	vmov	bmlh2, x4
+    31ae:      	vconv.bf16.fp32	 x6, cml1;		vmac.f	dm2, dm2, y1, y0, r1
+    31b6:      	vconv.bf16.fp32	 x7, cmh1;		vmov	cmh2, cml2
+    31be:      	nop
+    31c0:      	vconv.bf16.fp32	 x2, cml0;		vmac.f	dm1, dm2, y1, y3, r1
+    31c8:      	vconv.bf16.fp32	 x3, cmh0
+    31cc:      	nop
+    31ce:      	vmac.f	dm0, dm1, y1, y0, r1
+    31d2:      	nop
+    31d4:      	nop
+    31d6:      	nop
+    31d8:      	nop
+    31da:      	ret	lr
+    31de:      	vst	 bmll0, [p0], #0x40
+    31e2:      	vst	 bmlh0, [p0], #0x40
+    31e6:      	vst	 bmhl0, [p0, #0x0]
+    31ea:      	vst	 bmhh0, [p0, #0x40]
+    31ee:      	nop
+
+000031f0 <emr_c>:
+    31f0:      	mova	r1, #0x6;		nopb	;		nops	;		nopxm	;		nopv
+    3200:      	lshl	 r0, r0, r1
+    3204:      	mov	dj0, r0
+    3208:      	vldb	 x0, [p0, dj0]
+    320c:      	nop
+    320e:      	nop
+    3210:      	ret	lr
+    3214:      	nop
+    3216:      	nop
+    3218:      	nop
+    321a:      	vst	 x0, [p1, #0x0]
+    321e:      	nop
+
+00003220 <_main_init>:
+    3220:      	nopa	;		nopb	;		nops	;		jl	#0x20;		nopv
+    3230:      	nopa	;		paddxm	 [sp], #0x40
+    323a:      	st	 p7, [sp, #-60]
+    323e:      	st	 lr, [sp, #-64];		mov	p7, sp
+    3246:      	padda	 [p7], #-0x40
+    324a:      	mova	p0, #0x0;		movx	r1, #0x0
+    3250:      	nopa	;		nopb	;		nops	;		done	;		nopm	;		nopv
+    3260:      	nopx
+    3264:      	nop
+    3266:      	nop
+    3268:      	nop
+    326a:      	nop
+    326c:      	lda	 lr, [sp, #-64]
+    3270:      	nop
+    3272:      	nop
+    3274:      	nop
+    3276:      	nop
+    3278:      	nop
+    327a:      	lda	 p7, [sp, #-60]
+    327e:      	ret	lr
+    3282:      	nop
+    3284:      	nop
+    3286:      	nop
+    3288:      	paddxm	 [sp], #-0x40
+    328e:      	nop

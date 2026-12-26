@@ -487,7 +487,7 @@ struct X64Emit : Emit {
           r(i.d, i.sz);
           return nl();
         }
-        op(i.alu == Shl ? "shl" : i.alu == Shr ? "shr" : "sar", i.sz);
+        op(i.alu == Shl ? "shl" : i.alu == Shr ? "shr" : i.alu == Rol ? "rol" : "sar", i.sz);
         if (i.hasimm) {
           o += '$';
           n(i.imm);
@@ -742,23 +742,74 @@ struct X64Emit : Emit {
     keep = b.jt == Jnz;
   }
   // Is the instruction Z a test of a value against 0 that the instruction before it has set the flags of?
-  static bool known(const MBlk &b, size_t z) {
+  static uint8_t swap_signed(uint8_t cc) {
+    switch (cc) {
+      case CcL: return CcG;
+      case CcG: return CcL;
+      case CcLE: return CcGE;
+      case CcGE: return CcLE;
+      case CcE: return CcE;
+      case CcNE: return CcNE;
+      default: return 255;
+    }
+  }
+  static bool known(MBlk &b, size_t z) {
     const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    /* Sub y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF). */
+    if (i.op == MCmp && !i.fp && !i.hasimm && !i.mem.on && i.a > 0 && i.b > 0
+        && p.op == MAlu && p.alu == AluSub && !p.hasimm && !p.mem.on && p.sz == i.sz && p.b == i.b) {
+      if (p.a == i.a) return true;
+      if (z >= 2) {
+        const MIns &m = b.ins[z - 2];
+        if (m.op == MMov && !m.fp && m.sz >= i.sz && m.d == p.a && m.a == i.a) return true;
+      }
+    }
+    /* Neg x (0 - x) followed by Test x, x and a single signed Cmov: swap the signed cc. */
+    if (i.op == MTest && !i.fp && i.a > 0 && i.a == i.b && !i.hasimm && !i.mem.on
+        && p.op == MUn && p.alu == 0 && p.sz == i.sz && p.d > 0) {
+      bool match = (p.d == i.a);
+      if (!match && z >= 2) {
+        const MIns &m = b.ins[z - 2];
+        if (m.op == MMov && !m.fp && m.sz >= i.sz && m.d == p.d && m.a == i.a) match = true;
+      }
+      if (match && z + 1 < b.ins.size() && b.ins[z + 1].op == MCmov) {
+        uint8_t sc = swap_signed(b.ins[z + 1].cc);
+        if (sc != 255) {
+          bool ok = true;
+          for (size_t k = z + 2; k < b.ins.size(); k++) {
+            const MIns &x = b.ins[k];
+            if (x.op == MCmov || x.op == MSet) { ok = false; break; }
+            if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
+              break;
+          }
+          if (ok && (z + 2 < b.ins.size() || b.jt != Jnz)) {
+            b.ins[z + 1].cc = sc;
+            return true;
+          }
+        }
+      }
+    }
     if (i.op != MTest || i.a <= 0 || i.a != i.b || i.hasimm || i.mem.on || p.d != i.a || p.sz != i.sz) return false;
     if (p.op == MAlu) {
       if (p.alu > AluXor) return false;
     } else if (p.op != MAdd || (p.a != p.d && p.b != p.d) || (p.hasimm && (!p.imm || p.a != p.d)) || p.mem.on)
       return false;
     if (p.op == MAlu && p.alu == AluAdd && p.hasimm && !p.imm) return false;
-    auto zero = [](uint8_t cc) { return cc == CcE || cc == CcNE; };
+    // Bitwise And/Or/Xor clear OF and CF, so ZF and SF match `test x, x` for
+    // all signed and equality conditions, not just E/NE.
+    bool logic = p.op == MAlu && (p.alu == AluAnd || p.alu == AluOr || p.alu == AluXor);
+    auto okcc = [&](uint8_t cc) {
+      if (cc == CcE || cc == CcNE) return true;
+      return logic && (cc == CcL || cc == CcGE || cc == CcLE || cc == CcG || cc == CcS || cc == CcNS);
+    };
     for (size_t k = z + 1; k < b.ins.size(); k++) {
       const MIns &x = b.ins[k];
       if (x.op == MCmov || x.op == MSet) {
-        if (!zero(x.cc)) return false;
+        if (!okcc(x.cc)) return false;
       } else if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
         return true;
     }
-    return b.jt != Jnz || zero(b.cc);
+    return b.jt != Jnz || okcc(b.cc);
   }
   void addimm(int d, int64_t v, int size) {
     if (!v) return;
@@ -777,6 +828,67 @@ struct X64Emit : Emit {
     comma();
     r(d, size);
     nl();
+  }
+
+  // ---- where a small loop is placed
+
+  // About how many bytes an instruction takes; 0: not known, or one beside which the place of the loop does not matter (a call, a division).
+  int bytes(const MIns &i) const {
+    auto high = [](int32_t x) { return x > 0 && (isfreg(x - 1) ? x - 1 - XMM0 : x - 1) >= 8; };   // (a register that takes a prefix)
+    auto fits = [](int64_t v) { return v >= -128 && v < 128; };
+    int n = 0;
+    if (i.mem.on) {
+      const Mem &a = i.mem;
+      if (a.sym >= 0 || a.fcon >= 0) n += 4;
+      else if (a.slot >= 0 || a.out >= 0) n += 2;
+      else n += (a.index || ((a.base - 1) & 7) == RSP) + (!a.base || !fits(a.disp) ? 4 : a.disp || ((a.base - 1) & 7) == RBP ? 1 : 0);
+    }
+    const bool prefix = high(i.d) || high(i.a) || high(i.b) || (i.mem.on && (high(i.mem.base) || high(i.mem.index)));
+    if (i.d < 0 || i.a < 0 || i.b < 0) n++;   // (a slot's displacement)
+    const int rex = prefix || i.sz == 8, im = !i.hasimm ? 0 : fits(i.imm) ? 1 : 4;
+    switch (i.op) {
+      case MGone: return -1;
+      case MMov: return n + (i.fp || (i.d > 0 && isfreg(i.d - 1)) ? 3 + prefix : 2 + rex);
+      case MImm: return n + (i.fp ? 3 : i.imm == 0 ? 2 + prefix : i.imm == (int32_t)i.imm ? 5 + prefix : 10);
+      case MLea: return n + 2 + rex;
+      case MLoad: return n + (i.fp ? 4 + prefix : i.size < 4 ? 3 + rex : 2 + (prefix || i.size == 8 || (i.sign && i.sz == 8)));
+      case MStore: return n + (i.fp ? 4 + prefix : 2 + (prefix || i.size == 8) + (i.hasimm ? std::min<int>(i.size, 4) : 0));
+      case MAlu: return n + (i.alu >= AluFadd ? 4 + prefix : i.alu == AluImul ? 3 + rex : 2 + rex + im);
+      case MAluMem: return n + 2 + (prefix || i.size == 8) + im;
+      case MAdd: return n + 2 + rex + (i.hasimm ? im : i.a != i.d && i.b != i.d);
+      case MShift: return n + 2 + rex + (i.hasimm && i.imm != 1);
+      case MUn: return n + 2 + rex;
+      case MMulImm: return n + 2 + rex + (fits(i.imm) ? 1 : 4);
+      case MExt: return n + (i.size == 4 ? 2 + (prefix || i.sign) : 3 + rex);
+      case MCmp: case MTest: return n + (i.afp ? 3 + prefix : 2 + rex + (i.op == MTest && i.hasimm ? 4 : im));
+      case MSet: return n + 6 + prefix;
+      case MCmov: return n + 3 + rex;
+      case MFmov: return n + 4 + rex;
+      case MCvt: return n + 7 + rex;
+      case MVec: return n + 5 + prefix;
+      default: return 0;
+    }
+  }
+  // The bytes of the loop whose first block is ord[q], if it has no loop in it, is written in one piece and fits in a line of the
+  // processor's cache; else 0. Where such a loop crosses from one line to the next, fetching it can take most of twice as long.
+  int tight(size_t q) const {
+    const int32_t h = ord[q];
+    int n = 0;
+    bool back = false;
+    for (; q < ord.size() && f.blk[ord[q]].loop == h; q++) {
+      const MBlk &b = f.blk[ord[q]];
+      for (const MIns &i : b.ins) {
+        const int k = bytes(i);
+        if (!k) return 0;
+        n += std::max(k, 0);
+      }
+      if (b.jt != Jjmp && b.jt != Jnz) return 0;
+      const int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
+      n += b.jt == Jnz ? b.s1 == next || b.s2 == next ? 2 : 4 : b.s1 != next ? 2 : 0;
+      back = back || b.s1 == h || b.s2 == h;
+      if (n > 64) return 0;
+    }
+    return back ? n : 0;
   }
 
   void jump(const char *c, int32_t b) {
@@ -921,7 +1033,11 @@ struct X64Emit : Emit {
       MBlk &b = f.blk[k];
       int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
       if (reached[k]) {
-        if (b.loop == k && !m.opt.code16) t(".p2align 4\n");
+        if (b.loop == k && !m.opt.code16) {
+          // (to the next line only from where it would cross into it)
+          if (int z = ia32 ? 0 : tight(q); z > 16) t(".p2align 6,,"), n(z - 1), nl();
+          t(".p2align 4\n");
+        }
         lab(k);
         t(":\n");
       }

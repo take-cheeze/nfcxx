@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "nfcast_impl.hpp"
+#include "nfcast_jit.hpp"
 
 namespace nfcast {
 
@@ -330,7 +331,8 @@ struct ArithBase : Node {
   virtual Value compute(Frame& f, const Value& a, const Value& b) = 0;
   Value generic(Frame& f, const Value& a, const Value& b) {
     f.line = line;
-    return arith_slow(*f.S, op, a, b, l_, r_, compound);
+    // `x - 0` (Node::sub_zero) is an addition on a number and a subtraction for a string or a metamethod, as in Lua
+    return arith_slow(*f.S, sub_zero && !a.is_number() ? AR_SUB : op, a, b, l_, r_, compound);
   }
 };
 
@@ -1795,6 +1797,25 @@ struct TableNode : Node {
     }
     return Value::table(t);
   }
+  // The table of this constructor with the values of its items given (VALS, one per item, in order), for the machine-code tier
+  // (jit_table_build): the allocation and the stores of eval, in its order. Every key is a constant string there (jit_view), and
+  // nothing runs script code, so nothing needs rooting: an allocation never collects.
+  Table* build(State& S, const Value* vals) {
+    Table* t = S.new_table(npos_, nkeyed_);
+    if (nkeyed_ == 0) {  // positional items only: the array part new_table reserved takes them (what store_pos comes to)
+      std::uint32_t n = static_cast<std::uint32_t>(items_.size());
+      if (n) t->reserve_array(S, n);
+      for (std::uint32_t i = 0; i < n; ++i) t->arr[i] = vals[i];
+      t->asize = n;
+      return t;
+    }
+    std::int64_t idx = 1;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+      if (!items_[i].key) store_pos(S, t, idx++, vals[i]);
+      else t->set(S, static_cast<ConstNode*>(items_[i].key)->v, vals[i]);
+    }
+    return t;
+  }
   // A positional item goes straight into the array part, a nil included: {nil, 2} has length 2 like in Lua.
   static void store_pos(State& S, Table* t, std::int64_t idx, const Value& v) {
     std::uint32_t i = static_cast<std::uint32_t>(idx);
@@ -2576,6 +2597,36 @@ struct VaIndexNode : Node {
 }  // namespace
 
 #include "nfcast_tier_view.inc"  // the tier's read-only view of the node classes above
+
+// The machine-code tier's view (nfcast_jit.hpp): the tier's, and the classes only the JIT compiles. A table constructor whose
+// items are single values and whose keys, if any, are constant strings: kids = the values in order, blocks = the key of each item
+// (null for a positional one). A store to a field of a table, once its node has settled (SetFieldTab): kids = {object, value}, name.
+void jit_view(Node* n, TierView& v) {
+  tier_view(n, v);
+  if (v.kind != TierView::K_NONE) return;
+  if (TableNode* t = dynamic_cast<TableNode*>(n)) {
+    for (const TableItem& it : t->items_) {
+      if (it.val->is_multi()) return;  // (a call or `...`: several values when it is the last item, and a call in any place)
+      if (it.key) {
+        ConstNode* k = dynamic_cast<ConstNode*>(it.key);
+        if (!k || k->v.t != T_STR) return;
+      }
+    }
+    v.kind = jit::K_TABLE;
+    for (const TableItem& it : t->items_) {
+      v.kids.push_back(it.val);
+      v.blocks.push_back(it.key);
+    }
+  } else if (SetFieldTab* sf = dynamic_cast<SetFieldTab*>(n)) {
+    v.kind = jit::K_SETFIELD;
+    v.kids = {sf->obj_, sf->val_};
+    v.name = sf->name_;
+  } else if (dynamic_cast<FieldUninit*>(n) || dynamic_cast<FieldProfile*>(n) || dynamic_cast<SetFieldUninit*>(n) ||
+             dynamic_cast<IndexUninit*>(n) || dynamic_cast<IndexProfile*>(n) || dynamic_cast<SetIndexUninit*>(n)) {
+    v.kind = jit::K_COLD;  // it has not run yet, or not often enough to have settled
+  }
+}
+Table* jit_table_build(State& S, Node* ctor, const Value* vals) { return static_cast<TableNode*>(ctor)->build(S, vals); }
 
 // ================================================================================================================
 // factories

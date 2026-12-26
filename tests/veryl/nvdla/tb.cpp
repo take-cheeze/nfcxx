@@ -60,7 +60,7 @@ struct Layer {
     int kernel_of(int group, int slot) const { return KERNELS != 4 || wide ? slot : (slot - group) % 8 < 4 ? group + (slot - group) / 8 * 4 + (slot - group) % 8 : -1; }
     long steps() const { return (long)kernels() / at_once() * sums() * oh() * columns() * kh * atoms(); }
     bool fits() const {
-        return left + w + right >= kw && top + h + bottom >= kh && (first_atom + feature_atoms()) * 8 <= (int)sizeof feature &&
+        return left + w + right >= kw && top + h + bottom >= kh && feature_atoms() * 8 <= (int)sizeof feature &&
                columns() * kh * atoms() * (kernels() / at_once()) * ROW + weight_row * ROW <= (int)sizeof weight && first_out + ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
                first_kernel + kernels() <= (int)(sizeof operand / 4) &&
                steps() <= 40000;
@@ -133,12 +133,12 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     for (auto &v : operand) v = pick(-32768, 32767);
     for (int c = 0; c < l.c; c++)
         for (int y = 0; y < l.h; y++)
-            for (int i = 0; !l.image && i < l.w; i++) feature[(l.first_atom + c / 8 * l.surface() + y * l.line() + i) * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
+            for (int i = 0; !l.image && i < l.w; i++) feature[(l.first_atom + c / 8 * l.surface() + y * l.line() + i) % 512 * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
     for (int y = 0; l.image && y < l.h; y++)
         for (int i = 0; i < l.left + l.w + l.right; i++)
             for (int b = 0; b < 8; b++) {
                 const int j = i - (7 - b) / l.c - l.left, c = l.c - 1 - (7 - b) % l.c;
-                if (j >= -l.left) feature[(l.first_atom + y * l.line() + i) * 8 + b] = j >= 0 && j < l.w ? x[(c * l.h + y) * l.w + j] : l.pad;
+                if (j >= -l.left) feature[(l.first_atom + y * l.line() + i) % 512 * 8 + b] = j >= 0 && j < l.w ? x[(c * l.h + y) * l.w + j] : l.pad;
             }
     int8_t *p = weight + l.weight_row * ROW;
     for (int group = 0; group < l.kernels(); group += 8)
@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
         if (!image && pick(0, 3) == 0) l.depthwise = true, l.k = l.c, l.max = pick(0, 1), l.wide = true;
         l.wide = KERNELS == 4 && l.atoms() * l.columns() * l.kh > 1 && (l.wide ? pick(0, 3) : pick(0, 1));
         if (three && pick(0, 1)) l.depthwise = l.wide = l.slide = true, l.max = false, l.k = l.c;
-        l.first_kernel = pick(0, 2) ? 0 : pick(1, 5) * 8, l.first_out = pick(0, 2) ? 0 : pick(1, 256) * 8, l.first_atom = pick(0, 2) ? 0 : pick(1, 256);
+        l.first_kernel = pick(0, 2) ? 0 : pick(1, 5) * 8, l.first_out = pick(0, 2) ? 0 : pick(1, 256) * 8, l.first_atom = pick(0, 2) ? 0 : pick(1, 511);
         if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
     }
     for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})

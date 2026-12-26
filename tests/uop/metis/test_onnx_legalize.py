@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/onnx_legalize.py and onnxsim.simplify(..., custom_rewriter=...) integration."""
+import json
 import os
 import sys
 
@@ -26,7 +27,15 @@ def build_model():
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
 
 
+def check_same_pads():   # the cases of scripts/uopgen/targets/onnx_graph.rb
+    with open(os.path.join(os.path.dirname(__file__), "..", "onnx_graph", "same_pads.json")) as f:
+        for c in json.load(f):
+            got = onnx_legalize._same_pads(c["auto_pad"], c["spatial"], c["kernel"], c["strides"], c["dilations"])
+            assert got == (c["begin"], c["end"]), f"{c}: {got}"
+
+
 def main():
+    check_same_pads()
     m = build_model()
     simplified, ok = onnxsim.simplify(m, custom_rewriter=onnx_legalize.as_custom_rewriter())
     assert ok, "onnxsim.simplify failed"

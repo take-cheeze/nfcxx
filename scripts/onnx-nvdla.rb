@@ -12,8 +12,9 @@
 # that can change of an output is printed for each layer, in steps of the output.
 # With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
-require_relative "uopgen/targets/onnx_model"
+require_relative "uopgen/targets/onnx_graph"
 O = UopGen::OnnxModel
+OG = UopGen::OnnxGraph
 
 def refuse(why)
   warn "refused: #{why}"
@@ -25,23 +26,21 @@ args = ARGV.reject { |arg| arg =~ /\A--kernels=([124])\z/ && (kernels = $1.to_i)
 abort "usage: onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
 model_path, outdir = args
 graph = O.load(model_path).graph
-INITS = graph.initializers.is_a?(Hash) ? graph.initializers : graph.initializers.to_h { |t| [t.name, t] }
+CONSTANTS = OG::Constants.new(graph)
 
-FORMATS = { O::FLOAT => "e*", O::UINT8 => "C*", O::INT8 => "c*", O::INT32 => "l<*", O::INT64 => "q<*" }.freeze
-Constant = Struct.new(:dtype, :dims, :values)
-def constant(name)
-  t = INITS[name] or return nil
-  format = FORMATS[t.dtype] or refuse "#{name}: element type #{t.dtype}"
-  Constant.new(t.dtype, t.dims, t.data.unpack(format))
+# What the shared reader does not take, as a refusal.
+def shared
+  yield
+rescue OG::Error => e
+  refuse e.message
 end
+def constant(name) = shared { CONSTANTS[name] }
 
 # How a tensor is stored: real = (stored - zero) * scale, with one scale and zero or one for each kernel. uint8 is moved to int8.
 Quant = Struct.new(:scale, :zero, :dtype)
 def quant(scale, zero, dtype = nil)
-  s = constant(scale) or refuse "the scale #{scale} is not a constant"
-  z = zero.to_s.empty? ? Constant.new(dtype || O::UINT8, [], [0]) : constant(zero)
-  z or refuse "the zero point #{zero} is not a constant"
-  Quant.new(s.values, z.values.map { |v| z.dtype == O::UINT8 ? v - 128 : v }, z.dtype)
+  q = shared { CONSTANTS.quant(scale, zero, dtype || O::UINT8) }
+  Quant.new(q.scales, q.zeros.map { |v| q.dtype == O::UINT8 ? v - 128 : v }, q.dtype)
 end
 def activation(...)
   q = quant(...)
@@ -55,7 +54,7 @@ Weights = Struct.new(:dims, :values, :scale)
 def weights(name, scale, zero)
   w = constant(name) or refuse "the weights #{name} are not a constant"
   q = quant(scale, zero, w.dtype)
-  values = w.dtype == O::UINT8 ? w.values.map { |v| v - 128 } : w.values
+  values = w.dtype == O::UINT8 ? w.data.map { |v| v - 128 } : w.data.dup # (a layer changes its own)
   refuse "weights with a zero point that is not 0" unless q.zero.all?(&:zero?)
   refuse "weights of element type #{w.dtype}" unless [O::UINT8, O::INT8].include?(w.dtype)
   Weights.new(w.dims, values, q.scale)
@@ -72,20 +71,10 @@ values = {}
 left = []        # nodes for the CPU
 left_values = [] # what they put out
 dequantized = {} # constants behind a DequantizeLinear: name => its node
-uses = Hash.new(0)
-graph.nodes.each { |n| n.inputs.uniq.each { |i| uses[i] += 1 } }
-graph.outputs.each { |o| uses[o.name] += 1 }
+uses = OG.uses(graph)
 
 real = ->(name) do # a constant's real values
-  if (dq = dequantized[name])
-    c, q = constant(dq.inputs[0]), quant(dq.inputs[1], dq.inputs[2], constant(dq.inputs[0]).dtype)
-    stored = c.dtype == O::UINT8 ? c.values.map { |v| v - 128 } : c.values
-    refuse "#{name}: scales along more than one axis" unless [1, stored.size].include?(q.scale.size)
-    zero = q.dtype == O::UINT8 && c.dtype != O::UINT8 ? [0] : q.zero
-    Constant.new(O::FLOAT, c.dims, stored.each_with_index.map { |v, i| (v - zero[zero.size == 1 ? 0 : i]) * q.scale[q.scale.size == 1 ? 0 : i] })
-  else
-    constant(name)
-  end
+  (dq = dequantized[name]) ? shared { CONSTANTS.dequantized(dq) } : constant(name)
 end
 quantized_weights = ->(name) do
   dq = dequantized[name] or refuse "the weights #{name} are not quantized"
@@ -120,21 +109,9 @@ quantize = ->(v, q) do
 end
 
 window = ->(node, v, kh, kw) do # strides and [top, left, bottom, right]
-  sy, sx = node["strides"] || [1, 1]
   refuse "#{node.op_type} with dilations" unless (node["dilations"] || []).all? { |d| d == 1 }
-  _, h, w = v.shape
-  pads = case (node["auto_pad"] || "NOTSET").to_s
-         when "NOTSET", "" then node["pads"] || [0, 0, 0, 0]
-         when "VALID" then [0, 0, 0, 0]
-         when /\ASAME_(UPPER|LOWER)\z/
-           less, more = [[h, sy, kh], [w, sx, kw]].map { |n, s, k| [((n + s - 1) / s - 1) * s + k - n, 0].max }
-                                                 .map { |all| [all / 2, all - all / 2] }.transpose
-           less, more = more, less if $1 == "LOWER"
-           less + more
-         else refuse "auto_pad #{node['auto_pad']}"
-         end
-  refuse "#{node.op_type} in #{pads.size / 2} dimensions" unless pads.size == 4
-  { kh: kh, kw: kw, sy: sy, sx: sx, pads: pads }
+  at = shared { OG.window(node, v.shape[1..], [kh, kw]) }
+  { kh: kh, kw: kw, sy: at.strides[0], sx: at.strides[1], pads: at.pads }
 end
 convolution = ->(node, v, w, bias) do
   k, per, kh, kw = w.dims
@@ -182,9 +159,10 @@ pool = ->(node, v, max, global) do
 end
 add_constant = ->(v, c) do
   l = v.layer
-  refuse "Add of #{c.dims.join('x')}" unless c.values.size == 1 || (c.values.size == l.k && c.dims.max == l.k)
+  add = c.floats
+  refuse "Add of #{c.dims.join('x')}" unless add.size == 1 || (add.size == l.k && c.dims.max == l.k)
   refuse "Add behind a Relu" unless l.low.infinite? && l.high.infinite?
-  l.add = l.add.each_with_index.map { |a, i| a + c.values[c.values.size == 1 ? 0 : i] }
+  l.add = l.add.each_with_index.map { |a, i| a + add[add.size == 1 ? 0 : i] }
   v
 end
 add_tensors = ->(node, a, b) do
@@ -193,7 +171,7 @@ add_tensors = ->(node, a, b) do
   begin_layer.call(node, a, depthwise: true, other: q).tap { |y| y.layer.from << b.layer }
 end
 
-inputs = graph.inputs.reject { |v| INITS.key?(v.name) }
+inputs = graph.inputs
 refuse "#{inputs.size} inputs" unless inputs.size == 1
 input = inputs[0]
 dims = input.dims.dup
@@ -206,7 +184,8 @@ shapes = {} # of tensors and what is computed from them: name => whole numbers, 
 
 graph.nodes.each do |node|
   op, ins = node.op_type, node.inputs
-  whole = ->(name) { shapes[name] || (INITS.key?(name) ? constant(name).values : refuse("#{op} #{node.name}: #{name} is not known")) }
+  next if op == "Constant"
+  whole = ->(name) { shapes[name] || (CONSTANTS.key?(name) ? constant(name).data : refuse("#{op} #{node.name}: #{name} is not known")) }
   if op == "Shape" && (of = values[ins[0]])
     refuse "Shape #{node.name} of a part" if node["start"] || node["end"]
     shapes[node.outputs[0]] = of.flat ? [1, of.shape.reduce(:*)] : [1, *of.shape]
@@ -220,7 +199,7 @@ graph.nodes.each do |node|
                               end
     next
   end
-  if op == "DequantizeLinear" && INITS.key?(ins[0])
+  if op == "DequantizeLinear" && CONSTANTS.key?(ins[0])
     dequantized[node.outputs[0]] = node
     next
   end
@@ -258,12 +237,12 @@ graph.nodes.each do |node|
         end
       when "DequantizeLinear" then stored.call(v, 1).dup.tap { |same| same.floating = true }
       when "QLinearConv"
-        quantize.call(convolution.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), ins[8] && constant(ins[8]).values), activation(ins[6], ins[7]))
+        quantize.call(convolution.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), ins[8] && constant(ins[8]).data), activation(ins[6], ins[7]))
       when "QLinearMatMul"
         quantize.call(dense.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), true, nil), activation(ins[6], ins[7]))
       when "QGemm"
         refuse "QGemm with transA or alpha" if (node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0
-        bias = ins[6].to_s.empty? ? nil : constant(ins[6]).values
+        bias = ins[6].to_s.empty? ? nil : constant(ins[6]).data
         quantize.call(dense.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), (node["transB"] || 0) == 0, bias), activation(ins[7], ins[8]))
       when "QLinearAdd"
         stored.call(v, 1)
@@ -277,7 +256,7 @@ graph.nodes.each do |node|
         refuse "#{op} of channels_last" unless (node["channels_last"] || 0) == 0
         quantize.call(pool.call(node, stored.call(v, 1), false, op.include?("Global")), activation(ins[3], ins[4]))
       when "Conv"
-        convolution.call(node, v, quantized_weights.call(ins[1]), nil).tap { |c| c.layer.add = real.call(ins[2]).values if ins[2] && !ins[2].empty? }
+        convolution.call(node, v, quantized_weights.call(ins[1]), nil).tap { |c| c.layer.add = real.call(ins[2]).floats if ins[2] && !ins[2].empty? }
       when "Gemm", "MatMul"
         gemm = op == "Gemm"
         refuse "Gemm with transA, alpha or beta" if gemm && ((node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0 || (node["beta"] || 1.0) != 1.0)
@@ -296,7 +275,7 @@ graph.nodes.each do |node|
       when "Relu", "Clip"
         refuse "Relu on a quantized tensor with zero point #{v.quant.zero}" if op == "Relu" && !v.floating && !v.quant.zero.zero?
         low, high = if op == "Relu" then [0.0, nil]
-                    else [1, 2].map { |i| ins[i] && !ins[i].empty? ? real.call(ins[i]).values[0] : nil }.zip([node["min"], node["max"]]).map { |a, b| a || b }
+                    else [1, 2].map { |i| ins[i] && !ins[i].empty? ? real.call(ins[i]).floats[0] : nil }.zip([node["min"], node["max"]]).map { |a, b| a || b }
                     end
         q = v.quant
         r = open.call(node, v)

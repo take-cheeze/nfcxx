@@ -5,6 +5,7 @@
 # Ported from onnx-simplifier `scripts/axelera/voyager_ops.py`,
 # `scripts/axelera/voyager_op_support_data.py`, and `scripts/axelera/legalize.py`
 # into pure Ruby (CRuby 3.x stdlib only, zero external dependencies).
+require_relative "onnx_graph"
 
 module UopGen
   module Voyager
@@ -44,25 +45,7 @@ module UopGen
       attrs[key.to_sym] = value
     end
 
-    def same_pads(auto_pad, spatial_in, kernel, strides, dilations)
-      nd = kernel.length
-      return [Array.new(nd, 0), Array.new(nd, 0)] if auto_pad == "VALID"
-
-      b = Array.new(nd, 0)
-      e = Array.new(nd, 0)
-      nd.times do |i|
-        out = (spatial_in[i] + strides[i] - 1) / strides[i]
-        needed = [0, (out - 1) * strides[i] + ((kernel[i] - 1) * dilations[i] + 1) - spatial_in[i]].max
-        if auto_pad == "SAME_UPPER"
-          b[i] = needed / 2
-          e[i] = needed - b[i]
-        else # SAME_LOWER
-          e[i] = needed / 2
-          b[i] = needed - e[i]
-        end
-      end
-      [b, e]
-    end
+    def same_pads(...) = OnnxGraph.same_pads(...)
 
     # Evaluate Voyager SDK opset-17 constraints on one node.
     # Returns { status: "ok" | "violated" | "unverified" | "cpu_fallback", reasons: [...] }

@@ -50,6 +50,8 @@ Dir.chdir(src) do
       git_output("apply", "--cached", File.join(__dir__, "mrustc-drops.patch"), env: index)
       # Checks, lookups and optimiser passes that had nothing to find (docs/notes/mrustc-speed.md).
       git_output("apply", "--cached", File.join(__dir__, "mrustc-passes.patch"), env: index)
+      # Tracing, validation and type names that cost with nothing to show for it (docs/notes/mrustc-speed.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-trace.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end

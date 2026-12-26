@@ -53,6 +53,10 @@ validation layer checks every device pointer with these settings (`VK_LAYER_SETT
 - **A vote and the test after it (NVIDIA 620.70).** `while (any(c)) if (c) …` with one value for both `c` never ends. The source has two
   comparisons, and spirv-opt's `redundancy-elimination` makes them one. So glslc runs with `-O0`. The drivers optimize for themselves:
   the SSIM kernel of InstantGS takes the same time either way, on both devices.
+- **Directed rounding (Mesa).** `double(float(d)) > d`, the test of whether the nearest float is above a double, is taken for false (the
+  two conversions are dropped, also with `precise`), so `__fmaf_rd` and the others rounded to the nearest. A sum is now rounded by the sign of its
+  error, `small - (f - big)`, in floats; an fma compares the double with the float in two parts, and takes the error of the double's
+  sum too. Mesa's CPU driver (llvmpipe) has the same optimizer, and shows this without an AMD GPU.
 - **`fma` (Mesa).** It may be split into a product and a sum. The runtime turns it into `OpFmaKHR` where `VK_KHR_shader_fma` exists.
 
 A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a

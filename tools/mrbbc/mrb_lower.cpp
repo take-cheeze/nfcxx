@@ -433,6 +433,8 @@ struct Shared {
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;
+  int consts_by_name = -1;                     // const_names_read's answer (-1: not asked)
+  std::set<std::string> dropped_names;         // --no-sym-names: the name strings' items number_sym_ids left out of the table
   std::set<std::string> str_sym_names;         // --no-sym-names: names whose C string mrbbc_symtab still keeps
   std::set<std::string> keep_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
@@ -549,6 +551,15 @@ struct Shared {
   // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> struct_kwinit;  // the ones with keyword_init: (struct_names)
+  // PACKED_STRUCT: the Struct.packed sites (packed_names), which are struct_sites too: each member's type code
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<int>> struct_packed;
+  // PACKED_DIRECT: a packed member's accessor (its method number): its site's index in mrbbc_pkcls (packed_index), the member's
+  // offset in the bytes and its type code
+  struct PackedMember { std::size_t site; long off; int kind; };
+  std::map<int, PackedMember> packed_acc;
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> packed_index;
+  std::vector<long> packed_size;  // by packed_index: the bytes of a record
+  std::set<int> struct_acc;  // the accessors of every struct_sites site
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
@@ -699,8 +710,9 @@ struct Shared {
   // writes once), by full name; the order the load-time code runs its instructions in
   struct ClosedDef {
     bool eligible = false, imm = false;
-    int imm_kind = 0;        // an immediate: 0 an Integer (word), 1 nil, 2 true, 3 false
+    int imm_kind = 0;        // an immediate: 0 an Integer (word), 1 nil, 2 true, 3 false, 4 a Symbol (sym)
     long long word = 0;
+    std::string sym;
     std::size_t first = SIZE_MAX;  // the load-order number of the first unconditional definition
     std::string why;         // not eligible: why
   };
@@ -877,6 +889,7 @@ struct ClosedRes {
   int kind = 0;  // 0 a lookup, 1 an immediate, 2 a global
   int imm_kind = 0;
   long long word = 0;
+  std::string sym;
   int gid = -1;
   std::string why;
 };
@@ -998,6 +1011,12 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
+  // is set: the record's address, and the member's accessor (lower_send's prologue)
+  std::size_t elem_pc = SIZE_MAX;
+  std::string elem_flag, elem_rec;
+  int elem_m = -1;
+  bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
@@ -1829,7 +1848,8 @@ void store_small(Ctx &c, const std::string &dst, const std::string &r) {
 }
 
 // dst = the integer constant v: inline when the layout holds it, else a boxed integer made by the runtime.
-bool emit_closed(Ctx &c, const ClosedRes &cr, std::uint32_t reg);
+void emit_symbol(Ctx &c, Shared &sh, const std::string &dst, const std::string &name);
+bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg);
 void store_int_const(Ctx &c, const std::string &dst, long long v) {
   if (dst == "$\"visibility\"") c.vis_guess = static_cast<int>(v);
   if (!word_layout()) {
@@ -1847,10 +1867,12 @@ void store_int_const(Ctx &c, const std::string &dst, long long v) {
 
 // --closed-consts: R[reg] = the constant a ClosedRes resolves (an immediate stored, or the global its definition wrote loaded);
 // false when the read stays a lookup.
-bool emit_closed(Ctx &c, const ClosedRes &cr, std::uint32_t reg) {
+bool emit_closed(Ctx &c, Shared &sh, const ClosedRes &cr, std::uint32_t reg) {
   if (cr.kind == 1) {
     if (cr.imm_kind == 0) {
       store_int_const(c, c.reg(reg), cr.word);
+    } else if (cr.imm_kind == 4) {
+      emit_symbol(c, sh, c.reg(reg), cr.sym);
     } else {
       const std::string p = c.fresh();
       c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(reg) + " 0))");
@@ -2336,6 +2358,41 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   c.line("(let " + v + " " + it + " (iconv " + it + " " + b + "))");
   if (word_layout()) store_small(c, dst, v);
   else store_int(c, dst, v);
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// dst = recv.setbyte(idx, val) when recv is a String that owns its bytes and is neither frozen nor static, idx an Integer in
+// range and val an Integer of the inline range, then a jump to `done`. What mrbbc_str_setbyte does through check_mutable: the
+// cached answer about the bytes (MStr.ascii_len) goes. The other cases, and every error, are the call's.
+void emit_str_setbyte(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, const std::string &val,
+                      const std::string &done) {
+  int opened = 0;
+  const std::string it = ary_ity(), p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 34)))");  // (frozen, stack)
+  c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + thawed + " (then");
+  ++opened;
+  // (a borrowed String, whose first write copies it, has no capacity)
+  const std::string cp = c.fresh(), cap = c.fresh(), owned = c.fresh();
+  c.line("(let " + cp + " (ptr " + it + ") (offset " + p + " " + num(g_pointer_bytes) + "))");
+  c.line("(let " + cap + " " + it + " (load " + it + " " + cp + "))");
+  c.line("(let " + owned + " bool (ne " + it + " " + cap + " (const " + it + " 0)))");
+  c.line("(if " + owned + " (then");
+  ++opened;
+  const std::string v = open_if_index(c, val, opened);
+  const std::string i = open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, false, opened, nullptr, "1"), b = c.fresh(), r = c.fresh(), ap = c.fresh();
+  c.line("(let " + r + " " + it + " (and " + it + " " + v + " (const " + it + " 255)))");
+  c.line("(let " + b + " unsigned_char (iconv unsigned_char " + r + "))");
+  c.line("(let " + ap + " (ptr " + it + ") (offset " + p + " " + num(4 * g_pointer_bytes) + "))");
+  c.line("(store " + it + " " + ap + " (const " + it + " 0))");
+  c.line("(store unsigned_char " + e + " " + b + ")");
+  if (word_layout()) store_small(c, dst, r);
+  else store_int(c, dst, r);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
 }
@@ -3251,6 +3308,29 @@ bool const_rom_body(const Shared &sh, const mrb::Irep &irep, Kind kind) {
   return kind == Kind::Class && sh.sclass_self.count(&irep) == 0 && sh.sclass_bodies.count(&irep) == 0;
 }
 
+// Whether a CONST_ROM node's name keeps its string under --no-sym-names. A constant is found by its string where a read, the
+// host (keep_names) or a runtime name says it, and each of those keeps the string itself; a program that reaches constants by
+// names not in it (one of these calls, in any irep) keeps every constant's.
+bool const_names_read(Shared &sh) {
+  static const std::set<std::string> kConstCalls = {
+      "const_get", "const_defined?", "const_missing", "const_set", "const_source_location", "constants", "remove_const",
+      "private_constant", "public_constant", "deprecate_constant", "autoload", "autoload?", "const_added"};
+  if (!g_no_sym_names || sh.root == nullptr) return true;
+  if (sh.consts_by_name < 0) {
+    std::function<bool(const mrb::Irep &)> calls = [&](const mrb::Irep &irep) {
+      for (const std::string &sym : irep.syms)
+        if (kConstCalls.count(sym) != 0) return true;
+      for (const mrb::Pool &p : irep.pool)
+        if (p.kind == mrb::Pool::Kind::Str && kConstCalls.count(p.s) != 0) return true;
+      for (const auto &child : irep.reps)
+        if (calls(child)) return true;
+      return false;
+    };
+    sh.consts_by_name = calls(*sh.root) ? 1 : 0;
+  }
+  return sh.consts_by_name != 0;
+}
+
 // A new CONST_ROM node for Syms[name] = word in the body: its index in mrbbc_crom.
 std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::size_t pc, const std::string &name,
                            std::uint64_t word) {
@@ -3260,9 +3340,11 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
     chain = lx == sh.lexical.end() || lx->second.empty() ? "#" + std::to_string(reinterpret_cast<std::uintptr_t>(&irep))
                                                           : lx->second;
   }
-  symbol_data(sh, name);
+  if (const_names_read(sh)) {
+    symbol_data(sh, name);
+    if (g_no_sym_names) sh.str_sym_names.insert(name);
+  }
   if (g_sym_ids) sym_id_register(sh, name);
-  if (g_no_sym_names) sh.str_sym_names.insert(name);
   sh.const_rom_sites.push_back({&irep, pc, chain, name, word});
   return sh.const_rom_sites.size() - 1;
 }
@@ -4998,6 +5080,59 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if (j == 0) return {};
   const mrb::Insn &recv = insns[--j];
   if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
+  return names;
+}
+
+// Struct.packed(a: :u32, b: :f64) (PACKED_STRUCT; docs/notes/mrbbc-packed-struct.md): the member names when the call at
+// insns[i] has the constant Struct as its receiver, no positional argument and literal Symbol keywords whose values are
+// literal Symbols naming a field type (packed_kind); empty otherwise. kinds gets each member's type code, the runtime's
+// MRBBC_PK_*. The class is a Struct class (struct_sites) whose instances keep the members as raw bytes.
+int packed_kind(const std::string &type) {
+  static const char *const kinds[] = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"};
+  for (int k = 0; k < 10; ++k)
+    if (type == kinds[k]) return k;
+  return -1;
+}
+long packed_bytes(int kind) { return kind == 8 ? 4 : kind == 9 ? 8 : 1L << (kind / 2); }
+std::vector<std::string> packed_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                      std::vector<int> *kinds = nullptr) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND || sym_at(irep, in.args[1], in.pc) != "packed") return {};
+  unsigned kws = in.args[2] >> 4;
+  if ((in.args[2] & 0x0f) != 0 || kws == 0) return {};
+  std::size_t j = i;
+  if (kws == 15) {
+    // more keywords than a call's operand counts: one HASH of the pairs, right before the call
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &h = insns[--j];
+    if (h.op != mrb::OP_HASH || h.args[0] != in.args[0] + 1 || h.args[1] == 0) return {};
+    kws = h.args[1];
+  }
+  std::vector<std::string> names(kws);
+  std::vector<int> types(kws);
+  auto literal = [&](unsigned reg, std::string &out) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return false;
+    const mrb::Insn &ld = insns[--j];
+    if (ld.op != mrb::OP_LOADSYM || ld.args[0] != reg) return false;
+    out = sym_at(irep, ld.args[1], ld.pc);
+    return true;
+  };
+  std::set<std::string> seen;
+  for (unsigned k = kws; k > 0; --k) {
+    std::string type, name;
+    if (!literal(in.args[0] + 2 * k, type) || !literal(in.args[0] + 2 * k - 1, name)) return {};
+    const int kind = packed_kind(type);
+    if (kind < 0 || !plain_symbol(name) || !seen.insert(name).second) return {};
+    types[k - 1] = kind;
+    names[k - 1] = name;
+  }
+  if (j > 0 && ext_prefix(insns[j - 1])) --j;
+  if (j == 0) return {};
+  const mrb::Insn &recv = insns[--j];
+  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  if (kinds != nullptr) *kinds = types;
   return names;
 }
 
@@ -7119,6 +7254,28 @@ static bool pack_names(const std::vector<std::string> &names, SymBlob &out) {
   return true;
 }
 
+// The name strings' items (symbol_data) that text refers to
+void sym_items_used(const std::string &text, std::set<std::string> &used) {
+  static const std::string ref = "@\"mrbbc_sym";
+  for (std::size_t at = text.find(ref); at != std::string::npos; at = text.find(ref, at)) {
+    const std::size_t end = text.find('"', at + ref.size());
+    used.insert(text.substr(at + 2, end - at - 2));
+    at = end;
+  }
+}
+
+// A name's string that --no-sym-names' table left out would become another symbol than the name's index when the runtime
+// reads it, so the module must have no reference to one.
+void check_dropped_names(const Shared &sh) {
+  if (sh.dropped_names.empty()) return;
+  std::set<std::string> used;
+  sym_items_used(sh.functions, used);
+  sym_items_used(sh.data.str(), used);
+  for (const auto &[name, item] : sh.symbols)
+    if (sh.dropped_names.count(item) != 0 && used.count(item) != 0)
+      throw std::runtime_error("--no-sym-names: the string of '" + name + "' is used but not in mrbbc_symtab");
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -7190,20 +7347,30 @@ void number_sym_ids(Shared &sh) {
   }
   std::vector<std::size_t> index(n);
   for (std::size_t k = 0; k < n; ++k) index[order[k]] = k;
-  // --no-sym-names: the table is every name the module has a string of, as two such runs, so that a name the program hands
-  // over as a string (an ivar's, a constant's) takes no RAM. The indexes past it have no name.
+  // --no-sym-names: the table is every name that keeps its string (str_sym_names) or whose string the module refers to, as
+  // two such runs, so that a name the program hands over as a string (an ivar's, a constant's) takes no RAM. The indexes past
+  // it have no name. check_dropped_names: nothing written after this refers to a string left out.
   std::vector<std::string> named;
   std::size_t total_ids = n;
   if (g_strip_symtab && g_no_sym_names) {
+    std::set<std::string> used(sh.lit_names.begin(), sh.lit_names.end());
+    used.insert(sh.def_names.begin(), sh.def_names.end());
+    sym_items_used(text, used);
+    sym_items_used(sh.data.str(), used);
+    const auto keeps = [&](const std::string &name) {
+      const auto it = sh.symbols.find(name);
+      return it != sh.symbols.end() && name.find('\0') == std::string::npos &&
+             (sh.str_sym_names.count(name) != 0 || used.count(it->second) != 0);
+    };
     std::vector<std::size_t> unnamed;
     for (const std::size_t id : order) {
       const std::string &name = sh.sym_id_items[id];
-      if (sh.symbols.count(name) != 0 && name.find('\0') == std::string::npos) named.push_back(name);
+      if (keeps(name)) named.push_back(name);
       else unnamed.push_back(id);
     }
     const std::set<std::string> indexed(named.begin(), named.end());
     for (const auto &[name, item] : sh.symbols)
-      if (indexed.count(name) == 0 && name.find('\0') == std::string::npos) named.push_back(name);
+      if (indexed.count(name) == 0 && keeps(name)) named.push_back(name);
     total_ids = named.size() + unnamed.size();
     if (total_ids <= 65535) {
       const auto tail = named.begin() + static_cast<std::ptrdiff_t>(std::min(named.size(), kSymtabHead));
@@ -7214,6 +7381,8 @@ void number_sym_ids(Shared &sh) {
       for (std::size_t k = 0; k < n; ++k)
         if (const auto it = at.find(sh.sym_id_items[k]); it != at.end()) index[k] = it->second;
       for (std::size_t k = 0; k < unnamed.size(); ++k) index[unnamed[k]] = named.size() + k;
+      for (const auto &[name, item] : sh.symbols)
+        if (at.count(name) == 0 && name.find('\0') == std::string::npos) sh.dropped_names.insert(item);
     } else {
       named.clear();
     }
@@ -8180,6 +8349,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   def_rom_data(sh, root, def_idx);
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
+  check_dropped_names(sh);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);

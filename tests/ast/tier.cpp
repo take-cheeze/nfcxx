@@ -1369,8 +1369,8 @@ int main() {
   }
 
   // Table elements in the C tier (docs/notes/ast.md, "Table elements in the C tier"): a kernel or a loop reads the array part of a
-  // table it is given (a parameter, a live local, an upvalue, a global); it stores nothing. A key outside the array part, a hole
-  // and a value that is not a number abandon the run, and the interpreter gives the value or the error.
+  // table it is given (a parameter, a live local, an upvalue, a global). A key outside the array part, a hole and a value that is
+  // not a number abandon the run, and the interpreter gives the value or the error. (The stores have the next section.)
   std::printf("-- table elements\n");
   {
     auto fn_state = [](State& S, const char* name) {
@@ -1426,9 +1426,9 @@ int main() {
     // a table that changes between the calls: the code reads arr and asize at every access
     same(plain, S, "local g = {} for i = 1, 50 do g[i] = i end local a = tsum(g, 50) for i = 51, 100 do g[i] = i * 1.5 end "
                    "local b = tsum(g, 100) g[60] = nil local ok = pcall(tsum, g, 100) g[60] = '60' return a, b, ok, tsum(g, 100)", "a table that grows");
-    // what is not lowered: a store, and a table in a local of the kernel
+    // a store is lowered too (the next section); a table in a local of the kernel is not
     eval(S, "for k = 1, 8 do tstore({}, 3) pcall(talias, ai, 1) end");
-    CHECK(fn_state(S, "tstore").find("ineligible") != std::string::npos);
+    CHECK(fn_state(S, "tstore").find("compiled ti->i") != std::string::npos);
     CHECK(fn_state(S, "talias").find("no value of a storable type") != std::string::npos);
     CHECK(consistent(S));
 
@@ -1461,6 +1461,185 @@ int main() {
     CHECK(O.stats.tier_compiled >= 2 && O.stats.tier_osr_runs >= 2 && O.stats.tier_failed == 0);
     CHECK(O.stats.tier_osr_bailouts >= 1 && O.stats.tier_guard_misses >= 1);  // the last loop reads past the array part; gt = 5
     CHECK(consistent(O));
+  }
+
+  // Table stores in the C tier (docs/notes/ast.md, "Table stores in the C tier"): a kernel or a loop stores numbers at integer keys
+  // of the tables it is given. Every store is logged, and a run that is abandoned puts the old elements back before the
+  // interpreter does it again; a long loop makes checkpoints and goes on from the last one.
+  std::printf("-- table stores\n");
+  {
+    auto fn_state = [](State& S, const char* name) {
+      nfcast::Closure* cl = S.load(std::string("return ") + name, "test", nullptr);
+      Rets o;
+      S.call(Value::function(cl), nullptr, 0, o);
+      return S.tier_state(o.first());
+    };
+    const char* defs =
+        "function fill(t, n) for i = 1, n do t[i] = i * 3 end return n end\n"
+        "function ffill(t, n, x) for i = 1, n do t[i] = i * x end return n end\n"
+        "function scale(t, n) for i = 1, n do t[i] = t[i] * 2 end return n end\n"
+        "function hist(h, t, n) for i = 1, n do local k = t[i] % 8 + 1 h[k] = h[k] + 1 end return n end\n"
+        "function put(t, k, v) t[k] = v return k end\n"
+        "function two(a, b, n) for i = 1, n do a[i] = i b[i] = a[i] + 0.5 end return n end\n"
+        "function dump(t, lo, hi) local r = {} for k = lo, hi do r[#r + 1] = tostring(t[k]) end return table.concat(r, ',') end\n"
+        "function fdiv(t, n, d) for i = 1, n do t[i] = t[i] + 1 t[n + i] = i // (d - i) end return n end\n"
+        "function fhole(t, u, n) for i = 1, n do t[i] = u[i] + 1 end return n end\n"
+        "function putnil(t, k) t[k] = nil return k end\n"
+        "function putstr(t, k) t[k] = 'x' return k end\n"
+        "function putf(t, k, v) t[k + 0.5] = v return k end\n";
+    State plain;
+    plain.open_libs();
+    eval(plain, defs);
+    State S;
+    S.open_libs();
+    S.feedback_warm = 1;
+    tier_on(S, TierOptions::Sync, 2, cache);
+    eval(S, defs);
+    // (pcall keeps the calls from being inlined; the first calls warm the functions up. None of them reads an element after its
+    // loop: a function is lowered when its loop has run, and a read that has not been evaluated yet is not lowered)
+    const char* warm =
+        "local a, f, h = {}, {}, {0, 0, 0, 0, 0, 0, 0, 0}\n"
+        "for k = 1, 4 do pcall(fill, a, 20) pcall(ffill, f, 20, 0.5) pcall(scale, a, 20) pcall(hist, h, a, 20) pcall(put, a, k, k) "
+        "pcall(two, a, f, 20) pcall(fdiv, {1, 2, 3}, 3, 9) pcall(fhole, {}, {1, 2, 3}, 3) end\n"
+        "return dump(a, 0, 21), dump(f, 0, 21), dump(h, 1, 8)";
+    std::string want = eval(plain, warm);
+    CHECK(eval(S, warm) == want);
+    CHECK(fn_state(S, "fill").find("compiled ti->i") != std::string::npos);
+    CHECK(fn_state(S, "ffill").find("compiled tif->i") != std::string::npos);
+    CHECK(fn_state(S, "scale").find("compiled ti->i") != std::string::npos);
+    CHECK(fn_state(S, "hist").find("compiled tti->i") != std::string::npos);
+    CHECK(fn_state(S, "put").find("compiled tii->i") != std::string::npos);
+    CHECK(fn_state(S, "two").find("compiled tti->i") != std::string::npos);
+    CHECK(S.stats.tier_failed == 0 && S.stats.tier_aborts == 0 && S.stats.tier_store_undone == 0);
+    std::uint64_t calls = S.stats.tier_calls;
+    // appends, keys of the hash part, holes, a table that is given twice, floats and integers in one table
+    same(plain, S, "local t = {} fill(t, 100) scale(t, 100) return dump(t, 1, 100), #t", "an append at every key");
+    same(plain, S, "local t = {} put(t, 5, 1) put(t, 3, 2.5) put(t, -7, 3) put(t, 1, 4) put(t, 2, 5) put(t, 4, 6) put(t, 1 << 40, 7) "
+                   "return dump(t, -8, 6), t[1 << 40], #t", "keys of the hash part");
+    same(plain, S, "local t = {1, 2, 3} return two(t, t, 3), dump(t, 1, 3)", "one table given twice");
+    same(plain, S, "local t = {} ffill(t, 10, 0.25) fill(t, 5) put(t, 7, 1 << 62) return dump(t, 1, 10), math.type(t[7]), math.type(t[8])", "both kinds of number");
+    same(plain, S, "local h, t = {0, 0, 0, 0, 0, 0, 0, 0}, {} fill(t, 64) return hist(h, t, 64), dump(h, 1, 8)", "a histogram");
+    CHECK(S.stats.tier_calls >= calls + 14 && S.stats.tier_aborts == 0 && S.stats.tier_store_undone == 0);
+    // a run that fails after it stored: what it stored is put back, and the interpreter stores up to the error, and no further
+    std::uint64_t aborts = S.stats.tier_aborts, undone = S.stats.tier_store_undone;
+    same(plain, S, "local t = {10, 20, 30, 40, 50, 60} local ok, e = pcall(fdiv, t, 6, 4) return ok, e, dump(t, 1, 13), #t", "a division by zero half way");
+    CHECK(S.stats.tier_aborts == aborts + 1 && S.stats.tier_store_undone == undone + 7);  // three iterations, and the first store of the fourth
+    same(plain, S, "local t, u = {7, 7, 7, 7, 7}, {1, 2, nil, 4} local ok, e = pcall(fhole, t, u, 5) return ok, e, dump(t, 1, 5)", "a hole in what is read");
+    same(plain, S, "local t = {'a', 'b', 'c'} local u = {1, 2, 'x'} local ok, e = pcall(fhole, t, u, 3) return ok, dump(t, 1, 3)", "strings that were stored over");
+    same(plain, S, "local t = {} local u = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, false} local ok, e = pcall(fhole, t, u, 21) "
+                   "local n = 0 for k in pairs(t) do n = n + 1 end return ok, e, n, #t, dump(t, 1, 22)", "appends that are undone and made again");
+    CHECK(S.stats.tier_store_undone >= undone + 7 + 2 + 2 + 20);
+    // what the code leaves to the interpreter: a table with a metatable, an argument of another kind
+    aborts = S.stats.tier_aborts;
+    same(plain, S, "local log = {} local m = setmetatable({}, {__newindex = function(t, k, v) log[#log + 1] = k rawset(t, k, v * 10) end}) "
+                   "fill(m, 4) fill(m, 4) return dump(m, 1, 4), #log", "__newindex");
+    same(plain, S, "local m = setmetatable({1, 2, 3}, {__index = function(t, k) return 0 end}) fill(m, 5) return dump(m, 1, 6)", "a metatable without __newindex");
+    CHECK(S.stats.tier_aborts == aborts + 3);
+    std::uint64_t misses = S.stats.tier_guard_misses;
+    same(plain, S, "return pcall(fill, 5, 3), pcall(fill, 'abc', 3), pcall(put, {}, 'k', 1), pcall(put, {}, 1.0, 2), pcall(put, {}, 1, 'v')", "another kind of argument");
+    CHECK(S.stats.tier_guard_misses > misses);
+    // what is not lowered: a store of a value that is not a number, a key that is not an integer
+    eval(S, "for k = 1, 6 do putnil({1, 2}, 1) putstr({}, 1) pcall(putf, {}, 1, 2) end");
+    CHECK(fn_state(S, "putnil").find("ineligible") != std::string::npos);
+    CHECK(fn_state(S, "putstr").find("ineligible") != std::string::npos);
+    CHECK(fn_state(S, "putf").find("compiled") == std::string::npos);
+    same(plain, S, "local t = {} put(t, 1, 5) local a = put(t, 2.0, 6) return a, dump(t, 1, 3), math.type(next(t))", "a float key with an integer value");
+    CHECK(consistent(S));
+
+    // `#t`: the border is what the interpreter finds, also in a table with holes after a run was undone (the appends that were undone
+    // are taken off the array part again)
+    {
+      const char* lens =
+          "function push(t, n) for i = 1, n do t[#t + 1] = i end return #t end\n"
+          "function lenof(t) return #t end\n"
+          "function pushdiv(t, u, n, d) for i = 1, n do u[i] = #t t[#t + 1] = i // (d - i) end return #t end\n";
+      eval(plain, lens);
+      eval(S, lens);
+      eval(S, "for k = 1, 4 do push({}, 5) lenof({1, 2}) pushdiv({}, {}, 4, 9) end");
+      CHECK(fn_state(S, "push").find("compiled ti->i") != std::string::npos);
+      CHECK(fn_state(S, "lenof").find("compiled t->i") != std::string::npos);
+      CHECK(fn_state(S, "pushdiv").find("compiled ttii->i") != std::string::npos);
+      std::uint64_t a0 = S.stats.tier_aborts;
+      same(plain, S, "local t = {} for k = 1, 100 do t[k] = k end for k = 100, 41, -1 do t[k] = nil end return lenof(t), push(t, 7), dump(t, 38, 49)", "nils at the end of the array part");
+      same(plain, S, "local t = {1, 2, nil, nil, 5, nil, 7, 8} return lenof(t), push(t, 3), dump(t, 1, 14)", "the border of a table with holes");
+      CHECK(S.stats.tier_aborts == a0);
+      same(plain, S, "local t, u = {1, nil, 3, nil, 5, 6}, {} local ok, e = pcall(pushdiv, t, u, 9, 5) return ok, e, #t, dump(t, 1, 14), dump(u, 1, 9)", "appends that are undone, with holes");
+      // key 4 is in the hash part and the append at 3 would take it over: left to the interpreter
+      same(plain, S, "local t, u = {1, 2}, {} t[4] = 4 t[5] = 5 local ok, e = pcall(pushdiv, t, u, 9, 3) return ok, e, #t, dump(t, 1, 9), dump(u, 1, 9)", "an append that joins the hash part");
+      CHECK(S.stats.tier_aborts == a0 + 2);
+      same(plain, S, "return lenof(setmetatable({1}, {__len = function() return 9 end})), lenof('four'), pcall(lenof, 4)", "__len, a string, a number");
+      CHECK(consistent(S));
+    }
+
+    // an undo log that is too small for a call: the version is given up, the function stays the interpreter's and its loop is
+    // taken over instead
+    {
+      State L;
+      L.open_libs();
+      L.feedback_warm = 1;
+      TierOptions o;
+      o.mode = TierOptions::Sync;
+      o.threshold = 2;
+      o.loop_threshold = 50;
+      o.cache_dir = cache;
+      o.osr = true;
+      o.store_log = 64;
+      o.store_ckpt = 16;
+      L.enable_tier(o);
+      eval(L, defs);
+      const char* big = "local t = {} for k = 1, 5 do fill(t, 1000) scale(t, 1000) end return dump(t, 995, 1001), #t";
+      CHECK(eval(L, big) == eval(plain, big));
+      CHECK(fn_state(L, "fill").find("compiled") == std::string::npos);
+      CHECK(L.stats.tier_store_undone >= 64 && L.stats.tier_osr_runs >= 2);
+      CHECK(consistent(L));
+    }
+
+    // loops that are taken over: checkpoints, and an abandon that goes on from the last one
+    const char* loop =
+        "local t, u, n = {}, {}, 0\n"
+        "for i = 1, 3000 do t[i] = i % 13 u[i] = i * 0.5 end\n"
+        "local i = 0\n"
+        "while i < 3000 do i = i + 1 t[i] = t[i] + u[i] n = n + 1 end\n"
+        "repeat i = i - 1 u[i + 1] = t[i + 1] * 2 until i == 0\n"
+        "u[2500] = 'x'\n"
+        "local ok, e = pcall(function() for j = 1, 3000 do t[j] = u[j] + j n = n + 1 end end)\n"
+        "local s = 0\n"
+        "for j = 1, 2499 do s = s + t[j] end\n"
+        "for x = 1.0, 2000.0 do local k = n % 1000 + 1 t[k] = x n = n + 1 end\n"
+        "return ok, n, s, t[2499], t[2500], t[2501], #t, t[1], t[1000], math.type(t[7])";
+    for (unsigned ck : {512u, 1u, 7u}) {
+      State O;
+      O.open_libs();
+      O.feedback_warm = 1;
+      TierOptions o;
+      o.mode = TierOptions::Sync;
+      o.threshold = 10;
+      o.loop_threshold = 10;
+      o.cache_dir = cache;
+      o.osr = true;
+      o.store_ckpt = ck;
+      O.enable_tier(o);
+      CHECK(eval(O, loop) == eval_plain(loop));
+      CHECK(O.stats.tier_failed == 0 && O.stats.tier_osr_runs >= 5);
+      // the loop that fails at j = 2500 goes on from its last checkpoint: at most the stores since then are undone and made again
+      CHECK(O.stats.tier_osr_resumes >= 1 && O.stats.tier_store_undone <= ck + 2);
+      CHECK(consistent(O));
+    }
+
+    // a store in code that calls a native function with a signature is refused (the native would run twice when the stores are
+    // undone and made again), and so is one in a count build
+    {
+      State N;
+      N.open_libs();
+      N.feedback_warm = 1;
+      reg_natives(N);
+      tier_on(N, TierOptions::Sync, 2, cache);
+      g_calls = 0;
+      CHECK(eval(N, "local function sn(t, n) for i = 1, n do t[i] = bump(1) end return n end local t = {} "
+                    "for k = 1, 6 do sn(t, 4) end return sn, #t, t[4]").find(",4,24") != std::string::npos);
+      CHECK(g_calls == 24);
+      CHECK(N.stats.tier_compiled == 0);
+    }
   }
 
   std::printf("-- environment\n");

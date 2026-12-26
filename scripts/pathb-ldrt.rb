@@ -32,7 +32,7 @@ MINGW_CXX_MEMBERS = %w[c99_complex error].freeze
 def mingw64_archive(root, out)
   lib = "#{out}/libnfcxxld.a"
   edg = env("PATHB_EDG_SRC") || "#{root}/3rd/edg"
-  srcs = ["#{root}/be/nfcxx_ldrt.c", "#{root}/be/nfcxx_vla.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
+  srcs = ["#{root}/be/nfcxx_ldrt.c", "#{root}/be/nfcxx_vla.c", "#{root}/be/nfcxx_ompnest.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
   srcs.each { |f| abort "pathb-ldrt: no #{f}" unless File.file?(f) }
   return lib if File.file?(lib) && File.mtime(lib) >= srcs.map { |f| File.mtime(f) }.max
 
@@ -45,6 +45,7 @@ def mingw64_archive(root, out)
   gxx = env("NFCXX_CXX") || "x86_64-w64-mingw32-g++"
   run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_ldrt.o", "#{root}/be/nfcxx_ldrt.c")
   run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_vla.o", "#{root}/be/nfcxx_vla.c")
+  run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_ompnest.o", "#{root}/be/nfcxx_ompnest.c")
   # EDG's runtime.h names ::new_handler, which EDG's own <new> declares; the macros are those of EDG's configuration
   File.write("#{tmp}/pre.h", "#include <new>\nusing std::new_handler;\n")
   defs = %w[LOWER_VARIABLE_LENGTH_ARRAYS FLOAT80_ENABLING_POSSIBLE FLOAT128_ENABLING_POSSIBLE].map { |d| "-D__EDG_#{d}=1" }
@@ -52,7 +53,7 @@ def mingw64_archive(root, out)
     run!(gxx, "-x", "c++", "-std=gnu++17", "-O2", "-w", "-include", "#{tmp}/pre.h", *defs, "-I#{edg}/lib_src", "-I#{edg}/src",
          "-c", "-o", "#{tmp}/#{m}.o", "#{edg}/lib_src/#{m}.c")
   end
-  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
+  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", "#{tmp}/nfcxx_ompnest.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
   File.rename("#{tmp}/libnfcxxld.a", lib)
   lib
 end
@@ -82,7 +83,8 @@ cc_bin = env("NFCXX_GCC") || "cc"
 out = env("PATHB_LDRT_OUT") || StateDir.for(root, "pathb-ldrt-cosmo") if cc_bin.include?("cosmocc")
 src = "#{root}/be/nfcxx_ldrt.c"
 vla = "#{root}/be/nfcxx_vla.c" # variable-length arrays: ahead of EDG's allocator, whose one pool threads would share
-lib = built_archive(root, out, "libnfcxxld.a", [src, vla])
+nest = "#{root}/be/nfcxx_ompnest.c" # num_threads(A, B, C): a member of its own, which needs libgomp
+lib = built_archive(root, out, "libnfcxxld.a", [src, vla, nest])
 if lib.nil?
   lib = "#{out}/libnfcxxld.a"
   FileUtils.mkdir_p(out)
@@ -93,7 +95,8 @@ if lib.nil?
   # -ffunction-sections: one helper per archive member would be better, but one object for them keeps the link line trivial
   run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", *defines, "-c", "-o", "#{tmp}/nfcxx_ldrt.o", src)
   run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", "-c", "-o", "#{tmp}/nfcxx_vla.o", vla)
-  run!("ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o")
+  run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", "-c", "-o", "#{tmp}/nfcxx_ompnest.o", nest)
+  run!("ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", "#{tmp}/nfcxx_ompnest.o")
   File.rename("#{tmp}/libnfcxxld.a", lib)
 end
 

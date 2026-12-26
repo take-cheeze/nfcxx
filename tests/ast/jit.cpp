@@ -986,7 +986,9 @@ static void jit_on_tables(State& S) {
 // TGROW: compiled and entered, and the stores outside the array part (an append, a grow, the hash part) are made by the code's
 // helper with no deopt (Stats::jit_grows); a count run keeps the deopt (TDEOPT). TGROWD: the same with deopts of other operations.
 // TLGROW: as TGROW, with a length read into a local (refused in a count run).
-enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT, TGROW, TGROWD, TLGROW };
+// TCOLD: compiled and not refused, and left at a table access that had not run when the loop was compiled, which is no bailout
+// (docs/notes/ast.md, "Cold code"; refused in a count run).
+enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT, TGROW, TGROWD, TLGROW, TCOLD };
 struct TabCase {
   const char* name;
   const char* code;
@@ -1140,13 +1142,13 @@ static const TabCase tab_cases[] = {
      "for i = 1, 120 do local x = a[i] s = s + x end\n"
      "return s",
      TFIN},
-    {"a float array summed into a local that is an integer when the loop is compiled is refused: the sum would change its kind",
+    {"a float array summed into an integer local in a branch that has not run: the code leaves there, and the local is a float when the loop is compiled again",
      "local a = {}\n"
      "for i = 1, 100 do a[i] = i * 0.5 end\n"
      "local s, t = 0, 0\n"
      "for i = 1, 100 do s = s + a[i] if i > 50 then t = t + a[i] end end\n"
      "return s, t",
-     TREF},
+     TCOLD},
     {"an element read after a call in its statement is refused; before it, or in the call's arguments, it is not",
      "local function f(x) return x + 1 end\n"
      "local a = {}\n"
@@ -1163,17 +1165,174 @@ static const TabCase tab_cases[] = {
      "for i = 1, 4 do if a[i * 0.5] then c = c + 1 end end\n"
      "return c",
      TREF},
-    {"a number indexed in a loop (after its first iteration): refused, and the interpreter raises the error",
+    {"a number indexed in a loop (after its first iteration): the access has not run, the code leaves at it and the interpreter raises the error",
      "local n = 5\n"
      "local c = 0\n"
      "for i = 1, 3 do if i > 1 and n[i] then c = c + 1 end end\n"
      "return c",
-     TREF},
-    {"a table built in the loop is refused",
+     TCOLD},
+    {"a table built in the loop, with a store and a read at keys that go to the hash part: the read is the interpreter's",
      "local c = 0\n"
      "for i = 1, 3 do local t = {} t[i] = i if t[i] then c = c + 1 end end\n"
      "return c",
+     TFIN},
+    {"a length read after a call in its operation, whose callee appends to the table: refused, the callee runs first",
+     "local T = {1, 2, 3}\n"
+     "local function f(i) T[#T + 1] = i return i end\n"
+     "local function sum(t, n) local s = 0 for i = 1, n do local a = f(i) + #t s = s + a end return s end\n"
+     "return sum(T, 200)",
      TREF},
+    {"an element read after a call in a comparison, whose callee stores it: refused, the callee runs first",
+     "local T = {1, 2, 3}\n"
+     "local function f(i) T[2] = T[2] + i return i end\n"
+     "local function count(t, n) local s = 0 for i = 1, n do if f(i) + 2 == t[2] then s = s + 1 end end return s end\n"
+     "return count(T, 50)",
+     TREF},
+    // ---- tables made in the loop, tables as values of locals, fields (docs/notes/ast.md, "Tables made in the loop", "Fields") ----
+    {"a constructor in a local of the loop: its elements read and stored",
+     "local s = 0\n"
+     "for i = 1, 300 do local p = {i, i * 2, 7} p[3] = p[1] + p[2] s = s + p[3] end\n"
+     "return s",
+     TLOK},
+    {"an empty constructor, stores that grow it, an append and its length",
+     "local m = 0\n"
+     "for i = 1, 200 do local q = {} q[1] = i q[2] = i + 1 q[#q + 1] = 0 m = m + #q + q[2] end\n"
+     "return m",
+     TLGROW},
+    {"an array filled with constructors, read back through a local",
+     "local pts = {}\n"
+     "for i = 1, 200 do pts[i] = {i, 200 - i} end\n"
+     "local t = 0\n"
+     "for i = 1, 200 do local p = pts[i] t = t + p[1] * 2 - p[2] end\n"
+     "return t, #pts, pts[200][1], pts[1][2]",
+     TLGROW},
+    {"floats and integers in one constructor, and a float beside them",
+     "local s, w = 0.0, 0\n"
+     "for i = 1, 300 do local p = {i * 0.5, i, 0.25} s = s + p[1] + p[2] + p[3] w = w + p[2] end\n"
+     "return s, w",
+     TLOK},
+    {"nil, booleans and tables among the items: lengths, truths and elements of elements",
+     "local c, s = 0, 0\n"
+     "for i = 1, 200 do\n"
+     "  local a = {i, i + 1}\n"
+     "  local b = {true, false, nil, a, i}\n"
+     "  if b[1] then c = c + 1 end\n"
+     "  if b[2] then c = c + 100 end\n"
+     "  s = s + #b + b[4][2] + b[5]\n"
+     "end\n"
+     "return c, s",
+     TLOK},
+    {"a constructor with keys: the fields read and written, and the order of the keys as the interpreter builds them",
+     "local r, s = {}, 0.0\n"
+     "for i = 1, 200 do\n"
+     "  local p = {b = i, a = i * 0.5, c = 3, i}\n"
+     "  p.b = p.b + 1\n"
+     "  p.a = p.a * 2\n"
+     "  s = s + p.a + p.b + p.c + p[1]\n"
+     "  r[i] = p\n"
+     "end\n"
+     "local o = ''\n"
+     "for k, v in pairs(r[7]) do o = o .. tostring(k) .. '=' .. tostring(v) .. ' ' end\n"
+     "return s, o, #r",
+     TLGROW},
+    {"fields of a table that is a local outside the loop: an integer and a float, read and written",
+     "local acc = {n = 0, s = 0.5}\n"
+     "for i = 1, 300 do acc.n = acc.n + 1 acc.s = acc.s + i * 0.5 if acc.n > 100 then acc.s = acc.s - 1 end end\n"
+     "return acc.n, acc.s",
+     TLOK},
+    {"a field that is added in the loop, set to nil and added again; one that is never there",
+     "local t, c = {}, 0\n"
+     "for i = 1, 100 do\n"
+     "  if i % 3 == 0 then t.k = nil else t.k = i end\n"
+     "  if t.k then c = c + 1 end\n"
+     "  if t.none then c = c + 1000 end\n"
+     "end\n"
+     "return c, t.k",
+     TLGROW},
+    {"fields of a table with a metatable: an existing field is written in place, a missing one goes to __newindex and __index",
+     "local log = 0\n"
+     "local t = setmetatable({x = 1}, {__newindex = function(t, k, v) log = log + v end, __index = function(t, k) return 5 end})\n"
+     "local s = 0\n"
+     "for i = 1, 60 do t.x = t.x + 1 t.y = i s = s + t.x + t.y end\n"
+     "return s, log, t.x, rawget(t, 'y')",
+     TFIN},
+    {"a table local assigned in the loop: one from outside it, and one of the loop",
+     "local t = {0}\n"
+     "local s = 0\n"
+     "for i = 1, 200 do\n"
+     "  t = {t[1] + i}\n"
+     "  local p = {1}\n"
+     "  p = {p[1] + i, 2}\n"
+     "  s = s + p[1] + #p\n"
+     "end\n"
+     "return t[1], s",
+     TLOK},
+    {"tables made in the loop that outlive it, with a callee that makes garbage in between",
+     "local function g(x) local u = {x, x, x} return u[1] + #u end\n"
+     "local keep, s = {}, 0\n"
+     "for i = 1, 300 do\n"
+     "  local p = {i, i * 2}\n"
+     "  local v = g(i)\n"
+     "  if i % 50 == 0 then keep[#keep + 1] = p end\n"
+     "  s = s + p[2] + v\n"
+     "end\n"
+     "return s, #keep, keep[1][1], keep[6][2]",
+     TLGROW},  // (the store in the branch has not run when the loop is compiled: the code leaves there once, which is no bailout)
+    {"a table of tables: the elements of an element stored and read without a local",
+     "local g = {}\n"
+     "for i = 1, 20 do g[i] = {} end\n"
+     "for i = 1, 20 do for j = 1, 20 do g[i][j] = i * j end end\n"
+     "local u = 0\n"
+     "for i = 1, 20 do u = u + g[i][i] + #g[i] end\n"
+     "return u, g[20][20], #g[7]",
+     TLGROW},
+    {"an element of an element read into a local in an inner loop: the outer loop is refused, the inner one compiled at each entry",
+     "local g = {}\n"
+     "for i = 1, 20 do g[i] = {} end\n"
+     "for i = 1, 20 do for j = 1, 20 do g[i][j] = i * j end end\n"
+     "local s = 0\n"
+     "for i = 1, 20 do for j = 1, 20 do s = s + g[i][j] end end\n"
+     "return s",
+     TREF},
+    {"records in an array: fields read and written through a local and without one",
+     "local ps = {}\n"
+     "for i = 1, 100 do ps[i] = {x = i * 1.0, v = 0.5, n = 0} end\n"
+     "for i = 1, 100 do local p = ps[i] p.x = p.x + p.v * 2 p.n = p.n + 1 end\n"
+     "for i = 1, 100 do local p = ps[i] p.x = p.x + p.v * 2 p.n = p.n + 1 end\n"
+     "local s, n = 0.0, 0\n"
+     "for i = 1, 100 do s = s + ps[i].x n = n + ps[i].n ps[i].v = 0.25 end\n"
+     "return s, n, ps[100].v",
+     TLGROW},
+    {"an element that is not a table where the others are: the interpreter raises its error",
+     "local ps = {{1}, {2}, 3, {4}}\n"
+     "local function f() local s = 0 for i = 1, 4 do local p = ps[i] s = s + p[1] end return s end\n"
+     "local function h() local ps2 = {{1}, {2}, 3, {4}} local s = 0 for i = 1, 4 do local p = ps2[i] s = s + p[1] end return s end\n"
+     "local ok, err = pcall(h)\n"
+     "return ok, err",
+     TFIN},
+    {"a branch that is not taken until late: the code leaves at it once, and another version has it compiled",
+     "local ps = {}\n"
+     "for i = 1, 300 do ps[i] = {x = i, z = 0} end\n"
+     "local s = 0\n"
+     "for i = 1, 300 do local p = ps[i] if i > 250 then p.z = i s = s + p.z end s = s + p.x end\n"
+     "return s, ps[251].z, ps[250].z",
+     TCOLD},
+    {"a slot that a table and a number share in two branches",
+     "local s = 0\n"
+     "for i = 1, 200 do\n"
+     "  if i % 2 == 0 then local t = {i, 1} s = s + t[1] + t[2] else local n = i * 2 s = s + n end\n"
+     "  if i % 3 == 0 then local m = 0.5 s = s + 1 else local u = {5} s = s + u[1] end\n"
+     "end\n"
+     "return s",
+     TLOK},
+    {"a table whose elements change kind: integers, then a float, then a table",
+     "local t = {1, 2, 3}\n"
+     "local function sum(t) local r = 0 for i = 1, 3 do local p = {t[i], i} r = r + p[1] + p[2] end return r end\n"
+     "local a = sum(t) t[2] = 0.5\n"
+     "local ok, b = pcall(sum, t) t[2] = {7}\n"
+     "local ok2, c = pcall(sum, t)\n"
+     "return a, ok, b, ok2, c",
+     TFIN},
     {"a hole read in a comparison: the interpreter raises the error from the statement",
      "local a = {}\n"
      "for i = 1, 5 do a[i] = i end\n"
@@ -1421,7 +1580,7 @@ static void table_cases_section(bool avail, bool stress = false) {
       CHECK(st.jit_compiled == 0 && st.jit_entries == 0 && st.jit_refused >= 1);
     } else {
       TabExpect w = c.want;
-      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT || w == TLGROW)) w = TREF;
+      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT || w == TLGROW || w == TCOLD)) w = TREF;
       if (nfcast::jit::count::enabled() && (w == TGROW || w == TGROWD)) w = TDEOPT;
       if (nfcast::jit::count::enabled()) {  // (a count run's code has no safe points)
         CHECK(st.jit_safepoints == 0);
@@ -1443,6 +1602,7 @@ static void table_cases_section(bool avail, bool stress = false) {
           CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses);
           break;
         case TREF: CHECK(st.jit_refused >= 1); break;
+        case TCOLD: CHECK(st.jit_compiled >= 1 && st.jit_refused == 0 && st.jit_bailouts == st.jit_guard_misses); break;
         case TFIN: CHECK(st.jit_compiled >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
       }
     }
@@ -1573,6 +1733,14 @@ static void memory_limit_section(bool avail) {
       "local t = {0}\n"
       "local ok, e = pcall(fill, t)\n"
       "return ok, e, t[1]",
+      "local function fill(t) for i = 1, 100000000 do t[i] = {i, x = 0.5} end end\n"
+      "local t = {}\n"
+      "local ok, e = pcall(fill, t)\n"
+      "return ok, e, #t, t[#t][1]",
+      "local function fill(t) local n = 0 while true do n = n + 1 local p = {n, n} local q = {} q[1] = n t[#t + 1] = p t.n = q[1] end end\n"
+      "local t = {}\n"
+      "local ok, e = pcall(fill, t)\n"
+      "return ok, e, #t, t.n, t[#t][2]",
   };
   for (const char* code : progs) {
     State P;

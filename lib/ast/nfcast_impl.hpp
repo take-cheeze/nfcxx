@@ -65,6 +65,7 @@ struct UpvalDesc {
   std::uint32_t index;
   std::string name;
   bool is_const = false;  // declared <const> (an assignment is a compile-time error)
+  bool int_zero = false;  // VarInfo::int_zero of the local it names
 };
 
 struct BcBody;  // the body of a function decoded from a Lua 5.4 binary chunk (nfcast_bytecode.cpp)
@@ -176,6 +177,10 @@ struct Node {
   Node** slot = nullptr;  // where the parent holds this node; a rewrite stores the replacement there
   bool tail = false;      // a call that is the whole of a `return`: a tail call (set by ReturnNode; a rewrite keeps it)
   bool compound = false;  // the operator of a compound assignment (`a += b`): its metamethod gets a third argument, true (a rewrite keeps it)
+  // `x - 0` with an integer constant zero, which Lua's compiler codes as `x + 0` (OP_ADDI with the constant negated; the event of
+  // its metamethod stays __sub). The node's operator is AR_ADD, so a float -0.0 gives 0.0 as in Lua, in the interpreter and in
+  // every tier; only the generic path looks at this, for an operand that is not a number (a rewrite keeps it).
+  bool sub_zero = false;
   virtual ~Node() {}
   virtual Value eval(Frame& f) = 0;                                   // an expression's value (the first, if it has several)
   virtual void evalMulti(Frame& f, Rets& out) { out.push(eval(f)); }  // all its values (a call, `...`)
@@ -207,6 +212,7 @@ struct Node {
     neu->slot = slot;
     neu->tail = tail;
     neu->compound = compound;
+    neu->sub_zero = sub_zero;
     if (slot) *slot = neu;
   }
 };
@@ -258,6 +264,7 @@ struct VarInfo {
   bool captured = false;
   bool is_const = false;
   bool kw_const = false;  // declared by LuaJIT 3.0's `const x = ...`: no local of the same name may be declared while it is visible
+  bool int_zero = false;  // a compile-time constant of Lua's compiler whose value is the integer 0 (for Node::sub_zero)
 };
 
 // ---- helpers shared by the translation units --------------------------------------------------------------------------

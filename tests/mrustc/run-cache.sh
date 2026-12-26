@@ -9,6 +9,7 @@ driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN
 # The first checks are of the translator's and the SSA step's own function caches: with the assembly cache on, an
 # unchanged function reaches neither (it has its own checks below).
+export NFCXX_ASM_SHARED=   # (what other programs left is run-shared.sh's)
 export NFCXX_NO_ASM_CACHE=1
 check() {
   local status=$1 expected=$2
@@ -329,6 +330,8 @@ NFCXX_BACKEND_WORKER=0 "$driver" --cache=worker --cache-log=cache.log main.rs -o
 [[ $(./program) == 18 ]]
 ! grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
 grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# (The linker makes these programs: one that was patched has another layout, run-relink.sh.)
+export NFCXX_RELINK=0
 # A first build, and one with no cache directory, start the translator before the frontend (scripts/monomir-preload.rb);
 # NFCXX_BACKEND_WORKER=0 starts it after. The program is the same, a failing build ends and leaves no process, and a
 # build whose translator process is gone starts the plain one.
@@ -450,8 +453,6 @@ for _ in $(seq 100); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
 # An edit's worker starts with what the last build of the source knew of its dump, left in the cache once that build had
 # ended. MONOMIR_MEMO_CHECK=1 computes each such value plainly as well and stops the build if the two differ. A state that is
 # damaged, or another translator's, is not used, and the program is the same with it, without it and with none kept.
-# (The linker makes these programs: one that was patched has another layout, run-relink.sh.)
-export NFCXX_RELINK=0
 mkdir -p learn
 memo_settled() {
   for _ in $(seq 200); do
@@ -512,6 +513,39 @@ NFCXX_SESSION_MEMO=0 "$driver" --cache=learned --cache-log=cache.log learn/main.
 [[ $(./program) == "26 three" && $(memo_inode) == "$inode" ]]
 ! grep -q '^mrustc-backend .* memo$' cache.log || { cat cache.log; exit 1; }
 
+# ---- the assembler that reads the restored functions while the edited one is converted ----
+# Its object has the symbols of the file's, with their sizes; where it fails the driver assembles the file.
+symbols() { nm -S "$1" | awk 'NF == 4 { print $2, $3, $4 }' | sort; }
+learn_source 1 i32 two
+"$driver" --cache=streamed learn/main.rs -o program -O
+memo_settled_in() { for _ in $(seq 200); do [ -z "$(ls "$1"/mrustc/memo/*_-O 2>/dev/null)" ] || return 0; sleep 0.1; done; exit 1; }
+memo_settled_in streamed
+rm -rf whole; cp -Rp streamed whole
+learn_source 2 i32 two
+: >cache.log
+"$driver" --cache=streamed --cache-log=cache.log learn/main.rs -o program -O
+grep -q '^mrustc-as streamed$' cache.log || { cat cache.log; exit 1; }
+: >cache.log
+NFCXX_AS_STREAM=0 "$driver" --cache=whole --cache-log=cache.log learn/main.rs -o without -O
+! grep -q '^mrustc-as ' cache.log || { cat cache.log; exit 1; }
+[[ $(./program) == "19 two" && $(./without) == "19 two" ]]
+cmp <(symbols program) <(symbols without)
+mkdir -p no-stream
+cat >no-stream/as <<EOF
+#!/bin/sh
+for last; do :; done
+[ "\$last" != - ] || { cat >/dev/null; exit 1; }
+exec $(command -v as) "\$@"
+EOF
+chmod +x no-stream/as
+PATH=$PWD/no-stream:$PATH "$driver" --cache=refusing learn/main.rs -o program -O
+memo_settled_in refusing
+learn_source 3 i32 two
+: >cache.log
+PATH=$PWD/no-stream:$PATH "$driver" --cache=refusing --cache-log=cache.log learn/main.rs -o program -O
+grep -q '^mrustc-as failed$' cache.log || { cat cache.log; exit 1; }
+[[ $(./program) == "20 two" ]]
+
 # ---- the linked program's entry: copied after the build ----
 linked() { find "$1/mrustc/linked" -type f ! -name '.*' 2>/dev/null | wc -l; }
 linked_settled() {   # linked_settled CACHE COUNT
@@ -531,7 +565,8 @@ rm program
 # taken by another file is stored as it was. The answer does not wait for the copy, and neither does a reader of its errors.
 cat >copy.rb <<'EOF'
 require "digest"
-root, how = ARGV
+require "fileutils"
+root, how, tries = ARGV
 Dir.mkdir("tmp-#{how}")
 File.write("tmp-#{how}/crates", "#{File.expand_path("main.rs")}\n")
 program = File.expand_path("large-#{how}")
@@ -557,7 +592,12 @@ helper.close
 entries = Dir["large-cache-#{how}/mrustc/linked/*"]
 left = Dir.children("large-cache-#{how}/mrustc/linked").size - entries.size
 abort "#{how}: a staged copy is left" unless left.zero?
-abort "#{how}: the errors' reader waited for the copy" unless early
+unless early
+  # (the copy can be over before a busy machine lets this process look; one that waits is late each time)
+  abort "#{how}: the errors' reader waited for the copy" if tries.to_i == 5
+  FileUtils.rm_rf(["tmp-#{how}", "large-cache-#{how}", program])
+  exec("ruby", __FILE__, root, how, (tries.to_i + 1).to_s)
+end
 if how == "written" then abort "stored a program that was written to" unless entries.empty?
 else abort "#{how}: not the program that was linked" unless entries.map { |f| Digest::SHA256.file(f).hexdigest } == [before]
 end

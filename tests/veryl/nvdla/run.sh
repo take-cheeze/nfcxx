@@ -48,6 +48,7 @@ changes=(
   'first-kernel|k = first_kernel;|k = 0;'
   'first-out|to_surface = first_out|to_surface = 0'
   'weight-row|wt = weight_row|wt = 0'
+  'ring|& (FEATURES / 8 - 1)|& 1023'
 )
 wide_changes=( # with 4 kernels at a time
   'wide-late|high2 ? late##N|false ? late##N'

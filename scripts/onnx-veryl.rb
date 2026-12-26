@@ -10,7 +10,7 @@
 # scripts/setup-pathb.sh.
 require "rbconfig"
 require "fileutils"
-require_relative "uopgen/targets/onnx_model"
+require_relative "uopgen/targets/onnx_graph"
 
 def refuse(why)
   warn "refused: #{why}"
@@ -22,10 +22,10 @@ args = ARGV.reject { |arg| arg =~ /\A--lanes=([1248])\z/ && (lanes = $1.to_i) }
 abort "usage: onnx-veryl.rb [--lanes=1|2|4|8] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
 model_path, outdir = args
 graph = UopGen::OnnxModel.load(model_path).graph
-inits = graph.initializers.is_a?(Hash) ? graph.initializers : graph.initializers.to_h { |t| [t.name, t] }
+constants = UopGen::OnnxGraph::Constants.new(graph)
 
 # A chain: QLinearMatMul, optionally Relu, and again, each on the output of the one before it.
-nodes = graph.nodes.dup
+nodes = graph.nodes.reject { |n| n.op_type == "Constant" }
 chain = []
 last = nil
 until nodes.empty?
@@ -40,14 +40,14 @@ end
 refuse "no QLinearMatMul" if chain.empty?
 refuse "the graph output is not the last node's" unless graph.outputs.map(&:name) == [last]
 
-constant = lambda do |name, dtype, format|
-  t = inits[name] or refuse "#{name} is not a constant"
+constant = lambda do |name, dtype|
+  t = constants.tensor(name) or refuse "#{name} is not a constant"
   refuse "#{name}: element type #{t.dtype}" unless t.dtype == dtype
   refuse "#{name}: one scale and zero point for the whole tensor only" unless t.size == 1
-  t.data.unpack1(format)
+  constants[name].data[0]
 end
-float = ->(n) { constant.call(n, UopGen::OnnxModel::FLOAT, "e") }
-byte = ->(n) { constant.call(n, UopGen::OnnxModel::INT8, "c") }
+float = ->(n) { constant.call(n, UopGen::OnnxModel::FLOAT) }
+byte = ->(n) { constant.call(n, UopGen::OnnxModel::INT8) }
 single = ->(v) { [v].pack("f").unpack1("f") }
 
 x_name = chain[0][0].inputs[0]
@@ -59,7 +59,7 @@ m, inputs = x.dims
 k = inputs
 layers = chain.map do |matmul, relu|
   _, xs, xz, w_name, ws, wz, ys, yz = matmul.inputs
-  w = inits[w_name] or refuse "the weights are not a constant"
+  w = constants.tensor(w_name) or refuse "the weights are not a constant"
   refuse "int8 operands only" unless w.dtype == UopGen::OnnxModel::INT8
   refuse "shapes do not multiply" unless w.dims.size == 2 && w.dims[0] == k
   n = w.dims[1]

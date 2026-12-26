@@ -1,0 +1,1 @@
+- mrbbc: `array[i].member` of a packed array reads the record in place without making a view (five times faster in a loop of such reads).

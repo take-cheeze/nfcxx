@@ -5,6 +5,7 @@
 # onnx-simplifier/scripts/axelera/ (voyager_op_support_data.py, voyager_ops.py, voyager_simulator.py),
 # consuming UopGen::Graph (nfcuop::graph_json) with zero proprietary compiler/SDK dependency.
 require_relative "../graph"
+require_relative "onnx_graph"
 
 module UopGen
   module Metis
@@ -156,28 +157,7 @@ module UopGen
     end
 
     # Computes ONNX explicit [begin_pads, end_pads] from auto_pad ("VALID", "SAME_UPPER", "SAME_LOWER").
-    def self.same_pads(auto_pad, spatial_in, kernel, strides = nil, dilations = nil)
-      nd = kernel.size
-      strides ||= Array.new(nd, 1)
-      dilations ||= Array.new(nd, 1)
-      return [Array.new(nd, 0), Array.new(nd, 0)] if auto_pad == "VALID"
-      raise ArgumentError, "unsupported auto_pad #{auto_pad.inspect}" unless %w[SAME_UPPER SAME_LOWER].include?(auto_pad)
-
-      b_pads = Array.new(nd, 0)
-      e_pads = Array.new(nd, 0)
-      nd.times do |i|
-        out = (spatial_in[i] + strides[i] - 1) / strides[i]
-        needed = [0, (out - 1) * strides[i] + ((kernel[i] - 1) * dilations[i] + 1) - spatial_in[i]].max
-        if auto_pad == "SAME_UPPER"
-          b_pads[i] = needed / 2
-          e_pads[i] = needed - b_pads[i]
-        else
-          e_pads[i] = needed / 2
-          b_pads[i] = needed - e_pads[i]
-        end
-      end
-      [b_pads, e_pads]
-    end
+    def self.same_pads(...) = OnnxGraph.same_pads(...)
 
     # Legalizes ONNX op attributes for Metis/Voyager constraints:
     # - Conv / AveragePool / MaxPool: auto_pad -> "NOTSET" + explicit pads

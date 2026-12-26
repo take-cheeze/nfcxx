@@ -1,0 +1,9 @@
+[
+  {"auto_pad": "VALID", "spatial": [5, 5], "kernel": [3, 3], "strides": [1, 1], "dilations": [1, 1], "begin": [0, 0], "end": [0, 0]},
+  {"auto_pad": "SAME_UPPER", "spatial": [5, 4], "kernel": [3, 3], "strides": [2, 2], "dilations": [1, 1], "begin": [1, 0], "end": [1, 1]},
+  {"auto_pad": "SAME_LOWER", "spatial": [5, 4], "kernel": [3, 3], "strides": [2, 2], "dilations": [1, 1], "begin": [1, 1], "end": [1, 0]},
+  {"auto_pad": "SAME_UPPER", "spatial": [7, 7], "kernel": [3, 3], "strides": [1, 1], "dilations": [2, 3], "begin": [2, 3], "end": [2, 3]},
+  {"auto_pad": "SAME_LOWER", "spatial": [9, 6], "kernel": [4, 2], "strides": [1, 3], "dilations": [1, 1], "begin": [2, 0], "end": [1, 0]},
+  {"auto_pad": "SAME_UPPER", "spatial": [8], "kernel": [1], "strides": [3], "dilations": [1], "begin": [0], "end": [0]},
+  {"auto_pad": "SAME_UPPER", "spatial": [4, 5, 6], "kernel": [2, 3, 5], "strides": [1, 2, 2], "dilations": [1, 1, 1], "begin": [0, 1, 1], "end": [1, 1, 2]}
+]

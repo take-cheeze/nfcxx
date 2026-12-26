@@ -30,6 +30,9 @@ suites=(
   "run-parts tests/mrustc/run-parts.sh"
   "run-monomir-session env MONOMIR_MEMO_CHECK=1 PATHB_READ_MEMO_CHECK=1 tests/mrustc/run-monomir.sh --session"
   "run-monomir tests/mrustc/run-monomir.sh"
+  "run-monomir-shared tests/mrustc/run-monomir.sh --shared"
+  "run-shared tests/mrustc/run-shared.sh"
+  "run-seed tests/mrustc/run-seed.sh"
   "run-cache tests/mrustc/run-cache.sh"
   "run-relink tests/mrustc/run-relink.sh"
   "run-snapshot tests/mrustc/run-snapshot.sh"
@@ -50,8 +53,9 @@ if [ $# -gt 0 ]; then
   suites=("${picked[@]}")
 fi
 
-logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+logs=$(mktemp -d); trap 'rm -rf "$logs" "$logs.asm"' EXIT
 export logs
+export NFCXX_ASM_SHARED=$logs.asm   # (one store for the suites that say nothing of it, and none of an earlier run's)
 one() {
   local name=${1%% *} start=$SECONDS status=0
   # shellcheck disable=SC2086

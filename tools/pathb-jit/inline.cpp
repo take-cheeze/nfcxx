@@ -15,6 +15,12 @@ namespace {
 
 bool plain(uint8_t cls, int32_t type, int8_t narrow, bool pair) { return cls <= D && type < 0 && !narrow && !pair; }
 
+void several(Fn &f, Ref t) {
+  if (t > 0 && std::find(f.again.begin(), f.again.end(), t) == f.again.end()) f.again.push_back(t);
+}
+
+}  // namespace
+
 // A block's tail from instruction K on becomes a block of its own, with the block's jump. The phis that named the block name the new one.
 int32_t cut(Fn &f, int32_t at, size_t k) {
   const int32_t rest = (int32_t)f.blk.size();
@@ -22,7 +28,7 @@ int32_t cut(Fn &f, int32_t at, size_t k) {
   Blk &b = f.blk[(size_t)at], &r = f.blk[(size_t)rest];
   r.ins.assign(b.ins.begin() + (long)k, b.ins.end());
   b.ins.resize(k);
-  r.jt = b.jt, r.jarg = b.jarg, r.loc = b.loc, r.s1 = b.s1, r.s2 = b.s2, r.tab = std::move(b.tab), r.eh = b.eh, r.cold = b.cold;
+  r.jt = b.jt, r.jarg = b.jarg, r.loc = b.loc, r.s1 = b.s1, r.s2 = b.s2, r.tab = std::move(b.tab), r.eh = b.eh, r.cold = b.cold, r.rare = b.rare;
   b.jt = Jjmp, b.jarg = 0, b.s1 = rest, b.s2 = -1, b.tab.clear(), b.eh = -1;
   for (Blk &x : f.blk)
     for (Phi &p : x.phi)
@@ -30,12 +36,6 @@ int32_t cut(Fn &f, int32_t at, size_t k) {
         if (from == at) from = rest;
   return rest;
 }
-
-void several(Fn &f, Ref t) {
-  if (t > 0 && std::find(f.again.begin(), f.again.end(), t) == f.again.end()) f.again.push_back(t);
-}
-
-}  // namespace
 
 size_t inline_size(const Fn &f) {
   size_t n = f.blk.size();

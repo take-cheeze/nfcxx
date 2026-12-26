@@ -1,0 +1,1 @@
+- The mrustc route gives a local whose type is a function item (`<u32 as PartialOrd>::lt`, which `v.sort()` passes by reference) room for the address that is stored in it: `Vec::sort` and `sort_by_key` wrote over the local beside it, such as the length of the vector.

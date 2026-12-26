@@ -289,6 +289,24 @@ int main(int argc, char** argv) {
   check(M->exc == nullptr &&
             inspect(r) == "[[:slept, 1], [:rolled, [6]], [[:slept, 2]], [:slept, 3], [:slept, nil], [:slept, 4]]",
         "a later load's sleep and rand are the redefined ones");
+  // ---- a call of an iterator's name with no block, loaded before the class that defines it (MODULE_BLOCKLESS) ----
+  r = load(cxt,
+           "class Asker\n"
+           "  def index(x) = x.index\n"
+           "  def others(x) = [x.select, x.find, x.keep_if]\n"
+           "end\n");
+  check(M->exc == nullptr, "a load that calls methods no class has yet runs");
+  r = load(cxt,
+           "class Answerer\n"
+           "  def index = 5\n"
+           "  def select = 6\n"
+           "  def find = 7\n"
+           "  def keep_if = 8\n"
+           "end\n"
+           "begin\n  Asker.new.index(Object.new)\nrescue NoMethodError => e\n  missing = e.name\nend\n"
+           "[Asker.new.index(Answerer.new), Asker.new.others(Answerer.new), Asker.new.index([3, 4]).to_a, missing]\n");
+  check(M->exc == nullptr && inspect(r) == "[5, [6, 7, 8], [3, 4], :index]",
+        "the later class's methods answer, and an Array still gives an Enumerator");
   check(world.module_count() >= 7, "the modules are all loaded");
 
   mrb_ccontext_free(M, cxt);
