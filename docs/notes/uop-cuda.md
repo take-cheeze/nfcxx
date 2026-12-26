@@ -8,6 +8,7 @@ it with libcudart, loads it with dlopen and runs it. Tests: `tests/uop/cuda/run.
 | `NFCUOP_CUDA_CC` | a compiler that takes nvcc's flags | `$NFCXX_ROOT/scripts/nfcxx-cuda` |
 | `CUDA_HOME` | the toolkit | `/usr/local/cuda` |
 | `NFCUOP_CUDA_ARCH` | `sm_NN` | the GPU's |
+| `NFCXX_CUDA_TARGET` | `vulkan`: the programs run on a Vulkan device (`NFCXX_VK_DEVICE`), compiled by `$NFCXX_ROOT/nfcxx` | CUDA |
 | `NFCUOP_CUDA_CACHE` | a directory that keeps the compiled programs | none |
 
 `run()` takes and returns host arrays; `run_buffers()` launches the kernels on the caller's device pointers and stream, so a

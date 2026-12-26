@@ -970,7 +970,7 @@ class CudaDevicePlan
 
   def vulkan_emit = "#{@root}/build/pathb-vulkan-emit"
 
-  def vulkan_opts = fast_math == "1" ? ["--fast-math"] : []
+  def vulkan_opts = [*("--fast-math" if fast_math == "1"), *("--fmad=off" if fmad == "0")]
 
   # the tool, and the runtime that the program links with (-lnfcxx_cudart_vk, docs/notes/cuda-vulkan.md)
   def vulkan_tools

@@ -111,6 +111,43 @@ int main(int argc, char** argv) {
       check(false, label + ": " + e.what());
     }
   }
+  // Sets of {max, sum} x {axis 0, axis 1} x {x, y} where the compiler gave one reduction another's values, written as reduce_sum or
+  // -reduce_sum(-x), beside a node of both x and y. (All 255 sets were tried.)
+  for (const int set : {85, 170, 174, 186, 255})
+    for (const int beside : {0, 1, 2, 3}) {
+      ut::Session s;
+      const Shape sh{18, 37};
+      const auto a = s.placeholder("x", sh), b = s.placeholder("y", sh);
+      std::vector<const UOp*> roots;
+      for (int k = 0; k < 8; k++)
+        if (set >> k & 1) roots.push_back((k & 2 ? (k & 4 ? b : a).sum(k & 1) : (k & 4 ? b : a).max(k & 1)).uop());
+      const auto both = beside < 2 ? a + b * 0.5 : a * b;
+      roots.push_back((beside == 0 ? both : beside == 3 ? both.max(1) : both.swapaxes(0, 1)).uop());
+      const std::map<std::string, Array> f{{"x", random_array(sh, 1)}, {"y", random_array(sh, 2)}};
+      const std::string label = "reductions " + std::to_string(set) + " beside " + std::to_string(beside);
+      try {
+        const std::vector<Array> got = ANEModule::build(render_coreml(roots, for_ane()))->run(f);
+        bool right = true;
+        for (size_t k = 0; k < got.size(); k++) right &= rel_err(got[k], evaluate_array(roots[k], f)) <= 2e-2;
+        check(right, label);
+      } catch (const Error& e) {
+        check(false, label + ": " + e.what());
+      }
+    }
+  // The ANE's compiler refuses this at these shapes when the square is written mul(v, v)
+  for (const Shape& sh : {Shape{16, 100}, Shape{45, 225}, Shape{54, 112}}) {
+    ut::Session s;
+    const auto v = s.placeholder("x", sh) + 1.0;
+    const std::vector<const UOp*> roots{v.max(0).uop(), (v * v + 1.0).sqrt().max(1).uop()};
+    const std::map<std::string, Array> f{{"x", random_array(sh, 1)}};
+    const std::string label = "a sum's maximum and its square, " + to_string(sh);
+    try {
+      const std::vector<Array> got = ANEModule::build(render_coreml(roots, for_ane()))->run(f);
+      for (size_t k = 0; k < got.size(); k++) check(rel_err(got[k], evaluate_array(roots[k], f)) <= 1e-2, label + ", output " + std::to_string(k));
+    } catch (const Error& e) {
+      check(false, label + ": " + e.what());
+    }
+  }
   const double inf = HUGE_VAL, nan = std::nan("");
   auto f8 = [](const std::vector<double>& v) { return Array::from_doubles(DType::Float32, {8}, v); };
   const UOp *x = g.var("x", DType::Float32, {8}), *y = g.var("y", DType::Float32, {8});

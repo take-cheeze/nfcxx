@@ -990,6 +990,32 @@ for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chr
   fi
 done
 
+# JUMP_THREAD, CMP_DIRECT and INLINE_COND: a jump to a test of the same register goes where that test leads (fewer tests against
+# false and nil), and a comparison that only a jump reads stores no true (cmp_direct.rb runs such programs). With --module too, as they
+# assume nothing about the program. The 16-byte values have tags, and none of the three.
+if [ "$VALUE" != 16 ]; then
+  printf 'def lt(a, b)\n  return 1 if a < b\n  2\nend\ndef wh(a, b)\n  n = 0\n  while (a || b) && n < 3\n    n += 1\n  end\n  n\nend\ndef yes?(x)\n  return true if x == 7\n  false\nend\ndef ic(x)\n  return 1 if yes?(x)\n  2\nend\ndef ch(s, i)\n  return 1 if s[i] == "x"\n  2\nend\nlt(1, 2)\nwh(1, 2)\nic(1)\nch("x", 0)\n' > "$work/cond.rb"
+  cond_count() {  # PATTERN [flags]: the lines of cond.rb's IR that have it
+    local pattern=$1
+    shift
+    aryinc_ir cond "$@" > "$work/cond.ir" && [ -s "$work/cond.ir" ] && grep -cE -- "$pattern" "$work/cond.ir"
+  }
+  for mode in "" "--module=100,100"; do
+    # shellcheck disable=SC2086
+    trues="$(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode) $(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode --no-cmp-direct)"
+    # shellcheck disable=SC2086
+    tests="$(cond_count '\(const [a-z_]+ -5\)' $mode) $(cond_count '\(const [a-z_]+ -5\)' $mode --no-jump-thread)"
+    if [ "${trues% *}" -ge "${trues#* }" ]; then
+      echo "FAIL comparison before a jump ($mode): true is stored $trues times, with and without the rule"
+      fail=1
+    fi
+    if [ "${tests% *}" -ge "${tests#* }" ]; then
+      echo "FAIL jump to a jump ($mode): $tests tests, with and without the rule"
+      fail=1
+    fi
+  done
+fi
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.

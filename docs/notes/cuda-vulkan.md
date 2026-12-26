@@ -24,6 +24,11 @@ How the model of CUDA maps:
 - Everything goes to one queue in order. The nodes of a graph that do not depend on each other have no barrier between them.
 - A kernel is known by its `cudaKernel_t` and by the address of its host function, so files of another compiler can launch it.
 
+- `NFCXX_CUDA_FMAD=0` (nvcc's `-fmad=false`) rounds each sum and product. The Radeon then gives the bits of nfcuop's interpreter.
+  NVIDIA's compiler still reorders some sums, `NoContraction` or not: results differ by up to 2e-7 (`tests/uop/cuda/test_cuda.cpp`).
+- The runtime has the names of `libcudart`. In a process that has loaded that for all (PyTorch does), a library that uses this
+  runtime must be opened with `RTLD_DEEPBIND`, or its calls go to CUDA. nfcuop does so for its programs.
+
 ## Variables of the runtime
 
 | Variable | Effect |

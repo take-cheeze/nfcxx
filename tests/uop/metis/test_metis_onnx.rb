@@ -203,6 +203,23 @@ g = n.conv("g1", g, 8, 1, act: :relu)
 g = n.map("g2", "Sigmoid", n.conv("g20", g, 32, 1)) { |v| 1 / (1 + Math.exp(-v)) }
 try("gate", n, n.two("o", "Mul", a, g), steps: 6)
 
+# lopsided values: a zero point, taken out by padded convolutions and products, with a gate of one pixel and one of all
+hs = ->(v) { v * (v / 6 + 0.5).clamp(0.0, 1.0) }
+n = Net.new(3, 8, 8)
+a = n.map("a", "HardSwish", n.conv("a0", n.x, 32, 1, quantize: false), &hs)
+b = n.map("b", "HardSwish", n.conv("b0", a, 32, 3, pad: 1, groups: 32, quantize: false), &hs)
+g = n.conv("g1", n.other("g", "GlobalAveragePool", b, &mean), 32, 1, quantize: false)
+g = n.map("g2", "Sigmoid", g) { |v| 1 / (1 + Math.exp(-v)) }
+c = n.two("c", "Mul", b, g)
+d = n.two("d", "Mul", c, n.map("d1", "HardSwish", n.conv("d0", a, 32, 1, quantize: false), &hs))
+out = n.conv("out", d, 16, 3, pad: 1)
+imp = n.import(out)
+zero = imp.graph.nodes.filter_map { |q| q.layer["zeros"] }
+check(zero.size == 2 && zero[0][0] < -100 && zero[0][2] < -90 && zero[1].all? { |z| z < -90 }, "zero points: #{zero}")
+check(imp.graph.nodes.count { |q| (q.layer["pad_val"] || 0) < -90 && q.layer["padding"] == 1 } == 2, "padding is the zero point")
+ir = try("zero points", n, out, steps: 5)
+check(ir.ops.count { |q| q.kind == "qmul" } == 2 && ir.t[ir.ops.find { |q| q.kind == "qmul" }.srcs[1]].dtype == "float16", "a gate in float16")
+
 # 5. channels: parts of other scales and signs side by side, a shuffle, a part of them; pools; a dense layer over a map
 n = Net.new(3, 8, 8)
 a = n.conv("a", n.x, 8, 3, pad: 1, act: :relu)
@@ -233,6 +250,27 @@ off = (0...12).map { |i| i - 5.5 }
 n.node("Add", [g, n.floats("late", [12], off)], "y")
 n.put("y", quantize: false) { n.values["g"].each_with_index.map { |q, i| [[q[0][0] + off[i]]] } }
 try("BatchNormalization, a late bias", n, "y", steps: 6)
+
+# 6b. one model written in other ways is the same graph: weights as floats behind a QuantizeLinear, Constant nodes, auto_pad
+n = Net.new(3, 8, 8)
+n.conv("b", n.conv("a", n.x, 8, 3, pad: 1, act: :relu), 8, 3, pad: 2, dilation: 2)
+inits = n.instance_variable_get(:@inits)
+n.init("b_z", OM::INT8, [], [3], "c*") # (another type than uint8, and not 0)
+written = -> { n.import("b_d").graph.nodes.map { |q| q.to_a.map(&:inspect) } }
+want = written.call
+n.nodes.select { |q| q.op_type == "Conv" }.each { |q| q.attrs["auto_pad"] = "SAME_UPPER".b; q.attrs.delete("pads") }
+check(written.call == want, "auto_pad SAME")
+%w[a b].each do |c|
+  w, s = inits["#{c}_wq"], inits["#{c}_ws"].data.unpack("e*")
+  n.floats("#{c}_wf", w.dims, w.data.unpack("c*").each_with_index.map { |v, i| v * s[i / (w.size / s.size)] })
+  n.node("QuantizeLinear", ["#{c}_wf", "#{c}_ws", "#{c}_wz"], "#{c}_wq", axis: 0)
+  n.nodes.unshift(n.nodes.pop)
+  inits.delete("#{c}_wq")
+end
+check(written.call == want, "weights as floats behind a QuantizeLinear")
+n.nodes.unshift(*inits.map { |k, t| OM::Node.new("Constant", "", "", [], [k], { "value" => t }) })
+inits.clear
+check(written.call == want, "Constant nodes")
 
 # 7. the table: close to f for functions with kinks and curves (float18 itself is off by up to 0.06 there), and constant past its ends
 x = [:in, 0]

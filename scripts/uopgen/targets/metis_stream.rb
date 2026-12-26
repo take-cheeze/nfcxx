@@ -316,6 +316,7 @@ module UopGen
           end
         when "mul" then mul(op, src, var[op.srcs[1]], d)
         when "qadd" then scaled_add(op, var, d)
+        when "qmul" then mul_around(op, src, var[op.srcs[1]], d)
         when "upsample" then upsample(n, src, d, a["scale"])
         when "dilate" then dilate(n, src, d, a["s"], a["lo"], a["fill"])
         when "edgepad" then edgepad(n, src, d)
@@ -432,6 +433,18 @@ module UopGen
         dpu = DpuAsm.new({ scale: 32 })
         dpu.push_op(:mul, OUT.fetch(d.dtype)[0], dpu.mul(:mvm, b.dtype == "float16" ? :in1_f16 : :in1_f32), :scale, last: true)
         elementwise(op.name, x, b, d, dpu.finish, bcast: b.h * b.w == 1 && x.h * x.w > 1, scale: w)
+      end
+
+      # (x - za) g + zo = x g + (zo - za g), g = (y - zb) scale
+      def mul_around(op, x, y, d)
+        a = op.a
+        raise Error, "#{op.name}: #{op.srcs[0]} is not int8" unless x.dtype == "int8"
+        b = as_float(op.srcs[1], y, x.n)
+        w = blob("#{op.name}.scales") { [a["scale"], -a["zb"] * a["scale"], -a["za"], a["zo"]].map { |v| [v].pack("e") * 64 }.join }
+        dpu = DpuAsm.new({ k: 32, kz: 33, za: 34, zo: 35 })
+        g = dpu.fma(b.dtype == "float16" ? :in1_f16 : :in1_f32, :k, :kz)
+        dpu.push_op(:fma, OUT.fetch(d.dtype)[0], :mvm, g, dpu.fma(g, :za, :zo), last: true)
+        elementwise(op.name, x, b, d, dpu.finish, bcast: b.h * b.w == 1 && x.h * x.w > 1, scale: w, constants: 4)
       end
 
       # x kx + (y ky + c), the constants ahead of y in IFD 1's stream

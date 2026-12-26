@@ -143,6 +143,9 @@ writes them, and needs no Python. `OUT/io.json` has the scales of the input `x` 
 - **Sums** of operands with scales of their own are a new op, `qadd` (`a ka + b kb + c`, two `fma`s of the DPU). One scale for both cost up to a
   factor of 6 in resolution: ResNet-50's outputs had a cosine of 0.86 to the float model's, now 0.96. Only the task stream (`--axm`) has
   it, so no AxScript is written for such a model.
+- **Lopsided values** (a hard swish's go from -0.375 to some large value) would use half of int8, so they get a zero point. The convolution
+  that reads one takes it out in its bias and pads with it. A product does it in the DPU: `qmul`, `(a - za) (b - zb) k + zo`, three `fma`s; its
+  gate stays float16 if a convolution makes it. Like `qadd`, only the task stream has it.
 - Anything else (asymmetric padding, a view that nothing puts back, an unknown op, transformers) is an error with the op's name.
 
 300 ImageNet images, right answers and cosine of the outputs to the float model's; time on one core and images/s on four (H8, 2026-12-26). The
@@ -154,10 +157,10 @@ card's outputs are bit-exact with the lowered IR on 8 images of each.
 | ResNet-50 | 241 | 238 | 239 | 0.988 | 0.964 | 1392 | 2323 |
 | MobileNetV2 | 220 | 216 | 230 | 0.584 | 0.567 | 1075 | 3196 |
 | ShuffleNetV2 | 218 | 220 | 217 | 0.989 | 0.988 | 442 | 6608 |
-| MobileNetV3-Large | 235 | 221 | 207 | 0.841 | 0.706 | 2476 | 966 |
+| MobileNetV3-Large | 235 | 221 | 211 | 0.841 | 0.827 | 2505 | 932 |
 
-MobileNetV3 loses the most. A likely reason, not proven: a hard swish's results go from -0.375 to some large value, and an int8 without a zero
-point spends half its steps on the negative side.
+MobileNetV3 is still the weakest. Before lopsided values had zero points and gates were float16, its cosine was 0.706 and 207 answers were right.
+Most of what is lost is lost in onnxruntime too: after the first depthwise block both are at 8 dB of signal to noise.
 
 ## Formats
 
