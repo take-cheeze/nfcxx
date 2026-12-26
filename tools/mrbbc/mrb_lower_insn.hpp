@@ -3531,6 +3531,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (n == 2) c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");  // (the call's value: the value set)
           break;
         }
+        // (ENUM_SITE, in a program with the prelude: any of enum_site_args whose value is kept)
+        if (in.op != mrb::OP_SENDB && k == 0 && n < 15 && idx + 1 < insns.size() && ((enum_site_args(sh, name) >> n) & 1) != 0 &&
+            kept_enum_site(sh, irep, insns, idx)) {
+          const CallArgs ca = emit_call_args(c, "esargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
+          const std::string made = c.fresh(), isk = c.fresh();
+          c.line("(let " + made + " long (call long &\"mrbbc_enum_site\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " +
+                 sym_cstr(sh, name) + "))");
+          c.line("(let " + isk + " bool (ne long " + made + " (const long 0)))");
+          c.line("(if " + isk + " (then");
+          emit_unwind_check(c);
+          if (opnd_done.empty()) opnd_done = done_label(c);
+          c.line("(goto " + opnd_done + ")))");
+        }
         if (enumerable_call(sh, name)) {
           c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           emit_unwind_check(c);

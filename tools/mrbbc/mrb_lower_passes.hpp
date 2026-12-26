@@ -3300,6 +3300,25 @@ bool blockless_pick(const std::string &name) {
   return names.count(name) != 0;
 }
 
+// The other core methods whose call without a block is an Enumerator, with the count of arguments of that form (a mask of the
+// counts from 0). In a program with the prelude's __super__ methods, a call of one whose value is kept (kept_enum_site) asks
+// mrbbc_enum_site for the Enumerator first; the call's own path stays for any other receiver.
+int enum_site_args(const Shared &sh, const std::string &name) {
+  static const std::map<std::string, int> names = {
+      {"each", 1}, {"each_with_index", 1}, {"map", 1}, {"collect", 1}, {"each_entry", 1},
+      {"each_slice", 2}, {"each_cons", 2}, {"each_with_object", 2}, {"reverse_each", 1}, {"each_index", 1}, {"each_key", 1},
+      {"each_value", 1}, {"each_pair", 1}, {"select", 1}, {"filter", 1}, {"find_all", 1}, {"reject", 1}, {"filter_map", 1},
+      {"flat_map", 1}, {"collect_concat", 1}, {"group_by", 1}, {"partition", 1}, {"sort_by", 1}, {"min_by", 3}, {"max_by", 3},
+      {"minmax_by", 1}, {"find", 3}, {"detect", 3}, {"find_index", 1}, {"index", 1}, {"rindex", 1}, {"chunk", 1}, {"take_while", 1},
+      {"drop_while", 1}, {"map!", 1}, {"collect!", 1}, {"select!", 1}, {"filter!", 1}, {"reject!", 1}, {"sort_by!", 1}, {"keep_if", 1},
+      {"delete_if", 1}, {"combination", 2}, {"permutation", 3}, {"repeated_combination", 2}, {"repeated_permutation", 2},
+      {"transform_values", 1}, {"transform_values!", 1}, {"transform_keys", 1}, {"transform_keys!", 1}, {"cycle", 3},
+      {"each_char", 1}, {"each_byte", 1}, {"each_line", 3}, {"each_grapheme_cluster", 1}, {"times", 1}, {"upto", 6}, {"downto", 2}};
+  if (g_in_core_call || g_module_mode || sh.defined.count("__super__each_slice") == 0) return 0;
+  const auto it = names.find(name);
+  return it == names.end() ? 0 : it->second;
+}
+
 // Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
 // the Array that stands for it: the next instruction that uses its register keeps it (a local, an instance or other
 // variable, an element of an Array or Hash literal), hands it on (a return, an argument) or asks what it is (kAsks), or is a
@@ -3307,10 +3326,11 @@ bool blockless_pick(const std::string &name) {
 // (`xs.each_with_index.map { }`) keeps the Array. Either answer is a value the program can use: this is no soundness check.
 bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
   static const std::set<std::string> kAsks = {"next", "peek", "rewind", "with_object", "size", "class", "inspect", "to_s",
-                                              "is_a?", "kind_of?", "instance_of?"};
+                                              "is_a?", "kind_of?", "instance_of?", "+", "feed", "next_values",
+                                              "peek_values", "lazy", "chain"};
   const std::uint32_t r = insns[idx].args[0];
   std::size_t j = idx + 1;
-  for (int steps = 0; j < insns.size() && steps < 32; ++steps) {
+  for (int steps = 0; j < insns.size() && steps < 256; ++steps) {
     const mrb::Insn &nx = insns[j];
     if (nx.op == mrb::OP_JMP) {
       // the end of a branch (`c ? xs.each : nil`): the use is after the join
@@ -3329,14 +3349,20 @@ bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<m
       if (a > r) continue;
       if (a < r) return r < a + 1 + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k);
       const std::string nn = sym_at(irep, nx.args[1], nx.pc);
+      // (in a program with the prelude, whose classes define chain, inspect and + too)
+      if (enum_site_args(sh, "each") != 0 && nx.op != mrb::OP_SENDB && kAsks.count(nn) != 0) return true;
       if (nx.op != mrb::OP_SENDB && n == 0 && blockless_pick(nn)) return true;
+      if (nx.op != mrb::OP_SENDB && n < 15 && k == 0 && ((enum_site_args(sh, nn) >> n) & 1) != 0) return true;
       if (sh.defined.count(nn) != 0) return false;
       return kAsks.count(nn) != 0 || nn == "with_index" || nn == "each_with_index";
     }
+    if (a > r && !is_jump_op(nx.op)) continue;  // (an element or argument after it: it uses its own registers and those above)
     switch (nx.op) {
       case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK: case mrb::OP_SETIV: case mrb::OP_SETGV:
       case mrb::OP_SETCV: case mrb::OP_SETCONST: case mrb::OP_SETUPVAR:
         return a == r;
+      case mrb::OP_ADD:  // (Enumerator#+, not Array#+)
+        return a == r && enum_site_args(sh, "each") != 0;
       case mrb::OP_ARRAY: case mrb::OP_HASH:
         if (a > r) continue;
         return r < a + (nx.op == mrb::OP_HASH ? 2 : 1) * nx.args[1];

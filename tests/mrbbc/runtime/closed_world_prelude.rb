@@ -207,13 +207,19 @@ module Enumerable
   def take(count) = first(count)
 
   def find(if_none = nil, &block)
-    return to_enum(:find, if_none) unless block
+    return if_none ? to_enum(:find, if_none) : to_enum(:find) unless block
 
     each_entry { |value| return value if block.call(value) }
     if_none&.call
   end
 
-  def detect(if_none = nil, &block) = block ? find(if_none, &block) : to_enum(:detect, if_none)
+  def detect(if_none = nil, &block)
+    return if_none ? to_enum(:detect, if_none) : to_enum(:detect) unless block
+
+    find(if_none, &block)
+  end
+
+  def chain(*others) = Enumerator::Chain.new(self, *others)
 
   def find_index(*target, &block)
     return to_enum(:find_index) if target.empty? && !block
@@ -305,7 +311,7 @@ module Enumerable
   end
 
   def cycle(count = nil, &block)
-    return to_enum(:cycle, count) unless block
+    return count ? to_enum(:cycle, count) : to_enum(:cycle) unless block
 
     to_a.cycle(count, &block)
   end
@@ -321,7 +327,7 @@ module Enumerable
   end
 
   def reverse_each(&block)
-    return to_a.reverse_each unless block
+    return to_enum(:reverse_each) unless block
 
     to_a.reverse_each(&block)
     self
@@ -384,53 +390,53 @@ module Enumerable
 
   def compact = to_a.compact
 
-  def tally = to_a.tally
+  def tally(*into) = into.empty? ? to_a.tally : to_a.tally(into[0])
 
   def grep(pattern, &block) = block ? to_a.grep(pattern, &block) : to_a.grep(pattern)
 
   def grep_v(pattern, &block) = block ? to_a.grep_v(pattern, &block) : to_a.grep_v(pattern)
 
-  def map(&block) = block ? to_a.map(&block) : to_a.map
+  def map(&block) = block ? to_a.map(&block) : to_enum(:map)
 
-  def collect(&block) = block ? to_a.map(&block) : to_a.map
+  def collect(&block) = block ? to_a.map(&block) : to_enum(:collect)
 
-  def flat_map(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+  def flat_map(&block) = block ? to_a.flat_map(&block) : to_enum(:flat_map)
 
-  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_enum(:collect_concat)
 
-  def select(&block) = block ? to_a.select(&block) : to_a.select
+  def select(&block) = block ? to_a.select(&block) : to_enum(:select)
 
-  def filter(&block) = block ? to_a.select(&block) : to_a.select
+  def filter(&block) = block ? to_a.select(&block) : to_enum(:filter)
 
-  def find_all(&block) = block ? to_a.select(&block) : to_a.select
+  def find_all(&block) = block ? to_a.select(&block) : to_enum(:find_all)
 
-  def filter_map(&block) = block ? to_a.filter_map(&block) : to_a.filter_map
+  def filter_map(&block) = block ? to_a.filter_map(&block) : to_enum(:filter_map)
 
-  def reject(&block) = block ? to_a.reject(&block) : to_a.reject
+  def reject(&block) = block ? to_a.reject(&block) : to_enum(:reject)
 
-  def partition(&block) = block ? to_a.partition(&block) : to_a.partition
+  def partition(&block) = block ? to_a.partition(&block) : to_enum(:partition)
 
-  def group_by(&block) = block ? to_a.group_by(&block) : to_a.group_by
+  def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
 
-  def sort_by(&block) = block ? to_a.sort_by(&block) : to_a.sort_by
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
 
   def min_by(count = nil, &block)
-    return to_a.min_by unless block
+    return count ? to_enum(:min_by, count) : to_enum(:min_by) unless block
 
     count ? to_a.min_by(count, &block) : to_a.min_by(&block)
   end
 
   def max_by(count = nil, &block)
-    return to_a.max_by unless block
+    return count ? to_enum(:max_by, count) : to_enum(:max_by) unless block
 
     count ? to_a.max_by(count, &block) : to_a.max_by(&block)
   end
 
-  def minmax_by(&block) = to_a.minmax_by(&block)
+  def minmax_by(&block) = block ? to_a.minmax_by(&block) : to_enum(:minmax_by)
 
-  def drop_while(&block) = to_a.drop_while(&block)
+  def drop_while(&block) = block ? to_a.drop_while(&block) : to_enum(:drop_while)
 
-  def chunk(&block) = to_a.chunk(&block)
+  def chunk(&block) = block ? to_a.chunk(&block) : to_enum(:chunk)
 
   def chunk_while(&block) = to_a.chunk_while(&block)
 
@@ -445,8 +451,6 @@ module Enumerable
   end
 
   def slice_when(&block) = to_a.slice_when(&block)
-
-  def lazy = to_a.lazy
 end
 
 class Array
@@ -458,7 +462,7 @@ class Array
   def chunk_while(&block) = slice_when { |a, b| !block.call(a, b) }
 
   def cycle(count = nil, &block)
-    return to_enum(:cycle, count) unless block
+    return count ? to_enum(:cycle, count) : to_enum(:cycle) unless block
 
     until empty? || (count && count <= 0)
       each(&block)
@@ -555,16 +559,16 @@ class Hash
 
   def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
 
-  def filter_map(&block) = to_a.filter_map(&block)
+  def filter_map(&block) = block ? to_a.filter_map(&block) : to_enum(:filter_map)
 
-  def flat_map(&block) = to_a.flat_map(&block)
+  def flat_map(&block) = block ? to_a.flat_map(&block) : to_enum(:flat_map)
 
-  def collect_concat(&block) = to_a.flat_map(&block)
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_enum(:collect_concat)
 
-  def minmax_by(&block) = to_a.minmax_by(&block)
+  def minmax_by(&block) = block ? to_a.minmax_by(&block) : to_enum(:minmax_by)
 
   def each_entry(&block)
-    return to_a.each unless block
+    return to_enum(:each_entry) unless block
 
     to_a.each(&block)
     self
@@ -580,20 +584,24 @@ class Hash
 
   def sort(&block) = block ? to_a.sort(&block) : to_a.sort
 
-  def tally = to_a.tally
+  def tally(*into) = into.empty? ? to_a.tally : to_a.tally(into[0])
 
   def take(count) = first(count)
 
   def drop(count) = to_a.drop(count)
 
-  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+  def cycle(count = nil, &block)
+    return count ? to_enum(:cycle, count) : to_enum(:cycle) unless block
+
+    to_a.cycle(count, &block)
+  end
 
   def zip(*others)
     lists = others.map(&:to_a)
     to_a.map.with_index { |value, index| [value, *lists.map { |list| list[index] }] }
   end
 
-  def take_while(&block) = to_a.take_while(&block)
+  def take_while(&block) = block ? to_a.take_while(&block) : to_enum(:take_while)
 
   def first(count = nil) = count ? to_a.first(count) : to_a.first
 
@@ -612,14 +620,14 @@ class Hash
   def to_h(&block) = block ? to_a.to_h(&block) : self
 
   def each_slice(size, &block)
-    return to_a.each_slice(size) unless block
+    return to_enum(:each_slice, size) unless block
 
     to_a.each_slice(size, &block)
     self
   end
 
   def each_cons(size, &block)
-    return to_a.each_cons(size) unless block
+    return to_enum(:each_cons, size) unless block
 
     to_a.each_cons(size, &block)
     self
@@ -651,7 +659,7 @@ class Range
   # (a builtin answers these for the blocks and arguments it knows; the rest go through the Array)
   def sum(start = 0, &block) = block ? to_a.sum(start, &block) : to_a.sum(start)
 
-  def collect_concat(&block) = to_a.flat_map(&block)
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_enum(:collect_concat)
 
   def partition(&block) = block ? to_a.partition(&block) : to_enum(:partition)
 
@@ -671,10 +679,10 @@ class Range
     count ? to_a.max_by(count, &block) : to_a.max_by(&block)
   end
 
-  def minmax_by(&block) = to_a.minmax_by(&block)
+  def minmax_by(&block) = block ? to_a.minmax_by(&block) : to_enum(:minmax_by)
 
   def each_entry(&block)
-    return to_a.each unless block
+    return to_enum(:each_entry) unless block
 
     to_a.each(&block)
     self
@@ -690,13 +698,17 @@ class Range
 
   def sort(&block) = block ? to_a.sort(&block) : to_a.sort
 
-  def tally = to_a.tally
+  def tally(*into) = into.empty? ? to_a.tally : to_a.tally(into[0])
 
   def take(count) = first(count)
 
   def drop(count) = to_a.drop(count)
 
-  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+  def cycle(count = nil, &block)
+    return count ? to_enum(:cycle, count) : to_enum(:cycle) unless block
+
+    to_a.cycle(count, &block)
+  end
 
   def zip(*others)
     lists = others.map(&:to_a)
@@ -715,21 +727,21 @@ class Range
   def minmax = [min, max]
 
   def each_slice(size, &block)
-    return to_a.each_slice(size) unless block
+    return to_enum(:each_slice, size) unless block
 
     to_a.each_slice(size, &block)
     self
   end
 
   def each_cons(size, &block)
-    return to_a.each_cons(size) unless block
+    return to_enum(:each_cons, size) unless block
 
     to_a.each_cons(size, &block)
     self
   end
 
   def reverse_each(&block)
-    return to_a.reverse_each unless block
+    return to_enum(:reverse_each) unless block
 
     to_a.reverse_each(&block)
     self
@@ -741,9 +753,9 @@ class Set
 
   def reduce(*args, &block) = to_a.inject(*args, &block)
 
-  def collect_concat(&block) = to_a.flat_map(&block)
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_enum(:collect_concat)
 
-  def minmax_by(&block) = to_a.minmax_by(&block)
+  def minmax_by(&block) = block ? to_a.minmax_by(&block) : to_enum(:minmax_by)
 
   def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
 
@@ -753,22 +765,24 @@ class Set
 
   def drop(count) = to_a.drop(count)
 
-  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+  def cycle(count = nil, &block)
+    return count ? to_enum(:cycle, count) : to_enum(:cycle) unless block
 
-  def lazy = to_a.lazy
+    to_a.cycle(count, &block)
+  end
 
   def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
 
   def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
 
   def each_entry(&block)
-    return to_a.each unless block
+    return to_enum(:each_entry) unless block
 
     each(&block)
   end
 
   def each_cons(size, &block)
-    return to_a.each_cons(size) unless block
+    return to_enum(:each_cons, size) unless block
 
     to_a.each_cons(size, &block)
     self
@@ -1169,14 +1183,14 @@ class Struct
   def values = to_a
 
   def each(&block)
-    return to_a.each unless block
+    return to_enum(:each) unless block
 
     to_a.each(&block)
     self
   end
 
   def each_pair(&block)
-    return to_h.to_a.each unless block
+    return to_enum(:each_pair) unless block
 
     to_h.each(&block)
     self
@@ -1188,7 +1202,7 @@ class Struct
   def values_at(*indexes) = to_a.values_at(*indexes)
 
   def dig(name, *rest)
-    value = self[name]
+    value = name.is_a?(Integer) && (name >= size || name < -size) ? nil : self[name]
     rest.empty? || value.nil? ? value : value.dig(*rest)
   end
 end
@@ -3908,7 +3922,40 @@ class Array
   def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.__core__filter_map(&block); end
   def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.__core__sort_by(&block); end
   def __super__sort_by!(&block); me = self; return me.to_enum(:sort_by!) unless block; me.__core__sort_by!(&block); end
-  def __super__tally; me = self; me.__core__tally; end
+  def __super__tally(*into); me = self
+    return me.__core__tally if into.empty?
+    raise ArgumentError, "wrong number of arguments (given #{into.size}, expected 0..1)" if into.size > 1
+
+    counts = into[0].to_hash
+    me.__core__tally.each { |value, count| counts[value] = counts.fetch(value, 0) + count }
+    counts
+  end
+  def __super__rindex(*args, &block); me = self
+    return me.to_enum(:rindex) unless block || !args.empty?
+
+    place = me.size
+    while (place -= 1) >= 0
+      place = me.size - 1 if place >= me.size
+      return place if args.empty? ? block.call(me.__core__op_aref(place)) : me.__core__op_aref(place) == args[0]
+    end
+    nil
+  end
+  def __super__combination(count, &block); me = self; return me.to_enum(:combination, count) unless block; me.__core__combination(count).each(&block); me; end
+  def __super__permutation(*count, &block); me = self
+    return me.to_enum(:permutation, *count) unless block
+
+    count.empty? || count[0].nil? ? me.__core__permutation(&block) : me.__core__permutation(count[0], &block)
+  end
+  def __super__repeated_combination(count, &block); me = self; return me.to_enum(:repeated_combination, count) unless block; me.__core__repeated_combination(count, &block); end
+  def __super__repeated_permutation(count, &block); me = self; return me.to_enum(:repeated_permutation, count) unless block; me.__core__repeated_permutation(count, &block); end
+  def __super__product(*lists, &block); me = self
+    rows = me.map { |value| [value] }
+    lists.each { |list| rows = rows.flat_map { |row| list.to_ary.map { |value| row + [value] } } }
+    return rows unless block
+
+    rows.each(&block)
+    me
+  end
   def __super__grep(pattern, &block); me = self; block ? me.__core__grep(pattern, &block) : me.__core__grep(pattern); end
   def __super__grep_v(pattern, &block); me = self; block ? me.__core__grep_v(pattern, &block) : me.__core__grep_v(pattern); end
   def __super__drop_while(&block); me = self; return me.to_enum(:drop_while) unless block; me.__core__drop_while(&block); end
@@ -3945,6 +3992,30 @@ class Array
   def __super__compact!; me = self; me.__core__compact!; end
   def __super__reverse; me = self; me.__core__reverse; end
   def __super__reverse!; me = self; me.__core__reverse!; end
+end
+
+# The Enumerators of core methods that the runtime has no list of (enum_super_id): each runs the core method with the block
+module Enumerable
+  def __super__chunk(&block); me = self; return me.to_enum(:chunk) unless block; me.__core__chunk(&block); end
+  def __super__take_while(&block); me = self; return me.to_enum(:take_while) unless block; me.__core__take_while(&block); end
+  def __super__drop_while(&block); me = self; return me.to_enum(:drop_while) unless block; me.__core__drop_while(&block); end
+  def __super__minmax_by(&block); me = self; return me.to_enum(:minmax_by) unless block; me.__core__minmax_by(&block); end
+  def __super__each_entry(&block); me = self; return me.to_enum(:each_entry) unless block; me.__core__each_entry(&block); end
+  def __super__reverse_each(&block); me = self; return me.to_enum(:reverse_each) unless block; me.__core__reverse_each(&block); end
+  def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
+  def __super__find_index(&block); me = self; return me.to_enum(:find_index) unless block; me.__core__find_index(&block); end
+  def __super__each_slice(size, &block); me = self; return me.to_enum(:each_slice, size) unless block; me.__core__each_slice(size, &block); end
+  def __super__each_cons(size, &block); me = self; return me.to_enum(:each_cons, size) unless block; me.__core__each_cons(size, &block); end
+  def __super__find(*missing, &block); me = self
+    return me.to_enum(:find, *missing) unless block
+    me.each_entry { |value| return value if block.call(value) }
+    missing[0]&.call
+  end
+  def __super__detect(*missing, &block); me = self
+    return me.to_enum(:detect, *missing) unless block
+    me.each_entry { |value| return value if block.call(value) }
+    missing[0]&.call
+  end
 end
 
 class Object
@@ -4059,6 +4130,8 @@ class Enumerator::Generator
   end
 
   def each(&block) = @block.call(Enumerator::Yielder.new(&block))
+
+  def inspect = to_s
 end
 
 # The Enumerator of a core method without a block whose value is the method's own (`hash.transform_values.with_index { ... }`)
@@ -4286,6 +4359,45 @@ def Enumerator.product(*lists, &block)
   rows.each(&block)
 end
 
+# The Enumerators of the Enumerable methods of a Set and a Struct (enum_super_id): each runs the method with the block
+class Set
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.map(&block); end
+  def __super__collect(&block); me = self; return me.to_enum(:collect) unless block; me.collect(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.filter(&block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.find_all(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.reject(&block); end
+  def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.filter_map(&block); end
+  def __super__flat_map(&block); me = self; return me.to_enum(:flat_map) unless block; me.flat_map(&block); end
+  def __super__collect_concat(&block); me = self; return me.to_enum(:collect_concat) unless block; me.collect_concat(&block); end
+  def __super__group_by(&block); me = self; return me.to_enum(:group_by) unless block; me.group_by(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.partition(&block); end
+  def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.sort_by(&block); end
+  def __super__min_by(*args, &block); me = self; return me.to_enum(:min_by, *args) unless block; me.min_by(*args, &block); end
+  def __super__max_by(*args, &block); me = self; return me.to_enum(:max_by, *args) unless block; me.max_by(*args, &block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.find(&block); end
+  def __super__detect(&block); me = self; return me.to_enum(:detect) unless block; me.detect(&block); end
+end
+
+class Struct
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.map(&block); end
+  def __super__collect(&block); me = self; return me.to_enum(:collect) unless block; me.collect(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.filter(&block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.find_all(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.reject(&block); end
+  def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.filter_map(&block); end
+  def __super__flat_map(&block); me = self; return me.to_enum(:flat_map) unless block; me.flat_map(&block); end
+  def __super__collect_concat(&block); me = self; return me.to_enum(:collect_concat) unless block; me.collect_concat(&block); end
+  def __super__group_by(&block); me = self; return me.to_enum(:group_by) unless block; me.group_by(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.partition(&block); end
+  def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.sort_by(&block); end
+  def __super__min_by(*args, &block); me = self; return me.to_enum(:min_by, *args) unless block; me.min_by(*args, &block); end
+  def __super__max_by(*args, &block); me = self; return me.to_enum(:max_by, *args) unless block; me.max_by(*args, &block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.find(&block); end
+  def __super__detect(&block); me = self; return me.to_enum(:detect) unless block; me.detect(&block); end
+end
+
 class Set
   def find_all(&block) = block ? to_a.select(&block) : to_enum(:find_all)
 
@@ -4313,7 +4425,7 @@ class Set
 
   def select!(&block) = block ? __keep(true, true, block) : to_enum(:select!)
 
-  def filter!(&block) = block ? __keep(true, true, block) : to_enum(:filter!)
+  def filter!(&block) = block ? __keep(true, true, block) : to_enum(:select!)
 
   def keep_if(&block) = block ? __keep(false, true, block) : to_enum(:keep_if)
 
@@ -4321,7 +4433,7 @@ class Set
 
   def delete_if(&block) = block ? __keep(false, false, block) : to_enum(:delete_if)
 
-  def map!(&block) = block ? replace(to_a.map(&block)) : to_enum(:map!)
+  def map!(&block) = block ? replace(to_a.map(&block)) : to_enum(:collect!)
 
   def collect!(&block) = block ? replace(to_a.map(&block)) : to_enum(:collect!)
 
@@ -4340,13 +4452,17 @@ class Set
     replace(flatten)
   end
 
-  def tally(*into) = to_a.tally(*into)
+  def tally(*into) = into.empty? ? to_a.tally : to_a.tally(into[0])
 
   def take_while(&block) = block ? to_a.take_while(&block) : to_enum(:take_while)
 
   def drop_while(&block) = block ? to_a.drop_while(&block) : to_enum(:drop_while)
 
-  def find_index(*value, &block) = value.empty? ? to_a.find_index(&block) : to_a.index(value[0])
+  def find_index(*value, &block)
+    return to_enum(:find_index) unless block || !value.empty?
+
+    value.empty? ? to_a.find_index(&block) : to_a.index(value[0])
+  end
 
   def min_by(count = nil, &block)
     return count ? to_enum(:min_by, count) : to_enum(:min_by) unless block
@@ -4361,13 +4477,201 @@ class Set
   end
 
   def reverse_each(&block)
-    return to_a.reverse_each unless block
+    return to_enum(:reverse_each) unless block
 
     to_a.reverse_each(&block)
     self
   end
 
   def chain(*others) = Enumerator::Chain.new(self, *others)
+end
+
+# The stages of Enumerator::Lazy, by name (the runtime's own ops where it has them, lazy_stage): with_index([name, arguments, block,
+# own op]) adds one. A block without an own op gives each run its step, whose value is the Array of the values that go on.
+class Enumerator::Lazy
+  private def __stage(name, args = [], own = nil, &block) = with_index([name, args, block, own])
+
+  private def __stage_of(name, own, block)
+    raise ArgumentError, "tried to call lazy #{name} without a block" unless block
+
+    with_index([name, [], block, own])
+  end
+
+  def map(&block) = __stage_of(:map, :map, block)
+
+  def collect(&block) = __stage_of(:collect, :map, block)
+
+  def select(&block) = __stage_of(:select, :select, block)
+
+  def filter(&block) = __stage_of(:filter, :select, block)
+
+  def find_all(&block) = __stage_of(:find_all, :select, block)
+
+  def reject(&block) = __stage_of(:reject, :reject, block)
+
+  def filter_map(&block) = __stage_of(:filter_map, :filter_map, block)
+
+  def take_while(&block) = __stage_of(:take_while, :take_while, block)
+
+  def drop_while(&block) = __stage_of(:drop_while, :drop_while, block)
+
+  def flat_map(&block) = __flat(:flat_map, block)
+
+  def collect_concat(&block) = __flat(:collect_concat, block)
+
+  private def __flat(name, block)
+    raise ArgumentError, "tried to call lazy #{name} without a block" unless block
+
+    __stage(name) do
+      lambda do |value|
+        made = block.call(value)
+        made = made.force if made.is_a?(Enumerator::Lazy)
+        made.is_a?(Array) ? made : [made]
+      end
+    end
+  end
+
+  def drop(count)
+    raise ArgumentError, "attempt to drop negative size" if count.to_i < 0
+
+    __stage(:drop, [count]) do
+      left = count.to_i
+      ->(value) { left > 0 ? (left -= 1; []) : [value] }
+    end
+  end
+
+  def uniq(&block)
+    __stage(:uniq) do
+      seen = {}
+      lambda do |value|
+        key = block ? block.call(value) : value
+        next [] if seen.key?(key)
+
+        seen[key] = true
+        [value]
+      end
+    end
+  end
+
+  def take(count)
+    raise ArgumentError, "attempt to take negative size" if count.to_i < 0
+
+    with_index([:take, [count], count.to_i, :take])
+  end
+
+  def compact = __stage(:compact) { ->(value) { value.nil? ? [] : [value] } }
+
+  def grep(pattern, &block)
+    __stage(:grep, [pattern]) { ->(value) { pattern === value ? [block ? block.call(value) : value] : [] } }
+  end
+
+  def grep_v(pattern, &block)
+    __stage(:grep_v, [pattern]) { ->(value) { pattern === value ? [] : [block ? block.call(value) : value] } }
+  end
+
+  def zip(*others, &block)
+    return super if block
+
+    __stage(:zip, others) do
+      place = -1
+      lists = others.map { |other| other.is_a?(Array) ? other : other.to_enum(:each) }
+      lambda do |value|
+        place += 1
+        row = lists.map do |list|
+          next list[place] if list.is_a?(Array)
+
+          begin
+            list.next
+          rescue StopIteration
+            nil
+          end
+        end
+        [[value, *row]]
+      end
+    end
+  end
+
+  def each_cons(size, &block)
+    return super if block
+
+    __stage(:each_cons, [size]) do
+      last = []
+      lambda do |value|
+        last = last.size < size ? [*last, value] : [*last.drop(1), value]
+        last.size == size ? [last] : []
+      end
+    end
+  end
+
+  def each_slice(size, &block)
+    return super if block
+
+    with_index([:each_slice, [size], size, :each_slice])
+  end
+
+  def each_with_index(&block)
+    return with_index([:each_with_index, [], 0, :with_index]) unless block
+
+    place = -1
+    each { |value| block.call(value, place += 1) }
+  end
+
+  def self.new(source, size = nil, &block)
+    raise ArgumentError, "tried to call lazy new without a block" unless block
+
+    made = Enumerator.new(size) { |out| source.each { |*values| block.call(out, *values) } }
+    made.lazy
+  end
+
+  def eager = to_enum(:each)
+
+  # the groups of slice_when and the others, made as the values come
+  def slice_when(&block)
+    source = self
+    made = Enumerator.new do |out|
+      group = nil
+      source.each do |value|
+        if group && block.call(group[-1], value)
+          out << group
+          group = nil
+        end
+        (group ||= []) << value
+      end
+      out << group if group
+    end
+    made.lazy
+  end
+
+  def chunk_while(&block) = slice_when { |before, value| !block.call(before, value) }
+
+  def slice_before(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    slice_when { |_, value| test.call(value) }
+  end
+
+  def slice_after(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    slice_when { |before, _| test.call(before) }
+  end
+
+  def chunk(&block)
+    source = self
+    made = Enumerator.new do |out|
+      group = nil
+      source.each do |value|
+        key = block.call(value)
+        if group && (group[0] != key || key == :_alone)
+          out << group
+          group = nil
+        end
+        next if key.nil? || key == :_separator
+
+        group ? group[1] << value : group = [key, [value]]
+      end
+      out << group if group
+    end
+    made.lazy
+  end
 end
 
 class MatchData

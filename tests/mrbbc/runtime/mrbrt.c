@@ -325,6 +325,8 @@ static void pattern_eqq(MV *dst, const MV *pat, const MV *x);
 static int range_span(const MV *rv, long len, long *start, long *count);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
+static int range_counted_only(const MV *v);
+static int comparable_value(const MV *v);
 static void instance_methods_call(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 static void set_new(MV *dst, MClass *cls);
 static MHash *set_table(const MV *set);
@@ -407,6 +409,10 @@ RT_SHARED int lazy_value(const MV *v);
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 RT_SHARED void lazy_of(MV *dst, const MV *recv);
+RT_SHARED int lazy_stage(MV *dst, const MV *lz, const MV *stage);
+RT_SHARED void lazy_size(MV *dst, const MV *lz);
+RT_SHARED int enum_each_source(const MV *v);
+RT_SHARED void enum_each_of(MV *dst, const MV *recv);
 RT_SHARED long utf8_span(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
 RT_SHARED long str_char_span(const MStr *s, long i);
@@ -3301,7 +3307,7 @@ static int enumerable_builtin(const MClass *c, const char *name) {
   size_t i;
   if (name == NULL) return 0;
   /* (those the runtime's Enumerator has not, or not with a block) */
-  if (c == bcls[BC_ENUMERATOR] && (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 || strcmp(name, "cycle") == 0 ||
+  if (c == bcls[BC_ENUMERATOR] && (strcmp(name, "chain") == 0 || strcmp(name, "min_by") == 0 || strcmp(name, "max_by") == 0 || strcmp(name, "min") == 0 || strcmp(name, "max") == 0 || strcmp(name, "cycle") == 0 ||
                                    strcmp(name, "one?") == 0 || strcmp(name, "compact") == 0))
     return 0;
   if (c == bcls[BC_SET] || c == bcls[BC_ENUMERATOR]) return builtin_name(name);
@@ -6436,6 +6442,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     memcpy(full + a + 2, name, m + 1);
     c = find_full(full);
     if (c == NULL && strcmp(full, "Thread::Backtrace::Location") == 0) c = builtin_cls(BC_LOCATION);
+    if (c == NULL && ENUM_CONST && strcmp(full, "Enumerator::Lazy") == 0) c = builtin_cls(BC_LAZY);
   }
   /* no class of that full name, but the scope's constant of the name holds one under another name (`Bitmap = RGSS::Bitmap`,
    * then `class Bitmap`): that class is reopened, as CRuby, which opens what the constant names */
@@ -6483,7 +6490,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     class_made = c;
     if (is_module && outer == object_cls() && strcmp(name, "Enumerable") == 0) {
       /* the core collections include it: a method the program adds is theirs too (a builtin of the same name comes first) */
-      static const int collections[] = {BC_ARRAY, BC_HASH, BC_RANGE, BC_STRUCT, BC_SET, BC_ENUMERATOR};
+      static const int collections[] = {BC_ARRAY, BC_HASH, BC_RANGE, BC_STRUCT, BC_SET, BC_LAZY, BC_ENUMERATOR};
       size_t i;
       enumerable_mod = c;
       for (i = 0; i < sizeof collections / sizeof collections[0]; i++) include_native(builtin_cls(collections[i]), c);
@@ -10747,6 +10754,43 @@ static void enumobj_inspect(Buf *b, const MV *v) {
   buf_str(b, a->len > 2 ? ")>" : ">");
 }
 
+/* Enumerator::Lazy#inspect: its source, then a level of #<Enumerator::Lazy: ...:stage(arguments)> for each stage */
+static void lazy_inspect(Buf *b, const MV *v) {
+  static const char *const own[] = {"map", "select", "reject", "filter_map", "take_while", "take", "each_slice", "drop_while", "with_index"};
+  MV src = nil_value(), ops = nil_value(), item;
+  long i, k;
+  mrbbc_getiv(&src, v, "src");
+  mrbbc_getiv(&ops, v, "ops");
+  for (i = 0; i <= ary_of(&ops)->len; i++) buf_str(b, "#<Enumerator::Lazy: ");
+  item = enumobj_self(&src);
+  inspect_value(b, &item);
+  buf_char(b, '>');
+  for (i = 0; i < ary_of(&ops)->len; i++) {
+    const MAry *op = ary_of(&ary_of(&ops)->items[i]);
+    const int code = (int)int_of(&op->items[0]);
+    buf_char(b, ':');
+    if (op->len == 4) {
+      const MAry *args = ary_of(&op->items[3]);
+      buf_str(b, sym_of(&op->items[2]));
+      for (k = 0; k < args->len; k++) {
+        buf_str(b, k == 0 ? "(" : ", ");
+        inspect_value(b, &args->items[k]);
+      }
+      if (args->len > 0) buf_char(b, ')');
+    } else {
+      buf_str(b, own[code]);
+      if (code == LZ_TAKE || code == LZ_EACH_SLICE || code == LZ_WITH_INDEX) {
+        buf_char(b, '(');
+        if (tag_of(&op->items[1]) == MRBBC_NIL) buf_char(b, '0');
+        else if (tag_of(&op->items[1]) == MRBBC_ARY) inspect_value(b, &ary_of(&op->items[1])->items[0]);
+        else inspect_value(b, &op->items[1]);
+        buf_char(b, ')');
+      }
+    }
+    buf_char(b, '>');
+  }
+}
+
 static void data_inspect(Buf *b, const MV *v) {
   const MClass *c = obj_of(v)->cls;
   long i;
@@ -10879,6 +10923,7 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       }
       if (id < 0) {
         if (enumobj_value(v)) enumobj_inspect(b, v);
+        else if (lazy_value(v)) lazy_inspect(b, v);
         else obj_default_inspect(b, v);
         break;
       }
@@ -10951,6 +10996,14 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       }
       if (pushed) inspect_depth--;
       buf_char(b, '}');
+      break;
+    }
+    case MRBBC_BLK: {
+      /* (a Proc in an Array or an instance variable; Proc#inspect of the program's prelude gives the same) */
+      char h[40];
+      snprintf(h, sizeof h, "#<Proc:0x%016lx", (unsigned long)(uintptr_t)ptr_of(v));
+      buf_str(b, h);
+      buf_str(b, clo_of(v)->lambda ? " (lambda)>" : ">");
       break;
     }
     default: mrbbc_raise("RuntimeError", "unknown value tag");
@@ -14406,6 +14459,10 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
+  if (op == MRBBC_OP_ADD && enumobj_value(a) && (id = user_method(a, "chain", 1)) >= 0) {
+    call_user(dst, id, a, b); /* Enumerator#+ is chain (closed_world_prelude.rb) */
+    return;
+  }
   if (op == MRBBC_OP_ADD && uri_hook(dst, a, b, "+")) return;  /* URI::Generic#+ (merge) */
   if (op == MRBBC_OP_ADD && is_pathname(a)) {
     MV args[2];
@@ -15455,6 +15512,16 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
     }
     if (is_str(recv) || tag_of(recv) == MRBBC_SYM || tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_NIL) {
       mrbbc_binop(MRBBC_OP_EQ, dst, recv, arg);
+      return;
+    }
+    if (tag_of(recv) == MRBBC_BLK) {
+      /* Proc#=== (a lambda of a `when`, or grep's pattern) is its call */
+      MV argv[2];
+      argv[0] = nil_value();
+      mv_store_counted(&argv[1], *arg);
+      mark = gc_protect(&argv[1]);
+      mrbbc_call_block(dst, recv, argv, 1);
+      gc_unprotect(mark);
       return;
     }
   }
@@ -17890,6 +17957,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_OBJ:
       if (is_set(recv) && set_send0(dst, recv, m)) return;
       if (enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
+      if (lazy_value(recv) && m == MRBBC_M_SIZE) {
+        lazy_size(dst, recv);
+        return;
+      }
       if (lazy_value(recv) && (m == MRBBC_M_SUCC || m == MRBBC_M_NEXT || m == MRBBC_M_PEEK || m == MRBBC_M_REWIND)) {
         /* Enumerator::Lazy#next, peek and rewind: those of an Enumerator of its each, kept with it */
         MV held[2];
@@ -24967,6 +25038,13 @@ static int enumerable_value(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls->is_struct;
 }
 
+/* a String, a number or a Time: the builtin values whose classes include Comparable */
+static int comparable_value(const MV *v) {
+  const int t = tag_of(v);
+  return is_str(v) || t == MRBBC_SYM || t == MRBBC_INT || t == MRBBC_BIG || t == MRBBC_FLT || t == MRBBC_CPX || t == MRBBC_TIME ||
+         has_ancestor(class_of_value(v), builtin_cls(BC_NUMERIC));
+}
+
 /* CRuby's public instance methods of Array, Hash and String that Object has not (respond_to? of such a value; Object's own
  * names are object_method_name's). Generated from CRuby 3.3's Class#public_instance_methods. */
 static const char *const respond_ary[] = {
@@ -25208,7 +25286,8 @@ static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV
     } else {
       /* a module: one that the class or a superclass includes (or that the object's singleton extends) */
       ans = has_ancestor(from, cls_of(&roots[1])) || extends_module(&roots[0], cls_of(&roots[1])) ||
-            (strcmp(cls_of(&roots[1])->name, "Enumerable") == 0 && enumerable_value(&roots[0]));
+            (strcmp(cls_of(&roots[1])->name, "Enumerable") == 0 && enumerable_value(&roots[0])) ||
+            (cls_of(&roots[1]) == comparable_mod && comparable_value(&roots[0]));
     }
   } else {
     char name[256];
@@ -26561,6 +26640,21 @@ static int enum_mixin_answers(const MV *v, const char *key) {
          find_chain(obj_of(v)->cls, key, NULL, &buf) == NULL;
 }
 
+/* whether lazy can run over v's each (lazy_of): a Set, a Struct, or an object of a class with Enumerable */
+RT_SHARED int enum_each_source(const MV *v) { return tag_of(v) == MRBBC_RANGE || is_set(v) || enum_mixin_value(v); }
+/* the Enumerator of recv's each, a stand-in for recv (enumobj_self) */
+RT_SHARED void enum_each_of(MV *dst, const MV *recv) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *recv;
+  r[1] = sym_value(intern("each"));
+  enumobj_new(dst, r, 1);
+  r[1] = bool_value(1);
+  mrbbc_setiv(dst, "mixin", &r[1]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* recv becomes the Enumerator of its method producer ("each", "each_pair"), marked as a stand-in */
 static void enum_wrap(MV *recv, const char *producer) {
   MV root = nil_value();
@@ -27212,7 +27306,21 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
     w.ctx = &b;
     w.value = &roots[3];
     enumobj_walk(&roots[5], &roots[0], &w);
-  } else {
+  } else if (tag_of(&roots[0]) == MRBBC_RANGE && tag_of(&((const MRange *)ptr_of(&roots[0]))->first) == MRBBC_INT &&
+             (tag_of(&((const MRange *)ptr_of(&roots[0]))->last) == MRBBC_INT ||
+              tag_of(&((const MRange *)ptr_of(&roots[0]))->last) == MRBBC_NIL) &&
+             strcmp(key, "reverse_each") != 0) {
+    /* a Range of Integers is counted, one value at a time: it may have no end */
+    const MRange *g = (const MRange *)ptr_of(&roots[0]);
+    const int64_t last = tag_of(&g->last) == MRBBC_NIL ? INT64_MAX : int_of(&g->last);
+    const int less = g->exclude && last != INT64_MAX;
+    int64_t at;
+    for (at = int_of(&g->first); less ? at < last : at <= last; at++) {
+      rc_fput(&roots[6], int_value(at));
+      if (enumbi_emit(&b, &roots[6]) || at == INT64_MAX) break;
+    }
+    rc_fput(&roots[5], roots[0]);
+} else {
     enumbi_elements(&roots[5], &roots[0], key, &args[0]);
     rc_fput(&roots[6], roots[5]);
     for (i = 0; i < ary_of(&roots[6])->len; i++) {
@@ -27259,6 +27367,71 @@ static void enumobj_derive(MV *dst, const MV *e, const char *name, const MV *arg
 
 /* the zero-argument methods of an Enumerator the runtime object answers (each and map are mrbbc_iter's): next steps through the
  * values (collected at the first call), size is nil and count the number of values, the Enumerable ones of Array's run on them */
+/* The size of the Enumerator of each_slice, each_cons, each_with_object, cycle, combination or permutation, from the receiver's; 0
+ * for another method, or a receiver without a size */
+static int enumobj_counted(MV *dst, const MV *e) {
+  MV argv = nil_value(), size = nil_value(), arg;
+  const char *key;
+  int64_t n, k, i, r;
+  int mark;
+  mrbbc_getiv(&argv, e, "argv");
+  mrbbc_getiv(&size, e, "counted"); /* (to_enum(:each_slice, 2) has no size, as CRuby's) */
+  if (tag_of(&size) != MRBBC_TRUE || ary_of(&argv)->len < 2 || ary_of(&argv)->len > 3 ||
+      tag_of(&ary_of(&argv)->items[0]) == MRBBC_BLK) return 0;
+  key = sym_of(&ary_of(&argv)->items[1]);
+  arg = ary_of(&argv)->len > 2 ? ary_of(&argv)->items[2] : nil_value();
+  if (!in_name_list(" each_slice each_cons each_with_object with_object with_index cycle combination permutation ", key)) return 0;
+  {
+    const MV *recv = &ary_of(&argv)->items[0];
+    if (tag_of(recv) == MRBBC_RANGE) {
+      const MRange *g = (const MRange *)ptr_of(recv);
+      if (tag_of(&g->first) == MRBBC_INT && tag_of(&g->last) == MRBBC_NIL) {
+        rc_fput(dst, flt_value(HUGE_VAL));
+        return 1;
+      }
+      if (tag_of(&g->first) != MRBBC_INT || tag_of(&g->last) != MRBBC_INT) return 0;
+    } else if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && !is_set(recv) && !enumobj_value(recv)) {
+      return 0;
+    }
+    mark = gc_protect(&size);
+    mrbbc_send0(&size, recv, MRBBC_M_SIZE);
+    gc_unprotect(mark);
+  }
+  if (mrbbc_unwinding() || tag_of(&size) != MRBBC_INT) return 0;
+  n = int_of(&size);
+  if (strcmp(key, "cycle") == 0) {
+    if (n > 0 && tag_of(&arg) == MRBBC_NIL) {
+      rc_fput(dst, flt_value(HUGE_VAL));
+      return 1;
+    }
+    if (n > 0 && (tag_of(&arg) != MRBBC_INT || int_of(&arg) > INT32_MAX || n > INT32_MAX)) return 0;
+    r = n == 0 || int_of(&arg) < 0 ? 0 : n * int_of(&arg);
+  } else if (strcmp(key, "each_with_object") == 0 || strcmp(key, "with_object") == 0 || strcmp(key, "with_index") == 0) {
+    r = n;
+  } else {
+    if (tag_of(&arg) == MRBBC_NIL && strcmp(key, "permutation") == 0) k = n;
+    else if (tag_of(&arg) == MRBBC_INT) k = int_of(&arg);
+    else return 0;
+    if (strcmp(key, "each_slice") == 0) {
+      r = k <= 0 ? 0 : n / k + (n % k != 0);
+    } else if (strcmp(key, "each_cons") == 0) {
+      r = k <= 0 || k > n ? 0 : n - k + 1;
+    } else {
+      const int choose = strcmp(key, "combination") == 0;
+      if (k < 0 || k > n) k = -1;
+      else if (choose && k > n - k) k = n - k;
+      r = k < 0 ? 0 : 1;
+      for (i = 0; i < k; i++) {
+        if (r > INT64_MAX / 2 / (n - i)) return 0; /* (a count past the Integers of a word) */
+        r *= n - i;
+        if (choose) r /= i + 1;
+      }
+    }
+  }
+  rc_fput(dst, int_value(r));
+  return 1;
+}
+
 static int enumobj_send0(MV *dst, const MV *recv, int m) {
   CODE_GIVEN(m);
   MV roots[4];
@@ -27297,9 +27470,16 @@ static int enumobj_send0(MV *dst, const MV *recv, int m) {
     } else {
       /* a blockless each, each_with_index or map of a collection (mrbbc_enum_kept) has the collection's size */
       mrbbc_getiv(&roots[1], &roots[0], "sized");
-      if (tag_of(&roots[1]) == MRBBC_TRUE) {
+      if (tag_of(&roots[1]) == MRBBC_TRUE) mrbbc_getiv(&roots[3], &roots[0], "argv");
+      if (tag_of(&roots[1]) == MRBBC_TRUE && tag_of(&ary_of(&roots[3])->items[0]) == MRBBC_RANGE) {
+        rc_fput(&roots[2], ary_of(&roots[3])->items[0]);
+        mrbbc_send0(&roots[3], &roots[2], MRBBC_M_SIZE); /* (it may have no end) */
+        if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
+      } else if (tag_of(&roots[1]) == MRBBC_TRUE) {
         enumobj_collect(&roots[2], &roots[0]);
         if (!mrbbc_unwinding()) rc_fput(dst, int_value(ary_of(&roots[2])->len));
+      } else if (enumobj_counted(&roots[2], &roots[0])) {
+        rc_fput(dst, roots[2]);
       } else if (enumobj_from_block(&roots[0])) {
         /* Enumerator.new's size (a number, or something callable), produce's is Infinity */
         mrbbc_getiv(&roots[1], &roots[0], "argv");
@@ -27399,6 +27579,57 @@ void mrbbc_sum_init(MV *dst, const MV *recv, const MV *init, const MV *blk) {
     if (!mrbbc_unwinding()) rc_fput(dst, r[0]);
   }
   mrbbc_gc_leave(&frame);
+}
+
+/* the __super__ method (closed_world_prelude.rb) that runs a core method with a block for an Enumerator of it, for the names that
+ * enumbi_known does not list; -1 for none, or for a count of arguments it does not take */
+static int enum_super_id(const MV *recv, const char *key, long nargs) {
+  MDef buf;
+  const MDef *d = tag_of(recv) == MRBBC_CLS ? NULL : find_core_super_of(recv, key, &buf);
+  return d != NULL && nargs >= d->min && (d->max < 0 || nargs <= d->max) ? d->id : -1;
+}
+
+/* recv.name(args) without a block whose value is kept (the lowering's enum_site): argv[0] becomes the Enumerator of the call, for a
+ * core collection, String or Integer whose method of the name is the runtime's own. 0 for any other receiver: the site then makes the call. */
+long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  const int t = tag_of(&argv[0]);
+  if (t != MRBBC_ARY && t != MRBBC_HASH && t != MRBBC_RANGE && t != MRBBC_STR && t != MRBBC_INT &&
+      !(t == MRBBC_OBJ && (enumobj_value(&argv[0]) || is_set(&argv[0]) || obj_of(&argv[0])->cls->is_struct))) return 0;
+  if (user_method(&argv[0], name, argc) >= 0) return 0;
+  if (argc == 0 && enumobj_value(&argv[0]) && strcmp(name, "each") == 0) { /* (Enumerator#each without a block is itself) */
+    rc_fput(ret, argv[0]);
+    return 1;
+  }
+  if (!enumbi_known(&argv[0], name, argc) && enum_super_id(&argv[0], name, argc) < 0) return 0;
+  if (argc == 1 && tag_of(&argv[1]) == MRBBC_INT && int_of(&argv[1]) <= 0) {
+    if (strcmp(name, "each_slice") == 0) mrbbc_raise("ArgumentError", "invalid slice size");
+    if (strcmp(name, "each_cons") == 0) mrbbc_raise("ArgumentError", "invalid size");
+  }
+  mrbbc_gc_enter(&frame, r, 2);
+  {
+    MV vec[10];
+    MrbbcGCFrame f2;
+    long k;
+    if (argc > 7) mrbbc_raise("NotImplementedError", "an Enumerator of a call with more than 7 arguments is not lowered yet");
+    mrbbc_gc_enter(&f2, vec, 10);
+    rc_fput(&vec[0], argv[0]);
+    vec[1] = sym_value(intern(name));
+    for (k = 0; k < argc; k++) rc_fput(&vec[2 + k], argv[1 + k]);
+    enumobj_new(&r[0], vec, argc + 1);
+    mrbbc_gc_leave(&f2);
+  }
+  r[1] = bool_value(1);
+  mrbbc_setiv(&r[0], "counted", &r[1]);
+  if (argc == 0 && (t == MRBBC_ARY || t == MRBBC_HASH || t == MRBBC_RANGE) && enumbi_known(&argv[0], name, 0) &&
+      !in_name_list(" find detect find_index index rindex take_while drop_while each_entry ", name)) {
+    r[1] = bool_value(1);
+    mrbbc_setiv(&r[0], "sized", &r[1]);
+  }
+  rc_fput(ret, r[0]);
+  mrbbc_gc_leave(&frame);
+  return 1;
 }
 
 /* recv.map, recv.each_pair, 1.upto(3), ... without a block: the Enumerator of the call (argv[0] the receiver) */
@@ -27554,11 +27785,18 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
     mrbbc_gc_leave(&frame);
     return;
   }
-  if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  if (argc == 0) { /* (the Enumerator's argv always has the name) */
+    rc_fput(&roots[1], argv[0]);
+    rc_fput(&roots[2], sym_value(intern("each")));
+    argv = &roots[1];
+    argc = 1;
+  }
+  key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   /* a keyword Hash of mrbbc_to_enum_kw (the last argument, marked) is not a positional argument of the arity check */
   id = enum_method(&argv[0], key,
                    n >= 1 && tag_of(&argv[n + 1]) == MRBBC_HASH && HDR(ptr_of(&argv[n + 1]))->multi == MULTI_PAIRS ? n - 1 : n);
-  if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) && !enumbi_known(&argv[0], key, n)) {
+  if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) &&
+      !(n == 0 && lazy_value(&argv[0]) && strcmp(key, "each") == 0) && !enumbi_known(&argv[0], key, n) && enum_super_id(&argv[0], key, n) < 0) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object, or a String's scan)", key);
     mrbbc_raise("NotImplementedError", msg);
@@ -27682,6 +27920,7 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     enumbi_run(ret, &argv[0], key, &argv[2], n, blk);
     return;
   }
+  if (id < 0 && !kw) id = enum_super_id(&argv[0], key, n);
   if (id < 0) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
@@ -28879,7 +29118,11 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       MV keep = *recv;
       int mark = gc_protect(&keep);
       lazy_force(dst, recv, -1, blk, 0);
-      if (!mrbbc_unwinding()) rc_fput(dst, keep);
+      if (!mrbbc_unwinding()) { /* (what the source's each gives: the source) */
+        mrbbc_getiv(dst, &keep, "src");
+        rc_fput(&keep, enumobj_self(dst));
+        rc_fput(dst, keep);
+      }
       gc_unprotect(mark);
     } else if (method == MRBBC_I_FIND || method == MRBBC_I_DETECT) {
       MV lz;
@@ -32638,8 +32881,13 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
     lazy_add(dst, recv, LZ_WITH_INDEX, &nil);
     return;
   }
-  if (enumobj_value(recv)) {
+  if (enumobj_value(recv) || range_counted_only(recv)) {
+    const int range = tag_of(recv) == MRBBC_RANGE;
     enumobj_derive(dst, recv, "each_with_index", NULL, 0);
+    if (range) {
+      MV sized = bool_value(1);
+      mrbbc_setiv(dst, "sized", &sized);
+    }
     return;
   }
   if ((is_set(recv) || enumobj_value(recv))) {
@@ -44655,8 +44903,32 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         rc_fput(&roots[1], new_ary_value(nargs));
         for (i = 0; i < nargs; i++) {
           if (tag_of(&roots[0]) == MRBBC_ARY) {
-            if (tag_of(&args[i]) == MRBBC_RANGE)
-              mrbbc_raise("NotImplementedError", "Array#values_at of a Range is not lowered yet");
+            if (tag_of(&args[i]) == MRBBC_RANGE) {
+              /* (a start past the ends gives nothing, an end past the last element nils) */
+              const MRange *g = (const MRange *)ptr_of(&args[i]);
+              const long n = ary_of(&roots[0])->len;
+              int64_t from, to, at;
+              range_need_int_bounds(&args[i]);
+              from = tag_of(&g->first) == MRBBC_NIL ? 0 : int_of(&g->first);
+              to = tag_of(&g->last) == MRBBC_NIL ? n - 1 : int_of(&g->last);
+              if (from < 0) from += n;
+              if (to < 0) to += n;
+              if (tag_of(&g->last) != MRBBC_NIL && g->exclude) to--;
+              if (from < 0) {
+                char lo[24], hi[24];
+                if (tag_of(&g->first) == MRBBC_NIL) lo[0] = 0;
+                else snprintf(lo, sizeof lo, "%ld", (long)int_of(&g->first));
+                if (tag_of(&g->last) == MRBBC_NIL) hi[0] = 0;
+                else snprintf(hi, sizeof hi, "%ld", (long)int_of(&g->last));
+                snprintf(msg, sizeof msg, "%s%s%s out of range", lo, g->exclude ? "..." : "..", hi);
+                mrbbc_raise("RangeError", msg);
+              }
+              for (at = from; at <= to; at++) {
+                rc_fput(&roots[2], at < n ? ary_of(&roots[0])->items[at] : nil_value());
+                mrbbc_ary_push(&roots[1], &roots[2]);
+              }
+              continue;
+            }
             rc_fput(&roots[2], int_value(int_arg(&args[i])));
             mrbbc_getidx(&roots[2], &roots[0], &roots[2]);
           } else {
@@ -49123,6 +49395,20 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
 
 /* ---- grep, fill, uniq with a block, uniq!, Hash#invert and the fused with_index ---- */
 
+/* The most Integers of a Range that are gathered in an Array (a longer one is counted, where the method can) */
+#define ENUM_VALUES_MAX (sizeof(void *) > 4 ? (1LL << 26) : (1LL << 20))
+
+/* a Range of Integers without an end, or too long to gather */
+static int range_counted_only(const MV *v) {
+  const MRange *g;
+  if (tag_of(v) != MRBBC_RANGE) return 0;
+  g = (const MRange *)ptr_of(v);
+  if (tag_of(&g->first) != MRBBC_INT) return 0;
+  if (tag_of(&g->last) == MRBBC_NIL) return 1;
+  return tag_of(&g->last) == MRBBC_INT && int_of(&g->last) > int_of(&g->first) &&
+         (uint64_t)int_of(&g->last) - (uint64_t)int_of(&g->first) >= (uint64_t)ENUM_VALUES_MAX;
+}
+
 /* The elements an Enumerable method of these iterates: an Array itself, a Hash's [key, value] pairs (new Arrays), a
  * Range's Integers (bounded, as mrbbc_iter's). Any other receiver has no such method. */
 static MV enum_elements(const MV *recv, const char *name) {
@@ -49163,8 +49449,8 @@ static MV enum_elements(const MV *recv, const char *name) {
     } else {
       from = int_of(&range->first);
       to = int_of(&range->last) - (range->exclude ? 1 : 0);
-      if (to >= from && to - from >= (1LL << 20))
-        mrbbc_raise("NotImplementedError", "iterating a Range of more than 2**20 values is not lowered yet");
+      if (to >= from && to - from >= ENUM_VALUES_MAX)
+        mrbbc_raise("NotImplementedError", "gathering the values of so long a Range is not lowered yet");
       rc_fput(&roots[1], new_ary_value(to >= from ? (long)(to - from + 1) : 0));
       for (k = from; k <= to; k++) {
         rc_fput(&roots[2], int_value(k));
@@ -49278,6 +49564,21 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
   int64_t off = 0;
   long i;
   int hash_out = tag_of(recv) == MRBBC_HASH && (kind == MRBBC_WI_SELECT || kind == MRBBC_WI_REJECT);
+  if (kind == MRBBC_WI_EACH && lazy_value(recv)) {
+    if (tag_of(blk) == MRBBC_NIL && lazy_stage(dst, recv, offset)) return;
+    if (tag_of(blk) != MRBBC_NIL) {
+      /* a stage that calls the block with each value and its index, and passes the value on */
+      MV off0 = tag_of(offset) == MRBBC_NIL ? int_value(0) : *conv_arg(offset, MRBBC_INT);
+      mrbbc_gc_enter(&frame, r, 4);
+      rc_fput(&r[0], *recv);
+      rc_fput(&r[1], new_ary_value(2));
+      mrbbc_ary_push(&r[1], &off0);
+      mrbbc_ary_push(&r[1], blk);
+      lazy_add(dst, &r[0], LZ_WITH_INDEX, &r[1]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
   if (tag_of(offset) != MRBBC_NIL) {
     offset = conv_arg(offset, MRBBC_INT);
     off = int_of(offset);
@@ -52173,7 +52474,6 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
     set_arity(argc, 1, 1);
     mrbbc_gc_enter(&frame, r, 4);
     rc_fput(&r[0], *recv);
-    if (!is_set(&argv[1]) && tag_of(&argv[1]) != MRBBC_ARY) mrbbc_raise("ArgumentError", "value must be enumerable");
     set_enum_values(&r[1], &argv[1], 0, "value must be enumerable");
     for (i = 0; i < ary_of(&r[1])->len && !hit; i++) hit = set_member(&r[0], &ary_of(&r[1])->items[i]);
     rc_fput(dst, bool_value(name[0] == 'd' ? !hit : hit));
@@ -52310,6 +52610,8 @@ RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
   gem_absent("mruby-enum-lazy");
 }
 RT_ABSENT void lazy_add(MV *dst, const MV *lz, int op, const MV *val) { (void)dst, (void)lz, (void)op, (void)val; gem_absent("mruby-enum-lazy"); }
+RT_ABSENT void lazy_size(MV *dst, const MV *lz) { (void)dst, (void)lz; gem_absent("mruby-enum-lazy"); }
+RT_ABSENT int lazy_stage(MV *dst, const MV *lz, const MV *stage) { (void)dst, (void)lz, (void)stage; return 0; }
 RT_ABSENT void lazy_of(MV *dst, const MV *recv) { (void)dst, (void)recv; gem_absent("mruby-enum-lazy"); }
 #define SPRINTF_ABSENT gem_absent("mruby-sprintf")
 RT_ABSENT void str_format(MV *dst, const MV *fmt, const MV *arg) { (void)dst, (void)arg; no_method("%", fmt); }

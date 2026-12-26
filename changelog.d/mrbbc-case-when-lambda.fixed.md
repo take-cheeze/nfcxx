@@ -1,0 +1,3 @@
+- mrbbc: a Proc in a `when` (and as `grep`'s pattern) is called with the value; it was compared with it, so the branch was never taken.
+- mrbbc: `Comparable === value` and `is_a?(Comparable)` are true for a String, a Symbol, a number and a Time.
+- mrbbc: `Array#values_at` takes a Range, and `Proc#inspect` answers instead of failing.
