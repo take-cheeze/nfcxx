@@ -50,6 +50,7 @@ from linear_gen import (
 )  # fmt: skip
 
 SIGNED, UNSIGNED, SHIFTED = "signed", "unsigned", "unsigned minus 32768"
+RESERVE = 0x60000  # bytes left to other operations when the ring takes more than half
 RING = 0x180000  # bytes of weights a core holds at once, if there is room
 #: the registers of tables, which jobs that use none ignore
 TABLES = range(0x1050, 0x1A60)
@@ -100,8 +101,13 @@ class Planes(NamedTuple):
     k: int
     n: int
     turned: bool
+    segs: list  # (first input, inputs) of each segment
     part: list  # per segment: transposed codes, high bytes, low bytes
     scale: float = 0.0
+
+
+def _halves(words: bytes) -> tuple[bytes, bytes]:
+    return words[:2], words[2:]
 
 
 def _neutral() -> dict[int, int]:
@@ -133,6 +139,27 @@ class _Main(mg.MatmulMain):
         self._dst(2 * width, dst, to, rows)
         self._finish(0x100)
 
+    def outer(self, a, b, dst, s_a, zp_a, s_b, zp_b, s_y, zp_y, k, rows, stride):
+        """``dst[r] = a [k] * b[r]``: a mul whose ``a`` is the same in every row and whose
+        ``b`` is one element for a row."""
+        one = {0x2D0: 0, 0x4E0: 1, 0xA50: 0x680000, 0xAD0: ng.r16(k) - 1}
+        core = self._product(s_a, zp_a, s_b, zp_b, s_y, zp_y)
+        self._two(a, b, dst, core, k, rows, stride, 2, one)
+
+    def square(self, a, dst, s_a, zp_a, s_y, zp_y, width, rows, stride, to) -> None:
+        """``a * a`` with row strides of its own for ``a`` and ``dst`` (``to``)."""
+        core = self._product(s_a, zp_a, s_a, zp_a, s_y, zp_y)
+        own = {0x2D0: stride if rows > 1 else 0}
+        self._two(a, a, dst, core, width, rows, to, stride, own)
+
+    @staticmethod
+    def _product(s_a, zp_a, s_b, zp_b, s_y, zp_y) -> dict:
+        lane = ng.bits(np.float64(s_y) / (np.float64(s_a) * np.float64(s_b)))
+        core = {0xDF0: 0x144180, 0xE30: 0x200004, 0xE40: 0x400000, 0xE50: 0x100}
+        core |= {0x1A90: zp_a, 0x1AD0: zp_b, 0x1B10: zp_y}
+        core |= dict.fromkeys(range(0xF50, 0xFD0, 0x10), 0)
+        return core | dict.fromkeys(range(0xFD0, 0x1050, 0x10), lane)
+
 
 class JoinedMain(_Main):
     """A main engine whose jobs may follow each other in any order. A job inherits the
@@ -144,7 +171,8 @@ class JoinedMain(_Main):
     USUAL = frozenset({("high_bytes", "low_bytes"), ("low_bytes", "high_bytes")})
     JOBS = (
         "param", "quant", "quant_s16", "dequant_part", "high_bytes", "low_bytes", "mul",
-        "divide_rows", "mean", "add", "sqrt", "softmax", "table", "recode",
+        "divide_rows", "divide", "outer", "square", "mean", "add", "sqrt", "softmax", "table",
+        "recode",
     )  # fmt: skip
 
     def __init__(self, n_io: int):
@@ -164,7 +192,9 @@ class JoinedMain(_Main):
     def _run(self, name: str, *args, **kw) -> None:
         before, self.before = self.before, name
         job = getattr(super(), name)
-        if before not in (None, name) and (before, name) not in self.USUAL:
+        # (the second job of a softmax leaves other values than its first one needs)
+        same = before == name != "softmax"
+        if before and not same and (before, name) not in self.USUAL:
             # what does the first job of this operation write itself?
             state, length, self.written = dict(self.state), len(self.out), set()
             try:
@@ -197,9 +227,9 @@ class Image:
     the addresses depend on (``compile_queues`` finds them)."""
 
     def __init__(
-        self, inputs, outputs, sizes=(0, 0, 0), tables=None, u16=(), ring=None
+        self, inputs, outputs, sizes=(0, 0, 0), tables=None, codes=None, ring=None
     ):
-        self.shapes, self.u16 = dict([*inputs, *outputs]), u16
+        self.shapes, self.codes = dict([*inputs, *outputs]), codes or {}
         self.ring = ring or RING
         self.names, self.sizes = list(self.shapes), sizes
         self.words, self.const, self.length, self.where = [], [], 0, {}
@@ -415,7 +445,10 @@ class Program:
             raise ValueError(f"{name}: elements outside of {image.shapes[name]}")
         index = image.names.index(name)
         offset = gs.param_offset(*image.sizes[:2], len(image.words))
-        self.main.param(gs.slot_param(index), offset, self.word)
+        # The card fails to read the offset word of tensor 7, 15, 23, ... (the last one of
+        # 32 bytes). All are 0, and Pulsar2's large models read none, so take the first.
+        own = 0 if index % 8 == 7 else index
+        self.main.param(gs.slot_param(own), offset, self.word)
         image.words.append(4 * at)
         r, w = codes.rows, codes.width
         if w % 16 == 0 and r * w <= IO_JOB and codes.dense:
@@ -451,7 +484,7 @@ class Program:
     def fetch(self, name: str, shape, cal, at: int = 0, into=None, kind=SIGNED):
         """Elements ``at`` on of an input of 16-bit codes. Copy engine 4 brings them
         while the other engines work; the first operation that needs them waits."""
-        if name not in self.image.u16:
+        if self.image.codes.get(name) != 2:
             raise ValueError(f"{name}: not an input of 16-bit codes")
         rows, width = shape
         size = int(np.prod(self.image.shapes[name]))
@@ -489,7 +522,7 @@ class Program:
         """Write private codes without gaps to an output of 16-bit codes, from element
         ``at`` on. Copy engine 4 does it while the other engines go on; ``x`` must
         not be overwritten or freed after that."""
-        if name not in self.image.u16 or x.shared or not x.dense or x.width % 16:
+        if self.image.codes.get(name) != 2 or x.shared or not x.dense or x.width % 16:
             raise ValueError(f"{name}: emit needs private codes and a uint16 output")
         size = int(np.prod(self.image.shapes[name]))
         if not 0 <= at <= size - x.rows * x.width:
@@ -525,6 +558,20 @@ class Program:
             )  # fmt: skip
         return to
 
+    def repeat(self, x: Codes, times: int) -> Codes:
+        """Private codes ``times`` times, below each other."""
+        if times == 1:
+            return x
+        out = self._new(None, times * x.rows, x.width, *x.cal, x.kind)
+        for i in range(times):
+            self.copy(x, out.part(i * x.rows, x.rows))
+        return out
+
+    def room(self) -> int:
+        """Bytes of private memory left."""
+        self._sync()
+        return self.mem.high - self.mem.at
+
     def release_later(self, marks: tuple[int, int]) -> None:
         """Free the private memory taken since ``marks`` when the last product is done."""
         if self.open:
@@ -532,9 +579,17 @@ class Program:
         else:
             self.mem.at, self.mem.scratch = marks
 
-    def release(self, marks: tuple[int, int]) -> None:
-        """Free the private memory taken since ``marks`` (``mem.at``, ``mem.scratch``)."""
+    def free_after(self, x: Codes) -> None:
+        """Free all shared codes allocated after ``x``."""
+        self.meet()
+        self.common = x.at + ng.r32(x.rows * x.stride)
+
+    def release(self, marks: tuple[int, int], wait_for_copies=False) -> None:
+        """Free the private memory taken since ``marks`` (``mem.at``, ``mem.scratch``).
+        ``wait_for_copies``: also what ``emit`` still reads."""
         self._sync()
+        if wait_for_copies:
+            self._wait(self.e_main, self.signal(self.e_consts, self.consts))
         self.mem.at, self.mem.scratch = marks
 
     def _elementwise(self, xs, cal, kind, into, job) -> Codes:
@@ -572,13 +627,21 @@ class Program:
 
         return self._elementwise([a, b], cal, UNSIGNED, into, job)
 
+    def _adder(self, a, b, y) -> tuple[int, int, int]:
+        """The addresses of the multipliers and the offset of a sum on grid ``y``."""
+        m_a, m_b = (self.constant(v) for v in _halves(ng.add_words(a[0], b[0], y[0])))
+        exact = y[1] - (a[0] * a[1] + b[0] * b[1]) / y[0]
+        if abs(exact) >= 65535:
+            raise ValueError(
+                "the offset of the add does not fit 32 bits (see fit_sums)"
+            )
+        return m_a, m_b, gs.add_offset(a[0], b[0], y[0], a[1], b[1], y[1])
+
     def add(self, a: Codes, b: Codes, cal, into=None) -> Codes:
         """``a + b``, element by element."""
         if UNSIGNED != a.kind or UNSIGNED != b.kind:
             raise ValueError("add needs unsigned codes")
-        words = ng.add_words(a.scale, b.scale, cal[0])
-        m_a, m_b = self.constant(words[:2]), self.constant(words[2:])
-        offset = gs.add_offset(a.scale, b.scale, cal[0], a.zp, b.zp, cal[1])
+        m_a, m_b, offset = self._adder(a.cal, b.cal, cal)
 
         def job(at, width, rows, strides):
             for r in range(rows):
@@ -603,9 +666,11 @@ class Program:
 
         return self._elementwise([x], cal, UNSIGNED, into, job)
 
-    def rms(self, x: Codes, g, eps: float, cal: dict, into=None) -> Codes:
+    def rms(self, x: Codes, g, eps: float, cal: dict, into=None, more=None):
         """``x / sqrt(mean(x * x) + eps) * g`` of each row; without ``g`` if it is None.
-        ``cal``: as ``norm_gen.calibrate`` gives it (``a`` is ``x``)."""
+        ``cal``: as ``calibrate_norm`` gives it (``a`` is ``x``). ``more``: a channel that is
+        0 in ``x`` and kept apart (``mine``). It counts in the mean; the result is then a
+        pair with that channel's quotient, without a factor."""
         if x.kind != UNSIGNED or x.cal != tuple(cal["a"]):
             raise ValueError("rms needs the unsigned codes it is calibrated for")
         self._sync()
@@ -613,7 +678,15 @@ class Program:
         params = ng.rms_params(g, eps, cal)
         if g is not None:
             gain = self.constant(params[2 : 2 + 2 * k])
+        if g is not None and x.rows > 1 and x.stride != 2 * ng.r16(k):
+            raise ValueError("rms: a factor needs rows without gaps")
         c_eps, m_a, m_c = (self.constant(v) for v in (params[:2], params[-4:-2], params[-2:]))  # fmt: skip
+        if more is not None:
+            both = ng.add_words(cal["mean"][0], cal["sqc"][0] / k, cal["ms"][0])
+            total = ng.add_words(cal["ms"][0], cal["eps"][0], cal["var"][0])
+            m_a, m_c = (self.constant(v) for v in _halves(total))
+            m_s, m_q = (self.constant(v) for v in _halves(both))
+            apart = self._new(None, more.rows, more.width, *cal["unitc"], UNSIGNED)
         self._use(x, "rows")
         last = cal["y" if g is not None else "unit"]
         out = self._new(into, x.rows, k, *last, UNSIGNED, x.shared)
@@ -625,16 +698,15 @@ class Program:
         n = min(step, x.rows)
         pad = ng.r16(n)
         sq, tr, unit = (self.mem(wide * pad) for _ in range(3))
-        mean, var, rt = (self.mem(2 * pad) for _ in range(3))
+        mean, var, rt, sqc, ms = (self.mem(2 * pad) for _ in range(5))
         for i in range(0, x.rows, step):
             a, b = x.part(i, min(step, x.rows - i)), y.part(i, min(step, x.rows - i))
             n = a.rows
             flat = ng.whole(k, n) and a.dense
             width, r = (k * n, 1) if flat else (k, n)
-            q.mul(a.at, a.at, sq, *x.cal, *x.cal, *cal["sq"], width, r, a.stride, a.stride)  # fmt: skip
-            step_sq = a.stride if r > 1 else wide
-            if n < ng.TRANSPOSE_FROM or step_sq != wide:
-                q.mean(sq, mean, *cal["sq"], *cal["mean"], k, n, step_sq)
+            q.square(a.at, sq, *x.cal, *cal["sq"], width, r, a.stride, wide)
+            if n < ng.TRANSPOSE_FROM:
+                q.mean(sq, mean, *cal["sq"], *cal["mean"], k, n, wide)
             else:
                 full = ng.r16(n)
                 self._wait(self.e_turn, self.signal(self.e_main, q))
@@ -645,8 +717,16 @@ class Program:
                         tr + 32 * j, mean + 32 * j, *cal["sq"], *cal["mean"], k,
                         step=2 * full, lanes=16,
                     )  # fmt: skip
-            q.add(mean, c_eps, m_a, m_c, var, 0, n)
+            of = mean
+            if more is not None:
+                c = more.at + 2 * i
+                q.mul(c, c, sqc, *more.cal, *more.cal, *cal["sqc"], n)
+                q.add(mean, sqc, m_s, m_q, ms, 0, n, True)
+                of = ms
+            q.add(of, c_eps, m_a, m_c, var, 0, n)
             q.sqrt(var, rt, cal["var"][0], cal["rt"][0], 1, n)
+            if more is not None:
+                q.divide(c, rt, apart.at + 2 * i, *more.cal, cal["rt"][0], *cal["unitc"], n)  # fmt: skip
             to = b.at if g is None else unit
             stride = a.stride
             if g is None and n > 1 and b.stride != a.stride:
@@ -656,6 +736,45 @@ class Program:
                 if n > 1 and b.stride != stride:
                     raise ValueError("rms: x and the result need the same row stride")
                 q.mul(unit, gain, b.at, *cal["unit"], *cal["g"], *cal["y"], k, n, stride)  # fmt: skip
+        self.mem.at, self.mem.scratch = marks
+        return self._wrote(out) if more is None else (self._wrote(out), apart)
+
+    # A channel kept apart from a shared ``[rows, width]`` tensor lies in private codes,
+    # one element for each of this core's rows (no rows if it has none).
+
+    def mine(self, rows: int, cal) -> Codes:
+        """Memory for one element for each of this core's rows."""
+        n = self.share(rows)[1]
+        return self._new(None, min(n, 1), max(n, 1), *cal, UNSIGNED)
+
+    def column(self, x: Codes, i: int) -> Codes:
+        """Channel ``i`` of the shared ``x``, taken out: it is 0 in ``x`` afterwards."""
+        zero = self.constant(np.full(1, x.zp, "<u2").tobytes())
+        self._sync()
+        out = self.mine(x.rows, x.cal)
+        (own,) = self._mine(x)
+        if own.rows:
+            at, same = own.at + 2 * i, (1.0, 0, 1.0, 0, UNSIGNED, 1, own.rows)
+            self.main.recode(at, out.at, *same, x.stride, 2)
+            self.main.recode(zero, at, *same, 0, x.stride)
+        self._wrote(x)
+        return out
+
+    def add_outer(self, y: Codes, c: Codes, w: np.ndarray, cal_c, cal) -> Codes:
+        """``y + c[r] * w`` in the place of the shared ``y``, for a channel kept apart.
+        ``cal_c``: the grid of the product."""
+        grid = ng.minmax16(w)
+        at = self.constant(ng.codes(w, *grid).tobytes())
+        m_a, m_b, offset = self._adder(y.cal, cal_c, cal)
+        self._sync()
+        out = self._new(y, y.rows, y.width, *cal, UNSIGNED, True)
+        (own,) = self._mine(y)
+        marks = self.mem.at, self.mem.scratch
+        one = self.mem(2 * ng.r16(y.width))
+        for r in range(own.rows):
+            to = own.at + r * own.stride
+            self.main.outer(at, c.at + 2 * r, one, *grid, *c.cal, *cal_c, y.width, 1, 0)
+            self.main.add(to, one, m_a, m_b, to, offset, y.width, True)
         self.mem.at, self.mem.scratch = marks
         return self._wrote(out)
 
@@ -671,7 +790,8 @@ class Program:
     def _slot(self, size: int) -> tuple[int, list]:
         """Ring memory for a chunk, and the signals after which it is free."""
         if self.ring is None:
-            room = (self.mem.high - self.mem.at) // 2
+            left = self.mem.high - self.mem.at
+            room = max(left // 2, left - RESERVE)
             length = min(self.image.ring, room) // 32 * 32
             self.mem.high -= length
             self.ring = self.mem.high, length
@@ -725,20 +845,19 @@ class Program:
             outs = min(32, ng.r16(n) - 32 * c)
             whole = outs == 32
             size = lambda sg: (16 * le._u16_row_bytes(pairs[sg]) + 256) * outs // 32  # noqa: B023
-            total = sum(size(sg) for sg in range(S))
-            at, users = self._slot(total)
             e_copy, copy = copies[self.turns % 2]
             self.turns += 1
-            for of, k_sig in users:
-                if k_sig is None:
-                    raise ValueError("the weight ring is too small for this layer")
-                self._wait(e_copy, wait(of, k_sig))
-            src, dst = table + c * G, at
+            src = table + c * G
             for sg in range(S):
                 ks, ln, rq = seg_in[sg], size(sg), 8 * outs
                 kind = (
                     "F" if S == 1 else "A" if sg == 0 else "B" if sg == S - 1 else "M"
                 )
+                dst, users = self._slot(ln)
+                for of, k_sig in users:
+                    if k_sig is None:
+                        raise ValueError("the weight ring is too small for this layer")
+                    self._wait(e_copy, wait(of, k_sig))
                 copy.load(src + seg_off[sg] * outs // 32, dst, ln)
                 loaded = self.signal(e_copy, copy)
                 blocks = -(-ks // 36)
@@ -751,8 +870,7 @@ class Program:
                 if st["staged"]:
                     q.write(0x230, 0x11FF03)
                     q.launch(0x3000000)  # with the product staged before it
-                    if sg == 0:
-                        self._computed(st, e, q)
+                    self._computed(st, e, q)
                 else:
                     q.launch(0x2000000)
                 self._wait(e, ready)
@@ -762,10 +880,9 @@ class Program:
                     out.at + 64 * c, min(32, n - 32 * c), out.stride,
                 )  # fmt: skip
                 st["staged"] = True
-                dst += ln
-            slot = [at - self.ring[0], at - self.ring[0] + total, e, None]
-            st["last"] = slot
-            self.held.append(slot)
+                first = dst - self.ring[0]
+                st["last"] = [first, first + ln, e, None]
+                self.held.append(st["last"])
         for e, st in state.items():
             if st["staged"]:
                 q = self.mats[e]
@@ -778,7 +895,7 @@ class Program:
         return self._wrote(out, "columns")
 
     def _computed(self, st: dict, e: int, q) -> int:
-        """Signal that the chunk computed last is done, so its slot is free."""
+        """Signal that the segment computed last is done, so its slot is free."""
         w = self.signal(e, q)
         st["last"][3] = self.seen[e]
         return w
@@ -796,7 +913,68 @@ class Program:
         for _, ks in mg.segments(k):
             whole = 0 if turned else self.mem(2 * ks * wide)
             part.append((whole, self.mem(ks * wide), self.mem(ks * wide)))
-        return Planes(k, n, turned, part)
+        return Planes(k, n, turned, mg.segments(k), part)
+
+    def archive(self, k: int, last: int, n: int) -> Planes:
+        """Memory for the planes of a ``[k, n]`` operand of which ``split_last`` makes the
+        ``last`` rows and ``fetch_planes`` brings the others."""
+        if not 16 <= last <= mg.SEGMENT or last % 16 or n % 16 or (k - last) % 16:
+            raise ValueError(f"archive {k}x{n}: the last {last} rows are not supported")
+        self._sync()
+        first = k - last
+        segs = [*mg.segments(first), (first, last)]
+        high, low, whole = self.mem(k * n), self.mem(k * n), self.mem(2 * last * n)
+        part = [(whole, high + i * n, low + i * n) for i, _ in segs]
+        return Planes(k, n, False, segs, part)
+
+    def fetch_planes(self, names, at: int, to: Planes, size: int, again: bool):
+        """Bytes ``at`` on of two inputs of bytes to the start of the high and of the low
+        plane, by copy engine 4. ``again``: the memory has been used before."""
+        for name in names:
+            if self.image.codes.get(name) != 1:
+                raise ValueError(f"{name}: not an input of bytes")
+            if not 0 <= at <= int(np.prod(self.image.shapes[name])) - size:
+                raise ValueError(f"{name}: elements outside")
+        _, high, low = to.part[0]
+        if self.open and high in self.open[1]:  # the main engine need not wait
+            for w in self.open[0]:
+                self._wait(self.e_consts, w)
+        elif again:
+            self._wait(self.e_consts, self.signal(self.e_main, self.main))
+        slot = self.consts.blob_slot
+        for name, dst in zip(names, (high, low), strict=True):
+            self.consts.blob_slot = gs.slot_io(self.image.names.index(name))
+            self.consts.load(at, dst, size)
+        self.consts.blob_slot = slot
+        self.coming[high] = self.signal(self.e_consts, self.consts)
+
+    def split_rows(self, b: Codes, to: Planes, first: int) -> None:
+        """The planes of rows ``first`` on of a ``turned`` operand from codes ``b``."""
+        k = to.k
+        if b.kind != SIGNED or b.shared or not to.turned or b.stride != 2 * k:
+            raise ValueError("split_rows needs private signed codes without gaps")
+        if first + b.rows > to.n:
+            raise ValueError("split_rows: rows outside")
+        if self.open and self.open[1] & {to.part[0][1], b.root}:
+            self._sync()
+        self._use(b, "all")
+        part = [tuple(v + first * k for v in to.part[0])]
+        self._split(b, [(0, k)], b.rows, part, True)
+
+    def split_last(self, b: Codes, to: Planes) -> None:
+        """The last segment of an ``archive``."""
+        if b.kind != SIGNED or b.shared or (b.rows, b.width) != (to.segs[-1][1], to.n):
+            raise ValueError("split_last needs the private signed codes of the segment")
+        if self.open and self.open[1] & {to.part[0][1], b.root}:
+            self._sync()
+        self._use(b, "all")
+        self._split(b, [(0, b.rows)], b.width, to.part[-1:], False)
+
+    def _split(self, b: Codes, segs, width, part, turned) -> None:
+        mg.split_bytes(
+            self.e_main, self.main, self.e_turn, self.turn, self.signal,
+            segs, width, (b.at, b.stride), part, turned,
+        )  # fmt: skip
 
     def split(self, b: Codes, planes: Planes) -> Planes:
         """The byte planes of ``b``, or of ``b.T`` for ``turned`` ones. It can run while
@@ -810,10 +988,7 @@ class Program:
         if self.open and self.open[1] & {root, b.root}:
             self._sync()
         self._use(b, "all")
-        mg.split_bytes(
-            self.e_main, self.main, self.e_turn, self.turn, self.signal,
-            mg.segments(k), ng.r16(n), (b.at, b.stride), planes.part, planes.turned,
-        )  # fmt: skip
+        self._split(b, planes.segs, ng.r16(n), planes.part, planes.turned)
         return planes._replace(scale=b.scale)
 
     def multiply(self, a: Codes, b: Planes, cal, scale=1.0, into=None) -> Codes:
@@ -827,7 +1002,7 @@ class Program:
             )
         self._sync()
         self._use(a, "all")
-        segs, wide = mg.segments(b.k), ng.r16(b.n)
+        segs, wide = b.segs, ng.r16(b.n)
         outs = min(mg.job_outs(b.k), wide)
         grid = {"a": (a.scale * scale, 0), "b": (b.scale, 0), "y": cal}
         block = mg.requant_words(grid, outs)
@@ -835,10 +1010,12 @@ class Program:
         out = self._new(into, a.rows, b.n, *cal, UNSIGNED)
         marks = self.mem.at, self.mem.scratch
         sums = [self.mem(4 * a.rows * outs) for _ in range(min(2, -(-wide // outs)))]
+        root = b.part[0][1]
+        ready = [self.coming.pop(root)] if root in self.coming else []
         waits = mg.products(
             self.mats, self.signal, segs, a.rows, wide, outs, (rq, rq + len(block) // 2),
             a.at, b.part, lambda own, _: sums[own], (out.at, out.stride),
-            [self.signal(self.e_main, self.main)], a.kind == SHIFTED,
+            [self.signal(self.e_main, self.main), *ready], a.kind == SHIFTED,
         )  # fmt: skip
         self.open = waits, {a.root, out.root, b.part[0][1]}, marks
         return out
@@ -878,13 +1055,13 @@ class Program:
 
 
 def compile_queues(
-    program, inputs, outputs, cores=1, u16=(), ring=None
+    program, inputs, outputs, cores=1, codes=None, ring=None
 ) -> tuple[list, bytes]:
     """``(queues, npu_params)`` of ``program(p)`` on each core. It runs until the sizes
     that addresses depend on no longer change."""
     sizes, tables = (0, 0, 0), {}
     for _ in range(5):
-        image, own = Image(inputs, outputs, sizes, tables, u16, ring), {}
+        image, own = Image(inputs, outputs, sizes, tables, codes, ring), {}
         for core in range(cores):
             p = Program(image, core, cores)
             program(p)
@@ -908,12 +1085,12 @@ def compile_queues(
     return queues, ng.io_words(b"".join(image.const), image.words)
 
 
-def build(program, inputs, outputs, cores=1, u16=(), ring=None):
-    """The compiled model of ``program``; tensors are ``(name, shape)``. ``u16``: the
-    names of those that hold 16-bit codes, not float32. ``ring``: bytes of weights each
+def build(program, inputs, outputs, cores=1, codes=None, ring=None):
+    """The compiled model of ``program``; tensors are ``(name, shape)``. ``codes``:
+    bytes per element (2 or 1) of those that hold codes, not float32. ``ring``: bytes of weights each
     core holds at once."""
-    queues, par = compile_queues(program, inputs, outputs, cores, u16, ring)
-    return ng.wrap(queues, par, list(inputs), list(outputs), cores, u16)
+    queues, par = compile_queues(program, inputs, outputs, cores, codes, ring)
+    return ng.wrap(queues, par, list(inputs), list(outputs), cores, codes)
 
 
 # -- attention -------------------------------------------------------------------
@@ -929,7 +1106,7 @@ def attention(
     heads: int, rows: int, slots: int, size: int, scale: float, cal: dict, codes=False
 ):
     """``softmax(q @ k.T * scale) @ v`` per head, as a program for ``build``. With
-    ``codes`` ``k`` and ``v`` are inputs of signed 16-bit codes (``build(u16="kv")``)."""
+    ``codes`` ``k`` and ``v`` are inputs of signed 16-bit codes (``build(codes={"k": 2, "v": 2})``)."""
 
     def program(p: Program) -> None:
         part, cache = rows * size, slots * size
@@ -973,24 +1150,33 @@ def attention(
 def attention_model(heads, rows, slots, size, scale, cal, cores=1, codes=False):
     io = attention_io(heads, rows, slots, size)
     program = attention(heads, rows, slots, size, scale, cal, codes)
-    return build(program, *io, cores, "kv" if codes else ())
+    return build(program, *io, cores, dict.fromkeys("kv", 2) if codes else None)
 
 
 def signed_codes(x: np.ndarray, cal) -> np.ndarray:
-    """What ``load`` makes of a float32 input: the contents of a ``u16`` one."""
+    """What ``load`` makes of a float32 input: the contents of a 16-bit one."""
     return np.clip(np.rint(x * (1 / np.float32(cal[0]))), -32768, 32767).astype("<i2")
 
 
 class Shape(NamedTuple):
     """The attention half of a decoder layer: ``heads`` query heads of ``size``, of which
     ``heads / cached`` share a head of the cache of ``slots`` positions; the last ``rows``
-    positions are new."""
+    positions are new. The last ``recent`` positions of the cache of v are passed as codes
+    (0: as many as leave whole segments of a product)."""
 
     rows: int
     slots: int
     heads: int
     cached: int
     size: int
+    recent: int = 0
+
+    @property
+    def last(self) -> int:
+        if self.recent:
+            return self.recent
+        whole = (self.slots - ng.r16(self.rows)) // mg.SEGMENT
+        return self.slots - whole * mg.SEGMENT
 
 
 def decoder_attention(sh: Shape, w: dict, eps: float, scale: float, cal: dict):
@@ -999,18 +1185,47 @@ def decoder_attention(sh: Shape, w: dict, eps: float, scale: float, cal: dict):
     outputs are q, k, v) and ``o`` and the gains ``g_in``, ``g_q``, ``g_k``, ``g_out``.
 
     Inputs: ``x``; ``cos`` and ``rot`` (minus the sines, then the sines) of the new
-    positions; ``mask``, added to the scores; the cache ``k`` and ``v`` without the new
-    positions. Outputs: ``y`` and the new positions of the cache. The caches are signed
-    16-bit codes on the grids ``k`` and ``v`` of ``cal``."""
-    rows, slots, heads, cached, size = sh
+    positions; ``mask``, added to the scores; the cache without the new positions, as
+    ``cache_inputs`` arranges it. Outputs: ``y`` and the new positions of the cache as
+    signed 16-bit codes on the grids ``k`` and ``v`` of ``cal``."""
+    part = attention_part(sh, w, eps, scale, cal)
+
+    def program(p: Program) -> None:
+        y, _ = part(p)
+        p.store("y", y)
+
+    return program
+
+
+def _project(p: Program, x: Codes, c, w: np.ndarray, gain, massive, cal, name: str):
+    """``x @ w``, plus the channel ``massive`` that is kept apart in ``c``, whose factor of
+    the norm is ``gain``."""
+    if massive is None:
+        return p.linear(x, w, cal[name])
+    rest = w.copy()
+    rest[massive] = 0
+    y = p.linear(x, rest, cal[name + "_m"])
+    row = np.float64(w[massive]) * gain
+    return p.add_outer(y, c, row, cal[name + "_c"], cal[name])
+
+
+def attention_part(
+    sh: Shape, w: dict, eps: float, scale: float, cal: dict, massive=None
+):
+    """``decoder_attention`` without the last store: a function of the ``Program`` that
+    returns the residual stream and, with ``massive``, that channel, which then is an input
+    of its own, ``c``, and 0 in ``x``."""
+    rows, slots, heads, cached, size = sh[:5]
+    last = sh.last
+    archive = slots - last
     width, past, each = w["qkv"].shape[0], slots - rows, heads // cached
     full = heads * size
 
     def turn(p: Program, x: Codes, cos, rot, name: str, cal_y, into=None) -> Codes:
-        """Rotary position on ``x [rows, size]``."""
+        """Rotary position on ``x [positions, size]``."""
         half = size // 2
         a = p.mul(x, cos, cal[name + "_cos"])
-        b = p._new(None, rows, size, *cal[name + "_sin"], UNSIGNED)
+        b = p._new(None, x.rows, size, *cal[name + "_sin"], UNSIGNED)
         for one, other in ((0, half), (half, 0)):
             p.mul(
                 x.columns(other, half), rot.columns(one, half), cal[name + "_sin"],
@@ -1018,29 +1233,63 @@ def decoder_attention(sh: Shape, w: dict, eps: float, scale: float, cal: dict):
             )  # fmt: skip
         return p.recode(p.add(a, b, cal[name + "_turned"], into=a), cal_y, SIGNED, into=into or b)  # fmt: skip
 
-    def program(p: Program) -> None:
+    def program(p: Program) -> tuple:
+        first, count = mg.shares(heads, 1, p.cores)[p.core]
+        own = range(first, first + count)
+        # Heads of one cache head are computed together, as more rows of one product:
+        # the matrix engines then read the cache once.
+        groups = {}
+        for h in own:
+            groups.setdefault(h // each, []).append(h)
+        most = max(1, min(max(map(len, groups.values()), default=1), ROWS_MAX // rows))
+        # Before all else, so that nothing has used this memory when the copy engine fills
+        # it, which can be as soon as it has the weights of the first projection.
+        s = p._new(None, most * rows, slots, *cal["s"], UNSIGNED)
+        # memory for two cache heads, if there is room: one is brought while the
+        # other is used
+        space = 4 * slots * size + 4 * last * size
+        spare = p.image.ring + (p.room() >> 3)
+        sets = min(len(groups), 2 if p.room() > 2 * space + spare else 1)
+        store = [
+            (
+                p.planes(size, slots, turned=True),
+                p.archive(slots, last, size),
+                p._new(None, last, size, *cal["v"], SIGNED),
+            )
+            for _ in range(sets)
+        ]
         x = p.load("x", (rows, width), cal["x"], kind=UNSIGNED, shared=True)
         cos, rot = (p.load(t, (rows, size), cal[t], kind=UNSIGNED) for t in ("cos", "rot"))  # fmt: skip
+        cos, rot = (p.repeat(t, most) for t in (cos, rot))
         mask = p.load("mask", (rows, slots), cal["mask"], kind=UNSIGNED, shared=True)
-        qkv = p.linear(p.rms(x, w["g_in"], eps, cal["norm"]), w["qkv"], cal["qkv"])
+        if massive is None:
+            c = apart = None
+            n = p.rms(x, w["g_in"], eps, cal["norm"])
+        else:
+            at, own_rows = p.share(rows)
+            c = p.load("c", (min(own_rows, 1), max(own_rows, 1)), cal["c"], at, kind=UNSIGNED)  # fmt: skip
+            n, apart = p.rms(x, w["g_in"], eps, cal["norm"], more=c)
+        gain = None if massive is None else w["g_in"][massive]
+        qkv = _project(p, n, apart, w["qkv"], gain, massive, cal, "qkv")
         att = p._new(None, rows, full, *cal["att"], UNSIGNED, True)
-        qkv_own, mask = p.own(qkv), p.own(mask)
-        part = lambda first: p.recode(qkv_own.columns(first, size), cal["qkv"])
+        qkv_own, mask, att_own = p.own(qkv), p.own(mask), p.own(att)
+
+        def heads_of(at: int, n: int) -> Codes:
+            """``[n * rows, size]`` from ``n * size`` columns of the projection."""
+            if rows == 1:
+                return qkv_own.columns(at, n * size)._replace(rows=n, width=size, stride=2 * size)  # fmt: skip
+            out = p._new(None, n * rows, size, *cal["qkv"], UNSIGNED)
+            for i in range(n):
+                p.copy(qkv_own.columns(at + i * size, size), out.part(i * rows, rows))
+            return out
 
         def new(name: str, j: int, into: Codes | None) -> Codes:
             """The new positions of cache head ``j``."""
             if name == "k":
-                k = p.rms(part(full + j * size), w["g_k"], eps, cal["k_norm"])
-                return turn(p, k, cos, rot, "k", cal["k"], into)
+                k = p.rms(heads_of(full + j * size, 1), w["g_k"], eps, cal["k_norm"])
+                return turn(p, k, cos.part(0, rows), rot.part(0, rows), "k", cal["k"], into)  # fmt: skip
             v = qkv_own.columns(full + (cached + j) * size, size)
             return p.recode(v, cal["v"], SIGNED, into)
-
-        first, count = mg.shares(heads, 1, p.cores)[p.core]
-        own = range(first, first + count)
-        # one buffer for the cache head at work, one for scores and weights
-        cache = p._new(None, slots, size, *cal["k"], SIGNED)
-        s = p._new(None, rows, slots, *cal["s"], UNSIGNED)
-        turned, plain = p.planes(size, slots, turned=True), p.planes(slots, size)
 
         # one core writes the new positions of a head; they need memory of their own,
         # because the copy engine reads it at a time of its choice
@@ -1051,54 +1300,277 @@ def decoder_attention(sh: Shape, w: dict, eps: float, scale: float, cal: dict):
             if h % each == 0
         }
 
-        def bring(name: str, j: int) -> Codes:
-            """Cache head ``j`` with its new positions, which are also an output."""
-            now = cache._replace(scale=cal[name][0])
-            late = new(name, j, leaving.get((name, j)))
+        def bring(i: int, j: int) -> None:
+            """The past of cache head ``j`` to memory ``i % sets``."""
+            k, v, recent = store[i % sets]
             if past:
-                p.fetch(name, (past, size), cal[name], j * past * size, now.part(0, past))  # fmt: skip
-            p.copy(late, now.part(past, rows))
-            if (name, j) in leaving:
-                p.emit(name + "_new", late, j * rows * size)
-            return now
+                p.fetch_planes(("k_high", "k_low"), j * past * size, k, past * size, i >= sets)  # fmt: skip
+            if archive:
+                p.fetch_planes(("v_high", "v_low"), j * archive * size, v, archive * size, i >= sets)  # fmt: skip
+            if last > rows:
+                n = last - rows
+                p.fetch(
+                    "v_recent", (n, size), cal["v"], j * n * size, recent.part(0, n)
+                )
 
-        for j in sorted({h // each for h in own}):
+        def late(name: str, j: int) -> Codes:
+            x = new(name, j, leaving.get((name, j)))
+            if (name, j) in leaving:
+                p.emit(name + "_new", x, j * rows * size)
+            return x
+
+        order = list(groups)
+        for i, j in enumerate(order[:sets]):
+            bring(i, j)
+        for i, j in enumerate(order):
+            k, v, recent = store[i % sets]
             marks = p.mem.at, p.mem.scratch
-            turned = p.split(bring("k", j), turned)
-            mine = [h for h in own if h // each == j]
-            for h in mine:
+            p.split_rows(late("k", j), k, past)
+            k = k._replace(scale=cal["k"][0])
+            for at in range(0, len(groups[j]), most):
+                h, n = groups[j][at], len(groups[j][at : at + most])
                 before = p.mem.at, p.mem.scratch
-                q = p.rms(part(h * size), w["g_q"], eps, cal["q_norm"])
-                q = turn(p, q, cos, rot, "q", cal["q"])
-                s = p.multiply(q, turned, cal["s"], scale=scale, into=s)
-                if h == mine[0]:
-                    plain = p.split(bring("v", j), plain)
-                masked = p.add(s, mask, cal["sm"], into=s)
-                prob = p.softmax(masked, cal["w"][0], into=s, shifted=True)
-                p.multiply(prob, plain, cal["att"], into=p.own(att).columns(h * size, size))  # fmt: skip
-                p.release_later(before)
+                q = p.rms(heads_of(h * size, n), w["g_q"], eps, cal["q_norm"])
+                q = turn(p, q, cos.part(0, n * rows), rot.part(0, n * rows), "q", cal["q"])  # fmt: skip
+                scores = p.multiply(q, k, cal["s"], scale=scale, into=s)
+                if at == 0:
+                    p.copy(late("v", j), recent.part(last - rows, rows))
+                    p.split_last(recent, v)
+                    v = v._replace(scale=cal["v"][0])
+                for m in range(n):
+                    part = scores.part(m * rows, rows)
+                    p.add(part, mask, cal["sm"], into=part)
+                scores = scores._replace(scale=cal["sm"][0], zp=cal["sm"][1])
+                # a head at a time: softmax needs as much memory again as its result
+                each_time = n * rows if rows == 1 else rows
+                for m in range(0, n * rows, each_time):
+                    part = scores.part(m, each_time)
+                    prob = p.softmax(part, cal["w"][0], into=part, shifted=True)
+                prob = prob._replace(at=scores.at, rows=n * rows)
+                to = att_own.columns(h * size, n * size)
+                if rows == 1:
+                    p.multiply(prob, v, cal["att"], into=to._replace(rows=n, width=size, stride=2 * size))  # fmt: skip
+                    p.release_later(before)
+                else:
+                    y = p.multiply(prob, v, cal["att"])
+                    for m in range(n):
+                        p.copy(y.part(m * rows, rows), att_own.columns((h + m) * size, size))  # fmt: skip
+                    p.release(before)
+            if i + sets < len(order):
+                bring(i + sets, order[i + sets])
             p.release(marks)
         o = p.linear(p.share_again(att), w["o"], cal["o"])
-        p.store("y", p.add(x, p.rms(o, w["g_out"], eps, cal["post"]), cal["y"]))
+        o = p.rms(o, w["g_out"], eps, cal["post"], into=o)
+        if massive is not None:
+            c = p.add(c, p.column(o, massive), cal["c_y"], into=c)
+        return p.add(x, o, cal["y"], into=x), c
 
     return program
 
 
 def decoder_attention_io(sh: Shape, width: int) -> tuple[list, list, tuple]:
-    """``(inputs, outputs, names of the uint16 ones)``."""
-    rows, slots, _, cached, size = sh
-    past, new = [cached, slots - rows, size], [cached, rows, size]
+    """``(inputs, outputs, bytes per element of those that hold codes)``."""
+    rows, slots, _, cached, size = sh[:5]
+    past, archive, new = slots - rows, slots - sh.last, [cached, rows, size]
     ins = [("x", [rows, width]), ("cos", [rows, size]), ("rot", [rows, size])]
     ins.append(("mask", [rows, slots]))
-    ins += [("k", past), ("v", past)] if slots > rows else []
+    if past:
+        ins += [(n, [cached, past, size]) for n in ("k_high", "k_low")]
+    if archive:
+        ins += [(n, [cached, archive * size]) for n in ("v_high", "v_low")]
+    if sh.last > rows:
+        ins.append(("v_recent", [cached, sh.last - rows, size]))
     outs = [("y", [rows, width]), ("k_new", new), ("v_new", new)]
-    return ins, outs, ("k", "v", "k_new", "v_new")
+    names = [n for n, _ in ins[4:]]
+    codes = {n: 1 if n.endswith(("high", "low")) else 2 for n in names}
+    return ins, outs, codes | {"k_new": 2, "v_new": 2}
 
 
-def decoder_attention_values(sh: Shape, w: dict, eps: float, scale: float, x: dict) -> dict:  # fmt: skip
+def cache_inputs(sh: Shape, k: np.ndarray, v: np.ndarray) -> dict:
+    """The cache inputs of ``decoder_attention`` from signed 16-bit codes ``[cached,
+    slots - rows, size]``. Of k the high and low bytes, so that a position is one run of
+    bytes. Of v the high and low bytes of all but the last positions, per segment of a
+    product one run of positions for each column, then the last positions as codes. A
+    model does not depend on the order of the positions but for ``mask``, so a host can
+    move positions from ``v_recent`` to the bytes many at a time."""
+    archive = sh.slots - sh.last
+    out = {}
+    if sh.slots > sh.rows:
+        out |= {"k_high": (k >> 8).astype("i1"), "k_low": k.astype("u1")}
+    if archive:
+        runs = [v[:, i : i + n].swapaxes(1, 2) for i, n in mg.segments(archive)]
+        flat = np.concatenate([r.reshape(sh.cached, -1) for r in runs], 1)
+        out |= {"v_high": (flat >> 8).astype("i1"), "v_low": flat.astype("u1")}
+    if sh.last > sh.rows:
+        out["v_recent"] = v[:, archive:]
+    return {n: np.ascontiguousarray(x) for n, x in out.items()}
+
+
+def decoder_attention_inputs(sh: Shape, x: dict, cal: dict) -> dict:
+    """The contents of the model's inputs for the float32 ones ``x``."""
+    given = {n: a for n, a in x.items() if n not in ("k", "v")}
+    if sh.slots == sh.rows:
+        return given
+    return given | cache_inputs(sh, *(signed_codes(x[t], cal[t]) for t in "kv"))
+
+
+def random_decoder_layer(sh: Shape, width: int, inner: int, massive: int, seed=0):
+    """``(weights, eps, scale, inputs)`` of a layer whose channel ``massive`` is large."""
+    w, eps, scale, x = random_decoder_attention(sh, width, seed)
+    rng = np.random.default_rng([seed, *sh, width, inner])
+    w["gate_up"] = (rng.standard_normal((width, 2 * inner)) / width**0.5).astype("f4")
+    w["down"] = (rng.standard_normal((inner, width)) / inner**0.5).astype("f4")
+    w |= {g: rng.uniform(0.5, 1.5, width).astype("f4") for g in ("g_pre", "g_post")}
+    x["x"][:, massive] = rng.uniform(100, 200, sh.rows)
+    return w, eps, scale, x
+
+
+def _take_out(t: dict, massive: int) -> None:
+    if "c" not in t:
+        t["c"] = t["x"][:, massive].reshape(1, -1)
+        t["x"] = t["x"].copy()
+    t["x"][:, massive] = 0
+
+
+def _projected(t: dict, name: str, w, gain, eps: float, massive) -> None:
+    """``norm(x) @ w`` as ``t[name]``, and its parts for a channel kept apart."""
+    w, gain = np.float64(w), np.float64(gain)
+    c = 0 if massive is None else t["c"].T
+    size = t["x"].shape[-1]
+    rt = np.sqrt((np.square(t["x"]).sum(-1, keepdims=True) + c * c) / size + eps)
+    t[name] = t["x"] / rt * gain @ w
+    if massive is not None:
+        t[name + "_m"], t[name + "_c"] = t[name], c / rt * gain[massive] * w[massive]
+        t[name] = t[name + "_m"] + t[name + "_c"]
+
+
+def _residual(t: dict, d: np.ndarray, massive) -> None:
+    if massive is not None:
+        t["c_y"] = t["c"] + d[:, massive]
+        d = d.copy()
+        d[:, massive] = 0
+    t["y"] = t["x"] + d
+
+
+def calibrate_norm(x: np.ndarray, g, eps: float, c=None) -> dict:
+    """``norm_gen.calibrate``, or for ``rms(more=c)``, a channel ``c [1, rows]`` that is 0
+    in ``x``."""
+    if c is None:
+        return ng.calibrate(x, g, eps)
+    c = c.reshape(-1, 1)
+    t = {"a": x, "c": c, "sq": x * x, "sqc": c * c, "eps": np.array([eps])}
+    t["mean"] = t["sq"].mean(-1, keepdims=True)
+    t["ms"] = t["mean"] + t["sqc"] / x.shape[-1]
+    t["var"] = t["ms"] + eps
+    t["rt"] = np.sqrt(t["var"])
+    t["unit"], t["unitc"] = x / t["rt"], c / t["rt"]
+    if g is not None:
+        t["g"], t["y"] = np.asarray(g, np.float64), t["unit"] * g
+    return {n: ng.minmax16(v) for n, v in t.items()}
+
+
+def mlp_part_values(x: np.ndarray, c, w: dict, eps: float, massive=None) -> dict:
+    """Every tensor of ``mlp_part`` in float64."""
+
+    def norm(v, g, eps=eps):
+        return v / np.sqrt((v * v).mean(-1, keepdims=True) + eps) * g
+
+    t = {"x": np.float64(x)} | ({} if c is None else {"c": np.float64(c)})
+    _projected(t, "both", w["gate_up"], w["g_pre"], eps, massive)
+    gate, t["up"] = np.split(t["both"], 2, -1)
+    t["act"] = ng.silu(gate)
+    t["prod"] = norm(t["act"], 1, TINY) * norm(t["up"], 1, TINY)
+    t["down"] = t["prod"] @ np.float64(w["down"])
+    _residual(t, norm(t["down"], w["g_post"]), massive)
+    return t
+
+
+def decoder_layer_values(sh, w, eps, scale, x, massive) -> dict:
+    """``{"attention": ..., "mlp": ...}``: every tensor in float64. ``x["x"]`` is the whole
+    residual stream."""
+    a = decoder_attention_values(sh, w, eps, scale, x, massive)
+    return {"attention": a, "mlp": mlp_part_values(a["y"], a["c_y"], w, eps, massive)}
+
+
+def calibrate_decoder_layer(sh, w, eps, scale, x, massive) -> dict:
+    a = calibrate_decoder_attention(sh, w, eps, scale, x, massive)
+    t = decoder_layer_values(sh, w, eps, scale, x, massive)["mlp"]
+    m = {n: ng.minmax16(v) for n, v in t.items()}
+    m["norm"] = calibrate_norm(t["x"], w["g_pre"], eps, t["c"])
+    m["gate_unit"] = calibrate_norm(t["act"], None, TINY)
+    m["up_unit"] = calibrate_norm(t["up"], None, TINY) | {"a": m["both"]}
+    m["post"] = calibrate_norm(t["down"], w["g_post"], eps)
+    return fit_sums({"attention": a, "mlp": m})
+
+
+def sum_grid(y, *parts) -> tuple[float, int]:
+    """The grid ``y``, widened as far as the adder of ``parts`` needs."""
+    low, high = -y[1] * y[0], (65535 - y[1]) * y[0]
+    zeros = sum(s * zp for s, zp in parts)
+    low = min(low, (high - zeros) / 2 * (1.01 if high < zeros else 0.99))
+    scale, zp = ng.minmax16(np.array([low, high]))
+    return max(scale, 0.501 * max(s for s, _ in parts)), zp
+
+
+def fit_sums(cal: dict) -> dict:
+    """The adder needs an output step of at least half of each input step, and its offset,
+    in output steps ``zp - (sum of the inputs' zeros)``, must stay under 65536. A sum whose
+    parts cancel may have neither: widen those grids, and all copies of them."""
+    a, m = (dict(cal[half]) for half in ("attention", "mlp"))
+
+    def fit(t: dict, name: str, *parts) -> None:
+        t[name] = sum_grid(t[name], *parts)
+
+    for t, name in ((a, "qkv"), (m, "both")):
+        fit(t, name, t[name + "_m"], t[name + "_c"])
+    for n in ("q", "k"):
+        fit(a, n + "_turned", a[n + "_cos"], a[n + "_sin"])
+        a[n + "_norm"] = a[n + "_norm"] | {"a": a["qkv"]}
+    fit(a, "sm", a["s"], a["mask"])
+    fit(a, "y", a["x"], a["post"]["y"])
+    fit(a, "c_y", a["c"], a["post"]["y"])
+    m["x"], m["c"] = a["y"], a["c_y"]
+    m["norm"] = m["norm"] | {"a": m["x"], "c": m["c"]}
+    m["up_unit"] = m["up_unit"] | {"a": m["both"]}
+    fit(m, "y", m["x"], m["post"]["y"])
+    fit(m, "c_y", m["c"], m["post"]["y"])
+    return {"attention": a, "mlp": m}
+
+
+def merge_calibrations(cals: list[dict]) -> dict:
+    """Grids that cover the ranges of all of ``cals`` (nested alike); for a layer pass the
+    result to ``fit_sums``."""
+    out = {}
+    for name, first in cals[0].items():
+        all_of = [c[name] for c in cals]
+        if isinstance(first, dict):
+            out[name] = merge_calibrations(all_of)
+        elif not any(zp for _, zp in all_of):
+            out[name] = (max(s for s, _ in all_of), 0)
+        else:
+            ends = [((0 - zp) * s, (65535 - zp) * s) for s, zp in all_of]
+            out[name] = ng.minmax16(np.array(ends))
+    return out
+
+
+def decoder_layer_inputs(sh: Shape, x: dict, cal: dict, massive: int) -> dict:
+    """The contents of the model's inputs. ``x["x"]`` is the whole residual stream."""
+    rest = x["x"].copy()
+    rest[:, massive] = 0
+    apart = {"x": rest, "c": np.ascontiguousarray(x["x"][:, massive].reshape(1, -1))}
+    return decoder_attention_inputs(sh, x | apart, cal["attention"])
+
+
+def decoder_layer_model(sh, w, eps, scale, cal, massive, cores=1, ring=0x100000):
+    ins, outs, codes = decoder_layer_io(sh, w["qkv"].shape[0])
+    program = decoder_layer(sh, w, eps, scale, cal, massive)
+    return build(program, ins, outs, cores, codes, ring)
+
+
+def decoder_attention_values(sh: Shape, w: dict, eps: float, scale: float, x: dict, massive=None) -> dict:  # fmt: skip
     """Every tensor of ``decoder_attention`` in float64. ``x["k"]`` and ``x["v"]`` are
-    float caches here."""
-    rows, _, heads, cached, size = sh
+    float caches here. With ``massive`` that channel is taken out of ``x`` (or is ``c``)."""
+    rows, _, heads, cached, size = sh[:5]
     full, half = heads * size, size // 2
     t = {n: np.asarray(v, np.float64) for n, v in x.items()}
 
@@ -1112,7 +1584,9 @@ def decoder_attention_values(sh: Shape, w: dict, eps: float, scale: float, x: di
         return a + b
 
     split = lambda v, n: v.reshape(rows, n, size).swapaxes(0, 1)
-    t["qkv"] = norm(t["x"], w["g_in"]) @ np.float64(w["qkv"])
+    if massive is not None:
+        _take_out(t, massive)
+    _projected(t, "qkv", w["qkv"], w["g_in"], eps, massive)
     t["q0"], t["k0"] = split(t["qkv"][:, :full], heads), split(t["qkv"][:, full : full + cached * size], cached)  # fmt: skip
     t["q"] = turn(norm(t["q0"], w["g_q"]), "q")
     t["k_new"] = turn(norm(t["k0"], w["g_k"]), "k")
@@ -1125,31 +1599,32 @@ def decoder_attention_values(sh: Shape, w: dict, eps: float, scale: float, x: di
     t["w"] = _softmax(t["sm"])
     t["att"] = (t["w"] @ v).swapaxes(0, 1).reshape(rows, full)
     t["o"] = t["att"] @ np.float64(w["o"])
-    t["y"] = t["x"] + norm(t["o"], w["g_out"])
+    _residual(t, norm(t["o"], w["g_out"]), massive)
     return t
 
 
-def calibrate_decoder_attention(sh, w, eps, scale, x) -> dict:
-    t = decoder_attention_values(sh, w, eps, scale, x)
+def calibrate_decoder_attention(sh, w, eps, scale, x, massive=None) -> dict:
+    t = decoder_attention_values(sh, w, eps, scale, x, massive)
     cal = {n: ng.minmax16(v) for n, v in t.items()}
     cal |= {n: (float(np.abs(t[n]).max()) / 32767.5, 0) for n in "qkv"}
     cal["w"] = (float(t["w"].max()) / 65535, 0)
-    for name, of, g in (("norm", "x", "g_in"), ("q_norm", "q0", "g_q"), ("k_norm", "k0", "g_k"), ("post", "o", "g_out")):  # fmt: skip
+    for name, of, g in (("q_norm", "q0", "g_q"), ("k_norm", "k0", "g_k"), ("post", "o", "g_out")):  # fmt: skip
         cal[name] = ng.calibrate(t[of], w[g], eps)
+    cal["norm"] = calibrate_norm(t["x"], w["g_in"], eps, t.get("c"))
     # q and k are parts of one tensor, so their norms read its grid
     cal["q_norm"]["a"] = cal["k_norm"]["a"] = cal["qkv"]
     return cal
 
 
 def decoder_attention_model(sh, w, eps, scale, cal, cores=1, ring=0xC0000):
-    ins, outs, u16 = decoder_attention_io(sh, w["qkv"].shape[0])
+    ins, outs, codes = decoder_attention_io(sh, w["qkv"].shape[0])
     program = decoder_attention(sh, w, eps, scale, cal)
-    return build(program, ins, outs, cores, u16, ring)
+    return build(program, ins, outs, cores, codes, ring)
 
 
 def random_decoder_attention(sh: Shape, width: int, seed: int = 0):
     """``(weights, eps, scale, inputs)`` with a causal mask."""
-    rows, slots, heads, cached, size = sh
+    rows, slots, heads, cached, size = sh[:5]
     rng, full = np.random.default_rng([seed, *sh, width]), heads * size
     outs = full + 2 * cached * size
     w = {
@@ -1168,6 +1643,68 @@ def random_decoder_attention(sh: Shape, width: int, seed: int = 0):
     if slots > rows:
         x |= {n: rng.standard_normal((cached, slots - rows, size)) for n in "kv"}
     return w, 1e-5, float(np.float32(size**-0.5)), {n: v.astype("f4") for n, v in x.items()}  # fmt: skip
+
+
+def mlp_part(w: dict, eps: float, cal: dict, massive=None):
+    """The MLP half of PLaMo 3's layer, a function of a ``Program``, the residual stream and
+    the channel kept apart: ``x + norm(down(unit(silu(gate)) * unit(up)))``, where ``unit``
+    is a norm without a factor. The last norm undoes it; it keeps the products of all rows
+    in one range. ``w``: ``gate_up``, ``down``, ``g_pre``, ``g_post``."""
+    half = w["gate_up"].shape[1] // 2
+
+    def part(p: Program, x: Codes, c) -> tuple:
+        if massive is None:
+            n, apart, gain = p.rms(x, w["g_pre"], eps, cal["norm"]), None, None
+        else:
+            n, apart = p.rms(x, w["g_pre"], eps, cal["norm"], more=c)
+            gain = w["g_pre"][massive]
+        both = _project(p, n, apart, w["gate_up"], gain, massive, cal, "both")
+        gate, up = both.columns(0, half), both.columns(half, half)
+        gate = p.silu(gate, cal["act"], into=gate)
+        gate = p.rms(gate, None, TINY, cal["gate_unit"], into=gate)
+        up = p.rms(up, None, TINY, cal["up_unit"], into=up)
+        d = p.linear(p.mul(gate, up, cal["prod"], into=gate), w["down"], cal["down"])
+        d = p.rms(d, w["g_post"], eps, cal["post"], into=d)
+        if massive is not None:
+            c = p.add(c, p.column(d, massive), cal["c_y"], into=c)
+        return p.add(x, d, cal["y"], into=x), c
+
+    return part
+
+
+TINY = 1e-12  # epsilon of a norm that only sets the range
+
+
+def decoder_layer(
+    sh: Shape, w: dict, eps: float, scale: float, cal: dict, massive: int
+):
+    """A whole layer of PLaMo 3 as a program for ``build``. ``w``: the weights of both
+    halves. ``cal``: ``calibrate_decoder_layer``. ``massive``: the channel of the residual
+    stream whose values are far larger than the others', kept apart from them.
+
+    Inputs and outputs are those of ``decoder_attention``, and ``c [1, rows]`` and ``c_y``,
+    the massive channel. It must be 0 in ``x`` and is 0 in ``y``."""
+    first = attention_part(sh, w, eps, scale, cal["attention"], massive)
+    second = mlp_part(w, eps, cal["mlp"], massive)
+
+    def program(p: Program) -> None:
+        marks = p.mem.at, p.mem.scratch
+        x, c = first(p)
+        p.release(marks, wait_for_copies=True)
+        if p.share(sh.rows)[1]:  # what is left of the first half, to its start
+            c = p.copy(c, p.mine(sh.rows, c.cal))
+        p.free_after(x)
+        x, c = second(p, x, c)
+        p.store("y", x)
+        p.store("c_y", c, p.share(sh.rows)[0])
+
+    return program
+
+
+def decoder_layer_io(sh: Shape, width: int) -> tuple[list, list, dict]:
+    ins, outs, codes = decoder_attention_io(sh, width)
+    c = [1, sh.rows]
+    return [ins[0], ("c", c), *ins[1:]], [outs[0], ("c_y", c), *outs[1:]], codes
 
 
 def mlp(rows: int, w_in, w_out, g_in, g_out, eps: float, cal: dict):

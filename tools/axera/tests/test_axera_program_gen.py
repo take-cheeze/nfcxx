@@ -26,10 +26,12 @@ class Joined(Machine):
     """The engine model of the MatMul test, with the main engine's jobs of the norm test
     and the matrix engines' jobs of the linear layers."""
 
-    def __init__(self, qs, par, inputs, out_shape, cores=1, more=()):
-        """``more``: the shapes of further outputs, of 16-bit codes."""
+    def __init__(self, qs, par, inputs, out_shape, cores=1, more=(), types=None):
+        """``more``: the shapes of further outputs, of 16-bit codes but for ``types``."""
         super().__init__(qs, par, inputs, out_shape, cores)
-        self.io += [np.zeros(2 * int(np.prod(s)), np.uint8) for s in more]
+        types = types or ["<i2"] * len(more)
+        self.types = types
+        self.io += [np.zeros(int(t[2]) * int(np.prod(s)), np.uint8) for s, t in zip(more, types)]  # fmt: skip
         self.more = more
         self.wrote_io = [np.zeros(x.size, int) for x in self.io]
 
@@ -37,7 +39,8 @@ class Joined(Machine):
         y = super().run(order)
         first = self.out + 1
         assert all((n == 1).all() for n in self.wrote_io[first:])
-        codes = [x.view("<i2").reshape(s) for x, s in zip(self.io[first:], self.more, strict=True)]  # fmt: skip
+        parts = zip(self.io[first:], self.more, self.types, strict=True)
+        codes = [x.view(t).reshape(s) for x, s, t in parts]
         return (y, *codes) if codes else y
 
     # -- main engine
@@ -59,7 +62,8 @@ class Joined(Machine):
         buf, start = self.io_at(e, slot, seen)
         i = self._index(start, data.shape[1], [(stride, more)])
         buf[i] = data
-        self.written[i] += 1
+        which = (slot - 1) // 2
+        (self.written if which == self.out else self.wrote_io[which])[i] += 1
 
     def main(self, e, r):
         self.busy = e
@@ -183,7 +187,9 @@ def program(case, cores=1, codes=False):
     x, scale = pg.random_inputs(np.random.default_rng(case), *case)
     cal, io = pg.calibrate(x, scale), pg.attention_io(*case)
     attention = pg.attention(*case, scale, cal, codes)
-    qs, par = pg.compile_queues(attention, *io, cores, "kv" if codes else ())
+    qs, par = pg.compile_queues(
+        attention, *io, cores, dict.fromkeys("kv", 2) if codes else None
+    )
     given = x | ({t: pg.signed_codes(x[t], cal[t]) for t in "kv"} if codes else {})
     return qs, par, [given[t] for t, _ in io[0]], pg.simulate(x, scale, cal), cal
 
@@ -301,6 +307,9 @@ LAYERS = [  # Shape, width of the residual stream
     (pg.Shape(5, 128, 4, 4, 64), 640),
     (pg.Shape(16, 16, 6, 3, 32), 100),
     (pg.Shape(32, 304, 16, 4, 64), 256),
+    (pg.Shape(1, 1200, 16, 4, 32), 96),  # planes of v in two segments
+    (pg.Shape(3, 160, 8, 2, 64, recent=32), 96),
+    (pg.Shape(16, 96, 5, 5, 32, recent=16), 96),  # no recent past
 ]
 
 
@@ -314,10 +323,10 @@ def test_decoder_attention_computes_without_races(sh, width, cores):
         rounded[name] = ((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T
     cal = pg.calibrate_decoder_attention(sh, w, eps, scale, x)
     want = pg.decoder_attention_values(sh, rounded, eps, scale, x)
-    ins, outs, u16 = pg.decoder_attention_io(sh, width)
+    ins, outs, codes = pg.decoder_attention_io(sh, width)
     program = pg.decoder_attention(sh, w, eps, scale, cal)
-    qs, par = pg.compile_queues(program, ins, outs, cores, u16, 0x40000)
-    given = x | {t: pg.signed_codes(x[t], cal[t]) for t in "kv" if t in x}
+    qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x40000)
+    given = pg.decoder_attention_inputs(sh, x, cal)
     engines = list(range(len(qs)))
     mixed = np.random.default_rng(width).permutation(engines).tolist()
     error = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
@@ -348,8 +357,118 @@ def test_fetch_into_memory_that_was_used_before(rows):
     rng = np.random.default_rng(rows)
     a = rng.uniform(0, 1, shape).astype("f4")
     b = rng.integers(0, 65536, shape).astype("<u2")
-    qs, par = pg.compile_queues(program, ins, outs, 1, ("b",))
+    qs, par = pg.compile_queues(program, ins, outs, 1, {"b": 2})
     engines = list(range(len(qs)))
     for order in (engines, engines[::-1]):
         got = Joined(qs, par, [a, b], shape).run(order)
         assert np.abs(got - np.float64(a) ** 2).max() < 1e-4
+
+
+@pytest.mark.parametrize("inputs", [7, 8, 15])
+def test_no_job_reads_the_offset_of_every_eighth_tensor(inputs):
+    """The card stops at a program that does; the engine model knows nothing of it."""
+    ins = [(f"a{i:02}", [16, 16]) for i in range(inputs)]
+
+    def program(p):
+        p.store("y", p.load(ins[-1][0], (16, 16), (1e-3, 0), kind=pg.UNSIGNED))
+
+    qs, _ = pg.compile_queues(program, ins, [("y", [16, 16])])
+    slots = [r[3] for q in qs for r in q if r[0] == 0xA8 and r[2] == 0x3D0]
+    assert slots and not any(s and s % 16 == 0 for s in slots)
+
+
+def rounded_layer(w, massive):
+    """The weights as the 8-bit tables hold them; the row of ``massive`` is exact."""
+    out = dict(w)
+    for name in ("qkv", "o", "gate_up", "down"):
+        rest = w[name].copy()
+        if name in ("qkv", "gate_up"):
+            rest[massive] = 0
+        codes, s_w = le.weight_codes(rest)
+        out[name] = ((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T
+        if name in ("qkv", "gate_up"):
+            out[name][massive] = w[name][massive]
+    return out
+
+
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize("sh, width, inner, massive", [
+    (pg.Shape(1, 64, 4, 2, 32), 96, 592, 0),
+    (pg.Shape(5, 624, 8, 4, 32), 640, 608, 380),
+    (pg.Shape(32, 96, 6, 3, 64), 592, 624, 591),
+])  # fmt: skip
+def test_decoder_layer_computes_without_races(sh, width, inner, massive, cores):
+    w, eps, scale, x = pg.random_decoder_layer(sh, width, inner, massive)
+    cal = pg.calibrate_decoder_layer(sh, w, eps, scale, x, massive)
+    want = pg.decoder_layer_values(sh, rounded_layer(w, massive), eps, scale, x, massive)  # fmt: skip
+    ins, outs, codes = pg.decoder_layer_io(sh, width)
+    program = pg.decoder_layer(sh, w, eps, scale, cal, massive)
+    qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x80000)
+    given = pg.decoder_layer_inputs(sh, x, cal, massive)
+    engines = list(range(len(qs)))
+    mixed = np.random.default_rng(width).permutation(engines).tolist()
+    error = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
+    for order in (engines, engines[::-1], mixed):
+        m = Joined(qs, par, [given[t] for t, _ in ins], (sh.rows, width), cores, [s for n, s in outs[1:]], ["<f4" if n not in codes else "<i2" for n, _ in outs[1:]])  # fmt: skip
+        y, c, k, v = m.run(order)
+        assert error(y, want["mlp"]["y"]) < 5e-3
+        # 0 but for the rounding of two sums
+        assert np.abs(y[:, massive]).max() <= 2.1 * cal["mlp"]["y"][0]
+        assert error(c, want["mlp"]["c_y"]) < 1e-3
+        assert error(k * cal["attention"]["k"][0], want["attention"]["k_new"]) < 5e-3
+        assert error(v * cal["attention"]["v"][0], want["attention"]["v_new"]) < 5e-3
+
+
+@pytest.mark.parametrize("rows", [2, 5, 40])
+def test_norm_of_columns(rows):
+    """Each half of a tensor, in place: rows with gaps between them."""
+    x = np.random.default_rng(rows).standard_normal((rows, 1280)).astype("f4")
+    x *= np.linspace(1, 2, rows, dtype="f4")[:, None]
+    halves = np.split(np.float64(x), 2, -1)
+    want = np.concatenate([v / np.sqrt((v * v).mean(-1, keepdims=True)) for v in halves], -1)  # fmt: skip
+    grid = ng.minmax16(x)
+    own = {"a": grid, "unit": ng.minmax16(want)}
+    cals = [pg.calibrate_norm(v, None, pg.TINY) | own for v in halves]
+
+    def program(p):
+        a = p.load("x", x.shape, grid, kind=pg.UNSIGNED, shared=True)
+        for i, cal in enumerate(cals):
+            half = a.columns(640 * i, 640)
+            p.rms(half, None, pg.TINY, cal, into=half)
+        p.store("y", a._replace(scale=cal["unit"][0], zp=cal["unit"][1]))
+
+    io = [("x", list(x.shape))], [("y", list(x.shape))]
+    for cores in (1, 3):
+        qs, par = pg.compile_queues(program, *io, cores)
+        y = Joined(qs, par, [x], x.shape, cores).run(list(range(len(qs))))
+        assert np.abs(y - want).max() < 2e-3
+
+
+def test_sum_whose_parts_cancel():
+    """Grids with zeros far from the middle, whose adder offset would not fit."""
+    rng = np.random.default_rng(0)
+    a = rng.uniform(-14, 24, (4, 256)).astype("f4")
+    b = np.where(rng.random(a.shape) < 0.5, 0, -a + rng.uniform(-1, 1, a.shape))
+    b = b.astype("f4")
+    b[0, 0], a[0, 0] = -78, 0
+    want = np.float64(a) + b
+    grids = [ng.minmax16(v) for v in (a, b)]
+    shown = (6.7e-4, 23000)  # -15.4 to 28.5
+
+    def model(cal_y):
+        def program(p):
+            x, y = (
+                p.load(n, a.shape, g, kind=pg.UNSIGNED, shared=True)
+                for n, g in zip("ab", grids, strict=True)
+            )
+            p.store("y", p.add(x, y, cal_y))
+
+        shape = list(a.shape)
+        return pg.compile_queues(program, [("a", shape), ("b", shape)], [("y", shape)])
+
+    with pytest.raises(ValueError, match="offset|half an input"):
+        model(shown)
+    cal_y = pg.sum_grid(shown, *grids)
+    y = Joined(*model(cal_y), [a, b], a.shape).run([0, 1, 2, 3, 4])
+    low, high = -cal_y[1] * cal_y[0], (65535 - cal_y[1]) * cal_y[0]
+    assert np.abs(y - np.clip(want, low, high)).max() < 3 * cal_y[0]

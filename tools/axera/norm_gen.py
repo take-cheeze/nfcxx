@@ -440,7 +440,7 @@ class Main(Queue):
         core |= {0x1A90: zp_a, 0x1AD0: 0, 0x1B10: zp_y}
         core |= _fill(0xF50, 0xFC0, lane) | _zero(0xFD0, 0x1040)
         one = {0x4E0: 1, 0xA50: 0x680000, 0xAD0: r16(k) - 1}
-        if whole(k, rows):
+        if whole(k, rows) and (rows == 1 or stride == 2 * r16(k)):  # no gaps
             one |= {0x4E0: 2 * rows - 1, 0xAD0: (rows - 1) << 18 | (r16(k) - 1)}
             self._two(a, b, dst, core, k * rows, 1, 0, 0, one)
         else:
@@ -1037,6 +1037,8 @@ def flat_queues(
     end, shared = {}, {}
     if live:
         (s_a, z_a), (s_b, z_b), (s_y, z_y) = (cal[t] for t in "aby")
+        if abs(z_y - (s_a * z_a + s_b * z_b) / s_y) >= 65535:
+            raise ValueError("the offset of the add does not fit 32 bits")
         offset = gs.add_offset(s_a, s_b, s_y, z_a, z_b, z_y)
     if table:
         act = cal | ({"act": cal["y"]} if op == "Silu" else {})
@@ -1224,12 +1226,14 @@ def silu_table(cal: dict, segments=None) -> tuple:
     return values.astype(int).tolist(), list(starts), list(scales)
 
 
-def wrap(qs, par: bytes, inputs, output, cores: int, u16=()) -> onnx.ModelProto:
+def wrap(qs, par: bytes, inputs, output, cores: int, codes=None) -> onnx.ModelProto:
     """The compiled model around the queues; float32 inputs and outputs (``output``: one
-    ``(name, shape)`` or a list in IO order). ``u16``: names of tensors of 16-bit codes."""
+    ``(name, shape)`` or a list in IO order). ``codes``: bytes per element (1
+    or 2) of the tensors that are not float32."""
+    codes = codes or {}
     outputs = output if isinstance(output, list) else [output]
     segs = [lg.segment_bytes(q) for q in qs]
-    size = lambda t: (n := t[0], (2 if n in u16 else 4) * int(np.prod(t[1])))
+    size = lambda t: (n := t[0], codes.get(n, 4) * int(np.prod(t[1])))
     ins, outs, syms = gs.io_tables(
         [size(t) for t in inputs], [size(t) for t in outputs], len(par)
     )
@@ -1260,7 +1264,10 @@ def wrap(qs, par: bytes, inputs, output, cores: int, u16=()) -> onnx.ModelProto:
         neu_name="subgraph_npu_0",
         npu_graph_info=json.dumps(info),
         outputs_info=json.dumps(
-            {n: ["U16" if n in u16 else "FP32", list(s)] for n, s in outputs}
+            {
+                n: [{1: "U8", 2: "U16", 4: "FP32"}[codes.get(n, 4)], list(s)]
+                for n, s in outputs
+            }
         ),
         version=1,
     )
@@ -1271,7 +1278,8 @@ def wrap(qs, par: bytes, inputs, output, cores: int, u16=()) -> onnx.ModelProto:
         return t
 
     vi, u8t = helper.make_tensor_value_info, TensorProto.UINT8
-    io = lambda n, s: vi(n, TensorProto.UINT16 if n in u16 else TensorProto.FLOAT, s)
+    dtype = {1: TensorProto.UINT8, 2: TensorProto.UINT16, 4: TensorProto.FLOAT}
+    io = lambda n, s: vi(n, dtype[codes.get(n, 4)], s)
     io_in = [io(n, s) for n, s in sorted(inputs)]
     graph = helper.make_graph(
         [node],
