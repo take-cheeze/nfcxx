@@ -82,7 +82,7 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
 cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
-   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$tree/src/"
+   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
 # patched: the file has edits already, and these go on top of them
@@ -407,6 +407,10 @@ edit.call("decls.c", [
   }
 
 C
+# a byte of a narrow string or character constant that is not UTF-8 is itself, as in gcc (strings of EUC-JP or Latin-1 text)
+edit.call("literals.c", [
+  [/        conv_line_loc_to_source_pos\(lptr, &error_position\);\n        diagnostic\(state->warn_on_invalid_conversion \? es_warning\n *: es_discretionary_error,\n *ec_bad_multibyte_char\);\n        lptr \+= \(a_ptrdiff\)numch - 1;\n        targ_ch = '\?';\n/,
+   "        state->remaining_char_count = numch - 1;\n", 1]])
 # GCC's nested functions in C (be/nfcxx_nested.h): a function body in a block, and the variables around it in that body
 nest = %(#include "nfcxx_nested.h"\n)
 edit.call("decls.c", [
@@ -653,6 +657,79 @@ edit.call("lower_name.c", [
    "                    con->variant.aggregate.last_constant->kind ==\n                                               (a_constant_repr_kind)ck_float);\n" \
    "    *real = con->variant.aggregate.first_constant->variant.float_value;\n    *imag = con->variant.aggregate.last_constant->variant.float_value;\n",
    "    *real = nfcxx_cint_part(con->variant.aggregate.first_constant);\n    *imag = nfcxx_cint_part(con->variant.aggregate.last_constant);\n", 1]])
+# (the length of a literal, for the literals.c edit above: the bytes of a character that is not UTF-8 are all kept)
+edit.call("lexical.c", [
+  ["        if (err) {\n          /* conv_string_literal will replace an erroneous multibyte\n",
+   "        if (err && literal_kind != SCLK_ORDINARY_LITERAL && literal_kind != SCLK_UTF8_LITERAL) {\n" \
+   "          /* conv_string_literal will replace an erroneous multibyte\n", 1]], patched: true)
+# __PRETTY_FUNCTION__ in GCC's words (be/nfcxx_pretty.h): the types, and a parameter pack as `E ...V = {A, B}`
+pretty = %(#include "nfcxx_pretty.h"\n)
+# (an enum of a class template that is declared and not defined has no enumerators to instantiate: it is an assertion there)
+edit.call("templates.c", [
+  ["    if (!enum_sym->variant.enumeration.extra_info->instantiated) {\n      instantiate_template_enum(enum_type);\n",
+   "    if (!enum_sym->variant.enumeration.extra_info->instantiated &&\n" \
+   "        !(nfcxx_enum_undefined(enum_sym->variant.enumeration.extra_info->template_sym))) {\n      instantiate_template_enum(enum_type);\n", 1],
+  [/^void instantiate_template_enum_if_needed\(/,
+   "static a_boolean nfcxx_enum_undefined(a_symbol_ptr template_sym)\n{\n" \
+   "  a_template_cache_ptr cache = template_sym == NULL ? NULL : cache_for_template(template_sym->variant.enumeration.extra_info->template_info);\n" \
+   "  return cache == NULL || cache->tokens.is_empty();\n}\n\nvoid instantiate_template_enum_if_needed(", 1]], patched: true)
+edit.call("il_to_str.c", [
+  [/^void form_a_template_arg\(/, "#{pretty}extern \"C\" { int nfcxx_gcc_text; }\n\
+static a_boolean is_enum_constant_equivalent(a_constant_ptr constant, a_constant_ptr *equiv_constant);\n\
+/* A template argument of enum type that is the value of an enumerator, however it was computed (a cast, an alias, E{}), is its name. */\n\
+static a_boolean nfcxx_gcc_enumerator(a_constant_ptr con, an_il_to_str_output_control_block_ptr octl)\n\
+{\n\
+  a_constant_ptr name = NULL;\n\
+  if (!nfcxx_gcc_text || con->kind != (a_constant_repr_kind)ck_integer || !is_enum_type(con->type)) return FALSE;\n\
+  if (!is_enum_constant_equivalent(con, &name)) return FALSE;\n\
+  form_name(&name->source_corresp, iek_constant, octl);\n\
+  return TRUE;\n\
+}\n\nvoid form_a_template_arg(", 1],
+  ["            form_constant(con, need_parens, octl);\n            con->implicit_cast = saved_implicit_cast;\n",
+   "            if (!nfcxx_gcc_enumerator(con, octl)) form_constant(con, need_parens, octl);\n            con->implicit_cast = saved_implicit_cast;\n", 1],
+  ["    default:                    p = \"**BAD-INT-KIND**\";\n  }  /* switch */\n",
+   "    default:                    p = \"**BAD-INT-KIND**\";\n  }  /* switch */\n  if (nfcxx_gcc_text) p = nfcxx_gcc_int_name(p);\n", 1],
+  ["  if (esp == NULL || esp->throw_any || esp->indeterminate) {\n    /* Nothing to output. */\n",
+   "  if (esp == NULL || esp->throw_any || esp->indeterminate || nfcxx_gcc_text) {\n    /* Nothing to output. */\n", 1],
+  ["  if (!octl->part_of_ud_literal) {\n    /* Put out a suffix if needed.", "  if (!octl->part_of_ud_literal && !nfcxx_gcc_text) {\n    /* Put out a suffix if needed.", 1],
+  ["    }  /* if */\n    octl->output_str(\">\", octl);\n    if (octl->gen_compilable_code) {\n",
+   "    }  /* if */\n    if (nfcxx_gcc_text && pos_in_temp_text_buffer > 0 && temp_text_buffer[pos_in_temp_text_buffer - 1] == '>') octl->output_str(\" \", octl);\n" \
+   "    octl->output_str(\">\", octl);\n    if (octl->gen_compilable_code) {\n", 1],
+  ["    is_negative = TRUE;\n    output_optional_open_paren(&need_parens, &need_negative_close_paren, octl);\n",
+   "    is_negative = TRUE;\n    if (!nfcxx_gcc_text) output_optional_open_paren(&need_parens, &need_negative_close_paren, octl);\n", 1],
+  ["  if (tap->is_pack || tap->has_pack_ellipsis) octl->output_str", "  if (!nfcxx_gcc_text && (tap->is_pack || tap->has_pack_ellipsis)) octl->output_str", 1]], patched: true)
+edit.call("expr.c", [
+  [%(#include "statements.h"\n), %(#include "statements.h"\n#{pretty}), 1],
+  ["  begin_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n  for (; tap != NULL; advance_to_next_template_arg(&tpp, &tap)) {\n    a_type_ptr        param_constant_type = NULL;\n",
+   "  if (nfcxx_gcc_text) begin_special_variadic_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n" \
+   "  else begin_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n" \
+   "  for (; tap != NULL; nfcxx_gcc_text ? special_variadic_advance_to_next_template_arg(&tpp, &tap) : advance_to_next_template_arg(&tpp, &tap)) {\n" \
+   "    a_type_ptr        param_constant_type = NULL;\n    a_boolean         nfcxx_pack = nfcxx_gcc_text && tap->kind == (a_templ_arg_kind)tak_start_of_pack_expansion;\n", 1],
+  # (during an instantiation the parameter's symbol is the argument; the parameter's own constant has the declared type)
+  ["      param_constant_type = tpp->param_symbol->variant.constant->type;\n",
+   "      param_constant_type = nfcxx_gcc_text && tpp->variant.constant.ptr != NULL ? tpp->variant.constant.ptr->type\n" \
+   "                                                                               : tpp->param_symbol->variant.constant->type;\n", 1],
+  ["    put_str_to_temp_text_buffer(param_name);\n    if (param_constant_type != NULL) {\n",
+   "    if (nfcxx_pack && param_constant_type != NULL) put_str_to_temp_text_buffer(\"...\");\n" \
+   "    put_str_to_temp_text_buffer(param_name);\n    if (param_constant_type != NULL) {\n", 1],
+  ["    put_str_to_temp_text_buffer(\" = \");\n    form_a_template_arg(tap, octl);\n",
+   "    put_str_to_temp_text_buffer(\" = \");\n    if (nfcxx_pack) {\n      a_template_arg_ptr element = tap->next;\n      put_ch_to_temp_text_buffer('{');\n" \
+   "      for (; element != NULL && element->is_pack_element; element = element->next) {\n" \
+   "        if (element != tap->next) put_str_to_temp_text_buffer(\", \");\n        form_a_template_arg(element, octl);\n      }\n" \
+   "      put_ch_to_temp_text_buffer('}');\n      continue;\n    }\n    form_a_template_arg(tap, octl);\n", 1],
+  # (a scoped enum of a class template has its enumerators once they are needed: here, for their names)
+  ["  clear_il_to_str_output_control_block(&octl);\n  octl.output_str = put_str_to_temp_text_buffer_octl;\n  octl.suppress_typedefs = TRUE;\n  pos_in_temp_text_buffer = 0;\n",
+   "  if (gpp_mode && !clang_mode) {\n    a_template_arg_ptr arg;\n" \
+   "    for (arg = rp->template_arg_list; arg != NULL; arg = arg->next) {\n" \
+   "      if (arg->kind == (a_templ_arg_kind)tak_nontype && arg->variant.constant != NULL && is_enum_type(arg->variant.constant->type)) {\n" \
+   "        instantiate_template_enum_if_needed(skip_typerefs(arg->variant.constant->type));\n      }\n    }\n  }\n" \
+   "  clear_il_to_str_output_control_block(&octl);\n  octl.output_str = put_str_to_temp_text_buffer_octl;\n  octl.suppress_typedefs = TRUE;\n  pos_in_temp_text_buffer = 0;\n" \
+   "  nfcxx_gcc_text = gpp_mode && !clang_mode;\n", 1],
+  ["    if (rp->is_declared_constexpr) {\n      put_str_to_temp_text_buffer(\"constexpr \");\n",
+   "    if (rp->is_consteval) {\n      put_str_to_temp_text_buffer(\"consteval \");\n    } else if (rp->is_declared_constexpr) {\n      put_str_to_temp_text_buffer(\"constexpr \");\n", 1],
+  ["  put_ch_to_temp_text_buffer('\\0');\n  return temp_text_buffer;\n}  /* get_pretty_function_name */\n",
+   "  put_ch_to_temp_text_buffer('\\0');\n  if (nfcxx_gcc_text) {\n    nfcxx_gcc_pointers(temp_text_buffer);\n" \
+   "    pos_in_temp_text_buffer = strlen(temp_text_buffer) + 1;\n    nfcxx_gcc_text = 0;\n  }\n  return temp_text_buffer;\n}  /* get_pretty_function_name */\n", 1]], patched: true)
 edit.call("lower_c99.c", [
   [%(#include "exprutil.h"\n), %(#include "exprutil.h"\n#{cint}), 1],
   ["      if (vla_enabled && is_vla_type(type_pointed_to(expr->type))) {\n", # `int += pointer`
