@@ -1432,6 +1432,380 @@ void unused(Fn &f) {
   }
 }
 
+// Hoist loop-invariant Loads from the header of a write-free loop into its
+// single unconditional preheader. Only header loads are moved, so a 0-trip loop
+// never executes a load it would not already have executed.
+static bool hoist_loads(Fn &f) {
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  std::vector<int32_t> mark(f.blk.size(), -1), work, body;
+  bool any = false;
+  for (size_t oi = f.order.size(); oi-- > 0;) {
+    int32_t h = f.order[oi];
+    Blk &hb = f.blk[h];
+    if (hb.loop != h || hb.wide || hb.eh >= 0) continue;
+    int32_t pre = -1, npre = 0;
+    work.clear();
+    for (int32_t p : hb.pred) {
+      if (dom(h, p)) work.push_back(p);
+      else pre = p, npre++;
+    }
+    if (work.empty() || npre != 1 || f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0) continue;
+    body.clear();
+    mark[h] = h;
+    body.push_back(h);
+    while (!work.empty()) {
+      int32_t b = work.back();
+      work.pop_back();
+      if (mark[b] == h) continue;
+      mark[b] = h;
+      body.push_back(b);
+      for (int32_t p : f.blk[b].pred) work.push_back(p);
+    }
+    auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+    bool writes = false;
+    for (int32_t b : body) {
+      for (const Ins &i : f.blk[b].ins) {
+        switch (i.op) {
+          case Store: case Blit: case Call: case Xadd: case Cmpxchg0: case Cmpxchg1:
+          case Maskstore: case Vload: case Vastart: case Alloc:
+            writes = true;
+            break;
+          default: break;
+        }
+        if (writes) break;
+      }
+      if (writes) break;
+    }
+    if (writes) continue;
+    for (Ins &i : hb.ins) {
+      if (i.op != Load) continue;
+      if (i.a > 0 && inloop(f.tmp[i.a].blk)) continue;
+      f.blk[pre].ins.push_back(i);
+      f.tmp[i.to].blk = pre;
+      i.op = Nop;
+      any = true;
+    }
+  }
+  return any;
+}
+
+// Induction variable strength reduction + end-pointer comparison for counted
+// loops `for (int i = 0; i < n; i++)` on 64-bit targets. Turns repeated
+// `base + extsw(i) * sc` into a pointer phi `p += sc` and replaces `i < n`
+// with `p < base + max(n, 0) * sc` when `i` has no other uses.
+static bool ivsr(Fn &f, const Options &opt) {
+  if (opt.words()) return false;
+  count_uses(f);
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  std::vector<int32_t> mark(f.blk.size(), -1), work, body;
+  bool any = false;
+
+  for (size_t oi = f.order.size(); oi-- > 0;) {
+    int32_t h = f.order[oi];
+    Blk &hb = f.blk[h];
+    if (hb.loop != h || hb.wide || hb.eh >= 0 || hb.jt != Jnz) continue;
+
+    int32_t pre = -1, npre = 0, latch = -1, nlatch = 0;
+    for (int32_t p : hb.pred) {
+      if (dom(h, p)) latch = p, nlatch++;
+      else pre = p, npre++;
+    }
+    if (npre != 1 || nlatch != 1 || latch == h) continue;
+    if (f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0) continue;
+    if (f.blk[latch].jt != Jjmp || f.blk[latch].s1 != h || f.blk[latch].eh >= 0) continue;
+
+    // Collect natural loop body
+    body.clear();
+    mark[h] = h;
+    body.push_back(h);
+    work.clear();
+    work.push_back(latch);
+    while (!work.empty()) {
+      int32_t b = work.back();
+      work.pop_back();
+      if (mark[b] == h) continue;
+      mark[b] = h;
+      body.push_back(b);
+      for (int32_t p : f.blk[b].pred) work.push_back(p);
+    }
+    auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+
+    bool hascall = false;
+    for (int32_t b : body)
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Call) { hascall = true; break; }
+    if (hascall) continue;
+
+    // Find header Cmp(CcL, W, iv, bound) feeding hb.jarg
+    int hcmp_idx = -1;
+    for (size_t j = 0; j < hb.ins.size(); j++)
+      if (hb.ins[j].op == Cmp && hb.ins[j].to == hb.jarg && hb.ins[j].cc == CcL && hb.ins[j].acls == W && f.tmp[hb.ins[j].to].nuse == 1) {
+        hcmp_idx = (int)j;
+        break;
+      }
+    if (hcmp_idx < 0 || hb.ins[hcmp_idx].a <= 0) continue;
+    Ref iv = hb.ins[hcmp_idx].a, bound = hb.ins[hcmp_idx].b;
+    if (bound > 0 && inloop(f.tmp[bound].blk)) continue;
+
+    // Verify iv is a header phi: iv = phi(pre: 0, latch: iv_next) with iv_next = Add(iv, 1)
+    int iv_phi_idx = -1;
+    Ref iv_next = 0;
+    for (size_t pi = 0; pi < hb.phi.size(); pi++) {
+      const Phi &p = hb.phi[pi];
+      if (p.to != iv || p.cls != W || p.blk.size() != 2) continue;
+      Ref init = 0, lat = 0;
+      for (size_t a = 0; a < 2; a++) {
+        if (p.blk[a] == pre) init = p.arg[a];
+        else if (p.blk[a] == latch) lat = p.arg[a];
+      }
+      if (init < 0 && f.isnum(init) && f.num(init) == 0 && lat > 0) {
+        iv_phi_idx = (int)pi;
+        iv_next = lat;
+      }
+      break;
+    }
+    if (iv_phi_idx < 0) continue;
+    int32_t inc_blk = f.tmp[iv_next].blk, inc_idx = f.tmp[iv_next].ins;
+    if (!inloop(inc_blk) || inc_idx < 0 || !dom(inc_blk, latch)) continue;
+    const Ins &inc_chk = f.blk[inc_blk].ins[inc_idx];
+    if (inc_chk.op != Add || inc_chk.cls != W) continue;
+    if (!((inc_chk.a == iv && f.isnum(inc_chk.b) && f.num(inc_chk.b) == 1) ||
+          (inc_chk.b == iv && f.isnum(inc_chk.a) && f.num(inc_chk.a) == 1))) continue;
+
+    // Helper: check whether Ref r is used outside the loop
+    auto used_outside = [&](Ref r) {
+      for (int32_t bi : f.order) {
+        if (inloop(bi)) continue;
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) return true;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r || i.b == r || ((i.op == Select || i.op == Maskstore) && i.aux == r)) return true;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) return true;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) return true;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) return true;
+      }
+      return false;
+    };
+
+    // Match address expressions `Add(base, scale(extsw(iv)))` inside the loop
+    auto match_scaled_iv = [&](Ref r, int64_t &sc) -> bool {
+      if (r <= 0 || !inloop(f.tmp[r].blk) || f.tmp[r].ins < 0) return false;
+      const Ins &d = f.blk[f.tmp[r].blk].ins[f.tmp[r].ins];
+      if (d.op == Ext && d.cls == L && d.size == 4 && d.sign && d.a == iv) {
+        sc = 1;
+        return true;
+      }
+      if ((d.op == Shl || d.op == Mul) && d.cls == L && d.a > 0 && f.isnum(d.b) && inloop(f.tmp[d.a].blk) && f.tmp[d.a].ins >= 0) {
+        const Ins &e = f.blk[f.tmp[d.a].blk].ins[f.tmp[d.a].ins];
+        if (e.op == Ext && e.cls == L && e.size == 4 && e.sign && e.a == iv) {
+          int64_t v = f.num(d.b);
+          if (d.op == Shl && v >= 0 && v <= 8) { sc = 1LL << v; return true; }
+          if (d.op == Mul && v > 0 && v <= 256) { sc = v; return true; }
+        }
+      }
+      return false;
+    };
+
+    struct Cand {
+      int32_t blk;
+      size_t idx;
+      Ref base;
+      int64_t sc;
+      Ref to;
+    };
+    std::vector<Cand> cands;
+    for (int32_t bi : body) {
+      Blk &bb = f.blk[bi];
+      for (size_t j = 0; j < bb.ins.size(); j++) {
+        const Ins &i = bb.ins[j];
+        if (i.op != Add || i.cls != L || used_outside(i.to)) continue;
+        int64_t sc = 0;
+        Ref base = 0;
+        if (match_scaled_iv(i.b, sc) && i.a > 0 && !inloop(f.tmp[i.a].blk)) base = i.a;
+        else if (match_scaled_iv(i.a, sc) && i.b > 0 && !inloop(f.tmp[i.b].blk)) base = i.b;
+        else continue;
+        cands.push_back({bi, j, base, sc, i.to});
+      }
+    }
+    if (cands.empty()) continue;
+
+    // Group by (base, sc), up to 4 groups per loop
+    struct Group {
+      Ref base;
+      int64_t sc;
+      Ref pv, pnext;
+    };
+    std::vector<Group> groups;
+    for (const Cand &c : cands) {
+      int gi = -1;
+      for (size_t g = 0; g < groups.size(); g++)
+        if (groups[g].base == c.base && groups[g].sc == c.sc) { gi = (int)g; break; }
+      if (gi < 0) {
+        if (groups.size() >= 4) continue;
+        Ref pv = f.newtmp(L), pnext = f.newtmp(L);
+        gi = (int)groups.size();
+        groups.push_back({c.base, c.sc, pv, pnext});
+      }
+      // Replace all uses of c.to in the loop with groups[gi].pv
+      Ref oldr = c.to, newr = groups[gi].pv;
+      for (int32_t bi : body) {
+        Blk &bb = f.blk[bi];
+        for (Phi &p : bb.phi)
+          for (Ref &a : p.arg)
+            if (a == oldr) a = newr;
+        for (Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == oldr) i.a = newr;
+          if (i.b == oldr) i.b = newr;
+          if ((i.op == Select || i.op == Maskstore) && i.aux == oldr) i.aux = newr;
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == oldr) bb.jarg = newr;
+      }
+      f.blk[c.blk].ins[c.idx].op = Nop;
+    }
+    if (groups.empty()) continue;
+
+    // Emit pointer phis in h and increments in latch
+    for (const Group &g : groups) {
+      Phi np;
+      np.to = g.pv;
+      np.cls = L;
+      np.blk = {pre, latch};
+      np.arg = {g.base, g.pnext};
+      f.blk[h].phi.push_back(std::move(np));
+      Ins step;
+      step.op = Add;
+      step.cls = L;
+      step.to = g.pnext;
+      step.a = g.pv;
+      step.b = f.number(g.sc);
+      f.blk[latch].ins.push_back(step);
+    }
+
+    // Clean dead pure instructions in the loop so iv's use count is exact
+    auto used_anywhere = [&](Ref r) {
+      for (int32_t bi : f.order) {
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) return true;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r || i.b == r || ((i.op == Select || i.op == Maskstore) && i.aux == r)) return true;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) return true;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) return true;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) return true;
+      }
+      return false;
+    };
+    bool dce;
+    do {
+      dce = false;
+      for (int32_t bi : body) {
+        for (Ins &i : f.blk[bi].ins) {
+          if (i.op == Ext || i.op == Shl || i.op == Mul || i.op == Add) {
+            if (i.to > 0 && !used_anywhere(i.to)) {
+              i.op = Nop;
+              dce = true;
+            }
+          }
+        }
+      }
+    } while (dce);
+
+    // End-pointer comparison: if iv is only used by hcmp and inc_ins, and iv_next
+    // is only used by hb.phi[iv_phi_idx], replace `iv < bound` with `pv < end`.
+    auto count_ref = [&](Ref r) {
+      int n = 0;
+      for (int32_t bi : f.order) {
+        const Blk &bb = f.blk[bi];
+        for (const Phi &p : bb.phi)
+          for (Ref a : p.arg)
+            if (a == r) n++;
+        for (const Ins &i : bb.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == r) n++;
+          if (i.b == r) n++;
+          if ((i.op == Select || i.op == Maskstore) && i.aux == r) n++;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == r) n++;
+            for (const Arg &ca : ci.args)
+              if (ca.r == r) n++;
+          }
+        }
+        if ((bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) && bb.jarg == r) n++;
+      }
+      return n;
+    };
+
+    if (count_ref(iv) == 2 && count_ref(iv_next) == 1) {
+      const Group &g = groups[0];
+      Ref end = 0;
+      if (bound < 0 && f.isnum(bound)) {
+        int64_t N = f.num(bound);
+        if (N >= 0 && N <= INT32_MAX) {
+          end = f.newtmp(L);
+          Ins e;
+          e.op = Add; e.cls = L; e.to = end; e.a = g.base; e.b = f.number(N * g.sc);
+          f.blk[pre].ins.push_back(e);
+        }
+      } else if (bound > 0 && f.tmp[bound].cls == W && opt.arch != R64) {
+        Ref pos = f.newtmp(W), nc = f.newtmp(W), n64 = f.newtmp(L);
+        Ins c0, s0, ex0, ad0;
+        c0.op = Cmp; c0.cls = W; c0.acls = W; c0.cc = CcG; c0.to = pos; c0.a = bound; c0.b = f.number(0);
+        s0.op = Select; s0.cls = W; s0.to = nc; s0.a = bound; s0.b = f.number(0); s0.aux = pos;
+        ex0.op = Ext; ex0.cls = L; ex0.size = 4; ex0.sign = true; ex0.to = n64; ex0.a = nc;
+        f.blk[pre].ins.push_back(c0);
+        f.blk[pre].ins.push_back(s0);
+        f.blk[pre].ins.push_back(ex0);
+        Ref off = n64;
+        if (g.sc > 1) {
+          off = f.newtmp(L);
+          Ins sc0;
+          sc0.cls = L; sc0.to = off; sc0.a = n64;
+          if ((g.sc & (g.sc - 1)) == 0) {
+            int sh = 0;
+            while ((1LL << sh) < g.sc) sh++;
+            sc0.op = Shl; sc0.b = f.number(sh);
+          } else {
+            sc0.op = Mul; sc0.b = f.number(g.sc);
+          }
+          f.blk[pre].ins.push_back(sc0);
+        }
+        end = f.newtmp(L);
+        ad0.op = Add; ad0.cls = L; ad0.to = end; ad0.a = g.base; ad0.b = off;
+        f.blk[pre].ins.push_back(ad0);
+      }
+      if (end) {
+        Ins &hc = f.blk[h].ins[hcmp_idx];
+        hc.cc = CcB;
+        hc.acls = L;
+        hc.a = g.pv;
+        hc.b = end;
+        f.blk[inc_blk].ins[inc_idx].op = Nop;
+        f.blk[h].phi.erase(f.blk[h].phi.begin() + iv_phi_idx);
+      }
+    }
+    any = true;
+    count_uses(f);
+  }
+  return any;
+}
+
 // Hoist loop-invariant symbol addresses used in Add inside call-free loops into
 // the loop preheader so x64-isel can fold scaled indices (base, idx, scale) and
 // avoid repeating `lea sym(%rip)` on every iteration.
@@ -1551,6 +1925,14 @@ void optimize(Module &m, Fn &f) {
     place(f);
   }
   hoist_syms(f, opt);
+  if (hoist_loads(f)) {
+    repair(f);
+    place(f);
+  }
+  if (ivsr(f, opt)) {
+    repair(f);
+    place(f);
+  }
   if (!f.leaf && !f.variadic && !f.ehtab) {
     bool hascall = false;
     for (int32_t bi : f.order)
