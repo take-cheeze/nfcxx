@@ -8,7 +8,8 @@
 
 The model has an input and an output of [1, 1, H, W] for each plane: x and y for gray, else x0, x1, x2 and y0, y1, y2 in
 ffmpeg's order (Y U V; G B R); rgb24 and bgr24 frames are one image [1, H, W, 3]. It takes the frames as they are decoded,
-in the format that the command names, or if it names none in the first `format` of the filters.
+in the format that the command names, or if it names none in the first `format` of the filters. -filter_complex may have several
+branches of the one input ("split[a][b];[b]negate[c];[a][c]hstack"). scripts/vision_run.py runs the whole command, files too.
 
 `scale`, a `format` that converts, and the output's -s and -pix_fmt are nfcxx.ffmpeg::scale, with -sws_flags. A frame that
 a decoder marks as of the full range, or of another matrix than BT.601, needs in_range and in_color_matrix in `scale`: the

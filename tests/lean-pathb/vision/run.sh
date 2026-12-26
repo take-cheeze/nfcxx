@@ -6,7 +6,7 @@
 # compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
 # front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
-# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime.
+# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime. video.py compares whole commands, with files (scripts/vision_run.py).
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -40,6 +40,7 @@ for part in ffmpeg opencv; do
   if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
     python3 "$here/check.py" "$part" > "$work/$part" 2>&1 & pids+=("$!:$part")
     front=opencv; [ "$part" = ffmpeg ] && front=commands
+    if [ "$part" = ffmpeg ]; then python3 "$here/video.py" > "$work/video" 2>&1 & pids+=("$!:video"); fi
     python3 "$here/front.py" "$front" > "$work/front-$part" 2>&1 & pids+=("$!:front-$part")
   else
     echo "skipped: $part (needs onnx, onnxruntime and $part)"
@@ -72,7 +73,7 @@ else
 fi
 
 for p in "${pids[@]}"; do
-  wait "${p%%:*}" || { echo "FAIL: ${p#*:}"; fail=1; }
+  wait "${p%%:*}" || [ $? = 77 ] || { echo "FAIL: ${p#*:}"; fail=1; }
   tail -n 12 "$work/${p#*:}"
 done
 [ "$fail" = 0 ] && echo "PASS tests/lean-pathb/vision"

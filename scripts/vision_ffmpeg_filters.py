@@ -581,6 +581,8 @@ _LUMA = {"bt709": (.7152, .0722, .2126), "fcc": (.59, .11, .3), "bt601": (.587, 
 
 
 def _colormatrix(f, o):
+    if f.fmt == "yuv420p" and f.h % 2:
+        raise ValueError("an odd number of rows: ffmpeg writes a row behind the image")
     names = {n: n for n in _LUMA} | dict.fromkeys(("bt470", "bt470bg", "smpte170m"), "bt601")
     if "src" not in o and f.matrix not in _LUMA:
         raise ValueError("src is not given, and not known of the frames")

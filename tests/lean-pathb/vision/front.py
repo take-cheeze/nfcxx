@@ -254,6 +254,9 @@ def commands():
     cases += [(f, c, "-vf", after, (53, 67)) for f, c, after in SCALES]
     # an image of two rows on the way: the second thread needs all of them at once
     cases.append(("bgr24", "scale=15:-1:flags=sinc+full_chroma_int,scale=27:-1:flags=spline,format=yuv444p,scale=iw:70:flags=sinc,format=yuv420p", "-vf", "", (62, 10)))
+    # a table of a float between 0 and 1
+    cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
+                  "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))

@@ -26,7 +26,12 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
   `vpmaddwd`. A block whose pixels are farther apart than a register is done one by one. Weights that change by the row are one number a row.
 - **Colours.** Packed pixels are loads with a step of 3, and a result of three channels is one loop.
 - **Mirrored windows** are computed from left to right and the row is mirrored: gcc's code for the other way was 4 times slower.
-- **Threads.** OpenMP, a band of rows each.
+- **Threads.** OpenMP, a band of rows each. A thread may start at any row, so the plan of the rows to keep is run from each of them until
+  it meets the one from row 0; without that, small images on the way had wrong rows on some numbers of threads. For video, `twin()` is the
+  same code with memory of its own, so that each thread has a frame: bands of one frame wait for the slowest whenever a codec has the cores.
+- **Floats.** float32 operations stay in the order of the graph (no fused multiply-add). Values have ranges here too: a division by what may
+  be 0 and a float that may be infinite are refused. So gcc may be told that there are no NaNs, and a clamp is one operation: with
+  comparisons in place of `fminf`, clamps one behind another became branches, and `colorbalance` took 32 ms where it takes 4.
 
 ## Measured
 

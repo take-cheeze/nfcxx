@@ -161,6 +161,12 @@ module UopGen
     # Of float32. Rounding keeps the order, so the rounded ends are the ends of what is rounded
     def float(op, *a)
       x, y = a
+      # Every value is finite, and nothing tells one zero from the other
+      if %i[fadd fmul].include?(op)
+        x, y = y, x if constant?(x)
+        return y if op == :fmul && constant?(y) && y.arg.zero?
+        return x if constant?(y) && y.arg == (op == :fmul ? 1 : 0)
+      end
       ends = ->(&f) { [x.lo, x.hi].product([y.lo, y.hi]).map { |p, q| f.(p, q) }.minmax }
       lo, hi = case op
                when :fadd then [x.lo + y.lo, x.hi + y.hi]
@@ -270,7 +276,7 @@ module UopGen
       return e unless e.table? && !float?(e) && e.coefs.empty? && e.hi <= 255 && e.lo >= 0
 
       l = e.loads
-      return e unless l.uniq { |x| [x.arg.stage, x.arg.rows, x.arg.cols] }.size == 1 && l[0].lo >= 0 && l[0].hi <= 255
+      return e unless l.uniq { |x| [x.arg.stage, x.arg.rows, x.arg.cols] }.size == 1 && !float?(l[0]) && l[0].lo >= 0 && l[0].hi <= 255
 
       t = Array.new(256) { |v| v.between?(l[0].lo, l[0].hi) ? eval_at(e, v) : 0 }
       (l[0].lo..l[0].hi).all? { |v| t[v] == v } ? l[0] : table(t, l[0])
@@ -1283,7 +1289,9 @@ module UopGen
       #define EXTREMES(T) \\
         static inline T image_min_##T(T a, T b) { return a < b ? a : b; } \\
         static inline T image_max_##T(T a, T b) { return a > b ? a : b; }
-      EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t) EXTREMES(float)
+      EXTREMES(uint8_t) EXTREMES(int8_t) EXTREMES(uint16_t) EXTREMES(int16_t) EXTREMES(int32_t) EXTREMES(int64_t)
+      static inline float image_min_float(float a, float b) { return __builtin_fminf(a, b); }
+      static inline float image_max_float(float a, float b) { return __builtin_fmaxf(a, b); }
 
       static inline void image_table(uint8_t *restrict d, const uint8_t *restrict s, const uint8_t *t, int n) {
         int x = 0;

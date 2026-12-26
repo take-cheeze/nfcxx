@@ -7,6 +7,7 @@
     run = vision_host.load(model, threads=4)     from Python: images in, images out, arrays of shape [H, W] or [H, W, 3]
 """
 import argparse
+import copy
 import ctypes
 import os
 import subprocess
@@ -18,7 +19,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
 # what float32 needs to be ONNX's: no product and sum in one step. The other two change no result, and let roots be vectors
-FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math"]
+# host_image.rb refuses floats that may be infinite and a division by what may be 0, so there are no NaNs, and the sign of a zero
+# cannot reach a pixel. Said to gcc, fminf and fmaxf are one operation; as branches they keep it from making vectors
+FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fno-signed-zeros", "-ffinite-math-only"]
 
 
 def render(model):
@@ -62,6 +65,14 @@ class load:  # noqa: N801
         self.plan = self.lib.image_new(threads or os.cpu_count())
         if not self.plan:
             raise MemoryError("image_new")
+
+    def twin(self, threads=1):
+        """The same code with memory of its own, to run at the same time as this one."""
+        t = copy.copy(self)
+        t.plan = self.lib.image_new(threads)
+        if not t.plan:
+            raise MemoryError("image_new")
+        return t
 
     def __call__(self, *images, out=None):
         if [i.shape for i in images] != self.inputs or any(i.dtype != np.uint8 for i in images):
