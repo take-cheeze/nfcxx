@@ -325,9 +325,9 @@ results as strings, `strtoull`'s wrap, `sqrtf` and `fmaf` with floats), and chec
 - More library functions in the tiers: the math functions are operations now (docs/notes/ast.md, "Native calls"); `math.log` with
   a base, `math.modf`, `math.random` and everything outside `math` are still refused.
 - LuaJIT 2.1's `goto` and labels, which nfcast also lacks as a Lua 5.4 feature.
-- In the tiers (docs/notes/ast.md, "Limits" and "Table elements"): an append in the JIT's machine code (`a[#a + 1] = v` and
-  `a[i] = v` at `asize + 1` are a deopt each, which is what the JIT's profile of a loop that fills an array shows), more than one
-  version of a loop's machine code (a loop run on integers and then on floats keeps the first), and stores into tables in the C
-  tier, which would need a way to undo them when a run is abandoned.
+- In the tiers (docs/notes/ast.md, "Limits" and "Table elements"): stores into tables in the C tier, which would need a way to
+  undo them when a run is abandoned. The JIT's machine code appends and grows tables and has safe points now, and a loop has up
+  to four versions of its code (docs/notes/ast.md, "Allocation and safe points" and "Versions"); a table constructor or a string
+  made in a compiled loop is still refused, since the new value would have to sit in a frame slot at the safe point.
 - From the roadmap: the pattern-matching rewrite and a JSON module could be done in nfcast's library. The rest belongs to
   LuaJIT's own implementation.

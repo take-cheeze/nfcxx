@@ -163,6 +163,23 @@ struct Code {
   // it back to 0 to wait another threshold, or to kTierUpNever.
   int tierup_word = -1;
   mutable std::int64_t tierup_count = 0;
+
+  // ---- versions (docs/notes/ast.md, "Versions") ----
+  // The code is made for the kinds its live-ins have (the guard) and for the kind of the elements it reads into locals, which it
+  // takes from the first element of each table when it is compiled: PEEKS, per table local (SLOT; -1 for the frame's varargs) the
+  // kind its elements are read as. The first Code of a loop (the one the tier holds) owns the other versions of the loop's code,
+  // which entry_ok makes at an entry that none fits and chooses among (ACTIVE, which run() then runs). LOOP and TIERUP_ARG are
+  // what compile() was given, to make them.
+  struct Peek {
+    int slot;
+    bool flt;
+  };
+  std::vector<Peek> peeks;
+  Node* loop = nullptr;
+  std::int64_t tierup_arg = 0;
+  mutable std::vector<std::unique_ptr<Code>> versions;
+  mutable const Code* active = nullptr;
+  mutable int version_failures = 0;  // versions that could not be made (the loop is refused for those kinds): no more after two
 };
 
 constexpr int kTierUpSite = 0x7FFFFFFF;  // what the code returns when it leaves for the tier-up
@@ -172,10 +189,12 @@ constexpr std::int64_t kTierUpNever = INT64_MIN;  // a count that never reaches 
 // types of its live-ins are the types of their values in the frame F, now (the loop is compiled for them). Null with WHY set when the
 // loop is not in the subset (docs/notes/ast.md, "JIT" lists it).
 // TIERUP > 0: the code counts its iterations and leaves after that many (see Code::tierup_word); 0: it never does.
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup = 0);
+// VERSION: which version of the loop's code this is (see Code::versions), for its name.
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup = 0, int version = 1);
 
 // The entry guard: every live-in holds a value of its type (an integer, a float, or a table). Checked at every takeover; nothing runs
-// unless it holds.
+// unless it holds. It holds when it does for one version of the loop's code, which may be one made here for this frame
+// (Code::versions); run() then runs that version.
 bool entry_ok(const Frame& f, const Code& c);
 
 // What run() returns when a call's result was not the kind the code expected, or the callee raised no error but the loop ended in the

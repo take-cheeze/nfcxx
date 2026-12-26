@@ -94,12 +94,17 @@ static std::int64_t value_word(const Value& v) {
   return w;
 }
 
-bool entry_ok(const Frame& f, const Code& c) {
+// The entry guard of one version of a loop's code, in two parts: the kinds of the live-ins, and the rest (the depth, the bindings of
+// the math functions).
+static bool kinds_ok(const Frame& f, const Code& c) {
   for (std::size_t k = 0; k < c.in_slots.size(); ++k) {
     std::size_t r = static_cast<std::size_t>(c.in_regs[k]);
     auto want = c.reg_tab[r] ? T_TAB : c.reg_float[r] ? T_FLT : T_INT;
     if (f.base[c.in_slots[k]].t != want) return false;
   }
+  return true;
+}
+static bool rest_ok(const Frame& f, const Code& c) {
   if (c.native_ops && f.S->depth >= f.S->max_depth) return false;
   for (const Code::MathGuard& g : c.math_guards) {
     Value v;
@@ -120,6 +125,70 @@ bool entry_ok(const Frame& f, const Code& c) {
     if (native_math_op(v) != g.op) return false;
   }
   return true;
+}
+static bool guard_ok(const Frame& f, const Code& c) { return kinds_ok(f, c) && rest_ok(f, c); }
+
+// Whether the elements the code reads into locals are of the kind it reads them as, as far as the first element of each table (the
+// first vararg) says: the test the code was made by (Gen::peek_kind). Not part of the guard: an element of another kind is a deopt
+// in the code. It chooses between the versions.
+static bool peeks_ok(const Frame& f, const Code& c) {
+  for (const Code::Peek& p : c.peeks) {
+    const Value* e = nullptr;
+    if (p.slot < 0) {
+      if (f.nva > 0) e = &f.va[0];
+    } else {
+      const Value& t = f.base[p.slot];
+      if (t.t == T_TAB && t.tab()->asize > 0) e = &t.tab()->arr[0];
+    }
+    if (e && e->is_number() && (e->t == T_FLT) != p.flt) return false;
+  }
+  return true;
+}
+
+// The versions of a loop's code (docs/notes/ast.md, "Versions"). The first is the one the tier holds; it owns the others. A loop's
+// code is made for the kinds its live-ins and the elements it reads have when it is compiled, and a function called with other
+// kinds (an array of floats after one of integers) is given another version rather than left to the interpreter: at most
+// kMaxVersions, each made at an entry no version fits. The entry is then run by (in this order) a version whose guard holds and
+// whose element kinds fit; a new version for this frame; a version whose guard holds (it deopts at the elements); or it is a guard
+// miss. A count run keeps to the one version, whose bytes it accounts for.
+constexpr std::size_t kMaxVersions = 4;
+
+bool entry_ok(const Frame& f, const Code& c) {
+  c.active = nullptr;
+  const Code* loose = nullptr;  // a version whose guard holds, the elements aside
+  for (std::size_t k = 0; k <= c.versions.size(); ++k) {
+    const Code& v = k == 0 ? c : *c.versions[k - 1];
+    if (!guard_ok(f, v)) continue;
+    if (peeks_ok(f, v)) {
+      c.active = &v;
+      return true;
+    }
+    if (!loose) loose = &v;
+  }
+  // A new version, when one can be made for this frame: the same slots hold numbers and tables as in the first version (a nil or a
+  // string in a number's slot is the interpreter's), and what else its guard asks holds.
+  bool can = c.loop && !count::enabled() && c.versions.size() + 1 < kMaxVersions && c.version_failures < 2 && rest_ok(f, c);
+  for (std::size_t k = 0; can && k < c.in_slots.size(); ++k) {
+    Tag t = f.base[c.in_slots[k]].t;
+    can = c.reg_tab[static_cast<std::size_t>(c.in_regs[k])] ? t == T_TAB : t == T_INT || t == T_FLT;
+  }
+  if (can) {
+    std::string why;
+    std::unique_ptr<Code> v = compile(c.loop, c.kind, f, why, c.tierup_arg, static_cast<int>(c.versions.size()) + 2);
+    if (v && guard_ok(f, *v) && peeks_ok(f, *v)) {
+      ++f.S->stats.jit_compiled;
+      ++f.S->stats.jit_versions;
+      c.versions.push_back(std::move(v));
+      c.active = c.versions.back().get();
+      return true;
+    }
+    ++c.version_failures;  // (refused for these kinds: an assignment would change a local's type, say)
+  }
+  if (loose) {
+    c.active = loose;
+    return true;
+  }
+  return false;
 }
 
 // The context of one run of the code (run() keeps it on its stack and stores its address in Code::ctx_reg): the frame; the error of a
@@ -259,7 +328,8 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   return kRunGo;
 }
 
-int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
+int run(Frame& f, const Code& first, TierLoopState& st, std::uint64_t& bailouts) {
+  const Code& c = first.active ? *first.active : first;  // the version entry_ok chose (the iteration count of the tier-up is the first's)
   std::int64_t small[64] = {0};
   std::vector<std::int64_t> big;
   std::int64_t* R = small;
@@ -286,11 +356,11 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
   // The registers are the loop's state between the deopts: the interpreter's unit writes table elements and nothing else of the loop,
   // so REGS is still right after it, and the code goes on from the continuation with the words it had (the registers are reloaded from
   // REGS at every entry).
-  if (c.tierup_word >= 0) R[c.tierup_word] = c.tierup_count;
+  if (c.tierup_word >= 0) R[c.tierup_word] = first.tierup_count;
   int entry = 0;
   for (;;) {
     int site = c.fn(R, entry);
-    if (c.tierup_word >= 0) c.tierup_count = R[c.tierup_word];  // in memory always (never allocated), so REGS has it at every exit
+    if (c.tierup_word >= 0) first.tierup_count = R[c.tierup_word];  // in memory always (never allocated), so REGS has it at every exit
     if (site == 0) break;
     if (site == kTierUpSite) {
       // The top of an iteration: the live-ins (but the tables, which the frame holds) go back to the frame, and ST is the state of the
@@ -1307,6 +1377,12 @@ struct Gen {
   }
   // A deopt at a table operation (see new_site): true when the site is made. While an element is read into a local (FINISH_K, see
   // index_value) the deopt is that read's FINISH site: the interpreter runs the statement, and the rest of the iteration.
+  std::vector<Code::Peek> peeks;  // the kind each table's elements are read into locals as (Code::peeks)
+  void note_peek(int slot, bool f) {
+    for (const Code::Peek& p : peeks)
+      if (p.slot == slot && p.flt == f) return;
+    peeks.push_back(Code::Peek{slot, f});
+  }
   int finish_k = 0;
   bool tdeopt(int cc) {
     if (finish_k) {
@@ -1406,6 +1482,15 @@ struct Gen {
     if (!va) {
       tr = table_of(v.kids[0]);
       if (tr < 0) return TY_NONE;
+    }
+    if (!dflt && !flex) {  // the kind this read takes: what chooses between the versions of the loop's code (peeks_ok)
+      if (va) {
+        note_peek(-1, flt);
+      } else {
+        TierView tv;
+        tier_view(v.kids[0], tv);
+        note_peek(tv.slot, flt);
+      }
     }
     if (expr(v.kids[va ? 0 : 1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
     int nil_l = dflt ? a.label() : -1, have = dflt ? a.label() : -1, end = dflt ? a.label() : -1;
@@ -3164,7 +3249,7 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
 }
 
 // What the readers of the code get (Code::name, code_bytes, insn_starts, pc_lines): the encoder's marks of the BYTES it emitted.
-void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes) {
+void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes, int version) {
   const char* what = kind == TierLoopState::FOR_INT   ? "for loop"
                      : kind == TierLoopState::FOR_FLT ? "float for loop"
                      : kind == TierLoopState::WHILE   ? "while loop"
@@ -3172,6 +3257,7 @@ void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f,
   const Proto* p = f.cl ? f.cl->proto : nullptr;
   c.name = std::string(what) + " at " + (p ? p->chunk : std::string("?")) + ":" + std::to_string(loop->line);
   if (p && !p->name.empty()) c.name += " in " + p->name;
+  if (version > 1) c.name += " (version " + std::to_string(version) + ")";
   if (p) {
     c.chunk = p->chunk;
     c.function = p->name;
@@ -3316,7 +3402,7 @@ static void perf_note(const Code& code, std::size_t bytes, const std::string& na
 }
 #endif
 
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup) {
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup, int version) {
 #if NFCAST_JIT_X64
   if (!value_layout_ok()) {
     why = "the layout of a value is not the one the JIT reads (a tag byte, then the payload at 8)";
@@ -3390,6 +3476,9 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->native_ops = g.native_ops;
   code->tierup_word = g.tierup_word;
   code->gc_word = g.gc_word;
+  code->peeks = g.peeks;
+  code->loop = loop;
+  code->tierup_arg = tierup;
   code->reg_float = g.flt;
   code->reg_tab = g.tab;
   code->sites = g.sites;
@@ -3426,7 +3515,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->mem = mem;
   code->size = size;
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
-  describe(*code, g, loop, kind, f, bytes);
+  describe(*code, g, loop, kind, f, bytes, version);
   if (counted) {
     code->insn_starts = cn.starts;
     code->pc_lines = cn.lines;
@@ -3450,6 +3539,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   (void)kind;
   (void)f;
   (void)tierup;
+  (void)version;
   why = "the JIT is not available on this host (it is written for x86-64 Linux)";
   return nullptr;
 #endif
