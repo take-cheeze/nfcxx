@@ -4247,8 +4247,10 @@ first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp`
 - **A temporary bound to a reference member of an aggregate** (`W w{n + 1};`) lives as long as the aggregate. One bound in a
   constructor (`C(const int &x) : r(x)`) does not, and a pointer member extends nothing: both are still reported.
 - **A GNU compound literal** (`int *p = (int[]){n, 2};`, `P *s = &(P){n, 4};`). This compiler gives it the lifetime of its block, as
-  AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
-  through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
+  AddressSanitizer's facts have it; the front end ends its storage with the pointer it is first stored in (at the function's end, for an
+  array whose address goes into a global, a member or through a pointer) and prints `(block-end "tmp")` where its own block ends. Only
+  the walk of `--heap-use` reads that fact ("What a call does with pointers"). A block that is left by a jump has none on that way, nor
+  has a statement expression, so a pointer kept past those is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
   IR it is the address of any class temporary.
 - **A temporary with constant parts** (`P{n, 2}`, a braced list): the lowering writes the constants in a statement of its own, before
   the full expression. The storage starts there and ends with the full expression, or with what the temporary is bound to
@@ -4411,6 +4413,41 @@ writes. So what is reported is wrong whenever the line is reached, and these are
 (`if (i == 0) delete p;` in a loop, whose next round is not known to be reached), one with two `shared_ptr`s,
 and a pointer that passes through memory that a call may write.
 
+### What a call does with pointers
+
+`tests/borrowck/cases/released_bad.cpp`, `outlived_bad.cpp`, and their valid twins `released_ok.cpp` and `outlived_ok.cpp`. Four kinds of
+error passed because one call between the pointer and its use had no contract: the result, or what the call wrote, was unknown from there
+on. `HeapWalk` now asks what the callee does with the pointers in the memory of its arguments (`HeapUse#flow`). It walks the body of the
+callee (one of at most 400 forms, a library function too), giving each pointer that was there at the call a number of its own, and
+finds at its returns
+
+- which of them it released, or read or wrote through, on every path (`~B() { delete[] a; }` releases the pointer at 0 of its object),
+- the pointers that it put into its arguments' memory (`R r() const { return {a, a + 2}; }`, the converting constructor of `std::tuple`),
+- the pointer that it returned, and
+- which bytes it wrote; where that is all, the caller keeps what it knows of the rest.
+
+Each says where the pointer came from: an argument, a place in an argument's memory (three pointers deep at most), operator new, null, or
+a local of the callee. Anything else is unknown. The walk of the body takes two arguments to point to different memory; a caller that
+cannot tell uses nothing of the result. Nothing is reported inside such a walk.
+
+A value may also be the address of a local. It is released where the local's scope ends, its destructor has run, or its block ends (a
+compound literal), and alive again wherever the local is named. A read or a write through it then is `use-after-scope: NAME`. This is
+reported with `--assume-calls` only, for a function in which the check of the loans found nothing itself.
+
+- **The value of an optional.** `reset()`, `= std::nullopt`, `emplace` and the optional's end run the destructor of the value, as a call
+  of it does, if a pointer in the value was read before (so there is one). A read through a reference or a pointer to the value of a
+  local optional that is empty by now is `empty-optional: o`. After `emplace` or an assignment such a reference names the new value,
+  as the standard has it, and nothing is reported.
+- **The first round of a loop** (`first_round`). `for (int x : B(n).r())` reads the freed array in its loop, whose head forgets what the
+  loop writes. If something was released before the loop, its first round is walked by itself. An error there counts only if every
+  round that comes to the line has it in the first: not in an arm of an undecided test (unless the other arm leaves the loop), in a
+  `switch` or an inner loop, or after a `continue` or a jump.
+- **A copied owner.** Two objects that release one pointer are `double-free` where it is from operator new; any other may be null, which
+  may be deleted twice.
+
+Missed: what a callee releases on some paths only (a count of references), after a call in it that is not known (a destructor that logs
+first), or in a loop; and a call by a pointer to a function.
+
 ### Spans, optionals and erased iterators
 
 What the build gate learned from a set of small programs with one lifetime error each (`tests/borrowck/cases/kept_bad.cpp`,
@@ -4456,9 +4493,7 @@ there: `int &r = v[0]; v.push_back(r); return r;` is `inactive-loan` (`tests/bor
 names it, and the front end wrote its `(decl ...)` at the first use, here on one path only, so that the use after the condition was
 `use-after-scope`. It is written at the start of the block now (`ir_fact_block_vars`, `be/nfcxx_ir.c`).
 
-Not reported: an iterator of a vector's `erase` or of `clear()`, a reference member that is copied from one object to another's
-(`std::tuple<const int &, int> t = std::forward_as_tuple(n + 1, 2)`), what an object's own destructor frees when a member function gave
-the pointer to it, and a compound literal used after its block.
+Not reported: an iterator of a vector's `erase` or of `clear()`.
 
 **Rounds of a loop** (`HeapWalk#first_rounds`). The walk of heap memory knows small integer locals, and takes only the arm of a test that they
 decide. From the state before a loop it walks up to three rounds one by one, and goes on while each round is known to run whole: every test
