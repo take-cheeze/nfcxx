@@ -20371,6 +20371,7 @@ static void str_mut(MV *dst, const MV *recv, int which, int ascii) {
   int bang = which == MRBBC_S_STRIP_BANG || which == MRBBC_S_LSTRIP_BANG || which == MRBBC_S_RSTRIP_BANG ||
              which == MRBBC_S_DOWNCASE_BANG || which == MRBBC_S_UPCASE_BANG || which == MRBBC_S_CAPITALIZE_BANG ||
              which == MRBBC_S_SWAPCASE_BANG;
+  (void)ascii; /* (the builds without the Unicode case tables map no other letter) */
   if (tag_of(recv) == MRBBC_SYM && (which == MRBBC_S_DOWNCASE || which == MRBBC_S_UPCASE || which == MRBBC_S_CAPITALIZE ||
                                     which == MRBBC_S_SWAPCASE)) {
     /* Symbol#downcase, upcase, capitalize and swapcase: the String's mapping of the name, interned in its encoding */
@@ -43161,7 +43162,7 @@ static void set_range(const MStr *set, long *at, uint32_t *lo, uint32_t *hi) {
     }
   }
 }
-static int set_has(const MStr *set, uint32_t cp) {
+static int cset_has(const MStr *set, uint32_t cp) {
   const int neg = set->len > 1 && set->p[0] == '^';
   long at = neg;
   while (at < set->len) {
@@ -43181,7 +43182,7 @@ RT_SHARED void str_sets(StrSets *x, const MV *sets, long n) {
   for (k = 0; k < n; k++) {
     unsigned char table[256];
     x->sets[k] = conv_arg(&sets[k], MRBBC_STR);
-    if (utf8_strings) for (c = 0; c < 256; c++) table[c] = (unsigned char)set_has(str_of(x->sets[k]), (uint32_t)c);
+    if (utf8_strings) for (c = 0; c < 256; c++) table[c] = (unsigned char)cset_has(str_of(x->sets[k]), (uint32_t)c);
     else count_set(table, str_of(x->sets[k]));
     for (c = 0; c < 256; c++) x->table[c] = x->table[c] && table[c];
   }
@@ -43195,7 +43196,7 @@ RT_SHARED int str_sets_have(const StrSets *x, const MStr *s, long at, long span)
   if (utf8_span(s->p + at, s->len - at) != span) mrbbc_raise("ArgumentError", "invalid byte sequence in UTF-8");
   cp = (uint32_t)utf8_codepoint(s->p + at, span);
   for (k = 0; k < x->n; k++)
-    if (!set_has(str_of(x->sets[k]), cp)) return 0;
+    if (!cset_has(str_of(x->sets[k]), cp)) return 0;
   return 1;
 }
 
