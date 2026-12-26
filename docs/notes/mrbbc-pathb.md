@@ -5974,7 +5974,8 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
   `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
   fibers needs the same from its core's `_sbrk`.
-- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
+- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target
+  (96 MiB and half of the live bytes past 32 MiB for a larger heap, `GC_GROWTH_KNEE`),
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
   (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards

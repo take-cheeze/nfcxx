@@ -393,6 +393,44 @@ static void pool_native(void) {
 }
 #endif
 
+/* what a program allocates between two collections: three times its live bytes, but only half of those past 32 MB */
+#if (defined(__unix__) || defined(__APPLE__)) && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)
+static long mb_between_collections(MV *drop, const char *mb) {
+  long i, last = 0, count = 0;
+  for (i = 1; i < 1000; i++) {
+    const long before = mrbbc_gc_count();
+    mrbbc_str_new(drop, mb, 1L << 20);
+    if (mrbbc_gc_count() > before) continue;
+    if (++count == 2) return i - last;
+    last = i;
+  }
+  return i;
+}
+static void large_heap(void) {
+  MrbbcGCFrame gf;
+  MV fr[42];
+  const MV nil = MRBBC_NIL_INIT;
+  long i, mbs;
+  char *mb = calloc(1, 1L << 20);
+  if (mb == NULL) return;
+  for (i = 0; i < 42; i++) fr[i] = nil;
+  mrbbc_gc_enter(&gf, fr, 42);
+  mrbbc_gc_collect();
+  mrbbc_gc_set_threshold(0);
+  for (i = 0; i < 10; i++) mrbbc_str_new(&fr[i], mb, 1L << 20);
+  mbs = mb_between_collections(&fr[41], mb);
+  check(mbs >= 28 && mbs <= 36, "a small heap grows by three times its live data", mbs);
+  for (i = 0; i < 40; i++) mrbbc_str_new(&fr[i], mb, 1L << 20);
+  mbs = mb_between_collections(&fr[41], mb);
+  check(mbs >= 96 && mbs <= 108, "a large heap grows by less than three times its live data", mbs);
+  for (i = 0; i < 42; i++) fr[i] = nil;
+  mrbbc_gc_collect();
+  mrbbc_gc_set_threshold(0);
+  mrbbc_gc_leave(&gf);
+  free(mb);
+}
+#endif
+
 static void body(MV *ret) {
   MV fr[10];
   MrbbcGCFrame gf;
@@ -539,6 +577,9 @@ static void body(MV *ret) {
     mrbbc_gc_collect();
     check(mrbbc_gc_count() <= base, "a restored arena lets them go", mrbbc_gc_count() - base);
   }
+#endif
+#if (defined(__unix__) || defined(__APPLE__)) && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)
+  large_heap();
 #endif
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);

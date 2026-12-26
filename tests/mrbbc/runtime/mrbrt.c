@@ -11499,6 +11499,7 @@ RT_SHARED void ary_reserve(MAry *a, long need) {
   long cap = a->cap ? a->cap : need > 4 ? need : MRBBC_SMALL_SYMBOLS ? 4 : 8;
   MV *items;
   /* by half again on a small target (MRBBC_SMALL_SYMBOLS): a doubled buffer is a quarter unused on average */
+  /* (from 4 to 16: most arrays of a tree have at most 4 items, and one that outgrows them is as often moved as from 8) */
   while (cap < need) cap = MRBBC_SMALL_SYMBOLS ? cap + cap / 2 + 1 : cap * 2;
   if (ary_inline(a)) {
     items = malloc((size_t)cap * sizeof(MV));
@@ -37763,6 +37764,9 @@ static void marshal_send(MV *dst, const MV *args, long argc, const char *name) {
 #define GC_GROWTH_PERCENT ((size_t)(MRBBC_GC_GROWTH_PERCENT))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_GROWTH_PERCENT ((size_t)300)
+/* of the live bytes past the first 32 MB only half: a program that holds 2 GB would take 8 GB before a collection, and what a
+ * large heap saves by collecting less is little next to what its pages cost */
+#define GC_GROWTH_KNEE ((size_t)32 << 20)
 #else
 #define GC_GROWTH_PERCENT ((size_t)50)
 #endif
@@ -39907,6 +39911,9 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
 /* the tracing collector's threshold for the bytes live */
 static inline size_t grow_threshold(size_t live) {
   size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? live * (GC_GROWTH_PERCENT / 100) : live / 100 * GC_GROWTH_PERCENT;
+#ifdef GC_GROWTH_KNEE
+  if (live > GC_GROWTH_KNEE) grow = GC_GROWTH_KNEE * (GC_GROWTH_PERCENT / 100) + (live - GC_GROWTH_KNEE) / 2;
+#endif
   return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
 }
 #if RC_ZCT_ON && (!MRBBC_RC_TRACE_BACKUP || MRBBC_RC_COLLECT)

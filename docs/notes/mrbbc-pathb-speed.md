@@ -408,7 +408,9 @@ Both helpers win clearly on small inputs, where CRuby's startup and load dominat
 CRuby and use 3 to 8 times its memory. The time goes to the same runtime costs as in "Remaining hot spots" (sends,
 allocation and GC), plus, in pathb-ssa-build, string building in the emitter and hash lookups. The memory comes from the
 collector's growth policy: the next collection waits until 3 times the live bytes have been allocated
-(`GC_GROWTH_PERCENT`), so the peak heap is about 4 times the live data.
+(`GC_GROWTH_PERCENT`), so the peak heap is about 4 times the live data. (Since then only up to 32 MB of live data: past
+that, `GC_GROWTH_KNEE`, half of the rest is added, so the peak of a large heap is about 1.5 times its live data and 96 MB.
+The figures above are older.)
 
 ### The cutoffs
 
