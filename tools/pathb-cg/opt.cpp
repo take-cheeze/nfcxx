@@ -706,6 +706,7 @@ struct Opt {
     return 0;
   }
   int shift = 0;        // by how much the operand of what `part` made of a load has to be shifted to the right before it
+  uint8_t across = W;   // and as what: the class of the store, as a w value may be stored as a long (its extuw was dropped)
   int64_t moved = 0;    // the instructions that made room for such shifts
   // SIZE bytes at AT in the value of H, when it was loaded from (or is stored at) another place too where just those are known: the copy of
   // a structure one of whose fields was stored last. The field's value is then all that is used, and not the read of the whole, which
@@ -734,6 +735,7 @@ struct Opt {
         if (isfp(f.tmp[h.val].cls) || (by && (!h.store || moved > 1 << 20))) return;
         i.a = h.val;
         shift = by;
+        across = h.size == 8 ? L : W;
       }
       i.op = Ext;
       i.acls = W;
@@ -749,7 +751,7 @@ struct Opt {
     s.op = Shr;
     s.a = v[k].a;
     s.b = f.number(shift);
-    s.cls = s.acls = f.tmp[s.a].cls;
+    s.cls = s.acls = across;
     s.to = v[k].a = f.newtmp(s.cls);
     s.loc = v[k].loc;
     f.tmp[s.to].blk = bi;

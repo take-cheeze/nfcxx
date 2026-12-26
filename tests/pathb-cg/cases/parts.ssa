@@ -136,6 +136,28 @@ function l $loops(l %p, l %q, l %n) {
 	ret %r
 }
 
+# the upper half of a long that is a word extended with zeros is 0, whatever becomes of the extension
+export
+function w $upper(w %x) {
+@start
+	%s =l alloc8 8
+	%k =l alloc8 8
+	call $see(l %s, l %s, l %k)
+	%y =w mul %x, 3
+	%l =l extuw %y
+	storel %l, %s
+	%s4 =l add %s, 4
+	%s5 =l add %s, 5
+	%s3 =l add %s, 3
+	%a =w loadw %s4
+	%b =w loadub %s5
+	%c =w loadub %s3
+	%d =w shl %b, 8
+	%e =w or %a, %d
+	%r =w add %e, %c
+	ret %r
+}
+
 # values that live around a loop which has registers for some of them
 export
 function l $around(l %a, l %b, l %c, l %d, l %e, l %n) {
@@ -175,7 +197,7 @@ function l $around(l %a, l %b, l %c, l %d, l %e, l %n) {
 # >>> driver
 # typedef unsigned long long U;
 # typedef struct { long long a, b, c; } two_t;
-# static void *where; extern int f(U); extern U around(U, U, U, U, U, U);
+# static void *where; extern int f(U); extern unsigned upper(unsigned); extern U around(U, U, U, U, U, U);
 # void see(void *s, void *t, void *k) { where = s; (void)t; (void)k; }
 # void *get(void) { return where; }
 # int all(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k, int l, int m, int n, int o, int p) {
@@ -193,6 +215,7 @@ function l $around(l %a, l %b, l %c, l %d, l %e, l %n) {
 # 	return r - w; }
 # int main() {
 # 	if (loop(0) || loop(1)) return 2;
+# 	if (upper(0x55555555u) != 0xff) return 3;
 # 	if (!f(0xf1e2d3d555667788ull)) return 1;
 # 	return around(1, 2, 3, 4, 5, 9) != ref(1, 2, 3, 4, 5, 9); }
 # <<<
