@@ -6027,7 +6027,8 @@ shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRB
 Measured on Discourse's pages (32 pages, repeated in one process), where the call sites' own cells do not reach: a request looks up
 tens of thousands of pairs of a class and a name, misses included.
 
-- `meth_cache` has two places for each hash (`meth_cache_second`). What an entry is keyed by is the class for `find_chain_hit`, the
+- `meth_cache` has two places for each hash (`meth_cache_second`), and both belong to one slot (`METH_SLOT`): while the two were each
+  other's second place, two lookups with the two as their slots drove each other out at every call. What an entry is keyed by is the class for `find_chain_hit`, the
   address of its `sdefs` for `find_sdef_cached`, of its `defs` for `find_own_cached`, and one byte into the singleton of an extended
   object for `find_ext_cached`; `off` says how far that is into the class.
 - An entry holds while its name's epoch does (`METH_CACHE_EPOCH`). A collection used to end them all, as it may free a class; on a
@@ -6036,8 +6037,25 @@ tens of thousands of pairs of a class and a name, misses included.
 - `obj.extend(Mod)` changes no lookup kept by a class. A cell that keeps a class tests each object for a singleton (`obj_ext`,
   `obj_sdefs`), and one that keeps the object itself has set `MObj.kept`, so only the first extend of such an object moves
   `meth_epoch`.
+- `super_cache` keeps where a `super` goes on (`super_def`) by the class of self, the owner, the kind and the name, for one
+  `meth_epoch`: the walk lists all of self's ancestors. An object with singleton methods or modules of its own is not kept.
+- A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
+  and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.
 - `super_key` keeps the text of `__super__NAME`, the prelude's methods, so that a lookup of one has the same address each time.
 - The compiled patterns (`rx_cache`) are counted by the Regexps that have them; a full table gives up those with none.
+
+### The conservative collector's pool on a 64-bit host
+
+`POOL_RUNS` (`mrbrt.c`): with the live bits (`MRBBC_GC_BITS`), 16-byte granules and no counting, the pool has no free list per size to be
+sorted back after a sweep. The sweep goes over each chunk's bits once, frees the dead objects' buffers and turns the gaps between the
+live objects into runs: one of `POOL_SMALL` bytes or more goes on `pool_runs`, a shorter one on the list of its length. An allocation
+cuts from the current run (`pool_next` to `pool_end`) and sets its bit in the chunk that `pool_base` and `pool_used` name, without a search
+for the chunk. Empty chunks are kept up to the bytes that this collection leaves alive, and the rest go back to `malloc`.
+`-DPOOL_RUNS=0` gives the lists again. On Discourse's pages a collection takes about 300 ms with it against 470.
+
+A closure (`Clo`) is as long as its nesting depth needs (`clo_bytes`): the frames it can reach, `nd` of them and their owners, stand
+after the fields every closure has, and only a Method or an UnboundMethod has the fields from `mname` on. Read a frame through
+`clo_disp`, and none past `nd`.
 
 ### libm on the Wio
 
