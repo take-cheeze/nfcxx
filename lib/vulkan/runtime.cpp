@@ -89,6 +89,8 @@ struct Launch {
   std::vector<char> args;
 };
 
+void at_exit();
+
 struct Ctx {
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -599,6 +601,7 @@ struct Ctx {
     ok(vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &p), ("the pipeline of " + k.name).c_str());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     compile_ms += ms;
+    std::atexit(at_exit);
     if ((trace || watch || profile) && ms > 100) std::fprintf(stderr, "nfcxx vulkan: %.0f ms to compile %s\n", ms, k.name.c_str());
     return k.pipelines[key] = p;
   }
@@ -680,23 +683,40 @@ void report() {
   for (auto *k : ks) std::fprintf(stderr, "%10.3f %8llu %10.2f  %s\n", k->ms, static_cast<unsigned long long>(k->runs), 1e3 * k->ms / static_cast<double>(k->runs), k->name.c_str());
 }
 
-// The context, made at the first use; never destroyed (the driver's library may be gone before a destructor would run).
+bool ended = false;   // the program ends and the device is gone: every call fails from here on
+std::thread &submitting() { static auto *t = new std::thread; return *t; }
+
+// The context, made at the first use, and ended by at_exit.
 Ctx *ctx() {
   static Ctx *c = [] {
     Ctx *x = new Ctx;
     if (!x->init()) return static_cast<Ctx *>(nullptr);
-    static std::thread t;   // ended before the driver's library is
-    t = std::thread([x] { x->submitter(); });
-    std::atexit([] {
-      Ctx *k = ctx();
-      { Lock g(g_lock); k->stop = true; }
-      k->recording.notify_all();
-      t.join();
-    });
-    if (x->profile) std::atexit([] { Lock g(g_lock); if (Ctx *k = ctx()) { k->sync(); report(); } });
+    submitting() = std::thread([x] { x->submitter(); });
+    std::atexit(at_exit);
     return x;
   }();
-  return c;
+  return ended ? nullptr : c;
+}
+
+// NVIDIA's driver goes on compiling in threads of its own, with a library that it loads at the first pipeline. When the program
+// ends, that library's destructors run before the exit functions registered until then, and the threads read what they freed. So
+// this is registered again after each pipeline: the first to run ends the threads with the device.
+void at_exit() {
+  Ctx *k = ctx();
+  if (!k) return;
+  { Lock g(g_lock); k->stop = true; }
+  k->recording.notify_all();
+  submitting().join();
+  Lock g(g_lock);
+  k->sync();
+  if (k->profile) report();
+  for (nfcxx_vk_library *l : libraries())
+    for (auto &kernel : l->kernels) {
+      for (auto &p : kernel.second->pipelines) vkDestroyPipeline(k->dev, p.second, nullptr);
+      kernel.second->pipelines.clear();
+    }
+  vkDestroyDevice(k->dev, nullptr);
+  ended = true;
 }
 
 cudaError_t pack(Launch &l, void **args) {

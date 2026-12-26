@@ -57,6 +57,11 @@ validation layer checks every device pointer with these settings (`VK_LAYER_SETT
   two conversions are dropped, also with `precise`), so `__fmaf_rd` and the others rounded to the nearest. A sum is now rounded by the sign of its
   error, `small - (f - big)`, in floats; an fma compares the double with the float in two parts, and takes the error of the double's
   sum too. Mesa's CPU driver (llvmpipe) has the same optimizer, and shows this without an AMD GPU.
+- **The end of a program (NVIDIA 620.70).** The driver goes on compiling in threads of its own after `vkCreateComputePipelines` returns, with a
+  library that it loads at the first pipeline. That library's destructors run before the exit functions registered until then, so a
+  program that ended soon after a compile could crash (8 of 12 runs of a Qwen3 benchmark under AddressSanitizer, none of 6 since). The runtime
+  registers `at_exit` again after each pipeline, and it destroys the device: the threads end with it. Destroying the device in an exit function
+  from before the first pipeline is too late.
 - **`fma` (Mesa).** It may be split into a product and a sum. The runtime turns it into `OpFmaKHR` where `VK_KHR_shader_fma` exists.
 
 A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a
