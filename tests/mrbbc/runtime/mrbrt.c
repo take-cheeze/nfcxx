@@ -3441,11 +3441,6 @@ static MHit find_in_pres_hit(MClass *c, const char *name, MClass **where, long *
   return none;
 }
 
-static const MDef *find_in_incs(MClass *c, const char *name, MClass **where, MDef *buf) {
-  long sym = -2;
-  return hit_def(find_in_incs_hit(c, name, where, &sym), buf);
-}
-
 static int exception_class(MClass *c);
 static int exception_method_name(const char *name) {
   static const char *const names[] = {"message", "full_message", "detailed_message", "backtrace", "backtrace_locations", "cause",
