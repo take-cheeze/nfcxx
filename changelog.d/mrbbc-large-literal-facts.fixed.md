@@ -1,0 +1,1 @@
+- mrbbc: lowering a program with a literal of thousands of elements no longer takes gigabytes for type facts (the whole Discourse Gemfile's program: about 6 GB instead of more than 21 GB).
