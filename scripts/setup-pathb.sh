@@ -557,8 +557,30 @@ edit.call("il.c", [
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
   ["  if (float_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return integer_type(nfcxx_cint_int(kind));\n  if (float_types[kind] != NULL) {\n", 1],
   ["  if (imaginary_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return NULL;\n  if (imaginary_types[kind] != NULL) {\n", 1]], patched: true)
+edit.call("lookup.c", [
+  # `template <class X> using F = invoke<X, T>; template <class S> using invoke = F<S>;` in a class template: F's name is the
+  # invoke outside the class, as at its definition, also when F is scanned again for an instance, where the member is there
+  # (meta). The check was there, without the number to compare with: the class is looked in before the instantiation scope.
+  ["      if (instance_sym != NULL && symbol_is(instance_sym, sk_type)) {\n        lookup_state->check_decl_seq = TRUE;\n",
+   %q~      if (instance_sym != NULL && symbol_is(instance_sym, sk_type)) {
+        a_symbol_ptr  alias_sym = instantiation_ssep->template_sym;
+        lookup_state->check_decl_seq = TRUE;
+        if (lookup_state->decl_seq == NO_DECL_SEQUENCE_NUMBER &&
+            !lookup_state->is_linkage_lookup &&
+            !lookup_state->is_friend_lookup &&
+            alias_sym != NULL && alias_sym->is_class_member &&
+            is_alias_template_symbol(alias_sym) &&
+            (kind == (a_scope_kind)sck_class_reactivation ||
+             kind == (a_scope_kind)sck_class_struct_union) &&
+            ssep->assoc_type == sym_parent_class(alias_sym)) {
+          lookup_state->decl_seq = alias_sym->decl_seq;
+        }  /* if */
+~, 1]])
 edit.call("types.c", [
   [%(#include "trans_corresp.h"\n), %(#include "trans_corresp.h"\n#{cint}), 1],
+  # A pointer to a function is no void * in g++ and clang (an error there, a warning here): traits ask for it (range-v3)
+  ["            } else if (!suppress_extensions &&\n                       dest_of_ptr_cast_big_enough(source_type, dest_type)) {\n",
+   "            } else if (!suppress_extensions && !gpp_mode &&\n                       dest_of_ptr_cast_big_enough(source_type, dest_type)) {\n", 1],
   # The variable of a structured binding may be bound to a reference member (the `node &second` of an iterator's pair), whose object
   # is of any derived class: a virtual call through it is not a call of the static type's function.
   ["  if (con_is_exact_addr_of_variable(constant, &var,\n                                    /*array_decay_allowed=*/TRUE)) {\n",
@@ -914,6 +936,14 @@ Return type, or the type that it is where it is a decltype of an expression with
 static a_boolean deduce_one_parameter(
 ~, 1],
   ["      arg_type = operand->type;\n", "      arg_type = nfcxx_known_type(operand->type);\n", 1]])
+edit.call("scope_stk.c", [
+  # The body of a generic lambda in a block with `using namespace r;`, instantiated from a template of r: the block was entered
+  # again with r's scope before it, and only then set to follow the file's. A namespace in r that is visible with r (unnamed,
+  # inline) stayed attached to r's scope, which the lookup does not pass (range-v3's `next` in a lambda given to split_when)
+  ["      if (set_value) {\n        new_depth = audp->scope_depth_at_which_using_directive_applies;\n",
+   "      if (set_value) {\n        new_depth = determine_scope_at_which_using_directive_applies(\n" \
+   "                                                          nssp->symbol, ssep);\n" \
+   "        audp->scope_depth_at_which_using_directive_applies = new_depth;\n", 1]], patched: true)
 edit.call("il_to_str.c", [
   [/^void form_a_template_arg\(/, "#{pretty}extern \"C\" { int nfcxx_gcc_text; }\n\
 static a_boolean is_enum_constant_equivalent(a_constant_ptr constant, a_constant_ptr *equiv_constant);\n\
