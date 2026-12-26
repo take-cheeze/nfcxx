@@ -104,9 +104,15 @@ std::string mil_elements(const Shape& shape, const std::vector<std::string>& e) 
   return s + std::string(shape.size(), ']');
 }
 
+// With fewer reductions than this in a program, the ANE's compiler has not been seen to give one another's values.
+constexpr int kMixed = 4;
+
 class Renderer {
  public:
-  explicit Renderer(const CoreMLOptions& o) : opt_(o), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  // `products`: Float16 sums as products with ones.
+  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  // Whether the program has the reductions that the ANE's compiler can mix up: a Float16 sum and three others (see sum()).
+  bool mixes() const { return summed_ && reductions_ >= kMixed; }
 
   CoreMLProgram run(const std::vector<const UOp*>& roots) {
     if (roots.empty()) throw Error("render_coreml: no outputs");
@@ -135,8 +141,9 @@ class Renderer {
       params += (params.empty() ? "" : ", ") + mil_type(t, s) + " " + f;
       prog_.inputs.push_back(CInput{name, u->dtype, u->shape, {}, {}});
       vals_[u] = convert(Val{f, s, t}, mil(u));
-      prog_.half |= t == kF16;
     }
+    prog_.half = fl_ == kF16;
+    prog_.ane = opt_.ane;
     if (prog_.inputs.empty()) throw Error("render_coreml: a Core ML model needs an input");
     Pb block;
     std::vector<std::string> outs;
@@ -149,7 +156,6 @@ class Renderer {
       const auto [same, fresh] = given.insert({elements_of(v) + mil_name(t), static_cast<int>(outs.size())});
       prog_.features.push_back(same->second);
       if (!fresh) continue;
-      prog_.half |= t == kF16;
       if (v.t != t) op("cast", {{"x", ref(v)}, {"dtype", text(mil_name(t))}}, v.shape, t, f);
       else op("identity", {{"x", ref(v)}}, v.shape, t, f);
       desc.m(10, feature(f, v.shape, t));
@@ -186,6 +192,9 @@ class Renderer {
   using Args = std::vector<std::pair<std::string, Lit>>;   // parameter -> Binding
 
   const CoreMLOptions& opt_;
+  bool products_;
+  int reductions_ = 0;   // of Float16
+  bool summed_ = false;  // one of them is a sum
   MilType fl_;
   CoreMLProgram prog_;
   Pb ops_;
@@ -211,6 +220,7 @@ class Renderer {
   std::unordered_map<std::string, const Array*> data_;   // the Float32 weights
   std::unordered_map<const UOp*, Val> vals_;
   std::unordered_map<const UOp*, bool> constant_;
+  std::set<std::string> sums_;   // the matmuls that are sums
   std::string weights_ = std::string(64, '\0');
   uint32_t blobs_ = 0;
 
@@ -227,11 +237,9 @@ class Renderer {
     }
   }
 
-  // The type of an input or output: Float32, or Int32 (also for a Bool). For the ANE alone Float16, which needs no cast.
-  MilType edge(DType d) const {
-    if (opt_.ane && d != DType::Int32) return kF16;
-    return d == DType::Float32 ? kF32 : kI32;
-  }
+  // The type of an input or output: that of the Float32 nodes, or Int32 (also for a Bool, but for the ANE alone, which takes no Int32).
+  // Float32 around a Float16 program would be casts, with which the ANE's compiler still mixes reductions up (see reduce).
+  MilType edge(DType d) const { return d == DType::Float32 || (opt_.ane && d == DType::Bool) ? fl_ : kI32; }
 
   static Pb feature(const std::string& name, const Shape& s, MilType t) {   // a FeatureDescription of a multi-array
     std::string dims;
@@ -311,7 +319,7 @@ class Renderer {
     if (n.has_val) o.entry(5, "val", n.val.pb);
     ops_.m(3, o);
     prog_.operations++;
-    prog_.matmuls += n.type == "matmul";
+    prog_.matmuls += n.type == "matmul" && !sums_.count(n.out);
     prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out + " = " + n.type + "(" + params + ")[name = " + string(n.out).s + (n.has_val ? ", val = " + n.val.s : "") + "];\n";
   }
   Val constant(MilType t, const Shape& shape, double v) {
@@ -407,7 +415,10 @@ class Renderer {
   Val binary(const std::string& type, const Val& a, const Val& b, MilType t) {
     Shape s = a.shape;
     for (size_t k = 0; k < s.size(); k++) s[k] = std::max(s[k], b.shape[k]);
-    return op(type, {{"x", ref(a)}, {"y", ref(b)}}, s, t);
+    // A square goes by way of an identity: the ANE's compiler (macOS 26) refuses some programs with sqrt(v * v + 1) and a reduction of v,
+    // for a sum v, as mul(v, v) and as square(v)
+    const Val y = type == "mul" && a.name == b.name && t == kF16 ? unary("identity", b) : b;
+    return op(type, {{"x", ref(a)}, {"y", ref(y)}}, s, t);
   }
   Val unary(const std::string& type, const Val& a) { return op(type, {{"x", ref(a)}}, a.shape, a.t); }
   Val times(const Val& a, double c) { return binary("mul", a, constant(a.t, Shape(a.shape.size(), 1), c), a.t); }
@@ -676,6 +687,53 @@ class Renderer {
     }
   }
 
+  // Reductions of Float16. As reduce_max(x) and reduce_sum(x), the ANE's compiler (macOS 26) gives one reduction another's values in
+  // 7% of the programs with 4 to 7 of them. -min(-x) and -sum(-x) are exact, and right but for some sets of reductions of two values:
+  // for the ANE a sum is a product with ones, which is right for all sets (tests/uop/test_ane.cpp). Not for the CPU, where Core ML
+  // adds the terms of a product in Float16: 600 of them are up to 0.1 off. CoreMLModule::build chooses. (docs/notes/uop-coreml.md)
+  Val along(const std::string& type, const Val& v, const Shape& axes) {
+    Shape s = v.shape;
+    for (int64_t a : axes) s[static_cast<size_t>(a)] = 1;
+    return op(type, {{"x", ref(v)}, {"axes", ints(axes)}, {"keep_dims", flag(true)}}, s, v.t);
+  }
+  Val negated(const std::string& type, const Val& v, const Shape& axes) { return times(along(type, times(v, -1), axes), -1); }
+  Val sum(Val v, const Shape& axes) {
+    const Shape whole = v.shape;
+    if (whole.size() == 1) v = reshape(v, {1, whole[0]});
+    const size_t r = v.shape.size(), shift = r - whole.size();
+    for (size_t i = axes.size(); i-- > 0;) {
+      const size_t k = static_cast<size_t>(axes[i]) + shift;
+      const int64_t n = v.shape[k];
+      if (n >= 8192) { v = negated("reduce_sum", v, {static_cast<int64_t>(k)}); continue; }   // (the compiler refuses such products)
+      Shape swap(r);
+      for (size_t d = 0; d < r; d++) swap[d] = static_cast<int64_t>(d);
+      const bool last = k == r - 1, outer = k + 2 < r;
+      if (outer) { std::swap(swap[k], swap[r - 2]); v = transpose(v, swap); }
+      Shape ones(r, 1), to = v.shape;
+      ones[last ? r - 2 : r - 1] = n;
+      to[last ? r - 1 : r - 2] = 1;
+      const Val one = constant(v.t, ones, 1);
+      v = op("matmul", {{"x", ref(last ? v : one)}, {"y", ref(last ? one : v)}, {"transpose_x", flag(false)}, {"transpose_y", flag(false)}}, to, v.t);
+      sums_.insert(v.name);
+      if (outer) v = transpose(v, swap);
+    }
+    return whole.size() == 1 ? reshape(v, {1}) : v;
+  }
+
+  // Core ML on the CPU (macOS 26, M4) takes a Float16 maximum or minimum over part of a row only, in the last rows, when the last axes are
+  // reduced, have a multiple of 32 elements together, 256 or more, and the program has a matmul and a reshape. Not along the middle axis of
+  // [rows, elements, 1], so those axes are reduced as that; reduce() does the others.
+  Val max_of_rows(const Val& v, const Shape& axes) {
+    size_t from = v.shape.size();
+    int64_t n = 1;
+    for (; from > 0 && (v.shape[from - 1] == 1 || std::find(axes.begin(), axes.end(), static_cast<int64_t>(from - 1)) != axes.end()); from--) n *= v.shape[from - 1];
+    if (n < 256 || n % 32) return v;
+    Shape to = v.shape;
+    std::fill(to.begin() + static_cast<std::ptrdiff_t>(from), to.end(), 1);
+    const int64_t rows = numel(to);
+    return reshape(negated("reduce_min", reshape(v, {rows, n, 1}), {1}), to);
+  }
+
   Val reduce(const UOp* u) {
     const UOp* x = u->src[0];
     if (u->dtype == DType::Bool) refuse(u, "a Bool reduction is not rendered");
@@ -685,20 +743,19 @@ class Renderer {
     }
     Val v = value(x);
     const Shape xs = ms(x->shape);
-    Shape axes, s = v.shape;
+    Shape axes;
+    if (v.t == kF16 && std::any_of(u->arg.begin(), u->arg.end(), [&](int64_t a) { return v.shape[static_cast<size_t>(a)] > 1; })) {
+      reductions_++;
+      summed_ |= u->op == Op::ReduceSum;
+    }
+    if (v.t == kF16 && u->op == Op::ReduceMax && !opt_.ane) v = max_of_rows(v, u->arg);
     double copies = 1;   // a sum along a broadcast axis is a product
     for (int64_t a : u->arg) {
       const size_t k = static_cast<size_t>(a);
       if (v.shape[k] > 1) axes.push_back(a);
       else copies *= static_cast<double>(xs[k]);
-      s[k] = 1;
     }
-    // In Float16 as -sum(-x) and -min(-x), which are exact. As sum(x) and max(x), the ANE's compiler (macOS 26) gives one reduction
-    // another's values in 7% of the programs with 4 to 7 of them (docs/notes/uop-coreml.md).
-    const bool negate = v.t == kF16 && !axes.empty();
-    if (negate) v = times(v, -1);
-    if (!axes.empty()) v = op(u->op == Op::ReduceSum ? "reduce_sum" : negate ? "reduce_min" : "reduce_max", {{"x", ref(v)}, {"axes", ints(axes)}, {"keep_dims", flag(true)}}, s, v.t);
-    if (negate) v = times(v, -1);
+    if (!axes.empty()) v = v.t != kF16 ? along(u->op == Op::ReduceSum ? "reduce_sum" : "reduce_max", v, axes) : u->op == Op::ReduceMax ? negated("reduce_min", v, axes) : products_ ? sum(v, axes) : negated("reduce_sum", v, axes);
     return u->op == Op::ReduceSum && copies > 1 ? times(v, copies) : v;
   }
 
@@ -846,7 +903,17 @@ class Renderer {
 
 }  // namespace
 
-CoreMLProgram render_coreml(const std::vector<const UOp*>& roots, const CoreMLOptions& options) { return Renderer(options).run(roots); }
+CoreMLProgram render_coreml(const std::vector<const UOp*>& roots, const CoreMLOptions& options) {
+  Renderer r(options, options.ane);
+  CoreMLProgram p = r.run(roots);
+  if (!options.ane && r.mixes()) {
+    CoreMLProgram q = Renderer(options, true).run(roots);
+    if (q.weights != p.weights) throw Error("render_coreml: the two programs have different weights");
+    p.ane_model = std::move(q.model);
+    p.ane_text = std::move(q.text);
+  }
+  return p;
+}
 
 // ---- the runtime ----
 
@@ -934,12 +1001,35 @@ struct CoreMLModule::Impl {
 CoreMLModule::CoreMLModule() = default;
 CoreMLModule::~CoreMLModule() = default;
 
+// The ANE's compiler can give one of four reductions another's values. The program that is right there has sums that are imprecise
+// anywhere else, so it is used if Core ML plans all its products on the ANE; if not, the reductions of the other one are kept off the ANE.
 std::shared_ptr<CoreMLModule> CoreMLModule::build(const CoreMLProgram& p, Units units) {
+  if (p.ane_model.empty() || units == Units::CPUOnly || units == Units::CPUAndGPU) return load(p, units);
+  auto on = [](const CoreMLModule& m, const std::string& op, bool ane) {   // the operations `op`... planned on the ANE, or elsewhere
+    int n = 0;
+    for (const Placement& at : m.plan()) n += at.op.find(op) != std::string::npos && (at.device == "ANE") == ane;
+    return n;
+  };
+  const Units without = units == Units::All ? Units::CPUAndGPU : Units::CPUOnly;
+  {
+    objc::Pool pool;
+    if (!framework(nullptr) || !objc::cls("MLComputePlan")) return load(p, without);   // before macOS 14.4 Core ML does not say
+  }
+  std::shared_ptr<CoreMLModule> m = load(p, units);
+  if (on(*m, "reduce_", true) < kMixed) return m;
+  CoreMLProgram q = p;
+  q.model = p.ane_model;
+  q.text = p.ane_text;
+  m = load(q, units);
+  return on(*m, "matmul", false) == 0 ? m : load(p, without);
+}
+
+std::shared_ptr<CoreMLModule> CoreMLModule::load(const CoreMLProgram& p, Units units) {
   std::string why;
   if (!framework(&why)) throw Error("CoreMLModule: " + why);
   objc::Pool pool;
   std::shared_ptr<CoreMLModule> m(new CoreMLModule());
-  if (p.half) throw Error("CoreMLModule: a program rendered with CoreMLOptions::ane is for ANEModule");
+  if (p.ane) throw Error("CoreMLModule: a program rendered with CoreMLOptions::ane is for ANEModule");
   m->prog_ = p;
   m->impl_.reset(new Impl());
   Impl& I = *m->impl_;
@@ -973,8 +1063,9 @@ std::shared_ptr<CoreMLModule> CoreMLModule::build(const CoreMLProgram& p, Units 
 
 namespace {
 
-// Copies between row-major elements of 4 bytes and a multi-array, whose rows may be padded (its strides, in elements).
-void copy_elements(id array, const Shape& shape, unsigned char* raw, bool to_array) {
+// Copies between row-major elements of 4 bytes and a multi-array, whose rows may be padded (its strides, in elements). `half`: its
+// elements are Float16, the others Float32.
+void copy_elements(id array, const Shape& shape, unsigned char* raw, bool half, bool to_array) {
   id st = send(array, "strides");
   unsigned char* base = send<unsigned char*>(array, "dataPointer");
   std::vector<int64_t> stride;
@@ -984,7 +1075,19 @@ void copy_elements(id array, const Shape& shape, unsigned char* raw, bool to_arr
   for (int64_t i = 0; i < n; i++) {
     int64_t at = 0;
     for (size_t k = 0; k < ix.size(); k++) at += ix[k] * stride[k];
-    if (to_array) std::memcpy(base + 4 * at, raw + 4 * i, 4);
+    if (half) {
+      float f;
+      uint16_t h;
+      if (to_array) {
+        std::memcpy(&f, raw + 4 * i, 4);
+        h = half_of(f);
+        std::memcpy(base + 2 * at, &h, 2);
+      } else {
+        std::memcpy(&h, base + 2 * at, 2);
+        f = float_of_half(h);
+        std::memcpy(raw + 4 * i, &f, 4);
+      }
+    } else if (to_array) std::memcpy(base + 4 * at, raw + 4 * i, 4);
     else std::memcpy(raw + 4 * i, base + 4 * at, 4);
     for (size_t k = ix.size(); k-- > 0 && ++ix[k] == shape[k];) ix[k] = 0;
   }
@@ -1008,11 +1111,12 @@ std::vector<Array> CoreMLModule::run(const std::map<std::string, Array>& feeds) 
     Array a = feed_of(feeds, in, "CoreMLModule");
     if (in.dtype == DType::Bool) a.dtype = DType::Int32;
     const Shape s = ms(in.shape);
-    id arr = send(send(objc::cls("MLMultiArray"), "alloc"), "initWithShape:dataType:error:", shape_of(s), in.dtype == DType::Float32 ? 65568L : 131104L, &err);
+    const bool half = prog_.half && in.dtype == DType::Float32;
+    id arr = send(send(objc::cls("MLMultiArray"), "alloc"), "initWithShape:dataType:error:", shape_of(s), half ? 65552L : in.dtype == DType::Float32 ? 65568L : 131104L, &err);
     if (!arr) throw Error("CoreMLModule: no array for input " + in.name + ": " + objc::error_text(err));
     send(arr, "autorelease");
     std::vector<unsigned char> raw = raw_of(a);
-    copy_elements(arr, s, raw.data(), true);
+    copy_elements(arr, s, raw.data(), half, true);
     send<void>(dict, "setObject:forKey:", arr, objc::str("in" + std::to_string(k)));
   }
   id features = send(send(objc::cls("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", dict, &err);
@@ -1028,7 +1132,7 @@ std::vector<Array> CoreMLModule::run(const std::map<std::string, Array>& feeds) 
     if (!arr) throw Error("CoreMLModule: no output " + std::to_string(k));
     std::vector<unsigned char> raw(static_cast<size_t>(numel(o.shape)) * 4);
     const size_t first = static_cast<size_t>(std::find(prog_.features.begin(), prog_.features.end(), feature) - prog_.features.begin());
-    copy_elements(arr, ms(prog_.outputs[first].shape), raw.data(), false);
+    copy_elements(arr, ms(prog_.outputs[first].shape), raw.data(), prog_.half && o.dtype == DType::Float32, false);
     Array a = array_of(o.dtype == DType::Bool ? DType::Int32 : o.dtype, o.shape, raw.data());
     if (o.dtype == DType::Bool) {
       a.dtype = DType::Bool;
