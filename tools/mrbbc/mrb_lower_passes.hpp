@@ -5297,7 +5297,16 @@ int case_lit_kind(const mrb::Irep &irep, const mrb::Insn &in) {
 
 // SYM_IC: the word of a Symbol literal, kept in a cell of the name's (a zeroed word: false, so no Symbol) once the runtime has
 // given it: a Symbol's word never changes. tmp: the address the runtime writes it to.
+// COMPACT: the cells are one array that the program fills at its start (sym_cells_fill), and a literal is a load.
 std::string sym_word(Ctx &c, Shared &sh, const std::string &name, const std::string &tmp) {
+  if (sym_cells_filled()) {
+    const auto at = sh.sym_cell_at.emplace(name, sh.sym_cell_at.size());
+    if (at.second) sym_arg(sh, name), sh.sym_cell_names.push_back(name);
+    const std::string w = wty(), cp = c.fresh(), v = c.fresh();
+    c.line("(let " + cp + " (ptr " + w + ") (offset @\"mrbbc_symcells\" " + std::to_string(at.first->second * static_cast<std::size_t>(g_value_bytes)) + "))");
+    c.line("(let " + v + " " + w + " (load " + w + " " + cp + "))");
+    return v;
+  }
   const auto it = sh.sym_cells.emplace(name, "mrbbc_symic" + std::to_string(sh.sym_cells.size())).first;
   const std::string bytes = std::to_string(g_value_bytes), w = wty(), cell = "@\"" + it->second + "\"";
   if (sh.sym_cells_made.insert(name).second)

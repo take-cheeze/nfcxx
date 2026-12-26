@@ -1,0 +1,1 @@
+- mrbbc: with 16-byte values, `nil`, `true` and `false` as keys of a `compare_by_identity` Hash are found again (each store could add the key once more).

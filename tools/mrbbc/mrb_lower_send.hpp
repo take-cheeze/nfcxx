@@ -168,7 +168,8 @@ const SendRow kSendRows[] = {
     {"fetch", 1, 1, 1, "mrbbc_hash_fetch_blk", "rr1b", 0, 'b'},
     // the Enumerators of the iterations whose value the block's values make, and of a Hash's and an Integer's
     {"map collect select filter find_all reject filter_map flat_map collect_concat partition group_by sort_by min_by max_by find "
-     "detect each_pair each_key each_value each_entry each_index each_byte", 0, 0, 0, "mrbbc_blockless", "rvns", 0, ' ', "bl"},
+     "detect each_pair each_key each_value each_entry each_index each_byte select! filter! keep_if reject! delete_if sort_by! "
+     "find_index index transform_values", 0, 0, 0, "mrbbc_blockless", "rvns", 0, ' ', "bl"},
     {"upto downto", 0, 1, 1, "mrbbc_blockless", "rvns", 0, ' ', "bl"},
     {"min", 0, 1, 1, "mrbbc_minmax_n", "rr1c", 0, 'u'},
     {"max", 0, 1, 1, "mrbbc_minmax_n", "rr1c", 1, 'u'},
@@ -188,7 +189,8 @@ const SendRow kSendRows[] = {
     {"merge! update", 1, 1, 1, "mrbbc_hash_merge_blk", "rr1bc", 1, 'u'},
     // Math's functions (mrbbc_math1 and mrbbc_math2 check the receiver is Math)
     {"atan2 hypot", 0, 2, 2, "mrbbc_math2", "rrs12", 0, ' '},
-    {"sqrt cbrt exp log log2 log10 sin cos tan asin acos atan sinh cosh tanh", 0, 1, 1, "mrbbc_math1", "rrs1", 0, ' '},
+    {"sqrt cbrt exp log log2 log10 sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh erf erfc gamma lgamma frexp log1p "
+     "expm1", 0, 1, 1, "mrbbc_math1", "rrs1", 0, ' '},
     // class_eval, module_eval and instance_eval of a String (the source is the first argument): a closed world has no eval,
     // so the call raises NotImplementedError when it runs
     {"class_eval module_eval instance_eval", 0, 1, 3, "mrbbc_eval_string", "rrs1", 0, 'u'},
@@ -1580,7 +1582,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     return;
   }
   const std::vector<std::pair<int, std::string>> owner_arms =
-      (dispatch && direct_m < 0 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
+      // (a name that a row of the builtins answers, or that the prelude has a __super__ method of: a receiver of no arm's class may
+      // be the core's, Array#keep_if beside the prelude's Set#keep_if)
+      (dispatch && row == nullptr && core_super_name(sh, name).empty() && direct_m < 0 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
        !c.fret_meth && !c.fret_acc && c.spec_name != name)
           ? owner_call_arms(sh, c, mode, name, n, k, has_blk, native)
           : std::vector<std::pair<int, std::string>>{};
@@ -1799,7 +1803,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else {
       // SHL_INLINE: two small integers whose shifted value is one too (nothing shifted out of the word) need no call
       std::string done;
-      if (word_layout()) {
+      if (word_layout() && !g_compact) {
         const std::string w = wty();
         done = done_label(c);
         const std::string va = load_word(c, c.reg(a)), vb = load_word(c, c.reg(a + 1));

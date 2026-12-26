@@ -737,6 +737,8 @@ struct Shared {
   std::map<std::string, int> lit_index;
   std::map<std::string, std::string> sym_cells;  // SYM_IC: a Symbol literal's name -> the cell of its word (sym_word)
   std::set<std::string> sym_cells_made;          // the names whose cell is in the data
+  std::map<std::string, std::size_t> sym_cell_at;  // COMPACT: a Symbol literal's name -> its place in mrbbc_symcells (sym_word)
+  std::vector<std::string> sym_cell_names;         // and the names in that order
   std::map<std::string, std::string> strings;    // a string literal's bytes -> its data item (string_data)
   std::set<int> heap_blocks;                     // the blocks whose frame is on the heap: the dispatcher enters them with their closure
   // define_method and define_singleton_method (mrbbc_define_method): every method they make is the one method number dm_id
@@ -999,6 +1001,7 @@ struct Ctx {
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
+  bool owns = false;  // the function's frame is on the heap: heap of the function itself, and the same in its regions, which run on its frame
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
   bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
@@ -1251,6 +1254,9 @@ bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.cou
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
 // have a switch of their own are off.
 bool g_compact = false;
+// The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
+// only the runtime does (mrbrt.c, str_by_char), so no site reads them from the object.
+bool g_utf8_strings = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
@@ -2319,7 +2325,7 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
 // that is lowered for size (--compact) keeps the call.
 std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx, bool enc) {
   const std::string got = c.fresh();
-  if (g_compact || !ary_index_inline()) {
+  if (g_compact || g_utf8_strings || !ary_index_inline()) {
     c.line("(let " + got + " int (call int &\"" + (enc ? "mrbbc_chr_enc_at" : "mrbbc_chr_at") + (idx.empty() ? "0" : "") + "\" " + recv + "))");
     return got;
   }
@@ -2357,7 +2363,8 @@ std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx,
 // String's size is its bytes', as mrbbc_send0 gives it), or recv.bytesize when it is a String (str), then a jump to `done`.
 void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
   int opened = 0;
-  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened, !str);
+  const bool array = !str && g_utf8_strings;  // (a String's size is the runtime's)
+  const std::string p = open_if_kind(c, recv, array ? kGcAry : kGcStr, array ? kTagAry : kTagStr, opened, !str && !array);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -3010,6 +3017,9 @@ std::string sym_ns_arg(Shared &sh, const std::string &name) {
 // the dispatcher's.
 // mrbbc_respond_to's count of arguments, with the check of --literal-respond-to
 std::string respond_count(unsigned n) { return "(const long " + std::to_string(g_literal_respond_to ? n | 4 : n) + ")"; }
+// COMPACT: whether the words of the Symbol literals are filled in at the program's start (sym_cells_fill). A module's names
+// are in no table of its own, and an index past the names (--strip-symtab) has none.
+bool sym_cells_filled() { return g_compact && g_sym_ids && !g_strip_symtab && !g_module_mode; }
 bool compact_sends() { return g_compact && !g_no_ic && !g_no_sym_names && !g_module_mode; }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
@@ -7241,6 +7251,26 @@ void number_sym_ids(Shared &sh) {
   for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
 }
 
+// COMPACT: mrbbc_symcells, the words of the program's Symbol literals (sym_word), and the call that makes them, right after the
+// table of names is there.
+void sym_cells_fill(Shared &sh) {
+  const std::size_t n = sh.sym_cell_names.size();
+  if (n == 0) return;
+  std::string at;
+  for (const std::string &name : sh.sym_cell_names) {
+    const std::size_t k = sh.sym_final.at(static_cast<std::size_t>(sh.sym_ids.at(name)));
+    for (int b = 0; b < 4; ++b) at += static_cast<char>((k >> (8 * b)) & 0xff);
+  }
+  add_data(sh, "mrbbc_symcell_ids", at);
+  const std::string bytes = std::to_string(n * static_cast<std::size_t>(g_value_bytes));
+  sh.data << "(global \"mrbbc_symcells\" (array " << bytes << " char) " << bytes << " " << g_value_bytes << " (static) (init (zero 0 "
+          << bytes << ")))\n";
+  const std::size_t init = sh.functions.find("  (eval (call void &\"mrbbc_symtab_init");
+  if (init == std::string::npos) throw std::runtime_error("sym_cells_fill: the module has no mrbbc_symtab_init call");
+  sh.functions.insert(sh.functions.find('\n', init) + 1,
+                      "  (eval (call void &\"mrbbc_sym_cells\" @\"mrbbc_symcells\" @\"mrbbc_symcell_ids\" (const long " + std::to_string(n) + ")))\n");
+}
+
 }  // namespace
 
 // --world-enter: a call of mrbbc_world_enter_call with the body's number and its call (argv, blk, argc, kw) at the start of
@@ -7527,8 +7557,15 @@ std::size_t irep_count(const mrb::Irep &irep) {
 }
 constexpr std::size_t kCompactIreps = 20000;
 
+// Whether the body or one inside it names the symbol.
+bool irep_names(const mrb::Irep &irep, const std::string &name) {
+  return std::find(irep.syms.begin(), irep.syms.end(), name) != irep.syms.end() ||
+         std::any_of(irep.reps.begin(), irep.reps.end(), [&](const mrb::Irep &r) { return irep_names(r, name); });
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
   LowerOptions options = given;
+  g_utf8_strings = irep_names(module.root, "__utf8_strings");
   g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;
@@ -7976,6 +8013,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
   if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  sym_cells_fill(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);
     if (!out) throw std::runtime_error("cannot write " + options.sym_map);

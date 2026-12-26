@@ -1,0 +1,1 @@
+- mrbbc on MMTk: a Hash whose keys are objects or classes keeps its index, instead of a walk over every key per lookup.

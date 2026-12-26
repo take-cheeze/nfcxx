@@ -2083,7 +2083,7 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
     const std::string nd = num(sh.depth.at(&c.irep) - 1);
     c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
            " $\"frame\" %4 %3 %5 (const long " + nd + ")))");
-    if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(dst) + " (const long " + nd + ")))");
+    if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(dst) + " (const long " + nd + ")))");
     if (s.open)  // (map frames of blocks: its frame, home and disp, nd + 1 frames)
       c.line("(eval (call void &\"mrbbc_clo_open_nested\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + " (const long " +
              num(sh.depth.at(&c.irep)) + ")))");
@@ -2091,7 +2091,7 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   }
   c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
          " $\"frame\" $\"frame\"))");
-  if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
+  if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
   if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
 }
 
@@ -2628,8 +2628,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
                          const std::map<std::uint32_t, int> *seed, std::vector<bool> *reached_out) {
   using Facts = std::map<std::uint32_t, int>;
   const std::size_t n = insns.size();
-  TypeFacts out(n);
-  if (n == 0) return out;
+  if (n == 0) return {};
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
   const std::set<std::size_t> landing = landing_pcs(irep, insns);  // (a MOVE before a send reaches it only on a fallthrough)
@@ -2665,6 +2664,10 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   auto arrs_live = [&](std::size_t j, std::uint32_t r) {
     return alive == nullptr || r >= (*alive)[j].size() || (*alive)[j][r];
   };
+  // A literal of thousands of elements (mrbc_rb's extended registers) has a register with a kind per element, and a table of them
+  // per instruction: gigabytes. Of a body that large only the first registers have facts; the others are as any unknown value.
+  constexpr std::uint32_t kFactRegs = 256;
+  const bool few_regs = irep.nregs > kFactRegs && n * irep.nregs > (std::size_t{1} << 24);
   // the pcs that start with nothing proved
   std::set<std::size_t> top;
   for (const mrb::Catch &h : irep.catches) {
@@ -3045,6 +3048,13 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (arrs) arrs_lose_all();
       f.clear();
     }
+    if (few_regs && !f.empty() && f.rbegin()->first >= kFactRegs) {
+      const auto from = f.lower_bound(kFactRegs);
+      if (arrs) {
+        for (auto it = from; it != f.end(); ++it) arrs_lose_in(it->second, 6);
+      }
+      f.erase(from, f.end());
+    }
     if (ends) continue;
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
       merge(in.pc, jump_target(in, s16(in.args.at(0))), f);
@@ -3070,10 +3080,6 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (insns[j].op != mrb::OP_JMP) break;
     }
     if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
-  }
-  for (std::size_t i = 0; i < n; ++i) {
-    // a forced pc's entry is the body's entry facts (self), the one join it takes: nothing else is proved there
-    if (reached[i]) out[i] = in_facts[i];
   }
   if (arrs) {
     // a register a block of the body sets, or one a block below its own blocks reads, holds its Array where the facts of that
@@ -3110,7 +3116,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     }
   }
   if (reached_out != nullptr) *reached_out = reached;
-  return out;
+  // a forced pc's entry is the body's entry facts (self), the one join it takes: nothing else is proved there. An instruction
+  // that is not reached has none.
+  return in_facts;
 }
 
 // The facts the lowering reads: no register that may hold nil has one
@@ -3877,8 +3885,10 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
   for (std::size_t i = 0; i < n0; ++i) index[insns[i].pc] = i;
   // a specialized entry's parameters' facts (spec_call) hold here too
   const std::map<std::uint32_t, int> *pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
-  TypeFacts gen_raw;
-  const TypeFacts gen = type_facts(irep, insns, no_complex, nullptr, pseed, nullptr, nullptr, &gen_raw);
+  // (made for the first loop that can be versioned: a table of a map per instruction, gigabytes for the largest top-level
+  // bodies of a whole program, most of which have no such loop. insns is the body's own until then)
+  TypeFacts gen, gen_raw;
+  bool have_gen = false;
   auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
@@ -3930,6 +3940,10 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
       copy.push_back(d);
     }
     if (!ok) continue;
+    if (!have_gen) {
+      gen = type_facts(irep, insns, no_complex, nullptr, pseed, nullptr, nullptr, &gen_raw);
+      have_gen = true;
+    }
     const std::size_t c0 = insns.size();  // the copy's header, once appended
     auto cidx = [&](std::size_t k) { return c0 + (k - h); };
     // the registers read in the loop before they are written, on some path from the header (paths that leave the loop
@@ -6412,6 +6426,8 @@ void esc_prepare(Shared &sh) {
   // numbers start at g_method_base: no summaries, so every object escapes
   if (g_module_mode) return;
   opsend_prepare(sh);  // (the operators a method body defines: opsend_esc_call)
+  // (the flags and the calls after each send cost a compact program more than the instances it would reuse)
+  if (g_compact) return;
   // --no-ic has no summaries either: what they pay for is the simple new's reuse, and its per-site cells (128 bytes of
   // static data each) are what --no-ic keeps out of RAM
   if (g_no_ic) return;
@@ -8004,6 +8020,7 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
 void spec_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.spec_name.clear();
   c.spec_tys.clear();
+  if (g_compact) return;  // (entries of their own, and a call through them at each site, are what COMPACT saves)
   if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n == 0 || n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
