@@ -1,7 +1,8 @@
 (ir-module "inline_ret_done_locals.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
 (global "errors" int 4 4 (init (zero 0 4)))
-(data "const" (const (array 7 (const char))) (string "failed\000"))
-(data "const.1" (const (array 5 (const char))) (string "text\000"))
+(global "one" (volatile int) 4 4 (init
+    (scalar 0 int (const int 1))))
+(data "const" (const (array 5 (const char))) (string "text\000"))
 
 (function "_Z2wrPKcm"
   (ret unsigned_long)
@@ -77,7 +78,9 @@
   (if %7
     (then
       (block
-        (let %8 int (call int &"puts" @"const")))))
+        (let %8 int (load int @"errors"))
+        (let %9 int (wadd int %8 (const int 100)))
+        (store int @"errors" %9))))
   (return))
 
 (function "_Z2atPKii"
@@ -216,115 +219,114 @@
 
 (function "main"
   (ret int)
-  (params (param %0 "argc" int) (param %1 "tmp" (ptr (ptr char))))
+  (params)
   (slot "argc" int 4 4)
-  (slot "tmp" (ptr (ptr char)) 8 8)
   (slot "s" (ptr (const char)) 8 8)
   (slot "n" unsigned_long 8 8)
   (slot "t" (ptr (const char)) 8 8)
-  (slot "tmp.1" (ptr (const char)) 8 8)
-  (slot "tmp.2" unsigned_long 8 8)
+  (slot "tmp" (ptr (const char)) 8 8)
+  (slot "tmp.1" unsigned_long 8 8)
   (slot "a" (array 5 int) 20 4)
   (slot "b" (array 3 int) 12 4)
   (slot "seen" int 4 4)
+  (let %0 int (load.v int @"one"))
   (store int $"argc" %0)
-  (store (ptr (ptr char)) $"tmp" %1)
-  (store (ptr (const char)) $"s" @"const.1")
-  (let %2 int (load int $"argc"))
-  (let %3 unsigned_long (iconv unsigned_long %2))
-  (let %4 unsigned_long (wadd unsigned_long %3 (const unsigned_long 0x100000003)))
-  (store unsigned_long $"n" %4)
+  (store (ptr (const char)) $"s" @"const")
+  (let %1 int (load int $"argc"))
+  (let %2 unsigned_long (iconv unsigned_long %1))
+  (let %3 unsigned_long (wadd unsigned_long %2 (const unsigned_long 0x100000003)))
+  (store unsigned_long $"n" %3)
+  (let %4 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (store (ptr (const char)) $"t" %4)
   (let %5 (ptr (const char)) (load (ptr (const char)) $"s"))
-  (store (ptr (const char)) $"t" %5)
-  (let %6 (ptr (const char)) (load (ptr (const char)) $"s"))
-  (store (ptr (const char)) $"tmp.1" %6)
-  (let %7 unsigned_long (load unsigned_long $"n"))
-  (store unsigned_long $"tmp.2" %7)
-  (let %8 (ptr (const char)) (load (ptr (const char)) $"tmp.1"))
-  (let %9 unsigned_long (load unsigned_long $"tmp.2"))
-  (eval (call void &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a83putEPKcm" %8 %9))
-  (let %10 (ptr (const char)) (load (ptr (const char)) $"t"))
-  (let %11 (ptr (const char)) (load (ptr (const char)) $"s"))
-  (let %12 bool (ne (ptr (const char)) %10 %11))
-  (let %13 bool (const bool 1))
+  (store (ptr (const char)) $"tmp" %5)
+  (let %6 unsigned_long (load unsigned_long $"n"))
+  (store unsigned_long $"tmp.1" %6)
+  (let %7 (ptr (const char)) (load (ptr (const char)) $"tmp"))
+  (let %8 unsigned_long (load unsigned_long $"tmp.1"))
+  (eval (call void &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a83putEPKcm" %7 %8))
+  (let %9 (ptr (const char)) (load (ptr (const char)) $"t"))
+  (let %10 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (let %11 bool (ne (ptr (const char)) %9 %10))
+  (let %12 bool (const bool 1))
+  (if %11
+    (then)
+    (else
+      (let %13 unsigned_long (load unsigned_long $"n"))
+      (let %14 int (load int $"argc"))
+      (let %15 unsigned_long (iconv unsigned_long %14))
+      (let %16 unsigned_long (wadd unsigned_long %15 (const unsigned_long 0x100000003)))
+      (let %17 bool (ne unsigned_long %13 %16))
+      (set %12 %17)))
+  (let %18 bool (const bool 1))
   (if %12
     (then)
     (else
-      (let %14 unsigned_long (load unsigned_long $"n"))
-      (let %15 int (load int $"argc"))
-      (let %16 unsigned_long (iconv unsigned_long %15))
-      (let %17 unsigned_long (wadd unsigned_long %16 (const unsigned_long 0x100000003)))
-      (let %18 bool (ne unsigned_long %14 %17))
-      (set %13 %18)))
-  (let %19 bool (const bool 1))
-  (if %13
-    (then)
-    (else
-      (let %20 int (load int @"errors"))
-      (let %21 bool (ne int %20 (const int 0)))
-      (set %19 %21)))
-  (if %19
+      (let %19 int (load int @"errors"))
+      (let %20 bool (ne int %19 (const int 0)))
+      (set %18 %20)))
+  (if %18
     (then
       (block
         (return (const int 1)))))
   (store int $"a" (const int 1))
-  (let %22 (ptr int) (offset $"a" 4))
-  (store int %22 (const int 0))
-  (let %23 (ptr int) (offset $"a" 8))
-  (store int %23 (const int 2))
-  (let %24 (ptr int) (offset $"a" 12))
-  (store int %24 (const int 3))
-  (let %25 (ptr int) (offset $"a" 16))
-  (store int %25 (const int 0))
+  (let %21 (ptr int) (offset $"a" 4))
+  (store int %21 (const int 0))
+  (let %22 (ptr int) (offset $"a" 8))
+  (store int %22 (const int 2))
+  (let %23 (ptr int) (offset $"a" 12))
+  (store int %23 (const int 3))
+  (let %24 (ptr int) (offset $"a" 16))
+  (store int %24 (const int 0))
   (store int $"b" (const int 0))
-  (let %26 (ptr int) (offset $"b" 4))
-  (store int %26 (const int -7))
-  (let %27 (ptr int) (offset $"b" 8))
-  (store int %27 (const int 1))
+  (let %25 (ptr int) (offset $"b" 4))
+  (store int %25 (const int -7))
+  (let %26 (ptr int) (offset $"b" 8))
+  (store int %26 (const int 1))
   (store int $"seen" (const int 9))
-  (let %28 (ptr int) (bitcast (ptr int) $"a"))
-  (let %29 (ptr (const int)) (bitcast (ptr (const int)) %28))
-  (let %30 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %29 (const int 5) $"seen"))
-  (let %31 bool (ne int %30 (const int 106)))
-  (let %32 bool (const bool 1))
-  (if %31
+  (let %27 (ptr int) (bitcast (ptr int) $"a"))
+  (let %28 (ptr (const int)) (bitcast (ptr (const int)) %27))
+  (let %29 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %28 (const int 5) $"seen"))
+  (let %30 bool (ne int %29 (const int 106)))
+  (let %31 bool (const bool 1))
+  (if %30
     (then)
     (else
-      (let %33 int (load int $"seen"))
-      (let %34 bool (ne int %33 (const int 1)))
-      (set %32 %34)))
-  (if %32
+      (let %32 int (load int $"seen"))
+      (let %33 bool (ne int %32 (const int 1)))
+      (set %31 %33)))
+  (if %31
     (then
       (block
         (return (const int 2)))))
-  (let %35 (ptr int) (bitcast (ptr int) $"b"))
-  (let %36 (ptr (const int)) (bitcast (ptr (const int)) %35))
-  (let %37 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %36 (const int 3) $"seen"))
-  (let %38 bool (ne int %37 (const int 7)))
-  (if %38
+  (let %34 (ptr int) (bitcast (ptr int) $"b"))
+  (let %35 (ptr (const int)) (bitcast (ptr (const int)) %34))
+  (let %36 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %35 (const int 3) $"seen"))
+  (let %37 bool (ne int %36 (const int 7)))
+  (if %37
     (then
       (block
         (return (const int 3)))))
-  (let %39 (ptr int) (bitcast (ptr int) $"a"))
-  (let %40 (ptr (const int)) (bitcast (ptr (const int)) %39))
-  (let %41 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %40 (const int 5) $"seen"))
-  (let %42 bool (ne int %41 (const int 5)))
-  (let %43 bool (const bool 1))
-  (if %42
+  (let %38 (ptr int) (bitcast (ptr int) $"a"))
+  (let %39 (ptr (const int)) (bitcast (ptr (const int)) %38))
+  (let %40 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %39 (const int 5) $"seen"))
+  (let %41 bool (ne int %40 (const int 5)))
+  (let %42 bool (const bool 1))
+  (if %41
     (then)
     (else
-      (let %44 int (load int $"seen"))
-      (let %45 bool (ne int %44 (const int 6144)))
-      (set %43 %45)))
-  (if %43
+      (let %43 int (load int $"seen"))
+      (let %44 bool (ne int %43 (const int 6144)))
+      (set %42 %44)))
+  (if %42
     (then
       (block
         (return (const int 4)))))
-  (let %46 (ptr int) (bitcast (ptr int) $"b"))
-  (let %47 (ptr (const int)) (bitcast (ptr (const int)) %46))
-  (let %48 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %47 (const int 3) $"seen"))
-  (let %49 bool (ne int %48 (const int -7)))
-  (if %49
+  (let %45 (ptr int) (bitcast (ptr int) $"b"))
+  (let %46 (ptr (const int)) (bitcast (ptr (const int)) %45))
+  (let %47 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %46 (const int 3) $"seen"))
+  (let %48 bool (ne int %47 (const int -7)))
+  (if %48
     (then
       (block
         (return (const int 5)))))

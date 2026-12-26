@@ -1,7 +1,6 @@
 // EXPECT: 0
 // A function inlined at a call that returns from its middle: its own locals named ret and done are not the inliner's result
 // slot and done flag. (gobject-introspection's write_all: the size_t ret was stored over the int result and a saved register.)
-extern "C" int puts(const char *);
 int errors;
 __attribute__((noinline)) unsigned long wr(const char *p, unsigned long n) { __asm__ volatile("" : "+r"(p)); return n; }
 static int write_all(const char *p, unsigned long count, unsigned long *written) {
@@ -13,7 +12,7 @@ static int write_all(const char *p, unsigned long count, unsigned long *written)
 }
 __attribute__((noinline)) static void put(const char *s, unsigned long n) {
   unsigned long written;
-  if (!write_all(s, n, &written)) puts("failed");
+  if (!write_all(s, n, &written)) errors += 100;
 }
 
 __attribute__((noinline)) int at(const int *a, int i) { __asm__ volatile("" : "+r"(a)); return a[i]; }
@@ -41,7 +40,9 @@ static int scan_int(const int *a, int n, int *seen) {
   return 5;
 }
 
-int main(int argc, char **) {
+volatile int one = 1;
+int main() {
+  int argc = one;
   const char *s = "text";
   unsigned long n = argc + 0x100000003UL;
   const char *t = s;
