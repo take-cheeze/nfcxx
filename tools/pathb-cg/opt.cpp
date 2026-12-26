@@ -1951,7 +1951,7 @@ static bool hoist_loads(Fn &f) {
 // Induction variable strength reduction + end-pointer comparison for counted
 // loops `for (int i = 0; i < n; i++)` on 64-bit targets. Turns repeated
 // `base + extsw(i) * sc` into a pointer phi `p += sc` and replaces `i < n`
-// with `p < base + max(n, 0) * sc` when `i` has no other uses.
+// with `p != base + max(n, 0) * sc` when `i` has no other uses.
 static bool ivsr(Fn &f, const Options &opt) {
   if (opt.words()) return false;
   count_uses(f);
@@ -2251,7 +2251,7 @@ static bool ivsr(Fn &f, const Options &opt) {
       }
       if (end) {
         Ins &hc = f.blk[h].ins[hcmp_idx];
-        hc.cc = CcB;
+        hc.cc = CcNE;   // (the base may be any number: base + i * sc may pass 0 on its way to the end, but it meets the end exactly)
         hc.acls = L;
         hc.a = g.pv;
         hc.b = end;
