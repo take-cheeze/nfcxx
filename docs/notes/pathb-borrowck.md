@@ -4323,6 +4323,17 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
   that only say that a loan is still active are judged by whether it is needed there (`@while_active`). The second solution is kept
   where a local still holds a pointer of an earlier instance of a loan that is made again.
 
+- A large module's text is read into forms directly, without a list of tokens, and equal names are one String. The copy of the call
+  effects for a candidate summary shares the module's table and holds one entry of its own (`BorrowCallEffects#with`), and what
+  `BorrowLayouts` finds of a struct type (`held_type`, `plain_pointer_type`, `loaded_pointers`, `held_offsets`, `external_offsets`)
+  is kept by the type's name. The checker of `tools/pathb-cg/x64-isel.cpp` went from 6.5 to 4.6 s, `lib/uop/nfcuop_axera.cpp` from
+  6.0 to 4.6 s; `tools/lean/lean_lower.cpp` stayed at 19 s (`--assume-calls`, one run each on a shared machine).
+- Open: the compiled checker does not finish `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) in 9 GB of address space. It ran out of
+  memory after about 100 s before these changes, before it printed anything, and after 246 s since, with the summaries printed.
+  CRuby finishes it in 1.4 GB, in 7 to 8 minutes. The compiled program's heap reached 4.4 GB within 20 s; the runtime lets a heap
+  grow by three times its live bytes between collections (`GC_GROWTH_PERCENT`), which is the first thing to look at. In CRuby a
+  third of the time is the collector's, and three functions (`type_flow_prepare`, `lower_irep`, `collect`) take 146 s of the checks.
+
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |
 | nfcast_js_proxy | 0.7, 0.3 | 1.5, 1.8 |

@@ -38,8 +38,6 @@ class IRSym
   end
 end
 
-LPAREN = '('.freeze
-RPAREN = ')'.freeze
 SIGIL_DOLLAR = '$'.freeze
 SIGIL_AT = '@'.freeze
 SIGIL_AMP = '&'.freeze
@@ -99,8 +97,13 @@ def octal?(c)
   c >= 48 && c <= 55
 end
 
-def tokenize(text)
-  toks = []
+# The list of top-level forms of TEXT. A form is an Array, or an atom (String, IRStr, IRSym). Equal atoms and equal names are one
+# String: a module says the names of its functions and types, hundreds of bytes each, over and over.
+def parse_forms(text)
+  top = []
+  open = [] # the forms around CUR
+  cur = top
+  known = {}
   i = 0
   n = text.bytesize
   sp = SPACE_BYTE
@@ -109,18 +112,22 @@ def tokenize(text)
     if sp[c]
       i += 1
     elsif c == 40
-      toks << LPAREN
+      open << cur
+      cur = []
       i += 1
     elsif c == 41
-      toks << RPAREN
+      raise BadIR, "unbalanced ')' in IR" if open.empty?
+      done = cur
+      cur = open.pop
+      cur << done
       i += 1
     elsif c == 34
       s, i = read_string(text, i)
-      toks << IRStr.new(s)
+      cur << IRStr.new(known[s] ||= s)
     elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
       s, i = read_string(text, i + 1)
       sig = c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP)
-      toks << IRSym.new(sig, s)
+      cur << IRSym.new(sig, known[s] ||= s)
     else
       j = i + 1
       while j < n
@@ -128,31 +135,14 @@ def tokenize(text)
         break if sp[d] || d == 40 || d == 41 || d == 34
         j += 1
       end
-      toks << text.byteslice(i, j - i)
+      s = text.byteslice(i, j - i)
+      cur << (known[s] ||= s)
       i = j
     end
   end
-  toks
+  raise BadIR, "unbalanced '(' in IR" unless open.empty?
+  top
 end
-
-# The list of top-level forms. A form is an Array, or an atom (String, IRStr, IRSym).
-def parse_forms(toks)
-  stack = [[]]
-  toks.each do |t|
-    if t.equal?(LPAREN)
-      stack << []
-    elsif t.equal?(RPAREN)
-      raise BadIR, "unbalanced ')' in IR" if stack.length == 1
-      done = stack.pop
-      stack[-1] << done
-    else
-      stack[-1] << t
-    end
-  end
-  raise BadIR, "unbalanced '(' in IR" if stack.length != 1
-  stack[0]
-end
-
 
 # --emitted-only: the text without the library functions that nothing kept refers to, which are most of a module that includes a few
 # headers. Every top-level form starts a line. A name is taken for a reference wherever it could be one, so what emitted_functions finds
@@ -202,6 +192,12 @@ def reached_text(text)
   out = []
   chunks.each_with_index { |c, i| out << c if keep[i] }
   out.join("\n")
+end
+
+# The forms of the file PATH. (Its text is done with here.)
+def read_module(path, emitted_only)
+  text = File.read(path)
+  parse_forms(emitted_only ? reached_text(text) : text)
 end
 
 MAX_SLOT = 4096 # bytes of a local, whose states are kept one by one
@@ -274,6 +270,17 @@ class BorrowLayouts
       @raw[k] = f
     end
     @raw.each_key { |k| resolve(k, []) }
+    # What the methods below found of a struct type, by its name: a record of many members is asked about each of them.
+    @held_types = {}
+    @plain_types = {}
+    @held_at = {}
+    @external_at = {}
+    @loaded = {}
+  end
+
+  # The name of the struct type TY, or nil for another type.
+  def struct_name(ty)
+    ty.is_a?(Array) && ty[0] == 'struct' && ty.length == 2 && ty[1].is_a?(IRStr) ? ty[1].to_s : nil
   end
 
   def head(x)
@@ -313,7 +320,12 @@ class BorrowLayouts
   attr_reader :rust
   attr_accessor :lenient_init # see LocalLifetime#unset?
   attr_accessor :assume_calls # see LocalLifetime#step
-  attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
+
+  # Rust's references may refer to references and arrays (held_pointee?)
+  def rust=(rust)
+    @plain_types = {} unless rust == @rust
+    @rust = rust
+  end
 
   def interior
     @interior || {}
@@ -327,6 +339,8 @@ class BorrowLayouts
   def marks!(forms)
     @external_marks = {}
     @held_marks = {}
+    @held_at = {}
+    @external_at = {}
     forms.each do |f|
       next unless %w[borrow-external borrow-held].include?(head(f))
       raise @bad, "#{f[0]} form" unless f.length == 3 && head(f[1]) == 'struct'
@@ -352,7 +366,8 @@ class BorrowLayouts
 
   # The byte offsets of a value of TY that hold an external field's pointer, at any depth.
   def external_offsets(ty)
-    marked_offsets(ty, @external_marks)
+    name = struct_name(ty)
+    name ? @external_at[name] ||= marked_offsets(ty, @external_marks).freeze : marked_offsets(ty, @external_marks)
   end
 
   # The byte offsets of a value of TY that hold the captured this of a lambda (the field "<this>" of a closure layout).
@@ -372,7 +387,8 @@ class BorrowLayouts
 
   # The byte offsets of a value of TY that hold a reference member, at any depth.
   def held_offsets(ty)
-    marked_offsets(ty, @held_marks)
+    name = struct_name(ty)
+    name ? @held_at[name] ||= marked_offsets(ty, @held_marks).freeze : marked_offsets(ty, @held_marks)
   end
 
   def marked_offsets(ty, marks)
@@ -389,21 +405,31 @@ class BorrowLayouts
   # The pointee type of the reference member at byte OFF of a value of TY and whether it is const, or nil.
   def held_type(ty, off)
     return nil if @held_marks.nil? || @held_marks.empty?
+    name = struct_name(ty)
+    return held_types(ty)[off] unless name
+    (@held_types[name] ||= held_types(ty))[off]
+  end
+
+  # held_type of each offset that has one.
+  def held_types(ty)
     desc = begin
       field_type(ty, [])
     rescue @bad, @refused
       nil
     end
-    return nil unless desc
+    found = {}
+    return found unless desc
     desc[:objects].each do |o, k|
-      next unless (@held_marks[k] || []).include?(off - o)
+      marks = @held_marks[k]
+      next unless marks
       @raw[k].drop(4).each do |field|
-        next unless number(field[2]) == off - o
+        at = number(field[2])
+        next if found.key?(o + at) || !marks.include?(at)
         t = field[3][1]
-        return head(t) == 'const' && t.length == 2 ? [t[1], true] : [t, false]
+        found[o + at] = head(t) == 'const' && t.length == 2 ? [t[1], true] : [t, false]
       end
     end
-    nil
+    found
   end
 
   # The pointee type of the plain pointer member at byte OFF of a value of TY and whether it is const, as [type, const], or nil
@@ -420,6 +446,14 @@ class BorrowLayouts
       return held_pointee?(pt) ? [pt, c] : nil
     end
     return nil if head(ty) != 'struct'
+    name = struct_name(ty)
+    return member_pointer_type(ty, off) unless name
+    known = (@plain_types[name] ||= {})
+    known[off] = member_pointer_type(ty, off) unless known.key?(off)
+    known[off]
+  end
+
+  def member_pointer_type(ty, off)
     return nil if held_offsets(ty).include?(off) || external_offsets(ty).include?(off)
     desc = begin
       field_type(ty, [])
@@ -465,6 +499,11 @@ class BorrowLayouts
   # pointer fields and reference members, and the pointer members of its unions (union-of fields and union objects),
   # whose bytes a scalar member may hold instead. Not elements of arrays.
   def loaded_pointers(ty)
+    name = struct_name(ty)
+    name ? @loaded[name] ||= find_loaded_pointers(ty).freeze : find_loaded_pointers(ty)
+  end
+
+  def find_loaded_pointers(ty)
     desc = begin
       field_type(ty, [])
     rescue @bad, @refused
@@ -629,7 +668,7 @@ end
 # checked against its summary (LocalLifetime#contract_regions).
 # Keep this validator synchronized across the three standalone IR tools.
 class BorrowCallEffects
-  attr_accessor :entries
+  attr_reader :entries
   # The element types of a cstr or counted argument (its pointee is one byte), and the integer types of a count.
   STRING_CHARACTERS = %w[char signed_char unsigned_char].freeze
   STRING_COUNTS = %w[int unsigned_int long unsigned_long long_long unsigned_long_long].freeze
@@ -661,19 +700,33 @@ class BorrowCallEffects
     end
   end
 
-  # A copy whose entry for NAME is replaced by FORM, or removed when FORM is nil.
+  # A copy whose entry for NAME is replaced by FORM, or removed when FORM is nil. It shares the other entries (there is a copy for
+  # each candidate of a search, and a module has tens of thousands of them), so it is of use until this one is changed (add).
   def with(name, form)
+    entry = form ? parse(form)[1] : nil
     copy = dup
-    entries = @entries.dup
-    copy.entries = entries
     copy.log = nil
     copy.reset_virtual
-    if form
-      entries[name] = parse(form)[1]
-    else
-      entries.delete(name)
-    end
+    copy.replace(name, entry)
     copy
+  end
+
+  # Only this one entry of a copy is its own.
+  def replace(name, entry)
+    raise BadIR, 'a copy of a copy of the call effects' if @other
+    @other = name
+    @other_entry = entry
+  end
+
+  # The entry of NAME is FORM from now on.
+  def add(name, form)
+    @entries[name] = parse(form)[1]
+    reset_virtual
+  end
+
+  # The entry of NAME as it was stated, or nil.
+  def stated(name)
+    @other && name == @other ? @other_entry : @entries[name]
   end
 
   def parse(f)
@@ -1100,7 +1153,7 @@ class BorrowCallEffects
   end
 
   def find_entry(name)
-    entry = @entries[name]
+    entry = stated(name)
     return callable_entry(name, entry) if entry && entry[:declared] && (SYSTEM_CALLABLE.key?(name) || SYSTEM_LFUNCTOR.key?(name))
     return entry if entry
     return nil unless name.is_a?(String) && name.start_with?(VIRTUAL_PREFIX)
@@ -1141,7 +1194,7 @@ class BorrowCallEffects
     return nil if ops.nil? || ops.empty?
     merged = {}
     ops.each do |op|
-      e = @entries[op]
+      e = stated(op)
       return nil unless e && !e[:open] && !e[:variadic] && e[:alias].nil? && e[:into].empty? && e[:uses].empty? && !e[:external] && !e[:unknown] &&
                         e[:success].nil? && e[:kept].empty? && e[:optional].empty? && e[:transient].empty? && e[:manipulator].empty? &&
                         (e[:calls] || []).empty? && (e[:carry] || []).empty?
@@ -1217,7 +1270,7 @@ class BorrowCallEffects
     return nil unless names && !names.empty?
     entries = []
     names.each do |n|
-      e = @entries[n]
+      e = stated(n)
       return nil unless e
       entries << e
     end
@@ -9177,7 +9230,7 @@ class BorrowCache
     out = +''
     names = {}
     (@forms[name] || []).each { |f| spell(f, out, names) }
-    entry = @effects.entries[name]
+    entry = @effects.stated(name)
     out << ' open' if entry && entry[:open]
     out << ' system' if SYSTEM_FUNCTIONS.key?(name)
     out << ' rodata' if BORROW_RODATA.key?(name)
@@ -9546,8 +9599,8 @@ class SummaryInference
 
   # TEXT is the summary of NAME from now on.
   def note(name, text)
-    form = parse_forms(tokenize(text))[0]
-    @effects = @effects.with(name, form)
+    form = parse_forms(text)[0]
+    @effects.add(name, form)
     @found[name] = form
     @texts[name] = text
     @news << "+#{@index[name]} #{text}"
@@ -13159,8 +13212,7 @@ def main(argv)
   unless args.length == 1
     raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--cache DIR] [--jobs N] [--effects FILE]... FILE.ir'
   end
-  text = File.read(args[0])
-  forms = parse_forms(tokenize(emitted_only ? reached_text(text) : text))
+  forms = read_module(args[0], emitted_only)
   raise BadIR, 'missing ir-module' unless bh(forms[0]) == 'ir-module'
   layout = forms[0].find { |part| bh(part) == 'layout' }
   expected_widths = {'pointer'=>'8', 'short'=>'2', 'int'=>'4', 'long'=>'8', 'long_long'=>'8', 'float'=>'4', 'double'=>'8'}
@@ -13180,7 +13232,7 @@ def main(argv)
   templates = []
   effect_files.each do |path|
     text = File.read(path).split("\n").reject { |l| l.lstrip.start_with?(';') }.join("\n")
-    parse_forms(tokenize(text)).each do |f|
+    parse_forms(text).each do |f|
       if bh(f) == 'system-effects'
         templates << system_effects_template(f, path)
         next
