@@ -1555,7 +1555,7 @@ void optimize(Module &m, Fn &f) {
     bool hascall = false;
     for (int32_t bi : f.order)
       for (const Ins &i : f.blk[bi].ins)
-        if (i.op == Call || i.op == Vastart || (i.op == Alloc && bi != 0)) {
+        if (i.op == Call || i.op == Tlv || i.op == Vastart || (i.op == Alloc && bi != 0)) {   // (Tlv: Apple's thread-local data, whose address is a call's result)
           hascall = true;
           break;
         }
