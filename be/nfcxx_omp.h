@@ -5863,17 +5863,25 @@ static void ir_omp_target_do(ir_omp_dir *o, const char *rest, a_statement_ptr s,
 
 static void ir_omp_teams(ir_omp_dir *o, const char *rest, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
-  char *num = ir_dup("(const unsigned_int 0)"), *limit = num;
+  char *num = ir_dup("(const unsigned_int 0)"), *limit = num, *yes;
   ir_omp_clause *cl;
   ir_omp_copy *mark = ir_omp_copies;
   int teams = ir_omp_in_teams, i, a;
   ir_omp_out out;
   ir_omp_ctx ctx;
-  if (rest == NULL) ir_omp_only(o, "|num_teams|thread_limit|default|private|firstprivate|shared|reduction|allocate|");
+  if (rest == NULL) ir_omp_only(o, "|num_teams|thread_limit|default|private|firstprivate|shared|reduction|allocate|if|");
   if ((cl = ir_omp_find(o, "num_teams")) != NULL) {
     for (a = i = cl->a; i < cl->b; i++) if (strcmp(o->tok[i], ":") == 0) a = i + 1;     /* num_teams(LOWER: UPPER) */
     num = ir_cv("unsigned_int", ir_omp_value(o, a, cl->b));
   }
+  for (i = 0; i < o->ncl; i++)      /* `if` that is false: one team */
+    if (strcmp(o->cl[i].name, "if") == 0 && (rest == NULL || strcmp(o->tok[o->cl[i].a], "teams") == 0) && ir_omp_if(o, "teams", &yes)) {
+      char *v = ir_temp(integer_type((an_integer_kind)ik_unsigned_int)).s;
+      ir_emit(ir_fmt("(store unsigned_int %s %s)", v, num));
+      ir_emit(ir_fmt("(if %s (then) (else (store unsigned_int %s (const unsigned_int 1))))", yes, v));
+      num = ir_let("unsigned_int", ir_fmt("(load unsigned_int %s)", v));
+      break;
+    }
   if ((cl = ir_omp_find(o, "thread_limit")) != NULL) limit = ir_cv("unsigned_int", ir_omp_value(o, cl->a, cl->b));
   if (o->bad) return;
   ir_omp_find_sections(o);

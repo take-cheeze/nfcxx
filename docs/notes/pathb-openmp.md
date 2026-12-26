@@ -157,6 +157,12 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   that only the program knows is evaluated before the construct for `nowait` (`ir_omp_nowait`) and `nogroup`, and refused for the others. In a directive
   with `teams`, `target`, `distribute` or a task and another construct, the name stays on the clauses that make copies, which is refused: the copies
   would be made at another place. `priority` and `device_type(host)` of a target, `safesync` and `memscope` change nothing here.
+- The compound directives of OpenMP 6.0 (`parallel single`, `teams parallel for`, `target task`: 19.1) become one directive for each part before
+  the rest reads them (`nfcxx_omp_split`), whose clauses are those of 19.2. A variable that only an inner part copies is `shared` in the outer
+  one. The combinations that OpenMP had before stay one directive.
+- `task_iteration`: libgomp's `taskloop` has no dependences, so the loop becomes a `taskgroup` with one `task` for each iteration
+  (`nfcxx_omp_rewrite_iteration`). Its `if` makes the dependences an iterator of 1 or 0 values.
+- `scan init_complete`: the initialization phase is moved to the start of the input phase, the only one that uses its variables (`nfcxx_omp_part_scan`).
 - `reduction(original(private), OP : x)` on `for`, `sections` and `scope`: the threads add their copies to that of one thread, whose address
   `GOMP_single_copy_start` gives them, and then each adds that to its own `x` (`ir_omp_reduce_own`).
 - `default` and `defaultmap` with a category (`scalar`, `pointer`, `aggregate`) are only about these variables. `default` on `target` is `defaultmap`.
@@ -229,6 +235,7 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
   that is more than `reverse`, `nothing` or a `tile` or `unroll` of one loop for another loop than the first of the outer ones.
 - `num_threads` with more than two numbers, or with a list and `strict`, `transparent` with another value than `omp_not_impex`, `reduction(original(private), ...)` on `loop` or with `nowait`, `dyn_groupprivate`,
   `flatten` and `workdistribute`.
+- `task_iteration` in a `taskloop` with `simd`, `lastprivate`, `num_tasks`, a `grainsize` other than 1, or over a range.
 - `induction` of an array section or element or of an array of objects that are more than their bytes, on `loop`, with `inscan`, and with
   another directive between it and its loop; in C, a `declare induction` in a block.
 - A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.

@@ -54,3 +54,8 @@ omp target device_type(nohost)|device_type
 omp flush memscope(s)|memscope
 omp depobj init(in(s): i) init(in(s): i)|init
 omp task transparent(omp_impex)|transparent
+omp parallel single for|not supported
+omp teams single|not supported
+omp parallel target enter data map(to: s)|not supported
+omp parallel single num_teams(2)|num_teams
+omp parallel single target teams parallel map(s)|not supported
