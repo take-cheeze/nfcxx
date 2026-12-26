@@ -669,8 +669,22 @@ typedef struct MObj {
   MClass *cls;
   IvList *iv;  /* NULL while the object has none of its rarer parts */
   unsigned char nslot, hi, ordered;
+  unsigned char pk_ref; /* 1: a PACKED_STRUCT view or array: a PkRef stands in the slots (see there) */
   IvSlot slot[];
 } MObj;
+/* PACKED_STRUCT: what a view (an instance of a packed class whose members' bytes are in another object) and a packed array
+ * (Klass.array) have in place of inline slots. The object's nslot is 1 and its pk_ref set: slot[0] is the owner of the bytes,
+ * a String no one writes through its own methods (a frozen one, or an array's own buffer, which the program never sees), whose
+ * bytes stay where they are while it lives. It is no instance variable: hi stays 0, and the class has no layout (ivl_slot),
+ * so nothing that walks or finds variables sees it; the collector and the reference counts name it (pk_owner). */
+typedef struct PkRef {
+  IvSlot owner;
+  unsigned char *p;    /* the first member byte, or the first record */
+  struct MClass *elem; /* an array's class of records (a view has neither this nor n) */
+  long n;              /* an array's records */
+} PkRef;
+static inline PkRef *pk_ref(const MObj *o) { return (PkRef *)(uintptr_t)(const void *)o->slot; }
+static inline MV *pk_owner(const MObj *o) { return &pk_ref(o)->owner.val; }
 static inline MDef *obj_sdefs(const MObj *o) { return o->iv != NULL ? o->iv->sdefs : NULL; }
 static inline struct MClass *obj_ext(const MObj *o) { return o->iv != NULL ? o->iv->ext : NULL; }
 

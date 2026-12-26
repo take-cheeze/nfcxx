@@ -944,10 +944,11 @@ std::string attr_fn(const Shared &sh, int m) {
 // function, whose shared mrbbc_getiv has no cell. The lookup chose the accessor and checked the count, as before; the
 // accessor's mrbbc_method_frame (an alias's owner taken) still runs.
 // PACKED_DIRECT: the packed member's accessor m on the object whose address is at argv, an instance of its class or of a
-// subclass: the bytes read or written in place, then a jump to done. What it leaves to the code after it, with nothing
-// changed: an instance that does not keep its bytes after its header (nslot is not 0), an f32, an Integer outside the small
+// subclass: the bytes read or written in place, after the object's header or where a view's pointer says (nslot is not 0; the
+// runtime's PkRef), then a jump to done. What it leaves to the code after it, with nothing
+// changed: an f32, an Integer outside the small
 // range, a write to a frozen object, and a value the member does not take as it is.
-constexpr int kPkF32 = 8, kPkF64 = 9;
+constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
 constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
 bool ivar_direct_on();
 bool packed_direct(const Shared &sh, int m) {
@@ -967,16 +968,21 @@ void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret,
   let(np, "(ptr unsigned_char)", "(offset " + o + " " + num(kObjNslot) + ")");
   let(ns, "unsigned_char", "(load unsigned_char " + np + ")");
   let(own, "bool", "(eq unsigned_char " + ns + " (const unsigned_char 0))");
-  c.line("(if " + own + " (then");
+  const std::string at = c.fresh(), rp = c.fresh(), r = c.fresh();
+  let(at, "(ptr unsigned_char)", "(offset " + o + " " + num(kObjSlots) + ")");
+  c.line("(if " + own + " (then) (else");
+  let(rp, "(ptr (ptr unsigned_char))", "(offset " + o + " " + num(kPkRefPtr) + ")");
+  let(r, "(ptr unsigned_char)", "(load (ptr unsigned_char) " + rp + ")");
+  c.line("(set " + at + " " + r + ")))");
   const std::string ty = pk.kind == kPkF64 ? "double" : bytes == 1 ? "unsigned_char" : bytes == 2 ? "short" : bytes == 4 ? "int" : "long";
-  let(mp, "(ptr " + ty + ")", "(offset " + o + " " + num(kObjSlots + pk.off) + ")");
+  let(mp, "(ptr " + ty + ")", "(offset " + at + " " + num(pk.off) + ")");
   if (!sh.accessors.at(m).second) {
     const std::string raw = c.fresh();
     let(raw, ty, "(load " + ty + " " + mp + ")");
     if (pk.kind == kPkF64) {
       if (give) c.line(fret_give_ir(raw));
       else c.line("(eval (call void &\"mrbbc_flt_box\" " + ret + " " + raw + "))");
-      c.line("(goto " + done + ")))");
+      c.line("(goto " + done + ")");
       return;
     }
     std::string v = raw;
@@ -1007,7 +1013,7 @@ void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret,
     let(w, "long", "(or long " + two + " (const long 1))");
     let(dp, "(ptr long)", "(offset " + ret + " 0)");
     c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
-    c.line(bytes == 8 ? "))))" : "))");
+    if (bytes == 8) c.line("))");
     return;
   }
   const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
@@ -1052,7 +1058,7 @@ void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret,
   const std::string dp = c.fresh();
   let(dp, "(ptr long)", "(offset " + ret + " 0)");
   c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
-  c.line(pk.kind == kPkF64 || pk.kind == 7 ? "))))))" : "))))))))");
+  c.line(pk.kind == kPkF64 || pk.kind == 7 ? "))))" : "))))))");
 }
 
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
