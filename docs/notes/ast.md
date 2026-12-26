@@ -1317,7 +1317,7 @@ cases and the batches again with a collection at every safe point, the loops und
 other kind, a table local that is a number later, named varargs). `tests/ast/cases/jit_append.lua` is the same ground against a
 real Lua 5.4 in every configuration of `run.sh`, and `FUZZ_TABLES=1` gives `tests/ast/fuzz_tier.sh` segments whose loops append to
 tables, store past their end and into the hash part, and read them back (off by default, so the programs of a seed are as before).
-For the tables made in loops and the fields: twenty more cases, also with a collection at every safe point, two loops of constructors
+For the tables made in loops and the fields: nineteen more cases, also with a collection at every safe point, two loops of constructors
 under a memory limit, `tests/ast/cases/jit_ctor.lua`, and `FUZZ_CTORS=1` for the fuzzer (off by default, drawn last). A program of
 `FUZZ_TABLES=1` can make a table with a hole at its start, whose length nfcast and Lua give differently, both being borders: seeds 582
 and 1140 of six functions differ for that with the tiers off too.
