@@ -107,6 +107,13 @@ aggregate that is passed or returned by value counts as read there. Not in a fun
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
 
+A store that every side of a join ends with, to one place, becomes one store behind the join, of a phi of the values
+(`sink`): the load of it after the join then takes the phi, and sides that only compute are left, which may become
+conditional moves. Only instructions that touch no memory and call nothing may follow the store on its side. A store that
+another store to the same bytes follows on every way on, with no load that may read them, no call and no return between,
+goes (`overwritten`): the lowering of a dynamic language writes each step of a chain to the same register of its frame.
+A back edge ends that search. (A volatile store is a call, and stays.)
+
 A volatile store is a call in the IL, a volatile load an operation of its own (`vload...`, `Vload`): it is made once, in its place, also when
 nothing uses it, no other instruction takes it as its memory operand, and what is known of the memory ends at it, so a loop that waits for
 one reads its other memory again each time.

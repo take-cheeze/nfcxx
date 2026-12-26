@@ -182,6 +182,9 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   if [ "$arch" = mips_psp ]; then   # exceptions of psp-g++'s code, caught and passed on by landing pads
     $cg -o "$work/eh.s" tests/il/csky/eh.ssa && $cc -w -Os -o "$work/eh" tests/il/tools/csky/eh-driver.cpp "$work/eh.s" && $run "$work/eh" > "$work/eh.out" &&
       cmp -s "$work/eh.out" tests/il/tools/csky/eh.out && echo "ok landing pads of C++" || echo "FAIL landing pads of C++"
+    # what keeps its code small is done (psp/small.ssa): conditional moves, and one call where three ways end alike
+    $cg -o "$work/small.s" tests/pathb-cg/psp/small.ssa && [ "$(grep -c '	jal	ext3' "$work/small.s")" = 3 ] && [ "$(grep -c '	mov[nz]	' "$work/small.s")" -ge 4 ] &&
+      echo "ok conditional moves and merged blocks" || echo "FAIL conditional moves and merged blocks"
   fi
   case $arch in i386* | csky* | mips*) ;; *)   # forms of the exception tables that the emitter does not write (macOS: without the pad of C's personality; a name in quotes is one of the assembler)
     if [ "${arch%_apple}" = "$arch" ]; then cp tests/pathb-cg/pads.il "$work/pads.il"; cp tests/pathb-cg/pads.cpp "$work/pads.cpp"; cp tests/pathb-cg/pads.out "$work/pads.want"
