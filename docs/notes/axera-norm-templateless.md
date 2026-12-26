@@ -19,10 +19,10 @@ Range: 2 <= k <= 10240, 1 to 65536 rows, one or three cores.
 | --- | --- | --- | --- |
 | RMSNorm, Add, Mul | 46 | 21 | 46 |
 | Softmax | 14 | 8 | 14 |
-| SiLU, with the native build's table segments | 14 | 5 | 10; 4 not run |
-| SiLU times a tensor, same | 6 | 1 | 3; 3 not run |
-| Add, Mul on three cores | 4 | 0 | 3; 1 not run |
-| Split norm | 14 | 0 | **none yet**, see below |
+| SiLU, with the native build's table segments | 14 | 5 | 14 |
+| SiLU times a tensor, same | 6 | 1 | 6 |
+| Add, Mul on three cores | 4 | 0 | 4 |
+| Split norm | 14 | 0 | 14 |
 
 - "Output bits": native against generated, 3 random inputs per build. 5 of the first 60 builds use three cores.
 - Builds that are not equal use the generator's own schedule (tiles by blocks of rows), or the same jobs with the
@@ -59,12 +59,12 @@ The two pre-norms of a PLaMo layer keep the one large channel apart: `a [R, k]` 
 - The factor of `c` is a scalar and no job: `yc` has the codes of `c / rt` and only the output scale differs.
 - `npu_params` (constants and multipliers) is equal in every native build whose IO offsets are also the same.
 
-State: **not verified on the card.** The first version gave wrong outputs on every card run, and some runs failed.
-Its divide of `c` came right after a DEQUANT and inherited the DEQUANT's output mode (`0x7c0`) and `0x1b50`, so it
-stored floats. A native model failed soon after and the card stopped answering in the same minutes; the bad
-model may have caused that, which is not proven. Both registers are now written, and the engine model in the tests
-checks them, but the corrected model has only run on that engine model (8 shapes, one and three cores, three engine
-orders).
+Random shapes, factors and calibrations on the card: 48 split norms within 2.4 weighted steps of the simulation.
+
+**A trap.** A DEQUANT leaves two registers set that the next job must not inherit: the output mode (`0x7c0`, to
+float) and `0x1b50`. The first version ran the divide of `c` right after one, so it stored floats: every output was
+wrong, some runs failed, and the card stopped answering in the same minutes (the bad model may have caused that; it
+is not proven). Every job now writes `0x7c0`, two-operand jobs and QUANT write `0x1b50`, and the tests' engine model checks both.
 
 ## SiLU
 
@@ -80,8 +80,12 @@ it of a `Silu` node; a model of `Sigmoid` and `Mul` alone is not fused.
   segments with the smallest largest error that cover all codes (about 0.05 s). Over every input code of 63 tables
   the largest error is 1.5 output steps, against 21.6 with Pulsar2's segments, and never larger for the same table.
 - So a generated SiLU does not have the native output bits. The comparisons in the table above put the native
-  build's segments into the generator, which checks the job format; a model with the generator's own segments has not
-  been verified on the card.
+  build's segments into the generator, which checks the job format.
+- With the generator's own segments, the card gives exactly the codes of `simulate_table` on all 65,536 input codes
+  of 14 calibrations (8 of real PLaMo layers: within 1.4 steps of the float result; 6 synthetic: within 5.0, the
+  worst with nearly all of the input range below zero).
+- Random elementwise ops on the card, one and three cores: 14 `Add`, 14 `Mul`, 19 `Silu`, 13 `Gate`, all within 3.9 steps of
+  the float result.
 
 ## Not generated
 
