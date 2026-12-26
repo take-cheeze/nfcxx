@@ -497,7 +497,8 @@ bool block2d_surface(const MatMul& mm, const View& v, size_t inner, size_t outer
   return ok;
 }
 
-bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>* stop = nullptr, const UOp** cut = nullptr) {
+// vectors (Metal): a product of a matrix and a vector is one too, with M = 1 or N = 1 (its axis is then K's, whose index is 0).
+bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>* stop = nullptr, const UOp** cut = nullptr, bool vectors = false) {
   if (r->op != Op::ReduceSum || r->dtype != DType::Float32) return false;
   const UOp* p = r->src[0];
   if (p->op != Op::Mul || p->dtype != DType::Float32) return false;
@@ -520,7 +521,11 @@ bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>
     else bs.push_back(k);
   }
   const size_t K = static_cast<size_t>(kax);
-  if (ms.empty() || ns.empty() || x.st[K] == 0 || y.st[K] == 0) return false;
+  if (x.st[K] == 0 || y.st[K] == 0 || (ms.empty() && ns.empty())) return false;
+  const bool vector = ms.empty() || ns.empty();
+  if (vector && !vectors) return false;
+  if (ms.empty()) ms.push_back(K);
+  if (ns.empty()) ns.push_back(K);
   // More than one axis of one operand only (the query heads of a group over one key head): the longest is M (or N), the others
   // are batch axes, along which the other operand's stride is 0.
   auto longest = [&](std::vector<size_t>& v) {
@@ -538,14 +543,16 @@ bool match_matmul(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>
   mm->n = ns[0];
   mm->k = K;
   mm->batch = bs;
-  mm->M = sh[mm->m];
-  mm->N = sh[mm->n];
+  mm->M = mm->m == K ? 1 : sh[mm->m];
+  mm->N = mm->n == K ? 1 : sh[mm->n];
   mm->K = sh[K];
   mm->B = 1;
   for (size_t b : bs) mm->B *= sh[b];
+  if (vector) return mm->M * mm->N >= kMetalLanes && mm->K >= 8;
   // A DPAS tile is 8 x 16 x 8; a thinner product is a plain reduction. M from 4 still pays: the rows past M read as zeros
   // (the 2D block reads stop at the surface) and are not stored, and decode attention is M = query heads per KV head (6, 7).
-  return mm->M >= 4 && mm->N >= 16 && mm->K >= 8;
+  // Metal's tiles are 8 x 8.
+  return mm->M >= 4 && mm->N >= (vectors ? 4 : 16) && mm->K >= 8;
 }
 
 // The helper functions of the generated code (C and OpenCL C alike); the Int8 ones only when a node is Int8, so that other
@@ -701,11 +708,15 @@ class Renderer {
     MatMul m1, m2;   // S = Q @ K^T, and P @ V
   };
   std::unordered_map<const UOp*, Flash> flash_;
+  // Metal: a stored node -> the output that is a reshape of it and has no kernel: the node is stored in the output's buffer.
+  std::unordered_map<const UOp*, const UOp*> mtl_out_;
   std::unordered_set<const UOp*> flash_skip_;
   void cl_flash(const UOp* n, const std::string& out, const std::string& kname);   // copies their operand's kernel writes as it stores the operand (no kernel of their own)
   // The 16-bit copy of n that the kernel being generated writes beside n, or "" (then the copy has a kernel of its own).
   std::string dual_buf(const UOp* n) {
     auto sh = shadow_.find(n);
+    auto as = mtl_out_.find(n);
+    if (sh == shadow_.end() && as != mtl_out_.end()) sh = shadow_.find(as->second);   // n is stored as this output, which has the copy
     if (!cl_ || sh == shadow_.end() || n->op == Op::Var || half_.count(n)) return "";
     dual_.insert(sh->second);
     def_[sh->second] = cur_kernel_;
@@ -738,7 +749,9 @@ class Renderer {
   OpenCLProgram cl_prog_;
   void cl_kernel(const UOp* n, const std::string& out);
   bool cl_matmul(const UOp* n, const std::string& out, const std::string& kname, std::ostringstream& o);
+  bool matmul_of(const UOp* r, MatMul* mm, const std::unordered_set<const UOp*>* stop = nullptr, const UOp** cut = nullptr) const { return match_matmul(r, mm, stop, cut, mtl_); }
   bool mtl_matmul(const UOp* n, const std::string& out, const std::string& kname);
+  void mtl_flash(const UOp* n, const std::string& out, const std::string& kname);
   std::string cl_base(const UOp* b);
   std::string cl_params(OpenCLKernel* k, std::string* decls);
   void cl_finish(const std::vector<const UOp*>& temps, const ArenaPlan& plan, const std::vector<std::pair<const UOp*, int>>& dup,
@@ -1464,7 +1477,7 @@ std::string Renderer::cl_params(OpenCLKernel* k, std::string* decls) {
 // their results are not stored; a K tail zeroes A past K.
 bool Renderer::cl_matmul(const UOp* n, const std::string& out, const std::string& kname, std::ostringstream& o) {
   MatMul mm;
-  if (!match_matmul(n, &mm, &real_)) return false;
+  if (!matmul_of(n, &mm, &real_)) return false;
   if (mm.a.base->op != Op::Var && !real_.count(mm.a.base)) return false;
   if (mm.b.base->op != Op::Var && !real_.count(mm.b.base)) return false;
   use_copies(&mm);
@@ -1939,6 +1952,8 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
   const std::vector<Dim> dn = dims(n);
   const size_t R = n->shape.size();
   const int64_t L = dn[R - 1].val, rows = numel(n->shape) / L;
+  const int W = mtl_ ? kMetalLanes : 16;
+  const std::string lane = mtl_ ? "nfc_lane" : "get_sub_group_local_id()";
   Idx idx(R, "0");
   std::ostringstream head;
   int64_t st = 1;
@@ -1959,8 +1974,8 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
   // (L / 16 a lane, the loops unrolled so the array stays in registers) when at least two passes read it: every pass read
   // the whole row from memory again (the rows of a sub-group each do not stay in cache).
   const UOp* cx = nullptr;
-  const int64_t C = L / 16;
-  if (L % 16 == 0 && C <= 128 && !std::getenv("NFCUOP_OPENCL_NO_ROWCACHE")) {
+  const int64_t C = L / W;
+  if (L % W == 0 && C <= 128 && !std::getenv("NFCUOP_OPENCL_NO_ROWCACHE")) {
     std::vector<const UOp*> cand;
     std::unordered_map<const UOp*, int> passes;
     auto loads = [&](const UOp* x) {
@@ -2006,13 +2021,13 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
       if (passes[y] > best && y != n && loads(y)) best = passes[y], cx = y;
   }
   const bool cache = cx != nullptr;
-  const std::string unroll = "  __attribute__((opencl_unroll_hint))\n";
+  const std::string unroll = mtl_ ? "" : "  __attribute__((opencl_unroll_hint))\n";
   auto row_loop = [&](const std::string& var, const std::string& pad) {
     if (cache)
       return unroll + pad + "for (int c = 0; c < " + std::to_string(C) + "; c++) {\n" + pad + "  const " + ix_ + " " + var + " = (" + ix_ +
-             ")get_sub_group_local_id() + c * 16;\n";
-    return pad + "for (" + ix_ + " " + var + " = (" + ix_ + ")get_sub_group_local_id(); " + var + " < " + std::to_string(L) + "; " + var +
-           " += 16) {\n";
+             ")" + lane + " + c * " + std::to_string(W) + ";\n";
+    return pad + "for (" + ix_ + " " + var + " = (" + ix_ + ")" + lane + "; " + var + " < " + std::to_string(L) + "; " + var +
+           " += " + std::to_string(W) + ") {\n";
   };
   if (cache) {
     Idx cidx = idx;
@@ -2044,11 +2059,11 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
     for (const std::string& st2 : g.stmts) body_ << "    " << st2 << "\n";
     body_ << "    const float v = " << v << ";\n";
     body_ << "    " << acc << " = " << (sum ? acc + " + v" : "fmax(" + acc + ", v)") << ";\n  }\n";
-    if (sum) body_ << "  " << acc << " = sub_group_reduce_add(" << acc << ");\n";
+    if (sum) body_ << "  " << acc << " = " << (mtl_ ? "simd_sum(" : "sub_group_reduce_add(") << acc << ");\n";
     else
-      body_ << "  { const int any = sub_group_any(" << acc << " == " << acc << "); " << acc << " = sub_group_reduce_max(" << acc << " == " << acc
+      body_ << "  { const int any = " << (mtl_ ? "simd_any(" : "sub_group_any(") << acc << " == " << acc << "); " << acc << " = " << (mtl_ ? "simd_max(" : "sub_group_reduce_max(") << acc << " == " << acc
             << " ? " << acc << " : -INFINITY); if (!any) " << acc << " = NAN; }\n";
-    body_ << "  if (get_sub_group_local_id() == 0) " << buf_.at(r) << "[" << flat(ridx, dims(r)) << "] = " << acc << ";\n";
+    body_ << "  if (" << lane << " == 0) " << buf_.at(r) << "[" << flat(ridx, dims(r)) << "] = " << acc << ";\n";
     local_[r] = acc;
   }
   idx[R - 1] = "i" + std::to_string(R - 1);
@@ -2061,13 +2076,16 @@ void Renderer::cl_row_kernel(const UOp* n, const std::string& out, const std::st
   OpenCLKernel k;
   k.name = kname;
   k.label = label + " [row " + std::to_string(group.size()) + (cache ? " cached" : "") + "]";
-  k.grf256 = cache && C > 32;
+  k.grf256 = !mtl_ && cache && C > 32;
   std::string decls;
   const std::string params = cl_params(&k, &decls);
-  (k.grf256 ? cl_src256_ : cl_src_) << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
+  if (mtl_)
+    cl_src_ << "kernel void " << kname << "(" << params << ", uint3 nfc_g [[threadgroup_position_in_grid]], uint nfc_lane [[thread_index_in_simdgroup]]) {  /* " << k.label << " */\n"
+            << decls << "  const " << ix_ << " gid = (" << ix_ << ")nfc_g.x;\n" << metal_device(head.str() + saved.str()) << "}\n\n";
+  else (k.grf256 ? cl_src256_ : cl_src_) << "__attribute__((intel_reqd_sub_group_size(16)))\n__kernel void " << kname << "(" << params << ") {  /* " << k.label << " */\n"
           << decls << "  const " << ix_ << " gid = (" << ix_ << ")get_group_id(0);\n" << head.str() << saved.str() << "}\n\n";
-  k.global[0] = rows * 16;
-  k.local[0] = 16;
+  k.global[0] = rows * W;
+  k.local[0] = W;
   cl_prog_.kernels.push_back(k);
   prog_.kernel_names.push_back(k.label);
   prog_.kernels++;
@@ -2118,12 +2136,61 @@ static std::string metal_prelude(const std::vector<const UOp*>& order, int kerne
   return src.str();
 }
 
-// A GEMM kernel for n when it is a matmul whose operands' bases are stored; false otherwise (n is then a plain reduction). Each
-// threadgroup is one SIMD-group and computes TM x TN tiles of 8 x 8 of C with SIMD-group matrix products, 8 steps of K at a time.
-// Operands stored in 16 bits (half_) are multiplied as halves; the sums are Float32 in any case.
+// A block of an operand for the NT threads (ti) of a threadgroup to copy: R x C elements of p, strides sr and sc, into d, with zeros but
+// for r < nr and c < nc. An empty nr or nc: every block has all its rows or columns.
+struct MetalCopy {
+  std::string d, p, T;
+  int R, C;
+  int64_t sr, sc;
+  std::string nr, nc;
+};
+
+// The copies, one after the other: four elements at a time along a stride of 1 where the block is whole along it, else element by
+// element. One branch for them all: with one each a product of 4096 x 4096 matrices took 49 ms and not 44 (M4).
+static void metal_copies(std::ostream& o, int NT, const std::vector<MetalCopy>& cs) {
+  auto each = [&](const MetalCopy& c, bool fours) {
+    const std::string zero = " : " + c.T + (fours ? "4(0)" : "(0)");
+    if (fours && (c.sr == 1 || c.sc == 1)) {
+      const bool alongc = c.sc == 1;
+      const int F = (alongc ? c.C : c.R) / 4;
+      const std::string& n = alongc ? c.nr : c.nc;
+      o << "      for (int q = int(ti); q < " << c.R * c.C / 4 << "; q += " << NT << ") {\n        const int u = q / " << F << ", v = q % " << F << " * 4;\n        const " << c.T << "4 e = "
+        << (n.empty() ? "" : "u < " + n + " ? ") << c.T << "4(((const device packed_" << c.T << "4*)(" << c.p << " + u * " << (alongc ? c.sr : c.sc) << " + v))[0])" << (n.empty() ? "" : zero) << ";\n        ";
+      if (alongc) o << "*(threadgroup " << c.T << "4*)(" << c.d << " + u * " << c.C << " + v) = e;\n      }\n";
+      else o << "for (int i = 0; i < 4; i++) " << c.d << "[(v + i) * " << c.C << " + u] = e[i];\n      }\n";
+      return;
+    }
+    const std::string in = (c.nr.empty() ? "" : "r < " + c.nr) + (c.nr.empty() || c.nc.empty() ? "" : " && ") + (c.nc.empty() ? "" : "c < " + c.nc);
+    o << "      for (int q = int(ti); q < " << c.R * c.C << "; q += " << NT << ") {\n        const int r = q / " << c.C << ", c = q % " << c.C << ";\n        " << c.d << "[q] = "
+      << in << (in.empty() ? "" : " ? ") << c.p << "[r * " << c.sr << " + c * " << c.sc << "]" << (in.empty() ? "" : " : " + c.T + "(0)") << ";\n      }\n";
+  };
+  std::string whole;
+  for (const MetalCopy& c : cs) {
+    const bool alongc = c.sc == 1;
+    const std::string& n = alongc ? c.nc : c.nr;
+    if ((alongc || c.sr == 1) && !n.empty()) whole += (whole.empty() ? "" : " && ") + n + " == " + std::to_string(alongc ? c.C : c.R);
+  }
+  if (!whole.empty()) o << "    if (" << whole << ") {\n";
+  for (const MetalCopy& c : cs) each(c, true);
+  if (whole.empty()) return;
+  o << "    } else {\n";
+  for (const MetalCopy& c : cs) each(c, false);
+  o << "    }\n";
+}
+
+// A GEMM kernel for n when it is a matmul whose operands' bases are stored; false otherwise (n is then a plain reduction). Three
+// kinds, by shape:
+// - packed: a threadgroup of up to 2 x 2 SIMD-groups computes a block of up to 64 x 64 of C. Per 8 or 16 steps of K its
+//   threads copy the block's part of A and B into threadgroup memory, zeros past the edges, and each SIMD-group multiplies its
+//   tiles of 8 x 8 (up to 4 x 4) from there, so an element of A or B leaves the device's memory once per block and not once per SIMD-group.
+// - direct: a threadgroup is one SIMD-group and loads its TM x TN tiles from the device's memory: products of at most 8 rows or
+//   columns, where a block shares too little.
+// - vector: M or N is 1.
+// The first two sum in the order of K with fused steps. Operands stored in 16 bits (half_) are multiplied as halves; the sums are
+// Float32 in any case.
 bool Renderer::mtl_matmul(const UOp* n, const std::string& out, const std::string& kname) {
   MatMul mm;
-  if (n->op != Op::ReduceSum || !match_matmul(n, &mm, &real_)) return false;
+  if (n->op != Op::ReduceSum || !matmul_of(n, &mm, &real_)) return false;
   for (const UOp* b : {mm.a.base, mm.b.base})
     if (b->op != Op::Var && !real_.count(b)) return false;
   use_copies(&mm);
@@ -2146,12 +2213,27 @@ bool Renderer::mtl_matmul(const UOp* n, const std::string& out, const std::strin
   // 32-bit indices when both operands and the result have fewer than 2^31 elements
   const bool small = std::max({numel(mm.a.base->shape), numel(mm.b.base->shape), numel(n->shape)}) <= INT32_MAX;
   const std::string I = small ? "int" : "long";
-  const int TM = static_cast<int>(std::min<int64_t>(4, (mm.M + 7) / 8)), TN = static_cast<int>(std::min<int64_t>(4, (mm.N + 7) / 8));
   const int64_t sAm = mm.a.st[mm.m], sAk = mm.a.st[mm.k], sBn = mm.b.st[mm.n], sBk = mm.b.st[mm.k], K8 = mm.K / 8 * 8;
+  const bool vec = mm.M == 1 || mm.N == 1, packed = !vec && std::min(mm.M, mm.N) > 8 && !std::getenv("NFCUOP_METAL_NO_PACK");
+  // thin: a block of at most 32 x 32, still of 2 x 2 SIMD-groups (32 x 2048 x 4096 on the M4: 0.45 ms and not 0.62; larger products lose)
+  const bool thin = packed && std::min(mm.M, mm.N) <= 32;
+  auto across = [&](int64_t size) { return packed && size > (thin ? 16 : 32) ? 2 : 1; };
+  auto tiles = [&](int64_t size) { return static_cast<int>(std::min<int64_t>(thin ? 4 : 4 * across(size), (size + 7) / 8) + across(size) - 1) / across(size); };
+  const int WM = across(mm.M), WN = across(mm.N);   // SIMD-groups of a threadgroup
+  const int TM = tiles(mm.M), TN = tiles(mm.N);     // tiles of a SIMD-group
+  const int64_t vl = std::max(mm.M, mm.N);   // vector: the results, VR of them by a SIMD-group
+  // of the matrix W and the vector X: the strides along the result and along K
+  const int64_t sWo = mm.M == 1 ? sBn : sAm, sWk = mm.M == 1 ? sBk : sAk, sXk = mm.M == 1 ? sAk : sBk;
+  const bool vdot = sWk == 1 && mm.K >= 32;   // W contiguous along K: a dot product per result
+  const int VR = vdot ? 8 : 128;
+  const int BM = vec ? (mm.M == 1 ? 1 : VR) : 8 * TM * WM, BN = vec ? (mm.N == 1 ? 1 : VR) : 8 * TN * WN;
   std::ostringstream& o = cl_src_;
-  o << "kernel void " << kname << "(" << params << ", uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {  /* " << k.label
-    << " */\n" << decls << "  threadgroup float t[64];\n" << (hA || hB ? "  threadgroup half th[64];\n" : "")
-    << "  const " << I << " m0 = " << I << "(g.y) * " << 8 * TM << ", n0 = " << I << "(g.x) * " << 8 * TN << ";\n"
+  o << "kernel void " << kname << "(" << params << ", uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]"
+    << (packed ? ", uint sg [[simdgroup_index_in_threadgroup]], uint ti [[thread_index_in_threadgroup]]" : "") << ") {  /* " << k.label
+    << " */\n" << decls;
+  if (packed) o << "  threadgroup float ts[" << 64 * WM * WN << "];\n  threadgroup float* const t = ts + sg * 64;\n";
+  else if (!vec) o << "  threadgroup float t[64];\n" << (hA || hB ? "  threadgroup half th[64];\n" : "");
+  o << "  const " << I << " m0 = " << I << "(g.y) * " << BM << ", n0 = " << I << "(g.x) * " << BN << ";\n"
     << "  " << I << " oa = " << mm.a.off << ", ob = " << mm.b.off << ", oc = 0;\n";
   if (!mm.batch.empty()) {
     o << "  " << I << " bt = g.z;\n";
@@ -2167,8 +2249,82 @@ bool Renderer::mtl_matmul(const UOp* n, const std::string& out, const std::strin
   o << pointer("A", pa, hA, true) << " + oa + m0 * " << sAm << ";\n" << pointer("B", pb, hB, true) << " + ob + n0 * " << sBn << ";\n"
     << pointer("C", out, hC, false) << at_c;
   if (!dual.empty()) o << pointer("D", dual, true, false) << at_c;
+  auto finish = [&] {
+    o << "}\n\n";
+    k.local[0] = kMetalLanes * WM * WN;
+    k.local[1] = k.local[2] = 1;
+    k.global[0] = (mm.N + BN - 1) / BN * k.local[0];
+    k.global[1] = (mm.M + BM - 1) / BM;
+    k.global[2] = mm.B;
+    cl_prog_.kernels.push_back(k);
+    cl_prog_.xmx_kernels++;
+    return true;
+  };
+  if (vec) {
+    const bool row = mm.M == 1;
+    const std::string W = row ? "B" : "A", X = row ? "A" : "B", T = (row ? hB : hA) ? "half" : "float", at = row ? "n0" : "m0";
+    const int64_t so = row ? cst[mm.n] : cst[mm.m], K4 = mm.K / 128 * 128;
+    auto put = [&](const std::string& ind, const std::string& i, const std::string& v) {
+      o << ind << "C[" << i << " * " << so << "] = " << (hC ? "half(" : "(") << v << ");\n";
+      if (!dual.empty()) o << ind << "D[" << i << " * " << so << "] = half(" << v << ");\n";
+    };
+    if (vdot) {   // each lane sums every 32nd group of 4 steps of K, for 8 results at once; then the lanes' sums
+      o << "  const int rows = min(" << VR << ", int(" << vl << " - " << at << "));\n  float4 s[" << VR << "];\n  for (int r = 0; r < " << VR << "; r++) s[r] = 0.0f;\n";
+      auto x4 = [&](const std::string& at_k) {
+        if (sXk == 1) return "float4(((const device packed_" + std::string((row ? hA : hB) ? "half" : "float") + "4*)(" + X + " + " + at_k + "))[0])";
+        std::string e = "float4(";
+        for (int i = 0; i < 4; i++) e += (i ? ", " : "") + X + "[(" + at_k + " + " + std::to_string(i) + ") * " + std::to_string(sXk) + "]";
+        return e + ")";
+      };
+      if (K4) {
+        o << "  for (" << I << " k = lane * 4; k < " << K4 << "; k += 128) {\n    const float4 x = " << x4("k") << ";\n"
+          << "    for (int r = 0; r < rows; r++) s[r] = fma(float4(((const device packed_" << T << "4*)(" << W << " + r * " << sWo << " + k))[0]), x, s[r]);\n  }\n";
+      }
+      if (K4 < mm.K)
+        o << "  for (" << I << " k = " << K4 << " + lane; k < " << mm.K << "; k += " << kMetalLanes << ") {\n    const float x = " << X << "[k * " << sXk << "];\n"
+          << "    for (int r = 0; r < rows; r++) s[r].x = fma(float(" << W << "[r * " << sWo << " + k]), x, s[r].x);\n  }\n";
+      o << "  for (int r = 0; r < rows; r++) {\n    const float v = simd_sum(s[r].x + s[r].y + s[r].z + s[r].w);\n    if (lane == 0) {\n";
+      put("      ", "r", "v");
+      o << "    }\n  }\n";
+    } else {   // each lane sums 4 results in the order of K
+      o << "  const int r = int(lane) * 4, rows = int(min(" << I << "(" << VR << "), " << I << "(" << vl << " - " << at << ")));\n  if (r >= rows) return;\n  float4 s = 0.0f;\n";
+      if (sWo == 1)
+        o << "  if (r + 4 <= rows)\n    for (" << I << " k = 0; k < " << mm.K << "; k++) s = fma(float4(((const device packed_" << T << "4*)(" << W << " + r + k * " << sWk
+          << "))[0]), float4(" << X << "[k * " << sXk << "]), s);\n  else\n";
+      o << "    for (int i = 0; i < 4 && r + i < rows; i++)\n      for (" << I << " k = 0; k < " << mm.K << "; k++) s[i] = fma(float(" << W << "[(r + i) * " << sWo << " + k * " << sWk
+        << "]), float(" << X << "[k * " << sXk << "]), s[i]);\n"
+        << "  for (int i = 0; i < 4 && r + i < rows; i++) {\n";
+      put("    ", "(r + i)", "s[i]");
+      o << "  }\n";
+    }
+    return finish();
+  }
   for (int i = 0; i < TM; i++)
     for (int j = 0; j < TN; j++) o << "  simdgroup_float8x8 c" << i << j << "(0.0f);\n";
+  if (packed) {
+    const int BK = static_cast<int>(std::min<int64_t>(thin || (hA && hB) ? 16 : 8, (mm.K + 7) / 8 * 8)), NT = kMetalLanes * WM * WN;
+    const std::string TA = hA ? "half" : "float", TB = hB ? "half" : "float";
+    o << "  threadgroup " << TA << " As[" << BM * BK << "];\n  threadgroup " << TB << " Bs[" << BK * BN << "];\n"
+      << "  const int rows = int(min(" << I << "(" << BM << "), " << mm.M << " - m0)), cols = int(min(" << I << "(" << BN << "), " << mm.N << " - n0));\n"
+      << "  const int sm = int(sg) / " << WN << " * " << 8 * TM << ", sn = int(sg) % " << WN << " * " << 8 * TN << ";\n"
+      << "  for (" << I << " k = 0; k < " << mm.K << "; k += " << BK << ") {\n"
+      << "    const int steps = int(min(" << I << "(" << BK << "), " << mm.K << " - k));\n"
+      << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    // (the strides are I's: an index is computed in I)
+    const std::string L = small ? "" : "L";
+    const std::string nm = mm.M % BM ? "rows" : "", nn = mm.N % BN ? "cols" : "", nk = mm.K % BK ? "steps" : "";
+    metal_copies(o, NT, {{"As", "(A + k * " + std::to_string(sAk) + L + ")", TA, BM, BK, sAm, sAk, nm, nk}, {"Bs", "(B + k * " + std::to_string(sBk) + L + ")", TB, BK, BN, sBk, sBn, nk, nn}});
+    o << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    for (int kk = 0; kk < BK; kk += 8) {
+      o << "    {\n";
+      for (int i = 0; i < TM; i++) o << "      simdgroup_" << TA << "8x8 a" << i << "; simdgroup_load(a" << i << ", As + (sm + " << 8 * i << ") * " << BK << " + " << kk << ", " << BK << ");\n";
+      for (int j = 0; j < TN; j++) o << "      simdgroup_" << TB << "8x8 b" << j << "; simdgroup_load(b" << j << ", Bs + " << kk * BN << " + sn + " << 8 * j << ", " << BN << ");\n";
+      for (int i = 0; i < TM; i++)
+        for (int j = 0; j < TN; j++) o << "      simdgroup_multiply_accumulate(c" << i << j << ", a" << i << ", b" << j << ", c" << i << j << ");\n";
+      o << "    }\n";
+    }
+    o << "  }\n";
+  }
   auto step = [&](const std::string& at, int64_t kn) {
     // whole: an operand's tile inside its matrix, for the loop over whole tiles of K
     for (int i = 0; i < TM; i++)
@@ -2180,32 +2336,188 @@ bool Renderer::mtl_matmul(const UOp* n, const std::string& out, const std::strin
     for (int i = 0; i < TM; i++)
       for (int j = 0; j < TN; j++) o << "    simdgroup_multiply_accumulate(c" << i << j << ", a" << i << ", b" << j << ", c" << i << j << ");\n";
   };
-  if (K8 > 0) {
+  if (!packed && K8 > 0) {
     o << "  for (" << I << " k = 0; k < " << K8 << "; k += 8) {\n";
     step("k", 8);
     o << "  }\n";
   }
-  if (mm.K % 8) {
+  if (!packed && mm.K % 8) {
     o << "  {\n";
     step(std::to_string(K8), mm.K % 8);
     o << "  }\n";
   }
+  const std::string pm = packed ? "sm + " : "", pn = packed ? "sn + " : "";   // the SIMD-group's place in the block
   for (const char* to : {"C", "D"}) {
     if (*to == 'D' && dual.empty()) continue;
     for (int i = 0; i < TM; i++)
       for (int j = 0; j < TN; j++)
-        o << "  nfc_put<" << I << ">(c" << i << j << ", " << to << " + " << 8 * i * cst[mm.m] << " + " << 8 * j * cst[mm.n] << ", " << cst[mm.m] << ", " << cst[mm.n]
-          << ", " << mm.M << " - m0 - " << 8 * i << ", " << mm.N << " - n0 - " << 8 * j << ", t, lane);\n";
+        o << "  nfc_put<" << I << ">(c" << i << j << ", " << to << " + (" << pm << 8 * i << ") * " << cst[mm.m] << " + (" << pn << 8 * j << ") * " << cst[mm.n] << ", " << cst[mm.m] << ", " << cst[mm.n]
+          << ", " << mm.M << " - m0 - (" << pm << 8 * i << "), " << mm.N << " - n0 - (" << pn << 8 * j << "), t, lane);\n";
   }
-  o << "}\n\n";
-  k.global[0] = (mm.N + 8 * TN - 1) / (8 * TN) * kMetalLanes;
-  k.global[1] = (mm.M + 8 * TM - 1) / (8 * TM);
-  k.global[2] = mm.B;
-  k.local[0] = kMetalLanes;
+  return finish();
+}
+
+// The attention of cl_flash on Metal. A SIMD-group takes 8 rows of Q, whose tiles stay in registers; a threadgroup is up to 4 of
+// them, which share a block of 32 keys of K^T and V in threadgroup memory (each element read once per 32 rows). Per block: S as
+// 8 x 8 products, x by the graph's expression, the rows' running max, the sums and products so far rescaled by E at (old max, new
+// max), p = E at (x, new max), O += p @ V; at the end O / sum. Any strides and sizes (zeros past the edges of the operands, and
+// keys past the last one have p = 0). Not the unfused kernels' bits; NFCUOP_METAL_NO_FLASH=1 keeps those.
+void Renderer::mtl_flash(const UOp* n, const std::string& out, const std::string& kname) {
+  const Flash& f = flash_.at(n);
+  const MatMul &m1 = f.m1, &m2 = f.m2;
+  const char* const saved_ix = ix_;
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore_ix{ix_, saved_ix};
+  bool small = true;
+  for (const UOp* u : {f.S, n, f.q, f.kt, f.v}) small = small && numel(u->shape) <= INT32_MAX;
+  ix_ = small ? "int32_t" : "int64_t";
+  const std::string I = small ? "int" : "long", LL = small ? "" : "L";
+  auto L = [](int64_t v) { return std::to_string(v); };
+  used_.insert(out);
+  for (const UOp* u : {f.S, f.P, f.mx, f.sm}) def_[u] = cur_kernel_;
+  const std::string pq = cl_base(f.q), pk = cl_base(f.kt), pv = cl_base(f.v), dual = dual_buf(n);
+  const bool hQ = half_.count(f.q) > 0, hK = half_.count(f.kt) > 0, hV = half_.count(f.v) > 0, hC = half_.count(n) > 0;
+  auto T = [](bool half) { return std::string(half ? "half" : "float"); };
+  const int64_t M = m1.M, KP = m2.K;
+  // 8 SIMD-groups a threadgroup, 4 with halves only: on the M4 (12 heads, 1024 tokens, d 64) Float32 took 3.5, 1.73 and 1.51 ms
+  // with 2, 4 and 8, halves 1.93, 1.37 and 1.38 ms
+  const int KB = 32, WG = static_cast<int>(std::min<int64_t>(hQ && hK && hV ? 4 : 8, (M + 7) / 8)), NT = kMetalLanes * WG;
+  const int TD = static_cast<int>((m1.K + 7) / 8), TN = static_cast<int>((m2.N + 7) / 8), D8 = 8 * TD, N8 = 8 * TN;
+  // K^T's and V's blocks in one piece of memory, one after the other, when two would not leave room in the 32 KB of a threadgroup
+  const bool share = KB * (D8 * (hK ? 2 : 4) + N8 * (hV ? 2 : 4)) > 20 * 1024;
+  std::vector<int64_t> cst(n->shape.size());
+  for (int64_t st = 1, k = static_cast<int64_t>(cst.size()); k-- > 0;) { cst[static_cast<size_t>(k)] = st; st *= n->shape[static_cast<size_t>(k)]; }
+  std::ostringstream o;
+  o << "  const " << I << " m0 = (" << I << "(g.x) * " << WG << " + " << I << "(sg)) * 8;\n"
+    << "  " << I << " oa = " << m1.a.off << ", ob = " << m1.b.off << ", ov = " << m2.b.off << ", oc = 0, op = 0;\n";
+  if (!m2.batch.empty()) {
+    o << "  " << I << " bt = g.y;\n";
+    for (size_t q = m2.batch.size(); q-- > 0;) {
+      const size_t a1 = m1.batch[q], a2 = m2.batch[q];
+      o << "  { const " << I << " q = bt % " << n->shape[a2] << "; bt /= " << n->shape[a2] << "; oa += q * " << m1.a.st[a1] << "; ob += q * " << m1.b.st[a1]
+        << "; ov += q * " << m2.b.st[a2] << "; oc += q * " << cst[a2] << "; op += q * " << m2.a.st[a2] << "; }\n";
+    }
+  }
+  auto pointer = [&](const char* name, const std::string& buf, bool half, bool in) {
+    const std::string t = std::string(in ? "const " : "") + "device " + T(half) + "*";
+    return "  " + t + " " + name + " = " + (half ? "(" + t + ")" : "") + buf;
+  };
+  o << pointer("Q", pq, hQ, true) << " + oa + m0 * " << m1.a.st[m1.m] << ";\n" << pointer("KT", pk, hK, true) << " + ob;\n" << pointer("V", pv, hV, true) << " + ov;\n"
+    << pointer("C", out, hC, false) << " + oc;\n";
+  if (!dual.empty()) o << pointer("D", dual, true, false) << " + oc;\n";
+  if (share) {
+    o << "  threadgroup float Ms[" << KB * std::max(D8 * (hK ? 1 : 2), N8 * (hV ? 1 : 2)) / 2 << "];\n  threadgroup " << T(hK) << "* const Ks = (threadgroup " << T(hK) << "*)Ms;\n"
+      << "  threadgroup " << T(hV) << "* const Vs = (threadgroup " << T(hV) << "*)Ms;\n";
+  } else {
+    o << "  threadgroup " << T(hK) << " Ks[" << KB * D8 << "];\n  threadgroup " << T(hV) << " Vs[" << KB * N8 << "];\n";
+  }
+  o << "  threadgroup float ss[" << WG * 8 * KB << "];\n  threadgroup float* const s = ss + sg * " << 8 * KB << ";\n";
+  if (hQ) o << "  threadgroup half ths[" << 64 * WG << "];\n  threadgroup half* const th = ths + sg * 64;\n";
+  // P's row of each of the 8 rows, in P's leading axes (a row past the last one computes the last one's again, and is not stored)
+  const size_t RP = f.P->shape.size();
+  std::vector<int64_t> pst(RP, 1);
+  for (size_t k = RP - 1; k-- > 0;) pst[k] = k + 2 < RP ? pst[k + 1] * f.P->shape[k + 1] : 1;
+  std::string row = "const " + I + " pr = (op + min(m0 + i, " + I + "(" + L(M - 1) + ")) * " + L(m2.a.st[m2.m]) + LL + ") / " + L(KP) + ";";
+  Idx pidx(RP, "0");
+  for (size_t k = 0; k + 1 < RP; k++)
+    if (f.P->shape[k] > 1) {
+      pidx[k] = "pr_" + L(static_cast<int64_t>(k));
+      row += " const " + I + " " + pidx[k] + " = pr" + (pst[k] > 1 ? " / " + L(pst[k]) : "") + " % " + L(f.P->shape[k]) + ";";
+    }
+  pidx[RP - 1] = "j";
+  // E at (a, b): the graph's expression with x = a and max = b, as v
+  auto E = [&](const std::string& v, const std::string& a, const std::string& b) {
+    local_[f.x] = a;
+    local_[f.mx] = b;
+    KGen g = kgen();
+    const std::string e = elem(f.E, pidx, g);
+    local_.erase(f.x);
+    local_.erase(f.mx);
+    std::string r = "{ ";
+    for (const std::string& st : g.stmts) r += st + " ";
+    return "float " + v + "; " + r + v + " = " + e + "; }";
+  };
+  for (int k = 0; k < TD; k++)
+    o << "  const simdgroup_" << T(hQ) << "8x8 q" << k << " = nfc_tile<" << I << ">(Q + " << 8 * k * m1.a.st[m1.k] << ", " << m1.a.st[m1.m] << ", " << m1.a.st[m1.k] << ", " << M << " - m0, "
+      << m1.K - 8 * k << ", " << (hQ ? "th" : "s") << ", lane);\n";
+  for (int k = 0; k < TN; k++) o << "  simdgroup_float8x8 y" << k << "(0.0f);\n";
+  o << "  float mx[8], ls[8], al[8];\n  for (int i = 0; i < 8; i++) { mx[i] = -INFINITY; ls[i] = 0.0f; }\n"
+    << "  for (" << I << " j0 = 0; j0 < " << KP << "; j0 += " << KB << ") {\n"
+    << "    const int keys = int(min(" << I << "(" << KB << "), " << KP << " - j0));\n";
+  const std::string barrier = "    threadgroup_barrier(mem_flags::mem_threadgroup);\n", one = "    simdgroup_barrier(mem_flags::mem_threadgroup);\n";
+  const std::string keys = KP % KB ? "keys" : "";
+  const MetalCopy ck{"Ks", "(KT + j0 * " + L(m1.b.st[m1.n]) + LL + ")", T(hK), D8, KB, m1.b.st[m1.k], m1.b.st[m1.n], m1.K % 8 ? L(m1.K) : "", keys},
+      cv{"Vs", "(V + j0 * " + L(m2.b.st[m2.k]) + LL + ")", T(hV), KB, N8, m2.b.st[m2.k], m2.b.st[m2.n], keys, m2.N % 8 ? L(m2.N) : ""};
+  o << barrier;
+  metal_copies(o, NT, share ? std::vector<MetalCopy>{ck} : std::vector<MetalCopy>{ck, cv});
+  o << barrier << "    {\n";
+  for (int u = 0; u < KB / 8; u++) o << "      simdgroup_float8x8 s" << u << "(0.0f);\n";
+  for (int k = 0; k < TD; k++)
+    for (int u = 0; u < KB / 8; u++)
+      o << "      { simdgroup_" << T(hK) << "8x8 b; simdgroup_load(b, Ks + " << 8 * k * KB + 8 * u << ", " << KB << "); simdgroup_multiply_accumulate(s" << u << ", q" << k << ", b, s" << u << "); }\n";
+  for (int u = 0; u < KB / 8; u++) o << "      simdgroup_store(s" << u << ", s + " << 8 * u << ", " << KB << ");\n";
+  o << "    }\n" << one;
+  local_[f.S] = "sv";
+  KGen g = kgen();
+  const std::string x = elem(f.x, pidx, g);
+  local_.erase(f.S);
+  const bool tail = KP % KB != 0;
+  o << "    const " << I << " j = " << (tail ? "min(j0 + " + I + "(lane), " + I + "(" + L(KP - 1) + "))" : "j0 + " + I + "(lane)") << ";\n"
+    << "    bool scale = false;\n    for (int i = 0; i < 8; i++) {\n      " << row << "\n      const float sv = s[i * " << KB << " + lane];\n";
+  for (const std::string& st : g.stmts) o << "      " << st << "\n";
+  o << "      const float xv = " << (tail ? "int(lane) >= keys ? -INFINITY : " : "") << x << ";\n"
+    << "      const float mo = mx[i], mn = max(mo, simd_max(xv == xv ? xv : -INFINITY)), mu = mn == -INFINITY ? 0.0f : mn;\n      mx[i] = mn;\n"
+    << "      if (mn != mo) { " << E("a", "mo", "mu") << " al[i] = a; ls[i] *= a; scale = true; } else al[i] = 1.0f;\n"
+    << "      " << E("p", "xv", "mu") << "\n";
+  if (tail) o << "      if (int(lane) >= keys) p = 0.0f;\n";
+  o << "      ls[i] += p;\n      s[i * " << KB << " + lane] = p;\n    }\n" << one << "    {\n";
+  for (int u = 0; u < KB / 8; u++) o << "      simdgroup_float8x8 p" << u << "; simdgroup_load(p" << u << ", s + " << 8 * u << ", " << KB << ");\n";
+  // the products so far, through the scores' memory (8 rows of 32: four tiles at a time)
+  o << "      if (scale && j0 > 0) {\n" ;
+  for (int k = 0; k < TN; k += KB / 8) {
+    const int e = std::min(TN, k + KB / 8);
+    o << "    " << one;
+    for (int t = k; t < e; t++) o << "        simdgroup_store(y" << t << ", s + " << 8 * (t - k) << ", " << KB << ");\n";
+    o << "    " << one << "        for (int i = 0; i < 8; i++) s[i * " << KB << " + lane] *= al[i];\n    " << one;
+    for (int t = k; t < e; t++) o << "        simdgroup_load(y" << t << ", s + " << 8 * (t - k) << ", " << KB << ");\n";
+  }
+  o << "    " << one << "      }\n";
+  if (share) {
+    o << barrier;
+    metal_copies(o, NT, {cv});
+    o << barrier;
+  }
+  for (int u = 0; u < KB / 8; u++)
+    for (int k = 0; k < TN; k++)
+      o << "      { simdgroup_" << T(hV) << "8x8 b; simdgroup_load(b, Vs + " << 8 * u * N8 + 8 * k << ", " << N8 << "); simdgroup_multiply_accumulate(y" << k << ", p" << u << ", b, y" << k << "); }\n";
+  o << "    }\n  }\n  for (int i = 0; i < 8; i++) ls[i] = simd_sum(ls[i]);\n";
+  for (int k = 0; k < TN; k += KB / 8) {
+    const int e = std::min(TN, k + KB / 8);
+    o << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n";
+    for (int t = k; t < e; t++) o << "  simdgroup_store(y" << t << ", s + " << 8 * (t - k) << ", " << KB << ");\n";
+    const int64_t cols = std::min<int64_t>(m2.N, 8 * e) - 8 * k;
+    o << "  simdgroup_barrier(mem_flags::mem_threadgroup);\n  for (int i = 0; i < 8 && m0 + i < " << M << (cols < KB ? " && lane < " + L(cols) : "") << "; i++) {\n"
+      << "    const float v = s[i * " << KB << " + lane] / ls[i];\n    const " << I << " at = (m0 + i) * " << cst[m2.m] << " + (" << 8 * k << " + " << I << "(lane)) * " << cst[m2.n]
+      << ";\n    C[at] = " << (hC ? "half(v)" : "v") << ";\n" << (dual.empty() ? "" : "    D[at] = half(v);\n") << "  }\n";
+  }
+  OpenCLKernel k;
+  k.name = kname;
+  k.xmx = true;
+  k.flops = 2.0 * static_cast<double>(M) * static_cast<double>(m1.B) * static_cast<double>(KP) * static_cast<double>(m1.K + m2.N);
+  k.label = std::string(hQ && hK && hV ? "flash[simd fp16] " : hQ || hK || hV ? "flash[simd fp16/32] " : "flash[simd] ") + L(M) + "x" + L(m2.N) + " keys " + L(KP) + " d " + L(m1.K) +
+            (m1.B > 1 ? " (batch " + L(m1.B) + ")" : "");
+  std::string decls;
+  const std::string params = cl_params(&k, &decls);
+  cl_src_ << "kernel void " << kname << "(" << params << ", uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint ti "
+          << "[[thread_index_in_threadgroup]]) {  /* " << k.label << " */\n" << decls << metal_device(o.str()) << "}\n\n";
+  k.local[0] = NT;
   k.local[1] = k.local[2] = 1;
+  k.global[0] = (M + 8 * WG - 1) / (8 * WG) * NT;
+  k.global[1] = m1.B;
+  k.global[2] = 1;
   cl_prog_.kernels.push_back(k);
   cl_prog_.xmx_kernels++;
-  return true;
+  prog_.kernel_names.push_back(k.label);
+  prog_.kernels++;
 }
 
 void Renderer::cl_kernel(const UOp* n, const std::string& out) {
@@ -2216,7 +2528,8 @@ void Renderer::cl_kernel(const UOp* n, const std::string& out) {
   const std::string label = std::string(name(n->op)) + " " + name(n->dtype) + to_string(n->shape) + (half_.count(n) ? " [h]" : "");
   std::ostringstream ko;
   if (flash_.count(n)) {
-    cl_flash(n, out, kname);
+    if (mtl_) mtl_flash(n, out, kname);
+    else cl_flash(n, out, kname);
     return;
   }
   if (mtl_ && xmx_ && mtl_matmul(n, out, kname)) {
@@ -3141,7 +3454,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       // an operand that is not a strided view (heads merged by a reshape) is stored where it stops being one, then retried
       for (int attempt = 0; attempt < 4; attempt++) {
         const UOp* cut = nullptr;
-        if (match_matmul(u, &mm, &force_real_, &cut)) {
+        if (matmul_of(u, &mm, &force_real_, &cut)) {
           // B contiguous along K (x @ w^T) runs at half the speed of B contiguous along N (a lane's column is 8 rows of
           // gathers, or a transposed 2D block read): store the transpose under the operand's broadcast once, then retry.
           // Likewise A contiguous along M (a^T @ b) for A, which wants K.
@@ -3239,7 +3552,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       }
       for (const UOp* x : rd) reads[x]++;
       MatMul mm;
-      if (r->op != Op::ReduceSum || !match_matmul(r, &mm, &real_)) continue;
+      if (r->op != Op::ReduceSum || !matmul_of(r, &mm, &real_)) continue;
       if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
       prod_reads[mm.a.base]++;
       if (mm.b.base != mm.a.base) prod_reads[mm.b.base]++;
@@ -3291,7 +3604,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     std::vector<const UOp*> want;
     for (const UOp* r : order_) {
       MatMul mm;
-      if (!real_.count(r) || r->op != Op::ReduceSum || dyn_ || !match_matmul(r, &mm, &real_)) continue;
+      if (!real_.count(r) || r->op != Op::ReduceSum || dyn_ || !matmul_of(r, &mm, &real_)) continue;
       if ((mm.a.base->op != Op::Var && !real_.count(mm.a.base)) || (mm.b.base->op != Op::Var && !real_.count(mm.b.base))) continue;
       for (int side = 0; side < 2; side++) {
         const UOp* x = side == 0 ? mm.a.base : mm.b.base;
@@ -3325,8 +3638,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   if (cuda_) cuda_through(roots);
   // OpenCL row fusion (rowfuse_): a softmax's max and sum and its division are one kernel, a sub-group per row. The
   // reductions run their loops as their own kernels did (the same bits), and the row is read again from the cache rather
-  // than from memory: the [2, 6, 2048, 2048] scores were read three times.
-  if (cl_ && !dyn_ && !mtl_) {
+  // than from memory: the [2, 6, 2048, 2048] scores were read three times. Metal's is the same with 32 lanes.
+  if (cl_ && !dyn_) {
     auto cone = [&](const UOp* from, std::unordered_set<const UOp*>& seen, std::unordered_set<const UOp*>& reads) {
       std::vector<const UOp*> stack(from->src.begin(), from->src.end());
       while (!stack.empty()) {
@@ -3358,7 +3671,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     };
     for (const UOp* n : order_) {
       if (!real_.count(n) || is_reduce(n->op) || is_movement(n->op) || n->op == Op::Var || n->op == Op::Const || n->shape.empty() ||
-          n->shape.back() < 64 || dual_.count(n) || fused_.count(n) || rowfuse_.count(n))
+          n->shape.back() < 64 || dual_.count(n) || fused_.count(n) || rowfuse_.count(n) ||
+          (mtl_ && numel(n->shape) / n->shape.back() > UINT32_MAX / kMetalLanes))   // (a dispatch has fewer than 2^32 threads)
         continue;
       // the group: the reductions n reads, and those their sources read, each read by no other kernel
       std::vector<const UOp*> group, todo{n};
@@ -3386,10 +3700,10 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       rowfuse_[n] = group;
     }
     // flash attention: the pattern of Flash, checked in full; anything else keeps its kernels
-    if (xmx_ && mm_prec_ != MatmulPrecision::TF32 && !std::getenv("NFCUOP_OPENCL_NO_FLASH"))
+    if (xmx_ && (mtl_ || mm_prec_ != MatmulPrecision::TF32) && !std::getenv(mtl_ ? "NFCUOP_METAL_NO_FLASH" : "NFCUOP_OPENCL_NO_FLASH"))
       for (const UOp* pv : order_) {
         Flash f{};
-        if (!real_.count(pv) || pv->op != Op::ReduceSum || !match_matmul(pv, &f.m2, &real_)) continue;
+        if (!real_.count(pv) || pv->op != Op::ReduceSum || !matmul_of(pv, &f.m2, &real_)) continue;
         f.P = f.m2.a.base;
         auto rf = rowfuse_.find(f.P);
         if (rf == rowfuse_.end() || rf->second.size() != 2 || f.P->op != Op::FDiv || is_root.count(f.P) || readers[f.P] != 1) continue;
@@ -3414,7 +3728,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
           if (u->op == Op::Var || u->op == Op::Const) continue;
           if (real_.count(u)) {
             MatMul mm;
-            if (u->op == Op::ReduceSum && match_matmul(u, &mm, &real_)) {
+            if (u->op == Op::ReduceSum && matmul_of(u, &mm, &real_)) {
               ok = !bent && (f.S == nullptr || f.S == u);
               f.S = u;
             }
@@ -3423,12 +3737,17 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
           if (!seen.insert(u).second && !bent) continue;
           for (const UOp* x : u->src) stack.push_back({x, bent || (is_movement(u->op) && u->op != Op::Reshape)});
         }
-        if (!ok || !f.S || is_root.count(f.S) || half_.count(f.S) || shadow_.count(f.S) || !match_matmul(f.S, &f.m1, &real_)) continue;
+        if (!ok || !f.S || is_root.count(f.S) || half_.count(f.S) || shadow_.count(f.S) || !matmul_of(f.S, &f.m1, &real_)) continue;
         int inside = 0;
         for (const UOp* y : {f.P, f.mx, f.sm}) inside += reads_of[y].count(f.S) ? 1 : 0;
         if (readers[f.S] != inside) continue;
         auto h16 = [&](const MatMul& mm, bool a, const UOp** base) {
           const UOp* b0 = a ? mm.a.base : mm.b.base;
+          if (mtl_) {   // any strides, and Float32 too
+            auto sh = shadow_.find(b0);
+            *base = sh == shadow_.end() || half_.count(b0) ? b0 : sh->second;
+            return b0->op == Op::Var || real_.count(b0) > 0;
+          }
           if (!(a ? block2d_surface(mm, mm.a, mm.k, mm.m, mm.K, mm.M, 2) : block2d_surface(mm, mm.b, mm.n, mm.k, mm.N, mm.K, 2))) return false;
           if (half_.count(b0)) { *base = b0; return true; }
           auto sh = shadow_.find(b0);
@@ -3442,8 +3761,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
         for (int64_t st = 1, k = static_cast<int64_t>(cst1.size()); k-- > 0;) { cst1[static_cast<size_t>(k)] = st; st *= f.S->shape[static_cast<size_t>(k)]; }
         const int64_t KP = f.P->shape.back();
         ok = m1.M == m2.M && m1.N == m2.K && m1.B == m2.B && m1.batch.size() == m2.batch.size() && m2.a.off == 0 && m2.a.st[m2.k] == 1 &&
-             cst1[m1.n] == 1 && cst1[m1.m] == m2.a.st[m2.m] && m1.K % 16 == 0 && m2.N % 16 == 0 && m2.N <= 128 && m2.K % 64 == 0 &&
-             m1.M % 16 == 0 && KP == m2.K && m2.a.st[m2.m] % KP == 0;
+             cst1[m1.n] == 1 && cst1[m1.m] == m2.a.st[m2.m] && m2.N <= 128 && KP == m2.K && m2.a.st[m2.m] % KP == 0 &&
+             (mtl_ ? m1.K <= 128 && m1.M > 1 && m1.N > 1 && m2.N > 1 : m1.K % 16 == 0 && m2.N % 16 == 0 && m2.K % 64 == 0 && m1.M % 16 == 0);
         for (size_t q = 0; ok && q < m1.batch.size(); q++)
           ok = f.S->shape[m1.batch[q]] == pv->shape[m2.batch[q]] && cst1[m1.batch[q]] == m2.a.st[m2.batch[q]] && m2.a.st[m2.batch[q]] % KP == 0;
         if (!ok) continue;
@@ -3466,8 +3785,23 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     else dup.push_back({roots[k], static_cast<int>(k)});
   }
   // every intermediate is named by its index here; where it lives is decided after the kernels, when they are all known
+  std::unordered_set<const UOp*> renamed;   // the outputs of mtl_out_ (ut::matmul ends in a reshape)
+  if (mtl_)
+    for (const UOp* r : roots) {
+      const UOp* x = r;
+      while (x->op == Op::Reshape && (x == r || !real_.count(x))) x = x->src[0];
+      if (x == r || !real_.count(x) || x->op == Op::Var || x->op == Op::Const || out_slot.count(x) || half_.count(x) || fused_.count(x) || renamed.count(r)) continue;
+      if (mtl_out_.emplace(x, r).second) renamed.insert(r);
+    }
   std::vector<const UOp*> temps;
   for (const UOp* u : order_) {
+    if (mtl_ && flash_skip_.count(u)) continue;   // never stored
+    auto th = mtl_out_.find(u);
+    if (th != mtl_out_.end()) {
+      buf_[u] = "o" + std::to_string(out_slot.at(th->second));
+      buf_dtype_[buf_[u]] = u->dtype;
+      continue;
+    }
     if ((!real_.count(u) && !(cuda_ && root_.count(u))) || unstored_.count(u)) continue;   // (CUDA: an output with no kernel of its own)
     auto os = out_slot.find(u);
     if (os != out_slot.end()) {
@@ -3482,7 +3816,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   // kernels in order; a leaf output is a copy
   for (const std::vector<const UOp*>& group : cuda_groups_) cuda_kernel(group);
   for (const UOp* u : order_) {
-    if (cuda_ || !real_.count(u) || dual_.count(u) || fused_.count(u) || flash_skip_.count(u)) continue;
+    if (cuda_ || !real_.count(u) || dual_.count(u) || fused_.count(u) || flash_skip_.count(u) || renamed.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }
