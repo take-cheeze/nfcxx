@@ -5,7 +5,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 T=$PWD
-export HOME=$T/h NFCXX_NIX_STORE=$T/store; export NIX_CONF_DIR=$T/no-conf; unset XDG_CONFIG_HOME XDG_CACHE_HOME AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; mkdir h h/.aws bin objects
+export HOME=$T/h NFCXX_NIX_STORE=$T/store; export NIX_CONF_DIR=$T/no-conf; mkdir no-conf; [ "$(uname -m)" = x86_64 ] || echo "system = x86_64-linux" > no-conf/nix.conf; unset XDG_CONFIG_HOME XDG_CACHE_HOME AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; mkdir h h/.aws bin objects
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost 2>/dev/null
 touch log

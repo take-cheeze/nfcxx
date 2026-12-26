@@ -1,0 +1,1 @@
+- `signbit` and `fpclassify` of a `_Float16` read the value from the register it is in (every value was classified alike), and a subnormal `_Float16` is `FP_SUBNORMAL`.

@@ -1,0 +1,1 @@
+- `std::bfloat16_t` compiles on Path B, and `std::float32_t` and `std::float64_t` do as `float` and `double`; `<format>` of GCC 16 in C++23 uses all three. Constants of `std::bfloat16_t` are rounded to its precision.

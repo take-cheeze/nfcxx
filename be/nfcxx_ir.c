@@ -283,16 +283,23 @@ static int ir_is_f128(a_type_ptr t)
   return s->kind == tk_float && (s->variant.float_kind == fk_float128 || s->variant.float_kind == fk_std_float128);
 }
 
-/* _Float16 and std::float16_t: QBE has no half type, so the SSA route's QBE emitter (scripts/pathb-ssa-qbe.rb) keeps one as its
-   binary16 pattern in a w register and calls the __nfcxx_f16_* helpers of be/nfcxx_ldrt.c for every operation. The IR carries it as the
-   floating type `std::float16_t` (ir_is_float holds): the places below that choose a helper by the size of the operand (4 float, else
-   double) convert through double first, which is exact for a half. */
-static int ir_is_f16(a_type_ptr t)
+static int ir_float_kind_is(a_type_ptr t, a_float_kind kind)
 {
   a_type_ptr s;
   if (t == NULL) return 0;
   s = skip_typerefs(t);
-  return s->kind == tk_float && (s->variant.float_kind == fk_float16 || s->variant.float_kind == fk_std_float16);
+  return s->kind == tk_float && s->variant.float_kind == kind;
+}
+static int ir_is_bf16(a_type_ptr t) { return ir_float_kind_is(t, fk_std_bfloat16); }
+
+/* _Float16 and std::float16_t: QBE has no half type, so the SSA route's QBE emitter (scripts/pathb-ssa-qbe.rb) keeps one as its
+   binary16 pattern in a w register and calls the __nfcxx_f16_* helpers of be/nfcxx_ldrt.c for every operation. The IR carries it as the
+   floating type `std::float16_t` (ir_is_float holds): the places below that choose a helper by the size of the operand (4 float, else
+   double) convert through double first, which is exact for a half. std::bfloat16_t is carried so too, as `std::bfloat16_t`, with
+   the __nfcxx_bf16_* helpers. */
+static int ir_is_f16(a_type_ptr t)
+{
+  return ir_float_kind_is(t, fk_float16) || ir_float_kind_is(t, fk_std_float16) || ir_is_bf16(t);
 }
 
 /* A 16-byte floating object with its own helpers: long double or _Float128. */
@@ -865,15 +872,21 @@ static void ir_nest_block(a_statement_ptr s, int d);
 /* The name a routine is defined, called and addressed under. A routine returning long double that is defined here is
    __nfcxx_ldr_<symbol>; one defined elsewhere is reached through the call thunk __nfcxx_x87c_<symbol>, which has the
    same trailing-pointer signature and calls the C-convention symbol. */
-/* An always_inline gnu_inline function with a C++ name: gcc's intrinsics (`_lzcnt_u32` of <immintrin.h>,
-   _Z10_lzcnt_u32j) only exist as these bodies, which gcc always inlines. Path B has no inliner, so one that an emitted body
+/* An always_inline gnu_inline function that is one of gcc's intrinsics (`_lzcnt_u32` of <immintrin.h>, _Z10_lzcnt_u32j in C++)
+   only exists as this body, which gcc always inlines. Path B has no inliner, so one that an emitted body
    refers to is emitted (weak) after the unit's own routines; the rest of <immintrin.h>, whose bodies only refer to one
-   another, is not. (An extern "C" one, such as glibc's _FORTIFY_SOURCE wrapper of read, has the library's definition
-   behind it and its body calls that one by the same name: it stays skipped.) */
+   another, is not. (One such as glibc's _FORTIFY_SOURCE wrapper of read has the library's definition
+   behind it and its body calls that one by the same name: it stays skipped.) In C and for extern "C" an intrinsic is told from those by
+   its name (`_mm_loadu_si128`) or by its header, one of the compiler's own (`vaddq_s8` of <arm_neon.h>). */
 static int ir_intr_only(a_routine_ptr r)
 {
-  return r->suppress_inline_body && r->definition_for_inlining_only && r->always_inline && r->source_corresp.name != NULL &&
-         strncmp(r->source_corresp.name, "_Z", 2) == 0;
+  const char *n = r->source_corresp.name, *fname = NULL, *full = NULL;
+  a_line_number line;
+  a_boolean at_end;
+  if (!r->suppress_inline_body || !r->definition_for_inlining_only || !r->always_inline || n == NULL) return 0;
+  if (strncmp(n, "_Z", 2) == 0 || strncmp(n, "_mm", 3) == 0) return 1;
+  if (conv_seq_to_file_and_line(r->source_corresp.decl_position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return 0;
+  return strstr(fname, "/gcc/") != NULL && strstr(fname, "/include/") != NULL;
 }
 static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
 static size_t ir_intr_n, ir_intr_cap;
@@ -889,6 +902,7 @@ static void ir_intr_want(a_routine_ptr r)
   ir_intr_q[ir_intr_n++] = r;
 }
 
+static const char *ir_vec_name(const char *n);
 static const char *ir_rout_name(a_routine_ptr r)
 {
   const char *n = ir_rout_sym(r);
@@ -904,6 +918,7 @@ static const char *ir_rout_name(a_routine_ptr r)
   }
   if (n != NULL && n[0] != '\0') {
     if (r->is_weak) ir_weak_decl(r);
+    n = ir_vec_name(n);
     if (ir_x87_ret_rout(r)) {
       if (r->function_def_number != NULL_function_def_number) return ir_fmt("__nfcxx_ldr_%s", n);
       ir_x87_note_extern(r, n);
@@ -4796,7 +4811,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
     return ir_mk_value(ir_let(ir_valtext(dst), ir_fmt("(iconv %s %s)", ir_valtext(dst), r)), dst);
   }
   if (ir_is_f16(dst)) { /* rounded once from the exact value; the helper returns the _Float16 of the C convention (SSE) */
-    return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), "to_f16", a.s), dst);
+    return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), ir_is_bf16(dst) ? "to_bf16" : "to_f16", a.s), dst);
   }
   if (ir_is_float(dst)) {
     return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), ir_size_of(dst) == 4 ? "to_f32" : "to_f64", a.s), dst);
@@ -5301,7 +5316,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     if (xa != NULL && ir_is_f16(xa->type)) {
       ir_val xh = ir_rval(xa);
       ir_note(0, eok_call, 1);
-      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_fpclassify\" %s)", it, xh.s)), e->type);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_%s_fpclassify\" %s)", it, ir_is_bf16(xa->type) ? "bf16" : "f16", xh.s)), e->type);
       return 1;
     }
     if (xa != NULL && ir_is_float(xa->type) && ir_size_of(xa->type) <= 8) {
@@ -5324,7 +5339,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) {
       ir_val xs = ir_rval(a1);
       ir_note(0, eok_call, 1);
-      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_signbit\" %s)", it, xs.s)), e->type);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_%s_signbit\" %s)", it, ir_is_bf16(a1->type) ? "bf16" : "f16", xs.s)), e->type);
       return 1;
     }
     if (strcmp(name, "signbit") == 0) {
@@ -5350,7 +5365,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
         r = ir_o2("and", it, isnum, ir_o2("xor", it, ir_o2("or", it, plus, minus), ir_k(it, 1)));   /* finite */
         if (normal) {
           /* and |x| >= the smallest normal number: compared only when x is finite */
-          const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
+          const char *mn = ir_is_bf16(a1->type) ? "1.17549435082228750797e-38" : ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
           int d = ir_depth;
           char *finite = ir_let("bool", ir_fmt("(ne %s %s %s)", it, r, ir_k(it, 0)));
           r = ir_let(it, ir_k(it, 0));
@@ -10949,6 +10964,44 @@ static void ir_function(a_routine_ptr rout)
   }
 }
 
+/* With -fno-exceptions the loops over an array of objects are the unit's own, not the C++ runtime's __cxa_vec_ctor and the others
+   (be/nfcxx_vec_rt.cpp): nothing can throw, and such a program may be linked without libstdc++. Device code has its own rules for
+   those names (scripts/pathb-spirv-emit.rb), and so do the borrow checker and the prover. */
+#include "nfcxx_vec_rt.h"
+static char ir_vec_used[sizeof ir_vec_rt / sizeof ir_vec_rt[0]];
+static const char *ir_vec_name(const char *n)
+{
+  size_t i;
+  if (strncmp(n, "__cxa_vec_", 10) != 0 || exceptions_enabled || ir_borrow || ir_proof || targ_sizeof_pointer != 8 || targ_sizeof_long != 8 ||
+      getenv("NFCXX_IR_DEVICE") != NULL) return n;
+  for (i = 0; i < sizeof ir_vec_rt / sizeof ir_vec_rt[0]; i++) {
+    if (strcmp(ir_vec_rt[i].name + 8, n + 6) != 0) continue;
+    ir_vec_used[i] = 1;
+    return ir_vec_rt[i].name;
+  }
+  return n;
+}
+/* The IR of those that the unit calls, and of those that they call. */
+static void ir_vec_routines(void)
+{
+  size_t i, j, n = sizeof ir_vec_rt / sizeof ir_vec_rt[0];
+  int more = 1;
+  while (more) {
+    more = 0;
+    for (i = 0; i < n; i++) {
+      if (ir_vec_used[i] != 1) continue;
+      ir_vec_used[i] = 2;
+      more = 1;
+      for (j = 0; j < n; j++)
+        if (!ir_vec_used[j] && strstr(ir_vec_rt[i].ir, ir_fmt("&\"%s\"", ir_vec_rt[j].name)) != NULL) ir_vec_used[j] = 1;
+      ir_buf_begin(&ir_out_funcs);
+      fputc('\n', nf_out);
+      fputs(ir_vec_rt[i].ir, nf_out);
+      ir_buf_end(&ir_out_funcs);
+    }
+  }
+}
+
 /* The `_ZTH<name>` initialization routine of a thread_local variable (EDG routine->is_tls_init_alias). IL lowering
    gives it no body: it is "an alias for the __tls_init routine" of the translation unit, which runs the dynamic
    initialization of every thread_local object defined here once per thread (a thread_local guard). c_gen_be.c writes
@@ -11224,6 +11277,7 @@ static void ir_print_module(void)
   { size_t i; for (i = 0; i < ir_intr_n; i++) ir_function(ir_intr_q[i]); }
   ir_intr_draining = 0;
   ir_intr_n = 0;
+  ir_vec_routines();
   /* GNU ifunc (__attribute__((ifunc("resolver")))): an IFUNC symbol whose value is what its resolver returns, as gcc
      emits it (.type NAME, @gnu_indirect_function). The routine has no body here (ir_function skips it). A resolver that
      this unit does not define is refused by name (an unsupported top-level form). */

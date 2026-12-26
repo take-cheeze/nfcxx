@@ -65,7 +65,7 @@ sed '/set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")/d' "$src/CMakeLists.txt" > "$t
 # 1. Back end swap: c_gen_be.c is no longer compiled; nfcxx_be.c takes its place in the CORE list.
 sed 's/attribute\.c c_gen_be\.c cfe\.c/attribute.c nfcxx_be.c nfcxx_ir.c cfe.c/' "$src/src/CMakeLists.txt" > "$tree/src/CMakeLists.txt"
 grep -q 'attribute.c nfcxx_be.c nfcxx_ir.c cfe.c' "$tree/src/CMakeLists.txt" || { echo "setup-pathb: CORE list patch failed" >&2; exit 1; }
-cp "$root"/be/nfcxx_be.c "$root"/be/nfcxx_be.h "$root"/be/nfcxx_be_int.h "$root"/be/nfcxx_ir.c "$root"/be/nfcxx_ir_eh.h "$root"/be/nfcxx_names.h "$tree/src/"
+cp "$root"/be/nfcxx_be.c "$root"/be/nfcxx_be.h "$root"/be/nfcxx_be_int.h "$root"/be/nfcxx_ir.c "$root"/be/nfcxx_ir_eh.h "$root"/be/nfcxx_vec_rt.h "$root"/be/nfcxx_names.h "$tree/src/"
 
 # 1b. SYCL kernel attributes: [[sycl::reqd_sub_group_size(N)]] is a known attribute (namespace sycl, one integral
 # constant argument, evaluated in the template instance), so the back end can read N (be/nfcxx_ir.c: ir_kernel_attrs).
@@ -529,6 +529,32 @@ edit.call("float_pt.c", [
    "    nfcxx_cint_put(kind, v, float_value);\n    return;\n  }\n", 1],
   [body["void cx_divide"],
    "  if (is_cint_kind(kind)) {\n    *err = !nfcxx_cint_divide(kind, value_1, value_2, result);\n    *depends_on_fp_mode = FALSE;\n    return;\n  }\n", 1],
+  # std::bfloat16_t, which EDG keeps as a float: rounded to its 8 bits of significand (to nearest, ties to even), as every operation is
+  ["static void conv_host_fp_to_float16(a_host_fp_value temp,\n",
+   "static float nfcxx_round_bfloat16(float f)\n{\n  unsigned int u;\n  memcpy(&u, &f, sizeof(u));\n" \
+   "  if ((u & 0x7f800000) != 0x7f800000) u += 0x7fff + (u >> 16 & 1);\n  u &= 0xffff0000;\n  memcpy(&f, &u, sizeof(f));\n  return f;\n}\n\n" \
+   "static void conv_host_fp_to_float16(a_host_fp_value temp,\n", 1],
+  ["      conv_host_fp_to_float(temp, err, &float_temp);\n      if (!*err) {\n        (void)memcpy((char *)float_value, (char *)&float_temp, sizeof(float));\n",
+   "      conv_host_fp_to_float(temp, err, &float_temp);\n      if (!*err) {\n        if (kind == fk_std_bfloat16) {\n" \
+   "          float half = nfcxx_round_bfloat16(float_temp);\n          a_host_fp_value back;\n          int order;\n" \
+   "          unsigned int u, h;\n          memcpy(&u, &float_temp, sizeof(u));\n" \
+   "#if USE_SOFTFLOAT\n          softfloat32_t soft_temp;\n          soft_temp.hard = float_temp;\n          f32_to_f128M(soft_temp.soft, &back);\n" \
+   "          order = f128M_lt(&back, &temp) ? 1 : f128M_lt(&temp, &back) ? -1 : 0;\n" \
+   "#else\n          back = float_temp;\n          order = back < temp ? 1 : temp < back ? -1 : 0;\n#endif\n" \
+   "          /* the float is a tie, but the value it was rounded from is not */\n" \
+   "          if ((u & 0xffff) == 0x8000 && order != 0) {\n            h = u & 0xffff0000;\n" \
+   "            if ((order > 0) == !(u >> 31)) h += 0x10000;\n            memcpy(&half, &h, sizeof(half));\n          }\n" \
+   "          float_temp = half;\n        }\n" \
+   "        (void)memcpy((char *)float_value, (char *)&float_temp, sizeof(float));\n", 1],
+  ["      res = read_float((unsigned char *)&float_value_temp, str,\n                       (int)strlen(str));\n",
+   "      res = read_float((unsigned char *)&float_value_temp, str,\n                       (int)strlen(str));\n      if (kind == fk_std_bfloat16) {\n" \
+   "        float half;\n        memcpy(&half, &float_value_temp, sizeof(half));\n        half = nfcxx_round_bfloat16(half);\n" \
+   "        memcpy(&float_value_temp, &half, sizeof(half));\n      }\n", 1],
+  ["  *inexact = FALSE;\n  /* Convert the string into a mantissa and exponent. */\n",
+   "  if (kind == fk_std_bfloat16) {\n    fp_hex_string_to_float((a_float_kind)fk_float, str, float_value, err, inexact);\n" \
+   "    if (!*err) {\n      float whole, half;\n      memcpy(&whole, float_value, sizeof(whole));\n      half = nfcxx_round_bfloat16(whole);\n" \
+   "      if (half != whole) *inexact = TRUE;\n      memcpy(float_value, &half, sizeof(half));\n    }\n    return;\n  }\n" \
+   "  *inexact = FALSE;\n  /* Convert the string into a mantissa and exponent. */\n", 1],
   # only for the 0 and 1 of set_complex_constant
   [body["void fp_string_to_float"],
    "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, (unsigned long long)atoi(str), float_value);\n    *err = FALSE;\n    return;\n  }\n", 1]])
@@ -698,8 +724,25 @@ static a_boolean nfcxx_gcc_enumerator(a_constant_ptr con, an_il_to_str_output_co
   ["    is_negative = TRUE;\n    output_optional_open_paren(&need_parens, &need_negative_close_paren, octl);\n",
    "    is_negative = TRUE;\n    if (!nfcxx_gcc_text) output_optional_open_paren(&need_parens, &need_negative_close_paren, octl);\n", 1],
   ["  if (tap->is_pack || tap->has_pack_ellipsis) octl->output_str", "  if (!nfcxx_gcc_text && (tap->is_pack || tap->has_pack_ellipsis)) octl->output_str", 1]], patched: true)
+# `#pragma GCC target` around a function template, or a member template: a target attribute of it, as of an ordinary function, so of its instances
+pragma_target = "if (gcc_pragma_options_stack != NULL) attach_target_pragma_attribute(&dps->prefix_attributes);\n"
+edit.call("decls.c", [["  attach_decl_attributes(dps, func_info->is_definition);\n", "  #{pragma_target}  attach_decl_attributes(dps, func_info->is_definition);\n", 1]],
+          patched: true)
+edit.call("class_decl.c", [["    attach_decl_attributes(dps, (a_boolean)func_info->is_definition);\n",
+                            "    #{pragma_target}    attach_decl_attributes(dps, (a_boolean)func_info->is_definition);\n", 1]], patched: true)
+# -fno-rtti: a virtual function table has a null pointer to its type information, as gcc's (a class that is thrown keeps its own)
+edit.call("lower_il.c", [["#if ABI_CHANGES_FOR_RTTI\n      if (generate_rtti_typeinfo) {\n        /* A pointer to a typeinfo variable is put",
+                          "#if ABI_CHANGES_FOR_RTTI\n      if (rtti_enabled) {\n        /* A pointer to a typeinfo variable is put", 1]], patched: true)
 edit.call("expr.c", [
   [%(#include "statements.h"\n), %(#include "statements.h"\n#{pretty}), 1],
+  # A lambda in the operand of __builtin_constant_p (Catch2's CHECK) is one before C++20 too: GCC does not call the operand unevaluated.
+  ["  } else if (!lambda_allowed_in_uneval_context &&\n             !curr_expr_is_potentially_evaluated()) {\n",
+   "  } else if (!lambda_allowed_in_uneval_context && nfcxx_constant_p_depth == 0 &&\n             !curr_expr_is_potentially_evaluated()) {\n", 1],
+  ["/* Forward declarations. */\nstatic void fix_up_dynamic_init_dtors(void);\n",
+   "/* Forward declarations. */\nstatic int nfcxx_constant_p_depth;\nstatic void fix_up_dynamic_init_dtors(void);\n", 1],
+  ["      scan_expr(&arg, PREC_LOWEST, EOPT_DISALLOW_COMMA_OPERATOR);\n    } else {\n      /* Convert the previously-scanned expression to an_operand form. */\n",
+   "      if (bfk == bfk_constant_p) nfcxx_constant_p_depth++;\n      scan_expr(&arg, PREC_LOWEST, EOPT_DISALLOW_COMMA_OPERATOR);\n" \
+   "      if (bfk == bfk_constant_p) nfcxx_constant_p_depth--;\n    } else {\n      /* Convert the previously-scanned expression to an_operand form. */\n", 1],
   ["  begin_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n  for (; tap != NULL; advance_to_next_template_arg(&tpp, &tap)) {\n    a_type_ptr        param_constant_type = NULL;\n",
    "  if (nfcxx_gcc_text) begin_special_variadic_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n" \
    "  else begin_template_arg_list_traversal(tpp, tap, &tpp, &tap);\n" \

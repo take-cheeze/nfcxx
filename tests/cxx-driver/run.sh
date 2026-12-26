@@ -423,6 +423,9 @@ if [ "$NFCXX_BACKEND" = pathb ]; then
     c10 "${r10[@]}" -fno-such-option --no-such-option
     if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
     else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
+    c10 "${r10[@]}" -Qunused-arguments
+    if [ $rc = 0 ] && grep -q "unknown option -Qunused-arguments ignored" <<<"$out"; then ok "pathb ($route): clang's -Q option is said to be unknown"
+    else bad "pathb ($route): clang's -Q option is said to be unknown" "rc $rc: $out"; fi
     c10 "${r10[@]}" -fopenmp
     if [ "$(uname -s)" = Linux ]; then w=0; else w=1; fi   # compiled on Linux (tests/pathb-omp), a warning elsewhere
     if [ $rc = 0 ] && [ "$(grep -c "OpenMP pragmas have no effect" <<<"$out")" = $w ]; then ok "pathb ($route): -fopenmp ($w warnings)"
