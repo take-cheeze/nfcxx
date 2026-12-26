@@ -48,7 +48,8 @@ void pathb_jit_threads(PathbJit *, int n);
 void pathb_jit_gdb(PathbJit *, int on);
 /* Before the first unit: each exported function is reached through a slot, so that pathb_jit_update can give it other code. A call of it
    from the units' code, a pointer to it and pathb_jit_sym all have the address of a stub, which jumps to what the slot holds. With 2 the functions
-   that a unit does not export have a slot too: no other unit can give them other code, but pathb_jit_tier can. */
+   that a unit does not export have a slot too: no other unit can give them other code, but pathb_jit_tier can. A function's address says nothing
+   of where its code is then: code that looks for a return address behind the address of a static function does not find it. */
 void pathb_jit_slots(PathbJit *, int on);
 /* After pathb_jit_link: one more unit, compiled and loaded now. It may name what the earlier units export. An exported function of it that an
    earlier unit exports as well is new code for that function, which needs pathb_jit_slots: one store to the slot, and every later call runs the new
@@ -81,13 +82,14 @@ enum { PATHB_JIT_LOOPS = 1, PATHB_JIT_SITES = 2 };
 void pathb_jit_profile(PathbJit *, long long period, int what, PathbJitHot hot, void *user);
 /* The name that a unit exports ADDRESS under (a function with a slot: its stub's), or null. */
 const char *pathb_jit_name(PathbJit *, void *address);
-/* Compiles the exported function NAME (with pathb_jit_slots(j, 2) also one that is not, as pathb_jit_sym finds it) again and gives it the new code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when
-   the function's unit was compiled: its IL is kept then). The new code has no counts. With SIZE above 0 its calls of functions of its unit that
-   have at most SIZE instructions and blocks are inlined, two levels deep, and a call of a temporary that the profile saw one such callee of
-   (PATHB_JIT_SITES) becomes a test for that callee and its inlined code. When an inlined function gets other code from pathb_jit_update, NAME
-   goes back to the code that it had. The unit's number, or -1 (pathb_jit_error). pathb_jit_tier_stats: how many functions, inlined calls and
-   tests so far. With a code cache (pathb_jit_cache) the code comes from there when the same function of the same unit was compiled again with the
-   same SIZE, the same callees seen and the same functions changed: pathb_jit_tier_cached says how often, the continuations of pathb_jit_osr included. */
+/* Compiles the exported function NAME (with pathb_jit_slots(j, 2) also one that is not, as pathb_jit_sym finds it) again and gives it the new
+   code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when the function's unit was compiled: its IL is kept then). The
+   new code has no counts. With SIZE above 0 its calls of functions of its unit that have at most SIZE instructions and blocks are inlined, two
+   levels deep, and a call of a temporary that the profile saw one such callee of (PATHB_JIT_SITES) becomes a test for that callee and its inlined
+   code. When an inlined function gets other code from pathb_jit_update, NAME goes back to the code that it had. The unit's number, or -1
+   (pathb_jit_error). pathb_jit_tier_stats: how many functions, inlined calls and tests so far. With a code cache (pathb_jit_cache) the code comes
+   from there when the same function of the same unit was compiled again with the same SIZE, the same callees seen and the same functions changed:
+   pathb_jit_tier_cached says how often, the continuations of pathb_jit_osr included. */
 int pathb_jit_tier(PathbJit *, const char *name, int size);
 void pathb_jit_tier_stats(PathbJit *, size_t *functions, size_t *calls, size_t *guards);
 size_t pathb_jit_tier_cached(PathbJit *);
