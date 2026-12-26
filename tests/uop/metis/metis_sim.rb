@@ -314,6 +314,14 @@ class MetisReference
     when "mul"
       k = M.rf18(M.f32(a["scale"]))
       grid.() { |i, j| x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map { |p, q| int8(M.rf18(M.rf18(p * q.to_f) * k)) } }
+    when "qmul"
+      k, kz, za, zo = [a["scale"], -a["zb"] * a["scale"], -a["za"], a["zo"]].map { |v| M.rf18(M.f32(v)) }
+      grid.() do |i, j|
+        x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map do |p, q|
+          g = M.rf18(M.rf18(q * k) + kz)
+          int8(M.rf18(M.rf18(p * g) + M.rf18(M.rf18(g * za) + zo)))
+        end
+      end
     when "gap" then [[Array.new(t.c) { |c| M.rf18(M.rf18(x.sum { |r| r.sum { |p| p[c] } }) * M.rf18(1.0 / a["area"])) }]]
     when "concat" then grid.() { |i, j| [x, y, *rest].compact.flat_map { |v| v[i][j] } }
     when "upsample" then grid.() { |i, j| x[i / a["scale"]][j / a["scale"]] }

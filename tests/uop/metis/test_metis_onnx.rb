@@ -203,6 +203,23 @@ g = n.conv("g1", g, 8, 1, act: :relu)
 g = n.map("g2", "Sigmoid", n.conv("g20", g, 32, 1)) { |v| 1 / (1 + Math.exp(-v)) }
 try("gate", n, n.two("o", "Mul", a, g), steps: 6)
 
+# lopsided values: a zero point, taken out by padded convolutions and products, with a gate of one pixel and one of all
+hs = ->(v) { v * (v / 6 + 0.5).clamp(0.0, 1.0) }
+n = Net.new(3, 8, 8)
+a = n.map("a", "HardSwish", n.conv("a0", n.x, 32, 1, quantize: false), &hs)
+b = n.map("b", "HardSwish", n.conv("b0", a, 32, 3, pad: 1, groups: 32, quantize: false), &hs)
+g = n.conv("g1", n.other("g", "GlobalAveragePool", b, &mean), 32, 1, quantize: false)
+g = n.map("g2", "Sigmoid", g) { |v| 1 / (1 + Math.exp(-v)) }
+c = n.two("c", "Mul", b, g)
+d = n.two("d", "Mul", c, n.map("d1", "HardSwish", n.conv("d0", a, 32, 1, quantize: false), &hs))
+out = n.conv("out", d, 16, 3, pad: 1)
+imp = n.import(out)
+zero = imp.graph.nodes.filter_map { |q| q.layer["zeros"] }
+check(zero.size == 2 && zero[0][0] < -100 && zero[0][2] < -90 && zero[1].all? { |z| z < -90 }, "zero points: #{zero}")
+check(imp.graph.nodes.count { |q| (q.layer["pad_val"] || 0) < -90 && q.layer["padding"] == 1 } == 2, "padding is the zero point")
+ir = try("zero points", n, out, steps: 5)
+check(ir.ops.count { |q| q.kind == "qmul" } == 2 && ir.t[ir.ops.find { |q| q.kind == "qmul" }.srcs[1]].dtype == "float16", "a gate in float16")
+
 # 5. channels: parts of other scales and signs side by side, a shuffle, a part of them; pools; a dense layer over a map
 n = Net.new(3, 8, 8)
 a = n.conv("a", n.x, 8, 3, pad: 1, act: :relu)

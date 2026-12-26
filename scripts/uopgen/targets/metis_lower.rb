@@ -91,6 +91,7 @@ module UopGen
         mvm_bias(ir, o["mvm_bias_err"], truthy(o["mvm_bias_real"])) if truthy(o["mvm_bias"])
         f16_branches(ir) if truthy(o["f16_branch"])
         f16_branches(ir, "qadd", quiet: true)
+        f16_branches(ir, "qmul", quiet: true)
         outputs_early(ir)
         ir.ops.each do |op|
           if op.kind == "conv" && op.a["stem"] && op.a["stem"]["border"]
@@ -229,6 +230,7 @@ module UopGen
             ops << MOp.new("conv", n.name, n.srcs.dup,
                            conv_attrs(wq, groups > 1 ? cs : 1, lay["stride"], lay["padding"], m, b, lay["relu"], lay["clip_hi"],
                                       lay["lut"], lay["out"], lay_post(lay, m, cmap_out)))
+            ops.last.a["pad_val"] = lay["pad_val"] if lay["pad_val"]
           when "concat"
             parts = n.srcs.map { |s| t[s] }
             offs = parts.each_with_object([0]) { |p, acc| acc << acc[-1] + p.c }
@@ -331,6 +333,10 @@ module UopGen
           raise Error, "#{n.name}: operand layouts differ" unless src.cmap == gt.cmap && src.c == gt.c
           t[n.name] = TInfo.new(src.c, c, h, w, dt, false, false, src.cmap.dup)
           ops << MOp.new("mul", n.name, n.srcs.dup, { "scale" => lay["scale"], "bcast" => gt.h == 1 && src.h > 1 })
+          if (z = lay["zeros"]) # (a - za) (b - zb) scale + zo
+            ops.last.kind = "qmul"
+            ops.last.a.update("za" => z[0], "zb" => z[1], "zo" => z[2])
+          end
         when "attn" # the SDK's fused SDPA kernel, per head
           n.srcs.each do |s_|
             ts = t[s_]
@@ -617,7 +623,7 @@ module UopGen
           when "conv"
             !op.a["stem"] && (is_1x1(op) || fold(op) <= fold_max ||
                               (%w[add qadd].include?(ir.producer(name).kind) && truthy(ir.producer(name).a["relu"])))
-          when "convres", "convT", "qadd" then true
+          when "convres", "convT", "qadd", "qmul" then true
           when "add"
             bc = branch_conv(ir, op)
             !bc.nil? && bc[1] == name
@@ -694,6 +700,9 @@ module UopGen
             a["in_off"] = ir.t[op.srcs[0]].off
           when "dilate" # the inserted zeros are real 0
             a["fill"] = ir.t[op.name].off ? -128 : 0
+          when "qmul"
+            a["za"] -= 128 if ir.t[op.srcs[0]].off
+            a["zb"] -= 128 if ir.t[op.srcs[1]].off
           when "qadd"
             out_off = ir.t[op.name].off
             a["c"] = 128.0 * ((ir.t[op.srcs[0]].off ? a["ka"] : 0) + (ir.t[op.srcs[1]].off ? a["kb"] : 0) - (out_off ? 1 : 0))
@@ -770,7 +779,8 @@ module UopGen
           op.srcs.reverse_each do |s|
             p = ir.producer(s)
             next unless p.kind == "conv" && !p.a["stem"] && ir.consumers(s).size == 1 && !ir.outputs.include?(s)
-            next if kind == "qadd" && (ir.t[s].off || op.srcs.uniq.size == 1)
+            next if kind != "add" && (ir.t[s].off || op.srcs.uniq.size == 1)
+            next if kind == "qmul" && s != op.srcs[1]
             p.a["out"] = "float16"
             ir.t[s].dtype = "float16"
             ir.notes << "#{op.name}: branch #{s} kept as float16" unless quiet
