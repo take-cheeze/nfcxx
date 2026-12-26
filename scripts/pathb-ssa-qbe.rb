@@ -3734,9 +3734,11 @@ end
     # locked stores and exchanges the lowering uses), whatever the memory order: a load has no order that x86 must fence. The
     # order is not evaluated then, so it must have no call in it (a std::atomic::load with a runtime order passes a variable).
     # Only without --safe. Where loads are weaker (Qbe.weak_order), only a relaxed one is plain: the others are tools/pathb-cg's aload
-    # (sequentially consistent), or libatomic's for QBE.
+    # (sequentially consistent), or libatomic's for QBE. A plain one is a volatile load (vload...), which no pass takes out of a loop: one
+    # that waits for another thread has to see its store. (Not of 8 bytes on a 32-bit target, which takes the two halves apart.)
     ATOMIC_LOAD = %w[__atomic_load_1 __atomic_load_2 __atomic_load_4 __atomic_load_8].freeze
     ATOMIC_LOAD_OP = { "1" => "w loadub", "2" => "w loaduh", "4" => "w loadw", "8" => "l loadl" }.freeze
+    ATOMIC_LOAD_PLAIN = { "1" => "w vloadub", "2" => "w vloaduh", "4" => "w vloadsw", "8" => "l vload" }.freeze
 
     def atomic_load?(c)
       f = c[2]
@@ -3754,8 +3756,11 @@ end
     def atomic_relaxed?(order) = head(order) == "const" && order[2].to_s == "0"
 
     def atomic_load_op(c)
-      o = ATOMIC_LOAD_OP[c[2].raw.delete('"')[-1]]
-      Qbe.weak_order && !atomic_relaxed?(c[4]) ? "#{o[0, 2]}a#{o[2..]}" : o
+      size = c[2].raw.delete('"')[-1]
+      o = ATOMIC_LOAD_OP[size]
+      return "#{o[0, 2]}a#{o[2..]}" if Qbe.weak_order && !atomic_relaxed?(c[4])
+
+      Qbe.ptr32 && size == "8" ? o : ATOMIC_LOAD_PLAIN[size]
     end
 
     # Whether a form (an operand or an expression) holds a call, which may have effects that dropping the call would lose.

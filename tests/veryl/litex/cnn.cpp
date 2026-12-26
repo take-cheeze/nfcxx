@@ -34,6 +34,10 @@ FILE_AT(weights, "weights.bin", TEXT(WEIGHT_BYTES))
 FILE_AT(operands, "operands.bin", TEXT(OPERAND_BYTES))
 
 static const int DEPTH = sizeof net / sizeof *net;
+// 1: the CPU waits for the end of each layer, for its time. 0: the copier has one list of runs for all, and a layer begins in the one before.
+#ifndef TIMES
+#define TIMES 0
+#endif
 static const bool KEPT = WEIGHT_BYTES <= WEIGHTS; // all the weights fit into the module at once
 // The output of layer i - 1, at the SDRAM's end; the first image for 0.
 static int8_t *cube(int i) {
@@ -67,7 +71,7 @@ void hellocpp(void) {
     timer0_load_write(~0u);
     timer0_en_write(1);
     // The rest of the SDRAM is for what is too large for the SoC's own RAM: this and the runs.
-    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1], pairs[DEPTH], runs_of[DEPTH]; Write runs[]; };
+    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1], pairs[DEPTH]; Write runs[]; };
     Rest *const rest = (Rest *)(((uint32_t)_edata_rom + 7) / 8 * 8);
     const int bytes = MAIN_RAM_BASE + MAIN_RAM_SIZE - (NET_BYTES + 7) / 8 * 8 - (uint32_t)rest;
     if (bytes < (int)sizeof(Rest)) {
@@ -77,9 +81,9 @@ void hellocpp(void) {
     const int MOST = (bytes - (int)sizeof(Rest)) / (int)sizeof(Write);
     Plan *const plans = rest->plans;
     uint64_t *const cycles = rest->cycles, *const steps = rest->steps;
-    // Of each layer in runs. A run is its writes, that of `start` and one of the address -1 with how many writes the layer's next run has with
+    // Of each layer in runs. A run is its writes, that of `start` and one of the address -1 with how many writes the next run has with
     // these two, or 0: the copier reads that from the SDRAM, a run when the one before has begun (`list_base` in scripts/veryl_litex.py).
-    int *const first = rest->first, *const pairs = rest->pairs, *const runs_of = rest->runs_of;
+    int *const first = rest->first, *const pairs = rest->pairs;
     for (int i = 0; i < DEPTH; i++) cycles[i] = steps[i] = 0;
     first[0] = 0;
     Write *const runs = rest->runs;
@@ -88,17 +92,19 @@ void hellocpp(void) {
     bool ok = true;
     for (int i = 0; i < DEPTH; i++) plans[i] = plan(net[i].l), ok &= plans[i].kernels != 0, products += net[i].l.macs();
     Run before;
+    Chain chain;
+    int next = -1; // where the run before has the next one's writes
     for (int i = 0; ok && i < DEPTH; i++) {
-        int next = -1; // where the run before has the next one's writes
-        pairs[i] = runs_of[i] = 0;
+        if (TIMES) next = -1;
+        pairs[i] = 0;
         prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? weights : weights + net[i].weight, (const int16_t *)(operands + net[i].operand),
                 cube(i + 1), [&](const Run &r) {
                     if (writes + 2 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
                     const int n = record(count ? &before : nullptr, r, &runs[writes], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
                     runs[writes + n] = {(uint32_t)CSR_CONV_START_ADDR, 1}, runs[writes + n + 1] = {~0u, 0};
                     (next < 0 ? pairs[i] : (int &)runs[next].value) = n + 2;
-                    next = writes + n + 1, writes += n + 2, before = r, count++, runs_of[i]++;
-                }, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
+                    next = writes + n + 1, writes += n + 2, before = r, count++;
+                }, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with), &chain);
         first[i + 1] = writes;
     }
     int wrong = 0, stopped = 0, right = 0;
@@ -107,11 +113,10 @@ void hellocpp(void) {
     for (int pass = 0; ok && pass < PASSES; pass++) for (int n = 0; n < IMAGES; n++) {
         const uint32_t t0 = now();
         uint32_t t = t0;
-        for (int i = 0; i < DEPTH; i++) {
+        for (int i = 0; i < (TIMES ? DEPTH : 1); i++) {
             Ran ran;
             conv_list_base_write((uint32_t)&runs[first[i]] / 4);
             conv_list_pairs_write(pairs[i]);
-            ran.runs = runs_of[i];
             finish(ran);
             const uint32_t end = now();
             cycles[i] += t - end, steps[i] += ran.steps, stopped += !ran.ok, t = end;
@@ -129,7 +134,7 @@ void hellocpp(void) {
     }
     ok &= wrong == 0 && stopped == 0;
     printf("%s: %d images, %d times, %d answers not the expected, %d runs with an error, %d labels right\n", ok ? "ok" : "FAIL", IMAGES, PASSES, wrong, stopped, right);
-    for (int i = 0; i < DEPTH; i++)
+    for (int i = 0; TIMES && i < DEPTH; i++)
         printf("cnn: layer %d: %lu cycles, %lu of them computing; %ld products\n", i, (unsigned long)(cycles[i] / IMAGES / PASSES),
                (unsigned long)(steps[i] / IMAGES / PASSES), net[i].l.macs());
     printf("cnn: %lu cycles an image; %d runs, %ld products\n", (unsigned long)(all / IMAGES / PASSES), count, products);

@@ -79,6 +79,7 @@ struct Plan {
 // refreshes, and where a block begins). A run's loads go on while the run before computes, and its stores while the next one does, by `wait`;
 // what the first loads and the last stores has nothing beside it, so fewer runs than the memories allow are not always quicker, and the
 // lines of a strip are halved while that helps.
+static_assert((FEATURES & (FEATURES - 1)) == 0, "the input's memory is a ring");
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
@@ -107,7 +108,8 @@ inline Plan plan(const Layer &l) {
                 if (lines == 1) break;
                 continue;
             }
-            const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
+            const bool ring = half && !l.image && !l.sum && (l.depthwise ? k == 8 : l.atoms() == 1); // prepare()'s: such lines stay
+            const long again = strips == 1 || ring ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
             const long times = strips == 1 || l.depthwise || resident ? 1 : parts;               // the input is loaded
             long input = times * (l.h + again) * line_cost * (l.sum ? 2 : 1);
             if (!l.image) input += input / 8; // an image's bytes come one a cycle
@@ -202,14 +204,41 @@ inline void execute(const Write *w, int count, Ran &ran) {
     ran.runs++;
 }
 
+// What the last runs left, for a layer whose first run overlaps with the layer before: where the last run has its things in the module's
+// memories, in bytes (the input's may go around the end), and where the last two store their output in the SDRAM.
+struct Chain {
+    struct Span {
+        int at, size;
+        bool meets(const Span &o, int memory) const {
+            return size > 0 && o.size > 0 && (((o.at - at) & (memory - 1)) < size || ((at - o.at) & (memory - 1)) < o.size);
+        }
+    };
+    struct Blocks { // `more` + 1 blocks, `stride` apart
+        uint32_t base, size, more, stride;
+        bool meets(const Blocks &o) const {
+            if (size == 0 || o.size == 0) return false;
+            for (uint32_t i = 0; i <= more; i++) for (uint32_t j = 0; j <= o.more; j++) {
+                const uint32_t a = base + i * stride, b = o.base + j * o.stride;
+                if (a < b + o.size && b < a + size) return true;
+            }
+            return false;
+        }
+    };
+    bool any = false; // a run before
+    Span feature = {}, weight = {}, operand = {}, out = {};
+    Blocks last = {}, before_last = {};
+};
+
 // Calls to(run) for each run of the layer, in order. Runs may be kept and executed again, for other data at the same addresses.
 // With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
 // (those of all layers, with the first; 0 for none).
 // feature: w * h atoms for each 8 channels, without gaps, or the image; weight, operand and out as conv.cpp has them, for the whole layer.
 // other: the second tensor of a sum.
+// chain: the runs follow those of the last call with it, without a wait for the end of that layer. Without it a layer's first run waits until
+// all is stored.
 template <typename To>
 void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run,
-             bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr) {
+             bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr, Chain *chain = nullptr) {
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
     Run r = {};
     r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
@@ -224,6 +253,10 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
     const bool resident = kept || l.weights_fit(), by_strip = resident && !l.depthwise;
     int in_half = 0, weight_half = 0, operand_half = 0, out_half = 0;
     const int parts = (kernels + p.kernels - 1) / p.kernels, strips = (oh + p.lines - 1) / p.lines;
+    // The input's memory is a ring (conv.cpp). With one surface in a run, what is loaded goes behind what was loaded last, and a strip loads only
+    // the lines that the one before it does not have: a strip is half the memory at most, so the run before has its lines until it is through.
+    const bool ring = p.wait == 0 && p.half_feature && strips > 1 && !l.image && !l.sum && (l.depthwise ? p.kernels == 8 : l.atoms() == 1);
+    int ring_at = 0, ring_first = 0, ring_from = 0, ring_to = 0, ring_part = -1; // atoms: the next load's place, the first line's; the lines there
     for (int i = 0; i < parts * strips; i++) {
         const int part = by_strip ? i % parts : i / strips, strip = by_strip ? i / parts : i % strips;
         const int k = part * p.kernels, y = strip * p.lines;
@@ -251,17 +284,56 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
             r.arg_kh = 2, r.arg_h = lines + 1, r.arg_line = lines * line, r.arg_step_row = line, r.arg_surface = 0;
             r.dma_feature_more = 1, r.dma_feature_stride = (uint32_t)other - (uint32_t)feature;
         }
+        if (i == 0 && chain && chain->any) { // begin where the layer before has nothing, if there is such a place
+            const int in = r.dma_feature_load * (r.dma_feature_more + 1);
+            const auto other_half = [](const Chain::Span &used, int size, int memory) {
+                return size <= memory / 2 && Chain::Span{0, size}.meets(used, memory) && !Chain::Span{memory / 2, size}.meets(used, memory);
+            };
+            if (ring) ring_at = ((chain->feature.at + chain->feature.size + 7) / 8) & (FEATURES / 8 - 1);
+            else if (p.half_feature || strips == 1) in_half = other_half(chain->feature, in, FEATURES);
+            weight_half = !kept && other_half(chain->weight, r.dma_weight_load, WEIGHTS);
+            operand_half = other_half(chain->operand, r.dma_operand_load, OPERANDS * 2);
+            if (p.wait < 2) out_half = other_half(chain->out, r.dma_out_store * (r.dma_out_more + 1), OUTS);
+        }
         // Where things are in the module's memories: what is copied goes into the half that the run before does not use.
         const bool swap = p.wait == 0 && i > 0;
-        if (swap && p.half_feature && r.dma_feature_load) in_half ^= 1;
+        int ring_load = 0;
+        if (ring && r.dma_feature_load) {
+            const int of = by_strip ? 0 : part, have = of == ring_part && from >= ring_from && from <= ring_to && to >= ring_to ? ring_to - from : 0;
+            ring_first = (ring_at - have * l.w) & (FEATURES / 8 - 1), ring_load = ring_at;
+            r.dma_feature_base = base + have * l.w * 8, r.dma_feature_load = (to - from - have) * l.w * 8;
+            ring_at = (ring_at + (to - from - have) * l.w) & (FEATURES / 8 - 1), ring_from = from, ring_to = to, ring_part = of;
+        }
+        if (swap && p.half_feature && r.dma_feature_load && !ring) in_half ^= 1;
         if (swap && r.dma_weight_load && !p.weights_wait) weight_half ^= 1;
         if (swap && r.dma_operand_load && !p.weights_wait) operand_half ^= 1;
         if (p.wait < 2 && i > 0) out_half ^= 1;
-        r.dma_feature_at = in_half * (FEATURES / 8), r.arg_corner += in_half * (FEATURES / 16);
+        r.dma_feature_at = ring ? ring_load * 2 : in_half * (FEATURES / 8), r.arg_corner += ring ? ring_first : in_half * (FEATURES / 16);
         r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / ROW);
         r.dma_operand_at = r.arg_first_kernel = operand_half * (OPERANDS / 4);
         r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
         r.dma_wait = i == 0 ? 2 : p.weights_wait && r.dma_weight_load ? 1 : p.wait; // the first may need what the layer before stores last
+        if (chain) {
+            Chain next = *chain;
+            // The input that is there for the run, loaded now or before; an image goes through the window, so all the place it may have.
+            if (l.image) next.feature = {(int)r.dma_feature_at * 4, p.half_feature ? FEATURES / 2 : FEATURES};
+            else if (ring) next.feature = {ring_first * 8, (to - from) * l.w * 8};
+            else if (r.dma_feature_load) next.feature = {(int)r.dma_feature_at * 4, (int)(r.dma_feature_load * (r.dma_feature_more + 1))};
+            if (r.dma_weight_load) next.weight = {(int)r.dma_weight_at * 4, (int)r.dma_weight_load};
+            if (r.dma_operand_load) next.operand = {(int)r.dma_operand_at * 4, (int)r.dma_operand_load};
+            next.out = {(int)r.dma_out_at * 4, (int)(r.dma_out_store * (r.dma_out_more + 1))};
+            const Chain::Blocks in = {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride};
+            if (chain->any) {
+                if (i == 0) r.dma_wait = next.out.meets(chain->out, OUTS) ? 2 : next.feature.meets(chain->feature, FEATURES) ||
+                    (r.dma_weight_load && next.weight.meets(chain->weight, WEIGHTS)) || (r.dma_operand_load && next.operand.meets(chain->operand, OPERANDS * 2)) ? 1 : 0;
+                // With wait 0 the last two runs may not be stored yet, with 1 the last.
+                if (r.dma_wait < 2 && in.meets(chain->last)) r.dma_wait = 2;
+                if (r.dma_wait < 1 && in.meets(chain->before_last)) r.dma_wait = 1;
+            }
+            next.any = true, next.before_last = chain->last;
+            next.last = {r.dma_out_base, r.dma_out_store, r.dma_out_more, r.dma_out_stride};
+            *chain = next;
+        }
         to_run(r);
     }
 }

@@ -41,6 +41,29 @@ digest = ->(change, text) { MonomirScope.new(**tables.call(**change)).digest(tex
   abort "#{what} is in the version" unless MonomirScope.new(**tables.call(**change)).rest == scope.rest
 end
 abort "main# is not in the version" if MonomirScope.new(**tables.call(lines: ["fn main#(): i32 {"])).rest == scope.rest
+# The same on modules made at random, whose records name each other in circles: a key changes with exactly the records that
+# its text can reach (`names`), whichever name the digests are asked for first.
+random = Random.new(1)
+circles = 0
+60.times do |round|
+  names = Array.new(12) { |i| "ZRn#{i}" }
+  fields = names.first(10).to_h { |name| [name, { fields: names.sample(random.rand(4), random: random) }] }   # (two have no record)
+  made = ->(types) { MonomirScope.new(**tables.call(types: types, statics: [], static_types: {}, drop_plans: {}, forwarders: {}, lines: [])) }
+  whole = made.call(fields)
+  keys = names.to_h { |name| [name, whole.digest(name)] }
+  circles += names.count { |name| fields[name] && fields[name][:fields].any? { |ref| ref != name && whole.names(ref).include?(name) } }
+  backwards = made.call(fields)
+  abort "the order of the keys matters (round #{round})" unless names.reverse.all? { |name| backwards.digest(name) == keys[name] }
+  abort "two names have one key (round #{round})" unless keys.values.uniq.size == names.size
+  names.each do |changed|
+    other = made.call(fields.merge(changed => { fields: fields.dig(changed, :fields).to_a, size: 1 }))
+    names.each do |name|
+      next if (other.digest(name) != keys[name]) == whole.names(name).include?(changed)
+      abort "round #{round}: the key of #{name} #{whole.names(name).include?(changed) ? "stays" : "changes"} with #{changed}"
+    end
+  end
+end
+abort "no circles were tried" unless circles > 100
 puts "ok   what a key covers"
 
 # The digests kept for the next build are those that a build with none makes, and are used under the same tables,

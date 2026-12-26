@@ -2,31 +2,55 @@
 
 Every emitter under `tools/axera` so far starts from a Pulsar2 build of the same shape and rewrites values in
 it. `linear_gen.build_model(w, s_x, zp_x, s_y, zp_y)` writes the whole compiled model of
-`y = MatMul(x [1, k], w [k, n])` from the weights and the calibration: the five engine queues, `npu_params`,
+`y = MatMul(x [rows, k], w [k, n])` from the weights and the calibration: the five engine queues, `npu_params`,
 the MCode blob and the model wrapper. It reads no Pulsar2 output.
 
 - Code: `tools/axera/linear_gen.py` (the generator), `tools/axera/linear_sweep.py` (native builds and the
   test fixture).
 - Tests (no Docker, no device): `tools/axera/tests/test_axera_linear_gen.py`, against
-  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 121 native builds, 45 KB).
+  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 196 native builds).
 - Everything was learned by comparing native builds (Pulsar2 7.0-lite, AX650, NPU1, MinMax) and by running
   generated models on the card. Nothing comes from Pulsar2's code.
 
 ## Result
 
-| what | result |
-| --- | --- |
-| native builds with 577 <= k <= 1120 | 121 |
-| reproduced (every record of every queue, `npu_params`, blob fields, wrapper) | 120 |
-| refused (1024 x 3072: the weights do not fit the weight region at once) | 1 |
-| whole file byte-identical | 35 |
-| generated shapes Pulsar2 never built, run on an AX8850 | 6, all within 0.9% to 1.3% rms of the float product |
+Range: 577 <= k <= 16384 (checked up to 10240), n up to 262144 (checked up to 10240 on the card), 1 to 128 rows,
+8-bit weights, 8-bit `x` and `y`, one core (NPU1) or three (NPU3).
 
-The files that are not byte-identical decode to the same records. They differ in LZ77 choices of the
-compressed queues and in the order of queue 0's four final waits, which also differs between native builds of
-one model (`slot_table` in `build_model` sets it).
+| native builds, one core | rows | count | queues equal | equal but the delays | own schedule |
+| --- | --- | --- | --- | --- | --- |
+| one input segment (k <= 1152), weights fit the region | 1 | 123 | 123 | | |
+| | 2-128 | 13 | 12 | | 1 |
+| several segments, weights fit | 1 | 27 | 5 | 14 | 8 |
+| | 12-128 | 4 | 1 | 1 | 2 |
+| weights larger than the region (about 3.1 MB) | 1 | 11 | | | 11 |
+| | 32-128 | 7 | | | 7 |
 
-How the rules held up on shapes they were not written from:
+- Three cores: 11 native builds, the generator always uses its own schedule.
+- The weight table equals Pulsar2's in all 196; 40 files are byte-identical.
+- On an AX8850, 51 of these shapes (40 on one core, 11 on three) were run against the native build of the same
+  weights and calibration, two or four inputs each: every output is bit-identical.
+- 60 random shapes (widths up to 10240, 1 to 128 rows, one or three cores; `linear_gen.py random 30 1` and
+  `random 30 2`) are all within 2.5 output steps of the float product.
+- Speed, generated against native (min of 10 or 20 runs, two rounds), PLaMo's MLP sizes:
+
+| cores | rows x k x n | generated ms | native ms |
+| --- | --- | --- | --- |
+| 1 | 1 x 2560 x 10240 | 1.47-1.48 | 1.47-1.48 |
+| 1 | 64 x 2560 x 10240 | 2.28-2.30 | 2.28-2.29 |
+| 1 | 64 x 10240 x 2560 | 2.31-2.38 | 2.33-2.34 |
+| 1 | 128 x 10240 x 2560 | 3.57-3.58 | 3.66-3.68 |
+| 3 | 1 x 2560 x 10240 | 1.42-1.43 | 1.41-1.44 |
+| 3 | 64 x 2560 x 10240 | 1.60-1.61 | 1.63-1.69 |
+| 3 | 64 x 10240 x 2560 | 1.55-1.56 | 1.53-1.55 |
+
+- Six generated shapes without a native build are within 0.9% to 1.3% rms of the float product on the card.
+
+The one-segment files that are not byte-identical decode to the same records. They differ in LZ77 choices of
+the compressed queues and in the order of queue 0's four final waits, which also differs between native builds
+of one model (`slot_table` in `build_model` sets it).
+
+How the one-segment rules held up on shapes they were not written from:
 
 | round | new shapes | equal as generated | what the misses showed |
 | --- | --- | --- | --- |
@@ -76,6 +100,54 @@ requantization block (`linear_emit.wide_layout`).
 - **Sync:** a matrix engine waits for the copy engine's signal of each chunk and for the main engine's QUANT;
   DEQUANT waits for both matrix engines and both copy engines.
 
+## Several input segments
+
+Inputs are cut into segments of 1120, the remainder first (`linear_emit.wide_segments`). A chunk with 1152 padded
+inputs stays one segment (native builds at 1130, 1150 and 1152); the split starts at 1184. Per chunk the first
+segment's compute leaves 32 sums (128 bytes) in a scratch buffer, the later ones add to them, the last one
+writes the outputs.
+
+Pulsar2 orders these jobs by a cycle model: often chunk by chunk, for some shapes the first segments of many
+chunks ahead of the rest (1280 x 768). The generator always goes chunk by chunk.
+
+## Several rows
+
+A matrix job computes 32 outputs for all rows at once, so the number of jobs does not depend on the rows. The size
+fields grow with the rows, the row strides of `x`, `y` and the sums are set, and a chunk's sums take 128 bytes a row.
+
+`x` or `y` of more than 65536 elements is converted in four jobs. Their byte offsets follow the weights in
+`npu_params`, one PARAM job loads them, and conversion `j` reads word `j`. Rows whose width is not a multiple of 32
+are padded in the 8-bit buffer and converted row by row. Pulsar2 uses 8 or 16 jobs for the largest tensors and
+copies a split `y` once more inside the memory; the generator does neither.
+
+## Weights larger than the region
+
+The generator uses its own layout: `x` and a large `y` first, then a ring of slots, each for one chunk pair. A
+copy engine that loads into a used slot waits for a signal its matrix engine gives after computing the slot's
+last chunk. The tests run the waits, signals and launches of all five queues in a small simulator under four
+engine orders and check that every weight load finds its own chunk and that nothing hangs; removing the waits
+makes it fail.
+
+## Three cores
+
+An NPU3 program has 15 queues: six matrix, three main, three copy engines of one kind and three of the other. The
+memory is 11.5 MB (scratch window at `0xaf7000`) and shared, and any engine can wait for a signal of any other. The
+register blocks are those of one core.
+
+In the native builds two copy engines load all the weights, for six matrix engines. The generator does the same:
+chunk `c` is loaded by copy engine `c % 2` and computed by matrix engine `c % 6`, always with the ring of slots. A
+chunk is computed when its engine loads the next one, so the ring must hold at least one chunk more per copy engine
+than the three matrix engines it feeds. `x` and `y` are converted in three jobs, one per core.
+
+One row gains little from three cores (1.42 ms against 1.47 for 2560 x 10240): reading the weights sets the time.
+
+## A rule that fitted every build and was wrong
+
+One mode bit of the matrix job was first read as "one row, or a padded last chunk". That agreed with all 24 multi-row
+builds at hand and gave 18 bit-identical runs, but 2 x 900 x 330 made the card stop the run. The bit follows the
+parity of the rows: the builds with padded outputs had 3, 5 and 7 rows. `linear_gen.py random COUNT SEED` was added
+after this; it draws shapes nobody picked.
+
 ## What is fitted, not derived
 
 - The two `a4` delays in the matrix queues: `4 * rows - 55` before the weight load of chunk 1 (no record
@@ -85,18 +157,17 @@ requantization block (`linear_emit.wide_layout`).
 - The constants of each unit that no build varies. Most registers are of this kind; what they mean is not
   known.
 
+- The delays do not change the result in the one case tried: a 1024 x 1024 layer gives the same output bits on
+  the card with the fitted delays, without any and with 400. The generator writes none for several segments.
+
 ## Limits
 
-- `577 <= k <= 1120`: one input segment. `k <= 576` uses other weight layouts (64-output tiles, plain
-  bytes). `k > 1120` cuts the inputs into segments of at most 560 pairs, with more jobs per chunk
-  (`linear_emit.wide_segments`); the 2560-wide layers of PLaMo are of this kind.
-- A layer whose weights exceed the region (about 3.1 MB) reuses it while running. The native 1024 x 3072
-  build shows per-chunk signals and waits between all four engines for that, and another delay value. Not
-  generated.
-- One row, 8-bit weights, NPU1. The 32-row and 64-row PLaMo layers are fused graphs with a cache, not this
-  program.
+- `k <= 576` uses other weight layouts (64-output tiles, plain bytes); not generated.
+- 8-bit weights and 8-bit `x` and `y`. The PLaMo layers use 16-bit activations and are fused graphs with a cache,
+  not this program.
 - Other calibrations than MinMax over uniform weights were not built; the calibration only enters as four
   numbers (two lanes, two zero points) and the requantization table.
+- No shape above 10240 inputs or 10240 outputs was run on the card.
 
 ## Reproduce
 
@@ -105,6 +176,10 @@ requantization block (`linear_emit.wide_layout`).
 python tools/axera/linear_sweep.py build ROOT 768,192 1024,2048 777,100,1,1
 python tools/axera/linear_sweep.py fixture ROOT tools/axera/tests/data/linear_gen_natives.json.gz
 
+# native against generated on the card, output bits
+AXCL_LXD_VM=axcl-vm python tools/axera/linear_sweep.py device ROOT 768,192 1024,2048
+
 # generated layers on the card against the float product
-AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py device 888,424 640,32 1120,2048
+AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py device 888,424 640,32 2560,10240,64,3
+AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py random 30 1
 ```

@@ -91,7 +91,7 @@ What the indirection costs, in instructions of one call (callgrind, `tests/pathb
 |---|---:|---:|---:|---:|
 | `kfib(27)`, million instructions | 9.22 | 9.22 | 9.85 | 10.49 |
 | `kfib(32)`, ms | | 8.85 | 12.9 | 9.7 |
-| `kdot(500)`, `kmatmul(5)`, `kcollatz(20)`, million instructions | 3.09, 6.81, 17.30 | the same | the same | the same |
+| `kdot(500)`, `kmatmul(5)`, `kcollatz(20)`, million instructions | 3.09, 4.63, 17.30 | the same | the same | the same |
 
 A call costs one instruction more through the stub and two more with the slot read, but the stub's jump is a second branch whose target the processor has to predict:
 `kfib`, which does nothing but call, is 46% slower through the stub and 10% slower with the slot read. Code without calls of exported functions is the same. So slots
@@ -128,13 +128,13 @@ What it costs (`tests/pathb-jit/bench.sh`: million instructions of one call, cou
 |---|---:|---:|---:|---:|
 | `kfib(27)` | 9.22 | 13.03 | 13.03 | 13.03 |
 | `kdot(500)` | 3.09 | 3.09 | 4.63 | 4.63 |
-| `kmatmul(5)` | 6.81 | 6.82 | 8.49 | 8.49 |
+| `kmatmul(5)` | 4.63 | 4.63 | 6.87 | 6.87 |
 | `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 19.16 |
 | `kinl(200)` (a loop of two small calls) | 4.80 | 8.40 | 8.60 | 8.60 |
 | `kind(200)` (a loop of a call through a pointer) | 2.80 | 4.60 | 4.80 | 5.80 |
 | `kfib(32)`, ms | 8.8 | 13.0 | 13.8 | 13.8 |
 | `kdot(20000)`, ms | 10.2 | 10.2 | 10.3 | 10.3 |
-| `kmatmul(100)`, ms | 8.2 | 8.2 | 8.9 | 9.0 |
+| `kmatmul(100)`, ms | 6.5 | 3.8 | 7.3 | 7.3 |
 | `kcollatz(300)`, ms | 57.6 | 54.6 | 54.0 | 53.9 |
 | `kinl(20000)`, ms | 100.9 | 110.7 | 112.0 | 112.1 |
 | `kind(20000)`, ms | 60.0 | 69.2 | 75.1 | 80.6 |
@@ -175,7 +175,7 @@ kernel is measured):
 | `kinl(200)` | 4.80 | 5.60 | 8.60 | 5.60 | 3.00 |
 | `kind(200)` | 2.80 | 3.00 | 5.80 | 3.00 | 3.20 |
 | `kdot(500)` | 3.09 | 3.09 | 4.63 | 3.09 | 3.09 |
-| `kmatmul(5)` | 6.81 | 6.81 | 8.49 | 6.81 | 6.81 |
+| `kmatmul(5)` | 4.63 | 4.63 | 6.87 | 4.62 | 4.62 |
 | `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 17.30 | 17.30 |
 | `kfib(32)`, ms | 8.8 | 9.8 | 13.9 | 8.9 | 5.0 |
 | `kinl(20000)`, ms | 101 | 106 | 114 | 109 | 55 |
@@ -228,13 +228,13 @@ counters by default, so that MIR could compile the hot functions again.
 
 | compile | pathb-jit | with 2 threads | with 1 thread | sljit | sljit with counters | MIR `-O0` | MIR `-O2` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `big.ssa` | 4.0 | 7.4 | 11.7 | 3.8 | 5.4 | 41 | 91 |
+| `big.ssa` | 4.5 | 8.0 | 13.4 | 3.8 | 5.4 | 41 | 91 |
 | `eh.ssa` | 4.0 | 6.7 | 11.7 | 5.2 | 6.2 | 33 | 66 |
 | one function | 0.05 | 0.05 | 0.05 | 0.07 | | 0.21 | 0.29 |
 | `big.ssa` from the cache | 0.24 | | | 0.51 | | | |
 | `eh.ssa` from the cache | 0.40 | | | 0.78 | | | |
 
-One thread alone needs 2.3 to 3.1 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+One thread alone needs 2.3 to 3.5 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
 Where one thread's time goes (ms a unit, `big.ssa` and `eh.ssa`): reading the IL 2.1 and 2.2, SSA 0.7 and 1.0, the optimizer 1.0 and 1.0, instruction selection 0.9 and 0.8,
 register allocation 3.9 and 2.9, writing the assembly 0.8 and 0.7, the assembler 1.9 and 2.7. Half a millisecond more was the system's: a block of more than 8 KB was
 malloc's, which maps and unmaps the large ones (the text, the object, a section's bytes) each time; a thread keeps the last ones it freed now (`alloc.cpp`). No function has more than 5% of the instructions (callgrind). The assembler
@@ -244,6 +244,10 @@ pieces noting a name and operands as they print, a session of the assembler that
 took 13.2 ms where the text takes 12.4. A repeated line costs about 55 ns to write and 40 ns to find, and operands as data cost as much to pass, compare and encode. Of the
 assembler's 2.5 ms, the lines that are found again are a quarter; the rest is writing the object (0.8 ms), the directives (unwind information above all) and the lines that
 name a symbol (jumps and calls), each of which can get a short path of its own in the assembler, as a byte of data on a line has.
+
+`big.ssa` is all loops over arrays, which `hoist` and `reduce` (`opt.cpp`) work on: 1.7 ms of its 13.4 are theirs. For that, the product of two 48x48 matrices of
+doubles (`kmatmul` of `tests/pathb-jit/host/kernels.ssa`) is 4.63 million instructions for 5 times where it was 6.81, and 6.5 ms for 100 times where it took 8.2. The same
+code takes 3.8 ms in another place in memory (with the profile on, or compiled again): why is not known, and no difference in ms alone says much of the code. `eh.ssa` has few such loops and takes what it took.
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
 afterwards is in "After the link", what the code can count in "Profile", and what is done with that in "A hot function again".

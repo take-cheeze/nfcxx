@@ -1,11 +1,13 @@
 import Arith.Poly
 import Arith.Accum
 import Arith.Affine
+import Arith.Close
 import Arith.Graph
 import Arith.Loop
 import Arith.Plan
 import Arith.Reach
 import Arith.Requant
+import Arith.Rounded
 import Arith.View
 import Autograd
 
@@ -63,7 +65,11 @@ within TOL of each other, else 0.
 How far apart two networks can be (`Reach.lean`). A fact is a line `M E`, the greatest difference, or `M E M E M E`, with
 the range after it. `reach layer`, with a fact about the input and four lines for each output channel as above;
 `reach max M E` and `reach min M E`, for `max x c` and `min x c`; `reach negate`; `reach add` and `reach join`, with one
-fact or more. The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
+fact or more; `reach gentle M E M E` for a function with outputs between two numbers that never makes a difference
+greater (`Close.lean`). The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
+
+Rounding alone (`Rounded.lean`), `rounded M E`: four lines for each output channel as for `affine`. The answer is `true`
+when no constant of the second layer is further from that of the first than `M / 2^E` times what it is made of.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -375,7 +381,27 @@ def readPairs : List Int → List (Affine.Dyad × Affine.Dyad) → Option (List 
     if 0 ≤ e ∧ 0 ≤ e' then readPairs rest ((⟨m, e.toNat⟩, ⟨m', e'.toNat⟩) :: acc) else none
   | _, _ => none
 
-def readPairsLine (l : String) : Option (List (Affine.Dyad × Affine.Dyad)) := match readInts (words l) [] with
+/-- `readInts (words s) []` in one pass, without a string for each word: a layer has a line of numbers for its weights.
+`n` is more than the characters left, `d` whether the word has a digit yet, `k` its value so far. -/
+def scanInts (s : String) : Nat → String.Pos → Bool → Bool → Nat → List Int → Option (List Int)
+  | 0, _, _, _, _, _ => none
+  | n + 1, p, minus, d, k, acc =>
+    if s.atEnd p then
+      if d then some ((if minus then -Int.ofNat k else Int.ofNat k) :: acc).reverse
+      else if minus then none else some acc.reverse
+    else
+      let c := (s.get p).toNat
+      let p := s.next p
+      if c = 32 then
+        if d then scanInts s n p false false 0 ((if minus then -Int.ofNat k else Int.ofNat k) :: acc)
+        else if minus then none else scanInts s n p false false 0 acc
+      else if 48 ≤ c ∧ c ≤ 57 then scanInts s n p minus true (10 * k + (c - 48)) acc
+      else if c = 45 then if d then none else if minus then none else scanInts s n p true false 0 acc
+      else none
+
+def lineInts (l : String) : Option (List Int) := scanInts l (l.utf8ByteSize + 1) 0 false false 0 []
+
+def readPairsLine (l : String) : Option (List (Affine.Dyad × Affine.Dyad)) := match lineInts l with
   | some ns => readPairs ns []
   | none => none
 
@@ -405,7 +431,7 @@ def showFact : Option Affine.Fact → String
     | some (lo, hi) => "ok\n" ++ showDyad F.err ++ " " ++ showDyad lo ++ " " ++ showDyad hi
     | none => "ok\n" ++ showDyad F.err
 
-def readFact (l : String) : Option Affine.Fact := match readInts (words l) [] with
+def readFact (l : String) : Option Affine.Fact := match lineInts l with
   | some [m, e] => if 0 ≤ e then some ⟨none, ⟨m, e.toNat⟩⟩ else none
   | some [m, e, a, b, c, d] =>
     if 0 ≤ e ∧ 0 ≤ b ∧ 0 ≤ d then some ⟨some (⟨a, b.toNat⟩, ⟨c, d.toNat⟩), ⟨m, e.toNat⟩⟩ else none
@@ -442,10 +468,21 @@ def reachOp (args lines : List String) : String := match lines with
       | ["negate"] => showFact (some (Affine.negate F))
       | ["add"] => reachAll false ls F
       | ["join"] => reachAll true ls F
+      | ["gentle", a, b, c, d] => match readInts [a, b, c, d] [] with
+        | some [a, b, c, d] =>
+          if 0 ≤ b ∧ 0 ≤ d then showFact (some (Affine.gentle ⟨a, b.toNat⟩ ⟨c, d.toNat⟩ F)) else "error: bad number"
+        | _ => "error: bad number"
       | [op, m, e] => match m.toInt?, e.toNat? with
         | some m, some e => reachOne op ⟨m, e⟩ F
         | _, _ => "error: bad number"
       | _ => "error: unknown operation"
+
+def roundedOp (args lines : List String) : String := match readInts args [], readChannels lines [] with
+  | some [m, e], some ps =>
+    if 0 ≤ e then if ps.all (Affine.rounded ⟨m, e.toNat⟩) then "ok\ntrue" else "ok\nfalse"
+    else "error: bad number"
+  | some [_, _], none => "error: not a layer"
+  | _, _ => "error: expected a number"
 
 /-! ### Graphs -/
 
@@ -521,12 +558,14 @@ def run (request : String) : String :=
           else if op = "plan" then planOp (if a = "0" then [] else lines)
           else if op = "fold" then foldOp a lines
           else if op = "reach" then reachOp args lines
+          else if op = "rounded" then roundedOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
         | _ => if op = "graph" then graphOp args lines
           else if op = "affine" then affineOp args lines
           else if op = "reach" then reachOp args lines
+          else if op = "rounded" then roundedOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines

@@ -894,8 +894,8 @@ The linker still does whatever this is not known to do right: another kind of re
 executable stack, a name that a library or a crate has as well, a C library function that the base does not import, or more
 than there is room for. The cache log says which (`mrustc-relink ok`, or the reason). After the last two, and when there is no
 base or its files have changed (the stat stamps of every file that the linker read), a process that starts when the build has
-ended makes a base with twice what the program took. A first build leaves one, in about 0.35 s. `NFCXX_RELINK=0` turns it off. It
-is only for x86-64 Linux.
+ended makes a base with twice what the program took. `NFCXX_RELINK=0` turns it off. It is only for x86-64 Linux. First builds have
+no linker either: "The base that all programs share", below.
 
 The worker copies the base beside the output while `as` runs, so the driver waits for about 3 ms. ext4 writes a file out to the
 disk when a rename puts it in another's place, which took 5 ms: the old output is removed first, here and where the cache
@@ -977,8 +977,8 @@ showed waits, not work:
   the compiler. The session now starts the compiler itself (`start_frontend`), first of all, and gives the driver a descriptor
   for its status; it runs without RubyGems. The rule for when is the driver's own (`frontend_start`), and a compiler that a hit
   has no use for is ended.
-- Its worker loaded beside a first build that does without it. It starts when that build has been answered, or when something
-  is written to it. It learns that build's dump without an answer, so the next request does not wait.
+- Its worker loaded beside a first build that does without it. (It starts beside the frontend again, with the compiled files of
+  Ruby's cache: "An edit that follows a first build".) It learns that build's dump without an answer, so the next request does not wait.
 - The fork of the worker for a build, its first page faults and its exit took 13 ms. The child for the next build is forked
   when the last one has been learned, with the function cache's hooks loaded, and answers through a pipe.
 - The worker learned the dump while the driver waited for it to link. It learns after the link.
@@ -987,8 +987,7 @@ showed waits, not work:
 What an edit in both waited for: the freshness check of the compiled SSA step (asked for while the compiler runs), the loading of the
 function cache's hooks and of the cache helper's `tmpdir` (likewise), the loading of the SSA step for the text of one shim
 (beside the compiled step), and the start of the compiled step itself. That one is now started before there is an IR
-(`PathbSsaApart.prepare`), and reads the names to keep and the IR from pipes. The base of an edit's link is made first of a
-first build's background work, so an edit that follows at once finds it.
+(`PathbSsaApart.prepare`), and reads the names to keep and the IR from pipes.
 
 Two things were real work. `MonomirScalarize.one_way_switches` had a pattern with a back reference, which Ruby cannot match in
 linear time, and split every block of `main` into lines: a tenth of an edit's translation. And an IR over 256 KB went to the
@@ -1029,10 +1028,226 @@ A whole edit, old and new compiler alternating under the same driver, 50 each, b
 
 Tried without gain: a profile-guided build of the compiler (GCC, trained on twelve of the tests' programs) was as fast as the plain one.
 
+## The base that all programs share
+
+A base (above) was made for each cache directory after its first build, so that build and an edit within the next 0.3 s ran the
+linker. But the crates, the linker's arguments and what the crates take from a program were the same for all 50 fixtures: a
+base need not depend on a program. There is now one beside the compiler's images (`<MRUSTC_STD>/nfcxx-snapshot/base`;
+`NFCXX_RELINK_SHARED` names another place, or none when empty), with a fixed amount of room and a fixed list of C library functions
+besides those that the crates import. The first build that finds none makes it when it has ended, whatever its program. What the
+shared one refuses is the linker's, and then in the cache directory's own base, which is looked at first.
+
+A build without the backend worker, a first one or one with no cache directory, has the same requests answered by
+`mrustc-relink.rb --serve`, which starts beside the frontend: it has read the index and copied the base when the object comes,
+and the link is about 10 ms of one process where the linker took 70 on all cores.
+
+## An edit that follows a first build
+
+An edit within 0.1 s of a first build took as long as that build: the directory that says "an edit can restore something" was not
+there yet, so it went the first build's way, or the worker of a session was still starting.
+
+- The assembly cache is filled from the compiled helper's output while the driver links. The driver marks that
+  (`mrustc/filling`, the process's number), and the worker of an edit waits for that process, 0.4 s at most.
+- A session's worker started without Ruby's cache of compiled files: 223 ms where it takes 85. It now starts beside the first
+  build's frontend, which costs that build nothing that could be measured.
+
+`speed.rs -O`, medians of 7, alternating with the scripts before, the edit 20 ms after the first build: a session's first build 376 ms
+(432) and the edit 196 (484); the plain driver's 352 (403) and 214 (440). `compare-speed.py`, medians of 8, first build and edit:
+rustc 224 and 220, Relax 679 (until the program runs) and 140, the plain driver 357 and 201, a session 380 and 188.
+
+## What an edit leaves as it was
+
+An edit of `main` in `speed.rs -O` was 40 ms in the translator, 38 in the SSA step, 10 in the assembler and 6 in the link. A part of
+each was work on functions that the edit does not touch, or waiting for something that was known before:
+
+- The translator's passes over the whole module and the keys of the assembly cache gave the same for 50 of 51 functions.
+  `MonomirMemo.keep` holds such a value by all that it depends on. Unlike `fetch`, whose values the worker computes when it learns a
+  dump, the build itself says what it used (`save_used`, a file that its process writes after its answer), so a pass
+  needs no second entry in `monomir_learn`. The state is handed on by the next learning; if the file is not there by then, the
+  state before it stays, which is as good for what did not change. `MONOMIR_MEMO_CHECK=1` compares these too.
+- `one_way_switches` searched and copied the body for each switch, and now writes it once.
+- The assembler reads the restored functions, nine tenths of the text, from a pipe while the edited function is converted
+  (`PathbAsmStream`), and the rest at the end: 3 ms of waiting in place of 10. The object has the same symbols with the same sizes, in
+  another order. When it fails, the driver assembles the file, which is written as before. `NFCXX_AS_STREAM=0` turns it off; the
+  cache log has `mrustc-as streamed`.
+- The copy of the link's base is made while the build is compiled, not after: its list of crates is in the dump. A session's worker
+  makes it at once, a build's own once it has translated (a second thread took the translator's time there).
+- The compiler says when its files are complete (`NFCXX_MRUSTC_DONE_FD`): the end of a process with an image of 260 MB mapped
+  took 5 to 7 ms more.
+- The state file of the memo had each function's text up to four times and a SHA-256 to find damage: 683 KB for 1.4 MB, and a CRC
+  (reading it is 4 ms, not 11).
+
+What is left is the edited function itself. The translator's time on it has no peak, and the compiled SSA step takes 24 ms of
+its own, QBE included.
+
+`speed.rs -O`, an edit of `main` 0.2 s after the one before, alternating with the scripts before, 36 each: a session 170 ms (178), best
+quarter 164 (173); the plain driver 179 (192), best quarter 175 (187). Right after a first build there is no state yet:
+`compare-speed.py`, medians of 8, first build and edit: rustc 223 and 228, Relax 654 (until the program runs) and 143, the plain
+driver 346 and 200, a session 397 and 189. The host's times move by more than some of these differences from run to run.
+
+## The assembly that all programs share
+
+Between a fifth and four fifths of the functions in a program's dump are the library's, the same in the next program, and each first build
+compiled them again. The assembly cache had the right keys for them already: a function's MIR and what that can reach. Only the version it
+kept them under covered the source's path. The back end does not read that, so its keys are now under `asm-context`: the toolchain, the
+options and the library, without the path and without where the compiler is (a session names it, the plain driver has the default).
+
+- The store is `<MRUSTC_STD>/nfcxx-snapshot/asm` (`NFCXX_ASM_SHARED` names another place, or none when empty). An entry is looked up in the
+  build's cache directory, then there (`PathbAsmEntry`, `scripts/pathb-asm-entry.rb`). A build with a cache directory adds what it compiled,
+  but nothing that names an item of the program (`bin` in a mangled name). It takes 8,192 entries for a version and keeps the four versions
+  used last. An entry has a checksum, and one that is damaged or gone is compiled.
+- The compiled SSA step cannot append restored text, which the Ruby one does for an edit. In a first build the translator writes that text
+  itself (`prog.ir.kept`), and it is one more part to assemble and join. What the kept text refers to is not pruned from the parts, and a
+  function that is static in its entry is weak there, as in the parts.
+- What has an entry is left out before the lowering is shared out to processes, and the limit for doing that is lower then: what is the
+  program's own is the larger functions.
+
+First builds with an empty cache directory and a store that only other fixtures filled, against none, alternating, medians: `speed.rs` 247 ms (308; 42 of 66
+functions), `strmatch.rs` 257 (345; 56 of 100), `threads.rs` 641 (706; 31 of 258), `hashing.rs` no difference (30 of 164). The first program of
+all gains nothing. (A benchmark that copies the store before each build measures that the files are being written out: it
+showed no gain at all.)
+
+The same builds showed that a module of more than 1 MiB of IR went to the Ruby SSA step: `NFCXX_SSA_BUILD_MRBBC_MAX` was from the time when the
+compiled step took the module whole. It is now the limit of a part, and 8 MiB: `hashing.rs` 0.61 s (1.9), `threads.rs` 0.57 (1.4), and
+a program with three kinds of sorts and 5 MiB of IR 1.3 (3.9; a part took 82 MB of memory).
+
+### Filled by the setup
+
+The first build on a machine had an empty store, and made the compiler's image and the library for the link as well: 1.1 s for `speed.rs`,
+or more. `scripts/seed-mrustc.rb`, which `scripts/setup-mrustc.sh` runs last when QBE is there (`MRUSTC_SEED=0`: not), builds 21 small programs
+with everyday uses of the library: vectors and numbers of the usual types, text, maps, threads, files. That takes about 14 s (22 before
+the helpers are compiled), and 0.3 when it was done: a mark in the version's directory says so. After a change of the translator or of its options
+the version is another one, and the script can be run again; else builds fill it as they come. Only `-O` is seeded, for the same Ruby
+and environment as the build's.
+
+- The programs were not made from the fixtures, and 49% of the functions of 49 fixtures (1,530 of 3,101) come from the seed alone.
+- First builds with image and library there, against an empty store, medians of 7, each with its own copy of the seeded store (a build adds its
+  program's functions, so the second one would take them): `speed.rs` 223 ms (275), `strmatch.rs` 224 (329), `threads.rs` 492 (597),
+  `hashing.rs` 418 (665).
+- A source with a macro has no per-function cache, so each is a plain program. Their builds have `NFCXX_CACHE_WARM=0`: they end when the entries
+  are stored and prepare nothing for an edit.
+
+`tests/mrustc/run-seed.sh` fills an empty place and builds a program with it.
+
+`tests/mrustc/run-monomir.sh --shared` builds the fixtures one after another as first builds with one store, and
+`tests/mrustc/run-shared.sh` checks the rules above.
+
+## What an edit waited for
+
+A trace of an edit of `main` in `speed.rs -O` after all that: the compiled SSA step had everything that it needed except a list of
+names, and between the frontend and the backend the driver did two small things in 8 ms.
+
+- The compiled step got the names to keep first, then the IR. The names come from the restored entries, which the worker reads after it has
+  translated (9 ms in a session; 20 in a build's own worker, which loads the cache's code then too). It now gets the IR as soon as that is written
+  (`PathbSsaApart.begin`) and asks for the names last (`--keep`). What is live without them is not enough to go on: the edited `main` is a
+  static function like any other, that only a restored one names. So it converts the functions that are a quarter of the module's text
+  or more as well, with what they refer to. That is a guess about time only: the prune after the conversion goes by the names, and drops what
+  they do not reach. `tests/mrustc/check-keep.rb` has right and wrong guesses, and names that come late.
+- The worker loaded the Ruby SSA step beside the compiled one for one text, `pathb_check`, which `PathbAsmEntry::CHECK` has.
+- A build's own worker starts the compiled step while the frontend runs, not with the request. A session's did not have it started for the
+  first edit after a first build (7 ms): `session_learn` now says which it is.
+- `probe`, whether a dump was compiled before, took its SHA-256 with Ruby's own code, 4 ms per MB, in a process that has OpenSSL's loaded.
+  And `mv` was a process, for a rename that the cache helper does (`take`): 10.6 ms from the frontend's end to the request, now 5.
+
+`speed.rs -O`, edits of `main` alternating with the scripts before, 40 each: the plain driver 175 ms (195), best quarter 168 (187); a session
+164 (178), best quarter 157 (172). Again an hour later on a faster host, 24 each: 141 (156) and 139 (143). `compare-speed.py`, medians of 8, first
+build and edit: rustc 177 and 194, Relax 574 (until the program runs) and 122, the plain driver 246 and 159, a session 257 and 146.
+
+Tried without enough gain: a rehearsal of the translation after a first build, so that the first edit finds what a second one does (5 ms of one
+edit, for as much work after each first build as an edit is), and QBE started before its input is there (1 ms). The assembly entries' checksums
+are 2 ms with SHA-256; the runtime of the compiled translator, which reads them too, has no CRC.
+
+## What every build lowered again
+
+A split of the translator's time in a first build showed 103 of its 314 ms for `threads.rs` in keys and entries, and 112 functions lowered with the
+store filled. An edit of the program lowered the same 112: they never got an entry, for two reasons.
+
+- 81 of them nothing referred to. A restored function has what was inlined in it, so what it called is often named by no one; the translator
+  lowered those, the SSA step dropped them, and what is not emitted has no entry. `MonomirNeeded` (`scripts/monomir-function-cache.rb`)
+  follows the references from what is always there (statics, exports, the shims with `main`): an entry has a list of its own, a function without one
+  the names in its MIR. As the lowering can name more than the MIR, the references of the lowered text are followed too, and what is
+  new is lowered then: a function left out by mistake would be a link error otherwise. An entry that nothing names is no longer read or linked.
+- The drop of each `Arc` and `Weak` calls `__pathb_fence`, a helper that the SSA step writes into a module that needs it, and a function with a
+  helper other than `pathb_check` was not stored. `PathbAsmEntry::HELPERS` has both, and brings those that the restored text calls.
+
+The key of a function has all that it can reach of the module's tables. Each was made of those records themselves: 3.4 MB for 275 keys, of 240 KB
+of records. Each name now has a digest of what it reaches, made once from those of the names in its record (`MonomirScope#reach`;
+names that reach each other have one digest). `tests/mrustc/check-scope.rb` compares the keys with the plain walk on random modules.
+
+The runtime's SHA-256 uses the processor's instructions where it has them (14 times as fast as the plain loop), and the driver turns libuv's
+io_uring off for the translator (3 to 8 ms: it starts a kernel thread, for a few files). The seed programs have threads that return a number.
+
+Medians of 9 first builds and 18 edits, alternating with the scripts before, each with its own store of the seed programs only, `-O`:
+
+| | first build | first edit | edit | rustc |
+|---|---|---|---|---|
+| `threads.rs` | 511 ms (689) | 252 (459) | 259 (347) | 384 |
+| `speed.rs` | 266 (269) | 158 (159) | 152 (156) | 206 |
+
+`speed.rs` is mostly its own `main`, which has to be lowered: its translator takes 10 ms less, which is lost in the noise of a build.
+
+## Copies, and the steps around the translator
+
+`speed.rs` stayed behind rustc because its `main` holds 60% of the text that is lowered. A count of time by pattern in the compiled translator,
+and of its page faults, showed what the lowering of that and the reading of the dump paid for:
+
+- A MatchData copied the text it was matched against (`new_match` in `tests/mrbbc/runtime/mrbrt.c`): 29% of the 11,000 page faults of `threads.rs`.
+  It shares the bytes now, as a long substring does (`str_part`), and so do its groups, the pieces of `scan` and the subject of a `gsub` or `scan` with
+  a block. A write to either String copies first (`tests/mrbbc/lower/regexp_match_shares_subject.rb`).
+- A String that had been sliced forgot that it was all ASCII, so each `index` or slice at an offset read the whole dump again. The owner of the
+  bytes keeps the answer for all that share them.
+- The records of the dump are cut out with substring searches, where the patterns went through each a character at a time to its end
+  (`MonomirCut`; `tests/mrustc/check-cut.rb` compares the two on made-up texts and on the dumps of the programs), and the type records are asked for once.
+- `scalarize_enums` and `spill_final_borrows` searched the whole function for each candidate, and `clear_sites` walked up the blocks for each use.
+  They look in tables made once.
+- The lowering in processes had four, of which one had the large function and the others little. There are as many as the largest function allows,
+  the first share is lowered by the translator itself, and a child that fails has its share alone lowered again (`tests/mrustc/check-share.rb`).
+- The translator's heap is in huge pages where the kernel gives them on request (`GLIBC_TUNABLES`): 1,400 faults in place of 7,000. The SSA step gains
+  nothing from that.
+
+Between the translator and the SSA step the driver spent 13 ms: it looked twice whether the same helpers are fresh, asked QBE for an instruction (now
+`scripts/setup-qbe.sh` does, once), and ran `cat`, `grep` and `wc` for answers that the translator has. That is under 1 ms.
+
+Medians of 11 first builds and their edits, alternating with the scripts before, as above:
+
+| | first build | first edit | edit | rustc |
+|---|---|---|---|---|
+| `threads.rs` | 469 ms (539) | 289 (285) | 259 (271) | 425 |
+| `speed.rs` | 232 (258) | 167 (166) | 156 (158) | 214 |
+
+An edit does not start the compiled translator, so it is as it was.
+
+## The frontend and the SSA step of a first build
+
+Both profiles are flat (no function above 5%), so what could go was work without a use:
+
+- The frontend (`scripts/mrustc-trace.patch`) prepared its trace messages with tracing off, validated a function's MIR before and after
+  the last clean-up and once more as a phase of its own, wrote the name of a type out at each use, and made a resolver, with its
+  two dozen language items, for each path that it enumerated. `MRUSTC_MIR_CHECK=pass` or `all` has all the checks. Small blocks of the image
+  heap come from their free list inline. The frontend alone, 25 runs alternating, medians: `speed.rs` 35.8 ms (41.1), `threads.rs` 79.8 (89.1).
+- The runtime looked for the text of each new string literal among all the literals before it. It has a table by text now (the scan stays on
+  32-bit targets): an empty module takes the compiled SSA step 5.5 ms (6.3).
+- A module went through the SSA step in parts from 256 KB of IR on, so `speed.rs` (109 KB) was one process beside three idle cores. There is a part for
+  each 43 KB now, four at most: 51.7 ms as one, 35.9 as two, and no less as three or four, since its `main` is 60 KB.
+
+The dumps of the 473 programs of `tests/mrustc` and `tests/mrustc-borrow`, with and without `-O`, are as before. (With either compiler a few dumps in ten
+thousand name a function of the library with `'#local1` for `'static`, by what the instance cache held: lifetimes have no part in the code.)
+
+Medians of 30 first builds, alternating with the commit before, each with its own store of the seed programs, `-O`:
+
+| | first build | rustc |
+|---|---|---|
+| `threads.rs` | 406 ms (425) | 316 |
+| `speed.rs` | 207 ms (219) | 164 |
+
+Tried and left out: a profile-guided build of the compiler takes 6 to 9% off the frontend and four minutes longer to set up; a static or
+fixed-address link of the SSA step gains half a millisecond at most; and the SSA step compiled by itself, through its own optimiser, is up to 5% faster for 100 s of
+compiling.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (27 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (35 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

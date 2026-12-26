@@ -367,7 +367,13 @@ end
 if $PROGRAM_NAME == __FILE__
   abort "usage: xdna_chain.rb #{UopGen::XdnaChain::SPECS.keys.join("|")}|SPEC.json|config.json|MODEL.onnx TOKENS > plan.json" unless ARGV.size == 2
   begin
-    puts JSON.generate(UopGen::XdnaChain.plan(UopGen::XdnaChain.spec(ARGV[0]), Integer(ARGV[1])))
+    spec = UopGen::XdnaChain.spec(ARGV[0])
+    plan = UopGen::XdnaChain.plan(spec, Integer(ARGV[1]))
+    unless ENV["XDNA_MAPS"] == "cc" # the element-wise kernels as C++ (slower, the same bits)
+      require_relative "xdna_map_asm"
+      plan[:maps] = UopGen::XdnaMapAsm.source(UopGen::XdnaChain.maps(spec))
+    end
+    puts JSON.generate(plan)
   rescue UopGen::XdnaChain::Unplannable => e
     abort "xdna_chain.rb: #{e.message}"
   end

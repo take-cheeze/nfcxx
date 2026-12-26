@@ -237,7 +237,8 @@ struct Sel {
   }
   int32_t most = 256;     // bytes that are copied one register at a time
   uint32_t aligned = 1;   // csky: what the memory of a copy, or of an aggregate, is aligned on
-  bool fits(uint8_t z) const { return z <= word || (z == 16 && !mf.nofp); }   // a copy in parts of so many bytes
+  bool parts = false;     // the memory of a copy is read as it was stored, at most 8 bytes at a time (Arg::parts)
+  bool fits(uint8_t z) const { return z <= word || (z == 16 && !mf.nofp && !parts); }   // a copy in parts of so many bytes
   MIns copybig(int32_t to, int32_t from, int64_t n) {
     MIns o = make(MCopyBig, L);
     o.fa = rg->copy[0];
@@ -259,11 +260,13 @@ struct Sel {
     Mem d, s;
     if (to) s = address(i.a, 0), d.on = true, d.base = to;
     else d = address(i.b, 0), s = address(i.a, 0);
-    std::vector<MIns> made, parts;
+    std::vector<MIns> made, moves;
     made.swap(pend);
     aligned = i.size ? i.size : 1;
-    copy(d, s, (uint32_t)n, parts, false);
-    for (const MIns &x : parts) push(x);
+    parts = i.sign;
+    copy(d, s, (uint32_t)n, moves, false);
+    parts = false;
+    for (const MIns &x : moves) push(x);
     pend.swap(made);
     flush();
   }
@@ -560,8 +563,11 @@ struct Sel {
         lt.mem = to;
         from.mem = s;
         for (const MIns &x : {copybig(v, w, t.size), lt, from}) stores.push_back(x);
-      } else
+      } else {
+        parts = a.parts;
         copy(to, s, t.size, stores, true);
+        parts = false;
+      }
       for (MIns &x : am) stores.push_back(x);
     }
     if (c.env) ci.uses.emplace_back(use(c.env, L), rg->env);   // (QBE's)

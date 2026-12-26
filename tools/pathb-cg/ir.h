@@ -85,7 +85,7 @@ struct Ins {
   uint8_t cc = 0;        // Cmp
   uint8_t acls = W;      // the class of the arguments, where it is not cls
   uint8_t size = 0;      // bytes of a load, store or extension; Alloc: the alignment
-  bool sign = false;
+  bool sign = false;     // Blit: as Arg::parts
   Ref to = 0, a = 0, b = 0;
   int32_t aux = 0;       // Call: Fn::calls, Blit: the size
   int32_t loc = 0;       // the source line (Fn::locs), or 0
@@ -97,6 +97,7 @@ struct Arg {
   Ref r;
   int8_t narrow = 0;     // (sb, ub, sh, uh) its bytes, negative when it is signed; 0: those of its class
   bool pair = false;     // ia32: the low half of a long, whose high half is the next one
+  bool parts = false;    // an aggregate whose memory was stored 8 bytes at a time before: it is read so too (Opt::parts)
 };
 // Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
 // in no call site), or it is known to throw none.
@@ -206,11 +207,22 @@ struct Fn {
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
   int64_t num(Ref r) const { return con[~r].v; }
+  // (each constant is there once: values computed twice, and comparisons that are made again, are found by the numbers of their operands)
+  std::vector<int32_t> contab;   // a hash table of 1 + their numbers
   Ref addcon(const Con &c) {
-    for (size_t i = con.size(), n = 0; i-- > 0 && n < 16; n++)
-      if (con[i] == c) return ~(Ref)i;
-    con.push_back(c);
-    return ~(Ref)(con.size() - 1);
+    if ((con.size() + 1) * 2 > contab.size()) {
+      contab.assign(std::max<size_t>(32, contab.size() * 4), 0);
+      for (size_t i = 0; i < con.size(); i++) contab[conslot(con[i])] = (int32_t)i + 1;
+    }
+    int32_t &at = contab[conslot(c)];
+    if (!at) con.push_back(c), at = (int32_t)con.size();
+    return ~(Ref)(at - 1);
+  }
+  size_t conslot(const Con &c) const {   // where it is, or could be
+    const size_t mask = contab.size() - 1;
+    uint64_t h = ((uint64_t)c.v ^ (uint64_t)(uint32_t)c.sym << 32) * 0x9E3779B97F4A7C15ull;
+    for (size_t k = (h ^ h >> 32) & mask;; k = (k + 1) & mask)
+      if (!contab[k] || con[contab[k] - 1] == c) return k;
   }
   Ref number(int64_t v) {
     Con c;
