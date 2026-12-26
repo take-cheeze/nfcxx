@@ -16,9 +16,17 @@ class Citri::Engine::Qwen3::NFCXX
         # The runtime has the names of libcudart: a process that also has CUDA must not mix the two
         lib = Fiddle::Handle.new(LIBRARY, Fiddle::RTLD_NOW | 8)   # RTLD_DEEPBIND
         p, i, l, d = Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT, Fiddle::TYPE_LONG_LONG, Fiddle::TYPE_DOUBLE
-        {open: [[p, d, d], p], load: [[p, i, i, p, l, i, i, i], i], eval: [[p, p, i, i, p], i], error: [[p], p],
+        {open: [[p, d, d], p], load: [[p, i, i, p, l, i, i, i], i], eval: [[p, p, i, i, p], i],
+         top: [[p, i, p, i, d, d, i, p, p], i], error: [[p], p],
          close: [[p], Fiddle::TYPE_VOID]}.to_h { |name, (args, ret)| [name, Fiddle::Function.new(lib["nfcllm_#{name}"], args, ret)] }
       end
+    end
+
+    # The ids and the values of the k largest logits (packed floats), after the penalties for the recent tokens; the largest first
+    def self.top(logits, k, recent: [], presence: 0.0, repetition: 1.0)
+      ids, values = "\0" * (4 * k), "\0" * (4 * k)
+      n = functions.fetch(:top).call(logits, logits.bytesize / 4, recent.pack('l*'), recent.size, presence, repetition, k, ids, values)
+      [ids.unpack("l#{n}"), values.unpack("f#{n}")]
     end
 
     attr_reader :vocab

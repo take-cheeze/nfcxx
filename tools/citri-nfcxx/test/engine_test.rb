@@ -42,6 +42,22 @@ class TextTest < Minitest::Test
     assert_equal({3 => 300}, pick.(temperature: 0, presence_penalty: 1))
   end
 
+  # The native choice of the largest logits against a sort, with equal ones among them
+  def test_top
+    random = Random.new(3)
+    [1, 5, 63, 64, 65, 1000].each do |n|
+      row = Array.new(n) { random.rand(40) * 0.5 - 10 }
+      recent = Array.new(5) { random.rand(n) }.uniq
+      changed = row.dup
+      recent.each { |i| changed[i] = (row[i].positive? ? row[i] / 2 : row[i] * 2) - 0.25 }
+      order = ->(v) { v.each_index.sort_by { |i| [-v[i], i] } }
+      [1, 20, 200].each do |k|
+        assert_equal [order.(row), order.(row).map { |i| row[i] }].map { |v| v.first(k) }, Engine::Native.top(row.pack('e*'), k)
+        assert_equal order.(changed).first(k), Engine::Native.top(row.pack('e*'), k, recent: recent, presence: 0.25, repetition: 2.0)[0]
+      end
+    end
+  end
+
   def test_refuses_a_checkpoint_of_another_kind
     Dir.mktmpdir do |d|
       File.write("#{d}/config.json", '{"model_type": "llama"}')
@@ -68,6 +84,23 @@ class LogitsTest < Minitest::Test
       assert_match(/context/, assert_raises(RuntimeError) { native.eval([1], 300) }.message)
       assert_match(/vocabulary/, assert_raises(RuntimeError) { native.eval([native.vocab], 0) }.message)
       assert native.eval([1], 0)   # a refused call leaves it usable
+    ensure
+      native&.close
+    end
+  end
+
+  # These weights are made for 4 bits: 8 lose a little
+  def test_8_bits_and_a_head_of_4
+    dir = "#{CHECKPOINTS}/wide"
+    ids = File.binread("#{dir}/ids.bin").unpack('l<*')
+    want = File.binread("#{dir}/logits.bin").unpack('e*')
+    [[8, 8, 0.03], [4, 4, 0.3]].each do |bits, head_bits, limit|
+      native = Engine::Native.new(Engine::Checkpoint.new(dir), context: 300, batch: 32, bits: bits, head_bits: head_bits)
+      [[0, 1], [1, 30], [31, 1]].each do |at, count|
+        expected = want[(at + count - 1) * native.vocab, native.vocab]
+        error = native.eval(ids[at, count], at).unpack('e*').zip(expected).map { |a, b| (a - b).abs }.max
+        assert_operator error, :<, limit * expected.map(&:abs).max, "#{bits} bits and #{head_bits}"
+      end
     ensure
       native&.close
     end

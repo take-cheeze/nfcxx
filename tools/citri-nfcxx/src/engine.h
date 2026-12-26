@@ -27,7 +27,11 @@ extern "C" {
 const char *nfcllm_map(Tensor *t, const char *path, uint64_t offset, int dtype, int rows, int cols);   // null, or what is wrong
 void nfcllm_unmap(Tensor *t);
 void nfcllm_row(const Tensor *t, int row, float *out);
-void nfcllm_pack(const Tensor *t, Packed *p);   // p->codes and p->scales are the caller's
+// Row i of t becomes row first + i / run * stride + i % run of the matrix of p's shape. Rows that no tensor gives stay as they are.
+void nfcllm_pack(const Tensor *t, const Packed *p, uint32_t *codes, uint16_t *scales, int first, int run, int stride);
+// The k largest of n logits, the largest first and of equals the first, after the penalties for the tokens of `recent` (each once): a
+// positive logit is divided by `repetition` and a negative one multiplied by it, then `presence` is subtracted. Returns how many there are.
+int nfcllm_top(const float *logits, int n, const int *recent, int recent_count, double presence, double repetition, int k, int *ids, float *values);
 
 typedef struct nfcllm nfcllm;
 // ints: hidden, layers, heads, key heads, head dim, feed-forward, vocabulary, context, batch, bits of the layers, bits of the head

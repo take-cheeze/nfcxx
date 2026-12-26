@@ -1,4 +1,4 @@
-require_relative 'base'
+require_relative 'native'
 
 class Citri::Engine::Qwen3::NFCXX
   # Picks a token from the logits. The defaults are the ones of Qwen3's model card.
@@ -23,18 +23,10 @@ class Citri::Engine::Qwen3::NFCXX
 
     # logits: packed floats; recent: the last tokens, for the penalties
     def sample(logits, rng, recent = [])
-      values = logits.unpack('e*')
-      unless @presence_penalty.zero? && @repetition_penalty == 1
-        recent.last(HISTORY).uniq.each do |id|
-          v = values[id]
-          values[id] = (v.positive? ? v / @repetition_penalty : v * @repetition_penalty) - @presence_penalty
-        end
-      end
-      return values.index(values.max) if @temperature.zero? || @top_k == 1
-      floor = values.max(@top_k).last
-      ids = values.each_index.select { |i| values[i] >= floor }.sort_by { |i| [-values[i], i] }.first(@top_k)
-      peak = values[ids[0]]
-      weights = ids.map { |i| Math.exp((values[i] - peak) / @temperature) }
+      k = @temperature.zero? ? 1 : @top_k
+      ids, values = Native.top(logits, k, recent: recent.last(HISTORY).uniq, presence: @presence_penalty, repetition: @repetition_penalty)
+      return ids[0] if ids.size == 1
+      weights = values.map { |v| Math.exp((v - values[0]) / @temperature) }
       limit = @top_p * weights.sum
       sum = 0.0
       kept = weights.take_while { |w| w >= @min_p && sum < limit && (sum += w) }

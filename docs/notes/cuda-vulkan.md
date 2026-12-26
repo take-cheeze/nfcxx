@@ -62,6 +62,13 @@ validation layer checks every device pointer with these settings (`VK_LAYER_SETT
 A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a
 fault resets the queues of other processes too, so try a new kernel on another device first.
 
+## The machine code without the GPU
+
+Mesa's RADV compiles for a device that is not there: `RADV_FORCE_FAMILY=gfx1151` with `RADV_DEBUG=shaders,nocache` prints the code of each
+pipeline a program makes, and `VK_KHR_pipeline_executable_properties` tells registers, spills and scratch memory. What to look for: a local
+array with an index that is not a constant becomes comparisons and selects, or scratch memory. `#pragma unroll` on the loop avoids both.
+The driver's own estimate of the throughput guesses how often a loop runs, so it does not compare kernels with different loops.
+
 ## Limits
 
 - Vulkan does not promise that blocks make progress together: an algorithm that waits for another block (a sort or scan with lookback)

@@ -1,4 +1,5 @@
-// The host's side of the weights: tensors of a safetensors file, mapped, and their quantization to groups of 32 with one scale each.
+// The host's side of the weights: tensors of a safetensors file, mapped, and their quantization to groups of 32 with one scale each. And the choice of the
+// largest logits.
 #include "engine.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 static float half_to_float(uint16_t h) {
@@ -84,25 +86,62 @@ static uint16_t pack_group(const float *v, int bits, uint32_t *codes) {
   return upper;
 }
 
-void nfcllm_pack(const Tensor *t, Packed *p) {
+void nfcllm_pack(const Tensor *t, const Packed *p, uint32_t *codes, uint16_t *scales, int first, int run, int stride) {
   const size_t words = static_cast<size_t>(p->bits), groups = static_cast<size_t>(p->groups);   // words of a group: bits * 32 / 32
   std::atomic<int> next{0};
   auto work = [&] {
     std::vector<float> row(static_cast<size_t>(padded(p->cols)), 0.0f);
-    for (int tile; (tile = next++) < p->tiles;) {
-      for (int r = 0; r < kTile; r++) {
-        const int from = tile * kTile + r;
-        if (from < p->rows) nfcllm_row(t, from, row.data());
-        else std::fill(row.begin(), row.end(), 0.0f);
+    for (int from; (from = next.fetch_add(kTile)) < t->rows;)
+      for (int i = from; i < std::min(from + kTile, t->rows); i++) {
+        const int to = first + i / run * stride + i % run;
+        nfcllm_row(t, i, row.data());
         for (size_t g = 0; g < groups; g++) {
-          const size_t at = (static_cast<size_t>(tile) * groups + g) * kTile + static_cast<size_t>(r);
-          p->scales[at] = pack_group(row.data() + g * kGroup, p->bits, p->codes + at * words);
+          const size_t at = (static_cast<size_t>(to / kTile) * groups + g) * kTile + static_cast<size_t>(to % kTile);
+          scales[at] = pack_group(row.data() + g * kGroup, p->bits, codes + at * words);
         }
       }
-    }
   };
   std::vector<std::thread> threads;
   for (unsigned i = 1; i < std::max(1u, std::thread::hardware_concurrency()); i++) threads.emplace_back(work);
   work();
   for (auto &th : threads) th.join();
+}
+
+int nfcllm_top(const float *logits, int n, const int *recent, int recent_count, double presence, double repetition, int k, int *ids, float *values) {
+  std::vector<float> changed;
+  if (recent_count > 0 && (presence != 0 || repetition != 1)) {
+    changed.assign(logits, logits + n);
+    for (int i = 0; i < recent_count; i++) {
+      if (recent[i] < 0 || recent[i] >= n) continue;
+      const double v = static_cast<double>(logits[recent[i]]);
+      changed[static_cast<size_t>(recent[i])] = static_cast<float>((v > 0 ? v / repetition : v * repetition) - presence);
+    }
+    logits = changed.data();
+  }
+  using Item = std::pair<float, int>;
+  auto before = [](const Item &a, const Item &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+  std::vector<Item> top;   // a heap whose first is the one to go
+  const size_t size = static_cast<size_t>(std::clamp(k, 1, n));
+  top.reserve(size + 1);
+  int i = 0;
+  for (; top.size() < size; i++) top.push_back({logits[i], i});
+  std::make_heap(top.begin(), top.end(), before);
+  while (i < n) {
+    constexpr int kStep = 64;   // almost all of these have nothing for the heap, which the compiler's vectors tell at once
+    if (n - i >= kStep) {
+      const float least = top[0].first;
+      int found = 0;
+      for (int j = 0; j < kStep; j++) found |= logits[i + j] > least;
+      if (!found) { i += kStep; continue; }
+    }
+    for (const int end = std::min(i + kStep, n); i < end; i++)
+      if (logits[i] > top[0].first) {
+        std::pop_heap(top.begin(), top.end(), before);
+        top.back() = {logits[i], i};
+        std::push_heap(top.begin(), top.end(), before);
+      }
+  }
+  std::sort(top.begin(), top.end(), before);
+  for (size_t j = 0; j < size; j++) { ids[j] = top[j].second; values[j] = top[j].first; }
+  return static_cast<int>(size);
 }
