@@ -103,8 +103,8 @@ mid="_INTERNAL_6_eh_cpp_main::mid(int)"
 top="_INTERNAL_6_eh_cpp_main::top(int)"
 $chk calls "$out/eh.cg" main "$top" 10
 $chk calls "$out/eh.cg" "$mid" "$leaf" 10
-# 14 (18 in QBE's code): the padding before main's loop
-agree "$out/eh.cg" "$out/eh_g" eh.cpp "14 18" "$leaf" "$mid" "$top"
+# 13, 14 (18 in QBE's code): the padding before main's loop, on the line of the code before it
+agree "$out/eh.cg" "$out/eh_g" eh.cpp "13 14 18" "$leaf" "$mid" "$top"
 echo "  --profile-ir: eh.cpp agrees with nfcgrind$([ "$have_vg" = 1 ] && echo " and callgrind")"
 
 # bytes loaded and stored (NFCXX_PROFILE_IR_BYTES): kernels whose traffic is known by hand, the same in every mode that counts

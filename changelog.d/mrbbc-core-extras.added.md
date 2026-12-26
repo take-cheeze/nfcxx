@@ -1,0 +1,1 @@
+- mrbbc closed world: more core methods and call forms of CRuby 4.0 (`bsearch`, `Enumerator::Chain`, `Enumerator.product`, Set's bang methods, `MatchData#byteoffset`, `String#dump` of non-ASCII text, Math's `gamma` and `erf`, Enumerators of `select!`, `keep_if`, `max_by(n)` and others without a block).

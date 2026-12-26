@@ -43,10 +43,9 @@ src_file=$1
 entry=$2
 shift 2
 root="$(cd "$(dirname "$0")/.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
-if [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "error: QBE not found (set QBE=path or build 3rd/qbe/qbe)" >&2
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+if [ ! -x "$qbe" ]; then
+  echo "error: no code generator (QBE=path, or tools/pathb-cg, which scripts/pathb-cg.rb builds)" >&2
   exit 1
 fi
 

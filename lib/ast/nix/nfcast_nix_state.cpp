@@ -16,9 +16,10 @@ namespace nfcast::nix {
 constinit thread_local State *interp = nullptr;
 
 // --- memory ---
-void *moreMemory(size_t n) {
-  constexpr size_t usual = (size_t)32 << 20;
+void *moreMemory(size_t n, MemKind k) {
   State &s = *interp;
+  if (s.heap && !s.permanent) return heapAlloc(*s.heap, n, k);
+  const size_t usual = (size_t)(s.heap ? 1 : 32) << 20;   // with a collector it is for code only
   const size_t size = std::max(n, usual);
   void *m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (m == MAP_FAILED) throw Error("out of memory");
@@ -42,6 +43,8 @@ State::~State() {
     o->~Owned();
     o = b;
   }
+  for (Root *r = roots; r; r = r->next) r->s = nullptr;
+  endHeap();
   for (auto *n : names) delete n;
   for (auto &[m, size] : chunks) munmap(m, size);
 }
@@ -59,7 +62,7 @@ const Str &symName(Sym s) { return *interp->names[s]; }
 
 // --- the stack ---
 void stackOverflow(Pos p) { throw EvalError("stack overflow (possible infinite recursion)", p); }
-static std::pair<char *, char *> ownStack() {   // of this thread: from, to
+static std::pair<char *, char *> ownStack() {
   char *lo = nullptr;
   size_t n = 0;
 #ifdef __APPLE__
@@ -74,8 +77,12 @@ static std::pair<char *, char *> ownStack() {   // of this thread: from, to
 #endif
   return {lo, lo + n};
 }
-StackLimit::StackLimit(size_t spare) {
+const std::pair<char *, char *> &threadStack() {
   static thread_local const std::pair<char *, char *> own = ownStack();   // for the first thread this reads /proc
+  return own;
+}
+StackLimit::StackLimit(size_t spare) {
+  const auto &own = threadStack();
   char *here = (char *)__builtin_frame_address(0);
   s->stackEnd = here >= own.first && here < own.second ? own.first + std::min(spare, (size_t)(own.second - own.first) / 2) : nullptr;
 }
@@ -83,6 +90,8 @@ struct StackJob {
   const std::function<void()> &f;
   State *s;
   char *stack;
+  size_t size;
+  const StackPart *up;
   std::exception_ptr thrown;
   bool keep;   // the stack: what was thrown is on it
 };
@@ -111,6 +120,7 @@ static void *runJob(void *p) {
   interp = j.s;
   char *was = j.s ? j.s->stackEnd : nullptr;
   if (j.s) j.s->stackEnd = j.stack + ((size_t)1 << 20);
+  useStack(j.up, j.stack, j.stack + j.size);
   try {
     j.f();
   } catch (...) {
@@ -123,13 +133,17 @@ void onEvalStack(const std::function<void()> &f, size_t size) {
   size = std::max(size, (size_t)4 << 20);
   void *stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
   if (stack == MAP_FAILED) throw Error("cannot allocate the evaluator's stack");
-  StackJob job{f, interp, (char *)stack, {}, false};
+  StackJob job{f, interp, (char *)stack, size, nullptr, {}, false};
   pthread_attr_t at;
   pthread_attr_init(&at);
   pthread_t t;
-  const int bad = pthread_attr_setstack(&at, stack, size) || pthread_create(&t, &at, runJob, &job);
+  bool bad = pthread_attr_setstack(&at, stack, size);
+  if (!bad) withStack([&](const StackPart *here) {
+    job.up = here;
+    bad = pthread_create(&t, &at, runJob, &job);
+    if (!bad) pthread_join(t, nullptr);
+  });
   pthread_attr_destroy(&at);
-  if (!bad) pthread_join(t, nullptr);
   if (!job.keep) munmap(stack, size);
   if (bad) throw Error("cannot start the evaluator");
   if (job.thrown) std::rethrow_exception(job.thrown);
@@ -148,5 +162,6 @@ Str Host::copyPath(const Str &path) { throw EvalError("there is no store that '"
 Str Host::realise(const StrSet &, Str s) { return s; }
 void Host::fileContext(const Str &, const Str &, StrSet &) {}
 void Host::stopped(EvalError *, const Str &) {}
+void Host::marked() {}
 
 }  // namespace nfcast::nix

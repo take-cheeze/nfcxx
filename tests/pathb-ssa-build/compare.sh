@@ -5,7 +5,7 @@
 #   bash tests/pathb-ssa-build/compare.sh REV IR_OR_DIR...
 # REV is the old revision (its scripts/ directory is checked out into a temporary directory); a directory argument stands
 # for the *.ir files in it. IR files come from PATHB_KEEP=DIR NFCXX_PATH=b ./nfcxx FILE.cpp -o OUT. Both sides run the
-# same QBE (a copy of build/qbe/qbe, or NFCXX_QBE). PATHB_SSA_COMPARE_JOBS=N runs N at a time (default 4).
+# same generator (a copy of tools/pathb-cg's executable, or of NFCXX_QBE). PATHB_SSA_COMPARE_JOBS=N runs N at a time (default 4).
 # Status 0 when every output is identical, 1 otherwise, 2 for usage.
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 [ $# -ge 2 ] || { echo "usage: compare.sh REV IR_OR_DIR..." >&2; exit 2; }
@@ -13,7 +13,7 @@ rev=$1; shift
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/old" "$work/a" "$work/b"
 git -C "$repo" archive "$rev" scripts | tar -x -C "$work/old" || { echo "compare.sh: cannot check out $rev" >&2; exit 2; }
-cp "${NFCXX_QBE:-$repo/build/qbe/qbe}" "$work/qbe" || exit 2
+cp "${NFCXX_QBE:-$(ruby "$repo/scripts/pathb-cg.rb")}" "$work/qbe" || exit 2
 irs=()
 for a in "$@"; do
   if [ -d "$a" ]; then for f in "$a"/*.ir; do [ -f "$f" ] && irs+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"); done

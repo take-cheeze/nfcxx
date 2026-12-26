@@ -1,0 +1,1 @@
+- Path B: on arm64 and riscv64, an atomic load that is not relaxed was a plain load, without its order, and `atomic_thread_fence` ordered nothing but the word it was made of.

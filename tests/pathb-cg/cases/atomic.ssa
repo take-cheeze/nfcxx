@@ -1,0 +1,194 @@
+# skip amd64_sysv amd64_apple amd64_win (a load and a store of theirs is atomic; the others are in QBE's tests)
+# Atomic loads and stores, which are our own (aload, astore), and what else is atomic with operands in the place of the result, on the stack,
+# as constants, and between threads: a lock that guards a plain variable, and a counter.
+
+export data $word = align 8 { l 0 }
+data $lock = { w 0 }
+data $count = { w 0 }
+data $total = { l 0 }
+
+export function l $loads(l %p) {
+@start
+	%a =w aloadub %p
+	%q =l add %p, 1
+	%b =w aloadub %q
+	%r =l add %p, 2
+	%c =w aloaduh %r
+	%t =l add %p, 4
+	%d =w aloadw %t
+	%n =w aloadw %t
+	%e =l aloadl $word
+	%x =w add %a, %b
+	%x =w add %x, %c
+	%X =l extuw %x
+	%y =l extsw %d
+	%X =l add %X, %y
+	%X =l add %X, %e
+	ret %X
+}
+export function $stores(l %p, w %v, l %w) {
+@start
+	astoreb %v, %p
+	%q =l add %p, 1
+	astoreb 7, %q
+	%r =l add %p, 2
+	astoreh %v, %r
+	%t =l add %p, 4
+	astorew %w, %t
+	astorel %w, $word
+	ret
+}
+# the result in the place of the value, of the address, and unused
+export function l $adds(l %p, l %x) {
+@start
+	%x =l xadd %p, %x
+	%y =l xadd %p, -1
+	%z =w xadd $word, 3
+	storel %p, $total
+	%q =l copy %p
+	%q =l xadd %q, %x
+	%r =l mul %y, 100
+	%r =l add %r, %q
+	ret %r
+}
+# more values than registers around them; a long as the value that a word is compared with
+export function l $many(l %p, l %n) {
+@start
+	%s =l copy 0
+	%a =l add %n, 1
+	%b =l add %n, 2
+	%c =l add %n, 3
+	%d =l add %n, 4
+	%e =l add %n, 5
+	%f =l add %n, 6
+	%g =l add %n, 7
+	%h =l add %n, 8
+	%i =l add %n, 9
+	%j =l add %n, 10
+	%k =l add %n, 11
+	%l =l add %n, 12
+	%m =l add %n, 13
+	%o =l add %n, 14
+	%q =l add %n, 15
+	%r =l add %n, 16
+	%t =l add %n, 17
+	%u =l add %n, 18
+	%v =l add %n, 19
+	%w =l add %n, 20
+	%x =l add %n, 21
+	%y =l add %n, 22
+	%z =l add %n, 23
+	%A =l add %n, 24
+	%B =l add %n, 25
+@loop
+	%k1 =w phi @start 0, @loop %k2
+	%s1 =l phi @start 0, @loop %s2
+	%o0 =w xadd %p, %a
+	%o1 =w aloadw %p
+	%h0 =w cmpxchg0 %p, %B
+	%h1 =w cmpxchg1 %h0, %b
+	%w0 =l extuw %o0
+	%w1 =l extuw %o1
+	%w2 =l extuw %h1
+	%s2 =l add %s1, %w0
+	%s2 =l add %s2, %w1
+	%s2 =l add %s2, %w2
+	%k2 =w add %k1, 1
+	%t0 =w cultw %k2, 3
+	jnz %t0, @loop, @end
+@end
+	%s =l add %s2, %a
+	%s =l add %s, %b
+	%s =l add %s, %c
+	%s =l add %s, %d
+	%s =l add %s, %e
+	%s =l add %s, %f
+	%s =l add %s, %g
+	%s =l add %s, %h
+	%s =l add %s, %i
+	%s =l add %s, %j
+	%s =l add %s, %k
+	%s =l add %s, %l
+	%s =l add %s, %m
+	%s =l add %s, %o
+	%s =l add %s, %q
+	%s =l add %s, %r
+	%s =l add %s, %t
+	%s =l add %s, %u
+	%s =l add %s, %v
+	%s =l add %s, %w
+	%s =l add %s, %x
+	%s =l add %s, %y
+	%s =l add %s, %z
+	%s =l add %s, %A
+	%s =l add %s, %B
+	ret %s
+}
+export function l $work(l %n) {
+@start
+	%i =l copy %n
+@loop
+	%h =w cmpxchg0 $lock, 0
+	%o =w cmpxchg1 %h, 1
+	jnz %o, @loop, @in
+@in
+	%t =l loadl $total
+	%t =l add %t, %i
+	storel %t, $total
+	astorew 0, $lock
+	%c =w xadd $count, 1
+	%i =l sub %i, 1
+	jnz %i, @loop, @end
+@end
+	ret 0
+}
+export function l $sum(l %n) {
+@start
+	%c =w aloadw $count
+	%d =l extsw %c
+	%m =w cnel %d, %n
+	jnz %m, @no, @yes
+@no
+	ret -1
+@yes
+	%t =l loadl $total
+	ret %t
+}
+
+# >>> driver
+# #include <stdint.h>
+# #include <stdio.h>
+# long loads(void *), adds(long *, long), many(int *, long), work(long), sum(long); void stores(void *, int, long);
+# extern long word;
+# #ifndef __APPLE__
+# #include <pthread.h>
+# static void *thread(void *n) { return (void *)work((long)n); }
+# #endif
+# int main(void) {
+#   struct { uint8_t a, b; uint16_t c; int32_t d; } s = {200, 100, 60000, -5};
+#   word = 1l << 40;
+#   if (loads(&s) != 200 + 100 + 60000 - 5 + (1l << 40)) return 1;
+#   stores(&s, 0x12345, (9l << 32) - 3);
+#   if (s.a != 0x45 || s.b != 7 || s.c != 0x2345 || s.d != -3 || word != (9l << 32) - 3) return 2;
+#   long x = 10;
+#   if (adds(&x, 5) != 15 * 100 + 14 || x != 24 || word != (8l << 32)) return 3;
+#   // (4 is added three times, and 28 becomes 5)
+#   int w = 100;
+#   if (many(&w, 3) != (100 + 104 + 104) + (104 + 108 + 108) + (108 + 112 + 112) + 25 * 3 + 325 || w != 112) return 4;
+#   w = 24;
+#   if (many(&w, 3) != (24 + 28 + 28) + (5 + 9 + 9) + (9 + 13 + 13) + 25 * 3 + 325 || w != 13) return 5;
+#   w = -8;
+#   if (many(&w, -29) != 3l * 4294967296 * 3 - (8 + 36 + 36) - (36 + 64 + 64) - (64 + 92 + 92) - 25 * 29 + 325 || w != -92) return 6;
+#   x = 0;
+#   adds(&x, 0);
+# #ifndef __APPLE__
+#   if (x != -1) return 7;
+#   pthread_t t[4];
+#   for (int k = 0; k < 4; k++) pthread_create(&t[k], 0, thread, (void *)20000l);
+#   for (int k = 0; k < 4; k++) pthread_join(t[k], 0);
+#   long base = (long)&x;   // (adds left it in $total)
+#   if (sum(80000) - base != 4 * (20000l * 20001 / 2)) return 8;
+# #endif
+#   return 0;
+# }
+# <<<

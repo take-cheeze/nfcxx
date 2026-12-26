@@ -160,9 +160,11 @@ def family(k: int, n: int) -> str:
 
 def wide_segments(k: int) -> list[int]:
     """Input pairs per segment of a ``wide`` layer: the first holds
-    ``(k/2) mod 560`` pairs (560 if that is 0), the rest 560 each."""
+    ``(k/2) mod 560`` pairs (560 if that is 0), the rest 560 each. 576 pairs
+    (16 full 36-pair blocks) stay one segment (native builds at k = 1130,
+    1150 and 1152)."""
     pairs = k // 2
-    if pairs <= WIDE_SEGMENT:
+    if pairs <= WIDE_SEGMENT + 16:
         return [pairs]
     first = pairs % WIDE_SEGMENT or WIDE_SEGMENT
     return [first] + [WIDE_SEGMENT] * ((pairs - first) // WIDE_SEGMENT)

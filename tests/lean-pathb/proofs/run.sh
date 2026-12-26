@@ -3,14 +3,13 @@
 # Verifies all theorems/proofs in Proofs.lean via Lean, lowers each proof-carrying
 # entry through LeanPathB -> lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and checks
 # outputs against Lean's own evaluation.
-# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+# Exit 77 (skip) when lean, lake, or ruby is not available.
 set -u
 src="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$src/../../.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
-if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 || [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb/proofs: need lean, lake, ruby, and QBE"
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/proofs: need lean, lake, and ruby"
   exit 77
 fi
 (cd "$root/lean" && lake build NfcxxIR LeanPathB >/dev/null) || { echo "FAIL: lake build"; exit 1; }

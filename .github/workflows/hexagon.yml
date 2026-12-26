@@ -36,6 +36,7 @@ on:
       - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
       - "tests/uop/metis/**"
+      - "tests/uop/onnx_graph/**"
       - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
       - "tools/metis-llm/plamo3/**"
@@ -69,6 +70,7 @@ on:
       - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
       - "tests/uop/metis/**"
+      - "tests/uop/onnx_graph/**"
       - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
       - "tools/metis-llm/plamo3/**"
@@ -97,7 +99,7 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           packages: ruby rake
-          qbe: "false"
+          pathb-cg: "false"
 
       - name: Install clang-19 and qemu-user (Hexagon)
         run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static
@@ -125,7 +127,7 @@ jobs:
           path: |
             build/edg-hex
             build/edg-hex-base
-          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
+          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
           restore-keys: |
             hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-
 
@@ -147,7 +149,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: ${{ !cancelled() && steps.harness.outputs.cache-hit != 'true' }}

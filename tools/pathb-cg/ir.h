@@ -4,20 +4,19 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cg {
 
-// A function this back end does not compile (it goes to QBE); the text says why.
-struct Refuse {
-  std::string why;
-};
-// Input that is not the IL.
+// Input that is not the IL, or that no machine can have; AT: where, when it is known.
 struct Error {
   std::string why;
+  const char *at;
+  explicit Error(std::string w, const char *a = nullptr) : why(std::move(w)), at(a) {}
 };
 
-enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
+enum Cls : uint8_t { W, L, S, D, X, Y, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx)
 inline bool isfp(uint8_t c) { return c >= S; }
 
 // The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
@@ -38,22 +37,40 @@ enum Op : uint8_t {
   Ext,                   // size, sign: a
   Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
+  Bsf,                   // x86-64: the number of the lowest bit that is set in a, which is not 0
   Vastart,               // a: the va_list
   Vload,                 // a volatile load: made once and in its place, also when nothing uses it
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Callhi, Rethi,         // ia32: the high half of the result of the call a (its low half), and of what the function returns
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
-  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order; size: how many (0: as many as 16 bytes have; RVV)
+  Maskload, Maskstore,   // AVX, RVV: the elements (of size bytes) at a (at b, of the vector a) whose lane of the mask b (aux) has its high bit
+                         // (RVV: acls lanes; without a mask, each second element from there on)
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
-// The operations on vectors (class X).
+// The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
   VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
-  VUnpk,                 // the lanes 0 and 1 of a and b in turn
+  VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
-  VConst,                // a and b: its halves
+  VConst,                // a and b: its halves, or those of both halves of a Y
+  VMull,                 // AVX: the products of all lanes of w
+  VHalf, VPair,          // AVX: a half of a Y as an X (aux: 1 the high one); a Y of two X
+  VPack,                 // the lanes of a, then of b, with half the bytes (aux: 0 of w, signed; 1 AVX: of w, unsigned; 2 of h, unsigned)
+  VMovx,                 // AVX: the first lanes of a, longer (aux: the bytes of one; + 16: signed)
+  VShuf2,                // shufps: two lanes of a, two of b
+  VPermq, VPerm2,        // AVX: the l lanes of a Y in the order aux; two halves of a and b
+  VCmpf,                 // cmpps, cmppd: aux the condition
+  VCvt,                  // aux: 0 w to d, 1 w to s, 2 d to w, 3 s to w, 4 s to d, 5 d to s (+ 16: a is a Y)
+  VMaskload, VMaskstore, // (of the selection: Maskload, Maskstore)
+  // RVV, which has VMovx and VMull as well (VGt: aux 1: without a sign)
+  VMinmax,               // the larger lanes (aux 0), the smaller ones (1), or the same without a sign (2, 3)
+  VNarrow,               // the lanes of a with half the bytes, which acls is
+  VTurn,                 // the lanes of a the other way round
+  VSlide,                // the lanes of a from the one of number aux on
 };
+enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
 // The operations of csky's FPU: a comparison's result is 0 or 1; the last four convert between words.
 enum FpOp : uint8_t { FpAdd, FpSub, FpMul, FpDiv, FpEq, FpNe, FpLt, FpGe, FpUn, FpOr, FpToi, FpTou, FpOfi, FpOfu };
@@ -90,6 +107,7 @@ struct Pad {
   bool clean = false;                      // it runs cleanups as well
   std::vector<int32_t> act;                // type ids of its clauses, or -K for the K-th of specs
   std::vector<std::vector<int32_t>> specs; // exception specifications (types that may pass)
+  std::vector<char> given;                 // which of them were there
 };
 
 struct CallInfo {
@@ -123,6 +141,8 @@ struct Blk {
   int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
   int32_t dpre = 0, dpost = 0;   // the dominator tree's walk
   bool cold = false;
+  int32_t wide = 0;              // the loop of 32-byte vectors that it is of (vec.cpp), or 0: its instructions are VEX ones
+  bool zero = false;             // the last of them: its end clears the high halves of the registers
   template <class F> void succs(F f) const {
     if (s1 >= 0) f(s1);
     if (s2 >= 0 && s2 != s1) f(s2);
@@ -134,6 +154,7 @@ struct Blk {
 struct Type {
   std::string name;
   bool dark = false, uni = false;   // uni: a union, or with one in it
+  bool huge = false;                // 2 GB or more (size is not right then): no value has it, but Rust's modules name such types
   uint32_t size = 0, align = 1;
   // the classes of its eightbytes when it goes in registers (System V), else inmem
   bool inmem = false;
@@ -174,6 +195,7 @@ struct Fn {
   std::vector<std::pair<int32_t, int32_t>> locs{{0, 0}};
   // exception tables: the typeinfo of each type id (from 1; empty: a catch-all), the function's exception specification
   bool ehtab = false, ehnoexc = false;
+  bool ehc = false;              // its landing pad is @eh.lp: for the personality of C
   std::vector<Pad> pads;
   std::vector<std::string> ehty;
   std::vector<int32_t> ehspec;
@@ -208,15 +230,20 @@ struct Options {
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
+  bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   uint8_t arch = 0;              // Arch
-  bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
+  bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
+  bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
   bool ia32 = false;             // i386: words are the only class behind split_longs
   bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops
   bool regparm = false;          // i386_regparm3: gcc's -mregparm=3
   bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
   bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
-  bool words() const { return ia32 || csky; }
+  bool mips = false;             // mips_psp: the PSP's Allegrex (EABI, little endian): words, floats in the FPU's registers, no unaligned access
+  bool words() const { return ia32 || csky || mips; }
+  bool emutls() const { return csky || mips; }   // thread-local variables are libgcc's emulated ones
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
@@ -226,7 +253,7 @@ struct Module {
   std::vector<Type> types;
   Options opt;
   int32_t sym(std::string_view s);
-  int32_t findtype(std::string_view s) const;
+  int32_t findtype(std::string_view s) const;   // or -1
 
  private:
   std::vector<int32_t> hash_;
@@ -234,29 +261,40 @@ struct Module {
 };
 
 // parse.cpp
-struct Piece {
+struct Input {
   std::string_view text;
-  bool fn;               // a function, else anything else (types, data, comments)
-  std::string_view name; // the function's
+  size_t at = 0;                   // what has been read
+  const char *fn = nullptr;        // the start of the last function
+  std::vector<std::string> files;  // the source files (dbgfile), and the number of the current one
+  int file = 0;
 };
-std::vector<Piece> split(std::string_view text);
-void parse_type(Module &m, std::string_view text);
-void emit_data(std::string_view text, std::string &out, const Options &opt);   // the text of the data definitions
-Fn parse_function(Module &m, std::string_view text);
+// Reads up to the end of the next function; false: there is none. DATA gets the text of the data definitions before it.
+bool next_function(Module &m, Input &in, std::string &data, Fn &f);
 
 // opt.cpp
 void build_cfg(Fn &f);
 void make_ssa(Fn &f);
 void optimize(Module &m, Fn &f);
 
+// promote.cpp
+void promote(Fn &f, uint8_t ptr);       // slots as values
+
+// frame.cpp
+void frame(Module &m, Fn &f);         // the allocs that are left: dead stores, and places in the frame
+bool returnstwice(const Module &m, const Fn &f, Ref r);
+
 // long.cpp
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
 
 // csky-lower.cpp
-void soften(Module &m, Fn &f);        // csky: floats as words, and what the machine has no instructions for as calls
+void soften(Module &m, Fn &f);        // csky, mips: floats as words (mips: doubles), and what the machine has no instructions for as calls
 
 // vec.cpp
+bool heads(Fn &f);                    // makes the head of each loop one block; is there one that was more?
 bool vectorize(Fn &f, const Options &opt);
+
+// slp.cpp
+bool straight(Fn &f, const Options &opt);
 
 // opt.cpp
 void count_uses(Fn &f);
@@ -283,7 +321,7 @@ struct Machine {
   RegSet byte = 0;       // those whose low byte is a register too, when not all are
   RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
 };
-enum Arch : uint8_t { X64, A64, R64, CK };
+enum Arch : uint8_t { X64, A64, R64, CK, MP };
 constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
 // Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
@@ -295,10 +333,16 @@ constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+// (with vectors, which are in the v register of a float register's number: v0 is for masks and v1 the emitter's)
+constexpr Machine Mr64v{R64, {Mr64.regs[0], bits(FP0 + 2, FP0 + 30)}, {24, 29}, Mr64.saved, 29, FP0 + 31, false, Mr64.near};
 
 // (r13 is the emitter's, r8 the frame's when sp moves; no register is the moves' own, as with i386)
 constexpr Machine Mcsky{CK, {bits(0, 12), 0}, {13, 0}, bits(4, 11), 31, 31, false, 0, 4};
 constexpr Machine Mcskyfp{CK, {bits(0, 12) & ~bit(8), 0}, {12, 0}, bits(4, 11), 31, 31, false, 0, 4};
+// mips_psp (the numbers are the machine's): $1, $24 and $25 are the emitter's, as $f10 and $f11; $30 is the frame's when sp moves. No register
+// is the moves' own, as with csky.
+constexpr Machine Mmips{MP, {bits(2, 23) | bit(30), bits(FP0, FP0 + 9) | bits(FP0 + 12, FP0 + 31)}, {23, 30}, bits(16, 23) | bit(30) | bits(FP0 + 20, FP0 + 31), 31, 31, false, 0, 4};
+constexpr Machine Mmipsfp{MP, {bits(2, 23), Mmips.regs[1]}, {22, 30}, bits(16, 23) | bits(FP0 + 20, FP0 + 31), 31, 31, false, 0, 4};
 
 enum MOp : uint8_t {
   MMov,        // d = a
@@ -310,7 +354,7 @@ enum MOp : uint8_t {
   MAluMem,     // mem op= a or imm
   MAdd,        // d = a + (b | imm): an addition or an lea
   MShift,      // d = a op (cl | imm)
-  MUn,         // d = op a: neg, not
+  MUn,         // d = op a: neg; alu == Bsf: bsf
   MMulImm,     // d = (a | mem) * imm
   MExt,        // d = extended a (size, sign)
   MDiv,        // rax, rdx = a / (b | mem)
@@ -322,7 +366,9 @@ enum MOp : uint8_t {
   MCvt,        // d = converted a or mem
   MSqrt,
   MFpw,        // csky: d = alu (a FpOp) of a and b
-  MCall, MXadd, MCmpxchg,
+  MCall,
+  MXadd,       // d = [mem], which gets a added (x64: tied); a64, r64: cc 1: d = [mem] of size bytes, 2: [mem] = a
+  MCmpxchg,    // d = [mem], which becomes b if it is a
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
   MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
@@ -362,7 +408,7 @@ struct MIns {
   bool bmem = false, amem = false;   // b, or a, may be a spill slot
   bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
   bool fp = false, afp = false;
-  uint8_t mod = 0;               // Mod
+  uint8_t mod = 0;               // Mod; r64: MVec: the lanes, of a load or store of 16 bytes or less: the bytes of one (0: 8)
   bool inv = false;              // a64: and, or, xor of the inverted b
   bool vol = false;              // MLoad: a volatile one, which is no half of a pair
   int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
@@ -406,6 +452,7 @@ struct MBlk {
   int32_t eh = -1, pad = -1;     // as in Blk
   std::vector<int32_t> tab, pred;
   int32_t depth = 0, loop = -1;
+  bool wide = false, zero = false;    // as in Blk
   bool cold = false, split = false;   // split: made for the moves of an edge
 };
 
@@ -430,6 +477,7 @@ struct MFn {
   RegSet used = 0;
   bool hascall = false;
   bool dynamic = false;          // rsp moves (MAlloca)
+  bool vector = false;           // r64: it has values in vector registers
   bool twice = false;            // it calls a function that returns twice
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;

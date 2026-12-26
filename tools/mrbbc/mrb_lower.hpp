@@ -116,6 +116,10 @@ struct LowerOptions {
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
+  // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
+  // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
+  bool jump_thread = true;
+  bool cmp_direct = true;
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;
@@ -145,6 +149,10 @@ struct LowerOptions {
   // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
   // default; --no-type-flow disables it.
   bool type_flow = true;
+  bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
+  // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
+  // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
+  bool fast_entry = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;

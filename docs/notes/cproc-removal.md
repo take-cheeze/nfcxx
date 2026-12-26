@@ -8,7 +8,7 @@ State as of the PRs named below (#976, #977, #980-#983, #989, #992 and the QBE `
 
 ## What is deleted at the end
 
-- `3rd/cproc` and the cproc part of `scripts/setup-qbe.sh` (QBE is still built there).
+- `3rd/cproc` and the cproc part of `scripts/setup-qbe.sh` (QBE went later, with the script: [pathb-cg.md](pathb-cg.md)).
 - `scripts/qbe-cc`, `scripts/qbe-prep`, `tools/qbe-prep/`, `scripts/qbe-try`, `scripts/qbe-file-check.sh`, `scripts/cil-cc.rb` (a wrapper of `qbe-cc`).
 - The cproc patches (`scripts/cproc-*.patch`): removed; nothing applied them, they only described commits of the cproc fork.
 - The workarounds that exist only for cproc: `scripts/quickjs-cproc.patch`, `scripts/lua-cxx-novolatile.patch`,

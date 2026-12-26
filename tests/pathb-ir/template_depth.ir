@@ -1,0 +1,1710 @@
+(ir-module "template_depth.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "_ZN3SumILi0EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 0))))
+(global "_ZN3SumILi850EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 850))))
+(global "_ZN3SumILi849EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 849))))
+(global "_ZN3SumILi848EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 848))))
+(global "_ZN3SumILi847EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 847))))
+(global "_ZN3SumILi846EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 846))))
+(global "_ZN3SumILi845EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 845))))
+(global "_ZN3SumILi844EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 844))))
+(global "_ZN3SumILi843EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 843))))
+(global "_ZN3SumILi842EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 842))))
+(global "_ZN3SumILi841EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 841))))
+(global "_ZN3SumILi840EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 840))))
+(global "_ZN3SumILi839EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 839))))
+(global "_ZN3SumILi838EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 838))))
+(global "_ZN3SumILi837EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 837))))
+(global "_ZN3SumILi836EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 836))))
+(global "_ZN3SumILi835EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 835))))
+(global "_ZN3SumILi834EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 834))))
+(global "_ZN3SumILi833EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 833))))
+(global "_ZN3SumILi832EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 832))))
+(global "_ZN3SumILi831EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 831))))
+(global "_ZN3SumILi830EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 830))))
+(global "_ZN3SumILi829EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 829))))
+(global "_ZN3SumILi828EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 828))))
+(global "_ZN3SumILi827EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 827))))
+(global "_ZN3SumILi826EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 826))))
+(global "_ZN3SumILi825EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 825))))
+(global "_ZN3SumILi824EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 824))))
+(global "_ZN3SumILi823EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 823))))
+(global "_ZN3SumILi822EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 822))))
+(global "_ZN3SumILi821EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 821))))
+(global "_ZN3SumILi820EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 820))))
+(global "_ZN3SumILi819EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 819))))
+(global "_ZN3SumILi818EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 818))))
+(global "_ZN3SumILi817EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 817))))
+(global "_ZN3SumILi816EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 816))))
+(global "_ZN3SumILi815EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 815))))
+(global "_ZN3SumILi814EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 814))))
+(global "_ZN3SumILi813EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 813))))
+(global "_ZN3SumILi812EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 812))))
+(global "_ZN3SumILi811EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 811))))
+(global "_ZN3SumILi810EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 810))))
+(global "_ZN3SumILi809EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 809))))
+(global "_ZN3SumILi808EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 808))))
+(global "_ZN3SumILi807EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 807))))
+(global "_ZN3SumILi806EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 806))))
+(global "_ZN3SumILi805EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 805))))
+(global "_ZN3SumILi804EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 804))))
+(global "_ZN3SumILi803EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 803))))
+(global "_ZN3SumILi802EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 802))))
+(global "_ZN3SumILi801EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 801))))
+(global "_ZN3SumILi800EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 800))))
+(global "_ZN3SumILi799EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 799))))
+(global "_ZN3SumILi798EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 798))))
+(global "_ZN3SumILi797EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 797))))
+(global "_ZN3SumILi796EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 796))))
+(global "_ZN3SumILi795EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 795))))
+(global "_ZN3SumILi794EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 794))))
+(global "_ZN3SumILi793EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 793))))
+(global "_ZN3SumILi792EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 792))))
+(global "_ZN3SumILi791EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 791))))
+(global "_ZN3SumILi790EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 790))))
+(global "_ZN3SumILi789EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 789))))
+(global "_ZN3SumILi788EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 788))))
+(global "_ZN3SumILi787EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 787))))
+(global "_ZN3SumILi786EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 786))))
+(global "_ZN3SumILi785EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 785))))
+(global "_ZN3SumILi784EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 784))))
+(global "_ZN3SumILi783EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 783))))
+(global "_ZN3SumILi782EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 782))))
+(global "_ZN3SumILi781EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 781))))
+(global "_ZN3SumILi780EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 780))))
+(global "_ZN3SumILi779EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 779))))
+(global "_ZN3SumILi778EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 778))))
+(global "_ZN3SumILi777EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 777))))
+(global "_ZN3SumILi776EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 776))))
+(global "_ZN3SumILi775EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 775))))
+(global "_ZN3SumILi774EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 774))))
+(global "_ZN3SumILi773EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 773))))
+(global "_ZN3SumILi772EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 772))))
+(global "_ZN3SumILi771EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 771))))
+(global "_ZN3SumILi770EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 770))))
+(global "_ZN3SumILi769EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 769))))
+(global "_ZN3SumILi768EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 768))))
+(global "_ZN3SumILi767EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 767))))
+(global "_ZN3SumILi766EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 766))))
+(global "_ZN3SumILi765EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 765))))
+(global "_ZN3SumILi764EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 764))))
+(global "_ZN3SumILi763EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 763))))
+(global "_ZN3SumILi762EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 762))))
+(global "_ZN3SumILi761EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 761))))
+(global "_ZN3SumILi760EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 760))))
+(global "_ZN3SumILi759EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 759))))
+(global "_ZN3SumILi758EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 758))))
+(global "_ZN3SumILi757EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 757))))
+(global "_ZN3SumILi756EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 756))))
+(global "_ZN3SumILi755EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 755))))
+(global "_ZN3SumILi754EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 754))))
+(global "_ZN3SumILi753EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 753))))
+(global "_ZN3SumILi752EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 752))))
+(global "_ZN3SumILi751EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 751))))
+(global "_ZN3SumILi750EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 750))))
+(global "_ZN3SumILi749EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 749))))
+(global "_ZN3SumILi748EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 748))))
+(global "_ZN3SumILi747EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 747))))
+(global "_ZN3SumILi746EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 746))))
+(global "_ZN3SumILi745EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 745))))
+(global "_ZN3SumILi744EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 744))))
+(global "_ZN3SumILi743EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 743))))
+(global "_ZN3SumILi742EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 742))))
+(global "_ZN3SumILi741EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 741))))
+(global "_ZN3SumILi740EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 740))))
+(global "_ZN3SumILi739EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 739))))
+(global "_ZN3SumILi738EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 738))))
+(global "_ZN3SumILi737EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 737))))
+(global "_ZN3SumILi736EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 736))))
+(global "_ZN3SumILi735EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 735))))
+(global "_ZN3SumILi734EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 734))))
+(global "_ZN3SumILi733EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 733))))
+(global "_ZN3SumILi732EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 732))))
+(global "_ZN3SumILi731EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 731))))
+(global "_ZN3SumILi730EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 730))))
+(global "_ZN3SumILi729EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 729))))
+(global "_ZN3SumILi728EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 728))))
+(global "_ZN3SumILi727EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 727))))
+(global "_ZN3SumILi726EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 726))))
+(global "_ZN3SumILi725EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 725))))
+(global "_ZN3SumILi724EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 724))))
+(global "_ZN3SumILi723EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 723))))
+(global "_ZN3SumILi722EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 722))))
+(global "_ZN3SumILi721EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 721))))
+(global "_ZN3SumILi720EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 720))))
+(global "_ZN3SumILi719EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 719))))
+(global "_ZN3SumILi718EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 718))))
+(global "_ZN3SumILi717EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 717))))
+(global "_ZN3SumILi716EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 716))))
+(global "_ZN3SumILi715EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 715))))
+(global "_ZN3SumILi714EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 714))))
+(global "_ZN3SumILi713EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 713))))
+(global "_ZN3SumILi712EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 712))))
+(global "_ZN3SumILi711EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 711))))
+(global "_ZN3SumILi710EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 710))))
+(global "_ZN3SumILi709EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 709))))
+(global "_ZN3SumILi708EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 708))))
+(global "_ZN3SumILi707EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 707))))
+(global "_ZN3SumILi706EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 706))))
+(global "_ZN3SumILi705EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 705))))
+(global "_ZN3SumILi704EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 704))))
+(global "_ZN3SumILi703EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 703))))
+(global "_ZN3SumILi702EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 702))))
+(global "_ZN3SumILi701EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 701))))
+(global "_ZN3SumILi700EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 700))))
+(global "_ZN3SumILi699EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 699))))
+(global "_ZN3SumILi698EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 698))))
+(global "_ZN3SumILi697EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 697))))
+(global "_ZN3SumILi696EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 696))))
+(global "_ZN3SumILi695EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 695))))
+(global "_ZN3SumILi694EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 694))))
+(global "_ZN3SumILi693EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 693))))
+(global "_ZN3SumILi692EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 692))))
+(global "_ZN3SumILi691EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 691))))
+(global "_ZN3SumILi690EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 690))))
+(global "_ZN3SumILi689EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 689))))
+(global "_ZN3SumILi688EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 688))))
+(global "_ZN3SumILi687EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 687))))
+(global "_ZN3SumILi686EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 686))))
+(global "_ZN3SumILi685EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 685))))
+(global "_ZN3SumILi684EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 684))))
+(global "_ZN3SumILi683EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 683))))
+(global "_ZN3SumILi682EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 682))))
+(global "_ZN3SumILi681EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 681))))
+(global "_ZN3SumILi680EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 680))))
+(global "_ZN3SumILi679EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 679))))
+(global "_ZN3SumILi678EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 678))))
+(global "_ZN3SumILi677EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 677))))
+(global "_ZN3SumILi676EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 676))))
+(global "_ZN3SumILi675EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 675))))
+(global "_ZN3SumILi674EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 674))))
+(global "_ZN3SumILi673EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 673))))
+(global "_ZN3SumILi672EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 672))))
+(global "_ZN3SumILi671EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 671))))
+(global "_ZN3SumILi670EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 670))))
+(global "_ZN3SumILi669EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 669))))
+(global "_ZN3SumILi668EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 668))))
+(global "_ZN3SumILi667EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 667))))
+(global "_ZN3SumILi666EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 666))))
+(global "_ZN3SumILi665EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 665))))
+(global "_ZN3SumILi664EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 664))))
+(global "_ZN3SumILi663EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 663))))
+(global "_ZN3SumILi662EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 662))))
+(global "_ZN3SumILi661EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 661))))
+(global "_ZN3SumILi660EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 660))))
+(global "_ZN3SumILi659EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 659))))
+(global "_ZN3SumILi658EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 658))))
+(global "_ZN3SumILi657EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 657))))
+(global "_ZN3SumILi656EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 656))))
+(global "_ZN3SumILi655EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 655))))
+(global "_ZN3SumILi654EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 654))))
+(global "_ZN3SumILi653EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 653))))
+(global "_ZN3SumILi652EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 652))))
+(global "_ZN3SumILi651EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 651))))
+(global "_ZN3SumILi650EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 650))))
+(global "_ZN3SumILi649EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 649))))
+(global "_ZN3SumILi648EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 648))))
+(global "_ZN3SumILi647EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 647))))
+(global "_ZN3SumILi646EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 646))))
+(global "_ZN3SumILi645EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 645))))
+(global "_ZN3SumILi644EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 644))))
+(global "_ZN3SumILi643EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 643))))
+(global "_ZN3SumILi642EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 642))))
+(global "_ZN3SumILi641EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 641))))
+(global "_ZN3SumILi640EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 640))))
+(global "_ZN3SumILi639EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 639))))
+(global "_ZN3SumILi638EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 638))))
+(global "_ZN3SumILi637EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 637))))
+(global "_ZN3SumILi636EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 636))))
+(global "_ZN3SumILi635EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 635))))
+(global "_ZN3SumILi634EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 634))))
+(global "_ZN3SumILi633EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 633))))
+(global "_ZN3SumILi632EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 632))))
+(global "_ZN3SumILi631EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 631))))
+(global "_ZN3SumILi630EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 630))))
+(global "_ZN3SumILi629EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 629))))
+(global "_ZN3SumILi628EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 628))))
+(global "_ZN3SumILi627EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 627))))
+(global "_ZN3SumILi626EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 626))))
+(global "_ZN3SumILi625EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 625))))
+(global "_ZN3SumILi624EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 624))))
+(global "_ZN3SumILi623EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 623))))
+(global "_ZN3SumILi622EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 622))))
+(global "_ZN3SumILi621EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 621))))
+(global "_ZN3SumILi620EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 620))))
+(global "_ZN3SumILi619EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 619))))
+(global "_ZN3SumILi618EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 618))))
+(global "_ZN3SumILi617EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 617))))
+(global "_ZN3SumILi616EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 616))))
+(global "_ZN3SumILi615EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 615))))
+(global "_ZN3SumILi614EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 614))))
+(global "_ZN3SumILi613EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 613))))
+(global "_ZN3SumILi612EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 612))))
+(global "_ZN3SumILi611EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 611))))
+(global "_ZN3SumILi610EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 610))))
+(global "_ZN3SumILi609EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 609))))
+(global "_ZN3SumILi608EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 608))))
+(global "_ZN3SumILi607EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 607))))
+(global "_ZN3SumILi606EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 606))))
+(global "_ZN3SumILi605EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 605))))
+(global "_ZN3SumILi604EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 604))))
+(global "_ZN3SumILi603EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 603))))
+(global "_ZN3SumILi602EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 602))))
+(global "_ZN3SumILi601EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 601))))
+(global "_ZN3SumILi600EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 600))))
+(global "_ZN3SumILi599EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 599))))
+(global "_ZN3SumILi598EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 598))))
+(global "_ZN3SumILi597EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 597))))
+(global "_ZN3SumILi596EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 596))))
+(global "_ZN3SumILi595EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 595))))
+(global "_ZN3SumILi594EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 594))))
+(global "_ZN3SumILi593EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 593))))
+(global "_ZN3SumILi592EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 592))))
+(global "_ZN3SumILi591EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 591))))
+(global "_ZN3SumILi590EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 590))))
+(global "_ZN3SumILi589EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 589))))
+(global "_ZN3SumILi588EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 588))))
+(global "_ZN3SumILi587EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 587))))
+(global "_ZN3SumILi586EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 586))))
+(global "_ZN3SumILi585EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 585))))
+(global "_ZN3SumILi584EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 584))))
+(global "_ZN3SumILi583EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 583))))
+(global "_ZN3SumILi582EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 582))))
+(global "_ZN3SumILi581EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 581))))
+(global "_ZN3SumILi580EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 580))))
+(global "_ZN3SumILi579EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 579))))
+(global "_ZN3SumILi578EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 578))))
+(global "_ZN3SumILi577EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 577))))
+(global "_ZN3SumILi576EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 576))))
+(global "_ZN3SumILi575EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 575))))
+(global "_ZN3SumILi574EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 574))))
+(global "_ZN3SumILi573EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 573))))
+(global "_ZN3SumILi572EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 572))))
+(global "_ZN3SumILi571EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 571))))
+(global "_ZN3SumILi570EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 570))))
+(global "_ZN3SumILi569EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 569))))
+(global "_ZN3SumILi568EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 568))))
+(global "_ZN3SumILi567EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 567))))
+(global "_ZN3SumILi566EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 566))))
+(global "_ZN3SumILi565EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 565))))
+(global "_ZN3SumILi564EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 564))))
+(global "_ZN3SumILi563EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 563))))
+(global "_ZN3SumILi562EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 562))))
+(global "_ZN3SumILi561EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 561))))
+(global "_ZN3SumILi560EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 560))))
+(global "_ZN3SumILi559EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 559))))
+(global "_ZN3SumILi558EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 558))))
+(global "_ZN3SumILi557EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 557))))
+(global "_ZN3SumILi556EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 556))))
+(global "_ZN3SumILi555EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 555))))
+(global "_ZN3SumILi554EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 554))))
+(global "_ZN3SumILi553EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 553))))
+(global "_ZN3SumILi552EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 552))))
+(global "_ZN3SumILi551EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 551))))
+(global "_ZN3SumILi550EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 550))))
+(global "_ZN3SumILi549EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 549))))
+(global "_ZN3SumILi548EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 548))))
+(global "_ZN3SumILi547EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 547))))
+(global "_ZN3SumILi546EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 546))))
+(global "_ZN3SumILi545EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 545))))
+(global "_ZN3SumILi544EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 544))))
+(global "_ZN3SumILi543EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 543))))
+(global "_ZN3SumILi542EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 542))))
+(global "_ZN3SumILi541EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 541))))
+(global "_ZN3SumILi540EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 540))))
+(global "_ZN3SumILi539EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 539))))
+(global "_ZN3SumILi538EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 538))))
+(global "_ZN3SumILi537EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 537))))
+(global "_ZN3SumILi536EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 536))))
+(global "_ZN3SumILi535EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 535))))
+(global "_ZN3SumILi534EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 534))))
+(global "_ZN3SumILi533EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 533))))
+(global "_ZN3SumILi532EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 532))))
+(global "_ZN3SumILi531EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 531))))
+(global "_ZN3SumILi530EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 530))))
+(global "_ZN3SumILi529EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 529))))
+(global "_ZN3SumILi528EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 528))))
+(global "_ZN3SumILi527EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 527))))
+(global "_ZN3SumILi526EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 526))))
+(global "_ZN3SumILi525EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 525))))
+(global "_ZN3SumILi524EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 524))))
+(global "_ZN3SumILi523EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 523))))
+(global "_ZN3SumILi522EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 522))))
+(global "_ZN3SumILi521EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 521))))
+(global "_ZN3SumILi520EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 520))))
+(global "_ZN3SumILi519EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 519))))
+(global "_ZN3SumILi518EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 518))))
+(global "_ZN3SumILi517EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 517))))
+(global "_ZN3SumILi516EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 516))))
+(global "_ZN3SumILi515EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 515))))
+(global "_ZN3SumILi514EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 514))))
+(global "_ZN3SumILi513EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 513))))
+(global "_ZN3SumILi512EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 512))))
+(global "_ZN3SumILi511EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 511))))
+(global "_ZN3SumILi510EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 510))))
+(global "_ZN3SumILi509EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 509))))
+(global "_ZN3SumILi508EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 508))))
+(global "_ZN3SumILi507EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 507))))
+(global "_ZN3SumILi506EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 506))))
+(global "_ZN3SumILi505EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 505))))
+(global "_ZN3SumILi504EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 504))))
+(global "_ZN3SumILi503EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 503))))
+(global "_ZN3SumILi502EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 502))))
+(global "_ZN3SumILi501EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 501))))
+(global "_ZN3SumILi500EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 500))))
+(global "_ZN3SumILi499EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 499))))
+(global "_ZN3SumILi498EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 498))))
+(global "_ZN3SumILi497EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 497))))
+(global "_ZN3SumILi496EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 496))))
+(global "_ZN3SumILi495EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 495))))
+(global "_ZN3SumILi494EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 494))))
+(global "_ZN3SumILi493EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 493))))
+(global "_ZN3SumILi492EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 492))))
+(global "_ZN3SumILi491EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 491))))
+(global "_ZN3SumILi490EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 490))))
+(global "_ZN3SumILi489EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 489))))
+(global "_ZN3SumILi488EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 488))))
+(global "_ZN3SumILi487EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 487))))
+(global "_ZN3SumILi486EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 486))))
+(global "_ZN3SumILi485EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 485))))
+(global "_ZN3SumILi484EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 484))))
+(global "_ZN3SumILi483EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 483))))
+(global "_ZN3SumILi482EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 482))))
+(global "_ZN3SumILi481EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 481))))
+(global "_ZN3SumILi480EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 480))))
+(global "_ZN3SumILi479EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 479))))
+(global "_ZN3SumILi478EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 478))))
+(global "_ZN3SumILi477EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 477))))
+(global "_ZN3SumILi476EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 476))))
+(global "_ZN3SumILi475EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 475))))
+(global "_ZN3SumILi474EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 474))))
+(global "_ZN3SumILi473EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 473))))
+(global "_ZN3SumILi472EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 472))))
+(global "_ZN3SumILi471EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 471))))
+(global "_ZN3SumILi470EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 470))))
+(global "_ZN3SumILi469EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 469))))
+(global "_ZN3SumILi468EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 468))))
+(global "_ZN3SumILi467EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 467))))
+(global "_ZN3SumILi466EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 466))))
+(global "_ZN3SumILi465EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 465))))
+(global "_ZN3SumILi464EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 464))))
+(global "_ZN3SumILi463EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 463))))
+(global "_ZN3SumILi462EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 462))))
+(global "_ZN3SumILi461EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 461))))
+(global "_ZN3SumILi460EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 460))))
+(global "_ZN3SumILi459EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 459))))
+(global "_ZN3SumILi458EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 458))))
+(global "_ZN3SumILi457EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 457))))
+(global "_ZN3SumILi456EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 456))))
+(global "_ZN3SumILi455EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 455))))
+(global "_ZN3SumILi454EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 454))))
+(global "_ZN3SumILi453EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 453))))
+(global "_ZN3SumILi452EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 452))))
+(global "_ZN3SumILi451EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 451))))
+(global "_ZN3SumILi450EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 450))))
+(global "_ZN3SumILi449EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 449))))
+(global "_ZN3SumILi448EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 448))))
+(global "_ZN3SumILi447EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 447))))
+(global "_ZN3SumILi446EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 446))))
+(global "_ZN3SumILi445EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 445))))
+(global "_ZN3SumILi444EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 444))))
+(global "_ZN3SumILi443EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 443))))
+(global "_ZN3SumILi442EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 442))))
+(global "_ZN3SumILi441EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 441))))
+(global "_ZN3SumILi440EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 440))))
+(global "_ZN3SumILi439EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 439))))
+(global "_ZN3SumILi438EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 438))))
+(global "_ZN3SumILi437EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 437))))
+(global "_ZN3SumILi436EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 436))))
+(global "_ZN3SumILi435EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 435))))
+(global "_ZN3SumILi434EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 434))))
+(global "_ZN3SumILi433EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 433))))
+(global "_ZN3SumILi432EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 432))))
+(global "_ZN3SumILi431EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 431))))
+(global "_ZN3SumILi430EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 430))))
+(global "_ZN3SumILi429EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 429))))
+(global "_ZN3SumILi428EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 428))))
+(global "_ZN3SumILi427EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 427))))
+(global "_ZN3SumILi426EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 426))))
+(global "_ZN3SumILi425EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 425))))
+(global "_ZN3SumILi424EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 424))))
+(global "_ZN3SumILi423EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 423))))
+(global "_ZN3SumILi422EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 422))))
+(global "_ZN3SumILi421EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 421))))
+(global "_ZN3SumILi420EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 420))))
+(global "_ZN3SumILi419EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 419))))
+(global "_ZN3SumILi418EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 418))))
+(global "_ZN3SumILi417EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 417))))
+(global "_ZN3SumILi416EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 416))))
+(global "_ZN3SumILi415EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 415))))
+(global "_ZN3SumILi414EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 414))))
+(global "_ZN3SumILi413EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 413))))
+(global "_ZN3SumILi412EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 412))))
+(global "_ZN3SumILi411EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 411))))
+(global "_ZN3SumILi410EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 410))))
+(global "_ZN3SumILi409EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 409))))
+(global "_ZN3SumILi408EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 408))))
+(global "_ZN3SumILi407EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 407))))
+(global "_ZN3SumILi406EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 406))))
+(global "_ZN3SumILi405EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 405))))
+(global "_ZN3SumILi404EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 404))))
+(global "_ZN3SumILi403EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 403))))
+(global "_ZN3SumILi402EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 402))))
+(global "_ZN3SumILi401EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 401))))
+(global "_ZN3SumILi400EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 400))))
+(global "_ZN3SumILi399EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 399))))
+(global "_ZN3SumILi398EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 398))))
+(global "_ZN3SumILi397EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 397))))
+(global "_ZN3SumILi396EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 396))))
+(global "_ZN3SumILi395EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 395))))
+(global "_ZN3SumILi394EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 394))))
+(global "_ZN3SumILi393EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 393))))
+(global "_ZN3SumILi392EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 392))))
+(global "_ZN3SumILi391EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 391))))
+(global "_ZN3SumILi390EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 390))))
+(global "_ZN3SumILi389EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 389))))
+(global "_ZN3SumILi388EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 388))))
+(global "_ZN3SumILi387EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 387))))
+(global "_ZN3SumILi386EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 386))))
+(global "_ZN3SumILi385EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 385))))
+(global "_ZN3SumILi384EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 384))))
+(global "_ZN3SumILi383EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 383))))
+(global "_ZN3SumILi382EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 382))))
+(global "_ZN3SumILi381EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 381))))
+(global "_ZN3SumILi380EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 380))))
+(global "_ZN3SumILi379EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 379))))
+(global "_ZN3SumILi378EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 378))))
+(global "_ZN3SumILi377EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 377))))
+(global "_ZN3SumILi376EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 376))))
+(global "_ZN3SumILi375EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 375))))
+(global "_ZN3SumILi374EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 374))))
+(global "_ZN3SumILi373EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 373))))
+(global "_ZN3SumILi372EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 372))))
+(global "_ZN3SumILi371EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 371))))
+(global "_ZN3SumILi370EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 370))))
+(global "_ZN3SumILi369EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 369))))
+(global "_ZN3SumILi368EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 368))))
+(global "_ZN3SumILi367EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 367))))
+(global "_ZN3SumILi366EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 366))))
+(global "_ZN3SumILi365EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 365))))
+(global "_ZN3SumILi364EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 364))))
+(global "_ZN3SumILi363EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 363))))
+(global "_ZN3SumILi362EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 362))))
+(global "_ZN3SumILi361EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 361))))
+(global "_ZN3SumILi360EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 360))))
+(global "_ZN3SumILi359EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 359))))
+(global "_ZN3SumILi358EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 358))))
+(global "_ZN3SumILi357EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 357))))
+(global "_ZN3SumILi356EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 356))))
+(global "_ZN3SumILi355EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 355))))
+(global "_ZN3SumILi354EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 354))))
+(global "_ZN3SumILi353EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 353))))
+(global "_ZN3SumILi352EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 352))))
+(global "_ZN3SumILi351EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 351))))
+(global "_ZN3SumILi350EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 350))))
+(global "_ZN3SumILi349EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 349))))
+(global "_ZN3SumILi348EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 348))))
+(global "_ZN3SumILi347EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 347))))
+(global "_ZN3SumILi346EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 346))))
+(global "_ZN3SumILi345EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 345))))
+(global "_ZN3SumILi344EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 344))))
+(global "_ZN3SumILi343EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 343))))
+(global "_ZN3SumILi342EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 342))))
+(global "_ZN3SumILi341EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 341))))
+(global "_ZN3SumILi340EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 340))))
+(global "_ZN3SumILi339EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 339))))
+(global "_ZN3SumILi338EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 338))))
+(global "_ZN3SumILi337EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 337))))
+(global "_ZN3SumILi336EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 336))))
+(global "_ZN3SumILi335EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 335))))
+(global "_ZN3SumILi334EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 334))))
+(global "_ZN3SumILi333EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 333))))
+(global "_ZN3SumILi332EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 332))))
+(global "_ZN3SumILi331EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 331))))
+(global "_ZN3SumILi330EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 330))))
+(global "_ZN3SumILi329EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 329))))
+(global "_ZN3SumILi328EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 328))))
+(global "_ZN3SumILi327EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 327))))
+(global "_ZN3SumILi326EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 326))))
+(global "_ZN3SumILi325EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 325))))
+(global "_ZN3SumILi324EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 324))))
+(global "_ZN3SumILi323EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 323))))
+(global "_ZN3SumILi322EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 322))))
+(global "_ZN3SumILi321EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 321))))
+(global "_ZN3SumILi320EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 320))))
+(global "_ZN3SumILi319EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 319))))
+(global "_ZN3SumILi318EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 318))))
+(global "_ZN3SumILi317EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 317))))
+(global "_ZN3SumILi316EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 316))))
+(global "_ZN3SumILi315EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 315))))
+(global "_ZN3SumILi314EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 314))))
+(global "_ZN3SumILi313EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 313))))
+(global "_ZN3SumILi312EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 312))))
+(global "_ZN3SumILi311EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 311))))
+(global "_ZN3SumILi310EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 310))))
+(global "_ZN3SumILi309EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 309))))
+(global "_ZN3SumILi308EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 308))))
+(global "_ZN3SumILi307EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 307))))
+(global "_ZN3SumILi306EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 306))))
+(global "_ZN3SumILi305EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 305))))
+(global "_ZN3SumILi304EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 304))))
+(global "_ZN3SumILi303EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 303))))
+(global "_ZN3SumILi302EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 302))))
+(global "_ZN3SumILi301EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 301))))
+(global "_ZN3SumILi300EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 300))))
+(global "_ZN3SumILi299EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 299))))
+(global "_ZN3SumILi298EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 298))))
+(global "_ZN3SumILi297EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 297))))
+(global "_ZN3SumILi296EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 296))))
+(global "_ZN3SumILi295EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 295))))
+(global "_ZN3SumILi294EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 294))))
+(global "_ZN3SumILi293EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 293))))
+(global "_ZN3SumILi292EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 292))))
+(global "_ZN3SumILi291EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 291))))
+(global "_ZN3SumILi290EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 290))))
+(global "_ZN3SumILi289EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 289))))
+(global "_ZN3SumILi288EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 288))))
+(global "_ZN3SumILi287EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 287))))
+(global "_ZN3SumILi286EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 286))))
+(global "_ZN3SumILi285EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 285))))
+(global "_ZN3SumILi284EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 284))))
+(global "_ZN3SumILi283EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 283))))
+(global "_ZN3SumILi282EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 282))))
+(global "_ZN3SumILi281EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 281))))
+(global "_ZN3SumILi280EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 280))))
+(global "_ZN3SumILi279EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 279))))
+(global "_ZN3SumILi278EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 278))))
+(global "_ZN3SumILi277EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 277))))
+(global "_ZN3SumILi276EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 276))))
+(global "_ZN3SumILi275EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 275))))
+(global "_ZN3SumILi274EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 274))))
+(global "_ZN3SumILi273EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 273))))
+(global "_ZN3SumILi272EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 272))))
+(global "_ZN3SumILi271EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 271))))
+(global "_ZN3SumILi270EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 270))))
+(global "_ZN3SumILi269EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 269))))
+(global "_ZN3SumILi268EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 268))))
+(global "_ZN3SumILi267EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 267))))
+(global "_ZN3SumILi266EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 266))))
+(global "_ZN3SumILi265EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 265))))
+(global "_ZN3SumILi264EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 264))))
+(global "_ZN3SumILi263EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 263))))
+(global "_ZN3SumILi262EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 262))))
+(global "_ZN3SumILi261EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 261))))
+(global "_ZN3SumILi260EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 260))))
+(global "_ZN3SumILi259EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 259))))
+(global "_ZN3SumILi258EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 258))))
+(global "_ZN3SumILi257EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 257))))
+(global "_ZN3SumILi256EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 256))))
+(global "_ZN3SumILi255EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 255))))
+(global "_ZN3SumILi254EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 254))))
+(global "_ZN3SumILi253EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 253))))
+(global "_ZN3SumILi252EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 252))))
+(global "_ZN3SumILi251EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 251))))
+(global "_ZN3SumILi250EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 250))))
+(global "_ZN3SumILi249EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 249))))
+(global "_ZN3SumILi248EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 248))))
+(global "_ZN3SumILi247EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 247))))
+(global "_ZN3SumILi246EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 246))))
+(global "_ZN3SumILi245EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 245))))
+(global "_ZN3SumILi244EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 244))))
+(global "_ZN3SumILi243EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 243))))
+(global "_ZN3SumILi242EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 242))))
+(global "_ZN3SumILi241EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 241))))
+(global "_ZN3SumILi240EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 240))))
+(global "_ZN3SumILi239EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 239))))
+(global "_ZN3SumILi238EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 238))))
+(global "_ZN3SumILi237EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 237))))
+(global "_ZN3SumILi236EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 236))))
+(global "_ZN3SumILi235EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 235))))
+(global "_ZN3SumILi234EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 234))))
+(global "_ZN3SumILi233EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 233))))
+(global "_ZN3SumILi232EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 232))))
+(global "_ZN3SumILi231EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 231))))
+(global "_ZN3SumILi230EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 230))))
+(global "_ZN3SumILi229EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 229))))
+(global "_ZN3SumILi228EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 228))))
+(global "_ZN3SumILi227EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 227))))
+(global "_ZN3SumILi226EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 226))))
+(global "_ZN3SumILi225EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 225))))
+(global "_ZN3SumILi224EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 224))))
+(global "_ZN3SumILi223EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 223))))
+(global "_ZN3SumILi222EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 222))))
+(global "_ZN3SumILi221EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 221))))
+(global "_ZN3SumILi220EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 220))))
+(global "_ZN3SumILi219EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 219))))
+(global "_ZN3SumILi218EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 218))))
+(global "_ZN3SumILi217EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 217))))
+(global "_ZN3SumILi216EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 216))))
+(global "_ZN3SumILi215EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 215))))
+(global "_ZN3SumILi214EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 214))))
+(global "_ZN3SumILi213EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 213))))
+(global "_ZN3SumILi212EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 212))))
+(global "_ZN3SumILi211EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 211))))
+(global "_ZN3SumILi210EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 210))))
+(global "_ZN3SumILi209EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 209))))
+(global "_ZN3SumILi208EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 208))))
+(global "_ZN3SumILi207EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 207))))
+(global "_ZN3SumILi206EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 206))))
+(global "_ZN3SumILi205EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 205))))
+(global "_ZN3SumILi204EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 204))))
+(global "_ZN3SumILi203EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 203))))
+(global "_ZN3SumILi202EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 202))))
+(global "_ZN3SumILi201EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 201))))
+(global "_ZN3SumILi200EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 200))))
+(global "_ZN3SumILi199EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 199))))
+(global "_ZN3SumILi198EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 198))))
+(global "_ZN3SumILi197EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 197))))
+(global "_ZN3SumILi196EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 196))))
+(global "_ZN3SumILi195EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 195))))
+(global "_ZN3SumILi194EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 194))))
+(global "_ZN3SumILi193EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 193))))
+(global "_ZN3SumILi192EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 192))))
+(global "_ZN3SumILi191EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 191))))
+(global "_ZN3SumILi190EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 190))))
+(global "_ZN3SumILi189EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 189))))
+(global "_ZN3SumILi188EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 188))))
+(global "_ZN3SumILi187EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 187))))
+(global "_ZN3SumILi186EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 186))))
+(global "_ZN3SumILi185EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 185))))
+(global "_ZN3SumILi184EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 184))))
+(global "_ZN3SumILi183EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 183))))
+(global "_ZN3SumILi182EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 182))))
+(global "_ZN3SumILi181EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 181))))
+(global "_ZN3SumILi180EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 180))))
+(global "_ZN3SumILi179EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 179))))
+(global "_ZN3SumILi178EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 178))))
+(global "_ZN3SumILi177EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 177))))
+(global "_ZN3SumILi176EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 176))))
+(global "_ZN3SumILi175EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 175))))
+(global "_ZN3SumILi174EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 174))))
+(global "_ZN3SumILi173EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 173))))
+(global "_ZN3SumILi172EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 172))))
+(global "_ZN3SumILi171EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 171))))
+(global "_ZN3SumILi170EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 170))))
+(global "_ZN3SumILi169EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 169))))
+(global "_ZN3SumILi168EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 168))))
+(global "_ZN3SumILi167EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 167))))
+(global "_ZN3SumILi166EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 166))))
+(global "_ZN3SumILi165EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 165))))
+(global "_ZN3SumILi164EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 164))))
+(global "_ZN3SumILi163EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 163))))
+(global "_ZN3SumILi162EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 162))))
+(global "_ZN3SumILi161EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 161))))
+(global "_ZN3SumILi160EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 160))))
+(global "_ZN3SumILi159EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 159))))
+(global "_ZN3SumILi158EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 158))))
+(global "_ZN3SumILi157EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 157))))
+(global "_ZN3SumILi156EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 156))))
+(global "_ZN3SumILi155EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 155))))
+(global "_ZN3SumILi154EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 154))))
+(global "_ZN3SumILi153EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 153))))
+(global "_ZN3SumILi152EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 152))))
+(global "_ZN3SumILi151EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 151))))
+(global "_ZN3SumILi150EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 150))))
+(global "_ZN3SumILi149EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 149))))
+(global "_ZN3SumILi148EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 148))))
+(global "_ZN3SumILi147EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 147))))
+(global "_ZN3SumILi146EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 146))))
+(global "_ZN3SumILi145EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 145))))
+(global "_ZN3SumILi144EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 144))))
+(global "_ZN3SumILi143EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 143))))
+(global "_ZN3SumILi142EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 142))))
+(global "_ZN3SumILi141EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 141))))
+(global "_ZN3SumILi140EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 140))))
+(global "_ZN3SumILi139EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 139))))
+(global "_ZN3SumILi138EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 138))))
+(global "_ZN3SumILi137EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 137))))
+(global "_ZN3SumILi136EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 136))))
+(global "_ZN3SumILi135EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 135))))
+(global "_ZN3SumILi134EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 134))))
+(global "_ZN3SumILi133EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 133))))
+(global "_ZN3SumILi132EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 132))))
+(global "_ZN3SumILi131EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 131))))
+(global "_ZN3SumILi130EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 130))))
+(global "_ZN3SumILi129EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 129))))
+(global "_ZN3SumILi128EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 128))))
+(global "_ZN3SumILi127EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 127))))
+(global "_ZN3SumILi126EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 126))))
+(global "_ZN3SumILi125EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 125))))
+(global "_ZN3SumILi124EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 124))))
+(global "_ZN3SumILi123EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 123))))
+(global "_ZN3SumILi122EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 122))))
+(global "_ZN3SumILi121EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 121))))
+(global "_ZN3SumILi120EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 120))))
+(global "_ZN3SumILi119EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 119))))
+(global "_ZN3SumILi118EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 118))))
+(global "_ZN3SumILi117EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 117))))
+(global "_ZN3SumILi116EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 116))))
+(global "_ZN3SumILi115EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 115))))
+(global "_ZN3SumILi114EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 114))))
+(global "_ZN3SumILi113EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 113))))
+(global "_ZN3SumILi112EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 112))))
+(global "_ZN3SumILi111EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 111))))
+(global "_ZN3SumILi110EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 110))))
+(global "_ZN3SumILi109EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 109))))
+(global "_ZN3SumILi108EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 108))))
+(global "_ZN3SumILi107EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 107))))
+(global "_ZN3SumILi106EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 106))))
+(global "_ZN3SumILi105EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 105))))
+(global "_ZN3SumILi104EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 104))))
+(global "_ZN3SumILi103EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 103))))
+(global "_ZN3SumILi102EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 102))))
+(global "_ZN3SumILi101EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 101))))
+(global "_ZN3SumILi100EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 100))))
+(global "_ZN3SumILi99EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 99))))
+(global "_ZN3SumILi98EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 98))))
+(global "_ZN3SumILi97EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 97))))
+(global "_ZN3SumILi96EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 96))))
+(global "_ZN3SumILi95EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 95))))
+(global "_ZN3SumILi94EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 94))))
+(global "_ZN3SumILi93EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 93))))
+(global "_ZN3SumILi92EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 92))))
+(global "_ZN3SumILi91EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 91))))
+(global "_ZN3SumILi90EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 90))))
+(global "_ZN3SumILi89EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 89))))
+(global "_ZN3SumILi88EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 88))))
+(global "_ZN3SumILi87EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 87))))
+(global "_ZN3SumILi86EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 86))))
+(global "_ZN3SumILi85EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 85))))
+(global "_ZN3SumILi84EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 84))))
+(global "_ZN3SumILi83EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 83))))
+(global "_ZN3SumILi82EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 82))))
+(global "_ZN3SumILi81EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 81))))
+(global "_ZN3SumILi80EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 80))))
+(global "_ZN3SumILi79EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 79))))
+(global "_ZN3SumILi78EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 78))))
+(global "_ZN3SumILi77EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 77))))
+(global "_ZN3SumILi76EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 76))))
+(global "_ZN3SumILi75EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 75))))
+(global "_ZN3SumILi74EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 74))))
+(global "_ZN3SumILi73EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 73))))
+(global "_ZN3SumILi72EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 72))))
+(global "_ZN3SumILi71EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 71))))
+(global "_ZN3SumILi70EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 70))))
+(global "_ZN3SumILi69EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 69))))
+(global "_ZN3SumILi68EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 68))))
+(global "_ZN3SumILi67EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 67))))
+(global "_ZN3SumILi66EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 66))))
+(global "_ZN3SumILi65EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 65))))
+(global "_ZN3SumILi64EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 64))))
+(global "_ZN3SumILi63EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 63))))
+(global "_ZN3SumILi62EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 62))))
+(global "_ZN3SumILi61EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 61))))
+(global "_ZN3SumILi60EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 60))))
+(global "_ZN3SumILi59EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 59))))
+(global "_ZN3SumILi58EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 58))))
+(global "_ZN3SumILi57EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 57))))
+(global "_ZN3SumILi56EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 56))))
+(global "_ZN3SumILi55EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 55))))
+(global "_ZN3SumILi54EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 54))))
+(global "_ZN3SumILi53EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 53))))
+(global "_ZN3SumILi52EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 52))))
+(global "_ZN3SumILi51EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 51))))
+(global "_ZN3SumILi50EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 50))))
+(global "_ZN3SumILi49EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 49))))
+(global "_ZN3SumILi48EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 48))))
+(global "_ZN3SumILi47EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 47))))
+(global "_ZN3SumILi46EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 46))))
+(global "_ZN3SumILi45EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 45))))
+(global "_ZN3SumILi44EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 44))))
+(global "_ZN3SumILi43EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 43))))
+(global "_ZN3SumILi42EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 42))))
+(global "_ZN3SumILi41EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 41))))
+(global "_ZN3SumILi40EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 40))))
+(global "_ZN3SumILi39EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 39))))
+(global "_ZN3SumILi38EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 38))))
+(global "_ZN3SumILi37EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 37))))
+(global "_ZN3SumILi36EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 36))))
+(global "_ZN3SumILi35EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 35))))
+(global "_ZN3SumILi34EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 34))))
+(global "_ZN3SumILi33EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 33))))
+(global "_ZN3SumILi32EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 32))))
+(global "_ZN3SumILi31EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 31))))
+(global "_ZN3SumILi30EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 30))))
+(global "_ZN3SumILi29EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 29))))
+(global "_ZN3SumILi28EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 28))))
+(global "_ZN3SumILi27EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 27))))
+(global "_ZN3SumILi26EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 26))))
+(global "_ZN3SumILi25EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 25))))
+(global "_ZN3SumILi24EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 24))))
+(global "_ZN3SumILi23EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 23))))
+(global "_ZN3SumILi22EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 22))))
+(global "_ZN3SumILi21EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 21))))
+(global "_ZN3SumILi20EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 20))))
+(global "_ZN3SumILi19EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 19))))
+(global "_ZN3SumILi18EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 18))))
+(global "_ZN3SumILi17EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 17))))
+(global "_ZN3SumILi16EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 16))))
+(global "_ZN3SumILi15EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 15))))
+(global "_ZN3SumILi14EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 14))))
+(global "_ZN3SumILi13EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 13))))
+(global "_ZN3SumILi12EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 12))))
+(global "_ZN3SumILi11EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 11))))
+(global "_ZN3SumILi10EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 10))))
+(global "_ZN3SumILi9EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 9))))
+(global "_ZN3SumILi8EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 8))))
+(global "_ZN3SumILi7EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 7))))
+(global "_ZN3SumILi6EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 6))))
+(global "_ZN3SumILi5EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 5))))
+(global "_ZN3SumILi4EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 4))))
+(global "_ZN3SumILi3EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 3))))
+(global "_ZN3SumILi2EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 2))))
+(global "_ZN3SumILi1EE5valueE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 1))))
+(global "_ZN3SeqIJLm0ELm1ELm2ELm3ELm4ELm5ELm6ELm7ELm8ELm9ELm10ELm11ELm12ELm13ELm14ELm15ELm16ELm17ELm18ELm19ELm20ELm21ELm22ELm23ELm24ELm25ELm26ELm27ELm28ELm29ELm30ELm31ELm32ELm33ELm34ELm35ELm36ELm37ELm38ELm39ELm40ELm41ELm42ELm43ELm44ELm45ELm46ELm47ELm48ELm49ELm50ELm51ELm52ELm53ELm54ELm55ELm56ELm57ELm58ELm59ELm60ELm61ELm62ELm63ELm64ELm65ELm66ELm67ELm68ELm69ELm70ELm71ELm72ELm73ELm74ELm75ELm76ELm77ELm78ELm79ELm80ELm81ELm82ELm83ELm84ELm85ELm86ELm87ELm88ELm89ELm90ELm91ELm92ELm93ELm94ELm95ELm96ELm97ELm98ELm99ELm100ELm101ELm102ELm103ELm104ELm105ELm106ELm107ELm108ELm109ELm110ELm111ELm112ELm113ELm114ELm115ELm116ELm117ELm118ELm119ELm120ELm121ELm122ELm123ELm124ELm125ELm126ELm127ELm128ELm129ELm130ELm131ELm132ELm133ELm134ELm135ELm136ELm137ELm138ELm139ELm140ELm141ELm142ELm143ELm144ELm145ELm146ELm147ELm148ELm149ELm150ELm151ELm152ELm153ELm154ELm155ELm156ELm157ELm158ELm159ELm160ELm161ELm162ELm163ELm164ELm165ELm166ELm167ELm168ELm169ELm170ELm171ELm172ELm173ELm174ELm175ELm176ELm177ELm178ELm179ELm180ELm181ELm182ELm183ELm184ELm185ELm186ELm187ELm188ELm189ELm190ELm191ELm192ELm193ELm194ELm195ELm196ELm197ELm198ELm199ELm200ELm201ELm202ELm203ELm204ELm205ELm206ELm207ELm208ELm209ELm210ELm211ELm212ELm213ELm214ELm215ELm216ELm217ELm218ELm219ELm220ELm221ELm222ELm223ELm224ELm225ELm226ELm227ELm228ELm229ELm230ELm231ELm232ELm233ELm234ELm235ELm236ELm237ELm238ELm239ELm240ELm241ELm242ELm243ELm244ELm245ELm246ELm247ELm248ELm249ELm250ELm251ELm252ELm253ELm254ELm255EEE4sizeE" (const unsigned_long) 8 8 (weak) (init
+    (scalar 0 unsigned_long (const unsigned_long 256))))
+
+(function "main"
+  (ret int)
+  (params)
+  (return (const int 82)))

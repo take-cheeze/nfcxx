@@ -1,0 +1,274 @@
+# Register allocation: copies of a loop's phis that swap and rotate integer and floating point registers at once, more values than registers, a
+# value read across a call, and temporaries defined several times (not SSA), some of them read first on another path.
+
+export
+function l $rot(l %a, l %b, l %c, d %x, d %y, d %z, w %n) {
+@start
+@loop
+	%i =w phi @start 0, @loop %i1
+	%p =l phi @start %a, @loop %q
+	%u =d phi @start %x, @loop %v
+	%q =l phi @start %b, @loop %p
+	%v =d phi @start %y, @loop %u
+	%r =l phi @start %c, @loop %s
+	%m =d phi @start %z, @loop %k
+	%s =l phi @start 7, @loop %t
+	%k =d phi @start d_7, @loop %o
+	%t =l phi @start 9, @loop %r
+	%o =d phi @start d_9, @loop %m
+	%h =l phi @start 0, @loop %h7
+	%i1 =w add %i, 1
+	%h1 =l mul %h, 31
+	%h2 =l add %h1, %p
+	%h3 =l mul %q, 3
+	%h4 =l add %h2, %h3
+	%h5 =l mul %r, 5
+	%h6 =l add %h4, %h5
+	%f1 =d mul %v, d_3
+	%f2 =d add %u, %f1
+	%f3 =d mul %m, d_5
+	%f4 =d add %f2, %f3
+	%f5 =l dtosi %f4
+	%h7 =l xor %h6, %f5
+	%e =w csltw %i1, %n
+	jnz %e, @loop, @end
+@end
+	%z1 =l add %h7, %s
+	%z2 =l add %z1, %t
+	ret %z2
+}
+
+export
+function l $many(l %a, w %n) {
+@start
+@loop
+	%i =w phi @start 0, @loop %i1
+	%v0 =l phi @start 1, @loop %w1
+	%v1 =l phi @start 4, @loop %w2
+	%v2 =l phi @start 7, @loop %w3
+	%v3 =l phi @start 10, @loop %w4
+	%v4 =l phi @start 13, @loop %w5
+	%v5 =l phi @start 16, @loop %w6
+	%v6 =l phi @start 19, @loop %w7
+	%v7 =l phi @start 22, @loop %w8
+	%v8 =l phi @start 25, @loop %w9
+	%v9 =l phi @start 28, @loop %w10
+	%v10 =l phi @start 31, @loop %w11
+	%v11 =l phi @start 34, @loop %w12
+	%v12 =l phi @start 37, @loop %w13
+	%v13 =l phi @start 40, @loop %w14
+	%v14 =l phi @start 43, @loop %w15
+	%v15 =l phi @start 46, @loop %w16
+	%v16 =l phi @start 49, @loop %w17
+	%v17 =l phi @start 52, @loop %w18
+	%v18 =l phi @start 55, @loop %w19
+	%v19 =l phi @start 58, @loop %w0
+	%x0 =d phi @start d_0, @loop %y3
+	%x1 =d phi @start d_1, @loop %y4
+	%x2 =d phi @start d_2, @loop %y5
+	%x3 =d phi @start d_3, @loop %y6
+	%x4 =d phi @start d_4, @loop %y7
+	%x5 =d phi @start d_5, @loop %y8
+	%x6 =d phi @start d_6, @loop %y9
+	%x7 =d phi @start d_7, @loop %y10
+	%x8 =d phi @start d_8, @loop %y11
+	%x9 =d phi @start d_9, @loop %y12
+	%x10 =d phi @start d_10, @loop %y13
+	%x11 =d phi @start d_11, @loop %y14
+	%x12 =d phi @start d_12, @loop %y15
+	%x13 =d phi @start d_13, @loop %y16
+	%x14 =d phi @start d_14, @loop %y17
+	%x15 =d phi @start d_15, @loop %y18
+	%x16 =d phi @start d_16, @loop %y19
+	%x17 =d phi @start d_17, @loop %y0
+	%x18 =d phi @start d_18, @loop %y1
+	%x19 =d phi @start d_19, @loop %y2
+	%w0 =l add %v0, 0
+	%w1 =l add %v1, 1
+	%w2 =l add %v2, 2
+	%w3 =l add %v3, 3
+	%w4 =l add %v4, 4
+	%w5 =l add %v5, 5
+	%w6 =l add %v6, 6
+	%w7 =l add %v7, 7
+	%w8 =l add %v8, 8
+	%w9 =l add %v9, 9
+	%w10 =l add %v10, 10
+	%w11 =l add %v11, 11
+	%w12 =l add %v12, 12
+	%w13 =l add %v13, 13
+	%w14 =l add %v14, 14
+	%w15 =l add %v15, 15
+	%w16 =l add %v16, 16
+	%w17 =l add %v17, 17
+	%w18 =l add %v18, 18
+	%w19 =l add %v19, 19
+	%y0 =d add %x0, d_0
+	%y1 =d add %x1, d_1
+	%y2 =d add %x2, d_2
+	%y3 =d add %x3, d_3
+	%y4 =d add %x4, d_4
+	%y5 =d add %x5, d_5
+	%y6 =d add %x6, d_6
+	%y7 =d add %x7, d_7
+	%y8 =d add %x8, d_8
+	%y9 =d add %x9, d_9
+	%y10 =d add %x10, d_10
+	%y11 =d add %x11, d_11
+	%y12 =d add %x12, d_12
+	%y13 =d add %x13, d_13
+	%y14 =d add %x14, d_14
+	%y15 =d add %x15, d_15
+	%y16 =d add %x16, d_16
+	%y17 =d add %x17, d_17
+	%y18 =d add %x18, d_18
+	%y19 =d add %x19, d_19
+	%i1 =w add %i, 1
+	%c =w csltw %i1, %n
+	jnz %c, @loop, @end
+@end
+	%h =l copy %a
+	%h =l mul %h, 31
+	%h =l add %h, %w0
+	%t0 =l dtosi %y0
+	%h =l xor %h, %t0
+	%h =l mul %h, 31
+	%h =l add %h, %w1
+	%t1 =l dtosi %y1
+	%h =l xor %h, %t1
+	%h =l mul %h, 31
+	%h =l add %h, %w2
+	%t2 =l dtosi %y2
+	%h =l xor %h, %t2
+	%h =l mul %h, 31
+	%h =l add %h, %w3
+	%t3 =l dtosi %y3
+	%h =l xor %h, %t3
+	%h =l mul %h, 31
+	%h =l add %h, %w4
+	%t4 =l dtosi %y4
+	%h =l xor %h, %t4
+	%h =l mul %h, 31
+	%h =l add %h, %w5
+	%t5 =l dtosi %y5
+	%h =l xor %h, %t5
+	%h =l mul %h, 31
+	%h =l add %h, %w6
+	%t6 =l dtosi %y6
+	%h =l xor %h, %t6
+	%h =l mul %h, 31
+	%h =l add %h, %w7
+	%t7 =l dtosi %y7
+	%h =l xor %h, %t7
+	%h =l mul %h, 31
+	%h =l add %h, %w8
+	%t8 =l dtosi %y8
+	%h =l xor %h, %t8
+	%h =l mul %h, 31
+	%h =l add %h, %w9
+	%t9 =l dtosi %y9
+	%h =l xor %h, %t9
+	%h =l mul %h, 31
+	%h =l add %h, %w10
+	%t10 =l dtosi %y10
+	%h =l xor %h, %t10
+	%h =l mul %h, 31
+	%h =l add %h, %w11
+	%t11 =l dtosi %y11
+	%h =l xor %h, %t11
+	%h =l mul %h, 31
+	%h =l add %h, %w12
+	%t12 =l dtosi %y12
+	%h =l xor %h, %t12
+	%h =l mul %h, 31
+	%h =l add %h, %w13
+	%t13 =l dtosi %y13
+	%h =l xor %h, %t13
+	%h =l mul %h, 31
+	%h =l add %h, %w14
+	%t14 =l dtosi %y14
+	%h =l xor %h, %t14
+	%h =l mul %h, 31
+	%h =l add %h, %w15
+	%t15 =l dtosi %y15
+	%h =l xor %h, %t15
+	%h =l mul %h, 31
+	%h =l add %h, %w16
+	%t16 =l dtosi %y16
+	%h =l xor %h, %t16
+	%h =l mul %h, 31
+	%h =l add %h, %w17
+	%t17 =l dtosi %y17
+	%h =l xor %h, %t17
+	%h =l mul %h, 31
+	%h =l add %h, %w18
+	%t18 =l dtosi %y18
+	%h =l xor %h, %t18
+	%h =l mul %h, 31
+	%h =l add %h, %w19
+	%t19 =l dtosi %y19
+	%h =l xor %h, %t19
+	ret %h
+}
+
+function l $id(l %x) {
+@start
+	%y =l add %x, 1
+	ret %y
+}
+
+export
+function l $across(l %a, l %b, d %x) {
+@start
+	%s =l copy 0
+@loop
+	%s =l add %s, %a
+	%r =l call $id(l %s)
+	%s =l add %r, %b
+	%x =d add %x, d_0.5
+	%f =l dtosi %x
+	%s =l add %s, %f
+	%b =l sub %b, 1
+	jnz %b, @loop, @end
+@end
+	ret %s
+}
+
+export
+function l $twice(w %c, l %a) {
+@start
+	%v =l copy 5
+	jmp @test
+@set
+	%v =l add %u, %v
+	%c =w sub %c, 1
+@test
+	%u =l add %a, %v
+	jnz %c, @set, @end
+@end
+	%z =l add %u, %v
+	ret %z
+}
+
+# >>> driver
+# extern int printf(const char *, ...);
+# extern long rot(long, long, long, double, double, double, int), many(long, int), across(long, long, double);
+# extern long twice(int, long);
+# static long rot_c(long p, long q, long r, double u, double v, double m, int n) {
+# 	long s = 7, t = 9, h = 0; double k = 7, o = 9; int i = 0;
+# 	for (;;) {
+# 		h = (h * 31 + p + q * 3 + r * 5) ^ (long)(u + v * 3 + m * 5);
+# 		if (!(++i < n)) return h + s + t;
+# 		long x = p; p = q; q = x; double y = u; u = v; v = y;
+# 		x = r; r = s; s = t; t = x; y = m; m = k; k = o; o = y;
+# 	}
+# }
+# int main(void) {
+# 	for (int n = 1; n < 9; n++)
+# 		if (rot(1, 20, 300, 4, 50, 600, n) != rot_c(1, 20, 300, 4, 50, 600, n)) return 1;
+# 	if (across(3, 4, 1.5) != 36) return printf("%ld\n", across(3, 4, 1.5)), 2;
+# 	if (twice(3, 10) != 230) return printf("%ld\n", twice(3, 10)), 3;
+# 	if (many(1, 30) != 8451667631068157477L) return printf("%ld\n", many(1, 30)), 4;
+# 	return 0;
+# }
+# <<<

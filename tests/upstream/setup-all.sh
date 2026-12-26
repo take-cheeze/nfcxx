@@ -11,7 +11,6 @@ tests/upstream/index-suites.sh
 if [ ! -f 3rd/edg/src/cfe.c ]; then git submodule update --init --depth 1 3rd/edg; fi
 if [ "$mode" = smoke ]; then
   [ -x build/edg/bin/cpfe ] || scripts/setup-edg.sh
-  [ -x build/qbe/qbe ] && [ -x build/cproc/cproc-qbe ] || scripts/setup-qbe.sh
   [ -x build/pathb/cmake/bin/cpfe ] || scripts/setup-pathb.sh
   tests/upstream/self-test.sh
   tests/upstream/run-clang.sh

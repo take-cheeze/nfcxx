@@ -256,7 +256,9 @@ by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1
 # With --literal-respond-to, respond_to? is no such question: MRBBC_LITERAL_RESPOND_TO has it refuse a name that is not in
 # the program's symbol table (which the IR must have, --sym-ids).
 respond_code = File.read(File.join(rt, 'mrbrt.h'))[/enum mrbbc_reflection \{(.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_R_RESPOND_TO')
-whole = ir =~ /\(call \S+ &"mrbbc_(?:mod_query|send_fail_dyn|find_no_name)(?:_u)?" / ||
+# (`classes.flat_map(&:instance_methods)`: the name goes to the runtime as a Symbol, and its answer is the whole table's.)
+instance_names = %w[instance_methods public_instance_methods private_instance_methods protected_instance_methods]
+whole = !(instance_names & symbols).empty? || ir =~ /\(call \S+ &"mrbbc_(?:mod_query|send_fail_dyn|find_no_name)(?:_u)?" / ||
         (!literal_respond_to && (ir =~ /\(call \S+ &"mrbbc_respond_to(?:_u)?" / || by_name['RESPOND_TO'] ||
                                  dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)))
 lists = File.join(rt, 'mrbbc_core_methods.inc')

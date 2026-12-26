@@ -26,7 +26,7 @@
 # A refusal the bash makes before it runs anything (status 2: no input files, a bad --dialect, --target without
 # --freestanding or --emit-c, an unknown --target, --emit-hip without one .cu, C sources with --emit-c, a module
 # with --emit-c, a source on stdin without -E, -x with a language other than C++, Path B on a host it does not
-# compile freestanding programs on, a missing QBE, an unknown --backend) prints only "STATUS 2". Any argument list
+# compile freestanding programs on, an unknown --backend) prints only "STATUS 2". Any argument list
 # outside the paths above, or one whose bash run would go on into a path not ported (the gcc backend for C++ sources,
 # a hosted link (C++ or C with no -c), hosted Path B on macOS or Linux aarch64, modules, a cu input, -fsanitize, objects
 # and libraries on the link line), exits 3 with
@@ -42,7 +42,6 @@
 #   eh-tls 1                ${EDG}/../eh-tls exists
 #   module PATH             PATH declares or imports a C++ module
 #   exists PATH             PATH (relative to WORK) is an existing directory (abs_path of an -I with a slash)
-#   qbe 1                   build/qbe/qbe exists (Path B's code generator; scripts/setup-qbe.sh)
 #   pathb-ldrt PATH         what scripts/pathb-ldrt.rb prints, relative to ROOT (libnfcxxld.a, the long double helpers)
 #   sycl-header DIR         DIR (a -I value) holds sycl/detail/kernel_desc.hpp (the SYCL two-pass check of -c); none here
 #   work-parent NAME        the directory above WORK, as the bash's abs_path prints it (".." in an -I value); run.sh
@@ -228,7 +227,6 @@ class LiveFacts < Facts
       status.success? ? out.chomp : nil
     when "work-parent" then File.dirname(@cwd)
     when "eh-tls" then File.file?(File.join(@root, "build/edg/eh-tls")) ? "1" : nil
-    when "qbe" then File.file?(File.join(@root, "build/qbe/qbe")) && File.executable?(File.join(@root, "build/qbe/qbe")) ? "1" : nil
     else raise Unported, "#{key} is not in the live facts"
     end
   rescue SystemCallError
@@ -372,7 +370,7 @@ def parse(argv)
     when /\A-/ then raise Unported, "option #{a}"
     when /\.cu\z/ then o[:cu] << a
     when /\.c\z/ then o[:cfiles] << a
-    when /\.cpp2\z/, /\.o\z/, /\.a\z/, /\.so\z/ then raise Unported, "input #{a}"
+    when /\.cpp2\z/, /\.o\z/, /\.a\z/, /\.so(?:\.[0-9]+)*\z/ then raise Unported, "input #{a}"
     else
       raise Unported, "input #{a} in a directory" if a.include?("/")
       o[:srcs] << a
@@ -585,10 +583,7 @@ def plan(argv, facts)
   raise Unported, "the gcc backend for C++ sources (eccp and the host C compiler are not ported)" if backend == "gcc" && !o[:srcs].empty?
   # a hosted link (eccp's EH shim, sret thunks, libstdc++) is not ported; a hosted compile (-c) and a hosted C-only link are
   raise Unported, "hosted compile and link (no --freestanding)" if !o[:fs] && !o[:srcs].empty? && !o[:compile_only]
-  if backend == "pathb"
-    raise Ends, 2 if o[:fs] && !pb_fs_host?(facts)
-    raise Ends, 2 unless facts.flag?("qbe")
-  end
+  raise Ends, 2 if backend == "pathb" && o[:fs] && !pb_fs_host?(facts)
   # -m options (the gcc -dM probe feeds only eccp) and -isystem (eccp only) reach no Path B or gcc command line
   build_plan(o, facts, env[:line], dialect, gnu, backend)
 end

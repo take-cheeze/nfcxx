@@ -2,6 +2,7 @@
 // twice, multiplications and divisions by constants, and small branches as conditional moves. (scripts/pathb-egraph.rb has done most of what
 // can be done on the program's own operations; what is here is mainly what the emitter's IL adds: address arithmetic, extensions, copies.)
 #include <algorithm>
+#include <unordered_map>
 
 #include "ir.h"
 
@@ -66,7 +67,7 @@ void build_cfg(Fn &f) {
         }
       ph.blk.resize(k);
       ph.arg.resize(k);
-      if (k != f.blk[b].pred.size()) throw Refuse{"a phi without an argument for each predecessor"};
+      if (k != f.blk[b].pred.size()) throw Error{"a phi without an argument for each predecessor"};
     }
   // dominators
   for (Blk &b : f.blk) b.idom = -1;
@@ -147,9 +148,34 @@ void build_cfg(Fn &f) {
   walk(true);
 }
 
+// Adds to Fn::again those with one definition that does not come before each use (on some way there is none, and any value will do).
+static void astray(Fn &f) {
+  for (int32_t b : f.order) {
+    const Blk &k = f.blk[b];
+    auto use = [&](Ref r, int32_t in, int32_t at) {   // at the instruction AT of the block IN, or its end
+      if (r <= 0) return;
+      const Tmp &t = f.tmp[r];
+      if (t.blk == in ? t.ins < at : f.blk[t.blk].rpo >= 0 && f.blk[t.blk].dpre <= f.blk[in].dpre && f.blk[in].dpre < f.blk[t.blk].dpost) return;
+      f.again.push_back(r);
+    };
+    for (const Phi &p : k.phi)
+      for (size_t i = 0; i < p.arg.size(); i++) use(p.arg[i], p.blk[i], INT32_MAX);
+    for (size_t i = 0; i < k.ins.size(); i++) {
+      use(k.ins[i].a, b, (int32_t)i);
+      use(k.ins[i].b, b, (int32_t)i);
+      if (k.ins[i].op != Call) continue;
+      const CallInfo &c = f.calls[k.ins[i].aux];
+      use(c.env, b, (int32_t)i);
+      for (const Arg &a : c.args) use(a.r, b, (int32_t)i);
+    }
+    use(k.jarg, b, INT32_MAX);
+  }
+}
+
 // Phis for the temporaries that the IL defines more than once (the emitter's has none; hand-written IL does). One at each join where the
 // value is live: the optimizer takes the needless ones out.
 void make_ssa(Fn &f) {
+  astray(f);
   if (f.again.empty()) return;
   std::sort(f.again.begin(), f.again.end());
   f.again.erase(std::unique(f.again.begin(), f.again.end()), f.again.end());
@@ -253,7 +279,7 @@ void count_uses(Fn &f) {
         CallInfo &c = f.calls[i.aux];
         u(c.env);
         for (Arg &a : c.args) u(a.r);
-      } else if (i.op == Select) {
+      } else if (i.op == Select || i.op == Maskstore) {
         u(i.aux);
       }
     }
@@ -264,6 +290,8 @@ void count_uses(Fn &f) {
 namespace {
 
 int64_t trunc(int64_t v, uint8_t c) { return c == W ? (int64_t)(int32_t)v : v; }
+
+void place(Fn &f);
 
 struct Opt {
   Fn &f;
@@ -290,7 +318,9 @@ struct Opt {
   uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
       case Store: return second ? P : i.size == 8 ? L : W;
-      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: return second ? i.cls : P;
+      case Maskload: return second ? X : P;
+      case Maskstore: return second ? P : X;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -315,6 +345,7 @@ struct Opt {
     if (!d || depth > 4) return ~0ull;
     switch (d->op) {
       case Cmp: return 1;
+      case Bsf: return 63;
       case Load: return d->sign && !(d->cls == W && d->size == 4) ? (d->cls == W ? 0xffffffffull : ~0ull) : d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1;
       case Ext: {
         uint64_t m = d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1, x = bits(d->a, depth + 1);
@@ -359,6 +390,10 @@ struct Opt {
       case Or: v = ua | ub; break;
       case Xor: v = ua ^ ub; break;
       case Neg: v = 0 - ua; break;
+      case Bsf:
+        if (!ua) return false;
+        v = (uint64_t)__builtin_ctzll(ua);
+        break;
       case Mulh:
         if (!w) return false;
         v = i.sign ? (uint64_t)((sa * sb) >> 32) : (ua * ub) >> 32;
@@ -424,7 +459,7 @@ struct Opt {
       return i.a;
     }
     bool na = f.isnum(i.a), nb = f.isnum(i.b);
-    if (na && (nb || i.op == Neg || i.op == Ext)) {
+    if (na && (nb || i.op == Neg || i.op == Ext || i.op == Bsf)) {
       int64_t v;
       if (eval(i, f.num(i.a), nb ? f.num(i.b) : 0, &v)) return f.number(v);
     }
@@ -498,6 +533,11 @@ struct Opt {
         if (k == 0) return f.number(0);
         uint64_t m = i.cls == W ? 0xffffffffull : ~0ull;
         if ((bits(i.a) & m & ~(uint64_t)k) == 0) return width(i, i.a);
+        // (x & c1) & c2
+        if (Ins *d = def(i.a); d && d->op == And && d->cls == i.cls && d->a > 0 && f.isnum(d->b)) {
+          i.a = d->a;
+          i.b = f.number(trunc(k & f.num(d->b), i.cls));
+        }
         return 0;
       }
       case Or: case Xor:
@@ -550,12 +590,23 @@ struct Opt {
           }
           return 0;
         }
+        // a value that has one bit or none, against that bit: against 0, which is no number to load (a tag's test)
+        if ((i.cc == CcE || i.cc == CcNE) && k > 0 && !(k & (k - 1)) && !isfp(i.acls) && !(bits(i.a) & ~(uint64_t)k))
+          i.cc = i.cc == CcE ? CcNE : CcE, i.b = f.number(k = 0);
         if (i.cc == CcB && k == 0) return f.number(0);
         if (i.cc == CcAE && k == 0) return f.number(1);
         if (i.cc == CcA && k == 0) i.cc = CcNE;
         if (i.cc == CcBE && k == 0) i.cc = CcE;
         if (i.cc == CcB && k == 1) i.cc = CcE, i.b = f.number(k = 0);
         if (i.cc == CcAE && k == 1) i.cc = CcNE, i.b = f.number(k = 0);
+        // the one bit that a value may have (x & 8 == 8): against 0, which needs no constant and is a test of x
+        if (i.cc == CcE || i.cc == CcNE) {
+          uint64_t m = i.acls == W ? 0xffffffffull : ~0ull, bit = (uint64_t)k & m;
+          if (bit && !(bit & (bit - 1)) && (bits(i.a) & m & ~bit) == 0) {
+            i.cc = i.cc == CcE ? CcNE : CcE;
+            i.b = f.number(k = 0);
+          }
+        }
         // an extended value against a constant that the narrow one can have
         if (Ins *d = def(i.a); d && d->op == Ext && d->size == 4 && i.acls == L && d->a > 0) {
           bool eq = i.cc == CcE || i.cc == CcNE, sg = i.cc >= CcL && i.cc <= CcG;
@@ -687,6 +738,7 @@ struct Opt {
         clobber(i.b, i.size);
         return hold(i.b, i.size, i.cls, i.a);
       case Load: return hold(i.a, i.size, i.cls, i.to);
+      case Maskstore: return clobber(i.b, 32);
       case Blit: return clobber(i.b, i.aux);
       case Xadd: case Cmpxchg0: case Cmpxchg1:
         barrier();
@@ -745,8 +797,124 @@ struct Opt {
       }
   }
 
+  // Stores that a later store writes over on every way on, with no read of that memory between them (a register of the frame
+  // that takes each step of a chain in turn). After gvn, whose locals() this reads.
+  void overwritten() {
+    struct Late {
+      Ref root;
+      int64_t off, size;
+    };
+    std::vector<Late> late;
+    std::vector<std::vector<Late>> first(f.blk.size());   // what holds at the start of each block
+    std::vector<char> done(f.blk.size(), 0);
+    for (size_t n = f.order.size(); n-- > 0;) {
+      const int32_t bi = f.order[n];
+      Blk &b = f.blk[bi];
+      // at its end: what every block behind it starts with (one that was not walked yet, along a back edge, starts with nothing)
+      late.clear();
+      bool one = true;
+      b.succs([&](int32_t t) {
+        if (!done[t]) return late.clear(), void(one = false);
+        if (one) return late = first[t], void(one = false);
+        late.erase(std::remove_if(late.begin(), late.end(), [&](const Late &l) {
+          for (const Late &o : first[t])
+            if (o.root == l.root && o.off == l.off && o.size == l.size) return false;
+          return true;
+        }), late.end());
+      });
+      for (size_t k = b.ins.size(); k-- > 0;) {
+        Ins &i = b.ins[k];
+        Ref root = 0;
+        int64_t off = 0;
+        if (i.op == Nop) continue;
+        if (i.op == Store) {
+          if (!where(i.b, &root, &off)) continue;   // (somewhere: it reads nothing)
+          bool covered = false;
+          for (const Late &l : late) covered = covered || (l.root == root && l.off <= off && off + i.size <= l.off + l.size);
+          if (covered) i.op = Nop, changed = true;
+          else if (late.size() < 32) late.push_back({root, off, i.size});
+        } else if (i.op == Load) {
+          if (!where(i.a, &root, &off)) late.clear();
+          else
+            late.erase(std::remove_if(late.begin(), late.end(), [&](const Late &l) {
+              return l.root == root ? l.off < off + i.size && off < l.off + l.size : !apart(l.root, root);
+            }), late.end());
+        } else if (!pure(i.op) && i.op != Alloc) {
+          late.clear();
+        }
+      }
+      first[bi] = late;
+      done[bi] = 1;
+    }
+  }
+  // A store that every way into a block ends with goes to the block's start, of the value a phi chooses: one store for
+  // several, no load of it after the join, and sides that only compute (which ifconvert turns into conditional moves).
+  // Only pure instructions may follow the store on its side. Returns whether one went.
+  bool sink() {
+    bool any = false;
+    for (int32_t bi : f.order) {
+      if (f.blk[bi].pred.size() < 2 || f.blk[bi].pad >= 0) continue;
+      for (int round = 0; round < 8; round++) {
+        Blk &b = f.blk[bi];
+        std::vector<Ins *> st;
+        Ref root = 0, at = 0;
+        int64_t off = 0;
+        bool same = true;
+        for (int32_t p : b.pred) {
+          Blk &q = f.blk[p];
+          if (q.jt != Jjmp || q.s1 != bi || q.eh >= 0 || q.rpo < 0 || q.rpo >= b.rpo) break;
+          Ins *s = nullptr;
+          for (size_t k = q.ins.size(); k-- > 0 && !s;) {
+            Ins &i = q.ins[k];
+            if (i.op == Store) s = &i;
+            else if (i.op != Nop && !pure(i.op)) break;
+          }
+          Ref r = 0;
+          int64_t o = 0;
+          if (!s || isfp(s->cls) || !where(s->b, &r, &o) || (r > 0 && !dominates(r, bi))) break;
+          uint8_t cls = s->size == 8 ? L : W;
+          if (s->a > 0 && f.tmp[s->a].cls != cls) break;
+          if (s->a < 0 && !f.isnum(s->a) && cls != P) break;
+          if (!st.empty() && (r != root || o != off || s->size != st[0]->size || s->cls != st[0]->cls)) break;
+          if (!st.empty() && s->a != st[0]->a) same = false;
+          if (at == 0 && (s->b < 0 || dominates(s->b, bi))) at = s->b;
+          root = r, off = o;
+          st.push_back(s);
+        }
+        if (st.size() != b.pred.size()) break;
+        if (at == 0 && root > 0 && off == 0) at = root;
+        if (at == 0 && root < 0) break;   // (a symbol's address that only the sides made)
+        Ins store = *st[0];
+        if (!same || (store.a > 0 && !dominates(store.a, bi))) {
+          Phi phi;
+          phi.cls = store.size == 8 ? L : W;
+          phi.blk = b.pred;
+          for (Ins *s : st) phi.arg.push_back(s->a);
+          phi.to = store.a = f.newtmp(phi.cls);
+          rep.resize(f.tmp.size(), 0);
+          b.phi.push_back(phi);
+        }
+        for (Ins *s : st) s->op = Nop;
+        std::vector<Ins> head;
+        if (at == 0) {
+          loc = store.loc;
+          at = put(head, Add, P, root, f.number(off));
+          rep.resize(f.tmp.size(), 0);
+        }
+        store.b = at;
+        head.push_back(store);
+        b.ins.insert(b.ins.begin(), head.begin(), head.end());
+        place(f);
+        any = changed = true;
+      }
+    }
+    return any;
+  }
   void gvn() {
-    table.assign(1024, -1);
+    size_t all = 64;   // (a power of two; a small function needs no large table)
+    for (const Blk &b : f.blk)
+      while (all < b.ins.size() * 2 && all < 1024) all *= 2;
+    table.assign(all, -1);
     held.assign(f.blk.size(), {});
     locals();
     for (int32_t bi : f.order) {
@@ -770,6 +938,7 @@ struct Opt {
         i.a = find(i.a, uclass(i, false));
         i.b = find(i.b, uclass(i, true));
         if (i.op == Select) i.aux = find(i.aux, W);
+        if (i.op == Maskstore) i.aux = find(i.aux, X);
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
@@ -800,7 +969,7 @@ struct Opt {
         int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && (i.cls != Y || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y does not leave its loop)
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -839,7 +1008,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Maskload: case Maskstore: return false;
     }
     return true;
   }
@@ -1047,7 +1216,7 @@ struct Opt {
           out.push_back(i);
           continue;
         }
-        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        bool all = i.op == Cmp || i.op == Cmpxchg0 || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
         i.a = fit(i.a, uclass(i, false), all);
         if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
         else i.b = fit(i.b, uclass(i, true), all);
@@ -1187,6 +1356,333 @@ bool ifconvert(Fn &f, bool moves) {
   return any;
 }
 
+// Blocks that do the same and go on to the same places become one, whose phis choose what differed between them (the number
+// that a call takes, the value that is stored); and so do the ends of two blocks, which are cut off them first: the cross-jumping
+// of a C compiler. P: the class of an address. Returns whether one went.
+bool merge(Fn &f, uint8_t P) {
+  // a block and the only one behind it, which nothing else jumps to, are one first: what is compared is whole runs
+  bool joined = false;
+  for (int32_t bi : f.order)
+    for (;;) {
+      Blk &b = f.blk[bi];
+      if (b.rpo < 0 || b.jt != Jjmp || b.eh >= 0 || b.s1 == bi || b.s1 == 0) break;
+      const int32_t si = b.s1;
+      Blk &t = f.blk[si];
+      if (t.pred.size() != 1 || !t.phi.empty() || t.pad >= 0 || t.cold != b.cold || t.wide != b.wide || t.zero != b.zero) break;
+      b.ins.insert(b.ins.end(), t.ins.begin(), t.ins.end());
+      b.jt = t.jt, b.jarg = t.jarg, b.loc = t.loc, b.s1 = t.s1, b.s2 = t.s2, b.eh = t.eh;
+      b.tab = std::move(t.tab);
+      t = Blk();
+      b.succs([&](int32_t s2) {
+        for (int32_t &q : f.blk[s2].pred)
+          if (q == si) q = bi;
+        for (Phi &p : f.blk[s2].phi)
+          for (int32_t &q : p.blk)
+            if (q == si) q = bi;
+      });
+      joined = true;
+    }
+  if (joined) repair(f);
+  Opt cls(f, P);
+  std::vector<char> out;                    // temporaries that another block than their own reads
+  auto note = [&](Ref r, int32_t at) {
+    if (r > 0 && f.tmp[r].blk != at) out[r] = 1;
+  };
+  auto reads = [&](int32_t bi) {
+    const Blk &b = f.blk[bi];
+    for (const Ins &i : b.ins) {
+      if (i.op == Nop) continue;
+      note(i.a, bi), note(i.b, bi);
+      if (i.op == Select || i.op == Maskstore) note(i.aux, bi);
+      if (i.op == Call) {
+        const CallInfo &c = f.calls[i.aux];
+        note(c.env, bi);
+        for (const Arg &a : c.args) note(a.r, bi);
+      }
+    }
+    note(b.jarg, bi);
+  };
+  struct Pair {
+    Ref x, y;
+    uint8_t cls;
+  };
+  std::vector<Pair> pairs;                  // what X reads from outside, or chooses, and what Y has there
+  std::vector<std::pair<Ref, Ref>> made;    // what Y makes, and what X makes there
+  std::vector<int32_t> xs, ys;              // their instructions
+  auto list = [&](const Blk &b, std::vector<int32_t> &to) {
+    to.clear();
+    for (size_t k = 0; k < b.ins.size(); k++)
+      if (b.ins[k].op != Nop) to.push_back((int32_t)k);
+  };
+  // Does Y, from its instruction J0 on, do what X does from I0 on? Fills pairs. Else *bad is how many instructions from the
+  // start of those the first one is that differs (-1: what follows the instructions does).
+  auto same = [&](int32_t xi, int32_t yi, size_t from, int *bad) {
+    const Blk &x = f.blk[xi], &y = f.blk[yi];
+    list(x, xs), list(y, ys);
+    if (from > xs.size() || from > ys.size()) return *bad = -1, false;
+    const size_t n = from, i0 = xs.size() - n, j0 = ys.size() - n;
+    const int32_t xcut = n ? xs[i0] : (int32_t)x.ins.size(), ycut = n ? ys[j0] : (int32_t)y.ins.size();
+    const bool whole = i0 == 0;             // X stays as it is, with its phis
+    pairs.clear(), made.clear();
+    bool ok = true;
+    auto operand = [&](Ref a, Ref b, uint8_t c) {
+      if (!ok || (a == 0 && b == 0)) return;
+      if (a == 0 || b == 0) return void(ok = false);
+      if (b > 0 && f.tmp[b].blk == yi && f.tmp[b].ins >= ycut) {
+        for (const auto &m : made)
+          if (m.first == b) return void(ok = ok && m.second == a);
+        return void(ok = false);
+      }
+      if (a > 0 && f.tmp[a].blk == xi && f.tmp[a].ins >= xcut) return void(ok = false);
+      if (a > 0 && b > 0 && f.tmp[a].cls != f.tmp[b].cls) return void(ok = false);
+      if (a > 0) c = f.tmp[a].cls;
+      else if (b > 0) c = f.tmp[b].cls;
+      for (const Pair &p : pairs)
+        if (p.x == a) return void(ok = ok && p.y == b && p.cls == c);
+      if (pairs.size() >= 64) return void(ok = false);
+      pairs.push_back({a, b, c});
+    };
+    *bad = -1;
+    for (size_t k = 0; k < n; k++) {
+      const Ins &p = x.ins[xs[i0 + k]], &q = y.ins[ys[j0 + k]];
+      *bad = (int)k;
+      if (p.op != q.op || p.cls != q.cls || p.cc != q.cc || p.acls != q.acls || p.size != q.size || p.sign != q.sign) return false;
+      if (p.op == Alloc || p.op == Ehptr || p.op == Ehsel || p.op == Vastart) return false;
+      if (p.op == Call && p.a != q.a && (p.a < 0 || q.a < 0)) return false;   // (no call of a function becomes one through a register)
+      operand(p.a, q.a, cls.uclass(p, false));
+      operand(p.b, q.b, cls.uclass(p, true));
+      if (p.op == Call) {
+        const CallInfo &c = f.calls[p.aux], &d = f.calls[q.aux];
+        if (c.eh != d.eh || c.variadic != d.variadic || c.named != d.named || c.rettype != d.rettype || c.args.size() != d.args.size()) return false;
+        operand(c.env, d.env, P);
+        for (size_t k2 = 0; k2 < c.args.size(); k2++) {
+          const Arg &a = c.args[k2], &b = d.args[k2];
+          if (a.cls != b.cls || a.type != b.type || a.narrow != b.narrow || a.pair != b.pair) return false;
+          operand(a.r, b.r, a.type >= 0 ? P : a.cls);
+        }
+      } else if (p.op == Select || p.op == Maskstore) {
+        operand(p.aux, q.aux, p.op == Select ? (uint8_t)W : (uint8_t)X);
+      } else if (p.aux != q.aux) {
+        return false;
+      }
+      if ((p.to > 0) != (q.to > 0)) return false;
+      if (q.to > 0) {
+        if (out[q.to] || f.tmp[p.to].cls != f.tmp[q.to].cls) return false;
+        made.push_back({q.to, p.to});
+      }
+      if (!ok) return false;
+    }
+    *bad = -1;
+    operand(x.jarg, y.jarg, x.jt == Jret && f.rettype < 0 ? f.ret : (uint8_t)W);
+    x.succs([&](int32_t s) {
+      for (const Phi &p : f.blk[s].phi) {
+        Ref a = 0, b = 0;
+        for (size_t k = 0; k < p.blk.size(); k++) {
+          if (p.blk[k] == xi) a = p.arg[k];
+          if (p.blk[k] == yi) b = p.arg[k];
+        }
+        operand(a, b, p.cls);
+      }
+    });
+    // (a phi of X that nothing here reads has no value on the ways into Y)
+    if (whole)
+      for (const Phi &p : x.phi) {
+        bool has = false;
+        for (const Pair &q : pairs) has = has || q.x == p.to;
+        ok = ok && has;
+      }
+    return ok;
+  };
+  // the phis that it takes: one for each thing that differs
+  auto phis = [&](int32_t xi, bool whole) {
+    int np = 0;
+    for (const Pair &p : pairs) np += p.x != p.y || (whole && p.x > 0 && f.tmp[p.x].blk == xi && f.tmp[p.x].ins < 0);
+    return np;
+  };
+  auto fits = [&](const Blk &b, int32_t bi) {
+    return b.rpo >= 0 && bi != 0 && b.eh < 0 && b.pad < 0 && (b.jt == Jjmp || b.jt == Jnz || b.jt == Jret || b.jt == Jhlt) && b.s1 != bi && b.s2 != bi;
+  };
+  // The last N instructions of block BI and its jump become a block of their own, which it jumps to. Returns that block.
+  auto split = [&](int32_t bi, size_t n) {
+    const int32_t ti = (int32_t)f.blk.size();
+    f.blk.emplace_back();
+    Blk &b = f.blk[bi], &t = f.blk[ti];
+    list(b, xs);
+    const int32_t at = xs[xs.size() - n];
+    t.ins.assign(b.ins.begin() + at, b.ins.end());
+    b.ins.resize((size_t)at);
+    t.jt = b.jt, t.jarg = b.jarg, t.loc = b.loc, t.s1 = b.s1, t.s2 = b.s2;
+    t.rpo = b.rpo, t.depth = b.depth, t.loop = b.loop, t.cold = b.cold, t.wide = b.wide, t.idom = bi;
+    t.pred = {bi};
+    b.jt = Jjmp, b.jarg = 0, b.s1 = ti, b.s2 = -1;
+    t.succs([&](int32_t s) {
+      for (int32_t &q : f.blk[s].pred)
+        if (q == bi) q = ti;
+      for (Phi &p : f.blk[s].phi)
+        for (int32_t &q : p.blk)
+          if (q == bi) q = ti;
+    });
+    for (size_t k = 0; k < t.ins.size(); k++)
+      if (Ref r = t.ins[k].to; r > 0 && t.ins[k].op != Nop) f.tmp[r].blk = ti, f.tmp[r].ins = (int32_t)k;
+    reads(ti);
+    return ti;
+  };
+  // Y, which does what X does (pairs), goes: what came to it comes to X.
+  auto fold = [&](int32_t xi, int32_t yi) {
+    Blk &x = f.blk[xi], &yb = f.blk[yi];
+    for (const Pair &p : pairs) {
+      const bool phi = p.x > 0 && f.tmp[p.x].blk == xi && f.tmp[p.x].ins < 0;
+      if (p.x == p.y && !phi) continue;
+      if (!phi) {
+        Phi h;
+        h.cls = p.cls;
+        h.to = f.newtmp(p.cls);
+        f.tmp[h.to].blk = xi, f.tmp[h.to].ins = -1;
+        out.push_back(0);
+        h.blk = x.pred;
+        h.arg.assign(x.pred.size(), p.x);
+        // X reads the phi where it read that
+        auto put = [&](Ref &r) {
+          if (r == p.x) r = h.to;
+        };
+        for (Ins &i : x.ins) {
+          if (i.op == Nop) continue;
+          put(i.a), put(i.b);
+          if (i.op == Select || i.op == Maskstore) put(i.aux);
+          if (i.op == Call) {
+            CallInfo &c = f.calls[i.aux];
+            put(c.env);
+            for (Arg &a : c.args) put(a.r);
+          }
+        }
+        put(x.jarg);
+        x.succs([&](int32_t s) {
+          for (Phi &q : f.blk[s].phi)
+            for (size_t k2 = 0; k2 < q.blk.size(); k2++)
+              if (q.blk[k2] == xi) put(q.arg[k2]);
+        });
+        for (int32_t q : yb.pred) h.blk.push_back(q), h.arg.push_back(p.y);
+        note(p.x, xi), note(p.y, xi);
+        x.phi.push_back(h);
+      } else {
+        for (Phi &h : x.phi)
+          if (h.to == p.x)
+            for (int32_t q : yb.pred) h.blk.push_back(q), h.arg.push_back(p.y);
+        note(p.y, xi);
+      }
+    }
+    for (int32_t q : yb.pred) {
+      Blk &pb = f.blk[q];
+      if (pb.s1 == yi) pb.s1 = xi;
+      if (pb.s2 == yi) pb.s2 = xi;
+      for (int32_t &t : pb.tab)
+        if (t == yi) t = xi;
+      if (std::find(x.pred.begin(), x.pred.end(), q) == x.pred.end()) x.pred.push_back(q);
+    }
+    yb.succs([&](int32_t s) {
+      Blk &sb = f.blk[s];
+      for (Phi &q : sb.phi)
+        for (size_t k2 = 0; k2 < q.blk.size(); k2++)
+          if (q.blk[k2] == yi) {
+            q.blk.erase(q.blk.begin() + (long)k2), q.arg.erase(q.arg.begin() + (long)k2);
+            break;
+          }
+      sb.pred.erase(std::remove(sb.pred.begin(), sb.pred.end(), yi), sb.pred.end());
+    });
+    yb = Blk();
+  };
+  bool any = false;
+  for (int round = 0; round < 6; round++) {
+    if (round) repair(f);
+    place(f);
+    out.assign(f.tmp.size(), 0);
+    for (int32_t bi : f.order) {
+      for (const Phi &p : f.blk[bi].phi)
+        for (size_t k = 0; k < p.arg.size(); k++) note(p.arg[k], p.blk[k]);
+      reads(bi);
+    }
+    bool went = false;
+    std::unordered_map<uint64_t, std::vector<int32_t>> kinds, lasts;
+    const std::vector<int32_t> order = f.order;
+    for (size_t n = order.size(); n-- > 0;) {
+      const int32_t yi = order[n];
+      if (!fits(f.blk[yi], yi)) continue;
+      list(f.blk[yi], ys);
+      const int ny = (int)ys.size();
+      const uint64_t to = f.blk[yi].jt * 31 + (uint64_t)(f.blk[yi].s1 + 1) * 0x9E3779B97F4A7C15ull + (uint64_t)(f.blk[yi].s2 + 1) * 0xff51afd7ed558ccdull;
+      uint64_t key = to, last = to;
+      for (int32_t k : ys) {
+        const Ins &i = f.blk[yi].ins[k];
+        key = key * 1099511628211ull + i.op + ((uint64_t)i.cls << 8) + ((uint64_t)i.size << 16);
+      }
+      for (int k = ny; k-- > 0 && k >= ny - 2;) {
+        const Ins &i = f.blk[yi].ins[ys[k]];
+        last = last * 1099511628211ull + i.op + ((uint64_t)i.cls << 8) + ((uint64_t)i.size << 16);
+      }
+      bool merged = false;
+      int bad;
+      {
+        std::vector<int32_t> &ks = kinds[key];
+        for (size_t k = 0; k < ks.size() && k < 8 && !merged && f.blk[yi].phi.empty(); k++) {
+          const int32_t xi = ks[k];
+          if (!fits(f.blk[xi], xi) || !same(xi, yi, (size_t)ny, &bad)) continue;
+          const Blk &x = f.blk[xi], &y = f.blk[yi];
+          const int np = phis(xi, true);
+          if (np && ny <= 2 * np) continue;   // (blocks with nothing in them that go to one place are one too)
+          bool apart = true;
+          for (int32_t q : y.pred) apart = apart && q != xi && q != yi && (np == 0 || std::find(x.pred.begin(), x.pred.end(), q) == x.pred.end());
+          for (int32_t q : x.pred) apart = apart && q != xi && q != yi;
+          if (!apart) continue;
+          fold(xi, yi);
+          merged = went = any = true;
+        }
+        if (!merged) ks.push_back(yi);
+      }
+      if (merged || ny < 3) continue;
+      // the end of it and of another
+      std::vector<int32_t> &ls = lasts[last];
+      for (size_t k = 0; k < ls.size() && k < 8 && !merged; k++) {
+        int32_t xi = ls[k];
+        if (xi == yi || !fits(f.blk[xi], xi) || f.blk[xi].cold != f.blk[yi].cold || f.blk[xi].wide != f.blk[yi].wide) continue;
+        if (f.blk[xi].jt != f.blk[yi].jt || f.blk[xi].s1 != f.blk[yi].s1 || f.blk[xi].s2 != f.blk[yi].s2) continue;
+        list(f.blk[xi], xs);
+        const size_t nx = xs.size();
+        size_t len = std::min(nx, (size_t)ny);
+        if (len == (size_t)ny) len = (size_t)ny - 1;   // (all of Y: that was tried, or Y has phis)
+        // (the longest one that is longer than its phis: measured on a program of 3 MB, where a stricter bound left more code)
+        bool found = false;
+        for (int tries = 0; tries < 10 && len >= 3; tries++) {
+          if (!same(xi, yi, len, &bad)) {
+            if (bad < 0) break;
+            len -= (size_t)bad + 1;
+          } else if ((int)len <= phis(xi, len == nx)) {
+            len--;
+          } else {
+            found = true;
+            break;
+          }
+        }
+        if (!found) continue;
+        const bool whole = len == nx;
+        if (whole) {
+          bool apart = true;
+          for (int32_t q : f.blk[xi].pred) apart = apart && q != xi && q != yi;
+          if (!apart) continue;
+        }
+        const int32_t ti = whole ? xi : split(xi, len);
+        const int32_t ui = split(yi, len);
+        if (same(ti, ui, len, &bad)) fold(ti, ui);
+        if (!whole) ls[k] = ti;               // (what the next one is compared with)
+        merged = went = any = true;
+      }
+      if (!merged) ls.push_back(yi);
+    }
+    if (!went) break;
+  }
+  if (any) repair(f), place(f);
+  return any || joined;
+}
+
 void prune_edges(Fn &f) {
   for (size_t bi = 0; bi < f.blk.size(); bi++) {
     Blk &b = f.blk[bi];
@@ -1208,7 +1704,7 @@ void prune_edges(Fn &f) {
 
 }  // namespace
 
-// The null checks that the processor makes (-N; QBE's nullck, scripts/qbe-amd64.patch): `if (p == 0) pathb_check(1, 5)` goes when each way
+// The null checks that the processor makes (-N; the nullck of our QBE): `if (p == 0) pathb_check(1, 5)` goes when each way
 // on from it comes to a load whose value is needed, or to a store, at p + less than a page, or to the end of the program in another failed
 // check, before anything that is seen from outside. It is the last change of the code, so that no access leaves its place behind it.
 struct NullChecks {
@@ -1227,7 +1723,7 @@ struct NullChecks {
     };
     auto args = [&](const Ins &i) {
       u(i.a), u(i.b);
-      if (i.op == Select) u(i.aux);
+      if (i.op == Select || i.op == Maskstore) u(i.aux);
     };
     for (int32_t b : f.order) {
       for (const Phi &p : f.blk[b].phi) phis[p.to] = &p;
@@ -1236,7 +1732,7 @@ struct NullChecks {
             u(f.calls[i.aux].env);
             for (const Arg &a : f.calls[i.aux].args) u(a.r);
             [[fallthrough]];
-          case Store: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
+          case Store: case Maskstore: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
         }
       u(f.blk[b].jarg);
     }
@@ -1352,20 +1848,31 @@ void optimize(Module &m, Fn &f) {
     Opt o(f, opt.ptr());
     if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
+    o.sink();
     o.gvn();
     o.unread();
+    o.overwritten();
     if (o.changed) {
       prune_edges(f);
       repair(f);
     }
   }
-  if (ifconvert(f, opt.arch != R64 && !opt.words())) {
+  if (ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips))) {
     repair(f);
     place(f);
   }
-  if (vectorize(f, opt)) {
+  if (opt.vec && !opt.nofp && heads(f)) {
     repair(f);
     place(f);
+  }
+  bool vec = false;
+  for (auto pass : {vectorize, straight})
+    if (pass(f, opt)) {
+      repair(f);
+      place(f);
+      vec = true;
+    }
+  if (vec) {
     Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
@@ -1382,6 +1889,8 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  if (opt.mips) merge(f, opt.ptr());
+  frame(m, f);
   count_uses(f);
   unused(f);
 }

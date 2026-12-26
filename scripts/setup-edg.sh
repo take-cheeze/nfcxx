@@ -25,6 +25,11 @@ if [ ! -f "$src/CMakeLists.txt" ]; then
   git -C "$root" submodule update --init --depth 1 3rd/edg
 fi
 
+# The dates and file names of reproducible output (be/nfcxx_repro.h): the build takes these files of the front end from
+# $out/repro-src instead of the submodule, which stays as it is.
+mkdir -p "$out/repro-src"
+ruby "$root/scripts/edg-repro.rb" --fresh "$src/src" "$out/repro-src"
+cmake_extra+=("-DCMAKE_PROJECT_cpfe_INCLUDE=$root/scripts/edg-repro.cmake" "-DNFCXX_REPRO_SRC=$out/repro-src")
 
 # macOS (Apple Silicon or Intel): EDG's own clang base and CMake preset. Its long double (8 bytes, binary64 on arm64)
 # and predefined macros are the macOS ones, so none of the Linux workarounds below apply.
@@ -155,3 +160,4 @@ ninja bin/cpfe bin/edg_prelink lib/libC.a
 # (grep -c reads to the end: with -q, readelf could die of SIGPIPE and pipefail would fail the test)
 if [ "$(readelf -sW lib/libC.a 2>/dev/null | grep -c ' TLS .* __curr_eh_stack_entry$')" -gt 0 ]; then : > "$out/eh-tls"; else rm -f "$out/eh-tls"; fi
 echo "EDG built: $out/bin/eccp"
+[ ! -e "$root/scripts/nix-pins.rb" ] || ruby "$root/scripts/nix-pins.rb" --remind || true   # after a move of 3rd/edg

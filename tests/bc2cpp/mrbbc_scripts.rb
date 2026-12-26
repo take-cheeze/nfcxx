@@ -50,7 +50,7 @@ Dir.mktmpdir('mrbbc-scripts') do |dir|
       check.call("mrbbc value=#{value}, case #{i}", run.call(command, args) == expected[i])
     end
     before = Digest::SHA256.file(exe).hexdigest
-    _, _, failed = Open3.capture3({ 'NFCXX_PATHB_CODEGEN' => 'qbe', 'QBE' => File.join(dir, 'missing-qbe') }, ruby,
+    _, _, failed = Open3.capture3({ 'QBE' => File.join(dir, 'missing-qbe') }, ruby,
                                   File.join(root, 'scripts/setup-mrbbc-scripts.rb'), output)
     check.call('failed rebuild changed installed executable', !failed.success? && Digest::SHA256.file(exe).hexdigest == before)
     benchmark.call("mrbbc/#{value} (#{mode})", command, build_time)

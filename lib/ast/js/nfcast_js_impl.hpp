@@ -77,7 +77,6 @@ struct CellAlloc {
 typedef std::vector<Value, CellAlloc<Value>> Values;
 
 struct GcObj {
-  GcObj* next = nullptr;
   std::uint8_t gk = G_OBJ;
   std::uint8_t marked = 0;
   // Deleted as the type it was made as (StateImpl::free_obj): N is right.
@@ -316,7 +315,8 @@ struct PropIndex {
 // A private member's: no integrity level reaches it.
 inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
 
-struct Object : GcObj {
+// (aligned as a Prop: the room behind an Object starts at its end, also where a pointer is 4 bytes and a Value's double 8)
+struct alignas(Prop) Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible : 1;
   bool in_chain : 1;  // LOOK_CACHE looked through it: a change of its keys or its prototype empties the cache
@@ -495,6 +495,7 @@ struct FuncProto : GcObj {
   Str* name = nullptr;
   Str* label = nullptr;  // for a stack trace, when it has no name: the property it was first assigned to
   std::shared_ptr<std::string> filename;
+  std::u16string at;  // its line in a stack trace up to the line number, once it was in one
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
   int src_pos = -1, src_end = -1;
@@ -749,7 +750,7 @@ struct StateImpl : Intrinsics {
   };
 
   // ---- heap ----
-  GcObj* heap = nullptr;
+  std::vector<GcObj*> heap;  // the first nobjs are the objects there are: an array, so that the sweep can prefetch
   // The C stack used since the host entered the State (State::max_c_stack). The outermost CEntry is where that was.
   std::uintptr_t c_origin = 0;
   static std::uintptr_t c_here() {
@@ -781,6 +782,7 @@ struct StateImpl : Intrinsics {
     }
   };
   std::size_t nobjs = 0, gc_threshold = 20000;
+  std::size_t heap_check = 0;  // link() calls heap_full when nobjs reaches it: the array is full, or a collection is due
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;  // a collection is due at the next safe point (always, with S.gc_stress)
   std::unordered_map<std::u16string_view, Str*, U16Hash> atoms;
@@ -923,7 +925,12 @@ struct StateImpl : Intrinsics {
       *a_index, *a_lastIndex, *a_groups, *a_input, *a_cause, *a_join;
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
-  void link(GcObj* o, GcKind k);
+  void link(GcObj* o, GcKind k) {
+    o->gk = k;
+    if (nobjs == heap_check) heap_full();
+    heap[nobjs++] = o;
+  }
+  void heap_full();
   Str* new_str(std::u16string_view s);
   Str* new_str(std::u16string&& s);  // a long one is kept, not copied
   Str* new_str(const char16_t* s) { return new_str(std::u16string_view(s)); }
@@ -1104,6 +1111,9 @@ struct StateImpl : Intrinsics {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
+  // SCRIPT_CACHE: the short sources compile() has seen, compiled (a host's probe, run every frame). The key is the realm
+  // (its instructions may remember lookups in the global object), the kind, the file name and the text.
+  std::unordered_map<std::string, FuncProto*> scripts;
   // Makes the global Temporal if SRC, about to be compiled, mentions it (Date.prototype.toTemporalInstant too).
   void want_temporal(std::string_view src);
   void make_temporal();

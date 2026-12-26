@@ -1,0 +1,1 @@
+- mrbbc: a `send` of a computed name may call a method the program defines under a name such as `eval` (`Redis#eval`); only a receiver without such a method is refused.

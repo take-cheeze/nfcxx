@@ -24,8 +24,18 @@ constexpr Arch HOST_ARCH = Arch::X86_64;
 using namespace qbeas;
 struct Section;
 
-bool in_name(char c);
-bool starts_name(char c);
+struct Chars {
+	uint8_t t[256] = {}; // 1: in a name, 2: starts one
+	constexpr Chars() {
+		for (int c = 0; c < 256; c++) {
+			bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c >= 0x80;
+			t[c] = alpha ? 3 : (c >= '0' && c <= '9') || c == '$' ? 1 : 0;
+		}
+	}
+};
+inline constexpr Chars chars;
+inline bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
+inline bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
 
 
 struct qbeas::Sym {
@@ -168,6 +178,7 @@ struct Asm {
 	Format format = Format::ELF;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
+	bool compact_frames = true; // Mach-O: a function whose frame __compact_unwind can say has no entry in __eh_frame
 	bool rvc = false; // riscv64: compressed instructions, and a linker that relaxes (as cc -c has it)
 	bool elf32() const { return arch == Arch::I386; }
 	bool x86() const { return arch == Arch::X86_64 || arch == Arch::I386; }
@@ -190,6 +201,7 @@ struct Asm {
 	std::unordered_map<int64_t, std::pair<Sym *, Sym *>> numbered; // 1: the last definition, and the next one
 	std::unordered_map<int64_t, int> numbered_count;
 	bool gnu_osabi = false;
+	bool rvv = false; // riscv64: `.option arch, +v`, before all code
 	bool names_csr = false; // riscv64: gas then notes the version of the privileged specification
 	std::vector<std::string_view> file_syms;
 
@@ -235,7 +247,11 @@ struct Asm {
 	bool assemble(const std::string &src, std::string &out);
 	void run(const char *src);
 	void place_local_commons();
-	void ws();
+	void ws() {
+		if ((unsigned char)*p <= ' ' || *p == '/' || *p == ';')
+			blanks();
+	}
+	void blanks();
 	bool eat(char c) {
 		ws();
 		if (*p != c)
@@ -277,7 +293,33 @@ struct Asm {
 
 	// x86.cpp
 	void instruction(std::string_view name);
+	void encode(std::string_view name);
+	// The bytes of the instructions that name no symbol, by their text: a compiler writes the same few hundred lines again and again.
+	struct KnownInsn {
+		uint64_t hash;
+		uint32_t text, length, bytes, count; // (text and bytes: where in insns_text)
+	};
+	std::vector<KnownInsn> insns;
+	std::vector<uint32_t> insns_at; // a hash table: an index of insns + 1
+	std::vector<char> insns_text;
+	uint64_t lookups = 0; // of symbols by name
 	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
+	void branch_to(uint8_t op, bool call, int cc, Value v, uint8_t rel);
+	// A jump or a call to a label, "jne .L5": what a name means is found once, from what the general way did with it.
+	struct Jump {
+		uint64_t key = 0; // the name
+		uint8_t op = 0, known = 0; // known: 1 it is one, 2 it is none
+		bool call = false;
+		int8_t cc = 0;
+	} jumps[64];
+	struct { // of the last instruction: its branch
+		int calls = 0;
+		size_t at = 0, end = 0;
+		uint8_t op = 0, rel = 0;
+		bool call = false;
+		int cc = 0;
+		Value v;
+	} branched;
 	bool i386() const { return elf32(); }
 	bool small = false; // after .code16gcc
 	bool code16() const { return small; }
@@ -363,7 +405,7 @@ bool arm64_field(uint8_t type, int64_t x, uint8_t *p);
 uint32_t arm64_reloc(uint8_t type); // the ELF relocation of an RType
 int arm64_dwarf_register(std::string_view name); // or -1
 
-const char *riscv_arch(bool rvc);
+const char *riscv_arch(bool rvc, bool rvv);
 uint32_t riscv_reloc(uint8_t type);
 int riscv_dwarf_register(std::string_view n); // -1: none
 bool riscv_relaxable(uint8_t type); // the linker may change the instruction

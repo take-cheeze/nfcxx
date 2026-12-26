@@ -30,7 +30,7 @@
 # reason on stderr). Not covered: --emit-c on the plain path (EDG's front end cpfe is not built in the sandbox), an explicit
 # --backend=pathb with a failing file, options outside the list below (-M, --cosmo, --target, --freestanding, -m*, ...),
 # -fsanitize other than address, CUDA and cpp2 inputs. The port assumes every step succeeds except the failures the facts
-# give. The environment has no NFCXX_* variables and build/qbe/qbe exists (run.sh's sandbox).
+# give. The environment has no NFCXX_* variables (run.sh's sandbox).
 #
 # FACTS (--facts=FILE): SRC lines and the other "key value" lines are read; the others are ignored.
 #   SRC PATH MODULE(0|1) DECL(- if none) IMPORTS(- or a comma list) RC MESSAGE(- if none)   tab-separated
@@ -120,7 +120,7 @@ def parse(args)
     when PLAIN_FLAG then nil
     when /\A[^-].*\.c\z/ then opt[:cfiles] << a
     when /\.(cu|cpp2)\z/ then raise Unported, "#{a}: CUDA and cpp2 inputs are not ported"
-    when /\.(o|a|so)\z/ then opt[:objs] << a
+    when /\.(?:o|a|so(?:\.[0-9]+)*)\z/ then opt[:objs] << a
     when /\A-/ then raise Unported, "option #{a} is not ported"
     else opt[:srcs] << a
     end
@@ -360,7 +360,7 @@ end
 # A failing step ends the build with its status, as the bash's set -e did.
 def link_only?(a)
   (a.start_with?("-l") && a.length > 2) || (a.start_with?("-L") && a.length > 2) || a.start_with?("-Wl,") ||
-    a.end_with?(".o", ".a", ".so")
+    a.end_with?(".o", ".a") || a.match?(/\.so(?:\.[0-9]+)*\z/)
 end
 
 # the options of each step, split as the bash loop of mod_build_program does: the compile gets everything but the link-only

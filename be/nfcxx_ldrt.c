@@ -17,6 +17,10 @@
 typedef long long s64;
 typedef unsigned long long u64;
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* glibc's _Float128 functions (acosf128, ...): GCC 14 refuses an undeclared one */
+#endif
+
 #if defined(__SIZEOF_INT128__)
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 # An interpreter for an AI core's task stream (targets/metis_tasks.rb), with the hardware's rules as measured on the card, for tests
 # without one. It is strict where the hardware is silent: a stream's leftovers, two registers of the DPU's wide file in one
-# instruction and reading what a DMA has not delivered yet are errors.
+# instruction and reading what a DMA has not delivered yet are errors. A step queued behind one that still runs is computed as late as it
+# can be, when its own last write is waited for, the IMC filled as early as it can be: what is overwritten too soon gives wrong outputs.
 require_relative "../../../scripts/uopgen/targets/metis_stream"
 
 class MetisSim
@@ -33,12 +34,13 @@ class MetisSim
     i < 16 ? M.rf18(M.rf18(x * M.rf18(table[16 + i])) + M.rf18(table[32 + i])) : 0.0
   end
 
-  def initialize(kernel, input, consts)
+  def initialize(kernel, input, consts, l2 = "")
     @kernel = kernel
-    @mem = { ddr_input: input, ddr_constant: consts, ddr_output: "\0".b * kernel.sizes[:ddr_output], l1: "\0".b * kernel.l1 }
+    @mem = { l2_constant: l2, ddr_input: input, ddr_constant: consts, ddr_output: "\0".b * kernel.sizes[:ddr_output], l1: "\0".b * kernel.l1 }
     @code = Hash.new { |h, k| h[k] = [] }
     @coming = {} # channel -> transfers under way
-    @queue = Hash.new { |h, k| h[k] = [] }
+    @steps = [new_queue] # queued behind one another
+    @fills = new_queue
     @imc = {}
   end
 
@@ -50,15 +52,36 @@ class MetisSim
         raise "channel #{t[:ch]} is busy" if @coming[t[:ch]]
         @coming[t[:ch]] = t[:transfers].map { |src, dst, n| [read(src[0], src[1], n), dst] }
       when :poll_dma then @coming.delete(t[:ch]).each { |data, (pool, at)| write(pool, at, data) }
-      when :command then @queue[t[:target]] << t
-      when :token then flush
+      when :command then queue(t)
+      when :token then flush(t[:targets])
       end
     end
-    raise "left: #{@queue.transform_values(&:size)}, channels #{@coming.keys}" unless @queue.values.all?(&:empty?) && @coming.empty?
+    raise "left: #{@steps}, #{@fills}, channels #{@coming.keys}" unless [*@steps, @fills].all? { |q| q.values.all?(&:empty?) } && @coming.empty?
     @mem[:ddr_output]
   end
 
   private
+
+  def new_queue = Hash.new { |h, k| h[k] = [] }
+
+  FILL = %i[m_ifd_w m_mvmprg].freeze
+  READERS = %i[m_ifd_0 d_ifd_0 d_ifd_1].freeze
+
+  # A command goes to the last step. What reads L1 after a step's last write has to wait for that with a token.
+  def queue(t)
+    return @fills[t[:target]] << t if FILL.include?(t[:target])
+    waits = t[:consume] & %i[m_odr d_odr]
+    if READERS.include?(t[:target]) && @steps[-1][t[:target]].empty? | waits.any?
+      odr = @steps[-1].values_at(:m_odr, :d_odr).flatten[-1]
+      if odr # the first reader of a new step
+        @before = odr
+        @steps << new_queue
+      end
+      raise "#{t[:target]} does not wait for the step before" if @before && @steps.size > 1 && waits != [@before[:target]]
+      raise "#{t[:target]} waits for a token nobody gives" if waits.any? && !(@before && @before[:produce].include?(t[:target]))
+    end
+    @steps[-1][t[:target]] << t
+  end
 
   def read(pool, at, n)
     raise "#{pool}: #{n} bytes at #{at} of #{@mem[pool].bytesize}" if at.negative? || at + n > @mem[pool].bytesize
@@ -78,8 +101,9 @@ class MetisSim
     end
   end
 
-  # The commands up to a token: the MVM's datapath, then the other one.
-  def flush
+  # What fills the IMC, and the step the core waits for.
+  def flush(targets)
+    @queue = @fills
     weights = @queue[:m_ifd_w].flat_map { |c| words(:m_ifd_w, c) }
     @queue.delete(:m_ifd_w)
     drain(:m_mvmprg) do |c|
@@ -93,6 +117,9 @@ class MetisSim
       end
     end
     raise "weights left" unless weights.empty?
+    @queue = @steps.shift
+    @steps << new_queue if @steps.empty?
+    raise "waits for #{targets}, not the next step" if targets.any? { |o| @queue[o].empty? }
     datapath("m") unless @queue[:m_odr].empty?
     datapath("d") unless @queue[:d_odr].empty?
   end
@@ -278,12 +305,27 @@ class MetisReference
         Array.new(t.c) { |c| cells.map { |v, u| x[v][u][c] }.max }
       end
     when "add" then grid.() { |i, j| x[i][j].zip(y[i][j]).map { |p, q| int8(M.rf18(M.rf18(p) + M.rf18(q))) } }
+    when "qadd"
+      ka, kb, c = a.values_at("ka", "kb", "c").map { |v| M.rf18(M.f32(v)) }
+      raise "qadd: a relu" if a["relu"]
+      # the DPU scales the operand it reads as a float first
+      pq = @ir.t[op.srcs[0]].dtype == "int8" ? [x, ka, y, kb] : [y, kb, x, ka]
+      grid.() { |i, j| pq[0][i][j].zip(pq[2][i][j]).map { |p, q| int8(M.rf18(M.rf18(p * pq[1]) + M.rf18(M.rf18(q * pq[3]) + c))) } }
     when "mul"
       k = M.rf18(M.f32(a["scale"]))
       grid.() { |i, j| x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map { |p, q| int8(M.rf18(M.rf18(p * q.to_f) * k)) } }
+    when "qmul"
+      k, kz, za, zo = [a["scale"], -a["zb"] * a["scale"], -a["za"], a["zo"]].map { |v| M.rf18(M.f32(v)) }
+      grid.() do |i, j|
+        x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map do |p, q|
+          g = M.rf18(M.rf18(q * k) + kz)
+          int8(M.rf18(M.rf18(p * g) + M.rf18(M.rf18(g * za) + zo)))
+        end
+      end
     when "gap" then [[Array.new(t.c) { |c| M.rf18(M.rf18(x.sum { |r| r.sum { |p| p[c] } }) * M.rf18(1.0 / a["area"])) }]]
     when "concat" then grid.() { |i, j| [x, y, *rest].compact.flat_map { |v| v[i][j] } }
     when "upsample" then grid.() { |i, j| x[i / a["scale"]][j / a["scale"]] }
+    when "slice" then x # the source's storage; its cmap names the channels
     when "dilate"
       grid.() do |i, j|
         v, q = (i - a["lo"]).divmod(a["s"])
@@ -370,4 +412,36 @@ class MetisReference
   end
 
   def int8(v) = M.rint(v).clamp(-128, 127)
+end
+
+# The program for ir on bb random images, and its outputs against the IR's (with the test's own check and RNG).
+def run(ir, what, bb, half = 1, l2: 0)
+  em = M::StreamEmitter.new(ir, bb, { "b28" => half })
+  kernel = em.build(bb, half, l2:)
+  pools = KernelC.pools(kernel).to_h { |p| [p, p == :l1 ? MetisTasks::L1_TOP - kernel.l1 : nil] }
+  packed, = MetisTasks.pack(kernel.tasks, pools)
+  check(MetisTasks.unpack(packed, pools).size == kernel.tasks.size, "#{what}: the packed stream")
+  h, w, cb = em.xs
+  images = Array.new(bb) { Array.new(h * w * cb * 64) { RNG.rand(-100..100) } }
+  out = MetisSim.new(kernel, images.flatten.pack("c*"), em.consts, em.l2).run
+  model = em.model(kernel)
+  stem = ir.ops[0].a["layout"] == "stem"
+  images.each_with_index do |data, n|
+    px = stem ? 4 : cb * 64
+    ref = MetisReference.new(ir, data.each_slice(px).each_slice(stem ? w * 16 : w).to_a)
+    ir.outputs.zip(model[:outputs]) do |name, o|
+      size = o[:size] / bb
+      raw = out.byteslice(o[:offset] + n * size, size)
+      got = case o[:dtype]
+            when "int8" then raw.unpack("c*")
+            when "float16" then raw.unpack("S<*").map(&MetisSim::F16)
+            else raw.unpack("e*")
+            end
+      want = ref[name].flatten
+      bad = got.zip(want).index { |a, b| a != b }
+      check(got.size == want.size && bad.nil?, "#{what}: #{name} of image #{n} at #{bad}: #{got[bad || 0]}, not #{want[bad || 0]}")
+      check(want.uniq.size > 8, "#{what}: #{name} is almost constant")
+    end
+  end
+  em
 end

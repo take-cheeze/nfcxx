@@ -1,6 +1,6 @@
 // EXPECT: 0
 // Path B -> QBE: a join with more than 63 predecessors has a phi QBE's parser rejects ("too many arguments", NPred in
-// 3rd/qbe/parse.c). Here 150 `goto out` edges carry different values into one block, like sqlite3VdbeExec's error exits; the
+// QBE's parse.c). Here 150 `goto out` edges carry different values into one block, like sqlite3VdbeExec's error exits; the
 // emitter forwards them through blocks of at most 48 predecessors.
 
 __attribute__((noinline)) static int pick(int x, int y) {

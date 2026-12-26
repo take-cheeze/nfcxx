@@ -37,6 +37,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 
 USING_NAMESPACE_EDG
 
+#include "nfcxx_repro.h"
 #include "nfcxx_be_int.h"
 #include "nfcxx_names.h"
 #include "nfcxx_nested.h"
@@ -1893,6 +1894,10 @@ static ir_lbl_depth *ir_lbl_list = NULL;
 static int ir_cu_n, ir_cu_cap;
 static ir_lbl_depth *ir_cu_labels;
 static void ir_cu_close(int mark, int d, int emit);
+static void ir_cu_call(a_variable_ptr v, int d);
+static void ir_cu_region(unsigned long r);
+static void ir_cu_inited(unsigned long r);
+static void ir_cu_after(a_statement_ptr s);
 
 /* A C++ reference (lvalue or rvalue, the (ptr T) type with is_reference set), and an rvalue reference (also is_reference). */
 static int ir_is_ref_type(a_type_ptr t)
@@ -3280,6 +3285,7 @@ static ir_val ir_stmt_expr(an_expr_node_ptr e)
     } else {
       ir_stmt(s, d);
     }
+    ir_cu_after(s);
   }
   ir_cu_close(cu_mark, d, !ir_ends_in_return(blk));
   /* A class value is a place, the block's local itself (`({ P q; q; })`), which is copied after this: for the borrow checker the
@@ -4864,6 +4870,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
         nv = ir_arith(base, ct, lc, rc, ir_nsw_op(ct, a0, a1), &ok);
         if (ok) nv = ir_conv_num(nv, lhs.t);
       } else {
+        /* (the front end converts the right operand to the left one's type, but not in every body that OpenMP has it
+           scan again: `long_bit_field += i` in a loop of a class template's member. An integer of another size is not
+           the value that the operation takes) */
+        if (ct != NULL && ir_is_integer(lhs.t) && ir_is_integer(rhs.t) && ir_size_of(rhs.t) != ir_size_of(lhs.t)) rhs = ir_conv_num(rhs, lhs.t);
         nv = ir_arith(base, lhs.t, cur, rhs, ir_nsw_op(lhs.t, a0, a1), &ok);
       }
       if (!ok) return ir_gap(e->type, "assign-op", 0, (int)k);
@@ -5212,9 +5222,10 @@ static char *ir_fpclass_map(an_expr_node_ptr e, char *c)
 }
 
 /* The floating-point classification and comparison built-ins (<cmath>'s isnan, isinf, isfinite, isnormal, signbit, fpclassify,
-   isgreater ...): 1 when NAME is one and its lowering is in *out. x - x is 0 for a finite x and NaN for an infinity or a NaN,
-   which tells them apart without bit tricks; the comparisons are the ordered ones QBE has (false when unordered), which is
-   what isgreater and friends mean (no exception is raised, there is no floating-point environment here). The results are int. */
+   isgreater ...): 1 when NAME is one and its lowering is in *out. None of the classifications may raise the invalid exception:
+   x - x does for an infinity, and an ordered comparison with a NaN does on arm64 (fcmpe), so they are made of == and !=, which
+   are quiet, and isnormal compares only a finite number. The comparisons are the ordered ones QBE has (false when unordered).
+   The results are int. */
 static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
 {
   static const char *const cmp[] = { "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" };
@@ -5282,27 +5293,39 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
       return 1;
     }
     {
-      char *d = ir_let(t, ir_fmt("(fsub %s %s %s)", t, x.s, x.s));
-      char *isnum = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, x.s, x.s)));        /* not a NaN */
-      char *finite = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, d, d)));           /* neither NaN nor infinite */
+      char *isnum = NULL, *plus = NULL, *minus = NULL;
+      int normal = strcmp(name, "isnormal") == 0;
+      if (strcmp(name, "isinf") != 0 && strcmp(name, "isinf_sign") != 0)
+        isnum = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, x.s, x.s)));   /* not a NaN */
+      if (strcmp(name, "isnan") != 0) {
+        plus = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s (const %s +Infinity))", t, x.s, t)));
+        minus = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s (const %s -Infinity))", t, x.s, t)));
+      }
       if (strcmp(name, "isnan") == 0) {
         r = ir_o2("xor", it, isnum, ir_k(it, 1));
-      } else if (strcmp(name, "isfinite") == 0) {
-        r = finite;
-      } else if (strcmp(name, "isnormal") == 0) {
-        /* finite and |x| >= the smallest normal number */
-        const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
-        char *big = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s %s) %s)", t, t, mn, x.s)));
-        char *small = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s -%s))", t, x.s, t, mn)));
-        r = ir_o2("and", it, ir_o2("or", it, big, small), finite);
+      } else if (strcmp(name, "isinf") == 0) {
+        r = ir_o2("or", it, plus, minus);
+      } else if (strcmp(name, "isinf_sign") == 0) {
+        r = ir_o2("wsub", it, plus, minus);   /* 1, -1 or 0 */
       } else {
-        char *isinf = ir_o2("and", it, isnum, ir_o2("xor", it, finite, ir_k(it, 1)));   /* a number that is not finite */
-        if (strcmp(name, "isinf") == 0) {
-          r = isinf;
-        } else {
-          char *neg = ir_cv(it, ir_let("bool", ir_fmt("(lt.f %s %s %s)", t, x.s, ir_zero(a1->type))));
-          char *sgn = ir_o2("wsub", it, ir_k(it, 1), ir_o2("wmul", it, neg, ir_k(it, 2)));   /* 1 or -1 */
-          r = ir_o2("wmul", it, isinf, sgn);
+        r = ir_o2("and", it, isnum, ir_o2("xor", it, ir_o2("or", it, plus, minus), ir_k(it, 1)));   /* finite */
+        if (normal) {
+          /* and |x| >= the smallest normal number: compared only when x is finite */
+          const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
+          int d = ir_depth;
+          char *finite = ir_let("bool", ir_fmt("(ne %s %s %s)", it, r, ir_k(it, 0)));
+          r = ir_let(it, ir_k(it, 0));
+          ir_line(d, ir_fmt("(if %s", finite));
+          ir_line(d + 1, "(then");
+          ir_depth = d + 2;
+          {
+            char *big = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s %s) %s)", t, t, mn, x.s)));
+            char *small = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s -%s))", t, x.s, t, mn)));
+            ir_emit(ir_fmt("(set %s %s)", r, ir_o2("or", it, big, small)));
+          }
+          ir_close(1);
+          ir_close(1);
+          ir_depth = d;
         }
       }
     }
@@ -5475,9 +5498,18 @@ static ir_val ir_builtin_overflow(an_expr_node_ptr e, int op, int pred)
 /* __builtin_ia32_addcarryx_u32/u64 (CIN, A, B, &OUT) and __builtin_ia32_sbb_u32/u64: the ADC / SBB of the x86 intrinsics
    _addcarry_u64 and _subborrow_u64 ({fmt}'s uint128_fallback::operator+= uses the first). OUT gets A + B + CIN (A - B - CIN)
    wrapped to the type of *OUT; the value is the carry (borrow) out, 0 or 1, as an unsigned char. With R1 = A + B (A - B) the
-   carry out is (R1 < A) | (R1 + CIN < R1), the borrow out (A < B) | (R1 < CIN). Straight-line IR, like the overflow builtins. */
-static int ir_carry_name(const char *n, int *sub)
+   carry out is (R1 < A) | (R1 + CIN < R1), the borrow out (A < B) | (R1 < CIN). Straight-line IR, like the overflow builtins.
+   GCC 14's and clang's __builtin_addc, addcl, addcll (A, B, CIN, &COUT) and subc, subcl, subcll are the same with the result as the
+   value and the carry in *COUT, all of one unsigned type; the carry in is any value (*generic; {fmt} uses __builtin_addcll). */
+static int ir_carry_name(const char *n, int *sub, int *generic)
 {
+  *generic = 0;
+  if (strncmp(n, "addc", 4) == 0 || strncmp(n, "subc", 4) == 0) {
+    if (n[4] != 0 && strcmp(n + 4, "l") != 0 && strcmp(n + 4, "ll") != 0) return 0;
+    *sub = n[0] == 's';
+    *generic = 1;
+    return 1;
+  }
   /* gcc spells them addcarryx and sbb, clang addcarry and subborrow */
   if (strncmp(n, "ia32_", 5) != 0) return 0;
   n += 5;
@@ -5488,7 +5520,7 @@ static int ir_carry_name(const char *n, int *sub)
   return 0;
 }
 
-static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
+static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub, int generic)
 {
   an_expr_node_ptr n0 = ir_operand(e, 1), n1 = ir_operand(e, 2), n2 = ir_operand(e, 3), n3 = ir_operand(e, 4);
   a_type_ptr rt;
@@ -5508,8 +5540,14 @@ static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
   x = ir_rval(n1);
   y = ir_rval(n2);
   p = ir_rval(n3);
+  if (generic) {
+    ir_val first = c;
+    c = y;
+    y = x;
+    x = first;
+  }
   /* the carry in is any nonzero byte */
-  cin = ir_cv(T, ir_let("bool", ir_fmt("(ne unsigned_char %s %s)", ir_cv("unsigned_char", c.s), ir_k("unsigned_char", 0))));
+  cin = generic ? ir_cv(T, c.s) : ir_cv(T, ir_let("bool", ir_fmt("(ne unsigned_char %s %s)", ir_cv("unsigned_char", c.s), ir_k("unsigned_char", 0))));
   xs = ir_cv(T, x.s);
   ys = ir_cv(T, y.s);
   r1 = ir_o2(sub ? "wsub" : "wadd", T, xs, ys);
@@ -5521,12 +5559,16 @@ static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
     b1 = ir_let("bool", ir_fmt("(lt.u %s %s %s)", T, r1, xs));
     b2 = ir_let("bool", ir_fmt("(lt.u %s %s %s)", T, r2, r1));
   }
-  ir_store(rt, p.s, r2, 0);
+  if (!generic) ir_store(rt, p.s, r2, 0);
   /* the two conversions in a fixed order: as arguments of one call their order was the compiler's (gcc's, a clang-built front end's differ) */
   b1 = ir_cv("unsigned_char", b1);
   b2 = ir_cv("unsigned_char", b2);
   carry = ir_o2("or", "unsigned_char", b1, b2);
   ir_note(0, eok_call, 1);
+  if (generic) {
+    ir_store(rt, p.s, ir_cv(T, carry), 0);
+    return ir_mk_value(r2, e->type);
+  }
   return ir_mk_value(carry, e->type);
 }
 
@@ -5882,13 +5924,13 @@ static unsigned long long ir_object_size(an_expr_node_ptr e)
 static int ir_builtin_call(an_expr_node_ptr e, const char *name, ir_val *out)
 {
   an_expr_node_ptr arg = ir_operand(e, 1);
-  int op, pred, bits, kind;
+  int op, pred, bits, kind, generic;
   if (ir_ovf_name(name, &op, &pred)) {
     *out = ir_builtin_overflow(e, op, pred);
     return 1;
   }
-  if (ir_carry_name(name, &op)) {
-    *out = ir_builtin_carry(e, op);
+  if (ir_carry_name(name, &op, &generic)) {
+    *out = ir_builtin_carry(e, op, generic);
     return 1;
   }
   if ((kind = ir_bit_name(name, &bits)) != 0) {
@@ -8506,8 +8548,22 @@ static void ir_switch_wide(a_statement_ptr s, ir_val v, int d)
    passed. A block (and a for statement, whose first clause declares into its own scope) pops what it pushed, running the calls
    unless it ends in a return. A return runs all of them after the value is computed, a goto the ones above its label's count
    (ir_cu_scan, the labels' counts before the body is lowered; break and continue are gotos of the lowered IL). A `continue` the
-   printer writes as (continue) ends the body, so it runs down to the count at the loop's entry. */
-static a_variable_ptr *ir_cu_vars;
+   printer writes as (continue) ends the body, so it runs down to the count at the loop's entry.
+
+   In C++ the cleanup is a frame of the exception tables too (be/nfcxx_ir_eh.h), from the end of the variable's initialization on: an
+   exception runs it between the destructors of what was made after it and before it. A path that leaves the scope destroys objects
+   in the code of the front end, which tells the region before each one; where that is a region outside of the frame, the call comes first
+   (ir_cu_region), and the ones after it on this path do not make it again (IR_CU_RAN). The text then goes back into the region. */
+enum { IR_CU_WAITS, IR_CU_LIVE, IR_CU_RAN };
+typedef struct ir_cu_item {
+  a_variable_ptr var;
+  int state;
+  a_statement_ptr decl, init;     /* waits for the end of the statement init; for the region of the object when it is NULL */
+#if IR_EH_TABLES
+  ir_eh_frame *frame, *was;       /* was: the innermost frame where the text goes on after a path that ran it */
+#endif
+} ir_cu_item;
+static ir_cu_item *ir_cu_vars;
 static int ir_cu_loop_h[256]; /* (IR_LOOP_MAX, below)  ir_cu_n at the entry of each open loop, by ir_loop_n */
 
 static int ir_cu_is(a_variable_ptr v) { return v->cleanup_routine != NULL; }
@@ -8522,37 +8578,166 @@ static void ir_cu_reset(void)
   }
 }
 
-static void ir_cu_push(a_variable_ptr v)
+/* the unit has such an attribute: functions are lowered with regions, also without exceptions (scripts/setup-pathb.sh) */
+BEGIN_EDG_NAMESPACE
+int nfcxx_cleanup_seen;
+END_EDG_NAMESPACE
+
+/* C++: the regions tell where the scopes end, and the cleanups are in the exception tables. */
+static int ir_cu_eh(void)
+{
+#if IR_EH_TABLES
+  return !C_mode() && (exceptions_enabled || nfcxx_cleanup_seen);
+#else
+  return 0;
+#endif
+}
+
+static void ir_cu_live(ir_cu_item *c)
+{
+  c->state = IR_CU_LIVE;
+#if IR_EH_TABLES
+  if (ir_cu_eh()) {
+    if ((c->frame = (ir_eh_frame *)calloc(1, sizeof *c->frame)) == NULL) abort();
+    c->frame->parent = ir_eh_cur;
+    c->frame->entry_region = ir_eh_region;
+    c->frame->id = ++ir_eh_nframe;
+    c->frame->cu = c->var;
+    ir_eh_cur = c->frame;
+    ir_eh_sync();
+  }
+#endif
+}
+
+static void ir_cu_add(a_variable_ptr v, int state, a_statement_ptr decl, a_statement_ptr init)
 {
   if (ir_cu_n == ir_cu_cap) {
     ir_cu_cap = ir_cu_cap ? 2 * ir_cu_cap : 16;
-    ir_cu_vars = (a_variable_ptr *)realloc(ir_cu_vars, ir_cu_cap * sizeof *ir_cu_vars);
+    ir_cu_vars = (ir_cu_item *)realloc(ir_cu_vars, ir_cu_cap * sizeof *ir_cu_vars);
     if (ir_cu_vars == NULL) abort();
   }
-  ir_cu_vars[ir_cu_n++] = v;
+  memset(&ir_cu_vars[ir_cu_n], 0, sizeof *ir_cu_vars);
+  ir_cu_vars[ir_cu_n].var = v;
+  ir_cu_vars[ir_cu_n].state = state;
+  ir_cu_vars[ir_cu_n].decl = decl;
+  ir_cu_vars[ir_cu_n].init = init;
+  ir_cu_n++;
+}
+static void ir_cu_push(a_variable_ptr v)
+{
+  ir_cu_add(v, IR_CU_LIVE, NULL, NULL);
+  ir_cu_live(&ir_cu_vars[ir_cu_n - 1]);
 }
 
-/* The calls of the cleanup functions of the variables above count `to`, most recent first (they stay on the stack: the code
-   after a jump is still lowered). */
+/* The call of the cleanup function of v, or the memory of an `omp allocate` given back. */
 static int ir_omp_allocd_free(a_variable_ptr v, int d);
-static void ir_cu_run(int to, int d)
+static void ir_cu_call(a_variable_ptr v, int d)
+{
+  if (v->cleanup_routine == NULL) (void)ir_omp_allocd_free(v, d);
+  else ir_line(d, ir_fmt("(eval (call void &\"%s\" %s))", ir_rout_name(v->cleanup_routine), ir_var_addr(v, v->type, 0).s));
+}
+
+/* The calls of the cleanup functions of the variables above count `to`, most recent first. They stay on the stack: the code after a jump
+   is still lowered, from the frame that ir_cu_run returns (ir_cu_back). */
+static void *ir_cu_run(int to, int d)
 {
   int i;
+#if IR_EH_TABLES
+  void *was = ir_eh_cur;
+#else
+  void *was = NULL;
+#endif
   for (i = ir_cu_n - 1; i >= to; i--) {
-    a_variable_ptr v = ir_cu_vars[i];
-    if (v->cleanup_routine == NULL) { (void)ir_omp_allocd_free(v, d); continue; }      /* memory of an `omp allocate` */
-    ir_line(d, ir_fmt("(eval (call void &\"%s\" %s))", ir_rout_name(v->cleanup_routine), ir_var_addr(v, v->type, 0).s));
+    ir_cu_item *c = &ir_cu_vars[i];
+    if (c->state == IR_CU_RAN) continue;
+#if IR_EH_TABLES
+    if (c->frame != NULL) {      /* an exception in it does not run it again */
+      ir_eh_cur = c->frame->parent;
+      ir_depth = d;
+      ir_eh_sync();
+    }
+#endif
+    ir_cu_call(c->var, d);
   }
+  return was;
+}
+
+static void ir_cu_back(void *was)
+{
+#if IR_EH_TABLES
+  ir_eh_cur = (ir_eh_frame *)was;
+#else
+  (void)was;
+#endif
 }
 
 /* A scope ends at mark: run what it holds (emit: not when it ended in a return) and pop it. */
 static void ir_cu_close(int mark, int d, int emit)
 {
   if (ir_cu_n > mark) {
-    if (emit) ir_cu_run(mark, d);
+    if (emit) (void)ir_cu_run(mark, d);
+#if IR_EH_TABLES
+    {
+      int i;
+      for (i = mark; i < ir_cu_n && ir_cu_vars[i].state != IR_CU_LIVE; i++) ;
+      if (i < ir_cu_n && ir_cu_vars[i].frame != NULL) ir_eh_cur = ir_cu_vars[i].frame->parent;
+    }
+#endif
     ir_cu_n = mark;
   }
 }
+
+/* The code goes to region r. */
+static void ir_cu_region(unsigned long r)
+{
+#if IR_EH_TABLES
+  int i, to;
+  for (to = 0; to < ir_cu_n; to++) {
+    ir_cu_item *c = &ir_cu_vars[to];
+    unsigned long x = r;
+    if (c->state == IR_CU_WAITS || c->frame == NULL) continue;
+    while (x != c->frame->entry_region && x != null_eh_region_number && x < (unsigned long)ir_eh_nrt) x = ir_eh_rt[x].next;
+    if (x != c->frame->entry_region) break;
+    if (c->state == IR_CU_RAN) {      /* the text after a path that left */
+      c->state = IR_CU_LIVE;
+      ir_eh_cur = c->was;
+    }
+  }
+  for (i = ir_cu_n - 1; i >= to; i--) {
+    ir_cu_item *c = &ir_cu_vars[i];
+    if (c->state != IR_CU_LIVE || c->frame == NULL) continue;
+    c->was = ir_eh_cur;
+    ir_eh_cur = c->frame->parent;
+    ir_eh_region = c->frame->entry_region;
+    ir_eh_sync();
+    ir_cu_call(c->var, ir_depth);
+    c->state = IR_CU_RAN;
+  }
+#else
+  (void)r;
+#endif
+}
+
+/* The object of the region r is made, or (null_eh_region_number) the statement after has been written: the cleanups that waited for it. */
+static void ir_cu_wake(unsigned long r, a_statement_ptr after)
+{
+  int i;
+  for (i = 0; i < ir_cu_n && ir_cu_vars[i].state != IR_CU_WAITS; i++) ;
+  for (; i < ir_cu_n; i++) {
+    ir_cu_item *c = &ir_cu_vars[i];
+    if (c->state != IR_CU_WAITS) continue;
+    if (c->init != NULL) {
+      if (c->init != after && c->init != c->decl) return;
+#if IR_EH_TABLES
+    } else if (r == null_eh_region_number || ir_eh_region_var((int)r) != c->var) {
+      return;
+#endif
+    }
+    ir_cu_live(c);
+  }
+}
+static void ir_cu_inited(unsigned long r) { ir_cu_wake(r, NULL); }
+static void ir_cu_after(a_statement_ptr s) { if (ir_cu_n > 0) ir_cu_wake(null_eh_region_number, s); }
 
 static void ir_cu_scan(a_statement_ptr s, int *n)
 {
@@ -8604,13 +8789,13 @@ static void ir_cu_scan(a_statement_ptr s, int *n)
   }
 }
 
-/* A jump to label lbl leaves the variables above the label's count. */
-static void ir_cu_jump(void *lbl, int d)
+/* A jump to label lbl leaves the variables above the label's count. For ir_cu_back, or NULL. */
+static void *ir_cu_jump(void *lbl, int d)
 {
   ir_lbl_depth *l;
-  if (ir_cu_n == 0) return;
+  if (ir_cu_n == 0) return NULL;
   for (l = ir_cu_labels; l != NULL && l->lbl != lbl; l = l->next) ;
-  if (l != NULL && ir_cu_n > l->depth) ir_cu_run(l->depth, d);
+  return l != NULL && ir_cu_n > l->depth ? ir_cu_run(l->depth, d) : NULL;
 }
 
 /* `continue`. The lowered IL turns it into a goto to an unnamed label that ends the loop body. Each loop on the
@@ -8646,7 +8831,10 @@ static void ir_loop_pop(void) { ir_loop_n--; }
 
 static void ir_stmt_list(a_statement_ptr s, int d)
 {
-  for (; s != NULL; s = s->next) ir_stmt(s, d);
+  for (; s != NULL; s = s->next) {
+    ir_stmt(s, d);
+    ir_cu_after(s);
+  }
 }
 
 /* The loop-exit test: (if COND (then) (else (break))). */
@@ -9236,9 +9424,11 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
 static void ir_emit_goto(a_label_ptr lbl, int d)
 {
   if (ir_loop_n > 0 && ir_loop_cont[ir_loop_n - 1] == (void *)lbl) {
+    void *was;
+    was = ir_cu_run(ir_cu_loop_h[ir_loop_n - 1], d); /* the body ends here: its cleanups run */
     ir_fact_jump((void *)lbl, d);
-    ir_cu_run(ir_cu_loop_h[ir_loop_n - 1], d); /* the body ends here: its cleanups run */
     ir_line(d, "(continue)");
+    ir_cu_back(was);
     return;
   }
   {
@@ -9246,9 +9436,12 @@ static void ir_emit_goto(a_label_ptr lbl, int d)
     for (i = 0; i < ir_loop_n - 1; i++)
       if (ir_loop_cont[i] == (void *)lbl) ir_loop_kept[i] = 1;
   }
-  ir_fact_jump((void *)lbl, d);
-  ir_cu_jump((void *)lbl, d);
-  ir_line(d, ir_fmt("(goto %s)", ir_tab_get(&ir_labels, lbl, ir_name_or(lbl->source_corresp.name, "label"), "")));
+  {
+    void *was = ir_cu_jump((void *)lbl, d);
+    ir_fact_jump((void *)lbl, d);
+    ir_line(d, ir_fmt("(goto %s)", ir_tab_get(&ir_labels, lbl, ir_name_or(lbl->source_corresp.name, "label"), "")));
+    if (was != NULL) ir_cu_back(was);
+  }
 }
 
 /* The address-taken labels of the function body (a GNU `goto *p` can reach only those). */
@@ -9598,6 +9791,7 @@ static void ir_loc_stmt(a_statement_ptr s, int d)
   const char *c;
   if (!ir_loc || s == NULL || s->position.seq == 0) return;
   if (conv_seq_to_file_and_line(s->position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return;
+  fname = nfcxx_map_name(fname, "debug");
   if (ir_loc_file != NULL && strcmp(ir_loc_file, fname) == 0 && ir_loc_line == (unsigned long long)line) return;
   free(ir_loc_file);
   ir_loc_file = strdup(fname);
@@ -9776,13 +9970,41 @@ static void ir_case_range(a_switch_case_entry_ptr entry, int d)
 }
 #endif
 
+static a_variable_ptr ir_omp_makes(a_statement_ptr s);
+/* The statement after s that initializes v, or NULL. */
+static a_statement_ptr ir_cu_init_of(a_statement_ptr s, a_variable_ptr v)
+{
+  for (s = s->next; s != NULL; s = s->next) {
+    an_expr_node_ptr f;
+    if (ir_omp_makes(s) != v) continue;
+    if (v->init_kind != (an_init_kind)initk_none) return s;
+    /* a constructor: without an initialization of the variable, anything else is a statement of the program */
+    f = s->expr != NULL && s->expr->kind == enk_operation ? ir_operand(s->expr, 0) : NULL;
+    return f != NULL && f->kind == enk_routine && f->variant.routine.ptr->special_kind == (a_special_function_kind)sfk_constructor ? s : NULL;
+  }
+  return NULL;
+}
+
 /* A declaration of locals with __attribute__((cleanup(f))): they join the stack of ir_cu_push. */
 static void ir_decl_cleanup(a_statement_ptr s, int d)
 {
   an_il_entity_list_entry_ptr entry;
-  (void)d;
-  for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next)
-    if (entry->entity.kind == iek_variable && ir_cu_is((a_variable_ptr)entry->entity.ptr)) ir_cu_push((a_variable_ptr)entry->entity.ptr);
+  int some = 0;
+  ir_depth = d;
+  for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next) {
+    a_variable_ptr v = (a_variable_ptr)entry->entity.ptr;
+    a_statement_ptr init = s;
+    if (entry->entity.kind != iek_variable || !ir_cu_is(v)) continue;
+#if IR_EH_TABLES
+    if (ir_cu_eh()) {
+      if (ir_eh_has_region(v)) init = NULL;
+      else if ((init = ir_cu_init_of(s, v)) == NULL) init = s;
+    }
+#endif
+    ir_cu_add(v, IR_CU_WAITS, s, init);
+    some = 1;
+  }
+  if (some) ir_cu_after(s);
 }
 
 /* The registration of a function-local static's destructor. EDG guards it with the variable's initialization guard,
@@ -9851,7 +10073,7 @@ static void ir_stmt(a_statement_ptr s, int d)
     ir_line(d, "(nil-stmt)");
     return;
   }
-  if (ir_omp && (s->has_associated_pragma || s->kind == stmk_expr || s == ir_omp_last || s == ir_omp_done || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
+  if (ir_omp && (s->has_associated_pragma || s->kind == stmk_expr || s == ir_omp_last || s == ir_omp_done || s == ir_omp_walk_at || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
   if (s->kind != stmk_block && s->kind != stmk_empty && s->kind != stmk_label) ir_loc_stmt(s, d);
   switch (s->kind) {
     case stmk_empty:
@@ -9868,6 +10090,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       (void)ir_rval(s->expr);
       ir_tmp_flush(&tmps, d);
       ir_tmp_end(&tmps, d);
+      ir_omp_declares_vla(s, d);
       return;
     }
 #if IR_EH_TABLES
@@ -10091,10 +10314,12 @@ static void ir_stmt(a_statement_ptr s, int d)
       return;
     case stmk_return:
       ir_note(1, stmk_return, 1);
+      {
+      void *was;
       /* The borrow facts close the open locals after the value is computed and before the return (flag only). */
       if (s->expr == NULL) {
         /* Falling off the end of a non-void function is undefined; main returns 0 (see ir_function). */
-        ir_cu_run(0, d);
+        was = ir_cu_run(0, d);
         ir_fact_close_all(d);
         if (ir_is_void(ir_ret_type) || ir_is_memval(ir_ret_type)) ir_line(d, "(return)");
         else if (ir_in_main) ir_line(d, ir_fmt("(return %s)", ir_zero(ir_ret_type)));
@@ -10107,17 +10332,20 @@ static void ir_stmt(a_statement_ptr s, int d)
         v = ir_rval(s->expr);
         if (!ir_is_void(s->expr->type) && ir_is_memval(ir_ret_type)) ir_copy(ir_ret_type, ir_sret, v.s);
         ir_tmp_flush(&tmps, d);
-        ir_cu_run(0, d);
+        was = ir_cu_run(0, d);
         ir_fact_close_all(d);
         ir_tmp_end(&tmps, d);
         if (ir_is_void(s->expr->type) || ir_is_memval(ir_ret_type)) ir_line(d, "(return)");
         else ir_line(d, ir_fmt("(return %s)", v.s));
+      }
+      ir_cu_back(was);
       }
       return;
     case stmk_decl:
       /* The declaration point. Storage is per function, so nothing is printed, except the borrow facts (flag only)
          and the zeroing of a local that its initialization does not cover all of (ir_decl_zero). */
       ir_note(1, stmk_decl, 1);
+      ir_omp_declares(s, d);
       ir_fact_decl(s, d);
       ir_decl_used_static(s);
       ir_decl_zero(s);

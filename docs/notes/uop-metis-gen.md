@@ -8,6 +8,7 @@ frontend (`~/layerprof/mtg` on the Metis host: `lower.py` and the `Emitter` of `
 |---|---|
 | `targets/metis_nd.rb` | dense C-order arrays with numpy's dtypes, float32 / float18 rounding, Python float `repr`, the blob files |
 | `targets/metis_lower.rb` | graph -> Metis IR: channel layout (64-channel blocks), swICR stem with the maxpool border, fused residual, offset storage, stem bias, MVM bias row |
+| `targets/metis_onnx.rb` | a quantized ONNX model -> that graph, without Python (see "From ONNX") |
 | `targets/metis_emit.rb` | IR -> program: segments by spatial size (batch 1 / B28 / HALF / BB), buffer homes, weight packing (`pack_weight`, swICR stem, block-diagonal depthwise, bias rows, residual identity tiles) |
 | `targets/metis_stream.rb` | IR -> the core's task stream, without AxScript and alto (`--axm`, see "Task streams") |
 | `targets/metis_{tasks,dpu,kernel_c}.rb`, `targets/stored_zip.rb` | what that shares with `tools/metis-llm/plamo3/taskstream`: the stream's words, DPU programs, the C around a stream, the container |
@@ -37,9 +38,14 @@ same lowered IR, segments and weight packing as the AxScript emitter and differs
 
 - **No copies.** An operation writes where its result has to be: a residual's slot, a concat's part, an image's place in the
   next segment's batch. alto's program gathers batches in L2 and copies them back.
-- **Weights ahead.** A step's weights, scales and biases are one blob in the order the core reads them, on its way from DDR while
-  the step before computes. So is the next image.
-- **L1** is allocated from the steps each buffer is live in. Where it is short, the biggest blobs lose their head start; if
+- **Weights ahead.** A step's weights, scales and biases are one blob in the order the core reads them, on its way into L1 while
+  steps before it compute. So is the next image.
+- **The IMC filled ahead.** The array has 4 sets. A step's weights go into sets the running step does not use, while that computes.
+- **Steps queued behind one another.** A step's commands are issued while the one before runs. Its IFDs wait for that one's ODR with a
+  hardware token, not the core with a software one.
+- **L2.** The blobs that are loaded most often (a batch gathered from smaller ones loads its weights again) stay in L2, up to `--l2=MB`
+  for each core, 7.5 unless told otherwise. The runtime loads no pool above about 8 MB there, and `--l2=0` leaves L2 to other models.
+- **L1** is allocated from the steps each buffer is live in. Where it is short, blobs start later; if
   that is not enough, the smaller batches of `--fallbacks` are tried in turn.
 
 On the card (h8, 2026-12-25, power limiter off, both builds on the same day), all outputs bit-exact with `exec_tg` on the IR
@@ -51,6 +57,36 @@ On the card (h8, 2026-12-25, power limiter off, both builds on the same day), al
 | ResNet-50 | 1902 | 1444 | 1761 | 2090 |
 | MobileNetV2 | 1952 | 1480 | 1858 | 2410 |
 | MobileNetV3-Small | 1347 | 886 | 2299 | 2932 |
+
+That was before the IMC was filled ahead, steps were queued and L2 was used. With those, against the same streams without (h8, the
+same day, all bit-exact on 8 images; images/s vary by some 5% from run to run, here the last run):
+
+| model (224 pixels unless noted) | us/image (1 core): before | now | images/s (4 cores): before | now |
+|---|---|---|---|---|
+| ResNet-18 | 573 | 494 | 5243 | 5811 |
+| ResNet-50 | 1443 | 1179 | 2086 | 2907 |
+| ResNeXt-50 | 1897 | 1540 | 1432 | 1930 |
+| MobileNetV2 | 1480 | 1253 | 2405 | 2860 |
+| MobileNetV3-Small | 886 | 720 | 2826 | 3800 |
+| SegNet, 128 | 572 | 451 | 1898 | 2167 |
+| RsNet, 128 | 648 | 487 | 4026 | 5324 |
+| AttnNet, 112 | 147 | 127 | 17160 | 19546 |
+| TinyNet | 554 | 505 | 5856 | 6309 |
+| TinyDet | 546 | 493 | 5014 | 5360 |
+| YOLOv8-like (256) | 1026 | 919 | 1899 | 2077 |
+| UNet | 1055 | 1008 | 1562 | 1723 |
+
+What each part gave, us/image on one core and images/s on four, added one after another:
+
+| model | before | L2 | + IMC ahead | + queued steps |
+|---|---|---|---|---|
+| ResNet-18 | 573, 5243 | 569, 5592 | 532, 5951 | 503, 5846 |
+| ResNet-50 | 1443, 2086 | 1418, 2437 | 1432, 2393 | 1177, 2876 |
+| MobileNetV2 | 1480, 2405 | 1479, 2452 | 1413, 2547 | 1264, 2851 |
+| MobileNetV3-Small | 886, 2826 | 853, 3460 | 774, 3625 | 719, 3796 |
+
+The last column also has a faster planner and better estimates of the steps' cycles. The rest of a step's cost is still about its
+matrix words; how long the commands take to issue was only inferred from a fit over these four models (some 4,400 cycles a step).
 
 The general bilinear `resize` and `attn` came later that day, so every operation the lowering emits has a stream now. Ours on the
 card, bit-exact on 8 images, next to alto's times of 2026-12-06 (128 images; the power limiter's state then is not recorded):
@@ -83,11 +119,48 @@ What the hardware does and the SDK does not say:
   has to be folded into its rows.
 - The IAU's registers live from one command to the next, so a sum too long for its memory is a loop between two short programs.
 - DPU opcode 9 is `min`.
+- An IMC set can be written while another one computes.
+- An ODR's `produce` token to an IFD comes when its last word is in L1.
+- The runtime refuses a constant pool of no bytes.
 - `vtrsp_mode` 1 transposes 64 words by 64 bytes, but only on an ODR. The IFD that loads the IMC takes the bits and ignores them.
 
 `tests/uop/metis/test_metis_stream.rb` runs generated streams in an interpreter with these rules (`metis_sim.rb`) and compares every
 output with the IR evaluated directly. It has no notion of time, and its lookup table is only the same on both sides, not the
 hardware's.
+
+## From ONNX
+
+`metis_gen.rb MODEL.onnx OUT [--axm=..]` takes a CNN with `QuantizeLinear` / `DequantizeLinear` pairs, as onnxruntime's static quantization
+writes them, and needs no Python. `OUT/io.json` has the scales of the input `x` and of the outputs.
+
+- **A pair is a range, not a scale.** The Metis wants scales without a zero point (int8, or 0..255 after a relu), so the importer reads the real
+  values a pair can stand for and picks its own scale. Concats, pools and slices share one between operands and results. int8 weights stay as
+  they are if they are within -127..127.
+- **Functions** are trees of `scripts/uopgen/expr.rb`, the ones the Hexagon kernels are rendered from. What reads one value only, in one op or in
+  pieces (`x * HardSigmoid(x)`), becomes one tree, and goes into the convolution before it as a relu, a clip or a table of 16 straight pieces.
+  The table is constant past the range it was made for. Without a pair between the convolution and the function, the range is what the
+  weights can reach, less what the function's result does not show.
+- **Sums** of operands with scales of their own are a new op, `qadd` (`a ka + b kb + c`, two `fma`s of the DPU). One scale for both cost up to a
+  factor of 6 in resolution: ResNet-50's outputs had a cosine of 0.86 to the float model's, now 0.96. Only the task stream (`--axm`) has
+  it, so no AxScript is written for such a model.
+- **Lopsided values** (a hard swish's go from -0.375 to some large value) would use half of int8, so they get a zero point. The convolution
+  that reads one takes it out in its bias and pads with it. A product does it in the DPU: `qmul`, `(a - za) (b - zb) k + zo`, three `fma`s; its
+  gate stays float16 if a convolution makes it. Like `qadd`, only the task stream has it.
+- Anything else (asymmetric padding, a view that nothing puts back, an unknown op, transformers) is an error with the op's name.
+
+300 ImageNet images, right answers and cosine of the outputs to the float model's; time on one core and images/s on four (H8, 2026-12-26). The
+card's outputs are bit-exact with the lowered IR on 8 images of each.
+
+| model | float | onnxruntime int8 | Metis | cosine: onnxruntime | Metis | us/image | images/s |
+|---|---|---|---|---|---|---|---|
+| ResNet-18 | 212 | 217 | 217 | 0.998 | 0.997 | 546 | 5713 |
+| ResNet-50 | 241 | 238 | 239 | 0.988 | 0.964 | 1392 | 2323 |
+| MobileNetV2 | 220 | 216 | 230 | 0.584 | 0.567 | 1075 | 3196 |
+| ShuffleNetV2 | 218 | 220 | 217 | 0.989 | 0.988 | 442 | 6608 |
+| MobileNetV3-Large | 235 | 221 | 211 | 0.841 | 0.827 | 2505 | 932 |
+
+MobileNetV3 is still the weakest. Before lopsided values had zero points and gates were float16, its cosine was 0.706 and 207 answers were right.
+Most of what is lost is lost in onnxruntime too: after the first depthwise block both are at 8 dB of signal to noise.
 
 ## Formats
 

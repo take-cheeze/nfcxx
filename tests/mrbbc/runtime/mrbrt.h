@@ -774,6 +774,11 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 /* String#each_char without a block: an Array of the one-byte Strings of recv */
 void mrbbc_str_chars(MV *dst, const MV *recv);
+/* CRuby's UTF-8 Strings from here on: lengths and indices in characters, inspect and case mappings by Unicode (the
+ * closed-world prelude's __utf8_strings) */
+void mrbbc_utf8_strings(void);
+/* the prelude's unicode_normalize (argv: the String, the form's number, whether only to ask) */
+void mrbbc_normalize(MV *dst, const MV *argv, long argc);
 void mrbbc_str_lines(MV *dst, const MV *recv);
 /* the case mappings with CRuby option arguments (argv: the receiver and argc - 1 options; which: enum mrbbc_str_mut) */
 void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which);
@@ -881,6 +886,8 @@ void mrbbc_binop_at(int op, MV *a);
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
+/* the same with room for cap bytes, for a String that is appended to next (the lowering's STR_ROOM) */
+void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap);
 /* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
  * mutation copies the bytes. */
 void mrbbc_str_new_static(MV *dst, const char *p, long n);
@@ -954,6 +961,7 @@ int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, lon
 void mrbbc_no_method_i(const MV *recv, int sym) __attribute__((noreturn));
 void mrbbc_send_fail_i(const MV *recv, int sym, int pub) __attribute__((noreturn));
 void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_sym_cells(MV *cells, const char *ids, long n); /* the words of the program's Symbol literals */
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);
 /* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
@@ -1079,7 +1087,7 @@ int mrbbc_chr_enc_at(const MV *a);
 int mrbbc_chr_enc_at0(const MV *s);
 void mrbbc_chr_make(MV *dst, int ch);
 /* The String literal that is the argument of a core method (the lowering's STR_ARG), whose receiver is dst[-1]: the site's one
- * frozen String, kept in *cell, for an Array (ary: the method is join) or a String of no program class; else a new String. */
+ * frozen String, kept in *cell, for an Array (ary: the method is join or pack) or a String of no program class; else a new String. */
 void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary);
 /* a[1].join(a[2]) (a[1].join unless sep) appended to a[0], a String nothing else holds, and 1, for an Array of Strings of
  * a[0]'s encoding (the lowering's JOIN_OWN); else 0 with nothing done. */
@@ -1186,6 +1194,9 @@ void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk);
  * which is a group number 0..9 ($& is 0), or one of enum mrbbc_match_global. */
 enum mrbbc_match_global { MRBBC_MG_MATCH = -1, MRBBC_MG_PRE = -2, MRBBC_MG_POST = -3, MRBBC_MG_LAST_GROUP = -4 };
 void mrbbc_match_global(MV *dst, int which);
+/* the last match of a method that reads it, kept in SLOT over the calls the method makes */
+void mrbbc_match_hold(MV *slot);
+void mrbbc_match_unhold(MV *slot);
 
 /* dst = recv.is_a?(arg), recv.respond_to?(arg) or recv.instance_of?(arg) (which: enum mrbbc_reflection). is_a? takes a
  * class or a module (a module is an ancestor when the class or a superclass includes it, see mrbbc_include); respond_to?
@@ -1254,6 +1265,8 @@ void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind
                     const char *shadow);
 void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);
 int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub);
+/* (the top level of a program that computes the name of an attr_* call tells the runtime of the two bodies: mrb_lower.cpp) */
+void mrbbc_dyn_attr_ids(int rid, int wid, const char *shadow);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 void mrbbc_const_get2(MV *dst, const MV *mod, const MV *name, const MV *inherit);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
@@ -1397,9 +1410,12 @@ void mrbbc_str_reserve(MV *s, long capa);
 void mrbbc_str_set_len(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
 void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRING, its String kept in the site's cell */
+void mrbbc_fstr_ic(MV *dst, const char *p, long n, MV *cell);          /* the same, which reads the cell first */
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* mrbbc_str_new_cmp with the site's cell, which keeps the frozen String (as mrbbc_str_new_frozen_ic's) */
+void mrbbc_str_new_cmp_ic(MV *dst, const char *p, long n, const MV *lhs, MV *cell);
 /* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
@@ -1421,7 +1437,7 @@ void mrbbc_hash_has_value(MV *dst, const MV *recv, const MV *value);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
-void mrbbc_new_blk_check(const MV *cls);
+void mrbbc_new_blk_check(const MV *cls, const MV *blk);
 /* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
@@ -1559,6 +1575,7 @@ void mrbbc_child_status(MV *dst);
  * Kernel#fork and Process.fork (recv nil or Process), Kernel#syscall */
 void mrbbc_io_open_send(MV *dst, MV *argv, long argc, long kw, const MV *blk, const char *name);
 void mrbbc_fork(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_fork_send(MV *recv, MV *blk);
 void mrbbc_syscall(MV *dst, MV *argv, long argc);
 /* json_prelude.rb's primitive: argv is self, the operation and its arguments */
 void mrbbc_json(MV *dst, MV *argv, long argc);

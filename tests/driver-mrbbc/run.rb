@@ -5,6 +5,7 @@
 root = File.expand_path("../..", __dir__)
 require File.join(root, "scripts/nfcxx-body")
 require File.join(root, "scripts/nfcxx-setup")
+require File.join(root, "scripts/pathb-cg")
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -47,8 +48,8 @@ end
 
 Dir.mktmpdir("driver-mrbbc") do |tree|
   t0 = Time.at(1_600_000_000)
-  outside = File.join(tree, "outside-tool")          # an input given by absolute path (an overridden QBE)
-  inputs = %w[scripts/a.rb bc2cpp/tools/bc2cpp/b.rb build/qbe/qbe] + [outside]
+  outside = File.join(tree, "outside-tool")          # an input given by absolute path (an overridden code generator)
+  inputs = %w[scripts/a.rb bc2cpp/tools/bc2cpp/b.rb build/pathb-cg/pathb-cg] + [outside]
   inputs.each do |path|
     full = path.start_with?("/") ? path : File.join(tree, path)
     FileUtils.mkdir_p(File.dirname(full))
@@ -64,8 +65,16 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
   NfcxxMrbbc.write_stamp(exe, ["test"], inputs, tree)
   agree("built after every input", tree, exe, true)
   expect("stamp lists the inputs", NfcxxMrbbc.stamp_inputs(exe) == inputs)
+  Dir.mktmpdir("driver-mrbbc-copy") do |dir|   # an installed copy: the executable has the paths of the tree it was built in
+    copy = File.join(dir, "copy")
+    FileUtils.cp_r(tree, copy, preserve: true)
+    agree("in a copy of the tree", copy, File.join(copy, "build/mrbbc-scripts/helper"), false)
+    link = File.join(dir, "link")
+    File.symlink(tree, link)
+    agree("through a link to the tree", link, File.join(link, "build/mrbbc-scripts/helper"), true)
+  end
   [["a newer source", "scripts/a.rb", 20], ["a newer compiler file", "bc2cpp/tools/bc2cpp/b.rb", 20],
-   ["a newer QBE", "build/qbe/qbe", 20], ["a newer input outside the tree", outside, 20],
+   ["a newer code generator", "build/pathb-cg/pathb-cg", 20], ["a newer input outside the tree", outside, 20],
    ["an input newer by a fraction of a second", "scripts/a.rb", 10.25], ["an input as old as the executable", "scripts/a.rb", 10]].each do |label, path, at|
     full = path.start_with?("/") ? path : File.join(tree, path)
     File.utime(t0 + at, t0 + at, full)
@@ -91,22 +100,22 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
   File.utime(t0 + 20, t0 + 20, File.join(tree, "bc2cpp/tools/bc2cpp/b.rb"))
   expect("up_to_date! with the same bytes", NfcxxMrbbc.up_to_date!(exe, ["test"], tree) && NfcxxMrbbc.stamp_fresh?(exe, tree))
   expect("up_to_date! with other settings", !NfcxxMrbbc.up_to_date!(exe, ["other"], tree))
-  File.write(File.join(tree, "build/qbe/qbe"), "another QBE")
-  expect("up_to_date! with another QBE", !NfcxxMrbbc.up_to_date!(exe, ["test"], tree))
+  File.write(File.join(tree, "build/pathb-cg/pathb-cg"), "another one")
+  expect("up_to_date! with another code generator", !NfcxxMrbbc.up_to_date!(exe, ["test"], tree))
 end
 
 # 1b. the real stamps: each built helper's stamp lists its sources and the compiler's inputs, and in a copy of those inputs
-# (times kept) the helper is fresh, touching a bc2cpp tool source or the QBE executable makes it stale, and touching a file the
+# (times kept) the helper is fresh, touching a bc2cpp tool source or the code generator makes it stale, and touching a file the
 # build does not read (another bc2cpp file) does not. The check's cost on the driver's hot path is measured.
 NfcxxMrbbc::HELPERS.each_key do |name|
   exe = NfcxxMrbbc.exe_path(name)
   inputs = NfcxxMrbbc.stamp_inputs(exe)
   next unless inputs && NfcxxMrbbc.fresh?(name)
-  qbe = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "build/qbe/qbe")))
+  codegen = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "tools/pathb-cg/main.cpp")))
   missing = NfcxxMrbbc.sources(name) + %w[scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb bc2cpp/tools/bc2cpp/bc2cpp.rb
                                            bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb
                                            tests/mrbbc/runtime/mrbrt.c build/mrbbc/mrbbc_lower tools/mrbbc/mrb_lower.cpp
-                                           Gemfile.lock] + [qbe] - inputs
+                                           Gemfile.lock scripts/mrbbc-codegen] + [codegen] - inputs
   expect("#{name}: stamp lists the build's inputs", missing.empty?, "missing #{missing.inspect}")
   tool = inputs.find { |path| path.start_with?("bc2cpp/tools/bc2cpp/") && path != "bc2cpp/tools/bc2cpp/bc2cpp.rb" }
   unread = Dir.glob("bc2cpp/tools/bc2cpp/*.rb", base: root).sort.find { |path| !inputs.include?(path) }
@@ -118,14 +127,15 @@ NfcxxMrbbc::HELPERS.each_key do |name|
       FileUtils.cp(File.join(root, path), dest, preserve: true)
     end
     (inputs + [unread]).each(&copy)
-    copied_qbe = qbe.start_with?("/") ? nil : File.join(tree, qbe)
+    copied_codegen = codegen.start_with?("/") ? nil : File.join(tree, codegen)
     texe = File.join(tree, "build/mrbbc-scripts", name)
     FileUtils.mkdir_p(File.dirname(texe))
     FileUtils.cp(exe, texe, preserve: true)
-    FileUtils.cp(NfcxxMrbbc.stamp_path(exe), NfcxxMrbbc.stamp_path(texe), preserve: true)
+    # (the stamp of a build in TREE)
+    File.write(NfcxxMrbbc.stamp_path(texe), File.read(NfcxxMrbbc.stamp_path(exe)).sub(/ root=.*/) { " root=#{tree}" })
     agree("#{name}: untouched", tree, texe, true)
     later = File.mtime(texe) + 1
-    [["a bc2cpp tool source (#{tool})", File.join(tree, tool), false], ["the QBE executable", copied_qbe, false],
+    [["a bc2cpp tool source (#{tool})", File.join(tree, tool), false], ["the code generator", copied_codegen, false],
      ["a bc2cpp file the build did not read (#{unread})", unread && File.join(tree, unread), true]].each do |label, path, want|
       next unless path
       old = File.mtime(path)
@@ -143,8 +153,11 @@ NfcxxMrbbc::HELPERS.each_key do |name|
     (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1e6 / n
   end.min
   puts format("fresh?(%s): %.1f us (%d inputs)", name, us, inputs.size)
-  # the budget is well under a millisecond; the bound leaves room for a loaded CI runner
-  expect("#{name}: fresh? costs under 1 ms", us < 1000, format("%.1f us", us))
+  # The cost is one File.mtime per input: a couple of microseconds each here, five on a CI runner. The bound is per input, so
+  # that it grows with the stamp and leaves room for a runner that is slow for a second (a fixed 1 ms failed there with about
+  # 115 inputs at 570 us, when one helper's batches all ran at half speed).
+  bound = 20 * inputs.size
+  expect("#{name}: fresh? costs under 20 us an input", us < bound, format("%.1f us for %d inputs", us, inputs.size))
 end
 
 # 2. the hooks, compiled against Ruby
@@ -319,7 +332,7 @@ if NfcxxMrbbc.fresh?("pathb-ssa-build")
   require "open3"
   require "rbconfig"
   exe = NfcxxMrbbc.exe_path("pathb-ssa-build")
-  qbe = "--qbe=#{File.join(root, 'build/qbe/qbe')}"
+  qbe = "--qbe=#{PathbCg.path}"
   irs = Dir[File.join(root, "{tests/pathb-ir,tests/pathb-ssa/cases}/*.ir")].select { |ir| File.size(ir) < 300_000 }.sort
   Dir.mktmpdir("driver-mrbbc-ssa") do |dir|
     ruby_s = File.join(dir, "ruby.s")

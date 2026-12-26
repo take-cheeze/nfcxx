@@ -312,7 +312,7 @@ def pathb_option(state, arg)
   elsif arg == "-mregparm=3"
     state.pb_regparm = 1
   elsif arg == "-ftree-vectorize"
-    # the loop vectorizer of the QBE back end (3rd/qbe vec.c, qbe -V); gcc's own flag, so the gcc backend takes it too.
+    # the loop vectorizer of Path B (tools/pathb-cg -V); gcc's own flag, so the gcc backend takes it too.
     # Path B vectorizes by default (pathb-cc.rb); this flag is then the same as the default.
     state.pbf << "--vectorize"
   elsif arg == "-fno-tree-vectorize"
@@ -906,8 +906,9 @@ def compile_one(state, env, kind, src, obj)
         pathb_log(env, "pathb #{src}")
         return
       end
-      # a unit Path B refuses: gcc, when NFCXX_PATHB_FALLBACK=gcc; otherwise nfcc exits with that status
-      raise PathbExit.new(status) unless env.pathb_fallback
+      # a unit Path B refuses: gcc, when NFCXX_PATHB_FALLBACK=gcc; otherwise nfcc exits with that status. So it does when nothing compiles
+      # the IL (98, need_codegen of scripts/pathb-cc.rb), which gcc's object would hide.
+      raise PathbExit.new(status) if status == 98 || !env.pathb_fallback
 
       reason = "Path B refused it (status #{status})"
     end

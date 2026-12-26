@@ -43,6 +43,7 @@ typedef struct ir_eh_frame {
   unsigned long entry_region;     /* the region current where the frame begins */
   int id;
   an_expr_node_ptr action;        /* an internal try: the expression to evaluate when unwinding */
+  a_variable_ptr cu;              /* the scope of a variable with a cleanup function, or with memory of an `omp allocate` (ir_cu_live) */
   int free_thr;                   /* a throw's operand: free the exception object being built (__cxa_free_exception) */
   int nh;                         /* a try: its catch clauses */
   int tid[IR_EH_MAXH];
@@ -172,7 +173,9 @@ static int ir_eh_pad_id(unsigned long region, ir_eh_frame *frame)
    returned can be back in a state the text left before the branch. */
 static void ir_eh_sync(void)
 {
-  int id = ir_eh_pad_id(ir_eh_region, ir_eh_cur);
+  int id;
+  if (!exceptions_enabled) return;      /* the regions are there for the cleanup attribute only (nfcxx_cleanup_seen) */
+  id = ir_eh_pad_id(ir_eh_region, ir_eh_cur);
   ir_eh_on = 1;
   ir_eh_last = id;
   ir_emit(ir_fmt("(eh-state %d)", id));
@@ -279,6 +282,7 @@ static char *ir_eh_offset(char *base, long long off)
 /* The address a handle names: a stack offset (a variable and an offset), the address of a static (a local static's
    guard), or with RDF_THIS_PARAM_OFFSET an offset from this (a subobject in a constructor). NULL when it is another
    form. Writes nothing when write is 0 (the check before any code is written). */
+static char *ir_omp_allocd_at(a_variable_ptr v);
 static char *ir_eh_addr_f(a_constant_ptr h, unsigned fl, int write)
 {
   if (h == NULL) return NULL;
@@ -294,13 +298,17 @@ static char *ir_eh_addr_f(a_constant_ptr h, unsigned fl, int write)
     return ir_eh_offset(ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ir_eh_thr_slot())), ir_eh_int(h));
   }
   if (h->kind == ck_stack_offset && h->variant.stack_offset.variable != NULL) {
+    char *at;
     if (!write) return "";
+    if ((at = ir_omp_allocd_at(h->variant.stack_offset.variable)) != NULL) return ir_eh_offset(at, (long long)h->variant.stack_offset.offset);
     return ir_eh_offset(ir_var_addr(h->variant.stack_offset.variable, h->variant.stack_offset.variable->type, 0).s,
                         (long long)h->variant.stack_offset.offset);
   }
   if (h->kind == ck_address && h->variant.address.kind == abk_variable && h->variant.address.variant.variable != NULL) {
     a_variable_ptr v = h->variant.address.variant.variable;
+    char *at;
     if (!write) return "";
+    if ((at = ir_omp_allocd_at(v)) != NULL) return ir_eh_offset(at, (long long)h->variant.address.offset);
     return ir_eh_offset(ir_var_addr(v, v->type, 0).s, (long long)h->variant.address.offset);
   }
   return NULL;
@@ -318,6 +326,38 @@ static char *ir_eh_rout_op(a_routine_ptr r)
 static int ir_eh_is_destroy_exc(a_routine_ptr r)
 {
   return r != NULL && r->source_corresp.name != NULL && strcmp(r->source_corresp.name, "__destroy_exception_object") == 0;
+}
+
+/* Is r, a lowered destructor, the one of the class t? */
+static int ir_eh_destroys(a_routine_ptr r, a_type_ptr t)
+{
+  a_param_type_ptr p = r != NULL && skip_typerefs(r->type)->variant.routine.extra_info != NULL ? skip_typerefs(r->type)->variant.routine.extra_info->param_type_list : NULL;
+  a_type_ptr of = p != NULL ? skip_typerefs(p->type) : NULL;
+  return of != NULL && of->kind == tk_pointer && skip_typerefs(of->variant.pointer.type) == skip_typerefs(t);
+}
+
+/* The variable that region table entry i destroys, whole, or NULL. */
+static a_variable_ptr ir_eh_region_var(int i)
+{
+  ir_eh_rte *r;
+  a_constant_ptr h;
+  long long k;
+  if (i < 0 || i >= ir_eh_nrt) return NULL;
+  r = &ir_eh_rt[i];
+  h = r->handle;
+  k = (r->flags & IR_RDF_ARRAY) && !(r->flags & IR_RDF_NEW_ALLOCATION) ? ir_eh_int(h) : -1;
+  if (k >= 0) h = k < ir_eh_nat ? ir_eh_at[k].handle : NULL;
+  if (h == NULL || h->kind != ck_stack_offset || h->variant.stack_offset.offset != 0) return NULL;
+  {      /* not its first member, while it is not complete */
+    a_variable_ptr v = h->variant.stack_offset.variable;
+    return (k >= 0 ? (unsigned long long)ir_eh_at[k].count * ir_eh_at[k].elem_size == ir_size_of(v->type) : ir_eh_destroys(r->rout, v->type)) ? v : NULL;
+  }
+}
+static int ir_eh_has_region(a_variable_ptr v)
+{
+  int i;
+  for (i = 0; i < ir_eh_nrt; i++) if (ir_eh_region_var(i) == v) return 1;
+  return 0;
 }
 
 /* The cleanup of region table entry i (lib_src/throw.c, cleanup()). Returns 0 when it cannot be written. */
@@ -491,7 +531,7 @@ static int ir_eh_pad_walk(int n, int *types, int *ntypes, int *cleanup)
     }
     if (f == NULL) break;
     ir_eh_node_want(f->entry_region, f);
-    if (f->action != NULL || f->free_thr) *cleanup = 1;
+    if (f->action != NULL || f->free_thr || f->cu != NULL) *cleanup = 1;
     for (k = 0; k < f->nh; k++)
       if (*ntypes < IR_EH_MAXH) types[(*ntypes)++] = f->tid[k];
     r = f->entry_region;
@@ -533,6 +573,7 @@ static int ir_eh_node_code(ir_eh_node *nd)
   }
   if (f != NULL && nd->r == f->entry_region) {
     if (f->action != NULL) (void)ir_rval(f->action);
+    if (f->cu != NULL) ir_cu_call(f->cu, ir_depth);
     if (f->free_thr)
       ir_emit(ir_fmt("(eval (call void &\"__cxa_free_exception\" %s))",
                      ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ir_eh_thr_slot()))));
@@ -624,8 +665,13 @@ static ir_val ir_eh_construct(an_expr_node_ptr e)
   switch (e->variant.lowered_eh.kind) {
     case leck_cleanup_state:
     case leck_unreachable_cleanup_state:
-      ir_eh_region = (unsigned long)e->variant.lowered_eh.variant.cleanup_region_number;
-      ir_eh_sync();
+      {
+        unsigned long r = (unsigned long)e->variant.lowered_eh.variant.cleanup_region_number;
+        ir_cu_region(r);
+        ir_eh_region = r;
+        ir_eh_sync();
+        ir_cu_inited(r);
+      }
       return ir_mk_void();
     case leck_function_prologue:
       ir_eh_prologue(e->variant.lowered_eh.variant.prologue_info);

@@ -36,6 +36,8 @@ typedef struct record {
   uintptr_t frame;      /* of the __vla_alloc call: tells whether the function that called it can still run */
   block *in;
   size_t before;        /* what was used of the block */
+  size_t size;          /* what __vla_alloc was asked for */
+  void *moved;          /* where the program has the array instead (__vla_move) */
 } record;
 
 #define HEAD(t) ((sizeof(t) + ALIGN - 1) / ALIGN * ALIGN)
@@ -126,6 +128,8 @@ WEAK __attribute__((noinline)) void __vla_alloc(void *slot, ptrdiff_t size) {
   r->frame = frame;
   r->in = blocks;
   r->before = blocks->used;
+  r->size = (size_t)size;
+  r->moved = NULL;
   blocks->used += n;
   top = r;
   live++;
@@ -136,10 +140,25 @@ static void end_array(void *array) {
   for (;;) {
     int last;
     if (top == NULL) fail("Variable-length array: the end of one that is not known");
-    last = (char *)top + HEAD(record) == (char *)array;
+    last = (top->moved != NULL && top->moved == array) || (char *)top + HEAD(record) == (char *)array;
     pop();
     if (last) return;
   }
+}
+/* The size of the array of slot. */
+WEAK size_t __vla_bytes(void *slot) {
+  record *r;
+  for (r = top; r != NULL && (char *)r + HEAD(record) != *(char **)slot; r = r->prev) {}
+  if (r == NULL) fail("Variable-length array: the size of one that is not known");
+  return r->size;
+}
+/* The array of slot is at `to` from now on: memory that the program gives back (OpenMP's `allocate`). */
+WEAK void __vla_move(void *slot, void *to) {
+  record *r;
+  for (r = top; r != NULL && (char *)r + HEAD(record) != *(char **)slot; r = r->prev) {}
+  if (r == NULL) fail("Variable-length array: the move of one that is not known");
+  r->moved = to;
+  *(void **)slot = to;
 }
 WEAK void __vla_dealloc(void *slot) { end_array(*(void **)slot); }
 WEAK void __vla_dealloc_eh(void *array) { end_array(array); }

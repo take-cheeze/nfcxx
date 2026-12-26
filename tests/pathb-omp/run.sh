@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
 # prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so are scan2.out, as gcc 13's program crashes, and
-# tile*.out, directives.out and meta*.out, as gcc 13 does not have these directives, taskalloc.out, which gcc 13 crashes on, and variant3.out, whose move-only parameter it refuses; tile.c's order of the iterations is clang's; allmemory.out is by hand: gcc 13 does not wait for every task there; so is the last number of copyref.out: gcc 13 does not align the copies there; nested.out is by hand: gcc 13 crashes on a nested function in a loop, and one in a region sees the variable outside of it, not the copy; vla.out is ours
+# tile*.out, between*.out, reorder.out, runtime.out, directives.out, apply.out, induct*.out, underscore.out, modifiers.out, macrolines.out, ownreduction.out, categories.out, strict.out, numthreads.out, alloc{vlaobj,vlac}.out and meta*.out, as gcc 13 does not have these directives, taskalloc.out, which gcc 13 crashes on, and variant3.out, whose move-only parameter it refuses; tile.c's order of the iterations is clang's; allmemory.out is by hand: gcc 13 does not wait for every task there; so is the last number of copyref.out: gcc 13 does not align the copies there; nested.out is by hand: gcc 13 crashes on a nested function in a loop, and one in a region sees the variable outside of it, not the copy; vla.out is ours
 # with the taskloop that gcc 13 crashes on, the rest compared with gcc). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
@@ -38,7 +38,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c; do
+         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp strict.c betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp induct.c inductcxx.cpp inductmore.cpp underscore.cpp modifiers.c macrolines.c ownreduction.cpp categories.cpp allocvlaobj.cpp allocvlac.c numthreads.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 for o in 0 2; do
@@ -54,13 +54,17 @@ limit; one scan2.cpp scan2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=
 limit; one taskred.cpp taskred-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one sections2.cpp sections2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one captures.cpp captures-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one runtime.cpp runtime-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one between.cpp between-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+for f in ownreduction categories; do limit; one $f.cpp $f-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 limit; one udr2.cpp udr2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 # long double: Path B refuses it on arm64 (docs/notes/pathb-longdouble.md)
 [ "$(uname -m)" = x86_64 ] && for o in 0 2; do for f in atomiccmpld cplxredld; do limit; one $f.c "$f-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done; done
 [ "$(uname -m)" = x86_64 ] && { limit; one cxx.cpp lto ./nfcxx --backend=pathb -O2 -fopenmp -flto & }
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done
+limit; one cancelcleanup2.cpp cancelcleanup2-noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 limit; one cancel4.cpp cancel4-asan ./nfcxx --backend=pathb -O1 -fopenmp -fno-exceptions -fsanitize=address &
 # (no AddressSanitizer run of a program with `depend`: libgomp's own table of dependences is reported as a leak in some runs, with gcc too)
 limit; one meta2.cpp meta2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
@@ -69,7 +73,7 @@ limit; one captured.cpp captured-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsan
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 for o in 0 2; do limit; one vlathreads.c "vlathreads-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 limit; one vlathreads.c vlathreads-nfcc ./nfcc -O2 -pthread &
-for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c declattr.cpp variantdecl.cpp copyref.cpp; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
+for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp induct.c inductcxx.cpp inductmore.cpp allocvlaobj.cpp allocvlac.c; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 wait
 
 n=0
@@ -84,9 +88,9 @@ while IFS='|' read -r dir want; do
 done < $t/refused.txt
 
 # a directive outside of the functions, or of a function that is a template, that cannot be done
-file_refused() {   # NAME WORDS PROGRAM
-  printf "$3" > "$w/$1.cpp"
-  if ./nfcxx --backend=pathb -fopenmp -c "$w/$1.cpp" -o "$w/$1.o" > "$w/$1.log" 2>&1 || [ -e "$w/$1.o" ]; then echo "FAIL $1: was compiled"
+file_refused() {   # NAME WORDS PROGRAM [EXTENSION]
+  printf "$3" > "$w/$1.${4:-cpp}"
+  if ./nfcxx --backend=pathb -fopenmp -c "$w/$1.${4:-cpp}" -o "$w/$1.o" > "$w/$1.log" 2>&1 || [ -e "$w/$1.o" ]; then echo "FAIL $1: was compiled"
   elif ! grep -q -e "pathb-omp: .*$2" -e "unsupported openmp.*$2" -e "error: .*$2" "$w/$1.log"; then echo "FAIL $1: $(head -2 "$w/$1.log")"
   else echo "ok $1"; fi > "$w/$1.result"
 }
@@ -94,8 +98,25 @@ file_refused tp-auto 'not a static variable' 'template <int N> int f() {\n  int 
 file_refused variant "a variant that the program may" 'int g(int, int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\nint main() { return f(0); }\n' &
 file_refused variant-template 'is incompatible' 'template <class T> T v(T x, T y) { return x + y; }\n#pragma omp declare variant(v<T>) match(construct={parallel})\ntemplate <class T> T g(T) { return 0; }\nint main() { return g(0); }\n' &
 file_refused variant-base 'no function `f`' '#pragma omp begin declare variant match(device={kind(host)})\nint f(int x) { return x; }\n#pragma omp end declare variant\nint main() { return 0; }\n' &
-file_refused align 'outside of a function' 'int n;\n#pragma omp allocate(n) align(sizeof(long) * 8)\nint main() { return n; }\n' &
+file_refused induction-step 'clause `induction`' 'int main() {\n  int x = 0, a[4] = {};\n#pragma omp parallel for induction(+ : x)\n  for (int i = 0; i < 4; i++) x += 2;\n  return x + a[0];\n}\n' &
+file_refused induction-section 'clause `induction`' 'int main() {\n  int x = 0, a[4] = {};\n#pragma omp parallel for induction(step(2), + : a[1:2])\n  for (int i = 0; i < 4; i++) x += 2;\n  return x + a[0];\n}\n' &
+file_refused induction-unknown 'clause `induction`' 'int main() {\n  int x = 0, a[4] = {};\n#pragma omp parallel for induction(step(2), next : x)\n  for (int i = 0; i < 4; i++) x += 2;\n  return x + a[0];\n}\n' &
+file_refused induction-tile 'clause `induction`' 'int main() {\n  int x = 0, a[4] = {};\n#pragma omp parallel for induction(step(2), + : x)\n#pragma omp tile sizes(2)\n  for (int i = 0; i < 4; i++) x += 2;\n  return x + a[0];\n}\n' &
+file_refused induction-collector 'syntax that is not understood' '#pragma omp declare induction(next : int) inductor(omp_var += omp_step)\nint main() {\n  int x = 0, a[4] = {};\n#pragma omp parallel for induction(step(2), next : x)\n  for (int i = 0; i < 4; i++) x += 2;\n  return x + a[0];\n}\n' &
+file_refused align 'outside of a function' 'int n, m;\n#pragma omp allocate(n) align(3)\nint main() { return n; }\n' &
 file_refused variant-instantiation 'not before' 'void v() {}\ntemplate <int N> struct C { void f() {} };\n#pragma omp declare variant(v) match(construct={parallel})\ntemplate struct C<1>;\nint main() { return 0; }\n' &
+file_refused between-bound 'bounds depend on `k`' 'int main() {\n  int s = 0;\n#pragma omp parallel for collapse(2) reduction(+ : s)\n  for (int i = 0; i < 4; i++) {\n    int k = i;\n    for (int j = 0; j < k; j++) s++;\n  }\n  return s;\n}\n' &
+file_refused variant-virtual 'invalid redeclaration' 'template <int N> struct C {\n  virtual int f() { return 0; }\n#pragma omp begin declare variant match(implementation={vendor(gnu)})\n  virtual int f() { return 2; }\n#pragma omp end declare variant\n};\nint main() { return C<1>().f(); }\n' &
+file_refused looprange-more 'more loops than there are' 'int main() {\n  int s = 0;\n#pragma omp fuse looprange(2, 2)\n  {\n    for (int i = 0; i < 3; i++) s++;\n    for (int i = 0; i < 3; i++) s++;\n  }\n  return s;\n}\n' &
+file_refused looprange-under 'leaves loops' 'int main() {\n  int s = 0;\n#pragma omp for\n#pragma omp fuse looprange(1, 1)\n  {\n    for (int i = 0; i < 3; i++) s++;\n    for (int i = 0; i < 3; i++) s++;\n  }\n  return s;\n}\n' &
+file_refused looprange-reverse 'leaves loops' 'int main() {\n  int s = 0;\n#pragma omp reverse\n#pragma omp fuse looprange(1, 1)\n  {\n    for (int i = 0; i < 3; i++) s++;\n    for (int i = 0; i < 3; i++) s++;\n  }\n  return s;\n}\n' &
+file_refused allocate-late 'something else than declarations' '#include <omp.h>\nstruct K { int v; K() : v(1) {} ~K() {} };\nint main() {\n  K k;\n  omp_allocator_handle_t h = omp_init_allocator(omp_default_mem_space, 0, 0);\n#pragma omp allocate(k) allocator(h)\n  return k.v;\n}\n' &
+wait
+# a declaration is no statement in C, and no loop in C++
+file_refused before-variable 'not before a statement' 'int g(int);\nint main(void) {\n#pragma omp parallel\n  int e = g(1);\n  return e;\n}\n' c &
+file_refused before-type 'not before a statement' 'int main(void) {\n#pragma omp single\n  typedef int T;\n  return (T)0;\n}\n' c &
+file_refused before-variable2 'for' 'int main() {\n#pragma omp parallel for\n  int e = 0;\n  return 0;\n}\n' &
+file_refused fuse-other 'something else than loops' 'int main() {\n  int s = 0;\n#pragma omp fuse\n  {\n    for (int i = 0; i < 3; i++) s++;\n    s++;\n  }\n  return s;\n}\n' &
 # (gcc refuses these two as well)
 file_refused bitfield-inscan 'the bit-field `a` in this clause' 'struct S {\n  int a : 5, n;\n  void f();\n};\nvoid S::f() {\n#pragma omp parallel for simd reduction(inscan, + : a)\n  for (int i = 0; i < 3; i++) a = i;\n}\nint main() { return 0; }\n' &
 file_refused bitfield-udr 'no `declare reduction(most' '#pragma omp declare reduction(most : int : omp_out = omp_in)\nstruct S {\n  int a : 5;\n  void f() {\n#pragma omp parallel reduction(most : a)\n    a = 1;\n  }\n};\nint main() { S s; s.f(); }\n' &
@@ -107,6 +128,17 @@ wait
 printf '#include <cstdio>\n#include <cstdlib>\n#include <exception>\nint main() {\n  std::set_terminate([] { std::_Exit(3); });\n  try {\n#pragma omp parallel\n    throw 1;\n  } catch (int) { return 4; }\n}\n' > "$w/term.cpp"
 ./nfcxx --backend=pathb -O2 -fopenmp "$w/term.cpp" -o "$w/term" > "$w/term.log" 2>&1; "$w/term"; r=$?
 if [ $r = 3 ]; then echo "ok terminate"; else echo "FAIL terminate: status $r: $(head -3 "$w/term.log")"; fi > "$w/term.result"
+# two files whose `begin declare variant` lines differ: the linker must not take a function of one for one of the other
+for n in 1 2; do
+  printf 'inline int p(int x) { return x; }\ntemplate <class T> T q(T x) { return x; }\n#pragma omp begin declare variant match(construct={parallel})\ninline int p(int x) { return x + %s; }\ntemplate <class T> T q(T x) { return x + %s; }\n#pragma omp end declare variant\nint f%s() {\n  int r = 0;\n#pragma omp parallel num_threads(1)\n  r = p(0) * 10 + q(0);\n  return r;\n}\n' $n $n $n > "$w/twofiles$n.cpp"
+done
+printf 'int f1();\nint f2();\nint main() { return f1() == 11 && f2() == 22 ? 0 : 1; }\n' > "$w/twofiles3.cpp"
+if ./nfcxx --backend=pathb -O0 -fopenmp "$w/twofiles1.cpp" "$w/twofiles2.cpp" "$w/twofiles3.cpp" -o "$w/twofiles" > "$w/twofiles.log" 2>&1 && "$w/twofiles"; then echo "ok twofiles"; else echo "FAIL twofiles: $(head -3 "$w/twofiles.log")"; fi > "$w/twofiles.result"
+
+# num_threads(strict: N) ends the program where there are fewer threads
+printf 'int main() {\n  const char *s = "the end";\n#pragma omp parallel num_threads(2)\n#pragma omp parallel num_threads(strict: 2) message(s)\n  __builtin_puts("went on");\n}\n' > "$w/strict1.cpp"
+./nfcxx --backend=pathb -O2 -fopenmp "$w/strict1.cpp" -o "$w/strict1" > "$w/strict1.log" 2>&1; OMP_MAX_ACTIVE_LEVELS=1 "$w/strict1" >> "$w/strict1.log" 2>&1; r=$?
+if [ $r = 1 ] && grep -q 'the end' "$w/strict1.log" && ! grep -q 'went on' "$w/strict1.log"; then echo "ok strict1"; else echo "FAIL strict1: status $r: $(head -3 "$w/strict1.log")"; fi > "$w/strict1.result"
 # without -fopenmp the pragmas are ignored; a build that goes to gcc says so
 printf 'int main() {\n  int n = 0;\n#pragma omp parallel num_threads(4)\n  n = n + 1;\n#ifdef _OPENMP\n  n = 9;\n#endif\n  return n;\n}\n' > "$w/off.cpp"
 ./nfcxx --backend=pathb "$w/off.cpp" -o "$w/off" > /dev/null 2>&1; "$w/off"; r=$?

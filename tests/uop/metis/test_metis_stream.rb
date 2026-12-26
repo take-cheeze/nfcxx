@@ -25,38 +25,6 @@ def conv(name, src, co, ci, k, s, p, shape, relu, m, b, dtype, **extra)
                  .merge(extra.transform_keys(&:to_s)))
 end
 
-# The program for ir on bb random images, and its outputs against the IR's.
-def run(ir, what, bb, half = 1)
-  em = M::StreamEmitter.new(ir, bb, { "b28" => half })
-  kernel = em.build(bb, half)
-  pools = KernelC::POOLS.to_h { |p| [p, p == :l1 ? MetisTasks::L1_TOP - kernel.l1 : nil] }
-  packed, = MetisTasks.pack(kernel.tasks, pools)
-  check(MetisTasks.unpack(packed, pools).size == kernel.tasks.size, "#{what}: the packed stream")
-  h, w, cb = em.xs
-  images = Array.new(bb) { Array.new(h * w * cb * 64) { RNG.rand(-100..100) } }
-  out = MetisSim.new(kernel, images.flatten.pack("c*"), em.consts).run
-  model = em.model(kernel)
-  stem = ir.ops[0].a["layout"] == "stem"
-  images.each_with_index do |data, n|
-    px = stem ? 4 : cb * 64
-    ref = MetisReference.new(ir, data.each_slice(px).each_slice(stem ? w * 16 : w).to_a)
-    ir.outputs.zip(model[:outputs]) do |name, o|
-      size = o[:size] / bb
-      raw = out.byteslice(o[:offset] + n * size, size)
-      got = case o[:dtype]
-            when "int8" then raw.unpack("c*")
-            when "float16" then raw.unpack("S<*").map(&MetisSim::F16)
-            else raw.unpack("e*")
-            end
-      want = ref[name].flatten
-      bad = got.zip(want).index { |a, b| a != b }
-      check(got.size == want.size && bad.nil?, "#{what}: #{name} of image #{n} at #{bad}: #{got[bad || 0]}, not #{want[bad || 0]}")
-      check(want.uniq.size > 8, "#{what}: #{name} is almost constant")
-    end
-  end
-  em
-end
-
 # 1. a stem, maxpool, a bias word, a fused residual, a pooled head; batches gathered from smaller ones
 nodes = [
   M::GNode.new("input", "x", [], [3, 32, 32], "int8", {}),
@@ -73,6 +41,25 @@ ir = M::Lower.lower(M::Graph.new(nodes, %w[pool]), { "fuse_min_hw" => 64 })
 check(ir.ops.map(&:kind).include?("convres"), "a fused residual")
 em = run(ir, "bottleneck", 2)
 check(em.segs.map(&:last) == [1, 2], "segments #{em.segs.map(&:last)}")
+# the same with some of the weights in L2, those that are loaded most often
+all = em.consts.bytesize
+em = run(ir, "bottleneck from L2", 2, l2: 460_000)
+check(em.l2.bytesize.between?(1, 460_000) && em.l2.bytesize + em.consts.bytesize == all, "#{em.l2.bytesize} bytes in L2, #{em.consts.bytesize} in DDR")
+loads = em.kernel.tasks.select { |t| t[:type] == :start_dma }.map { |t| t[:transfers][0][0] }.tally
+often = loads.group_by { |(pool, _), _| pool }.transform_values { |l| l.map(&:last) }
+check(often[:l2_constant].min >= 1 && often[:l2_constant].max >= often[:ddr_constant].max, "loads #{often}")
+check(em.model(em.kernel)[:kernels][0][:arguments].include?("l2_constant"), "the kernel gets the pool")
+check(run(ir, "all weights in L2", 2, l2: 1 << 20).consts.bytesize.positive?, "an empty pool")
+# steps were queued behind one another, and the IMC filled while it computed
+chained = em.kernel.tasks.count { |t| t[:type] == :command && ((t[:consume] || []) & %i[m_odr d_odr]).any? }
+check(chained > 4, "#{chained} steps queued behind another")
+busy = 0
+beside = em.kernel.tasks.count do |t|
+  busy += 1 if t[:type] == :command && t[:target] == :m_mvmexe
+  busy -= 1 if t[:type] == :token && t[:targets] == [:m_odr]
+  t[:type] == :command && t[:target] == :m_mvmprg && busy.positive?
+end
+check(beside > 2, "#{beside} times the IMC filled beside a step")
 
 # 2. basic blocks: 3x3 convolutions on offset inputs, an unfused add
 ir = M::Lower.lower(M::Graph.new([

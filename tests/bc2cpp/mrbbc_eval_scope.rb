@@ -37,6 +37,29 @@ rescue ConstantScope::Unsupported
   nil
 end
 
+# A class without a name: a constant of its named ancestors, then a top-level one; what the recorder did not say, or a constant of an
+# unnamed ancestor, is not decided
+anonymous = { 'ancestors' => %w[Shop::Helper Shop::Base Object], 'constants' => %w[LOCAL] }
+nested = { 'Shop::Helper' => 'def a = [::Shop::OUTER, String]', 'Object' => 'def a = [OUTER, String]' }
+{ inside => nested['Shop::Helper'], 1 => nested['Object'] }.each do |line, want|
+  got = scope.rewrite('def a = [OUTER, String]', nil, program, line, anonymous)
+  raise "anonymous rewrite at #{line}: #{got}, want #{want}" unless got == want
+end
+got = scope.rewrite('def a = OUTER', nil, program, 1, { 'ancestors' => %w[Shop Object], 'constants' => [] })
+raise "anonymous rewrite of an ancestor's constant: #{got}" unless got == 'def a = ::Shop::OUTER'
+[['def a = LOCAL', anonymous], ['def a = OUTER', nil]].each do |code, known|
+  scope.rewrite(code, nil, program, 1, known)
+  raise "anonymous rewrite of #{code}: accepted"
+rescue ConstantScope::Unsupported
+  nil
+end
+# Action View's method names hold digits of the run
+{ "  def _a_b_html_erb__12_34(local_assigns, output_buffer, &_)\nend" => "def _a_b_html_erb(local_assigns, output_buffer, &_)\nend",
+  "def _a_erb___12_34(local_assigns, output_buffer)\nend" => "def _a_erb(local_assigns, output_buffer)\nend",
+  "def _a_erb__12_34(x)\nend" => nil, "def a(local_assigns, output_buffer)\nend" => nil }.each do |code, want|
+  raise "view_code of #{code}: #{view_code(code).inspect}" unless view_code(code) == want
+end
+
 # Kernel#eval's strings are units when they do not depend on the call's binding
 Dir.mktmpdir('mrbbc-eval-plain') do |dir|
   file = File.join(dir, 'plain.rb')

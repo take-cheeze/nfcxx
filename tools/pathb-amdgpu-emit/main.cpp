@@ -1113,7 +1113,8 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
   static const std::map<std::string, std::pair<std::string, int>> f1 = {
       {"__nfcxx_fabsf", {"llvm.fabs.f32", 1}},   {"__nfcxx_sqrtf", {"llvm.sqrt.f32", 1}},
       {"__nfcxx_floorf", {"llvm.floor.f32", 1}}, {"__nfcxx_truncf", {"llvm.trunc.f32", 1}},
-      {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
+      {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_rintf", {"llvm.rint.f32", 1}},
+      {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
       {"__nfcxx_fmaxf", {"llvm.maxnum.f32", 2}}, {"__nfcxx_fminf", {"llvm.minnum.f32", 2}},
       {"__nfcxx_sin_approx", {"llvm.sin.f32", 1}}, {"__nfcxx_cos_approx", {"llvm.cos.f32", 1}},
       {"__nfcxx_exp2_approx", {"llvm.exp2.f32", 1}}, {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};

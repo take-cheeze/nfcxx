@@ -7,8 +7,8 @@
 //   int r = eng.eval<int>("counter += 2; return twice(counter);");
 //
 // A snippet is compiled with the nfcxx driver into a shared object (cached by a hash of the generated
-// source), dlopen'd and called; or, on the opt-in qbemir route (set_route, NFCEVAL_JIT=qbemir), to QBE IL that qbemir
-// compiles in this process. It is arbitrary native code running in the host process: there is no
+// source), dlopen'd and called; or, on the opt-in jit route (set_route, NFCEVAL_JIT=pathb), to IL that is compiled in
+// this process. It is arbitrary native code running in the host process: there is no
 // sandbox. See docs/notes/eval.md. Needs libc, libstdc++ and (glibc < 2.34) libdl only.
 #pragma once
 #include <cstddef>
@@ -109,18 +109,16 @@ class Engine {
 
   // How a snippet's code gets into the process (docs/notes/eval.md):
   // - shared_object (the default): `nfcxx -shared`, then dlopen;
-  // - qbemir: the driver (Path B) writes the snippet's QBE IL, and qbemir (tools/qbe-mir, MIR) compiles it to machine code in this
-  //   process; no assembler, linker or shared object. The IL and the machine code are cached. Needs a Path B host and
-  //   build/qbe-mir/libqbemir.so (scripts/setup-qbe-mir.sh), or a host built with -DNFCEVAL_QBEMIR_STATIC and libqbemir.a.
-  // The default is shared_object unless the environment has NFCEVAL_JIT=qbemir.
-  enum class Route { shared_object, qbemir };
+  // - jit: the driver (Path B) writes the snippet's IL, and tools/pathb-jit compiles it to machine code in this process; no
+  //   assembler, linker or shared object. The IL and the machine code are cached. Needs a Path B host and
+  //   build/pathb-jit/libpathb-jit.so (scripts/pathb-jit.rb), or a host built with -DNFCEVAL_JIT_STATIC and libpathb-jit.a.
+  // The default is shared_object unless the environment has NFCEVAL_JIT=pathb.
+  enum class Route { shared_object, jit };
   Engine& set_route(Route r);
   Route route() const;
-  // The qbemir route: the library to dlopen (else $NFCEVAL_QBEMIR_LIB, -DNFCEVAL_QBEMIR_DEFAULT_LIB, <repo>/build/qbe-mir/
-  // libqbemir.so, "libqbemir.so"; the first one loaded serves the whole process), and MIR's optimization level (0..3; else
-  // $NFCEVAL_QBEMIR_OPT, else 2). qbemir's code cache is keyed by the IL, the level and qbemir's build.
-  Engine& set_qbemir_lib(std::string path);
-  Engine& set_qbemir_opt(int level);
+  // The jit route: the library to dlopen (else $NFCEVAL_JIT_LIB, -DNFCEVAL_JIT_DEFAULT_LIB, <repo>/build/pathb-jit/
+  // libpathb-jit.so, "libpathb-jit.so"; the first one loaded serves the whole process).
+  Engine& set_jit_lib(std::string path);
 
   // ---- bindings ------------------------------------------------------------------------------
   // The snippet sees `T& name` (`const T& name` for a const object) referring to obj itself. T is
@@ -182,12 +180,12 @@ class Engine {
 
   // ---- releasing snippets (opt-in) -----------------------------------------------------------
   // A loaded snippet's code stays loaded: until ~Engine on the shared-object route (dlclose), until the process exits on the
-  // qbemir route, because what the snippet made may still point into it (an object with a vtable or a function pointer from the
+  // jit route, because what the snippet made may still point into it (an object with a vtable or a function pointer from the
   // snippet, a pointer to its static data). forget unloads one snippet now, when the caller promises that nothing points into its
   // code or data any more and no call is in it: its static destructors run (newest first) and its code is freed (dlclose; on
-  // the qbemir route qbemir_fini and qbemir_free). A later eval of the same text loads it again, from the caches. The snippet is
+  // the jit route pathb_jit_fini and pathb_jit_free). A later eval of the same text loads it again, from the caches. The snippet is
   // named as eval names it: its text and its result type (void by default). False when it is not loaded, is running (a
-  // re-entrant eval), or is kept: on the qbemir route, code that imports atexit, on_exit or a thread_local destructor (a
+  // re-entrant eval), or is kept: on the jit route, code that imports atexit, on_exit or a thread_local destructor (a
   // handler that cannot be run early) stays until the process exits.
   template <class R = void>
   bool forget(const std::string& code) {
@@ -206,10 +204,10 @@ class Engine {
   // The translation unit eval would compile for this code and result type ("" for void).
   std::string generate(const std::string& code, const std::string& r_type) const;
   // Number of compiler runs this engine has started / shared objects it has loaded.
-  // (On the qbemir route a compile is a driver run that wrote IL, and a load is IL compiled by qbemir.)
+  // (On the jit route a compile is a driver run that wrote IL, and a load is IL compiled in this process.)
   unsigned compiles() const;
   unsigned loads() const;
-  // The qbemir route: functions of this engine's snippets taken from qbemir's code cache, and compiled by MIR, so far.
+  // The jit route: functions of this engine's snippets taken from the code cache, and compiled, so far.
   unsigned long jit_cached() const;
   unsigned long jit_compiled() const;
   const std::string& cache_dir() const;

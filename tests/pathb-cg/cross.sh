@@ -1,16 +1,17 @@
 #!/bin/bash
-# tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
-# of QBE's code for the target, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
+# tools/pathb-cg for arm64 and riscv64 Linux: the tests of the IL (tests/il) and those in cases/, random functions (fuzz.rb) whose results have to be those
+# of the C++ that il-c.rb makes of them, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
-# arm64_apple is macOS on arm64: there, or on Linux as arm64 is, with clang besides (apple-cc.rb).
+# arm64_apple and amd64_apple are macOS: there, or on Linux as that processor is, with clang besides (apple-cc.rb).
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
 # i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
 # csky and csky_fpu are C-SKY's CK803: on Linux with CSKY_CC, a csky-elf-gcc, and CSKY_QEMU, XuanTie's qemu-cskyv2 (csky-cc.rb).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# mips_psp is the PSP's Allegrex: on x86-64 Linux with PSP_CC, pspdev's psp-gcc (psp-cc.rb), and PSP_EMU, PPSSPP's ppsspp-headless (psp-run.sh).
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; mips_psp) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -18,7 +19,11 @@ skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
 case "$(uname -sm) $arch" in
   "Darwin arm64 arm64_apple") cc=cc; run=; cxx=-lc++ ;;
   "Linux "*arm64_apple)
-    cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; [ "$(uname -m)" = aarch64 ] && run=
+    cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; cxx="-lstdc++ -latomic"; [ "$(uname -m)" = aarch64 ] && run=
+    command -v clang > /dev/null || skip "no clang" ;;
+  "Darwin x86_64 amd64_apple") cc=cc; run=; cxx=-lc++ ;;
+  "Linux "*amd64_apple)
+    cc="ruby tests/pathb-cg/apple-cc.rb --x86_64"; run=qemu-x86_64 cxx="-lstdc++ -latomic"; [ "$(uname -m)" = x86_64 ] && run=
     command -v clang > /dev/null || skip "no clang" ;;
   "Linux x86_64 amd64_win")
     cc="ruby tests/pathb-cg/win-cc.rb"; run=tests/pathb-cg/win-run.sh
@@ -33,6 +38,9 @@ case "$(uname -sm) $arch" in
     # (its gcc has multiplications for ck803ef that qemu has not: the C is for a ck803)
     if [ "$arch" = csky ]; then run="$CSKY_QEMU -cpu ck803"; else cc="$cc -Wa,-mcpu=ck803ef"; run="$CSKY_QEMU -cpu ck803ef"; fi
     command -v "${CSKY_CC%% *}" > /dev/null || skip "no ${CSKY_CC%% *}" ;;
+  "Linux x86_64 mips_psp")
+    cc="ruby tests/pathb-cg/psp-cc.rb"; run=tests/pathb-cg/psp-run.sh; export PSP_CC=${PSP_CC:-psp-gcc} PSP_EMU=${PSP_EMU:-ppsspp-headless}
+    command -v "${PSP_CC%% *}" > /dev/null && command -v "$PSP_EMU" > /dev/null || skip "no ${PSP_CC%% *} or $PSP_EMU" ;;
   "Linux $cpu $arch") cc=cc; run= ;;
   "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
   *) skip "needs Linux on $cpu or x86-64" ;;
@@ -48,76 +56,107 @@ trap finish EXIT
 echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || skip "${cc%% *} has no libstdc++, or no -m32"
 case $arch in i386*) "$work/m" 2> /dev/null || skip "this system runs no 32-bit programs" ;; esac
 if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.log" 2>&1 || skip "Wine runs no program: $(tail -n1 "$work/m.log")"; fi   # (it makes its prefix)
-[ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
-cg="$(ruby scripts/pathb-cg.rb) -t $arch --qbe=$repo/build/qbe/qbe" || exit 1
-qbe="$repo/build/qbe/qbe -t $arch"
+. tests/pathb-cg/ref.sh
+tool=$(ruby scripts/pathb-cg.rb) || exit 1
+cg="$tool -t $arch"
 jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
 command -v timeout > /dev/null || { timeout() { shift; "$@"; }; export -f timeout; }   # (macOS has none)
 fail=0
 result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
-  else echo "ok $arch $1: $(grep -c '^ok' "$2") pass$(grep -c '^none' "$2" | sed -n 's/^[1-9].*/, & that QBE cannot compile/p')"; fi
+  else echo "ok $arch $1: $(grep -c '^ok' "$2") pass"; fi
 }
-export arch repo work cg qbe cc cxx run NFCXX_PATHB_CG=strict
+# riscv64 with -Y: the V extension, with registers of 16 bytes and longer ones
+vector=
+if [ "$arch" = rv64 ]; then
+  if [ -n "$run" ]; then for n in 128 256; do vector="$vector$run -cpu rv64,v=true,vext_spec=v1.0,vlen=$n;"; done
+  elif grep -q '^isa.*rv64[a-z]*v' /proc/cpuinfo; then vector="env;"
+  else echo "skipped: loops of vectors (needs the V extension)"; fi
+fi
+export arch repo work cg cc cxx run vector
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
 }
-ssa() {
-  local p=$work/s.$(basename "$1") st
+ssa() { # FILE [OPTIONS]
+  local p=$work/s.$(basename "$1") st run=${3-$run}
   part driver "$1" > "$p.c"; part output "$1" > "$p.want"
   [ -s "$p.c" ] || echo > "$p.c"
-  $cg -o "$p.s" "$1" && $cc -w -o "$p" "$p.c" "$p.s" -lm || { echo "FAIL $1"; return; }
+  $cg $2 -o "$p.s" "$1" && $cc -w -o "$p" "$p.c" "$p.s" -lm || { echo "FAIL $1"; return; }
   timeout 60 $run "$p" a b c > "$p.out"; st=$?
   if [ -s "$p.want" ]; then diff "$p.out" "$p.want"; else [ $st = 0 ]; fi > "$p.diff" && echo "ok $1" || { echo "FAIL $1 (status $st)"; head -6 "$p.diff"; }
   rm -f "$p" "$p".*
 }
-fuzz() {
-  local p=$work/f$1 opt
-  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
-  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" "$arch" || { echo "FAIL seed $1"; return; }
-  if ! { $qbe -o "$p.q.s" "$p.il"; } 2> "$p.err"; then   # (rv64's emitter: no moves between spill slots, or of a constant to one, ...)
-    if grep -q "\(rv64\|csky\)/emit.c:.*\(dying\|failed\)" "$p.err"; then echo "none seed $1"; else echo "FAIL seed $1"; cat "$p.err"; fi
-    rm -f "$p".*
-    return
-  fi
-  $cg $opt -o "$p.x.s" "$p.il" &&
-    $cc -w -o "$p.q" "$p.c" "$p.q.s" $cxx && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
-  timeout 60 $run "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
-  timeout 60 $run "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
-  if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
+# loops of vectors (loops.rb), against il-c.rb's scalar ones: most are vectorized
+loops() {
+  local p=$work/l$1 opt="-V -Y" kind= least=15 n r
+  case $(($1 % 4)) in 0) opt="-V -Y -F" ;; 1) kind=exact ;; 2) kind=mixed least=10 ;; 3) kind=straight ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
+  n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s")
+  while read -r -d ';' r; do
+    timeout 60 $r "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+    if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  done <<< "$vector"
+  if [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"; else echo "ok seed $1"; fi
   rm -f "$p".*
 }
-# (without QBE, which has a few of the rare cases wrong: arm64's va_start behind an aggregate that is too large for the registers left,
-# rv64's floats in aggregates that take the last registers)
+fuzz() {
+  local p=$work/f$1 opt st
+  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
+  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" "$arch" || { echo "FAIL seed $1"; return; }
+  $cg $opt -o "$p.x.s" "$p.il" &&
+    reference "$p" "$arch" && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
+  timeout 60 $run "$p.x" > "$p.xo" 2> /dev/null; st=$?
+  [ "$arch $st" != "amd64_win 3" ] || st=134   # (abort()'s status there, of a program that catches no exception)
+  echo "status $st" >> "$p.xo"
+  if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
+  rm -f "$p".*
+}
 abi() {
   local p=$work/a$1
   ruby tests/pathb-cg/abi.rb "$1" 10 "$p" "$arch" && $cg -o "$p.1.s" "$p.il" && $cg -o "$p.2.s" "$p.2.il" && $cc -O1 -w -o "$p" "$p.c" "$p.1.s" "$p.2.s" &&
     timeout 60 $run "$p" > "$p.o" && echo "ok seed $1" || { echo "FAIL seed $1"; head -5 "$p.o"; }
   rm -f "$p" "$p".*
 }
-export -f part ssa fuzz abi
+export -f part ssa loops fuzz abi
 
 case $arch in csky*)
-  { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh 3rd/qbe/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
+  { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
+  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh tests/il/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
-i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
-  { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
+  result "tests/il" "$work/ssa" ;;
+mips_psp)   # (those of tests/il that take no 64-bit address, as tools/test-csky.sh has them)
+  top="abi7 cmp1 copy cup double eucl flagsink fold1 fpcnv gvn1 gvn2 isel1 isel2 isel3 ivsr-down ivsr-giveup ivsr-outside ivsr-wadd jthread-and ldhoist loadfwd-const loop mandel max philv prime rega1 rotate spill1 vec-slp"
+  # (csky/abi.ssa is of csky's layouts; eh.ssa has a driver in C++, below)
+  { ls "$repo"/tests/il/csky/*.ssa "$repo"/tests/pathb-cg/psp/*.ssa 2> /dev/null | grep -v '/csky/\(abi\|eh\).ssa'; for n in abi extern long mem ops; do echo "$repo/tests/il/i386/$n.ssa"; done
+    for n in $top; do echo "$repo/tests/il/$n.ssa"; done; } |
+    xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
+  cat "$work"/ssa.* > "$work/ssa"; result "tests/il" "$work/ssa" ;;
+i386*)   # (tests/il's of it have a runner of their own, for both conventions)
+  { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
+  bin=$work/cg timeout 300 sh tests/il/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
+  result "tests/il" "$work/ssa" ;;
 *)
-# (what has x86's atomic instructions or registers; apple-cc.rb has no sigaction)
-skip=; case $cc in *apple-cc*) skip='|conaddr' ;; esac
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/(atomic_index|cmpxchg|callee-saved$skip)\.ssa\$" |
+# (what has x86's registers; win-cc.rb has no pthreads; apple-cc.rb has no sigaction)
+skip='callee-saved'; case $arch in amd64_win) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
+ls "$repo"/tests/il/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
+cat "$work"/ssa.* > "$work/ssa"; result "tests/il and cases/" "$work/ssa" ;;
 esac
 from=${PATHB_CG_SEED:-1} n=${PATHB_CG_FUZZ:-200}
+if [ -n "$vector" ]; then
+  as=$(ruby scripts/qbe-as.rb) || as=
+  export as
+  ls "$repo"/tests/il/vec-*.ssa "$repo"/tests/il/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa | xargs grep -LE "^# skip.* $arch( |\$)" |
+    xargs -P "$jobs" -I{} bash -c 'ssa "$1" "-V -Y -F" "${vector%%;*}" > "$(mktemp "$work/vec.XXXXXX")" 2>&1' _ {}
+  cat "$work"/vec.* > "$work/vec"; result "tests/il's loops, vectorized" "$work/vec"
+  seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
+  cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+fi
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 seq "$from" $((from + n / 2 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
@@ -131,16 +170,48 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
+  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || [ "$arch" = mips_psp ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
-} > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"
-if [ "$arch" = arm64_apple ] && [ -x build/pathb/cmake/bin/cpfe ]; then
-  # the emitter's part of the calling convention, against clang
-  for c in own qbe; do
-    d=$work/$c; mkdir -p "$d"
-    NFCXX_PATHB_CODEGEN=$c PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/abi.o" tests/pathb-cg/apple/abi.cpp > "$d/log" 2>&1
-    [ -s "$d/abi.s" ] && $cc -O1 -w -o "$d/abi" tests/pathb-cg/apple/abi.c "$d/abi.s" && $run "$d/abi" > "$d/out" && echo "ok $c" || { echo "FAIL $c"; tail -3 "$d/log" "$d/out"; }
-  done > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
-fi
+  # values that change places, in slots near and far, and as many arguments (swap.rb)
+  case $arch in i386* | csky* | mips*) ptr=w ;; *) ptr=l ;; esac
+  for n in 24 300; do
+    ruby tests/pathb-cg/swap.rb $n $ptr > "$work/swap.il"
+    for o in -n ""; do $cg $o -o "$work/swap.s" "$work/swap.il" && $cc -o "$work/swap" "$work/swap.s" && $run "$work/swap" && echo "ok swap $n $o" || echo "FAIL swap $n $o"; done
+  done
+  if [ "$arch" = mips_psp ]; then   # exceptions of psp-g++'s code, caught and passed on by landing pads
+    $cg -o "$work/eh.s" tests/il/csky/eh.ssa && $cc -w -Os -o "$work/eh" tests/il/tools/csky/eh-driver.cpp "$work/eh.s" && $run "$work/eh" > "$work/eh.out" &&
+      cmp -s "$work/eh.out" tests/il/tools/csky/eh.out && echo "ok landing pads of C++" || echo "FAIL landing pads of C++"
+    # what keeps its code small is done (psp/small.ssa): conditional moves, and one call where three ways end alike
+    $cg -o "$work/small.s" tests/pathb-cg/psp/small.ssa && [ "$(grep -c '	jal	ext3' "$work/small.s")" = 3 ] && [ "$(grep -c '	mov[nz]	' "$work/small.s")" -ge 4 ] &&
+      echo "ok conditional moves and merged blocks" || echo "FAIL conditional moves and merged blocks"
+  fi
+  case $arch in i386* | csky* | mips*) ;; *)   # forms of the exception tables that the emitter does not write (macOS: without the pad of C's personality; a name in quotes is one of the assembler)
+    if [ "${arch%_apple}" = "$arch" ]; then cp tests/pathb-cg/pads.il "$work/pads.il"; cp tests/pathb-cg/pads.cpp "$work/pads.cpp"; cp tests/pathb-cg/pads.out "$work/pads.want"
+    else sed -e '/^# cproc/,$d' -e 's/$"_/$"__/' tests/pathb-cg/pads.il > "$work/pads.il"; sed '/old(0)/,/shared(4)/d' tests/pathb-cg/pads.cpp > "$work/pads.cpp"; head -n1 tests/pathb-cg/pads.out > "$work/pads.want"; fi
+    for o in "" -U; do
+      $cg $o -o "$work/pads.s" "$work/pads.il" && $cc -w -o "$work/pads" "$work/pads.cpp" "$work/pads.s" $cxx && $run "$work/pads" > "$work/pads.o"
+      diff "$work/pads.o" "$work/pads.want" && echo "ok pads $o" || echo "FAIL pads $o"
+    done ;;
+  esac
+} > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
+case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
+  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit
+  drv() { # own NAME [C FILE]
+    local d=$work/$1; mkdir -p "$d"
+    PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
+    [ -s "$d/$2.s" ] && $cc -O1 -w -o "$d/$2" ${3-} "$d/$2.s" $cxx && $run "$d/$2" > "$d/out" && echo "ok $*" || { echo "FAIL $*"; tail -n3 "$d/log" "$d/out"; }
+  }
+  has() { grep -q "$2" "$work/$1/unit.s" && echo "ok $1 has $2" || echo "FAIL $1 has no $2"; }
+  hasnt() { grep "$2" "$work/$1/unit.s" | sed "s/^/FAIL $1: /" | grep . || echo "ok $1 has no $2"; }
+  case $arch in arm64 | rv64) cxx="$cxx -latomic" ;; esac
+  { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c ;; esac
+    drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
+    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
+    if [ -n "$vector" ]; then
+      printf 'extern "C" int printf(const char *, ...);\nint a[99], b[99];\n__attribute__((noinline)) void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i] * 3; }\nint main() { int s = 0; for (int i = 0; i < 99; i++) a[i] = i, b[i] = i * i; f(a, b, 99); for (int i = 0; i < 99; i++) s += a[i]; printf("%%d\\n", s); }\n' > "$work/v.cpp"
+      PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
+        $cc "$work/v.o" -o "$work/vx" && [ "$(${vector%%;*} "$work/vx")" = 960498 ] && echo "ok --avx2" || echo "FAIL --avx2"
+    fi } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+fi ;; esac
 exit $fail

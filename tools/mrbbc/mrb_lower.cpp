@@ -421,6 +421,8 @@ struct Shared {
     long len = 0;
   };
   std::map<int, InlCallee> inl_ok;
+  // OWN_MATCH (match_plan): what a body and its blocks do with the last match, kMatchReads and kMatchSets
+  std::map<const mrb::Irep *, int> match_uses;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
   std::map<int, std::string> acc_owners;
@@ -737,6 +739,8 @@ struct Shared {
   std::map<std::string, int> lit_index;
   std::map<std::string, std::string> sym_cells;  // SYM_IC: a Symbol literal's name -> the cell of its word (sym_word)
   std::set<std::string> sym_cells_made;          // the names whose cell is in the data
+  std::map<std::string, std::size_t> sym_cell_at;  // COMPACT: a Symbol literal's name -> its place in mrbbc_symcells (sym_word)
+  std::vector<std::string> sym_cell_names;         // and the names in that order
   std::map<std::string, std::string> strings;    // a string literal's bytes -> its data item (string_data)
   std::set<int> heap_blocks;                     // the blocks whose frame is on the heap: the dispatcher enters them with their closure
   // define_method and define_singleton_method (mrbbc_define_method): every method they make is the one method number dm_id
@@ -763,6 +767,7 @@ struct Shared {
   bool dm_dynamic = false;
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   std::map<std::string, bool> core_names;  // core_name's answers
+  std::map<std::pair<const mrb::Irep *, unsigned>, unsigned> arg_known, arg_open;  // ARG_USE: a body's parameter -> its ArgUse
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
@@ -772,6 +777,9 @@ struct Shared {
   // constant arrays of literal symbols/strings (SETCONST/SETMCNST of ARRAY/ARRAY2) for resolving `CONST.each { |m| define_method(m) }`
   std::map<std::string, std::vector<std::string>> const_string_arrays;
   std::set<std::string> const_string_arrays_bad;
+  // the constants whose every assignment gives the same frozen String literal (FSTRING right before the SETCONST), and the others
+  std::map<std::string, std::string> const_strings;
+  std::set<std::string> const_strings_bad;
   // block ireps of `[...].each { |m| ... }` where the receiver array is a literal symbol/string array
   std::map<const mrb::Irep *, std::vector<std::string>> block_each_names;
   // define_method sites whose name uses a parameter of the enclosing method: resolved after collect() if all call sites pass literals
@@ -995,6 +1003,7 @@ struct Ctx {
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
+  bool owns = false;  // the function's frame is on the heap: heap of the function itself, and the same in its regions, which run on its frame
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
   bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
@@ -1029,6 +1038,16 @@ struct Ctx {
   // Loops versioned on their operands' types (ver_loops): the label the slow path of the + - * being lowered leaves to
   // (empty: none), set around a copy's operator whose result the facts take to be a small integer
   std::string ver_exit;
+  // INLINE_COND: the conditional jump right after the call being lowered, for a callee CALL_INLINE lowers here: a return of
+  // true, false or nil goes where the jump does (`yes`, `no`), the value stored only where it is read (see icond_site)
+  struct InlineCond {
+    std::string yes, no;  // labels
+    bool yes_live = false, no_live = false, used = false;
+    std::size_t pc = 0;  // the call, and its method
+    std::string name;
+  };
+  InlineCond *icond = nullptr;
+  bool ints_done = false;  // CMP_DIRECT compared two small integers already: the operator here needs no path for them
   // Rest parameters that do not escape (vrest_plan): the register of the splat a forwarding call being lowered passes the
   // count in (0: none), the frame's extra registers of the rest's elements, and whether emit_call_args took it
   unsigned vrest_x = 0, vrest_ext = 0;
@@ -1059,6 +1078,8 @@ struct Ctx {
   int recv_m = -1;                 // the method number that send binds to with no lookup
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
+  int send_site = 0;               // ARRAY_ELEMS: 1 when the receiver is an Array the flow follows everywhere, 2 a Hash (type_facts)
+  const std::vector<std::map<std::uint32_t, int>> *site_regs = nullptr;  // type_facts' sites, by instruction
   const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
   const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
@@ -1231,6 +1252,14 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
+bool g_fe_calls = true;   // fast code may be called as a function (fe_function): not under --world-enter
+extern std::map<int, std::string> g_fe_fns;
+extern std::set<int> g_fe_open;
+extern std::set<int> g_fe_writes;
+extern std::map<int, unsigned> g_fe_args;
+extern std::string g_fe_text;
+extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -1245,6 +1274,11 @@ bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.cou
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
 // have a switch of their own are off.
 bool g_compact = false;
+bool g_jump_thread = true;  // LowerOptions::jump_thread
+bool g_cmp_direct = true;   // LowerOptions::cmp_direct (off with COMPACT)
+// The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
+// only the runtime does (mrbrt.c, str_by_char), so no site reads them from the object.
+bool g_utf8_strings = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
@@ -1340,8 +1374,13 @@ enum TyK : int {
 bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
 bool ty_can_int(int k) { return k == kTyNone || k == kTyInt || k == kTySmall; }
 bool ty_num(int k) { return k == kTyInt || k == kTySmall || k == kTyFlt; }
+// ARRAY_ELEMS: an Array of a literal's site, by its number (kTyArrS + number), inside type_facts_raw and type_flow_prepare
+// only: type_facts gives the lowering kTyArr for it. Above every module's kind, below kTyNil.
+constexpr int kTyArrS = 1 << 27;
+bool ty_is_arrs(int k) { return k >= kTyArrS && k < (1 << 28); }
 bool ty_exact_core(int k) {
-  return k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || k == kTyArr || k == kTyStr || k == kTyHsh || k == kTyRng;
+  return k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || k == kTyArr || k == kTyStr || k == kTyHsh || k == kTyRng ||
+         ty_is_arrs(k);
 }
 // The classes of the receiver-class facts, by scope ("A::B"): a fact names one by its index (type_class_prepare).
 std::vector<std::string> g_fact_classes;
@@ -1365,7 +1404,12 @@ int ty_mod(int id) { return kTyModBase + id; }
 constexpr int kTyNil = 1 << 28;
 constexpr int kTyMaybe = 1 << 29;
 constexpr int kTyBot = INT_MIN;
-bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyNil; }
+// CLASS_JOIN: a class object that is the class of this index in g_fact_classes or one below it: what two class objects of
+// one family join to. Inside type_facts_raw and the pools of type_flow_prepare only, as the kinds above.
+constexpr int kTyClsSub = 1 << 26;
+int ty_cls_sub(int id) { return kTyClsSub + id; }
+bool ty_is_cls_sub(int k) { return k >= kTyClsSub && k < kTyArrS; }
+bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyClsSub; }
 // An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
 // `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
 // test takes it. Joins downgrade it to the or-subclass instance fact.
@@ -1393,6 +1437,7 @@ std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 struct TypeFlow {
   bool on = false;
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
+  std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
   std::map<const mrb::Irep *, int> block_self;                 // a block of an instance method -> its self
   std::set<const mrb::Irep *> init;                            // the initialize bodies and their blocks
   std::map<int, int> ret;                                      // a method number -> its result's kind
@@ -1412,6 +1457,7 @@ int g_flow_rounds = 0;
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
 std::map<std::pair<std::string, std::string>, std::string> g_const_member;
+std::map<std::pair<std::string, std::string>, std::string> g_const_member_mod;  // the same for a nested module
 // A class's included and prepended modules by full name, in the order the class body lists them (type_class_prepare,
 // from sh.mixin_bodies), and the scopes whose mixin list is not statically known (an unresolvable argument or
 // receiver, or an include/prepend outside a class body): chain_method_on refuses through them.
@@ -1459,6 +1505,170 @@ int ty_inst_join(int a, int b) {
 }
 
 bool ty_has_nil(int k) { return k >= kTyNil; }
+int ty_join(int a, int b);
+// ARRAY_ELEMS (docs/notes/mrbbc-pathb.md, "Array elements"): what the Arrays of a literal's site hold. A site is one `[...]`
+// of the program; the sites whose Arrays may be the same value (two kinds that meet in a join) are one class (parent, a
+// union-find), and elem is the join of every value the program stores in an Array of the class. kTyNone: not known, which is
+// also what a class is left with (arrs_lose) once one of its Arrays may be somewhere the flow does not follow. The kinds only go
+// up, so type_flow_prepare's fixpoint ends; after it nothing changes them (frozen).
+struct ArraySites {
+  bool on = false, frozen = false;
+  std::size_t changed = 0;  // the count of changes (of a round: type_flow_prepare zeroes it)
+  std::vector<int> parent, elem;
+  std::vector<bool> hash;  // a site of a Hash literal: elem is what its values are (the keys are not followed)
+  // a class's Arrays and Hashes of other sites stored in it, which stay followed while nothing reads its elements (shown)
+  std::vector<std::vector<int>> inner;
+  std::vector<bool> shown;
+  // a class one of whose Arrays may be where the flow does not follow it (arrs_lose). One that is not has every use of its
+  // Arrays in the flow's view, also when a store of no known kind left elem with nothing.
+  std::vector<bool> escaped;
+  std::map<std::pair<const mrb::Irep *, std::size_t>, int> site;
+  std::map<const mrb::Irep *, std::vector<std::vector<bool>>> live;  // (type_facts_raw: the registers read later, by instruction)
+  // BLOCK_UPVARS: (a block given to a builtin that runs it at once, a register of the body it is in) -> the register's kind
+  // at that call, which a GETUPVAR of the block reads; and the registers of a body that some other block may read at any
+  // time, which hold no site's Array or Hash
+  std::map<std::pair<const mrb::Irep *, std::uint32_t>, int> upval;
+  std::set<std::pair<const mrb::Irep *, std::uint32_t>> unsafe_regs;
+  // above 0 while a join only works out a fact (flow_result, flow_ivar): a site's Array met with another kind there is not
+  // lost by the join. type_flow_prepare's arrives sees to it, which knows what reads the result.
+  int quiet = 0;
+  // a name an alias makes or copies -> the scopes of those aliases ("*": a body that is no class's or module's own)
+  std::map<std::string, std::set<std::string>> alias_scopes;
+  // MRBBC_FLOW_STATS: where the flow is (a body, a pc, an opcode's name), and where each class was lost first
+  bool stats = false;
+  const mrb::Irep *at = nullptr;
+  long pc = -1;
+  std::string op;
+  std::map<int, std::tuple<const mrb::Irep *, long, std::string>> why;
+  std::map<int, std::tuple<const mrb::Irep *, long, std::string>> why_escaped;
+};
+ArraySites g_arrs;
+bool g_array_elems = true;  // LowerOptions::array_elems
+int arrs_find(int s) {
+  while (g_arrs.parent[static_cast<std::size_t>(s)] != s) {
+    const int up = g_arrs.parent[static_cast<std::size_t>(g_arrs.parent[static_cast<std::size_t>(s)])];
+    if (!g_arrs.frozen) g_arrs.parent[static_cast<std::size_t>(s)] = up;
+    s = g_arrs.parent[static_cast<std::size_t>(s)];
+  }
+  return s;
+}
+// The class of a kind (nil or not), or -1
+int arrs_class(int k) {
+  k = k >= kTyMaybe ? k - kTyMaybe : k;
+  return ty_is_arrs(k) ? arrs_find(k - kTyArrS) : -1;
+}
+// Whether a kind is a site's Hash (else, of a site's kind, an Array), and the plain kind of a site's
+bool arrs_is_hash(int k) {
+  const int c = arrs_class(k);
+  return c >= 0 && g_arrs.hash[static_cast<std::size_t>(c)];
+}
+int arrs_plain(int k) { return arrs_is_hash(k) ? kTyHsh : kTyArr; }
+// The kind of the literal at pc of irep (the plain kind once the fixpoint is over: a body lowered again has no site of its own)
+int arrs_site(const mrb::Irep &irep, std::size_t pc, bool hash = false) {
+  const int plain = hash ? kTyHsh : kTyArr;
+  if (!g_arrs.on) return plain;
+  const auto it = g_arrs.site.find({&irep, pc});
+  if (it != g_arrs.site.end()) return kTyArrS + arrs_find(it->second);
+  if (g_arrs.frozen) return plain;
+  const int s = static_cast<int>(g_arrs.parent.size());
+  g_arrs.parent.push_back(s);
+  g_arrs.elem.push_back(kTyBot);
+  g_arrs.hash.push_back(hash);
+  g_arrs.inner.emplace_back();
+  g_arrs.shown.push_back(false);
+  g_arrs.escaped.push_back(false);
+  g_arrs.site[{&irep, pc}] = s;
+  return kTyArrS + s;
+}
+void arrs_lose(int k);
+// The elements of k's class are read (or may be): the Arrays and Hashes stored in it are where the flow does not follow them
+void arrs_show(int k) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen || g_arrs.shown[static_cast<std::size_t>(c)]) return;
+  g_arrs.shown[static_cast<std::size_t>(c)] = true;
+  ++g_arrs.changed;
+  const std::vector<int> held = g_arrs.inner[static_cast<std::size_t>(c)];
+  for (const int v : held) arrs_lose(v);
+}
+// An Array of k's class may be where the flow does not follow it: nothing is known of what any of them holds
+void arrs_lose(int k) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen) return;
+  arrs_show(k);
+  if (!g_arrs.escaped[static_cast<std::size_t>(c)]) {
+    g_arrs.escaped[static_cast<std::size_t>(c)] = true;
+    ++g_arrs.changed;
+    if (g_arrs.stats) g_arrs.why_escaped[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
+  }
+  if (g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
+  g_arrs.elem[static_cast<std::size_t>(c)] = kTyNone;
+  ++g_arrs.changed;
+  if (g_arrs.stats && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
+}
+// A value of kind v is stored in an Array of k's class. (An Array in an Array is not followed.)
+void arrs_store(int k, int v) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen) return;
+  if (arrs_class(v) >= 0) {
+    // (kept in the class until its elements are read)
+    const int plain = arrs_plain(v);
+    if (g_arrs.shown[static_cast<std::size_t>(c)]) {
+      arrs_lose(v);
+    } else {
+      std::vector<int> &held = g_arrs.inner[static_cast<std::size_t>(c)];
+      if (std::count(held.begin(), held.end(), kTyArrS + arrs_class(v)) == 0) held.push_back(kTyArrS + arrs_class(v));
+    }
+    v = plain;
+  }
+  v = v >= kTyMaybe ? v - kTyMaybe : v == kTyNil ? static_cast<int>(kTyBot) : v;  // (a read may give nil anyway)
+  int &e = g_arrs.elem[static_cast<std::size_t>(c)];
+  const int j = ty_join(e, v);
+  if (j == e) return;
+  e = j;
+  ++g_arrs.changed;
+  if (g_arrs.stats && j == kTyNone && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, "(a store of no known kind) " + g_arrs.op};
+}
+// What a read of one element of an Array of kind k gives: nil, or what was stored (kTyNone: anything)
+int arrs_read(int k) {
+  const int c = arrs_class(k);
+  if (c < 0) return kTyNone;
+  const int e = g_arrs.elem[static_cast<std::size_t>(c)];
+  if (e == kTyNone) return kTyNone;
+  if (e == kTyBot) return kTyNil;
+  return kTyMaybe + (e < 0 && e != kTyBot ? kTyObj + 2 * (-1 - e) : e);
+}
+// The join of two kinds of which one is a site's Array: one class when both are, else the Arrays are lost
+int arrs_join(int a, int b) {
+  const int ca = arrs_class(a), cb = arrs_class(b);
+  if (ca >= 0 && cb >= 0 && g_arrs.hash[static_cast<std::size_t>(ca)] == g_arrs.hash[static_cast<std::size_t>(cb)]) {
+    if (ca == cb) return kTyArrS + ca;
+    if (g_arrs.frozen) return arrs_plain(a);
+    const int e = ty_join(g_arrs.elem[static_cast<std::size_t>(ca)], g_arrs.elem[static_cast<std::size_t>(cb)]);
+    g_arrs.parent[static_cast<std::size_t>(cb)] = ca;
+    {
+      // (what either held, and whether either was read)
+      std::vector<int> &into = g_arrs.inner[static_cast<std::size_t>(ca)];
+      const std::vector<int> from = g_arrs.inner[static_cast<std::size_t>(cb)];
+      into.insert(into.end(), from.begin(), from.end());
+      g_arrs.escaped[static_cast<std::size_t>(ca)] = g_arrs.escaped[static_cast<std::size_t>(ca)] || g_arrs.escaped[static_cast<std::size_t>(cb)];
+      const bool shown = g_arrs.shown[static_cast<std::size_t>(ca)] || g_arrs.shown[static_cast<std::size_t>(cb)];
+      g_arrs.shown[static_cast<std::size_t>(ca)] = false;
+      if (shown) arrs_show(kTyArrS + ca);
+    }
+    if (g_arrs.stats && g_arrs.why.count(cb) != 0 && g_arrs.why.count(ca) == 0) g_arrs.why[ca] = g_arrs.why[cb];
+    if (g_arrs.stats && g_arrs.why_escaped.count(cb) != 0 && g_arrs.why_escaped.count(ca) == 0) g_arrs.why_escaped[ca] = g_arrs.why_escaped[cb];
+    g_arrs.elem[static_cast<std::size_t>(ca)] = e;
+    ++g_arrs.changed;
+    return kTyArrS + ca;
+  }
+  // (a site's and a plain one of its kind are the plain kind)
+  const int pa = ca >= 0 ? arrs_plain(a) : a, pb = cb >= 0 ? arrs_plain(b) : b;
+  if (g_arrs.quiet == 0) {
+    arrs_lose(a);
+    arrs_lose(b);
+  }
+  return pa == pb ? pa : static_cast<int>(kTyNone);
+}
 // k without nil: kTyBot for nil itself
 int ty_strip_nil(int k) { return k >= kTyMaybe ? k - kTyMaybe : k == kTyNil ? kTyBot : k; }
 int ty_maybe(int k) {
@@ -1466,17 +1676,19 @@ int ty_maybe(int k) {
   if (k == kTyBot) return kTyNil;
   return kTyMaybe + (ty_is_inst_x(k) ? ty_inst(inst_x_id(k)) : k);
 }
+int ty_cls_join(int a, int b);
 int ty_join(int a, int b) {
   if (a == b) return a;
   if (a == kTyBot) return b;
   if (b == kTyBot) return a;
   if (ty_has_nil(a) || ty_has_nil(b)) return ty_maybe(ty_join(ty_strip_nil(a), ty_strip_nil(b)));
   if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+  if (ty_is_arrs(a) || ty_is_arrs(b)) return arrs_join(a, b);
   // an exact fact meeting anything weaker (or another class) downgrades to the or-subclass instance fact
   const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
   const int bi = ty_is_inst_x(b) ? ty_inst(inst_x_id(b)) : b;
   if (ty_is_inst(ai) && ty_is_inst(bi)) return ty_inst_join(ai, bi);
-  return static_cast<int>(kTyNone);
+  return ty_cls_join(a, b);
 }
 // The core classes the runtime defines before the program, with their superclass ("" for BasicObject): ClassWorld::NATIVE
 // (class_world.rb). A program may reopen one, or name it as a superclass; any other external superclass is refused.
@@ -1487,6 +1699,17 @@ const std::map<std::string, std::string> kCoreSuper = {
     {"Array", "Object"},       {"Hash", "Object"},          {"Range", "Object"},        {"Struct", "Object"},
     {"Proc", "Object"},        {"Exception", "Object"},     {"StandardError", "Exception"},
     {"RuntimeError", "StandardError"}, {"Enumerator", "Object"}};
+
+// CLASS_JOIN: two class objects whose classes have a program's class above both (or are one class) join to that class or
+// one below it; kTyNone otherwise
+int ty_cls_join(int a, int b) {
+  auto id = [](int k) { return ty_is_cls(k) ? (k - kTyObj - 1) / 2 : ty_is_cls_sub(k) ? k - kTyClsSub : -1; };
+  if (id(a) < 0 || id(b) < 0) return static_cast<int>(kTyNone);
+  const int j = ty_inst_join(ty_inst(id(a)), ty_inst(id(b)));
+  if (!ty_is_inst(j) || kCoreSuper.count(g_fact_classes.at(static_cast<std::size_t>((j - kTyObj) / 2))) != 0)
+    return static_cast<int>(kTyNone);
+  return ty_cls_sub((j - kTyObj) / 2);
+}
 
 // The type facts of the operator being lowered, in c.ty_a and c.ty_b for the scope's life.
 struct TyScope {
@@ -1855,7 +2078,7 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("(let " + ok + " bool (const bool 0))");
   const std::string va = A == kTyFlt ? std::string() : load_word(c, lhs);
   // a Float on the left (with a Float or an Integer), and an Integer on the left (with a Float)
-  const bool f_left = ty_can_flt(A), i_left = !is_imm && ty_can_int(A) && ty_can_flt(B);
+  const bool f_left = ty_can_flt(A), i_left = !is_imm && !(c.ints_done && B == kTySmall) && ty_can_int(A) && ty_can_flt(B);
   const std::string ia = i_left && A != kTySmall ? word_is_int(c, va) : std::string();
   bool open_f = false;
   if (f_left) {
@@ -2119,11 +2342,51 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   close_ifs(c, opened);
 }
 
+// The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
+// program class at an Integer in range, or -1. The in-place tests decide as the runtime's do, so there is no call; a program
+// that is lowered for size (--compact) keeps the call.
+std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx, bool enc) {
+  const std::string got = c.fresh();
+  if (g_compact || g_utf8_strings || !ary_index_inline()) {
+    c.line("(let " + got + " int (call int &\"" + (enc ? "mrbbc_chr_enc_at" : "mrbbc_chr_at") + (idx.empty() ? "0" : "") + "\" " + recv + "))");
+    return got;
+  }
+  c.line("(let " + got + " int (const int -1))");
+  int opened = 0;
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  auto field = [&](int at) {  // (MStr's enc and sub are the bytes after len, cap and p: mrbrt.c checks it)
+    const std::string fp = c.fresh(), f = c.fresh();
+    c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " " + num(3 * g_pointer_bytes + at) + "))");
+    c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+    return f;
+  };
+  const std::string core = c.fresh();
+  c.line("(let " + core + " bool (eq unsigned_char " + field(1) + " (const unsigned_char 0)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+  const std::string i = idx.empty() ? "(const " + ary_ity() + " 0)" : open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, idx.empty(), opened, nullptr, "1"), b = c.fresh(), v = c.fresh();
+  c.line("(let " + b + " unsigned_char (load unsigned_char " + e + "))");
+  c.line("(let " + v + " int (iconv int " + b + "))");
+  if (enc) {
+    const std::string n = c.fresh(), hi = c.fresh(), all = c.fresh();
+    c.line("(let " + n + " int (iconv int " + field(0) + "))");
+    c.line("(let " + hi + " int (wmul int " + n + " (const int 256)))");
+    c.line("(let " + all + " int (or int " + v + " " + hi + "))");
+    c.line("(set " + got + " " + all + ")");
+  } else {
+    c.line("(set " + got + " " + v + ")");
+  }
+  close_ifs(c, opened);
+  return got;
+}
+
 // dst = recv.size (or length) when recv is an Array or a String (kinds 1 and 2, whose objects start with the length; a
 // String's size is its bytes', as mrbbc_send0 gives it), or recv.bytesize when it is a String (str), then a jump to `done`.
 void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
   int opened = 0;
-  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened, !str);
+  const bool array = !str && g_utf8_strings;  // (a String's size is the runtime's)
+  const std::string p = open_if_kind(c, recv, array ? kGcAry : kGcStr, array ? kTagAry : kTagStr, opened, !str && !array);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -2427,7 +2690,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     const std::string done = done_label(c);
     bool always = false;
     if (A != kTyFlt && B != kTyFlt && !(g_no_mul_inline && op == kOpMul) &&
-        (int_inline_here(c) || (A == kTySmall && B == kTySmall)))
+        !c.ints_done && (int_inline_here(c) || (A == kTySmall && B == kTySmall)))
       always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!always) slow();
@@ -2532,7 +2795,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
   const bool open = test_a || test_b;
   bool always = false;
-  if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt) && (!open || int_inline_here(c))) {
+  if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt) && !c.ints_done && (!open || int_inline_here(c))) {
     const std::string va = load_word(c, lhs);
     const std::string vb =
         k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
@@ -2635,6 +2898,36 @@ std::size_t jump_target(const mrb::Insn &in, long long offset) {
 
 std::int16_t s16(std::uint32_t v) { return static_cast<std::int16_t>(static_cast<std::uint16_t>(v)); }
 
+// JUMP_THREAD: `a && b`, `a || b` and the conditions made of them jump to a test of the register the jump just tested. Such a
+// JMPIF or JMPNOT goes where that test sends it: to its target when both are the same opcode, else past it. Only forward (the
+// loop analyses find a loop by its back edge) and only between pcs the same catch ranges hold.
+void thread_jumps(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
+  std::map<std::size_t, std::size_t> at;
+  for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+  auto same_ranges = [&](std::size_t p, std::size_t q) {
+    for (const mrb::Catch &h : irep.catches) {
+      if ((h.begin <= p && p < h.end) != (h.begin <= q && q < h.end)) return false;
+    }
+    return true;
+  };
+  auto test = [](int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT; };
+  // (from the end: a target is threaded already)
+  for (std::size_t i = insns.size(); i-- > 0;) {
+    mrb::Insn &in = insns[i];
+    if (!test(in.op)) continue;
+    const std::size_t to = jump_target(in, s16(in.args.at(1)));
+    const auto hit = at.find(to);
+    if (to <= in.pc || hit == at.end()) continue;
+    const mrb::Insn &next = insns[hit->second];
+    if (!test(next.op) || next.args.at(0) != in.args.at(0)) continue;
+    const std::size_t past = next.pc + next.len;
+    const std::size_t dest = next.op == in.op ? jump_target(next, s16(next.args.at(1))) : past;
+    const std::size_t off = dest - (in.pc + in.len);
+    if (dest <= to || off > 32767 || !same_ranges(in.pc, to) || !same_ranges(in.pc, dest)) continue;
+    in.args[1] = static_cast<std::uint32_t>(off);
+  }
+}
+
 // The instructions of an irep (mrb::decode_iseq), with `Kernel.name(...)` / `::Kernel.name(...)` of a module function that
 // ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
 // (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
@@ -2677,6 +2970,7 @@ std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
     in.name = mrb::op_name(in.op);
     in.kernel = true;
   }
+  if (g_jump_thread) thread_jumps(irep, insns);
   return insns;
 }
 
@@ -2776,6 +3070,9 @@ std::string sym_ns_arg(Shared &sh, const std::string &name) {
 // the dispatcher's.
 // mrbbc_respond_to's count of arguments, with the check of --literal-respond-to
 std::string respond_count(unsigned n) { return "(const long " + std::to_string(g_literal_respond_to ? n | 4 : n) + ")"; }
+// COMPACT: whether the words of the Symbol literals are filled in at the program's start (sym_cells_fill). A module's names
+// are in no table of its own, and an index past the names (--strip-symtab) has none.
+bool sym_cells_filled() { return g_compact && g_sym_ids && !g_strip_symtab && !g_module_mode; }
 bool compact_sends() { return g_compact && !g_no_ic && !g_no_sym_names && !g_module_mode; }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
@@ -3881,7 +4178,7 @@ bool kernel_method_name(const std::string &name) {
 bool kernel_fallback_name(const std::string &name) {
   static const std::set<std::string> names = {
       "Array", "Complex", "Float", "Hash", "Integer", "Rational", "abort", "at_exit", "block_given?", "catch",
-      "exit", "exit!", "lambda", "loop", "putc", "rand", "sleep", "srand", "throw", "trap",
+      "exec", "exit", "exit!", "fork", "lambda", "loop", "putc", "rand", "sleep", "spawn", "srand", "system", "throw", "trap",
       "instance_variable_get", "instance_variable_set", "instance_variable_defined?", "instance_variables", "itself", "tap", "then",
       // Module's, in a class method
       "const_get", "const_defined?", "const_set", "constants", "ancestors", "superclass", "method_defined?", "instance_method",
@@ -5205,8 +5502,34 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 const char *const kAttrCalls[] = {"attr", "attr_reader", "attr_writer", "attr_accessor"};
 // A program that defines an attr_reader, attr_writer or attr_accessor itself (stripe, net-imap): a literal accessor of a class may
 // be that method's instead, so no call is bound to one.
+// (Not an instance method of a class of the program whose chain is its own classes up to Object: `def attr(name)` of a plain
+// class answers its instances, never the class object an `attr :x` in a class body is sent to. A singleton method, a top-level
+// def, a module's method (it may be extended) and a class under Module or with mixins may.)
+std::string method_home_raw(const Shared &sh, int m);
+bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
+std::string body_cref(const Shared &sh, const mrb::Irep *body);
 bool own_attr_call(const Shared &sh) {
-  return std::any_of(std::begin(kAttrCalls), std::end(kAttrCalls), [&](const char *s) { return sh.defined.count(s) != 0; });
+  for (const char *s : kAttrCalls) {
+    if (sh.defined.count(s) == 0) continue;
+    if (g_module_mode) return true;
+    // (every def of the name must be such a method: an accessor of the name, or a def this does not find, is taken as one that may)
+    bool found = false;
+    for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+      const mrb::Irep *body = sh.methods[m];
+      const auto mn = body == nullptr ? sh.method_names.end() : sh.method_names.find(body);
+      if (mn == sh.method_names.end() || mn->second != s) continue;
+      found = true;
+      std::string home = method_home_raw(sh, static_cast<int>(m));
+      for (std::size_t bar = home.find('|'); bar != std::string::npos; bar = home.find('|')) home.replace(bar, 1, "::");
+      std::vector<std::string> chain;
+      if (home.empty() || !class_chain(sh, home, chain)) return true;
+      for (const mrb::Irep *mb : sh.module_bodies) {
+        if (body_cref(sh, mb) == home) return true;
+      }
+    }
+    if (!found) return true;
+  }
+  return false;
 }
 // Its super is Module's own attr_*, which defines the run-time accessors.
 void own_attr_prepare(Shared &sh) {
@@ -5356,6 +5679,25 @@ bool literal_string_array(const Shared &sh, const mrb::Irep &irep, const std::ve
     return false;
   }
   return false;
+}
+
+std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
+// const_strings: the constant cname that insns[at] assigns
+void const_string_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at, const std::string &cname) {
+  const std::size_t j = before(insns, at);
+  bool ok = j < insns.size() && insns[j].op == mrb::OP_FSTRING && insns[at].op == mrb::OP_SETCONST && insns[j].args.at(0) == insns[at].args.at(0) &&
+            sh.const_strings_bad.count(cname) == 0;
+  if (ok) {
+    const mrb::Pool &k = pool_at(irep, insns[j].args.at(1), insns[j].pc);
+    const auto old = sh.const_strings.find(cname);
+    ok = k.kind == mrb::Pool::Kind::Str && (old == sh.const_strings.end() || old->second == k.s) &&
+         landing_pcs(irep, insns).count(insns[at].pc) == 0;  // (not one side of a `?:` or a ||=)
+    if (ok) sh.const_strings[cname] = k.s;
+  }
+  if (!ok) {
+    sh.const_strings.erase(cname);
+    sh.const_strings_bad.insert(cname);
+  }
 }
 
 // Whether an instruction of the body (or a SETUPVAR of a block in it) may write the parameter's register
@@ -5706,6 +6048,7 @@ bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_low
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_type_flow.hpp"
+#include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
 // --prune-uncalled (LowerOptions::prune_uncalled): the method bodies whose name nothing can call. A pruned def still
@@ -6178,6 +6521,15 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6196,6 +6548,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
+  g_jump_thread = options.jump_thread;
+  g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -6313,6 +6667,15 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6385,6 +6748,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyRng: return "exact:Range";
       default: break;
     }
+    if (ty_is_arrs(k)) return arrs_is_hash(k) ? "site:Hash" : "site:Array";
     if (ty_is_inst_x(k)) return std::string("instx:") + g_fact_classes.at(static_cast<std::size_t>(inst_x_id(k)));
     if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
@@ -7017,6 +7381,26 @@ void number_sym_ids(Shared &sh) {
   for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
 }
 
+// COMPACT: mrbbc_symcells, the words of the program's Symbol literals (sym_word), and the call that makes them, right after the
+// table of names is there.
+void sym_cells_fill(Shared &sh) {
+  const std::size_t n = sh.sym_cell_names.size();
+  if (n == 0) return;
+  std::string at;
+  for (const std::string &name : sh.sym_cell_names) {
+    const std::size_t k = sh.sym_final.at(static_cast<std::size_t>(sh.sym_ids.at(name)));
+    for (int b = 0; b < 4; ++b) at += static_cast<char>((k >> (8 * b)) & 0xff);
+  }
+  add_data(sh, "mrbbc_symcell_ids", at);
+  const std::string bytes = std::to_string(n * static_cast<std::size_t>(g_value_bytes));
+  sh.data << "(global \"mrbbc_symcells\" (array " << bytes << " char) " << bytes << " " << g_value_bytes << " (static) (init (zero 0 "
+          << bytes << ")))\n";
+  const std::size_t init = sh.functions.find("  (eval (call void &\"mrbbc_symtab_init");
+  if (init == std::string::npos) throw std::runtime_error("sym_cells_fill: the module has no mrbbc_symtab_init call");
+  sh.functions.insert(sh.functions.find('\n', init) + 1,
+                      "  (eval (call void &\"mrbbc_sym_cells\" @\"mrbbc_symcells\" @\"mrbbc_symcell_ids\" (const long " + std::to_string(n) + ")))\n");
+}
+
 }  // namespace
 
 // --world-enter: a call of mrbbc_world_enter_call with the body's number and its call (argv, blk, argc, kw) at the start of
@@ -7303,8 +7687,15 @@ std::size_t irep_count(const mrb::Irep &irep) {
 }
 constexpr std::size_t kCompactIreps = 20000;
 
+// Whether the body or one inside it names the symbol.
+bool irep_names(const mrb::Irep &irep, const std::string &name) {
+  return std::find(irep.syms.begin(), irep.syms.end(), name) != irep.syms.end() ||
+         std::any_of(irep.reps.begin(), irep.reps.end(), [&](const mrb::Irep &r) { return irep_names(r, name); });
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
   LowerOptions options = given;
+  g_utf8_strings = irep_names(module.root, "__utf8_strings");
   g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;
@@ -7329,6 +7720,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -7347,6 +7747,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
+  g_jump_thread = options.jump_thread;
+  g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -7751,6 +8153,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
   if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  sym_cells_fill(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);
     if (!out) throw std::runtime_error("cannot write " + options.sym_map);
@@ -7766,6 +8169,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  sh.functions += g_fe_text;  // (FAST_ENTRY's functions, which name class words too)
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
@@ -7842,6 +8246,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (std::getenv("MRBBC_FLOW_STATS") != nullptr) std::fprintf(stderr, "call_inline: %ld calls inlined\n", g_inline_sites);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes

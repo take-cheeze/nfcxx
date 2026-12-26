@@ -1,0 +1,1 @@
+- mrbbc runtime: a Hash whose keys have a program `hash` and `eql?` has an index by that hash. Before, each lookup asked every key it held, so a table of such keys (Active Record's columns) took quadratic time.

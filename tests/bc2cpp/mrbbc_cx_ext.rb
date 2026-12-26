@@ -18,8 +18,8 @@ end
 
 out, st = Open3.capture2e(*ruby, tool, '--provides', '/opt/ruby/lib/ruby/3.3.0/x86_64-linux/digest/sha2.so')
 check.call(st.success? && out.strip == 'digest', "digest/sha2.so is digest's (#{out.strip})")
-_, st = Open3.capture2e(*ruby, tool, '--provides', 'psych.so')
-check.call(!st.success?, 'psych.so is provided by no extension')
+_, st = Open3.capture2e(*ruby, tool, '--provides', 'no_such_extension.so')
+check.call(!st.success?, 'no_such_extension.so is provided by no extension')
 list, = Open3.capture2e(*ruby, tool, '--list')
 check.call(%w[date bigdecimal digest etc zlib strscan].all? { |n| list.include?("#{n}\t") }, '--list names the six extensions')
 

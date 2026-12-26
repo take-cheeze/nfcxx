@@ -70,6 +70,7 @@
 typedef void *OnigRegex;
 typedef struct OnigRegion { int num_regs; long *beg, *end, beg0, end0; } OnigRegion;
 #else
+#include <naraku/encoding.h>
 #include <naraku_onigmo.h>
 #endif
 
@@ -424,6 +425,7 @@ typedef struct MHash {
     unsigned idx_off : 1;
     unsigned idx32 : 1;
     unsigned r2k : 1; /* the keywords of a call of a ruby2_keywords method: a splat call passes it as keywords */
+    unsigned hint : 27; /* where the last lookup by the index found its key: a guess, which the next one checks (hash_index) */
   } fl;
 } MHash;
 
@@ -708,7 +710,9 @@ static inline __attribute__((always_inline)) int kind_tag(int kind) { return (un
 static inline int tag_of(const MV *v) { return v->tag; }
 static inline int64_t int_of(const MV *v) { return v->i; }
 static inline void *ptr_of(const MV *v) { return (void *)(intptr_t)v->i; }
-static inline int same_value(const MV *a, const MV *b) { return a->tag == b->tag && a->i == b->i; }
+/* nil, true and false are their tag: the compiled code leaves the other word as it was */
+static inline int tag_only(int tag) { return tag == MRBBC_NIL || tag == MRBBC_TRUE || tag == MRBBC_FALSE; }
+static inline int same_value(const MV *a, const MV *b) { return a->tag == b->tag && (a->i == b->i || tag_only(a->tag)); }
 static inline MV make_value(int tag, int64_t i) {
   MV v;
   v.tag = (uint8_t)tag;
@@ -924,7 +928,14 @@ RT_SHARED void cmp_fail(const MV *a, const MV *b);
 RT_SHARED int compare_result(int op, int c);
 RT_SHARED const MV *conv_arg(const MV *v, int tag);
 RT_SHARED int conv_obj(MV *out, const MV *v, const char *m, int tag, const char *cls);
-RT_SHARED void count_set(unsigned char table[256], const MStr *set);
+/* the character sets of String#count, delete and squeeze (mrbrt.c, str_sets) */
+typedef struct StrSets {
+  unsigned char table[256]; /* whether each one-byte character is in all of them */
+  const MV *sets[8];
+  long n;
+} StrSets;
+RT_SHARED void str_sets(StrSets *x, const MV *sets, long n);
+RT_SHARED int str_sets_have(const StrSets *x, const MStr *s, long at, long span);
 RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
 RT_SHARED int cpx_eq(const MV *a, const MV *b);
@@ -963,6 +974,7 @@ RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
 RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
+RT_SHARED int str_by_char(const MStr *s);
 #if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
 #endif

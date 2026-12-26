@@ -37,4 +37,20 @@ if [[ "$arun" == *"no error, 0 mismatches"* ]]; then echo "pass wmma-api: $arun"
 sed 's/wmma::load_matrix_sync(fa, sa, 16);/wmma::load_matrix_sync(fa, sb, 16);/' wmma_api.cu > "$out/wmma-api-mut.cu"
 amrun=$(build_run "$out/wmma-api-mut.cu" wmma-api-mut) || true
 if [[ "$amrun" == *"no error, 0 mismatches"* ]]; then echo "FAIL mutant wmma-api: not caught"; fail=1; else echo "mutant wmma-api: caught ($amrun)"; fi
+# The model of the tensor cores' arithmetic (lib/cuda/nfcxx_tensor_core.h) against the GPU, bit by bit. Its numbers are those of
+# Blackwell (sm_120). Mutant: one bit less is kept of an aligned product.
+if [[ "$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)" == 12.* ]]; then
+  model() {  # model HEADER_DIR NAME
+    "$root/nfcxx" -c -std=c++17 -I"$cuda/include" -I"$1" model.cu -o "$out/$2.o" > "$out/$2.log" 2>&1 &&
+      "$root/nfcxx" "$out/$2.o" -L"$cuda/lib64" -lcudart -o "$out/$2" >> "$out/$2.log" 2>&1 || { echo "does not build"; return; }
+    LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/$2" 1024 | tail -1
+  }
+  mkdir "$out/less"; sed 's/kBlackwell{25,/kBlackwell{24,/' "$root/lib/cuda/nfcxx_tensor_core.h" > "$out/less/nfcxx_tensor_core.h"
+  model "$root/lib/cuda" tc > "$out/tc.txt" & model "$out/less" tc-less > "$out/tc-less.txt" & wait
+  good=$(cat "$out/tc.txt"); less=$(cat "$out/tc-less.txt")
+  if [[ "$good" == "0 kinds of input"* ]]; then echo "pass model: $good"; else echo "FAIL model: $good"; fail=1; fi
+  if [[ "$less" == [1-9]*" kinds of input"* ]]; then echo "mutant model: caught ($less)"; else echo "FAIL mutant model: $less"; fail=1; fi
+else
+  echo "SKIP: mma model: the GPU is not Blackwell (sm_120)"
+fi
 exit $fail

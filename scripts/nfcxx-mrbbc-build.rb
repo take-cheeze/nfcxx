@@ -40,14 +40,15 @@ module NfcxxMrbbcBuild
   # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
-     "codegen #{ENV.fetch('NFCXX_PATHB_CODEGEN', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
-     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
+     "codegen #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.codegen_exe)}",
+     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}",
+     *(ScriptWorldMrbbcBuild.backend == 'c' ? ["backend c #{ENV.fetch('MRBBC_C_CFLAGS', '-O2')}"] : [])]
   end
 
   # the stamp's inputs out of PATHS: files of the repository (gems installed under it excluded: Gemfile.lock stands for them),
-  # the QBE and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
+  # the code generator and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
   def stamp_inputs(paths, keep: [])
-    tools = [ScriptWorldMrbbcBuild.qbe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
+    tools = [ScriptWorldMrbbcBuild.codegen_exe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
     kept = keep.map { |p| NfcxxMrbbc.stamp_name(p) }
     (paths + keep).map { |p| NfcxxMrbbc.stamp_name(p) }.uniq.select do |name|
       tools.include?(name) || kept.include?(name) ||

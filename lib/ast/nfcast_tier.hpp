@@ -49,7 +49,19 @@ struct TierView {
     K_INDEX,
     K_SETINDEX,
     K_CONTINUE,  // LuaJIT 3.0's `continue` (docs/notes/luajit.md): the end of the body of the innermost loop
-    K_COND       // LuaJIT 3.0's `c ? a : b`, an expression: kids = {c, a, b}
+    K_COND,      // LuaJIT 3.0's `c ? a : b`, an expression: kids = {c, a, b}
+    // a field read, only the node class a read of a table's field has settled into (FieldTab): kids = {object}, name. The tiers take
+    // it only as the callee `math.floor` of a math library function they run as an operation (docs/notes/ast.md, "Native calls").
+    K_FIELD,
+    // LuaJIT 3.0's `a ?? b` (docs/notes/luajit.md): kids = {a, b}
+    K_COALESCE,
+    // The hidden slots of the 3.0 syntax: K_BIND evaluates kids[0] into SLOT and is true, or (FLAG) whether the value is not nil (a
+    // statement of a compound assignment to a computed key, which the tiers lower as a declaration of the slot; and the condition
+    // of a safe navigation link, which they refuse); K_TEMP reads SLOT.
+    K_BIND,
+    K_TEMP,
+    // A read of a named vararg `...name` whose table is never built: `name.n` (NAME is set, no kids) or `name[k]` (kids = {k}).
+    K_VAINDEX
   };
   Kind kind = K_NONE;
   int line = 0;

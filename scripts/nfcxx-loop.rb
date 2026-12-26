@@ -204,6 +204,7 @@ def apply_system_paths(state, env)
     rocm = "/opt/rocm" if rocm.empty?
     sys = "ROOT/lib/hip:#{rocm}/include" + (sys.empty? ? "" : ":#{sys}")
   end
+  sys = "ROOT/lib/vulkan" + (sys.empty? ? "" : ":#{sys}") if target == "vulkan"
   state.system_paths = sys
 end
 
@@ -409,7 +410,7 @@ def run_loop(args, state, ld_available)
     elsif a.end_with?(".o")
       state.files << a
       state.nobj += 1
-    elsif starts_with?(a, "-") || a.end_with?(".a") || a.end_with?(".so")
+    elsif starts_with?(a, "-") || a.end_with?(".a") || a.match?(/\.so(?:\.[0-9]+)*\z/)
       state.files << a
     elsif a.end_with?(".cu")
       state.cu_inputs << a

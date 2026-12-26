@@ -29,6 +29,11 @@
 #                            file's bytes are those of a run with no tier, and its Mi the JIT file's instructions
 #   - tests/ast/counts/tier.lua  a count run the C tier takes part in (NFCAST_COUNT_LINES and NFCAST_TIER_COUNT=1, tier.py): the exact
 #                            bytes of every line, with no tier, with the C tier and with the JIT as well; guest.cpp likewise
+#   - tests/ast/tier_jit.sh  the tier's pathb-jit route (NFCAST_TIER_JIT=pathb: a unit's IL compiled in the host process), with the
+#                            Path B build of the driver; skipped without build/pathb-jit/libpathb-jit.so. With NFCAST_TIER_JIT=pathb in the
+#                            environment this whole script runs its tier configurations on that route
+#   - tests/ast/tier_il.sh   the tier's IL route (NFCAST_TIER_JIT=il: the tier writes a unit's IL itself and pathb-jit compiles it in the
+#                            host process, with no child process), likewise; NFCAST_TIER_JIT=il runs this whole script on it
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -54,9 +59,10 @@ for be in $backends; do
   for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp; do   # compile in parallel
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-    job "$o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
+    job "$o" env NFCXX_BACKEND=$be NFCXX_BORROWCK=warn ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
   done
   jobs_ok "${objs[@]}" || bad=1
+  cat "$out"/*.log | grep -E 'warning: borrow check:$|^[^ "]+: [a-z-]+: .* at .*:[0-9]+$'   # (Path B: -fborrowck=warn; it fails no build)
   if [ $bad = 1 ]; then echo "FAIL $be ast (build)"; cat "$out"/*.log | grep -v prelinker | head -40; fail=1; continue; fi
   eng=(); drv=(); tie=(); jt=()
   for o in "${objs[@]}"; do
@@ -131,6 +137,11 @@ for be in $backends; do
   echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 or to the LuaJIT-syntax .out files of tests/ast/luajit (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
   echo "ok   $be ast tier: $(tail -1 <<<"$tres")"
   echo "ok   $be ast jit: $(tail -1 <<<"$jres")"
+  # The tier's pathb-jit route (docs/notes/ast.md, "In process through pathb-jit"; tests/ast/tier_jit.sh) with this build of the driver:
+  # the IL of each unit compiled in the host by build/pathb-jit/libpathb-jit.so. It reports a skip where that library is not built.
+  if [ "$be" = pathb ]; then tests/ast/tier_jit.sh "$out/driver" || fail=1; fi
+  # The tier's IL route ("The IL written by the tier"; tests/ast/tier_il.sh): no child process at all. Skipped likewise.
+  if [ "$be" = pathb ]; then tests/ast/tier_il.sh "$out/driver" || fail=1; fi
   # The profile of the tier (docs/notes/profiler.md, "Next steps", item 4): with NFCAST_TIER_PROFILE=1 the compiled functions call the
   # profiler runtime, and NFCXX_PROFILE gets their enters and exits (tests/prof/check_any.c checks them). Each case compiles one shared
   # object, which carries the runtime, so each writes the profile itself. Without the switch no profile is written.
@@ -404,12 +415,13 @@ for be in $backends; do
     # The C tier taking part in a count run (docs/notes/ast.md, "Counts per line", "The C tier"): the bytes of tier.lua's lines are those
     # of a run with no tier, one function run and one loop abandoned half way among them. The default build ignores the switch: it runs
     # in the same cache and must find nothing there, and what it generates is the same text with the switch and without.
+    # (On the tier's IL route, NFCAST_TIER_JIT=il, there is no C++ to look for the counting in.)
     tc() { (cd tests/ast/counts && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=10 NFCAST_TIER_CACHE="$out/tcache/tiercount" "$@" tier.lua); }
     if tc NFCAST_COUNT_LINES="$cdir/tier.i.cg" "$cdir/driver" --stats > "$out/tier.i.out" 2> "$out/tier.i.err" &&
        grep -q " compiles=0 " "$out/tier.i.err" &&
        tc NFCAST_COUNT_LINES="$cdir/tier.cg" NFCAST_TIER_COUNT=1 "$cdir/driver" --stats > "$out/tier.out" 2> "$out/tier.err" &&
        cmp -s "$out/tier.i.out" "$out/tier.out" && grep -q " aborts=1)" "$out/tier.err" && grep -q "^tier-osr: runs=10 bailouts=1 " "$out/tier.err" &&
-       ! grep -q " calls=0 " "$out/tier.err" && [ "$(cat "$out"/tcache/tiercount/*.cpp | grep -c '++cx->fv')" -gt 0 ] &&
+       ! grep -q " calls=0 " "$out/tier.err" && { [ "${NFCAST_TIER_JIT:-}" = il ] || [ "$(cat "$out"/tcache/tiercount/*.cpp | grep -c '++cx->fv')" -gt 0 ]; } &&
        tc NFCAST_COUNT_LINES="$cdir/tier.j.cg" NFCAST_JIT_COUNT="$out/tier.jj.cg" NFCAST_TIER_COUNT=1 "$cdir/driver" --jit --stats > "$out/tier.j.out" 2> "$out/tier.j.err" &&
        cmp -s "$out/tier.i.out" "$out/tier.j.out" && grep -q " jit_compiled=1 " "$out/tier.j.err" &&
        python3 -I tests/ast/counts/tier.py "$cdir/tier.i.cg" "$cdir/tier.cg" "$cdir/tier.j.cg" &&

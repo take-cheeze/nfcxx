@@ -79,10 +79,30 @@ struct TextEncoder : Encoder<Asm> {
 		return o;
 	}
 
+	static int legacy(char a, char b) {
+		switch (a << 8 | b) {
+		case 'a' << 8 | 'x': return 0;
+		case 'c' << 8 | 'x': return 1;
+		case 'd' << 8 | 'x': return 2;
+		case 'b' << 8 | 'x': return 3;
+		case 's' << 8 | 'p': return 4;
+		case 'b' << 8 | 'p': return 5;
+		case 's' << 8 | 'i': return 6;
+		case 'd' << 8 | 'i': return 7;
+		}
+		return -1;
+	}
+
 	static bool lookup(std::string_view r, Op &o) {
 		size_t k = r.size();
 		if (k < 2 || k > 5)
 			return false;
+		if (k == 3 && (r[0] == 'r' || r[0] == 'e') && r[1] > '9') {
+			const int i = legacy(r[1], r[2]); // (no 3-letter byte register starts with r or e)
+			o.cls = r[0] == 'r' ? R64 : R32;
+			o.num = (uint8_t)i;
+			return i >= 0;
+		}
 		auto num = [](std::string_view s, uint8_t &v) {
 			if (s.size() == 1 && s[0] >= '0' && s[0] <= '9')
 				v = (uint8_t)(s[0] - '0');
@@ -113,16 +133,6 @@ struct TextEncoder : Encoder<Asm> {
 			return num(r.substr(1, k - 1 - (o.cls != R64)), o.num) && o.num >= 8;
 		}
 		static const char names[8][3] = {"ax", "cx", "dx", "bx", "sp", "bp", "si", "di"};
-		if (k == 3 && (r[0] == 'r' || r[0] == 'e')) {
-			o.cls = r[0] == 'r' ? R64 : R32;
-			for (int i = 0; i < 8; i++)
-				if (r[1] == names[i][0] && r[2] == names[i][1]) {
-					o.num = (uint8_t)i;
-					return true;
-				}
-			// fall through: no 3-letter byte register starts with r or e
-			return false;
-		}
 		if (k == 2) {
 			for (int i = 0; i < 8; i++)
 				if (r[0] == names[i][0] && r[1] == names[i][1]) {
@@ -260,6 +270,14 @@ struct TextEncoder : Encoder<Asm> {
 
 // a jump or call to the symbol of V
 void Asm::branch(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
+	branched.calls++;
+	branched.at = cur->data.size();
+	branched.op = op, branched.call = call, branched.cc = cc, branched.rel = rel, branched.v = v;
+	branch_to(op, call, cc, v, rel);
+	branched.end = cur->data.size();
+}
+
+void Asm::branch_to(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
 	if (!call && !rel) {
 		Frag f;
 		f.kind = cc >= 0 ? Frag::Jcc : Frag::Jmp;
@@ -312,6 +330,98 @@ void Asm::instruction(std::string_view name) {
 	}
 	line_insn();
 	cur->after_data = false;
+	if (*p == ' ' && starts_name(p[1]) && (p[1] < '0' || p[1] > '9') && name.size() <= 8 && !small && inputs.empty() && name.data() + name.size() == p) {
+		const char *b = p + 1, *e = b;
+		while (in_name(*e))
+			e++;
+		uint64_t key = 0;
+		memcpy(&key, name.data(), name.size());
+		Jump &j = jumps[(key * 0x9e3779b97f4a7c15ull) >> 58];
+		if (*e == '\n' && !(e - b == 1 && *b == '.') && (j.key != key || j.known != 2)) {
+			if (j.key == key) {
+				p = e;
+				Value v;
+				v.add = sym({b, (size_t)(e - b)});
+				return branch(j.op, j.call, j.cc, v, 0);
+			}
+			const size_t at = cur->data.size(), fixups = cur->fixups.size(), frags = cur->frags.size();
+			branched.calls = 0;
+			encode(name);
+			const bool is = branched.calls == 1 && branched.at == at && branched.end == cur->data.size() && !branched.rel && !branched.v.sub && !branched.v.c &&
+			                branched.v.add && branched.v.add->name == std::string_view(b, (size_t)(e - b)) && p == e &&
+			                cur->fixups.size() + cur->frags.size() == fixups + frags + 1;
+			j.key = key, j.known = is ? 1 : 2, j.op = branched.op, j.call = branched.call, j.cc = (int8_t)branched.cc;
+			return;
+		}
+	}
+	// The line as a key, when it is plain: the name and what follows it in the source, with no comment, string or second statement.
+	const char *q = p;
+	bool plain = inputs.empty() && name.data() + name.size() == p;
+	uint64_t h = small ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
+	if (plain) {
+		static const struct Other {
+			bool is[256] = {};
+			constexpr Other() { is[0] = is[(int)'\n'] = is[(int)';'] = is[(int)'#'] = is[(int)'"'] = is[(int)'/'] = is[(int)'\r'] = is[(int)'\\'] = true; }
+		} other;
+		while (!other.is[(unsigned char)*q])
+			q++;
+		plain = *q == '\n' || !*q;
+	}
+	if (!plain)
+		return encode(name);
+	const uint32_t length = (uint32_t)(q - name.data());
+	{ // eight bytes at a time
+		const char *b = name.data();
+		size_t n = length;
+		for (; n >= 8; b += 8, n -= 8) {
+			uint64_t w;
+			memcpy(&w, b, 8);
+			h = (h ^ w) * 0x9fb21c651e98df25ull;
+			h ^= h >> 32;
+		}
+		uint64_t w = 0;
+		memcpy(&w, b, n);
+		h = (h ^ w ^ n << 56) * 0x9fb21c651e98df25ull;
+		h ^= h >> 29;
+	}
+	if (insns_at.empty())
+		insns_at.assign(1024, 0);
+	for (size_t k = h & (insns_at.size() - 1); insns_at[k]; k = (k + 1) & (insns_at.size() - 1)) {
+		const KnownInsn &x = insns[insns_at[k] - 1];
+		if (x.hash == h && x.length == length && !memcmp(&insns_text[x.text], name.data(), length)) {
+			const uint8_t *b = (const uint8_t *)&insns_text[x.bytes];
+			cur->data.insert(cur->data.end(), b, b + x.count);
+			p = q;
+			return;
+		}
+	}
+	// What the bytes may depend on besides the text: symbols, the place, a prefix that waits for its instruction.
+	Section *const sec = cur;
+	const size_t at = cur->data.size(), fixups = cur->fixups.size(), frags = cur->frags.size(), relocs = cur->relocs.size(), nsyms = syms.size();
+	const uint64_t looked = lookups;
+	encode(name);
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (p != q || cur != sec || cur->after_data || cur->fixups.size() != fixups || cur->frags.size() != frags || cur->relocs.size() != relocs || syms.size() != nsyms ||
+	    lookups != looked || !inputs.empty() || cur->data.size() <= at || cur->data.size() - at > 64)
+		return;
+	const uint32_t count = (uint32_t)(cur->data.size() - at), text = (uint32_t)insns_text.size();
+	insns_text.insert(insns_text.end(), name.data(), name.data() + length);
+	insns_text.insert(insns_text.end(), (const char *)&cur->data[at], (const char *)&cur->data[at] + count);
+	insns.push_back({h, text, length, text + length, count});
+	// (the table may have changed meanwhile: a prefix's instruction is a line of its own)
+	const bool grow = insns.size() * 2 > insns_at.size();
+	if (grow)
+		insns_at.assign(insns_at.size() * 4, 0);
+	for (size_t i = grow ? 0 : insns.size() - 1; i < insns.size(); i++) {
+		size_t j = insns[i].hash & (insns_at.size() - 1);
+		while (insns_at[j])
+			j = (j + 1) & (insns_at.size() - 1);
+		insns_at[j] = (uint32_t)i + 1;
+	}
+}
+
+void Asm::encode(std::string_view name) {
 	TextEncoder e(*this, name);
 	for (;;) {
 		if (*p != ' ' && *p != '\t' && !at_end())

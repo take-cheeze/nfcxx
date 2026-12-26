@@ -1,5 +1,5 @@
 /* A field compared for a branch alone is compared in memory, a byte of it when that decides, and bits are tested there
-   (selcmpmem in scripts/qbe-amd64.patch): signed and unsigned bytes against constants in and out of their range, a value
+   (tools/pathb-cg): signed and unsigned bytes against constants in and out of their range, a value
    that is stored to between its load and the test, a volatile field, and words of which only some bits count.  EXPECT: 0 */
 struct T { long pad; unsigned char u; signed char s; unsigned short h; int i; unsigned w; long l; volatile unsigned char v; };
 int n;

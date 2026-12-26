@@ -52,6 +52,10 @@ operator, and is right-associative: `a ? b : c ? d : e`. `~>>` has the precedenc
 
 ### Tests
 
+`tests/ast/luajit/tier_ext.lua` has `??`, the compound assignments to computed keys and the named varargs in hot kernels and
+loops (all seven configurations, the JIT's included); `tests/ast/jit.cpp` has them as table cases with their counters and as a
+second batch of 300 generated table programs, `tests/ast/tier.cpp` as a section of its own.
+
 `tests/ast/luajit/*.lua` run in the seven configurations of `tests/ast/run.sh` (plain, early and no inlining, the tier at threshold
 1 with and without early inlining, the tier in the background, and the JIT). Their `.out` files are nfcast's own. Each was
 checked against LuaJIT v2.1 (built from its git HEAD, which has the backports) wherever the two languages agree. Where they do
@@ -100,9 +104,24 @@ A hidden slot is a `local` of the function that no name refers to. A safe-naviga
   call in a chain) ends the chain there. `?:` is a branch; both values must have the same type, and a `?:` that would be
   evaluated with a value already pushed, such as inside the arguments of a call, is refused. `~>>` is `sar` with Lua's count
   rules. Compound assignment is the plain assignment it is parsed to, so `s += i` and `a[k] += 1` (with `k` a local) compile.
-- **Not compiled.** `??`, safe navigation, a compound assignment that needs a hidden slot and a `...name` read (VaIndexNode).
-  Both tiers refuse them because they do not lower BindNode, TempNode and VaIndexNode, and the interpreter runs them. This is the
-  place to start if such loops turn out to be hot.
+- **`??`.** The tiers compute numbers and booleans, which are never nil, so `x ?? y` is `x` and `y` is not evaluated (the C tier
+  does not even lower it: `x ?? side()` compiles when `side` is not a kernel). Two places can have a nil. In the C tier, a call of a
+  function that returns nothing: its `??` is the call, then `y`. In the JIT, a table element or a vararg: `a[k] ?? y` reads the
+  element as the kind of `y`, a nil gives `y` (for a table only when it has no metatable; a table with one is a deopt, since
+  `__index` may answer), any other kind is a deopt. The two values of such a `??` must be of one kind.
+- **A compound assignment to a computed key** (`hist[i % 16 + 1] += 1`) is a block: the key is evaluated once into a hidden slot
+  (BindNode), and the read and the store read the slot (TempNode). Both tiers lower the bind as a declaration of the slot and the
+  read as a local. In the JIT the slot has a register like any local of the loop and is written back at a deopt, so the store the
+  interpreter completes reads the key the code computed. The C tier has no tables, so it only meets this in a kernel that is
+  refused for the table anyway.
+- **Reads of a named vararg** (`...args`, VaIndexNode: the table is never built). In the JIT `args.n` is the frame's count and
+  `args[k]` an extra argument of the frame, read like a table element: as an integer or a float (another kind is a deopt), or for
+  its truth, where a key past the end is false with no deopt (nothing can answer for a vararg). The C tier takes `args.n` and
+  `args[1]` with a constant key in a loop it takes over (a vararg function is never a kernel as a whole): the extra arguments of a
+  frame do not change while it runs, so they are read once at entry, with their kind as an entry guard like a global's. A key
+  that is not a constant is refused there.
+- **Not compiled.** Safe navigation: every link is followed by a field, an index or a call of the value, which are not numbers
+  (the tiers say `a link of a safe navigation chain`). A compound assignment whose object is not a local (`t.x[k] += 1`), and `..=`.
 - **Compound metamethods.** The tiers compile numbers only, so a compound operator never reaches a metamethod in their code; a
   value that is not a number leaves it, as before.
 
@@ -161,11 +180,15 @@ With `State::bind_globals` (or `NFCAST_BIND=1`), a read `g.name`, where `g` is a
 The binding happens at the end of the parse (`Parser::bind_globals`). The values are kept alive through the function's
 constants (`Proto::kvals`), and the inliner copies them to the function it inlines into.
 
-It helps the tiers. A bound number (`math.pi`, `math.huge`, `math.maxinteger`) is a constant there. A bound `math.sqrt(x)` or
-`math.abs(x)` is an operation rather than a call: in the C tier, `sqrt` or `fabs` or `nfcr_iabs`; in the JIT, `sqrtsd`, a cleared
-sign bit, or a negation. Without the binding, a kernel or loop that reads `math.pi` or calls `math.sqrt` is refused.
-`tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this. `tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted
-and with the tier. Other library functions bound this way are still calls that the tiers refuse.
+It helps the tiers. A bound number (`math.pi`, `math.huge`, `math.maxinteger`) is a constant there. A bound call of a math
+function the tiers run as an operation (`math.floor`, `ceil`, `min`, `max`, `abs`, `fmod`, `tointeger`, `sqrt`, `sin`, `cos`, `tan`,
+`asin`, `acos`, `atan`, `exp`, `log`, and `ult` in the C tier; docs/notes/ast.md, "Native calls" and "Math functions") needs no
+guard: the callee is a constant. The binding is no longer needed for the calls: the same functions are operations when they are
+called through a local, an upvalue or a global that holds them (`local floor = math.floor`), and as the field `math.floor(x)` once
+the field's node has settled, each with the binding as an entry guard. It is still needed for a number read as a field: a kernel
+or loop that reads `math.pi` without it is refused. `tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this.
+`tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted and with the tier. Other library functions bound this way
+(`math.random`, `string.len`) are still calls that the tiers refuse.
 
 ## Garbage collection
 
@@ -296,9 +319,15 @@ results as strings, `strtoull`'s wrap, `sqrtf` and `fmaf` with floats), and chec
 
 - The arena allocator with bitmaps, then generational collection (above).
 
-- `??`, safe navigation, keyed compound assignment and `...name` reads in the C tier and the JIT, which means lowering BindNode,
-  TempNode and VaIndexNode. In the JIT the first two would be a store and a load of a frame slot.
-- More bound library functions in the tiers (`math.floor`, `math.min`/`max`, `math.sin` and the like).
+- Safe navigation in the tiers, which would need a table (or nil) in a hidden slot; `??`, keyed compound assignment and `...name`
+  reads are lowered (above, "The tiers"). The kind of a vararg is an entry guard in the C tier, not part of a loop's signature, so
+  a function called with an integer first and a float later keeps one version and interprets the other calls.
+- More library functions in the tiers: the math functions are operations now (docs/notes/ast.md, "Native calls"); `math.log` with
+  a base, `math.modf`, `math.random` and everything outside `math` are still refused.
 - LuaJIT 2.1's `goto` and labels, which nfcast also lacks as a Lua 5.4 feature.
+- In the tiers (docs/notes/ast.md, "Limits" and "Table elements"): stores into tables in the C tier, which would need a way to
+  undo them when a run is abandoned. The JIT's machine code appends and grows tables and has safe points now, and a loop has up
+  to four versions of its code (docs/notes/ast.md, "Allocation and safe points" and "Versions"); a table constructor or a string
+  made in a compiled loop is still refused, since the new value would have to sit in a frame slot at the safe point.
 - From the roadmap: the pattern-matching rewrite and a JSON module could be done in nfcast's library. The rest belongs to
   LuaJIT's own implementation.

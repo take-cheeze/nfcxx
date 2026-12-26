@@ -1487,32 +1487,32 @@ void m_type(State& S, Args a, Rets& r, Native&) {
   else r.push(Value());
 }
 
+// math.max and math.min compare their arguments with `<` as Lua 5.4's do (lua_compare): any values that `<` orders, strings and
+// values with an __lt metamethod included, and the result is the argument itself. Two that are not ordered (a nan) keep the first.
+// Two values that `<` does not order are an error without a position, as an error raised inside a C function is in Lua.
+bool arg_less(State& S, const Value& a, const Value& b) {
+  if (!(a.is_number() && b.is_number()) && !(a.t == T_STR && b.t == T_STR) && tm_value(S, a, TM_LT).is_nil() && tm_value(S, b, TM_LT).is_nil()) {
+    const char* t1 = State::type_name(a);
+    const char* t2 = State::type_name(b);
+    S.error(S.strv(std::strcmp(t1, t2) == 0 ? std::string("attempt to compare two ") + t1 + " values"
+                                             : std::string("attempt to compare ") + t1 + " with " + t2));
+  }
+  return less_slow(S, a, b);
+}
 void m_max(State& S, Args a, Rets& r, Native&) {
-  check_num(S, a, 1, "max");
-  Value best;
-  to_number(a.v[0], &best);
-  for (int i = 2; i <= a.n; ++i) {
-    check_num(S, a, i, "max");
-    Value v;
-    to_number(a.v[i - 1], &v);
-    if (less_slow(S, best, v)) best = v;
-  }
-  r.push(best);
+  if (a.n < 1) S.arg_error(1, "max", "value expected");
+  int best = 0;
+  for (int i = 1; i < a.n; ++i)
+    if (arg_less(S, a.v[best], a.v[i])) best = i;
+  r.push(a.v[best]);
 }
-
 void m_min(State& S, Args a, Rets& r, Native&) {
-  check_num(S, a, 1, "min");
-  Value best;
-  to_number(a.v[0], &best);
-  for (int i = 2; i <= a.n; ++i) {
-    check_num(S, a, i, "min");
-    Value v;
-    to_number(a.v[i - 1], &v);
-    if (less_slow(S, v, best)) best = v;
-  }
-  r.push(best);
+  if (a.n < 1) S.arg_error(1, "min", "value expected");
+  int best = 0;
+  for (int i = 1; i < a.n; ++i)
+    if (arg_less(S, a.v[i], a.v[best])) best = i;
+  r.push(a.v[best]);
 }
-
 void m_ult(State& S, Args a, Rets& r, Native&) {
   r.push(Value::boolean(static_cast<std::uint64_t>(check_int(S, a, 1, "ult")) < static_cast<std::uint64_t>(check_int(S, a, 2, "ult"))));
 }
@@ -1596,12 +1596,25 @@ void m_randomseed(State& S, Args a, Rets& r, Native&) {
 
 }  // namespace
 
-// The library function a native value is, for the C tier (a call of a field bound at load, State::bind_globals): 1 math.sqrt,
-// 2 math.abs, 0 anything else.
+// The library function a native value is, for the tiers (a call of a field bound at load, State::bind_globals, or of a local, upvalue
+// or global that holds the function): a MathOp, MO_NONE for anything else.
 int native_math_op(const Value& v) {
-  if (!v.is_native()) return 0;
+  if (!v.is_native()) return MO_NONE;
   NativeFn fn = v.native()->fn;
-  return fn == m_sqrt ? 1 : fn == m_abs ? 2 : 0;
+  static const struct {
+    NativeFn fn;
+    int op;
+  } ops[] = {{m_sqrt, MO_SQRT},   {m_abs, MO_ABS},   {m_floor, MO_FLOOR}, {m_ceil, MO_CEIL}, {m_min, MO_MIN}, {m_max, MO_MAX},
+             {m_fmod, MO_FMOD},   {m_sin, MO_SIN},   {m_cos, MO_COS},     {m_tan, MO_TAN},   {m_asin, MO_ASIN}, {m_acos, MO_ACOS},
+             {m_atan, MO_ATAN},   {m_exp, MO_EXP},   {m_log, MO_LOG},     {m_tointeger, MO_TOINTEGER}, {m_ult, MO_ULT}};
+  for (const auto& o : ops)
+    if (o.fn == fn) return o.op;
+  return MO_NONE;
+}
+const char* math_op_name(int op) {
+  static const char* const names[] = {"?", "sqrt", "abs", "floor", "ceil", "min", "max", "fmod", "sin", "cos", "tan", "asin", "acos", "atan",
+                                      "exp", "log", "tointeger", "ult"};
+  return op > 0 && op <= MO_ULT ? names[op] : "?";
 }
 
 // ---- opening ----------------------------------------------------------------------------------------------------------

@@ -1,0 +1,134 @@
+# jump tables: dense switches, the index in a register or spilled, a
+# table in a loop, targets shared with fall through code
+
+export
+function w $sw(w %i) {
+@start
+	jtab %i, @def, @c0, @c1, @c2, @c3, @c4
+@def
+	ret -1
+@c0
+	ret 10
+@c1
+	ret 11
+@c2
+	ret 12
+@c3
+	ret 13
+@c4
+	ret 14
+}
+
+# a little interpreter: many live values, the opcode reloaded each time
+export
+function w $run(w %code, w %n) {
+@start
+	%a =w copy 1
+	%b =w copy 2
+	%c =w copy 3
+	%d =w copy 4
+	%e =w copy 5
+	%f =w copy 6
+	%g =w copy 7
+	%h =w copy 8
+	%i =w copy 9
+	%j =w copy 10
+	%k =w copy 11
+	%l =w copy 12
+	%m =w copy 13
+	%pc =w copy 0
+@loop
+	%done =w cugew %pc, %n
+	jnz %done, @end, @fetch
+@fetch
+	%p =w add %code, %pc
+	%op =w loadub %p
+	%pc =w add %pc, 1
+	jtab %op, @loop, @add, @mul, @rot, @xor, @call
+@add
+	%a =w add %a, %b
+	%b =w add %b, %c
+	%c =w add %c, %d
+	jmp @loop
+@mul
+	%d =w mul %d, %e
+	%e =w add %e, %f
+	%f =w add %f, %g
+	jmp @loop
+@rot
+	%t =w copy %g
+	%g =w copy %h
+	%h =w copy %i
+	%i =w copy %j
+	%j =w copy %k
+	%k =w copy %l
+	%l =w copy %m
+	%m =w copy %t
+	jmp @loop
+@xor
+	%a =w xor %a, %m
+	%b =w xor %b, %l
+	jmp @loop
+@call
+	%x =w call $sw(w %a)
+	%c =w add %c, %x
+	jmp @loop
+@end
+	%r =w add %a, %b
+	%r =w mul %r, 31
+	%r =w add %r, %c
+	%r =w mul %r, 31
+	%r =w add %r, %d
+	%r =w mul %r, 31
+	%r =w add %r, %e
+	%r =w mul %r, 31
+	%r =w add %r, %f
+	%r =w mul %r, 31
+	%r =w add %r, %g
+	%r =w mul %r, 31
+	%r =w add %r, %h
+	%r =w mul %r, 31
+	%r =w add %r, %i
+	%r =w mul %r, 31
+	%r =w add %r, %j
+	%r =w mul %r, 31
+	%r =w add %r, %k
+	%r =w mul %r, 31
+	%r =w add %r, %l
+	%r =w mul %r, 31
+	%r =w add %r, %m
+	ret %r
+}
+
+# >>> driver
+# #include "rt.h"
+# int rt_failed(void);
+# int sw(int);
+# int run(const unsigned char *, int);
+# static int csw(int i) { return (unsigned)i < 5 ? 10 + i : -1; }
+# static int crun(const unsigned char *code, int n) {
+# 	unsigned a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12,m=13,t,r;
+# 	int pc = 0;
+# 	while (pc < n) switch (code[pc++]) {
+# 	case 0: a+=b; b+=c; c+=d; break;
+# 	case 1: d*=e; e+=f; f+=g; break;
+# 	case 2: t=g; g=h; h=i; i=j; j=k; k=l; l=m; m=t; break;
+# 	case 3: a^=m; b^=l; break;
+# 	case 4: c+=csw(a); break;
+# 	}
+# 	r=a+b; r=r*31+c; r=r*31+d; r=r*31+e; r=r*31+f; r=r*31+g; r=r*31+h; r=r*31+i; r=r*31+j; r=r*31+k; r=r*31+l; r=r*31+m;
+# 	return r;
+# }
+# int main(void) {
+# 	static unsigned char code[500];
+# 	unsigned s = 1; int i;
+# 	for (i = -3; i < 9; i++) rt_check(sw(i) == csw(i), "sw", sw(i), csw(i));
+# 	for (i = 0; i < 500; i++) { s = s * 1103515245 + 12345; code[i] = (s >> 16) % 7; }
+# 	rt_check(run(code, 500) == crun(code, 500), "run", run(code, 500), crun(code, 500));
+# 	if (!rt_failed()) rt_puts("done\n");
+# 	return rt_failed() != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<

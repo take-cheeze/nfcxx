@@ -139,9 +139,9 @@ rescue OD::Error => e
 end
 fresh = -> { OM.parse(fix["q4_8x256x512"]["model"].unpack1("m")) }
 x = fresh.call
-x.graph.nodes[0].op_type = "Relu"
+x.graph.nodes[0].op_type = "Det"
 x.graph.nodes[0].domain = ""
-refused(x, "Relu")
+refused(x, "Det")
 x = fresh.call
 x.graph.nodes[0].attrs["bits"] = 8
 refused(x, "bits 8")

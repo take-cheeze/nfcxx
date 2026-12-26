@@ -6,9 +6,10 @@
 # ellipsis, and it returns one or the other. All three mix their arguments' fields into a number; callers in IL and in C
 # call each, and the C program says which of them do not agree. The IL's functions move the stack pointer (a dynamic alloc) as well.
 # For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
+# For arm64 also of bytes and halfwords, which the function that takes them extends, and whoever uses a result.
 # For i386 and i386_regparm3 also of bytes and halfwords (which nobody extends in a result of gcc's), without floats, and without longs in structures (which C aligns on 4 there).
-# For csky and csky_fpu also of bytes and halfwords, which whoever passes or returns them extends.
-#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3|csky|csky_fpu]
+# For csky, csky_fpu and mips_psp also of bytes and halfwords, which whoever passes or returns them extends.
+#   abi.rb SEED COUNT PREFIX [arm64|arm64_apple|i386|i386_regparm3|csky|csky_fpu|mips_psp]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
@@ -16,12 +17,16 @@ class Abi
   NARROW = { "sb" => "signed char", "ub" => "unsigned char", "sh" => "short", "uh" => "unsigned short" }.freeze
   Struct = ::Struct.new(:name, :fields, :align)
 
-  def initialize(seed, count, narrow, ia32, csky)
+  def initialize(seed, count, arch)
+    narrow = arch == "arm64_apple"
+    ia32 = arch.start_with?("i386")
+    csky = arch.start_with?("csky", "mips")
+    @callee = arch == "arm64"
     @ia32 = ia32
     @words = ia32 || csky
     @p = @words ? "w" : "l"   # the class of an address
     @kinds = ia32 ? [%w[b h w], %w[w], %w[b], %w[b h]] : [%w[b h w l], %w[s d], FIELDS.keys, %w[b], %w[b h], %w[s]]
-    @scalars = (ia32 ? %w[w l] : SCALARS) + (narrow || @words ? NARROW.keys : [])
+    @scalars = (ia32 ? %w[w l] : SCALARS) + (narrow || @words || @callee ? NARROW.keys : [])
     @r = Random.new(seed)
     @structs = Array.new(8) { |i| Struct.new("t#{i}", fields, narrow && @r.rand < 0.3 ? 16 : nil) }
     @count = count
@@ -60,7 +65,7 @@ class Abi
 
   def function(k)
     ret = type
-    ret = "w" if @ia32 && NARROW.key?(ret)
+    ret = "w" if (@ia32 || @callee) && NARROW.key?(ret)
     params = Array.new(@r.rand(1..10)) { type }
     more = @r.rand < 0.4 ? Array.new(@r.rand(12)) { pick(@ia32 ? %w[w l] : %w[w l d]) } : nil
     dots = more ? ", ..." : ""
@@ -147,5 +152,5 @@ end
 
 if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
-  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386"), arch.to_s.start_with?("csky")).write(prefix)
+  Abi.new(seed.to_i, count.to_i, arch.to_s).write(prefix)
 end

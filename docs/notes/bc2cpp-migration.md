@@ -142,7 +142,6 @@ The world runner defaults to mrbbc. Pass `--backend cpp` to run the legacy suite
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 bundle exec ruby tests/bc2cpp/run_worlds.rb
 # Selection and sharding use the same runner:
 bundle exec ruby tests/bc2cpp/run_worlds.rb --shard 0/2
