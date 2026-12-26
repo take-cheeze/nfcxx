@@ -14,6 +14,7 @@ ruby -rjson -rfileutils -e '
   %w[be 3rd].each { |d| File.symlink("#{Dir.pwd}/#{d}", "#{tree}/#{d}") }
   %w[scripts lib].each { |d| Dir.mkdir("#{tree}/#{d}") }
   Dir.children("scripts").each { |f| FileUtils.cp_r("scripts/#{f}", "#{tree}/scripts/", preserve: true) if names.none? { |p| p.match?(f) } }
+  FileUtils.cp("nix/no-helpers.rb", "#{tree}/scripts/nfcxx-mrbbc.rb")
   (Dir.children("lib") - other["lib"]).each { |d| FileUtils.cp_r("lib/#{d}", "#{tree}/lib/", preserve: true) }
   Dir.mkdir("#{tree}/tools")
   (Dir.children("tools") - other["tools"]).each { |d| File.symlink("#{Dir.pwd}/tools/#{d}", "#{tree}/tools/#{d}") }

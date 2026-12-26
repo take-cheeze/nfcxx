@@ -43,6 +43,7 @@ stdenv.mkDerivation {
     root=$out/share/nfcxx
     mkdir -p $root/3rd $root/build
     cp -r . $root/
+    ${lib.optionalString hostOnly "cp ${./no-helpers.rb} $root/scripts/nfcxx-mrbbc.rb"}
     patchShebangs --build $root/nfcxx $root/nfcc $root/scripts
     ln -s ${stages.frontEndC}/share/nfcxx/3rd/edg $root/3rd/edg
     for stage in ${stages.frontEndC} ${stages.frontEndPathB} ${stages.tools} ${lib.optionalString (!hostOnly) stages.cudaTool}; do

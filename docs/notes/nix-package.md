@@ -68,7 +68,8 @@ bit does not help by itself: what counts is how few files each derivation is mad
 
 `nfcxxStdenv` uses `nfcxxHost`, the package without the scripts and libraries of other targets and languages (the lists in
 `nix/other-targets.json`). A file that no list has is in it, so a new script is at worst built with too often. `tests/driver-nix-host` compiles with only
-those files, without Nix, for the case that the driver begins to use one that a list has. `tests/nix-package/caching.sh` edits files and compares the
+those files, without Nix, for the case that the driver begins to use one that a list has. `scripts/nfcxx-mrbbc.rb`, which lists the compiled helpers of all targets, is
+`nix/no-helpers.rb` there. `tests/nix-package/caching.sh` edits files and compares the
 derivations.
 
 What is left is the compiler itself: after a change in `scripts/pathb-ssa.rb` every object could be another one, and Nix compiles all of them again. For
