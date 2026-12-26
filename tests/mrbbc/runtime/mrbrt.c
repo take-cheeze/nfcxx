@@ -4665,9 +4665,10 @@ static void clone_singleton(const MV *copy, const MV *recv) {
   MDef *d;
   long i;
   if (from != NULL) {
+    IvList *l = obj_x(obj_of(copy)); /* (before x, which nothing roots until it is stored: this may collect) */
     MClass *x = gc_alloc(GC_CLS, sizeof *x);
     x->name = "";
-    obj_x(obj_of(copy))->ext = x;
+    l->ext = x;
     for (i = 0; i < cls_xr(from)->ninc; i++) cls_list_put(&cls_x(x)->incs, &cls_x(x)->ninc, cls_xr(from)->incs[i]);
     for (i = 0; i < cls_xr(from)->next_; i++) cls_list_put(&cls_x(x)->exts, &cls_x(x)->next_, cls_xr(from)->exts[i]);
   }
