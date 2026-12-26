@@ -165,7 +165,7 @@ std::string elf_of(const std::string &f) {
       const uint32_t size = r.size();
       if (r.at > b.size() || size > b.size() - r.at) throw Failed("a bad Mach-O object");
       if (r.external() ? r.symbol() >= st.nsyms : !r.symbol() || r.symbol() >= n) throw Failed("a bad Mach-O object");
-      const size_t sym = r.external() ? n + r.symbol() : r.symbol();
+      size_t sym = r.external() ? n + r.symbol() : r.symbol();
       if (r.type() == Subtractor) {   // the next one's, less this: which has to be in this section, whose distance to the place is known
         if (!r.external() || syms[sym].st_shndx != k) throw Failed("a difference of symbols in other sections is not supported");
         sub = (int64_t)syms[sym].st_value;
@@ -174,6 +174,7 @@ std::string elf_of(const std::string &f) {
       }
       uint32_t type = 0, w = 0;
       memcpy(&w, &b[r.at], size < 4 ? size : 4);
+      int64_t within = 0;   // how far behind the symbol
       if (!r.external()) add -= (int64_t)sect[sym].addr;   // (an address in the object, not one in its section)
       switch (r.type()) {
         case Unsigned:
@@ -183,11 +184,12 @@ std::string elf_of(const std::string &f) {
             add += v, type = minus ? R_AARCH64_PREL64 : R_AARCH64_ABS64;
           } else if (size == 4)
             add += (int32_t)w, type = minus ? R_AARCH64_PREL32 : R_AARCH64_ABS32;
+          within = add;
           if (minus) add += (int64_t)r.at - sub;
           break;
         case Branch26: type = R_AARCH64_CALL26; break;
-        case Page21: type = R_AARCH64_ADR_PREL_PG_HI21; break;
-        case PageOff12: type = low12(w); break;
+        case Page21: type = R_AARCH64_ADR_PREL_PG_HI21, within = add; break;
+        case PageOff12: type = low12(w), within = add; break;
         case GotPage21: type = R_AARCH64_ADR_GOT_PAGE; break;
         case GotPageOff12: type = R_AARCH64_LD64_GOT_LO12_NC; break;
         case PointerToGot:   // (what is in the place is the assembler's, and the linker does not read it)
@@ -195,6 +197,9 @@ std::string elf_of(const std::string &f) {
           break;
       }
       if (!type || (minus && r.type() != Unsigned)) throw Failed("Mach-O relocation type " + std::to_string(r.type()) + " is not supported");
+      // A place inside a function (a jump table's target) is the function's symbol and a distance here. It is one in the section for the loader, to
+      // which the symbol of a function with a slot is the slot's stub.
+      if (const size_t in = syms[sym].st_shndx; within && r.external() && in && in < n && out[in].sh_flags & SHF_EXECINSTR) add += (int64_t)syms[sym].st_value, sym = in;
       Elf64_Rela o;
       o.r_offset = r.at, o.r_info = ELF64_R_INFO((uint64_t)sym, type), o.r_addend = add;
       rela[k].push_back(o);

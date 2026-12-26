@@ -13,7 +13,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/tests/il/[!_]*.ssa "$root"/tests/pathb-jit/il/*.ssa); fi
 
 extract() {   # the "# >>> WHAT" section without its "# " prefixes
-  awk "/^# >>> $1/ { p = 1; next } /^# <<</ { p = 0 } p" "$2" | sed -e 's/# //' -e 's/^#$//'
+  awk "/^# >>> $1/ { p = 1; next } /^# <<</ { p = 0 } p" "$2" | sed -e 's/# //' -e 's/#$//'
 }
 one() {
   local t=$1 n d run how rc cmd
@@ -32,7 +32,8 @@ one() {
     # shellcheck disable=SC2086
     timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" ${jitlib[@]+"${jitlib[@]}"} $how "${cmd[@]}" -- a b c > "$d/got" 2> "$d/err"
     rc=$?
-    if [ -s "$d/out" ]; then diff <(tr -d '\r' < "$d/got") "$d/out" > "$d/diff"; [ $rc != 3 ] && rc=$?; fi
+    # (a test with an output may end with any status, but not by a signal, by the time limit or uncompiled)
+    if [ -s "$d/out" ] && [ $rc -lt 124 ] && [ $rc != 3 ]; then diff <(tr -d '\r' < "$d/got") "$d/out" > "$d/diff"; rc=$?; fi
     [ $rc = 0 ] || { echo "FAIL $n ($how): $rc $(head -3 "$d/err")"; head -5 "$d/diff" 2> /dev/null; return; }
   done
   # (a test that ends with _exit does not say)
