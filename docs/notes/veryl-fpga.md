@@ -95,6 +95,8 @@ With `overlap="out"` as well, for a kernel that only writes the memory `out` and
 after go on while the kernel runs. Each memory then has one port for the kernel and one for the copier, in as many block RAMs as before, and
 none for the CPU: the kernel's memories are not on the bus. A memory the kernel reads, of 512 rows or less, is in block RAMs 32 bits wide,
 which hold 512 rows of that; the others are in ones of 16 bits, with a write enable for each byte. Rows may have up to 512 bits.
+With `into="feature"` too, a run can write its output into the memory `feature`, for the run after it, and not into `out`
+(`dma_out_into`; "Two layers in turns" in [veryl-nvdla.md](veryl-nvdla.md)).
 
 ```
 while (!conv_ready_read()) {}       // the registers are free: the run before has begun
