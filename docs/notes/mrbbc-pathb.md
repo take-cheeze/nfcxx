@@ -5966,7 +5966,7 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   fibers needs the same from its core's `_sbrk`.
 - The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
-  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`); an object allocation that finds no memory collects (at the point where the
+  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`, and at most `-DMRBBC_GC_MAX_THRESHOLD=bytes`, unset by default); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
   the next collection, so dropped fibers are collected before the heap runs out.
 

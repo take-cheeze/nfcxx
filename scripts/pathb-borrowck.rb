@@ -7756,7 +7756,10 @@ class LocalLifetime
     end
     record_loan_definition(returned_id)
     @remade_in = state
-    diagnostic('loan-already-active', returned_id, returned_id) if state['loan:' + returned_id].include?('active')
+    # (`s = m.find(s->second)` in a loop: s still holds what the last round's call gave. Two pointers into one object are no error in C++)
+    if state['loan:' + returned_id].include?('active') && (!@layouts.lenient_init || @layouts.rust)
+      diagnostic('loan-already-active', returned_id, returned_id)
+    end
     diagnostic('exclusive-reborrow-of-shared', returned_id) if parent && loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
     # A loan of an addr source needs no initialized bytes: what the caller reads through it is checked then.
     @creating_loan = true

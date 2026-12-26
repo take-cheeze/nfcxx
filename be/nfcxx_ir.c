@@ -2222,15 +2222,22 @@ static a_variable_ptr ir_obj_arg(an_expr_node_ptr arg)
   return skip_typerefs(pt->variant.pointer.type) == skip_typerefs(var->type) ? var : NULL;
 }
 
-/* The argument ARG of a constructor or destructor call without the cast that takes the const off a const temporary's address:
-   the facts below, and the landing pads' calls, name the object's slot. */
+/* The variable node of ir_obj_arg where a cast takes the const off a const temporary's address or off the temporary itself, NULL
+   otherwise: the facts below, and the landing pads' calls, name the object's slot, not a register with its address. */
 static an_expr_node_ptr ir_obj_arg_uncast(an_expr_node_ptr arg)
 {
   an_expr_node_ptr v = arg;
-  while (v != NULL && v->kind == enk_operation && v->variant.operation.kind == eok_cast) v = v->variant.operation.operands;
-  return v != arg && ir_obj_arg(v) != NULL &&
-         skip_typerefs(arg->type)->kind == tk_pointer &&
-         skip_typerefs(skip_typerefs(arg->type)->variant.pointer.type) == skip_typerefs(ir_obj_arg(v)->type) ? v : arg;
+  int casts = 0;
+  a_type_ptr pt;
+  for (; v != NULL && v->kind == enk_operation; v = v->variant.operation.operands) {
+    if (v->variant.operation.kind == eok_cast || v->variant.operation.kind == eok_lvalue_cast ||
+        v->variant.operation.kind == eok_lvalue_adjust) casts++;
+    else if (v->variant.operation.kind != eok_address_of) return NULL;
+  }
+  if (casts == 0 || v == NULL || v->kind != enk_variable) return NULL;
+  pt = skip_typerefs(arg->type);
+  if (!ir_fact_var(v->variant.variable.ptr) || pt->kind != tk_pointer || !ir_is_class_type(v->variant.variable.ptr->type)) return NULL;
+  return skip_typerefs(pt->variant.pointer.type) == skip_typerefs(v->variant.variable.ptr->type) ? v : NULL;
 }
 
 /* 1 for a call of a complete-object destructor (dtor) or constructor of the class of its first argument. */
@@ -2756,14 +2763,23 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
     const char *op = ir_obl[j];
     char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
     size_t i = 0;
-    int live = 0;
-    if (ir_line_mentions(data, 0, len, mark)) continue; /* registered by a constructor call or a declaration */
+    int live = 0, image = 0;
+    if (ir_line_mentions(data, 0, len, mark)) { /* registered by a constructor call or a declaration */
+      /* ... but `c ? T{} : f()` can make a temporary by a copy of a constant image too */
+      if (ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
+      image = 1;
+    }
     while (i < len) {
       size_t eol = i, p;
       while (eol < len && data[eol] != '\n') eol++;
       p = i;
       while (p < eol && data[p] == ' ') p++;
       if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
+      if (image) {
+        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
+        size_t ol = strlen(op);
+        live = to == NULL || (size_t)(data + eol - to) < ol + 4 || strncmp(to + 1, op, ol) != 0 || strncmp(to + 1 + ol, " @", 2) != 0;
+      }
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
       } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
@@ -6848,10 +6864,11 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     if (ir_borrow) for (arg = ir_operand(e, 1); arg != NULL; arg = arg->next) nargs++;
     for (arg = ir_operand(e, 1), idx = 0; arg != NULL; arg = arg->next, idx++) {
       if (hid_dest && idx == 0) continue; /* the destination: (sret ...) above */
-      an_expr_node_ptr obj = ir_borrow && idx == 0 && !agg_ret && !x87_ret ? ir_obj_arg_uncast(arg) : arg;
-      ir_val a = ir_rval(obj);
+      an_expr_node_ptr obj = ir_borrow && idx == 0 && !agg_ret && !x87_ret ? ir_obj_arg_uncast(arg) : NULL;
+      ir_val a = obj != NULL ? ir_mk_value(ir_lval(obj).s, arg->type) : ir_rval(arg);
       if (ir_borrow && nrref < 32 && ir_is_rref_type(ir_arg_param_type(f, idx, nargs))) rref[nrref++] = a.s;
-      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' && (obj_var = ir_obj_arg(obj)) != NULL) obj_op = a.s;
+      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' &&
+          (obj_var = obj != NULL ? obj->variant.variable.ptr : ir_obj_arg(arg)) != NULL) obj_op = a.s;
       if (ir_a64_on()) {
         char c = 0;
         if (ir_a64_letter(a.t, &c)) {

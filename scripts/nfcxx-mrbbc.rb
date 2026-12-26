@@ -38,13 +38,13 @@ module NfcxxMrbbc
   # Ruby script the driver would otherwise run as a subprocess (NfcxxBody#script_cmd), or nil for a helper the driver calls
   # in-process. For a helper with a large heap (NfcxxMrbbcBuild.runtime): gc_growth: N, a collection once N percent of the live
   # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
-  # ends before it would need one: the memory goes with the process); small_values: true, values of 4 bytes where the runtime has them.
+  # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :small_values
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values
 
-    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, small_values: false)
+    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false)
       @name = name
       @var = var
       @build = build
@@ -53,6 +53,7 @@ module NfcxxMrbbc
       @script = script
       @gc_growth = gc_growth
       @gc_first = gc_first
+      @gc_max = gc_max
       @small_values = small_values
     end
   end
@@ -164,7 +165,7 @@ module NfcxxMrbbc
                         pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
                         driver-options response-file pathb-c-emit].map do |name|
     Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
-               status: false, script: "#{name}.rb")
+               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 1536 : nil)
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),

@@ -36966,7 +36966,7 @@ static void marshal_send(MV *dst, const MV *args, long argc, const char *name) {
  * The threshold: a collection runs before an allocation once the bytes allocated since the last one would pass it. By default
  * it is max(3 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 16 MiB on a hosted Unix or Windows target, and max(live / 2,
  * 32 KiB) elsewhere, 16 KiB with MRBBC_SMALL_SYMBOLS (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM;
- * -DMRBBC_GC_MIN_THRESHOLD=bytes and -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory
+ * -DMRBBC_GC_MIN_THRESHOLD=bytes and -DMRBBC_GC_GROWTH_PERCENT=n set them; -DMRBBC_GC_MAX_THRESHOLD=bytes bounds the first term). An object allocation that finds no memory
  * collects and tries once more, and a
  * fiber's stack counts towards the threshold. MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects
  * before every allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
@@ -39095,6 +39095,9 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
 /* the tracing collector's threshold for the bytes live */
 static inline size_t grow_threshold(size_t live) {
   size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? live * (GC_GROWTH_PERCENT / 100) : live / 100 * GC_GROWTH_PERCENT;
+#ifdef MRBBC_GC_MAX_THRESHOLD /* a program whose heap can near the machine's memory: no more garbage than this */
+  if (grow > (size_t)(MRBBC_GC_MAX_THRESHOLD)) grow = (size_t)(MRBBC_GC_MAX_THRESHOLD);
+#endif
   return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
 }
 #if RC_ZCT_ON && (!MRBBC_RC_TRACE_BACKUP || MRBBC_RC_COLLECT)

@@ -815,6 +815,8 @@ The checker treats an object obligation as a C++ object's lifetime, not as Rust 
 
 - A `const` temporary's constructor and destructor get its address through a cast that takes the `const` off;
   `ir_obj_arg_uncast` leaves it out, so that both name the slot, as the landing pads do.
+- `c ? T{} : f()` can make the temporary by a copy of a constant image in one arm and a call in the other: `ir_implicit_regs` registers
+  it at the copy too.
 - Registration and the object's state are independent of its bytes. A member may stay uninitialized,
   no semantic layout is needed, and writes, aggregate copies, weak stores and dynamic-index stores into a
   live object do not change its state. Registering a live object is refused.
@@ -4328,11 +4330,10 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
   `BorrowLayouts` finds of a struct type (`held_type`, `plain_pointer_type`, `loaded_pointers`, `held_offsets`, `external_offsets`)
   is kept by the type's name. The checker of `tools/pathb-cg/x64-isel.cpp` went from 6.5 to 4.6 s, `lib/uop/nfcuop_axera.cpp` from
   6.0 to 4.6 s; `tools/lean/lean_lower.cpp` stayed at 19 s (`--assume-calls`, one run each on a shared machine).
-- Open: the compiled checker does not finish `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) in 9 GB of address space. It ran out of
-  memory after about 100 s before these changes, before it printed anything, and after 246 s since, with the summaries printed.
-  CRuby finishes it in 1.4 GB, in 7 to 8 minutes. The compiled program's heap reached 4.4 GB within 20 s; the runtime lets a heap
-  grow by three times its live bytes between collections (`GC_GROWTH_PERCENT`), which is the first thing to look at. In CRuby a
-  third of the time is the collector's, and three functions (`type_flow_prepare`, `lower_irep`, `collect`) take 146 s of the checks.
+- `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) takes the compiled checker about 5 minutes and 6 GB. Before, it ran out of 9 GB: the runtime
+  collects after three times the live bytes were allocated. `gc_max` (`scripts/nfcxx-mrbbc.rb`, `-DMRBBC_GC_MAX_THRESHOLD`) bounds that at
+  1.5 GB for this helper. A smaller factor instead (`gc_growth: 100`) costs every module a third more time (`tools/lean/lean_lower.cpp` 18.8 and
+  25.0 s), and values of 4 bytes twice the time. CRuby takes 7 to 8 minutes and 1.4 GB.
 
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |
