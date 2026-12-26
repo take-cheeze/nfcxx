@@ -153,7 +153,7 @@ def test_operator_shapes(node, inits, kind):
 
 
 def test_unsupported_refused():
-    m = model([h.make_node("MaxPool", ["x"], ["y"], kernel_shape=[3, 3], dilations=[2, 2])], {}, [1, 6, 9, 9])
+    m = model([h.make_node("MaxPool", ["x"], ["y", "i"], kernel_shape=[3, 3])], {}, [1, 6, 9, 9])
     with pytest.raises(NotImplementedError):
         layers(m)
 
@@ -291,3 +291,233 @@ def test_a_dying_compiler_costs_one_form(monkeypatch, tmp_path):
         onnx_npu.blob_of(g)
     with pytest.raises(SystemExit, match="no form compiles"):
         onnx_npu.fastest({"a": g}, log=lambda s: None)
+
+
+def test_generated_operators_agree():
+    """Every operator of device_ops.py after `simplify`, where what the IR lacks is written as others, in onnxruntime."""
+    import device_ops
+    for name in device_ops.CASES:
+        m, x = device_ops.model(name)
+        s = ov_ir.simplify(m)
+        np.testing.assert_allclose(run(s, x), run(m, x), atol=1e-4, err_msg=name)
+
+
+def simplified(text, x, left=()):
+    """onnxruntime's results before and after `simplify`; `left`: what must be gone."""
+    import onnx.parser
+    m = onnx.parser.parse_model(text)
+    s = ov_ir.simplify(m)
+    assert not {n.op_type for n in s.graph.node} & set(left)
+    ov_ir.to_ir(s)
+    a, b = (ort.InferenceSession(k.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x}) for k in (m, s))
+    for u, v in zip(a, b):
+        np.testing.assert_allclose(v, u, atol=1e-5)
+
+
+HEAD = '<ir_version: 9, opset_import: ["" : %d]> '
+
+
+def test_if():
+    simplified(HEAD % 18 + """g (float[n, 4] x) => (float[n, 4] y) {
+        s = Shape(x)  one = Constant<value_ints = [1]>()  d = Gather(s, one)  four = Constant<value_ints = [4]>()
+        c = Equal(d, four)
+        z = If(c)<then_branch = t () => (float[n, 4] a) { a = Mul(x, x) }, else_branch = e () => (float[n, 4] b) { b = Neg(x) }>
+        y = Add(z, x)
+    }""", f32(1, 4), ["If"])
+
+
+@pytest.mark.parametrize("opset", [11, 18])
+def test_loop(opset):
+    """Two states, one value a turn, and a nested If that reads a tensor of the outer graph."""
+    simplified(HEAD % opset + """g (float[2, 4] x) => (float[2, 4] y, float[k, 2, 4] all) <int64 n = {3}, bool t = {1}> {
+        y, all = Loop(n, t, x)<body = b (int64 i, bool c, float[2, 4] v) => (bool o, float[2, 4] w, float[2, 4] u)
+          <int64 one = {1}> {
+            o = Identity(c)  first = Less(i, one)
+            w = If(first)<then_branch = p () => (float[2, 4] q) { q = Mul(v, x) },
+                          else_branch = r () => (float[2, 4] s) { s = Add(v, x) }>
+            f = Cast<to = 1>(i)  u = Mul(w, f)
+        }>
+    }""", f32(2, 4), ["Loop", "If"])
+
+
+def test_loop_that_the_data_ends():
+    with pytest.raises(NotImplementedError, match="the data decides"):
+        simplified(HEAD % 18 + """g (float[2] x) => (float[2] y) <int64 n = {3}, bool t = {1}> {
+            y = Loop(n, t, x)<body = b (int64 i, bool c, float[2] v) => (bool o, float[2] w) {
+                w = Add(v, x)  m = ReduceSum<keepdims = 0>(w)  z = Constant<value_float = 0.0>()  o = Less(z, m)
+            }>
+        }""", f32(2))
+
+
+def test_scan():
+    simplified(HEAD % 18 + """g (float[5, 3] x) => (float[3] y, float[5, 3] z) <float[3] s = {0, 0, 0}> {
+        y, z = Scan(s, x)<num_scan_inputs = 1, scan_input_directions = [1], body = b (float[3] a, float[3] v)
+          => (float[3] c, float[3] d) { c = Add(a, v)  d = Mul(c, c) }>
+    }""", f32(5, 3), ["Scan"])
+
+
+def test_integer_operators():
+    """QLinearConv, QLinearMatMul and the dynamic kind as conversions around the float operators."""
+    k = RNG.integers(-100, 100, (5, 6, 3, 3)).astype(np.int8)
+    c = {"k": k, "xs": np.float32(0.03), "xz": np.uint8(120), "ks": np.abs(f32(5)) / 100 + 0.001, "kz": np.zeros(5, np.int8),
+         "b": RNG.integers(-500, 500, 5).astype(np.int32), "ys": np.float32(0.1), "yz": np.uint8(110),
+         "m": RNG.integers(-100, 100, (7, 4)).astype(np.int8), "ms": np.float32(0.01), "mz": np.int8(0)}
+    n = [h.make_node("QuantizeLinear", ["x", "xs", "xz"], ["q"]),
+         h.make_node("QLinearConv", ["q", "xs", "xz", "k", "ks", "kz", "ys", "yz", "b"], ["r"]),
+         h.make_node("QLinearMatMul", ["r", "ys", "yz", "m", "ms", "mz", "ys", "yz"], ["t"]),
+         h.make_node("DequantizeLinear", ["t", "ys", "yz"], ["y"])]
+    m, x = model(n, c, [1, 6, 9, 9]), f32(1, 6, 9, 9)
+    s = ov_ir.simplify(m)
+    assert not {"QLinearConv", "QLinearMatMul"} & {k.op_type for k in s.graph.node}
+    np.testing.assert_allclose(run(s, x), run(m, x), atol=0.11)
+    n = [h.make_node("DynamicQuantizeLinear", ["x"], ["q", "s", "z"]), h.make_node("MatMulInteger", ["q", "m", "z"], ["i"]),
+         h.make_node("Cast", ["i"], ["f"], to=1), h.make_node("Mul", ["f", "s"], ["y"])]
+    m, x = model(n, {"m": c["m"]}, [2, 7]), f32(2, 7)
+    s = ov_ir.simplify(m)
+    ov_ir.to_ir(s)
+    np.testing.assert_allclose(run(s, x), run(m, x), atol=1e-3)
+
+
+def test_old_opset():
+    """Opset 3, as Caffe2 exported ResNet-50: Sum, and attributes that later opsets dropped."""
+    n = [h.make_node("Conv", ["x", "k"], ["a"], pads=[1] * 4),
+         h.make_node("BatchNormalization", ["a", "s", "b", "m", "v"], ["c"], is_test=1, consumed_inputs=[0, 0, 0, 1, 1]),
+         h.make_node("Sum", ["c", "x"], ["y"])]
+    c = {"k": f32(6, 6, 3, 3), "s": f32(6), "b": f32(6), "m": f32(6), "v": np.abs(f32(6)) + 1}
+    m = model(n, c, [1, 6, 5, 5], opset=3)
+    x = f32(1, 6, 5, 5)
+    g = optimize.rewrite(m)
+    ov_ir.to_ir(g.model)
+    n[1] = h.make_node("BatchNormalization", ["a", "s", "b", "m", "v"], ["c"])
+    np.testing.assert_allclose(run(g.model, x), run(model(n, c, [1, 6, 5, 5]), x), atol=1e-4)
+
+
+def test_int8_weights_of_an_old_opset():
+    """One scale a channel needs opset 13; Softmax kept what it meant in 11."""
+    n = [h.make_node("MatMul", ["x", "k"], ["m"]), h.make_node("Softmax", ["m"], ["y"])]
+    m, x = model(n, {"k": f32(6, 5)}, [2, 3, 6], opset=11), f32(2, 3, 6)
+    g = optimize.int8_weights(optimize.rewrite(m), smallest=1)
+    assert "DequantizeLinear" in kinds(g)
+    np.testing.assert_allclose(run(g.model, x), run(m, x), atol=0.01)
+
+
+def test_error_of_one_value():
+    import onnx_npu
+
+    class Blob:
+        inputs = {"y": None}
+
+        def __call__(self, x):
+            return {"y": x["y"] + 0.05}
+
+    reference = [{"y": np.float32([[v]])} for v in (0.0, 1.0)]
+    assert abs(onnx_npu.error(Blob(), reference, reference) - 0.1) < 1e-6
+
+
+def contrib(kind, *inputs, outputs=1, domain="com.microsoft", **attrs):
+    """onnxruntime's own operator, and what lower.py makes of it. The first inputs are the graph's; a tuple is a constant."""
+    names, fed, inits = [], {}, []
+    for k, v in enumerate(inputs):
+        names.append("" if v is None else "i%d" % k)
+        if isinstance(v, tuple):
+            inits.append(numpy_helper.from_array(np.asarray(v[0]), names[-1]))
+        elif v is not None:
+            fed[names[-1]] = np.asarray(v)
+    outs = ["o%d" % k for k in range(outputs)]
+    types = {o: T.FLOAT if not kind.startswith("QLinear") else T.UINT8 for o in outs}
+    g = h.make_graph([h.make_node(kind, names, outs, domain=domain, **attrs)], "t",
+                     [h.make_tensor_value_info(k, h.np_dtype_to_tensor_dtype(v.dtype), [d or "none" for d in v.shape]) for k, v in fed.items()],
+                     [h.make_tensor_value_info(o, t, None) for o, t in types.items()], inits)
+    m = h.make_model(g, opset_imports=[h.make_opsetid("", 17), h.make_opsetid("com.microsoft", 1)])
+    m.ir_version = 9
+    s = ov_ir.simplify(m, {"none": 0})
+    assert not any(n.domain == "com.microsoft" for n in s.graph.node)
+    ov_ir.to_ir(s)
+    a, b = (ort.InferenceSession(k.SerializeToString(), providers=["CPUExecutionProvider"]) for k in (m, s))
+    given = {i.name for i in b.get_inputs()}
+    for u, v in zip(a.run(None, fed), b.run(None, {k: v for k, v in fed.items() if k in given})):
+        np.testing.assert_allclose(v, u, atol=1 if u.dtype == np.uint8 else 2e-3 * max(1, np.abs(u).max()))
+
+
+def tables(rows=40, size=16):
+    t = np.outer(np.arange(rows), 100.0 ** (-np.arange(size // 2) / (size // 2)))
+    return (np.cos(t).astype(np.float32),), (np.sin(t).astype(np.float32),)
+
+
+@pytest.mark.parametrize("past", [0, 5])
+@pytest.mark.parametrize("extra", [{}, dict(do_rotary=1), dict(do_rotary=1, rotary_interleaved=1), dict(local_window_size=3),
+                                   dict(scale=0.2)])
+def test_group_query_attention(past, extra):
+    rows, heads, groups, size = 6, 4, 2, 16
+    contrib("GroupQueryAttention", f32(1, rows, heads * size), f32(1, rows, groups * size), f32(1, rows, groups * size),
+            f32(1, groups, past, size), f32(1, groups, past, size), (np.int32([past + rows - 1]),), (np.int32(past + rows),),
+            *(tables() if extra.get("do_rotary") else ()), outputs=3, num_heads=heads, kv_num_heads=groups, **extra)
+
+
+@pytest.mark.parametrize("interleaved", [0, 1])
+def test_contrib_rotary(interleaved):
+    contrib("RotaryEmbedding", f32(1, 6, 32), np.arange(3, 9, dtype=np.int64)[None], *tables(), interleaved=interleaved)
+    contrib("RotaryEmbedding", f32(1, 4, 6, 16), np.int64([7]), *tables(), interleaved=interleaved)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("zero", [False, True])
+def test_packed_product(bits, zero):
+    rows, cols, size = 5, 40, 32
+    count = 2 * rows
+    w = RNG.integers(0, 256, (rows, 2, size * bits // 8)).astype(np.uint8)
+    points = RNG.integers(0, 256, count // (8 // bits)).astype(np.uint8)
+    contrib("MatMulNBits", f32(1, 3, cols), (w,), (np.abs(f32(count)) / 10,), (points,) if zero else None, K=cols, N=rows, bits=bits,
+            block_size=size)
+
+
+def test_contrib_operators():
+    x, y = f32(1, 6, 16), f32(1, 6, 16)
+    contrib("SimplifiedLayerNormalization", 300 * x, (f32(16),), domain="", axis=-1, epsilon=1e-5)
+    contrib("SkipSimplifiedLayerNormalization", x, y, (f32(16),), epsilon=1e-5)
+    contrib("SkipLayerNormalization", x, y, (f32(16),), (f32(16),), epsilon=1e-5)
+    for kind in ("Gelu", "FastGelu", "QuickGelu"):
+        contrib(kind, x)
+    contrib("BiasGelu", x, (f32(16),))
+    contrib("FusedMatMul", x, y, transB=1, alpha=0.3)
+    image, k, b = f32(1, 4, 9, 9), (f32(5, 4, 3, 3),), (f32(5),)
+    contrib("FusedConv", image, k, b, activation="Relu")
+    contrib("FusedConv", image, k, b, activation="Clip", activation_params=[-0.5, 0.7])
+    contrib("FusedConv", image, k, b, activation="LeakyRelu", activation_params=[0.2])
+
+
+def test_quantized_contrib_operators():
+    p, q, out = (((np.float32(s),), (np.uint8(z),)) for s, z in ((0.03, 120), (0.05, 99), (0.08, 105)))
+    a, b = (RNG.integers(0, 256, (1, 4, 6, 6)).astype(np.uint8) for _ in range(2))
+    contrib("QLinearAdd", a, *p, b, *q, *out)
+    contrib("QLinearMul", a, *p, b, *q, *out)
+    contrib("QLinearGlobalAveragePool", a, *p, *q)
+    contrib("QLinearAveragePool", a, *p, *q, kernel_shape=[2, 2], strides=[2, 2])
+    contrib("QLinearSigmoid", a, *p, (np.float32(1 / 255),), (np.uint8(0),))
+    contrib("QLinearLeakyRelu", a, *p, *q, alpha=0.1)
+    contrib("QLinearConcat", (np.float32(0.08),), (np.uint8(105),), a, *p, b, *q, axis=1)
+
+
+def test_squares_stay_in_range():
+    """What the rewrites square is scaled first: fp16 ends at 65504."""
+    m, x = nhwc_block(), 2000 * f32(1, 16, 14, 14)
+    import onnx_npu
+    data = [{"x": x}]
+    g = optimize.rewrite(m, scales=onnx_npu.scales(data))
+    np.testing.assert_allclose(run(g.model, x), run(m, x), rtol=1e-3, atol=1e-2)
+    products = {n.output[0] for n in g.nodes if n.op_type == "Mul" and n.input[0] == n.input[1]}
+    assert products and all(hi < 65504 for _, hi in onnx_npu.ranges(g, sorted(products), data, 100).values())
+    plain = optimize.rewrite(m)
+    products = {n.output[0] for n in plain.nodes if n.op_type == "Mul" and n.input[0] == n.input[1]}
+    assert max(hi for _, hi in onnx_npu.ranges(plain, sorted(products), data, 100).values()) > 65504
+
+
+def test_partial_shortcut():
+    n = [h.make_node("Conv", ["x", "k"], ["a"]), h.make_node("Slice", ["a", "zero", "five", "one"], ["b"]),
+         h.make_node("Slice", ["a", "five", "end", "one"], ["c"]), h.make_node("Add", ["b", "x"], ["d"]),
+         h.make_node("Concat", ["d", "c"], ["y"], axis=1)]
+    c = {"k": f32(8, 5, 1, 1), "zero": np.int64([0]), "five": np.int64([5]), "one": np.int64([1]), "end": np.int64([2 ** 62])}
+    m, x = model(n, c, [1, 5, 6, 6]), f32(1, 5, 6, 6)
+    g = optimize.rewrite(m)
+    assert "Slice" not in kinds(g)
+    np.testing.assert_allclose(run(g.model, x), run(m, x), atol=1e-5)
