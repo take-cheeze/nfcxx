@@ -66,6 +66,7 @@ void usage(FILE *f) {
         "  -S           no tail calls\n"
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
+        "  -z           optimize for code size\n"
         "  -m16         i386 code for real mode\n"
         "  -n           no floating-point registers in integer code\n", f);
 }
@@ -132,6 +133,7 @@ int main(int argc, char **argv) {
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
     else if (a == "-F") m.opt.assoc = true;
+    else if (a == "-z") m.opt.optsize = true;
     else if (a == "-R" || a == "-C") ;   // (remarks and no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
     else if (a == "-A") m.opt.abs = true;
