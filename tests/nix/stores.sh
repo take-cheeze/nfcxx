@@ -25,6 +25,13 @@ c() { "$N" store make-content-addressed --json $P "$@" 2>/dev/null; }
 r=$(c); [ -n "$r" ] && [ "$r" = "$(c --to "file://$d/c2")" ] && [ "$r" = "$(c --from "file://$d/c" --to s4 --store s5)" ] && [ "$r" = "$(c --from s2 --store s6)" ] && echo "the same from and to everywhere"
 ls c2/*.narinfo | wc -l; for s in s4 s5 s6; do ls $s/nix/store | clean; t store verify --all --store $s; done; t store make-content-addressed --from s6 $P
 
+echo "=== a large archive in a cache of files"
+# more than a pipe holds, and slower to unpack than to read
+head -c 6000000 /dev/zero | openssl enc -aes-128-ctr -K 00 -iv 00 2>/dev/null > large; L=$("$N" store add-path large)
+for z in zstd none; do
+  "$N" copy --to "file://$d/c-$z?compression=$z" $L 2>/dev/null; "$N" copy --no-check-sigs --from "file://$d/c-$z" --to "$d/s-$z" $L 2>&1 | grep error | clean
+  cmp large s-$z$L && echo "$z: the same"
+done
 echo "=== roots-daemon"
 t nix-store --gc --print-roots --store "local?root=$d/st&use-roots-daemon=true"
 "$N" store roots-daemon 2> roots.err & R=$!; bash -c 'exec -a "$0" sleep 60' "$P" & H=$!   # in its arguments: without root the environment of a process is not to be seen

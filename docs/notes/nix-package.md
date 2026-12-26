@@ -77,7 +77,7 @@ a change in a package's own sources there is `nfcxxIncremental` (`docs/notes/nix
 The driver's own `--cache` finds an object by the hash of what it is compiled from, but it needs a directory that builds share, which Nix's
 sandbox does not have (`extra-sandbox-paths` would give it one, and make the build depend on it). It has all of `scripts/` in its key too.
 
-To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3://`, `ssh://`) and `substituters`. CI does so for the front ends and tools (59 MB).
+To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3://`, `ssh://`) and `substituters`. CI does so for the front ends and tools (130 MB with what they refer to).
 
 `nix/checks.nix` has packages of nixpkgs that are built with `nfcxxStdenv` and run their own tests: `nix flake check`.
 They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb) and C with autotools (expat). Known not to build:
