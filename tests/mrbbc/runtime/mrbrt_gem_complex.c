@@ -245,6 +245,7 @@ RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (op != MRBBC_OP_ADD && op != MRBBC_OP_SUB && op != MRBBC_OP_MUL && op != MRBBC_OP_DIV) {
+    if (op == MRBBC_OP_POW && prelude_core(dst, a, "**", b, 1, NULL)) return;
     if (op == MRBBC_OP_POW) mrbbc_raise("NotImplementedError", "Complex#** is not lowered yet");
     no_method(op_method(op), c);
   }

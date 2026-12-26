@@ -974,6 +974,7 @@ RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
 RT_SHARED MV new_str_value(const char *p, long n);
 RT_SHARED MV new_str_static_value(const char *p, long n);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *args, long nargs, const MV *blk);
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);

@@ -1520,7 +1520,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (name == "readpartial" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
-  if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send) {
+  if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send && core_super_name(sh, name).empty()) {
     sh.shadow.insert(name);
     c.line("(eval (call void &\"mrbbc_arity_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const long " + num(n) + ")))");
     return;
@@ -1534,7 +1534,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
-    if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk)) {
+    if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk) && core_super_name(sh, name).empty()) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
       c.line("(eval (call void &\"mrbbc_send_unknown_const\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
       if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);

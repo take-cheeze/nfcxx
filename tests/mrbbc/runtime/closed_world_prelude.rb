@@ -106,11 +106,6 @@ class Module
   # (where a constant was set is not kept: [], as for one that C code set)
   def const_source_location(name, inherit = true) = const_defined?(name, inherit) ? [] : nil
 
-  def public_class_method(*names)
-    names.flatten.each { |name| singleton_class.send(:public, name) }
-    nil
-  end
-
   # Refinements. The methods of `refine` wait for a `using`, which gives them to the class itself: a closed program that uses them sees
   # them in all of its files, not only in the one of the `using`. One that would replace a method the class has is refused, since the other
   # files must go on calling that one. A module whose `using` never runs (a backport for an older Ruby) changes nothing.
@@ -647,6 +642,8 @@ class Hash
   end
 
   def transform_keys!(names = nil, &block)
+    return to_enum(:transform_keys!) unless names || block
+
     pairs = map { |key, value| [names&.key?(key) ? names[key] : (block ? block.call(key) : key), value] }
     me = self
     me.__core__clear
@@ -724,7 +721,6 @@ class Range
 
     value.empty? ? to_a.size : to_a.count(value[0])
   end
-  def minmax = [min, max]
 
   def each_slice(size, &block)
     return to_enum(:each_slice, size) unless block
@@ -964,27 +960,6 @@ class String
 
   def clear = replace("")
 
-  def upto(last, exclusive = false, &block)
-    return to_enum(:upto, last, exclusive) unless block
-
-    text = self
-    until text.size > last.size
-      at_end = text == last
-      block.call(text) unless at_end && exclusive
-      break if at_end
-
-      text = text.succ
-    end
-    self
-  end
-
-  def each_grapheme_cluster(&block)
-    return grapheme_clusters.each unless block
-
-    grapheme_clusters.each(&block)
-    self
-  end
-
   private def __normalize(form, ask)
     index = %i[nfc nfd nfkc nfkd].index(form)
     raise ArgumentError, "Invalid normalization form #{form}." unless index
@@ -1011,9 +986,6 @@ class String
   def __super__capitalize!; me = self; other = me.capitalize; other == me ? nil : me.replace(other); end
   def __super__swapcase!; me = self; other = me.swapcase; other == me ? nil : me.replace(other); end
   def __super__squeeze!(*sets); me = self; other = sets.empty? ? me.squeeze : me.squeeze(sets[0]); other == me ? nil : me.replace(other); end
-  def __super__strip!; me = self; me.__core__strip!; end
-  def __super__lstrip!; me = self; me.__core__lstrip!; end
-  def __super__rstrip!; me = self; me.__core__rstrip!; end
   def __super__reverse!; me = self; me.__core__reverse!; end
 
   # delete, count of several sets (a character of every one of them), and of a splat
@@ -1415,7 +1387,14 @@ class Thread
   # (what kill raises in the thread, so that its ensures run)
   class Killed__ < Exception; end
 
-  attr_accessor :name, :priority, :report_on_exception, :abort_on_exception, :__state, :__until, :__fd, :__write, :__on, :__seq,
+  attr_writer :priority, :report_on_exception, :abort_on_exception
+
+  # (the main Thread is made without initialize)
+  def priority = @priority || 0
+  def report_on_exception = @report_on_exception.nil? || @report_on_exception
+  def abort_on_exception = @abort_on_exception || false
+
+  attr_accessor :name, :__state, :__until, :__fd, :__write, :__on, :__seq,
                 :__pending, :__fiber, :__timed_out, :__limit
 
   def self.report_on_exception = @report != false
@@ -4031,6 +4010,8 @@ class Object
   def __super__instance_variables; me = self; me.__core__instance_variables; end
   def __super__to_enum; me = self; me.__core__to_enum; end
   def __super__singleton_class; me = self; me.__core__singleton_class; end
+  def __super__next_values; me = self; me.__core__next_values; end
+  def __super__peek_values; me = self; me.__core__peek_values; end
   def __super__itself; me = self; me.__core__itself; end
   def __super__nil?; me = self; me.__core__nil?; end
   def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
@@ -4058,7 +4039,7 @@ class Module
   def __super__to_s; me = self; me.__core__to_s; end
   def __super__inspect; me = self; me.__core__inspect; end
   def __super__ancestors; me = self; me.__core__ancestors; end
-  def __super__included_modules; me = self; me.__core__included_modules; end
+  def __super__included_modules; me = self; me.ancestors.reject { |one| one.equal?(me) || one.is_a?(Class) }; end
   def __super__constants; me = self; me.__core__constants; end
   def __super__hash; me = self; me.__core__hash; end
   def __super__freeze; me = self; me.__core__freeze; end
@@ -4318,10 +4299,15 @@ class Range
 end
 
 # several collections one after another
-class Enumerator::Chain
+class Enumerator::Chain < Enumerator
   include Enumerable
 
-  def initialize(*parts) = @parts = parts
+  def self.new(*parts) = allocate.__fill(parts)
+
+  def __fill(parts)
+    @parts = parts
+    self
+  end
 
   def each(*args, &block)
     return to_enum(:each, *args) unless block
@@ -4341,22 +4327,9 @@ class Enumerator::Chain
     total
   end
 
-  def rewind
-    @parts.reverse_each { |part| part.rewind if part.respond_to?(:rewind) }
-    self
-  end
-
   def inspect = "#<Enumerator::Chain: [#{@parts.map(&:inspect).join(", ")}]>"
 
   def to_s = inspect
-end
-
-def Enumerator.product(*lists, &block)
-  rows = [[]]
-  lists.each { |list| rows = rows.flat_map { |row| list.to_a.map { |value| row + [value] } } }
-  return rows.each unless block
-
-  rows.each(&block)
 end
 
 # The Enumerators of the Enumerable methods of a Set and a Struct (enum_super_id): each runs the method with the block
@@ -4407,13 +4380,6 @@ class Set
     groups = {}
     each { |value| (groups[block.call(value)] ||= self.class.new) << value }
     groups
-  end
-
-  def divide(&block)
-    return to_enum(:divide) unless block
-    raise NotImplementedError, "Set#divide with a block of two arguments is not in a closed program" if block.arity == 2
-
-    Set.new(classify(&block).values)
   end
 
   # keeps the elements the block says keep of; nil when none went and it is a bang method
@@ -4489,12 +4455,18 @@ end
 # The stages of Enumerator::Lazy, by name (the runtime's own ops where it has them, lazy_stage): with_index([name, arguments, block,
 # own op]) adds one. A block without an own op gives each run its step, whose value is the Array of the values that go on.
 class Enumerator::Lazy
-  private def __stage(name, args = [], own = nil, &block) = with_index([name, args, block, own])
+  # (`me`, not self: a call on self takes only the program's methods, and a class of it may have a with_index)
+  private def __stage(name, args = [], own = nil, &block)
+    me = self
+    me.with_index([name, args, block, own])
+  end
 
   private def __stage_of(name, own, block)
     raise ArgumentError, "tried to call lazy #{name} without a block" unless block
 
-    with_index([name, [], block, own])
+    me = self
+
+    me.with_index([name, [], block, own])
   end
 
   def map(&block) = __stage_of(:map, :map, block)
@@ -4556,7 +4528,9 @@ class Enumerator::Lazy
   def take(count)
     raise ArgumentError, "attempt to take negative size" if count.to_i < 0
 
-    with_index([:take, [count], count.to_i, :take])
+    me = self
+
+    me.with_index([:take, [count], count.to_i, :take])
   end
 
   def compact = __stage(:compact) { ->(value) { value.nil? ? [] : [value] } }
@@ -4606,11 +4580,14 @@ class Enumerator::Lazy
   def each_slice(size, &block)
     return super if block
 
-    with_index([:each_slice, [size], size, :each_slice])
+    me = self
+
+    me.with_index([:each_slice, [size], size, :each_slice])
   end
 
   def each_with_index(&block)
-    return with_index([:each_with_index, [], 0, :with_index]) unless block
+    me = self
+    return me.with_index([:each_with_index, [], 0, :with_index]) unless block
 
     place = -1
     each { |value| block.call(value, place += 1) }
@@ -4704,6 +4681,7 @@ class MatchData
   def deconstruct_keys(keys)
     raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.nil? || keys.is_a?(Array)
     return named_captures(symbolize_names: true) if keys.nil?
+    return {} if keys.size > names.size
 
     found = {}
     keys.each do |key|
@@ -4918,5 +4896,959 @@ class Time
     all = { year: year, month: month, day: day, yday: yday, wday: wday, hour: hour, min: min, sec: sec, subsec: subsec, dst: dst?,
             zone: zone }
     keys ? all.slice(*keys) : all
+  end
+end
+
+class Enumerator::Chain
+  def rewind
+    @parts.reverse_each { |part| part.rewind if part.respond_to?(:rewind) }
+    self
+  end
+
+  def +(other) = Enumerator::Chain.new(self, other)
+end
+
+# (1..10).step(3), (1..10) % 3 and 1.step(10, 3): the numbers, counted when they are asked for
+class Enumerator::ArithmeticSequence < Enumerator
+  include Enumerable
+
+  attr_reader :begin, :end, :step
+
+  def self.new(*args) = allocate.__fill(*args)
+
+  def __fill(first, last, step, exclusive, text)
+    @begin = first
+    @end = last
+    @step = step
+    @exclusive = exclusive
+    @text = text
+    self
+  end
+
+  def exclude_end? = @exclusive
+
+  # (the runtime's Enumerator of each answers what steps through the values)
+  private def __walk = @__walk ||= to_enum(:each)
+
+  def next = __walk.next
+  def next_values = [__walk.next]
+  def peek_values = [__walk.peek]
+  def peek = __walk.peek
+
+  def rewind
+    @__walk = nil
+    self
+  end
+
+  def __super__with_index(offset = 0, &block); me = self
+    walk = me.to_enum(:each)
+    block ? walk.with_index(offset, &block) : walk.with_index(offset)
+  end
+
+  def __super__with_object(memo, &block); me = self; block ? me.each_with_object(memo, &block) : me.to_enum(:with_object, memo); end
+
+  def +(other) = Enumerator::Chain.new(self, other)
+
+  private def __float? = @begin.is_a?(Float) || @end.is_a?(Float) || @step.is_a?(Float)
+
+  # how many Floats there are from the first to the last (CRuby's ruby_float_step_size)
+  private def __float_size
+    from = @begin.to_f
+    to = @end.to_f
+    by = @step.to_f
+    count = (to - from) / by
+    slack = (from.abs + to.abs + (to - from).abs) / by.abs * Float::EPSILON
+    return by > 0 ? (from <= to ? 1 : 0) : (from >= to ? 1 : 0) if by.infinite?
+    return count > 0 ? Float::INFINITY : 0 if count.infinite?
+    return 0 if count.nan?
+
+    slack = 0.5 if slack > 0.5
+    unless @exclusive
+      return count < 0 ? 0 : (count + slack).floor + 1
+    end
+    return 0 if count <= 0
+
+    count = count < 1 ? 0 : (count - slack).floor
+    past = (count + 1) * by + from
+    count += 1 if from < to ? past < to : past > to
+    count + 1
+  end
+
+  def size
+    return Float::INFINITY if @end.nil?
+    return __float_size if __float?
+
+    distance = @step > 0 ? @end - @begin : @begin - @end
+    return 0 if distance < 0
+
+    by = @step.abs
+    count = (distance / by).floor
+    @exclusive && count * by == distance ? count : count + 1
+  end
+
+  def each(&block)
+    return self unless block
+
+    if @end.nil?
+      value = __float? ? @begin.to_f : @begin
+      loop do
+        block.call(value)
+        value += @step
+      end
+    elsif __float?
+      from = @begin.to_f
+      to = @end.to_f
+      by = @step.to_f
+      __float_size.times do |index|
+        value = by.infinite? ? from : index * by + from
+        value = to if !@exclusive && (by >= 0 ? to < value : value < to)
+        block.call(value)
+      end
+    else
+      value = @begin
+      size.times do
+        block.call(value)
+        value += @step
+      end
+    end
+    self
+  end
+
+  def first(count = (single = true; 1))
+    raise ArgumentError, "attempt to take negative size" if count < 0
+
+    values = []
+    each { |value| values.size < count ? values << value : break } if count > 0
+    single ? values[0] : values
+  end
+
+  def last(count = (single = true; 1))
+    raise RangeError, "cannot get the last element of endless arithmetic sequence" if @end.nil?
+    raise ArgumentError, "negative array size" if count < 0
+    return to_a.last(count) if __float? && !single
+    return to_a.last if __float?
+
+    total = size
+    return total == 0 ? nil : @begin + (total - 1) * @step if single
+
+    count = total if count > total
+    Array.new(count) { |index| @begin + (total - count + index) * @step }
+  end
+
+  def reverse_each(&block)
+    return to_enum(:reverse_each) unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def ==(other)
+    other.is_a?(Enumerator::ArithmeticSequence) && @begin == other.begin && @end == other.end && @step == other.step &&
+      @exclusive == other.exclude_end?
+  end
+
+  def ===(other) = self == other
+  def eql?(other) = self == other
+  def hash = [@begin, @end, @step, @exclusive].hash
+  def inspect = @text
+  def to_s = @text
+
+  # (an Array reads its elements by it: `list[(..-2) % 2]`)
+  def __of_array(list)
+    from = @begin
+    to = @end
+    from, to = to, from if @step < 0
+    range = Range.new(from, to, @exclusive)
+    picked = list[range]
+    out = ((from || 0) < -list.size || (from || 0) > list.size) || (to && to < -list.size - 1)
+    raise RangeError, "#{@text} out of range" if picked.nil? || (out && @step.abs != 1)
+
+    picked = picked.reverse if @step < 0
+    values = []
+    index = 0
+    while index < picked.size
+      values << picked[index]
+      index += @step.abs
+    end
+    values
+  end
+end
+
+class Range
+  def __arith(name, args)
+    me = self
+    from = me.begin
+    to = me.end
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+
+    numbers = from.is_a?(Numeric) && (to.nil? || to.is_a?(Numeric)) || (from.nil? && to.is_a?(Numeric))
+    by = args.empty? ? 1 : args[0]
+    raise ArgumentError, "step is required for non-numeric ranges" if args.empty? && !numbers && !from.is_a?(String)
+    raise ArgumentError, "step can't be 0" if by == 0
+    unless numbers
+      raise ArgumentError, "#step iteration for beginless ranges is meaningless" if from.nil?
+
+      return me.to_enum(name, *args)
+    end
+    return me.to_enum(name, *args) unless by.is_a?(Numeric)
+
+    text = name == :% ? "((#{me.inspect}).%(#{args[0].inspect}))" : "((#{me.inspect}).step#{"(#{args[0].inspect})" unless args.empty?})"
+    Enumerator::ArithmeticSequence.new(from, to, by, me.exclude_end?, text)
+  end
+
+  def __super__op_mod(step); me = self; me.__arith(:%, [step]); end
+
+  # the values of a step that is no number's: each is the one before plus the step (a String's are every n-th of its each)
+  def __super__step(*args, &block); me = self
+    return me.__arith(:step, args) unless block
+
+    from = me.begin
+    to = me.end
+    if from.is_a?(Numeric)
+      raise ArgumentError, "step can't be 0" if args[0] == 0
+      sequence = me.__arith(:step, args)
+      sequence.each(&block)
+      return me
+    end
+    raise ArgumentError, "#step iteration for beginless ranges is meaningless" if from.nil?
+    raise ArgumentError, "step is required for non-numeric ranges" if args.empty? && !from.is_a?(String)
+
+    by = args.empty? ? 1 : args[0]
+    if by.is_a?(Integer) && (from.is_a?(String) || from.is_a?(Symbol))
+      raise ArgumentError, "step can't be 0" if by == 0
+      raise ArgumentError, "step can't be negative" if by < 0
+
+      me.each_with_index { |value, index| block.call(value) if index % by == 0 }
+      return me
+    end
+    value = from
+    until to && (me.exclude_end? ? (value <=> to) >= 0 : (value <=> to) > 0)
+      block.call(value)
+      value += by
+    end
+    me
+  end
+
+  def all?(*pattern, &block)
+    each_entry { |value| return false unless pattern.empty? ? (block ? block.call(value) : value) : pattern[0] === value }
+    true
+  end
+
+  def minmax(&block) = block ? to_a.minmax(&block) : [min, max]
+end
+
+class Numeric
+  def self.__steps(from, args, by, to)
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
+    raise ArgumentError, "to is given twice" if !args.empty? && !to.nil?
+    raise ArgumentError, "step is given twice" if args.size > 1 && !by.nil?
+
+    step = args.size > 1 ? args[1] : by
+    raise ArgumentError, "step must be numeric" if args.size > 1 && args[1].nil?
+    raise ArgumentError, "step can't be 0" if step == 0
+
+    parts = args.map(&:inspect)
+    parts << "by: #{by.inspect}" unless by.nil?
+    parts << "to: #{to.inspect}" unless to.nil?
+    text = "(#{from.inspect}.step#{"(#{parts.join(", ")})" unless parts.empty?})"
+    Enumerator::ArithmeticSequence.new(from, args.empty? ? to : args[0], step.nil? ? 1 : step, false, text)
+  end
+
+  def __super__step(*args, by: nil, to: nil, &block); me = self
+    steps = Numeric.__steps(me, args, by, to)
+    return steps unless block
+
+    steps.each(&block)
+    me
+  end
+
+  # (the runtime's way in with keywords: the last argument is their Hash)
+  def __super__step_kw(*args); me = self
+    options = args.pop
+    options.each_key { |name| raise ArgumentError, "unknown keyword: #{name.inspect}" unless name == :by || name == :to }
+    Numeric.__steps(me, args, options[:by], options[:to])
+  end
+end
+
+# Enumerator.product(a, b): the rows of the lists, made when they are asked for
+class Enumerator::Product < Enumerator
+  include Enumerable
+
+  def self.new(*lists) = allocate.__fill(lists)
+
+  def __fill(lists)
+    @lists = lists
+    self
+  end
+
+  def each(&block)
+    return self unless block
+
+    __rows(0, [], &block)
+    self
+  end
+
+  private def __rows(index, row, &block)
+    return block.call(row) if index == @lists.size
+
+    @lists[index].each_entry { |value| __rows(index + 1, row + [value], &block) }
+  end
+
+  def size
+    total = 1
+    @lists.each do |list|
+      count = list.size
+      return count if count.nil?
+
+      total *= count
+    end
+    total
+  end
+
+  def rewind
+    @lists.reverse_each { |list| list.rewind if list.respond_to?(:rewind) }
+    self
+  end
+
+  def inspect = "#<Enumerator::Product: [#{@lists.map(&:inspect).join(", ")}]>"
+  def to_s = inspect
+end
+
+def Enumerator.product(*lists, &block)
+  rows = Enumerator::Product.new(*lists)
+  return rows unless block
+
+  rows.each(&block)
+end
+
+class String
+  # The Strings with a block: each character, code point, ... is yielded, and the value is the String
+  def __super__chars(&block); me = self; return me.__core__chars unless block; me.__core__chars.each(&block); me; end
+  def __super__bytes(&block); me = self; return me.__core__bytes unless block; me.__core__bytes.each(&block); me; end
+  def __super__codepoints(&block); me = self; return me.__core__codepoints unless block; me.__core__codepoints.each(&block); me; end
+  def __super__grapheme_clusters(&block); me = self
+    return me.__core__grapheme_clusters unless block
+
+    me.__core__grapheme_clusters.each(&block)
+    me
+  end
+
+  def __super__split(*args, &block); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)" if args.size > 2
+
+    parts = args.empty? ? me.split : args.size == 1 ? me.split(args[0]) : me.split(args[0], args[1])
+    return parts unless block
+
+    parts.each(&block)
+    me
+  end
+
+  def each_grapheme_cluster(&block)
+    return to_enum(:each_grapheme_cluster) { grapheme_clusters.size } unless block
+
+    grapheme_clusters.each(&block)
+    self
+  end
+
+  # strip and its kin of character sets (CRuby 4.0): what goes from the ends is any character that is in every set
+  def __strip_sets(sets, left, right)
+    me = self
+    text = me.chars
+    inside = lambda { |char| sets.all? { |set| char.__core__delete(set).empty? } }
+    from = 0
+    to = text.size
+    from += 1 while left && from < to && inside.call(text[from])
+    to -= 1 while right && to > from && inside.call(text[to - 1])
+    me[from, to - from]
+  end
+
+  def __super__strip(*sets); me = self; sets.empty? ? me.__core__strip : me.__strip_sets(sets, true, true); end
+  def __super__lstrip(*sets); me = self; sets.empty? ? me.__core__lstrip : me.__strip_sets(sets, true, false); end
+  def __super__rstrip(*sets); me = self; sets.empty? ? me.__core__rstrip : me.__strip_sets(sets, false, true); end
+
+  def __super__strip!(*sets); me = self
+    return me.__core__strip! if sets.empty?
+
+    kept = me.__strip_sets(sets, true, true)
+    kept == me ? nil : me.replace(kept)
+  end
+
+  def __super__lstrip!(*sets); me = self
+    return me.__core__lstrip! if sets.empty?
+
+    kept = me.__strip_sets(sets, true, false)
+    kept == me ? nil : me.replace(kept)
+  end
+
+  def __super__rstrip!(*sets); me = self
+    return me.__core__rstrip! if sets.empty?
+
+    kept = me.__strip_sets(sets, false, true)
+    kept == me ? nil : me.replace(kept)
+  end
+
+  # a String as the pattern is a Regexp of its text
+  def __super__match(pattern, position = 0, &block); me = self
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    raise TypeError, "wrong argument type #{pattern.class} (expected Regexp)" unless pattern.is_a?(Regexp)
+
+    found = pattern.match(me, position)
+    found && block ? block.call(found) : found
+  end
+
+  def __super__match?(pattern, position = 0); me = self
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    raise TypeError, "wrong argument type #{pattern.class} (expected Regexp)" unless pattern.is_a?(Regexp)
+
+    pattern.match?(me, position)
+  end
+
+  def __super__gsub(pattern, *rest, &block); me = self
+    return me.to_enum(:gsub, pattern) if rest.empty? && !block
+    return me.gsub(pattern, &block) if rest.empty?
+
+    me.gsub(pattern, rest[0])
+  end
+
+  def __super__gsub!(pattern, *rest, &block); me = self
+    return me.to_enum(:gsub!, pattern) if rest.empty? && !block
+    return me.gsub!(pattern, &block) if rest.empty?
+
+    me.gsub!(pattern, rest[0])
+  end
+
+  def upto(last, *exclusive, &block)
+    return to_enum(:upto, last, *exclusive) unless block
+
+    __upto(last, exclusive[0], &block)
+  end
+
+  private def __upto(last, exclusive, &block)
+    text = self
+    until text.size > last.size
+      at_end = text == last
+      block.call(text) unless at_end && exclusive
+      break if at_end
+
+      text = text.succ
+    end
+    self
+  end
+end
+
+class Integer
+  def __super__inspect(base = 10); me = self; me.to_s(base); end
+
+  # (of a Bignum; the runtime's own answer a smaller one)
+  def __super__op_aref(index, *count); me = self
+    if index.is_a?(Range)
+      from = index.begin || 0
+      return (me >> from) if index.end.nil?
+
+      width = index.end - from + (index.exclude_end? ? 0 : 1)
+      return width < 0 ? me >> from : (me >> from) & ((1 << width) - 1)
+    end
+    return (me >> index) & ((1 << count[0]) - 1) unless count.empty?
+
+    index < 0 ? 0 : (me >> index) & 1
+  end
+
+  def __super__bit_length; me = self
+    me = ~me if me < 0
+    length = 0
+    while me > 0xffffffff
+      me >>= 32
+      length += 32
+    end
+    while me > 0
+      me >>= 1
+      length += 1
+    end
+    length
+  end
+
+  def __super__size; me = self; me.abs > 0x3fffffffffffffff ? [(me.abs.bit_length + 7) / 8, 8].max : 8; end
+
+  def __super__upto(last, &block); me = self
+    return me.to_enum(:upto, last) unless block
+
+    value = me
+    while value <= last
+      block.call(value)
+      value += 1
+    end
+    me
+  end
+
+  def __super__downto(last, &block); me = self
+    return me.to_enum(:downto, last) unless block
+
+    value = me
+    while value >= last
+      block.call(value)
+      value -= 1
+    end
+    me
+  end
+
+  def __super__div(other); me = self
+    raise ZeroDivisionError, "divided by 0" if other == 0
+
+    (me / other).floor
+  end
+end
+
+class Rational
+  # the simplest number from low to high
+  def self.__simplest(low, high)
+    p0 = 0
+    p1 = 1
+    q0 = 1
+    q1 = 0
+    loop do
+      whole = low.ceil
+      if whole <= high
+        return Rational(whole * p1 + p0, whole * q1 + q0)
+      end
+      k = whole - 1
+      p0, p1 = p1, k * p1 + p0
+      q0, q1 = q1, k * q1 + q0
+      low, high = Rational(1, 1) / (high - k), Rational(1, 1) / (low - k)
+    end
+  end
+
+  def rationalize(*eps)
+    return self if eps.empty?
+
+    slack = eps[0].abs
+    slack = slack.to_r if slack.is_a?(Float)
+    from = abs - slack
+    to = abs + slack
+    return self if from == to
+
+    found = from <= 0 ? Rational(0, 1) : Rational.__simplest(from, to)
+    self < 0 ? -found : found
+  end
+
+  def __digits(digits, exact)
+    raise TypeError, "not an integer" unless digits.is_a?(Integer)
+
+    me = self
+    scale = Rational(10**digits.abs, 1)
+    scale = Rational(1, 10**-digits) if digits < 0
+    whole = exact.call(me * scale)
+    digits > 0 ? Rational(whole, 1) / scale : (Rational(whole, 1) / scale).to_i
+  end
+
+  def __super__floor(digits = 0); me = self; me.__digits(digits, lambda { |r| r.numerator.div(r.denominator) }); end
+  def __super__ceil(digits = 0); me = self; me.__digits(digits, lambda { |r| -(-r.numerator).div(r.denominator) }); end
+  def __super__truncate(digits = 0); me = self; me < 0 ? me.ceil(digits) : me.floor(digits); end
+
+  def __super__round(digits = 0, half: :up); me = self
+    raise ArgumentError, "invalid rounding mode: #{half}" unless [nil, :up, :down, :even, "up", "down", "even"].include?(half)
+
+    me.__digits(digits, lambda { |r|
+      size = r.abs
+      whole = size.numerator.div(size.denominator)
+      twice = (size - whole) * 2
+      up = twice > 1 || (twice == 1 && (half.nil? || half.to_sym == :up || (half.to_sym == :even && whole.odd?)))
+      whole += 1 if up
+      r < 0 ? -whole : whole
+    })
+  end
+
+  def __super__round_half(digits, half); me = self; me.__super__round(digits, half: half); end
+
+  def __super__op_pow(other); me = self
+    other = other.numerator if other.is_a?(Rational) && other.denominator == 1
+    return me.to_f**other unless other.is_a?(Integer)
+    return Rational(me.numerator**other, me.denominator**other) if other >= 0
+    raise ZeroDivisionError, "divided by 0" if me == 0
+
+    Rational(me.denominator**-other, me.numerator**-other)
+  end
+end
+
+class Float
+  def rationalize(*eps)
+    raise FloatDomainError, nan? ? "NaN" : self > 0 ? "Infinity" : "-Infinity" if nan? || infinite?
+    return to_r.rationalize(eps[0]) unless eps.empty?
+    return Rational(to_i, 1) if self == to_i
+
+    fraction, exponent = Math.frexp(abs)
+    twice = Math.ldexp(fraction, 53).to_i * 2
+    scale = 1 << (54 - exponent)
+    found = Rational.__simplest(Rational(twice - 1, scale), Rational(twice + 1, scale))
+    self < 0 ? -found : found
+  end
+end
+
+class Complex
+  def __super__op_pow(other); me = self
+    return Complex(1, 0) if other == 0
+    if other.is_a?(Integer) && other > 0
+      found = nil
+      base = me
+      while other > 0
+        found = found ? found * base : base if other.odd?
+        other >>= 1
+        base *= base if other > 0
+      end
+      return found
+    end
+    if other.is_a?(Complex)
+      radius, angle = me.polar
+      return Complex.polar(Math.exp(other.real * Math.log(radius) - other.imaginary * angle), angle * other.real + other.imaginary * Math.log(radius))
+    end
+    radius, angle = me.polar
+    Complex.polar(radius.to_f**other, angle * other)
+  end
+end
+
+class MatchData
+  def __super__op_aref(index, *count); me = self
+    return me.__core__op_aref(index) if count.empty? && !index.is_a?(Range)
+
+    count.empty? ? me.to_a[index] : me.to_a[index, count[0]]
+  end
+end
+
+class Set
+  # the block of two arguments says which elements go together
+  def __divide_pairs(block)
+    values = to_a
+    root = values.each_index.to_a
+    find = lambda { |index|
+      index = root[index] until root[index] == index
+      index
+    }
+    values.each_index do |i|
+      (0...i).each do |j|
+        next unless block.call(values[i], values[j]) && block.call(values[j], values[i])
+
+        a = find.call(i)
+        b = find.call(j)
+        root[a < b ? b : a] = a < b ? a : b
+      end
+    end
+    groups = {}
+    values.each_with_index { |value, index| (groups[find.call(index)] ||= self.class.new) << value }
+    Set.new(groups.values)
+  end
+
+  def divide(&block)
+    return to_enum(:divide) unless block
+
+    block.arity == 2 ? __divide_pairs(block) : Set.new(classify(&block).values)
+  end
+end
+
+class Module
+  def __super__attr = []
+  def __super__attr_reader = []
+  def __super__attr_writer = []
+  def __super__attr_accessor = []
+  def __super__private_class_method; me = self; me; end
+  def __super__private_constant; me = self; me; end
+  def __super__public_constant; me = self; me; end
+  def __super__deprecate_constant; me = self; me; end
+
+  def public_class_method(*names)
+    names.flatten.each { |name| singleton_class.send(:public, name) }
+    self
+  end
+
+  # (refinements are given to the class itself, and a method that undef takes away is not listed)
+  def refinements = []
+  def undefined_instance_methods = []
+end
+
+def Module.used_modules = []
+def Module.used_refinements = []
+
+class Exception
+  def self.to_tty? = $stderr.tty?
+
+  def __super__detailed_message(highlight: false, **_options); me = self
+    text = me.message.to_s
+    name = me.class.to_s
+    text = name == "RuntimeError" ? "unhandled exception" : name if (bare = text.empty?)
+    return highlight ? "\e[1;4m#{text}\e[m" : text if bare
+
+    first, rest = text.split("\n", 2)
+    return "#{first} (#{name})#{"\n#{rest}" if rest}" unless highlight
+
+    "\e[1m#{first} (\e[1;4m#{name}\e[m\e[1m)\e[m#{"\n#{rest.lines.map { |line| "\e[1m#{line.chomp}\e[m" }.join("\n")}" if rest}"
+  end
+end
+
+class Encoding
+  def __super__ascii_compatible?; me = self; !%w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE UTF-16 UTF-32].include?(me.to_s); end
+
+  def self.locale_charmap = "UTF-8"
+end
+
+# (questions of a file's mode: the runtime's stat has them)
+class File
+  def self.__stat_of(path)
+    stat(path)
+  rescue SystemCallError
+    nil
+  end
+
+  def self.blockdev?(path) = __stat_of(path)&.blockdev? || false
+  def self.chardev?(path) = __stat_of(path)&.chardev? || false
+  def self.pipe?(path) = __stat_of(path)&.pipe? || false
+  def self.socket?(path) = __stat_of(path)&.socket? || false
+  def self.setuid?(path) = __stat_of(path)&.setuid? || false
+  def self.setgid?(path) = __stat_of(path)&.setgid? || false
+  def self.sticky?(path) = __stat_of(path)&.sticky? || false
+  def self.world_readable?(path) = __stat_of(path)&.world_readable?
+  def self.world_writable?(path) = __stat_of(path)&.world_writable?
+
+  # a shell pattern: * and ? stop at a / with FNM_PATHNAME, **/ goes through directories, a leading dot needs a dot or FNM_DOTMATCH
+  def self.fnmatch(pattern, path, flags = 0)
+    pattern = pattern.to_path if pattern.respond_to?(:to_path)
+    path = path.to_path if path.respond_to?(:to_path)
+    return __braces(pattern).any? { |one| __fnmatch(one, path, flags) } if flags & 16 != 0
+
+    __fnmatch(pattern, path, flags)
+  end
+
+  def self.fnmatch?(pattern, path, flags = 0) = fnmatch(pattern, path, flags)
+
+  def self.__braces(pattern)
+    depth = 0
+    from = nil
+    cuts = []
+    index = 0
+    while index < pattern.size
+      char = pattern[index]
+      if char == "\\" then index += 1
+      elsif char == "{"
+        from ||= index
+        depth += 1
+      elsif char == "," && depth == 1 then cuts << index
+      elsif char == "}" && depth > 0
+        depth -= 1
+        if depth == 0
+          head = pattern[0, from]
+          tail = pattern[index + 1, pattern.size]
+          starts = [from, *cuts]
+          ends = [*cuts, index]
+          return starts.zip(ends).flat_map { |a, b| __braces(head + pattern[a + 1, b - a - 1] + tail) }
+        end
+      end
+      index += 1
+    end
+    [pattern]
+  end
+
+  def self.__fnmatch(pattern, path, flags)
+    slash = flags & 2 != 0
+    return __fnmatch_part(pattern, 0, path, 0, flags) unless slash
+
+    __fnmatch_dirs(pattern.split("/", -1), path.split("/", -1), flags)
+  end
+
+  def self.__fnmatch_dirs(patterns, parts, flags)
+    until patterns.empty?
+      if patterns[0] == "**" && patterns.size > 1
+        rest = patterns.drop(1)
+        loop do
+          return true if __fnmatch_dirs(rest, parts, flags)
+          return false if parts.size <= 1 || (parts[0].start_with?(".") && flags & 4 == 0)
+
+          parts = parts.drop(1)
+        end
+      end
+      return false if parts.empty? || !__fnmatch_part(patterns[0], 0, parts[0], 0, flags)
+
+      patterns = patterns.drop(1)
+      parts = parts.drop(1)
+    end
+    parts.empty?
+  end
+
+  def self.__fnmatch_part(pattern, at, text, from, flags)
+    escape = flags & 1 == 0
+    fold = flags & 8 != 0
+    return false if text[from] == "." && flags & 4 == 0 && from == 0 && at == 0 && ["*", "?", "["].include?(pattern[at])
+
+    while at < pattern.size
+      char = pattern[at]
+      case char
+      when "*"
+        at += 1 while pattern[at] == "*"
+        return true if at == pattern.size
+
+        (from..text.size).each { |place| return true if __fnmatch_part(pattern, at, text, place, flags) }
+        return false
+      when "?"
+        return false if from >= text.size
+      when "["
+        return false if from >= text.size
+
+        at = __fnmatch_set(pattern, at + 1, text[from], escape, fold)
+        return false unless at
+      else
+        if char == "\\" && escape && at + 1 < pattern.size
+          at += 1
+          char = pattern[at]
+        end
+        return false if from >= text.size || !(fold ? char.casecmp?(text[from]) : char == text[from])
+      end
+      at += 1
+      from += 1
+    end
+    from == text.size
+  end
+
+  # the place of the ] of the set that has the character, else nil
+  def self.__fnmatch_set(pattern, at, char, escape, fold)
+    negated = ["!", "^"].include?(pattern[at])
+    at += 1 if negated
+    found = false
+    first = true
+    char = char.downcase if fold
+    while first || pattern[at] != "]"
+      first = false
+      at += 1 if pattern[at] == "\\" && escape
+      low = pattern[at]
+      return nil if low.nil?
+
+      high = low
+      if pattern[at + 1] == "-" && pattern[at + 2] != "]" && at + 2 < pattern.size
+        at += 2
+        at += 1 if pattern[at] == "\\" && escape
+        high = pattern[at]
+        return nil if high.nil?
+      end
+      low, high = low.downcase, high.downcase if fold
+      found = true if low <= char && char <= high
+      at += 1
+    end
+    found == negated ? nil : at
+  end
+  private_class_method :__stat_of, :__braces, :__fnmatch, :__fnmatch_dirs, :__fnmatch_part, :__fnmatch_set
+end
+
+class IO
+  def self.try_convert(value) = value.is_a?(IO) ? value : value.respond_to?(:to_io) ? value.to_io : nil
+end
+
+class Dir
+  def self.home(user = nil)
+    raise ArgumentError, "couldn't find HOME environment -- expanding '~'" if user.nil? && !ENV["HOME"]
+
+    user.nil? ? ENV["HOME"] : File.expand_path("~#{user}")
+  end
+end
+
+class StringIO
+  def set_encoding_by_bom
+    return nil unless string.b.start_with?("\xEF\xBB\xBF".b)
+
+    self.pos = 3
+    string.force_encoding(Encoding::UTF_8)
+    Encoding::UTF_8
+  end
+end
+
+# The collector's switches are kept and answered; the collector runs as it needs to
+module GC
+  def self.__super__count = GC.stat[:count]
+  def self.__super__stress = @stress || false
+  def self.__super__stress=(value)
+    @stress = value
+  end
+
+  def self.__super__enable
+    was = @disabled || false
+    @disabled = false
+    was
+  end
+
+  def self.__super__disable
+    was = @disabled || false
+    @disabled = true
+    was
+  end
+
+  def self.__super__measure_total_time = @measure != false
+  def self.__super__measure_total_time=(value)
+    @measure = value ? true : false
+  end
+
+  def self.__super__auto_compact = false
+  def self.__super__verify_internal_consistency = nil
+end
+
+module GC
+  def self.__super__total_time = 0
+  def self.__super__latest_compact_info = {considered: {}, moved: {}, moved_up: {}, moved_down: {}}
+  def self.__super__config = {rgengc_allow_full_mark: true, implementation: "default"}
+end
+
+module Process
+  def self.__super__maxgroups = 65_536
+end
+
+# CRuby's text of a Method, without the place of a method that the program defines (it is not kept)
+class Method
+  def __super__inspect; me = self
+    who = me.receiver
+    from = me.owner
+    head = if from.singleton_class?
+      "#{who.inspect}."
+    elsif from == who.class
+      "#{from}#"
+    else
+      "#{who.class}(#{from})#"
+    end
+    "#<Method: #{head}#{me.name}(#{Method.__parameters(me.parameters)})>"
+  end
+
+  def self.__parameters(list)
+    texts = list.map do |kind, name|
+      case kind
+      when :req then name ? name.to_s : "_"
+      when :opt then "#{name || "_"}=..."
+      when :rest then "*#{name unless name == :*}"
+      when :keyreq then "#{name}:"
+      when :key then "#{name}: ..."
+      when :keyrest then "**#{name unless name == :**}"
+      when :nokey then "**nil"
+      else "&#{name unless name == :&}"
+      end
+    end
+    texts.last(3) == ["*", "**", "&"] ? [*texts[0...-3], "..."].join(", ") : texts.join(", ")
+  end
+
+  def __super__original_name; me = self; me.name; end
+end
+
+class UnboundMethod
+  def __super__inspect; me = self; "#<UnboundMethod: #{me.owner}##{me.name}(#{Method.__parameters(me.parameters)})>"; end
+  def __super__original_name; me = self; me.name; end
+end
+
+module Kernel
+  def self.__super__block_given? = false
+end
+
+# (no Fiber scheduler can be set: every Fiber blocks)
+def Fiber.__super__set_scheduler(scheduler)
+  raise NotImplementedError, "a Fiber scheduler is not lowered yet" if scheduler
+end
+def Fiber.__super__current_scheduler = nil
+def Fiber.__super__scheduler = nil
+def Fiber.__super__blocking? = 1
+def Fiber.__super__blocking(&block) = block.call(Fiber.current)
+
+class Thread
+  def self.ignore_deadlock = @ignore_deadlock || false
+  def self.ignore_deadlock=(value)
+    @ignore_deadlock = value ? true : false
   end
 end

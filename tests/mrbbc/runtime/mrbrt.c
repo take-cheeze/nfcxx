@@ -2141,6 +2141,7 @@ static inline int alias_skips(const MV *recv, const char *name) {
 static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
 RT_SHARED const char *class_name(const MV *v);
 static void range_step_values(MV *dst, const MV *rv, const MV *by);
+RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *args, long nargs, const MV *blk);
 static void range_values(MV *dst, const MV *recv);
 
 /* ---- Ranges of other bounds (Strings, Floats, a program's Comparable objects) ----
@@ -3559,7 +3560,8 @@ static const MDef *find_core_super(MClass *c, const char *name, MDef *buf) {
   static const char *const ops[][2] = {{"[]", "op_aref"}, {"[]=", "op_aset"}, {"<<", "op_lshift"}, {"+", "op_plus"},
                                        {"-", "op_minus"}, {"*", "op_times"}, {"&", "op_and"}, {"|", "op_or"}, {"==", "op_eq"},
                                        {"!=", "op_neq"}, {"===", "op_eqq"}, {"<=>", "op_cmp"}, {"=~", "op_match"},
-                                       {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}};
+                                       {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}, {"%", "op_mod"},
+                                       {"**", "op_pow"}};
   char key[256];
   size_t i;
   for (i = 0; i < sizeof ops / sizeof ops[0]; i++)
@@ -3576,6 +3578,26 @@ static const MDef *find_core_super_of(const MV *self, const char *name, MDef *bu
     if (d != NULL) return d;
   }
   return c != NULL ? find_core_super(c, name, buf) : NULL;
+}
+/* recv.name(args) by the __super__ method of closed_world_prelude.rb, for a form that a builtin does not take or answers with less than
+ * CRuby does (an Array for an Enumerator): 0 when the program has none of that count, or it is that method that asks */
+RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *args, long nargs, const MV *blk) {
+  MDef buf;
+  const MDef *d;
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i;
+  if (nargs > 5 || (core_call_name != NULL && strcmp(core_call_name, name) == 0)) return 0;
+  d = find_core_super_of(recv, name, &buf);
+  if (d == NULL || nargs < d->min || (d->max >= 0 && nargs > d->max)) return 0;
+  mrbbc_gc_enter(&frame, roots, 8);
+  if (blk != NULL) rc_fput(&roots[0], *blk);
+  rc_fput(&roots[1], *recv);
+  for (i = 0; i < nargs; i++) rc_fput(&roots[2 + i], args[i]);
+  mrbbc_user_call(d->id, &roots[7], &roots[1], &roots[0], nargs);
+  if (!mrbbc_unwinding()) rc_fput(dst, roots[7]);
+  mrbbc_gc_leave(&frame);
+  return 1;
 }
 static int core_method_known(const MClass *c, const char *name);
 void mrbbc_alias(const MV *target, const char *name, const char *old) {
@@ -6408,7 +6430,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
         {"Module", BC_MODULE}, {"Class", BC_CLASS}, {"Time", BC_TIME}, {"Rational", BC_RATIONAL}, {"Complex", BC_COMPLEX},
         {"Numeric", BC_NUMERIC}, {"Struct", BC_STRUCT}, {"Regexp", BC_REGEXP}, {"Proc", BC_PROC}, {"Exception", BC_EXCEPTION},
         {"MatchData", BC_MATCH}, {"Set", BC_SET}, {"Encoding", BC_ENCODING}, {"Random", BC_RANDOM}, {"Data", BC_DATA},
-        {"Pathname", BC_PATHNAME}};
+        {"Pathname", BC_PATHNAME}, {"Method", BC_METHOD}, {"UnboundMethod", BC_UNBOUND_METHOD}};
     size_t i;
     for (i = 0; i < sizeof values / sizeof values[0]; i++) {
       if (strcmp(values[i].name, name) == 0) {
@@ -11001,6 +11023,16 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
     case MRBBC_BLK: {
       /* (a Proc in an Array or an instance variable; Proc#inspect of the program's prelude gives the same) */
       char h[40];
+      if (clo_of(v)->meth) { /* a Method's own text (closed_world_prelude.rb) */
+        MV text = nil_value();
+        MrbbcGCFrame frame;
+        int own;
+        mrbbc_gc_enter(&frame, &text, 1);
+        own = prelude_core(&text, v, "inspect", NULL, 0, NULL);
+        if (own && !mrbbc_unwinding() && tag_of(&text) == MRBBC_STR) buf_put(b, str_of(&text)->p, (size_t)str_of(&text)->len);
+        mrbbc_gc_leave(&frame);
+        if (own) break;
+      }
       snprintf(h, sizeof h, "#<Proc:0x%016lx", (unsigned long)(uintptr_t)ptr_of(v));
       buf_str(b, h);
       buf_str(b, clo_of(v)->lambda ? " (lambda)>" : ">");
@@ -13399,6 +13431,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       mrbbc_yield(dst, recv, argv, argc);
       return;
     }
+    if (prelude_core(dst, recv, names[which], args, argc, NULL)) return;
     no_method(names[which], recv);
   }
   switch (which) {
@@ -14475,6 +14508,7 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     object_cmp(dst, a, b);
     return;
   }
+  if (prelude_core(dst, a, op_method(op), b, 1, NULL)) return;
   no_method(op_method(op), a);
 }
 
@@ -14844,7 +14878,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     return;
   }
   if (tag_of(a) == MRBBC_RANGE && op == MRBBC_OP_MOD) {
-    range_step_values(dst, a, b);
+    if (!prelude_core(dst, a, "%", b, 1, NULL)) range_step_values(dst, a, b);
     return;
   }
   if (tag_of(a) == MRBBC_BIG || (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_BIG)) {
@@ -14937,7 +14971,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
 #define MRBBC_USED_MOD 1
 #endif
   if (op == MRBBC_OP_MOD && tag_of(a) == MRBBC_RANGE) { /* Range#% is step */
-    range_step_values(dst, a, b);
+    if (!prelude_core(dst, a, "%", b, 1, NULL)) range_step_values(dst, a, b);
     return;
   }
   if (op == MRBBC_OP_MOD && tag_of(a) == MRBBC_STR) {
@@ -15466,7 +15500,13 @@ void mrbbc_regex_send_at(MV *dst, const MV *recv, const MV *arg, const MV *pos, 
   const MV *subject = tag_of(recv) == MRBBC_REGEXP ? arg : recv;
   const MStr *s;
   long from, chars = 0, len;
-  if (tag_of(recv) != MRBBC_REGEXP && !(tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP)) no_method(regex_name(which), recv);
+  if (tag_of(recv) != MRBBC_REGEXP && !(tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP)) {
+    MV args[2];
+    args[0] = *arg;
+    args[1] = *pos;
+    if (tag_of(recv) == MRBBC_STR && prelude_core(dst, recv, regex_name(which), args, 2, NULL)) return;
+    no_method(regex_name(which), recv);
+  }
   pos = conv_arg(pos, MRBBC_INT);
   if (tag_of(subject) != MRBBC_STR) {
     regex_send_full(dst, recv, arg, which, 0);
@@ -15575,6 +15615,8 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
       rc_fput(dst, nil_value());
       return;
     }
+    if (which != MRBBC_RX_MATCH_OP && tag_of(arg) == MRBBC_STR &&
+        prelude_core(dst, recv, which == MRBBC_RX_MATCH ? "match" : "match?", arg, 1, NULL)) return;
     mrbbc_raise("NotImplementedError", "=~, match and match? with a String pattern are not lowered yet");
   } else if (which == MRBBC_RX_EQQ) {
     /* Object#=== for the other receivers: a class tests its instances, and any other value is ==. */
@@ -16469,10 +16511,22 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
       rc_fput(dst, i < n ? match_group(recv, i) : nil_value());
       return;
     }
+    if (tag_of(idx) == MRBBC_RANGE && prelude_core(dst, recv, "[]", idx, 1, NULL)) return;
     idx = conv_arg(idx, MRBBC_INT);
     i = index_long(idx);
     if (i < 0) i += n;
     rc_fput(dst, i >= 0 && i < n ? match_group(recv, i) : nil_value());
+    return;
+  }
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_OBJ && user_method(idx, "__of_array", 1) >= 0) {
+    MV roots[4];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, roots, 4);
+    rc_fput(&roots[1], *idx);
+    rc_fput(&roots[2], *recv);
+    mrbbc_user_call(user_method(idx, "__of_array", 1), &roots[3], &roots[1], &roots[0], 1);
+    if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_STR) {
@@ -16484,6 +16538,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) {
     /* Integer#[](n): the bit n of the two's complement (0 below bit 0, the sign bit past the 64 bits) */
     int64_t x, n;
+    if ((tag_of(recv) == MRBBC_BIG || tag_of(idx) != MRBBC_INT) && prelude_core(dst, recv, "[]", idx, 1, NULL)) return;
     if (tag_of(recv) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "Integer#[] of a Bignum is not lowered yet");
     if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#[] of a non-Integer index is not lowered yet");
     x = int_of(recv);
@@ -16808,11 +16863,24 @@ static void ancestors_push(MV *out, MClass *m) {
   mrbbc_ary_push(out, &v);
 }
 
+/* The module that a builtin class includes: the class does not list it (enumerable_value and comparable_value answer for its values) */
+static MClass *core_mixin(const MClass *c) {
+  static const int listed[] = {BC_ARRAY, BC_HASH, BC_RANGE, BC_STRUCT, BC_SET, BC_ENUMERATOR, BC_NUMERIC, BC_STRING, BC_TIME};
+  MClass *m;
+  unsigned i;
+  for (i = 0; i < sizeof listed / sizeof listed[0]; i++)
+    if (bcls[listed[i]] != NULL && c == bcls[listed[i]]) break;
+  if (i == sizeof listed / sizeof listed[0]) return NULL;
+  if (i >= 6) return comparable_module();
+  m = enumerable_mod != NULL ? enumerable_mod : find_class("Enumerable");
+  return m != NULL ? m : enumerable_module();
+}
+
 /* BasicObject is exposed in ancestors without changing Object's method lookup. */
 static MV ancestors_of(const MV *recv) {
-  MClass **mro, *c;
+  MClass **mro, *c, *mixed_of = NULL;
   long n = 0, i;
-  int has_object = 0;
+  int has_object = 0, mixed = 0;
   MV out, owner;
   if (scl_owner(recv, &owner) && tag_of(&owner) == MRBBC_OBJ) {
     /* an object's singleton class: itself, the modules that the object extends (the newest first), then its class's */
@@ -16842,14 +16910,29 @@ static MV ancestors_of(const MV *recv) {
   }
   if (tag_of(recv) != MRBBC_CLS) no_method("ancestors", recv);
   for (c = cls_of(recv); c != NULL; c = c->super) {
-    if (c == builtin_cls(BC_NUMERIC) || c == builtin_cls(BC_STRING) || c == builtin_cls(BC_ARRAY) ||
-        c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRUCT))
-      mrbbc_raise("NotImplementedError", "ancestors of this builtin class is not lowered yet");
     if (c == object_cls()) has_object = 1;
+    if (core_mixin(c) != NULL) mixed = 1;
   }
   if (has_object) (void)kernel_module();
   (void)basic_object_cls();
   mro = mro_of(cls_of(recv), &n);
+  if (mixed) {
+    /* the module follows its class and what the program added to it, unless the program included the module itself */
+    long k;
+    out = new_ary_value(n + 2);
+    for (i = 0; i < n; i++) {
+      MClass *next = i + 1 < n ? mro[i + 1] : NULL;
+      ancestors_push(&out, mro[i]);
+      if (!mro[i]->is_module) mixed_of = core_mixin(mro[i]);
+      if (mixed_of == NULL || (next != NULL && next->is_module && next != kernel_mod)) continue;
+      for (k = 0; k < n && mro[k] != mixed_of; k++) {}
+      if (k == n) ancestors_push(&out, mixed_of);
+      mixed_of = NULL;
+    }
+    if (has_object) ancestors_push(&out, basic_cls);
+    free(mro);
+    return out;
+  }
   out = new_ary_value(n + has_object);
   for (i = 0; i < n; i++) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ptr_value(MRBBC_CLS, mro[i]));
   if (has_object) rc_push_item(&ary_of(&out)->items[ary_of(&out)->len++], ptr_value(MRBBC_CLS, basic_cls));
@@ -18247,6 +18330,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
       else if (m == MRBBC_M_SIZE && stat_obj_p(recv)) stat_read(&r, recv, "size");  /* File::Stat#size */
       else if (struct_value(recv)) r = int_value(cls_xr(obj_of(recv)->cls)->nsmembers);
+      else if (prelude_core(dst, recv, m == MRBBC_M_SIZE ? "size" : "length", NULL, 0, NULL)) return;
       else no_method(m == MRBBC_M_SIZE ? "size" : "length", recv);
       break;
     case MRBBC_M_NOT:
@@ -18404,8 +18488,15 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_KEYS:
     case MRBBC_M_VALUES: {
       /* Hash#keys and Hash#values: a new Array of the keys (or the values) in insertion order */
-      MV out = new_ary_value(0);
+      MV out = new_ary_value(0), locals;
       long i;
+      if (m == MRBBC_M_KEYS && tag_of(recv) == MRBBC_OBJ && thread_obj(recv)) { /* Thread#keys: its fiber-local variables */
+        locals = thread_locals_v;
+        if (!same_value(recv, &thread_current_v)) mrbbc_getiv(&locals, recv, "tlocals");
+        r = out;
+        if (tag_of(&locals) != MRBBC_HASH) break;
+        recv = &locals;
+      }
       if (tag_of(recv) != MRBBC_HASH) no_method(m == MRBBC_M_KEYS ? "keys" : "values", recv);
       for (i = 0; i < hash_of(recv)->len; i++) {
         MV item = m == MRBBC_M_KEYS ? hash_of(recv)->keys[i] : hash_of(recv)->vals[i];
@@ -18456,6 +18547,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       /* Float#truncate (toward zero, as to_i; a FloatDomainError for NaN and the infinities) and Integer#truncate (itself) */
       if (tag_of(recv) == MRBBC_FLT) r = flo_to_int(flt_of(recv));
       else if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) r = *recv;
+      else if (prelude_core(dst, recv, "truncate", NULL, 0, NULL)) return;
       else no_method("truncate", recv);
       break;
     case MRBBC_M_NAN_P:
@@ -19047,7 +19139,13 @@ static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int hal
     else rc_fput(dst, self);
     return;
   }
-  if (tag_of(&self) != MRBBC_FLT) mrbbc_raise("NotImplementedError", "round of this value is not lowered yet");
+  if (tag_of(&self) != MRBBC_FLT) {
+    MV args[2];
+    args[0] = n > 0 ? *digits : int_value(0);
+    args[1] = sym_value(intern(half == ROUND_EVEN ? "even" : half == ROUND_DOWN ? "down" : "up"));
+    if (prelude_core(dst, recv, "round_half", args, 2, NULL)) return;
+    mrbbc_raise("NotImplementedError", "round of this value is not lowered yet");
+  }
   number = flt_of(&self);
   if (nd > 0 && (isinf(number) || isnan(number))) {
     rc_fput(dst, self);
@@ -19085,7 +19183,7 @@ static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int hal
     return;
   }
   if (number >= -9223372036854775808.0 && number < 9223372036854775808.0) rc_fput(dst, int_value((int64_t)number));
-  else rc_fput(dst, flt_value(number));
+  else rc_fput(dst, flo_to_int(number));
 }
 static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int half) {
   if (tag_of(recv) == MRBBC_TIME) {
@@ -24125,10 +24223,24 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
       return;
     }
   }
+  if (d == NULL && argc == 0 && !kw && enumobj_value(&argv[0]) && (strcmp(name, "next_values") == 0 || strcmp(name, "peek_values") == 0)) {
+    enumobj_next(ret, &argv[0], name[0] == 'p' ? 3 : 2);
+    return;
+  }
   /* a bare each in a method of the program's Enumerable, of the runtime's own Enumerator */
   if (d == NULL && !in_core && argc == 0 && !kw && tag_of(blk) != MRBBC_NIL && strcmp(name, "each") == 0 &&
       (enumobj_value(&argv[0]) || lazy_value(&argv[0]))) {
     mrbbc_iter(ret, &argv[0], blk, MRBBC_I_EACH);
+    return;
+  }
+  /* a Lazy's with_index and with_object, where a class of the program has a method of the name */
+  if (d == NULL && !kw && lazy_value(&argv[0]) && argc <= 1 && strcmp(name, "with_index") == 0) {
+    const MV none = nil_value();
+    mrbbc_with_index(ret, &argv[0], blk, argc == 1 ? &argv[1] : &none, MRBBC_WI_EACH);
+    return;
+  }
+  if (d == NULL && !kw && lazy_value(&argv[0]) && argc == 1 && strcmp(name, "with_object") == 0) {
+    mrbbc_with_object(ret, &argv[0], &argv[1], blk);
     return;
   }
   /* a value of a core class: the method that the program gives to one of its modules under a builtin's name (Enumerable#inject
@@ -27598,10 +27710,17 @@ long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name) {
   if (t != MRBBC_ARY && t != MRBBC_HASH && t != MRBBC_RANGE && t != MRBBC_STR && t != MRBBC_INT &&
       !(t == MRBBC_OBJ && (enumobj_value(&argv[0]) || is_set(&argv[0]) || obj_of(&argv[0])->cls->is_struct))) return 0;
   if (user_method(&argv[0], name, argc) >= 0) return 0;
+  /* a core class that the program reopens to define the name (user_method knows only objects'). The prelude itself defines the
+   * Array's, Hash's and Range's other names, whose Enumerators are made here */
+  if (t == MRBBC_INT || (t == MRBBC_RANGE && strcmp(name, "step") == 0)) {
+    MDef buf;
+    if (find_def(class_of_value(&argv[0])->defs, name, &buf) != NULL) return 0;
+  }
   if (argc == 0 && enumobj_value(&argv[0]) && strcmp(name, "each") == 0) { /* (Enumerator#each without a block is itself) */
     rc_fput(ret, argv[0]);
     return 1;
   }
+  if (strcmp(name, "step") == 0) return (t == MRBBC_RANGE || t == MRBBC_INT) && prelude_core(ret, &argv[0], name, &argv[1], argc, NULL);
   if (!enumbi_known(&argv[0], name, argc) && enum_super_id(&argv[0], name, argc) < 0) return 0;
   if (argc == 1 && tag_of(&argv[1]) == MRBBC_INT && int_of(&argv[1]) <= 0) {
     if (strcmp(name, "each_slice") == 0) mrbbc_raise("ArgumentError", "invalid slice size");
@@ -27640,7 +27759,10 @@ void mrbbc_blockless(MV *ret, MV *argv, long argc, const char *name) {
     core_upto(ret, &argv[0], &argv[1], 1);
     return;
   }
-  if (tag_of(&argv[0]) == MRBBC_SYM || !(enumbi_known(&argv[0], name, argc))) mrbbc_no_method(&argv[0], name);
+  if (tag_of(&argv[0]) == MRBBC_SYM || !(enumbi_known(&argv[0], name, argc))) {
+    if (prelude_core(ret, &argv[0], name, &argv[1], argc, NULL)) return;
+    mrbbc_no_method(&argv[0], name);
+  }
   mrbbc_gc_enter(&frame, r, 4);
   rc_fput(&r[0], argv[0]);
   r[1] = sym_value(intern(name));
@@ -28545,12 +28667,17 @@ void mrbbc_method_query(MV *dst, const MV *recv, int which) {
       else rc_fput(dst, int_value(c->mmin == c->mmax ? c->mmin : -(c->mmin + 1)));
       break;
     case MRBBC_MQ_OWNER: {
-      MClass *owner = c->mid < 0 ? class_of_value(&c->self) : c->mowner;
+      MClass *owner = c->mid >= 0 ? c->mowner : c->munbound && tag_of(&c->self) == MRBBC_CLS ? cls_of(&c->self) : class_of_value(&c->self);
+      if (c->mid >= 0 && c->mowner_kind != OWNER_INSTANCE && c->mowner_kind != OWNER_CLASS_SINGLETON && !c->munbound && tag_of(&c->self) == MRBBC_OBJ) {
+        mrbbc_singleton_class(dst, &c->self); /* def object.name */
+        break;
+      }
       if (c->mid >= 0 && c->mowner_kind == OWNER_CLASS_SINGLETON && owner != NULL) {
         const MV cls = ptr_value(MRBBC_CLS, owner);
         mrbbc_singleton_class(dst, &cls);
         break;
       }
+      if (c->munbound && owner == NULL && tag_of(&c->self) == MRBBC_CLS) owner = cls_of(&c->self); /* (a core method) */
       if (c->mid >= 0 && (c->mowner_kind != OWNER_INSTANCE || owner == NULL))
         mrbbc_raise("NotImplementedError", "Method#owner of a singleton method is not lowered yet");
       rc_fput(dst, ptr_value(MRBBC_CLS, owner));
@@ -30084,7 +30211,10 @@ void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int
     mrbbc_gc_leave(&frame);
     return;
   }
-  if (tag_of(recv) != MRBBC_INT) mrbbc_no_method(recv, up ? "upto" : "downto");
+  if (tag_of(recv) != MRBBC_INT || tag_of(limit) == MRBBC_BIG) {
+    if (prelude_core(dst, recv, up ? "upto" : "downto", limit, 1, blk)) return;
+    mrbbc_no_method(recv, up ? "upto" : "downto");
+  }
   if (tag_of(limit) != MRBBC_INT) mrbbc_raise("NotImplementedError", "upto or downto with a limit of this kind is not lowered yet");
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "upto or downto with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 5);
@@ -32519,7 +32649,10 @@ void mrbbc_floor_digits(MV *dst, const MV *recv, const MV *digits, int which) {
     mrbbc_time_send(dst, v, 1, 0, which ? "ceil" : "floor");
     return;
   }
-  if (!round_number_p(recv)) mrbbc_no_method(recv, which ? "ceil" : "floor");
+  if (!round_number_p(recv)) {
+    if (prelude_core(dst, recv, which ? "ceil" : "floor", digits, 1, NULL)) return;
+    mrbbc_no_method(recv, which ? "ceil" : "floor");
+  }
   round_digits(dst, recv, digits_arg(digits), which ? ROUND_CEIL : ROUND_FLOOR);
 }
 
@@ -42454,12 +42587,17 @@ static int fiber_storage_aset(const MV *cls, const MV *key, const MV *val) {
  * value out (Fiber.yield). Its end is the fiber's: the producer's value is kept in "fin" and raised as StopIteration, now and
  * on every next after it. "pk" holds a peeked value (an Array of one) until the next consumes it. rewind drops all three. */
 static void enum_fiber_yield_cfun(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
-  MV loc[16];
+  /* (an Array of what was yielded, which next_values answers and next takes the value from) */
+  MV loc[2];
+  MrbbcGCFrame frame;
   long k;
   (void)blk, (void)passed;
+  mrbbc_gc_enter(&frame, loc, 2);
+  mrbbc_ary_new(&loc[1], argc);
+  for (k = 1; k <= argc; k++) mrbbc_ary_push(&loc[1], &argv[k]);
   set_obj(&loc[0], MRBBC_CLS, builtin_cls(BC_FIBER));
-  for (k = 1; k <= argc && k < 16; k++) loc[k] = argv[k];
-  mrbbc_fiber_yield(ret, loc, argc);
+  mrbbc_fiber_yield(ret, loc, 1);
+  mrbbc_gc_leave(&frame);
 }
 
 static void enum_fiber_body_cfun(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
@@ -42484,7 +42622,13 @@ static void enumobj_rewind(const MV *e) {
   mrbbc_setiv(e, "fin", &nil);
 }
 
-static void enumobj_next(MV *dst, const MV *e, int peek) {
+static void enum_yielded(MV *dst, const MV *all, int values) {
+  if (values || ary_of(all)->len > 1) rc_fput(dst, *all);
+  else rc_fput(dst, ary_of(all)->len == 1 ? ary_of(all)->items[0] : nil_value());
+}
+
+static void enumobj_next(MV *dst, const MV *e, int how) {
+  const int peek = how & 1, values = how & 2;
   MV roots[5];
   MrbbcGCFrame frame;
   mrbbc_gc_enter(&frame, roots, 5);
@@ -42496,7 +42640,7 @@ static void enumobj_next(MV *dst, const MV *e, int peek) {
       MV nil = nil_value();
       mrbbc_setiv(&roots[0], "pk", &nil);
     }
-    rc_fput(dst, roots[2]);
+    enum_yielded(dst, &roots[2], values);
     mrbbc_gc_leave(&frame);
     return;
   }
@@ -42520,7 +42664,7 @@ static void enumobj_next(MV *dst, const MV *e, int peek) {
         mrbbc_ary_push(&roots[3], &roots[2]);
         mrbbc_setiv(&roots[0], "pk", &roots[3]);
       }
-      rc_fput(dst, roots[2]);
+      enum_yielded(dst, &roots[2], values);
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -43089,6 +43233,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       /* Integer#bit_length: the bits of the magnitude (of ~x for a negative x), not counting the sign */
       int64_t v;
       int bits = 0;
+      if (tag_of(recv) == MRBBC_BIG && prelude_core(dst, recv, "bit_length", NULL, 0, NULL)) return;
       if (tag_of(recv) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "bit_length of a Bignum is not lowered yet");
       if (tag_of(recv) != MRBBC_INT) no_method("bit_length", recv);
       v = int_of(recv);
@@ -43298,6 +43443,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_ARY) rc_fput(dst, int_value(ary_of(recv)->len));
       else if (tag_of(recv) == MRBBC_HASH) rc_fput(dst, int_value(hash_of(recv)->len));
       else if (tag_of(recv) == MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+      else if (prelude_core(dst, recv, "count", NULL, 0, NULL)) return;
       else no_method("count", recv);
       return;
     case MRBBC_M_NEXT:
@@ -43668,7 +43814,10 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         return;
       }
       if ((tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT) || (tag_of(arg) != MRBBC_INT && tag_of(arg) != MRBBC_FLT))
+      {
+        if (prelude_core(dst, recv, "div", arg, 1, NULL)) return;
         mrbbc_raise("NotImplementedError", "div of these operands is not lowered yet");
+      }
       x = tag_of(recv) == MRBBC_FLT ? flt_of(recv) : (double)int_of(recv);
       y = tag_of(arg) == MRBBC_FLT ? flt_of(arg) : (double)int_of(arg);
       if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
@@ -44680,7 +44829,10 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         time_floor_ceil(dst, recv, 2);
         return;
       }
-      if (!round_number_p(recv)) no_method("ceil", recv);
+      if (!round_number_p(recv)) {
+        if (prelude_core(dst, recv, "ceil", NULL, 0, NULL)) return;
+        no_method("ceil", recv);
+      }
       round_digits(dst, recv, 0, ROUND_CEIL);
       return;
     }
@@ -45037,6 +45189,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       return;
     }
     case MRBBC_X_STEP: {
+      if (prelude_core(dst, recv, "step", args, nargs, NULL)) return;
       /* Integer#step(limit, step = 1) without a block: the Array of the integers the block form yields (the Enumerator's
        * to_a: the lowering takes an Array for the Enumerator, as each_slice's) */
       int64_t from, to, by = 1, v;
@@ -45361,7 +45514,10 @@ static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
 
 /* Integer#truncate(ndigits) and Float#truncate(ndigits) */
 static void core_truncate(MV *dst, const MV *recv, const MV *digits) {
-  if (!round_number_p(recv)) no_method("truncate", recv);
+  if (!round_number_p(recv)) {
+    if (prelude_core(dst, recv, "truncate", digits, 1, NULL)) return;
+    no_method("truncate", recv);
+  }
   round_digits(dst, recv, digits_arg(digits), ROUND_TRUNCATE);
 }
 
@@ -46073,6 +46229,7 @@ static void core_step_kw(MV *dst, const MV *recv, const MV *blk, const MV *args,
   MV at[2];
   long i, given = nargs - 1;
   if (given > 2) arity_range(given, 0, 2);
+  if (tag_of(blk) == MRBBC_NIL && prelude_core(dst, recv, "step_kw", args, nargs, NULL)) return;
   at[0] = given > 0 ? args[0] : nil_value();
   at[1] = given > 1 ? args[1] : int_value(1);
   for (i = 0; i < h->len; i++) {
@@ -47784,6 +47941,11 @@ static void flt_step_values(MV *dst, const MV *recv, const MV *args, long nargs)
 
 /* Range#step(n)'s values: a numeric Range's by adding n (Integers while every part is one, else Floats) up to the end, any
  * other's every n-th of its values (n an Integer); a zero or negative step is ArgumentError, as CRuby's */
+static int range_of_numbers(const MV *rv) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  const int a = tag_of(&r->first), b = tag_of(&r->last);
+  return (a == MRBBC_INT || a == MRBBC_FLT) && (b == MRBBC_INT || b == MRBBC_FLT);
+}
 static void range_step_values(MV *dst, const MV *rv, const MV *by) {
   MV roots[3];
   MrbbcGCFrame frame;
@@ -48200,10 +48362,15 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       int64_t from, to, by = 1, v;
       const int flt = tag_of(&roots[0]) == MRBBC_FLT || (tag_of(&roots[0]) == MRBBC_INT &&
                       (tag_of(&args[0]) == MRBBC_FLT || (nargs == 2 && tag_of(&args[1]) == MRBBC_FLT)));
+      if (tag_of(&roots[0]) == MRBBC_RANGE && nargs == 1 && !range_of_numbers(&roots[0]) &&
+          prelude_core(dst, &roots[0], "step", args, nargs, &roots[1])) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
       if (flt || (tag_of(&roots[0]) == MRBBC_RANGE && nargs == 1)) {
         /* Range#step(n) { |v| } and a step of Floats: the values of the blockless form yielded; the receiver */
         rc_push_item(&roots[7], nil_value());
-        if (flt) mrbbc_send_more(&roots[7], &roots[0], args, nargs, MRBBC_X_STEP);
+        if (flt) flt_step_values(&roots[7], &roots[0], args, nargs);
         else range_step_values(&roots[7], &roots[0], &args[0]);
         for (i = 0; i < ary_of(&roots[7])->len; i++) {
           rc_push_item(&roots[5], ary_of(&roots[7])->items[i]);
@@ -49441,6 +49608,18 @@ static MV enum_elements(const MV *recv, const char *name) {
   if (ENUM_MIXIN && enum_mixin_value(recv)) {
     MV out = nil_value();
     if (mixin_to_a(&out, recv)) return out;
+  }
+  if (tag_of(recv) == MRBBC_OBJ && user_method(recv, "each", 0) >= 0) { /* an object's own Enumerable (closed_world_prelude.rb) */
+    MV out = nil_value();
+    const int id = user_method(recv, "to_a", 0);
+    if (id >= 0) {
+      mrbbc_gc_enter(&frame, roots, 3);
+      rc_fput(&roots[1], *recv);
+      mrbbc_user_call(id, &roots[2], &roots[1], &roots[0], 0);
+      if (tag_of(&roots[2]) == MRBBC_ARY) out = roots[2];
+      mrbbc_gc_leave(&frame);
+      if (tag_of(&out) == MRBBC_ARY) return out;
+    }
   }
   if (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) no_method(name, recv);
   mrbbc_gc_enter(&frame, roots, 3);
@@ -53078,6 +53257,14 @@ static int rat_binop(int op, MV *dst, const MV *a, const MV *b) {
     double y = is_rational(b) ? rat_to_double(b) : tag_of(b) == MRBBC_FLT ? flt_of(b) : rat_num_dbl(b);
     if (op == MRBBC_OP_CMP) {
       rc_fput(dst, (isnan(x) || isnan(y)) ? nil_value() : int_value(x < y ? -1 : x > y ? 1 : 0));
+      return 1;
+    }
+    if (op == MRBBC_OP_POW) {
+      mrbbc_gc_enter(&frame, r, 2);
+      rc_fput(&r[0], flt_value(x));
+      rc_fput(&r[1], flt_value(y));
+      mrbbc_binop(op, dst, &r[0], &r[1]);
+      mrbbc_gc_leave(&frame);
       return 1;
     }
     dbl_op(op, dst, x, y);

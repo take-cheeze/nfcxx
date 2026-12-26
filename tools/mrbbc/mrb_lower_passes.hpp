@@ -1996,7 +1996,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
 const std::vector<std::pair<const char *, const char *>> kCoreOperators = {
     {"[]", "op_aref"}, {"[]=", "op_aset"}, {"<<", "op_lshift"}, {"+", "op_plus"}, {"-", "op_minus"}, {"*", "op_times"},
     {"&", "op_and"}, {"|", "op_or"}, {"==", "op_eq"}, {"!=", "op_neq"}, {"===", "op_eqq"}, {"<=>", "op_cmp"}, {"=~", "op_match"},
-    {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}};
+    {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}, {"%", "op_mod"}, {"**", "op_pow"}};
 // A call of __core__NAME (the __super__NAME methods of closed_world_prelude.rb): the runtime's own method NAME, whatever methods of
 // the name the program defines. While the call is lowered the program has no method of the name, by a def or by a run-time
 // definition; the call is no builtin call a later definition would have to reach, so it leaves sh.shadow as it was.
@@ -3320,7 +3320,8 @@ int enum_site_args(const Shared &sh, const std::string &name) {
       {"drop_while", 1}, {"map!", 1}, {"collect!", 1}, {"select!", 1}, {"filter!", 1}, {"reject!", 1}, {"sort_by!", 1}, {"keep_if", 1},
       {"delete_if", 1}, {"combination", 2}, {"permutation", 3}, {"repeated_combination", 2}, {"repeated_permutation", 2},
       {"transform_values", 1}, {"transform_values!", 1}, {"transform_keys", 1}, {"transform_keys!", 1}, {"cycle", 3},
-      {"each_char", 1}, {"each_byte", 1}, {"each_line", 3}, {"each_grapheme_cluster", 1}, {"times", 1}, {"upto", 6}, {"downto", 2}};
+      {"each_char", 1}, {"each_byte", 1}, {"each_line", 3}, {"each_grapheme_cluster", 1}, {"times", 1}, {"upto", 6}, {"downto", 2},
+      {"step", 7}};
   if (g_in_core_call || g_module_mode || sh.defined.count("__super__each_slice") == 0) return 0;
   const auto it = names.find(name);
   return it == names.end() ? 0 : it->second;
