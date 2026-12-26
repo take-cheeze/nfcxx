@@ -6,6 +6,7 @@
 #   threads   contexts in several threads at once
 #   update    units after the link: new code for a function, units that are removed, memory that does not grow
 #   profile   the counts of entries and loops, and what indirect calls called
+#   tier      a hot function compiled again: its small callees inlined, a test for the one callee of an indirect call
 #   tests/pathb-jit/host.sh      PATHB_JIT_ARCH: tests/pathb-jit/arch.sh
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -25,7 +26,7 @@ run() {   # PROGRAM ARGS...
   return 1
 }
 pids=()
-for n in errors vload eh threads update profile; do build $n & pids+=($!); done
+for n in errors vload eh threads update profile tier; do build $n & pids+=($!); done
 throw=()   # (Path B's part needs nfcxx)
 if (cd "$root" && env ${jitenv[@]+"${jitenv[@]:0:4}"} PATHB_KEEP="$tmp" NFCXX_PATH=b ./nfcxx -c tests/pathb-jit/host/throw.cpp -o "$tmp/throw.o" &&
     env ${jitenv[@]+"${jitenv[@]}"} scripts/pathb-ssa-build --il="$tmp/throw.ssa" --il-only "$tmp/throw.ir") > "$tmp/err" 2>&1; then throw=("$tmp/throw.ssa")
@@ -38,5 +39,6 @@ run eh "$h/eh.ssa" "$h/eh-rec.ssa" "$h/eh-pads.ssa" "$tmp/cache" ${throw[@]+"${t
 run threads "$h/kernels.ssa" || fail=1
 run update "$h/kernels.ssa" "$tmp/cache2" || fail=1
 run profile "$h/kernels.ssa" "$tmp/cache3" || fail=1
-echo "pathb-jit host: $(cat "$tmp"/{errors,vload,eh,threads,update,profile}.log | grep -c '^ok ') passed$([ $fail = 0 ] || echo ", FAILED")"
+run tier || fail=1
+echo "pathb-jit host: $(cat "$tmp"/{errors,vload,eh,threads,update,profile,tier}.log | grep -c '^ok ') passed$([ $fail = 0 ] || echo ", FAILED")"
 exit $fail

@@ -9,7 +9,7 @@ from the IL for each. Those, `scripts/setup-qbe-mir.sh` and the `QBEMIR_*` varia
 
 ```
 ruby scripts/pathb-jit.rb        # build/pathb-jit: libpathb-jit.so, libpathb-jit.a, pathb-jit, libnfcxxld.so
-build/pathb-jit/pathb-jit [--time] [--slots] [--profile N] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
+build/pathb-jit/pathb-jit [--time] [--slots] [--profile N] [--tier SIZE] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
 tests/pathb-jit/all.sh           # the tests; PATHB_JIT_ARCH=aarch64 or riscv64: with that machine's cross compilers and qemu
 ```
 
@@ -142,6 +142,52 @@ What it costs (`tests/pathb-jit/bench.sh`: million instructions of one call, cou
 An entry costs six instructions (the load, the subtraction, the store, the test and its jump, and the frame's room for the parameters), which is half as much again for
 `kfib`, whose function is 15 instructions, and a tenth for a loop that calls two small functions. A loop's round costs one to three cheap instructions.
 
+## A hot function again
+
+`pathb_jit_tier(j, NAME, SIZE)` compiles an exported function again and gives its slot the new code, as `pathb_jit_update` does (`tests/pathb-jit/host/tier.cpp`;
+`pathb-jit --profile N --tier SIZE` does it for each function whose count runs out). It needs the slots, and the profile on when the function's unit was compiled: only
+then is a unit's IL kept. The new unit is the function alone. The names that it uses are looked up in its own unit first (the unit's functions that are not exported, its
+data, its thread's variables), so the function's static data is the same as before. The new code has no counts, and it does not go to the code cache.
+
+Two changes are made on the code generator's form of the function before its passes (`inline.cpp`; `tools/pathb-cg` has no inliner, Path B inlines before it writes the IL
+and knows nothing of what ran):
+
+- **Small functions of the unit are inlined**: a call of a function with at most `SIZE` instructions and blocks becomes that function's blocks, with its places in the
+  frame added to the function's own, and then the calls in what that brought, once more. The function grows by at most 16 times `SIZE`.
+- **A test for the one callee** of a call through a pointer: where the profile's record of the site has one callee (`PATHB_JIT_SITES`), which is such a small function of
+  the unit, the call becomes `if (the pointer == that function) its blocks; else the call`.
+
+What is not inlined, because the copy would not have what the function relies on: a variadic function; one that returns or takes a structure, a parameter narrower than a
+word or an environment; one with landing pads, or a call that a landing pad follows; one that takes room on the stack that is not a constant, or not at its entry; one that
+calls `setjmp` or its like, or asks for its frame or return address; and an exported function whose code is not what this unit's IL says any more (it got new code, or
+another unit's definition stands for it).
+
+When an inlined exported function gets new code (`pathb_jit_update`), the functions that have it inside go back to the code that they had before `pathb_jit_tier`, with the
+same store to the slot: that code calls the function through its slot. Its counts have run out, so the host decides whether to compile it again. `pathb_jit_collect` frees
+the unit of a `pathb_jit_tier` when no slot has its code, under the same promise as for the others.
+
+What it gains (`tests/pathb-jit/bench.sh` and `bench.sh --time`: the counts run out after 1000, each function that got hot is compiled again, and the third call of the
+kernel is measured):
+
+| | as it is | with slots | counting (loops, sites) | again, nothing inlined | again, `SIZE` 24 |
+|---|---:|---:|---:|---:|---:|
+| `kfib(27)`, million instructions | 9.22 | 10.49 | 13.03 | 10.49 | 6.49 |
+| `kinl(200)` | 4.80 | 5.60 | 8.60 | 5.60 | 3.00 |
+| `kind(200)` | 2.80 | 3.00 | 5.80 | 3.00 | 3.20 |
+| `kdot(500)` | 3.09 | 3.09 | 4.63 | 3.09 | 3.09 |
+| `kmatmul(5)` | 6.81 | 6.81 | 8.49 | 6.81 | 6.81 |
+| `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 17.30 | 17.30 |
+| `kfib(32)`, ms | 8.8 | 9.8 | 13.9 | 8.9 | 5.0 |
+| `kinl(20000)`, ms | 101 | 106 | 114 | 109 | 55 |
+| `kind(20000)`, ms | 62 | 77 | 81 | 76 | 26 |
+
+`kfib` has itself inlined two levels deep (six calls less of seven), `kinl` its two calls of each round, and `kind` the test and the callee in the place of a call through
+a pointer: that is 0.2 million instructions more than the call, and less than half the time, because the processor no longer waits for the call and the return. The
+kernels without calls (`kdot`, `kmatmul`, `kcollatz`) only lose their counts.
+
+Not done: a function is not replaced while it runs. A loop that is entered once and runs long keeps the code that it was entered with; going over to new code at a
+jump back needs the loop's state passed to a function made from the loop, which is not written.
+
 ## macOS
 
 On Apple silicon the same commands build and test it; the libraries keep their `.so` names. There is no x86-64 macOS target. What differs from AArch64 Linux:
@@ -195,4 +241,4 @@ keeps the bytes of each instruction line that names no symbol, by the line's tex
 not parsed. The text between the two is still a quarter of the time; less of it needs the code generator to hand the assembler instructions, labels and data, not text.
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
-afterwards is in "After the link", and what the code can count in "Profile".
+afterwards is in "After the link", what the code can count in "Profile", and what is done with that in "A hot function again".

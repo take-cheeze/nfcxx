@@ -1,6 +1,6 @@
 // pathb-jit: runs IL files in this process (docs/notes/pathb-jit.md).
 //
-//   pathb-jit [--time] [--slots] [--profile N] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]
+//   pathb-jit [--time] [--slots] [--profile N] [--tier SIZE] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]
 //   pathb-jit --cache-trim DIR
 //
 // The exit status is that of their main; 2: usage or a file; 3: IL that does not compile or link.
@@ -30,14 +30,21 @@ double now() {
 }
 
 // --profile: counts the calls, and asks for the next one after as many entries again
+// --tier: a function whose count ran out is compiled again with what it calls inlined, and counts no more
 long long hots;
-long long hot(void *period, const char *, const PathbJitSite *, size_t) {
+PathbJit *jit;
+int tiersize = -1;
+long long hot(void *period, const char *name, const PathbJitSite *, size_t) {
   __atomic_fetch_add(&hots, 1, __ATOMIC_RELAXED);
+  if (tiersize >= 0) {
+    if (pathb_jit_tier(jit, name, tiersize) < 0 && getenv("PATHB_JIT_TIER_ERRORS")) fprintf(stderr, "pathb-jit: %s\n", pathb_jit_error(jit));
+    return 0;
+  }
   return *(long long *)period;
 }
 
 int usage() {
-  fputs("usage: pathb-jit [--time] [--slots] [--profile N] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]\n"
+  fputs("usage: pathb-jit [--time] [--slots] [--profile N] [--tier SIZE] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]\n"
         "       pathb-jit --cache-trim DIR\n", stderr);
   return 2;
 }
@@ -71,6 +78,7 @@ int main(int argc, char **argv) {
     if (s == "--time") timing = true;
     else if (s == "--slots") slots = true;
     else if (s == "--profile" && a + 1 < argc) period = atoll(argv[++a]);
+    else if (s == "--tier" && a + 1 < argc) tiersize = atoi(argv[++a]);
     else if (s == "--cache" && a + 1 < argc) cache = argv[++a];
     else if (s == "--threads" && a + 1 < argc) threads = atoi(argv[++a]);
     else if (s.compare(0, 2, "-l") == 0 && (s.size() > 2 || a + 1 < argc)) {   // a library whose symbols the code may use: a name or a file
@@ -85,6 +93,7 @@ int main(int argc, char **argv) {
   if (cache && pathb_jit_cache(j, cache)) return fprintf(stderr, "pathb-jit: %s\n", pathb_jit_error(j)), 2;
   pathb_jit_threads(j, threads);
   pathb_jit_slots(j, slots);
+  jit = j;
   if (period > 0) pathb_jit_profile(j, period, PATHB_JIT_LOOPS | PATHB_JIT_SITES, hot, &period);
   std::vector<std::string> text(files.size());
   for (size_t k = 0; k < files.size(); k++)
@@ -106,6 +115,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
     fprintf(stderr, "pathb-jit: %zu functions %s in %.2f ms, run in %.2f ms\n", n, cached ? "from the cache" : "compiled", t1 - t0, now() - t1);
     if (period > 0) fprintf(stderr, "pathb-jit: %lld counts ran out\n", hots);
+    if (tiersize >= 0) {
+      size_t fns, calls, guards;
+      pathb_jit_tier_stats(j, &fns, &calls, &guards);
+      fprintf(stderr, "pathb-jit: %zu functions again, %zu calls inlined, %zu tests of a callee\n", fns, calls, guards);
+    }
   }
   exit(rc);   // (the code stays: the program's own exit handlers are in it)
 }

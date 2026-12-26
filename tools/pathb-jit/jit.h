@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined __APPLE__ && !defined PATHB_JIT_MACHO
@@ -76,6 +77,31 @@ struct Config {
 };
 std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg);
 
+// A function compiled again (pathb_jit_tier).
+struct Tier {
+  std::string function;                  // as its symbol is
+  size_t size = 0;                       // a function of the unit with at most so many instructions and blocks is inlined
+  std::vector<std::string> sites;        // by the profile's site: the one callee that it saw, or nothing
+  std::unordered_set<std::string> current;   // the unit's exported functions whose code is still what the unit says (another one is not inlined)
+  size_t calls = 0, guards = 0;          // what was done: calls inlined, and sites that got a test and the callee inlined
+  std::vector<std::string> inlined;      // the exported functions among the inlined ones
+};
+Object tier(const Unit &u, Tier &t, const Config &cfg);
+
+// ---- inline.cpp (on tools/pathb-cg's form of a function, cg::Fn, as its parser leaves it)
+
+}  // namespace pjit
+namespace cg {
+struct Module;
+struct Fn;
+}
+namespace pjit {
+size_t inline_size(const cg::Fn &f);
+bool inline_callee(const cg::Module &m, const cg::Fn &c);
+bool inline_call(cg::Fn &f, int32_t at, size_t k, const cg::Fn &c, int32_t *first, int32_t *last);
+int32_t guard_call(cg::Fn &f, int32_t at, size_t k, int32_t target);
+void redefine(cg::Fn &f);
+
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.
 
 constexpr size_t NoTls = (size_t)-1;
@@ -120,6 +146,11 @@ struct Name {
   Image *owner = nullptr;  // whose memory addr and slot are in
   Image *body = nullptr;   // whose code the slot has
   bool tls = false;
+  // The function as its IL last said it: a unit of the link or of pathb_jit_update, and its code there. pathb_jit_tier compiles that again,
+  // and the slot gets that code back when a function that was inlined into the tier's gets new code.
+  Image *source = nullptr;
+  uint32_t unit = 0;
+  uint64_t code = 0;
 };
 using Names = std::unordered_map<std::string, Name>;
 
@@ -147,7 +178,13 @@ struct Image {
     uint64_t addr;
     uint64_t *slot;
     bool tls;
+    uint64_t code;                       // with a slot: where the function is
+    uint32_t unit;
   };
+  std::vector<Unit> sources;             // its units' IL, kept when the profile is on (pathb_jit_tier reads it)
+  const Image *origin = nullptr;         // of pathb_jit_tier: the image and the unit of the function, whose own names its code may use
+  uint32_t origin_unit = 0;
+  std::vector<std::string> inlined;      // of pathb_jit_tier: the exported functions that are inlined in its code
   std::vector<Export> exports;           // the exported names that it is the first to define
   std::vector<std::pair<std::string, uint64_t>> replaces;   // its code for functions of earlier units that have a slot
   std::vector<Image *> uses;             // the earlier units whose names its code has the addresses of

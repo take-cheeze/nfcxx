@@ -80,6 +80,14 @@ enum { PATHB_JIT_LOOPS = 1, PATHB_JIT_SITES = 2 };
 void pathb_jit_profile(PathbJit *, long long period, int what, PathbJitHot hot, void *user);
 /* The name that a unit exports ADDRESS under (a function with a slot: its stub's), or null. */
 const char *pathb_jit_name(PathbJit *, void *address);
+/* Compiles the exported function NAME again and gives it the new code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when
+   the function's unit was compiled: its IL is kept then). The new code has no counts. With SIZE above 0 its calls of functions of its unit that
+   have at most SIZE instructions and blocks are inlined, two levels deep, and a call of a temporary that the profile saw one such callee of
+   (PATHB_JIT_SITES) becomes a test for that callee and its inlined code. When an inlined function gets other code from pathb_jit_update, NAME
+   goes back to the code that it had. The unit's number, or -1 (pathb_jit_error). pathb_jit_tier_stats: how many functions, inlined calls and
+   tests so far. */
+int pathb_jit_tier(PathbJit *, const char *name, int size);
+void pathb_jit_tier_stats(PathbJit *, size_t *functions, size_t *calls, size_t *guards);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

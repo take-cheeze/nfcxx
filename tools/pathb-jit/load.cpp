@@ -251,9 +251,11 @@ struct Loader {
         }
         if (starts(n, SlotPrefix)) {
           Def *d = find(b.o->unit, n.substr(sizeof SlotPrefix - 1));
-          if (d && d->old && d->old->slot) {   // (an earlier unit's, which has to be near enough for the instruction that reads it)
-            b.t[i] = fresh((uint64_t)d->old->slot);
+          // (an earlier unit's, which has to be near enough for the instruction that reads it)
+          if (const Name *e = d ? d->old : earlier(n.substr(sizeof SlotPrefix - 1)); e && e->slot) {
+            b.t[i] = fresh((uint64_t)e->slot);
             reads.push_back(b.t[i]->addr);
+            use(*e);
             continue;
           }
           const auto s = d ? slotof.find(d->t) : slotof.end();
@@ -264,6 +266,12 @@ struct Loader {
         }
         if (starts(n, TlsPrefix)) {
           Def *d = find(b.o->unit, n.substr(sizeof TlsPrefix - 1));
+          if (!d && im.origin)   // (the unit's own variable, for its function that is compiled again)
+            if (auto v = im.origin->tlsvars.find(std::string(n.substr(sizeof TlsPrefix - 1))); v != im.origin->tlsvars.end()) {
+              im.vars.push_back(std::make_unique<TlsVar>(TlsVar{const_cast<Tls *>(&im.origin->tls), v->second}));
+              b.t[i] = fresh((uint64_t)im.vars.back().get());
+              continue;
+            }
           if (const Name *e = d ? nullptr : earlier(n.substr(sizeof TlsPrefix - 1)); e && e->tls) {
             im.vars.push_back(std::make_unique<TlsVar>(TlsVar{&e->owner->tls, (size_t)e->addr}));
             b.t[i] = fresh((uint64_t)im.vars.back().get());
@@ -277,7 +285,11 @@ struct Loader {
           continue;
         }
         auto [it, first] = external.emplace(n, Def());
-        if (first) it->second.t = outside(n, ELF64_ST_BIND(y.st_info) == STB_WEAK);
+        if (first) {
+          const auto *own = im.origin ? &im.origin->locals[im.origin_unit] : nullptr;
+          const auto l = own ? own->find(std::string(n)) : decltype(own->end())();
+          it->second.t = own && l != own->end() ? fresh(l->second) : outside(n, ELF64_ST_BIND(y.st_info) == STB_WEAK);
+        }
         b.t[i] = it->second.t;
       }
   }
@@ -544,7 +556,8 @@ struct Loader {
       if (g.second.old) continue;   // (the earlier unit's)
       add(im.globals, g);
       const auto s = slotof.find(g.second.t);
-      im.exports.push_back({std::string(g.first), g.second.t->addr, s == slotof.end() ? nullptr : (uint64_t *)(region.mem + slotdata + 8 * (size_t)s->second), g.second.tls});
+      im.exports.push_back({std::string(g.first), g.second.t->addr, s == slotof.end() ? nullptr : (uint64_t *)(region.mem + slotdata + 8 * (size_t)s->second), g.second.tls,
+                            s == slotof.end() ? 0 : bodies.at(g.second.t), objs[g.second.obj].o->unit});
     }
     im.uses = std::move(uses);
   }

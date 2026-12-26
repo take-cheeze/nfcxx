@@ -390,6 +390,7 @@ struct Scan {
   std::vector<Item> items;
   std::unordered_set<std::string_view> names;   // of what is defined
   std::unordered_set<std::string_view> exported;   // of those the exported functions
+  std::unordered_map<std::string_view, size_t> functions;   // where in items each function is
 };
 void scan(std::string_view t, Scan &s) {
   const char *p = t.data(), *const e = p + t.size();
@@ -420,6 +421,7 @@ void scan(std::string_view t, Scan &s) {
     const char *at = p;
     Item::Kind k = Item::Common;
     bool exported = false;
+    std::string_view function;
     for (;;) {
       blanks();
       if (p < e && *p == '"') {   // a section's name or flags
@@ -449,6 +451,7 @@ void scan(std::string_view t, Scan &s) {
           else word();
           s.names.insert({b, (size_t)(p - b)});
           if (exported && k == Item::Function) s.exported.insert({b, (size_t)(p - b)});
+          if (k == Item::Function) function = {b, (size_t)(p - b)};
         }
         if (k == Item::Function) {   // its last line begins with }
           // (memchr: the C library's memmem takes several times as long for two bytes)
@@ -472,6 +475,7 @@ void scan(std::string_view t, Scan &s) {
       }
       break;
     }
+    if (!function.empty()) s.functions.emplace(function, s.items.size());
     s.items.push_back({k, {at, (size_t)(p - at)}});
   }
 }
@@ -483,34 +487,39 @@ struct Part {
   Object o;
 };
 
-void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
+// The way of a unit's functions to an object: the passes, the assembly and the assembler.
+struct Maker {
+  const Unit &u;
   cg::Module m;
   cg::Input in;
   cg::Pool pool;
   std::string code, out, records;
   std::vector<std::string> refs;
-  std::vector<char> known;   // by symbol: 1 of the unit, 2 not
   int labels = 0;
   bool vectors = false;
-  options(m.opt);
-  code.reserve(1 << 16);
+  size_t functions = 0;
   // Each stage goes over a batch of functions before the next one starts: the processor's caches keep a stage's code (it is a tenth faster).
-  constexpr size_t Batch = 48;
+  static constexpr size_t Batch = 48;
   struct One {
     const char *at;
     cg::Fn f;
     cg::MFn mf;
   };
   std::vector<One> b;
-  b.reserve(Batch + 1);   // (an MFn has the address of its Fn)
-  auto each = [&](auto stage) {
+
+  explicit Maker(const Unit &unit) : u(unit) {
+    options(m.opt);
+    code.reserve(1 << 16);
+    b.reserve(Batch + 1);   // (an MFn has the address of its Fn)
+  }
+  template <class F> void each(F stage) {
     for (One &x : b) try {
         stage(x);
       } catch (const cg::Error &e) {
         throw Failed(place(u, e.at ? e.at : x.at) + "$" + x.f.name + ": " + e.why);
       }
-  };
-  auto finish = [&] {
+  }
+  void finish() {
     each([&](One &x) {
       cg::build_cfg(x.f);
       cg::make_ssa(x.f);
@@ -524,55 +533,177 @@ void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
       cg::allocate(x.mf);
     });
     each([&](One &x) { cg::emit(m, x.mf, code, labels, refs); });
-    p.functions += b.size();
+    functions += b.size();
     b.clear();
-  };
-  for (size_t k = 0; k < p.to; k++) {
-    if (k < p.from && s.items[k].kind != Item::Common) continue;
-    in.text = s.items[k].text;
-    in.at = 0;
+  }
+  void add(const char *at, cg::Fn &&f) {
+    b.push_back({at, std::move(f), {}});
+    if (b.size() >= Batch) finish();
+  }
+  // The next function of the item TEXT, if there is one. Its data goes to the assembly.
+  bool next(std::string_view text, bool first, cg::Fn &f) {
+    if (first) in.text = text, in.at = 0;
     try {
-      for (cg::Fn f; cg::next_function(m, in, out, f);) {
-        // What the unit does not define may be anywhere: its address is in a slot. With cfg.slots an exported function of the unit is like that:
-        // its address is its stub's (load.cpp), which also a jump of a tail call has to go to (the assembler binds a jump to a name of its section).
-        known.resize(m.syms.size());
-        for (cg::Con &x : f.con) {
-          if (x.sym < 0) continue;
-          char &is = known[(size_t)x.sym];
-          if (!is) is = !s.names.count(m.syms[(size_t)x.sym]) || (cfg.slots && s.exported.count(m.syms[(size_t)x.sym])) ? 2 : 1;
-          x.ext = is == 2;
-        }
-        if (cfg.profile) profile(m, f, cfg, records);
-        if (cfg.slotcalls) slot_calls(m, f, s.exported);
-        b.push_back({in.fn, std::move(f), {}});
-        if (b.size() >= Batch) finish();
-      }
+      return cg::next_function(m, in, out, f);
     } catch (const cg::Error &e) {
       throw Failed(place(u, e.at ? e.at : in.text.data()) + e.why);
     }
   }
-  finish();
-  if (!records.empty()) {   // (data only: its assembly goes to OUT)
-    cg::Input more;
-    more.text = records;
-    try {
-      for (cg::Fn f; cg::next_function(m, more, out, f);) {}
-    } catch (const cg::Error &e) {
-      throw Failed(u.name + ": the profile's records: " + e.why);
+  std::string object() {
+    finish();
+    if (!records.empty()) {   // (data only: its assembly goes to OUT)
+      cg::Input more;
+      more.text = records;
+      try {
+        for (cg::Fn f; cg::next_function(m, more, out, f);) {}
+      } catch (const cg::Error &e) {
+        throw Failed(u.name + ": the profile's records: " + e.why);
+      }
+    }
+    cg::emit_pool(pool, code, m.opt);
+    std::string head;
+    if (vectors) head = ".option arch, +v\n";
+    for (size_t k = 0; k < in.files.size() && !m.opt.plain; k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
+    for (const std::string &r : refs) cg::emit_ref(r, code, m.opt);
+    if (!head.empty()) out.insert(0, head);
+    out += code;
+    code = std::string();
+    if (const char *d = getenv("PATHB_JIT_DUMP"); d && *d) fprintf(stderr, "%s", out.c_str());
+    return elf_of(assemble(out, u.name, false));
+  }
+};
+
+void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
+  Maker k(u);
+  std::vector<char> known;   // by symbol: 1 of the unit, 2 not
+  for (size_t n = 0; n < p.to; n++) {
+    if (n < p.from && s.items[n].kind != Item::Common) continue;
+    bool first = true;
+    for (cg::Fn f; k.next(s.items[n].text, first, f); first = false) {
+      // What the unit does not define may be anywhere: its address is in a slot. With cfg.slots an exported function of the unit is like that:
+      // its address is its stub's (load.cpp), which also a jump of a tail call has to go to (the assembler binds a jump to a name of its section).
+      known.resize(k.m.syms.size());
+      for (cg::Con &x : f.con) {
+        if (x.sym < 0) continue;
+        char &is = known[(size_t)x.sym];
+        if (!is) is = !s.names.count(k.m.syms[(size_t)x.sym]) || (cfg.slots && s.exported.count(k.m.syms[(size_t)x.sym])) ? 2 : 1;
+        x.ext = is == 2;
+      }
+      if (cfg.profile) profile(k.m, f, cfg, k.records);
+      if (cfg.slotcalls) slot_calls(k.m, f, s.exported);
+      k.add(k.in.fn, std::move(f));
     }
   }
-  cg::emit_pool(pool, code, m.opt);
-  std::string head;
-  if (vectors) head = ".option arch, +v\n";
-  for (size_t k = 0; k < in.files.size() && !m.opt.plain; k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
-  for (const std::string &r : refs) cg::emit_ref(r, code, m.opt);
-  if (!head.empty()) out.insert(0, head);
-  out += code;
-  code = std::string();
   p.o.unit = p.unit;
-  if (const char *d = getenv("PATHB_JIT_DUMP"); d && *d) fprintf(stderr, "%s", out.c_str());
-  p.o.elf = elf_of(assemble(out, u.name, false));
+  p.o.elf = k.object();
+  p.functions = k.functions;
 }
+
+}  // namespace
+
+// ---- a function again, with what ran (pathb_jit_tier; inline.cpp has the two changes)
+
+Object tier(const Unit &u, Tier &t, const Config &cfg) {
+  Scan s;
+  scan(u.text, s);
+  Maker k(u);
+  for (const Item &i : s.items)
+    if (i.kind == Item::Common) {
+      bool first = true;
+      for (cg::Fn none; k.next(i.text, first, none); first = false) {}
+    }
+  // A function of the unit by the name that its symbol has, or as the IL spells it.
+  auto item = [&](const std::string &name) {
+    auto it = s.functions.find(name);
+    if (it == s.functions.end()) it = s.functions.find("\"" + name + "\"");
+    return it;
+  };
+  // Everything that the function names is another unit's here: the loader finds it in the function's unit first.
+  auto read = [&](size_t at, cg::Fn &f) {
+    if (!k.next(s.items[at].text, true, f)) return false;
+    for (cg::Con &x : f.con) x.ext = x.sym >= 0;
+    return true;
+  };
+  const auto self = item(t.function);
+  cg::Fn hot;
+  if (self == s.functions.end() || !read(self->second, hot) || !hot.exported) throw Failed(u.name + ": no exported function " + t.function);
+  const cg::Fn first = hot;
+  const bool selfok = inline_callee(k.m, first) && inline_size(first) <= t.size;
+  std::unordered_map<size_t, std::unique_ptr<cg::Fn>> read_;   // by item; null: not one to inline
+  auto symbol = [](const std::string &n) { return n.size() > 1 && n[0] == '"' ? n.substr(1, n.size() - 2) : n; };
+  auto callee = [&](size_t at) -> const cg::Fn * {
+    if (at == self->second) return selfok ? &first : nullptr;
+    auto [it, fresh] = read_.emplace(at, nullptr);
+    if (fresh) {
+      auto f = std::make_unique<cg::Fn>();
+      // (an exported function may have got other code since, or be one that another unit's definition stands for)
+      if (read(at, *f) && (!f->exported || t.current.count(symbol(f->name))) && inline_callee(k.m, *f) && inline_size(*f) <= t.size) it->second = std::move(f);
+    }
+    return it->second.get();
+  };
+  size_t grown = 0;
+  const size_t most = 16 * t.size;
+  auto put = [&](int32_t b, size_t n, size_t at, const cg::Fn &c, std::vector<std::pair<int32_t, int32_t>> *made) {
+    int32_t from = 0, to = 0;
+    if (grown + inline_size(c) > most || !inline_call(hot, b, n, c, &from, &to)) return false;
+    grown += inline_size(c);
+    t.calls++;
+    if (c.exported && at != self->second) {
+      std::string name = symbol(c.name);
+      if (std::find(t.inlined.begin(), t.inlined.end(), name) == t.inlined.end()) t.inlined.push_back(std::move(name));
+    }
+    if (made) made->emplace_back(from, to);
+    return true;
+  };
+  // the calls of a temporary that the profile saw one callee of, in the profile's order; the last first, as a change leaves what is before it
+  struct Site {
+    int32_t b;
+    size_t n, at;
+  };
+  std::vector<Site> sites;
+  for (size_t b = 0, n = 0; b < hot.blk.size(); b++)
+    for (size_t i = 0; i < hot.blk[b].ins.size(); i++)
+      if (hot.blk[b].ins[i].op == cg::Call && hot.blk[b].ins[i].a > 0 && n < (size_t)MaxSites) {
+        if (n < t.sites.size() && !t.sites[n].empty())
+          if (const auto it = item(t.sites[n]); it != s.functions.end() && callee(it->second)) sites.push_back({(int32_t)b, i, it->second});
+        n++;
+      }
+  for (size_t x = sites.size(); x-- > 0;) {
+    const cg::Fn &c = *callee(sites[x].at);
+    cg::Con target;
+    target.sym = k.m.sym(c.name), target.ext = true;
+    const cg::Ref r = hot.addcon(target);
+    // (first whether the call passes what the callee takes: a test with the same call behind it gains nothing)
+    cg::Fn probe = hot;
+    if (grown + inline_size(c) > most || !inline_call(probe, sites[x].b, sites[x].n, c, nullptr, nullptr)) continue;
+    const int32_t direct = guard_call(hot, sites[x].b, sites[x].n, r);
+    if (direct >= 0 && put(direct, 0, sites[x].at, c, nullptr)) t.guards++, t.calls--;
+  }
+  // the calls of the unit's functions, and then those in what that brought
+  std::vector<std::pair<int32_t, int32_t>> where{{0, (int32_t)hot.blk.size()}}, next;
+  for (int depth = 0; depth < 2; depth++) {
+    sites.clear();
+    for (const auto &w : where)
+      for (int32_t b = w.first; b < w.second; b++)
+        for (size_t i = 0; i < hot.blk[(size_t)b].ins.size(); i++) {
+          const cg::Ins &x = hot.blk[(size_t)b].ins[i];
+          if (x.op != cg::Call || x.a >= 0 || hot.con[(size_t)~x.a].sym < 0 || hot.con[(size_t)~x.a].v) continue;
+          if (const auto it = s.functions.find(k.m.syms[(size_t)hot.con[(size_t)~x.a].sym]); it != s.functions.end() && callee(it->second))
+            sites.push_back({b, i, it->second});
+        }
+    next.clear();
+    for (size_t x = sites.size(); x-- > 0;) put(sites[x].b, sites[x].n, sites[x].at, *callee(sites[x].at), &next);
+    where.swap(next);
+  }
+  redefine(hot);
+  if (cfg.slotcalls) slot_calls(k.m, hot, s.exported);
+  k.add(s.items[self->second].text.data(), std::move(hot));
+  Object o;
+  o.elf = k.object();
+  return o;
+}
+
+namespace {
 
 int processors() {
 #if defined __APPLE__
