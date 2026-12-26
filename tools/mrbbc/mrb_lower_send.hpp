@@ -211,6 +211,13 @@ const SendRow kSendRows[] = {
     {"pack", 0, 1, 1, "mrbbc_pack", "rr1", 0, ' '},
     {"unpack", 0, 1, 1, "mrbbc_unpack", "rr1", 0, ' '},
     {"unpack1", 0, 1, 1, "mrbbc_unpack1", "rr1", 0, ' '},
+    // PACKED_STRUCT: the bytes of a Struct.packed instance's members, and an instance of the class made from a String's bytes
+    {"to_bytes", 0, 0, 0, "mrbbc_packed_bytes", "rr", 0, ' '},
+    {"from_bytes", 0, 1, 2, "mrbbc_packed_from", "rvC", 0, ' ', "pk"},
+    // a view over a frozen String's bytes, and an array of records in one buffer
+    {"view", 0, 1, 2, "mrbbc_packed_view", "rvC", 0, ' ', "pk"},
+    {"array", 0, 1, 1, "mrbbc_packed_array", "rr1", 0, ' '},
+    {"array_from", 0, 1, 3, "mrbbc_packed_array_from", "rvC", 0, ' ', "pk"},
     // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
     {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},
     {"call", 0, 0, 15, "mrbbc_blk_call", "rvC", 0, ' ', "b"},
@@ -540,6 +547,44 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // PACKED_ELEM: the receiver is still the packed array and the index when the flag is set (emit_packed_elem): the member read
+  // from the record, or, where the bytes alone do not do, the view made now, and the send as it is
+  if (c.elem_pc == in.pc) {
+    c.elem_pc = SIZE_MAX;
+    const std::string done = done_label(c);
+    c.line("(if " + c.elem_flag + " (then");
+    emit_packed_direct(c, sh, c.elem_m, c.reg(a), "", "", c.fret_acc && c.fret_name == name && flt_inline(), done, c.elem_rec);
+    if (sh.packed_acc.at(c.elem_m).kind / 2 == 3) c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(a) + "))");  // (a 64-bit one's Bignum)
+    c.line("))");
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "e", closed_blk);
+    c.line("(label " + done + ")");
+    return;
+  }
+  // PACKED_STRUCT: Struct.packed of literal members and types (packed_names): the Struct class and each member's reader and
+  // writer, as Struct.new's, then each member's type (mrbbc_struct_pack), which makes the class's instances keep it as bytes
+  if (const auto pk = sh.struct_packed.find({&c.irep, in.pc}); pk != sh.struct_packed.end() && name == "packed") {
+    c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
+    const auto &members = sh.struct_sites.at({&c.irep, in.pc});
+    for (std::size_t m = 0; m < members.size(); ++m) {
+      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(members[m])) + " " +
+             sym_cstr(sh, std::get<0>(members[m]) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(members[m])) + " (const long " +
+             num(std::get<1>(members[m])) + ") (const long " + num(std::get<2>(members[m])) + ")))");
+      c.line("(eval (call void &\"mrbbc_struct_pack\" " + c.reg(a) + " (const int " + num(pk->second[m]) + ")))");
+    }
+    if (ivar_direct_on()) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr unsigned_char) (offset @\"mrbbc_pkcls\" " +
+             std::to_string(sh.packed_index.at({&c.irep, in.pc}) * g_pointer_bytes) + "))");
+      c.line("(eval (call void &\"mrbbc_struct_pack_cell\" " + c.reg(a) + " " + p + "))");
+    }
+    return;
+  }
+  // (any other call of a `packed` the program does not define: the members and their types must be known here, as the
+  // accessors and the layout are made from them)
+  if (name == "packed" && sh.defined.count(name) == 0) {
+    throw Refused("refused: " + std::string(in.name) + " of method 'packed' takes literal `member: :type` keywords on the constant "
+                  "Struct, the types u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (pc " + std::to_string(in.pc) + ")");
+  }
   // NIL_SPLIT: the facts give the receiver as nil or a value of one kind (an instance variable before its first store, a
   // result that may be nil). One test of nil, then the send as the kind alone lowers it; nil takes the send as it was.
   if (c.send_maybe != kTyNone && c.site_facts != nullptr && mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 &&
@@ -797,6 +842,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
       emit_arm(m, classes, sfx, true);
       g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
+  // PACKED_DIRECT: a member of a Struct.packed class: the receiver's class word tested for the class each site made, then the
+  // bytes in place. A receiver of another class, or an access the bytes alone do not do, takes the send as it was.
+  if (guard_site && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
+      (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
+    if (const std::vector<int> arms = packed_guard_arms(sh, name, n); !arms.empty()) {
+      const std::string word = obj_cls_word(c, c.reg(a)), done = done_label(c);
+      for (const int m : arms) {
+        const std::string p = c.fresh(), w = c.fresh(), eq = c.fresh();
+        c.line("(let " + p + " (ptr long) (offset @\"mrbbc_pkcls\" " + std::to_string(sh.packed_acc.at(m).site * g_pointer_bytes) + "))");
+        c.line("(let " + w + " long (load long " + p + "))");
+        c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+        c.line("(if " + eq + " (then");
+        esc_send_hook(c, "", name, a, n, m);
+        emit_packed_direct(c, sh, m, c.reg(a), c.reg(a), n == 1 ? c.reg(a + 1) : "", c.fret_acc && c.fret_name == name && flt_inline(), done);
+        c.line("))");
+      }
+      c.packed_tested = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "k", closed_blk);
+      c.packed_tested = false;
+      c.line("(label " + done + ")");
       return;
     }
   }
@@ -1779,7 +1847,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
   } else if (row != nullptr) {
+    // String#setbyte inline (emit_str_setbyte), as mrbbc_str_setbyte itself answers it
+    std::string done;
+    if (name == "setbyte" && !g_compact && ary_index_inline()) {
+      done = done_label(c);
+      emit_str_setbyte(c, c.reg(a), c.reg(a), c.reg(a + 1), c.reg(a + 2), done);
+    }
     emit_send_call(c, sh, site, row->call);
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (unbind_call) {
     emit_send_call(c, sh, site, {"mrbbc_method_unbind", "rr", 0, ' '});
   } else if (bind_call1) {
