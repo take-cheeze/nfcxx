@@ -1619,6 +1619,14 @@ void mrbbc_struct_pack(const MV *cls, int kind);
  * String at the offset (0 without one); ArgumentError when the String is shorter. initialize does not run. */
 void mrbbc_packed_bytes(MV *dst, const MV *recv);
 void mrbbc_packed_from(MV *dst, MV *argv, long argc);
+/* dst = argv[0].view(argv[1][, argv[2]]): a frozen instance of the packed class whose members are the bytes of the frozen
+ * String at the offset, not copied; it keeps the String.
+ * dst = cls.array(n): a packed array of n zeroed records of the class in one buffer, whose elements are views of it.
+ * dst = argv[0].array_from(argv[1][, argv[2][, argv[3]]]): the same of argv[3] records (all that fit without one) copied from
+ * the String at the offset. */
+void mrbbc_packed_view(MV *dst, MV *argv, long argc);
+void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n);
+void mrbbc_packed_array_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */

@@ -163,3 +163,5 @@ core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#
 packed_struct, packed_struct_mixed and rterr/packed_struct_ivar_set use `Struct.packed`, an extension of mrbbc no Ruby has
 (docs/notes/mrbbc-packed-struct.md): the two value programs are CRuby's run with `tools/mrbbc/packed_struct.rb` loaded (its
 definition of the method), and the error is the closed world's NotImplementedError.
+packed_struct_array and packed_struct_array_mixed (its arrays and views) are CRuby's run with the same file loaded, and so are
+the errors of rterr/packed_struct_view_set, rterr/packed_struct_view_unfrozen and rterr/packed_struct_array_other.

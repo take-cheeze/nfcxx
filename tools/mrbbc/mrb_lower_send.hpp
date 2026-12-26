@@ -212,6 +212,10 @@ const SendRow kSendRows[] = {
     // PACKED_STRUCT: the bytes of a Struct.packed instance's members, and an instance of the class made from a String's bytes
     {"to_bytes", 0, 0, 0, "mrbbc_packed_bytes", "rr", 0, ' '},
     {"from_bytes", 0, 1, 2, "mrbbc_packed_from", "rvC", 0, ' ', "pk"},
+    // a view over a frozen String's bytes, and an array of records in one buffer
+    {"view", 0, 1, 2, "mrbbc_packed_view", "rvC", 0, ' ', "pk"},
+    {"array", 0, 1, 1, "mrbbc_packed_array", "rr1", 0, ' '},
+    {"array_from", 0, 1, 3, "mrbbc_packed_array_from", "rvC", 0, ' ', "pk"},
     // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
     {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},
     {"call", 0, 0, 15, "mrbbc_blk_call", "rvC", 0, ' ', "b"},
