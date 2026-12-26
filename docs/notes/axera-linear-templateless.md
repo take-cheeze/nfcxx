@@ -2,32 +2,42 @@
 
 Every emitter under `tools/axera` so far starts from a Pulsar2 build of the same shape and rewrites values in
 it. `linear_gen.build_model(w, s_x, zp_x, s_y, zp_y)` writes the whole compiled model of
-`y = MatMul(x [1, k], w [k, n])` from the weights and the calibration: the five engine queues, `npu_params`,
+`y = MatMul(x [rows, k], w [k, n])` from the weights and the calibration: the five engine queues, `npu_params`,
 the MCode blob and the model wrapper. It reads no Pulsar2 output.
 
 - Code: `tools/axera/linear_gen.py` (the generator), `tools/axera/linear_sweep.py` (native builds and the
   test fixture).
 - Tests (no Docker, no device): `tools/axera/tests/test_axera_linear_gen.py`, against
-  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 160 native builds, 87 KB).
+  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 185 native builds).
 - Everything was learned by comparing native builds (Pulsar2 7.0-lite, AX650, NPU1, MinMax) and by running
   generated models on the card. Nothing comes from Pulsar2's code.
 
 ## Result
 
-Range: 577 <= k <= 16384 (checked up to 10240), any n; one row, 8-bit weights, NPU1.
+Range: 577 <= k <= 16384 (checked up to 10240), n up to 262144 (checked up to 10240 on the card), 1 to 128 rows,
+8-bit weights, one core (NPU1).
 
-| native builds | count | queues equal | equal but the delays | own schedule |
-| --- | --- | --- | --- | --- |
-| one input segment (k <= 1152), weights fit the region | 123 | 123 | | |
-| several segments, weights fit | 27 | 5 | 14 | 8 |
-| weights larger than the region (about 3.1 MB) | 10 | | | 10 |
+| native builds | rows | count | queues equal | equal but the delays | own schedule |
+| --- | --- | --- | --- | --- | --- |
+| one input segment (k <= 1152), weights fit the region | 1 | 123 | 123 | | |
+| | 2-128 | 13 | 12 | | 1 |
+| several segments, weights fit | 1 | 27 | 5 | 14 | 8 |
+| | 12-128 | 4 | 1 | 1 | 2 |
+| weights larger than the region (about 3.1 MB) | 1 | 11 | | | 11 |
+| | 32-128 | 7 | | | 7 |
 
-- `npu_params`, the wrapper and the blob's fields equal Pulsar2's in all 160; 35 files are byte-identical.
-- On an AX8850, 22 of these shapes were run against the native build of the same weights and calibration, four
-  inputs each: every output is bit-identical. They cover every row of the table, up to 2560 x 10240 and
-  10240 x 2560.
-- Speed, generated against native (min of 20 runs, two rounds): 2560 x 10240 1.47-1.48 ms against
-  1.47-1.48 ms; 10240 x 2560 1.42-1.44 ms against 1.43-1.46 ms.
+- The weight table equals Pulsar2's in all 185; 40 files are byte-identical.
+- On an AX8850, 40 of these shapes (22 with one row, 18 with more) were run against the native build of the same
+  weights and calibration, two or four inputs each: every output is bit-identical.
+- Speed, generated against native (min of 10 or 20 runs, two rounds), PLaMo's MLP sizes:
+
+| rows x k x n | generated ms | native ms |
+| --- | --- | --- |
+| 1 x 2560 x 10240 | 1.47-1.48 | 1.47-1.48 |
+| 64 x 2560 x 10240 | 2.28-2.30 | 2.28-2.29 |
+| 64 x 10240 x 2560 | 2.31-2.38 | 2.33-2.34 |
+| 128 x 10240 x 2560 | 3.57-3.58 | 3.66-3.68 |
+
 - Six generated shapes without a native build are within 0.9% to 1.3% rms of the float product on the card.
 
 The one-segment files that are not byte-identical decode to the same records. They differ in LZ77 choices of
@@ -94,6 +104,16 @@ writes the outputs.
 Pulsar2 orders these jobs by a cycle model: often chunk by chunk, for some shapes the first segments of many
 chunks ahead of the rest (1280 x 768). The generator always goes chunk by chunk.
 
+## Several rows
+
+A matrix job computes 32 outputs for all rows at once, so the number of jobs does not depend on the rows. The size
+fields grow with the rows, the row strides of `x`, `y` and the sums are set, and a chunk's sums take 128 bytes a row.
+
+`x` or `y` of more than 65536 elements is converted in four jobs. Their byte offsets follow the weights in
+`npu_params`, one PARAM job loads them, and conversion `j` reads word `j`. Rows whose width is not a multiple of 32
+are padded in the 8-bit buffer and converted row by row. Pulsar2 uses 8 or 16 jobs for the largest tensors and
+copies a split `y` once more inside the memory; the generator does neither.
+
 ## Weights larger than the region
 
 The generator uses its own layout: `x` and a large `y` first, then a ring of slots, each for one chunk pair. A
@@ -117,8 +137,7 @@ makes it fail.
 ## Limits
 
 - `k <= 576` uses other weight layouts (64-output tiles, plain bytes); not generated.
-- One row, 8-bit weights, NPU1. The 32-row and 64-row PLaMo layers are fused graphs with a cache on three
-  cores, not this program.
+- 8-bit weights, NPU1. The PLaMo layers are fused graphs with a cache on three cores, not this program.
 - Other calibrations than MinMax over uniform weights were not built; the calibration only enters as four
   numbers (two lanes, two zero points) and the requantization table.
 - No shape above 10240 inputs or 10240 outputs was run on the card.

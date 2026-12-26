@@ -33,34 +33,42 @@ CAL = ("s_x", "zp_x", "s_y", "zp_y")
 
 
 def _id(e):
-    return f"k{e['k']}n{e['n']}s{e['seed']}"
+    return f"r{e['rows']}k{e['k']}n{e['n']}s{e['seed']}"
 
 
 def test_fixture_covers_the_range():
     assert min(e["k"] for e in NATIVES) == 577 and max(e["k"] for e in NATIVES) == 10240
     # one segment and weights that fit: the model is Pulsar2's
     for e in NATIVES:
-        p = lg.Plan(e["k"], e["n"])
-        if p.S == 1 and not p.ring:
+        p = lg.Plan(e["k"], e["n"], e["rows"])
+        if p.S == 1 and not p.ring and e["rows"] <= 64:
             assert e["match"] == "equal", _id(e)
     assert {e["match"] for e in NATIVES} == {"equal", "no_delay", "own"}
-    one = [e for e in EQUAL if e["k"] <= 1152]
-    assert any(e["k"] % 32 for e in one) and any(e["n"] % 32 for e in one)
-    assert any(-(-e["n"] // 32) % 2 for e in one) and any(e["n"] <= 32 for e in one)
+    assert {2, 3, 4, 5, 7, 8, 12, 16, 24, 32, 64, 96, 128} <= {
+        e["rows"] for e in NATIVES
+    }
+    # Pulsar2 orders the conversion jobs differently here, or uses more of them
+    other = {(e["rows"], e["k"], e["n"]) for e in NATIVES if not e["same_data"]}
+    assert other == {
+        *((96, 768, 96), (128, 1024, 2560), (128, 2560, 640)),
+        *((64, 2560, 10240), (64, 10240, 2560), (128, 10240, 2560)),
+    }
 
 
 @pytest.mark.parametrize("e", NATIVES, ids=_id)
 def test_generated_model_against_the_native_build(e):
     if e["k"] * e["n"] > 8_000_000:
         # the weight table alone takes seconds: queues and layout only
-        q = lg.queues(e["k"], e["n"], 1, e["zp_x"], 1, e["zp_y"])
+        q = lg.queues(e["k"], e["n"], 1, e["zp_x"], 1, e["zp_y"], rows=e["rows"])
         assert all(len(r) % 4 == 0 for r in q)
         return
     w = ls.weights(e["k"], e["n"], e["seed"])
     table = e["slot_table"] if e["match"] != "own" else None
-    d = ls.describe(lg.build_model(w, *(e[c] for c in CAL), slot_table=table))
-    for field in ("params", "rest", "blob"):
-        assert d[field] == e[field], field
+    cal = [e[c] for c in CAL]
+    d = ls.describe(lg.build_model(w, *cal, slot_table=table, rows=e["rows"]))
+    if e["same_data"]:
+        for field in ("params", "rest", "blob"):
+            assert d[field] == e[field], field
     if e["match"] == "equal":
         assert d["segs"] == e["segs"]
     if e["match"] == "no_delay":
@@ -69,12 +77,12 @@ def test_generated_model_against_the_native_build(e):
         assert d["file"] == e["file"]
 
 
-def _run(k, n, priority):
+def _run(k, n, priority, rows=1):
     """Run the queues' waits, signals and launches with one engine order.
     A weight load must find the weights of its own chunk in the region, every
     output chunk must be written once from all of its segments."""
-    p = lg.Plan(k, n)
-    qs = lg.queues(k, n, 1, 128, 1, 128)
+    p = lg.Plan(k, n, rows)
+    qs = lg.queues(k, n, 1, 128, 1, 128, rows=rows)
     pos, regs = [0] * 5, [{} for _ in range(5)]
     signals, region, done = set(), {}, {}
     jobs = {0: [], 1: []}  # weight loads of each matrix engine: (chunk, segment)
@@ -127,8 +135,22 @@ def _run(k, n, priority):
 @pytest.mark.parametrize(
     "priority", [(3, 4, 0, 1, 2), (4, 3, 1, 0, 2), (2, 0, 1, 3, 4), (4, 1, 2, 3, 0)]
 )
-def test_no_weights_are_overwritten_and_no_engine_hangs(k, n, priority):
-    _run(k, n, priority)
+@pytest.mark.parametrize("rows", [1, 64])
+def test_no_weights_are_overwritten_and_no_engine_hangs(k, n, priority, rows):
+    _run(k, n, priority, rows)
+
+
+@pytest.mark.parametrize("width", [64, 100, 768, 1000, 2560, 10240, 60000])
+@pytest.mark.parametrize("rows", [1, 3, 32, 97, 128])
+def test_conversion_jobs_cover_the_tensor_once(width, rows):
+    """Every element is converted by one job, no run is over the limit."""
+    jobs = lg.io_jobs(width, rows)
+    seen = np.zeros(width * rows, np.int8)
+    for first, run, count in jobs:
+        assert run <= lg.IO_JOB
+        assert count == 1 or run == width
+        seen[first : first + run * count] += 1
+    assert (seen == 1).all() and len(jobs) <= 4
 
 
 def test_a_missing_reuse_wait_is_caught(monkeypatch):
@@ -143,20 +165,26 @@ def test_a_missing_reuse_wait_is_caught(monkeypatch):
         _run(1024, 3072, (3, 4, 0, 1, 2))
 
 
-def test_buffers_do_not_overlap():
-    for k, n in [(1024, 3072), (2560, 10240), (1280, 2048), (10240, 2560), (1150, 33)]:
-        p = lg.Plan(k, n)
-        spans = {(v, v + p.seg_len[key[2]]) for key, v in p.dst.items()}
-        spans |= {(v, v + 128) for v in p.acc.values()}
-        spans |= {(p.x, p.x + lg.r32(k)), (p.y, p.y + lg.r32(n))}
-        spans |= {(p.param_x, p.param_x + 32), (p.param_y, p.param_y + 32)}
-        spans = sorted(spans)
-        assert spans[-1][1] <= lg.SCRATCH_END
-        assert all(a[1] <= b[0] for a, b in pairwise(spans)), (k, n)
+@pytest.mark.parametrize("rows", [1, 3, 9, 32, 128])
+@pytest.mark.parametrize(
+    "k, n",
+    [(1024, 3072), (2560, 10240), (1280, 2048), (10240, 2560), (1150, 33), (777, 96)],
+)
+def test_buffers_do_not_overlap(k, n, rows):
+    p = lg.Plan(k, n, rows)
+    spans = {(v, v + p.seg_len[key[2]]) for key, v in p.dst.items()}
+    spans |= {(v, v + 128 * rows) for v in p.acc.values()}
+    spans |= {(p.x, p.x + lg.r32(k) * rows), (p.y, p.y + lg.r32(n) * rows)}
+    spans |= {(p.param_x, p.param_x + 32), (p.param_y, p.param_y + 32)}
+    spans = sorted(spans)
+    assert spans[-1][1] <= lg.SCRATCH_END
+    assert all(a[1] <= b[0] for a, b in pairwise(spans)), (k, n)
+    crossing = [s for s in spans if s[0] < lg.SCRATCH < s[1]]
+    assert not crossing
 
 
 def test_slot_table_order_is_the_only_free_choice():
-    e = next(e for e in EQUAL if (e["k"], e["n"]) == (768, 192))
+    e = next(e for e in EQUAL if (e["k"], e["n"], e["rows"]) == (768, 192, 1))
     w = ls.weights(768, 192, e["seed"])
     plain = ls.describe(lg.build_model(w, *(e[c] for c in CAL)))
     assert plain["segs"][1:] == e["segs"][1:]
@@ -167,7 +195,7 @@ def test_slot_table_order_is_the_only_free_choice():
 
 def test_a_changed_rule_is_caught(monkeypatch):
     """The comparison is not vacuous: one wrong register value changes a hash."""
-    e = next(e for e in EQUAL if (e["k"], e["n"]) == (768, 192))
+    e = next(e for e in EQUAL if (e["k"], e["n"], e["rows"]) == (768, 192, 1))
     w = ls.weights(768, 192, e["seed"])
     monkeypatch.setattr(lg, "SCRATCH", lg.SCRATCH + 32)
     d = ls.describe(lg.build_model(w, *(e[c] for c in CAL), slot_table=e["slot_table"]))
@@ -178,6 +206,12 @@ def test_a_changed_rule_is_caught(monkeypatch):
 def test_out_of_range_is_refused(k, n):
     with pytest.raises(ValueError, match="linear layer"):
         lg.Plan(k, n)
+
+
+@pytest.mark.parametrize("rows", [0, 129])
+def test_row_count_out_of_range_is_refused(rows):
+    with pytest.raises(ValueError, match="rows"):
+        lg.Plan(1024, 64, rows)
 
 
 def test_when_the_region_is_reused():
