@@ -56,7 +56,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   and the combined forms.
 - Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max`, also as `N::operator+`, and the program's own, on scalars, `_Complex`
   objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
-  ranges too), `linear`, `ordered`, `nowait`, `num_threads` (also `strict: N` with `message` and `severity`, and `A, B`), `if`, `allocate`, `apply` of the loop transformations, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads` (also `strict: N` with `message` and `severity`, and a list), `if`, `allocate`, `apply` of the loop transformations, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. libgomp gets the numbers of
   `device` and `if` (`ir_omp_device`), so `OMP_TARGET_OFFLOAD=mandatory` stops the programs that it stops with GCC. A scalar that no clause names is
   `firstprivate` in the region.
@@ -127,6 +127,11 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   `ir_omp_tile_run` turns its numbers round. Another directive for the first of the outer loops (`tile ... apply(grid: interchange)`) is the
   same as one written before the line (`under` of `ir_omp_dir`). The parts of a `split` are one loop, whose iterations are turned round in
   the parts that run backwards, so the body is there once.
+- `num_threads(A, B, C, ...)`: `A` is for the region, the others are for the regions inside, one for each level. libgomp has one number for each
+  task and a list only from `OMP_NUM_THREADS`, so `be/nfcxx_ompnest.c` keeps the rest of the list for each thread: the region is started with
+  `__nfcxx_omp_parallel_list`. It is a member of `libnfcxxld.a` of its own. Every other `parallel` refers to `__nfcxx_omp_parallel` weakly, and calls
+  it when the program has it, and `GOMP_parallel` when not. So a region in another file takes its number from the list too, but one
+  in between that GCC compiled does not take one off: the regions in it get the same number again.
 - `num_threads(strict: N)`: each thread compares the size of the team first; if it is another, thread 0 calls `GOMP_error` (or `GOMP_warning`)
   and the others wait for it. `taskgraph` is a `taskgroup` whose tasks are made each time, nothing is recorded. `threadset`,
   `replayable`, `transparent(omp_not_impex)` and `original(shared)` or `original(default)` in a reduction change nothing here
@@ -157,6 +162,12 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   that only the program knows is evaluated before the construct for `nowait` (`ir_omp_nowait`) and `nogroup`, and refused for the others. In a directive
   with `teams`, `target`, `distribute` or a task and another construct, the name stays on the clauses that make copies, which is refused: the copies
   would be made at another place. `priority` and `device_type(host)` of a target, `safesync` and `memscope` change nothing here.
+- The compound directives of OpenMP 6.0 (`parallel single`, `teams parallel for`, `target task`: 19.1) become one directive for each part before
+  the rest reads them (`nfcxx_omp_split`), whose clauses are those of 19.2. A variable that only an inner part copies is `shared` in the outer
+  one. The combinations that OpenMP had before stay one directive.
+- `task_iteration`: libgomp's `taskloop` has no dependences, so the loop becomes a `taskgroup` with one `task` for each iteration
+  (`nfcxx_omp_rewrite_iteration`). Its `if` makes the dependences an iterator of 1 or 0 values.
+- `scan init_complete`: the initialization phase is moved to the start of the input phase, the only one that uses its variables (`nfcxx_omp_part_scan`).
 - `reduction(original(private), OP : x)` on `for`, `sections` and `scope`: the threads add their copies to that of one thread, whose address
   `GOMP_single_copy_start` gives them, and then each adds that to its own `x` (`ir_omp_reduce_own`).
 - `default` and `defaultmap` with a category (`scalar`, `pointer`, `aggregate`) are only about these variables. `default` on `target` is `defaultmap`.
@@ -227,13 +238,36 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` that
   leaves loops out when another directive takes the fused loop, and `split` when another directive would take its loops. In `apply`, a directive
   that is more than `reverse`, `nothing` or a `tile` or `unroll` of one loop for another loop than the first of the outer ones.
-- `num_threads` with more than two numbers, or with a list and `strict`, `transparent` with another value than `omp_not_impex`, `reduction(original(private), ...)` on `loop` or with `nowait`, `dyn_groupprivate`,
+- `transparent` with another value than `omp_not_impex`, `reduction(original(private), ...)` on `loop` or with `nowait`, `dyn_groupprivate`,
   `flatten` and `workdistribute`.
+- `task_iteration` in a `taskloop` with `simd`, `lastprivate`, `num_tasks`, a `grainsize` other than 1, or over a range.
 - `induction` of an array section or element or of an array of objects that are more than their bytes, on `loop`, with `inscan`, and with
   another directive between it and its loop; in C, a `declare induction` in a block.
 - A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.
 - `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
+
+## What is left
+
+Parts of OpenMP 5.2 and 6.0 that are refused now and that a host could have. The approaches are ideas, not tried.
+
+- `transparent` tasks (6.0, 17.9.6) with another value than `omp_not_impex`: the tasks of one take part in the dependences of the tasks around
+  it. libgomp matches dependences only between the tasks of one parent, so this needs a table of its own, or a parent that waits.
+- `reduction(original(private), ...)` with `nowait` (the threads would have to meet after the loop anyway) and on `loop`.
+- Several `init` clauses on one `depobj`: one `depobj` directive for each.
+- `groupprivate` (6.0, 7.13), and `dyn_groupprivate`: a copy for each contention group. On the host that is a team of `teams`, or the program.
+- `begin declare variant` around conversion functions, virtual functions, constructors and destructors, and explicit specializations of members.
+- `induction` of array sections and elements, of arrays of objects that are more than their bytes, on `loop`, and in C a `declare induction` in
+  a block.
+- `task_iteration` with `num_tasks`, a `grainsize` other than 1, `lastprivate`, `simd`, or over a range. A task of several iterations would need
+  the dependences of all of them.
+- The names of constructs on the clauses that make copies, in a combined directive that stays one here (`target teams distribute private(teams: x)`):
+  `nfcxx_omp_split` could take these apart too.
+- `interop`: GCC 13's `omp.h` has no types for it. `flatten` and `workdistribute`.
+- `num_threads` with a list: a region between that GCC compiled does not take a number off (see above).
+
+Not OpenMP, but found on the way: `tests/rb-compile-path/run.sh pathb-ldrt` fails in all 15 cases. Its sandbox has no `scripts/state-dir.rb`, and its
+`oracle.sh` does not have what `scripts/pathb-ldrt.rb` does for `-static` (`static/libgcc_s.a`).
 
 ## GCC's own tests
 

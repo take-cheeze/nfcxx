@@ -1,0 +1,1 @@
+- Path B's OpenMP has the compound directives of OpenMP 6.0 (`parallel single`, `parallel scope`, `parallel single taskloop`, `parallel task`, `teams parallel for`, `target task` and the like), `task_iteration`, `scan init_complete`, and `if` on `teams`.

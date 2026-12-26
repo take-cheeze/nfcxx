@@ -1,0 +1,20 @@
+single 1 4
+single reduction 2 5
+scope 31
+task 18 5
+masked task 7
+taskloop simd 252 32
+parallel taskloop 66 11
+teams parallel for 45 27
+teams parallel 4
+teams if 1
+target teams parallel for 330
+target 6 6
+named 15 5
+default 5
+copies 8 1
+copyprivate 5
+single task 2
+array 1 7 5 10
+member 4 7
+template 66 7.5

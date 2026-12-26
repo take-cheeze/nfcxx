@@ -5207,11 +5207,13 @@ static int ir_omp_copyin(ir_omp_dir *o, char **from, int inside)
 
 static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n);
 
+enum { IR_OMP_LEVELS = 64 };
+
 /* in: the rest of a combined directive (parallel master ...), done inside, or NULL */
 static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
-  int teams = ir_omp_in_teams, k, strict = 0, warn = 0, inner = 0;
-  char *want = NULL, *next = NULL;
+  int teams = ir_omp_in_teams, k, strict = 0, warn = 0, inner = 0;      /* inner: the numbers for the regions inside (be/nfcxx_ompnest.c) */
+  char *want = NULL, *next[IR_OMP_LEVELS], *args;
   char *said = NULL;      /* num_threads(strict: N): the message when there are not so many */
   char *nth = ir_dup("(const unsigned_int 0)"), *c = NULL, *from[IR_OMP_COPYIN];
   ir_omp_clause *cl;
@@ -5225,14 +5227,16 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
       a += 2;
     }
     for (i = a; i < cl->b; i++) {
-      if (depth == 0 && strcmp(o->tok[i], ",") == 0) {      /* the number for the regions inside, which each thread sets for itself: libgomp has no list for more levels */
-        if (inner > 0 || strict) { ir_omp_refuse(o, strict ? "`num_threads(strict: ...)` with a list" : "`num_threads` with more than two numbers"); return; }
-        inner = i;
+      if (depth == 0 && strcmp(o->tok[i], ",") == 0) {
+        if (inner == IR_OMP_LEVELS) { ir_omp_refuse(o, "`num_threads` with so many numbers"); return; }
+        if (inner == 0) nth = ir_cv("unsigned_int", ir_omp_value(o, a, i)); else next[inner - 1] = ir_cv("long", ir_omp_value(o, a, i));
+        inner++;
+        a = i + 1;
       }
       depth += strchr("([{", o->tok[i][0]) != NULL ? 1 : strchr(")]}", o->tok[i][0]) != NULL ? -1 : 0;
     }
-    nth = want = ir_cv("unsigned_int", ir_omp_value(o, a, inner > 0 ? inner : cl->b));
-    if (inner > 0) next = ir_cv("int", ir_omp_value(o, inner + 1, cl->b));
+    if (inner == 0) nth = ir_cv("unsigned_int", ir_omp_value(o, a, cl->b)); else next[inner - 1] = ir_cv("long", ir_omp_value(o, a, cl->b));
+    want = nth;
   }
   if ((cl = ir_omp_find(o, "severity")) != NULL) {
     if (cl->a + 1 != cl->b || (strcmp(o->tok[cl->a], "warning") != 0 && strcmp(o->tok[cl->a], "fatal") != 0)) { ir_omp_refuse(o, "`severity` that is not `warning` or `fatal`"); return; }
@@ -5252,7 +5256,14 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
   k = ir_omp_copyin(o, from, 0);
   if (o->bad) return;
   ir_omp_find_sections(o);
-  out = ir_omp_open(o, "parallel", nth);
+  args = nth;
+  if (inner > 0) {
+    char *arr = ir_omp_longs("num_threads", inner);
+    int i;
+    for (i = 0; i < inner; i++) ir_emit(ir_fmt("(store long %s %s)", ir_omp_long_at(arr, i), next[i]));
+    args = ir_fmt("%s %s (const long %d)", nth, arr, inner);
+  }
+  out = ir_omp_open(o, "parallel", args);
   ir_omp_level++;
   ir_omp_in_teams = 2;
   ir_omp_push(&ctx, IR_OMP_C_PARALLEL);
@@ -5270,7 +5281,6 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
     ir_close(2);
     ir_depth = d;
   }
-  if (next != NULL) ir_omp_call("omp_set_num_threads", next);
   if (k > 0) {
     (void)ir_omp_copyin(o, from, 1);
     ir_omp_call("GOMP_barrier", "");
@@ -5863,17 +5873,25 @@ static void ir_omp_target_do(ir_omp_dir *o, const char *rest, a_statement_ptr s,
 
 static void ir_omp_teams(ir_omp_dir *o, const char *rest, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
-  char *num = ir_dup("(const unsigned_int 0)"), *limit = num;
+  char *num = ir_dup("(const unsigned_int 0)"), *limit = num, *yes;
   ir_omp_clause *cl;
   ir_omp_copy *mark = ir_omp_copies;
   int teams = ir_omp_in_teams, i, a;
   ir_omp_out out;
   ir_omp_ctx ctx;
-  if (rest == NULL) ir_omp_only(o, "|num_teams|thread_limit|default|private|firstprivate|shared|reduction|allocate|");
+  if (rest == NULL) ir_omp_only(o, "|num_teams|thread_limit|default|private|firstprivate|shared|reduction|allocate|if|");
   if ((cl = ir_omp_find(o, "num_teams")) != NULL) {
     for (a = i = cl->a; i < cl->b; i++) if (strcmp(o->tok[i], ":") == 0) a = i + 1;     /* num_teams(LOWER: UPPER) */
     num = ir_cv("unsigned_int", ir_omp_value(o, a, cl->b));
   }
+  for (i = 0; i < o->ncl; i++)      /* `if` that is false: one team */
+    if (strcmp(o->cl[i].name, "if") == 0 && (rest == NULL || strcmp(o->tok[o->cl[i].a], "teams") == 0) && ir_omp_if(o, "teams", &yes)) {
+      char *v = ir_temp(integer_type((an_integer_kind)ik_unsigned_int)).s;
+      ir_emit(ir_fmt("(store unsigned_int %s %s)", v, num));
+      ir_emit(ir_fmt("(if %s (then) (else (store unsigned_int %s (const unsigned_int 1))))", yes, v));
+      num = ir_let("unsigned_int", ir_fmt("(load unsigned_int %s)", v));
+      break;
+    }
   if ((cl = ir_omp_find(o, "thread_limit")) != NULL) limit = ir_cv("unsigned_int", ir_omp_value(o, cl->a, cl->b));
   if (o->bad) return;
   ir_omp_find_sections(o);
