@@ -27,8 +27,10 @@
 // while the interpreter runs would corrupt it.
 #include <algorithm>
 #include <climits>
+#include <csetjmp>
 #include <csignal>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +43,7 @@
 #include <vector>
 
 #include "../eval/nfceval_build.hpp"
+#include "../eval/nfceval_jit.hpp"
 #include "nfcast_impl.hpp"
 #include "nfcast_jit.hpp"
 #include "nfcast_jitprof.hpp"
@@ -48,6 +51,7 @@
 namespace nfcast {
 
 namespace bld = nfceval::build;
+namespace pjit = nfceval::jit;  // pathb-jit, as nfceval loads it (TierOptions::Jit)
 
 namespace {
 
@@ -89,7 +93,10 @@ bool tier_counts() {
 // truth (`a and 5` with a boolean a): it may be a condition but not stored, passed or returned. Y_N: a number that is an integer or
 // a float, which the value itself says (an nfcr_N of nfcast_tier_rt.h); a variable that gets both kinds is one, and so is what
 // arithmetic makes of one and an integer.
-enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N };
+// Y_T: a table (its Table*, as a word), in a parameter, a live local of a loop that is taken over, an upvalue or a global. The only
+// things compiled code does with one are to read an element of its array part (IExpr::Index) and to pass it to another function of
+// the unit; it is never assigned, returned, compared or given to a native.
+enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N, Y_T };
 
 const char* ty_c(Ty t) {
   switch (t) {
@@ -97,6 +104,7 @@ const char* ty_c(Ty t) {
     case Y_F: return "double";
     case Y_N: return "nfcr_N";
     case Y_V: return "void";
+    case Y_T: return "nfcr_i64";
     default: return "int";
   }
 }
@@ -109,6 +117,7 @@ char ty_ch(Ty t) {
     case Y_V: return 'v';
     case Y_Q: return 'q';
     case Y_N: return 'n';
+    case Y_T: return 't';
     default: return '?';
   }
 }
@@ -134,6 +143,7 @@ Ty ty_of_tag(Tag t) {
     case T_FLT: return Y_F;
     case T_TRUE:
     case T_FALSE: return Y_B;
+    case T_TAB: return Y_T;
     default: return Y_UNK;
   }
 }
@@ -146,12 +156,37 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
   return s;
 }
 
+// The layout of the interpreter's Table and Value as compiled code reads them (IExpr::Index): the offsets of Table::arr and
+// Table::asize, taken from the addresses of the fields in a probe object, and a Value of 16 bytes with its tag (a byte) first and
+// its payload at 8. A build that lays them out otherwise does not lower table elements.
+struct TableLayout {
+  long arr, asize;
+  bool ok;
+};
+const TableLayout& table_layout() {
+  static const TableLayout L = [] {
+    alignas(Table) static unsigned char tm[sizeof(Table)];
+    Table* t = reinterpret_cast<Table*>(tm);
+    alignas(Value) static unsigned char vm[sizeof(Value)];
+    Value* v = reinterpret_cast<Value*>(vm);
+    TableLayout l;
+    l.arr = static_cast<long>(reinterpret_cast<unsigned char*>(&t->arr) - tm);
+    l.asize = static_cast<long>(reinterpret_cast<unsigned char*>(&t->asize) - tm);
+    l.ok = sizeof(Value) == 16 && reinterpret_cast<unsigned char*>(&v->t) == vm && reinterpret_cast<unsigned char*>(&v->i) == vm + 8 &&
+           sizeof(Tag) == 1 && sizeof(t->asize) == 4 && sizeof(unsigned) == 4;
+    return l;
+  }();
+  return L;
+}
+bool table_layout_ok() { return table_layout().ok; }
+
 // ---- the lowered form ------------------------------------------------------------------------------------------------------------
 // A function as the tier sees it: expressions and statements over numbered variables (a slot of the interpreter's frame is reused
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op 1 sqrt, 2 abs
+  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}; Index: `t[k]`, kids = {t, k}
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal, Index } k = Const;
   int id = 0;
   int line = 0;
   int op = 0;
@@ -188,7 +223,9 @@ struct CountSite {
 };
 
 struct FreeVar {
-  int kind;  // 0: upvalue INDEX of the closure, 1: global NAME
+  // 0: upvalue INDEX of the closure, 1: global NAME; of the frame a loop is taken over in, its named vararg `...name`: 3: `name.n`,
+  // 4: `name[INDEX]` (the extra arguments of a frame do not change while it runs, so they are read once, at entry)
+  int kind;
   int idx;
   std::string name;
   Ty ty;     // the type of the value when the unit was built (what the entry guard checks)
@@ -212,8 +249,22 @@ struct NatRef {
   std::string sig;
 };
 
+// A math library function the code runs as an operation (IExpr::Math) and reaches through a binding (`local floor = math.floor`):
+// the entry guard wants the binding to hold that function (native_math_op).
+// KIND 3: the field FIELD of the table the global NAME holds (`math.floor`, read at every call in the interpreter).
+struct MathRef {
+  int kind;
+  int idx;
+  std::string name;
+  bool cell = false;
+  int op = 0;
+  std::string field;
+};
+
 struct ProtoIR {
   std::uint64_t serial = 0;
+  std::vector<MathRef> maths;
+  bool has_math = false;  // it has an IExpr::Math: a native call in the interpreter, which the depth limit applies to
   int nparams = 0, nslots = 0, nvars = 0, line = 0;
   IStmt* body = nullptr;
   std::vector<FreeVar> fvs;
@@ -257,6 +308,7 @@ struct MProto {
   std::vector<MFree> fvs;
   std::vector<MDep> deps;
   std::vector<NatRef> nats;
+  std::vector<MathRef> maths;
   int nbase = 0;
   // TierOptions::profile: the function's site in the profile (tier_site) and the name the host gives it (name_tier_sites), since a
   // hashed site has no symbol for the runtime's dladdr: "nfcast_tier:<chunk>:<line>:<function>", or for the loop a unit starts at
@@ -315,6 +367,16 @@ struct Version {
   bld::Child child;
   bool spawned = false;
   void* handle = nullptr;
+  // The pathb-jit route (TierOptions::Jit): SO is then the unit's QBE IL (.ssa), and the code is in a pathb-jit context.
+  void* qctx = nullptr;  // the context that holds the code (HANDLE is null)
+  bool il = false;       // the child is writing the IL
+  std::string src;       // the source while the IL is made: the shared-object route builds from it when this one gives up
+  long t0 = 0;           // when the build was asked for (now_us), for the note
+  // TierOptions::upgrade: the shared object of the same source, built in the background while pathb-jit's code runs. UP is that build
+  // (a Version of its own for the child, the files and the handle; OWNER points back); once it is loaded, RUN is its entry point.
+  // The pathb-jit context stays until the version goes: a run of its code may be on the stack when the switch is made.
+  std::unique_ptr<Version> up;
+  Version* owner = nullptr;
   RunFn run = nullptr;
   std::uint32_t runs = 0, aborts = 0;
   int style = 0;                // on-stack replacement: the TierLoopState::Kind of the loop (its sig is the types of the live locals)
@@ -351,6 +413,11 @@ struct TierLoop {
   // The tier-up (TierOptions::jit_tierup): the machine code's count of iterations reached the threshold, so the C tier was asked for the
   // loop, and a version of it that is ready is run before the machine code is (see tier_loop).
   bool jit_tierup = false;
+  // The machine code left at an operation whose result was not of the kind the code has it as (jit::Code::Site, FINISH): after four
+  // of those in one entry of the loop (JIT_ENTRY_FINISHES) the loop is left to the interpreter until it is entered anew, as after a
+  // guard that failed. A loop that ends that way in more than a quarter of the runs of its code (JIT_RUNS), after eight times
+  // (JIT_FINISHES), is given up, as a version of the C tier that is abandoned that often is.
+  std::uint32_t jit_runs = 0, jit_finishes = 0, jit_entry_finishes = 0;
 };
 
 struct TierProto {
@@ -398,6 +465,11 @@ struct TierState {
   unsigned tick = 0;
   unsigned build_seq = 0;
   std::map<std::uint64_t, std::string> shared;  // TierOptions::share: Merkle hash -> the shared object compiled for it
+  // TierOptions::Jit: pathb-jit's entry points (null: not available, tried once), its code cache (<cache>/pathb-jit, "" for none), and
+  // Path B's compiler next to the driver with the Ruby options the driver gives its helpers ("": the IL is made by the driver).
+  const pjit::Api* qapi = nullptr;
+  bool qapi_tried = false;
+  std::string qcode, pathb_cc, pathb_rubyopt;
   bool debug = false;
   std::vector<nfcr_W> fvbuf;  // two words for each free variable of a unit: the value, and for an N its kind
   std::vector<Closure*> closbuf;
@@ -436,6 +508,17 @@ Version::~Version() {
       }
   }
   if (handle) ::dlclose(handle);
+  if (qctx) {  // as the dlclose: nothing runs the code any more. A context pathb-jit will not release stays until the process exits.
+    std::string err;
+    const pjit::Api* a = nullptr;
+    {
+      pjit::Locked l;
+      a = pjit::api(std::string(), &err);  // loaded already: the context came from it
+    }
+    pjit::Unit u;
+    u.ctx = qctx;
+    if (a) pjit::release(*a, &u, &err);
+  }
 }
 
 }  // namespace
@@ -648,12 +731,17 @@ struct Builder {
     Ty t = ty_of_tag(v.t);
     if (t == Y_UNK) {
       if (v.is_closure()) fail.set(std::string("a function used as a value (") + what + ")");
-      else fail.set(std::string(what) + " is not a number or a boolean");
+      else fail.set(std::string(what) + " is not a number, a boolean or a table");
     }
     return t;
   }
 
   Value read_binding(int kind, int idx, const std::string& name, bool cell = false) {
+    if (kind == 3 || kind == 4) {  // the named vararg of the frame the loop runs in
+      Frame* fr = U.osr_frame;
+      if (!fr || pi != 0) return Value();
+      return kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    }
     if (kind == 2) {  // a local of the frame the loop runs in
       Frame* fr = U.osr_frame;
       if (!fr || idx < 0) return Value();
@@ -714,14 +802,28 @@ struct Builder {
     return e;
   }
 
-  // A call of a bound math function, which gives one value: `math.sqrt(math.abs(x))` passes one argument.
-  static bool math_value(Node* n) {
-    TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_CALL) return false;
-    TierView fv;
-    tier_view(v.kids[0], fv);
-    return fv.kind == TierView::K_CONST && native_math_op(fv.k) != 0;
+  // A call of a math library function the tier runs as an operation (MathOp): the callee is a constant (a field bound at load,
+  // State::bind_globals) or a binding that holds the function now (the entry guard checks it does at every entry). The arguments are
+  // numbers (the typing checks); a last argument that is a call gives one value, as every call the tier lowers does.
+  IExpr* math_call(const TierView& v, int op) {
+    std::size_t n = v.kids.size() - 1;
+    bool ok;
+    switch (op) {
+      case MO_MIN: case MO_MAX: ok = n >= 1 && n <= 12; break;
+      case MO_FMOD: case MO_ULT: ok = n == 2; break;
+      case MO_ATAN: ok = n == 1 || n == 2; break;
+      default: ok = n == 1; break;
+    }
+    if (!ok) return fail.set(std::string("math.") + math_op_name(op) + " called with a number of arguments the tier does not lower"), nullptr;
+    IExpr* e = mk_expr(IExpr::Math, v.line);
+    e->op = op;
+    for (std::size_t i = 1; i < v.kids.size(); ++i) {
+      IExpr* c = expr(v.kids[i]);
+      if (!c) return nullptr;
+      e->kids.push_back(c);
+    }
+    P.has_math = true;
+    return e;
   }
   IExpr* call(const TierView& v) {
     TierView fv;
@@ -730,17 +832,32 @@ struct Builder {
     if (fv.kind == TierView::K_CONST && fv.k.is_native()) {
       int op = native_math_op(fv.k);
       if (!op) return fail.set("a call of a library function the tier does not lower"), nullptr;
-      if (v.kids.size() != 2 || (v.multi_last && !math_value(v.kids[1]))) return fail.set("a math function called with other than one argument"), nullptr;
-      IExpr* e = mk_expr(IExpr::Math, v.line);
-      e->op = op;
-      IExpr* c = expr(v.kids[1]);
-      if (!c) return nullptr;
-      e->kids.push_back(c);
-      return e;
+      return math_call(v, op);
     }
     int kind, idx = -1;
     bool cell = false;
     std::string name;
+    if (fv.kind == TierView::K_FIELD) {
+      // `math.floor(x)` without early binding: the field of a table in a global, read by a node that has settled on tables. The
+      // operation, when the field holds a math function the tier lowers; the entry guard reads the global and the field again.
+      TierView ov;
+      tier_view(fv.kids[0], ov);
+      Value g = ov.kind == TierView::K_GLOBAL ? S.globals->get_str(ov.name) : Value();
+      int op = g.t == T_TAB ? native_math_op(g.tab()->get_str(fv.name)) : 0;
+      if (!op) return fail.set("a call of a field that is not a math library function the tier lowers"), nullptr;
+      if (tier_counts()) return fail.set("a call of a library function read from a table, in a count run"), nullptr;
+      MathRef r;
+      r.kind = 3;
+      r.idx = -1;
+      r.name = std::string(ov.name->view());
+      r.field = std::string(fv.name->view());
+      r.op = op;
+      bool have = false;
+      for (const MathRef& o : P.maths)
+        if (o.kind == 3 && o.name == r.name && o.field == r.field) have = true;
+      if (!have) P.maths.push_back(r);
+      return math_call(v, op);
+    }
     if (fv.kind == TierView::K_UPVAL) {
       kind = 0;
       idx = fv.index;
@@ -758,6 +875,23 @@ struct Builder {
     }
     Value cv = read_binding(kind, idx, name, cell);
     if (cv.is_native() && cv.native()->tier_sig) return native_call(v, cv.native(), kind, idx, name, cell);
+    if (int op = native_math_op(cv)) {  // `local floor = math.floor`: the operation, with the binding as an entry guard
+      // (a count run counts the read of a global that names the function, which the operation does not make)
+      if (kind == 1 && tier_counts()) return fail.set("a call of '" + name + "', a library function in a global, in a count run"), nullptr;
+      bool have = false;
+      for (const MathRef& r : P.maths)
+        if (r.kind == kind && r.idx == idx && r.name == name) have = true;  // (one binding holds one function while the unit is built)
+      if (!have) {
+        MathRef r;
+        r.kind = kind;
+        r.idx = idx;
+        r.name = name;
+        r.cell = cell;
+        r.op = op;
+        P.maths.push_back(r);
+      }
+      return math_call(v, op);
+    }
     if (!cv.is_closure()) {
       fail.set("a call of '" + (kind == 1 ? name : std::string(kind == 2 ? "a local" : "an upvalue")) + "', which is not a script function now");
       return nullptr;
@@ -871,6 +1005,57 @@ struct Builder {
           if (!c) return nullptr;
           e->kids.push_back(c);
         }
+        return e;
+      }
+      case TV::K_COALESCE: {  // `a ?? b`: a, unless it is nil (only a call that returns nothing is, among what a kernel computes)
+        TierView lv;
+        tier_view(v.kids[0], lv);
+        if (lv.kind != TV::K_CALL) return expr(v.kids[0]);  // a value: b is never evaluated, and need not be something a kernel has
+        IExpr* e = mk_expr(IExpr::Coal, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_INDEX: {  // `t[k]`, a read of the array part (docs/notes/ast.md, "Table elements in the C tier")
+        // (a count run counts the bytes of the read on its line, which the code does not)
+        if (tier_counts()) return fail.set("a table element, in a count run"), nullptr;
+        if (!table_layout_ok()) return fail.set("a table element: the layout of a table or a value is not the one the code reads"), nullptr;
+        IExpr* e = mk_expr(IExpr::Index, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_TEMP: {  // a hidden slot, bound by a K_BIND before it in the text
+        int var = var_of_slot(v.slot, false, false);
+        if (var < 0) return fail.set("internal: a hidden slot that is not bound"), nullptr;
+        IExpr* e = mk_expr(IExpr::Var, v.line);
+        e->var = var;
+        return e;
+      }
+      case TV::K_BIND:  // (what follows a link is a field, an index or a call of the value: never a kernel's)
+        return fail.set("a link of a safe navigation chain"), nullptr;
+      case TV::K_VAINDEX: {  // `name.n` and `name[k]` of a named vararg: values of the frame, fixed while the loop runs
+        if (!P.osr) return fail.set("a read of a named vararg outside a loop that is taken over"), nullptr;
+        int kind = 3, idx = -1;
+        if (!v.name) {
+          TierView kv;
+          tier_view(v.kids[0], kv);
+          if (kv.kind != TV::K_CONST || kv.k.t != T_INT || kv.k.i < 1 || kv.k.i > 1000000)
+            return fail.set("a read of a named vararg at a key that is not a constant"), nullptr;
+          kind = 4;
+          idx = static_cast<int>(kv.k.i);
+        }
+        Value val = read_binding(kind, idx, std::string());
+        Ty t = free_ty(val, "a vararg");
+        if (t == Y_UNK) return nullptr;
+        IExpr* e = mk_expr(IExpr::Free, v.line);
+        e->fv = free_index(kind, idx, std::string(), t);
         return e;
       }
       default: fail.set("an expression the tier does not lower"); return nullptr;
@@ -997,6 +1182,16 @@ struct Builder {
           if (!e) return nullptr;
           s->exprs.push_back(e);
         }
+        return s;
+      }
+      case TV::K_BIND: {  // as a statement (the key of a compound assignment, evaluated once): a declaration of the hidden slot
+        IStmt* s = mk_stmt(IStmt::Decl, v.line);
+        IExpr* e = expr(v.kids[0]);
+        if (!e) return nullptr;
+        s->exprs.push_back(e);
+        int var = bind_slot(v.slot);
+        if (var < 0) return nullptr;
+        s->vars.push_back(var);
         return s;
       }
       case TV::K_BREAK: return mk_stmt(IStmt::Break, v.line);
@@ -1131,6 +1326,10 @@ std::uint64_t merkle_unit(const Unit& U, const std::vector<Ty>& sig, const UnitM
       h = mix(mix(mix(h, static_cast<std::uint64_t>(d.kind)), static_cast<std::uint64_t>(d.idx)), static_cast<std::uint64_t>(d.callee) * 2 + (d.cell ? 1 : 0));
       h = mix_str(h, d.name);
     }
+    for (const MathRef& r : m.protos[i].maths) {
+      h = mix(mix(mix(h, static_cast<std::uint64_t>(r.kind)), static_cast<std::uint64_t>(r.idx)), static_cast<std::uint64_t>(r.op) * 2 + (r.cell ? 1 : 0));
+      h = mix_str(mix_str(h, r.name), r.field);
+    }
     h = mix(h, p->body ? merkle_stmt(p->body, all) : 0);
   }
   if (all) (*all)[at] = h;
@@ -1256,6 +1455,8 @@ struct Infer {
     return true;
   }
 
+  static Ty ty(const Inst& I, const IExpr* e) { return I.ety[static_cast<std::size_t>(e->id)]; }
+
   Ty ex(Inst& I, IExpr* e) {
     Ty t = ex_(I, e);
     I.ety[static_cast<std::size_t>(e->id)] = t;
@@ -1336,13 +1537,63 @@ struct Infer {
         return Y_Q;
       }
       case IExpr::Math: {
-        Ty a = ex(I, e->kids[0]);
-        if (a == Y_UNK) return Y_UNK;
-        if (a != Y_I && a != Y_F) {
-          bad(I, "a math function of something that is not an integer or a float");
+        bool known = true, all_i = true, all_f = true, any_n = false;
+        for (IExpr* k : e->kids) {
+          Ty t = ex(I, k);
+          if (t == Y_UNK) {
+            known = false;
+            continue;
+          }
+          if (!is_num(t)) {
+            bad(I, std::string("math.") + math_op_name(e->op) + " of something that is not a number");
+            return Y_UNK;
+          }
+          all_i = all_i && t == Y_I;
+          all_f = all_f && t == Y_F;
+          any_n = any_n || t == Y_N;
+        }
+        if (!known) return Y_UNK;
+        switch (e->op) {
+          case MO_ABS: return ty(I, e->kids[0]);  // abs keeps the kind
+          case MO_FLOOR: case MO_CEIL: case MO_TOINTEGER:
+            return Y_I;  // a float with no integer value (out of range, a nan; any fraction for tointeger) abandons the run
+          case MO_MIN: case MO_MAX: return all_i ? Y_I : all_f ? Y_F : Y_N;  // the result is one of the arguments, as it is
+          case MO_FMOD:
+            if (any_n) {
+              bad(I, "math.fmod of a number that is an integer or a float only at run time");
+              return Y_UNK;
+            }
+            return all_i ? Y_I : Y_F;
+          case MO_ULT:
+            if (all_i) return Y_B;
+            bad(I, "math.ult of something that is not an integer");
+            return Y_UNK;
+          default: return Y_F;  // sqrt, sin, cos, tan, asin, acos, atan, exp, log
+        }
+      }
+      case IExpr::Index: {  // an element of the array part: a number, whose kind the element says
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK || b == Y_UNK) return Y_UNK;
+        if (a != Y_T) {
+          bad(I, "an indexed value that is not a table");
           return Y_UNK;
         }
-        return e->op == 1 ? Y_F : a;  // sqrt gives a float, abs keeps the kind
+        if (b != Y_I) {
+          bad(I, "a table element at a key that is not an integer");
+          return Y_UNK;
+        }
+        return Y_N;
+      }
+      case IExpr::Coal: {  // `a ?? b`: a value is never nil, so the result is a; a call that returns nothing is nil, and the result b
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK) return Y_UNK;
+        if (is_val(a)) return a;
+        if (a != Y_V) {
+          bad(I, "the left operand of '??' has no value of a storable type");
+          return Y_UNK;
+        }
+        if (b == Y_UNK || !need_val(I, b, "the right operand of '??'")) return Y_UNK;
+        return b;
       }
       case IExpr::Cond: {  // `c ? a : b`: two numbers (an integer and a float make an N), or two booleans
         cond(I, e->kids[0]);
@@ -1359,7 +1610,7 @@ struct Infer {
         for (IExpr* k : e->kids) {
           Ty t = ex(I, k);
           if (t == Y_UNK) known = false;
-          else if (!need_val(I, t, "an argument")) known = false;
+          else if (t != Y_T && !need_val(I, t, "an argument")) known = false;  // (a table is passed on as it is: the callee reads it)
           sig.push_back(t);
         }
         if (!known) return Y_UNK;
@@ -1665,7 +1916,7 @@ struct Gen {
   }
 
   bool impure(const IExpr* e) {
-    if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
+    if (e->k == IExpr::Call || e->k == IExpr::NCall || e->k == IExpr::Index) return true;  // (an element read can abandon the run)
     if (count && e->site >= 0) return true;  // a global read that is counted: in its place, and not dropped
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
@@ -1675,6 +1926,9 @@ struct Gen {
       if (is_bit(e->op) && (ty(e->kids[0]) == Y_N || ty(e->kids[1]) == Y_N)) return true;  // a float without an integer value
     } else if (e->k == IExpr::Unary && e->op == AR_BNOT && ty(e->kids[0]) == Y_N) {
       return true;
+    } else if (e->k == IExpr::Math) {  // the ones that can abandon the run
+      if ((e->op == MO_FLOOR || e->op == MO_CEIL || e->op == MO_TOINTEGER) && ty(e->kids[0]) != Y_I) return true;
+      if (e->op == MO_FMOD && ty(e) == Y_I) return true;
     }
     for (const IExpr* k : e->kids)
       if (impure(k)) return true;
@@ -1741,6 +1995,105 @@ struct Gen {
     return "((void)(" + s + "), 1)";
   }
 
+  // The read of a table element (IExpr::Index): the array part of the interpreter's Table, at the offsets of this build (the text of
+  // a unit that reads one depends on them, and so does its place in the cache). Key K of table T is arr[k - 1] for 1 <= k <= asize;
+  // an integer or a float there is the value, and anything else (a key outside the array part, a nil, a boolean, a string, a
+  // table: a hole, the hash part, a metatable's answer or an error in the interpreter) abandons the run. arr and asize are read at
+  // every access: a native the code calls may grow the table.
+  static std::string index_helper() {
+    const TableLayout& L = table_layout();
+    return "static nfcr_N nfct_idx(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k) {\n"
+           "  const unsigned char* tb = (const unsigned char*)t;\n"
+           "  nfcr_u64 i = (nfcr_u64)k - 1u;\n"
+           "  nfcr_N n;\n  n.w.i = 0;\n  n.f = 0;\n"
+           "  if (i >= (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ")) nfct_bail(cx);\n"
+           "  const unsigned char* e = *(const unsigned char* const*)(tb + " + num(L.arr) + ") + i * 16u;\n"
+           "  if (e[0] == " + num(T_INT) + ") n.w.i = *(const nfcr_i64*)(e + 8);\n"
+           "  else if (e[0] == " + num(T_FLT) + ") { n.w.d = *(const double*)(e + 8); n.f = 1; }\n"
+           "  else nfct_bail(cx);\n"
+           "  return n;\n}\n";
+  }
+
+  // A helper of the math operations, emitted once per unit and only when used (so a unit without them has the text it always had).
+  // The libm functions are called through pointers the C compiler cannot see through: it would fold `sin(0.5)` with its own correctly
+  // rounded result where the interpreter calls the library (as for pow).
+  std::string mh(const std::string& name) {
+    static const struct {
+      const char* name;
+      const char* text;
+    } defs[] = {
+        {"nfct_ffloor", "static nfcr_i64 nfct_ffloor(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(floor(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_fceil", "static nfcr_i64 nfct_fceil(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(ceil(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nfloor", "static nfcr_i64 nfct_nfloor(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(floor(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nceil", "static nfcr_i64 nfct_nceil(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(ceil(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_ftoint", "static nfcr_i64 nfct_ftoint(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(d, &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nabs", "static nfcr_N nfct_nabs(nfcr_N n) { return n.f ? nfcr_nf(fabs(n.w.d)) : nfcr_ni(nfcr_iabs(n.w.i)); }\n"},
+        // math.min and math.max keep the first of two arguments that are not ordered (a nan, 0.0 and -0.0): `v < best ? v : best`
+        {"nfct_imin", "static nfcr_i64 nfct_imin(nfcr_i64 a, nfcr_i64 b) { return b < a ? b : a; }\n"},
+        {"nfct_imax", "static nfcr_i64 nfct_imax(nfcr_i64 a, nfcr_i64 b) { return a < b ? b : a; }\n"},
+        {"nfct_fmin", "static double nfct_fmin(double a, double b) { return b < a ? b : a; }\n"},
+        {"nfct_fmax", "static double nfct_fmax(double a, double b) { return a < b ? b : a; }\n"},
+        {"nfct_nmin", "static nfcr_N nfct_nmin(nfcr_N a, nfcr_N b) { return nfcr_nlt(b, a) ? b : a; }\n"},
+        {"nfct_nmax", "static nfcr_N nfct_nmax(nfcr_N a, nfcr_N b) { return nfcr_nlt(a, b) ? b : a; }\n"},
+        // math.fmod of two integers: C's remainder (it takes the sign of the dividend); a zero divisor is the interpreter's error
+        {"nfct_ifmod", "static nfcr_i64 nfct_ifmod(nfcr_Ctx* cx, nfcr_i64 a, nfcr_i64 b) { if ((nfcr_u64)b + 1u <= 1u) { if (b == 0) nfct_bail(cx); return 0; } return a % b; }\n"},
+        {"nfct_sin_p", "extern \"C\" double sin(double);\nstatic double (*volatile nfct_sin_p)(double) = sin;\n"},
+        {"nfct_cos_p", "extern \"C\" double cos(double);\nstatic double (*volatile nfct_cos_p)(double) = cos;\n"},
+        {"nfct_tan_p", "extern \"C\" double tan(double);\nstatic double (*volatile nfct_tan_p)(double) = tan;\n"},
+        {"nfct_asin_p", "extern \"C\" double asin(double);\nstatic double (*volatile nfct_asin_p)(double) = asin;\n"},
+        {"nfct_acos_p", "extern \"C\" double acos(double);\nstatic double (*volatile nfct_acos_p)(double) = acos;\n"},
+        {"nfct_exp_p", "extern \"C\" double exp(double);\nstatic double (*volatile nfct_exp_p)(double) = exp;\n"},
+        {"nfct_log_p", "extern \"C\" double log(double);\nstatic double (*volatile nfct_log_p)(double) = log;\n"},
+        {"nfct_atan2_p", "extern \"C\" double atan2(double, double);\nstatic double (*volatile nfct_atan2_p)(double, double) = atan2;\n"},
+        {"nfct_fmod_p", "static double (*volatile nfct_fmod_p)(double, double) = fmod;\n"},
+    };
+    std::string key = "0math:" + name;  // before the native helpers, in a fixed order
+    if (!nhelpers.count(key))
+      for (const auto& d : defs)
+        if (name == d.name) nhelpers[key] = d.text;
+    return name;
+  }
+
+  // A math library function as an operation (IExpr::Math), with the interpreter's results: nfcast_lib.cpp's m_floor and the others.
+  std::string math(IExpr* e) {
+    std::vector<std::string> o = operands(e->kids);
+    Ty ta = ty(e->kids[0]), rt = ty(e);
+    const std::string& a = o[0];
+    switch (e->op) {
+      case MO_SQRT: return "sqrt(" + D(a, ta) + ")";
+      case MO_ABS: return ta == Y_I ? "nfcr_iabs(" + a + ")" : ta == Y_N ? mh("nfct_nabs") + "(" + a + ")" : "fabs(" + a + ")";
+      case MO_FLOOR:
+      case MO_CEIL: {
+        bool fl = e->op == MO_FLOOR;
+        if (ta == Y_I) return a;
+        return mh(ta == Y_N ? (fl ? "nfct_nfloor" : "nfct_nceil") : (fl ? "nfct_ffloor" : "nfct_fceil")) + "(cx, " + a + ")";
+      }
+      case MO_TOINTEGER: return ta == Y_I ? a : ta == Y_N ? "nfct_ntoi(cx, " + a + ")" : mh("nfct_ftoint") + "(cx, " + a + ")";
+      case MO_MIN:
+      case MO_MAX: {
+        bool mn = e->op == MO_MIN;
+        std::string f = mh(rt == Y_I ? (mn ? "nfct_imin" : "nfct_imax") : rt == Y_F ? (mn ? "nfct_fmin" : "nfct_fmax") : (mn ? "nfct_nmin" : "nfct_nmax"));
+        std::string r = conv(o[0], ta, rt);
+        for (std::size_t i = 1; i < o.size(); ++i) r = f + "(" + r + ", " + conv(o[i], ty(e->kids[i]), rt) + ")";
+        return r;
+      }
+      case MO_FMOD: {
+        Ty tb = ty(e->kids[1]);
+        if (rt == Y_I) return mh("nfct_ifmod") + "(cx, " + a + ", " + o[1] + ")";
+        return mh("nfct_fmod_p") + "(" + D(a, ta) + ", " + D(o[1], tb) + ")";
+      }
+      case MO_ULT: return "((nfcr_u64)" + a + " < (nfcr_u64)" + o[1] + ")";
+      case MO_ATAN: return mh("nfct_atan2_p") + "(" + D(a, ta) + ", " + (o.size() > 1 ? D(o[1], ty(e->kids[1])) : std::string("1.0")) + ")";
+      case MO_SIN: return mh("nfct_sin_p") + "(" + D(a, ta) + ")";
+      case MO_COS: return mh("nfct_cos_p") + "(" + D(a, ta) + ")";
+      case MO_TAN: return mh("nfct_tan_p") + "(" + D(a, ta) + ")";
+      case MO_ASIN: return mh("nfct_asin_p") + "(" + D(a, ta) + ")";
+      case MO_ACOS: return mh("nfct_acos_p") + "(" + D(a, ta) + ")";
+      case MO_EXP: return mh("nfct_exp_p") + "(" + D(a, ta) + ")";
+      default: return mh("nfct_log_p") + "(" + D(a, ta) + ")";  // MO_LOG, one argument
+    }
+  }
+
   std::string ex(IExpr* e) {
     switch (e->k) {
       case IExpr::Const:
@@ -1793,11 +2146,16 @@ struct Gen {
           default: return "nfcr_shr(" + toi(a, ta) + ", " + toi(b, tb) + ")";
         }
       }
-      case IExpr::Math: {
-        std::string a = ex(e->kids[0]);
-        Ty ta = ty(e->kids[0]);
-        if (e->op == 1) return "sqrt(" + D(a, ta) + ")";
-        return ta == Y_I ? "nfcr_iabs(" + a + ")" : "fabs(" + a + ")";
+      case IExpr::Math: return math(e);
+      case IExpr::Index: {
+        std::vector<std::string> o = operands(e->kids);
+        if (!nhelpers.count("0idx")) nhelpers["0idx"] = index_helper();
+        return "nfct_idx(cx, " + o[0] + ", " + o[1] + ")";
+      }
+      case IExpr::Coal: {
+        if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
+        cur += ex(e->kids[0]) + ";\n";  // a call that returns nothing: nil
+        return ex(e->kids[1]);
       }
       case IExpr::Unary: {
         if (e->op == OPX_NOT) return "(!" + cond(e->kids[0]) + ")";
@@ -2283,6 +2641,7 @@ struct Gen {
       std::string init = k >= 0 ? conv("p" + num(k), I.sig[static_cast<std::size_t>(k)], t) : zero(t);
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";  // as in function()
     stmt(P.body);
     writeback();
     return head_osr() + " {\n" + cur + leave() + "return 0;\n}\n";
@@ -2327,6 +2686,8 @@ struct Gen {
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
     cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n++cx->depth;\n";
+    // A math function is a native call in the interpreter, which reports a stack overflow at the depth limit: left to it.
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";
     std::size_t top = cur.size();  // after the depth is counted: a self tail call starts the body again without counting it
     top_used = false;
     tick(P.entry_site);
@@ -2392,6 +2753,9 @@ struct Gen {
   }
 };
 
+// The second writer of the lowered form: the unit as IL (TierOptions::Il).
+#include "nfcast_tier_il.hpp"
+
 // ================================================================================================================================
 // building, caching and loading
 // ================================================================================================================================
@@ -2435,32 +2799,201 @@ void resolve(TierState* T) {
     }
   }
   if (!T->rt_ok) note(T, "cannot find nfcast_tier_rt.h (set TierOptions::rt_dir or NFCAST_TIER_RT)%s", std::string());
+  // The pathb-jit route's child: Path B's compiler of the driver's checkout, run as the driver runs it (without RubyGems, which its
+  // scripts do not use, and with the driver's cache of compiled Ruby when the checkout has it).
+  T->pathb_cc.clear();
+  if (T->opt.route != TierOptions::SharedObject && T->opt.direct && has_slash(T->driver)) {
+    std::string scripts = dir_of(T->driver) + "/scripts";
+    if (bld::file_exists(scripts + "/pathb-cc.rb", X_OK)) {
+      T->pathb_cc = scripts + "/pathb-cc.rb";
+      T->pathb_rubyopt = "RUBYOPT=--disable=gems";
+      char abs[PATH_MAX];
+      std::string iseq = scripts + "/nfcxx-iseq-cache.rb";
+      if (::realpath(iseq.c_str(), abs) && !std::strpbrk(abs, " \t\n")) T->pathb_rubyopt += std::string(" -r") + abs;
+    }
+  }
+}
+
+long now_us() {
+  struct timespec ts;
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<long>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+}
+
+// The time since T0 (now_us) in milliseconds, with one decimal, for the notes.
+std::string ms_since(long t0) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.1f", static_cast<double>(now_us() - t0) / 1000.0);
+  return b;
+}
+
+bool is_il(const std::string& path) { return path.size() > 4 && path.compare(path.size() - 4, 4, ".ssa") == 0; }
+
+// pathb-jit's entry points for T (TierOptions::Jit), loaded at the first use; null, with a note, when the library cannot be loaded.
+const pjit::Api* jit_api(TierState* T) {
+  if (T->qapi_tried) return T->qapi;
+  T->qapi_tried = true;
+  std::string lib = T->opt.jit_lib;
+  if (lib.empty()) {
+    const char* e = std::getenv("NFCAST_TIER_JIT_LIB");
+    std::string by_driver = has_slash(T->driver) ? dir_of(T->driver) + "/build/pathb-jit/libpathb-jit.so" : std::string();
+    lib = e && *e ? std::string(e) : !std::getenv("NFCEVAL_JIT_LIB") && !by_driver.empty() && bld::file_exists(by_driver) ? by_driver : pjit::default_lib(__FILE__);
+  }
+  std::string err;
+  {
+    pjit::Locked l;
+    T->qapi = pjit::api(lib, &err);
+  }
+  if (!T->qapi) {
+    note(T, "no pathb-jit, the units are shared objects: %s", err);
+    return nullptr;
+  }
+  T->qcode = T->cache + "/jit";
+  err = bld::ensure_cache_dir(T->qcode);
+  if (!err.empty()) {
+    note(T, "no pathb-jit code cache: %s", err);
+    T->qcode.clear();
+  }
+  return T->qapi;
+}
+
+// The pathb-jit route's load: the IL in V->so compiled in this process (or its code taken from pathb-jit's cache), every function at once.
+bool load_il(State& S, Version* v, std::string* err) {
+  TierState* T = S.tier;
+  const pjit::Api* a = jit_api(T);
+  if (!a) {
+    *err = "pathb-jit is not available";
+    return false;
+  }
+  std::string il = bld::read_file(v->so);
+  if (il.empty() || il.compare(0, 4, "\x7f" "ELF") == 0) {  // an object: the driver fell back to another back end
+    *err = v->so + " is not QBE IL (Path B refused the unit)";
+    return false;
+  }
+  long t0 = now_us();
+  void* q = a->make();  // (a context is its own: no lock)
+  if (!q) {
+    *err = "pathb-jit: no memory";
+    return false;
+  }
+  if (!T->qcode.empty()) a->cache(q, T->qcode.c_str());  // refused: the unit is compiled without it
+  if (a->add_il(q, v->so.c_str(), il.data(), il.size()) != 0 || a->link(q) != 0) {
+    *err = std::string("pathb-jit: ") + a->error(q);
+    a->release(q);
+    return false;
+  }
+  void* e = a->sym(q, "nfcast_tier_run");
+  if (!e) {
+    *err = "pathb-jit: " + v->so + " has no nfcast_tier_run";
+    a->release(q);
+    return false;
+  }
+  a->init(q);  // the generated code has no constructors; if it gets one, it runs as a dlopen would run it
+  v->qctx = q;
+  v->run = reinterpret_cast<RunFn>(e);
+  ++S.stats.tier_jit;
+  if (T->debug) {
+    int cached = 0;
+    std::size_t n = a->functions(q, &cached);
+    note(T, "pathb-jit: %s ms in this process (%s)", ms_since(t0), std::to_string(il.size()) + " bytes of IL, " + std::to_string(n) + (cached ? " functions from its cache" : " functions compiled"));
+  }
+  return true;
 }
 
 void fail_version(State& S, Version* v, const std::string& why) {
   v->st = Version::Failed;
   v->why = why;
+  if (v->owner) return note(S.tier, "no shared object to upgrade to: %s", why);  // pathb-jit's code goes on running
   ++S.stats.tier_failed;
   note(S.tier, "compile failed: %s", why);
 }
 
-// Loads the shared object of V; false (with ERR set) when it cannot be loaded.
+// Loads the shared object of V, or compiles its IL (the pathb-jit route); false (with ERR set) when it cannot be loaded.
 bool install(State& S, Version* v, bool from_cache, std::string* err) {
-  void* sym = nullptr;
-  void* h = bld::open_so(v->so, "nfcast_tier_run", &sym, err);
-  if (!h) return false;
-  v->handle = h;
-  v->run = reinterpret_cast<RunFn>(sym);
+  if (is_il(v->so)) {
+    if (!load_il(S, v, err)) return false;
+  } else {
+    void* sym = nullptr;
+    void* h = bld::open_so(v->so, "nfcast_tier_run", &sym, err);
+    if (!h) return false;
+    v->handle = h;
+    v->run = reinterpret_cast<RunFn>(sym);
+  }
   v->st = Version::Ready;
+  if (v->owner) {  // TierOptions::upgrade: the calls from now on run the shared object's code
+    v->owner->run = v->run;
+    ++S.stats.tier_jit_upgrades;
+    if (S.tier->debug) note(S.tier, "upgraded to %s (%s ms)", v->so, ms_since(v->t0));
+    return true;
+  }
   ++S.stats.tier_compiled;
   if (from_cache) ++S.stats.tier_cache_hits;
   if (v->mkey && S.tier->opt.share) S.tier->shared.emplace(v->mkey, v->so);
-  note(S.tier, from_cache ? "loaded %s from the cache" : "compiled %s", v->so);
+  if (S.tier->debug)  // with the time since the build was asked for: the latency of the tier
+    note(S.tier, from_cache ? "loaded %s from the cache (%s ms)" : "compiled %s (%s ms)", v->so, ms_since(v->t0));
   return true;
+}
+
+void start_so_build(State& S, Version* v, const std::string& src);
+
+// TierOptions::upgrade: V runs pathb-jit's code; its shared object is built in the background, in both modes.
+void start_upgrade(State& S, Version* v, const std::string& src) {
+  if (!S.tier->opt.upgrade || S.tier->opt.share) return;
+  v->up.reset(new Version());
+  v->up->owner = v;
+  v->up->t0 = now_us();
+  start_so_build(S, v->up.get(), src);
+}
+
+// The child of the pathb-jit route has ended. Its IL is compiled here; if there is none, or pathb-jit refuses it, the unit is built again
+// as a shared object, and when the refusal is of the unit (not of this run) a file next to the cache entry says so, so that
+// the next process does not try.
+void finish_il(State& S, Version* v) {
+  TierState* T = S.tier;
+  bool ok = v->child.status == 0 && bld::file_exists(v->tmp);
+  bool refused = v->child.status == 3;  // Path B's status for a unit it does not take
+  std::string out = bld::read_file(v->log);
+  ::unlink(v->log.c_str());
+  std::string base = v->so.substr(0, v->so.size() - 4);
+  std::string why = ok ? std::string() : bld::failure_reason(v->child.status, T->driver, T->opt.timeout) + (out.empty() ? "" : ": " + out.substr(0, 300));
+  if (ok && bld::read_file(v->tmp).compare(0, 4, "\x7f" "ELF") == 0) {
+    ok = false;
+    refused = true;
+    why = "the driver wrote an object, not QBE IL (Path B refused the unit)";
+  }
+  if (ok && ::rename(v->tmp.c_str(), v->so.c_str()) != 0) {
+    ok = false;
+    why = std::string("cannot install ") + v->so + ": " + std::strerror(errno);
+  }
+  if (ok) {
+    ::rename(v->cpp.c_str(), (base + ".cpp").c_str());  // the source stays next to the IL, for a look
+    std::string err;
+    if (install(S, v, false, &err)) {
+      std::string src;
+      src.swap(v->src);
+      v->il = false;
+      return start_upgrade(S, v, src);
+    }
+    ::unlink(v->so.c_str());
+    refused = true;
+    why = err;
+  }
+  ::unlink(v->tmp.c_str());
+  ::unlink(v->cpp.c_str());
+  note(T, "no code from pathb-jit for %s (%s), building a shared object", base, why);
+  if (refused) bld::write_file(base + ".noil", why + "\n");
+  ++S.stats.tier_jit_fallbacks;
+  std::string src;
+  src.swap(v->src);
+  v->il = false;
+  v->spawned = false;
+  v->child = bld::Child();
+  start_so_build(S, v, src);
 }
 
 // The child has ended: look at what it made.
 void finish(State& S, Version* v) {
+  if (v->il) return finish_il(S, v);
   bool ok = v->child.status == 0 && bld::file_exists(v->tmp);
   std::string out = bld::read_file(v->log);
   ::unlink(v->log.c_str());
@@ -2485,9 +3018,22 @@ void finish(State& S, Version* v) {
 // Starts the driver for V (its source is written already); in Sync mode waits for it.
 void launch(State& S, Version* v) {
   TierState* T = S.tier;
-  std::vector<std::string> args;
-  args.push_back(T->driver);
-  args.push_back("-shared");
+  std::vector<std::string> args, env;
+  if (v->il && !T->pathb_cc.empty()) {  // the pathb-jit route: Path B's compiler writes the unit's IL (NFCXX_PATHB_IL)
+    args.push_back(T->pathb_cc);
+    // With Path B's IR passes (its inliner above all): tools/pathb-cg inlines nothing, and without them the small functions of
+    // nfcast_tier_rt.h stay calls, which made the loops three times slower (docs/notes/ast.md, "In process through pathb-jit").
+    env.push_back(T->pathb_rubyopt);
+    env.push_back("NFCXX_PATHB_IL=1");
+  } else if (v->il) {  // or the driver does, when the compiler is not next to it
+    args.push_back(T->driver);
+    args.push_back("-c");
+    env.push_back("NFCXX_BACKEND=pathb");
+    env.push_back("NFCXX_PATHB_IL=1");
+  } else {
+    args.push_back(T->driver);
+    args.push_back("-shared");
+  }
   args.push_back(v->cpp);
   if (T->opt.profile) {  // the gcc back end, as --profile needs; the runtime is the shared object build_prof_lib made (it has the
                          // allocation wrappers, defined under their plain names, and no -finstrument-functions hooks, which would add a
@@ -2505,14 +3051,15 @@ void launch(State& S, Version* v) {
   // (its Ruby scripts wait for the compilers) then fail: their status is lost and the driver exits 0 with no output. So the child
   // gets the default disposition; the host's own is put back as soon as the fork is done (the child has its copy by then).
   void (*host_chld)(int) = std::signal(SIGCHLD, SIG_DFL);
-  bool started = bld::spawn(v->child, args, v->log);
+  bool started = bld::spawn(v->child, args, v->log, env.empty() ? nullptr : &env);
   std::signal(SIGCHLD, host_chld);
   if (!started) {
     v->spawned = false;
+    v->il = false;
     ::unlink(v->cpp.c_str());
     return fail_version(S, v, "cannot start the driver");
   }
-  if (T->opt.mode == TierOptions::Sync) {
+  if (T->opt.mode == TierOptions::Sync && !v->owner) {
     bld::wait(v->child, true, T->opt.timeout);
     finish(S, v);
   } else {
@@ -2698,17 +3245,19 @@ void export_jit_samples() {
   g_prof_chunk(0xFFFFFFFBu, chunk.data(), static_cast<std::uint32_t>(chunk.size()));
 }
 
-// Starts the build of V from SRC: from the cache if the shared object is there, else by running the driver.
-void start_build(State& S, Version* v, const std::string& src) {
+// Queues or starts the child that builds V (its source is written).
+void enqueue(State& S, Version* v) {
   TierState* T = S.tier;
-  resolve(T);
-  if (!T->rt_ok) return fail_version(S, v, "cannot find nfcast_tier_rt.h");
-  if (!T->cache_ok) return fail_version(S, v, "no usable cache directory");
-  if (T->opt.profile && T->prof_dir.empty()) return fail_version(S, v, "cannot find lib/prof (the profiler runtime)");
-  if (T->opt.profile && T->prof_lib.empty()) {  // built before any object that needs it is loaded (a cached one as well)
-    std::string err;
-    if (!build_prof_lib(T, &err)) return fail_version(S, v, err);
+  if ((T->opt.mode == TierOptions::Async || v->owner) && T->pending.size() >= (T->opt.jobs ? T->opt.jobs : 1u)) {
+    v->T = T;
+    T->queued.push_back(v);
+    return;
   }
+  launch(S, v);
+}
+
+// The cache entry of the shared-object route for SRC, without its suffix.
+std::string so_base(TierState* T, const std::string& src) {
   std::string k = src;
   k += "\n//driver:" + T->driver;
   const char* be = std::getenv("NFCXX_BACKEND");
@@ -2717,8 +3266,133 @@ void start_build(State& S, Version* v, const std::string& src) {
   // path names a hash of its sources, build_prof_lib), so a unit is not taken from the cache with a RUNPATH to an older runtime.
   if (T->opt.profile) k += "\n//profile:gcc+prof-so:" + T->prof_lib;
   if (tier_counts()) k += "\n//counts";  // nor does code that counts, even a unit without a site, whose text is the plain one
-  std::string key = bld::hash_hex(k);
-  std::string base = T->cache + "/nfcast-tier-" + key;
+  return T->cache + "/nfcast-tier-" + bld::hash_hex(k);
+}
+
+// The pathb-jit route (TierOptions::Jit): the build of V from SRC as QBE IL that pathb-jit compiles in this process; from the cache if
+// the IL is there (pathb-jit has its own cache of the machine code, T->qcode), else a child writes it. False when the route does not
+// take the unit (no pathb-jit, or a unit Path B or pathb-jit refused before): nothing was started.
+bool start_il_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  if (!jit_api(T)) {
+    ++S.stats.tier_jit_fallbacks;
+    return false;
+  }
+  std::string k = src;
+  k += "\n//driver:" + T->driver;
+  k += "\n//route:jit";  // the IL is always Path B's, whatever NFCXX_BACKEND says
+  if (!T->pathb_cc.empty()) k += "\n//child:pathb-cc";
+  if (tier_counts()) k += "\n//counts";
+  std::string base = T->cache + "/nfcast-tier-" + bld::hash_hex(k);
+  if (bld::file_exists(base + ".noil")) {
+    ++S.stats.tier_jit_fallbacks;
+    return false;
+  }
+  v->so = base + ".ssa";
+  if (v->mkey) {
+    std::map<std::uint64_t, std::string>::iterator it = T->shared.find(v->mkey);
+    if (it != T->shared.end() && it->second != v->so) ++S.stats.tier_share_conflicts;
+  }
+  if (bld::file_exists(v->so)) {
+    std::string err;
+    if (install(S, v, true, &err)) {
+      start_upgrade(S, v, src);  // the IL is there and the shared object is not: the process that made the IL ended before its upgrade
+      return true;
+    }
+    note(T, "unusable cache entry %s: %s", v->so, err);
+    ::unlink(v->so.c_str());
+  }
+  std::string pid = std::to_string(static_cast<long>(::getpid())) + "-" + std::to_string(T->build_seq++);
+  v->cpp = base + "." + pid + ".cpp";
+  v->tmp = base + "." + pid + ".ssa";
+  v->log = base + "." + pid + ".log";
+  if (!bld::write_file(v->cpp, src)) {
+    fail_version(S, v, "cannot write " + v->cpp);
+    return true;
+  }
+  v->il = true;
+  v->src = src;
+  enqueue(S, v);
+  return true;
+}
+
+// The IL route (TierOptions::Il): the IL of the unit written here (IlGen) and compiled in this process by pathb-jit, whose code
+// cache (T->qcode) serves a later process. Nothing is written to the tier's cache but, with NFCAST_TIER_DEBUG, the IL, for a look.
+// False when the route does not take the unit (the writer refuses it, no pathb-jit, IL that pathb-jit refuses): the caller builds
+// it from C++ then, on the Jit route.
+bool start_il_direct(State& S, Version* v, Unit& U, Infer& in) {
+  TierState* T = S.tier;
+  if (T->opt.route != TierOptions::Il || T->opt.profile) return false;  // (a profile build is the gcc back end's)
+  resolve(T);
+  v->t0 = now_us();
+  IlGen g(U, in);
+  if (S.stats.tier_il >= T->opt.il_max) g.refuse = "TierOptions::il_max units were written";
+  std::string il = g.source();
+  const pjit::Api* a = il.empty() ? nullptr : jit_api(T);
+  std::string why = il.empty() ? g.refuse : a ? std::string() : std::string("pathb-jit is not available");
+  void* q = nullptr;
+  void* e = nullptr;
+  int cached = 0;
+  if (why.empty()) {
+    long t1 = now_us();
+    q = a->make();  // (a context is its own: no lock)
+    if (!q) {
+      why = "pathb-jit: no memory";
+    } else {
+      if (!T->qcode.empty()) a->cache(q, T->qcode.c_str());  // refused: the unit is compiled without it
+      if (a->add_il(q, "nfcast-tier-il", il.data(), il.size()) != 0 || a->link(q) != 0) why = std::string("pathb-jit: ") + a->error(q);
+      else if (!(e = a->sym(q, "nfcast_tier_run"))) why = "pathb-jit: the unit has no nfcast_tier_run";
+      if (!why.empty()) a->release(q);
+    }
+    std::size_t n = why.empty() ? a->functions(q, &cached) : 0;
+    if (T->debug) {  // the IL stays in the tier's cache, for a look (also IL that pathb-jit refused)
+      std::string took = ms_since(t1), kept = T->cache_ok ? T->cache + "/nfcast-tier-" + bld::hash_hex(il) + ".il.ssa" : std::string();
+      if (!kept.empty() && !bld::write_file(kept, il)) kept.clear();
+      note(T, "pathb-jit: %s ms in this process (%s)", took, std::to_string(il.size()) + " bytes of IL written by the tier, " + std::to_string(n) + (cached ? " functions from its cache" : " functions compiled") + (kept.empty() ? "" : ", kept as " + kept));
+    }
+  }
+  if (!why.empty()) {
+    ++S.stats.tier_il_fallbacks;
+    note(T, "no code from the tier's own IL (%s), building from C++", why);
+    return false;
+  }
+  a->init(q);
+  v->qctx = q;
+  v->run = reinterpret_cast<RunFn>(e);
+  v->st = Version::Ready;
+  ++S.stats.tier_il;
+  ++S.stats.tier_compiled;
+  if (cached) ++S.stats.tier_cache_hits;
+  else ++S.stats.tier_compiles;  // (a compile, though no process ran)
+  if (T->debug) note(T, cached ? "loaded %s from pathb-jit's cache (%s ms)" : "compiled %s (%s ms)", std::string("the tier's IL"), ms_since(v->t0));
+  return true;
+}
+
+// Starts the build of V from SRC: from the cache if the code is there, else by running the driver (or, on the pathb-jit route, Path
+// B's compiler).
+void start_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  resolve(T);
+  v->t0 = now_us();
+  if (!T->rt_ok) return fail_version(S, v, "cannot find nfcast_tier_rt.h");
+  if (!T->cache_ok) return fail_version(S, v, "no usable cache directory");
+  if (T->opt.profile && T->prof_dir.empty()) return fail_version(S, v, "cannot find lib/prof (the profiler runtime)");
+  if (T->opt.profile && T->prof_lib.empty()) {  // built before any object that needs it is loaded (a cached one as well)
+    std::string err;
+    if (!build_prof_lib(T, &err)) return fail_version(S, v, err);
+  }
+  // A profile build is gcc's and links the profiler runtime: a shared object. With TierOptions::upgrade, so is a unit whose shared
+  // object an earlier run left in the cache: loading it is cheaper than pathb-jit's cache and its code is the faster one.
+  if (T->opt.route != TierOptions::SharedObject && !T->opt.profile &&
+      !(T->opt.upgrade && !T->opt.share && bld::file_exists(so_base(T, src) + ".so")) && start_il_build(S, v, src))
+    return;
+  start_so_build(S, v, src);
+}
+
+// The shared-object route: from the cache if the shared object is there, else `nfcxx -shared`.
+void start_so_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  std::string base = so_base(T, src);
   v->so = base + ".so";
   if (v->mkey) {  // share == 2: the entry for this hash must be the code just generated
     std::map<std::uint64_t, std::string>::iterator it = T->shared.find(v->mkey);
@@ -2738,12 +3412,7 @@ void start_build(State& S, Version* v, const std::string& src) {
   v->tmp = base + "." + pid + ".so";
   v->log = base + "." + pid + ".log";
   if (!bld::write_file(v->cpp, src)) return fail_version(S, v, "cannot write " + v->cpp);
-  if (T->opt.mode == TierOptions::Async && T->pending.size() >= (T->opt.jobs ? T->opt.jobs : 1u)) {
-    v->T = T;
-    T->queued.push_back(v);
-    return;
-  }
-  launch(S, v);
+  enqueue(S, v);
 }
 
 // ================================================================================================================================
@@ -2775,6 +3444,7 @@ UnitMeta make_meta(const Unit& U) {
     for (const FreeVar& f : p->fvs) mp.fvs.push_back(MFree{f.kind, f.idx, f.name, f.ty, f.written, f.ty});
     for (const Dep& d : p->deps) mp.deps.push_back(MDep{d.kind, d.idx, d.name, d.callee, d.cell});
     mp.nats = p->nats;
+    mp.maths = p->maths;
     mp.nbase = p->nbase;
     if (tier_counts()) {
       for (const CountSite& c : p->sites) mp.counts.push_back(MProto::Count{c.line, c.pass, nullptr});
@@ -2857,11 +3527,11 @@ void request(State& S, TierProto* tp, Closure* cl, const std::vector<Ty>& sig) {
       return;
     }
   }
-  Gen g(U, in, T->opt.profile);
-  std::string src = g.source(T->rt_text);
   Version* raw = v.get();
   tp->vers.push_back(std::move(v));
-  start_build(S, raw, src);
+  if (start_il_direct(S, raw, U, in)) return;
+  Gen g(U, in, T->opt.profile);
+  start_build(S, raw, g.source(T->rt_text));
 }
 
 bool signature(const Value* args, int n, int nparams, std::vector<Ty>& sig) {
@@ -2880,6 +3550,11 @@ bool signature(const Value* args, int n, int nparams, std::vector<Ty>& sig) {
 // ================================================================================================================================
 // Reads the binding KIND/IDX/NAME as seen from CL (kind 2: the local in slot IDX of the frame FR, in a Cell if CELL).
 bool lookup(State& S, Closure* cl, Frame* fr, int kind, int idx, const std::string& name, bool cell, Value* out) {
+  if (kind == 3 || kind == 4) {  // the named vararg of the frame: its count, or one of its values (nil past the end)
+    if (!fr) return false;
+    *out = kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    return true;
+  }
   if (kind == 2) {
     if (!fr || idx < 0) return false;
     const Value& sv = fr->base[idx];
@@ -2944,10 +3619,21 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
         return false;
       (*nats)[static_cast<std::size_t>(mp.nbase) + j] = v.native();
     }
+    for (const MathRef& r : mp.maths) {
+      Value v;
+      if (r.kind == 3) {  // `math.floor`: the global holds a table whose field is the function (a field that is there is read raw)
+        Value g = S.globals->get_str(S.str(r.name));
+        if (g.t != T_TAB) return false;
+        v = g.tab()->get_str(S.str(r.field));
+      } else if (!lookup(S, cl, p == 0 ? fr : nullptr, r.kind, r.idx, r.name, r.cell, &v)) {
+        return false;
+      }
+      if (native_math_op(v) != r.op) return false;
+    }
     for (std::size_t j = 0; j < mp.fvs.size(); ++j) {
       const MFree& f = mp.fvs[j];
       Value v;
-      if (!lookup(S, cl, nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
+      if (!lookup(S, cl, p == 0 ? fr : nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
       nfcr_W* w = &fv[2 * (static_cast<std::size_t>(mp.fvbase) + j)];
       if (f.ty == Y_F) w[0].d = v.d;
       else w[0].i = f.ty == Y_B ? (v.t == T_TRUE ? 1 : 0) : v.i;
@@ -3330,11 +4016,11 @@ void osr_request(State& S, TierProto* tp, TierLoop* tl, Frame& f, Node* loop, in
   v->in_written = tl->in_written;
   const ProtoIR& P = *U.protos[0];
   for (int var : P.pvars) v->out_ty.push_back(in.insts[0].vty[static_cast<std::size_t>(var)]);
-  Gen g(U, in, T->opt.profile);
-  std::string src = g.source(T->rt_text);
   Version* raw = v.get();
   tl->vers.push_back(std::move(v));
-  start_build(S, raw, src);
+  if (start_il_direct(S, raw, U, in)) return;
+  Gen g(U, in, T->opt.profile);
+  start_build(S, raw, g.source(T->rt_text));
 }
 
 // Runs the compiled loop V from the state ST: 1 when it ran to the end and the live locals are written back, 2 when it ran into a
@@ -3405,6 +4091,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
       case Y_I: x = Value::integer(out[2 * k].i); break;
       case Y_F: x = Value::number(out[2 * k].d); break;
       case Y_B: x = Value::boolean(out[2 * k].i != 0); break;
+      case Y_T: break;  // a table: the loop cannot assign the local, and the frame holds it
       default: x = out[2 * k + 1].i ? Value::number(out[2 * k].d) : Value::integer(out[2 * k].i); break;
     }
   }
@@ -3544,7 +4231,18 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
     pc.exit = T->prof_exit;
     T->prof_enter(pc.site);
   }
+  std::uint64_t bails = S.stats.jit_bailouts;
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
+  ++tl->jit_runs;
+  if ((r == jit::kRunGo || r == jit::kRunStop) && S.stats.jit_bailouts != bails) {  // (a call's mismatch is not a bailout)
+    if (++tl->jit_entry_finishes >= 4) {
+      tl->jit_blocked = true;  // this entry of the loop meets values the code was not made for: the interpreter has the rest of it
+      if (++tl->jit_finishes >= 8 && tl->jit_finishes * 4 > tl->jit_runs) {
+        tl->jit_refused = true;  // jit_take_over leaves the loop alone from now on; the code stays until the function goes
+        note(S.tier, "loop: the machine code is given up: %s", std::string("it was left at an operation in more than a quarter of its runs"));
+      }
+    }
+  }
   if (r == jit::kRunTierUp) {
     // The counter reached the threshold: the C tier is asked for the loop at this edge (tier_loop's OSR path, which counts edges
     // against next_try), and the interpreter runs the iteration ST names. Until a version is ready the machine code runs the loop, and
@@ -3565,12 +4263,16 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
 
 int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bool edge) {
   TierState* T = S.tier;
-  if (!edge) tl->jit_blocked = false;  // a loop that is entered anew is tried again
+  if (!edge) {  // a loop that is entered anew is tried again
+    tl->jit_blocked = false;
+    tl->jit_entry_finishes = 0;
+  }
   if (tl->jit_blocked) return 0;
   // A loop node is an integer loop or a float loop, by the values its start and step have (NumForNode): code compiled for the other
   // kind does not run this entry, which the interpreter goes on with.
+  if (tl->jit_refused) return 0;
   if (tl->jit) return tl->jit->kind == st.kind ? jit_enter(S, f, tl, st) : 0;
-  if (tl->jit_refused || !edge) return 0;
+  if (!edge) return 0;
   if (++tl->jit_edges < T->opt.loop_threshold) return 0;
   std::string why;
   std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr && !jit::count::enabled() ? T->opt.jit_tierup : 0);
@@ -3686,6 +4388,9 @@ void tier_init_from_env(State& S) {
   if (const char* sh = std::getenv("NFCAST_TIER_SHARE")) o.share = static_cast<unsigned>(std::atoi(sh));
   if (const char* p = std::getenv("NFCAST_TIER_PROFILE")) o.profile = !(p[0] == '0' && !p[1]);
   if (const char* u = std::getenv("NFCAST_JIT_TIERUP")) o.jit_tierup = static_cast<unsigned>(std::atol(u));
+  if (const char* d = std::getenv("NFCAST_TIER_DIRECT")) o.direct = !(d[0] == '0' && !d[1]);
+  if (const char* g = std::getenv("NFCAST_TIER_UPGRADE")) o.upgrade = !(g[0] == '0' && !g[1]);
+  if (const char* x = std::getenv("NFCAST_TIER_IL_MAX")) o.il_max = static_cast<unsigned>(std::atol(x));
   S.enable_tier(o);
 }
 
@@ -3698,6 +4403,12 @@ void tier_shutdown(State& S) {
   T->queued.clear();
   delete T;
   S.tier = nullptr;
+}
+
+TierOptions::Route TierOptions::default_route() {
+  const char* e = std::getenv("NFCAST_TIER_JIT");
+  if (e && std::strcmp(e, "il") == 0) return Il;
+  return e && (std::strcmp(e, "pathb") == 0 || std::strcmp(e, "pathb-jit") == 0) ? Jit : SharedObject;  // ("pathb-jit": the name from before pathb-jit)
 }
 
 TierOptions State::tier_options() const {
@@ -3720,6 +4431,7 @@ void State::enable_tier(const TierOptions& opt) {
   bool was_resolved = tier->resolved;
   tier->opt = opt;
   if (was_resolved) tier->resolved = false;  // the driver or the directories may have changed
+  tier->qapi_tried = false;                  // or the library
 }
 
 void State::tier_wait() {

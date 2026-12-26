@@ -46,6 +46,48 @@ void pathb_jit_threads(PathbJit *, int n);
 /* Whether debuggers are told of the code (GDB's JIT interface), before pathb_jit_link. By default when PATHB_JIT_GDB=1 is in the environment, or
    the process is traced and it is not 0. */
 void pathb_jit_gdb(PathbJit *, int on);
+/* Before the first unit: each exported function is reached through a slot, so that pathb_jit_update can give it other code. A call of it
+   from the units' code, a pointer to it and pathb_jit_sym all have the address of a stub, which jumps to what the slot holds. */
+void pathb_jit_slots(PathbJit *, int on);
+/* After pathb_jit_link: one more unit, compiled and loaded now. It may name what the earlier units export. An exported function of it that an
+   earlier unit exports as well is new code for that function, which needs pathb_jit_slots: one store to the slot, and every later call runs the new
+   code; a frame that is in the old code stays there. Other threads may run the code meanwhile. What else an earlier unit has defined, the
+   unit may define weakly (the earlier one is used) and not otherwise. After pathb_jit_init its constructors run here.
+   The unit's number (1 or more), or -1 (pathb_jit_error), and then nothing has changed. */
+int pathb_jit_update(PathbJit *, const char *name, const char *text, size_t len);
+/* Frees a unit of pathb_jit_update: its code, data, unwind tables and what a debugger was told, after its destructors. The caller promises that
+   no thread is in its code and that no address of its code or data is kept (the address of a function that an earlier unit exported is not one).
+   0; or -1 (pathb_jit_error), and it stays: a slot of an earlier unit has its code, or a later unit names something that it exports. */
+int pathb_jit_remove(PathbJit *, int unit);
+/* The same for every unit that exports no name of its own and whose code no slot has any more: what pathb_jit_update replaced. How many went. */
+int pathb_jit_collect(PathbJit *);
+/* How many units of pathb_jit_update there are, and (BYTES, if not null) the memory of all code and data of the context. */
+size_t pathb_jit_units(PathbJit *, size_t *bytes);
+/* A profile of the code that is compiled from now on (before the first unit, or between units of pathb_jit_update); PERIOD 0: none.
+   Each function has a count, which starts at PERIOD and goes down by one at each entry; with PATHB_JIT_LOOPS also at the end of each round
+   of a loop. When it is used up, the code calls HOT with the function's name (as pathb_jit_sym takes it), and goes on when HOT returns:
+   with a count of what HOT returns, or (0) without another call for this function. With PATHB_JIT_SITES a function also records what its
+   indirect calls call: SITES has one entry for each of its first 16, in the order of the IL: the last callee (null: none yet) and how many
+   times the callee was not the one before, the first call included.
+   Nothing is locked: threads lose counts, and HOT may run in several threads at once, in the thread of the code, which may call the context's
+   functions from there (pathb_jit_update) one thread at a time. HOT must not throw. */
+typedef struct {
+  void *callee;
+  unsigned long long changes;
+} PathbJitSite;
+typedef long long (*PathbJitHot)(void *user, const char *function, const PathbJitSite *sites, size_t n);
+enum { PATHB_JIT_LOOPS = 1, PATHB_JIT_SITES = 2 };
+void pathb_jit_profile(PathbJit *, long long period, int what, PathbJitHot hot, void *user);
+/* The name that a unit exports ADDRESS under (a function with a slot: its stub's), or null. */
+const char *pathb_jit_name(PathbJit *, void *address);
+/* Compiles the exported function NAME again and gives it the new code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when
+   the function's unit was compiled: its IL is kept then). The new code has no counts. With SIZE above 0 its calls of functions of its unit that
+   have at most SIZE instructions and blocks are inlined, two levels deep, and a call of a temporary that the profile saw one such callee of
+   (PATHB_JIT_SITES) becomes a test for that callee and its inlined code. When an inlined function gets other code from pathb_jit_update, NAME
+   goes back to the code that it had. The unit's number, or -1 (pathb_jit_error). pathb_jit_tier_stats: how many functions, inlined calls and
+   tests so far. */
+int pathb_jit_tier(PathbJit *, const char *name, int size);
+void pathb_jit_tier_stats(PathbJit *, size_t *functions, size_t *calls, size_t *guards);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

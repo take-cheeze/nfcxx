@@ -9,7 +9,7 @@ from the IL for each. Those, `scripts/setup-qbe-mir.sh` and the `QBEMIR_*` varia
 
 ```
 ruby scripts/pathb-jit.rb        # build/pathb-jit: libpathb-jit.so, libpathb-jit.a, pathb-jit, libnfcxxld.so
-build/pathb-jit/pathb-jit [--time] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
+build/pathb-jit/pathb-jit [--time] [--slots] [--profile N] [--tier SIZE] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
 tests/pathb-jit/all.sh           # the tests; PATHB_JIT_ARCH=aarch64 or riscv64: with that machine's cross compilers and qemu
 ```
 
@@ -21,7 +21,7 @@ scripts/pathb-jit.rb` builds `build/pathb-jit-riscv64`.
 ## The library
 
 `tools/pathb-jit/pathb-jit.h` has the interface. A `PathbJit` is a context: add units of IL text (`pathb_jit_add_il`), link once (`pathb_jit_link`), run the constructors
-(`pathb_jit_init`), and take addresses (`pathb_jit_sym`). Contexts are independent, and any number of them may be used in any number of threads. An error is a message with the
+(`pathb_jit_init`), and take addresses (`pathb_jit_sym`). More units can come later ("After the link"). Contexts are independent, and any number of them may be used in any number of threads. An error is a message with the
 unit's name and the line (`pathb_jit_error`), and the process goes on.
 
 - A name that the units do not define is looked up with `dlsym`; two units with a local function of the same name have one each.
@@ -61,6 +61,132 @@ first asks, and it is freed when the thread ends, after the destructors of `thre
 
 Small vectors that are made and dropped took a quarter of the compile time with `malloc`. `tools/pathb-cg/alloc.cpp` has a `new` and `delete` of its own with lists of free blocks by size, without locks,
 for a thread while a `cg::Heap` lives; the `pathb-cg` program uses it too. In `libpathb-jit.a` they are not there, as they would be the host's.
+
+## After the link
+
+A context can get more units while its code runs, and a function can get other code (`tests/pathb-jit/host/update.cpp`).
+
+- `pathb_jit_update(j, NAME, TEXT, LEN)` compiles and loads one more unit, and gives its number. It may name what the earlier units export; what no unit has is looked
+  up with `dlsym`, as at the link. Its constructors run there, when `pathb_jit_init` was called.
+- With `pathb_jit_slots(j, 1)`, before the first unit, an exported function of the new unit that an earlier unit exports is new code for that function. Without it that is
+  an error, as is a second definition of data or of a function that is not code of Path B's (inline asm). A weak definition of something an earlier unit has is the earlier
+  one's, as for a linker. A function that is not exported belongs to its unit: a later unit's function of that name is another one, and it cannot get new code.
+- `pathb_jit_remove(j, UNIT)` frees a later unit: its destructors run (each later unit has a `__dso_handle` of its own), the unwind tables and the debugger's entries go,
+  and the memory is unmapped. It refuses a unit that a slot still has code of, one that a later unit names something of, and one that imports `atexit` or the like.
+  `pathb_jit_collect(j)` frees all later units that export no name of their own and whose code no slot has: the ones that an update replaced.
+  `pathb_jit_units` counts the units and their memory.
+
+**How a call reaches a function.** With slots, each exported function of Path B's code has a stub (`jmp *slot(%rip)`; `adrp`, `ldr`, `br` on AArch64; `auipc`, `ld`, `jr` on
+RISC-V) and a slot, a word of the unit's data with the address of the function's code. The stub is the function's address for everything: a call from another unit, a
+pointer in code or data, `pathb_jit_sym`, the constructors' table. So a pointer that was taken before an update runs the new code, and two pointers to a function are
+equal whatever code it has. New code is one atomic store to the slot; no code is rewritten, and a frame that is in the old code ends there. Only the unwind tables and
+the debugger's symbols name the code itself. A call of a function of the same unit reads the slot itself (`mov slot(%rip), %r11; call *%r11`), which saves the stub's
+jump; the unit's symbol for that is `__pathb_jit_slot.NAME`. A later unit's calls do the same when the slot is within reach of the instruction (the loader asks for
+memory near it), and go through the stubs otherwise. A tail call is a jump to the stub, for which the unit's exported functions are compiled as names of another unit.
+The code cache's key has the two settings.
+
+What the indirection costs, in instructions of one call (callgrind, `tests/pathb-jit/bench.sh`) and in time (x86-64, ms, the best of 9 runs of 15 calls):
+
+| | as it is | all functions exported | with slots, through the stub (a build without the slot read) | with slots |
+|---|---:|---:|---:|---:|
+| `kfib(27)`, million instructions | 9.22 | 9.22 | 9.85 | 10.49 |
+| `kfib(32)`, ms | | 8.85 | 12.9 | 9.7 |
+| `kdot(500)`, `kmatmul(5)`, `kcollatz(20)`, million instructions | 3.09, 6.81, 17.30 | the same | the same | the same |
+
+A call costs one instruction more through the stub and two more with the slot read, but the stub's jump is a second branch whose target the processor has to predict:
+`kfib`, which does nothing but call, is 46% slower through the stub and 10% slower with the slot read. Code without calls of exported functions is the same. So slots
+are off by default, and a function that is not exported never has one.
+
+**What the host promises** when it removes or collects a unit: no thread is in the unit's code, nor between the read of a slot and the call (a thread that has been
+outside the context's code since the update is in neither), and no address of the unit's data or of its own functions is kept anywhere. The library does not look
+at stacks. `pathb_jit_update` and the others are for one thread at a time, as all calls on a context are; the other threads may run the code meanwhile.
+
+Not done: a function's `static` data is the unit's, so new code starts with new data; thread-local variables of an earlier unit are reached (through the call above),
+but a thread's block of a removed unit is freed only when that thread ends (the calling thread's at once).
+
+## Profile
+
+`pathb_jit_profile(j, PERIOD, WHAT, HOT, USER)` makes the units that are compiled from then on count (`tests/pathb-jit/host/profile.cpp`; `pathb-jit --profile N`). It is a step
+on the code generator's form of a function before its first pass (`profile` in `compile.cpp`), so it is the same on every machine, and the code cache's key has the settings.
+
+- **Entries.** A function's record is data of its unit (`__pathb_jit_prof.NAME`: the count, the context, and the sites). The entry block takes one from the count and tests
+  it; when it is used up, a block of its own calls the library, which calls `HOT(USER, NAME, SITES, N)` and sets the count to what that returns (0: never again for this
+  function). The call must cost the other entries nothing, so the parameters are stored in the frame before it and loaded behind it, and none of them needs a register
+  that a call keeps. `HOT` runs in the thread of the code and may call `pathb_jit_update`; the entry that it was called from goes on in the code that counted.
+- **Loops** (`PATHB_JIT_LOOPS`). A block with a jump back (to a block on the way from the entry to it) takes one from the count as well, without a test: a call there would
+  have every value of the loop live across it, which costs a tight loop its registers. So a loop makes the count run out sooner, and `HOT` is called at the function's
+  next entry. In a function with loops the count is a temporary, read at the entry and written at each return: in memory it is a load and a store that each round waits
+  for, which made `kdot`'s loop of five instructions 3.8 times as slow. What the function's calls and other threads count meanwhile is lost.
+- **Sites** (`PATHB_JIT_SITES`). Before each of a function's first 16 calls of a temporary the code stores the callee in the record and adds to a count when it is not
+  the one before (six instructions). `HOT` gets the records: a site with one callee has `changes` 1. `pathb_jit_name` gives the name that an address is exported under.
+
+Not counted: a function with a vector parameter has no test at its entry, and one whose parameter is assigned as a `w` and as an `l` neither.
+
+What it costs (`tests/pathb-jit/bench.sh`: million instructions of one call, counts that never run out; and ms, the second best of 7 runs of 15 calls):
+
+| | as it is | entries | and loops | and sites |
+|---|---:|---:|---:|---:|
+| `kfib(27)` | 9.22 | 13.03 | 13.03 | 13.03 |
+| `kdot(500)` | 3.09 | 3.09 | 4.63 | 4.63 |
+| `kmatmul(5)` | 6.81 | 6.82 | 8.49 | 8.49 |
+| `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 19.16 |
+| `kinl(200)` (a loop of two small calls) | 4.80 | 8.40 | 8.60 | 8.60 |
+| `kind(200)` (a loop of a call through a pointer) | 2.80 | 4.60 | 4.80 | 5.80 |
+| `kfib(32)`, ms | 8.8 | 13.0 | 13.8 | 13.8 |
+| `kdot(20000)`, ms | 10.2 | 10.2 | 10.3 | 10.3 |
+| `kmatmul(100)`, ms | 8.2 | 8.2 | 8.9 | 9.0 |
+| `kcollatz(300)`, ms | 57.6 | 54.6 | 54.0 | 53.9 |
+| `kinl(20000)`, ms | 100.9 | 110.7 | 112.0 | 112.1 |
+| `kind(20000)`, ms | 60.0 | 69.2 | 75.1 | 80.6 |
+
+An entry costs six instructions (the load, the subtraction, the store, the test and its jump, and the frame's room for the parameters), which is half as much again for
+`kfib`, whose function is 15 instructions, and a tenth for a loop that calls two small functions. A loop's round costs one to three cheap instructions.
+
+## A hot function again
+
+`pathb_jit_tier(j, NAME, SIZE)` compiles an exported function again and gives its slot the new code, as `pathb_jit_update` does (`tests/pathb-jit/host/tier.cpp`;
+`pathb-jit --profile N --tier SIZE` does it for each function whose count runs out). It needs the slots, and the profile on when the function's unit was compiled: only
+then is a unit's IL kept. The new unit is the function alone. The names that it uses are looked up in its own unit first (the unit's functions that are not exported, its
+data, its thread's variables), so the function's static data is the same as before. The new code has no counts, and it does not go to the code cache.
+
+Two changes are made on the code generator's form of the function before its passes (`inline.cpp`; `tools/pathb-cg` has no inliner, Path B inlines before it writes the IL
+and knows nothing of what ran):
+
+- **Small functions of the unit are inlined**: a call of a function with at most `SIZE` instructions and blocks becomes that function's blocks, with its places in the
+  frame added to the function's own, and then the calls in what that brought, once more. The function grows by at most 16 times `SIZE`.
+- **A test for the one callee** of a call through a pointer: where the profile's record of the site has one callee (`PATHB_JIT_SITES`), which is such a small function of
+  the unit, the call becomes `if (the pointer == that function) its blocks; else the call`.
+
+What is not inlined, because the copy would not have what the function relies on: a variadic function; one that returns or takes a structure, a parameter narrower than a
+word or an environment; one with landing pads, or a call that a landing pad follows; one that takes room on the stack that is not a constant, or not at its entry; one that
+calls `setjmp` or its like, or asks for its frame or return address; and an exported function whose code is not what this unit's IL says any more (it got new code, or
+another unit's definition stands for it).
+
+When an inlined exported function gets new code (`pathb_jit_update`), the functions that have it inside go back to the code that they had before `pathb_jit_tier`, with the
+same store to the slot: that code calls the function through its slot. Its counts have run out, so the host decides whether to compile it again. `pathb_jit_collect` frees
+the unit of a `pathb_jit_tier` when no slot has its code, under the same promise as for the others.
+
+What it gains (`tests/pathb-jit/bench.sh` and `bench.sh --time`: the counts run out after 1000, each function that got hot is compiled again, and the third call of the
+kernel is measured):
+
+| | as it is | with slots | counting (loops, sites) | again, nothing inlined | again, `SIZE` 24 |
+|---|---:|---:|---:|---:|---:|
+| `kfib(27)`, million instructions | 9.22 | 10.49 | 13.03 | 10.49 | 6.49 |
+| `kinl(200)` | 4.80 | 5.60 | 8.60 | 5.60 | 3.00 |
+| `kind(200)` | 2.80 | 3.00 | 5.80 | 3.00 | 3.20 |
+| `kdot(500)` | 3.09 | 3.09 | 4.63 | 3.09 | 3.09 |
+| `kmatmul(5)` | 6.81 | 6.81 | 8.49 | 6.81 | 6.81 |
+| `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 17.30 | 17.30 |
+| `kfib(32)`, ms | 8.8 | 9.8 | 13.9 | 8.9 | 5.0 |
+| `kinl(20000)`, ms | 101 | 106 | 114 | 109 | 55 |
+| `kind(20000)`, ms | 62 | 77 | 81 | 76 | 26 |
+
+`kfib` has itself inlined two levels deep (six calls less of seven), `kinl` its two calls of each round, and `kind` the test and the callee in the place of a call through
+a pointer: that is 0.2 million instructions more than the call, and less than half the time, because the processor no longer waits for the call and the return. The
+kernels without calls (`kdot`, `kmatmul`, `kcollatz`) only lose their counts.
+
+Not done: a function is not replaced while it runs. A loop that is entered once and runs long keeps the code that it was entered with; going over to new code at a
+jump back needs the loop's state passed to a function made from the loop, which is not written.
 
 ## macOS
 
@@ -119,4 +245,5 @@ took 13.2 ms where the text takes 12.4. A repeated line costs about 55 ns to wri
 assembler's 2.5 ms, the lines that are found again are a quarter; the rest is writing the object (0.8 ms), the directives (unwind information above all) and the lines that
 name a symbol (jumps and calls), each of which can get a short path of its own in the assembler, as a byte of data on a line has.
 
-qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link, once.
+qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
+afterwards is in "After the link", what the code can count in "Profile", and what is done with that in "A hot function again".

@@ -378,6 +378,8 @@ For the test drivers the environment does the same when the `State` is created: 
 `NFCAST_TIER_THRESHOLD=n` (calls and loop iterations; the tests use 1), `NFCAST_TIER_CACHE=dir`, `NFCAST_TIER_RT=dir` (where
 `nfcast_tier_rt.h` is, if not next to `nfcast_tier.cpp`), `NFCAST_TIER_DEBUG=1` (what it compiles, loads and refuses, on stderr),
 `NFCAST_TIER_COUNT=1` (take part in a count run: "Counts per line", "The C tier"),
+`NFCAST_TIER_JIT=pathb` (the units' code is made in the process by pathb-jit, "In process through pathb-jit"; with it
+`NFCAST_TIER_DIRECT=0`, `NFCAST_TIER_UPGRADE=1`, `NFCAST_TIER_JIT_LIB=path`),
 `NFCAST_TIER_PROFILE=1` (the compiled functions call the profiler runtime on entry and exit, the shared objects depend on
 `libnfcxx_prof.so` (built once into the cache from `lib/prof`), the compiles use the gcc back end, and the cache key includes the flag;
 `NFCXX_PROFILE` names the file the records go to. The process has one runtime, so a run that compiles several units writes one profile
@@ -385,7 +387,7 @@ of all of them; `tests/ast/profile/two.lua` checks it);
 the driver is `$NFCXX`, else `<repo>/nfcxx`, else `nfcxx` on `PATH`. `State::tier_state(fn)` says what became of a function
 (`cold`, `compiled ii->i`, `ineligible: why`, `failed ...`), `State::tier_wait()` waits for the compiles that are running. The other
 fields of `TierOptions` are `threshold` and `loop_threshold`, `jobs` (compiles running at once in `Async`), `driver`, `cache_dir`,
-`rt_dir` and `timeout`.
+`rt_dir` and `timeout`, and those of the pathb-jit route: `route`, `direct`, `upgrade` and `jit_lib`.
 
 ### When, and what
 
@@ -410,9 +412,12 @@ A **numeric kernel** is a function whose body has only:
 | reads of upvalues and globals | numbers and booleans, read again at every entry |
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
+| `t[k]`, a read of a table element | `t` a parameter, an upvalue, a global or a live local of a loop that holds a table, `k` an integer: the array part, read only (see "Table elements in the C tier") |
+| `x ?? y` (docs/notes/luajit.md) | `x`: a number or a boolean is never nil. `f() ?? y` with `f` returning nothing is the call, then `y` |
+| calls of the math library functions listed in "Native calls" | `math.floor(x)`, `local floor = math.floor ... floor(x)`: run as operations, not as calls |
 
-and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions without a tier
-signature (the math library included, but for `math.sqrt` and `math.abs` bound at load by `State::bind_globals`; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
+and nothing else: no tables but for those reads (no store, no field, no constructor), no strings, closures, varargs, assignments to globals or fields, native functions without a tier
+signature (but for the math library functions that are run as operations; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
 those simply stays interpreted. (A loop that is taken over in the middle of a call may also call a function that a local of the
 running function holds, and read and assign the locals that closures capture: see "Loops".)
 
@@ -554,6 +559,74 @@ The generated code calls a native through `nfcr_Ctx::ncall` with its arguments a
 2 boolean) and gets the result back the same way; a non-zero answer means abandon. `tier_native_calls` counts the calls compiled code
 made, `tier_replays` the calls answered from the queue.
 
+**Math library functions as operations.** A call of one of these is not a native call in compiled code but the operation itself,
+with no record and no call through the engine: `math.floor`, `math.ceil`, `math.min`, `math.max`, `math.abs`, `math.fmod`,
+`math.tointeger`, `math.ult`, `math.sqrt`, `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos`, `math.atan` (one or two
+arguments), `math.exp` and `math.log` (one argument). None of them has an effect or reads anything but its arguments, so a run that is
+abandoned has nothing of theirs to undo. Which native a call names is `native_math_op` (`nfcast_lib.cpp`, a `MathOp`); the callee may be
+
+- a constant, when the field was bound at load (`State::bind_globals`, `NFCAST_BIND=1`): nothing to check;
+- an upvalue, a global, or (in a loop that is taken over) a local of the running function that holds the function when the unit is
+  built (`local floor = math.floor`): the binding is an entry guard, checked like the binding of a called script function, and a
+  binding that holds anything else is `tier_guard_misses` and an interpreted call;
+- the field itself, `math.floor(x)`, read at every call in the interpreter: accepted once the field node has settled on reading a
+  table (`FieldTab`, the only field class `tier_view` shows, as `K_FIELD`; a node that is still collecting feedback makes the function
+  refused this time, and it is looked at again), and only as a callee, with a global as the table. The entry guard reads the global
+  and the field again (a field that is there is read raw, so a metatable does not matter). A field read as a value (`math.pi`
+  without the binding) is still refused.
+
+The results are the interpreter's, the kinds included (`tests/ast/cases/tier_math.lua` against a real Lua 5.4, `tests/ast/tier.cpp`):
+
+| Function | In compiled code |
+| --- | --- |
+| `floor`, `ceil` | an integer stays; a float gives the integer, and a float whose floor is not an integer (beyond 2^63, an infinity, a nan), where the interpreter gives a float, **abandons the run** |
+| `tointeger` | an integer stays; a float with an integer value gives it; any other float (the interpreter gives nil) abandons the run |
+| `min`, `max` | up to 12 arguments. The result is one of the arguments as it is: all integers give an integer, all floats a float, a mix a number of either kind (`n`). Two arguments that are not ordered keep the first (`v < best ? v : best`), so `min(nan, 1)` is nan, `min(1, nan)` is 1 and `min(0.0, -0.0)` is `0.0` |
+| `abs` | keeps the kind; the most negative integer stays |
+| `fmod` | two integers: C's remainder (the sign of the dividend), 0 for a divisor of -1, and a zero divisor abandons the run (the interpreter raises `bad argument #2 to 'fmod' (zero)`); otherwise C's `fmod` on doubles. Not lowered when an argument is a number of either kind |
+| `ult` | two integers, compared unsigned; a boolean |
+| `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log` | the libm function the interpreter calls, through a pointer the C compiler cannot see through (it would fold `sin(0.5)` with its own rounding); `sqrt` and `fabs` are exact and called directly |
+
+A math function is a native call in the interpreter, and a native call at `State::max_depth` raises `stack overflow`. A compiled
+function that has one of these operations therefore abandons its run when it is entered at the limit (one test after the depth is
+counted; a loop that is taken over tests it once), and the interpreter raises the error where it finds it. The helpers
+(`nfct_ffloor`, `nfct_imin`, the pointers to libm) are emitted into a unit only when it uses them, so the text of a unit without
+them is what it was. In a count run (`NFCAST_TIER_COUNT`) a callee that is a global or a field is refused: the interpreter counts the
+read of the global, which the operation does not make. Not lowered: `math.log` with a base, `math.modf` (two results),
+`math.random` (it has state), and any function called with another number of arguments than the table says.
+
+`math.min` and `math.max` themselves were changed to do what Lua 5.4's do: they compare their arguments with `<` (strings, and
+values with `__lt`, included) and return the argument itself; before, they converted strings to numbers and refused everything
+else with `number expected`. The fuzzer found it (`FUZZ_MATH=1 tests/ast/fuzz_tier.sh`: eight of thirty seeds differed from the
+reference in an error message, with the tier off too).
+
+### Table elements in the C tier
+
+A kernel, or a loop that is taken over, may **read** elements of a table: `s = s + t[i]`, `a[i] * b[i]`, `local x = t[k]`. It
+stores nothing into one, which is what keeps the rule of "Soundness": a run that is abandoned has changed nothing, so the
+interpreter can do it again.
+
+- **The table** is a value of type `t` (`Y_T`, the `Table*` as a word): a parameter (`compiled ti->n` in `tier_state`), a live
+  local of the loop, an upvalue or a global. The entry guards are the ones there were: the argument, the local or the free
+  variable holds a table. Nothing else can be done with one: it is not assigned (`local u = t` is refused), returned or
+  compared; it may be passed to another kernel of the unit, which reads it.
+- **The read** is compiled only from the node class a table read with integer keys has settled into (`IndexArr`, the JIT's rule:
+  no feedback is skipped), with an integer key. It is `nfct_idx` (emitted into a unit that uses it, with the offsets of
+  `Table::arr` and `Table::asize` of this build, taken from a probe object as the JIT takes them; a build whose `Value` is not 16
+  bytes with the tag first refuses the read): key `k` is `arr[k - 1]` for `1 <= k <= asize`, read again at every access, since a
+  native the code calls may grow the table.
+- **The value** is a number of either kind (`n`): the element's tag says whether it is an integer or a float, so one compiled
+  function serves arrays of integers, of floats and of both, and `s + t[i]` with a float `s` is a float addition.
+- **Everything else abandons the run**: a key outside the array part (the hash part, or nil), a hole, a boolean, a string or a
+  table as the element. The interpreter then does what it does: the hash lookup, the metatable's `__index`, or the error with its
+  message. A table with a metatable needs no test, because an element that is there is read raw by the interpreter too. A version
+  or a loop that is abandoned in more than a quarter of its runs, after eight, is given up, as always.
+- **Not lowered**: stores (`t[k] = v`, the JIT's part), fields, `#t`, keys that are not integers, and a count run
+  (`NFCAST_TIER_COUNT`: the interpreter counts the bytes of the read on its line).
+
+`tests/ast/cases/tier_tables.lua` (against a real Lua 5.4, every configuration) and a section of `tests/ast/tier.cpp` check the
+results, the abandoned runs and the guards.
+
 ### Loops: on-stack replacement
 
 A function that is called once and runs a hot loop is not helped by compiling the function: the call is over before the code is
@@ -574,6 +647,9 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   `#t` or a call of a native function. The test of a `while` is the first thing the compiled loop runs, and a `repeat` starts at its
   body.
 - **What it may contain.** What a kernel may, and a `return` of a number or a boolean (or of nothing) from the function the loop is in.
+  Of a named vararg `...args` of that function: `args.n` and `args[k]` with a constant integer `k`. They are free variables of the
+  loop like an upvalue (`FreeVar` kinds 3 and 4): read from the frame at every takeover, with the kind they had when the loop was
+  compiled as the guard (a nil, past the end, is never compiled).
   A callee may also be a local of the running function (`local function sq`), checked like an upvalue or a global at every entry.
 - **Soundness.** As for a kernel: the compiled loop has no side effects until it ends (it works on copies of the locals and of the
   assigned upvalues), so whatever it assumed and finds untrue is handled by abandoning the run, and **the interpreter goes on from the
@@ -583,10 +659,10 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   anew, and one that is abandoned in more than a quarter of its runs, after eight, is given up. The entry guards (the callees, the types
   of the free variables, the types of the locals, the depth and the stack, and the cells) are checked at every takeover.
   A loop that was not lowerable is looked at again at three growing gaps, then left alone for good.
-- **What is not covered.** Loops whose bodies are not kernels (a table, a string, a closure, a native call, a global write); a
+- **What is not covered.** Loops whose bodies are not kernels (a table store, a string, a closure, a native call without a signature, a global write); a
   `for ... in` loop (`pairs`, `ipairs`, any iterator: nothing is compiled for them, and a `pairs` loop's body that calls such loops
   is ordinary interpreted code around a compiled inner loop); a live local that is nil, a table, a string or a function at the time
-  (a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
+  (a table is fine when the loop only reads its elements; a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
   locals; a loop inside an inlined body. A loop taken over from the middle is taken over only at the top of an iteration, not
   inside the body of an iteration.
 
@@ -597,7 +673,7 @@ argument types of the call (one instance per combination of argument types, foun
 how a recursion gets its result type); writes C++ with one `static` function per instance on unboxed `long long`, `double` and `nfcr_N` and an entry point `nfcast_tier_run(ctx, args, result)`; pastes `nfcast_tier_rt.h` in front; and hashes the text with the
 driver's path and `NFCXX_BACKEND`. If `<cache>/nfcast-tier-<hash>.so` exists it is loaded (`tier_cache_hits`, no process runs: a
 second `State`, or a second run of the program, compiles nothing); if not, `nfcxx -shared` makes it (`tier_compiles`; about 0.2 s for a
-small unit on either back end) and it is installed with a rename, so that another process building the same code
+small unit on either back end when this was written, 0.7 s on Path B when "In process through pathb-jit" was first measured) and it is installed with a rename, so that another process building the same code
 never sees half a file. The source stays next to it as `.cpp`. The cache directory is created with mode 0700 and refused unless
 the user owns it and nobody else can write to it, because the shared objects in it are executed (nfceval's rule; the cache is
 never cleaned). Nothing generated depends on addresses or on the State: the text of a program's kernels is the same on every run.
@@ -615,6 +691,177 @@ a compile thread would be possible there, macOS still has the global. A State th
 (no driver, the driver exits non-zero, a timeout, a bad `dlopen`) is `tier_failed` and nothing else: the function stays
 interpreted.
 
+### In process through pathb-jit
+
+An opt-in second route, `TierOptions::route = TierOptions::Jit` (or `NFCAST_TIER_JIT=pathb` in the environment, which makes it
+the default of a `TierOptions`; the name follows nfceval's `NFCEVAL_JIT=pathb`, `eval.md`): the generated C++ still goes through
+the front end to Path B's IL in a child process, but the IL is compiled in the host by `tools/pathb-jit` (`pathb-jit.md`), which
+is Path B's own code generator and assembler: no linker, no shared object, no `dlopen`. The default stays `nfcxx -shared`.
+The route was first made for qbemir (MIR), which pathb-jit replaced; `NFCAST_TIER_JIT=qbemir` still selects it.
+
+**Where the time of a compile was** when the route was made (the toolchain has changed since: the default route's `fib` was 661 to
+681 ms then and is 382 to 387 ms now). One `nfcxx -shared` of a generated unit, Path B (a preload in every Ruby process of the
+driver that logs its start and end; 4 cores that other jobs were using), for the unit of `fib` (one function, 14 KB of C++, of which
+12 KB are `nfcast_tier_rt.h`) and for a unit at the limit of 24 functions (37 KB, each function a call, a `for` and a `while` loop
+on floats):
+
+| stage (ms) | `fib` | 24 functions |
+| --- | --- | --- |
+| the driver before the compile: Ruby with RubyGems (50), the plan, eleven helper processes, the host probes (`g++ --version`, `g++ -E -v`, each twice) | 410 | 410 |
+| `pathb-cc.rb` itself (its start, `uname`, the `timeout` wrappers) | 90 | 90 |
+| the front end, `pathb-dump.rb`: EDG's `cpfe` (16 to 50 under `strace`) and two more `g++` probes | 53 | 61 |
+| Path B's IR passes (`pathb-ir-flat.rb`, the inliner above all) | 33 | 441 |
+| the IL and the code: `pathb-ssa-build`, the code generator, the assembler (the last two: 15) | 32 | 361 |
+| the link: `pathb-ldrt.rb`, `gcc-cc.rb`, `cc -shared`, `ld` | 100 | 100 |
+| the whole compile | 728 | 1471 |
+
+So the front end is under 7% of a compile, and what an in-process back end replaces (code generator, assembler, link) was 115 ms.
+More than half of a small compile was the driver getting to the compiler. The route therefore does two things:
+
+1. **The code is made in process.** The child writes the unit's IL (`NFCXX_PATHB_IL=1`, as for nfceval), which is kept in the cache
+   as `nfcast-tier-<hash>.ssa` (the key says `route:jit`; the IL is Path B's whatever `NFCXX_BACKEND` is, and a gcc-built host
+   runs it too); the host reads it, and `pathb_jit_add_il`, `pathb_jit_link` and `pathb_jit_sym("nfcast_tier_run")` give the entry
+   point: 0.6 to 0.8 ms for the unit of `fib`. pathb-jit's code cache is `<cache>/jit`, so a second process reads the IL and takes
+   the machine code from there: 0.1 ms, and 0.4 ms for the whole load, against 0.1 ms for the `dlopen` of a shared object.
+2. **The child is Path B's compiler, not the driver** (`TierOptions::direct`, default on; `NFCAST_TIER_DIRECT=0` for the driver):
+   `scripts/pathb-cc.rb` next to the driver, when it is there, started as the driver starts it (Ruby without RubyGems, with the
+   driver's cache of compiled Ruby).
+
+The child keeps Path B's IR passes. With qbemir it ran with `--ir-opt=none`, because MIR inlined the small functions of
+`nfcast_tier_rt.h` itself; `tools/pathb-cg` inlines nothing, and without the passes those functions stay calls. Measured on
+`tests/ast/bench_tier.sh` (Path B, seconds, cache warm, best of three; default route, this route with the passes, without):
+`accum` 0.06, 0.07, 0.20; `intloop` 0.04, 0.04, 0.16; `osr` 0.11, 0.11, 0.30; `mathfn` 0.17, 0.17, 0.22; `tables` 0.38, 0.38,
+0.47. With the passes the code is the default route's, as it is the same code generator's.
+
+**Latency** (ms from the moment the build is asked for to the code being installed and callable, the figure
+`NFCAST_TIER_DEBUG=1` prints; Path B host, `Sync`, three runs, the unit of `fib`): 382 to 387 on the default route, 154 to 165 on
+this one; warm 0.1 and 0.4. Whole runs with the cache empty (`tests/ast/bench_tier.sh`, seconds, default route and this one):
+`fib` 0.53 and 0.19, `accum` 1.05 and 0.44, `integrate` 1.07 and 0.37, `mandel` 1.54 and 0.50, `mathfn` 2.24 and 0.83, `osr` 1.63
+and 0.57, `tables` 4.04 and 1.70.
+
+**What the route leaves to the shared-object route**, each counted in `tier_jit_fallbacks` (the unit is then built by `nfcxx
+-shared` as before, so the mode never loses a unit):
+- no pathb-jit: `libpathb-jit.so` is not built or not found (`TierOptions::jit_lib`, `$NFCAST_TIER_JIT_LIB`, `$NFCEVAL_JIT_LIB`,
+  `build/pathb-jit/libpathb-jit.so` next to the driver or in the checkout, `libpathb-jit.so` on the loader's path; it is loaded at
+  the first compile, `RTLD_LOCAL`, as nfceval loads it, and a host that never asks for the route never loads it);
+- a profile build (`TierOptions::profile`): it is the gcc back end's and links the profiler runtime (not counted as a fallback: the
+  route is not tried). A count build (`NFCAST_TIER_COUNT`) is taken: its counters are plain stores through the context;
+- IL that pathb-jit refuses, a unit Path B refuses (its status 3, or an object where the IL should be), and a child that fails.
+For the refusals that are of the unit and not of the run, a file `nfcast-tier-<hash>.noil` next to the cache entry says why, and
+the next process goes to the shared object at once (the file stays until the cache directory is cleared).
+The two things the tier did for qbemir are gone: the volatile loads of `nfct_pow_p` and `nfct_opq_p` are IL that pathb-jit reads
+as it is, and a unit with a function that never returns compiles as any other (MIR's inliner crashed on one).
+
+`TierOptions::upgrade` (`NFCAST_TIER_UPGRADE=1`) is from the time when the in-process code was MIR's and slower on loops: once
+the route's code is installed, the unit's shared object is built in the background and the calls after it has been loaded run it
+(`tier_jit_upgrades`). The code is now the same either way, so it only costs the second build; it is kept and tested, off by default.
+
+Otherwise the route is the tier as it was: the versions, the guards, `tier_state`, the on-stack replacement of loops, the JIT's
+tier-up to this tier and the count builds do not know which route made the code. In `Async` mode the child writes the IL and the
+call that finds it ended compiles it, in the engine's thread. A version that goes away frees its context (`pathb_jit_fini`,
+`pathb_jit_free`), as it closes a shared object. `tests/ast/tier_jit.sh` (run by `tests/ast/run.sh` for its Path B build, skipped
+without `libpathb-jit.so`) runs the tier's cases on the route, and `NFCAST_TIER_JIT=pathb tests/ast/run.sh` runs the whole suite
+on it; `tests/ast/tier.cpp` has the checks through the API.
+
+What would cut the rest: the child is still some 150 ms for a small unit, nearly all of it Ruby processes and compiler probes.
+None of that is needed for a numeric kernel: the lowered form the tier types (integers, floats, numbers of either kind) could be
+written as IL directly, with the operators of `nfcast_tier_rt.h` compiled to IL once (and inlined by a pass of the tier's own),
+and then a compile is the millisecond pathb-jit takes and no process starts at all. The next section is that route (with the
+operators written in place and not inlined from the header's IL).
+
+### The IL written by the tier
+
+A third route, also opt-in: `TierOptions::route = TierOptions::Il` (`NFCAST_TIER_JIT=il`): the tier writes the unit's IL itself, from the typed lowered form, and pathb-jit compiles it in the host. No C++ is written, no
+front end runs and no process is started: a host with this route and `libpathb-jit.so` needs no compiler on the machine.
+
+**The writer** is `IlGen` (`lib/ast/nfcast_tier_il.hpp`, a part of `nfcast_tier.cpp`), a second writer of the lowered form next
+to `Gen`, which writes the C++. They take the same `Unit` and the same typing (`Infer`), and the code has the same interface:
+`nfcast_tier_run(cx, args, result)`, the context's fields, the depth count, the words of the free variables and of the results,
+the wrappers and the dispatch of tail jumps, the loop that is taken over with its three words of `for` state. So the versions, the
+guards, the replay of natives and the on-stack replacement do not know which writer made the code.
+
+**The operators of `nfcast_tier_rt.h` are written in place.** The other choice was to compile the header to IL once and inline its
+functions with a pass of the tier's own: that needs the header's IL made at build time (by Path B, which a gcc-built host does not
+have), a parser of IL and an inliner in the tier, and it would inline what Path B's passes leave of C++ written for another
+purpose. Written in place, an operation is a few lines of `IlGen` next to the name of the function it is the IL of (`nfcr_idiv`,
+`nfcr_imod`, `nfcr_shl`, `nfcr_f2i`, `nfcr_lt`, ...), and the writer knows what the C++ compiler has to find out: an integer
+addition is one `add`, a division by a constant that is not zero has no test, a number of either kind (an `nfcr_N`) is two
+temporaries, its bits and its flag, and a function that returns one returns the bits and leaves the flag in the context. The one
+thing that stays a function is the rare half of a comparison of an integer with a float (an integer beyond 2^53), written into
+the unit when it is used. The libm functions (`floor`, `fmod`, `pow`, `sin`, ...), `longjmp` and `_setjmp` are calls that pathb-jit
+resolves in the host. The two writers must change together; `tests/ast/cases/tier_edges.lua` is the check that they agree, on
+every operator over the edge values of both kinds, in every typing.
+
+The IL is not in SSA form: a variable of the lowered form is one temporary with as many definitions as it has assignments, and
+`tools/pathb-cg` makes the SSA form. For the unit of `fib` it is 63 lines (1.2 KB), against 110 lines (2.3 KB) of Path B's IL
+for the same unit's C++: Path B's has the checks of the stores into the result (`pathb_check`) and the escapes of the frame's
+slots, the tier's has copies that the code generator removes.
+
+**What is covered**: everything `Gen` writes, so every unit the tier makes. Integers, floats, booleans and numbers of either kind;
+the arithmetic, bitwise and comparison operators with the errors that abandon a run; `and`, `or`, `not` and the conditional
+expression; locals, upvalues and globals that are read, and those that are assigned and written back; `if`, `while`, `repeat`,
+numeric `for` with integer, float and mixed bounds (the overflow and step rules of `forprep`), `break`, `goto`; calls of
+other instances, of the function itself and tail calls as jumps; natives with a tier signature and their replay; the math
+functions that are operations; reads of table elements; loops taken over, with their results; count builds (`NFCAST_TIER_COUNT`).
+
+**What falls back**, each unit counted in `tier_il_fallbacks` and then offered to the pathb-jit route (and by that one to the
+shared object), so the mode never loses a unit:
+- no pathb-jit (the library is not built or not found), or IL that pathb-jit refuses;
+- a host that is not a 64-bit one with 8-byte `long` and `double` (the layout of `nfcr_Ctx` is written into the IL as offsets);
+- units past `TierOptions::il_max` (`NFCAST_TIER_IL_MAX=n`; unlimited by default): the switch for the tests of the way back and
+  for finding a unit whose IL is wrong, by halving;
+- a profile build (`TierOptions::profile`) never comes here (not counted): it is the gcc back end's.
+On the tier's cases (`tier_kernels`, `tier_osr`, `tier_math`, `tier_tables`, `tier_edges`: 128, 105, 54, 15 and 68 units) and on
+600 seeds of `tests/ast/fuzz_tier.sh` (6874 units, half of the seeds with `FUZZ_MATH=1`) no unit fell back.
+
+**The caches.** The IL is not kept: writing it takes some 20 µs, less than reading a file. pathb-jit's code cache
+(`<cache>/jit`) is used as on the pathb-jit route, and a unit whose machine code comes from it counts in `tier_cache_hits`; one
+that is compiled counts in `tier_compiles`, though nothing was started. The tier's sharing by Merkle hash (`TierOptions::share`)
+does not apply: it saves compiles, and there is no compile to save. With `NFCAST_TIER_DEBUG=1` the IL of every unit is left in
+the tier's cache as `nfcast-tier-<hash>.il.ssa`, and `PATHB_JIT_DUMP=1` prints the assembly.
+
+**In `Async` mode** there is nothing to do in the background: the unit is compiled in the engine's thread by the call that asked
+for it, which takes less than the `fork` of the other routes.
+
+**Latency** (ms from the moment the build is asked for to the code being callable, as above; Path B host, `Sync`, four cores that
+other jobs were using, which is why the other routes are slower here than in the figures above). The unit of `fib`, three runs
+each: 1.0 to 1.4 on this route (0.6 of them in pathb-jit, the rest the load of the library and writing the IL for
+`NFCAST_TIER_DEBUG`), 203 to 237 on the pathb-jit route. The 128 units of `tests/ast/cases/tier_kernels.lua`, cache empty: 44 ms
+in all on this route (0.35 a unit, 1.0 the slowest), 23.4 s on the pathb-jit route (183 a unit) and 91.5 s on the default one (715
+a unit). From the caches: 0.13 a unit here (the IL is written again and the code comes from pathb-jit's cache), 0.08 and 0.06 on
+the two others. With pathb-jit's cache off a unit took 0.18, so the cache is kept, but it is no longer what makes a second run
+fast.
+
+**Whole runs** (`tests/ast/bench`, wall seconds, the Path B build of the driver, every function and loop compiled at its first
+call or iteration; "cold" is one run with an empty cache, "warm" the best of three after it; the same loaded machine, so the
+figures are good to about 20%):
+
+| program | interpreter | default route, cold | warm | pathb-jit route, cold | warm | this route, cold | warm |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `accum` | 0.94 | 1.41 | 0.066 | 0.47 | 0.065 | 0.065 | 0.063 |
+| `fib` | 0.40 | 0.60 | 0.023 | 0.19 | 0.022 | 0.026 | 0.023 |
+| `integrate` | 1.47 | 1.58 | 0.038 | 0.53 | 0.041 | 0.041 | 0.036 |
+| `intloop` | 1.53 | 1.71 | 0.057 | 0.52 | 0.058 | 0.051 | 0.042 |
+| `mandel` | 0.33 | 2.63 | 0.012 | 0.84 | 0.015 | 0.015 | 0.010 |
+| `mathbind` | 3.50 | 3.74 | 0.192 | 1.32 | 0.225 | 0.172 | 0.163 |
+| `mathfn` | 3.53 | 3.22 | 0.199 | 1.13 | 0.200 | 0.142 | 0.142 |
+| `osr` | 2.69 | 2.16 | 0.125 | 0.74 | 0.132 | 0.118 | 0.111 |
+| `tables` | 1.42 | 5.29 | 0.437 | 2.11 | 0.447 | 0.290 | 0.238 |
+
+So a cold run is a warm run: the compile no longer shows. The code is as fast as the C++ routes' where the C++ compiled to the
+same instructions, and faster in `mathfn`, `mathbind` and `tables` (0.13 against 0.17, and 0.21 against 0.38, on a quiet
+machine), where Path B's passes leave calls in the loops that the writer writes in place (the read of an element, `nfct_idx`, in `tables`;
+`nfcr_imod` and `nfcr_f2i` in `mathfn`; the units of `tables` are 1683 lines of IL here and 5011 from the C++). One thing was slower
+at first and is the rule for the writer: `intloop` (`s + i * 3 % 7`) took 0.055 s against 0.038 s, because the floored modulo
+was written without a branch (the remainder, two comparisons, a mask and an addition) where the C++ has an `if` that is hardly
+ever taken; `PATHB_JIT_DUMP=1` showed eleven instructions in the loop for it. Written as the two jumps it is 0.040 s. The same
+was done for the floored division.
+
+`tests/ast/tier_il.sh` (run by `tests/ast/run.sh` for its Path B build, skipped without `libpathb-jit.so`) runs the tier's cases
+on the route with a driver that does not exist, and the ways back with the real one; `NFCAST_TIER_JIT=il tests/ast/run.sh` runs
+the whole suite on it and `NFCAST_TIER_JIT=il tests/ast/fuzz_tier.sh` the fuzzer, whose summary then says how many units were
+written as IL; `tests/ast/tier.cpp` has the checks through the API.
+
 ### Counters
 
 `State::stats` gets: `tier_compiled` (versions that became callable: compiled or loaded), `tier_compiles` (driver runs),
@@ -628,13 +875,21 @@ that has compiled code went on in the interpreter: a guard failed or a run was a
 cannot be compiled, counted once). `TierOptions::osr` (default true; `NFCAST_TIER_OSR=0`) turns the loops off;
 `State::tier_loops(fn)` says what became of the loops of a function (`line 3: compiled ii; line 9: ineligible: why`).
 The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_failed`) count the versions of loops too.
+The pathb-jit route ("In process through pathb-jit") adds `tier_jit` (versions whose code pathb-jit made or loaded in the process),
+`tier_jit_fallbacks` (versions it left to the shared-object route) and `tier_jit_upgrades` (versions that went on to their
+shared object); `tier_compiles` then counts the runs of Path B's compiler as well as the driver's.
+The IL route ("The IL written by the tier") adds `tier_il` (versions whose IL the tier wrote and pathb-jit compiled or loaded)
+and `tier_il_fallbacks` (versions it left to the pathb-jit route, where they count again as `tier_jit` or `tier_jit_fallbacks`).
 
 ### Limits
 
 - On-stack replacement takes a loop over only at the top of an iteration and only for the shapes above; the list of what it does
-  not cover is in "Loops". A hot loop whose body has a table access or a native call still runs entirely in the interpreter.
-- Only the shapes above. In particular calls of native functions without a tier signature (`math.floor`; `math.sqrt` unless bound at load), tables
-  and function values stay interpreted.
+  not cover is in "Loops". A hot loop whose body stores into a table, or calls a native without a tier signature, still runs
+  entirely in the interpreter unless the JIT takes it; reads of table elements are compiled ("Table elements in the C tier").
+- Only the shapes above. In particular calls of native functions without a tier signature (but for the math library functions of
+  "Native calls"), tables and function values stay interpreted.
+- A math function that abandons the run (`math.floor` of a float beyond the integers, `math.tointeger` of a float with a fraction)
+  costs the run and its redo, like any abandoned run; a kernel or loop that meets such values often is given up by the usual rule.
 - Types are static: a variable is an integer, a float, a boolean or a number of either kind for the whole function; one that is a
   boolean and a number, or a function called with a string or a table, is not compiled. A number of either kind carries its flag and
   tests it in every operation, so it is slower than a plain `double`. At most four versions
@@ -662,14 +917,19 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
 - A `for` loop with a NaN start or limit does what Lua's `forprep` does (the body of a float loop runs once; `nfcr_forlimit` takes a
   NaN limit as Lua does), in the generated code as in the interpreter.
 - It needs POSIX (`fork`, `dlopen`), the nfcxx driver and the `lib/ast` directory next to it at run time.
+- A compile is a child process: 0.4 s for a small unit on the default route, most of it the driver and Path B's Ruby stages,
+  not the front end or the back end ("In process through pathb-jit" has the timeline). The pathb-jit route brings that to
+  0.15 s with the same code; a profile build still takes the default route.
 
 ### JIT: machine code for loops (integers, floats and table elements)
 
 `TierOptions::jit` (off by default; the test driver takes `--jit`, with the tier on) takes a hot loop over with x86-64 machine
 code instead of the C tier. It uses the same hook as the C tier's on-stack replacement (`tier_loop` in `nfcast_tier.cpp`, the same
 takeover points at the top of an iteration, the same state handed over for a `for` loop), the same rule that an assumption checked at
-entry that fails leaves the loop to the interpreter, and the same reason that is sound: the code has no side effects and allocates
-nothing. A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
+entry that fails leaves the loop to the interpreter, and the same reason that is sound: what the code has done when it leaves is
+what the interpreter would have done up to that point (its stores to tables are the interpreter's stores, and the locals are written
+back). The code allocates only through the interpreter's own table store, and gives the collector the interpreter's safe points
+(see "Allocation and safe points"). A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
 
 Files: `lib/ast/nfcast_jit.hpp` (the interface, the `jit::Code` of a loop) and `lib/ast/nfcast_jit.cpp` (the encoder, the walk over the
 tier's view of the loop, and the mapping of the code). No dependency is added: `mmap` and `mprotect` from libc, the instructions' bytes from the assembler's
@@ -708,8 +968,14 @@ the JIT is off: every loop is refused with the reason "not available on this hos
   which compare an integer beyond 2^53 with a float without rounding the integer) and `raw_equal` for `==` (see "The calls"); `>` and
   `>=` are the `<` and `<=` of the operands swapped, as the interpreter has them. `and`, `or`, `not`; `if` / `elseif` / `else`. A constant
   or a number as a condition is true or false as Lua says.
+- the math library functions as operations (below, "Math functions"): `math.floor`, `ceil`, `min`, `max`, `abs`, `fmod`,
+  `tointeger`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`.
+- the 3.0 syntax (docs/notes/luajit.md, "The tiers"): `x ?? y`; the hidden slot of a compound assignment to a computed key, which is
+  declared where it is bound (a statement) and read as a local; `args.n` and `args[k]` of a named vararg, the second like a table
+  element (`vararg_addr`: the frame is the first word of the run's context, `Frame::va` and `Frame::nva` at offsets taken from the
+  interpreter's layout, as the table's are).
 - statements: `local` with one value for each name, and assignment (also several at once), and the stores of table elements (below).
-- table elements (below): `a[k]` in a condition, and `a[k] = v`, for a table live-in.
+- table elements (below): `a[k]` in a condition, as a number in an expression, and `a[k] = v`, for a table live-in.
 
 
 **Refused at compile time** (the loop is left to the interpreter or the C tier, and `jit_refused` counts it once): a bitwise operator on
@@ -717,8 +983,8 @@ a float, even one with an integer value (the interpreter raises "has no integer 
 does not encode that error); a local that takes the other type in an assignment (an integer in a float local, a float in an integer
 one); a comparison or a logical operator used as a value; a call the subset does not cover (see "The calls to Lua functions"); an
 upvalue or a global read as a value (a callee is read by its call); strings and fields; a table other than a live-in one (a table built
-in the loop, a field, a table as a number or a value); a table element read into a local, or in a value that is not a condition or a
-store to a table (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
+in the loop, a field, a table as a number or a value); a table element read into a local after a call of the same statement, in the
+loop's own condition or in a loop inside it (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
 specialized to the array part yet; a local captured by a closure; `return`; a numeric `for` whose step is not a numeric constant, or is
 zero (the interpreter reports a zero step), and a table element in its start or limit; a local read before its declaration in the text
 (a slot that an outer local shares). A loop whose layout check fails (`value_layout_ok`) is refused with that reason.
@@ -726,12 +992,14 @@ zero (the interpreter reports a zero step), and a table element in its start or 
 **Entry guard.** Every live-in local (one the loop reads or assigns and does not declare) must hold a value of its type in the frame at
 every takeover: an integer, a float for a float local, or a table for a table the loop indexes (a live-in that is not a number or a table
 when the loop is compiled is an integer local, as before, and the guard then refuses it). `jit_guard_misses` and `jit_bailouts` count a failure, the interpreter goes on, and the loop is not taken over again until it
-is entered anew. A float local compiled as a float that is entered with an integer is such a failure (the test checks it), and so is
-an integer local that holds a float. A float that the loop adds to an integer local (`s = s + f` with `f = 2.5` and `s = 0`) is no
+is entered anew. A float local compiled as a float that is entered with an integer was such a failure, and so was an integer local
+that holds a float: the entry now gets another version of the code (see "Versions"), and the guard fails only when no version can
+be made (a string or a nil where a number was, a number where a table was, a count run). A float that the loop adds to an integer local (`s = s + f` with `f = 2.5` and `s = 0`) is no
 longer a guard failure: the assignment would change the type of `s`, so the loop is refused at compile time.
 
 **Deopt.** The code stops at an operation it cannot finish, and goes back to the interpreter for the unit that holds it. Two kinds of
-operation do: a `//` or `%` by zero, and a table operation that is not in the array part or not of the kind it reads (below). The code
+operation do: a `//` or `%` by zero, and a table operation that is not in the array part or not of the kind it reads (below). (A third
+kind leaves the code for the rest of the iteration: FINISH, after the three below.) The code
 drops the values it has pushed, writes the locals of its site back to the frame (each live-in except a table, and each local the loop
 declares that is in scope at the operation, from its register or from REGS; a frame slot that the parser shares between two blocks of
 the loop has a register per declaration, and the site names the one in scope), stores every allocated register to REGS, and returns the
@@ -751,6 +1019,17 @@ interpreter on the frame, and the loop goes on by one of three kinds of site:
 Only the first two are the interpreter's own operation: the unit is run as the interpreter runs it, so a metamethod, an error, a
 hash-part lookup or a grow is what the interpreter does. The locals the code writes back are the frame's, as the interpreter has them at
 that statement. The normal exit writes back only the live-ins the loop assigns, as before.
+- FINISH (an operation whose result is not of the kind the code has it as: `math.floor` of a float beyond the integers, where the
+  interpreter's result is a float, `math.tointeger` of a float with a fraction, where it is nil): the code cannot go on with that
+  value, so it leaves for good at the site, with the locals written back, and `jit::run` has the interpreter run the statement the
+  operation is in from its start, then the rest of the iteration (the site's chain of statements, as for a call whose result was
+  not the kind expected, without the replay of a call), and the loop goes on in the interpreter from the next iteration
+  (`tier_loop` returns 3) until the next takeover. Running the statement again is exact because nothing of it has taken effect: its
+  stores come after its operands, and a site is refused where a call of the statement has already been made (`a = f(x) +
+  math.floor(y)` with `y` a float is refused; `f(math.floor(y))` is not, the call comes after). Such a site needs the statements of
+  the loop's own level, so the operation is refused in the condition of the loop and in a loop inside it. A FINISH counts in
+  `jit_bailouts`. A loop whose code is left this way in more than a quarter of its runs, after eight, is given up
+  (`TierLoop::jit_finishes`; the C tier's rule for a version that is abandoned): the loop goes to the C tier or stays interpreted.
 
 **Table elements.** `a[k]` and `a[k] = v` for a live-in table `a` (a local the loop reads through and does not declare; the entry guard
 checks it holds a table) use the array part of the interpreter's table (`Table` in nfcast.hpp): key `k` is `arr[k-1]` for `1 <= k <=
@@ -767,17 +1046,33 @@ What the code does, and where it deopts:
   `Value::truthy`). A nil is a deopt, since a metatable's `__index` could answer it; a key outside the array part is a deopt.
 - a store `a[k] = v`: `v` is an integer or float (its static type), `nil`, `true`, `false`, or a copy of another table's element (the tag and
   payload are copied; a nil there is a deopt). The table must have no metatable (`meta` is null), else `__newindex` may apply; the key must be
-  in `1..asize`, else the store goes to the hash part or grows the array, and that is a deopt. A stored element takes the value's tag and
-  payload, and `absent` is cleared, as the interpreter's `set_int` clears it.
+  in `1..asize` for the store in place. A stored element takes the value's tag and payload, and `absent` is cleared, as the
+  interpreter's `set_int` clears it. A key outside `1..asize` (an append, a key of the hash part, zero or negative) is stored too,
+  with no deopt: see "Allocation and safe points". In a count run it is a deopt, as it was.
+- the length `#a` of a live-in table: `asize` when the last element of the array part is not nil, else the interpreter's border
+  (`Table::length`, through a helper). A table with a metatable is a deopt, since `__len` may answer: the unit's site in a
+  condition or a store, a FINISH site when the value goes to a local (so a count run refuses that one).
 - the key of a table operation is an integer expression, which may itself read a table element (`a[a[k]]`).
 - counters: an index node is compiled only once it has specialized to the array-part node (`IndexArr`, `SetIndexArr`, the only classes
   `tier_view` maps to `K_INDEX` and `K_SETINDEX`), and its success path counts nothing, as the interpreter's does. A node that is still
   collecting feedback, or is generic, makes the loop refused, so no feedback record or generic read is skipped. A deopt counts in
   `jit_bailouts`, and the interpreter's own counters (`deopts`, the metamethod lookups) are updated by the unit it runs.
-- a table element read into a local (`s = s + a[k]`, `local x = a[k]`) is refused. The element's kind is not known to the code, and a deopt
-  there has the interpreter assign the local a value of another kind (a float where an integer is kept, a nil), which the code cannot
-  continue past: the code cannot resume the loop in the interpreter in the middle of its body, and only units that assign no local can be
-  completed by the interpreter. So the sieve and the counting loops (`if a[k] then c = c + 1 end`) are compiled, and a sum of elements is not.
+- a table element read into a local (`s = s + a[k]`, `local x = a[k]`). The element's kind is not known to the code, and the
+  interpreter's value could be of another kind than the local the code keeps (a float where an integer is kept, a nil), which the
+  code cannot continue past. So such a read is a guess with a FINISH site (see "Deopt"): the code reads the kind that the table's
+  first element has when the loop is compiled (`peek_kind`: arrays are mostly of one kind), and an element of another kind, or a
+  key outside the array part, leaves the code; the interpreter runs the statement from its start and the rest of the iteration,
+  and the loop is taken over again at the next one. After four of those in one entry of the loop the interpreter keeps that entry
+  (`TierLoop::jit_entry_finishes`). The same rules as for any FINISH site apply: not after a call of the same statement, not in
+  the loop's own condition, not in a loop inside the loop. A count run refuses such a read as before: the interpreter runs the
+  statement again and counts its reads again, and the ones the code made before it left are not set against that.
+- an integer element beside a float operand: in float arithmetic whose other operand is a float local or constant (`w + a[k]`,
+  `a[k] * 0.5`), an integer element is as good as a float one. The code takes either and converts the integer, as the
+  interpreter converts the integer operand of such an operation. Not in a comparison, which is exact on an integer and a float.
+- the code of a loop is made once, for the kinds its first takeover finds. A function whose loop is run on an array of integers
+  and then on one of floats (`maxof(ai)`, `maxof(af)`) has the first kind compiled; the other calls fail the entry guard (a local
+  of the other kind) or leave at the first elements, and run in the interpreter. The C tier's element is a number of either kind,
+  so it has no such limit, and with the tier-up the loop ends there.
 
 The element kind is checked at each access, not at entry: a table whose elements change kind between two takeovers runs the code with
 the deopts the new kinds need, and gives the interpreter's result (a test in `tests/ast/jit.cpp` changes the elements between entries of
@@ -789,10 +1084,80 @@ The bitwise operators do not fail on integers, so they add no deopt and no site.
 `inf` or `nan`), and neither does `^`.
 
 
+**Math functions.** The functions of "Native calls" (but `math.ult`: the code has no boolean values) are operations in the machine
+code too, with the same three kinds of callee: a constant bound at load; a local, an upvalue or a global that holds the function when
+the loop is compiled; the field `math.floor` once its node has settled (`K_FIELD`). A callee that is not a
+constant is checked at every takeover (`Code::math_guards` in `entry_ok`: a binding that holds something else is a guard miss, and the
+interpreter runs the loop). A frame at `State::max_depth` is not taken over when the code has one of these (`Code::native_ops`): the
+interpreter's native call raises the stack overflow there.
+- `floor`, `ceil`, `tointeger` of a float: `cvttsd2si`, which gives the smallest integer for a nan and for a float beyond the
+  integers; that value is a FINISH (the interpreter has the float or the nil; -2^63 itself goes that way too, and comes back the
+  integer). Then floor is one less when the truncation is above the float, ceil one more when it is below; tointeger wants them equal,
+  else FINISH. Of an integer: nothing.
+- `min`, `max`, up to 8 arguments of one kind: `cmp` and `cmovg` / `cmovl` on integers, `minsd` / `maxsd` on floats with the operands
+  placed so that the instruction's rule for an unordered pair (the second operand) is the interpreter's (the first argument stays). An
+  integer and a float together are refused: the result has no static kind.
+- `fmod`: two integers as the interpreter (a zero divisor is a RAISE deopt, -1 gives 0, else `idiv`'s remainder); otherwise the
+  interpreter's `std::fmod` through `jit_cfmod`.
+- `sqrt` is `sqrtsd`, `abs` a negation or a cleared sign bit (as before); `sin`, `cos`, `tan`, `asin`, `acos`, `exp`, `log` (one
+  argument) and `atan` (one or two) call the libm function the interpreter calls, through a wrapper (`jit_sin` ...).
+- A call among the arguments (`math.max(f(i), 2.5)`) is made through the call helper as before; the kind it is expected to give is
+  the context's, a float for the functions of floats, and for `min` and `max` the kind of a leaf among the arguments. A last argument
+  that may be several values is refused where the function would look at the others (`min`, `max`, `log`, `atan` with one).
+- These calls are not calls for the rules below ("two calls in one statement", the order of a call's operands): their kind is known.
+- In a count run (`NFCAST_JIT_COUNT`, "JIT counts") a function read from a global or from the field stays what it was, a call
+  through the helper or a refusal: the interpreter counts the read of the global and of the field on the line of that node, and
+  the operation would not.
+
+**Allocation and safe points.** A store outside the array part is made by the code. An append with room (the key is `asize + 1`,
+`asize < acap`, the hash part is empty and the value is not nil) is done in place: the element is written and `asize` is one more,
+which is all `Table::set_int` does then. Any other store outside `1..asize` calls `jit_store_helper`, which calls `Table::set_int`,
+the routine the interpreter's `SetIndexArr` calls for the same store; so the array part grows, takes over the keys that waited in the
+hash part, and the hash part is written exactly as in the interpreter. `Stats::jit_grows` counts the helper's stores. An error of
+the store ("not enough memory" from `check_limit`) is caught in the helper and raised by `jit::run` after the code has left
+through the statement's site, with the locals written back, as a zero divisor's error is.
+
+What the collector must see: allocation never collects (`gc_alloc` only adds to `State::bytes`), and a collection runs only at a
+safe point, with the frame slots between `State::stack` and `State::top` as roots. The interpreter's safe point in a loop is at
+the end of an iteration (`loop_edge`). The code keeps integers and floats in its words and registers, and every table it uses is a
+live-in that stays in its frame slot, which the loop cannot assign. So the helper has nothing to root, and at a loop edge the frame
+names every collectable value the code can reach, whatever the code's words hold. What the code lacked was the safe point itself:
+a loop that appended two million elements, or called a function that made garbage, ran no collection until it ended, and did not
+find `State::memory_limit` where the interpreter does.
+
+So a loop that can allocate (it has a table store or a call) tests a word of its register array at every loop edge the
+interpreter has: the end of a `while`, `repeat` and `for` body, of a loop inside the loop too, where `continue` arrives. The helper
+of a store, the helper of a call and `jit::run` (at entry, and after a unit the interpreter ran) set the word when a safe point
+would do something (`safepoint_due` in `nfcast_impl.hpp`: the threshold is passed, the limit is passed, or `gc_stress`). When it
+is set the code leaves through a site of kind SAFEPOINT: `run` writes the locals back, calls `safepoint`, and enters the code
+again at that site. `Stats::jit_safepoints` counts those; they are not bailouts. The cost in the loop is a compare of a memory
+word with zero and a branch not taken, and a loop with no store and no call has none. "not enough memory" is raised at the same
+edge as in the interpreter: `tests/ast/jit.cpp` runs three loops that append under a limit of 3 MiB inside `pcall` and compares
+the message and the lengths of the tables, which say at which iteration it was raised.
+
+The stress mode is the interpreter's: with `State::gc_stress` (`NFCAST_GC_STRESS=1`) every loop is compiled with the safe points,
+the word is set after each, and the code leaves for a full collection at every loop edge. `tests/ast/jit.cpp` runs its table
+cases, the version cases and the two generated table batches a second time that way, the whole test passes with
+`NFCAST_GC_STRESS=1` in the environment, and `tests/ast/fuzz_tier.sh` takes the variable too. A count run (`NFCAST_JIT_COUNT`)
+has neither the helper nor the safe points: an append is a deopt there, as before.
+
+**Versions.** A loop's code is made for the kinds its live-ins have at the takeover that compiles it, and for the kind of the
+elements it reads into locals (the first element of each table then). A function called with another kind (`dot(ai, af)` after
+`dot(af, af)`, `maxof(af)` after `maxof(ai)`) failed the guard, or deopted at the first element, on every such call. The loop now
+has up to four versions of its code (`Code::versions`; the first, which the tier holds, owns the others, so nothing changes in
+`nfcast_tier.cpp`). `entry_ok` takes, in this order: a version whose guard holds and whose element kinds fit the first element of
+each table now (`Code::peeks`); a new version, compiled for this frame, when the slots that held numbers hold numbers and the ones
+that held tables hold tables; a version whose guard holds, which then deopts at the elements; else it is a guard miss. `jit::run`
+runs the version chosen. A version the loop is refused for (an integer sum that would take a float) is tried twice and then no
+more. `Stats::jit_versions` counts the versions after the first; each is in `jit_compiled` too, and the profile names it
+(`for loop at tables.lua:14 in local 'dot' (version 2)`). The count of iterations that asks the C tier for the loop is the first
+version's, shared. A count run keeps to one version.
+
 **Counters** (`State::stats`, all zero unless the JIT is on): `jit_compiled` (loops encoded), `jit_entries` (takeovers that ran the loop
 to its end), `jit_guard_misses`, `jit_bailouts` (times compiled code handed a unit back to the interpreter: a guard miss, or a deopt, which
 for a zero divisor raises the error and for a table operation goes on), `jit_refused` (loops refused at compile time, counted once per
-loop), `jit_call_mismatches` (calls whose result was not the kind the code expected: the interpreter finished that iteration, see "The
+loop), `jit_grows`, `jit_safepoints` and `jit_versions` (above; the driver's `--stats` prints the three on a line `jit-alloc:` after
+the `jit:` line), `jit_call_mismatches` (calls whose result was not the kind the code expected: the interpreter finished that iteration, see "The
 calls to Lua functions"; a callee's error is not counted here, it leaves the loop as the interpreter's does, and neither is a mismatch a
 bailout).
 
@@ -836,8 +1201,8 @@ to the interpreter (the guard refuses the next takeover when a live-in is not of
 
 The refusals of calls (each makes the loop refused, `jit_refused`): a call in a loop inside the loop (the outer loop is refused, and
 the inner loop, a loop of its own, is taken over with its call); a call in the condition of the loop itself; a call among the arguments
-of a call; a callee that is not a global, an upvalue or a local (a library function as a field, `math.abs`, is refused; a copy of it in a
-global is not); more than one call in a statement; a division, or a table element that deopts, after a call in its statement; a call
+of a call; a callee that is not a global, an upvalue or a local (a library function as a field, `string.len`, is refused; a copy of it in a
+global is not; the math functions are operations, see "Math functions"); more than one call in a statement; a division, or a table element that deopts, after a call in its statement; a call
 whose kind is not known (an operand of unary minus, a call as a whole condition, the value of a table store, a table key); more than 16
 arguments; a multiple-value last argument of the call.
 
@@ -885,15 +1250,22 @@ hole read as false and in a comparison (the interpreter's error); a metatable's 
 whose stores grow it; keys zero and negative; an element that changes kind between the takeovers of one loop; and the refusals (a read
 into a local, a float key, a number indexed, a table built in the loop). The generated table batch is 300 programs over a table of
 integers, floats and booleans with a hole, stores and conditions at keys that run past the end, copies of elements and arithmetic on
-them; each agrees with the interpreter, JIT on or off.
+them; each agrees with the interpreter, JIT on or off. With the appends: thirteen more cases (appends at `#t + 1` and at a counted
+key, the length in a `while` condition and with a nil at the end, keys stored ahead and the gaps filled, elements of every kind,
+a table that shrinks, `__len`, appends in nested loops with `continue` and from a float loop, a callee that makes garbage), the
+cases and the batches again with a collection at every safe point, the loops under a memory limit, and six version cases
+(integers and floats in turn, the four pairs of a dot product, eight kinds of entry for four versions, a loop refused for the
+other kind, a table local that is a number later, named varargs). `tests/ast/cases/jit_append.lua` is the same ground against a
+real Lua 5.4 in every configuration of `run.sh`, and `FUZZ_TABLES=1` gives `tests/ast/fuzz_tier.sh` segments whose loops append to
+tables, store past their end and into the hash part, and read them back (off by default, so the programs of a seed are as before).
 
 **The sieve.** `sieve(200000)` of the benchmark (`bench4/sieve.lua`: ten calls, a store loop from 2 to n, the sieve, a count) prints
 179840 with the JIT on and off. It stores from index 2, and key 1 is never stored, so the table's keys all sit in the hash part, the
 array part stays empty (`Table::absorb` moves only the key asize+1), and every access is a deopt: about 7.8 million in one run. Its time
 with `NFCAST_TIER=sync` is 1.41 s with the JIT off and 1.27 s with `--jit` (medians of five runs, the same machine, wall time). The same
-kernel with the store loop from 1 (`a[i] = true` for `i = 1, n`) keeps the keys in the array part: its deopts are the 200000 appends of the
-store loop per call (`asize + 1` grows the array, which is a deopt), and the rest of the kernel runs in the machine code. Its time is 0.62 s
-with the JIT off and 0.16 s with it, the same result. The benchmark's sieve needs its keys in the array part to gain from the JIT, so as the benchmark is written this JIT gains
+kernel with the store loop from 1 (`a[i] = true` for `i = 1, n`) keeps the keys in the array part: its deopts were the 200000 appends of the
+store loop per call (`asize + 1` grows the array, which was a deopt and is now done by the code, see "Allocation and safe points"), and the
+rest of the kernel runs in the machine code. Its time was 0.62 s with the JIT off and 0.16 s with it, the same result. The benchmark's sieve needs its keys in the array part to gain from the JIT, so as the benchmark is written this JIT gains
 nothing on it (the speed-up above is the deopt path, not compiled array access); the interpreter's table is not changed here.
 
 **Verification.** `tests/ast/jit.cpp` runs a set of loops (the refusals, the guard miss, the wraparound, nested and re-entered loops,
@@ -911,6 +1283,9 @@ whiles and wrapping arithmetic; each must give the interpreter's result (the mix
 the counters must say what the case expects (a deopt is one `jit_bailouts`, and the error is the interpreter's), and the generated
 loops must all compile and be taken over. Checks on the verification run (`tests/ast/run.sh`, both back ends, the same counts on each, `LUA` unset so the bytecode part is
 skipped): engine 252, tier 384, jit 208 (before the table elements: jit 179; the tier and engine counts are unchanged).
+With the math functions (below): engine 267, tier 456, jit 394, on both back ends; jit.cpp has a section of twenty explicit cases
+with their counters and 600 generated programs with the functions (bound, as fields, and through locals; 621 loops compiled, 143
+refused, 141 bailouts), each against the interpreter.
 `tests/ast/run.sh`
 runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on and the JIT on (`--jit`), against the output of a
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
@@ -1889,6 +2264,79 @@ and the threshold at 1, a program whose main chunk calls kernels from loops pays
 interpreted, 0.79 s with an empty cache, 0.02 s with the cache warm: its three loops of the main chunk are each a compile of about 0.2 s); the
 default threshold avoids that for loops that do not run long.
 
+**The math functions as operations** (`tests/ast/bench/mathfn.lua`: a clamp with `floor`, `min`, `max` and `ceil` over 6 million
+iterations and a sum of `sin`, `cos`, `fmod`, `log` and `exp` over 2 million, both in functions called once, and two loops of the
+main chunk, through locals that hold the functions; `mathbind.lua` is the same program with the functions as fields, `math.floor(x)`).
+Seconds of CPU time, best of three, on a machine other jobs were loading (about 20%); the C tier at threshold 1 with the cache warm,
+the JIT alone (`NFCAST_TIER_OSR=0 NFCAST_JIT_TIERUP=0`, default thresholds; `BENCH_JIT=1 tests/ast/bench_tier.sh`):
+
+| Program | back end | interpreter | C tier, cache warm | JIT alone |
+| --- | --- | --- | --- | --- |
+| `mathfn` (locals) | pathb | 2.58 | 0.16 | 0.25 |
+| `mathfn` | gcc | 2.49 | 0.12 | 0.31 |
+| `mathbind` (fields) | pathb | 3.08 | 0.19 | 0.26 |
+| `mathbind` | gcc | 2.38 | 0.15 | 0.29 |
+| `mathbind`, `NFCAST_BIND=1` | pathb | 2.64 | 0.17 | 0.31 |
+| `mathbind`, `NFCAST_BIND=1` | gcc | 2.56 | 0.12 | 0.25 |
+
+Before the change every one of these loops was refused by both tiers (`a call of 'an upvalue', which is not a script function now`;
+`a call of a library function the tier does not lower` with the binding; the JIT's helper call made `min(...) + max(...)` "two calls
+in one operation"), and the tier columns were the interpreter's time plus the looks: 2.99 and 3.78 s for `mathfn` on gcc. The JIT's
+profile of `mathfn` (`--jit-profile`, 80 samples in 0.31 s) has 54% of the samples in the four loops and 46% outside, which is the
+interpreter's first 50000 iterations of each loop and libm (`sin`, `cos`, `log`, `exp` are calls in both tiers): the float loop
+with `floor` has 15 samples, the clamp 13, the integer `min` / `max` loop 10 and the libm loop 5 of its own.
+
+**Table elements read by compiled code** (`tests/ast/bench/tables.lua`: sums, a dot product and a maximum over arrays of 200000
+integers and floats in functions that take the tables, twenty rounds; two loops of the main chunk that read elements into sums;
+a prefix sum that stores). CPU seconds, best of three, the same loaded machine:
+
+| Program | back end | interpreter | C tier, cache warm | JIT alone |
+| --- | --- | --- | --- | --- |
+| `tables` | pathb | 1.14 | 0.41 | 0.49 |
+| `tables` | gcc | 0.93 | 0.23 | 0.29 |
+
+Before, the C tier refused every one of these loops (`an expression the tier does not lower`) and the JIT four of seven (`a table
+element read into a local`): 1.03 s interpreted, 1.35 s and 1.02 s with the tiers on gcc. What is left is the interpreter's: the
+JIT's profile of the run has 5% of its samples in the seven compiled loops and 95% outside. That is the loop that fills the two
+arrays (each store appends, which is a deopt: 400000 of them), the calls the one version of a loop's code does not fit (`dot(ai,
+af)` after `dot(af, af)`, `maxof(af)` after `maxof(ai)`), and in the C tier the prefix sum, which stores.
+
+**Appends, safe points and versions in compiled code** ("Allocation and safe points", "Versions"; `tests/ast/bench/append.lua`
+fills three arrays of two million elements by `a[i] = v`, `b[#b + 1] = v` and a counted append under a condition, and sums them).
+Seconds, best of five, the driver of the commit before (first row of each pair) and after, built by nfcxx and run one after the
+other on a machine that two other jobs were loading; the interpreter and C tier columns are there to show the noise, as neither
+changed:
+
+| Program | back end | driver | interpreter | C tier, cache warm | JIT alone | deopts | guard misses |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `tables` | gcc | before | 0.85 | 0.21 | 0.28 | 450000 | 20 |
+| `tables` | gcc | after | 0.81 | 0.23 | 0.11 | 0 | 0 |
+| `append` | gcc | before | 0.36 | 0.33 | 0.25 | 3250000 | 0 |
+| `append` | gcc | after | 0.31 | 0.31 | 0.09 | 0 | 0 |
+| `ext` | gcc | before | 0.84 | 0.68 | 0.11 | 0 | 0 |
+| `ext` | gcc | after | 0.77 | 0.68 | 0.09 | 0 | 0 |
+| `mathfn` | gcc | before | 2.22 | 0.13 | 0.27 | 0 | 0 |
+| `mathfn` | gcc | after | 2.26 | 0.13 | 0.27 | 0 | 0 |
+| `tables` | pathb | before | 1.22 | 0.41 | 0.38 | 450000 | 20 |
+| `tables` | pathb | after | 1.24 | 0.39 | 0.24 | 0 | 0 |
+| `append` | pathb | before | 0.43 | 0.37 | 0.26 | 3250000 | 0 |
+| `append` | pathb | after | 0.40 | 0.39 | 0.09 | 0 | 0 |
+| `ext` | pathb | before | 1.20 | 1.02 | 0.10 | 0 | 0 |
+| `ext` | pathb | after | 1.24 | 0.93 | 0.09 | 0 | 0 |
+| `mathfn` | pathb | before | 2.85 | 0.20 | 0.28 | 0 | 0 |
+| `mathfn` | pathb | after | 2.45 | 0.17 | 0.26 | 0 | 0 |
+
+The steps, each chosen by the JIT's profile of the one before (`--jit-profile`, a driver built with g++ -O2, CPU time): `tables`
+began with 20% of 147 samples in the compiled loops and `append` with 12%. With the store through the helper and the safe points,
+`tables` went from 0.37 s to 0.31 s and `append` from 0.28 s to 0.11 s, and `append` still had 77% of its samples outside the
+loops: callgrind put them in `Table::set_int` and the helper around it, one call per element. The append in place took `append` to
+0.077 s (72% of the samples in the loops; its 5.2 million calls of the helper became 15, the ones that grow the array). `tables`
+was then at 0.34 s with 12% in the loops, the rest being the twenty calls of `dot` and `maxof` that the one version did not fit;
+with the versions it is 0.082 s, with 79% of the samples in the loops. `ext` and `mathfn` have no store that grows a table and no
+call in their loops with another kind, and are unchanged; a loop with a store or a call pays the compare at its edge, which these
+numbers do not show. No bench program builds a table or a string in a hot loop, so the profile did not ask for the table
+constructor in compiled code, which is still refused.
+
 A **self tail recursion** is a loop in the native code (see "Soundness", Depth). The program `local function loop(n, acc) if n == 0 then
 return acc end return loop(n - 1, acc + 1) end print(loop(1000000, 0)) print(loop(3000000, 0.5))`, qbe, warm cache, best of three on a
 machine that other jobs were loading (a factor of 1.5 is the noise): the interpreter 0.89 s; the tier before the change 2.8 s at
@@ -1916,6 +2364,24 @@ other benchmarks of `tests/ast/bench` are where they were within the noise (`fib
 Earlier, when the change was first measured on the same machine at a higher load, the interpreter was 0.68 s and the tier 1.44 s (qbe) and
 0.25 s and 0.81 s (gcc). The fix (`tier_dispatch`'s given-up path, and the jumps) was chosen over making such groups interpreted again:
 refusing to compile them would keep the interpreter's speed, and the jumps give the native speed for the same code, which is the larger gain.
+
+**The pathb-jit route** ("In process through pathb-jit"), the same script with `NFCAST_TIER_JIT=pathb` in the environment, Path B,
+one session, the default route first (seconds):
+
+| Program | interpreter | default route, cache empty | warm | pathb-jit route, cache empty | warm |
+| --- | --- | --- | --- | --- | --- |
+| `fib` | 0.38 | 0.53 | 0.02 | 0.19 | 0.02 |
+| `intloop` | 1.00 | 1.11 | 0.04 | 0.38 | 0.04 |
+| `accum` | 0.81 | 1.05 | 0.06 | 0.44 | 0.07 |
+| `mandel` | 0.25 | 1.54 | 0.01 | 0.50 | 0.01 |
+| `integrate` | 1.09 | 1.07 | 0.02 | 0.37 | 0.03 |
+| `osr` | 2.21 | 1.63 | 0.11 | 0.57 | 0.11 |
+| `mathfn` | 2.39 | 2.24 | 0.17 | 0.83 | 0.17 |
+| `tables` | 1.16 | 4.04 | 0.38 | 1.70 | 0.38 |
+
+With the cache empty every program is 2.4 to 3 times faster on the route (the compiles are what a first run is). With the cache
+warm the two are the same within the noise: it is the same code generator's code. (`getters` and `helpers` compile nothing or
+little, and their rows only showed the noise of the machine.)
 
 What the tier does not help: a work that is not a kernel (tables, strings, native functions, closures in the hot part), and a loop whose
 iterations are cheap enough that the compile of 0.2 to 0.3 s is not paid back. A tiny kernel called from an interpreted loop
