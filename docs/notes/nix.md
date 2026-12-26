@@ -514,7 +514,7 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
   track the store can be a flake.
 - `-i`, `-k`/`--keep` and `-u`/`--unset` are for the commands that start something (`develop`, `shell`, `run`, `enter`): there `-k` keeps a
   variable, elsewhere it is `--keep-going`.
-- macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
+- macOS (no namespaces). On arm64 Linux, CI builds the Nix package and the packages of `docs/notes/nix-package.md`; the suites of `nfcxx nix` itself run on x86-64 only.
 - `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
 - A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:
   without the empty directories of submodules, and with converted line ends and LFS files, so its hash of such a repository can differ.
