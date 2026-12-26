@@ -10,5 +10,5 @@ python3 -c 'import numpy' 2> /dev/null || { echo "SKIP: citri-nfcxx: needs numpy
 ruby ${citri:+-I"$citri"} -e 'require "citri/open_ai"; require "rack"; require "minitest"' 2> /dev/null || { echo "SKIP: citri-nfcxx: needs the gems citri, rack and minitest"; exit 0; }
 export NFCXX_VK_ANY_SUBGROUP=${NFCXX_VK_ANY_SUBGROUP:-1}   # the kernels have no warp operations
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
-python3 test/make_checkpoint.py "$out/checkpoints" test/tokenizer.json || exit 1
+PYTHONDONTWRITEBYTECODE=1 python3 test/make_checkpoint.py "$out/checkpoints" test/tokenizer.json || exit 1
 ruby -Ilib ${citri:+-I"$citri"} test/engine_test.rb "$out/checkpoints"
