@@ -29,6 +29,10 @@ int pathb_jit_cache(PathbJit*, const char*);
 std::size_t pathb_jit_functions(PathbJit*, int*);
 const char* pathb_jit_error(PathbJit*);
 void pathb_jit_free(PathbJit*);
+void pathb_jit_slots(PathbJit*, int);
+void pathb_jit_profile(PathbJit*, long long, int, long long (*)(void*, const char*, const void*, std::size_t), void*);
+int pathb_jit_tier(PathbJit*, const char*, int);
+void pathb_jit_tier_stats(PathbJit*, std::size_t*, std::size_t*, std::size_t*);
 }
 #endif
 
@@ -47,6 +51,12 @@ struct Api {
   std::size_t (*functions)(void*, int*);
   const char* (*error)(void*);
   void (*release)(void*);
+  // The adaptive mode's ("Adaptive" in eval.md): null in a library from before it had them, and then the mode is off.
+  void (*slots)(void*, int);
+  void (*profile)(void*, long long, int, long long (*)(void*, const char*, const void*, std::size_t), void*);
+  int (*tier)(void*, const char*, int);
+  void (*tier_stats)(void*, std::size_t*, std::size_t*, std::size_t*);
+  bool adaptive() const { return slots && profile && tier && tier_stats; }
 };
 
 // Guards api(). (Contexts need no lock: each engine uses its own.)
@@ -108,6 +118,10 @@ inline const Api* api(const std::string& lib, std::string* err) {
   a.functions = reinterpret_cast<std::size_t (*)(void*, int*)>(&pathb_jit_functions);
   a.error = reinterpret_cast<const char* (*)(void*)>(&pathb_jit_error);
   a.release = reinterpret_cast<void (*)(void*)>(&pathb_jit_free);
+  a.slots = reinterpret_cast<void (*)(void*, int)>(&pathb_jit_slots);
+  a.profile = reinterpret_cast<void (*)(void*, long long, int, long long (*)(void*, const char*, const void*, std::size_t), void*)>(&pathb_jit_profile);
+  a.tier = reinterpret_cast<int (*)(void*, const char*, int)>(&pathb_jit_tier);
+  a.tier_stats = reinterpret_cast<void (*)(void*, std::size_t*, std::size_t*, std::size_t*)>(&pathb_jit_tier_stats);
   load_runtime(std::string());
 #else
   // RTLD_LOCAL: the library exports nothing the host could need. Never closed.
@@ -139,10 +153,46 @@ inline const Api* api(const std::string& lib, std::string* err) {
       return nullptr;
     }
   }
+  a.slots = reinterpret_cast<void (*)(void*, int)>(::dlsym(h, "pathb_jit_slots"));
+  a.profile = reinterpret_cast<void (*)(void*, long long, int, long long (*)(void*, const char*, const void*, std::size_t), void*)>(
+      ::dlsym(h, "pathb_jit_profile"));
+  a.tier = reinterpret_cast<int (*)(void*, const char*, int)>(::dlsym(h, "pathb_jit_tier"));
+  a.tier_stats = reinterpret_cast<void (*)(void*, std::size_t*, std::size_t*, std::size_t*)>(::dlsym(h, "pathb_jit_tier_stats"));
   load_runtime(lib);
 #endif
   ok = true;
   return &a;
+}
+
+// The adaptive mode of one snippet (Engine::set_jit_adapt): its functions count their entries and the rounds of their loops, and one whose
+// count runs out is compiled again by the library, with the small functions that it calls inlined and a test for the one callee of a call
+// through a pointer (pathb_jit_tier). The library calls hot in the thread that runs the code, which need not be the engine's (a thread that
+// the snippet started, a callback that it left in the host): the lock keeps the context to one thread at a time, and a thread that finds it
+// taken asks again later.
+struct Adapt {
+  const Api* api = nullptr;
+  void* ctx = nullptr;
+  long long period = 0;  // entries and rounds until a function is hot
+  int size = 0;          // pathb_jit_tier's: the instructions of a function that is inlined
+  bool ready = false;    // the constructors have run (Path B's code may call the context only from then on)
+  std::string entry;     // not compiled again: all of it is under a `try`, where nothing is inlined, and it runs once for each eval
+  pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+};
+
+inline long long hot(void* user, const char* function, const void*, std::size_t) {
+  Adapt* ad = static_cast<Adapt*>(user);
+  if (ad->entry == function) return 0;  // (new code would be the same without its six instructions of counting, for a third of a millisecond)
+  if (!__atomic_load_n(&ad->ready, __ATOMIC_ACQUIRE) || pthread_mutex_trylock(&ad->lock) != 0) return ad->period;
+  ad->api->tier(ad->ctx, function, ad->size);  // refused (a function that has no slot): it keeps its code, and is not asked again
+  pthread_mutex_unlock(&ad->lock);
+  return 0;
+}
+
+// Every function of the unit exported: the library gives a slot, and with it new code, to exported functions only, and a snippet's own
+// functions (those of the prelude, the body) are static. A context has one unit, so the names clash with nothing.
+inline void export_all(std::string* il) {
+  if (il->compare(0, 9, "function ") == 0) il->insert(0, "export ");
+  for (std::size_t at = 0; (at = il->find("\nfunction ", at)) != std::string::npos; at += 10) il->insert(at + 1, "export ");
 }
 
 // One snippet's code: a context of the library. It is freed only by release (Engine::forget, set_max_loaded): once the code has run, it
@@ -152,31 +202,58 @@ struct Unit {
   void* ctx = nullptr;
   void* entry = nullptr;
   std::size_t from_cache = 0, compiled = 0;  // functions: taken from the code cache, compiled
+  Adapt* adapt = nullptr;                    // the adaptive mode, when the unit was loaded with it
 };
 
+// How many of the unit's functions were compiled again.
+inline std::size_t tiered(const Api& a, const Unit& u) {
+  std::size_t n = 0;
+  if (u.adapt) {
+    pthread_mutex_lock(&u.adapt->lock);
+    a.tier_stats(u.ctx, &n, nullptr, nullptr);
+    pthread_mutex_unlock(&u.adapt->lock);
+  }
+  return n;
+}
+
 // Compiles IL (named NAME in messages) and finds ENTRY in it, with a code cache in CODE_CACHE ("" for none). The static constructors have
-// run when this returns true. Otherwise *ERR says why.
+// run when this returns true. Otherwise *ERR says why. PERIOD above 0: in the adaptive mode (when the library has it), with SIZE for
+// pathb_jit_tier.
 inline bool load(const Api& a, const std::string& il, const std::string& name, const std::string& code_cache, const char* entry, Unit* u,
-                 std::string* err) {
+                 std::string* err, long long period = 0, int size = 0) {
   void* q = a.make();
   if (!q) {
     *err = "jit: no memory";
     return false;
   }
+  Adapt* ad = nullptr;
+  std::string all;
+  if (period > 0 && a.adaptive()) {
+    ad = new Adapt;
+    ad->api = &a, ad->ctx = q, ad->period = period, ad->size = size, ad->entry = entry;
+    a.slots(q, 1);
+    a.profile(q, period, 3 /* PATHB_JIT_LOOPS | PATHB_JIT_SITES */, &hot, ad);
+    all = il;
+    export_all(&all);
+  }
+  const std::string& text = ad ? all : il;
   void* e = nullptr;
   if (!code_cache.empty() && a.cache(q, code_cache.c_str()) != 0) *err = "jit: cannot use the code cache " + code_cache;
-  else if (a.add_il(q, name.c_str(), il.data(), il.size()) != 0 || a.link(q) != 0) *err = std::string("jit: ") + a.error(q);
+  else if (a.add_il(q, name.c_str(), text.data(), text.size()) != 0 || a.link(q) != 0) *err = std::string("jit: ") + a.error(q);
   else if (!(e = a.sym(q, entry))) *err = "jit: the code has no " + std::string(entry);
   if (!e) {
     a.release(q);  // nothing of it has run
+    delete ad;
     return false;
   }
   a.init(q);
+  if (ad) __atomic_store_n(&ad->ready, true, __ATOMIC_RELEASE);
   int cached = 0;
   std::size_t n = a.functions(q, &cached);
   (cached ? u->from_cache : u->compiled) = n;
   u->ctx = q;
   u->entry = e;
+  u->adapt = ad;
   return true;
 }
 
@@ -188,6 +265,8 @@ inline bool release(const Api& a, Unit* u, std::string* err) {
     return false;
   }
   a.release(u->ctx);
+  delete u->adapt;  // (no thread is in the code, so none is in hot)
+  u->adapt = nullptr;
   u->ctx = nullptr;
   u->entry = nullptr;
   return true;

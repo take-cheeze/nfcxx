@@ -112,6 +112,18 @@ Engine::Route route_from_env() {
   return e && (std::strcmp(e, "pathb") == 0 || std::strcmp(e, "qbemir") == 0) ? Engine::Route::jit : Engine::Route::shared_object;
 }
 
+// NFCEVAL_JIT_ADAPT: 1 (the defaults), PERIOD or PERIOD,SIZE; 0 or nothing: off.
+void adapt_from_env(unsigned* period, unsigned* size) {
+  const char* e = std::getenv("NFCEVAL_JIT_ADAPT");
+  if (!e || !*e) return;
+  char* end = nullptr;
+  unsigned long p = std::strtoul(e, &end, 10);
+  if (end == e) return;
+  *period = p == 1 ? 1000 : static_cast<unsigned>(p);
+  *size = 64;
+  if (*end == ',') *size = static_cast<unsigned>(std::strtoul(end + 1, nullptr, 10));
+}
+
 }  // namespace
 
 struct Engine::Impl {
@@ -129,8 +141,52 @@ struct Engine::Impl {
   unsigned compiles = 0, loads = 0;
   unsigned long evals = 0;
   unsigned max_loaded = 0, forgotten = 0;
-  std::size_t gone_cached = 0, gone_compiled = 0;  // jit_cached/jit_compiled of the snippets forgotten
+  std::size_t gone_cached = 0, gone_compiled = 0, gone_tiered = 0;  // jit_cached/jit_compiled/jit_tiered of the snippets forgotten
   Route route = route_from_env();
+  unsigned adapt_period = 0, adapt_size = 0;  // the jit route's adaptive mode (set_jit_adapt); period 0: off
+  Impl() { adapt_from_env(&adapt_period, &adapt_size); }
+  bool adaptive() const { return route == Route::jit && adapt_period; }
+  // The key of each snippet evaluated since the configuration last changed, by its result type and text: a further eval of a loaded snippet
+  // then neither writes its source nor hashes it, which was all but a twentieth of its cost (60 thousand instructions).
+  std::map<std::string, std::string> memo;
+  std::string memo_backend;  // NFCXX_BACKEND when the keys were made (it is part of a shared object's key)
+
+  // What the source or the key is made of has changed.
+  void changed() { memo.clear(); }
+
+  static std::string memo_name(const std::string& code, const std::string& r_type) {
+    std::string m;
+    m.reserve(r_type.size() + 1 + code.size());
+    m += r_type;
+    m += '\0';
+    m += code;
+    return m;
+  }
+
+  // The loaded snippet of NAME (memo_name), or null: not evaluated under this configuration, or forgotten since.
+  Loaded* recall(const std::string& name) {
+    if (memo.empty()) return nullptr;
+    if (route != Route::jit) {
+      const char* be = std::getenv("NFCXX_BACKEND");
+      if (memo_backend != (be ? be : "")) {
+        memo.clear();
+        return nullptr;
+      }
+    }
+    auto m = memo.find(name);
+    if (m == memo.end()) return nullptr;
+    auto it = loaded.find(m->second);
+    return it == loaded.end() ? nullptr : &it->second;
+  }
+
+  void remember(const std::string& name, const std::string& key) {
+    if (memo.size() >= 4096) memo.clear();  // (a host that evaluates ever new texts)
+    if (memo.empty()) {
+      const char* be = std::getenv("NFCXX_BACKEND");
+      memo_backend = be ? be : "";
+    }
+    memo[name] = key;
+  }
   std::string jit_lib;  // "": jit::default_lib
   const jit::Api* api = nullptr;
 
@@ -208,7 +264,7 @@ struct Engine::Impl {
     err = build::ensure_cache_dir(code);
     if (!err.empty()) throw Error("nfceval: " + err);
     jit::Unit u;
-    if (!jit::load(*api, il, ssa, code, "nfceval_entry", &u, &err)) throw Error("nfceval: " + err);
+    if (!jit::load(*api, il, ssa, code, "nfceval_entry", &u, &err, adapt_period, static_cast<int>(adapt_size))) throw Error("nfceval: " + err);
     ++loads;
     Loaded& l = loaded[key];
     l.unit = u;
@@ -251,7 +307,7 @@ struct Engine::Impl {
     if (l.handle) {
       ::dlclose(l.handle);  // its .fini_array and __cxa_atexit handlers run
     } else {
-      std::size_t c = l.unit.from_cache, m = l.unit.compiled;
+      std::size_t c = l.unit.from_cache, m = l.unit.compiled, t = jit::tiered(*api, l.unit);
       std::string err;
       if (!jit::release(*api, &l.unit, &err)) {
         l.kept = true;
@@ -259,6 +315,7 @@ struct Engine::Impl {
       }
       gone_cached += c;
       gone_compiled += m;
+      gone_tiered += t;
     }
     loaded.erase(it);
     ++forgotten;
@@ -304,6 +361,7 @@ Engine::~Engine() {
 }
 
 Engine& Engine::set_route(Route r) {
+  p_->changed();
   p_->route = r;
   return *this;
 }
@@ -313,7 +371,15 @@ Engine& Engine::set_jit_lib(std::string path) {
   return *this;
 }
 
+Engine& Engine::set_jit_adapt(unsigned period, unsigned size) {
+  p_->changed();
+  p_->adapt_period = period;
+  p_->adapt_size = size;
+  return *this;
+}
+
 Engine& Engine::set_driver(std::string path) {
+  p_->changed();
   p_->driver = std::move(path);
   return *this;
 }
@@ -322,6 +388,7 @@ Engine& Engine::set_cache_dir(std::string dir) {
   return *this;
 }
 Engine& Engine::add_flag(std::string flag) {
+  p_->changed();
   p_->flags.push_back(std::move(flag));
   return *this;
 }
@@ -330,6 +397,7 @@ Engine& Engine::set_compile_timeout(unsigned seconds) {
   return *this;
 }
 Engine& Engine::prelude(const std::string& code) {
+  p_->changed();
   p_->prelude += code;
   p_->prelude += "\n";
   return *this;
@@ -345,9 +413,16 @@ static detail::Slot* find_slot(std::vector<detail::Slot>& v, const std::string& 
   return nullptr;
 }
 
-static void put_slot(std::vector<detail::Slot>& v, detail::Slot s) {
-  if (detail::Slot* old = find_slot(v, s.name)) *old = std::move(s);
-  else v.push_back(std::move(s));
+// False when the binding only has another object or function of the same declaration: the sources stay what they were.
+static bool put_slot(std::vector<detail::Slot>& v, detail::Slot s) {
+  detail::Slot* old = find_slot(v, s.name);
+  if (!old) {
+    v.push_back(std::move(s));
+    return true;
+  }
+  bool differs = old->decl != s.decl || old->words.size() != s.words.size();
+  *old = std::move(s);
+  return differs;
 }
 
 Engine& Engine::bind_ref(const std::string& name, const std::string& type, void* addr) {
@@ -359,7 +434,7 @@ Engine& Engine::bind_ref(const std::string& name, const std::string& type, void*
   s.decl = "typedef " + type + " nfceval_T_" + name + "; [[maybe_unused]] nfceval_T_" + name + "& " + name + " = *static_cast<nfceval_T_" + name +
            "*>(nfceval_t[@0]);";
   s.words.push_back(addr);
-  put_slot(p_->slots, std::move(s));
+  if (put_slot(p_->slots, std::move(s))) p_->changed();
   return *this;
 }
 
@@ -384,13 +459,14 @@ Engine& Engine::bind_function(const std::string& name, const std::string& ret, c
   s.words.push_back(thunk);
   s.words.push_back(state);
   s.keep = std::move(keep);
-  put_slot(p_->slots, std::move(s));
+  if (put_slot(p_->slots, std::move(s))) p_->changed();
   return *this;
 }
 
 Engine& Engine::unbind(const std::string& name) {
   for (std::size_t i = 0; i < p_->slots.size(); ++i)
     if (p_->slots[i].name == name) {
+      p_->changed();
       p_->slots.erase(p_->slots.begin() + i);
       break;
     }
@@ -423,6 +499,9 @@ std::string Engine::generate(const std::string& code, const std::string& r_type)
        "template <class T> T&& nfceval_fwd(typename std::remove_reference<T>::type& t) { return static_cast<T&&>(t); }\n";
   o += fns;
   if (!is_void) o += "typedef " + r_type + " nfceval_R;\n";
+  // Adaptive: the body stays a function of its own. Inside nfceval_entry all of it is under the `try`, and the library inlines nothing at a
+  // call that a landing pad follows.
+  if (p_->adaptive()) o += "__attribute__((noinline)) ";
   o += is_void ? "static void nfceval_body(void* const* nfceval_t) {\n" : "static nfceval_R nfceval_body(void* const* nfceval_t) {\n";
   o += refs;
   o += "#line 1 \"snippet\"\n";
@@ -443,10 +522,17 @@ std::string Engine::generate(const std::string& code, const std::string& r_type)
 }
 
 void Engine::run(const std::string& code, const std::string& r_type, void* result) {
-  std::string src = generate(code, r_type);
-  Loaded& l = p_->load(p_->cache_key(src), src);  // (a map node: stays in place while it is running, as forget skips it)
+  std::string name = Impl::memo_name(code, r_type);
+  Loaded* found = p_->recall(name);
+  if (!found) {
+    std::string src = generate(code, r_type), key = p_->cache_key(src);
+    found = &p_->load(key, src);
+    p_->remember(name, key);
+  }
+  Loaded& l = *found;  // (a map node: stays in place while it is running, as forget skips it)
   l.used = ++p_->evals;
   std::vector<void*> table;
+  table.reserve(2 * p_->slots.size() + 1);
   for (const detail::Slot& s : p_->slots)
     for (void* w : s.words) table.push_back(w);
   table.push_back(nullptr);
@@ -479,6 +565,12 @@ unsigned long Engine::jit_cached() const {
 unsigned long Engine::jit_compiled() const {
   unsigned long n = p_->gone_compiled;
   for (const auto& kv : p_->loaded) n += kv.second.unit.compiled;
+  return n;
+}
+unsigned long Engine::jit_tiered() const {
+  unsigned long n = p_->gone_tiered;
+  for (const auto& kv : p_->loaded)
+    if (kv.second.unit.adapt) n += jit::tiered(*p_->api, kv.second.unit);
   return n;
 }
 const std::string& Engine::cache_dir() const {
