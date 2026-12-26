@@ -5070,6 +5070,11 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   /* an instance of a program subclass of Hash (`class Enum < Hash`), Array or String: the subclasses' methods, then the core's */
   core = value_core(recv);
   if (core != NULL && (d = find_sub(c, core, name, buf)) != NULL) return d;
+  if (cls_xr(core != NULL ? core : c)->npre != 0) {  /* a module prepended to the core class (Array.prepend(M)) comes before it */
+    long sym = -2;
+    MHit h = find_in_pres_hit(core != NULL ? core : c, name, NULL, &sym);
+    if (h.node != NULL) return hit_def(h, buf);
+  }
   if ((d = hit_def(find_own_cached(core != NULL ? core : c, name), buf)) != NULL) return d;
   /* a number: a method that the program gives to Numeric, Comparable or Object under a name that is another core class's
    * (ActiveSupport's Numeric#bytes, beside String#bytes) */
@@ -5302,7 +5307,12 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     if (at < 0 && !owner->is_module) {
       d = find_chain(owner->super, name, NULL, &buf);
     } else {
-      for (i = at + 1; i < n && d == NULL; i++) d = find_def(mro[i]->defs, name, &buf);
+      /* (a module prepended to a core class: the class's builtin of the name comes before what is above the class) */
+      const MClass *core = tag_of(self) == MRBBC_OBJ || tag_of(self) == MRBBC_CLS ? NULL : value_core(self) != NULL ? value_core(self) : from;
+      for (i = at + 1; i < n && d == NULL; i++) {
+        d = find_def(mro[i]->defs, name, &buf);
+        if (d == NULL && mro[i] == core && core_shape(core, name) != NULL) break;
+      }
     }
     free(mro);
   } else if (owner != NULL) {
@@ -12314,6 +12324,8 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   long r = (long)((us >> 18) & 1UL);
   long kd = (long)((us >> 19) & 1UL);
   long strict = (long)((us >> 20) & 1UL);
+  /* a block without parameters, given any (`3.times { ... }`) */
+  if (((us >> 18) & 3UL) == 0 && (m1 | o | m2) == 0 && kw == 0) return 0;
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
     long k;
     for (k = 0; k < m1; k++) mv_fstore(&r1[k], argv[1 + k]);
@@ -14472,9 +14484,52 @@ static void object_cmp(MV *dst, const MV *a, const MV *b) {
   const int eq = same_value(a, b) || value_eq(a, b);
   if (!mrbbc_unwinding()) rc_fput(dst, eq ? int_value(0) : nil_value());
 }
+#if !defined(MRBBC_NO_METH_CACHE) && !MRBBC_SMALL_SYMBOLS
+/* The program's method of the operator op for the plain instances (no singleton methods, no extend) of a class, as obj_op last
+ * found it: `v + d` then searches nothing. Only a method whose call sets no pending value but the cleared alias owner (def_plain)
+ * is kept, under the method epoch, which every def, include, extend, removal and collection bumps. */
+#define OBJ_OP_SITES 64
+static int def_plain(const MDef *d);
+typedef struct ObjOp { const MClass *cls; unsigned long epoch; int op, id; } ObjOp;
+static ObjOp obj_ops[OBJ_OP_SITES];
+static inline ObjOp *obj_op_slot(const MClass *c, int op) {
+  return &obj_ops[(((uintptr_t)c >> 4) ^ ((uintptr_t)c >> 10) ^ (uintptr_t)(unsigned)op * 7) & (OBJ_OP_SITES - 1)];
+}
+static void obj_op_keep(int op, const MV *a, int id) {
+  const MObj *o = obj_of(a);
+  MDef buf;
+  const MDef *d;
+  ObjOp *e;
+  /* (a singleton class value answers <, <=> and so on by its owner first) */
+  if (tag_of(a) != MRBBC_OBJ || o->iv != NULL || o->cls == NULL || o->cls == bcls[BC_SINGLETON_CLASS]) return;
+  if (core_call_name != NULL || alias_skip_name != NULL) return;
+  d = find_chain(o->cls, op_method(op), NULL, &buf);
+  if (d == NULL || d->id != id || !def_plain(d)) return;
+  e = obj_op_slot(o->cls, op);
+  e->cls = o->cls;
+  e->epoch = meth_epoch;
+  e->op = op;
+  e->id = id;
+}
+/* a op b by the kept method; 0 when there is none (or a super of the operator, or an alias of it, is on its way to the builtin) */
+static inline int obj_op_kept(int op, MV *dst, const MV *a, const MV *b) {
+  const MObj *o = obj_of(a);
+  const ObjOp *e = obj_op_slot(o->cls, op);
+  if (e->cls != o->cls || e->op != op || e->epoch != meth_epoch || o->iv != NULL || core_call_name != NULL || alias_skip_name != NULL)
+    return 0;
+  pending_alias_owner = NULL;
+  call_user(dst, e->id, a, b);
+  return 1;
+}
+#else
+#define obj_op_keep(op, a, id) ((void)0)
+#define obj_op_kept(op, dst, a, b) 0
+#endif
+
 static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
   int id = user_method(a, op_method(op), 1);
   if (id >= 0) {
+    obj_op_keep(op, a, id);
     call_user(dst, id, a, b);
     return;
   }
@@ -14643,6 +14698,7 @@ static int core_sub_op(int op, MV *dst, const MV *a, const MV *b) {
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (tag_of(a) == MRBBC_OBJ && obj_op_kept(op, dst, a, b)) return;
   if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b) && !str_of(a)->sub) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
@@ -21531,8 +21587,7 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
-  if (ic_kept_miss(ic, recv)) return -1;
-  /* (fast is set here only for a public method: any caller may call it) */
+  /* (fast is set here only for a public method: any caller may call it; a cell that keeps a miss is never fast) */
   if (ic->fast && ic->epoch == meth_epoch && ic->checked == IC_CALL(argc, kw)) {
     if (!same_value(&ic->recv, recv)) {
       const MObj *o;
@@ -21544,6 +21599,7 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
     pending_alias_owner = NULL;
     return ic->fid;
   }
+  if (ic_kept_miss(ic, recv)) return -1;
   return find_ic_from(1, self, recv, name, argc, kw, cell);
 }
 
@@ -30462,8 +30518,42 @@ static inline void it_keep(MV *st, int kind) {
 }
 
 static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self, int kind) __attribute__((noinline));
+/* MRBBC_IT_GUARD: whether a send of the iterator's name (either of its spellings) to recv runs a program method, looked up as
+ * find_send_from does for a core value: the class's own (core_override), else one that a class without the builtin gets from
+ * above. Kept per iterator and class for the method epoch, which any def, include, prepend or alias bumps. */
+static __attribute__((noinline)) int it_program_name(int kind, const MV *recv, MClass *c) {
+  static const char *const names[23][2] = {
+      {"each", NULL}, {"map", "collect"}, {"times", NULL}, {"upto", NULL}, {"downto", NULL}, {"each_with_index", NULL},
+      {"select", "filter"}, {"reject", NULL}, {"inject", "reduce"}, {"inject", "reduce"}, {"sum", NULL}, {"count", NULL},
+      {"any?", NULL}, {"all?", NULL}, {"each_with_object", NULL}, {"step", NULL}, {"step", NULL}, {"each_pair", NULL},
+      {"each_key", NULL}, {"each_value", NULL}, {NULL, NULL}, {NULL, NULL}, {"each_index", NULL}};
+  MDef buf;
+  int i;
+  if (kind < 0 || kind >= 23 || c == NULL) return 1;
+  for (i = 0; i < 2; i++) {
+    if (names[kind][i] == NULL) continue;
+    if (core_override(recv, names[kind][i], &buf) != NULL) return 1;
+    if (core_shape(c, names[kind][i]) == NULL && find_chain(c, names[kind][i], NULL, &buf) != NULL) return 1;
+  }
+  return 0;
+}
+static int it_overridden(int kind, const MV *recv, MClass *c) {
+  static struct { const MClass *cls; unsigned long epoch; } own[23]; /* the last class each iterator was the builtin of */
+  if (kind >= 0 && kind < 23 && own[kind].cls == c && own[kind].epoch == meth_epoch) return 0;
+  if (it_program_name(kind, recv, c)) return 1;
+  if (alias_skip_name != NULL) return 0;  /* (an alias of a builtin is running: the answer is for that receiver only) */
+  own[kind].cls = c;
+  own[kind].epoch = meth_epoch;
+  return 0;
+}
 /* each and map of an Array first, in a frame of their own: what the general code sets for them */
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
+  if ((kind & MRBBC_IT_GUARD) != 0) {
+    const int tag = tag_of(recv);
+    if (tag != MRBBC_ARY && tag != MRBBC_HASH && tag != MRBBC_RANGE && tag != MRBBC_INT) return 0;
+    if (it_overridden(kind & (MRBBC_IT_PAIRS2 - 1), recv, class_of_value(recv))) return 0;
+    kind &= ~MRBBC_IT_GUARD;
+  }
   const int base = kind & (MRBBC_IT_PAIRS2 - 1);
   if (base <= MRBBC_IT_MAP && is_ary(recv) && !ARY_MULTI(ptr_of(recv))) {
     const long n = ary_of(recv)->len;  /* (its items boxed for good: it_ary_step reads them without ary_of) */
@@ -30894,6 +30984,10 @@ long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int
   long argc = 1;
   (void)ext;
   if (!vrest_virtual(recv)) return mrbbc_it_begin(st, recv, args, self, kind);
+  if ((kind & MRBBC_IT_GUARD) != 0) {
+    MV none = new_ary_value(0);  /* (the rest parameter's Array, which is not made) */
+    if (it_overridden(kind & (MRBBC_IT_PAIRS2 - 1), &none, builtin_cls(BC_ARRAY))) return 0;
+  }
   kind &= MRBBC_IT_PAIRS2 - 1;
   if (!it_ary_kind(kind)) return 0;
   rc_fset(&st[0], *recv);
@@ -40979,6 +41073,12 @@ static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell
   }
   o = obj_new(c);
   set_obj(dst, MRBBC_OBJ, o);
+  if (cell->rising && cell->count > 0 && cell->slot[cell->count - 1] < o->nslot) {
+    /* a fresh instance whose variables all have slots, set in their order: what a run of ivar_set leaves, without its lookups */
+    for (i = 0; i < cell->count; i++) sinit_set(&o->slot[cell->slot[i]].val, args, cell->idx[i], fmask);
+    o->hi = (unsigned char)(cell->slot[cell->count - 1] + 1);
+    return 1;
+  }
   for (i = 0; i < cell->count; i++) {
     const unsigned idx = cell->idx[i];
     if ((fmask >> idx) & 1) {
@@ -41368,6 +41468,8 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   MClass *previous_alias_owner = pending_alias_owner;
   const char *previous_skip_name = alias_skip_name;
   const MV *previous_skip_recv = alias_skip_recv;
+  const char *previous_core_name = core_call_name;
+  const void *previous_core_recv = core_call_recv;
   int previous_protect = protect_n, previous_inspect = inspect_depth, previous_eq = eq_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
@@ -41405,6 +41507,10 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   pending_alias_owner = previous_alias_owner;
   alias_skip_name = previous_skip_name; /* (a raise left alias_builtin_call without its own restore) */
   alias_skip_recv = previous_skip_recv;
+  if (failed) { /* (a raise left a __core__ call without its mrbbc_core_leave) */
+    core_call_name = previous_core_name;
+    core_call_recv = previous_core_recv;
+  }
   protect_n = previous_protect;
   inspect_depth = previous_inspect;
   eq_depth = previous_eq;

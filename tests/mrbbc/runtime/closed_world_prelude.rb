@@ -5251,7 +5251,7 @@ class String
   end
 
   # strip and its kin of character sets (CRuby 4.0): what goes from the ends is any character that is in every set
-  def __strip_sets(sets, left, right)
+  def __super____strip_sets(sets, left, right)
     me = self
     text = me.chars
     inside = lambda { |char| sets.all? { |set| char.__core__delete(set).empty? } }
@@ -5262,28 +5262,28 @@ class String
     me[from, to - from]
   end
 
-  def __super__strip(*sets); me = self; sets.empty? ? me.__core__strip : me.__strip_sets(sets, true, true); end
-  def __super__lstrip(*sets); me = self; sets.empty? ? me.__core__lstrip : me.__strip_sets(sets, true, false); end
-  def __super__rstrip(*sets); me = self; sets.empty? ? me.__core__rstrip : me.__strip_sets(sets, false, true); end
+  def __super__strip(*sets); me = self; sets.empty? ? me.__core__strip : me.__super____strip_sets(sets, true, true); end
+  def __super__lstrip(*sets); me = self; sets.empty? ? me.__core__lstrip : me.__super____strip_sets(sets, true, false); end
+  def __super__rstrip(*sets); me = self; sets.empty? ? me.__core__rstrip : me.__super____strip_sets(sets, false, true); end
 
   def __super__strip!(*sets); me = self
     return me.__core__strip! if sets.empty?
 
-    kept = me.__strip_sets(sets, true, true)
+    kept = me.__super____strip_sets(sets, true, true)
     kept == me ? nil : me.replace(kept)
   end
 
   def __super__lstrip!(*sets); me = self
     return me.__core__lstrip! if sets.empty?
 
-    kept = me.__strip_sets(sets, true, false)
+    kept = me.__super____strip_sets(sets, true, false)
     kept == me ? nil : me.replace(kept)
   end
 
   def __super__rstrip!(*sets); me = self
     return me.__core__rstrip! if sets.empty?
 
-    kept = me.__strip_sets(sets, false, true)
+    kept = me.__super____strip_sets(sets, false, true)
     kept == me ? nil : me.replace(kept)
   end
 

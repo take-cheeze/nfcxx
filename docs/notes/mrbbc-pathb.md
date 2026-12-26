@@ -3118,6 +3118,17 @@ The record stays a stack record for every receiver the loops take, so the common
 other path. For a block with a `map`, `select` or `reject` site, and a function with a catch table, see "Rest parameters passed to a method that indexes them, map
 frames of blocks and of protected bodies" below.
 
+**Names the program defines too** (`IterSite::guard`, `iter_core_guarded`, `MRBBC_IT_GUARD`). A program with an `each` or `map`
+of its own, or with an `extend`, a `prepend` or anything else that can rebind a method, gives no proof that Array's is the
+builtin (`iter_core_overridden`); the closed world's prelude has all of these. The site stays a loop and asks at run time:
+`mrbbc_it_begin` with the guard bit looks the name up as the send would (`it_program_name`: `core_override`, then the chain of a
+class without the builtin) and answers 0 when it finds a method, so the other path's send runs it. The answer is kept per
+iterator and class for the method epoch, which any def, alias, include, prepend or removal bumps. `--no-recv-guards`, module
+mode, `--compact` and `--shared-dispatch` (a loop is more code than the call) turn the guarded sites off. The other path
+may keep the block at every site whose name the program defines, guarded or not (`IterSite::keeps`: `def each(&b) = @b = b`), so
+those closures are opened like a `map`'s, whatever the receiver is (`tests/mrbbc/lower/iter_kept_block.rb`,
+`tests/mrbbc/prelude/iter_guards.rb`).
+
 **Hash and Range loops** (`it_src_begin`). The Array kinds of a site also take a Hash for `map`/`collect`,
 `select`/`filter`, `reject`, `sum`, `inject`/`reduce` with and without a value, `each_with_index`, `each_with_object`,
 `any?` and `all?`, and a Range of Integers (fewer than 2**20 values, as mrbbc_iter) for those and `count`. The receiver's
