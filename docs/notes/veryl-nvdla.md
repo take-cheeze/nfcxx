@@ -236,6 +236,25 @@ cycles in simulation, 7,487,802 on the board (124.8 ms at 60 MHz).
 Two builds asked for 60 MHz, seeds 2 and 4, have 59.5 by the analyser. On the board both had the 60 layers with the SDRAM's test and 8 images
 of MobileNetV2 25 times right, seed 2 also 200 images of ResNet-8 20 times (263,201 cycles) and seed 4 1000 images of digits 50 times (10,664).
 
+### A layer begins in the one before
+
+A layer's first run waited until all of the layer before was stored, and loaded 237,000 words with nothing beside it in all of MobileNetV2.
+With a `Chain`, `prepare()` knows where the last run has its things in the module's memories and where the last two store their output.
+It begins the layer in the halves the last run does not use, if what is loaded fits there, and gives the first run the shortest wait that is
+right: 2 if its output would lie over output not stored yet, or if it loads what the last run stores; 1 if it loads over what the
+module still reads, or what the run before the last stores; else 0. A second run is looked at in the same way, as with wait 0 the layer
+before may still have a store to do. The firmware (`cnn.cpp`) gives the copier one list for the whole network; `TIMES=1` waits after each
+layer as before and prints a time for each. Of MobileNetV2's 64 first runs 23 have wait 0, 15 wait 1 and 26 wait 2. On the board:
+
+| | before | with it |
+| --- | --- | --- |
+| MobileNetV2 | 7,487,802 | 7,461,650 |
+| ResNet-8 | 263,201 | 253,562 |
+| digits | 10,664 | 10,146 |
+
+What is left for MobileNetV2 is words: in the first layers and the last, copies alone take longer than the sums. A depthwise layer and the
+1x1 layer behind it in one pass, without the SDRAM between them, would save the most of them, and is not done.
+
 ## An image as the input
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -441,11 +460,12 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | a row of a depthwise kernel of 3x3 a step (`slide`) | 8,253,549 |
 | the copier reads the runs' registers, and what is with it ("The CPU's reads of the SDRAM") | 7,596,090 |
 | the input's memory is a ring | 7,487,802 |
+| a layer begins in the one before | 7,461,650 |
 
-The last is 125 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+The last is 124 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
 of which the depthwise layers were 2.6; they are 1.1 now, 5.7 in all, and what most of them wait for is the copying of their input and
 output: 3.5 million words are loaded and 1.7 stored, of which the last layer's weights are 0.32. 64 products in every cycle
-would be 4.7 million. ResNet-8 takes 263,201 cycles, 4.4 ms, and the digit network 10,664, 0.18 ms.
+would be 4.7 million. ResNet-8 takes 253,562 cycles, 4.2 ms, and the digit network 10,146, 0.17 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

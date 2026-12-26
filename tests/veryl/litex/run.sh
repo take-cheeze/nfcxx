@@ -17,6 +17,7 @@
 # CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
 # (100 simulated, 1000 on the board) of the test set, PASSES (1) times. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
 # ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
+# TIMES=1, with CNN: each layer waits for the end of the one before, for a time of each.
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
@@ -106,6 +107,7 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define NET \"$tmp/net.h\"
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
 #define PASSES ${PASSES:-1}
+#define TIMES ${TIMES:-0}
 #define CPU_PRODUCTS $([ -n "$tty" ] && echo 20000000 || echo 1000000)
 #include \"$here/cnn.cpp\""
   fi
