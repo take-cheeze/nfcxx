@@ -375,7 +375,7 @@ struct Alloc_ {
         if (x.d) dn = next.back(), next.pop_back();
         if (x.d2) dn2 = next.back(), next.pop_back();
         // an address or a number that is not read here, or only behind a call: made where it is
-        if (x.d && remat[x.d] && !x.fp && (x.op == MImm || x.op == MLea) && !x.tied && !soon(b, i, dn)) {
+        if (x.d && remat[x.d] && !x.fp && (x.op == MImm || (x.op == MLea && !hoisted[x.d])) && !x.tied && !soon(b, i, dn)) {
           x.op = MGone;
           nu[x.d] = dn;
           continue;
@@ -640,7 +640,7 @@ struct Alloc_ {
         });
         if ((x.tied || x.op == MAdd || x.op == MMov) && x.a && x.d) {
           if (hint[x.d] != NoReg && hint[x.a] == NoReg) hint[x.a] = hint[x.d];
-          if (!hintv[x.a]) hintv[x.a] = hintv[x.d];
+          if (!hintv[x.a] && !(x.op == MAdd && x.b && hintv[x.d] == x.b)) hintv[x.a] = hintv[x.d];
         }
       }
     }
@@ -873,7 +873,8 @@ struct Alloc_ {
     for (int32_t v : dying) unset(v);
     if (d) {
       if (!tied) {
-        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
+        if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
+        else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
         else dr = pick(d, 0);
       }
       set(d, dr);
@@ -1093,7 +1094,7 @@ struct Alloc_ {
     }
   }
   std::vector<int> mark;
-  std::vector<char> dead_;
+  std::vector<char> dead_, hoisted;
   bool lives(int32_t, int32_t, int32_t v) const { return !dead_[v]; }
 
   // The moves between the blocks.
@@ -1223,22 +1224,36 @@ struct Alloc_ {
     if (!f.blk[0].pred.empty()) throw Error{"a jump to the entry block"};
     // what is as cheap to make again as to load
     dead_.assign(nv, 1);
+    hoisted.assign(nv, 0);
+    std::vector<int32_t> defdepth(nv, -1), usedepth(nv, -1);
     isphi.assign(nv, 0);
     mark.assign(nv, NoReg);
     for (const MBlk &b : f.blk) {
-      if (b.jreg) dead_[b.jreg] = 0;
+      if (b.jreg) {
+        dead_[b.jreg] = 0;
+        if (b.depth > usedepth[b.jreg]) usedepth[b.jreg] = b.depth;
+      }
       for (const MPhi &p : b.phi)
         for (const MPhiArg &a : p.arg)
-          if (a.v) dead_[a.v] = 0;
+          if (a.v) {
+            dead_[a.v] = 0;
+            if (b.depth > usedepth[a.v]) usedepth[a.v] = b.depth;
+          }
       for (const MIns &i : b.ins) {
-        uses(i, [&](int32_t v, int8_t, int) { dead_[v] = 0; });
+        uses(i, [&](int32_t v, int8_t, int) {
+          dead_[v] = 0;
+          if (b.depth > usedepth[v]) usedepth[v] = b.depth;
+        });
         if (!i.d || i.d2 || i.mem.base || i.mem.index) continue;
         if (i.op == MImm || (i.op == MLea && i.mem.on) || (i.op == MLoad && i.mem.fcon >= 0)) {
           made.push_back(i);
           remat[i.d] = (int32_t)made.size();
+          if (i.op == MLea && i.mem.sym >= 0) defdepth[i.d] = b.depth;
         }
       }
     }
+    for (int32_t v = 0; v < nv; v++)
+      if (defdepth[v] >= 0 && usedepth[v] > defdepth[v]) hoisted[v] = 1;
     liveness();
     for (const MBlk &b : f.blk)
       if (b.zero) succs(b, [&](int32_t s) {

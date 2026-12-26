@@ -3529,13 +3529,15 @@ end
       count_cls = Qbe.cls(switch_operand_type(rv[3]))
       n = op(rv[3])
       # The count is checked at its own width (a long count such as 0x100000005 must trap, not wrap to 5 when narrowed).
-      bad = fresh
-      @lines << "  #{bad} =w cuge#{count_cls} #{n}, #{w}"
-      check_call(bad, 3)
-      if count_cls == "l" && c == "w"
-        narrowed = fresh
-        @lines << "  #{narrowed} =w copy #{n}"
-        n = narrowed
+      unless n =~ /\A\d+\z/ && n.to_i < w
+        bad = fresh
+        @lines << "  #{bad} =w cuge#{count_cls} #{n}, #{w}"
+        check_call(bad, 3)
+        if count_cls == "l" && c == "w"
+          narrowed = fresh
+          @lines << "  #{narrowed} =w copy #{n}"
+          n = narrowed
+        end
       end
       if %w[cshl wshl].include?(head(rv))
         shifted = fresh
