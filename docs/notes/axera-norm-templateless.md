@@ -22,9 +22,10 @@ Range: 2 <= k <= 10240, 1 to 65536 rows, one or three cores (`Add` and `Mul`: on
 - "Output bits": native against generated, 3 random inputs per build. 5 of the 60 builds use three cores.
 - Builds that are not equal use the generator's own schedule (tiles by blocks of rows), or the same jobs with the
   PARAM jobs in another order.
-- Random shapes and calibrations on the card, against a simulation of the job arithmetic: 37 norms and 25 `Add` /
-  `Mul` (within 2.3 steps, weighted by the conditioning of the norm; one norm, 247 x 2, needed that weighting),
-  125 softmaxes (within 2 output steps).
+- Random shapes and calibrations on the card, against a simulation of the job arithmetic: 49 norms (within 2.9
+  weighted steps), 33 `Add` / `Mul` (within 2.3 steps), 141 softmaxes (under 3 output steps). The norm's steps are
+  weighted by what one step of the variance or the root is worth in a row: a row much smaller than the largest one
+  has few steps there, so the 16-bit norm itself is inexact (1363 x 5: up to 53 output steps from the float result).
 - Speed is that of the native builds within the noise: norm 64 x 2560 on three cores 0.36-0.38 ms (native
   0.36-0.43), softmax 64 x 2048 on one core 0.36 ms (0.33-0.36), on three 0.31-0.32 ms (0.32-0.34).
 
