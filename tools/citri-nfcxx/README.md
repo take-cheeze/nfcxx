@@ -22,6 +22,7 @@ gives the time of each kernel at the exit.
 | `lib/citri/engine/qwen3/nfcxx.rb`, `nfcxx/` | the engine: checkpoint, tokenizer, chat template and function calls, sampling |
 | `test/run.sh` | the tests, below |
 | `bench.rb` | the speed of prefill and decoding, without the server |
+| `dev/` | the logits of a real model against float32 ones, and the kernels' machine code |
 
 ## How it works
 
@@ -40,7 +41,7 @@ gives the time of each kernel at the exit.
 
 ## The kernels' code without the GPU
 
-RADV compiles for a GPU that is not there with `RADV_FORCE_FAMILY=gfx1151`, and `RADV_DEBUG=shaders` prints the code. For a group of 32
+`dev/isa.sh` has RADV compile the kernels for a GPU that need not be there, and counts registers, scratch memory and instructions. For a group of 32
 columns and 16 rows of 4 bits the Radeon 8060S executes, by a count over that code:
 
 | kernel | instructions | with the loops as they were |
@@ -54,14 +55,16 @@ columns and 16 rows of 4 bits the Radeon 8060S executes, by a count over that co
 the numpy reference (`tools/hexagon-llm/common/llm_reference.py`). The largest error is 2e-5 of the largest logit on lavapipe. The tokenizer
 is compared with Hugging Face's `tokenizers` (`test/tokens.json`) and the chat with Qwen3-1.7B's own template (`test/chat.json`).
 
-By hand, with Qwen3-0.6B on lavapipe: the logits at each of 58 tokens of a short chat against the float32 reference's.
+By hand (`dev/reference.py`, then `dev/compare.rb`), with Qwen3-0.6B on lavapipe: the logits at each of 58 tokens of a short chat against the float32 reference's.
 
 | bits, layers / output matrix | same most likely token | mean KL divergence |
 |---|---|---|
-| 8 / 8 | 56 of 58 | 0.0013 |
+| 8 / 8 | 56 of 58 | 0.0012 |
 | 4 / 8 (default) | 52 of 58 | 0.15 |
 
 ## Not there yet
+
+The next steps are in [the handoff](../../docs/notes/citri-nfcxx-handoff.md).
 
 - Not run on a GPU: only on lavapipe, so there are no speed numbers.
 - The 4-bit quantization is the plain one (the scale from the largest value), and small models feel it, as the table shows.
