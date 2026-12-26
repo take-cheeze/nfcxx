@@ -40,8 +40,10 @@ one() {
   # (--slots: each exported function through a slot, pathb_jit_slots; --profile: with counts, one of which runs out at every third entry)
   # (--tier: each function is compiled again at its second entry, with what it calls inlined, pathb_jit_tier)
   # (--osr: each frame leaves its code for the function's continuation in the second round of a loop, pathb_jit_osr)
-  for how in "" "--slots --profile 3" "--slots --profile 2 --tier 40" "--slots --profile 2 --tier 40 --osr 40" "--profile 3 --osr 0"; do
-    case "$n.$how" in builtin_frame_more.*--tier*|builtin_frame_more.*--osr*) continue ;; esac
+  # (--auto, --auto-thread: all of that by itself, pathb_jit_auto)
+  for how in "" "--slots --profile 3" "--slots --profile 2 --tier 40" "--slots --profile 2 --tier 40 --osr 40" "--profile 3 --osr 0" "--auto --profile 3" "--auto-thread --profile 3"; do
+    case "$n.$how" in builtin_frame_more.*--tier*|builtin_frame_more.*--osr*|builtin_frame_more.*--auto*) continue ;; esac
+    case "$n.$how" in builtin_frame.*--auto*|builtin_extract_return_addr.*--auto*) continue ;; esac   # (a return address next to the function's: that is a stub's)
     [ "$n.$how" != "builtin_frame_more.--slots --profile 3" ] || continue   # (it knows how long a function's code is)
     # shellcheck disable=SC2086
     (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $how $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)

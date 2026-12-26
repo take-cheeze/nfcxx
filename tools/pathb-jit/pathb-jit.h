@@ -47,7 +47,8 @@ void pathb_jit_threads(PathbJit *, int n);
    the process is traced and it is not 0. */
 void pathb_jit_gdb(PathbJit *, int on);
 /* Before the first unit: each exported function is reached through a slot, so that pathb_jit_update can give it other code. A call of it
-   from the units' code, a pointer to it and pathb_jit_sym all have the address of a stub, which jumps to what the slot holds. */
+   from the units' code, a pointer to it and pathb_jit_sym all have the address of a stub, which jumps to what the slot holds. With 2 the functions
+   that a unit does not export have a slot too: no other unit can give them other code, but pathb_jit_tier can. */
 void pathb_jit_slots(PathbJit *, int on);
 /* After pathb_jit_link: one more unit, compiled and loaded now. It may name what the earlier units export. An exported function of it that an
    earlier unit exports as well is new code for that function, which needs pathb_jit_slots: one store to the slot, and every later call runs the new
@@ -80,24 +81,32 @@ enum { PATHB_JIT_LOOPS = 1, PATHB_JIT_SITES = 2 };
 void pathb_jit_profile(PathbJit *, long long period, int what, PathbJitHot hot, void *user);
 /* The name that a unit exports ADDRESS under (a function with a slot: its stub's), or null. */
 const char *pathb_jit_name(PathbJit *, void *address);
-/* Compiles the exported function NAME again and gives it the new code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when
+/* Compiles the exported function NAME (with pathb_jit_slots(j, 2) also one that is not, as pathb_jit_sym finds it) again and gives it the new code, as pathb_jit_update does (it needs pathb_jit_slots, and the profile on when
    the function's unit was compiled: its IL is kept then). The new code has no counts. With SIZE above 0 its calls of functions of its unit that
    have at most SIZE instructions and blocks are inlined, two levels deep, and a call of a temporary that the profile saw one such callee of
    (PATHB_JIT_SITES) becomes a test for that callee and its inlined code. When an inlined function gets other code from pathb_jit_update, NAME
    goes back to the code that it had. The unit's number, or -1 (pathb_jit_error). pathb_jit_tier_stats: how many functions, inlined calls and
-   tests so far. */
+   tests so far. With a code cache (pathb_jit_cache) the code comes from there when the same function of the same unit was compiled again with the
+   same SIZE, the same callees seen and the same functions changed: pathb_jit_tier_cached says how often, the continuations of pathb_jit_osr included. */
 int pathb_jit_tier(PathbJit *, const char *name, int size);
 void pathb_jit_tier_stats(PathbJit *, size_t *functions, size_t *calls, size_t *guards);
+size_t pathb_jit_tier_cached(PathbJit *);
 /* On-stack replacement, before the first unit; SIZE below 0: none. It needs the profile with PATHB_JIT_LOOPS. The count is then tested at the start
    of each round of a loop as well. When it runs out there, the frame leaves the counting code: the library compiles the function's continuation
    at that block (the function from that block on, without counts, with the inlining of pathb_jit_tier and SIZE), the frame calls it with its
    live values and returns what it returns. HOT is not called then, but at the function's next entry. A function that cannot be left (variadic,
-   a structure as its result, landing pads, room on the stack that is not a constant, setjmp, its frame's address) has no such test: its loops
+   a structure or a vector as its result, room on the stack that is not a constant, setjmp, its frame's address) has no such test: its loops
    count as without this. The continuations are units of the context: pathb_jit_collect frees those that no frame is given any more, pathb_jit_remove those of
    the unit that it frees. With it the code may call the library from any thread, so the context's other functions may be called while code runs,
    one thread at a time as before. pathb_jit_osr_stats: continuations made, refused, and frames that left. */
 void pathb_jit_osr(PathbJit *, int size);
 void pathb_jit_osr_stats(PathbJit *, size_t *made, size_t *refused, size_t *entered);
+/* All of that by itself, before the first unit: pathb_jit_slots(j, 2), a profile, pathb_jit_osr, and pathb_jit_tier for each function whose count runs out,
+   with a period and a size that were chosen by measuring (docs/notes/pathb-jit.md, "By itself"). No HOT is called; pathb_jit_profile after it sets
+   another period. With THREAD not 0 a thread of the context compiles, and the code goes on in what it has until that is done; pathb_jit_fini and
+   pathb_jit_free, and the exit of the process, wait for what it is at. A child of fork has no such thread: nothing more is compiled again there, and it
+   must not call the library on the context. 0, or -1 (pathb_jit_error). */
+int pathb_jit_auto(PathbJit *, int thread);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

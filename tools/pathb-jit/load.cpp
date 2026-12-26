@@ -123,9 +123,16 @@ struct Loader {
   std::vector<Image *> uses;
 
   Loader(Image &i, const Marks &k) : im(i), marks(k) {}
+  // (an image that is of a function compiled again: first what the function's unit has under the name and does not export)
   const Name *earlier(std::string_view n) const {
     if (!before) return nullptr;
+    if (const Name *own = origins(n)) return own;
     auto it = before->find(std::string(n));
+    return it == before->end() ? nullptr : &it->second;
+  }
+  const Name *origins(std::string_view n) const {
+    if (!before || !im.origin) return nullptr;
+    auto it = before->find(local_name(*im.origin, im.origin_unit, n));
     return it == before->end() ? nullptr : &it->second;
   }
   void use(const Name &n) {
@@ -187,6 +194,14 @@ struct Loader {
         d.tls = type == STT_TLS || (y.st_shndx < b.eh->e_shnum && b.sh[y.st_shndx].sh_flags & SHF_TLS);
         d.fn = !b.o->text && bind != STB_LOCAL && y.st_shndx < b.eh->e_shnum && b.sh[y.st_shndx].sh_flags & SHF_EXECINSTR;
         const std::string_view n = b.str + y.st_name;
+        if (d.fn && bind == STB_GLOBAL && slots && (y.st_other & 3) == STV_HIDDEN) {   // (Config::all)
+          d.t = b.t[i] = fresh();
+          if ((d.old = origins(n))) use(*d.old), nold++;
+          if (!local[b.o->unit].emplace(n, d).second) throw Failed(std::string(n) + " is defined twice");
+          own.push_back(d);
+          hidden.push_back({b.o->unit, n, d});
+          continue;
+        }
         if (bind == STB_LOCAL) {
           d.t = b.t[i] = fresh();
           d.t->tls = d.tls;
@@ -220,10 +235,18 @@ struct Loader {
       if (!d.old->slot || !d.fn || d.weak)
         throw Failed(std::string(g.first) + " is defined by an earlier unit" + (d.fn && !d.old->tls && !d.old->slot ? ", without a slot (pathb_jit_slots)" : ""));
     }
-    nold = olds.size();
+    nold += olds.size();
     for (auto &g : global)   // (the alias of an earlier unit's function is that function)
       if (slots && g.second.fn && !olds.count(g.second.t)) slotof.emplace(g.second.t, (uint32_t)slotof.size());
+    for (const Hidden &h : hidden)
+      if (!h.d.old) slotof.emplace(h.d.t, (uint32_t)slotof.size());
   }
+  struct Hidden {
+    uint32_t unit;
+    std::string_view name;
+    Def d;
+  };
+  std::vector<Hidden> hidden;   // the functions with a slot that their unit does not export
   size_t nold = 0;
   std::vector<Def> own;     // the local definitions (the assembler's labels have the same names in several objects)
   uint64_t size(const Def &d) const { return objs[d.obj].sym[d.sym].st_size; }
@@ -355,6 +378,18 @@ struct Loader {
       end = p + size;
       return p;
     };
+    // A function that was compiled again is a mapping of its own. Were each at the start of its page, all of them would be in the same few sets of the
+    // processor's caches: a program that goes round 400 of them took three times as long. So they start at different places, where the page has room.
+    // With an arena they are next to each other: 400 pages are too many for the processor's list of pages as well.
+    packed = im.arena && slotof.empty() && std::all_of(secs.begin(), secs.end(), [&](const Sec &s) { return s.kind == 0 && objs[s.obj].sh[s.sec].sh_addralign <= 64; }) &&
+             std::none_of(global.begin(), global.end(), [](const auto &g) { return g.second.common; });
+    if (im.origin && !packed) {
+      size_t need = 64 + stubsize * (external.size() + nold) + slotstubsize * slotof.size() + 8 * ngot + 64;
+      for (const Sec &s : secs)
+        if (s.kind == 0) need += objs[s.obj].sh[s.sec].sh_size + objs[s.obj].sh[s.sec].sh_addralign;
+      const size_t left = (page - need % page) / 64;
+      if (left > 1) end = im.serial % left * 64;
+    }
     std::vector<const Sec *> frames;
     for (; k < secs.size() && secs[k].kind == 0; k++) {
       Obj &b = objs[secs[k].obj];
@@ -373,6 +408,10 @@ struct Loader {
     region.stubs = put(stubsize * (external.size() + nold), 16);
     slotstubs = put(slotstubsize * slotof.size(), 16);
     region.got = put(8 * ngot, 8);
+    if (packed) {
+      written = end;
+      if (pack(end, page)) return;
+    }
     end = written = round(end, page);
     slotdata = put(8 * slotof.size(), 8);
     for (; k < secs.size() && secs[k].kind == 1; k++) {
@@ -399,6 +438,58 @@ struct Loader {
     }
     map(round(end ? end : 1, page), align, page);
   }
+
+  // A place for the code in the context's chunk. The page that it shares with other code stays executable while it is written, as other threads may
+  // be in that; the system may refuse that, and then it begins at the next page.
+  bool packed = false;
+  size_t open_ = 0, openlen = 0;   // the pages that are writable now, in the chunk
+  bool pack(size_t len, size_t page) {
+    constexpr size_t Reserve = 1 << 20;
+    auto near = [&](uint64_t at) {
+      return std::all_of(reads.begin(), reads.end(), [&](uint64_t a) {
+        const int64_t d = (int64_t)(a - at);
+        return d > -((int64_t)1 << 30) && d < ((int64_t)1 << 30) - (int64_t)len;
+      });
+    };
+    for (const Obj &b : objs)
+      for (uint32_t i = 0; i < b.eh->e_shnum; i++) {
+        const Elf64_Shdr &s = b.sh[i];
+        if (s.sh_type != SHT_RELA || !(b.sh[s.sh_info].sh_flags & SHF_ALLOC)) continue;
+        const Elf64_Rela *r = (const Elf64_Rela *)(b.o->elf.data() + s.sh_offset);
+        for (size_t n = 0; n < s.sh_size / sizeof *r; n++)
+          if (wants_low((unsigned)ELF64_R_TYPE(r[n].r_info))) return packed = false;
+      }
+    std::shared_ptr<Chunk> &c = *im.arena;
+    if (!c || round(c->used, 64) + len + page > c->len || !near((uint64_t)c->mem)) {
+      const size_t n = std::max(Reserve, round(len, page) + page);
+      void *m = mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (m == MAP_FAILED) return packed = false;
+      auto fresh = std::make_shared<Chunk>((unsigned char *)m, n);
+      if (!near((uint64_t)m)) return packed = false;
+      c = std::move(fresh);
+    }
+    size_t at = round(c->used, 64);
+    if (at % page) {
+      if (!mprotect(c->mem + at / page * page, page, PROT_READ | PROT_WRITE | PROT_EXEC)) open_ = at / page * page;
+      else
+        open_ = at = round(at, page);
+    } else
+      open_ = at;
+    openlen = round(at + len, page) - open_;
+    im.chunk = c;
+    const size_t rest = round(at, page);   // the pages that are new
+    if (at + len > rest && mprotect(c->mem + rest, round(at + len, page) - rest, PROT_READ | PROT_WRITE)) throw Failed("no memory for the code");
+    c->used = at + len;
+    im.mem = region.mem = c->mem + at, im.len = len;
+    return true;
+  }
+  // (also when the load failed: the page may have other code)
+  bool close() {
+    const size_t n = openlen;
+    openlen = 0;
+    return !n || !mprotect(im.chunk->mem + open_, n, PROT_READ | PROT_EXEC);
+  }
+  ~Loader() { close(); }
 
   // The memory: where data has addresses as 32-bit numbers (as that of a program that is not position-independent may), in the first 2 GB;
   // near what inline asm reads of the process with a 32-bit displacement, if anything.
@@ -468,6 +559,12 @@ struct Loader {
       if (!d.weak) im.replaces.emplace_back(g.first, d.t->addr);
       d.t->addr = d.old->addr;
     }
+    for (const Hidden &h : hidden)
+      if (h.d.old) {
+        bodies.emplace(h.d.t, h.d.t->addr);
+        im.replaces.emplace_back(local_name(*im.origin, im.origin_unit, h.name), h.d.t->addr);
+        h.d.t->addr = h.d.old->addr;
+      }
     for (const auto &s : slotof) bodies.emplace(s.first, s.first->addr), s.first->addr = (uint64_t)region.mem + slotstubs + slotstubsize * s.second;
     for (const Ask &a : asks) a.v->off = a.d.t->addr;
     for (Target *t : slotasks) t->addr = (uint64_t)region.mem + slotdata + 8 * t->addr;
@@ -552,13 +649,18 @@ struct Loader {
         add(im.locals[u], l);
         if (starts(l.first, ProfPrefix)) im.records.push_back({l.second.t->addr, std::string(l.first.substr(sizeof ProfPrefix - 1)), (uint32_t)u});
       }
+    auto name = [&](std::string n, const Def &d, bool own) {
+      const auto s = slotof.find(d.t);
+      im.exports.push_back({std::move(n), d.t->addr, s == slotof.end() ? nullptr : (uint64_t *)(region.mem + slotdata + 8 * (size_t)s->second), d.tls,
+                            s == slotof.end() ? 0 : bodies.at(d.t), objs[d.obj].o->unit, own});
+    };
     for (auto &g : global) {
       if (g.second.old) continue;   // (the earlier unit's)
       add(im.globals, g);
-      const auto s = slotof.find(g.second.t);
-      im.exports.push_back({std::string(g.first), g.second.t->addr, s == slotof.end() ? nullptr : (uint64_t *)(region.mem + slotdata + 8 * (size_t)s->second), g.second.tls,
-                            s == slotof.end() ? 0 : bodies.at(g.second.t), objs[g.second.obj].o->unit});
+      name(std::string(g.first), g.second, false);
     }
+    for (const Hidden &h : hidden)
+      if (!h.d.old) name(local_name(im, h.unit, h.name), h.d, true);
     im.uses = std::move(uses);
   }
   void add(std::unordered_map<std::string, uint64_t> &to, const Defs::value_type &d) {
@@ -585,6 +687,10 @@ struct Loader {
 
 }  // namespace
 
+std::string local_name(const Image &im, uint32_t unit, std::string_view name) {
+  return '\1' + std::to_string(im.serial) + '.' + std::to_string(unit) + '.' + std::string(name);
+}
+
 void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &m, bool gdb, const Names *before, bool slots) {
   Loader l(im, m);
   l.local.resize(units);
@@ -596,7 +702,7 @@ void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &
   im.tls.id = im.tls.size ? tls_id() : NoTls;   // (a unit that takes the place of another has none, mostly)
   l.addresses();
   l.fill();
-  if (l.written && mprotect(l.region.mem, l.written, PROT_READ | PROT_EXEC)) throw Failed("the memory cannot be made executable");
+  if (l.packed ? !l.close() : l.written && mprotect(l.region.mem, l.written, PROT_READ | PROT_EXEC)) throw Failed("the memory cannot be made executable");
   __builtin___clear_cache((char *)l.region.mem, (char *)l.region.mem + l.written);
   if (l.listsize) {
     const Frames f{l.region.mem + l.listed, l.listsize, l.region.mem, l.written};
@@ -609,10 +715,12 @@ void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &
     for (const Obj &b : l.objs) l.debug(b);
 }
 
+Chunk::~Chunk() { munmap(mem, len); }
+
 Image::~Image() {
   for (void *d : debug) gdb_remove(d);
   if (frames.list) frames_remove(frames);
-  if (mem) munmap(mem, len);
+  if (mem && !chunk) munmap(mem, len);
   tls_free(tls);
 }
 

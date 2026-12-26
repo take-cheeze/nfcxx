@@ -369,7 +369,7 @@ void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) 
 
 // ---- calls of the unit's functions that have a slot (pathb_jit_slots): the call reads the slot, which saves the stub's jump
 
-void slot_calls(cg::Module &m, cg::Fn &f, const std::unordered_set<std::string_view> &exported) {
+template <class F> void slot_calls(cg::Module &m, cg::Fn &f, F slotted) {
   using namespace cg;
   for (size_t at = 0; at < f.blk.size(); at++) {
     Blk &b = f.blk[at];
@@ -377,7 +377,7 @@ void slot_calls(cg::Module &m, cg::Fn &f, const std::unordered_set<std::string_v
     for (size_t k = 0; k < b.ins.size(); k++) {
       if (b.ins[k].op != Call || b.ins[k].a >= 0) continue;
       const Con c = f.con[~b.ins[k].a];
-      if (c.sym < 0 || c.v || c.thread || !exported.count(m.syms[(size_t)c.sym])) continue;
+      if (c.sym < 0 || c.v || c.thread || !slotted(m.syms[(size_t)c.sym])) continue;
       const std::string s = m.syms[(size_t)c.sym];
       Con slot;
       slot.sym = m.sym(s[0] == '"' ? "\"__pathb_jit_slot." + s.substr(1) : "__pathb_jit_slot." + s);
@@ -463,6 +463,7 @@ struct Scan {
   std::unordered_set<std::string_view> names;   // of what is defined
   std::unordered_set<std::string_view> exported;   // of those the exported functions
   std::unordered_map<std::string_view, size_t> functions;   // where in items each function is
+  bool slotted(std::string_view name, const Config &cfg) const { return cfg.slots && (exported.count(name) || (cfg.all && functions.count(name))); }
 };
 void scan(std::string_view t, Scan &s) {
   const char *p = t.data(), *const e = p + t.size();
@@ -612,6 +613,13 @@ struct Maker {
     functions += b.size();
     b.clear();
   }
+  // Config::all: a function that the unit does not export gets a symbol that its other objects can name, and no other unit.
+  void hide(cg::Fn &f) {
+    f.exported = true;
+    code += m.opt.apple ? "\t.private_extern " : "\t.hidden ";
+    if (m.opt.apple && f.name[0] != '"') code += '_';   // (as the emitter)
+    code += f.name + "\n";
+  }
   void add(const char *at, cg::Fn &&f) {
     b.push_back({at, std::move(f), {}});
     if (b.size() >= Batch) finish();
@@ -652,6 +660,7 @@ struct Maker {
 void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
   Maker k(u);
   k.webs = cfg.profile && cfg.loops && cfg.osr;
+  const auto slotted = [&](std::string_view n) { return s.slotted(n, cfg); };
   std::vector<char> known;   // by symbol: 1 of the unit, 2 not
   for (size_t n = 0; n < p.to; n++) {
     if (n < p.from && s.items[n].kind != Item::Common) continue;
@@ -663,11 +672,12 @@ void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
       for (cg::Con &x : f.con) {
         if (x.sym < 0) continue;
         char &is = known[(size_t)x.sym];
-        if (!is) is = !s.names.count(k.m.syms[(size_t)x.sym]) || (cfg.slots && s.exported.count(k.m.syms[(size_t)x.sym])) ? 2 : 1;
+        if (!is) is = !s.names.count(k.m.syms[(size_t)x.sym]) || s.slotted(k.m.syms[(size_t)x.sym], cfg) ? 2 : 1;
         x.ext = is == 2;
       }
       if (cfg.profile) profile(k.m, f, cfg, k.records);
-      if (cfg.slotcalls) slot_calls(k.m, f, s.exported);
+      if (cfg.slotcalls) slot_calls(k.m, f, slotted);
+      if (cfg.slots && cfg.all && !f.exported) k.hide(f);
       k.add(k.in.fn, std::move(f));
     }
   }
@@ -680,9 +690,25 @@ void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
 
 // ---- a function again, with what ran (pathb_jit_tier; inline.cpp has the two changes)
 
-Object tier(const Unit &u, Tier &t, const Config &cfg) {
-  Scan s;
-  scan(u.text, s);
+struct Source::Scanned : Scan {};
+
+Source source(const Unit &u) {
+  Source o;
+  auto s = std::make_shared<Source::Scanned>();
+  scan(u.text, *s);
+  for (const std::string_view n : s->exported) o.exported.emplace_back(n[0] == '"' ? n.substr(1, n.size() - 2) : n);
+  std::sort(o.exported.begin(), o.exported.end());
+  const std::vector<Unit> one{u};
+  Marks m;
+  marks(one, m);
+  for (const auto &w : m.weak) o.weak.emplace(std::string_view(u.text).substr((size_t)(w.first.data() - one[0].text.data()), w.first.size()), true);
+  o.scan = std::move(s);
+  o.digest = cache_digest(u.text);
+  return o;
+}
+
+Object tier(const Unit &u, const Source &source, Tier &t, const Config &cfg) {
+  const Scan &s = *source.scan;
   Maker k(u);
   for (const Item &i : s.items)
     if (i.kind == Item::Common) {
@@ -703,7 +729,7 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
   };
   const auto self = item(t.function);
   cg::Fn hot;
-  if (self == s.functions.end() || !read(self->second, hot) || !(hot.exported || t.block >= 0)) throw Failed(u.name + ": no exported function " + t.function);
+  if (self == s.functions.end() || !read(self->second, hot) || !(hot.exported || t.block >= 0 || cfg.all)) throw Failed(u.name + ": no exported function " + t.function);
   const cg::Fn first = hot;
   const bool selfok = inline_callee(k.m, first) && inline_size(first) <= t.size;
   std::unordered_map<size_t, std::unique_ptr<cg::Fn>> read_;   // by item; null: not one to inline
@@ -714,7 +740,7 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
     if (fresh) {
       auto f = std::make_unique<cg::Fn>();
       // (an exported function may have got other code since, or be one that another unit's definition stands for)
-      if (read(at, *f) && (!f->exported || t.current.count(symbol(f->name))) && inline_callee(k.m, *f) && inline_size(*f) <= t.size) it->second = std::move(f);
+      if (read(at, *f) && (!f->exported || std::find(t.changed.begin(), t.changed.end(), symbol(f->name)) == t.changed.end()) && inline_callee(k.m, *f) && inline_size(*f) <= t.size) it->second = std::move(f);
     }
     return it->second.get();
   };
@@ -803,7 +829,8 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
     where.swap(next);
   }
   redefine(hot);
-  if (cfg.slotcalls) slot_calls(k.m, hot, s.exported);
+  if (cfg.slotcalls) slot_calls(k.m, hot, [&](std::string_view n) { return s.slotted(n, cfg); });
+  if (t.block < 0 && !hot.exported) k.hide(hot);
   k.add(s.items[self->second].text.data(), std::move(hot));
   Object o;
   o.elf = k.object();

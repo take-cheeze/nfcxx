@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # tools/pathb-jit (docs/notes/pathb-jit.md) on the tests of the IL (tests/il) and on its own (tests/pathb-jit/il): each is compiled in process
 # and run with the arguments a b c. Its C driver is compiled by $CC to assembly, which goes in as a unit's `# pathb-text`. The output is what the
-# test says, or the exit status is 0. Each runs eight times: with one thread, with a slot for each exported function (pathb_jit_slots), with the profile's
+# test says, or the exit status is 0. Each runs ten times: with one thread, with a slot for each exported function (pathb_jit_slots), with the profile's
 # counts (pathb_jit_profile: one runs out at every third entry), with each function compiled again at its second entry and what it calls inlined
-# (pathb_jit_tier), with that and each frame leaving its code in the second round of a loop (pathb_jit_osr), with the frames leaving alone, with a
-# cache that is empty, and with what is then in the cache.
+# (pathb_jit_tier), with that and each frame leaving its code in the second round of a loop (pathb_jit_osr), with the frames leaving alone, with
+# all of that by itself (pathb_jit_auto) and that in a thread of its own, with a cache that is empty, and with what is then in the cache.
 #   tests/pathb-jit/run.sh [TEST.ssa...]
 #   PATHB_JIT_ARCH=riscv64 tests/pathb-jit/run.sh   for another machine, with qemu (tests/pathb-jit/arch.sh)
 set -uo pipefail
@@ -28,7 +28,7 @@ one() {
     echo "# pathb-text $(b64 < "$d/drv.s")" > "$d/drv.ssa"
     cmd+=("$d/drv.ssa")
   fi
-  for how in "--threads 1" "--slots" "--slots --profile 3" "--slots --profile 2 --tier 40" "--slots --profile 2 --tier 40 --osr 40" "--profile 3 --osr 0" "--cache $d/cache --time" "--cache $d/cache --time"; do
+  for how in "--threads 1" "--slots" "--slots --profile 3" "--slots --profile 2 --tier 40" "--slots --profile 2 --tier 40 --osr 40" "--profile 3 --osr 0" "--auto --profile 3" "--auto-thread --profile 3" "--cache $d/cache --time" "--cache $d/cache --time"; do
     # shellcheck disable=SC2086
     timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" ${jitlib[@]+"${jitlib[@]}"} $how "${cmd[@]}" -- a b c > "$d/got" 2> "$d/err"
     rc=$?

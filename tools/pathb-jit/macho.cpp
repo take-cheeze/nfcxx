@@ -46,7 +46,7 @@ struct Reloc {
   uint32_t type() const { return info >> 28; }
 };
 enum { LcSymtab = 2, LcSegment = 0x19 };
-enum : uint8_t { Stab = 0xe0, Type = 0x0e, Abs = 0x02, Sect = 0x0e, Ext = 0x01 };
+enum : uint8_t { Stab = 0xe0, Type = 0x0e, Abs = 0x02, Sect = 0x0e, PrivateExt = 0x10, Ext = 0x01 };
 enum : uint16_t { WeakRef = 0x40, WeakDef = 0x80 };
 enum { ZeroFill = 1, InitPointers = 9, TermPointers = 10, GbZeroFill = 12, TlvRegular = 0x11, TlvZeroFill = 0x12, TlvVariables = 0x13, TlvLast = 0x15, InitOffsets = 0x16 };
 enum { Unsigned, Subtractor, Branch26, Page21, PageOff12, GotPage21, GotPageOff12, PointerToGot, TlvpPage21, TlvpPageOff12, Addend };
@@ -145,6 +145,7 @@ std::string elf_of(const std::string &f) {
     else
       bind = y.desc & WeakRef ? STB_WEAK : STB_GLOBAL;
     o.st_info = (unsigned char)ELF64_ST_INFO(bind, type);
+    if (!(y.type & Stab) && y.type & PrivateExt) o.st_other = STV_HIDDEN;
     syms.push_back(o);
   }
 

@@ -66,13 +66,14 @@ inline const std::string &elf_of(const std::string &object) { return object; }
 // What changes the code that is made of a unit: the code cache's key has it.
 struct Config {
   bool slots = false;      // the exported functions of a unit are reached through a slot each (pathb_jit_slots)
+  bool all = false;        // and those that are not exported (pathb_jit_slots with 2): their symbols are hidden ones, which the loader keeps in the unit
   bool slotcalls = false;  // and a call of one in its unit reads the slot itself
   long long profile = 0;   // not 0: each function counts its entries down from this (pathb_jit_profile)
   bool loops = false;      // and the ends of its loops, with the test there too
   bool sites = false;      // and it records the callees of its indirect calls
   bool osr = false;        // with loops: the count is tested at the start of a loop's round, where the frame can go over to new code (pathb_jit_osr)
   std::string key() const {
-    return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : "") +
+    return std::string(slots ? all ? "allslots " : "slots " : "") + (slotcalls ? "slotcalls " : "") +
            (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") + (loops && osr ? "osr " : "") : "");
   }
 };
@@ -85,15 +86,25 @@ struct Tier {
   // by the profile's site: the names of the one callee that it saw, sorted (an alias, or an assembler's name of a section's start, is a name of the
   // same address: the one that the unit has a function of counts), or none
   std::vector<std::vector<std::string>> sites;
-  std::unordered_set<std::string> current;   // the unit's exported functions whose code is still what the unit says (another one is not inlined)
+  std::vector<std::string> changed;      // the unit's exported functions whose code is not what the unit says (not inlined)
   size_t calls = 0, guards = 0;          // what was done: calls inlined, and sites that got a test and the callee inlined
   std::vector<std::string> inlined;      // the exported functions among the inlined ones
   // pathb_jit_osr: not the function but its continuation at the block BLOCK (osr.cpp), a function of the unit alone under the name SYMBOL
   int32_t block = -1;
   bool self = false;                     // the function, if it is exported and has a slot, still has the code that the unit says
   std::string symbol;
+  std::string key(const Config &cfg) const;   // all of the above that the code depends on besides the unit's text: the code cache's
 };
-Object tier(const Unit &u, Tier &t, const Config &cfg);
+// What is read of a unit's text once for all of its functions that are compiled again. The names are the text's.
+struct Source {
+  struct Scanned;
+  std::shared_ptr<const Scanned> scan;
+  std::vector<std::string> exported;     // the symbols of its exported functions
+  std::unordered_map<std::string_view, bool> weak;   // Marks::weak
+  std::string digest;                    // of the text, for the code cache's keys
+};
+Source source(const Unit &u);
+Object tier(const Unit &u, const Source &s, Tier &t, const Config &cfg);
 
 // ---- inline.cpp (on tools/pathb-cg's form of a function, cg::Fn, as its parser leaves it)
 
@@ -175,8 +186,22 @@ struct Name {
   uint64_t code = 0;
 };
 using Names = std::unordered_map<std::string, Name>;
+// The name in Names of a function with a slot that a unit does not export: no symbol is like that.
+std::string local_name(const Image &im, uint32_t unit, std::string_view name);
+inline bool is_local(const std::string &name) { return name[0] == '\1'; }
+
+// Memory that the code of several images is in (pathb_jit_auto). It goes with the last of them.
+struct Chunk {
+  unsigned char *mem;
+  size_t len, used = 0;
+  Chunk(unsigned char *m, size_t n) : mem(m), len(n) {}
+  Chunk(const Chunk &) = delete;
+  ~Chunk();
+};
 
 struct Image {
+  std::shared_ptr<Chunk> *arena = nullptr;   // of the context: where its code may go when it has no data, and the chunk that it went to
+  std::shared_ptr<Chunk> chunk;
   unsigned char *mem = nullptr;
   size_t len = 0;
   std::unordered_map<std::string, uint64_t> globals;
@@ -202,8 +227,10 @@ struct Image {
     bool tls;
     uint64_t code;                       // with a slot: where the function is
     uint32_t unit;
+    bool local;                          // of the unit alone (Config::all): NAME is local_name's
   };
   std::vector<Unit> sources;             // its units' IL, kept when the profile is on (pathb_jit_tier reads it)
+  std::vector<std::unique_ptr<Source>> read;   // and what was read of each, made when it is needed first
   const Image *origin = nullptr;         // of pathb_jit_tier: the image and the unit of the function, whose own names its code may use
   uint32_t origin_unit = 0;
   std::vector<std::string> inlined;      // of pathb_jit_tier: the exported functions that are inlined in its code
@@ -220,6 +247,7 @@ struct Image {
     uint32_t unit;
   };
   std::vector<Counts> records;           // the functions that count: the record's address, the name and the unit
+  uint32_t serial = 0;                   // the context's number of it
   bool cont = false;                     // of pathb_jit_osr: a continuation of a function of origin
   Image() = default;
   Image(const Image &) = delete;
@@ -242,6 +270,7 @@ struct Profile {           // of a context
   };
   std::unordered_map<uint64_t, Counted> functions;   // by the address of the function's record
   void *(*osr)(void *context, void *record, long long block) = nullptr;   // pathb_jit_osr: the continuation's code, or null
+  long long (*automatic)(void *context, void *record) = nullptr;   // pathb_jit_auto: in the place of hot
   void *context = nullptr;
 };
 constexpr char ProfPrefix[] = "__pathb_jit_prof.";
@@ -257,8 +286,13 @@ void gdb_remove(void *);
 // ---- cache.cpp
 
 std::string cache_key(const std::vector<Unit> &units, const std::string &config);   // the file's name; CONFIG: Config::key
+std::string cache_key(const std::string &digest, const std::string &config);   // of a function of the unit with that digest; CONFIG: Tier::key
+std::string cache_digest(const std::string &text);
 bool cache_load(const std::string &dir, const std::string &key, std::vector<Object> &objs, size_t *functions);
-void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions);
+void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions, bool trim = true);
+// One function that was compiled again (pathb_jit_tier, pathb_jit_osr): its object, and what the Tier says was done.
+bool cache_load(const std::string &dir, const std::string &key, Object &o, Tier &t);
+void cache_save(const std::string &dir, const std::string &key, const Object &o, const Tier &t);
 int cache_trim(const char *dir, unsigned long long max, const char *keep);
 
 // ---- the machine's relocations (reloc.cpp)

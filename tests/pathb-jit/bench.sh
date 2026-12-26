@@ -18,9 +18,10 @@ count() {   # KERNEL ARG MODE...
   valgrind --tool=callgrind --toggle-collect='measured*' --callgrind-out-file="$tmp/cg" "$tmp/bench" "$root/tests/pathb-jit/host/kernels.ssa" "$@" 2>&1 |
     awk '/Collected/ { printf "%.2f", $4 / 1e6 }'
 }
-# (tier: the functions that got hot are compiled again, without counts; N: with functions of up to N instructions inlined)
-modes=("" "export" "export slots" "profile" "profile loops" "profile loops sites" "export slots profile loops sites tier 0" "export slots profile loops sites tier 24")
-heads=("as it is" "export" "export slots" "profile" "+ loops" "+ sites" "tier 0" "tier 24")
+# (tier: the functions that got hot are compiled again, without counts; N: with functions of up to N instructions inlined. osr: the counts with their
+# test in loops, pathb_jit_osr. auto: pathb_jit_auto; its first call has all of the compiling in it)
+modes=("" "export" "export slots" "profile" "profile loops" "profile loops sites" "export slots profile loops sites tier 0" "export slots profile loops sites tier 24" "profile loops sites osr 24" "auto 0" "auto 0 first" "auto 1 first" "first")
+heads=("as it is" "export" "export slots" "profile" "+ loops" "+ sites" "tier 0" "tier 24" "osr counts" "auto" "auto, first" "thread, first" "plain, first")
 printf '%-14s' kernel; for m in "${heads[@]}"; do printf "%14s" "$m"; done; echo
 while [ $# -ge 2 ]; do
   printf '%-14s' "$1($2)"
