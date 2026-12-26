@@ -139,7 +139,7 @@ class Args
     fallback!("NFCXX_BACKEND is set") if @env.key?("NFCXX_BACKEND")
     fallback!("-flto") if @env["NFCXX_LTO"] == "1"   # the device IR in the object (docs/notes/cuda-lto.md) is the body's
     REFUSED_ENV.each { |name| fallback!("#{name} is set") unless @env[name].to_s.empty? }
-    fallback!("NFCXX_CUDA_TARGET=#{@env["NFCXX_CUDA_TARGET"]}") if @env["NFCXX_CUDA_TARGET"] == "amdgpu"
+    fallback!("NFCXX_CUDA_TARGET=#{@env["NFCXX_CUDA_TARGET"]}") if %w[amdgpu vulkan].include?(@env["NFCXX_CUDA_TARGET"])
   end
 end
 

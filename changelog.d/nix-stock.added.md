@@ -1,0 +1,1 @@
+- `flake.nix` and `nfcxxIncremental` are tested with Nix itself too (`NIX=nix tests/nix-package/run.sh`; 2.18.1 and 2.34.6), and `setup-edg.sh` and `setup-pathb.sh` say when `nix/pins.json` is behind `3rd/edg`.

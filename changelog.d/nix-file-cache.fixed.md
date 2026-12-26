@@ -1,0 +1,1 @@
+- `nfcxx nix`: an archive of more than about 1 MB from a `file://` binary cache no longer loses its end ("error while decompressing a zstd file (truncated)").

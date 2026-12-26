@@ -428,6 +428,8 @@ int main(int argc, char** argv) {
       options.recv_guards = false;
     } else if (arg == "--no-call-facts") {
       options.call_facts = false;
+    } else if (arg == "--no-fast-entry") {
+      options.fast_entry = false;
     } else if (arg == "--no-array-elems") {
       options.array_elems = false;
     } else if (arg == "--no-type-flow") {

@@ -1103,6 +1103,8 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   return ok;
 }
 
+std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
+                    const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
 std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
   const std::string pp = c.fresh(), vp = c.fresh();
@@ -1229,7 +1231,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        const std::string plain = call;
         if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        // FAST_ENTRY: the method's fast code first, where the call is the plain one (its arguments are values in the vector)
+        const bool fe_site = call == plain && pb == nullptr && va == nullptr && mret == nullptr && c.spec_name != name;
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
@@ -1247,8 +1252,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             closes.push_back(1);
           }
         } else if (i + 1 == hi) {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + "))");
         } else {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + ") (else");
           closes.push_back(1);
         }
@@ -5297,7 +5304,16 @@ int case_lit_kind(const mrb::Irep &irep, const mrb::Insn &in) {
 
 // SYM_IC: the word of a Symbol literal, kept in a cell of the name's (a zeroed word: false, so no Symbol) once the runtime has
 // given it: a Symbol's word never changes. tmp: the address the runtime writes it to.
+// COMPACT: the cells are one array that the program fills at its start (sym_cells_fill), and a literal is a load.
 std::string sym_word(Ctx &c, Shared &sh, const std::string &name, const std::string &tmp) {
+  if (sym_cells_filled()) {
+    const auto at = sh.sym_cell_at.emplace(name, sh.sym_cell_at.size());
+    if (at.second) sym_arg(sh, name), sh.sym_cell_names.push_back(name);
+    const std::string w = wty(), cp = c.fresh(), v = c.fresh();
+    c.line("(let " + cp + " (ptr " + w + ") (offset @\"mrbbc_symcells\" " + std::to_string(at.first->second * static_cast<std::size_t>(g_value_bytes)) + "))");
+    c.line("(let " + v + " " + w + " (load " + w + " " + cp + "))");
+    return v;
+  }
   const auto it = sh.sym_cells.emplace(name, "mrbbc_symic" + std::to_string(sh.sym_cells.size())).first;
   const std::string bytes = std::to_string(g_value_bytes), w = wty(), cell = "@\"" + it->second + "\"";
   if (sh.sym_cells_made.insert(name).second)

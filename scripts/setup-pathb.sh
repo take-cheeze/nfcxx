@@ -883,6 +883,7 @@ if [ "$emscripten" = 1 ]; then
   echo "Path B cpfe built for the browser: $out/cmake/bin/cpfe.js, cpfe.wasm (base dir: $base)"
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
-  ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
-  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
+  [ ! -e "$root/scripts/qbe-as.rb" ] || ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
+  [ "$(uname -s)" != Linux ] || [ ! -e "$root/scripts/pathb-cg.rb" ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
 fi
+[ ! -e "$root/scripts/nix-pins.rb" ] || ruby "$root/scripts/nix-pins.rb" --remind || true   # after a move of 3rd/edg

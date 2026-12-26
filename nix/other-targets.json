@@ -1,0 +1,24 @@
+{
+  "scripts": [
+    "(antt|astrogen|bc2cpp|beambc|c64|ci|cil|cross|csky|discourse|elvm|fetch|gc7000|gen|ggml|hexagon|lean|libclang|macos|mcu|snes|veryl|world)-.*",
+    "(monomir|mrbbc|mruby|mrustc|nfcast|nix|ocaml|onnx|php|setup|spirv|swift|sycl|wasm|wgsl|zig)-.*",
+    "(onnx|tinygrad|veryl)_.*|bc2cpp|mrb\\.rb|build-libclang.*|cpp-feature-.*|llvm-to-.*|qbe-as-(check|fuzz)\\.rb",
+    "nfcxx-(nix|mrbbc-).*",
+    "pathb-(bento|borrowck|c-emit|cil|dump-wasm|eir|hexagon|hvx|ircount|proof|spirv|veryl|wasm|wgsl).*"
+  ],
+  "lib": [
+    "ast",
+    "cosmo",
+    "csky",
+    "cuda",
+    "elvm",
+    "ffi",
+    "hip",
+    "libclang-edg",
+    "poly",
+    "sqlcache",
+    "sycl",
+    "sycl-ggml",
+    "uop"
+  ]
+}

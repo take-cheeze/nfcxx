@@ -286,13 +286,13 @@ if (cc = ENV["CLANG"])
 end
 
 # the refusals name the op
-bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Erf", "", "e", ["x"], ["y"], {})], {},
+bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Det", "", "e", ["x"], ["y"], {})], {},
                                                     [OM::Value.new("x", OM::FLOAT, [8, 128])], [OM::Value.new("y", OM::FLOAT, [8, 128])], {}))
 begin
   OD.capture(bad)
-  check(false, "Erf should be refused")
+  check(false, "Det should be refused")
 rescue OD::Error => e
-  check(e.message.include?("Erf"), "refusal names the op: #{e.message}")
+  check(e.message.include?("Det"), "refusal names the op: #{e.message}")
 end
 
 puts "test_onnx_dsp_layer: #{$checks} checks passed#{ENV["CLANG"] ? "" : " (set CLANG to compile the kernels)"}"

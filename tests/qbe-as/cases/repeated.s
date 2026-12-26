@@ -46,3 +46,29 @@ g:
 	.byte 115
 	.bss
 	.byte 0
+	.text
+# A jump or a call to a label, several times each; and what looks like one
+h:
+	jmp h
+	jmp h
+	jne 3f
+	jne h
+	jne later
+	jmp later
+	callq h
+	callq h
+	callq later@PLT
+	callq later
+	call later
+	call later
+	jmp *%rax
+	jmp *%rax
+	pushq h
+	pushq h
+	jmp h+4
+	jmp h
+3:	jmp 3b
+	jmp .
+	jmp .
+later:
+	ret

@@ -67,7 +67,7 @@ void hellocpp(void) {
     timer0_load_write(~0u);
     timer0_en_write(1);
     // The rest of the SDRAM is for what is too large for the SoC's own RAM: this and the runs.
-    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1]; Write runs[]; };
+    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1], pairs[DEPTH], runs_of[DEPTH]; Write runs[]; };
     Rest *const rest = (Rest *)(((uint32_t)_edata_rom + 7) / 8 * 8);
     const int bytes = MAIN_RAM_BASE + MAIN_RAM_SIZE - (NET_BYTES + 7) / 8 * 8 - (uint32_t)rest;
     if (bytes < (int)sizeof(Rest)) {
@@ -77,29 +77,29 @@ void hellocpp(void) {
     const int MOST = (bytes - (int)sizeof(Rest)) / (int)sizeof(Write);
     Plan *const plans = rest->plans;
     uint64_t *const cycles = rest->cycles, *const steps = rest->steps;
-    int *const first = rest->first; // of each layer in runs, where each run is a number of writes and then those
+    // Of each layer in runs. A run is its writes, that of `start` and one of the address -1 with how many writes the layer's next run has with
+    // these two, or 0: the copier reads that from the SDRAM, a run when the one before has begun (`list_base` in scripts/veryl_litex.py).
+    int *const first = rest->first, *const pairs = rest->pairs, *const runs_of = rest->runs_of;
     for (int i = 0; i < DEPTH; i++) cycles[i] = steps[i] = 0;
     first[0] = 0;
-    const int FEW = 280;
-    static Write few[FEW];
-    Write *runs = rest->runs;
+    Write *const runs = rest->runs;
     int count = 0, writes = 0;
     long products = 0;
     bool ok = true;
     for (int i = 0; i < DEPTH; i++) plans[i] = plan(net[i].l), ok &= plans[i].kernels != 0, products += net[i].l.macs();
     Run before;
     for (int i = 0; ok && i < DEPTH; i++) {
+        int next = -1; // where the run before has the next one's writes
+        pairs[i] = runs_of[i] = 0;
         prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? weights : weights + net[i].weight, (const int16_t *)(operands + net[i].operand),
                 cube(i + 1), [&](const Run &r) {
-                    if (writes + 1 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
-                    const int n = record(count ? &before : nullptr, r, &runs[writes + 1], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
-                    runs[writes].value = n, writes += 1 + n, before = r, count++;
+                    if (writes + 2 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
+                    const int n = record(count ? &before : nullptr, r, &runs[writes], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
+                    runs[writes + n] = {(uint32_t)CSR_CONV_START_ADDR, 1}, runs[writes + n + 1] = {~0u, 0};
+                    (next < 0 ? pairs[i] : (int &)runs[next].value) = n + 2;
+                    next = writes + n + 1, writes += n + 2, before = r, count++, runs_of[i]++;
                 }, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
         first[i + 1] = writes;
-    }
-    if (writes <= FEW) { // they fit into the SoC's own RAM, which is quicker
-        for (int j = 0; j < writes; j++) few[j] = runs[j];
-        runs = few;
     }
     int wrong = 0, stopped = 0, right = 0;
     uint64_t all = 0;
@@ -109,16 +109,17 @@ void hellocpp(void) {
         uint32_t t = t0;
         for (int i = 0; i < DEPTH; i++) {
             Ran ran;
-            for (int j = first[i]; j < first[i + 1]; j += 1 + runs[j].value) execute(&runs[j + 1], runs[j].value, ran);
+            conv_list_base_write((uint32_t)&runs[first[i]] / 4);
+            conv_list_pairs_write(pairs[i]);
+            ran.runs = runs_of[i];
             finish(ran);
             const uint32_t end = now();
             cycles[i] += t - end, steps[i] += ran.steps, stopped += !ran.ok, t = end;
         }
         all += t0 - t;
-        for (int i = 0; i < DEPTH; i++) for (int j = first[i]; net[i].from == 0 && j < first[i + 1]; j += 1 + runs[j].value)
-            for (int w = j + 1; w <= j + (int)runs[j].value; w++)
-                if (runs[w].address == CSR_CONV_DMA_FEATURE_BASE_ADDR) runs[w].value += n < IMAGES - 1 ? NET_IN : -(NET_IN) * (IMAGES - 1); // the next image
-        for (int w = 1; KEPT && w <= (int)runs[0].value; w++)
+        for (int i = 0; i < DEPTH; i++) for (int w = first[i]; net[i].from == 0 && w < first[i + 1]; w++)
+            if (runs[w].address == CSR_CONV_DMA_FEATURE_BASE_ADDR) runs[w].value += n < IMAGES - 1 ? NET_IN : -(NET_IN) * (IMAGES - 1); // the next image
+        for (int w = 0; KEPT && w < pairs[0]; w++)
             if (runs[w].address == CSR_CONV_DMA_WEIGHT_LOAD_ADDR) runs[w].value = 0;
         flush_cpu_dcache();
         int best = 0;
