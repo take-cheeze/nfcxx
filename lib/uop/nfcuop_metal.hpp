@@ -6,8 +6,8 @@
 //
 // The kernels are render_opencl's without its Intel parts: render_c's fusion, stored nodes and arena plan, one thread per
 // element of the node a kernel stores. With MetalOptions::matmul, a Float32 ReduceSum of a product that is a (batched) matmul
-// is a kernel of simdgroup_float8x8 products; a Float32 reduction along one axis of at least 64 elements uses a SIMD-group
-// per output. Those two add in another order than the interpreter; other + - * / and sqrt give its bits (contraction and
+// is a kernel of simdgroup_float8x8 products, and an attention (its softmax and both products) is one kernel; a Float32 reduction
+// along one axis of at least 64 elements uses a SIMD-group per output, and a softmax one per row. Those round otherwise than the interpreter; other + - * / and sqrt give its bits (contraction and
 // fast math are off), but for subnormal numbers, which a GPU may flush to zero. The other Float32 functions are Metal's.
 // Bool, Int8, Int32, Int64 and Float32; Metal has no Float64 (refused). Static shapes only. See docs/notes/uop-metal.md.
 #pragma once
@@ -35,7 +35,7 @@ struct MetalOptions {
 
 struct MetalKernel {
   std::string name;                // the function: k<index>
-  std::string label;               // what it computes: "Add float32[2, 3]", "matmul[simd] 64x64x128 (batch 2)", "matmul[simd fp16] ..."
+  std::string label;               // what it computes: "Add float32[2, 3]", "matmul[simd] 64x64x128 (batch 2)", "matmul[simd fp16] ...", "flash[simd] ..." (attention)
   std::vector<int> args;           // buffer indices, in the order of its [[buffer(k)]]: inputs, outputs, arena
   int64_t threads[3] = {1, 1, 1};  // the grid, in threads
   int64_t group[3] = {0, 0, 0};    // the threadgroup; 0: chosen by the module
