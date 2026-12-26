@@ -56,8 +56,9 @@ let
     cp -r ${edg} 3rd/edg
     chmod -R u+w 3rd
     patchShebangs --build scripts 3rd/edg/{util,dev_tools}
-    # EDG's programs are linked statically. (In buildInputs, libc.a would be found before libc.so for the others.)
-    NIX_LDFLAGS="$NIX_LDFLAGS -L${glibc.static}/lib" ${script}
+    # EDG's programs are linked statically. The others have to find libc.so before libc.a, and on arm64 only these flags name its directory
+    # (in buildInputs, libc.a would be first).
+    NIX_LDFLAGS="$NIX_LDFLAGS -L${glibc.out}/lib -L${glibc.static}/lib" ${script}
     rm -r 3rd/edg/{src,lib_src,dev_tools} ${clean}
   '';
   toolSources = [ ../tools/pathb-cg ../tools/qbe-as ../tools/weak-symbols ];
