@@ -37,6 +37,7 @@ on:
       - "tests/uop/hmx/**"
       - "tests/uop/metis/**"
       - "tests/uop/onnx_graph/**"
+      - "tests/uop/xdna/**"
       - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
       - "tools/metis-llm/plamo3/**"
@@ -71,6 +72,7 @@ on:
       - "tests/uop/hmx/**"
       - "tests/uop/metis/**"
       - "tests/uop/onnx_graph/**"
+      - "tests/uop/xdna/**"
       - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
       - "tools/metis-llm/plamo3/**"
@@ -206,6 +208,9 @@ jobs:
 
       - name: uopgen's Metis generator, its task streams in an interpreter (docs/notes/uop-metis-gen.md)
         run: bash tests/uop/metis/run.sh
+
+      - name: uopgen's XDNA planner of a decoder and its reader of ONNX (docs/notes/uop-xdna-chain.md)
+        run: bash tests/uop/xdna/run_chain.sh
 
       - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
         run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh

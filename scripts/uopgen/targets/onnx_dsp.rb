@@ -21,7 +21,7 @@
 # The int4 GEMM's calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
 # with ONNX_Q4_HMX=1 GEMM_FP16=1 HMX=1 HMX_VTCM_KB=3072 (tests/uop/hexagon_graph/test_onnx_dsp.rb compares them).
 require_relative "../expr"
-require_relative "onnx_model"
+require_relative "onnx_graph"
 require_relative "hmx_q4"
 require_relative "dsp_graph"
 require_relative "onnx_dsp_ops"
@@ -157,16 +157,6 @@ module UopGen
       end
     end
 
-    # binary16 bits -> Float
-    def self.f16_value(b)
-      e, m = (b >> 10) & 31, b & 1023
-      v = if e.zero? then m * 2.0**-24
-          elsif e == 31 then m.zero? ? Float::INFINITY : Float::NAN
-          else (1 + m / 1024.0) * 2.0**(e - 15)
-          end
-      b[15] == 1 ? -v : v
-    end
-
     # pack_matmul_nbits, cached on disk by the bytes' digest (NFCXX_Q4_PACK_CACHE, default ~/.cache/nfcxx/q4pack; "0" for none):
     # the repack is ~20 s for a 2560 x 20480 weight in Ruby, and a model's rebuilds repack the same weights
     def self.pack_cached(codes, scales, k, n, scale_f16)
@@ -205,6 +195,13 @@ module UopGen
       raise Error, e.message
     end
 
+    # what OnnxGraph does not know of a node, as an error of this generator
+    def self.of(node)
+      yield
+    rescue OnnxGraph::Error => e
+      raise Error, "#{node.name}: #{e.message}"
+    end
+
     # dtype :f32 / :f16 / :i64 / :px16 (a feature map, onnx_dsp_conv.rb) / :q8 (one in uint8, q: its scale and zero point); a view of a region
     Val = Struct.new(:reg, :off, :dtype, :dims, :q) do
       def n = dims.reduce(1, :*)
@@ -226,15 +223,15 @@ module UopGen
     Swapped = Struct.new(:val, :dims)
     # a float32 value named src, quantized: not computed until something reads it in another form than a first convolution's
     Quant = Struct.new(:src, :q, :dims, :val)
-    # a constant in 8 or 32 bits: integers, scales (one, or one for each index of axis), zero points, axis
-    Fixed = Struct.new(:tensor, :scales, :zeros, :axis) do
-      def ints = tensor.data.unpack({ OnnxModel::INT8 => "c*", OnnxModel::UINT8 => "C*", OnnxModel::INT32 => "l<*" }.fetch(tensor.dtype))
+    # a constant in 8 or 32 bits and its OnnxGraph::Quant, along axis if it has more than one scale. Unpacked each time it is asked for:
+    # a model's weights are not all held as arrays
+    Fixed = Struct.new(:tensor, :quant, :axis) do
+      def scales = quant.scales
+      def symmetric? = quant.zeros.all?(&:zero?)
+      def ints = OnnxGraph.const(tensor).data
 
       def floats
-        each = tensor.dims.drop(axis + 1).reduce(1, :*)
-        n = scales.size
-        v = ints
-        v = n == 1 ? v.map { |x| (x - zeros[0]) * scales[0] } : v.each_with_index.map { |x, i| (x - zeros[i / each % n]) * scales[i / each % n] }
+        v = OnnxGraph.dequantize(OnnxGraph.const(tensor), quant, axis).floats
         OnnxModel::Tensor.new(tensor.name, OnnxModel::FLOAT, tensor.dims, v.pack("e*"), nil)
       end
     end
@@ -267,13 +264,11 @@ module UopGen
       in_by_name = g.inputs.to_h { |x| [x.name, x] }
       in_index = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
       fixed = {} # DequantizeLinear of a constant: its name -> Fixed
-      inits = g.initializers.dup
-      inits.default_proc = ->(h, k) { fixed[k] && h[k] = fixed[k].floats }
+      consts = OnnxGraph::Constants.new(g) # (those of fixed too, as float32)
       call = ->(name, src, args, t = 0, outs = [0]) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, outs, t) }
 
       # readers of each value (node positions), for in-place state writes
-      readers = Hash.new { |h, k| h[k] = [] }
-      g.nodes.each_with_index { |nd, i| nd.inputs.each { |x| readers[x] << i unless x.empty? } }
+      readers = OnnxGraph.readers(g)
       # a graph output reached through Identity nodes: the value that computes it -> the output's name
       out_names = g.outputs.map(&:name)
       alias_of = {}
@@ -328,28 +323,18 @@ module UopGen
         Val.new(input_regions[name] ||= add_region.call(n * (dt == :i64 ? 8 : 4)), 0, dt, x.dims)
       end
       const_val = lambda do |name|
-        t = inits[name] or return nil
+        t = consts.tensor(name) or return nil
         data = case t.dtype
                when OM::FLOAT then t.data
-               when OM::DOUBLE then t.data.unpack("E*").pack("e*")
-               when OM::FLOAT16 then t.data.unpack("v*").map { |b| f16_value(b) }.pack("e*")
+               when OM::DOUBLE, OM::FLOAT16 then OnnxGraph.const(t).data.pack("e*")
                else raise Error, "initializer #{name}: data type #{t.dtype} as a kernel operand"
                end
         vals[name] = Val.new(add_region.call(data.bytesize, data), 0, :f32, t.dims.empty? ? [1] : t.dims)
       end
       ints = lambda do |name|
-        t = inits[name] or raise Error, "#{name}: not a constant (shapes, axes and splits must be)"
-        t.dtype == OM::INT64 ? t.data.unpack("q<*") : t.data.unpack("l<*")
+        consts.ints(name) or raise Error, "#{name}: not a constant of integers (shapes, axes and splits must be)"
       end
-      scalar = lambda do |name|
-        t = inits[name]
-        next nil unless t && t.dims.reduce(1, :*) == 1
-
-        case t.dtype
-        when OM::FLOAT then t.data.unpack1("e")
-        when OM::DOUBLE then t.data.unpack1("E")
-        end
-      end
+      scalar = ->(name) { consts.scalar(name, [OM::FLOAT, OM::DOUBLE]) } # (fp16's is an operand in memory)
       f32 = materialize = px = nil # (defined below; f16 and f32 compute a pending expression first)
       q8 = view_of = nil
       mp = VW::Maps.new(Val, add_region, call)
@@ -472,7 +457,7 @@ module UopGen
 
         Attn.new(p, mu[2][1], mask, src, p.ni)
       end
-      dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
+      dims_of = ->(name) { (vals[name] || graph_input.call(name) || (consts.tensor(name) && Val.new(nil, 0, :f32, consts.tensor(name).dims))).dims }
 
       # kv16: the cache a ScatterElements node updates: :k16 (keys [g, k, slots], transposed), :v16 (values [g, slots, d]), or nil
       kv16_kind = lambda do |nd|
@@ -563,7 +548,7 @@ module UopGen
               if d == od then (w = w.reshape(shape))&.natural ? [:map, w] : nil
               elsif shape == od && od.size == 4 && d[1] == od[1] && d.drop(2) == [1, 1] && w.dims.size == 4 && w.natural then [:pixel, w]
               end
-            elsif (t = inits[x]) && t.dtype == OM::FLOAT && pad.call(t.dims).each_with_index.all? { |n, i| n == (i == ch ? od[ch] : 1) } then [:channel, t.data.unpack("e*")]
+            elsif (t = consts.tensor(x)) && t.dtype == OM::FLOAT && pad.call(t.dims).each_with_index.all? { |n, i| n == (i == ch ? od[ch] : 1) } then [:channel, t.data.unpack("e*")]
             elsif pad.call(dims_of.call(x)) == od then [:float, x]
             end
           end
@@ -614,17 +599,9 @@ module UopGen
       window = lambda do |nd, dims|
         k = nd["kernel_shape"]
         raise Error, "#{nd.name}: only 2-d windows, got #{k.inspect}" unless k&.size == 2 && dims.size == 4
-        st, dl, pd = nd["strides"] || [1, 1], nd["dilations"] || [1, 1], nd["pads"] || [0] * 4
+        w = of(nd) { OnnxGraph.window(nd, dims[2, 2]) }
+        st, dl, pd = w.strides, w.dilations, w.pads
         reach = (0..1).map { |i| dl[i] * (k[i] - 1) + 1 }
-        case (auto = nd["auto_pad"] || "NOTSET")
-        when "NOTSET" then nil
-        when "VALID" then pd = [0] * 4
-        when "SAME_UPPER", "SAME_LOWER"
-          all = (0..1).map { |i| [((dims[2 + i] - 1) / st[i]) * st[i] + reach[i] - dims[2 + i], 0].max }
-          less, more = all.map { |a| a / 2 }, all.map { |a| (a + 1) / 2 }
-          pd = auto == "SAME_UPPER" ? less + more : more + less
-        else raise Error, "#{nd.name}: auto_pad #{auto}"
-        end
         out = (0..1).map do |i|
           room = dims[2 + i] + pd[i] + pd[2 + i] - reach[i]
           n = room / st[i] + 1
@@ -635,19 +612,22 @@ module UopGen
         [{ kh: k[0], kw: k[1], sh: st[0], sw: st[1], dh: dl[0], dw: dl[1], pt: pd[0], pl: pd[1], pb: pd[2], pr: pd[3] }, out]
       end
       fused = {} # nodes a convolution before them has computed
-      # QuantizeLinear's or DequantizeLinear's scales and zero points (int8's as uint8's: + 128)
-      qparams = lambda do |nd, signed_as_unsigned: true|
-        s = inits[nd.inputs[1]] or raise Error, "#{nd.name}: a scale that is not a constant"
-        z = nd.inputs[2].to_s.empty? ? nil : (inits[nd.inputs[2]] or raise Error, "#{nd.name}: a zero point that is not a constant")
+      # what a QuantizeLinear or DequantizeLinear names -> OnnxGraph::Quant
+      quant = lambda do |nd|
+        s = consts.tensor(nd.inputs[1]) or raise Error, "#{nd.name}: a scale that is not a constant"
+        z = nd.inputs[2].to_s.empty? ? nil : (consts.tensor(nd.inputs[2]) or raise Error, "#{nd.name}: a zero point that is not a constant")
         raise Error, "#{nd.name}: scales of data type #{s.dtype}" unless s.dtype == OM::FLOAT
         raise Error, "#{nd.name}: zero points of data type #{z.dtype}: only 8 bits" unless z.nil? || [OM::UINT8, OM::INT8, OM::INT32].include?(z.dtype)
         raise Error, "#{nd.name}: output_dtype #{nd["output_dtype"]}" unless [0, OM::UINT8].include?(nd["output_dtype"].to_i) || z
         raise Error, "#{nd.name}: blocks of #{nd["block_size"]}" if nd["block_size"].to_i != 0
 
-        scales = s.data.unpack("e*")
-        zeros = z ? Fixed.new(z).ints : [0]
-        zeros = zeros.map { |v| v + 128 } if signed_as_unsigned && z&.dtype == OM::INT8
-        [scales, zeros.size == scales.size ? zeros : zeros * scales.size]
+        of(nd) { consts.quant(nd.inputs[1], nd.inputs[2]) }
+      end
+      # its scales and zero points, int8's as uint8's: + 128
+      qparams = lambda do |nd|
+        q = quant.call(nd)
+        zeros = q.dtype == OM::INT8 ? q.zeros.map { |v| v + 128 } : q.zeros
+        [q.scales, zeros.size == q.scales.size ? zeros : zeros * q.scales.size]
       end
       # what alone reads a value: Relus and Clips from 0, then a QuantizeLinear: [its result's name, scale and zero point, the least and
       # largest result, the nodes], else nil
@@ -672,8 +652,8 @@ module UopGen
       # a convolution whose operands and result are 8 bits: true if it was done
       conv8 = lambda do |nd, xname, wname, bname, dims, at, group, swap: false|
         w = fixed[wname]
-        next false unless w && w.tensor.dtype == OM::INT8 && w.zeros.all?(&:zero?) && (vals[xname].is_a?(Quant) || q8.call(xname))
-        next false unless w.scales.size == 1 || w.axis % w.tensor.dims.size == (swap ? 1 : 0)
+        next false unless w && w.tensor.dtype == OM::INT8 && w.symmetric? && (vals[xname].is_a?(Quant) || q8.call(xname))
+        next false unless w.scales.size == 1 || w.axis == (swap ? 1 : 0)
 
         name, qy, lo, hi, nodes = requant.call(nd.outputs[0])
         next false unless name
@@ -682,10 +662,10 @@ module UopGen
         n, taps = dims.size == 4 ? dims[1] : dims.last, at[:kh] * at[:kw]
         sws = w.scales.size == 1 ? w.scales * n : w.scales
         bias = [0] * n
-        if bname && (b = fixed[bname]) && b.zeros.all?(&:zero?) && b.scales.each_with_index.all? { |s, i| (s - sx * sws[i]).abs <= 1e-5 * s.abs }
+        if bname && (b = fixed[bname]) && b.symmetric? && b.scales.each_with_index.all? { |s, i| (s - sx * sws[i]).abs <= 1e-5 * s.abs }
           bias = b.ints
         elsif bname
-          t = inits[bname] or raise Error, "#{nd.name}: a bias that is not a constant"
+          t = consts.tensor(bname) or raise Error, "#{nd.name}: a bias that is not a constant"
           bias = t.data.unpack("e*").each_with_index.map { |v, i| (v / (sx * sws[i])).round }
         end
         ms = sws.map { |s| sx * s / qy[0] }
@@ -763,7 +743,7 @@ module UopGen
         name
       end
       floats = lambda do |nd, i|
-        t = inits[nd.inputs[i]] or raise Error, "#{nd.name}: input #{i} must be a constant"
+        t = consts.tensor(nd.inputs[i]) or raise Error, "#{nd.name}: input #{i} must be a constant"
         raise Error, "#{nd.name}: input #{i} of data type #{t.dtype}" unless t.dtype == OM::FLOAT
         t
       end
@@ -776,8 +756,7 @@ module UopGen
         oname = node.outputs[0]
         case [node.domain, op]
         when ["", "Constant"]
-          t = node["value"] or raise Error, "#{node.name}: a Constant without a tensor"
-          inits[oname] = t
+          raise Error, "#{node.name}: a Constant without a tensor" unless consts.key?(oname)
         when ["", "QuantizeLinear"]
           scales, zeros = qparams.call(node)
           v = vals[node.inputs[0]]
@@ -802,7 +781,7 @@ module UopGen
         when ["", "DequantizeLinear"]
           if readers[oname].any? && readers[oname].all? { |r| g.nodes[r].op_type == "Gather" } && !vals[node.inputs[0]]
             # an int8 table with a scale per row (axis 0), read only by Gather: dequantized row by row as they are gathered
-            q, sc = inits[node.inputs[0]], inits[node.inputs[1]]
+            q, sc = consts.tensor(node.inputs[0]), consts.tensor(node.inputs[1])
             raise Error, "#{node.name}: DequantizeLinear of a computed value" unless q && sc
             raise Error, "#{node.name}: DequantizeLinear of data type #{q.dtype}: only int8 (int4 matmul weights: MatMulNBits)" unless q.dtype == OM::INT8
             raise Error, "#{node.name}: zero points" if node.inputs[2] && !node.inputs[2].empty?
@@ -815,18 +794,19 @@ module UopGen
             raise Error, "#{node.name}: another scale than its QuantizeLinear's" unless v.q == [s, z]
             vals[oname] = v
           else
-            t = g.initializers[node.inputs[0]] or raise Error, "#{node.name}: neither a constant nor a QuantizeLinear's result"
+            t = consts.tensor(node.inputs[0]) or raise Error, "#{node.name}: neither a constant nor a QuantizeLinear's result"
             raise Error, "#{node.name}: a constant of data type #{t.dtype}" unless [OM::INT8, OM::UINT8, OM::INT32].include?(t.dtype)
 
-            ax = node["axis"] || 1
-            fixed[oname] = Fixed.new(t, *qparams.call(node, signed_as_unsigned: false), ax.negative? ? ax + t.dims.size : ax)
+            fixed[oname] = c = Fixed.new(t, quant.call(node), OnnxGraph.axis_of(node, t.dims))
+            of(node) { OnnxGraph.along(t, c.quant, c.axis) } # (as many scales as the axis is long)
+            consts.later(oname) { c.floats }
           end
         when ["", "Conv"]
           at, hw = window.call(node, dims_of.call(node.inputs[0]))
           dims = dims_of.call(node.inputs[0])
           group = node["group"] || 1
           bname = node.inputs[2].to_s.empty? ? nil : node.inputs[2]
-          next if conv8.call(node, node.inputs[0], node.inputs[1], bname, [dims[0], (fixed[node.inputs[1]]&.tensor || inits[node.inputs[1]])&.dims&.first, *hw], at, group)
+          next if conv8.call(node, node.inputs[0], node.inputs[1], bname, [dims[0], (fixed[node.inputs[1]]&.tensor || consts.tensor(node.inputs[1]))&.dims&.first, *hw], at, group)
 
           w = floats.call(node, 1)
           raise Error, "#{node.name}: #{dims[1]} channels, a kernel for #{group} x #{w.dims[1]}" unless dims[1] == group * w.dims[1] && (w.dims[0] % group).zero?
@@ -921,7 +901,7 @@ module UopGen
             unless node["bits"] == 4 && node["block_size"] == 128
           raise Error, "#{node.name}: MatMulNBits K #{k}, N #{n}: K % 128 and N % 32 must be 0" unless (k % 128).zero? && (n % 32).zero?
           if node.inputs.size > 3 && !node.inputs[3].empty?
-            zp = g.initializers[node.inputs[3]] or raise Error, "#{node.name}: non-constant zero points"
+            zp = consts.tensor(node.inputs[3]) or raise Error, "#{node.name}: non-constant zero points"
             raise Error, "#{node.name}: zero points other than 8" unless zp.data.each_byte.all? { |b| b == 0x88 || b == 0x08 }
           end
           raise Error, "#{node.name}: MatMulNBits bias / g_idx inputs" if node.inputs[4..]&.any? { |s| !s.empty? }
@@ -934,8 +914,8 @@ module UopGen
 
           hmx_kb = Q4::ROWS2_VTCM_KB if m > 32
 
-          w = g.initializers[node.inputs[1]] or raise Error, "#{node.name}: non-constant codes"
-          s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
+          w = consts.tensor(node.inputs[1]) or raise Error, "#{node.name}: non-constant codes"
+          s = consts.tensor(node.inputs[2]) or raise Error, "#{node.name}: non-constant scales"
           raise Error, "#{node.name}: scales of data type #{s.dtype}" unless [OM::FLOAT, OM::FLOAT16].include?(s.dtype)
 
           Q4.check_shape(k, n)
@@ -1109,14 +1089,14 @@ module UopGen
                         { kh: 1, kw: 1, sh: 1, sw: 1, dh: 1, dw: 1, pt: 0, pl: 0 }, 1, swap: true)
             next
           end
-          if maps.call(node.inputs[0]) && fixed[node.inputs[1]].nil? && (t = inits[node.inputs[1]]) && t.dtype == OM::FLOAT && t.dims.size == 2 &&
+          if maps.call(node.inputs[0]) && fixed[node.inputs[1]].nil? && (t = consts.tensor(node.inputs[1])) && t.dtype == OM::FLOAT && t.dims.size == 2 &&
              dims_of.call(node.inputs[0]).last == t.dims[0]
             # by a constant: the matrix unit; with the Add of a bias that alone reads it
             x = rows_px.call(node.inputs[0])
             d = dims_of.call(node.inputs[0])[0..-2] + [t.dims[1]]
             from, bias = oname, nil
             if !alias_of[oname] && readers[oname].size == 1 && (r = g.nodes[readers[oname][0]]).op_type == "Add" && r.domain.empty? &&
-               (b = inits[(r.inputs - [oname])[0]]) && b.dtype == OM::FLOAT && b.dims.last == t.dims[1] && b.dims.reduce(1, :*) == t.dims[1] && b.dims.size <= d.size
+               (b = consts.tensor((r.inputs - [oname])[0])) && b.dtype == OM::FLOAT && b.dims.last == t.dims[1] && b.dims.reduce(1, :*) == t.dims[1] && b.dims.size <= d.size
               fused[readers[oname][0]] = true
               from, bias = r.outputs[0], b.data
             end
@@ -1353,7 +1333,7 @@ module UopGen
           vals[oname] = y
         when ["", "Gather"]
           tab = vals[node.inputs[0]]
-          if (t = inits[node.inputs[1]]) && t.dtype == OM::INT64 && !tab.is_a?(Array) && !inits[node.inputs[0]] && t.dims.size < 2
+          if (t = consts.tensor(node.inputs[1])) && t.dtype == OM::INT64 && !tab.is_a?(Array) && !consts.tensor(node.inputs[0]) && t.dims.size < 2
             # constant indices along an axis; a number: the axis goes
             x = maps.call(node.inputs[0]) ? view_of.call(node.inputs[0]) : f32.call(node.inputs[0])
             ax = (node["axis"] || 0) % x.dims.size
@@ -1372,7 +1352,7 @@ module UopGen
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
           raise Error, "#{node.name}: Gather indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
           raise Error, "#{node.name}: Gather over axis #{node["axis"]}: only 0" unless (node["axis"] || 0).zero?
-          if (t1 = inits[node.inputs[0]]) && t1.dtype == OM::FLOAT && t1.dims.size == 1 # a list of numbers (token ids) looked up
+          if (t1 = consts.tensor(node.inputs[0])) && t1.dtype == OM::FLOAT && t1.dims.size == 1 # a list of numbers (token ids) looked up
             tab = f32.call(node.inputs[0])
             y = dest.call(oname, idx.dims, ni)
             nm, src, nt = OPS.gather_floats(idx.n, tab.n)
