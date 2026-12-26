@@ -20,6 +20,7 @@
 #     of feature maps (and of a transformer's [N, tokens, C]) without leaving that form: onnx_dsp_views.rb, onnx_dsp_maps.rb.
 # The int4 GEMM's calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
 # with ONNX_Q4_HMX=1 GEMM_FP16=1 HMX=1 HMX_VTCM_KB=3072 (tests/uop/hexagon_graph/test_onnx_dsp.rb compares them).
+require_relative "../expr"
 require_relative "onnx_model"
 require_relative "hmx_q4"
 require_relative "dsp_graph"
@@ -197,39 +198,11 @@ module UopGen
 
     # ***** the graph *****
 
-    # an elementwise op as an expression of its operands t; number: a constant input's value
+    # an elementwise op as an expression of its operands (../expr.rb)
     def self.expression(node, t, number)
-      x = t[0]
-      c = ->(v) { [:const, v] }
-      clip = ->(e, lo, hi) { e = [:max, e, c.(lo)] if lo; hi ? [:min, e, c.(hi)] : e }
-      hard = ->(a, b) { clip.([:add, [:mul, x, c.(a)], c.(b)], 0.0, 1.0) }
-      case (op = node.op_type)
-      when "Neg" then [:neg, x]
-      when "Sigmoid" then [:sigmoid, x]
-      when "Where" then [:where, *t]
-      when "Relu" then clip.(x, 0.0, nil)
-      when "Clip"
-        lo, hi = [1, 2].map { |i| node.inputs[i].to_s.empty? ? nil : (number.call(node.inputs[i]) or raise Error, "#{node.name}: a Clip's bound that is not a constant") }
-        clip.(x, lo, hi)
-      when "HardSigmoid" then hard.(node["alpha"] || 0.2, node["beta"] || 0.5)
-      when "HardSwish" then [:mul, x, hard.(1.0 / 6, 0.5)]
-      when "LeakyRelu"
-        a = node["alpha"] || 0.01
-        raise Error, "#{node.name}: LeakyRelu of slope #{a}" if a > 1
-
-        [:max, x, [:mul, x, c.(a)]]
-      when "Erf" then [:erf, x]
-      when "Exp" then [:exp, x]
-      when "Tanh" then [:sub, [:mul, [:sigmoid, [:mul, x, c.(2.0)]], c.(2.0)], c.(1.0)]
-      when "Gelu"
-        case (how = node["approximate"] || "none")
-        when "none" then [:mul, [:mul, x, c.(0.5)], [:add, [:erf, [:mul, x, c.(Math.sqrt(0.5))]], c.(1.0)]]
-        when "tanh" # (1 + tanh(y)) / 2 is sigmoid(2 y)
-          [:mul, x, [:sigmoid, [:mul, [:mul, x, c.(2 * Math.sqrt(2 / Math::PI))], [:add, [:mul, [:mul, x, x], c.(0.044715)], c.(1.0)]]]]
-        else raise Error, "#{node.name}: Gelu approximate #{how}"
-        end
-      else [EW.fetch(op), t[0], t[1]]
-      end
+      Expr.from_onnx(node, t, number)
+    rescue Expr::Error => e
+      raise Error, e.message
     end
 
     # dtype :f32 / :f16 / :i64 / :px16 (a feature map, onnx_dsp_conv.rb) / :q8 (one in uint8, q: its scale and zero point); a view of a region
@@ -269,8 +242,7 @@ module UopGen
     CV = OnnxDSPConv
     MP = OnnxDSPMaps
     C8 = OnnxDSPConv8
-    EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
-           "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
+    EW = Expr::BINARY
     VW = OnnxDSPViews
     MAP_EW = %w[Add Sub Mul Div Max Min Neg Sigmoid Relu Clip HardSwish HardSigmoid Erf Exp Gelu Tanh LeakyRelu].freeze # those done on feature maps
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze

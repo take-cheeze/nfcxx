@@ -16,10 +16,14 @@ For chips whose cores compute out of a small local memory that explicit copies f
 - **`#each`** yields `[:load, queue, step]`, `[:wait, queue]`, `[:fill, step]`, `[:run, step]` and `[:finish, step]`; the target turns them
   into its commands. A step that is queued behind another has its `:run` before that one's `:finish`, and must not start before it.
 
+`Arena.place_apart` places buffers when all that is known is which two are never in use at the same time. `StreamPlan` knows that from its steps in a
+row (`Arena.place`), Hexagon's `vtcm_plan.rb` from what its tasks, matrix jobs and copies, which overlap, wait for.
+
 `Arena.first_fit` underneath is also what `axera.rb`, `dsp_graph.rb` (its scratch arena and VTCM) and `hmx_runner.rb` place with.
 `render.rb` keeps its own: a best fit that has to agree with `nfcuop_arena.cpp`.
 
-What a second chip would need: its steps, and a loop over the events. So far only the Metis uses `StreamPlan`; its limits are what the Metis
+So the placement is shared, the schedule is not: Hexagon's order comes from its own tables. What a second chip would need for `StreamPlan`: its steps,
+and a loop over the events. So far only the Metis uses it; its limits are what the Metis
 did not need: one memory, steps that do not overlap, and no spilling.
 
 `tests/uop/stream_plan/run.sh` replays random programs on made-up machines (0 to 2 queues, 0 to 8 banks, 3 alignments, less and less memory) and checks

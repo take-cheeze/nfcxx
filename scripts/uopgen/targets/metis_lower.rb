@@ -90,12 +90,13 @@ module UopGen
         stem_bias(ir, o["stem_c0"], o["mvm_bias_err"]) if truthy(o["stem"]) && truthy(o["stem_bias"])
         mvm_bias(ir, o["mvm_bias_err"], truthy(o["mvm_bias_real"])) if truthy(o["mvm_bias"])
         f16_branches(ir) if truthy(o["f16_branch"])
+        f16_branches(ir, "qadd", quiet: true)
         outputs_early(ir)
         ir.ops.each do |op|
           if op.kind == "conv" && op.a["stem"] && op.a["stem"]["border"]
             raise Error, "stem border needs an offset-stored stem output" unless ir.t[op.name].off
           end
-          raise Error, "#{op.name}: an add with relu whose output cannot be offset-stored" if op.kind == "add" && op.a["relu"]
+          raise Error, "#{op.name}: an add with relu whose output cannot be offset-stored" if %w[add qadd].include?(op.kind) && truthy(op.a["relu"])
         end
         ir
       end
@@ -267,7 +268,11 @@ module UopGen
           end
           raise Error, "#{n.name}: operand layouts differ" unless src.cmap == other.cmap && src.c == other.c
           t[n.name] = TInfo.new(src.c, c, h, w, dt, false, u8, src.cmap.dup)
-          ops << MOp.new("add", n.name, n.srcs.dup, { "relu" => lay["relu"] })
+          ops << if (k = lay["scales"]) # a ka + b kb: operands on other scales than the result
+                   MOp.new("qadd", n.name, n.srcs.dup, { "relu" => lay["relu"], "ka" => k[0], "kb" => k[1], "c" => 0.0 })
+                 else
+                   MOp.new("add", n.name, n.srcs.dup, { "relu" => lay["relu"] })
+                 end
         when "maxpool", "upsample"
           t[n.name] = TInfo.new(src.c, c, h, w, dt, false, u8, src.cmap.dup)
           a = n.kind == "maxpool" ? { "k" => lay["k"], "s" => lay["s"], "p" => lay["p"] } : { "scale" => lay["scale"] }
@@ -532,7 +537,7 @@ module UopGen
 
       def fuse_residual(ir, min_hw, kmax, res_snap_tol = 0.01)
         homed = {}
-        ir.ops.select { |op| op.kind == "add" }.each do |add|
+        ir.ops.select { |op| %w[add qadd].include?(op.kind) }.each do |add|
           ta = ir.t[add.name]
           next if ta.h * ta.w < min_hw
           cands = []
@@ -552,16 +557,22 @@ module UopGen
           next unless ir.consumers(idn).reject { |c| c.equal?(add) }.all? { |c| is_1x1(c) } &&
                       ir.consumers(src).reject { |c| c.equal?(conv) }.all? { |c| is_1x1(c) }
           m = conv.a["m"].data
+          gain, of_id = 1.0, 1.0 # of the convolution and of the identity in the sum
+          if add.kind == "qadd"
+            gain, of_id = add.a.values_at(*(i.zero? ? %w[ka kb] : %w[kb ka]))
+            m = m.map { |v| v * gain / of_id }
+          end
           k = m.map { |v| MetisGen.rint(1.0 / v).clamp(1, kmax).to_i }
-          err = m.each_with_index.map { |v, j| (1.0 / k[j] - v).abs / v }.max
+          err = m.each_with_index.map { |v, j| (1.0 / k[j] - v).abs / v }.first(ir.t[conv.name].creal).max # (the rest is padding)
           if err > res_snap_tol # would change the model: keep the separate add
             ir.notes << "#{add.name}: not fused, m is not 1/K (max rel change #{format("%.3g", err)})"
             next
           end
           ir.notes << "#{add.name}: fused residual snaps m to 1/K (max rel change #{format("%.3g", err)})" if err > 1e-3
           _n, parts = res_parts(k)
-          a = conv_attrs(conv.a["w"], 1, 1, 0, f32nd(k.map { |v| 1.0 / v }), conv.a["b"].copy, add.a["relu"], nil, nil, "int8",
-                         { "kparts" => parts })
+          b = gain == 1.0 ? conv.a["b"].copy : f32nd(conv.a["b"].data.map { |v| v * gain })
+          a = conv_attrs(conv.a["w"], 1, 1, 0, f32nd(k.map { |v| of_id / v }), b, add.a["relu"], nil, nil, "int8", { "kparts" => parts })
+          a["_id_gain"] = of_id
           ir.ops[ir.ops.index(add)] = MOp.new("convres", add.name, [src, idn], a)
           ir.ops.delete_at(ir.ops.index { |o| o.equal?(conv) })
           ir.t.delete(conv.name)
@@ -595,6 +606,7 @@ module UopGen
           case op.kind
           when "conv", "convres", "convT" then truthy(op.a["relu"]) && op.a["lut"].nil? && op.a["post"].nil?
           when "add" then truthy(op.a["relu"]) && !branch_conv(ir, op).nil?
+          when "qadd" then truthy(op.a["relu"])
           when "maxpool", "upsample", "concat", "slice", "dilate" then op.srcs.all? { |s| elig[s] }
           else false
           end
@@ -604,8 +616,8 @@ module UopGen
           # a relu add has no other way to store its output: take the fold whatever its size
           when "conv"
             !op.a["stem"] && (is_1x1(op) || fold(op) <= fold_max ||
-                              (ir.producer(name).kind == "add" && truthy(ir.producer(name).a["relu"])))
-          when "convres", "convT" then true
+                              (%w[add qadd].include?(ir.producer(name).kind) && truthy(ir.producer(name).a["relu"])))
+          when "convres", "convT", "qadd" then true
           when "add"
             bc = branch_conv(ir, op)
             !bc.nil? && bc[1] == name
@@ -676,12 +688,16 @@ module UopGen
               a["b"] = f32nd(a["b"].data.each_with_index.map { |v, o| v + fl[o] })
               a["pad_val"] = -128 if truthy(a["pad"])
             end
-            a["b"] = f32nd(a["b"].data.map { |v| v + 128 }) if op.kind == "convres" && ir.t[op.srcs[1]].off
+            a["b"] = f32nd(a["b"].data.map { |v| v + 128 * a["_id_gain"] }) if op.kind == "convres" && ir.t[op.srcs[1]].off
             offset_out(ir, op)
           when "gap"
             a["in_off"] = ir.t[op.srcs[0]].off
           when "dilate" # the inserted zeros are real 0
             a["fill"] = ir.t[op.name].off ? -128 : 0
+          when "qadd"
+            out_off = ir.t[op.name].off
+            a["c"] = 128.0 * ((ir.t[op.srcs[0]].off ? a["ka"] : 0) + (ir.t[op.srcs[1]].off ? a["kb"] : 0) - (out_off ? 1 : 0))
+            a["relu"] = false if out_off
           when "add"
             out_off = ir.t[op.name].off
             bc = branch_conv(ir, op)
@@ -748,15 +764,16 @@ module UopGen
       end
 
       # optional: an add of two int8 tensors takes a conv operand that only feeds it as float16
-      def f16_branches(ir)
+      def f16_branches(ir, kind = "add", quiet: false)
         ir.ops.each do |op|
-          next if op.kind != "add" || op.srcs.any? { |s| ir.t[s].dtype != "int8" }
+          next if op.kind != kind || op.srcs.any? { |s| ir.t[s].dtype != "int8" }
           op.srcs.reverse_each do |s|
             p = ir.producer(s)
             next unless p.kind == "conv" && !p.a["stem"] && ir.consumers(s).size == 1 && !ir.outputs.include?(s)
+            next if kind == "qadd" && (ir.t[s].off || op.srcs.uniq.size == 1)
             p.a["out"] = "float16"
             ir.t[s].dtype = "float16"
-            ir.notes << "#{op.name}: branch #{s} kept as float16"
+            ir.notes << "#{op.name}: branch #{s} kept as float16" unless quiet
             break
           end
         end

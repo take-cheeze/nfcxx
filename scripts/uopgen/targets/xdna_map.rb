@@ -4,7 +4,7 @@
 # interpreter of the same steps for the tests.  docs/notes/uop-xdna-chain.md
 #
 # An expression is "a", "b" (the matmul's result, or its first and second half), a number, or [op, args..]:
-#   + - * / neg abs exp, and what FUNCS defines from them.
+#   + - * / neg abs exp max min, and what FUNCS defines from them. from_shared makes one of a tree of ../expr.rb.
 # A kernel works on 64 lanes: a multiply-add of fp32 (three bf16 products) is the multiplier's width and a call of its own
 # (fma64: inlined, they spill); everything else is 16 lanes wide and cheap, and is fused into loops between the calls.
 # Values that live across a loop or a call are in buffers of 64 floats on the stack.
@@ -85,6 +85,16 @@ module UopGen
       def max(x, c) = [1, node(:max, [plain(x)], c)]
       def min(x, c) = [1, node(:min, [plain(x)], c)]
 
+      # op: "max" or "min" of two values
+      def larger(op, x, y)
+        cx, cy = const(x), const(y)
+        return num([cx, cy].public_send(op)) if cx && cy
+        return larger(op, y, x) if cx
+        return public_send(op, x, cy) if cy
+        d = add(x, neg(y))
+        op == "max" ? sel(d, x, y) : sel(d, y, x)
+      end
+
       def sel(cond, x, y)
         return neg(sel(cond, neg(x), neg(y))) if x[0] == -1 && y[0] == -1
 
@@ -124,7 +134,7 @@ module UopGen
         op, *args = e
         op = op.to_s
         x, y = args.map { |a| build(a) }
-        n = { "+" => 2, "-" => 2, "*" => 2, "/" => 2, "neg" => 1, "abs" => 1, "exp" => 1 }[op] || (1 if FUNCS.key?(op))
+        n = { "+" => 2, "-" => 2, "*" => 2, "/" => 2, "max" => 2, "min" => 2, "neg" => 1, "abs" => 1, "exp" => 1 }[op] || (1 if FUNCS.key?(op))
         raise Error, "unknown function #{op}" unless n
         raise Error, "#{op} takes #{n} arguments, not #{args.size}" unless args.size == n
 
@@ -133,6 +143,7 @@ module UopGen
         when "-" then add(x, neg(y))
         when "*" then mul(x, y)
         when "/" then const(y) ? mul(x, num(1.0 / const(y))) : mul(x, inv(y))
+        when "max", "min" then larger(op, x, y)
         when "neg", "abs", "exp" then public_send(op, x)
         else FUNCS[op].call(self, x)
         end
@@ -143,6 +154,18 @@ module UopGen
     Program = Struct.new(:steps, :slot, :buffers, :out, :loads)
 
     module_function
+
+    SHARED = { add: "+", sub: "-", mul: "*", div: "/", max: "max", min: "min", neg: "neg", exp: "exp", sigmoid: "sigmoid" }.freeze
+
+    # A tree of ../expr.rb as an expression of this file; operands that are one already stay
+    def from_shared(e)
+      return e unless e.is_a?(Array) && e[0].is_a?(Symbol)
+      case e[0]
+      when :in then %w[a b].fetch(e[1]) { raise Error, "operand #{e[1]}" }
+      when :const then e[1]
+      else [SHARED.fetch(e[0]) { raise Error, "#{e[0]} on this chip" }, *e[1..].map { |a| from_shared(a) }]
+      end
+    end
 
     # stack bytes of these kernels beyond FREE_BUFFERS
     def stack(exprs) = 256 * ((exprs.map { |e| compile(e).buffers } + [FREE_BUFFERS]).max - FREE_BUFFERS)
