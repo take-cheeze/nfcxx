@@ -1,7 +1,9 @@
 # Enumerator::Lazy: each stage's name in inspect, its values, and no more of the source than the result needs
 def show(n)
   value = yield
-  puts "#{n}: #{value.is_a?(Enumerator::Lazy) ? "#{value.inspect} => #{value.first(5).inspect}" : value.inspect}"
+  # (each_with_index is each_with_index(0) in the inspect of Ruby 4.0.10 and later)
+  text = value.inspect.gsub("each_with_index(0)", "each_with_index")
+  puts "#{n}: #{value.is_a?(Enumerator::Lazy) ? "#{text} => #{value.first(5).inspect}" : text}"
 rescue StandardError => e
   puts "#{n}: #{e.class}: #{e.message}"
 end

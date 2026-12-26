@@ -4587,7 +4587,7 @@ class Enumerator::Lazy
 
   def each_with_index(&block)
     me = self
-    return me.with_index([:each_with_index, [], 0, :with_index]) unless block
+    return me.with_index([:each_with_index, [0], 0, :with_index]) unless block
 
     place = -1
     each { |value| block.call(value, place += 1) }

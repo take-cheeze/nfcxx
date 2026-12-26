@@ -2703,18 +2703,18 @@ typedef struct MethCache {
   struct MClass *where;
   unsigned long epoch;
 #if !MRBBC_SMALL_SYMBOLS
-  unsigned char exact;
-  char key[24];
+  unsigned char exact, off; /* off: cls is this many bytes into the class the entry is of (METH_CACHE_PRUNE) */
+  char key[sizeof(void *) > 4 ? 46 : 22]; /* (a name of the text that no table keeps, a miss above all) */
 #endif
 } MethCache;
-/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables; 16384 methods on a 64-bit one, about 1 MiB), 64
+/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables; 32768 methods on a 64-bit one, about 3 MiB), 64
  * on a microcontroller, whose SRAM (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
 #ifdef MRBBC_LOOKUP_CACHE
 #define IVAR_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
 #define METH_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
-#define METH_CACHE_SIZE (UINTPTR_MAX > 0xffffffffu ? 16384 : 4096)
+#define METH_CACHE_SIZE (UINTPTR_MAX > 0xffffffffu ? 131072 : 4096)
 #elif MRBBC_SMALL_SYMBOLS
 #define IVAR_CACHE_SIZE 32
 #define METH_CACHE_SIZE 32
@@ -2727,7 +2727,87 @@ static IvarCache ivar_cache[IVAR_CACHE_SIZE];
 #endif
 #ifndef MRBBC_NO_METH_CACHE
 static MethCache meth_cache[METH_CACHE_SIZE];
+/* METH_CACHE_PRUNE: a collection takes out the entries that name a class or a method it frees and keeps the others (a server makes
+ * and drops a few singleton classes at each request, and would look every name up again after each collection). meth_used: the pairs
+ * that have had an entry, so that the walk is as long as the program's lookups are many. */
+#if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_GC_MMTK && !MRBBC_STABLE_LOOKUP && \
+    (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
+#define METH_CACHE_PRUNE 1
+static uint32_t meth_used[METH_CACHE_SIZE / 2];
+static unsigned char meth_listed[METH_CACHE_SIZE / 2];
+static size_t meth_used_n;
+#define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((const char *)(e)->cls - (const char *)(c))))
+#else
+#define METH_CACHE_PRUNE 0
+#define METH_OFF(e, c) ((void)0)
 #endif
+/* The second place of an entry, the other of its pair: a program of thousands of classes keeps more lookups than one place each
+ * holds, and two that share one would drive each other out at every call. 1 when it holds the lookup, which then comes first; else
+ * the first one's goes there, and the first is the caller's to fill. */
+static __attribute__((noinline)) int meth_cache_second(MethCache *e, const void *cls, const char *name, unsigned long epoch) {
+  MethCache *a = &meth_cache[(size_t)(e - meth_cache) ^ 1];
+  if (a->cls == cls && a->epoch == epoch
+#if !MRBBC_SMALL_SYMBOLS
+      && (a->exact ? a->name == name : a->key[0] == name[0] && strcmp(a->key, name) == 0)
+#else
+      && a->name == name
+#endif
+  ) {
+    const MethCache t = *a;
+    *a = *e;
+    *e = t;
+    return 1;
+  }
+  *a = *e;
+#if METH_CACHE_PRUNE
+  {
+    const size_t pair = (size_t)(e - meth_cache) / 2;
+    if (!meth_listed[pair]) {
+      meth_listed[pair] = 1;
+      meth_used[meth_used_n++] = (uint32_t)pair;
+    }
+  }
+#endif
+  return 0;
+}
+#endif
+#ifndef METH_CACHE_PRUNE
+#define METH_CACHE_PRUNE 0
+#endif
+/* The names of the prelude's own methods, "__super__" and a core method's name, which a send that no method answers looks up: each
+ * text is made once and kept, so a lookup of one is cached by its address as that of a name of the program is. A name that finds
+ * no place (four are tried) is made in the caller's buffer. NULL for one that does not fit there. */
+#if defined(MRBBC_NO_METH_CACHE) || MRBBC_SMALL_SYMBOLS || !(defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
+#define SUPER_KEY(name) 0
+static const char *super_key(const char *name, char *buf, size_t size) {
+  return snprintf(buf, size, "__super__%s", name) < (int)size ? buf : NULL;
+}
+#else
+#define SUPER_KEYS 4096
+static char super_keys[SUPER_KEYS][48];
+#define SUPER_KEY(name) ((uintptr_t)(name) - (uintptr_t)super_keys < sizeof super_keys)
+static const char *super_key(const char *name, char *buf, size_t size) {
+  size_t n = 0, k;
+  unsigned h = 0;
+  for (; name[n] != 0; n++) h = h * 31 + (unsigned char)name[n];
+  if (n + 10 <= sizeof super_keys[0]) {
+    for (k = 0; k < 4; k++) {
+      char *key = super_keys[((h ^ h >> 12) + k) & (SUPER_KEYS - 1)];
+      if (key[0] == 0) {
+        memcpy(key, "__super__", 9);
+        memcpy(key + 9, name, n + 1);
+        return key;
+      }
+      if (memcmp(key + 9, name, n + 1) == 0) return key;
+    }
+  }
+  if (n + 10 > size) return NULL;
+  memcpy(buf, "__super__", 9);
+  memcpy(buf + 9, name, n + 1);
+  return buf;
+}
+#endif
+
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
 #if UINTPTR_MAX <= 0xffffffffu
   /* (a 64-bit product is two or three library calls on a 32-bit microcontroller) */
@@ -3314,9 +3394,10 @@ static int enumerable_builtin(const MClass *c, const char *name) {
   if (c == bcls[BC_SET] || c == bcls[BC_ENUMERATOR]) return builtin_name(name);
   if (c == bcls[BC_ARRAY] || c == bcls[BC_HASH] || c == bcls[BC_RANGE]) {
     /* the class's core method (its __super__ one in closed_world_prelude.rb): what an alias or a super of a subclass is */
-    char key[80];
+    char text[80];
+    const char *key = super_key(name, text, sizeof text);
     MDef buf;
-    return snprintf(key, sizeof key, "__super__%s", name) < (int)sizeof key && find_def(c->defs, key, &buf) != NULL;
+    return key != NULL && find_def(c->defs, key, &buf) != NULL;
   }
   if (c != bcls[BC_STRUCT]) return 0;
   for (i = 0; i < sizeof own / sizeof own[0]; i++)
@@ -3405,7 +3486,7 @@ static MHit find_chain_walk(MClass *c, const char *name, MClass **where) {
 #else
 #define ROM_NAMES(name) 0
 #endif
-static int cacheable_hit(MHit h, const char *name) { return ROM_NAMES(name) || (h.node != NULL && hit_name(h) == name); }
+static int cacheable_hit(MHit h, const char *name) { return ROM_NAMES(name) || SUPER_KEY(name) || (h.node != NULL && hit_name(h) == name); }
 #endif
 
 /* find_chain_walk through the method cache (see "lookup caches") */
@@ -3433,9 +3514,14 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     return e->hit;
   }
 #endif
+  if (meth_cache_second(e, c, name, epoch)) {
+    if (where != NULL) *where = e->where;
+    return e->hit;
+  }
   h = find_chain_walk(c, name, &at);
   if (cacheable_hit(h, name)) {
     e->cls = c;
+    METH_OFF(e, c);
     e->name = name;
     e->hit = h;
     e->where = at;
@@ -3449,6 +3535,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     size_t nlen = strlen(name);
     if (nlen < sizeof e->key) {
       e->cls = c;
+      METH_OFF(e, c);
       e->name = name;
       e->hit = h;
       e->where = at;
@@ -3562,19 +3649,24 @@ static const MDef *find_core_super(MClass *c, const char *name, MDef *buf) {
                                        {"!=", "op_neq"}, {"===", "op_eqq"}, {"<=>", "op_cmp"}, {"=~", "op_match"},
                                        {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}, {"%", "op_mod"},
                                        {"**", "op_pow"}};
-  char key[256];
+  char text[256];
+  const char *key;
   size_t i;
-  for (i = 0; i < sizeof ops / sizeof ops[0]; i++)
-    if (strcmp(ops[i][0], name) == 0) name = ops[i][1];
-  if (snprintf(key, sizeof key, "__super__%s", name) >= (int)sizeof key) return NULL;
-  return find_chain(c, key, NULL, buf);
+  /* (an operator is no word; an op_* name is none of the table's) */
+  if (name[0] < 'A' || name[0] == '[' || name[0] == '|') {
+    for (i = 0; i < sizeof ops / sizeof ops[0]; i++)
+      if (strcmp(ops[i][0], name) == 0) { name = ops[i][1]; break; }
+  }
+  key = super_key(name, text, sizeof text);
+  return key != NULL ? find_chain(c, key, NULL, buf) : NULL;
 }
 /* the same for a value: a class or module's own singleton one first (Warning.__super__warn) */
 static const MDef *find_core_super_of(const MV *self, const char *name, MDef *buf) {
   MClass *c = tag_of(self) == MRBBC_CLS ? class_value_start(self) : class_of_value(self);
   if (tag_of(self) == MRBBC_CLS) {
-    char key[256];
-    const MDef *d = snprintf(key, sizeof key, "__super__%s", name) < (int)sizeof key ? find_sdef_chain(cls_of(self), key, buf) : NULL;
+    char text[256];
+    const char *key = super_key(name, text, sizeof text);
+    const MDef *d = key != NULL ? find_sdef_chain(cls_of(self), key, buf) : NULL;
     if (d != NULL) return d;
   }
   return c != NULL ? find_core_super(c, name, buf) : NULL;
@@ -4329,6 +4421,58 @@ static const MDef *find_in_module(MClass *m, const char *name, MDef *buf) {
   return hit_def(h, buf);
 }
 
+static MHit find_module_hit(MClass *m, const char *name, long *sym);
+/* The method of the name in the modules of an object's singleton (its MClassX, obj_ext): those before its own methods, then those it
+ * extends, the last first */
+static MHit find_ext_walk(MClass *x, const char *name) {
+  MHit h = {NULL, -1};
+  long i, sym = -2;
+  for (i = cls_xr(x)->ninc; i-- > 0;) {
+    h = find_module_hit(cls_xr(x)->incs[i], name, &sym);
+    if (h.node != NULL) return h;
+  }
+  for (i = cls_xr(x)->next_; i-- > 0;) {
+    MClass *m = cls_xr(x)->exts[i];
+    h = find_hit(m->defs, name, &sym);
+    if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
+    if (h.node != NULL) return h;
+  }
+  return h;
+}
+/* The same through the method cache, keyed by an address in x that is no other lookup's: every call on an extended object asks it
+ * first (main, when a library extends it) */
+static MHit find_ext_cached(MClass *x, const char *name) {
+#if defined(MRBBC_NO_METH_CACHE) || MRBBC_SMALL_SYMBOLS
+  return find_ext_walk(x, name);
+#else
+  const void *key = (const char *)x + 1;
+  MethCache *e;
+  MHit h;
+  unsigned long epoch;
+  if (name == NULL) return find_ext_walk(x, NULL);
+  e = &meth_cache[lookup_slot(key, name, METH_CACHE_SIZE)];
+  epoch = METH_CACHE_EPOCH(name);
+  if (e->cls == key && e->epoch == epoch && (e->exact ? e->name == name : e->key[0] == name[0] && strcmp(e->key, name) == 0)) return e->hit;
+  if (meth_cache_second(e, key, name, epoch)) return e->hit;
+  h = find_ext_walk(x, name);
+  {
+    const int exact = cacheable_hit(h, name);
+    const size_t len = exact ? 0 : strlen(name);
+    if (len < sizeof e->key) {
+      e->cls = key;
+      METH_OFF(e, x);
+      e->name = name;
+      e->hit = h;
+      e->where = NULL;
+      e->epoch = epoch;
+      e->exact = (unsigned char)exact;
+      if (!exact) memcpy(e->key, name, len + 1);
+    }
+  }
+  return h;
+#endif
+}
+
 /* The singleton method of the name on an object: the modules prepended to its singleton class (the last prepended first;
  * mrbbc_prepend_singleton keeps them in the incs of its ext record), its own list, then the modules it extends (the last
  * extended first). */
@@ -4338,19 +4482,14 @@ static const MDef *find_obj_sdef(const MV *recv, const char *name, MDef *buf) {
   long i;
   if (tag_of(recv) != MRBBC_OBJ) return NULL;
   x = obj_ext(obj_of(recv));
-  for (i = x != NULL ? cls_xr(x)->ninc : 0; i-- > 0;) {
+  /* (x may be a clone's too, whose own singleton methods are others: they are no part of what is kept for x) */
+  for (i = x != NULL && obj_sdefs(obj_of(recv)) != NULL ? cls_xr(x)->ninc : 0; i-- > 0;) {
     d = find_in_module(cls_xr(x)->incs[i], name, buf);
     if (d != NULL) return d;
   }
   d = find_def(obj_sdefs(obj_of(recv)), name, buf);
   if (d != NULL || x == NULL) return d;
-  for (i = cls_xr(x)->next_; i-- > 0;) {
-    MClass *m = cls_xr(x)->exts[i];
-    d = find_def(m->defs, name, buf);
-    if (d == NULL && cls_xr(m)->ninc != 0) d = find_in_incs(m, name, NULL, buf);
-    if (d != NULL) return d;
-  }
-  return NULL;
+  return hit_def(find_ext_cached(x, name), buf);
 }
 
 /* Whether the singleton of v extends the module m: an object's extend, or a class's (or a superclass's) extend. */
@@ -4386,9 +4525,7 @@ static void names_changed_of(MClass *m, int depth) {
   for (i = 0; i < cls_xr(m)->ninc; i++) names_changed_of(cls_xr(m)->incs[i], depth + 1);
   for (i = 0; i < cls_xr(m)->npre; i++) names_changed_of(cls_xr(m)->pres[i], depth + 1);
 }
-static void cls_list_add(MClass ***v, long *n, MClass *m) {
-  meth_epoch++;
-  names_changed_of(m, 0); /* an include or extend changes the lookup of the names the module has */
+static void cls_list_put(MClass ***v, long *n, MClass *m) {
   /* Module lists only grow. At each power of two the next append doubles the allocation. */
   if (*n == 0 || (*n & (*n - 1)) == 0) {
     size_t ncap = *n ? (size_t)*n * 2 : 1;
@@ -4397,6 +4534,11 @@ static void cls_list_add(MClass ***v, long *n, MClass *m) {
     *v = p;
   }
   (*v)[(*n)++] = m;
+}
+static void cls_list_add(MClass ***v, long *n, MClass *m) {
+  meth_epoch++;
+  names_changed_of(m, 0); /* an include or extend changes the lookup of the names the module has */
+  cls_list_put(v, n, m);
 }
 
 static MClass *kernel_mod;
@@ -4497,10 +4639,46 @@ static void extend_native(const MV *self, MClass *m) {
       MClass *x = gc_alloc(GC_CLS, sizeof *x);
       x->name = "";
       l->ext = x;
+      /* the object's first module (an extend at each request of a server): the call sites that kept this object look again (one that
+       * kept its class tests each object for a singleton), and no lookup kept by a class and a name changes */
+      if (o->kept) meth_epoch++;
+      cls_list_put(&cls_x(x)->exts, &cls_x(x)->next_, m);
+      return;
     }
     cls_list_add(&cls_x(obj_ext(o))->exts, &cls_x(obj_ext(o))->next_, m);
   } else {
     mrbbc_raise("NotImplementedError", "extend of a value that is not a class or an object is not lowered yet");
+  }
+}
+/* The singleton of a clone (Object#clone): the modules the original was extended with and entries of its own for the original's
+ * singleton methods. Both objects are rooted. */
+static void clone_singleton(const MV *copy, const MV *recv) {
+  const MClass *from = obj_ext(obj_of(recv));
+  MDef *d;
+  long i;
+  if (from != NULL) {
+    MClass *x = gc_alloc(GC_CLS, sizeof *x);
+    x->name = "";
+    obj_x(obj_of(copy))->ext = x;
+    for (i = 0; i < cls_xr(from)->ninc; i++) cls_list_put(&cls_x(x)->incs, &cls_x(x)->ninc, cls_xr(from)->incs[i]);
+    for (i = 0; i < cls_xr(from)->next_; i++) cls_list_put(&cls_x(x)->exts, &cls_x(x)->next_, cls_xr(from)->exts[i]);
+  }
+  for (d = obj_sdefs(obj_of(recv)); d != NULL; d = d->next) {
+    for (i = is_run(d) ? run_len(d) : 1; i-- > 0;) {
+      MDef **head = &obj_x(obj_of(copy))->sdefs, *own = gc_alloc(GC_DEF, sizeof *own);
+      long sym;
+      if (is_run(d)) {
+        run_row(own, d, (int)i);
+        if (own->name != sym_placeholder) sym = intern(own->name);
+        else sym = SYM_STATIC_BASE + drow_sym(((const MRun *)d)->info + DROW_IDX * (size_t)i);
+        set_def_sym_id(own, sym);
+      } else {
+        *own = *d;
+        if (own->has_proc) rc_inc_value(own->proc);
+      }
+      own->next = *head;
+      *head = own;
+    }
   }
 }
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
@@ -4724,9 +4902,11 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
   if (e->cls == &c->sdefs && e->epoch == epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
     return e->hit;
 #endif
+  if (meth_cache_second(e, &c->sdefs, name, epoch)) return e->hit;
   h = find_sdef_chain_hit(c, name);
   if (cacheable_hit(h, name)) {
     e->cls = &c->sdefs;
+    METH_OFF(e, c);
     e->name = name;
     e->hit = h;
     e->where = NULL;
@@ -4740,6 +4920,7 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
     size_t nlen = strlen(name);
     if (nlen < sizeof e->key) {
       e->cls = &c->sdefs;
+      METH_OFF(e, c);
       e->name = name;
       e->hit = h;
       e->where = NULL;
@@ -4772,9 +4953,11 @@ static MHit find_own_cached(MClass *c, const char *name) {
   if (e->cls == &c->defs && e->epoch == epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
     return e->hit;
 #endif
+  if (meth_cache_second(e, &c->defs, name, epoch)) return e->hit;
   h = find_hit(c->defs, name, &sym);
   if (cacheable_hit(h, name)) {
     e->cls = &c->defs;
+    METH_OFF(e, c);
     e->name = name;
     e->hit = h;
     e->where = NULL;
@@ -4788,6 +4971,7 @@ static MHit find_own_cached(MClass *c, const char *name) {
     size_t nlen = strlen(name);
     if (nlen < sizeof e->key) {
       e->cls = &c->defs;
+      METH_OFF(e, c);
       e->name = name;
       e->hit = h;
       e->where = NULL;
@@ -15087,12 +15271,36 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
 /* The compiled patterns by source and options: a literal in a loop, or a pattern built from the same strings again, is a
  * new Regexp at each evaluation, and compiling it cost more than the match it was made for (the translator of
  * scripts/monomir-to-pathb.rb spent a fifth of its time there). A compiled pattern holds no match state, so the Regexps
- * of one source share it; the table keeps what it has (RX_CACHE_MAX patterns, then a pattern is its Regexp's own). */
+ * of one source share it. A full table (RX_CACHE_MAX patterns, which the start of a large program fills) gives up patterns that no
+ * Regexp has any more, those not asked for since the last look at them; with none of these near, a pattern is its Regexp's own. */
 #define RX_CACHE_SLOTS 2048
-#define RX_CACHE_MAX 1024
-/* flags: those asked for; has: those of the pattern (RX_BIN may be found out) */
-static struct { OnigRegex re; char *src; long len; long flags, has; } rx_cache[RX_CACHE_SLOTS];
+#define RX_CACHE_MAX (UINTPTR_MAX > 0xffffffffu ? 4096 : 1024)
+/* flags: those asked for; has: those of the pattern (RX_BIN may be found out); refs: the Regexps that have it */
+typedef struct RxKept { struct RxKept *next; OnigRegex re; long len, flags, has, refs; int asked; char src[]; } RxKept;
+static RxKept *rx_cache[RX_CACHE_SLOTS];
 static long rx_cache_count;
+/* makes room for one more: 0 when the 64 lists looked at have no pattern to give up */
+static int rx_cache_room(void) {
+  static unsigned long hand;
+  int k, freed = 0;
+  if (rx_cache_count < RX_CACHE_MAX) return 1;
+  for (k = 0; k < 64 && !freed; k++) {
+    RxKept **at = &rx_cache[hand++ & (RX_CACHE_SLOTS - 1)], *e;
+    while ((e = *at) != NULL) {
+      if (e->refs > 0 || e->asked) {
+        e->asked = 0;
+        at = &e->next;
+        continue;
+      }
+      *at = e->next;
+      onig_free(e->re);
+      free(e);
+      rx_cache_count--;
+      freed = 1;
+    }
+  }
+  return freed;
+}
 static unsigned long rx_cache_slot(const char *src, long len, long flags) {
   unsigned long h = 1469598103934665603UL ^ (unsigned long)flags;
   long i;
@@ -15107,20 +15315,22 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   char *copy;
   long k;
   const long asked = flags;
-  unsigned long slot = rx_cache_slot(src, len, flags);
-  while (rx_cache[slot].re != NULL) {
-    if (rx_cache[slot].len == len && rx_cache[slot].flags == flags && memcmp(rx_cache[slot].src, src, (size_t)len) == 0) {
+  const unsigned long slot = rx_cache_slot(src, len, flags);
+  RxKept *e;
+  for (e = rx_cache[slot]; e != NULL; e = e->next) {
+    if (e->len == len && e->flags == flags && memcmp(e->src, src, (size_t)len) == 0) {
       copy = alloc((size_t)len + 1);
       if (len > 0) memcpy(copy, src, (size_t)len);
       copy[len] = '\0';
-      rx->re = rx_cache[slot].re;
+      rx->re = e->re;
       rx->src = copy;
       rx->srclen = len;
-      rx->flags = (int)rx_cache[slot].has;
-      rx->shared = 1;
+      rx->flags = (int)e->has;
+      rx->kept = e;
+      e->refs++;
+      e->asked = 1;
       return;
     }
-    slot = (slot + 1) & (RX_CACHE_SLOTS - 1);
   }
   status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)(flags & ~(long)(RX_NOENC | RX_BIN)),
                     (flags & (RX_NOENC | RX_BIN)) ? ONIG_ENCODING_ASCII : ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
@@ -15146,20 +15356,19 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   rx->src = copy;
   rx->srclen = len;
   rx->flags = (int)flags;
-  rx->shared = 0;
-  if (rx_cache_count < RX_CACHE_MAX) {
-    char *key = malloc((size_t)len + 1);
-    if (key != NULL) {
-      if (len > 0) memcpy(key, src, (size_t)len);
-      key[len] = '\0';
-      rx_cache[slot].re = re;
-      rx_cache[slot].src = key;
-      rx_cache[slot].len = len;
-      rx_cache[slot].flags = asked;
-      rx_cache[slot].has = flags;
-      rx_cache_count++;
-      rx->shared = 1;
-    }
+  rx->kept = NULL;
+  if (rx_cache_room() && (e = malloc(sizeof *e + (size_t)len + 1)) != NULL) {
+    memcpy(e->src, copy, (size_t)len + 1);
+    e->re = re;
+    e->len = len;
+    e->flags = asked;
+    e->has = flags;
+    e->refs = 1;
+    e->asked = 1;
+    e->next = rx_cache[slot];
+    rx_cache[slot] = e;
+    rx_cache_count++;
+    rx->kept = e;
   }
 }
 #endif
@@ -18974,6 +19183,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           w = obj_ivar_add(&copy, sym);
           rc_push_item(w, *v);
         }
+        if (clone && (obj_sdefs(obj_of(recv)) != NULL || obj_ext(obj_of(recv)) != NULL)) clone_singleton(&copy, recv);
 #if MRBBC_LIBUV
         {
           int sfd = host_stream_fd(recv);
@@ -21501,6 +21711,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     if (ic->row == IC_OBJ_MISS && plain && ic->cls == obj_of(recv)->cls) return -1;
   } else if (ic->epoch == meth_epoch && plain && ic->cls == obj_of(recv)->cls) {
     ic->recv = *recv;
+    obj_of(recv)->kept = 1;
     if (ic->fast && ic->checked == IC_CALL(argc, kw)) {
       pending_alias_owner = NULL;
       return ic->fid;
@@ -21519,6 +21730,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->row = h.row;
       ic->epoch = meth_epoch;
       ic->recv = *recv;
+      obj_of(recv)->kept = 1;
       /* the finder checked the count (and the visibility) of the method it found, which is d */
       ic->checked = d->id == id ? IC_CALL(argc, kw) : 0;
       ic_fast(ic, finder, d);
@@ -21590,11 +21802,12 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
   /* (fast is set here only for a public method: any caller may call it; a cell that keeps a miss is never fast) */
   if (ic->fast && ic->epoch == meth_epoch && ic->checked == IC_CALL(argc, kw)) {
     if (!same_value(&ic->recv, recv)) {
-      const MObj *o;
+      MObj *o;
       if (tag_of(recv) != MRBBC_OBJ) return find_ic_from(1, self, recv, name, argc, kw, cell);
       o = obj_of(recv);
       if (ic->cls != o->cls || obj_sdefs(o) != NULL || obj_ext(o) != NULL) return find_ic_from(1, self, recv, name, argc, kw, cell);
       ic->recv = *recv;
+      o->kept = 1;
     }
     pending_alias_owner = NULL;
     return ic->fid;
@@ -28799,6 +29012,35 @@ static const char *shape_line(const char *shapes, long id) {
   n = shape_u32(u);
   if (id >= n) return NULL;
   k = shape_u32(u + 4 + 4 * id);
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+  if (k >= 16) {
+    /* where every sixteenth line starts, for the blocks' text and the methods' (a large program has thousands of lines, and asks
+     * a proc's arity at each call of some of its methods) */
+    static struct { const char *of; const char **at; long n, cap; } known[2];
+    const int w = known[0].of == NULL || known[0].of == shapes ? 0 : 1;
+    if (known[w].of == NULL) known[w].of = shapes;
+    if (known[w].of == shapes) {
+      const char *p = known[w].n != 0 ? known[w].at[known[w].n - 1] : shapes + 4 + 4 * n;
+      while (known[w].n * 16 <= k) {
+        int j;
+        if (known[w].n == known[w].cap) {
+          const long cap = known[w].cap != 0 ? known[w].cap * 2 : 64;
+          const char **more = realloc(known[w].at, (size_t)cap * sizeof *more);
+          if (more == NULL) break;
+          known[w].at = more;
+          known[w].cap = cap;
+        }
+        if (known[w].n != 0) for (j = 0; j < 16; j++) p = strchr(p, '\n') + 1;
+        known[w].at[known[w].n++] = p;
+      }
+      if (known[w].n * 16 > k) {
+        p = known[w].at[k / 16];
+        for (k %= 16; k > 0; k--) p = strchr(p, '\n') + 1;
+        return p;
+      }
+    }
+  }
+#endif
   shapes += 4 + 4 * n;
   while (k-- > 0) shapes = strchr(shapes, '\n') + 1;
   return shapes;
@@ -39867,7 +40109,10 @@ static void free_object(GCHdr *h) {
       break;
     case GC_REGEX:
 #if !MRBBC_NO_REGEXP
-      if (((MRegex *)p)->re != NULL && !((MRegex *)p)->shared) onig_free(((MRegex *)p)->re);
+      if (((MRegex *)p)->re != NULL) {
+        if (((MRegex *)p)->kept != NULL) ((MRegex *)p)->kept->refs--; /* (the cache frees it when it needs the room) */
+        else onig_free(((MRegex *)p)->re);
+      }
 #endif
       free(((MRegex *)p)->src);
       break;
@@ -40768,6 +41013,27 @@ static void rc_cycle_report(void) {
 #if MRBBC_STABLE_LOOKUP && ((RC_ZCT_ON && !MRBBC_RC_COLLECT) || RC_FREE_ON || MRBBC_GC_MMTK)
 #error "MRBBC_STABLE_LOOKUP needs the runtime's tracing collector, alone or with MRBBC_RC_COLLECT"
 #endif
+#if METH_CACHE_PRUNE
+/* after the marking: what an entry names is marked, or static */
+#define METH_LIVE(p) ((p) == NULL || HDR(p)->marked || HDR(p)->stack)
+static void meth_cache_prune(void) {
+  size_t i, n = 0;
+  for (i = 0; i < meth_used_n; i++) {
+    MethCache *e = &meth_cache[(size_t)meth_used[i] * 2];
+    int k, used = 0;
+    for (k = 0; k < 2; k++, e++) {
+      const void *cls;
+      if (e->epoch == 0) continue;
+      cls = (const char *)e->cls - e->off;
+      if (METH_LIVE(cls) && METH_LIVE(e->hit.node) && METH_LIVE(e->where)) used = 1;
+      else memset(e, 0, sizeof *e); /* (no lookup has the epoch 0) */
+    }
+    if (used) meth_used[n++] = meth_used[i];
+    else meth_listed[meth_used[i]] = 0;
+  }
+  meth_used_n = n;
+}
+#endif
 static void gc_collect(void) {
 #if MRBBC_STABLE_LOOKUP
   size_t stable_freed;
@@ -40780,7 +41046,11 @@ static void gc_collect(void) {
   stable_freed = kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN];
 #else
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
+#if METH_CACHE_PRUNE
+  meth_epoch++; /* (the call sites look again; meth_cache_prune takes care of the table) */
+#else
   METH_TABLES_CHANGED();
+#endif
   CLASSES_FREED();
 #endif
 #if RC_ZCT_ON
@@ -40803,6 +41073,9 @@ static void gc_collect(void) {
 #if MRBBC_RC_COLLECT
   /* what the sweep frees no longer counts for the live objects it names */
   gc_each_object(rc_release_dead, NULL);
+#endif
+#if METH_CACHE_PRUNE
+  meth_cache_prune();
 #endif
   sweep();
 #if MRBBC_STABLE_LOOKUP
@@ -41200,6 +41473,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   o->iv = NULL;
   o->nslot = (unsigned char)slots;
   o->ordered = 0;
+  o->kept = 1; /* (a site may hold the frame's last object of this slot) */
   o->hi = (unsigned char)(cell->count > 0 ? cell->slot[cell->count - 1] + 1 : 0);
   for (i = 0; i < slots; i++) o->slot[i].val = iv_undef();
   for (i = 0; i < cell->count; i++) sinit_set(&o->slot[cell->slot[i]].val, args, cell->idx[i], fmask);
@@ -41251,13 +41525,14 @@ typedef char mrbbc_opic_offsets[offsetof(OpIC, epoch) == 8 && offsetof(OpIC, rec
 #endif
 int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
   OpIC *ic = cell;
-  const MObj *o;
+  MObj *o;
   int id;
   if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) return user_method(recv, name, 1); /* a String subclass's own operator */
   if (tag_of(recv) != MRBBC_OBJ) return -1;
   o = obj_of(recv);
   if (obj_ext(o) == NULL && obj_sdefs(o) == NULL && ic->ok && ic->cls == o->cls && ic->epoch == meth_epoch) {
     ic->recv = *recv;
+    o->kept = 1;
     return ic->id;
   }
   id = user_method(recv, name, 1);
@@ -41267,6 +41542,7 @@ int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
     ic->cls = o->cls;
     ic->epoch = meth_epoch;
     ic->recv = *recv;
+    o->kept = 1;
     ic->id = id;
     ic->ok = 1;
   }

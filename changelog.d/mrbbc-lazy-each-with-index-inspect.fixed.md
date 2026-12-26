@@ -1,0 +1,1 @@
+- mrbbc: `Enumerator::Lazy#each_with_index` inspects as `each_with_index(0)`, as Ruby 4.0.10 and 4.1 print it.

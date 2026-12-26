@@ -261,7 +261,8 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
  * (group 0 is the whole match). */
 /* shared: re is the pattern cache's (regex_compile), not this object's to free */
-typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; int shared; } MRegex;
+/* kept: the entry of the compiled pattern's cache that re belongs to (regex_compile), NULL when it is this Regexp's own */
+typedef struct MRegex { OnigRegex re; char *src; long srclen; struct RxKept *kept; int flags; } MRegex;
 /* re: the Regexp of the match (nil for a String pattern's). names: the pattern's named groups as they matched, "name\0" then the
  * group's number in decimal and "\0" for each, an empty name last; NULL when the pattern names none (match_names). MatchData#[] of a
  * Symbol or a String reads it. */
@@ -664,6 +665,7 @@ typedef struct MObj {
   MClass *cls;
   IvList *iv;  /* NULL while the object has none of its rarer parts */
   unsigned char nslot, hi, ordered;
+  unsigned char kept; /* a call site's cell may hold this very object (SendIC, OpIC): its first extend ends them (extend_native) */
   IvSlot slot[];
 } MObj;
 static inline MDef *obj_sdefs(const MObj *o) { return o->iv != NULL ? o->iv->sdefs : NULL; }

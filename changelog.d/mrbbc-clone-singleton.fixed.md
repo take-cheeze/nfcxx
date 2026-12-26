@@ -1,0 +1,1 @@
+- mrbbc: `clone` of an object keeps its singleton methods and the modules it was extended with.
