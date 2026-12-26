@@ -160,3 +160,39 @@ false tier_stores.lua:215: attempt to divide by zero
 705,706,530,530,529 3000 49444 0 3000
 false tier_stores.lua:261: attempt to divide by zero
 400000 1 400000 500500
+100 3 300 nil
+40 70 120 3 90 nil
+0 5 3,6,9,12,15,nil
+false tier_stores.lua:272: attempt to divide by zero
+19 5 100 nil
+false tier_stores.lua:272: attempt to divide by zero
+21 50 100 nil
+80 0 39 1 40
+80 0,1,2,3,4,5,6,7 40
+7 true nil 6 nil
+3 false 0
+2000 1001000 6000
+100 3 300 nil
+40 70 120 3 90 nil
+0 5 3,6,9,12,15,nil
+false tier_stores.lua:272: attempt to divide by zero
+19 5 100 nil
+false tier_stores.lua:272: attempt to divide by zero
+21 50 100 nil
+80 0 39 1 40
+80 0,1,2,3,4,5,6,7 40
+7 true nil 6 nil
+3 false 0
+2000 1001000 6000
+100 3 300 nil
+40 70 120 3 90 nil
+0 5 3,6,9,12,15,nil
+false tier_stores.lua:272: attempt to divide by zero
+19 5 100 nil
+false tier_stores.lua:272: attempt to divide by zero
+21 50 100 nil
+80 0 39 1 40
+80 0,1,2,3,4,5,6,7 40
+7 true nil 6 nil
+3 false 0
+2000 1001000 6000

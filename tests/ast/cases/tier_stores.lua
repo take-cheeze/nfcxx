@@ -266,3 +266,32 @@ do
   fill(big, 400000)
   show(#big, big[1], big[400000], sum(big, 1000))
 end
+
+-- ---- `#t`: appends at #t + 1, a stack that shrank before, a run that is undone, a __len ----
+local function push(t, n) for i = 1, n do t[#t + 1] = i * 3 end return #t end
+local function pushfail(t, n, d) for i = 1, n do t[#t + 1] = 100 // (d - i) end return #t end
+local function pairup(a, b, n) for i = 1, n do a[#a + 1] = #b b[#b + 1] = #a end return #a + #b end
+local function lenof(t) return #t end
+for r = 1, 3 do
+  local t = {}
+  show(push(t, 100), t[1], t[100], t[101])
+  for i = 1, 60 do t[#t] = nil end        -- nils at the end of the array part: the border is searched for
+  show(lenof(t), push(t, 30), t[40], t[41], t[70], t[71])
+  for i = #t, 1, -1 do t[i] = nil end
+  show(lenof(t), push(t, 5), dump(t, 6))
+  local u = {}
+  show(pcall(pushfail, u, 50, 20))
+  show(#u, u[1], u[19], u[20])
+  show(pcall(pushfail, u, 5, 3))
+  show(#u, u[20], u[21], u[22])
+  local a, b = {}, {}
+  show(pairup(a, b, 40), a[1], a[40], b[1], b[40])
+  local c = {}
+  show(pairup(c, c, 20), dump(c, 8), #c)
+  local m = setmetatable({1, 2}, {__len = function() return 7 end})
+  show(lenof(m), pcall(push, m, 2), m[3], m[8], m[9])
+  show(lenof("abc"), pcall(lenof, 5), lenof({}))
+  local s, n = {}, 0
+  for i = 1, 2000 do s[#s + 1] = i % 7 if #s % 2 == 0 then n = n + #s end end
+  show(#s, n, sum(s, #s))
+end

@@ -582,6 +582,39 @@ struct IlGen {
     return n;
   }
 
+  // Gen::len_helper: `#t`, the border in the array part.
+  V len(const V& t) {
+    const TableLayout& lay = table_layout();
+    std::string l1 = L(), l2 = L(), lloop = L(), lmid = L(), lnil = L(), lval = L(), ldone = L();
+    jnz(def('w', "cnel " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.meta))) + ", 0"), bail(), l1);
+    label(l1);
+    std::string n = def('l', "loaduw " + def('l', "add " + t.r + ", " + num(lay.asize)));
+    std::string before = def('l', "sub " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.arr))) + ", 16");  // element k is at BEFORE + 16 k
+    auto tag = [&](const std::string& k) { return def('w', "loadub " + def('l', "add " + before + ", " + def('l', "mul " + k + ", 16"))); };
+    std::string res = T(), lo = T(), hi = T();
+    set(res, 'l', "copy " + n);
+    set(lo, 'l', "copy 0");
+    set(hi, 'l', "copy " + n);
+    jnz(def('w', "ceql " + n + ", 0"), ldone, l2);
+    label(l2);
+    jnz(tag(n), ldone, lloop);
+    label(lloop);  // LO is 0 or a key that has a value, HI one that has none
+    set(res, 'l', "copy " + lo);
+    std::string d = def('l', "sub " + hi + ", " + lo);
+    jnz(def('w', "cugtl " + d + ", 1"), lmid, ldone);
+    label(lmid);
+    std::string m = def('l', "add " + lo + ", " + def('l', "shr " + d + ", 1"));
+    jnz(tag(m), lval, lnil);
+    label(lnil);
+    set(hi, 'l', "copy " + m);
+    jmp(lloop);
+    label(lval);
+    set(lo, 'l', "copy " + m);
+    jmp(lloop);
+    label(ldone);
+    return vi(res);
+  }
+
   // Gen::store_helper: the store of a number into a table. In place, after what the key had went into the undo log, when the table
   // has no metatable, the log has room and the key is in the array part, or one past its end with room there and nothing in the
   // hash part; else the engine's (nfcr_Ctx::tset).
@@ -615,7 +648,7 @@ struct IlGen {
     label(lin);  // in the array part
     put("storel " + t.r + ", " + l);
     put("storel " + k.r + ", " + word(l, 1));
-    put("storel " + def('l', "loadl " + e) + ", " + word(l, 2));
+    put("storel " + def('l', "loadub " + e) + ", " + word(l, 2));
     put("storel " + def('l', "loadl " + e8) + ", " + word(l, 3));
     put("storel " + n1 + ", " + lna);
     put("storeb " + tag + ", " + e);
@@ -630,7 +663,7 @@ struct IlGen {
     label(la3);
     put("storel " + t.r + ", " + l);
     put("storel " + k.r + ", " + word(l, 1));
-    put("storel 0, " + word(l, 2));
+    put("storel " + num(kLogAppend) + ", " + word(l, 2));
     put("storel 0, " + word(l, 3));
     put("storel " + n1 + ", " + lna);
     put("storeb " + tag + ", " + e);
@@ -936,6 +969,7 @@ struct IlGen {
         std::vector<V> o = operands(e->kids);
         return index(o[0], vtoi(o[1]));
       }
+      case IExpr::Len: return len(ex(e->kids[0]));
       case IExpr::Coal: {
         if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
         ex(e->kids[0]);  // a call that returns nothing: nil

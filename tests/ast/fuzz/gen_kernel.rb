@@ -18,9 +18,11 @@
 # at a key inside the array part, stores and nils at keys of the hash part), read elements in conditions and into sums, and take
 # lengths: the machine-code tier makes those stores through the interpreter's own routine, with a safe point at the loop edges.
 # Off by default, and drawn last, so that a seed gives the program it always gave.
-# FUZZ_STORES=1 adds, after those, functions that store into tables they are given, with the lengths kept in locals instead of
-# `#t` (which the C tier does not lower): appends, stores inside the array part and at keys of the hash part, updates in place,
-# reads that fail where nothing was stored, two parameters that are one table. The tables are printed after every call.
+# FUZZ_STORES=1 adds, after those, functions that store into tables they are given, with the lengths kept in locals as well
+# as taken with `#t`: appends, stores inside the array part and at keys of the hash part, updates in place,
+# reads that fail where nothing was stored, two parameters that are one table, the lengths of tables without holes. The tables are
+# printed after every call. FUZZ_STORES=2 also takes the lengths of tables with holes, where Lua leaves the border open: its programs
+# are for a comparison with the engine without the tier, not with another Lua.
 
 # Seeded draws: mruby-random's Random, seeded by SEED. The helpers keep the names the generator calls.
 class Rng
@@ -623,17 +625,29 @@ def gen_tab_segment(idx)
   [name, lines.join("\n")]
 end
 
-STORES = ENV['FUZZ_STORES'] == '1'
+STORES = ['1', '2'].include?(ENV['FUZZ_STORES'])
+HOLES = ENV['FUZZ_STORES'] == '2'
 
-# One statement on the tables of a store function (FUZZ_STORES=1), written without `#`, so that the C tier lowers it: `na` and `nb`
+# One statement on the tables of a store function (FUZZ_STORES=1): `na` and `nb`
 # are the lengths of `ta` (integers and floats) and `tb` (integers), which have no hole and are appended to at `na + 1` and
 # `nb + 1`; `th` is written at any key of -5..17, and reading it where nothing was stored fails (a nil in arithmetic) or abandons
-# the compiled run. The three may be one table.
+# the compiled run. The three may be one table. `tz` is a fuse: its elements are read one after another, and one of them is a string
+# that reads as a number (compiled code abandons the run there and the interpreter goes on), and past the last one is a nil (an
+# error): a run that fails in the middle of a loop, after it stored.
 def store_stmt(env, pad)
   ex = lambda { |t| RND.random < 0.15 ? gen_expr(env, t, 2, nil) : tab_expr(env, t, 2) }
   ka = lambda { format('(%s) %% na + 1', ex.call('i')) }
   kb = lambda { format('(%s) %% nb + 1', ex.call('i')) }
   kh = lambda { format('(%s) %% 23 - 5', ex.call('i')) }
+  return format('%sfz = fz + 1 tn = tn + tz[fz]', pad) if RND.random < 0.2
+  if RND.random < 0.2
+    k = RND.random
+    return format('%sna = na + 1 ta[#ta + 1] = %s', pad, ex.call(RND.choice(['i', 'f']))) if k < 0.5
+    return format('%stn = tn + #tb * %d', pad, RND.choice([1, 3])) if k < 0.7
+    return format('%stf = tf + ta[#ta] - #ta', pad) if k < 0.85 || !HOLES
+    return format('%sth[#th + %d] = #th', pad, RND.choice([1, 1, 2, 3])) if k < 0.93
+    return format('%stn = tn + #th', pad)
+  end
   k = RND.random
   return format('%sna = na + 1 ta[na] = %s', pad, ex.call(RND.choice(['i', 'f']))) if k < 0.18
   return format('%snb = nb + 1 tb[nb] = %s', pad, ex.call('i')) if k < 0.28
@@ -657,7 +671,7 @@ def gen_store_func(idx)
   BUDGET[0] = 2
   SELF_BUDGET[0] = 0
   env = { 'a' => RND.choice(['i', 'f']), 'b' => RND.choice(['i', 'f']) }
-  lines = ['local function ' + name + '(ta, tb, th, na, nb, a, b)', '  local tf, tn = 0.0, 0']
+  lines = ['local function ' + name + '(ta, tb, th, tz, na, nb, a, b)', '  local tf, tn, fz = 0.0, 0, 0']
   RND.choice([1, 2, 3]).times do
     t = RND.choice(['i', 'f', 'n'])
     n = fresh('s')
@@ -737,8 +751,9 @@ if STORES
       out << '  local ta, tb, th = {1, 2.5, 3}, {4, 5}, {}'
       alias_ab = RND.random < 0.2
       out << '  tb = ta' if alias_ab
-      out << '  th = ta' if RND.random < 0.1
-      out << format('  show("%s", pcall(%s, ta, tb, th, 3, %s, %s, %s))', name, name, alias_ab ? '3' : '2', a, b)
+      out << '  th = ta' if RND.random < 0.1 && (HOLES || !text.include?('#'))  # (stores at keys of `th` make holes)
+      out << format('  local tz = {} for i = 1, %d do tz[i] = i end tz[%d] = "7"', RND.choice([20, 45, 90, 1000]), RND.choice([5, 12, 19, 33, 70]))
+      out << format('  show("%s", pcall(%s, ta, tb, th, tz, 3, %s, %s, %s))', name, name, alias_ab ? '3' : '2', a, b)
       out << '  show("tables", tsum(ta)) show(tsum(tb)) show(tsum(th))'
       out << 'end'
     end

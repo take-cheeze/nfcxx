@@ -1546,6 +1546,31 @@ int main() {
     same(plain, S, "local t = {} put(t, 1, 5) local a = put(t, 2.0, 6) return a, dump(t, 1, 3), math.type(next(t))", "a float key with an integer value");
     CHECK(consistent(S));
 
+    // `#t`: the border is what the interpreter finds, also in a table with holes after a run was undone (the appends that were undone
+    // are taken off the array part again)
+    {
+      const char* lens =
+          "function push(t, n) for i = 1, n do t[#t + 1] = i end return #t end\n"
+          "function lenof(t) return #t end\n"
+          "function pushdiv(t, u, n, d) for i = 1, n do u[i] = #t t[#t + 1] = i // (d - i) end return #t end\n";
+      eval(plain, lens);
+      eval(S, lens);
+      eval(S, "for k = 1, 4 do push({}, 5) lenof({1, 2}) pushdiv({}, {}, 4, 9) end");
+      CHECK(fn_state(S, "push").find("compiled ti->i") != std::string::npos);
+      CHECK(fn_state(S, "lenof").find("compiled t->i") != std::string::npos);
+      CHECK(fn_state(S, "pushdiv").find("compiled ttii->i") != std::string::npos);
+      std::uint64_t a0 = S.stats.tier_aborts;
+      same(plain, S, "local t = {} for k = 1, 100 do t[k] = k end for k = 100, 41, -1 do t[k] = nil end return lenof(t), push(t, 7), dump(t, 38, 49)", "nils at the end of the array part");
+      same(plain, S, "local t = {1, 2, nil, nil, 5, nil, 7, 8} return lenof(t), push(t, 3), dump(t, 1, 14)", "the border of a table with holes");
+      CHECK(S.stats.tier_aborts == a0);
+      same(plain, S, "local t, u = {1, nil, 3, nil, 5, 6}, {} local ok, e = pcall(pushdiv, t, u, 9, 5) return ok, e, #t, dump(t, 1, 14), dump(u, 1, 9)", "appends that are undone, with holes");
+      // key 4 is in the hash part and the append at 3 would take it over: left to the interpreter
+      same(plain, S, "local t, u = {1, 2}, {} t[4] = 4 t[5] = 5 local ok, e = pcall(pushdiv, t, u, 9, 3) return ok, e, #t, dump(t, 1, 9), dump(u, 1, 9)", "an append that joins the hash part");
+      CHECK(S.stats.tier_aborts == a0 + 2);
+      same(plain, S, "return lenof(setmetatable({1}, {__len = function() return 9 end})), lenof('four'), pcall(lenof, 4)", "__len, a string, a number");
+      CHECK(consistent(S));
+    }
+
     // an undo log that is too small for a call: the version is given up, the function stays the interpreter's and its loop is
     // taken over instead
     {
