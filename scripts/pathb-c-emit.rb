@@ -685,19 +685,19 @@ class CEmit
 
   # ------------------------------------------------------------ functions
 
-  # A dispatcher's branches as one run: the lowering tests the number in halves (`(let %n bool (lt.s int %0 ...)) (if %n (then
-  # LOW) (else HIGH))`, mrbbc_lower without --flat-dispatch), which the tables below do not need. The number is mrbbc_user_call's
-  # %0 or mrbbc_user_yield's %4.
-  def flat_branches(stmts)
+  # A dispatcher's branches as one run: the lowering tests the number (id: its type and register) in halves (`(let %n bool
+  # (lt.s int %0 ...)) (if %n (then LOW) (else HIGH))`, mrbbc_lower without --flat-dispatch), which the tables below do not
+  # need. The number is mrbbc_user_call's %0 or mrbbc_user_yield's %4.
+  def flat_branches(stmts, id = %w[int %0])
     out = []
     i = 0
     while i < stmts.length
       l = stmts[i]
       b = stmts[i + 1]
-      if l.is_a?(Array) && l[0] == "let" && l[2] == "bool" && l[3].is_a?(Array) && [["lt.s", "int", "%0"], ["lt.s", "long", "%4"]].include?(l[3][0, 3]) &&
+      if l.is_a?(Array) && l[0] == "let" && l[2] == "bool" && l[3].is_a?(Array) && l[3][0, 3] == ["lt.s", *id] &&
          b.is_a?(Array) && b.length == 4 && b[0] == "if" && b[1] == l[1] && b[2][0] == "then" && b[3][0] == "else"
-        out.concat(flat_branches(b[2][1, b[2].length - 1]))
-        out.concat(flat_branches(b[3][1, b[3].length - 1]))
+        out.concat(flat_branches(b[2][1, b[2].length - 1], id))
+        out.concat(flat_branches(b[3][1, b[3].length - 1], id))
         i += 2
       else
         out << l
@@ -731,7 +731,8 @@ class CEmit
         stmts << s
       end
     end
-    stmts = flat_branches(stmts) if name == "mrbbc_user_yield"
+    # (a branch of block k: `(let %n bool (eq long %4 (const long k))) (if %n (then CALLS (return)))`)
+    stmts = stmts[0, 4] + flat_branches(stmts[4, stmts.length - 4], %w[long %4]) if name == "mrbbc_user_yield" && stmts.length > 4
     if name == "mrbbc_user_yield" && stmts.length >= 5 && (stmts.length - 5).even?
       n_disp = (stmts.length - 5) / 2
       fns = []
@@ -739,9 +740,9 @@ class CEmit
       ok_tbl = n_disp.times.all? do |k|
         l_s = stmts[4 + 2 * k]
         i_s = stmts[4 + 2 * k + 1]
-        if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
+        if l_s.is_a?(Array) && l_s[0] == "let" && l_s[3] == ["eq", "long", "%4", ["const", "long", k.to_s]] &&
+           i_s.is_a?(Array) && i_s.length == 3 && i_s[0] == "if" && i_s[1] == l_s[1] &&
            i_s[2].is_a?(Array) && i_s[2][0] == "then"
-          next false unless text_of(l_s[3]) == "(eq long %4 (const long #{k}))"
           then_b = i_s[2]
           then_b = then_b[0, then_b.length - 1] if then_b.last == ["return"]
           call_stmt = nil
@@ -756,7 +757,7 @@ class CEmit
           end
           if call_stmt.is_a?(Array) && call_stmt[0] == "call"
             callee = call_stmt[2]
-            if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
+            if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name) && call_stmt[3..] == %w[%0 %2 %3 %5 %6 %7]
               fns << callee.name
               true
             end
