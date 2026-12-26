@@ -194,6 +194,66 @@ function l $throws(l %n) {
 @done
 	ret %i1
 }
+# landing pads: one that catches what the loop's call throws and reads a value of the loop, and a cleanup
+export
+function l $catches(l %n) {
+@start
+	ehtype 1 $_ZTIl
+	jmp @loop
+@loop
+	%i =l phi @start 0, @next %i1
+	%s =l phi @start 0, @next %s1
+	jmp @body
+@body
+	ehunwind @pad
+	call $osr_maythrow(l %i)
+	jmp @next
+@next
+	%s1 =l add %s, %i
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %s1
+@pad
+	ehpad 0 1
+	%e =l ehptr
+	%p =l call $__cxa_begin_catch(l %e)
+	%v =l loadl %p
+	call $__cxa_end_catch()
+	%r =l add %v, %s
+	%r =l add %r, 1000000
+	ret %r
+}
+export data $cleanups = { l 0 }
+export
+function l $cleans(l %n) {
+@start
+	jmp @loop
+@loop
+	%i =l phi @start 0, @next %i1
+	jmp @body
+@body
+	ehunwind @pad
+	call $osr_maythrow(l %i)
+	jmp @next
+@next
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %i1
+@pad
+	ehpad 1
+	%e =l ehptr
+	%c0 =l loadl $cleanups
+	%c1 =l add %c0, %i
+	storel %c1, $cleanups
+	jmp @resume
+@resume
+	call $_Unwind_Resume(l %e)
+	hlt
+}
 # a small exported function that a continuation has inside
 export
 function l $scale(l %x) {
@@ -323,6 +383,8 @@ int main(int argc, char **argv) {
   BOTH(Fn, local);
   BOTH(Fill, fill);
   BOTH(Fn, throws);
+  BOTH(Fn, catches);
+  Fn *cleans = sym<Fn>(j, "cleans");
   BOTH(Fn, uses);
   BOTH(Fn, variadic);
   BOTH(Fn, room);
@@ -369,8 +431,18 @@ int main(int argc, char **argv) {
       got = v;
     }
     check(got == 4000 && stat(2) == left + 1, "an exception that leaves the continuation passes the frame that called it");
+    made = stat(0);
+    const long caught0 = catches0(5000), caught = catches(5000);
+    check(caught == caught0 && caught == 4000 + 3999 * 4000 / 2 + 1000000 && stat(0) == made + 1, "a landing pad of the continuation catches what its loop's call throws, with the loop's values");
+    got = -1;
+    try {
+      cleans(5000);
+    } catch (long v) {
+      got = v;
+    }
+    check(got == 4000 && *sym<long>(j, "cleanups") == 4000 && stat(0) == made + 2, "a cleanup runs once, in the continuation, and the exception goes on to the host");
     limit = -1;
-    check(throws(5000) == throws0(5000), "and the function runs to its end afterwards");
+    check(throws(5000) == throws0(5000) && catches(5000) == catches0(5000), "and the functions run to their ends afterwards");
   }
 
   // what stays in its code

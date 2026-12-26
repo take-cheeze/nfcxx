@@ -40,17 +40,17 @@ void loop_ends(const Fn &f, std::vector<char> &back, std::vector<char> &head) {
 namespace {
 
 // Why no frame of the function can leave it, or null. The continuation is another frame: what reads the frame, or is the frame's own, cannot move.
+// Landing pads can: the continuation has the function's pads for the calls that it makes, and the frame's call of the continuation has none, so
+// an exception that leaves the continuation passes the frame, and each cleanup runs once, in the continuation.
 const char *whole(const Module &m, const Fn &f) {
   if (f.variadic) return "it is variadic";
   if (f.rettype >= 0) return "it returns a structure";
   if (f.ret > D && f.ret != None) return "it returns a vector";
-  // (an exception that a landing pad of the frame has caught, and the cleanups that it still has to run, are the frame's)
-  if (f.ehtab || f.ehc || f.ehnoexc || !f.pads.empty() || !f.ehspec.empty()) return "it has exception tables";
+  if (f.ehc) return "its landing pad is every call's";
   for (const Param &p : f.params)
     if (p.env) return "it has an environment";
   for (size_t at = 0; at < f.blk.size(); at++) {
     const Blk &b = f.blk[at];
-    if (b.pad >= 0 || b.eh >= 0) return "it has landing pads";
     if (b.s1 == 0 || b.s2 == 0 || std::find(b.tab.begin(), b.tab.end(), 0) != b.tab.end()) return "a jump goes to its entry";
     bool lead = at == 0;   // the allocs at the entry are places in the frame, which stays; another one moves the stack
     for (const Ins &i : b.ins) {
@@ -59,9 +59,8 @@ const char *whole(const Module &m, const Fn &f) {
         case Alloc:
           if (!lead || !f.isnum(i.a)) return "it takes room on the stack that is not a place in its frame";
           break;
-        case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Tlv: return "an operation of its frame";
+        case Vastart: case Callhi: case Rethi: case Tlv: return "an operation of its frame";
         case Call:
-          if (f.calls[(size_t)i.aux].eh == EhPad) return "it has landing pads";
           if (returnstwice(m, f, i.a)) return "it calls a function that returns twice";
           if (i.a < 0 && f.con[(size_t)~i.a].sym >= 0) {
             const std::string &s = m.syms[(size_t)f.con[(size_t)~i.a].sym];
@@ -96,7 +95,9 @@ const char *osr_plan(const Module &m, const Fn &f, OsrPlan &p) {
     if (head[b]) p.heads.push_back((int32_t)b);
   if (p.heads.empty()) return "it has no loop";
   // Which temporaries are live behind the phis of each block: a temporary may have several definitions here, so it is a variable.
+  // What a landing pad reads is live at the call that it follows, which ends its block: the call's result is not assigned on that way.
   std::vector<uint64_t> in(n * w, 0), out(n * w, 0), def(n * w, 0), phis(n * w, 0);
+  std::vector<Ref> thrown(n, 0);   // the result of the call that a landing pad may follow, when nothing else in the block assigns it
   auto set = [&](std::vector<uint64_t> &v, size_t b, Ref t) { v[b * w + (size_t)t / 64] |= 1ull << (t % 64); };
   auto has = [&](const std::vector<uint64_t> &v, size_t b, Ref t) { return (v[b * w + (size_t)t / 64] >> (t % 64) & 1) != 0; };
   std::vector<char> mixed(nt, 0);   // defined with another class than its own: its bytes are not known
@@ -113,6 +114,7 @@ const char *osr_plan(const Module &m, const Fn &f, OsrPlan &p) {
         if (r > 0 && !has(def, b, r)) set(in, b, r);
       });
       if (i.to > 0 && i.op != Nop) {
+        if (k.eh >= 0 && &i == &k.ins.back() && !has(def, b, i.to)) thrown[b] = i.to;
         set(def, b, i.to);
         if (i.cls != f.tmp[(size_t)i.to].cls) mixed[(size_t)i.to] = 1;
       }
@@ -137,6 +139,7 @@ const char *osr_plan(const Module &m, const Fn &f, OsrPlan &p) {
         const uint64_t v = i[x] | (o[x] & ~d[x]);
         if (v != i[x]) i[x] = v, more = true;
       }
+      if (const Ref t = thrown[b]; t && !has(in, b, t) && has(in, (size_t)k.eh, t) && !has(phis, (size_t)k.eh, t)) set(in, b, t), more = true;
     }
   }
   for (int32_t h : p.heads) {
@@ -147,7 +150,8 @@ const char *osr_plan(const Module &m, const Fn &f, OsrPlan &p) {
         live.push_back(t);
         can = can && f.tmp[(size_t)t].cls <= D && !mixed[(size_t)t];
       }
-    p.can.push_back(can && live.size() <= OsrMost);
+    // (a landing pad reads the exception where it begins: it is not cut in two)
+    p.can.push_back(can && live.size() <= OsrMost && f.blk[(size_t)h].pad < 0);
     p.live.push_back(std::move(live));
   }
   return nullptr;
@@ -164,6 +168,7 @@ void osr_continuation(Fn &f, const OsrPlan &p, size_t k) {
   const int32_t h = p.heads[k];
   Blk e;
   const Ref buf = f.newtmp(L);
+  f.tmp[(size_t)buf].blk = 0;   // (a parameter)
   std::vector<std::pair<Ref, Ref>> phi;   // the results of H's phis that are live, and what was loaded for them
   for (size_t n = 0; n < p.live[k].size(); n++) {
     const Ref t = p.live[k][n];

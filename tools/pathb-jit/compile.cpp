@@ -300,7 +300,9 @@ void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) 
     const Ref helper = f.addcon(fn);
     int32_t go = -1;
     for (size_t k = 0; k < plan.heads.size(); k++) {
-      const int32_t h = plan.heads[k], rest = cut(f, h, 0);
+      const int32_t h = plan.heads[k];
+      if (f.blk[h].pad >= 0) continue;   // (a loop of exceptions: it does not count)
+      const int32_t rest = cut(f, h, 0);
       {
         Ins i;
         i.op = Sub, i.cls = L, i.to = count, i.a = count, i.b = f.number(1);

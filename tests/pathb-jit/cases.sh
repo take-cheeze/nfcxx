@@ -39,8 +39,9 @@ one() {
   env ${jitenv[@]+"${jitenv[@]}"} NFCXX_PATH=b NFCXX_PATHB_IL=1 ./nfcxx $flags -c "$f" -o "$d/$n.ssa" > "$d/err" 2>&1 || { echo "FAIL $n (nfcxx): $(head -1 "$d/err")"; return; }
   # (--slots: each exported function through a slot, pathb_jit_slots; --profile: with counts, one of which runs out at every third entry)
   # (--tier: each function is compiled again at its second entry, with what it calls inlined, pathb_jit_tier)
-  for how in "" "--slots --profile 3" "--slots --profile 2 --tier 40"; do
-    case "$n.$how" in builtin_frame_more.*--tier*) continue ;; esac
+  # (--osr: each frame leaves its code for the function's continuation in the second round of a loop, pathb_jit_osr)
+  for how in "" "--slots --profile 3" "--slots --profile 2 --tier 40" "--slots --profile 2 --tier 40 --osr 40" "--profile 3 --osr 0"; do
+    case "$n.$how" in builtin_frame_more.*--tier*|builtin_frame_more.*--osr*) continue ;; esac
     [ "$n.$how" != "builtin_frame_more.--slots --profile 3" ] || continue   # (it knows how long a function's code is)
     # shellcheck disable=SC2086
     (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $how $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
