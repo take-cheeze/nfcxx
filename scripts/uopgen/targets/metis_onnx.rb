@@ -9,7 +9,7 @@
 # The results are therefore close to onnxruntime's, not equal.
 require_relative "../expr"
 require_relative "metis_lower"
-require_relative "onnx_model"
+require_relative "onnx_graph"
 
 module UopGen
   module MetisOnnx
@@ -21,15 +21,7 @@ module UopGen
     Import = Struct.new(:graph, :scales)
 
     # A constant: ints with a scale for each index of axis (axis nil: one scale), or floats (scale nil)
-    Const = Struct.new(:dims, :data, :scale, :axis) do
-      def floats
-        return data if scale.nil?
-        return data.map { |v| v * scale[0] } if scale.size == 1
-        inner = dims[axis + 1..].reduce(1, :*)
-        n = dims[axis]
-        data.each_with_index.map { |v, i| v * scale[i / inner % n] }
-      end
-    end
+    Const = OnnxGraph::Const
 
     # kind: conv convT add mul gap avgpool maxpool upsample resize slice concat unary permute. src: values; a: attributes
     Op = Struct.new(:kind, :name, :src, :out, :a)
@@ -100,7 +92,7 @@ module UopGen
     class Importer
       def initialize(graph)
         @g = graph
-        @const = {}
+        @const = OnnxGraph::Constants.new(graph)
         @alias = {}
         @dims = {}  # value -> dims without the batch
         @range = {} # value -> [least, most] real value its quantization holds
@@ -149,14 +141,9 @@ module UopGen
       end
 
       def const(name)
-        return nil if name.nil? || name.empty?
-        @const[name] ||= (t = @g.initializers[name]) && tensor(t)
-      end
-
-      def tensor(t)
-        pack = { OM::FLOAT => "e*", OM::DOUBLE => "E*", OM::INT8 => "c*", OM::UINT8 => "C*", OM::INT32 => "l<*", OM::INT64 => "q<*" }[t.dtype]
-        raise Error, "#{t.name}: data type #{t.dtype}" unless pack
-        Const.new(t.dims, t.data.unpack(pack))
+        @const[name]
+      rescue OnnxGraph::Error => e
+        raise Error, e.message
       end
 
       def ints(node, i, attr = nil)
@@ -175,22 +162,18 @@ module UopGen
         @dims[node.outputs[0]] = dims if dims
       end
 
-      # the zero points of a Q / DQ node
-      def quantization(node)
-        s = (const(node.inputs[1]) or fail!(node, "a computed scale")).data
-        zname = node.inputs[2].to_s
-        z = zname.empty? ? [0] : const(zname).data
-        type = zname.empty? ? OM::UINT8 : @g.initializers[zname]&.dtype || OM::UINT8
-        [s, z, type]
+      # what the shared reader refuses, with the node's name
+      def shared(node)
+        yield
+      rescue OnnxGraph::Error => e
+        fail!(node, e.message)
       end
 
       def read(n)
         return fail!(n, "domain #{n.domain}") unless ["", "ai.onnx", "com.microsoft"].include?(n.domain)
         x = n.inputs[0]
         case n.op_type
-        when "Constant"
-          t = n["value"] or fail!(n, "no value")
-          @const[n.outputs[0]] = tensor(t)
+        when "Constant" then const(n.outputs[0]) or fail!(n, "no value")
         when "QuantizeLinear" then quantize(n)
         when "DequantizeLinear" then dequantize(n)
         when "Identity", "Dropout", "Cast"
@@ -219,7 +202,7 @@ module UopGen
 
       def quantize(n)
         return @const[n.outputs[0]] = const(n.inputs[0]) if const(n.inputs[0]) # rounding a constant to its own scale
-        s, z, type = quantization(n)
+        s, z, type = shared(n) { @const.quant(n.inputs[1], n.inputs[2]) }.to_a
         fail!(n, "a scale for each channel of an activation") if s.size > 1
         lo, hi = { OM::UINT8 => [0, 255], OM::INT8 => [-128, 127] }[type] || fail!(n, "to data type #{type}: only 8 bits")
         same(n, n.inputs[0])
@@ -236,14 +219,8 @@ module UopGen
       end
 
       def dequantize(n)
-        c = const(n.inputs[0]) or return same(n, n.inputs[0])
-        s, z, = quantization(n)
-        data = z.all?(&:zero?) ? c.data : nil
-        axis = (n["axis"] || 1) % [c.dims.size, 1].max
-        fail!(n, "a constant's scales of #{s.size}, zero points of #{z.size}") unless [1, c.dims[axis]].include?(s.size) && [1, s.size].include?(z.size)
-        inner = (c.dims[axis + 1..] || []).reduce(1, :*)
-        data ||= c.data.each_with_index.map { |v, i| v - (z.size == 1 ? z[0] : z[i / inner % z.size]) }
-        @const[n.outputs[0]] = Const.new(c.dims, data, s, s.size == 1 ? nil : axis)
+        c = shared(n) { @const.dequantized(n) } or return same(n, n.inputs[0])
+        @const[n.outputs[0]] = c
       end
 
       def square(n, v, what)
@@ -252,9 +229,9 @@ module UopGen
         v[0]
       end
 
-      def pads(n)
-        fail!(n, "auto_pad #{n["auto_pad"]}") unless ["", "NOTSET", "VALID"].include?(n["auto_pad"].to_s)
-        p = n["pads"] || [0, 0]
+      # the padding, the same on all sides. hw: the input's rows and columns
+      def pads(n, hw, kernel)
+        p = shared(n) { OnnxGraph.window(n, hw, kernel) }.pads
         fail!(n, "pads #{p}: only the same on all sides") unless p.uniq.size == 1
         p[0]
       end
@@ -276,9 +253,9 @@ module UopGen
         x = value(n.inputs[0])
         w = const(n.inputs[1]) or fail!(n, "computed weights")
         fail!(n, "weights #{w.dims}: only 2-D convolutions") unless w.dims.size == 4
-        w = spread(w, square(n, n["dilations"], "dilations"))
-        s, p = square(n, n["strides"], "strides"), pads(n)
         c, h, wd = @dims[x]
+        s, p = square(n, n["strides"], "strides"), pads(n, [h, wd], w.dims[2..])
+        w = spread(w, square(n, n["dilations"], "dilations"))
         g = n["group"] || 1
         fail!(n, "#{c} channels into weights #{w.dims} of #{g} groups") unless w.dims[1] * g == c
         op("conv", n, [x], [w.dims[0], (h + 2 * p - w.dims[2]) / s + 1, (wd + 2 * p - w.dims[3]) / s + 1],
@@ -292,7 +269,8 @@ module UopGen
         fail!(n, "output_shape") if n["output_shape"]
         square(n, n["dilations"], "dilations") == 1 or fail!(n, "dilations")
         k = square(n, w.dims[2..], "a kernel")
-        s, p, extra = square(n, n["strides"], "strides"), pads(n), square(n, n["output_padding"] || [0, 0], "output_padding")
+        fail!(n, "auto_pad #{n["auto_pad"]}") unless ["", "NOTSET", "VALID"].include?(n["auto_pad"].to_s) # (SAME: of the output)
+        s, p, extra = square(n, n["strides"], "strides"), pads(n, @dims[x][1..], w.dims[2..]), square(n, n["output_padding"] || [0, 0], "output_padding")
         _, h, wd = @dims[x]
         size = ->(v) { (v - 1) * s - 2 * p + k + extra }
         op("convT", n, [x], [w.dims[1], size.call(h), size.call(wd)],
@@ -381,9 +359,9 @@ module UopGen
       def pool(n)
         x = value(n.inputs[0])
         k = square(n, n["kernel_shape"], "a kernel")
-        s, p = square(n, n["strides"], "strides"), pads(n)
-        fail!(n, "dilations") unless square(n, n["dilations"], "dilations") == 1
         c, h, w = @dims[x]
+        s, p = square(n, n["strides"], "strides"), pads(n, [h, w], n["kernel_shape"])
+        fail!(n, "dilations") unless square(n, n["dilations"], "dilations") == 1
         size = [h, w].map { |v| (v + 2 * p - k).fdiv(s) }
         fail!(n, "ceil_mode") if (n["ceil_mode"] || 0) == 1 && size.any? { |v| v % 1 != 0 }
         dims = [c] + size.map { |v| v.floor + 1 }
