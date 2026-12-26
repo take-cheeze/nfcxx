@@ -180,6 +180,56 @@ int main(int argc, char** argv) {
     });
   }
 
+  // Four Float16 reductions or more, one of them a sum: a second program, with products for the sums. CoreMLModule may run that on the
+  // ANE only, and then all of its products there; the reductions of the other one only if fewer than four of them are on the ANE.
+  {
+    auto reductions = [](ut::Session& s, const Shape& sh, const std::string& which) {
+      const ut::Tensor x = s.placeholder("x", sh), y = s.placeholder("y", sh);
+      std::vector<const UOp*> r;
+      for (char k : which) r.push_back((k == 'm' ? x.max(0) : k == 'M' ? x.max(1) : k == 's' ? x.sum(0) : k == 'S' ? x.sum(1) : k == 'n' ? y.sum(0) : k == 'N' ? y.sum(1) : k == 'l' ? y.max(0) : k == 'L' ? y.max(1) : x * y).uop());
+      return r;
+    };
+    const struct { const char* which; bool fp16, two; } sets[] = {{"mMs", true, false}, {"mMsS", true, true}, {"mMlL", true, false}, {"mMsS", false, false}, {"sSnN", true, true}};
+    for (const auto& c : sets)
+      for (const Shape& sh : {Shape{30, 50}, Shape{512, 1024}}) {
+        ut::Session s;
+        CoreMLOptions o;
+        o.fp16 = c.fp16;
+        const CoreMLProgram p = render_coreml(reductions(s, sh, c.which), o);
+        check(p.ane_model.empty() != c.two && p.ane_text.empty() != c.two, std::string("reductions ") + c.which + " of " + to_string(sh) + ": the program for the ANE");
+      }
+    if (here)
+      for (const Units units : ane ? std::vector<Units>{Units::CPUOnly, Units::All, Units::CPUAndANE} : std::vector<Units>{Units::CPUOnly, Units::CPUAndANE})
+        for (const Shape& sh : {Shape{40, 60}, Shape{1000, 1024}})
+          for (const char* which : {"MSLN*", "mslm*", "mMsSnN", "sSnN*"}) {
+            const std::string who = std::string("reductions ") + which + " of " + to_string(sh) + " on units " + std::to_string(static_cast<int>(units));
+            try {
+              ut::Session s;
+              const std::vector<const UOp*> roots = reductions(s, sh, which);
+              const std::map<std::string, Array> feeds{{"x", random_array(sh, 21)}, {"y", random_array(sh, 22)}};
+              const CoreMLProgram p = render_coreml(roots);
+              const auto m = CoreMLModule::build(p, units);
+              const std::vector<Array> got = m->run(feeds);
+              for (size_t k = 0; k < roots.size(); k++) {
+                const Array ref = evaluate_array(roots[k], feeds);
+                double err = 0;
+                for (size_t i = 0; i < ref.data.size(); i++) err = std::max(err, std::fabs(got[k].data[i].f - ref.data[i].f) / (4 + std::fabs(ref.data[i].f)));
+                check(got[k].shape == ref.shape && err <= 2e-2, who + ": output " + std::to_string(k) + " is off by " + std::to_string(err));
+              }
+              if (!ane) continue;
+              const bool products = m->program().text != p.text;
+              int elsewhere = 0, there = 0;
+              for (const auto& pl : m->plan()) {
+                elsewhere += pl.op.find("matmul") != std::string::npos && pl.device != "ANE";
+                there += pl.op.find("reduce_") != std::string::npos && pl.device == "ANE";
+              }
+              check(products ? elsewhere == 0 && units != Units::CPUOnly : there < 4, who + ": sums and maxima are where they are right");
+            } catch (const Error& e) {
+              check(false, who + ": " + e.what());
+            }
+          }
+  }
+
   // What is split: weights of a size the ANE reads slowly, and long sums; not the same weights with many rows, or in Float32
   const struct { int64_t m, k, n; bool fp16; int want; } splits[] = {
       {1, 4096, 2048, true, 2}, {128, 2048, 4096, true, 2}, {129, 2048, 4096, true, 1}, {1, 4096, 2048, false, 1}, {1, 4096, 1536, true, 1}, {128, 8192, 16, true, 2}, {128, 8192, 16, false, 1}};

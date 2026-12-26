@@ -104,9 +104,15 @@ std::string mil_elements(const Shape& shape, const std::vector<std::string>& e) 
   return s + std::string(shape.size(), ']');
 }
 
+// With fewer reductions than this in a program, the ANE's compiler has not been seen to give one another's values.
+constexpr int kMixed = 4;
+
 class Renderer {
  public:
-  explicit Renderer(const CoreMLOptions& o) : opt_(o), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  // `products`: Float16 sums as products with ones.
+  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  // Whether the program has the reductions that the ANE's compiler can mix up: a Float16 sum and three others (see sum()).
+  bool mixes() const { return summed_ && reductions_ >= kMixed; }
 
   CoreMLProgram run(const std::vector<const UOp*>& roots) {
     if (roots.empty()) throw Error("render_coreml: no outputs");
@@ -186,6 +192,9 @@ class Renderer {
   using Args = std::vector<std::pair<std::string, Lit>>;   // parameter -> Binding
 
   const CoreMLOptions& opt_;
+  bool products_;
+  int reductions_ = 0;   // of Float16
+  bool summed_ = false;  // one of them is a sum
   MilType fl_;
   CoreMLProgram prog_;
   Pb ops_;
@@ -680,8 +689,8 @@ class Renderer {
 
   // Reductions of Float16. As reduce_max(x) and reduce_sum(x), the ANE's compiler (macOS 26) gives one reduction another's values in
   // 7% of the programs with 4 to 7 of them. -min(-x) and -sum(-x) are exact, and right but for some sets of reductions of two values:
-  // for the ANE alone a sum is a product with ones, which is right for all sets (tests/uop/test_ane.cpp). Not for Core ML, whose CPU
-  // code adds the terms of a product in Float16: 600 of them are up to 0.1 off. (docs/notes/uop-coreml.md)
+  // for the ANE a sum is a product with ones, which is right for all sets (tests/uop/test_ane.cpp). Not for the CPU, where Core ML
+  // adds the terms of a product in Float16: 600 of them are up to 0.1 off. CoreMLModule::build chooses. (docs/notes/uop-coreml.md)
   Val along(const std::string& type, const Val& v, const Shape& axes) {
     Shape s = v.shape;
     for (int64_t a : axes) s[static_cast<size_t>(a)] = 1;
@@ -735,6 +744,10 @@ class Renderer {
     Val v = value(x);
     const Shape xs = ms(x->shape);
     Shape axes;
+    if (v.t == kF16 && std::any_of(u->arg.begin(), u->arg.end(), [&](int64_t a) { return v.shape[static_cast<size_t>(a)] > 1; })) {
+      reductions_++;
+      summed_ |= u->op == Op::ReduceSum;
+    }
     if (v.t == kF16 && u->op == Op::ReduceMax && !opt_.ane) v = max_of_rows(v, u->arg);
     double copies = 1;   // a sum along a broadcast axis is a product
     for (int64_t a : u->arg) {
@@ -742,7 +755,7 @@ class Renderer {
       if (v.shape[k] > 1) axes.push_back(a);
       else copies *= static_cast<double>(xs[k]);
     }
-    if (!axes.empty()) v = v.t != kF16 ? along(u->op == Op::ReduceSum ? "reduce_sum" : "reduce_max", v, axes) : u->op == Op::ReduceMax ? negated("reduce_min", v, axes) : opt_.ane ? sum(v, axes) : negated("reduce_sum", v, axes);
+    if (!axes.empty()) v = v.t != kF16 ? along(u->op == Op::ReduceSum ? "reduce_sum" : "reduce_max", v, axes) : u->op == Op::ReduceMax ? negated("reduce_min", v, axes) : products_ ? sum(v, axes) : negated("reduce_sum", v, axes);
     return u->op == Op::ReduceSum && copies > 1 ? times(v, copies) : v;
   }
 
@@ -890,7 +903,17 @@ class Renderer {
 
 }  // namespace
 
-CoreMLProgram render_coreml(const std::vector<const UOp*>& roots, const CoreMLOptions& options) { return Renderer(options).run(roots); }
+CoreMLProgram render_coreml(const std::vector<const UOp*>& roots, const CoreMLOptions& options) {
+  Renderer r(options, options.ane);
+  CoreMLProgram p = r.run(roots);
+  if (!options.ane && r.mixes()) {
+    CoreMLProgram q = Renderer(options, true).run(roots);
+    if (q.weights != p.weights) throw Error("render_coreml: the two programs have different weights");
+    p.ane_model = std::move(q.model);
+    p.ane_text = std::move(q.text);
+  }
+  return p;
+}
 
 // ---- the runtime ----
 
@@ -978,7 +1001,30 @@ struct CoreMLModule::Impl {
 CoreMLModule::CoreMLModule() = default;
 CoreMLModule::~CoreMLModule() = default;
 
+// The ANE's compiler can give one of four reductions another's values. The program that is right there has sums that are imprecise
+// anywhere else, so it is used if Core ML plans all its products on the ANE; if not, the reductions of the other one are kept off the ANE.
 std::shared_ptr<CoreMLModule> CoreMLModule::build(const CoreMLProgram& p, Units units) {
+  if (p.ane_model.empty() || units == Units::CPUOnly || units == Units::CPUAndGPU) return load(p, units);
+  auto on = [](const CoreMLModule& m, const std::string& op, bool ane) {   // the operations `op`... planned on the ANE, or elsewhere
+    int n = 0;
+    for (const Placement& at : m.plan()) n += at.op.find(op) != std::string::npos && (at.device == "ANE") == ane;
+    return n;
+  };
+  const Units without = units == Units::All ? Units::CPUAndGPU : Units::CPUOnly;
+  {
+    objc::Pool pool;
+    if (!framework(nullptr) || !objc::cls("MLComputePlan")) return load(p, without);   // before macOS 14.4 Core ML does not say
+  }
+  std::shared_ptr<CoreMLModule> m = load(p, units);
+  if (on(*m, "reduce_", true) < kMixed) return m;
+  CoreMLProgram q = p;
+  q.model = p.ane_model;
+  q.text = p.ane_text;
+  m = load(q, units);
+  return on(*m, "matmul", false) == 0 ? m : load(p, without);
+}
+
+std::shared_ptr<CoreMLModule> CoreMLModule::load(const CoreMLProgram& p, Units units) {
   std::string why;
   if (!framework(&why)) throw Error("CoreMLModule: " + why);
   objc::Pool pool;

@@ -72,7 +72,11 @@ compiler.
     two inputs along two axes (255 sets, beside each of 9 other outputs). With -sum(-x) 23 of those 2295 were: `max` and `sum` of `x`
     and `y`, all along one axis, beside `x * y`, for example;
   - for Core ML a sum is -sum(-x), because its CPU code adds the terms of a Float16 product in Float16 (600 of them: up to 0.1 off).
-    **So this can still happen on Core ML**: 1 of some 9000 random programs, a sum with 5 other reductions, was wrong.
+    With that 1 of some 9000 random programs, a sum with 5 other reductions, was wrong on the ANE. So for four reductions or more with a
+    sum among them `render_coreml` makes both programs, and `CoreMLModule::build` asks Core ML where it would run them: the one with
+    -sum(-x) is used if fewer than four of its reductions are on the ANE, else the one with products if all its products are there, else
+    the first one without the ANE. So such a program can compile up to three times, and before macOS 14.4, which has no such plan, it does
+    not use the ANE.
 
   Not cures: the order of the operations, other shapes for the reduction, one buffer for several outputs.
 - **`sqrt(v * v + 1)` beside a reduction of `v`, for a sum `v` (`x + 1` will do), is refused** at some shapes (10 of 72 tried: 45 x 225,
