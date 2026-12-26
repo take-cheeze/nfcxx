@@ -60,7 +60,12 @@ static int walk(const std::string &a) {
     if (s->second == "d") { up = s->second; break; }
   return depth;
 }
+static bool none(const std::set<std::string> &a, const std::set<std::string> &b, bool ok) {
+  for (const char *const n : {"x", "y"}) ok = ok && a.count(n) == 0 && b.count(n) == 0;
+  return ok;
+}
 int main() {
+  if (!none({"a"}, {"b"}, true) || none({"a"}, {"y"}, true)) return 6;
   std::string t;
   adds(3, "e", t);
   if (sum(3, "e") != "e*+e+e*" || t != "e*ee*" || uses(3) != 2 || walk("a") != 2) return 5;

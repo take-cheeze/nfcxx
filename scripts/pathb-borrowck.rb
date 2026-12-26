@@ -4767,14 +4767,23 @@ class LocalLifetime
     end
   end
 
-  # A statement that changes X's entries makes the snapshots stale: drop them.
+  # A statement that changes X's entries makes the snapshots stale: drop them, or what they say of a pointer that it only forgets.
   def guard_shadow_keep(before, after, buckets = nil)
     return if @shadow_fresh == true
     guard_flags_of(buckets || before.differing(after)).each do |flag|
       next unless after['guard0:' + flag] || after['guard1:' + flag]
       next if @shadow_fresh && @shadow_fresh.include?(flag)
       keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
-      guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
+      changed = keys.select { |k| before[k] != after[k] }
+      next if changed.empty?
+      # (a pointer that is not known any more, whatever the flag: the snapshots lose it too, and keep the rest)
+      if changed.all? { |k| k.start_with?('pointer:') && after[k] == UNKNOWN_VAL }
+        %w[0 1].each do |v|
+          changed.each { |k| after["guard#{v}:#{flag}:#{k}"] = UNKNOWN_VAL } if after["guard#{v}:#{flag}"]
+        end
+      else
+        guard_shadow_drop(flag, after)
+      end
     end
   end
 
