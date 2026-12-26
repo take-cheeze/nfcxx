@@ -7,8 +7,6 @@ here is refused by name.
 """
 import math
 
-import numpy as np
-
 # name: log2 shrink of the chroma's width and height
 YUV = {"yuv420p": (1, 1), "yuv422p": (1, 0), "yuv444p": (0, 0), "yuv440p": (0, 1)}
 RGB = {"gbrp": "gbr", "rgb24": "rgb", "bgr24": "bgr"}
