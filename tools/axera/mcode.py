@@ -579,7 +579,9 @@ def tail_vector(mcode):
         if not (1 <= n <= 64) or t + 4 + 4 * n > len(mcode):
             continue
         offs = [u32(t + 4 + 4 * k) for k in range(n)]
-        if all(0 < x < 8192 for x in offs) and offs == sorted(offs):
+        if not (all(0 < x < 8192 for x in offs) and offs == sorted(offs)):
+            continue
+        if _tiling_ok(mcode, t):  # a chance match in the code does not parse
             return t
     # Fallback for longer headers (multi-input graphs carry per-input
     # descriptors that push the pointer past the 297-byte fixed header a
