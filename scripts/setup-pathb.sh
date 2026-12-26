@@ -392,6 +392,21 @@ edit.call("lower_il.c", [
    "      if (C_mode()) {\n        lower_c99_cast(node);\n" \
    "      } else if (is_complex_type(node->variant.operation.operands->type) || is_complex_type(new_type)) {\n" \
    "        lower_c99_complex_cast(node);\n      }  /* if */\n", 1]])
+# a member of a local class of a function template's instance is a templated entity as well: a constexpr one that cannot be constant is no error (fmt)
+edit.call("il.h", [
+  ["#define rout_is_real_template_instance(rp)                              \\\n  (((rp)",
+   "extern a_boolean nfcxx_local_to_instance(a_routine_ptr rp);\n#define rout_is_real_template_instance(rp)                              \\\n  (nfcxx_local_to_instance(rp) || ((rp)", 1]])
+edit.call("decls.c", [
+  ["a_boolean check_constexpr_routine_def_type(a_routine_ptr      rp,\n", <<~C + "a_boolean check_constexpr_routine_def_type(a_routine_ptr      rp,\n", 1]], patched: true)
+  a_boolean nfcxx_local_to_instance(a_routine_ptr rp)
+  {
+    a_type_ptr c = rp->source_corresp.is_local_to_function ? parent_class_or_null(rp) : NULL;
+    while (c != NULL && c->source_corresp.is_class_member) c = parent_class_of(c);
+    return c != NULL && c->source_corresp.enclosing_routine != NULL &&
+           rout_is_real_template_instance(c->source_corresp.enclosing_routine);
+  }
+
+C
 # GCC's nested functions in C (be/nfcxx_nested.h): a function body in a block, and the variables around it in that body
 nest = %(#include "nfcxx_nested.h"\n)
 edit.call("decls.c", [
