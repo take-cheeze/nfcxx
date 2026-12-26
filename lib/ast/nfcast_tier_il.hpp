@@ -582,6 +582,117 @@ struct IlGen {
     return n;
   }
 
+  // Gen::len_helper: `#t`, the border in the array part.
+  V len(const V& t) {
+    const TableLayout& lay = table_layout();
+    std::string l1 = L(), l2 = L(), lloop = L(), lmid = L(), lnil = L(), lval = L(), ldone = L();
+    jnz(def('w', "cnel " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.meta))) + ", 0"), bail(), l1);
+    label(l1);
+    std::string n = def('l', "loaduw " + def('l', "add " + t.r + ", " + num(lay.asize)));
+    std::string before = def('l', "sub " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.arr))) + ", 16");  // element k is at BEFORE + 16 k
+    auto tag = [&](const std::string& k) { return def('w', "loadub " + def('l', "add " + before + ", " + def('l', "mul " + k + ", 16"))); };
+    std::string res = T(), lo = T(), hi = T();
+    set(res, 'l', "copy " + n);
+    set(lo, 'l', "copy 0");
+    set(hi, 'l', "copy " + n);
+    jnz(def('w', "ceql " + n + ", 0"), ldone, l2);
+    label(l2);
+    jnz(tag(n), ldone, lloop);
+    label(lloop);  // LO is 0 or a key that has a value, HI one that has none
+    set(res, 'l', "copy " + lo);
+    std::string d = def('l', "sub " + hi + ", " + lo);
+    jnz(def('w', "cugtl " + d + ", 1"), lmid, ldone);
+    label(lmid);
+    std::string m = def('l', "add " + lo + ", " + def('l', "shr " + d + ", 1"));
+    jnz(tag(m), lval, lnil);
+    label(lnil);
+    set(hi, 'l', "copy " + m);
+    jmp(lloop);
+    label(lval);
+    set(lo, 'l', "copy " + m);
+    jmp(lloop);
+    label(ldone);
+    return vi(res);
+  }
+
+  // Gen::store_helper: the store of a number into a table. In place, after what the key had went into the undo log, when the table
+  // has no metatable, the log has room and the key is in the array part, or one past its end with room there and nothing in the
+  // hash part; else the engine's (nfcr_Ctx::tset).
+  void store_elem(const V& t, const V& k, const V& v) {
+    const TableLayout& lay = table_layout();
+    std::string bits, tag;  // the payload as a long, and the tag
+    if (v.t == Y_I) {
+      bits = v.r;
+      tag = num(T_INT);
+    } else if (v.t == Y_F) {
+      bits = def('l', "cast " + def('d', "copy " + v.r));
+      tag = num(T_FLT);
+    } else {
+      bits = v.r;
+      tag = def('l', "add " + def('l', "mul " + ext(def('w', "cnew " + v.f + ", 0")) + ", " + num(T_FLT - T_INT)) + ", " + num(T_INT));
+    }
+    std::string i = def('l', "sub " + k.r + ", 1"), l1 = L(), l2 = L(), lin = L(), lapp = L(), la1 = L(), la2 = L(), la3 = L(), lslow = L(), ldone = L();
+    std::string lna = cx(offsetof(nfcr_Ctx, logn));
+    jnz(def('w', "cnel " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.meta))) + ", 0"), lslow, l1);
+    label(l1);
+    std::string n = def('l', "loadl " + lna);
+    jnz(def('w', "csltl " + n + ", " + def('l', "loadl " + cx(offsetof(nfcr_Ctx, logcap)))), l2, lslow);
+    label(l2);
+    std::string asa = def('l', "add " + t.r + ", " + num(lay.asize));
+    std::string as = def('l', "loaduw " + asa);
+    std::string e = def('l', "add " + def('l', "loadl " + def('l', "add " + t.r + ", " + num(lay.arr))) + ", " + def('l', "mul " + i + ", 16"));
+    std::string e8 = def('l', "add " + e + ", 8");
+    std::string l = def('l', "add " + def('l', "loadl " + cx(offsetof(nfcr_Ctx, log))) + ", " + def('l', "mul " + n + ", 32"));
+    std::string n1 = def('l', "add " + n + ", 1");
+    jnz(def('w', "cultl " + i + ", " + as), lin, lapp);
+    label(lin);  // in the array part
+    put("storel " + t.r + ", " + l);
+    put("storel " + k.r + ", " + word(l, 1));
+    put("storel " + def('l', "loadub " + e) + ", " + word(l, 2));
+    put("storel " + def('l', "loadl " + e8) + ", " + word(l, 3));
+    put("storel " + n1 + ", " + lna);
+    put("storeb " + tag + ", " + e);
+    put("storel " + bits + ", " + e8);
+    jmp(ldone);
+    label(lapp);  // one past its end, with room and an empty hash part
+    jnz(def('w', "ceql " + i + ", " + as), la1, lslow);
+    label(la1);
+    jnz(def('w', "cultl " + as + ", " + def('l', "loaduw " + def('l', "add " + t.r + ", " + num(lay.acap)))), la2, lslow);
+    label(la2);
+    jnz(def('w', "loaduw " + def('l', "add " + t.r + ", " + num(lay.hused))), lslow, la3);
+    label(la3);
+    put("storel " + t.r + ", " + l);
+    put("storel " + k.r + ", " + word(l, 1));
+    put("storel " + num(kLogAppend) + ", " + word(l, 2));
+    put("storel 0, " + word(l, 3));
+    put("storel " + n1 + ", " + lna);
+    put("storeb " + tag + ", " + e);
+    put("storel " + bits + ", " + e8);
+    put("storew " + def('l', "add " + as + ", 1") + ", " + asa);
+    jmp(ldone);
+    label(lslow);
+    std::string fn = def('l', "loadl " + cx(offsetof(nfcr_Ctx, tset)));
+    jnz(def('w', "call " + fn + "(l %cx, l " + t.r + ", l " + k.r + ", l " + bits + ", l " + tag + ")"), bail(), ldone);
+    label(ldone);
+  }
+
+  // Gen::checkpoint: the live locals and the state of the loop (ST0, ST1: words after them; of the class CLS) into nfcr_Ctx::ck,
+  // and the engine empties the undo log, once it holds nfcr_Ctx::logck stores.
+  bool checkpoints() { return U.stores && inst_idx == 0 && is_osr(); }
+  void checkpoint(const std::string& st0 = std::string(), const std::string& st1 = std::string(), char scls = 'l') {
+    if (!checkpoints()) return;
+    std::string lck = L(), lgo = L();
+    jnz(def('w', "csgel " + def('l', "loadl " + cx(offsetof(nfcr_Ctx, logn))) + ", " + def('l', "loadl " + cx(offsetof(nfcr_Ctx, logck)))), lck, lgo);
+    label(lck);
+    ProtoIR& P = proto();
+    std::string ck = def('l', "loadl " + cx(offsetof(nfcr_Ctx, ck)));
+    for (int k = 0; k < P.nparams; ++k) put_word(ck, 2 * k, get_var(P.pvars[static_cast<std::size_t>(k)]));
+    if (!st0.empty()) put(std::string("store") + scls + " " + st0 + ", " + word(ck, 2 * P.nparams));
+    if (!st1.empty()) put(std::string("store") + scls + " " + st1 + ", " + word(ck, 2 * P.nparams + 1));
+    put("call " + def('l', "loadl " + cx(offsetof(nfcr_Ctx, ckpt))) + "(l %cx)");
+    label(lgo);
+  }
+
   // `v < best ? v : best` of math.min (MN) and math.max, on values of the type RT: nfct_imin and the others of Gen::mh.
   V minmax(bool mn, Ty rt, const V& a, const V& b) {
     std::string c = mn ? ncmp(false, b, a) : ncmp(false, a, b), lb = L(), lj = L();
@@ -856,8 +967,9 @@ struct IlGen {
       case IExpr::Math: return math(e);
       case IExpr::Index: {
         std::vector<V> o = operands(e->kids);
-        return index(o[0], o[1]);
+        return index(o[0], vtoi(o[1]));
       }
+      case IExpr::Len: return len(ex(e->kids[0]));
       case IExpr::Coal: {
         if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
         ex(e->kids[0]);  // a call that returns nothing: nil
@@ -1080,6 +1192,7 @@ struct IlGen {
       set(ox, 'l', "copy %e0");
       set(oc, 'l', "copy %e1");
       label(lbody);
+      checkpoint(ox, oc);  // the iteration about to run, and how many follow it
       set_var(var, vi(ox));
       loop_body(s, lend, lnext);
       label(lnext);
@@ -1099,6 +1212,7 @@ struct IlGen {
       label(ln);
       jnz(def('w', "cled %e1, " + ox), lbody, lend);
       label(lbody);
+      checkpoint(ox, std::string(), 'd');
       set_var(var, vf(ox));
       loop_body(s, lend, lnext);
       label(lnext);
@@ -1138,6 +1252,7 @@ struct IlGen {
       case IStmt::While: {
         std::string lh = L(), lb = L(), le = L();
         label(lh);
+        if (s->osr) checkpoint();  // before the test, where the interpreter goes on
         cond(s->exprs[0], lb, le);
         label(lb);
         loop_body(s, le, lh);
@@ -1148,6 +1263,7 @@ struct IlGen {
       case IStmt::Repeat: {
         std::string lb = L(), lc = L(), le = L();
         label(lb);
+        if (s->osr) checkpoint();
         loop_body(s, le, lc);
         label(lc);
         cond(s->exprs[0], le, lb);
@@ -1202,6 +1318,11 @@ struct IlGen {
       case IStmt::Break: jmp(brk.back()); break;
       case IStmt::Continue: jmp(cont.back()); break;
       case IStmt::CallStat: ex(s->exprs[0]); break;
+      case IStmt::Store: {
+        std::vector<V> o = operands(s->exprs);
+        store_elem(o[0], vtoi(o[1]), o[2]);
+        break;
+      }
     }
   }
 

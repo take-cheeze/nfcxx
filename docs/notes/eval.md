@@ -44,7 +44,10 @@ Finding the driver, hashing a source, the per-user cache directory, running the 
    does not compile.
 4. `dlopen(RTLD_NOW | RTLD_LOCAL)` once per distinct source per engine; handles stay open until the destructor
    `dlclose`s them. `nfceval_entry` is looked up with `dlsym`.
-5. Bound functions are called through `R (*thunk)(void* state, A...)` pointers with the argument types spelled in the
+5. An engine remembers the hash of each snippet by its text and result type until a binding's declaration, the prelude, a flag, the
+   driver or the route changes, so a further `eval` of a loaded snippet neither writes the source nor hashes it (50 thousand
+   instructions of the 53 thousand that such an `eval` of `x * 2 + 1` took). Binding another object of the same type keeps it.
+6. Bound functions are called through `R (*thunk)(void* state, A...)` pointers with the argument types spelled in the
    source; the host side of the thunk calls the stored callable (a heap copy kept by the engine).
 
 Type names come from `__PRETTY_FUNCTION__` (`T = ...`), which the front end prints in GCC form, for example
@@ -89,6 +92,7 @@ snippet. `bind(name, obj, "spelling")` and `eval<R>(code, "spelling")` override 
 | flags | `add_flag("-I...")`, `-D...`, ... | none |
 | compile timeout | `set_compile_timeout(seconds)`, 0 disables | 300 s, the compiler's process group is killed |
 | route | `set_route(Engine::Route::jit)`, env `NFCEVAL_JIT=pathb` | `shared_object` (`nfcxx -shared` + `dlopen`) |
+| adaptive jit | `set_jit_adapt(period, size)`, env `NFCEVAL_JIT_ADAPT=1` (or `=PERIOD`, `=PERIOD,SIZE`) | off; 1000 and 64 when on ("Adaptive") |
 | the JIT's library | `set_jit_lib`, env `NFCEVAL_JIT_LIB`, `-DNFCEVAL_JIT_DEFAULT_LIB="path"`, `<repo>/build/pathb-jit/libpathb-jit.so`, `libpathb-jit.so` | in that order; `-DNFCEVAL_JIT_STATIC` links it instead |
 
 `#include "x.hpp"` in a prelude is resolved against the generated file's directory (the cache) and the `-I` flags,
@@ -171,12 +175,12 @@ The route needs a Path B host (the snippet is Path B's code; the gcc backend's e
 x86-64, arm64 or riscv64. `tests/eval/run.sh` runs the whole host test on it for the Path B backend.
 
 **Cost** (`tests/eval/bench.cpp`, Path B host, x86-64, 4 cores). "Warm" is a new process with the cache filled; "per eval" a further
-`eval` of a loaded snippet (generating and hashing the source dominates it on both routes).
+`eval` of a loaded snippet (3.6 us while each one generated and hashed the source, see "Mechanism").
 
 | | `x * 2 + 1` | `std::string`, `throw` and `catch` | per eval |
 |---|---|---|---|
-| shared object, cold | 1.2 s | 1.4 s | 3.6 us |
-| jit, cold | 1.1 s | 1.2 s | 3.6 us |
+| shared object, cold | 1.2 s | 1.4 s | 0.39 us |
+| jit, cold | 1.1 s | 1.2 s | 0.25 us |
 | shared object, warm | 0.1 ms | 0.1 ms | |
 | jit, warm | 0.5 ms | 0.3 ms | |
 | jit, the IL cached and the code not (28 functions compiled) | 1.1 ms | 1.6 ms | |
@@ -185,6 +189,88 @@ x86-64, arm64 or riscv64. `tests/eval/run.sh` runs the whole host test on it for
 
 Cold, the front end dominates both routes, and the jit route saves the back end's tail (the code generator, the assembler and the link).
 The cold time it could win needs the front end in process, or a cheaper one.
+
+## Adaptive
+
+`eng.set_jit_adapt()` (or `NFCEVAL_JIT_ADAPT=1`; off by default) makes the jit route use what pathb-jit can do after the link
+([pathb-jit.md](pathb-jit.md), "Profile" and "A hot function again"): the snippets loaded from then on count the entries of their functions and the
+rounds of their loops, and a function that reaches `period` (1000) is compiled again by `pathb_jit_tier`, with the functions of up to `size`
+(64) instructions that it calls inlined and, where a call through a pointer had one callee so far, a test for that callee and its code.
+`jit_tiered()` counts the functions compiled again.
+
+**What there is to gain** was measured first, on the IL of six snippets (`tests/eval/bench_adapt.cpp`: a loop of `n` rounds in each, a bound
+`long n`). Path B inlines before it writes the IL, so a snippet's own small functions are gone when the JIT sees it: the functions of the
+prelude, lambdas, the members of `std::vector`, and `nfceval_body` itself, which is inside `nfceval_entry`. What is left to inline is what
+Path B cannot see through: a call through a pointer. Million instructions of one `eval` with `n` = 100000 (callgrind), and its time (us, the
+best of 7 runs of 200 on a busy machine; the instructions are the measure):
+
+| snippet | as it is | adaptive | us | us, adaptive |
+|---|---:|---:|---:|---:|
+| `helpers`: two small functions of the prelude in the loop | 1.204 | 1.204 | 81 | 84 |
+| `kernel`: a loop without calls | 35.87 | 35.97 | 3020 | 2880 |
+| `fnptr`: a function pointer from a table | 1.404 | 1.204 | 100 | 44 |
+| `virtual`: a virtual function | 2.204 | 1.904 | 114 | 66 |
+| `function`: a `std::function` | 5.004 | 3.004 | 336 | 199 |
+| `vector`: two `std::vector<long>` | 4.206 | 4.206 | 292 | 292 |
+
+So it pays for a snippet that runs long, or often, and calls through a function pointer, a virtual function or a `std::function` (a seventh to
+two fifths of the instructions, and more of the time: the processor no longer waits for the call's target), and for nothing else. That is
+why it is opt-in. What it costs:
+
+- until a function is hot it counts: six instructions at each entry and one to three in each round of a loop, and six at each call through a
+  pointer (`fnptr`'s and `function`'s loops take twice the instructions until then, `kernel`'s a tenth more);
+- each exported function is reached through a slot, two instructions more at a call (`function`: 14% more instructions before it is compiled
+  again);
+- compiling a function again takes 0.1 to 0.5 ms, once, in the thread that runs it, whether or not anything was inlined (`vector`: 11 functions, nothing gained);
+- loading a snippet takes a quarter longer when its code is not in the cache (the two snippets of `bench.cpp`: 3.1 ms for 2.5), and about the same when it is.
+
+A function is not replaced while it runs (pathb-jit.md): a snippet whose one `eval` is one long loop gets new code at the next `eval`.
+
+**How.** `lib/eval/nfceval_jit.hpp` asks the library for slots and the profile before the snippet's unit is added, and its `hot` callback
+calls `pathb_jit_tier`. Two things had to change in what the library is given, both only in this mode:
+
+- *Every function of the IL is exported* (`jit::export_all`, on the text). The library gives slots, and new code, to exported functions only,
+  and a snippet's own functions are `static`. A context has one unit, so the names clash with nothing.
+- *`nfceval_body` is `noinline`* in the generated source (so the source, the IL and their keys are other ones than without the mode). Inside
+  `nfceval_entry` all of the snippet is under the `try`, and `pathb_jit_tier` inlines nothing at a call that a landing pad follows. For the
+  same reason a call in a snippet's own `try`, or one made while an object with a destructor lives, stays a call.
+
+`nfceval_entry` itself is never compiled again: it runs once for each `eval`, and its new code would only lack the count.
+
+- **Threads.** The library calls `hot` in the thread that runs the code. An engine is for one thread at a time, but a snippet may start
+  threads or leave a pointer to one of its functions in the host, so each snippet has a lock for the calls on its context; a thread that
+  finds it taken asks again after another `period`. The snippet's `errno` is kept over the compile. `tests/eval/host.cpp` makes one function hot in two threads at once.
+- **Caches.** The IL has another key (the source differs), and the library's code cache has the settings in its key. The code that
+  `pathb_jit_tier` makes is not cached: a new process counts again.
+- **`forget`** frees the context with all that was compiled again; the functions stay counted in `jit_tiered()`.
+- **Exceptions** pass through the new code as through the old (its unwind tables are registered): thrown by an inlined callee, by a bound
+  host function, caught in the snippet or passed on as `RuntimeError` (`tests/eval/host.cpp`).
+- **Another snippet's function.** Each snippet is a context of its own with its own copy of the prelude's functions, so a function is
+  counted and compiled again for each snippet that has it, and nothing is replaced across snippets (see "Redefining a function").
+- **An older `libpathb-jit.so`** without `pathb_jit_slots`, `pathb_jit_profile`, `pathb_jit_tier` and `pathb_jit_tier_stats` loads as
+  before; the mode then does nothing but keep `nfceval_body` out of line.
+
+`tests/eval/run.sh` runs the whole host test once more with `NFCEVAL_JIT_ADAPT=1`.
+
+## Redefining a function
+
+Not there. A read-eval-print loop wants `f` defined again and the snippets that were evaluated before to call the new `f`;
+`pathb_jit_update` does exactly that within one context. nfceval has one context for each snippet, and the prelude, which is the only place
+for a function that several snippets see, is text that every snippet compiles again: a second definition of `f` in it is an error of the
+front end, and each snippet calls its own copy. What one shared context would take:
+
+1. *Definitions apart from snippets*: a `define(declaration, definition)` that compiles the definition once as a unit of its own
+   (`pathb_jit_update`, with slots) and gives the snippets only the declaration. A second `define` of the name is new code for the slot,
+   and every snippet calls it from then on. Today's prelude cannot serve: with one context a variable at namespace scope in it would be a
+   second definition of data in the second snippet, which the library refuses, and a `static` one would still be one for each snippet.
+2. *An entry name for each snippet* (`nfceval_entry` with the source's hash): in one context a second unit's `nfceval_entry` is new code
+   for the first one's.
+3. *`forget` and `set_max_loaded`* become `pathb_jit_remove`, which refuses a unit while a later unit names something that it exports. The
+   template instances and inline functions of a snippet (`std::vector<long>`'s members) are weak definitions that later snippets use, so
+   an early snippet could almost never go. The library would have to keep a unit's weak definitions to itself on request.
+4. *Nothing checks* that the new definition has the declaration that the old snippets were compiled with (a parameter, a class's layout).
+
+That is another engine beside the present one rather than a mode of it, so it was left alone.
 
 ## Releasing snippets
 
@@ -231,6 +317,7 @@ Do not share a writable cache between users.
   clash with names from the prelude or headers.
 - The generated source contains no host addresses, but behaviour depends on the host objects' layout being the
   same as in the snippet's view of the type (same header); keep the declarations in one header.
+- A function cannot be defined again for the snippets that were evaluated before ("Redefining a function").
 - Compile cost: each new source runs the whole nfcxx pipeline (seconds per snippet with the libstdc++ headers); the cache makes repeats free. Pre-warm by evaluating once, or keep a directory of shared objects.
 - `alignas` and `std::make_shared`/atomics in the library header are avoided on purpose: cproc rejects `aligned`
   attributes on locals and has no `__atomic_thread_fence`, so the library uses `operator new` and a

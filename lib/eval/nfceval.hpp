@@ -119,6 +119,13 @@ class Engine {
   // The jit route: the library to dlopen (else $NFCEVAL_JIT_LIB, -DNFCEVAL_JIT_DEFAULT_LIB, <repo>/build/pathb-jit/
   // libpathb-jit.so, "libpathb-jit.so"; the first one loaded serves the whole process).
   Engine& set_jit_lib(std::string path);
+  // The jit route, adaptive (off by default; docs/notes/eval.md, "Adaptive"): the snippets loaded from now on count the entries of their
+  // functions and the rounds of their loops, and a function that reaches PERIOD is compiled again, with the functions of up to SIZE
+  // instructions that it calls inlined and a test for the one callee of a call through a pointer. It pays for snippets that run long
+  // or often and call through pointers (a function pointer, a virtual function, std::function); the others only pay for the counts.
+  // PERIOD 0 turns it off. The environment's NFCEVAL_JIT_ADAPT=1 (or =PERIOD or =PERIOD,SIZE) is the default. A library without
+  // pathb_jit_tier compiles the snippets as without it.
+  Engine& set_jit_adapt(unsigned period = 1000, unsigned size = 64);
 
   // ---- bindings ------------------------------------------------------------------------------
   // The snippet sees `T& name` (`const T& name` for a const object) referring to obj itself. T is
@@ -210,6 +217,8 @@ class Engine {
   // The jit route: functions of this engine's snippets taken from the code cache, and compiled, so far.
   unsigned long jit_cached() const;
   unsigned long jit_compiled() const;
+  // The adaptive mode: functions of this engine's snippets compiled again so far.
+  unsigned long jit_tiered() const;
   const std::string& cache_dir() const;
 
  private:

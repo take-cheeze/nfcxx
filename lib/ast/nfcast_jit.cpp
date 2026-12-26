@@ -7,7 +7,8 @@
 // takes a float limit as the interpreter clips it, and a loop with a float start or step is a float loop), break, and locals. Integer arithmetic wraps as the interpreter's does, and the bitwise operators never fail. The one
 // operation that can fail is integer `//` or `%` by zero, and the table operations of the array part (table elements, see "Table
 // elements" in the notes): the code then stops, writes its locals back, and the interpreter runs the unit the operation is in (the
-// deopt, see run()); a zero divisor raises its error there, a table operation goes on. A call of a Lua function ("The calls" in the
+// deopt, see run()); a zero divisor raises its error there, a table operation goes on. Table constructors, table locals and fields
+// with constant names are compiled too ("Tables made in the loop", "Fields"). A call of a Lua function ("The calls" in the
 // notes) is made by the interpreter's own call path through a helper, once: a result of another kind, or the callee's error, leaves the
 // code, and the interpreter finishes the iteration (see Code::Site, CALL). Everything else outside the subset makes compile() refuse the loop.
 //
@@ -19,9 +20,9 @@
 // Registers. The machine code has one 64-bit word per local (and per hidden variable of a for loop) in an array REGS, whose address
 // is in RBX (callee-saved, pushed at the entry). RAX, RCX and RDX are scratch; a binary operation of two compound operands evaluates
 // its left operand, pushes it, evaluates the right one, and pops the left one into RAX (a constant or a local operand is read directly,
-// with no push). There is no memory but REGS, and no allocation. The calls are to the interpreter's own functions, through the
-// addresses of the wrappers below (jit_pow, jit_fmod, jit_fidiv, the comparisons of an integer with a float, jit_eq, jit_forlimit):
-// the code keeps no value in a caller-saved register across them, and the stack is aligned for each. Otherwise the code has no side
+// with no push). There is no memory but REGS, the tables, and the frame slots of the table locals. The calls are to the interpreter's own functions, through the
+// addresses of the wrappers below (jit_pow, jit_fmod, jit_fidiv, the comparisons of an integer with a float, jit_eq, jit_forlimit,
+// and the helpers that allocate: jit_store_helper, jit_setfield_helper, jit_table_helper): the code keeps no value in a caller-saved register across them, and the stack is aligned for each. Otherwise the code has no side
 // effects: whatever the entry guard does not cover cannot be observed before the loop ends.
 //
 // Register allocation. The four most referenced words (weighted by loop depth) live in R12-R15 for the whole loop instead of in
@@ -30,7 +31,8 @@
 // other exit: no operation can fail except the zero divisor, which deopts. So the frame sees the words only at entry and at that write-back.
 // The code is generated twice: once with every word in memory to count the references, then with the allocation.
 //
-// Tables. A live-in table (a local the loop indexes) is a register with its Table* word. A table element is read or written in the array
+// Tables. A table local (a live-in, or one the loop declares) is a register with its Table* word, and its frame slot holds the table
+// at all times: the collector reads the frame, never the registers. A table element is read or written in the array
 // part, at offsets of the Table and its Values taken from the interpreter's own layout (table_offsets, value_layout_ok); every other
 // access is a deopt, and the interpreter goes on with the unit it is in (see run()). The code keeps no table field in a register: it reads
 // arr and asize at each access.
@@ -140,7 +142,9 @@ static bool peeks_ok(const Frame& f, const Code& c) {
       const Value& t = f.base[p.slot];
       if (t.t == T_TAB && t.tab()->asize > 0) e = &t.tab()->arr[0];
     }
-    if (e && e->is_number() && (e->t == T_FLT) != p.flt) return false;
+    if (!e) continue;
+    if (p.tab ? e->is_number() : e->t == T_TAB) return false;  // tables where numbers were read, or numbers where tables were
+    if (!p.tab && e->is_number() && (e->t == T_FLT) != p.flt) return false;
   }
   return true;
 }
@@ -153,11 +157,24 @@ static bool peeks_ok(const Frame& f, const Code& c) {
 // miss. A count run keeps to the one version, whose bytes it accounts for.
 constexpr std::size_t kMaxVersions = 4;
 
+// A version made when a node of the loop had not settled (Code::traps) is stale once that node has: the code would leave at it
+// again, and a version made now has the access compiled. A stale version is not entered again, and it is kept (an activation
+// further up the stack may be running it), so the versions of a loop, stale ones included, are at most kMaxStaleVersions.
+constexpr std::size_t kMaxStaleVersions = 16;
+static bool stale(const Code& c) {
+  for (Node* n : c.traps)
+    if (jit_current(n) != n) return true;
+  return false;
+}
+
 bool entry_ok(const Frame& f, const Code& c) {
   c.active = nullptr;
   const Code* loose = nullptr;  // a version whose guard holds, the elements aside
+  std::size_t live = 0;
   for (std::size_t k = 0; k <= c.versions.size(); ++k) {
     const Code& v = k == 0 ? c : *c.versions[k - 1];
+    if (stale(v)) continue;
+    ++live;
     if (!guard_ok(f, v)) continue;
     if (peeks_ok(f, v)) {
       c.active = &v;
@@ -167,7 +184,7 @@ bool entry_ok(const Frame& f, const Code& c) {
   }
   // A new version, when one can be made for this frame: the same slots hold numbers and tables as in the first version (a nil or a
   // string in a number's slot is the interpreter's), and what else its guard asks holds.
-  bool can = c.loop && !count::enabled() && c.versions.size() + 1 < kMaxVersions && c.version_failures < 2 && rest_ok(f, c);
+  bool can = c.loop && !count::enabled() && live < kMaxVersions && c.versions.size() < kMaxStaleVersions && c.version_failures < 2 && rest_ok(f, c);
   for (std::size_t k = 0; can && k < c.in_slots.size(); ++k) {
     Tag t = f.base[c.in_slots[k]].t;
     can = c.reg_tab[static_cast<std::size_t>(c.in_regs[k])] ? t == T_TAB : t == T_INT || t == T_FLT;
@@ -198,6 +215,9 @@ struct JitCtx {
   std::exception_ptr err;
   Value cached;
   std::int64_t* gc_flag = nullptr;  // the word of REGS the code tests at its loop edges (Code::gc_word), or null: see "Safe points"
+  // A slot of the interpreter's stack (a root of the collector) that holds the table the code made last (Code::tmp_root), or null:
+  // a table made by a constructor is there from the moment it exists, whatever the code does with it next.
+  Value* troot = nullptr;
 };
 
 // Safe points (docs/notes/ast.md, "JIT", "Allocation and safe points"). The collector runs only at safe points, and an allocation
@@ -339,6 +359,19 @@ int run(Frame& f, const Code& first, TierLoopState& st, std::uint64_t& bailouts)
   }
   JitCtx ctx{&f, nullptr, Value()};
   if (c.ctx_reg >= 0) R[c.ctx_reg] = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(&ctx));
+  if (c.base_reg >= 0) R[c.base_reg] = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(f.base));
+  // The root of the tables the code makes: one slot above the frame's, for as long as the code runs (the callees' frames and the
+  // units the interpreter runs start above it, and an error that leaves run() gives it back).
+  struct Root {
+    State& S;
+    Value* saved;
+    ~Root() { S.top = saved; }
+  } root{*f.S, f.S->top};
+  if (c.tmp_root) {
+    if (f.S->top + 2 >= f.S->stack_end) f.S->rt_error("stack overflow");
+    ctx.troot = f.S->top;
+    *f.S->top++ = Value();
+  }
   if (c.gc_word >= 0) {
     ctx.gc_flag = &R[c.gc_word];
     gc_mark(&ctx);  // (with State::gc_stress: every edge is a safe point that collects)
@@ -390,9 +423,9 @@ int run(Frame& f, const Code& first, TierLoopState& st, std::uint64_t& bailouts)
     if (ctx.err) std::rethrow_exception(ctx.err);
     if (s.kind == Code::Site::CALL) return finish_call(f, c, s, ctx, R, st);  // a result of another kind: the interpreter goes on from here
     if (s.kind == Code::Site::SAFEPOINT) {
-      // A loop edge at which a safe point may collect. The frame holds every collectable value of the loop (its tables are live-ins,
-      // which the code never assigns; its other words are numbers), and the locals were written back above for the one error a safe
-      // point raises ("not enough memory", under State::memory_limit), which leaves the loop here as it leaves the interpreter's.
+      // A loop edge at which a safe point may collect. The frame holds every collectable value of the loop (each table local is
+      // written to its slot when it is assigned: Gen::frame_store; the other words are numbers, or addresses of tables that no
+      // statement reads again), and the locals were written back above for the one error a safe point raises ("not enough memory", under State::memory_limit), which leaves the loop here as it leaves the interpreter's.
       *ctx.gc_flag = 0;
       ++f.S->stats.jit_safepoints;
       safepoint(*f.S);
@@ -400,7 +433,8 @@ int run(Frame& f, const Code& first, TierLoopState& st, std::uint64_t& bailouts)
       entry = s.entry;
       continue;
     }
-    ++bailouts;
+    // (a node that had not settled is not a bailout: the loop is not given up for it, and its next version has the node compiled)
+    if (!s.cold) ++bailouts;
     if (s.kind == Code::Site::FINISH) return finish_call(f, c, s, ctx, R, st);
     if (c.count_rec && (s.redo_lb || s.redo_sb)) count_redo(c, s.line, s.redo_lb, s.redo_sb);
     if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
@@ -491,6 +525,53 @@ std::int64_t jit_store_helper(JitCtx* c, Table* t, std::int64_t key, std::int64_
   gc_mark(c);
   return 0;
 }
+// A table constructor (docs/notes/ast.md, "Tables made in the loop"): the table of the constructor node CTOR with the N values
+// in VALS, built as the interpreter builds it (jit_table_build: the same allocation and stores, in the same order). The kind of
+// value K is the nibble K of KINDS, a Tag: an integer, a float (its bits), a table (its address), or nil, false, true. The table is
+// in the context's root before the helper returns. Null when the allocation raised an error (in the context).
+constexpr int kMaxCtorItems = 16;
+Table* jit_table_helper(JitCtx* c, Node* ctor, const std::int64_t* vals, std::int64_t n, std::int64_t kinds) {
+  State& S = *c->f->S;
+  try {
+    alignas(Value) unsigned char raw[kMaxCtorItems * sizeof(Value)];  // (only the first N are made)
+    Value* av = reinterpret_cast<Value*>(raw);
+    for (std::int64_t k = 0; k < n; ++k) {
+      Value* e = new (av + k) Value();
+      e->t = static_cast<Tag>((kinds >> (4 * k)) & 15);
+      e->i = e->t >= T_INT ? vals[k] : 0;
+    }
+    Table* t = jit_table_build(S, ctor, av);
+    if (c->troot) *c->troot = Value::table(t);
+    gc_mark(c);
+    return t;
+  } catch (...) {
+    c->err = std::current_exception();
+    return nullptr;
+  }
+}
+// The value of the field NAME (an interned string) of T in its hash part, or null when the table has no such key: the lookup of
+// the interpreter's FieldTab and SetFieldTab when their cached node is not the field's.
+Value* jit_field_addr(Table* t, String* name) {
+  long i = t->find_str(name);
+  return i < 0 ? nullptr : &t->nodes[i].val;
+}
+// A store `t.name = v` to a table without a metatable whose field is absent or nil: the interpreter's own (SetFieldTab calls
+// set_str). V is its tag and payload. It may allocate (see jit_store_helper). 1 when the allocation raised an error.
+std::int64_t jit_setfield_helper(JitCtx* c, Table* t, String* name, std::int64_t tag, std::int64_t payload) {
+  State& S = *c->f->S;
+  try {
+    Value v;
+    v.t = static_cast<Tag>(tag);
+    v.i = payload;
+    t->set_str(S, name, v);
+  } catch (...) {
+    c->err = std::current_exception();
+    return 1;
+  }
+  ++S.stats.jit_grows;
+  gc_mark(c);
+  return 0;
+}
 // `#t` of a table without a metatable whose array part ends in a nil: the interpreter's border.
 std::int64_t jit_tab_len(const Table* t) { return t->length(); }
 
@@ -509,7 +590,7 @@ using x86::xmm;
 
 // The instructions of the code, by their AT&T names (looked up once): the bytes come from the assembler's encoder.
 struct Insns {
-  x86::Mnemonic addl{"addl"}, addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
+  x86::Mnemonic addl{"addl"}, addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpb{"cmpb"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
       cvtsi2sdq{"cvtsi2sdq"}, cvttsd2siq{"cvttsd2siq"}, cmovlq{"cmovlq"}, cmovgq{"cmovgq"}, maxsd{"maxsd"}, minsd{"minsd"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
       movl{"movl"}, movq{"movq"}, movzbl{"movzbl"}, mulsd{"mulsd"}, negq{"negq"}, notq{"notq"}, orq{"orq"}, pop{"popq"}, push{"pushq"},
       ret{"ret"}, sarq{"sarq"}, shlq{"shlq"}, shrq{"shrq"}, sqrtsd{"sqrtsd"}, subq{"subq"}, subsd{"subsd"}, testl{"testl"}, testq{"testq"},
@@ -689,6 +770,13 @@ class Asm {
   void cmp32_mem_imm0(int base, std::int32_t disp) { put(in.cmpl, {imm(0), mem(base, disp)}); }  // cmp dword [base+disp], 0
   void inc32_mem(int base, std::int32_t disp) { put(in.addl, {imm(1), mem(base, disp)}); }  // add dword [base+disp], 1
   void cmp_rr(int x, int y) { put(in.cmpq, {r64(y), r64(x)}); }  // flags of X - Y (64-bit)
+  // ---- fields (the hash part's nodes) and the frame's slots
+  void cmp32_mem_imm(int base, std::int32_t disp, std::int32_t v) { put(in.cmpl, {imm(v), mem(base, disp)}); }  // flags of dword [base+disp] - v
+  void cmp8_mem_imm(int base, std::int32_t disp, std::uint8_t v) { put(in.cmpb, {imm(static_cast<std::int8_t>(v)), mem(base, disp)}); }  // flags of byte [base+disp] - v
+  void cmp_r64_mem(int reg, int base, std::int32_t disp) { put(in.cmpq, {mem(base, disp), r64(reg)}); }  // flags of r64 - qword [base+disp]
+  void add_r_imm32(int r, std::int32_t v) { put(in.addq, {imm(v), r64(r)}); }  // r += v (64-bit)
+  void load_rsp(int reg, int k) { put(in.movq, {mem(RSP, 8 * k), r64(reg)}); }  // mov r64, [rsp + 8 * k]: a value pushed, left where it is
+  void test_rr(int x) { put(in.testq, {r64(x), r64(x)}); }
   void add_rr(int dst, int src) { put(in.addq, {r64(src), r64(dst)}); }  // dst += src (64-bit)
   void sub_r_imm8(int r, std::uint8_t v) { put(in.subq, {imm(static_cast<std::int8_t>(v)), r64(r)}); }  // r -= imm8 (64-bit)
   void shl_r_imm8(int r, std::uint8_t v) { put(in.shlq, {imm(v), r64(r)}); }  // r <<= imm8 (64-bit)
@@ -884,14 +972,14 @@ class Asm {
 // (Table derives from GCObject and both hold fields, so it is not standard layout: its offsets are taken from the address of each field
 // in a table's memory, which is only named here, never read.)
 struct TableOffsets {
-  std::int32_t arr, asize, meta, absent, acap, hused;
+  std::int32_t arr, asize, meta, absent, acap, hused, nodes, hcap;
 };
 static TableOffsets table_offsets() {
   alignas(Table) static unsigned char mem[sizeof(Table)];
   Table* t = reinterpret_cast<Table*>(mem);
   const unsigned char* base = mem;
   auto at = [base](const void* p) { return static_cast<std::int32_t>(static_cast<const unsigned char*>(p) - base); };
-  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent), at(&t->acap), at(&t->hused)};
+  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent), at(&t->acap), at(&t->hused), at(&t->nodes), at(&t->hcap)};
 }
 static const TableOffsets kTableOff = table_offsets();
 // The same for the frame's extra arguments (a named vararg read, K_VAINDEX): Frame::va and Frame::nva. The run's context (JitCtx) has
@@ -916,7 +1004,12 @@ static bool value_layout_ok() {
   const unsigned char* base = mem;
   const unsigned char* tag = reinterpret_cast<const unsigned char*>(&v->t);
   const unsigned char* pay = reinterpret_cast<const unsigned char*>(&v->i);
-  return sizeof(Value) == 16 && tag == base && pay == base + 8 && sizeof(Tag) == 1;
+  // A node of the hash part: the key, then the value (the fields are read at these offsets).
+  alignas(TNode) static unsigned char nmem[sizeof(TNode)];
+  TNode* nd = reinterpret_cast<TNode*>(nmem);
+  bool node_ok = sizeof(TNode) == 32 && reinterpret_cast<const unsigned char*>(&nd->key) == nmem &&
+                 reinterpret_cast<const unsigned char*>(&nd->val) == nmem + 16;
+  return sizeof(Value) == 16 && tag == base && pay == base + 8 && sizeof(Tag) == 1 && node_ok;
 }
 
 // The type of a register or a value: an integer, or a float (the bits in the word).
@@ -1195,7 +1288,7 @@ struct Gen {
   // its own, and reg_of then maps the slot to it: a name in the text refers to the latest declaration before it.
   int declare_reg(int slot, int ty) {
     auto it = reg_of.find(slot);
-    if (it != reg_of.end() && (flt[static_cast<std::size_t>(it->second)] != 0) == (ty == TY_FLT)) return it->second;
+    if (it != reg_of.end() && !is_tab(it->second) && (flt[static_cast<std::size_t>(it->second)] != 0) == (ty == TY_FLT)) return it->second;
     int r = new_reg(ty == TY_FLT);
     reg_of[slot] = r;
     return r;
@@ -1235,11 +1328,12 @@ struct Gen {
   void collect(Node* n) {
     if (!n) return;
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     if (v.kind == TierView::K_DECL || v.kind == TierView::K_FOR)
       for (int s : v.slots) declared.insert(s);
     if (v.kind == TierView::K_BIND) declared.insert(v.slot);  // a hidden slot: a local of the loop, declared where it is bound
     if (v.kind == TierView::K_SETINDEX || v.kind == TierView::K_CALL) may_alloc = true;  // (a math operation too: it does no harm)
+    if (v.kind == K_TABLE || v.kind == K_SETFIELD) may_alloc = true;
     for (Node* k : v.kids) collect(k);
     for (Node* k : v.blocks) collect(k);
     collect(v.els);
@@ -1251,7 +1345,7 @@ struct Gen {
   int expr(Node* n, int expect = TY_NONE) {
     if (!n) return failt("an expression that is missing");
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     switch (v.kind) {
       case TierView::K_CONST:
         if (v.k.t == T_INT) {
@@ -1282,7 +1376,7 @@ struct Gen {
         return failt("a link of a safe navigation chain");
       case TierView::K_COALESCE: {  // `x ?? y`: x unless it is nil
         TierView lv;
-        tier_view(v.kids[0], lv);
+        jit_view(v.kids[0], lv);
         // A table element or a vararg can be nil: then the value is y, of the same kind.
         if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], expect == TY_FLT, v.kids[1]);
         // Anything else the code computes is a number, which is never nil: y is not evaluated. (A call whose result is nil is not
@@ -1300,6 +1394,12 @@ struct Gen {
         return index_value(n, expect == TY_FLT);
       case TierView::K_INDEX:
         return index_value(n, false);
+      case TierView::K_FIELD:
+        return field_value(n, expect == TY_FLT, false);
+      case K_COLD:  // (the value is never used: see cold_site)
+        if (!cold_site(n)) return TY_NONE;
+        a.mov_imm(RAX, 0);
+        return expect == TY_FLT ? TY_FLT : TY_INT;
       case TierView::K_ARITH:
         return arith(v);
       case TierView::K_UNARY: {
@@ -1361,15 +1461,493 @@ struct Gen {
   // (whose truth the interpreter gives back) or stored into a table (whose element takes the tag and payload of the value).
 
   // The register of the table that the expression N names: a live-in local of the loop (the guard checks it is a table at entry).
+  // Or a table the loop reads from another one (`ps[i].x`, `grid[i][j]`): its address goes to a word of its own, which is read back
+  // for this one operation. No script code runs and no safe point is passed between the two (a key or a stored value is a number
+  // expression without a call), and the table is an element of one the frame holds, so the word is dead before anything collects.
   int table_of(Node* n) {
     TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_LOCAL || v.flag) return fail_r("an indexed value that is not a table local (a field, a call, an upvalue)");
-    if (declared.count(v.slot)) return fail_r("a table declared in the loop");
+    jit_view(n, v);
+    if (v.kind == K_COLD) return cold_site(n) ? new_reg_of_kind(2) : -1;  // (a word that is never read)
+    if (v.kind == TierView::K_INDEX || v.kind == TierView::K_FIELD) {
+      if (!is_tab_expr(n)) return fail_r("an indexed value that is not a table");
+      TabInfo ti;
+      if (!tab_expr(n, ti)) return -1;
+      int w = new_reg_of_kind(2);
+      a.store(w, RAX);
+      return w;
+    }
+    if (v.kind != TierView::K_LOCAL || v.flag) return fail_r("an indexed value that is not a table local (a call, an upvalue)");
     int r = slot_reg(v.slot, false);
     if (r < 0) return -1;
     if (!is_tab(r)) return fail_r("an indexed value that is not a table");
     return r;
+  }
+
+  // ---- cold code (docs/notes/ast.md, "Cold code") ---------------------------------------------------------------------------------
+  // A table access whose node has not settled (K_COLD: in a branch the loop has not taken yet, mostly) is not compiled: the code
+  // leaves there for the rest of the iteration (a FINISH site, at the start of the statement: nothing of it has taken effect), the
+  // interpreter runs the statement, the node settles and is replaced, and the next takeover makes a version with the access in it
+  // (Code::traps, entry_ok). What is generated after the jump never runs; it is generated so that the rest of the loop is.
+  std::vector<Node*> traps;
+  bool cold_site(Node* n) {
+    if (count::enabled()) return fail("a table access that has not settled, in a count run");
+    int k = finish_site();  // (a site of its own: it is not counted as a bailout)
+    if (!k) return false;
+    sites[static_cast<std::size_t>(k - 1)].cold = true;
+    traps.push_back(n);
+    deopt_jump(-1, k);
+    return true;
+  }
+
+  // ---- tables as values (docs/notes/ast.md, "Tables made in the loop") ----------------------------------------------------------
+  // A table is the value of a constructor, of a table local, or of an element or a field of a table that holds tables. The code
+  // has it as an address in RAX for the one operation that takes it: a declaration or an assignment of a table local, which writes
+  // it to the local's frame slot at once (frame_store), a store into a table, or a table operation on it. So at a safe point, and
+  // at every call that runs script code, each table the code can still use is in a frame slot or inside a table that one holds.
+  //
+  // What is known of a table when the loop is compiled, for the kinds its elements and fields are read as: a table of the same
+  // place in the frame now (SAMPLE: the live-in's value, the first element of the table it is read from, never kept after the
+  // compile), or the kind of the items of its constructor (EKIND).
+  // A table of a constructor has more: the kind of each positional item (POS) and of each keyed one (FIELDS), and a table built
+  // from the same constructor when the loop is compiled (SHAPE), which says at which nodes of the hash part the keys are.
+  enum { TY_TAB = 2 };  // (a kind for these guesses only: the item is a table)
+  struct TabInfo {
+    const Table* sample = nullptr;
+    int ekind = TY_NONE;
+    std::vector<int> pos;
+    std::vector<std::pair<String*, int>> fields;
+    const Table* shape = nullptr;
+  };
+  static int kind_of_value(const Value& e) { return e.t == T_INT ? TY_INT : e.t == T_FLT ? TY_FLT : e.t == T_TAB ? TY_TAB : TY_NONE; }
+  // What is known of the table local N when the loop declares it (else null).
+  const TabInfo* info_of(Node* n) const {
+    TierView v;
+    jit_view(n, v);
+    if (v.kind != TierView::K_LOCAL || v.flag || !declared.count(v.slot) || !seen.count(v.slot)) return nullptr;
+    auto it = reg_of.find(v.slot);
+    if (it == reg_of.end()) return nullptr;
+    auto ti = tinfo.find(it->second);
+    return ti == tinfo.end() ? nullptr : &ti->second;
+  }
+  // The integer a key node is when it is a constant, else 0.
+  static std::int64_t const_key(Node* key) {
+    if (!key) return 0;
+    TierView kv;
+    jit_view(key, kv);
+    return kv.kind == TierView::K_CONST && kv.k.t == T_INT ? kv.k.i : 0;
+  }
+  // The kind the element at KEY of the table T is expected to have: TY_INT, TY_FLT, TY_TAB, or TY_NONE when nothing is known.
+  int known_elem(Node* t, Node* key) const {
+    std::int64_t k = const_key(key);
+    if (const Table* st = sample_of(t)) {
+      if (st->asize == 0) return TY_NONE;
+      return kind_of_value(st->arr[k >= 1 && k <= static_cast<std::int64_t>(st->asize) ? k - 1 : 0]);
+    }
+    if (const TabInfo* ti = info_of(t)) {
+      if (k >= 1 && k <= static_cast<std::int64_t>(ti->pos.size())) return ti->pos[static_cast<std::size_t>(k - 1)];
+      return ti->ekind;
+    }
+    return TY_NONE;
+  }
+  int known_field(Node* t, String* name) const {
+    if (const Table* st = sample_of(t)) return kind_of_value(st->get_str(name));
+    if (const TabInfo* ti = info_of(t))
+      for (const auto& f : ti->fields)
+        if (f.first == name) return f.second;
+    return TY_NONE;
+  }
+  // A table with the keys of the table T at the same nodes, as far as is known (else null).
+  const Table* shape_of(Node* t) const {
+    if (const Table* st = sample_of(t)) return st;
+    if (const TabInfo* ti = info_of(t)) return ti->shape;
+    return nullptr;
+  }
+  std::map<int, TabInfo> tinfo;  // per register of a table local the loop declares
+  int base_word = -1;            // the word that holds the address of the frame's slots (Code::base_reg)
+  bool tmp_root = false;         // the loop has a constructor (Code::tmp_root)
+
+  const Table* sample_of(Node* n) const {
+    TierView v;
+    jit_view(n, v);
+    if (v.kind == TierView::K_LOCAL && !v.flag) {
+      if (declared.count(v.slot)) {
+        auto it = reg_of.find(v.slot);
+        if (it == reg_of.end() || !seen.count(v.slot)) return nullptr;
+        auto ti = tinfo.find(it->second);
+        return ti == tinfo.end() ? nullptr : ti->second.sample;
+      }
+      if (!fr) return nullptr;
+      const Value& t = fr->base[v.slot];
+      return t.t == T_TAB ? t.tab() : nullptr;
+    }
+    if (v.kind == TierView::K_INDEX) {
+      const Table* t = sample_of(v.kids[0]);
+      if (!t || t->asize == 0) return nullptr;
+      std::int64_t k = const_key(v.kids[1]);
+      const Value& e = t->arr[k >= 1 && k <= static_cast<std::int64_t>(t->asize) ? k - 1 : 0];
+      return e.t == T_TAB ? e.tab() : nullptr;
+    }
+    if (v.kind == TierView::K_FIELD) {
+      const Table* t = sample_of(v.kids[0]);
+      if (!t) return nullptr;
+      Value f = t->get_str(v.name);
+      return f.t == T_TAB ? f.tab() : nullptr;
+    }
+    return nullptr;
+  }
+  // Whether N is taken as a table: a constructor, a table local, or an element or a field that the sample says is a table.
+  bool is_tab_expr(Node* n) const {
+    TierView v;
+    jit_view(n, v);
+    if (v.kind == K_TABLE) return true;
+    if (v.kind == TierView::K_LOCAL && !v.flag) {
+      auto it = reg_of.find(v.slot);
+      if (declared.count(v.slot)) return it != reg_of.end() && seen.count(v.slot) && is_tab(it->second);
+      return it != reg_of.end() ? is_tab(it->second) : entry_kind(v.slot) == 2;
+    }
+    if (v.kind == TierView::K_INDEX) return known_elem(v.kids[0], v.kids[1]) == TY_TAB;
+    if (v.kind == TierView::K_FIELD) return known_field(v.kids[0], v.name) == TY_TAB;
+    return false;
+  }
+  // The slot of N when it is a table local that is a live-in (the tables whose first element chooses a version), else -2.
+  int live_in_slot(Node* n) const {
+    TierView v;
+    jit_view(n, v);
+    return v.kind == TierView::K_LOCAL && !v.flag && !declared.count(v.slot) ? v.slot : -2;
+  }
+
+  // RAX = the address of the table N gives (is_tab_expr holds), with what is known of it in TI. An element or a field that is not
+  // a table at run time is a deopt, like an element of another kind than the code reads (tdeopt).
+  bool tab_expr(Node* n, TabInfo& ti) {
+    TierView v;
+    jit_view(n, v);
+    if (v.kind == K_TABLE) return ctor(n, v, ti);
+    ti.sample = sample_of(n);
+    if (v.kind == TierView::K_LOCAL) {
+      int r = slot_reg(v.slot, false);
+      if (r < 0) return false;
+      if (!is_tab(r)) return fail("a number used as a table");
+      auto it = tinfo.find(r);
+      if (it != tinfo.end()) ti = it->second;
+      a.load(RAX, r);
+      return true;
+    }
+    if (v.kind == TierView::K_INDEX) {
+      int tr = table_of(v.kids[0]);
+      if (tr < 0) return false;
+      int ls = live_in_slot(v.kids[0]);
+      if (ls >= 0) note_peek(ls, false, true);
+      if (expr(v.kids[1]) != TY_INT) return fail("a table read at a key that is not an integer expression");
+      if (!elem_addr(tr)) return false;
+      access(sizeof(Value), 0);
+    } else if (v.kind == TierView::K_FIELD) {
+      int tr = table_of(v.kids[0]);
+      if (tr < 0) return false;
+      if (!field_addr(tr, v.name, shape_of(v.kids[0]), -1)) return false;
+      access(sizeof(Value), 0);
+    } else {
+      return fail("a value that is not a table");
+    }
+    a.movzx_eax_mem8(RCX);
+    a.cmp_eax_imm8(static_cast<std::uint8_t>(T_TAB));
+    if (!tdeopt(CC_NE)) return false;
+    a.load64_mem(RAX, RCX, 8);
+    return true;
+  }
+  // A table constructor: the items are computed into a stack area (numbers, the constants nil, false and true, and tables that a
+  // frame slot or another table holds; no call and no constructor among them, so nothing is allocated while they wait), then the
+  // helper builds the table. RAX = its address. An error of the allocation leaves through the unit's site, where run() raises it.
+  bool ctor(Node* n, const TierView& v, TabInfo& ti) {
+    if (count::enabled()) return fail("a table constructor, in a count run");
+    if (units.empty() || units.back().kind != U_STMT) return fail("a table constructor outside a declaration, an assignment or a store");
+    int m = static_cast<int>(v.kids.size());
+    if (m > kMaxCtorItems) return fail("a table constructor with more than 16 items");
+    if (ctx_word < 0) ctx_word = new_reg(false);
+    tmp_root = true;
+    if (m > 0) a.reserve(m);
+    std::int64_t kinds = 0;
+    int ek = TY_NONE;
+    bool mixed = false;
+    ti = TabInfo();
+    // An element read among the items is a deopt that runs the statement in the interpreter (tab_ok): the statement stores a
+    // table whatever its items are, and the code after it reads that table from the frame (see decl_table).
+    struct Restore {
+      bool& ref;
+      bool old;
+      ~Restore() { ref = old; }
+    } restore{tab_ok, tab_ok};
+    tab_ok = true;
+    ++args_depth;
+    for (int k = 0; k < m; ++k) {
+      Node* item = v.kids[static_cast<std::size_t>(k)];
+      TierView iv;
+      jit_view(item, iv);
+      int tag;
+      if (iv.kind == TierView::K_CONST && (iv.k.t == T_NIL || iv.k.t == T_TRUE || iv.k.t == T_FALSE)) {
+        tag = iv.k.t;
+        a.mov_imm(RAX, 0);
+        mixed = true;
+      } else if (iv.kind == K_TABLE) {
+        --args_depth;
+        return fail("a table constructor among the items of a table constructor");
+      } else if (is_tab_expr(item)) {
+        TabInfo sub;
+        if (!tab_expr(item, sub)) {
+          --args_depth;
+          return false;
+        }
+        tag = T_TAB;
+        mixed = true;
+      } else {
+        int t = expr(item);
+        if (t == TY_NONE) {
+          --args_depth;
+          return false;
+        }
+        tag = t == TY_FLT ? T_FLT : T_INT;
+        if (!v.blocks[static_cast<std::size_t>(k)]) {  // a positional item: the kind the elements are read as
+          if (ek != TY_NONE && ek != t) mixed = true;
+          ek = t;
+        }
+      }
+      int kd = tag == T_INT ? TY_INT : tag == T_FLT ? TY_FLT : tag == T_TAB ? TY_TAB : TY_NONE;
+      if (Node* key = v.blocks[static_cast<std::size_t>(k)]) {
+        TierView kv;
+        jit_view(key, kv);
+        ti.fields.emplace_back(kv.k.s(), kd);
+      } else {
+        ti.pos.push_back(kd);
+      }
+      kinds |= static_cast<std::int64_t>(tag) << (4 * k);
+      a.store_arg(k);
+    }
+    --args_depth;
+    a.load(RDI, ctx_word);
+    a.mov_imm(RSI, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(n)));
+    a.mov_rr_pub(RDX, RSP);
+    a.mov_imm(RCX, m);
+    a.mov_imm(R8, kinds);
+    call_c(reinterpret_cast<std::uintptr_t>(&jit_table_helper));
+    if (m > 0) a.release(m);
+    a.test_rax_rax();
+    if (!tdeopt(CC_E)) return false;
+    ti.ekind = mixed ? TY_NONE : ek;
+    if (!ti.fields.empty() && fr) {  // (a table of the compile, which nothing refers to after it)
+      Value zeros[kMaxCtorItems];
+      for (Value& z : zeros) z = Value::integer(0);
+      try {
+        ti.shape = jit_table_build(*fr->S, n, zeros);
+      } catch (...) {  // (the memory limit: the fields are looked for by the helper)
+        ti.shape = nullptr;
+      }
+    }
+    return true;
+  }
+  // After a declaration or an assignment of a constructor to the table local in word R (frame slot SLOT): the place where the code
+  // goes on when the interpreter ran the statement (a deopt among the items). The word is read back from the frame, which has the
+  // table either way.
+  void rejoin_table(int slot, int r) {
+    int l = units.back().cont;
+    units.back().cont = a.label();  // (the caller binds this one; no site refers to it)
+    a.bind(l);
+    a.load(RDX, base_word);
+    a.load64_mem(RAX, RDX, 16 * slot + 8);
+    a.store(r, RAX);
+  }
+  // The table in RAX becomes the value of the local in frame slot SLOT: the slot takes it (the tag and the address), so that the
+  // collector and the interpreter find it there from now on. RAX is kept.
+  void frame_store(int slot) {
+    if (base_word < 0) base_word = new_reg(false);
+    a.load(RDX, base_word);
+    a.store8_imm_mem(RDX, 16 * slot, static_cast<std::uint8_t>(T_TAB));
+    a.store64_mem(RDX, 16 * slot + 8, RAX);
+  }
+  // A table local declared with the value of the table expression E (`local t = {}`, `local p = ps[i]`).
+  bool decl_table(int slot, Node* e) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    TierView ev;
+    jit_view(e, ev);
+    if (ev.kind != K_TABLE && ev.kind != TierView::K_LOCAL && !finish_k) {  // an element or a field that may not be a table: see index_value
+      if (count::enabled()) return fail("a table read into a local, in a count run");
+      finish_k = finish_site();
+      if (!finish_k) return false;
+    }
+    TabInfo ti;
+    if (!tab_expr(e, ti)) return false;
+    auto it = reg_of.find(slot);
+    int r = it != reg_of.end() && is_tab(it->second) ? it->second : new_reg_of_kind(2);
+    reg_of[slot] = r;
+    tinfo[r] = ti;
+    frame_store(slot);
+    if (ev.kind == K_TABLE) rejoin_table(slot, r);
+    else a.store(r, RAX);
+    seen.insert(slot);
+    return true;
+  }
+  // `t = e` for a table local T (in word R, frame slot SLOT): a live-in or a local of the loop. The frame slot takes the table
+  // too, so the frame is right at every site and at the loop's end without a write-back.
+  bool assign_table(int slot, int r, Node* e) {
+    if (!is_tab_expr(e)) return fail("an assignment of a value that is not a table to a table local");
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    TierView ev;
+    jit_view(e, ev);
+    if (ev.kind != K_TABLE && ev.kind != TierView::K_LOCAL && !finish_k) {
+      if (count::enabled()) return fail("a table read into a local, in a count run");
+      finish_k = finish_site();
+      if (!finish_k) return false;
+    }
+    TabInfo ti;
+    if (!tab_expr(e, ti)) return false;
+    if (tinfo.count(r)) tinfo[r] = ti;
+    frame_store(slot);
+    if (ev.kind == K_TABLE) rejoin_table(slot, r);
+    else a.store(r, RAX);
+    return true;
+  }
+
+  // ---- fields (docs/notes/ast.md, "Fields") -------------------------------------------------------------------------------------
+  // RCX = the address of the value of the field NAME of the table in the word TR, RDX = the table. The field is looked for where
+  // the interpreter's node caches it: at the node of the hash part that holds it in SAMPLE (tables built the same way have their
+  // keys at the same nodes), checked by the key there; any other table goes through the helper (find_str). A table without the
+  // key jumps to ABSENT when there is such a label (RDX is the table there), else it is a deopt.
+  bool field_addr(int tr, String* name, const Table* sample, int absent) {
+    if (!name->interned) return fail("a field whose name is a long string");
+    long ci = sample ? sample->find_str(name) : -1;
+    if (ci > (1L << 20)) ci = -1;
+    int miss = a.label(), have = a.label();
+    a.load(RDX, tr);
+    if (ci >= 0) {
+      std::int32_t off = static_cast<std::int32_t>(ci) * 32;
+      a.cmp32_mem_imm(RDX, kTableOff.hcap, static_cast<std::int32_t>(ci));
+      a.jcc(CC_BE, miss);  // unsigned: hcap <= ci
+      a.load64_mem(RCX, RDX, kTableOff.nodes);
+      a.cmp8_mem_imm(RCX, off, static_cast<std::uint8_t>(T_STR));
+      a.jcc(CC_NE, miss);
+      a.mov_imm(R10, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(name)));
+      a.cmp_r64_mem(R10, RCX, off + 8);
+      a.jcc(CC_NE, miss);
+      a.add_r_imm32(RCX, off + 16);
+      a.jmp(have);
+    }
+    a.bind(miss);
+    a.mov_rr_pub(RDI, RDX);
+    a.mov_imm(RSI, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(name)));
+    call_c(reinterpret_cast<std::uintptr_t>(&jit_field_addr));
+    a.mov_rr_pub(RCX, RAX);
+    a.load(RDX, tr);
+    a.test_rr(RCX);
+    if (absent >= 0) a.jcc(CC_E, absent);
+    else if (!tdeopt(CC_E)) return false;
+    a.bind(have);
+    return true;
+  }
+  // A field read as a number, into RAX (as index_value: the kind is the field's in the sample, else FLT; FLEX takes either).
+  int field_value(Node* n, bool flt, bool flex) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    if (count::enabled()) return failt("a field, in a count run");
+    if (!tab_ok && !finish_k) {
+      finish_k = finish_site();
+      if (!finish_k) return TY_NONE;
+    }
+    TierView v;
+    jit_view(n, v);
+    int kf = known_field(v.kids[0], v.name);
+    if (!flex && (kf == TY_INT || kf == TY_FLT)) flt = kf == TY_FLT;
+    const Table* s = shape_of(v.kids[0]);
+    int tr = table_of(v.kids[0]);
+    if (tr < 0) return TY_NONE;
+    if (!field_addr(tr, v.name, s, -1)) return TY_NONE;
+    access(sizeof(Value), 0);
+    a.movzx_eax_mem8(RCX);
+    return number_at_rcx(flt, flex);
+  }
+  // The number whose Value is at RCX, its tag in EAX, into RAX: an integer, or a float when FLT; with FLEX either, as a float. Any
+  // other tag is a deopt.
+  int number_at_rcx(bool flt, bool flex) {
+    if (flex) {  // a float as it is, an integer converted
+      int isf = a.label(), end = a.label();
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_FLT));
+      a.jcc(CC_E, isf);
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_INT));
+      if (!tdeopt(CC_NE)) return TY_NONE;
+      a.load64_mem(RAX, RCX, 8);
+      a.cvtsi2sd(0, RAX);
+      a.movq_r_x(RAX, 0);
+      a.jmp(end);
+      a.bind(isf);
+      a.load64_mem(RAX, RCX, 8);
+      a.bind(end);
+      return TY_FLT;
+    }
+    a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
+    if (!tdeopt(CC_NE)) return TY_NONE;
+    a.load64_mem(RAX, RCX, 8);
+    return flt ? TY_FLT : TY_INT;
+  }
+  // The value V of a store, for a table element or a field: its tag is known when the loop is compiled (a number, a nil or a
+  // boolean constant, a table). RAX = its payload; the tag is returned, or -1.
+  int stored_value(Node* n) {
+    TierView vv;
+    jit_view(n, vv);
+    if (vv.kind == TierView::K_CONST && (vv.k.t == T_NIL || vv.k.t == T_TRUE || vv.k.t == T_FALSE)) {
+      a.mov_imm(RAX, 0);
+      return vv.k.t;
+    }
+    if (is_tab_expr(n)) {
+      TabInfo ti;
+      return tab_expr(n, ti) ? T_TAB : -1;
+    }
+    int tv = expr(n);
+    if (tv == TY_NONE) return -1;
+    return tv == TY_FLT ? T_FLT : T_INT;
+  }
+  // `t.name = v`, the interpreter's store to a field of a table (SetFieldTab): a field that is there and not nil is written in
+  // place, whatever the metatable (no metamethod can intervene), and the cache of absent metamethods is cleared. Any other store
+  // to a table without a metatable is the interpreter's own (set_str, through the helper); with one it is a deopt.
+  bool setfield(const TierView& v) {
+    if (count::enabled()) return fail("a field, in a count run");
+    int td = table_of(v.kids[0]);
+    if (td < 0) return false;
+    int tag = stored_value(v.kids[1]);
+    if (tag < 0) return false;
+    a.push_rax();
+    int slow = a.label(), done = a.label();
+    if (!field_addr(td, v.name, shape_of(v.kids[0]), slow)) return false;
+    a.cmp8_mem_imm(RCX, 0, 0);
+    a.jcc(CC_E, slow);
+    a.load_rsp(RAX, 0);
+    access(0, sizeof(Value));
+    a.store8_imm_mem(RCX, 0, static_cast<std::uint8_t>(tag));
+    a.store64_mem(RCX, 8, RAX);
+    a.store8_imm_mem(RDX, kTableOff.absent, 0);
+    a.jmp(done);
+    a.bind(slow);
+    a.cmp64_mem_imm0(RDX, kTableOff.meta);
+    if (!tdeopt(CC_NE)) return false;  // a metatable: __newindex may apply
+    if (ctx_word < 0) ctx_word = new_reg(false);
+    a.load_rsp(R8, 0);
+    a.mov_rr_pub(RSI, RDX);
+    a.mov_imm(RDX, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(v.name)));
+    a.mov_imm(RCX, tag);
+    a.load(RDI, ctx_word);
+    call_c(reinterpret_cast<std::uintptr_t>(&jit_setfield_helper));
+    a.test_rax_rax();
+    if (!tdeopt(CC_NE)) return false;
+    a.bind(done);
+    a.release(1);
+    return true;
   }
   int fail_r(const std::string& m) {
     fail(m);
@@ -1378,10 +1956,10 @@ struct Gen {
   // A deopt at a table operation (see new_site): true when the site is made. While an element is read into a local (FINISH_K, see
   // index_value) the deopt is that read's FINISH site: the interpreter runs the statement, and the rest of the iteration.
   std::vector<Code::Peek> peeks;  // the kind each table's elements are read into locals as (Code::peeks)
-  void note_peek(int slot, bool f) {
+  void note_peek(int slot, bool f, bool t = false) {
     for (const Code::Peek& p : peeks)
-      if (p.slot == slot && p.flt == f) return;
-    peeks.push_back(Code::Peek{slot, f});
+      if (p.slot == slot && p.flt == f && p.tab == t) return;
+    peeks.push_back(Code::Peek{slot, f, t});
   }
   int finish_k = 0;
   bool tdeopt(int cc) {
@@ -1441,12 +2019,8 @@ struct Gen {
     if (v.kind == TierView::K_VAINDEX) {
       if (fr->nva > 0) e = &fr->va[0];
     } else {
-      TierView tv;
-      tier_view(v.kids[0], tv);
-      if (tv.kind != TierView::K_LOCAL || tv.flag || declared.count(tv.slot)) return TY_NONE;
-      const Value& t = fr->base[tv.slot];
-      if (t.t != T_TAB) return TY_NONE;
-      if (t.tab()->asize > 0) e = &t.tab()->arr[0];
+      int k = known_elem(v.kids[0], v.kids[1]);
+      return k == TY_TAB ? TY_NONE : k;
     }
     return !e ? TY_NONE : e->t == T_INT ? TY_INT : e->t == T_FLT ? TY_FLT : TY_NONE;
   }
@@ -1469,7 +2043,7 @@ struct Gen {
   }
   int index_value_(Node* n, bool flt, Node* dflt, bool flex) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     const bool va = v.kind == TierView::K_VAINDEX;
     int pk = peek_kind(v);
     if (dflt) {
@@ -1487,9 +2061,8 @@ struct Gen {
       if (va) {
         note_peek(-1, flt);
       } else {
-        TierView tv;
-        tier_view(v.kids[0], tv);
-        note_peek(tv.slot, flt);
+        int ls = live_in_slot(v.kids[0]);
+        if (ls >= 0) note_peek(ls, flt);
       }
     }
     if (expr(v.kids[va ? 0 : 1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
@@ -1518,21 +2091,7 @@ struct Gen {
       a.bind(end);
       return flt ? TY_FLT : TY_INT;
     }
-    if (flex) {  // a float as it is, an integer converted
-      int isf = a.label(), end = a.label();
-      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_FLT));
-      a.jcc(CC_E, isf);
-      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_INT));
-      if (!tdeopt(CC_NE)) return TY_NONE;
-      a.load64_mem(RAX, RCX, 8);
-      a.cvtsi2sd(0, RAX);
-      a.movq_r_x(RAX, 0);
-      a.jmp(end);
-      a.bind(isf);
-      a.load64_mem(RAX, RCX, 8);
-      a.bind(end);
-      return TY_FLT;
-    }
+    if (flex) return number_at_rcx(flt, true);
     if (!tdeopt(CC_NE)) return TY_NONE;
     a.load64_mem(RAX, RCX, 8);
     return flt ? TY_FLT : TY_INT;
@@ -1541,11 +2100,12 @@ struct Gen {
   // float, and with FLEX (float arithmetic) an integer element is converted there.
   int expr_hint(Node* n, bool flt, bool flex = false) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     if (v.kind == TierView::K_INDEX || (v.kind == TierView::K_VAINDEX && !v.name)) return index_value(n, flt, nullptr, flex && flt);
+    if (v.kind == TierView::K_FIELD) return field_value(n, flt, flex && flt);
     if (v.kind == TierView::K_COALESCE) {
       TierView lv;
-      tier_view(v.kids[0], lv);
+      jit_view(v.kids[0], lv);
       if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], flt, v.kids[1]);
     }
     return expr(n);
@@ -1588,7 +2148,7 @@ struct Gen {
   // A constant float, or a local of the loop or a live-in that holds a float (the kind a table read beside it is taken as).
   bool is_float_leaf(Node* n) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     if (v.kind == TierView::K_CONST) return v.k.t == T_FLT;
     if (v.kind != TierView::K_LOCAL || v.flag) return false;
     auto it = reg_of.find(v.slot);
@@ -1605,7 +2165,7 @@ struct Gen {
     if (expr(v.kids[1]) != TY_INT) return fail("a store at a key that is not an integer expression");
     a.push_rax();
     TierView vv;
-    tier_view(v.kids[2], vv);
+    jit_view(v.kids[2], vv);
     if (vv.kind == TierView::K_INDEX) {
       int ts = table_of(vv.kids[0]);
       if (ts < 0) return false;
@@ -1620,6 +2180,11 @@ struct Gen {
     } else if (vv.kind == TierView::K_CONST && (vv.k.t == T_NIL || vv.k.t == T_TRUE || vv.k.t == T_FALSE)) {
       a.mov_imm(R8, vv.k.t == T_NIL ? 0 : vv.k.t == T_TRUE ? 2 : 1);  // the tags: nil 0, false 1, true 2
       a.mov_imm(R9, 0);
+    } else if (is_tab_expr(v.kids[2])) {  // a table: a constructor's (in the root until it is stored), or a table local's
+      TabInfo ti;
+      if (!tab_expr(v.kids[2], ti)) return false;
+      a.mov_rr_pub(R9, RAX);
+      a.mov_imm(R8, T_TAB);
     } else {
       int tv = expr(v.kids[2]);
       if (tv == TY_NONE) return false;
@@ -1739,7 +2304,7 @@ struct Gen {
   // the binding at every takeover: Code::math_guards). The results are the interpreter's (nfcast_lib.cpp's m_floor and the others).
   static bool bound_native(const TierView& v) {
     TierView fv;
-    tier_view(v.kids[0], fv);
+    jit_view(v.kids[0], fv);
     return fv.kind == TierView::K_CONST && fv.k.is_native();
   }
   // The value a callee names now: a constant, or what its binding holds in the frame the loop is compiled in.
@@ -1763,7 +2328,7 @@ struct Gen {
         return true;
       case TierView::K_FIELD: {  // `math.floor`: a field of the table a global holds (a field that is there is read raw)
         TierView ov;
-        tier_view(fv.kids[0], ov);
+        jit_view(fv.kids[0], ov);
         if (!fr || ov.kind != TierView::K_GLOBAL) return false;
         Value g = fr->S->globals->get_str(ov.name);
         if (g.t != T_TAB) return false;
@@ -1777,7 +2342,7 @@ struct Gen {
   int math_op_of(const TierView& v) const {
     if (v.kind != TierView::K_CALL) return 0;
     TierView fv;
-    tier_view(v.kids[0], fv);
+    jit_view(v.kids[0], fv);
     Value cv;
     if (!callee_value(fv, cv)) return 0;
     if (fv.kind == TierView::K_LOCAL && (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))) return 0;
@@ -1791,7 +2356,7 @@ struct Gen {
   // A call that gives exactly one value: a math function the code runs as an operation.
   bool one_value(Node* n) const {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     return math_op_of(v) != 0;
   }
   // A site the code leaves for good when an operation's result is not of the kind the code has it as (Code::Site, FINISH): the
@@ -1827,7 +2392,7 @@ struct Gen {
   }
   int math_call(const TierView& v, int expect) {
     TierView fv;
-    tier_view(v.kids[0], fv);
+    jit_view(v.kids[0], fv);
     int op = math_op_of(v);
     if (!op) return failt("a call of a library function the code does not lower");
     std::size_t n = v.kids.size() - 1;
@@ -1858,7 +2423,7 @@ struct Gen {
       g.op = op;
       if (fv.kind == TierView::K_FIELD) {
         TierView ov;
-        tier_view(fv.kids[0], ov);
+        jit_view(fv.kids[0], ov);
         g.field = fv.name;
         g.name = ov.name;
       }
@@ -2018,13 +2583,13 @@ struct Gen {
   // fail, so its read may come before or after the other operand's evaluation (the expressions of the subset assign nothing).
   bool leaf(Node* n) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     return (v.kind == TierView::K_CONST && (v.k.t == T_INT || v.k.t == T_FLT)) || (v.kind == TierView::K_LOCAL && !v.flag);
   }
   // Loads the leaf N into REG (RAX or RCX) and returns its type.
   int leaf_into(Node* n, int reg) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     if (v.kind == TierView::K_CONST) {
       if (v.k.t == T_FLT) {
         a.mov_imm(reg, bits_of(v.k.d));
@@ -2045,8 +2610,19 @@ struct Gen {
   // first). Only two compound operands keep the left value on the machine stack while the right one is computed.
   bool is_call(Node* n) {  // (a math library function the code runs as an operation is not a call: its kind is known)
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     return v.kind == TierView::K_CALL && !math_op_of(v);
+  }
+
+  // Whether N reads a table: an element, a field, a length. A callee can change what it reads.
+  static bool reads_table(Node* n) {
+    if (!n) return false;
+    TierView v;
+    jit_view(n, v);
+    if (v.kind == TierView::K_INDEX || v.kind == TierView::K_FIELD || v.kind == K_COLD || (v.kind == TierView::K_UNARY && v.op == OPX_LEN)) return true;
+    for (Node* k : v.kids)
+      if (reads_table(k)) return true;
+    return false;
   }
 
   // FLEX: the operation is arithmetic that converts an integer operand beside a float one (not a comparison, which is exact on an
@@ -2065,6 +2641,8 @@ struct Gen {
       return true;
     }
     if (lc) {  // the call is the left operand: the right one (which has no call) is computed first, and the call expects its kind
+      // (only locals and constants: a table is read after the call in the interpreter, which sees what the callee stored)
+      if (reads_table(r)) return fail("a table read after a call in the same operation");
       tr = expr_hint(r, is_float_leaf(l));
       if (tr == TY_NONE) return false;
       a.push_rax();
@@ -2104,7 +2682,7 @@ struct Gen {
   // only after the call has run, and the interpreter goes on from there (see Code::Site, CALL).
   int call_expr(Node* n, int want) {
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     if (v.kind != TierView::K_CALL) return failt("internal: a call expected");
     if (args_depth > 0) return failt("a call among the arguments of a call");
     if (inner_loops > 0) return failt("a call in a loop inside the loop (the loop's statements are compiled only at its own level)");
@@ -2114,7 +2692,7 @@ struct Gen {
     if (m > kMaxCallArgs) return failt("a call with more than 16 arguments");
     if (v.multi_last) return failt("a call whose last argument is several values");
     TierView fv;
-    tier_view(v.kids[0], fv);
+    jit_view(v.kids[0], fv);
     if (fv.kind == TierView::K_LOCAL) {
       if (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))
         return failt("a local used as a function that the loop also computes with or assigns");
@@ -2327,7 +2905,7 @@ struct Gen {
   bool branch_(Node* n, bool jump_if, int target) {
     if (!n) return fail("a condition that is missing");
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     switch (v.kind) {
       case TierView::K_CMP:
         if (v.op < 0 || v.op > 5) return fail("a comparison outside the subset");
@@ -2384,13 +2962,24 @@ struct Gen {
         if (expr(v.kids[1]) != TY_INT) return fail("a table read at a key that is not an integer expression");
         if (!elem_addr(tr)) return false;
         access(sizeof(Value), 0);  // the element's truth is read (a nil goes to the interpreter, which reads it again: see new_site)
+        return truth_at_rcx(jump_if, target);
+      }
+      case TierView::K_FIELD: {  // a field: its truth. A nil or a missing key is false when the table has no metatable, else a deopt
+        if (count::enabled()) return fail("a field, in a count run");
+        int tr = table_of(v.kids[0]);
+        if (tr < 0) return false;
+        int absent = a.label(), true_l = a.label(), false_l = a.label(), end = a.label();
+        if (!field_addr(tr, v.name, shape_of(v.kids[0]), absent)) return false;
+        access(sizeof(Value), 0);
         a.movzx_eax_mem8(RCX);
-        int true_l = a.label(), false_l = a.label(), end = a.label();
         a.cmp_eax_imm8(T_TRUE);
-        a.jcc(CC_AE, true_l);  // a tag of true, a number, a string, ...: a true value
+        a.jcc(CC_AE, true_l);
         a.cmp_eax_imm8(T_FALSE);
         a.jcc(CC_E, false_l);
-        if (!tdeopt(-1)) return false;  // nil
+        a.bind(absent);
+        a.cmp64_mem_imm0(RDX, kTableOff.meta);
+        if (!tdeopt(CC_NE)) return false;  // (an __index may answer)
+        a.jmp(false_l);
         a.bind(true_l);
         if (jump_if) a.jmp(target);
         else a.jmp(end);
@@ -2405,6 +2994,23 @@ struct Gen {
     // A number (a local, an arithmetic result) is always true: its value is computed (it cannot fail) and the jump is unconditional.
     if (expr(n) == TY_NONE) return false;
     if (jump_if) a.jmp(target);
+    return true;
+  }
+  // The truth of the Value at RCX: a nil leaves the code (a hole or an absent key, which a metatable could answer).
+  bool truth_at_rcx(bool jump_if, int target) {
+    a.movzx_eax_mem8(RCX);
+    int true_l = a.label(), false_l = a.label(), end = a.label();
+    a.cmp_eax_imm8(T_TRUE);
+    a.jcc(CC_AE, true_l);  // a tag of true, a number, a string, ...: a true value
+    a.cmp_eax_imm8(T_FALSE);
+    a.jcc(CC_E, false_l);
+    if (!tdeopt(-1)) return false;  // nil
+    a.bind(true_l);
+    if (jump_if) a.jmp(target);
+    else a.jmp(end);
+    a.bind(false_l);
+    if (!jump_if) a.jmp(target);
+    a.bind(end);
     return true;
   }
 
@@ -2502,7 +3108,7 @@ struct Gen {
   bool stmt(Node* n) {
     if (!n) return fail("a statement that is missing");
     TierView v;
-    tier_view(n, v);
+    jit_view(n, v);
     AtLine at(*this, v.kind == TierView::K_BLOCK ? nullptr : n);  // a block has the lines of its statements
     switch (v.kind) {
       case TierView::K_BLOCK:
@@ -2566,6 +3172,20 @@ struct Gen {
         a.bind(cont);
         return r;
       }
+      case K_COLD:  // a store that has not run yet
+        return cold_site(n);
+      case K_SETFIELD: {  // a store to a field: a unit of its own, as a store to an element (see setfield)
+        push_unit(make_unit(n, U_STMT));
+        units.back().cont = a.label();
+        bool saved = tab_ok;
+        tab_ok = true;
+        bool r = setfield(v);
+        tab_ok = saved;
+        int cont = units.back().cont;
+        pop_unit();
+        a.bind(cont);
+        return r;
+      }
       case TierView::K_IF:
         return conditional(v);
       case TierView::K_WHILE:
@@ -2600,6 +3220,7 @@ struct Gen {
   bool decl(const TierView& v) {
     if (v.captured) return fail("a local captured by a closure");
     if (v.kids.size() != v.slots.size()) return fail("a local declared without one value per name");  // a last call is cut to one value
+    if (v.slots.size() == 1 && is_tab_expr(v.kids[0])) return decl_table(v.slots[0], v.kids[0]);
     if (v.slots.size() == 1) {  // one local: its value goes straight to its register (a call's value is an integer, or the interpreter goes on)
       int t = expr(v.kids[0], TY_INT);
       if (t == TY_NONE) return false;
@@ -2645,6 +3266,7 @@ struct Gen {
       if (r < 0) return false;
       rs.push_back(r);
     }
+    if (v.slots.size() == 1 && is_tab(rs[0])) return assign_table(v.slots[0], rs[0], v.kids[0]);
     if (v.slots.size() == 1) {  // one target: its value goes straight to its word
       int t = expr(v.kids[0], is_flt(rs[0]) ? TY_FLT : TY_INT);
       if (t == TY_NONE) return false;
@@ -2745,7 +3367,7 @@ struct Gen {
     double dstep = 1.0;
     if (v.kids.size() == 3 && v.kids[2]) {
       TierView sv;
-      tier_view(v.kids[2], sv);
+      jit_view(v.kids[2], sv);
       if (sv.kind != TierView::K_CONST || (sv.k.t != T_INT && sv.k.t != T_FLT)) return fail("a for loop whose step is not a numeric constant");
       if (sv.k.t == T_INT) {
         step = sv.k.i;
@@ -2920,7 +3542,7 @@ struct Gen {
 // The loop itself: a `while`, a `repeat`, or the numeric `for` the takeover starts in (its state comes in the registers).
 bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   TierView v;
-  tier_view(loop, v);
+  jit_view(loop, v);
   g.collect(loop);
   if (g.grow_ok && (g.may_alloc || g.stress)) g.gc_word = g.new_reg(false);  // (not in a count run: its code is as it was)
   Gen::AtLine at(g, loop);  // the prologue, the loop's own test and step, the exits and the stubs are the loop header's line
@@ -3465,13 +4087,16 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   for (std::size_t k = 0; k < g.in_slots.size(); ++k) {
     code->in_slots.push_back(g.in_slots[k]);
     code->in_regs.push_back(g.in_regs[k]);
-    if (g.written.count(g.in_slots[k])) {
+    if (g.written.count(g.in_slots[k]) && !g.tab[static_cast<std::size_t>(g.in_regs[k])]) {  // (a table: the frame holds it already)
       code->out_slots.push_back(g.in_slots[k]);
       code->out_regs.push_back(g.in_regs[k]);
     }
   }
   code->nregs = g.nregs;
   code->ctx_reg = g.ctx_word;
+  code->traps = g.traps;
+  code->base_reg = g.base_word;
+  code->tmp_root = g.tmp_root;
   code->math_guards = g.math_guards;
   code->native_ops = g.native_ops;
   code->tierup_word = g.tierup_word;

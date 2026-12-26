@@ -718,12 +718,14 @@ class Parser {
       d.from_local = true;
       d.index = static_cast<std::uint32_t>(v->slot);
       d.is_const = v->is_const;
+      d.int_zero = v->int_zero;
     } else {
       int pi = find_upvalue(*fs.parent, name);
       if (pi < 0) return -1;
       d.from_local = false;
       d.index = static_cast<std::uint32_t>(pi);
       d.is_const = fs.parent->proto->upvals[static_cast<std::size_t>(pi)].is_const;
+      d.int_zero = fs.parent->proto->upvals[static_cast<std::size_t>(pi)].int_zero;
     }
     fs.proto->upvals.push_back(d);
     return static_cast<int>(fs.proto->upvals.size()) - 1;
@@ -985,6 +987,11 @@ class Parser {
       v->kw_const = kw_const;
       vars.push_back(v);
     }
+    // Lua's compiler keeps the last variable of a declaration as a compile-time constant when it is <const>, there is a value
+    // for each name and its value is a constant (lparser.c, localstat). Only the integer zero matters here (Node::sub_zero).
+    Value k;
+    if (vars.back()->is_const && exprs.size() == vars.size() && exprs.back()->const_number(&k) && k.t == T_INT && k.i == 0)
+      vars.back()->int_zero = true;
     for (VarInfo* v : vars) activate(v);
     return n_localdecl(P(), line, std::move(vars), std::move(exprs));
   }
@@ -1478,6 +1485,18 @@ class Parser {
     if (op >= 300) return n_compare(P(), line, op - 300, l, r);
     Value a, b, folded;
     if (l->const_number(&a) && r->const_number(&b) && fold_arith(op, a, b, &folded)) return n_const(P(), line, folded);
+    bool zero = r->const_number(&b) && b.t == T_INT && b.i == 0;
+    if (!zero && r->target_kind() == 1) zero = r->target_var()->int_zero;
+    if (!zero && r->target_kind() == 2) zero = P().upvals[static_cast<std::size_t>(r->upval_index())].int_zero;
+    if (op == AR_SUB && zero) {
+      // Lua's compiler codes a subtraction of a small integer constant as an addition of its negation (lcode.c, finishbinexpneg).
+      // That differs for zero only: `x - 0` is `x + 0`, so -0.0 gives 0.0 there, and -0.0 with a zero that is not a constant.
+      // A <const> local that the compiler holds as the constant 0 counts: the node then adds the constant, not the local.
+      if (r->target_kind() != 0) r = n_const(P(), line, Value::integer(0));
+      Node* n = n_arith(P(), line, AR_ADD, l, r);
+      n->sub_zero = true;
+      return n;
+    }
     return n_arith(P(), line, op, l, r);
   }
 
