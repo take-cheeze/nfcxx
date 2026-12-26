@@ -476,6 +476,7 @@ module NfcxxBody
       @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/hip:#{@env["ROCM"] || "/opt/rocm"}/include"
     end
     @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/vulkan" if v("cuda_target") == "vulkan"   # the runtime's header is there
+    return unless File.directory?(File.join(ROOT, "tools", "cuda-rewrite"))   # the Nix package for the host has no CUDA (nix/other-targets.json)
     st = run_cmd(*script_cmd("nfcxx-ensure-tool.rb"), File.join(ROOT, "tools", "cuda-rewrite"), File.join(ROOT, "build", "cuda-rewrite"))
     fail!("", st) unless st == 0
   end

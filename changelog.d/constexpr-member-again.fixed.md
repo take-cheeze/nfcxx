@@ -1,0 +1,1 @@
+- `template <class D> constexpr decltype(H<int>::table) H<int, D>::table;` is accepted where the member's own type has a size that is computed from the template's constants, as gcc and clang accept it (dragonbox, in yaml-cpp). With the default backend.

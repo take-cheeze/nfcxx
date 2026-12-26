@@ -1,0 +1,1 @@
+- An explicit specialization that is not inline (`template <> int h<int>(int) { ... }`), and a static data member that is specialized or explicitly instantiated, are in the object file also when that file does not use them. Another file's use failed to link.

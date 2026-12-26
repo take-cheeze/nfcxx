@@ -321,6 +321,22 @@ edit.call("class_decl.c", [
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#include "overload.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
    "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nvoid nfcxx_omp_instantiated(a_routine_ptr r);\nvoid nfcxx_omp_instance_variants(void);\nEND_EDG_NAMESPACE\n", 1],
+  # `template <class D> constexpr decltype(H<int>::table) H<int, D>::table;`, which C++11 needs for a constexpr array of a template (dragonbox,
+  # in yaml-cpp): the member's own type says array<int, hi - lo + 1>, with a size that depends for EDG and not for gcc and clang. Both types
+  # are of one template and one of them depends, so an instance tells whether they agree.
+  ["  } else if (!is_initial_decl &&\n             var != NULL &&\n             !types_are_redecl_compatible(dps->type, var->type)) {\n",
+   "  } else if (!is_initial_decl &&\n             var != NULL &&\n             !types_are_redecl_compatible(dps->type, var->type) &&\n" \
+   "             !nfcxx_constexpr_member_again(dps, var)) {\n", 1],
+  [/^static[^;{}]*\bvariable_template_declaration\(/,
+   ->(m) { "static a_boolean nfcxx_constexpr_member_again(a_decl_parse_state *dps, a_variable_ptr var)\n{\n" \
+     "  a_type_ptr a = skip_typerefs(dps->type), b = skip_typerefs(var->type);\n" \
+     "  a_symbol_ptr s, t;\n" \
+     "  if ((dps->dso_flags & DSO_CONSTEXPR) == 0 || !var->is_constexpr || !var->initializer_in_class) return FALSE;\n" \
+     "  if (!is_immediate_class_type(a) || !is_immediate_class_type(b) || is_template_dependent_type(a) == is_template_dependent_type(b)) return FALSE;\n" \
+     "  s = symbol_for(a);\n  t = symbol_for(b);\n" \
+     "  if (s == NULL || t == NULL) return FALSE;\n" \
+     "  s = s->variant.class_struct_union.extra_info->class_template;\n  t = t->variant.class_struct_union.extra_info->class_template;\n" \
+     "  return s != NULL && t != NULL && primary_template_of(s) == primary_template_of(t);\n}\n\n" + m[0] }, 1],
   # `declare variant` as an attribute after `template <...>` or after the declarator's name
   ["  state->is_template_rescan = !is_initial_decl;\n  state->prefix_attributes = scan_attributes(al_prefix);\n",
    "  state->is_template_rescan = !is_initial_decl;\n  nfcxx_omp_declarator();\n  state->prefix_attributes = scan_attributes(al_prefix);\n", 1],

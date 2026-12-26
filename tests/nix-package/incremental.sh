@@ -11,7 +11,7 @@ else ./nfcxx nix --version > /dev/null || exit 1; N=$root/build/nfcnix; fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 have=; [ -z "${NFCXX_STORE_PATH:-}" ] || have="(f: p: { nfcxx = builtins.storePath \"$NFCXX_STORE_PATH\"; })"
 if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) $have ]; }"
-else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.x86_64-linux"; fi
+else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.\${builtins.currentSystem}"; fi
 # STAMP makes the sources new ones, so that a second run of this test in the same store builds something
 stamp=$(date +%s%N)
 cat > "$tmp/t.nix" <<NIX

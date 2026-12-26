@@ -20350,7 +20350,10 @@
   (params)
   (weak)
   (eh-noexcept)
-  (return (const float NaN)))
+  (slot "tmp" float 4 4)
+  (store unsigned_int $"tmp" (const unsigned_int 2141192192))
+  (let %0 float (load float $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIfE10denorm_minEv"
   (ret float)
@@ -20413,7 +20416,10 @@
   (params)
   (weak)
   (eh-noexcept)
-  (return (const double NaN)))
+  (slot "tmp" double 8 8)
+  (store unsigned_long $"tmp" (const unsigned_long 9219994337134247936))
+  (let %0 double (load double $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIdE10denorm_minEv"
   (ret double)

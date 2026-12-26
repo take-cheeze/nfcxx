@@ -508,6 +508,7 @@ struct ir_ent {
   const void *key; /* entity pointer; NULL for entries made without one */
   char *raw;       /* name used for uniqueness; NULL for explicit mappings */
   char *op;        /* printed form: sigil"name", or an explicit operand */
+  int last;        /* the names raw.1 to raw.LAST are taken: the next search starts after them */
 };
 
 /* The entries live in a growing array. Two open-addressing hash indexes (by entity, by raw name) make lookups
@@ -577,6 +578,7 @@ static ir_ent *ir_tab_push(ir_tab *t)
     t->e = (ir_ent *)realloc(t->e, (size_t)t->cap * sizeof(ir_ent));
     if (t->e == NULL) abort();
   }
+  t->e[t->n].last = 0;
   return &t->e[t->n++];
 }
 
@@ -585,15 +587,16 @@ static ir_tab ir_slots;
 static ir_tab ir_labels;
 static ir_tab ir_mod;
 
-static int ir_raw_used(ir_tab *t, const char *raw)
+/* The entry of a name, NULL if it is free */
+static ir_ent *ir_raw_used(ir_tab *t, const char *raw)
 {
   unsigned long long m, h;
   ir_tab_sync(t);
   m = (unsigned long long)t->hcap - 1;
   for (h = ir_hash_str(raw) & m; t->hraw[h] != 0; h = (h + 1) & m) {
-    if (strcmp(t->e[t->hraw[h] - 1].raw, raw) == 0) return 1;
+    if (strcmp(t->e[t->hraw[h] - 1].raw, raw) == 0) return &t->e[t->hraw[h] - 1];
   }
-  return 0;
+  return NULL;
 }
 
 /* Add an entry with a new name. Names are unique within the table: a clash gets a .N suffix. */
@@ -610,9 +613,12 @@ static const char *ir_tab_add(ir_tab *t, const void *key, const char *base, cons
   cand = (char *)malloc(cap);
   if (cand == NULL) abort();
   (void)snprintf(cand, cap, "%s", base);
-  while (ir_raw_used(t, cand)) {
-    k++;
-    (void)snprintf(cand, cap, "%s.%d", base, k);
+  if ((en = ir_raw_used(t, cand)) != NULL) {
+    /* not from 1 each time: a table of 100,000 strings asks for 100,000 names of the same base */
+    k = en->last;
+    do (void)snprintf(cand, cap, "%s.%d", base, ++k);
+    while (ir_raw_used(t, cand) != NULL);
+    en->last = k;
   }
   en = ir_tab_push(t);
   en->key = key;
@@ -3350,6 +3356,23 @@ static int ir_label_id(void *lbl)
   return ir_lad_n;
 }
 
+/* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
+{
+  unsigned long long size, exp, quiet;
+  if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
+  size = ir_size_of(t);
+  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  *bits = 0;
+  memcpy(bits, c->variant.float_value.bytes, (size_t)size);
+  exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+  quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if ((*bits & exp) != exp) return NULL;
+  if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
+  return size == 8 ? "unsigned_long" : "unsigned_int";
+}
+
 static ir_val ir_const_value(a_constant_ptr c, a_type_ptr t)
 {
   /* An integer constant of pointer type is a null pointer only when it is zero: (void *) 0x1000 is an address. */
@@ -3442,6 +3465,15 @@ static ir_val ir_constant(a_constant_ptr c, a_type_ptr t)
         return ir_x87_const(c, t);
       }
       ir_note(3, ck_float, 1);
+      {
+        unsigned long long bits;
+        const char *as = ir_nan_bits(c, t, &bits);
+        if (as != NULL) {
+          ir_val tmp = ir_temp(t);
+          ir_emit(ir_fmt("(store %s %s (const %s %llu))", as, tmp.s, as, bits));
+          return ir_mk_value(ir_let(ir_valtext(t), ir_fmt("(load %s %s)", ir_valtext(t), tmp.s)), t);
+        }
+      }
       return ir_const_value(c, t);
     case ck_address:
       return ir_address_const(c, t);
@@ -8166,7 +8198,13 @@ static void ir_gi_scalar(unsigned long long off, a_constant_ptr c, a_type_ptr t)
   }
   if (c->kind == ck_integer || c->kind == ck_float) {
     ir_val v = ir_const_value(c, t);
+    unsigned long long bits;
+    const char *as = ir_nan_bits(c, t, &bits);
     ir_note(3, (int)c->kind, 1);
+    if (as != NULL) {
+      fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off, as, as, bits);
+      return;
+    }
     fprintf(nf_out, "\n    (scalar %llu %s %s)", off, ir_valtext(t), v.s);
     return;
   }
@@ -8427,6 +8465,12 @@ static void ir_global_print(a_variable_ptr var, const char *name)
     fprintf(nf_out, " %llu %llu", fam != 0 ? fam : ir_size_of(var->type), (unsigned long long)alignment_of_variable(var));
   }
   if (var->storage_class == sc_static) fputs(" (static)", nf_out);
+  /* The one definition that the program has: a specialization that is not inline. An explicit instantiation is weak, and stays when the unit
+     does not use it. */
+  else if (var->is_template_variable && (var->explicit_instantiation || (var->is_specialized && !var->is_constexpr)) && !var->is_inline && !var->is_weak &&
+           var->storage_class != sc_extern && !ir_force_weak) {
+    if (var->explicit_instantiation) fputs(" (weak attr)", nf_out);
+  }
   else if (var->comdat_group != NULL) fputs(" (weak)", nf_out); /* EDG: COMDAT, which c_gen_be.c writes as __weak__ */
   else if (var->is_weak || ir_force_weak) fputs(var->storage_class == sc_extern ? " (weak)" : " (weak attr)", nf_out); /* __attribute__((weak)): declaration / definition */
   if (ir_win64() && var->comdat_group != NULL && var->storage_class != sc_static && ir_var_is_rodata(var)) fputs(" (rodata)", nf_out);
@@ -10642,6 +10686,9 @@ static void ir_function(a_routine_ptr rout)
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
+  /* So is an explicit specialization that is not inline (template <> int h<int>(int) { ... }), whether this unit uses it or not */
+  else if (rout->is_template_function && rout->is_specialized && !rout->is_inline && !rout->is_constexpr && !rout->use_comdat &&
+           !rout->suppress_inline_body && !rout->is_weak && !ir_is_local_entity(rout)) ;
   /* one unit defines it, for the others; of an inline or template variable each unit that uses it does (weak, below) */
   else if (tls_var != NULL && tls_var->comdat_group == NULL && !tls_var->is_weak) ;
   /* Windows x64: libstdc++.a defines std::type_info::operator== as an ordinary symbol, which GNU ld rejects next to the COMDAT copy

@@ -15,14 +15,15 @@ cp -r --parents nfcxx nfcc LICENSE be lib scripts nix tools/{cuda-rewrite,pathb-
 derivations() {
   "$N" eval --impure --raw --expr "let pkgs = import $nixpkgs { system = \"x86_64-linux\"; config = { }; overlays = [ (import $tmp/tree/nix/overlay.nix) ]; };
     s = pkgs.nfcxx.stages; in builtins.concatStringsSep \"\" (map (p: \"\${p.n} \${builtins.unsafeDiscardStringContext p.d.drvPath}\\n\") [
-    { n = \"edg\"; d = s.frontEndC; } { n = \"pathb\"; d = s.frontEndPathB; } { n = \"tools\"; d = s.tools; } { n = \"nfcxx\"; d = pkgs.nfcxx; }
+    { n = \"edg\"; d = s.frontEndC; } { n = \"pathb\"; d = s.frontEndPathB; } { n = \"tools\"; d = s.tools; } { n = \"cuda\"; d = s.cudaTool; } { n = \"nfcxx\"; d = pkgs.nfcxx; }
     { n = \"packages\"; d = pkgs.pugixml.override { stdenv = pkgs.nfcxxStdenv; }; } ])" 2> "$tmp/err" > "$1" || { cat "$tmp/err"; exit 1; }
 }
 derivations "$tmp/before"
 # changes FILE PARTS...: an edit of FILE changes these and no others
 changes() {
   local file=$1 have; shift
-  cp "$tmp/tree/$file" "$tmp/saved"; echo "# edited" >> "$tmp/tree/$file"
+  cp "$tmp/tree/$file" "$tmp/saved" || { fail=1; return; }
+  echo "# edited" >> "$tmp/tree/$file"
   derivations "$tmp/after"; cp "$tmp/saved" "$tmp/tree/$file"
   have=$(diff "$tmp/before" "$tmp/after" | sed -n 's/^> \([a-z]*\) .*/\1/p' | tr '\n' ' ')
   if [ "$have" = "${*:+$* }" ]; then echo "ok   $file: ${*:-nothing}"; else echo "FAIL $file: builds $have, not ${*:-nothing}"; fail=1; fi
@@ -31,6 +32,8 @@ changes scripts/pathb-ssa.rb nfcxx packages
 changes scripts/monomir-to-pathb.rb nfcxx
 changes scripts/nfcxx-nix.rb nfcxx
 changes lib/uop/nfcuop.cpp nfcxx
+changes scripts/uopgen/decide.rb nfcxx
+changes tools/cuda-rewrite/tables.inc cuda nfcxx
 changes tools/pathb-cg/a64-emit.cpp tools nfcxx packages
 changes be/nfcxx_ir.c pathb nfcxx packages
 changes scripts/setup-edg.sh edg nfcxx packages
