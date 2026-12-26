@@ -1272,6 +1272,248 @@ void place(Fn &f) {
   }
 }
 
+// What a loop computes anew each time from values that are made before it goes to the block before the loop: `i * 48` in the loop over j.
+// Only operations that cannot fail and have no effect, as they are then done even when the loop does not come to them; and only where one
+// block leads to the loop's first one and nowhere else. A loop in a loop: the inner one first, so that a value leaves both.
+bool hoist(Fn &f) {
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  bool any = false;
+  for (size_t k = f.order.size(); k-- > 0;) {
+    const int32_t bi = f.order[k];
+    Blk &b = f.blk[bi];
+    const int32_t h = b.loop;
+    if (h < 0 || b.pad >= 0) continue;
+    int32_t pre = -1, outside = 0;
+    for (int32_t p : f.blk[h].pred)
+      if (!dom(h, p)) pre = p, outside++;
+    if (outside != 1 || f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0 || f.blk[pre].rpo < 0) continue;
+    // made before the loop: a number, or what is made in a block that the loop's first one comes after
+    auto before = [&](Ref r) { return r <= 0 || (f.tmp[r].blk != h && f.tmp[r].blk >= 0 && dom(f.tmp[r].blk, h)); };
+    bool here = false;
+    for (Ins &i : b.ins) {
+      switch (i.op) {
+        case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor: case Sar: case Shr: case Shl: case Ext: case Exts: case Truncd:
+        case Sitof: case Uitof: case Cast: case Mulh: break;   // (not a comparison: it is one instruction with the jump that it is for)
+        default: continue;
+      }
+      if (i.to <= 0 || i.cls >= X || (i.a <= 0 && i.b <= 0) || !before(i.a) || !before(i.b)) continue;
+      f.blk[pre].ins.push_back(i);
+      f.tmp[i.to].blk = pre;
+      i = Ins();
+      i.op = Nop;
+      here = true;
+    }
+    if (!here) continue;
+    b.ins.erase(std::remove_if(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Nop; }), b.ins.end());
+    any = true;
+  }
+  if (any) place(f);
+  return any;
+}
+
+// A value that is a count of the loop times a number, plus what is made before the loop, gets a count of its own that takes the step
+// each time: `b + (k * 48 + j) * 8` in the loop over k is a pointer that 384 is added to. Only where the loop has one block before it and one
+// jump back, the count steps by a number, and three or more instructions of the loop go for it; three such values a loop at most (each
+// holds a register). The arithmetic wraps as the instructions' own does, so the values are the same.
+bool reduce(Fn &f) {
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  struct Form {   // scale * count + c + the sum of inv's values times their numbers
+    bool ok = false;
+    int64_t scale = 0, c = 0;
+    int n = 0;   // the instructions of the loop in it that the count is in
+    std::vector<std::pair<Ref, int64_t>> inv;
+  };
+  bool any = false, counted = false;
+  std::vector<int32_t> mine, part;
+  std::vector<Ref> touched;
+  for (size_t at = f.order.size(); at-- > 0;) {
+    const int32_t h = f.order[at];
+    if (f.blk[h].loop != h || f.blk[h].pad >= 0) continue;
+    if (!counted) counted = true, count_uses(f), part.assign(f.tmp.size(), 0);
+    int32_t pre = -1, latch = -1, outside = 0, inside = 0;
+    for (int32_t p : f.blk[h].pred)
+      if (dom(h, p)) latch = p, inside++;
+      else pre = p, outside++;
+    if (outside != 1 || inside != 1 || f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0 || f.blk[pre].rpo < 0) continue;
+    auto before = [&](Ref r) { return r <= 0 || (f.tmp[r].blk != h && f.tmp[r].blk >= 0 && dom(f.tmp[r].blk, h)); };
+    auto def = [&](Ref r) -> const Ins * {   // the instruction of this loop that makes r
+      if (r <= 0 || f.tmp[r].ins < 0 || f.tmp[r].blk < 0 || f.blk[f.tmp[r].blk].loop != h) return nullptr;
+      const Ins &i = f.blk[f.tmp[r].blk].ins[(size_t)f.tmp[r].ins];
+      return i.to == r ? &i : nullptr;
+    };
+    // the count: a phi of the first block, which the jump back brings itself plus a number to
+    Ref iv = 0, start = 0, next = 0;
+    int64_t step = 0;
+    uint8_t cls = None;
+    for (const Phi &p : f.blk[h].phi) {
+      if (p.arg.size() != 2 || p.cls > L) continue;
+      const size_t l = p.blk[0] == latch ? 0 : 1;
+      const Ins *d = def(p.arg[l]);
+      if (p.blk[l] != latch || p.blk[1 - l] != pre || !d || d->cls != p.cls) continue;
+      if (d->op == Add && d->a == p.to && f.isnum(d->b)) step = f.num(d->b);
+      else if (d->op == Add && d->b == p.to && f.isnum(d->a)) step = f.num(d->a);
+      else if (d->op == Sub && d->a == p.to && f.isnum(d->b)) step = (int64_t)(0 - (uint64_t)f.num(d->b));
+      else continue;
+      iv = p.to, start = p.arg[1 - l], next = p.arg[l], cls = p.cls;
+      break;
+    }
+    if (!iv || !step) continue;
+    auto mul = [](int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); };
+    auto add = [](int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); };
+    auto form = [&](auto &&self, Ref r, int depth) -> Form {
+      Form x;
+      if (!r) return x;
+      if (r == iv) return x.ok = true, x.scale = 1, x;
+      if (before(r)) {
+        x.ok = true;
+        if (f.isnum(r)) x.c = f.num(r);
+        else x.inv.emplace_back(r, 1);
+        return x;
+      }
+      const Ins *d = def(r);
+      if (!d || d->cls != cls || depth > 8) return x;
+      auto plus = [&](Form a, const Form &b, int64_t k) {   // a + k * b
+        a.ok = a.ok && b.ok;
+        a.scale = add(a.scale, mul(k, b.scale)), a.c = add(a.c, mul(k, b.c)), a.n += b.n;
+        for (auto t : b.inv) a.inv.emplace_back(t.first, mul(k, t.second));
+        return a;
+      };
+      auto times = [&](Form a, int64_t k) {
+        a.scale = mul(a.scale, k), a.c = mul(a.c, k);
+        for (auto &t : a.inv) t.second = mul(t.second, k);
+        return a;
+      };
+      switch (d->op) {
+        case Add: x = plus(self(self, d->a, depth + 1), self(self, d->b, depth + 1), 1); break;
+        case Sub: x = plus(self(self, d->a, depth + 1), self(self, d->b, depth + 1), -1); break;
+        case Neg: x = times(self(self, d->a, depth + 1), -1); break;
+        case Copy: x = self(self, d->a, depth + 1); break;
+        case Mul:
+          if (f.isnum(d->b)) x = times(self(self, d->a, depth + 1), f.num(d->b));
+          else if (f.isnum(d->a)) x = times(self(self, d->b, depth + 1), f.num(d->a));
+          break;
+        case Shl:
+          if (f.isnum(d->b) && f.num(d->b) >= 0 && f.num(d->b) < (cls == L ? 64 : 32)) x = times(self(self, d->a, depth + 1), (int64_t)((uint64_t)1 << f.num(d->b)));
+          break;
+        default: break;
+      }
+      if (x.ok && x.scale) x.n++;
+      if (x.inv.size() > 3) x.ok = false;
+      return x;
+    };
+    // the values of the loop that such a sum is not only a part of: something else reads them too
+    mine.clear();
+    for (int32_t bi : f.order)
+      if (f.blk[bi].loop == h) mine.push_back(bi);
+    bool worth = false;
+    for (int32_t bi : mine)
+      for (const Ins &i : f.blk[bi].ins) worth = worth || ((i.op == Mul || i.op == Shl) && i.cls == cls);
+    if (!worth) continue;
+    touched.clear();
+    for (int32_t bi : mine)
+      for (const Ins &i : f.blk[bi].ins) {
+        if (i.to <= 0 || i.cls != cls || !(i.op == Add || i.op == Sub || i.op == Neg || i.op == Copy || i.op == Mul || i.op == Shl) || !form(form, i.to, 0).ok) continue;
+        for (Ref r : {i.a, i.b})
+          if (r > 0) part[(size_t)r]++, touched.push_back(r);
+      }
+    auto read = [&](Ref r) { return f.tmp[r].nuse > part[(size_t)r]; };
+    struct New {
+      int32_t blk, ins;
+      Form x;
+    };
+    std::vector<New> news;
+    for (int32_t bi : mine) {
+      const Blk &b = f.blk[bi];
+      for (size_t k = 0; k < b.ins.size() && news.size() < 3; k++) {
+        const Ins &i = b.ins[k];
+        if (i.op == Nop || i.to <= 0 || i.to == next || i.cls != cls || !read(i.to)) continue;
+        Form x = form(form, i.to, 0);
+        if (x.ok && x.scale && x.n >= 3) news.push_back({bi, (int32_t)k, std::move(x)});
+      }
+    }
+    for (Ref r : touched) part[(size_t)r] = 0;
+    if (news.empty()) continue;
+    std::vector<Ins> steps;
+    std::vector<std::pair<Ref, Ref>> now;   // what was read, and its count
+    for (const New &w : news) {
+      Ins &old = f.blk[w.blk].ins[(size_t)w.ins];
+      auto put = [&](uint8_t op, Ref a, Ref b) {
+        Ins i;
+        i.op = op, i.cls = i.acls = cls, i.a = a, i.b = b, i.to = f.newtmp(cls);
+        i.loc = old.loc;
+        f.blk[pre].ins.push_back(i);
+        f.tmp[i.to].blk = pre;
+        return i.to;
+      };
+      // its first value, in the block before the loop
+      Ref v = f.isnum(start) ? f.number(add(mul(f.num(start), w.x.scale), w.x.c)) : put(Mul, start, f.number(w.x.scale));
+      if (!f.isnum(start) && w.x.c) v = put(Add, v, f.number(w.x.c));
+      for (auto t : w.x.inv) v = put(Add, v, t.second == 1 ? t.first : put(Mul, t.first, f.number(t.second)));
+      const Ref q = f.newtmp(cls), qn = f.newtmp(cls);
+      Phi p;
+      p.to = q, p.cls = cls;
+      for (int32_t s : f.blk[h].pred) p.blk.push_back(s), p.arg.push_back(s == pre ? v : qn);
+      f.blk[h].phi.push_back(std::move(p));
+      f.tmp[q].blk = h, f.tmp[q].ins = -1;
+      Ins i;
+      i.op = Add, i.cls = i.acls = cls, i.a = q, i.b = f.number(mul(step, w.x.scale)), i.to = qn;
+      i.loc = old.loc;
+      steps.push_back(i);
+      Ins &was = f.blk[w.blk].ins[(size_t)w.ins];   // (put may have moved the block's instructions: pre is not of the loop, but be sure)
+      now.emplace_back(was.to, q);
+      was = Ins();
+      was.op = Nop;
+    }
+    // (read in its place everywhere: the instructions that made the old value have no reader left)
+    auto fit = [&](Ref &r) {
+      for (auto &t : now)
+        if (r == t.first) r = t.second;
+    };
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      for (Phi &p : b.phi)
+        for (Ref &r : p.arg) fit(r);
+      for (Ins &i : b.ins) {
+        if (i.op == Nop) continue;
+        fit(i.a), fit(i.b);
+        if (i.op == Select || i.op == Maskstore) fit(i.aux);
+        if (i.op == Call) {
+          fit(f.calls[i.aux].env);
+          for (Arg &a : f.calls[i.aux].args) fit(a.r);
+        }
+      }
+      fit(b.jarg);
+    }
+    // their steps, behind the count's own
+    f.blk[f.tmp[next].blk].ins.insert(f.blk[f.tmp[next].blk].ins.begin() + f.tmp[next].ins + 1, steps.begin(), steps.end());
+    any = true;
+    count_uses(f);
+    // what made the old values goes, where nothing else reads it
+    for (bool more = true; more;) {
+      more = false;
+      for (size_t k = mine.size(); k-- > 0;) {
+        std::vector<Ins> &v = f.blk[mine[k]].ins;
+        for (size_t j = v.size(); j-- > 0;) {
+          Ins &i = v[j];
+          if (i.to <= 0 || f.tmp[i.to].nuse || !(i.op == Add || i.op == Sub || i.op == Neg || i.op == Copy || i.op == Mul || i.op == Shl)) continue;
+          for (Ref r : {i.a, i.b})
+            if (r > 0) f.tmp[r].nuse--;
+          i = Ins();
+          i.op = Nop;
+          more = true;
+        }
+      }
+    }
+    for (int32_t bi : mine) {
+      std::vector<Ins> &v = f.blk[bi].ins;
+      v.erase(std::remove_if(v.begin(), v.end(), [](const Ins &i) { return i.op == Nop; }), v.end());
+    }
+    place(f);
+    part.resize(f.tmp.size(), 0);
+  }
+  return any;
+}
+
 // Small branches that only choose values: both sides are computed, and conditional moves choose. As in QBE's ifopt.c, two
 // instructions a side and two values at most. Returns whether there was one.
 // moves: the machine has them; else only what becomes a comparison's value changes.
@@ -1856,6 +2098,20 @@ void optimize(Module &m, Fn &f) {
       prune_edges(f);
       repair(f);
     }
+  }
+  place(f);
+  hoist(f);
+  if (reduce(f)) {
+    {   // (the first values are sums and products like others: the same ones are one, by 8 is a shift)
+      Opt o(f, opt.ptr());
+      o.gvn();
+      if (o.changed) {
+        prune_edges(f);
+        repair(f);
+      }
+    }
+    place(f);
+    hoist(f);   // (and may be made before the loop around)
   }
   if (ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips))) {
     repair(f);

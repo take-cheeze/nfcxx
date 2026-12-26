@@ -42,7 +42,10 @@ One function at a time (`ir.h` has the data):
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants.
+   simplifications; divisions by constants; what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
+   count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
+   number, three instructions or more go for it, three such values a loop at most).
 3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
    `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
    which registers the ABI gives to an argument.
