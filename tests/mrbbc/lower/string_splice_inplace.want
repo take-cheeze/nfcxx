@@ -1,0 +1,1 @@
+["0123456789012345678901234ABCDE012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789", true, true, [0, 0, 0, 0, 0, 500, 0, 0, 0, 1014], 0, 100, 14075, "same length as itself, in a buffer of its own......", "A literal of the program, long enough to have a buffer", "a literal of the program, long enough to have a buffer", FrozenError]

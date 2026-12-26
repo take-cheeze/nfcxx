@@ -556,6 +556,7 @@ struct Shared {
   struct PackedMember { std::size_t site; long off; int kind; };
   std::map<int, PackedMember> packed_acc;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> packed_index;
+  std::vector<long> packed_size;  // by packed_index: the bytes of a record
   std::set<int> struct_acc;  // the accessors of every struct_sites site
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
@@ -1004,6 +1005,11 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
+  // is set: the record's address, and the member's accessor (lower_send's prologue)
+  std::size_t elem_pc = SIZE_MAX;
+  std::string elem_flag, elem_rec;
+  int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;

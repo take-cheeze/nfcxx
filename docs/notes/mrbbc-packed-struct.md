@@ -103,6 +103,12 @@ to the runtime for an `f32`, for an Integer outside the small range, for a write
 `tests/mrbbc/lower/packed_direct.rb` has the static path; `packed_direct_names.rb` and `packed_direct_undef.rb` break its
 assumption, and `run.sh` counts the class tests in all three.
 
+**A record of a packed array** (PACKED_ELEM). In `array[i].member`, with nothing between the two calls, the index read leaves the
+array where it is when it is a packed array of the member's class and the index a small Integer in range, and the member is read
+from the record: no view is made. It needs one packed class for the name under the gates above, and no `[]` of the program on a
+module, a singleton, `Object` or the top level. Any other receiver or index takes the two calls. A write (`array[i].member = x`)
+a record kept in a variable, and the index written as a literal `0` (an opcode of its own) still make the view. `tests/mrbbc/lower/packed_direct_elem.rb`.
+
 ## How the runtime keeps it
 
 - `mrbbc_struct_pack(cls, kind)` follows each member's `mrbbc_struct_member` and builds the class's `PkLayout`
@@ -139,11 +145,18 @@ assumption, and `run.sh` counts the class tests in all three.
 | Array of packed instances | 0.70 s | 151 MB |
 | `Klass.array` | 1.29 s | 69 MB |
 
-An array's records are the smallest and slower to walk than an Array of instances: each element read makes a view.
+An array's records are the smallest and slower to walk than an Array of instances: `s = a[i]` makes a view. Three reads of
+`a[i].member` a record, ten times over the same 2 000 000, make none:
+
+| | time | peak memory |
+|---|---|---|
+| Array of packed instances | 0.87 s | 150 MB |
+| `Klass.array` | 0.86 s | 69 MB |
+| `Klass.array`, `--no-recv-guards` (a view a read) | 4.44 s | 69 MB |
 
 ## Not done
 
-- An element read that makes no object where the view does not escape (`arr[i].value`).
+- A record in a variable (`r = arr[i]`), a block's parameter or a write that makes no object where the view does not escape.
 - `map` and the rest of Enumerable on a packed array, and iteration of one without a block.
 - A byte order other than the host's, and members that are byte arrays or nested records.
 - A world image of a program with a packed class is refused (NotImplementedError when the image is written): the image has

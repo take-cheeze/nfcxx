@@ -610,6 +610,18 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
     echo "FAIL packed direct: uses of the packed classes' words [$got], expected 2 1 1, and more with guards in packed_direct"
     fail=1
   fi
+  # PACKED_ELEM: array[i].member tests for the packed arrays' class and reads the record; not where the member has another method
+  packed_elem_uses() {
+    "$MRBC" -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
+    "$work/lower" --value=8 --pointer=8 "$work/packed_elem.rite" 2> /dev/null | grep -c '@"mrbbc_rt_pkarr"'
+  }
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nclass Q\n  def b = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe1.rb"
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nmodule Kernel\n  def [](i) = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe2.rb"
+  got="$(packed_elem_uses "$work/pe1.rb") $(packed_elem_uses "$work/pe2.rb")"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
+    fail=1
+  fi
 fi
 
 if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&

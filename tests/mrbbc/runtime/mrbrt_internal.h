@@ -32,6 +32,7 @@
 #define gc_top mrbbc_rt_gc_top
 #define pending_alias_owner mrbbc_rt_alias_owner
 #define unwind_pending mrbbc_rt_unwind_pending
+#define pkarr_cls mrbbc_rt_pkarr
 #define ivar_epoch mrbbc_rt_ivar_epoch
 #define meth_epoch mrbbc_rt_meth_epoch
 #define mrbbc_fret_req mrbbc_rt_fret_req

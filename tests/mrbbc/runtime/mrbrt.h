@@ -302,6 +302,7 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
  * ivar_epoch and meth_epoch (mrbrt_internal.h). An epoch starts at 1 and only grows, so a zeroed cell never matches. */
 extern MrbbcGCFrame *mrbbc_rt_gc_top;
 extern struct MClass *mrbbc_rt_alias_owner;
+extern struct MClass *mrbbc_rt_pkarr;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */

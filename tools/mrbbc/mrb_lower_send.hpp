@@ -545,6 +545,19 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // PACKED_ELEM: the receiver is still the packed array and the index when the flag is set (emit_packed_elem): the member read
+  // from the record, or, where the bytes alone do not do, the view made now, and the send as it is
+  if (c.elem_pc == in.pc) {
+    c.elem_pc = SIZE_MAX;
+    const std::string done = done_label(c);
+    c.line("(if " + c.elem_flag + " (then");
+    emit_packed_direct(c, sh, c.elem_m, c.reg(a), "", "", c.fret_acc && c.fret_name == name && flt_inline(), done, c.elem_rec);
+    if (sh.packed_acc.at(c.elem_m).kind / 2 == 3) c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(a) + "))");  // (a 64-bit one's Bignum)
+    c.line("))");
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "e", closed_blk);
+    c.line("(label " + done + ")");
+    return;
+  }
   // PACKED_STRUCT: Struct.packed of literal members and types (packed_names): the Struct class and each member's reader and
   // writer, as Struct.new's, then each member's type (mrbbc_struct_pack), which makes the class's instances keep it as bytes
   if (const auto pk = sh.struct_packed.find({&c.irep, in.pc}); pk != sh.struct_packed.end() && name == "packed") {

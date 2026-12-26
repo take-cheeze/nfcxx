@@ -1,0 +1,1 @@
+- mrbbc: `string[start, length] = value` of as many bytes as it replaces writes in place instead of copying the whole String.

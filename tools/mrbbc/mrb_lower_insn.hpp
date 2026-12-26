@@ -382,6 +382,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     }
     Region *here = region_at(in.pc);
     Ctx &c = here != nullptr ? *here->ctx : oc;
+    // (PACKED_ELEM: the read must take the record at once, in the same function: R[a] holds the array until it does)
+    if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
+      throw Refused("refused: internal: a packed record's read was not lowered as one");
     c.pc = in.pc;
     c.line("");
     flt_switch(c);
@@ -1521,6 +1524,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           site.var = c.fresh();
           c.line("(let " + site.var + " int (const int -1))");
         }
+        // PACKED_ELEM: `array[i].member` with nothing between the two: the member's reader takes the record's address
+        std::string pdone;
+        if (!zero_idx && take.empty() && !fgive && site.op == ChrSite::kNone && c.elem_pc == SIZE_MAX && idx + 1 < insns.size() && region_at(insns[idx + 1].pc) == here &&
+            insns[idx + 1].op == mrb::OP_SEND0 && insns[idx + 1].args[0] == x[0] && landing.count(insns[idx + 1].pc) == 0) {
+          const std::string member = sym_at(irep, insns[idx + 1].args[1], insns[idx + 1].pc);
+          const int m = enumerable_call(sh, member) ? -1 : packed_elem_reader(sh, member);
+          if (m >= 0) {
+            pdone = done_label(c);
+            c.elem_pc = insns[idx + 1].pc;
+            c.elem_m = m;
+            c.elem_flag = c.fresh();
+            c.elem_rec = c.fresh();
+            c.line("(let " + c.elem_flag + " bool (const bool 0))");
+            c.line("(let " + c.elem_rec + " (ptr unsigned_char) (offset " + c.reg(x[0]) + " 0))");
+          }
+        }
         // an item of a parameter its caller passed as values (vargs_body): the slot's, then past this code
         const std::string vdone = emit_vargs_getidx(c, sh, irep, in);
         // a far GETIDX of a literal array that is not made (ary_fuse) reads its items' slot
@@ -1541,6 +1560,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           emit_ary_get(c, sh, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
         }
+        if (!pdone.empty()) emit_packed_elem(c, sh, c.elem_m, x[0], pdone);
         if (site.op != ChrSite::kNone) {
           const std::string none = c.fresh();
           const std::string byte = emit_chr_at(c, c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), false);
@@ -1566,6 +1586,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (!done.empty()) c.line("(label " + done + ")");
         if (!vdone.empty()) c.line("(label " + vdone + ")");
+        if (!pdone.empty()) c.line("(label " + pdone + ")");
         if (fgive) unboxed[x[0]] = give;
         break;
       }

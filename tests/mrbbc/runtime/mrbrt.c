@@ -7874,7 +7874,7 @@ static long ivl_find(const MClass *c, long sym) {
   }
   return -1;
 }
-static MClass *pkarr_cls; /* PACKED_STRUCT: the class of the packed arrays, once one is made */
+MClass *pkarr_cls; /* PACKED_STRUCT: the class of the packed arrays, once one is made (mrbbc_rt_pkarr, RT_DIRECT) */
 /* sym's slot in c's layout, added at the end when it has none (-1: the layout is full). A ROM layout that learns a name (one
  * the lowering did not see set, as a native's) becomes the class's own copy first: the slots of its instances stay. */
 static long ivl_slot(MClass *c, long sym) {
@@ -8308,7 +8308,8 @@ void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
 #if UINTPTR_MAX > 0xffffffffu
 /* (the lowered code's kObjNslot, kObjSlots and kPkRefPtr: the bytes are at o + 1, or where the PkRef there points) */
 typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 &&
-                                  (sizeof(MV) != 8 || offsetof(PkRef, p) == 16) ? 1 : -1];
+                                  (sizeof(MV) != 8 || (offsetof(PkRef, p) == 16 && offsetof(PkRef, elem) == 24 &&
+                                                       offsetof(PkRef, n) == 32)) ? 1 : -1];
 #endif
 
 /* dst = the member f of the packed object self (dst may be self). A Float, and an Integer outside the small range, is a
@@ -15944,6 +15945,7 @@ RT_SHARED long str_char_span(const MStr *s, long i) {
 
 static long str_char_count(const MStr *s) {
   long i = 0, n = 0;
+  if (s->enc != MRBBC_ENC_UTF8) return s->len;
   while (i < s->len) {
     i += str_char_span(s, i);
     n++;
@@ -15954,6 +15956,7 @@ static long str_char_count(const MStr *s) {
 /* the byte offset of character n (the length past the end) */
 static long str_byte_at(const MStr *s, long n) {
   long i = 0;
+  if (s->enc != MRBBC_ENC_UTF8) return n < 0 ? 0 : n < s->len ? n : s->len;
   while (n-- > 0 && i < s->len) i += str_char_span(s, i);
   return i;
 }
@@ -47565,12 +47568,18 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   mrbbc_gc_leave(&frame);
 }
 
-/* the count bytes of recv from at replaced by value's. The bytes are built before an aliased receiver is modified. */
+/* the count bytes of recv from at replaced by value's (check_mutable has run: the bytes are recv's own). As many bytes as they
+ * replace are copied in place, so a write into a large String costs what it writes. Else the bytes are built before an aliased
+ * receiver is modified. */
 static void str_replace_bytes(const MV *recv, long at, long count, const MV *value) {
   long len = str_of(recv)->len, replen = str_of(value)->len, end = at + count, total = len - count + replen;
   MV roots[3];
   MrbbcGCFrame frame;
   MStr *out;
+  if (replen == count) {
+    if (count > 0) memmove(str_of(recv)->p + at, str_of(value)->p, (size_t)count);
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *value);
