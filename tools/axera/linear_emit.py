@@ -610,7 +610,7 @@ def emit_linear_from_samples(
 #   requantization block. Input pair ``j`` of a row sits in 72-byte block ``j // 18`` at
 #   ``j % 18``: low-nibble plane at +0, high plane at +18, outputs 16..31 of the group at
 #   +36; unused slots hold code 128.
-# * Segments (input pairs): ``nseg = ceil(pairs / 288)`` segments, the first holding
+# * Segments (input pairs): ``nseg = 1 + ceil((pairs - 288) / 272)`` segments, the first holding
 #   ``pairs - 272 * (nseg - 1)`` and the rest 272 each: ``k = 576`` is ``[288]``,
 #   ``768`` is ``[112, 272]``, ``1536`` is ``[224, 272, 272]`` and ``3072`` is
 #   ``[176, 272 x 5]``; Qwen3-0.6B's ``1024`` is ``[240, 272]`` and ``2048`` is
@@ -635,14 +635,15 @@ REG_CORE_ZP_X = 0x03D0
 
 
 def u16_segments(k: int) -> list[int]:
-    """Input pairs per segment of a U16 layer: ``ceil(pairs / 288)`` segments,
-    the first ``pairs - 272 * (n - 1)``, the rest 272 (checked at ``U16_K``)."""
+    """Input pairs per segment of a U16 layer: as few as keep the first at 288,
+    the first ``pairs - 272 * (n - 1)``, the rest 272 (native builds: ``U16_K``,
+    1696, 3376, 6144, 9728; the card stops on a first segment over 288)."""
     if k <= 0 or k % 2:
         raise ValueError(
             f"U16 linear layer with k = {k}: k must be a positive even number"
         )
     pairs = k // 2
-    nseg = -(-pairs // U16_FIRST_MAX)
+    nseg = 1 + max(0, -(-(pairs - U16_FIRST_MAX) // U16_SEGMENT))
     return [pairs - U16_SEGMENT * (nseg - 1)] + [U16_SEGMENT] * (nseg - 1)
 
 
@@ -821,8 +822,9 @@ def emit_linear_u16(
 
 def table_in_params(params: bytes, table: bytes) -> bool:
     """True when the weight table appears exactly once in ``npu_params``. A width
-    Pulsar2 does not lay out the rule's way compiles with the table absent or moved
-    (K = 6144 and 9728 at N = 2560; K = 4864, 5888 present): the check, not the size."""
+    Pulsar2 does not lay out the rule's way compiles with the table absent or moved:
+    the check, not the size. (6144 and 9728 were such widths until ``u16_segments``
+    was corrected.)"""
     return bool(table) and params.count(table) == 1
 
 

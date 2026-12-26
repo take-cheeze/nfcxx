@@ -8,14 +8,15 @@ the MCode blob and the model wrapper. It reads no Pulsar2 output.
 - Code: `tools/axera/linear_gen.py` (the generator), `tools/axera/linear_sweep.py` (native builds and the
   test fixture).
 - Tests (no Docker, no device): `tools/axera/tests/test_axera_linear_gen.py`, against
-  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 196 native builds).
+  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 242 native builds, 46 of them with 16-bit activations).
 - Everything was learned by comparing native builds (Pulsar2 7.0-lite, AX650, NPU1, MinMax) and by running
   generated models on the card. Nothing comes from Pulsar2's code.
 
 ## Result
 
 Range: 577 <= k <= 16384 (checked up to 10240), n up to 262144 (checked up to 10240 on the card), 1 to 128 rows,
-8-bit weights, 8-bit `x` and `y`, one core (NPU1) or three (NPU3).
+8-bit weights, 8-bit `x` and `y`, one core (NPU1) or three (NPU3). With 16-bit `x` and `y` (`bits=16`) `k` starts at 1;
+see "16-bit activations". This section is about 8 bits.
 
 | native builds, one core | rows | count | queues equal | equal but the delays | own schedule |
 | --- | --- | --- | --- | --- | --- |
@@ -31,7 +32,8 @@ Range: 577 <= k <= 16384 (checked up to 10240), n up to 262144 (checked up to 10
 - On an AX8850, 51 of these shapes (40 on one core, 11 on three) were run against the native build of the same
   weights and calibration, two or four inputs each: every output is bit-identical.
 - 60 random shapes (widths up to 10240, 1 to 128 rows, one or three cores; `linear_gen.py random 30 1` and
-  `random 30 2`) are all within 2.5 output steps of the float product.
+  `random 30 2`) are all within 2.5 output steps of the float product; 12 more (`random 12 7 8`) are within 0.51 steps of the product of the
+  rounded values.
 - Speed, generated against native (min of 10 or 20 runs, two rounds), PLaMo's MLP sizes:
 
 | cores | rows x k x n | generated ms | native ms |
@@ -141,12 +143,53 @@ than the three matrix engines it feeds. `x` and `y` are converted in three jobs,
 
 One row gains little from three cores (1.42 ms against 1.47 for 2560 x 10240): reading the weights sets the time.
 
+## 16-bit activations
+
+`build_model(..., bits=16)` is Pulsar2's `U16` linear layer: 8-bit weights, 16-bit `x` and `y`. PLaMo's layers use it.
+The program is the same; the differences:
+
+- A 72-byte block of a weight row holds 36 inputs, not 72, and the segments are 544 inputs, the first one at most 576
+  (`linear_emit.u16_segments`). Size and stride fields count bytes.
+- Widths are padded to 16 values (32 bytes), not 32.
+- **Short last chunk:** if the last chunk needs 16 outputs or fewer, it has 16: half the weight bytes, half the
+  requantization block, and every field that depends on 32 outputs changes. A full chunk there stops the card
+  (1 x 777 x 100).
+- The compute of the first segment is never launched alone.
+- A tensor over 32768 elements (64 KB) is converted in four jobs; one run may still have 65536 elements.
+
+Of the 46 native builds the queues of 18 are equal, of 9 equal but the delays, 19 have another schedule (in the
+three builds with 64, 100 and 288 inputs Pulsar2 uses another weight layout; the generator's works there too). The weight
+tables of the other 43 are equal.
+
+On the card 34 of these shapes (30 on one core, 4 on three) were run against the native build, four inputs each: every
+output is bit-identical. 34 random shapes (`random 14 5 16`, `random 20 6 16`) are within 0.7 output steps of the exact
+product of the rounded values. Speed, generated against native (min of 40 runs, two rounds):
+
+| cores | rows x k x n | generated ms | native ms |
+| --- | --- | --- | --- |
+| 1 | 1 x 2560 x 10240 | 1.44-1.47 | 1.50 |
+| 1 | 64 x 2560 x 10240 | 3.56-3.69 | 3.70-3.76 |
+| 1 | 64 x 10240 x 2560 | 3.61-3.69 | 3.59-3.61 |
+| 3 | 64 x 2560 x 10240 | 1.62-1.67 | 1.81 |
+| 3 | 64 x 10240 x 2560 | 1.65-1.68 | 1.79-1.94 |
+
+**A wrong rule in `linear_emit.py`:** `u16_segments` cut `ceil(pairs / 288)` segments. That gives a first segment of
+more than 288 pairs at some widths, such as 1696, 3376, 5696, 6144 and 9728, and the card stops on it. The number is
+`1 + ceil((pairs - 288) / 272)`. Native builds at 1696, 3376, 6144 and 9728 have exactly the tables of the corrected rule.
+This is why 6144 and 9728 had been noted as widths whose table is "absent".
+
 ## A rule that fitted every build and was wrong
 
 One mode bit of the matrix job was first read as "one row, or a padded last chunk". That agreed with all 24 multi-row
 builds at hand and gave 18 bit-identical runs, but 2 x 900 x 330 made the card stop the run. The bit follows the
 parity of the rows: the builds with padded outputs had 3, 5 and 7 rows. `linear_gen.py random COUNT SEED` was added
 after this; it draws shapes nobody picked.
+
+The 16-bit builds then showed what the bit is: it is set when the outputs of all rows are not a multiple of 64 bytes.
+With 8 bits a chunk is 32 bytes a row, hence the parity. With 16 bits only the short chunk can set it.
+
+`random` compares with the product of the rounded input and weights, not the float one. At 16 bits the weights' rounding
+alone moves the output by hundreds of steps, which would hide errors.
 
 ## What is fitted, not derived
 
@@ -162,9 +205,9 @@ after this; it draws shapes nobody picked.
 
 ## Limits
 
-- `k <= 576` uses other weight layouts (64-output tiles, plain bytes); not generated.
-- 8-bit weights and 8-bit `x` and `y`. The PLaMo layers use 16-bit activations and are fused graphs with a cache,
-  not this program.
+- With 8-bit activations `k <= 576` uses other weight layouts (64-output tiles, plain bytes); not generated.
+- 8-bit weights only. A whole PLaMo layer is a fused graph (norms, attention, a cache), not this program.
+- `x` and `y` must fit the memory: 128 x 10240 x 2560 at 16 bits does not on one core and is refused.
 - Other calibrations than MinMax over uniform weights were not built; the calibration only enters as four
   numbers (two lanes, two zero points) and the requantization table.
 - No shape above 10240 inputs or 10240 outputs was run on the card.
@@ -182,4 +225,5 @@ AXCL_LXD_VM=axcl-vm python tools/axera/linear_sweep.py device ROOT 768,192 1024,
 # generated layers on the card against the float product
 AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py device 888,424 640,32 2560,10240,64,3
 AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py random 30 1
+AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py random 14 5 16   # 16-bit activations
 ```

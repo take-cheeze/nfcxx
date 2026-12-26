@@ -13,7 +13,8 @@ Range (``ValueError`` outside it)
 * ``577 <= k <= 16384`` (checked up to 10240), ``1 <= n <= 262144`` (checked
   up to 10240 on the card), 1 to 128 rows. Smaller ``k`` uses other weight
   layouts; not generated.
-* One core (NPU1) or three (NPU3); 8-bit weights and 8-bit ``x`` and ``y``.
+* One core (NPU1) or three (NPU3); 8-bit weights; 8-bit ``x`` and ``y``, or
+  16-bit ones (``bits=16``, then from ``k = 1``).
 
 How a queue is written
 ----------------------
@@ -59,6 +60,14 @@ requantization block.
   ``y`` is placed in the weight region.
 * ``k`` is rounded up to a multiple of 32 for the matrix engines; padded
   inputs and outputs have zero weights.
+
+16-bit activations
+------------------
+
+The same program with half as many inputs in a weight block, input segments of
+544 (the first at most 576) and widths padded to 16. A last chunk that needs 16
+outputs or fewer has only 16; the card stops a run with 32 there. The counts
+below are of the 8-bit layer; the 16-bit ones are in the note.
 
 Three cores
 -----------
@@ -111,8 +120,9 @@ Marked ``FITTED`` in the code, with what they were fitted on:
 * the two ``a4`` delays of a one-segment layer (``4 * rows - 55`` and
   ``4 * rows - 19``), from 9 to 16 weight-row blocks;
 * which chunks each copy engine takes for an odd count (one core);
-* one mode bit that follows the parity of the rows. An earlier reading of it
-  fitted every native build at hand and was wrong; the card stopped the run;
+* one mode bit, set when a chunk's outputs are no multiple of 64 bytes. An
+  earlier reading of it fitted every native build at hand and was wrong; the
+  card stopped the run;
 * the constants of each unit that no build varies (most of the registers).
 """
 
@@ -142,15 +152,21 @@ SCRATCH_BYTES = 0x8000  # the scratch window; the weight region is all memory be
 MEMORY = {1: 0x2F7000, 3: 0xAF7000}  # cores -> address of the scratch window
 #: engine kinds of the queues, in queue order
 KINDS = {1: [0, 0, 2, 1, 4], 3: [0] * 6 + [2] * 3 + [1] * 3 + [4] * 3}
-K_MIN, K_MAX = 577, 16384
+K_MIN, K_MAX = {8: 577, 16: 1}, 16384
 LAUNCH = 0x1000000
 ROWS_MAX = 128
 SPLIT_3 = 4096  # own choice: smaller tensors are converted by one core
+STEPS_OK = 2.0  # output steps a run may differ from the product of the rounded values
 IO_JOB = 65536  # elements in one run of a QUANT or DEQUANT job (native builds)
 
 
 def r32(v: int) -> int:
     return -(-v // 32) * 32
+
+
+def pitch(width: int, bits: int = 8) -> int:
+    """``width`` rounded up so that a row of values is a multiple of 32 bytes."""
+    return r32(width * bits // 8) * 8 // bits
 
 
 def sig(engine: int, k: int) -> int:
@@ -206,59 +222,69 @@ class Queue:
         return self.out
 
 
-def io_jobs(width: int, rows: int, cores: int = 1) -> list[tuple[int, int, int]]:
+def io_jobs(
+    width: int, rows: int, cores: int = 1, bits: int = 8
+) -> list[tuple[int, int, int]]:
     """``(first element, elements per run, runs)`` of each conversion job of a
     ``rows x width`` tensor. Up to ``IO_JOB`` elements are one job, more are
     four (Pulsar2 uses four, and 8 or 16 for the largest tensors). A job is one long run; if that is over
     ``IO_JOB`` elements, or the rows are padded, it is one run per row. On three cores a
     tensor over ``SPLIT_3`` elements is three jobs, one per core."""
-    total = width * rows
+    total, limit, al = width * rows, IO_JOB * 8 // bits, 256 // bits
     if cores == 3 and total > SPLIT_3:
         if rows < 3:
-            step = r32(-(-total // 3))
-            if width % 32 == 0 or rows == 1:
+            step = pitch(-(-total // 3), bits)
+            if width % al == 0 or rows == 1:
                 if step > IO_JOB:
                     raise ValueError(f"{width} elements are too many to convert")
                 return [(i, min(step, total - i), 1) for i in range(0, total, step)]
         step = -(-rows // 3)
         jobs = [(i * width, min(step, rows - i)) for i in range(0, rows, step)]
-        return [_job(at, width, r) for at, r in jobs]
-    if total <= IO_JOB:
-        return [(0, width, rows) if width % 32 else (0, total, 1)]
+        return [_job(at, width, r, bits) for at, r in jobs]
+    if total <= limit:
+        return [(0, width, rows) if width % al else (0, total, 1)]
     if rows == 1:
-        step = r32(-(-total // 4))
+        step = pitch(-(-total // 4), bits)
         if step > IO_JOB:
             raise ValueError(f"a row of {width} elements is too long to convert")
         return [(i, min(step, total - i), 1) for i in range(0, total, step)]
     step = -(-rows // 4)
     jobs = [(i * width, min(step, rows - i)) for i in range(0, rows, step)]
-    return [_job(at, width, r) for at, r in jobs]
+    return [_job(at, width, r, bits) for at, r in jobs]
 
 
-def _job(at: int, width: int, rows: int) -> tuple[int, int, int]:
-    whole = width % 32 == 0 and rows * width <= IO_JOB
+def _job(at: int, width: int, rows: int, bits: int) -> tuple[int, int, int]:
+    whole = width * bits % 256 == 0 and rows * width <= IO_JOB
     return (at, rows * width, 1) if whole else (at, width, rows)
 
 
 class Plan:
     """Chunks and buffers of the ``k x n`` layer for ``rows`` input rows."""
 
-    def __init__(self, k: int, n: int, rows: int = 1, cores: int = 1):
-        if not K_MIN <= k <= K_MAX:
+    def __init__(self, k: int, n: int, rows: int = 1, cores: int = 1, bits: int = 8):
+        if bits not in K_MIN:
+            raise ValueError(f"linear layer {k}x{n}: bits must be 8 or 16")
+        if not K_MIN[bits] <= k <= K_MAX:
             raise ValueError(
-                f"linear layer {k}x{n}: only {K_MIN} <= k <= {K_MAX} is generated "
-                "(the wide weight layout)"
+                f"linear layer {k}x{n}: only {K_MIN[bits]} <= k <= {K_MAX} is "
+                f"generated for {bits}-bit inputs"
             )
         if n < 1:
             raise ValueError(f"linear layer {k}x{n}: no outputs")
         if not 1 <= rows <= ROWS_MAX:
             raise ValueError(f"linear layer {k}x{n}: rows must be in 1..{ROWS_MAX}")
         self.k, self.n, self.R = k, n, rows
-        self.K = r32(k)  # the matrix engines work on k rounded up to 32
-        pairs, self.seg_off, self.G = le.wide_layout(self.K)
+        self.bits, self.B = bits, bits // 8  # B: bytes of a value of x or y
+        self.K = pitch(k, bits)  # the matrix engines work on rows of whole 32 bytes
+        self.N = pitch(n, bits)
+        #: inputs in one 72-byte block of a weight row
+        self.block = 72 // self.B
+        layout = le.wide_layout if bits == 8 else le.u16_layout
+        pairs, self.seg_off, self.G = layout(self.K)
         self.S = len(pairs)  # input segments (the first is the remainder)
         self.seg_in = [2 * q for q in pairs]
-        self.seg_len = [16 * le._row_bytes(q) + 256 for q in pairs]
+        row = le._row_bytes if bits == 8 else le._u16_row_bytes
+        self.seg_len = [16 * row(q) + 256 for q in pairs]
         self.seg_x = [sum(self.seg_in[:i]) for i in range(self.S)]
         self.C = -(-n // 32)
         if cores not in MEMORY:
@@ -289,17 +315,27 @@ class Plan:
         self.computed = {
             c: (e, i) for e, cs in self.work.items() for i, c in enumerate(cs)
         }
-        self.x_jobs, self.y_jobs = io_jobs(k, rows, cores), io_jobs(n, rows, cores)
+        self.x_jobs, self.y_jobs = (io_jobs(v, rows, cores, bits) for v in (k, n))
         if self.C * self.S > 0xFFFF:
             raise ValueError(f"linear layer {k}x{n}: more than 65535 signals")
         self.ring = 0  # chunk pairs held at once when the region is reused (0: all fit)
         if cores != 1 or not self._bump_layout():
             self._ring_layout()
 
+    def outs(self, c: int) -> int:
+        """Outputs of chunk ``c``: 32, or 16 for a last 16-bit chunk that needs no
+        more (the card stops a run with 32 there)."""
+        return min(32, self.N - 32 * c) if self.bits == 16 else 32
+
+    def part(self, c: int, sg: int) -> tuple[int, int]:
+        """``(offset in npu_params, bytes)`` of segment ``sg`` of chunk ``c``."""
+        o = self.outs(c)
+        return c * self.G + self.seg_off[sg] * o // 32, self.seg_len[sg] * o // 32
+
     def _start(self) -> None:
         self._off, self._scratch = 0, self.base
         self.param_x = self._alloc(4 * len(self.x_jobs))
-        self.x = self._alloc(r32(self.k) * self.R, self.k * self.R)
+        self.x = self._alloc(self.B * self.K * self.R, self.B * self.k * self.R)
 
     def _alloc(self, size: int, rule: int | None = None) -> int:
         """Bump allocation: at most 1024 bytes in the scratch window, more in
@@ -312,7 +348,7 @@ class Plan:
         return at
 
     def _alloc_y(self) -> None:
-        self.y = self._alloc(r32(self.n) * self.R, self.n * self.R)
+        self.y = self._alloc(self.B * self.N * self.R, self.B * self.n * self.R)
 
     def _fits(self) -> bool:
         return self._off <= self.base and self._scratch <= self.end
@@ -326,7 +362,7 @@ class Plan:
             for sg in range(self.S):
                 for c in pair:
                     self.dst[(c, sg)] = self._off
-                    self._off += self.seg_len[sg]
+                    self._off += r32(self.part(c, sg)[1])
                     if sg == 0 and self.S > 1:
                         self.acc[c] = self._alloc(128 * self.R)
                     if (c, sg) == (0, self.S - 1):
@@ -407,7 +443,8 @@ def copy_queue(e: int, p: Plan) -> list[tuple]:
             m, place = p.computed[chunks[i - p.ring]]
             q.raw(A2, 0, wait(m, place + 1))
         c = chunks[i]
-        src, dst, ln = c * p.G + p.seg_off[sg], p.dst[(c, sg)], p.seg_len[sg] - 1
+        (src, ln), dst = p.part(c, sg), p.dst[(c, sg)]
+        ln -= 1
         if kind == 4:
             q.unit(
                 0x100,
@@ -448,9 +485,9 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
     """Matrix engine ``e``. ``slot_table``: the order of queue 0's final waits,
     one per other engine (per-build noise in native builds; any order is
     accepted)."""
-    n, R = p.n, p.R
+    n, R, B = p.n, p.R, p.B
     more = R - 1
-    stride = 0 if R == 1 else p.K  # of the rows of x
+    stride = 0 if R == 1 else B * p.K  # of the rows of x
     chunks = p.work[e]
     q = Queue(0)
     q.raw(A7, 0xA00, 0)
@@ -478,20 +515,21 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
         c, place = p.loaded[chunk]
         ready = wait(c, place * S + sg + 1)
         ks = p.seg_in[sg]
-        rows = -(-ks // 72)  # 72-input (36-pair) blocks of a weight row
-        full = (
-            (ks % 72) // 36 if ks % 72 else 2
-        )  # whole 36-input blocks in the last one
-        dst, ln = p.dst[(chunk, sg)], p.seg_len[sg]
+        rows = -(-ks // p.block)  # 72-byte blocks of a weight row
+        half = p.block // 2
+        full = (ks % p.block) // half if ks % p.block else 2  # whole halves of the last
+        dst, ln = p.dst[(chunk, sg)], p.part(chunk, sg)[1]
+        outs = p.outs(chunk)
+        whole, rq = outs == 32, 8 * outs  # rq: bytes of the requantization block
         kind = "F" if S == 1 else "A" if sg == 0 else "B" if sg == S - 1 else "M"
         q.raw(A2, 0, ready)
-        # the requantization block of this part of the chunk (its last 256 bytes)
+        # the requantization block of this part of the chunk (its end)
         q.unit(
             0x10000,
-            {0x240: 0xFF, 0x250: 0, 0x260: dst + ln - 256} | _zero(0x270, 0x2F0),
+            {0x240: rq - 1, 0x250: 0, 0x260: dst + ln - rq} | _zero(0x270, 0x2F0),
             a8=(0x250,),
         )
-        q.unit(0x2, {0x350: 0x100 | (rows - 1), 0x360: 0, 0x370: 0x40018})
+        q.unit(0x2, {0x350: whole << 8 | (rows - 1), 0x360: 0, 0x370: 0x40018})
         q.write(0x230, 0x10002)
         q.launch(0x2000000)
         if job == 0:
@@ -504,10 +542,17 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
         # its weight rows
         q.unit(
             0x10000,
-            {0x240: ln - 257, 0x250: 0, 0x260: dst} | _zero(0x270, 0x2F0),
+            {0x240: ln - rq - 1, 0x250: 0, 0x260: dst} | _zero(0x270, 0x2F0),
             a8=(0x250,),
         )
-        q.unit(0x2, {0x350: 0x10 | (rows - 1), 0x360: 0, 0x370: 0x4005B})
+        q.unit(
+            0x2,
+            {
+                0x350: whole << 4 | (rows - 1),
+                0x360: 0,
+                0x370: 0x4005B if B == 1 else 0x4005C,
+            },
+        )
         if pending:
             q.write(0x230, 0x11FF03)
             q.launch(0x3000000)  # this load and the compute staged before it
@@ -522,15 +567,20 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
                     q.raw(A2, 0, wait(m, p.main_signals(j)[1]))
         # stage the compute of this part
         partial = kind in "AM"
-        # FITTED: one bit follows the parity of the rows; wrong, the card stops the run
-        mode_4 = 0x03185 if partial else 0x4F185 if R % 2 else 0x0F185
-        q.unit(0x4, {0x390: mode_4 | (rows + 31) << 19})
+        # one bit is set when the outputs of all rows are not a multiple of 64
+        # bytes; wrong, the card stops the run
+        mode_4 = 0x03185 if partial else 0x0F185
+        if B == 2:
+            mode_4 = 0x03205
+        if not partial and B * outs * R % 64:
+            mode_4 |= 0x40000
+        q.unit(0x4, {0x390: mode_4 | (rows - 1 + 32 * whole) << 19})
         if kind in "FA":
             q.unit(
                 0x8000,
                 {
                     0xCC0: 0x1FF00,
-                    0xCD0: (ks if partial else ks * R) - 1,
+                    0xCD0: B * (ks if partial else ks * R) - 1,
                     0xCE0: 0,
                     0xCF0: p.x,
                 }
@@ -541,15 +591,20 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
         else:
             q.unit(
                 0xC000,
-                {0xBA0: 0xFE80, 0xBB0: ks - 1, 0xBC0: 0, 0xBD0: p.x + p.seg_x[sg]}
+                {
+                    0xBA0: 0xFE80,
+                    0xBB0: B * ks - 1,
+                    0xBC0: 0,
+                    0xBD0: p.x + B * p.seg_x[sg],
+                }
                 | _zero(0xBE0, 0xC60)
                 | {0xBE0: stride, 0xC20: more}
                 | {
                     0xCC0: 0x101FE80,
-                    0xCD0: 0x7F,
+                    0xCD0: 4 * outs - 1,
                     0xCE0: 0,
                     0xCF0: p.acc[chunk],
-                    0xD00: 0x80 if more else 0,
+                    0xD00: 4 * outs if more else 0,
                     0xD40: more,
                     0xF40: 0,
                     0xF50: 0,
@@ -557,39 +612,43 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
                 a8=(0xBC0, 0xCE0),
             )
         mode = {"F": 0, "A": 0x1000000, "M": 0x9000000, "B": 0x8000000}[kind]
+        if B == 2:
+            mode = {"F": 0x3000000, "A": 0x6000000, "M": 0x6010000, "B": 0x3010000}[
+                kind
+            ]
         q.unit(
             0x1,
             {
-                0x380: 2 * rows * R - 1,
+                0x380: (1 + whole) * rows * R - 1,
                 0x3A0: 0x11000000 | (0 if kind in "FA" else more),
-                0x3B0: (rows + 271) << 17 | (rows - 1) << 12 | more,
-                0x3C0: 0x1000000 | more,
+                0x3B0: (rows - 1 + 272 * whole) << 17 | (rows - 1) << 12 | more,
+                0x3C0: whole << 24 | more,
                 0x3D0: mode | zp_x,
-                0x3E0: 0x20 * R if partial else 8,
-                0x3F0: 0 if kind in "FA" else 0x80,
-                0x400: (ks // 32 * R - 1) * 0x10001,
+                0x3E0: outs * R if partial else B * outs // 4,
+                0x3F0: 0 if kind in "FA" else 4 * outs,
+                0x400: (B * ks // 32 * R - 1) * 0x10001,
                 0x410: 0x200000,
                 0x420: (2 * full + 1) << 24 | (rows - 1) << 12 | more,
-                0x430: (ks // 4) * 0x100001,
-                0x440: (1 << ks % 36) - 1,
+                0x430: (B * ks // 4) * 0x100001,
+                0x440: (1 << B * (ks % half)) - 1,
                 0x470: 0,
                 0x480: 0x80 if kind in "FA" else 0x40,
                 0x4D0: 0x76543210,
             },
         )
         if partial:
-            out = {0x1040: 128 * R - 1, 0x1050: 0, 0x1060: p.acc[chunk]}
+            out = {0x1040: 4 * outs * R - 1, 0x1050: 0, 0x1060: p.acc[chunk]}
         else:
             out = {
-                0x1040: min(32, n - 32 * chunk) - 1,
+                0x1040: B * min(32, n - 32 * chunk) - 1,
                 0x1050: 0,
-                0x1060: p.y + 32 * chunk,
+                0x1060: p.y + B * 32 * chunk,
             }
         out |= _zero(0x1070, 0x10F0)
         if not partial and more:
-            out |= {0x1070: r32(n), 0x10B0: more}
+            out |= {0x1070: B * p.N, 0x10B0: more}
         q.unit(0x100000, out, a8=(0x1050,))
-        if kind == "A" and R == 1:
+        if kind == "A" and R == 1 and B == 1:
             q.write(0x230, 0x108001)
             q.launch(0x1000000)
         else:
@@ -608,7 +667,7 @@ def main_queue(
     cores each converts its share, engine 0 loads the parameters for all.
     ``lane_x`` and ``lane_y`` are the bits of
     ``float32(1 / s_x)`` and ``float32(s_y)``."""
-    k, n = p.k, p.n
+    k, n, B = p.k, p.n, p.B
     q = Queue(2)
     q.raw(A7, 0xA00, 0)
 
@@ -672,7 +731,7 @@ def main_queue(
         q.raw(A2, 0, sig(engine, s_x))
         q.raw(A2, 0, sig(engine, s_end))
         return q.pad()
-    off = gs.param_offset(nx + ny, p.C * p.G, 0)
+    off = gs.param_offset(nx + ny, sum(p.part(p.C - 1, p.S - 1)), 0)
     if me == 0:
         param(gs.slot_param(0), off, p.param_x, nx)
         if s_px:
@@ -682,7 +741,7 @@ def main_queue(
     # QUANT: the graph input x (float32) to 8 bits
     for j in self_x:
         start, width, rows = p.x_jobs[j]
-        at = p.x + (start // k * p.K if rows > 1 or width == k else start)
+        at = p.x + B * (start // k * p.K if rows > 1 or width == k else start)
         q.unit(
             0x100,
             {0x280: 0x80, 0x290: 0x1003FD00, 0x2A0: 4 * width - 1, 0x2B0: 1}
@@ -694,12 +753,12 @@ def main_queue(
             before=(0x2C0, a7(p.param_x, j)),
         )
         a70 = 7 if width % 8 == 0 else width - 1
-        q.unit(0x1, core(lane_x, 0xA, a70, zp_x, 0, 2, width))
+        q.unit(0x1, core(lane_x, 0xA, a70, zp_x, 0, 2 * B, width))
         q.unit(
             0x100000,
-            {0x710: width - 1, 0x720: 0, 0x730: at}
+            {0x710: B * width - 1, 0x720: 0, 0x730: at}
             | _zero(0x740, 0x7C0)
-            | rows_of((0x740, 0x780), p.K, rows),
+            | rows_of((0x740, 0x780), B * p.K, rows),
             a8=(0x720,),
         )
         q.write(0x160, 0x100101)
@@ -721,17 +780,17 @@ def main_queue(
     # DEQUANT: 8 bits to the graph output y (float32)
     for j in self_y:
         start, width, rows = p.y_jobs[j]
-        at = p.y + (start // n * r32(n) if rows > 1 or width == n else start)
+        at = p.y + B * (start // n * p.N if rows > 1 or width == n else start)
         q.unit(
             0x100,
-            {0x280: 0x80, 0x290: 0x3FD00, 0x2A0: width - 1, 0x2B0: 0, 0x2C0: at}
+            {0x280: 0x80, 0x290: 0x3FD00, 0x2A0: B * width - 1, 0x2B0: 0, 0x2C0: at}
             | _zero(0x2D0, 0x340)
-            | rows_of((0x2D0, 0x310), r32(n), rows)
+            | rows_of((0x2D0, 0x310), B * p.N, rows)
             | {0x350: 0, 0x930: 0},
             a8=(0x2B0,),
         )
-        a70 = 0x1F if width % 32 == 0 else width - 1
-        q.unit(0x1, core(lane_y, 2, a70, 0, zp_y, 0xA, width))
+        a70 = 32 // B - 1 if width % (32 // B) == 0 else width - 1
+        q.unit(0x1, core(lane_y, 2 * B, a70, 0, zp_y, 0xA, width))
         q.unit(
             0x100000,
             {0x710: 4 * width - 1, 0x720: 3, 0x730: 0x10 + j}
@@ -748,10 +807,10 @@ def main_queue(
 
 
 def queues(
-    k, n, lane_x, zp_x, lane_y, zp_y, slot_table=None, rows=1, cores=1
+    k, n, lane_x, zp_x, lane_y, zp_y, slot_table=None, rows=1, cores=1, bits=8
 ) -> list[list[tuple]]:
     """The engine queues (5 or 15) of the ``k x n`` layer, as record tuples."""
-    p = Plan(k, n, rows, cores)
+    p = Plan(k, n, rows, cores, bits)
     out = []
     for e, kind in enumerate(KINDS[cores]):
         if kind == 0:
@@ -779,6 +838,7 @@ def params(
     zp_y: int,
     rows: int = 1,
     cores: int = 1,
+    bits: int = 8,
 ) -> bytes:
     """``npu_params``: the weight table (inputs and outputs padded to
     multiples of 32 with zero weights: code 128, requantization bias and
@@ -787,12 +847,27 @@ def params(
     codes, s_w = le.weight_codes(w)
     bias, m = le._requant_f64(codes, s_w, s_x, zp_x, s_y, zp_y)
     n, k = codes.shape
-    codes = np.pad(codes, ((0, r32(n) - n), (0, r32(k) - k)), constant_values=128)
+    codes = np.pad(
+        codes, ((0, r32(n) - n), (0, pitch(k, bits) - k)), constant_values=128
+    )
     bias, m = np.pad(bias, (0, r32(n) - n)), np.pad(m, (0, r32(n) - n))
-    jobs = io_jobs(k, rows, cores) + io_jobs(n, rows, cores)
-    offs = [4 * first for first, _, _ in jobs]
-    tail = np.array(offs * 5, "<u4").tobytes()
-    return le._wide_table(codes, bias, m).tobytes() + tail
+    jobs = io_jobs(k, rows, cores, bits) + io_jobs(n, rows, cores, bits)
+    starts = [4 * first for first, _, _ in jobs]
+    tail = np.array(starts * 5, "<u4").tobytes()
+    if bits == 8:
+        return le._wide_table(codes, bias, m).tobytes() + tail
+    table = le._u16_table(codes, bias, m)
+    if 0 < pitch(n, 16) % 32:
+        # a last chunk of 16 outputs: the first half of each 72-byte block and of
+        # the biases and multipliers
+        segs, offs, size = le.u16_layout(codes.shape[1])
+        last, short = table[-size:], []
+        for pairs, at in zip(segs, offs, strict=True):
+            end = at + 16 * le._u16_row_bytes(pairs)
+            short.append(last[at:end].reshape(-1, 2, 36)[:, 0].reshape(-1))
+            short.append(last[end : end + 256].reshape(2, 2, 64)[:, 0].reshape(-1))
+        table = np.concatenate([table[:-size], *short])
+    return table.tobytes() + tail
 
 
 NEU = "subgraph_npu_0_b1_neu"
@@ -814,6 +889,7 @@ def build_model(
     slot_table=None,
     rows: int = 1,
     cores: int = 1,
+    bits: int = 8,
 ) -> onnx.ModelProto:
     """The compiled model of ``y = x @ w`` for float weights ``w [in, out]``
     and the affine 8-bit quantization of ``x [rows, in]`` and ``y [rows, out]``."""
@@ -822,17 +898,18 @@ def build_model(
         raise ValueError(f"expected weights [in, out], got {w.shape}")
     k, n = w.shape
     zp_x, zp_y = int(zp_x), int(zp_y)
-    if not (0 <= zp_x <= 255 and 0 <= zp_y <= 255):
-        raise ValueError(f"zero points x={zp_x}, y={zp_y}: both must be in 0..255")
+    top = (1 << bits) - 1
+    if not (0 <= zp_x <= top and 0 <= zp_y <= top):
+        raise ValueError(f"zero points x={zp_x}, y={zp_y}: both must be in 0..{top}")
     if not (s_x > 0 and s_y > 0):
         raise ValueError(f"scales must be positive: x={s_x}, y={s_y}")
     lane_x = gs._f32bits(1 / np.float32(s_x))
     lane_y = gs._f32bits(s_y)
     segs = [
         segment_bytes(r)
-        for r in queues(k, n, lane_x, zp_x, lane_y, zp_y, slot_table, rows, cores)
+        for r in queues(k, n, lane_x, zp_x, lane_y, zp_y, slot_table, rows, cores, bits)
     ]
-    par = params(w, s_x, zp_x, s_y, zp_y, rows, cores)
+    par = params(w, s_x, zp_x, s_y, zp_y, rows, cores, bits)
     ins, outs, syms = gs.io_tables([(x, 4 * k * rows)], [(y, 4 * n * rows)], len(par))
     kinds = KINDS[cores]
     comp = [
@@ -921,22 +998,23 @@ def build_model(
     return m
 
 
-def minmax(a: np.ndarray) -> tuple[float, int]:
-    """Scale and zero point of the 8-bit grid over ``[min(a, 0), max(a, 0)]``."""
+def minmax(a: np.ndarray, bits: int = 8) -> tuple[float, int]:
+    """Scale and zero point of the ``bits`` grid over ``[min(a, 0), max(a, 0)]``."""
     lo, hi = min(float(np.min(a)), 0.0), max(float(np.max(a)), 0.0)
-    s = (hi - lo) / 255.0
-    return s, int(np.clip(round(-lo / s), 0, 255))
+    top = (1 << bits) - 1
+    s = (hi - lo) / top
+    return s, int(np.clip(round(-lo / s), 0, top))
 
 
-def random_shape(rng) -> tuple[int, int, int, int]:
-    """``(k, n, rows, cores)`` with odd and round widths, small ones more often."""
+def random_shape(rng, bits: int = 8) -> tuple[int, ...]:
+    """``(k, n, rows, cores, bits)`` with odd and round widths, small ones more often."""
     while True:
-        k = int(np.exp(rng.uniform(np.log(K_MIN), np.log(10240))))
+        k = int(np.exp(rng.uniform(np.log(K_MIN[bits]), np.log(10240))))
         n = int(np.exp(rng.uniform(0, np.log(10240))))
         rows = int(np.exp(rng.uniform(0, np.log(ROWS_MAX + 1))))
         k, n = (r32(v) if rng.random() < 0.4 else v for v in (k, n))
         if k * n <= 8_000_000:
-            return k, n, rows, int(rng.choice([1, 3]))
+            return k, n, rows, int(rng.choice([1, 3])), bits
 
 
 def _device(shapes: list[tuple[int, ...]]) -> int:
@@ -946,29 +1024,35 @@ def _device(shapes: list[tuple[int, ...]]) -> int:
     out, bad = os.environ.get("AXERA_LINEAR_GEN_OUT", "."), 0
     path = os.path.join(out, "linear_gen.axmodel")
     for shape in shapes:
-        k, n, rows, cores = (*shape, 1, 1)[:4]
+        k, n, rows, cores, bits = (*shape, *(1, 1, 8)[len(shape) - 2 :])
         rng = np.random.default_rng(k * 100003 + n)
         w = (rng.standard_normal((k, n)) * 0.05).astype(np.float32)
         x = rng.uniform(-2, 3, (rows, k)).astype(np.float32)
         ref = x @ w
-        cal = (*minmax(x), *minmax(ref))
-        onnx.save(build_model(w, *cal, rows=rows, cores=cores), path)
+        cal = (*minmax(x, bits), *minmax(ref, bits))
+        # the product the card should give: rounded input, rounded weights
+        codes, s_w = le.weight_codes(w)
+        step = np.float64(np.float32(cal[0]))
+        q = np.clip(np.round(x / step) + cal[1], 0, (1 << bits) - 1) - cal[1]
+        want = (q @ (np.asarray(codes, np.float64) - 128).T) * step * s_w
+        s_y, zp_y = cal[2:]
+        want = np.clip(want, -zp_y * s_y, ((1 << bits) - 1 - zp_y) * s_y)
+        onnx.save(build_model(w, *cal, rows=rows, cores=cores, bits=bits), path)
         r = pd.run_on_device_with_inputs(path, {"x": x.tobytes()})
-        what = f"{rows} x {k} x {n}, {cores} core(s): "
+        what = f"{rows} x {k} x {n}, {cores} core(s), {bits} bits: "
         if r.error:
             bad += 1
             print(what + "device error", r.error[-200:], flush=True)
             continue
         got = np.frombuffer(r.outputs[0], np.float32).reshape(ref.shape)
         rms = float(np.sqrt(np.mean(ref**2)))
-        # in output steps, per output channel: a wrong chunk or row stands out
-        worst = float(np.abs(got - ref).max() / cal[2])
-        ok = worst < 8
+        worst = float(np.abs(got - want).max() / s_y)
+        ok = worst < STEPS_OK
         bad += not ok
         err = float(np.sqrt(np.mean((got - ref) ** 2))) / rms
         print(
-            f"{what}rms error {err:.4f} of the output's rms, largest {worst:.1f} "
-            f"output steps{'' if ok else '  WRONG'}",
+            f"{what}rms error {err:.4f} of the output's rms, at most {worst:.2f} "
+            f"output steps from the rounded product{'' if ok else '  WRONG'}",
             flush=True,
         )
     print(f"{len(shapes)} shapes, {bad} bad")
@@ -978,11 +1062,13 @@ def _device(shapes: list[tuple[int, ...]]) -> int:
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[0] == "device":
         return _device([tuple(int(v) for v in a.split(",")) for a in argv[1:]])
-    if len(argv) == 3 and argv[0] == "random":
-        rng = np.random.default_rng(int(argv[2]))
-        return _device([random_shape(rng) for _ in range(int(argv[1]))])
-    print("usage: linear_gen.py device K,N[,ROWS[,CORES]] ...   (needs AXCL_LXD_VM)")
-    print("       linear_gen.py random COUNT SEED")
+    if len(argv) in (3, 4) and argv[0] == "random":
+        rng, bits = np.random.default_rng(int(argv[2])), int((*argv, 8)[3])
+        return _device([random_shape(rng, bits) for _ in range(int(argv[1]))])
+    print(
+        "usage: linear_gen.py device K,N[,ROWS[,CORES[,BITS]]] ...   (needs AXCL_LXD_VM)"
+    )
+    print("       linear_gen.py random COUNT SEED [BITS]")
     return 2
 
 
