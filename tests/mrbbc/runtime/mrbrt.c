@@ -325,6 +325,7 @@ static void pattern_eqq(MV *dst, const MV *pat, const MV *x);
 static int range_span(const MV *rv, long len, long *start, long *count);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
+static int pk_super_name(const MV *self, const char *name, long argc);
 static void instance_methods_call(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 static void set_new(MV *dst, MClass *cls);
 static MHash *set_table(const MV *set);
@@ -1269,6 +1270,8 @@ typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) 
 typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
 typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
 /* and the bytes after them in place (emit_chr_at) */
+/* and String#setbyte (emit_str_setbyte) reads cap, clears ascii_len and tests frozen and stack (0x22 of the flags) */
+typedef char mrbbc_str_set_fields[offsetof(MStr, cap) == sizeof(long) && offsetof(MStr, ascii_len) == 4 * sizeof(long) ? 1 : -1];
 typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
@@ -5353,6 +5356,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* PACKED_STRUCT: super in a packed class's own array, view, array_from, from_bytes or to_bytes */
+  if (kw == 0 && pk_super_name(self, name, argc)) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* Module#include and Object#extend: `super(*modules)` in a program's own include or extend (Concurrent::ReInclude) */
   if ((strcmp(name, "include") == 0 && tag_of(self) == MRBBC_CLS && argc >= 1 && kw == 0) ||
       (strcmp(name, "extend") == 0 && (tag_of(self) == MRBBC_CLS || tag_of(self) == MRBBC_OBJ) && argc >= 1 && kw == 0)) {
@@ -5463,7 +5471,8 @@ static void struct_init(const MV *obj, long argc, long kw) {
     const MV *h = &obj[1];
     MV nil = nil_value();
     h = conv_arg(h, MRBBC_HASH);
-    for (i = 0; i < cls_xr(c)->nsmembers; i++) mrbbc_setiv(obj, cls_xr(c)->smembers[i], &nil);
+    /* (PACKED_STRUCT: a member not given stays 0) */
+    for (i = 0; !c->is_packed && i < cls_xr(c)->nsmembers; i++) mrbbc_setiv(obj, cls_xr(c)->smembers[i], &nil);
     for (j = 0; j < hash_of(h)->len; j++) {
       const MV *key = &hash_of(h)->keys[j];
       for (i = 0; i < cls_xr(c)->nsmembers; i++) {
@@ -5493,7 +5502,7 @@ static void struct_init(const MV *obj, long argc, long kw) {
     return;
   }
   if (argc > cls_xr(c)->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
-  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
+  for (i = 0; i < (c->is_packed ? argc : cls_xr(c)->nsmembers); i++) {
     MV v = i < argc ? obj[1 + i] : nil_value();
     mrbbc_setiv(obj, cls_xr(c)->smembers[i], &v);
   }
@@ -5646,6 +5655,17 @@ static void inherit_members(MClass *c, const MClass *sup) {
     if (x->smembers == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     memcpy(x->smembers, cls_xr(sup)->smembers, (size_t)cls_xr(sup)->nsmembers * sizeof *x->smembers);
     x->nsmembers = cls_xr(sup)->nsmembers;
+  }
+  if (sup->is_packed) {
+    /* PACKED_STRUCT: the subclass's instances are laid out as the superclass's */
+    const PkLayout *l = cls_xr(sup)->pk;
+    const size_t bytes = sizeof *l + (size_t)l->n * sizeof(PkField);
+    MClassX *x = cls_x(c);
+    x->pk = malloc(bytes);
+    if (x->pk == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(x->pk, l, bytes);
+    x->pk->cell = NULL; /* (its own class's word) */
+    c->is_packed = 1;
   }
 }
 
@@ -7971,7 +7991,14 @@ static inline double *ivar_d(MV *v) { return &((IvSlot *)(void *)v)->d; }
  * MObj): an object whose ivars fit makes no allocation of its own for them. */
 RT_SHARED MObj *obj_new(MClass *c) {
   unsigned n = c != NULL ? (unsigned)c->ivl_n : 0, j;
-  MObj *o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
+  MObj *o;
+  if (c != NULL && c->is_packed) {
+    /* PACKED_STRUCT: no inline slot, and the members' bytes (zeroed: every member starts at 0) after the header */
+    o = gc_alloc(GC_OBJ, sizeof *o + cls_xr(c)->pk->size);
+    o->cls = c;
+    return o;
+  }
+  o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
   o->cls = c;
   o->nslot = (unsigned char)n;
   for (j = 0; j < n; j++) o->slot[j].val = iv_undef();
@@ -8027,12 +8054,14 @@ static long ivl_find(const MClass *c, long sym) {
   }
   return -1;
 }
+MClass *pkarr_cls; /* PACKED_STRUCT: the class of the packed arrays, once one is made (mrbbc_rt_pkarr, RT_DIRECT) */
 /* sym's slot in c's layout, added at the end when it has none (-1: the layout is full). A ROM layout that learns a name (one
  * the lowering did not see set, as a native's) becomes the class's own copy first: the slots of its instances stay. */
 static long ivl_slot(MClass *c, long sym) {
   long j = ivl_find(c, sym), n = c->ivl_n;
   long *l = (long *)(uintptr_t)c->ivl; /* (malloc'd unless ivl_rom) */
   if (j >= 0) return j;
+  if (c->is_packed || c == pkarr_cls) return -1; /* PACKED_STRUCT: no layout (a view's slot[0] is no variable) */
   if (n >= IVL_MAX) return -1;
   if (c->ivl_rom) {
     l = malloc((size_t)(n / 4 + 1) * 4 * sizeof *l);
@@ -8393,6 +8422,179 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
   return NULL;
 }
 
+
+/* ---- PACKED_STRUCT: the members of a Struct.packed class, kept as bytes (docs/notes/mrbbc-packed-struct.md) ----
+ * The class is a Struct class: its members are named by the ivar keys of smembers, and everything a Struct does reads and
+ * writes them through the instance variable calls below (mrbbc_getiv, ivar_set and the inline-cache forms). An instance of
+ * a packed class has no inline slot (obj_new); the bytes of its members follow its header, and those calls read and write
+ * a member there (pk_get, pk_set) instead of in a variable. No inline cache is filled for a member (there is no value to
+ * point to), so the lowered code's own hit never sees one. Any other instance variable of the object is on its list, as
+ * ever. */
+static const uint8_t pk_bytes[] = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+static const char *const pk_names[] = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"};
+static inline int pk_obj(const MV *self) { return tag_of(self) == MRBBC_OBJ && obj_of(self)->cls->is_packed; }
+/* the members' bytes: after the header, or for a view (nslot 1) where it points (at any alignment) */
+static inline unsigned char *pk_data(const MObj *o) { return o->nslot == 0 ? (unsigned char *)(uintptr_t)(o + 1) : pk_ref(o)->p; }
+/* a packed array (an object of the class with no buffer, as its class's own new makes, is none) */
+static inline int pk_arr(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->pk_ref && obj_of(v)->cls == pkarr_cls; }
+static const PkField *pk_named(const MClass *c, const char *name) {
+  const PkLayout *l = cls_xr(c)->pk;
+  long i;
+  if (l == NULL) return NULL;
+  for (i = 0; i < l->n; i++) if (l->f[i].ivar == name) return &l->f[i];
+  for (i = 0; i < l->n; i++) if (strcmp(l->f[i].ivar, name) == 0) return &l->f[i];
+  return NULL;
+}
+static const PkField *pk_sym(const MClass *c, long sym) {
+  const PkLayout *l = cls_xr(c)->pk;
+  long i;
+  if (l == NULL) return NULL;
+  for (i = 0; i < l->n; i++) if (l->f[i].sym == sym) return &l->f[i];
+  return NULL;
+}
+static int pk_u64_of_big(const MV *v, uint64_t *out);
+RT_SHARED double big_double_mv(const MV *v);
+
+void mrbbc_struct_pack(const MV *cls, int kind) {
+  MClass *c = cls_of(cls);
+  MClassX *x = cls_x(c);
+  const long n = x->pk != NULL ? x->pk->n : 0;
+  PkLayout *l;
+  uint32_t size;
+  if (kind < 0 || kind > MRBBC_PK_F64 || n >= x->nsmembers) mrbbc_raise("ArgumentError", "unknown type of a packed Struct member");
+  l = realloc(x->pk, sizeof *l + (size_t)(n + 1) * sizeof(PkField));
+  if (l == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (n == 0) l->end = 0, l->align = 1;
+  size = pk_bytes[kind];
+  l->f[n].ivar = x->smembers[n];
+  l->f[n].sym = intern(x->smembers[n]);
+  l->f[n].kind = (uint8_t)kind;
+  l->f[n].off = (l->end + size - 1) / size * size;
+  l->end = l->f[n].off + size;
+  if (size > l->align) l->align = size;
+  l->size = (l->end + l->align - 1) / l->align * l->align;
+  l->n = n + 1;
+  x->pk = l;
+  l->cell = NULL;
+  c->is_packed = 1;
+}
+/* PACKED_DIRECT: the class at cls is complete: its address goes to the site's word, which the lowered code compares with a
+ * receiver's class before it reads the bytes itself (mrb_lower.cpp's emit_packed_direct). The word is 0 again once the class is freed. */
+void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
+  MClass *c = cls_of(cls);
+  cls_x(c)->pk->cell = cell;
+  *(MClass **)cell = c;
+}
+#if UINTPTR_MAX > 0xffffffffu
+/* (the lowered code's kObjNslot, kObjSlots and kPkRefPtr: the bytes are at o + 1, or where the PkRef there points) */
+typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 &&
+                                  (sizeof(MV) != 8 || (offsetof(PkRef, p) == 16 && offsetof(PkRef, elem) == 24 &&
+                                                       offsetof(PkRef, n) == 32)) ? 1 : -1];
+#endif
+
+/* dst = the member f of the packed object self (dst may be self). A Float, and an Integer outside the small range, is a
+ * new object: it is made without collecting (the next allocation collects), as ary_flt_seen makes its boxes, because the
+ * runtime reads a Struct's members through mrbbc_getiv while it holds new objects in C locals (an instance variable's
+ * read does not allocate). A NoMemoryError gives gc_busy back (flt_seen_abort). */
+static int gc_busy;
+static int flt_seen_busy;
+static void pk_get(MV *dst, const MV *self, const PkField *f) {
+  const unsigned char *p = pk_data(obj_of(self)) + f->off;
+  uint64_t w = 0;
+  memcpy(&w, p, pk_bytes[f->kind]); /* (the host's byte order; the low bytes of w on a little-endian one) */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w >>= 8 * (8 - pk_bytes[f->kind]);
+#endif
+  flt_seen_busy = gc_busy;
+  gc_busy = 1;
+  switch (f->kind) {
+    case MRBBC_PK_U8: case MRBBC_PK_U16: case MRBBC_PK_U32: rc_fput(dst, int_value((int64_t)w)); break;
+    case MRBBC_PK_I8: rc_fput(dst, int_value((int8_t)w)); break;
+    case MRBBC_PK_I16: rc_fput(dst, int_value((int16_t)w)); break;
+    case MRBBC_PK_I32: rc_fput(dst, int_value((int32_t)w)); break;
+    case MRBBC_PK_I64: rc_fput(dst, int_value((int64_t)w)); break;
+    case MRBBC_PK_U64: int_of_u64(dst, w); break;
+    case MRBBC_PK_F32: {
+      float x;
+      memcpy(&x, p, sizeof x);
+      mv_fstore(dst, flt_value((double)x));
+      break;
+    }
+    default: {
+      double x;
+      memcpy(&x, p, sizeof x);
+      mv_fstore(dst, flt_value(x));
+    }
+  }
+  gc_busy = flt_seen_busy;
+  flt_seen_busy = -1;
+}
+static void pk_bad(const char *cls, const char *what, const PkField *f) __attribute__((noreturn));
+static void pk_bad(const char *cls, const char *what, const PkField *f) {
+  char msg[200];
+  snprintf(msg, sizeof msg, "%.60s for the packed member %.80s (%s)", what, f->ivar + 1, pk_names[f->kind]);
+  mrbbc_raise(cls, persist_name(msg));
+}
+/* the member f of the packed object self = the Float d */
+static void pk_set_d(const MV *self, const PkField *f, double d) {
+  unsigned char *p;
+  check_mutable(self);
+  if (f->kind < MRBBC_PK_F32) pk_bad("TypeError", "Float is not an Integer", f);
+  p = pk_data(obj_of(self)) + f->off;
+  if (f->kind == MRBBC_PK_F64) memcpy(p, &d, sizeof d);
+  else {
+    float x = (float)d;
+    memcpy(p, &x, sizeof x);
+  }
+}
+/* the member f of the packed object self = val: an Integer of the member's range, or for a Float member a Float or an
+ * Integer; TypeError for another value (nil too: a member is never unset), RangeError for an Integer outside the range */
+static void pk_set(const MV *self, const PkField *f, const MV *val) __attribute__((noinline));
+static void iter_block_check(const MV *blk);
+static void pk_arr_copy(MV *dst, const MV *recv);
+static void pk_arr_get(MV *dst, const MV *recv, const MV *idx);
+static void pk_arr_set(const MV *recv, const MV *idx, const MV *v);
+static void pk_arr_to_a(MV *dst, const MV *recv);
+static int pk_named_call(MV *ret, MV *argv, const MV *blk, long argc, const char *name);
+static void pk_arr_each(MV *dst, const MV *recv, const MV *blk, int with_index);
+static void pk_set(const MV *self, const PkField *f, const MV *val) {
+  static const int64_t lo[] = {0, INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN};
+  static const int64_t hi[] = {UINT8_MAX, INT8_MAX, UINT16_MAX, INT16_MAX, UINT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX};
+  const int tag = tag_of(val);
+  uint64_t w;
+  check_mutable(self); /* (a frozen object raises before the value is looked at) */
+  if (f->kind >= MRBBC_PK_F32) {
+    if (tag == MRBBC_FLT) pk_set_d(self, f, flt_of(val));
+    else if (tag == MRBBC_INT) pk_set_d(self, f, (double)int_of(val));
+    else if (tag == MRBBC_BIG) pk_set_d(self, f, big_double_mv(val));
+    else {
+      char what[60];
+      snprintf(what, sizeof what, "%.40s is not a Float", tag == MRBBC_NIL ? "nil" : type_text(val));
+      pk_bad("TypeError", what, f);
+    }
+    return;
+  }
+  if (tag == MRBBC_INT) {
+    const int64_t i = int_of(val);
+    if (i < lo[f->kind] || i > hi[f->kind]) {
+      char what[60];
+      snprintf(what, sizeof what, "%lld is out of range", (long long)i);
+      pk_bad("RangeError", what, f);
+    }
+    w = (uint64_t)i;
+  } else if (tag == MRBBC_BIG) {
+    if (f->kind != MRBBC_PK_U64 || !pk_u64_of_big(val, &w)) pk_bad("RangeError", "bignum is out of range", f);
+  } else {
+    char what[60];
+    snprintf(what, sizeof what, "%.40s is not an Integer", tag == MRBBC_NIL ? "nil" : type_text(val));
+    pk_bad("TypeError", what, f);
+  }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w <<= 8 * (8 - pk_bytes[f->kind]);
+#endif
+  memcpy(pk_data(obj_of(self)) + f->off, &w, pk_bytes[f->kind]);
+}
+
 /* the value of self's ivar name (an object's or a class's), or NULL when it has none */
 static MV *ivholder(const MV *self, int make);
 static void copy_ivars(const MV *copy, const MV *orig);
@@ -8412,7 +8614,13 @@ static MV *ivar_ref(const MV *self, const char *name) {
 }
 
 void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
-  MV *v = ivar_ref(self, name);
+  MV *v;
+  const PkField *pf;
+  if (pk_obj(self) && (pf = pk_named(obj_of(self)->cls, name)) != NULL) {
+    pk_get(dst, self, pf);
+    return;
+  }
+  v = ivar_ref(self, name);
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
 }
 
@@ -8503,13 +8711,61 @@ static void ivar_ic_klearn_unset(IvarIC *ic, const MV *self, const char *name, l
   if (j >= 0 && j < o->nslot) ivar_ic_klearn(ic, o, j);
 }
 
+/* PACKED_STRUCT: the member of the packed object self that an ivar site reads or writes, or NULL (self is not packed, or the
+ * name is no member's). A member has no variable for the cell to point to, so the cell's hit (self, node, epoch) is never
+ * filled for one; its class half learns the member instead: kcls is the class and kpack the ivar epoch with PK_KBIT set
+ * (which no IVAR_CLASS entry has, so ivar_ic_kslot never takes it for a slot) and the member's index + 1. A collection bumps
+ * the epoch, so the class is not one freed since. sym is the site's symbol (--sym-ids: the program's index) when name is NULL. */
+#define PK_KBIT (1ull << 55)
+static inline __attribute__((always_inline)) const PkField *pk_site(IvarIC *ic, const MV *self, const char *name, int sym) {
+  const MObj *o;
+  const PkField *f;
+  if (!pk_obj(self)) return NULL;
+  o = obj_of(self);
+  if (ic->kcls == o->cls && ic->kpack >> 8 == (IVAR_KEPOCH | PK_KBIT)) return &cls_xr(o->cls)->pk->f[(ic->kpack & 0xff) - 1];
+#if !MRBBC_NO_SYMTAB
+  f = name != NULL ? pk_named(o->cls, name) : pk_sym(o->cls, sym_static_id(sym));
+#else
+  (void)sym;
+  f = name != NULL ? pk_named(o->cls, name) : NULL;
+#endif
+  if (f != NULL && f - cls_xr(o->cls)->pk->f < 255) {
+    ic->kcls = o->cls;
+    ic->kpack = (IVAR_KEPOCH | PK_KBIT) << 8 | (unsigned long long)(f - cls_xr(o->cls)->pk->f + 1);
+  }
+  return f;
+}
+#if MRBBC_IVAR_FLT
+/* a Float member's double, given to a Float reader (mrbbc_getiv_ic_give): 1, or 0 for an Integer member */
+static inline int pk_give(const MV *self, const PkField *f) {
+  const unsigned char *p = pk_data(obj_of(self)) + f->off;
+  if (f->kind == MRBBC_PK_F64) {
+    double d;
+    memcpy(&d, p, sizeof d);
+    mrbbc_fret_give(d);
+    return 1;
+  }
+  if (f->kind == MRBBC_PK_F32) {
+    float x;
+    memcpy(&x, p, sizeof x);
+    mrbbc_fret_give((double)x);
+    return 1;
+  }
+  return 0;
+}
+#endif
 
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MV *v;
   const int fresh = ic->epoch == (long)ivar_epoch;
+  const PkField *pf;
   if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
+    return;
+  }
+  if ((pf = pk_site(ic, self, name, 0)) != NULL) {
+    pk_get(dst, self, pf);
     return;
   }
   if ((v = ivar_ic_kslot(ic, self)) != NULL) {
@@ -8567,6 +8823,11 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v = NULL;
+  const PkField *pf = pk_site(ic, self, name, 0);
+  if (pf != NULL) {
+    if (!pk_give(self, pf)) pk_get(dst, self, pf);
+    return;
+  }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
   } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
@@ -8585,6 +8846,11 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
   IvarIC *ic = cell;
   MV *v;
+  const PkField *pf = pk_site(ic, self, name, 0);
+  if (pf != NULL) {
+    pk_set(self, pf, val);
+    return;
+  }
   /* a cached object can still be frozen since */
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
     rc_set_item(ic->node, *val);
@@ -8613,6 +8879,11 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
 /* self.@name = the Float d, kept unboxed in the variable (the lowering's SETIV of a Float an operator left in a double): the
  * instance variable is set as mrbbc_setiv_ic sets it (a frozen self raises), then holds d. */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
+  const PkField *pf = pk_site(cell, self, name, 0);
+  if (pf != NULL) {
+    pk_set_d(self, pf, d);
+    return;
+  }
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v;
@@ -8661,8 +8932,13 @@ void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
     return;
   }
   const int fresh = ic->epoch == (long)ivar_epoch;
+  const PkField *pf;
   if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
+    return;
+  }
+  if ((pf = pk_site(ic, self, NULL, sym)) != NULL) {
+    pk_get(dst, self, pf);
     return;
   }
   if ((v = ivar_ic_kslot(ic, self)) != NULL) {
@@ -8690,6 +8966,13 @@ void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) {
     mrbbc_getiv_ic_give(dst, self, sym_at(sym), cell);
     return;
   }
+  {
+    const PkField *pf = pk_site(ic, self, NULL, sym);
+    if (pf != NULL) {
+      if (!pk_give(self, pf)) pk_get(dst, self, pf);
+      return;
+    }
+  }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
   } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
@@ -8711,6 +8994,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
     mrbbc_setiv_ic(self, sym_at(sym), val, cell);
     return;
+  }
+  {
+    const PkField *pf = pk_site(ic, self, NULL, sym);
+    if (pf != NULL) {
+      pk_set(self, pf, val);
+      return;
+    }
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
     rc_set_item(ic->node, *val);
@@ -8737,6 +9027,12 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
 }
 
 void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) {
+  const PkField *pf = symtab_sorted == NULL && symtab != NULL && sym < symtab_n ? pk_site(cell, self, sym_at(sym), 0)
+                                                                                  : pk_site(cell, self, NULL, sym);
+  if (pf != NULL) {
+    pk_set_d(self, pf, d);
+    return;
+  }
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v;
@@ -8916,6 +9212,13 @@ static int is_main_object(const MV *v) {
 /* self.@name = val; sym is name's symbol, or -1 when the caller has not looked it up */
 static void ivar_set(const MV *self, const char *name, long sym, const MV *val) {
   MV *v;
+  if (pk_obj(self)) {
+    const PkField *pf = sym >= 0 ? pk_sym(obj_of(self)->cls, sym) : pk_named(obj_of(self)->cls, name);
+    if (pf != NULL) {
+      pk_set(self, pf, val);
+      return;
+    }
+  }
   check_mutable(self);
   if (tag_of(self) == MRBBC_OBJ) {
     MObj *o = obj_of(self);
@@ -8984,6 +9287,13 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   if (tag_of(self) != MRBBC_OBJ) {
     mrbbc_getiv(dst, self, sym_name(sym_static_id(name)));
     return;
+  }
+  if (pk_obj(self)) {
+    const PkField *pf = pk_sym(obj_of(self)->cls, sym_static_id(name));
+    if (pf != NULL) {
+      pk_get(dst, self, pf);
+      return;
+    }
   }
   {
     /* a ROM layout holds the program's index itself: no symbol to look up where the variable has a slot */
@@ -11989,6 +12299,8 @@ void mrbbc_splat(MV *dst, const MV *v) {
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
   } else if (id < 0 && tag_of(&src) == MRBBC_OBJ && obj_of(&src)->cls->is_struct) {
     out = member_values(&src);
+  } else if (id < 0 && pk_arr(v)) {
+    pk_arr_to_a(&out, v);
   } else if (id < 0 && ENUM_MIXIN && mixin_to_a(&out, &src)) {
     /* Enumerable#to_a */
   } else if (id >= 0) {
@@ -13589,6 +13901,223 @@ static void bn_of(MBig *x, const MV *v) {
   bn_trim(x);
 }
 
+void mrbbc_packed_bytes(MV *dst, const MV *recv) {
+  MV out;
+  if (pk_arr(recv)) {
+    const PkRef *a = pk_ref(obj_of(recv));
+    out = new_str_value((const char *)a->p, a->n * (long)cls_xr(a->elem)->pk->size);
+  } else {
+    if (!pk_obj(recv)) mrbbc_no_method(recv, "to_bytes");
+    out = new_str_value((const char *)pk_data(obj_of(recv)), (long)cls_xr(obj_of(recv)->cls)->pk->size);
+  }
+  str_of(&out)->enc = MRBBC_ENC_BINARY;
+  mv_fstore(dst, out);
+}
+static void pk_msg(const char *cls, const char *name, const char *what) __attribute__((noreturn));
+static void pk_msg(const char *cls, const char *name, const char *what) {
+  char msg[160];
+  snprintf(msg, sizeof msg, "%s %s", name, what);
+  mrbbc_raise(cls, persist_name(msg));
+}
+/* The String argv[1] and the offset argv[2] (0 without one) of the class method name of argv[0], a packed class: the offset,
+ * where at least the bytes of one record are left (need_one), or 0 or more */
+static int64_t pk_bytes_arg(MV *argv, long argc, const char *name, int need_one) {
+  const MStr *s;
+  int64_t off = 0;
+  const PkLayout *l;
+  if (tag_of(&argv[0]) != MRBBC_CLS || !cls_of(&argv[0])->is_packed) mrbbc_no_method(&argv[0], name);
+  if (tag_of(&argv[1]) != MRBBC_STR) pk_msg("TypeError", name, "of a value that is not a String");
+  if (argc > 1) {
+    if (tag_of(&argv[2]) != MRBBC_INT) pk_msg("TypeError", name, "at an offset that is not an Integer");
+    off = int_of(&argv[2]);
+  }
+  l = cls_xr(cls_of(&argv[0]))->pk;
+  s = str_of(&argv[1]);
+  if (off < 0 || off > (int64_t)s->len || (need_one && (int64_t)s->len - off < (int64_t)l->size)) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s of %ld bytes at offset %lld: %.60s is %lu bytes", name, (long)s->len, (long long)off,
+             cls_of(&argv[0])->name, (unsigned long)l->size);
+    mrbbc_raise("ArgumentError", persist_name(msg));
+  }
+  return off;
+}
+
+/* A new view: an instance of the packed class c whose members are the bytes at p, which owner keeps (all rooted by the
+ * caller). ro: frozen, so that no member is written. */
+static MObj *pk_view_new(MClass *c, const MV *owner, unsigned char *p, int ro) {
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o + offsetof(PkRef, elem));
+  o->cls = c;
+  o->nslot = 1;
+  o->pk_ref = 1;
+  rc_push_item(pk_owner(o), *owner);
+  pk_ref(o)->p = p;
+  if (ro) HDR(o)->frozen = 1;
+  return o;
+}
+
+/* dst = Klass.view(string[, offset]): the String must be frozen, so its bytes neither change nor move while the view (which
+ * keeps it) lives: every write of a String passes check_mutable, and nothing unfreezes one */
+void mrbbc_packed_view(MV *dst, MV *argv, long argc) {
+  const int64_t off = pk_bytes_arg(argv, argc, "view", 1);
+  if (!value_frozen(&argv[1])) mrbbc_raise("ArgumentError", "view of a String that is not frozen");
+  set_obj(dst, MRBBC_OBJ, pk_view_new(cls_of(&argv[0]), &argv[1], (unsigned char *)str_of(&argv[1])->p + off, 1));
+}
+
+/* dst = a new packed array of n records of the class c (rooted by the caller): the bytes at str's from off, or zeroes without
+ * str (rooted by the caller too). The buffer is a String of the array's own. */
+static void pk_arr_new(MV *dst, MClass *c, int64_t n, const MV *str, int64_t off) {
+  const int64_t size = (int64_t)cls_xr(c)->pk->size;
+  MV buf, out;
+  MObj *o;
+  int mark;
+  if (n > (int64_t)(UINT32_MAX / 2) / size) mrbbc_raise("ArgumentError", "packed array too big");
+  if (pkarr_cls == NULL) {
+    MClass *k = gc_alloc(GC_CLS, sizeof *k);
+    k->name = "Struct::PackedArray";
+    k->super = object_cls();
+    pkarr_cls = k;
+    meth_epoch++;
+  }
+  /* the array before its buffer: the collection the buffer's bytes bring about then finds it as an array's (pk_live) */
+  o = gc_alloc(GC_OBJ, sizeof *o + sizeof(PkRef));
+  o->cls = pkarr_cls;
+  o->nslot = 1;
+  o->pk_ref = 1;
+  *pk_owner(o) = nil_value();
+  pk_ref(o)->elem = c;
+  out = ptr_value(MRBBC_OBJ, o);
+  mark = gc_protect(&out);
+  buf = ptr_value(MRBBC_STR, new_str_storage((long)(n * size)));
+  gc_unprotect(mark);
+  str_of(&buf)->enc = MRBBC_ENC_BINARY;
+  if (str != NULL) memcpy(str_of(&buf)->p, str_of(str)->p + off, (size_t)(n * size));
+  else memset(str_of(&buf)->p, 0, (size_t)(n * size));
+  rc_push_item(pk_owner(o), buf);
+  pk_ref(o)->p = (unsigned char *)str_of(&buf)->p;
+  pk_ref(o)->n = (long)n;
+  *dst = out;
+}
+void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n) {
+  MV out;
+  if (tag_of(cls) != MRBBC_CLS || !cls_of(cls)->is_packed) mrbbc_no_method(cls, "array");
+  if (tag_of(n) != MRBBC_INT) mrbbc_raise("TypeError", "array of a count that is not an Integer");
+  if (int_of(n) < 0) mrbbc_raise("ArgumentError", "negative array size");
+  pk_arr_new(&out, cls_of(cls), int_of(n), NULL, 0);
+  rc_fput(dst, out);
+}
+void mrbbc_packed_array_from(MV *dst, MV *argv, long argc) {
+  const int64_t off = pk_bytes_arg(argv, argc, "array_from", 0);
+  const int64_t max = ((int64_t)str_of(&argv[1])->len - off) / (int64_t)cls_xr(cls_of(&argv[0]))->pk->size;
+  int64_t n = max;
+  MV out;
+  if (argc > 2) {
+    if (tag_of(&argv[3]) != MRBBC_INT) mrbbc_raise("TypeError", "array_from of a count that is not an Integer");
+    n = int_of(&argv[3]);
+    if (n < 0) mrbbc_raise("ArgumentError", "negative array size");
+    if (n > max) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "array_from of %ld bytes at offset %lld: %lld of %.60s do not fit", (long)str_of(&argv[1])->len,
+               (long long)off, (long long)n, cls_of(&argv[0])->name);
+      mrbbc_raise("ArgumentError", persist_name(msg));
+    }
+  }
+  pk_arr_new(&out, cls_of(&argv[0]), n, &argv[1], off);
+  rc_fput(dst, out);
+}
+static void pk_arr_copy(MV *dst, const MV *recv) {
+  const PkRef *a = pk_ref(obj_of(recv));
+  pk_arr_new(dst, a->elem, a->n, pk_owner(obj_of(recv)), 0);
+}
+
+/* the index idx of the packed array a, or -1 when it is out of range */
+static long pk_arr_index(const PkRef *a, const MV *idx) {
+  int64_t i;
+  if (tag_of(idx) != MRBBC_INT) mrbbc_raise("TypeError", "index of a packed array that is not an Integer");
+  i = int_of(idx);
+  if (i < 0) i += a->n;
+  return i < 0 || i >= a->n ? -1 : (long)i;
+}
+/* the view of the record i of the packed array o (rooted by the caller); a frozen array's views are frozen */
+static MObj *pk_arr_view(const MObj *o, long i) {
+  const PkRef *a = pk_ref(o);
+  return pk_view_new(a->elem, &a->owner.val, a->p + (size_t)i * cls_xr(a->elem)->pk->size, HDR(o)->frozen);
+}
+static void pk_arr_get(MV *dst, const MV *recv, const MV *idx) {
+  const long i = pk_arr_index(pk_ref(obj_of(recv)), idx);
+  if (i < 0) rc_fput(dst, nil_value());
+  else set_obj(dst, MRBBC_OBJ, pk_arr_view(obj_of(recv), i));
+}
+static void pk_arr_set(const MV *recv, const MV *idx, const MV *v) {
+  const PkRef *a = pk_ref(obj_of(recv));
+  const MClass *c;
+  char msg[200];
+  long i;
+  check_mutable(recv);
+  i = pk_arr_index(a, idx);
+  if (i < 0) {
+    snprintf(msg, sizeof msg, "index %lld outside of a packed array of %ld", (long long)int_of(idx), a->n);
+    mrbbc_raise("IndexError", persist_name(msg));
+  }
+  c = pk_obj(v) ? obj_of(v)->cls : NULL;
+  while (c != NULL && c != a->elem) c = c->super;
+  if (c == NULL) {
+    snprintf(msg, sizeof msg, "%.60s is not a %.60s", tag_of(v) == MRBBC_NIL ? "nil" : type_text(v), a->elem->name);
+    mrbbc_raise("TypeError", persist_name(msg));
+  }
+  memmove(a->p + (size_t)i * cls_xr(c)->pk->size, pk_data(obj_of(v)), cls_xr(c)->pk->size);
+}
+static void pk_arr_to_a(MV *dst, const MV *recv) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i, n;
+  mrbbc_gc_enter(&frame, r, 2);
+  rc_fput(&r[0], *recv);
+  n = pk_ref(obj_of(&r[0]))->n;
+  rc_fput(&r[1], new_ary_value(n));
+  for (i = 0; i < n; i++) {
+    MObj *o = pk_arr_view(obj_of(&r[0]), i);
+    rc_push_item(&ary_of(&r[1])->items[ary_of(&r[1])->len++], ptr_value(MRBBC_OBJ, o));
+  }
+  rc_fput(dst, r[1]);
+  mrbbc_gc_leave(&frame);
+}
+/* each and each_with_index: a new view for each record (the block may keep it); the value is the array */
+static void pk_arr_each(MV *dst, const MV *recv, const MV *blk, int with_index) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  mrbbc_gc_enter(&frame, r, 6);
+  rc_fput(&r[0], *recv);
+  rc_fput(&r[1], *blk);
+  for (i = 0; i < pk_ref(obj_of(&r[0]))->n; i++) {
+    /* r[3] is argv[0] (the self), r[4] the record and r[5] the index */
+    set_obj(&r[4], MRBBC_OBJ, pk_arr_view(obj_of(&r[0]), i));
+    if (with_index) rc_fput(&r[5], int_value(i));
+    mrbbc_yield(&r[2], &r[1], &r[3], with_index ? 2 : 1);
+    if (mrbbc_unwinding()) break;
+  }
+  rc_fput(dst, r[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_packed_from(MV *dst, MV *argv, long argc) {
+  const int64_t off = pk_bytes_arg(argv, argc, "from_bytes", 1);
+  const PkLayout *l = cls_xr(cls_of(&argv[0]))->pk;
+  MObj *o;
+  o = obj_new(cls_of(&argv[0])); /* (may collect: the String is the caller's register) */
+  memcpy(pk_data(o), str_of(&argv[1])->p + off, l->size);
+  set_obj(dst, MRBBC_OBJ, o);
+}
+
+/* PACKED_STRUCT: the Bignum v as an unsigned 64-bit word, or 0 when it is negative or longer */
+static int pk_u64_of_big(const MV *v, uint64_t *out) {
+  const MBig *s = ptr_of(v);
+  if (s->neg || s->n > 2) return 0;
+  *out = (s->n > 0 ? (uint64_t)s->d[0] : 0) | (s->n > 1 ? (uint64_t)s->d[1] << 32 : 0);
+  return 1;
+}
+
 /* the value of a temporary: an int_value when it fits an int64, else a new BIG object (the limbs are copied out first) */
 static void bn_to_mv(MV *dst, const MBig *x) {
   size_t n = x->n;
@@ -14176,7 +14705,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (op == MRBBC_OP_MUL) {
-    long n, len, k;
+    long n, len, done;
     MStr *t;
     b = conv_arg(b, MRBBC_INT);
     if (int_of(b) < 0) mrbbc_raise("ArgumentError", "negative argument");
@@ -14184,7 +14713,13 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     len = str_of(a)->len;
     if (n != 0 && len > (long)(((size_t)-1 >> 1) / (size_t)n)) mrbbc_raise("ArgumentError", "argument too big");
     t = new_str_storage(len * n);
-    for (k = 0; k < n; k++) memcpy(t->p + k * len, str_of(a)->p, (size_t)len);
+    if (len == 1) {
+      memset(t->p, str_of(a)->p[0], (size_t)n);
+    } else if (len > 0 && n > 0) {
+      memcpy(t->p, str_of(a)->p, (size_t)len);
+      for (done = len; done < len * n; done += done < len * n - done ? done : len * n - done)
+        memcpy(t->p + done, t->p, (size_t)(done < len * n - done ? done : len * n - done)); /* (doubles what is there) */
+    }
     t->p[len * n] = '\0';
     t->len = len * n;
     t->enc = str_of(a)->enc;
@@ -15721,6 +16256,7 @@ RT_SHARED long str_char_span(const MStr *s, long i) {
 
 static long str_char_count(const MStr *s) {
   long i = 0, n = 0;
+  if (s->enc != MRBBC_ENC_UTF8) return s->len;
   while (i < s->len) {
     i += str_char_span(s, i);
     n++;
@@ -15741,6 +16277,7 @@ static long str_char_index(const MStr *s, long at) {
 /* the byte offset of character n (the length past the end) */
 static long str_byte_at(const MStr *s, long n) {
   long i = 0;
+  if (s->enc != MRBBC_ENC_UTF8) return n < 0 ? 0 : n < s->len ? n : s->len;
   while (n-- > 0 && i < s->len) i += str_char_span(s, i);
   return i;
 }
@@ -16308,6 +16845,10 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   MDef buf;
   MV r;
   int id;
+  if (pk_arr(recv) && user_method(recv, "[]", 1) < 0) {
+    pk_arr_get(dst, recv, idx);
+    return;
+  }
   r = nil_value();
   if (tag_of(recv) == MRBBC_SYM) {
     /* Symbol#[] and slice: the name's (a String) */
@@ -16569,6 +17110,10 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   }
   if (tag_of(recv) == MRBBC_HASH) {
     mrbbc_hash_set((MV *)recv, idx, v);
+    return;
+  }
+  if (pk_arr(recv)) {
+    pk_arr_set(recv, idx, v);
     return;
   }
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) {
@@ -17895,6 +18440,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       }
       break;
     case MRBBC_OBJ:
+      if (m == MRBBC_M_TO_A && pk_arr(recv)) {
+        pk_arr_to_a(dst, recv);
+        return;
+      }
       if (is_set(recv) && set_send0(dst, recv, m)) return;
       if (enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
       if (lazy_value(recv) && (m == MRBBC_M_SUCC || m == MRBBC_M_NEXT || m == MRBBC_M_PEEK || m == MRBBC_M_REWIND)) {
@@ -18151,6 +18700,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       break;
     case MRBBC_M_BYTESIZE:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
+      else if (tag_of(recv) == MRBBC_CLS && cls_of(recv)->is_packed) r = int_value(cls_xr(cls_of(recv))->pk->size); /* PACKED_STRUCT */
       else no_method("bytesize", recv);
       break;
     case MRBBC_M_MESSAGE:
@@ -18183,6 +18733,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
       else if (m == MRBBC_M_SIZE && stat_obj_p(recv)) stat_read(&r, recv, "size");  /* File::Stat#size */
       else if (struct_value(recv)) r = int_value(cls_xr(obj_of(recv)->cls)->nsmembers);
+      else if (pk_arr(recv)) r = int_value(pk_ref(obj_of(recv))->n);
       else no_method(m == MRBBC_M_SIZE ? "size" : "length", recv);
       break;
     case MRBBC_M_NOT:
@@ -18750,7 +19301,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         IvarIt it;
         long sym;
         MV *v;
-        if (!from_alloc) copy = ptr_value(MRBBC_OBJ, obj_new(obj_of(recv)->cls));
+        if (!from_alloc && pk_arr(recv)) pk_arr_copy(&copy, recv); /* PACKED_STRUCT: a buffer of its own */
+        else if (!from_alloc) copy = ptr_value(MRBBC_OBJ, obj_new(obj_of(recv)->cls));
+        if (!from_alloc && obj_of(recv)->cls->is_packed) /* PACKED_STRUCT: the members' bytes */
+          memcpy(pk_data(obj_of(&copy)), pk_data(obj_of(recv)), cls_xr(obj_of(recv)->cls)->pk->size);
         mark = gc_protect(&copy);
         /* the copy's ivars in the order of the original's (an iterator survives the adds: they are the copy's) */
         it = ivar_it(obj_of(recv));
@@ -22392,6 +22946,8 @@ static void wi_cls_list(WImg *w, WBuf *b, MClass *const *v, long n) {
 }
 static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   long i;
+  /* PACKED_STRUCT: the image has no form for a byte layout or for an instance's bytes yet */
+  if (c->is_packed) mrbbc_raise("NotImplementedError", "a world image of a program with a Struct.packed class is not lowered yet");
   wb_str(b, cls_plain_name(c));
   wb_str(b, c->name);
   wb_byte(b, c->anon | c->gone << 1);
@@ -24108,6 +24664,28 @@ static int time_named_call(MV *ret, MV *argv, long argc, long kw, const char *na
   return argc == 0 ? mrbbc_send_zero_dyn(ret, &argv[0], &sym) : mrbbc_send1_dyn(ret, &argv[0], &sym, &argv[1]);
 }
 
+/* PACKED_STRUCT: a method of a packed class, instance or array that no other table names, called by a name known at run time */
+static int pk_super_name(const MV *self, const char *name, long argc) {
+  if (pk_obj(self)) return argc == 0 && strcmp(name, "to_bytes") == 0;
+  if (tag_of(self) != MRBBC_CLS || !cls_of(self)->is_packed || argc < 1) return 0;
+  return (argc <= 2 && (strcmp(name, "from_bytes") == 0 || strcmp(name, "view") == 0)) ||
+         (argc == 1 && strcmp(name, "array") == 0) || (argc <= 3 && strcmp(name, "array_from") == 0);
+}
+static int pk_named_call(MV *ret, MV *argv, const MV *blk, long argc, const char *name) {
+  if (blk != NULL && tag_of(blk) != MRBBC_NIL) {
+    const int with_index = strcmp(name, "each_with_index") == 0;
+    if (!pk_arr(&argv[0]) || argc != 0 || !(with_index || strcmp(name, "each") == 0)) return 0;
+    pk_arr_each(ret, &argv[0], blk, with_index);
+  } else if (pk_arr(&argv[0]) && argc == 0 && strcmp(name, "to_bytes") == 0) mrbbc_packed_bytes(ret, &argv[0]);
+  else if (!pk_super_name(&argv[0], name, argc)) return 0;
+  else if (strcmp(name, "to_bytes") == 0) mrbbc_packed_bytes(ret, &argv[0]);
+  else if (strcmp(name, "from_bytes") == 0) mrbbc_packed_from(ret, argv, argc);
+  else if (strcmp(name, "view") == 0) mrbbc_packed_view(ret, argv, argc);
+  else if (strcmp(name, "array") == 0) mrbbc_packed_array(ret, &argv[0], &argv[1]);
+  else mrbbc_packed_array_from(ret, argv, argc);
+  return 1;
+}
+
 void mrbbc_send_core_named(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name, int pub) {
   MDef buf;
   if (pub) {
@@ -24119,6 +24697,7 @@ void mrbbc_send_core_named(MV *ret, MV *argv, MV *blk, long argc, long kw, const
   if (!kw && host_object_call(ret, argv, argc, name)) return;
   if (find_core_super_of(&argv[0], name, &buf) == NULL) {
     if (tag_of(&argv[0]) == MRBBC_TIME && time_responds(name) && time_named_call(ret, argv, argc, kw, name)) return;
+    if (!kw && pk_named_call(ret, argv, blk, argc, name)) return;
     if (named_missing(&argv[0], name, pub)) {
       mrbbc_method_missing_kw(ret, argv, blk, argc, kw, name);
       return;
@@ -24360,6 +24939,14 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
     char msg[300];
     snprintf(msg, sizeof msg, "'%s' is not allowed as an instance variable name", key);
     mrbbc_raise("NameError", msg);
+  }
+  if (pk_obj(self) && pk_named(obj_of(self)->cls, key) != NULL) {
+    /* PACKED_STRUCT: a member is no instance variable (as CRuby's Struct members are none): it reads as unset, and a
+     * variable of its name cannot be made beside it (the instance variable calls would read the member) */
+    if (op == MRBBC_IVAR_SET)
+      mrbbc_raise("NotImplementedError", "instance_variable_set of the name of a packed Struct member is not lowered yet");
+    rc_fput(dst, op == MRBBC_IVAR_GET ? nil_value() : bool_value(0));
+    return;
   }
   if (op == MRBBC_IVAR_SET) {
     key = persist_name(key);
@@ -25037,10 +25624,12 @@ static int in_name_table(const char *const *table, const char *key) {
 
 #include "mrbbc_respond_names.inc"
 /* the names above of the core class that c is or inherits from, NULL for another class */
+static const char *const respond_pkarr[] = {"[]", "[]=", "each", "each_with_index", "length", "size", "to_a", "to_bytes", NULL};
 static const char *const *respond_core_names(const MClass *c) {
   size_t i;
   if (c->is_struct) c = builtin_cls(BC_STRUCT);
   for (; c != NULL; c = c->super) {
+    if (c == pkarr_cls) return respond_pkarr;
     if (c == bcls[BC_ARRAY]) return respond_ary;
     if (c == bcls[BC_HASH]) return respond_hash;
     if (c == bcls[BC_STRING]) return respond_str;
@@ -29013,6 +29602,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     SET_AS_ARRAY(recv, 0, mrbbc_iter(dst, set_ary_, blk, method));
     return;
   }
+  if (method == MRBBC_I_EACH && pk_arr(recv)) {
+    pk_arr_each(dst, recv, blk, 0);
+    return;
+  }
   if (is_set(recv)) {
     /* a Set's Enumerable methods run on its elements; map! and reject! change the Set (set_mutate) */
     if (method == MRBBC_I_MAP_BANG || method == MRBBC_I_REJECT_BANG) {
@@ -29511,6 +30104,10 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
+  if (pk_arr(recv)) {
+    pk_arr_each(dst, recv, blk, 1);
+    return;
+  }
   if (enumobj_value(recv)) {
     /* the producer's values reach the block as they are made */
     MV er[2];
@@ -31228,6 +31825,7 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     super_core_named(dst, argv, argc, kw, name);
     return;
   }
+  if (pk_super_name(&argv[0], name, argc) && pk_named_call(dst, argv, NULL, argc, name)) return;
   if (strcmp(name, "respond_to_missing?") == 0) {
     rc_fput(dst, bool_value(0));
     return;
@@ -37879,6 +38477,7 @@ static void mmtk_start(void) {
 static long gc_count = 0;             /* the objects allocated and not yet swept */
 static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
 static size_t gc_live = 0;            /* bytes that survived the last collection */
+static size_t pk_live = 0;            /* of those, the packed arrays' records (PACKED_STRUCT; not under MMTk) */
 static size_t gc_peak = 0;            /* the most bytes of objects at once (MRBBC_GC_STATS) */
 static size_t gc_total = 0;           /* every byte allocated (MRBBC_GC_STATS) */
 static long gc_runs = 0;              /* the collections (MRBBC_GC_STATS) */
@@ -38931,6 +39530,7 @@ static void rc_release_children(GCHdr *h, void *p) {
       MObj *o = p;
       long k;
       for (k = 0; k < o->hi; k++) rc_dec_value(o->slot[k].val);
+      if (o->pk_ref) rc_dec_value(*pk_owner(o));
       for (k = 0; o->iv != NULL && k < o->iv->n; k++) rc_dec_value(o->iv->e[k].val);
       break;
     }
@@ -39073,6 +39673,15 @@ static void traverse(const void *p) {
       rc_scope_obj = 1;
 #endif
       for (k = 0; k < o->hi; k++) mark_value(&o->slot[k].val);
+      if (o->pk_ref) {
+        mark_value(pk_owner(o));
+        if (o->cls == pkarr_cls && pk_ref(o)->elem != NULL) {
+          mark_obj(pk_ref(o)->elem);
+#if !MRBBC_GC_MMTK
+          pk_live += (size_t)pk_ref(o)->n * cls_xr(pk_ref(o)->elem)->pk->size;
+#endif
+        }
+      }
       if (o->iv != NULL) {
 #if MRBBC_GC_MMTK
         mark_obj(o->iv); /* MMTk keeps its own marks: the list is traced (GC_IVL: nothing more) */
@@ -39335,6 +39944,7 @@ static size_t gc_registered_n = 0, gc_registered_cap = 0;
 static unsigned ctx_mark_epoch;
 static void mark_root_set(void) {
   size_t i;
+  pk_live = 0;
   ctx_mark_epoch++;
 #if RC_VERIFY_ON
   rc_seen_n = 0;  /* the frames scanned by this collection only */
@@ -39343,6 +39953,7 @@ static void mark_root_set(void) {
   mark_obj(object_cls());
   mark_obj(basic_cls);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
+  mark_obj(pkarr_cls);
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
   mark_obj(cls_xr(object_cls())->ivars);
@@ -39440,6 +40051,8 @@ static void free_object(GCHdr *h) {
       if (((MClass *)p)->x != NULL) {
         MClassX *x = ((MClass *)p)->x;
         free((void *)x->smembers);
+        if (x->pk != NULL && x->pk->cell != NULL && *x->pk->cell == (MClass *)p) *x->pk->cell = NULL;
+        free(x->pk);
         free(x->incs);
         free(x->pres);
         free(x->exts);
@@ -39818,6 +40431,7 @@ static void rc_drop_children(GCHdr *h, void *p, int marked_only) {
     case GC_OBJ: {
       MObj *o = p;
       for (k = 0; k < o->hi; k++) rc_drop(o->slot[k].val, marked_only);
+      if (o->pk_ref) rc_drop(*pk_owner(o), marked_only);
       if (o->iv != NULL)
         for (k = 0; k < o->iv->n; k++) rc_drop(o->iv->e[k].val, marked_only);
       break;
@@ -39978,7 +40592,9 @@ static inline size_t grow_threshold(size_t live) {
 #endif
 static size_t auto_threshold(void) { return (size_t)MRBBC_RC_DRAIN; }
 #else
-static size_t auto_threshold(void) { return grow_threshold(gc_live); }
+/* (A packed array's buffer is live bytes a collection does not visit, so it earns no more garbage before the next one: reading
+ * its records makes short-lived views only, which would pile up to twice the buffer.) */
+static size_t auto_threshold(void) { return grow_threshold(gc_live > pk_live ? gc_live - pk_live : 0); }
 #endif
 
 #if MRBBC_GC_MMTK
@@ -40157,6 +40773,7 @@ static void cyc_children(const void *p) {
       long sym;
       const MV *v;
       while ((v = ivar_next(&it, &sym)) != NULL) cyc_edge(v, SYM_NAME(sym));
+      if (((const MObj *)p)->pk_ref) cyc_edge(pk_owner(p), "bytes");
       break;
     }
     case GC_CLO: {
@@ -40643,6 +41260,7 @@ static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell
   /* a world dump records the methods the boot enters (mrbbc_world_enter): initialize is called, as the program says */
   if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
   c = cls_of(cls);
+  if (c->is_packed) return 0; /* PACKED_STRUCT: its instances have no slot to set (the plain new makes them) */
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
   o = esc_pop(c, cell);
@@ -40750,6 +41368,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
 #endif
   if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
   c = cls_of(cls);
+  if (c->is_packed) return 0; /* PACKED_STRUCT: its instances have no slot to set (the plain new makes them) */
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
   /* the names in rising slots the record has (else the simple new, whose setiv orders them) */
@@ -48022,12 +48641,18 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   mrbbc_gc_leave(&frame);
 }
 
-/* the count bytes of recv from at replaced by value's. The bytes are built before an aliased receiver is modified. */
+/* the count bytes of recv from at replaced by value's (check_mutable has run: the bytes are recv's own). As many bytes as they
+ * replace are copied in place, so a write into a large String costs what it writes. Else the bytes are built before an aliased
+ * receiver is modified. */
 static void str_replace_bytes(const MV *recv, long at, long count, const MV *value) {
   long len = str_of(recv)->len, replen = str_of(value)->len, end = at + count, total = len - count + replen;
   MV roots[3];
   MrbbcGCFrame frame;
   MStr *out;
+  if (replen == count) {
+    if (count > 0) memmove(str_of(recv)->p + at, str_of(value)->p, (size_t)count);
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *value);

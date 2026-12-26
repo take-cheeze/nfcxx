@@ -1183,9 +1183,12 @@ class CEmit
       xt = reg?(x) ? reg_type(x) : (x.is_a?(Array) && x[0] == "const" ? x[1] : nil)
       raise Refused, "i2f of #{text_of(x)}" unless %w[int long long_long].include?(xt)
       "((double)#{operand(x, xt)})"
-    when "iconv" # a byte widened (its value is kept): no other conversion
+    when "iconv" # an integer widened (its value is kept), or a word's low bytes; no other conversion
       xt = reg?(e[2]) ? reg_type(e[2]) : nil
-      unless e[1] == t && %w[int long long_long].include?(t) && xt == "unsigned_char"
+      wide = %w[int long long_long].include?(t) && xt == "unsigned_char"
+      wide ||= %w[long long_long].include?(t) && %w[short int].include?(xt)
+      low = %w[unsigned_char short int].include?(t) && %w[long long_long].include?(xt)
+      unless e[1] == t && (wide || low)
         raise Refused, "iconv of #{text_of(e[2])} into #{text_of(t)}"
       end
       "((#{scalar(t)[0]})#{operand(e[2], xt)})"

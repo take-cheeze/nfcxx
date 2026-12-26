@@ -499,7 +499,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       sh.type_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
       int kwinit = 0;
-      const std::vector<std::string> members = struct_names(irep, insns, i, &kwinit);
+      std::vector<std::string> members = struct_names(irep, insns, i, &kwinit);
+      if (members.empty()) {
+        // Struct.packed of literal members and types (packed_names): a Struct site, and its members' type codes
+        std::vector<int> kinds;
+        members = packed_names(irep, insns, i, &kinds);
+        if (!members.empty()) sh.struct_packed[{&irep, in.pc}] = kinds;
+      }
       // (member names known at run time: the run-time reader and writer are theirs)
       if (struct_dyn_site(irep, insns, i)) {
         sh.struct_dyn_sites.insert({&irep, in.pc});
@@ -516,6 +522,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (!members.empty()) {
         if (kwinit != 0) sh.struct_kwinit[{&irep, in.pc}] = kwinit;
         auto &site = sh.struct_sites[{&irep, in.pc}];
+        const auto pk = sh.struct_packed.find({&irep, in.pc});
+        const std::size_t pk_site = pk == sh.struct_packed.end() ? 0 : sh.packed_index.emplace(pk->first, sh.packed_index.size()).first->second;
+        long pk_end = 0, pk_align = 1;
+        std::size_t pk_at = 0;
         for (const std::string &m : members) {
           const int get = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -524,6 +534,16 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.methods.push_back(nullptr);
           sh.accessors[set] = {"@" + m, true};
           site.emplace_back(m, get, set);
+          sh.struct_acc.insert({get, set});
+          if (pk != sh.struct_packed.end()) {  // (the offsets are mrbbc_struct_pack's)
+            const int kind = pk->second.at(pk_at++);
+            const long size = packed_bytes(kind), off = (pk_end + size - 1) / size * size;
+            sh.packed_acc[get] = sh.packed_acc[set] = {pk_site, off, kind};
+            pk_end = off + size;
+            pk_align = std::max(pk_align, size);
+            if (sh.packed_size.size() <= pk_site) sh.packed_size.resize(pk_site + 1);
+            sh.packed_size[pk_site] = (pk_end + pk_align - 1) / pk_align * pk_align;
+          }
           sh.defined.insert(m);
           if (m == "freeze") sh.freeze_other = true;
           sh.defined.insert(m + "=");
@@ -926,7 +946,141 @@ std::string attr_fn(const Shared &sh, int m) {
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
 // function, whose shared mrbbc_getiv has no cell. The lookup chose the accessor and checked the count, as before; the
 // accessor's mrbbc_method_frame (an alias's owner taken) still runs.
+// PACKED_DIRECT: the packed member's accessor m on the object whose address is at argv, an instance of its class or of a
+// subclass: the bytes read or written in place, after the object's header or where a view's pointer says (nslot is not 0; the
+// runtime's PkRef), then a jump to done. What it leaves to the code after it, with nothing
+// changed: an f32, an Integer outside the small
+// range, a write to a frozen object, and a value the member does not take as it is.
+constexpr int kPkF32 = 8, kPkF64 = 9, kPkRefPtr = 40;
+constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+bool ivar_direct_on();
+bool packed_direct(const Shared &sh, int m) {
+  const auto it = sh.packed_acc.find(m);
+  return it != sh.packed_acc.end() && it->second.kind != kPkF32 && ivar_direct_on() && !g_shared_dispatch;
+}
+void emit_packed_direct(Ctx &c, const Shared &sh, int m, const std::string &ret, const std::string &argv, const std::string &val,
+                        bool give, const std::string &done, const std::string &rec = "") {
+  const auto &pk = sh.packed_acc.at(m);
+  const bool uns = pk.kind % 2 == 0;
+  const long bytes = packed_bytes(pk.kind);
+  const std::string pp = c.fresh(), o = c.fresh(), np = c.fresh(), ns = c.fresh(), own = c.fresh(), mp = c.fresh();
+  std::string at = rec;  // (a reader's record, of no object: PACKED_ELEM)
+  const auto let = [&](const std::string &r, const std::string &ty, const std::string &e) { c.line("(let " + r + " " + ty + " " + e + ")"); };
+  const auto shift = [](int n) { return " (const int " + std::to_string(n) + ")"; };
+  if (rec.empty()) {
+  let(pp, "(ptr (ptr unsigned_char))", "(offset " + argv + " 0)");
+  let(o, "(ptr unsigned_char)", "(load (ptr unsigned_char) " + pp + ")");
+  let(np, "(ptr unsigned_char)", "(offset " + o + " " + num(kObjNslot) + ")");
+  let(ns, "unsigned_char", "(load unsigned_char " + np + ")");
+  let(own, "bool", "(eq unsigned_char " + ns + " (const unsigned_char 0))");
+  const std::string rp = c.fresh(), r = c.fresh();
+  at = c.fresh();
+  let(at, "(ptr unsigned_char)", "(offset " + o + " " + num(kObjSlots) + ")");
+  c.line("(if " + own + " (then) (else");
+  let(rp, "(ptr (ptr unsigned_char))", "(offset " + o + " " + num(kPkRefPtr) + ")");
+  let(r, "(ptr unsigned_char)", "(load (ptr unsigned_char) " + rp + ")");
+  c.line("(set " + at + " " + r + ")))");
+  }
+  const std::string ty = pk.kind == kPkF64 ? "double" : bytes == 1 ? "unsigned_char" : bytes == 2 ? "short" : bytes == 4 ? "int" : "long";
+  let(mp, "(ptr " + ty + ")", "(offset " + at + " " + num(pk.off) + ")");
+  if (!sh.accessors.at(m).second) {
+    const std::string raw = c.fresh();
+    let(raw, ty, "(load " + ty + " " + mp + ")");
+    if (pk.kind == kPkF64) {
+      if (give) c.line(fret_give_ir(raw));
+      else c.line("(eval (call void &\"mrbbc_flt_box\" " + ret + " " + raw + "))");
+      c.line("(goto " + done + ")");
+      return;
+    }
+    std::string v = raw;
+    if (bytes < 8) {
+      v = c.fresh();
+      let(v, "long", "(iconv long " + raw + ")");
+      if (bytes == 1 && !uns) {  // (a byte loads unsigned)
+        const std::string up = c.fresh(), down = c.fresh();
+        let(up, "long", "(wshl long " + v + shift(56) + ")");
+        let(down, "long", "(cshr long " + up + shift(56) + ")");
+        v = down;
+      } else if (bytes > 1 && uns) {
+        const std::string low = c.fresh();
+        let(low, "long", "(and long " + v + " (const long " + (bytes == 2 ? "65535" : "4294967295") + "))");
+        v = low;
+      }
+    } else {
+      // (the word's range: an Integer outside it is a Bignum. A u64 with its top bit set is negative here)
+      const std::string t = c.fresh(), in = c.fresh();
+      if (uns) let(t, "long", "(wadd long " + v + " (const long 0))");
+      else let(t, "long", "(wadd long " + v + " (const long 4611686018427387904))");
+      if (uns) let(in, "bool", "(lt.u long " + t + " (const long 4611686018427387904))");
+      else let(in, "bool", "(le.s long (const long 0) " + t + ")");
+      c.line("(if " + in + " (then");
+    }
+    const std::string two = c.fresh(), w = c.fresh(), dp = c.fresh();
+    let(two, "long", "(wshl long " + v + shift(1) + ")");
+    let(w, "long", "(or long " + two + " (const long 1))");
+    let(dp, "(ptr long)", "(offset " + ret + " 0)");
+    c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
+    if (bytes == 8) c.line("))");
+    return;
+  }
+  const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  let(fp, "(ptr unsigned_char)", "(offset " + o + " -" + std::to_string(kFlagsBeforeObject) + ")");
+  let(f, "unsigned_char", "(load unsigned_char " + fp + ")");
+  let(fm, "unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 2))");
+  let(thawed, "bool", "(eq unsigned_char " + fm + " (const unsigned_char 0))");
+  c.line("(if " + thawed + " (then");
+  const std::string w = load_word(c, val);
+  if (pk.kind == kPkF64) {
+    const std::string d = c.fresh();
+    let(d, "double", "(i2f double (const long 0))");
+    const std::string is = word_flt(c, val, w, d);
+    c.line("(if " + is + " (then (store double " + mp + " " + d + ")");
+  } else {
+    const std::string is = word_is_int(c, w), i = c.fresh();
+    c.line("(if " + is + " (then");
+    let(i, "long", "(cshr long " + w + shift(1) + ")");
+    std::string in;
+    if (pk.kind != 7) {
+      in = c.fresh();
+      if (bytes == 8) {
+        let(in, "bool", "(le.s long (const long 0) " + i + ")");
+      } else {
+        std::string at = i;
+        const long long span = 1LL << (8 * bytes);
+        if (!uns) {
+          at = c.fresh();
+          let(at, "long", "(wadd long " + i + " (const long " + std::to_string(span / 2) + "))");
+        }
+        let(in, "bool", "(lt.u long " + at + " (const long " + std::to_string(span) + "))");
+      }
+      c.line("(if " + in + " (then");
+    }
+    std::string raw = i;
+    if (bytes < 8) {
+      raw = c.fresh();
+      let(raw, ty, "(iconv " + ty + " " + i + ")");
+    }
+    c.line("(store " + ty + " " + mp + " " + raw + ")");
+  }
+  const std::string dp = c.fresh();
+  let(dp, "(ptr long)", "(offset " + ret + " 0)");
+  c.line("(store long " + dp + " " + w + ") (goto " + done + ")");
+  c.line(pk.kind == kPkF64 || pk.kind == 7 ? "))))" : "))))))");
+}
+
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
+  // (after a class test that failed the lookup found it on a subclass: rare, so the runtime's call alone)
+  if (packed_direct(sh, m) && !c.packed_tested) {
+    const std::string done = done_label(c), v = c.fresh();
+    c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+    if (sh.accessors.at(m).second) c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+    emit_packed_direct(c, sh, m, ret, argv, v, give && flt_inline(), done);
+    c.packed_tested = true;
+    emit_accessor_inline(c, sh, m, ret, argv, give);
+    c.packed_tested = false;
+    c.line("(label " + done + ")");
+    return;
+  }
   const auto &acc = sh.accessors.at(m);
   const std::string sym = sym_ns_arg(sh, acc.first);
   const std::string whole = attr_fn(sh, m);
@@ -1071,7 +1225,6 @@ bool fret_reader(Shared &sh, int m) {
 // in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
 // not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
 // mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
-constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
 std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
   const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
@@ -6539,6 +6692,81 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
   return arms;
 }
 
+std::string obj_cls_word(Ctx &c, const std::string &addr);
+// PACKED_DIRECT: the accessors of name that the exact instances of a Struct.packed class run, one a site of the program, when no
+// other method of the name can be found on one: every program method of the name is a Struct's accessor (no def, attr_* or
+// define_method of it, so no singleton method, module or reopened class has one), and RECV_GUARD's gates hold.
+std::vector<int> packed_guard_arms(const Shared &sh, const std::string &name, unsigned n) {
+  std::vector<int> arms;
+  if (sh.packed_acc.empty() || !g_recv_guards || !bindable_name(sh, name) || g_chain_unknown_global ||
+      g_binding.foreign_singletons.count(name) != 0 || sh.visibility_all || sh.visibility_names.count(name) != 0 ||
+      !sh.visibility_complex.empty())
+    return arms;
+  for (const auto &h : sh.hidden_methods)
+    if (h.second == name) return arms;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return arms;
+  for (const int m : std::set<int>(named->second.begin(), named->second.end())) {
+    if (sh.struct_acc.count(m) == 0) return {};
+    if (packed_direct(sh, m) && sh.accessors.at(m).second == (n == 1)) arms.push_back(m);
+  }
+  if (arms.size() > kGuardClasses) arms.clear();
+  return arms;
+}
+
+// PACKED_ELEM: the reader that `array[i].name` runs on a packed array's record, or -1: the one accessor packed_guard_arms gives,
+// where the array's own [] is the only one it can answer to (each [] of the program is a method of a class of its own that is
+// no superclass of the array's: no module's, singleton's or top-level one).
+int packed_elem_reader(const Shared &sh, const std::string &name) {
+  const std::vector<int> arms = packed_guard_arms(sh, name, 0);
+  if (arms.size() != 1 || !g_rt_direct || !bindable_name(sh, "[]") || g_binding.foreign_singletons.count("[]") != 0) return -1;
+  if (const auto named = sh.methods_named.find("[]"); named != sh.methods_named.end()) {
+    for (const int m : named->second) {
+      std::string home = method_home_raw(sh, m);
+      for (char &ch : home) {
+        if (ch == '|') ch = ':';
+      }
+      if (home.empty() || home == "Object" || home == "BasicObject" || g_class_chain.count(home) == 0) return -1;
+    }
+  }
+  return arms[0];
+}
+// The GETIDX of R[a] by R[a+1] before such a read: when R[a] is a packed array of the member's class and the index a small one in
+// range, the flag is set, the record's address kept, and the code jumps to done with both registers as they were.
+void emit_packed_elem(Ctx &c, const Shared &sh, int m, unsigned a, const std::string &done) {
+  const std::size_t site = sh.packed_acc.at(m).site;
+  const auto let = [&](const std::string &r, const std::string &ty, const std::string &e) { c.line("(let " + r + " " + ty + " " + e + ")"); };
+  const auto field = [&](const std::string &o, const std::string &ty, int off) {
+    const std::string p = c.fresh(), v = c.fresh();
+    let(p, "(ptr " + ty + ")", "(offset " + o + " " + num(off) + ")");
+    let(v, ty, "(load " + ty + " " + p + ")");
+    return v;
+  };
+  const std::string arr = c.fresh(), is = c.fresh(), same = c.fresh(), in = c.fresh(), i = c.fresh(), at = c.fresh(), rec = c.fresh(),
+                    cell = c.fresh(), made = c.fresh(), some = c.fresh();
+  const std::string word = obj_cls_word(c, c.reg(a));
+  let(arr, "long", "(load long " + rt_sym("mrbbc_rt_pkarr") + ")");
+  let(is, "bool", "(eq long " + word + " " + arr + ")");
+  c.line("(if " + is + " (then");
+  const std::string o = field(c.reg(a), "(ptr unsigned_char)", 0), elem = field(o, "long", kPkRefPtr + 8);
+  let(cell, "(ptr long)", "(offset @\"mrbbc_pkcls\" " + std::to_string(site * g_pointer_bytes) + ")");
+  let(made, "long", "(load long " + cell + ")");
+  let(same, "bool", "(eq long " + elem + " " + made + ")");
+  let(some, "bool", "(ne long " + made + " (const long 0))");
+  c.line("(if " + same + " (then (if " + some + " (then");
+  const std::string w = load_word(c, c.reg(a + 1)), small = word_is_int(c, w);
+  c.line("(if " + small + " (then");
+  const std::string n = field(o, "long", kPkRefPtr + 16);
+  let(i, "long", "(cshr long " + w + " (const int 1))");
+  let(in, "bool", "(lt.u long " + i + " " + n + ")");
+  c.line("(if " + in + " (then");
+  const std::string p = field(o, "(ptr unsigned_char)", kPkRefPtr);
+  let(at, "long", "(wmul long " + i + " (const long " + std::to_string(sh.packed_size.at(site)) + "))");
+  let(rec, "(ptr unsigned_char)", "(offset " + p + " " + at + ")");
+  c.line("(set " + c.elem_rec + " " + rec + ") (set " + c.elem_flag + " (const bool 1)) (goto " + done + ")");
+  c.line("))))))))))");
+}
+
 // The one program method of name every class a proven instance (kind fact) may be of finds, with those classes, or -1: an arm of
 // recv_guard_arms whose test the fact answers. The tests are the arms' own, without their limit.
 int proven_arm(const Shared &sh, int fact, const std::string &name, unsigned n, std::vector<std::string> &classes) {
@@ -6582,6 +6810,11 @@ std::string class_cell(Ctx &c, const std::string &cls) {
 }
 
 void class_cells_data(Shared &sh) {
+  if (!sh.packed_index.empty() && ivar_direct_on()) {  // (PACKED_DIRECT: the class each site made last, mrbbc_struct_pack_cell)
+    const std::string bytes = std::to_string(sh.packed_index.size() * g_pointer_bytes);
+    sh.data << "(global \"mrbbc_pkcls\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes
+            << " (static) (init (zero 0 " << bytes << ")))\n";
+  }
   if (g_binding.cells.empty()) return;
   const std::string bytes = std::to_string(g_binding.cells.size() * g_pointer_bytes);
   sh.data << "(global \"mrbbc_clsw\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes

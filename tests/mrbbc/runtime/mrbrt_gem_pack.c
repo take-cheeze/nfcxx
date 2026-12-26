@@ -329,6 +329,28 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
       at += count;
       continue;
     }
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (d.star && !one && !d.flt && !d.big && d.ch != 'U' && (d.size == 4 || d.size == 8)) {
+      /* every 4- or 8-byte integer left (`unpack("V*")`), whose number is known */
+      const long n = (s->len - at) / d.size;
+      ary_reserve(ary_of(out), ary_of(out)->len + n);
+      for (k = 0; k < n; k++, at += d.size) {
+        MV v;
+        if (d.size == 4) {
+          uint32_t w;
+          memcpy(&w, s->p + at, 4);
+          v = int_value(d.sign ? (int64_t)(int32_t)w : (int64_t)w);
+        } else {
+          uint64_t w;
+          memcpy(&w, s->p + at, 8);
+          if (d.sign || w <= (uint64_t)INT64_MAX) v = int_value((int64_t)w);
+          else int_of_u64(&v, w);
+        }
+        mrbbc_ary_push(out, &v);
+      }
+      continue;
+    }
+#endif
     for (k = 0; d.star || k < d.count; k++) {
       MV v = nil_value();
       if (d.ch == 'U') {

@@ -549,6 +549,15 @@ struct Shared {
   // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> struct_kwinit;  // the ones with keyword_init: (struct_names)
+  // PACKED_STRUCT: the Struct.packed sites (packed_names), which are struct_sites too: each member's type code
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<int>> struct_packed;
+  // PACKED_DIRECT: a packed member's accessor (its method number): its site's index in mrbbc_pkcls (packed_index), the member's
+  // offset in the bytes and its type code
+  struct PackedMember { std::size_t site; long off; int kind; };
+  std::map<int, PackedMember> packed_acc;
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> packed_index;
+  std::vector<long> packed_size;  // by packed_index: the bytes of a record
+  std::set<int> struct_acc;  // the accessors of every struct_sites site
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
@@ -1000,6 +1009,12 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
+  // is set: the record's address, and the member's accessor (lower_send's prologue)
+  std::size_t elem_pc = SIZE_MAX;
+  std::string elem_flag, elem_rec;
+  int elem_m = -1;
+  bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
   // IVAR_DIRECT: the bool the body's guard set (ivar_direct_guard), and the class its family is of; empty for no guard
   std::string ivar_ok, ivar_cref;
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
@@ -2341,6 +2356,41 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   c.line("(let " + v + " " + it + " (iconv " + it + " " + b + "))");
   if (word_layout()) store_small(c, dst, v);
   else store_int(c, dst, v);
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// dst = recv.setbyte(idx, val) when recv is a String that owns its bytes and is neither frozen nor static, idx an Integer in
+// range and val an Integer of the inline range, then a jump to `done`. What mrbbc_str_setbyte does through check_mutable: the
+// cached answer about the bytes (MStr.ascii_len) goes. The other cases, and every error, are the call's.
+void emit_str_setbyte(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, const std::string &val,
+                      const std::string &done) {
+  int opened = 0;
+  const std::string it = ary_ity(), p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 34)))");  // (frozen, stack)
+  c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + thawed + " (then");
+  ++opened;
+  // (a borrowed String, whose first write copies it, has no capacity)
+  const std::string cp = c.fresh(), cap = c.fresh(), owned = c.fresh();
+  c.line("(let " + cp + " (ptr " + it + ") (offset " + p + " " + num(g_pointer_bytes) + "))");
+  c.line("(let " + cap + " " + it + " (load " + it + " " + cp + "))");
+  c.line("(let " + owned + " bool (ne " + it + " " + cap + " (const " + it + " 0)))");
+  c.line("(if " + owned + " (then");
+  ++opened;
+  const std::string v = open_if_index(c, val, opened);
+  const std::string i = open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, false, opened, nullptr, "1"), b = c.fresh(), r = c.fresh(), ap = c.fresh();
+  c.line("(let " + r + " " + it + " (and " + it + " " + v + " (const " + it + " 255)))");
+  c.line("(let " + b + " unsigned_char (iconv unsigned_char " + r + "))");
+  c.line("(let " + ap + " (ptr " + it + ") (offset " + p + " " + num(4 * g_pointer_bytes) + "))");
+  c.line("(store " + it + " " + ap + " (const " + it + " 0))");
+  c.line("(store unsigned_char " + e + " " + b + ")");
+  if (word_layout()) store_small(c, dst, r);
+  else store_int(c, dst, r);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
 }
@@ -5003,6 +5053,59 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if (j == 0) return {};
   const mrb::Insn &recv = insns[--j];
   if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
+  return names;
+}
+
+// Struct.packed(a: :u32, b: :f64) (PACKED_STRUCT; docs/notes/mrbbc-packed-struct.md): the member names when the call at
+// insns[i] has the constant Struct as its receiver, no positional argument and literal Symbol keywords whose values are
+// literal Symbols naming a field type (packed_kind); empty otherwise. kinds gets each member's type code, the runtime's
+// MRBBC_PK_*. The class is a Struct class (struct_sites) whose instances keep the members as raw bytes.
+int packed_kind(const std::string &type) {
+  static const char *const kinds[] = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"};
+  for (int k = 0; k < 10; ++k)
+    if (type == kinds[k]) return k;
+  return -1;
+}
+long packed_bytes(int kind) { return kind == 8 ? 4 : kind == 9 ? 8 : 1L << (kind / 2); }
+std::vector<std::string> packed_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                      std::vector<int> *kinds = nullptr) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND || sym_at(irep, in.args[1], in.pc) != "packed") return {};
+  unsigned kws = in.args[2] >> 4;
+  if ((in.args[2] & 0x0f) != 0 || kws == 0) return {};
+  std::size_t j = i;
+  if (kws == 15) {
+    // more keywords than a call's operand counts: one HASH of the pairs, right before the call
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &h = insns[--j];
+    if (h.op != mrb::OP_HASH || h.args[0] != in.args[0] + 1 || h.args[1] == 0) return {};
+    kws = h.args[1];
+  }
+  std::vector<std::string> names(kws);
+  std::vector<int> types(kws);
+  auto literal = [&](unsigned reg, std::string &out) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return false;
+    const mrb::Insn &ld = insns[--j];
+    if (ld.op != mrb::OP_LOADSYM || ld.args[0] != reg) return false;
+    out = sym_at(irep, ld.args[1], ld.pc);
+    return true;
+  };
+  std::set<std::string> seen;
+  for (unsigned k = kws; k > 0; --k) {
+    std::string type, name;
+    if (!literal(in.args[0] + 2 * k, type) || !literal(in.args[0] + 2 * k - 1, name)) return {};
+    const int kind = packed_kind(type);
+    if (kind < 0 || !plain_symbol(name) || !seen.insert(name).second) return {};
+    types[k - 1] = kind;
+    names[k - 1] = name;
+  }
+  if (j > 0 && ext_prefix(insns[j - 1])) --j;
+  if (j == 0) return {};
+  const mrb::Insn &recv = insns[--j];
+  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  if (kinds != nullptr) *kinds = types;
   return names;
 }
 

@@ -596,6 +596,43 @@ else
   fail=1
 fi
 
+# PACKED_DIRECT: a Struct.packed member read in place under a test of the class word its site stored (mrbbc_pkcls): the one
+# use of the table that stores the word, and one for each guarded send. A name another method of the program has takes no guard,
+# and an undef_method or an alias_method takes them all away.
+if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
+  packed_uses() {
+    "$MRBC" -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
+    shift
+    "$work/lower" --value=8 --pointer=8 "$@" "$work/packed_uses.rite" 2> /dev/null | grep -c '(offset @"mrbbc_pkcls"'
+  }
+  got="$(packed_uses packed_direct_names) $(packed_uses packed_direct_names --no-recv-guards) $(packed_uses packed_direct_undef)"
+  if [ "$got" != "2 1 1" ] || ! [ "$(packed_uses packed_direct)" -gt "$(packed_uses packed_direct --no-recv-guards)" ]; then
+    echo "FAIL packed direct: uses of the packed classes' words [$got], expected 2 1 1, and more with guards in packed_direct"
+    fail=1
+  fi
+  # PACKED_ELEM: array[i].member tests for the packed arrays' class and reads the record; not where the member has another method
+  packed_elem_uses() {
+    "$MRBC" -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
+    "$work/lower" --value=8 --pointer=8 "$work/packed_elem.rite" 2> /dev/null | grep -c '@"mrbbc_rt_pkarr"'
+  }
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nclass Q\n  def b = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe1.rb"
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nmodule Kernel\n  def [](i) = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe2.rb"
+  got="$(packed_elem_uses "$work/pe1.rb") $(packed_elem_uses "$work/pe2.rb")"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
+    fail=1
+  fi
+  # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
+  setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
+  printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
+  "$MRBC" -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
+  got="$(setbyte_uses) $(setbyte_uses --compact)"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL setbyte in place: [$got], expected 1 0"
+    fail=1
+  fi
+fi
+
 if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&

@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# nfld (scripts/nfld.rb, docs/notes/nfld.md): programs and shared libraries linked by it and by the system's ld
+# do the same; what it does not take
+# is an error; the native build, when it is fresh, writes the same bytes as Ruby.   bash tests/nfld/run.sh
+# NFLD_REQUIRE_NATIVE=1: a missing native build is a failure.
+set -u
+here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
+[ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/nfld.XXXXXX"); trap 'rm -rf "$work"' EXIT
+cd "$work" || exit 1
+pass=0; fail=0
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL $*"; }
+export NFCXX_NFLD_BACKEND=ruby
+nfld=(-B "$repo/scripts/nfld-bin")
+echo 'int main(void) { return 0; }' > probe.c
+gcc -static -o probe probe.c 2> /dev/null || { echo "nfld: skipped (no static C library)"; exit 0; }
+
+# same NAME DRIVER MODE OBJECTS...: linked twice, run twice
+same() {
+  local name="$1 $3" driver=$2; shift 2
+  "$driver" -o ref "$@" || { bad "$name: the system's linker"; return; }
+  "$driver" "${nfld[@]}" -o new "$@" || { bad "$name: nfld"; return; }
+  timeout 60 ./ref > ref.out 2>&1; local want=$?
+  timeout 60 ./new > new.out 2>&1; local got=$?
+  if [ "$want" = "$got" ] && cmp -s ref.out new.out; then ok; else bad "$name: exit $got, expected $want"; diff ref.out new.out | head -5; fi
+}
+compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
+for cxx in "${compilers[@]}"; do
+  for flags in "-O0" "-O2 -g" "-O2 -fPIC -ffunction-sections -fdata-sections" "-O1 -fno-pic -mcmodel=medium"; do
+    # shellcheck disable=SC2086
+    "$cxx" $flags -c -o main.o "$here/main.cpp" && "$cxx" $flags -c -o other.o "$here/other.cpp" || { bad "$cxx $flags: compile"; continue; }
+    same "$cxx $flags" "$cxx" -static main.o other.o
+    case $flags in *no-pic*) same "$cxx $flags" "$cxx" -no-pie main.o other.o; continue ;; esac
+    [ "$cxx" = g++ ] || [ "$flags" != -O0 ] || continue # (clang's default need not be position-independent)
+    case $flags in *fPIC*)
+      for mode in -pie -no-pie -static-pie -rdynamic "-static-libstdc++ -static-libgcc" "-s"; do
+        # shellcheck disable=SC2086
+        same "$cxx $flags" "$cxx" $mode main.o other.o
+      done ;;
+    esac
+  done
+done
+for flags in "" "-fcommon -O2 -fPIC"; do
+  for i in 1 2 3; do gcc -w -std=gnu89 -DPART=$i -c -o "part$i.o" "$here/lib.c" || bad "compile part $i"; done
+  rm -f libparts.a; ar rcs libparts.a part1.o part2.o part3.o
+  # shellcheck disable=SC2086
+  gcc $flags -c -o archive.o "$here/archive.c" || bad "compile archive.c"
+  same "archive $flags" gcc -static archive.o -L. -lparts
+  same "archive $flags" gcc -no-pie archive.o -L. -lparts
+  same "archive $flags" gcc -pie archive.o -L. -lparts
+done
+grep -q '^1 99 -1 0$' new.out || bad "archive: a weak reference read a member"
+
+# A shared library and its program, each linked by the system's linker and by nfld, in every combination
+mkdir -p by-sys by-new
+for cxx in "${compilers[@]}"; do
+  for opt in -O0 -O2; do
+    "$cxx" $opt -fPIC -c -o shlib.o "$here/shlib.cpp" || { bad "$cxx $opt: compile shlib.cpp"; continue; }
+    "$cxx" -shared -Wl,-soname,libsh.so -o by-sys/libsh.so shlib.o || bad "the system's linker: libsh.so"
+    "$cxx" "${nfld[@]}" -shared -Wl,-soname,libsh.so -o by-new/libsh.so shlib.o || bad "$cxx $opt: nfld: libsh.so"
+    for how in "-fPIE -pie" "-fno-pie -no-pie" "-fPIC -pie"; do
+      "$cxx" $opt ${how% *} -c -o shmain.o "$here/shmain.cpp" || bad "compile shmain.cpp"
+      "$cxx" ${how#* } -o ref shmain.o -Lby-sys -lsh -Wl,-rpath,'$ORIGIN/by-sys' && timeout 60 ./ref > ref.out 2>&1 || bad "$cxx $opt $how: the reference"
+      for lib in sys new; do
+        for linker in sys new; do
+          [ $lib$linker = syssys ] && continue
+          with=(); [ $linker = new ] && with=("${nfld[@]}")
+          rm -f prog
+          "$cxx" ${with[@]+"${with[@]}"} ${how#* } -o prog shmain.o -Lby-$lib -lsh -Wl,-rpath,'$ORIGIN/by-'$lib && timeout 60 ./prog > new.out 2>&1
+          rc=$?
+          if [ $rc = 0 ] && cmp -s ref.out new.out; then ok; else bad "$cxx $opt $how: library by $lib, program by $linker: exit $rc"; diff ref.out new.out | head -5; fi
+        done
+      done
+    done
+  done
+done
+
+# says NAME EXPECTED COMMAND...: a command's output
+says() {
+  local name=$1 want=$2 got; shift 2
+  got=$("$@" 2>&1); if [ "$got" = "$want" ]; then ok; else bad "$name: [$got], expected [$want]"; fi
+}
+# (clang binds a file's calls of its own functions when it compiles: g++'s)
+g++ -O2 -fPIC -c -o shlib.o "$here/shlib.cpp"; g++ "${nfld[@]}" -shared -o by-new/libsh.so shlib.o && ./prog > new.out 2>&1
+says "the program's definition replaces the library's" "21 3022 1007" sed -n 2p new.out
+g++ "${nfld[@]}" -shared -Wl,-Bsymbolic -o by-new/libsh.so shlib.o && ./prog > new.out 2>&1
+says "-Bsymbolic" "11 3022 1007" sed -n 2p new.out
+# a plugin: found by dlopen, it uses the program's names (-rdynamic) and leaves a name undefined that the program has
+cat > plug.c <<'END'
+extern int host(int); extern __thread int host_tls; static __thread int mine = 5; __thread int seen = 6;
+int plug(int x) { mine += x; seen += x; host_tls++; return host(x) + mine + seen; }
+END
+cat > host.c <<'END'
+#include <dlfcn.h>
+#include <stdio.h>
+__thread int host_tls = 1;
+int host(int x) { return x * 100; }
+int main(void) {
+  void *h = dlopen("./plug.so", RTLD_NOW | RTLD_LOCAL);
+  if (!h) { puts(dlerror()); return 1; }
+  int (*plug)(int) = (int (*)(int))dlsym(h, "plug");
+  int a = plug(2), b = plug(3);
+  printf("%d %d %d %d\n", a, b, host_tls, *(int *)dlsym(h, "seen"));
+  return 0;
+}
+END
+gcc -O2 -fPIC -c plug.c && gcc -O2 -c host.c && gcc "${nfld[@]}" -shared -o plug.so plug.o && gcc "${nfld[@]}" -rdynamic -o host host.o || bad "plugin: link"
+says "plugin" "215 321 3 11" ./host
+# only the libraries that are used, by the names they give themselves; the tables hold together
+says "as-needed" "libc.so.6" sh -c "readelf -dW host | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'"
+gcc "${nfld[@]}" -Wl,--no-as-needed -o host2 host.o -lm -Wl,-rpath,/a:/b -Wl,-rpath,/c -Wl,--disable-new-dtags
+says "no-as-needed, rpath" "libm.so.6 libc.so.6 /a:/b:/c" sh -c "readelf -dW host2 | sed -n -e 's/.*(NEEDED).*\[\(.*\)\]/\1/p' -e 's/.*(RPATH).*\[\(.*\)\]/\1/p' | tr '\n' ' ' | sed 's/ \$//'"
+says "readelf's warnings" "" sh -c 'readelf -aW prog 2>&1 > /dev/null; readelf -aW by-new/libsh.so 2>&1 > /dev/null; readelf -aW plug.so 2>&1 > /dev/null'
+says "the parts read-only after the start" "0" sh -c "readelf -lW prog | grep -c 'LOAD.*RWE'"
+
+# the native build: the same bytes
+. "$repo/scripts/nfcxx-mrbbc-fresh.sh"
+if nfcxx_mrbbc_fresh "$repo" "$repo/build/mrbbc-scripts/nfld"; then
+  "$cxx" -fPIC -O2 -c -o main.o "$here/main.cpp"; "$cxx" -fPIC -O2 -c -o other.o "$here/other.cpp"
+  for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lby-sys -lsh" "-static-pie main.o other.o" "-shared shlib.o"; do
+    # shellcheck disable=SC2086
+    g++ "${nfld[@]}" -o out $args && mv out ruby.out
+    # shellcheck disable=SC2086
+    NFCXX_NFLD_BACKEND=mrbbc g++ "${nfld[@]}" -o out $args
+    if cmp ruby.out out; then ok; else bad "the native build writes other bytes ($args)"; fi
+  done
+elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then
+  bad "no fresh native build (bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld)"
+fi
+
+# refuses MESSAGE ARGS...: an error with this text, exit 1, and no output file
+refuses() {
+  local want=$1; shift
+  rm -f e; ruby "$repo/scripts/nfld.rb" -o e "$@" > err 2>&1; local rc=$?
+  if [ "$rc" = 1 ] && [ ! -e e ] && grep -qF -- "$want" err; then ok; else bad "nfld $*: exit $rc, expected: $want"; head -3 err; fi
+}
+echo 'extern int missing(void); void _start(void) { missing(); }' > u.c; gcc -c u.c
+echo 'int twice = 1; void _start(void) {}' > t1.c; echo 'int twice = 2;' > t2.c; gcc -c t1.c t2.c
+gcc -shared -fPIC -o s.so t2.c; echo 'VERSION { x; }' > script; ar rcS noindex.a t2.o; head -c 200 t1.o > cut.o
+gcc -m32 -c -o m32.o t2.c 2> /dev/null && refuses "not a file for little-endian x86-64" t1.o m32.o
+refuses "undefined symbol missing, used in u.o(.text)" u.o
+refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
+refuses "a shared library in a -static link" -static t1.o s.so
+refuses "--version-script=x: not supported yet" -shared --version-script=x t1.o
+refuses "undefined symbol missing" -pie u.o s.so
+refuses "undefined symbol missing" -shared -z defs u.o
+echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -c np2.c
+refuses "needs an object compiled with -fPIC" -shared np2.o
+ruby "$repo/scripts/nfld.rb" -shared -o undef.so u.o && ok || bad "an undefined name in a shared library"
+refuses "unknown option --frobnicate" --frobnicate t1.o
+refuses "cannot find -lnosuch" t1.o -lnosuch
+refuses "cannot open none.o" none.o
+refuses "neither an object" script
+refuses "the archive has no index" t1.o noindex.a
+refuses "cut.o:" cut.o
+refuses "undefined symbol start_here: the program has no entry" -e start_here t2.o
+
+# a response file with quotes, --whole-archive, -s
+mkdir "a dir"; cp t1.o "a dir/t1.o"; printf -- '-s "a dir/t1.o" --whole-archive\nlibw.a --no-whole-archive -o rsp' > args
+echo 'int whole_marker = 3;' > w.c; gcc -c w.c; ar rcs libw.a w.o
+ruby "$repo/scripts/nfld.rb" @args && [ -x rsp ] && ! readelf -SW rsp | grep -q symtab && ok || bad "response file"
+ruby "$repo/scripts/nfld.rb" -o whole t1.o --whole-archive libw.a && nm whole | grep -q ' D whole_marker' && ok || bad "--whole-archive"
+
+echo "nfld: $pass passed, $fail failed"
+[ "$fail" = 0 ]
