@@ -95,11 +95,12 @@ bool writeall(int fd, const char *p, size_t n) {
 
 }  // namespace
 
-std::string cache_key(const std::vector<Unit> &units) {
+std::string cache_key(const std::vector<Unit> &units, const std::string &config) {
   Hash h;
   h.add(PATHB_JIT_BUILD);
   h.word(units.size());
   for (const Unit &u : units) h.add(u.text);
+  if (!config.empty()) h.add(config);   // (none: the key that it was before there was one)
   std::string s;
   for (uint64_t v : {h.a, h.b})
     for (int k = 60; k >= 0; k -= 4) s += Hex[v >> k & 15];

@@ -183,3 +183,62 @@ function l $kfib(l %reps) {
 	%r =l call $fib(l %n)
 	ret %r
 }
+
+# a loop of two small calls
+function l $kinl_mix(l %x, l %k) {
+@start
+	%a =l mul %x, 31
+	%b =l add %a, %k
+	%c =l shr %b, 3
+	%r =l xor %b, %c
+	ret %r
+}
+
+function l $kinl_step(l %x) {
+@start
+	%c =l and %x, 1
+	jnz %c, @odd, @even
+@odd
+	%a =l mul %x, 3
+	%b =l add %a, 1
+	ret %b
+@even
+	%d =l shr %x, 1
+	ret %d
+}
+
+export
+function l $kinl(l %reps) {
+@start
+	%n =l mul %reps, 1000
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 7, @loop %s2
+	%s1 =l call $kinl_mix(l %s, l %i)
+	%s2 =l call $kinl_step(l %s1)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+# a loop of calls through a pointer, which is always the same function
+data $kind_tab = { l $kinl_step, l $kinl_mix }
+
+export
+function l $kind(l %reps) {
+@start
+	%n =l mul %reps, 1000
+	%f =l loadl $kind_tab
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 7, @loop %s2
+	%s1 =l add %s, %i
+	%s2 =l call %f(l %s1)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
