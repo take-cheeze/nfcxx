@@ -5052,13 +5052,14 @@ std::vector<std::string> packed_names(const mrb::Irep &irep, const std::vector<m
     out = sym_at(irep, ld.args[1], ld.pc);
     return true;
   };
+  std::set<std::string> seen;
   for (unsigned k = kws; k > 0; --k) {
-    std::string type;
-    if (!literal(in.args[0] + 2 * k, type) || !literal(in.args[0] + 2 * k - 1, names[k - 1])) return {};
-    types[k - 1] = packed_kind(type);
-    if (types[k - 1] < 0 || !plain_symbol(names[k - 1])) return {};
-    for (unsigned m = k; m < kws; ++m)
-      if (names[m] == names[k - 1]) return {};
+    std::string type, name;
+    if (!literal(in.args[0] + 2 * k, type) || !literal(in.args[0] + 2 * k - 1, name)) return {};
+    const int kind = packed_kind(type);
+    if (kind < 0 || !plain_symbol(name) || !seen.insert(name).second) return {};
+    types[k - 1] = kind;
+    names[k - 1] = name;
   }
   if (j > 0 && ext_prefix(insns[j - 1])) --j;
   if (j == 0) return {};
