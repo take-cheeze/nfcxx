@@ -671,7 +671,16 @@ edit.call("float_pt.c", [
   # only for the 0 and 1 of set_complex_constant
   [body["void fp_string_to_float"],
    "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, (unsigned long long)atoi(str), float_value);\n    *err = FALSE;\n    return;\n  }\n", 1]])
+# A base class cast of an address that the constant evaluation took for an object of another class (the captured reference of a lambda that is
+# tried as a constant expression, protobuf's descriptor visitor) is not a constant: it was an internal error.
 edit.call("folding.c", [
+  ["          if (prev_base == NULL) {\n            spp->variant.base_class = base_class;\n          } else {\n            spp->variant.base_class = corresponding_base_class(\n",
+   "          if (prev_base == NULL) {\n            spp->variant.base_class = base_class;\n          } else {\n" \
+   "            a_base_class_ptr nfcxx_bcp = base_classes_of(prev_base->derived_class);\n" \
+   "            while (nfcxx_bcp != NULL && !same_entities(nfcxx_bcp->type, base_class->type)) nfcxx_bcp = nfcxx_bcp->next;\n" \
+   "            if (nfcxx_bcp == NULL && !same_entities(base_class->derived_class, prev_base->derived_class)) {\n" \
+   "              *did_not_fold = TRUE;\n              break;\n            }\n" \
+   "            spp->variant.base_class = corresponding_base_class(\n", 1],
   [%(#include "lower_name.h"\n), %(#include "lower_name.h"\n#{cint}), 1],
   ["    check_assertion(constant_is(part, ck_float));\n    cx_val->real = part->variant.float_value;\n",
    "    check_assertion(constant_is(part, ck_float) || constant_is(part, ck_integer));\n    cx_val->real = nfcxx_cint_part(part);\n", 1],
@@ -758,6 +767,21 @@ edit.call("interpret.c", [
    "              cx_value(result_storage)->real = cx_value(opnd1_value)->real;\n" \
    "              fp_negate(opnd1_type->variant.float_kind,\n                        &cx_value(opnd1_value)->imag,\n", 1]])
 edit.call("exprutil.c", [
+  # and so are `v && w` and `v || w`, where one is of a class
+  ["  if (curr_expr_kind_is_const()) {\n    do_constant_generic_operand_transformations(operand_1);\n    do_constant_generic_operand_transformations(operand_2);\n    known_not_overloaded = TRUE;\n",
+   "  a_boolean  nfcxx_class_op = (op == (an_expr_operator_kind)eok_land || op == (an_expr_operator_kind)eok_lor) && constexpr_enabled &&\n" \
+   "                              !curr_expr_kind_is(ek_template_arg) &&\n" \
+   "                              (is_class_struct_union_type(operand_1->type) || is_template_param_type(operand_1->type) ||\n" \
+   "                               is_class_struct_union_type(operand_2->type) || is_template_param_type(operand_2->type));\n" \
+   "  if (curr_expr_kind_is_const()) {\n    do_constant_generic_operand_transformations(operand_1);\n    do_constant_generic_operand_transformations(operand_2);\n    known_not_overloaded = !nfcxx_class_op;\n", 1],
+  # `!v` of a dependent class value in a constant expression may be its operator!: `static_assert((!v).mask() == 2)` in a template was an
+  # error, as the type was taken for bool.
+  ["  if (curr_expr_kind_is_const()) {\n    if (address_of_case) {\n      /* For address-of in a constant expression, the operand is an lvalue. */\n",
+   "  a_boolean  nfcxx_class_not = op == (an_expr_operator_kind)eok_not && constexpr_enabled && !curr_expr_kind_is(ek_template_arg) &&\n" \
+   "                               (is_class_struct_union_type(operand->type) || is_template_param_type(operand->type));\n" \
+   "  if (curr_expr_kind_is_const()) {\n    if (address_of_case) {\n      /* For address-of in a constant expression, the operand is an lvalue. */\n", 1],
+  ["      do_constant_generic_operand_transformations(operand);\n    }  /* if */\n    known_not_overloaded = TRUE;\n  } else {\n    /* The current expression is not a constant expression. */\n    if (!is_overloadable_type_operand_full(operand, /*first_operand=*/TRUE,\n",
+   "      do_constant_generic_operand_transformations(operand);\n    }  /* if */\n    known_not_overloaded = !nfcxx_class_not;\n  } else {\n    /* The current expression is not a constant expression. */\n    if (!is_overloadable_type_operand_full(operand, /*first_operand=*/TRUE,\n", 1],
   # the static objects of std::define_static_string/array/object: one unnamed inline object per value, as a template parameter object is (interpret.c below)
   ["void make_template_param_object_variable_operand(a_variable_ptr  vp,\n",
    "a_variable_ptr nfcxx_object_for_value(a_type_ptr type, a_constant_ptr cp, a_source_position *pos)\n{\n" \
@@ -1251,6 +1275,18 @@ edit.call("interpret.c", [
   ["      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/FALSE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n",
    "      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/TRUE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n", 1]], patched: true)
 edit.call("expr.c", [
+  # GCC passes a class object itself to an asm: a conversion function of the class is not called (Highway's `"+r"(output)` of a float16_t).
+  ["  if (!C_mode() && !is_memory_operand &&\n      is_class_struct_union_type(result.type)) {\n    try_to_convert_class_operand_to_builtin_type(\n",
+   "  if (!C_mode() && !is_memory_operand && !gnu_mode &&\n      is_class_struct_union_type(result.type)) {\n    try_to_convert_class_operand_to_builtin_type(\n", 1],
+  # `T(s)` of an aggregate T in C++20, where s has an explicit operator T: that conversion, not the initialization of T's first base or
+  # member with s (abseil's btree: `std::less<std::string>(key_comp())`).
+  ["  if (*aggr_init) {\n    an_init_component_ptr braced_init =\n",
+   "  if (*aggr_init && *arg_list != NULL && (*arg_list)->next == NULL && is_expression_component(*arg_list) && is_class_struct_union_type(dest_type)) {\n" \
+   "    an_operand   *nfcxx_op = operand_of_arg_list_elem(*arg_list);\n    a_conv_descr nfcxx_conv;\n    a_boolean    nfcxx_ambiguous = FALSE;\n" \
+   "    if (is_class_struct_union_type(nfcxx_op->type) &&\n" \
+   "        conversion_from_class_possible(nfcxx_op, dest_type, (a_builtin_type_kind_set)BTK_NONE, FALSE, FALSE, FALSE, NULL, FALSE, CCO_DEFAULT,\n" \
+   "                                       &nfcxx_conv, &nfcxx_ambiguous, (a_candidate_function_ptr *)NULL)) *aggr_init = FALSE;\n  }\n" \
+   "  if (*aggr_init) {\n    an_init_component_ptr braced_init =\n", 1],
   # `^^E` of a template parameter is the type it stands for: a template argument is a type, not the alias it was written with (magic_enum's
   # `type_name<std::decay_t<E>>` was named "decay_t").
   ["        a_decl_parse_state  dps;\n        init_decl_parse_state(&dps);\n        dps.is_reflected_type = TRUE;\n        type_name_full(&dps);\n",

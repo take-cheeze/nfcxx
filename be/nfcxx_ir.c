@@ -9209,6 +9209,13 @@ static int ir_asm_scalar(a_type_ptr t)
   return t != NULL && !ir_is_aggregate(t) && !ir_is_void(t);
 }
 
+/* A class, struct or union that a general register can hold: gcc passes its bytes ("+r"(o) of Highway's float16_t). */
+static int ir_asm_reg_class(a_type_ptr t)
+{
+  long long n = t != NULL && ir_is_aggregate(t) && skip_typerefs(t)->kind != tk_array ? (long long)ir_size_of(t) : 0;
+  return n == 1 || n == 2 || n == 4 || n == 8;
+}
+
 /* 24 operands: the wmma.mma of m8n32k16 (8 inout accumulators, 8 A and 8 B registers). */
 #define IR_ASM_OPS_MAX 24
 
@@ -9693,7 +9700,7 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
     if (ir_is_float(ot) != (plans[nops].code[0] == 'x')) { ok = 0; break; }
     if (ir_is_float(ot) && ir_size_of(ot) != 4 && ir_size_of(ot) != 8) { ok = 0; break; }
     /* a bool takes the byte of an output (the setcc of the kernel's CC_OUT(nz) fallback, `"=qm"(diff)`), not an input: that needs a 0 or 1 */
-    if (!ir_is_float(ot) && (!ir_asm_scalar(ot) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&
+    if (!ir_is_float(ot) && ((!ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&
                                                               ir_size_of(ot) != 4 && ir_size_of(ot) != 8))) { ok = 0; break; }
   }
   if (!ok) return 0;
@@ -9731,6 +9738,10 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
       v = ir_mk_value((char *)plans[nops].base, op->expression->type);
     } else if (strcmp(kind, "out") == 0 || strcmp(kind, "inout") == 0 || strcmp(kind, "flag") == 0) {
       v = ir_asm_out_lval(op->expression);
+    } else if (ir_asm_reg_class(op->expression->type)) {
+      long long sz = (long long)ir_size_of(op->expression->type);
+      const char *it = sz == 1 ? "unsigned_char" : sz == 2 ? "unsigned_short" : sz == 4 ? "unsigned_int" : "unsigned_long";
+      v = ir_mk_value(ir_let(it, ir_fmt("(load %s %s)", it, ir_rval(op->expression).s)), op->expression->type);
     } else {
       v = ir_rval(op->expression);
     }
@@ -9975,7 +9986,8 @@ static void ir_asm_stmt(an_asm_entry_ptr ae, int d)
       if (nin > 0 || !op->expression->is_lvalue) { why = "asm-operands"; break; } /* outputs come first and are lvalues */
       if (mem_ok) mem = 1;
       if (cls == IR_ASM_EMPTY) {
-        if (!mem_ok && !ir_asm_scalar(ot)) why = "asm-operands";
+        if (!mem_ok && !ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) why = "asm-operands";
+        if (ir_asm_reg_class(ot)) mem = 1;
       } else if (op->modifiers != aom_output || (reg != 'a' && reg != 'd') || !ir_is_integer(ot) || ir_is_bool(ot) ||
                  (ir_size_of(ot) != 4 && ir_size_of(ot) != 8)) {
         why = "asm-operands"; /* rdtsc: exactly "=a" and "=d", integers of 4 or 8 bytes */
@@ -10000,7 +10012,7 @@ static void ir_asm_stmt(an_asm_entry_ptr ae, int d)
                ((ir_is_pointer(ot) && ir_is_integer(o2->expression->type)) || (ir_is_integer(ot) && ir_is_pointer(o2->expression->type)))))) {
           why = "asm-operands";
         }
-      } else if (!mem_ok && !ir_asm_scalar(ot)) {
+      } else if (!mem_ok && !ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) {
         why = "asm-operands"; /* an aggregate needs a memory alternative */
       }
     }
