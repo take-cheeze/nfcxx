@@ -30,9 +30,14 @@ NP_TO_ONNX = {np.dtype(np.float32): 1, np.dtype(np.uint8): 2, np.dtype(np.int8):
               np.dtype(np.uint16): 4, np.dtype(np.int16): 5, np.dtype(np.uint32): 12, np.dtype(np.uint64): 13}
 LEGACY_LAYOUT = {0: "**SCALAR**", 1: "C", 2: "NC", 3: "CHW", 4: "NCHW", 5: "NCDHW"}
 ELEMENTWISE = {"Add": "Add", "Sub": "Subtract", "Mul": "Multiply", "Div": "Divide", "Pow": "Power", "Max": "Maximum",
-               "Min": "Minimum", "Equal": "Equal", "Greater": "Greater", "Less": "Less", "Where": "Select"}
+               "Min": "Minimum", "Equal": "Equal", "Greater": "Greater", "Less": "Less", "Where": "Select",
+               "GreaterOrEqual": "GreaterEqual", "LessOrEqual": "LessEqual", "And": "LogicalAnd", "Or": "LogicalOr"}
 UNARY = {"Sqrt": "Sqrt", "Relu": "Relu", "Sigmoid": "Sigmoid", "Tanh": "Tanh", "Exp": "Exp", "Erf": "Erf",
-         "Abs": "Abs", "Log": "Log", "Floor": "Floor", "Ceil": "Ceiling"}
+         "Abs": "Abs", "Log": "Log", "Floor": "Floor", "Ceil": "Ceiling", "Sin": "Sin", "Cos": "Cos",
+         "Not": "LogicalNot"}
+UNARY4 = {"HardSwish": "HSwish", "Softplus": "SoftPlus", "Mish": "Mish"}  # opset 4
+REDUCE = {"ReduceMean": "ReduceMean", "ReduceSum": "ReduceSum", "ReduceMax": "ReduceMax", "ReduceMin": "ReduceMin",
+          "ReduceProd": "ReduceProd", "ReduceL1": "ReduceL1", "ReduceL2": "ReduceL2"}
 
 
 class Value:
@@ -146,6 +151,88 @@ def fold(node, values, opset):
     return dict(zip(node.output, res))
 
 
+def dequantized(node, consts):
+    """The float32 values of a DequantizeLinear of constants (not a blocked one)."""
+    a = attrs_of(node)
+    if a.get("block_size", 0):
+        raise NotImplementedError("a blocked DequantizeLinear as plain values")
+    x, scale, *zero = (consts[n] for n in node.input if n)
+    if scale.ndim and scale.size > 1:
+        along = [1] * x.ndim
+        along[a.get("axis", 1) % x.ndim] = -1
+        scale, zero = scale.reshape(along), [z.reshape(along) for z in zero]
+    elif scale.ndim:
+        scale, zero = scale.reshape(()), [z.reshape(()) for z in zero]
+    return ((x.astype(np.int32) - (zero[0].astype(np.int32) if zero else 0)) * scale).astype(np.float32)
+
+
+def resized(node, eye, scale, size, opset):
+    """The [out, in] matrix of a Resize along the first axis of [in, in]."""
+    from onnx.reference import ReferenceEvaluator
+    n = len(eye)
+    g = onnx.helper.make_graph([node], "resize", [onnx.helper.make_tensor_value_info("eye", 1, [n, n])], [
+        onnx.helper.make_tensor_value_info("out", 1, None)], [
+        numpy_helper.from_array(np.float32([1 if scale is None else scale, 1]), "scales"),
+        numpy_helper.from_array(np.int64([size, n]), "sizes")])
+    return ReferenceEvaluator(onnx.helper.make_model(g, opset_imports=[onnx.helper.make_opsetid("", max(opset, 19))])).run(
+        None, {"eye": eye})[0]
+
+
+def simplify(model, dims=None):
+    """The model with every shape a number and every constant computed: symbolic dimensions take their value in `dims`
+    (1 when absent, a batch as a rule), and Shape and nodes of constants alone are folded until nothing changes."""
+    model = onnx.ModelProto.FromString(model.SerializeToString())
+    g = model.graph
+    init_names = {i.name for i in g.initializer}
+    symbolic = False
+    for vi in g.input:
+        if vi.name not in init_names:
+            for d in vi.type.tensor_type.shape.dim:
+                if not d.HasField("dim_value") or d.dim_value <= 0:
+                    d.dim_value, symbolic = (dims or {}).get(d.dim_param, 1), True
+    opset = next(o.version for o in model.opset_import if o.domain in ("", "ai.onnx"))
+    if symbolic:  # the shapes written in the file may name the dimension
+        del g.value_info[:]
+        for vi in g.output:
+            vi.type.tensor_type.ClearField("shape")
+    consts = {i.name: numpy_helper.to_array(i) for i in g.initializer if i.data_type not in (21, 22)}
+    while True:
+        inferred = shape_inference.infer_shapes(model, data_prop=True).graph
+        shapes = {vi.name: [d.dim_value if d.HasField("dim_value") else -1 for d in vi.type.tensor_type.shape.dim]
+                  for vi in list(inferred.input) + list(inferred.value_info) + list(inferred.output)
+                  if vi.type.tensor_type.HasField("shape")}
+        shapes.update((k, list(v.shape)) for k, v in consts.items())
+        kept, new = [], {}
+        for n in g.node:
+            if n.op_type == "Shape" and -1 not in shapes.get(n.input[0], [-1]):
+                a = attrs_of(n)
+                new[n.output[0]] = np.asarray(shapes[n.input[0]][a.get("start", 0):a.get("end", None)], np.int64)
+            elif n.op_type == "Constant":
+                a = attrs_of(n)
+                kind = next(iter(a))
+                if kind not in CONSTANT_TYPES and kind != "value":
+                    raise NotImplementedError("Constant with %s" % kind)
+                new[n.output[0]] = numpy_helper.to_array(a[kind]) if kind == "value" else np.asarray(
+                    a[kind], CONSTANT_TYPES[kind])
+            elif n.op_type not in ("DequantizeLinear", "Cast") + RANDOM and n.input and all(
+                    not i or i in consts for i in n.input) and not any(x.type in (5, 10) for x in n.attribute):
+                new.update((k, np.asarray(v)) for k, v in fold(n, consts, opset).items() if k)
+            elif n.op_type == "Cast" and n.input[0] in consts and consts[n.input[0]].dtype.kind in "ib" and (
+                    consts[n.input[0]].dtype.itemsize > 1 or n.attribute[0].i in (6, 7)):  # not an int8 weight's
+                new.update(fold(n, consts, opset))
+            else:
+                kept.append(n)
+        if not new:
+            break
+        consts.update(new)
+        g.initializer.extend(numpy_helper.from_array(v, k) for k, v in new.items())
+        del g.node[:]
+        g.node.extend(kept)
+    return model
+
+
+RANDOM = ("RandomNormal", "RandomUniform", "RandomNormalLike", "RandomUniformLike", "Multinomial", "Bernoulli")
+CONSTANT_TYPES = {"value_float": np.float32, "value_floats": np.float32, "value_int": np.int64, "value_ints": np.int64}
 PRECISION_NAMES = {"FP32": 1, "U8": 2, "I8": 3, "FP16": 10, "I32": 6, "I64": 7}
 
 
@@ -319,10 +406,10 @@ def to_ir(model, input_precision=None, output_precision=None):
     def conv(node, a, ins):
         wshape = list(shapes[ins[1]][0]) if ins[1] in shapes else list(consts[ins[1]].shape)
         k = len(wshape) - 2
-        pads = a.get("pads", [0] * 2 * k)
+        begin, end = spatial(node, a, shapes[ins[0]][0][2:] if ins[0] in shapes else [], wshape[2:])
         data = dict(strides=",".join(map(str, a.get("strides", [1] * k))),
                     dilations=",".join(map(str, a.get("dilations", [1] * k))),
-                    pads_begin=",".join(map(str, pads[:k])), pads_end=",".join(map(str, pads[k:])), auto_pad="explicit")
+                    pads_begin=",".join(map(str, begin)), pads_end=",".join(map(str, end)), auto_pad="explicit")
         group = a.get("group", 1)
         oshape, otype = shapes[node.output[0]]
         has_bias = len(ins) > 2 and ins[2]
@@ -342,6 +429,143 @@ def to_ir(model, input_precision=None, output_precision=None):
             c = w.add("Add", "opset1", dict(auto_broadcast="numpy"), [c, bias], [(oshape, otype, node.output[0])],
                       node.output[0])[0]
         vals[node.output[0]] = c
+
+    def constant(name):
+        """A constant's values, a dequantized one's too."""
+        if name not in consts and name in producers and producers[name].op_type == "DequantizeLinear":
+            return dequantized(producers[name], consts)
+        return consts[name]
+
+    def spatial(node, a, size, kernel):
+        """(pads before, pads after) of a pool or convolution, `auto_pad` resolved."""
+        k = len(kernel)
+        auto = a.get("auto_pad", b"NOTSET").decode()
+        if auto in ("NOTSET", "VALID"):
+            pads = a.get("pads", [0] * 2 * k) if auto == "NOTSET" else [0] * 2 * k
+            return list(pads[:k]), list(pads[k:])
+        total = [max(0, (-(-n // s) - 1) * s + (f - 1) * d + 1 - n) for n, s, f, d in zip(
+            size, a.get("strides", [1] * k), kernel, a.get("dilations", [1] * k))]
+        less, more = [t // 2 for t in total], [t - t // 2 for t in total]
+        return (less, more) if auto == "SAME_UPPER" else (more, less)
+
+    def pool(node, a, ins):
+        kernel = a["kernel_shape"]
+        k = len(kernel)
+        if any(d != 1 for d in a.get("dilations", [1])) or len([n for n in node.output if n]) > 1:
+            raise NotImplementedError("%s with dilations or indices" % node.op_type)
+        begin, end = spatial(node, a, shapes[ins[0]][0][2:], kernel)
+        data = dict(strides=",".join(map(str, a.get("strides", [1] * k))), pads_begin=",".join(map(str, begin)),
+                    pads_end=",".join(map(str, end)), kernel=",".join(map(str, kernel)),
+                    rounding_type="ceil" if a.get("ceil_mode", 0) else "floor", auto_pad="explicit")
+        padded = any(begin) or any(end)
+        if node.op_type == "AveragePool":
+            if a.get("ceil_mode", 0) and padded:
+                raise NotImplementedError("AveragePool with pads and ceil_mode")
+            data["exclude-pad"] = "false" if a.get("count_include_pad", 0) or padded else "true"
+            if padded and not a.get("count_include_pad", 0):  # the driver divides by the whole window all the same
+                (ishape, _), (shape, etype) = shapes[ins[0]], shapes[node.output[0]]
+                y = w.add("AvgPool", "opset1", data, [value(ins[0])], [(shape, etype, None)])[0]
+                share = np.ones([1, 1] + [1] * k)
+                for d in range(k):
+                    at = np.arange(shape[2 + d]) * a.get("strides", [1] * k)[d] - begin[d]
+                    inside = np.minimum(at + kernel[d], ishape[2 + d]) - np.maximum(at, 0)
+                    share = share * (kernel[d] / inside).reshape([-1 if m == 2 + d else 1 for m in range(2 + k)])
+                emit(node, "Multiply", "opset1", dict(auto_broadcast="numpy"), [y, const(share.astype(TYPES[etype][2]))])
+                return
+        emit(node, "MaxPool" if node.op_type == "MaxPool" else "AvgPool", "opset1", data, [value(ins[0])])
+
+    def gemm(node, a, ins):
+        shape, etype = shapes[node.output[0]]
+        dtype = TYPES[etype][2]
+        steps = [lambda _: w.add("MatMul", "opset1", dict(transpose_a="true" if a.get("transA", 0) else "false",
+                                                         transpose_b="true" if a.get("transB", 0) else "false"),
+                                 [value(ins[0]), value(ins[1])], [(shape, etype, None)])[0]]
+        if a.get("alpha", 1.0) != 1.0:
+            steps.append(lambda y: w.add("Multiply", "opset1", dict(auto_broadcast="numpy"),
+                                         [y, const(dtype(a["alpha"]))], [(shape, etype, None)])[0])
+        if len(ins) > 2 and ins[2]:
+            def bias(y):
+                c, beta = value(ins[2]), a.get("beta", 1.0)
+                if beta != 1.0:
+                    c = w.add("Multiply", "opset1", dict(auto_broadcast="numpy"), [c, const(dtype(beta))],
+                              [(c.shape, etype, None)])[0]
+                return w.add("Add", "opset1", dict(auto_broadcast="numpy"), [y, c], [(shape, etype, None)])[0]
+            steps.append(bias)
+        y = None
+        for step in steps:
+            y = step(y)
+        rename_output(y, node.output[0])
+
+    def rename_output(y, name):
+        layer = w.layers[y.layer]
+        layer["outputs"] = [(q, t, e, name) for q, t, e, _ in layer["outputs"]]
+        layer["name"] = name
+        vals[name] = y
+
+    def resize(node, a, ins):
+        mode = a.get("mode", b"nearest").decode()
+        coord = a.get("coordinate_transformation_mode", b"half_pixel").decode()
+        near = a.get("nearest_mode", b"round_prefer_floor").decode()
+        (ishape, _), (oshape, _) = shapes[ins[0]], shapes[node.output[0]]
+        if coord == "tf_crop_and_resize" or "axes" in a or a.get("keep_aspect_ratio_policy", b"stretch") != b"stretch":
+            raise NotImplementedError("Resize: %s, %s" % (mode, coord))
+        axes = [k for k in range(len(ishape)) if ishape[k] != oshape[k]] or [len(ishape) - 1]
+        given = consts[ins[2]] if len(ins) > 2 and ins[2] and consts[ins[2]].size else None
+        scales = [float(given[k]) if given is not None else oshape[k] / ishape[k] for k in axes]
+        if mode == "cubic" or a.get("antialias", 0) or coord == "align_corners" or len(ishape) != 4 or axes[0] < 2 or any(
+                v < 1 or v != int(v) for v in scales):
+            # the driver's Interpolate is right for whole upscales alone and gives garbage without an error otherwise: a
+            # matrix an axis, from the resize of the identity
+            y, etype = value(ins[0]), shapes[ins[0]][1]
+            shape = list(ishape)
+            for axis, scale in zip(axes, scales):
+                n = ishape[axis]
+                attrs = {k: v for k, v in a.items()}
+                one = onnx.helper.make_node("Resize", ["eye", "", "scales" if given is not None else "",
+                                                       "" if given is not None else "sizes"], ["out"], **attrs)
+                k = resized(one, np.eye(n, dtype=np.float32), scale if given is not None else None, oshape[axis], opset)
+                shape[axis] = oshape[axis]
+                y = matrix(y, k.astype(TYPES[etype][2]), axis, shape, etype)
+            rename_output(y, node.output[0])
+            return
+        data = dict(mode="linear_onnx" if mode == "linear" else mode, shape_calculation_mode="sizes" if given is None else "scales",
+                    coordinate_transformation_mode=coord, nearest_mode=near, antialias="false", pads_begin="0", pads_end="0",
+                    cube_coeff=-0.75)
+        emit(node, "Interpolate", "opset4", data, [value(ins[0]), i64([oshape[k] for k in axes]),
+                                                  const(np.asarray(scales, np.float32)), i64(axes)])
+
+    def matrix(y, k, axis, shape, etype):
+        """`k` [out, in] times `y` along `axis`, by a MatMul on the last two axes."""
+        rank = len(shape)
+        if axis == rank - 1:
+            return w.add("MatMul", "opset1", dict(transpose_a="false", transpose_b="false"), [y, const(k.T)],
+                         [(shape, etype, None)])[0]
+        if axis == rank - 2:
+            return w.add("MatMul", "opset1", dict(transpose_a="false", transpose_b="false"), [const(k), y],
+                         [(shape, etype, None)])[0]
+        raise NotImplementedError("Resize along axis %d of %d" % (axis, rank))
+
+    def deconv(node, a, ins):
+        wshape = list(consts[ins[1]].shape) if ins[1] in consts else list(shapes[ins[1]][0])
+        k, group = len(wshape) - 2, a.get("group", 1)
+        if a.get("auto_pad", b"NOTSET") not in (b"NOTSET", b"VALID") or "output_shape" in a:
+            raise NotImplementedError("ConvTranspose with auto_pad or output_shape")
+        pads = a.get("pads", [0] * 2 * k)
+        data = dict(strides=",".join(map(str, a.get("strides", [1] * k))),
+                    dilations=",".join(map(str, a.get("dilations", [1] * k))), pads_begin=",".join(map(str, pads[:k])),
+                    pads_end=",".join(map(str, pads[k:])), auto_pad="explicit",
+                    output_padding=",".join(map(str, a.get("output_padding", [0] * k))))
+        shape, etype = shapes[node.output[0]]
+        kernel, kind = value(ins[1]), "ConvolutionBackpropData"
+        if group > 1:
+            gw = [group, wshape[0] // group] + wshape[1:]
+            kernel = w.add("Reshape", "opset1", dict(special_zero="false"), [kernel, i64(gw)], [(gw, etype, None)])[0]
+            kind = "GroupConvolutionBackpropData"
+        y = w.add(kind, "opset1", data, [value(ins[0]), kernel], [(shape, etype, None)])[0]
+        if len(ins) > 2 and ins[2]:
+            bias = const(consts[ins[2]].reshape([1, -1] + [1] * k))
+            y = w.add("Add", "opset1", dict(auto_broadcast="numpy"), [y, bias], [(shape, etype, None)])[0]
+        rename_output(y, node.output[0])
 
     for node in g.node:
         node.input[:] = [aliases.get(n, n) for n in node.input]
@@ -386,17 +610,13 @@ def to_ir(model, input_precision=None, output_precision=None):
             emit(node, "MatMul", "opset1", dict(transpose_a=flags[0], transpose_b=flags[1]), srcs)
         elif op == "Cast":
             emit(node, "Convert", "opset1", dict(destination_type=TYPES[a["to"]][0]), [value(ins[0])])
-        elif op == "ReduceMean":
+        elif op in REDUCE:
             axes = a.get("axes") if "axes" in a else (consts[ins[1]].tolist() if len(ins) > 1 and ins[1] else None)
             if axes is None:
+                if a.get("noop_with_empty_axes", 0):
+                    raise NotImplementedError("%s without axes as a copy" % op)
                 axes = list(range(len(shapes[ins[0]][0])))
-            emit(node, "ReduceMean", "opset1", dict(keep_dims="true" if a.get("keepdims", 1) else "false"),
-                 [value(ins[0]), i64(axes)])
-        elif op in ("ReduceSum", "ReduceL2"):
-            axes = a.get("axes") if "axes" in a else (consts[ins[1]].tolist() if len(ins) > 1 and ins[1] else None)
-            if axes is None:
-                axes = list(range(len(shapes[ins[0]][0])))
-            emit(node, op, "opset4" if op == "ReduceL2" else "opset1",
+            emit(node, REDUCE[op], "opset4" if op in ("ReduceL1", "ReduceL2") else "opset1",
                  dict(keep_dims="true" if a.get("keepdims", 1) else "false"), [value(ins[0]), i64(axes)])
         elif op == "Gelu":
             approx = a.get("approximate", b"none")
@@ -458,6 +678,63 @@ def to_ir(model, input_precision=None, output_precision=None):
             lo = float(consts[ins[1]]) if len(ins) > 1 and ins[1] else float(a.get("min", -3.4e38))
             hi = float(consts[ins[2]]) if len(ins) > 2 and ins[2] else float(a.get("max", 3.4e38))
             emit(node, "Clamp", "opset1", dict(min=lo, max=hi), [value(ins[0])])
+        elif op in UNARY4:
+            emit(node, UNARY4[op], "opset4", {}, [value(ins[0])])
+        elif op == "HardSigmoid":
+            etype = TYPES[shapes[ins[0]][1]][2]
+            emit(node, "HardSigmoid", "opset1", {}, [value(ins[0]), const(etype(a.get("alpha", 0.2))),
+                                                    const(etype(a.get("beta", 0.5)))])
+        elif op == "Elu":
+            emit(node, "Elu", "opset1", dict(alpha=a.get("alpha", 1.0)), [value(ins[0])])
+        elif op in ("LeakyRelu", "PRelu"):
+            shape, etype = shapes[ins[0]]
+            slope = constant(ins[1]) if op == "PRelu" else np.asarray(a.get("alpha", 0.01), TYPES[etype][2])
+            full = (1,) * (len(shape) - slope.ndim) + slope.shape
+            if slope.size > 1 and (len(shape) < 2 or full[1] != slope.size):
+                raise NotImplementedError("PRelu with slopes of shape %s" % (slope.shape,))
+            slope = const(slope.reshape(-1))  # the IR's takes one slope, or one a channel
+            emit(node, "PRelu", "opset1", {}, [value(ins[0]), slope])
+        elif op == "Flatten":
+            shape = shapes[node.output[0]][0]
+            emit(node, "Reshape", "opset1", dict(special_zero="false"), [value(ins[0]), i64(shape)])
+        elif op == "Expand":
+            emit(node, "Broadcast", "opset3", dict(mode="bidirectional"), [value(ins[0]), i64(consts[ins[1]])])
+        elif op in ("GlobalAveragePool", "GlobalMaxPool"):
+            emit(node, "ReduceMean" if op == "GlobalAveragePool" else "ReduceMax", "opset1", dict(keep_dims="true"),
+                 [value(ins[0]), i64(range(2, len(shapes[ins[0]][0])))])
+        elif op in ("MaxPool", "AveragePool"):
+            pool(node, a, ins)
+        elif op == "BatchNormalization":
+            if a.get("training_mode", 0) or len([n for n in node.output if n]) > 1:
+                raise NotImplementedError("BatchNormalization in training mode")
+            scale, bias, mean, var = (constant(n).astype(np.float64) for n in ins[1:5])
+            shape, etype = shapes[ins[0]]
+            k = scale / np.sqrt(var + a.get("epsilon", 1e-5))
+            along = [1, -1] + [1] * (len(shape) - 2)
+            mul, add = (const(v.astype(TYPES[etype][2]).reshape(along)) for v in (k, bias - mean * k))
+            y = w.add("Multiply", "opset1", dict(auto_broadcast="numpy"), [value(ins[0]), mul], [(shape, etype, None)])[0]
+            emit(node, "Add", "opset1", dict(auto_broadcast="numpy"), [y, add], extra_outs=[out(node)])
+        elif op == "Gemm":
+            gemm(node, a, ins)
+        elif op == "Pad":
+            mode = a.get("mode", b"constant").decode()
+            pads = consts[ins[1]].tolist() if len(ins) > 1 else a["pads"]
+            rank = len(shapes[ins[0]][0])
+            axes = [int(x) % rank for x in consts[ins[3]]] if len(ins) > 3 and ins[3] else list(range(rank))
+            begin, end = [0] * rank, [0] * rank
+            for x, lo, hi in zip(axes, pads, pads[len(axes):]):
+                begin[x], end[x] = lo, hi
+            etype = TYPES[shapes[ins[0]][1]][2]
+            fill = consts[ins[2]].reshape(()) if len(ins) > 2 and ins[2] else etype(a.get("value", 0))
+            emit(node, "Pad", "opset1", dict(pad_mode=mode), [value(ins[0]), i64(begin), i64(end), const(fill)])
+        elif op == "DepthToSpace" or op == "SpaceToDepth":
+            mode = a.get("mode", b"DCR").decode()
+            mode = {"DCR": "blocks_first", "CRD": "depth_first"}[mode] if op == "DepthToSpace" else "blocks_first"
+            emit(node, op, "opset1", dict(mode=mode, block_size=a["blocksize"]), [value(ins[0])])
+        elif op == "Resize":
+            resize(node, a, ins)
+        elif op == "ConvTranspose":
+            deconv(node, a, ins)
         else:
             raise NotImplementedError("ONNX %s is not written to OpenVINO IR here" % op)
 

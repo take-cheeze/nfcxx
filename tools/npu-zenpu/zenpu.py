@@ -284,7 +284,7 @@ class Graph:
     def __call__(self, feeds):
         for name, value in feeds.items():
             dst = self.inputs[name]
-            np.copyto(dst, np.ascontiguousarray(value, dtype=dst.dtype).reshape(-1))
+            dst.reshape(-1)[:] = np.ascontiguousarray(value, dtype=dst.dtype).reshape(-1)
         self._submit()
         return {name: arr.copy() for name, arr in self.outputs.items()}
 
@@ -363,15 +363,16 @@ class Sequence:
             self.list = None
 
 
-def compile_onnx(model, input_precision=None, output_precision=None, turbo=False, device=None):
-    """An ONNX model (path or ModelProto) compiled by the driver; what OpenVINO's compile_tool -ip/-op does."""
+def compile_onnx(model, input_precision=None, output_precision=None, turbo=False, device=None, dims=None):
+    """An ONNX model (path or ModelProto) compiled by the driver; what OpenVINO's compile_tool -ip/-op does. `dims` gives
+    symbolic dimensions their sizes (1 when absent)."""
     import onnx
 
     import ov_ir
 
     if isinstance(model, (str, os.PathLike)):
         model = onnx.load(model)
-    xml, weights, io = ov_ir.to_ir(model, input_precision, output_precision)
+    xml, weights, io = ov_ir.to_ir(ov_ir.simplify(model, dims), input_precision, output_precision)
     return (device or default_device(turbo)).compile(xml, weights, ov_ir.build_flags(io, turbo=turbo))
 
 

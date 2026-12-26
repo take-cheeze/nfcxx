@@ -47,6 +47,7 @@ namespace {
 using std::string;
 using ll = long long;
 
+bool g_fmad = true;         // off (-fmad=false): each sum, difference and product is rounded on its own
 bool g_fast_math = false;   // -use_fast_math: divisions and square roots as the device has them
 
 const Node kNone;
@@ -60,7 +61,7 @@ bool is_sym(const Node &x, char sig) { return x.kind == Node::Sym && x.sig == si
 string num(ll v) { return std::to_string(v); }
 ll int_of(const Node &x) { return static_cast<ll>(as_int(&x)); }
 
-const Ty kPtr{"ptr", -1, false, false}, kU32{"int", 4, false, false}, kS32{"int", 4, true, false}, kF32{"float", 4, false, false};
+const Ty kPtr{"ptr", -1, false, false}, kU32{"int", 4, false, false}, kS32{"int", 4, true, false}, kF32{"float", 4, false, false}, kF64{"float", 8, false, false};
 bool is_ptr(const Ty &t) { return t.kind == "ptr"; }
 bool is_float(const Ty &t) { return t.kind == "float"; }
 int size_of(const Ty &t) { return is_ptr(t) ? 8 : t.is_bool ? 1 : t.size; }
@@ -776,6 +777,7 @@ struct Fn {
       const Ty t = parse_type(&at(x, 1));
       const string p = val(at(x, 2), t), q = val(at(x, 3), t);
       if (h == "fdiv" && t.size == 4 && !g_fast_math) return {helper("fdiv_rn") + "(" + p + ", " + q + ")", t};
+      if (!g_fmad && (h == "fadd" || h == "fsub" || h == "fmul")) return {helper((t.size == 8 ? "d" : t.size == 2 ? "h" : "f") + h.substr(1) + "_rn") + "(" + p + ", " + q + ")", t};
       if (t.is_bool) return {"(" + p + (h == "and" ? " && " : h == "or" ? " || " : " != ") + q + ")", t};
       return {"(" + p + " " + b->second + " " + q + ")", t};
     }
@@ -1110,6 +1112,7 @@ struct Fn {
       for (size_t i = 1; i < a.size(); i++) l += ", " + f(i);
       return res(it->second.first + "(" + l + ")", kF32);
     }
+    if (b == "sqrt") return res(helper("dsqrt_rn") + "(" + val(*a.at(0), kF64) + ")", kF64);
     if (b == "fsqrt_rp" || b == "fsqrt_rm" || b == "fsqrt_rn") return res(helper(b) + "(" + f(0) + ")", kF32);
     if (b == "sqrtf" && !g_fast_math) return res(helper("fsqrt_rn") + "(" + f(0) + ")", kF32);
     if (b == "frcp_rn") return res(helper("fdiv_rn") + "(1.0, " + f(0) + ")", kF32);
@@ -1124,7 +1127,8 @@ struct Fn {
     if (b == "f2h_rn") return res(helper("f2h") + "(" + f(0) + ")", Ty{"int", 2, false, false});
     if (b == "hfma_rn") return hbits("fma(" + h16(0) + ", " + h16(1) + ", " + h16(2) + ")");
     static const std::map<string, string> ho = {{"hadd", "+"}, {"hsub", "-"}, {"hmul", "*"}, {"hmul_rn", "*"}};
-    if (auto it = ho.find(b); it != ho.end()) return hbits("(" + h16(0) + " " + it->second + " " + h16(1) + ")");
+    if (auto it = ho.find(b); it != ho.end() && (!g_fmad || b == "hmul_rn")) return hbits(helper(b == "hmul_rn" ? b : b + "_rn") + "(" + h16(0) + ", " + h16(1) + ")");
+    else if (it != ho.end()) return hbits("(" + h16(0) + " " + it->second + " " + h16(1) + ")");
     if (b == "hmax" || b == "hmin") return hbits((b == "hmax" ? "max(" : "min(") + h16(0) + ", " + h16(1) + ")");
     static const std::map<string, string> hc = {{"hgt", ">"}, {"hlt", "<"}, {"hge", ">="}, {"hle", "<="}, {"heq", "=="}};
     if (b == "hne") return res("(" + h16(0) + " < " + h16(1) + " || " + h16(0) + " > " + h16(1) + ")", kB);   // false for a NaN
@@ -1135,7 +1139,8 @@ struct Fn {
     if (b == "h2lane0") return res("uint16_t(" + u(0) + " & 0xffffu)", Ty{"int", 2, false, false});
     if (b == "h2lane1") return res("uint16_t(" + u(0) + " >> 16)", Ty{"int", 2, false, false});
     static const std::map<string, string> h2o = {{"h2add", "+"}, {"h2sub", "-"}, {"h2mul", "*"}};
-    if (auto it = h2o.find(b); it != h2o.end()) return res("packFloat2x16(" + h2(0) + " " + it->second + " " + h2(1) + ")", kU32);
+    if (auto it = h2o.find(b); it != h2o.end() && !g_fmad) return res("packFloat2x16(" + helper(b + "_rn") + "(" + h2(0) + ", " + h2(1) + "))", kU32);
+    else if (it != h2o.end()) return res("packFloat2x16(" + h2(0) + " " + it->second + " " + h2(1) + ")", kU32);
     if (b == "h2fma_rn") return res("packFloat2x16(fma(" + h2(0) + ", " + h2(1) + ", " + h2(2) + "))", kU32);
     if (b == "h2max" || b == "h2min") return res("packFloat2x16(" + string(b == "h2max" ? "max(" : "min(") + h2(0) + ", " + h2(1) + "))", kU32);
     if (b == "f22h2_rn") return res("(uint(" + helper("f2h") + "(" + f(0) + ")) | (uint(f2h(" + f(1) + ")) << 16))", kU32);
@@ -1552,6 +1557,21 @@ const std::vector<std::pair<string, string>> kHelpers = {
     {"fadd_rn", "float fadd_rn(float a, float b) { precise float r = a + b; return r; }\n"},
     {"fsub_rn", "float fsub_rn(float a, float b) { precise float r = a - b; return r; }\n"},
     {"fmul_rn", "float fmul_rn(float a, float b) { precise float r = a * b; return r; }\n"},
+    {"dadd_rn", "double dadd_rn(double a, double b) { precise double r = a + b; return r; }\n"},
+    {"dsub_rn", "double dsub_rn(double a, double b) { precise double r = a - b; return r; }\n"},
+    {"dmul_rn", "double dmul_rn(double a, double b) { precise double r = a * b; return r; }\n"},
+    {"hadd_rn", "float16_t hadd_rn(float16_t a, float16_t b) { precise float16_t r = a + b; return r; }\n"},
+    {"hsub_rn", "float16_t hsub_rn(float16_t a, float16_t b) { precise float16_t r = a - b; return r; }\n"},
+    {"hmul_rn", "float16_t hmul_rn(float16_t a, float16_t b) { precise float16_t r = a * b; return r; }\n"},
+    {"h2add_rn", "f16vec2 h2add_rn(f16vec2 a, f16vec2 b) { precise f16vec2 r = a + b; return r; }\n"},
+    {"h2sub_rn", "f16vec2 h2sub_rn(f16vec2 a, f16vec2 b) { precise f16vec2 r = a - b; return r; }\n"},
+    {"h2mul_rn", "f16vec2 h2mul_rn(f16vec2 a, f16vec2 b) { precise f16vec2 r = a * b; return r; }\n"},
+    // Vulkan promises a double's square root only a float's precision: two corrections, away from the ends of the range
+    {"dsqrt_rn", "double dsqrt_rn(double x) {\n  if (!(x > 0.0lf) || isinf(x)) return sqrt(x);\n  double k = 1.0lf;\n"
+                 "  if (x < 1e-200lf) { x *= 1.3407807929942597e154lf; k = 8.636168555094445e-78lf; }\n"
+                 "  else if (x > 1e200lf) { x *= 7.458340731200207e-155lf; k = 1.157920892373162e77lf; }\n"
+                 "  precise double s = sqrt(x);\n  for (int i = 0; i < 3; i++) { precise double e = fma(-s, s, x); s = fma(e, 0.5lf / s, s); }\n"
+                 "  precise double r = s * k;\n  return r;\n}\n"},
     // Vulkan's own division may be 2.5 ulp off and its square root more. One step of the usual correction gives the nearest value
     // where nothing on the way overflows or is subnormal; elsewhere the operands are scaled by powers of two first.
     {"fdiv_core", "float fdiv_core(float a, float b) {\n  precise float y = 1.0 / b;\n  y = ffma_rn(ffma_rn(-b, y, 1.0), y, y);\n  precise float q = a * y;\n"
@@ -1889,6 +1909,7 @@ int main(int argc, char **argv) {
     else if (a.rfind("--kernel=", 0) == 0) in.kernels.push_back(a.substr(9));
     else if (a.rfind("--kernels=", 0) == 0) { std::ifstream f(a.substr(10)); for (string l; std::getline(f, l);) if (!l.empty()) in.kernels.push_back(l); }
     else if (a == "--fast-math") g_fast_math = true;
+    else if (a == "--fmad=off") g_fmad = false;
     else if (a.rfind("--var=", 0) == 0) in.vars.insert(a.substr(6));
     else if (a.rfind("--out=", 0) == 0) in.dir = a.substr(6);
     else if (a.rfind("--image=", 0) == 0) image = a.substr(8);
@@ -1896,7 +1917,7 @@ int main(int argc, char **argv) {
   }
   if (!in.dir.empty()) mkdir(in.dir.c_str(), 0777);
   if (path.empty() || in.dir.empty() || in.kernels.empty()) {
-    std::cerr << "usage: pathb-vulkan-emit --kernel=NAME... [--var=NAME]... --out=DIR FILE.ir\n";
+    std::cerr << "usage: pathb-vulkan-emit [--fast-math] [--fmad=off] --kernel=NAME... [--var=NAME]... --out=DIR FILE.ir\n";
     return 1;
   }
   std::ifstream f(path, std::ios::binary);

@@ -3,7 +3,7 @@ ninja_required_version = 1.7
 root = ../..
 
 rule lib
-  command = $${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers -fPIC -shared -MMD -MF $out.d $in -o $out -lvulkan
+  command = $${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers -fPIC -shared -Wl,-Bsymbolic -MMD -MF $out.d $in -o $out -lvulkan
   depfile = $out.d
   deps = gcc
   description = LIB $out

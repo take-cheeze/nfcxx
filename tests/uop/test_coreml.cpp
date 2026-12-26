@@ -123,6 +123,26 @@ int main(int argc, char** argv) {
   try { render_coreml({g.neg(g.var("x", DType::Float32, {8}))}, wrong); } catch (const Error&) { threw = true; }
   check(threw, "weights without a variable are refused");
 
+  // Core ML's CPU code takes these Float16 maxima over a part of the row, beside a matmul and a reshape, if they are rendered as they are
+  if (here) {
+    const struct { Shape s, axes; } maxima[] = {{{40, 256}, {1}}, {{308, 320}, {1}}, {{1, 1024}, {1}}, {{20, 1024}, {0, 1}}, {{3, 20, 256}, {2}}, {{3, 20, 256}, {0, 2}},
+                                               {{20, 16, 16}, {1, 2}}, {{20, 256, 2}, {1, 2}}, {{2, 3, 5, 4, 256}, {4}}, {{2, 3, 5, 4, 256}, {1, 3, 4}}, {{1024}, {0}}};
+    for (const auto& c : maxima) {
+      const std::string who = "max of " + to_string(c.s) + " over " + to_string(c.axes) + " beside a matmul and a reshape";
+      try {
+        ut::Session s;
+        const ut::Tensor p = ut::matmul(s.placeholder("a", {20, 30}), s.placeholder("b", {30, 40})).reshape({800});
+        const UOp* m = g.reduce_max(g.var("y", DType::Float32, c.s), c.axes);
+        const Array y = random_array(c.s, 11);
+        const Array got = CoreMLModule::build(render_coreml({m, p.uop()}), Units::CPUOnly)->run({{"y", y}, {"a", random_array({20, 30}, 1)}, {"b", random_array({30, 40}, 2)}})[0];
+        const Array ref = evaluate_array(m, {{"y", y}});
+        check(got.shape == ref.shape && rel_err(got, ref) <= 1e-2, who + ": relative error " + std::to_string(rel_err(got, ref)));
+      } catch (const Error& e) {
+        check(false, who + ": " + e.what());
+      }
+    }
+  }
+
   if (ane) {
     using G = Graph;
     using U = const UOp*;
@@ -160,6 +180,56 @@ int main(int argc, char** argv) {
     });
   }
 
+  // Four Float16 reductions or more, one of them a sum: a second program, with products for the sums. CoreMLModule may run that on the
+  // ANE only, and then all of its products there; the reductions of the other one only if fewer than four of them are on the ANE.
+  {
+    auto reductions = [](ut::Session& s, const Shape& sh, const std::string& which) {
+      const ut::Tensor x = s.placeholder("x", sh), y = s.placeholder("y", sh);
+      std::vector<const UOp*> r;
+      for (char k : which) r.push_back((k == 'm' ? x.max(0) : k == 'M' ? x.max(1) : k == 's' ? x.sum(0) : k == 'S' ? x.sum(1) : k == 'n' ? y.sum(0) : k == 'N' ? y.sum(1) : k == 'l' ? y.max(0) : k == 'L' ? y.max(1) : x * y).uop());
+      return r;
+    };
+    const struct { const char* which; bool fp16, two; } sets[] = {{"mMs", true, false}, {"mMsS", true, true}, {"mMlL", true, false}, {"mMsS", false, false}, {"sSnN", true, true}};
+    for (const auto& c : sets)
+      for (const Shape& sh : {Shape{30, 50}, Shape{512, 1024}}) {
+        ut::Session s;
+        CoreMLOptions o;
+        o.fp16 = c.fp16;
+        const CoreMLProgram p = render_coreml(reductions(s, sh, c.which), o);
+        check(p.ane_model.empty() != c.two && p.ane_text.empty() != c.two, std::string("reductions ") + c.which + " of " + to_string(sh) + ": the program for the ANE");
+      }
+    if (here)
+      for (const Units units : ane ? std::vector<Units>{Units::CPUOnly, Units::All, Units::CPUAndANE} : std::vector<Units>{Units::CPUOnly, Units::CPUAndANE})
+        for (const Shape& sh : {Shape{40, 60}, Shape{1000, 1024}})
+          for (const char* which : {"MSLN*", "mslm*", "mMsSnN", "sSnN*"}) {
+            const std::string who = std::string("reductions ") + which + " of " + to_string(sh) + " on units " + std::to_string(static_cast<int>(units));
+            try {
+              ut::Session s;
+              const std::vector<const UOp*> roots = reductions(s, sh, which);
+              const std::map<std::string, Array> feeds{{"x", random_array(sh, 21)}, {"y", random_array(sh, 22)}};
+              const CoreMLProgram p = render_coreml(roots);
+              const auto m = CoreMLModule::build(p, units);
+              const std::vector<Array> got = m->run(feeds);
+              for (size_t k = 0; k < roots.size(); k++) {
+                const Array ref = evaluate_array(roots[k], feeds);
+                double err = 0;
+                for (size_t i = 0; i < ref.data.size(); i++) err = std::max(err, std::fabs(got[k].data[i].f - ref.data[i].f) / (4 + std::fabs(ref.data[i].f)));
+                check(got[k].shape == ref.shape && err <= 2e-2, who + ": output " + std::to_string(k) + " is off by " + std::to_string(err));
+              }
+              if (!ane) continue;
+              const bool products = m->program().text != p.text;
+              int elsewhere = 0, there = 0;
+              for (const auto& pl : m->plan()) {
+                elsewhere += pl.op.find("matmul") != std::string::npos && pl.device != "ANE";
+                there += pl.op.find("reduce_") != std::string::npos && pl.device == "ANE";
+              }
+              check(products ? elsewhere == 0 && units != Units::CPUOnly : there < 4, who + ": sums and maxima are where they are right");
+            } catch (const Error& e) {
+              check(false, who + ": " + e.what());
+            }
+          }
+  }
+
   // What is split: weights of a size the ANE reads slowly, and long sums; not the same weights with many rows, or in Float32
   const struct { int64_t m, k, n; bool fp16; int want; } splits[] = {
       {1, 4096, 2048, true, 2}, {128, 2048, 4096, true, 2}, {129, 2048, 4096, true, 1}, {1, 4096, 2048, false, 1}, {1, 4096, 1536, true, 1}, {128, 8192, 16, true, 2}, {128, 8192, 16, false, 1}};
@@ -178,7 +248,11 @@ int main(int argc, char** argv) {
     o.ane = true;
     const UOp *x = g.var("t", DType::Float32, {8});
     const CoreMLProgram p = render_coreml({g.alu(Op::Acosh, {x})}, o);
-    check(p.half && p.text.find("fp32") == std::string::npos, "a program for the ANE alone is Float16");
+    check(p.half && p.ane && p.text.find("fp32") == std::string::npos, "a program for the ANE alone is Float16");
+    const CoreMLProgram q = render_coreml({g.sqrt(x)});
+    check(q.half && !q.ane && q.text.find("fp32") == std::string::npos, "a Float16 program has Float16 inputs and outputs");
+    o.ane = o.fp16 = false;
+    check(!render_coreml({g.sqrt(x)}, o).half, "a Float32 program has Float32 inputs and outputs");
     bool refused = false;
     try { CoreMLModule::build(p); } catch (const Error&) { refused = true; }
     check(refused, "CoreMLModule refuses a program for the ANE alone");
