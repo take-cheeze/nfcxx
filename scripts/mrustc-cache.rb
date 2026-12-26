@@ -7,7 +7,8 @@ FILES = %w[prog.o crates].freeze
 
 def mir_entry(cache, tmp)
   context = File.read(File.join(tmp, "mir-context"))
-  mir = Digest::SHA256.file(File.join(tmp, "prog.mir")).hexdigest
+  # (a one-shot probe has Ruby's own only, which takes 5 ms for a small program's dump; the other gives the same in 1)
+  mir = (defined?(SHA256) ? SHA256 : Digest::SHA256).file(File.join(tmp, "prog.mir")).hexdigest
   File.join(cache, "mrustc", "mir", context, mir)
 end
 
@@ -134,11 +135,22 @@ def key(tmp, src, compiler, std, assembler, args, cache = nil)
     files.concat(File.binread(mir).scan(/^crate "(.*)";$/).flatten.select { |f| File.file?(f) })
   end
   sums = cache && ENV["NFCXX_CACHE_NO_FILE_DIGESTS"].to_s.empty? ? FileDigests.new(cache) : nil
-  files.each { |f| digest << f << "\0" << (sums ? sums.digest(f) : SHA256.file(f).digest) }
+  contents = files.map { |f| [f, sums ? sums.digest(f) : SHA256.file(f).digest] }
+  contents.each { |f, sum| digest << f << "\0" << sum }
   sums&.save
   if standalone
     # A second key replaces only the source contents with the exact MIR.
     # Keep the path, toolchain, options and library metadata in both keys.
+    # The back end reads the MIR alone, so its keys (asm-context) are without the source's path, and programs share entries.
+    # Nor is it told where the compiler and the library are (a session sets the variables, the plain driver has the
+    # defaults): their contents are in the key.
+    own = env.except("MRUSTC", "MRUSTC_STD")
+    own["MRUSTC_TARGET_VER"] ||= "1.90"
+    back = SHA256.new
+    # (not Marshal's form, which has the strings' encodings: a literal's is another than the environment's)
+    back << [RUBY_DESCRIPTION, Dir.pwd, args, own.sort].inspect
+    contents.each { |f, sum| back << f << "\0" << sum }
+    File.write(File.join(tmp, "asm-context"), back.hexdigest)
     digest << src << "\0"
     File.write(File.join(tmp, "mir-context"), digest.hexdigest)
     digest << SHA256.file(src).digest
@@ -259,6 +271,8 @@ end
 
 def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler = nil, *args)
   return probe(cache, tmp) ? "hit" : "miss" if action == "probe"
+  # (`take FROM TO`: mv for the driver, which would start a process for it)
+  return File.rename(cache, tmp) && nil if action == "take"
 
   if action == "link-store"
     hash = if compiler.nil? && std.nil? && assembler.nil? && args.empty?

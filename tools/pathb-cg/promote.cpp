@@ -239,9 +239,44 @@ struct Promote {
   }
 };
 
+// A copy of as many bytes as a register takes is a load and a store, which the passes know more about: a field of one byte that a copy
+// writes (the front ends' way to store one that is a structure itself) would keep its variable in memory, and all that is known of the
+// structure around it would end there. (Not with registers of 32 bits: some of those machines read only aligned words.)
+void copies(Fn &f) {
+  auto small = [](const Ins &i) { return i.op == Blit && (i.aux == 1 || i.aux == 2 || i.aux == 4 || i.aux == 8); };
+  for (int32_t b : f.order) {
+    std::vector<Ins> &v = f.blk[b].ins;
+    const size_t n = std::count_if(v.begin(), v.end(), small);
+    if (!n) continue;
+    std::vector<Ins> out;
+    out.reserve(v.size() + n);
+    for (const Ins &i : v) {
+      if (!small(i)) {
+        out.push_back(i);
+        continue;
+      }
+      Ins l, s;
+      l.op = Load;
+      s.op = Store;
+      l.size = s.size = (uint8_t)i.aux;
+      l.cls = l.acls = s.cls = s.acls = i.aux == 8 ? L : W;
+      l.loc = s.loc = i.loc;
+      l.a = i.a;
+      l.to = s.a = f.newtmp(l.cls);
+      s.b = i.b;
+      out.push_back(l);
+      out.push_back(s);
+    }
+    v = std::move(out);
+    for (size_t k = 0; k < v.size(); k++)
+      if (v[k].to > 0 && v[k].op != Nop) f.tmp[v[k].to].blk = b, f.tmp[v[k].to].ins = (int32_t)k;
+  }
+}
+
 }  // namespace
 
 void promote(Fn &f, uint8_t ptr) {
+  if (ptr == L) copies(f);
   if (!f.blk[0].pred.empty()) return;
   Promote p{f, ptr, {}, {}, {}, {}, {}};
   p.find();

@@ -4117,7 +4117,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         if (!sh.closed.empty()) {
           const ClosedRes cr = closed_const(sh, irep, in.pc, sym_at(irep, x[1], in.pc));
-          if (emit_closed(c, cr, x[0])) {
+          if (emit_closed(c, sh, cr, x[0])) {
             if (g_const_census_on) ++g_const_census.closed_out[cr.kind == 1 ? "inlined" : "global"];
             break;
           }
@@ -4150,7 +4150,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (!sh.closed.empty()) {
           const std::set<std::size_t> gl = landing_pcs(irep, insns);
           const ClosedRes cr = closed_mcnst(sh, irep, insns, gl, idx);
-          if (emit_closed(c, cr, x[0])) {
+          if (emit_closed(c, sh, cr, x[0])) {
             if (g_const_census_on) ++g_const_census.closed_out[cr.kind == 1 ? "A::B inlined" : "A::B global"];
             break;
           }

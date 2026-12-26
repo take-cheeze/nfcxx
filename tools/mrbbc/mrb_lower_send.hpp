@@ -838,6 +838,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   bool native = sh.native_names.count(name) != 0;
+  // MODULE_BLOCKLESS: a module loaded later may define an iterator's name (index, find) as a method of its own class, and
+  // mrbbc_blockless raises for such a receiver
+  if (g_module_mode && !has_blk && k == 0) {
+    const SendRow *const iter = send_row(name, n, false);
+    native = native || (iter != nullptr && std::string_view(iter->call.fn) == "mrbbc_blockless");
+  }
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
   if (c.core_first) dispatch = native = false;  // (CORE_FIRST's arm: the receiver is a core value no program method answers)

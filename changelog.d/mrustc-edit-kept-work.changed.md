@@ -1,0 +1,1 @@
+- An edit through the mrustc route takes 4 to 7% less: the translator keeps what it computed for the functions that did not change, the assembler reads the cached functions while the edited one is compiled (`NFCXX_AS_STREAM=0` turns it off), and the link's base is copied meanwhile.

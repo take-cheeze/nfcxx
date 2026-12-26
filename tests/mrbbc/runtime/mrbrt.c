@@ -1780,8 +1780,11 @@ static inline MStr *str_view_owner(const MStr *s) { return (MStr *)(uintptr_t)s-
  * String (MStr.ascii_len) until it changes */
 static int str_ascii_only(const MStr *s) {
   long k;
+  const int view = str_is_view(s);
   if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
-  if (!str_is_view(s) && s->ascii_len == s->len) return 1;
+  if (!view && s->ascii_len == s->len) return 1;
+  /* (a view keeps its owner in that word. The owner's bytes never change: it has the answer for all its views) */
+  if (view && str_view_owner(s)->ascii_len == str_view_owner(s)->len) return 1;
   for (k = 0; s->len - k >= 8; k += 8) {
     uint64_t w;
     memcpy(&w, s->p + k, 8);
@@ -1789,7 +1792,8 @@ static int str_ascii_only(const MStr *s) {
   }
   for (; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
-  if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
+  if (!view) ((MStr *)s)->ascii_len = s->len;
+  else if (s->len == str_view_owner(s)->len) str_view_owner(s)->ascii_len = s->len;
   return 1;
 }
 /* The closed-world prelude asks for CRuby's Strings (closed_world_prelude.rb's __utf8_strings, which the lowering makes this
@@ -1801,7 +1805,8 @@ void mrbbc_utf8_strings(void) { utf8_strings = 1; }
 RT_SHARED int str_by_char(const MStr *s) { return utf8_strings && s->enc == MRBBC_ENC_UTF8 && !str_ascii_only(s); }
 /* whether that is known already, or a few bytes away: for a new String made of others, which can then keep it */
 static int str_ascii_known(const MStr *s) {
-  return (!str_is_view(s) && s->ascii_len == s->len) || (s->len <= 16 && str_ascii_only(s));
+  const MStr *o = str_is_view(s) ? str_view_owner(s) : s;
+  return o->ascii_len == o->len || (s->len <= 16 && str_ascii_only(s));
 }
 
 static MStr *new_str_storage_big(long n) __attribute__((noinline));
@@ -2376,8 +2381,8 @@ void mrbbc_fstr_ic(MV *dst, const char *p, long n, MV *cell) {
 }
 
 /* The literals of a large program by their bytes, one for each text (frozen_lit_add's scan is quadratic): made of the table of
- * literals at the FROZEN_TEXT_MIN-th */
-#define FROZEN_TEXT_MIN 2048
+ * literals at the FROZEN_TEXT_MIN-th (late on a small target, which has the memory of one table to spare) */
+#define FROZEN_TEXT_MIN (sizeof(void *) > 4 ? 64 : 2048)
 static FrozenLit *frozen_texts;
 static size_t frozen_texts_cap, frozen_texts_n;
 static FrozenLit *frozen_text_slot(FrozenLit *table, size_t cap, const char *p, long n) {
@@ -14907,7 +14912,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
 
 /* Regexp and MatchData. The pattern is compiled by the initialize of Regexp.new (regex_init, called by mrbbc_find_init with
  * the vector of the arguments after the new object). A match copies the subject (new_match), so a MatchData keeps its
- * groups when the String changes. Positions are byte offsets, as the subject's bytes are (no character indices). */
+ * groups when the String changes (a long subject's bytes are shared until then: str_part). Positions are byte offsets, as the subject's bytes are (no character indices). */
 /* Compiles the pattern of src (len bytes, the Ruby syntax, the options flags) into rx, which keeps a copy of the source.
  * A pattern that does not compile raises RegexpError. RX_NOENC in flags (the n of /.../n, Regexp.new's "n" encoding
  * argument) compiles it for bytes (ASCII-8BIT) instead of UTF-8; the other bits are Onigmo's options. */
@@ -15211,8 +15216,10 @@ static void match_name_of(const MV *v, const char **name, size_t *len) {
   }
 }
 
+static MV str_part(const MStr *s, long off, long n);
+
 static MV new_match(const MV *s, const MV *re, const OnigRegion *region) {
-  MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
+  MV str = str_part(str_of(s), 0, str_of(s)->len);  /* (shares a long one's bytes: a write to the subject copies them first) */
   MMatch *m;
   int mark = gc_protect(&str);
   long k, n = region->num_regs;
@@ -15302,7 +15309,7 @@ static long match_char_offset(const MStr *s, long byte_off) {
 static MV match_group(const MV *m, long k) {
   const MMatch *x = match_of(m);
   if (x->pos[2 * k] < 0) return nil_value();
-  return new_str_enc(str_of(&x->str)->enc, str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
+  return str_part(str_of(&x->str), x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
 }
 
 /* the group a Symbol or String names in the Regexp re (of a duplicated name, the last), IndexError when there is none */
@@ -15884,7 +15891,7 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
 /* the group k of a match, as a String (nil when it did not match) */
 static MV group_str(const MV *s, const OnigRegion *r, long k) {
   if (r->beg[k] < 0) return nil_value();
-  return new_str_enc(str_of(s)->enc, str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
+  return str_part(str_of(s), r->beg[k], r->end[k] - r->beg[k]);
 }
 
 /* scan: the matches of pat in recv, each the matched String, or the array of its groups when the pattern has any */
@@ -15909,7 +15916,7 @@ void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
     beg = region->beg[0];
     end = region->end[0];
     if (region->num_regs == 1) {
-      item = new_str_enc(str_of(recv)->enc, str_of(recv)->p + beg, end - beg);
+      item = str_part(str_of(recv), beg, end - beg);
     } else {
       int m2;
       item = new_ary_value(region->num_regs - 1);
@@ -20735,7 +20742,7 @@ static MV str_part(const MStr *s, long off, long n) {
       MStr *owner = gc_alloc_dirty(GC_STR, sizeof(MStr));
       owner->enc = s->enc;
       owner->sub = 0;
-      owner->ascii_len = 0;
+      owner->ascii_len = parent->ascii_len;  /* (known already, or 0) */
       owner->cap = parent->cap;
       owner->p = parent->p;
       owner->len = parent->len;
@@ -35551,16 +35558,67 @@ void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, co
 }
 
 static void marshal_send(MV *dst, const MV *args, long argc, const char *name);
-/* Digest::SHA256.hexdigest(string) and .digest(string) (CRuby's digest library): FIPS 180-4, no host needed. */
+/* Digest::SHA256.hexdigest(string) and .digest(string) (CRuby's digest library): FIPS 180-4, no host needed. With the
+ * processor's SHA instructions where the compiler and the processor have them, which is several times as fast. */
+static const uint32_t sha256_k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(__TINYC__)
+#include <cpuid.h>
+#include <immintrin.h>
+#define MRBBC_SHA_NI 1
+__attribute__((target("sha,sse4.1"))) static void sha256_blocks_ni(uint32_t h[8], const unsigned char *p, size_t blocks) {
+  const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+  __m128i t = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)h), 0xb1); /* the instructions take ABEF and CDGH */
+  __m128i cdgh = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(h + 4)), 0x1b);
+  __m128i abef = _mm_alignr_epi8(t, cdgh, 8);
+  cdgh = _mm_blend_epi16(cdgh, t, 0xf0);
+  for (; blocks > 0; blocks--, p += 64) {
+    const __m128i abef0 = abef, cdgh0 = cdgh;
+    __m128i w[4];
+    int i;
+    for (i = 0; i < 4; i++) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + i * 16)), swap);
+    for (i = 0; i < 16; i++) {
+      __m128i x;
+      if (i >= 4) { /* w[i % 4] is the words of 16 rounds ago: those of these four */
+        x = _mm_add_epi32(_mm_sha256msg1_epu32(w[i % 4], w[(i + 1) % 4]), _mm_alignr_epi8(w[(i + 3) % 4], w[(i + 2) % 4], 4));
+        w[i % 4] = _mm_sha256msg2_epu32(x, w[(i + 3) % 4]);
+      }
+      x = _mm_add_epi32(w[i % 4], _mm_loadu_si128((const __m128i *)(sha256_k + i * 4)));
+      cdgh = _mm_sha256rnds2_epu32(cdgh, abef, x);
+      abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(x, 0x0e));
+    }
+    abef = _mm_add_epi32(abef, abef0);
+    cdgh = _mm_add_epi32(cdgh, cdgh0);
+  }
+  t = _mm_shuffle_epi32(abef, 0x1b);
+  cdgh = _mm_shuffle_epi32(cdgh, 0xb1);
+  _mm_storeu_si128((__m128i *)h, _mm_blend_epi16(t, cdgh, 0xf0));
+  _mm_storeu_si128((__m128i *)(h + 4), _mm_alignr_epi8(cdgh, t, 8));
+}
+
+/* __get_cpuid_count itself: __builtin_cpu_supports knows the SHA extensions from GCC 14 on. */
+static int sha256_has_ni(void) {
+  unsigned a, b, c, d;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 19 & 1) || !(c >> 9 & 1)) return 0; /* SSE4.1, SSSE3 */
+  return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1);
+}
+#endif
+
 static void sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) {
-  static const uint32_t k[64] = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
-      0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-      0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
-      0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+#ifdef MRBBC_SHA_NI
+  static int ni = -1;
+  if (ni < 0) ni = sha256_has_ni();
+  if (ni) {
+    sha256_blocks_ni(h, p, blocks);
+    return;
+  }
+#endif
 #define SHA_ROTR(x, n) ((uint32_t)((x) >> (n) | (x) << (32 - (n))))
   for (; blocks > 0; blocks--, p += 64) {
     uint32_t w[64], v[8];
@@ -35574,7 +35632,7 @@ static void sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) 
     memcpy(v, h, sizeof v);
     for (i = 0; i < 64; i++) {
       const uint32_t a = v[0], e = v[4];
-      const uint32_t t1 = v[7] + (SHA_ROTR(e, 6) ^ SHA_ROTR(e, 11) ^ SHA_ROTR(e, 25)) + ((e & v[5]) ^ (~e & v[6])) + k[i] + w[i];
+      const uint32_t t1 = v[7] + (SHA_ROTR(e, 6) ^ SHA_ROTR(e, 11) ^ SHA_ROTR(e, 25)) + ((e & v[5]) ^ (~e & v[6])) + sha256_k[i] + w[i];
       const uint32_t t2 = (SHA_ROTR(a, 2) ^ SHA_ROTR(a, 13) ^ SHA_ROTR(a, 22)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]));
       memmove(v + 1, v, 7 * sizeof v[0]);
       v[4] += t1;
@@ -35607,7 +35665,7 @@ static void digest_send(MV *dst, const MV *args, const char *name) {
   for (i = 0; i < 8; i++) tail[end - 1 - (size_t)i] = (unsigned char)((uint64_t)n * 8 >> (i * 8));
   sha256_blocks(h, tail, end / 64);
   if (name[0] == 'h') {
-    for (i = 0; i < 8; i++) snprintf(out + i * 8, 9, "%08lx", (unsigned long)h[i]);
+    for (i = 0; i < 64; i++) out[i] = "0123456789abcdef"[h[i / 8] >> (28 - i % 8 * 4) & 15];
     rc_fput(dst, new_str_value(out, 64));
     str_of(dst)->enc = MRBBC_ENC_USASCII;
   } else {
@@ -43672,7 +43730,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   if (blk != NULL && tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "sub or gsub with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 9);
   rc_fput(&roots[0], *recv);
-  rc_fput(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));  /* the subject */
+  rc_fput(&roots[1], str_part(str_of(recv), 0, str_of(recv)->len));  /* the subject */
   rc_fput(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
   if (rxv == pat) mv_fstore(&roots[2], *pat);
@@ -43729,8 +43787,8 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   }
   if (!matched) {
     buf_release(&b);
-    /* sub and gsub give a copy (a frozen receiver's is not frozen), and the bang forms nil */
-    rc_fput(&roots[6], bang ? nil_value() : new_str_enc(enc, str_of(&roots[1])->p, len));
+    /* sub and gsub give a copy (a frozen receiver's is not frozen; a long one shares the bytes), and the bang forms nil */
+    rc_fput(&roots[6], bang ? nil_value() : str_part(str_of(&roots[1]), 0, len));
   } else {
     buf_put(&b, str_of(&roots[1])->p + last, (size_t)(len - last));
     if (bang) {
@@ -43760,7 +43818,7 @@ static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) 
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "scan with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 9);
   rc_fput(&roots[0], *recv);
-  rc_fput(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));
+  rc_fput(&roots[1], str_part(str_of(recv), 0, str_of(recv)->len));
   rc_fput(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
   if (rxv == pat) mv_fstore(&roots[2], *pat);

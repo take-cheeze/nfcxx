@@ -42,7 +42,10 @@ One function at a time (`ir.h` has the data):
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants.
+   simplifications; divisions by constants; what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
+   count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
+   number, three instructions or more go for it, three such values a loop at most).
 3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
    `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
    which registers the ABI gives to an argument.
@@ -105,7 +108,22 @@ aggregate that is passed or returned by value counts as read there. Not in a fun
 `tests/mrustc/hashing.rs` went from 77 KB of text to 60 KB (QBE: 62 KB).
 
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
-blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
+blocks and joins. Into a loop goes what is known before it and nothing in the loop may write. Two symbols may be names of one object (an
+alias). Stores to an object that nothing reads go.
+
+- A load of a part of a wider value that was stored takes its bits (a shift and an extension). When the wide value is a copy of a structure
+  one of whose fields was stored last, it takes that field's value. A copy (`blit`) passes on what is known of its source, and one of 1, 2, 4
+  or 8 bytes is a load and a store from the start (`copies` in `promote.cpp`; not with 32-bit registers).
+- A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`).
+- A branch on a condition that a branch before it has decided goes (`Opt::known`).
+
+These matter beyond the instructions they save. A processor cannot forward two stores to one load: the load waits until both are in the
+cache, and with a load that misses the cache before them that is long. In `tests/mrustc/bench/hash.rs` two such loads took 5 ms of 37,
+which showed as samples on the instruction behind them (`perf record -e cpu-clock`), not in the instruction counts.
+Against QBE that program was 7% slower, and is 3% slower now.
+
+As a loop reads its memory once when nothing in it writes there, an atomic load has to be a `vload...` (the SSA emitter's are): a loop
+that waits for another thread would not end (`tests/mrustc/spin_wait.rs`).
 
 A store that every side of a join ends with, to one place, becomes one store behind the join, of a phi of the values
 (`sink`): the load of it after the join then takes the phi, and sides that only compute are left, which may become

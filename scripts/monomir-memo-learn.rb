@@ -9,9 +9,9 @@ load File.join(__dir__, "monomir-to-pathb.rb")
 require_relative "monomir-std"
 require_relative "monomir-memo"
 
-memo_file, dump = ARGV
+memo_file, dump, used = ARGV
 src = File.read(dump)
 MonomirMemo.enable
 MonomirMemo.load_file(memo_file)
-monomir_learn(src)
+monomir_learn(src, used && MonomirMemo.take_used(used))
 MonomirMemo.save_file(memo_file)

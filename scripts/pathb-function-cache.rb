@@ -4,6 +4,7 @@
 require "digest"
 require "fileutils"
 require "tempfile"
+require_relative "pathb-asm-entry"
 
 class PathbFunctionCache
   # Some minimal Ruby installations omit JSON. Keep the text reader there.
@@ -282,20 +283,102 @@ end
 # QBE's labels are numbered through the module, so they are renamed by the key. Every other symbol the text names is a
 # weak or global one that the module defines again in each build (a static, another function) or a library's. A
 # function that names a local symbol of any other kind is not stored.
+# The assembler of a build with restored functions, started before the SSA step: it reads their text, which is most of the
+# module's, from a pipe while the others are converted, and what is new at the end. The object defines what the one of the
+# whole file does, with the functions in another order. Where anything is not as it should be there is no object, and the
+# driver assembles the file.
+class PathbAsmStream
+  class << self
+    attr_accessor :to       # [the assembler's path, the object to write], set by the backend worker for a build
+    attr_reader :current
+
+    def start(text, labels)
+      drop
+      @current = new(*to, text, labels) if to
+    rescue SystemCallError
+      @current = nil
+    end
+
+    def drop
+      @current&.drop
+      @current = nil
+    end
+  end
+
+  # What the SSA step wrote: QBE's assembly, the module's tail and the helpers, and the size of the restored text after them.
+  attr_writer :parts
+
+  # labels: the data that TEXT defines.
+  def initialize(as, object, text, labels)
+    @labels = labels
+    from, @to = IO.pipe
+    @pid = spawn([as, as], "-o", object, "-", in: from, out: File::NULL, err: File::NULL)
+    from.close
+    @first = Thread.new do
+      @to.write(text.gsub("_x24_", "$"))
+      true
+    rescue SystemCallError, IOError
+      false
+    end
+  end
+
+  # Writes the rest of a module whose assembly has SIZE bytes, before it was changed in any way. False: there is no object.
+  def finish(size)
+    asm, tail, helper, restored = @parts
+    return drop unless asm && asm.bytesize + tail.bytesize + helper.bytesize + restored == size
+
+    blocks = asm.split("\n\n", -1).reject do |block|
+      next false unless block.end_with?("/* end data */")
+
+      names = block.scan(/^"?([^\s":]+)"?:$/).map { |label,| label.gsub("$", "_x24_") }
+      known = names.count { |name| @labels.key?(name) }
+      return drop if known.positive? && known < names.size
+
+      known.positive?
+    end
+    return drop unless @first.value
+
+    @to.write((blocks.join("\n\n") + tail + helper).gsub("_x24_", "$"))
+    @to.close
+    true
+  rescue SystemCallError
+    drop
+  end
+
+  # Whether the object is there, once finish has returned true.
+  def done?
+    pid = @pid
+    @pid = nil
+    pid ? Process.wait2(pid)[1].success? : false
+  end
+
+  def drop
+    if @pid
+      Process.kill(:KILL, @pid)
+      @first.join
+      @to.close unless @to.closed?
+      Process.wait(@pid)
+      @pid = nil
+    end
+    false
+  end
+end
+
 class PathbAsmCache
   TOKEN = /[A-Za-z_.$][\w.$]*/
   COPIED = /\A(?:strlit_|bytelit_|pathb_got\.)/
   # The labels that are numbered through the module: QBE's blocks and constants; tools/pathb-cg's, which has jump tables, shared returns and
   # the like too (.LxjtN_M).
   NUMBERED = /\.L(bb|fp|x[a-z]+)(\d+(?:_\d+)?)\b/
-  Entry = Struct.new(:weak, :deps, :refs, :data, :text)
 
   def self.open
     tmp = ENV["NFCXX_ASM_CACHE"]
     return nil if tmp.to_s.empty?
 
     lines = File.readlines(File.join(tmp, "asm-keys"), chomp: true)
-    new(tmp, lines.shift, lines)
+    cache = new(tmp, lines.shift, lines)
+    PathbAsmStream.start(*cache.restored_text) if PathbAsmStream.to && cache.restored?
+    cache
   rescue SystemCallError
     nil
   end
@@ -303,6 +386,7 @@ class PathbAsmCache
   def initialize(tmp, dir, lines)
     @tmp = tmp
     @dir = dir
+    @share = PathbAsmEntry.shared(dir)   # (what another program can use is stored there as well)
     @keys = {}      # the assembly's name of a function => its key
     @names = {}     # the assembly's name => the IR's
     @lowered = []       # the functions the translator lowered
@@ -340,39 +424,23 @@ class PathbAsmCache
     (@restored.each_value.flat_map(&:refs) + @restored_data.each_value.flat_map(&:refs)).uniq
   end
 
+  # The text of the restored entries, and the labels of the data in it. KNOWN: data that the module defines itself (the
+  # copies of a literal have one name).
+  def restored_text(known = {})
+    PathbAsmEntry.text(@restored.to_a + @restored_data.to_a, known)
+  end
+
   # The module's own assembly (tools/pathb-cg's or QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
   # are written, and the text to append for the restored ones is the result.
-  def finish(qbe_asm, tail, helper)
+  def finish(qbe_asm, tail)
     functions, data, weak, tail_labels = cut(qbe_asm, tail)
-    out = +""
-    seen = data.dup
-    need_check = false
-    @restored.each do |sym, entry|
-      raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym)
-
-      out << entry.text << "\n\n"
-      out << ".weak #{sym}\n" if entry.weak
-      entry.data.each do |label, text|
-        next if seen.key?(label)
-
-        seen[label] = true
-        out << text << "\n\n"
-      end
-      need_check ||= entry.text.include?("pathb_check")
-    end
-    @restored_data.each do |sym, entry|
-      raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym)
-
-      out << entry.text << "\n\n"
-      out << ".weak #{sym}\n" if entry.weak
-      entry.data.each do |label, text|
-        next if seen.key?(label)
-
-        seen[label] = true
-        out << text << "\n\n"
-      end
-    end
-    out << helper.call if need_check && !tail_labels.key?("pathb_check")
+    @restored.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym) }
+    @restored_data.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym) }
+    out, = restored_text(data)
+    size = out.bytesize
+    helpers = PathbAsmEntry.helpers(out, tail_labels)
+    PathbAsmStream.current&.parts = [qbe_asm, tail, helpers, size]
+    out << helpers
     File.write(File.join(@tmp, "asm-done"), "#{@restored.size + @restored_data.size}\n")
     log = ENV["NFCXX_CACHE_LOG"]
     unless log.to_s.empty?
@@ -388,7 +456,7 @@ class PathbAsmCache
   # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, the generator's last line.
   def store_file(asm)
     at = asm.rindex("\n.section .note.GNU-stack")
-    return false unless at && !restored?
+    return false unless at
 
     at = asm.index("\n", at + 1) || asm.size
     cut(asm[0...at], asm[at..] || "")
@@ -499,17 +567,52 @@ class PathbAsmCache
       body << blocks.size.to_s << "\n"
       blocks.each { |label, text| body << "#{label} #{text.bytesize}\n" << text }
       body << rename.call(functions[sym] || data[sym])
-      Tempfile.create(".asm", @dir) do |file|
-        file.binmode
-        file.write(Digest::SHA256.hexdigest(body), "\n", body)
-        file.close
-        File.rename(file.path, path)
-      end
+      write(@dir, path, body)
       @stored += 1
+      # (`main`, which is the same in every program, names the program's)
+      if @share && (sym == "main" || !(body.match?(PathbAsmEntry::PROGRAM) || sym.match?(PathbAsmEntry::PROGRAM)))
+        write_shared(@keys[sym], body)
+      end
     end
-    File.write(File.join(@dir, "ok"), "") unless File.file?(File.join(@dir, "ok"))
+    [@dir, @share].compact.each do |dir|
+      File.write(File.join(dir, "ok"), "") if File.directory?(dir) && !File.file?(File.join(dir, "ok"))
+    end
   rescue SystemCallError
     nil
+  end
+
+  def write(dir, path, body)
+    Tempfile.create(".asm", dir) do |file|
+      file.binmode
+      file.write(Digest::SHA256.hexdigest(body), "\n", body)
+      file.close
+      File.chmod(0o644, file.path)
+      File.rename(file.path, path)
+    end
+  end
+
+  # The store has no owner that would clean it: a version takes so many entries, and the versions used last stay.
+  SHARED_ENTRIES = 8192
+  SHARED_VERSIONS = 4
+
+  def write_shared(key, body)
+    unless @share_room
+      root = File.dirname(@share)
+      unless File.directory?(@share)
+        FileUtils.mkdir_p(@share)
+        old = Dir.children(root).grep(/\A\h{64}\z/).map { |name| File.join(root, name) }.sort_by { |dir| File.mtime(dir) }
+        old.delete(@share)
+        old[0...-(SHARED_VERSIONS - 1)].to_a.each { |dir| FileUtils.rm_rf(dir) }
+      end
+      @share_room = SHARED_ENTRIES - Dir.children(@share).size
+    end
+    path = File.join(@share, key)
+    return if @share_room <= 0 || File.file?(path)
+
+    write(@share, path, body)
+    @share_room -= 1
+  rescue SystemCallError
+    @share = nil   # (a place that cannot be written: the build has its own)
   end
 
   # What the text of a definition names: the data to copy into its entry, the functions and stable globals it refers
@@ -543,7 +646,7 @@ class PathbAsmCache
       elsif @stable[t] || @keys[t]
         # (a static or a function of the module that this assembly does not hold: of another part of a build in parts)
         plan[:refs] << t
-      elsif tail_labels.key?(t) && t != "pathb_check"
+      elsif tail_labels.key?(t) && !PathbAsmEntry::HELPERS.key?(t)
         return [nil, "helper #{t}"]
       end
     end
@@ -551,31 +654,8 @@ class PathbAsmCache
   end
 
   def read(key)
-    path = File.join(@dir, key)
-    body = ($nfcxx_asm_entries && $nfcxx_asm_entries[path]) || ($nfcxx_asm_read && $nfcxx_asm_read[path])
-    unless body
-      checksum, body = File.binread(path).split("\n", 2)
-      return nil unless body && checksum == Digest::SHA256.hexdigest(body)
-    end
-
-    deps_line, weak, refs_line, count, rest = body.split("\n", 5)
-    return nil unless deps_line.start_with?("deps") && refs_line.start_with?("refs") && rest
-
-    deps = deps_line.split.drop(1).to_h do |dep|
-      name, k = dep.split("=", 2)
-      [name.gsub("$", "_x24_"), k]
-    end
-    data = {}
-    Integer(count).times do
-      head, rest = rest.split("\n", 2)
-      label, size = head.split(" ", 2)
-      size = Integer(size)
-      data[label] = rest.byteslice(0, size)
-      rest = rest.byteslice(size..)
-    end
-    Entry.new(weak == "weak", deps, refs_line.split.drop(1), data, rest.force_encoding("UTF-8"))
-  rescue SystemCallError, ArgumentError, NoMethodError
-    nil
+    body = PathbAsmEntry.body(@dir, key)
+    body && PathbAsmEntry.parse(body)
   end
 end
 
@@ -598,7 +678,7 @@ module PathbIncrementalBuild
 
   # The assembly cache: what the restored functions refer to stays in the module (a static only they use would be
   # pruned, and the copy in the assembly would be missing).
-  def live_names(forms)
+  def live_names(forms, *rest)
     live = super
     cache = asm_cache
     return live unless cache&.restored?
@@ -657,7 +737,7 @@ module PathbIncrementalBuild
 
     @asm_cache = nil
     begin
-      tail + cache.finish(qbe_asm, tail, -> { asm_helper("check", target).join("\n") + "\n" })
+      tail + cache.finish(qbe_asm, tail)
     rescue Fail => e
       error_exit(e.message)
     end

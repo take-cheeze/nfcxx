@@ -55,7 +55,13 @@ MEMO_DIR = if ENV["NFCXX_SESSION_MEMO"] != "0"
              Dir.mktmpdir("nfcxx-memo-")
            end
 if MEMO_DIR
-  at_exit { FileUtils.rm_rf(MEMO_DIR) if Process.pid == MEMO_OWNER }
+  $finishing = nil   # (the thread that waits for the last build's child, which writes here after its answer)
+  at_exit do
+    if Process.pid == MEMO_OWNER
+      $finishing&.join(5)
+      FileUtils.rm_rf(MEMO_DIR)
+    end
+  end
   MEMO_OWNER = Process.pid
   require_relative "monomir-memo"
   require_relative "pathb-read-memo"
@@ -78,11 +84,12 @@ def learn_asm_entries(keys_text)
     state, key, = line.split(" ", 3)
     next if state == "S" || key.to_s.empty?
 
-    path = File.join(dir, key)
-    body = known[path]
+    # (from the build's own cache or the store that all programs share)
+    paths = PathbAsmEntry.paths(dir, key)
+    path = paths.find { |file| known[file] }
+    body = path ? known[path] : nil
     unless body
-      next unless File.file?(path)
-
+      path = paths.find { |file| File.file?(file) } or next
       checksum, body = File.binread(path).split("\n", 2)
       next unless body && checksum == Digest::SHA256.hexdigest(body)
     end
@@ -93,11 +100,14 @@ rescue SystemCallError
   $nfcxx_asm_entries = nil
 end
 
+# What a build kept for the next one (MonomirMemo.keep), which its process writes after its answer.
+def used_file = File.join(MEMO_DIR, "used")
+
 def memo_learn(mir_text, keys_text = nil)
   return unless MEMO_DIR
 
   learn_asm_entries(keys_text) if keys_text
-  monomir_learn(mir_text) if mir_text && MonomirMemo.active?
+  monomir_learn(mir_text, MonomirMemo.take_used(used_file)) if mir_text && MonomirMemo.active?
   read = File.join(MEMO_DIR, "read.ir")
   if PathbReadMemo.state && File.file?(read)
     text = File.read(read)
@@ -125,17 +135,19 @@ def leave_memo(mir_text)
   dir = File.dirname(MEMO_FILE)
   FileUtils.mkdir_p(dir)
   dump = "#{MEMO_FILE}.#{Process.pid}.mir"
+  used = "#{dump}.used"
   File.write(dump, mir_text)
+  MonomirMemo.save_used(used)
   # (whoever reads the build's output does not wait for this)
   [$stdin, $stdout, $stderr].each { |io| io.reopen(File::NULL, io == $stdin ? "r" : "w") }
   Process.setpriority(Process::PRIO_PROCESS, 0, 10)
   require "rbconfig"
   system(RbConfig.ruby, "--disable-gems", "-r#{File.join(ROOT, "scripts", "nfcxx-iseq-cache.rb")}",
-         File.join(ROOT, "scripts", "monomir-memo-learn.rb"), MEMO_FILE, dump)
+         File.join(ROOT, "scripts", "monomir-memo-learn.rb"), MEMO_FILE, dump, used)
 rescue SystemCallError
   nil   # (the next build has the state before this one, or none)
 ensure
-  FileUtils.rm_f(dump) if dump
+  FileUtils.rm_f([dump, used]) if dump
 end
 
 # The SSA step, in pieces. A session's worker loads them now. A build's own worker needs the translator first, and is asked
@@ -143,6 +155,8 @@ end
 # (nothing, when the compiled helper does the step: scripts/pathb-ssa-apart.rb). Its function cache is one that every build
 # with a worker of its own has.
 SSA_PIECES = [
+  -> { require File.join(ROOT, "scripts", "mrustc-relink") },   # (small ones first: a request waits for one at most)
+  -> { require "json" },   # (the function cache's, which a child would load at every build)
   *(MEMO_DIR ? [] : [-> { require File.join(ROOT, "scripts", "pathb-function-cache") }]),
   *%w[pathb-ssa pathb-nothrow pathb-egraph pathb-ssa-qbe].map { |name| -> { require File.join(ROOT, "scripts", name) } },
   -> { load File.join(ROOT, "scripts", "pathb-ssa-build") },
@@ -154,8 +168,6 @@ SSA_PIECES = [
         Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
       end.join
   end,
-  -> { require File.join(ROOT, "scripts", "mrustc-relink") },
-  -> { require "json" }   # (the function cache's, which a child would load at every build)
 ]
 def load_ssa
   SSA_PIECES.shift.call until SSA_PIECES.empty?
@@ -190,6 +202,7 @@ end
 # A build's own worker (no memo: scripts/mrustc-monomir.sh, backend_start) has one request, and no state to keep from it:
 # the stages run in the worker itself. Their output goes where the child's does, and the answer to the driver after it.
 def run_here(err_log)
+  $answers_assembled = true   # (this process gets the request `assembled` too)
   answer = $stdout.dup
   $stdout.reopen(File::NULL, "w")
   $stderr.reopen(err_log, "a") unless err_log.empty?
@@ -225,8 +238,12 @@ def spare_child(ssa_fn_cache, ssa_helper = nil, ssa_flags = nil)
     GC.disable
     GC.enable
     PathbSsaApart.prepare(ssa_helper, ssa_flags, MEMO_DIR) if ssa_helper
+    $answers_assembled = true
     fields = read_request(requests)
-    exit!(0) unless fields   # (the worker has ended, or has learned something since)
+    unless fields   # (the worker has ended, or has learned something since)
+      PathbSsaApart.drop   # (it would still write its output, into the directory that the worker removes next)
+      exit!(0)
+    end
     requests.close
     child_status(fields[0], answer) { yield fields }
   end
@@ -236,6 +253,9 @@ def spare_child(ssa_fn_cache, ssa_helper = nil, ssa_flags = nil)
 rescue SystemCallError, NotImplementedError
   $spare = nil
 end
+
+# The answers of a child that may have an assembler running.
+$assembling = nil
 
 def drop_spare
   return unless $spare
@@ -263,10 +283,15 @@ def child_status(err_log, answer = nil)
     status = 1
   end
   $stderr.flush
+  PathbAsmStream.drop if status != 0 && defined?(PathbAsmStream)
   if answer
     now = Process.times
     answer.puts "#{status} #{((now.utime + now.stime + now.cutime + now.cstime) * 1000).round}"
+    answer.puts(assembled? ? 0 : 1) if status.zero?   # (for a request `assembled`)
+    answer.close
+    MonomirMemo.save_used(used_file) if status.zero?
   end
+  PathbSsaApart.drop   # (one that the build did not need, or that a failure left)
   exit!(status)
 end
 
@@ -277,9 +302,10 @@ def run_spare(fields)
   send.write([fields.size, *fields].map { |field| "#{field}\0" }.join)
   send.close
   status, used = answers.gets.to_s.split.map(&:to_i)
-  answers.close
+  $assembling&.close
+  $assembling = answers
   if status
-    Process.detach(pid)
+    $finishing = Process.detach(pid)
   else
     status = Process.wait2(pid)[1].exitstatus
   end
@@ -296,6 +322,16 @@ def run_forked(err_log)
   end
   _, status = Process.wait2(pid)
   status.exitstatus || 1
+end
+
+# Whether the object that this process's assembler was writing is there (PathbAsmStream).
+def assembled?
+  return false unless defined?(PathbAsmStream) && PathbAsmStream.current
+
+  done = PathbAsmStream.current.done?
+  log = ENV["NFCXX_CACHE_LOG"].to_s
+  File.open(log, "a") { |f| f.puts "mrustc-as #{done ? "streamed" : "failed"}" } unless log.empty?
+  done
 end
 
 def ssa_flags_of(fields)
@@ -332,28 +368,33 @@ def compile_build(fields)
   tr_rc = MONOMIR_MAIN.call([*own_args, mir_file, ir_file])
   PathbSsaApart.drop if tr_rc != 0
   exit(tr_rc) if tr_rc != 0
+  start_relinking if !MEMO_DIR && !$served
   # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough. (And not for one large function, which is one
   # process's work: the compiled step does that in less than half of the time.)
   use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1" &&
                  !(PathbSsaApart.usable?(ssa_helper, ssa_flags) && PathbSsaApart.lopsided?(File.read(ir_file)))
+  PathbSsaApart.begin(ssa_helper, ssa_flags, ir_file) if ssa_fn_cache == "1" && !use_parallel
   # (their methods are looked up when they are called, so the function cache can be there before the SSA step)
   require_relative "pathb-function-cache" if ssa_fn_cache == "1"
+  # (a child of run_forked answers with its end: there is nobody then to wait for an assembler)
+  if ENV["NFCXX_ASM_CACHE"] && !use_parallel && !as_path.empty? && ENV["NFCXX_AS_STREAM"] != "0" && $answers_assembled
+    PathbAsmStream.to = [as_path, File.join(File.dirname(s_file), "prog.o")]
+  end
   if use_parallel
     load_ssa
     require_relative "pathb-ssa-parallel"
   end
   ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
   apart = ssa_fn_cache == "1" && !use_parallel &&
-          PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, lambda do
-                              load_ssa
-                              asm_helper("check", "amd64_sysv").join("\n") + "\n"
-                            end) { load_ssa }
+          PathbSsaApart.run(s_file)
   load_ssa unless apart
   ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
   if ssa_rc.zero?
     # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
     # assembly, and the objects of the dump's crates listed.
     asm = File.read(s_file)
+    stream = defined?(PathbAsmStream) && PathbAsmStream.current
+    File.write(File.join(File.dirname(s_file), "assembling"), "") if stream && stream.finish(asm.bytesize)
     File.write(s_file, asm.gsub("_x24_", "$")) if asm.include?("_x24_")
     crates = File.read(mir_file).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o\n" }.join
     File.write(File.join(File.dirname(mir_file), "crates"), crates)
@@ -361,11 +402,53 @@ def compile_build(fields)
   exit(ssa_rc)
 end
 
+# The first build of a cache directory stores its functions' assembly while it links (warm_ssa_cache in mrustc-monomir.sh), and
+# a little longer: an edit that comes at once takes less with them than without.
+def wait_for_filling(cache)
+  marker = File.join(cache, "mrustc", "filling")
+  200.times do
+    pid = File.read(marker).to_i
+    break unless pid.positive?
+
+    Process.kill(0, pid)
+    sleep 0.002
+  end
+rescue SystemCallError
+  nil   # (no marker, or no process)
+end
+
+WORKER = Process.pid
 LINK_WAIT = 0.1   # (seconds from a session build's answer, or from its relink-ready, to its next request)
 left = nil        # the dump of a build's own worker, to learn once the build has ended
-relink = nil      # the link that a build has announced
+# The link that a build has announced (relink-ready), whose copy of the base a thread makes while the build is compiled: the
+# thread's value is the link. A session's worker only waits then, and starts it at once. A build's own worker translates
+# first, which another thread of the process would slow down: it starts the thread for the SSA step, which is another
+# process's work.
+$relinking = nil    # the thread
+$to_relink = nil    # what it is to do
+def start_relinking
+  return unless $to_relink
+
+  fields = $to_relink
+  $to_relink = nil
+  $relinking = Thread.new do
+    require_relative "mrustc-relink"
+    link = MrustcRelink.new(*fields.first(5), fields.drop(5))
+    link.prepare
+    link
+  end
+end
+drop_link = lambda do
+  $to_relink = nil
+  $relinking&.value&.drop
+  $relinking = nil
+end
+at_exit { drop_link.call if Process.pid == WORKER }   # (an interrupt too: the copy is beside the program)
 unmade = []       # those that found no base to use
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
+# (the compiled SSA step of a build's own worker, which its request then finds started)
+apart_dir, *apart = ENV.delete("NFCXX_SSA_APART_READY").to_s.lines(chomp: true)
+PathbSsaApart.prepare(apart[0], apart.drop(1), apart_dir) if apart[0] && !$stdin.wait_readable(0)
 SSA_PIECES.shift.call until SSA_PIECES.empty? || $stdin.wait_readable(0)
 learn = nil       # what is left to do of the last build
 loop do
@@ -416,11 +499,13 @@ loop do
     cpu = Process.times
     learn&.call
     learn = nil
+    wait_for_filling(fields[2]) if fields[5] == "1"
     drop_spare if $spare && $spare[3] != fields[5]
     if $spare
       rc, used = run_spare(fields)
     else
       rc = run_forked(err_log) { compile_build(fields) }
+      PathbAsmStream.drop if rc != 0 && defined?(PathbAsmStream)
       now = Process.times
       used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
     end
@@ -433,6 +518,7 @@ loop do
     end
     puts rc
     $served = true
+    start_relinking
     MonomirMemo.disable if defined?(MonomirMemo) && MEMO_DIR.nil?   # (its values were the translation's: not for a second one)
     if MEMO_DIR
       # (once the build's link is done, which this process has a part in, or no request for one has come)
@@ -442,12 +528,18 @@ loop do
       end
     end
     left = mir_text if MEMO_DIR.nil?
+  when "assembled"   # (after a build that left a file `assembling`)
+    puts($assembling ? ($assembling.gets || 1).to_i : (assembled? ? 0 : 1))
+    $assembling&.close
+    $assembling = nil
   when "relink-ready"   # (no answer: the driver goes on to the assembler)
-    relink&.drop
-    require_relative "mrustc-relink"
-    relink = MrustcRelink.new(*fields.first(4), fields.drop(4))
-    relink.prepare
+    drop_link.call
+    $to_relink = fields
+    start_relinking if MEMO_DIR
   when "relink"
+    start_relinking
+    relink = $relinking&.value
+    $relinking = nil
     done = relink ? relink.link : "no request"
     relink&.keep unless done == true
     # (before the answer, which can be the end of the build)
@@ -455,23 +547,24 @@ loop do
     puts(done == true ? 0 : 1)
     # (a build's own worker does it when the build has ended: its driver runs the linker now)
     unmade << relink if done != true && relink&.make_later
-    relink = nil
     unmade.shift.start if MEMO_DIR && !unmade.empty?
     learn&.call
     learn = nil
   when "learn"
-    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It has no answer.
+    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh), and what
+    # converts the next one: the compiled SSA step, or an empty name, and its flags. It has no answer.
     mir_text = MEMO_DIR ? (File.read(fields[0]) rescue nil) : nil
     learn = nil
     if mir_text
       memo_learn(mir_text)
-      spare_child("1") { |request| compile_build(request) }
+      spare_child("1", fields[1], fields.drop(2)) { |request| compile_build(request) }
     end
   else
     puts 2
   end
 end
 drop_spare
-relink&.drop
+drop_link.call
 unmade.each(&:start)
+PathbSsaApart.drop   # (one that no request came for)
 leave_memo(left) if left

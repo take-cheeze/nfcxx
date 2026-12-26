@@ -802,7 +802,7 @@ end
 # did from a process of its own, and a function it cannot convert is reported there. live: the names the module keeps (see
 # live_names): the others are not converted, since the prune below would drop them. release: a function's form is cut to its
 # name in forms once it is converted (its body is not read again, and a large module's are most of the live memory).
-def convert(forms, live, file, release, optimize)
+def convert(forms, live, file, release, optimize, later = nil)
   emit = lambda do |form, conv|
     next [form] unless conv   # (as the reader gave it: its tokens are atoms already)
 
@@ -811,7 +811,7 @@ def convert(forms, live, file, release, optimize)
     end
     optimize ? optimize_converted(form[1], conv) : reform(conv.render_form)
   end
-  output, = convert_module(forms, live, emit, release)
+  output, = convert_module(forms, live, emit, release, later)
   error_exit("pathb-ssa.rb failed on #{file}") if output.nil?   # a function did not verify (the message is on stderr)
 
   # one level of nesting (flatten(1)): the mrbbc lowering of this script refuses flatten with an argument
@@ -869,7 +869,20 @@ end
 # $keep: more roots, by name (--keep=FILE, a name a line): what a text that is added to the assembly later refers to.
 $keep = {}
 
-def live_names(forms)
+# The names of the functions that are a quarter of the module's text or more.
+def large_functions(ir_text)
+  names = {}
+  at = 0
+  while (at = ir_text.index("(function \"", at))
+    stop = ir_text.index("\n(", at) || ir_text.size
+    names[ir_text[at + 11...ir_text.index("\"", at + 11)]] = true if (stop - at) * 4 >= ir_text.size
+    at = stop
+  end
+  names
+end
+
+# KNOWN: what is live already, with all that it refers to ($keep has names now that it did not have then). LIKELY: more roots.
+def live_names(forms, known = {}, likely = {})
   defs = {}
   forms.each do |f|
     defs[f[1].raw.delete('"')] = f if %w[function global data].include?(head(f)) && f[1].is_a?(Str)
@@ -898,12 +911,13 @@ def live_names(forms)
     x87_entries[thunk] = ["x87-call", Ref.new("&", f[2].raw)]
     defs[thunk] = x87_entries[thunk]
   end
-  live = {}
+  live = known.dup
   work = []
   vtables = vtable_roots_of(defs)
   defs.each do |name, f|
     next if x87_entries.key?(name)
-    next unless linked_or_startup?(f) || vtables.key?(name) || $keep.key?(name)
+    next unless linked_or_startup?(f) || vtables.key?(name) || $keep.key?(name) || likely.key?(name)
+    next if known.key?(name)
 
     live[name] = true
     work << name
@@ -1170,6 +1184,7 @@ def pathb_ssa_build_main(raw_args)
 output = nil
 no_opt = false
 no_prune = false
+keep_file = nil
 nothrow_exchange = nil   # --nothrow-exchange=PREFIX: this module is one part of a module (see below)
 ld_trap = false
 no_fp = false
@@ -1190,7 +1205,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "-o" then output = args.shift or usage_exit
   when "--no-opt" then no_opt = true
   when "--no-prune" then no_prune = true
-  when /\A--keep=(.+)\z/ then File.read($1).split("\n").each { |name| $keep[name] = true }
+  when /\A--keep=(.+)\z/ then keep_file = $1   # (read after the functions that are live without it: see below)
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
@@ -1285,6 +1300,7 @@ used_names = ir_forms.select { |f| (head(f) == "function" || head(f) == "global"
 # The functions that the module declares weak: undefined ones may be absent when the program is linked (Fn#operand's `&NAME`).
 Qbe.weak_funcs = {}
 ir_forms.each { |f| Qbe.weak_funcs[Qbe.symbol((f[1].respond_to?(:raw) ? f[1].raw : f[1].to_s).delete('"'))] = true if head(f) == "declare" && f.length == 3 && head(f[2]) == "weak" }
+likely = keep_file ? large_functions(ir_text) : {}
 ir_text = nil
 # The kernel's .head.text (__head: head64.c's __startup_64) runs identity-mapped, before the kernel's page tables: the addresses it
 # computes (`_text - __START_KERNEL_map`) must be the link-time ones, which gcc's kernel model writes as absolute immediates, while
@@ -1297,10 +1313,23 @@ $qbe_flags << "-A" if head_text
 # Pruning: a definition nothing reaches is left out, as pathb-qbe-emit.rb does (--no-prune keeps every one). It comes
 # before the conversion, the optimizer and the emitter, which work on each function alone: a function nothing reaches
 # costs their time for no output (the STL route timed out on it, docs/notes/library-suite-results.md).
-live = no_prune ? nil : live_names(ir_forms)
+# --keep: whoever writes the names can still be finding them out when the IR is here (scripts/pathb-ssa-apart.rb, where both
+# are pipes), so the functions that are live without them are converted first. So are those that are a large part of the
+# module, with what they refer to: the function that an edit changed, which nothing but a name says is live. When the names
+# do not have one after all, the second prune drops it.
+live = no_prune ? nil : live_names(ir_forms, {}, likely)
 phase_lap("live names")
+later = nil
+if keep_file
+  later = lambda do
+    File.read(keep_file).split("\n").each { |name| $keep[name] = true }
+    keep_file = nil
+    live && live_names(ir_forms, live)
+  end
+end
 direct = !no_opt && !$ssa_form_hooks   # each function is optimized as it is converted
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips, direct)
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips, direct, later)
+later&.call if keep_file   # (no function was left to ask for: the second prune, and the writer, still need it read)
 phase_lap("SSA convert", direct ? "egraph" : nil)
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []

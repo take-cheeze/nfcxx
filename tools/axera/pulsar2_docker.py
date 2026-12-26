@@ -978,6 +978,55 @@ def run_on_device_with_inputs(
         return DeviceRunResult(outputs=outputs, **_parse_latency(log))
 
 
+def run_on_device_batch(
+    axmodel_path: str,
+    batch: Sequence[Dict[str, bytes]],
+    *,
+    binary: str = "/usr/bin/axcl/axcl_run_model",
+    timeout: int = 120,
+) -> List[DeviceRunResult]:
+    """`run_on_device_with_inputs()` for several input sets of one model, in one
+    `axcl_run_model` call: the model is copied (into the VM) and loaded once.
+    One result per input set, without latencies; a set without outputs carries the
+    log as its error."""
+    if not axcl_available(binary):
+        return [DeviceRunResult(error="axcl_run_model not found") for _ in batch]
+    with tempfile.TemporaryDirectory() as td:
+        in_dir, out_dir = os.path.join(td, "in"), os.path.join(td, "out")
+        os.makedirs(out_dir)
+        for i, inputs in enumerate(batch):
+            os.makedirs(os.path.join(in_dir, str(i)))
+            for name, data in inputs.items():
+                with open(os.path.join(in_dir, str(i), f"{name}.bin"), "wb") as f:
+                    f.write(data)
+        list_path = os.path.join(td, "list.txt")
+        with open(list_path, "w") as f:
+            f.write("".join(f"{i}\n" for i in range(len(batch))))
+        args = ["-m", axmodel_path, "-i", in_dir, "-o", out_dir, "-l", list_path]
+        try:
+            _, log = _invoke_axcl(
+                binary,
+                args,
+                timeout=timeout,
+                push=[axmodel_path, in_dir, list_path],
+                pull=("out", td),
+            )
+        except subprocess.TimeoutExpired:
+            return [DeviceRunResult(error="timeout") for _ in batch]
+        results = []
+        for i in range(len(batch)):
+            outputs = []
+            for path in sorted(glob.glob(os.path.join(out_dir, str(i), "*.bin"))):
+                with open(path, "rb") as f:
+                    outputs.append(f.read())
+            results.append(
+                DeviceRunResult(outputs=outputs)
+                if outputs
+                else DeviceRunResult(error=log[-2000:])
+            )
+        return results
+
+
 def run_on_device_with_input(
     axmodel_path: str,
     input_tensor_name: str,

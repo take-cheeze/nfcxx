@@ -85,7 +85,7 @@ Dir.mktmpdir do |tmp|
   # a module that has only `first`: its labels and constants start at 0, as pick's did
   rest = compile(FIRST)
   restored = cache(tmp, key.map { |name, k| "#{name == 'first' ? 'L' : 'R'} #{k} #{name}\n" }.join)
-  text = rest + restored.finish(rest, "", -> { "" })
+  text = rest + restored.finish(rest, "")
   abort "FAIL the restored module" unless run.call(text) == WANT
   labels = text.scan(/^(\.L\S+):/).flatten
   abort "FAIL a label twice" unless labels.uniq == labels

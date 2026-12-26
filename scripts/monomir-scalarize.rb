@@ -128,28 +128,41 @@ module MonomirScalarize
   # there. The rewrites below then see the blocks as without the drop.
   def one_way_switches(functions)
     functions.each do |fn|
-      body = fn[:body]
-      next unless body && one_way_switch?(body)
-      blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
-      # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
-      # counted as a block only keeps that block.)
-      ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
-      uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
-      blocks.each_key do |id|
-        while (text = blocks[id]) && (m = text.match(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}\z/))
-          target = m[1]
-          rest = blocks[target]
-          alone = rest && target != id && target != "0" && uses[target] == 1
-          joined = m.pre_match + (alone ? rest : "\t\tGOTO #{target}")
-          body = body.sub("\t#{id}: {\n#{text}\n\t}") { "\t#{id}: {\n#{joined}\n\t}" }
-          blocks[id] = joined
-          next unless alone
-          body = body.sub("\t#{target}: {\n#{rest}\n\t}\n") { "" }
-          blocks[target] = nil
-        end
-      end
-      fn[:body] = body
+      body = fn[:body] or next
+      # (a session's worker keeps the result for the functions that an edit leaves as they are)
+      fn[:body] = if defined?(MonomirMemo)
+                    MonomirMemo.keep(:one_way_switches, body) { without_one_way_switches(body).freeze }
+                  else
+                    without_one_way_switches(body)
+                  end
     end
+  end
+
+  def without_one_way_switches(body)
+    return body unless one_way_switch?(body)
+    blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
+    # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
+    # counted as a block only keeps that block.)
+    ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
+    uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
+    head = body.index(/^\t\d+: \{\n/) || 0
+    joined = ->(kept) { kept.map { |id| "\t#{id}: {\n#{blocks[id]}\n\t}" }.join("\n") }
+    # (the blocks follow each other to the end; a body that has anything else there is left as it is)
+    ended = body.end_with?("\n") ? "\n" : ""
+    return body unless body.byteslice(body[0, head].bytesize..) == joined.call(blocks.keys) + ended
+    last = ended.empty? ? blocks.keys.last : nil   # (a block with no line after it stays)
+    moved = {}   # a block that is part of another now
+    blocks.each_key do |id|
+      while !moved[id] && (text = blocks[id]) && (at = text.start_with?("\t\tSWITCH ") ? 0 : text.rindex("\n\t\tSWITCH ")&.succ) &&
+            (targets = text[/ \{ (\d+(?:, \d+)*) \}\z/, 1]) && (targets = targets.split(", ").uniq).size == 1
+        target = targets[0]
+        rest = blocks[target]
+        alone = rest && !moved[target] && target != id && target != "0" && uses[target] == 1
+        blocks[id] = text[0, at] + (alone ? rest : "\t\tGOTO #{target}")
+        moved[target] = true if alone
+      end
+    end
+    body[0, head] + joined.call(blocks.keys.reject { |id| moved[id] && id != last }) + ended
   end
 
   # Whether a line of the body is a SWITCH with one target. (Not one pattern for all of it: a back reference keeps
@@ -370,6 +383,20 @@ module MonomirScalarize
     seen.keys
   end
 
+  # Whether a block reaches itself: reachable(successors, start).include?(start), which stops where it is known.
+  def cyclic?(successors, start)
+    seen = {}
+    work = successors.fetch(start).dup
+    until work.empty?
+      n = work.pop
+      return true if n == start
+      next if seen[n]
+      seen[n] = true
+      work.concat(successors.fetch(n))
+    end
+    false
+  end
+
   # A scalar used only by value until its final shared borrow can remain
   # in SSA up to that point. Materialize it once in an addressable slot.
   # Reject repeated borrows, aliases, cycles and subsequent direct uses.
@@ -377,19 +404,24 @@ module MonomirScalarize
     return if successors.empty?
     types = locals.to_h
     fresh = types.keys.map { |v| v.delete_prefix("var").to_i }.max.to_i + 1
+    # The number of lines with an `&` that name a local, counted once for all.
+    borrows = Hash.new(0)
+    blocks.each_value do |text|
+      text.each_line { |line| line.scan(/\bvar\d+\b/).uniq.each { |v| borrows[v] += 1 } if line.include?("&") }
+    end
     blocks.each do |n, text|
       text.scan(/^\t\tASSIGN (var\d+) = &(var\d+);$/) do |dst, src|
+        next unless borrows[src] == 1
         next unless types[src]&.match?(/\A[ui](?:8|16|32|64|size)\z/)
         next unless types[dst] == "&#{types[src]}"
         borrow = "\t\tASSIGN #{dst} = &#{src};"
         uses = /\b#{src}\b/
-        refs = blocks.values.flat_map { |b| b.lines.grep(uses) }
-        next unless refs.count { |line| line.include?("&") } == 1
         next if blocks[n].partition(borrow).last.match?(uses)
         next if reachable(successors, n).any? { |k| blocks[k].match?(uses) }
         tmp = "var#{fresh}"
         fresh += 1
         locals << [tmp, types[src]]
+        borrows[src] = 0
         blocks[n] = blocks[n].sub(borrow, "\t\tASSIGN #{tmp} = =#{src};\n\t\tASSIGN #{dst} = &#{tmp};")
       end
     end
@@ -408,25 +440,48 @@ module MonomirScalarize
       text.scan(/\bvar\d+\b/).uniq.each { |v| uses[v] << n }
     end
 
-    # Only follow unique incoming edges. Reject a candidate if it can
-    # reach itself, even through blocks that never name the local.
+    # Only follow unique incoming edges: they make a tree of the blocks, in which the first mention has to be above the
+    # others. Reject a candidate if it can reach itself, even through blocks that never name the local.
+    inside = tree_spans(blocks.keys, predecessors)
     once = {}
     sites = {}
     uses.each do |v, ns|
       first = ns.first
       next if first == "0"
-      next unless ns.all? do |n|
-        seen = {}
-        while n != first && n != "0" && !seen[n] && predecessors[n].size == 1
-          seen[n] = true
-          n = predecessors[n].first
-        end
-        n == first
-      end
-      once[first] = !reachable(successors, first).include?(first) unless once.key?(first)
+      from, to = inside[first]
+      next unless ns.all? { |n| n == first || (from && (at = inside[n]) && at[0] >= from && at[0] <= to) }
+      once[first] = !cyclic?(successors, first) unless once.key?(first)
       sites[v] = first if once[first]
     end
     sites
+  end
+
+  # The blocks as a tree, each below its only predecessor (block 0 and one with several are at a top): the numbers in depth-first
+  # order of a block and of the last one below it. A circle of blocks that nothing leads to has none.
+  def tree_spans(names, predecessors)
+    below = Hash.new { |h, n| h[n] = [] }
+    tops = []
+    names.each do |n|
+      from = predecessors[n]
+      n != "0" && from.size == 1 ? below[from.first] << n : tops << n
+    end
+    spans = {}
+    count = 0
+    tops.each do |top|
+      work = [top]
+      until work.empty?
+        n = work.pop
+        if spans[n]   # (all below it have their numbers)
+          spans[n][1] = count - 1
+        else
+          spans[n] = [count, count]
+          count += 1
+          work << n
+          work.concat(below[n]) if below.key?(n)
+        end
+      end
+    end
+    spans
   end
 
   # Follow every path up to the first reference to a tagged local. Only a
@@ -562,8 +617,13 @@ module MonomirScalarize
     return body unless body.include?("SWITCH ") && body.include?(" = ENUM ")
 
     locals = body.scan(/^\tlet (var\d+): (.+);$/).to_h
+    copies = nil   # (a local => the locals that it is a copy of: found once for all switches, and again when one is rewritten)
     body.scan(/^\t\tSWITCH (var\d+) \{ (\d+), (\d+) \}$/) do |dst, empty, full|
-      sources = body.scan(/^\t\tASSIGN #{dst} = =(var\d+);$/).flatten
+      unless copies
+        copies = {}
+        body.scan(/^\t\tASSIGN (var\d+) = =(var\d+);$/) { |to, from| (copies[to] ||= []) << from }
+      end
+      sources = copies[dst] or next
       next unless sources.uniq.size == 1 && sources.size <= 2
       src = sources.first
       ty = locals[src]
@@ -609,6 +669,7 @@ module MonomirScalarize
         [m[0], ctor + m[1] + join[2] + "\t\tGOTO #{target}\n"]
       end
       next unless arms
+      copies = nil
       arms.each { |before, after| body = body.sub(before, after) }
       body = body.sub("\tlet #{src}: #{ty};", "\tlet #{src}: bool;")
                  .sub("\tlet #{dst}: #{ty};", "\tlet #{dst}: #{payload};")
