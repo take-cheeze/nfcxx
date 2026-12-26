@@ -315,7 +315,8 @@ struct PropIndex {
 // A private member's: no integrity level reaches it.
 inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
 
-struct Object : GcObj {
+// (aligned as a Prop: the room behind an Object starts at its end, also where a pointer is 4 bytes and a Value's double 8)
+struct alignas(Prop) Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible : 1;
   bool in_chain : 1;  // LOOK_CACHE looked through it: a change of its keys or its prototype empties the cache
