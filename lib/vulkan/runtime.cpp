@@ -76,6 +76,7 @@ struct nfcxx_vk_kernel {
   std::map<std::vector<uint32_t>, VkPipeline> pipelines;
   double ms = 0;
   uint64_t runs = 0;
+  bool subgroups = false;   // it has warp operations
 };
 struct nfcxx_vk_stream { int unused; };
 struct nfcxx_vk_event { uint64_t value = 0; int stamp = -1; std::chrono::steady_clock::time_point host; };
@@ -117,6 +118,7 @@ struct Ctx {
   uint32_t waiting = 0;
   std::condition_variable_any recording;  // `cmd` has work that is not submitted
   bool stop = false;                      // the program ends
+  bool has_warps = true;                   // subgroups of 32; false only with NFCXX_VK_ANY_SUBGROUP
   uint64_t submitted = 0;
   std::deque<std::pair<uint64_t, VkCommandBuffer>> flying;
   std::deque<std::pair<uint64_t, Buf>> dying;
@@ -210,8 +212,24 @@ struct Ctx {
     VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v13, {}};
     vkGetPhysicalDeviceProperties2(p, &p2);
-    return v13.minSubgroupSize <= 32 && v13.maxSubgroupSize >= 32 && (v13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-           pr.limits.maxPushConstantsSize >= 256;
+    return (warps(v13) || any_subgroup()) && pr.limits.maxPushConstantsSize >= 256;
+  }
+  static bool warps(const VkPhysicalDeviceVulkan13Properties &p) {
+    return p.minSubgroupSize <= 32 && p.maxSubgroupSize >= 32 && (p.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  }
+  // NFCXX_VK_ANY_SUBGROUP=1 takes a device without subgroups of 32 too (Mesa's CPU device), for kernels that have no warp operations
+  static bool any_subgroup() {
+    const char *v = std::getenv("NFCXX_VK_ANY_SUBGROUP");
+    return v && *v == '1';
+  }
+  // Whether a shader has operations of a subgroup, or reads one of its built-in variables
+  static bool uses_subgroups(const std::vector<uint32_t> &w) {
+    for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) {
+      const uint32_t op = w[i] & 0xffffu;
+      if (op >= 333 && op <= 366) return true;   // OpGroupNonUniformElect to OpGroupNonUniformQuadSwap
+      if (op == 71 && (w[i] >> 16) == 4 && w[i + 2] == 11 && ((w[i + 3] >= 36 && w[i + 3] <= 41) || (w[i + 3] >= 4416 && w[i + 3] <= 4420))) return true;
+    }
+    return false;
   }
 
   bool init() {
@@ -240,6 +258,10 @@ struct Ctx {
       return false;
     }
     vkGetPhysicalDeviceProperties(phys, &props);
+    VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v13, {}};
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    has_warps = warps(v13);
     vkGetPhysicalDeviceMemoryProperties(phys, &mem);
     max_shared = props.limits.maxComputeSharedMemorySize;
     max_groups = props.limits.maxComputeWorkGroupCount[0];
@@ -579,6 +601,10 @@ struct Ctx {
     auto it = k.pipelines.find(key);
     if (it != k.pipelines.end()) return it->second;
     if (key[0] == 0 || key[0] > props.limits.maxComputeWorkGroupInvocations || key[0] > props.limits.maxComputeWorkGroupSize[0] || words * 4 > max_shared) return VK_NULL_HANDLE;
+    if (!has_warps && k.subgroups) {
+      std::fprintf(stderr, "nfcxx vulkan: %s has warp operations, and the device has no subgroups of 32\n", k.name.c_str());
+      return VK_NULL_HANDLE;
+    }
     VkSpecializationMapEntry e[5];
     for (uint32_t i = 0; i < 5; i++) e[i] = {i, i * 4, 4};
     VkSpecializationInfo si{5, e, 20, key.data()};
@@ -586,8 +612,8 @@ struct Ctx {
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    ci.stage.pNext = &rs;
-    if (key[0] % 32 == 0) ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    if (has_warps) ci.stage.pNext = &rs;
+    if (has_warps && key[0] % 32 == 0) ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = k.module;
     ci.stage.pName = "main";
@@ -878,6 +904,7 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
       for (uint32_t a, b; f >> a >> colon >> b;) k->params.push_back({a, b});
       std::vector<uint32_t> words(size / 4);
       std::memcpy(words.data(), code + off, size);
+      k->subgroups = Ctx::uses_subgroups(words);
       words = Ctx::exact(words, c->fma);
       VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words.size() * 4, words.data()};
       if (!c->ok(vkCreateShaderModule(c->dev, &mi, nullptr, &k->module), "vkCreateShaderModule")) return fail(cudaErrorInvalidKernelImage);

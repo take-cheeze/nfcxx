@@ -38,6 +38,7 @@ How the model of CUDA maps:
 | `NFCXX_VK_TRACE=1` | tells each launch before it runs and waits for it: the last one is the one that failed |
 | `NFCXX_VK_TRACE=2` | tells of a launch that is not done for 5 s; it does not wait, so the timing stays close to the usual one |
 | `NFCXX_VK_VALIDATE=1` | the Khronos validation layer |
+| `NFCXX_VK_ANY_SUBGROUP=1` | takes a device without subgroups of 32 too, such as Mesa's CPU device (lavapipe). A kernel with warp operations is refused there; the others give the right results |
 
 With either trace the calls that fail, the launches that are refused and the pipelines that take over 100 ms to compile are told too. The
 validation layer checks every device pointer with these settings (`VK_LAYER_SETTINGS_PATH` names the file):
