@@ -2,13 +2,15 @@
 
 `tools/axera/program_gen.py` puts several generated operations into one program, with no
 template. Between operations the data stays in on-chip memory as 16-bit codes, so only the
-first and last steps move float32 tensors, and the card is called once. There are three programs,
+first and last steps move float32 tensors, and the card is called once. There are four programs,
 each for one or three cores:
 
 - `attention`: `softmax(q @ k.T * scale) @ v` for any number of heads.
 - `mlp`: norm, linear, SiLU, gate, linear, norm and the residual.
 - `decoder_attention`: the attention half of a decoder layer. Norm, `qkv` projection, norms of q and k,
   rotary position, cache with grouped heads, mask, softmax, output projection, norm, residual.
+- `decoder_layer`: a whole layer of PLaMo 3, with the massive channel of the residual stream kept apart.
+  `tools/axera/plamo3/joined_layer.py` builds it from the checkpoint and checks it on the card.
 
 ## How it works
 
@@ -20,10 +22,16 @@ each for one or three cores:
 - Every core runs the same program. Private tensors lie in the core's third of the memory. Shared ones
   (`shared=True`) are computed by all cores together, and `meet` is the barrier before a core reads
   what another one wrote. `own` and `share_again` switch between the two.
-- `fetch` and `emit` move inputs and outputs of 16-bit codes (`build(u16=...)`) with copy engine 4 alone.
-  The key/value cache uses them: half the bytes of float32, and no work for the main engine.
-- Weights go through a ring at the top of each core's memory while the previous chunk is multiplied.
-- `into=` uses the memory of codes that are no longer needed.
+- `fetch` and `emit` move inputs and outputs of 16-bit codes (`build(codes=...)`) with copy engine 4 alone.
+- Weights go through a ring at the top of each core's memory while the previous segment is multiplied.
+- **The cache is stored as the matrix engines read it**, as byte planes (`cache_inputs`), so nothing is split
+  again on every pass. A position of k is one run of bytes in each plane, so new ones are appended. A position of
+  v is one byte in each column, so the last positions (up to 576) are codes that are split on each pass, and the
+  host moves them to the planes many at a time.
+- Query heads that share a cache head are computed as more rows of one product (up to 128), so the matrix
+  engines read that head once.
+- The massive channel is 0 in the residual stream and has an input, an output and grids of its own. The norms
+  add its square to the mean, and a projection adds its row of weights times the channel (`add_outer`).
 
 ## What the hardware needs
 
@@ -38,8 +46,14 @@ each for one or three cores:
   unused and turn a weight past the calibrated maximum negative.
 
 - **Weights arrive at 25 GB/s at most**, with any number of copy engines and any load size. A PLaMo 3 layer
-  has 76 MB of 8-bit weights, so it cannot take less than about 3.05 ms. Up to 64 rows cost little more
-  than one.
+  (24 heads, 10240 inner units) has 97 MB of 8-bit weights, so it cannot take less than about 3.9 ms.
+- **The offset word of tensors 7, 15, 23, ... cannot be read.** A program whose main engine loads or stores the
+  eighth input or output stopped the card (error `0x8030070C`), because each job first reads the tensor's 4-byte
+  `_offset`, and the last one in 32 bytes fails. All offsets are 0, and Pulsar2's large models read none, so
+  the first tensor's is read instead.
+- **The adder's offset has 32 bits.** With zero points far from the middle and an output step near half an
+  input's, it overflows and the sum saturates. Random data never showed it, real activations did.
+  `fit_sums` widens such grids, and `add` refuses them.
 
 ## Checks
 
@@ -64,28 +78,36 @@ With the cache as 16-bit codes and the overlapped `split`, 6 heads take 0.62 ms 
 1.15 ms on one (float32 cache: 0.82 and 1.34 ms). Pulsar2's model takes float32, so only the second pair
 compares with the table.
 
-`mlp` at the size of PLaMo 3 (2560 to 2 x 8192 to 2560, 63 MB of weights, three cores): 2.98 to 3.05 ms
-for one row and 3.12 ms for 32. Pulsar2 needs 3.06 to 3.37 and 3.09 to 3.23 ms, separate generated models
-4.85 and 5.10 ms. The result has the same bits as the separate models.
+`mlp` of 2560 to 2 x 8192 to 2560 units (63 MB of weights, three cores): 2.98 to 3.05 ms for one row and 3.12 ms
+for 32. Pulsar2 needs 3.06 to 3.37 and 3.09 to 3.23 ms, separate generated models 4.85 and 5.10 ms. The
+result has the same bits as the separate models.
 
-`decoder_attention` at the size of PLaMo 3 (width 2560, 16 heads of 128 on 4 cache heads, three cores),
-random weights. The error is against float64 with the weights rounded to 8 bits:
+`decoder_layer` at the size of PLaMo 3 on three cores, against the Pulsar2 layers in use (the least of several
+runs; the Pulsar2 layers have one slot less in the one-row case, and take the cache as float32):
 
-| rows | slots | time | error of `y` |
+| rows | slots | joined | Pulsar2 |
 | --- | --- | --- | --- |
-| 1 | 256 | 1.01 ms | |
-| 1 | 2048 | 1.70 to 1.78 ms | 0.05 % |
-| 32 | 256 | 1.17 ms | |
-| 32 | 2048 | 2.27 ms | 0.04 % |
+| 1 | 1024 | 4.81 ms | 5.23 ms |
+| 1 | 2048 | 4.85 ms | |
+| 32 | 1024 | 5.46 ms | 5.62 ms |
+| 32 | 2048 | 5.65 ms | 6.27 ms |
 
-There is no Pulsar2 build of the same block to compare with.
+Error of the hidden state against the float model, median over the last 32 rows of a held-out prompt, both
+calibrated on the same prompts:
+
+| layer | joined | Pulsar2 |
+| --- | --- | --- |
+| 0 | 0.97 % | 0.96 % |
+| 5 | 0.48 % | 0.52 % |
+| 17 | 0.52 % | 0.56 % |
+| 23 | 0.64 % | 0.68 % |
+
+One row can be much worse than the median: 6.6 % in layer 5. (An earlier version of this note took PLaMo 3
+for a model of 32 layers with 16 heads and 8192 inner units, and its Pulsar2 layers for 3.25 ms.)
 
 ## Not done
 
-- The two halves are not one program yet, nor is PLaMo's split of the massive channel. The sum of the
-  halves at 2048 slots, about 4.7 ms, is still more than the 3.25 ms per layer (104 ms per token) of the
-  Pulsar2 models in use.
-- The time grows with the slots, because every pass splits the whole cache into byte planes. A cache kept
-  as byte planes would not need it.
-- Shapes whose scores and weights do not fit a core's memory are refused (128 rows by 4096 slots, or 128
-  rows of `mlp` at the size of PLaMo 3). One head shared by several cores.
+- A runner that uses these layers: the host side of the cache layout, and several layers in one program.
+- 8-bit weights are at most a fifth away from the limit of the memory. 4-bit weights would halve it.
+- Shapes whose scores and weights do not fit a core's memory are refused (64 rows of a PLaMo 3 layer with 2048
+  slots). One head shared by several cores.

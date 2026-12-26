@@ -1,0 +1,1 @@
+- `tools/axera/program_gen.py`: a whole PLaMo 3 layer as one AX650 / AX8850 program with no template (`decoder_layer`, built from the checkpoint by `tools/axera/plamo3/joined_layer.py`). It takes 4.8 ms for one row and 5.5 ms for 32 at 1024 slots, against 5.2 and 5.6 ms of the Pulsar2 layers, with about the same error.
