@@ -1536,7 +1536,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
 
 /* (borrow-layout (struct "N") SIZE ALIGN (field "F" OFF TYPE)...): which bytes of a struct are fields, so a borrow of
    the whole struct does not require its padding initialized (docs/notes/pathb-borrowck.md, "Semantic struct layouts").
-   Printed at the end of the module for each struct a slot holds or points to, and for the structs among its fields. A
+   Printed at the end of the module for each struct a slot holds or points to or a function's result points to, and for the structs among its fields. A
    struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
    are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
@@ -10866,6 +10866,7 @@ static void ir_function(a_routine_ptr rout)
   fputs("\n  (ret ", nf_out);
   if (ir_is_memval(ret)) fputs("void", nf_out); /* the result goes through (sret ...) or the trailing pointer */
   else nf_put_unqualified_type(skip_typerefs(ret));
+  if (!ir_is_memval(ret)) ir_layout_note(ret); /* (a pointer that is only handed on: no slot has its type) */
   fputs(")\n  (params", nf_out);
   ir_buf_end(&hdr);
 

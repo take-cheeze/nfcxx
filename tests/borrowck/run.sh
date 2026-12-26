@@ -40,6 +40,9 @@ if $nfcxx -fborrowck "$cases/refused.cpp" "$cases/callee.cpp" -o "$tmp/refused" 
   grep -q 'borrow check partly checked: 1 of 1 functions' "$tmp/err" && ok "a call without a contract is a note and the program builds" \
     || { bad "call without a contract: no note"; cat "$tmp/err"; }
 else bad "call without a contract did not build"; cat "$tmp/err"; fi
+printf 'int g(int);\nint *h(int);\nint main(int c, char **) { return *h(g(c)); }\n' >"$tmp/apart.cpp"
+if ! $nfcxx -fborrowck -c "$tmp/apart.cpp" -o "$tmp/apart.o" 2>"$tmp/err"; then bad "calls that reach no local did not build"; cat "$tmp/err"
+elif grep -q 'partly checked' "$tmp/err"; then bad "calls that reach no local: a note"; cat "$tmp/err"; else ok "calls that reach no local leave the function checked whole"; fi
 if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/refused.o" 2>"$tmp/err" && grep -q 'borrow check not run (refused)' "$tmp/err"
 then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"
@@ -227,6 +230,8 @@ moved use-after-move a 21
 unique_scope use-after-free a 22
 unique_reset use-after-free a 23
 shared_temp use-after-free tmp 24
+second_round use-after-free p 25
+known_test use-after-free p 26
 LIST
 sort >"$tmp/dangling_values.want" <<'LIST'
 list_assigned inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 9

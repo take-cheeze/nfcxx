@@ -8184,8 +8184,9 @@ class LocalLifetime
       # (one function of a generated or a very large source would take longer than the rest of the build of its file)
       raise if @nodes.length > ASSUME_MAX_NODES
       @errors = @errors[0, kept]
-      @assumed ||= @no_contract ? "a call of #{@no_contract}, which has no contract" : e.message
-      assume_statement(x, state)
+      reason = @no_contract && e.message.include?('contracts') ? "a call of #{@no_contract}, which has no contract" : e.message
+      apart = assume_statement(x, state)
+      @assumed ||= reason unless apart
       return state
     end
     @leaks_seen && out ? leaks_after(x, out) : out
@@ -8260,8 +8261,11 @@ class LocalLifetime
     end
   end
 
-  # The statement X, which was refused, as opaque: its effects may have been applied in part.
+  # The statement X, which was refused, as opaque: its effects may have been applied in part. True for a call that can reach no
+  # local: it is given none's address, nor a pointer of unknown value, and none's was given away before. What it does changes
+  # nothing that is known of the function's locals, so the function is checked whole all the same.
   def assume_statement(x, state)
+    apart = false
     @creating_loan = @taking_address = @header_read = @bytes_unchecked = @uninit_refuses = false
     @elem_new = @own_range_loans = @copied_elems = @success_pending = nil
     call = call_in(x)
@@ -8274,6 +8278,7 @@ class LocalLifetime
       # No callee can use storage that is gone: a call given a pointer to it is an error whatever it does.
       values.each { |v| diagnostic('use-after-scope', base_origin(v)[6..-1]) if base_origin(v).start_with?('ended:') }
       roots = values.filter_map { |v| value_root(v) }.uniq
+      apart = %w[let set eval condition].include?(bh(x)) && values.all? { |v| v == 'external' } && state.keys_of('leak').empty?
       leak(roots, state)
       forget_leaked(state)
       # It may have made a new object where one was destroyed.
@@ -8289,10 +8294,12 @@ class LocalLifetime
       forget_leaked(state)
     when 'let', 'set'
       pointer = x.length == 4 ? bh(x[2]) == 'ptr' : (@register_types[x[1]] || []).any? { |t| bh(t) == 'ptr' }
-      state['value:' + x[1]] = pointer ? UNKNOWN_VAL : []
+      # (the result of a call that can reach no local points to none)
+      state['value:' + x[1]] = pointer ? (apart ? ['external'] : UNKNOWN_VAL) : []
       state.delete('sym:' + x[1]) if @track_syms
       leak_contents(x[-1], state) if pointer && !call
     end
+    apart
   end
 
   # A pointer of unknown value came of X: it may be any that the locals X reads hold.
@@ -12114,7 +12121,15 @@ class HeapWalk
     @owned_in = {} # a local vector of unique_ptrs => the numbers of the objects that were seen in its elements
     @flags = {}   # the offsets of a place's bool members, a std::optional's flag among them, that the walk knows
     @optionals = {}
+    @ints = {}     # a register's integer, where the walk knows it
+    @round = nil   # in first_rounds, the round
   end
+
+  # The rounds of a loop that first_rounds walks, at most, and the integer types it reckons with.
+  MAX_ROUNDS = 3
+  INT_TYPES = {'int' => false, 'long' => false, 'long_long' => false, 'unsigned_int' => true, 'unsigned_long' => true,
+               'unsigned_long_long' => true}.freeze
+  INT_LIMIT = 1 << 30
 
   # An iterator of a container that keeps each element in a node of its own holds one pointer, to the node; erasing it frees the node.
   NODE_ITERATORS = %w[St14_List_iteratorI St20_List_const_iteratorI St17_Rb_tree_iteratorI St23_Rb_tree_const_iteratorI
@@ -12373,6 +12388,7 @@ class HeapWalk
 
   # Forget the pointers of a place that overlap WIDTH bytes at OFF (all of them when OFF is nil).
   def forget(root, off, width, state)
+    state.delete('=' + root)
     flags = @flags[root]
     flags&.each { |o| state.delete('~' + root + ':' + o.to_s) if off.nil? || (o < off + width && off <= o) }
     list = @offs[root]
@@ -12434,13 +12450,18 @@ class HeapWalk
     state['!' + v[0]] = HeapUse::FREED
   end
 
+  # The number of a value that is new at REG: another one in each round of a loop that is walked round by round (first_rounds).
+  def new_number(reg)
+    @round ? reg + '~' + @round.to_s : reg
+  end
+
   # The value in the place AT, a new number when nothing is known of it.
   def read(at, reg, state, title = nil)
-    return [reg, 0] if at.nil?
+    return [new_number(reg), 0] if at.nil?
     v = kept(at, state)
     if v.nil?
-      v = [reg, 0]
-      @names[reg] = title if title
+      v = [new_number(reg), 0]
+      @names[v[0]] = title if title
       keep(at, v, state)
     end
     v
@@ -12558,6 +12579,8 @@ class HeapWalk
 
   # What a test tells of the pointer it tests, nil where the test cannot go that way.
   def assume(cond, holds, state)
+    known = cond.is_a?(String) ? @ints[cond] : nil
+    return (known != 0) == holds ? state : nil if known
     c = cond.is_a?(String) ? @conds[cond] : nil
     return state unless c
     v = c[0]
@@ -12575,6 +12598,7 @@ class HeapWalk
   end
 
   def loop_form(x, state)
+    first_rounds(x, state) if state && @round.nil? && state.any? { |k, _v| k.start_with?('=') }
     if state
       state = state.dup
       loop_writes(x, state)
@@ -12590,6 +12614,64 @@ class HeapWalk
     lasts = [nil] if lasts.empty?
     lasts.each { |last| sequence(step.drop(1), last && last.dup) } if step
     join_all(@breaks.pop)
+  end
+
+  # The first rounds of the loop X, one by one, from the state before it: `for (int i = 0; i < 2; i++)` with a delete in the first
+  # and a use in the second. A round counts only when it is known to run whole (each test on the way that could leave the loop is
+  # decided, and no jump is taken), so what is reported does happen where the loop is reached. The walk of the loop goes on after this
+  # as if nothing had been done, but for the errors.
+  def first_rounds(x, state)
+    body = x.find { |p| bh(p) == 'body' }
+    step = x.find { |p| bh(p) == 'step' }
+    return unless body
+    kept = [@returns, @jumps, @breaks, @continues, @loc, @regs, @conds, @ints]
+    good = @errors
+    state = state.dup
+    MAX_ROUNDS.times do |i|
+      @round = i
+      @errors = good.dup
+      @returns = []
+      @jumps = {}
+      @breaks = [[]]
+      @continues = [[]]
+      @regs = @regs.dup
+      @conds = @conds.dup
+      @ints = @ints.dup
+      state = sequence(body.drop(1), state)
+      state = sequence(step.drop(1), state) if state && step
+      break unless state && @returns.empty? && @jumps.empty? && @breaks[0].empty? && @continues[0].empty?
+      good = @errors
+    end
+    @round = nil
+    @errors = good
+    @returns, @jumps, @breaks, @continues, @loc, @regs, @conds, @ints = kept
+  end
+
+  # The integer that E is, nil when it is not known (or not small).
+  def int_value(e, state)
+    return @ints[e] if e.is_a?(String)
+    h = bh(e)
+    return nil unless h && e.length >= 3
+    if h == 'const' || h == 'load'
+      return nil unless INT_TYPES.key?(e[1])
+      return number(e[2]) if h == 'const'
+      a = address(e[2])
+      v = a && a[1] == 0 && !reachable?(a[0]) ? state['=' + a[0]] : nil
+      return v && v[1] == e[1] ? v[0] : nil
+    end
+    return nil unless e.length == 4 && INT_TYPES.key?(e[1])
+    a = int_value(e[2], state)
+    b = a && int_value(e[3], state)
+    return nil unless b
+    v = case h
+        when 'wadd' then a + b
+        when 'wsub' then a - b
+        when 'eq' then a == b ? 1 : 0
+        when 'ne' then a == b ? 0 : 1
+        when 'lt.s', 'lt.u' then a < b ? 1 : 0
+        when 'le.s', 'le.u' then a <= b ? 1 : 0
+        end
+    v && v < INT_LIMIT && v > (INT_TYPES[e[1]] ? -1 : -INT_LIMIT) ? v : nil
   end
 
   # The states after XS, one for each branch of an `if` that ends it, and for each jump to a label there.
@@ -12636,6 +12718,8 @@ class HeapWalk
     e = x[3]
     @conds.delete(reg)
     @regs.delete(reg)
+    known = @set[reg] ? nil : int_value(e, state)
+    known ? @ints[reg] = known : @ints.delete(reg)
     case bh(e)
     when 'load'
       through = address(e[2]) ? nil : value(e[2])
@@ -12689,6 +12773,10 @@ class HeapWalk
     element_use(x[2], state) if @points
     forget(a[0], a[1], ptr ? 8 : SIZES[x[1].is_a?(String) ? x[1] : ''] || 16, state) if a
     forget_reachable(state) if a.nil? || reachable?(a[0])
+    if a && a[1] == 0 && !reachable?(a[0]) && INT_TYPES.key?(x[1])
+      known = int_value(x[3], state)
+      state['=' + a[0]] = [known, x[1]] if known
+    end
     if @keyed && a && !ptr
       v = bh(x[3]) == 'const' ? ['#' + x[3][2].to_s, 0] : value(x[3])
       keep(a, v, state) if v && a[1]
@@ -12874,7 +12962,7 @@ class HeapWalk
     op = callee && owner_member(callee)
     return owner_call(op, args, reg, state) if op
     args.each { |a| @shared.delete(value(a)[0]) if value(a) } unless @shared.empty?
-    @regs[reg] = [reg, 0] if reg && ret
+    @regs[reg] = [new_number(reg), 0] if reg && ret
     known = callee && @owner.summary(callee)
     if known
       args.each_with_index do |a, i|
@@ -12933,7 +13021,7 @@ class HeapWalk
     end
     # (begin() puts the vector second, and emplace_back() gives a reference)
     at = place(args[1]) if bh(args[0]) == 'sret'
-    @regs[reg] = [reg, 0] if reg
+    @regs[reg] = [new_number(reg), 0] if reg
     if op == 'other'
       args.each { |a| @shared.delete(value(a)[0]) if value(a) } unless @shared.empty?
       forget_reachable(state)
@@ -12981,7 +13069,7 @@ class HeapWalk
     k = read(key, fresh[0], state)
     forget_reachable(state)
     keep(key, k, state) if key && !moved # (a key is not written)
-    @regs[reg] = [reg, 0] if reg && op == 'at'
+    @regs[reg] = [new_number(reg), 0] if reg && op == 'at'
     return unless map && map[1] == 0 && args.length == 2 && k[1] == 0
     @keys[k[0]] ||= 8 * @keys.length
     element = [map[0] + '=', @keys[k[0]]]
@@ -12990,7 +13078,7 @@ class HeapWalk
       state['!' + v[0]] = HeapUse::FREED if v
       forget(element[0], element[1], 8, state)
     elsif reg
-      v ||= [reg, 0]
+      v ||= [new_number(reg), 0]
       @names[v[0]] ||= title(args[0]) if title(args[0])
       @regs[reg] = v
       keep(element, v, state) unless reachable?(map[0])

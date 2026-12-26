@@ -4281,6 +4281,9 @@ the checker cannot follow does. Without it the function is refused. With it the 
 the rest of the function holds whatever the statement did:
 
 - The result is unknown. A pointer of unknown value is never an error to use.
+- A call that can reach no local (its arguments are scalars and pointers from outside the function, and no local's address was given away
+  before) changes nothing that is known here, so the function still counts as checked whole, and a pointer that it returns is outside
+  memory. That the callee frees what the caller's own caller holds is not seen, as before.
 - Every local that the arguments reach, through pointers stored in them too, is *leaked* (the state entry `leak:SLOT`). Code that is
   not checked may hold its address and write it at any later call, so its contents are forgotten then and after each later call or
   store to memory that is not a local's. A read of a leaked local is never `uninitialized`, nor is one of a copy of it.
@@ -4292,7 +4295,8 @@ the rest of the function holds whatever the statement did:
 The summaries (`--infer-summaries`) are inferred before this, with the strict rules: a function that is checked in part has no
 summary, so a call of it is opaque and no contract rests on an assumption. That also ends the cascades, a function refused because a
 callee was. A run that assumed anything prints `partly checked: N of M functions, the first for REASON` on standard error, and
-`partly checked: N of M functions not at all, the first NAME: REASON` where some are still refused. Its exit status is that of the errors
+`partly checked: N of M functions not at all, the first NAME: REASON` where some are still refused (`--per-function` lists them all, as
+`FNPARTLY`). Its exit status is that of the errors
 found (0 or 1), or 3 if no function could be checked; without the option nothing is assumed, and 0 means that every function was checked
 whole. A `volatile` local and one of more than 4096 bytes are not followed, neither their lifetime nor their initialization, and the rest of the function is
 checked (`without_large_slots`).
@@ -4450,7 +4454,12 @@ names it, and the front end wrote its `(decl ...)` at the first use, here on one
 
 Not reported: an iterator of a vector's `erase` or of `clear()`, a reference member that is copied from one object to another's
 (`std::tuple<const int &, int> t = std::forward_as_tuple(n + 1, 2)`), what an object's own destructor frees when a member function gave
-the pointer to it, a `delete` in one round of a loop whose next round uses the pointer, and a compound literal used after its block.
+the pointer to it, and a compound literal used after its block.
+
+**Rounds of a loop** (`HeapWalk#first_rounds`). The walk of heap memory knows small integer locals, and takes only the arm of a test that they
+decide. From the state before a loop it walks up to three rounds one by one, and goes on while each round is known to run whole: every test
+that could leave the loop is decided, with no jump taken. So `for (int i = 0; i < 2; i++) { n += *p; if (i == 0) delete p; }` is reported, and a
+loop whose length depends on a call or an argument is not walked this way. A new value gets another number in each round.
 
 ### What a vector's elements point to
 
