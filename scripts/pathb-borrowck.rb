@@ -8958,15 +8958,18 @@ class LocalLifetime
       succs[h] = (@nodes[last][1] + (@exc[last] || []).map(&:first)).uniq
     end
     out = []
+    @loops = false
     work = [header_rpo] # lists of blocks to order, the last first; a head alone is in place
     until work.empty?
       part = work.pop
       if part.length == 1
+        @loops = true if succs[part[0]].include?(part[0])
         out << part[0]
         next
       end
       # (the components come out last one first, as the stack needs them)
       components(part, succs).each do |c|
+        @loops = true if c.length > 1 || succs[c[0]].include?(c[0])
         if c.length > 1
           head = c.min_by { |h| pos[h] }
           work << c.reject { |h| h == head }.sort_by { |h| pos[h] } << [head]
@@ -9038,12 +9041,13 @@ class LocalLifetime
         (@nodes[id][1] + (@exc[id] || []).map(&:first)).each { |t| heads[t] = true if pos[t] && pos[t] <= pos[id] }
       end
     end
-    # The first sweep is in reverse postorder: the first statement that cannot be checked, which a report names, is the first in
-    # that order. From then on the first pending block in visit_order is the next.
+    # A report names the first statement that cannot be checked in one sweep in reverse postorder. So there is one, until such a
+    # statement is found; it solves a function without loops. Any other is solved from the start again, the first pending block in
+    # visit_order next: going on from the states of the sweep, which have something of every loop's first round only, takes longer.
     @visit_order ||= visit_order(header_rpo, blocks)
     rank = {}
     @visit_order.each_with_index { |h, i| rank[h] = i }
-    order = header_rpo
+    order = @loops && @assumed ? @visit_order : header_rpo
     at = 0
     flow = lambda do |succ, edge|
       edge = generalize_syms(edge, succ) if heads[succ]
@@ -9057,7 +9061,10 @@ class LocalLifetime
     end
     has_guards = !@guard_flags.empty?
     until pending.empty?
-      if at == order.length
+      if @loops && order.equal?(header_rpo) && (@assumed || at == order.length)
+        incoming = { @entry => initial_state }
+        pending = { @entry => true }
+        @joined_buckets = {}
         order = @visit_order
         at = 0
       end
