@@ -10,7 +10,7 @@
 extern "C" void conv(const int8_t *, const int8_t *, const int16_t *, int8_t *, int16_t w, int16_t h, int16_t line, int16_t surface,
                      int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy, int16_t left, int16_t top, int16_t ow,
                      int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max, int16_t step_row, int16_t corner,
-                     int16_t first_kernel, int16_t first_out, bool wide);
+                     int16_t first_kernel, int16_t first_out, bool wide, uint8_t slide);
 #else
 #include "Vhls_conv.h"
 #include "../hls/tb.h"
@@ -41,12 +41,14 @@ struct Layer {
     int first_kernel, first_out, first_atom; // where the operands, the output and the input begin
     bool depthwise, max;       // c == k; the maximum of the products and not their sum
     bool wide;                 // 8 kernels a step, for sums of at least 2
+    bool slide;                // a row of a depthwise kernel of 3x3 a step, for each column of the input
     int pixels() const { return 8 / c; }
     int line() const { return (image ? left + w + right : w) + line_gap; }
     int surface() const { return image ? -pixels() : h * line() + surface_gap; }
     int feature_atoms() const { return image ? h * line() : surface() * ((c + 7) / 8); }
     int corner() const { return first_atom - (top * line()) - (image ? 1 - kw : left); }
-    int columns() const { return image ? 1 : kw; }
+    int columns() const { return image || slide ? 1 : kw; }
+    int sums() const { return slide ? (ow() - 1) * sx + 3 : ow(); } // of a line
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
     int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : (c + 7) / 8; }
@@ -56,7 +58,7 @@ struct Layer {
     // Of 8 bytes, for each step of a group's kernels. With 4 kernels at a time a row has 8, and without wide the last 4 are not used.
     int slots(int group) const { return KERNELS == 4 ? (wide ? 8 : in_group(group) * 2) : in_group(group); }
     int kernel_of(int group, int slot) const { return KERNELS != 4 || wide ? slot : (slot - group) % 8 < 4 ? group + (slot - group) / 8 * 4 + (slot - group) % 8 : -1; }
-    long steps() const { return (long)kernels() / at_once() * ow() * oh() * columns() * kh * atoms(); }
+    long steps() const { return (long)kernels() / at_once() * sums() * oh() * columns() * kh * atoms(); }
     bool fits() const {
         return left + w + right >= kw && top + h + bottom >= kh && (first_atom + feature_atoms()) * 8 <= (int)sizeof feature &&
                columns() * kh * atoms() * (kernels() / at_once()) * ROW + weight_row * ROW <= (int)sizeof weight && first_out + ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
@@ -64,7 +66,7 @@ struct Layer {
                steps() <= 40000;
     }
 };
-static long seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu, cases, wide_cases, wide8_cases, total_steps, total_cycles, total_macs;
+static long seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu, cases, wide_cases, wide8_cases, slide_cases, total_steps, total_cycles, total_macs;
 static long overhead = -1;
 
 // v / 2**n to nearest, halves away from zero.
@@ -84,9 +86,9 @@ static int64_t limit(int64_t v, int64_t low, int64_t high, long &below, long &ab
 static long call(const Layer &l) {
 #ifdef NATIVE
     conv(feature, weight, operand, out, l.image ? l.left + l.w + l.right : l.w, l.h, l.line(), l.surface(), l.atoms(), l.kernels(),
-         l.columns(), l.kh, l.sx, l.sy, l.image ? 1 - l.kw : l.left, l.top,
-         l.ow(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu, l.weight_row, l.depthwise, l.max,
-         l.line() * l.sy, l.corner(), l.first_kernel, l.first_out, l.wide);
+         l.columns(), l.kh, l.slide ? 1 : l.sx, l.sy, l.image ? 1 - l.kw : l.left, l.top,
+         l.sums(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu, l.weight_row, l.depthwise, l.max,
+         l.line() * l.sy, l.corner(), l.first_kernel, l.first_out, l.wide, l.slide ? l.sx : 0);
     return l.steps() + l.wide;
 #else
     static Vhls_conv dut;
@@ -94,10 +96,11 @@ static long call(const Layer &l) {
     if (!started) reset(dut), started = true;
     dut.i_w = l.image ? l.left + l.w + l.right : l.w, dut.i_h = l.h, dut.i_atoms = l.atoms(), dut.i_kernels = l.kernels(), dut.i_kw = l.columns(), dut.i_kh = l.kh;
     dut.i_line = l.line(), dut.i_surface = l.surface(), dut.i_out_surface = l.ow() * l.oh();
-    dut.i_sx = l.sx, dut.i_sy = l.sy, dut.i_left = l.image ? 1 - l.kw : l.left, dut.i_top = l.top, dut.i_ow = l.ow(), dut.i_oh = l.oh();
+    dut.i_sx = l.slide ? 1 : l.sx, dut.i_sy = l.sy, dut.i_left = l.image ? 1 - l.kw : l.left, dut.i_top = l.top, dut.i_ow = l.sums(), dut.i_oh = l.oh();
     dut.i_pad = l.pad, dut.i_clip = l.clip, dut.i_bias_shift = l.bias_shift, dut.i_shift = l.shift, dut.i_relu = l.relu, dut.i_weight_row = l.weight_row;
     dut.i_depthwise = l.depthwise, dut.i_max = l.max, dut.i_step_row = l.line() * l.sy, dut.i_corner = l.corner();
     dut.i_first_kernel = l.first_kernel, dut.i_first_out = l.first_out, dut.i_wide = l.wide;
+    dut.i_slide = l.slide ? l.sx : 0;
     const long cycles = run(dut, [&] {
         const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * ROW, p = dut.o_operand_addr * 2 * KERNELS;
         for (int n = 0; n < KERNELS; n++)
@@ -144,12 +147,12 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
                 for (int s = 0; s < l.columns(); s++)
                     for (int slot = group; slot < group + l.slots(group); slot++)
                         for (int b = 0; b < 8; b++) {
-                            const bool packed = l.wide && l.depthwise; // the group's 8 weights of this step in the first slot
-                            const int k = packed ? group + b : l.kernel_of(group, slot);
+                            const bool own = l.wide && l.depthwise; // a kernel's weights of this step begin its slot, the last column first
+                            const int k = l.kernel_of(group, slot);
                             const int c = l.image ? l.c - 1 - (7 - b) % l.c : a * 8 + b, back = (7 - b) / l.c;
-                            const int column = l.image ? l.kw - 1 - a * l.pixels() - back : s;
-                            const bool there = k >= 0 && k < l.k && (l.image ? back < l.pixels() && column >= 0 : packed ? slot == group : l.depthwise ? b == k % 8 : c < l.c);
-                            if (k < 0 || (packed && slot > group)) p++; // junk, it is not read
+                            const int column = l.image ? l.kw - 1 - a * l.pixels() - back : l.slide ? 2 - b : s;
+                            const bool there = k >= 0 && k < l.k && (l.image ? back < l.pixels() && column >= 0 : own ? b < (l.slide ? 3 : 1) : l.depthwise ? b == k % 8 : c < l.c);
+                            if (k < 0) p++; // junk, it is not read
                             else *p++ = there ? wt[((k * l.c + (l.depthwise ? k : c)) * l.kh + r) * l.kw + column] : 0;
                         }
     for (int k = 0; k < l.k; k++) operand[2 * (l.first_kernel + k)] = bias[k], operand[2 * (l.first_kernel + k) + 1] = scale[k];
@@ -189,7 +192,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     }
     if (overhead < 0) overhead = cycles - l.steps() - l.wide;
     if (cycles - l.steps() - l.wide != overhead) std::printf("FAIL: %ld cycles for %ld steps\n", cycles, l.steps()), std::exit(1);
-    cases++, wide_cases += l.wide && l.depthwise, wide8_cases += l.wide && !l.depthwise, total_steps += l.steps(), total_cycles += cycles, total_macs += (long)l.k * ow * oh * l.kw * l.kh * (l.depthwise ? 1 : l.c);
+    cases++, slide_cases += l.slide, wide_cases += l.wide && l.depthwise && !l.slide, wide8_cases += l.wide && !l.depthwise, total_steps += l.steps(), total_cycles += cycles, total_macs += (long)l.k * ow * oh * l.kw * l.kh * (l.depthwise ? 1 : l.c);
 }
 
 int main(int argc, char **argv) {
@@ -212,6 +215,8 @@ int main(int argc, char **argv) {
         const int small = pick(0, 1);
         const bool image = pick(0, 3) == 0;
         Layer l{pick(1, 12), pick(1, 12), pick(1, image ? 4 : small ? 8 : 40), pick(1, small ? 8 : 24), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
+        const bool three = KERNELS == 4 && !image && pick(0, 3) == 0;
+        if (three) l.kw = l.kh = 3;
         l.left = pick(0, l.kw - 1), l.right = pick(0, l.kw - 1), l.top = pick(0, l.kh - 1), l.bottom = pick(0, l.kh - 1);
         l.pad = pick(0, 1) ? 0 : pick(-128, 127);
         l.clip = pick(0, 1) ? 0 : pick(0, 20), l.bias_shift = pick(0, 1) ? 0 : pick(0, 2) ? pick(0, 16) : 16;
@@ -219,13 +224,14 @@ int main(int argc, char **argv) {
         l.line_gap = pick(0, 2) ? 0 : pick(0, 5), l.surface_gap = pick(0, 2) ? 0 : pick(0, 9);
         l.weight_row = pick(0, 2) ? 0 : pick(1, 500), l.image = image;
         if (!image && pick(0, 3) == 0) l.depthwise = true, l.k = l.c, l.max = pick(0, 1), l.wide = true;
-        l.wide = KERNELS == 4 && !image && l.atoms() * l.kw * l.kh > 1 && (l.wide ? pick(0, 3) : pick(0, 1));
+        l.wide = KERNELS == 4 && l.atoms() * l.columns() * l.kh > 1 && (l.wide ? pick(0, 3) : pick(0, 1));
+        if (three && pick(0, 1)) l.depthwise = l.wide = l.slide = true, l.max = false, l.k = l.c;
         l.first_kernel = pick(0, 2) ? 0 : pick(1, 5) * 8, l.first_out = pick(0, 2) ? 0 : pick(1, 256) * 8, l.first_atom = pick(0, 2) ? 0 : pick(1, 256);
         if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
     }
     for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})
         if (n < 100) std::puts("FAIL: a case of the arithmetic that hardly came up"), std::exit(1);
-    if (KERNELS == 4 && (wide_cases < 100 || wide8_cases < 100)) std::puts("FAIL: too few layers with 8 kernels a step"), std::exit(1);
+    if (KERNELS == 4 && (wide_cases < 100 || wide8_cases < 100 || slide_cases < 100)) std::puts("FAIL: too few layers with 8 kernels a step"), std::exit(1);
     std::printf("ok: %ld layers, %ld MACs in %ld cycles, %.2f a cycle (%d at most; %ld cycles more than steps in each)\n", cases,
                 total_macs, total_cycles, (double)total_macs / total_cycles, KERNELS == 4 ? 64 : 8 * KERNELS, overhead);
 }

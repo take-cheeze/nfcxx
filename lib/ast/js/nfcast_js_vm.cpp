@@ -35,8 +35,8 @@ int StateImpl::new_realm() {
   KeepRealm keep(*this);
   if (realms.empty()) {  // from here on every call goes the way that looks at the realm
     realms.emplace_back(new Intrinsics);
-    for (GcObj* o = heap; o; o = o->next)
-      if (o->gk == G_CODE) {
+    for (std::size_t i = 0; i < nobjs; i++)
+      if (GcObj* o = heap[i]; o->gk == G_CODE) {
         static_cast<FuncProto*>(o)->plain = false;
         static_cast<FuncProto*>(o)->direct = nullptr;  // aot_call too
       }
@@ -3154,11 +3154,10 @@ State::State() : I(new StateImpl(*this)) {
 State::~State() {
   I->free_modules();
   I->atoms.clear();
-  for (GcObj* o = I->heap; o;) {
-    GcObj* next = o->next;
+  while (I->nobjs) {
+    GcObj* o = I->heap[--I->nobjs];
     if (o->gk == G_STR) static_cast<Str*>(o)->atom = false;
     I->free_obj(o);
-    o = next;
   }
   I->regex_cache_clear();
   delete[] I->stack;
