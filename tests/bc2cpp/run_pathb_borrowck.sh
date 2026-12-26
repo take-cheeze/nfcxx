@@ -58,7 +58,7 @@ world_cases() {
         echo "--effects $eff $ir"
       done
     done
-     with, with what became of each function; then with kept results, which each side
+    # The options that the driver runs it with, with what became of each function; then with kept results, which each side
     # writes, reads again and must leave the same files of ({scratch}: compiled_run.rb); then with several processes. To read all
     # the effects files takes longer than most programs: the programs that use the library's have them all.
     flags="--infer-loan-ends --infer-summaries --assume-calls --lenient-init --heap-use --emitted-only --per-function"
