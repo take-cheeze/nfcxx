@@ -36,15 +36,17 @@ def test_fixture_covers_the_range():
             assert e["name"] in equal  # the model is Pulsar2's
         if op == "softmax" and rows == cores == 1:
             assert e["name"] in equal
-    assert len(NATIVES) == 60 and len(equal) == 29
+    assert len(NATIVES) == 98 and len(equal) == 35
     ops = {ns.parse_name(e["name"])[0] for e in NATIVES}
-    assert ops == {"rms", "add", "mul", "softmax"}
+    assert ops == {"rms", "add", "mul", "softmax", "split", "silu", "gate"}
 
 
 @pytest.mark.parametrize("e", NATIVES, ids=lambda e: e["name"])
 def test_generated_model_against_the_native_build(e):
     one = e["name"].startswith(("rms", "softmax"))
     kw = {} if one else {"order": tuple(e["order"])}
+    if "segments" in e:
+        kw["segments"] = e["segments"]
     if e["match"] == "equal":
         kw["slot_table"] = e["slot_table"]
     got = ns.describe(ns.generated(e["name"], e["cal"], **kw))
@@ -62,14 +64,15 @@ def f32(v: int) -> float:
 class Machine:
     """Engines, memory and IO of one run."""
 
-    def __init__(self, qs, par: bytes, inputs: list, out_bytes: int, cores: int):
+    def __init__(self, qs, par: bytes, inputs: list, out_bytes, cores: int):
         self.qs, self.par, self.cores = qs, np.frombuffer(par, np.uint8), cores
         self.mem = np.random.default_rng(1).integers(
             0, 256, lg.MEMORY[cores] + lg.SCRATCH_BYTES, dtype=np.uint8
         )  # nothing may depend on what the memory held
         self.io = [np.frombuffer(x.tobytes(), np.uint8) for x in inputs]
-        self.io.append(np.full(out_bytes, 0x7F, np.uint8))
-        self.written = np.zeros(out_bytes, int)
+        sizes = np.atleast_1d(out_bytes)
+        self.io += [np.full(n, 0x7F, np.uint8) for n in sizes]
+        self.n_in, self.written = len(inputs), [np.zeros(n, int) for n in sizes]
 
     def view(self, slot: int, at: int, seen: dict) -> tuple[np.ndarray, int]:
         n = len(self.io)
@@ -107,6 +110,16 @@ class Machine:
             assert r[0x9B0] == r[0xB60] == ng.r16(n) - 1
             v = x * word(0x2C0) + c * word(0x620) + offset
             data = np.floor(v / 2**15 + 0.5)
+        elif r[0x1BE0] == 0x88:  # a table of 16 segments of 16 intervals
+            assert (r[0xC00], r[0xC10], core, ctl) == (0x54, 0x8100, 0, 0x100101)
+            assert r[0x1FE0] == r[0x1FF0] == r[0x1D50] == -(-size // 32) - 1
+            x = self.read(0, a, size, [more], r, "<u2")
+            values = [
+                r[0x1050 + 16 * i] >> s & 0xFFFF for i in range(128) for s in (0, 16)
+            ]
+            starts = [r[0x1960 + 16 * i] >> 16 for i in range(16)]
+            scales = [r[0x1860 + 16 * i] for i in range(16)]
+            data = ng.simulate_table(x, (values + [r[0x1850]], starts, scales))
         elif core in (0x16D224, 0x16D100):
             assert (ctl, r[0x4E0]) == (0x100501, 2 * (r[0xBF0] + 1) - 1)
             assert (r[0x500], r[0x510], r[0x550]) == (a, *more)
@@ -134,8 +147,11 @@ class Machine:
             b = b.astype(float)
             if core == 0x145100:
                 each = (size // 2) // b.shape[1]
-                assert ng.r16(each) - 1 == r[0xAD0] & 0x3FFFF
-                assert b.shape[1] - 1 == r[0xAD0] >> 18
+                if r[0xA50]:  # one divisor for a whole row
+                    assert ng.r16(each) - 1 == r[0xAD0] & 0x3FFFF
+                    assert b.shape[1] - 1 == r[0xAD0] >> 18
+                else:
+                    assert each == 1  # 0xad0 keeps its value, as in native builds
                 with np.errstate(divide="ignore", invalid="ignore"):
                     data = x / np.repeat(b, each, 1) * f32(r[0xF50]) + r[0x1B10]
                 data = np.nan_to_num(data, nan=r[0x1B10])
@@ -166,6 +182,11 @@ class Machine:
             data = np.clip(np.rint(data), 0, 65535)
         if data.dtype != np.uint8:
             data = np.ascontiguousarray(data.astype(out_type)).view(np.uint8)
+        # a DEQUANT leaves two registers that the next job must not inherit
+        dequant = out_type == "<f4"
+        assert r[0x7C0] == (0x600 if dequant else 0)
+        if core in (0x144180, 0x145100):
+            assert r[0x1B50] == 4
         self.store(r[0x720], r[0x730], data, r[0x740], r[0x780], r)
         assert data.shape[1] == r[0x710] + 1
 
@@ -177,7 +198,7 @@ class Machine:
             assert to + len(row) <= len(buf), "write outside the buffer"
             buf[to : to + len(row)] = row
             if slot:
-                self.written[to : to + len(row)] += 1
+                self.written[(slot - 1) // 2 - self.n_in][to : to + len(row)] += 1
 
     def copy_job(self, r: dict, kind: int) -> None:
         if kind == 1 and r[0x4D0] == 0x1000210:
@@ -220,8 +241,10 @@ class Machine:
             else:
                 break
         assert all(p == len(q) for p, q in zip(pos, self.qs)), "deadlock"
-        assert (self.written == 1).all(), "an output byte is not written exactly once"
-        return self.io[-1].view("<f4")
+        once = all((w == 1).all() for w in self.written)
+        assert once, "an output byte is not written exactly once"
+        outs = [o.view("<f4") for o in self.io[self.n_in :]]
+        return outs[0] if len(outs) == 1 else outs
 
 
 def orders(cores: int, seed: int):
@@ -258,6 +281,88 @@ def test_queues_compute_the_norm(rows, k, scaled, cores):
         assert (np.abs(got - want) / step <= slack).all()
 
 
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize(
+    "rows, k",
+    [(1, 2), (1, 511), (3, 777), (5, 100), (16, 2559), (17, 9), (64, 2559), (300, 20)],
+)
+def test_queues_compute_the_split_norm(rows, k, cores):
+    rng = np.random.default_rng(rows * 7 + k)
+    a = (rng.uniform(-1, 0.7, (rows, k)) * rng.uniform(0.5, 2, (rows, 1))).astype("f4")
+    c = rng.uniform(-9, 3, (rows, 1)).astype(np.float32)
+    g, g_c, eps = rng.uniform(-0.5, 1.5, k).astype(np.float32), 2.85, 1e-3
+    cal = ng.calibrate_split(a, c, g, g_c, eps)
+    r = np.sqrt(((a.astype(float) ** 2).sum(-1) + c[:, 0] ** 2) / (k + 1) + eps)[
+        :, None
+    ]
+    float_y, float_c = a / r * g, c / r * g_c
+    want_c, want = ng.simulate(a, g, eps, cal, c)
+    const = ng.rms_params(g, eps, cal, k)
+    for slots, order in zip([(0, 1), (1, 0), (0, 1)], orders(cores, k)):
+        qs, words = ng.rms_queues(
+            k, True, cal, len(const), rows, cores, split=True, slots=slots
+        )
+        ins = [a, c] if slots == (0, 1) else [c, a]
+        out = [4 * rows, 4 * rows * k]
+        got_c, got = Machine(qs, ng.io_words(const, words), ins, out, cores).run(order)
+        for v, sim, ref, s, s_in, f in (
+            (got_c.reshape(c.shape), want_c, float_c, cal["yc"][0], cal["c"][0], g_c),
+            (got.reshape(a.shape), want, float_y, cal["y"][0], cal["a"][0], 1.5),
+        ):
+            # what one step of the input, the root and the variance move
+            slack = 1.5 + 1.1 * s_in * f / r / s
+            slack = slack + np.abs(ref) / s * (cal["rt"][0] / r + cal["var"][0] / r**2)
+            assert (np.abs(v - sim) / s <= slack).all()
+            assert (np.abs(v - ref) / s <= 2 * slack).all()
+
+
+@pytest.mark.parametrize(
+    "op, n, cores",
+    [("Silu", 512, 1), ("Silu", 9, 3), ("Gate", 777, 1)]
+    + [("Silu", 200000, 3), ("Gate", 65537, 1), ("Gate", 200001, 3), ("Mul", 200001, 3)]
+    + [("Add", 200000, 3), ("Add", 4097, 3), ("Gate", 655360, 3)],
+)
+def test_queues_compute_the_gate(op, n, cores):
+    rng = np.random.default_rng(n)
+    a = rng.uniform(-9, 7, n).astype(np.float32)
+    b = rng.uniform(-2, 3, n).astype(np.float32)
+    act = ng.silu(a)
+    y = {
+        "Silu": act,
+        "Gate": act * b,
+        "Mul": a.astype(float) * b,
+        "Add": a.astype(float) + b,
+    }[op]
+    cal = {"a": a, "b": b, "y": y} | ({"act": act} if op == "Gate" else {})
+    cal = {t: ng.minmax16(v) for t, v in cal.items()}
+    const = ng.add_words(*(cal[t][0] for t in "aby")) if op == "Add" else b""
+    qs, words = ng.flat_queues(op, n, cal, len(const), cores=cores)
+    ins = [a] if op == "Silu" else [a, b]
+    for order in orders(cores, n):
+        got = Machine(qs, ng.io_words(const, words), ins, 4 * n, cores).run(order)
+        # one step of a or of the table's interpolation, times b
+        assert np.abs(got - y).max() / cal["y"][0] < 6
+
+
+@pytest.mark.parametrize(
+    "lo, hi", [(-0.2, 0.1), (-1, 0.8), (-10, 8), (-60, 55), (-9, -2)]
+)
+def test_silu_table_is_close_on_every_code(lo, hi):
+    a = ng.minmax16(np.array([lo, hi]))
+    x = (np.arange(65536) - a[1]) * a[0]
+    y = ng.minmax16(ng.silu(x))
+    exact = np.clip(ng.silu(x) / y[0] + y[1], 0, 65535)
+    tab = ng.silu_table({"a": a, "act": y})
+    values, starts, scales = tab
+    assert len(values) == 257 and starts[0] == 0 and starts == sorted(starts)
+    assert all(16 <= q <= 65535 for q in scales)
+    # no segment is read past its 16th interval
+    used = [(b, q) for b, q in zip(starts, scales) if b < 65535]
+    for (b, q), end in zip(used, [b for b, _ in used[1:]] + [65536]):
+        assert (end - 1 - b) * q <= 16 << 16
+    assert np.abs(ng.simulate_table(np.arange(65536), tab) - exact).max() < 6
+
+
 @pytest.mark.parametrize("op", ["Add", "Mul"])
 @pytest.mark.parametrize("n", [1, 9, 512, 777, 65536, 65537, 200000])
 def test_queues_compute_add_and_mul(op, n):
@@ -269,7 +374,7 @@ def test_queues_compute_add_and_mul(op, n):
     y = a.astype(float) * b if op == "Mul" else a.astype(float) + b
     cal = {t: ng.minmax16(v) for t, v in {"a": a, "b": b, "y": y}.items()}
     const = ng.add_words(*(cal[t][0] for t in "aby")) if op == "Add" else b""
-    qs, words = ng.binary_queues(op, n, cal, len(const))
+    qs, words = ng.flat_queues(op, n, cal, len(const))
     for order in orders(1, n):
         got = Machine(qs, ng.io_words(const, words), [a, b], 4 * n, 1).run(order)
         assert np.abs(got - y).max() / cal["y"][0] < 3.5
@@ -342,6 +447,20 @@ def test_the_unit_rules_hold():
                 state[reg] = val
 
 
+def test_split_norm_refuses_what_it_cannot_express():
+    rng = np.random.default_rng(0)
+    a, c, g = rng.normal(size=(2, 8)), rng.normal(size=(2, 1)), np.ones(8)
+    cal = ng.calibrate_split(a, c, g, 2.0, 1e-3)
+    ng.split_model(8, g, 2.0, 1e-3, cal, 2)
+    with pytest.raises(ValueError, match="positive"):
+        ng.split_model(8, g, -2.0, 1e-3, cal, 2)
+    # the factor of c is only in yc's scale, so the two must agree
+    with pytest.raises(ValueError, match="yc's scale"):
+        ng.split_model(8, g, 3.0, 1e-3, cal, 2)
+    with pytest.raises(ValueError, match="cores"):
+        ng.flat_model("Silu", [1, 8], {}, cores=2)
+
+
 def test_out_of_range_is_refused():
     x = np.ones((2, 8), np.float32)
     cal = ng.calibrate(x, None, 1e-3)
@@ -359,6 +478,6 @@ def test_out_of_range_is_refused():
     with pytest.raises(ValueError, match="expected g"):
         ng.rms_model(8, np.ones(7), 1e-3, cal)
     with pytest.raises(ValueError, match="unknown op"):
-        ng.binary_model("Div", [1, 8], cal)
+        ng.flat_model("Div", [1, 8], cal)
     with pytest.raises(ValueError, match="output scale"):
         ng.add_words(1.0, 0.1, 0.4)
