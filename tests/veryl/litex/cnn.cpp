@@ -42,7 +42,7 @@ static const int DEPTH = sizeof net / sizeof *net;
 #ifndef PAIRS
 #define PAIRS 1
 #endif
-static const bool KEPT = WEIGHT_BYTES <= WEIGHTS; // all the weights fit into the module at once
+static const bool KEPT = WEIGHT_BYTES <= WEIGHTS && !NET_SMALL; // all the weights fit into the module at once
 // The output of layer i - 1, at the SDRAM's end; the first image for 0.
 static int8_t *cube(int i) {
     if (i == 0) return (int8_t *)images;
@@ -167,7 +167,7 @@ void hellocpp(void) {
         printf("cnn: layer %d: %lu cycles, %lu of them computing; %ld products\n", i, (unsigned long)(cycles[i] / IMAGES / PASSES),
                (unsigned long)(steps[i] / IMAGES / PASSES), net[i].l.macs());
     printf("cnn: %lu cycles an image; %d runs, %d pairs of layers in turns, %ld products\n", (unsigned long)(all / IMAGES / PASSES), count, pairs_made, products);
-    if (products <= CPU_PRODUCTS) { // the first image on the CPU
+    if (products <= CPU_PRODUCTS && !NET_SMALL) { // the first image on the CPU
         uart_sync();
         const uint32_t t = now();
         for (int i = 0; i < DEPTH; i++)

@@ -98,7 +98,8 @@ for kernel in kernels:
     how, _, path = kernel.rpartition(":")
     name = os.path.basename(path).removesuffix(".veryl")
     added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
-                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name), into=into.get(name)))
+                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name), into=into.get(name),
+                            nibbles={"conv": "weight"}.get(name) if into else None))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":

@@ -351,6 +351,27 @@ It takes 6,806,814 cycles for the network in simulation and 6,805,187 on the boa
 It is driver only again. `PAIRS=0` takes neither this nor the turns. `relay.cpp` goes through the runs of 300 random pairs of this kind too, half of them with the output over
 the input, and three more changed versions have to fail. 12 of the 24 pairs that follow the 60 layers of `layers.h` with 4 kernels at a time are such ones.
 
+### Weights of 4 bits for the last layer
+
+The last layer of MobileNetV2 has 1280 x 1000 weights and uses each once: 320,000 words, a cycle each at best, for 21,875 cycles of computing. No order of the runs
+helps there, only fewer bytes. With `Layer::small` (4 kernels at a time) the weights are of 4 bits in the SDRAM, and the copier makes two bytes' worth of each byte, 64 bits
+of the weights' memory a cycle instead of 32 (`nibbles` in `scripts/veryl_litex.py`). The module sees bytes as before.
+
+A network stays an ordinary int8 one in ONNX: `scripts/onnx-nvdla.rb` stores a layer so if all its weights are from -8 to 7, unless it is depthwise. `narrow_last()` in
+`quantize.py` makes them so for a last Gemm: the scale of each kernel with the least change of its weights, GPTQ, and a bias that keeps the outputs' means, with the
+100 images that onnxsim calibrates with (`mobilenet.py ... narrow`). Such a layer takes no part in turns, line by line or relays, so for others it need not pay.
+
+| MobileNetV2 | weights of 8 bits | last layer 4 bits |
+| --- | --- | --- |
+| the last layer, in simulation | 343,510 | 178,245 |
+| the network, in simulation | 6,806,814 | 6,641,613 |
+| the network, on the board | 6,805,187 | 6,640,037 |
+| right of 2825 images, onnxruntime | 2225 | 2225 |
+
+The same answer for 2783 of the 2825; 15 were right only with 8 bits and 15 only with 4. On the board that is 110.7 ms at 60 MHz, 8 images 25 times on each of two
+builds (seeds 1 and 4), all outputs exact, and the 60 layers and the 24 pairs on three (seed 5 too). ResNet-8, whose weights stay of 8 bits, takes 253,476 cycles.
+The SoC has 16,980 LUTs with this and seed 3, 64 more than without. Of seeds 1 to 5 all but 3 reach 60 MHz by the analyser (61.3, 61.2, 57.2, 60.2, 60.9), so `run.sh` takes 1 now.
+
 ## An image as the input
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -560,10 +581,11 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | a 1x1 layer and the depthwise one behind it in turns | 7,078,468 |
 | groups of kernels relieve one another | 6,902,276 |
 | a depthwise layer and the 1x1 one behind it line by line | 6,805,187 |
+| the last layer's weights of 4 bits | 6,640,037 |
 
-The last is 113 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+The last is 111 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
 of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.4 million words
-are loaded and 0.8 stored, of which the last layer's weights are 0.32. 64 products in every cycle
+are loaded and 0.8 stored, before the last layer's weights went from 0.32 to 0.16. 64 products in every cycle
 would be 4.7 million. ResNet-8 takes 253,614 cycles, 4.2 ms, and the digit network 10,153, 0.17 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:

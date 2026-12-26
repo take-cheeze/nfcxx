@@ -23,6 +23,9 @@ struct Layer {
     bool sum;
     // All kernels have the same weights, as a pooling has (depthwise, of 1): a part's are those of the first, which alone are loaded.
     bool pool;
+    // With KERNELS 4: the weights are of 4 bits in the SDRAM, two in a byte with the first in its low half, and the copier makes bytes of them.
+    bool small;
+    int packed(int bytes) const { return small ? bytes / 2 : bytes; } // of the weights' in the module's memory, those in the SDRAM
     bool shared() const { return pool && depthwise && k % 8 == 0; }
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
@@ -146,7 +149,7 @@ template <typename To> long legs(const Layer &l, const Relay &p, To to) {
 }
 inline Relay relay(const Layer &l) {
     Relay best;
-    if (KERNELS != 4 || l.depthwise || l.image || !l.wide() || l.kw != 1 || l.kh != 1 || l.sx != 1 || l.sy != 1 || l.left || l.right || l.top || l.bottom) return best;
+    if (KERNELS != 4 || l.small || l.depthwise || l.image || !l.wide() || l.kw != 1 || l.kh != 1 || l.sx != 1 || l.sy != 1 || l.left || l.right || l.top || l.bottom) return best;
     Relay p;
     p.lines = FEATURES / 2 / l.line_bytes(8), p.slots = WEIGHTS / (8 * l.kernel_bytes());
     if (p.lines > OUTS / 2 / (l.w * 8)) p.lines = OUTS / 2 / (l.w * 8);
@@ -190,7 +193,7 @@ inline Plan plan(const Layer &l) {
     for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 5; mode++) {
         const bool apart = mode == 4, half = mode == 0 || apart, overlap = mode < 2 || apart; // apart: weights_wait
         const long parts = (l.k + k - 1) / k;
-        const long weights = (l.shared() ? k : l.kernels()) * l.kernel_bytes() / 4;
+        const long weights = l.packed((l.shared() ? k : l.kernels()) * l.kernel_bytes()) / 4;
         if (apart && (resident || parts == 1)) continue;
         if (overlap && !apart && parts > 1 && (k > OPERANDS / 4 || (!resident && k * l.kernel_bytes() > WEIGHTS / 2))) continue;
         const int in_lines = (half ? FEATURES / 2 : FEATURES) / l.line_bytes(k);
@@ -242,7 +245,7 @@ struct Pair {
 };
 inline Pair pair(const Layer &a, const Layer &b) {
     Pair p;
-    if (KERNELS != 4 || a.depthwise || a.image || a.kw != 1 || a.kh != 1 || a.sx != 1 || a.sy != 1 || a.left || a.right || a.top || a.bottom) return p;
+    if (KERNELS != 4 || a.small || b.small || a.depthwise || a.image || a.kw != 1 || a.kh != 1 || a.sx != 1 || a.sy != 1 || a.left || a.right || a.top || a.bottom) return p;
     if (!b.depthwise || b.sum || b.pool || b.image || b.c != a.k || b.w != a.w || b.h != a.h) return p;
     const int weights = 8 * (a.kernel_bytes() + b.kernel_bytes()); // of 8 channels
     if (weights * 4 > WEIGHTS) return p; // prepare_pair() has those of up to 3 in the memory, and may begin behind another layer's
@@ -274,7 +277,7 @@ struct Stream {
 inline Stream stream(const Layer &a, const Layer &b) {
     const int ring = FEATURES / 8, w = a.w, surfaces = a.surfaces(), size = w * surfaces, lines = a.kh, b_groups = b.kernels() / 8;
     Stream p;
-    if (KERNELS != 4 || !a.depthwise || a.sum || a.pool || a.image || a.sy != 1 || a.ow() != w || a.oh() != a.h || !a.wide() || a.top >= lines || a.h <= lines) return p;
+    if (KERNELS != 4 || a.small || b.small || !a.depthwise || a.sum || a.pool || a.image || a.sy != 1 || a.ow() != w || a.oh() != a.h || !a.wide() || a.top >= lines || a.h <= lines) return p;
     if (b.depthwise || b.image || b.c != a.k || b.w != w || b.h != a.h || b.kw != 1 || b.kh != 1 || b.sx != 1 || b.sy != 1 || !b.wide()) return p;
     if (b.left || b.right || b.top || b.bottom) return p;
     if (a.kernels() * a.kernel_bytes() + b.kernels() * b.kernel_bytes() > WEIGHTS || (a.kernels() + b.kernels()) * 4 > OPERANDS * 2 || b_groups * w * 8 > OUTS / 2) return p;
@@ -320,7 +323,7 @@ struct Ran {
     X(dma_feature_at, DMA_FEATURE_AT) X(dma_weight_at, DMA_WEIGHT_AT) X(dma_operand_at, DMA_OPERAND_AT) X(dma_out_at, DMA_OUT_AT) \
     X(dma_wait, DMA_WAIT) CONV_INTO(X)
 #if KERNELS == 4
-#define CONV_INTO(X) X(dma_out_into, DMA_OUT_INTO)
+#define CONV_INTO(X) X(dma_out_into, DMA_OUT_INTO) X(dma_weight_nibbles, DMA_WEIGHT_NIBBLES)
 #else
 #define CONV_INTO(X)
 #endif
@@ -355,7 +358,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == (KERNELS == 4 ? 49 : 48) * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == (KERNELS == 4 ? 50 : 48) * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -424,6 +427,9 @@ inline Run whole(const Layer &l) {
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
     r.dma_out_stride = l.ow() * l.oh() * 8;
+#if KERNELS == 4
+    r.dma_weight_nibbles = l.small;
+#endif
     return r;
 }
 
@@ -495,7 +501,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         const int k = part * p.kernels, y = strip * p.lines;
         const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
         r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / ROW : 0);
-        r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : k * l.kernel_bytes()));
+        r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : l.packed(k * l.kernel_bytes())));
         r.dma_weight_load = kept ? (i == 0 ? load : 0) : resident ? (i == 0 ? kernels * l.kernel_bytes() : 0) : strip == 0 ? count * l.kernel_bytes() : 0;
         if (l.shared() && !kept) r.arg_weight_row = 0, r.dma_weight_base = (uint32_t)weight, r.dma_weight_load = i == 0 ? count * l.kernel_bytes() : 0;
         r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = i == 0 || (by_strip ? parts > 1 : strip == 0) ? count * 4 : 0;
@@ -558,6 +564,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
             const Chain::Blocks in = {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride};
             link(*chain, next, in, i == 0, r);
         }
+        r.dma_weight_load = l.packed(r.dma_weight_load); // until here what it fills
         to_run(r);
     }
 }

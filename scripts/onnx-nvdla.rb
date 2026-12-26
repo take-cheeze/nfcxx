@@ -10,6 +10,7 @@
 # tensor is taken for the int8 one of values less by 128.
 # The module multiplies by a 16-bit integer / 2**shift, with one shift for a layer, and its bias has 16 bits and one shift for a layer too. What
 # that can change of an output is printed for each layer, in steps of the output.
+# With 4 kernels at a time the weights of a layer that is not depthwise are stored in 4 bits if all of them are from -8 to 7: they load twice as fast.
 # With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
 require_relative "uopgen/targets/onnx_graph"
@@ -331,7 +332,7 @@ places = layers.each_with_index.map do |l, i|
   at
 end
 
-weight_file, operand_file, text = "".b, "".b, +""
+weight_file, operand_file, text, any_small = "".b, "".b, +"", false
 layers.each_with_index do |l, i|
   image = l.from[0].nil? && in_shape[0] <= 4
   refuse "#{l.name}: an input of #{l.c} channels only for a convolution" if l.depthwise && l.from.any?(&:nil?) && in_shape[0] <= 4
@@ -407,7 +408,9 @@ layers.each_with_index do |l, i|
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  small = kernels == 4 && !one && !l.other && !l.depthwise && l.weight.all? { |v| v.between?(-8, 7) }
+  any_small ||= small
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one, small]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
@@ -433,7 +436,8 @@ layers.each_with_index do |l, i|
       end
     end
   end
-  weight_file << bytes.pack("c*")
+  bytes = bytes.each_slice(2).map { |low, high| (low & 15) | (high & 15) << 4 } if small
+  weight_file << bytes.pack("C*")
   operand_file << (0...rounded).flat_map { |k| k < l.k ? [bias16[k], multiplier[k]] : [0, 0] }.pack("s<*")
   kind = l.other ? "sum" : l.max ? "maximum" : one ? "average" : l.depthwise ? "depthwise" : "convolution"
   puts format("%-24s %dx%dx%d, %d kernels %dx%d, %s: %.3f of a step at most", l.name[-24..] || l.name, l.w, l.h, l.c, l.k, l.kw, l.kh, kind, off)
@@ -449,6 +453,8 @@ File.write("#{outdir}/net.h", <<~H)
   static const struct { Layer l; int weight, operand, from, with, at; } net[] = {
   #{text}};
   #define WEIGHT_BYTES #{weight_file.bytesize}
+  #define NET_SMALL #{any_small ? 1 : 0}
+  // 1: a layer has its weights in 4 bits
   #define OPERAND_BYTES #{operand_file.bytesize}
   #define NET_BYTES #{net_bytes}
   #define NET_IN #{in_shape.reduce(:*)}
