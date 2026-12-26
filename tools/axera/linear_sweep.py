@@ -2,13 +2,13 @@
 
 Usage::
 
-    linear_sweep.py build ROOT K,N[,SEED[,AMP[,ROWS]]] ...   # four builds at a time
+    linear_sweep.py build ROOT K,N[,SEED[,AMP[,ROWS[,CORES]]]] ...   # four builds at a time
     linear_sweep.py fixture ROOT OUT.json.gz          # what the tests compare with
-    linear_sweep.py device ROOT K,N[,SEED[,AMP[,ROWS]]] ...  # native against generated, on the card
+    linear_sweep.py device ROOT K,N[,SEED[,AMP[,ROWS[,CORES]]]] ...  # native against generated, on the card
 
 ``build`` compiles ``y = MatMul(x [ROWS, K], w [K, N])`` with Pulsar2
-(``pulsar2:7.0-lite``, AX650, NPU1, MinMax) into
-``ROOT/[r<ROWS>]k<K>n<N>_s<SEED>_a<AMP>_npu1/out``: weights uniform +-0.1 from
+(``pulsar2:7.0-lite``, AX650, NPU1 or NPU3, MinMax) into
+``ROOT/[r<ROWS>]k<K>n<N>_s<SEED>_a<AMP>_npu<CORES>/out``: weights uniform +-0.1 from
 ``default_rng(SEED)``, four calibration samples uniform +-AMP from
 ``RandomState(SEED)``. A build takes about 25 s. The container runs as its
 default user (the compiler's licence check needs it) and hands the files to
@@ -50,26 +50,29 @@ if _HERE not in sys.path:
 
 IMAGE = "pulsar2:7.0-lite"
 MIN_FREE = 25 << 30
-NAME = re.compile(r"(?:r(\d+))?k(\d+)n(\d+)_s(\d+)_a(\d+)_npu1$")
+NAME = re.compile(r"(?:r(\d+))?k(\d+)n(\d+)_s(\d+)_a(\d+)_npu([13])$")
 
 
-def case_name(k: int, n: int, seed: int = 1, amp: int = 1, rows: int = 1) -> str:
-    return f"{f'r{rows}' if rows > 1 else ''}k{k}n{n}_s{seed}_a{amp}_npu1"
+def case_name(k, n, seed=1, amp=1, rows=1, cores=1) -> str:
+    return f"{f'r{rows}' if rows > 1 else ''}k{k}n{n}_s{seed}_a{amp}_npu{cores}"
 
 
-def parse_name(name: str) -> tuple[int, int, int, int, int] | None:
-    """``(k, n, seed, amp, rows)`` of a build directory, or None."""
+def parse_name(name: str) -> tuple[int, ...] | None:
+    """``(k, n, seed, amp, rows, cores)`` of a build directory, or None."""
     m = NAME.match(name)
-    return m and (*(int(v) for v in m.groups()[1:]), int(m[1] or 1))
+    if not m:
+        return None
+    rows, *case, cores = m.groups()
+    return (*map(int, case), int(rows or 1), int(cores))
 
 
 def weights(k: int, n: int, seed: int) -> np.ndarray:
     return np.random.default_rng(seed).uniform(-0.1, 0.1, (k, n)).astype(np.float32)
 
 
-def build(root: str, k: int, n: int, seed: int = 1, amp: int = 1, rows: int = 1):
+def build(root: str, k: int, n: int, seed=1, amp=1, rows=1, cores=1):
     """``(name, return code, seconds)``; ``-1`` when the disk is too full."""
-    name = case_name(k, n, seed, amp, rows)
+    name = case_name(k, n, seed, amp, rows, cores)
     wd = os.path.join(root, name)
     if os.path.exists(os.path.join(wd, "out", "compiled.axmodel")):
         return name, 0, 0.0
@@ -100,7 +103,7 @@ def build(root: str, k: int, n: int, seed: int = 1, amp: int = 1, rows: int = 1)
             tar.addfile(info, buf)
     config = {
         "model_type": "ONNX",
-        "npu_mode": "NPU1",
+        "npu_mode": f"NPU{cores}",
         "quant": {
             "input_configs": [
                 {
@@ -153,10 +156,13 @@ def device(root: str, cases: list[tuple[int, ...]], inputs: int = 4) -> int:
 
     bad = 0
     for case in cases:
-        k, n, seed, amp, rows = (*case, 1, 1, 1)[:5]
-        d = os.path.join(root, case_name(k, n, seed, amp, rows))
+        k, n, *rest = case
+        seed, amp, rows, cores = (*rest, 1, 1, 1, 1)[:4]
+        d = os.path.join(root, case_name(k, n, seed, amp, rows, cores))
         path = os.path.join(d, "generated.axmodel")
-        model = lg.build_model(weights(k, n, seed), **calibration(d), rows=rows)
+        model = lg.build_model(
+            weights(k, n, seed), **calibration(d), rows=rows, cores=cores
+        )
         onnx.save(model, path)
         native = os.path.join(d, "out", "compiled.axmodel")
         rng, same = np.random.default_rng(5), 0
@@ -168,7 +174,10 @@ def device(root: str, cases: list[tuple[int, ...]], inputs: int = 4) -> int:
                 break
             same += a.outputs[0] == b.outputs[0] and len(a.outputs[0]) == 4 * n * rows
         bad += same != inputs
-        print(f"{rows} x {k} x {n}: {same}/{inputs} outputs bit-identical", flush=True)
+        print(
+            f"{rows} x {k} x {n}, {cores} core(s): {same}/{inputs} outputs bit-identical",
+            flush=True,
+        )
     return 1 if bad else 0
 
 
@@ -235,13 +244,15 @@ def _fixture_entry(d: str) -> dict:
     import graph_stitch as gs
     import linear_gen as lg
 
-    k, n, seed, _, rows = parse_name(os.path.basename(d))
+    k, n, seed, _, rows, cores = parse_name(os.path.basename(d))
     cal, w = calibration(d), weights(k, n, seed)
     want = describe(gs.load_model(os.path.join(d, "out", "compiled.axmodel")))
-    got = describe(lg.build_model(w, **cal, rows=rows))
+    got = describe(lg.build_model(w, **cal, rows=rows, cores=cores))
     if sorted(got["slot_table"]) == sorted(want["slot_table"]):
         got = describe(
-            lg.build_model(w, slot_table=want["slot_table"], **cal, rows=rows)
+            lg.build_model(
+                w, slot_table=want["slot_table"], **cal, rows=rows, cores=cores
+            )
         )
     match = "own"
     if got["segs"] == want["segs"]:
@@ -254,6 +265,7 @@ def _fixture_entry(d: str) -> dict:
         "seed": seed,
         "match": match,
         "rows": rows,
+        "cores": cores,
         **cal,
         **want,
         "same_data": all(got[f] == want[f] for f in ("params", "rest", "blob")),
