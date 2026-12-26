@@ -1,0 +1,1 @@
+- `scripts/nfld.rb`: a linker written in Ruby for static x86-64 ELF executables (`gcc -B scripts/nfld-bin -static ...`), with a native build through mrbbc (`docs/notes/nfld.md`).

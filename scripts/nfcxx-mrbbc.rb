@@ -183,6 +183,9 @@ module NfcxxMrbbc
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
+    # the static linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
+    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-main.rb], stale: [], status: true,
+               script: "nfld.rb", gc_first: 256),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

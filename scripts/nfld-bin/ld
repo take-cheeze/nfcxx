@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# nfld as the linker of a compiler driver: gcc -B scripts/nfld-bin -static ... (docs/notes/nfld.md). The native build
+# (scripts/setup-mrbbc-scripts.rb --script=nfld) when it is fresh, else Ruby; NFCXX_NFLD_BACKEND=ruby or mrbbc picks one.
+root=$(cd "$(dirname "$0")/../.." && pwd -P) || exit 1
+exe=$root/build/mrbbc-scripts/nfld
+backend=${NFCXX_NFLD_BACKEND:-auto}
+case $backend in auto|ruby|mrbbc) ;; *) echo 'nfld: NFCXX_NFLD_BACKEND must be auto, ruby or mrbbc' >&2; exit 2 ;; esac
+if [ "$backend" != ruby ]; then
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  if nfcxx_mrbbc_fresh "$root" "$exe"; then exec "$exe" "$@"; fi
+  if [ "$backend" = mrbbc ]; then
+    echo 'nfld: the native build is missing or stale; run bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld' >&2
+    exit 1
+  fi
+fi
+exec "${RUBY:-ruby}" "$root/scripts/nfld.rb" "$@"
