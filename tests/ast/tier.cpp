@@ -22,6 +22,9 @@ using nfcast::TierOptions;
 using nfcast::Value;
 
 static int failures = 0, checks = 0;
+// NFCAST_TIER_JIT=il in the environment: every section runs on the route that writes the IL itself, which needs no driver (so a
+// driver that fails does not fail a compile) and shares nothing by Merkle hash.
+static const bool g_il = TierOptions::default_route() == TierOptions::Il;
 #define CHECK(c)                                                       \
   do {                                                                 \
     ++checks;                                                          \
@@ -663,7 +666,8 @@ int main() {
       S.open_libs();
       tier_on(S, TierOptions::Sync, 1, c3, "/nonexistent/dir/nfcxx");
       CHECK(eval(S, prog) == "610,987");
-      CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0 && S.stats.tier_calls == 0);
+      if (g_il) CHECK(S.stats.tier_failed == 0 && S.stats.tier_compiled == 1 && S.stats.tier_il == 1);  // no driver is needed
+      else CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0 && S.stats.tier_calls == 0);
       nfcast::Closure* cl = S.load("return 1", "test", nullptr);
       CHECK(cl != nullptr);
       CHECK(consistent(S));
@@ -673,7 +677,8 @@ int main() {
       S.open_libs();
       tier_on(S, TierOptions::Sync, 1, c3, "/bin/false");
       CHECK(eval(S, prog) == "610,987");
-      CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0);
+      if (g_il) CHECK(S.stats.tier_failed == 0 && S.stats.tier_compiled == 1);
+      else CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0);
       CHECK(eval(S, "return f_does_not_exist") == "nil");
     }
     {
@@ -681,7 +686,8 @@ int main() {
       S.open_libs();
       tier_on(S, TierOptions::Sync, 1, c3, "/bin/true");
       CHECK(eval(S, prog) == "610,987");
-      CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0);
+      if (g_il) CHECK(S.stats.tier_failed == 0 && S.stats.tier_compiled == 1);
+      else CHECK(S.stats.tier_failed >= 1 && S.stats.tier_compiled == 0);
     }
     {
       State S;  // a damaged entry in the cache is replaced
@@ -1063,7 +1069,7 @@ int main() {
       CHECK(eval(S, prog) == want);
       CHECK(S.stats.tier_compiled == 4 && S.stats.tier_failed == 0);
       CHECK(S.stats.tier_compiles == 2);  // f, g and h are one object, k another (the disk cache alone finds this too: their source text is equal)
-      CHECK(S.stats.tier_share_hits == (share == 1 ? 2u : 0u));
+      CHECK(S.stats.tier_share_hits == (share == 1 && !g_il ? 2u : 0u));
       CHECK(S.stats.tier_share_conflicts == 0);
       CHECK(consistent(S));
     }
@@ -1544,6 +1550,120 @@ int main() {
         H.enable_tier(g);
         CHECK(eval(H, sum) == "55");
         CHECK(H.stats.tier_jit == 0 && H.stats.tier_jit_fallbacks == 0 && H.stats.tier_compiles == 0 && H.stats.tier_cache_hits == 1);
+      }
+    }
+  }
+
+  // The IL route (docs/notes/ast.md, "The IL written by the tier"): the tier writes the unit's IL from the lowered form, and
+  // pathb-jit compiles it here. No process is started, so the driver of these States is one that does not exist. It needs
+  // build/pathb-jit/libpathb-jit.so; without it every unit is offered to the two other routes, which is all that is checked then.
+  std::printf("-- the IL route: no child process, pathb-jit's cache, loops taken over, natives, tail calls, and the way back to the C++ routes\n");
+  {
+    const char* fib = "local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end return f(20)";
+    TierOptions o;
+    o.mode = TierOptions::Sync;
+    o.threshold = o.loop_threshold = 1;
+    o.cache_dir = temp_dir("cacheil");
+    o.route = TierOptions::Il;
+    o.driver = "/nonexistent/dir/nfcxx";
+    State S;
+    S.open_libs();
+    S.enable_tier(o);
+    CHECK(eval(S, fib) == "6765");
+    if (S.stats.tier_il == 0) {
+      CHECK(S.stats.tier_il_fallbacks == 1 && S.stats.tier_jit_fallbacks == 1 && S.stats.tier_failed == 1);  // offered to both, and there is no driver
+      std::printf("   (no pathb-jit here: the rest of the section is skipped)\n");
+    } else {
+      CHECK(S.stats.tier_il == 1 && S.stats.tier_il_fallbacks == 0 && S.stats.tier_jit == 0 && S.stats.tier_compiled == 1 && S.stats.tier_failed == 0);
+      CHECK(S.stats.tier_compiles == 1 && S.stats.tier_cache_hits == 0 && S.stats.tier_calls == 1);
+      // a run that is abandoned leaves the code by longjmp, and the interpreter finds the error
+      CHECK(eval(S, "local function d(a, b) return a // b end return pcall(d, 1, 0)") == "false,test:1: attempt to divide by zero");
+      CHECK(eval(S, "local function m(a, b) return a % b end return pcall(m, 1, 0)") == "false,test:1: attempt to perform 'n%0'");
+      CHECK(S.stats.tier_il == 3 && S.stats.tier_aborts == 2);
+      CHECK(consistent(S));
+      {  // a second State: the IL is written again (it is not kept), and its machine code is in pathb-jit's cache
+        State U;
+        U.open_libs();
+        U.enable_tier(o);
+        CHECK(eval(U, fib) == "6765");
+        CHECK(U.stats.tier_compiles == 0 && U.stats.tier_cache_hits == 1 && U.stats.tier_il == 1 && U.stats.tier_calls == 1);
+      }
+      {  // in the background there is nothing to wait for: the code is there when the call that asked for it goes on
+        State A;
+        A.open_libs();
+        TierOptions a = o;
+        a.mode = TierOptions::Async;
+        A.enable_tier(a);
+        eval(A, "function tri(n) if n == 0 then return 0 end return n + tri(n - 1) end");
+        CHECK(eval(A, "return tri(10)") == "55");
+        CHECK(A.stats.tier_il == 1 && A.stats.tier_calls >= 1 && A.stats.tier_failed == 0);
+      }
+      // What the writer covers, against the interpreter: the kinds of numbers, the operators that abandon a run, loops with every
+      // kind of bound, a loop that is taken over and returns, a number of either kind through a call, tail calls as jumps, the
+      // math functions, table elements, an upvalue that is assigned, `~>>`.
+      const char* progs[] = {
+          "local function k(a, b) local s = a for i = 1, 20 do if i % 3 == 0 then s = s + b / 2 else s = s * 3 % 1000003 end end return s end "
+          "return k(1, 2), k(1.5, 2), k(7, 0.25), k(-3, -4)",
+          "local function k(a, b) return (a << b) + (a >> b) + (a ~>> b) + (a & b) - (a | b) + (a ~ b) + ~a end "
+          "return k(5, 2), k(-5, 2), k(-5, 63), k(-5, 64), k(-5, -1), k(1, -64), k(3, 70), pcall(k, 1.5, 2), k(4.0, 1)",
+          "local function k(a, b) if a < b then return 1 elseif a <= b then return 2 elseif a == b then return 3 end return a > b and 4 or 5 end "
+          "local x = 9007199254740993 return k(x, 2^53), k(2^53, x), k(x, x + 0.0), k(1, 0/0), k(0/0, 1), k(-x, -2^53), k(1, 1.0), k(2, 1)",
+          "local function k(a, b, c) local n = 0 for i = a, b, c do n = n + 1 if n > 6 then break end end return n end "
+          "return k(1, 5, 1), k(5, 1, -2), k(1, 5.5, 2), k(1, 1/0, 1), k(1, -1/0, 1), k(1.0, 2, 0.25), k(1, 0/0, 1), pcall(k, 1, 2, 0), "
+          "k(math.maxinteger - 1, math.maxinteger, 1), k(math.mininteger, math.mininteger + 5, 3), k(0.5, 0/0, 1)",
+          "local function sq(x) return x * x end local function acc(n, d) local s = 0 for i = 1, n do s = s + sq(i) * d end return s end "
+          "return acc(0, 0.5), acc(4, 0.5), acc(4, 2)",
+          "local function even(n) if n == 0 then return true end return odd(n - 1) end function odd(n) if n == 0 then return false end return even(n - 1) end "
+          "ev = even return ev(10000), odd(7), odd(100001)",
+          "local function down(n, a) if n == 0 then return a end return down(n - 1, a + n) end return down(100000, 0), down(3, 0.5)",
+          "local fl, mx, mn, ab, sq, fm = math.floor, math.max, math.min, math.abs, math.sqrt, math.fmod "
+          "local function k(x, y) return fl(x) + mx(x, y, 2) - mn(x, 1.5) + ab(y) + sq(ab(x)) + fm(x, y) end "
+          "return k(7, 2), k(7.5, -2), k(-7, 2.5), pcall(k, 2^70, 1), pcall(k, 1, 0), k(-0.0, 3)",
+          "local t = {1, 2.5, 3, 4.5} local function k(t, n) local s = 0 for i = 1, n do s = s + t[i] end return s end "
+          "return k(t, 1), k(t, 4), pcall(k, t, 5), k(t, 2)",
+          "local u = 0 local function bump(n) for i = 1, n do u = u + i end return u end local a = bump(4) u = u + 0.5 return a, bump(3), u",
+          "local function k(n) local s, i = 0, 0 while true do i = i + 1 if i > n then return s end if i % 2 == 0 then goto next end s = s + i ::next:: end end "
+          "local x = 0 for i = 1, 50 do x = x + i // 3 if x > 300 then break end end local y = 0.5 for d = 1, 3, 0.5 do y = y + d end return k(9), x, y",
+      };
+      State P;
+      P.open_libs();
+      State I;
+      I.open_libs();
+      TierOptions w = o;
+      w.cache_dir = temp_dir("cacheil2");
+      I.enable_tier(w);
+      for (const char* p : progs) same(P, I, p, "the IL route");
+      CHECK(I.stats.tier_il >= 12 && I.stats.tier_il_fallbacks == 0 && I.stats.tier_jit == 0 && I.stats.tier_failed == 0);
+      CHECK(I.stats.tier_calls >= 30 && I.stats.tier_aborts >= 4 && I.stats.tier_osr_runs >= 2);
+      CHECK(consistent(I));
+      {  // natives with a tier signature: called through the engine, and replayed when the run is abandoned
+        State N;
+        N.open_libs();
+        reg_natives(N);
+        N.enable_tier(w);
+        same_calls(N, "local function k(n) local s = 0 for i = 1, n do s = s + bump(i) end return s end return k(5), k(3)", "natives on the IL route");
+        CHECK(N.stats.tier_il >= 1 && N.stats.tier_native_calls >= 8 && N.stats.tier_il_fallbacks == 0);
+      }
+      {  // the way back: only the first unit is written as IL; the second is offered to the C++ routes, which have no driver here
+        TierOptions b = o;
+        b.il_max = 1;
+        b.cache_dir = temp_dir("cacheil3");
+        State B;
+        B.open_libs();
+        B.enable_tier(b);
+        CHECK(eval(B, "local function p(a) return a + 1 end local function q(a) return a * 2 end return p(1), q(4), p(2), q(5)") == "2,8,3,10");
+        CHECK(B.stats.tier_il == 1 && B.stats.tier_il_fallbacks == 1 && B.stats.tier_compiled == 1 && B.stats.tier_failed == 1);
+      }
+      {  // no pathb-jit: every unit is offered to the C++ routes
+        TierOptions b = o;
+        b.jit_lib = "/nonexistent/libpathb-jit.so";
+        b.cache_dir = temp_dir("cacheil4");
+        State B;
+        B.open_libs();
+        B.enable_tier(b);
+        CHECK(eval(B, fib) == "6765");
+        // (the library is loaded once per process, so a State after the ones above still has it; then the unit is written as IL)
+        CHECK(B.stats.tier_il + B.stats.tier_il_fallbacks == 1 && B.stats.tier_compiled == B.stats.tier_il);
       }
     }
   }

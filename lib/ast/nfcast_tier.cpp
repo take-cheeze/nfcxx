@@ -27,8 +27,10 @@
 // while the interpreter runs would corrupt it.
 #include <algorithm>
 #include <climits>
+#include <csetjmp>
 #include <csignal>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2751,6 +2753,9 @@ struct Gen {
   }
 };
 
+// The second writer of the lowered form: the unit as IL (TierOptions::Il).
+#include "nfcast_tier_il.hpp"
+
 // ================================================================================================================================
 // building, caching and loading
 // ================================================================================================================================
@@ -2797,7 +2802,7 @@ void resolve(TierState* T) {
   // The pathb-jit route's child: Path B's compiler of the driver's checkout, run as the driver runs it (without RubyGems, which its
   // scripts do not use, and with the driver's cache of compiled Ruby when the checkout has it).
   T->pathb_cc.clear();
-  if (T->opt.route == TierOptions::Jit && T->opt.direct && has_slash(T->driver)) {
+  if (T->opt.route != TierOptions::SharedObject && T->opt.direct && has_slash(T->driver)) {
     std::string scripts = dir_of(T->driver) + "/scripts";
     if (bld::file_exists(scripts + "/pathb-cc.rb", X_OK)) {
       T->pathb_cc = scripts + "/pathb-cc.rb";
@@ -3311,6 +3316,58 @@ bool start_il_build(State& S, Version* v, const std::string& src) {
   return true;
 }
 
+// The IL route (TierOptions::Il): the IL of the unit written here (IlGen) and compiled in this process by pathb-jit, whose code
+// cache (T->qcode) serves a later process. Nothing is written to the tier's cache but, with NFCAST_TIER_DEBUG, the IL, for a look.
+// False when the route does not take the unit (the writer refuses it, no pathb-jit, IL that pathb-jit refuses): the caller builds
+// it from C++ then, on the Jit route.
+bool start_il_direct(State& S, Version* v, Unit& U, Infer& in) {
+  TierState* T = S.tier;
+  if (T->opt.route != TierOptions::Il || T->opt.profile) return false;  // (a profile build is the gcc back end's)
+  resolve(T);
+  v->t0 = now_us();
+  IlGen g(U, in);
+  if (S.stats.tier_il >= T->opt.il_max) g.refuse = "TierOptions::il_max units were written";
+  std::string il = g.source();
+  const pjit::Api* a = il.empty() ? nullptr : jit_api(T);
+  std::string why = il.empty() ? g.refuse : a ? std::string() : std::string("pathb-jit is not available");
+  void* q = nullptr;
+  void* e = nullptr;
+  int cached = 0;
+  if (why.empty()) {
+    long t1 = now_us();
+    q = a->make();  // (a context is its own: no lock)
+    if (!q) {
+      why = "pathb-jit: no memory";
+    } else {
+      if (!T->qcode.empty()) a->cache(q, T->qcode.c_str());  // refused: the unit is compiled without it
+      if (a->add_il(q, "nfcast-tier-il", il.data(), il.size()) != 0 || a->link(q) != 0) why = std::string("pathb-jit: ") + a->error(q);
+      else if (!(e = a->sym(q, "nfcast_tier_run"))) why = "pathb-jit: the unit has no nfcast_tier_run";
+      if (!why.empty()) a->release(q);
+    }
+    std::size_t n = why.empty() ? a->functions(q, &cached) : 0;
+    if (T->debug) {  // the IL stays in the tier's cache, for a look (also IL that pathb-jit refused)
+      std::string took = ms_since(t1), kept = T->cache_ok ? T->cache + "/nfcast-tier-" + bld::hash_hex(il) + ".il.ssa" : std::string();
+      if (!kept.empty() && !bld::write_file(kept, il)) kept.clear();
+      note(T, "pathb-jit: %s ms in this process (%s)", took, std::to_string(il.size()) + " bytes of IL written by the tier, " + std::to_string(n) + (cached ? " functions from its cache" : " functions compiled") + (kept.empty() ? "" : ", kept as " + kept));
+    }
+  }
+  if (!why.empty()) {
+    ++S.stats.tier_il_fallbacks;
+    note(T, "no code from the tier's own IL (%s), building from C++", why);
+    return false;
+  }
+  a->init(q);
+  v->qctx = q;
+  v->run = reinterpret_cast<RunFn>(e);
+  v->st = Version::Ready;
+  ++S.stats.tier_il;
+  ++S.stats.tier_compiled;
+  if (cached) ++S.stats.tier_cache_hits;
+  else ++S.stats.tier_compiles;  // (a compile, though no process ran)
+  if (T->debug) note(T, cached ? "loaded %s from pathb-jit's cache (%s ms)" : "compiled %s (%s ms)", std::string("the tier's IL"), ms_since(v->t0));
+  return true;
+}
+
 // Starts the build of V from SRC: from the cache if the code is there, else by running the driver (or, on the pathb-jit route, Path
 // B's compiler).
 void start_build(State& S, Version* v, const std::string& src) {
@@ -3326,7 +3383,7 @@ void start_build(State& S, Version* v, const std::string& src) {
   }
   // A profile build is gcc's and links the profiler runtime: a shared object. With TierOptions::upgrade, so is a unit whose shared
   // object an earlier run left in the cache: loading it is cheaper than pathb-jit's cache and its code is the faster one.
-  if (T->opt.route == TierOptions::Jit && !T->opt.profile &&
+  if (T->opt.route != TierOptions::SharedObject && !T->opt.profile &&
       !(T->opt.upgrade && !T->opt.share && bld::file_exists(so_base(T, src) + ".so")) && start_il_build(S, v, src))
     return;
   start_so_build(S, v, src);
@@ -3470,11 +3527,11 @@ void request(State& S, TierProto* tp, Closure* cl, const std::vector<Ty>& sig) {
       return;
     }
   }
-  Gen g(U, in, T->opt.profile);
-  std::string src = g.source(T->rt_text);
   Version* raw = v.get();
   tp->vers.push_back(std::move(v));
-  start_build(S, raw, src);
+  if (start_il_direct(S, raw, U, in)) return;
+  Gen g(U, in, T->opt.profile);
+  start_build(S, raw, g.source(T->rt_text));
 }
 
 bool signature(const Value* args, int n, int nparams, std::vector<Ty>& sig) {
@@ -3959,11 +4016,11 @@ void osr_request(State& S, TierProto* tp, TierLoop* tl, Frame& f, Node* loop, in
   v->in_written = tl->in_written;
   const ProtoIR& P = *U.protos[0];
   for (int var : P.pvars) v->out_ty.push_back(in.insts[0].vty[static_cast<std::size_t>(var)]);
-  Gen g(U, in, T->opt.profile);
-  std::string src = g.source(T->rt_text);
   Version* raw = v.get();
   tl->vers.push_back(std::move(v));
-  start_build(S, raw, src);
+  if (start_il_direct(S, raw, U, in)) return;
+  Gen g(U, in, T->opt.profile);
+  start_build(S, raw, g.source(T->rt_text));
 }
 
 // Runs the compiled loop V from the state ST: 1 when it ran to the end and the live locals are written back, 2 when it ran into a
@@ -4333,6 +4390,7 @@ void tier_init_from_env(State& S) {
   if (const char* u = std::getenv("NFCAST_JIT_TIERUP")) o.jit_tierup = static_cast<unsigned>(std::atol(u));
   if (const char* d = std::getenv("NFCAST_TIER_DIRECT")) o.direct = !(d[0] == '0' && !d[1]);
   if (const char* g = std::getenv("NFCAST_TIER_UPGRADE")) o.upgrade = !(g[0] == '0' && !g[1]);
+  if (const char* x = std::getenv("NFCAST_TIER_IL_MAX")) o.il_max = static_cast<unsigned>(std::atol(x));
   S.enable_tier(o);
 }
 
@@ -4349,6 +4407,7 @@ void tier_shutdown(State& S) {
 
 TierOptions::Route TierOptions::default_route() {
   const char* e = std::getenv("NFCAST_TIER_JIT");
+  if (e && std::strcmp(e, "il") == 0) return Il;
   return e && (std::strcmp(e, "pathb") == 0 || std::strcmp(e, "pathb-jit") == 0) ? Jit : SharedObject;  // ("pathb-jit": the name from before pathb-jit)
 }
 

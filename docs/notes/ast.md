@@ -766,7 +766,101 @@ on it; `tests/ast/tier.cpp` has the checks through the API.
 What would cut the rest: the child is still some 150 ms for a small unit, nearly all of it Ruby processes and compiler probes.
 None of that is needed for a numeric kernel: the lowered form the tier types (integers, floats, numbers of either kind) could be
 written as IL directly, with the operators of `nfcast_tier_rt.h` compiled to IL once (and inlined by a pass of the tier's own),
-and then a compile is the millisecond pathb-jit takes and no process starts at all.
+and then a compile is the millisecond pathb-jit takes and no process starts at all. The next section is that route (with the
+operators written in place and not inlined from the header's IL).
+
+### The IL written by the tier
+
+A third route, also opt-in: `TierOptions::route = TierOptions::Il` (`NFCAST_TIER_JIT=il`): the tier writes the unit's IL itself, from the typed lowered form, and pathb-jit compiles it in the host. No C++ is written, no
+front end runs and no process is started: a host with this route and `libpathb-jit.so` needs no compiler on the machine.
+
+**The writer** is `IlGen` (`lib/ast/nfcast_tier_il.hpp`, a part of `nfcast_tier.cpp`), a second writer of the lowered form next
+to `Gen`, which writes the C++. They take the same `Unit` and the same typing (`Infer`), and the code has the same interface:
+`nfcast_tier_run(cx, args, result)`, the context's fields, the depth count, the words of the free variables and of the results,
+the wrappers and the dispatch of tail jumps, the loop that is taken over with its three words of `for` state. So the versions, the
+guards, the replay of natives and the on-stack replacement do not know which writer made the code.
+
+**The operators of `nfcast_tier_rt.h` are written in place.** The other choice was to compile the header to IL once and inline its
+functions with a pass of the tier's own: that needs the header's IL made at build time (by Path B, which a gcc-built host does not
+have), a parser of IL and an inliner in the tier, and it would inline what Path B's passes leave of C++ written for another
+purpose. Written in place, an operation is a few lines of `IlGen` next to the name of the function it is the IL of (`nfcr_idiv`,
+`nfcr_imod`, `nfcr_shl`, `nfcr_f2i`, `nfcr_lt`, ...), and the writer knows what the C++ compiler has to find out: an integer
+addition is one `add`, a division by a constant that is not zero has no test, a number of either kind (an `nfcr_N`) is two
+temporaries, its bits and its flag, and a function that returns one returns the bits and leaves the flag in the context. The one
+thing that stays a function is the rare half of a comparison of an integer with a float (an integer beyond 2^53), written into
+the unit when it is used. The libm functions (`floor`, `fmod`, `pow`, `sin`, ...), `longjmp` and `_setjmp` are calls that pathb-jit
+resolves in the host. The two writers must change together; `tests/ast/cases/tier_edges.lua` is the check that they agree, on
+every operator over the edge values of both kinds, in every typing.
+
+The IL is not in SSA form: a variable of the lowered form is one temporary with as many definitions as it has assignments, and
+`tools/pathb-cg` makes the SSA form. For the unit of `fib` it is 63 lines (1.2 KB), against 110 lines (2.3 KB) of Path B's IL
+for the same unit's C++: Path B's has the checks of the stores into the result (`pathb_check`) and the escapes of the frame's
+slots, the tier's has copies that the code generator removes.
+
+**What is covered**: everything `Gen` writes, so every unit the tier makes. Integers, floats, booleans and numbers of either kind;
+the arithmetic, bitwise and comparison operators with the errors that abandon a run; `and`, `or`, `not` and the conditional
+expression; locals, upvalues and globals that are read, and those that are assigned and written back; `if`, `while`, `repeat`,
+numeric `for` with integer, float and mixed bounds (the overflow and step rules of `forprep`), `break`, `goto`; calls of
+other instances, of the function itself and tail calls as jumps; natives with a tier signature and their replay; the math
+functions that are operations; reads of table elements; loops taken over, with their results; count builds (`NFCAST_TIER_COUNT`).
+
+**What falls back**, each unit counted in `tier_il_fallbacks` and then offered to the pathb-jit route (and by that one to the
+shared object), so the mode never loses a unit:
+- no pathb-jit (the library is not built or not found), or IL that pathb-jit refuses;
+- a host that is not a 64-bit one with 8-byte `long` and `double` (the layout of `nfcr_Ctx` is written into the IL as offsets);
+- units past `TierOptions::il_max` (`NFCAST_TIER_IL_MAX=n`; unlimited by default): the switch for the tests of the way back and
+  for finding a unit whose IL is wrong, by halving;
+- a profile build (`TierOptions::profile`) never comes here (not counted): it is the gcc back end's.
+On the tier's cases (`tier_kernels`, `tier_osr`, `tier_math`, `tier_tables`, `tier_edges`: 128, 105, 54, 15 and 68 units) and on
+600 seeds of `tests/ast/fuzz_tier.sh` (6874 units, half of the seeds with `FUZZ_MATH=1`) no unit fell back.
+
+**The caches.** The IL is not kept: writing it takes some 20 µs, less than reading a file. pathb-jit's code cache
+(`<cache>/jit`) is used as on the pathb-jit route, and a unit whose machine code comes from it counts in `tier_cache_hits`; one
+that is compiled counts in `tier_compiles`, though nothing was started. The tier's sharing by Merkle hash (`TierOptions::share`)
+does not apply: it saves compiles, and there is no compile to save. With `NFCAST_TIER_DEBUG=1` the IL of every unit is left in
+the tier's cache as `nfcast-tier-<hash>.il.ssa`, and `PATHB_JIT_DUMP=1` prints the assembly.
+
+**In `Async` mode** there is nothing to do in the background: the unit is compiled in the engine's thread by the call that asked
+for it, which takes less than the `fork` of the other routes.
+
+**Latency** (ms from the moment the build is asked for to the code being callable, as above; Path B host, `Sync`, four cores that
+other jobs were using, which is why the other routes are slower here than in the figures above). The unit of `fib`, three runs
+each: 1.0 to 1.4 on this route (0.6 of them in pathb-jit, the rest the load of the library and writing the IL for
+`NFCAST_TIER_DEBUG`), 203 to 237 on the pathb-jit route. The 128 units of `tests/ast/cases/tier_kernels.lua`, cache empty: 44 ms
+in all on this route (0.35 a unit, 1.0 the slowest), 23.4 s on the pathb-jit route (183 a unit) and 91.5 s on the default one (715
+a unit). From the caches: 0.13 a unit here (the IL is written again and the code comes from pathb-jit's cache), 0.08 and 0.06 on
+the two others. With pathb-jit's cache off a unit took 0.18, so the cache is kept, but it is no longer what makes a second run
+fast.
+
+**Whole runs** (`tests/ast/bench`, wall seconds, the Path B build of the driver, every function and loop compiled at its first
+call or iteration; "cold" is one run with an empty cache, "warm" the best of three after it; the same loaded machine, so the
+figures are good to about 20%):
+
+| program | interpreter | default route, cold | warm | pathb-jit route, cold | warm | this route, cold | warm |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `accum` | 0.94 | 1.41 | 0.066 | 0.47 | 0.065 | 0.065 | 0.063 |
+| `fib` | 0.40 | 0.60 | 0.023 | 0.19 | 0.022 | 0.026 | 0.023 |
+| `integrate` | 1.47 | 1.58 | 0.038 | 0.53 | 0.041 | 0.041 | 0.036 |
+| `intloop` | 1.53 | 1.71 | 0.057 | 0.52 | 0.058 | 0.051 | 0.042 |
+| `mandel` | 0.33 | 2.63 | 0.012 | 0.84 | 0.015 | 0.015 | 0.010 |
+| `mathbind` | 3.50 | 3.74 | 0.192 | 1.32 | 0.225 | 0.172 | 0.163 |
+| `mathfn` | 3.53 | 3.22 | 0.199 | 1.13 | 0.200 | 0.142 | 0.142 |
+| `osr` | 2.69 | 2.16 | 0.125 | 0.74 | 0.132 | 0.118 | 0.111 |
+| `tables` | 1.42 | 5.29 | 0.437 | 2.11 | 0.447 | 0.290 | 0.238 |
+
+So a cold run is a warm run: the compile no longer shows. The code is as fast as the C++ routes' where the C++ compiled to the
+same instructions, and faster in `mathfn`, `mathbind` and `tables` (0.13 against 0.17, and 0.21 against 0.38, on a quiet
+machine), where Path B's passes leave calls in the loops that the writer writes in place (the read of an element, `nfct_idx`, in `tables`;
+`nfcr_imod` and `nfcr_f2i` in `mathfn`; the units of `tables` are 1683 lines of IL here and 5011 from the C++). One thing was slower
+at first and is the rule for the writer: `intloop` (`s + i * 3 % 7`) took 0.055 s against 0.038 s, because the floored modulo
+was written without a branch (the remainder, two comparisons, a mask and an addition) where the C++ has an `if` that is hardly
+ever taken; `PATHB_JIT_DUMP=1` showed eleven instructions in the loop for it. Written as the two jumps it is 0.040 s. The same
+was done for the floored division.
+
+`tests/ast/tier_il.sh` (run by `tests/ast/run.sh` for its Path B build, skipped without `libpathb-jit.so`) runs the tier's cases
+on the route with a driver that does not exist, and the ways back with the real one; `NFCAST_TIER_JIT=il tests/ast/run.sh` runs
+the whole suite on it and `NFCAST_TIER_JIT=il tests/ast/fuzz_tier.sh` the fuzzer, whose summary then says how many units were
+written as IL; `tests/ast/tier.cpp` has the checks through the API.
 
 ### Counters
 
@@ -784,6 +878,8 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
 The pathb-jit route ("In process through pathb-jit") adds `tier_jit` (versions whose code pathb-jit made or loaded in the process),
 `tier_jit_fallbacks` (versions it left to the shared-object route) and `tier_jit_upgrades` (versions that went on to their
 shared object); `tier_compiles` then counts the runs of Path B's compiler as well as the driver's.
+The IL route ("The IL written by the tier") adds `tier_il` (versions whose IL the tier wrote and pathb-jit compiled or loaded)
+and `tier_il_fallbacks` (versions it left to the pathb-jit route, where they count again as `tier_jit` or `tier_jit_fallbacks`).
 
 ### Limits
 

@@ -91,9 +91,12 @@ int main(int argc, char** argv) {
                    static_cast<unsigned long long>(st.tier_failed), static_cast<unsigned long long>(st.tier_calls),
                    static_cast<unsigned long long>(st.tier_bailouts), static_cast<unsigned long long>(st.tier_guard_misses),
                    static_cast<unsigned long long>(st.tier_aborts));
-      if (S.tier_options().route == nfcast::TierOptions::Jit)  // NFCAST_TIER_JIT=pathb: units compiled in process, and units it left to the driver
+      if (S.tier_options().route != nfcast::TierOptions::SharedObject)  // NFCAST_TIER_JIT=pathb: units compiled in process, and units it left to the driver
         std::fprintf(stderr, "tier-jit: units=%llu fallbacks=%llu upgrades=%llu\n", static_cast<unsigned long long>(st.tier_jit),
                      static_cast<unsigned long long>(st.tier_jit_fallbacks), static_cast<unsigned long long>(st.tier_jit_upgrades));
+      if (S.tier_options().route == nfcast::TierOptions::Il)  // NFCAST_TIER_JIT=il: units whose IL the tier wrote, and units it left to the route above
+        std::fprintf(stderr, "tier-il: il_units=%llu il_fallbacks=%llu\n", static_cast<unsigned long long>(st.tier_il),
+                     static_cast<unsigned long long>(st.tier_il_fallbacks));
       std::fprintf(stderr, "tier-osr: runs=%llu bailouts=%llu ineligible=%llu\n", static_cast<unsigned long long>(st.tier_osr_runs),
                    static_cast<unsigned long long>(st.tier_osr_bailouts), static_cast<unsigned long long>(st.tier_osr_ineligible));
       std::fprintf(stderr, "jit: jit_compiled=%llu jit_entries=%llu jit_guard_misses=%llu jit_bailouts=%llu jit_refused=%llu jit_tierups=%llu\n",
