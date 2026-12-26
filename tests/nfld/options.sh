@@ -153,6 +153,50 @@ for args in "-Wl,--gc-sections,--build-id,-Map=out.map,--hash-style=both gc.o" "
   same_bytes $args
 done
 
+# Several processes write a large output: the same bytes as one does, whatever the order of the relocations
+cat > many.s <<'END'
+.globl _start
+.text
+_start: ret
+.section .debug_many,"",@progbits
+.rept 200000
+.quad _start+1
+.long _start+2
+.endr
+.section .debug_plain,"",@progbits
+.fill 3000000, 8, 0x1122334455667788
+END
+as -o many.o many.s
+ruby -e 's = File.binread("many.o")
+at = nil
+shoff = s.unpack1("Q<", offset: 40)
+s.unpack1("v", offset: 60).times { |i| h = s.byteslice(shoff + 64 * i, 64).unpack("VVQ<Q<Q<Q<"); at = h[4, 2] if h[1] == 4 && h[5] > 4000000 }
+rows = s.byteslice(*at)
+s[at[0], at[1]] = (0...rows.bytesize / 24).map { |i| rows.byteslice(24 * i, 24) }.reverse.join
+File.binwrite("mixed.o", s)'
+cat > far.s <<'END'
+.section .debug_far,"",@progbits
+.rept 200000
+.quad _start
+.long _start
+.endr
+.long _start + 0x7fffffff + 0x7fffffff
+END
+as -o far.o far.s
+for o in many mixed; do
+  ruby "$repo/scripts/nfld.rb" -o one $o.o --build-id --threads=1; ruby "$repo/scripts/nfld.rb" -o four $o.o --build-id --threads=4
+  if cmp one four; then ok; else bad "$o: four processes write other bytes"; fi
+  if [ -n "$native" ]; then
+    "$repo/build/mrbbc-scripts/nfld" -o four $o.o --build-id --threads=4; if cmp one four; then ok; else bad "$o: the native build's processes write other bytes"; fi
+  fi
+done
+says "the relocations of a split section" "same" ruby -e 'at = ->(f) { `nm #{f}`[/^(\h+) T _start/, 1].hex }
+want = [at.("four") + 1, at.("four") + 2].pack("Q<V") * 200000
+s = File.binread("four"); puts s.include?(want) ? "same" : "other"'
+refuses "does not fit" --threads=4 many.o far.o
+refuses "does not fit" --threads=1 many.o far.o
+ruby "$repo/scripts/nfld.rb" -o /dev/null many.o; if [ -c /dev/null ]; then ok; else bad "-o /dev/null"; fi
+
 # --sysroot: -L=DIR and a script's absolute names are inside it
 mkdir -p root/lib; echo 'int in_root = 1;' > in-root.c; gcc -c in-root.c && ar rcs root/lib/libreal.a in-root.o; echo 'GROUP ( /lib/libreal.a )' > root/lib/libscript.a
 echo 'extern int in_root; void _start(void) { in_root++; }' > use-root.c; gcc -fno-pic -c use-root.c

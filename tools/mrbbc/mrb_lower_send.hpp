@@ -1581,7 +1581,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const SendRow *const row = k == 0 ? send_row(name, n, has_blk) : nullptr;
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
-       (name == "binwrite" && n == 2) ||
+       (name == "binwrite" && (n == 2 || n == 3)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?" || name == "writable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||

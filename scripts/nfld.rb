@@ -462,7 +462,7 @@ module Nfld
   end
 
   class Options
-    attr_accessor :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :jobs, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :stack_size, :sysroot, :keep_boundaries
 
@@ -636,7 +636,7 @@ module Nfld
            "-no-copy-dt-needed-entries", "-nostdlib", "-sort-common", "-warn-common", "-fatal-warnings", "-no-fatal-warnings",
            "-relax", "-no-relax", "-no-keep-memory", "-cref", "-no-print-gc-sections", "-no-warn-rwx-segments", "-no-warn-execstack",
            "-warn-execstack", "-warn-rwx-segments", "-no-warn-mismatch", "-no-ld-generated-unwind-info", "-ld-generated-unwind-info",
-           "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-no-threads", "-threads", "-gdb-index", "-no-gdb-index",
+           "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-gdb-index", "-no-gdb-index",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
            "-no-mmap-output-file", "-mmap-output-file", "-no-fork", "-fork", "-no-check-sections", "-check-sections", "-traditional-format",
            "-no-omagic", "-error-limit=0"
@@ -673,7 +673,10 @@ module Nfld
       when "-unresolved-symbols=report-all", "-unresolved-symbols=ignore-in-shared-libs" then o.unresolved = :error
       when "-sysroot" then o.sysroot = value.(a)
       when /\A-sysroot=(.*)/ then o.sysroot = $1
-      when /\A-plugin-opt=/, /\A-threads=/, /\A-thread-count=/, /\A-icf=(none|safe)\z/, /\A-O\d?\z/, /\A-color-diagnostics/, /\A-sort-section=/, /\A-rpath-link=/,
+      when "-threads", "-no-threads" then o.jobs = a == "-threads" ? nil : 1
+      when /\A-threads=(\d+)\z/, /\A-thread-count=(\d+)\z/ then o.jobs = $1.to_i
+      when "-thread-count" then o.jobs = value.(a).to_i
+      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-O\d?\z/, /\A-color-diagnostics/, /\A-sort-section=/, /\A-rpath-link=/,
            /\A-compress-debug-sections/ then nil
       when "-r", "-relocatable", "-i", "-T", "-script", /\A-script=/, "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
         raise Error, "#{a}: not supported yet"
@@ -684,6 +687,15 @@ module Nfld
     end
     o.pie = false if o.shared
     o
+  end
+
+  # How many processors this process may use (Linux's list, such as 0-3,8)
+  def self.processors
+    list = File.read("/proc/self/status")[/^Cpus_allowed_list:\s*(\S+)/, 1]
+    count = list.to_s.split(",").sum { |range| (range.split("-").last.to_i - range.to_i) + 1 }
+    count.clamp(1, 16)
+  rescue SystemCallError
+    1
   end
 
   def self.hash_style(o, style)
@@ -1921,11 +1933,6 @@ module Nfld
       @build_id_hash = id.nil? ? size : 0
     end
 
-    def write_build_id(out)
-      return if @build_id.nil? || @build_id_hash == 0
-      out[file_pos(@build_id) + 16, @build_id_hash] = Digest::SHA256.digest(out).byteslice(0, @build_id_hash)
-    end
-
     # Whether shared libraries see the program's definition: every one of a shared library's, or one that a library uses
     def exported?(s) = visible?(s) && (s.section.nil? || !s.section.out.nil?)
 
@@ -2283,28 +2290,221 @@ module Nfld
 
     # ---- the output
 
+    # The output is written in slices, runs of the inputs' sections, each into its own place of the file, by this process and by
+    # others that it forks (they have everything this one knows). What nfld itself makes is this process's to write. The
+    # slices do not depend on the number of processes, as the build ID is a hash of theirs.
     def write
-      out = "\0".b * @file_end
+      File.delete(@o.out) if File.file?(@o.out) # (/dev/null stays)
+      File.binwrite(@o.out, "")
+      write_file
+      File.chmod(0o755, @o.out) if File.file?(@o.out)
+    rescue Error, SystemCallError
+      File.delete(@o.out) if File.file?(@o.out)
+      raise
+    end
+
+    def write_file
+      list = slices(true)
+      digests = write_with_others(list)
+      if digests.nil? # (one process: also when another failed, for its errors)
+        begin
+          digests = write_slices(list, true)
+        rescue Unsorted
+          digests = write_slices(slices(false), true)
+        end
+        check
+      end
+      id = build_id_hash? ? Digest::SHA256.digest(digests.join) : nil
+      File.binwrite(@o.out, id.byteslice(0, @build_id_hash), file_pos(@build_id) + 16) unless id.nil?
+    end
+
+    def build_id_hash? = !@build_id.nil? && @build_id_hash > 0
+
+    # parts: [section, its bytes from, to, its relocations from, to (bytes of its table)]
+    class Slice
+      attr_reader :pos, :parts
+      attr_accessor :cost, :digest
+      def initialize(pos)
+        @pos = pos
+        @parts = []
+        @cost = 0
+      end
+    end
+
+    # A section whose relocations are not in the order of their places cannot be split.
+    class Unsorted < StandardError
+    end
+
+    SLICE = 8 << 20 # about what a slice costs, in bytes copied
+    RELOCATION_COST = 60 # (as many bytes)
+
+    def cost(bytes, relocations) = bytes + relocations / 24 * RELOCATION_COST
+
+    def slices(split)
+      all = []
       @outs.each do |o|
         next if o.type == SHT_NOBITS
+        last = nil
         o.inputs.each do |s|
-          next if s.obj.nil? || s.type == SHT_NOBITS || s.size == 0
-          base = o.pos + s.addr - o.addr
-          if s.records.nil?
-            out[base, s.size] = s.obj.bytes(s)
-            relocate(out, base, s) unless s.rela.nil?
-          else
-            write_eh_frame(out, base, s)
+          if s.obj.nil? # (nfld's own: a slice does not go over it)
+            last = nil
+            next
+          end
+          next if s.type == SHT_NOBITS || s.size == 0
+          parts_of(s, split).each do |part|
+            more = cost(part[2] - part[1], part[4] - part[3])
+            if last.nil? || last.cost + more > SLICE
+              last = Slice.new(file_pos(s) + part[1])
+              all << last
+            end
+            last.parts << part
+            last.cost += more
           end
         end
       end
-      check
+      all
+    end
+
+    # Debug information of one file can be most of the output: it is cut between two relocations.
+    def parts_of(s, split)
+      table = s.rela.nil? ? 0 : s.rela[1]
+      count = cost(s.size, table) / SLICE + 1
+      return [[s, 0, s.size, 0, table]] if !split || count == 1 || s.flags & SHF_ALLOC != 0 || s.packed != 0 || !s.records.nil?
+      parts = []
+      low = 0
+      from = 0
+      n = table / 24
+      (1...count).each do |k|
+        to = n * k / count
+        if n == 0
+          high = s.size * k / count
+        else
+          next if 24 * to <= from
+          high = place_of(s, to)
+          next if high < low || high > s.size || high - place_of(s, to - 1) < 8 # (no room for the widest one)
+        end
+        parts << [s, low, high, from, 24 * to]
+        low = high
+        from = 24 * to
+      end
+      parts << [s, low, s.size, from, table]
+    end
+
+    def place_of(s, i) = s.obj.data.byteslice(s.rela[0] + 24 * i, 8).unpack("q<")[0]
+
+    # Writes the slices, and nfld's own parts when they are this process's; the digests, own last (nil: not needed)
+    def write_slices(list, own)
+      digests = list.map do |slice|
+        out = slice_bytes(slice)
+        File.binwrite(@o.out, out, slice.pos)
+        build_id_hash? ? Digest::SHA256.digest(out) : ""
+      end
+      digests << write_rest if own
+      digests
+    end
+
+    def slice_bytes(slice)
+      out = "".b
+      slice.parts.each do |s, low, high, from, to|
+        at = file_pos(s) + low - slice.pos
+        out << "\0".b * (at - out.bytesize) if at > out.bytesize
+        if !s.records.nil?
+          out << "\0".b * s.size
+          write_eh_frame(out, at, s)
+          next
+        end
+        out << (s.packed == 0 ? s.obj.data.byteslice(s.pos + low, high - low) : s.obj.bytes(s))
+        relocate(out, at - low, s, from, to) if to > from
+      end
+      out
+    end
+
+    # What no input has, each at its place: the headers, nfld's sections, and what follows the last section
+    def write_rest
+      places = [[0, 64 + 56 * @phnum]]
+      @outs.each do |o|
+        next if o.type == SHT_NOBITS
+        o.inputs.each { |s| places << [file_pos(s), s.size] if s.obj.nil? && s.size > 0 }
+      end
+      out = "\0".b * places.map(&:sum).max
       write_own(out)
-      write_headers(out)
-      write_build_id(out)
-      File.delete(@o.out) if File.exist?(@o.out)
-      File.binwrite(@o.out, out)
-      File.chmod(0o755, @o.out)
+      tail = "".b
+      write_headers(out, tail)
+      text = "".b
+      places.each do |pos, size|
+        part = out.byteslice(pos, size)
+        File.binwrite(@o.out, part, pos)
+        text << part if build_id_hash?
+      end
+      File.binwrite(@o.out, tail, @file_end)
+      build_id_hash? ? Digest::SHA256.digest(text << tail) : ""
+    end
+
+    OWN_COST = 8 << 20 # (what the first process has to do besides)
+
+    # The same by several processes; nil when there is work for one only, or when one failed
+    def write_with_others(list)
+      jobs = [@o.jobs || Nfld.processors, list.sum(&:cost) / SLICE + 1].min
+      return nil if jobs < 2
+      loads = [OWN_COST] + [0] * (jobs - 1)
+      shares = Array.new(jobs) { [] }
+      (0...list.size).sort_by { |i| [-list[i].cost, i] }.each do |i|
+        k = loads.index(loads.min)
+        loads[k] += list[i].cost
+        shares[k] << i
+      end
+      others = []
+      (1...jobs).each do |k|
+        next if shares[k].empty?
+        other = write_elsewhere(list, shares[k])
+        if other.nil? # (no more processes: this one does it)
+          shares[0].concat(shares[k])
+        else
+          others << [other, shares[k]]
+        end
+      end
+      digests = Array.new(list.size + 1)
+      failed = false
+      begin
+        mine = write_slices(shares[0].map { |i| list[i] }, true)
+        digests[list.size] = mine.pop
+        shares[0].each_with_index { |i, at| digests[i] = mine[at] }
+      rescue Error, Unsorted, SystemCallError
+        failed = true
+      end
+      others.each do |(pid, pipe), share|
+        text = pipe.read.b
+        pipe.close
+        Process.wait(pid)
+        failed = true unless $?.success?
+        size = text.bytesize / share.size
+        share.each_with_index { |i, at| digests[i] = text.byteslice(size * at, size) }
+      end
+      return digests if !failed && @errors.empty?
+      @errors.clear
+      nil
+    end
+
+    # A process that writes the share's slices: its number, and the pipe that gives their digests
+    def write_elsewhere(list, share)
+      pipe, answer = IO.pipe
+      pid = fork do
+        done = false
+        begin
+          text = write_slices(share.map { |i| list[i] }, false).join
+          if @errors.empty?
+            answer.write(text)
+            done = true
+          end
+        rescue Error, Unsorted, SystemCallError
+          done = false
+        end
+        exit!(done ? 0 : 1)
+      end
+      answer.close
+      [pid, pipe]
+    rescue SystemCallError, NotImplementedError
+      nil
     end
 
     def put32(out, at, v)
@@ -2324,18 +2524,35 @@ module Nfld
 
     RELOCATIONS_AT_ONCE = 512 # (a table can be 40 MB: its words stay in the processor's cache)
 
-    # Applies s's relocations to its copy at out[base]
-    def relocate(out, base, s)
+    # Applies s's relocations from ... to (bytes of its table) to its copy, whose start is or would be out[base]
+    def relocate(out, base, s, from, to)
       data = s.obj.data
-      at = s.rela[0]
-      stop = at + s.rela[1]
+      at = s.rela[0] + from
+      stop = s.rela[0] + to
+      whole = to - from == s.rela[1]
+      last = 0
       skip = 0 # (relocations of the next piece that the last one of this has done)
       while at < stop
         size = 24 * RELOCATIONS_AT_ONCE
         size = stop - at if size > stop - at
-        skip = relocate_piece(out, base, s, data.byteslice(at, size).unpack("q<*"), skip)
+        rels = data.byteslice(at, size).unpack("q<*")
+        last = in_order(rels, last) unless whole
+        skip = relocate_piece(out, base, s, rels, skip)
         at += size
       end
+    end
+
+    # The last of the places, which are to be in order: one before another part's bytes would be written into them
+    def in_order(rels, last)
+      i = 0
+      n = rels.size
+      while i < n
+        off = rels[i]
+        raise Unsorted if off < last
+        last = off
+        i += 3
+      end
+      last
     end
 
     def relocate_piece(out, base, s, rels, skip)
@@ -2614,28 +2831,28 @@ module Nfld
       out[at + 12, 8 * rows.size] = rows.flat_map { |pc, fde| [pc - hdr & 0xffffffff, fde - hdr & 0xffffffff] }.pack("V*")
     end
 
-    def write_headers(out)
+    def write_headers(out, tail)
       shstr = "\0".b
       names = @outs.map { |o| add_string(shstr, o.name) }
       tables = []
       if @o.strip < 2
         symtab, strtab, locals = symbol_table
-        pos = Nfld.align(out.bytesize, 8)
-        out << "\0".b * (pos - out.bytesize) << symtab
+        pos = Nfld.align(@file_end, 8)
+        tail << "\0".b * (pos - @file_end) << symtab
         tables << [add_string(shstr, ".symtab"), 2, pos, symtab.bytesize, @outs.size + 2, locals, 8, 24]
-        tables << [add_string(shstr, ".strtab"), 3, out.bytesize, strtab.bytesize, 0, 0, 1, 0]
-        out << strtab
+        tables << [add_string(shstr, ".strtab"), 3, @file_end + tail.bytesize, strtab.bytesize, 0, 0, 1, 0]
+        tail << strtab
       end
       name = add_string(shstr, ".shstrtab")
-      tables << [name, 3, out.bytesize, shstr.bytesize, 0, 0, 1, 0]
-      out << shstr
-      shoff = Nfld.align(out.bytesize, 8)
-      out << "\0".b * (shoff - out.bytesize) << "\0".b * 64
+      tables << [name, 3, @file_end + tail.bytesize, shstr.bytesize, 0, 0, 1, 0]
+      tail << shstr
+      shoff = Nfld.align(@file_end + tail.bytesize, 8)
+      tail << "\0".b * (shoff - @file_end - tail.bytesize) << "\0".b * 64
       @outs.each_with_index do |o, i|
-        out << [names[i], o.type, o.flags, o.addr, o.pos, o.size, o.link.nil? ? 0 : @by_name[o.link].index, o.info, o.align, o.entsize]
+        tail << [names[i], o.type, o.flags, o.addr, o.pos, o.size, o.link.nil? ? 0 : @by_name[o.link].index, o.info, o.align, o.entsize]
                .pack("VVQ<Q<Q<Q<VVQ<Q<")
       end
-      tables.each { |n, type, pos, size, link, info, align, ent| out << [n, type, 0, 0, pos, size, link, info, align, ent].pack("VVQ<Q<Q<Q<VVQ<Q<") }
+      tables.each { |n, type, pos, size, link, info, align, ent| tail << [n, type, 0, 0, pos, size, link, info, align, ent].pack("VVQ<Q<Q<Q<VVQ<Q<") }
       shnum = 1 + @outs.size + tables.size
       entry = @globals[@o.entry]
       out[0, 64] = "\x7fELF\x02\x01\x01".b + (@gnu_abi ? "\x03".b : "\0".b) + "\0".b * 8 +

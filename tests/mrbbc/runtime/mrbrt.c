@@ -36913,9 +36913,13 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
       if (fd < 0) host_open_error(fd, path);
       host_read_whole(dst, fd, path);
       if (bin) str_of(dst)->enc = MRBBC_ENC_BINARY; /* binread's String is ASCII-8BIT */
-    } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) && argc == 2) {
+    } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) &&
+               (argc == 2 || argc == 3)) {
+      /* a third argument is where to write: the file is not truncated then */
+      const int at_given = argc == 3 && tag_of(&args[2]) != MRBBC_NIL;
+      const long long at = at_given ? (long long)host_int_arg(&args[2]) : 0;
       rc_fput(&roots[2], to_s_string(&roots[2])); /* (before the destination is opened, which truncates it) */
-      fd = mrbbc_uv_open(path, 1);
+      fd = at_given ? mrbbc_uv_open_at(path, at) : mrbbc_uv_open(path, 1);
       if (fd < 0) host_open_error(fd, path);
       host_write(dst, fd, &roots[2], 1);
     } else if (argc == 1 && strcmp(cls, "IO") != 0 && (strcmp(name, "exist?") == 0 ||

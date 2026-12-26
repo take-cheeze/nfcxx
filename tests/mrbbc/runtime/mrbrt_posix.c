@@ -44,6 +44,16 @@ int mrbbc_uv_open(const char *path, int writing) {
   return fd < 0 ? FAIL() : fd;
 }
 
+int mrbbc_uv_open_at(const char *path, long long offset) {
+  int fd = open(path, O_WRONLY | O_CREAT, 0666);
+  if (fd >= 0 && lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+    int e = FAIL();
+    close(fd);
+    return e;
+  }
+  return fd < 0 ? FAIL() : fd;
+}
+
 int mrbbc_uv_close(int fd) { return close(fd) == 0 ? 0 : FAIL(); }
 
 long mrbbc_uv_read(int fd, char *data, unsigned int size) {
