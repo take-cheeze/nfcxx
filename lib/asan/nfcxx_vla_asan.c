@@ -27,6 +27,7 @@ typedef struct vla_record {
   void *storage;        /* the block a VLA's slot points to */
   uintptr_t frame_marker;   /* an address in the frame of the __vla_alloc call that made the record (an integer: the
                                record outlives the frame, and only its order matters) */
+  size_t size;              /* what __vla_alloc was asked for */
   void *moved;              /* where the program has the array instead (__vla_move) */
 } vla_record;
 
@@ -113,9 +114,20 @@ void __vla_alloc(void *ptr, ptrdiff_t n_bytes) {
   }
   ++last;
   records[last].storage = storage;
+  records[last].size = (size_t)n_bytes;
   records[last].moved = NULL;
   records[last].frame_marker = (uintptr_t)&here;
   *(void **)ptr = storage;
+}
+
+/* The size of the VLA of the pointer variable at ptr. */
+size_t __vla_bytes(void *ptr) {
+  ptrdiff_t i = last;
+  while (i >= 0 && records[i].storage != *(void **)ptr) --i;
+  if (i < 0) {
+    fail("__vla_bytes: no VLA is allocated at this slot");
+  }
+  return records[i].size;
 }
 
 /* The VLA of the pointer variable at ptr is at `to` from now on: memory that the program gives back (OpenMP's `allocate`). */
