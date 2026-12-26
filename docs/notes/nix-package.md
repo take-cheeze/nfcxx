@@ -47,7 +47,8 @@ code that Path B compiles.
 
 - **Sources.** A flake's source has no submodules, and EDG's has gigabytes of tests, so `nix/pins.json` has the revisions of `3rd/edg` (a
   sparse checkout) and SoftFloat with their hashes. After a submodule moved: `ruby scripts/nix-pins.rb`, which reads the checkouts
-  here and needs no Nix. CI checks the revisions (`--check`).
+  here and needs no Nix. CI checks the revisions (`--check`), and `setup-edg.sh` and
+  `setup-pathb.sh` say so when `3rd/edg` is at another one.
 - **Not in it:** the driver's compiled helpers (their scripts run under Ruby), and the tools of CUDA, SYCL, freestanding targets and `nfcxx nix`. A
   command that needs one says that it cannot be built.
 
@@ -57,4 +58,5 @@ They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb) and C with auto
 - yaml-cpp 0.9.0: its `dragonbox.h` defines a static member with `constexpr decltype(...)`, which EDG does not take for the declared type.
 - double-conversion 3.4.0: the library builds, but EDG needs more than the driver's limit of 300 s for two test files of large tables
   (`gay-precision.cc`, `gay-shortest.cc`).
-`tests/nix-package/run.sh` builds all of it with `nfcxx nix` and builds a program twice.
+`tests/nix-package/run.sh` builds all of it with `nfcxx nix`, or with the Nix that `NIX` names (CI does both), and builds a program twice.
+Tried with Nix 2.18.1 and 2.34.6: the derivations have the same paths as with `nfcxx nix`, and the package's output is the same to the bit.

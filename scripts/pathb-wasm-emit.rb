@@ -652,7 +652,7 @@ def static_contents(mod, o)
         items << [off, size, false, nil]
       elsif head_of(val) == "const" && ty[0] == "float"
         v = float_value(val[2].to_s)
-        items << [off, size, false, (size == 4 ? [v].pack("e") : [v].pack("E")).bytes]
+        items << [off, size, false, (size == 4 ? [to_float32(v)].pack("e") : [v].pack("E")).bytes]
       elsif head_of(val) == "const" && (ty[0] == "int" || ty[0] == "ptr")
         items << [off, size, false, le_bytes(as_int(val[2].to_s), size)]
       else
@@ -795,6 +795,13 @@ def build_statics(mod, objs, asan = false)
 end
 
 # The value of a float constant's text (the IR prints the infinities and NaN by name).
+# The single nearest to the double v, as a double. The front end prints FLT_MAX as 3.4028235E38, a double just above it, which rounds to
+# FLT_MAX (to an infinity only from 2**128 - 2**103); CRuby's pack("e") makes an infinity of any double above FLT_MAX.
+def to_float32(v)
+  return v if v.nan? || v.abs <= 3.4028234663852886e+38 || v.abs >= 3.4028235677973366e+38
+  v < 0 ? -3.4028234663852886e+38 : 3.4028234663852886e+38
+end
+
 def float_value(text)
   return Float::INFINITY if text == "+Infinity" || text == "Infinity"
   return -Float::INFINITY if text == "-Infinity"
@@ -1283,7 +1290,7 @@ class Fn
     if ty[0] == "float"
       val = float_value(v.to_s)
       if ty[1] == 4
-        e(0x43); [val].pack("e").each_byte { |b| e(b) }
+        e(0x43); [to_float32(val)].pack("e").each_byte { |b| e(b) }
       else
         e(0x44); [val].pack("E").each_byte { |b| e(b) }
       end
