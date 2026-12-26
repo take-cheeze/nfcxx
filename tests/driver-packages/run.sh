@@ -19,6 +19,14 @@ names() {
 [ "$(uname -s)" = Linux ] && check "symbol names are gcc's (class values, names outside ASCII, the C locale)" names
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
 check "static strings of two files" strings
+locals() {
+  local o; for o in -O0 -O2; do "$cxx" $o -std=c++17 local_static.cpp -o "$tmp/l" && "$tmp/l" || { echo "$o: wrong result"; return 1; }; done
+  "$cxx" -O0 -std=c++17 -c local_static.cpp -o "$tmp/l.o" && nm "$tmp/l.o" > "$tmp/lnames" || return 1
+  for o in _ZN1TIXadL_ZZ1fIcEiT_E3tabEEE3getEi _ZN1TIXadL_ZZ1gIiEiT_E3tab_0EEE3getEi _ZN1TIXadL_ZZN1C1mEvE1qEEE3getEi _ZN1TIXadL_ZZZ1kvENKUlvE_clEvE3tabEEE3getEi; do
+    grep -q " $o\$" "$tmp/lnames" || { echo "no $o"; return 1; }
+  done
+}
+[ "$(uname -s)" = Linux ] && check "static variables of functions as template arguments" locals
 
 # --- classes by value: with this compiler's objects alone, and with g++'s on each side
 if [ $x86 = 1 ]; then
@@ -38,6 +46,14 @@ if [ $x86 = 1 ]; then
   run_c() { "$cc" "$@" -o "$tmp/r" && "$tmp/r"; }
   check "asm: %= in several functions" run_c -O2 asm_unique.c
   check "a vector element whose number is not a constant" run_c -O2 selector.c
+  check "asm: %cc, %v, {att|intel}, X and vector operands" run_c -O2 asm_operands.c
+  grep -qw avx /proc/cpuinfo 2>/dev/null && check "asm: the same, -mavx" run_c -O2 -mavx asm_operands.c
+  target() {
+    "$cc" -O2 target.c -c -o "$tmp/t.o" && "$cc" -O2 -DBAD -mavx2 target.c -c -o "$tmp/t.o" || return 1
+    if "$cc" -O2 -DBAD target.c -c -o "$tmp/t.o" 2> "$tmp/err"; then echo "compiled"; return 1; fi
+    cat "$tmp/err"; grep -q 'target specific option mismatch' "$tmp/err"
+  }
+  check "an intrinsic without its instruction set" target
   avx_macro() { "$cc" -mavx -dM -E - < /dev/null | grep -q '__AVX__ 1' && "$cc" -O2 -mavx -c avx.c -o "$tmp/avx.o"; }
   check "nfcc -mavx: the macros, and the helpers' target" avx_macro
   grep -qw avx /proc/cpuinfo 2>/dev/null && check "nfcc -mavx: the program" run_c -O2 -mavx avx.c

@@ -1,0 +1,1 @@
+- Path B, inline assembly: `%cc0`, `%v`, `{att|intel}` alternatives, a function as an `"X"` operand (protobuf's upb), and vector operands (Highway).

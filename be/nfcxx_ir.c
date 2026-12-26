@@ -4408,9 +4408,8 @@ static char *ir_vh_ctype(a_type_ptr t)
 }
 
 /* The target options of the routine being lowered: the strings of its target attributes, comma-separated. */
-static char *ir_vh_target(void)
+static char *ir_target_of(a_routine_ptr r)
 {
-  a_routine_ptr r = ir_cur_scope != NULL ? ir_cur_scope->variant.routine.ptr : NULL;
   an_attribute_ptr ap;
   char *out = (char *)"";
   if (r == NULL) return out;
@@ -4424,6 +4423,11 @@ static char *ir_vh_target(void)
     }
   }
   return out;
+}
+
+static char *ir_vh_target(void)
+{
+  return ir_target_of(ir_cur_scope != NULL ? ir_cur_scope->variant.routine.ptr : NULL);
 }
 
 static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
@@ -6796,6 +6800,7 @@ static int ir_f128_wrapped(const char *sym)
    written through a trailing pointer (see the x87 thunks above). */
 static ir_val ir_call_to(an_expr_node_ptr e);
 static a_routine_ptr ir_omp_variant_of(a_routine_ptr r);
+static void ir_intr_target(a_routine_ptr r);
 /* A call. With OpenMP's `declare variant`, the function that is called can be another one here (ir_omp_variant_of). */
 static ir_val ir_call(an_expr_node_ptr e)
 {
@@ -6809,8 +6814,42 @@ static ir_val ir_call(an_expr_node_ptr e)
       f->variant.routine.ptr = r;
       return v;
     }
+    if (r->always_inline) ir_intr_target(r);
   }
   return ir_call_to(e);
+}
+
+static int ir_intr_only(a_routine_ptr r);
+static char *ir_omp_function_isas(void);
+/* A call of an intrinsic whose instruction sets (`target("avx2")`) the function being lowered does not have: gcc's "inlining failed in call to
+   'always_inline' ...: target specific option mismatch", which configure checks look for. A call that the passes drop is no error, so the call
+   is marked with one of a function of this name, which the emitter refuses (scripts/pathb-ssa-qbe.rb). */
+static void ir_intr_target(a_routine_ptr r)
+{
+  static a_routine_ptr caller;
+  static char *has;
+  char *p, *e;
+  if (ir_cur_scope == NULL || !ir_intr_only(r) || ir_intr_only(ir_cur_scope->variant.routine.ptr)) return;
+  p = ir_target_of(r);
+  if (*p == '\0') return;
+  if (caller != ir_cur_scope->variant.routine.ptr) {
+    caller = ir_cur_scope->variant.routine.ptr;
+    has = ir_omp_function_isas();
+    if (has != NULL) has = strdup(has);
+  }
+  if (has == NULL || *has == '?') return;
+  for (; *p != '\0'; p = e) {
+    const char *const *n;
+    char *w;
+    p += strspn(p, "\", \t");
+    e = p + strcspn(p, "\", \t");
+    if (e == p) break;
+    w = ir_fmt("%.*s", (int)(e - p), p);
+    for (n = nfcxx_omp_isa_names(); *n != NULL && strcmp(*n, w) != 0; n++) ;
+    if (*n == NULL || strstr(has, ir_fmt("|%s|", w)) != NULL) continue;
+    ir_emit(ir_fmt("(eval (call void &\"__nfcxx_target_mismatch.%s\"))", r->source_corresp.name));
+    return;
+  }
 }
 
 static ir_val ir_call_to(an_expr_node_ptr e)
@@ -9265,7 +9304,9 @@ static int ir_asm_general_code(an_asm_operand_ptr op, int *allow, char *reg, cha
       case aoc_reg_di: *reg = 'D'; *allow |= IR_AO_REG; break;
       case aoc_general: case aoc_any: case aoc_reg_integer: case aoc_reg_q: case aoc_reg_Q:
         if (!*reg) *reg = 'r';
-        *allow |= IR_AO_REG; break;
+        *allow |= IR_AO_REG;
+        if (c->kind == aoc_any) *allow |= IR_AO_IMM_SYM; /* "X": the name of a function, for a %c or %cc */
+        break;
       case aoc_match_0: case aoc_match_1: case aoc_match_2: case aoc_match_3: case aoc_match_4:
       case aoc_match_5: case aoc_match_6: case aoc_match_7: case aoc_match_8: case aoc_match_9:
         *tie = (char)('0' + ((int)c->kind - (int)aoc_match_0)); break;
@@ -9515,6 +9556,95 @@ static void ir_emit_goto(a_label_ptr lbl, int d);
 
 static ir_val ir_asm_out_lval(an_expr_node_ptr e);
 
+#if !defined(__aarch64__)
+/* The template of a gnu-form x86 asm as gcc reads it: of `{att|intel}` the first, `%{`, `%|` and `%}` the characters, and `%v` a `v` where the
+   function has AVX. Returns tx, or a new text with its length in *n. */
+static const char *ir_asm_x86_text(const char *tx, size_t *n)
+{
+  size_t i, m = 0, len = *n;
+  int in = 0;       /* 1: the first alternative, 2: the ones after it */
+  char *out;
+  for (i = 0; i < len && tx[i] != '{' && !(tx[i] == '%' && i + 1 < len && strchr("{|}v", tx[i + 1]) != NULL); i++) ;
+  if (i == len) return tx;
+  out = (char *)malloc(len + 1);
+  for (i = 0; i < len; i++) {
+    char c = tx[i];
+    if (c == '%' && i + 1 < len) {
+      char e = tx[++i];
+      if (in == 2) continue;
+      if (e == 'v') { char *isas = ir_omp_function_isas(); if (isas != NULL && strstr(isas, "|avx|") != NULL) out[m++] = 'v'; }
+      else { if (e != '{' && e != '|' && e != '}') out[m++] = '%'; out[m++] = e; }
+    } else if (c == '{' && in == 0 && memchr(tx + i, '}', len - i) != NULL) in = 1;
+    else if (c == '|' && in != 0) in = 2;
+    else if (c == '}' && in != 0) in = 0;
+    else if (in != 2) out[m++] = c;
+  }
+  out[m] = '\0';
+  *n = m;
+  return out;
+}
+
+/* An asm statement with vector operands (`asm("vcvttsd2si %1, %0" : "=r"(i) : "x"(v))`): the C++ compiler's, in a vector helper that has the
+   operands by value. One output or none; returns 0 for the ones that are none of these. */
+static int ir_asm_vector(an_asm_entry_ptr ae)
+{
+  an_asm_operand_ptr op, dst = NULL;
+  a_named_register_list_ptr cl;
+  const char *tx = ae->asm_string->variant.string.value;
+  size_t n = (size_t)ae->asm_string->variant.string.length, k;
+  char *outs = (char *)"", *ins = (char *)"", *init = (char *)"", *body, *text;
+  ir_val ops[IR_ASM_OPS_MAX], at, v;
+  int nops = 0, nin = 0, vec = 0, sep = 0;
+  while (n > 0 && tx[n - 1] == '\0') n--;
+  if (!ae->gnu_asm_form || ae->is_asm_goto) return 0;
+  for (op = ae->operands; op != NULL; op = op->next, nops++) {
+    int allow, out = (op->modifiers & aom_output) != 0;
+    char reg, tie;
+    const char *cond;
+    an_expr_node_ptr e = op->expression;
+    if (nops >= IR_ASM_OPS_MAX || e == NULL || e->type == NULL || !ir_asm_general_code(op, &allow, &reg, &tie, &cond) || (allow & IR_AO_CC)) return 0;
+    if (ir_is_vec(e->type)) vec = 1;
+    else if (!(ir_is_float(e->type) && ir_size_of(e->type) <= 8) && !ir_asm_scalar(e->type)) return 0;
+    if (ir_vh_ctype(e->type) == NULL || (out && (dst != NULL || !e->is_lvalue)) || (!tie && !(allow & (IR_AO_REG | IR_AO_MEM)))) return 0;
+    if (out) dst = op;
+  }
+  if (!vec) return 0;
+  text = (char *)malloc(4 * n + 1);
+  for (k = 0; k < n; k++) sprintf(text + 4 * k, "\\%03o", (unsigned char)tx[k]);
+  text[4 * n] = '\0';
+  if (dst != NULL) at = ir_lval(dst->expression);
+  for (op = ae->operands; op != NULL; op = op->next) {
+    int allow, out = (op->modifiers & aom_output) != 0;
+    char reg, tie, code[8], *name;
+    const char *cond;
+    a_type_ptr t = op->expression->type;
+    ir_asm_general_code(op, &allow, &reg, &tie, &cond);
+    if (tie) snprintf(code, sizeof code, "%c", tie);
+    else if (allow & IR_AO_REG) snprintf(code, sizeof code, "%c", reg ? reg : ir_is_vec(t) ? 'x' : 'r');
+    else snprintf(code, sizeof code, "m");
+    name = op->name != NULL ? ir_fmt("[%s] ", op->name) : (char *)"";
+    if (out) outs = ir_fmt("%s\"%s%s\"(r)", name, (op->modifiers & aom_input) != 0 ? "+" : "=", code);
+    if (out && (op->modifiers & aom_input) == 0) continue;
+    v = out ? ir_load(at) : op->expression->is_lvalue ? ir_load(ir_lval(op->expression)) : ir_rval(op->expression);
+    ops[nin] = v;
+    if (out) init = ir_fmt(" = %sa%d", ir_is_vec(t) ? "*" : "", nin);
+    else ins = ir_fmt("%s%s%s\"%s\"(%sa%d)", ins, *ins ? ", " : "", name, code, ir_is_vec(t) ? "*" : "", nin);
+    nin++;
+  }
+  body = ir_fmt("({ %s __asm__ volatile(\"%s\" : %s : %s", dst != NULL ? ir_fmt("%s r%s;", ir_vh_ctype(dst->expression->type), init) : "", text, outs, ins);
+  for (cl = ae->clobbers; cl != NULL; cl = cl->next) {
+    if (cl->reg == anr_flags) continue;
+    body = ir_fmt("%s%s\"%s\"", body, sep ? ", " : " : ", named_register_names[cl->reg]);
+    sep = 1;
+  }
+  body = ir_fmt("%s); %s})", body, dst != NULL ? "r; " : "");
+  v = ir_vh_call(dst != NULL ? dst->expression->type : NULL, body, ops, nin, NULL, "asm with a vector");
+  if (dst != NULL && ir_is_vec(dst->expression->type)) ir_copy(dst->expression->type, at.s, v.s);
+  else if (dst != NULL) ir_store_lv(at, v.s);
+  return 1;
+}
+#endif
+
 static int ir_asm_general(an_asm_entry_ptr ae, int d)
 {
   an_asm_operand_ptr op;
@@ -9530,6 +9660,10 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
   tx = ae->asm_string->variant.string.value;
   n = (size_t)ae->asm_string->variant.string.length;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
+#if !defined(__aarch64__)
+  if (ir_asm_vector(ae)) return 1;
+  if (ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
+#endif
   if (ae->is_asm_goto) {
     a_label_list_ptr ll;
     for (ll = ae->labels; ll != NULL; ll = ll->next) nlabels++;

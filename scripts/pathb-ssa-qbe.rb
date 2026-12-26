@@ -2421,6 +2421,9 @@ end
           return
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_target_mismatch.')
+          raise QbeUnsupported, "inlining failed in call to 'always_inline' '#{item[1][2].raw[25..-2]}': target specific option mismatch"
+        end
 
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
@@ -4464,6 +4467,7 @@ end
       j = i + 1
       letter = %w[b w k c P n a l].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"   # %cc0: a symbol without relocation text, as %c is here
       idx = nil
       if tpl[j] == "["
         close = j + 1
@@ -4769,6 +4773,7 @@ end
       j = i + 1
       letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"
       idx = nil
       if tpl[j] == "["
         close = j + 1

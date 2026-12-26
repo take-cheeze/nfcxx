@@ -948,7 +948,25 @@ static a_boolean deduce_one_parameter(
 # `__V1`, a weak symbol that another unit's first object has too, and the linker made them one.
 edit.call("lower_name.c", [
   ["static a_constant_ptr mangled_braced_expression(a_constant_ptr           con,\n                                                a_mangling_control_block *mctl)\n/*\nDesignated",
-   %q~/* nfcxx: the names of class values as template arguments, as gcc has them */
+   %q~/* nfcxx: a variable of a function as a template argument (`template <int *P> ...` with a static variable) has the function in its name:
+   the same names in two functions, or in two instances of a template, are two arguments */
+static a_boolean nfcxx_local_static(a_variable_ptr variable)
+{
+  a_source_correspondence *scp = &variable->source_corresp;
+  a_symbol_ptr            sym = (a_symbol_ptr)scp->assoc_info;
+  return scp->enclosing_routine != NULL && !scp->is_class_member && variable->storage_class != (a_storage_class)sc_extern &&
+         sym != NULL && sym->kind == (a_symbol_kind)sk_variable && has_name(variable) &&
+         (scp->is_local_to_function || sym->variant.variable.ptr->promoted_local_static);
+}
+
+static void nfcxx_mangled_local_static(a_variable_ptr variable, a_mangling_control_block *mctl)
+{
+  add_prefix_for_local_entity(variable->source_corresp.enclosing_routine, mctl);
+  mangled_name_with_length(unmangled_or_fabricated_name_of(&variable->source_corresp), mctl);
+  add_discriminator_if_necessary(&variable->source_corresp, mctl);
+}
+
+/* nfcxx: the names of class values as template arguments, as gcc has them */
 
 /* Is an element all zero? An element of a union that is named is one, whatever it holds. */
 static a_boolean nfcxx_zero_element(a_constant_ptr cp)
@@ -1081,6 +1099,9 @@ static void nfcxx_mangled_static_object(a_variable_ptr variable, a_mangling_cont
    "   nfcxx_text_object: of a static object that is a string */\n" \
    "STATIC_THREAD a_boolean nfcxx_value_list = FALSE, nfcxx_text_object = FALSE;\n" \
    "static void nfcxx_mangled_static_object(a_variable_ptr variable, a_mangling_control_block *mctl);\n" \
+   "static a_boolean nfcxx_local_static(a_variable_ptr variable);\n" \
+   "static void nfcxx_mangled_local_static(a_variable_ptr variable, a_mangling_control_block *mctl);\n" \
+   "static void add_discriminator_if_necessary(a_source_correspondence *scp, a_mangling_control_block *mctl);\n" \
    "static void nfcxx_mangled_value_list(a_constant_ptr con, a_mangling_control_block *mctl);\n", 1],
   ["  if (!has_name(variable) &&\n      !struct_binding_container_needs_mangling(variable)) {\n    /* An anonymous union can",
    "  if (!has_name(variable) && !variable->is_template_param_object &&\n      !struct_binding_container_needs_mangling(variable)) {\n    /* An anonymous union can", 1],
@@ -1090,6 +1111,7 @@ static void nfcxx_mangled_static_object(a_variable_ptr variable, a_mangling_cont
   ["    /* Give a variable proper mangling (earlier versions mangled just the\n       name, which is incomplete).  The earlier code is maintained for\n       backward compatibility. */\n" \
    "    mangled_variable_name_with_possible_qualification(variable, mctl);\n",
    "    if (variable->is_template_param_object) nfcxx_mangled_static_object(variable, mctl);\n" \
+   "    else if (nfcxx_local_static(variable)) nfcxx_mangled_local_static(variable, mctl);\n" \
    "    else mangled_variable_name_with_possible_qualification(variable, mctl);\n", 1],
   ["    add_str_to_mangled_name(\"tl\", mctl);\n    mangled_encoding_for_type(type, mctl);\n",
    "    a_boolean value_list = nfcxx_value_list;\n    add_str_to_mangled_name(\"tl\", mctl);\n" \
