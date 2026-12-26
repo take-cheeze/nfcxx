@@ -1,0 +1,1 @@
+- **pathb-c-emit.rb:** Allow narrowing `iconv` from `int` to `unsigned_char` or `short` (fixing 32-bit `--value=4` C-backend builds such as Wio/WASM/Cardputer where `String#setbyte` narrows an `int` word to `unsigned_char`).
