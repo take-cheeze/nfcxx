@@ -137,7 +137,7 @@ void build_cfg(Fn &f) {
   }
   for (size_t i = f.order.size(); i-- > 0;) {   // blocks that only lead to a trap
     Blk &b = f.blk[f.order[i]];
-    b.cold = b.jt == Jhlt || (b.jt == Jjmp && f.blk[b.s1].cold);
+    b.cold = b.rare || b.jt == Jhlt || (b.jt == Jjmp && f.blk[b.s1].cold);
   }
   for (int32_t b : f.order) {   // and those that only an exception leads to
     bool c = b != 0;

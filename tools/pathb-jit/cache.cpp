@@ -48,6 +48,12 @@ struct Hash {
     for (; k + 8 <= s.size(); k += 8) memcpy(&v, s.data() + k, 8), word(v);
     if (k < s.size()) v = 0, memcpy(&v, s.data() + k, s.size() - k), word(v);
   }
+  std::string text() const {
+    std::string s;
+    for (uint64_t v : {a, b})
+      for (int k = 60; k >= 0; k -= 4) s += Hex[v >> k & 15];
+    return s;
+  }
 };
 
 struct Head {
@@ -101,10 +107,18 @@ std::string cache_key(const std::vector<Unit> &units, const std::string &config)
   h.word(units.size());
   for (const Unit &u : units) h.add(u.text);
   if (!config.empty()) h.add(config);   // (none: the key that it was before there was one)
-  std::string s;
-  for (uint64_t v : {h.a, h.b})
-    for (int k = 60; k >= 0; k -= 4) s += Hex[v >> k & 15];
-  return s + Suffix;
+  return h.text() + Suffix;
+}
+std::string cache_digest(const std::string &text) {
+  Hash h;
+  h.add(text);
+  return h.text();
+}
+std::string cache_key(const std::string &digest, const std::string &config) {
+  Hash h;
+  h.add(PATHB_JIT_BUILD), h.word(0);   // (no unit: a key of its own kind)
+  h.add(digest), h.add(config);
+  return h.text() + Suffix;
 }
 
 bool cache_load(const std::string &dir, const std::string &key, std::vector<Object> &objs, size_t *functions) {
@@ -143,7 +157,7 @@ bool cache_load(const std::string &dir, const std::string &key, std::vector<Obje
 }
 
 // (a cache that cannot be written is one that is not there)
-void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions) {
+void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions, bool trim) {
   std::string body(sizeof(Head), 0);
   for (const Object &x : objs) {
     ObjectHead o{x.elf.size(), x.unit, x.text};
@@ -162,7 +176,60 @@ void cache_save(const std::string &dir, const std::string &key, const std::vecto
   bool ok = writeall(fd, body.data(), body.size());
   ok = !close(fd) && ok;
   if (!ok || rename(tmp.c_str(), to.c_str())) return (void)unlink(tmp.c_str());
-  cache_trim(dir.c_str(), 0, key.c_str());
+  if (trim) cache_trim(dir.c_str(), 0, key.c_str());
+}
+
+// The key says everything that tier() decides by. SITES and CHANGED may have more than what it looks at: that is a miss then, never other code.
+std::string Tier::key(const Config &cfg) const {
+  std::string s = "tier ";
+  auto num = [&](uint64_t v) { s += std::to_string(v) + ' '; };
+  auto text = [&](const std::string &x) { num(x.size()), s += x; };
+  text(cfg.key()), text(function), num(size), num((uint64_t)(block + 1)), num(self), num(sites.size());
+  for (const auto &names : sites) {
+    num(names.size());
+    for (const std::string &n : names) text(n);
+  }
+  num(changed.size());
+  for (const std::string &n : changed) text(n);
+  return s;
+}
+
+// The second object of the file is no object: the numbers and names, each behind its length.
+bool cache_load(const std::string &dir, const std::string &key, Object &o, Tier &t) {
+  std::vector<Object> all;
+  size_t functions;
+  if (!cache_load(dir, key, all, &functions) || all.size() != 2) return false;
+  const std::string &s = all[1].elf;
+  size_t at = 0;
+  std::vector<std::string> names;
+  uint64_t n[2];
+  if (s.size() < sizeof n) return false;
+  memcpy(n, s.data(), sizeof n), at = sizeof n;
+  while (at < s.size()) {
+    uint64_t len;
+    if (s.size() - at < sizeof len) return false;
+    memcpy(&len, &s[at], sizeof len), at += sizeof len;
+    if (len > s.size() - at) return false;
+    names.push_back(s.substr(at, len)), at += len;
+  }
+  if (names.empty()) return false;
+  t.calls = n[0], t.guards = n[1], t.symbol = std::move(names[0]);
+  t.inlined.assign(std::make_move_iterator(names.begin() + 1), std::make_move_iterator(names.end()));
+  o = std::move(all[0]);
+  return true;
+}
+
+void cache_save(const std::string &dir, const std::string &key, const Object &o, const Tier &t) {
+  const uint64_t n[2] = {t.calls, t.guards};
+  Object x;
+  x.elf.assign((const char *)n, sizeof n);
+  auto name = [&](const std::string &s) {
+    const uint64_t len = s.size();
+    x.elf.append((const char *)&len, sizeof len), x.elf += s;
+  };
+  name(t.symbol);
+  for (const std::string &s : t.inlined) name(s);
+  cache_save(dir, key, {o, std::move(x)}, 1, false);
 }
 
 // KEEP: a file that stays. Other processes may be at the same files: that one is gone meanwhile is no error, and a file that is being written
