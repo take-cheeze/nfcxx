@@ -2,6 +2,7 @@
 # (tests/nfcxx/nfcxx-bash, through tests/nfcxx/option-state.sh, the default) so that loop-state.sh does not run the frozen copy.
 # A record: '@@ CASE' (the case line as loop-cases.txt has it), '@status N' (the exit status of option-state.sh for that case, not a
 # pipeline's), then the output lines exactly as option-state.sh printed them (not normalized).
+# One later change by hand: -pthread adds -D_REENTRANT (files, cflags), which the frozen driver did not.
 # Regenerated only from the frozen copy; tests/nfcxx/loop-golden.txt is a separate record and is not touched.
 @@ -c a.cpp
 @status 0
@@ -458,6 +459,8 @@ system_paths=
 files+=a.cpp
 files+=-lm
 files+=-L/opt
+files+=-D_REENTRANT
+cflags+=-D_REENTRANT
 srcs+=a.cpp
 @@ a.cpp b.o c.a d.so -rdynamic
 @status 0

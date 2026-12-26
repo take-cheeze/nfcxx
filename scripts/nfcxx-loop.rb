@@ -50,6 +50,8 @@ LOOP_SCALARS = %i[std out outset emit_c emit_hip backend backend_explicit path_b
                   sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
                   ncpp nobj system_paths vec_assoc].freeze
 # the array state of the loop, in the order the text output prints them
+# the options of -E that shape its output (-dM: the macros, which Meson asks for)
+PREPROCESSOR_FLAGS = %w[-P -C -CC -dM -dD -dN -dI -dU -v].freeze
 LOOP_ARRAYS = %i[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].freeze
 
 # The state of the loop (the bash globals of the same names). A scalar records each assignment the loop makes (assigned):
@@ -320,12 +322,14 @@ def run_loop(args, state, ld_available)
     elsif starts_with?(a, "-std=c++") then state.std = "--c++#{a[8..]}"
     elsif starts_with?(a, "-std=gnu++") then state.std = "--gnu++#{a[10..]}"
     elsif a == "-E" then state.preprocess = 1
-    elsif a == "-P" then state.ppflags << "-P"
+    elsif PREPROCESSOR_FLAGS.include?(a) then state.ppflags << a
     elsif a == "-x"
       state.xlang = value_at(args, i, a)
       i += 1
     elsif a == "-" then state.stdin_src = 1
-    elsif a == "-pthread" then state.pthread = 1
+    elsif a == "-pthread"
+      state.pthread = 1
+      [state.cflags, state.files].each { |l| l << "-D_REENTRANT" } # as gcc (autoconf's AX_PTHREAD asks for it)
     # -fopenmp: the link gets libgomp (eccp rejects -fopenmp itself), as nfcxx does (PR #1230)
     elsif a == "-fopenmp" then state.files << "-lgomp"
     elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil

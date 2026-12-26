@@ -1,0 +1,1 @@
+- `-x c++-header` and `-x c-header` (CMake's `target_precompile_headers`): the header is checked and its `.gch` written; `-include` reads the header itself.

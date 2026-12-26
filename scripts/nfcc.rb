@@ -21,6 +21,7 @@ require "etc"
 require "fileutils"
 require "tmpdir"
 require_relative "nfcc-args"
+require_relative "nfcxx-pch"
 
 ROOT = File.expand_path("..", __dir__)
 
@@ -89,12 +90,7 @@ def front_setup(config)
     (ok ? out : "#{out}0\n").sub(/\n+\z/, "")
   end
   env.host_version_line = lambda do
-    line = begin
-      IO.popen([host, "--version"], &:read).lines.first
-    rescue SystemCallError
-      nil
-    end
-    line.to_s.chomp
+    NfcxxQuery.host_line(host) # with "Free Software Foundation" for a gcc: Meson knows a compiler by it
   end
   # -fshort-wchar: the host preprocessor shows a wide literal (the same options, as nfcc's pathb_reason runs it)
   env.wide_literal = lambda do |state, csrc|
@@ -240,6 +236,10 @@ if $PROGRAM_NAME == __FILE__
   slim_flag = argv.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }
   ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_flag
   argv = argv.map { |a| a.start_with?("-flto=") ? "-flto" : a }
+  # -x c-header (scripts/nfcxx-pch.rb): the header compiled as a source, and a stand-in for the .gch
+  if (header = NfcxxPch.plan(argv))
+    exit NfcxxPch.run([RbConfig.ruby, __FILE__], header)
+  end
   # .hs inputs (docs/notes/haskell.md): MicroHs translates them to C first; the rest of nfcc sees only C
   require_relative "nfcc-hs"
   hs_tmp = nil

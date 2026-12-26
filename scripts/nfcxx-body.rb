@@ -797,7 +797,7 @@ module NfcxxBody
       o = File.join(ctmp, "#{n}.o")
       t = trace_start
       if v("backend") == "pathb"
-        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), c, "-o", o])
+        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), *a("sysdirs").map { |d| "-isystem#{d}" }, c, "-o", o])
         if prc != 0
           fail_fallback(c, prc)
         end

@@ -1,0 +1,1 @@
+- `-pthread` defines `_REENTRANT`, as gcc does (autoconf's `AX_PTHREAD` failed, and with it pcre2's configure).

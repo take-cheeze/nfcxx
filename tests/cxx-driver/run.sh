@@ -144,6 +144,43 @@ if [ -x "$tmp/main" ]; then
   "$tmp/main"; got=$?
   [ "$got" -eq 42 ] && ok "-isystem header is used (exit 42)" || bad "-isystem header is used" "exit $got, want 42"
 fi
+# the default backend, not named (its own plan, scripts/nfcxx-pathb.rb), and no fallback to gcc: the plan passes the directory on
+printf '#include <sys_only.h>\nint main(void) { return SYS_ONLY - 7; }\n' > "$tmp/src/sysdir.cpp"; cp "$tmp/src/sysdir.cpp" "$tmp/src/sysdir.c"
+printf '#define SYS_ONLY 7\n' > "$tmp/sys/sys_only.h"
+for opt in "-isystem $tmp/sys" "-isystem$tmp/sys" "-idirafter $tmp/sys" "-idirafter$tmp/sys" "-iquote $tmp/inc -isystem $tmp/sys"; do
+  for s in cpp c; do
+    # shellcheck disable=SC2016,SC2086
+    check "default backend: ${opt//$tmp\//} (.$s)" env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none sh -c '"$0" -o "$@" && "$1"' "$nfcxx" "$tmp/sysdir" $opt "$tmp/src/sysdir.$s"
+  done
+done
+# What a build system asks before it compiles (scripts/nfcxx-query.rb): Meson knows a compiler by the words of --version
+nfcc=$root/nfcc
+for cc in "$nfcxx" "$nfcc"; do
+  n=${cc##*/}
+  "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && ok "$n --version names the GNU host compiler" || bad "$n --version" "no Free Software Foundation"
+  [ "$("$cc" -dumpmachine 2>&1)" = "$(g++ -dumpmachine)" ] && ok "$n -dumpmachine" || bad "$n -dumpmachine" "$("$cc" -dumpmachine 2>&1 | head -1)"
+  [ "$("$cc" -print-file-name=libc.so.6 2>&1)" = "$(g++ -print-file-name=libc.so.6)" ] && ok "$n -print-file-name" || bad "$n -print-file-name" "differs"
+  "$cc" -Wl,--version 2>&1 | grep -qi 'ld\|gold\|linker' && ok "$n -Wl,--version" || bad "$n -Wl,--version" "no linker's name"
+  "$cc" -E -v -x c++ /dev/null 2>&1 | grep -q '^#include <...> search starts here' && ok "$n -E -v" || bad "$n -E -v" "no search list"
+done
+# -pthread defines _REENTRANT (autoconf's AX_PTHREAD looks at it), on every back end
+printf '#ifndef _REENTRANT\n#error no _REENTRANT\n#endif\nint main(void) { return 0; }\n' > "$tmp/src/pt.cpp"; cp "$tmp/src/pt.cpp" "$tmp/src/pt.c"
+for b in "" gcc pathb; do
+  check "-pthread's _REENTRANT (nfcxx, ${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} "$nfcxx" -pthread "$tmp/src/pt.cpp" -o "$tmp/pt"
+  check "-pthread's _REENTRANT (nfcc, ${b:-default} backend)" env -u NFCC_BACKEND ${b:+NFCC_BACKEND=$b} "$nfcc" -pthread "$tmp/src/pt.c" -o "$tmp/pt"
+done
+# A precompiled header (scripts/nfcxx-pch.rb), as CMake's target_precompile_headers makes and uses it
+printf '#ifndef PRE\n#define PRE 5\n#endif\ninline int pre(void) { return PRE; }\n' > "$tmp/src/pre.hxx"
+printf 'int main() { return pre() - 5; }\n' > "$tmp/src/usepre.cpp"
+check "-x c++-header makes X.gch and its dependency file" sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
+check "a source with -include X, X.gch there" sh -c '"$0" -Winvalid-pch -include "$1/src/pre.hxx" "$1/src/usepre.cpp" -o "$1/usepre" && "$1/usepre"' "$nfcxx" "$tmp"
+printf 'int broken(\n' > "$tmp/src/badpre.hxx"
+if "$nfcxx" -x c++-header "$tmp/src/badpre.hxx" -o "$tmp/src/badpre.hxx.gch" > /dev/null 2>&1; then bad "an error in a precompiled header" "accepted"; else ok "an error in a precompiled header"; fi
+# A C library that nfcc links does not depend on the C++ library, also where the linker's --as-needed is off (nixpkgs)
+if [ "$(uname -s)" = Linux ]; then
+  printf 'int three(void) { return 3; }\n' > "$tmp/src/lib3.c"
+  check "nfcc -shared does not need libstdc++" sh -c '"$0" -shared -fPIC -Wl,--no-as-needed "$1/src/lib3.c" -o "$1/lib3.so" && ! readelf -d "$1/lib3.so" | grep "stdc++"' "$nfcc" "$tmp"
+fi
 # -iquote DIR and -idirafter DIR (separate and joined): DIR is an include directory, not an input file
 printf '#include "sepdef.h"\nint main() { return SEP_N == 3 ? 0 : 1; }\n' > "$tmp/src/quote.cpp"
 for opt in -iquote -idirafter; do
