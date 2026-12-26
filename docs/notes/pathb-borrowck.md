@@ -4385,7 +4385,7 @@ A call of a function of the program that releases its parameter on each path cou
 A number is released only where it is on every path, and a place keeps its number only while nothing else may write it: a call, or a
 store through a pointer that is not known, forgets each place whose address is known elsewhere, and a loop forgets at its head what it
 writes. So what is reported is wrong whenever the line is reached, and these are missed: a release on some paths only
-(`if (i == 0) delete p;` in a loop, whose next round is not known to be reached), an object that a container owns (`vector<unique_ptr<T>>::clear`), one with two `shared_ptr`s,
+(`if (i == 0) delete p;` in a loop, whose next round is not known to be reached), one with two `shared_ptr`s,
 and a pointer that passes through memory that a call may write.
 
 ### Spans, optionals and erased iterators
@@ -4426,8 +4426,30 @@ there: `int &r = v[0]; v.push_back(r); return r;` is `inactive-loan` (`tests/bor
 names it, and the front end wrote its `(decl ...)` at the first use, here on one path only, so that the use after the condition was
 `use-after-scope`. It is written at the start of the block now (`ir_fact_block_vars`, `be/nfcxx_ir.c`).
 
-Not reported: an iterator of a vector's `erase` or of `clear()`, a reference to an element after its iterator was erased by key, a
-reference member that is copied from one object to another's, and an object that a container of `unique_ptr`s released.
+Not reported: an iterator of a vector's `erase` or of `clear()`, a reference member that is copied from one object to another's
+(`std::tuple<const int &, int> t = std::forward_as_tuple(n + 1, 2)`), what an object's own destructor frees when a member function gave
+the pointer to it, a `delete` in one round of a loop whose next round uses the pointer, and a compound literal used after its block.
+
+### What a vector's elements point to
+
+`tests/borrowck/cases/element_target_bad.cpp` and `element_target_ok.cpp`; with `--heap-use`, so in the gate only.
+
+`HeapPoints` runs for a function with a local vector of pointers, `std::string_view`s or `std::unique_ptr`s. It gives each slot, register
+and vector the set of everything that is ever put there, in any order of the statements, so a set can be too large but not too small. What
+goes to code that is not followed may be anything afterwards (`lose`). `HeapWalk` asks it at each read or write:
+
+- A pointer read from an element is `use-after-scope: NAME` where **every** local that the vector was ever given the address of (or a
+  view of) has ended on every path. With one still alive, or one source unknown, nothing is said. A string that is moved from counts as
+  unknown, as its characters may live on.
+- An object that `v[i].get()` gave is released by `v.clear()` and the end of `v` (`use-after-free: v`), if no element of `v` is ever moved,
+  released, assigned or handed to code that is not followed.
+
+Three more rules of `HeapWalk`:
+
+- `swap`, the move constructor and the move assignment take a vector's buffer along: a pointer into it dies with the vector that has it last.
+- `m[k]` and `m.at(k)` of a local `map` or `unordered_map` give an element that `m.erase(k)` releases when `k` has the same value, a
+  constant or a variable that was not written in between. The loans do not see it, as an erase of another key keeps the element.
+- `return [&k] { ... };` from a function that returns a `std::function` is `return-local-address: k` (this one is in the checker itself).
 
 ## Census triage: first-party errors
 

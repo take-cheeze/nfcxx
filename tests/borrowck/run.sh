@@ -322,7 +322,7 @@ done
 
 # Objects that keep pointers (constructors that take a view by value, spans, optionals), and iterators around erase(it): the valid
 # programs build and run with no error, and each `// ERROR:` line of the others is reported.
-for src in kept erase element; do
+for src in kept erase element element_target; do
   if $nfcxx -std=c++20 -fborrowck "$cases/${src}_ok.cpp" -o "$tmp/${src}_ok" 2>"$tmp/err" && "$tmp/${src}_ok"; then ok "${src}_ok.cpp: nothing reported"
   else bad "${src}_ok.cpp"; cat "$tmp/err"; fi
   if $nfcxx -std=c++20 -fborrowck -c "$cases/${src}_bad.cpp" -o "$tmp/$src.o" 2>"$tmp/err"; then bad "${src}_bad.cpp was built"; fi
