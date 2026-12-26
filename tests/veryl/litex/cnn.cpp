@@ -38,6 +38,10 @@ static const int DEPTH = sizeof net / sizeof *net;
 #ifndef TIMES
 #define TIMES 0
 #endif
+// 0: no two layers in turns (Pair in driver.h). 1: those that are quicker so, by the estimates. 2: all that can.
+#ifndef PAIRS
+#define PAIRS 1
+#endif
 static const bool KEPT = WEIGHT_BYTES <= WEIGHTS; // all the weights fit into the module at once
 // The output of layer i - 1, at the SDRAM's end; the first image for 0.
 static int8_t *cube(int i) {
@@ -91,20 +95,42 @@ void hellocpp(void) {
     long products = 0;
     bool ok = true;
     for (int i = 0; i < DEPTH; i++) plans[i] = plan(net[i].l), ok &= plans[i].kernels != 0, products += net[i].l.macs();
+    // Two layers in turns, if that is quicker, nothing else needs what is between them and the second does not write over the first one's input.
+    // plan()'s estimates are up to 5 % too low, those of pairs 1 to 3 (MobileNetV2's middle layers).
+    // second[i]: layer i is computed with the one before.
+    static uint8_t second[DEPTH + 1];
+    int pairs_made = 0;
+#if KERNELS == 4
+    for (int i = 0; PAIRS && !KEPT && i + 1 < DEPTH; i++) {
+        const Pair p = pair(net[i].l, net[i + 1].l);
+        if (second[i] || !p.lines || (PAIRS == 1 && p.cost >= (plans[i].cost + plans[i + 1].cost) * 21 / 20) || net[i].from == 0 || net[i + 1].from != i + 1) continue;
+        bool alone = true;
+        for (int j = i + 2; j < DEPTH; j++) alone &= net[j].from != i + 1 && !(net[j].l.sum && net[j].with == i + 1);
+        const int8_t *const in = cube(net[i].from), *const to = cube(i + 2);
+        if (alone && (p.lines >= net[i + 1].l.oh() || to + net[i + 1].l.out_bytes() <= in || in + net[i].l.in_bytes() <= to)) second[i + 1] = 1, pairs_made++;
+    }
+#endif
     Run before;
     Chain chain;
     int next = -1; // where the run before has the next one's writes
     for (int i = 0; ok && i < DEPTH; i++) {
         if (TIMES) next = -1;
         pairs[i] = 0;
-        prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? weights : weights + net[i].weight, (const int16_t *)(operands + net[i].operand),
-                cube(i + 1), [&](const Run &r) {
+        const auto add = [&](const Run &r) {
                     if (writes + 2 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
                     const int n = record(count ? &before : nullptr, r, &runs[writes], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
                     runs[writes + n] = {(uint32_t)CSR_CONV_START_ADDR, 1}, runs[writes + n + 1] = {~0u, 0};
                     (next < 0 ? pairs[i] : (int &)runs[next].value) = n + 2;
                     next = writes + n + 1, writes += n + 2, before = r, count++;
-                }, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with), &chain);
+                };
+        const auto weights_of = [&](int i) { return weights + net[i].weight; };
+        const auto operands_of = [&](int i) { return (const int16_t *)(operands + net[i].operand); };
+#if KERNELS == 4
+        if (second[i]) prepare_pair(net[i - 1].l, net[i].l, pair(net[i - 1].l, net[i].l), cube(net[i - 1].from), weights_of(i - 1), operands_of(i - 1),
+                                    weights_of(i), operands_of(i), cube(i + 1), add, &chain);
+#endif
+        if (!second[i] && !second[i + 1])
+            prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? weights : weights_of(i), operands_of(i), cube(i + 1), add, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with), &chain);
         first[i + 1] = writes;
     }
     int wrong = 0, stopped = 0, right = 0;
@@ -114,6 +140,7 @@ void hellocpp(void) {
         const uint32_t t0 = now();
         uint32_t t = t0;
         for (int i = 0; i < (TIMES ? DEPTH : 1); i++) {
+            if (TIMES && second[i + 1]) continue; // its runs are with the next one's
             Ran ran;
             conv_list_base_write((uint32_t)&runs[first[i]] / 4);
             conv_list_pairs_write(pairs[i]);
@@ -137,7 +164,7 @@ void hellocpp(void) {
     for (int i = 0; TIMES && i < DEPTH; i++)
         printf("cnn: layer %d: %lu cycles, %lu of them computing; %ld products\n", i, (unsigned long)(cycles[i] / IMAGES / PASSES),
                (unsigned long)(steps[i] / IMAGES / PASSES), net[i].l.macs());
-    printf("cnn: %lu cycles an image; %d runs, %ld products\n", (unsigned long)(all / IMAGES / PASSES), count, products);
+    printf("cnn: %lu cycles an image; %d runs, %d pairs of layers in turns, %ld products\n", (unsigned long)(all / IMAGES / PASSES), count, pairs_made, products);
     if (products <= CPU_PRODUCTS) { // the first image on the CPU
         uart_sync();
         const uint32_t t = now();

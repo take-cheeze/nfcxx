@@ -48,9 +48,28 @@ static Layer layer(int i) {
     }
 }
 
+// Two layers for driver.h's prepare_pair(), behind layer i for every fifth i with 4 kernels at a time: b takes a's output. Its data are fill()'s for a
+// and then for b, whose input is a's output.
+static bool paired(int i) { return KERNELS == 4 && i % 5 == 4; }
+static void layers(int i, Layer &a, Layer &b) {
+    random_state = 7 + i * 0x9e3779b9u;
+    for (;;) {
+        const int w = pick(1, 40), h = pick(1, 40), k = pick(1, 40);
+        const bool three = pick(0, 1);
+        a = Layer{w, h, pick(1, i % 2 ? 40 : 200), k, 1, 1, 1, 1};
+        b = Layer{w, h, k, k, three ? 3 : pick(1, 5), three ? 3 : pick(1, 5), pick(1, 3), pick(1, 3)};
+        b.left = pick(0, b.kw - 1), b.right = pick(0, b.kw - 1), b.top = pick(0, b.kh - 1), b.bottom = pick(0, b.kh - 1);
+        b.depthwise = true, b.max = pick(0, 3) == 0;
+        for (Layer *l = &a; l; l = l == &a ? &b : nullptr) l->pad = pick(-128, 127), l->clip = pick(0, 3), l->bias_shift = pick(0, 5), l->shift = pick(5, 12), l->relu = pick(0, 1);
+        if (b.left + w + b.right < b.kw || b.top + h + b.bottom < b.kh || a.macs() + b.macs() > 1000000) continue;
+        const int lines = pair(a, b).lines;
+        if (lines && (i % 3 == 0 || lines < b.oh())) return; // most are split
+    }
+}
+
 static int inputs(const Layer &l) { return l.in_bytes() * (l.sum ? 2 : 1); } // the second tensor of a sum is behind the first
-static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *operand) {
-    for (int i = 0; i < inputs(l); i++) feature[i] = random_bits() >> 8;
+static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *operand) { // feature: null if it is there
+    for (int i = 0; feature && i < inputs(l); i++) feature[i] = random_bits() >> 8;
     int column, channel;
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
@@ -130,6 +149,17 @@ int main() {
         std::vector<int16_t> operand(l.kernels() * 2);
         fill(l, feature.data(), weight.data(), operand.data());
         plain(l, feature.data(), weight.data(), operand.data(), out.data(), feature.data() + l.in_bytes());
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        if (!paired(i)) continue;
+        Layer a, b;
+        layers(i, a, b);
+        feature.resize(inputs(a)), weight.resize(a.kernels() * a.kernel_bytes()), operand.resize(a.kernels() * 2);
+        fill(a, feature.data(), weight.data(), operand.data());
+        std::vector<int8_t> between(a.out_bytes());
+        plain(a, feature.data(), weight.data(), operand.data(), between.data());
+        weight.resize(b.kernels() * b.kernel_bytes()), operand.resize(b.kernels() * 2), out.assign(b.out_bytes(), 0);
+        fill(b, nullptr, weight.data(), operand.data());
+        plain(b, between.data(), weight.data(), operand.data(), out.data());
         std::fwrite(out.data(), 1, out.size(), stdout);
     }
 }

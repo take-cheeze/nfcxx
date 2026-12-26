@@ -93,11 +93,12 @@ if variant == "lite":
     soc.bus.masters["cpu_bus1"] = slow
 added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
 window, overlap = {"conv": "feature"}, {"conv": "out", "chain": "out"}
+into = {"conv": "feature"} if os.environ.get("CONV") == "4" else {} # a write of the others is less than a word
 for kernel in kernels:
     how, _, path = kernel.rpartition(":")
     name = os.path.basename(path).removesuffix(".veryl")
     added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
-                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name)))
+                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name), into=into.get(name)))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":
