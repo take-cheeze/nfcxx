@@ -19,8 +19,9 @@ namespace {
 
 struct Slp {
   Fn &f;
+  const Options &opt;
   const bool rvv;
-  Slp(Fn &fn, bool v) : f(fn), rvv(v) {}
+  Slp(Fn &fn, const Options &o) : f(fn), opt(o), rvv(o.rvv) {}
 
   struct Term {            // a part of an address: times V, or V extended from 32 bits (1: without its sign, 2: with it)
     Ref v;
@@ -323,6 +324,10 @@ struct Slp {
     const size_t tests = apart.size() + wrap.size();
     if (loads ? ops - muls < (n == 2 && tests ? 2 : 1) : n == 2 || tests || nodes[(size_t)root].k != Const) return -1;
     if (tests > 3) return -1;
+    // Alias/wrap-checked SLP duplicates the scalar fallback (~60 B + 20 B per test);
+    // gate it by the speed/size cost model (unchecked SLP shrinks code and always runs).
+    int gain = std::max(6, (int)(ops * (n - 1)));
+    if (tests > 0 && !profitable(opt, {gain, 60 + 20 * (int)tests, f.blk[bi].depth})) return -1;
 
     loc = ins[last].loc;
     std::vector<Ins> pre, vecs, old, cmp;
@@ -459,6 +464,6 @@ struct Slp {
 
 }  // namespace
 
-bool straight(Fn &f, const Options &opt) { return opt.vec && !opt.nofp && Slp(f, opt.rvv).run(); }
+bool straight(Fn &f, const Options &opt) { return opt.vec && !opt.nofp && Slp(f, opt).run(); }
 
 }  // namespace cg

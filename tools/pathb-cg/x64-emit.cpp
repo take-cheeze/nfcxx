@@ -972,7 +972,7 @@ struct X64Emit : Emit {
       MBlk &b = f.blk[k];
       int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
       if (reached[k]) {
-        if (b.loop == k && !m.opt.code16) t(".p2align 4\n");
+        if (b.loop == k && !m.opt.code16 && !m.opt.optsize) t(".p2align 4\n");
         lab(k);
         t(":\n");
       }
