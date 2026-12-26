@@ -53,6 +53,32 @@ GPU time of an N x N matmul, all its kernels, median of 20 (`tests/uop/metal/run
 | 2048 | 9.6 ms (1.8 TFLOPS) | 7.9 ms (2.2) | 6.9 ms (2.5) |
 | 4096 | 73 ms (1.9) | 59 ms (2.3) | 53 ms (2.6) |
 
+### Beside Apple's libraries and MLX
+
+`tests/uop/metal/stock.sh` (M4, macOS 26.5, MLX 0.33): wall time in ms with the inputs on the device, the median of three runs of the
+script, each a median of 40. Each cell is fp32 / fp16; nfcuop's outputs are Float32 in both.
+
+| | nfcuop | MPSMatrix | MPSGraph | MLX | Accelerate (CPU) |
+| --- | --- | --- | --- | --- | --- |
+| matmul 512 x 512 x 512 | 0.50 / 0.44 | 0.46 / 0.41 | 0.38 / 0.38 | 0.48 / 0.42 | 0.16 |
+| matmul 1024 x 1024 x 1024 | 1.60 / 1.28 | 1.04 / 0.79 | 1.04 / 0.80 | 1.59 / 1.50 | 1.14 |
+| matmul 2048 x 2048 x 2048 | 9.06 / 7.10 | 5.21 / 4.76 | 5.22 / 5.71 | 5.35 / 4.95 | 9.12 |
+| matmul 4096 x 4096 x 4096 | 69.5 / 53.0 | 40.0 / 36.4 | 40.0 / 50.0 | 42.1 / 37.5 | 73.9 |
+| matmul 1 x 4096 x 4096 | 1.32 / 1.17 | 0.86 / 0.57 | 0.87 / 0.55 | 0.85 / 0.54 | 0.97 |
+| matmul 32 x 2048 x 4096 | 1.10 / 0.64 | 0.66 / 0.43 | 0.60 / 0.42 | 0.56 / 0.42 | 1.50 |
+| 256 matmuls of 64 x 64 x 64 | 0.52 / 0.51 | | 0.41 / 0.34 | 0.36 / 0.27 | |
+| attention, 12 heads, 1024 tokens, 64 | 4.17 / 3.50 | | 1.69 / 2.77 | 1.47 / 1.36 | |
+| softmax 4096 x 1024 | 0.91 / 0.70 | | 0.63 / 0.60 | 0.60 / 0.40 | |
+| elementwise 2048 x 2048 | 0.76 / 0.59 | | 0.79 / 0.56 | 0.73 / 0.48 | |
+| sum of rows 4096 x 4096 | 0.85 / 0.60 | | 0.87 / 0.56 | 0.83 / 0.53 | |
+
+- Elementwise nodes and reductions are as fast as the others. Large Float32 matmuls take 1.7 times as long as MPS's, and attention 2.8 times
+  as long as `mx.fast.scaled_dot_product_attention`: there is no fused attention here.
+- MLX's attention is that function; its ops one by one take 3.48 / 2.18.
+- Times below 1 ms vary by some 20% from run to run.
+- The Float32 products of all of them are the same to the last bit where they have more than one row (MLX's but for 512): each adds along k
+  in order, with fused multiply-adds, as a plain loop with `fmaf` does.
+
 At 512 the times vary by more than the modes differ. Three ways to use Float16 were compared, at N = 2048 with Float16 inputs:
 
 | products | sums | time | largest error, relative to the largest element |

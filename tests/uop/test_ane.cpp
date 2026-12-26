@@ -2,6 +2,8 @@
 // interpreter; the functions CoreMLOptions::ane composes, over their domains; the ANE's own answers for ties, NaN and infinity; split products; and modules built again and again.
 // SKIP without the private framework or without an ANE.
 //   test_ane bench    also times a matmul with constant weights against CoreMLModule
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -111,6 +113,113 @@ int main(int argc, char** argv) {
       check(false, label + ": " + e.what());
     }
   }
+  // Weights in 8 and 4 bits: the interpreter on the weights rounded here in the same way gives the same, to Float16's error. `split`: products
+  // of the program; the size that is slow to read is that of the stored weights. A column of zeros, and one whose scale Float16 cannot hold.
+  const struct { int64_t m, k, n; bool flip; int bits, split; } stored[] = {{3, 64, 96, false, 8, 1}, {3, 64, 96, true, 8, 1}, {3, 64, 96, false, 4, 1}, {200, 130, 70, true, 4, 1},
+      {2, 2048, 4096, false, 8, 1}, {2, 4096, 4096, false, 8, 2}, {2, 4096, 4096, true, 4, 1}, {2, 8200, 1024, false, 8, 3}};
+  for (const auto& c : stored) {
+    ut::Session s;
+    CoreMLOptions o = for_ane();
+    o.weight_bits = c.bits;
+    const Array x = random_array({c.m, c.k}, 1);
+    Array w = random_array(c.flip ? Shape{c.n, c.k} : Shape{c.k, c.n}, 2, .05), rounded = w;
+    auto place = [&](int64_t l, int64_t j) { return static_cast<size_t>(c.flip ? j * c.k + l : l * c.n + j); };
+    for (int64_t j = 0; j < c.n; j++) {
+      for (int64_t l = 0; l < c.k; l++) {
+        Scalar& v = w.data[place(l, j)];
+        if (j == 1) v.f = 0;
+        if (j == 2) v.f = l % 2 ? 1e-9 : -1e-9;
+      }
+      const int64_t part = c.k >= 8192 ? 2752 : c.k;   // a long sum is of parts (Renderer::split_sum), each with scales of its own
+      for (int64_t from = 0; from < c.k; from += part) {
+        const int64_t to = std::min(c.k, from + part);
+        double top = 0;
+        for (int64_t l = from; l < to; l++) top = std::max(top, std::fabs(w.data[place(l, j)].f));
+        const int most = c.bits == 8 ? 127 : 7;
+        const double scale = float_of_half(half_of(static_cast<float>(top / most)));
+        for (int64_t l = from; l < to; l++) {
+          const double q = scale == 0 ? 0 : std::nearbyint(static_cast<float>(w.data[place(l, j)].f) / static_cast<float>(scale));
+          rounded.data[place(l, j)].f = scale * std::max<double>(-most, std::min<double>(most, q));
+        }
+      }
+    }
+    o.weights["w"] = w;
+    const std::string label = std::to_string(c.bits) + " bits, " + std::to_string(c.m) + "x" + std::to_string(c.k) + "x" + std::to_string(c.n) + (c.flip ? " turned" : "");
+    const auto W = s.placeholder("w", w.shape);
+    try {
+      const CoreMLProgram p = render_coreml({ut::matmul(s.placeholder("x", x.shape), c.flip ? W.swapaxes(0, 1) : W).uop()}, o);
+      check(p.matmuls == c.split && p.compressed == c.split, label + ": " + std::to_string(p.matmuls) + " products, " + std::to_string(p.compressed) + " compressed");
+      check(p.weights.size() < static_cast<size_t>(c.k * c.n * c.bits / 8 + 2 * c.split * c.n + 1024), label + ": " + std::to_string(p.weights.size()) + " bytes");
+      const Array got = ANEModule::build(p)->run({{"x", x}})[0];
+      double most = 0, off = 0;
+      for (int64_t i = 0; i < c.m; i++)
+        for (int64_t j = 0; j < c.n; j++) {
+          double t = 0;
+          for (int64_t l = 0; l < c.k; l++) t += x.data[static_cast<size_t>(i * c.k + l)].f * rounded.data[place(l, j)].f;
+          most = std::max(most, std::fabs(t));
+          const double d = std::fabs(t - got.data[static_cast<size_t>(i * c.n + j)].f);
+          if (!(d <= off)) off = d;
+        }
+      check(off <= 5e-3 * most, label + ": error " + std::to_string(off / most));
+    } catch (const Error& e) {
+      check(false, label + ": " + e.what());
+    }
+  }
+  {   // small weights, and weights that no product reads, stay as they are
+    ut::Session s;
+    CoreMLOptions sum = for_ane(), small = for_ane();
+    sum.weight_bits = small.weight_bits = 8;
+    sum.weights["w"] = random_array({64, 96}, 2);
+    small.weights["v"] = random_array({96, 8}, 3);
+    const auto x = s.placeholder("x", {64, 96});
+    check(render_coreml({(x + s.placeholder("w", {64, 96})).uop()}, sum).compressed == 0, "weights in a sum");
+    check(render_coreml({ut::matmul(x, s.placeholder("v", {96, 8})).uop()}, small).compressed == 0, "small weights");
+  }
+  // A state: c' = c / 2 + x, beside an output that reads it, for some shapes
+  for (const Shape& sh : {Shape{8, 64}, Shape{3, 37}, Shape{2, 4, 5, 33}, Shape{70}}) {
+    ut::Session s;
+    const auto vx = s.placeholder("x", sh), vc = s.placeholder("c", sh), next = vc * 0.5 + vx;
+    const std::string label = "a state of " + to_string(sh);
+    try {
+      const auto m = ANEModule::build(render_coreml({(vc + 1.0).uop(), next.uop()}, for_ane()), {{"c", 1}});
+      const Array a = random_array(sh, 1), b = random_array(sh, 2);
+      Array c = a, one = a;
+      for (Scalar& v : c.data) v.f = 0;
+      for (int step = 0; step < 7; step++) {
+        const Array& in = step % 2 ? a : b;
+        std::map<std::string, Array> f{{"x", in}};
+        if (step == 4) f["c"] = c = b;   // given for one run
+        if (step == 5) m->write("c", c = a);
+        for (size_t k = 0; k < c.data.size(); k++) { one.data[k].f = c.data[k].f + 1; c.data[k].f = c.data[k].f / 2 + in.data[k].f; }
+        const std::vector<Array> got = m->run(f);
+        check(got[1].data.empty() && got[1].shape == sh && rel_err(got[0], one) <= 2e-3, label + ", run " + std::to_string(step) + ": the other output");
+        check(rel_err(m->read("c"), c) <= 2e-3, label + ", run " + std::to_string(step));
+      }
+      // raw: null inputs keep what is there, null outputs are not read
+      std::vector<float> to(c.data.size(), -7), sum(c.data.size());
+      m->run_raw({nullptr, nullptr}, {nullptr, to.data()});
+      m->run_raw({nullptr, to.data()}, {sum.data(), nullptr});
+      bool right = true;
+      for (size_t k = 0; k < to.size(); k++) right &= std::fabs(to[k] - (c.data[k].f / 2 + b.data[k].f)) <= 2e-2 && std::fabs(sum[k] - to[k] - 1) <= 2e-2;
+      check(right, label + ": raw");
+    } catch (const Error& e) {
+      check(false, label + ": " + e.what());
+    }
+  }
+  {
+    ut::Session s;
+    const auto c = s.placeholder("c", {8}), d = s.placeholder("d", {4});
+    const CoreMLProgram p = render_coreml({(c + 1.0).uop(), (c + 1.0).uop(), (d + 1.0).uop(), (c * 2.0).uop()}, for_ane());
+    auto refused = [&](const std::map<std::string, int>& state, const std::string& why) {
+      try { ANEModule::build(p, state); check(false, "accepted: " + why); }
+      catch (const Error& e) { check(std::string(e.what()).find(why) != std::string::npos, why + ": " + e.what()); }
+    };
+    refused({{"x", 0}}, "not an input");
+    refused({{"c", 4}}, "no output 4");
+    refused({{"c", 2}}, "another shape");
+    refused({{"c", 0}}, "another output too");
+    refused({{"c", 3}, {"d", 3}}, "another shape");
+  }
   // Sets of {max, sum} x {axis 0, axis 1} x {x, y} where the compiler gave one reduction another's values, written as reduce_sum or
   // -reduce_sum(-x), beside a node of both x and y. (All 255 sets were tried.)
   for (const int set : {85, 170, 174, 186, 255})
@@ -190,6 +299,39 @@ int main(int argc, char** argv) {
       const double diff = rel_err(a->run(f)[0], ref), ta = a->time_ms(50), tc = c->time_ms(50);
       std::printf("matmul %lld x %lld x %lld: private %.3f ms (%.1f TFLOPS), Core ML %.3f ms, largest difference %.2g\n", static_cast<long long>(z.m),
                   static_cast<long long>(z.k), static_cast<long long>(z.n), ta, 2.0 * static_cast<double>(z.m * z.k * z.n) / ta / 1e9, tc, diff);
+    }
+    for (const auto& z : sizes)
+      if (z.m <= 128) {
+        std::printf("matmul %lld x %lld x %lld:", static_cast<long long>(z.m), static_cast<long long>(z.k), static_cast<long long>(z.n));
+        for (const int bits : {16, 8, 4}) {
+          ut::Session s;
+          CoreMLOptions o = for_ane();
+          o.weight_bits = bits;
+          o.weights["w"] = random_array({z.k, z.n}, 2, .05);
+          const auto m = ANEModule::build(render_coreml({ut::matmul(s.placeholder("x", {z.m, z.k}), s.placeholder("w", {z.k, z.n})).uop()}, o));
+          m->run({{"x", random_array({z.m, z.k}, 1)}});
+          std::printf(" %d bits %.3f ms", bits, m->time_ms(200));
+        }
+        std::printf("\n");
+      }
+    // A state of 2048 x n beside one row, as a cache is: whole runs, where the state stays and where it goes to the host and back
+    for (const int64_t n : {512, 2048}) {
+      ut::Session s;
+      const auto x = s.placeholder("x", {1, n}), c = s.placeholder("c", {2048, n});
+      const auto m = ANEModule::build(render_coreml({(c * 0.5 + x).uop(), ut::matmul(x, c.swapaxes(0, 1)).uop()}, for_ane()), {{"c", 0}});
+      std::vector<float> cache(static_cast<size_t>(2048 * n)), row(static_cast<size_t>(n)), y(2048);
+      auto us = [&](const std::vector<const void*>& in, const std::vector<void*>& out) {
+        std::vector<double> ts;
+        for (int k = 0; k < 100; k++) {
+          const auto t0 = std::chrono::steady_clock::now();
+          m->run_raw(in, out);
+          ts.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(ts.begin(), ts.end());
+        return ts[50];
+      };
+      const double stays = us({nullptr, row.data()}, {nullptr, y.data()}), goes = us({cache.data(), row.data()}, {cache.data(), y.data()});
+      std::printf("a state of 2048 x %lld: %.3f ms a run, %.3f ms if the host has it\n", static_cast<long long>(n), stays, goes);
     }
   }
   std::printf("test_ane: %d checks, %d failed\n", checks, failed);

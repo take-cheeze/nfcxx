@@ -39,6 +39,11 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 - Chains of transposes and reshapes are one of each at most, and operations nothing uses are not written. This saves no time (Apple's
   compiler does it too), but it avoids a bug, below.
 - Weights are blobs in `weights/weight.bin`, in Float16.
+- **Weights in fewer bits** (`CoreMLOptions::weight_bits`): the weights of a `matmul` in 8 bits, or in 4 with `ane`, with a scale for each
+  column of the product (of each part, if the sum is split). The hardware expands them as it reads them, so a product that waits for its
+  weights is faster; which sizes are slow depends on the size as stored, so the split does too. The rounding costs accuracy: on random
+  weights an rms error of 0.9% of the result in 8 bits and 15% in 4. Use 4 only for weights that were trained or chosen for it. Scales
+  for blocks of a column (128 weights) are refused by the ANE's compiler.
 - Rendered: Float32, Int32, Bool, up to 5 dimensions. Refused with `Error`: Int8, Int64, Float64; integer division, shifts and bit
   operations; `Acosh`, `Asinh`, `Atan2`, `Expm1`, `Log1p`; Bool reductions; a graph without an input.
 - There is no convolution: a UOp graph has none (`Conv` is lowered to a matmul per kernel position), and it is not recognised back.
@@ -122,6 +127,9 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
   `localModelPath`, without which the compiler only answers `InvalidMILProgram`; compile, load; one IOSurface per input and output,
   laid out as `modelAttributes` says (rows are padded); `_ANERequest`; evaluate. The sequence is from the reverse engineering in
   [maderix/ANE](https://github.com/maderix/ANE).
+- **State stays on the ANE**: `build(program, {{"cache", 1}})` says that output 1 is the input `cache` of the next run. The program has two
+  requests with the two buffers exchanged, and `run` takes them in turn; nothing is copied. `read` and `write` give and set the value.
+- `run_raw` takes and gives `float` buffers, without the `Array`s; a null input keeps its value, a null output is not read.
 - Multi-input programs work. 150 modules built in one process work too.
 
 | `x @ w`, w constant | `ANEModule`, `ane` | Core ML | without the split: `ANEModule` | Core ML |
@@ -137,8 +145,22 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
 (Evaluation only; Core ML's time includes its handling of the arrays.)
 
 Tried, and not faster on an M4: a 1 x 1 `conv` instead of the `matmul` (in 5 layouts), splitting by rows, more parts than two, and
-`transpose_y`. Not done: Int8 weights, which take another 40% off the products that wait for their weights (4096 x 4096: 0.61 to
-0.37 ms), with an error of 1% on random weights.
+`transpose_y`.
+
+`ANEModule`, by `weight_bits`:
+
+| `x @ w` | 16 | 8 | 4 |
+| --- | --- | --- | --- |
+| 1 x 2048 x 4096 | 0.34 ms | 0.22 ms | 0.14 ms |
+| 1 x 4096 x 4096 | 0.57 ms | 0.35 ms | 0.22 ms |
+| 128 x 4096 x 4096 | 0.63 ms | 0.38 ms | 0.36 ms |
+
+A whole run with a state of 2048 x 2048 takes 0.59 ms, and 1.03 ms if the state goes to the host and back.
+
+**A run costs 0.08 ms at least**, however small the program. No other way into the framework is faster: `_ANEClient`'s
+`evaluateWithModel:` and `doEvaluateDirectWithModel:`, buffers mapped before (`mapIOSurfacesWithRequest:`), and any QoS class take the
+same; requests from 2 or 4 threads take longer. `beginRealTimeTask`, for `evaluateRealTimeWithModel:`, answers no. So
+small work belongs in one program, or on the CPU, where Core ML puts it (0.03 ms for 1 x 1024 x 1024).
 
 ## Measured (Apple M4, macOS 26.5)
 
