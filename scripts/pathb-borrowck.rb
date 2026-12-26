@@ -97,13 +97,28 @@ def octal?(c)
   c >= 48 && c <= 55
 end
 
+# The name in the (struct "N") at I, and the index after it, or nil for another form or a name with an escape.
+def struct_name_at(text, i)
+  return nil unless text.byteslice(i, 9) == '(struct "'
+  j = text.index('"', i + 9)
+  return nil unless j && text.getbyte(j + 1) == 41
+  s = text.byteslice(i + 9, j - i - 9)
+  s.include?('\\') ? nil : [s.b, j + 2]
+end
+
 # The list of top-level forms of TEXT. A form is an Array, or an atom (String, IRStr, IRSym). Equal atoms and equal names are one
-# String: a module says the names of its functions and types, hundreds of bytes each, over and over.
+# String: a module says the names of its functions and types, hundreds of bytes each, over and over. A (struct "N"), and a (ptr T) or a
+# (const T) of a type, is one Array wherever it is said (nearly a third of the forms are types, and few differ), so no code may
+# change a type in place, or tell two places by it.
 def parse_forms(text)
-  top = []
-  open = [] # the forms around CUR
-  cur = top
+  # The items of the forms that are open, one after the other, and where each form starts. A form is made when it ends, of the size
+  # that it has: one that grew item by item would keep room for eight.
+  cur = []
+  open = []
   known = {}
+  structs = {} # NAME => (struct "NAME")
+  pointers = {} # the object_id of a T => (ptr T)
+  consts = {}
   i = 0
   n = text.bytesize
   sp = SPACE_BYTE
@@ -111,14 +126,22 @@ def parse_forms(text)
     c = text.getbyte(i)
     if sp[c]
       i += 1
+    elsif c == 40 && text.getbyte(i + 1) == 115 && text.getbyte(i + 8) == 34 && text.getbyte(i + 6) == 116 && (s, j = struct_name_at(text, i)) && s
+      cur << (structs[s] ||= ['struct', IRStr.new(known[s] ||= s)])
+      i = j
     elsif c == 40
-      open << cur
-      cur = []
+      open << cur.length
       i += 1
     elsif c == 41
       raise BadIR, "unbalanced ')' in IR" if open.empty?
-      done = cur
-      cur = open.pop
+      done = cur.pop(cur.length - open.pop)
+      if done.length == 2 && (done[1].is_a?(Array) || done[1].is_a?(String))
+        if done[0] == 'ptr'
+          done = pointers[done[1].object_id] ||= done
+        elsif done[0] == 'const'
+          done = consts[done[1].object_id] ||= done
+        end
+      end
       cur << done
       i += 1
     elsif c == 34
@@ -141,7 +164,7 @@ def parse_forms(text)
     end
   end
   raise BadIR, "unbalanced '(' in IR" unless open.empty?
-  top
+  cur
 end
 
 # --emitted-only: the text without the library functions that nothing kept refers to, which are most of a module that includes a few

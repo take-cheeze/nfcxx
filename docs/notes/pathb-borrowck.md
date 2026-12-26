@@ -4334,7 +4334,11 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
   `BorrowLayouts` finds of a struct type (`held_type`, `plain_pointer_type`, `loaded_pointers`, `held_offsets`, `external_offsets`)
   is kept by the type's name. The checker of `tools/pathb-cg/x64-isel.cpp` went from 6.5 to 4.6 s, `lib/uop/nfcuop_axera.cpp` from
   6.0 to 4.6 s; `tools/lean/lean_lower.cpp` stayed at 19 s (`--assume-calls`, one run each on a shared machine).
-- `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) takes the compiled checker about 5 minutes and 6 GB. Before, it ran out of 9 GB: the runtime
+- A checker that the kernel kills (status 137, for lack of memory) is a note, `borrow check not run`, and the build goes on.
+- The reader (`parse_forms`) says each `(struct "N")`, `(ptr T)` and `(const T)` once, and makes each list at its size: a third less memory on
+  `lib/ast/nfcast_nodes.cpp` and `lib/poly/nfcpoly.cpp` (818 to 534 MB, 790 to 523 MB), a tenth on `mrb_lower.cpp`. No code may change a type in place.
+- `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) takes the compiled checker about 4.5 minutes and 6 GB. Four jobs on it ran a machine of 15 GB
+  out of memory. Before, it ran out of 9 GB: the runtime
   collects after three times the live bytes were allocated. `gc_max` (`scripts/nfcxx-mrbbc.rb`, `-DMRBBC_GC_MAX_THRESHOLD`) bounds that at
   1.5 GB for this helper. A smaller factor instead (`gc_growth: 100`) costs every module a third more time (`tools/lean/lean_lower.cpp` 18.8 and
   25.0 s), and values of 4 bytes twice the time. CRuby takes 7 to 8 minutes and 1.4 GB.
@@ -4373,7 +4377,7 @@ nfcuop_hir have 9 functions in common, of 726 and 576).
 `--jobs N` searches and checks functions in up to N forks (`BorrowWorkers`); with less than about 20000 statements and expressions to do
 it starts none. A function is searched once the callees before it in the order of one process are done, so the answer is the same. A
 worker that is gone or fails is noticed, and its functions are done by the checker itself. The driver gives N as the processors that are
-idle when the check starts, at most 4, so the checks of a parallel build stay at one process each; `NFCXX_BORROWCK_JOBS=N` sets it.
+idle when the check starts, at most 4 and at most what the free memory holds (30 times the IR's size for each), so the checks of a parallel build stay at one process each; `NFCXX_BORROWCK_JOBS=N` sets it.
 
 | file | one process | `--jobs 4` | all results kept |
 | --- | --- | --- | --- |
