@@ -487,7 +487,7 @@ struct X64Emit : Emit {
           r(i.d, i.sz);
           return nl();
         }
-        op(i.alu == Shl ? "shl" : i.alu == Shr ? "shr" : "sar", i.sz);
+        op(i.alu == Shl ? "shl" : i.alu == Shr ? "shr" : i.alu == Rol ? "rol" : "sar", i.sz);
         if (i.hasimm) {
           o += '$';
           n(i.imm);
@@ -742,8 +742,53 @@ struct X64Emit : Emit {
     keep = b.jt == Jnz;
   }
   // Is the instruction Z a test of a value against 0 that the instruction before it has set the flags of?
-  static bool known(const MBlk &b, size_t z) {
+  static uint8_t swap_signed(uint8_t cc) {
+    switch (cc) {
+      case CcL: return CcG;
+      case CcG: return CcL;
+      case CcLE: return CcGE;
+      case CcGE: return CcLE;
+      case CcE: return CcE;
+      case CcNE: return CcNE;
+      default: return 255;
+    }
+  }
+  static bool known(MBlk &b, size_t z) {
     const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    /* Sub y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF). */
+    if (i.op == MCmp && !i.fp && !i.hasimm && !i.mem.on && i.a > 0 && i.b > 0
+        && p.op == MAlu && p.alu == AluSub && !p.hasimm && !p.mem.on && p.sz == i.sz && p.b == i.b) {
+      if (p.a == i.a) return true;
+      if (z >= 2) {
+        const MIns &m = b.ins[z - 2];
+        if (m.op == MMov && !m.fp && m.sz >= i.sz && m.d == p.a && m.a == i.a) return true;
+      }
+    }
+    /* Neg x (0 - x) followed by Test x, x and a single signed Cmov: swap the signed cc. */
+    if (i.op == MTest && !i.fp && i.a > 0 && i.a == i.b && !i.hasimm && !i.mem.on
+        && p.op == MUn && p.alu == 0 && p.sz == i.sz && p.d > 0) {
+      bool match = (p.d == i.a);
+      if (!match && z >= 2) {
+        const MIns &m = b.ins[z - 2];
+        if (m.op == MMov && !m.fp && m.sz >= i.sz && m.d == p.d && m.a == i.a) match = true;
+      }
+      if (match && z + 1 < b.ins.size() && b.ins[z + 1].op == MCmov) {
+        uint8_t sc = swap_signed(b.ins[z + 1].cc);
+        if (sc != 255) {
+          bool ok = true;
+          for (size_t k = z + 2; k < b.ins.size(); k++) {
+            const MIns &x = b.ins[k];
+            if (x.op == MCmov || x.op == MSet) { ok = false; break; }
+            if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
+              break;
+          }
+          if (ok && (z + 2 < b.ins.size() || b.jt != Jnz)) {
+            b.ins[z + 1].cc = sc;
+            return true;
+          }
+        }
+      }
+    }
     if (i.op != MTest || i.a <= 0 || i.a != i.b || i.hasimm || i.mem.on || p.d != i.a || p.sz != i.sz) return false;
     if (p.op == MAlu) {
       if (p.alu > AluXor) return false;

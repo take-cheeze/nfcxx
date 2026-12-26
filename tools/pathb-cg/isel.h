@@ -590,6 +590,23 @@ struct Sel {
   void instruction(const Ins &i, int32_t p, bool tail) {
     switch (i.op) {
       case Nop: case Cmpxchg0: case Ehptr: case Ehsel: case Rethi: return;
+      case Copy: {
+        if (!need[i.to]) return;
+        if (i.a < 0) {
+          const Con &c = f.con[~i.a];
+          if (c.sym >= 0 && !c.thread) {
+            MIns o = make(MLea, L, i.to);
+            o.mem.on = true;
+            o.mem.sym = c.sym;
+            o.mem.disp = c.v;
+            o.mem.thread = c.ext;
+            return out(o);
+          }
+        }
+        MIns o = make(MMov, i.cls, i.to);
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
       case Callhi:
         if (need[i.to]) upper = {i.a, i.to};
         return;
