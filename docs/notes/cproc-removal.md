@@ -1,5 +1,10 @@
 # Removing cproc
 
+> **Done:** `3rd/cproc`, `scripts/qbe-cc`, `scripts/qbe-prep`, and `--backend=qbe` have all been removed.
+> `3rd/qbe` (`scripts/setup-qbe.sh`) and `tools/qbe-mir` (`3rd/mir`, `3rd/sljit`) were later removed as well, replaced by
+> `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)) and `tools/pathb-jit` ([pathb-jit.md](pathb-jit.md)). The checklist below
+> is kept as historical context.
+
 cproc (`3rd/cproc`, the C front end of the qbe backend: EDG's generated C -> cproc -> QBE) is being replaced by Path B (EDG ->
 typed IR -> QBE IL, no generated C). QBE stays. This note is the checklist: what goes when cproc goes, who still uses it, what
 replaces each use and what is left. A consumer is moved when its tests run on Path B (or gcc), not when it is merely possible.

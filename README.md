@@ -33,7 +33,7 @@ tests/nfcgrind/run.sh     # nfcgrind against callgrind, gcc and Path B -g builds
 tests/profile-ir/run.sh   # --profile-ir against nfcgrind and callgrind, every counter mode, exceptions, -c
 ./nfcc -c x.c -o x.o         # drop-in cc for C, for make/rake/autoconf (docs/notes/realworld.md)
 tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit code>); C++17 evaluation order: docs/notes/eval-order.md
-./nfcxx x.cpp # GNU extended inline asm (__asm__) on the qbe backend: lowered to out-of-line thunks, x86_64 (docs/notes/inline-asm.md); tests/c/inline_asm_*.c
+./nfcxx x.cpp # GNU extended inline asm (__asm__) on Path B: lowered to out-of-line thunks, x86_64 (docs/notes/inline-asm.md); tests/c/inline_asm_*.c
 ./nfcxx --freestanding x.cpp # headers from lib/ only, no hosted libc++/libstdc++ (docs/notes/freestanding.md)
 tests/lib/run.sh          # freestanding library tests (both backends)
 tests/builtins/run.sh     # compiler builtin probes (docs/notes/builtins.md)

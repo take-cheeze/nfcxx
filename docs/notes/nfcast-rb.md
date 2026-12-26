@@ -7,7 +7,7 @@ themselves, with a tier that compiles behind it.
 
 ```
 ruby  --mrbc_rb-->  bytecode  --mrbbc_lower-->  Path B IR  --nfcast-rb-->  runs now (interpreted)
-                                                           \--pathb-qbe-emit, qbe, cc -shared-->  cache/<key>.so  (compiled)
+                                                           \--pathb-qbe-emit, pathb-cg, cc -shared-->  cache/<key>.so  (compiled)
 ```
 
 ## What is interpreted
