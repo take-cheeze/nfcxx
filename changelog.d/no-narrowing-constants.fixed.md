@@ -1,0 +1,1 @@
+- `-Wno-narrowing` also covers constants that do not fit (`std::string s{300}`, `unsigned u{-1}`), as with gcc.

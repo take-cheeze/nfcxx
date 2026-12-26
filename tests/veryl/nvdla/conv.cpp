@@ -34,6 +34,7 @@
     TO = (N) & 2 ? TO OP 2 : TO; \
     TO = (N) & 1 ? TO OP 1 : TO;
 
+// feature: FEATURES bytes, a power of 2, and a place behind its end is one at its start (a ring).
 // feature: `atoms` surfaces, `surface` atoms apart, of h lines, `line` atoms apart, of w atoms of 8 channels. weight: by groups
 // of 8 kernels (the last may be smaller); in a group, atoms -> kh -> kw -> the group's kernels -> 8 channels. operand: bias and
 // multiplier of each kernel. out: atoms of 8 kernels, ow in a line, oh lines, out_surface = ow * oh. `atoms` is the
@@ -53,6 +54,9 @@
 // last one on, with those between two kernels: (outputs of a line - 1) * slide + 3 with the two in front, slide being the stride. The sum of
 // a column where no kernel ends is stored where the next one's goes.
 // The kernels' operands begin at first_kernel, the output at out[first_out], both multiples of 8. corner may have a place in feature added.
+#ifndef FEATURES
+#define FEATURES 4096
+#endif
 extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_t operand[], int8_t out[], int16_t w, int16_t h,
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
                      int16_t left, int16_t top, int16_t ow, int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip,
@@ -166,7 +170,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         first1 = first;
 
         const bool inside = (uint16_t)col < (uint16_t)w && (uint16_t)row < (uint16_t)h && !done;
-        const int32_t from = inside ? at : 0, wt_row = done ? 0 : wt;
+        const int32_t from = (inside ? at : 0) & (FEATURES / 8 - 1), wt_row = done ? 0 : wt; // the memory is a ring
 #define INPUT(L) const int8_t v##L = feature[from * 8 + L], d##L = inside ? v##L : pad;
         INPUT(0) INPUT(1) INPUT(2) INPUT(3) INPUT(4) INPUT(5) INPUT(6) INPUT(7)
 #define PRODUCT(N, L) p##N##L

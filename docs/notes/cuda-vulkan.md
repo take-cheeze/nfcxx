@@ -57,6 +57,10 @@ validation layer checks every device pointer with these settings (`VK_LAYER_SETT
 - **A load after the end of a loop (lavapipe, Mesa 25.2.8).** The body goes on after the last lane has left the loop, and a load from an
   address that all lanes share is not masked: `for (i = 0; i < n; i++) s += p[i];` reads `p[n]`, a fault when no page follows the buffer.
   With `NFCXX_VK_ANY_SUBGROUP=1` the runtime puts a page after each buffer on a device without subgroups of 32.
+- **Directed rounding (Mesa).** `double(float(d)) > d`, the test of whether the nearest float is above a double, is taken for false (the
+  two conversions are dropped, also with `precise`), so `__fmaf_rd` and the others rounded to the nearest. A sum is now rounded by the sign of its
+  error, `small - (f - big)`, in floats; an fma compares the double with the float in two parts, and takes the error of the double's
+  sum too. Mesa's CPU driver (llvmpipe) has the same optimizer, and shows this without an AMD GPU.
 - **`fma` (Mesa).** It may be split into a product and a sum. The runtime turns it into `OpFmaKHR` where `VK_KHR_shader_fma` exists.
 
 A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a

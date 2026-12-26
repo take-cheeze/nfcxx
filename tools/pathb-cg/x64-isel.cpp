@@ -595,8 +595,30 @@ struct X64Sel : Sel {
           return extend(i.to, i.a, i.cls, v == 0xff ? 1 : v == 0xffff ? 2 : 4, false);
         }
         return binary(i, p, AluAnd, true);
-      case Or: return binary(i, p, AluOr, true);
-      case Xor: return binary(i, p, AluXor, true);
+      case Or: case Xor: {
+        if ((i.cls == W || i.cls == L) && i.a > 0 && i.b > 0) {
+          Ins *da = def(i.a), *db = def(i.b);
+          if (da && db && da->cls == i.cls && db->cls == i.cls) {
+            Ins *sl = nullptr, *sr = nullptr;
+            if (da->op == Shl && db->op == Shr) sl = da, sr = db;
+            else if (da->op == Shr && db->op == Shl) sl = db, sr = da;
+            if (sl && sl->a == sr->a && sl->a > 0 && f.isnum(sl->b) && f.isnum(sr->b)) {
+              int64_t w = i.cls == L ? 64 : 32;
+              int64_t c1 = f.num(sl->b), c2 = f.num(sr->b);
+              if (c1 > 0 && c1 < w && c1 + c2 == w) {
+                MIns o = make(MShift, i.cls, i.to);
+                o.alu = Rol;
+                o.tied = true;
+                o.hasimm = true;
+                o.imm = c1;
+                o.a = use(sl->a, i.cls);
+                return out(o);
+              }
+            }
+          }
+        }
+        return binary(i, p, i.op == Or ? AluOr : AluXor, true);
+      }
       case Neg: {
         if (isfp(i.cls)) {
           MIns o = make(MAlu, i.cls, i.to);

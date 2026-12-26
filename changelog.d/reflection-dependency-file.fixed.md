@@ -1,0 +1,1 @@
+- `-freflection` with `-MD`, `-E` or the compile cache: the host's compiler, which lists the headers there, gets the option too when it knows it.

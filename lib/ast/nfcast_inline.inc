@@ -140,6 +140,7 @@ struct Cloner {
     made.emplace_back(c);
     c->line = orig->line;
     c->compound = orig->compound;
+    c->sub_zero = orig->sub_zero;
     return c;
   }
   template <class T>

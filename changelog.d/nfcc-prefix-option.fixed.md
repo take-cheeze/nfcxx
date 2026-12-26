@@ -1,0 +1,1 @@
+- `nfcc -B...` is accepted at the link, as `nfcxx` does; Meson passes `-Bsymbolic-functions` so (harfbuzz).

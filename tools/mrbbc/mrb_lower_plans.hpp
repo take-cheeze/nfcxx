@@ -1394,6 +1394,7 @@ enum IterKind : int {
 };
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
 constexpr int kItArgs = 512, kItDrops = 1024;  // mrbbc_it_run: an argument in R[a+1], and pvf_drops of a pvf_ret block
+constexpr int kItGuard = 2048;        // the runtime's MRBBC_IT_GUARD
 constexpr std::size_t kItSlots = 10;  // the runtime's MRBBC_IT_SLOTS
 struct IterSite {
   std::size_t block_pc = 0;
@@ -1402,6 +1403,11 @@ struct IterSite {
   unsigned nargs = 0;   // the call's arguments (R[a+1] ..)
   bool pairs2 = false;  // the block has exactly two required parameters: Hash#each passes the key and the value as two
   bool disp = false;    // the block reads a disp (iter_needs_disp): the site fills one in a slot of the creator
+  // the program may define the name for the receiver's class (iter_core_guarded): mrbbc_it_begin looks first, and answers 0
+  bool guard = false;
+  // some class of the program defines the name (guard, or a class of its own with an each): the other path's call may keep the
+  // block, so a frame on the stack opens the closure (iter_opens)
+  bool keeps = false;
   bool open = false;    // the other path's closure is opened (mrbbc_clo_open) on a frame on the stack (iter_open_frame)
   // the receiver is a copy of a rest parameter that is not made (vrest_iter_site): the IR names of its extra registers and
   // of R(rest), and whether the call's value (each's receiver) is read
@@ -1493,6 +1499,14 @@ bool iter_core_overridden(const Shared &sh, const std::string &name) {
   return false;
 }
 
+// Whether a site of a name that iter_core_overridden cannot rule out may still be a loop, with a test of the receiver at run time
+// (MRBBC_IT_GUARD: mrbbc_it_begin looks the name up as the send does, and answers 0 when that finds a method: a def, an alias or
+// a native one, whatever defined it and when).
+// Any Enumerator-like class of the program defines each and map, and any extend or prepend rebinds: the closed world's prelude
+// has both. Not for size: the loop is more code than the call. The other path may keep the block (the program's own each), so
+// its closure is opened whatever the receiver is (iter_opens, emit_iter_closure).
+bool iter_core_guarded() { return g_recv_guards && !g_module_mode && !g_shared_dispatch && !g_compact; }
+
 std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                                                   Kind kind);
 
@@ -1503,7 +1517,9 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
 // call, and the loop's direct calls get the frame as the closure would.
 bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSite> &sites) {
   std::map<std::size_t, int> kind_at;
-  for (const auto &e : sites) kind_at[e.second.block_pc] = e.second.kind;
+  for (const auto &e : sites) {
+    if (!e.second.keeps) kind_at[e.second.block_pc] = e.second.kind;
+  }
   bool any = false;
   for (const mrb::Insn &in : decode_lowered(irep)) {
     if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
@@ -1566,7 +1582,8 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     const std::string &name = sym_at(irep, in.args[1], in.pc);
     const int ik = iter_kind_of(name, n);
     if (ik < 0 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
-    if (iter_core_overridden(sh, name)) continue;
+    const bool guard = iter_core_overridden(sh, name);
+    if (guard && !iter_core_guarded()) continue;
     if (landing.count(in.pc) != 0 || enum_sites.count(in.pc) != 0) continue;
     // each_with_index of a blockless map, each, select ... is that call's with_index (mrbbc_with_index, lower_irep's fusion)
     if (ik == kItEachWithIndex) {
@@ -1583,7 +1600,8 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     }
     const mrb::Irep &body = child_at(irep, prev.args[1], prev.pc);
     if (!iter_block_ok(sh, body)) continue;
-    IterSite s{prev.pc, ik, &body, n, false, false, false, {}, {}, false};
+    IterSite s{prev.pc, ik, &body, n, false, false, guard, guard || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0,
+               false, {}, {}, false};
     if (kind == Kind::Block && iter_needs_disp(sh, body)) {
       // the disp is a slot of the function's own (not of a protected region's)
       if (!irep.catches.empty()) continue;
@@ -1985,9 +2003,10 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   const std::string slot = "it" + std::to_string(s.block_pc), st = "$\"" + slot + "\"";
   c.add_slot(slot, kV() * kItSlots);
   const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
+  const std::string begin_kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.guard ? kItGuard : 0)) + ")";
   const std::string args = s.nargs != 0 ? c.reg(a + 1) : c.reg(a);
   // for size, the loop is the runtime's (mrbbc_it_run), which answers 0 for the other path
-  if (g_shared_dispatch && word_layout() && s.vext.empty() && !s.disp &&
+  if (g_shared_dispatch && !s.guard && word_layout() && s.vext.empty() && !s.disp &&
       (!flt_blk(sh, *s.body).ret || flt_blk(sh, *s.body).kind != s.kind)) {
     const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
     const int desc = s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0);
@@ -2016,7 +2035,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
                     l_after = done_label(c);
   const std::string argc = c.fresh(), no = c.fresh();
   c.line("(let " + argc + " long (call long &\"" + (s.vext.empty() ? "mrbbc_it_begin" : "mrbbc_it_vbegin") + "\" " + st + " " +
-         c.reg(a) + " " + args + " " + c.reg(0) + " " + kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
+         c.reg(a) + " " + args + " " + c.reg(0) + " " + begin_kind + (s.vext.empty() ? "" : " " + s.vext) + "))");
   c.line("(let " + no + " bool (eq long " + argc + " (const long 0)))");
   c.line("(if " + no + " (then (goto " + l_slow + ")))");
   // the frames the closure would give the block: this frame, and the home (a method's or the main program's frame, or the
@@ -2096,20 +2115,23 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   const std::string clo = "clo" + std::to_string(s.block_pc);
   c.add_slot(clo, kV());
   const std::string id = num(number_of(sh.block_ids, *s.body, "block"));
+  // (the receiver says whether the call may keep the block; where the program defines the name any may, which the block itself in
+  // its place says)
+  const std::string keeper = c.reg(s.keeps ? dst : dst - s.nargs - 1);
   if (c.kind == Kind::Block) {
     const std::string nd = num(sh.depth.at(&c.irep) - 1);
     c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
            " $\"frame\" %4 %3 %5 (const long " + nd + ")))");
     if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(dst) + " (const long " + nd + ")))");
     if (s.open)  // (map frames of blocks: its frame, home and disp, nd + 1 frames)
-      c.line("(eval (call void &\"mrbbc_clo_open_nested\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + " (const long " +
+      c.line("(eval (call void &\"mrbbc_clo_open_nested\" " + c.reg(dst) + " " + keeper + " (const long " +
              num(sh.depth.at(&c.irep)) + ")))");
     return;
   }
   c.line("(eval (call void &\"mrbbc_block\" " + c.reg(dst) + " $\"" + clo + "\" (const long " + id + ") " + c.reg(0) +
          " $\"frame\" $\"frame\"))");
   if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(dst) + "))");
-  if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
+  if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + keeper + "))");
 }
 
 // Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Rest parameters passed to a method that indexes them,
@@ -2120,6 +2142,10 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
 // ancestors: mrbbc_clo_open_nested lists it on the record of each of those frames that is on the stack, and takes the
 // owner of each that is on the heap. So each ancestor whose frame is on the stack closes it when it goes
 // (iter_open_below: mrbbc_gc_leave_open).
+// Whether the other path of a site may keep its block, so that a frame on the stack opens the closure.
+bool iter_opens(const IterSite &s) {
+  return s.keeps || s.kind == kItMap || s.kind == kItSelect || s.kind == kItReject;
+}
 bool iter_open_chain(const Shared &sh, const mrb::Irep &irep) {
   return sh.block_ids.count(&irep) != 0 && (sh.block_method.count(&irep) != 0 || sh.main_blocks.count(&irep) != 0);
 }
@@ -2128,8 +2154,7 @@ bool iter_open_chain(const Shared &sh, const mrb::Irep &irep) {
 bool iter_open_block(const Shared &sh, const mrb::Irep &body) {
   if (!iter_open_chain(sh, body)) return false;
   for (const auto &e : iter_inline_sites(sh, body, decode_lowered(body), Kind::Block)) {
-    const int kind = e.second.kind;
-    if ((kind == kItMap || kind == kItSelect || kind == kItReject) && !makes_frame_closure(*e.second.body)) return true;
+    if (iter_opens(e.second) && !makes_frame_closure(*e.second.body)) return true;
   }
   return false;
 }
@@ -2145,8 +2170,7 @@ bool iter_open_whole(const Shared &sh, const mrb::Irep &body) {
     if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(body, in.args[1], in.pc))) continue;
     const auto k = at.find(in.pc);
     if (in.op != mrb::OP_BLOCK || k == at.end()) return false;
-    const int kind = k->second->kind;
-    if ((kind == kItMap || kind == kItSelect || kind == kItReject) && makes_frame_closure(*k->second->body)) return false;
+    if (iter_opens(*k->second) && makes_frame_closure(*k->second->body)) return false;
   }
   return true;
 }
@@ -2178,8 +2202,7 @@ bool iter_open_frame(Ctx &c, const mrb::Irep &irep, std::map<std::size_t, IterSi
     if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
     const auto k = at.find(in.pc);
     if (in.op != mrb::OP_BLOCK || k == at.end()) return false;
-    const int kind = k->second->kind;
-    if (kind != kItMap && kind != kItSelect && kind != kItReject) continue;
+    if (!iter_opens(*k->second)) continue;
     if (makes_frame_closure(*k->second->body)) return false;
     open.push_back(k->second);
   }
@@ -3513,7 +3536,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           o << "  (set " << reg(a) << " " << v << ")\n";
           break;
         }
-        if (cr.kind != 1 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
+        if (cr.kind != 1 || cr.imm_kind == 4 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
         o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
           << "))\n";
         break;

@@ -1,0 +1,1 @@
+- With `-std=c++26`, a reference bound to a member of what another local reference refers to (`S &s = p.s;`) was bound to an address in the stack frame: any use of it read or wrote the wrong object (doctest's `SUBCASE` crashed).

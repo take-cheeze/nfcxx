@@ -1,0 +1,107 @@
+# A jump table in functions that are exported and not: the table has addresses inside of a function, which are its code's, also when
+# the function's own address is a slot's stub.
+export function w $pick(w %x, w %y) {
+@s
+	jtab %x, @no, @k0, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9
+@k0
+	%r0 =w mul %y, 2
+	jmp @out
+@k1
+	%r1 =w mul %y, 3
+	jmp @out
+@k2
+	%r2 =w mul %y, 6
+	jmp @out
+@k3
+	%r3 =w mul %y, 11
+	jmp @out
+@k4
+	%r4 =w mul %y, 18
+	jmp @out
+@k5
+	%r5 =w mul %y, 27
+	jmp @out
+@k6
+	%r6 =w mul %y, 38
+	jmp @out
+@k7
+	%r7 =w mul %y, 51
+	jmp @out
+@k8
+	%r8 =w mul %y, 66
+	jmp @out
+@k9
+	%r9 =w mul %y, 83
+	jmp @out
+@no
+	jmp @out
+@out
+	%r =w phi @k0 %r0, @k1 %r1, @k2 %r2, @k3 %r3, @k4 %r4, @k5 %r5, @k6 %r6, @k7 %r7, @k8 %r8, @k9 %r9, @no 7
+	%q =w add %r, 1
+	ret %q
+}
+function w $pick2(w %x, w %y) {
+@s
+	jtab %x, @no, @k0, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9
+@k0
+	%r0 =w mul %y, 5
+	jmp @out
+@k1
+	%r1 =w mul %y, 6
+	jmp @out
+@k2
+	%r2 =w mul %y, 9
+	jmp @out
+@k3
+	%r3 =w mul %y, 14
+	jmp @out
+@k4
+	%r4 =w mul %y, 21
+	jmp @out
+@k5
+	%r5 =w mul %y, 30
+	jmp @out
+@k6
+	%r6 =w mul %y, 41
+	jmp @out
+@k7
+	%r7 =w mul %y, 54
+	jmp @out
+@k8
+	%r8 =w mul %y, 69
+	jmp @out
+@k9
+	%r9 =w mul %y, 86
+	jmp @out
+@no
+	jmp @out
+@out
+	%r =w phi @k0 %r0, @k1 %r1, @k2 %r2, @k3 %r3, @k4 %r4, @k5 %r5, @k6 %r6, @k7 %r7, @k8 %r8, @k9 %r9, @no 7
+	%q =w add %r, 1
+	ret %q
+}
+data $fmt = { b "%d\n", b 0 }
+export function w $main() {
+@s
+	jmp @l
+@l
+	%i =w phi @s 0, @b %i1
+	%n =w phi @s 1, @b %n1
+	%c =w csltw %i, 36
+	jnz %c, @b, @e
+@b
+	%x =w rem %i, 12
+	%a =w call $pick(w %x, w %i)
+	%d =w call $pick2(w %x, w %n)
+	%t =w add %a, %d
+	%n1 =w and %t, 65535
+	%i1 =w add %i, 1
+	jmp @l
+@e
+	%r =w call $printf(l $fmt, ..., w %n)
+	ret 0
+}
+
+# >>> output
+# 16
+# <<<

@@ -66,13 +66,15 @@ inline const std::string &elf_of(const std::string &object) { return object; }
 // What changes the code that is made of a unit: the code cache's key has it.
 struct Config {
   bool slots = false;      // the exported functions of a unit are reached through a slot each (pathb_jit_slots)
+  bool all = false;        // and those that are not exported (pathb_jit_slots with 2): their symbols are hidden ones, which the loader keeps in the unit
   bool slotcalls = false;  // and a call of one in its unit reads the slot itself
   long long profile = 0;   // not 0: each function counts its entries down from this (pathb_jit_profile)
   bool loops = false;      // and the ends of its loops, with the test there too
   bool sites = false;      // and it records the callees of its indirect calls
+  bool osr = false;        // with loops: the count is tested at the start of a loop's round, where the frame can go over to new code (pathb_jit_osr)
   std::string key() const {
-    return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : "") +
-           (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") : "");
+    return std::string(slots ? all ? "allslots " : "slots " : "") + (slotcalls ? "slotcalls " : "") +
+           (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") + (loops && osr ? "osr " : "") : "");
   }
 };
 std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg);
@@ -81,12 +83,28 @@ std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int 
 struct Tier {
   std::string function;                  // as its symbol is
   size_t size = 0;                       // a function of the unit with at most so many instructions and blocks is inlined
-  std::vector<std::string> sites;        // by the profile's site: the one callee that it saw, or nothing
-  std::unordered_set<std::string> current;   // the unit's exported functions whose code is still what the unit says (another one is not inlined)
+  // by the profile's site: the names of the one callee that it saw, sorted (an alias, or an assembler's name of a section's start, is a name of the
+  // same address: the one that the unit has a function of counts), or none
+  std::vector<std::vector<std::string>> sites;
+  std::vector<std::string> changed;      // the unit's exported functions whose code is not what the unit says (not inlined)
   size_t calls = 0, guards = 0;          // what was done: calls inlined, and sites that got a test and the callee inlined
   std::vector<std::string> inlined;      // the exported functions among the inlined ones
+  // pathb_jit_osr: not the function but its continuation at the block BLOCK (osr.cpp), a function of the unit alone under the name SYMBOL
+  int32_t block = -1;
+  bool self = false;                     // the function, if it is exported and has a slot, still has the code that the unit says
+  std::string symbol;
+  std::string key(const Config &cfg) const;   // all of the above that the code depends on besides the unit's text: the code cache's
 };
-Object tier(const Unit &u, Tier &t, const Config &cfg);
+// What is read of a unit's text once for all of its functions that are compiled again. The names are the text's.
+struct Source {
+  struct Scanned;
+  std::shared_ptr<const Scanned> scan;
+  std::vector<std::string> exported;     // the symbols of its exported functions
+  std::unordered_map<std::string_view, bool> weak;   // Marks::weak
+  std::string digest;                    // of the text, for the code cache's keys
+};
+Source source(const Unit &u);
+Object tier(const Unit &u, const Source &s, Tier &t, const Config &cfg);
 
 // ---- inline.cpp (on tools/pathb-cg's form of a function, cg::Fn, as its parser leaves it)
 
@@ -94,6 +112,7 @@ Object tier(const Unit &u, Tier &t, const Config &cfg);
 namespace cg {
 struct Module;
 struct Fn;
+using Ref = int32_t;
 }
 namespace pjit {
 size_t inline_size(const cg::Fn &f);
@@ -101,6 +120,20 @@ bool inline_callee(const cg::Module &m, const cg::Fn &c);
 bool inline_call(cg::Fn &f, int32_t at, size_t k, const cg::Fn &c, int32_t *first, int32_t *last);
 int32_t guard_call(cg::Fn &f, int32_t at, size_t k, int32_t target);
 void redefine(cg::Fn &f);
+int32_t cut(cg::Fn &f, int32_t at, size_t k);
+
+// ---- osr.cpp
+
+constexpr size_t OsrMost = 256;         // more live temporaries than these at a block: no frame leaves there
+struct OsrPlan {
+  std::vector<int32_t> heads;           // the blocks that a jump goes back to, in the order of the blocks
+  std::vector<std::vector<cg::Ref>> live;   // of each: the temporaries that are live behind its phis, by number: the buffer has 8 bytes for each
+  std::vector<char> can;                // of each: whether a frame can leave there
+};
+void loop_ends(const cg::Fn &f, std::vector<char> &back, std::vector<char> &head);
+const char *osr_plan(const cg::Module &m, const cg::Fn &f, OsrPlan &p);   // null, or why no frame of the function can leave it
+std::string osr_name(const std::string &function, int32_t block);
+void osr_continuation(cg::Fn &f, const OsrPlan &p, size_t k);
 
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.
 
@@ -153,8 +186,22 @@ struct Name {
   uint64_t code = 0;
 };
 using Names = std::unordered_map<std::string, Name>;
+// The name in Names of a function with a slot that a unit does not export: no symbol is like that.
+std::string local_name(const Image &im, uint32_t unit, std::string_view name);
+inline bool is_local(const std::string &name) { return name[0] == '\1'; }
+
+// Memory that the code of several images is in (pathb_jit_auto). It goes with the last of them.
+struct Chunk {
+  unsigned char *mem;
+  size_t len, used = 0;
+  Chunk(unsigned char *m, size_t n) : mem(m), len(n) {}
+  Chunk(const Chunk &) = delete;
+  ~Chunk();
+};
 
 struct Image {
+  std::shared_ptr<Chunk> *arena = nullptr;   // of the context: where its code may go when it has no data, and the chunk that it went to
+  std::shared_ptr<Chunk> chunk;
   unsigned char *mem = nullptr;
   size_t len = 0;
   std::unordered_map<std::string, uint64_t> globals;
@@ -180,8 +227,10 @@ struct Image {
     bool tls;
     uint64_t code;                       // with a slot: where the function is
     uint32_t unit;
+    bool local;                          // of the unit alone (Config::all): NAME is local_name's
   };
   std::vector<Unit> sources;             // its units' IL, kept when the profile is on (pathb_jit_tier reads it)
+  std::vector<std::unique_ptr<Source>> read;   // and what was read of each, made when it is needed first
   const Image *origin = nullptr;         // of pathb_jit_tier: the image and the unit of the function, whose own names its code may use
   uint32_t origin_unit = 0;
   std::vector<std::string> inlined;      // of pathb_jit_tier: the exported functions that are inlined in its code
@@ -192,7 +241,14 @@ struct Image {
   bool begun = false;                    // its constructors ran
   char handle = 0;                       // its address is dso
   Profile *profile = nullptr;            // the context's, for code that counts
-  std::vector<std::pair<uint64_t, std::string>> records;   // the functions that count: the record's address and the name
+  struct Counts {
+    uint64_t record;
+    std::string name;
+    uint32_t unit;
+  };
+  std::vector<Counts> records;           // the functions that count: the record's address, the name and the unit
+  uint32_t serial = 0;                   // the context's number of it
+  bool cont = false;                     // of pathb_jit_osr: a continuation of a function of origin
   Image() = default;
   Image(const Image &) = delete;
   Image &operator=(const Image &) = delete;
@@ -207,10 +263,19 @@ struct Profile {           // of a context
   long long (*hot)(void *user, const char *function, const void *sites, size_t n) = nullptr;   // PathbJitHot
   void *user = nullptr;
   pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-  std::unordered_map<uint64_t, std::string> functions;   // by the address of the function's record
+  struct Counted {
+    std::string name;
+    Image *image;
+    uint32_t unit;
+  };
+  std::unordered_map<uint64_t, Counted> functions;   // by the address of the function's record
+  void *(*osr)(void *context, void *record, long long block) = nullptr;   // pathb_jit_osr: the continuation's code, or null
+  long long (*automatic)(void *context, void *record) = nullptr;   // pathb_jit_auto: in the place of hot
+  void *context = nullptr;
 };
 constexpr char ProfPrefix[] = "__pathb_jit_prof.";
 extern "C" void pathb_jit_hot_(void *record);   // what the code calls when a count runs out (__pathb_jit_hot)
+extern "C" void *pathb_jit_osr_(void *record, long long block);   // and when it runs out at the start of a loop's round (__pathb_jit_osr)
 
 // ---- gdb.cpp
 
@@ -221,8 +286,13 @@ void gdb_remove(void *);
 // ---- cache.cpp
 
 std::string cache_key(const std::vector<Unit> &units, const std::string &config);   // the file's name; CONFIG: Config::key
+std::string cache_key(const std::string &digest, const std::string &config);   // of a function of the unit with that digest; CONFIG: Tier::key
+std::string cache_digest(const std::string &text);
 bool cache_load(const std::string &dir, const std::string &key, std::vector<Object> &objs, size_t *functions);
-void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions);
+void cache_save(const std::string &dir, const std::string &key, const std::vector<Object> &objs, size_t functions, bool trim = true);
+// One function that was compiled again (pathb_jit_tier, pathb_jit_osr): its object, and what the Tier says was done.
+bool cache_load(const std::string &dir, const std::string &key, Object &o, Tier &t);
+void cache_save(const std::string &dir, const std::string &key, const Object &o, const Tier &t);
 int cache_trim(const char *dir, unsigned long long max, const char *keep);
 
 // ---- the machine's relocations (reloc.cpp)

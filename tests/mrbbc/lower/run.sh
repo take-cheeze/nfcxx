@@ -596,6 +596,43 @@ else
   fail=1
 fi
 
+# PACKED_DIRECT: a Struct.packed member read in place under a test of the class word its site stored (mrbbc_pkcls): the one
+# use of the table that stores the word, and one for each guarded send. A name another method of the program has takes no guard,
+# and an undef_method or an alias_method takes them all away.
+if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
+  packed_uses() {
+    "$MRBC" -o "$work/packed_uses.rite" "$dir/$1.rb" > /dev/null 2>&1 || { echo mrbc; return; }
+    shift
+    "$work/lower" --value=8 --pointer=8 "$@" "$work/packed_uses.rite" 2> /dev/null | grep -c '(offset @"mrbbc_pkcls"'
+  }
+  got="$(packed_uses packed_direct_names) $(packed_uses packed_direct_names --no-recv-guards) $(packed_uses packed_direct_undef)"
+  if [ "$got" != "2 1 1" ] || ! [ "$(packed_uses packed_direct)" -gt "$(packed_uses packed_direct --no-recv-guards)" ]; then
+    echo "FAIL packed direct: uses of the packed classes' words [$got], expected 2 1 1, and more with guards in packed_direct"
+    fail=1
+  fi
+  # PACKED_ELEM: array[i].member tests for the packed arrays' class and reads the record; not where the member has another method
+  packed_elem_uses() {
+    "$MRBC" -o "$work/packed_elem.rite" "$1" > /dev/null 2>&1 || { echo mrbc; return; }
+    "$work/lower" --value=8 --pointer=8 "$work/packed_elem.rite" 2> /dev/null | grep -c '@"mrbbc_rt_pkarr"'
+  }
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nclass Q\n  def b = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe1.rb"
+  printf 'P = Struct.packed(a: :u8, b: :u8)\nmodule Kernel\n  def [](i) = 1\nend\ndef f(x, i) = [x[i].a, x[i].b]\nf(P.array(1), 0)\n' > "$work/pe2.rb"
+  got="$(packed_elem_uses "$work/pe1.rb") $(packed_elem_uses "$work/pe2.rb")"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
+    fail=1
+  fi
+  # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
+  setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
+  printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
+  "$MRBC" -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
+  got="$(setbyte_uses) $(setbyte_uses --compact)"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL setbyte in place: [$got], expected 1 0"
+    fail=1
+  fi
+fi
+
 if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&
@@ -1438,6 +1475,83 @@ RUBY
     echo "FAIL no_sym_names_ram: the constants are not static nodes"
     fail=1
   fi
+fi
+
+# --no-sym-names: only a name something says as a string keeps one. A constant every reach of which is by its symbol has none
+# (unless the program can look constants up by computed names), nor does a name the attr_* calls of a class body alone use.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ no_sym_names_strings == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/no_sym_names_strings.rb" <<'RUBY'
+class Point
+  UNREAD_LIMIT = 7
+  attr_accessor :unread_x, :unread_y
+end
+p Point.new.nil?
+RUBY
+  { cat "$work/no_sym_names_strings.rb"; echo 'p Point.constants'; } > "$work/no_sym_names_strings_all.rb"
+  : > "$work/no_sym_names_strings.names"
+  for name in no_sym_names_strings no_sym_names_strings_all; do
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    "$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names \
+      --keep-names="$work/no_sym_names_strings.names" "$work/$name.rite" > "$work/$name.ir" 2> /dev/null
+  done
+  # the strings mrbbc_symtab points at
+  strings() {
+    local ir="$work/$1.ir" item
+    for item in $(grep '^(global "mrbbc_symtab"' "$ir" | grep -o 'mrbbc_sym[0-9][0-9]*'); do
+      grep "^(data \"$item\" " "$ir" | grep -o '(string "[^"\\]*' | sed 's/(string "//'
+    done
+  }
+  # (16-byte values have no static constant nodes: the constant's name is said when it is set)
+  unread=unread; [ "$VALUE" = 16 ] || unread='unread\|UNREAD'
+  if [ ! -s "$work/no_sym_names_strings.ir" ] || strings no_sym_names_strings | grep -q "$unread"; then
+    echo "FAIL no_sym_names_strings: a name nothing says as a string has one"
+    fail=1
+  fi
+  if [ "$(strings no_sym_names_strings_all | grep -cx UNREAD_LIMIT)" != 1 ]; then
+    echo "FAIL no_sym_names_strings: Module#constants finds a constant without a string"
+    fail=1
+  fi
+fi
+
+# A trimmed runtime (mrbbc-used-builtins.rb): the core methods' name and parameter tables have only the program's names, and
+# what a class or a method of a name the program has not reaches by that name is not linked.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ used_builtins_names == $MRBBC_LOWER_ONLY ]]; then
+  echo 'x = [3, 1].map(&:succ); p x.rotate, File.basename("a/b")' > "$work/used_builtins_names.rb"
+  mrbc -o "$work/used_builtins_names.rite" "$work/used_builtins_names.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/used_builtins_names.rite" > "$work/used_builtins_names.ir" 2> /dev/null
+  ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/used_builtins_names.ir" "$rt" > "$work/used_builtins_names.h"
+  for want in 'BY_NAME_FILE 1' 'BY_NAME_MARSHAL 0' 'BY_NAME_DIGEST_SHA256 0' 'BY_NAME_CLASS_EVAL 0'; do
+    if ! grep -qx "#define MRBBC_USED_$want" "$work/used_builtins_names.h"; then
+      echo "FAIL used_builtins_names: not $want"
+      fail=1
+    fi
+  done
+  for table in RESPOND_NAMES CORE_SHAPES; do
+    if ! grep "^#define MRBBC_${table}_CUT" "$work/used_builtins_names.h" | grep '"succ"' | grep -vq '"swapcase"'; then
+      echo "FAIL used_builtins_names: $table is not cut to the program's names"
+      fail=1
+    fi
+  done
+fi
+
+# The C emitter turns mrbbc_user_yield's branches (one a block's number) into a table of the blocks' functions.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ user_yield_table == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/user_yield_table.rb" <<'RUBY'
+def twice; [yield(1), yield(2)] end
+a = 5
+p twice { |x| x + a }
+p twice { |x| x * a }
+p proc { |x| x - a }.call(9)
+RUBY
+  mrbc -o "$work/user_yield_table.rite" "$work/user_yield_table.rb" > /dev/null 2>&1
+  for opts in "" "--flat-dispatch"; do
+    "$work/lower" --value="$VALUE" $opts "$work/user_yield_table.rite" > "$work/user_yield_table.ir" 2> /dev/null
+    if grep -q '^(function "mrbbc_user_yield"' "$work/user_yield_table.ir" &&
+       ! ruby "$root/scripts/pathb-c-emit.rb" "$work/user_yield_table.ir" 2> /dev/null | sed -n '/mrbbc_user_yield(/,/^}/p' | grep -q 'tbl\['; then
+      echo "FAIL user_yield_table: a branch a block ${opts:-(in halves)}"
+      fail=1
+    fi
+  done
 fi
 
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then

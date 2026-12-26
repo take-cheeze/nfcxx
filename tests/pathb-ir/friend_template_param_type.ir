@@ -1,0 +1,217 @@
+(ir-module "friend_template_param_type.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "_ZN5sizedI2InIPiLb1EES2_vE5valueE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0x1))))
+(global "_ZN5sizedI2InIPiLb1EES0_IS1_Lb0EEvE5valueE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0x1))))
+(global "_ZN5sizedI2InIPiLb0EES2_vE5valueE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0x0))))
+
+(function "_ZmiILb1ELi42EElRK2InIPiLb1EES4_"
+  (ret long)
+  (params (param %0 "x" (ptr (const (struct "_Z2InIPiLb1EE")))) (param %1 "y" (ptr (const (struct "_Z2InIPiLb1EE")))))
+  (weak)
+  (slot "x" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "y" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"x" %0)
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"y" %1)
+  (let %2 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"x"))
+  (nonnull %2)
+  (let %3 (ptr int) (load (ptr int) %2))
+  (let %4 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+  (nonnull %4)
+  (let %5 (ptr int) (load (ptr int) %4))
+  (let %6 long (pdiff %3 %5 4))
+  (return %6))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "x" (struct "_Z2InIPiLb0EE") 8 8)
+  (slot "a" (array 8 int) 32 4)
+  (slot "y" (struct "_Z2InIPiLb1EE") 8 8)
+  (slot "tmp" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "tmp.1" (const (struct "_Z2InIPiLb1EE")) 8 8)
+  (slot "tmp.2" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "tmp.3" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "tmp.4" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (let %0 (ptr int) (bitcast (ptr int) $"a"))
+  (eval (call void &"_ZN2InIPiLb0EEC1ES0_" $"x" %0))
+  (let %1 (ptr int) (bitcast (ptr int) $"a"))
+  (let %2 (ptr int) (index %1 (const int 5) 4))
+  (eval (call void &"_ZN2InIPiLb1EEC1ES0_" $"y" %2))
+  (let %3 (ptr (const (struct "_Z2InIPiLb1EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp" %3)
+  (let %4 (ptr (struct "_Z2InIPiLb1EE")) (bitcast (ptr (struct "_Z2InIPiLb1EE")) $"tmp.1"))
+  (let %5 (ptr (const (struct "_Z2InIPiLb0EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb0EE"))) $"x"))
+  (eval (call void &"_ZN2InIPiLb1EEC1ILb0EEERKS_IS0_XT_EE" %4 %5))
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.2" $"tmp.1")
+  (let %6 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp"))
+  (let %7 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.2"))
+  (let %8 long (call long &"_ZmiILb1ELi42EElRK2InIPiLb1EES4_" %6 %7))
+  (let %9 bool (ne long %8 (const long 5)))
+  (let %10 bool (const bool 1))
+  (if %9
+    (then)
+    (else
+      (let %11 (ptr (const (struct "_Z2InIPiLb1EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+      (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.3" %11)
+      (let %12 (ptr (const (struct "_Z2InIPiLb1EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+      (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.4" %12)
+      (let %13 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.3"))
+      (let %14 (ptr (const (struct "_Z2InIPiLb1EE"))) (load (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp.4"))
+      (let %15 long (call long &"_ZmiILb1ELi42EElRK2InIPiLb1EES4_" %13 %14))
+      (let %16 bool (ne long %15 (const long 0)))
+      (set %10 %16)))
+  (if %10
+    (then
+      (block
+        (return (const int 1)))))
+  (let %17 (ptr (const (struct "_Z2InIPiLb1EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+  (let %18 int (call int &"_Z6secondIiLb1ELi7EEiRK2InIPiLb1EET_" %17 (const int 3)))
+  (let %19 bool (ne int %18 (const int 10)))
+  (if %19
+    (then
+      (block
+        (return (const int 2)))))
+  (let %20 (ptr (const (struct "_Z2InIPiLb0EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb0EE"))) $"x"))
+  (let %21 int (call int &"_Z5thirdILi3ELi1ELPA3_c0EEiRK2InIPiLb0EE" %20))
+  (let %22 bool (ne int %21 (const int 7)))
+  (if %22
+    (then
+      (block
+        (return (const int 3)))))
+  (let %23 (ptr (const (struct "_Z2InIPiLb0EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb0EE"))) $"x"))
+  (let %24 int (call int &"_Z4pickILb1ELi0EEiRK2InIPiLb0EE" %23))
+  (let %25 bool (ne int %24 (const int 1)))
+  (let %26 bool (const bool 1))
+  (if %25
+    (then)
+    (else
+      (let %27 (ptr (const (struct "_Z2InIPiLb1EE"))) (bitcast (ptr (const (struct "_Z2InIPiLb1EE"))) $"y"))
+      (let %28 int (call int &"_Z4pickILb0ELi0EEiRK2InIPiLb1EE" %27))
+      (let %29 bool (ne int %28 (const int 2)))
+      (set %26 %29)))
+  (if %26
+    (then
+      (block
+        (return (const int 4)))))
+  (return (const int 0)))
+
+(function "_Z6secondIiLb1ELi7EEiRK2InIPiLb1EET_"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const (struct "_Z2InIPiLb1EE")))) (param %1 "q" int))
+  (weak)
+  (slot "tmp" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "q" int 4 4)
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp" %0)
+  (store int $"q" %1)
+  (let %2 int (load int $"q"))
+  (let %3 int (wadd int %2 (const int 7)))
+  (return %3))
+
+(function "_Z5thirdILi3ELi1ELPA3_c0EEiRK2InIPiLb0EE"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const (struct "_Z2InIPiLb0EE")))))
+  (weak)
+  (slot "tmp" (ptr (const (struct "_Z2InIPiLb0EE"))) 8 8)
+  (store (ptr (const (struct "_Z2InIPiLb0EE"))) $"tmp" %0)
+  (return (const int 7)))
+
+(function "_Z4pickILb1ELi0EEiRK2InIPiLb0EE"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const (struct "_Z2InIPiLb0EE")))))
+  (weak)
+  (slot "tmp" (ptr (const (struct "_Z2InIPiLb0EE"))) 8 8)
+  (store (ptr (const (struct "_Z2InIPiLb0EE"))) $"tmp" %0)
+  (return (const int 1)))
+
+(function "_Z4pickILb0ELi0EEiRK2InIPiLb1EE"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const (struct "_Z2InIPiLb1EE")))))
+  (weak)
+  (slot "tmp" (ptr (const (struct "_Z2InIPiLb1EE"))) 8 8)
+  (store (ptr (const (struct "_Z2InIPiLb1EE"))) $"tmp" %0)
+  (return (const int 2)))
+
+(function "_ZN2InIPiLb1EEC1ES0_"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb1EE")))) (param %1 "i" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "i" (ptr int) 8 8)
+  (store (ptr (struct "_Z2InIPiLb1EE")) $"tmp" %0)
+  (store (ptr int) $"i" %1)
+  (let %2 (ptr int) (load (ptr int) $"i"))
+  (let %3 (ptr (struct "_Z2InIPiLb1EE")) (load (ptr (struct "_Z2InIPiLb1EE")) $"tmp"))
+  (nonnull %3)
+  (store (ptr int) %3 %2)
+  (return))
+
+(function "_ZN2InIPiLb1EEC2ES0_"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb1EE")))) (param %1 "tmp" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "tmp.1" (ptr int) 8 8)
+  (store (ptr (struct "_Z2InIPiLb1EE")) $"tmp" %0)
+  (store (ptr int) $"tmp.1" %1)
+  (let %2 (ptr (struct "_Z2InIPiLb1EE")) (load (ptr (struct "_Z2InIPiLb1EE")) $"tmp"))
+  (let %3 (ptr int) (load (ptr int) $"tmp.1"))
+  (eval (call void &"_ZN2InIPiLb1EEC1ES0_" %2 %3))
+  (return))
+
+(function "_ZN2InIPiLb1EEC1ILb0EEERKS_IS0_XT_EE"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb1EE")))) (param %1 "u" (ptr (const (struct "_Z2InIPiLb0EE")))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "u" (ptr (const (struct "_Z2InIPiLb0EE"))) 8 8)
+  (store (ptr (struct "_Z2InIPiLb1EE")) $"tmp" %0)
+  (store (ptr (const (struct "_Z2InIPiLb0EE"))) $"u" %1)
+  (let %2 (ptr (const (struct "_Z2InIPiLb0EE"))) (load (ptr (const (struct "_Z2InIPiLb0EE"))) $"u"))
+  (nonnull %2)
+  (let %3 (ptr int) (load (ptr int) %2))
+  (let %4 (ptr (struct "_Z2InIPiLb1EE")) (load (ptr (struct "_Z2InIPiLb1EE")) $"tmp"))
+  (nonnull %4)
+  (store (ptr int) %4 %3)
+  (return))
+
+(function "_ZN2InIPiLb1EEC2ILb0EEERKS_IS0_XT_EE"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb1EE")))) (param %1 "tmp" (ptr (const (struct "_Z2InIPiLb0EE")))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb1EE"))) 8 8)
+  (slot "tmp.1" (ptr (const (struct "_Z2InIPiLb0EE"))) 8 8)
+  (store (ptr (struct "_Z2InIPiLb1EE")) $"tmp" %0)
+  (store (ptr (const (struct "_Z2InIPiLb0EE"))) $"tmp.1" %1)
+  (let %2 (ptr (struct "_Z2InIPiLb1EE")) (load (ptr (struct "_Z2InIPiLb1EE")) $"tmp"))
+  (let %3 (ptr (const (struct "_Z2InIPiLb0EE"))) (load (ptr (const (struct "_Z2InIPiLb0EE"))) $"tmp.1"))
+  (eval (call void &"_ZN2InIPiLb1EEC1ILb0EEERKS_IS0_XT_EE" %2 %3))
+  (return))
+
+(function "_ZN2InIPiLb0EEC1ES0_"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb0EE")))) (param %1 "i" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb0EE"))) 8 8)
+  (slot "i" (ptr int) 8 8)
+  (store (ptr (struct "_Z2InIPiLb0EE")) $"tmp" %0)
+  (store (ptr int) $"i" %1)
+  (let %2 (ptr int) (load (ptr int) $"i"))
+  (let %3 (ptr (struct "_Z2InIPiLb0EE")) (load (ptr (struct "_Z2InIPiLb0EE")) $"tmp"))
+  (nonnull %3)
+  (store (ptr int) %3 %2)
+  (return))
+
+(function "_ZN2InIPiLb0EEC2ES0_"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "_Z2InIPiLb0EE")))) (param %1 "tmp" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "_Z2InIPiLb0EE"))) 8 8)
+  (slot "tmp.1" (ptr int) 8 8)
+  (store (ptr (struct "_Z2InIPiLb0EE")) $"tmp" %0)
+  (store (ptr int) $"tmp.1" %1)
+  (let %2 (ptr (struct "_Z2InIPiLb0EE")) (load (ptr (struct "_Z2InIPiLb0EE")) $"tmp"))
+  (let %3 (ptr int) (load (ptr int) $"tmp.1"))
+  (eval (call void &"_ZN2InIPiLb0EEC1ES0_" %2 %3))
+  (return))

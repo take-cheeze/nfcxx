@@ -212,6 +212,50 @@ In simulation, MobileNetV2:
 | a pooling's weights once | 7,624,926 |
 | a register and not a FIFO for the writes | 7,603,529 |
 
+### The input's memory is a ring
+
+Of the 7.6 million cycles the module then computes in 5.73 and has nothing to do in 1.86 (counters in the copier, in simulation): 1.76 of
+them it waits for what it loads, 0.05 for a run's registers and 0.04 for the store before. The copier itself loses little: without the first
+layer, whose image comes a byte a cycle, it loads 3,514,888 words in 3,829,138 cycles, 1.09 a word, of which 0.07 are cycles in which the
+SDRAM's controller takes no request and 0.02 the wait for a block's last words. So what is left is how many words there are:
+
+| waits for its loads | cycles |
+| --- | --- |
+| the last layer, 1.28 MB of weights | 320,901 |
+| the first 12 layers, of 112x112 and 56x56, mostly the depthwise ones, whose copies take longer than their sums | 702,902 |
+| the four 1x1 layers of 7x7 from 576 or 960 channels: a part's weights fill their memory, so they are loaded while nothing computes | 231,724 |
+| the other 47 layers | 509,378 |
+
+A strip of a 3x3 layer has two lines of the strip before it, or one with a stride of 2, and loaded them again: 6 lines for 4 in the second
+layer. `conv()` now takes the place of an atom modulo the memory's size (`FEATURES`, a power of 2), so the memory is a ring; the SoC did not
+get larger. Where a run has one surface (a depthwise layer 8 channels at a time, or 8 channels or less), `prepare()` puts what a run loads
+behind what the run before loaded, and a strip loads only the lines the one before does not have. A strip is half the memory at most, as
+before, so the lines of the run that still computes are not written. MobileNetV2 loads 118,944 words less, all in depthwise layers: 7,494,842
+cycles in simulation, 7,487,802 on the board (124.8 ms at 60 MHz).
+
+Two builds asked for 60 MHz, seeds 2 and 4, have 59.5 by the analyser. On the board both had the 60 layers with the SDRAM's test and 8 images
+of MobileNetV2 25 times right, seed 2 also 200 images of ResNet-8 20 times (263,201 cycles) and seed 4 1000 images of digits 50 times (10,664).
+
+### A layer begins in the one before
+
+A layer's first run waited until all of the layer before was stored, and loaded 237,000 words with nothing beside it in all of MobileNetV2.
+With a `Chain`, `prepare()` knows where the last run has its things in the module's memories and where the last two store their output.
+It begins the layer in the halves the last run does not use, if what is loaded fits there, and gives the first run the shortest wait that is
+right: 2 if its output would lie over output not stored yet, or if it loads what the last run stores; 1 if it loads over what the
+module still reads, or what the run before the last stores; else 0. A second run is looked at in the same way, as with wait 0 the layer
+before may still have a store to do. The firmware (`cnn.cpp`) gives the copier one list for the whole network; `TIMES=1` waits after each
+layer as before and prints a time for each. Of MobileNetV2's 64 first runs 23 have wait 0, 15 wait 1 and 26 wait 2. On the board:
+
+| | before | with it |
+| --- | --- | --- |
+| MobileNetV2 | 7,487,802 | 7,461,650 |
+| ResNet-8 | 263,201 | 253,562 |
+| digits | 10,664 | 10,146 |
+
+What is left for MobileNetV2 is words: in the first layers and the last, copies alone take longer than the sums. A depthwise layer and the
+1x1 layer behind it in one pass, without the SDRAM between them, would save the most of them, and is not done.
+
+## An image as the input
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
 `[row][column][channel]`, and the copier (`window` of `add_kernel` in `scripts/veryl_litex.py`) makes an atom of each pixel of a line and its
@@ -415,11 +459,13 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | for the first layer too; 16 KiB of input and 8 of output; an estimate with the runs' times in it ("Where the module waits") | 9,169,620 |
 | a row of a depthwise kernel of 3x3 a step (`slide`) | 8,253,549 |
 | the copier reads the runs' registers, and what is with it ("The CPU's reads of the SDRAM") | 7,596,090 |
+| the input's memory is a ring | 7,487,802 |
+| a layer begins in the one before | 7,461,650 |
 
-The last is 127 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+The last is 124 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
 of which the depthwise layers were 2.6; they are 1.1 now, 5.7 in all, and what most of them wait for is the copying of their input and
-output: the network has 3.8 million words to load and 1.7 to store, of which the last layer's weights are 0.32. 64 products in every cycle
-would be 4.7 million. ResNet-8 takes 263,254 cycles, 4.4 ms, and the digit network 10,684, 0.18 ms.
+output: 3.5 million words are loaded and 1.7 stored, of which the last layer's weights are 0.32. 64 products in every cycle
+would be 4.7 million. ResNet-8 takes 253,562 cycles, 4.2 ms, and the digit network 10,146, 0.17 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

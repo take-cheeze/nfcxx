@@ -1,0 +1,38 @@
+# The count of a loop is in a slot that the loop writes through an address which it reads from another slot. When the loop's first block asks
+# what the loop writes, that address is still a copy of the slot's (its block has not had its turn): the count is not the one before the loop.
+export
+function w $count(w %n) {
+@start
+	%i =l alloc4 4
+	%p =l alloc8 8
+	storew 0, %i
+	jmp @loop
+@loop
+	storel %i, %p
+	%a =l loadl %p
+	%c =w loadw %a
+	%t =w csltw %c, 7
+	jnz %t, @body, @end
+@body
+	storel %i, %p
+	%b =l loadl %p
+	%c1 =w add %c, 1
+	storew %c1, %b
+	%n =w add %n, 2
+	jmp @loop
+@end
+	%r =w loadw %i
+	%r =w mul %r, 100
+	%r =w add %r, %n
+	ret %r
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int count(int);
+# int main(void) { printf("%d\n", count(3)); return 0; }
+# <<<
+
+# >>> output
+# 717
+# <<<

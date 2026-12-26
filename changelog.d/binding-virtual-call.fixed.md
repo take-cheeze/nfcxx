@@ -1,0 +1,1 @@
+- A virtual call through a structured binding of a reference member (`for (auto [k, v] : table) v.f()` where the iterator gives a pair of references) called the function of the static type; it is dispatched now (toml++).

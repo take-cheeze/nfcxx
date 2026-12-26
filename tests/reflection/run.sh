@@ -23,6 +23,7 @@ int main() {
 #endif
 }
 EOF
+echo 'constexpr auto r = ^^int; int main() { return 0; }' > "$tmp/plain.cpp"
 cat > "$tmp/macro.cpp" <<'EOF'
 int main() {
 #ifdef __cpp_impl_reflection
@@ -45,10 +46,10 @@ for be in default $backends; do
   sel=(); [ "$be" = default ] || sel=(--backend="$be")
   run "$be: -freflection" 42 "${sel[@]}" -std=c++26 -freflection "$tmp/refl.cpp"
   run "$be: -freflection twice" 42 "${sel[@]}" -std=c++26 -freflection -freflection "$tmp/refl.cpp"
-  if ./nfcxx "${sel[@]}" -std=c++26 "$tmp/refl.cpp" -o "$tmp/exe" >"$tmp/err" 2>&1; then
+  if ./nfcxx "${sel[@]}" -std=c++26 "$tmp/plain.cpp" -o "$tmp/exe" >"$tmp/err" 2>&1; then
     bad "$be: no -freflection, ^^ refused" "compiled"
   else ok "$be: no -freflection, ^^ refused"; fi
-  if ./nfcxx "${sel[@]}" -std=c++26 -freflection -fno-reflection "$tmp/refl.cpp" -o "$tmp/exe" >"$tmp/err" 2>&1; then
+  if ./nfcxx "${sel[@]}" -std=c++26 -freflection -fno-reflection "$tmp/plain.cpp" -o "$tmp/exe" >"$tmp/err" 2>&1; then
     bad "$be: -fno-reflection after -freflection" "compiled"
   else ok "$be: -fno-reflection after -freflection"; fi
   run "$be: __cpp_impl_reflection with -freflection" 1 "${sel[@]}" -std=c++26 -freflection "$tmp/macro.cpp"
@@ -59,6 +60,15 @@ for be in default $backends; do
   else bad "$be: -c then link" "$(head -2 "$tmp/err" | tr '\n' ' ')"; fi
   if ./nfcxx "${sel[@]}" -std=c++26 -freflection -fsyntax-only "$tmp/refl.cpp" 2>"$tmp/err"; then ok "$be: -fsyntax-only"
   else bad "$be: -fsyntax-only" "$(head -2 "$tmp/err" | tr '\n' ' ')"; fi
+  # the host's compiler writes the dependency file and does -E: with the option where it knows it, else a header that only a
+  # program with reflection includes would be missing
+  if g++ -std=c++26 -freflection -E -x c++ /dev/null >/dev/null 2>&1; then
+    printf '#ifdef __cpp_impl_reflection\n#include "only.h"\n#endif\nint main() { return N; }\n' > "$tmp/dep.cpp"; echo 'enum { N = 1 };' > "$tmp/only.h"
+    if ./nfcxx "${sel[@]}" -std=c++26 -freflection -MD -MF "$tmp/dep.d" -c "$tmp/dep.cpp" -o "$tmp/dep.o" 2>"$tmp/err" && grep -q only.h "$tmp/dep.d"
+    then ok "$be: -MD"; else bad "$be: -MD" "$(head -2 "$tmp/err" "$tmp/dep.d" | tr '\n' ' ')"; fi
+    if ./nfcxx "${sel[@]}" -std=c++26 -freflection -E "$tmp/dep.cpp" 2>"$tmp/err" | grep -q 'N = 1'; then ok "$be: -E"
+    else bad "$be: -E" "$(head -2 "$tmp/err" | tr '\n' ' ')"; fi
+  fi
 done
 
 echo "$pass passed, $fail failed"

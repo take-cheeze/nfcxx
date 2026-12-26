@@ -40,6 +40,15 @@ if $nfcxx -fborrowck "$cases/refused.cpp" "$cases/callee.cpp" -o "$tmp/refused" 
   grep -q 'borrow check partly checked: 1 of 1 functions' "$tmp/err" && ok "a call without a contract is a note and the program builds" \
     || { bad "call without a contract: no note"; cat "$tmp/err"; }
 else bad "call without a contract did not build"; cat "$tmp/err"; fi
+printf 'int g(int);\nint *h(int);\nint main(int c, char **) { return *h(g(c)); }\n' >"$tmp/apart.cpp"
+if ! $nfcxx -fborrowck -c "$tmp/apart.cpp" -o "$tmp/apart.o" 2>"$tmp/err"; then bad "calls that reach no local did not build"; cat "$tmp/err"
+elif grep -q 'partly checked' "$tmp/err"; then bad "calls that reach no local: a note"; cat "$tmp/err"; else ok "calls that reach no local leave the function checked whole"; fi
+# A checker that the kernel kills for lack of memory: a note, and the build goes on.
+mkdir -p "$tmp/shim"
+printf '#!/bin/sh\ncase "$*" in *pathb-borrowck.rb*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+chmod +x "$tmp/shim/timeout"
+if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/killed.o" 2>"$tmp/err" && grep -q 'borrow check not run: the checker was killed' "$tmp/err"
+then ok "a checker that is killed is a note and the program builds"; else bad "a killed checker"; cat "$tmp/err"; fi
 if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/refused.o" 2>"$tmp/err" && grep -q 'borrow check not run (refused)' "$tmp/err"
 then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"
@@ -208,7 +217,7 @@ member_ptr_temp use-after-scope: tmp
 LIST
 
 # Heap memory after its release (--heap-use), and values that keep a dead address: each error at its place, and no other.
-for c in valid_heap valid_lists; do
+for c in valid_heap valid_lists valid_unwind; do
   if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then ok "$c.cpp builds and runs"
   else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
 done
@@ -227,6 +236,8 @@ moved use-after-move a 21
 unique_scope use-after-free a 22
 unique_reset use-after-free a 23
 shared_temp use-after-free tmp 24
+second_round use-after-free p 25
+known_test use-after-free p 26
 LIST
 sort >"$tmp/dangling_values.want" <<'LIST'
 list_assigned inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 9
@@ -320,6 +331,17 @@ for ir in tests/pathb-borrow/summaries/*.ir tests/pathb-borrow/inferred/*.ir; do
 done
 [ "$same" -gt 0 ] && ok "shared cache: $same programs have the same answers"
 
+# Objects that keep pointers (constructors that take a view by value, spans, optionals), and iterators around erase(it): the valid
+# programs build and run with no error, and each `// ERROR:` line of the others is reported.
+for src in kept erase element element_target optional; do
+  if $nfcxx -std=c++20 -fborrowck "$cases/${src}_ok.cpp" -o "$tmp/${src}_ok" 2>"$tmp/err" && "$tmp/${src}_ok"; then ok "${src}_ok.cpp: nothing reported"
+  else bad "${src}_ok.cpp"; cat "$tmp/err"; fi
+  if $nfcxx -std=c++20 -fborrowck -c "$cases/${src}_bad.cpp" -o "$tmp/$src.o" 2>"$tmp/err"; then bad "${src}_bad.cpp was built"; fi
+  while IFS= read -r want; do
+    if grep -Fq -- "$want" "$tmp/err"; then ok "${src}_bad.cpp: $want"; else bad "${src}_bad.cpp: no $want"; fi
+  done < <(sed -n 's,^// ERROR: ,,p' "$cases/${src}_bad.cpp")
+done
+
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.
 echo 'int g() { return 0; }' > "$tmp/g.cpp"
@@ -334,5 +356,13 @@ route "two sources" $nfcxx "$tmp/g.cpp"
 route "two sources, general route" env NFCXX_TEST_UNKNOWN=1 $nfcxx "$tmp/g.cpp"
 route "--backend=pathb" $nfcxx --backend=pathb
 route "--freestanding" $nfcxx --backend=pathb --freestanding
+
+# The reader's memory under plain ruby, which is what runs the checker where the driver has no compiled helpers: a list taken off the end
+# of the open items must not share their buffer (it took over 6 GB for a module of 25 MB).
+{ echo '(ir-module "many" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))'
+  seq 1 30000 | sed 's/.*/(data "d&" (const) (align 4) (bytes 1 2 3 4 5 6 7 8))/'; } >"$tmp/many.ir"
+(ulimit -v 1500000; ruby scripts/pathb-borrowck.rb "$tmp/many.ir") >"$tmp/many.out" 2>&1 || true   # (it has no function: refused)
+if grep -q '^refused: no functions to analyze' "$tmp/many.out"
+then ok "a module of many forms is read in little memory by ruby"; else bad "the reader's memory"; tail -2 "$tmp/many.out" | cut -c1-200; fi
 
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

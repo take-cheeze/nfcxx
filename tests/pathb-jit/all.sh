@@ -5,5 +5,6 @@
 cd "$(dirname "$0")" || exit 2
 fail=0
 for s in run host asm cache cases; do ./$s.sh || fail=1; done
+./fuzz.sh 25 48 || fail=1   # (seeds that found something, 29, 30 and 43, are among them)
 [ -n "${PATHB_JIT_ARCH:-}" ] || [ "$(uname -s)" = Darwin ] || ./gdb.sh || fail=1
 exit $fail

@@ -1303,11 +1303,11 @@ void t_pack(State& S, Args a, Rets& r, Native&) {
 }
 
 void t_move(State& S, Args a, Rets& r, Native&) {
-  check_table(S, a, 1, "move");
-  std::int64_t f = check_int(S, a, 2, "move");
+  std::int64_t f = check_int(S, a, 2, "move");  // the numbers first, then the tables, as ltablib.c
   std::int64_t e = check_int(S, a, 3, "move");
   std::int64_t t = check_int(S, a, 4, "move");
   int tt = a.n >= 5 && !a.v[4].is_nil() ? 5 : 1;
+  check_table(S, a, 1, "move");
   check_table(S, a, tt, "move");
   if (e >= f) {
     if (!(f > 0 || e < INT64_MAX + f)) S.arg_error(3, "move", "too many elements to move");
@@ -1424,7 +1424,11 @@ void m_fmod(State& S, Args a, Rets& r, Native&) {
       r.push(Value::integer(a.v[0].i % d));
     }
   } else {
-    r.push(Value::number(std::fmod(check_num(S, a, 1, "fmod"), check_num(S, a, 2, "fmod"))));
+    // The second argument is checked first: the reference Lua 5.4 (built by gcc) evaluates the arguments of C's fmod from the
+    // right, so `math.fmod(nil, nil)` names argument #2 there. Two calls in one argument list would leave the order to the compiler.
+    double y = check_num(S, a, 2, "fmod");
+    double x = check_num(S, a, 1, "fmod");
+    r.push(Value::number(std::fmod(x, y)));
   }
 }
 
@@ -1514,7 +1518,9 @@ void m_min(State& S, Args a, Rets& r, Native&) {
   r.push(a.v[best]);
 }
 void m_ult(State& S, Args a, Rets& r, Native&) {
-  r.push(Value::boolean(static_cast<std::uint64_t>(check_int(S, a, 1, "ult")) < static_cast<std::uint64_t>(check_int(S, a, 2, "ult"))));
+  std::int64_t x = check_int(S, a, 1, "ult");  // one check per statement: the order of the operands of `<` is not specified
+  std::int64_t y = check_int(S, a, 2, "ult");
+  r.push(Value::boolean(static_cast<std::uint64_t>(x) < static_cast<std::uint64_t>(y)));
 }
 
 // xoshiro256** exactly as Lua 5.4 does it, so that a seeded sequence equals Lua's.

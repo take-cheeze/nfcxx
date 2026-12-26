@@ -19,14 +19,16 @@ cc_bin=${NFCXX_GCC:-cc}
 case $cc_bin in *cosmocc*) out=${PATHB_LDRT_OUT:-$root/build/pathb-ldrt-cosmo} ;; esac
 src=$root/be/nfcxx_ldrt.c
 vla=$root/be/nfcxx_vla.c
+nest=$root/be/nfcxx_ompnest.c
 lib=$out/libnfcxxld.a
-if [ ! -f "$lib" ] || [ "$src" -nt "$lib" ] || [ "$vla" -nt "$lib" ]; then
+if [ ! -f "$lib" ] || [ "$src" -nt "$lib" ] || [ "$vla" -nt "$lib" ] || [ "$nest" -nt "$lib" ]; then
   mkdir -p "$out"
   tmp=$(mktemp -d "$out/.tmp.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
   # -ffunction-sections: one helper per archive member would be better, but one object keeps the link line trivial
   "$cc_bin" -O2 -fno-strict-aliasing -fPIC $defines -c -o "$tmp/nfcxx_ldrt.o" "$src"
   "$cc_bin" -O2 -fno-strict-aliasing -fPIC -c -o "$tmp/nfcxx_vla.o" "$vla"
-  ar rcs "$tmp/libnfcxxld.a" "$tmp/nfcxx_ldrt.o" "$tmp/nfcxx_vla.o"
+  "$cc_bin" -O2 -fno-strict-aliasing -fPIC -c -o "$tmp/nfcxx_ompnest.o" "$nest"
+  ar rcs "$tmp/libnfcxxld.a" "$tmp/nfcxx_ldrt.o" "$tmp/nfcxx_vla.o" "$tmp/nfcxx_ompnest.o"
   mv "$tmp/libnfcxxld.a" "$lib"
 fi
 # A harness with exception tables (eh-tables beside its cpfe): a GNU ld input script in place of the archive, which puts

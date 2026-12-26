@@ -37,7 +37,7 @@ struct Pb {
   Pb& entry(int field, const std::string& key, const Pb& value) { return m(field, Pb().s(1, key).m(2, value)); }   // of a map<string, message>
 };
 
-enum MilType { kBool = 1, kString = 2, kF16 = 10, kF32 = 11, kI32 = 23 };   // MILSpec.DataType
+enum MilType { kBool = 1, kString = 2, kF16 = 10, kF32 = 11, kI8 = 21, kI32 = 23, kI4 = 25 };   // MILSpec.DataType
 
 const char* mil_name(MilType t) {
   switch (t) {
@@ -45,7 +45,9 @@ const char* mil_name(MilType t) {
     case kString: return "string";
     case kF16: return "fp16";
     case kF32: return "fp32";
+    case kI8: return "int8";
     case kI32: return "int32";
+    case kI4: return "int4";
   }
   return "?";
 }
@@ -110,7 +112,9 @@ constexpr int kMixed = 4;
 class Renderer {
  public:
   // `products`: Float16 sums as products with ones.
-  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane || o.weight_bits != 16 ? kF16 : kF32) {
+    if (o.weight_bits != 16 && o.weight_bits != 8 && !(o.weight_bits == 4 && o.ane)) throw Error("render_coreml: weights of " + std::to_string(o.weight_bits) + " bits: 16, 8, or 4 with CoreMLOptions::ane");
+  }
   // Whether the program has the reductions that the ANE's compiler can mix up: a Float16 sum and three others (see sum()).
   bool mixes() const { return summed_ && reductions_ >= kMixed; }
 
@@ -166,7 +170,7 @@ class Renderer {
       block.s(2, f);
       results += (results.empty() ? "" : ", ") + f;
     }
-    prog_.text = "program(1.0)\n{\n    func main<ios16>(" + params + ") {\n" + prog_.text + "    } -> (" + results + ");\n}\n";   // CoreML6 is ios16
+    prog_.text = "program(1.0)\n{\n    func main<" + std::string(prog_.compressed && opt_.weight_bits == 4 ? "ios18" : "ios16") + ">(" + params + ") {\n" + prog_.text + "    } -> (" + results + ");\n}\n";   // CoreML6 is ios16
     block.b += ops_.b;
     const char* opset = "CoreML6";   // specification version 7: macOS 13
     fn.s(2, opset).entry(3, opset, block);
@@ -209,6 +213,7 @@ class Renderer {
     Lit val;
     bool has_val;
     std::function<std::string()> blob;   // the elements of a constant in weight.bin
+    int bits = 16;   // 8 or 4: they are floats, to be stored in so many bits with a scale for each row
   };
   std::vector<Node> nodes_;
   // What transposes and reshapes made of another tensor: its axes longer than 1 are the base's axes `order`, in that order. So a
@@ -303,6 +308,7 @@ class Renderer {
       if (live[k]) write(nodes_[k]);
   }
   void write(Node& n) {
+    if (n.bits != 16) return write_compressed(n);
     if (n.blob) {
       n.val = blob(n.t, n.shape, n.blob());
       n.has_val = true;
@@ -321,6 +327,47 @@ class Renderer {
     prog_.operations++;
     prog_.matmuls += n.type == "matmul" && !sums_.count(n.out);
     prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out + " = " + n.type + "(" + params + ")[name = " + string(n.out).s + (n.has_val ? ", val = " + n.val.s : "") + "];\n";
+  }
+  // [rows, k] weights as integers of `bits` bits, each row with a scale of its own, and the operation that Core ML and the ANE's compiler
+  // take for "weights stored so" (the ANE expands them as it reads them)
+  void write_compressed(const Node& n) {
+    const std::string raw = n.blob();
+    const size_t rows = static_cast<size_t>(n.shape[0]), k = static_cast<size_t>(n.shape[1]);
+    const int most = (1 << (n.bits - 1)) - 1;
+    std::string stored(rows * k * static_cast<size_t>(n.bits) / 8, '\0');
+    std::vector<uint16_t> scales(rows);
+    std::vector<float> row(k);
+    for (size_t r = 0; r < rows; r++) {
+      std::memcpy(row.data(), raw.data() + r * k * 4, k * 4);
+      float top = 0;
+      for (float v : row) top = std::max(top, std::fabs(v));
+      if (!std::isfinite(top)) throw Error("render_coreml: weights that are not finite cannot be stored in " + std::to_string(n.bits) + " bits");
+      scales[r] = half_of(top / static_cast<float>(most));
+      if (scales[r] == 0) scales[r] = half_of(1);   // (all of them 0, or below what Float16 has)
+      const float scale = float_of_half(scales[r]);
+      for (size_t c = 0; c < k; c++) {
+        const int q = static_cast<int>(std::max<float>(static_cast<float>(-most), std::min(static_cast<float>(most), std::nearbyint(row[c] / scale))));
+        const size_t at = r * k + c;
+        if (n.bits == 8) stored[at] = static_cast<char>(q);
+        else stored[at / 2] = static_cast<char>(static_cast<unsigned char>(stored[at / 2]) | (q & 15) << (at % 2 * 4));
+      }
+    }
+    const Lit data = blob(n.bits == 8 ? kI8 : kI4, n.shape, stored);
+    const std::string name = string(n.out).s;
+    prog_.operations++;
+    prog_.compressed++;
+    prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out;
+    if (n.bits == 4) {   // (ANEModule's only: there is no message of it)
+      prog_.text += " = constexpr_blockwise_shift_scale(data = " + data.s + ", scale = " + blob(kF16, {n.shape[0], 1}, packed(scales)).s + ")[name = " + name + "];\n";
+      return;
+    }
+    const Lit scale = blob(kF16, {n.shape[0]}, packed(scales)), axis = number(kI32, {}, 0);
+    const Lit zero = immediate(kI8, {}, Pb().m(7, Pb().s(1, std::string(1, '\0'))), "0");
+    Pb o;
+    o.s(1, "constexpr_affine_dequantize").m(3, Pb().s(1, n.out).m(2, tensor_type(n.t, n.shape)));
+    o.entry(5, "name", string(n.out).pb).entry(5, "axis", axis.pb).entry(5, "quantized_data", data.pb).entry(5, "scale", scale.pb).entry(5, "zero_point", zero.pb);
+    ops_.m(3, o);
+    prog_.text += " = constexpr_affine_dequantize()[axis = " + axis.s + ", name = " + name + ", quantized_data = " + data.s + ", scale = " + scale.s + ", zero_point = " + zero.s + "];\n";
   }
   Val constant(MilType t, const Shape& shape, double v) {
     const Lit val = number(t, shape, v);
@@ -463,7 +510,7 @@ class Renderer {
   }
   Lit blob(MilType t, const Shape& s, const std::string& data) {   // 64 bytes that describe it, then its data, both at multiples of 64
     const uint64_t at = weights_.size();
-    struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : 2u, data.size(), at + 64, {}};
+    struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : t == kF32 ? 2u : t == kI8 ? 4u : 8u, data.size(), at + 64, {}};
     weights_.append(reinterpret_cast<const char*>(&meta), 64);
     weights_ += data;
     weights_.resize((weights_.size() + 63) / 64 * 64, '\0');
@@ -771,16 +818,19 @@ class Renderer {
     if (fl_ != kF16 || k < 8192) return {k};
     return pieces(k, (k + 4095) / 4096);
   }
-  // The ANE (M4) reads weights at some 60 GB/s, but at 23 GB/s when they are within 256 KB of a multiple of 16 MB. With up to 128 rows
+  // The bits that weights are stored in as the right side of a product.
+  int weight_bits(const Val& y) const { return data_.count(view(y).base.name) && numel(y.shape) >= 4096 ? opt_.weight_bits : 16; }
+  // The ANE (M4) reads weights at some 60 GB/s, but at 23 GB/s when they are, as stored, within 256 KB of a multiple of 16 MB. With up to 128 rows
   // that is what the product takes, so such weights go in two parts of other sizes, by columns.
   std::vector<int64_t> split_weight(const Val& y, int64_t rows, int64_t n, int64_t k, const std::vector<int64_t>& ks) const {
+    const int64_t bits = weight_bits(y);
     auto slow = [](int64_t bytes) {
       const int64_t whole = 16 << 20, near = 256 << 10, over = bytes % whole;
       return bytes > whole / 2 && (over < near || over > whole - near);
     };
     if (fl_ != kF16 || rows > 128 || y.shape.empty() || !data_.count(view(y).base.name) || numel(y.shape) != n * k) return {n};
     auto any_slow = [&](int64_t columns) {
-      return std::any_of(ks.begin(), ks.end(), [&](int64_t kk) { return slow(2 * columns * kk); });
+      return std::any_of(ks.begin(), ks.end(), [&](int64_t kk) { return slow(columns * kk * bits / 8); });
     };
     if (any_slow(n))
       for (int64_t first = n / 2 / 64 * 64; first > 0; first -= 64)
@@ -827,7 +877,8 @@ class Renderer {
       return op("matmul", {{"x", ref(p)}, {"y", ref(q)}, {"transpose_x", flag(false)}, {"transpose_y", flag(tq)}}, to, p.t);
     };
     Val z;
-    if (ks.size() == 1 && ns.size() == 1) {
+    const int bits = B.empty() && numel(y.shape) == cols * depth && depth % 2 == 0 ? weight_bits(y) : 16;
+    if (ks.size() == 1 && ns.size() == 1 && bits == 16) {
       z = product(a, operand(y, K, N), false, cols);
     } else {
       const View w = view(y);
@@ -869,11 +920,13 @@ class Renderer {
           if (weights) {
             const Array* from = data->second;
             const std::vector<int64_t> cn(pn.begin() + n0, pn.begin() + n0 + nn), ck(pk.begin() + k0, pk.begin() + k0 + kk);
-            const MilType t = y.t;
+            const MilType t = bits == 16 ? y.t : kF32;   // (floats, until write_compressed rounds them)
             bp = elements({nn, kk}, t, [from, cn, ck, t] {
               const size_t wide = ck.size();
               return floats(t, cn.size() * wide, [&](size_t j) { return from->data[static_cast<size_t>(cn[j / wide] + ck[j % wide])].f; });
             });
+            nodes_.back().t = bp.t = y.t;
+            nodes_.back().bits = bits;
           } else {
             bp = part(b, last - 1, k0, kk);   // (columns are split for weights only)
           }

@@ -57,5 +57,23 @@ for src in "$root"/tests/mrustc/*.rs; do
   fi
   pass=$((pass + 1))
 done
+# without the limits taken off: a part for each 43 KB of IR, so a small module is one and the larger ones are as many as they need
+for name in hello speed threads; do
+  [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
+  src=$root/tests/mrustc/$name.rs
+  [ -f "$src" ] || continue
+  rm -f size.ir size.ir.part*
+  if ! MRUSTC_TARGET_VER=1.90 "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 -C codegen-type=monomir -O >/dev/null 2>&1 ||
+     ! MONOMIR_PARTS=4 MRUSTC_MONOMIR_BSF=1 ruby --disable-gems -r"$root/scripts/monomir-parallel.rb" "$root/scripts/monomir-to-pathb.rb" prog.mir size.ir >/dev/null 2>&1; then
+    echo "FAIL $name: no IR for the count of its parts"; fail=$((fail + 1)); continue
+  fi
+  want=$(( $(wc -c <size.ir) / 43000 ))
+  [ $want -le 4 ] || want=4
+  [ $want -ge 2 ] || want=0
+  got=$(find . -maxdepth 1 -name 'size.ir.part*' | wc -l)
+  if [ "$got" != "$want" ]; then
+    echo "FAIL $name: $got parts for $(wc -c <size.ir) bytes of IR, not $want"; fail=$((fail + 1))
+  fi
+done
 echo "parts: pass $pass fail $fail, $split modules written as parts, $native the same from the translator built with mrbbc ($gaps it refuses)"
 [ $fail -eq 0 ] && [ $split -gt 0 ]

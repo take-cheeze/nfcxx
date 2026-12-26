@@ -135,6 +135,10 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
   if known, and the greatest difference. `layer_holds` carries it through two layers with different constants, and
   others through limits (`floorAt_holds`, `ceilAt_holds`), sums, maxima, means and choices of elements. The bound is
   right (`within_holds`), not the least one: it grows with the weights of each layer.
+- `Arith/Rounded.lean`: two layers whose constants differ by rounding alone. `rounded_holds`: on the same input the
+  outputs differ by at most `r` times the sum of the magnitudes of all terms, whatever the input is.
+- `Arith/Close.lean`: which operators keep tensors close, in the sense `|a - b| ≤ t + r * |b|`. The greatest and the
+  least of some elements do (`greatest_close`, `least_close`), so Relu, Clip and MaxPool do.
 - `Arith/Graph.lean`: values of two graphs that are computed the same way. Someone else finds the numbering; `check`
   confirms it, and `same_value` says that values of one number are equal, whatever the operators do.
 - `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`
@@ -148,3 +152,16 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
       cd lean && lake build Arith proved_arith
       .lake/build/bin/proved_arith 'arith mul/512 0,3/1 0 1,-2' 'arith range -255 255/100 50 0'
       ../tests/lean-pathb/arith/run.sh
+
+## `Vision`: ffmpeg and OpenCV filters as ONNX
+
+A chain of filters on an 8-bit plane to an ONNX graph with the same output in every bit (`docs/notes/vision-onnx.md`).
+
+- `Vision/Image.lean`: the filters, after their C source. `Vision/Onnx.lean`: the ONNX operators. Both are specification.
+- `Vision/Lower.lean`, `Vision/Correct.lean`: filters to nodes, and `lower_correct`.
+- `Vision/Fuse.lean`: fewer and cheaper filters (`fuse_correct`), and the whole, `compile_correct`.
+- `Vision/Text.lean`: requests and answers. Not proved.
+
+      cd lean && lake build Vision vision_onnx
+      .lake/build/bin/vision_onnx '1080 1920' hflip 'cv.gaussian 5' negate
+      ../tests/lean-pathb/vision/run.sh

@@ -363,6 +363,16 @@ Lua's (the string metamethod raises them). What is still different in error mess
 A numeric `for` loop follows Lua's `forprep` with a NaN: a float loop whose start or limit is NaN runs its body once, an integer loop
 with a NaN limit does not run when it counts up and counts down to `math.mininteger` otherwise.
 
+`x - 0` with an integer constant zero is `x + 0`, as Lua's compiler codes it (`OP_ADDI` with the constant negated, `finishbinexpneg`
+in lcode.c): for `x = -0.0` it gives `0.0`, where a zero in a variable or the float constant `0.0` gives `-0.0`. The constant may be
+folded (`x - (1 - 1)`) or a `<const>` local that Lua's compiler holds as a constant (the last name of its declaration, with a
+constant value). The parser builds the addition and marks it (`Node::sub_zero`), so the specialized nodes, the C tier and the JIT all
+add; the generic path subtracts when the left operand is not a number (a string, or `__sub`, which gets the zero). An argument
+error of a library function names the argument the reference implementation names when several are wrong: `math.fmod(nil, nil)`
+says #2 (C's `fmod` gets its arguments from two checks in one argument list, which gcc evaluates from the right; the engine checks
+the second first, in two statements, so its own compiler has no say), `table.move` checks its numbers before its tables.
+`tests/ast/cases/sub_zero.lua`, `lib_arg_order.lua`.
+
 ## Tiering
 
 The tier is **off unless a `State` is given options**: `nfcast` itself has no run-time dependency on the nfcxx driver, and the
@@ -380,6 +390,7 @@ For the test drivers the environment does the same when the `State` is created: 
 `NFCAST_TIER_COUNT=1` (take part in a count run: "Counts per line", "The C tier"),
 `NFCAST_TIER_JIT=pathb` (the units' code is made in the process by pathb-jit, "In process through pathb-jit"; with it
 `NFCAST_TIER_DIRECT=0`, `NFCAST_TIER_UPGRADE=1`, `NFCAST_TIER_JIT_LIB=path`),
+`NFCAST_TIER_STORE_LOG=n` and `NFCAST_TIER_STORE_CKPT=n` ("Table stores in the C tier"),
 `NFCAST_TIER_PROFILE=1` (the compiled functions call the profiler runtime on entry and exit, the shared objects depend on
 `libnfcxx_prof.so` (built once into the cache from `lib/prof`), the compiles use the gcc back end, and the cache key includes the flag;
 `NFCXX_PROFILE` names the file the records go to. The process has one runtime, so a run that compiles several units writes one profile
@@ -412,11 +423,13 @@ A **numeric kernel** is a function whose body has only:
 | reads of upvalues and globals | numbers and booleans, read again at every entry |
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
-| `t[k]`, a read of a table element | `t` a parameter, an upvalue, a global or a live local of a loop that holds a table, `k` an integer: the array part, read only (see "Table elements in the C tier") |
+| `t[k]`, a read of a table element | `t` a parameter, an upvalue, a global or a live local of a loop that holds a table, `k` an integer: the array part (see "Table elements in the C tier") |
+| `#t`, the length of a table | of a table without a metatable |
+| `t[k] = v`, a store of a table element | `k` an integer, `v` a number: any key, also an append (see "Table stores in the C tier") |
 | `x ?? y` (docs/notes/luajit.md) | `x`: a number or a boolean is never nil. `f() ?? y` with `f` returning nothing is the call, then `y` |
 | calls of the math library functions listed in "Native calls" | `math.floor(x)`, `local floor = math.floor ... floor(x)`: run as operations, not as calls |
 
-and nothing else: no tables but for those reads (no store, no field, no constructor), no strings, closures, varargs, assignments to globals or fields, native functions without a tier
+and nothing else: no tables but for those reads and stores (no field, no constructor), no strings, closures, varargs, assignments to globals or fields, native functions without a tier
 signature (but for the math library functions that are run as operations; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
 those simply stays interpreted. (A loop that is taken over in the middle of a call may also call a function that a local of the
 running function holds, and read and assign the locals that closures capture: see "Loops".)
@@ -440,8 +453,9 @@ limit may be one).
 ### Soundness
 
 The compiled code has **no side effects** of its own: it reads its arguments and the values of the upvalues and globals it uses,
-and returns a number, a boolean or nothing. It allocates nothing, so it needs no safe point, and calls nothing that is not a kernel,
-except natives that declare a tier signature, whose effects are recorded and replayed (see "Native calls" below).
+and returns a number, a boolean or nothing. It needs no safe point, and calls nothing that is not a kernel,
+except natives that declare a tier signature, whose effects are recorded and replayed (see "Native calls" below). The one exception
+are stores into tables, which are logged and undone when a run is abandoned ("Table stores in the C tier").
 That is what lets every assumption that fails be handled by *abandoning the run and doing the whole call again in the
 interpreter*, with nothing to undo:
 
@@ -602,16 +616,16 @@ reference in an error message, with the tier off too).
 
 ### Table elements in the C tier
 
-A kernel, or a loop that is taken over, may **read** elements of a table: `s = s + t[i]`, `a[i] * b[i]`, `local x = t[k]`. It
-stores nothing into one, which is what keeps the rule of "Soundness": a run that is abandoned has changed nothing, so the
-interpreter can do it again.
+A kernel, or a loop that is taken over, may **read** elements of a table: `s = s + t[i]`, `a[i] * b[i]`, `local x = t[k]`. (The
+stores are the next section.)
 
 - **The table** is a value of type `t` (`Y_T`, the `Table*` as a word): a parameter (`compiled ti->n` in `tier_state`), a live
   local of the loop, an upvalue or a global. The entry guards are the ones there were: the argument, the local or the free
   variable holds a table. Nothing else can be done with one: it is not assigned (`local u = t` is refused), returned or
   compared; it may be passed to another kernel of the unit, which reads it.
 - **The read** is compiled only from the node class a table read with integer keys has settled into (`IndexArr`, the JIT's rule:
-  no feedback is skipped), with an integer key. It is `nfct_idx` (emitted into a unit that uses it, with the offsets of
+  no feedback is skipped), with an integer key, or a number of either kind (a float with an integer value is that key, any other
+  abandons the run). It is `nfct_idx` (emitted into a unit that uses it, with the offsets of
   `Table::arr` and `Table::asize` of this build, taken from a probe object as the JIT takes them; a build whose `Value` is not 16
   bytes with the tag first refuses the read): key `k` is `arr[k - 1]` for `1 <= k <= asize`, read again at every access, since a
   native the code calls may grow the table.
@@ -621,11 +635,67 @@ interpreter can do it again.
   table as the element. The interpreter then does what it does: the hash lookup, the metatable's `__index`, or the error with its
   message. A table with a metatable needs no test, because an element that is there is read raw by the interpreter too. A version
   or a loop that is abandoned in more than a quarter of its runs, after eight, is given up, as always.
-- **Not lowered**: stores (`t[k] = v`, the JIT's part), fields, `#t`, keys that are not integers, and a count run
+- **The length** `#t` is `nfct_len`: `Table::length`, the size of the array part, or a border searched for in it when its last
+  element is nil. A table with a metatable abandons the run (it may have a `__len`).
+- **Not lowered**: fields, keys that are not numbers or are floats for certain, and a count run
   (`NFCAST_TIER_COUNT`: the interpreter counts the bytes of the read on its line).
 
 `tests/ast/cases/tier_tables.lua` (against a real Lua 5.4, every configuration) and a section of `tests/ast/tier.cpp` check the
 results, the abandoned runs and the guards.
+
+### Table stores in the C tier
+
+A kernel, or a loop that is taken over, may **store** a number at an integer key of a table: `t[i] = i`, `a[i] = a[i] * 2`,
+`h[k] = h[k] + 1`, `t[#t + 1] = x`. An abandoned run is done again by the interpreter, so what it stored must be gone by then. The
+scheme is an **undo log**, and for loops **checkpoints**.
+
+- **The log.** Every store first puts four words into a log of the engine (`nfcr_Ctx::log`): the table, the key, and the element
+  that was there. When the run is abandoned the engine puts the old elements back, the last store first, and the interpreter does the
+  call or the loop again: it makes the same stores up to the same point, and the error, a metamethod or the odd value that
+  stopped the compiled code finds the tables as it would have without a tier. Nothing else runs between the first store and the end of
+  the undoing: compiled code has no safe point, a store runs no script code (a table with a metatable is not stored into), and
+  a unit that both stores and calls a native function is refused. So nobody sees the stores of a run that is undone. A log needs no
+  assumption about which tables are the same: it is a list of writes in their order, whoever reads them back.
+- **A store** (`nfct_st`, `IlGen::store_elem`) is made in place when the table has no metatable, the log has room, and the key is in
+  the array part, or is one past its end with room there and an empty hash part (an append). Otherwise the code calls the engine
+  (`nfcr_Ctx::tset`, `store_call`): the store is then the interpreter's `Table::set_int`, which grows the array part or uses the hash
+  part, and `tier_store_calls` counts it. That allocates, but never collects. There is no write barrier to keep: the collector marks
+  everything in one go at a safe point. A metatable abandons the run (`__newindex`). What was in the element does not matter:
+  numbers may be stored over strings or nils, and the log keeps the old value (no collection can free it meanwhile).
+- **Undone to the letter.** An append is marked in the log (`kLogAppend`), and undoing it makes the array part one element shorter
+  again. Else it would end in a nil, and `#t` of a table with holes, for which Lua leaves the border open, could differ from what
+  the interpreter alone gives. An append that takes keys over from the hash part cannot be undone so, and a unit that takes a length
+  leaves it to the interpreter.
+- **Checkpoints.** A loop that was taken over looks at the log at the top of an iteration. Once it holds 512 stores
+  (`TierOptions::store_ckpt`, `NFCAST_TIER_STORE_CKPT`) the loop puts its live locals and the state of its `for` into
+  `nfcr_Ctx::ck`, the engine copies the free variables, and the log is emptied: these stores stay. A run that is abandoned later goes
+  back to the last checkpoint and not to the takeover, and the interpreter goes on from there (`tier_loop` returns 3, as it does for
+  the JIT). So the log of a long loop stays small, and at most some 512 stores are made twice. `tier_osr_resumes` counts these.
+- **A kernel as a whole has no checkpoints**: the interpreter cannot go on in the middle of a call. Its log grows up to 262144 stores
+  (`TierOptions::store_log`, `NFCAST_TIER_STORE_LOG`, 32 bytes each). A run that needs more is abandoned and the version is given up:
+  the function stays interpreted and its loops are taken over instead, with checkpoints. The same holds for a loop one of whose
+  iterations stores that much: the loops inside it are taken over.
+- **Not lowered**: a value that is not a number for certain (nil, a boolean, a string, a table), a key that is not an integer or a
+  number of either kind, a store that the interpreter has not run yet or that has seen other keys (only the node class
+  `SetIndexArr` is lowered), stores together with native calls (the math library functions are operations and are fine), a count
+  run, and a table made or assigned in the kernel.
+
+**Numbers.** Wall seconds of `tests/ast/bench`, the Path B build of the driver, warm cache, best of three on a shared four-core
+machine that was busy (the interpreter's column moved by a quarter between runs), before and after the stores and `#t` were lowered:
+
+| program | interpreter | C tier before | C tier after | IL route before | IL route after |
+| --- | --- | --- | --- | --- | --- |
+| `stores` (fill, update in place, histogram, prefix sum, sieve) | 2.44 | 2.79 | 0.82 | 2.90 | 0.34 |
+| `tables` | 1.41 | 0.41 | 0.33 | 0.31 | 0.15 |
+| `append` | 0.44 | 0.39 | 0.16 | 0.48 | 0.12 |
+| `ext` | 1.38 | 1.00 | 0.61 | 1.23 | 0.56 |
+
+The default route is behind the IL route here because Path B does not inline the helpers that pass a number of either kind by value
+(`nfct_idx`, `nfcr_nadd`, `nfcr_nmod` ...): in the histogram they and `nfct_st` are more than half of the instructions. With more units to
+compile, a cold cache costs more on the default route (`stores`: 20 s for 20 units against 3 s for none).
+
+Tests: `tests/ast/cases/tier_stores.lua` (against a real Lua 5.4), the section "table stores" of `tests/ast/tier.cpp` (what is undone
+and how often, checkpoints after 1, 7 and 512 stores, a log that is too small, metatables), and `FUZZ_STORES=1 tests/ast/fuzz_tier.sh`.
 
 ### Loops: on-stack replacement
 
@@ -658,11 +728,12 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   price of that is that the work of an abandoned run is done again; a loop that is abandoned is not tried again before it is entered
   anew, and one that is abandoned in more than a quarter of its runs, after eight, is given up. The entry guards (the callees, the types
   of the free variables, the types of the locals, the depth and the stack, and the cells) are checked at every takeover.
+  A loop that stores into tables goes back to its last checkpoint instead ("Table stores in the C tier").
   A loop that was not lowerable is looked at again at three growing gaps, then left alone for good.
-- **What is not covered.** Loops whose bodies are not kernels (a table store, a string, a closure, a native call without a signature, a global write); a
+- **What is not covered.** Loops whose bodies are not kernels (a store of something that is not a number, a string, a closure, a native call without a signature, a global write); a
   `for ... in` loop (`pairs`, `ipairs`, any iterator: nothing is compiled for them, and a `pairs` loop's body that calls such loops
   is ordinary interpreted code around a compiled inner loop); a live local that is nil, a table, a string or a function at the time
-  (a table is fine when the loop only reads its elements; a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
+  (a table is fine when the loop only reads and stores its elements or takes its length; a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
   locals; a loop inside an inlined body. A loop taken over from the middle is taken over only at the top of an iteration, not
   inside the body of an iteration.
 
@@ -875,6 +946,8 @@ that has compiled code went on in the interpreter: a guard failed or a run was a
 cannot be compiled, counted once). `TierOptions::osr` (default true; `NFCAST_TIER_OSR=0`) turns the loops off;
 `State::tier_loops(fn)` says what became of the loops of a function (`line 3: compiled ii; line 9: ineligible: why`).
 The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_failed`) count the versions of loops too.
+Table stores add `tier_store_calls` (stores made through `Table::set_int`), `tier_store_undone` (stores of abandoned runs that were
+undone) and `tier_osr_resumes` (abandoned loops that went on from a checkpoint).
 The pathb-jit route ("In process through pathb-jit") adds `tier_jit` (versions whose code pathb-jit made or loaded in the process),
 `tier_jit_fallbacks` (versions it left to the shared-object route) and `tier_jit_upgrades` (versions that went on to their
 shared object); `tier_compiles` then counts the runs of Path B's compiler as well as the driver's.
@@ -884,10 +957,13 @@ and `tier_il_fallbacks` (versions it left to the pathb-jit route, where they cou
 ### Limits
 
 - On-stack replacement takes a loop over only at the top of an iteration and only for the shapes above; the list of what it does
-  not cover is in "Loops". A hot loop whose body stores into a table, or calls a native without a tier signature, still runs
-  entirely in the interpreter unless the JIT takes it; reads of table elements are compiled ("Table elements in the C tier").
+  not cover is in "Loops". A hot loop whose body stores something that is not a number into a table, or calls a native without a tier
+  signature, still runs entirely in the interpreter unless the JIT takes it; reads of table elements and stores of numbers are
+  compiled ("Table elements in the C tier", "Table stores in the C tier").
+- A loop that stores and is abandoned after a checkpoint is the interpreter's until it is entered again: one odd element in a long
+  loop costs the compiled code for the rest of that loop.
 - Only the shapes above. In particular calls of native functions without a tier signature (but for the math library functions of
-  "Native calls"), tables and function values stay interpreted.
+  "Native calls"), table fields and constructors, and function values stay interpreted.
 - A math function that abandons the run (`math.floor` of a float beyond the integers, `math.tointeger` of a float with a fraction)
   costs the run and its redo, like any abandoned run; a kernel or loop that meets such values often is given up by the usual rule.
 - Types are static: a variable is an integer, a float, a boolean or a number of either kind for the whole function; one that is a
@@ -928,8 +1004,8 @@ code instead of the C tier. It uses the same hook as the C tier's on-stack repla
 takeover points at the top of an iteration, the same state handed over for a `for` loop), the same rule that an assumption checked at
 entry that fails leaves the loop to the interpreter, and the same reason that is sound: what the code has done when it leaves is
 what the interpreter would have done up to that point (its stores to tables are the interpreter's stores, and the locals are written
-back). The code allocates only through the interpreter's own table store, and gives the collector the interpreter's safe points
-(see "Allocation and safe points"). A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
+back). The code allocates only through the interpreter's own table stores and constructors, and gives the collector the
+interpreter's safe points (see "Allocation and safe points", "Tables made in the loop"). A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
 
 Files: `lib/ast/nfcast_jit.hpp` (the interface, the `jit::Code` of a loop) and `lib/ast/nfcast_jit.cpp` (the encoder, the walk over the
 tier's view of the loop, and the mapping of the code). No dependency is added: `mmap` and `mprotect` from libc, the instructions' bytes from the assembler's
@@ -975,17 +1051,22 @@ the JIT is off: every loop is refused with the reason "not available on this hos
   element (`vararg_addr`: the frame is the first word of the run's context, `Frame::va` and `Frame::nva` at offsets taken from the
   interpreter's layout, as the table's are).
 - statements: `local` with one value for each name, and assignment (also several at once), and the stores of table elements (below).
-- table elements (below): `a[k]` in a condition, as a number in an expression, and `a[k] = v`, for a table live-in.
+- table elements (below): `a[k]` in a condition, as a number in an expression, and `a[k] = v`.
+- tables as values of locals: `local t = {x, y}`, `t = {}`, `local p = ps[i]`, `ps[i].x`, `g[i][j] = v` (below, "Tables made in
+  the loop"); the fields `t.name` and `t.name = v` with a constant name (below, "Fields").
 
 
 **Refused at compile time** (the loop is left to the interpreter or the C tier, and `jit_refused` counts it once): a bitwise operator on
 a float, even one with an integer value (the interpreter raises "has no integer representation" for a float without one, and the code
 does not encode that error); a local that takes the other type in an assignment (an integer in a float local, a float in an integer
 one); a comparison or a logical operator used as a value; a call the subset does not cover (see "The calls to Lua functions"); an
-upvalue or a global read as a value (a callee is read by its call); strings and fields; a table other than a live-in one (a table built
-in the loop, a field, a table as a number or a value); a table element read into a local after a call of the same statement, in the
-loop's own condition or in a loop inside it (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
-specialized to the array part yet; a local captured by a closure; `return`; a numeric `for` whose step is not a numeric constant, or is
+upvalue or a global read as a value (a callee is read by its call); strings; a table as an argument of a call, in a comparison, as
+a whole condition, or in an assignment of several values; a constructor among the items of another, or with a call, a computed key or
+more than 16 items; a table element or a field read into a local after a call of the same statement, in the
+loop's own condition or in a loop inside it (see "Table elements"); an element, a field or a length that is the right operand of an operation
+whose left operand is a call (`f(i) + #t`: the code computes the right operand first, and the callee may change the table; such a
+read of a length was compiled before, with the length from before the call); an element at a key that is not an integer expression, or of a table node that is
+generic (one that has not settled is left to the interpreter: "Cold code"); a local captured by a closure; `return`; a numeric `for` whose step is not a numeric constant, or is
 zero (the interpreter reports a zero step), and a table element in its start or limit; a local read before its declaration in the text
 (a slot that an outer local shares). A loop whose layout check fails (`value_layout_ok`) is refused with that reason.
 
@@ -1119,8 +1200,8 @@ through the statement's site, with the locals written back, as a zero divisor's 
 
 What the collector must see: allocation never collects (`gc_alloc` only adds to `State::bytes`), and a collection runs only at a
 safe point, with the frame slots between `State::stack` and `State::top` as roots. The interpreter's safe point in a loop is at
-the end of an iteration (`loop_edge`). The code keeps integers and floats in its words and registers, and every table it uses is a
-live-in that stays in its frame slot, which the loop cannot assign. So the helper has nothing to root, and at a loop edge the frame
+the end of an iteration (`loop_edge`). Every table the code uses is in a frame slot, or inside a table that one holds: a live-in, or
+a table local that is written to its slot when it is assigned ("Tables made in the loop"). So the helper has nothing to root, and at a loop edge the frame
 names every collectable value the code can reach, whatever the code's words hold. What the code lacked was the safe point itself:
 a loop that appended two million elements, or called a function that made garbage, ran no collection until it ended, and did not
 find `State::memory_limit` where the interpreter does.
@@ -1140,6 +1221,50 @@ the word is set after each, and the code leaves for a full collection at every l
 cases, the version cases and the two generated table batches a second time that way, the whole test passes with
 `NFCAST_GC_STRESS=1` in the environment, and `tests/ast/fuzz_tier.sh` takes the variable too. A count run (`NFCAST_JIT_COUNT`)
 has neither the helper nor the safe points: an append is a deopt there, as before.
+
+**Tables made in the loop.** A constructor whose items are single values and whose keys are constant strings (`{}`, `{x, y}`,
+`{x = i, y = 0.5, i}`; `jit_view` gives it the kind `K_TABLE`, which the C tier never sees) is compiled as the value of a table local,
+in a declaration or an assignment, and as the value of a store to an element or a field. The items (numbers, `nil`, `true`, `false`,
+table locals, elements and fields that are tables) are computed into a stack area, and `jit_table_helper` builds the table with
+`TableNode::build`: the interpreter's allocation and its stores in its order, so the keys come out of `pairs` in the same order.
+An error of the allocation ("not enough memory") leaves the code as the one of a store does.
+
+The rule that keeps this sound: *at a safe point, and at every call that can run script code, each table the code can still use is
+in a frame slot, or in a table that a frame slot holds.* Collections happen nowhere else.
+- A table local (a live-in or one the loop declares) has a word for its address, and the code writes the tag and the address to the
+  local's frame slot in the same statement (`Gen::frame_store`; `Code::base_reg` has the address of the slots). No site writes a table
+  local back: the frame has it already, for the interpreter's units, for the end of the loop and for the collector.
+- A table that is not in a local (`ps[i]` in `ps[i].x`) has a word of its own that only its operation reads. No safe point and no script
+  code comes between: a value computed with a call is refused in such a store (the operation would deopt after the call).
+- A new table is in no slot between the helper's return and the store that takes it. Nothing collects there, and the helper also puts
+  it in a slot that `jit::run` pushes for as long as the code runs (`JitCtx::troot`), so a later change that allocates in between
+  has it rooted.
+- A slot that two blocks share is a table in one and a number in the other. The sites write back the number local that is in scope;
+  the slot of a block that has ended may keep a dead table alive, as the interpreter's does.
+
+A deopt after the allocation (`t[i] = {i}` where `t` has got a metatable) runs the whole statement in the interpreter, which makes another
+table; the first is garbage that nothing has seen, since the items have no side effect. A deopt among the items of `local p = {a[i],
+i}` runs the declaration, and the code goes on with the table the interpreter put in the slot (`rejoin_table`). An element or a field
+that is read into a table local and is not a table is a FINISH, as for a number of another kind.
+
+The kinds. What a table's elements and fields are read as is a guess from the table that is there when the loop is compiled (the
+live-in, its first element, the field of that), or from the items of the constructor; each read checks the tag. `Code::peeks` says
+for a live-in whether its elements were read as tables, so a table of numbers gets another version.
+
+**Fields.** `t.name` as a number, a table or a condition, and `t.name = v`, once the node has settled on tables (`FieldTab`,
+`SetFieldTab`). The interpreter's node caches the index of the hash part's node that has the key; the code has the index as a
+constant, from the table that is there when the loop is compiled (for a constructor's table, one built from it then), and compares
+the capacity and the node's key (`Gen::field_addr`). Tables built the same way have their keys at the same nodes. Any other table is
+looked up by `jit_field_addr` (`Table::find_str`). A field that is there and not nil is written in place, whatever the metatable, as
+`SetFieldTab` does; any other store is `Table::set_str` through a helper when there is no metatable, else a deopt. A missing field in a
+condition is false when there is no metatable, else a deopt. A count run refuses fields and constructors.
+
+**Cold code.** The JIT compiles a loop after a few iterations when the threshold is low, and a branch may first run much later, so the
+node of a table access in it has not settled. That made the loop refused for good. Now the code leaves at such an access
+(`K_COLD`; a FINISH site): the interpreter runs the statement and the rest of the iteration, the node settles and is replaced, and the next
+takeover sees that (`Code::traps`) and makes a version with the access compiled. The version before it is not entered again, and it is kept,
+since an activation further up the stack may be running it; there are at most 16 per loop with those. Leaving there is not a
+bailout.
 
 **Versions.** A loop's code is made for the kinds its live-ins have at the takeover that compiles it, and for the kind of the
 elements it reads into locals (the first element of each table then). A function called with another kind (`dot(ai, af)` after
@@ -1247,8 +1372,8 @@ runs each), against 0.103-0.124 s for `s = s + i` with the JIT. The stack costs 
 entered with a deopt; refused), each compared with the interpreter. They cover booleans, integers and floats in the array part; the
 benchmark's sieve (with n = 2000, whose keys start at 2 and so sit in the hash part); reads past the array part and in the hash part; a
 hole read as false and in a comparison (the interpreter's error); a metatable's `__index` and `__newindex`; a table written in a loop
-whose stores grow it; keys zero and negative; an element that changes kind between the takeovers of one loop; and the refusals (a read
-into a local, a float key, a number indexed, a table built in the loop). The generated table batch is 300 programs over a table of
+whose stores grow it; keys zero and negative; an element that changes kind between the takeovers of one loop; and the refusals (a
+float key, a table read after a call in one operation). The generated table batch is 300 programs over a table of
 integers, floats and booleans with a hole, stores and conditions at keys that run past the end, copies of elements and arithmetic on
 them; each agrees with the interpreter, JIT on or off. With the appends: thirteen more cases (appends at `#t + 1` and at a counted
 key, the length in a `while` condition and with a nil at the end, keys stored ahead and the gaps filled, elements of every kind,
@@ -1258,6 +1383,10 @@ cases and the batches again with a collection at every safe point, the loops und
 other kind, a table local that is a number later, named varargs). `tests/ast/cases/jit_append.lua` is the same ground against a
 real Lua 5.4 in every configuration of `run.sh`, and `FUZZ_TABLES=1` gives `tests/ast/fuzz_tier.sh` segments whose loops append to
 tables, store past their end and into the hash part, and read them back (off by default, so the programs of a seed are as before).
+For the tables made in loops and the fields: nineteen more cases, also with a collection at every safe point, two loops of constructors
+under a memory limit, `tests/ast/cases/jit_ctor.lua`, and `FUZZ_CTORS=1` for the fuzzer (off by default, drawn last). A program of
+`FUZZ_TABLES=1` can make a table with a hole at its start, whose length nfcast and Lua give differently, both being borders: seeds 582
+and 1140 of six functions differ for that with the tiers off too.
 
 **The sieve.** `sieve(200000)` of the benchmark (`bench4/sieve.lua`: ten calls, a store loop from 2 to n, the sieve, a count) prints
 179840 with the JIT on and off. It stores from index 2, and key 1 is never stored, so the table's keys all sit in the hash part, the
@@ -1545,7 +1674,8 @@ variable (`for` loops, `while` loops with `break`, and `goto` out of a block all
 
 Arithmetic: the arithmetic instruction does the whole operation, metamethods included, and skips the `MMBIN` after it, which
 Lua uses only when the fast path fails. The forms with an immediate or a constant take the operator, the operand and the order of
-the metamethod's arguments from the `MMBINI` or `MMBINK` after them: Lua writes `a - 1` as `ADDI` with -1 and the `__sub` event, and
+the metamethod's arguments from the `MMBINI` or `MMBINK` after them: Lua writes `a - 1` as `ADDI` with -1 and the `__sub` event (a float
+less the constant 0 is computed as the addition it is, see "The language"), and
 `2 * a` as `MULK` on `a` with the operands swapped (the flip bit).
 
 Error messages name the variables as `ldebug.c` does (`getobjname`: a local from the debug information, a global, a field, an
@@ -2334,8 +2464,26 @@ loops: callgrind put them in `Table::set_int` and the helper around it, one call
 was then at 0.34 s with 12% in the loops, the rest being the twenty calls of `dot` and `maxof` that the one version did not fit;
 with the versions it is 0.082 s, with 79% of the samples in the loops. `ext` and `mathfn` have no store that grows a table and no
 call in their loops with another kind, and are unchanged; a loop with a store or a call pays the compare at its edge, which these
-numbers do not show. No bench program builds a table or a string in a hot loop, so the profile did not ask for the table
-constructor in compiled code, which is still refused.
+numbers do not show.
+
+**Tables made in loops, and fields** ("Tables made in the loop", "Fields"). `tests/ast/bench/ctor.lua`: a million three-element tables that
+stay in a local, a million pairs stored into an array and read back through a local, a million empty tables that take two stores.
+`tests/ast/bench/particles.lua`: 200000 records of four fields made by a constructor, twenty rounds of updates of their fields, a sum
+into the fields of one record. CPU seconds (user and system), the least of nine runs for the JIT alone, with the drivers of the commit
+before and after taken in turn, on a machine that other jobs were loading:
+
+| Program | back end | JIT alone, before | JIT alone, after | compiled loops, before and after |
+| --- | --- | --- | --- | --- |
+| `ctor` | gcc | 0.60 | 0.44 | 0 and 4 |
+| `ctor` | pathb | 0.67 | 0.41 | 0 and 4 |
+| `particles` | gcc | 0.54 | 0.18 | 0 and 4 |
+| `particles` | pathb | 0.64 | 0.17 | 0 and 4 |
+
+`tables`, `append`, `ext` and `mathfn` did not change (within 0.002 s). Before, every loop of the two was refused, so all the JIT's samples
+were outside. After, `particles` has 62% of its samples in the loops, most of them at the checks of the first field read of a record,
+where the record's memory comes in. `ctor` has 7%: callgrind puts 40% of its instructions in `malloc` and `free` (a table and its
+array part are two blocks) and most of the rest in the constructor's helper and the collector. So the next step the profile asks
+for is the allocator that the interpreter shares, not the code. No bench program makes strings or closures in a hot loop.
 
 A **self tail recursion** is a loop in the native code (see "Soundness", Depth). The program `local function loop(n, acc) if n == 0 then
 return acc end return loop(n - 1, acc + 1) end print(loop(1000000, 0)) print(loop(3000000, 0.5))`, qbe, warm cache, best of three on a

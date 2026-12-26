@@ -2,8 +2,8 @@ name: nix package
 
 # nfcxx as a Nix package and nfcxxStdenv (flake.nix, docs/notes/nix-package.md): tests/nix-package/run.sh builds them with "nfcxx nix".
 # incremental.sh, on the same store, is the test of nfcxxIncremental.
-# The package is built from the sources in the store, so no job's EDG cache is of use: "package" keeps the front ends and tools as a binary
-# cache of Nix (a pull request sees that of main, so it runs there too). "stock-nix" builds everything.
+# The package is built from the sources in the store, so no job's EDG cache is of use: "package" keeps the front ends, the tools and the
+# tested packages as a binary cache of Nix (a pull request sees that of main, so it runs there too). "stock-nix" builds everything.
 on:
   pull_request:
     paths:
@@ -45,22 +45,32 @@ permissions:
 
 jobs:
   package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake liblzma-dev
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: tests/nix-package/caching.sh
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: /tmp/nix-parts
-          key: nix-parts-${{ github.sha }}
-          restore-keys: nix-parts-
+          key: nix-parts-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: nix-parts-${{ runner.arch }}-
       - run: tests/nix-package/run.sh
         env:
           CACHE: /tmp/nix-parts
+      # (after a failure too: what was built is as good)
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: /tmp/nix-parts
+          key: nix-parts-${{ runner.arch }}-${{ github.sha }}
       - run: tests/nix-package/incremental.sh
   # The same with Nix itself: Ubuntu's (2.18), its store the runner's own
   stock-nix:

@@ -104,16 +104,29 @@ class MonomirAsmCache
     (@traced ||= {})[name.gsub("__DOLLAR__", "$")] = fn
   end
 
-  def restore(name)
+  # (asked when a function's lowering starts)
+  def left?(name)
     fn = @traced[name.gsub("__DOLLAR__", "$")]
     ScopeTrace.begin(name, fn) if fn
     false
   end
 
   def restore_static(*) = false
+  def static_refs = []
+  def refs(_name) = []
   def fixed(*) = nil
   def lowered(*) = nil
   def finish = ScopeTrace.finish
+end
+
+# Every function is lowered, also what nothing refers to.
+class MonomirNeeded
+  def take
+    ScopeTrace.stop
+    all = @all ? {} : @functions.transform_values { true }
+    @all = true
+    all
+  end
 end
 
 class MonomirFunctionCache

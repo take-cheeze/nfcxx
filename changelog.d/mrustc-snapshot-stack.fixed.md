@@ -1,0 +1,1 @@
+- The mrustc route's saved compiler image is written whatever the address of the process's stack is. About one process in a thousand took leftovers of old stack addresses in the state for pointers of its own and wrote none, so the next build loaded the standard library again; now another process prepares the image then.

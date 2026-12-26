@@ -1,0 +1,126 @@
+(ir-module "function_pointer_no_void.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "_ZNSt17integral_constantIbLb1EE5valueE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0x1))))
+(global "_ZNSt17integral_constantIbLb0EE5valueE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0x0))))
+(global "_ZNSt17integral_constantImLm0EE5valueE" (const unsigned_long) 8 8 (extern))
+(global "_ZNSt29__make_unsigned_selector_base5_ListIJhtjmyEE6__sizeE" (const unsigned_long) 8 8 (weak) (init
+    (scalar 0 unsigned_long (const unsigned_long 1))))
+(global "_ZNSt29__make_unsigned_selector_base5_ListIJtjmyEE6__sizeE" (const unsigned_long) 8 8 (weak) (init
+    (scalar 0 unsigned_long (const unsigned_long 2))))
+(global "_ZNSt29__make_unsigned_selector_base5_ListIJjmyEE6__sizeE" (const unsigned_long) 8 8 (weak) (init
+    (scalar 0 unsigned_long (const unsigned_long 4))))
+(global "_ZNSt29__make_unsigned_selector_base5_ListIJmyEE6__sizeE" (const unsigned_long) 8 8 (extern))
+(global "_ZNSt29__make_unsigned_selector_base5_ListIJyEE6__sizeE" (const unsigned_long) 8 8 (extern))
+
+(function "_Z6objectIiEbiPDTcl4takescPT_LDnEEE"
+  (ret bool)
+  (params (param %0 "tmp" int) (param %1 "tmp" (ptr void)))
+  (weak)
+  (slot "tmp" int 4 4)
+  (slot "tmp.1" (ptr void) 8 8)
+  (store int $"tmp" %0)
+  (store (ptr void) $"tmp.1" %1)
+  (return (const bool 0x1)))
+
+(function "_Z6objectIA2_iEbiPDTcl4takescPT_LDnEEE"
+  (ret bool)
+  (params (param %0 "tmp" int) (param %1 "tmp" (ptr void)))
+  (weak)
+  (slot "tmp" int 4 4)
+  (slot "tmp.1" (ptr void) 8 8)
+  (store int $"tmp" %0)
+  (store (ptr void) $"tmp.1" %1)
+  (return (const bool 0x1)))
+
+(function "_Z6objectIFiiEEbl"
+  (ret bool)
+  (params (param %0 "tmp" long))
+  (weak)
+  (slot "tmp" long 8 8)
+  (store long $"tmp" %0)
+  (return (const bool 0x0)))
+
+(function "_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1fEPKv"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const void))))
+  (static)
+  (slot "tmp" (ptr (const void)) 8 8)
+  (store (ptr (const void)) $"tmp" %0)
+  (return (const int 1)))
+
+(function "_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1fEz"
+  (ret int)
+  (params (ellipsis))
+  (static)
+  (return (const int 2)))
+
+(function "_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1gEv"
+  (ret void)
+  (params)
+  (static)
+  (return))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "p" (ptr void) 8 8)
+  (slot "q" (ptr void) 8 8)
+  (store (ptr void) $"p" &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1gEv")
+  (store (ptr void) $"q" &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1gEv")
+  (let %0 (ptr void) (load (ptr void) $"p"))
+  (let %1 (ptr void) (load (ptr void) $"q"))
+  (let %2 bool (eq (ptr void) %0 %1))
+  (let %3 bool (const bool 0))
+  (if %2
+    (then
+      (let %4 int (call int &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1fEz" (variadic 0) &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1gEv"))
+      (let %5 bool (eq int %4 (const int 2)))
+      (set %3 %5)))
+  (let %6 bool (const bool 0))
+  (if %3
+    (then
+      (let %7 (ptr void) (load (ptr void) $"p"))
+      (let %8 (ptr (const void)) (bitcast (ptr (const void)) %7))
+      (let %9 int (call int &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1fEPKv" %8))
+      (let %10 bool (eq int %9 (const int 1)))
+      (set %6 %10)))
+  (let %11 bool (const bool 0))
+  (if %6
+    (then
+      (let %12 int (call int &"_ZN46_INTERNAL_28_function_pointer_no_void_cpp_main1fEPKv" (null (ptr (const void)))))
+      (let %13 bool (eq int %12 (const int 1)))
+      (set %11 %13)))
+  (let %14 int (const int 0))
+  (if %11
+    (then
+      (set %14 (const int 0)))
+    (else
+      (set %14 (const int 1))))
+  (return %14))
+
+(function "_ZSt11__terminatev"
+  (ret void)
+  (params)
+  (weak)
+  (eh-noexcept)
+  (eval (call void &"_ZSt9terminatev"))
+  (return))
+
+(function "_ZSt23__is_constant_evaluatedv"
+  (ret bool)
+  (params)
+  (weak)
+  (eh-noexcept)
+  (block
+    (return (const bool 0x0)))
+  (unreachable))
+
+(function "_ZSt21is_constant_evaluatedv"
+  (ret bool)
+  (params)
+  (weak)
+  (eh-noexcept)
+  (block
+    (return (const bool 0x0)))
+  (unreachable))

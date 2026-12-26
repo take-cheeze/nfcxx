@@ -184,11 +184,18 @@ require_relative "nfcxx-layout-dump"
 require_relative "nfcxx-php"
 require_relative "nfcxx-ocaml"
 require_relative "nfcxx-mrbbc"
+require_relative "nfcxx-query"
+require_relative "nfcxx-pch"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
 oracle = File.join(root, "tests", "driver-body", "nfcxx-oracle.sh")
 SYCL_SCRIPT = File.join(root, "scripts", "nfcxx-sycl.rb")
+
+# -x c++-header (scripts/nfcxx-pch.rb): the header compiled as a source, and a stand-in for the .gch
+if (header = NfcxxPch.plan(ARGV))
+  exit NfcxxPch.run([RbConfig.ruby, __FILE__], header)
+end
 
 # A .php input (scripts/nfcxx-php.rb, docs/notes/php-pathb.md): the PHP front end and Path B build it, by scripts/php-build.sh.
 # No other route takes a .php file, so this one runs before them all.
@@ -409,6 +416,14 @@ unless ARGV.include?("-fsyntax-only")
     $stderr.puts(cache_refusal)
     exit(2)
   end
+end
+
+case (query = NfcxxQuery.plan(ARGV))
+when String
+  $stdout.write(query)
+  exit
+when Array
+  exec(*query)
 end
 
 if planned_loop?(ARGV)

@@ -95,4 +95,23 @@ check(c.quant("s", "z").dtype == OM::INT8, "the dtype of a Constant node's zero 
 u = OG.uses(graph([node("Add", %w[a a], "b"), node("Relu", %w[b], "c"), node("Neg", %w[b], "d")], [], %w[c b]))
 check(u["a"] == 1 && u["b"] == 3 && u["c"] == 1 && u["d"].zero?, "uses: #{u}")
 
+# 5. who makes a value and who reads it: here a node that reads it twice is there twice
+g = graph([node("Add", %w[a a], "b"), node("Split", %w[b], "c"), node("Clip", ["b", "", "a"], "d")], [])
+g.nodes[1].outputs = %w[c e]
+by, at = OG.makers(g), OG.readers(g)
+check(by.keys == %w[b c e d] && by["e"].equal?(g.nodes[1]) && by["a"].nil?, "makers: #{by.keys}")
+check(at["a"] == [0, 0, 2] && at["b"] == [1, 2] && at["d"] == [] && !at.key?("") && !at.key?("d"), "readers: #{at}")
+
+# 6. a constant as one number or as integers, only of the types asked for; and one worked out when it is asked for
+tensors = [tensor("h", OM::FLOAT16, [], [0x3c00], "v*"), tensor("f", OM::FLOAT, [1, 1], [0.5], "e*"), tensor("i", OM::INT32, [2], [3, -1], "l<*"),
+           tensor("l", OM::INT64, [1], [7], "q<*")]
+c = OG::Constants.new(graph([], tensors))
+check(c.scalar("h") == 1.0 && c.scalar("f") == 0.5 && c.scalar("h", [OM::FLOAT]).nil?, "scalar")
+check([c.scalar("i"), c.scalar("l"), c.scalar("none"), c.scalar(""), c.scalar(nil)].none?, "what is no real number")
+check(c.ints("i") == [3, -1] && c.ints("l") == [7] && c.ints("i", [OM::INT64]).nil? && c.ints("f").nil? && c.ints("none").nil?, "ints")
+made = 0
+c.later("m") { made += 1; tensor("m", OM::FLOAT, [], [2.5], "e*") }
+check(c.key?("m") && made.zero?, "not worked out before it is asked for")
+check(c.scalar("m") == 2.5 && c.tensor("m").dims == [] && c["m"].data == [2.5] && made == 1, "worked out once: #{made}")
+
 puts "tests/uop/onnx_graph: #{$checks} checks passed"

@@ -23,7 +23,7 @@ together because upstream changed how it serializes MIR string literals. To use 
 
 After QBE setup, run `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build`
 to compile the SSA stage through mrbbc, Path B and QBE. The driver uses the executable when its
-stamp is fresh and the IR fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 1 MiB). It falls back to
+stamp is fresh and the IR, or each part of it in a first build, fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 8 MiB). It falls back to
 Ruby if the helper is missing, stale or fails. Set `NFCXX_PATHB_SSA_BUILD_BACKEND=ruby` to
 compare against Ruby or `mrbbc` to require the executable regardless of size. Builds with
 active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
@@ -326,6 +326,11 @@ How it stays correct (`scripts/mrustc-snapshot.cpp`):
   come from a second heap that is never saved. Before writing, the helper scans
   the image for words that point into that heap or the stack and writes nothing
   if it finds one.
+  Padding in the saved objects holds upper halves of old stack addresses
+  (`0x7ffc00000000`, or `0x7ffc3f800000` with a float below), so about one
+  process in a thousand, whose stack is beside one of these, finds a word that
+  is no pointer. The writer then runs the helper once more, only to prepare the
+  image, with another stack; a real pointer is found again, and nothing is written.
 - The image is taken before mrustc reads the real command line: `main` runs once
   with only the library directory and target, stops at the parser, and then runs
   again with the real arguments. A restored process is in the state of that

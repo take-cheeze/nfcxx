@@ -224,6 +224,143 @@ printf 'extern "C" int f(int); static int n;\nextern "C" void may(int x) { if (x
 if "$cg" -o "$work/pad.s" "$work/pad.il" && c++ -o "$work/pad" "$work/pad.cpp" "$work/pad.s" && "$work/pad"; then echo "ok slots in a landing pad"
 else echo "FAIL slots in a landing pad"; fail=1; fi
 
+# what a loop computes from values made before it is computed before it (hoist, opt.cpp): the product leaves both loops; a division does
+# not, which would fail where the loop runs no time
+cat > "$work/hoist.il" <<'EOF'
+export function l $sum(l %a, l %b, l %n, l %d) {
+@start
+	jmp @outer
+@outer
+	%i =l phi @start 0, @next %i1
+	%t =l phi @start 0, @next %t2
+	jmp @inner
+@inner
+	%j =l phi @outer 0, @inner %j1
+	%s =l phi @outer %t, @inner %s1
+	%x =l mul %a, %b
+	%y =l add %x, %i
+	%z =l add %y, %j
+	%s1 =l add %s, %z
+	%j1 =l add %j, 1
+	%c =w csltl %j1, %n
+	jnz %c, @inner, @next
+@next
+	%t2 =l copy %s1
+	%i1 =l add %i, 1
+	%e =w csltl %i1, %n
+	jnz %e, @outer, @end
+@end
+	ret %t2
+}
+export function l $quot(l %a, l %d, l %n) {
+@start
+	jmp @test
+@test
+	%i =l phi @start 0, @body %i1
+	%s =l phi @start 0, @body %s1
+	%c =w csltl %i, %n
+	jnz %c, @body, @end
+@body
+	%q =l div %a, %d
+	%s1 =l add %s, %q
+	%i1 =l add %i, 1
+	jmp @test
+@end
+	ret %s
+}
+EOF
+echo 'long sum(long, long, long, long), quot(long, long, long); int main(void) { return !(sum(3, 5, 4, 0) == 4 * 4 * 15 + 2 * 4 * 6 && quot(1, 0, 0) == 0 && quot(12, 4, 3) == 9); }' > "$work/hoist.c"
+if "$cg" -o "$work/hoist.s" "$work/hoist.il" && cc -o "$work/hoist" "$work/hoist.c" "$work/hoist.s" && "$work/hoist" &&
+   [ "$(awk '/^sum:/ { f = 1 } f && /imulq/ { m = NR } f && /^\.Lxbb/ && !l { l = NR } /^quot:/ { f = 0 } END { print m < l }' "$work/hoist.s")" = 1 ]; then echo "ok hoisting out of loops"
+else echo "FAIL hoisting out of loops"; fail=1; fi
+
+# a product of the loop's count becomes a count of its own (reduce, opt.cpp): a step of 3 words up, a count that goes down, one of 32 bits
+# that wraps, and a first value that is not a number
+cat > "$work/reduce.il" <<'EOF'
+export function l $up(l %p, l %j, l %n) {
+@start
+	jmp @loop
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 0, @loop %s1
+	%a =l mul %i, 3
+	%b =l add %a, %j
+	%c =l mul %b, 8
+	%q =l add %p, %c
+	%v =l loadl %q
+	%s1 =l add %s, %v
+	%i1 =l add %i, 1
+	%t =w csltl %i1, %n
+	jnz %t, @loop, @end
+@end
+	ret %s1
+}
+export function l $down(l %p, l %first) {
+@start
+	jmp @loop
+@loop
+	%i =l phi @start %first, @loop %i1
+	%s =l phi @start 0, @loop %s1
+	%a =l shl %i, 4
+	%b =l sub %a, 8
+	%q =l add %p, %b
+	%v =l loadl %q
+	%w =l sub %v, 1
+	%s1 =l add %s, %w
+	%i1 =l sub %i, 1
+	%t =w csgtl %i1, 0
+	jnz %t, @loop, @end
+@end
+	ret %s1
+}
+export function w $wrap(w %k, w %n) {
+@start
+	jmp @loop
+@loop
+	%i =w phi @start 0, @loop %i1
+	%s =w phi @start 0, @loop %s1
+	%a =w mul %i, 1000000007
+	%b =w add %a, %k
+	%c =w neg %b
+	%d =w xor %c, %s
+	%s1 =w add %d, %i
+	%i1 =w add %i, 5
+	%t =w csltw %i1, %n
+	jnz %t, @loop, @end
+@end
+	ret %s1
+}
+EOF
+cat > "$work/reduce.c" <<'EOF'
+long up(long *, long, long), down(long *, long);
+unsigned wrap(unsigned, unsigned);
+int main(void) {
+  long a[64], s = 0, d = 0;
+  unsigned w = 0;
+  for (int i = 0; i < 64; i++) a[i] = i * i - 7 * i + 3;
+  for (long i = 0; i < 9; i++) s += a[i * 3 + 5];
+  for (long i = 20; i > 0; i--) d += a[2 * i - 1] - 1;
+  for (unsigned i = 0; (int)i < 1000; i += 5) w = (-(i * 1000000007u + 12345u) ^ w) + i;
+  return !(up(a, 5, 9) == s && down(a, 20) == d && wrap(12345, 1000) == w);
+}
+EOF
+if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/reduce.c" "$work/reduce.s" && "$work/reduce" &&
+   [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
+else echo "FAIL counts for products in loops"; fail=1; fi
+
+# a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
+for k in $(seq 0 15); do
+  echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
+  for i in $(seq 1 $k); do echo "	storel $i, %p"; done
+  printf '\tjmp @loop\n@loop\n\t%%i =l phi @start 0, @loop %%i1\n\t%%s =l phi @start 0, @loop %%s1\n\t%%a =l mul %%i, 8\n\t%%q =l add %%p, %%a\n\t%%v =l loadl %%q\n\t%%w =l xor %%v, %%i\n'
+  printf '\t%%x =l mul %%w, 1000\n\t%%s1 =l add %%s, %%x\n\t%%i1 =l add %%i, 1\n\t%%c =w csltl %%i1, %%n\n\tjnz %%c, @loop, @end\n@end\n\tret %%s1\n}\n'
+done > "$work/near.il"
+"$cg" -o "$work/near.s" "$work/near.il" && cc -c -o "$work/near.o" "$work/near.s" &&
+  objdump -d "$work/near.o" | ruby -ne 'BEGIN { n = bad = 0 }
+    if $_ =~ /^\s*(\h+):.*\tj[a-z]+\s+(\h+)/ && $2.hex < $1.hex then n += 1; bad += 1 if $2.hex / 64 != ($1.hex + 1) / 64 end
+    END { puts "#{n} #{bad}" }' > "$work/near"
+if [ "$(cat "$work/near")" = "16 0" ]; then echo "ok small loops in one line"; else echo "FAIL small loops in one line: $(cat "$work/near")"; fail=1; fi
+
 # forms of the exception tables that the emitter does not write
 pads() {
   local o

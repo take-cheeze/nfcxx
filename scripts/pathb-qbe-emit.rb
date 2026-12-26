@@ -1141,6 +1141,7 @@ def declare_abi_type(mod, f)
   name = pstr(f[1])
   size = as_int(f[2])
   align = as_int(f[3])
+  raise Refused, "abi-type #{name}: alignment #{align} (a class with an AVX vector)" if [32, 64].include?(align)
   raise BadIR, "abi-type #{name}: alignment #{align}" unless [1, 2, 4, 8, 16].include?(align)
   spec = f[4]
   # A name has one shape: a second, other one would give the values of the first type the wrong registers.

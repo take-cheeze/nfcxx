@@ -279,6 +279,33 @@ void* checked(void* p)
     return p;
 }
 
+// What nearly every call is: a small block of the image heap that was in use before. A free block keeps its header.
+inline void* image_alloc(size_t bytes)
+{
+    if (__builtin_expect(bytes <= SMALL_CLASSES * 16 - 8 && __libc_single_threaded, 1)) {
+        void*& list = heap.free[(bytes + 23) / 16 - 1];
+        if (char* block = static_cast<char*>(list)) {
+            memcpy(&list, block + 8, sizeof(void*));
+            return block + 8;
+        }
+    }
+    return heap_alloc(heap, bytes, false);
+}
+inline void image_free(void* ptr)
+{
+    char* p = static_cast<char*>(ptr);
+    if (__builtin_expect(p >= heap.base && p < heap.limit && compiling && __libc_single_threaded, 1)) {
+        uint64_t header;
+        memcpy(&header, p - 8, 8);
+        if (header < SMALL_CLASSES) {
+            memcpy(p, &heap.free[header], sizeof(void*));
+            heap.free[header] = p - 8;
+            return;
+        }
+    }
+    heap_free(ptr);
+}
+
 } // namespace
 
 extern "C" {
@@ -316,7 +343,7 @@ size_t malloc_usable_size(void* p)
 }
 
 // The same functions as mrustc's objects call them.
-void* nfcxx_snapshot_malloc(size_t n) { return checked(heap_alloc(heap, n, false)); }
+void* nfcxx_snapshot_malloc(size_t n) { return checked(image_alloc(n)); }
 void* nfcxx_snapshot_calloc(size_t n, size_t m)
 {
     size_t total;
@@ -328,7 +355,7 @@ void* nfcxx_snapshot_realloc(void* p, size_t n) { return checked(heap_realloc(he
 
 void* operator new(size_t n)
 {
-    void* p = heap_alloc(heap, n, false);
+    void* p = image_alloc(n);
     if (!p)
         throw std::bad_alloc();
     return p;
@@ -336,12 +363,12 @@ void* operator new(size_t n)
 void* operator new[](size_t n) { return operator new(n); }
 void* operator new(size_t n, const std::nothrow_t&) noexcept { return heap_alloc(heap, n, false); }
 void* operator new[](size_t n, const std::nothrow_t&) noexcept { return heap_alloc(heap, n, false); }
-void operator delete(void* p) noexcept { heap_free(p); }
-void operator delete[](void* p) noexcept { heap_free(p); }
-void operator delete(void* p, size_t) noexcept { heap_free(p); }
-void operator delete[](void* p, size_t) noexcept { heap_free(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { heap_free(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { heap_free(p); }
+void operator delete(void* p) noexcept { image_free(p); }
+void operator delete[](void* p) noexcept { image_free(p); }
+void operator delete(void* p, size_t) noexcept { image_free(p); }
+void operator delete[](void* p, size_t) noexcept { image_free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { image_free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { image_free(p); }
 
 // ---------------------------------------------------------------------------
 // The image file.
@@ -703,9 +730,13 @@ bool refers_to_process(const char* from, const char* to)
     return false;
 }
 
+// Set for the process that prepares an image a second time: it writes the image and compiles nothing.
+const char AGAIN[] = "NFCXX_MRUSTC_SNAPSHOT_AGAIN";
+
 // Write the current state to `path`. Runs in a forked child, which sees a frozen copy.
+// `refused`: the state has what looks like an address of this process.
 bool save(const char* path, const char* tmp, uint64_t entry, uint64_t key, const Stamp& exe,
-          const std::vector<std::pair<std::string, Stamp>>& files)
+          const std::vector<std::pair<std::string, Stamp>>& files, bool& refused)
 {
     std::string records;
     for (const auto& f : files) {
@@ -735,12 +766,16 @@ bool save(const char* path, const char* tmp, uint64_t entry, uint64_t key, const
 
     // An image must stand on its own. A pointer out of it would dangle in the next process,
     // so a compiler change that introduces one costs the speedup, not correctness.
+    // (Not each is one. The padding of a copied object keeps what the stack had there, and the upper half of an old stack
+    // address with a 0 or a float below it is 0x7ffc00000000 or 0x7ffc3f800000: when the kernel puts the stack beside one of
+    // these, about once in a thousand processes, it is in the range. Another process has another stack, see __wrap_main.)
     if (refers_to_process(nfcxx_snapshot_data_begin, nfcxx_snapshot_data_end) ||
         refers_to_process(nfcxx_snapshot_bss_begin, nfcxx_snapshot_bss_end) ||
         refers_to_process(heap.base, heap.top)) {
         const char msg[] = "mrustc-snapshot: the prepared state refers to this process, no image written\n";
         ssize_t n = write(2, msg, sizeof msg - 1);
         (void)n;
+        refused = true;
         return false;
     }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -885,10 +920,16 @@ extern "C" int __wrap_main(int argc, char** argv)
             usable = usable && snprintf(probe, sizeof probe, "%s/%s", req.dir, name) < int(sizeof probe) &&
                      !access(probe, R_OK);
     }
+    const bool again = getenv(AGAIN) != nullptr;
+    if (again && !usable)
+        return 1;
     if (usable) {
         entry = state_hash();
         const bool restored = restore(path, entry, key, exe);
-        report(restored ? "restored" : "prepared", path);
+        if (again && restored)
+            return 0;   // (another build has made it)
+        if (!again)
+            report(restored ? "restored" : "prepared", path);
         if (!restored) {
             // Run main up to the parser with only the arguments the libraries depend on.
             const time_t started = time(nullptr);
@@ -949,13 +990,20 @@ extern "C" int __wrap_main(int argc, char** argv)
                         dup2(null, fd);
                     for (int fd = 3; fd < 256; fd++)
                         close(fd);
-                    _exit(save(path, tmp, entry, key, exe, files) ? 0 : 1);
+                    bool refused = false;
+                    if (save(path, tmp, entry, key, exe, files, refused))
+                        _exit(0);
+                    if (refused && !again && !setenv(AGAIN, "1", 1))
+                        execv("/proc/self/exe", argv);
+                    _exit(1);
                 }
                 if (child > 0 && wait) {
                     int status;
                     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
                 }
             }
+            if (again)
+                _exit(0);
         }
         pass = Pass::Compile;
         instance_cache(path, restored, exe, entry, argc, argv);
@@ -968,5 +1016,10 @@ extern "C" int __wrap_main(int argc, char** argv)
     // Crates the program did not use are left to the kernel, like the bound graph.
     for (auto& lib : libraries)
         new HIR::CratePtr(std::move(lib.second));
+    // The files are complete. The end of a process with an image of this size takes several milliseconds more, which a caller
+    // that gives a descriptor here does not wait for. (A failure is the exit status's to tell.)
+    const char* done = getenv("NFCXX_MRUSTC_DONE_FD");
+    if (rc == 0 && done && *done && std::cout.flush())
+        write_all(atoi(done), "0\n", 2);
     return rc;
 }

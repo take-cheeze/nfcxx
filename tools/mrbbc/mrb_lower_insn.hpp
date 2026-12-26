@@ -335,6 +335,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &match_slot = std::get<133>(plans);
   auto &cmpd = std::get<134>(plans);
   auto &icnd = std::get<135>(plans);
+  auto &dead_syms = std::get<136>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -384,6 +385,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     }
     Region *here = region_at(in.pc);
     Ctx &c = here != nullptr ? *here->ctx : oc;
+    // (PACKED_ELEM: the read must take the record at once, in the same function: R[a] holds the array until it does)
+    if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
+      throw Refused("refused: internal: a packed record's read was not lowered as one");
     c.pc = in.pc;
     c.line("");
     flt_switch(c);
@@ -792,6 +796,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       elided_pc = SIZE_MAX;
       return;
     }
+    if (dead_syms.count(in.pc) != 0) return;
     if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) return;
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
@@ -808,6 +813,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       };
       while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
              lit_plain(insns[j])) {
+        if (dead_syms.count(insns[j].pc) != 0) {
+          ++j;
+          continue;
+        }
         const std::size_t before_len = code.size();
         if (ary_fuse(j).kind != AryFuse::kNone || ary_operand(j).op != AryOperand::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
             !lit_code(insns[j], code)) {
@@ -1582,6 +1591,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           site.var = c.fresh();
           c.line("(let " + site.var + " int (const int -1))");
         }
+        // PACKED_ELEM: `array[i].member` with nothing between the two: the member's reader takes the record's address
+        std::string pdone;
+        if (!zero_idx && take.empty() && !fgive && site.op == ChrSite::kNone && c.elem_pc == SIZE_MAX && idx + 1 < insns.size() && region_at(insns[idx + 1].pc) == here &&
+            insns[idx + 1].op == mrb::OP_SEND0 && insns[idx + 1].args[0] == x[0] && landing.count(insns[idx + 1].pc) == 0) {
+          const std::string member = sym_at(irep, insns[idx + 1].args[1], insns[idx + 1].pc);
+          const int m = enumerable_call(sh, member) ? -1 : packed_elem_reader(sh, member);
+          if (m >= 0) {
+            pdone = done_label(c);
+            c.elem_pc = insns[idx + 1].pc;
+            c.elem_m = m;
+            c.elem_flag = c.fresh();
+            c.elem_rec = c.fresh();
+            c.line("(let " + c.elem_flag + " bool (const bool 0))");
+            c.line("(let " + c.elem_rec + " (ptr unsigned_char) (offset " + c.reg(x[0]) + " 0))");
+          }
+        }
         // an item of a parameter its caller passed as values (vargs_body): the slot's, then past this code
         const std::string vdone = emit_vargs_getidx(c, sh, irep, in);
         // a far GETIDX of a literal array that is not made (ary_fuse) reads its items' slot
@@ -1611,6 +1636,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const bool str_first = !const_idx && (!take.empty() || site.op == ChrSite::kInclude ||
                                               (site.op != ChrSite::kNone && site.lit.size() == 1));
         if (!str_first) ary_item();
+        if (!pdone.empty()) emit_packed_elem(c, sh, c.elem_m, x[0], pdone);
         if (site.op != ChrSite::kNone) {
           const std::string none = c.fresh();
           const std::string byte = emit_chr_at(c, c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), false);
@@ -1637,6 +1663,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (!done.empty()) c.line("(label " + done + ")");
         if (!vdone.empty()) c.line("(label " + vdone + ")");
+        if (!pdone.empty()) c.line("(label " + pdone + ")");
         if (fgive) unboxed[x[0]] = give;
         break;
       }
@@ -3597,6 +3624,59 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (n == 2) c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");  // (the call's value: the value set)
           break;
         }
+        // A blockless map, each, select, filter, reject, filter_map or flat_map is an Enumerator in CRuby. Where the next call
+        // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
+        // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
+        // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
+        // blockless call is an Enumerator (ENUM_SITE, or below).
+        // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
+        int fused_kind = -1;
+        std::size_t fused = SIZE_MAX;
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
+            (sh.defined.count(name) == 0 || name == "each_line")) {
+          fused_kind = name == "each_line" ? kWiEachLine : name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
+                         name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
+          for (std::size_t j = idx + 1; fused_kind >= 0 && j < insns.size() && j <= idx + 8; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.args.empty()) break;
+            if (nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) {
+              if (nx.args[0] == x[0]) break;
+              continue;
+            }
+            if (nx.op == mrb::OP_SENDB && nx.args.size() >= 3 && nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              const unsigned nn_n = nx.args[2] & 0x0f, nn_k = nx.args[2] >> 4;
+              if (nn_k == 0 && ((nn == "with_index" && nn_n <= 1) || (nn == "each_with_index" && nn_n == 0)) &&
+                  sh.defined.count(nn) == 0)
+                fused = j;
+            }
+            break;
+          }
+          if (fused != SIZE_MAX) {
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[fused].pc) {
+                fused = SIZE_MAX;
+                break;
+              }
+            }
+          }
+        }
+        // (ENUM_SITE, in a program with the prelude: any of enum_site_args whose value is kept)
+        if (fused == SIZE_MAX && in.op != mrb::OP_SENDB && k == 0 && n < 15 && idx + 1 < insns.size() && ((enum_site_args(sh, name) >> n) & 1) != 0 &&
+            kept_enum_site(sh, irep, insns, idx)) {
+          const CallArgs ca = emit_call_args(c, "esargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
+          const std::string made = c.fresh(), isk = c.fresh();
+          c.line("(let " + made + " long (call long &\"mrbbc_enum_site\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " +
+                 sym_cstr(sh, name) + "))");
+          c.line("(let " + isk + " bool (ne long " + made + " (const long 0)))");
+          c.line("(if " + isk + " (then");
+          emit_unwind_check(c);
+          if (opnd_done.empty()) opnd_done = done_label(c);
+          c.line("(goto " + opnd_done + ")))");
+        }
         if (enumerable_call(sh, name)) {
           c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           emit_unwind_check(c);
@@ -3699,46 +3779,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
-        // A blockless map, each, select, filter, reject, filter_map or flat_map is an Enumerator in CRuby. Where the next call
-        // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
-        // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
-        // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
-        // blockless call is an Enumerator (below).
-        // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
-        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
-            (sh.defined.count(name) == 0 || name == "each_line")) {
-          const int wk = name == "each_line" ? kWiEachLine : name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
-                         name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
-          std::size_t fused = SIZE_MAX;
-          for (std::size_t j = idx + 1; wk >= 0 && j < insns.size() && j <= idx + 8; ++j) {
-            const mrb::Insn &nx = insns[j];
-            if (nx.args.empty()) break;
-            if (nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) {
-              if (nx.args[0] == x[0]) break;
-              continue;
-            }
-            if (nx.op == mrb::OP_SENDB && nx.args.size() >= 3 && nx.args[0] == x[0]) {
-              const std::string nn = method_name(nx.args[1]);
-              const unsigned nn_n = nx.args[2] & 0x0f, nn_k = nx.args[2] >> 4;
-              if (nn_k == 0 && ((nn == "with_index" && nn_n <= 1) || (nn == "each_with_index" && nn_n == 0)) &&
-                  sh.defined.count(nn) == 0)
-                fused = j;
-            }
-            break;
-          }
-          if (fused != SIZE_MAX) {
-            for (const mrb::Insn &jmp : insns) {
-              if (!is_jump_op(jmp.op)) continue;
-              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
-              const std::size_t t = jump_target(jmp, s16(off));
-              if (t > in.pc && t <= insns[fused].pc) fused = SIZE_MAX;
-            }
-          }
-          if (fused != SIZE_MAX) {
-            if (sh.defined.count(name) == 0) sh.shadow.insert(name);
-            sh.with_index_sites[{&irep, insns[fused].pc}] = wk;
-            break;
-          }
+        if (fused != SIZE_MAX) {  // (a blockless iterator and the with_index after it, one loop: above)
+          if (sh.defined.count(name) == 0) sh.shadow.insert(name);
+          sh.with_index_sites[{&irep, insns[fused].pc}] = fused_kind;
+          break;
         }
         // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
         // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
@@ -4117,7 +4161,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         if (!sh.closed.empty()) {
           const ClosedRes cr = closed_const(sh, irep, in.pc, sym_at(irep, x[1], in.pc));
-          if (emit_closed(c, cr, x[0])) {
+          if (emit_closed(c, sh, cr, x[0])) {
             if (g_const_census_on) ++g_const_census.closed_out[cr.kind == 1 ? "inlined" : "global"];
             break;
           }
@@ -4150,7 +4194,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (!sh.closed.empty()) {
           const std::set<std::size_t> gl = landing_pcs(irep, insns);
           const ClosedRes cr = closed_mcnst(sh, irep, insns, gl, idx);
-          if (emit_closed(c, cr, x[0])) {
+          if (emit_closed(c, sh, cr, x[0])) {
             if (g_const_census_on) ++g_const_census.closed_out[cr.kind == 1 ? "A::B inlined" : "A::B global"];
             break;
           }
@@ -4206,7 +4250,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             const std::string cname = sym_at(irep, x[1], in.pc);
             const std::size_t node = is_obj ? const_rom_obj_site(sh, irep, kind, in.pc, cname, std::move(obj))
                                             : const_rom_site(sh, irep, kind, in.pc, cname, w);
-            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " + sym_str_arg(sh, cname) + " " + c.reg(x[0]) +
+            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " +
+                   (const_names_read(sh) ? sym_str_arg(sh, cname) : sym_arg(sh, cname)) + " " + c.reg(x[0]) +
                    " (const long " + std::to_string(node) + ")))");
             break;
           }
@@ -5919,6 +5964,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // mrbbc_lit_run call over a byte code of them (lit_code), when it has 4 or more; the same stops as def_run. Returns the
   // index past the run (idx when there is none); lit_run_end is the end of the run being skipped.
   std::size_t lit_run_end = 0;
+  // the LOADSYMs of an attr_* call whose accessors are the class body's rows and whose value nothing reads
+  // (attr_value_dead): no code reads the symbols, a call's arguments being temporaries
+  std::set<std::size_t> dead_syms;
+  for (std::size_t i = 0; kind == Kind::Class && i < insns.size(); ++i) {
+    const mrb::Insn &call = insns[i];
+    if (call.op != mrb::OP_SSEND || sh.attr_sites.count({&irep, call.pc}) == 0) continue;
+    const std::string called = sym_at(irep, call.args.at(1), call.pc);
+    // (a method of the program's own by that name reads them)
+    if (called.compare(0, 5, "attr_") != 0 || own_attr_call(sh) || !attr_value_dead(sh.root, irep, insns, i)) continue;
+    std::vector<std::size_t> pcs;
+    std::size_t k = i;
+    for (std::uint32_t arg = call.args.at(2) & 0xff; arg > 0; --arg) {
+      while (k > 0 && ext_prefix(insns[k - 1])) --k;
+      if (k == 0 || insns[k - 1].op != mrb::OP_LOADSYM || insns[k - 1].args.at(0) != call.args.at(0) + arg) break;
+      pcs.push_back(insns[--k].pc);
+    }
+    if (pcs.size() == (call.args.at(2) & 0xff)) dead_syms.insert(pcs.begin(), pcs.end());
+  }
   // the immediates the run's ops put in registers so far (CONST_ROM: a SETCONST of one of them takes a static node)
   std::map<std::uint32_t, std::uint64_t> lit_words;
   const bool const_rom = const_rom_body(sh, irep, kind);
@@ -6033,13 +6096,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
         if (sets_own_array(sh, irep, insns, static_cast<std::size_t>(&d - insns.data()))) return false;
         const std::string cname = sym_at(irep, y[1], d.pc);
-        const int k = lit_name(sh, symbol_data(sh, cname));
-        if (k > 0xffff) return false;
         const auto w = const_rom ? lit_words.find(y[0]) : lit_words.end();
         Shared::RomObj obj;
         const bool is_obj = const_rom && w == lit_words.end() &&
                             const_rom_object(sh, irep, insns, rom_landing, static_cast<std::size_t>(&d - insns.data()), obj);
-        if ((w != lit_words.end() || is_obj) && sh.const_rom_sites.size() <= 0xffff) {
+        const bool rom = (w != lit_words.end() || is_obj) && sh.const_rom_sites.size() <= 0xffff;
+        // (0xffff: the node says the name, which has no string)
+        const int k = rom && !const_names_read(sh) ? 0xffff : lit_name(sh, symbol_data(sh, cname));
+        if (k > 0xffff || (k == 0xffff && !(rom && !const_names_read(sh)))) return false;
+        if (rom) {
           // the name, then the node's index in mrbbc_crom (const_rom_data)
           code += static_cast<char>(main ? MRBBC_LIT_SETCONST_OBJ_ROM_ : MRBBC_LIT_SETCONST_ROM_);
           code += static_cast<char>(y[0]);
@@ -7139,7 +7204,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   } cmpd;
   IcondSite icnd;  // INLINE_COND: the last call before a jump that tests it
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

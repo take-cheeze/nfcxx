@@ -302,6 +302,7 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
  * ivar_epoch and meth_epoch (mrbrt_internal.h). An epoch starts at 1 and only grows, so a zeroed cell never matches. */
 extern MrbbcGCFrame *mrbbc_rt_gc_top;
 extern struct MClass *mrbbc_rt_alias_owner;
+extern struct MClass *mrbbc_rt_pkarr;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
@@ -453,6 +454,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* the answer of an alias of block_given? for the calling frame */
 void mrbbc_note_block(const MV *self, const char *name, const MV *given);
 long mrbbc_enum_kept(MV *recv, const char *name);
+long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name);
 /* a call of one of Enumerable's methods, in a program that names Enumerable: an object of a class that includes it, with no
  * method of its own by the name, becomes the Enumerator of its each (1); 0 and nothing changed for any other receiver */
 long mrbbc_enum_wrap(MV *recv, const char *name);
@@ -1521,7 +1523,8 @@ enum {
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
   MRBBC_IT_EACH_INDEX = 22,
-  MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
+  MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10,
+  MRBBC_IT_GUARD = 2048 /* (mrbbc_it_begin) the program may define the name on the receiver's class: look first */
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
 typedef void (*MrbbcItBlock)(MV *ret, MV *argv, long argc, MV *frame, MV *home, MV *disp);
@@ -1615,6 +1618,26 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 void mrbbc_struct_new(MV *dst, const MV *recv);
 /* Struct.new("Name", ...): cls is the constant Struct::Name */
 void mrbbc_struct_named(const MV *cls, const MV *name);
+/* PACKED_STRUCT (Struct.packed(a: :u32, b: :f64); docs/notes/mrbbc-packed-struct.md): after a member's mrbbc_struct_member, its
+ * type. The instances of the class then keep that member as bytes of the type, laid out as C lays out a struct of the
+ * members in order (each at a multiple of its size, the whole a multiple of the largest), instead of as a value. */
+enum { MRBBC_PK_U8, MRBBC_PK_I8, MRBBC_PK_U16, MRBBC_PK_I16, MRBBC_PK_U32, MRBBC_PK_I32, MRBBC_PK_U64, MRBBC_PK_I64,
+       MRBBC_PK_F32, MRBBC_PK_F64 };
+void mrbbc_struct_pack(const MV *cls, int kind);
+void mrbbc_struct_pack_cell(const MV *cls, void *cell);
+/* dst = recv.to_bytes: a binary String of the bytes of a packed instance's members (the layout's size, padding 0).
+ * dst = argv[0].from_bytes(argv[1][, argv[2]]): a new instance of the packed class whose members are the bytes of the
+ * String at the offset (0 without one); ArgumentError when the String is shorter. initialize does not run. */
+void mrbbc_packed_bytes(MV *dst, const MV *recv);
+void mrbbc_packed_from(MV *dst, MV *argv, long argc);
+/* dst = argv[0].view(argv[1][, argv[2]]): a frozen instance of the packed class whose members are the bytes of the frozen
+ * String at the offset, not copied; it keeps the String.
+ * dst = cls.array(n): a packed array of n zeroed records of the class in one buffer, whose elements are views of it.
+ * dst = argv[0].array_from(argv[1][, argv[2][, argv[3]]]): the same of argv[3] records (all that fit without one) copied from
+ * the String at the offset. */
+void mrbbc_packed_view(MV *dst, MV *argv, long argc);
+void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n);
+void mrbbc_packed_array_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */

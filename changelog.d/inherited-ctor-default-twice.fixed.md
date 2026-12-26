@@ -1,0 +1,1 @@
+- A constructor inherited through two classes lacked its default arguments while another class was open (range-v3).

@@ -298,6 +298,10 @@ struct Stats {
   std::uint64_t tier_osr_bailouts = 0;    // times a loop that has compiled code went on in the interpreter: a local or a binding the code
                                           // did not assume, or a run abandoned half way (the interpreter then goes on from the same point)
   std::uint64_t tier_osr_ineligible = 0;  // loops that cannot be compiled (counted once per loop)
+  // Table stores of compiled code (docs/notes/ast.md, "Table stores in the C tier").
+  std::uint64_t tier_store_calls = 0;     // stores compiled code made through Table::set_int (an append, a key of the hash part) and not in place
+  std::uint64_t tier_store_undone = 0;    // stores of abandoned runs that were undone (the interpreter makes them again)
+  std::uint64_t tier_osr_resumes = 0;     // abandoned runs of a loop that went on in the interpreter from a checkpoint, not from the takeover
   // The machine-code tier for loops (nfcast_jit.hpp, docs/notes/ast.md, "JIT"); all zero unless TierOptions::jit is set.
   std::uint64_t jit_compiled = 0;      // loops encoded to machine code
   std::uint64_t jit_entries = 0;       // takeovers: machine code ran the loop to its end
@@ -359,6 +363,10 @@ struct TierOptions {
                                     // (NFCAST_TIER_UPGRADE=1; not with share)
   unsigned il_max = ~0u;            // Il: only the first IL_MAX units are written as IL, the others go the Jit way (NFCAST_TIER_IL_MAX=n:
                                     // to find the unit whose IL is wrong by halving, and for the tests of the way back)
+  unsigned store_log = 1u << 18;    // the most stores a compiled run may have in its undo log (32 bytes each; NFCAST_TIER_STORE_LOG=n).
+                                    // A function that needs more is left to the interpreter, whose loops are taken over
+  unsigned store_ckpt = 512;        // a loop that was taken over makes a checkpoint, and empties the log, at the top of an iteration
+                                    // once it holds this many stores (NFCAST_TIER_STORE_CKPT=n)
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler
                                     // runtime, lib/prof, is linked into each shared object; the compiles use the gcc back end). The
                                     // compile cache key and the Merkle hash include it, so plain and instrumented code never replace
