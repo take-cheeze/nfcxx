@@ -345,6 +345,7 @@ class BorrowLayouts
   attr_reader :rust
   attr_accessor :lenient_init # see LocalLifetime#unset?
   attr_accessor :assume_calls # see LocalLifetime#step
+  attr_accessor :apart_calls # the same option, for the bodies that are checked against a summary: see LocalLifetime#apart_call?
 
   # Rust's references may refer to references and arrays (held_pointee?)
   def rust=(rust)
@@ -550,6 +551,30 @@ class BorrowLayouts
       end
     end
     found.select { |at, _| at % 8 == 0 && at + 8 <= desc[:size] }
+  end
+
+  # The library's classes that own nothing: what a pointer in one of them points to is no part of it.
+  PLAIN_LIBRARY = %w[_ZSt17basic_string_viewI _ZSt4pairI _ZSt5tupleI _ZSt11_Tuple_implI _ZSt10_Head_baseI _ZSt5arrayI _ZSt4spanI
+                     _ZSt16initializer_listI].freeze
+
+  # The byte offsets of the pointers of a value of TY that (outside K) speaks of: all but the reference members, the external fields and
+  # what lies in an object of a library class that manages what it points to (a vector's begin).
+  def outside_offsets(ty)
+    return [0] if head(ty) == 'ptr' && ty.length == 2
+    name = struct_name(ty)
+    name ? (@outside_at ||= {})[name] ||= find_outside_offsets(ty).freeze : find_outside_offsets(ty)
+  end
+
+  def find_outside_offsets(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return [] unless desc
+    owners = desc[:objects].select { |_o, k| k[1].start_with?('_ZSt', '_ZNSt') && !k[1].start_with?(*PLAIN_LIBRARY) }
+    offs = (desc[:pointers] | loaded_pointers(ty).keys) - held_offsets(ty) - external_offsets(ty)
+    offs.reject { |p| owners.any? { |o, k| p >= o && p < o + (@resolved[k] ? @resolved[k][:size] : 1) } }.sort
   end
 
   # Whether a value of the struct type TY has a field of type T at byte OFF, at any depth.
@@ -788,7 +813,9 @@ class BorrowCallEffects
     # read at byte 0 and written at byte 8, see apply_lcf_calls); (carry D S): the std::function D is a copy of S (D takes S's pointers).
     calls_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'calls' }
     carry_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'carry' }
-    alias_forms -= into_forms + uses_forms + held_forms + intact_forms + success_forms + calls_forms + carry_forms
+    # (outside K): the pointers that argument K holds (BorrowLayouts#outside_offsets) are external memory before the call, or null.
+    outside_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'outside' }
+    alias_forms -= into_forms + uses_forms + held_forms + intact_forms + success_forms + calls_forms + carry_forms + outside_forms
     raise bad, 'success contract form' unless success_forms.length <= 1 &&
       success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
     # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
@@ -998,7 +1025,8 @@ class BorrowCallEffects
     # whose type holds a pointer there) points into SOURCE, an owned or loaded source: vector::begin() initializes an
     # iterator whose element pointer points into the elements the vector owns.
     raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result) ||
-                                                                                 (alias_result || []).all? { |a| a[:loaded] } && !external_result && !unknown_result # mem::replace of a reference
+                                                                                 (alias_result || []).all? { |a| a[:loaded] } && !external_result && !unknown_result || # mem::replace of a reference
+                                                                                 (!unknown_result && into_forms.all? { |g| g[-1] == ['external'] })
     into = into_forms.map do |form|
       if form.length == 5
         # (into K OFF INNER SOURCE): the same for a member of a held object that is written. Its sources are those of a Rust body.
@@ -1131,6 +1159,12 @@ class BorrowCallEffects
       next unless t[:inner]
       raise refused, 'into effects name a pointer member of a written held object' unless held.any? { |h| h[:arg] == t[:arg] && h[:offset] == t[:offset] && h[:inner].nil? && h[:mode] == 'write' }
     end
+    outside = outside_forms.map do |form|
+      raise bad, 'outside contract form' unless form.length == 2
+      k = layouts.number(form[1])
+      raise refused, 'outside effects name a read, write or by-value argument' unless args[k] && %w[read write byval].include?(args[k][0])
+      k
+    end
     calls = calls_forms.map do |form|
       raise bad, 'calls contract form' unless form.length == 2
       k = layouts.number(form[1])
@@ -1165,7 +1199,7 @@ class BorrowCallEffects
       k = success[:arg]
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
-    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, intact: intact, calls: calls, carry: carry, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
+    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, intact: intact, calls: calls, carry: carry, outside: outside, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
             throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator, rends: rends}]
   end
 
@@ -1220,7 +1254,7 @@ class BorrowCallEffects
     merged = {}
     ops.each do |op|
       e = stated(op)
-      return nil unless e && !e[:open] && !e[:variadic] && e[:alias].nil? && e[:into].empty? && e[:uses].empty? && !e[:external] && !e[:unknown] &&
+      return nil unless e && !e[:open] && !e[:variadic] && e[:alias].nil? && e[:into].all? { |t| t[:source][:external] } && e[:outside].empty? && e[:uses].empty? && !e[:external] && !e[:unknown] &&
                         e[:success].nil? && e[:kept].empty? && e[:optional].empty? && e[:transient].empty? && e[:manipulator].empty? &&
                         (e[:calls] || []).empty? && (e[:carry] || []).empty?
       return nil unless e[:result] == 'void' || (e[:result].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(e[:result]))
@@ -1262,7 +1296,8 @@ class BorrowCallEffects
     entry.merge(lcf: {dest: 0, closure: k, read: merged.keys.sort.select { |o| merged[o][:mode] == 'read' }, write: merged.keys.sort.select { |o| merged[o][:mode] == 'write' }})
   end
 
-  VIRTUAL_JOIN_RANK = {'addr' => 0, 'read' => 1, 'write' => 2}.freeze
+  # (external: no caller may pass a local, whatever the others do with it)
+  VIRTUAL_JOIN_RANK = {'addr' => 0, 'read' => 1, 'write' => 2, 'external' => 3}.freeze
 
   # Equal as data (IRStr and IRSym compare by content here).
   def canon(x)
@@ -1300,6 +1335,7 @@ class BorrowCallEffects
       entries << e
     end
     return entries[0] if entries.length == 1
+    entries = entries.map { |e| outside_receiver(e) } if entries.any? { |e| e[:outside].include?(0) || (e[:args][0] && e[:args][0][0] == 'external') }
     n = entries[0][:args].length
     return nil if n < 1
     entries.each { |e| return nil unless e[:args].length == n }
@@ -1316,12 +1352,14 @@ class BorrowCallEffects
       end
     end
     args = []
+    opened = false # one reads or writes, as its argument, what the call may only pass as external memory
     n.times do |i|
       modes = entries.map { |e| e[:args][i][0] }
       mode = modes[0]
       unless modes.all? { |m| m == mode }
         return nil unless modes.all? { |m| VIRTUAL_JOIN_RANK.key?(m) }
         modes.each { |m| mode = m if VIRTUAL_JOIN_RANK[m] > VIRTUAL_JOIN_RANK[mode] }
+        opened = true if mode == 'external'
       end
       arg = rep[:args][i].dup
       arg[0] = mode
@@ -1336,7 +1374,9 @@ class BorrowCallEffects
     entries.each { |e| e.each_key { |k| keys[k] = true } }
     shape = entries.map do |e|
       c = {}
-      keys.each_key { |k| c[k] = e[k] unless k == :args || k == :throws || k == :noreturn || k == :open }
+      keys.each_key { |k| c[k] = e[k] unless k == :args || k == :throws || k == :noreturn || k == :open || k == :outside }
+      # (what a pointer is known to be after the call, where all say it)
+      c[:into] = e[:into].reject { |t| t[:source][:external] && !t[:source][:null] }
       canon(c)
     end
     shape.each { |t| return nil unless t == shape[0] }
@@ -1344,8 +1384,23 @@ class BorrowCallEffects
     joined[:args] = args
     joined[:throws] = entries.any? { |e| e[:throws] }
     joined[:noreturn] = entries.all? { |e| e[:noreturn] }
-    joined[:open] = entries.any? { |e| e[:open] }
+    joined[:open] = opened || entries.any? { |e| e[:open] }
+    joined[:into] = rep[:into].select do |t|
+      !t[:source][:external] || t[:source][:null] || entries.all? { |e| e[:into].any? { |u| canon(u) == canon(t) } }
+    end
+    joined[:outside] = entries.flat_map { |e| e[:outside] }.uniq.select { |k| args[k][0] != 'external' }
     joined
+  end
+
+  # The summary E with its receiver external memory, which holds external pointers only: weaker, where E is of one class of several.
+  def outside_receiver(e)
+    return e if e[:args].empty? || !VIRTUAL_JOIN_RANK.key?(e[:args][0][0]) || (e[:alias] || []).any? { |a| a[:arg] == 0 } || e[:into].any? { |t| t[:source][:arg] == 0 }
+    out = e.dup
+    out[:args] = [['external'] + e[:args][0].drop(1)] + e[:args].drop(1)
+    out[:open] = true
+    out[:outside] = e[:outside] - [0]
+    %i[into held intact uses].each { |k| out[k] = (e[k] || []).reject { |t| t[:arg] == 0 } }
+    out
   end
 end
 
@@ -2520,6 +2575,11 @@ class LocalLifetime
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
   attr_accessor :probe
+  attr_reader :left_outside
+  # Whether the body returns external memory, and whether it returns any other pointer.
+  attr_reader :ret_external, :ret_source
+  # The argument whose reference member a store was refused for: only a constructor binds one, whose object is an init argument.
+  attr_reader :bound_region
   attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
@@ -2724,6 +2784,8 @@ class LocalLifetime
     @rebound = [] # those a return may find changed
     @pheld_regions = {} # the held regions of those members: the pointee's extent is its type's, no more
     @loaded_regions = {} # the region of a loaded result source => [argument region, offset]
+    @into_external = [] # [argument region, offset] of the pointers that every return leaves external
+    @left_outside = {} # [argument region, offset] => whether every return seen left external memory there
     @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
     @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
     @held_used = {}
@@ -3173,7 +3235,10 @@ class LocalLifetime
         raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
         next @into_loaded << [dest[:name], at, 'null', nil, nil]
       end
-      raise BorrowRefused, 'an external into effect is trusted at calls only' if t[:source][:external]
+      if t[:source][:external] && !t[:source][:null]
+        raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
+        next @into_external << [dest[:name], at]
+      end
       src = @regions[@params[t[:source][:arg]][0]]
       # A by-value source argument is its copy, which holds the caller's pointers on entry (a loaded source only).
       src = {name: @byval[@params[t[:source][:arg]][0]]} if src.nil? && t[:source][:loaded] && @byval[@params[t[:source][:arg]][0]]
@@ -3198,6 +3263,7 @@ class LocalLifetime
       ty = @slot_info[slot][2]
       next unless bh(ty) == 'struct' && @layouts.lookup(ty)
       skip = @layouts.held_offsets(ty) + @layouts.external_offsets(ty)
+      skip += @layouts.outside_offsets(ty) if @summary && @summary[:outside].any? { |k| @params[k][0] == reg }
       @layouts.loaded_pointers(ty).each do |off, pointee|
         next if skip.include?(off)
         if @summary.nil?
@@ -3304,6 +3370,7 @@ class LocalLifetime
       ok = r[:required].all? { |i| st[byte_key(r[:name], i)] == ['initialized'] }
       diagnostic('contract-output-uninitialized', r[:name]) unless ok
     end
+    note_left_outside(state) unless state.nil?
     # (into K OFF (loaded J OFF2)): on every return the pointer at OFF of argument K is the one argument J held at OFF2
     # on entry, anywhere in its object (see loaded regions in contract_regions).
     @into_loaded.each do |dest, off, name, at, exact|
@@ -3320,6 +3387,23 @@ class LocalLifetime
       next unless values.empty? || values.any? { |p| !into_value?(p, name, at, exact) }
       diagnostic('contract-into-mismatch', dest)
       @into_mismatch << [dest, off] if @report && !@into_mismatch.include?([dest, off])
+    end
+  end
+
+  # (into K OFF (external)): on every return the pointer there is external memory, or null.
+  def note_left_outside(state)
+    @into_external.each do |dest, off|
+      values = state[pointer_key(dest, off, 8)]
+      diagnostic('contract-into-mismatch', dest) unless values && values.all? { |v| v == 'external' }
+    end
+    return unless @report && @layouts.apart_calls
+    @regions.each_value do |r|
+      next unless %w[write init].include?(r[:mode]) && !r[:held]
+      @layouts.outside_offsets(r[:type]).each do |off|
+        values = state[pointer_key(r[:name], off, 8)]
+        k = [r[:name], off]
+        @left_outside[k] = @left_outside[k] != false && !values.nil? && values.all? { |v| v == 'external' }
+      end
     end
   end
 
@@ -4238,7 +4322,10 @@ class LocalLifetime
   def check_marked_store(root, off, width, v)
     # (a member that the summary says the function may set: an into effect)
     return if @deep_borrows && width == 8 && @into_loaded.any? { |dest, o, *_rest| dest == root && o == off }
-    raise BorrowRefused, 'store into a reference member of argument memory' if bound_region?(root) && marked_overlap?(root, off, width)
+    if bound_region?(root) && marked_overlap?(root, off, width)
+      @bound_region = root
+      raise BorrowRefused, 'store into a reference member of argument memory'
+    end
     return unless v && marked_overlap?(root, off, width, true)
     raise BorrowRefused, 'pointer store over part of an external field' unless width == 8 && external_field?(root, off)
     raise BorrowRefused, 'store of unknown pointer provenance into an external field' if v.include?('unknown')
@@ -5324,6 +5411,9 @@ class LocalLifetime
       summary = @call_effects.lookup(name)
       return true if summary && summary[:throws]
       return true if @assume && summary.nil? && name.start_with?('_Z') # (a C function throws nothing)
+      return true if @summary && @layouts.apart_calls && summary.nil? && (!name.start_with?('_') || name.start_with?('_Z', VIRTUAL_PREFIX))
+    elsif bh(x) == 'call' && @summary && @layouts.apart_calls
+      return true
     end
     x.any? { |y| throw_point?(y) }
   end
@@ -6868,8 +6958,58 @@ class LocalLifetime
     ty == 'void' || (size && size == BorrowLayouts::PRIMITIVES[declared])
   end
 
+  # In a body that is checked against a summary (--assume-calls): whether the call X, of a callee without a contract, can reach no
+  # local and no argument: all that it is given is numbers and external memory. What it does then changes nothing that is known here,
+  # as in assume_statement. An object passed by value counts by the pointers it holds.
+  def apart_call?(x, state)
+    return false unless @layouts.apart_calls && @summary && !@deep_borrows && bh(x) == 'call' && x.length >= 3 && !this_closure_frame?
+    [x[2], *x.drop(3)].all? do |a|
+      next true if bh(a) == 'variadic'
+      next apart_copy?(a, state) if bh(a) == 'byval'
+      next false if bh(a) == 'sret'
+      apart_value?(a, state)
+    end
+  end
+
+  def apart_value?(a, state)
+    return a.sig != '$' if a.is_a?(IRSym)
+    return a.all? { |y| apart_value?(y, state) } if a.is_a?(Array)
+    return true if a.is_a?(IRStr) || !a.is_a?(String) || !a.start_with?('%')
+    values = state['value:' + a]
+    !values.nil? && values.all? { |v| v == 'external' }
+  end
+
+  # The object at a by-value argument (byval T PLACE): each pointer that T may hold is external memory there.
+  def apart_copy?(a, state)
+    return false unless a.length == 3 && @layouts.lookup(a[1]) && @layouts.held_offsets(a[1]).empty?
+    offs = @layouts.loaded_pointers(a[1]).keys
+    return false unless (@layouts.field_type(a[1], [])[:pointers] - offs).empty?
+    value(a[2], state).all? do |v|
+      next true if v == 'external'
+      next false if ranged?(v) || !(place = address(v))
+      offs.all? { |o| (held = state[pointer_key(place[0], place[1] + o, 8)]) && pointer_transfer(held).all? { |q| q == 'external' } }
+    end
+  end
+
+  # The effects of such a call: those of an open summary that may throw, whose pointer result is external memory.
+  def apply_apart_call(x, state)
+    x.drop(3).each { |a| access_copied(a, state) if bh(a) == 'byval' }
+    access('external', state, false)
+    name = direct_callee(x)
+    if name.nil? || !name.start_with?('_') || name.start_with?('_Z', VIRTUAL_PREFIX)
+      refuse_live_drops(state)
+      @throws = true
+    end
+    bh(x[1]) == 'ptr' ? ['external'] : []
+  end
+
+  def access_copied(a, state)
+    value(a[2], state).each { |v| access(v, state, true, nil, type_width(a[1]), a[1]) }
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+      return apply_apart_call(x, state) if apart_call?(x, state)
       raise BorrowRefused, 'contracted calls require direct function symbols'
     end
     # The exception runtime runs the destructor of the exception object (in __cxa_end_catch), which may be program code that frees the object: a
@@ -6881,6 +7021,7 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     unless summary
+      return apply_apart_call(x, state) if apart_call?(x, state)
       @no_contract = x[2].name
       raise BorrowRefused, 'calls require lifetime/effect contracts'
     end
@@ -7288,6 +7429,7 @@ class LocalLifetime
       end
     end
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
+    summary[:outside].each { |k| check_outside(resolved[k], state) }
     held_before = {} # what a member that an into effect may set held before the call, where the argument may be one of several
     if @deep_borrows
       summary[:into].each do |t|
@@ -7526,6 +7668,7 @@ class LocalLifetime
         raise BorrowRefused, 'into effects require one known local place' unless pointer_transfer(values).all? { |q| q == 'external' }
         next
       end
+      next if t[:source][:external] && !t[:source][:null] && dest[2].length > 1 && !@deep_borrows # (each place is as unknown as it was made)
       raise BorrowRefused, 'into effects require one known local place' if dest[2].length > 1 && !@deep_borrows
       next if dest[2].empty? # ended storage, already diagnosed
       a = t[:source]
@@ -7562,6 +7705,19 @@ class LocalLifetime
       values = source_values(a, resolved, state, implicit[j])
       a[:owned] ? values + held_owned_values(a, summary, resolved, state) : values
     end.uniq
+  end
+
+  # (outside K): the pointers held in the argument RESOLVED are external memory or null.
+  def check_outside(resolved, state)
+    _mode, ty, places, _deep, untracked, origins = resolved
+    ok = untracked ? external_only?(origins) : !places.empty?
+    ok &&= places.all? do |_origin, root, off, *_rest|
+      @layouts.outside_offsets(ty).all? do |o|
+        values = held_values(root, off + o, state)
+        values && values.all? { |v| v == 'external' }
+      end
+    end
+    raise BorrowRefused, 'the argument holds a pointer that may name local storage' unless ok
   end
 
   # True when every origin in ORIGINS (the pointers of a call argument that names external or owned memory) is external.
@@ -8645,6 +8801,11 @@ class LocalLifetime
       end
     end
     @loaded_regions.each { |name, (root, off)| initial[pointer_key(root, off, 8)] = ['loan:' + name] }
+    (@summary ? @summary[:outside] : []).each do |k|
+      reg = @params[k][0]
+      root = @regions[reg] ? @regions[reg][:name] : @byval[reg]
+      @layouts.outside_offsets(@slot_info[root][2]).each { |off| initial[pointer_key(root, off, 8)] = ['external'] }
+    end
     @byval_external.each { |root, off| initial[pointer_key(root, off, 8)] = ['external'] }
     @guard_flags.each_key { |flag| initial['flag:' + flag] = ['?'] }
     initial
@@ -9464,6 +9625,9 @@ end
 # its function is checked, so inference cannot make a body pass that fails.
 class SummaryInference
   attr_reader :effects, :inferred, :errors, :unsummarized
+  # NAME => why its searched candidates did not verify, the first WHYS of them (--per-function).
+  attr_reader :reasons
+  WHYS = 12
   # The pointer fields of each argument tried as a loaded result source, at most (a struct with many pointers).
   LOADED_CANDIDATES = 8
 
@@ -9500,10 +9664,13 @@ class SummaryInference
     @functions = {}
     functions.each { |f| @functions[bname(f[1])] = f }
     @layouts = layouts
+    @layouts.apart_calls = assume_calls
     @effects = effects
     @infer_loan_ends = infer_loan_ends
     @inferred = []
     @clean = {} # NAME => for each run that found nothing, the callees that had no summary then (clean?)
+    @reasons = {}
+    @whys = []
     @unsummarized = {} # NAME => the callee without a contract that its body calls
     @callees = {}
     @closures = {} # NAME => the call operators of the closure types it names
@@ -9532,6 +9699,7 @@ class SummaryInference
       collect.call(f[3]) unless CLOSURE_OPS.empty?
       @weights[name] = weight
     end
+    @releases = assume_calls ? find_releases : {}
     order = []
     seen = {}
     visit = lambda do |name|
@@ -9569,14 +9737,15 @@ class SummaryInference
   # What is known of the function NAME before a search: nothing to do (true), or false.
   def unsearchable?(name)
     # A body that calls a function without a contract has no summary, whatever is tried.
-    missing = @assume_calls ? uncontracted_callee(@functions[name]) : nil
+    # (With only numbers and external memory for arguments the call may be apart: LocalLifetime#apart_call?.)
+    missing = @assume_calls ? uncontracted_callee(@functions[name], true) : nil
     @unsummarized[name] = missing if missing
     missing ? true : false
   end
 
   def infer(name)
     return if unsearchable?(name)
-    key = @cache && @cache.key('search', @functions[name], @texts)
+    key = @cache && search_key(name)
     text = key && @cache.read(key)
     take(name, text || search_text(name), text ? nil : key)
   end
@@ -9589,6 +9758,7 @@ class SummaryInference
     f = @functions[name]
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
+    @whys = []
     @hopeless = nil
     form = search(f)
     errors = []
@@ -9602,6 +9772,7 @@ class SummaryInference
       end
     end
     out = "summary #{form ? form_text(form) : '-'}\nstopped #{@hopeless || '-'}\n"
+    @whys.uniq.first(WHYS).each { |why| out << "why #{why}\n" } if form.nil? && !@hopeless
     clean_runs(name, form).each { |names| out << "clean #{names.join(' ')}\n" }
     errors.each { |e| out << "error #{e}\n" }
     out << (MayFree.asked! || !errors.empty? ? "once\n" : "kept\n")
@@ -9633,6 +9804,8 @@ class SummaryInference
         note(name, rest) unless rest == '-'
       when 'stopped'
         @unsummarized[name] = rest unless rest == '-'
+      when 'why'
+        (@reasons[name] ||= []) << rest
       when 'clean'
         (@clean[name] ||= []) << rest.split(' ')
       when 'error'
@@ -9673,7 +9846,7 @@ class SummaryInference
     share('search', ready, lambda { |name, text| take(name, text, keys[name]) }, done) do |name|
       next true if unsearchable?(name)
       if @cache
-        keys[name] = @cache.key('search', @functions[name], @texts)
+        keys[name] = search_key(name)
         text = @cache.read(keys[name])
         if text
           take(name, text, nil)
@@ -9848,7 +10021,8 @@ class SummaryInference
 
   # A function without a contract that the body of F calls, other than F, or nil. (The names of the C runtime, `__throw`, are left to
   # the check, which knows some of them, and so is std::terminate, which the landing pad of a destructor calls and nothing may reach.)
-  def uncontracted_callee(f)
+  # With NEAR only a call that is given a local's address, or a buffer for its result.
+  def uncontracted_callee(f, near = false)
     own = bname(f[1])
     work = [f]
     until work.empty?
@@ -9857,9 +10031,13 @@ class SummaryInference
       next unless x[0] == 'call' && x[2].is_a?(IRSym) && x[2].sig == '&'
       n = x[2].name
       next if n == own || n == '_ZSt9terminatev' || VIRTUAL_CALLS.key?(n) || (n.start_with?('_') && !n.start_with?('_Z'))
-      return n unless @effects.lookup(n)
+      return n unless @effects.lookup(n) || (near && x.drop(3).none? { |a| bh(a) == 'sret' || (bh(a) != 'byval' && names_local?(a)) })
     end
     nil
+  end
+
+  def names_local?(x)
+    x.is_a?(IRSym) ? x.sig == '$' : x.is_a?(Array) && x.any? { |y| names_local?(y) }
   end
 
   # (result-sources %N...) of a function, as parameter indexes; nil without the fact. The fact states what the
@@ -9875,6 +10053,7 @@ class SummaryInference
 
   # Width and alignment of a memory argument type, or nil if no contract can name it.
   # A void pointee has no bytes: such an argument can only be addr (see address_only).
+  UNSIZED_TYPE = {size: nil}.freeze
   VOID_TYPE = {size: 0, align: 1, used: [], objects: []}.freeze
 
   def memory_type(ty)
@@ -9895,7 +10074,8 @@ class SummaryInference
   # do. So such a function is searched without that choice first, the pointer members it reaches included.
   def search(f)
     @hopeless = nil
-    return search_members(f) unless f.any? { |x| bh(x) == 'infer-intact' }
+    @outside = @holding = NOTHING_OUTSIDE
+    return search_members(f) || (@assume_calls ? search_outside(f) : nil) unless f.any? { |x| bh(x) == 'infer-intact' }
     @no_external = true
     begin
       form = search_members(f)
@@ -9903,6 +10083,188 @@ class SummaryInference
       @no_external = false
     end
     form || search_members(f)
+  end
+
+  NOTHING_OUTSIDE = [].freeze
+  OUTSIDE_CANDIDATES = 6
+
+  # Then with some of the pointer arguments external memory, which is all that their pointers reach (a walk along `f->parent`, an
+  # object of a type without a layout, a callee without a contract), or with arguments that hold external pointers only (@holding). The
+  # callers that pass a local are then the ones without a contract, not all of them.
+  def search_outside(f)
+    pointers = []
+    must = []
+    f[3].drop(1).each_with_index do |p, i|
+      next unless bh(p) == 'param'
+      ty = unconst(p[3])
+      next unless bh(ty) == 'ptr'
+      pointee = unconst(ty[1])
+      next unless pointee == 'void' || bh(pointee) == 'struct' || (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee))
+      pointers << i
+      must << i unless memory_type(pointee)
+    end
+    return nil if pointers.length > OUTSIDE_CANDIDATES
+    stopped = @hopeless
+    @holding = holding_outside(f)
+    return nil if pointers.empty? && @holding.empty?
+    # All of them first: a body that this does not explain is not explained by fewer. Then without each that need not be.
+    form = search_with_outside(f, pointers)
+    @hopeless ||= stopped unless form
+    return form if form.nil? || pointers == must
+    if must.empty? && !@holding.empty? && pointers.length > 1
+      fewer = search_with_outside(f, [])
+      return fewer if fewer
+    end
+    (pointers - must).reverse_each do |i|
+      fewer = search_with_outside(f, pointers - [i])
+      next unless fewer
+      form = fewer
+      pointers -= [i]
+    end
+    form
+  ensure
+    @outside = NOTHING_OUTSIDE
+    @holding = NOTHING_OUTSIDE
+  end
+
+  def search_with_outside(f, set)
+    @hopeless = nil
+    @outside = set
+    search_plain(f)
+  end
+
+  # Whether F calls `free` or operator delete with anything but the memory that it got from operator new itself: `new T(...)` releases that
+  # when the constructor throws.
+  def frees_given?(f)
+    body = f.drop(4)
+    return false unless names_any?(body, HeapUse::FREES)
+    lets = {}
+    stores = {} # SLOT => the values stored there, nil where anything else names it
+    freed = []
+    walk = lambda do |x|
+      if x.is_a?(IRSym)
+        stores[x.name] = nil if x.sig == '$'
+        freed << nil if x.sig == '&' && HeapUse::FREES.key?(x.name)
+        next
+      end
+      next unless x.is_a?(Array)
+      case x[0]
+      when 'slot', 'decl', 'scope-end', 'loc' then next
+      when 'let' then lets[x[1]] = x[3]
+      when 'load'
+        next if x[2].is_a?(IRSym)
+      when 'store'
+        if x[2].is_a?(IRSym) && x[2].sig == '$'
+          stores[x[2].name] = (stores[x[2].name] || []) << x[3] unless stores.key?(x[2].name) && stores[x[2].name].nil?
+          next walk.call(x[3])
+        end
+      when 'call'
+        if x[2].is_a?(IRSym) && x[2].sig == '&' && HeapUse::FREES.key?(x[2].name)
+          freed << x[3]
+          next x.drop(3).each { |y| walk.call(y) }
+        end
+      end
+      x.each { |y| walk.call(y) }
+    end
+    walk.call(body)
+    freed.any? { |v| !own_memory?(v, lets, stores, 0) }
+  end
+
+  OPERATOR_NEW = %w[_Znwm _Znam _ZnwmSt11align_val_t _ZnamSt11align_val_t].to_h { |n| [n, true] }.freeze
+
+  # Whether V is always what operator new gave this function.
+  def own_memory?(v, lets, stores, depth)
+    return false if depth > 8
+    return lets.key?(v) && own_memory?(lets[v], lets, stores, depth + 1) if v.is_a?(String)
+    return false unless v.is_a?(Array)
+    case v[0]
+    when 'bitcast' then own_memory?(v[2], lets, stores, depth + 1)
+    when 'call' then v[2].is_a?(IRSym) && v[2].sig == '&' && OPERATOR_NEW.key?(v[2].name)
+    when 'load'
+      from = v[2].is_a?(IRSym) && v[2].sig == '$' ? stores[v[2].name] : nil
+      from ? from.all? { |w| own_memory?(w, lets, stores, depth + 1) } : false
+    else false
+    end
+  end
+
+  # The functions of the program that call `free` or operator delete, and those that call one of them, NAME => true.
+  def find_releases
+    callers = {}
+    @callees.each { |name, list| list.each { |c| (callers[c] ||= []) << name } }
+    found = {}
+    work = @functions.keys.select { |name| !SYSTEM_FUNCTIONS.key?(name) && frees_given?(@functions[name]) }
+    until work.empty?
+      name = work.pop
+      next if found[name] || SYSTEM_FUNCTIONS.key?(name)
+      found[name] = true
+      work.concat(callers[name]) if callers[name]
+    end
+    found
+  end
+
+  # The cache's key of the search of the function NAME.
+  def search_key(name)
+    @cache.key(@releases[name] ? 'search releases' : 'search', @functions[name], @texts)
+  end
+
+  def names_any?(x, names)
+    return x.sig == '&' && names.key?(x.name) if x.is_a?(IRSym)
+    x.is_a?(Array) && x.any? { |y| names_any?(y, names) }
+  end
+
+  # The arguments that hold pointers a summary may say are external memory before the call. None of a function that releases memory: the
+  # checker takes external memory as what nothing ends, and its summary would hide from the caller that a pointer it still has, which
+  # the object gave out, dangles after the object's destructor.
+  def holding_outside(f)
+    return NOTHING_OUTSIDE if @releases[bname(f[1])]
+    params = f[3].drop(1)
+    params.each_index.select do |i|
+      next false unless bh(params[i]) == 'param'
+      ty = unconst(params[i][3])
+      next false unless %w[ptr byval].include?(bh(ty)) && memory_type(unconst(ty[1]))
+      !@layouts.outside_offsets(unconst(ty[1])).empty?
+    end
+  end
+
+  # The summary FORM without each (outside K) that the body does not need, and its check.
+  def drop_outside(f, name, form, checker)
+    form[2].select { |g| g.is_a?(Array) && g[0] == 'outside' }.each do |g|
+      candidate = form.dup
+      candidate[2] = form[2].reject { |h| h.equal?(g) }
+      begin
+        again = run_with(f, name, candidate)
+      rescue BorrowRefused, BadIR
+        next
+      end
+      form, checker = candidate, again if again.errors.empty?
+    end
+    [form, checker]
+  end
+
+  # The summary FORM with (into K OFF (external)) for each pointer that its check CHECKER saw left external at every return.
+  def tell_outside(f, name, form, checker)
+    return form unless @assume_calls && f.none? { |x| bh(x) == 'infer-intact' }
+    params = f[3].drop(1)
+    left = []
+    form[6].drop(1).each_with_index do |(mode, ty), i|
+      next unless %w[init write].include?(mode)
+      @layouts.outside_offsets(ty).each do |off|
+        next unless checker.left_outside[['*' + params[i][1], off]] && @layouts.out_pointer_type(ty, off)
+        next if form[2].any? { |g| g.is_a?(Array) && %w[into intact held].include?(g[0]) && g[1] == i.to_s && g[2] == off.to_s }
+        left << ['into', i.to_s, off.to_s, ['external']]
+      end
+    end
+    return form if left.empty? || left.length > INTACT_CANDIDATES
+    candidate = form.dup
+    candidate[2] = form[2] + left
+    begin
+      @effects.with(name, candidate)
+      # (The run that saw it is the check of it, unless the function calls itself.)
+      return form if names_symbol?(f.drop(4), name) && !run_with(f, name, candidate).errors.empty?
+    rescue BorrowRefused, BadIR
+      return form
+    end
+    candidate
   end
 
   # The plain pointer members of a type that a summary may name: @no_external says that the function is a Rust one.
@@ -9986,44 +10348,46 @@ class SummaryInference
     params = f[3].drop(1)
     readonly = f.drop(4).select { |x| bh(x) == 'readonly' }.map { |x| x[1] }
     slots = []
-    params.each do |p|
+    params.each_with_index do |p, i|
       if bh(p) == 'sret'
         # The result buffer: initialized by the callee, its one choice is init.
         desc = memory_type(p[2])
-        return nil unless desc
+        return no_type(p[2]) unless desc
         slots << [p[1], p[2], desc, 'sret']
         next
       end
       ty = unconst(p[3]) # a const pointer parameter, such as a destructor's this
       if bh(ty) == 'byval'
-        return nil unless bh(ty[1]) == 'struct' && @layouts.lookup(ty[1])
+        return no_type(ty[1]) unless bh(ty[1]) == 'struct' && @layouts.lookup(ty[1])
         slots << [p[1], ty[1], nil, 'byval']
       elsif bh(ty) == 'ptr'
         pointee = unconst(ty[1])
+        next slots << [p[1], pointee, nil, 'outside'] if @outside.include?(i)
         desc = memory_type(pointee)
-        return nil unless desc
+        return no_type(pointee) unless desc
         # The fifth entry: a pointer to const (a const reference), which a member bound to it may not write through.
         slots << [p[1], pointee, desc, readonly.include?(p[1]) ? 'readonly' : nil, bh(ty[1]) == 'const']
       elsif ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
         slots << [p[1], ty, nil]
       else
-        return nil
+        return no_type(ty)
       end
     end
     aliases = [nil]
     if bh(ret) == 'ptr'
-      result = memory_type(unconst(ret[1]))
-      return nil unless result
+      # (Of a type without a layout, only a pointer that an argument held can be named, or external memory.)
+      result = memory_type(unconst(ret[1])) || (bh(unconst(ret[1])) == 'struct' && UNSIZED_TYPE)
+      return no_type(ret[1]) unless result
       readonly = bh(ret[1]) == 'const'
       aliases = []
       slots.each_with_index do |(_reg, _ty, desc), i|
-        next unless desc
+        next unless desc && result[:size]
         # A void result is the pointer of a void argument (placement new), not an offset into a described one.
         next if result[:size] == 0 && desc[:size] != 0
         0.step(desc[:size] - result[:size], result[:align]) { |off| aliases << [i, off, readonly] }
       end
       # Then memory an argument owns (a string's buffer), which no offset of it names.
-      slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc && result[:size] != 0 && desc[:size] != 0 }
+      slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc && result[:size] && result[:size] != 0 && desc[:size] != 0 }
       # Then the pointer an argument holds, as it was on entry (a getter of a pointer member): (loaded K OFF).
       slots.each_with_index do |(_reg, ty, desc, kind), i|
         if kind == 'byval'
@@ -10037,7 +10401,7 @@ class SummaryInference
       end
       nested_members(slots).each { |i, at, _pointee, _w| aliases << [i, ['loaded'] + at, readonly] } if @ptr_nested_pass
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
-      return nil
+      return no_type(ret)
     end
     returned = []
     # The signature's sources (declared_sources) are sources of every candidate: each one the candidate lacks is added
@@ -10065,6 +10429,7 @@ class SummaryInference
       @only_refused = nil
       form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
       return form if form
+      return search_modes(f, name, ret, slots, :external, []) if @returns_external
       refused[a[0]] = true if offset && @only_refused
     end
     if @ptr_nested_pass && bh(ret) != 'ptr'
@@ -10225,6 +10590,7 @@ class SummaryInference
     args = slots.each_with_index.map do |(_reg, ty, desc, kind, const), i|
       next [mode, ty] if i == k
       m = if kind == 'byval' then 'byval'
+          elsif kind == 'outside' then 'external'
           elsif kind == 'sret' then 'init'
           elsif desc.nil? then 'value'
           elsif ty == 'void' then 'addr'
@@ -10506,6 +10872,7 @@ class SummaryInference
   # A body that calls a function without a contract is refused whatever its own summary says: once a candidate was refused for that,
   # no other is tried, and @unsummarized names that callee.
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
+    @returns_external = false
     return nil if @hopeless
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i| # without ['external'] below, see search
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
@@ -10516,6 +10883,8 @@ class SummaryInference
         [['byval']]
       elsif kind == 'sret'
         [['init']]
+      elsif kind == 'outside'
+        [['external']]
       elsif desc.nil?
         [['value']]
       elsif kind == 'readonly'
@@ -10551,7 +10920,8 @@ class SummaryInference
         choices[j] = choices[j].select { |c| %w[read write].include?(c[0]) } unless slots[j][3] == 'byval'
       else
         # The member keeps the address only: the body need not access the argument.
-        choices[j] = ((intos.any? { |_k, _o, l, other| l == j && other[0] == 'loaded' } ? [] : [['addr']]) + choices[j]).select { |c| %w[addr read write].include?(c[0]) && (src[3] == 'shared' || c[0] != 'read') }.uniq
+        read = @holding.include?(j) || intos.any? { |_k, _o, l, other| l == j && other[0] == 'loaded' }
+        choices[j] = ((read ? [] : [['addr']]) + choices[j]).select { |c| %w[addr read write].include?(c[0]) && (src[3] == 'shared' || c[0] != 'read') }.uniq
       end
     end
     choices = choices.map { |c| c.reject { |m| m[0] == 'external' } } if @no_external
@@ -10588,6 +10958,7 @@ class SummaryInference
         returns << (src[0] == 'intact' ? ['intact', k.to_s] + at : ['into', k.to_s] + at + [src])
       end
       returns << ['success', kinds[succ]] if succ >= 0
+      @holding.each { |i| returns << ['outside', i.to_s] if %w[read write byval].include?(args[i][0]) }
       # Each reference member of a read or write argument: its object is reachable, read (a const member) or written.
       # The body's run says which it reaches and writes, and the final summary keeps those only (see held_narrow).
       args.each_with_index do |(mode, ty), i|
@@ -10639,8 +11010,14 @@ class SummaryInference
             next
           end
         end
+        k = !@no_external && checker && checker.bound_region ? slots.index { |slot| '*' + slot[0] == checker.bound_region } : nil
+        if k && choices[k][index[k]] == ['read'] && (j = choices[k].index(['init']))
+          index[k] = j
+          next
+        end
         # (a Rust function's later candidates do not hide that one was refused for a pointer member)
         @only_refused = !e.message.include?('return') if @only_refused != false
+        @whys << e.message if @whys.length < 200
         @last_refusal = e.message if e.is_a?(BorrowRefused) && !(@no_external && @last_refusal && @last_refusal.include?('provenance'))
         i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (!@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
         return nil unless i
@@ -10649,6 +11026,8 @@ class SummaryInference
       end
       @only_refused = false
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
+      # Whatever source the candidate names, the body returns external memory only.
+      return nil if (@returns_external = sources.is_a?(Array) && !@no_external && @assume_calls && checker.ret_external && !checker.ret_source)
       if verified?(checker)
         # A Rust body that never stores one of the sources offered: the summary is without it.
         used = intos.select do |k, o, j, src|
@@ -10672,7 +11051,9 @@ class SummaryInference
         returns.delete(['success', kinds[succ]]) if succ >= 0 && !args.any? { |mode, _ty| mode == 'init' }
         form, checker = held_narrow(f, name, slots, form, checker)
         return nil unless form
-        return null_pointers(f, name, intact_pointers(f, name, slots, exact_loaded(f, name, address_only(f, name, slots, form, checker))))
+        form, checker = drop_outside(f, name, form, checker)
+        form = null_pointers(f, name, intact_pointers(f, name, slots, exact_loaded(f, name, address_only(f, name, slots, form, checker))))
+        return tell_outside(f, name, form, checker)
       end
       # Into effects whose destination held another pointer (a member the body sets otherwise, a string's buffer
       # pointer) are dropped, and the rest tried again.
@@ -10699,7 +11080,7 @@ class SummaryInference
         # A callee reaches a member that this candidate says nothing of, or the body stores a pointer into the object that a
         # member refers to (a closure's captured `&mut Vec<&T>`): search_members tries it with the member.
         @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
-        return nil unless i
+        return no_mode(e) unless i
         blamed << i unless blamed.include?(i)
         external << i if kind == 'external-argument'
       end
@@ -10722,9 +11103,21 @@ class SummaryInference
         j = choices[i].index(['external'])
         next index[i] = j if external.include?(i) && j && j > index[i]
         index[i] += 1
-        return nil if index[i] >= choices[i].length
+        return no_mode(checker.errors[0]) if index[i] >= choices[i].length
       end
     end
+  end
+
+  # A parameter or result of type TY, which no summary states.
+  def no_type(ty)
+    @whys << "no layout of #{form_text(ty)}"
+    nil
+  end
+
+  # No mode of the arguments is left to try against the diagnostic ERROR.
+  def no_mode(error)
+    @whys << error.split(': ', 2)[1] if @whys.length < 200
+    nil
   end
 end
 
@@ -13510,6 +13903,10 @@ def main(argv)
   # that are checked whole; a call of any other is one without a contract.
   semantic_layouts.assume_calls = assume_calls
   inference.check_all(functions) if inference
+  if per_function && inference
+    inference.reasons.each { |name, whys| whys.each { |why| $stderr.puts "FNNOSUMMARY\t#{name}\t#{why}" } }
+    inference.unsummarized.each { |name, callee| $stderr.puts "FNNOSUMMARY\t#{name}\ta call of #{callee}, which has no contract" unless callee == name }
+  end
   partly = []
   checked = 0
   skipped = [] # [NAME, REASON]
