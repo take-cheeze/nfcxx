@@ -1,0 +1,18 @@
+parts 36 1
+more parts 108
+nowait 0 0 0 0 0 1 1 1 1
+nogroup 1 0
+aggregate 1 1 5 0
+scalar 9 5 1
+pointer 7 1
+task 2 1
+task 3 9
+maps 8 8
+copies 8 2 9 1 5
+copies 8 9
+maps 7 7 7
+combined 1 7 7
+0 1 2 ordered
+atomic 9 9 1
+unroll 7
+depobj 10

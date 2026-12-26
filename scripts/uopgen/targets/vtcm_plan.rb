@@ -6,6 +6,8 @@
 # work, one after another) and loads (DMA). An entry waits for a range of earlier tasks (lo...hi), for the first `jobs` jobs and
 # for the first `loads` loads; a job also for every job before it. A load waits for its `jobs` only: it may start any time after
 # them, also beside the loads before it.
+require_relative "../stream_plan"
+
 module UopGen
   module VTCMPlan
     class Error < StandardError; end
@@ -61,19 +63,9 @@ module UopGen
     def self.place(sizes, uses, order, limit, align: 2048)
       span = sizes.to_h { |b, _| [b, order.span(uses.fetch(b))] }
       apart = ->((m, first), (n, other)) { m & other == m || n & first == n }
-      placed = []
-      sizes.sort_by.with_index { |(_, n), i| [-n, i] }.each do |b, n|
-        at = 0
-        placed.select { |(c, _, _)| !apart.call(span[b], span[c]) }.sort_by { |(_, a, _)| a }.each do |(_, a, e)|
-          break if at + n <= a
-
-          at = [at, (e + align - 1) / align * align].max
-        end
-        return nil if at + n > limit
-
-        placed << [b, at, at + n]
-      end
-      placed.to_h { |(b, a, _)| [b, a] }
+      items = sizes.sort_by.with_index { |(_, n), i| [-n, i] }.map { |b, n| [b, n, span[b]] }
+      at, bytes = Arena.place_apart(items, align) { |(_, _, a), (_, _, b)| apart.call(a, b) }
+      bytes <= limit ? sizes.keys.to_h { |b| [b, at[b]] } : nil
     end
   end
 end

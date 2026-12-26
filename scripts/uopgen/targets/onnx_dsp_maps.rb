@@ -4,6 +4,8 @@
 #     written in fp16 or 8 bits; of one 8-bit map to 8 bits: a table of 256 results;
 #   - a selection of channels from several maps (Concat, Slice, Split and a channel shuffle are that, and so is any chain of them);
 #   - LayerNormalization over the channels.
+require_relative "../expr"
+
 module UopGen
   module OnnxDSPMaps
     CV = OnnxDSPConv
@@ -17,22 +19,9 @@ module UopGen
 
     # what an expression is of a number: the 8-bit tables
     def self.value(e, x)
-      v = ->(i) { value(e[i], x) }
-      case e[0]
-      when :in then x
-      when :const then e[1]
-      when :add then v[1] + v[2]
-      when :sub then v[1] - v[2]
-      when :mul then v[1] * v[2]
-      when :div then v[1] / v[2]
-      when :max then [v[1], v[2]].max
-      when :min then [v[1], v[2]].min
-      when :neg then -v[1]
-      when :sigmoid then 1 / (1 + Math.exp(-v[1]))
-      when :exp then Math.exp(v[1])
-      when :erf then Math.erf(v[1])
-      else raise CV::Error, "#{e[0]} of an 8-bit value"
-      end
+      Expr.value(e, x)
+    rescue Expr::Error => e
+      raise CV::Error, e.message
     end
 
     # where vlut32 finds byte b of a vector: its index's bit 6 is the byte of a halfword; from 128 on, nowhere

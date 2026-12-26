@@ -12,7 +12,7 @@
 //   - a Float32 reduction along the contiguous axis, at least 64 long, has a warp of 32 lanes per output, and so has a
 //     softmax's row. Their sums are 32 partial sums, not the interpreter's order; every other Float32 + - * / sqrt gives the
 //     interpreter's bits (the program is compiled with contraction off, unless CudaOptions::fast).
-// There is no matrix product kernel yet: a matmul is a reduction. Static shapes only. See docs/notes/uop-cuda.md.
+// A matmul is a reduction; the tensor cores' product is a custom operator (nfcuop_tensor_core.hpp). Static shapes only. See docs/notes/uop-cuda.md.
 #pragma once
 #include <cstdint>
 #include <map>
@@ -58,6 +58,7 @@ CudaProgram render_cuda(const std::vector<const UOp*>& roots, const CudaOptions&
 
 // How a CudaModule is compiled. from_env: $NFCUOP_CUDA_CC (a command that takes nvcc's flags; default scripts/nfcxx-cuda under
 // $NFCXX_ROOT, else the current directory), $CUDA_HOME (default /usr/local/cuda), $NFCUOP_CUDA_ARCH (default: the GPU's, sm_NN).
+// With $NFCUOP_CUDA_CACHE, a directory, compiled programs are kept there and used again; empty it when the compiler itself changes.
 struct CudaToolchain {
   std::string cc, cuda_home, arch;
   bool fast = false;   // -use_fast_math: contraction, approximate division and square root, subnormals flushed
@@ -80,12 +81,20 @@ class CudaModule {
   double time_ms(int iters = 20);
   std::vector<double> kernel_us(int iters = 5);
   const CudaProgram& program() const { return prog_; }
+  // The runtime's memory calls, for a caller without CUDA's headers. They throw Error.
+  void* alloc(size_t bytes);
+  void free(void* p);
+  void write(void* device, const void* host, size_t bytes);
+  void read(void* host, const void* device, size_t bytes);
+  void copy(void* to, const void* from, size_t bytes, void* stream);   // on the device, in the stream's order
+  void sync();
   ~CudaModule();
   CudaModule(const CudaModule&) = delete;
   CudaModule& operator=(const CudaModule&) = delete;
 
  private:
   CudaModule();
+  static std::shared_ptr<CudaModule> load(const CudaProgram& program, const std::string& library, std::string* err);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   CudaProgram prog_;

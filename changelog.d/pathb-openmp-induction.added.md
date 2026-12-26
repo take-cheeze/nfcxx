@@ -1,0 +1,1 @@
+- Path B's OpenMP takes the clause `induction` with `+`, `*` and inductions of the program's (`declare induction`), and the directives of two words with an underscore as OpenMP 6.0 writes them (`declare_reduction`, `target_data`).

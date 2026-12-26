@@ -23,6 +23,22 @@ struct Frame;
 
 namespace jit {
 
+// The JIT's view of a node (nfcast_nodes.cpp): the tier's (tier_view), and two kinds only the JIT compiles, which the tier's view
+// leaves K_NONE. They are not in TierView::Kind (the C tier never sees them); the values are past its enumerators.
+//   K_TABLE     a table constructor whose items are single values: kids = the values, blocks = the constant string key of each
+//               item, or null for a positional one
+//   K_SETFIELD  a store to a field of a table (SetFieldTab, the class such a store has settled into): kids = {object, value}, name
+constexpr TierView::Kind K_TABLE = static_cast<TierView::Kind>(60);
+constexpr TierView::Kind K_SETFIELD = static_cast<TierView::Kind>(61);
+//   K_COLD      a table element or field access (a read or a store) whose node has not settled: it has not run yet (a branch the
+//               loop has not taken), or is still recording its operands. The code leaves at it (Code::traps)
+constexpr TierView::Kind K_COLD = static_cast<TierView::Kind>(62);
+}  // namespace jit
+void jit_view(Node* n, TierView& v);
+// The table of the constructor CTOR (a K_TABLE node) with the values of its items given, built as the interpreter builds it.
+Table* jit_table_build(State& S, Node* ctor, const Value* vals);
+namespace jit {
+
 // True on x86-64 Linux, the hosts the encoder is written for. Elsewhere compile() refuses every loop with a reason saying so.
 bool available();
 
@@ -41,7 +57,7 @@ struct Code {
   std::string symbol;        // "nfcast_jit:<chunk>:<line>:<while|repeat|for>": its name for perf and lib/prof (NAME is for people)
   int nregs = 0;             // registers REGS has
   std::vector<char> reg_float;  // per register: 1 when it holds a float (its IEEE double bits), 0 an integer
-  std::vector<char> reg_tab;    // per register: 1 when it holds a table (its Table* word): a live-in table, never assigned by the loop
+  std::vector<char> reg_tab;    // per register: 1 when it holds a table (its Table* word); the frame slot of a table local holds the table too, always
   // A frame slot the loop reads or assigns without declaring it is a live-in: the frame must hold a value of the type of its register
   // at entry (entry_ok: an integer, a float, or a table), and it is loaded into its register. The live-ins the loop assigns are written
   // back when it ends.
@@ -50,6 +66,10 @@ struct Code {
   int state_regs[3] = {-1, -1, -1};  // FOR_INT: the registers of the next value of the variable, the count, and the step; FOR_FLT: the
                                      // registers of the next value, the limit and the step (doubles)
   int ctx_reg = -1;       // the word that holds the address of the run's context (run() stores it; the calls use it), or -1
+  // The word that holds the address of the frame's slots (Frame::base; run() stores it), or -1: the code writes a table that a local
+  // of the loop takes into the local's frame slot, where the collector finds it (docs/notes/ast.md, "Tables made in the loop").
+  int base_reg = -1;
+  bool tmp_root = false;  // the code has a table constructor: run() gives it a root for the table made last (JitCtx::troot)
   // The word the code tests at its loop edges, or -1 when it has no safe points (a loop that cannot allocate). Not zero: a safe point
   // of the collector may be due, and the code leaves through a SAFEPOINT site. run() and the helpers that allocate set it.
   int gc_word = -1;
@@ -96,6 +116,7 @@ struct Code {
     Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node; FINISH: null
     int kind = RAISE;
     bool stmt = false;  // RAISE: the unit is a statement (exec), else an expression or condition (eval)
+    bool cold = false;  // FINISH: the code left at a node that had not settled (Code::traps): not a bailout
     int entry = 0, entry_false = 0;
     std::vector<Node*> chain;  // CALL, FINISH: the statements the interpreter runs after the code stopped here, in order (see above)
     // The locals written back when the code stops here: every frame slot of the loop with its register, as the slot is at this point
@@ -173,6 +194,7 @@ struct Code {
   struct Peek {
     int slot;
     bool flt;
+    bool tab = false;  // the elements are read as tables (`local p = ps[i]`)
   };
   std::vector<Peek> peeks;
   Node* loop = nullptr;
@@ -180,6 +202,10 @@ struct Code {
   mutable std::vector<std::unique_ptr<Code>> versions;
   mutable const Code* active = nullptr;
   mutable int version_failures = 0;  // versions that could not be made (the loop is refused for those kinds): no more after two
+  // The nodes the code leaves at because they had not settled when it was made (K_COLD; docs/notes/ast.md, "Cold code"): the
+  // interpreter runs their statement, which makes them settle and replaces them. A version with a trap whose node has been replaced
+  // is stale: entry_ok makes another in its place.
+  std::vector<Node*> traps;
 };
 
 constexpr int kTierUpSite = 0x7FFFFFFF;  // what the code returns when it leaves for the tier-up

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -117,28 +118,61 @@ struct CudaModule::Impl {
 CudaModule::CudaModule() : impl_(new Impl()) {}
 CudaModule::~CudaModule() = default;
 
+void* CudaModule::alloc(size_t bytes) { return impl_->alloc(bytes); }
+void CudaModule::free(void* p) { impl_->check(impl_->free(p), "freeing a buffer"); }
+void CudaModule::write(void* device, const void* host, size_t bytes) { impl_->check(impl_->write(device, host, bytes), "writing a buffer"); }
+void CudaModule::read(void* host, const void* device, size_t bytes) { impl_->check(impl_->read(host, device, bytes), "reading a buffer"); }
+void CudaModule::copy(void* to, const void* from, size_t bytes, void* stream) { impl_->check(impl_->copy(to, from, bytes, stream), "copying a buffer"); }
+void CudaModule::sync() { impl_->check(impl_->sync(), "the program"); }
+
 std::shared_ptr<CudaModule> CudaModule::compile(const CudaProgram& p, const CudaToolchain& tc) {
   std::string arch = tc.arch, why;
   if (arch.empty() && !cuda_available(&why, &arch)) throw Error("CudaModule: " + why);
+  // $NFCUOP_CUDA_CACHE: a directory of compiled programs. A file's name is a hash, so its .key has what was compiled, and how
+  const std::string flags = tc.fast ? " -use_fast_math" : " -fmad=false", cache = env_or("NFCUOP_CUDA_CACHE", "");
+  const std::string key = tc.cc + "\n" + tc.cuda_home + "\n" + arch + flags + "\n" + p.source + kHost;
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
+  char hex[20];
+  std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+  const std::string kept = cache + "/" + hex + ".so", kept_key = cache + "/" + hex + ".key";
+  if (!cache.empty() && access(kept.c_str(), R_OK) == 0 && slurp(kept_key) == key) return load(p, kept, nullptr);
   std::string tmpl = env_or("TMPDIR", "/tmp") + "/nfcuop-XXXXXX";
   if (!mkdtemp(&tmpl[0])) throw Error("CudaModule: cannot create a temporary directory");
   const std::string d = tmpl, cu = d + "/prog.cu", o = d + "/prog.o", so = d + "/prog.so", log = d + "/log.txt";
   { std::ofstream f(cu); f << p.source << kHost; }
   const std::string dir = cudart_dir(tc.cuda_home);
-  const std::string flags = tc.fast ? " -use_fast_math" : " -fmad=false";
   const std::string cmd = "{ CUDA_HOME=" + quoted(tc.cuda_home) + " " + tc.cc + flags + " -arch=" + arch + " -Xcompiler -fPIC -c " + quoted(cu) + " -o " + quoted(o) +
                           " && c++ -shared -o " + quoted(so) + " " + quoted(o) + (dir.empty() ? "" : " -L" + quoted(dir) + " -Wl,-rpath," + quoted(dir)) +
                           " -lcudart; } > " + quoted(log) + " 2>&1";
   const int rc = std::system(cmd.c_str());
   const std::string output = slurp(log);
-  std::shared_ptr<CudaModule> m(new CudaModule());
-  Impl& I = *m->impl_;
   std::string err;
-  if (rc == 0 && !(I.lib = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL))) err = dlerror();
+  std::shared_ptr<CudaModule> m;
+  if (rc == 0) m = load(p, so, &err);
+  if (m && !cache.empty()) {   // the key last, each by a rename: another process sees all of a file or none
+    const std::string part = kept + "." + d.substr(d.size() - 6);
+    { std::ofstream f(part, std::ios::binary); f << slurp(so); }
+    { std::ofstream f(part + "k", std::ios::binary); f << key; }
+    if (std::rename(part.c_str(), kept.c_str()) || std::rename((part + "k").c_str(), kept_key.c_str())) { unlink(part.c_str()); unlink((part + "k").c_str()); }
+  }
   for (const std::string& f : {cu, o, so, log}) unlink(f.c_str());
   rmdir(d.c_str());
   if (rc != 0) throw Error("CudaModule: compiling the generated CUDA failed (" + tc.cc + "):\n" + output);
-  if (!I.lib) throw Error("CudaModule: dlopen failed: " + err);
+  if (!m) throw Error("CudaModule: dlopen failed: " + err);
+  return m;
+}
+
+// The module of a compiled library. Throws when it cannot be opened, or with `err` says why and returns nullptr.
+std::shared_ptr<CudaModule> CudaModule::load(const CudaProgram& p, const std::string& so, std::string* err) {
+  std::shared_ptr<CudaModule> m(new CudaModule());
+  Impl& I = *m->impl_;
+  if (!(I.lib = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL))) {
+    const std::string why = dlerror();
+    if (!err) throw Error("CudaModule: dlopen failed: " + why);
+    *err = why;
+    return nullptr;
+  }
   auto sym = [&](const char* name, auto** fp) {
     *reinterpret_cast<void**>(fp) = dlsym(I.lib, name);
     if (!*fp) throw Error(std::string("CudaModule: the library has no ") + name);

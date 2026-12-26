@@ -110,6 +110,7 @@ std::string elf_of(const std::string &f) {
     const bool zero = type == ZeroFill || type == GbZeroFill || type == TlvZeroFill;
     o.sh_type = zero ? SHT_NOBITS : SHT_PROGBITS;
     o.sh_flags = SHF_ALLOC | (seg == "__TEXT" ? 0 : SHF_WRITE) | (type == TlvRegular || type == TlvZeroFill ? SHF_TLS : 0);
+    if (s.flags & 0x80000400) o.sh_flags |= SHF_EXECINSTR;   // (instructions: what the loader takes an exported function by, for its slot)
     o.sh_size = s.size;
     o.sh_addralign = (uint64_t)1 << (s.align < 32 ? s.align : 31);
     o.sh_name = name(sn == "__eh_frame" ? ".eh_frame" : type == InitPointers ? ".init_array" : type == TermPointers ? ".fini_array" : sn);

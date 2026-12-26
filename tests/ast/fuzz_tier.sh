@@ -20,6 +20,7 @@
 #   FUZZ_STORES=1                    functions that store into the tables they are given, without `#`, so that the C tier compiles
 #                                    them (docs/notes/ast.md, "Table stores in the C tier"); the tables are printed after each call
 #   NFCAST_TIER_STORE_CKPT=n, NFCAST_TIER_STORE_LOG=n   (the engine's) the stores between two checkpoints and the size of the undo log
+#   FUZZ_CTORS=1                     functions whose loops make tables and read and write their elements and fields (gen_kernel.rb)
 #   NFCAST_GC_STRESS=1               (the engine's) a collection at every safe point, those of the machine code's loop edges too
 cd "$(dirname "$0")/../.."
 seeds=${1:-30}; nf=${2:-10}; first=${3:-1}
