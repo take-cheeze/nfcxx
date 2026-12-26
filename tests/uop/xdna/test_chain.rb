@@ -187,4 +187,28 @@ begin
 rescue M::Error
   check(true, "b alone")
 end
+
+# trees of expr.rb, the ones other chips' generators take: values, and in few enough buffers
+require_relative "../../../scripts/uopgen/expr"
+N = Struct.new(:op_type, :name, :inputs, :attrs) { def [](k) = attrs[k] }
+{ "HardSwish" => ->(x) { x * (x / 6 + 0.5).clamp(0.0, 1.0) }, "HardSigmoid" => ->(x) { (x * 0.2 + 0.5).clamp(0.0, 1.0) }, "Exp" => ->(x) { Math.exp(x) },
+  "LeakyRelu" => ->(x) { x.negative? ? x * 0.01 : x }, "Neg" => ->(x) { -x }, "Clip" => ->(x) { x.clamp(-1.5, 6.0) },
+  "Sigmoid" => ->(x) { 1 / (1 + Math.exp(-x)) }, "Tanh" => ->(x) { Math.tanh(x) } }.each do |op, ref|
+  tree = UopGen::Expr.from_onnx(N.new(op, op, %w[x lo hi], {}), [[:in, 0]], { "lo" => -1.5, "hi" => 6.0 }.method(:fetch))
+  prog = M.compile(M.from_shared(tree))
+  (-400..400).each do |i|
+    x = M.f32((i / 40.0) + 0.00123)
+    check((UopGen::Expr.value(tree, x) - ref[x]).abs < 1e-9, "#{op}'s tree at #{x}")
+    check((M.run(prog, x) - ref[x]).abs <= ref[x].abs * 0.0042 + 0.012, "#{op}(#{x}): #{M.run(prog, x)}, not #{ref[x]}")
+  end
+  check(prog.buffers <= M::FREE_BUFFERS, "#{op}: #{prog.buffers} buffers") unless op == "Tanh" # (its own function above is smaller)
+end
+two = M.compile(M.from_shared([:max, [:in, 0], [:min, [:in, 1], [:const, 2.0]]]))
+check([[1.0, 3.0], [1.0, -3.0], [5.0, 3.0]].map { |v| M.run(two, *v) } == [2.0, 1.0, 5.0], "max and min of two values")
+begin
+  M.from_shared([:erf, [:in, 0]])
+  raise "FAIL: accepted erf"
+rescue M::Error
+  check(true, "erf")
+end
 puts "xdna chain planner: #{$passed} checks passed"

@@ -315,6 +315,7 @@ module UopGen
             copy("#{n} of #{s}", var[s], part)
           end
         when "mul" then mul(op, src, var[op.srcs[1]], d)
+        when "qadd" then scaled_add(op, var, d)
         when "upsample" then upsample(n, src, d, a["scale"])
         when "dilate" then dilate(n, src, d, a["s"], a["lo"], a["fill"])
         when "edgepad" then edgepad(n, src, d)
@@ -332,7 +333,7 @@ module UopGen
       end
 
       # The elementwise path: a (int8, IFD 0) and maybe b (float, IFD 1) -> out, `program` a word of 64 channels.
-      def elementwise(name, a, b, out, program, bcast: false, scale: nil)
+      def elementwise(name, a, b, out, program, bcast: false, scale: nil, constants: 1)
         step(name, [a.buf, b&.buf, out.buf, scale&.at(1)].compact, scale ? { weights: scale } : {}, chain: true) do |core|
           core.scan(:d_ifd_0, a.buf, *words(a))
           core.cmd(:d_dwpu, :bypass)
@@ -347,7 +348,7 @@ module UopGen
             core.scan(:d_ifd_1, b.buf, dims, loops)
           end
           iter = a.n * a.h * a.w * a.c
-          if scale then run_dpu(core, :d_dpu, [load_reg(32)] + program, 1, iter)
+          if scale then run_dpu(core, :d_dpu, Array.new(constants) { |i| load_reg(32 + i) } + program, constants, iter)
           else core.cmd(:d_dpu, :loop_only, loop_start: core.program(:d_dpu, program), loop_len: program.size, loop_iter: iter)
           end
           core.scan(:d_odr, out.buf, *words(out), produce: [:sw])
@@ -431,6 +432,18 @@ module UopGen
         dpu = DpuAsm.new({ scale: 32 })
         dpu.push_op(:mul, OUT.fetch(d.dtype)[0], dpu.mul(:mvm, b.dtype == "float16" ? :in1_f16 : :in1_f32), :scale, last: true)
         elementwise(op.name, x, b, d, dpu.finish, bcast: b.h * b.w == 1 && x.h * x.w > 1, scale: w)
+      end
+
+      # x kx + (y ky + c), the constants ahead of y in IFD 1's stream
+      def scaled_add(op, var, d)
+        a = op.a
+        (x, kx), (y, ky) = op.srcs.zip(a.values_at("ka", "kb")).sort_by.with_index { |(s, _), i| [var[s].dtype == "int8" ? 0 : 1, i] }
+        raise Error, "#{op.name}: no int8 operand" unless var[x].dtype == "int8"
+        b = as_float(y, var[y], var[x].n)
+        w = blob("#{op.name}.scales") { [kx, ky, a["c"]].map { |v| [v].pack("e") * 64 }.join }
+        dpu = DpuAsm.new({ kx: 32, ky: 33, c: 34 })
+        dpu.push_op(:fma, OUT.fetch("int8")[0], :mvm, :kx, dpu.fma(b.dtype == "float16" ? :in1_f16 : :in1_f32, :ky, :c), last: true)
+        elementwise(op.name, var[x], b, d, dpu.finish, scale: w, constants: 3)
       end
 
       def two(name, dst, s0, s1) = { format: :two_input_op, opcode: DpuAsm::OPS[name][0], dst:, src0: s0, src1: s1 }
