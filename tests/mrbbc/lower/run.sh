@@ -1002,9 +1002,9 @@ if [ "$VALUE" != 16 ]; then
   }
   for mode in "" "--module=100,100"; do
     # shellcheck disable=SC2086
-    trues="$(cond_count '\(store .*\(const (long|int) 20\)\)' $mode) $(cond_count '\(store .*\(const (long|int) 20\)\)' $mode --no-cmp-direct)"
+    trues="$(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode) $(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode --no-cmp-direct)"
     # shellcheck disable=SC2086
-    tests="$(cond_count '\(const (long|int) -5\)' $mode) $(cond_count '\(const (long|int) -5\)' $mode --no-jump-thread)"
+    tests="$(cond_count '\(const [a-z_]+ -5\)' $mode) $(cond_count '\(const [a-z_]+ -5\)' $mode --no-jump-thread)"
     if [ "${trues% *}" -ge "${trues#* }" ]; then
       echo "FAIL comparison before a jump ($mode): true is stored $trues times, with and without the rule"
       fail=1
