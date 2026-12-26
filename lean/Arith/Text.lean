@@ -379,7 +379,27 @@ def readPairs : List Int → List (Affine.Dyad × Affine.Dyad) → Option (List 
     if 0 ≤ e ∧ 0 ≤ e' then readPairs rest ((⟨m, e.toNat⟩, ⟨m', e'.toNat⟩) :: acc) else none
   | _, _ => none
 
-def readPairsLine (l : String) : Option (List (Affine.Dyad × Affine.Dyad)) := match readInts (words l) [] with
+/-- `readInts (words s) []` in one pass, without a string for each word: a layer has a line of numbers for its weights.
+`n` is more than the characters left, `d` whether the word has a digit yet, `k` its value so far. -/
+def scanInts (s : String) : Nat → String.Pos → Bool → Bool → Nat → List Int → Option (List Int)
+  | 0, _, _, _, _, _ => none
+  | n + 1, p, minus, d, k, acc =>
+    if s.atEnd p then
+      if d then some ((if minus then -Int.ofNat k else Int.ofNat k) :: acc).reverse
+      else if minus then none else some acc.reverse
+    else
+      let c := (s.get p).toNat
+      let p := s.next p
+      if c = 32 then
+        if d then scanInts s n p false false 0 ((if minus then -Int.ofNat k else Int.ofNat k) :: acc)
+        else if minus then none else scanInts s n p false false 0 acc
+      else if 48 ≤ c ∧ c ≤ 57 then scanInts s n p minus true (10 * k + (c - 48)) acc
+      else if c = 45 then if d then none else if minus then none else scanInts s n p true false 0 acc
+      else none
+
+def lineInts (l : String) : Option (List Int) := scanInts l (l.utf8ByteSize + 1) 0 false false 0 []
+
+def readPairsLine (l : String) : Option (List (Affine.Dyad × Affine.Dyad)) := match lineInts l with
   | some ns => readPairs ns []
   | none => none
 
@@ -409,7 +429,7 @@ def showFact : Option Affine.Fact → String
     | some (lo, hi) => "ok\n" ++ showDyad F.err ++ " " ++ showDyad lo ++ " " ++ showDyad hi
     | none => "ok\n" ++ showDyad F.err
 
-def readFact (l : String) : Option Affine.Fact := match readInts (words l) [] with
+def readFact (l : String) : Option Affine.Fact := match lineInts l with
   | some [m, e] => if 0 ≤ e then some ⟨none, ⟨m, e.toNat⟩⟩ else none
   | some [m, e, a, b, c, d] =>
     if 0 ≤ e ∧ 0 ≤ b ∧ 0 ≤ d then some ⟨some (⟨a, b.toNat⟩, ⟨c, d.toNat⟩), ⟨m, e.toNat⟩⟩ else none

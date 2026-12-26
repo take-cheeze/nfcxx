@@ -1569,3 +1569,8 @@ arith rounded 1 -3/0 0 0 0///1 0 1 0
 arith rounded 1 3/0 0 0 0///1 0
 arith rounded 1 24
 arith rounded 1 x/0 0 0 0///1 0 1 0
+arith rounded 1 24/0 0 0 0///1 0 - 0
+arith rounded 1 24/0 0 0 0///  1 0  1 0 
+arith rounded 1 24/0 0 0 0///1 0 1-1 0
+arith rounded 1 24/0 0 0 0///--1 0 1 0
+arith rounded 1 24/0 0 0 0///99999999999999999999999999 80 99999999999999999999999999 80
