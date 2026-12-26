@@ -177,6 +177,17 @@ done
 # A precompiled header (scripts/nfcxx-pch.rb), as CMake's target_precompile_headers makes and uses it
 printf '#ifndef PRE\n#define PRE 5\n#endif\ninline int pre(void) { return PRE; }\n' > "$tmp/src/pre.hxx"
 printf 'int main() { return pre() - 5; }\n' > "$tmp/src/usepre.cpp"
+# warnings: none about a GCC pragma that the front end does not know (GCC gives none by default), and none at all with -w
+printf '#pragma GCC diagnostic push\n#pragma GCC frob\nint f(void) { return 0; return 1; }\n' > "$tmp/src/warn.c"; cp "$tmp/src/warn.c" "$tmp/src/warn.cpp"
+for b in pathb gcc; do for n in nfcxx nfcc; do
+  [ $n$b = nfccgcc ] && continue   # gcc reads the C there
+  cc=$nfcxx x=cpp; [ $n = nfcc ] && { cc=${nfcxx%nfcxx}nfcc; x=c; }
+  out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
+  if [ $b = gcc ]; then :   # eccp's command is EDG's own there
+  elif [[ $out == *unreachable* && $out != *pragma* ]]; then ok "$n ($b): no warning about a GCC pragma"; else bad "$n ($b): no warning about a GCC pragma" "$out"; fi
+  out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -w -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
+  if [ -z "$out" ] && [ -s "$tmp/warn.o" ]; then ok "$n ($b): -w gives no warnings"; else bad "$n ($b): -w gives no warnings" "$out"; fi
+done; done
 for b in "" gcc; do
 check "-x c++-header makes X.gch and its dependency file (${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
 done

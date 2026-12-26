@@ -817,6 +817,74 @@ edit.call("templates.c", [
    "static a_boolean nfcxx_enum_undefined(a_symbol_ptr template_sym)\n{\n" \
    "  a_template_cache_ptr cache = template_sym == NULL ? NULL : cache_for_template(template_sym->variant.enumeration.extra_info->template_info);\n" \
    "  return cache == NULL || cache->tokens.is_empty();\n}\n\nvoid instantiate_template_enum_if_needed(", 1]], patched: true)
+# A friend template of a class template: its parameters move to the outermost nesting depth after they were scanned, and a type
+# that names one of them (typename enable_if<B, int>::type = 0) holds a copy of a non-type parameter at its old depth.
+edit.call("templates.c", [
+  [%q~static void update_param_depth_and_default_args(
+			a_tmpl_decl_state_ptr		decl_state,
+			a_template_decl_info_ptr	decl_info,
+			a_boolean			update_nesting_depths,
+			a_boolean			*is_dependent)
+/*~,
+   %q~static void nfcxx_move_param_type(a_template_decl_info_ptr decl_info,
+                                  int shift, a_source_position *pos,
+                                  a_type_ptr *type)
+/*
+*type names template parameters of decl_info (and of the declarations around it) at the nesting depth they had before it was
+lowered by shift: make it name them at their depth now.
+*/
+{
+  if (decl_info->enclosing_template_decl != NULL) {
+    nfcxx_move_param_type(decl_info->enclosing_template_decl, shift, pos,
+                          type);
+  }  /* if */
+  if (decl_info->parameters != NULL) {
+    a_template_param_ptr  orig_params;
+    a_template_arg_ptr    proto_args;
+    a_type_ptr            new_type;
+    a_ctws_state          ctws_state;
+    a_boolean             copy_error = FALSE;
+    orig_params = copy_template_param_list_with_new_depth(
+                    decl_info->parameters,
+                    (a_template_nesting_depth)
+                      (nesting_depth_of_template_param(decl_info->parameters) +
+                       shift));
+    proto_args = create_prototype_arg_list(NULL, decl_info->parameters,
+                                           /*add_pack_descr=*/FALSE);
+    init_ctws_state(&ctws_state);
+    new_type = copy_type_with_substitution(*type, proto_args, orig_params, pos,
+                                           (CTWS_ADJUST_COORDINATES |
+                                            CTWS_MAY_BE_RESCANNED),
+                                           &copy_error, &ctws_state);
+    if (!copy_error) *type = new_type;
+    free_template_arg_list(proto_args);
+  }  /* if */
+}  /* nfcxx_move_param_type */
+
+
+static void update_param_depth_and_default_args(
+			a_tmpl_decl_state_ptr		decl_state,
+			a_template_decl_info_ptr	decl_info,
+			a_boolean			update_nesting_depths,
+			a_boolean			*is_dependent)
+/*~, 1],
+  [%q~  /*coverity[var_deref_model]*/
+  complete_template_decl(decl_info->template_decl, decl_info->parameters);
+  if (update_nesting_depths && orig_nesting_depth != 0 &&~,
+   %q~  if (update_nesting_depths && orig_nesting_depth > decl_state->nesting_depth) {
+    for (tpp = templ_params; tpp != NULL; tpp = tpp->next) {
+      if (tpp->param_symbol->kind == sk_constant && !tpp->uses_auto &&
+          tpp->variant.constant.type_involves_template_param) {
+        nfcxx_move_param_type(decl_info,
+                              orig_nesting_depth - decl_state->nesting_depth,
+                              &tpp->param_symbol->decl_position,
+                              &tpp->variant.constant.ptr->type);
+      }  /* if */
+    }  /* for */
+  }  /* if */
+  /*coverity[var_deref_model]*/
+  complete_template_decl(decl_info->template_decl, decl_info->parameters);
+  if (update_nesting_depths && orig_nesting_depth != 0 &&~, 1]], patched: true)
 edit.call("il_to_str.c", [
   [/^void form_a_template_arg\(/, "#{pretty}extern \"C\" { int nfcxx_gcc_text; }\n\
 static a_boolean is_enum_constant_equivalent(a_constant_ptr constant, a_constant_ptr *equiv_constant);\n\

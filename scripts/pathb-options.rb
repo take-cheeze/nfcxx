@@ -19,7 +19,8 @@ module PathbOptions
     "-fno-signed-bitfields" => ["--unsigned_bit_fields", ["--unsigned_bit_fields"]],
     "-fsigned-bitfields" => [nil, ["--unsigned_bit_fields"]], "-fno-unsigned-bitfields" => [nil, ["--unsigned_bit_fields"]],
     "-fno-char8_t" => ["--no_char8_t", ["--no_char8_t", "--char8_t"]], "-fchar8_t" => ["--char8_t", ["--no_char8_t", "--char8_t"]],
-    "-fno-pack-struct" => [nil, ["--pack_alignment="]]
+    "-fno-pack-struct" => [nil, ["--pack_alignment="]],
+    "-w" => ["-w", ["-w"]]
   }.freeze
 
   # the EDG options that pathb-cc and pathb-dump pass on, those of C++ alone, and GCC's spelling of the ones a C input needs too

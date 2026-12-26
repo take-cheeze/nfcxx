@@ -547,7 +547,7 @@ def run_loop(args, state)
     elsif a.start_with?("-Wa,")
       state.asf << a
     elsif a == "-w" || a.start_with?("-W") || a == "-pedantic"
-      nil
+      state.pbf << a if a == "-w" && state.backend == "pathb" && !state.pbf.include?(a)   # no warnings from the front end
     elsif a == "-Ofast"
       die("#{a} is not supported (changes floating-point semantics)")
     elsif a == "-O" || a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Og"

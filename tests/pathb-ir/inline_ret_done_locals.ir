@@ -1,0 +1,331 @@
+(ir-module "inline_ret_done_locals.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "errors" int 4 4 (init (zero 0 4)))
+(data "const" (const (array 7 (const char))) (string "failed\000"))
+(data "const.1" (const (array 5 (const char))) (string "text\000"))
+
+(function "_Z2wrPKcm"
+  (ret unsigned_long)
+  (params (param %0 "p" (ptr (const char))) (param %1 "n" unsigned_long))
+  (slot "p" (ptr (const char)) 8 8)
+  (slot "n" unsigned_long 8 8)
+  (store (ptr (const char)) $"p" %0)
+  (store unsigned_long $"n" %1)
+  (let %2 unsigned_long (load unsigned_long $"n"))
+  (return %2))
+
+(function "_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a89write_allEPKcmPm"
+  (ret int)
+  (params (param %0 "p" (ptr (const char))) (param %1 "count" unsigned_long) (param %2 "written" (ptr unsigned_long)))
+  (static)
+  (slot "p" (ptr (const char)) 8 8)
+  (slot "count" unsigned_long 8 8)
+  (slot "written" (ptr unsigned_long) 8 8)
+  (slot "tmp" (ptr (const char)) 8 8)
+  (slot "tmp.1" unsigned_long 8 8)
+  (slot "ret" unsigned_long 8 8)
+  (store (ptr (const char)) $"p" %0)
+  (store unsigned_long $"count" %1)
+  (store (ptr unsigned_long) $"written" %2)
+  (let %3 (ptr (const char)) (load (ptr (const char)) $"p"))
+  (store (ptr (const char)) $"tmp" %3)
+  (let %4 unsigned_long (load unsigned_long $"count"))
+  (store unsigned_long $"tmp.1" %4)
+  (let %5 (ptr (const char)) (load (ptr (const char)) $"tmp"))
+  (let %6 unsigned_long (load unsigned_long $"tmp.1"))
+  (let %7 unsigned_long (call unsigned_long &"_Z2wrPKcm" %5 %6))
+  (store unsigned_long $"ret" %7)
+  (let %8 (ptr unsigned_long) (load (ptr unsigned_long) $"written"))
+  (let %9 bool (ne (ptr unsigned_long) %8 (null (ptr unsigned_long))))
+  (if %9
+    (then
+      (block
+        (let %10 unsigned_long (load unsigned_long $"ret"))
+        (let %11 (ptr unsigned_long) (load (ptr unsigned_long) $"written"))
+        (nonnull %11)
+        (store unsigned_long %11 %10))))
+  (let %12 unsigned_long (load unsigned_long $"ret"))
+  (let %13 unsigned_long (load unsigned_long $"count"))
+  (let %14 bool (lt.u unsigned_long %12 %13))
+  (if %14
+    (then
+      (block
+        (let %15 int (load int @"errors"))
+        (let %16 int (wadd int %15 (const int 1)))
+        (store int @"errors" %16)
+        (return (const int 0)))))
+  (return (const int 1)))
+
+(function "_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a83putEPKcm"
+  (ret void)
+  (params (param %0 "s" (ptr (const char))) (param %1 "n" unsigned_long))
+  (static)
+  (slot "s" (ptr (const char)) 8 8)
+  (slot "n" unsigned_long 8 8)
+  (slot "tmp" (ptr (const char)) 8 8)
+  (slot "tmp.1" unsigned_long 8 8)
+  (slot "written" unsigned_long 8 8)
+  (store (ptr (const char)) $"s" %0)
+  (store unsigned_long $"n" %1)
+  (let %2 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (store (ptr (const char)) $"tmp" %2)
+  (let %3 unsigned_long (load unsigned_long $"n"))
+  (store unsigned_long $"tmp.1" %3)
+  (let %4 (ptr (const char)) (load (ptr (const char)) $"tmp"))
+  (let %5 unsigned_long (load unsigned_long $"tmp.1"))
+  (let %6 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a89write_allEPKcmPm" %4 %5 $"written"))
+  (let %7 bool (eq int %6 (const int 0)))
+  (if %7
+    (then
+      (block
+        (let %8 int (call int &"puts" @"const")))))
+  (return))
+
+(function "_Z2atPKii"
+  (ret int)
+  (params (param %0 "a" (ptr (const int))) (param %1 "i" int))
+  (slot "a" (ptr (const int)) 8 8)
+  (slot "i" int 4 4)
+  (store (ptr (const int)) $"a" %0)
+  (store int $"i" %1)
+  (let %2 (ptr (const int)) (load (ptr (const int)) $"a"))
+  (let %3 int (load int $"i"))
+  (let %4 (ptr int) (index %2 %3 4))
+  (let %5 int (load int %4))
+  (return %5))
+
+(function "_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi"
+  (ret int)
+  (params (param %0 "a" (ptr (const int))) (param %1 "n" int) (param %2 "seen" (ptr int)))
+  (static)
+  (slot "a" (ptr (const int)) 8 8)
+  (slot "n" int 4 4)
+  (slot "seen" (ptr int) 8 8)
+  (slot "done" bool 1 1)
+  (slot "count" int 4 4)
+  (slot "i" int 4 4)
+  (slot "tmp" (ptr (const int)) 8 8)
+  (slot "tmp.1" int 4 4)
+  (slot "v" int 4 4)
+  (store (ptr (const int)) $"a" %0)
+  (store int $"n" %1)
+  (store (ptr int) $"seen" %2)
+  (store bool $"done" (const bool 0x0))
+  (store int $"count" (const int 0))
+  (block
+    (store int $"i" (const int 0))
+    (loop
+      (body
+        (let %3 int (load int $"i"))
+        (let %4 int (load int $"n"))
+        (let %5 bool (lt.s int %3 %4))
+        (if %5 (then) (else (break)))
+        (block
+          (let %6 (ptr (const int)) (load (ptr (const int)) $"a"))
+          (store (ptr (const int)) $"tmp" %6)
+          (let %7 int (load int $"i"))
+          (store int $"tmp.1" %7)
+          (let %8 (ptr (const int)) (load (ptr (const int)) $"tmp"))
+          (let %9 int (load int $"tmp.1"))
+          (let %10 int (call int &"_Z2atPKii" %8 %9))
+          (store int $"v" %10)
+          (let %11 int (load int $"v"))
+          (let %12 bool (eq int %11 (const int 0)))
+          (if %12
+            (then
+              (block
+                (store bool $"done" (const bool 0x1)))))
+          (let %13 int (load int $"v"))
+          (let %14 bool (lt.s int %13 (const int 0)))
+          (if %14
+            (then
+              (block
+                (let %15 int (load int $"v"))
+                (let %16 int (wneg int %15))
+                (return %16))))
+          (let %17 int (load int $"v"))
+          (let %18 int (load int $"count"))
+          (let %19 int (wadd int %18 %17))
+          (store int $"count" %19)))
+      (step
+        (let %20 int (load int $"i"))
+        (let %21 int (wadd int %20 (const int 1)))
+        (store int $"i" %21))))
+  (let %22 bool (load bool $"done"))
+  (let %23 int (iconv int %22))
+  (let %24 (ptr int) (load (ptr int) $"seen"))
+  (nonnull %24)
+  (store int %24 %23)
+  (let %25 int (load int $"count"))
+  (let %26 int (wadd int %25 (const int 100)))
+  (return %26))
+
+(function "_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi"
+  (ret int)
+  (params (param %0 "a" (ptr (const int))) (param %1 "n" int) (param %2 "seen" (ptr int)))
+  (static)
+  (slot "a" (ptr (const int)) 8 8)
+  (slot "n" int 4 4)
+  (slot "seen" (ptr int) 8 8)
+  (slot "done" int 4 4)
+  (slot "i" int 4 4)
+  (slot "tmp" (ptr (const int)) 8 8)
+  (slot "tmp.1" int 4 4)
+  (slot "v" int 4 4)
+  (store (ptr (const int)) $"a" %0)
+  (store int $"n" %1)
+  (store (ptr int) $"seen" %2)
+  (store int $"done" (const int 0))
+  (block
+    (store int $"i" (const int 0))
+    (loop
+      (body
+        (let %3 int (load int $"i"))
+        (let %4 int (load int $"n"))
+        (let %5 bool (lt.s int %3 %4))
+        (if %5 (then) (else (break)))
+        (block
+          (let %6 (ptr (const int)) (load (ptr (const int)) $"a"))
+          (store (ptr (const int)) $"tmp" %6)
+          (let %7 int (load int $"i"))
+          (store int $"tmp.1" %7)
+          (let %8 (ptr (const int)) (load (ptr (const int)) $"tmp"))
+          (let %9 int (load int $"tmp.1"))
+          (let %10 int (call int &"_Z2atPKii" %8 %9))
+          (store int $"v" %10)
+          (let %11 int (load int $"v"))
+          (let %12 int (cshl int %11 (const int 10)))
+          (let %13 int (load int $"done"))
+          (let %14 int (wadd int %13 %12))
+          (store int $"done" %14)
+          (let %15 int (load int $"v"))
+          (let %16 bool (lt.s int %15 (const int 0)))
+          (if %16
+            (then
+              (block
+                (let %17 int (load int $"v"))
+                (return %17))))))
+      (step
+        (let %18 int (load int $"i"))
+        (let %19 int (wadd int %18 (const int 1)))
+        (store int $"i" %19))))
+  (let %20 int (load int $"done"))
+  (let %21 (ptr int) (load (ptr int) $"seen"))
+  (nonnull %21)
+  (store int %21 %20)
+  (return (const int 5)))
+
+(function "main"
+  (ret int)
+  (params (param %0 "argc" int) (param %1 "tmp" (ptr (ptr char))))
+  (slot "argc" int 4 4)
+  (slot "tmp" (ptr (ptr char)) 8 8)
+  (slot "s" (ptr (const char)) 8 8)
+  (slot "n" unsigned_long 8 8)
+  (slot "t" (ptr (const char)) 8 8)
+  (slot "tmp.1" (ptr (const char)) 8 8)
+  (slot "tmp.2" unsigned_long 8 8)
+  (slot "a" (array 5 int) 20 4)
+  (slot "b" (array 3 int) 12 4)
+  (slot "seen" int 4 4)
+  (store int $"argc" %0)
+  (store (ptr (ptr char)) $"tmp" %1)
+  (store (ptr (const char)) $"s" @"const.1")
+  (let %2 int (load int $"argc"))
+  (let %3 unsigned_long (iconv unsigned_long %2))
+  (let %4 unsigned_long (wadd unsigned_long %3 (const unsigned_long 0x100000003)))
+  (store unsigned_long $"n" %4)
+  (let %5 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (store (ptr (const char)) $"t" %5)
+  (let %6 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (store (ptr (const char)) $"tmp.1" %6)
+  (let %7 unsigned_long (load unsigned_long $"n"))
+  (store unsigned_long $"tmp.2" %7)
+  (let %8 (ptr (const char)) (load (ptr (const char)) $"tmp.1"))
+  (let %9 unsigned_long (load unsigned_long $"tmp.2"))
+  (eval (call void &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a83putEPKcm" %8 %9))
+  (let %10 (ptr (const char)) (load (ptr (const char)) $"t"))
+  (let %11 (ptr (const char)) (load (ptr (const char)) $"s"))
+  (let %12 bool (ne (ptr (const char)) %10 %11))
+  (let %13 bool (const bool 1))
+  (if %12
+    (then)
+    (else
+      (let %14 unsigned_long (load unsigned_long $"n"))
+      (let %15 int (load int $"argc"))
+      (let %16 unsigned_long (iconv unsigned_long %15))
+      (let %17 unsigned_long (wadd unsigned_long %16 (const unsigned_long 0x100000003)))
+      (let %18 bool (ne unsigned_long %14 %17))
+      (set %13 %18)))
+  (let %19 bool (const bool 1))
+  (if %13
+    (then)
+    (else
+      (let %20 int (load int @"errors"))
+      (let %21 bool (ne int %20 (const int 0)))
+      (set %19 %21)))
+  (if %19
+    (then
+      (block
+        (return (const int 1)))))
+  (store int $"a" (const int 1))
+  (let %22 (ptr int) (offset $"a" 4))
+  (store int %22 (const int 0))
+  (let %23 (ptr int) (offset $"a" 8))
+  (store int %23 (const int 2))
+  (let %24 (ptr int) (offset $"a" 12))
+  (store int %24 (const int 3))
+  (let %25 (ptr int) (offset $"a" 16))
+  (store int %25 (const int 0))
+  (store int $"b" (const int 0))
+  (let %26 (ptr int) (offset $"b" 4))
+  (store int %26 (const int -7))
+  (let %27 (ptr int) (offset $"b" 8))
+  (store int %27 (const int 1))
+  (store int $"seen" (const int 9))
+  (let %28 (ptr int) (bitcast (ptr int) $"a"))
+  (let %29 (ptr (const int)) (bitcast (ptr (const int)) %28))
+  (let %30 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %29 (const int 5) $"seen"))
+  (let %31 bool (ne int %30 (const int 106)))
+  (let %32 bool (const bool 1))
+  (if %31
+    (then)
+    (else
+      (let %33 int (load int $"seen"))
+      (let %34 bool (ne int %33 (const int 1)))
+      (set %32 %34)))
+  (if %32
+    (then
+      (block
+        (return (const int 2)))))
+  (let %35 (ptr int) (bitcast (ptr int) $"b"))
+  (let %36 (ptr (const int)) (bitcast (ptr (const int)) %35))
+  (let %37 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a84scanEPKiiPi" %36 (const int 3) $"seen"))
+  (let %38 bool (ne int %37 (const int 7)))
+  (if %38
+    (then
+      (block
+        (return (const int 3)))))
+  (let %39 (ptr int) (bitcast (ptr int) $"a"))
+  (let %40 (ptr (const int)) (bitcast (ptr (const int)) %39))
+  (let %41 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %40 (const int 5) $"seen"))
+  (let %42 bool (ne int %41 (const int 5)))
+  (let %43 bool (const bool 1))
+  (if %42
+    (then)
+    (else
+      (let %44 int (load int $"seen"))
+      (let %45 bool (ne int %44 (const int 6144)))
+      (set %43 %45)))
+  (if %43
+    (then
+      (block
+        (return (const int 4)))))
+  (let %46 (ptr int) (bitcast (ptr int) $"b"))
+  (let %47 (ptr (const int)) (bitcast (ptr (const int)) %46))
+  (let %48 int (call int &"_ZN48_INTERNAL_26_inline_ret_done_locals_cpp_efdc07a88scan_intEPKiiPi" %47 (const int 3) $"seen"))
+  (let %49 bool (ne int %48 (const int -7)))
+  (if %49
+    (then
+      (block
+        (return (const int 5)))))
+  (return (const int 0)))

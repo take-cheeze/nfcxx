@@ -340,6 +340,7 @@ class Plan
     exit_with("nfcxx: no input files", 2) if @ncpp + @nobj + @cfiles.size + (@stdin_src ? 1 : 0) == 0
     (@srcs + @cfiles).each { |s| unported("source #{s} is not a file (the bash reports it)") unless @facts.source_ok?(s) }
     unported("-E with --trace (the bash writes the trace file before its exec)") if @preprocess && trace_file
+    unported("-E with -freflection: the driver body asks the host's compiler for it (host_cflags)") if @preprocess && @diag.include?("--set_flag=reflection")
     preprocess_exec if @preprocess
     checks
     compiled = (@srcs + @cfiles).empty? ? [] : @files # a link of objects alone compiles nothing: its options are the linker's
