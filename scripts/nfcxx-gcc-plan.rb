@@ -653,10 +653,12 @@ class Plan
       elsif a.start_with?("-std=c++") then @std = "--c++#{a[8..]}"
       elsif a.start_with?("-std=gnu++") then @std = "--gnu++#{a[10..]}"
       elsif a == "-E" then @preprocess = true
-      elsif a == "-P" then @ppflags << "-P"
+      elsif %w[-P -C -CC -dM -dD -dN -dI -dU -v].include?(a) then @ppflags << a
       elsif a == "-x" then @xlang = nxt; i += 1
       elsif a == "-" then @stdin_src = true
-      elsif a == "-pthread" then @pthread = true
+      elsif a == "-pthread"
+        @pthread = true
+        [@cflags, @files].each { |l| l << "-D_REENTRANT" }
       elsif a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
       elsif a.start_with?("-fvisibility=") || a == "-fvisibility-inlines-hidden" then nil
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")

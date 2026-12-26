@@ -11,14 +11,17 @@ ruby -rjson -rfileutils -e '
   names = other["scripts"].map { |p| /\A(?:#{p})\z/ }
   tree = ARGV[0]
   FileUtils.cp(%w[nfcxx nfcc], tree)
-  %w[be tools 3rd].each { |d| File.symlink("#{Dir.pwd}/#{d}", "#{tree}/#{d}") }
+  %w[be 3rd].each { |d| File.symlink("#{Dir.pwd}/#{d}", "#{tree}/#{d}") }
   %w[scripts lib].each { |d| Dir.mkdir("#{tree}/#{d}") }
   Dir.children("scripts").each { |f| FileUtils.cp_r("scripts/#{f}", "#{tree}/scripts/", preserve: true) if names.none? { |p| p.match?(f) } }
+  FileUtils.cp("nix/no-helpers.rb", "#{tree}/scripts/nfcxx-mrbbc.rb")
   (Dir.children("lib") - other["lib"]).each { |d| FileUtils.cp_r("lib/#{d}", "#{tree}/lib/", preserve: true) }
+  Dir.mkdir("#{tree}/tools")
+  (Dir.children("tools") - other["tools"]).each { |d| File.symlink("#{Dir.pwd}/tools/#{d}", "#{tree}/tools/#{d}") }
   gone = other["lib"].reject { |d| File.directory?("lib/#{d}") }
   abort "FAIL nix/other-targets.json: no lib/#{gone.join(", lib/")}" unless gone.empty?
 ' "$tmp/tree" || exit 1
-for d in build/*; do ln -s "$root/$d" "$tmp/tree/build/"; done
+for d in build/*; do [ "$d" = build/cuda-rewrite ] || ln -s "$root/$d" "$tmp/tree/build/"; done
 cd "$tmp" || exit 1
 printf '#include <vector>\n#include <cstdio>\nint main() { std::vector<int> v{1, 2}; try { (void)v.at(2); } catch (...) { puts("caught"); } }\n' > t.cpp
 printf '#include <stdio.h>\nint main(void) { puts("caught"); return 0; }\n' > t.c

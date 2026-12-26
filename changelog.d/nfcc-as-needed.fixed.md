@@ -1,0 +1,1 @@
+- A C program or library linked by `nfcc` depends on `libstdc++`, `libgcc_s`, `libm` and `libatomic` only when it uses them, also where the linker does not have `--as-needed` on (nixpkgs).

@@ -102,6 +102,7 @@ end
 class Unported < StandardError
 end
 
+require_relative "nfcxx-query"
 require_relative "pathb-options"
 
 C_LANGS = %w[c none assembler assembler-with-cpp].freeze
@@ -521,6 +522,9 @@ def run_loop(args, state)
       state.dts << a[0, 3] << a[3..]
     elsif a == "-MP"
       state.dp = 1
+    elsif a == "-pthread"
+      state.pp << "-D_REENTRANT" # as gcc (autoconf's AX_PTHREAD asks for it)
+      state.ld << a
     elsif PP_TAKES_ARG.any? { |flag| a.start_with?(flag) && a.length > flag.length }
       state.pp << a
     elsif a.start_with?("-l") && a.length > 2 || a.start_with?("-L") && a.length > 2
@@ -650,6 +654,7 @@ def pre_loop_exec(args, host, banner_backend = nil, env = nil)
     return [host] + args if EXEC_PREFIXES.include?(a) || a.start_with?("-print-")
   end
   return [host, "-v"] if args == ["-v"]
+  return [host] + args if NfcxxQuery.linker?(args) # -Wl,--version with no input: the linker's
   args.each { |a| return [host] + args if EXEC_TOOLS.include?(a) }
   nil
 end
@@ -966,7 +971,11 @@ def link_mode(state, env)
       atomic = ["-latomic"]
     end
     edg = env.edg_build || "#{env.root}/build/edg"
-    link = [env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *cxx_libs, "-lm", *atomic]
+    libs = [*cxx_libs, "-lm", *atomic]
+    # for what the runtime and any C++ object use: a C library that uses none of them does not get to depend on them (as gcc
+    # does with its own -lgcc_s; some systems' linkers have --as-needed on, others such as nixpkgs' do not)
+    libs = ["-Wl,--push-state,--as-needed", *libs, "-Wl,--pop-state"] unless env.os == "Darwin"
+    link = [env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *libs]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
     if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)

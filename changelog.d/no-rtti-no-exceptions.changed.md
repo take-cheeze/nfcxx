@@ -1,0 +1,1 @@
+- With `-fno-rtti` a virtual function table has no type information, and with `-fno-exceptions` the loops over arrays of objects are the unit's own: such a program or library does not need `libstdc++`, as with GCC (graphite2, harfbuzz).

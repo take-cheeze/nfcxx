@@ -1,0 +1,1 @@
+- The bytes of a narrow string or character that are not UTF-8 are kept, as gcc keeps them (an error before; oniguruma).

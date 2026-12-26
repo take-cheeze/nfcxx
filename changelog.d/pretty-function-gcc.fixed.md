@@ -1,0 +1,1 @@
+- `__PRETTY_FUNCTION__` has GCC's text (`constexpr auto f() [with auto ...V = {Color::red, (Color)7}]`, `long unsigned int`), which magic_enum and similar libraries cut names out of. An enumerator is named also when the value comes from a cast, an alias or `E{}`.

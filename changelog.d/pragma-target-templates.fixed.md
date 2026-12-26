@@ -1,0 +1,1 @@
+- Function templates and member templates under `#pragma GCC target` have its options in their instances (simdjson).

@@ -598,9 +598,11 @@ static float f16_to_float(unsigned h)
   return f;
 }
 
-/* the binary16 pattern of m * 2^e2 (m > 0, sign given in bit 15), rounded to nearest, ties to even */
-static unsigned f16_round(unsigned sign, unsigned long long m, int e2)
+/* the pattern of m * 2^e2 (m > 0, sign given in bit 15), rounded to nearest, ties to even, in a format of 1 sign bit, an exponent
+   of the given bias, and `bits` bits of significand */
+static unsigned half_round(unsigned sign, unsigned long long m, int e2, int bits, int bias)
 {
+  unsigned inf = 0x7fffu >> bits << bits;
   unsigned long long q, rem, half;
   unsigned code;
   int p, E, Q, s;
@@ -613,9 +615,9 @@ static unsigned f16_round(unsigned sign, unsigned long long m, int e2)
   for (p = 0; m >> p > 1; ++p)
     ;
   E = p + e2;  /* the value is in [2^E, 2^(E+1)) */
-  if (E > 15)
-    return sign | 0x7c00;
-  Q = E >= -14 ? E - 10 : -24;  /* exponent of the last bit kept */
+  if (E > bias)
+    return sign | inf;
+  Q = E >= 1 - bias ? E - bits : 1 - bias - bits;  /* exponent of the last bit kept */
   s = Q - e2;  /* bits of m dropped */
   if (s <= 0) {
     q = m << -s;
@@ -628,76 +630,103 @@ static unsigned f16_round(unsigned sign, unsigned long long m, int e2)
     if (rem > half || (rem == half && (q & 1)))
       ++q;
   }
-  if (E >= -14)
-    code = (unsigned)(((E + 15) << 10) + (q - 1024));
+  if (E >= 1 - bias)
+    code = (unsigned)(((E + bias) << bits) + (q - (1ull << bits)));
   else
     code = (unsigned)q;
-  return sign | (code >= 0x7c00 ? 0x7c00 : code);
+  return sign | (code >= inf ? inf : code);
+}
+static unsigned f16_round(unsigned sign, unsigned long long m, int e2) { return half_round(sign, m, e2, 10, 15); }
+static unsigned bf16_round(unsigned sign, unsigned long long m, int e2) { return half_round(sign, m, e2, 7, 127); }
+
+/* std::bfloat16_t to float: its pattern is the high half of a float's */
+static float bf16_to_float(unsigned h)
+{
+  unsigned u = (h & 0xffff) << 16;
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
 }
 
-/* float to binary16 (a NaN gives a quiet NaN; its payload is not kept) */
-static unsigned f16_from_float(float f)
+static unsigned half_of_xmm(float x)
 {
-  unsigned u, exp, man;
-  memcpy(&u, &f, sizeof u);
-  exp = u >> 23 & 255;
-  man = u & 0x7fffff;
-  if (exp == 255)
-    return (u >> 16 & 0x8000) | (man ? 0x7e00 : 0x7c00);
-  if (exp == 0)
-    return f16_round(u >> 16 & 0x8000, man, -149) & 0xffff;
-  return f16_round(u >> 16 & 0x8000, man | 0x800000, (int)exp - 150) & 0xffff;
-}
-
-unsigned __nfcxx_f16_from_f64(double x)
-{
-  unsigned long long u, man;
-  unsigned exp;
+  unsigned u;
   memcpy(&u, &x, sizeof u);
-  exp = u >> 52 & 0x7ff;
-  man = u & (1ull << 52) - 1;
-  if (exp == 0x7ff)
-    return (unsigned)(u >> 48 & 0x8000) | (man ? 0x7e00 : 0x7c00);
-  if (exp == 0)
-    return f16_round((unsigned)(u >> 48 & 0x8000), man, -1074);
-  return f16_round((unsigned)(u >> 48 & 0x8000), man | 1ull << 52, (int)exp - 1075);
+  return u & 0xffff;
 }
 
-unsigned __nfcxx_f16_from_s64(s64 v)
-{
-  unsigned long long mag = v < 0 ? 0 - (unsigned long long)v : (unsigned long long)v;
-  if (mag == 0)
-    return 0;
-  return f16_round(v < 0 ? 0x8000u : 0u, mag, 0);
+/* The operations of a 16-bit format, F: f16 (binary16) or bf16 (std::bfloat16_t; + - * / in float round correctly for it too, 24 >= 2 * 8 + 2).
+   A NaN gives a quiet NaN; its payload is not kept. */
+#define NFCXX_HALF(F, INF, QNAN) \
+static unsigned F##_from_float(float f) \
+{ \
+  unsigned u, exp, man; \
+  memcpy(&u, &f, sizeof u); \
+  exp = u >> 23 & 255; \
+  man = u & 0x7fffff; \
+  if (exp == 255) \
+    return (u >> 16 & 0x8000) | (man ? QNAN : INF); \
+  if (exp == 0) \
+    return man == 0 ? u >> 16 & 0x8000 : F##_round(u >> 16 & 0x8000, man, -149) & 0xffff; \
+  return F##_round(u >> 16 & 0x8000, man | 0x800000, (int)exp - 150) & 0xffff; \
+} \
+unsigned __nfcxx_##F##_from_f64(double x) \
+{ \
+  unsigned long long u, man; \
+  unsigned exp, sign; \
+  memcpy(&u, &x, sizeof u); \
+  exp = u >> 52 & 0x7ff; \
+  man = u & ((1ull << 52) - 1); \
+  sign = (unsigned)(u >> 48 & 0x8000); \
+  if (exp == 0x7ff) \
+    return sign | (man ? QNAN : INF); \
+  if (exp == 0) \
+    return man == 0 ? sign : F##_round(sign, man, -1074); \
+  return F##_round(sign, man | 1ull << 52, (int)exp - 1075); \
+} \
+unsigned __nfcxx_##F##_from_s64(s64 v) \
+{ \
+  unsigned long long mag = v < 0 ? 0 - (unsigned long long)v : (unsigned long long)v; \
+  if (mag == 0) \
+    return 0; \
+  return F##_round(v < 0 ? 0x8000u : 0u, mag, 0); \
+} \
+unsigned __nfcxx_##F##_from_u64(u64 v) \
+{ \
+  if (v == 0) \
+    return 0; \
+  return F##_round(0, v, 0); \
+} \
+double __nfcxx_##F##_to_f64(unsigned h) { return (double)F##_to_float(h); } \
+unsigned __nfcxx_##F##_add(unsigned a, unsigned b) { return F##_from_float(F##_to_float(a) + F##_to_float(b)); } \
+unsigned __nfcxx_##F##_sub(unsigned a, unsigned b) { return F##_from_float(F##_to_float(a) - F##_to_float(b)); } \
+unsigned __nfcxx_##F##_mul(unsigned a, unsigned b) { return F##_from_float(F##_to_float(a) * F##_to_float(b)); } \
+unsigned __nfcxx_##F##_div(unsigned a, unsigned b) { return F##_from_float(F##_to_float(a) / F##_to_float(b)); } \
+int __nfcxx_##F##_eq(unsigned a, unsigned b) { return F##_to_float(a) == F##_to_float(b); } \
+int __nfcxx_##F##_ne(unsigned a, unsigned b) { return F##_to_float(a) != F##_to_float(b); } \
+int __nfcxx_##F##_lt(unsigned a, unsigned b) { return F##_to_float(a) < F##_to_float(b); } \
+int __nfcxx_##F##_le(unsigned a, unsigned b) { return F##_to_float(a) <= F##_to_float(b); } \
+int __nfcxx_##F##_gt(unsigned a, unsigned b) { return F##_to_float(a) > F##_to_float(b); } \
+int __nfcxx_##F##_ge(unsigned a, unsigned b) { return F##_to_float(a) >= F##_to_float(b); } \
+/* (these two take the value itself, of class SSE: its pattern is the low 16 bits of the register that a float argument has) */ \
+int __nfcxx_##F##_signbit(float x) { return half_of_xmm(x) >> 15; } \
+/* (of the pattern, not of the float: a binary16 subnormal is a normal float) */ \
+int __nfcxx_##F##_fpclassify(float x) \
+{ \
+  unsigned h = half_of_xmm(x), exp = h & INF, man = h & ~INF & 0x7fff; \
+  if (exp == INF) \
+    return man ? FP_NAN : FP_INFINITE; \
+  return exp ? FP_NORMAL : man ? FP_SUBNORMAL : FP_ZERO; \
 }
 
-unsigned __nfcxx_f16_from_u64(u64 v)
-{
-  if (v == 0)
-    return 0;
-  return f16_round(0, v, 0);
-}
-
-double __nfcxx_f16_to_f64(unsigned h) { return (double)f16_to_float(h); }
-
-unsigned __nfcxx_f16_add(unsigned a, unsigned b) { return f16_from_float(f16_to_float(a) + f16_to_float(b)); }
-unsigned __nfcxx_f16_sub(unsigned a, unsigned b) { return f16_from_float(f16_to_float(a) - f16_to_float(b)); }
-unsigned __nfcxx_f16_mul(unsigned a, unsigned b) { return f16_from_float(f16_to_float(a) * f16_to_float(b)); }
-unsigned __nfcxx_f16_div(unsigned a, unsigned b) { return f16_from_float(f16_to_float(a) / f16_to_float(b)); }
-
-int __nfcxx_f16_eq(unsigned a, unsigned b) { return f16_to_float(a) == f16_to_float(b); }
-int __nfcxx_f16_ne(unsigned a, unsigned b) { return f16_to_float(a) != f16_to_float(b); }
-int __nfcxx_f16_lt(unsigned a, unsigned b) { return f16_to_float(a) < f16_to_float(b); }
-int __nfcxx_f16_le(unsigned a, unsigned b) { return f16_to_float(a) <= f16_to_float(b); }
-int __nfcxx_f16_gt(unsigned a, unsigned b) { return f16_to_float(a) > f16_to_float(b); }
-int __nfcxx_f16_ge(unsigned a, unsigned b) { return f16_to_float(a) >= f16_to_float(b); }
-int __nfcxx_f16_fpclassify(unsigned h) { float f = f16_to_float(h); return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, f); }
-int __nfcxx_f16_signbit(unsigned h) { float f = f16_to_float(h); return __builtin_signbit(f) != 0; }
+NFCXX_HALF(f16, 0x7c00u, 0x7e00u)
+NFCXX_HALF(bf16, 0x7f80u, 0x7fc0u)
 
 /* long double to binary16, rounded once from the exact value (x86-64: the 10 x87 bytes, as the other helpers of this file) */
 #if defined(__x86_64__)
-unsigned __nfcxx_f16_from_ld(const void *a)
+static unsigned half_from_ld(const void *a, int bits, int bias)
 {
+  unsigned inf = 0x7fffu >> bits << bits;
   unsigned long long m;
   unsigned short se;
   unsigned sign, e;
@@ -706,12 +735,14 @@ unsigned __nfcxx_f16_from_ld(const void *a)
   sign = (unsigned)(se & 0x8000);
   e = se & 0x7fff;
   if (e == 0x7fff)
-    return sign | ((m << 1) ? 0x7e00 : 0x7c00);
+    return sign | ((m << 1) ? inf | 1u << (bits - 1) : inf);
   if (m == 0)
     return sign;
   /* the x87 significand has an explicit integer bit: value = m * 2^(e - 16383 - 63), e = 0 is the subnormal scale */
-  return f16_round(sign, m, (e ? (int)e : 1) - 16383 - 63);
+  return half_round(sign, m, (e ? (int)e : 1) - 16383 - 63, bits, bias);
 }
+unsigned __nfcxx_f16_from_ld(const void *a) { return half_from_ld(a, 10, 15); }
+unsigned __nfcxx_bf16_from_ld(const void *a) { return half_from_ld(a, 7, 127); }
 
 #elif __LDBL_MANT_DIG__ == 53
 /* long double is a double (Apple arm64): the double conversion, which rounds the exact value once. A quad long double
@@ -722,12 +753,19 @@ unsigned __nfcxx_f16_from_ld(const void *a)
   memcpy(&v, a, sizeof v);
   return __nfcxx_f16_from_f64((double)v);
 }
+unsigned __nfcxx_bf16_from_ld(const void *a)
+{
+  long double v;
+  memcpy(&v, a, sizeof v);
+  return __nfcxx_bf16_from_f64((double)v);
+}
 #endif
 
 #if defined(__x86_64__)
 /* __float128 to binary16: the binary128 bits (the x86-64 and gcc layout) */
-unsigned __nfcxx_f16_from_f128(const void *a)
+static unsigned half_from_f128(const void *a, int bits, int bias)
 {
+  unsigned inf = 0x7fffu >> bits << bits;
   unsigned long long lo, hi, frac, m;
   unsigned sign, e;
   int e2;
@@ -737,7 +775,7 @@ unsigned __nfcxx_f16_from_f128(const void *a)
   e = (unsigned)(hi >> 48 & 0x7fff);
   frac = hi & ((1ull << 48) - 1);
   if (e == 0x7fff)
-    return sign | ((frac || lo) ? 0x7e00 : 0x7c00);
+    return sign | ((frac || lo) ? inf | 1u << (bits - 1) : inf);
   if (e == 0 && frac == 0 && lo == 0)
     return sign;
   /* the significand is (implicit bit, frac, lo): 113 bits. Its top 62 bits, and a sticky bit for the rest. */
@@ -746,8 +784,10 @@ unsigned __nfcxx_f16_from_f128(const void *a)
   if (lo & ((1ull << 51) - 1))
     m |= 1;
   e2 = (int)(e ? e : 1) - 16383 - 112 + 51;
-  return f16_round(sign, m, e2);
+  return half_round(sign, m, e2, bits, bias);
 }
+unsigned __nfcxx_f16_from_f128(const void *a) { return half_from_f128(a, 10, 15); }
+unsigned __nfcxx_bf16_from_f128(const void *a) { return half_from_f128(a, 7, 127); }
 
 /* Path B (the SSA route, scripts/pathb-ssa-qbe.rb) calls these for a conversion to _Float16 and takes the result as the
    _Float16 of the C convention (class SSE: the low 16 bits of xmm0, the rest ignored). A float return is that register, so
@@ -760,6 +800,8 @@ static float f16_in_xmm(unsigned h)
 }
 float __nfcxx_ld_to_f16(const void *a) { return f16_in_xmm(__nfcxx_f16_from_ld(a)); }
 float __nfcxx_f128_to_f16(const void *a) { return f16_in_xmm(__nfcxx_f16_from_f128(a)); }
+float __nfcxx_ld_to_bf16(const void *a) { return f16_in_xmm(__nfcxx_bf16_from_ld(a)); }
+float __nfcxx_f128_to_bf16(const void *a) { return f16_in_xmm(__nfcxx_bf16_from_f128(a)); }
 
 /* ---- undefined behavior sanitizer (docs/notes/ubsan.md) ---- */
 

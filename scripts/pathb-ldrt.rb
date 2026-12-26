@@ -234,8 +234,11 @@ elsif File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?
   script = "#{out}/libnfcxxld-eh.a"
   helpers = edg_helpers(root, out)
   edgrt = edg_runtime(root, out)
+  # AS_NEEDED: a C library that uses neither does not get to depend on them where the linker's --as-needed is off (nixpkgs).
+  # Again after libnfcxxedgrt.a, whose members may be the first to use them.
+  cxx = "AS_NEEDED ( -lstdc++ -lgcc_s )"
   text = "/* nfcxx: scripts/pathb-ldrt.rb, a Path B link with exception tables (docs/notes/pathb-zero-cost-eh.md) */\n" \
-         "INPUT ( #{lib}#{helpers ? " #{helpers}" : ""} -lstdc++ -lgcc_s#{edgrt ? " #{edgrt}" : ""} )\n"
+         "INPUT ( #{lib}#{helpers ? " #{helpers}" : ""} #{cxx}#{edgrt ? " #{edgrt} #{cxx}" : ""} )\n"
   unless File.file?(script) && File.read(script) == text
     File.write("#{script}.#{Process.pid}", text)
     File.rename("#{script}.#{Process.pid}", script)

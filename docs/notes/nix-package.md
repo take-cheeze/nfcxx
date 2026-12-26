@@ -1,7 +1,7 @@
 # nfcxx as a Nix package, and a stdenv that builds with it
 
 `flake.nix` has the compiler and `nfcxxStdenv`, nixpkgs' stdenv with `CC=nfcc` and `CXX=nfcxx`. It works with stock Nix and with
-`nfcxx nix` (`docs/notes/nix.md`). x86-64 Linux only.
+`nfcxx nix` (`docs/notes/nix.md`). x86-64 and arm64 Linux.
 
 ```
 nix build github:take-cheeze/nfcxx          # ./result/bin/nfcxx, ./result/bin/nfcc
@@ -62,28 +62,34 @@ bit does not help by itself: what counts is how few files each derivation is mad
 | --- | ---: | ---: |
 | EDG's front end | 61% | 2% |
 | Path B's front end | 61% | 10% |
-| the C++ tools | 61% | 6% |
+| the C++ tools | 61% | 4% |
 | `nfcxx` (17 s) | 61% | 61% |
-| `nfcxxHost`, and with it every package of `nfcxxStdenv` | 61% | 31% |
+| `nfcxxHost`, and with it every package of `nfcxxStdenv` | 61% | 26% |
 
 `nfcxxStdenv` uses `nfcxxHost`, the package without the scripts and libraries of other targets and languages (the lists in
 `nix/other-targets.json`). A file that no list has is in it, so a new script is at worst built with too often. `tests/driver-nix-host` compiles with only
-those files, without Nix, for the case that the driver begins to use one that a list has. `tests/nix-package/caching.sh` edits files and compares the
+those files, without Nix, for the case that the driver begins to use one that a list has. `scripts/nfcxx-mrbbc.rb`, which lists the compiled helpers of all targets, is
+`nix/no-helpers.rb` there. `tests/nix-package/caching.sh` edits files and compares the
 derivations.
 
 What is left is the compiler itself: after a change in `scripts/pathb-ssa.rb` every object could be another one, and Nix compiles all of them again. For
 a change in a package's own sources there is `nfcxxIncremental` (`docs/notes/nix-incremental.md`).
 
+Most often no object is another one: of eleven commits that changed the code generator or the driver, ten gave the same 14 objects (of yaml-cpp and
+double-conversion, `-O2`) as the commit before them, and one gave 13 others. But Nix can only know that by compiling, as the compiler is an input of
+everything that it compiles. Derivations that are addressed by their contents (`__contentAddressed`) would save
+what comes after the compiles, and not here: a package's link, its tests and the packages that depend on it have the compiler as an input too. They do
+save what is built without `nfcxxStdenv` from such a package. Who uses the overlay from a locked flake gets another compiler only with
+`nfcxx nix flake update`.
+
 The driver's own `--cache` finds an object by the hash of what it is compiled from, but it needs a directory that builds share, which Nix's
 sandbox does not have (`extra-sandbox-paths` would give it one, and make the build depend on it). It has all of `scripts/` in its key too.
 
-To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3://`, `ssh://`) and `substituters`. CI does so for the front ends and tools (130 MB with what they refer to).
+To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3://`, `ssh://`) and `substituters`. CI does so for the front ends, the tools
+and the packages of `nix/checks.nix`: one that is built from the same as before comes from there, tested already.
 
 `nix/checks.nix` has packages of nixpkgs that are built with `nfcxxStdenv` and run their own tests: `nix flake check`.
-They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb) and C with autotools (expat). Known not to build:
+They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb, yaml-cpp, double-conversion) and C with autotools (expat).
 
-- yaml-cpp 0.9.0: its `dragonbox.h` defines a static member with `constexpr decltype(...)`, which EDG does not take for the declared type.
-- double-conversion 3.4.0: the library builds, but EDG needs more than the driver's limit of 300 s for two test files of large tables
-  (`gay-precision.cc`, `gay-shortest.cc`).
 `tests/nix-package/run.sh` builds all of it with `nfcxx nix`, or with the Nix that `NIX` names (CI does both), and builds a program twice.
 Tried with Nix 2.18.1 and 2.34.6: the derivations have the same paths as with `nfcxx nix`, and the package's output is the same to the bit.

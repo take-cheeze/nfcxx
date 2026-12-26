@@ -1,0 +1,1 @@
+- The flake has nfcxx and `nfcxxStdenv` for arm64 Linux too.

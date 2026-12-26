@@ -1,0 +1,1 @@
+- A `constexpr` member of a local class of a function template may have parameters that are no literal types (spdlog with fmt).

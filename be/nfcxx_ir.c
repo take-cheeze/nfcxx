@@ -283,16 +283,23 @@ static int ir_is_f128(a_type_ptr t)
   return s->kind == tk_float && (s->variant.float_kind == fk_float128 || s->variant.float_kind == fk_std_float128);
 }
 
-/* _Float16 and std::float16_t: QBE has no half type, so the SSA route's QBE emitter (scripts/pathb-ssa-qbe.rb) keeps one as its
-   binary16 pattern in a w register and calls the __nfcxx_f16_* helpers of be/nfcxx_ldrt.c for every operation. The IR carries it as the
-   floating type `std::float16_t` (ir_is_float holds): the places below that choose a helper by the size of the operand (4 float, else
-   double) convert through double first, which is exact for a half. */
-static int ir_is_f16(a_type_ptr t)
+static int ir_float_kind_is(a_type_ptr t, a_float_kind kind)
 {
   a_type_ptr s;
   if (t == NULL) return 0;
   s = skip_typerefs(t);
-  return s->kind == tk_float && (s->variant.float_kind == fk_float16 || s->variant.float_kind == fk_std_float16);
+  return s->kind == tk_float && s->variant.float_kind == kind;
+}
+static int ir_is_bf16(a_type_ptr t) { return ir_float_kind_is(t, fk_std_bfloat16); }
+
+/* _Float16 and std::float16_t: QBE has no half type, so the SSA route's QBE emitter (scripts/pathb-ssa-qbe.rb) keeps one as its
+   binary16 pattern in a w register and calls the __nfcxx_f16_* helpers of be/nfcxx_ldrt.c for every operation. The IR carries it as the
+   floating type `std::float16_t` (ir_is_float holds): the places below that choose a helper by the size of the operand (4 float, else
+   double) convert through double first, which is exact for a half. std::bfloat16_t is carried so too, as `std::bfloat16_t`, with
+   the __nfcxx_bf16_* helpers. */
+static int ir_is_f16(a_type_ptr t)
+{
+  return ir_float_kind_is(t, fk_float16) || ir_float_kind_is(t, fk_std_float16) || ir_is_bf16(t);
 }
 
 /* A 16-byte floating object with its own helpers: long double or _Float128. */
@@ -508,6 +515,7 @@ struct ir_ent {
   const void *key; /* entity pointer; NULL for entries made without one */
   char *raw;       /* name used for uniqueness; NULL for explicit mappings */
   char *op;        /* printed form: sigil"name", or an explicit operand */
+  int last;        /* the names raw.1 to raw.LAST are taken: the next search starts after them */
 };
 
 /* The entries live in a growing array. Two open-addressing hash indexes (by entity, by raw name) make lookups
@@ -577,6 +585,7 @@ static ir_ent *ir_tab_push(ir_tab *t)
     t->e = (ir_ent *)realloc(t->e, (size_t)t->cap * sizeof(ir_ent));
     if (t->e == NULL) abort();
   }
+  t->e[t->n].last = 0;
   return &t->e[t->n++];
 }
 
@@ -585,15 +594,16 @@ static ir_tab ir_slots;
 static ir_tab ir_labels;
 static ir_tab ir_mod;
 
-static int ir_raw_used(ir_tab *t, const char *raw)
+/* The entry of a name, NULL if it is free */
+static ir_ent *ir_raw_used(ir_tab *t, const char *raw)
 {
   unsigned long long m, h;
   ir_tab_sync(t);
   m = (unsigned long long)t->hcap - 1;
   for (h = ir_hash_str(raw) & m; t->hraw[h] != 0; h = (h + 1) & m) {
-    if (strcmp(t->e[t->hraw[h] - 1].raw, raw) == 0) return 1;
+    if (strcmp(t->e[t->hraw[h] - 1].raw, raw) == 0) return &t->e[t->hraw[h] - 1];
   }
-  return 0;
+  return NULL;
 }
 
 /* Add an entry with a new name. Names are unique within the table: a clash gets a .N suffix. */
@@ -610,9 +620,12 @@ static const char *ir_tab_add(ir_tab *t, const void *key, const char *base, cons
   cand = (char *)malloc(cap);
   if (cand == NULL) abort();
   (void)snprintf(cand, cap, "%s", base);
-  while (ir_raw_used(t, cand)) {
-    k++;
-    (void)snprintf(cand, cap, "%s.%d", base, k);
+  if ((en = ir_raw_used(t, cand)) != NULL) {
+    /* not from 1 each time: a table of 100,000 strings asks for 100,000 names of the same base */
+    k = en->last;
+    do (void)snprintf(cand, cap, "%s.%d", base, ++k);
+    while (ir_raw_used(t, cand) != NULL);
+    en->last = k;
   }
   en = ir_tab_push(t);
   en->key = key;
@@ -859,15 +872,21 @@ static void ir_nest_block(a_statement_ptr s, int d);
 /* The name a routine is defined, called and addressed under. A routine returning long double that is defined here is
    __nfcxx_ldr_<symbol>; one defined elsewhere is reached through the call thunk __nfcxx_x87c_<symbol>, which has the
    same trailing-pointer signature and calls the C-convention symbol. */
-/* An always_inline gnu_inline function with a C++ name: gcc's intrinsics (`_lzcnt_u32` of <immintrin.h>,
-   _Z10_lzcnt_u32j) only exist as these bodies, which gcc always inlines. Path B has no inliner, so one that an emitted body
+/* An always_inline gnu_inline function that is one of gcc's intrinsics (`_lzcnt_u32` of <immintrin.h>, _Z10_lzcnt_u32j in C++)
+   only exists as this body, which gcc always inlines. Path B has no inliner, so one that an emitted body
    refers to is emitted (weak) after the unit's own routines; the rest of <immintrin.h>, whose bodies only refer to one
-   another, is not. (An extern "C" one, such as glibc's _FORTIFY_SOURCE wrapper of read, has the library's definition
-   behind it and its body calls that one by the same name: it stays skipped.) */
+   another, is not. (One such as glibc's _FORTIFY_SOURCE wrapper of read has the library's definition
+   behind it and its body calls that one by the same name: it stays skipped.) In C and for extern "C" an intrinsic is told from those by
+   its name (`_mm_loadu_si128`) or by its header, one of the compiler's own (`vaddq_s8` of <arm_neon.h>). */
 static int ir_intr_only(a_routine_ptr r)
 {
-  return r->suppress_inline_body && r->definition_for_inlining_only && r->always_inline && r->source_corresp.name != NULL &&
-         strncmp(r->source_corresp.name, "_Z", 2) == 0;
+  const char *n = r->source_corresp.name, *fname = NULL, *full = NULL;
+  a_line_number line;
+  a_boolean at_end;
+  if (!r->suppress_inline_body || !r->definition_for_inlining_only || !r->always_inline || n == NULL) return 0;
+  if (strncmp(n, "_Z", 2) == 0 || strncmp(n, "_mm", 3) == 0) return 1;
+  if (conv_seq_to_file_and_line(r->source_corresp.decl_position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return 0;
+  return strstr(fname, "/gcc/") != NULL && strstr(fname, "/include/") != NULL;
 }
 static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
 static size_t ir_intr_n, ir_intr_cap;
@@ -883,6 +902,7 @@ static void ir_intr_want(a_routine_ptr r)
   ir_intr_q[ir_intr_n++] = r;
 }
 
+static const char *ir_vec_name(const char *n);
 static const char *ir_rout_name(a_routine_ptr r)
 {
   const char *n = ir_rout_sym(r);
@@ -898,6 +918,7 @@ static const char *ir_rout_name(a_routine_ptr r)
   }
   if (n != NULL && n[0] != '\0') {
     if (r->is_weak) ir_weak_decl(r);
+    n = ir_vec_name(n);
     if (ir_x87_ret_rout(r)) {
       if (r->function_def_number != NULL_function_def_number) return ir_fmt("__nfcxx_ldr_%s", n);
       ir_x87_note_extern(r, n);
@@ -3355,6 +3376,23 @@ static int ir_label_id(void *lbl)
   return ir_lad_n;
 }
 
+/* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
+{
+  unsigned long long size, exp, quiet;
+  if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
+  size = ir_size_of(t);
+  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  *bits = 0;
+  memcpy(bits, c->variant.float_value.bytes, (size_t)size);
+  exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+  quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if ((*bits & exp) != exp) return NULL;
+  if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
+  return size == 8 ? "unsigned_long" : "unsigned_int";
+}
+
 static ir_val ir_const_value(a_constant_ptr c, a_type_ptr t)
 {
   /* An integer constant of pointer type is a null pointer only when it is zero: (void *) 0x1000 is an address. */
@@ -3447,6 +3485,15 @@ static ir_val ir_constant(a_constant_ptr c, a_type_ptr t)
         return ir_x87_const(c, t);
       }
       ir_note(3, ck_float, 1);
+      {
+        unsigned long long bits;
+        const char *as = ir_nan_bits(c, t, &bits);
+        if (as != NULL) {
+          ir_val tmp = ir_temp(t);
+          ir_emit(ir_fmt("(store %s %s (const %s %llu))", as, tmp.s, as, bits));
+          return ir_mk_value(ir_let(ir_valtext(t), ir_fmt("(load %s %s)", ir_valtext(t), tmp.s)), t);
+        }
+      }
       return ir_const_value(c, t);
     case ck_address:
       return ir_address_const(c, t);
@@ -4509,6 +4556,13 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
       {
         /* `reinterpret_cast<unsigned&>(f)` (a float): the lvalue is the operand's, read as the adjusted type. */
         ir_val base = ir_lval(a0);
+        /* `static_cast<Fn&&>(f)` (std::move of a function), whose type is the decayed pointer by now: the value is the function's address, nothing is
+           read. `reinterpret_cast<Ptr&>(f)` does read. */
+        if (base.t != NULL && skip_typerefs(base.t)->kind == tk_routine && e->type != NULL && skip_typerefs(e->type)->kind == tk_pointer &&
+            skip_typerefs(skip_typerefs(e->type)->variant.pointer.type)->kind == tk_routine &&
+            (e->orig_lvalue_type == NULL || skip_typerefs(e->orig_lvalue_type)->kind == tk_routine)) {
+          return ir_mk_value(base.s, e->type);
+        }
         if (base.bf_unit == 0 && e->type != NULL && base.t != NULL && !ir_is_memval(base.t) && !ir_is_memval(e->type) &&
             strcmp(ir_valtext(base.t), ir_valtext(e->type)) != 0) {
           base = ir_mk_addr(base.s, e->type, base.vol);
@@ -4757,7 +4811,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
     return ir_mk_value(ir_let(ir_valtext(dst), ir_fmt("(iconv %s %s)", ir_valtext(dst), r)), dst);
   }
   if (ir_is_f16(dst)) { /* rounded once from the exact value; the helper returns the _Float16 of the C convention (SSE) */
-    return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), "to_f16", a.s), dst);
+    return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), ir_is_bf16(dst) ? "to_bf16" : "to_f16", a.s), dst);
   }
   if (ir_is_float(dst)) {
     return ir_mk_value(ir_fo_ret(a.t, ir_valtext(dst), ir_size_of(dst) == 4 ? "to_f32" : "to_f64", a.s), dst);
@@ -5262,7 +5316,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     if (xa != NULL && ir_is_f16(xa->type)) {
       ir_val xh = ir_rval(xa);
       ir_note(0, eok_call, 1);
-      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_fpclassify\" %s)", it, xh.s)), e->type);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_%s_fpclassify\" %s)", it, ir_is_bf16(xa->type) ? "bf16" : "f16", xh.s)), e->type);
       return 1;
     }
     if (xa != NULL && ir_is_float(xa->type) && ir_size_of(xa->type) <= 8) {
@@ -5285,7 +5339,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) {
       ir_val xs = ir_rval(a1);
       ir_note(0, eok_call, 1);
-      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_signbit\" %s)", it, xs.s)), e->type);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_%s_signbit\" %s)", it, ir_is_bf16(a1->type) ? "bf16" : "f16", xs.s)), e->type);
       return 1;
     }
     if (strcmp(name, "signbit") == 0) {
@@ -5311,7 +5365,7 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
         r = ir_o2("and", it, isnum, ir_o2("xor", it, ir_o2("or", it, plus, minus), ir_k(it, 1)));   /* finite */
         if (normal) {
           /* and |x| >= the smallest normal number: compared only when x is finite */
-          const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
+          const char *mn = ir_is_bf16(a1->type) ? "1.17549435082228750797e-38" : ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
           int d = ir_depth;
           char *finite = ir_let("bool", ir_fmt("(ne %s %s %s)", it, r, ir_k(it, 0)));
           r = ir_let(it, ir_k(it, 0));
@@ -8171,7 +8225,13 @@ static void ir_gi_scalar(unsigned long long off, a_constant_ptr c, a_type_ptr t)
   }
   if (c->kind == ck_integer || c->kind == ck_float) {
     ir_val v = ir_const_value(c, t);
+    unsigned long long bits;
+    const char *as = ir_nan_bits(c, t, &bits);
     ir_note(3, (int)c->kind, 1);
+    if (as != NULL) {
+      fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off, as, as, bits);
+      return;
+    }
     fprintf(nf_out, "\n    (scalar %llu %s %s)", off, ir_valtext(t), v.s);
     return;
   }
@@ -8432,6 +8492,12 @@ static void ir_global_print(a_variable_ptr var, const char *name)
     fprintf(nf_out, " %llu %llu", fam != 0 ? fam : ir_size_of(var->type), (unsigned long long)alignment_of_variable(var));
   }
   if (var->storage_class == sc_static) fputs(" (static)", nf_out);
+  /* The one definition that the program has: a specialization that is not inline. An explicit instantiation is weak, and stays when the unit
+     does not use it. */
+  else if (var->is_template_variable && (var->explicit_instantiation || (var->is_specialized && !var->is_constexpr)) && !var->is_inline && !var->is_weak &&
+           var->storage_class != sc_extern && !ir_force_weak) {
+    if (var->explicit_instantiation) fputs(" (weak attr)", nf_out);
+  }
   else if (var->comdat_group != NULL) fputs(" (weak)", nf_out); /* EDG: COMDAT, which c_gen_be.c writes as __weak__ */
   else if (var->is_weak || ir_force_weak) fputs(var->storage_class == sc_extern ? " (weak)" : " (weak attr)", nf_out); /* __attribute__((weak)): declaration / definition */
   if (ir_win64() && var->comdat_group != NULL && var->storage_class != sc_static && ir_var_is_rodata(var)) fputs(" (rodata)", nf_out);
@@ -10831,6 +10897,9 @@ static void ir_function(a_routine_ptr rout)
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
+  /* So is an explicit specialization that is not inline (template <> int h<int>(int) { ... }), whether this unit uses it or not */
+  else if (rout->is_template_function && rout->is_specialized && !rout->is_inline && !rout->is_constexpr && !rout->use_comdat &&
+           !rout->suppress_inline_body && !rout->is_weak && !ir_is_local_entity(rout)) ;
   /* one unit defines it, for the others; of an inline or template variable each unit that uses it does (weak, below) */
   else if (tls_var != NULL && tls_var->comdat_group == NULL && !tls_var->is_weak) ;
   /* Windows x64: libstdc++.a defines std::type_info::operator== as an ordinary symbol, which GNU ld rejects next to the COMDAT copy
@@ -10892,6 +10961,44 @@ static void ir_function(a_routine_ptr rout)
     int weak = rout->use_comdat || rout->suppress_inline_body || rout->is_weak;
     if (ir_a64_sig_scope(scope, fn_type, cls, sizeof cls - 1, &res))
       ir_a64_form("entry", ir_rout_sym(rout), rout->storage_class == sc_static ? "local" : weak ? "weak" : "global", a64_va ? ir_fmt("%s.", cls) : cls, res);
+  }
+}
+
+/* With -fno-exceptions the loops over an array of objects are the unit's own, not the C++ runtime's __cxa_vec_ctor and the others
+   (be/nfcxx_vec_rt.cpp): nothing can throw, and such a program may be linked without libstdc++. Device code has its own rules for
+   those names (scripts/pathb-spirv-emit.rb), and so do the borrow checker and the prover. */
+#include "nfcxx_vec_rt.h"
+static char ir_vec_used[sizeof ir_vec_rt / sizeof ir_vec_rt[0]];
+static const char *ir_vec_name(const char *n)
+{
+  size_t i;
+  if (strncmp(n, "__cxa_vec_", 10) != 0 || exceptions_enabled || ir_borrow || ir_proof || targ_sizeof_pointer != 8 || targ_sizeof_long != 8 ||
+      getenv("NFCXX_IR_DEVICE") != NULL) return n;
+  for (i = 0; i < sizeof ir_vec_rt / sizeof ir_vec_rt[0]; i++) {
+    if (strcmp(ir_vec_rt[i].name + 8, n + 6) != 0) continue;
+    ir_vec_used[i] = 1;
+    return ir_vec_rt[i].name;
+  }
+  return n;
+}
+/* The IR of those that the unit calls, and of those that they call. */
+static void ir_vec_routines(void)
+{
+  size_t i, j, n = sizeof ir_vec_rt / sizeof ir_vec_rt[0];
+  int more = 1;
+  while (more) {
+    more = 0;
+    for (i = 0; i < n; i++) {
+      if (ir_vec_used[i] != 1) continue;
+      ir_vec_used[i] = 2;
+      more = 1;
+      for (j = 0; j < n; j++)
+        if (!ir_vec_used[j] && strstr(ir_vec_rt[i].ir, ir_fmt("&\"%s\"", ir_vec_rt[j].name)) != NULL) ir_vec_used[j] = 1;
+      ir_buf_begin(&ir_out_funcs);
+      fputc('\n', nf_out);
+      fputs(ir_vec_rt[i].ir, nf_out);
+      ir_buf_end(&ir_out_funcs);
+    }
   }
 }
 
@@ -11170,6 +11277,7 @@ static void ir_print_module(void)
   { size_t i; for (i = 0; i < ir_intr_n; i++) ir_function(ir_intr_q[i]); }
   ir_intr_draining = 0;
   ir_intr_n = 0;
+  ir_vec_routines();
   /* GNU ifunc (__attribute__((ifunc("resolver")))): an IFUNC symbol whose value is what its resolver returns, as gcc
      emits it (.type NAME, @gnu_indirect_function). The routine has no body here (ir_function skips it). A resolver that
      this unit does not define is refused by name (an unsupported top-level form). */

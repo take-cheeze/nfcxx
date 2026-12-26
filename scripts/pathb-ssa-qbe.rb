@@ -163,16 +163,16 @@ module Qbe
   LOAD = { "bool" => "loadub", "char" => "loadsb", "signed_char" => "loadsb", "unsigned_char" => "loadub",
            "short" => "loadsh", "unsigned_short" => "loaduh", "int" => "loadsw", "unsigned_int" => "loaduw",
            "long" => "loadl", "long_long" => "loadl", "unsigned_long" => "loadl", "unsigned_long_long" => "loadl",
-           "float" => "loads", "double" => "loadd", "std::float16_t" => "loaduh" }.freeze
+           "float" => "loads", "double" => "loadd", "std::float16_t" => "loaduh", "std::bfloat16_t" => "loaduh" }.freeze
   STORE = { "bool" => "storeb", "char" => "storeb", "signed_char" => "storeb", "unsigned_char" => "storeb",
             "short" => "storeh", "unsigned_short" => "storeh", "int" => "storew", "unsigned_int" => "storew",
             "long" => "storel", "long_long" => "storel", "unsigned_long" => "storel", "unsigned_long_long" => "storel",
-            "float" => "stores", "double" => "stored", "std::float16_t" => "storeh" }.freeze
+            "float" => "stores", "double" => "stored", "std::float16_t" => "storeh", "std::bfloat16_t" => "storeh" }.freeze
   # The std:: float typedefs whose objects are emitted as their bit patterns (storage only): the byte count of each.
-  FLOAT_STORAGE = { "std::float16_t" => 2, "std::float32_t" => 4, "std::float64_t" => 8 }.freeze
+  FLOAT_STORAGE = { "std::float16_t" => 2, "std::bfloat16_t" => 2, "std::float32_t" => 4, "std::float64_t" => 8 }.freeze
   SIZE = { "bool" => 1, "char" => 1, "signed_char" => 1, "unsigned_char" => 1, "short" => 2, "unsigned_short" => 2,
            "int" => 4, "unsigned_int" => 4, "long" => 8, "long_long" => 8, "unsigned_long" => 8,
-           "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2 }.freeze
+           "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2, "std::bfloat16_t" => 2 }.freeze
   EXT = { "char" => "sb", "signed_char" => "sb", "unsigned_char" => "ub", "short" => "sh", "unsigned_short" => "uh" }.freeze
   PACKED = EXT.merge("bool" => "ub").freeze
   BIN = { "wadd" => "add", "wsub" => "sub", "wmul" => "mul", "and" => "and", "or" => "or", "xor" => "xor" }.freeze
@@ -250,8 +250,10 @@ module Qbe
   # operation is a call of a __nfcxx_f16_* helper of be/nfcxx_ldrt.c (libnfcxxld.a), which rounds to half after each
   # operation as gcc does. Only at a call, a parameter and a return does it become the C convention's: the low 16 bits of
   # an SSE register (QBE's s class, by `cast`; see f16_to_sse and f16_from_sse in Fn).
-  F16 = "std::float16_t"
-  def f16?(t) = unqual(t) == F16
+  # std::bfloat16_t (the first 16 bits of a float; GCC 16's <format> has it) is the same with __nfcxx_bf16_* helpers.
+  F16 = { "std::float16_t" => "f16", "std::bfloat16_t" => "bf16" }.freeze
+  def f16?(t) = F16.key?(unqual(t))
+  def f16_helper(t, name) = "$__nfcxx_#{F16.fetch(unqual(t))}_#{name}"
 
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
@@ -272,7 +274,7 @@ module Qbe
     return "l" if INT_L.include?(t)
     return "s" if t == "float"
     return "d" if t == "double"
-    return "w" if t == F16
+    return "w" if F16.key?(t)
 
     raise QbeUnsupported, "type #{sx(t)}"
   end
@@ -346,13 +348,15 @@ module Qbe
   # The IEEE binary16 pattern of a decimal float literal (`(const std::float16_t 2.71875)`): the value nearest to it in
   # half precision, ties to even. The literal's printed digits set the precision; the half value must agree with it to
   # within the last printed digit, else the literal is refused. Infinities and NaN are not literals of this emitter.
-  def half_bits(lit)
+  def half_bits(lit, type = "std::float16_t")
     text = (lit.is_a?(Array) && head(lit) == "const" ? lit[2] : lit).to_s
-    return 0x7e00 if Qbe.nan_text?(text) # the positive quiet NaN, as float_bits spells a NaN
+    brain = unqual(type) == "std::bfloat16_t"
+    bits, bias, inf = brain ? [7, 127, 0x7f80] : [10, 15, 0x7c00] # the bits of the significand, the exponent's bias, infinity
+    return inf | 1 << (bits - 1) if Qbe.nan_text?(text) # the positive quiet NaN, as float_bits spells a NaN
 
     v = Float(text)
     raise QbeUnsupported, "float16 literal #{text}" if v.nan?
-    return v.positive? ? 0x7c00 : 0xfc00 if v.infinite?
+    return v.positive? ? inf : inf | 0x8000 if v.infinite?
 
     sig = Qbe.sig_digits(text)
     sign = text.start_with?("-") ? 0x8000 : 0
@@ -362,30 +366,33 @@ module Qbe
     e = Math.log2(a).floor
     e -= 1 while a < 2.0**e
     e += 1 while a >= 2.0**(e + 1)
-    if e < -14
-      bits = sign | (a / 2.0**-24).round(half: :even)
+    if e < 1 - bias
+      pattern = sign | (a / 2.0**(1 - bias - bits)).round(half: :even)
     else
-      m = (a / 2.0**(e - 10)).round(half: :even)
-      if m == 2048
-        m = 1024
+      m = (a / 2.0**(e - bits)).round(half: :even)
+      if m == 2 << bits
+        m = 1 << bits
         e += 1
       end
-      raise QbeUnsupported, "float16 literal #{text} overflows" if e > 15
+      raise QbeUnsupported, "float16 literal #{text} overflows" if e > bias
 
-      bits = sign | ((e + 15) << 10) | (m - 1024)
+      pattern = sign | ((e + bias) << bits) | (m - (1 << bits))
     end
-    decoded = half_value(bits)
+    # (EDG keeps a std::bfloat16_t as a float, and a hexadecimal literal with a float's digits)
+    return pattern if brain
+
+    decoded = half_value(pattern, bits, bias)
     # The half value must print, to the literal's significant digits, as the literal does.
     same = format("%.#{sig - 1}e", decoded.abs) == format("%.#{sig - 1}e", a)
     raise QbeUnsupported, "float16 literal #{text} is not a half value" unless same
-    bits
+    pattern
   end
 
   # The bit pattern of a float literal of n bytes (2 binary16, 4 binary32, 8 binary64): nearest value, ties to even,
   # checked against the literal's printed significant digits as half_bits does. Refused where the literal is not that
   # precision.
-  def float_bits(lit, n)
-    return half_bits(lit) if n == 2
+  def float_bits(lit, n, type = "std::float16_t")
+    return half_bits(lit, type) if n == 2
 
     text = (lit.is_a?(Array) && head(lit) == "const" ? lit[2] : lit).to_s
     # NaN is written as text (`(const float NaN)`, the emitter's spelling); its bits are the positive quiet NaN, as
@@ -415,12 +422,12 @@ module Qbe
     bits
   end
 
-  # The value of a binary16 pattern (for the check in half_bits).
-  def half_value(bits)
-    sign = bits & 0x8000 != 0 ? -1.0 : 1.0
-    ebits = (bits >> 10) & 31
-    mant = bits & 1023
-    mag = ebits.zero? ? mant * 2.0**-24 : (1024 + mant) * 2.0**(ebits - 25)
+  # The value of a pattern of 1 sign bit, the exponent and `bits` bits of significand (for the check in half_bits).
+  def half_value(pattern, bits, bias)
+    sign = pattern & 0x8000 != 0 ? -1.0 : 1.0
+    ebits = (pattern & 0x7fff) >> bits
+    mant = pattern & ((1 << bits) - 1)
+    mag = ebits.zero? ? mant * 2.0**(1 - bias - bits) : ((1 << bits) + mant) * 2.0**(ebits - bias - bits)
     sign * mag
   end
 
@@ -540,7 +547,7 @@ module Qbe
         if (n = FLOAT_STORAGE[unqual(type)])
           # Storage only: the bit pattern of the literal, written as an integer of the same size (no arithmetic on it).
           letter = { 2 => "h", 4 => "w", 8 => "l" }.fetch(n)
-          items << [int_lit(off), n, "#{letter} #{Qbe.float_bits(v, n)}"]
+          items << [int_lit(off), n, "#{letter} #{Qbe.float_bits(v, n, type)}"]
           next
         end
         if (fsize = { "float" => 4, "double" => 8 }[unqual(type)])
@@ -689,6 +696,7 @@ module Qbe
       header
       allocs
       escape_slots if @facts.callees.any? { |raw, _| RETURNS_TWICE.key?(raw) }
+      drop_halted_edges
       plan_phis
       moved, late = late_increments
       @prof_pad_used = false
@@ -1765,6 +1773,23 @@ end
       end
     end
 
+    # A block with a trap or unreachable is cut there (emit), so the jump at its end is not written: no phi may name the block.
+    # `c ? x : (__builtin_trap(), 0)` has such a phi. A phi with no operand left is in a block that nothing reaches.
+    def drop_halted_edges
+      halted = {}
+      @blocks.each { |b| halted[b[1].to_s] = true if b.drop(2).any? { |it| it[0] == "trap" || it[0] == "unreachable" } }
+      return if halted.empty?
+
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          it = b[k]
+          b[k] = it[0, 3] + it.drop(3).reject { |pred, _| halted[pred.to_s] } if it[0] == "phi"
+          k += 1
+        end
+      end
+    end
+
     # Checks that need no emission: a switch's targets may not repeat where a phi reads them, and a phi operand that is an
     # expression is computed at the end of its predecessor, so the phi reads a temporary.
     def plan_phis
@@ -2254,7 +2279,7 @@ end
       when Array
         case head(x)
         when "const"
-          return Qbe.half_bits(x).to_s if Qbe.f16?(x[1])
+          return Qbe.half_bits(x, x[1]).to_s if Qbe.f16?(x[1])
           return Qbe.float_lit(x[1], x[2]) if float_type?(x[1])
 
           Qbe.wrap_lit(Qbe.int_lit(x[2]), x[1]).to_s
@@ -2277,6 +2302,8 @@ end
     def item_lines(item)
       case head(item)
       when "phi"
+        return @lines << "  #{reg(item[1])} =#{Qbe.cls(item[2])} copy 0" if item.size == 3 # no block jumps here
+
         pairs = item[3..].map do |pred, v|
           text = phi_computed?(v) ? reg(@phi_expr.fetch([@cur, pred.to_s, item[1]])) : op(v)
           "#{phi_placeholder(@cur, pred)} #{text}"
@@ -2578,21 +2605,21 @@ end
       when "cadd", "csub", "cmul", "cneg" then checked_arith_lines(dst, t, rv)
       when "fadd", "fsub", "fmul", "fdiv"
         if Qbe.f16?(t)
-          f16_call(dst, Qbe::FBIN[head(rv)], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, t, Qbe::FBIN[head(rv)], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
         else
           @lines << "  #{dst} =#{c} #{Qbe::FBIN[head(rv)]} #{op(rv[2])}, #{op(rv[3])}"
         end
       when "fneg" then @lines << (Qbe.f16?(t) ? "  #{dst} =w xor #{op(rv[2])}, 32768" : "  #{dst} =#{c} neg #{op(rv[2])}")
       when "eq", "ne", "lt.s", "lt.u", "le.s", "le.u"
         if Qbe.f16?(rv[1])
-          f16_call(dst, head(rv), ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, rv[1], head(rv), ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
         end
         oc = Qbe.cls(rv[1])
         @lines << "  #{dst} =w #{Qbe::CMP[head(rv)]}#{oc} #{op(rv[2])}, #{op(rv[3])}"
       when "lt.f", "le.f"
         if Qbe.f16?(rv[1])
-          f16_call(dst, head(rv)[0, 2], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, rv[1], head(rv)[0, 2], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
         end
         oc = Qbe.cls(rv[1])
@@ -3972,9 +3999,9 @@ end
       @lines << "  #{dst} =w and #{raw}, 65535"
     end
 
-    # A call of the helper __nfcxx_f16_NAME on the given typed operands (`w X`, `l X`, `d X`); the result is a w.
-    def f16_call(dst, name, args, rcls = "w")
-      @lines << "  #{dst} =#{rcls} call $__nfcxx_f16_#{name}(#{args.join(', ')})"
+    # A call of the helper NAME of the 16-bit type t on the given typed operands (`w X`, `l X`, `d X`); the result is a w.
+    def f16_call(dst, t, name, args)
+      @lines << "  #{dst} =w call #{Qbe.f16_helper(t, name)}(#{args.join(', ')})"
     end
 
     def arg_cls(a)
@@ -4014,7 +4041,7 @@ end
           @lines << "  #{wide} =l #{signed ? 'extsw' : 'extuw'} #{v}"
           v = wide
         end
-        f16_call(dst, signed ? "from_s64" : "from_u64", ["l #{v}"])
+        f16_call(dst, t, signed ? "from_s64" : "from_u64", ["l #{v}"])
         return
       end
       raise QbeUnsupported, "integer to float of a float" if float_type?(src)
@@ -4032,15 +4059,19 @@ end
 
       if Qbe.f16?(t) || Qbe.f16?(src)
         v = op(x)
-        if Qbe.f16?(src) && Qbe.f16?(t)
+        if src == t
           @lines << "  #{dst} =w copy #{v}"
+        elsif Qbe.f16?(src) && Qbe.f16?(t) # (_Float16 and std::bfloat16_t: exact in double)
+          d = fresh
+          @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
+          f16_call(dst, t, "from_f64", ["d #{d}"])
         elsif Qbe.f16?(src) # exact in double, then to the target
           if t == "float"
             d = fresh
-            @lines << "  #{d} =d call $__nfcxx_f16_to_f64(w #{v})"
+            @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
             @lines << "  #{dst} =s truncd #{d}"
           else
-            @lines << "  #{dst} =d call $__nfcxx_f16_to_f64(w #{v})"
+            @lines << "  #{dst} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
           end
         else # to half from double (a float is widened first: exact)
           if src == "float"
@@ -4048,7 +4079,7 @@ end
             @lines << "  #{d} =d exts #{v}"
             v = d
           end
-          f16_call(dst, "from_f64", ["d #{v}"])
+          f16_call(dst, t, "from_f64", ["d #{v}"])
         end
         return
       end
@@ -4076,7 +4107,7 @@ end
       if Qbe.f16?(src)
         # Exact in double: the checks and the conversion are those of a double.
         d = fresh
-        @lines << "  #{d} =d call $__nfcxx_f16_to_f64(w #{xv})"
+        @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{xv})"
         xv = d
         src = "double"
       end
@@ -4226,6 +4257,37 @@ end
   ASM_NOREG = %w[imm sym msym].freeze
   ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
 
+  # An x86 template with the text of the AT&T dialect: `{att|intel}` is its first alternative, as gcc has it without -masm=intel.
+  # `%{`, `%|` and `%}` are the characters themselves.
+  def self.asm_dialect(tpl)
+    return tpl unless tpl.include?("{") || tpl.include?("|") || tpl.include?("}")
+
+    out = +""
+    alternative = nil # the number of the alternative inside braces
+    i = 0
+    while i < tpl.size
+      c = tpl[i]
+      if c == "%" && i + 1 < tpl.size
+        out << (["{", "|", "}"].include?(tpl[i + 1]) ? tpl[i + 1] : tpl[i, 2]) if alternative.nil? || alternative.zero?
+        i += 2
+        next
+      end
+      if c == "{" && alternative.nil?
+        alternative = 0
+      elsif c == "|" && alternative
+        alternative += 1
+      elsif c == "}" && alternative
+        alternative = nil
+      elsif alternative.nil? || alternative.zero?
+        out << c
+      end
+      i += 1
+    end
+    raise QbeUnsupported, "asm: an unterminated {" if alternative
+
+    out
+  end
+
   # An operand's text in the template: letter is the modifier (b w k q c P n a, or empty).
   def self.asm_operand_text(o, reg, letter)
     case o[:kind]
@@ -4298,7 +4360,7 @@ end
   end
 
   def self.asm_block32(hex, ops, clobbers = [], labels = [])
-    tpl = [hex].pack("H*")
+    tpl = asm_dialect([hex].pack("H*"))
     raise QbeUnsupported, "asm: a template that names %ebp" if tpl.include?("%ebp") || tpl.include?("%bp")
     regs = Array.new(ops.size)
     used = {}
@@ -4584,7 +4646,7 @@ end
   # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
   # has its address.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
-    tpl = [hex].pack("H*")
+    tpl = asm_dialect([hex].pack("H*"))
     codes = ops.map { |o| o[:code] }
     regs = Array.new(ops.size)
     used = {}

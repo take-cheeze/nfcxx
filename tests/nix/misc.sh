@@ -60,7 +60,7 @@ ia=$(nix build --no-link --print-out-paths -f c.nix b 2>err)
 echo content > file; ca=$(nix store add file 2>err); flat=$(nix store add-file file 2>err)
 nix key generate-secret --key-name k > sec; nix key convert-secret-to-public < sec > pub
 nix copy --to "file://$d/web?secret-key=$d/sec&compression=none" $ia $ca $flat 2>err
-python3 -u -m http.server --bind 127.0.0.1 --directory web 0 > log 2>/dev/null & server=$!
+: > log; python3 -u -m http.server --bind 127.0.0.1 --directory web 0 > log 2>/dev/null & server=$!
 until u=http://127.0.0.1:$(sed -n 's/.* port \([0-9]*\) .*/\1/p' log); [ "$u" != http://127.0.0.1: ]; do sleep 0.05; done
 other=$d/other
 c() {   # ARGUMENTS EXPRESSION [FLAGS...]: fetchClosure in an empty store; X stands for the call

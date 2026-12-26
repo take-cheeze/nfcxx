@@ -6,7 +6,7 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
       pkgsOf = system: nixpkgs.legacyPackages.${system}.extend self.overlays.default;
     in

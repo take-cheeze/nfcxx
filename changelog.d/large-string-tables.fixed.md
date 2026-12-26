@@ -1,0 +1,1 @@
+- A table of many string literals compiles in time that grows with its size: 100,000 strings take seconds in the front end, not minutes (double-conversion's tests).

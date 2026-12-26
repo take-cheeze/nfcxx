@@ -3,7 +3,10 @@
     "(antt|astrogen|bc2cpp|beambc|c64|ci|cil|cross|csky|discourse|elvm|fetch|gc7000|gen|ggml|hexagon|lean|libclang|macos|mcu|snes|veryl|world)-.*",
     "(monomir|mrbbc|mruby|mrustc|nfcast|nix|ocaml|onnx|php|setup|spirv|swift|sycl|wasm|wgsl|zig)-.*",
     "(onnx|tinygrad|veryl)_.*|bc2cpp|mrb\\.rb|build-libclang.*|cpp-feature-.*|llvm-to-.*|qbe-as-(check|fuzz)\\.rb",
-    "nfcxx-(nix|mrbbc-).*",
+    "nfcxx-(nix|mrbbc|k1om\\.rb|cuda-live|cu-records|emit-hip|ast-dump|csky|cosmo\\.rb).*|nfcxx-cuda|ci",
+    "pathb-(function-cache|asm-store|object-cache|read-memo|jit)\\.rb|nfcc-hs-record\\.rb|emit-c-inline\\.rb",
+    "(cuda-cub|cuda-driver-shim|cosmo-libc|k1om-cc|win-predef|ptxas-occupancy)\\.rb|oneapi-env\\.sh|onnxsim|uopgen|k1om-bin",
+    "(eval_unit_scope|selfhost-cpfe|egraph-prune|nfcc-pathb-measure|pathb-inline-sweep|pathb-c-split)\\.rb",
     "pathb-(bento|borrowck|c-emit|cil|dump-wasm|eir|hexagon|hvx|ircount|proof|spirv|veryl|wasm|wgsl).*"
   ],
   "lib": [
@@ -12,6 +15,7 @@
     "csky",
     "cuda",
     "elvm",
+    "eval",
     "ffi",
     "hip",
     "libclang-edg",
@@ -19,6 +23,10 @@
     "sqlcache",
     "sycl",
     "sycl-ggml",
-    "uop"
+    "uop",
+    "vulkan"
+  ],
+  "tools": [
+    "cuda-rewrite"
   ]
 }
