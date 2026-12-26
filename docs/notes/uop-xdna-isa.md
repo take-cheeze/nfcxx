@@ -1,9 +1,10 @@
-# A timing model of the AIE2P core
+# A timing model of the AIE2P core and a scheduler on it
 
 `scripts/uopgen/targets/xdna_isa.rb` says when a schedule of machine code for the NPU's compute tile (XDNA2, AIE2P) is
 legal. It is the first piece of generating that code without AMD's compiler (Peano, an LLVM fork): the model that a
-scheduler of our own needs, and a checker that replays the compiler's code through it. There is no assembler or scheduler
-yet; the kernels of `tools/xdna-llm` are still compiled by Peano.
+scheduler of our own needs, and a checker that replays the compiler's code through it. On it stands a scheduler
+(`xdna_sched.rb`) that makes the element-wise kernels of `tools/xdna-llm` (`xdna_map_asm.rb`). Peano still assembles them,
+and still compiles the other kernels.
 
 ## The core
 
@@ -71,14 +72,63 @@ are near a lock, all of the stack), and that nothing is in flight at a return.
 
 Removing a padding word from a compiled program is noticed in 12 of 42 cases by the unit and loop rules alone.
 
+## The scheduler
+
+`XdnaSched::Region` takes straight-line code as assembler text on virtual registers, each part written once, in program
+order; `schedule` gives every operation a cycle and every virtual register a real one. It is a list scheduler that goes
+from the last word back, and allocates registers on the way with exact lifetimes: a register is taken from the cycle its
+value lands to the last read, so another value may still be in it while the operation that overwrites it is under way.
+It tries several priorities (longest chain, sooner for operations that only give registers back, a window around the
+program's order for when registers are short) with seeded noise and keeps the shortest; the result is the same every time.
+
+`Schedule#check` replays a schedule over several rounds of the loop and compares which write every read sees with the
+program's. This is what the checker of compiled code above cannot know.
+
+`XdnaMapAsm.kernel(expr, name)` turns an expression's op list (`xdna_map.rb`) into one hardware loop of 64 values a round.
+What does not fit the 5 accumulators and 12 vectors goes to the stack. `xdna_chain.rb` puts the kernels in the plan's
+`maps.h` as `asm`; an expression that cannot be scheduled keeps its C++ kernel, and `XDNA_MAPS=cc` keeps all of them.
+Loops too short for the hardware loop's 112 bytes (a single `min`) are such, and kernels that need more stack than the
+planner counts for the C++ one: IRON adds up the stack of compiled functions only and does not see an `asm` one's.
+
+On the device, one core, 256 values, cycles with the call:
+
+| | C++ by Peano | scheduled | |
+|---|---|---|---|
+| `silu(a) * b` | 5475 | 1607 | 3.4x |
+| `gelu_tanh(a) * b` | 6137 | 1863 | 3.3x |
+| `silu` | 5307 | 1539 | 3.4x |
+| `gelu` | 7125 | 1731 | 4.1x |
+| `tanh` | 5583 | 1679 | 3.3x |
+| `sigmoid` | 5083 | 1475 | 3.4x |
+| `exp` | 3205 | 870 | 3.7x |
+| `a / b` | 1305 | 667 | 2.0x |
+| `relu` | 366 | 165 | 2.2x |
+| `a * b` | 370 | 187 | 2.0x |
+
+The results have the same bits in all 655,360 values of each (normal ones of six scales, and zeros of both signs, tiny
+and huge ones). So have 80 random expressions of up to three levels, but for the bits of a NaN in one. Much of the gain is not the order of the operations but that the C++ calls a function for each multiply-add
+of 64 values and takes `abs` and `1/x` lane by lane; for a single such multiply-add the scheduler's 35 cycles are about
+Peano's.
+
+The element-wise part is a small share of a launch: PLaMo 3's middle layer went from 1.11 to 1.07 ms with 16 rows and
+from 1.32 to 1.23 ms with 32 (medians of three runs, other programs running), with equal bits. Gemma 3 270M and
+Qwen3-0.6B give the same perplexity as before.
+
+Two things the device showed: its sum of -0 and -0 is +0, and `vge` against 0 puts -0 below 0.
+
 ## Tests
 
 `tests/uop/xdna/run_isa.sh`: the tables, the reading of operations, gaps and clashes on known cases, one core program of
-PLaMo 3 as Peano scheduled it (`isa_core.dis`, 2,467 words) which must pass, and changes to it that must not. It needs
-neither the NPU nor Peano.
+PLaMo 3 as Peano scheduled it (`isa_core.dis`, 2,467 words) which must pass, and changes to it that must not.
+
+`tests/uop/xdna/run_sched.sh`: small regions; the operations of seven kernels run on numbers against `xdna_map.rb`'s
+interpreter; the replay of their schedules, and of ones with an operation a cycle early, most of which it must refuse (the
+others had room); the finished words through the timing model's checker.
+
+Neither needs the NPU nor Peano.
 
 ## Next
 
-A scheduler for the straight-line loop bodies of the generated element-wise kernels (`xdna_map.rb`), checked by
-comparing which write every read sees with the op list's; then an assembler for the 87 mnemonics the kernels use (the
-tables' source has the encodings too), and the probe on the device.
+Overlapping the rounds of a loop (modulo scheduling: SwiGLU takes 384 cycles a round and its longest chain is 274, so one
+round at a time leaves little more), the matmul's and the norm's kernels, and an assembler (the tables' source has the
+encodings too).
