@@ -188,6 +188,10 @@ for b in pathb gcc; do for n in nfcxx nfcc; do
   out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -w -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
   if [ -z "$out" ] && [ -s "$tmp/warn.o" ]; then ok "$n ($b): -w gives no warnings"; else bad "$n ($b): -w gives no warnings" "$out"; fi
 done; done
+# an error message is one line, as GCC's: checks of build systems and tests look for its text (not eccp's: its command is EDG's own)
+printf 'static_assert(sizeof(int) == 1, "a message that is longer than the eighty columns of a terminal, all of it on the same line");\n' > "$tmp/src/long.cpp"
+out=$(env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none "$nfcxx" -c "$tmp/src/long.cpp" -o "$tmp/long.o" 2>&1)
+if grep -q 'long.cpp.*static assertion failed.*a message that is longer .* on the same line' <<<"$out"; then ok "an error message is not wrapped"; else bad "an error message is not wrapped" "$out"; fi
 for b in "" gcc; do
 check "-x c++-header makes X.gch and its dependency file (${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
 done

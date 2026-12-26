@@ -44,10 +44,10 @@ volatile int one = 1;
 int main() {
   int argc = one;
   const char *s = "text";
-  unsigned long n = argc + 0x100000003UL;
+  unsigned long n = argc + (unsigned long)0x100000003ULL;
   const char *t = s;
   put(s, n);
-  if (t != s || n != argc + 0x100000003UL || errors) return 1;
+  if (t != s || n != argc + (unsigned long)0x100000003ULL || errors) return 1;
   int a[5] = {1, 0, 2, 3, 0}, b[3] = {0, -7, 1}, seen = 9;
   if (scan(a, 5, &seen) != 106 || seen != 1) return 2;
   if (scan(b, 3, &seen) != 7) return 3;

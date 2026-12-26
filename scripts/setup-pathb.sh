@@ -885,6 +885,35 @@ static void update_param_depth_and_default_args(
   /*coverity[var_deref_model]*/
   complete_template_decl(decl_info->template_decl, decl_info->parameters);
   if (update_nesting_depths && orig_nesting_depth != 0 &&~, 1]], patched: true)
+edit.call("overload.c", [
+  # f(x) in a template being substituted only in part (explicit arguments), x of a type decltype(e) that is known although e has
+  # a parameter in it (range-v3): the argument has that type. A parameter deduced as the decltype would be "dependent" in the
+  # default arguments, and enable_if<sizeof(T) > 0> the primary template
+  ["static a_boolean deduce_one_parameter(\n",
+   %q~static a_type_ptr nfcxx_known_type(a_type_ptr type)
+/*
+Return type, or the type that it is where it is a decltype of an expression with template parameters in it and a type without.
+*/
+{
+  a_type_ptr  tp = type;
+
+  while (tp->kind == (a_type_kind)tk_typeref) {
+    if (tp->variant.typeref.is_dependent_type_operator) {
+      if (is_template_dependent_type(tp->variant.typeref.type)) {
+        break;
+      }  /* if */
+      type = make_qualified_type(tp->variant.typeref.type,
+                                 get_type_qualifiers(type));
+    }  /* if */
+    tp = tp->variant.typeref.type;
+  }  /* while */
+  return type;
+}  /* nfcxx_known_type */
+
+
+static a_boolean deduce_one_parameter(
+~, 1],
+  ["      arg_type = operand->type;\n", "      arg_type = nfcxx_known_type(operand->type);\n", 1]])
 edit.call("il_to_str.c", [
   [/^void form_a_template_arg\(/, "#{pretty}extern \"C\" { int nfcxx_gcc_text; }\n\
 static a_boolean is_enum_constant_equivalent(a_constant_ptr constant, a_constant_ptr *equiv_constant);\n\
