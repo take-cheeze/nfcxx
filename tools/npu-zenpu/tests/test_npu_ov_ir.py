@@ -230,10 +230,10 @@ def test_weights_are_laid_out_after_pruning():
 
 
 def test_unsupported_operator_is_reported():
-    with pytest.raises(NotImplementedError, match="LRN"):
+    with pytest.raises(NotImplementedError, match="NonZero.*the data decides"):
         ov_ir.to_ir(
             _model(
-                "g (float[1, 4, 2, 2] x) => (float[1, 4, 2, 2] y) { y = LRN<size = 3>(x) }"
+                "g (float[1, 4, 2, 2] x) => (int64[4, n] y) { y = NonZero(x) }"
             )
         )
 

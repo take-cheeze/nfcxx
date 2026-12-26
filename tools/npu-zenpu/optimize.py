@@ -22,6 +22,7 @@ import onnx
 from onnx import helper as h
 from onnx import numpy_helper, shape_inference
 
+import lower
 import ov_ir
 
 BINARY = ("Add", "Sub", "Mul", "Div", "Pow", "Max", "Min")
@@ -39,8 +40,13 @@ KERNEL = 8  # the largest averaging window worth using
 class Graph:
     """A simplified model's nodes, constants and shapes, with the edits the passes need."""
 
-    def __init__(self, model):
-        self.model = ov_ir.simplify(model)
+    def __init__(self, model, dims=None):
+        self.model = ov_ir.simplify(model, dims)
+        if any(o.version < 13 for o in self.model.opset_import if o.domain in ("", "ai.onnx")):  # int8 weights with a scale
+            try:                                                                                # a channel came with 13
+                self.model = ov_ir.simplify(lower.current(self.model, 13, 13))
+            except RuntimeError:  # onnx's converter does not know every operator
+                pass
         self.opset = next(o.version for o in self.model.opset_import if o.domain in ("", "ai.onnx"))
         self.consts = {i.name: numpy_helper.to_array(i) for i in self.g.initializer if i.data_type not in (21, 22)}
         self.packed = [i for i in self.g.initializer if i.data_type in (21, 22)]
@@ -361,8 +367,21 @@ def layout(g):
     return g
 
 
-def norms(g, channels=None):
-    """LayerNorm between the two Transposes of a map as operators of the DPU. `channels`: the widths to rewrite."""
+def scale_of(peak, limit=100):
+    """The power of two that brings a `peak` under `limit`, 1 at most: the squares of values above 256 overflow in fp16
+    (EdgeNeXt has a LayerNorm of 1151), and those below 0.01 vanish, so no one scale does for all."""
+    return 1.0 if not peak > limit else 2.0 ** np.floor(np.log2(limit / peak))
+
+
+def squared(g):
+    """The tensors that `norms` and `reductions` square."""
+    return sorted({n.input[0] for n in g.nodes if n.op_type in ("LayerNormalization", "ReduceL2") and n.input[0] not in g.consts
+                   and len(g.shapes[n.input[0]]) == 4})
+
+
+def norms(g, channels=None, scales={}):
+    """LayerNorm between the two Transposes of a map as operators of the DPU. `channels`: the widths to rewrite; `scales`
+    {input: factor} for inputs whose squares fp16 does not hold."""
     def rule(n, op):
         if n.op_type != "Transpose" or list(ov_ir.attrs_of(n).get("perm", [])) != TO_NCHW:
             return False
@@ -378,9 +397,11 @@ def norms(g, channels=None):
         if (c > NORM_CHANNELS if channels is None else c not in channels) or hh * ww == 1:
             return False
         f = np.float32
-        d = op("Conv", [before.input[0], g.const((np.eye(c) - 1 / c).astype(f)[:, :, None, None], "center")])
+        s = scales.get(norm.input[0], 1.0)  # the quotient is the same
+        eps = a.get("epsilon", 1e-5) if s == 1 else max(a.get("epsilon", 1e-5) * s ** 2, 6.2e-5)
+        d = op("Conv", [before.input[0], g.const((s * (np.eye(c) - 1 / c)).astype(f)[:, :, None, None], "center")])
         v = op("Conv", [op("Mul", [d, d]), g.const(np.full((1, c, 1, 1), 1 / c, f), "mean")])
-        v = op("Div", [g.const(f(1)), op("Sqrt", [op("Add", [v, g.const(f(a.get("epsilon", 1e-5)))])])])
+        v = op("Div", [g.const(f(1)), op("Sqrt", [op("Add", [v, g.const(f(eps))])])])
         v = op("Conv", [v, g.const(np.ones((c, 1, 1, 1), f), "ones")])
         y = op("Mul", [d, v])
         for kind, name in zip(("Mul", "Add"), norm.input[1:]):
@@ -405,7 +426,7 @@ def windows(n):
     return out
 
 
-def reductions(g):
+def reductions(g, scales={}):
     """ReduceL2 over a map's pixels: sqrt of strided depthwise averages of the squares, times sqrt(pixels)."""
     def rule(n, op):
         if n.op_type != "ReduceL2":
@@ -419,10 +440,11 @@ def reductions(g):
         if rows is None or cols is None or shape[2] * shape[3] == 1:
             return False
         size = max(len(rows), len(cols))
-        y, c = op("Mul", [x, x]), shape[1]
+        s, c = scales.get(x, 1.0), shape[1]
+        y = op("Mul", [x if s == 1 else op("Mul", [x, g.const(np.float32(s ** 2))]), x])
         for r, k in zip(rows + [1] * (size - len(rows)), cols + [1] * (size - len(cols))):
             y = op("Conv", [y, g.const(np.full((c, 1, r, k), 1 / (r * k), np.float32), "average")], group=c, strides=[r, k])
-        op("Mul", [op("Sqrt", [y]), g.const(np.float32(np.sqrt(shape[2] * shape[3])))], n.output[0])
+        op("Mul", [op("Sqrt", [y]), g.const(np.float32(np.sqrt(shape[2] * shape[3]) / s))], n.output[0])
         return True
 
     g.replace(rule)
@@ -437,6 +459,8 @@ def int8_weights(g, smallest=4096):
     """Weights of `smallest` values or more in int8, symmetric, one scale an output channel. A depthwise convolution's stay as
     they are unless its input is quantized: they gain nothing alone."""
     done = {}
+    if g.opset < 13:
+        return g
 
     def rule(n, op):
         if n.op_type not in ("Conv", "MatMul", "Gemm") or n.input[1] not in g.consts or made(n.input[1]):
@@ -587,12 +611,15 @@ def rebias(g, shifts):
     return g
 
 
-def rewrite(model, channels=None):
-    """The Graph after the rewrites that need neither data nor measurements."""
-    g = Graph(model)
+def rewrite(model, channels=None, dims=None, scales=None):
+    """The Graph after the rewrites that need no measurements on the device. `scales(graph, tensors)` gives {tensor: factor}
+    for the tensors that get squared; without it they are squared as they are."""
+    g = Graph(model, dims)
     rows(g)
     gelu(g)
     layout(g)
-    norms(g, channels)
-    reductions(g)
+    names = squared(g)
+    found = scales(g, names) if scales and names else {}
+    norms(g, channels, found)
+    reductions(g, found)
     return g
