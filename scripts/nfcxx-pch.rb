@@ -37,7 +37,9 @@ module NfcxxPch
   # runs driver (a command) on the planned arguments; returns the status
   def run(driver, plan)
     args, out = plan
-    system(*driver, *args)
+    # Path B's front end where it is built: eccp (NFCXX_BACKEND=gcc, the default on macOS) takes no source named X.hxx
+    cpfe = File.join(__dir__, "..", "build", "pathb", "cmake", "bin", "cpfe")
+    system(File.executable?(cpfe) ? { "NFCXX_BACKEND" => "pathb" } : {}, *driver, *args)
     status = $?.exitstatus || 128 + $?.termsig
     File.write(out, TEXT) if status.zero?
     status

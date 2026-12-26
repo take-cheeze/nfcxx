@@ -157,7 +157,12 @@ done
 nfcc=$root/nfcc
 for cc in "$nfcxx" "$nfcc"; do
   n=${cc##*/}
-  "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && ok "$n --version names the GNU host compiler" || bad "$n --version" "no Free Software Foundation"
+  # (macOS's g++ is clang, and is not named as a GNU one)
+  if g++ --version 2>&1 | grep -q 'Free Software Foundation'; then
+    "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && ok "$n --version names the GNU host compiler" || bad "$n --version" "no Free Software Foundation"
+  else
+    "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && bad "$n --version" "a GNU compiler named that is not there" || ok "$n --version names no GNU compiler"
+  fi
   [ "$("$cc" -dumpmachine 2>&1)" = "$(g++ -dumpmachine)" ] && ok "$n -dumpmachine" || bad "$n -dumpmachine" "$("$cc" -dumpmachine 2>&1 | head -1)"
   [ "$("$cc" -print-file-name=libc.so.6 2>&1)" = "$(g++ -print-file-name=libc.so.6)" ] && ok "$n -print-file-name" || bad "$n -print-file-name" "differs"
   "$cc" -Wl,--version 2>&1 | grep -qi 'ld\|gold\|linker' && ok "$n -Wl,--version" || bad "$n -Wl,--version" "no linker's name"
@@ -172,7 +177,9 @@ done
 # A precompiled header (scripts/nfcxx-pch.rb), as CMake's target_precompile_headers makes and uses it
 printf '#ifndef PRE\n#define PRE 5\n#endif\ninline int pre(void) { return PRE; }\n' > "$tmp/src/pre.hxx"
 printf 'int main() { return pre() - 5; }\n' > "$tmp/src/usepre.cpp"
-check "-x c++-header makes X.gch and its dependency file" sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
+for b in "" gcc; do
+check "-x c++-header makes X.gch and its dependency file (${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
+done
 check "a source with -include X, X.gch there" sh -c '"$0" -Winvalid-pch -include "$1/src/pre.hxx" "$1/src/usepre.cpp" -o "$1/usepre" && "$1/usepre"' "$nfcxx" "$tmp"
 printf 'int broken(\n' > "$tmp/src/badpre.hxx"
 if "$nfcxx" -x c++-header "$tmp/src/badpre.hxx" -o "$tmp/src/badpre.hxx.gch" > /dev/null 2>&1; then bad "an error in a precompiled header" "accepted"; else ok "an error in a precompiled header"; fi
