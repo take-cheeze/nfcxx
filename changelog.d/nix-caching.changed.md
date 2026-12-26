@@ -1,0 +1,1 @@
+- `nfcxxStdenv` uses `nfcxxHost`, and the Nix package is built in parts, so that a change in nfcxx rebuilds far less (`docs/notes/nix-package.md`, "Caching").

@@ -1096,6 +1096,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string bytes = std::to_string(g_value_bytes), w = wty();
           sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
                   << " (static) (init (zero 0 " << bytes << ")))\n";
+          if (g_compact) {  // (the runtime reads the cell)
+            c.line("(eval (call void &\"mrbbc_fstr_ic\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                   num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))");
+            break;
+          }
           const std::string cp = c.fresh(), cv = c.fresh(), nz = c.fresh(), rp = c.fresh();
           c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
           c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
@@ -1578,7 +1583,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           emit_ary_set_flt(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), fu->second, done);
           unboxed.erase(fu);
         }
-        if (ary_index_plain(sh, "[]=")) {
+        if (ary_index_plain(sh, "[]=") && !g_compact) {
           if (done.empty()) done = done_label(c);
           emit_ary_set(c, sh, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
@@ -1766,11 +1771,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + " %3 %5 (const long " +
                  num(sh.depth.at(&irep) - 1) + ")))");
-          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(x[0]) + " (const long " + num(sh.depth.at(&irep) - 1) + ")))");
+          if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(x[0]) + " (const long " + num(sh.depth.at(&irep) - 1) + ")))");
         } else {
           c.line("(eval (call void &\"mrbbc_block\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + "))");
-          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
+          if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
         }
         if (lam_arity) {
           const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
@@ -2165,6 +2170,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && (kernel_fallback_name(name) || native_format))) return false;
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
+          if (compact_sends() && n != 15 && k != 15) {  // COMPACT: the lookup and the call; no method is the builtin's branch
+            emit_send_ic(c, id, 0, 0, false, 0, name, c.reg(x[0]), ca, n, k, blk);
+            const std::string u = c.fresh(), none = c.fresh();
+            c.line("(let " + u + " bool (eq int " + id + " (const int " + num(kSendIcUnwind) + ")))");
+            c.line("(if " + u + " (then");
+            if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            else if (!(c.kind == Kind::Main && !sh.top_return)) emit_unwind_exit(c, "(const bool 1)");
+            c.line("))");
+            c.line("(let " + none + " bool (eq int " + id + " (const int -1)))");
+            c.line("(if " + none + " (then");
+            return true;
+          }
           if (g_no_ic) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
                    sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
@@ -2273,8 +2290,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
           break;
         }
+        // closed_world_prelude.rb's switch to CRuby's UTF-8 Strings (characters, not bytes)
+        if (name == "__utf8_strings" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
+          c.line("(eval (call void &\"mrbbc_utf8_strings\"))");
+          break;
+        }
         // closed_world_prelude.rb's syscalls (mrbbc_sock) and thread switches (mrbbc_thread), with self's vector
-        if ((name == "__mrbbc_sock" || name == "__mrbbc_thread") && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+        if ((name == "__mrbbc_sock" || name == "__mrbbc_thread" || name == "__mrbbc_normalize") && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
           const CallArgs ca = emit_call_args(c, "sockargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
           c.line("(eval (call void &\"" + name.substr(2) + "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);
@@ -4896,6 +4918,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
   c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
            !iter_open_frame(c, irep, iter_sites);
+  c.owns = c.heap;
   if (!c.heap && !c.open_frame && kind != Kind::Class && iter_open_below(sh, irep)) c.open_frame = true;  // (map frames of blocks)
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
@@ -5140,6 +5163,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   for (Ctx *rc : {reg1.ctx.get(), reg2.ctx.get(), reg3.ctx.get()}) {
     rc->given = c.given;
     rc->kdict = c.kdict;
+    rc->owns = c.owns;  // (a closure made in a region owns the function's heap frame, as one made outside it)
   }
   std::vector<Region *> regions;  // the regions of this irep, in pc order
   // nested mode: one region per catch; its parent is the smallest region containing it (none: the function), and its depth the
@@ -5160,6 +5184,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
+      r->ctx->owns = c.owns;
       owned.push_back(std::move(r));
     }
     for (auto &r : owned) {
@@ -5224,6 +5249,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
+      r->ctx->owns = c.owns;
       xs.push_back(r.get());
       owned.push_back(std::move(r));
     }

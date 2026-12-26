@@ -51,6 +51,13 @@ void options(cg::Options &o) {
 #endif
 }
 
+// Where the temporaries of block B are defined, after instructions were put into it.
+void defs(cg::Fn &f, int32_t b) {
+  std::vector<cg::Ins> &v = f.blk[b].ins;
+  for (size_t n = 0; n < v.size(); n++)
+    if (cg::Ref t = v[n].to; t > 0 && v[n].op != cg::Nop) f.tmp[t].blk = b, f.tmp[t].ins = (int32_t)n;
+}
+
 // ---- thread-local data: its address is a call's result (tls.cpp), one per variable, where all uses are after it
 
 void thread_locals(cg::Module &m, cg::Fn &f) {
@@ -111,9 +118,203 @@ void thread_locals(cg::Module &m, cg::Fn &f) {
     i[1].op = Add, i[1].cls = L, i[1].to = to, i[1].a = base, i[1].b = f.number(k.v);
     std::vector<Ins> &v = f.blk[at].ins;
     v.insert(v.begin(), i, i + (k.v ? 2 : 1));
-    for (size_t n = 0; n < v.size(); n++)
-      if (Ref t = v[n].to; t > 0 && v[n].op != Nop) f.tmp[t].blk = at, f.tmp[t].ins = (int32_t)n;
+    defs(f, at);
     f.leaf = false;
+  }
+}
+
+// ---- the profile (pathb_jit_profile): a function counts down its entries and the ends of its loops, and remembers what its indirect calls called
+
+// The function's record is data of the unit, `__pathb_jit_prof.NAME`: the count, the context's profile (the loader has its address), the number of
+// sites, a spare word, and two words a site: the last callee and how many times it was not the one before. RECORDS gets its IL.
+//
+// The entry block begins with
+//     count = count - 1; if (count <= 0) __pathb_jit_hot(record)
+// behind its allocs, which have to stay there. The call is in a block of its own, so the block is cut in two. With cfg.loops a block that
+// jumps back (to one that is on the way to it from the entry: each loop has such a jump) ends with count = count - 1.
+void profile(cg::Module &m, cg::Fn &f, const Config &cfg, std::string &records) {
+  using namespace cg;
+  const std::string name = f.name[0] == '"' ? "\"__pathb_jit_prof." + f.name.substr(1) : "__pathb_jit_prof." + f.name;
+  Con rec;
+  rec.sym = m.sym(name);
+  auto field = [&](int64_t off) {
+    Con c = rec;
+    c.v = off;
+    return f.addcon(c);
+  };
+  auto ins = [&](std::vector<Ins> &v, uint8_t op, uint8_t cls, Ref a, Ref b) {
+    Ins i;
+    i.op = op, i.cls = cls, i.a = a, i.b = b, i.size = op == Load || op == Store ? 8 : 0;
+    if (op != Store) i.to = f.newtmp(cls);
+    v.push_back(i);
+    return i.to;
+  };
+  // the sites: the first of the function's calls of a temporary
+  int64_t sites = 0;
+  for (size_t at = 0, n = f.blk.size(); at < n && cfg.sites; at++) {
+    std::vector<Ins> v;
+    for (const Ins &i : f.blk[at].ins) {
+      if (i.op == Call && i.a > 0 && sites < MaxSites) {
+        const Ref was = field(32 + 16 * sites), changes = field(40 + 16 * sites);
+        sites++;
+        const Ref old = ins(v, Load, L, was, 0), ne = ins(v, Cmp, L, old, i.a);
+        v.back().cc = CcNE, v.back().acls = L;
+        const Ref n0 = ins(v, Load, L, changes, 0), n1 = ins(v, Add, L, n0, ne);
+        ins(v, Store, L, n1, changes);
+        ins(v, Store, L, i.a, was);
+      }
+      v.push_back(i);
+    }
+    if (v.size() != f.blk[at].ins.size()) f.blk[at].ins = std::move(v), defs(f, (int32_t)at);
+  }
+  // the ends of loops: the count only, as a call there would have every value of the loop live across it
+  const size_t n = f.blk.size();
+  std::vector<char> state(n, 0), back(n, 0);   // state: 1 on the way from the entry to here, 2 done
+  if (cfg.loops) {
+    std::vector<std::pair<int32_t, std::vector<int32_t>>> way;
+    auto enter = [&](int32_t at) {
+      state[(size_t)at] = 1;
+      way.emplace_back(at, std::vector<int32_t>());
+      f.blk[at].succs([&](int32_t to) { way.back().second.push_back(to); });
+    };
+    enter(0);
+    while (!way.empty()) {
+      if (way.back().second.empty()) {
+        state[(size_t)way.back().first] = 2;
+        way.pop_back();
+        continue;
+      }
+      const int32_t to = way.back().second.back();
+      way.back().second.pop_back();
+      if (state[(size_t)to] == 1) back[(size_t)way.back().first] = 1;
+      else if (!state[(size_t)to]) enter(to);
+    }
+  }
+  bool plain = true;
+  for (const Param &q : f.params) plain = plain && q.cls <= D && f.tmp[q.r].cls == q.cls;   // (not: a vector; a temporary that is a w and an l)
+  // In a function with loops the count is a temporary from the entry on, which a loop's end takes one from and a return writes back: the count in
+  // memory would be a load and a store that each round waits for (a loop of five instructions took four times as long). What the function's
+  // calls and other threads count meanwhile is lost then; the count only has to run out some time.
+  Ref count = 0;
+  if (plain && std::find(back.begin(), back.end(), 1) != back.end()) count = f.newtmp(L), f.again.push_back(count);
+  for (size_t at = 0; at < n; at++) {
+    Blk &b = f.blk[at];
+    std::vector<Ins> v;
+    if (back[at] && count) {
+      Ins i;
+      i.op = Sub, i.cls = L, i.to = count, i.a = count, i.b = f.number(1);
+      v.push_back(i);
+    } else if (back[at]) {
+      const Ref c0 = ins(v, Load, L, field(0), 0), c1 = ins(v, Sub, L, c0, f.number(1));
+      ins(v, Store, L, c1, field(0));
+    } else if (b.jt == Jret && count)
+      ins(v, Store, L, count, field(0));
+    if (v.empty()) continue;
+    // (a call that a landing pad may follow stays the last one, and so does one that the return may make a jump of)
+    b.ins.insert(b.ins.end() - ((b.eh >= 0 || b.jt == Jret) && !b.ins.empty() && b.ins.back().op == Call), v.begin(), v.end());
+    defs(f, (int32_t)at);
+  }
+  // The entry. The parameters are put into the frame for the call and read again behind it, so that none of them needs a register that a
+  // call keeps.
+  if (plain) {
+    const int32_t hot = (int32_t)n, then = hot + 1;
+    f.blk.resize(n + 2);
+    Blk &b = f.blk[0], &h = f.blk[hot], &r = f.blk[then];
+    size_t k = 0;
+    while (k < b.ins.size() && b.ins[k].op == Alloc) k++;
+    r.ins.assign(b.ins.begin() + (long)k, b.ins.end());
+    b.ins.resize(k);
+    r.jt = b.jt, r.jarg = b.jarg, r.loc = b.loc, r.s1 = b.s1, r.s2 = b.s2, r.tab = std::move(b.tab), r.eh = b.eh;
+    for (Blk &x : f.blk)
+      for (Phi &ph : x.phi)
+        for (int32_t &from : ph.blk)
+          if (from == 0) from = then;
+    // A parameter arrives under another name: the function's own name of it is defined here, and again behind the call.
+    std::vector<Ref> own;
+    for (Param &q : f.params) {
+      own.push_back(q.r);
+      q.r = f.newtmp(f.tmp[q.r].cls);
+      f.tmp[q.r].blk = 0;
+      if (std::find(f.again.begin(), f.again.end(), own.back()) == f.again.end()) f.again.push_back(own.back());
+    }
+    Ref area = 0;
+    if (!f.params.empty()) {
+      area = ins(b.ins, Alloc, L, f.number(8 * (int64_t)f.params.size()), 0);
+      b.ins.back().size = 8;
+    }
+    const Ref c0 = ins(b.ins, Load, L, field(0), 0), c1 = ins(b.ins, Sub, L, c0, f.number(1));
+    ins(b.ins, Store, L, c1, field(0));
+    const Ref more = ins(b.ins, Cmp, W, c1, f.number(0));
+    b.ins.back().cc = CcG, b.ins.back().acls = L;
+    if (count) {
+      Ins i;
+      i.op = Copy, i.cls = L, i.to = count, i.a = c1;
+      b.ins.push_back(i);
+    }
+    for (size_t q = 0; q < own.size(); q++) {
+      Ins i;
+      i.op = Copy, i.cls = f.tmp[own[q]].cls, i.to = own[q], i.a = f.params[q].r;
+      b.ins.push_back(i);
+    }
+    b.jt = Jnz, b.jarg = more, b.s1 = then, b.s2 = hot, b.tab.clear(), b.eh = -1;
+    std::vector<Ref> place;
+    for (size_t q = 0; q < f.params.size(); q++) {
+      const uint8_t c = f.tmp[f.params[q].r].cls;
+      place.push_back(q ? ins(h.ins, Add, L, area, f.number(8 * (int64_t)q)) : area);
+      ins(h.ins, Store, c, f.params[q].r, place[q]);
+      h.ins.back().size = c == W || c == S ? 4 : 8;
+    }
+    CallInfo ci;
+    ci.eh = EhNever;
+    ci.args.push_back({L, -1, field(0)});
+    if (area) ci.args.push_back({L, -1, area});   // (its address is known outside, so the optimizer leaves the stores and loads)
+    Con fn;
+    fn.sym = m.sym("__pathb_jit_hot");
+    fn.ext = true;
+    Ins call;
+    call.op = Call, call.cls = W, call.a = f.addcon(fn), call.aux = (int32_t)f.calls.size();
+    f.calls.push_back(std::move(ci));
+    h.ins.push_back(call);
+    for (size_t q = 0; q < f.params.size(); q++) {
+      const uint8_t c = f.tmp[f.params[q].r].cls;
+      Ins i;
+      i.op = Load, i.cls = c, i.to = own[q], i.a = place[q], i.size = c == W || c == S ? 4 : 8;
+      h.ins.push_back(i);
+    }
+    if (count) {
+      Ins i;
+      i.op = Load, i.cls = L, i.size = 8, i.to = count, i.a = field(0);
+      h.ins.push_back(i);
+    }
+    h.jt = Jjmp, h.s1 = then, h.cold = true;
+    f.leaf = false;
+    defs(f, 0), defs(f, hot), defs(f, then);
+  }
+  records += "data $" + name + " = align 8 { l " + std::to_string(cfg.profile) + ", l $__pathb_jit_profile, l " + std::to_string(sites) + ", l 0";
+  if (sites) records += ", z " + std::to_string(16 * sites);
+  records += " }\n";
+}
+
+// ---- calls of the unit's functions that have a slot (pathb_jit_slots): the call reads the slot, which saves the stub's jump
+
+void slot_calls(cg::Module &m, cg::Fn &f, const std::unordered_set<std::string_view> &exported) {
+  using namespace cg;
+  for (size_t at = 0; at < f.blk.size(); at++) {
+    Blk &b = f.blk[at];
+    const size_t before = b.ins.size();
+    for (size_t k = 0; k < b.ins.size(); k++) {
+      if (b.ins[k].op != Call || b.ins[k].a >= 0) continue;
+      const Con c = f.con[~b.ins[k].a];
+      if (c.sym < 0 || c.v || c.thread || !exported.count(m.syms[(size_t)c.sym])) continue;
+      const std::string s = m.syms[(size_t)c.sym];
+      Con slot;
+      slot.sym = m.sym(s[0] == '"' ? "\"__pathb_jit_slot." + s.substr(1) : "__pathb_jit_slot." + s);
+      Ins l;
+      l.op = Load, l.cls = L, l.size = 8, l.to = f.newtmp(L), l.a = f.addcon(slot), l.loc = b.ins[k].loc;
+      b.ins[k].a = l.to;
+      b.ins.insert(b.ins.begin() + (long)k++, l);
+    }
+    if (b.ins.size() != before) defs(f, (int32_t)at);
   }
 }
 
@@ -188,6 +389,8 @@ struct Item {
 struct Scan {
   std::vector<Item> items;
   std::unordered_set<std::string_view> names;   // of what is defined
+  std::unordered_set<std::string_view> exported;   // of those the exported functions
+  std::unordered_map<std::string_view, size_t> functions;   // where in items each function is
 };
 void scan(std::string_view t, Scan &s) {
   const char *p = t.data(), *const e = p + t.size();
@@ -217,6 +420,8 @@ void scan(std::string_view t, Scan &s) {
     if (p >= e) return;
     const char *at = p;
     Item::Kind k = Item::Common;
+    bool exported = false;
+    std::string_view function;
     for (;;) {
       blanks();
       if (p < e && *p == '"') {   // a section's name or flags
@@ -226,7 +431,10 @@ void scan(std::string_view t, Scan &s) {
       std::string_view w = word();
       if (w == "function") k = Item::Function;
       else if (w == "data") k = Item::Data;
-      else if (w == "export" || w == "thread" || w == "common" || w == "section") continue;
+      else if (w == "export") {
+        exported = true;
+        continue;
+      } else if (w == "thread" || w == "common" || w == "section") continue;
       else if (w == "dbgfile") {
         blanks();
         if (p < e) quoted();
@@ -242,6 +450,8 @@ void scan(std::string_view t, Scan &s) {
           if (p < e && *p == '"') quoted();
           else word();
           s.names.insert({b, (size_t)(p - b)});
+          if (exported && k == Item::Function) s.exported.insert({b, (size_t)(p - b)});
+          if (k == Item::Function) function = {b, (size_t)(p - b)};
         }
         if (k == Item::Function) {   // its last line begins with }
           // (memchr: the C library's memmem takes several times as long for two bytes)
@@ -265,6 +475,7 @@ void scan(std::string_view t, Scan &s) {
       }
       break;
     }
+    if (!function.empty()) s.functions.emplace(function, s.items.size());
     s.items.push_back({k, {at, (size_t)(p - at)}});
   }
 }
@@ -276,34 +487,39 @@ struct Part {
   Object o;
 };
 
-void make(const Unit &u, const Scan &s, Part &p) {
+// The way of a unit's functions to an object: the passes, the assembly and the assembler.
+struct Maker {
+  const Unit &u;
   cg::Module m;
   cg::Input in;
   cg::Pool pool;
-  std::string code, out;
+  std::string code, out, records;
   std::vector<std::string> refs;
-  std::vector<char> known;   // by symbol: 1 of the unit, 2 not
   int labels = 0;
   bool vectors = false;
-  options(m.opt);
-  code.reserve(1 << 16);
+  size_t functions = 0;
   // Each stage goes over a batch of functions before the next one starts: the processor's caches keep a stage's code (it is a tenth faster).
-  constexpr size_t Batch = 48;
+  static constexpr size_t Batch = 48;
   struct One {
     const char *at;
     cg::Fn f;
     cg::MFn mf;
   };
   std::vector<One> b;
-  b.reserve(Batch + 1);   // (an MFn has the address of its Fn)
-  auto each = [&](auto stage) {
+
+  explicit Maker(const Unit &unit) : u(unit) {
+    options(m.opt);
+    code.reserve(1 << 16);
+    b.reserve(Batch + 1);   // (an MFn has the address of its Fn)
+  }
+  template <class F> void each(F stage) {
     for (One &x : b) try {
         stage(x);
       } catch (const cg::Error &e) {
         throw Failed(place(u, e.at ? e.at : x.at) + "$" + x.f.name + ": " + e.why);
       }
-  };
-  auto finish = [&] {
+  }
+  void finish() {
     each([&](One &x) {
       cg::build_cfg(x.f);
       cg::make_ssa(x.f);
@@ -317,43 +533,177 @@ void make(const Unit &u, const Scan &s, Part &p) {
       cg::allocate(x.mf);
     });
     each([&](One &x) { cg::emit(m, x.mf, code, labels, refs); });
-    p.functions += b.size();
+    functions += b.size();
     b.clear();
-  };
-  for (size_t k = 0; k < p.to; k++) {
-    if (k < p.from && s.items[k].kind != Item::Common) continue;
-    in.text = s.items[k].text;
-    in.at = 0;
+  }
+  void add(const char *at, cg::Fn &&f) {
+    b.push_back({at, std::move(f), {}});
+    if (b.size() >= Batch) finish();
+  }
+  // The next function of the item TEXT, if there is one. Its data goes to the assembly.
+  bool next(std::string_view text, bool first, cg::Fn &f) {
+    if (first) in.text = text, in.at = 0;
     try {
-      for (cg::Fn f; cg::next_function(m, in, out, f);) {
-        // What the unit does not define may be anywhere: its address is in a slot.
-        known.resize(m.syms.size());
-        for (cg::Con &x : f.con) {
-          if (x.sym < 0) continue;
-          char &is = known[(size_t)x.sym];
-          if (!is) is = s.names.count(m.syms[(size_t)x.sym]) ? 1 : 2;
-          x.ext = is == 2;
-        }
-        b.push_back({in.fn, std::move(f), {}});
-        if (b.size() >= Batch) finish();
-      }
+      return cg::next_function(m, in, out, f);
     } catch (const cg::Error &e) {
       throw Failed(place(u, e.at ? e.at : in.text.data()) + e.why);
     }
   }
-  finish();
-  cg::emit_pool(pool, code, m.opt);
-  std::string head;
-  if (vectors) head = ".option arch, +v\n";
-  for (size_t k = 0; k < in.files.size() && !m.opt.plain; k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
-  for (const std::string &r : refs) cg::emit_ref(r, code, m.opt);
-  if (!head.empty()) out.insert(0, head);
-  out += code;
-  code = std::string();
+  std::string object() {
+    finish();
+    if (!records.empty()) {   // (data only: its assembly goes to OUT)
+      cg::Input more;
+      more.text = records;
+      try {
+        for (cg::Fn f; cg::next_function(m, more, out, f);) {}
+      } catch (const cg::Error &e) {
+        throw Failed(u.name + ": the profile's records: " + e.why);
+      }
+    }
+    cg::emit_pool(pool, code, m.opt);
+    std::string head;
+    if (vectors) head = ".option arch, +v\n";
+    for (size_t k = 0; k < in.files.size() && !m.opt.plain; k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
+    for (const std::string &r : refs) cg::emit_ref(r, code, m.opt);
+    if (!head.empty()) out.insert(0, head);
+    out += code;
+    code = std::string();
+    if (const char *d = getenv("PATHB_JIT_DUMP"); d && *d) fprintf(stderr, "%s", out.c_str());
+    return elf_of(assemble(out, u.name, false));
+  }
+};
+
+void make(const Unit &u, const Scan &s, Part &p, const Config &cfg) {
+  Maker k(u);
+  std::vector<char> known;   // by symbol: 1 of the unit, 2 not
+  for (size_t n = 0; n < p.to; n++) {
+    if (n < p.from && s.items[n].kind != Item::Common) continue;
+    bool first = true;
+    for (cg::Fn f; k.next(s.items[n].text, first, f); first = false) {
+      // What the unit does not define may be anywhere: its address is in a slot. With cfg.slots an exported function of the unit is like that:
+      // its address is its stub's (load.cpp), which also a jump of a tail call has to go to (the assembler binds a jump to a name of its section).
+      known.resize(k.m.syms.size());
+      for (cg::Con &x : f.con) {
+        if (x.sym < 0) continue;
+        char &is = known[(size_t)x.sym];
+        if (!is) is = !s.names.count(k.m.syms[(size_t)x.sym]) || (cfg.slots && s.exported.count(k.m.syms[(size_t)x.sym])) ? 2 : 1;
+        x.ext = is == 2;
+      }
+      if (cfg.profile) profile(k.m, f, cfg, k.records);
+      if (cfg.slotcalls) slot_calls(k.m, f, s.exported);
+      k.add(k.in.fn, std::move(f));
+    }
+  }
   p.o.unit = p.unit;
-  if (const char *d = getenv("PATHB_JIT_DUMP"); d && *d) fprintf(stderr, "%s", out.c_str());
-  p.o.elf = elf_of(assemble(out, u.name, false));
+  p.o.elf = k.object();
+  p.functions = k.functions;
 }
+
+}  // namespace
+
+// ---- a function again, with what ran (pathb_jit_tier; inline.cpp has the two changes)
+
+Object tier(const Unit &u, Tier &t, const Config &cfg) {
+  Scan s;
+  scan(u.text, s);
+  Maker k(u);
+  for (const Item &i : s.items)
+    if (i.kind == Item::Common) {
+      bool first = true;
+      for (cg::Fn none; k.next(i.text, first, none); first = false) {}
+    }
+  // A function of the unit by the name that its symbol has, or as the IL spells it.
+  auto item = [&](const std::string &name) {
+    auto it = s.functions.find(name);
+    if (it == s.functions.end()) it = s.functions.find("\"" + name + "\"");
+    return it;
+  };
+  // Everything that the function names is another unit's here: the loader finds it in the function's unit first.
+  auto read = [&](size_t at, cg::Fn &f) {
+    if (!k.next(s.items[at].text, true, f)) return false;
+    for (cg::Con &x : f.con) x.ext = x.sym >= 0;
+    return true;
+  };
+  const auto self = item(t.function);
+  cg::Fn hot;
+  if (self == s.functions.end() || !read(self->second, hot) || !hot.exported) throw Failed(u.name + ": no exported function " + t.function);
+  const cg::Fn first = hot;
+  const bool selfok = inline_callee(k.m, first) && inline_size(first) <= t.size;
+  std::unordered_map<size_t, std::unique_ptr<cg::Fn>> read_;   // by item; null: not one to inline
+  auto symbol = [](const std::string &n) { return n.size() > 1 && n[0] == '"' ? n.substr(1, n.size() - 2) : n; };
+  auto callee = [&](size_t at) -> const cg::Fn * {
+    if (at == self->second) return selfok ? &first : nullptr;
+    auto [it, fresh] = read_.emplace(at, nullptr);
+    if (fresh) {
+      auto f = std::make_unique<cg::Fn>();
+      // (an exported function may have got other code since, or be one that another unit's definition stands for)
+      if (read(at, *f) && (!f->exported || t.current.count(symbol(f->name))) && inline_callee(k.m, *f) && inline_size(*f) <= t.size) it->second = std::move(f);
+    }
+    return it->second.get();
+  };
+  size_t grown = 0;
+  const size_t most = 16 * t.size;
+  auto put = [&](int32_t b, size_t n, size_t at, const cg::Fn &c, std::vector<std::pair<int32_t, int32_t>> *made) {
+    int32_t from = 0, to = 0;
+    if (grown + inline_size(c) > most || !inline_call(hot, b, n, c, &from, &to)) return false;
+    grown += inline_size(c);
+    t.calls++;
+    if (c.exported && at != self->second) {
+      std::string name = symbol(c.name);
+      if (std::find(t.inlined.begin(), t.inlined.end(), name) == t.inlined.end()) t.inlined.push_back(std::move(name));
+    }
+    if (made) made->emplace_back(from, to);
+    return true;
+  };
+  // the calls of a temporary that the profile saw one callee of, in the profile's order; the last first, as a change leaves what is before it
+  struct Site {
+    int32_t b;
+    size_t n, at;
+  };
+  std::vector<Site> sites;
+  for (size_t b = 0, n = 0; b < hot.blk.size(); b++)
+    for (size_t i = 0; i < hot.blk[b].ins.size(); i++)
+      if (hot.blk[b].ins[i].op == cg::Call && hot.blk[b].ins[i].a > 0 && n < (size_t)MaxSites) {
+        if (n < t.sites.size() && !t.sites[n].empty())
+          if (const auto it = item(t.sites[n]); it != s.functions.end() && callee(it->second)) sites.push_back({(int32_t)b, i, it->second});
+        n++;
+      }
+  for (size_t x = sites.size(); x-- > 0;) {
+    const cg::Fn &c = *callee(sites[x].at);
+    cg::Con target;
+    target.sym = k.m.sym(c.name), target.ext = true;
+    const cg::Ref r = hot.addcon(target);
+    // (first whether the call passes what the callee takes: a test with the same call behind it gains nothing)
+    cg::Fn probe = hot;
+    if (grown + inline_size(c) > most || !inline_call(probe, sites[x].b, sites[x].n, c, nullptr, nullptr)) continue;
+    const int32_t direct = guard_call(hot, sites[x].b, sites[x].n, r);
+    if (direct >= 0 && put(direct, 0, sites[x].at, c, nullptr)) t.guards++, t.calls--;
+  }
+  // the calls of the unit's functions, and then those in what that brought
+  std::vector<std::pair<int32_t, int32_t>> where{{0, (int32_t)hot.blk.size()}}, next;
+  for (int depth = 0; depth < 2; depth++) {
+    sites.clear();
+    for (const auto &w : where)
+      for (int32_t b = w.first; b < w.second; b++)
+        for (size_t i = 0; i < hot.blk[(size_t)b].ins.size(); i++) {
+          const cg::Ins &x = hot.blk[(size_t)b].ins[i];
+          if (x.op != cg::Call || x.a >= 0 || hot.con[(size_t)~x.a].sym < 0 || hot.con[(size_t)~x.a].v) continue;
+          if (const auto it = s.functions.find(k.m.syms[(size_t)hot.con[(size_t)~x.a].sym]); it != s.functions.end() && callee(it->second))
+            sites.push_back({b, i, it->second});
+        }
+    next.clear();
+    for (size_t x = sites.size(); x-- > 0;) put(sites[x].b, sites[x].n, sites[x].at, *callee(sites[x].at), &next);
+    where.swap(next);
+  }
+  redefine(hot);
+  if (cfg.slotcalls) slot_calls(k.m, hot, s.exported);
+  k.add(s.items[self->second].text.data(), std::move(hot));
+  Object o;
+  o.elf = k.object();
+  return o;
+}
+
+namespace {
 
 int processors() {
 #if defined __APPLE__
@@ -366,7 +716,7 @@ int processors() {
 
 }  // namespace
 
-std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions) {
+std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg) {
   constexpr size_t least = 12 << 10;   // bytes of IL, below which another thread costs more than it saves
   std::vector<Scan> scans(units.size());
   std::vector<Part> parts;
@@ -396,7 +746,7 @@ std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int 
   auto run = [&]() {
     cg::Heap heap;
     for (size_t k; (k = next.fetch_add(1)) < parts.size();) try {
-        make(units[parts[k].unit], scans[parts[k].unit], parts[k]);
+        make(units[parts[k].unit], scans[parts[k].unit], parts[k], cfg);
       } catch (...) {
         std::lock_guard<std::mutex> g(lock);
         if (k < which) which = k, failed = std::current_exception();

@@ -42,8 +42,9 @@ code that Path B compiles.
 
 ## The package
 
-`nix/package.nix` builds both EDG front ends and the C++ tools (`qbe-as`, `pathb-cg`, `cuda-rewrite`, `weak-symbols`) in place, in
-`$out/share/nfcxx`, because the front ends hold the paths of their tables. It takes about five minutes on four cores.
+`nix/package.nix` puts together the driver's files and three derivations of `nix/stages.nix`: the two EDG front ends and the C++ tools (`qbe-as`,
+`pathb-cg`, `cuda-rewrite`, `weak-symbols`). Those take about four minutes on four cores, the rest 17 seconds. They are built in place, in
+`$out/share/nfcxx`, because the front ends hold the paths of their tables.
 
 - **Sources.** A flake's source has no submodules, and EDG's has gigabytes of tests, so `nix/pins.json` has the revisions of `3rd/edg` (a
   sparse checkout) and SoftFloat with their hashes. After a submodule moved: `ruby scripts/nix-pins.rb`, which reads the checkouts
@@ -51,6 +52,32 @@ code that Path B compiles.
   `setup-pathb.sh` say so when `3rd/edg` is at another one.
 - **Not in it:** the driver's compiled helpers (their scripts run under Ruby), and the tools of CUDA, SYCL, freestanding targets and `nfcxx nix`. A
   command that needs one says that it cannot be built.
+
+### Caching
+
+Nix builds a derivation again when anything that it is made from has changed, whether the result would differ or not. That the output is the same to the
+bit does not help by itself: what counts is how few files each derivation is made from. Of the 298 commits on main from 2026-12-19 to 12-26, these changed:
+
+| Derivation | As one package | Now |
+| --- | ---: | ---: |
+| EDG's front end | 61% | 2% |
+| Path B's front end | 61% | 10% |
+| the C++ tools | 61% | 6% |
+| `nfcxx` (17 s) | 61% | 61% |
+| `nfcxxHost`, and with it every package of `nfcxxStdenv` | 61% | 31% |
+
+`nfcxxStdenv` uses `nfcxxHost`, the package without the scripts and libraries of other targets and languages (the lists in
+`nix/other-targets.json`). A file that no list has is in it, so a new script is at worst built with too often. `tests/driver-nix-host` compiles with only
+those files, without Nix, for the case that the driver begins to use one that a list has. `tests/nix-package/caching.sh` edits files and compares the
+derivations.
+
+What is left is the compiler itself: after a change in `scripts/pathb-ssa.rb` every object could be another one, and Nix compiles all of them again. For
+a change in a package's own sources there is `nfcxxIncremental` (`docs/notes/nix-incremental.md`).
+
+The driver's own `--cache` finds an object by the hash of what it is compiled from, but it needs a directory that builds share, which Nix's
+sandbox does not have (`extra-sandbox-paths` would give it one, and make the build depend on it). It has all of `scripts/` in its key too.
+
+To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3://`, `ssh://`) and `substituters`. CI does so for the front ends and tools (130 MB with what they refer to).
 
 `nix/checks.nix` has packages of nixpkgs that are built with `nfcxxStdenv` and run their own tests: `nix flake check`.
 They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb) and C with autotools (expat). Known not to build:

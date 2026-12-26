@@ -2,7 +2,9 @@
 // same values and compares.
 #include <cuda_runtime.h>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 constexpr unsigned N = 4096;
@@ -53,6 +55,12 @@ __global__ void look_up_changed(Table t, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   t.base[i % t.count] += i;
   if (i < n) t.out[i] = (int)t.base[i % t.count] + t.step[i % 3] + t.tag[i % 6];
+}
+
+// A Float64 square root, to the nearest value at both ends of the range too (Vulkan promises a float's precision).
+__global__ void roots(const double *in, double *out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  out[i] = sqrt(in[i]);
 }
 
 // Work for some milliseconds, and a word for the host to watch.
@@ -147,12 +155,44 @@ int main() {
     }
   }
   {
+    std::vector<double> in(N);
+    unsigned long long s = 1;
+    for (unsigned i = 0; i < N; i++) {   // every exponent, from the subnormals to infinity
+      s = s * 6364136223846793005ull + 1442695040888963407ull;
+      const unsigned long long bits = ((unsigned long long)(i % 2048) << 52) | (s >> 12);
+      std::memcpy(&in[i], &bits, 8);
+    }
+    in[0] = 0.0; in[1] = -1.0; in[2] = 4.0; in[3] = 1e-320;
+    double *o = up(std::vector<double>(N));
+    roots<<<N / 256, 256>>>(up(in), o);
+    const auto r = down(o, N);
+    wrong = 0;
+    for (unsigned i = 0; i < N; i++) wrong += !(r[i] == std::sqrt(in[i]) || (r[i] != r[i] && !(in[i] >= 0.0)));
+    check("Float64 square roots", wrong);
+  }
+  {
     int *p = up(std::vector<int>(64));
     const cudaError_t e = from_host((const void *)put, p, 7), none = from_host((const void *)main, p, 1);
     wrong = (e != cudaSuccess) + (none != cudaErrorInvalidDeviceFunction);
     cudaGetLastError();
     for (int x : down(p, 64)) wrong += x != 7;
     check("a launch from plain C++", wrong);
+  }
+  {
+    int *p = up(std::vector<int>(8)), local = 0;
+    char *host = nullptr;
+    void *word = nullptr;
+    cudaHostAlloc((void **)&host, 64, cudaHostAllocMapped);
+    cudaHostGetDevicePointer(&word, host, 0);
+    cudaPointerAttributes d, h, m, u;
+    wrong = cudaPointerGetAttributes(&d, p + 3) || cudaPointerGetAttributes(&h, host + 5) || cudaPointerGetAttributes(&m, word) || cudaPointerGetAttributes(&u, &local);
+    wrong += d.type != cudaMemoryTypeDevice || d.devicePointer != p + 3 || d.hostPointer;
+    wrong += h.type != cudaMemoryTypeHost || h.hostPointer != host + 5 || h.devicePointer != (char *)word + 5 || m.hostPointer != host;
+    wrong += u.type != cudaMemoryTypeUnregistered;
+    const char *name = nfcxx_vk_kernel_name((const void *)put);
+    wrong += !name || !std::strstr(name, "put") || nfcxx_vk_kernel_name(&local) != nullptr;
+    cudaGetLastError();
+    check("what a pointer is", wrong);
   }
   {
     // Launches made while the device is busy start without another call of the program (they waited for one).

@@ -94,13 +94,101 @@ static std::int64_t value_word(const Value& v) {
   return w;
 }
 
-bool entry_ok(const Frame& f, const Code& c) {
+// The entry guard of one version of a loop's code, in two parts: the kinds of the live-ins, and the rest (the depth, the bindings of
+// the math functions).
+static bool kinds_ok(const Frame& f, const Code& c) {
   for (std::size_t k = 0; k < c.in_slots.size(); ++k) {
     std::size_t r = static_cast<std::size_t>(c.in_regs[k]);
     auto want = c.reg_tab[r] ? T_TAB : c.reg_float[r] ? T_FLT : T_INT;
     if (f.base[c.in_slots[k]].t != want) return false;
   }
   return true;
+}
+static bool rest_ok(const Frame& f, const Code& c) {
+  if (c.native_ops && f.S->depth >= f.S->max_depth) return false;
+  for (const Code::MathGuard& g : c.math_guards) {
+    Value v;
+    if (g.kind == 2) {
+      const Value& sv = f.base[g.idx];
+      if (g.cell && sv.t != T_CELL) return false;
+      v = g.cell ? static_cast<Cell*>(sv.o)->v : sv;
+    } else if (g.kind == 0) {
+      if (g.idx < 0 || static_cast<std::uint32_t>(g.idx) >= f.cl->nup || !f.cl->up[g.idx]) return false;
+      v = f.cl->up[g.idx]->v;
+    } else {
+      v = f.S->globals->get_str(g.name);
+      if (g.kind == 3) {
+        if (v.t != T_TAB) return false;
+        v = v.tab()->get_str(g.field);
+      }
+    }
+    if (native_math_op(v) != g.op) return false;
+  }
+  return true;
+}
+static bool guard_ok(const Frame& f, const Code& c) { return kinds_ok(f, c) && rest_ok(f, c); }
+
+// Whether the elements the code reads into locals are of the kind it reads them as, as far as the first element of each table (the
+// first vararg) says: the test the code was made by (Gen::peek_kind). Not part of the guard: an element of another kind is a deopt
+// in the code. It chooses between the versions.
+static bool peeks_ok(const Frame& f, const Code& c) {
+  for (const Code::Peek& p : c.peeks) {
+    const Value* e = nullptr;
+    if (p.slot < 0) {
+      if (f.nva > 0) e = &f.va[0];
+    } else {
+      const Value& t = f.base[p.slot];
+      if (t.t == T_TAB && t.tab()->asize > 0) e = &t.tab()->arr[0];
+    }
+    if (e && e->is_number() && (e->t == T_FLT) != p.flt) return false;
+  }
+  return true;
+}
+
+// The versions of a loop's code (docs/notes/ast.md, "Versions"). The first is the one the tier holds; it owns the others. A loop's
+// code is made for the kinds its live-ins and the elements it reads have when it is compiled, and a function called with other
+// kinds (an array of floats after one of integers) is given another version rather than left to the interpreter: at most
+// kMaxVersions, each made at an entry no version fits. The entry is then run by (in this order) a version whose guard holds and
+// whose element kinds fit; a new version for this frame; a version whose guard holds (it deopts at the elements); or it is a guard
+// miss. A count run keeps to the one version, whose bytes it accounts for.
+constexpr std::size_t kMaxVersions = 4;
+
+bool entry_ok(const Frame& f, const Code& c) {
+  c.active = nullptr;
+  const Code* loose = nullptr;  // a version whose guard holds, the elements aside
+  for (std::size_t k = 0; k <= c.versions.size(); ++k) {
+    const Code& v = k == 0 ? c : *c.versions[k - 1];
+    if (!guard_ok(f, v)) continue;
+    if (peeks_ok(f, v)) {
+      c.active = &v;
+      return true;
+    }
+    if (!loose) loose = &v;
+  }
+  // A new version, when one can be made for this frame: the same slots hold numbers and tables as in the first version (a nil or a
+  // string in a number's slot is the interpreter's), and what else its guard asks holds.
+  bool can = c.loop && !count::enabled() && c.versions.size() + 1 < kMaxVersions && c.version_failures < 2 && rest_ok(f, c);
+  for (std::size_t k = 0; can && k < c.in_slots.size(); ++k) {
+    Tag t = f.base[c.in_slots[k]].t;
+    can = c.reg_tab[static_cast<std::size_t>(c.in_regs[k])] ? t == T_TAB : t == T_INT || t == T_FLT;
+  }
+  if (can) {
+    std::string why;
+    std::unique_ptr<Code> v = compile(c.loop, c.kind, f, why, c.tierup_arg, static_cast<int>(c.versions.size()) + 2);
+    if (v && guard_ok(f, *v) && peeks_ok(f, *v)) {
+      ++f.S->stats.jit_compiled;
+      ++f.S->stats.jit_versions;
+      c.versions.push_back(std::move(v));
+      c.active = c.versions.back().get();
+      return true;
+    }
+    ++c.version_failures;  // (refused for these kinds: an assignment would change a local's type, say)
+  }
+  if (loose) {
+    c.active = loose;
+    return true;
+  }
+  return false;
 }
 
 // The context of one run of the code (run() keeps it on its stack and stores its address in Code::ctx_reg): the frame; the error of a
@@ -109,7 +197,18 @@ struct JitCtx {
   Frame* f;
   std::exception_ptr err;
   Value cached;
+  std::int64_t* gc_flag = nullptr;  // the word of REGS the code tests at its loop edges (Code::gc_word), or null: see "Safe points"
 };
+
+// Safe points (docs/notes/ast.md, "JIT", "Allocation and safe points"). The collector runs only at safe points, and an allocation
+// never collects (nfcast_core.cpp), so a helper that allocates for the code (jit_store_helper, a callee of jit_call_helper) needs
+// nothing rooted. What the interpreter has and the code did not is the safe point at the end of each iteration (loop_edge). The code
+// of a loop that can allocate has it at the same places: a test of the word Code::gc_word of REGS, which a helper sets when a safe
+// point would collect (safepoint_due), and when it is set the code leaves through a SAFEPOINT site, run() runs the safe point and
+// the code goes on. The flag only says "look": safepoint() decides. This marks it after something that may have allocated.
+static inline void gc_mark(JitCtx* c) {
+  if (c->gc_flag && safepoint_due(*c->f->S)) *c->gc_flag = 1;
+}
 
 // What the call helper returns (in RAX and RDX): the word of the result, and a status: 0 the result is the kind the code expects (or
 // no kind is expected), 1 the callee raised an error (in the context), 2 the result is of another kind (in the context).
@@ -136,6 +235,7 @@ JitRet jit_call_helper(JitCtx* c, Node* site, const std::int64_t* args, std::int
       }
     }
     Value r = jit_call_value(*c->f, site, av, static_cast<int>(n));
+    gc_mark(c);  // the callee may have allocated: the interpreter's safe point at the end of this iteration would see it
     int want = static_cast<int>(flags & 3);
     if (want == 0) return JitRet{0, 0};
     if (want == 1 && r.t == T_INT) return JitRet{r.i, 0};
@@ -162,9 +262,11 @@ double word_double(std::int64_t w) {
 // finished by the interpreter with the call returning that value (CallReplay, which is in the frame F only), then the rest of the
 // iteration (S.chain). Then the loop goes on in the interpreter from the next iteration: its state is that of the iteration after the
 // one the call is in, as the code has it (for a for loop, from the registers the stub spilled).
+// A FINISH site is the same without a call: the statement the code stopped in is run by the interpreter from its start.
 int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const std::int64_t* R, TierLoopState& st) {
   State& S = *f.S;
-  ++S.stats.jit_call_mismatches;  // counted here, so that an error the replay raises is counted too
+  const bool replay = s.kind == Code::Site::CALL;
+  if (replay) ++S.stats.jit_call_mismatches;  // counted here, so that an error the replay raises is counted too
   TierLoopState next = st;
   bool last = false;  // the iteration the call is in is the last one of a for loop
   if (c.kind == TierLoopState::FOR_INT) {
@@ -186,8 +288,8 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   Value* saved = S.top;
   *S.top++ = ctx.cached;  // rooted on the stack while the interpreter holds it
   CallReplay rp{&f, ctx.cached};
-  Node* call = jit_current(s.node);
-  jit_set_replay(call, &rp);
+  Node* call = replay ? jit_current(s.node) : nullptr;
+  if (call) jit_set_replay(call, &rp);
   if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
   bool stop = false;
   try {
@@ -201,11 +303,11 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
     }
     if (!stop && c.kind == TierLoopState::REPEAT && c.until && jit_current(c.until)->eval(f).truthy()) stop = true;
   } catch (...) {
-    jit_set_replay(call, nullptr);
+    if (call) jit_set_replay(call, nullptr);
     S.top = saved;
     throw;
   }
-  jit_set_replay(call, nullptr);
+  if (call) jit_set_replay(call, nullptr);
   S.top = saved;
   if (stop) return kRunStop;
   // The end of the iteration, as the interpreter's loop node does it: the for loops check their count or their test after the
@@ -226,7 +328,8 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   return kRunGo;
 }
 
-int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
+int run(Frame& f, const Code& first, TierLoopState& st, std::uint64_t& bailouts) {
+  const Code& c = first.active ? *first.active : first;  // the version entry_ok chose (the iteration count of the tier-up is the first's)
   std::int64_t small[64] = {0};
   std::vector<std::int64_t> big;
   std::int64_t* R = small;
@@ -236,6 +339,10 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
   }
   JitCtx ctx{&f, nullptr, Value()};
   if (c.ctx_reg >= 0) R[c.ctx_reg] = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(&ctx));
+  if (c.gc_word >= 0) {
+    ctx.gc_flag = &R[c.gc_word];
+    gc_mark(&ctx);  // (with State::gc_stress: every edge is a safe point that collects)
+  }
   for (std::size_t k = 0; k < c.in_slots.size(); ++k) R[c.in_regs[k]] = value_word(f.base[c.in_slots[k]]);
   if (c.kind == TierLoopState::FOR_INT) {
     R[c.state_regs[0]] = st.i;
@@ -249,11 +356,11 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
   // The registers are the loop's state between the deopts: the interpreter's unit writes table elements and nothing else of the loop,
   // so REGS is still right after it, and the code goes on from the continuation with the words it had (the registers are reloaded from
   // REGS at every entry).
-  if (c.tierup_word >= 0) R[c.tierup_word] = c.tierup_count;
+  if (c.tierup_word >= 0) R[c.tierup_word] = first.tierup_count;
   int entry = 0;
   for (;;) {
     int site = c.fn(R, entry);
-    if (c.tierup_word >= 0) c.tierup_count = R[c.tierup_word];  // in memory always (never allocated), so REGS has it at every exit
+    if (c.tierup_word >= 0) first.tierup_count = R[c.tierup_word];  // in memory always (never allocated), so REGS has it at every exit
     if (site == 0) break;
     if (site == kTierUpSite) {
       // The top of an iteration: the live-ins (but the tables, which the frame holds) go back to the frame, and ST is the state of the
@@ -278,18 +385,32 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
       std::size_t r = static_cast<std::size_t>(s.bail_regs[k]);
       f.base[s.bail_slots[k]] = word_value(c.reg_float[r] != 0, R[s.bail_regs[k]]);
     }
-    if (s.kind == Code::Site::CALL) {  // a callee's error, or a result of another kind: the interpreter goes on from here, not the code
-      if (ctx.err) std::rethrow_exception(ctx.err);  // the loop is left, as the interpreter leaves it
-      return finish_call(f, c, s, ctx, R, st);
+    // An error a helper caught (a callee's, or the allocation's of a store that grows a table): the loop is left, as the
+    // interpreter leaves it, with the locals as they were at the operation.
+    if (ctx.err) std::rethrow_exception(ctx.err);
+    if (s.kind == Code::Site::CALL) return finish_call(f, c, s, ctx, R, st);  // a result of another kind: the interpreter goes on from here
+    if (s.kind == Code::Site::SAFEPOINT) {
+      // A loop edge at which a safe point may collect. The frame holds every collectable value of the loop (its tables are live-ins,
+      // which the code never assigns; its other words are numbers), and the locals were written back above for the one error a safe
+      // point raises ("not enough memory", under State::memory_limit), which leaves the loop here as it leaves the interpreter's.
+      *ctx.gc_flag = 0;
+      ++f.S->stats.jit_safepoints;
+      safepoint(*f.S);
+      gc_mark(&ctx);
+      entry = s.entry;
+      continue;
     }
     ++bailouts;
+    if (s.kind == Code::Site::FINISH) return finish_call(f, c, s, ctx, R, st);
     if (c.count_rec && (s.redo_lb || s.redo_sb)) count_redo(c, s.line, s.redo_lb, s.redo_sb);
     if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
     if (s.kind == Code::Site::STMT) {
       s.node->exec(f);
       entry = s.entry;
+      gc_mark(&ctx);  // the unit may have allocated (a store that the interpreter made)
     } else if (s.kind == Code::Site::COND) {
       entry = s.node->eval(f).truthy() ? s.entry : s.entry_false;
+      gc_mark(&ctx);
     } else {
       // The unit raises the error of its operation (the same message, at the same line: the operation sets the line before it raises).
       if (s.stmt) s.node->exec(f);
@@ -311,7 +432,7 @@ namespace {
 enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11 };
 // The condition codes of Jcc (0F 80+cc) and SETcc. Negating a condition flips the low bit: E/NE, L/GE, LE/G.
 enum Cc {
-  CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7, CC_S = 0x8, CC_NS = 0x9, CC_P = 0xA,
+  CC_O = 0x0, CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7, CC_S = 0x8, CC_NS = 0x9, CC_P = 0xA,
   CC_L = 0xC, CC_GE = 0xD, CC_LE = 0xE, CC_G = 0xF
 };
 
@@ -340,6 +461,39 @@ JitLimit jit_forlimit(double fl, std::int64_t step) {
   return r;
 }
 
+// The math library functions that are calls of libm in the interpreter too (nfcast_lib.cpp: m_sin and the others): the same calls.
+double jit_sin(double x) { return std::sin(x); }
+double jit_cos(double x) { return std::cos(x); }
+double jit_tan(double x) { return std::tan(x); }
+double jit_asin(double x) { return std::asin(x); }
+double jit_acos(double x) { return std::acos(x); }
+double jit_exp(double x) { return std::exp(x); }
+double jit_log(double x) { return std::log(x); }
+double jit_atan2(double y, double x) { return std::atan2(y, x); }
+double jit_cfmod(double x, double y) { return std::fmod(x, y); }  // math.fmod of floats: C's fmod, not the `%` of jit_fmod
+
+// A store `t[key] = v` that the code does not make in place (the key is not in 1..asize: an append, a store that grows the array
+// part, a key of the hash part), for a table without a metatable: the interpreter's own store (SetIndexArr::put calls set_int for
+// every integer key). V is its tag and its payload word. It may allocate, and that never collects; the safe point is the loop
+// edge's (gc_mark). 1 when the allocation raised an error (in the context: run() raises it once the code has left), else 0.
+std::int64_t jit_store_helper(JitCtx* c, Table* t, std::int64_t key, std::int64_t tag, std::int64_t payload) {
+  State& S = *c->f->S;
+  try {
+    Value v;
+    v.t = static_cast<Tag>(tag);
+    v.i = payload;
+    t->set_int(S, key, v);
+  } catch (...) {
+    c->err = std::current_exception();
+    return 1;
+  }
+  ++S.stats.jit_grows;
+  gc_mark(c);
+  return 0;
+}
+// `#t` of a table without a metatable whose array part ends in a nil: the interpreter's border.
+std::int64_t jit_tab_len(const Table* t) { return t->length(); }
+
 std::int64_t bits_of(double d) {
   std::int64_t w;
   std::memcpy(&w, &d, sizeof w);
@@ -355,8 +509,8 @@ using x86::xmm;
 
 // The instructions of the code, by their AT&T names (looked up once): the bytes come from the assembler's encoder.
 struct Insns {
-  x86::Mnemonic addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
-      cvtsi2sdq{"cvtsi2sdq"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
+  x86::Mnemonic addl{"addl"}, addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
+      cvtsi2sdq{"cvtsi2sdq"}, cvttsd2siq{"cvttsd2siq"}, cmovlq{"cmovlq"}, cmovgq{"cmovgq"}, maxsd{"maxsd"}, minsd{"minsd"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
       movl{"movl"}, movq{"movq"}, movzbl{"movzbl"}, mulsd{"mulsd"}, negq{"negq"}, notq{"notq"}, orq{"orq"}, pop{"popq"}, push{"pushq"},
       ret{"ret"}, sarq{"sarq"}, shlq{"shlq"}, shrq{"shrq"}, sqrtsd{"sqrtsd"}, subq{"subq"}, subsd{"subsd"}, testl{"testl"}, testq{"testq"},
       ucomisd{"ucomisd"}, xorl{"xorl"}, xorps{"xorps"}, xorq{"xorq"};
@@ -529,6 +683,11 @@ class Asm {
   void movzx_eax_mem8(int base) { put(in.movzbl, {mem(base), r32(RAX)}); }  // movzx eax, byte [base] (base RCX or RDX)
   void cmp_eax_imm8(std::uint8_t v) { put(in.cmpl, {imm(static_cast<std::int8_t>(v)), r32(RAX)}); }
   void test_eax_eax() { put(in.testl, {r32(RAX), r32(RAX)}); }
+  void movzx_r32_mem8(int reg, int base, std::int32_t disp) { put(in.movzbl, {mem(base, disp), r32(reg)}); }  // movzx r32, byte [base+disp]
+  void test_r32(int reg) { put(in.testl, {r32(reg), r32(reg)}); }
+  void cmp_r32_mem(int reg, int base, std::int32_t disp) { put(in.cmpl, {mem(base, disp), r32(reg)}); }  // flags of r32 - dword [base+disp]
+  void cmp32_mem_imm0(int base, std::int32_t disp) { put(in.cmpl, {imm(0), mem(base, disp)}); }  // cmp dword [base+disp], 0
+  void inc32_mem(int base, std::int32_t disp) { put(in.addl, {imm(1), mem(base, disp)}); }  // add dword [base+disp], 1
   void cmp_rr(int x, int y) { put(in.cmpq, {r64(y), r64(x)}); }  // flags of X - Y (64-bit)
   void add_rr(int dst, int src) { put(in.addq, {r64(src), r64(dst)}); }  // dst += src (64-bit)
   void sub_r_imm8(int r, std::uint8_t v) { put(in.subq, {imm(static_cast<std::int8_t>(v)), r64(r)}); }  // r -= imm8 (64-bit)
@@ -616,6 +775,11 @@ class Asm {
   void cvtsi2sd(int x, int r) { put(in.cvtsi2sdq, {r64(r), xmm(x)}); }  // the integer r64 as a double
   void sd_op(const x86::Mnemonic& op, int dst, int src) { put(op, {xmm(src), xmm(dst)}); }  // in.addsd, in.sqrtsd, ...
   void ucomisd(int x, int y) { put(in.ucomisd, {xmm(y), xmm(x)}); }  // flags of xmmX against xmmY
+  void cvttsd2si(int r, int x) { put(in.cvttsd2siq, {xmm(x), r64(r)}); }  // the double xmmX truncated to r64 (INT64_MIN when it does not fit)
+  void cmp_rax_1() { put(in.cmpq, {imm(1), r64(RAX)}); }  // overflows exactly when RAX is INT64_MIN
+  void add_rax_1() { put(in.addq, {imm(1), r64(RAX)}); }
+  void cmovl_rax_rcx() { put(in.cmovlq, {r64(RCX), r64(RAX)}); }  // rax = rcx when the flags say less
+  void cmovg_rax_rcx() { put(in.cmovgq, {r64(RCX), r64(RAX)}); }  // rax = rcx when the flags say greater
   void btc_rax_63() { put(in.btcq, {imm(63), r64(RAX)}); }  // flip the sign bit (the unary minus of a float)
   void btr_rax_63() { put(in.btrq, {imm(63), r64(RAX)}); }  // clear the sign bit (math.abs of a float)
   // A call of the absolute address FN (through RAX, which holds nothing the caller needs: the operands are in xmm0 and xmm1).
@@ -720,16 +884,29 @@ class Asm {
 // (Table derives from GCObject and both hold fields, so it is not standard layout: its offsets are taken from the address of each field
 // in a table's memory, which is only named here, never read.)
 struct TableOffsets {
-  std::int32_t arr, asize, meta, absent;
+  std::int32_t arr, asize, meta, absent, acap, hused;
 };
 static TableOffsets table_offsets() {
   alignas(Table) static unsigned char mem[sizeof(Table)];
   Table* t = reinterpret_cast<Table*>(mem);
   const unsigned char* base = mem;
   auto at = [base](const void* p) { return static_cast<std::int32_t>(static_cast<const unsigned char*>(p) - base); };
-  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent)};
+  return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent), at(&t->acap), at(&t->hused)};
 }
 static const TableOffsets kTableOff = table_offsets();
+// The same for the frame's extra arguments (a named vararg read, K_VAINDEX): Frame::va and Frame::nva. The run's context (JitCtx) has
+// the frame's address first.
+struct FrameOffsets {
+  std::int32_t va, nva;
+};
+static FrameOffsets frame_offsets() {
+  alignas(Frame) static unsigned char mem[sizeof(Frame)];
+  Frame* f = reinterpret_cast<Frame*>(mem);
+  const unsigned char* base = mem;
+  auto at = [base](const void* p) { return static_cast<std::int32_t>(static_cast<const unsigned char*>(p) - base); };
+  return FrameOffsets{at(&f->va), at(&f->nva)};
+}
+static const FrameOffsets kFrameOff = frame_offsets();
 
 // The layout of a Value the code reads and writes: 16 bytes, the tag (one byte) at 0 and the payload at 8. Checked, so that the code is
 // refused rather than wrong on a build that lays a Value out otherwise.
@@ -804,6 +981,7 @@ struct Gen {
     std::size_t idx;
     int calls;
     std::size_t log0 = 0, log_at = 0;  // in LOG: where the block's accesses start, and those of the statement being generated
+    int done_calls = 0;  // of CALLS, those whose call has been emitted (the others are still computing their arguments)
   };
   std::vector<Level> levels;
   int inner_loops = 0;          // loops entered inside the loop being compiled (their statements are not in the subset for calls)
@@ -826,6 +1004,38 @@ struct Gen {
     a.cmp_word_imm32(tierup_word, static_cast<std::int32_t>(tierup < INT32_MAX ? tierup : INT32_MAX));
     a.jcc(CC_GE, tierup_stub);
     return true;
+  }
+  // Safe points (see gc_mark). MAY_ALLOC: the loop has a statement that can allocate (collect() finds a table store or a call).
+  // GROW_OK: a store outside the array part is made by the helper (off in a count run, which keeps the deopt and its accounting).
+  // GC_WORD: the word the edges test (Code::gc_word; in memory always, its tests are not counted as references), or -1 for a loop
+  // with no safe points. STRESS: the State collects at every safe point, so every loop gets them (the tests run that way).
+  bool may_alloc = false, grow_ok = true, stress = false;
+  int gc_word = -1;
+  // The safe point of a loop edge: where the interpreter's loop_edge is (after an iteration, when the loop goes on). The flags are
+  // dead and nothing is pushed there. When the word is set the code leaves through the site's stub, which writes the locals back,
+  // and comes back at the entry bound here.
+  void safepoint() {
+    if (gc_word < 0 || !ok) return;
+    if (a.pushes() != 0) {
+      fail("internal: values pushed at a loop edge");
+      return;
+    }
+    Code::Site s;
+    s.kind = Code::Site::SAFEPOINT;
+    for (const auto& kv : reg_of) {
+      if (is_tab(kv.second)) continue;  // a table: the frame holds it
+      s.bail_slots.push_back(kv.first);
+      s.bail_regs.push_back(kv.second);
+    }
+    s.line = line_stack.empty() ? 0 : line_stack.back();
+    int resume = a.label();
+    entries.push_back(resume);
+    s.entry = static_cast<int>(entries.size());
+    sites.push_back(s);
+    stubs.push_back(a.label());
+    a.cmp_word_imm32(gc_word, 0);
+    deopt_jump(CC_NE, static_cast<int>(sites.size()));
+    a.bind(resume);
   }
   std::set<int> callee_slots;   // the frame slots used as the function of a call: never a register
   static constexpr int WANT_DISCARD = 2;  // call_expr: the result is not used
@@ -1028,6 +1238,8 @@ struct Gen {
     tier_view(n, v);
     if (v.kind == TierView::K_DECL || v.kind == TierView::K_FOR)
       for (int s : v.slots) declared.insert(s);
+    if (v.kind == TierView::K_BIND) declared.insert(v.slot);  // a hidden slot: a local of the loop, declared where it is bound
+    if (v.kind == TierView::K_SETINDEX || v.kind == TierView::K_CALL) may_alloc = true;  // (a math operation too: it does no harm)
     for (Node* k : v.kids) collect(k);
     for (Node* k : v.blocks) collect(k);
     collect(v.els);
@@ -1059,12 +1271,40 @@ struct Gen {
         a.load(RAX, r);
         return is_flt(r) ? TY_FLT : TY_INT;
       }
+      case TierView::K_TEMP: {  // a hidden slot (bound by a K_BIND before it in the text): a local of the loop
+        int r = slot_reg(v.slot, false);
+        if (r < 0) return TY_NONE;
+        if (is_tab(r)) return failt("a table used as a number");
+        a.load(RAX, r);
+        return is_flt(r) ? TY_FLT : TY_INT;
+      }
+      case TierView::K_BIND:  // (what follows a link is a field, an index or a call of the value: not a number)
+        return failt("a link of a safe navigation chain");
+      case TierView::K_COALESCE: {  // `x ?? y`: x unless it is nil
+        TierView lv;
+        tier_view(v.kids[0], lv);
+        // A table element or a vararg can be nil: then the value is y, of the same kind.
+        if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], expect == TY_FLT, v.kids[1]);
+        // Anything else the code computes is a number, which is never nil: y is not evaluated. (A call whose result is nil is not
+        // the kind the code expects: the interpreter finishes its statement, and evaluates y there.)
+        return expr(v.kids[0], expect);
+      }
+      case TierView::K_VAINDEX:
+        if (v.name) {  // `name.n`: the number of extra arguments of the frame
+          if (ctx_word < 0) ctx_word = new_reg(false);
+          a.load(RDX, ctx_word);
+          a.load64_mem(RDX, RDX, 0);
+          a.load32_mem(RAX, RDX, kFrameOff.nva);
+          return TY_INT;
+        }
+        return index_value(n, expect == TY_FLT);
       case TierView::K_INDEX:
         return index_value(n, false);
       case TierView::K_ARITH:
         return arith(v);
       case TierView::K_UNARY: {
-        if (v.op != AR_BNOT && v.op != AR_UNM) return failt("an operator outside the subset (not, length)");
+        if (v.op == OPX_LEN) return length_of(v.kids[0]);
+        if (v.op != AR_BNOT && v.op != AR_UNM) return failt("an operator outside the subset (not)");
         int t = expr(v.kids[0]);
         if (t == TY_NONE) return TY_NONE;
         if (v.op == AR_BNOT) {
@@ -1101,7 +1341,7 @@ struct Gen {
         return t1;
       }
       case TierView::K_CALL:
-        if (bound_native(v)) return math_call(v, expect);
+        if (bound_native(v) || math_op_of(v)) return math_call(v, expect);
         if (expect == TY_NONE) return failt("a call whose result kind is not known here (it is not an operand or a value of a local)");
         return call_expr(n, expect);
       case TierView::K_UPVAL:
@@ -1135,8 +1375,20 @@ struct Gen {
     fail(m);
     return -1;
   }
-  // A deopt at a table operation (see new_site): true when the site is made.
+  // A deopt at a table operation (see new_site): true when the site is made. While an element is read into a local (FINISH_K, see
+  // index_value) the deopt is that read's FINISH site: the interpreter runs the statement, and the rest of the iteration.
+  std::vector<Code::Peek> peeks;  // the kind each table's elements are read into locals as (Code::peeks)
+  void note_peek(int slot, bool f) {
+    for (const Code::Peek& p : peeks)
+      if (p.slot == slot && p.flt == f) return;
+    peeks.push_back(Code::Peek{slot, f});
+  }
+  int finish_k = 0;
   bool tdeopt(int cc) {
+    if (finish_k) {
+      deopt_jump(cc, finish_k);
+      return true;
+    }
     int k = new_site(true);
     if (!k) return false;
     deopt_jump(cc, k);
@@ -1156,28 +1408,182 @@ struct Gen {
     a.add_rr(RCX, R10);
     return true;
   }
-  // A table element read as a number, into RAX: an integer, or a float when FLT. Any other element is a deopt.
-  int index_value(Node* n, bool flt) {
+  // RCX = the address of the vararg at the key in RAX (an integer) of the frame's named vararg (K_VAINDEX: the frame's extra
+  // arguments, 16-byte Values at Frame::va, Frame::nva of them; the frame is the first word of the run's context). A key outside
+  // 1..nva jumps to ABSENT when there is such a label (the value is nil there: no metatable can answer), else it is a deopt.
+  bool vararg_addr(int absent) {
+    if (ctx_word < 0) ctx_word = new_reg(false);
+    a.mov_rr_pub(R10, RAX);
+    a.sub_r_imm8(R10, 1);
+    a.load(RDX, ctx_word);
+    a.load64_mem(RDX, RDX, 0);
+    a.load32_mem(RCX, RDX, kFrameOff.nva);
+    a.cmp_rr(R10, RCX);
+    if (absent >= 0) a.jcc(CC_AE, absent);
+    else if (!tdeopt(CC_AE)) return false;  // unsigned: key-1 >= nva
+    a.load64_mem(RCX, RDX, kFrameOff.va);
+    a.shl_r_imm8(R10, 4);
+    a.add_rr(RCX, R10);
+    return true;
+  }
+  // A table element (K_INDEX) or a vararg (K_VAINDEX with a key) read as a number, into RAX: an integer, or a float when FLT. Any
+  // other element is a deopt. DFLT (`elem ?? dflt`): a nil element gives the value of DFLT instead, which must be of the same kind;
+  // for a table only when it has no metatable (an __index could answer a nil), else that is a deopt too.
+  // The kind is the kind of the table's first element (of the first vararg) in the frame the loop is compiled in, when that is a
+  // number: arrays are mostly of one kind, and an integer read beside a float operand is converted like any integer. Else it is FLT,
+  // the caller's guess from the other operand. With DFLT it is the kind of DFLT.
+  // In a condition or a table store (tab_ok) a deopt runs that unit in the interpreter and the code goes on. Anywhere else the value
+  // goes to a local, whose kind the interpreter's value might not have: the deopt is a FINISH site (see finish_site), which leaves
+  // the code for the rest of the iteration.
+  int peek_kind(const TierView& v) const {
+    if (!fr) return TY_NONE;
+    const Value* e = nullptr;
+    if (v.kind == TierView::K_VAINDEX) {
+      if (fr->nva > 0) e = &fr->va[0];
+    } else {
+      TierView tv;
+      tier_view(v.kids[0], tv);
+      if (tv.kind != TierView::K_LOCAL || tv.flag || declared.count(tv.slot)) return TY_NONE;
+      const Value& t = fr->base[tv.slot];
+      if (t.t != T_TAB) return TY_NONE;
+      if (t.tab()->asize > 0) e = &t.tab()->arr[0];
+    }
+    return !e ? TY_NONE : e->t == T_INT ? TY_INT : e->t == T_FLT ? TY_FLT : TY_NONE;
+  }
+  // FLEX: the value is an operand of float arithmetic whose other operand is a float (the caller knows), so an integer element is as
+  // good as a float one: it is converted, as the interpreter converts the integer operand of such an operation. The result is a float.
+  int index_value(Node* n, bool flt, Node* dflt = nullptr, bool flex = false) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    if (!tab_ok && !finish_k) {
+      // (the interpreter runs the statement again and counts its reads again; the ones the code made before it left are not set
+      // against that here, so a count run keeps to the units whose bytes are accounted for)
+      if (count::enabled()) return failt("a table element read into a local, in a count run");
+      finish_k = finish_site();
+      if (!finish_k) return TY_NONE;
+    }
+    return index_value_(n, flt, dflt, flex && !dflt);
+  }
+  int index_value_(Node* n, bool flt, Node* dflt, bool flex) {
     TierView v;
     tier_view(n, v);
-    if (!tab_ok) return failt("a table element read into a local, or in an expression outside a condition or a table store");
-    int tr = table_of(v.kids[0]);
-    if (tr < 0) return TY_NONE;
-    if (expr(v.kids[1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
-    if (!elem_addr(tr)) return TY_NONE;
+    const bool va = v.kind == TierView::K_VAINDEX;
+    int pk = peek_kind(v);
+    if (dflt) {
+      if (leaf(dflt)) flt = is_float_leaf(dflt);
+      if (pk != TY_NONE && (pk == TY_FLT) != flt) return failt("a '??' whose two values are of different kinds (an integer and a float)");
+    } else if (pk != TY_NONE && !flex) {
+      flt = pk == TY_FLT;
+    }
+    int tr = -1;
+    if (!va) {
+      tr = table_of(v.kids[0]);
+      if (tr < 0) return TY_NONE;
+    }
+    if (!dflt && !flex) {  // the kind this read takes: what chooses between the versions of the loop's code (peeks_ok)
+      if (va) {
+        note_peek(-1, flt);
+      } else {
+        TierView tv;
+        tier_view(v.kids[0], tv);
+        note_peek(tv.slot, flt);
+      }
+    }
+    if (expr(v.kids[va ? 0 : 1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
+    int nil_l = dflt ? a.label() : -1, have = dflt ? a.label() : -1, end = dflt ? a.label() : -1;
+    if (va ? !vararg_addr(nil_l) : !elem_addr(tr)) return TY_NONE;
+    if (!va) access(sizeof(Value), 0);  // (the interpreter's read of a vararg counts no bytes)
     a.movzx_eax_mem8(RCX);
-    a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
+    if (!flex) a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
+    if (dflt) {
+      a.jcc(CC_E, have);
+      a.test_eax_eax();
+      if (!tdeopt(CC_NE)) return TY_NONE;  // neither the kind nor nil
+      if (!va) {
+        a.cmp64_mem_imm0(RDX, kTableOff.meta);  // (RDX still holds the table)
+        if (!tdeopt(CC_NE)) return TY_NONE;
+      }
+      a.bind(nil_l);
+      std::size_t at = log.size();
+      int td = expr(dflt, flt ? TY_FLT : TY_INT);
+      if (td == TY_NONE) return TY_NONE;
+      if (td != (flt ? TY_FLT : TY_INT)) return failt("a '??' whose two values are of different kinds (an integer and a float)");
+      if (log.size() > at) unsure();  // the default may not run
+      a.jmp(end);
+      a.bind(have);
+      a.load64_mem(RAX, RCX, 8);
+      a.bind(end);
+      return flt ? TY_FLT : TY_INT;
+    }
+    if (flex) {  // a float as it is, an integer converted
+      int isf = a.label(), end = a.label();
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_FLT));
+      a.jcc(CC_E, isf);
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_INT));
+      if (!tdeopt(CC_NE)) return TY_NONE;
+      a.load64_mem(RAX, RCX, 8);
+      a.cvtsi2sd(0, RAX);
+      a.movq_r_x(RAX, 0);
+      a.jmp(end);
+      a.bind(isf);
+      a.load64_mem(RAX, RCX, 8);
+      a.bind(end);
+      return TY_FLT;
+    }
     if (!tdeopt(CC_NE)) return TY_NONE;
-    access(sizeof(Value), 0);
     a.load64_mem(RAX, RCX, 8);
     return flt ? TY_FLT : TY_INT;
   }
-  // The value of N as a number of the kind a table element is read as: a table read takes the float kind when its other operand is a float.
-  int expr_hint(Node* n, bool flt) {
+  // The value of N as a number of the kind a table element is read as: a table read takes the float kind when its other operand is a
+  // float, and with FLEX (float arithmetic) an integer element is converted there.
+  int expr_hint(Node* n, bool flt, bool flex = false) {
     TierView v;
     tier_view(n, v);
-    if (v.kind == TierView::K_INDEX) return index_value(n, flt);
+    if (v.kind == TierView::K_INDEX || (v.kind == TierView::K_VAINDEX && !v.name)) return index_value(n, flt, nullptr, flex && flt);
+    if (v.kind == TierView::K_COALESCE) {
+      TierView lv;
+      tier_view(v.kids[0], lv);
+      if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], flt, v.kids[1]);
+    }
     return expr(n);
+  }
+  // `#t` for a live-in table without a metatable, into RAX: the interpreter's Table::length. That is asize unless the array part ends
+  // in a nil, where the helper finds the border. A metatable (a __len may answer) is a deopt, of the same kind as a table read's: the
+  // unit's own in a condition or a table store, else a FINISH site (the value goes to a local, and a __len gives any kind).
+  int length_of(Node* n) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    if (!tab_ok && !finish_k) {
+      if (count::enabled()) return failt("a table's length read into a local, in a count run");
+      finish_k = finish_site();
+      if (!finish_k) return TY_NONE;
+    }
+    int tr = table_of(n);
+    if (tr < 0) return TY_NONE;
+    int done = a.label();
+    a.load(RDX, tr);
+    a.cmp64_mem_imm0(RDX, kTableOff.meta);
+    if (!tdeopt(CC_NE)) return TY_NONE;
+    a.load32_mem(RAX, RDX, kTableOff.asize);  // (zero-extended)
+    a.test_eax_eax();
+    a.jcc(CC_E, done);
+    a.load64_mem(RCX, RDX, kTableOff.arr);
+    a.mov_rr_pub(R10, RAX);
+    a.shl_r_imm8(R10, 4);
+    a.add_rr(RCX, R10);
+    a.movzx_r32_mem8(R10, RCX, -static_cast<std::int32_t>(sizeof(Value)));  // the tag of arr[asize - 1]
+    a.test_r32(R10);
+    a.jcc(CC_NE, done);
+    a.mov_rr_pub(RDI, RDX);
+    call_c(reinterpret_cast<std::uintptr_t>(&jit_tab_len));
+    a.bind(done);
+    return TY_INT;
   }
   // A constant float, or a local of the loop or a live-in that holds a float (the kind a table read beside it is taken as).
   bool is_float_leaf(Node* n) {
@@ -1228,7 +1634,41 @@ struct Gen {
     a.sub_r_imm8(R10, 1);
     a.load32_mem(RCX, RDX, kTableOff.asize);
     a.cmp_rr(R10, RCX);
-    if (!tdeopt(CC_AE)) return false;  // outside 1..asize: the hash part, or a grow
+    int fast = -1, done = -1;
+    if (!grow_ok) {
+      if (!tdeopt(CC_AE)) return false;  // outside 1..asize: the hash part, or a grow
+    } else {
+      // Outside 1..asize (unsigned: key-1 >= asize): the interpreter's own store, through the helper (an append, a grow, the hash
+      // part). It may allocate; nothing is live in a caller-saved register after it (the statement ends here), and the collector
+      // is not run by it (see gc_mark). An error of the allocation leaves through the unit's site, where run() raises it.
+      // An append with room (the key is asize + 1, asize < acap, nothing waits in the hash part, and the value is not nil) is
+      // set_int's own steps in place: the element is written at arr[asize] and asize is one more. Nothing is allocated.
+      fast = a.label();
+      done = a.label();
+      int call = a.label();
+      a.jcc(CC_B, fast);
+      a.jcc(CC_NE, call);                         // not asize + 1
+      a.cmp_r32_mem(RCX, RDX, kTableOff.acap);
+      a.jcc(CC_AE, call);                         // the array part is full: it grows
+      a.cmp32_mem_imm0(RDX, kTableOff.hused);
+      a.jcc(CC_NE, call);                         // keys of the hash part may move over (absorb)
+      a.test_r32(R8);
+      a.jcc(CC_E, call);                          // a nil: no store
+      a.inc32_mem(RDX, kTableOff.asize);
+      a.jmp(fast);
+      a.bind(call);
+      if (ctx_word < 0) ctx_word = new_reg(false);
+      a.mov_rr_pub(RSI, RDX);  // the table
+      a.mov_rr_pub(RDX, RAX);  // the key
+      a.mov_rr_pub(RCX, R8);   // the tag
+      a.mov_rr_pub(R8, R9);    // the payload
+      a.load(RDI, ctx_word);
+      call_c(reinterpret_cast<std::uintptr_t>(&jit_store_helper));
+      a.test_rax_rax();
+      if (!tdeopt(CC_NE)) return false;
+      a.jmp(done);
+      a.bind(fast);
+    }
     a.load64_mem(RCX, RDX, kTableOff.arr);
     a.shl_r_imm8(R10, 4);
     a.add_rr(RCX, R10);
@@ -1236,6 +1676,7 @@ struct Gen {
     a.store8_mem(RCX, 0, R8);
     a.store64_mem(RCX, 8, R9);
     a.store8_imm_mem(RDX, kTableOff.absent, 0);
+    if (done >= 0) a.bind(done);
     return true;
   }
 
@@ -1250,7 +1691,8 @@ struct Gen {
         return failt("an operator outside the subset");
     }
     int tl = TY_NONE, tr = TY_NONE;
-    if (!binary(v.kids[0], v.kids[1], tl, tr)) return TY_NONE;
+    bool bits = v.op == AR_BAND || v.op == AR_BOR || v.op == AR_BXOR || v.op == AR_SHL || v.op == AR_SHR || v.op == AR_SAR;
+    if (!binary(v.kids[0], v.kids[1], tl, tr, !bits)) return TY_NONE;
     bool ints = tl == TY_INT && tr == TY_INT;
     switch (v.op) {
       case AR_DIV:  // x / y: a float division (a zero divisor gives inf, -inf or nan, no error)
@@ -1292,48 +1734,261 @@ struct Gen {
     }
   }
 
-  // `math.sqrt(x)` and `math.abs(x)` whose callee was bound at load (State::bind_globals: the callee is a constant native): sqrtsd, and
-  // a negation of a negative integer (the most negative one stays) or the sign bit of a float cleared. TY_NONE when it is refused.
+  // The math library functions the code runs as operations (MathOp, nfcast_impl.hpp): the callee is a constant native (a field bound at
+  // load, State::bind_globals), or a local, an upvalue or a global that holds the function when the loop is compiled (entry_ok checks
+  // the binding at every takeover: Code::math_guards). The results are the interpreter's (nfcast_lib.cpp's m_floor and the others).
   static bool bound_native(const TierView& v) {
     TierView fv;
     tier_view(v.kids[0], fv);
     return fv.kind == TierView::K_CONST && fv.k.is_native();
   }
-  // A bound math function call gives one value: `math.sqrt(math.abs(x))` passes one argument.
-  static bool one_value(Node* n) {
-    TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_CALL || !bound_native(v)) return false;
+  // The value a callee names now: a constant, or what its binding holds in the frame the loop is compiled in.
+  bool callee_value(const TierView& fv, Value& out) const {
+    switch (fv.kind) {
+      case TierView::K_CONST: out = fv.k; return true;
+      case TierView::K_LOCAL: {
+        if (!fr || fv.slot < 0) return false;
+        const Value& sv = fr->base[fv.slot];
+        if (fv.flag && sv.t != T_CELL) return false;
+        out = fv.flag ? static_cast<Cell*>(sv.o)->v : sv;
+        return true;
+      }
+      case TierView::K_UPVAL:
+        if (!fr || fv.index < 0 || static_cast<std::uint32_t>(fv.index) >= fr->cl->nup || !fr->cl->up[fv.index]) return false;
+        out = fr->cl->up[fv.index]->v;
+        return true;
+      case TierView::K_GLOBAL:
+        if (!fr) return false;
+        out = fr->S->globals->get_str(fv.name);
+        return true;
+      case TierView::K_FIELD: {  // `math.floor`: a field of the table a global holds (a field that is there is read raw)
+        TierView ov;
+        tier_view(fv.kids[0], ov);
+        if (!fr || ov.kind != TierView::K_GLOBAL) return false;
+        Value g = fr->S->globals->get_str(ov.name);
+        if (g.t != T_TAB) return false;
+        out = g.tab()->get_str(fv.name);
+        return true;
+      }
+      default: return false;
+    }
+  }
+  // The MathOp of the call V, or 0: a query (math_call records the guard).
+  int math_op_of(const TierView& v) const {
+    if (v.kind != TierView::K_CALL) return 0;
     TierView fv;
     tier_view(v.kids[0], fv);
-    return native_math_op(fv.k) != 0;
+    Value cv;
+    if (!callee_value(fv, cv)) return 0;
+    if (fv.kind == TierView::K_LOCAL && (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))) return 0;
+    // In a count run a function read from a global or a field stays a call (through the helper, or refused, as it was): the
+    // interpreter counts the read of the global and of the field on the line of that node, which is not the code's to give.
+    if ((fv.kind == TierView::K_GLOBAL || fv.kind == TierView::K_FIELD) && count::enabled()) return 0;
+    return native_math_op(cv);
+  }
+  std::vector<Code::MathGuard> math_guards;
+  bool native_ops = false;
+  // A call that gives exactly one value: a math function the code runs as an operation.
+  bool one_value(Node* n) const {
+    TierView v;
+    tier_view(n, v);
+    return math_op_of(v) != 0;
+  }
+  // A site the code leaves for good when an operation's result is not of the kind the code has it as (Code::Site, FINISH): the
+  // interpreter runs the statement the operation is in from its start, and the rest of the iteration. That is the statement again, so
+  // nothing of it may have taken effect: no call of it has been made yet (its stores come after its operands). The number of the site,
+  // or 0 with the failure recorded.
+  int finish_site() {
+    if (levels.empty()) return fail("an operation that the interpreter may have to redo, in the condition of the loop"), 0;
+    if (inner_loops > 0) return fail("an operation that the interpreter may have to redo, in a loop inside the loop"), 0;
+    if (levels.back().done_calls > 0) return fail("an operation that the interpreter may have to redo, after a call in the same statement"), 0;
+    Code::Site site;
+    site.kind = Code::Site::FINISH;
+    for (int lv = static_cast<int>(levels.size()) - 1; lv >= 0; --lv) {
+      const Level& K = levels[static_cast<std::size_t>(lv)];
+      std::size_t from = lv == static_cast<int>(levels.size()) - 1 ? K.idx : K.idx + 1;  // the statement itself, then the ones after it
+      for (std::size_t j = from; j < K.kids->size(); ++j) site.chain.push_back((*K.kids)[j]);
+    }
+    for (const auto& kv : reg_of) {
+      if (is_tab(kv.second)) continue;  // a table: the frame holds it
+      site.bail_slots.push_back(kv.first);
+      site.bail_regs.push_back(kv.second);
+    }
+    site.line = line_stack.empty() ? 0 : line_stack.back();
+    if (!seen_from(levels.back().log_at, site.seen)) return 0;
+    sites.push_back(site);
+    stubs.push_back(a.label());
+    return static_cast<int>(sites.size());
+  }
+  // RAX (an integer or a float, T) as a double in XMM register X.
+  void rax_to_xmm(int x, int t) {
+    if (t == TY_INT) a.cvtsi2sd(x, RAX);
+    else a.movq_x_r(x, RAX);
   }
   int math_call(const TierView& v, int expect) {
     TierView fv;
     tier_view(v.kids[0], fv);
-    int op = native_math_op(fv.k);
+    int op = math_op_of(v);
     if (!op) return failt("a call of a library function the code does not lower");
-    if (v.kids.size() != 2 || (v.multi_last && !one_value(v.kids[1]))) return failt("a math function called with other than one argument");
-    int t = expr(v.kids[1], expect == TY_NONE ? TY_INT : expect);
+    std::size_t n = v.kids.size() - 1;
+    // The number of arguments: the function's own, and a last argument that may be several values (a call) only where the function
+    // does not look past it.
+    bool ok, fixed = true;
+    switch (op) {
+      case MO_MIN: case MO_MAX: ok = n >= 1 && n <= 8; fixed = false; break;
+      case MO_FMOD: ok = n == 2; break;
+      case MO_ATAN: ok = n == 1 || n == 2; fixed = n == 2; break;
+      case MO_LOG: ok = n == 1; fixed = false; break;
+      case MO_ULT: return failt("math.ult (the code has no boolean values)");
+      default: ok = n == 1; break;
+    }
+    if (!ok) return failt(std::string("math.") + math_op_name(op) + " called with a number of arguments the code does not lower");
+    if (v.multi_last && !fixed && !one_value(v.kids[n])) return failt("a math function whose last argument may be several values");
+    if (fv.kind != TierView::K_CONST) {  // through a binding: the guard
+      if (fv.kind == TierView::K_LOCAL) {
+        if (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))
+          return failt("a local used as a function that the loop also computes with or assigns");
+        callee_slots.insert(fv.slot);
+      }
+      Code::MathGuard g;
+      g.kind = fv.kind == TierView::K_UPVAL ? 0 : fv.kind == TierView::K_GLOBAL ? 1 : fv.kind == TierView::K_FIELD ? 3 : 2;
+      g.idx = fv.kind == TierView::K_UPVAL ? fv.index : fv.slot;
+      g.cell = fv.flag;
+      g.name = fv.name;
+      g.op = op;
+      if (fv.kind == TierView::K_FIELD) {
+        TierView ov;
+        tier_view(fv.kids[0], ov);
+        g.field = fv.name;
+        g.name = ov.name;
+      }
+      math_guards.push_back(g);
+    }
+    native_ops = true;
+    // The kind a call among the arguments is expected to give: the context's, else a float for the functions of floats.
+    int want = expect != TY_NONE ? expect : (op == MO_ABS || op == MO_MIN || op == MO_MAX || op == MO_TOINTEGER) ? TY_INT : TY_FLT;
+    if (op == MO_SQRT && expect == TY_NONE) want = TY_INT;  // (as it was)
+    if (op == MO_MIN || op == MO_MAX) {
+      for (std::size_t i = 1; i <= n; ++i)  // the arguments are of one kind: a leaf among them says which a call gives
+        if (leaf(v.kids[i])) want = is_float_leaf(v.kids[i]) ? TY_FLT : TY_INT;
+      int t = expr(v.kids[1], want);
+      if (t == TY_NONE) return TY_NONE;
+      for (std::size_t i = 2; i <= n; ++i) {  // best = the first; each next one replaces it when it is less (greater), as m_min does
+        a.push_rax();
+        int ti = expr(v.kids[i], t);
+        if (ti == TY_NONE) return TY_NONE;
+        if (ti != t) return failt("math.min or math.max of an integer and a float (the result's kind depends on the values)");
+        a.mov_rcx_rax();
+        a.pop_rax();
+        if (t == TY_INT) {
+          a.cmp_rax_rcx();
+          if (op == MO_MIN) a.cmovg_rax_rcx();  // v < best
+          else a.cmovl_rax_rcx();               // best < v
+        } else {
+          // minsd b, a is `b < a ? b : a`, maxsd b, a is `b > a ? b : a`: the second operand when the two are not ordered (a nan, two
+          // zeros), which is the interpreter's `v < best ? v : best` and `best < v ? v : best` with b = v and a = best.
+          to_xmm(TY_FLT, TY_FLT);
+          a.sd_op(op == MO_MIN ? a.in.minsd : a.in.maxsd, 1, 0);
+          a.movq_r_x(RAX, 1);
+        }
+      }
+      return t;
+    }
+    if (op == MO_FMOD || (op == MO_ATAN && n == 2)) {
+      int tl = TY_NONE, tr = TY_NONE;
+      if (!binary(v.kids[1], v.kids[2], tl, tr)) return TY_NONE;
+      if (op == MO_FMOD && tl == TY_INT && tr == TY_INT) {
+        // m_fmod on integers: a zero divisor is an error (the interpreter raises it), -1 gives 0, else C's remainder
+        zero_check();
+        if (!ok) return TY_NONE;
+        int norm = a.label(), done = a.label();
+        a.cmp_rcx_m1();
+        a.jcc(CC_NE, norm);
+        a.xor_eax_eax();
+        a.jmp(done);
+        a.bind(norm);
+        a.cqo();
+        a.idiv_rcx();
+        a.mov_rax_rdx();
+        a.bind(done);
+        return TY_INT;
+      }
+      to_xmm(tl, tr);
+      call_dbl2(reinterpret_cast<std::uintptr_t>(op == MO_FMOD ? &jit_cfmod : &jit_atan2));
+      return TY_FLT;
+    }
+    int t = expr(v.kids[1], want);
     if (t == TY_NONE) return TY_NONE;
     if (t != TY_INT && t != TY_FLT) return failt("a math function of something that is not a number");
-    if (op == 1) {
-      if (t == TY_INT) a.cvtsi2sd(0, RAX);
-      else a.movq_x_r(0, RAX);
-      a.sd_op(a.in.sqrtsd, 0, 0);
-      a.movq_r_x(RAX, 0);
-      return TY_FLT;
+    switch (op) {
+      case MO_SQRT:
+        rax_to_xmm(0, t);
+        a.sd_op(a.in.sqrtsd, 0, 0);
+        a.movq_r_x(RAX, 0);
+        return TY_FLT;
+      case MO_ABS: {
+        if (t == TY_FLT) {
+          a.btr_rax_63();
+          return TY_FLT;
+        }
+        int done = a.label();
+        a.test_rax_rax();
+        a.jcc(CC_GE, done);
+        a.neg_rax();
+        a.bind(done);
+        return TY_INT;
+      }
+      case MO_FLOOR:
+      case MO_CEIL:
+      case MO_TOINTEGER: {
+        if (t == TY_INT) return TY_INT;
+        // The truncation of the float; INT64_MIN is what cvttsd2si gives a nan or a float beyond the integers (and -2^63 itself): the
+        // interpreter has those. Then floor is one less when the truncation is above the float, ceil one more when it is below (the
+        // float has a fraction then, so it is within 2^52 and the step cannot wrap); tointeger wants the two equal.
+        int k = finish_site();
+        if (!k) return TY_NONE;
+        a.movq_x_r(0, RAX);
+        a.cvttsd2si(RAX, 0);
+        a.cmp_rax_1();
+        deopt_jump(CC_O, k);
+        a.cvtsi2sd(1, RAX);
+        a.ucomisd(1, 0);  // the truncation against the float
+        if (op == MO_TOINTEGER) {
+          deopt_jump(CC_NE, k);
+          return TY_INT;
+        }
+        int done = a.label();
+        a.jcc(op == MO_FLOOR ? CC_BE : CC_AE, done);
+        if (op == MO_FLOOR) a.sub_rax_1();
+        else a.add_rax_1();
+        a.bind(done);
+        return TY_INT;
+      }
+      default: {
+        std::uintptr_t fn = 0;
+        switch (op) {
+          case MO_SIN: fn = reinterpret_cast<std::uintptr_t>(&jit_sin); break;
+          case MO_COS: fn = reinterpret_cast<std::uintptr_t>(&jit_cos); break;
+          case MO_TAN: fn = reinterpret_cast<std::uintptr_t>(&jit_tan); break;
+          case MO_ASIN: fn = reinterpret_cast<std::uintptr_t>(&jit_asin); break;
+          case MO_ACOS: fn = reinterpret_cast<std::uintptr_t>(&jit_acos); break;
+          case MO_EXP: fn = reinterpret_cast<std::uintptr_t>(&jit_exp); break;
+          case MO_LOG: fn = reinterpret_cast<std::uintptr_t>(&jit_log); break;
+          default: break;
+        }
+        if (op == MO_ATAN) {  // one argument: atan2(y, 1.0)
+          rax_to_xmm(0, t);
+          a.mov_imm(RAX, bits_of(1.0));
+          a.movq_x_r(1, RAX);
+          call_dbl2(reinterpret_cast<std::uintptr_t>(&jit_atan2));
+          return TY_FLT;
+        }
+        if (!fn) return failt("a call of a library function the code does not lower");
+        rax_to_xmm(0, t);
+        call_dbl2(fn);
+        return TY_FLT;
+      }
     }
-    if (t == TY_FLT) {
-      a.btr_rax_63();
-      return TY_FLT;
-    }
-    int done = a.label();
-    a.test_rax_rax();
-    a.jcc(CC_GE, done);
-    a.neg_rax();
-    a.bind(done);
-    return TY_INT;
   }
 
   // XMM0 = RAX and XMM1 = RCX as doubles: an integer is converted (cvtsi2sd, rounded as the C conversion), a float is moved.
@@ -1388,13 +2043,15 @@ struct Gen {
   // RAX = left, RCX = right (their types in TL and TR). A leaf on either side needs no push: a leaf on the right is loaded into RCX
   // after the left is evaluated, and a leaf on the left is loaded into RAX after the right is evaluated (its value moved to RCX
   // first). Only two compound operands keep the left value on the machine stack while the right one is computed.
-  bool is_call(Node* n) {
+  bool is_call(Node* n) {  // (a math library function the code runs as an operation is not a call: its kind is known)
     TierView v;
     tier_view(n, v);
-    return v.kind == TierView::K_CALL;
+    return v.kind == TierView::K_CALL && !math_op_of(v);
   }
 
-  bool binary(Node* l, Node* r, int& tl, int& tr) {
+  // FLEX: the operation is arithmetic that converts an integer operand beside a float one (not a comparison, which is exact on an
+  // integer and a float): a table element beside a float leaf may then be of either kind (see index_value).
+  bool binary(Node* l, Node* r, int& tl, int& tr, bool flex = false) {
     bool lc = is_call(l), rc = is_call(r);
     if (lc && rc) return fail("two calls in one operation");
     if (rc) {  // the call is the right operand: the left one is computed first, and the call expects its kind
@@ -1417,13 +2074,13 @@ struct Gen {
       return true;
     }
     if (leaf(r)) {
-      tl = expr_hint(l, is_float_leaf(r));
+      tl = expr_hint(l, is_float_leaf(r), flex);
       if (tl == TY_NONE) return false;
       tr = leaf_into(r, RCX);
       return tr != TY_NONE;
     }
     if (leaf(l)) {
-      tr = expr_hint(r, is_float_leaf(l));
+      tr = expr_hint(r, is_float_leaf(l), flex);
       if (tr == TY_NONE) return false;
       a.mov_rcx_rax();
       tl = leaf_into(l, RAX);
@@ -1490,6 +2147,7 @@ struct Gen {
     call_c(reinterpret_cast<std::uintptr_t>(&jit_call_helper));
     if (m > 0) a.release(m);
     if (!units.empty()) units.back().called = true;
+    ++levels.back().done_calls;
     // The site: the locals as they are here, and the chain of the statements the interpreter runs after a call that stops the code.
     Code::Site site;
     site.kind = Code::Site::CALL;
@@ -1700,6 +2358,26 @@ struct Gen {
         if (truthy == jump_if) a.jmp(target);
         return true;
       }
+      case TierView::K_VAINDEX: {
+        if (v.name) break;  // `name.n`: a number
+        // The truth of a vararg: false for a nil (also past the end: nothing can answer for it) and for false, true otherwise.
+        if (expr(v.kids[0]) != TY_INT) return fail("a vararg read at a key that is not an integer expression");
+        int false_l = a.label(), end = a.label();
+        if (!vararg_addr(false_l)) return false;
+        a.movzx_eax_mem8(RCX);
+        a.cmp_eax_imm8(T_TRUE);
+        if (jump_if) {
+          a.jcc(CC_AE, target);
+        } else {
+          a.jcc(CC_AE, end);
+          a.jmp(target);
+        }
+        a.jmp(end);
+        a.bind(false_l);
+        if (!jump_if) a.jmp(target);
+        a.bind(end);
+        return true;
+      }
       case TierView::K_INDEX: {  // a table element: its truth. A nil (a hole, or a lookup that a metatable could answer) leaves the code
         int tr = table_of(v.kids[0]);
         if (tr < 0) return false;
@@ -1832,6 +2510,7 @@ struct Gen {
         for (std::size_t i = 0; i < v.kids.size(); ++i) {
           levels.back().idx = i;
           levels.back().calls = 0;
+          levels.back().done_calls = 0;
           levels.back().log_at = log.size();
           if (!stmt(v.kids[i])) {
             levels.pop_back();
@@ -1848,6 +2527,27 @@ struct Gen {
         bool saved = tab_ok;
         tab_ok = false;  // a table element read into a local is refused (see index_value)
         bool r = v.kind == TierView::K_DECL ? decl(v) : assign(v);
+        tab_ok = saved;
+        int cont = units.back().cont;
+        pop_unit();
+        a.bind(cont);
+        return r;
+      }
+      case TierView::K_BIND: {  // the key of a compound assignment, evaluated once into its hidden slot: a declaration of that slot
+        push_unit(make_unit(n, U_STMT));
+        units.back().cont = a.label();
+        bool saved = tab_ok;
+        tab_ok = false;
+        bool r = false;
+        int t = expr(v.kids[0], TY_INT);
+        if (t != TY_NONE) {
+          int reg = declare_reg(v.slot, t);
+          if (reg >= 0) {
+            a.store(reg, RAX);
+            seen.insert(v.slot);
+            r = true;
+          }
+        }
         tab_ok = saved;
         int cont = units.back().cont;
         pop_unit();
@@ -1984,10 +2684,15 @@ struct Gen {
     if (!tierup_check()) return false;
     if (!branch(v.cond, false, exit)) return false;
     breaks.push_back(exit);
-    conts.push_back(top);
+    int cont = gc_word >= 0 ? a.label() : top;  // a `continue` passes the safe point of the edge too
+    conts.push_back(cont);
     if (!stmt(v.blocks[0])) return false;
     conts.pop_back();
     breaks.pop_back();
+    if (gc_word >= 0) {
+      a.bind(cont);
+      safepoint();
+    }
     a.jmp(top);
     a.bind(exit);
     a.leave_loop();
@@ -2007,6 +2712,7 @@ struct Gen {
     breaks.pop_back();
     a.bind(cont);
     if (!branch(v.cond, true, exit)) return false;
+    safepoint();
     a.jmp(top);
     a.bind(exit);
     a.leave_loop();
@@ -2026,6 +2732,7 @@ struct Gen {
     else a.mov_imm(RCX, step_const);
     a.add_rax_rcx();
     a.store(hi, RAX);
+    safepoint();  // (the interpreter's loop has none after its last iteration)
     a.jmp(top);
   }
 
@@ -2142,6 +2849,7 @@ struct Gen {
     breaks.pop_back();
     a.bind(cont);
     fincrement(hi, hs);
+    safepoint();  // (the interpreter's float loop has it before its test)
     next_continue(hi, hl, hs, top);
     a.bind(done);
     a.leave_loop();
@@ -2214,6 +2922,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
   TierView v;
   tier_view(loop, v);
   g.collect(loop);
+  if (g.grow_ok && (g.may_alloc || g.stress)) g.gc_word = g.new_reg(false);  // (not in a count run: its code is as it was)
   Gen::AtLine at(g, loop);  // the prologue, the loop's own test and step, the exits and the stubs are the loop header's line
   g.a.prologue();
   // The entries (see Code::Site): the prologue jumps to the dispatch at the end of the code, which goes to the top of the loop (entry 0)
@@ -2275,6 +2984,7 @@ bool top_level(Gen& g, Node* loop, int kind, Code& code) {
     g.breaks.pop_back();
     g.a.bind(cont);
     g.fincrement(hi, hs);
+    g.safepoint();
     g.a.bind(check);
     g.next_continue(hi, hl, hs, top);
     g.a.bind(done);
@@ -2416,6 +3126,17 @@ static const char* helper_name(std::uintptr_t fn) {
       {reinterpret_cast<std::uintptr_t>(&jit_le_fi), "nfcast::jit::jit_le_fi"},
       {reinterpret_cast<std::uintptr_t>(&jit_eq), "nfcast::jit::jit_eq"},
       {reinterpret_cast<std::uintptr_t>(&jit_forlimit), "nfcast::jit::jit_forlimit"},
+      {reinterpret_cast<std::uintptr_t>(&jit_sin), "nfcast::jit::jit_sin"},
+      {reinterpret_cast<std::uintptr_t>(&jit_cos), "nfcast::jit::jit_cos"},
+      {reinterpret_cast<std::uintptr_t>(&jit_tan), "nfcast::jit::jit_tan"},
+      {reinterpret_cast<std::uintptr_t>(&jit_asin), "nfcast::jit::jit_asin"},
+      {reinterpret_cast<std::uintptr_t>(&jit_acos), "nfcast::jit::jit_acos"},
+      {reinterpret_cast<std::uintptr_t>(&jit_exp), "nfcast::jit::jit_exp"},
+      {reinterpret_cast<std::uintptr_t>(&jit_log), "nfcast::jit::jit_log"},
+      {reinterpret_cast<std::uintptr_t>(&jit_atan2), "nfcast::jit::jit_atan2"},
+      {reinterpret_cast<std::uintptr_t>(&jit_cfmod), "nfcast::jit::jit_cfmod"},
+      {reinterpret_cast<std::uintptr_t>(&jit_store_helper), "nfcast::jit::jit_store_helper"},
+      {reinterpret_cast<std::uintptr_t>(&jit_tab_len), "nfcast::jit::jit_tab_len"},
   };
   for (const auto& h : helpers)
     if (h.fn == fn) return h.name;
@@ -2528,7 +3249,7 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
 }
 
 // What the readers of the code get (Code::name, code_bytes, insn_starts, pc_lines): the encoder's marks of the BYTES it emitted.
-void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes) {
+void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f, std::size_t bytes, int version) {
   const char* what = kind == TierLoopState::FOR_INT   ? "for loop"
                      : kind == TierLoopState::FOR_FLT ? "float for loop"
                      : kind == TierLoopState::WHILE   ? "while loop"
@@ -2536,6 +3257,7 @@ void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f,
   const Proto* p = f.cl ? f.cl->proto : nullptr;
   c.name = std::string(what) + " at " + (p ? p->chunk : std::string("?")) + ":" + std::to_string(loop->line);
   if (p && !p->name.empty()) c.name += " in " + p->name;
+  if (version > 1) c.name += " (version " + std::to_string(version) + ")";
   if (p) {
     c.chunk = p->chunk;
     c.function = p->name;
@@ -2680,7 +3402,7 @@ static void perf_note(const Code& code, std::size_t bytes, const std::string& na
 }
 #endif
 
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup) {
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup, int version) {
 #if NFCAST_JIT_X64
   if (!value_layout_ok()) {
     why = "the layout of a value is not the one the JIT reads (a tag byte, then the payload at 8)";
@@ -2694,6 +3416,8 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   Gen g1;
   g1.fr = &f;
   g1.tierup = tierup;
+  g1.grow_ok = !count::enabled();
+  g1.stress = f.S->gc_stress;
   Code c1;
   c1.kind = kind;
   if (!top_level(g1, loop, kind, c1) || !g1.a.finish()) {
@@ -2721,6 +3445,8 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
     gp.reset(new Gen());
     gp->fr = &f;
     gp->tierup = tierup;
+    gp->grow_ok = g1.grow_ok;
+    gp->stress = g1.stress;
     gp->a.set_phys(phys);
     if (attempt == 0) gp->a.set_targets(targets);
     code.reset(new Code());
@@ -2746,7 +3472,13 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   }
   code->nregs = g.nregs;
   code->ctx_reg = g.ctx_word;
+  code->math_guards = g.math_guards;
+  code->native_ops = g.native_ops;
   code->tierup_word = g.tierup_word;
+  code->gc_word = g.gc_word;
+  code->peeks = g.peeks;
+  code->loop = loop;
+  code->tierup_arg = tierup;
   code->reg_float = g.flt;
   code->reg_tab = g.tab;
   code->sites = g.sites;
@@ -2783,7 +3515,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   code->mem = mem;
   code->size = size;
   code->fn = reinterpret_cast<int (*)(std::int64_t*, int)>(reinterpret_cast<std::uintptr_t>(mem));
-  describe(*code, g, loop, kind, f, bytes);
+  describe(*code, g, loop, kind, f, bytes, version);
   if (counted) {
     code->insn_starts = cn.starts;
     code->pc_lines = cn.lines;
@@ -2807,6 +3539,7 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   (void)kind;
   (void)f;
   (void)tierup;
+  (void)version;
   why = "the JIT is not available on this host (it is written for x86-64 Linux)";
   return nullptr;
 #endif
