@@ -209,6 +209,9 @@ const SendRow kSendRows[] = {
     {"pack", 0, 1, 1, "mrbbc_pack", "rr1", 0, ' '},
     {"unpack", 0, 1, 1, "mrbbc_unpack", "rr1", 0, ' '},
     {"unpack1", 0, 1, 1, "mrbbc_unpack1", "rr1", 0, ' '},
+    // PACKED_STRUCT: the bytes of a Struct.packed instance's members, and an instance of the class made from a String's bytes
+    {"to_bytes", 0, 0, 0, "mrbbc_packed_bytes", "rr", 0, ' '},
+    {"from_bytes", 0, 1, 2, "mrbbc_packed_from", "rvC", 0, ' ', "pk"},
     // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
     {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},
     {"call", 0, 0, 15, "mrbbc_blk_call", "rvC", 0, ' ', "b"},
@@ -538,6 +541,25 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // PACKED_STRUCT: Struct.packed of literal members and types (packed_names): the Struct class and each member's reader and
+  // writer, as Struct.new's, then each member's type (mrbbc_struct_pack), which makes the class's instances keep it as bytes
+  if (const auto pk = sh.struct_packed.find({&c.irep, in.pc}); pk != sh.struct_packed.end() && name == "packed") {
+    c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
+    const auto &members = sh.struct_sites.at({&c.irep, in.pc});
+    for (std::size_t m = 0; m < members.size(); ++m) {
+      c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(members[m])) + " " +
+             sym_cstr(sh, std::get<0>(members[m]) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(members[m])) + " (const long " +
+             num(std::get<1>(members[m])) + ") (const long " + num(std::get<2>(members[m])) + ")))");
+      c.line("(eval (call void &\"mrbbc_struct_pack\" " + c.reg(a) + " (const int " + num(pk->second[m]) + ")))");
+    }
+    return;
+  }
+  // (any other call of a `packed` the program does not define: the members and their types must be known here, as the
+  // accessors and the layout are made from them)
+  if (name == "packed" && sh.defined.count(name) == 0) {
+    throw Refused("refused: " + std::string(in.name) + " of method 'packed' takes literal `member: :type` keywords on the constant "
+                  "Struct, the types u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 (pc " + std::to_string(in.pc) + ")");
+  }
   // NIL_SPLIT: the facts give the receiver as nil or a value of one kind (an instance variable before its first store, a
   // result that may be nil). One test of nil, then the send as the kind alone lowers it; nil takes the send as it was.
   if (c.send_maybe != kTyNone && c.site_facts != nullptr && mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 &&

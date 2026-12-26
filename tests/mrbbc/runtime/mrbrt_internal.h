@@ -564,6 +564,10 @@ typedef struct MConst {
   struct MConst *next;
 } MConst;
 
+/* PACKED_STRUCT (mrbrt.c): the byte layout of the members of a Struct.packed class: member i (the ivar key smembers[i], its
+ * symbol) is the bytes of its type (MRBBC_PK_*) at off; size is the bytes of an instance's members, a multiple of align. */
+typedef struct PkField { const char *ivar; long sym; uint32_t off; uint8_t kind; } PkField;
+typedef struct PkLayout { long n; uint32_t end, size, align; PkField f[]; } PkLayout;
 /* The parts of a class few classes have: written through cls_x, which makes the record, and read through cls_xr, which gives
  * an empty one while there is none. */
 typedef struct MClassX {
@@ -593,6 +597,7 @@ typedef struct MClassX {
   /* the names autoload(name, path) gave it (mrbbc_autoload_note): priv is private_constant's, for the constant when it is set */
   struct MConst *autoloads;
   struct MClass *modcls; /* a module made by a program's subclass of Module (`class Mod < Module`): that class, else NULL */
+  struct PkLayout *pk;   /* PACKED_STRUCT: the byte layout of the members of a Struct.packed class (mrbrt.c), else NULL */
 } MClassX;
 
 typedef struct MClass {
@@ -617,6 +622,7 @@ typedef struct MClass {
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
   uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
+  uint8_t is_packed : 1;        /* a class made by Struct.packed, or a subclass: its instances keep the members as bytes (MClassX's pk) */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the

@@ -1608,6 +1608,17 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 void mrbbc_struct_new(MV *dst, const MV *recv);
 /* Struct.new("Name", ...): cls is the constant Struct::Name */
 void mrbbc_struct_named(const MV *cls, const MV *name);
+/* PACKED_STRUCT (Struct.packed(a: :u32, b: :f64); docs/notes/mrbbc-packed-struct.md): after a member's mrbbc_struct_member, its
+ * type. The instances of the class then keep that member as bytes of the type, laid out as C lays out a struct of the
+ * members in order (each at a multiple of its size, the whole a multiple of the largest), instead of as a value. */
+enum { MRBBC_PK_U8, MRBBC_PK_I8, MRBBC_PK_U16, MRBBC_PK_I16, MRBBC_PK_U32, MRBBC_PK_I32, MRBBC_PK_U64, MRBBC_PK_I64,
+       MRBBC_PK_F32, MRBBC_PK_F64 };
+void mrbbc_struct_pack(const MV *cls, int kind);
+/* dst = recv.to_bytes: a binary String of the bytes of a packed instance's members (the layout's size, padding 0).
+ * dst = argv[0].from_bytes(argv[1][, argv[2]]): a new instance of the packed class whose members are the bytes of the
+ * String at the offset (0 without one); ArgumentError when the String is shorter. initialize does not run. */
+void mrbbc_packed_bytes(MV *dst, const MV *recv);
+void mrbbc_packed_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */

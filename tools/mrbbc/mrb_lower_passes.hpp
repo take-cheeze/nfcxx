@@ -499,7 +499,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       sh.type_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
       int kwinit = 0;
-      const std::vector<std::string> members = struct_names(irep, insns, i, &kwinit);
+      std::vector<std::string> members = struct_names(irep, insns, i, &kwinit);
+      if (members.empty()) {
+        // Struct.packed of literal members and types (packed_names): a Struct site, and its members' type codes
+        std::vector<int> kinds;
+        members = packed_names(irep, insns, i, &kinds);
+        if (!members.empty()) sh.struct_packed[{&irep, in.pc}] = kinds;
+      }
       // (member names known at run time: the run-time reader and writer are theirs)
       if (struct_dyn_site(irep, insns, i)) {
         sh.struct_dyn_sites.insert({&irep, in.pc});

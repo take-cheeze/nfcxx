@@ -5304,7 +5304,8 @@ static void struct_init(const MV *obj, long argc, long kw) {
     const MV *h = &obj[1];
     MV nil = nil_value();
     h = conv_arg(h, MRBBC_HASH);
-    for (i = 0; i < cls_xr(c)->nsmembers; i++) mrbbc_setiv(obj, cls_xr(c)->smembers[i], &nil);
+    /* (PACKED_STRUCT: a member not given stays 0) */
+    for (i = 0; !c->is_packed && i < cls_xr(c)->nsmembers; i++) mrbbc_setiv(obj, cls_xr(c)->smembers[i], &nil);
     for (j = 0; j < hash_of(h)->len; j++) {
       const MV *key = &hash_of(h)->keys[j];
       for (i = 0; i < cls_xr(c)->nsmembers; i++) {
@@ -5334,7 +5335,7 @@ static void struct_init(const MV *obj, long argc, long kw) {
     return;
   }
   if (argc > cls_xr(c)->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
-  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
+  for (i = 0; i < (c->is_packed ? argc : cls_xr(c)->nsmembers); i++) {
     MV v = i < argc ? obj[1 + i] : nil_value();
     mrbbc_setiv(obj, cls_xr(c)->smembers[i], &v);
   }
@@ -5487,6 +5488,16 @@ static void inherit_members(MClass *c, const MClass *sup) {
     if (x->smembers == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     memcpy(x->smembers, cls_xr(sup)->smembers, (size_t)cls_xr(sup)->nsmembers * sizeof *x->smembers);
     x->nsmembers = cls_xr(sup)->nsmembers;
+  }
+  if (sup->is_packed) {
+    /* PACKED_STRUCT: the subclass's instances are laid out as the superclass's */
+    const PkLayout *l = cls_xr(sup)->pk;
+    const size_t bytes = sizeof *l + (size_t)l->n * sizeof(PkField);
+    MClassX *x = cls_x(c);
+    x->pk = malloc(bytes);
+    if (x->pk == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(x->pk, l, bytes);
+    c->is_packed = 1;
   }
 }
 
@@ -7793,7 +7804,14 @@ static inline double *ivar_d(MV *v) { return &((IvSlot *)(void *)v)->d; }
  * MObj): an object whose ivars fit makes no allocation of its own for them. */
 RT_SHARED MObj *obj_new(MClass *c) {
   unsigned n = c != NULL ? (unsigned)c->ivl_n : 0, j;
-  MObj *o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
+  MObj *o;
+  if (c != NULL && c->is_packed) {
+    /* PACKED_STRUCT: no inline slot, and the members' bytes (zeroed: every member starts at 0) after the header */
+    o = gc_alloc(GC_OBJ, sizeof *o + cls_xr(c)->pk->size);
+    o->cls = c;
+    return o;
+  }
+  o = gc_alloc(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
   o->cls = c;
   o->nslot = (unsigned char)n;
   for (j = 0; j < n; j++) o->slot[j].val = iv_undef();
@@ -8215,6 +8233,154 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
   return NULL;
 }
 
+
+/* ---- PACKED_STRUCT: the members of a Struct.packed class, kept as bytes (docs/notes/mrbbc-packed-struct.md) ----
+ * The class is a Struct class: its members are named by the ivar keys of smembers, and everything a Struct does reads and
+ * writes them through the instance variable calls below (mrbbc_getiv, ivar_set and the inline-cache forms). An instance of
+ * a packed class has no inline slot (obj_new); the bytes of its members follow its header, and those calls read and write
+ * a member there (pk_get, pk_set) instead of in a variable. No inline cache is filled for a member (there is no value to
+ * point to), so the lowered code's own hit never sees one. Any other instance variable of the object is on its list, as
+ * ever. */
+static const uint8_t pk_bytes[] = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+static const char *const pk_names[] = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"};
+static inline int pk_obj(const MV *self) { return tag_of(self) == MRBBC_OBJ && obj_of(self)->cls->is_packed; }
+static inline unsigned char *pk_data(const MObj *o) { return (unsigned char *)(uintptr_t)(o + 1); }
+static const PkField *pk_named(const MClass *c, const char *name) {
+  const PkLayout *l = cls_xr(c)->pk;
+  long i;
+  if (l == NULL) return NULL;
+  for (i = 0; i < l->n; i++) if (l->f[i].ivar == name) return &l->f[i];
+  for (i = 0; i < l->n; i++) if (strcmp(l->f[i].ivar, name) == 0) return &l->f[i];
+  return NULL;
+}
+static const PkField *pk_sym(const MClass *c, long sym) {
+  const PkLayout *l = cls_xr(c)->pk;
+  long i;
+  if (l == NULL) return NULL;
+  for (i = 0; i < l->n; i++) if (l->f[i].sym == sym) return &l->f[i];
+  return NULL;
+}
+static int pk_u64_of_big(const MV *v, uint64_t *out);
+RT_SHARED double big_double_mv(const MV *v);
+
+void mrbbc_struct_pack(const MV *cls, int kind) {
+  MClass *c = cls_of(cls);
+  MClassX *x = cls_x(c);
+  const long n = x->pk != NULL ? x->pk->n : 0;
+  PkLayout *l;
+  uint32_t size;
+  if (kind < 0 || kind > MRBBC_PK_F64 || n >= x->nsmembers) mrbbc_raise("ArgumentError", "unknown type of a packed Struct member");
+  l = realloc(x->pk, sizeof *l + (size_t)(n + 1) * sizeof(PkField));
+  if (l == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (n == 0) l->end = 0, l->align = 1;
+  size = pk_bytes[kind];
+  l->f[n].ivar = x->smembers[n];
+  l->f[n].sym = intern(x->smembers[n]);
+  l->f[n].kind = (uint8_t)kind;
+  l->f[n].off = (l->end + size - 1) / size * size;
+  l->end = l->f[n].off + size;
+  if (size > l->align) l->align = size;
+  l->size = (l->end + l->align - 1) / l->align * l->align;
+  l->n = n + 1;
+  x->pk = l;
+  c->is_packed = 1;
+}
+
+/* dst = the member f of the packed object self (dst may be self). A Float, and an Integer outside the small range, is a
+ * new object: it is made without collecting (the next allocation collects), as ary_flt_seen makes its boxes, because the
+ * runtime reads a Struct's members through mrbbc_getiv while it holds new objects in C locals (an instance variable's
+ * read does not allocate). A NoMemoryError gives gc_busy back (flt_seen_abort). */
+static int gc_busy;
+static int flt_seen_busy;
+static void pk_get(MV *dst, const MV *self, const PkField *f) {
+  const unsigned char *p = pk_data(obj_of(self)) + f->off;
+  uint64_t w = 0;
+  memcpy(&w, p, pk_bytes[f->kind]); /* (the host's byte order; the low bytes of w on a little-endian one) */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w >>= 8 * (8 - pk_bytes[f->kind]);
+#endif
+  flt_seen_busy = gc_busy;
+  gc_busy = 1;
+  switch (f->kind) {
+    case MRBBC_PK_U8: case MRBBC_PK_U16: case MRBBC_PK_U32: rc_fput(dst, int_value((int64_t)w)); break;
+    case MRBBC_PK_I8: rc_fput(dst, int_value((int8_t)w)); break;
+    case MRBBC_PK_I16: rc_fput(dst, int_value((int16_t)w)); break;
+    case MRBBC_PK_I32: rc_fput(dst, int_value((int32_t)w)); break;
+    case MRBBC_PK_I64: rc_fput(dst, int_value((int64_t)w)); break;
+    case MRBBC_PK_U64: int_of_u64(dst, w); break;
+    case MRBBC_PK_F32: {
+      float x;
+      memcpy(&x, p, sizeof x);
+      mv_fstore(dst, flt_value((double)x));
+      break;
+    }
+    default: {
+      double x;
+      memcpy(&x, p, sizeof x);
+      mv_fstore(dst, flt_value(x));
+    }
+  }
+  gc_busy = flt_seen_busy;
+  flt_seen_busy = -1;
+}
+static void pk_bad(const char *cls, const char *what, const PkField *f) __attribute__((noreturn));
+static void pk_bad(const char *cls, const char *what, const PkField *f) {
+  char msg[200];
+  snprintf(msg, sizeof msg, "%.60s for the packed member %.80s (%s)", what, f->ivar + 1, pk_names[f->kind]);
+  mrbbc_raise(cls, persist_name(msg));
+}
+/* the member f of the packed object self = the Float d */
+static void pk_set_d(const MV *self, const PkField *f, double d) {
+  unsigned char *p;
+  check_mutable(self);
+  if (f->kind < MRBBC_PK_F32) pk_bad("TypeError", "Float is not an Integer", f);
+  p = pk_data(obj_of(self)) + f->off;
+  if (f->kind == MRBBC_PK_F64) memcpy(p, &d, sizeof d);
+  else {
+    float x = (float)d;
+    memcpy(p, &x, sizeof x);
+  }
+}
+/* the member f of the packed object self = val: an Integer of the member's range, or for a Float member a Float or an
+ * Integer; TypeError for another value (nil too: a member is never unset), RangeError for an Integer outside the range */
+static void pk_set(const MV *self, const PkField *f, const MV *val) {
+  static const int64_t lo[] = {0, INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN};
+  static const int64_t hi[] = {UINT8_MAX, INT8_MAX, UINT16_MAX, INT16_MAX, UINT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX};
+  const int tag = tag_of(val);
+  uint64_t w;
+  check_mutable(self); /* (a frozen object raises before the value is looked at) */
+  if (f->kind >= MRBBC_PK_F32) {
+    if (tag == MRBBC_FLT) pk_set_d(self, f, flt_of(val));
+    else if (tag == MRBBC_INT) pk_set_d(self, f, (double)int_of(val));
+    else if (tag == MRBBC_BIG) pk_set_d(self, f, big_double_mv(val));
+    else {
+      char what[60];
+      snprintf(what, sizeof what, "%.40s is not a Float", tag == MRBBC_NIL ? "nil" : type_text(val));
+      pk_bad("TypeError", what, f);
+    }
+    return;
+  }
+  if (tag == MRBBC_INT) {
+    const int64_t i = int_of(val);
+    if (i < lo[f->kind] || i > hi[f->kind]) {
+      char what[60];
+      snprintf(what, sizeof what, "%lld is out of range", (long long)i);
+      pk_bad("RangeError", what, f);
+    }
+    w = (uint64_t)i;
+  } else if (tag == MRBBC_BIG) {
+    if (f->kind != MRBBC_PK_U64 || !pk_u64_of_big(val, &w)) pk_bad("RangeError", "bignum is out of range", f);
+  } else {
+    char what[60];
+    snprintf(what, sizeof what, "%.40s is not an Integer", tag == MRBBC_NIL ? "nil" : type_text(val));
+    pk_bad("TypeError", what, f);
+  }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w <<= 8 * (8 - pk_bytes[f->kind]);
+#endif
+  memcpy(pk_data(obj_of(self)) + f->off, &w, pk_bytes[f->kind]);
+}
+
 /* the value of self's ivar name (an object's or a class's), or NULL when it has none */
 static MV *ivholder(const MV *self, int make);
 static void copy_ivars(const MV *copy, const MV *orig);
@@ -8234,7 +8400,13 @@ static MV *ivar_ref(const MV *self, const char *name) {
 }
 
 void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
-  MV *v = ivar_ref(self, name);
+  MV *v;
+  const PkField *pf;
+  if (pk_obj(self) && (pf = pk_named(obj_of(self)->cls, name)) != NULL) {
+    pk_get(dst, self, pf);
+    return;
+  }
+  v = ivar_ref(self, name);
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
 }
 
@@ -8325,13 +8497,61 @@ static void ivar_ic_klearn_unset(IvarIC *ic, const MV *self, const char *name, l
   if (j >= 0 && j < o->nslot) ivar_ic_klearn(ic, o, j);
 }
 
+/* PACKED_STRUCT: the member of the packed object self that an ivar site reads or writes, or NULL (self is not packed, or the
+ * name is no member's). A member has no variable for the cell to point to, so the cell's hit (self, node, epoch) is never
+ * filled for one; its class half learns the member instead: kcls is the class and kpack the ivar epoch with PK_KBIT set
+ * (which no IVAR_CLASS entry has, so ivar_ic_kslot never takes it for a slot) and the member's index + 1. A collection bumps
+ * the epoch, so the class is not one freed since. sym is the site's symbol (--sym-ids: the program's index) when name is NULL. */
+#define PK_KBIT (1ull << 55)
+static inline __attribute__((always_inline)) const PkField *pk_site(IvarIC *ic, const MV *self, const char *name, int sym) {
+  const MObj *o;
+  const PkField *f;
+  if (!pk_obj(self)) return NULL;
+  o = obj_of(self);
+  if (ic->kcls == o->cls && ic->kpack >> 8 == (IVAR_KEPOCH | PK_KBIT)) return &cls_xr(o->cls)->pk->f[(ic->kpack & 0xff) - 1];
+#if !MRBBC_NO_SYMTAB
+  f = name != NULL ? pk_named(o->cls, name) : pk_sym(o->cls, sym_static_id(sym));
+#else
+  (void)sym;
+  f = name != NULL ? pk_named(o->cls, name) : NULL;
+#endif
+  if (f != NULL && f - cls_xr(o->cls)->pk->f < 255) {
+    ic->kcls = o->cls;
+    ic->kpack = (IVAR_KEPOCH | PK_KBIT) << 8 | (unsigned long long)(f - cls_xr(o->cls)->pk->f + 1);
+  }
+  return f;
+}
+#if MRBBC_IVAR_FLT
+/* a Float member's double, given to a Float reader (mrbbc_getiv_ic_give): 1, or 0 for an Integer member */
+static inline int pk_give(const MV *self, const PkField *f) {
+  const unsigned char *p = pk_data(obj_of(self)) + f->off;
+  if (f->kind == MRBBC_PK_F64) {
+    double d;
+    memcpy(&d, p, sizeof d);
+    mrbbc_fret_give(d);
+    return 1;
+  }
+  if (f->kind == MRBBC_PK_F32) {
+    float x;
+    memcpy(&x, p, sizeof x);
+    mrbbc_fret_give((double)x);
+    return 1;
+  }
+  return 0;
+}
+#endif
 
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MV *v;
   const int fresh = ic->epoch == (long)ivar_epoch;
+  const PkField *pf;
   if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
+    return;
+  }
+  if ((pf = pk_site(ic, self, name, 0)) != NULL) {
+    pk_get(dst, self, pf);
     return;
   }
   if ((v = ivar_ic_kslot(ic, self)) != NULL) {
@@ -8389,6 +8609,11 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v = NULL;
+  const PkField *pf = pk_site(ic, self, name, 0);
+  if (pf != NULL) {
+    if (!pk_give(self, pf)) pk_get(dst, self, pf);
+    return;
+  }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
   } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
@@ -8407,6 +8632,11 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
   IvarIC *ic = cell;
   MV *v;
+  const PkField *pf = pk_site(ic, self, name, 0);
+  if (pf != NULL) {
+    pk_set(self, pf, val);
+    return;
+  }
   /* a cached object can still be frozen since */
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
     rc_set_item(ic->node, *val);
@@ -8435,6 +8665,11 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
 /* self.@name = the Float d, kept unboxed in the variable (the lowering's SETIV of a Float an operator left in a double): the
  * instance variable is set as mrbbc_setiv_ic sets it (a frozen self raises), then holds d. */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
+  const PkField *pf = pk_site(cell, self, name, 0);
+  if (pf != NULL) {
+    pk_set_d(self, pf, d);
+    return;
+  }
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v;
@@ -8483,8 +8718,13 @@ void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
     return;
   }
   const int fresh = ic->epoch == (long)ivar_epoch;
+  const PkField *pf;
   if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
+    return;
+  }
+  if ((pf = pk_site(ic, self, NULL, sym)) != NULL) {
+    pk_get(dst, self, pf);
     return;
   }
   if ((v = ivar_ic_kslot(ic, self)) != NULL) {
@@ -8512,6 +8752,13 @@ void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) {
     mrbbc_getiv_ic_give(dst, self, sym_at(sym), cell);
     return;
   }
+  {
+    const PkField *pf = pk_site(ic, self, NULL, sym);
+    if (pf != NULL) {
+      if (!pk_give(self, pf)) pk_get(dst, self, pf);
+      return;
+    }
+  }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
   } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
@@ -8533,6 +8780,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
     mrbbc_setiv_ic(self, sym_at(sym), val, cell);
     return;
+  }
+  {
+    const PkField *pf = pk_site(ic, self, NULL, sym);
+    if (pf != NULL) {
+      pk_set(self, pf, val);
+      return;
+    }
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
     rc_set_item(ic->node, *val);
@@ -8559,6 +8813,12 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
 }
 
 void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) {
+  const PkField *pf = symtab_sorted == NULL && symtab != NULL && sym < symtab_n ? pk_site(cell, self, sym_at(sym), 0)
+                                                                                  : pk_site(cell, self, NULL, sym);
+  if (pf != NULL) {
+    pk_set_d(self, pf, d);
+    return;
+  }
 #if MRBBC_IVAR_FLT
   IvarIC *ic = cell;
   MV *v;
@@ -8738,6 +8998,13 @@ static int is_main_object(const MV *v) {
 /* self.@name = val; sym is name's symbol, or -1 when the caller has not looked it up */
 static void ivar_set(const MV *self, const char *name, long sym, const MV *val) {
   MV *v;
+  if (pk_obj(self)) {
+    const PkField *pf = sym >= 0 ? pk_sym(obj_of(self)->cls, sym) : pk_named(obj_of(self)->cls, name);
+    if (pf != NULL) {
+      pk_set(self, pf, val);
+      return;
+    }
+  }
   check_mutable(self);
   if (tag_of(self) == MRBBC_OBJ) {
     MObj *o = obj_of(self);
@@ -8806,6 +9073,13 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   if (tag_of(self) != MRBBC_OBJ) {
     mrbbc_getiv(dst, self, sym_name(sym_static_id(name)));
     return;
+  }
+  if (pk_obj(self)) {
+    const PkField *pf = pk_sym(obj_of(self)->cls, sym_static_id(name));
+    if (pf != NULL) {
+      pk_get(dst, self, pf);
+      return;
+    }
   }
   {
     /* a ROM layout holds the program's index itself: no symbol to look up where the variable has a slot */
@@ -13290,6 +13564,45 @@ static void bn_of(MBig *x, const MV *v) {
     x->neg = i < 0;
   }
   bn_trim(x);
+}
+
+void mrbbc_packed_bytes(MV *dst, const MV *recv) {
+  MV out;
+  if (!pk_obj(recv)) mrbbc_no_method(recv, "to_bytes");
+  out = new_str_value((const char *)pk_data(obj_of(recv)), (long)cls_xr(obj_of(recv)->cls)->pk->size);
+  str_of(&out)->enc = MRBBC_ENC_BINARY;
+  mv_fstore(dst, out);
+}
+void mrbbc_packed_from(MV *dst, MV *argv, long argc) {
+  const PkLayout *l;
+  const MStr *s;
+  int64_t off = 0;
+  MObj *o;
+  if (tag_of(&argv[0]) != MRBBC_CLS || !cls_of(&argv[0])->is_packed) mrbbc_no_method(&argv[0], "from_bytes");
+  if (tag_of(&argv[1]) != MRBBC_STR) mrbbc_raise("TypeError", "from_bytes of a value that is not a String");
+  if (argc > 1) {
+    if (tag_of(&argv[2]) != MRBBC_INT) mrbbc_raise("TypeError", "from_bytes at an offset that is not an Integer");
+    off = int_of(&argv[2]);
+  }
+  l = cls_xr(cls_of(&argv[0]))->pk;
+  s = str_of(&argv[1]);
+  if (off < 0 || off > (int64_t)s->len || (int64_t)s->len - off < (int64_t)l->size) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "from_bytes of %ld bytes at offset %lld: %.60s is %lu bytes", (long)s->len, (long long)off,
+             cls_of(&argv[0])->name, (unsigned long)l->size);
+    mrbbc_raise("ArgumentError", persist_name(msg));
+  }
+  o = obj_new(cls_of(&argv[0])); /* (may collect: the String is the caller's register) */
+  memcpy(pk_data(o), str_of(&argv[1])->p + off, l->size);
+  set_obj(dst, MRBBC_OBJ, o);
+}
+
+/* PACKED_STRUCT: the Bignum v as an unsigned 64-bit word, or 0 when it is negative or longer */
+static int pk_u64_of_big(const MV *v, uint64_t *out) {
+  const MBig *s = ptr_of(v);
+  if (s->neg || s->n > 2) return 0;
+  *out = (s->n > 0 ? (uint64_t)s->d[0] : 0) | (s->n > 1 ? (uint64_t)s->d[1] << 32 : 0);
+  return 1;
 }
 
 /* the value of a temporary: an int_value when it fits an int64, else a new BIG object (the limbs are copied out first) */
@@ -17815,6 +18128,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       break;
     case MRBBC_M_BYTESIZE:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
+      else if (tag_of(recv) == MRBBC_CLS && cls_of(recv)->is_packed) r = int_value(cls_xr(cls_of(recv))->pk->size); /* PACKED_STRUCT */
       else no_method("bytesize", recv);
       break;
     case MRBBC_M_MESSAGE:
@@ -18400,6 +18714,8 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         long sym;
         MV *v;
         if (!from_alloc) copy = ptr_value(MRBBC_OBJ, obj_new(obj_of(recv)->cls));
+        if (!from_alloc && obj_of(recv)->cls->is_packed) /* PACKED_STRUCT: the members' bytes */
+          memcpy(pk_data(obj_of(&copy)), pk_data(obj_of(recv)), cls_xr(obj_of(recv)->cls)->pk->size);
         mark = gc_protect(&copy);
         /* the copy's ivars in the order of the original's (an iterator survives the adds: they are the copy's) */
         it = ivar_it(obj_of(recv));
@@ -21878,6 +22194,8 @@ static void wi_cls_list(WImg *w, WBuf *b, MClass *const *v, long n) {
 }
 static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   long i;
+  /* PACKED_STRUCT: the image has no form for a byte layout or for an instance's bytes yet */
+  if (c->is_packed) mrbbc_raise("NotImplementedError", "a world image of a program with a Struct.packed class is not lowered yet");
   wb_str(b, cls_plain_name(c));
   wb_str(b, c->name);
   wb_byte(b, c->anon | c->gone << 1);
@@ -23844,6 +24162,14 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
     char msg[300];
     snprintf(msg, sizeof msg, "'%s' is not allowed as an instance variable name", key);
     mrbbc_raise("NameError", msg);
+  }
+  if (pk_obj(self) && pk_named(obj_of(self)->cls, key) != NULL) {
+    /* PACKED_STRUCT: a member is no instance variable (as CRuby's Struct members are none): it reads as unset, and a
+     * variable of its name cannot be made beside it (the instance variable calls would read the member) */
+    if (op == MRBBC_IVAR_SET)
+      mrbbc_raise("NotImplementedError", "instance_variable_set of the name of a packed Struct member is not lowered yet");
+    rc_fput(dst, op == MRBBC_IVAR_GET ? nil_value() : bool_value(0));
+    return;
   }
   if (op == MRBBC_IVAR_SET) {
     key = persist_name(key);
@@ -38571,6 +38897,7 @@ static void free_object(GCHdr *h) {
       if (((MClass *)p)->x != NULL) {
         MClassX *x = ((MClass *)p)->x;
         free((void *)x->smembers);
+        free(x->pk);
         free(x->incs);
         free(x->pres);
         free(x->exts);
@@ -39772,6 +40099,7 @@ static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell
   /* a world dump records the methods the boot enters (mrbbc_world_enter): initialize is called, as the program says */
   if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
   c = cls_of(cls);
+  if (c->is_packed) return 0; /* PACKED_STRUCT: its instances have no slot to set (the plain new makes them) */
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
   o = esc_pop(c, cell);
@@ -39867,6 +40195,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
 #endif
   if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
   c = cls_of(cls);
+  if (c->is_packed) return 0; /* PACKED_STRUCT: its instances have no slot to set (the plain new makes them) */
   if (cell->cls != c || cell->epoch != meth_epoch) sinit_fill(cell, c, n, table);
   if (cell->count < 0) return 0;
   /* the names in rising slots the record has (else the simple new, whose setiv orders them) */

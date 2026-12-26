@@ -549,6 +549,8 @@ struct Shared {
   // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> struct_kwinit;  // the ones with keyword_init: (struct_names)
+  // PACKED_STRUCT: the Struct.packed sites (packed_names), which are struct_sites too: each member's type code
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<int>> struct_packed;
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
@@ -4937,6 +4939,57 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if (j == 0) return {};
   const mrb::Insn &recv = insns[--j];
   if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
+  return names;
+}
+
+// Struct.packed(a: :u32, b: :f64) (PACKED_STRUCT; docs/notes/mrbbc-packed-struct.md): the member names when the call at
+// insns[i] has the constant Struct as its receiver, no positional argument and literal Symbol keywords whose values are
+// literal Symbols naming a field type (packed_kind); empty otherwise. kinds gets each member's type code, the runtime's
+// MRBBC_PK_*. The class is a Struct class (struct_sites) whose instances keep the members as raw bytes.
+int packed_kind(const std::string &type) {
+  static const char *const kinds[] = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"};
+  for (int k = 0; k < 10; ++k)
+    if (type == kinds[k]) return k;
+  return -1;
+}
+std::vector<std::string> packed_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                      std::vector<int> *kinds = nullptr) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND || sym_at(irep, in.args[1], in.pc) != "packed") return {};
+  unsigned kws = in.args[2] >> 4;
+  if ((in.args[2] & 0x0f) != 0 || kws == 0) return {};
+  std::size_t j = i;
+  if (kws == 15) {
+    // more keywords than a call's operand counts: one HASH of the pairs, right before the call
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &h = insns[--j];
+    if (h.op != mrb::OP_HASH || h.args[0] != in.args[0] + 1 || h.args[1] == 0) return {};
+    kws = h.args[1];
+  }
+  std::vector<std::string> names(kws);
+  std::vector<int> types(kws);
+  auto literal = [&](unsigned reg, std::string &out) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return false;
+    const mrb::Insn &ld = insns[--j];
+    if (ld.op != mrb::OP_LOADSYM || ld.args[0] != reg) return false;
+    out = sym_at(irep, ld.args[1], ld.pc);
+    return true;
+  };
+  for (unsigned k = kws; k > 0; --k) {
+    std::string type;
+    if (!literal(in.args[0] + 2 * k, type) || !literal(in.args[0] + 2 * k - 1, names[k - 1])) return {};
+    types[k - 1] = packed_kind(type);
+    if (types[k - 1] < 0 || !plain_symbol(names[k - 1])) return {};
+    for (unsigned m = k; m < kws; ++m)
+      if (names[m] == names[k - 1]) return {};
+  }
+  if (j > 0 && ext_prefix(insns[j - 1])) --j;
+  if (j == 0) return {};
+  const mrb::Insn &recv = insns[--j];
+  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  if (kinds != nullptr) *kinds = types;
   return names;
 }
 
