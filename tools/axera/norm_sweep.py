@@ -1,4 +1,5 @@
-"""Native Pulsar2 builds of elementwise ops, norms, SiLU and Softmax, for ``norm_gen.py``.
+"""Native Pulsar2 builds of elementwise ops, norms, SiLU, Softmax and MatMul, for
+``norm_gen.py`` and ``matmul_gen.py``.
 
 Usage::
 
@@ -9,8 +10,8 @@ Usage::
 
 ``AMP`` is in percent. ``OP`` is ``add`` and ``mul`` of two inputs,
 ``square``, ``mean`` (last axis, kept), ``sqrt``, ``addc`` (a constant scalar),
-``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), ``matmul`` (two
-activations, ``[R, K]`` by ``[K, 128]``), ``softmax`` (last axis), ``silu``, ``gate``
+``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), ``matmul<N>`` (two
+activations, ``[R, K]`` by ``[K, N]``), ``softmax`` (last axis), ``silu``, ``gate``
 (``silu(a) * b``), ``split`` (the norm of ``a [R, K]`` and ``c [R, 1]`` together), or ``rms``:
 ``y = x / sqrt(mean(x * x) + eps) * g`` with constants ``eps`` and ``g [K]``, the
 form of PLaMo's norms. Each goes to ``ROOT/<op>_r<R>k<K>_s<SEED>_a<AMP>_b<BITS>_npu<CORES>``.
@@ -41,7 +42,7 @@ if _HERE not in sys.path:
 IMAGE = "pulsar2:7.0-lite"
 MIN_FREE = 25 << 30
 EPS = 1e-6
-NAME = re.compile(r"([a-z]+)_r(\d+)k(\d+)_s(\d+)_a(\d+)_b(\d+)_npu([13])$")
+NAME = re.compile(r"([a-z]+[0-9]*)_r(\d+)k(\d+)_s(\d+)_a(\d+)_b(\d+)_npu([13])$")
 
 
 def case_name(op, rows, k, seed=1, amp=100, bits=16, cores=1) -> str:
@@ -96,12 +97,12 @@ def graph(op: str, rows: int, k: int, seed: int) -> tuple[list, dict, dict, dict
         ]
         const = {"eps": np.float32(EPS), "g": gamma(k, seed)}
         return nodes, const | axes, {"a": x}, {"y": x}
-    if op == "matmul":  # b [K, 128]
+    if op.startswith("matmul"):
         return (
             [node("MatMul", ["a", "b"], ["y"])],
             {},
-            {"a": x, "b": [k, 128]},
-            {"y": [rows, 128]},
+            {"a": x, "b": [k, int(op[6:])]},
+            {"y": [rows, int(op[6:])]},
         )
     if op == "softmax":
         return [node("Softmax", ["a"], ["y"], axis=-1)], {}, {"a": x}, {"y": x}
@@ -241,6 +242,10 @@ def generated(name: str, cal: dict, **kw) -> onnx.ModelProto:
     op, rows, k, seed, _, _, cores = parse_name(name)
     if op == "rms":
         return ng.rms_model(k, gamma(k, seed), EPS, cal, rows, cores, **kw)
+    if op.startswith("matmul"):
+        import matmul_gen as mg
+
+        return mg.matmul_model(rows, k, int(op[6:]), cal, cores=cores, **kw)
     if op in ("add", "mul", "silu", "gate"):
         return ng.flat_model(op.capitalize(), [rows, k], cal, cores=cores, **kw)
     if op == "split":
