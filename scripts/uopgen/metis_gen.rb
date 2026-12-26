@@ -100,7 +100,7 @@ begin
   ir = M::Lower.lower(g, M::Lower.parse_opts(opts[:lower]))
   cache = {}
   em = M::Emitter.new(ir, opts[:bb], { "b28" => opts[:b28] }, cache)
-  script = ir.ops.none? { |op| op.kind == "qadd" } # only the task stream has sums with scales
+  script = ir.ops.none? { |op| %w[qadd qmul].include?(op.kind) } # only the task stream has these
   src = em.source(opts[:bb], opts[:half]) if script
   Dir.mkdir(out) unless Dir.exist?(out)
   ir.save(out)

@@ -118,6 +118,7 @@ module UopGen
         drop_unused
         types
         scales
+        zeros
         nodes = [MG::GNode.new("input", @input, [], @dims[@input], "int8", {})] + @ops.map { |o| node(o) }
         names = nodes.each_with_index.to_h { |n, i| [n.name, i.zero? ? "x" : ident(n.name, i)] }
         nodes.each { |n| n.srcs = n.srcs.map { |s| names.fetch(s) }; n.name = names.fetch(n.name) }
@@ -701,6 +702,24 @@ module UopGen
         end
       end
 
+      # Values whose range is lopsided (a hard swish's) get a zero point: stored is real / scale + zero. Whoever reads one takes it out in its
+      # bias and pads with it, so only values between convolutions and products can have one
+      def zeros
+        @zero = Hash.new(0)
+        u = users
+        shared = @up.keys + @up.values
+        @ops.each do |o|
+          v = o.out
+          next if !%w[conv mul].include?(o.kind) || @u8[v] || shared.include?(v) || !u[v].all? { |q| q != :output && %w[conv mul].include?(q.kind) }
+          lo, hi = range(v)
+          lo, hi = [lo, 0.0].min, [hi, 0.0].max
+          s = (hi - lo) / 255
+          next if s > 0.8 * @scale[v]
+          @scale[v] = s
+          @zero[v] = -128 + (-lo / s).round
+        end
+      end
+
       def scale(v) = @scale.fetch(root(v))
       def dtype(v) = @u8[v] ? "uint8" : "int8"
 
@@ -757,7 +776,7 @@ module UopGen
                   o.a[:order].each_with_index { |i, j| w[j * c + i] = 1 }
                   layer([c, c, 1, 1], w, [scale(o.src[0]) / scale(o.out)] * c, [0.0] * c, 1, 0, 1, @u8[o.out], nil, nil)
                 when "add" then { "relu" => @u8[o.out] == true, "scales" => o.src.map { |v| scale(v) / scale(o.out) } }
-                when "mul" then { "scale" => scale(o.src[0]) * scale(o.src[1]) / scale(o.out) }
+                when "mul" then { "scale" => scale(o.src[0]) * scale(o.src[1]) / scale(o.out), "zeros" => (o.src + [o.out]).map { |v| @zero[v] } }
                 when "gap" then { "out" => "int8", "scale" => scale(o.src[0]) / scale(o.out) }
                 when "maxpool", "avgpool" then { "k" => o.a[:k], "s" => o.a[:s], "p" => o.a[:p] }
                 when "upsample" then { "scale" => o.a[:scale] }
@@ -799,18 +818,25 @@ module UopGen
         a = o.a
         sx, sy = scale(o.src[0]), scale(o.out)
         dims, data, s = weights(a)
+        zero, from = @zero[o.out], @zero[o.src[0]]
         lut = nil
         if a[:fn] # the sums in steps of their range, the table from those to y's
           pre = a[:pre] || reach(o) or raise Error, "#{o.out}: a function of a value without a range"
           unit = [pre[1], -pre[0]].max / 127.0
-          lut = MetisOnnx.table(a[:fn], unit, sy, pre[0] / unit, pre[1] / unit)
+          fn = zero.zero? ? a[:fn] : Fn.new([:add, a[:fn].expr, [:const, zero * sy]])
+          lut = MetisOnnx.table(fn, unit, sy, pre[0] / unit, pre[1] / unit)
           to = unit
         else
           to = sy
           data, s = for_residual(o, dims, data, s, sx)
         end
         clip = a[:clip] / sy if a[:relu] && a[:clip] && a[:clip] < 254.9 * sy
-        l = layer(dims, data, s.map { |v| v * sx / to }, (a[:b] || [0.0] * dims[0]).map { |v| v / to }, a[:stride], a[:pad], a[:groups], a[:relu], clip, lut)
+        m = s.map { |v| v * sx / to }
+        b = (a[:b] || [0.0] * dims[0]).map { |v| v / to }
+        b = b.map { |v| v + zero } unless a[:fn]
+        b = b.zip(m, data.each_slice(data.size / m.size)).map { |v, k, ws| v - k * from * ws.sum } unless from.zero?
+        l = layer(dims, data, m, b, a[:stride], a[:pad], a[:groups], a[:relu], clip, lut)
+        l["pad_val"] = from
         l["output_padding"] = a[:extra] if o.kind == "convT"
         l
       end
