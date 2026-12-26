@@ -4180,6 +4180,24 @@ could leave its frame); `functions/capture_refused.cpp` and `function_lambda/lam
 The Path B CI workflow runs this suite
 alongside the stage 1/2 tests.
 
+### The world check: the native checker against CRuby
+
+The CI job `mrbbc-worlds` compiles the checker with mrbbc and compares stdout, stderr and the exit status of nearly 5000 command
+lines with CRuby's (`tests/bc2cpp/run_pathb_borrowck.sh`): every IR of `tests/pathb-borrow` in each mode, the driver's options, and
+`--jobs` and `--cache` (whose files must be the same too, after a first run and after one that reads them). To run it locally:
+
+    # Ruby 4.0 first in PATH (3.x fails the check at once), and libuv1-dev and pkg-config installed
+    git submodule update --init --depth 1 3rd/naraku
+    export BUNDLE_PATH=/some/folder RUBY_YJIT_ENABLE=1    # gems of this Ruby, apart from another version's
+    bundle install
+    rm -rf build/mrbbc-scripts    # CRuby must not hand its work to a compiled helper; setup-mrbbc-scripts.rb --all makes them again
+    scripts/setup-mrbbc.sh && touch build/mrbbc/mrbbc_lower
+    bash tests/mrbbc/runtime/naraku.sh
+    SCRIPT_WORLD_JOBS=2 bundle exec ruby tests/bc2cpp/run_worlds.rb pathb_borrowck
+
+`SCRIPT_WORLD_JOBS` is the number of cases at a time (default: one per processor). A case that differs is named on a `DIFF` line.
+An apt or distribution Ruby is usually older than 4.0; building 4.0 from source with `--prefix` in a scratch folder is enough.
+
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
