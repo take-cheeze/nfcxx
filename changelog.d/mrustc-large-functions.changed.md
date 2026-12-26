@@ -1,0 +1,2 @@
+- First builds of the mrustc route take about 10% less time: the translator lowers large functions and reads the dump with less searching, shares the work of a program with one large function better, and the driver starts fewer small processes around it.
+- The mrbbc runtime no longer copies the subject of a regular expression match: a MatchData, its groups and the results of `scan` share the bytes of a long String until one is changed. `index` and slices of a String that was sliced before no longer read all of it to see that it is ASCII.

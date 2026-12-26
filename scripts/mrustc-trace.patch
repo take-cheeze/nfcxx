@@ -1,0 +1,244 @@
+diff --git a/src/debug.cpp b/src/debug.cpp
+index c7350c18..f1b38cf5 100644
+--- a/src/debug.cpp
++++ b/src/debug.cpp
+@@ -25,23 +25,14 @@ bool g_debug_enabled = true;
+ 
+-TraceLog::TraceLog(const char* tag, ::std::function<void(::std::ostream&)> info_cb, ::std::function<void(::std::ostream&)> ret):
+-    m_tag(tag),
+-    m_ret(ret)
++void TraceLog::begin(const cb_t* info_cb, cb_t* ret)
+ {
+-    if(debug_enabled() && m_tag) {
++    m_ret = ret;
++    if(debug_enabled()) {
+         auto& os = debug_output(g_debug_indent_level, m_tag);
+-        os << ">> (";
+-        info_cb(os);
+-        os << ")" << ::std::endl;
+-    }
+-    INDENT();
+-}
+-TraceLog::TraceLog(const char* tag, ::std::function<void(::std::ostream&)> info_cb):
+-    m_tag(tag),
+-    m_ret([](const auto&){})
+-{
+-    if(debug_enabled() && m_tag) {
+-        auto& os = debug_output(g_debug_indent_level, m_tag);
+-        os << ">> (";
+-        info_cb(os);
+-        os << ")" << ::std::endl;
++        os << ">>";
++        if(info_cb) {
++            os << " (";
++            (*info_cb)(os);
++            os << ")";
++        }
++        os << ::std::endl;
+     }
+@@ -49,24 +40,15 @@ TraceLog::TraceLog(const char* tag, ::std::function<void(::std::ostream&)> info_
+ }
+-TraceLog::TraceLog(const char* tag):
+-    m_tag(tag),
+-    m_ret([](const auto&){})
++void TraceLog::end()
+ {
+-    if(debug_enabled() && m_tag) {
+-        auto& os = debug_output(g_debug_indent_level, m_tag);
+-        os << ">>" << ::std::endl;
+-    }
+-    INDENT();
+-}
+-TraceLog::~TraceLog() {
+     UNINDENT();
+-    if(debug_enabled() && m_tag) {
++    if(debug_enabled()) {
+         auto& os = debug_output(g_debug_indent_level, m_tag);
+         os << "<< (";
+-        m_ret(os);
++        if(m_ret)
++            (*m_ret)(os);
+         os << ")" << ::std::endl;
+     }
++    delete m_ret;
+ }
+ 
+-
+-
+ bool debug_enabled_update() {
+@@ -79,6 +61,2 @@ bool debug_enabled_update() {
+ }
+-bool debug_enabled()
+-{
+-    return g_debug_enabled;
+-}
+ ::std::ostream& debug_output(int indent, const char* function)
+diff --git a/src/include/debug.hpp b/src/include/debug.hpp
+index 95696515..7dc53bfb 100644
+--- a/src/include/debug.hpp
++++ b/src/include/debug.hpp
+@@ -39,3 +39,11 @@ extern int g_debug_indent_level;
+ 
+-extern bool debug_enabled();
++// (nfcxx) Inline, and expected to be off: every `DEBUG` and trace asks, and what they would print is then code of its own,
++// apart from what runs.
++extern bool g_debug_enabled;
++#ifdef __GNUC__
++# define DEBUG_UNLIKELY(v)  __builtin_expect(!!(v), 0)
++#else
++# define DEBUG_UNLIKELY(v)  (v)
++#endif
++inline bool debug_enabled() { return DEBUG_UNLIKELY(g_debug_enabled); }
+ extern ::std::ostream& debug_output(int indent, const char* function);
+@@ -64,11 +72,37 @@ public:
+ 
++// (nfcxx) Without a tag (debugging is off) there is nothing to do, and the callbacks are not made into `std::function`s, which
++// takes an allocation for one with more than two captures.
+ class TraceLog
+ {
++    typedef ::std::function<void(::std::ostream&)>  cb_t;
+     const char* m_tag;
+-    ::std::function<void(::std::ostream&)>  m_ret;
++    cb_t*   m_ret;  // Only set with a tag
++
++    void begin(const cb_t* info_cb, cb_t* ret);
++    void end();
+ public:
+-    TraceLog(const char* tag, ::std::function<void(::std::ostream&)> info_cb, ::std::function<void(::std::ostream&)> ret);
+-    TraceLog(const char* tag, ::std::function<void(::std::ostream&)> info_cb);
+-    TraceLog(const char* tag);
+-    ~TraceLog();
++    template<typename I, typename R>
++    TraceLog(const char* tag, const I& info_cb, const R& ret): m_tag(tag) {
++        if( DEBUG_UNLIKELY(m_tag) ) {
++            cb_t    info(info_cb);
++            begin(&info, new cb_t(ret));
++        }
++    }
++    template<typename I>
++    TraceLog(const char* tag, const I& info_cb): m_tag(tag) {
++        if( DEBUG_UNLIKELY(m_tag) ) {
++            cb_t    info(info_cb);
++            begin(&info, nullptr);
++        }
++    }
++    TraceLog(const char* tag): m_tag(tag) {
++        if( DEBUG_UNLIKELY(m_tag) )
++            begin(nullptr, nullptr);
++    }
++    TraceLog(const TraceLog&) = delete;
++    TraceLog& operator=(const TraceLog&) = delete;
++    ~TraceLog() {
++        if( DEBUG_UNLIKELY(m_tag) )
++            end();
++    }
+ };
+diff --git a/src/main.cpp b/src/main.cpp
+index 9df9048b..e179f6a7 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -686,4 +686,7 @@ int main(int argc, char *argv[])
+         // Validate the MIR
++        // (nfcxx) Lowering has validated each function as the last thing it did: again only when more checks are asked for.
+         CompilePhaseV("MIR Validate", [&]() {
+-            MIR_CheckCrate(*hir_crate);
++            const char* mode = getenv("MRUSTC_MIR_CHECK");
++            if( mode && (!strcmp(mode, "pass") || !strcmp(mode, "all")) )
++                MIR_CheckCrate(*hir_crate);
+             });
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index f7f92547..6ebd7552 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -459,3 +459,4 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+     #endif
+-    if( check_mode() >= CHECKMODE_FINAL )
++    // (nfcxx) For the numbers in its messages alone, so it is asked for: what is left after the GC is validated below.
++    if( check_mode() >= CHECKMODE_PASS )
+     {
+diff --git a/src/rc_string.cpp b/src/rc_string.cpp
+index ebdddb44..38f70d9e 100644
+--- a/src/rc_string.cpp
++++ b/src/rc_string.cpp
+@@ -75,6 +75,5 @@ Ordering RcString::ord(const char* s) const
+ {
+-    for(size_t i = 0; i < x.size(); i ++)
+-    {
+-        os << x.c_str()[i];
+-    }
++    // (nfcxx) At once: each character on its own asks the stream whether it is ready.
++    if( x.size() > 0 )
++        os.write(x.c_str(), x.size());
+     return os;
+diff --git a/src/trans/codegen_mmir.cpp b/src/trans/codegen_mmir.cpp
+index ae156085..5c3b334e 100644
+--- a/src/trans/codegen_mmir.cpp
++++ b/src/trans/codegen_mmir.cpp
+@@ -17,2 +17,3 @@
+ #include <fstream>
++#include <unordered_map>
+ 
+@@ -44,3 +45,20 @@ namespace
+     }
++    ::std::ostream& fmt_type(::std::ostream& os, const Fmt<::HIR::TypeRef>& x);
++    // (nfcxx) A type is named wherever a value of it is, and its name takes a walk over its parameters: the text of each is
++    // kept, by the type's (shared) data. The reference keeps the data where it is.
+     ::std::ostream& operator<<(::std::ostream& os, const Fmt<::HIR::TypeRef>& x)
++    {
++        if( x.e.data().is_Primitive() || x.e.data().is_Diverge() )
++            return fmt_type(os, x);
++        static ::std::unordered_map<const void*, ::std::pair<::HIR::TypeRef, ::std::string>>   s_texts;
++        auto it = s_texts.find(&x.e.data());
++        if( it == s_texts.end() )
++        {
++            ::std::stringstream ss;
++            fmt_type(ss, x);
++            it = s_texts.insert(::std::make_pair( static_cast<const void*>(&x.e.data()), ::std::make_pair(x.e.clone(), ss.str()) )).first;
++        }
++        return os << it->second.second;
++    }
++    ::std::ostream& fmt_type(::std::ostream& os, const Fmt<::HIR::TypeRef>& x)
+     {
+diff --git a/src/trans/enumerate.cpp b/src/trans/enumerate.cpp
+index ec499909..36cda046 100644
+--- a/src/trans/enumerate.cpp
++++ b/src/trans/enumerate.cpp
+@@ -1503,4 +1503,4 @@ namespace {
+ 
+-    EntPtr get_ent_fullpath_inner(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def);
+-    EntPtr get_ent_fullpath(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
++    EntPtr get_ent_fullpath_inner(const Span& sp, const StaticTraitResolve& resolve, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def);
++    EntPtr get_ent_fullpath(const Span& sp, const StaticTraitResolve& resolve, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
+     {
+@@ -1513,3 +1513,3 @@ namespace {
+         }
+-        auto rv = get_ent_fullpath_inner(sp, crate, path, impl_pp, impl_def);
++        auto rv = get_ent_fullpath_inner(sp, resolve, path, impl_pp, impl_def);
+         if( rv.is_Function() )
+@@ -1518,6 +1518,8 @@ namespace {
+     }
+-    EntPtr get_ent_fullpath_inner(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
++    EntPtr get_ent_fullpath_inner(const Span& sp, const StaticTraitResolve& resolve, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
+     {
+         TRACE_FUNCTION_F(path);
+-        StaticTraitResolve  resolve { crate };
++        // (nfcxx) The enumeration's own resolver, which has no generics in scope either: one for each path looked its two
++        // dozen language items up again.
++        const auto& crate = resolve.m_crate;
+ 
+@@ -1667,3 +1669,3 @@ void Trans_Enumerate_FillFrom_PathMono(EnumState& state, ::HIR::Path path_mono)
+     // - Valid types are Function and Static
+-    auto item_ref = get_ent_fullpath(sp, state.crate, path_mono, sub_pp.pp_impl, sub_pp.gdef_impl);
++    auto item_ref = get_ent_fullpath(sp, state.resolve, path_mono, sub_pp.pp_impl, sub_pp.gdef_impl);
+     DEBUG("item_ref.tag_str() = " << item_ref.tag_str());
+diff --git a/src/trans/mangling_v2.cpp b/src/trans/mangling_v2.cpp
+index 08cd387e..372ea04f 100644
+--- a/src/trans/mangling_v2.cpp
++++ b/src/trans/mangling_v2.cpp
+@@ -65,3 +65,5 @@ public:
+             // Only emit this way if shorter than the formatted name would be.
+-            auto len = 1 + static_cast<unsigned>(std::ceil(std::log10(idx+1) / std::log10(26)));
++            // (nfcxx) The logarithms are only taken for an index that needs more than two digits.
++            auto len = idx == 0 ? 1 : idx < 26 ? 2 : idx < 26*26-1 ? 3
++                : 1 + static_cast<unsigned>(std::ceil(std::log10(idx+1) / std::log10(26)));
+             if(len < s.size())

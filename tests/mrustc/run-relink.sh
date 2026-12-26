@@ -5,6 +5,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN NFCXX_RELINK NFCXX_LD
+export NFCXX_ASM_SHARED=   # (what other programs left is run-shared.sh's)
+export NFCXX_RELINK_SHARED=   # (the cache directory's bases; the shared one is the last part)
 if [[ $OSTYPE != linux* || $HOSTTYPE != x86_64 ]]; then echo "relink: only on x86-64 Linux"; exit 0; fi
 tmp=$(mktemp -d)
 pids=()
@@ -13,7 +15,7 @@ finish() {
   cd /
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait
-  for dir in "$tmp"/lane?/on "$tmp"/one/objects; do for _ in $(seq 50); do [ -n "$(find "$dir/mrustc/base" -mindepth 1 -type d 2>/dev/null)" ] || break; sleep 0.1; done; done
+  for dir in "$tmp"/lane?/on "$tmp"/one/{objects,shared,new1,new3}; do for _ in $(seq 50); do [ -n "$(find "$dir/mrustc/base" -mindepth 1 -type d 2>/dev/null)" ] || break; sleep 0.1; done; done
   rm -rf "$tmp" 2>/dev/null || { sleep 2; rm -rf "$tmp"; }
   exit $status
 }
@@ -49,9 +51,9 @@ lane() {
       : >log
       "$driver" --cache=on --cache-log=log main.rs -o program -O 2>err || fail "$name: $(tail -3 err)"
       ! grep -q '^mrustc-relink ok' log || break
-      # (a library function that no program before called, or more code than the base has room for: the linker's this time,
-      # and in the next base)
-      grep -Eq '^mrustc-relink (no |\.text of )' log || fail "$name: $(grep relink log || echo "no request")"
+      # (a library function that no program before called, or more code than there is room for: the linker's this time, and
+      # in the next base, which the second round has to be written into)
+      grep -Eq '^mrustc-relink (no |\.text of [0-9]+ bytes$)' log || fail "$name: $(grep relink log || echo "no request")"
       settle on
       echo "// again" >>main.rs
     done
@@ -155,13 +157,13 @@ chmod +x bin/cc
 PATH=$PWD/bin:$PATH NFCXX_RELINK=0 "$driver" main.rs -o program -O
 crate_name=$(nm "$(head -1 crates)" | awk '$2 == "T" && !name { name = $3 } END { print name }')
 libs=(-lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic)
-ruby "$root/scripts/mrustc-relink.rb" unit prog.o crates "${libs[@]}"
+ruby "$root/scripts/mrustc-relink.rb" unit "" prog.o crates "${libs[@]}"
 refusal() {   # refusal WANT ASSEMBLY [STACK-NOTE]
   printf '%b\n%s\n' "$2" "${3-.section .note.GNU-stack,\"\",@progbits}" >more.s
   as more.s -o more.o
   ld -r prog.o more.o -o both.o
   ruby -r"$root/scripts/mrustc-relink.rb" -e '
-    link = MrustcRelink.new("unit", "both.o", File.expand_path("unit-program"), "crates", ARGV)
+    link = MrustcRelink.new("unit", "", "both.o", File.expand_path("unit-program"), "crates", ARGV)
     puts link.link' -- "${libs[@]}" >answer
   grep -q "^$1" answer || fail "not '$1' for '$2': $(cat answer)"
 }
@@ -231,5 +233,63 @@ done
 [ "$(grep -c '^mrustc-relink ok' session.log)" -ge 2 ] || fail "session: $(grep relink session.log)"
 eval "exec ${SESSION[1]}>&-"
 wait "$session"
+# The base of all cache directories, and of builds without one: the first build in it makes it, and what that program was does
+# not matter. A first build is then linked without the linker, in and out of a session.
+export NFCXX_RELINK_SHARED=$PWD/shared/mrustc/base
+source_of 20 'static mut LARGE: [u8; 200_000] = [0; 200_000];' 'unsafe { LARGE[COUNT as usize] = 1; println!("{}", LARGE[21] == 1); }'   # (one that has no room in it)
+: >log
+"$driver" --cache-log=log main.rs -o program -O
+grep -q '^mrustc-relink no base$' log || fail "the first of all: $(cat log)"
+settle shared
+base=$(find shared/mrustc/base -type f ! -name '*.lock')
+first() {   # first WANT-IN-LOG EXPECTED [driver arguments]: with no cache directory or a new one
+  : >log
+  "$driver" --cache-log=log main.rs -o program -O "${@:3}" 2>err || fail "first: $(tail -3 err)"
+  grep -q "^mrustc-relink $1" log || fail "first: not '$1': $(grep relink log || echo "no request")"
+  [ "$(./program 2>/dev/null)" = "$2" ] || fail "first: another output"
+}
+first '\.[a-z]* of [0-9]* bytes' "$(says 20 true)"
+sleep 0.5
+[ "$(find shared/mrustc/base -type f ! -name '*.lock')" = "$base" ] && [ ! -e for-* ] || fail "the shared base was made for a program"
+source_of 21 "" ""
+first ok "$(says 21)"
+first ok "$(says 21)" --cache=new1
+[ ! -e new1/mrustc/base ] || fail "a base of its own for nothing"
+source_of 22 "" ""
+first ok "$(says 22)" --cache=new1
+# (what it refuses is in the cache directory's own, which comes first then)
+source_of 23 "$getters" 'unsafe { println!("{}", labs(-7) == 7); }'
+first "no labs" "$(says 23 true)" --cache=new1
+settle new1
+source_of 24 "$getters" 'unsafe { println!("{}", labs(-7) == 7); }'
+first ok "$(says 24 true)" --cache=new1
+rm -rf new2
+coproc SESSION { NFCXX_CACHE=$PWD/new2 NFCXX_CACHE_LOG=$PWD/session2.log exec "$root/scripts/mrustc-session.rb" main.rs -o program -O 2>err; }
+session=$SESSION_PID
+for i in 25 26; do   # (the edit follows at once)
+  source_of $i "" ""
+  echo build >&"${SESSION[1]}"
+  read -r answer <&"${SESSION[0]}"
+  [ "$answer" = ok ] || fail "session: $answer $(cat err)"
+done
+[ "$(./program 2>/dev/null)" = "$(says 26)" ] || fail "session: another output"
+[ "$(grep -c '^mrustc-relink ok' session2.log)" = 2 ] || fail "session: $(grep relink session2.log)"
+grep -q '^mrustc-asm hits=[1-9]' session2.log || fail "the edit that followed at once found no entries: $(grep asm session2.log)"
+eval "exec ${SESSION[1]}>&-"
+wait "$session"
+# A library that this user cannot write to, or a directory that cannot be made: the cache directory has it as before.
+: >file
+NFCXX_RELINK_SHARED=$PWD/file/base first "no base" "$(says 26)" --cache=new3
+settle new3
+source_of 27 "" ""
+NFCXX_RELINK_SHARED=$PWD/file/base first ok "$(says 27)" --cache=new3
+# (the bases of tools and scripts that have changed since are removed: eight stay)
+for i in $(seq 10 21); do touch -d 2020-01-01 "shared/mrustc/base/$(printf "%064d" "$i")"; done
+rm "$base"
+NFCXX_RELINK_SHARED=$PWD/shared/mrustc/base first "no base" "$(says 27)"
+settle shared
+sleep 0.3
+[ -s "$base" ] || fail "the base was not made again"
+[ "$(find shared/mrustc/base -type f ! -name '*.lock' | wc -l)" = 8 ] || fail "$(ls shared/mrustc/base)"
 for pid in "${pids[@]}"; do wait "$pid" || fail "a lane of the fixtures"; done
-echo "relink: $(($(cat "$tmp/patched0") + $(cat "$tmp/patched1") + $(cat "$tmp/patched2"))) fixtures patched, each as linked; fallbacks and session ok"
+echo "relink: $(($(cat "$tmp/patched0") + $(cat "$tmp/patched1") + $(cat "$tmp/patched2"))) fixtures patched, each as linked; fallbacks, session and shared base ok"

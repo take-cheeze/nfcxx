@@ -4,12 +4,26 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 root = Path(__file__).resolve().parents[2]
 compiler = Path(os.getenv("MRUSTC", root / "build/mrustc/src/bin/mrustc")).absolute()
 std = Path(os.getenv("MRUSTC_STD", root / "build/mrustc/src/output-1.90.0")).absolute()
 
-with tempfile.TemporaryDirectory() as tmp:
+
+class Work(tempfile.TemporaryDirectory):
+    """A directory that a process a session left (one that makes a link's base) can still be writing in at the end."""
+
+    def cleanup(self):
+        for _ in range(100):
+            try:
+                return super().cleanup()
+            except OSError:
+                time.sleep(0.1)
+        super().cleanup()
+
+
+with Work() as tmp:
     work = Path(tmp)
     libs = work / "libs"
     libs.mkdir()

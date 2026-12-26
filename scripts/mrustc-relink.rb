@@ -7,7 +7,12 @@
 # MrustcRelink#link returns true, or a String that says why the linker has to do it: a relocation, a section or a
 # symbol that the hole has no place for, no room, or no base. Anything not known to be the linker's result is such a case.
 #
-# As a program it makes the base:  ruby mrustc-relink.rb BASE_DIR OBJECT CRATES CC-ARGUMENT...
+# Where the bases are: SHARED, a directory of the standard library's that every build has (beside the compiler's images), with
+# one base for a set of crates and linker arguments, which does not depend on the program it was made after; and DIR, of a cache
+# directory, with the base for a program that the shared one refused. Either can be "".
+#
+# As a program it makes the base that an object needs:  ruby mrustc-relink.rb DIR SHARED OBJECT CRATES CC-ARGUMENT...
+# or does one build's link (a build without the backend worker, scripts/mrustc-monomir.sh):  ruby mrustc-relink.rb --serve
 require "digest"
 require "fileutils"
 require "zlib"
@@ -75,7 +80,21 @@ class MrustcRelink
   SHARED = 2
   SEVERAL = 3
   THUNK = 16
-  FORMAT = "relink-1"
+  FORMAT = "relink-2"
+  # What the shared base has room for, and the library functions that it imports besides the crates' own: what the programs of
+  # tests/mrustc call, the rest of the mathematical ones that the standard library's types have, and C's best known. (Not in
+  # the list: the linker's work once, then in the cache directory's base.)
+  SHARED_ROOM = {".rodata" => 65_536, ".data" => 65_536, ".bss" => 65_536}.freeze
+  SHARED_TEXT = 262_144
+  SHARED_COUNT = 2048
+  SHARED_NEEDS = [
+    *%w[asinh acosh atanh cbrt fdim fmod fma sqrt floor ceil trunc round rint nearbyint fabs copysign].flat_map { |n| [n, "#{n}f"] },
+    *%w[printf puts putchar snprintf fflush abs atoi strtol qsort rand srand time clock sleep usleep raise backtrace],
+    *%w[strcmp strncmp strcpy strchr memchr dlopen dlclose dlerror dlsym],
+    *%w[load store exchange compare_exchange fetch_add fetch_sub fetch_and fetch_or fetch_xor].product([1, 2, 4, 8])
+                                                                                              .map { |n, size| "__atomic_#{n}_#{size}" }
+  ].freeze
+  SHARED_KEPT = 8
   PLACED = %w[.text .rodata .data .bss .eh_frame].freeze
   KNOWN = (PLACED + %w[.tbss .symtab .strtab .shstrtab .note.GNU-stack .rela.text .rela.data .rela.eh_frame] + [""]).freeze
 
@@ -359,15 +378,32 @@ class MrustcRelink
       [sizes, elf.symbols.select { |s| s.shndx == UNDEF || s.bind != LOCAL }.map { |s| [s.name, s.shndx == UNDEF, s.bind] }.sort_by(&:inspect)].inspect.then { |t| Digest::SHA256.hexdigest(t) }
     end
 
-    def make(dir, object, crates, cc)
-      path = base_path(dir, crates, cc)
-      known = read_index(path)
+    def make(dir, shared, object, crates, cc)
       elf = Elf.new(File.binread(object))
       return if check_object(elf)
+
+      unless shared.empty?
+        begin
+          path = base_path(shared, crates, cc)
+          make_base(path, elf, crates, cc, nil, true) if read_index(path).then { |known| known.is_a?(String) && !known.start_with?("no base: ") }
+          known = read_index(path)
+          return if known.is_a?(Hash) && !catch(:refuse) { fill(known, elf) }.is_a?(String)
+        rescue SystemCallError
+          nil   # (a library that this user cannot write to: the cache directory's base does)
+        end
+      end
+      return if dir.empty?
+
+      path = base_path(dir, crates, cc)
+      known = read_index(path)
       # (another program's base, or an earlier one, that has what this one needs)
       return if known.is_a?(Hash) && !catch(:refuse) { fill(known, elf) }.is_a?(String)
 
-      FileUtils.mkdir_p(dir)
+      make_base(path, elf, crates, cc, known, false)
+    end
+
+    def make_base(path, elf, crates, cc, known, shared)
+      FileUtils.mkdir_p(File.dirname(path))
       work = "#{path}.#{Process.pid}"
       FileUtils.mkdir(work)
       File.open("#{path}.lock", "w") do |lock|
@@ -375,21 +411,24 @@ class MrustcRelink
 
         before = known.is_a?(Hash) ? known[:asked] : {}
         # (a name that nothing defines is the program's error: a base without what it asks for)
-        index = build(elf, work, crates, cc, before)
-        index = build(elf, work, crates, cc, before, false) if index[:refused]
+        index = build(elf, work, crates, cc, before, shared)
+        index = build(elf, work, crates, cc, before, shared, false) if index[:refused]
         return if index[:refused] && known.is_a?(Hash)
 
-        index[:made_for] = need(elf)
+        index[:made_for] = need(elf) unless shared
         image = index[:refused] ? "" : File.binread(File.join(work, "base"))
         body = Marshal.dump(index)
         File.binwrite(File.join(work, "file"), image + body + [body.bytesize, Zlib.crc32(body)].pack("Q<Q<"))
         File.rename(File.join(work, "file"), path)
+        # (each version of a tool or of this file names another base)
+        old = Dir.children(File.dirname(path)).grep(/\A\h{64}\z/).map { |n| File.join(File.dirname(path), n) }.sort_by { |f| File.mtime(f) }
+        (shared ? old[0...-SHARED_KEPT] || [] : []).each { |f| FileUtils.rm_f([f, "#{f}.lock"]) }
       end
     ensure
       FileUtils.rm_rf(work) if work
     end
 
-    def build(elf, work, crates, cc, before, with_needs = true)
+    def build(elf, work, crates, cc, before, shared, with_needs = true)
       inputs = crates.map { |c| stamp(c) }
       refused = ->(why) { return {refused: "no base: #{why}", inputs: inputs} }
       symbols = elf.symbols
@@ -423,6 +462,12 @@ class MrustcRelink
       relative = [relative, before[:relative] || 0].max
       count = [count, before[:count] || 0].max
       piece = [piece, before[:piece] || 0].max
+      if shared
+        room = SHARED_ROOM.dup
+        relative = count = SHARED_COUNT
+        piece = SHARED_TEXT / SHARED_COUNT
+        needs = with_needs ? SHARED_NEEDS.reject { |n| have[n] } : []
+      end
 
       pad = "_" * 60
       asm = +".text\n.balign 64\n"
@@ -568,20 +613,25 @@ class MrustcRelink
 
   # ---- one build's link ----
 
-  attr_reader :path
-
-  # The object is not there yet; CRATES names a file with the crates' objects.
-  def initialize(dir, object, out, crates, cc)
-    @dir, @object, @out, @cc = dir, object, out, cc
-    @crates = File.readlines(crates, chomp: true)
-    @path = MrustcRelink.base_path(dir, @crates, cc)
+  # The object is not there yet; CRATES names a file with the crates' objects, or the dump, which names them.
+  def initialize(dir, shared, object, out, crates, cc)
+    @dir, @shared, @object, @out, @cc = dir, shared, object, out, cc
+    @crates = crates.end_with?(".mir") ? File.read(crates).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o" } : File.readlines(crates, chomp: true)
+    @paths = [dir, shared].reject(&:empty?).map { |d| MrustcRelink.base_path(d, @crates, cc) }
   rescue SystemCallError => e
     @index = "#{e.class}: #{e.message}"
   end
 
   # What does not depend on the object: the base's index, and a copy of it beside the output.
   def prepare
-    @index ||= File.symlink?(@out) || (File.exist?(@out) && !File.file?(@out)) ? "an output that is not a file" : MrustcRelink.read_index(@path)
+    @index ||= "an output that is not a file" if File.symlink?(@out) || (File.exist?(@out) && !File.file?(@out))
+    # (the cache directory's first: it is there for a program that the shared one refused)
+    @index ||= @paths.reduce(nil) do |why, path|
+      found = MrustcRelink.read_index(@path = path)
+      break found if found.is_a?(Hash)
+
+      why.nil? || why == "no base" ? found : why
+    end || "no base"
     return if @index.is_a?(String)
 
     @staged = "#{@out}.nfcxx-#{Process.pid}"
@@ -627,16 +677,27 @@ class MrustcRelink
   # After a refusal: the object and the list are kept for `start`, which makes a base with room for them in a process of
   # its own. This is before the driver has its answer: it links then, and removes the object when that is done.
   def keep
-    return unless @path && @crates.all? { |c| c.start_with?("/") }
+    return unless @paths&.any? && @crates.all? { |c| c.start_with?("/") }
 
-    FileUtils.mkdir_p(@dir)
-    @kept = File.join(@dir, "for-#{Process.pid}")
-    FileUtils.mkdir(@kept)
+    @kept = begin
+      keep_in(@dir.empty? ? @shared : @dir)
+    rescue SystemCallError
+      return nil if @dir.empty? || @shared.empty?
+
+      keep_in(@shared)
+    end
     FileUtils.cp(@object, File.join(@kept, "prog.o"))
     File.write(File.join(@kept, "crates"), @crates.map { |c| "#{c}\n" }.join)
     true
   rescue SystemCallError
     unkeep
+  end
+
+  def keep_in(dir)
+    FileUtils.mkdir_p(dir)
+    kept = File.join(dir, "for-#{Process.pid}")
+    FileUtils.mkdir(kept)
+    kept
   end
 
   def unkeep
@@ -648,8 +709,12 @@ class MrustcRelink
   def make_later
     return unless @kept
 
-    made = @index.is_a?(Hash) && @index[:made_for] == MrustcRelink.need(Elf.new(File.binread(File.join(@kept, "prog.o"))))
-    return true unless made || MrustcRelink.read_index(@path).to_s.start_with?("no base: ")
+    made = if @dir.empty?
+             @index.is_a?(Hash)   # (only the shared one can be made, and it is there)
+           else
+             @index.is_a?(Hash) && @index[:made_for] == MrustcRelink.need(Elf.new(File.binread(File.join(@kept, "prog.o"))))
+           end
+    return true unless made || @paths.all? { |path| MrustcRelink.read_index(path).to_s.start_with?("no base: ") }
 
     unkeep
   rescue SystemCallError, ArgumentError
@@ -659,7 +724,7 @@ class MrustcRelink
   def start
     iseq = File.join(__dir__, "nfcxx-iseq-cache.rb")
     require "rbconfig"
-    pid = spawn("nice", RbConfig.ruby, "--disable-gems", "-r#{iseq}", __FILE__, "--remove", @dir, File.join(@kept, "prog.o"), File.join(@kept, "crates"), *@cc,
+    pid = spawn("nice", RbConfig.ruby, "--disable-gems", "-r#{iseq}", __FILE__, "--remove", @dir, @shared, File.join(@kept, "prog.o"), File.join(@kept, "crates"), *@cc,
                 in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true)
     Process.detach(pid)
   rescue SystemCallError
@@ -667,13 +732,44 @@ class MrustcRelink
   end
 end
 
+# A build's link, for the driver: the requests of the backend worker (mrustc-backend-session.rb), a count and that many fields,
+# each ended by a NUL. relink-ready has no answer; relink's is 0, or 1 when the linker has to do it.
+def relink_serve
+  link = nil
+  later = nil
+  while (count = $stdin.gets("\0", chomp: true))
+    command, *fields = Array.new(count.to_i) { $stdin.gets("\0", chomp: true) || exit(1) }
+    case command
+    when "relink-ready"
+      link&.drop
+      link = MrustcRelink.new(*fields.first(5), fields.drop(5))
+      link.prepare
+    when "relink"
+      done = link ? link.link : "no request"
+      link&.keep unless done == true
+      File.open(fields[0], "a") { |f| f.puts "mrustc-relink #{done == true ? "ok" : done}" } unless fields[0].empty?
+      $stdout.puts(done == true ? 0 : 1)
+      $stdout.flush
+      later = link if done != true && link&.make_later
+      link = nil
+    end
+  end
+  later&.start   # (the build has ended)
+ensure
+  link&.drop
+end
+
 if $PROGRAM_NAME == __FILE__
-  remove = ARGV.delete("--remove")   # (the object's directory, which was made for this)
-  dir, object, crates, *cc = ARGV
   GC.disable   # (one short run)
-  begin
-    MrustcRelink.make(dir, object, File.readlines(crates, chomp: true), cc)
-  ensure
-    FileUtils.rm_rf(File.dirname(object)) if remove
+  if ARGV == ["--serve"]
+    relink_serve
+  else
+    remove = ARGV.delete("--remove")   # (the object's directory, which was made for this)
+    dir, shared, object, crates, *cc = ARGV
+    begin
+      MrustcRelink.make(dir, shared, object, File.readlines(crates, chomp: true), cc)
+    ensure
+      FileUtils.rm_rf(File.dirname(object)) if remove
+    end
   end
 end

@@ -1,0 +1,1 @@
+- The mrustc route builds an edited program in up to 10% less time: the compiled SSA step converts the edited function while the cached ones are still being read, and the driver starts one process less and hashes the compiler's dump faster.

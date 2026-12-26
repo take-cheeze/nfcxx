@@ -1,0 +1,2 @@
+- The mrustc route lowers only the functions that something refers to when it has cached ones, and caches functions that need a memory fence (every drop of an `Arc`): a program with threads builds in about 25% less time, the first time and after an edit.
+- `Digest::SHA256` of the mrbbc runtime uses the x86 SHA instructions where the processor has them.

@@ -12,6 +12,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN NFCXX_NO_ASM_CACHE
+export NFCXX_ASM_SHARED=   # (what other programs left is run-shared.sh's)
 export NFCXX_PATHB_SSA_BUILD_BACKEND=ruby
 pass=0; fail=0; restored=0; apart=0; same=0
 # --half=0 and --half=1: every other fixture (tests/mrustc/run-all.sh runs the two at the same time).
