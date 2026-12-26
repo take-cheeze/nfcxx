@@ -5414,7 +5414,7 @@ class LocalLifetime
       return true if summary && summary[:throws]
       return true if @assume && summary.nil? && name.start_with?('_Z') # (a C function throws nothing)
       return true if @summary && @layouts.apart_calls && summary.nil? && (!name.start_with?('_') || name.start_with?('_Z', VIRTUAL_PREFIX))
-    elsif bh(x) == 'call' && @summary && @layouts.apart_calls
+    elsif bh(x) == 'call' && @layouts.apart_calls && (@summary || bh(x[3]) == 'sret')
       return true
     end
     x.any? { |y| throw_point?(y) }
@@ -6962,10 +6962,15 @@ class LocalLifetime
 
   # In a body that is checked against a summary (--assume-calls): whether the call X, of a callee without a contract, can reach no
   # local and no argument: all that it is given is numbers and external memory. What it does then changes nothing that is known here,
-  # as in assume_statement. An object passed by value counts by the pointers it holds.
+  # as in assume_statement. An object passed by value counts by the pointers it holds. A buffer for the result (sret) is not given to
+  # the callee: the form is for a class that may be copied as bytes, and the callee returns it in registers or in its own buffer, which
+  # the caller copies (docs/notes/pathb-hosted.md, "Aggregates by value"). A body without a summary is checked with such a call too.
   def apart_call?(x, state)
-    return false unless @layouts.apart_calls && @summary && !@deep_borrows && bh(x) == 'call' && x.length >= 3 && !this_closure_frame?
-    [x[2], *x.drop(3)].all? do |a|
+    return false unless @layouts.apart_calls && !@deep_borrows && bh(x) == 'call' && x.length >= 3 && !this_closure_frame?
+    result = x.any? { |a| bh(a) == 'sret' }
+    return false unless @summary || (@assume && result && state.keys_of('leak').empty?)
+    return false if result && !(bh(x[3]) == 'sret' && x[1] == 'void' && x[3].length == 3 && apart_result?(x[3], state))
+    [x[2], *x.drop(result ? 4 : 3)].all? do |a|
       next true if bh(a) == 'variadic'
       next apart_copy?(a, state) if bh(a) == 'byval'
       next false if bh(a) == 'sret'
@@ -6993,6 +6998,27 @@ class LocalLifetime
     end
   end
 
+  # The buffer (sret T PLACE) of such a call: one place, or external memory.
+  def apart_result?(a, state)
+    return false unless @layouts.lookup(a[1]) && @layouts.held_offsets(a[1]).empty?
+    values = value(a[2], state)
+    return true if external_only?(values)
+    values.length == 1 && !ranged?(values[0]) && !address(values[0]).nil? && (@layouts.field_type(a[1], [])[:pointers] - @layouts.loaded_pointers(a[1]).keys).empty?
+  end
+
+  # The callee's result is copied into it: every pointer in it is external memory, as a pointer result is.
+  def apply_apart_result(a, state)
+    to = value(a[2], state)[0]
+    return if to == 'external'
+    root, off, = address(to)
+    width = type_width(a[1])
+    check_range(root, off, width)
+    access(to, state, false, nil, width, a[1])
+    track_drop_write(root, off, width, state)
+    apply_call_output(root, off, width, a[1], state, true)
+    @layouts.loaded_pointers(a[1]).each_key { |o| state[pointer_key(root, off + o, 8)] = ['external'] }
+  end
+
   # The effects of such a call: those of an open summary that may throw, whose pointer result is external memory.
   def apply_apart_call(x, state)
     x.drop(3).each { |a| access_copied(a, state) if bh(a) == 'byval' }
@@ -7002,6 +7028,7 @@ class LocalLifetime
       refuse_live_drops(state)
       @throws = true
     end
+    apply_apart_result(x[3], state) if bh(x[3]) == 'sret'
     bh(x[1]) == 'ptr' ? ['external'] : []
   end
 
@@ -10023,7 +10050,7 @@ class SummaryInference
 
   # A function without a contract that the body of F calls, other than F, or nil. (The names of the C runtime, `__throw`, are left to
   # the check, which knows some of them, and so is std::terminate, which the landing pad of a destructor calls and nothing may reach.)
-  # With NEAR only a call that is given a local's address, or a buffer for its result.
+  # With NEAR only a call that is given a local's address.
   def uncontracted_callee(f, near = false)
     own = bname(f[1])
     work = [f]
@@ -10033,7 +10060,7 @@ class SummaryInference
       next unless x[0] == 'call' && x[2].is_a?(IRSym) && x[2].sig == '&'
       n = x[2].name
       next if n == own || n == '_ZSt9terminatev' || VIRTUAL_CALLS.key?(n) || (n.start_with?('_') && !n.start_with?('_Z'))
-      return n unless @effects.lookup(n) || (near && x.drop(3).none? { |a| bh(a) == 'sret' || (bh(a) != 'byval' && names_local?(a)) })
+      return n unless @effects.lookup(n) || (near && x.drop(3).none? { |a| !%w[byval sret].include?(bh(a)) && names_local?(a) })
     end
     nil
   end
@@ -10088,7 +10115,7 @@ class SummaryInference
   end
 
   NOTHING_OUTSIDE = [].freeze
-  OUTSIDE_CANDIDATES = 6
+  OUTSIDE_CANDIDATES = 8
 
   # Then with some of the pointer arguments external memory, which is all that their pointers reach (a walk along `f->parent`, an
   # object of a type without a layout, a callee without a contract), or with arguments that hold external pointers only (@holding). The
