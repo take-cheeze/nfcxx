@@ -8,6 +8,7 @@ it with libcudart, loads it with dlopen and runs it. Tests: `tests/uop/cuda/run.
 | `NFCUOP_CUDA_CC` | a compiler that takes nvcc's flags | `$NFCXX_ROOT/scripts/nfcxx-cuda` |
 | `CUDA_HOME` | the toolkit | `/usr/local/cuda` |
 | `NFCUOP_CUDA_ARCH` | `sm_NN` | the GPU's |
+| `NFCUOP_CUDA_CACHE` | a directory that keeps the compiled programs | none |
 
 `run()` takes and returns host arrays; `run_buffers()` launches the kernels on the caller's device pointers and stream, so a
 program can be a step of an application that has its tensors on the GPU. Inputs and outputs can be fp16
@@ -58,7 +59,7 @@ rows above in registers, so it computes almost nothing twice. Other block shapes
 
 ## Not there
 
-- Matrix products: a matmul is a reduction per output, correct but slow. A GEMM kernel is what training a neural network needs
-  first.
+- Matrix products: a matmul is a reduction per output, correct but slow. The tensor cores' product is a custom operator
+  (docs/notes/uop-custom-ops.md).
 - With nfcxx, the Float64 functions other than sqrt (its device headers have the Float32 ones); nvcc has them all.
-- Symbolic sizes; more than one stage in a kernel; a cache of the compiled programs.
+- Symbolic sizes; more than one stage in a kernel.
