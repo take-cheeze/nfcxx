@@ -46,17 +46,23 @@ accepted = cands.each_with_index.reject { |_, i| refused.include?(i) }.map(&:fir
 puts '# The CRuby layer\'s dispatcher (tests/mrbbc/runtime/cruby_compat/gen_send.rb): written, not edited.'
 puts 'def __nfcx_cruby_send(recv, name, args, &blk)'
 puts '  n = args.size'
-puts '  case name'
-accepted.group_by(&:first).each do |n, list|
-  puts "  when :#{n.match?(/\A[a-z_]\w*[?!]?\z/) ? n : "\"#{n}\""}"
-  puts '    case n'
-  list.group_by { |c| c[1] }.each do |k, forms|
-    plain = forms.find { |f| !f[2] }
-    with = forms.find { |f| f[2] }
-    if plain && with then puts "    when #{k} then return blk ? #{with[3]} : #{plain[3]}"
-    elsif plain then puts "    when #{k} then return #{plain[3]} unless blk"
-    else puts "    when #{k} then return #{with[3]} if blk"
+# by the name's length, then the name: a call compares a few of the names and not all of them
+puts '  case name.size'
+accepted.group_by { |n, *| n.size }.each do |size, same|
+  puts "  when #{size}"
+  puts '    case name'
+  same.group_by(&:first).each do |n, list|
+    puts "    when :#{n.match?(/\A[a-z_]\w*[?!]?\z/) ? n : "\"#{n}\""}"
+    puts '      case n'
+    list.group_by { |c| c[1] }.each do |k, forms|
+      plain = forms.find { |f| !f[2] }
+      with = forms.find { |f| f[2] }
+      if plain && with then puts "      when #{k} then return blk ? #{with[3]} : #{plain[3]}"
+      elsif plain then puts "      when #{k} then return #{plain[3]} unless blk"
+      else puts "      when #{k} then return #{with[3]} if blk"
+      end
     end
+    puts '      end'
   end
   puts '    end'
 end

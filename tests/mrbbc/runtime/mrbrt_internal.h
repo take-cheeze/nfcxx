@@ -262,7 +262,8 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
  * (group 0 is the whole match). */
 /* shared: re is the pattern cache's (regex_compile), not this object's to free */
-typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; int shared; } MRegex;
+/* kept: the entry of the compiled pattern's cache that re belongs to (regex_compile), NULL when it is this Regexp's own */
+typedef struct MRegex { OnigRegex re; char *src; long srclen; struct RxKept *kept; int flags; } MRegex;
 /* re: the Regexp of the match (nil for a String pattern's). names: the pattern's named groups as they matched, "name\0" then the
  * group's number in decimal and "\0" for each, an empty name last; NULL when the pattern names none (match_names). MatchData#[] of a
  * Symbol or a String reads it. */
@@ -386,7 +387,7 @@ typedef struct RuntimeGuard {
   } while (0)
 #define HASH_OR_RANGE(v) (tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE)
 
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX };
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX, LZ_STAGE };
 /* A walk over the values a to_enum Enumerator's producer yields (enumobj_walk): fn gets each value and answers 0 (go on), 1
  * (stop: the producer is left by a break, so its ensure clauses run) or 2 (stop with an unwind of the callback's own pending). */
 typedef struct EnumWalk EnumWalk;
@@ -671,7 +672,8 @@ typedef struct MObj {
   MClass *cls;
   IvList *iv;  /* NULL while the object has none of its rarer parts */
   unsigned char nslot, hi, ordered;
-  unsigned char pk_ref; /* 1: a PACKED_STRUCT view or array: a PkRef stands in the slots (see there) */
+  unsigned char pk_ref : 1; /* a PACKED_STRUCT view or array: a PkRef stands in the slots (see there) */
+  unsigned char kept : 1;   /* a call site's cell may hold this very object (SendIC, OpIC): its first extend ends them (extend_native) */
   IvSlot slot[];
 } MObj;
 /* PACKED_STRUCT: what a view (an instance of a packed class whose members' bytes are in another object) and a packed array
@@ -984,12 +986,18 @@ RT_SHARED MClass *kernel_module(void);
 RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 RT_SHARED void lazy_of(MV *dst, const MV *recv);
+RT_SHARED void lazy_add_named(MV *dst, const MV *lz, int op, const MV *val, const MV *name, const MV *args);
+RT_SHARED int enum_each_source(const MV *v);
+RT_SHARED void enum_each_of(MV *dst, const MV *recv);
+RT_SHARED int lazy_stage(MV *dst, const MV *lz, const MV *stage);
+RT_SHARED void lazy_size(MV *dst, const MV *lz);
 RT_SHARED int lazy_value(const MV *v);
 RT_SHARED MV new_ary_value(long cap);
 RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
 RT_SHARED MV new_str_value(const char *p, long n);
 RT_SHARED MV new_str_static_value(const char *p, long n);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *args, long nargs, const MV *blk);
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
