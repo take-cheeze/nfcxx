@@ -22,11 +22,19 @@ constexpr int Classes = 36;
 struct Block {
   Block *next;
 };
+// A block of more than Largest bytes is malloc's, with its size in the 16 bytes before it. A thread keeps the last ones that were freed: a
+// text or an object of some hundred kilobytes would be mapped, cleared by the system and unmapped each time otherwise.
+constexpr int Kept = 16;
+constexpr size_t KeptMost = (size_t)4 << 20, KeptAll = (size_t)16 << 20;
 struct Lists {
   Block *free[Classes] = {};
   char *at[Classes] = {}, *end[Classes] = {};
+  void *big[Kept] = {};
+  size_t bigsize[Kept] = {}, bigall = 0;
   Lists *next = nullptr;
 };
+constexpr size_t Head = 16;
+inline size_t &sizeofbig(void *p) { return *(size_t *)((char *)p - Head); }
 
 // 16, 32, ..., 256, then four sizes for each power of two
 inline int classof(size_t n) {
@@ -72,12 +80,50 @@ __attribute__((noinline)) void *slow(size_t n) {
       return p;
     }
   }
+  if (Lists *l = mine; l && n <= KeptMost) {   // one that was kept: the smallest that is large enough, and not much larger
+    int best = -1;
+    for (int k = 0; k < Kept; k++)
+      if (l->bigsize[k] >= n && l->bigsize[k] <= 2 * n + Page && (best < 0 || l->bigsize[k] < l->bigsize[best])) best = k;
+    if (best >= 0) {
+      void *p = l->big[best];
+      l->bigall -= l->bigsize[best];
+      l->big[best] = nullptr, l->bigsize[best] = 0;
+      return p;
+    }
+  }
   for (;;) {
-    if (void *p = malloc(n ? n : 1)) return p;
+    if (void *p = malloc(n + Head)) {
+      p = (char *)p + Head;
+      sizeofbig(p) = n;
+      return p;
+    }
     std::new_handler h = std::get_new_handler();
     if (!h) throw std::bad_alloc();
     h();
   }
+}
+
+void big(void *p) {   // freed
+  const size_t n = sizeofbig(p);
+  if (Lists *l = mine; l && n > Largest && n <= KeptMost) {
+    int to = 0;   // an empty place (its size is 0), or that of the smallest one when this is larger
+    for (int k = 1; k < Kept; k++)
+      if (l->bigsize[k] < l->bigsize[to]) to = k;
+    if (l->bigsize[to] < n) {
+      if (l->big[to]) l->bigall -= l->bigsize[to], free((char *)l->big[to] - Head);
+      l->big[to] = p, l->bigsize[to] = n, l->bigall += n;
+      while (l->bigall > KeptAll) {   // (the largest go first)
+        int k = 0;
+        for (int j = 1; j < Kept; j++)
+          if (l->bigsize[j] > l->bigsize[k]) k = j;
+        l->bigall -= l->bigsize[k];
+        free((char *)l->big[k] - Head);
+        l->big[k] = nullptr, l->bigsize[k] = 0;
+      }
+      return;
+    }
+  }
+  free((char *)p - Head);
 }
 
 inline void *get(size_t n) {
@@ -92,7 +138,8 @@ inline void *get(size_t n) {
 }
 
 inline void put(void *p) {
-  if ((uintptr_t)p - (uintptr_t)range.load(std::memory_order_relaxed) >= Range || !range.load(std::memory_order_relaxed)) return free(p);
+  if (!p) return;
+  if ((uintptr_t)p - (uintptr_t)range.load(std::memory_order_relaxed) >= Range || !range.load(std::memory_order_relaxed)) return big(p);
   const int c = *(int *)((uintptr_t)p & ~(uintptr_t)(Page - 1));
   Block *b = (Block *)p;
   if (Lists *l = mine) {

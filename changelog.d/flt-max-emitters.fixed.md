@@ -1,0 +1,1 @@
+- The WebAssembly, SPIR-V, WGSL, EIR and CIL emitters no longer turn `FLT_MAX` into an infinity (CIL: refuse it) when they run under CRuby.

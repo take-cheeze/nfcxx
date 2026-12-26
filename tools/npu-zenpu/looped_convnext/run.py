@@ -1,11 +1,13 @@
-"""Looped ConvNeXt V2 on the Intel NPU through the driver alone (../zenpu.py): build, time, and top-1 on Imagenette.
+"""Looped ConvNeXt V2 on the Intel NPU through the driver alone (../zenpu.py): build, time, and top-1.
 
-    python run.py build CHECKPOINT OUT.blob [--form plain|fp16|int8|best] [--calib IMAGENETTE/train]
+    python run.py build CHECKPOINT OUT.blob [--form plain|fp16|int8|best] [--calib DATA] [--freeze [--keep 0.0@3]]
     python run.py bench A.blob B.blob ...             # alternating rounds, so that all see the same device state
-    python run.py accuracy IMAGENETTE/val A.blob ... [--per-class 60]
+    python run.py accuracy DATA A.blob ... [--per-class 60]
 
 Forms: plain (as PyTorch exports it), fp16 (the NPU's form), int8 (that with int8 weights), best (and the depthwise
-convolutions' inputs in uint8; needs --calib). Imagenette is ten ImageNet classes; top-1 is over all 1000.
+convolutions' inputs and some others in uint8; needs --calib). --freeze changes the function: the GRNs of stages 1 and 2,
+but for those of --keep, scale by constants, their means over DATA. DATA has a folder of images a class:
+a number (ImageNetV2), or an ImageNet id (Imagenette, ten classes; not for --freeze). Top-1 is over all 1000.
 """
 import argparse
 import os
@@ -36,27 +38,39 @@ def preprocess(path):
 def images(root, per_class):
     """(path, label), evenly spaced over each class's sorted files."""
     out = []
-    for syn, label in SYNSETS.items():
-        files = sorted(os.listdir(os.path.join(root, syn)))
-        out += [(os.path.join(root, syn, f), label) for f in files[::max(1, len(files) // per_class)][:per_class]]
+    for name in sorted(os.listdir(root)):
+        label = int(name) if name.isdigit() else SYNSETS.get(name)
+        if label is not None:
+            files = sorted(os.listdir(os.path.join(root, name)))
+            out += [(os.path.join(root, name, f), label) for f in files[::max(1, len(files) // per_class)][:per_class]]
     return out
 
 
-def build(checkpoint, out, form, calib):
+def sample(root, n):
+    """n preprocessed images, evenly spaced over the classes."""
+    files = images(root, 3)
+    return [preprocess(files[i][0]) for i in np.unique(np.linspace(0, len(files) - 1, n).astype(int))]
+
+
+def build(checkpoint, out, form, calib, keep=None, distilled=None):
     import export
     import ov_ir
     import zenpu
 
     depths, repeats, w = export.load(checkpoint)
-    ranges = None
-    if form == "best":
-        ranges = export.calibrate(depths, repeats, w, [preprocess(p) for p, _ in images(calib, 3)])
-    m = export.classifier(depths, repeats, w, plain=form == "plain", int8=form in ("int8", "best"), ranges=ranges)
+    scales = {}
+    if distilled:
+        w, frozen, scales = export.load_distilled(distilled)
+    else:
+        frozen = export.freeze(depths, repeats, w, sample(calib, 500), keep) if keep is not None else {}
+    ranges = export.calibrate(depths, repeats, w, sample(calib, 30), frozen=frozen, scales=scales) if form == "best" else None
+    m = export.classifier(depths, repeats, w, plain=form == "plain", int8=form in ("int8", "best"), ranges=ranges,
+                          frozen=frozen, scales=scales)
     xml, weights, io = ov_ir.to_ir(m, 10, 10)  # fp16 in and out
     blob = zenpu.Device().compile(xml, weights, ov_ir.build_flags(io)).native()
     with open(out, "wb") as f:
         f.write(blob)
-    print("%s: %s, passes %s, %.1f MB" % (out, form, repeats, len(blob) / 2 ** 20))
+    print("%s: %s, passes %s, %d GRNs frozen, %.1f MB" % (out, form, repeats, len(frozen), len(blob) / 2 ** 20))
 
 
 def load(paths):
@@ -104,7 +118,10 @@ def main():
     p.add_argument("checkpoint")
     p.add_argument("out")
     p.add_argument("--form", choices=("plain", "fp16", "int8", "best"), default="best")
-    p.add_argument("--calib", help="an Imagenette split to calibrate on (not the one accuracy is measured on)")
+    p.add_argument("--calib", help="images to calibrate on (not the ones accuracy is measured on)")
+    p.add_argument("--freeze", action="store_true", help="constant GRN scales in stages 1 and 2")
+    p.add_argument("--keep", nargs="+", default=[], metavar="F.B@P", help="GRNs not to freeze: features.F, block B, pass P")
+    p.add_argument("--distilled", metavar="NPZ", help="weights and constant norms from distil.py, for CHECKPOINT's shape")
     p = sub.add_parser("bench")
     p.add_argument("blobs", nargs="+")
     p.add_argument("--seconds", type=float, default=15)
@@ -114,9 +131,15 @@ def main():
     p.add_argument("--per-class", type=int, default=60)
     a = ap.parse_args()
     if a.cmd == "build":
-        if a.form == "best" and not a.calib:
-            ap.error("--form best needs --calib")
-        build(a.checkpoint, a.out, a.form, a.calib)
+        if (a.form == "best" or a.freeze) and not a.calib:
+            ap.error("--form best and --freeze need --calib")
+        if a.distilled and (a.freeze or a.form == "plain"):
+            ap.error("--distilled is not for --freeze or --form plain")
+        if a.keep and not a.freeze:
+            ap.error("--keep needs --freeze")
+        if a.freeze and a.form == "plain":
+            ap.error("--freeze is not for --form plain")
+        build(a.checkpoint, a.out, a.form, a.calib, a.keep if a.freeze else None, a.distilled)
     elif a.cmd == "bench":
         bench(a.blobs, a.seconds)
     else:

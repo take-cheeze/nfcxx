@@ -3855,6 +3855,7 @@ bool system_path(const std::string &path) {
   }
   // lib/cuda/host holds the host shims (cub/cub.cuh): the device unit has their definitions, so they are not inlined.
   return p.compare(0, 5, "/usr/") == 0 || p.compare(0, 5, "/opt/") == 0 || p.compare(0, 16, "/usr/local/cuda/") == 0 ||
+         p.find("/lib/vulkan/") != std::string::npos ||   // the CUDA runtime on Vulkan
          (p.find("/lib/cuda/host/") != std::string::npos &&
           p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos);  // it has a kernel (see there)
 }

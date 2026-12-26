@@ -275,6 +275,20 @@ int main(int argc, char** argv) {
   r = load(cxt, "[kw_top(1), kw_top(1, b: 9), Kw.new(1).v, Kw.new(1, y: 7).v, Kw.req(a: 3), Kw.req(c: 4, a: 3)]\n");
   check(M->exc == nullptr && inspect(r) == "[[1, 2], [1, 9], [1, 5], [1, 7], [3, 0], [3, 4]]",
         "keyword arguments reach another load's methods");
+  // ---- a Kernel function another load redefines: a later load's call of it is that method, not the builtin ----
+  r = load(cxt,
+           "module Kernel\n"
+           "  def sleep(seconds = nil) = [:slept, seconds]\n"
+           "  def rand(*args) = [:rolled, args]\n"
+           "end\n");
+  check(M->exc == nullptr, "a load that redefines Kernel's sleep and rand runs");
+  r = load(cxt,
+           "def nap = sleep(3)\n"
+           "class Napper; def nap = sleep; end\n"
+           "[sleep(1), rand(6), [2].map { |s| sleep(s) }, nap, Napper.new.nap, Fiber.new { sleep(4) }.resume]\n");
+  check(M->exc == nullptr &&
+            inspect(r) == "[[:slept, 1], [:rolled, [6]], [[:slept, 2]], [:slept, 3], [:slept, nil], [:slept, 4]]",
+        "a later load's sleep and rand are the redefined ones");
   check(world.module_count() >= 7, "the modules are all loaded");
 
   mrb_ccontext_free(M, cxt);

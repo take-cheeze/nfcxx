@@ -176,6 +176,12 @@ inline int __shfl_down_sync(unsigned, int v, unsigned, int = 32) { return v; }
 inline float __shfl_down_sync(unsigned, float v, unsigned, int = 32) { return v; }
 inline int __shfl_sync(unsigned, int v, int, int = 32) { return v; }
 inline float __shfl_sync(unsigned, float v, int, int = 32) { return v; }
+inline unsigned __shfl_sync(unsigned, unsigned v, int, int = 32) { return v; }
+inline long long __shfl_sync(unsigned, long long v, int, int = 32) { return v; }
+inline unsigned long long __shfl_sync(unsigned, unsigned long long v, int, int = 32) { return v; }
+inline long __shfl_sync(unsigned, long v, int, int = 32) { return v; }
+inline unsigned long __shfl_sync(unsigned, unsigned long v, int, int = 32) { return v; }
+inline double __shfl_sync(unsigned, double v, int, int = 32) { return v; }
 // The block's dynamic shared memory (`extern __shared__ T x[]`, scripts/cuda-rewrite.rb): a placeholder for the host
 // copy of a kernel, which never runs. The device side lowers the call to the address of the .extern .shared symbol.
 inline void *__nfcxx_dynshared_addr(void) { return nullptr; }
@@ -206,6 +212,9 @@ inline cudaLibrary_t __nfcxx_cuda_register_module(const unsigned char *image, co
       std::abort();
     }
     __nfcxx_registry().push_back({table[i].host, kernel});
+#ifdef NFCXX_VULKAN_CUDA_RUNTIME_H
+    nfcxx_vk_register_kernel(table[i].host, kernel);   // for the launches of files that another compiler made
+#endif
   }
   return lib;
 }
@@ -378,6 +387,9 @@ inline void __nfcxx_cuda_register_lto(const __nfcxx_lto_unit *unit, const __nfcx
       std::abort();
     }
     __nfcxx_registry().push_back({table[i].host, kernel});
+#ifdef NFCXX_VULKAN_CUDA_RUNTIME_H
+    nfcxx_vk_register_kernel(table[i].host, kernel);   // for the launches of files that another compiler made
+#endif
   }
 }
 

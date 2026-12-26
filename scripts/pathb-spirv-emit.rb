@@ -583,11 +583,18 @@ class Mod
   end
 end
 
+# The single nearest to the double v, as a double. The front end prints FLT_MAX as 3.4028235E38, a double just above it, which rounds to
+# FLT_MAX (to an infinity only from 2**128 - 2**103); CRuby's pack("e") makes an infinity of any double above FLT_MAX.
+def to_float32(v)
+  return v if v.nan? || v.abs <= 3.4028234663852886e+38 || v.abs >= 3.4028235677973366e+38
+  v < 0 ? -3.4028234663852886e+38 : 3.4028234663852886e+38
+end
+
 # the bit pattern of a float32 given as the IR's decimal text (or an infinity)
 def float_bits(text)
   return 0x7f800000 if text == "+Infinity" || text == "Infinity"
   return 0xff800000 if text == "-Infinity"
-  [text.to_f].pack("f").unpack("V")[0]
+  [to_float32(text.to_f)].pack("f").unpack("V")[0]
 end
 
 
@@ -855,7 +862,7 @@ class Spv
     v = value
     memo([:cfloat, bits, v]) do
       i = id
-      raw = bits == 32 ? [v].pack("e").unpack("V*") : [v].pack("E").unpack("V*")
+      raw = bits == 32 ? [to_float32(v)].pack("e").unpack("V*") : [v].pack("E").unpack("V*")
       decl([43, t, i, *raw])
       i
     end

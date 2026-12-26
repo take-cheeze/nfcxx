@@ -1,0 +1,1 @@
+- mrbbc: a closure made inside a `begin/rescue` or `ensure` region keeps the frame of its method or block alive. Before, a collection could free the frame while the closure (a `Proc.new` stored for later) still read its locals, which crashed or gave a wrong value.
