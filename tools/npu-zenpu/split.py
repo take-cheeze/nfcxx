@@ -1,5 +1,5 @@
 """Models whose data decides sizes in between (NonZero, NonMaxSuppression, a speech synthesizer's length): the heavy layers on
-the NPU, the rest on the host by onnxruntime.
+the NPU, the rest on the host by onnxruntime (RoiAlign by host_roi.py).
 
 `split(model, samples)` runs the samples to see every tensor's shape, and cuts the model into parts that run one after the
 other. A part for the NPU has convolutions and products and what lies between them; a dimension that differs between the samples
@@ -14,6 +14,7 @@ import numpy as np
 import onnx
 from onnx import helper as h
 
+import host_roi
 import lower
 import ov_ir
 import pad
@@ -40,9 +41,7 @@ def session(model, plain=False):
     return ort.InferenceSession(data, o, providers=["CPUExecutionProvider"])
 
 
-def run(sess, values):
-    names = [o.name for o in sess.get_outputs()]
-    return dict(zip(names, sess.run(names, {i.name: values[i.name] for i in sess.get_inputs()})))
+run = host_roi.run
 
 
 def seen(model, samples):
@@ -266,7 +265,7 @@ class Part:
 
     @property
     def host(self):
-        self._host = self._host or session(self.model)
+        self._host = self._host or host_roi.hosted(self.model, session)
         return self._host
 
     def __call__(self, values):
@@ -276,7 +275,7 @@ class Part:
                 return self.padded.run(self.graph, values)
             except ValueError:  # beyond the bound
                 self.beyond = True
-        return run(self.host, values)
+        return self.host(values)
 
 
 class Split:
