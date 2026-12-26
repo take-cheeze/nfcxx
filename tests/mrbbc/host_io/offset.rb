@@ -25,3 +25,18 @@ end
 File.binwrite("both", "main", 0)
 Process.wait(pid)
 p $?.success?, File.read("both")
+# readpartial takes no more of a pipe than it was asked for: another process reads on from there
+queue, numbers = IO.pipe
+numbers.write([10, 20, 30, 40].pack("V*"))
+numbers.close
+p queue.readpartial(4).unpack("V")
+pid = fork do
+  puts "child #{queue.readpartial(4).unpack("V")} #{queue.readpartial(4).unpack("V")}"
+end
+Process.wait(pid)
+p queue.readpartial(4).unpack("V")
+begin
+  queue.readpartial(4)
+rescue EOFError => e
+  puts e.message
+end

@@ -17,6 +17,7 @@ module Nfld
   class Error < StandardError; end
 
   SHF_WRITE = 1
+  SHF_STRINGS = 0x30 # (SHF_MERGE and SHF_STRINGS)
   SHF_ALLOC = 2
   SHF_EXEC = 4
   SHF_TLS = 0x400
@@ -48,7 +49,7 @@ module Nfld
   # An input file's section that goes to the output. addr is its place once the layout is made.
   class Section
     attr_accessor :obj, :name, :type, :flags, :size, :align, :pos, :rela, :out, :addr, :live, :records, :data,
-                  :group, :followers, :functions, :packed, :marked
+                  :group, :followers, :functions, :packed, :marked, :strings, :sources
 
     def initialize(obj, name, type, flags, size, align, pos)
       @obj = obj
@@ -69,6 +70,30 @@ module Nfld
       @followers = nil  # those that are kept when it is (SHF_LINK_ORDER),
       @functions = nil  # and .eh_frame's records about it: [section, record]
       @marked = false
+      @strings = nil    # its strings' places in the merged section, which this one's addr is the start of (StringPlaces),
+      @sources = nil    # and the merged section's inputs
+    end
+  end
+
+  # Where the strings of a merged input went: a place inside one goes with its start
+  class StringPlaces
+    def initialize
+      @from = [] # (in order)
+      @to = []
+      @near = [] # for each 32 bytes of the input: the last string that starts before them or with them
+    end
+
+    def add(from, to)
+      @near << @from.size - 1 while 32 * @near.size < from
+      @from << from
+      @to << to
+    end
+
+    def [](at)
+      i = @near[at >> 5] || @from.size - 1
+      last = @from.size - 1
+      i += 1 while i < last && @from[i + 1] <= at
+      @to[i] + at - @from[i]
     end
   end
 
@@ -228,6 +253,7 @@ module Nfld
             raise Error, "#{@name}: an object of link-time optimization (gcc -flto), which has no code: compile it without -flto or " \
                          "with -ffat-lto-objects"
           elsif flags & SHF_EXCLUDE == 0 && name != ".note.gnu.property" && type != 0x6fff4c03 # (.llvm_addrsig)
+            flags &= ~SHF_STRINGS if flags & SHF_STRINGS == SHF_STRINGS && heads[h + 7] > 1 # (strings of wider characters stay)
             s = Section.new(self, name, type, flags, size, heads[h + 6], pos)
             @sections[i] = s
             ordered << s << link if flags & SHF_LINK_ORDER != 0 && link != 0
@@ -261,6 +287,9 @@ module Nfld
       raise Error, "#{@name}: section #{s.name} is #{text.bytesize} bytes, not #{s.size}" if text.bytesize != s.size
       text
     end
+
+    # (what is not made of whole strings is left alone; a compressed one's bytes are not known yet)
+    def ends_in_zero?(s) = s.packed > 0 || @data.getbyte(s.pos + s.size - 1) == 0
 
     # A COMDAT group whose name another file's group had is dropped with its sections.
     def take_groups(heads, groups)
@@ -462,7 +491,7 @@ module Nfld
   end
 
   class Options
-    attr_accessor :jobs, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :stack_size, :sysroot, :keep_boundaries
 
@@ -492,6 +521,7 @@ module Nfld
       @flags1 = 0         # further DT_FLAGS_1
       @gc = false         # --gc-sections
       @print_gc = false
+      @merge = true
       @build_id = nil
       @gnu_hash = true
       @sysv_hash = false
@@ -673,10 +703,11 @@ module Nfld
       when "-unresolved-symbols=report-all", "-unresolved-symbols=ignore-in-shared-libs" then o.unresolved = :error
       when "-sysroot" then o.sysroot = value.(a)
       when /\A-sysroot=(.*)/ then o.sysroot = $1
+      when /\A-O(\d?)\z/ then o.merge = $1 != "0"
       when "-threads", "-no-threads" then o.jobs = a == "-threads" ? nil : 1
       when /\A-threads=(\d+)\z/, /\A-thread-count=(\d+)\z/ then o.jobs = $1.to_i
       when "-thread-count" then o.jobs = value.(a).to_i
-      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-O\d?\z/, /\A-color-diagnostics/, /\A-sort-section=/, /\A-rpath-link=/,
+      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/, /\A-rpath-link=/,
            /\A-compress-debug-sections/ then nil
       when "-r", "-relocatable", "-i", "-T", "-script", /\A-script=/, "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
         raise Error, "#{a}: not supported yet"
@@ -1099,6 +1130,7 @@ module Nfld
       name_versions
       collect_garbage if @o.gc
       assign
+      merge_strings if @o.merge
       scan
       synthesize
       layout
@@ -1601,6 +1633,87 @@ module Nfld
       end
     end
 
+    # The string sections of an output section become one for each alignment, which has each string once.
+    def merge_strings
+      moved = {} # (the files whose symbols may be in one)
+      @outs.each do |out|
+        kinds = {}
+        out.inputs.each { |s| (kinds[s.align] ||= []) << s if strings?(s) }
+        kinds.each_value do |list|
+          next if list.size < 2 || (out.flags & SHF_ALLOC == 0 && few_equal?(list))
+          merged = merge(list)
+          list.each { |s| moved[s.obj] = true }
+          out.inputs = out.inputs.filter_map { |s| s.equal?(list[0]) ? merged : s.strings.nil? ? s : nil }
+        end
+      end
+      moved.each_key { |obj| move_symbols(obj) }
+    end
+
+    # When one file has nearly all of the debug information, little of it is there twice (a compiler writes a string once),
+    # and to look at each string takes longer than the rest of the link.
+    def few_equal?(list)
+      most = list.map(&:size).max
+      4 * (list.sum(&:size) - most) < most
+    end
+
+    def strings?(s)
+      s.flags & SHF_STRINGS == SHF_STRINGS && s.flags & SHF_WRITE == 0 && s.type == SHT_PROGBITS && s.rela.nil? && s.size > 0 &&
+        s.strings.nil? && s.obj.ends_in_zero?(s)
+    end
+
+    def merge(list)
+      first = list[0]
+      align = first.align
+      data = "".b
+      taken = {}
+      list.each do |s|
+        text = s.obj.bytes(s)
+        raise Error, "#{s.obj.name}: #{s.name} is not made of strings" unless text.getbyte(-1) == 0
+        places = StringPlaces.new
+        at = 0
+        while at < s.size
+          stop = text.index("\0", at) + 1
+          string = text.byteslice(at, stop - at)
+          to = taken[string]
+          if to.nil?
+            to = Nfld.align(data.bytesize, align)
+            data << "\0".b * (to - data.bytesize) if to > data.bytesize
+            data << string
+            taken[string] = to
+          end
+          places.add(at, to)
+          at = stop
+        end
+        s.strings = places
+      end
+      merged = Section.new(nil, first.name, SHT_PROGBITS, first.flags, data.bytesize, align, 0)
+      merged.data = data
+      merged.sources = list
+      merged.out = first.out
+      merged
+    end
+
+    # The symbols of a merged section: a name's value is its string's new place. The section's own symbol stays 0, and the
+    # relocations against it have the place in their addend (string_addend).
+    def move_symbols(obj)
+      i = 1
+      while i < obj.nsyms
+        w = obj.symtab[3 * i]
+        shndx = w >> 48
+        s = obj.sections[shndx]
+        if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
+          sym = obj.symbol(i)
+          sym.value = s.strings[obj.symtab[3 * i + 1]] if sym.section.equal?(s)
+        end
+        i += 1
+      end
+    end
+
+    def string_addend(sym, addend) = sym.section.strings[sym.value + addend] - sym.value
+
+    # Whether the relocations against the symbol are to have string_addend's
+    def merged?(sym) = sym.type == STT_SECTION && !sym.section.nil? && !sym.section.strings.nil?
+
     # The relocations of a section, three words each: the offset, the type and symbol, the addend. They are not kept: a large
     # link's would fill the memory.
     def relocations(s)
@@ -1761,7 +1874,7 @@ module Nfld
         import(sym)
         @rels << [s, at, 1, sym, addend]
       else
-        @rels << [s, at, 8, sym, addend]
+        @rels << [s, at, 8, sym, merged?(sym) ? string_addend(sym, addend) : addend]
       end
     end
 
@@ -2225,7 +2338,10 @@ module Nfld
           out.pos = pos
           pos += out.size
         end
-        out.inputs.each { |s| s.addr += out.addr }
+        out.inputs.each do |s|
+          s.addr += out.addr
+          s.sources&.each { |from| from.addr = s.addr }
+        end
       end
       @file_end = pos
       raise Error, "the program is larger than 2 GiB" if @end >= 0x7fffffff
@@ -2308,9 +2424,9 @@ module Nfld
       digests = write_with_others(list)
       if digests.nil? # (one process: also when another failed, for its errors)
         begin
-          digests = write_slices(list, true)
+          digests = write_slices(list)
         rescue Unsorted
-          digests = write_slices(slices(false), true)
+          digests = write_slices(slices(false))
         end
         check
       end
@@ -2392,15 +2508,16 @@ module Nfld
 
     def place_of(s, i) = s.obj.data.byteslice(s.rela[0] + 24 * i, 8).unpack("q<")[0]
 
-    # Writes the slices, and nfld's own parts when they are this process's; the digests, own last (nil: not needed)
-    def write_slices(list, own)
-      digests = list.map do |slice|
-        out = slice_bytes(slice)
-        File.binwrite(@o.out, out, slice.pos)
-        build_id_hash? ? Digest::SHA256.digest(out) : ""
-      end
-      digests << write_rest if own
-      digests
+    # Writes the slices; their digests, and that of nfld's own parts last
+    def write_slices(list)
+      own = write_rest
+      list.map { |slice| write_slice(slice) } << own
+    end
+
+    def write_slice(slice)
+      out = slice_bytes(slice)
+      File.binwrite(@o.out, out, slice.pos)
+      build_id_hash? ? Digest::SHA256.digest(out) : ""
     end
 
     def slice_bytes(slice)
@@ -2424,7 +2541,7 @@ module Nfld
       places = [[0, 64 + 56 * @phnum]]
       @outs.each do |o|
         next if o.type == SHT_NOBITS
-        o.inputs.each { |s| places << [file_pos(s), s.size] if s.obj.nil? && s.size > 0 }
+        o.inputs.each { |s| places << [file_pos(s), s.size] if s.obj.nil? && s.size > 0 && s.sources.nil? }
       end
       out = "\0".b * places.map(&:sum).max
       write_own(out)
@@ -2436,62 +2553,72 @@ module Nfld
         File.binwrite(@o.out, part, pos)
         text << part if build_id_hash?
       end
+      @outs.each do |o|
+        o.inputs.each do |s|
+          next if s.sources.nil?
+          File.binwrite(@o.out, s.data, file_pos(s))
+          text << s.data if build_id_hash?
+        end
+      end
       File.binwrite(@o.out, tail, @file_end)
       build_id_hash? ? Digest::SHA256.digest(text << tail) : ""
     end
 
-    OWN_COST = 8 << 20 # (what the first process has to do besides)
-
-    # The same by several processes; nil when there is work for one only, or when one failed
+    # The same by several processes; nil when there is work for one only, or when one failed. Each takes the number of the
+    # next slice from a pipe, the costly ones first, until it is empty: a read of a pipe takes its bytes at once.
     def write_with_others(list)
-      jobs = [@o.jobs || Nfld.processors, list.sum(&:cost) / SLICE + 1].min
-      return nil if jobs < 2
-      loads = [OWN_COST] + [0] * (jobs - 1)
-      shares = Array.new(jobs) { [] }
-      (0...list.size).sort_by { |i| [-list[i].cost, i] }.each do |i|
-        k = loads.index(loads.min)
-        loads[k] += list[i].cost
-        shares[k] << i
-      end
+      jobs = [@o.jobs || Nfld.processors, list.sum(&:cost) / SLICE + 1, list.size + 1].min
+      return nil if jobs < 2 || list.size > MOST_SLICES
+      queue, numbers = IO.pipe
+      numbers.write((0...list.size).sort_by { |i| [-list[i].cost, i] }.pack("V*"))
+      numbers.close
       others = []
-      (1...jobs).each do |k|
-        next if shares[k].empty?
-        other = write_elsewhere(list, shares[k])
-        if other.nil? # (no more processes: this one does it)
-          shares[0].concat(shares[k])
-        else
-          others << [other, shares[k]]
-        end
+      (jobs - 1).times do
+        other = write_elsewhere(list, queue)
+        break if other.nil? # (no more processes)
+        others << other
       end
       digests = Array.new(list.size + 1)
       failed = false
       begin
-        mine = write_slices(shares[0].map { |i| list[i] }, true)
-        digests[list.size] = mine.pop
-        shares[0].each_with_index { |i, at| digests[i] = mine[at] }
+        digests[list.size] = write_rest
+        take_slices(list, queue) { |i, digest| digests[i] = digest }
       rescue Error, Unsorted, SystemCallError
         failed = true
       end
-      others.each do |(pid, pipe), share|
+      queue.close
+      others.each do |pid, pipe|
         text = pipe.read.b
         pipe.close
         Process.wait(pid)
         failed = true unless $?.success?
-        size = text.bytesize / share.size
-        share.each_with_index { |i, at| digests[i] = text.byteslice(size * at, size) }
+        size = build_id_hash? ? 36 : 4
+        (0...text.bytesize / size).each { |k| digests[text.byteslice(size * k, 4).unpack("V")[0]] = text.byteslice(size * k + 4, size - 4) }
       end
-      return digests if !failed && @errors.empty?
+      return digests if !failed && @errors.empty? && digests.none?(&:nil?)
       @errors.clear
       nil
     end
 
-    # A process that writes the share's slices: its number, and the pipe that gives their digests
-    def write_elsewhere(list, share)
+    MOST_SLICES = 1 << 13 # (their numbers fit in a pipe, whose reader comes later)
+
+    def take_slices(list, queue)
+      loop do
+        i = queue.readpartial(4).unpack("V")[0]
+        yield i, write_slice(list[i])
+      end
+    rescue EOFError
+      nil
+    end
+
+    # A process that takes slices from the queue: its number, and the pipe that gives theirs with the digests
+    def write_elsewhere(list, queue)
       pipe, answer = IO.pipe
       pid = fork do
         done = false
         begin
-          text = write_slices(share.map { |i| list[i] }, false).join
+          text = "".b
+          take_slices(list, queue) { |i, digest| text << [i].pack("V") << digest }
           if @errors.empty?
             answer.write(text)
             done = true
@@ -2562,10 +2689,18 @@ module Nfld
       delta = base - s.addr
       n = rels.size
       i = 3 * skip
+      strings = nil # the merged section that the last 32-bit relocation against one was about: how it is written there,
+      strings_info = -1
+      strings_addr = 0
       while i < n
         off = rels[i]
         info = rels[i + 1]
         addend = rels[i + 2]
+        if info == strings_info && !strings.nil?
+          put32(out, base + off, strings[addend] + strings_addr)
+          i += 3
+          next
+        end
         type = info & 0xffffffff
         if type == 1 || type == 10 # (R_X86_64_64 and 32: nearly all of what debug information has)
           v = addresses[info >> 32]
@@ -2583,6 +2718,21 @@ module Nfld
         end
         sym = obj.symbol(info >> 32)
         place = s.addr + off
+        if merged?(sym)
+          addend = string_addend(sym, addend)
+          if type == 1 || type == 10 # (each has its own string: no address to keep)
+            v = address(sym) + addend
+            fits(v, 0, 0xffffffff, obj, s, sym, type) if type == 10
+            type == 1 ? put64(out, base + off, v) : put32(out, base + off, v)
+            if type == 10 && sym.value == 0 && address(sym) + sym.section.out.size <= 0xffffffff
+              strings = sym.section.strings
+              strings_info = info
+              strings_addr = address(sym)
+            end
+            i += 3
+            next
+          end
+        end
         if type == 2 || type == 4
           to = sym.section
           v = (to.nil? || sym.plt >= 0 || sym.kind < WEAK ? (type == 4 ? target(sym) : address(sym)) : to.addr + sym.value) + addend - place
@@ -2740,7 +2890,7 @@ module Nfld
     def write_own(out)
       @outs.each do |o|
         o.inputs.each do |s|
-          next if !s.obj.nil? || s.data.nil?
+          next if !s.obj.nil? || s.data.nil? || !s.sources.nil?
           raise Error, "internal: #{s.name} changed its size" if s.data.bytesize != s.size
           out[file_pos(s), s.size] = s.data if s.size > 0
         end

@@ -17844,6 +17844,56 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
   return 1;
 }
 
+/* Array#sort's order (sort_by_order): whether b goes before a, that is a > b */
+static int sort_before(MV *two, const MV *b, const MV *a) {
+  const int ta = tag_of(a), tb = tag_of(b);
+  int gt = 0, c;
+  if (ta == MRBBC_INT && tb == MRBBC_INT) return int_of(a) > int_of(b);
+  if ((ta == MRBBC_INT || ta == MRBBC_FLT) && (tb == MRBBC_INT || tb == MRBBC_FLT))
+    return (ta == MRBBC_INT ? (double)int_of(a) : flt_of(a)) > (tb == MRBBC_INT ? (double)int_of(b) : flt_of(b));
+  if (ta == MRBBC_STR && tb == MRBBC_STR) {
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    c = memcmp(sa->p, sb->p, (size_t)(sa->len < sb->len ? sa->len : sb->len));
+    return c > 0 || (c == 0 && sa->len > sb->len);
+  }
+  if (ta == MRBBC_SYM && tb == MRBBC_SYM) return strcmp(sym_of(a), sym_of(b)) > 0; /* Symbol#<=>: their names, bytewise */
+  if (ta == MRBBC_TIME && tb == MRBBC_TIME) return time_key_cmp(a, b) > 0;
+  if (unwind_pending) return 0; /* (a <=> of the program left: no more of its code runs) */
+  rc_fput(&two[0], *a); /* (a <=> of the program may allocate) */
+  rc_fput(&two[1], *b);
+  if (ta == MRBBC_ARY && tb == MRBBC_ARY) {
+    c = ary_spaceship(&two[0], &two[1]);
+    if (c == 2 && !mrbbc_unwinding()) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
+    return c == 1;
+  }
+  c = sort_obj_gt(&two[0], &two[1], &gt);
+  if (c == 0) cmp_fail(&two[0], &two[1]);
+  return c == 1 && gt;
+}
+typedef int (*SortBefore)(MV *two, const MV *a, const MV *b);
+static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n, SortBefore before);
+/* The items of ary, which the caller keeps, in their order */
+static void sort_items(MV *ary) {
+  const long n = ary_of(ary)->len;
+  MV roots[4];
+  MrbbcGCFrame frame;
+  int *idx;
+  long i;
+  if (n < 2) return;
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_fput(&roots[0], *ary);
+  idx = malloc((size_t)n * 2 * sizeof *idx);
+  if (idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  sort_by_order(&roots[0], &roots[1], idx, idx + n, n, sort_before);
+  if (!mrbbc_unwinding()) {
+    rc_fput(&roots[3], new_ary_value(n));
+    for (i = 0; i < n; i++) mrbbc_ary_push(&roots[3], &ary_of(&roots[0])->items[idx[i]]);
+    for (i = 0; i < n; i++) rc_set_item(&ary_of(ary)->items[i], ary_of(&roots[3])->items[i]);
+  }
+  free(idx);
+  mrbbc_gc_leave(&frame);
+}
+
 static void send0_more(MV *dst, const MV *recv, int m);
 /* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. lit: a literal's, whose
  * item is the receiver of <=> (CRuby's opt_newarray_send), as the value so far is otherwise. Only a <=> of objects
@@ -18861,9 +18911,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_SORT: {
       /* Array#sort without a block: Integers and Floats compare as numbers, Strings bytewise, Arrays element by element
        * (<=>); any other pair (or a mix of a String with a number) is an ArgumentError, as CRuby's comparison failure. A
-       * stable insertion sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
+       * stable merge sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
       MV out, src;
-      long i, j;
+      long i;
       int mark, omark;
       if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method("sort", recv);
       src = enum_elements(recv, "sort");
@@ -18873,46 +18923,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_HASH) out = src;
       else for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
       omark = gc_protect(&out); /* a program's <=> may allocate */
-      for (i = 1; i < ary_of(&out)->len; i++) {
-        MV key = ary_of(&out)->items[i];
-        j = i;
-        while (j > 0) {
-          MV prev = ary_of(&out)->items[j - 1];
-          int gt;
-          if ((tag_of(&prev) == MRBBC_INT || tag_of(&prev) == MRBBC_FLT) && (tag_of(&key) == MRBBC_INT || tag_of(&key) == MRBBC_FLT)) {
-            double pa = tag_of(&prev) == MRBBC_INT ? (double)int_of(&prev) : flt_of(&prev);
-            double pb = tag_of(&key) == MRBBC_INT ? (double)int_of(&key) : flt_of(&key);
-            gt = pa > pb;
-          } else if (tag_of(&prev) == MRBBC_STR && tag_of(&key) == MRBBC_STR) {
-            const MStr *sa = str_of(&prev), *sb = str_of(&key);
-            long common = sa->len < sb->len ? sa->len : sb->len;
-            int c = memcmp(sa->p, sb->p, (size_t)common);
-            gt = c > 0 || (c == 0 && sa->len > sb->len);
-          } else if (tag_of(&prev) == MRBBC_ARY && tag_of(&key) == MRBBC_ARY) {
-            int c = ary_spaceship(&prev, &key);
-            if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
-            gt = c > 0;
-          } else if (tag_of(&prev) == MRBBC_SYM && tag_of(&key) == MRBBC_SYM) {
-            gt = strcmp(sym_of(&prev), sym_of(&key)) > 0;  /* Symbol#<=>: their names, bytewise */
-          } else if (tag_of(&prev) == MRBBC_TIME && tag_of(&key) == MRBBC_TIME) {
-            gt = time_key_cmp(&prev, &key) > 0;
-          } else {
-            int oc = sort_obj_gt(&prev, &key, &gt);
-            if (oc == 2) { gc_unprotect(omark); r = nil_value(); goto sort_done; }
-            if (oc == 0) {
-              cmp_fail(&prev, &key);
-              gt = 0;
-            }
-          }
-          if (!gt) break;
-          rc_set_item(&ary_of(&out)->items[j], ary_of(&out)->items[j - 1]);
-          j--;
-        }
-        rc_set_item(&ary_of(&out)->items[j], key);
-      }
+      sort_items(&out);
       gc_unprotect(omark);
       r = out;
-    sort_done:
+      if (mrbbc_unwinding()) r = nil_value();
       break;
     }
     case MRBBC_M_KEYS:
@@ -26856,9 +26870,18 @@ static int has_class_mm(const MV *recv) {
 }
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) __attribute__((noinline));
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
-  const char *name = sym_of(sym);
+  /* The last builtin without arguments that a Symbol was found to be for a plain value of a core class (rows.map(&:first)):
+   * a method the program defines later ends the epoch. */
+  static struct { MV sym; unsigned long epoch; int tag, method; } kept = {{0}, 0, -1, -1};
+  const char *name;
   int id, method = -1;
   if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
+  if (argc == 1 && kept.epoch == meth_epoch && plain_core_tag(&argv[1]) == kept.tag && same_value(&kept.sym, sym)) {
+    method = kept.method;
+    mrbbc_send0(ret, &argv[1], method);
+    return;
+  }
+  name = sym_of(sym);
 #if !MRBBC_NO_SYMTAB
   if (sym_static_p(sym_index(sym)) && sym_index(sym) >= SYM_STATIC_BASE + symtab_n) {
     find_sym_override = sym_index(sym);
@@ -26958,6 +26981,12 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     }
     if (method < 0 && name != NULL && (!builtin_name(name) || core_lacks_method(CORE_LISTS_CUT, &argv[1], name))) no_method(name, &argv[1]);
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
+    if (plain_core_tag(&argv[1]) >= 0) {
+      kept.sym = *sym;
+      kept.tag = plain_core_tag(&argv[1]);
+      kept.method = method;
+      kept.epoch = meth_epoch;
+    }
     mrbbc_send0(ret, &argv[1], method);
   }
 }
@@ -32290,7 +32319,7 @@ static int key_before(MV *two, const MV *a, const MV *b) {
 /* idx[0, n]: the indices of keys in the order of the keys, equal ones as they were (a merge sort: runs of 8 by insertion, then
  * merged in tmp, where two that are in order already stay). A key that cannot be compared leaves by longjmp or an unwind; the
  * order is then of no use to the caller. */
-static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
+static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n, SortBefore before) {
   const long run = 8;
   long lo, i, j, w;
 #define SORT_KEY(k) (&ary_of(keys)->items[k])
@@ -32299,7 +32328,7 @@ static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
     const long end = n - lo < run ? n : lo + run;
     for (i = lo + 1; i < end; i++) {
       const int cur = idx[i];
-      for (j = i; j > lo && key_before(two, SORT_KEY(cur), SORT_KEY(idx[j - 1])); j--) idx[j] = idx[j - 1];
+      for (j = i; j > lo && before(two, SORT_KEY(cur), SORT_KEY(idx[j - 1])); j--) idx[j] = idx[j - 1];
       idx[j] = cur;
     }
   }
@@ -32307,9 +32336,9 @@ static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
     for (lo = 0; n - lo > w; lo += 2 * w) {
       const long mid = lo + w, end = n - lo < 2 * w ? n : lo + 2 * w;
       long a = 0, b = mid, k = lo;
-      if (!key_before(two, SORT_KEY(idx[mid]), SORT_KEY(idx[mid - 1]))) continue;
+      if (!before(two, SORT_KEY(idx[mid]), SORT_KEY(idx[mid - 1]))) continue;
       memcpy(tmp, idx + lo, (size_t)w * sizeof *tmp);
-      while (a < w && b < end) idx[k++] = key_before(two, SORT_KEY(idx[b]), SORT_KEY(tmp[a])) ? idx[b++] : tmp[a++];
+      while (a < w && b < end) idx[k++] = before(two, SORT_KEY(idx[b]), SORT_KEY(tmp[a])) ? idx[b++] : tmp[a++];
       while (a < w) idx[k++] = tmp[a++];
     }
   }
@@ -32349,7 +32378,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   }
   idx = malloc((size_t)(n > 0 ? n : 1) * 2 * sizeof *idx);
   if (!idx) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  sort_by_order(&roots[2], &roots[6], idx, idx + n, n);
+  sort_by_order(&roots[2], &roots[6], idx, idx + n, n, key_before);
   rc_fput(&roots[3], new_ary_value(0));
   for (i = 0; i < n; i++) {
     rc_fput(&roots[8], ary_of(&roots[0])->items[idx[i]]);
@@ -34549,11 +34578,13 @@ static void fd_io_new(MV *dst, const char *cls, int fd, int access) {
 
 /* An IO's bytes read ahead by gets, eof? and getbyte: the String file_buf past file_skip. fd_fill reads more (0: the end). */
 static void fd_take(MV *dst, const MV *io, long n);
-static int fd_fill(const MV *io, int fd) {
+static int fd_fill_most(const MV *io, int fd, long most);
+static int fd_fill(const MV *io, int fd) { return fd_fill_most(io, fd, HOST_READ_CHUNK); }
+static int fd_fill_most(const MV *io, int fd, long most) {
   char chunk[HOST_READ_CHUNK];
   MV roots[2];
   MrbbcGCFrame frame;
-  long got = mrbbc_uv_read(fd, chunk, (unsigned int)sizeof chunk);
+  long got = mrbbc_uv_read(fd, chunk, (unsigned int)(most < (long)sizeof chunk ? most : (long)sizeof chunk));
   if (got < 0) host_error((int)got);
   if (got == 0) return 0;
   mrbbc_gc_enter(&frame, roots, 2);
@@ -34794,7 +34825,9 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     int64_t want = host_int_arg(&argv[1]);
     if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
     if (want < 0) mrbbc_raise("ArgumentError", "negative length given");
-    if (want > 0 && ahead == 0 && !fd_fill(&argv[0], fd)) mrbbc_raise("EOFError", "end of file reached");
+    /* (no more than was asked for: the rest of a pipe can be another process's to read) */
+    if (want > 0 && ahead == 0 && !fd_fill_most(&argv[0], fd, want < HOST_READ_CHUNK ? (long)want : HOST_READ_CHUNK))
+      mrbbc_raise("EOFError", "end of file reached");
     fd_ahead(&argv[0], &ahead);
     fd_take(dst, &argv[0], want < ahead ? (long)want : ahead);
     str_of(dst)->enc = MRBBC_ENC_BINARY;

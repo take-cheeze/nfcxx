@@ -25,6 +25,9 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   models (`TLSGD`, `TLSLD`) become local-exec in a program, or initial-exec for a library's variable; a shared library keeps them.
 - IFUNCs through a PLT entry each and `IRELATIVE` relocations, in a static program between `__rela_iplt_start` and `__rela_iplt_end`.
 - Read-only, code and data segments, RELRO, a symbol table, debug information as it comes; `-s`, `-S`.
+- Equal strings of several files are one (sections with `SHF_MERGE` and `SHF_STRINGS`, of one-byte characters), unless `-O0` is given: a C++
+  program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
+  than four fifths of them, as there is little to gain. A string that ends another one is not merged with it.
 - Thin archives, and debug sections compressed with zlib (`Nfld::Inflate`, as mrbbc's runtime has no Zlib).
 
 rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
@@ -62,36 +65,51 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 An error: `-r`, linker scripts, other machines, debug sections compressed with zstd, LTO objects, relocations of read-only sections
 (`-z notext`), objects of more than 65279 sections.
 
-Accepted and ignored: `-O`, `--compress-debug-sections` (the output is larger), `--icf=safe`. Equal strings are not merged. A name that a shared library needs and no input has is not reported.
+Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`. Equal constants (`.rodata.cst16`) and
+strings of wide characters are not merged. A name that a shared library needs and no input has is not reported.
 
 `gcc -fuse-ld=` takes a fixed list of names, so nfcxx's `NFCXX_LD` cannot select nfld with gcc as its linker driver.
 
 ## Speed
 
-On a 4-core cloud machine, the linker alone, best of several runs (nfld uses one thread and keeps the output in memory). The large
-program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9 million relocations, 64 MB of output. Both are PIE.
+On a 4-core cloud machine, the linker alone, best of several runs. The large program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9
+million relocations, 64 MB of output. Both are PIE.
 
 | | large program | a small C++ program |
 |---|---|---|
-| mold 3.1.0 | 0.09 s | 0.015 s |
+| mold 3.1.0 | 0.08 s | 0.013 s |
 | mold 3.1.0, one thread | 0.10 s | 0.010 s |
-| mold 2.40.4 | 0.10 s | 0.016 s |
-| lld | 0.12 s | 0.019 s |
-| lld, one thread | 0.16 s | 0.017 s |
-| GNU ld | 0.38 s | 0.045 s |
-| nfld, native | 0.27 s | 0.019 s |
-| nfld, Ruby 3.3 | 2.1 s | 0.13 s |
+| mold 2.40.4 | 0.10 s | 0.013 s |
+| lld | 0.11 s | 0.019 s |
+| lld, one thread | 0.16 s | 0.018 s |
+| nfld, native | 0.12 s | 0.020 s |
+| nfld, native, `--threads=1` | 0.25 s | 0.020 s |
+| GNU ld | 0.41 s | 0.046 s |
 
-One thread of mold is still 2.7 times as fast as nfld on the large program (five times before the inputs were mapped and a relocation's
-word stored at once), so threads are not what nfld lacks first. The inputs are mapped into memory (`map_reads` in
-scripts/nfcxx-mrbbc.rb), which took a quarter off the time, and `Linker#put32` and `put64` are one store each (WORD_STORE in
-docs/notes/mrbbc-pathb.md), which took a third off what was left. Of the time now, somewhat less than half is applying
-relocations, 95% of which are debug information's `R_X86_64_64` and `R_X86_64_32`, and a fifth is the kernel's, mostly for the output.
-The table is without `--build-id`, whose hash reads the whole output once more: 0.05 s for the large program.
+The table is without `--build-id`, whose hash costs nfld another 0.02 s for the large program. Three things made it this fast (it was 0.48
+s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
+docs/notes/mrbbc-pathb.md), and the output is written by several processes.
+
+## Several processes
+
+mrbbc's threads are green ones, which take turns on one processor, so nfld forks (`write_with_others`). When every address is known, the
+output is cut into slices of about 8 MB of work, where a relocation counts as 60 bytes. A large debug section is cut too, between two of its
+relocations. Each process takes the number of the next slice from a pipe, makes the slice, applies its relocations and writes it into its
+place of the file (`File.binwrite` with an offset). The first process writes the headers and the tables that nfld makes, then helps.
+
+- The output does not depend on the number of processes: the slices do not, and the build ID is a hash of the slices' hashes, which the
+  others send back through a pipe.
+- When a process fails or finds an error, the first one writes everything again alone, so errors read as they do with one process.
+- A split section whose relocations are not in the order of their places is written unsplit.
+- An output with less than 8 MB of work is written by one process, as a fork costs about half a millisecond.
+- `--threads=N`, `--thread-count=N` and `--no-threads` set the number; it is that of the processors the process may use, 16 at most.
+
+What is left for one process is about 45 ms on the large program: 20 ms to read the inputs and resolve symbols, 16 ms to scan the
+relocations of the code and data for what they need (GOT and PLT entries).
 
 ## Next
 
-Applying relocations in parallel, merging of strings, `-r`, writing the output into a mapped file.
+`-r`, reading the inputs by several processes.
 
 `tests/nfld/run.sh` (with `options.sh`, the options above, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.

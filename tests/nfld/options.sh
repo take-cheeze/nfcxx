@@ -197,6 +197,53 @@ refuses "does not fit" --threads=4 many.o far.o
 refuses "does not fit" --threads=1 many.o far.o
 ruby "$repo/scripts/nfld.rb" -o /dev/null many.o; if [ -c /dev/null ]; then ok; else bad "-o /dev/null"; fi
 
+# Equal strings of several files are one: by name, by a place inside one, at an alignment, in tables, in debug information
+cat > str1.c <<'END'
+#include <stdio.h>
+extern const char *const table[]; const char *other(int i);
+const char *const mine[] = {"a string of both", "only the first has this", "", "a long string of both files, for which gcc aligns the start"};
+int main(void) {
+  for (int i = 0; i < 4; i++) printf("%s|%s|%s\n", mine[i], table[i], other(i));
+  puts("a string of both" + 9); puts(&"a long string of both files, for which gcc aligns the start"[7]);
+#ifndef __clang__ // (which does not align it)
+  printf("%d\n", (int)((unsigned long)"a long string of both files, for which gcc aligns the start" % 8));
+#endif
+#ifdef SAME
+  printf("%d\n", mine[0] == table[0]);
+#endif
+  return 0;
+}
+END
+cat > str2.c <<'END'
+const char *const table[] = {"a string of both", "only the second has this", "", "a long string of both files, for which gcc aligns the start"};
+const char *other(int i) { return i == 1 ? "a string of both" + 2 : i == 2 ? "\\n%d both" : "a long string of both files, for which gcc aligns the start"; }
+END
+cat > str3.s <<'END'
+.section .rodata.str1.1,"aMS",@progbits,1
+.string "a string of both"
+.globl named
+named: .string "named string"
+.section .rodata.wide,"aMS",@progbits,4
+.long 65, 0
+.section .rodata.open,"aMS",@progbits,1
+.ascii "no end"
+.section .data.rel.ro,"aw"
+.globl inside
+inside: .quad named+6
+.section .note.GNU-stack,"",@progbits
+END
+for flags in "-O2 -g" "-O1 -g -fPIC" "-O2 -g -gz" "-O2 -fno-pic -no-pie"; do same "strings $flags" gcc $flags -DSAME str1.c str2.c str3.s; done
+if command -v clang > /dev/null; then clang -w -c -O2 -g -DSAME str1.c -o strc1.o && clang -w -c -O2 -g str2.c -o strc2.o && same "strings of clang" gcc strc1.o strc2.o str3.s; fi
+gcc -g -O2 -c str1.c str2.c str3.s; gcc "${nfld[@]}" -o once str1.o str2.o str3.o; gcc "${nfld[@]}" -Wl,-O0 -o twice str1.o str2.o str3.o
+says "a string is there once" "1 3" sh -c 'echo $(for f in once twice; do grep -ao "a string of both" $f | wc -l; done)'
+names() { readelf --debug-dump=info "$1" | sed -n 's/(indirect[^)]*)//; s/.*DW_AT_\(name\|producer\|comp_dir\) *://p' | sort; }
+if [ "$(names once)" = "$(names twice)" ] && [ "$(names once | wc -l)" -gt 10 ]; then ok; else bad "debug names of merged strings"; fi
+same_bytes str1.o str2.o str3.o
+# (nearly all debug strings in one file: they are not looked at, those of the program still are)
+ruby -e 'puts %(.section .debug_str,"MS",@progbits,1), (0...3000).map { |i| %(.string "a debug string, number #{i}") }' > strmany.s; as -o strmany.o strmany.s
+gcc "${nfld[@]}" -o skewed str1.o str2.o str3.o strmany.o && says "strings of one large file" "$(./once)" ./skewed
+if [ "$(names skewed)" = "$(names twice)" ]; then ok; else bad "debug names beside one large file"; fi
+
 # --sysroot: -L=DIR and a script's absolute names are inside it
 mkdir -p root/lib; echo 'int in_root = 1;' > in-root.c; gcc -c in-root.c && ar rcs root/lib/libreal.a in-root.o; echo 'GROUP ( /lib/libreal.a )' > root/lib/libscript.a
 echo 'extern int in_root; void _start(void) { in_root++; }' > use-root.c; gcc -fno-pic -c use-root.c
