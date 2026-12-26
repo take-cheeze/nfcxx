@@ -27,6 +27,7 @@ typedef struct nfcxx_omp_text {
   int local;        /* local: a threadprivate in a function (its variables: the hidden statements T:ITEM) */
   int generic;      /* it stands before a template, or in one: each instance has it again (nfcxx_omp_varies) */
   struct nfcxx_omp_text *next;
+  char *more;                      /* the texts that were here before: of the other directives of a macro */
 } nfcxx_omp_text;
 
 inline nfcxx_omp_text **nfcxx_omp_list(void)
@@ -76,8 +77,15 @@ inline void nfcxx_omp_retext(unsigned long seq, unsigned long column, const char
   nfcxx_omp_text *t = nfcxx_omp_note(seq, column, text);
   char *n = (char *)calloc(1, strlen(text) + 1);
   if (n == NULL) abort();
-  strcpy(n, text);
-  free(t->text);
+  strcpy(n, text);      /* the old one stays: it can be the text of another directive, as those of a macro are all at one place */
+  if (strcmp(t->text, text) != 0) {
+    char *all = (char *)calloc(1, strlen(t->text) + (t->more != NULL ? strlen(t->more) : 0) + 2);
+    if (all == NULL) abort();
+    strcpy(all, t->text);
+    strcat(all, " ");
+    if (t->more != NULL) strcat(all, t->more);
+    t->more = all;
+  }
   t->text = n;
 }
 
@@ -86,8 +94,10 @@ inline int nfcxx_omp_names(const char *id, size_t len)
 {
   nfcxx_omp_text *t;
   const char *p;
+  int k;
   for (t = *nfcxx_omp_list(); t != NULL; t = t->next)
-    for (p = t->text; *p != '\0';) {
+    for (k = 0; k < 2; k++)
+    for (p = k == 0 ? t->text : t->more != NULL ? t->more : ""; *p != '\0';) {
       size_t n = strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
       if (n == len && strncmp(p, id, n) == 0) return 1;
       p += n != 0 ? n : 1;
