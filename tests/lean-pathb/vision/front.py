@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""The front ends (scripts/vision_ffmpeg.py, scripts/vision_cv.py) against the programs they stand for, and the code of
+scripts/uopgen/targets/host_image.rb against ONNX Runtime. Every pixel must be equal.
+
+    front.py [commands] [opencv] [code]     (default: all; FFMPEG=PATH is the ffmpeg to compare with)
+
+commands: the model of an ffmpeg command, against ffmpeg running that command. opencv: a function traced by vision_cv,
+against the same function with cv2. Both by ONNX Runtime and by generated code. code: every filter of check.py and random
+chains, compiled for this machine, for AVX2 and for plain x86-64 (the tables and transpositions differ), on 1 to 5 threads.
+"""
+import functools
+import os
+import random
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import onnxruntime as ort
+
+import check
+import vision_cv
+import vision_ffmpeg
+import vision_host
+import vision_onnx
+
+FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
+bad = count = 0
+
+
+def expect(name, ok, why=""):
+    global bad, count
+    count += 1
+    if not ok:
+        bad += 1
+        print(f"FAIL {name[:110]} {why}")
+
+
+def refused(name, f):
+    try:
+        f()
+        expect(name, False, "is accepted")
+    except ValueError:
+        expect(name, True)
+
+
+def by_ort(model, images):
+    opts = ort.SessionOptions()
+    opts.log_severity_level, opts.intra_op_num_threads = 3, 1
+    s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
+    return [v[0, 0] for v in s.run(None, {i.name: x[None, None] for i, x in zip(s.get_inputs(), images)})]
+
+
+def by_code(model, images, threads=2, flags=None):
+    got = vision_host.load(model, threads, flags)(*images)
+    return list(got) if isinstance(got, tuple) else [got]
+
+
+def same(got, want):
+    return len(got) == len(want) and all(g.shape == w.shape and np.array_equal(g, w) for g, w in zip(got, want))
+
+
+def standard(model):
+    return all(n.domain in ("", "ai.onnx") for n in model.graph.node) and not model.functions
+
+
+# --- ffmpeg
+
+G3, G5 = "1 2 1 2 4 2 1 2 1", check.outer([1, 2, 3, 2, 1])
+COMMANDS = [("gray", c) for c in (
+    "negate", "hflip,vflip", "lut=val*0.8+7", "lut=c0='if(gt(val,100),val-20,2^3^2+val)'", r"lut=c0=clip(val*1.2\,16\,235)",
+    "lut=c0=negval", "lut=c0=gammaval(0.7)", "lut=c0=gammaval709(1.5)", "lut=c0=-val^2/255+255", "lut=c0=mod(val\\,16)*16",
+    "limiter=20:200", "limiter=max=99", "erosion,dilation=coordinates=255:threshold0=255", "dilation=threshold0=0",
+    f"convolution=0m='{G3}'", f"convolution='{G5}':0bias=3", f"convolution=0m={G3.replace(' ', '|')}:0rdiv=1/20",
+    "convolution=0m='0 -1 0 -1 5 -1 0 -1 0'", "transpose", "transpose=1", "transpose=dir=cclock", "transpose=clock_flip",
+    "crop=20:30", "crop=iw/2:ih/3:5:7", "crop=w=in_w-11:h=ow/2:x=iw-ow:y=(ih-oh)/4", "crop=out_w=oh:out_h=21", "crop=20:30:1000:-5",
+    "null,copy", "hflip@first,transpose=clock,erosion,lut=val/2,negate", "hflip , vflip , negate")]
+COMMANDS += [(f, c) for f in ("yuv420p", "yuv444p", "gbrp") for c in (
+    "hflip,negate", "lut=val+9", "lut=c0=255-val:c2=maxval+minval-val", "crop=31:27:3:5", "crop=31:27:3:5:exact=1", "transpose=1,vflip",
+    f"convolution=0m='{G3}':1m='{G5}':2bias=4", "erosion=threshold1=0,dilation", "limiter=30:90:planes=5")]
+COMMANDS += [("yuv420p", "negate=components=y"), ("yuv422p", "negate=components=u+v,vflip"), ("gbrp", "negate=components=r,lutrgb=g=val/3:b=17"),
+             ("yuv444p", "lutyuv=u=128:v=128"), ("yuv422p", "crop=30:21:7:7,hflip"), ("yuv440p", "crop=33:20,negate")]
+GRAPHS = [("gray", "[0:v]negate,hflip[a];[a]vflip[out]"), ("gray", "[0]negate"), ("yuv420p", "[a]vflip;[0:v]hflip[a]")]
+
+
+def command(fmt, w, h, graph, option="-vf"):
+    out = ["-map", "[out]"] if graph.endswith("[out]") else []
+    return ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", f"{w}x{h}", "-i", "-", option, graph, *out, "-f", "rawvideo", "-"]
+
+
+def commands():
+    like = vision_ffmpeg.probe(FFMPEG)
+    have = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout.split()
+    cases = [(f, c, "-vf") for f, c in COMMANDS] + [(f, c, "-filter_complex") for f, c in GRAPHS]
+    left = [c for c in cases if any(n in c[1] and n not in have for n in vision_ffmpeg.FILTERS)]
+    if left:
+        print(f"{len(left)} commands have filters that this ffmpeg was built without")
+
+    def one(case):
+        fmt, graph, option = case
+        w, h = 53, 67
+        cmd = command(fmt, w, h, graph, option)
+        try:
+            model = vision_ffmpeg.to_model(cmd, like=like)
+            custom = vision_ffmpeg.to_model(cmd, like=like, custom=True)
+        except ValueError as e:
+            return case, str(e)
+        first = vision_ffmpeg.Frame(fmt, w, h)
+        rng = np.random.default_rng(5)
+        x = [rng.integers(0, 256, first.size(p), dtype=np.uint8) for p in range(len(first.sub))]
+        run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
+        want, got = np.frombuffer(run.stdout, np.uint8), by_ort(model, x)
+        flat = np.concatenate([g.ravel() for g in got])
+        if run.returncode or not np.array_equal(flat, want):
+            return case, f"{flat.size} pixels against {want.size}, {run.stderr[-200:]}"
+        return case, "" if standard(model) and same(by_code(model, x), got) and same(by_ort(custom, x), got) else "code, or custom operators"
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for (fmt, graph, _), why in pool.map(one, [c for c in cases if c not in left]):
+            expect(f"{fmt} {graph}", not why, why)
+
+    for text in ("scale=20:20", "crop=10:10:n:0", "crop=100:10", "erosion=coordinates=7", "dilation=threshold0=9", "format=yuv420p", "negate=enable='gt(t,3)'",
+                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)"):
+        refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
+    refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
+    for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 3x3 b",
+                 "ffmpeg -s 9x9 -pix_fmt gray -i a -vf negate -pix_fmt yuv420p b", "ffmpeg -s 9x9 -pix_fmt gray -i a -i c b", "ffmpeg -s 9x9 -pix_fmt gray -i a b c",
+                 "ffmpeg -s 9x9 -pix_fmt gray -i a -sws_flags area b"):
+        refused(text, lambda t=text: vision_ffmpeg.to_model(t))
+    m = vision_ffmpeg.to_model("ffmpeg -y -i in.mp4 -an -filter:v 'format=gray, negate' -c:v libx264 -crf 20 out.mp4", (40, 30))
+    x = check.rng.integers(0, 256, (30, 40), dtype=np.uint8)
+    expect("a command without the size", same(by_ort(m, [x]), [255 - x]))
+    m = vision_ffmpeg.to_model("ffmpeg -f lavfi -i testsrc2=s=40x30:r=5 -vf format=gray,negate out.mp4")
+    expect("the size of a source", same(by_ort(m, [x]), [255 - x]))
+
+
+# --- OpenCV
+
+def functions():
+    k5 = np.ones((5, 5), np.uint8)
+    sharp = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+    table = np.random.default_rng(3).integers(0, 256, 256, dtype=np.uint8)
+    one = {
+        "threshold": lambda cv, a: cv.threshold(a, 99.0, 255, cv.THRESH_BINARY)[1],
+        "threshold between": lambda cv, a: cv.threshold(a, 99.5, 200, cv.THRESH_BINARY_INV)[1],
+        "LUT": lambda cv, a: cv.LUT(a, table), "flip": lambda cv, a: cv.flip(a, -1), "not": lambda cv, a: ~a,
+        "rotate": lambda cv, a: cv.rotate(a, cv.ROTATE_90_CLOCKWISE), "rotate left": lambda cv, a: cv.rotate(a, cv.ROTATE_90_COUNTERCLOCKWISE),
+        "rotate half": lambda cv, a: cv.rotate(a, cv.ROTATE_180), "T": lambda cv, a: a.T, "cut": lambda cv, a: a[3:40, ::-1][::-1, 5:-4],
+        "border": lambda cv, a: cv.copyMakeBorder(a, 1, 2, 3, 4, cv.BORDER_REFLECT_101), "gaussian": lambda cv, a: cv.GaussianBlur(a, (3, 3), 0),
+        "blur": lambda cv, a: cv.blur(a, (5, 5)), "box": lambda cv, a: cv.boxFilter(a, -1, (3, 3)),
+        "sharpen": lambda cv, a: cv.filter2D(a, -1, sharp), "filter2D": lambda cv, a: cv.filter2D(a, -1, sharp / 4),
+        "erode": lambda cv, a: cv.erode(a, None), "dilate": lambda cv, a: cv.dilate(a, k5, iterations=2),
+        "add 40": lambda cv, a: cv.add(a, 40), "subtract from 200": lambda cv, a: cv.subtract(200, a), "absdiff 90": lambda cv, a: cv.absdiff(a, 90),
+        "and 240": lambda cv, a: cv.bitwise_and(a, 240), "min 77": lambda cv, a: cv.min(a, 77), "max 77": lambda cv, a: cv.max(77, a),
+        "unsharp": lambda cv, a: cv.add(a, cv.subtract(a, cv.GaussianBlur(a, (5, 5), 0))),
+        "two outputs": lambda cv, a: (cv.erode(a, None), cv.dilate(cv.blur(a, (3, 3)), None)),
+        "one twice": lambda cv, a: (cv.erode(a, None),) * 2, "nothing": lambda cv, a: a,
+        "document": lambda cv, a: cv.threshold(cv.absdiff(cv.dilate(a, k5), cv.GaussianBlur(a, (5, 5), 0)), 30, 255, cv.THRESH_BINARY_INV)[1],
+        "stage of a stage": lambda cv, a: cv.max(cv.flip(cv.blur(a, (7, 7)), 0), cv.transpose(cv.erode(cv.transpose(a), k5))),
+    }
+    for op in ("ERODE", "DILATE", "OPEN", "CLOSE", "GRADIENT", "TOPHAT", "BLACKHAT"):
+        one[op] = lambda cv, a, op=op: cv.morphologyEx(a, getattr(cv, "MORPH_" + op), cv.getStructuringElement(cv.MORPH_RECT, (3, 3)), iterations=2)
+    two = {n: lambda cv, a, b, n=n: getattr(cv, n)(a, b) for n in ("add", "subtract", "absdiff", "max", "min", "bitwise_and", "bitwise_or", "bitwise_xor")}
+    two["motion"] = lambda cv, a, b: cv.dilate(cv.threshold(cv.absdiff(cv.GaussianBlur(a, (5, 5), 0), cv.GaussianBlur(b, (5, 5), 0)), 25, 255, cv.THRESH_BINARY)[1], None)
+    return one, two
+
+
+def opencv():
+    import cv2
+    one, two = functions()
+    a = check.images(67, 53)[0]
+    every = np.tile(np.arange(256, dtype=np.uint8), (256, 1))  # with its transpose, all pairs
+
+    def run(case):
+        name, both, images = case
+        f = functools.partial(both, vision_cv)
+        want = both(cv2, *images)
+        want = list(want) if isinstance(want, tuple) else [want]
+        shapes = [i.shape for i in images]
+        model = vision_cv.trace(f, *shapes)
+        ok = standard(model) and same(by_ort(model, images), want)
+        return name, ok, same(by_ort(vision_cv.trace(f, *shapes, custom=True), images), want), same(by_code(model, images), want)
+    cases = [(n, f, [a]) for n, f in one.items()] + [(n, f, [every, every.T.copy()]) for n, f in two.items()]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for name, *oks in pool.map(run, cases):
+            for how, ok in zip(("lowered", "custom", "code"), oks):
+                expect(f"cv2 {name} ({how})", ok)
+
+    fast = vision_cv.jit(functools.partial(one["document"], vision_cv), 3)
+    for x in (a, a[:40], a):
+        expect("jit", np.array_equal(fast(x), one["document"](cv2, x)))
+    size = (40, 40)
+    for name, f in {
+        "a kernel that is no square": lambda v: vision_cv.blur(v, (3, 5)), "a sigma": lambda v: vision_cv.GaussianBlur(v, (5, 5), 1.5),
+        "a size without a form": lambda v: vision_cv.GaussianBlur(v, (9, 9), 0), "thirds": lambda v: vision_cv.filter2D(v, -1, np.ones((3, 3)) / 9),
+        "a step": lambda v: v[::2], "a cross": lambda v: vision_cv.erode(v, np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]])),
+        "sizes": lambda v: vision_cv.add(v, v[:9]), "pixels": lambda v: np.sum(v), "a constant border": lambda v: vision_cv.copyMakeBorder(v, 1, 1, 1, 1, 0),
+        "a fraction": lambda v: vision_cv.add(v, 0.5)}.items():
+        refused(name, lambda f=f: vision_cv.trace(f, size))
+
+
+# --- The generated code
+
+BASE = ["-fopenmp", "-fsanitize=undefined", "-fno-sanitize-recover=all"]
+BUILDS = {"this machine": None, "AVX2": ["-O2", "-mavx2", "-fopenmp"], "x86-64": ["-O1", *BASE]}
+
+
+def chain(r, h, w):
+    """Filters in a row that fit, and give their size on the way."""
+    out = []
+    for _ in range(r.randint(1, 6)):
+        k = r.randrange(12)
+        if k == 0 and min(h, w) > 6:
+            y, x = r.randrange(3), r.randrange(3)
+            h, w = h - y - r.randrange(3), w - x - r.randrange(3)
+            out.append(f"crop {y} {x} {h} {w}")
+        elif k == 1:
+            t, b, a, c = (r.randrange(4) for _ in range(4))
+            if min(h, w) > 4:
+                out.append(f"border {r.choice(['reflect101', 'reflect', 'replicate', 'wrap'])} {t} {b} {a} {c}")
+                h, w = h + t + b, w + a + c
+        elif k == 2:
+            out.append("transpose")
+            h, w = w, h
+        elif k == 3:
+            out.append("table " + " ".join(str(r.randrange(256)) for _ in range(256)))
+        elif k == 4 and min(h, w) > 4:
+            m = [r.randint(-9, 9) for _ in range(9)]
+            out.append(f"cv.filter2d 1 {2 ** r.randrange(6)} " + " ".join(map(str, m)))
+        elif min(h, w) > 8:
+            out.append(r.choice(["negate", "hflip", "vflip", "cv.gaussian 3", "cv.gaussian 5", f"cv.blur {r.randint(1, 3)}", "ff.erosion", "ff.dilation",
+                                 f"cv.erode {r.randint(1, 3)}", f"cv.dilate {r.randint(1, 3)}", "threshold tozero 90 0"]))
+    return out
+
+
+def code():
+    r = random.Random(11)
+    x = np.stack(check.images(67, 50))
+    cases = [(f, check.images(67, 50)) for f in [["cv.gaussian 5"] * 4, ["vflip", "cv.blur 3", "vflip", "cv.erode 2"], ["cv.blur 1", "border wrap 3 3 3 3"]]]
+    cases += [([ours] if isinstance(ours, str) else ours, list(x)) for ours, _ in check.cv_cases(x[0])]
+    cases += [(ours, list(x)) for _, ours, _ in check.ffmpeg_cases(67, 50)]
+    for _ in range(int(os.environ.get("CHAINS", "90"))):
+        h, w = r.choice([(1, 1), (9, 200), (40, 17), (67, 50), (130, 33), (11, 11)])
+        cases.append((chain(r, h, w), check.images(h, w)))
+
+    def run(case):
+        i, (filters, images) = case
+        try:
+            model = vision_onnx.build(images[0].shape, filters)
+        except ValueError as e:  # a random kernel without an exact QLinearConv, or an image that got too small
+            return filters, None, str(e)
+        how = list(BUILDS)[i % len(BUILDS)] if os.uname().machine == "x86_64" else "this machine"
+        try:
+            f = vision_host.load(model, i % 5 + 1, BUILDS[how])
+        except ValueError as e:
+            return filters, False, str(e)
+        return filters, all(np.array_equal(f(x), by_ort(model, [x])[0]) for x in images), how
+    skipped = 0
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for filters, ok, how in pool.map(run, enumerate(cases)):
+            if ok is None:
+                skipped += 1
+            else:
+                expect(f"code ({how}) {[f[:40] for f in filters]}", ok, how)
+    print(f"{skipped} of {len(cases)} chains have no model")
+
+    from onnx import helper
+    one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))
+    refused("an operator that is not known", lambda: vision_host.render(one))
+    refused("custom operators", lambda: vision_host.render(vision_onnx.build_custom((9, 9), ["negate"])))
+
+
+def main():
+    parts = {"commands": commands, "opencv": opencv, "code": code}
+    which = sys.argv[1:] or list(parts)
+    for p in which:
+        parts[p]()
+    print(f"{count - bad} of {count} checks of the front ends and the generated code hold ({' and '.join(which)})")
+    return bad != 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

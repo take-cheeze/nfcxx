@@ -103,6 +103,32 @@ Nodes with kernels are not fused with each other. The domains are nfcxx's own: n
 `rdiv` and `bias` are floats of the node, and `rdiv` is the one in effect. `Crop` has no `nfcxx.opencv` operator: in OpenCV
 it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
 
+## From an ffmpeg command, from OpenCV code
+
+    scripts/vision_ffmpeg.py -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
+
+reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph with its quoting, and expressions, the
+last after `eval.c` and the filters after their sources; `front.py` runs the same commands with ffmpeg. The model takes the frames as the filters get them, a
+plane an input: gray, planar YUV and planar RGB, 8 bits. Filters: `negate lut lutyuv lutrgb limiter hflip vflip transpose crop
+convolution erosion dilation null copy format`. What would change pixels and is not known is refused by name, options too:
+`-s` after the input, a `format` that converts, `enable`, a crop that moves. `--like FFMPEG` asks a binary how its
+`convolution` treats the right edge and `rdiv`, in which builds differ. The model does not see a rotation in a file's metadata.
+
+`scripts/vision_cv.py` has OpenCV's functions on images that record what is done with them:
+
+    import vision_cv as cv2
+    def edges(img): return cv2.morphologyEx(cv2.GaussianBlur(img, (5, 5), 0), cv2.MORPH_GRADIENT, None)
+    model = cv2.trace(edges, (1080, 1920))       # custom=True keeps the nodes of nfcxx.opencv
+    fast = cv2.jit(edges)                        # numpy in and out, as native code
+
+Both give `ai.onnx` operators only, unless asked for custom ones. A function of two images (`add`, `subtract`, `absdiff`,
+`max`, `min`, `bitwise_*`) is written in standard operators in `vision_cv.py`: not proved, but tested on all 65536 pairs.
+
+## As native code
+
+`scripts/vision_host.py` compiles such a model without a runtime, 6 to 150 times faster than ONNX Runtime runs it:
+[uop-host-image.md](uop-host-image.md).
+
 ## Not there
 
 Colour conversion and anything else across planes, resizing, more than 8 bits, float kernels (`gblur`, `unsharp`,

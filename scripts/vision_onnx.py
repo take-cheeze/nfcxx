@@ -186,6 +186,11 @@ def parts(text, inp, out, prefix=""):
     return out_size, nodes, inits
 
 
+def imports():
+    """What a model imports whose custom nodes are not defined yet."""
+    return [helper.make_opsetid("", OPSET), *(helper.make_opsetid(d, 1) for d in DOMAINS)]
+
+
 def image(name, size):
     return helper.make_tensor_value_info(name, TensorProto.UINT8, [1, 1, *size])
 
@@ -207,7 +212,7 @@ def build_custom(size, filters):
         raise ValueError("no filters")
     # the size of the result comes from `define`, which knows it
     graph = helper.make_graph(nodes, "vision", [image("x", size)], [helper.make_tensor_value_info("y", TensorProto.UINT8, None)])
-    return define(helper.make_model(graph, opset_imports=[helper.make_opsetid("", OPSET)], ir_version=IR))
+    return define(helper.make_model(graph, opset_imports=imports(), ir_version=IR))
 
 
 # --- Custom nodes in a model.

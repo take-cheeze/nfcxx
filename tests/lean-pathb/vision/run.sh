@@ -5,6 +5,8 @@
 # and by nfcxx's (LeanPathB -> lean_lower -> QBE, as a library), and must agree. Then check.py compares what the models
 # compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
+# front.py compares the models of ffmpeg commands and of traced OpenCV functions with those programs, and the code that
+# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -29,6 +31,7 @@ if python3 -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
     else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-ops"; fail=1; fi
   fi
   python3 "$here/custom.py" > "$work/custom" 2>&1 & pids+=("$!:custom")
+  python3 "$here/front.py" code > "$work/code" 2>&1 & pids+=("$!:code")
 else
   echo "skipped: custom (needs onnx and onnxruntime)"
 fi
@@ -36,6 +39,8 @@ for part in ffmpeg opencv; do
   module=numpy; [ "$part" = opencv ] && module=cv2
   if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
     python3 "$here/check.py" "$part" > "$work/$part" 2>&1 & pids+=("$!:$part")
+    front=opencv; [ "$part" = ffmpeg ] && front=commands
+    python3 "$here/front.py" "$front" > "$work/front-$part" 2>&1 & pids+=("$!:front-$part")
   else
     echo "skipped: $part (needs onnx, onnxruntime and $part)"
   fi
