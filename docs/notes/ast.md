@@ -373,6 +373,21 @@ says #2 (C's `fmod` gets its arguments from two checks in one argument list, whi
 the second first, in two statements, so its own compiler has no say), `table.move` checks its numbers before its tables.
 `tests/ast/cases/sub_zero.lua`, `lib_arg_order.lua`.
 
+### Lua 5.1
+
+`State::lua51` (set before `open_libs`; `NFCAST_LUA51=1`) runs programs written for Lua 5.1. A numeral is a float, and so is what
+the library computes from one, so arithmetic is 5.1's: `100 / 2` prints `50`, nothing wraps around, `5 % 0` is NaN. An integer
+argument is truncated (`string.format("%d", 3.7)`), `goto` is a name, an unknown escape stands for its character (`"\/"`), and a
+function with `...` has the table `arg`. The libraries get `unpack`, `loadstring`, `string.gfind`, `table.getn`, `maxn`, `foreach`
+and `foreachi`, and `math.mod`, `pow`, `log10`, `atan2`, `sinh`, `cosh`, `tanh`, `deg`, `rad`, `ldexp` and `frexp`. Not there:
+`setfenv`, `getfenv`, `module`, `require`, and what nfcast has in neither mode (coroutines, `os`, `io`). 5.4's own syntax and
+functions stay available, and error messages are 5.4's. The tests (`tests/ast/lua51`) are compared with a real Lua 5.1.
+
+### Without the native tiers
+
+A program that cannot compile or load code at run time (a browser, a console) links `lib/ast/nfcast_notier.cpp` in place of
+`nfcast_tier.cpp`, `nfcast_jit.cpp` and `nfcast_jitprof.cpp`. `State::enable_tier` does nothing then, and `NFCAST_TIER` is ignored.
+
 ## Tiering
 
 The tier is **off unless a `State` is given options**: `nfcast` itself has no run-time dependency on the nfcxx driver, and the

@@ -14,6 +14,9 @@
 #                            integers, error messages and 64-bit operators are not LuaJIT's). NFCAST_EXT=0 must refuse syntax.lua;
 #                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier;
 #                            luajit/ffi/ffi.lua with NFCAST_FFI=1 (the ffi library), likewise
+#   - tests/ast/embed.cpp    an embedding without the native tiers (lib/ast/nfcast_notier.cpp)
+#   - tests/ast/lua51/*.lua   Lua 5.1 programs, with NFCAST_LUA51=1; a real Lua 5.1 wrote their .out files (LUA51=/path/to/lua5.1
+#                            tests/ast/regen.sh)
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
 #   - tests/ast/counts/*.lua  the counts per line of that build (NFCAST_COUNT_LINES, lines.py): lines.lua, bytes.lua, grow.lua, and
 #                            sql.lua for the SQL machine (needs SQLite's source: scripts/setup-sqlvm.sh fetches it; skipped without)
@@ -50,13 +53,13 @@ cd "$(dirname "$0")/../.."
 . tests/ast/jobs.sh
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
-unset NFCAST_TIER NFCAST_TIER_COUNT NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
+unset NFCAST_LUA51 NFCAST_TIER NFCAST_TIER_COUNT NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
   jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   out=$tmp/$be; mkdir -p "$out"; objs=(); bad=0
-  for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp; do   # compile in parallel
+  for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp tests/ast/embed.cpp lib/ast/nfcast_notier.cpp; do   # compile in parallel
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
     job "$o" env NFCXX_BACKEND=$be NFCXX_BORROWCK=warn ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
@@ -64,14 +67,16 @@ for be in $backends; do
   jobs_ok "${objs[@]}" || bad=1
   cat "$out"/*.log | grep -E 'warning: borrow check:$|^[^ "]+: [a-z-]+: .* at .*:[0-9]+$'   # (Path B: -fborrowck=warn; it fails no build)
   if [ $bad = 1 ]; then echo "FAIL $be ast (build)"; cat "$out"/*.log | grep -v prelinker | head -40; fail=1; continue; fi
-  eng=(); drv=(); tie=(); jt=()
+  eng=(); drv=(); tie=(); jt=(); emb=()
   for o in "${objs[@]}"; do
-    case $(basename "$o") in driver.o) drv+=("$o") ;; engine.o) eng+=("$o") ;; tier.o) tie+=("$o") ;; jit.o) jt+=("$o") ;; *) eng+=("$o"); drv+=("$o"); tie+=("$o"); jt+=("$o") ;; esac
+    case $(basename "$o") in driver.o) drv+=("$o") ;; engine.o) eng+=("$o") ;; tier.o) tie+=("$o") ;; jit.o) jt+=("$o") ;; embed.o|nfcast_notier.o) emb+=("$o") ;; *) eng+=("$o"); drv+=("$o"); tie+=("$o"); jt+=("$o")
+        case $(basename "$o") in nfcast_tier.o|nfcast_jit.o|nfcast_jitprof.o) ;; *) emb+=("$o") ;; esac ;; esac
   done
   : > "$out/link.log"
   if ! NFCXX_BACKEND=$be ./nfcxx "${eng[@]}" -o "$out/engine" >> "$out/link.log" 2>&1 ||
      ! NFCXX_BACKEND=$be ./nfcxx "${tie[@]}" -o "$out/tier" >> "$out/link.log" 2>&1 ||
      ! NFCXX_BACKEND=$be ./nfcxx "${jt[@]}" -o "$out/jit" >> "$out/link.log" 2>&1 ||
+     ! NFCXX_BACKEND=$be ./nfcxx "${emb[@]}" -o "$out/embed" >> "$out/link.log" 2>&1 ||
      ! NFCXX_BACKEND=$be ./nfcxx "${drv[@]}" -o "$out/driver" >> "$out/link.log" 2>&1; then
     echo "FAIL $be ast (link)"; head -20 "$out/link.log"; fail=1; continue
   fi
@@ -79,6 +84,7 @@ for be in $backends; do
   NFCAST_TIER_CACHE="$out/tcache/engine" "$out/engine" > "$out/engine.log" 2>&1 & p_eng=$!
   NFCAST_TIER_CACHE="$out/tcache/tier" NFCXX_BACKEND=$be "$out/tier" > "$out/tier.log" 2>&1 & p_tie=$!
   NFCAST_TIER_CACHE="$out/tcache/jit" NFCXX_BACKEND=$be "$out/jit" > "$out/jit.log" 2>&1 & p_jit=$!
+  "$out/embed" > "$out/embed.log" 2>&1 || { echo "FAIL $be ast embed"; head -30 "$out/embed.log"; fail=1; }
   wait "$p_eng" || { echo "FAIL $be ast engine"; head -30 "$out/engine.log"; fail=1; continue; }
   wait "$p_tie" || { echo "FAIL $be ast tier"; head -30 "$out/tier.log"; fail=1; continue; }
   wait "$p_jit" || { echo "FAIL $be ast jit"; head -40 "$out/jit.log"; fail=1; continue; }
@@ -125,6 +131,17 @@ for be in $backends; do
        ! cmp -s "$out/bind.$2.out" tests/ast/luajit/bind/bind.out; then
       echo "FAIL $be ast case luajit/bind/bind ($2, NFCAST_BIND=1)"; diff tests/ast/luajit/bind/bind.out "$out/bind.$2.out" | head -10; head -5 "$out/bind.$2.err"; fail=1
     fi
+  done
+  # Lua 5.1 programs (NFCAST_LUA51=1): tests/ast/lua51/*.lua, whose .out files a real Lua 5.1 wrote.
+  for lua in tests/ast/lua51/*.lua; do
+    name=$(basename "$lua" .lua)
+    for cfg in "0 plain" "sync tier" "sync tier+jit --jit"; do
+      set -- $cfg
+      if ! (cd tests/ast/lua51 && env NFCAST_LUA51=1 NFCXX_BACKEND=$be NFCAST_TIER=$1 NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/lua51.$name.$2" "$out/driver" ${3:-} "$name.lua" > "$out/lua51.$name.$2.out" 2> "$out/lua51.$name.$2.err") ||
+         ! cmp -s "$out/lua51.$name.$2.out" "tests/ast/lua51/$name.out"; then
+        echo "FAIL $be ast case lua51/$name ($2, NFCAST_LUA51=1)"; diff "tests/ast/lua51/$name.out" "$out/lua51.$name.$2.out" | head -10; head -5 "$out/lua51.$name.$2.err"; fail=1
+      fi
+    done
   done
   # The ffi library (NFCAST_FFI=1): tests/ast/luajit/ffi/ffi.lua calls the C library and libm, interpreted and with the tier.
   for cfg in "0 plain" "sync tier"; do
