@@ -282,6 +282,8 @@ struct Stats {
   std::uint64_t tier_jit = 0;           // versions whose code pathb-jit made or loaded in this process (TierOptions::route Jit)
   std::uint64_t tier_jit_fallbacks = 0; // versions that route gave to the shared-object route (pathb-jit not built, a refused unit)
   std::uint64_t tier_jit_upgrades = 0;  // versions that went from pathb-jit's code to their shared object (TierOptions::upgrade)
+  std::uint64_t tier_il = 0;            // versions whose IL the tier wrote itself: no child process (TierOptions::route Il)
+  std::uint64_t tier_il_fallbacks = 0;  // versions that route gave to the Jit route (a unit its writer does not take, IL pathb-jit refused)
   std::uint64_t tier_ineligible = 0;  // functions that are not numeric kernels (counted once per function)
   std::uint64_t tier_failed = 0;      // versions whose compile failed (no driver, a compiler error, a timeout, a dlopen error)
   std::uint64_t tier_calls = 0;       // calls that ran as native code
@@ -337,8 +339,11 @@ struct TierOptions {
   // NFCAST_TIER_JIT=pathb in the environment makes it the default): Path B's front half writes the unit's QBE IL in the child
   // process and pathb-jit (tools/pathb-jit) compiles it in this process: no QBE, assembler, linker, shared object or dlopen. A unit
   // the route cannot take (pathb-jit not built, a profile build, IL that Path B or pathb-jit refuses) goes the SharedObject way.
-  enum Route { SharedObject, Jit };
-  static Route default_route();     // Jit when the environment has NFCAST_TIER_JIT=pathb, else SharedObject
+  // Il (opt-in; NFCAST_TIER_JIT=il): the tier writes the unit's IL itself, from the typed lowered form, and pathb-jit compiles it in
+  // this process: no C++, no front end, no child process at all ("The IL written by the tier"). A unit that route does not take
+  // goes the Jit way, and from there the SharedObject way.
+  enum Route { SharedObject, Jit, Il };
+  static Route default_route();     // Jit when the environment has NFCAST_TIER_JIT=pathb, Il when it has NFCAST_TIER_JIT=il, else SharedObject
   Route route = default_route();
   bool direct = true;               // Jit: the child is Path B's compiler (scripts/pathb-cc.rb next to the driver), not the whole
                                     // driver, when it is there (NFCAST_TIER_DIRECT=0: always the driver)
@@ -347,6 +352,8 @@ struct TierOptions {
   bool upgrade = false;             // Jit: while pathb-jit's code runs, the unit's shared object is built in the background (in both
                                     // modes) and takes the calls once it is loaded; a later run loads it from the cache
                                     // (NFCAST_TIER_UPGRADE=1; not with share)
+  unsigned il_max = ~0u;            // Il: only the first IL_MAX units are written as IL, the others go the Jit way (NFCAST_TIER_IL_MAX=n:
+                                    // to find the unit whose IL is wrong by halving, and for the tests of the way back)
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler
                                     // runtime, lib/prof, is linked into each shared object; the compiles use the gcc back end). The
                                     // compile cache key and the Merkle hash include it, so plain and instrumented code never replace
