@@ -152,3 +152,16 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
       cd lean && lake build Arith proved_arith
       .lake/build/bin/proved_arith 'arith mul/512 0,3/1 0 1,-2' 'arith range -255 255/100 50 0'
       ../tests/lean-pathb/arith/run.sh
+
+## `Vision`: ffmpeg and OpenCV filters as ONNX
+
+A chain of filters on an 8-bit plane to an ONNX graph with the same output in every bit (`docs/notes/vision-onnx.md`).
+
+- `Vision/Image.lean`: the filters, after their C source. `Vision/Onnx.lean`: the ONNX operators. Both are specification.
+- `Vision/Lower.lean`, `Vision/Correct.lean`: filters to nodes, and `lower_correct`.
+- `Vision/Fuse.lean`: fewer and cheaper filters (`fuse_correct`), and the whole, `compile_correct`.
+- `Vision/Text.lean`: requests and answers. Not proved.
+
+      cd lean && lake build Vision vision_onnx
+      .lake/build/bin/vision_onnx '1080 1920' hflip 'cv.gaussian 5' negate
+      ../tests/lean-pathb/vision/run.sh

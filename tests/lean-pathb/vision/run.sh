@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# ffmpeg and OpenCV filters as ONNX (lean/Vision).
+#
+# Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the compiler (vision_onnx)
+# and by nfcxx's (LeanPathB -> lean_lower -> QBE, as a library), and must agree. Then check.py compares what the models
+# compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
+# operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
+# front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
+# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime.
+#
+# Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
+   [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/vision: need lean, lake, ruby, and a code generator (scripts/pathb-cg.rb, or QBE=path)"
+  exit 77
+fi
+(cd "$root/lean" && lake build Vision LeanPathB vision_onnx >/dev/null) || { echo "FAIL: lake build"; exit 1; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-vision-XXXXXX")
+trap 'rm -rf "$work"' EXIT
+fail=0
+
+# The comparisons run beside the build below.
+pids=()
+if python3 -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
+  if [ -n "${ORT_INCLUDE:-}" ]; then
+    if sh "$root/tools/vision-ops/build.sh" "$work/vision_ops.so" > "$work/log" 2>&1; then export VISION_OPS="$work/vision_ops.so"
+    else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-ops"; fail=1; fi
+  fi
+  python3 "$here/custom.py" > "$work/custom" 2>&1 & pids+=("$!:custom")
+  python3 "$here/front.py" code > "$work/code" 2>&1 & pids+=("$!:code")
+else
+  echo "skipped: custom (needs onnx and onnxruntime)"
+fi
+for part in ffmpeg opencv; do
+  module=numpy; [ "$part" = opencv ] && module=cv2
+  if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
+    python3 "$here/check.py" "$part" > "$work/$part" 2>&1 & pids+=("$!:$part")
+    front=opencv; [ "$part" = ffmpeg ] && front=commands
+    python3 "$here/front.py" "$front" > "$work/front-$part" 2>&1 & pids+=("$!:front-$part")
+  else
+    echo "skipped: $part (needs onnx, onnxruntime and $part)"
+  fi
+done
+
+{ echo "import Vision"; for t in lower_correct fuse_correct compile_correct calls_correct; do echo "#print axioms Nfcxx.Vision.$t"; done; } > "$work/Axioms.lean"
+if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
+   sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |
+     grep -v 'depends on axioms: \[[, ]*\]$\|does not depend on any axioms$'; then
+  cat "$work/axioms"; echo "FAIL: the theorems need more than Lean's own axioms"; fail=1
+fi
+
+mapfile -t requests < "$here/cases.txt"
+for r in "${requests[@]}"; do
+  IFS=/ read -r -a args <<< "$r"
+  "$root/lean/.lake/build/bin/vision_onnx" "${args[@]}"
+done > "$work/want"
+
+export LEANPATHB_SKIP_LAKE=1 LEANPATHB_GMP=0 QBE="$qbe"
+printf 'import Vision\n' > "$work/Entry.lean"
+if ! bash "$root/scripts/lean-pathb-run.sh" -l "$work/vision.so" "$work/Entry.lean" Nfcxx.Vision.answer > "$work/log" 2>&1 ||
+   ! cc -O1 -I"$root/tests/lean-pathb/runtime" -o "$work/host" "$here/../arith/host.c" "$work/vision.so" -Wl,-rpath,"$work" \
+     >> "$work/log" 2>&1; then
+  tail -n 20 "$work/log"; echo "FAIL: building the compiler with nfcxx"; fail=1
+elif "$work/host" "$here/cases.txt" > "$work/got" && cmp "$work/want" "$work/got"; then
+  echo "ok: ${#requests[@]} requests, nfcxx's build against Lean's"
+else
+  echo "FAIL: nfcxx's build differs from Lean's"; fail=1
+fi
+
+for p in "${pids[@]}"; do
+  wait "${p%%:*}" || { echo "FAIL: ${p#*:}"; fail=1; }
+  tail -n 12 "$work/${p#*:}"
+done
+[ "$fail" = 0 ] && echo "PASS tests/lean-pathb/vision"
+exit "$fail"
