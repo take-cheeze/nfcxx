@@ -160,3 +160,4 @@ ninja bin/cpfe bin/edg_prelink lib/libC.a
 # (grep -c reads to the end: with -q, readelf could die of SIGPIPE and pipefail would fail the test)
 if [ "$(readelf -sW lib/libC.a 2>/dev/null | grep -c ' TLS .* __curr_eh_stack_entry$')" -gt 0 ]; then : > "$out/eh-tls"; else rm -f "$out/eh-tls"; fi
 echo "EDG built: $out/bin/eccp"
+[ ! -e "$root/scripts/nix-pins.rb" ] || ruby "$root/scripts/nix-pins.rb" --remind || true   # after a move of 3rd/edg

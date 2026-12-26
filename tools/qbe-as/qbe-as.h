@@ -304,6 +304,22 @@ struct Asm {
 	std::vector<char> insns_text;
 	uint64_t lookups = 0; // of symbols by name
 	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
+	void branch_to(uint8_t op, bool call, int cc, Value v, uint8_t rel);
+	// A jump or a call to a label, "jne .L5": what a name means is found once, from what the general way did with it.
+	struct Jump {
+		uint64_t key = 0; // the name
+		uint8_t op = 0, known = 0; // known: 1 it is one, 2 it is none
+		bool call = false;
+		int8_t cc = 0;
+	} jumps[64];
+	struct { // of the last instruction: its branch
+		int calls = 0;
+		size_t at = 0, end = 0;
+		uint8_t op = 0, rel = 0;
+		bool call = false;
+		int cc = 0;
+		Value v;
+	} branched;
 	bool i386() const { return elf32(); }
 	bool small = false; // after .code16gcc
 	bool code16() const { return small; }
