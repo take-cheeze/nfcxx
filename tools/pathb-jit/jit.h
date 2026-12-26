@@ -1,5 +1,7 @@
 // The parts of pathb-jit (pathb-jit.h).
 #pragma once
+#include <pthread.h>
+
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -18,6 +20,8 @@ namespace pjit {
 struct Failed : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+constexpr int MaxSites = 16;   // the indirect calls of a function whose callees are recorded
 
 // load: the unit's calls cannot read the slots (Config::slotcalls); without that it may load.
 struct NoSlotCalls : Failed {
@@ -62,7 +66,13 @@ inline const std::string &elf_of(const std::string &object) { return object; }
 struct Config {
   bool slots = false;      // the exported functions of a unit are reached through a slot each (pathb_jit_slots)
   bool slotcalls = false;  // and a call of one in its unit reads the slot itself
-  std::string key() const { return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : ""); }
+  long long profile = 0;   // not 0: each function counts its entries down from this (pathb_jit_profile)
+  bool loops = false;      // and the ends of its loops, with the test there too
+  bool sites = false;      // and it records the callees of its indirect calls
+  std::string key() const {
+    return std::string(slots ? "slots " : "") + (slotcalls ? "slotcalls " : "") +
+           (profile ? "profile " + std::to_string(profile) + (loops ? " loops " : " ") + (sites ? "sites " : "") : "");
+  }
 };
 std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions, const Config &cfg);
 
@@ -101,6 +111,7 @@ struct Target {            // what a symbol of an object stands for
 };
 struct Region;             // reloc.cpp
 struct Image;
+struct Profile;
 
 // An exported name of a context, whose units are loaded one after another (pathb_jit_update): each is an Image.
 struct Name {
@@ -143,6 +154,8 @@ struct Image {
   size_t bodies = 0;                     // the slots whose code is here
   bool begun = false;                    // its constructors ran
   char handle = 0;                       // its address is dso
+  Profile *profile = nullptr;            // the context's, for code that counts
+  std::vector<std::pair<uint64_t, std::string>> records;   // the functions that count: the record's address and the name
   Image() = default;
   Image(const Image &) = delete;
   Image &operator=(const Image &) = delete;
@@ -150,6 +163,17 @@ struct Image {
 };
 // BEFORE: the names of the context's earlier units. SLOTS: each exported function gets a stub and a slot.
 void load(Image &im, const std::vector<Object> &objs, size_t units, const Marks &m, bool gdb, const Names *before, bool slots);
+
+// ---- the profile (jit.cpp)
+
+struct Profile {           // of a context
+  long long (*hot)(void *user, const char *function, const void *sites, size_t n) = nullptr;   // PathbJitHot
+  void *user = nullptr;
+  pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  std::unordered_map<uint64_t, std::string> functions;   // by the address of the function's record
+};
+constexpr char ProfPrefix[] = "__pathb_jit_prof.";
+extern "C" void pathb_jit_hot_(void *record);   // what the code calls when a count runs out (__pathb_jit_hot)
 
 // ---- gdb.cpp
 

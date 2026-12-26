@@ -7,18 +7,18 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/pathb-jit/arch.sh"
 command -v valgrind > /dev/null || { echo "bench.sh: no valgrind" >&2; exit 2; }
 $CXX -std=c++17 -O1 -g -I "$root/tools/pathb-jit" -o "$tmp/bench" "$root/tests/pathb-jit/host/bench.cpp" "$jit/libpathb-jit.a" -rdynamic -ldl -lpthread || exit 2
-[ $# -gt 0 ] || set -- kfib 27 kdot 500 kmatmul 5 kcollatz 20
+[ $# -gt 0 ] || set -- kfib 27 kdot 500 kmatmul 5 kcollatz 20 kinl 200 kind 200
 count() {   # KERNEL ARG MODE...
   valgrind --tool=callgrind --toggle-collect='measured*' --callgrind-out-file="$tmp/cg" "$tmp/bench" "$root/tests/pathb-jit/host/kernels.ssa" "$@" 2>&1 |
     awk '/Collected/ { printf "%.2f", $4 / 1e6 }'
 }
-modes=("" "export" "export slots")
-printf '%-16s' kernel; for m in "${modes[@]}"; do printf '%16s' "${m:-as it is}"; done; echo
+modes=("" "export" "export slots" "profile" "profile loops" "profile loops sites")
+printf '%-14s' kernel; for m in "${modes[@]}"; do printf "%20s" "${m:-as it is}"; done; echo
 while [ $# -ge 2 ]; do
-  printf '%-16s' "$1($2)"
+  printf '%-14s' "$1($2)"
   for m in "${modes[@]}"; do
     # shellcheck disable=SC2086
-    printf '%16s' "$(count "$1" "$2" $m)"
+    printf "%20s" "$(count "$1" "$2" $m)"
   done
   echo
   shift 2

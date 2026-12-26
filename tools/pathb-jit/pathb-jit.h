@@ -63,6 +63,23 @@ int pathb_jit_remove(PathbJit *, int unit);
 int pathb_jit_collect(PathbJit *);
 /* How many units of pathb_jit_update there are, and (BYTES, if not null) the memory of all code and data of the context. */
 size_t pathb_jit_units(PathbJit *, size_t *bytes);
+/* A profile of the code that is compiled from now on (before the first unit, or between units of pathb_jit_update); PERIOD 0: none.
+   Each function has a count, which starts at PERIOD and goes down by one at each entry; with PATHB_JIT_LOOPS also at the end of each round
+   of a loop. When it is used up, the code calls HOT with the function's name (as pathb_jit_sym takes it), and goes on when HOT returns:
+   with a count of what HOT returns, or (0) without another call for this function. With PATHB_JIT_SITES a function also records what its
+   indirect calls call: SITES has one entry for each of its first 16, in the order of the IL: the last callee (null: none yet) and how many
+   times the callee was not the one before, the first call included.
+   Nothing is locked: threads lose counts, and HOT may run in several threads at once, in the thread of the code, which may call the context's
+   functions from there (pathb_jit_update) one thread at a time. HOT must not throw. */
+typedef struct {
+  void *callee;
+  unsigned long long changes;
+} PathbJitSite;
+typedef long long (*PathbJitHot)(void *user, const char *function, const PathbJitSite *sites, size_t n);
+enum { PATHB_JIT_LOOPS = 1, PATHB_JIT_SITES = 2 };
+void pathb_jit_profile(PathbJit *, long long period, int what, PathbJitHot hot, void *user);
+/* The name that a unit exports ADDRESS under (a function with a slot: its stub's), or null. */
+const char *pathb_jit_name(PathbJit *, void *address);
 const char *pathb_jit_error(PathbJit *);
 /* Frees the context and its code; after pathb_jit_init it does pathb_jit_fini first, and frees nothing when that refuses. */
 void pathb_jit_free(PathbJit *);

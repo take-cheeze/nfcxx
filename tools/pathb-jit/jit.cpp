@@ -21,6 +21,7 @@ struct PathbJit {
   std::vector<std::unique_ptr<Image>> added;    // of the units after it, by their number less one; null: removed
   Names names;                                  // what they export
   Config cfg;
+  Profile profile;
   std::string error, dir;
   size_t functions = 0;
   int threads = 0, gdb = -1;
@@ -60,8 +61,25 @@ std::vector<Object> objects(PathbJit *j, const std::vector<Unit> &units, const M
   return o;
 }
 
+struct Record {            // of a function that counts (compile.cpp)
+  int64_t count;
+  Profile *profile;
+  uint64_t sites, spare;
+  PathbJitSite site[1];
+};
+
 // The exported names of a unit become the context's.
 void publish(PathbJit *j, Image &im) {
+  if (!im.records.empty()) {
+    pthread_mutex_lock(&j->profile.lock);
+    try {
+      for (const auto &r : im.records) j->profile.functions.emplace(r.first, r.second);
+    } catch (...) {
+      pthread_mutex_unlock(&j->profile.lock);
+      throw;
+    }
+    pthread_mutex_unlock(&j->profile.lock);
+  }
   for (const Image::Export &e : im.exports) {
     Name n;
     n.addr = e.addr, n.slot = e.slot, n.tls = e.tls, n.owner = &im;
@@ -70,6 +88,11 @@ void publish(PathbJit *j, Image &im) {
   }
 }
 void forget(PathbJit *j, Image &im) {
+  if (!im.records.empty()) {
+    pthread_mutex_lock(&j->profile.lock);
+    for (const auto &r : im.records) j->profile.functions.erase(r.first);
+    pthread_mutex_unlock(&j->profile.lock);
+  }
   for (const Image::Export &e : im.exports) {
     auto it = j->names.find(e.name);
     if (it == j->names.end() || it->second.owner != &im) continue;
@@ -115,6 +138,23 @@ void drop(PathbJit *j, std::unique_ptr<Image> &im) {
 }
 }  // namespace
 
+// A count ran out. It is set high first: the other threads go on, and the function may be this one again.
+extern "C" void pathb_jit_hot_(void *record) {
+  Record *r = (Record *)record;
+  Profile *p = r->profile;
+  __atomic_store_n(&r->count, INT64_MAX, __ATOMIC_RELAXED);
+  if (!p || !p->hot) return;
+  std::string name;
+  pthread_mutex_lock(&p->lock);
+  try {
+    if (auto it = p->functions.find((uint64_t)record); it != p->functions.end()) name = it->second;
+  } catch (...) {
+  }
+  pthread_mutex_unlock(&p->lock);
+  const long long next = p->hot(p->user, name.c_str(), r->site, (size_t)r->sites);
+  if (next > 0) __atomic_store_n(&r->count, next, __ATOMIC_RELAXED);
+}
+
 extern "C" {
 
 PathbJit *pathb_jit_new(void) { return new (std::nothrow) PathbJit; }
@@ -134,11 +174,24 @@ int pathb_jit_link(PathbJit *j) {
     const std::vector<Object> o = objects(j, j->units, m, &j->functions, &j->cached, j->cfg);
     auto im = std::make_unique<Image>();
     im->dso = &j->dso;
+    im->profile = &j->profile;
     load(*im, o, j->units.size(), m, j->gdb < 0 ? gdb_wanted() : j->gdb != 0, nullptr, j->cfg.slots);
     publish(j, *im);
     j->image = std::move(im);
     j->units.clear();
   });
+}
+
+void pathb_jit_profile(PathbJit *j, long long period, int what, PathbJitHot hot, void *user) {
+  j->cfg.profile = period > 0 ? period : 0;
+  j->cfg.loops = what & PATHB_JIT_LOOPS, j->cfg.sites = what & PATHB_JIT_SITES;
+  j->profile.hot = (long long (*)(void *, const char *, const void *, size_t))hot, j->profile.user = user;
+}
+
+const char *pathb_jit_name(PathbJit *j, void *address) {
+  for (const auto &n : j->names)
+    if (!n.second.tls && n.second.addr == (uint64_t)address) return n.first.c_str();
+  return nullptr;
 }
 
 void pathb_jit_slots(PathbJit *j, int on) {
@@ -161,6 +214,7 @@ int pathb_jit_update(PathbJit *j, const char *name, const char *text, size_t len
       const std::vector<Object> o = objects(j, units, m, &functions, &cached, cfg);
       im = std::make_unique<Image>();
       im->dso = &im->handle;
+      im->profile = &j->profile;
       try {
         load(*im, o, 1, m, j->gdb < 0 ? gdb_wanted() : j->gdb != 0, &j->names, j->cfg.slots);
         break;

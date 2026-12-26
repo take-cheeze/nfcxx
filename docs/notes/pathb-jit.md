@@ -9,7 +9,7 @@ from the IL for each. Those, `scripts/setup-qbe-mir.sh` and the `QBEMIR_*` varia
 
 ```
 ruby scripts/pathb-jit.rb        # build/pathb-jit: libpathb-jit.so, libpathb-jit.a, pathb-jit, libnfcxxld.so
-build/pathb-jit/pathb-jit [--time] [--slots] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
+build/pathb-jit/pathb-jit [--time] [--slots] [--profile N] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
 tests/pathb-jit/all.sh           # the tests; PATHB_JIT_ARCH=aarch64 or riscv64: with that machine's cross compilers and qemu
 ```
 
@@ -104,6 +104,44 @@ at stacks. `pathb_jit_update` and the others are for one thread at a time, as al
 Not done: a function's `static` data is the unit's, so new code starts with new data; thread-local variables of an earlier unit are reached (through the call above),
 but a thread's block of a removed unit is freed only when that thread ends (the calling thread's at once).
 
+## Profile
+
+`pathb_jit_profile(j, PERIOD, WHAT, HOT, USER)` makes the units that are compiled from then on count (`tests/pathb-jit/host/profile.cpp`; `pathb-jit --profile N`). It is a step
+on the code generator's form of a function before its first pass (`profile` in `compile.cpp`), so it is the same on every machine, and the code cache's key has the settings.
+
+- **Entries.** A function's record is data of its unit (`__pathb_jit_prof.NAME`: the count, the context, and the sites). The entry block takes one from the count and tests
+  it; when it is used up, a block of its own calls the library, which calls `HOT(USER, NAME, SITES, N)` and sets the count to what that returns (0: never again for this
+  function). The call must cost the other entries nothing, so the parameters are stored in the frame before it and loaded behind it, and none of them needs a register
+  that a call keeps. `HOT` runs in the thread of the code and may call `pathb_jit_update`; the entry that it was called from goes on in the code that counted.
+- **Loops** (`PATHB_JIT_LOOPS`). A block with a jump back (to a block on the way from the entry to it) takes one from the count as well, without a test: a call there would
+  have every value of the loop live across it, which costs a tight loop its registers. So a loop makes the count run out sooner, and `HOT` is called at the function's
+  next entry. In a function with loops the count is a temporary, read at the entry and written at each return: in memory it is a load and a store that each round waits
+  for, which made `kdot`'s loop of five instructions 3.8 times as slow. What the function's calls and other threads count meanwhile is lost.
+- **Sites** (`PATHB_JIT_SITES`). Before each of a function's first 16 calls of a temporary the code stores the callee in the record and adds to a count when it is not
+  the one before (six instructions). `HOT` gets the records: a site with one callee has `changes` 1. `pathb_jit_name` gives the name that an address is exported under.
+
+Not counted: a function with a vector parameter has no test at its entry, and one whose parameter is assigned as a `w` and as an `l` neither.
+
+What it costs (`tests/pathb-jit/bench.sh`: million instructions of one call, counts that never run out; and ms, the second best of 7 runs of 15 calls):
+
+| | as it is | entries | and loops | and sites |
+|---|---:|---:|---:|---:|
+| `kfib(27)` | 9.22 | 13.03 | 13.03 | 13.03 |
+| `kdot(500)` | 3.09 | 3.09 | 4.63 | 4.63 |
+| `kmatmul(5)` | 6.81 | 6.82 | 8.49 | 8.49 |
+| `kcollatz(20)` | 17.30 | 17.30 | 19.16 | 19.16 |
+| `kinl(200)` (a loop of two small calls) | 4.80 | 8.40 | 8.60 | 8.60 |
+| `kind(200)` (a loop of a call through a pointer) | 2.80 | 4.60 | 4.80 | 5.80 |
+| `kfib(32)`, ms | 8.8 | 13.0 | 13.8 | 13.8 |
+| `kdot(20000)`, ms | 10.2 | 10.2 | 10.3 | 10.3 |
+| `kmatmul(100)`, ms | 8.2 | 8.2 | 8.9 | 9.0 |
+| `kcollatz(300)`, ms | 57.6 | 54.6 | 54.0 | 53.9 |
+| `kinl(20000)`, ms | 100.9 | 110.7 | 112.0 | 112.1 |
+| `kind(20000)`, ms | 60.0 | 69.2 | 75.1 | 80.6 |
+
+An entry costs six instructions (the load, the subtraction, the store, the test and its jump, and the frame's room for the parameters), which is half as much again for
+`kfib`, whose function is 15 instructions, and a tenth for a loop that calls two small functions. A loop's round costs one to three cheap instructions.
+
 ## macOS
 
 On Apple silicon the same commands build and test it; the libraries keep their `.so` names. There is no x86-64 macOS target. What differs from AArch64 Linux:
@@ -157,4 +195,4 @@ keeps the bytes of each instruction line that names no symbol, by the line's tex
 not parsed. The text between the two is still a quarter of the time; less of it needs the code generator to hand the assembler instructions, labels and data, not text.
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link; what can change
-afterwards is in "After the link".
+afterwards is in "After the link", and what the code can count in "Profile".
