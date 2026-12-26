@@ -433,6 +433,8 @@ struct Shared {
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;
+  int consts_by_name = -1;                     // const_names_read's answer (-1: not asked)
+  std::set<std::string> dropped_names;         // --no-sym-names: the name strings' items number_sym_ids left out of the table
   std::set<std::string> str_sym_names;         // --no-sym-names: names whose C string mrbbc_symtab still keeps
   std::set<std::string> keep_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
@@ -3251,6 +3253,29 @@ bool const_rom_body(const Shared &sh, const mrb::Irep &irep, Kind kind) {
   return kind == Kind::Class && sh.sclass_self.count(&irep) == 0 && sh.sclass_bodies.count(&irep) == 0;
 }
 
+// Whether a CONST_ROM node's name keeps its string under --no-sym-names. A constant is found by its string where a read, the
+// host (keep_names) or a runtime name says it, and each of those keeps the string itself; a program that reaches constants by
+// names not in it (one of these calls, in any irep) keeps every constant's.
+bool const_names_read(Shared &sh) {
+  static const std::set<std::string> kConstCalls = {
+      "const_get", "const_defined?", "const_missing", "const_set", "const_source_location", "constants", "remove_const",
+      "private_constant", "public_constant", "deprecate_constant", "autoload", "autoload?", "const_added"};
+  if (!g_no_sym_names || sh.root == nullptr) return true;
+  if (sh.consts_by_name < 0) {
+    std::function<bool(const mrb::Irep &)> calls = [&](const mrb::Irep &irep) {
+      for (const std::string &sym : irep.syms)
+        if (kConstCalls.count(sym) != 0) return true;
+      for (const mrb::Pool &p : irep.pool)
+        if (p.kind == mrb::Pool::Kind::Str && kConstCalls.count(p.s) != 0) return true;
+      for (const auto &child : irep.reps)
+        if (calls(child)) return true;
+      return false;
+    };
+    sh.consts_by_name = calls(*sh.root) ? 1 : 0;
+  }
+  return sh.consts_by_name != 0;
+}
+
 // A new CONST_ROM node for Syms[name] = word in the body: its index in mrbbc_crom.
 std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::size_t pc, const std::string &name,
                            std::uint64_t word) {
@@ -3260,9 +3285,11 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
     chain = lx == sh.lexical.end() || lx->second.empty() ? "#" + std::to_string(reinterpret_cast<std::uintptr_t>(&irep))
                                                           : lx->second;
   }
-  symbol_data(sh, name);
+  if (const_names_read(sh)) {
+    symbol_data(sh, name);
+    if (g_no_sym_names) sh.str_sym_names.insert(name);
+  }
   if (g_sym_ids) sym_id_register(sh, name);
-  if (g_no_sym_names) sh.str_sym_names.insert(name);
   sh.const_rom_sites.push_back({&irep, pc, chain, name, word});
   return sh.const_rom_sites.size() - 1;
 }
@@ -7119,6 +7146,28 @@ static bool pack_names(const std::vector<std::string> &names, SymBlob &out) {
   return true;
 }
 
+// The name strings' items (symbol_data) that text refers to
+void sym_items_used(const std::string &text, std::set<std::string> &used) {
+  static const std::string ref = "@\"mrbbc_sym";
+  for (std::size_t at = text.find(ref); at != std::string::npos; at = text.find(ref, at)) {
+    const std::size_t end = text.find('"', at + ref.size());
+    used.insert(text.substr(at + 2, end - at - 2));
+    at = end;
+  }
+}
+
+// A name's string that --no-sym-names' table left out would become another symbol than the name's index when the runtime
+// reads it, so the module must have no reference to one.
+void check_dropped_names(const Shared &sh) {
+  if (sh.dropped_names.empty()) return;
+  std::set<std::string> used;
+  sym_items_used(sh.functions, used);
+  sym_items_used(sh.data.str(), used);
+  for (const auto &[name, item] : sh.symbols)
+    if (sh.dropped_names.count(item) != 0 && used.count(item) != 0)
+      throw std::runtime_error("--no-sym-names: the string of '" + name + "' is used but not in mrbbc_symtab");
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -7190,20 +7239,30 @@ void number_sym_ids(Shared &sh) {
   }
   std::vector<std::size_t> index(n);
   for (std::size_t k = 0; k < n; ++k) index[order[k]] = k;
-  // --no-sym-names: the table is every name the module has a string of, as two such runs, so that a name the program hands
-  // over as a string (an ivar's, a constant's) takes no RAM. The indexes past it have no name.
+  // --no-sym-names: the table is every name that keeps its string (str_sym_names) or whose string the module refers to, as
+  // two such runs, so that a name the program hands over as a string (an ivar's, a constant's) takes no RAM. The indexes past
+  // it have no name. check_dropped_names: nothing written after this refers to a string left out.
   std::vector<std::string> named;
   std::size_t total_ids = n;
   if (g_strip_symtab && g_no_sym_names) {
+    std::set<std::string> used(sh.lit_names.begin(), sh.lit_names.end());
+    used.insert(sh.def_names.begin(), sh.def_names.end());
+    sym_items_used(text, used);
+    sym_items_used(sh.data.str(), used);
+    const auto keeps = [&](const std::string &name) {
+      const auto it = sh.symbols.find(name);
+      return it != sh.symbols.end() && name.find('\0') == std::string::npos &&
+             (sh.str_sym_names.count(name) != 0 || used.count(it->second) != 0);
+    };
     std::vector<std::size_t> unnamed;
     for (const std::size_t id : order) {
       const std::string &name = sh.sym_id_items[id];
-      if (sh.symbols.count(name) != 0 && name.find('\0') == std::string::npos) named.push_back(name);
+      if (keeps(name)) named.push_back(name);
       else unnamed.push_back(id);
     }
     const std::set<std::string> indexed(named.begin(), named.end());
     for (const auto &[name, item] : sh.symbols)
-      if (indexed.count(name) == 0 && name.find('\0') == std::string::npos) named.push_back(name);
+      if (indexed.count(name) == 0 && keeps(name)) named.push_back(name);
     total_ids = named.size() + unnamed.size();
     if (total_ids <= 65535) {
       const auto tail = named.begin() + static_cast<std::ptrdiff_t>(std::min(named.size(), kSymtabHead));
@@ -7214,6 +7273,8 @@ void number_sym_ids(Shared &sh) {
       for (std::size_t k = 0; k < n; ++k)
         if (const auto it = at.find(sh.sym_id_items[k]); it != at.end()) index[k] = it->second;
       for (std::size_t k = 0; k < unnamed.size(); ++k) index[unnamed[k]] = named.size() + k;
+      for (const auto &[name, item] : sh.symbols)
+        if (at.count(name) == 0 && name.find('\0') == std::string::npos) sh.dropped_names.insert(item);
     } else {
       named.clear();
     }
@@ -8180,6 +8241,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   def_rom_data(sh, root, def_idx);
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
+  check_dropped_names(sh);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);

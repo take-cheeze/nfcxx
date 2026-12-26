@@ -1440,6 +1440,83 @@ RUBY
   fi
 fi
 
+# --no-sym-names: only a name something says as a string keeps one. A constant every reach of which is by its symbol has none
+# (unless the program can look constants up by computed names), nor does a name the attr_* calls of a class body alone use.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ no_sym_names_strings == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/no_sym_names_strings.rb" <<'RUBY'
+class Point
+  UNREAD_LIMIT = 7
+  attr_accessor :unread_x, :unread_y
+end
+p Point.new.nil?
+RUBY
+  { cat "$work/no_sym_names_strings.rb"; echo 'p Point.constants'; } > "$work/no_sym_names_strings_all.rb"
+  : > "$work/no_sym_names_strings.names"
+  for name in no_sym_names_strings no_sym_names_strings_all; do
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    "$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names \
+      --keep-names="$work/no_sym_names_strings.names" "$work/$name.rite" > "$work/$name.ir" 2> /dev/null
+  done
+  # the strings mrbbc_symtab points at
+  strings() {
+    local ir="$work/$1.ir" item
+    for item in $(grep '^(global "mrbbc_symtab"' "$ir" | grep -o 'mrbbc_sym[0-9][0-9]*'); do
+      grep "^(data \"$item\" " "$ir" | grep -o '(string "[^"\\]*' | sed 's/(string "//'
+    done
+  }
+  # (16-byte values have no static constant nodes: the constant's name is said when it is set)
+  unread=unread; [ "$VALUE" = 16 ] || unread='unread\|UNREAD'
+  if [ ! -s "$work/no_sym_names_strings.ir" ] || strings no_sym_names_strings | grep -q "$unread"; then
+    echo "FAIL no_sym_names_strings: a name nothing says as a string has one"
+    fail=1
+  fi
+  if [ "$(strings no_sym_names_strings_all | grep -cx UNREAD_LIMIT)" != 1 ]; then
+    echo "FAIL no_sym_names_strings: Module#constants finds a constant without a string"
+    fail=1
+  fi
+fi
+
+# A trimmed runtime (mrbbc-used-builtins.rb): the core methods' name and parameter tables have only the program's names, and
+# what a class or a method of a name the program has not reaches by that name is not linked.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ used_builtins_names == $MRBBC_LOWER_ONLY ]]; then
+  echo 'x = [3, 1].map(&:succ); p x.rotate, File.basename("a/b")' > "$work/used_builtins_names.rb"
+  mrbc -o "$work/used_builtins_names.rite" "$work/used_builtins_names.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/used_builtins_names.rite" > "$work/used_builtins_names.ir" 2> /dev/null
+  ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/used_builtins_names.ir" "$rt" > "$work/used_builtins_names.h"
+  for want in 'BY_NAME_FILE 1' 'BY_NAME_MARSHAL 0' 'BY_NAME_DIGEST_SHA256 0' 'BY_NAME_CLASS_EVAL 0'; do
+    if ! grep -qx "#define MRBBC_USED_$want" "$work/used_builtins_names.h"; then
+      echo "FAIL used_builtins_names: not $want"
+      fail=1
+    fi
+  done
+  for table in RESPOND_NAMES CORE_SHAPES; do
+    if ! grep "^#define MRBBC_${table}_CUT" "$work/used_builtins_names.h" | grep '"succ"' | grep -vq '"swapcase"'; then
+      echo "FAIL used_builtins_names: $table is not cut to the program's names"
+      fail=1
+    fi
+  done
+fi
+
+# The C emitter turns mrbbc_user_yield's branches (one a block's number) into a table of the blocks' functions.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ user_yield_table == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/user_yield_table.rb" <<'RUBY'
+def twice; [yield(1), yield(2)] end
+a = 5
+p twice { |x| x + a }
+p twice { |x| x * a }
+p proc { |x| x - a }.call(9)
+RUBY
+  mrbc -o "$work/user_yield_table.rite" "$work/user_yield_table.rb" > /dev/null 2>&1
+  for opts in "" "--flat-dispatch"; do
+    "$work/lower" --value="$VALUE" $opts "$work/user_yield_table.rite" > "$work/user_yield_table.ir" 2> /dev/null
+    if grep -q '^(function "mrbbc_user_yield"' "$work/user_yield_table.ir" &&
+       ! ruby "$root/scripts/pathb-c-emit.rb" "$work/user_yield_table.ir" 2> /dev/null | sed -n '/mrbbc_user_yield(/,/^}/p' | grep -q 'tbl\['; then
+      echo "FAIL user_yield_table: a branch a block ${opts:-(in halves)}"
+      fail=1
+    fi
+  done
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
   cat > "$work/untyped_natives_overload.txt" <<'EOF'
 Bmp	fill_rect	bmp_fill_rect_2	2	public	-
