@@ -740,7 +740,7 @@ if TABLES
   end
 end
 if STORES
-  out << 'local function tsum(t) local s, n = 0, 0 for k = -5, 3000 do local v = t[k] if v then s = s + v * k n = n + 1 end end return n, s end'
+  out << 'local function tsum(t) local s, n = 0, 0 for k = -5, 3000 do local v = t[k] if v ~= nil then s = s + (math.type(v) and v * k or k) n = n + 1 end end return n, s end'
   RND.choice([2, 3, 4]).times do |i|
     name, text = gen_store_func(i)
     out << text

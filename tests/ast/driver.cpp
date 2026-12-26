@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
                      static_cast<unsigned long long>(st.tier_il_fallbacks));
       std::fprintf(stderr, "tier-osr: runs=%llu bailouts=%llu ineligible=%llu\n", static_cast<unsigned long long>(st.tier_osr_runs),
                    static_cast<unsigned long long>(st.tier_osr_bailouts), static_cast<unsigned long long>(st.tier_osr_ineligible));
-      std::fprintf(stderr, "tier-stores: calls=%llu undone=%llu resumes=%llu\n", static_cast<unsigned long long>(st.tier_store_calls),
+      std::fprintf(stderr, "tier-stores: set_int=%llu undone=%llu resumes=%llu\n", static_cast<unsigned long long>(st.tier_store_calls),
                    static_cast<unsigned long long>(st.tier_store_undone), static_cast<unsigned long long>(st.tier_osr_resumes));
       std::fprintf(stderr, "jit: jit_compiled=%llu jit_entries=%llu jit_guard_misses=%llu jit_bailouts=%llu jit_refused=%llu jit_tierups=%llu\n",
                    static_cast<unsigned long long>(st.jit_compiled), static_cast<unsigned long long>(st.jit_entries),
