@@ -187,6 +187,46 @@ static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out
   return sfp == il_header.primary_source_file;
 }
 
+/* EDG's is_trivially_copyable_type() reads the class's symbol, which the front
+   end has freed by the time the checks run.  This reads the IL alone, and says
+   TRUE when it cannot tell. */
+static a_boolean tidy_trivially_copyable(a_type_ptr t) {
+  if (t == NULL) return TRUE;
+  t = skip_typerefs(t);
+  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union) return TRUE;
+  if (t->variant.class_struct_union.any_virtual_base_classes ||
+      t->variant.class_struct_union.any_virtual_functions_including_in_base_classes) {
+    return FALSE;
+  }
+  a_class_type_supplement_ptr supp = t->variant.class_struct_union.extra_info;
+  if (supp == NULL) return TRUE;
+  for (a_base_class_ptr b = supp->base_classes; b != NULL; b = b->next) {
+    if (b->direct && !tidy_trivially_copyable(b->type)) return FALSE;
+  }
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (!tidy_trivially_copyable(f->type)) return FALSE;
+  }
+  if (supp->assoc_scope == NULL) return TRUE;
+  for (a_routine_ptr r = supp->assoc_scope->routines; r != NULL; r = r->next) {
+    if (r->compiler_generated || r->is_defaulted || r->is_deleted) continue;
+    if (r->special_kind == sfk_destructor) return FALSE;
+    const a_boolean ctor = r->special_kind == sfk_constructor;
+    if (!ctor && !(r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign)) continue;
+    a_type_ptr ft = skip_typerefs(r->type);
+    a_param_type_ptr p = ft->variant.routine.extra_info->param_type_list;
+    if (p == NULL || (p->next != NULL && !p->next->has_default_arg)) continue;
+    a_type_ptr pt = skip_typerefs(p->type);
+    if (pt->kind == tk_pointer && pt->variant.pointer.is_reference) {
+      pt = skip_typerefs(pt->variant.pointer.type);
+    } else if (ctor) {
+      continue;
+    }
+    if (pt == t) return FALSE; /* a user-provided copy or move */
+  }
+  return TRUE;
+}
+
 static const char *tidy_name(a_source_correspondence *corr) {
   if (corr == NULL) return NULL;
   if (corr->name_has_been_mangled && corr->unmangled_name_or_mangled_encoding != NULL) {
@@ -862,7 +902,7 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
     a_type_ptr pt = w && w->type ? skip_typerefs(w->type) : NULL;
     if (pt == NULL || pt->kind != tk_pointer) continue;
     a_type_ptr obj = skip_typerefs(pt->variant.pointer.type);
-    if ((obj->kind != tk_class && obj->kind != tk_struct) || is_trivially_copyable_type(obj)) continue;
+    if ((obj->kind != tk_class && obj->kind != tk_struct) || tidy_trivially_copyable(obj)) continue;
     const char *tn = tidy_name(&obj->source_corresp);
     const a_boolean is_const =
         (f_get_type_qualifiers(pt->variant.pointer.type, TRUE) & TQ_CONST) != 0;
@@ -1444,7 +1484,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             di->variable->type != NULL) {
           a_type_ptr vt = skip_typerefs(di->variable->type);
           if (vt && (vt->kind == tk_class || vt->kind == tk_struct) &&
-              !is_trivially_copyable_type(vt)) {
+              !tidy_trivially_copyable(vt)) {
             an_expr_node_ptr init_e = NULL;
             if (di->kind == dik_expression || di->kind == dik_class_result_via_ctor) {
               init_e = di->variant.expression;
@@ -1543,7 +1583,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             a_type_ptr lbase = skip_typerefs(lv->type);
             if ((lq & TQ_CONST) != 0 && lbase != NULL &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
-                !is_trivially_copyable_type(lbase)) {
+                !tidy_trivially_copyable(lbase)) {
               a_line_number rline = 0;
               if (tidy_in_primary(&s->position, &rline)) {
                 const char *vname = tidy_name(&lv->source_corresp);
@@ -1662,7 +1702,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
           if (iv != NULL && !iv->compiler_generated && iv->type != NULL) {
             a_type_ptr it = skip_typerefs(iv->type);
             if (it != NULL && (it->kind == tk_class || it->kind == tk_struct) &&
-                !is_trivially_copyable_type(it)) {
+                !tidy_trivially_copyable(it)) {
               a_line_number fline = 0;
               if (tidy_in_primary(&iv->source_corresp.decl_position, &fline)) {
                 const char *iname = tidy_name(&iv->source_corresp);
@@ -1786,7 +1826,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals,
 
     /* bugprone-unused-local-non-trivial-variable */
     if ((lvt->kind == tk_class || lvt->kind == tk_struct) &&
-        !is_trivially_copyable_type(lvt) &&
+        !tidy_trivially_copyable(lvt) &&
         !lv->source_corresp.maybe_unused &&
         !lv->used && !lv->address_taken &&
         lvname && lvname[0]) {
@@ -2091,7 +2131,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         if (param->type != NULL) {
           a_type_ptr pt = skip_typerefs(param->type);
           if (pt != NULL && (pt->kind == tk_class || pt->kind == tk_struct)) {
-            if (!is_trivially_copyable_type(pt)) {
+            if (!tidy_trivially_copyable(pt)) {
               char msg[512];
               if (pname && pname[0]) {
                 snprintf(msg, sizeof(msg),
@@ -2115,7 +2155,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
             a_type_ptr rbase = skip_typerefs(ref_t);
             if ((rq & TQ_CONST) != 0 && rbase != NULL &&
                 (rbase->kind == tk_class || rbase->kind == tk_struct) &&
-                rbase != owner && !is_trivially_copyable_type(rbase)) {
+                rbase != owner && !tidy_trivially_copyable(rbase)) {
               push_sem_diag(EDG_SEM_PASS_BY_VALUE, "modernize-pass-by-value",
                             (uint32_t)pline, pcol,
                             "pass by value and use std::move", pname);
