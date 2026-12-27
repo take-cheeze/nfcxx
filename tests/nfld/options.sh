@@ -266,7 +266,8 @@ fn main() {
 END
   echo '#[no_mangle] pub extern "C" fn twice(x: i32) -> i32 { format!("{}", x).len() as i32 + x * 2 }' > rl.rs
   printf '#include <stdio.h>\nint twice(int); int main(void) { printf("%%d\\n", twice(21)); return 0; }\n' > userl.c
-  rust=(-C linker=gcc -C "link-arg=-B$repo/scripts/nfld-bin" -C link-self-contained=no)
+  rust=(-C linker=gcc -C "link-arg=-B$repo/scripts/nfld-bin")
+  [ "$arch" != x86_64 ] || rust+=(-C link-self-contained=no) # (rustc's own lld, which other machines have not)
   rustc -O r.rs -o rprog "${rust[@]}" 2> err && says "a Rust program" "2 14 true" ./rprog || { bad "rustc"; head -5 err; }
   rustc --crate-type cdylib rl.rs -o librl.so "${rust[@]}" 2> err && gcc "${nfld[@]}" -o userl userl.c -L. -lrl -Wl,-rpath,'$ORIGIN' &&
     says "a Rust cdylib" "44" ./userl && says "what it exports" "twice" sh -c "nm -D --defined-only librl.so | sed 's/.* //'" || { bad "rustc --crate-type cdylib"; head -5 err; }
