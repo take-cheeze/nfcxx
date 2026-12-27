@@ -27,6 +27,7 @@ Compiled into libedgtidy-fe.a with EDG_MAIN=edg_tidy_edg_main, with:
 #include <unistd.h>
 
 #include <unordered_set>
+#include <vector>
 
 BEGIN_EDG_NAMESPACE
 int EDG_MAIN(int argc, char *argv[]);
@@ -264,6 +265,10 @@ static a_boolean is_derived_from(a_type_ptr derived, a_type_ptr base) {
 
 static a_boolean g_body_uses_this = FALSE;
 static a_boolean g_body_mutates_this = FALSE;
+static a_type_ptr g_curr_owner_class = NULL;
+static a_routine_ptr g_curr_routine = NULL;
+static std::unordered_set<const void *> *g_mutated_vars = NULL;
+static std::vector<a_variable_ptr> *g_local_vars = NULL;
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
 
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
@@ -439,7 +444,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       }
     }
 
-    /* Track mutations through `this` for readability-make-member-function-const */
+    /* Track mutations through `this` and local variables for const-correctness */
     if (op == eok_assign || op == eok_add_assign || op == eok_subtract_assign ||
         op == eok_multiply_assign || op == eok_divide_assign || op == eok_remainder_assign ||
         op == eok_shiftl_assign || op == eok_shiftr_assign || op == eok_and_assign ||
@@ -447,6 +452,16 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         op == eok_pre_incr || op == eok_post_incr ||
         op == eok_pre_decr || op == eok_post_decr) {
       g_body_mutates_this = TRUE;
+      if (g_mutated_vars && ops != NULL) {
+        an_expr_node_ptr lhs = ops;
+        while (lhs && lhs->kind == enk_operation && lhs->variant.operation.kind != eok_call &&
+               lhs->variant.operation.operands != NULL) {
+          lhs = lhs->variant.operation.operands;
+        }
+        if (lhs && lhs->kind == enk_variable && lhs->variant.variable.ptr != NULL) {
+          g_mutated_vars->insert(lhs->variant.variable.ptr);
+        }
+      }
     }
 
     /* cppcoreguidelines-slicing: value base-class cast (Derived -> Base by value) */
@@ -499,8 +514,17 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       }
     }
 
-    /* Call-site checks: bugprone-unused-return-value, performance-move-const-arg, slicing */
-    if (op == eok_call && ops != NULL) {
+    /* Call-site checks: bugprone-unused-return-value, performance-move-const-arg, slicing, static-through-instance, string-integer-assignment */
+    if ((op == eok_call || op == eok_dot_member_call || op == eok_points_to_member_call) &&
+        ops != NULL) {
+      if (in_prim && ops->kind == enk_operation &&
+          (ops->variant.operation.kind == eok_dot_static ||
+           ops->variant.operation.kind == eok_points_to_static)) {
+        push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
+                      "readability-static-accessed-through-instance",
+                      (uint32_t)eline, ecol,
+                      "static member accessed through instance; use class name instead", NULL);
+      }
       an_expr_node_ptr fn_expr = ops;
       while (fn_expr && fn_expr->kind == enk_operation &&
              (fn_expr->variant.operation.kind == eok_parens ||
@@ -521,13 +545,58 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
-        /* If calling a non-const member function, treat as potentially mutating `this` */
+        /* If calling a non-const member function, treat as potentially mutating `this` and receiver */
         if (callee->source_corresp.is_class_member && callee->storage_class != sc_static) {
           a_type_ptr crt_m = skip_typerefs(callee->type);
           if (crt_m && crt_m->kind == tk_routine && crt_m->variant.routine.extra_info &&
               (crt_m->variant.routine.extra_info->qualifiers & TQ_CONST) == 0) {
             g_body_mutates_this = TRUE;
+            if (g_mutated_vars && ops->next != NULL) {
+              an_expr_node_ptr recv = ops->next;
+              while (recv && recv->kind == enk_operation && recv->variant.operation.kind != eok_call &&
+                     recv->variant.operation.operands != NULL) {
+                recv = recv->variant.operation.operands;
+              }
+              if (recv && recv->kind == enk_variable && recv->variant.variable.ptr != NULL) {
+                g_mutated_vars->insert(recv->variant.variable.ptr);
+              }
+            }
           }
+          /* bugprone-string-integer-assignment: std::basic_string::operator=(char) called with int */
+          if (callee->special_kind == sfk_operator &&
+              (callee->variant.opname_kind == onk_assign ||
+               callee->variant.opname_kind == onk_plus_assign) &&
+              ops->next != NULL) {
+            a_type_ptr owner_t = parent_class_of(callee);
+            const char *oname = owner_t ? tidy_name(&owner_t->source_corresp) : NULL;
+            if (oname && strstr(oname, "basic_string") != NULL) {
+              an_expr_node_ptr rhs = ops->next->next ? ops->next->next : ops->next;
+              while (rhs && rhs->kind == enk_operation && rhs->variant.operation.kind != eok_call &&
+                     rhs->variant.operation.operands != NULL) {
+                rhs = rhs->variant.operation.operands;
+              }
+              a_type_ptr rt_rhs = rhs ? skip_typerefs(rhs->type) : NULL;
+              if (rt_rhs && rt_rhs->kind == tk_integer &&
+                  rt_rhs->variant.integer.int_kind != ik_char &&
+                  rt_rhs->variant.integer.int_kind != ik_signed_char &&
+                  rt_rhs->variant.integer.int_kind != ik_unsigned_char &&
+                  !rt_rhs->variant.integer.bool_type) {
+                push_sem_diag(EDG_SEM_STRING_INT_ASSIGN, "bugprone-string-integer-assignment",
+                              (uint32_t)eline, ecol,
+                              "an integer is interpreted as a character code when assigning to std::string; if this is intended, cast the integer to 'char'",
+                              NULL);
+              }
+            }
+          }
+        }
+        /* readability-static-accessed-through-instance: obj.static_fn() */
+        if (ops->kind == enk_operation &&
+            (ops->variant.operation.kind == eok_dot_static ||
+             ops->variant.operation.kind == eok_points_to_static)) {
+          push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
+                        "readability-static-accessed-through-instance",
+                        (uint32_t)eline, ecol,
+                        "static member accessed through instance; use class name instead", NULL);
         }
         const char *cname = tidy_name(&callee->source_corresp);
         /* bugprone-unused-return-value */
@@ -685,11 +754,95 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         tidy_check_stmt(s->variant.block.statements);
         break;
       case stmk_expr:
+        /* bugprone-undelegated-constructor: calling OwnClass(...) as a temporary inside OwnClass ctor */
+        if (g_curr_routine && g_curr_routine->special_kind == sfk_constructor &&
+            g_curr_owner_class != NULL && s->expr != NULL) {
+          an_expr_node_ptr e = s->expr;
+          if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+          if (e && e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+              e->variant.init.dynamic_init->kind == dik_constructor) {
+            a_routine_ptr tc = e->variant.init.dynamic_init->variant.constructor.ptr;
+            if (tc && tc->source_corresp.is_class_member &&
+                parent_class_of(tc) == g_curr_owner_class) {
+              a_line_number uline = 0;
+              if (tidy_in_primary(&s->position, &uline)) {
+                push_sem_diag(EDG_SEM_UNDELEGATED_CTOR, "bugprone-undelegated-constructor",
+                              (uint32_t)uline, (uint32_t)s->position.column,
+                              "did you intend to call a delegated constructor? A temporary object is created here instead",
+                              NULL);
+              }
+            }
+          }
+        }
         tidy_check_expr(s->expr, !s->compiler_generated);
         break;
-      case stmk_init:
+      case stmk_decl:
+        if (g_local_vars != NULL) {
+          for (an_il_entity_list_entry_ptr en = s->variant.decl.entities;
+               en != NULL; en = en->next) {
+            if (en->entity.kind == iek_variable && en->entity.ptr != NULL) {
+              g_local_vars->push_back((a_variable_ptr)en->entity.ptr);
+            }
+          }
+        }
+        break;
+      case stmk_init: {
+        /* performance-unnecessary-copy-initialization: `T copy = fn_returning_const_ref();` */
+        a_dynamic_init_ptr di = s->variant.dynamic_init;
+        if (di != NULL && di->variable != NULL && !di->variable->compiler_generated &&
+            di->variable->type != NULL) {
+          a_type_ptr vt = skip_typerefs(di->variable->type);
+          if (vt && (vt->kind == tk_class || vt->kind == tk_struct) &&
+              !is_trivially_copyable_type(vt)) {
+            an_expr_node_ptr init_e = NULL;
+            if (di->kind == dik_expression || di->kind == dik_class_result_via_ctor) {
+              init_e = di->variant.expression;
+            } else if (di->kind == dik_constructor) {
+              init_e = di->variant.constructor.args;
+            }
+            for (int g = 0; init_e && g < 8; ++g) {
+              if (init_e->kind == enk_operation && init_e->variant.operation.kind != eok_call &&
+                  init_e->variant.operation.operands != NULL) {
+                init_e = init_e->variant.operation.operands;
+                continue;
+              }
+              break;
+            }
+            if (init_e && init_e->kind == enk_operation &&
+                init_e->variant.operation.kind == eok_call &&
+                init_e->variant.operation.operands != NULL) {
+              an_expr_node_ptr fn = init_e->variant.operation.operands;
+              while (fn && fn->kind == enk_operation && fn->variant.operation.operands) {
+                fn = fn->variant.operation.operands;
+              }
+              if (fn && fn->kind == enk_routine && fn->variant.routine.ptr) {
+                a_type_ptr fnt = skip_typerefs(fn->variant.routine.ptr->type);
+                a_type_ptr ret = (fnt && fnt->kind == tk_routine)
+                                     ? skip_typerefs(fnt->variant.routine.return_type)
+                                     : NULL;
+                if (ret && ret->kind == tk_pointer && ret->variant.pointer.is_reference &&
+                    (f_get_type_qualifiers(ret->variant.pointer.type, TRUE) & TQ_CONST) != 0) {
+                  a_line_number cl = 0;
+                  if (tidy_in_primary(&di->variable->source_corresp.decl_position, &cl)) {
+                    const char *vn = tidy_name(&di->variable->source_corresp);
+                    char msg[512];
+                    snprintf(msg, sizeof(msg),
+                             "the variable '%s' is copy-constructed from a const reference; consider making it a const reference",
+                             vn ? vn : "var");
+                    push_sem_diag(EDG_SEM_UNNECESSARY_COPY_INIT,
+                                  "performance-unnecessary-copy-initialization",
+                                  (uint32_t)cl,
+                                  (uint32_t)di->variable->source_corresp.decl_position.column,
+                                  msg, vn);
+                  }
+                }
+              }
+            }
+          }
+        }
         tidy_check_dynamic_init(s->variant.dynamic_init);
         break;
+      }
       case stmk_return: {
         /* performance-no-automatic-move: returning a const non-trivial local variable */
         an_expr_node_ptr rv = s->expr;
@@ -712,6 +865,27 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         }
         if (inner && inner->kind == enk_variable && inner->variant.variable.ptr != NULL) {
           a_variable_ptr lv = inner->variant.variable.ptr;
+          /* bugprone-return-const-ref-from-parameter */
+          if (lv->is_parameter && g_curr_routine != NULL) {
+            a_type_ptr rft = skip_typerefs(g_curr_routine->type);
+            a_type_ptr rret = (rft && rft->kind == tk_routine)
+                                  ? skip_typerefs(rft->variant.routine.return_type)
+                                  : NULL;
+            a_type_ptr lpt = skip_typerefs(lv->type);
+            if (rret && rret->kind == tk_pointer && rret->variant.pointer.is_reference &&
+                (f_get_type_qualifiers(rret->variant.pointer.type, TRUE) & TQ_CONST) != 0 &&
+                lpt && lpt->kind == tk_pointer && lpt->variant.pointer.is_reference &&
+                (f_get_type_qualifiers(lpt->variant.pointer.type, TRUE) & TQ_CONST) != 0) {
+              a_line_number rline = 0;
+              if (tidy_in_primary(&s->position, &rline)) {
+                push_sem_diag(EDG_SEM_RETURN_CONST_REF_PARAM,
+                              "bugprone-return-const-ref-from-parameter",
+                              (uint32_t)rline, (uint32_t)s->position.column,
+                              "returning a constant reference parameter may cause use-after-free when the parameter is bound to a temporary",
+                              tidy_name(&lv->source_corresp));
+              }
+            }
+          }
           if (!lv->is_parameter && !lv->is_this_parameter &&
               lv->storage_class != sc_static && lv->type != NULL) {
             a_type_qualifier_set lq = f_get_type_qualifiers(lv->type, /*top_level=*/TRUE);
@@ -729,6 +903,29 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                 push_sem_diag(EDG_SEM_NO_AUTOMATIC_MOVE, "performance-no-automatic-move",
                               (uint32_t)rline, (uint32_t)s->position.column, msg, vname);
               }
+            }
+          }
+        }
+        /* modernize-return-braced-init-list: `return Type(args...);` */
+        if (s->variant.return_dynamic_init != NULL &&
+            s->variant.return_dynamic_init->kind == dik_constructor &&
+            s->variant.return_dynamic_init->variant.constructor.args != NULL &&
+            g_curr_routine != NULL) {
+          a_routine_ptr rctor = s->variant.return_dynamic_init->variant.constructor.ptr;
+          a_type_ptr rft = skip_typerefs(g_curr_routine->type);
+          a_type_ptr rret = (rft && rft->kind == tk_routine)
+                                ? skip_typerefs(rft->variant.routine.return_type)
+                                : NULL;
+          if (rctor && rctor->source_corresp.is_class_member &&
+              !rctor->is_explicit_constructor &&
+              parent_class_of(rctor) == rret &&
+              s->expr == NULL) {
+            a_line_number rline = 0;
+            if (tidy_in_primary(&s->position, &rline)) {
+              push_sem_diag(EDG_SEM_RETURN_BRACED_INIT, "modernize-return-braced-init-list",
+                            (uint32_t)rline, (uint32_t)s->position.column,
+                            "avoid repeating the return type from the declaration; use a braced initializer list instead",
+                            NULL);
             }
           }
         }
@@ -873,6 +1070,57 @@ static a_boolean is_empty_block_body(a_statement_ptr body) {
     return TRUE;
   }
   return FALSE;
+}
+
+static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals,
+                                      const std::unordered_set<const void *> &mutated_vars) {
+  for (a_variable_ptr lv : locals) {
+    if (lv == NULL || lv->compiler_generated || lv->is_parameter || lv->is_this_parameter) continue;
+    if (lv->storage_class == sc_extern || lv->storage_class == sc_static) continue;
+    a_line_number lvline = 0;
+    if (!tidy_in_primary(&lv->source_corresp.decl_position, &lvline)) continue;
+    uint32_t lvcol = (uint32_t)lv->source_corresp.decl_position.column;
+    const char *lvname = tidy_name(&lv->source_corresp);
+    a_type_ptr lvt = skip_typerefs(lv->type);
+    if (!lvt) continue;
+
+    /* cppcoreguidelines-init-variables: uninitialized scalar/pointer local */
+    if (lv->init_kind == initk_none &&
+        (lvt->kind == tk_integer || lvt->kind == tk_float ||
+         (lvt->kind == tk_pointer && !lvt->variant.pointer.is_reference))) {
+      char msg[512];
+      snprintf(msg, sizeof(msg), "variable '%s' is not initialized",
+               lvname ? lvname : "<unnamed>");
+      push_sem_diag(EDG_SEM_INIT_VARIABLES, "cppcoreguidelines-init-variables",
+                    (uint32_t)lvline, lvcol, msg, lvname);
+    }
+
+    /* bugprone-unused-local-non-trivial-variable */
+    if ((lvt->kind == tk_class || lvt->kind == tk_struct) &&
+        !is_trivially_copyable_type(lvt) &&
+        !lv->source_corresp.maybe_unused &&
+        !lv->used && !lv->address_taken &&
+        lvname && lvname[0]) {
+      char msg[512];
+      snprintf(msg, sizeof(msg), "unused local non-trivial variable '%s'", lvname);
+      push_sem_diag(EDG_SEM_UNUSED_LOCAL_NON_TRIVIAL,
+                    "bugprone-unused-local-non-trivial-variable",
+                    (uint32_t)lvline, lvcol, msg, lvname);
+    }
+
+    /* misc-const-correctness: initialized scalar local that is used, never mutated */
+    if (lv->init_kind != initk_none && lv->used && !lv->address_taken &&
+        !mutated_vars.count(lv) &&
+        (lvt->kind == tk_integer || lvt->kind == tk_float) &&
+        (f_get_type_qualifiers(lv->type, TRUE) & TQ_CONST) == 0 &&
+        lvname && lvname[0]) {
+      char msg[512];
+      snprintf(msg, sizeof(msg),
+               "variable '%s' of type can be declared 'const'", lvname);
+      push_sem_diag(EDG_SEM_CONST_CORRECTNESS, "misc-const-correctness",
+                    (uint32_t)lvline, lvcol, msg, lvname);
+    }
+  }
 }
 
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
@@ -1056,16 +1304,31 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                       rname);
       }
 
-      /* Walk statements & expressions first so g_body_uses_this / g_body_mutates_this are exact */
+      /* Walk statements & expressions first so g_body_uses_this / g_body_mutates_this / g_mutated_vars are exact */
       g_body_uses_this = FALSE;
       g_body_mutates_this = FALSE;
+      g_curr_owner_class = owner;
+      g_curr_routine = rout;
+      std::unordered_set<const void *> mutated_vars;
+      std::vector<a_variable_ptr> local_vars;
+      g_mutated_vars = &mutated_vars;
+      g_local_vars = &local_vars;
       if (fscope->assoc_block != NULL) {
         tidy_check_stmt(fscope->assoc_block);
       }
+      g_local_vars = NULL;
+      g_mutated_vars = NULL;
+      g_curr_owner_class = NULL;
+      g_curr_routine = NULL;
 
-      /* readability-convert-member-functions-to-static */
-      if (owner != NULL && !g_body_uses_this &&
-          !rout->is_virtual && rout->storage_class != sc_static &&
+      /* Check local variables collected from stmk_decl statements */
+      tidy_check_local_var_list(local_vars, mutated_vars);
+
+      /* readability-convert-member-functions-to-static / make-member-function-const */
+      a_boolean is_nonstatic_member = (owner != NULL && extra != NULL && extra->this_class != NULL &&
+                                       rout->storage_class != sc_static);
+      if (is_nonstatic_member && !g_body_uses_this &&
+          !rout->is_virtual &&
           rout->special_kind == sfk_none && rname && rname[0] &&
           !is_empty_block_body(fscope->assoc_block)) {
         char msg[512];
@@ -1073,10 +1336,10 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         push_sem_diag(EDG_SEM_CONVERT_TO_STATIC,
                       "readability-convert-member-functions-to-static",
                       (uint32_t)line, col, msg, rname);
-      } else if (owner != NULL && g_body_uses_this && !g_body_mutates_this &&
-                 !rout->is_virtual && rout->storage_class != sc_static &&
+      } else if (is_nonstatic_member && g_body_uses_this && !g_body_mutates_this &&
+                 !rout->is_virtual &&
                  rout->special_kind == sfk_none && rname && rname[0] &&
-                 extra != NULL && (extra->qualifiers & TQ_CONST) == 0 &&
+                 (extra->qualifiers & TQ_CONST) == 0 &&
                  !is_empty_block_body(fscope->assoc_block)) {
         /* readability-make-member-function-const */
         char msg[512];
@@ -1292,6 +1555,26 @@ static void tidy_check_scope(a_scope_ptr scope) {
       snprintf(msg, sizeof(msg), "using decl '%s' is unused", uname ? uname : "<entity>");
       push_sem_diag(EDG_SEM_UNUSED_USING_DECLS, "misc-unused-using-decls",
                     (uint32_t)uline, (uint32_t)ud->position.column, msg, uname);
+    }
+  }
+  /* cppcoreguidelines-avoid-non-const-global-variables */
+  if (scope->kind == sck_file || scope->kind == sck_namespace) {
+    for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
+      if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
+      if (gv->type == NULL) continue;
+      a_type_qualifier_set gq = f_get_type_qualifiers(gv->type, /*top_level=*/TRUE);
+      if ((gq & TQ_CONST) != 0) continue;
+      a_line_number gline = 0;
+      if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
+      const char *gname = tidy_name(&gv->source_corresp);
+      char msg[512];
+      snprintf(msg, sizeof(msg),
+               "variable '%s' is non-const and globally accessible, consider making it const",
+               gname ? gname : "<unnamed>");
+      push_sem_diag(EDG_SEM_NON_CONST_GLOBAL,
+                    "cppcoreguidelines-avoid-non-const-global-variables",
+                    (uint32_t)gline, (uint32_t)gv->source_corresp.decl_position.column,
+                    msg, gname);
     }
   }
   for (a_namespace_ptr ns = scope->namespaces; ns != NULL; ns = ns->next) {

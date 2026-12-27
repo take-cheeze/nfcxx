@@ -273,7 +273,7 @@ assert_not_contains "explicit-ctor 3-arg ctor clean" "$out" "tier2.cc:35:"
 assert_contains "const-return-type const int" "$out" "tier2.cc:39:"
 assert_not_contains "const-return-type const int* clean" "$out" "tier2.cc:40:"
 assert_contains "const-return-type int* const" "$out" "tier2.cc:41:"
-assert_not_contains "const-return-type const int& clean" "$out" "tier2.cc:42:"
+assert_not_contains "const-return-type const int& clean" "$out" "tier2.cc:42:.*readability-const-return-type"
 # misc-unused-parameters
 assert_contains "unused-parameters unused_x" "$out" "parameter 'unused_x' is unused [misc-unused-parameters]"
 assert_not_contains "unused-parameters used clean" "$out" "parameter 'used' is unused"
@@ -674,6 +674,170 @@ assert_contains "bugprone-implicit-widening-of-multiplication-result" "$out_w2t2
 assert_contains "bugprone-signed-char-misuse" "$out_w2t2" "[bugprone-signed-char-misuse]"
 assert_contains "bugprone-bool-pointer-implicit-conversion" "$out_w2t2" "[bugprone-bool-pointer-implicit-conversion]"
 assert_contains "bugprone-infinite-loop" "$out_w2t2" "[bugprone-infinite-loop]"
+
+echo "=== 14. Wave 3 Tier 1 checks + --fix ==="
+cat > "$TMP/wave3_t1.cpp" <<'EOF'
+#include "impl.cpp"
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#define MULTI_STMT(x) x = 1; x = 2;
+
+class _ReservedName {
+  DISALLOW_COPY_AND_ASSIGN(_ReservedName);
+};
+
+void wave3_fn(int a, int b, int c, double d, char *dst, const char *src,
+              std::vector<int> &v, std::string &s, void *vp) {
+  pthread_kill(0, SIGKILL);
+  int *ip = static_cast<int *>(static_cast<void *>(vp));
+  (void)ip;
+  if (a < b < c) {}
+  v.erase(std::remove(v.begin(), v.end(), 1));
+  int rounded = static_cast<int>(d + 0.5);
+  (void)rounded;
+  auto lam = []() { return __func__; };
+  (void)lam;
+  memcpy(dst, src, strlen(src));
+  if (pthread_mutex_lock(nullptr) < 0) {}
+  v.empty();
+  if (strcmp(dst, src)) {}
+  do {
+    continue;
+  } while (0);
+  std::runtime_error("forgot throw");
+
+  auto bound = std::bind(lam);
+  std::auto_ptr<int> ap;
+  std::random_shuffle(v.begin(), v.end());
+  bool same = std::is_same<int, int>::value;
+  (void)bound; (void)ap; (void)same;
+
+  int *dp = &v[0];
+  (void)dp;
+  if (a and b) {}
+  std::string empty_s = "";
+  (void)empty_s;
+  if (a < b) a = b;
+  auto pos = s.find("x");
+  (void)pos;
+  std::cout << "hi" << std::endl;
+  assert(false);
+}
+EOF
+out_w3t1="$("$BIN" --fast "$TMP/wave3_t1.cpp")"
+assert_contains "bugprone-suspicious-include" "$out_w3t1" "[bugprone-suspicious-include]"
+assert_contains "bugprone-multiple-statement-macro" "$out_w3t1" "[bugprone-multiple-statement-macro]"
+assert_contains "bugprone-reserved-identifier" "$out_w3t1" "[bugprone-reserved-identifier]"
+assert_contains "modernize-replace-disallow-copy-and-assign-macro" "$out_w3t1" "[modernize-replace-disallow-copy-and-assign-macro]"
+assert_contains "bugprone-bad-signal-to-kill-thread" "$out_w3t1" "[bugprone-bad-signal-to-kill-thread]"
+assert_contains "bugprone-casting-through-void" "$out_w3t1" "[bugprone-casting-through-void]"
+assert_contains "bugprone-chained-comparison" "$out_w3t1" "[bugprone-chained-comparison]"
+assert_contains "bugprone-inaccurate-erase" "$out_w3t1" "[bugprone-inaccurate-erase]"
+assert_contains "bugprone-incorrect-roundings" "$out_w3t1" "[bugprone-incorrect-roundings]"
+assert_contains "bugprone-lambda-function-name" "$out_w3t1" "[bugprone-lambda-function-name]"
+assert_contains "bugprone-not-null-terminated-result" "$out_w3t1" "[bugprone-not-null-terminated-result]"
+assert_contains "bugprone-posix-return" "$out_w3t1" "[bugprone-posix-return]"
+assert_contains "bugprone-standalone-empty" "$out_w3t1" "[bugprone-standalone-empty]"
+assert_contains "bugprone-suspicious-string-compare" "$out_w3t1" "[bugprone-suspicious-string-compare]"
+assert_contains "bugprone-terminating-continue" "$out_w3t1" "[bugprone-terminating-continue]"
+assert_contains "bugprone-throw-keyword-missing" "$out_w3t1" "[bugprone-throw-keyword-missing]"
+assert_contains "modernize-avoid-bind" "$out_w3t1" "[modernize-avoid-bind]"
+assert_contains "modernize-replace-auto-ptr" "$out_w3t1" "[modernize-replace-auto-ptr]"
+assert_contains "modernize-replace-random-shuffle" "$out_w3t1" "[modernize-replace-random-shuffle]"
+assert_contains "modernize-type-traits" "$out_w3t1" "[modernize-type-traits]"
+assert_contains "readability-container-data-pointer" "$out_w3t1" "[readability-container-data-pointer]"
+assert_contains "readability-operators-representation" "$out_w3t1" "[readability-operators-representation]"
+assert_contains "readability-redundant-string-init" "$out_w3t1" "[readability-redundant-string-init]"
+assert_contains "readability-use-std-min-max" "$out_w3t1" "[readability-use-std-min-max]"
+assert_contains "performance-faster-string-find" "$out_w3t1" "[performance-faster-string-find]"
+assert_contains "performance-avoid-endl" "$out_w3t1" "[performance-avoid-endl]"
+assert_contains "misc-static-assert" "$out_w3t1" "[misc-static-assert]"
+
+# Wave 3 header check: bugprone-dynamic-static-initializers
+cat > "$TMP/wave3_hdr.hpp" <<'EOF'
+inline int get_s() {
+  static int counter = 0;
+  return counter;
+}
+EOF
+out_w3h="$("$BIN" --fast "$TMP/wave3_hdr.hpp")"
+assert_contains "bugprone-dynamic-static-initializers" "$out_w3h" "[bugprone-dynamic-static-initializers]"
+
+# Wave 3 --fix (auto_ptr, container-data-pointer, faster-string-find, avoid-endl)
+cat > "$TMP/wave3_fix.cpp" <<'EOF'
+void f(auto &v, auto &s, auto &os) {
+  std::auto_ptr<int> p;
+  int *d = &v[0];
+  auto idx = s.find("z");
+  os << idx << std::endl;
+}
+EOF
+"$BIN" --fast --checks='-*,modernize-replace-auto-ptr,readability-container-data-pointer,performance-faster-string-find,performance-avoid-endl' --fix "$TMP/wave3_fix.cpp" >/dev/null
+w3_fixed="$(cat "$TMP/wave3_fix.cpp")"
+assert_contains "--fix auto_ptr -> unique_ptr" "$w3_fixed" "std::unique_ptr<int> p;"
+assert_contains "--fix &v[0] -> v.data()" "$w3_fixed" "int *d = v.data();"
+assert_contains "--fix find(\"z\") -> find('z')" "$w3_fixed" "s.find('z')"
+assert_contains "--fix std::endl -> '\\n'" "$w3_fixed" "os << idx << '\\n';"
+
+echo "=== 15. Wave 3 Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/wave3_t2.cpp" <<'EOF'
+#include <string>
+
+int g_mutable_global = 0;
+
+struct Pair {
+  int a, b;
+  Pair(int x, int y) : a(x), b(y) {}
+  Pair() { Pair(0, 0); }
+  static int sfn() { return 1; }
+};
+
+Pair make_pair_val(int x, int y) {
+  return Pair(x, y);
+}
+
+const std::string &bad_ref_ret(const std::string &in) {
+  return in;
+}
+
+const std::string &get_global_str();
+
+void wave3_sem(Pair p) {
+  int uninit_x;
+  (void)uninit_x;
+  int could_be_const = 5;
+  int res = could_be_const + 1;
+  (void)res;
+  std::string unused_str("hi");
+  std::string copy_from_ref = get_global_str();
+  (void)copy_from_ref;
+  std::string s;
+  int code = 65;
+  s = code;
+  int v = p.sfn();
+  (void)v;
+}
+EOF
+out_w3t2="$("$BIN" --semantic "$TMP/wave3_t2.cpp")"
+assert_contains "cppcoreguidelines-avoid-non-const-global-variables" "$out_w3t2" "[cppcoreguidelines-avoid-non-const-global-variables]"
+assert_contains "bugprone-undelegated-constructor" "$out_w3t2" "[bugprone-undelegated-constructor]"
+assert_contains "modernize-return-braced-init-list" "$out_w3t2" "[modernize-return-braced-init-list]"
+assert_contains "bugprone-return-const-ref-from-parameter" "$out_w3t2" "[bugprone-return-const-ref-from-parameter]"
+assert_contains "cppcoreguidelines-init-variables" "$out_w3t2" "[cppcoreguidelines-init-variables]"
+assert_contains "misc-const-correctness" "$out_w3t2" "[misc-const-correctness]"
+assert_contains "bugprone-unused-local-non-trivial-variable" "$out_w3t2" "[bugprone-unused-local-non-trivial-variable]"
+assert_contains "performance-unnecessary-copy-initialization" "$out_w3t2" "[performance-unnecessary-copy-initialization]"
+assert_contains "bugprone-string-integer-assignment" "$out_w3t2" "[bugprone-string-integer-assignment]"
+assert_contains "readability-static-accessed-through-instance" "$out_w3t2" "[readability-static-accessed-through-instance]"
 
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"

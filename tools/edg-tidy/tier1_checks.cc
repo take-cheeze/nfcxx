@@ -1658,6 +1658,480 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   }
 }
 
+void check_wave3_rules(const SourceBuffer &buf,
+                       const std::vector<Tok> &toks,
+                       const std::vector<MacroDef> &macros,
+                       const std::vector<IncludeDir> &includes,
+                       bool is_cpp,
+                       const CheckFilter &filter,
+                       std::vector<Diagnostic> &out) {
+  /* 1. bugprone-suspicious-include: `#include "foo.cpp"` / `.c` / `.cc` */
+  if (filter.is_enabled("bugprone-suspicious-include")) {
+    for (const auto &inc : includes) {
+      const std::string &h = inc.header;
+      auto ends = [&](const char *s) {
+        size_t sl = std::strlen(s);
+        return h.size() > sl + 1 && h.compare(h.size() - sl - 1, sl, s) == 0;
+      };
+      if (ends(".c") || ends(".cc") || ends(".cpp") || ends(".cxx") || ends(".c++")) {
+        out.push_back({buf.path, inc.line, inc.col, "bugprone-suspicious-include",
+                       "suspicious #include of file with source extension " + h, {}, false});
+      }
+    }
+  }
+
+  /* 2. bugprone-multiple-statement-macro: `#define M(...) a; b;` not wrapped in `do { ... } while (0)` */
+  if (filter.is_enabled("bugprone-multiple-statement-macro")) {
+    for (const auto &m : macros) {
+      if (m.body.empty()) continue;
+      if (m.body[0].is_id("do") || m.body[0].kind == EDG_TOK_LBRACE) continue;
+      int bd = 0;
+      int top_semis = 0;
+      for (const auto &bt : m.body) {
+        if (bt.kind == EDG_TOK_LBRACE || bt.kind == EDG_TOK_LPAREN) ++bd;
+        else if ((bt.kind == EDG_TOK_RBRACE || bt.kind == EDG_TOK_RPAREN) && bd > 0) --bd;
+        else if (bd == 0 && bt.kind == EDG_TOK_SEMI) ++top_semis;
+      }
+      if (top_semis >= 2 || (top_semis == 1 && m.body.back().kind != EDG_TOK_SEMI)) {
+        out.push_back({buf.path, m.line, 1, "bugprone-multiple-statement-macro",
+                       "multiple statement macro '" + m.name + "' used without do { ... } while (0) wrapper",
+                       {}, false});
+      }
+    }
+  }
+
+  const bool do_bad_sig = filter.is_enabled("bugprone-bad-signal-to-kill-thread");
+  const bool do_cast_void = is_cpp && filter.is_enabled("bugprone-casting-through-void");
+  const bool do_chained = filter.is_enabled("bugprone-chained-comparison");
+  const bool do_dyn_stat = is_header_path(buf.path) && filter.is_enabled("bugprone-dynamic-static-initializers");
+  const bool do_inacc_erase = is_cpp && filter.is_enabled("bugprone-inaccurate-erase");
+  const bool do_inc_round = filter.is_enabled("bugprone-incorrect-roundings");
+  const bool do_lambda_fn = is_cpp && filter.is_enabled("bugprone-lambda-function-name");
+  const bool do_not_null = filter.is_enabled("bugprone-not-null-terminated-result");
+  const bool do_posix_ret = filter.is_enabled("bugprone-posix-return");
+  const bool do_reserved = filter.is_enabled("bugprone-reserved-identifier");
+  const bool do_stand_empty = is_cpp && filter.is_enabled("bugprone-standalone-empty");
+  const bool do_susp_strcmp = filter.is_enabled("bugprone-suspicious-string-compare");
+  const bool do_term_cont = filter.is_enabled("bugprone-terminating-continue");
+  const bool do_throw_miss = is_cpp && filter.is_enabled("bugprone-throw-keyword-missing");
+  const bool do_avoid_bind = is_cpp && filter.is_enabled("modernize-avoid-bind");
+  const bool do_auto_ptr = is_cpp && filter.is_enabled("modernize-replace-auto-ptr");
+  const bool do_disallow = is_cpp && filter.is_enabled("modernize-replace-disallow-copy-and-assign-macro");
+  const bool do_rand_shuf = is_cpp && filter.is_enabled("modernize-replace-random-shuffle");
+  const bool do_type_traits = is_cpp && filter.is_enabled("modernize-type-traits");
+  const bool do_data_ptr = is_cpp && filter.is_enabled("readability-container-data-pointer");
+  const bool do_op_repr = is_cpp && filter.is_enabled("readability-operators-representation");
+  const bool do_red_str_init = is_cpp && filter.is_enabled("readability-redundant-string-init");
+  const bool do_std_minmax = is_cpp && filter.is_enabled("readability-use-std-min-max");
+  const bool do_fast_find = is_cpp && filter.is_enabled("performance-faster-string-find");
+  const bool do_avoid_endl = is_cpp && filter.is_enabled("performance-avoid-endl");
+  const bool do_stat_assert = is_cpp && filter.is_enabled("misc-static-assert");
+
+  const size_t n = toks.size();
+  int brace_depth = 0;
+  int lambda_depth = 0;
+  std::vector<bool> is_lambda_brace;
+  bool next_brace_is_lambda = false;
+  std::unordered_set<std::string> reported_reserved;
+
+  auto is_rel_op = [](int k) {
+    return k == EDG_TOK_LT || k == EDG_TOK_GT || k == EDG_TOK_LE || k == EDG_TOK_GE;
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    const Tok &t = toks[i];
+
+    /* Detect lambda `[...] (...) {` */
+    if (t.kind == EDG_TOK_LBRACKET &&
+        (i == 0 || toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].kind == EDG_TOK_LPAREN ||
+         toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].is_id("return"))) {
+      size_t rb = find_matching(toks, i);
+      if (rb != std::string::npos && rb + 1 < n) {
+        size_t after = rb + 1;
+        if (toks[after].kind == EDG_TOK_LPAREN) {
+          size_t rp = find_matching(toks, after);
+          if (rp != std::string::npos) after = rp + 1;
+        }
+        while (after < n && (toks[after].is_id("mutable") || toks[after].is_id("noexcept") ||
+                             toks[after].is_id("constexpr"))) {
+          ++after;
+        }
+        if (after < n && toks[after].kind == EDG_TOK_LBRACE) {
+          next_brace_is_lambda = true;
+        }
+      }
+    }
+    if (t.kind == EDG_TOK_LBRACE) {
+      ++brace_depth;
+      is_lambda_brace.push_back(next_brace_is_lambda);
+      if (next_brace_is_lambda) ++lambda_depth;
+      next_brace_is_lambda = false;
+    } else if (t.kind == EDG_TOK_RBRACE) {
+      if (brace_depth > 0) --brace_depth;
+      if (!is_lambda_brace.empty()) {
+        if (is_lambda_brace.back() && lambda_depth > 0) --lambda_depth;
+        is_lambda_brace.pop_back();
+      }
+    }
+
+    /* 3. bugprone-bad-signal-to-kill-thread: `pthread_kill(t, SIGKILL)` */
+    if (do_bad_sig && t.is_id("pthread_kill") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].is_id("SIGKILL") || toks[k].is_id("SIGSTOP")) {
+            out.push_back({buf.path, t.line, t.col, "bugprone-bad-signal-to-kill-thread",
+                           "thread should not be terminated by raising the 'SIGKILL' signal",
+                           {}, false});
+            break;
+          }
+        }
+      }
+    }
+
+    /* 4. bugprone-casting-through-void: `static_cast<T*>(static_cast<void*>(...))` */
+    if (do_cast_void && t.is_id("static_cast") && i + 3 < n && toks[i + 1].kind == EDG_TOK_LT) {
+      size_t j = i + 2;
+      int ad = 1;
+      while (j < n && ad > 0) {
+        if (toks[j].kind == EDG_TOK_LT) ++ad;
+        else if (toks[j].kind == EDG_TOK_GT) --ad;
+        ++j;
+      }
+      if (j + 5 < n && toks[j].kind == EDG_TOK_LPAREN && toks[j + 1].is_id("static_cast") &&
+          toks[j + 2].kind == EDG_TOK_LT && toks[j + 3].is_id("void") &&
+          toks[j + 4].kind == EDG_TOK_STAR) {
+        out.push_back({buf.path, t.line, t.col, "bugprone-casting-through-void",
+                       "do not cast to 'void *' and then back to a pointer type; use 'reinterpret_cast' instead",
+                       {}, false});
+      }
+    }
+
+    /* 5. bugprone-chained-comparison: `a < b < c` */
+    if (do_chained && is_rel_op(t.kind) && i > 0 && i + 3 < n &&
+        (toks[i - 1].kind == EDG_TOK_IDENTIFIER || toks[i - 1].kind == EDG_TOK_NUMBER) &&
+        (toks[i + 1].kind == EDG_TOK_IDENTIFIER || toks[i + 1].kind == EDG_TOK_NUMBER) &&
+        is_rel_op(toks[i + 2].kind) &&
+        (toks[i + 3].kind == EDG_TOK_IDENTIFIER || toks[i + 3].kind == EDG_TOK_NUMBER)) {
+      out.push_back({buf.path, toks[i + 2].line, toks[i + 2].col, "bugprone-chained-comparison",
+                     "chained comparison may generate unintended results; use '&&' to combine comparisons",
+                     {}, false});
+    }
+
+    /* 6. bugprone-dynamic-static-initializers: `static` local var in header */
+    if (do_dyn_stat && brace_depth > 0 && t.is_id("static") && i + 2 < n &&
+        !toks[i + 1].is_id("constexpr") && !toks[i + 1].is_id("assert")) {
+      out.push_back({buf.path, t.line, t.col, "bugprone-dynamic-static-initializers",
+                     "static variable in header file may cause thread-safety or ODR issues",
+                     {}, false});
+    }
+
+    /* 7. bugprone-inaccurate-erase: `.erase(std::remove(...))` with 1 arg */
+    if (do_inacc_erase && t.is_id("erase") && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        int pd = 0;
+        bool has_top_comma = false;
+        bool has_remove = false;
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].kind == EDG_TOK_LPAREN) ++pd;
+          else if (toks[k].kind == EDG_TOK_RPAREN && pd > 0) --pd;
+          else if (pd == 0 && toks[k].kind == EDG_TOK_COMMA) has_top_comma = true;
+          if (pd == 0 && (toks[k].is_id("remove") || toks[k].is_id("remove_if") || toks[k].is_id("unique"))) {
+            has_remove = true;
+          }
+        }
+        if (has_remove && !has_top_comma) {
+          out.push_back({buf.path, t.line, t.col, "bugprone-inaccurate-erase",
+                         "this call will remove at most one item even when multiple items should be removed",
+                         {}, false});
+        }
+      }
+    }
+
+    /* 8. bugprone-incorrect-roundings: `static_cast<int>(x + 0.5)` or `(int)(x + 0.5)` */
+    if (do_inc_round && t.kind == EDG_TOK_PLUS && i + 1 < n &&
+        toks[i + 1].kind == EDG_TOK_NUMBER &&
+        (toks[i + 1].text == "0.5" || toks[i + 1].text == "0.5f" || toks[i + 1].text == "0.5F") &&
+        i >= 4) {
+      bool in_int_cast = false;
+      for (size_t back = i; back > 0 && back + 8 > i; --back) {
+        if (toks[back - 1].is_id("int") || toks[back - 1].is_id("long")) {
+          in_int_cast = true;
+          break;
+        }
+      }
+      if (in_int_cast) {
+        out.push_back({buf.path, t.line, t.col, "bugprone-incorrect-roundings",
+                       "casting (double + 0.5) to integer leads to incorrect rounding; consider using lround (#include <cmath>) instead",
+                       {}, false});
+      }
+    }
+
+    /* 9. bugprone-lambda-function-name: `__func__` inside lambda */
+    if (do_lambda_fn && lambda_depth > 0 &&
+        (t.is_id("__func__") || t.is_id("__FUNCTION__") || t.is_id("__PRETTY_FUNCTION__"))) {
+      out.push_back({buf.path, t.line, t.col, "bugprone-lambda-function-name",
+                     "inside a lambda, '" + t.text + "' expands to the name of the function call operator; consider capturing the name of the enclosing function explicitly",
+                     {}, false});
+    }
+
+    /* 10. bugprone-not-null-terminated-result: `memcpy(dst, src, strlen(src))` */
+    if (do_not_null && (t.is_id("memcpy") || t.is_id("strncpy")) && i + 1 < n &&
+        toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        for (size_t k = i + 2; k + 2 < rp; ++k) {
+          if (toks[k].is_id("strlen") && toks[k + 1].kind == EDG_TOK_LPAREN) {
+            size_t srp = find_matching(toks, k + 1);
+            if (srp != std::string::npos && srp + 1 == rp) {
+              out.push_back({buf.path, t.line, t.col, "bugprone-not-null-terminated-result",
+                             "the result from calling '" + t.text + "' is not null-terminated",
+                             {}, false});
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    /* 11. bugprone-posix-return: `pthread_*(...) < 0` */
+    if (do_posix_ret && t.kind == EDG_TOK_IDENTIFIER &&
+        t.text.rfind("pthread_", 0) == 0 && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp + 2 < n &&
+          (toks[rp + 1].kind == EDG_TOK_LT || toks[rp + 1].kind == EDG_TOK_GE) &&
+          toks[rp + 2].kind == EDG_TOK_NUMBER && toks[rp + 2].text == "0") {
+        out.push_back({buf.path, t.line, t.col, "bugprone-posix-return",
+                       "the comparison always evaluates to false/true because POSIX functions return positive error codes, not negative values",
+                       {}, false});
+      }
+    }
+
+    /* 12. bugprone-reserved-identifier: declaration of `_Upper` or `__name` (excluding builtins) */
+    if (do_reserved && t.kind == EDG_TOK_IDENTIFIER && t.text.size() >= 2 && t.text[0] == '_' &&
+        (t.text[1] == '_' || (t.text[1] >= 'A' && t.text[1] <= 'Z')) &&
+        t.text.rfind("__builtin_", 0) != 0 && t.text != "__func__" &&
+        t.text != "__FUNCTION__" && t.text != "__PRETTY_FUNCTION__" &&
+        t.text != "__attribute__" && t.text != "__asm__" && t.text != "__restrict" &&
+        t.text != "__restrict__" && t.text != "__global__" && t.text != "__device__" &&
+        t.text != "__host__" && t.text != "__shared__" &&
+        i > 0 && (toks[i - 1].is_id("int") || toks[i - 1].is_id("void") ||
+                  toks[i - 1].is_id("class") || toks[i - 1].is_id("struct") ||
+                  toks[i - 1].is_id("double") || toks[i - 1].is_id("char")) &&
+        reported_reserved.insert(t.text).second) {
+      out.push_back({buf.path, t.line, t.col, "bugprone-reserved-identifier",
+                     "declaration uses identifier '" + t.text + "', which is a reserved identifier",
+                     {}, false});
+    }
+
+    /* 13. bugprone-standalone-empty: `v.empty();` as a standalone statement */
+    if (do_stand_empty && t.is_id("empty") && i >= 2 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 3 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
+        toks[i + 3].kind == EDG_TOK_SEMI &&
+        (i < 3 || toks[i - 3].kind == EDG_TOK_SEMI || toks[i - 3].kind == EDG_TOK_LBRACE ||
+         toks[i - 3].kind == EDG_TOK_RBRACE)) {
+      out.push_back({buf.path, t.line, t.col, "bugprone-standalone-empty",
+                     "ignoring the result of 'empty()', did you mean 'clear()'?", {}, false});
+    }
+
+    /* 14. bugprone-suspicious-string-compare: `if (strcmp(a, b))` without `== 0` / `!= 0` */
+    if (do_susp_strcmp && (t.is_id("strcmp") || t.is_id("strncmp") || t.is_id("strcasecmp")) &&
+        i >= 2 && toks[i - 1].kind == EDG_TOK_LPAREN && toks[i - 2].is_id("if") &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_RPAREN) {
+        out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-string-compare",
+                       "function '" + t.text + "' is called without explicitly comparing result",
+                       {}, false});
+      }
+    }
+
+    /* 15. bugprone-terminating-continue: `do { ... continue; ... } while (0)` */
+    if (do_term_cont && t.is_id("do") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LBRACE) {
+      size_t rb = find_matching(toks, i + 1);
+      if (rb != std::string::npos && rb + 4 < n && toks[rb + 1].is_id("while") &&
+          toks[rb + 2].kind == EDG_TOK_LPAREN &&
+          (toks[rb + 3].text == "0" || toks[rb + 3].is_id("false")) &&
+          toks[rb + 4].kind == EDG_TOK_RPAREN) {
+        for (size_t k = i + 2; k < rb; ++k) {
+          if (toks[k].is_id("continue")) {
+            out.push_back({buf.path, toks[k].line, toks[k].col, "bugprone-terminating-continue",
+                           "'continue' in loop with false condition is equivalent to 'break'",
+                           {}, false});
+            break;
+          }
+        }
+      }
+    }
+
+    /* 16. bugprone-throw-keyword-missing: `std::runtime_error("...");` without `throw` */
+    if (do_throw_miss &&
+        (t.is_id("runtime_error") || t.is_id("logic_error") || t.is_id("invalid_argument") ||
+         t.is_id("out_of_range") || t.is_id("domain_error") || t.is_id("overflow_error")) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t start = i;
+      if (start >= 2 && toks[start - 1].kind == EDG_TOK_COLON_COLON && toks[start - 2].is_id("std")) {
+        start -= 2;
+      }
+      if (start == 0 || toks[start - 1].kind == EDG_TOK_SEMI ||
+          toks[start - 1].kind == EDG_TOK_LBRACE || toks[start - 1].kind == EDG_TOK_RBRACE) {
+        out.push_back({buf.path, t.line, t.col, "bugprone-throw-keyword-missing",
+                       "suspicious exception object created but not thrown; did you mean 'throw " + t.text + "(...)'?",
+                       {}, false});
+      }
+    }
+
+    /* 17. modernize-avoid-bind: `std::bind(...)` */
+    if (do_avoid_bind && t.is_id("bind") && i >= 2 &&
+        toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      out.push_back({buf.path, t.line, t.col, "modernize-avoid-bind",
+                     "prefer a lambda to std::bind", {}, false});
+    }
+
+    /* 18. modernize-replace-auto-ptr: `std::auto_ptr` -> `std::unique_ptr` */
+    if (do_auto_ptr && t.is_id("auto_ptr")) {
+      out.push_back({buf.path, t.line, t.col, "modernize-replace-auto-ptr",
+                     "auto_ptr is deprecated, use unique_ptr instead",
+                     {{t.offset, t.len, "unique_ptr"}}, false});
+    }
+
+    /* 19. modernize-replace-disallow-copy-and-assign-macro */
+    if (do_disallow && t.is_id("DISALLOW_COPY_AND_ASSIGN")) {
+      out.push_back({buf.path, t.line, t.col, "modernize-replace-disallow-copy-and-assign-macro",
+                     "prefer deleting copy constructor and assignment operator over using macro 'DISALLOW_COPY_AND_ASSIGN'",
+                     {}, false});
+    }
+
+    /* 20. modernize-replace-random-shuffle: `std::random_shuffle(...)` */
+    if (do_rand_shuf && t.is_id("random_shuffle") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      out.push_back({buf.path, t.line, t.col, "modernize-replace-random-shuffle",
+                     "'std::random_shuffle' has been removed in C++17; use 'std::shuffle' instead",
+                     {}, false});
+    }
+
+    /* 21. modernize-type-traits: `std::is_...<...>::value` -> `_v` */
+    if (do_type_traits && t.kind == EDG_TOK_IDENTIFIER &&
+        (t.text.rfind("is_", 0) == 0 || t.text.rfind("has_", 0) == 0) &&
+        i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
+        i + 2 < n && toks[i + 1].kind == EDG_TOK_LT) {
+      size_t j = i + 2;
+      int ad = 1;
+      while (j < n && ad > 0) {
+        if (toks[j].kind == EDG_TOK_LT) ++ad;
+        else if (toks[j].kind == EDG_TOK_GT) --ad;
+        ++j;
+      }
+      if (j + 1 < n && toks[j].kind == EDG_TOK_COLON_COLON && toks[j + 1].is_id("value")) {
+        out.push_back({buf.path, t.line, t.col, "modernize-type-traits",
+                       "use c++17 style variable templates ('" + t.text + "_v')", {}, false});
+      }
+    }
+
+    /* 22. readability-container-data-pointer: `&v[0]` -> `v.data()` */
+    if (do_data_ptr && t.kind == EDG_TOK_AMP && i + 4 < n &&
+        toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_LBRACKET &&
+        toks[i + 3].kind == EDG_TOK_NUMBER && toks[i + 3].text == "0" &&
+        toks[i + 4].kind == EDG_TOK_RBRACKET &&
+        (i == 0 || toks[i - 1].kind == EDG_TOK_LPAREN || toks[i - 1].kind == EDG_TOK_COMMA ||
+         toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].is_id("return"))) {
+      size_t end_off = toks[i + 4].offset + toks[i + 4].len;
+      Diagnostic d{buf.path, t.line, t.col, "readability-container-data-pointer",
+                   "'data' should be used for accessing the data pointer instead of taking the address of the 0-th element",
+                   {}, false};
+      if (end_off > t.offset) {
+        d.fixes.push_back({t.offset, end_off - t.offset, toks[i + 1].text + ".data()"});
+      }
+      out.push_back(std::move(d));
+    }
+
+    /* 23. readability-operators-representation: `and`, `or`, `not`, `bitand`, `bitor`, `xor` */
+    if (do_op_repr && (t.is_id("and") || t.is_id("or") || t.is_id("not") ||
+                       t.is_id("bitand") || t.is_id("bitor") || t.is_id("xor") ||
+                       t.is_id("compl") || t.is_id("not_eq"))) {
+      out.push_back({buf.path, t.line, t.col, "readability-operators-representation",
+                     "alternative operator token '" + t.text + "' used; prefer symbolic operator",
+                     {}, false});
+    }
+
+    /* 24. readability-redundant-string-init: `std::string s = "";` or `std::string s("");` */
+    if (do_red_str_init && t.is_id("string") && i + 3 < n &&
+        toks[i + 1].kind == EDG_TOK_IDENTIFIER) {
+      if (toks[i + 2].kind == EDG_TOK_ASSIGN && toks[i + 3].kind == EDG_TOK_STRING &&
+          toks[i + 3].text == "\"\"") {
+        out.push_back({buf.path, toks[i + 1].line, toks[i + 1].col,
+                       "readability-redundant-string-init",
+                       "redundant string initialization", {}, false});
+      } else if (i + 4 < n && toks[i + 2].kind == EDG_TOK_LPAREN &&
+                 toks[i + 3].kind == EDG_TOK_STRING && toks[i + 3].text == "\"\"" &&
+                 toks[i + 4].kind == EDG_TOK_RPAREN) {
+        out.push_back({buf.path, toks[i + 1].line, toks[i + 1].col,
+                       "readability-redundant-string-init",
+                       "redundant string initialization", {}, false});
+      }
+    }
+
+    /* 25. readability-use-std-min-max: `if (a < b) a = b;` or `if (a > b) a = b;` */
+    if (do_std_minmax && t.is_id("if") && i + 8 < n &&
+        toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
+        (toks[i + 3].kind == EDG_TOK_LT || toks[i + 3].kind == EDG_TOK_GT) &&
+        toks[i + 4].kind == EDG_TOK_IDENTIFIER && toks[i + 5].kind == EDG_TOK_RPAREN) {
+      size_t body = i + 6;
+      if (toks[body].kind == EDG_TOK_LBRACE && body + 1 < n) ++body;
+      if (body + 3 < n && toks[body].text == toks[i + 2].text &&
+          toks[body + 1].kind == EDG_TOK_ASSIGN && toks[body + 2].text == toks[i + 4].text &&
+          toks[body + 3].kind == EDG_TOK_SEMI) {
+        out.push_back({buf.path, t.line, t.col, "readability-use-std-min-max",
+                       toks[i + 3].kind == EDG_TOK_LT ? "use 'std::max' instead of 'if'"
+                                                      : "use 'std::min' instead of 'if'",
+                       {}, false});
+      }
+    }
+
+    /* 26. performance-faster-string-find: `.find("x")` -> `.find('x')` */
+    if (do_fast_find &&
+        (t.is_id("find") || t.is_id("rfind") || t.is_id("find_first_of") ||
+         t.is_id("find_last_of") || t.is_id("find_first_not_of") || t.is_id("find_last_not_of")) &&
+        i > 0 && (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 3 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        toks[i + 2].kind == EDG_TOK_STRING && toks[i + 2].text.size() == 3 &&
+        toks[i + 2].text[0] == '"' && toks[i + 2].text[2] == '"' &&
+        toks[i + 2].text[1] != '\\' && toks[i + 2].text[1] != '\'') {
+      std::string repl = "'";
+      repl += toks[i + 2].text[1];
+      repl += "'";
+      out.push_back({buf.path, toks[i + 2].line, toks[i + 2].col,
+                     "performance-faster-string-find",
+                     "'find' called with a string literal consisting of a single character; consider using the more effective overload accepting a character",
+                     {{toks[i + 2].offset, toks[i + 2].len, repl}}, false});
+    }
+
+    /* 27. performance-avoid-endl: `<< std::endl` -> `<< '\n'` */
+    if (do_avoid_endl && t.is_id("endl") && i >= 3 &&
+        toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
+        toks[i - 3].kind == EDG_TOK_LT_LT) {
+      size_t start_off = toks[i - 2].offset;
+      size_t end_off = t.offset + t.len;
+      out.push_back({buf.path, toks[i - 2].line, toks[i - 2].col, "performance-avoid-endl",
+                     "do not use std::endl with iostreams; use '\\n' instead",
+                     {{start_off, end_off - start_off, "'\\n'"}}, false});
+    }
+
+    /* 28. misc-static-assert: `assert(0)` / `assert(false)` */
+    if (do_stat_assert && t.is_id("assert") && i + 3 < n &&
+        toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (toks[i + 2].text == "0" || toks[i + 2].is_id("false")) &&
+        toks[i + 3].kind == EDG_TOK_RPAREN) {
+      out.push_back({buf.path, t.line, t.col, "misc-static-assert",
+                     "found assert() that could be replaced by static_assert()", {}, false});
+    }
+  }
+}
+
 }  // namespace
 
 void run_tier1_checks(const SourceBuffer &buf,
@@ -1706,6 +2180,8 @@ void run_tier1_checks(const SourceBuffer &buf,
   if (do_redundant) check_redundant_expression(buf, code, out_diags);
   check_extra_token_rules(buf, code, is_cpp, filter, out_diags);
   check_wave2_token_rules(buf, code, is_cpp, filter, out_diags);
+  check_wave3_rules(buf, code, macros, includes, is_cpp, filter, out_diags);
 }
+
 
 }  // namespace edgtidy
