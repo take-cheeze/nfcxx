@@ -344,6 +344,46 @@ const std::vector<CheckInfo> &all_checks() {
       {"bugprone-unused-raii", 2, false, nullptr},
       {"readability-identifier-length", 2, false, nullptr},
       {"modernize-use-trailing-return-type", 2, false, nullptr},
+      /* Wave 8 */
+      {"bugprone-sizeof-container", 1, false, nullptr},
+      {"android-cloexec-accept", 1, false, nullptr},
+      {"android-cloexec-accept4", 1, false, nullptr},
+      {"android-cloexec-creat", 1, false, nullptr},
+      {"android-cloexec-dup", 1, false, nullptr},
+      {"android-cloexec-epoll-create", 1, false, nullptr},
+      {"android-cloexec-epoll-create1", 1, false, nullptr},
+      {"android-cloexec-fopen", 1, false, nullptr},
+      {"android-cloexec-inotify-init", 1, false, nullptr},
+      {"android-cloexec-inotify-init1", 1, false, nullptr},
+      {"android-cloexec-memfd-create", 1, false, nullptr},
+      {"android-cloexec-open", 1, false, nullptr},
+      {"android-cloexec-pipe", 1, false, nullptr},
+      {"android-cloexec-pipe2", 1, false, nullptr},
+      {"android-cloexec-socket", 1, false, nullptr},
+      {"fuchsia-virtual-inheritance", 1, false, nullptr},
+      {"fuchsia-overloaded-operator", 1, false, nullptr},
+      {"fuchsia-default-arguments-declarations", 1, false, nullptr},
+      {"bugprone-use-after-move", 1, false, nullptr},
+      {"readability-trivial-switch", 1, false, nullptr},
+      {"readability-inconsistent-declaration-parameter-name", 1, false, nullptr},
+      {"readability-function-cognitive-complexity", 1, false, nullptr},
+      {"bugprone-incorrect-enable-if", 1, false, nullptr},
+      {"cppcoreguidelines-no-suspend-with-lock", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-reference-coroutine-parameters", 1, false, nullptr},
+      {"modernize-use-ranges", 1, false, nullptr},
+      {"performance-trivially-destructible", 1, false, nullptr},
+      {"misc-anonymous-namespace-in-header", 1, false, nullptr},
+      {"misc-misleading-identifier", 1, false, nullptr},
+      {"bugprone-copy-constructor-mutates-argument", 1, false, nullptr},
+      {"bugprone-non-zero-enum-to-bool-conversion", 2, false, nullptr},
+      {"bugprone-undefined-memory-manipulation", 2, false, nullptr},
+      {"fuchsia-statically-constructed-objects", 2, false, nullptr},
+      {"bugprone-throwing-static-initialization", 2, false, nullptr},
+      {"cert-err58-cpp", 2, false, "bugprone-throwing-static-initialization"},
+      {"cert-oop58-cpp", 1, false, "bugprone-copy-constructor-mutates-argument"},
+      {"hicpp-invalid-access-moved", 1, false, "bugprone-use-after-move"},
+      {"fuchsia-multiple-inheritance", 2, false, "misc-multiple-inheritance"},
+      {"llvm-namespace-comment", 1, false, "google-readability-namespace-comments"},
   };
   return kChecks;
 }
@@ -382,7 +422,9 @@ void CheckFilter::add_rules(const std::string &glob_list) {
 
 /* Style checks that would drown a run that names no checks. */
 static bool is_opt_in(const std::string &name) {
-  return name == "readability-identifier-length" || name == "modernize-use-trailing-return-type";
+  return name == "readability-identifier-length" || name == "modernize-use-trailing-return-type" ||
+         name == "modernize-use-ranges" || /* C++20 only */
+         name.compare(0, 8, "fuchsia-") == 0 || name.compare(0, 8, "android-") == 0;
 }
 
 static bool renames(const std::string &name) {
@@ -392,7 +434,8 @@ static bool renames(const std::string &name) {
       "modernize-avoid-setjmp-longjmp", "bugprone-signed-bitwise", "bugprone-std-exception-baseclass",
       "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
       "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
-      "performance-prefer-single-char-overloads"};
+      "performance-prefer-single-char-overloads", "cert-err58-cpp", "cert-oop58-cpp",
+      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment"};
   for (const char *n : kNames) {
     if (name == n) return true;
   }

@@ -421,7 +421,8 @@ void run_tier2_checks(const SourceBuffer &buf,
       size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
       if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
     }
-    if (d.check == "misc-const-correctness" ||
+    if (d.check == "fuchsia-statically-constructed-objects" ||
+        d.check == "misc-const-correctness" ||
         d.check == "bugprone-derived-method-shadowing-base-method") {
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;

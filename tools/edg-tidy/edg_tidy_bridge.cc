@@ -818,6 +818,85 @@ static void tidy_check_unused_raii(a_statement_ptr s) {
   }
 }
 
+/* ---- Wave 8 ---- */
+
+static a_boolean tidy_enum_has_zero(a_type_ptr t) {
+  for (a_constant_ptr c = t->variant.integer.enum_info.constant_list; c != NULL; c = c->next) {
+    if (c->kind != ck_integer) return TRUE;
+    a_host_large_integer v = 0;
+    a_boolean err = FALSE;
+    conv_integer_value_to_host_large_integer(&c->variant.integer_value,
+                                             int_kind_is_signed[(int)c->type->variant.integer.int_kind], &v, &err);
+    if (!err && v == 0) return TRUE;
+  }
+  return FALSE;
+}
+
+/* bugprone-non-zero-enum-to-bool-conversion and undefined memory manipulation. */
+static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (ops == NULL) return;
+  if (op == eok_bool_cast || (op == eok_cast && expr->type != NULL &&
+                              skip_typerefs(expr->type)->kind == tk_integer &&
+                              skip_typerefs(expr->type)->variant.integer.bool_type)) {
+    an_expr_node_ptr in = tidy_as_written(ops);
+    a_type_ptr t = in && in->type ? skip_typerefs(in->type) : NULL;
+    if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type && !tidy_enum_has_zero(t)) {
+      const char *tn = tidy_name(&t->source_corresp);
+      char msg[256];
+      snprintf(msg, sizeof(msg),
+               "conversion of '%s' into 'bool' will always return 'true', enum doesn't have a zero-value enumerator",
+               tn ? tn : "?");
+      tidy_report(&ops->expr_range.start, "bugprone-non-zero-enum-to-bool-conversion", msg);
+    }
+  }
+  if (op != eok_call || ops->kind != enk_routine) return;
+  const char *fn = tidy_name(&ops->variant.routine.ptr->source_corresp);
+  if (fn == NULL) return;
+  const a_boolean copies = strcmp(fn, "memcpy") == 0 || strcmp(fn, "memmove") == 0;
+  if (!copies && strcmp(fn, "memset") != 0) return;
+  int index = 0;
+  for (an_expr_node_ptr a = ops->next; a != NULL && index < (copies ? 2 : 1); a = a->next, ++index) {
+    an_expr_node_ptr w = tidy_as_written(a);
+    a_type_ptr pt = w && w->type ? skip_typerefs(w->type) : NULL;
+    if (pt == NULL || pt->kind != tk_pointer) continue;
+    a_type_ptr obj = skip_typerefs(pt->variant.pointer.type);
+    if ((obj->kind != tk_class && obj->kind != tk_struct) || is_trivially_copyable_type(obj)) continue;
+    const char *tn = tidy_name(&obj->source_corresp);
+    const a_boolean is_const =
+        (f_get_type_qualifiers(pt->variant.pointer.type, TRUE) & TQ_CONST) != 0;
+    char msg[256];
+    snprintf(msg, sizeof(msg), "undefined behavior, %s object type '%s%s' is not TriviallyCopyable",
+             index == 0 ? "destination" : "source", is_const ? "const " : "", tn ? tn : "?");
+    tidy_report(&expr->expr_range.start, "bugprone-undefined-memory-manipulation", msg);
+  }
+}
+
+/* A namespace-scope object built by a constructor at run time. */
+static void tidy_check_static_object(a_variable_ptr v) {
+  if (v->compiler_generated || v->storage_class == sc_extern || v->is_constexpr) return;
+  a_type_ptr t = skip_typerefs(v->type);
+  if (t->kind != tk_class && t->kind != tk_struct) return;
+  if (v->init_kind != initk_dynamic || v->initializer.dynamic == NULL ||
+      v->initializer.dynamic->kind != dik_constructor) return;
+  a_routine_ptr ctor = v->initializer.dynamic->variant.constructor.ptr;
+  if (ctor == NULL || ctor->is_declared_constexpr) return;
+  a_source_position start = v->source_corresp.decl_position;
+  /* tier2_checks.cc moves this one to the start of the declaration. */
+  tidy_report(&start, "fuchsia-statically-constructed-objects",
+              "static objects are disallowed; if possible, use a constexpr constructor instead");
+  a_type_ptr ft = skip_typerefs(ctor->type);
+  if (!ctor->compiler_generated && ft->variant.routine.extra_info->exception_specification == NULL) {
+    const char *name = tidy_name(&v->source_corresp);
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+             "initialization of '%s' with static storage duration may throw an exception that cannot be caught",
+             name ? name : "?");
+    tidy_report(&start, "bugprone-throwing-static-initialization", msg);
+  }
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
 
@@ -863,6 +942,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     an_expr_node_ptr ops = expr->variant.operation.operands;
     tidy_check_wave6_operation(expr);
     tidy_check_wave7_operation(expr);
+    tidy_check_wave8_operation(expr);
 
     /* Cast-based semantic checks:
        - bugprone-narrowing-conversions
@@ -2302,6 +2382,9 @@ static void tidy_check_scope(a_scope_ptr scope) {
   }
   /* cppcoreguidelines-avoid-non-const-global-variables */
   if (scope->kind == sck_file || scope->kind == sck_namespace) {
+    for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
+      tidy_check_static_object(gv);
+    }
     for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
       if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
       if (gv->type == NULL) continue;

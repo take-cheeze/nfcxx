@@ -1435,5 +1435,164 @@ out_w7n=$("$BIN" --checks='-*,cert-env33-c' "$TMP/w7a.cpp" 2>&1 || true)
 assert_contains "a check keeps its own name when asked by it" "$out_w7n" "[cert-env33-c]"
 
 echo ""
+echo "=== 22. Wave 8 checks (positions taken from clang-tidy 23) ==="
+cat > "$TMP/w8a.cpp" <<'W8'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdlib.h>
+void fds(sockaddr *a, socklen_t *l, int *p) {
+  open("f", O_RDONLY);
+  openat(0, "f", O_RDONLY);
+  open64("f", O_RDONLY);
+  open("f", O_RDONLY | O_CLOEXEC);
+  fopen("f", "r");
+  fopen("f", "re");
+  socket(1, SOCK_STREAM, 0);
+  accept(0, a, l);
+  accept4(0, a, l, SOCK_NONBLOCK);
+  creat("f", 0);
+  dup(0);
+  epoll_create(1);
+  epoll_create1(0);
+  inotify_init();
+  inotify_init1(IN_NONBLOCK);
+  memfd_create("n", 0);
+  pipe(p);
+  pipe2(p, O_NONBLOCK);
+}
+namespace ns {
+int inner;
+}
+namespace other {
+int x;
+int y;
+int z;
+int w;
+int v;
+int u;
+int t;
+int s;
+int r;
+int q;
+int o;
+}
+W8
+out_w8a=$("$BIN" --semantic "--checks=-*,android-cloexec-accept,android-cloexec-creat,android-cloexec-dup,android-cloexec-epoll-create,android-cloexec-epoll-create1,android-cloexec-fopen,android-cloexec-inotify-init,android-cloexec-memfd-create,android-cloexec-open,android-cloexec-pipe,android-cloexec-pipe2,llvm-namespace-comment" "$TMP/w8a.cpp" -- -std=c++20 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "android-cloexec-open at a:10:21" "$(grep -F "w8a.cpp:10:21: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-open at a:11:26" "$(grep -F "w8a.cpp:11:26: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-open at a:12:23" "$(grep -F "w8a.cpp:12:23: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-fopen at a:14:14" "$(grep -F "w8a.cpp:14:14: " <<<"$out_w8a" | grep -F "[android-cloexec-fopen]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-accept at a:17:3" "$(grep -F "w8a.cpp:17:3: " <<<"$out_w8a" | grep -F "[android-cloexec-accept]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-creat at a:19:3" "$(grep -F "w8a.cpp:19:3: " <<<"$out_w8a" | grep -F "[android-cloexec-creat]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-dup at a:20:3" "$(grep -F "w8a.cpp:20:3: " <<<"$out_w8a" | grep -F "[android-cloexec-dup]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-epoll-create at a:21:3" "$(grep -F "w8a.cpp:21:3: " <<<"$out_w8a" | grep -F "[android-cloexec-epoll-create]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-epoll-create1 at a:22:18" "$(grep -F "w8a.cpp:22:18: " <<<"$out_w8a" | grep -F "[android-cloexec-epoll-create1]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-inotify-init at a:23:3" "$(grep -F "w8a.cpp:23:3: " <<<"$out_w8a" | grep -F "[android-cloexec-inotify-init]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-memfd-create at a:25:22" "$(grep -F "w8a.cpp:25:22: " <<<"$out_w8a" | grep -F "[android-cloexec-memfd-create]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-pipe at a:26:3" "$(grep -F "w8a.cpp:26:3: " <<<"$out_w8a" | grep -F "[android-cloexec-pipe]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-pipe2 at a:27:22" "$(grep -F "w8a.cpp:27:22: " <<<"$out_w8a" | grep -F "[android-cloexec-pipe2]" | head -1 | wc -l)" 1
+assert_eq "llvm-namespace-comment at a:31:1" "$(grep -F "w8a.cpp:31:1: " <<<"$out_w8a" | grep -F "[llvm-namespace-comment]" | head -1 | wc -l)" 1
+assert_eq "llvm-namespace-comment at a:44:1" "$(grep -F "w8a.cpp:44:1: " <<<"$out_w8a" | grep -F "[llvm-namespace-comment]" | head -1 | wc -l)" 1
+cat > "$TMP/w8b.cpp" <<'W8'
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include <algorithm>
+#include <cstring>
+#include <new>
+void take(std::string);
+void uam(std::string a, std::string b, std::string c, bool k) {
+  take(std::move(a));
+  a.size();
+  take(std::move(b));
+  b = "x";
+  b.size();
+  if (k) { take(std::move(c)); return; }
+  c.size();
+}
+struct Base { Base() {} Base(const Base &) {} };
+struct D : Base { D(const D &o) {} };
+struct Mut { int n; Mut(Mut &o) : n(o.n) { o.n = 0; } };
+struct Thr { Thr() {} Thr(const Thr &) noexcept(false) { throw 1; } };
+struct Glob { Glob() { throw 1; } };
+Glob g;
+enum E { A = 1, B = 2 };
+bool nz(E e) { return static_cast<bool>(e); }
+int szc(std::vector<int> v) { return sizeof(v); }
+struct NT { std::string s; };
+void um(NT *d, const NT *s) { memcpy(d, s, sizeof(NT)); memset(d, 0, sizeof(NT)); }
+template <class T, class = std::enable_if<true>> void eif(T) {}
+int trivial(int v) { switch (v) { case 0: return 1; default: return 0; } }
+void decl(int alpha, int beta);
+void decl(int first, int second) {}
+struct Pt { int x, y; };
+Pt pt = {1, 2};
+void rng(std::vector<int> &v) { std::sort(v.begin(), v.end()); std::find(v.begin(), v.end(), 1); }
+struct Dt { ~Dt(); int i; };
+Dt::~Dt() = default;
+template <class T> struct TV { virtual void f() {} };
+struct Op { Op operator+(const Op &) const { return *this; } };
+struct VI : virtual Base {};
+void dflt(int a = 1) {}
+void two(int *p, int *q) {}
+void mn() { two(new int, new int); }
+W8
+out_w8b=$("$BIN" --semantic "--checks=-*,bugprone-copy-constructor-mutates-argument,bugprone-incorrect-enable-if,bugprone-non-zero-enum-to-bool-conversion,bugprone-sizeof-container,bugprone-throwing-static-initialization,bugprone-undefined-memory-manipulation,bugprone-use-after-move,fuchsia-default-arguments-declarations,fuchsia-overloaded-operator,fuchsia-statically-constructed-objects,fuchsia-virtual-inheritance,modernize-use-ranges,performance-trivially-destructible,readability-inconsistent-declaration-parameter-name,readability-trivial-switch" "$TMP/w8b.cpp" -- -std=c++23 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "bugprone-use-after-move at b:11:3" "$(grep -F "w8b.cpp:11:3: " <<<"$out_w8b" | grep -F "[bugprone-use-after-move]" | head -1 | wc -l)" 1
+assert_eq "bugprone-copy-constructor-mutates-argument at b:20:44" "$(grep -F "w8b.cpp:20:44: " <<<"$out_w8b" | grep -F "[bugprone-copy-constructor-mutates-argument]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-statically-constructed-objects at b:23:1" "$(grep -F "w8b.cpp:23:1: " <<<"$out_w8b" | grep -F "[fuchsia-statically-constructed-objects]" | head -1 | wc -l)" 1
+assert_eq "bugprone-throwing-static-initialization at b:23:6" "$(grep -F "w8b.cpp:23:6: " <<<"$out_w8b" | grep -F "[bugprone-throwing-static-initialization]" | head -1 | wc -l)" 1
+assert_eq "bugprone-non-zero-enum-to-bool-conversion at b:25:41" "$(grep -F "w8b.cpp:25:41: " <<<"$out_w8b" | grep -F "[bugprone-non-zero-enum-to-bool-conversion]" | head -1 | wc -l)" 1
+assert_eq "bugprone-sizeof-container at b:26:38" "$(grep -F "w8b.cpp:26:38: " <<<"$out_w8b" | grep -F "[bugprone-sizeof-container]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:31" "$(grep -F "w8b.cpp:28:31: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:31" "$(grep -F "w8b.cpp:28:31: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:57" "$(grep -F "w8b.cpp:28:57: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-incorrect-enable-if at b:29:20" "$(grep -F "w8b.cpp:29:20: " <<<"$out_w8b" | grep -F "[bugprone-incorrect-enable-if]" | head -1 | wc -l)" 1
+assert_eq "readability-trivial-switch at b:30:22" "$(grep -F "w8b.cpp:30:22: " <<<"$out_w8b" | grep -F "[readability-trivial-switch]" | head -1 | wc -l)" 1
+assert_eq "readability-inconsistent-declaration-parameter-name at b:31:6" "$(grep -F "w8b.cpp:31:6: " <<<"$out_w8b" | grep -F "[readability-inconsistent-declaration-parameter-name]" | head -1 | wc -l)" 1
+assert_eq "modernize-use-ranges at b:35:33" "$(grep -F "w8b.cpp:35:33: " <<<"$out_w8b" | grep -F "[modernize-use-ranges]" | head -1 | wc -l)" 1
+assert_eq "modernize-use-ranges at b:35:64" "$(grep -F "w8b.cpp:35:64: " <<<"$out_w8b" | grep -F "[modernize-use-ranges]" | head -1 | wc -l)" 1
+assert_eq "performance-trivially-destructible at b:36:13" "$(grep -F "w8b.cpp:36:13: " <<<"$out_w8b" | grep -F "[performance-trivially-destructible]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-overloaded-operator at b:39:13" "$(grep -F "w8b.cpp:39:13: " <<<"$out_w8b" | grep -F "[fuchsia-overloaded-operator]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-virtual-inheritance at b:40:1" "$(grep -F "w8b.cpp:40:1: " <<<"$out_w8b" | grep -F "[fuchsia-virtual-inheritance]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-default-arguments-declarations at b:41:11" "$(grep -F "w8b.cpp:41:11: " <<<"$out_w8b" | grep -F "[fuchsia-default-arguments-declarations]" | head -1 | wc -l)" 1
+cat > "$TMP/w8c.cpp" <<'W8'
+#include <mutex>
+#include <condition_variable>
+#include <coroutine>
+#include <threads.h>
+int cc(int a, int b) {
+  int r = 0;
+  for (int i = 0; i < a; ++i) {
+    if (i && b) {
+      while (r < b) {
+        if (r) { if (a) { if (b) { r++; } else if (a > 1) { r--; } else { r = 0; } } }
+        switch (a) { case 1: break; default: break; }
+      }
+    }
+  }
+  if (a) { if (b) { if (r) { if (a > b) { r = 1; } } } }
+  return r;
+}
+void w(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_wait(c, m); } int k; while (r) { cnd_wait(c, m); } }
+void w2(std::condition_variable &cv, std::unique_lock<std::mutex> &l, int r) { if (r) { cv.wait(l); } }
+struct Task { struct promise_type { Task get_return_object() { return {}; } std::suspend_never initial_suspend() { return {}; } std::suspend_never final_suspend() noexcept { return {}; } void return_void() {} void unhandled_exception() {} }; };
+Task co(const int &x) { std::mutex m; std::lock_guard<std::mutex> g(m); co_await std::suspend_never{}; }
+W8
+out_w8c=$("$BIN" --semantic "--checks=-*,cppcoreguidelines-avoid-reference-coroutine-parameters,cppcoreguidelines-no-suspend-with-lock,readability-function-cognitive-complexity" "$TMP/w8c.cpp" -- -std=c++20 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "readability-function-cognitive-complexity at c:5:5" "$(grep -F "w8c.cpp:5:5: " <<<"$out_w8c" | grep -F "[readability-function-cognitive-complexity]" | head -1 | wc -l)" 1
+assert_eq "cppcoreguidelines-avoid-reference-coroutine-parameters at c:21:9" "$(grep -F "w8c.cpp:21:9: " <<<"$out_w8c" | grep -F "[cppcoreguidelines-avoid-reference-coroutine-parameters]" | head -1 | wc -l)" 1
+assert_eq "cppcoreguidelines-no-suspend-with-lock at c:21:73" "$(grep -F "w8c.cpp:21:73: " <<<"$out_w8c" | grep -F "[cppcoreguidelines-no-suspend-with-lock]" | head -1 | wc -l)" 1
+printf 'void f(int n) { for (int i = 0; i < n; i++) {} }\n' > "$TMP/w8n.cpp"
+out_w8n=$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/w8n.cpp" 2>&1 || true)
+assert_not_contains "a for initializer is no default argument" "$out_w8n" "[fuchsia-default-arguments-declarations]"
+
+echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

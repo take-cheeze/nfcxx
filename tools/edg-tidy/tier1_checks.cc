@@ -3376,8 +3376,10 @@ void check_wave5_rules(const SourceBuffer &buf,
       size_t j = i + 1;
       while (kind(j) == EDG_TOK_IDENTIFIER || kind(j) == EDG_TOK_COLON_COLON) name += toks[j++].text;
       size_t end = kind(j) == EDG_TOK_LBRACE ? find_matching(toks, j) : std::string::npos;
-      /* Upstream's google default: ShortNamespaceLines = 10. */
-      if (end != std::string::npos && toks[end].line - t.line + 1 > 10) {
+      /* Upstream's defaults: ShortNamespaceLines is 10 for google, 1 for llvm. */
+      const uint32_t short_lines =
+          filter.reported_name("google-readability-namespace-comments") == "llvm-namespace-comment" ? 1 : 10;
+      if (end != std::string::npos && toks[end].line - t.line + 1 > short_lines) {
         const Tok &close = toks[end];
         std::string rest(buf.line_text(close.line).substr(close.col));
         size_t p = rest.find_first_not_of(" \t");
@@ -3752,6 +3754,499 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   }
 }
 
+/* ---- Wave 8: Android, Fuchsia and function-body checks, from the tokens ---- */
+
+/* A function definition: its name, parameter list and body. */
+struct FunctionSpan {
+  size_t name, open, close, body, end;
+};
+
+static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &toks) {
+  static const std::unordered_set<std::string> kNot = {
+      "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
+      "alignof", "static_assert", "defined", "__attribute__", "alignas"};
+  std::vector<FunctionSpan> found;
+  const size_t n = toks.size(), npos = std::string::npos;
+  for (size_t i = 1; i < n; ++i) {
+    if (toks[i].kind != EDG_TOK_LPAREN || toks[i - 1].kind != EDG_TOK_IDENTIFIER ||
+        kNot.count(toks[i - 1].text)) {
+      continue;
+    }
+    const size_t close = find_matching(toks, i);
+    if (close == npos) continue;
+    /* Qualifiers, a trailing return type and member initializers. */
+    size_t j = close + 1;
+    bool inits = false;
+    for (; j < n; ++j) {
+      const std::string &t = toks[j].text;
+      if (toks[j].kind == EDG_TOK_LBRACE) {
+        /* `: member{x}` is not the body */
+        if (inits && toks[j - 1].kind == EDG_TOK_IDENTIFIER) {
+          j = find_matching(toks, j);
+          if (j == npos) break;
+          continue;
+        }
+        break;
+      }
+      if (toks[j].kind == EDG_TOK_LPAREN) {
+        j = find_matching(toks, j);
+        if (j == npos) break;
+        continue;
+      }
+      if (t == ":") inits = true;
+      else if (toks[j].kind == EDG_TOK_SEMI || toks[j].kind == EDG_TOK_RBRACE ||
+               toks[j].kind == EDG_TOK_ASSIGN || toks[j].kind == EDG_TOK_RPAREN ||
+               (!inits && toks[j].kind == EDG_TOK_COMMA)) {
+        j = npos;
+        break;
+      }
+    }
+    if (j == npos || j >= n) continue;
+    const size_t end = find_matching(toks, j);
+    if (end == npos) continue;
+    found.push_back({i - 1, i, close, j, end});
+    i = end; /* lambdas and local classes belong to this one */
+  }
+  return found;
+}
+
+/* The cognitive complexity of the tokens in (from, to). */
+static int cognitive_complexity(const std::vector<Tok> &toks, size_t from, size_t to) {
+  int total = 0;
+  std::vector<bool> braces{false}; /* true: the block nests */
+  int nesting = 0;
+  bool opens_nest = false;
+  std::string last_logical;
+  for (size_t i = from + 1; i < to; ++i) {
+    const std::string &t = toks[i].text;
+    const bool after_else = i > 0 && toks[i - 1].text == "else";
+    if (t == "if" || t == "for" || t == "while" || t == "switch" || t == "catch" || t == "do") {
+      const bool do_tail = t == "while" && i > 0 && toks[i - 1].kind == EDG_TOK_RBRACE &&
+                           i + 1 < to && toks[i + 1].kind == EDG_TOK_LPAREN &&
+                           find_matching(toks, i + 1) + 1 < toks.size() &&
+                           toks[find_matching(toks, i + 1) + 1].kind == EDG_TOK_SEMI;
+      if (do_tail) continue;
+      if (!(t == "if" && after_else)) total += 1 + nesting;
+      opens_nest = true;
+    } else if (t == "else") {
+      total += 1;
+      opens_nest = true;
+    } else if (t == "?") {
+      total += 1 + nesting;
+    } else if (t == "goto") {
+      total += 1;
+    } else if (t == "&&" || t == "||" || t == "and" || t == "or") {
+      if (t != last_logical) total += 1;
+      last_logical = t;
+    } else if (toks[i].kind == EDG_TOK_LBRACKET && i > 0 &&
+               (toks[i - 1].kind == EDG_TOK_LPAREN || toks[i - 1].kind == EDG_TOK_COMMA ||
+                toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].text == "return")) {
+      opens_nest = true; /* a lambda */
+    } else if (toks[i].kind == EDG_TOK_LBRACE) {
+      braces.push_back(opens_nest);
+      nesting += opens_nest;
+      opens_nest = false;
+      last_logical.clear();
+    } else if (toks[i].kind == EDG_TOK_RBRACE && braces.size() > 1) {
+      nesting -= braces.back();
+      braces.pop_back();
+    } else if (toks[i].kind == EDG_TOK_SEMI) {
+      last_logical.clear();
+    }
+  }
+  return total;
+}
+
+/* `alpha, int beta` -> {"alpha", "beta"}; empty where a parameter has no name. */
+static std::vector<std::string> parameter_names(const std::vector<Tok> &toks, size_t open,
+                                                size_t close) {
+  std::vector<std::string> names;
+  int depth = 0;
+  size_t start = open + 1;
+  for (size_t i = open + 1; i <= close; ++i) {
+    const std::string &t = toks[i].text;
+    if (t == "(" || t == "<" || t == "[" || t == "{") ++depth;
+    else if (i != close && (t == ")" || t == ">" || t == "]" || t == "}")) --depth;
+    if (i == close || (depth == 0 && t == ",")) {
+      size_t e = i;
+      for (size_t k = start; k < i; ++k) {
+        if (toks[k].text == "=") { e = k; break; }
+      }
+      const bool named = e >= start + 2 && toks[e - 1].kind == EDG_TOK_IDENTIFIER &&
+                         toks[e - 2].text != "::";
+      names.push_back(named ? toks[e - 1].text : std::string());
+      start = i + 1;
+    }
+  }
+  return names;
+}
+
+void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
+                       const CheckFilter &filter, std::vector<Diagnostic> &out) {
+  const bool do_vinherit = is_cpp && filter.is_enabled("fuchsia-virtual-inheritance");
+  const bool do_overload = is_cpp && filter.is_enabled("fuchsia-overloaded-operator");
+  const bool do_defaults = is_cpp && filter.is_enabled("fuchsia-default-arguments-declarations");
+  const bool do_moved = is_cpp && filter.is_enabled("bugprone-use-after-move");
+  const bool do_switch = filter.is_enabled("readability-trivial-switch");
+  const bool do_szcontainer = is_cpp && filter.is_enabled("bugprone-sizeof-container");
+  const bool do_names = filter.is_enabled("readability-inconsistent-declaration-parameter-name");
+  const bool do_complex = filter.is_enabled("readability-function-cognitive-complexity");
+  const bool do_enable_if = is_cpp && filter.is_enabled("bugprone-incorrect-enable-if");
+  const bool do_suspend = is_cpp && filter.is_enabled("cppcoreguidelines-no-suspend-with-lock");
+  const bool do_coref = is_cpp && filter.is_enabled("cppcoreguidelines-avoid-reference-coroutine-parameters");
+  const bool do_ranges = is_cpp && filter.is_enabled("modernize-use-ranges");
+  const bool do_trivial = is_cpp && filter.is_enabled("performance-trivially-destructible");
+  const bool do_anon = is_cpp && filter.is_enabled("misc-anonymous-namespace-in-header");
+  const bool do_bidi = filter.is_enabled("misc-misleading-identifier");
+  const bool do_mutates = is_cpp && filter.is_enabled("bugprone-copy-constructor-mutates-argument");
+
+  const size_t n = toks.size(), npos = std::string::npos;
+  const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
+  const auto id = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto report = [&](const Tok &t, const char *check, const std::string &msg) {
+    out.push_back({buf.path, t.line, t.col, check, msg, {}, false});
+  };
+
+  struct Cloexec { const char *fn, *check, *flag, *instead; };
+  static const Cloexec kCloexec[] = {
+      {"open", "open", "O_CLOEXEC", nullptr}, {"open64", "open", "O_CLOEXEC", nullptr},
+      {"openat", "open", "O_CLOEXEC", nullptr}, {"epoll_create1", "epoll-create1", "EPOLL_CLOEXEC", nullptr},
+      {"memfd_create", "memfd-create", "MFD_CLOEXEC", nullptr}, {"pipe2", "pipe2", "O_CLOEXEC", nullptr},
+      {"socket", "socket", "SOCK_CLOEXEC", nullptr}, {"accept4", "accept4", "SOCK_CLOEXEC", nullptr},
+      {"inotify_init1", "inotify-init1", "IN_CLOEXEC", nullptr},
+      {"fopen", "fopen", nullptr, "use 'fopen' mode 'e' to set O_CLOEXEC"},
+      {"accept", "accept", nullptr, "prefer accept4() to accept() because accept4() allows SOCK_CLOEXEC"},
+      {"creat", "creat", nullptr, "prefer open() to creat() because open() allows O_CLOEXEC"},
+      {"dup", "dup", nullptr, "prefer fcntl() to dup() because fcntl() allows F_DUPFD_CLOEXEC"},
+      {"epoll_create", "epoll-create", nullptr,
+       "prefer epoll_create() to epoll_create1() because epoll_create1() allows EPOLL_CLOEXEC"},
+      {"inotify_init", "inotify-init", nullptr,
+       "prefer inotify_init() to inotify_init1() because inotify_init1() allows IN_CLOEXEC"},
+      {"pipe", "pipe", nullptr,
+       "prefer pipe2() with O_CLOEXEC to avoid leaking file descriptors to child processes"}};
+
+  for (size_t i = 0; i < n; ++i) {
+    const Tok &t = toks[i];
+
+    /* A call, not a declaration or a member. */
+    if (t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN &&
+        (i == 0 || kind(i - 1) == EDG_TOK_SEMI || kind(i - 1) == EDG_TOK_LBRACE ||
+         kind(i - 1) == EDG_TOK_RBRACE || kind(i - 1) == EDG_TOK_ASSIGN ||
+         kind(i - 1) == EDG_TOK_LPAREN || kind(i - 1) == EDG_TOK_RPAREN ||
+         kind(i - 1) == EDG_TOK_COMMA || id(i - 1, "return") || id(i - 1, "!"))) {
+      for (const Cloexec &c : kCloexec) {
+        if (t.text != c.fn) continue;
+        const std::string check = std::string("android-cloexec-") + c.check;
+        const size_t close = find_matching(toks, i + 1);
+        if (close == npos || !filter.is_enabled(check)) break;
+        if (c.instead != nullptr) {
+          bool fine = false;
+          if (t.text == "fopen") {
+            fine = close < 1 || kind(close - 1) != EDG_TOK_STRING ||
+                   toks[close - 1].text.find('e') != std::string::npos;
+          }
+          if (!fine) {
+            /* fopen: at the mode; the others at the call. */
+            const Tok &at = t.text == "fopen" ? toks[close - 1] : t;
+            out.push_back({buf.path, at.line, at.col, check, c.instead, {}, false});
+          }
+        } else {
+          bool has = false;
+          for (size_t k = i + 2; k < close; ++k) has |= toks[k].text == c.flag;
+          if (!has) {
+            out.push_back({buf.path, toks[close].line, toks[close].col, check,
+                           "'" + t.text + "' should use " + c.flag + " where possible", {}, false});
+          }
+        }
+        break;
+      }
+    }
+
+    if (do_vinherit && (t.text == "struct" || t.text == "class")) {
+      for (size_t j = i + 1; j < n && kind(j) != EDG_TOK_LBRACE && kind(j) != EDG_TOK_SEMI; ++j) {
+        if (id(j, "virtual")) {
+          report(t, "fuchsia-virtual-inheritance", "direct virtual inheritance is disallowed");
+          break;
+        }
+      }
+    }
+
+    if (do_overload && t.text == "operator" && i > 0 && !id(i - 1, "using") &&
+        kind(i + 1) != EDG_TOK_ASSIGN) {
+      /* Declarations only, not explicit calls; conversions are allowed. */
+      if (kind(i + 1) != EDG_TOK_IDENTIFIER && !id(i + 1, "new") && !id(i + 1, "delete") &&
+          kind(i - 1) != EDG_TOK_DOT && kind(i - 1) != EDG_TOK_ARROW &&
+          !id(i + 1, "bool") && !id(i + 1, "int")) {
+        std::string name = "operator" + toks[i + 1].text;
+        if (kind(i + 1) == EDG_TOK_LPAREN || kind(i + 1) == EDG_TOK_LBRACKET) name += toks[i + 2].text;
+        size_t s = i; /* reported where the declaration starts */
+        while (s > 0 && !id(s - 1, ";") && !id(s - 1, "{") && !id(s - 1, "}") && !id(s - 1, ":")) --s;
+        report(toks[s], "fuchsia-overloaded-operator", "overloading '" + name + "' is disallowed");
+      }
+    }
+
+    if (do_enable_if && (t.text == "class" || t.text == "typename") && kind(i + 1) == EDG_TOK_ASSIGN) {
+      size_t j = i + 2;
+      if (id(j, "std") && kind(j + 1) == EDG_TOK_COLON_COLON) j += 2;
+      if (id(j, "enable_if") && kind(j + 1) == EDG_TOK_LT) {
+        int depth = 0;
+        for (++j; j < n; ++j) {
+          if (kind(j) == EDG_TOK_LT) ++depth;
+          else if (kind(j) == EDG_TOK_GT) --depth;
+          else if (kind(j) == EDG_TOK_GT_GT) depth -= 2;
+          if (depth <= 0) break;
+        }
+        /* `>>` closes the template list too, so nothing may follow it. */
+        if (j < n && kind(j + 1) != EDG_TOK_COLON_COLON) {
+          report(t, "bugprone-incorrect-enable-if",
+                 "incorrect std::enable_if usage detected; use 'typename std::enable_if<...>::type'");
+        }
+      }
+    }
+
+    /* sizeof(v), v a standard container declared earlier in the file. */
+    if (do_szcontainer && t.text == "sizeof" && kind(i + 1) == EDG_TOK_LPAREN &&
+        kind(i + 2) == EDG_TOK_IDENTIFIER && kind(i + 3) == EDG_TOK_RPAREN) {
+      static const std::unordered_set<std::string> kContainers = {
+          "vector", "string", "deque", "list", "map", "set", "unordered_map", "unordered_set"};
+      for (size_t j = i; j-- > 1;) {
+        if (toks[j].text != toks[i + 2].text) continue;
+        size_t k = j - 1;
+        while (k > 0 && (id(k, "&") || id(k, "const"))) --k;
+        if (id(k, ">")) {
+          int depth = 0;
+          for (; k > 0; --k) {
+            if (id(k, ">")) ++depth;
+            else if (id(k, "<") && --depth == 0) { --k; break; }
+          }
+        }
+        if (kContainers.count(toks[k].text)) {
+          report(t, "bugprone-sizeof-container",
+                 "sizeof() doesn't return the size of the container; did you mean .size()?");
+        }
+        break;
+      }
+    }
+
+    if (do_switch && t.text == "switch" && kind(i + 1) == EDG_TOK_LPAREN) {
+      const size_t cond = find_matching(toks, i + 1);
+      if (cond != npos && kind(cond + 1) == EDG_TOK_LBRACE) {
+        const size_t end = find_matching(toks, cond + 1);
+        int cases = 0, defaults = 0;
+        for (size_t j = cond + 2; end != npos && j < end; ++j) {
+          if (id(j, "switch")) { cases = 99; break; }
+          cases += id(j, "case");
+          defaults += id(j, "default") && kind(j - 1) != EDG_TOK_ASSIGN;
+        }
+        if (cases == 1) {
+          report(t, "readability-trivial-switch",
+                 defaults ? "switch could be better written as an if-else statement"
+                          : "switch could be better written as an if statement");
+        }
+      }
+    }
+
+    if (do_ranges && t.text == "std" && kind(i + 1) == EDG_TOK_COLON_COLON &&
+        kind(i + 3) == EDG_TOK_LPAREN && kind(i + 4) == EDG_TOK_IDENTIFIER) {
+      static const std::unordered_set<std::string> kAlgorithms = {
+          "adjacent_find", "all_of", "any_of", "binary_search", "copy", "copy_if", "count",
+          "count_if", "equal_range", "fill", "find", "find_if", "find_if_not", "for_each",
+          "is_sorted", "lower_bound", "max_element", "min_element", "none_of", "remove",
+          "remove_if", "replace", "reverse", "sort", "stable_sort", "transform", "unique",
+          "upper_bound"};
+      const std::string &c = toks[i + 4].text;
+      if (kAlgorithms.count(toks[i + 2].text) && id(i + 5, ".") && id(i + 6, "begin") &&
+          id(i + 7, "(") && id(i + 8, ")") && id(i + 9, ",") && id(i + 10, c.c_str()) &&
+          id(i + 11, ".") && id(i + 12, "end")) {
+        report(t, "modernize-use-ranges", "use a ranges version of this algorithm");
+      }
+    }
+
+    if (do_trivial && kind(i) == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_COLON_COLON &&
+        id(i + 2, "~") && id(i + 3, t.text.c_str()) && id(i + 4, "(") && id(i + 5, ")") &&
+        id(i + 6, "=") && id(i + 7, "default")) {
+      for (size_t j = 0; j + 4 < i; ++j) {
+        if (id(j, "~") && id(j + 1, t.text.c_str()) && id(j + 2, "(") && id(j + 3, ")") &&
+            id(j + 4, ";") && !id(j - 1, "virtual")) {
+          report(toks[j], "performance-trivially-destructible",
+                 "class '" + t.text + "' can be made trivially destructible by defaulting the destructor on its first declaration");
+          break;
+        }
+      }
+    }
+
+    if (do_anon && is_header_path(buf.path) && t.text == "namespace" && kind(i + 1) == EDG_TOK_LBRACE) {
+      report(t, "misc-anonymous-namespace-in-header", "do not use unnamed namespaces in header files");
+    }
+
+    if (do_bidi && t.kind == EDG_TOK_IDENTIFIER) {
+      for (size_t k = 0; k + 1 < t.text.size(); ++k) {
+        const unsigned char c = t.text[k], d = t.text[k + 1];
+        /* Hebrew and Arabic lead bytes */
+        if ((c >= 0xD6 && c <= 0xDD) && d >= 0x80) {
+          report(t, "misc-misleading-identifier", "identifier has right-to-left codepoints");
+          break;
+        }
+      }
+    }
+
+    /* `T(T &o)` that writes to `o`. */
+    if (do_mutates && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN &&
+        id(i + 2, t.text.c_str()) && id(i + 3, "&") && kind(i + 4) == EDG_TOK_IDENTIFIER &&
+        kind(i + 5) == EDG_TOK_RPAREN) {
+      size_t body = i + 6;
+      while (body < n && kind(body) != EDG_TOK_LBRACE && kind(body) != EDG_TOK_SEMI) ++body;
+      if (kind(body) == EDG_TOK_LBRACE) {
+        const size_t end = find_matching(toks, body);
+        for (size_t j = body + 1; end != npos && j + 3 < end; ++j) {
+          if (id(j, toks[i + 4].text.c_str()) && id(j + 1, ".") && kind(j + 3) == EDG_TOK_ASSIGN) {
+            report(toks[j], "bugprone-copy-constructor-mutates-argument", "mutating copied object");
+          }
+        }
+      }
+    }
+
+    if (do_defaults && t.kind == EDG_TOK_LPAREN && i > 0 && kind(i - 1) == EDG_TOK_IDENTIFIER &&
+        !id(i - 1, "for") && !id(i - 1, "if") && !id(i - 1, "while") && !id(i - 1, "switch")) {
+      const size_t close = find_matching(toks, i);
+      if (close == npos || !(kind(close + 1) == EDG_TOK_SEMI || kind(close + 1) == EDG_TOK_LBRACE ||
+                             id(close + 1, "const"))) {
+        continue;
+      }
+      int depth = 0;
+      size_t start = i + 1;
+      for (size_t j = i + 1; j < close; ++j) {
+        if (id(j, "(") || id(j, "<") || id(j, "{")) ++depth;
+        else if (id(j, ")") || id(j, ">") || id(j, "}")) --depth;
+        else if (depth == 0 && id(j, ",")) start = j + 1;
+        else if (depth == 0 && kind(j) == EDG_TOK_ASSIGN && j >= start + 2 &&
+                 kind(j - 1) == EDG_TOK_IDENTIFIER) {
+          report(toks[start], "fuchsia-default-arguments-declarations",
+                 "declaring a parameter with a default argument is disallowed");
+        }
+      }
+    }
+  }
+
+  if (!(do_moved || do_names || do_complex || do_suspend || do_coref)) return;
+  const std::vector<FunctionSpan> functions = function_definitions(toks);
+
+  for (const FunctionSpan &f : functions) {
+    if (do_complex) {
+      const int score = cognitive_complexity(toks, f.body, f.end);
+      if (score > 25) {
+        report(toks[f.name], "readability-function-cognitive-complexity",
+               "function '" + toks[f.name].text + "' has cognitive complexity of " +
+                   std::to_string(score) + " (threshold 25)");
+      }
+    }
+
+    bool coroutine = false;
+    for (size_t j = f.body; j < f.end; ++j) {
+      coroutine |= id(j, "co_await") || id(j, "co_return") || id(j, "co_yield");
+    }
+    if (coroutine && do_coref) {
+      size_t start = f.open + 1;
+      for (size_t j = f.open + 1; j <= f.close; ++j) {
+        if (j == f.close || id(j, ",")) {
+          for (size_t k = start; k < j; ++k) {
+            if (id(k, "&") || id(k, "&&")) {
+              report(toks[start], "cppcoreguidelines-avoid-reference-coroutine-parameters",
+                     "coroutine parameters should not be references");
+              break;
+            }
+          }
+          start = j + 1;
+        }
+      }
+    }
+    if (coroutine && do_suspend) {
+      std::vector<std::pair<std::string, int>> locks; /* name, block depth */
+      int depth = 0;
+      for (size_t j = f.body; j <= f.end; ++j) {
+        if (kind(j) == EDG_TOK_LBRACE) ++depth;
+        else if (kind(j) == EDG_TOK_RBRACE) {
+          --depth;
+          while (!locks.empty() && locks.back().second > depth) locks.pop_back();
+        } else if (id(j, "lock_guard") || id(j, "unique_lock") || id(j, "scoped_lock") ||
+                   id(j, "shared_lock")) {
+          size_t k = j + 1;
+          if (kind(k) == EDG_TOK_LT) {
+            while (k < f.end && kind(k) != EDG_TOK_GT && kind(k) != EDG_TOK_GT_GT) ++k;
+            ++k;
+          }
+          if (kind(k) == EDG_TOK_IDENTIFIER) locks.push_back({toks[k].text, depth});
+        } else if ((id(j, "co_await") || id(j, "co_yield")) && !locks.empty()) {
+          report(toks[j], "cppcoreguidelines-no-suspend-with-lock",
+                 "coroutine suspended with lock '" + locks.back().first + "' held");
+        }
+      }
+    }
+
+    /* A use of `x` later in the block that ran `std::move(x)`. Deliberately
+       narrow: branches and loops that leave the block end the search. */
+    for (size_t j = f.body; do_moved && j + 5 < f.end; ++j) {
+      if (!(id(j, "std") && id(j + 1, "::") && id(j + 2, "move") && id(j + 3, "(") &&
+            kind(j + 4) == EDG_TOK_IDENTIFIER && id(j + 5, ")"))) {
+        continue;
+      }
+      const std::string &var = toks[j + 4].text;
+      size_t start = j;
+      while (start > f.body && kind(start - 1) != EDG_TOK_SEMI && kind(start - 1) != EDG_TOK_LBRACE &&
+             kind(start - 1) != EDG_TOK_RBRACE) --start;
+      bool skip = id(start, "return") || id(start, "throw") || id(start, "co_return") ||
+                  (id(start, var.c_str()) && id(start + 1, "="));
+      int depth = 0;
+      size_t k = j + 6;
+      while (k < f.end && !(depth == 0 && kind(k) == EDG_TOK_SEMI)) {
+        if (kind(k) == EDG_TOK_LPAREN) ++depth;
+        else if (kind(k) == EDG_TOK_RPAREN && depth > 0) --depth;
+        ++k;
+      }
+      for (++k, depth = 0; !skip && k < f.end; ++k) {
+        if (kind(k) == EDG_TOK_LBRACE) ++depth;
+        else if (kind(k) == EDG_TOK_RBRACE && depth-- == 0) break;
+        if (depth == 0 && (id(k, "return") || id(k, "break") || id(k, "continue"))) {
+          if (!(id(k, "return") && id(k + 1, var.c_str()))) break;
+        }
+        if (!id(k, var.c_str()) || id(k - 1, ".") || id(k - 1, "->") || id(k - 1, "::")) continue;
+        /* reassigned, reinitialised or redeclared */
+        if (id(k + 1, "=") || (id(k + 1, ".") && (id(k + 2, "clear") || id(k + 2, "reset") ||
+                                                   id(k + 2, "assign"))) ||
+            kind(k - 1) == EDG_TOK_IDENTIFIER && !id(k - 1, "return") || id(k - 1, "&") ||
+            id(k - 1, ">") || id(k - 1, "*")) {
+          break;
+        }
+        report(toks[k], "bugprone-use-after-move", "'" + var + "' used after it was moved");
+        break;
+      }
+    }
+
+    /* A definition and an earlier declaration that name parameters differently. */
+    if (do_names) {
+      const std::vector<std::string> mine = parameter_names(toks, f.open, f.close);
+      for (size_t j = 1; j + 1 < f.name; ++j) {
+        if (kind(j + 1) != EDG_TOK_LPAREN || toks[j].text != toks[f.name].text ||
+            kind(j - 1) == EDG_TOK_DOT || kind(j - 1) == EDG_TOK_ARROW) {
+          continue;
+        }
+        const size_t close = find_matching(toks, j + 1);
+        if (close == npos || kind(close + 1) != EDG_TOK_SEMI) continue;
+        const std::vector<std::string> theirs = parameter_names(toks, j + 1, close);
+        bool differ = false;
+        for (size_t p = 0; theirs.size() == mine.size() && p < mine.size(); ++p) {
+          differ |= !mine[p].empty() && !theirs[p].empty() && mine[p] != theirs[p];
+        }
+        if (differ) {
+          report(toks[j], "readability-inconsistent-declaration-parameter-name",
+                 "function '" + toks[f.name].text + "' has a definition with different parameter names");
+          break;
+        }
+      }
+    }
+  }
+}
+
 void run_tier1_checks(const SourceBuffer &buf,
                       const EdgRawToken *tokens,
                       size_t count,
@@ -3802,6 +4297,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave4_rules(buf, code, defines, is_cpp, filter, out_diags);
   check_wave5_rules(buf, code, is_cpp, filter, out_diags);
   check_wave7_rules(buf, code, is_cpp, filter, out_diags);
+  check_wave8_rules(buf, code, is_cpp, filter, out_diags);
 }
 
 
