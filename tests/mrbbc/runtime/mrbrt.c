@@ -3589,6 +3589,9 @@ static MHit find_in_pres_hit(MClass *c, const char *name, MClass **where, long *
  * methods of its own, for is_a?(Enumerable) and `when Enumerable` of the builtin collections (enumerable_value) */
 static MClass *enumerable_mod;
 static MClass *bcls[BC_COUNT];
+#if GC_TENURE
+static int gc_sweeping; /* set over the walking pool's sweep */
+#endif
 static int builtin_name(const char *name);
 /* a builtin of a Struct (its own methods), a Set or an Enumerator comes before the method that the program's Enumerable has of the name */
 static int enumerable_builtin(const MClass *c, const char *name) {
@@ -18503,6 +18506,9 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "ClosedQueueError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
+#if GC_TENURE
+  if (gc_sweeping) abort(); /* an allocation here would take a cell from a free list the sweep has half made */
+#endif
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_LAZY) sup = builtin_cls(BC_ENUMERATOR);
@@ -43227,8 +43233,12 @@ static void gc_collect(void) {
 #if MARK_AHEAD
   pool_map_drop();
 #endif
+#if GC_TENURE
+  gc_sweeping = 1;
+#endif
   sweep();
 #if GC_TENURE
+  gc_sweeping = 0;
   if (tenure_full) gc_tenure_due = gc_live * 2 > GC_MIN_THRESHOLD / 2 ? gc_live * 2 : GC_MIN_THRESHOLD / 2;
 #endif
 #if MRBBC_STABLE_LOOKUP
@@ -43385,12 +43395,21 @@ typedef char sinit_cell_fits[sizeof(SInitCell) <= 128 ? 1 : -1];
 
 /* whether mrbbc_alloc makes an instance of c with obj_new, and mrbbc_find_init then only looks up a program initialize */
 static int new_plain(MClass *c) {
+  static const uint8_t own[] = {BC_ARRAY, BC_HASH, BC_RANGE, BC_STRING, BC_REGEXP, BC_MATCH, BC_TIME,
+                                BC_FIBER, BC_STRUCT, BC_DATA, BC_RANDOM};
+  const MClass *s;
+  size_t i;
   if (c == NULL || c->is_module || c->is_struct || c->is_data || c->name == NULL) return 0;
-  if (c == builtin_cls(BC_ARRAY) || c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRING) ||
-      c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
-      c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
-    return 0;
-  if (hash_subclass(c) || ary_subclass(c) || str_subclass(c) || exception_class(c) || module_subclass(c)) return 0;
+  /* bcls, not builtin_cls: the collector's sweep asks too (tenure_class) and must not allocate. A built-in class that is
+   * not made yet is neither c nor above it. */
+  for (i = 0; i < sizeof own; i++) {
+    if (c == bcls[own[i]]) return 0;
+  }
+  for (s = c; s != NULL; s = s->super) {
+    if (s == bcls[BC_EXCEPTION]) return 0;
+    if (s != c && (s == bcls[BC_HASH] || s == bcls[BC_ARRAY] || s == bcls[BC_STRING])) return 0;
+    if (s == bcls[BC_MODULE] && c != bcls[BC_CLASS]) return 0;
+  }
   return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
 }
 
