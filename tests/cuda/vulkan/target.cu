@@ -1,6 +1,7 @@
 // The Vulkan target's own cases (tests/cuda/vulkan/run.sh). Each kernel is one that was wrong once; the host computes the
 // same values and compares.
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
@@ -302,9 +303,31 @@ int main() {
           for (unsigned c = 0; c < 8; c++)
             sum += av[((k * 2 + i / 2) * 32 + g * 4 + c / 2) * 2 + c % 2] * bv[(from * 32 + col * 4 + c / 2) * 2 + c % 2];
         }
-        wrong += r[(w * 32 + lane) * 4 + i] != (float)sum;
+        wrong += !(std::fabs(r[(w * 32 + lane) * 4 + i] - (float)sum) <= 1e-4f);   // (AMD's dot product: up to 5e-5 off)
       }
       check(names[how], wrong);
+    }
+    // Any halves, then subnormal ones in A (a driver's own dot product may round differently, but not take them for 0)
+    auto value = [](unsigned h) { return std::ldexp((double)((h & 0x3ff) + (h & 0x7c00 ? 0x400 : 0)) * (h & 0x8000 ? -1 : 1), (int)std::max(1u, h >> 10 & 31) - 25); };
+    for (int small = 0; small < 2; small++) {
+      unsigned seed = 5;
+      auto any = [&](bool sub) { seed = seed * 1664525u + 1013904223u; return ((seed >> 9 & 0x83ff) | (sub ? 0u : (seed >> 26) % 8 + 12 << 10)); };
+      for (auto &x : a) { x = any(small); x |= any(small) << 16; }
+      for (auto &x : b) { x = any(false); x |= any(false) << 16; }
+      float *o = up(std::vector<float>(W * 32 * 4));
+      products<<<W, 32>>>(up(a), up(b), o, (int)T, 0);
+      const auto r = down(o, W * 32 * 4);
+      wrong = 0;
+      for (unsigned w = 0; w < W; w++) for (unsigned lane = 0; lane < 32; lane++) for (unsigned i = 0; i < 4; i++) {
+        const unsigned g = lane / 4, col = 2 * (lane % 4) + i % 2;
+        double sum = 0, size = 0;
+        for (unsigned k = 0; k < T; k++) for (unsigned c = 0; c < 8; c++) {
+          const double x = value(a[(k * 2 + i / 2) * 32 + g * 4 + c / 2] >> c % 2 * 16 & 0xffff) * value(b[w * 32 + col * 4 + c / 2] >> c % 2 * 16 & 0xffff);
+          sum += x, size += std::fabs(x);
+        }
+        wrong += !(std::fabs(r[(w * 32 + lane) * 4 + i] - sum) <= size * 0x1p-20);
+      }
+      check(small ? "products of subnormal halves" : "products of halves", wrong);
     }
   }
   return failed;

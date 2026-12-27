@@ -31,6 +31,11 @@ if ! grep -q '(call int &"decls"' "$out/wc_w.ir" && grep -q '(call int &"decls"'
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 weighted_cost.ir > "$out/tiny_on.ir" || fail=1
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 --max-tiny=0 weighted_cost.ir > "$out/tiny_off.ir" || fail=1
 if ! grep -q '(call int &"decls"' "$out/tiny_on.ir" && grep -q '(call int &"decls"' "$out/tiny_off.ir"; then echo "tiny callee: ok"; else echo "tiny callee: FAIL"; fail=1; fi
+# Small struct helpers carrying nonnull/sret/eval/return scaffolding stay under --max-tiny (16) and still inline past --max-growth.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 tiny_struct_ops.ir > "$out/tiny_struct_on.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 --max-tiny=0 tiny_struct_ops.ir > "$out/tiny_struct_off.ir" || fail=1
+if ! grep -q '(call ' "$out/tiny_struct_on.ir" && grep -q '(call double &"vec_dot"' "$out/tiny_struct_off.ir" && grep -q '(call void &"vec_scale"' "$out/tiny_struct_off.ir"; then
+  echo "tiny struct helpers: ok"; else echo "tiny struct helpers: FAIL"; fail=1; fi
 # Tiers: the small callees go in before the budget is spent on big ones. "first" calls a 100-op callee and "second" a 25-op one;
 # with a tight budget the big inline would use it up before "second" is reached, so without tiers "second" stays a call.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 tiers.ir > "$out/tiers_on.ir" || fail=1
@@ -215,6 +220,12 @@ if [ "$(cf tables | grep -o '(load float' | wc -l)" = 3 ] && cf tables | grep -q
    && grep '^(function "member"' "$out/const_flow_host.ir" | grep -q '(switch' \
    && [ "$(grep '^(function "tables"' "$out/const_flow_host.ir" | grep -o '(load float' | wc -l)" = 4 ]; then
   echo "constant tables and control flow: ok"; else echo "constant tables and control flow: FAIL"; fail=1; fi
+# sroa_cut.ir (--device-module): a word of which a copy takes a part is cut at the part's edges into the widest pieces: two of 4
+# bytes, or 2, 2 and 4; not into bytes
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module sroa_cut.ir > "$out/sroa_cut.ir" || fail=1
+cut_of() { grep "^(function \"$1\"" "$out/sroa_cut.ir" | grep -oE '\(slot "p\.f[0-9]+" [a-z_]+' | sed 's/.*"p\.//; s/"//' | sort | xargs; }
+if [ "$(cut_of word)" = "f0 unsigned_int f4 unsigned_int" ] && [ "$(cut_of half)" = "f0 unsigned_short f2 unsigned_short f4 unsigned_int" ]; then
+  echo "a word cut by a copy: ok"; else echo "a word cut by a copy: FAIL: $(cut_of word), $(cut_of half)"; fail=1; fi
 # const_jump.ir: a slot's constant is not known after a label (a goto comes from another place) nor at a case (the switch comes
 # from its head); what the switch does not store still is.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa const_jump.ir > "$out/const_jump.ir" || fail=1

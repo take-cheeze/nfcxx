@@ -17,7 +17,7 @@
 #   Hosted (default): host C++ headers and GNU version from g++ (see scripts/host-sys.rb host_sys_includes below).
 #              [-o out] [-std=c++NN] file.cpp...
 #   pathb (default on x86-64 Linux, unless cosmo, --emit-c, --target, -E, -M or -shared is
-#                  asked for; --backend=pathb, or NFCXX_PATH=b): EDG lowered IL -> typed IR -> QBE, no generated C. Hosted programs, and freestanding ones on x86-64 and aarch64 Linux and arm64 macOS.
+#                  asked for; --backend=pathb, or NFCXX_PATH=b): EDG lowered IL -> typed IR -> tools/pathb-cg, no generated C. Hosted programs, and freestanding ones on x86-64 and aarch64 Linux and arm64 macOS.
 #                  A program it does not build is built with the gcc backend instead (docs/notes/pathb-default.md).
 #                  NFCXX_PATHB_FALLBACK=none: it is an error instead (docs/notes/reproducible.md).
 #   gcc (default elsewhere, and for the options above): EDG's generated C through the host compiler (scripts/gcc-cc.rb)
@@ -73,7 +73,8 @@
 #                  CUDA driver API through libcudart instead (default auto; scripts/wrap.rb,
 #                  docs/notes/cuda-driver.md); NFCXX_CUDA_DRIVER= for every command.
 #   -c / *.o:      separate compilation: `nfcxx -c a.cpp -o a.o`, then `nfcxx a.o b.o -o x` links objects (docs/notes/multi-tu.md).
-#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH). Default: the system linker.
+#   -fuse-ld=NAME (NFCXX_LD=NAME): link with that linker (mold, lld, gold, bfd; needs ld.NAME on PATH), or
+#     with nfld, this repository's (docs/notes/nfld.md). Default: the system linker.
 #   --cache=DIR (NFCXX_CACHE=DIR): keeps each -c compile in DIR and takes it back when nothing it depends on changed (docs/notes/cxx-driver.md).
 #                  For a .cu file it keeps the device images (DIR/cu-device): an unchanged device unit skips the device
 #                  front end, the PTX emitter and ptxas; the rewriter and the host compile still run.
@@ -122,6 +123,7 @@
 # The children also load scripts/nfcxx-iseq-cache.rb first (RUBYOPT -r, as the driver requires it below), so they load the
 # compiled forms of the files they require instead of parsing them again; not for a checkout whose path has a space in it,
 # which RUBYOPT cannot carry.
+# They read text as UTF-8 (NfcxxIseqCacheOpt.encoding), whatever the locale: the IR has the identifiers of the program.
 # -fborrowck / -fno-borrowck: the local borrow checker on each Path B compile (docs/notes/pathb-borrowck.md, pathb-cc.rb).
 # The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for pathb-cc.rb, which checks. The
 # compile cache's key holds both variables and every file of scripts/, the checker's among them, and only a build that succeeds is
@@ -167,7 +169,7 @@ if proof_flag
 end
 require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
-                  "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
+                  "--disable=gems", *NfcxxIseqCacheOpt.encoding(ENV["RUBYOPT"]), *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 
 require "tempfile"
 require "tmpdir"
@@ -184,11 +186,18 @@ require_relative "nfcxx-layout-dump"
 require_relative "nfcxx-php"
 require_relative "nfcxx-ocaml"
 require_relative "nfcxx-mrbbc"
+require_relative "nfcxx-query"
+require_relative "nfcxx-pch"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
 oracle = File.join(root, "tests", "driver-body", "nfcxx-oracle.sh")
 SYCL_SCRIPT = File.join(root, "scripts", "nfcxx-sycl.rb")
+
+# -x c++-header (scripts/nfcxx-pch.rb): the header compiled as a source, and a stand-in for the .gch
+if (header = NfcxxPch.plan(ARGV))
+  exit NfcxxPch.run([RbConfig.ruby, __FILE__], header)
+end
 
 # A .php input (scripts/nfcxx-php.rb, docs/notes/php-pathb.md): the PHP front end and Path B build it, by scripts/php-build.sh.
 # No other route takes a .php file, so this one runs before them all.
@@ -409,6 +418,14 @@ unless ARGV.include?("-fsyntax-only")
     $stderr.puts(cache_refusal)
     exit(2)
   end
+end
+
+case (query = NfcxxQuery.plan(ARGV))
+when String
+  $stdout.write(query)
+  exit
+when Array
+  exec(*query)
 end
 
 if planned_loop?(ARGV)

@@ -219,6 +219,131 @@ exp_rng="$(printf '%s\n' \
   'int   untouched_bot=4;')"
 assert_eq "lines_range_formatting" "$exp_rng" "$out_rng"
 
+# 8f. typedef struct/union/enum { ... } name_t; keeps } name_t; on one line
+out_td="$(printf '%s\n' \
+  'typedef struct { int x; int y; } point_t;' \
+  'typedef enum {' \
+  '  ST_OK = 0,' \
+  '  ST_ERR = 1,' \
+  '} status_t;' \
+  | "$FMT" --style=rmc)"
+exp_td="$(printf '%s\n' \
+  'typedef struct {' \
+  '  int x;' \
+  '  int y;' \
+  '} point_t;' \
+  'typedef enum {' \
+  '  ST_OK = 0,' \
+  '  ST_ERR = 1,' \
+  '} status_t;')"
+assert_eq "typedef_struct_enum_closing_name" "$exp_td" "$out_td"
+
+# 8g. Cpp11BracedListStyle: true vs false
+out_bl_true="$(printf 'int a[2] = { 1, 2 };\n' | "$FMT" --style='{BasedOnStyle: LLVM, Cpp11BracedListStyle: true}')"
+assert_eq "cpp11_braced_list_true" 'int a[2] = {1, 2};' "$out_bl_true"
+
+out_bl_false="$(printf 'int a[2] = {1, 2};\n' | "$FMT" --style='{BasedOnStyle: LLVM, Cpp11BracedListStyle: false}')"
+assert_eq "cpp11_braced_list_false" 'int a[2] = { 1, 2 };' "$out_bl_false"
+
+# 8h. IncludeCategories regex priority sorting
+cat > "$TMP/inc_style.clang-format" << 'EOF'
+---
+BasedOnStyle: LLVM
+SortIncludes: CaseSensitive
+IncludeCategories:
+  - Regex:           '^<ext/.*\.h>'
+    Priority:        2
+    SortPriority:    0
+    CaseSensitive:   false
+  - Regex:           '^<.*\.h>'
+    Priority:        1
+    SortPriority:    0
+    CaseSensitive:   false
+  - Regex:           '^<.*'
+    Priority:        2
+    SortPriority:    0
+    CaseSensitive:   false
+  - Regex:           '.*'
+    Priority:        3
+    SortPriority:    0
+    CaseSensitive:   false
+...
+EOF
+out_ic="$(printf '%s\n' \
+  '#include "local.h"' \
+  '#include <vector>' \
+  '#include <stdint.h>' \
+  '#include <ext/hash_map.h>' \
+  | "$FMT" --style="file:$TMP/inc_style.clang-format")"
+exp_ic="$(printf '%s\n' \
+  '#include <stdint.h>' \
+  '#include <ext/hash_map.h>' \
+  '#include <vector>' \
+  '#include "local.h"')"
+assert_eq "include_categories_regex_priority" "$exp_ic" "$out_ic"
+
+# 8i. FixNamespaceComments (named and anonymous namespaces)
+out_ns="$(printf '%s\n' \
+  'namespace alpha {' \
+  'int x = 1;' \
+  '}' \
+  'namespace {' \
+  'int y = 2;' \
+  '}' \
+  | "$FMT" --style=rmc)"
+exp_ns="$(printf '%s\n' \
+  'namespace alpha {' \
+  'int x = 1;' \
+  '}  // namespace alpha' \
+  'namespace {' \
+  'int y = 2;' \
+  '}  // namespace')"
+assert_eq "fix_namespace_comments" "$exp_ns" "$out_ns"
+
+# 8j. BinPackParameters: false & BreakBeforeTernaryOperators: true
+out_bpp="$(printf 'static void set_entry(int entry, unsigned klass, unsigned f0, unsigned f1, unsigned f2, unsigned f3);\n' \
+  | "$FMT" --style='{BasedOnStyle: rmc, BinPackParameters: false, ColumnLimit: 80}')"
+exp_bpp="$(printf '%s\n' \
+  'static void set_entry(int entry,' \
+  '                      unsigned klass,' \
+  '                      unsigned f0,' \
+  '                      unsigned f1,' \
+  '                      unsigned f2,' \
+  '                      unsigned f3);')"
+assert_eq "bin_pack_parameters_false" "$exp_bpp" "$out_bpp"
+
+out_tern="$(printf 'int very_long_result_name = some_long_condition_expr ? first_branch_value_here : second_branch_value_here;\n' \
+  | "$FMT" --style='{BasedOnStyle: rmc, BreakBeforeTernaryOperators: true, ColumnLimit: 45}')"
+if printf '%s\n' "$out_tern" | grep -q '^[[:space:]]*?' && \
+   printf '%s\n' "$out_tern" | grep -q '^[[:space:]]*:'; then
+  echo "PASS: break_before_ternary_operators"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: break_before_ternary_operators" >&2
+  printf '%s\n' "$out_tern" >&2
+  FAIL=$((FAIL + 1))
+fi
+
+# 8k. --style=rmc preset matches rpg-maker-clone Chromium-based config
+if printf '%s' "$rmc_cfg" | grep -q 'IndentWidth: 2' && \
+   printf '%s' "$rmc_cfg" | grep -q 'ContinuationIndentWidth: 4' && \
+   printf '%s' "$rmc_cfg" | grep -q 'ColumnLimit: 80' && \
+   printf '%s' "$rmc_cfg" | grep -q 'AccessModifierOffset: -1' && \
+   printf '%s' "$rmc_cfg" | grep -q 'PointerAlignment: Left' && \
+   printf '%s' "$rmc_cfg" | grep -q 'BreakBeforeBraces: Attach' && \
+   printf '%s' "$rmc_cfg" | grep -q 'Cpp11BracedListStyle: true' && \
+   printf '%s' "$rmc_cfg" | grep -q 'FixNamespaceComments: true' && \
+   printf '%s' "$rmc_cfg" | grep -q 'BinPackParameters: false' && \
+   printf '%s' "$rmc_cfg" | grep -q 'BreakBeforeTernaryOperators: true' && \
+   printf '%s' "$rmc_cfg" | grep -q 'SortIncludes: CaseSensitive'; then
+  echo "PASS: rmc_preset_chromium_alignment"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: rmc_preset_chromium_alignment" >&2
+  printf '%s\n' "$rmc_cfg" >&2
+  FAIL=$((FAIL + 1))
+fi
+
 # 9. Idempotence on real nfcxx & mrbbc (rmc) source files
 for f in \
   "$ROOT/be/nfcxx_edg_entry.c" \

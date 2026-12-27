@@ -18,6 +18,13 @@ enum class ShortIfStyle { Never, WithoutElse, Always };
 enum class ShortBlockStyle { Never, Empty, Always };
 enum class BinaryOperatorBreakStyle { None, NonAssignment, All };
 
+struct IncludeCategory {
+  std::string regex;
+  int priority = 0;
+  int sort_priority = 0;
+  bool case_sensitive = false;
+};
+
 struct FormatStyle {
   std::string based_on_style = "LLVM";
   int indent_width = 2;
@@ -47,6 +54,11 @@ struct FormatStyle {
   bool align_trailing_comments = true;
   int spaces_before_trailing_comments = 1;
   bool indent_pp_directives = false;
+  bool cpp11_braced_list_style = false;
+  bool fix_namespace_comments = false;
+  bool bin_pack_parameters = true;
+  bool break_before_ternary_operators = true;
+  std::vector<IncludeCategory> include_categories;
   std::unordered_set<std::string> statement_macros;
 };
 

@@ -1,0 +1,1 @@
+- An argument of a type `decltype(e)` that is known while `e` still names a template parameter: the parameter deduced from it is that type (`enable_if` in a default template argument failed; range-v3).

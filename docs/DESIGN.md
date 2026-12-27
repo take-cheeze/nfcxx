@@ -6,15 +6,19 @@ UB-free by construction (with a path to Lean proofs), minimal API-compatible sta
 ## Pipeline
 
 ```
-C++ --EDG front end--+--> Path A: EDG C back end -> C -> host cc / cproc+QBE   (implemented, host)
+C++ --EDG front end--+--> Path A: EDG C back end -> C -> host cc (--backend=gcc)   (implemented, host)
                      |                                 -> clang-19 --target=hexagon + qemu-hexagon (checked, tests/hexagon)
-                     +--> Path B: EDG IL -> own IR -> QBE   (implemented through stage 3; scripts/pathb-*, be/)
-                                                    -> C+HVX / SPIR-V,WGSL   (planned)
+                     +--> Path B: EDG IL -> own IR -> tools/pathb-cg -> tools/qbe-as   (default; scripts/pathb-*, be/)
+                                                    -> tools/pathb-jit (in-process)
+                                                    -> C+HVX / SPIR-V,WGSL / PTX
 ```
 
-Status per component, with the test that covers each claim: `docs/README.md`. Path B is the default on x86-64 Linux (`docs/notes/pathb-default.md`). Path A is what `./nfcxx` does elsewhere and for ASan, freestanding, modules and cosmo: the generated C goes through `cproc` -> QBE IL -> `qbe` -> asm (default off x86-64 Linux),
-or through gcc with `--backend=gcc`. Path B is the long-term design: structured control flow,
-explicit address spaces, explicit safety checks inserted when lowering from EDG's IL.
+Status per component, with the test that covers each claim: `docs/README.md`. Path B is the default (`docs/notes/pathb-default.md`):
+EDG's lowered IL goes through our typed IR (`be/`) to `tools/pathb-cg` (`docs/notes/pathb-cg.md`) and `tools/qbe-as`
+(`docs/notes/pathb-qbe-as.md`), with no generated C. Path A (`--backend=gcc`, and the route for `--cosmo`, `--emit-c`,
+`--target=`, `-E`/`-M`, or fallback when default-selected Path B refuses a file) compiles EDG's generated C with gcc
+(`-O2 -fwrapv -fno-strict-aliasing`). Path B is the long-term design: structured control flow, explicit address spaces,
+explicit safety checks inserted when lowering from EDG's IL.
 
 ## Findings so far (answers to the handoff's open questions)
 
@@ -33,29 +37,18 @@ explicit address spaces, explicit safety checks inserted when lowering from EDG'
 - Vtables are emitted as `const long *__vptr` plus dispatch through function-pointer casts; lambdas
   become plain structs (`_ZZ4mainEUliE_`). Names are Itanium-mangled.
 
-## QBE back end (Path A, host)
+## Retired QBE / cproc back end (Path A)
 
-`scripts/qbe-cc` is a gcc-style compiler wrapper handed to `eccp` (via `NFCXX_CC`, which `setup-edg.sh` wires
-into the copied `edg_eccp_config`): `cc -E | cproc-qbe | qbe | cc -c`; the link step still uses `cc`.
+Path A originally had a `qbe` backend (`scripts/qbe-cc`: `cc -E | cproc-qbe | qbe | cc -c`) built on `3rd/cproc` and
+`3rd/qbe`, and Path B emitted QBE IL for `3rd/qbe` (and `tools/qbe-mir` for in-process execution). All three have been
+removed:
 
-- **Signed overflow wraps without any flags**: cproc/QBE don't exploit C UB, so `tests/cases/signed_overflow_wraps.cpp`
-  passes on the QBE backend without `-fwrapv`. Division by zero, `INT_MIN / -1` and float->int overflow are still
-  machine-dependent in QBE and need checks inserted by us (Path B).
-- **Sources**: `3rd/qbe` was (Path B's code generator is `tools/pathb-cg` now) [take-cheeze/qbe](https://github.com/take-cheeze/qbe), a daily mirror of upstream
-  `https://c9x.me/git/qbe.git` (its `master` and tags; sync workflow + `scripts/sync-c9x.sh` live on that repo's `main`).
-  Plain `git clone` of c9x.me fails (dumb-HTTP server resets connections), hence the curl-based sync script.
-  `3rd/cproc` is the take-cheeze/cproc fork of michaelforney/cproc, branch nfcxx-asan-combined (the pin; needs a QBE new enough to parse `call extern`, i.e. current upstream).
-  Move both forward together.
-- **EDG output quirk**: EDG emits a top-level `__asm__(".align 2");` after functions; cproc has no top-level asm, so the
-  wrapper strips it (alignment hint only).
-- **Exceptions work** on the QBE backend (`tests/cases/exceptions.cpp`): EDG lowers them to plain C plus its EH runtime
-  in `libC.a`, so cproc/QBE never see anything special.
-- **Not supported by cproc** (so not by the QBE backend of Path A): `long double` ("long double is not yet supported"),
-  `volatile` stores in EDG-generated C are handled by `qbe-prep`, which drops the qualifier (the plain store is
-  x86-64 only; `docs/notes/coreclr-gc.md`), see `tests/c/volatile_setjmp.c` for the locals rule, inline asm (only `__asm__ volatile("int $3")` is rewritten,
-  `tests/cases/qbe_int3_break.cpp`). All work with `--backend=gcc`. Path B handles volatile itself
-  (`tests/pathb-qbe/cases/volatile.cpp`, `docs/notes/pathb-stage3.md`) and still refuses `long double` and inline asm
-  with operands.
+- `3rd/cproc`, `scripts/qbe-cc`, `scripts/qbe-prep`, and `--backend=qbe` were retired once Path B took over as the
+  default (`docs/notes/cproc-removal.md`).
+- `3rd/qbe` and `scripts/setup-qbe.sh` were replaced by `tools/pathb-cg` (`docs/notes/pathb-cg.md`), which reads the
+  same IL (`docs/il/il.txt`) and builds itself on the first compile.
+- `tools/qbe-mir`, `3rd/mir`, and `3rd/sljit` were replaced by `tools/pathb-jit` (`docs/notes/pathb-jit.md`), which
+  compiles Path B's IL in process using `tools/pathb-cg` and `tools/qbe-as`.
 
 ## Path B plan: own back end on EDG's lowered IL
 
@@ -97,13 +90,15 @@ Stages:
 - Runtime needs of generated C for exceptions/RTTI, and porting to Hexagon.
 - How cleanly libc++/libstdc++ headers parse under `--g++`/`--clang` emulation.
 - EDG IL documentation quality for the Path B lowering (see `doc/source/ext_intf.rst` in the EDG repo).
-- QBE shift semantics; Hexagon SDK clang vs upstream LLVM compatibility.
+- Hexagon SDK clang vs upstream LLVM compatibility.
 
 ## Next steps
 
-1. Replace the gcc assembler/linker with QBE-only tooling where possible (QBE emits asm; `cc` still assembles and links).
+1. Done: `tools/pathb-cg` replaced QBE (`docs/notes/pathb-cg.md`), `tools/qbe-as` replaced GNU `as` on Path B
+   (`docs/notes/pathb-qbe-as.md`), and `tools/pathb-jit` compiles Path B IL in process (`docs/notes/pathb-jit.md`).
 2. Hexagon: the open toolchain route (clang-19, qemu-hexagon) is wired in `tests/hexagon/run.sh`; the Hexagon SDK
    and `hexagon-sim` are still not available (`docs/notes/hexagon.md`, section 4).
-3. Done: Path B stages 1 to 3 (harness, IR, QBE emitter with translation validation).
-4. Open: Path B on hosted C++ headers (the harness base ships only EDG's `include_c++`), `long double`, Lean model of the IR.
-5. Freestanding core library (`lib/`, done) + shared builtins; SPIR-V/WGSL back end; HVX vectorization (not started).
+3. Done: Path B stages 1 to 3 (harness, IR, IL emitter with translation validation), hosted C++ headers
+   (`docs/notes/pathb-hosted.md`), `long double` (`docs/notes/pathb-longdouble.md`), and freestanding core library
+   (`lib/`).
+4. Ongoing: Lean model of the IR (`lean/`), GPU back ends (SPIR-V/WGSL/PTX), and HVX vectorization.

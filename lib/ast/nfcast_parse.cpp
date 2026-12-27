@@ -40,7 +40,7 @@ const int kMaxLevels = 200;
 
 class Lexer {
  public:
-  Lexer(std::string_view src, const std::string& chunk, bool ext) : s_(src), chunk_(chunk), ext_(ext) {}
+  Lexer(std::string_view src, const std::string& chunk, bool ext, bool lua51) : s_(src), chunk_(chunk), ext_(ext), lua51_(lua51) {}
 
   int line = 1;
   int lastline = 1;
@@ -101,6 +101,7 @@ class Lexer {
   std::string_view s_;
   std::string chunk_;
   bool ext_;
+  bool lua51_;
   std::size_t pos_ = 0;
   std::size_t linestart_ = 0;  // where the current line starts: a line directive has its '#' there
   std::string buf_for_error_;
@@ -316,7 +317,7 @@ class Lexer {
             tok.line = line;
             tok.type = TK_NAME;
             for (int k = 0; k <= TK_WHILE - TK_AND; ++k)
-              if (tok.text == kTokNames[k]) {
+              if (tok.text == kTokNames[k] && !(lua51_ && TK_AND + k == TK_GOTO)) {
                 tok.type = TK_AND + k;
                 break;
               }
@@ -431,6 +432,11 @@ class Lexer {
         case '\\': {
           ++pos_;
           int e = cur();
+          if (lua51_ && e != -1 && !std::isdigit(e) && e != '\n' && e != '\r' && !std::strchr("abfnrtv", e)) {
+            out.push_back(static_cast<char>(e));
+            ++pos_;
+            continue;
+          }
           switch (e) {
             case 'a': out.push_back('\a'); ++pos_; break;
             case 'b': out.push_back('\b'); ++pos_; break;
@@ -545,6 +551,7 @@ class Lexer {
       buf_for_error_ = text;
       error("malformed number", TK_FLT);
     }
+    if (lua51_ && v.t == T_INT) v = Value::number(static_cast<double>(v.i));
     tok.num = v;
     tok.text = text;
     tok.type = v.t == T_INT ? TK_INT : TK_FLT;
@@ -583,7 +590,7 @@ enum { F_NORES = 1, F_NOCOLON = 2, F_NONAV = 4 };
 class Parser {
  public:
   Parser(State& S, std::string_view code, const std::string& chunk)
-      : S_(S), lx_(code, chunk, S.ext_syntax), chunk_(chunk), ext_(S.ext_syntax) {}
+      : S_(S), lx_(code, chunk, S.ext_syntax, S.lua51), chunk_(chunk), ext_(S.ext_syntax) {}
 
   Proto* parse_main() {
     Proto* P = new Proto();
@@ -1518,6 +1525,7 @@ class Parser {
           va->is_const = true;
           return va;
         }
+        if (S_.lua51) return new_local("arg");  // 5.1's table of the extra arguments
         break;
       } else {
         lx_.error("<name> or '...' expected", lx_.t.type);

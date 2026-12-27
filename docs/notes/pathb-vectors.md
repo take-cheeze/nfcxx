@@ -17,6 +17,8 @@ A vector is an N-byte memory object, like `long double`, `__int128` and `_Float1
 - by-value parameters and results use the type `(struct "__nfcxx_vecN")`. That type's `(abi-type ...)` line classes
   it as memory between Path B routines. A call to a routine outside the unit whose signature has a vector would need the
   SSE class, so it stays a gap (`ir_sig_has_vec`).
+- a class of at most 16 bytes with a vector in it goes in memory likewise (`ir_is_vec_agg`), with the same gap for a routine
+  defined elsewhere;
 - QBE aligns objects to at most 16 bytes, so the ABI type of a 32- or 64-byte vector says 16, and the helpers read
   vectors through `aligned(1)` typedefs: GCC never uses an aligned 32-byte load on a Path B object.
 
@@ -32,6 +34,7 @@ or builtin with a vector operand. The back end does not need to know any instruc
   returned.
 - The name is `__nfcxx_vh_<FNV-1a of the line>`, so equal helpers in different files are one symbol. Helpers are
   `weak` and `visibility("hidden")`, and carry `target(...)`, so an AVX2 helper is only called from an AVX2 function.
+  The unit's own instruction sets (`-mavx`) are in that list before the function's: they are looked up once, at the end of the front end.
 - `scripts/pathb-vec-helpers.rb` builds the helpers into one object (`-x c++ -std=gnu++17 -O2 -fPIC
   -flax-vector-conversions -fno-exceptions`). `scripts/pathb-cc.rb` joins it to the QBE object with `ld -r`.
 - Immediates: a constant argument of a builtin is written into the body (`(int)27`). When an intrinsic's immediate is

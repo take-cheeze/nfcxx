@@ -376,7 +376,7 @@ if ! pb -c "$tmp/vec.c" -o "$tmp/x.o" >/dev/null 2>&1; then
     ok "NFCXX_PATHB_FALLBACK=gcc: gcc builds it, the log says why" || bad "NFCXX_PATHB_FALLBACK=gcc" "$(tail -1 "$tmp/log")"
 else bad "vec.c is refused by Path B (the fallback test's input)" "it builds now: use another unit"; fi
 # the instrumentation options stay refused: gcc would instrument, QBE's output would not
-refuses "-fsanitize refused" "fsanitize" pb -c -fsanitize=address "$tmp/a.c" -o "$tmp/x.o"
+refuses "-fsanitize=address refused" "fsanitize" pb -c -fsanitize=address "$tmp/a.c" -o "$tmp/x.o"
 refuses "C++ refused" "C++" pb -c -x c++ "$tmp/a.c" -o "$tmp/x.o"
 refuses "unknown backend refused" "unknown NFCXX_BACKEND" env NFCXX_BACKEND=nope "$nfcc" -c "$tmp/a.c"
 
@@ -812,6 +812,8 @@ EOF2
       ok "default: a unit Path B refuses is made by gcc" || bad "default: a unit Path B refuses is made by gcc" ""
   fi
 fi
+printf 'int main(void) { return 0; }\n' > "$tmp/bprefix.c"
+if out=$("$nfcc" "$tmp/bprefix.c" -Bsymbolic-functions -o "$tmp/bprefix" 2>&1) && "$tmp/bprefix"; then ok "-B... at the link, as gcc"; else bad "-B... at the link, as gcc" "$out"; fi
 if out=$(NFCXX_BACKEND=qbe "$nfcc" --version 2>&1); then bad "NFCXX_BACKEND=qbe is refused" "$out"
 elif grep -q "unknown NFCXX_BACKEND 'qbe'" <<<"$out"; then ok "NFCXX_BACKEND=qbe is refused"; else bad "NFCXX_BACKEND=qbe is refused" "$out"; fi
 echo "nfcc pathb: $pass passed, $fail failed"

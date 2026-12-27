@@ -20,6 +20,9 @@ N=$root/build/nfcnix
 export NFCXX_NIX_STORE=$tmp/store HOME=$tmp/home XDG_CONFIG_HOME=$tmp/home/.config XDG_CACHE_HOME=$tmp/home/.cache
 unset XDG_DATA_HOME NIX_PATH NIX_CONFIG
 mkdir $tmp/conf; echo 'extra-experimental-features = nix-command flakes' > $tmp/conf/nix.conf; export NIX_CONF_DIR=$tmp/conf   # not the settings of this machine
+# The derivations here, and the store paths that were recorded, are for x86_64-linux. Their builders are this machine's shell, so another
+# machine can say that it is one; what is online has real programs in it, and is for the machine's own system.
+[ "$(uname -m)" = x86_64 ] || printf 'system = x86_64-linux\nextra-platforms = i686-linux\n' >> $tmp/conf/nix.conf
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
 export GIT_AUTHOR_DATE='2024-01-02T03:04:05Z' GIT_COMMITTER_DATE='2024-01-02T03:04:05Z'
 mkdir -p "$HOME"
@@ -38,7 +41,7 @@ fi
 
 # --- the language and store paths --------------------------------------------------------------------------------------
 eq "language" "[]" "$($N eval --json -f $t/lang.nix 2>&1)"
-[ "$(uname -m)" = x86_64 ] && eq "store paths are stock Nix's" "$(cat $t/drv.expected)" "$($N eval --json -f $t/paths.nix 2>&1)"
+eq "store paths are stock Nix's" "$(cat $t/drv.expected)" "$($N eval --json -f $t/paths.nix 2>&1)"
 eq "raw, apply" "3" "$($N eval --raw --expr '[ 1 2 ]' --apply 'l: toString (builtins.elemAt l 0 + builtins.elemAt l 1)' 2>&1)"
 if command -v ruby >/dev/null; then eq "TOML is as in stock Nix" "" "$(ruby $t/toml.rb $N 2>&1)"; fi
 has "TOML: dates need the feature" "Dates and times are not supported" "$($N eval --expr 'fromTOML "a = 1979-05-27"' 2>&1)"
@@ -199,8 +202,8 @@ stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>
 sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
 part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
 eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
-[ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
-[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock $gcLock $t/daemon.sh $N 2>&1 </dev/null)"
+eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
+eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock $gcLock $t/daemon.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -536,9 +539,7 @@ eq "feature off: outputOf" false "$(off eval --expr 'builtins ? outputOf')"; has
 # caches, copies and the collector
 $N key generate-secret --key-name k-1 > ca.key; key=$($N key convert-secret-to-public < ca.key)
 $N copy --to "file://$tmp/ca-cache?secret-key=$tmp/ca.key" --impure -f ca.nix one user 'multi^*' 2>err || bad "ca: copy to a cache" "$(cat err)"
-if [ "$(uname -m)" = x86_64 ]; then
-  eq "ca: realisations in a cache" "$(for x in 2dbe67ae7efe5fe94580c60b8bc21a6fac3ffa12882595fcb9fc9fd9ba723273:out {5b24aee20259bf93b8a74a65bd567d7e4cc367b8c7202f746c296a10f8f44e0a:out,d2a9bc2bd6ed16f7bbaeb0d2f483cc58925ba61f7f9b1633e8949f44271ad378:{dev,lib,out}}; do echo "sha256:${x%:*}!${x#*:}.doi"; done)" "$(ls ca-cache/realisations | sort)"
-fi
+eq "ca: realisations in a cache" "$(for x in 2dbe67ae7efe5fe94580c60b8bc21a6fac3ffa12882595fcb9fc9fd9ba723273:out {5b24aee20259bf93b8a74a65bd567d7e4cc367b8c7202f746c296a10f8f44e0a:out,d2a9bc2bd6ed16f7bbaeb0d2f483cc58925ba61f7f9b1633e8949f44271ad378:{dev,lib,out}}; do echo "sha256:${x%:*}!${x#*:}.doi"; done)" "$(ls ca-cache/realisations | sort)"
 from() { NFCXX_NIX_STORE=$tmp/$1 $N build --impure -f ca.nix --no-link --print-out-paths --option substituters "file://$tmp/ca-cache" "${@:2}" 2>&1; }
 o=$(from ca2 one user --option trusted-public-keys "$key"); has "ca: from a cache" "$(head -n1 <<<"$u")" "$o"; eq "ca: from a cache, no build" 0 "$(grep -c ^building <<<"$o")"
 o=$(from ca3 one); has "ca: a realisation without a trusted signature" "neither that nor the path has a signature" "$o"; has "ca: builds it then" "building" "$o"
@@ -548,7 +549,7 @@ $N build --impure -f ca.nix self -o ca-self 2>/dev/null; $N store gc >/dev/null 
 eq "ca: gc keeps a root and what is known of it" "1 one" "$(grep -c ^building <<<"$o") $(sed -n 's/^building.*-\(.*\)\.drv.*/\1/p' <<<"$o")"
 # rewriting
 c top >/dev/null; $N store make-content-addressed --impure -f ca.nix top ia > rew 2>&1; r=$(sed -n "s/^rewrote '.*-top' to '\(.*\)'/\1/p" rew); i=$(sed -n "s/^rewrote '.*-ia' to '\(.*\)'/\1/p" rew)
-if [ "$(uname -m)" = x86_64 ]; then eq "make-content-addressed" /nix/store/ycdg1bsixnsdfvkwhfwnp4wvj369607l-top "$r"; fi
+eq "make-content-addressed" /nix/store/ycdg1bsixnsdfvkwhfwnp4wvj369607l-top "$r"
 has "make-content-addressed: references" "$i /nix/store/" "$(cat $NFCXX_NIX_STORE$r)"; has "make-content-addressed: itself" "$i/x /nix/store/bxmmr41x9c9n77x15xklpqwpv1rrma88-leaf" "$(cat $NFCXX_NIX_STORE$i/x)"
 has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"
 eq "make-content-addressed: trusted by the contents" 0 "$($N copy --to $tmp/ca5 $r >/dev/null 2>&1; echo $?)"
@@ -658,23 +659,21 @@ if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
 fi
 
 # --- nix-store and other low-level commands; Git's hashes ---------------------------------------------------------------
-if [ "$(uname -m)" = x86_64 ]; then
-  eq "nix-store, nix-hash, nix-copy-closure, --parse, --xml and Git's hashes are stock Nix's" "$(cat $t/store.expected)" "$(mkdir $tmp/low; cd $tmp/low; $t/store.sh $N 2>&1)"
-  ( export NFCXX_NIX_STORE=$tmp/low/store; cd $tmp/low; drv=$($N nix-instantiate b.nix -A c 2>/dev/null)
-    into() { NFCXX_NIX_STORE=$tmp/low/$1 $N "${@:2}"; }
-    $N nix-store --export $($N nix-store -qR $drv) > drvs; into third nix-store --import < drvs | wc -l; into third nix-build $drv --no-out-link 2>/dev/null
-    # a derivation that names the output of another one
-    f=/nix/store/$(printf '%032d' 0)-x.drv; { $N nix-store --dump-db $drv; } | sed "s,^$drv$,$f," > reg
-    sed "s,/nix/store/[a-z0-9]*-c\",/nix/store/$(printf '%032d' 1)-c\",g" store$drv > store$f; $N nix-store --register-validity --reregister --hash-given < reg 2>&1
-    rm store$f; b=$($N nix-build b.nix -A b --no-out-link 2>/dev/null); echo "b: $(into far nix-store -q --size $b) $($N nix-store -q --size $b)"
-    echo "a builder that closes its output: $($N nix-build --timeout 1 -E 'derivation { name = "quiet"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exec >&- 2>&-; while :; do :; done" ]; }' 2>&1; echo $?)" ) > low.out
-  has "a build's time ends when it has closed its output too" "timed out after 1 seconds
+eq "nix-store, nix-hash, nix-copy-closure, --parse, --xml and Git's hashes are stock Nix's" "$(cat $t/store.expected)" "$(mkdir $tmp/low; cd $tmp/low; $t/store.sh $N 2>&1)"
+( export NFCXX_NIX_STORE=$tmp/low/store; cd $tmp/low; drv=$($N nix-instantiate b.nix -A c 2>/dev/null)
+  into() { NFCXX_NIX_STORE=$tmp/low/$1 $N "${@:2}"; }
+  $N nix-store --export $($N nix-store -qR $drv) > drvs; into third nix-store --import < drvs | wc -l; into third nix-build $drv --no-out-link 2>/dev/null
+  # a derivation that names the output of another one
+  f=/nix/store/$(printf '%032d' 0)-x.drv; { $N nix-store --dump-db $drv; } | sed "s,^$drv$,$f," > reg
+  sed "s,/nix/store/[a-z0-9]*-c\",/nix/store/$(printf '%032d' 1)-c\",g" store$drv > store$f; $N nix-store --register-validity --reregister --hash-given < reg 2>&1
+  rm store$f; b=$($N nix-build b.nix -A b --no-out-link 2>/dev/null); echo "b: $(into far nix-store -q --size $b) $($N nix-store -q --size $b)"
+  echo "a builder that closes its output: $($N nix-build --timeout 1 -E 'derivation { name = "quiet"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exec >&- 2>&-; while :; do :; done" ]; }' 2>&1; echo $?)" ) > low.out
+has "a build's time ends when it has closed its output too" "timed out after 1 seconds
 101" "$(cat low.out)"
-  has "nix-store --import: derivations" "3
+has "nix-store --import: derivations" "3
 /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c" "$(cat low.out)"
-  has "nix-store --register-validity: a derivation with a wrong output" "has incorrect output" "$(cat low.out)"
-  has "nix-copy-closure --include-outputs" "b: 168 168" "$(cat low.out)"
-fi
+has "nix-store --register-validity: a derivation with a wrong output" "has incorrect output" "$(cat low.out)"
+has "nix-copy-closure --include-outputs" "b: 168 168" "$(cat low.out)"
 
 # --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
 eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
@@ -778,7 +777,7 @@ channel=https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz
 if [ -n "${NIX_TEST_OFFLINE:-}" ] || ! curl -sfI -m 20 https://cache.nixos.org/nix-cache-info >/dev/null || ! curl -sfLI -m 20 $channel >/dev/null; then
   echo "SKIP the online cases (no network)"
 else
-  mkdir on; cd on
+  mkdir on; cd on; sed -i '/^system = /d; /^extra-platforms = /d' $tmp/conf/nix.conf
   cat > flake.nix <<F
 { inputs.nixpkgs.url = "$channel"; inputs.utils.url = "github:numtide/flake-utils";
   outputs = { self, nixpkgs, utils }: utils.lib.eachDefaultSystem (system: let p = nixpkgs.legacyPackages.\${system}; in {

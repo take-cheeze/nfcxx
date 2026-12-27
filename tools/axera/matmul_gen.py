@@ -193,8 +193,11 @@ class Matrix(Queue):
         self.write(0x230, 0x10002)
         self.launch(0x2000000)
 
-    def compute(self, x, x_stride, ks, rows, outs, sums, y, y_stride, kind, high):
-        """One pass. ``kind``: the first (A), a middle (M) or the last (B)."""
+    def compute(
+        self, x, x_stride, ks, rows, outs, sums, y, y_stride, kind, high, shifted=False
+    ):
+        """One pass. ``kind``: the first (A), a middle (M) or the last (B).
+        ``shifted``: ``x`` holds unsigned codes minus 32768, else signed codes."""
         blocks, g, more = -(-ks // 36), outs // 16 - 1, rows - 1
         full = (ks % 36) // 18 if ks % 36 else 2
         flat = x_stride == 2 * ks or rows == 1  # x has no gaps between rows
@@ -223,7 +226,8 @@ class Matrix(Queue):
                 a8=(0xBC0, 0xCE0),
             )
         code = {"A": 0x6000000, "M": 0x6010000, "B": 0x3010000}[kind]
-        pass_ = 0x91000000 if high else 0x81000000
+        # bit 28: signed weight bytes; bit 31: signed x, else 32768 is added to it
+        pass_ = 0x1000000 | bool(high) << 28 | (not shifted) << 31
         sum_step = 0 if kind == "A" else 4 * outs * (rows if flat else 1)
         self.unit(
             0x1,
@@ -299,6 +303,83 @@ def job_outs(k: int) -> int:
     while g * blocks > WEIGHT_BLOCKS:
         g //= 2
     return 16 * g
+
+
+def split_bytes(e_main, q, e_copy, turn, signal, segs, width, b, part, turned) -> int:
+    """The byte planes of ``width`` columns (a multiple of 16) of ``b``, codes in memory
+    at ``(address, bytes from row to row)``. ``part``: per segment, buffers for the
+    transposed codes and the two planes. With ``turned`` ``b`` holds ``[width, k]``
+    already and is not transposed. Returns the wait for the finished planes."""
+    if turned:
+        if len(segs) > 1 or b[1] != 2 * segs[0][1]:
+            raise ValueError("a transposed b must be one dense segment")
+        part = [(b[0], *part[0][1:])]
+    else:
+        turn.raw(A2, 0, signal(e_main, q))
+        for (i, ks), (whole, _, _) in zip(segs, part, strict=True):
+            step = min(ng.TRANSPOSE_MAX // ks * 16, width)  # columns in one job
+            for c in range(0, width, step):
+                source = b[0] + b[1] * i + 2 * c
+                m = min(step, width - c)
+                transpose(turn, source, whole + 2 * ks * c, ks, b[1], m)
+        q.raw(A2, 0, signal(e_copy, turn))
+    for (_, ks), (whole, high, low) in zip(segs, part, strict=True):
+        q.high_bytes(whole, high, ks, width)
+        step = IO_JOB // ks // 16 * 16
+        for c in range(0, width, step):
+            m = min(step, width - c)
+            q.low_bytes(whole + 2 * ks * c, high + ks * c, low + ks * c, ks * m)
+    return signal(e_main, q)
+
+
+def products(
+    mats, signal, segs, rows, width, outs, rq, a, part, sums, y, waits, shifted=False
+) -> list[int]:
+    """``y = a @ b`` from the byte planes of ``b`` (``part``, as for ``split_bytes``) on
+    the matrix engines ``mats`` (queue number -> queue). ``y``: ``(address, bytes from
+    row to row)``. ``sums(engine, column)``: the address of a job's sums. ``shifted``:
+    ``a`` holds unsigned codes minus 32768. ``waits``: what each engine waits for
+    first. Returns the waits for the finished ``y``."""
+    k, done = sum(ks for _, ks in segs), []
+    starts = range(0, width, outs)
+    for own, (e, mat) in enumerate(mats.items()):
+        jobs = [(c, min(outs, width - c)) for c in starts[own::2]]
+        if not jobs:
+            continue
+        for w in waits:
+            mat.raw(A2, 0, w)
+        for c, m in jobs:
+            for s, ((i, ks), (_, high, low)) in enumerate(zip(segs, part, strict=True)):
+                for upper, plane in enumerate((low, high)):
+                    blocks = -(-ks // 36)
+                    end = upper and s == len(segs) - 1
+                    kind = "B" if end else "M" if s or upper else "A"
+                    # a window of m biases and m multipliers
+                    mat.load_requant(rq[upper] + 4 * (outs - m), m, blocks)
+                    mat.load_plane(plane + ks * c, m, ks, bool(upper), blocks)
+                    mat.compute(
+                        a + 2 * i, 2 * k, ks, rows, m, sums(own, c),
+                        y[0] + 2 * c, y[1], kind, bool(upper), shifted,
+                    )  # fmt: skip
+        done.append(signal(e, mat))
+    return done
+
+
+def multiply(
+    engines: dict, signal, segs, rows, width, outs, rq, a, b, part, sums, y, ready=(),
+) -> list[int]:  # fmt: skip
+    """``y = a @ b`` for ``width`` columns of codes in memory: ``split_bytes``, then
+    ``products``. ``engines``: queue number -> queue of one core's main engine, copy
+    engine 3 and two matrix engines, in this order. ``ready``: more waits for the
+    matrix engines' first job."""
+    (e_main, q), (e_copy, turn), *mats = engines.items()
+    planes = split_bytes(
+        e_main, q, e_copy, turn, signal, segs, width, b, part, turned=False
+    )
+    return products(
+        dict(mats), signal, segs, rows, width, outs, rq, a, part,
+        lambda _, c: sums + 4 * rows * c, y, [planes, *ready],
+    )  # fmt: skip
 
 
 def shares(count: int, unit: int, cores: int) -> list[tuple[int, int]]:
@@ -408,55 +489,13 @@ def matmul_queues(rows: int, k: int, n: int, cal: dict, slot_table=None, cores=1
             codes, part, sums, y = held[t % len(held)]
             param(core, "b", 4 * at)
             q.quant_s16(*io(core, "b"), codes, cal["b"][0], cols, k, n, 2 * width)
-            turn.raw(A2, 0, signal(engine[2] + core, q))
-            for (i, ks), (whole, _, _) in zip(segs, part, strict=True):
-                step = min(ng.TRANSPOSE_MAX // ks * 16, width)  # columns in one job
-                for c in range(0, width, step):
-                    m = min(step, width - c)
-                    source = codes + 2 * width * i + 2 * c
-                    transpose(turn, source, whole + 2 * ks * c, ks, 2 * width, m)
-            q.raw(A2, 0, signal(engine[1] + core, turn))
-            for (_, ks), (whole, high, low) in zip(segs, part, strict=True):
-                q.high_bytes(whole, high, ks, width)
-                step = IO_JOB // ks // 16 * 16
-                for c in range(0, width, step):
-                    m = min(step, width - c)
-                    q.low_bytes(whole + 2 * ks * c, high + ks * c, low + ks * c, ks * m)
-            planes = signal(engine[2] + core, q)
-            jobs = [[], []]
-            for j, c in enumerate(range(0, width, outs)):
-                jobs[j % 2].append((c, min(outs, width - c)))
-            pending[t] = []
-            for e, own in zip((2 * core + 1, 2 * core), jobs, strict=True):
-                mat = mats[e]
-                if not own:
-                    continue
-                for w in [planes, *(ready[core] if t == 0 else [])]:
-                    mat.raw(A2, 0, w)
-                for c, m in own:
-                    for s, ((i, ks), (_, high, low)) in enumerate(
-                        zip(segs, part, strict=True)
-                    ):
-                        for upper, plane in enumerate((low, high)):
-                            blocks = -(-ks // 36)
-                            end = upper and s == len(segs) - 1
-                            kind = "B" if end else "M" if s or upper else "A"
-                            # a window of m biases and m multipliers
-                            mat.load_requant(rq[upper] + 4 * (outs - m), m, blocks)
-                            mat.load_plane(plane + ks * c, m, ks, bool(upper), blocks)
-                            mat.compute(
-                                a + 2 * i,
-                                2 * k,
-                                ks,
-                                rows,
-                                m,
-                                sums + 4 * rows * c,
-                                y + 2 * c,
-                                2 * width,
-                                kind,
-                                bool(upper),
-                            )
-                pending[t].append(signal(e, mat))
+            ids = [engine[2] + core, engine[1] + core, 2 * core + 1, 2 * core]
+            unit = (q, turn, mats[2 * core + 1], mats[2 * core])
+            pending[t] = multiply(
+                dict(zip(ids, unit, strict=True)), signal, segs, rows, width, outs, rq, a,
+                (codes, 2 * width), part, sums, (y, 2 * width),
+                ready[core] if t == 0 else (),
+            )  # fmt: skip
             if t >= len(held) - 1:
                 store(t - len(held) + 1)
         for t in sorted(pending):

@@ -76,18 +76,95 @@ CASES = {
     "sin": ("Sin", {}, [], MAP),
     "cos": ("Cos", {}, [], MAP),
     "slice": ("Slice", {}, [np.int64([1, 2]), np.int64([7, 12]), np.int64([1, 2]), np.int64([2, 3])], MAP),
+    "tan": ("Tan", {}, [], MAP, "unit"),
+    "atan": ("Atan", {}, [], MAP),
+    "sinh": ("Sinh", {}, [], MAP),
+    "cosh": ("Cosh", {}, [], MAP),
+    "asinh": ("Asinh", {}, [], MAP),
+    "asin": ("Asin", {}, [], MAP, "unit"),
+    "acos": ("Acos", {}, [], MAP, "unit"),
+    "atanh": ("Atanh", {}, [], MAP, "unit"),
+    "acosh": ("Acosh", {}, [], MAP, "above1"),
+    "sign": ("Sign", {}, [], MAP),
+    "round": ("Round", {}, [], MAP, "eighths"),
+    "fmod": ("Mod", dict(fmod=1), [np.float32(0.75)], MAP, "eighths"),
+    "cumsum": ("CumSum", {}, [np.int64(1)], ROWS),
+    "cumsum_reverse": ("CumSum", dict(exclusive=1, reverse=1), [np.int64(2)], ROWS),
+    "gather_elements": ("GatherElements", dict(axis=2), [RNG.integers(0, 24, (1, 32, 5))], ROWS),
+    "gather_nd": ("GatherND", {}, [np.int64([[0, 3], [0, 31], [0, 7]])], ROWS),
+    "scatter_nd": ("ScatterND", {}, [np.int64([[0, 3], [0, 31]]), f32(2, 24)], ROWS),
+    "scatter_elements": ("ScatterElements", dict(axis=1), [RNG.permutation(32)[:4].reshape(1, 4, 1).repeat(24, 2),
+                                                           f32(1, 4, 24)], ROWS),
+    "scatter_elements_add": ("ScatterElements", dict(axis=1, reduction="add"), [
+        RNG.permutation(32)[:4].reshape(1, 4, 1).repeat(24, 2), f32(1, 4, 24)], ROWS),
+    "tile": ("Tile", {}, [np.int64([1, 2, 3])], ROWS),
+    "argmax": ("ArgMax", dict(axis=1, keepdims=0), [], MAP, "ranks"),
+    "argmin": ("ArgMin", dict(axis=-1), [], ROWS, "ranks"),
+    "lrn": ("LRN", dict(size=5, alpha=0.1, beta=0.75, bias=1.0), [], MAP),
+    "lrn_large": ("LRN", dict(size=5, alpha=1e-4), [], MAP, "thousands"),
+    "instance_norm": ("InstanceNormalization", {}, [f32(8), f32(8)], MAP),
+    "grid_sample": ("GridSample", {}, [np.clip(f32(1, 9, 11, 2) / 2, -1.2, 1.2)], MAP),
+    "roi_align": ("RoiAlign", dict(output_height=3, output_width=3, sampling_ratio=2, spatial_scale=0.5),
+                  [np.float32([[2, 3, 20, 22], [0, 0, 9, 13]]), np.int64([0, 0])], MAP),
+    "lstm": ("LSTM", dict(hidden_size=6), [f32(1, 24, 5), f32(1, 24, 6), f32(1, 48)], (7, 1, 5)),
+    "lstm_both": ("LSTM", dict(hidden_size=6, direction="bidirectional"), [f32(2, 24, 5), f32(2, 24, 6), f32(2, 48)], (7, 2, 5)),
+    "gru": ("GRU", dict(hidden_size=6, linear_before_reset=1), [f32(1, 18, 5), f32(1, 18, 6), f32(1, 36)], (7, 1, 5)),
+    "gru_reset_after": ("GRU", dict(hidden_size=6), [f32(1, 18, 5), f32(1, 18, 6), f32(1, 36)], (7, 1, 5)),
+    # what lower.py writes, or the standard's own definition
+    "sum": ("Sum", {}, [f32(8, 1, 1), f32(14)], MAP),
+    "mean": ("Mean", {}, [f32(8, 1, 1), f32(14)], MAP),
+    "reciprocal": ("Reciprocal", {}, [], MAP, "above1"),
+    "trilu": ("Trilu", dict(upper=0), [np.int64(1)], ROWS),
+    "lp_normalize": ("LpNormalization", dict(axis=1), [], MAP),
+    "global_lp_pool": ("GlobalLpPool", {}, [], MAP),
+    "lp_pool": ("LpPool", dict(kernel_shape=[2, 2], strides=[2, 2]), [], MAP),
+    "hardmax": ("Hardmax", dict(axis=1), [], MAP, "ranks"),
+    "stft": ("STFT", {}, [np.int64(16), np.hanning(64).astype(np.float32)], (1, 400, 1)),
+    "dft": ("DFT", dict(onesided=1), [None, np.int64(1)], (1, 40, 1)),
+    "dft_complex": ("DFT", dict(inverse=1), [None, np.int64(1)], (1, 40, 2)),
+    "maxpool_dilated": ("MaxPool", dict(kernel_shape=[3, 3], dilations=[2, 2]), [], MAP),
+    "avgpool_dilated": ("AveragePool", dict(kernel_shape=[3, 3], dilations=[2, 2], pads=[1] * 4), [], MAP),
+    "avgpool_ceil": ("AveragePool", dict(kernel_shape=[3, 3], strides=[2, 2], ceil_mode=1), [], MAP),
+    "avgpool_ceil_pad": ("AveragePool", dict(kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 0, 0], ceil_mode=1), [], MAP),
+    "deconv_same": ("ConvTranspose", dict(strides=[2, 2], auto_pad="SAME_UPPER"), [f32(8, 6, 3, 3)], MAP),
+    "resize_crop": ("Resize", dict(mode="linear", coordinate_transformation_mode="tf_crop_and_resize", extrapolation_value=2.0),
+                    [np.float32([0, 0, 0.2, 0.1, 1, 1, 1.2, 0.9]), None, np.int64([1, 8, 10, 9])], MAP),
+    "resize_axes": ("Resize", dict(mode="linear", axes=[3, 2]), [None, None, np.int64([20, 9])], MAP),
+    "resize_aspect": ("Resize", dict(mode="linear", axes=[2, 3], keep_aspect_ratio_policy="not_larger"),
+                      [None, None, np.int64([20, 31])], MAP),
+    "resize_channels": ("Resize", dict(mode="linear"), [None, None, np.int64([1, 5, 14, 14])], MAP),
+    "selu": ("Selu", {}, [], MAP),
+    "celu": ("Celu", dict(alpha=0.8), [], MAP),
+    "shrink": ("Shrink", dict(lambd=0.4, bias=0.1), [], MAP, "eighths"),
+    "softsign": ("Softsign", {}, [], MAP),
+    "thresholded_relu": ("ThresholdedRelu", dict(alpha=0.3), [], MAP, "eighths"),
+    "log_softmax": ("LogSoftmax", dict(axis=-1), [], ROWS),
+    "group_norm": ("GroupNormalization", dict(num_groups=4), [f32(4), f32(4)], MAP),
+    "variance_norm": ("MeanVarianceNormalization", {}, [], MAP),
+    "reduce_log_sum_exp": ("ReduceLogSumExp", {}, [np.int64([1])], MAP),
+    "reduce_sum_square": ("ReduceSumSquare", {}, [np.int64([1])], MAP),
+    "center_crop_pad": ("CenterCropPad", dict(axes=[2, 3]), [np.int64([10, 18])], MAP),
+    "einsum": ("Einsum", dict(equation="bhqd,bkhd->bhqk"), [f32(1, 9, 8, 14)], MAP),
+    "rms_norm_fused": ("SimplifiedLayerNormalization", dict(axis=-1, epsilon=1e-5), [f32(576)], (1, 32, 576), "hidden"),
+    "einsum_trace": ("Einsum", dict(equation="abcd,cde->bea"), [f32(14, 14, 5)], MAP),
 }
+# of the input, where the operator has a domain or a weak spot
+RANGE = {"hidden": lambda x: x * np.geomspace(0.02, 1500, x.shape[1], dtype=np.float32)[:, None],
+         "unit": np.tanh, "thousands": lambda x: 1000 * x, "above1": lambda x: np.abs(x) + 1,
+         "eighths": lambda x: np.rint(x * 8) / 8,  # exact in fp16, for functions that jump
+         "ranks": lambda x: x.reshape(-1).argsort().argsort().reshape(x.shape).astype(np.float32)}
 
 
 def model(name):
-    op, attrs, consts, shape = CASES[name]
+    op, attrs, consts, shape, *domain = CASES[name]
     ins = ["x"] + ["" if c is None else "c%d" % k for k, c in enumerate(consts)]
     g = h.make_graph([h.make_node(op, ins, ["y"], **attrs)], name, [h.make_tensor_value_info("x", T.FLOAT, shape)],
-                     [h.make_tensor_value_info("y", T.FLOAT, None)],
+                     [h.make_tensor_value_info("y", T.INT64 if op.startswith("Arg") else T.FLOAT, None)],
                      [numpy_helper.from_array(np.asarray(c), "c%d" % k) for k, c in enumerate(consts) if c is not None])
     m = h.make_model(g, opset_imports=[h.make_opsetid("", 20)])
     m.ir_version = 9
-    return m, f32(*shape)
+    x = f32(*shape)
+    return m, RANGE[domain[0]](x) if domain else x
 
 
 def one(name):

@@ -1135,12 +1135,20 @@ end
 
 LEAF_SIZE = { "b" => 1, "h" => 2, "w" => 4, "l" => 8, "s" => 4, "d" => 8 }
 
+# The padding from FROM to TO of the class F, the second half of an eightbyte that has a float in the first, on x86-64: it is declared as
+# a float, because bytes there would make the eightbyte INTEGER, not SSE (System V).
+def sse_pad?(f, from, to)
+  !$arm64_abi && from % 8 == 4 && to == from + 4 &&
+    f.drop(4).none? { |lf| as_int(lf[1]) / 8 == from / 8 && lf[2] != "s" && lf[2] != "d" }
+end
+
 # Read an (abi-type ...) form, add it to the module and write the QBE type declaration.
 def declare_abi_type(mod, f)
   raise BadIR, "abi-type form" if f.length < 5
   name = pstr(f[1])
   size = as_int(f[2])
   align = as_int(f[3])
+  raise Refused, "abi-type #{name}: alignment #{align} (a class with an AVX vector)" if [32, 64].include?(align)
   raise BadIR, "abi-type #{name}: alignment #{align}" unless [1, 2, 4, 8, 16].include?(align)
   spec = f[4]
   # A name has one shape: a second, other one would give the values of the first type the wrong registers.
@@ -1153,6 +1161,7 @@ def declare_abi_type(mod, f)
   why = nil
   fields = nil
   ints = nil
+  talign = align
   case shape
   when "memory"
     fields = "#{size}"
@@ -1171,12 +1180,17 @@ def declare_abi_type(mod, f)
       ks = LEAF_SIZE[k]
       raise BadIR, "abi-type #{name}: leaf at #{off} out of order or overlapping" if off < cur
       raise Refused, "abi-type #{name}: member at offset #{off} is not naturally aligned" if off % ks != 0
-      parts << "b #{off - cur}" if off > cur
+      parts << (sse_pad?(f, cur, off) ? "s" : "b #{off - cur}") if off > cur
       parts << k
       cur = off + ks
     end
-    raise BadIR, "abi-type #{name}: leaves exceed the size" if cur > size
-    parts << "b #{size - cur}" if size > cur
+    # (a tail of half floats has a leaf with two bytes more: be/nfcxx_ir.c, ir_leaves_half)
+    raise BadIR, "abi-type #{name}: leaves exceed the size" if cur > size && (cur > size + 2 || !%w[s d].include?(f[-1][2]))
+    if !$arm64_abi && size == 16 && cur <= 8
+      talign = 8 # the second eightbyte is padding: it has no class, and takes no register
+    elsif size > cur
+      parts << (sse_pad?(f, cur, size) ? "s" : "b #{size - cur}")
+    end
     fields = parts.join(", ")
     shape = "leaves"
     # AArch64: a homogeneous float aggregate of up to four members takes FP registers, any other up to 16 bytes size/8 integer ones
@@ -1187,7 +1201,7 @@ def declare_abi_type(mod, f)
     raise BadIR, "abi-type #{name}: unknown shape #{form_text(spec)}"
   end
   mod.abi[name] = AbiType.new(tn, size, align, shape, why, ints, form_text(f))
-  mod.out << "type #{tn} = align #{align} { #{fields} }" unless fields.nil?
+  mod.out << "type #{tn} = align #{talign} { #{fields} }" unless fields.nil?
 end
 
 # The AbiType of an aggregate type form, or nil (an IR without (abi-type ...) keeps the pointer convention).

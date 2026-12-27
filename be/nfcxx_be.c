@@ -222,6 +222,10 @@ void nf_put_unqualified_type(a_type_ptr type)
         fputs("(array 16 unsigned_char)", nf_out);
         break;
       }
+      if (nf_ld_blob && (type->variant.float_kind == fk_std_float32 || type->variant.float_kind == fk_std_float64)) {
+        fputs(type->variant.float_kind == fk_std_float32 ? "float" : "double", nf_out); /* IR mode: the same formats, and the same registers */
+        break;
+      }
       nf_put_atom(float_kind_name(type->variant.float_kind, /*use_C_form=*/FALSE));
       break;
     case tk_pointer:
@@ -761,6 +765,9 @@ void back_end(void)
   const char *file_name = il_header.primary_source_file->file_name;
   const char *slash = strrchr(file_name, '/');
 
+  if (mode != NULL && strcmp(mode, "none") == 0) {
+    return;   /* front-end only (e.g., --create_pch) */
+  }
   if (mode != NULL && strcmp(mode, "ir") == 0) {
     nfcxx_ir_back_end();   /* mid-level IR (nfcxx_ir.c) instead of the IL dump */
     return;

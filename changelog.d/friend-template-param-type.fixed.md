@@ -1,0 +1,1 @@
+- A friend function template of a class template with a default for a parameter whose type names an earlier non-type parameter (`template <bool B = X, enable_if_t<B, int> = 0> friend …`) is found by its calls (range-v3's test iterators).

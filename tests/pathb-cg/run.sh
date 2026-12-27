@@ -156,16 +156,23 @@ EOF
 printf '#include <stdlib.h>\nint far; int next(int x) { return x + 1; } int last(int); struct big { long x[9]; } copy(struct big); int smash(long);\nvoid see(long *p, int *t, int *f) { p[8] += *t + (f == &far); }\nint main(int c, char **v) { struct big b = {{1,2,3,4,5,6,7,8,9}}; b = copy(b); return b.x[0] != 1 || b.x[8] != 11 || last(4) != 5 || smash(atoi(v[1])) != 65; }\n' > "$work/opt.c"
 options() {
   local o out=
-  for o in "" "-G strong" "-G all" -n -A -S; do
+  for o in "" "-G strong" "-G all" -n -A -S -z; do
     "$work/pathb-cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
     case $o in
       -G*) out=$( ("$work/opt" 28) 2>&1); [ $? = 134 ] && grep -q smashing <<<"$out" ;;
       -n) ! grep -q xmm "$work/opt.s" ;;
       -A) grep -q 'movq \$there, ' "$work/opt.s" && grep -q 'movq \$far, ' "$work/opt.s" && ! grep -q GOTPCREL "$work/opt.s" ;;
       -S) ! grep -q 'jmp next' "$work/opt.s" && grep -q 'callq next' "$work/opt.s" ;;
-      "") grep -q 'jmp next' "$work/opt.s" ;;
+      -z) ! grep -q 'p2align 4' "$work/opt.s" ;;
+      "") grep -q 'jmp next' "$work/opt.s" && grep -q 'p2align 4' "$work/opt.s" ;;
     esac && echo "ok $o" || echo "FAIL $o: ${out-}"
   done
+  # -z: straight-line non-pow2 div keeps idiv, loop div still expands to magic multiply, -z -V skips loop vectorization
+  printf 'export function w $d0(w %%x) {\n@s\n\t%%q =w div %%x, 10\n\tret %%q\n}\n' > "$work/div0.il"
+  "$work/pathb-cg" -z -o "$work/div0z.s" "$work/div0.il" && "$work/pathb-cg" -o "$work/div0o.s" "$work/div0.il" &&
+    grep -q 'idivl' "$work/div0z.s" && ! grep -q 'idivl' "$work/div0o.s" && echo "ok -z div0" || echo "FAIL -z div0"
+  printf 'export function w $d1(w %%x, w %%n) {\n@s\n\tjmp @h\n@h\n\t%%i =w phi @s 0, @h %%j\n\t%%a =w phi @s %%x, @h %%q\n\t%%q =w div %%a, 10\n\t%%j =w add %%i, 1\n\t%%c =w csltw %%j, %%n\n\tjnz %%c, @h, @e\n@e\n\tret %%q\n}\n' > "$work/div1.il"
+  "$work/pathb-cg" -z -o "$work/div1z.s" "$work/div1.il" && ! grep -q 'idivl' "$work/div1z.s" && echo "ok -z div1" || echo "FAIL -z div1"
   # -N: the null check goes before a load that is used and before a store, not before a call, another page or a load that nothing uses
   local f
   for f in "gone %v =w loadsw %q|%q 16|ret %v" "gone storew 1, %q|%q 4092|ret 0" "gone %u =w vloadub %q|%q 0|ret 0" "stays storew 1, %q|%q 4096|ret 0" \
@@ -348,6 +355,84 @@ if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/re
    [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
 else echo "FAIL counts for products in loops"; fail=1; fi
 
+# jump threading (jumpthread, opt.cpp): redirects unconditional predecessors through pure Jnz blocks
+# whose Phi (or Cmp on Phi) is known along the incoming edge, eliminating the redundant branch
+cat > "$work/jthread.il" <<'EOF'
+export function w $jt_phi(w %x, l %p) {
+@start
+	%c =w csgtw %x, 0
+	jnz %c, @pos, @neg
+@pos
+	storew 1, %p
+	jmp @join
+@neg
+	storew 2, %p
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg 0
+	jnz %flag, @then, @else
+@then
+	ret 111
+@else
+	ret 222
+}
+export function w $jt_cmp(w %x, w %y) {
+@start
+	jnz %x, @fast, @slow
+@fast
+	jmp @check
+@slow
+	jmp @check
+@check
+	%v =w phi @fast 42, @slow %y
+	%eq =w ceqw %v, 42
+	jnz %eq, @hit, @miss
+@hit
+	%out =w phi @check 100
+	ret %out
+@miss
+	ret 200
+}
+export function w $jt_phi_val(w %x, w %y) {
+@start
+	%c0 =w ceqw %x, 0
+	jnz %c0, @direct, @branch
+@direct
+	jmp @hit
+@branch
+	%c1 =w csgtw %x, 0
+	jnz %c1, @pos, @neg
+@pos
+	jmp @join
+@neg
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg %y
+	%val =w phi @pos 77, @neg %x
+	jnz %flag, @hit, @miss
+@hit
+	%res =w phi @direct 10, @join %val
+	ret %res
+@miss
+	ret 99
+}
+EOF
+cat > "$work/jthread.c" <<'EOF'
+int jt_phi(int, int *), jt_cmp(int, int), jt_phi_val(int, int);
+int main(void) {
+  int m = 0;
+  if (jt_phi(5, &m) != 111 || m != 1) return 1;
+  if (jt_phi(-3, &m) != 222 || m != 2) return 2;
+  if (jt_cmp(1, 0) != 100 || jt_cmp(0, 42) != 100 || jt_cmp(0, 7) != 200) return 3;
+  if (jt_phi_val(0, 0) != 10 || jt_phi_val(5, 0) != 77 || jt_phi_val(-4, 1) != -4 || jt_phi_val(-4, 0) != 99) return 4;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work/jthread.c" "$work/jthread.s" && "$work/jthread" &&
+   [ "$(awk '/^jt_phi:/ { f = 1 } /^jt_cmp:/ { f = 0 } f && /^\tj[a-ln-z]+ / { n++ } END { print n + 0 }' "$work/jthread.s")" = 1 ]; then
+  echo "ok jump threading"
+else echo "FAIL jump threading"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
@@ -421,7 +506,35 @@ usage() { # STATUS PATTERN ARGUMENTS...
   "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
 }
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
-  usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; usage 1 'not supported for target' -t csky --obj; } > "$work/usage"; result "the command line" "$work/usage"
+
+# direct object emission (--obj / -c): identical to pathb-cg -o a.s && qbe-as -o b.o a.s, and links & runs
+if "$cg" --obj -o "$work/obj_a.o" "$work/hoist.il" && "$cg" -o "$work/obj_a.s" "$work/hoist.il" &&
+   { [ -z "$as" ] || { "$as" -o "$work/obj_b.o" "$work/obj_a.s" && cmp -s "$work/obj_a.o" "$work/obj_b.o"; }; } &&
+   cc -o "$work/obj_run" "$work/hoist.c" "$work/obj_a.o" && "$work/obj_run" &&
+   "$cg" -c -o "$work/obj_c.o" "$work/hoist.il" && cmp -s "$work/obj_a.o" "$work/obj_c.o"; then
+  echo "ok direct object emission (--obj / -c)"
+else
+  echo "FAIL direct object emission (--obj / -c)"; fail=1
+fi
+
+# parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
+ruby -e '
+  puts "type :pair = { d, l }"
+  puts "data $g0 = { l 42 }"
+  400.times do |i|
+    puts "dbgfile \"f#{i % 5}.c\"" if i % 40 == 0
+    puts "export function d $f_#{i}(d %x, l %n) {\n@start\n  dbgloc #{i + 1}, 1\n  %c0 =w csgtl %n, 0\n  jnz %c0, @loop, @done"
+    puts "@loop\n  %i =l phi @start 0, @loop %i1\n  %s =d phi @start d_#{i + 1}.5, @loop %s1"
+    puts "  %s1 =d add %s, %x\n  %i1 =l add %i, 1\n  %c =w csltl %i1, %n\n  jnz %c, @loop, @done"
+    puts "@done\n  %r =d phi @start d_0.25, @loop %s1\n  ret %r\n}"
+  end
+' > "$work/par.il"
+if "$cg" -V -j 1 -o "$work/par1.s" "$work/par.il" && "$cg" -V -j 4 -o "$work/par4.s" "$work/par.il" && cmp -s "$work/par1.s" "$work/par4.s"; then
+  echo "ok parallel codegen (-j 1 == -j 4)"
+else
+  echo "FAIL parallel codegen (-j 1 != -j 4)"; fail=1
+fi
 
 # values that change places, in slots near and far (swap.rb)
 for n in 24 300; do

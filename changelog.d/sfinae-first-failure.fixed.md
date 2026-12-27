@@ -1,0 +1,1 @@
+- The substitution of a function template stops at the first parameter that fails, before a trailing return type that would be an error (asio's `post` before C++20), and a variable template specialization of an ill-formed type is a substitution failure where it is named (range-v3).

@@ -1,0 +1,130 @@
+(ir-module "deduce_known_decltype.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "a" int 4 4)
+  (store int $"a" (const int 40))
+  (let %0 long (call long &"_Z1fI1FPiEDTcl7size_okclscPFRDTcl4maketlT_fp_EEEvELDnEEEET0_" $"a"))
+  (let %1 bool (ne long %0 (const long 40)))
+  (let %2 bool (const bool 1))
+  (if %1
+    (then)
+    (else
+      (let %3 long (call long &"_Z1gI1FPiEDTcl7size_okcvRVKDTtlT_fp_EEcl2dvIS3_EEEET0_" $"a"))
+      (let %4 bool (ne long %3 (const long 41)))
+      (set %2 %4)))
+  (let %5 bool (const bool 1))
+  (if %2
+    (then)
+    (else
+      (let %6 char (call char &"_Z1hI1FPiEDTcl6is_clsscPDTcvT_fp_ELDnEEET0_" $"a"))
+      (let %7 int (iconv int %6))
+      (let %8 bool (ne int %7 (const int 42)))
+      (set %5 %8)))
+  (if %5
+    (then
+      (block
+        (return (const int 1)))))
+  (let %9 int (call int &"_Z1kIcEiz" (variadic 0) (const int 5)))
+  (let %10 bool (ne int %9 (const int 2)))
+  (let %11 bool (const bool 1))
+  (if %10
+    (then)
+    (else
+      (let %12 long (call long &"_Z1kIliEDTcl7size_okclscPFRDTcvT_fp_EvELDnEEEET0_" (const int 5)))
+      (let %13 bool (ne long %12 (const long 1)))
+      (set %11 %13)))
+  (if %11
+    (then
+      (block
+        (return (const int 2)))))
+  (return (const int 0)))
+
+(function "_Z1fI1FPiEDTcl7size_okclscPFRDTcl4maketlT_fp_EEEvELDnEEEET0_"
+  (ret long)
+  (params (param %0 "b" (ptr int)))
+  (weak)
+  (slot "b" (ptr int) 8 8)
+  (slot "tmp" (struct "F") 8 8)
+  (store (ptr int) $"b" %0)
+  (let %1 (ptr int) (load (ptr int) $"b"))
+  (eval (call void &"_ZN1FC1EPi" $"tmp" %1))
+  (let %2 (ptr int) (load (ptr int) $"tmp"))
+  (nonnull %2)
+  (let %3 int (load int %2))
+  (let %4 long (iconv long %3))
+  (return %4))
+
+(function "_Z1gI1FPiEDTcl7size_okcvRVKDTtlT_fp_EEcl2dvIS3_EEEET0_"
+  (ret long)
+  (params (param %0 "b" (ptr int)))
+  (weak)
+  (slot "b" (ptr int) 8 8)
+  (slot "tmp" (struct "F") 8 8)
+  (store (ptr int) $"b" %0)
+  (let %1 (ptr int) (load (ptr int) $"b"))
+  (eval (call void &"_ZN1FC1EPi" $"tmp" %1))
+  (let %2 (ptr int) (load (ptr int) $"tmp"))
+  (nonnull %2)
+  (let %3 int (load int %2))
+  (let %4 int (wadd int %3 (const int 1)))
+  (let %5 long (iconv long %4))
+  (return %5))
+
+(function "_Z1hI1FPiEDTcl6is_clsscPDTcvT_fp_ELDnEEET0_"
+  (ret char)
+  (params (param %0 "b" (ptr int)))
+  (weak)
+  (slot "b" (ptr int) 8 8)
+  (slot "tmp" (struct "F") 8 8)
+  (store (ptr int) $"b" %0)
+  (let %1 (ptr int) (load (ptr int) $"b"))
+  (eval (call void &"_ZN1FC1EPi" $"tmp" %1))
+  (let %2 (ptr int) (load (ptr int) $"tmp"))
+  (nonnull %2)
+  (let %3 int (load int %2))
+  (let %4 int (wadd int %3 (const int 2)))
+  (let %5 char (iconv char %4))
+  (return %5))
+
+(function "_Z1kIcEiz"
+  (ret int)
+  (params (ellipsis))
+  (weak)
+  (return (const int 2)))
+
+(function "_Z1kIliEDTcl7size_okclscPFRDTcvT_fp_EvELDnEEEET0_"
+  (ret long)
+  (params (param %0 "b" int))
+  (weak)
+  (slot "b" int 4 4)
+  (store int $"b" %0)
+  (return (const long 1)))
+
+(function "_ZN1FC1EPi"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "F")))) (param %1 "q" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "F"))) 8 8)
+  (slot "q" (ptr int) 8 8)
+  (store (ptr (struct "F")) $"tmp" %0)
+  (store (ptr int) $"q" %1)
+  (let %2 (ptr int) (load (ptr int) $"q"))
+  (let %3 (ptr (struct "F")) (load (ptr (struct "F")) $"tmp"))
+  (nonnull %3)
+  (store (ptr int) %3 %2)
+  (return))
+
+(function "_ZN1FC2EPi"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "F")))) (param %1 "tmp" (ptr int)))
+  (weak)
+  (slot "tmp" (const (ptr (struct "F"))) 8 8)
+  (slot "tmp.1" (ptr int) 8 8)
+  (store (ptr (struct "F")) $"tmp" %0)
+  (store (ptr int) $"tmp.1" %1)
+  (let %2 (ptr (struct "F")) (load (ptr (struct "F")) $"tmp"))
+  (let %3 (ptr int) (load (ptr int) $"tmp.1"))
+  (eval (call void &"_ZN1FC1EPi" %2 %3))
+  (return))

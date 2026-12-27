@@ -1,0 +1,1 @@
+- A name of an unnamed or inline namespace in `r` was not found in a generic lambda in a block with `using namespace r;`, when a template of `r` instantiated the lambda (range-v3).

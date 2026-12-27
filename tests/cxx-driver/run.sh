@@ -144,6 +144,65 @@ if [ -x "$tmp/main" ]; then
   "$tmp/main"; got=$?
   [ "$got" -eq 42 ] && ok "-isystem header is used (exit 42)" || bad "-isystem header is used" "exit $got, want 42"
 fi
+# the default backend, not named (its own plan, scripts/nfcxx-pathb.rb), and no fallback to gcc: the plan passes the directory on
+printf '#include <sys_only.h>\nint main(void) { return SYS_ONLY - 7; }\n' > "$tmp/src/sysdir.cpp"; cp "$tmp/src/sysdir.cpp" "$tmp/src/sysdir.c"
+printf '#define SYS_ONLY 7\n' > "$tmp/sys/sys_only.h"
+for opt in "-isystem $tmp/sys" "-isystem$tmp/sys" "-idirafter $tmp/sys" "-idirafter$tmp/sys" "-iquote $tmp/inc -isystem $tmp/sys"; do
+  for s in cpp c; do
+    # shellcheck disable=SC2016,SC2086
+    check "default backend: ${opt//$tmp\//} (.$s)" env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none sh -c '"$0" -o "$@" && "$1"' "$nfcxx" "$tmp/sysdir" $opt "$tmp/src/sysdir.$s"
+  done
+done
+# What a build system asks before it compiles (scripts/nfcxx-query.rb): Meson knows a compiler by the words of --version
+nfcc=$root/nfcc
+for cc in "$nfcxx" "$nfcc"; do
+  n=${cc##*/}
+  # (macOS's g++ is clang, and is not named as a GNU one)
+  if g++ --version 2>&1 | grep -q 'Free Software Foundation'; then
+    "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && ok "$n --version names the GNU host compiler" || bad "$n --version" "no Free Software Foundation"
+  else
+    "$cc" --version 2>&1 | grep -q 'Free Software Foundation' && bad "$n --version" "a GNU compiler named that is not there" || ok "$n --version names no GNU compiler"
+  fi
+  [ "$("$cc" -dumpmachine 2>&1)" = "$(g++ -dumpmachine)" ] && ok "$n -dumpmachine" || bad "$n -dumpmachine" "$("$cc" -dumpmachine 2>&1 | head -1)"
+  [ "$("$cc" -print-file-name=libc.so.6 2>&1)" = "$(g++ -print-file-name=libc.so.6)" ] && ok "$n -print-file-name" || bad "$n -print-file-name" "differs"
+  "$cc" -Wl,--version 2>&1 | grep -qi 'ld\|gold\|linker' && ok "$n -Wl,--version" || bad "$n -Wl,--version" "no linker's name"
+  "$cc" -E -v -x c++ /dev/null 2>&1 | grep -q '^#include <...> search starts here' && ok "$n -E -v" || bad "$n -E -v" "no search list"
+done
+# -pthread defines _REENTRANT (autoconf's AX_PTHREAD looks at it), on every back end
+printf '#ifndef _REENTRANT\n#error no _REENTRANT\n#endif\nint main(void) { return 0; }\n' > "$tmp/src/pt.cpp"; cp "$tmp/src/pt.cpp" "$tmp/src/pt.c"
+for b in "" gcc pathb; do
+  check "-pthread's _REENTRANT (nfcxx, ${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} "$nfcxx" -pthread "$tmp/src/pt.cpp" -o "$tmp/pt"
+  check "-pthread's _REENTRANT (nfcc, ${b:-default} backend)" env -u NFCC_BACKEND ${b:+NFCC_BACKEND=$b} "$nfcc" -pthread "$tmp/src/pt.c" -o "$tmp/pt"
+done
+# A precompiled header (scripts/nfcxx-pch.rb), as CMake's target_precompile_headers makes and uses it
+printf '#ifndef PRE\n#define PRE 5\n#endif\ninline int pre(void) { return PRE; }\n' > "$tmp/src/pre.hxx"
+printf 'int main() { return pre() - 5; }\n' > "$tmp/src/usepre.cpp"
+# warnings: none about a GCC pragma that the front end does not know (GCC gives none by default), and none at all with -w
+printf '#pragma GCC diagnostic push\n#pragma GCC frob\nint f(void) { return 0; return 1; }\n' > "$tmp/src/warn.c"; cp "$tmp/src/warn.c" "$tmp/src/warn.cpp"
+for b in pathb gcc; do for n in nfcxx nfcc; do
+  [ $n$b = nfccgcc ] && continue   # gcc reads the C there
+  cc=$nfcxx x=cpp; [ $n = nfcc ] && { cc=${nfcxx%nfcxx}nfcc; x=c; }
+  out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
+  if [ $b = gcc ]; then :   # eccp's command is EDG's own there
+  elif [[ $out == *unreachable* && $out != *pragma* ]]; then ok "$n ($b): no warning about a GCC pragma"; else bad "$n ($b): no warning about a GCC pragma" "$out"; fi
+  out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -w -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
+  if [ -z "$out" ] && [ -s "$tmp/warn.o" ]; then ok "$n ($b): -w gives no warnings"; else bad "$n ($b): -w gives no warnings" "$out"; fi
+done; done
+# an error message is one line, as GCC's: checks of build systems and tests look for its text (not eccp's: its command is EDG's own)
+printf 'static_assert(sizeof(int) == 1, "a message that is longer than the eighty columns of a terminal, all of it on the same line");\n' > "$tmp/src/long.cpp"
+out=$(env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none "$nfcxx" -c "$tmp/src/long.cpp" -o "$tmp/long.o" 2>&1)
+if grep -q 'long.cpp.*static assertion failed.*a message that is longer .* on the same line' <<<"$out"; then ok "an error message is not wrapped"; else bad "an error message is not wrapped" "$out"; fi
+for b in "" gcc; do
+check "-x c++-header makes X.gch and its dependency file (${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
+done
+check "a source with -include X, X.gch there" sh -c '"$0" -Winvalid-pch -include "$1/src/pre.hxx" "$1/src/usepre.cpp" -o "$1/usepre" && "$1/usepre"' "$nfcxx" "$tmp"
+printf 'int broken(\n' > "$tmp/src/badpre.hxx"
+if "$nfcxx" -x c++-header "$tmp/src/badpre.hxx" -o "$tmp/src/badpre.hxx.gch" > /dev/null 2>&1; then bad "an error in a precompiled header" "accepted"; else ok "an error in a precompiled header"; fi
+# A C library that nfcc links does not depend on the C++ library, also where the linker's --as-needed is off (nixpkgs)
+if [ "$(uname -s)" = Linux ]; then
+  printf 'int three(void) { return 3; }\n' > "$tmp/src/lib3.c"
+  check "nfcc -shared does not need libstdc++" sh -c '"$0" -shared -fPIC -Wl,--no-as-needed "$1/src/lib3.c" -o "$1/lib3.so" && ! readelf -d "$1/lib3.so" | grep "stdc++"' "$nfcc" "$tmp"
+fi
 # -iquote DIR and -idirafter DIR (separate and joined): DIR is an include directory, not an input file
 printf '#include "sepdef.h"\nint main() { return SEP_N == 3 ? 0 : 1; }\n' > "$tmp/src/quote.cpp"
 for opt in -iquote -idirafter; do
@@ -386,6 +445,9 @@ if [ "$NFCXX_BACKEND" = pathb ]; then
     c10 "${r10[@]}" -fno-such-option --no-such-option
     if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
     else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
+    c10 "${r10[@]}" -Qunused-arguments
+    if [ $rc = 0 ] && grep -q "unknown option -Qunused-arguments ignored" <<<"$out"; then ok "pathb ($route): clang's -Q option is said to be unknown"
+    else bad "pathb ($route): clang's -Q option is said to be unknown" "rc $rc: $out"; fi
     c10 "${r10[@]}" -fopenmp
     if [ "$(uname -s)" = Linux ]; then w=0; else w=1; fi   # compiled on Linux (tests/pathb-omp), a warning elsewhere
     if [ $rc = 0 ] && [ "$(grep -c "OpenMP pragmas have no effect" <<<"$out")" = $w ]; then ok "pathb ($route): -fopenmp ($w warnings)"
@@ -619,6 +681,17 @@ if [ -n "$f16ld" ]; then
   check "flags: -fuse-ld=$f16ld links (the linker is named)" sh -c "'$nfcxx' -fuse-ld=$f16ld '$f16/m.cpp' -o '$f16/m3' && '$f16/m3'"
 else
   echo "skip flags: -fuse-ld=NAME (no ld.bfd, ld.lld, ld.gold or ld.mold on PATH)"
+fi
+
+# nfld is this repository's (gcc has no such name): both ways to ask for it, a shared library, and a link that nfld leaves to the
+# system's linker, which NFLD_FALLBACK_LOG tells
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+  : > "$f16/nfld.log"
+  check "flags: -fuse-ld=nfld, NFCXX_LD=nfld" sh -c "export NFLD_FALLBACK_LOG='$f16/nfld.log'
+    '$nfcxx' -fuse-ld=nfld '$f16/m.cpp' -o '$f16/m4' && '$f16/m4' && NFCXX_LD=nfld '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m5' && '$f16/m5' &&
+    NFCXX_LD=nfld '$nfcxx' --backend=gcc -shared -fPIC '$f16/m.cpp' -o '$f16/m.so' && test ! -s '$f16/nfld.log'"
+  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--emit-relocs -o '$f16/m6' && '$f16/m6' &&
+    grep -q 'emit-relocs' '$f16/nfld.log'"
 fi
 
 # 17. An option that ends like a source is an option: a directory named NAME.c, the output NAME.cpp.

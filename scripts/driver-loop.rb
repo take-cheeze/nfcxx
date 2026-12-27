@@ -102,6 +102,7 @@ end
 class Unported < StandardError
 end
 
+require_relative "nfcxx-query"
 require_relative "pathb-options"
 
 C_LANGS = %w[c none assembler assembler-with-cpp].freeze
@@ -115,6 +116,13 @@ INDIRECT_REFUSED = %w[-mindirect-branch=* -mfunction-return=* -mharden-sls=* -mb
 ISA_OPTIONS = %w[-march=* -msse* -mavx* -mfma -mbmi* -mpopcnt -mlzcnt -mf16c -mcx16 -mmmx -mrdrnd -mrdseed].freeze
 M_NO_EFFECT = %w[-m64 -mtune=* -mcpu=* -mfpmath=* -mcmodel=* -mstackrealign -mpreferred-stack-boundary=*
                  -mtls-dialect=* -mrelax* -masm=* -mno-red-zone -mred-zone].freeze
+# The checks of -fsanitize= that Path B has (docs/notes/ubsan.md): the list, or nil when the option names another one.
+UBSAN_CHECKS = %w[undefined signed-integer-overflow integer-divide-by-zero shift bounds null unreachable return float-cast-overflow].freeze
+def ubsan_checks(option)
+  list = option.start_with?("-fsanitize=") ? option.delete_prefix("-fsanitize=").split(",") : []
+  list.join(",") if !list.empty? && list.all? { |c| UBSAN_CHECKS.include?(c) }
+end
+
 INSTRUMENTATION = %w[-fopenmp* -fsanitize* -fprofile* -fcoverage* --coverage -ftest-coverage -fstack-check -fmudflap].freeze
 FP_MATH = %w[-ffast-math -ffinite-math-only -funsafe-math-optimizations -fassociative-math -freciprocal-math
              -fno-signed-zeros -fno-math-errno].freeze
@@ -122,7 +130,8 @@ NO_EFFECT_F = %w[-fno-strict-aliasing -fwrapv -fno-strict-overflow].freeze
 # Link options passed to the linker unchanged (the bash ld+= group after -l and -L).
 LD_PASS = %w[-static -rdynamic -pie -no-pie -s -nostdlib -nostartfiles -nodefaultlibs -static-libgcc -shared-libgcc
              -pthread -Bstatic -Bdynamic -symbolic -r].freeze
-LD_PATTERNS = %w[-Wl,* -fuse-ld=*].freeze
+# (-B...: a prefix for the tools that gcc runs, which -Bsymbolic-functions is as well: Meson's checks take it as a link option.)
+LD_PATTERNS = %w[-Wl,* -fuse-ld=* -B*].freeze
 
 GCCONLY_PATTERNS = %w[
   -funsigned-char -fshort-enums -fpack-struct* -ftrapv -fgnu89-inline -fms-extensions -fplan9-extensions
@@ -171,6 +180,7 @@ class LoopState
   attr_accessor :pb_m16, :pb_regparm, :nofp, :nounwind, :wchar16
   attr_accessor :backend, :passthrough, :host_gnu_gcc
   attr_accessor :k, :pb_std, :pb_opts, :pb_reason
+  attr_accessor :ld_before   # for each input, how many of the link options (ld) are before it on the command line
   attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc
 
   def initialize(backend, passthrough, host_gnu_gcc)
@@ -196,6 +206,7 @@ class LoopState
     @host_gnu_gcc = host_gnu_gcc
     @pp = []
     @ld = []
+    @ld_before = []
     @inputs = []
     @dts = []
     @dbg = []
@@ -224,6 +235,7 @@ class Env
   # the CUDA driver wrapper's environment and probes (the driver's real run takes them from the shell and the file system)
   attr_accessor :cuda_home, :cuda_driver_env, :cuda_h, :cuda_typedefs, :cudart_version, :lib64, :machine, :shim, :shim_error
   attr_accessor :cuda_header
+  attr_accessor :isa_macros   # -m options to the -D options of the macros they define (nil: none are asked for)
   # the driver the bundle wrapper runs again (nil: the bash driver, root/nfcc)
   attr_accessor :driver
   def initialize
@@ -521,6 +533,9 @@ def run_loop(args, state)
       state.dts << a[0, 3] << a[3..]
     elsif a == "-MP"
       state.dp = 1
+    elsif a == "-pthread"
+      state.pp << "-D_REENTRANT" # as gcc (autoconf's AX_PTHREAD asks for it)
+      state.ld << a
     elsif PP_TAKES_ARG.any? { |flag| a.start_with?(flag) && a.length > flag.length }
       state.pp << a
     elsif a.start_with?("-l") && a.length > 2 || a.start_with?("-L") && a.length > 2
@@ -542,7 +557,7 @@ def run_loop(args, state)
     elsif a.start_with?("-Wa,")
       state.asf << a
     elsif a == "-w" || a.start_with?("-W") || a == "-pedantic"
-      nil
+      state.pbf << a if a == "-w" && state.backend == "pathb" && !state.pbf.include?(a)   # no warnings from the front end
     elsif a == "-Ofast"
       die("#{a} is not supported (changes floating-point semantics)")
     elsif a == "-O" || a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Og"
@@ -592,6 +607,14 @@ def run_loop(args, state)
       gccplain(state, a)
     elsif a.start_with?("-m")
       die("#{a} is not supported") unless gcconly(state, a)
+    elsif state.backend == "pathb" && ubsan_checks(a)
+      # the checks of Path B with their reports (docs/notes/ubsan.md); a later option adds to an earlier one
+      state.pbf << "--sanitize=#{[*state.pbf.grep(/\A--sanitize=/).map { |x| x.delete_prefix("--sanitize=") }, ubsan_checks(a)].join(",")}"
+      state.pbf.reject! { |x| x.start_with?("--sanitize=") && !x.equal?(state.pbf.last) }
+    elsif state.backend == "pathb" && (a == "-fno-sanitize=undefined" || a == "-fno-sanitize=all")
+      state.pbf.reject! { |x| x.start_with?("--sanitize=") }
+    elsif state.backend == "pathb" && a.match?(/\A-fno-sanitize-recover(=(undefined|all))?\z/)
+      nil # the program stops at its first report
     elsif matches_any?(a, INSTRUMENTATION)
       die("#{a} is not supported (instrumentation would be dropped)")
     elsif matches_any?(a, FP_MATH)
@@ -608,12 +631,14 @@ def run_loop(args, state)
         die("#{a} is not supported (not in nfcc's list of harmless -f options)") unless gcconly(state, a)
       end
     elsif a == "-"
+      state.ld_before << state.ld.length
       state.inputs << "c:-"
     elsif a.start_with?("@")
       die("response files (#{a}) are not supported")
     elsif a.start_with?("-")
       die("unsupported option '#{a}'")
     else
+      state.ld_before << state.ld.length
       state.inputs << "#{input_kind(a, state)}:#{a}"
     end
     i += 1
@@ -650,6 +675,7 @@ def pre_loop_exec(args, host, banner_backend = nil, env = nil)
     return [host] + args if EXEC_PREFIXES.include?(a) || a.start_with?("-print-")
   end
   return [host, "-v"] if args == ["-v"]
+  return [host] + args if NfcxxQuery.linker?(args) # -Wl,--version with no input: the linker's
   args.each { |a| return [host] + args if EXEC_TOOLS.include?(a) }
   nil
 end
@@ -777,6 +803,9 @@ def pathb_reason(state, env, extra, csrc = nil)
       end
     end
   end
+  # the macros of the -m options (__AVX__, ...), before the command's own -D, as gcc predefines them
+  isa = state.gccf.select { |a| matches_any?(a, ISA_OPTIONS) }
+  state.pb_opts.concat(env.isa_macros.call(isa)) if env.isa_macros && !isa.empty?
   k2 = 0
   while k2 < state.pp.length
     o = state.pp[k2]
@@ -933,10 +962,14 @@ def compile_mode(state, env)
   end
 end
 
-# The objects of a link, in command-line order: the sources compiled to temporaries, the other inputs as they are.
+# The objects of a link, in command-line order: the sources compiled to temporaries, the other inputs as they are, and the link
+# options between them where they were given (`-Wl,--whole-archive a.a -Wl,--no-whole-archive`, `-la b.a`).
 def link_objects(state, env)
   objs = []
-  state.inputs.each do |entry|
+  given = 0
+  state.inputs.each_with_index do |entry, n|
+    objs.concat(state.ld[given...state.ld_before[n]])
+    given = state.ld_before[n]
     kind, src = entry.split(":", 2)
     if kind == "o"
       objs << src
@@ -947,7 +980,7 @@ def link_objects(state, env)
       objs << obj
     end
   end
-  objs
+  objs.concat(state.ld[given..])
 end
 
 # The link path: compile the sources, keep the other inputs in command-line order, then link with the backend's link.
@@ -966,7 +999,11 @@ def link_mode(state, env)
       atomic = ["-latomic"]
     end
     edg = env.edg_build || "#{env.root}/build/edg"
-    link = [env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *cxx_libs, "-lm", *atomic]
+    libs = [*cxx_libs, "-lm", *atomic]
+    # for what the runtime and any C++ object use: a C library that uses none of them does not get to depend on them (as gcc
+    # does with its own -lgcc_s; some systems' linkers have --as-needed on, others such as nixpkgs' do not)
+    libs = ["-Wl,--push-state,--as-needed", *libs, "-Wl,--pop-state"] unless env.os == "Darwin"
+    link = [env.host, *objs, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *libs]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
     if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)
@@ -983,9 +1020,9 @@ def link_mode(state, env)
     run_cmd(link)
   elsif state.backend == "cil"
     qcc = "#{env.root}/scripts/cil-cc.rb"
-    run_cmd([qcc, *objs, *state.ld, "-o", out])
+    run_cmd([qcc, *objs, "-o", out])
   else
-    run_cmd(["gcc", *objs, *state.ld, "-o", out])
+    run_cmd(["gcc", *objs, "-o", out])
   end
 end
 

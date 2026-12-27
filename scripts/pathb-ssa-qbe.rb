@@ -163,16 +163,16 @@ module Qbe
   LOAD = { "bool" => "loadub", "char" => "loadsb", "signed_char" => "loadsb", "unsigned_char" => "loadub",
            "short" => "loadsh", "unsigned_short" => "loaduh", "int" => "loadsw", "unsigned_int" => "loaduw",
            "long" => "loadl", "long_long" => "loadl", "unsigned_long" => "loadl", "unsigned_long_long" => "loadl",
-           "float" => "loads", "double" => "loadd", "std::float16_t" => "loaduh" }.freeze
+           "float" => "loads", "double" => "loadd", "std::float16_t" => "loaduh", "std::bfloat16_t" => "loaduh" }.freeze
   STORE = { "bool" => "storeb", "char" => "storeb", "signed_char" => "storeb", "unsigned_char" => "storeb",
             "short" => "storeh", "unsigned_short" => "storeh", "int" => "storew", "unsigned_int" => "storew",
             "long" => "storel", "long_long" => "storel", "unsigned_long" => "storel", "unsigned_long_long" => "storel",
-            "float" => "stores", "double" => "stored", "std::float16_t" => "storeh" }.freeze
+            "float" => "stores", "double" => "stored", "std::float16_t" => "storeh", "std::bfloat16_t" => "storeh" }.freeze
   # The std:: float typedefs whose objects are emitted as their bit patterns (storage only): the byte count of each.
-  FLOAT_STORAGE = { "std::float16_t" => 2, "std::float32_t" => 4, "std::float64_t" => 8 }.freeze
+  FLOAT_STORAGE = { "std::float16_t" => 2, "std::bfloat16_t" => 2, "std::float32_t" => 4, "std::float64_t" => 8 }.freeze
   SIZE = { "bool" => 1, "char" => 1, "signed_char" => 1, "unsigned_char" => 1, "short" => 2, "unsigned_short" => 2,
            "int" => 4, "unsigned_int" => 4, "long" => 8, "long_long" => 8, "unsigned_long" => 8,
-           "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2 }.freeze
+           "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2, "std::bfloat16_t" => 2 }.freeze
   EXT = { "char" => "sb", "signed_char" => "sb", "unsigned_char" => "ub", "short" => "sh", "unsigned_short" => "uh" }.freeze
   PACKED = EXT.merge("bool" => "ub").freeze
   BIN = { "wadd" => "add", "wsub" => "sub", "wmul" => "mul", "and" => "and", "or" => "or", "xor" => "xor" }.freeze
@@ -195,7 +195,7 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
+    attr_accessor :ubsan, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
@@ -227,6 +227,7 @@ module Qbe
   self.module_has_data = false
   self.sp_objects = []
   self.sp_funcs = []
+  self.ubsan = false   # -fsanitize=undefined (docs/notes/ubsan.md): a failed check reports its kind, file and line
   self.debug_lines = false   # -g (pathb-cc): the line table of every function, as --asan has it
   self.dbg_files = {}        # -g: the files of locations outside their function's own file, name => number (asan_dbgloc)
   self.nothrow = {}   # the callees that let no exception out (module_context, nothrow_callees): symbol => true
@@ -250,8 +251,10 @@ module Qbe
   # operation is a call of a __nfcxx_f16_* helper of be/nfcxx_ldrt.c (libnfcxxld.a), which rounds to half after each
   # operation as gcc does. Only at a call, a parameter and a return does it become the C convention's: the low 16 bits of
   # an SSE register (QBE's s class, by `cast`; see f16_to_sse and f16_from_sse in Fn).
-  F16 = "std::float16_t"
-  def f16?(t) = unqual(t) == F16
+  # std::bfloat16_t (the first 16 bits of a float; GCC 16's <format> has it) is the same with __nfcxx_bf16_* helpers.
+  F16 = { "std::float16_t" => "f16", "std::bfloat16_t" => "bf16" }.freeze
+  def f16?(t) = F16.key?(unqual(t))
+  def f16_helper(t, name) = "$__nfcxx_#{F16.fetch(unqual(t))}_#{name}"
 
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
@@ -272,7 +275,7 @@ module Qbe
     return "l" if INT_L.include?(t)
     return "s" if t == "float"
     return "d" if t == "double"
-    return "w" if t == F16
+    return "w" if F16.key?(t)
 
     raise QbeUnsupported, "type #{sx(t)}"
   end
@@ -346,13 +349,15 @@ module Qbe
   # The IEEE binary16 pattern of a decimal float literal (`(const std::float16_t 2.71875)`): the value nearest to it in
   # half precision, ties to even. The literal's printed digits set the precision; the half value must agree with it to
   # within the last printed digit, else the literal is refused. Infinities and NaN are not literals of this emitter.
-  def half_bits(lit)
+  def half_bits(lit, type = "std::float16_t")
     text = (lit.is_a?(Array) && head(lit) == "const" ? lit[2] : lit).to_s
-    return 0x7e00 if Qbe.nan_text?(text) # the positive quiet NaN, as float_bits spells a NaN
+    brain = unqual(type) == "std::bfloat16_t"
+    bits, bias, inf = brain ? [7, 127, 0x7f80] : [10, 15, 0x7c00] # the bits of the significand, the exponent's bias, infinity
+    return inf | 1 << (bits - 1) if Qbe.nan_text?(text) # the positive quiet NaN, as float_bits spells a NaN
 
     v = Float(text)
     raise QbeUnsupported, "float16 literal #{text}" if v.nan?
-    return v.positive? ? 0x7c00 : 0xfc00 if v.infinite?
+    return v.positive? ? inf : inf | 0x8000 if v.infinite?
 
     sig = Qbe.sig_digits(text)
     sign = text.start_with?("-") ? 0x8000 : 0
@@ -362,30 +367,33 @@ module Qbe
     e = Math.log2(a).floor
     e -= 1 while a < 2.0**e
     e += 1 while a >= 2.0**(e + 1)
-    if e < -14
-      bits = sign | (a / 2.0**-24).round(half: :even)
+    if e < 1 - bias
+      pattern = sign | (a / 2.0**(1 - bias - bits)).round(half: :even)
     else
-      m = (a / 2.0**(e - 10)).round(half: :even)
-      if m == 2048
-        m = 1024
+      m = (a / 2.0**(e - bits)).round(half: :even)
+      if m == 2 << bits
+        m = 1 << bits
         e += 1
       end
-      raise QbeUnsupported, "float16 literal #{text} overflows" if e > 15
+      raise QbeUnsupported, "float16 literal #{text} overflows" if e > bias
 
-      bits = sign | ((e + 15) << 10) | (m - 1024)
+      pattern = sign | ((e + bias) << bits) | (m - (1 << bits))
     end
-    decoded = half_value(bits)
+    # (EDG keeps a std::bfloat16_t as a float, and a hexadecimal literal with a float's digits)
+    return pattern if brain
+
+    decoded = half_value(pattern, bits, bias)
     # The half value must print, to the literal's significant digits, as the literal does.
     same = format("%.#{sig - 1}e", decoded.abs) == format("%.#{sig - 1}e", a)
     raise QbeUnsupported, "float16 literal #{text} is not a half value" unless same
-    bits
+    pattern
   end
 
   # The bit pattern of a float literal of n bytes (2 binary16, 4 binary32, 8 binary64): nearest value, ties to even,
   # checked against the literal's printed significant digits as half_bits does. Refused where the literal is not that
   # precision.
-  def float_bits(lit, n)
-    return half_bits(lit) if n == 2
+  def float_bits(lit, n, type = "std::float16_t")
+    return half_bits(lit, type) if n == 2
 
     text = (lit.is_a?(Array) && head(lit) == "const" ? lit[2] : lit).to_s
     # NaN is written as text (`(const float NaN)`, the emitter's spelling); its bits are the positive quiet NaN, as
@@ -415,12 +423,12 @@ module Qbe
     bits
   end
 
-  # The value of a binary16 pattern (for the check in half_bits).
-  def half_value(bits)
-    sign = bits & 0x8000 != 0 ? -1.0 : 1.0
-    ebits = (bits >> 10) & 31
-    mant = bits & 1023
-    mag = ebits.zero? ? mant * 2.0**-24 : (1024 + mant) * 2.0**(ebits - 25)
+  # The value of a pattern of 1 sign bit, the exponent and `bits` bits of significand (for the check in half_bits).
+  def half_value(pattern, bits, bias)
+    sign = pattern & 0x8000 != 0 ? -1.0 : 1.0
+    ebits = (pattern & 0x7fff) >> bits
+    mant = pattern & ((1 << bits) - 1)
+    mag = ebits.zero? ? mant * 2.0**(1 - bias - bits) : ((1 << bits) + mant) * 2.0**(ebits - bias - bits)
     sign * mag
   end
 
@@ -459,14 +467,14 @@ module Qbe
     n = s.bytesize
     while i < n   # (most names need no escape: then the name is the symbol)
       c = s.getbyte(i)
-      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || (c == 36 && i > 0)
+      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || (c == 36 && i > 0) || c >= 128
 
       i += 1
     end
     return s if i == n
 
     s.each_char.with_index.map do |c, j|
-      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." || (c == "$" && j > 0) ? c : "_x#{c.ord.to_s(16)}_"
+      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." || (c == "$" && j > 0) || c.ord >= 128 ? c : "_x#{c.ord.to_s(16)}_"
     end.join
   end
 
@@ -518,6 +526,9 @@ module Qbe
     init = g.find { |x| head(x) == "init" } or return nil
     size = int_lit(g[3])
     align = [int_lit(g[4]), 1].max
+    # x86-64 SysV ABI (3.1.2): align large global/static objects (>= 16 B, outside custom sections)
+    # to 16 bytes so vector loads/stores do not split cache lines.
+    align = [align, 16].max if size >= 16 && !Qbe.ptr32 && !sec
     items = []
     bits = {}   # byte offset -> the bits that the bit-field items put in that byte
     init[1..].each do |item|
@@ -540,7 +551,7 @@ module Qbe
         if (n = FLOAT_STORAGE[unqual(type)])
           # Storage only: the bit pattern of the literal, written as an integer of the same size (no arithmetic on it).
           letter = { 2 => "h", 4 => "w", 8 => "l" }.fetch(n)
-          items << [int_lit(off), n, "#{letter} #{Qbe.float_bits(v, n)}"]
+          items << [int_lit(off), n, "#{letter} #{Qbe.float_bits(v, n, type)}"]
           next
         end
         if (fsize = { "float" => 4, "double" => 8 }[unqual(type)])
@@ -655,14 +666,30 @@ module Qbe
       @abi = abi
       @link = link
       @name = Qbe.symbol(form[1].raw)
-      @ret = form.find { |x| head(x) == "ret" }
-      @params = form.find { |x| head(x) == "params" }.drop(1)
+      @ret = nil
+      @params = nil
+      @slots = []
+      @blocks = []
+      fi = 2
+      fn_len = form.size
+      while fi < fn_len
+        fx = form[fi]
+        fh = head(fx)
+        if fh == "bb"
+          @blocks << fx
+        elsif fh == "slot"
+          @slots << fx
+        elsif fh == "ret"
+          @ret ||= fx
+        elsif fh == "params"
+          @params ||= fx.drop(1)
+        end
+        fi += 1
+      end
       @sret = nil      # the AbiInfo of an aggregate result (the function returns its buffer, the C convention)
       @alias = {}      # a register that names another value: the sret parameter names the result buffer
       @tls_cache = {}  # a thread-local global (raw name) => the temporary that holds its address (hoist_tls)
       @empty_bufs = [] # the buffers of the empty by-value parameters (their registers name them)
-      @slots = form.select { |x| head(x) == "slot" }
-      @blocks = form.select { |x| head(x) == "bb" }
       @lines = []
       @zeroed = {}     # a local slot that a bit-field access reads before any store: zeroed (see zero_slot_once)
       @temps = 0
@@ -670,6 +697,8 @@ module Qbe
       @narrow_loads = {}
       @wide_loads = {}
       @params_set = {}
+      @param_cache = {}
+      @reg_cache = {}
       @f16_params = [] # the numbers of the _Float16 parameters (they arrive in an SSE register)
       @slot = {}
       @jumper = {}     # [target block, source block] => the emitted label whose jump reaches target
@@ -689,14 +718,15 @@ module Qbe
       header
       allocs
       escape_slots if @facts.callees.any? { |raw, _| RETURNS_TWICE.key?(raw) }
+      drop_halted_edges
       plan_phis
       moved, late = late_increments
       @prof_pad_used = false
       @prof_pass_through = Qbe.prof && Qbe.cxx && @form.drop(2).none? { |p| p.is_a?(Array) && %w[eh-noexcept eh-spec].include?(head(p)) }
       @blocks.each do |b|
         @cur = b[1].to_s
-        @loc = nil
         @label = block_label(@cur)
+        @loc = Qbe.ubsan ? ub_block_loc : nil
         @lines << "@#{@label}"
         items = b
         first = 2
@@ -949,31 +979,53 @@ module Qbe
       return {} if Qbe.asan || Qbe.safe || !@facts.lifetimes
 
       index = {}
-      @slots.each_with_index { |s, i| index["$#{s[1].raw}"] = i }
-      return {} unless @blocks.any? { |b| b[2..].any? { |it| head(it) == "life-start" } }
+      @slots.each_with_index { |s, i| index[s[1].raw] = i }
+      has_life = false
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          if head(b[k]) == "life-start"
+            has_life = true
+            break
+          end
+          k += 1
+        end
+        break if has_life
+      end
+      return {} unless has_life
 
       by_num = {}
-      @blocks.each { |b| by_num[b[1].to_s] = b }
       succs = {}
-      @blocks.each { |b| succs[b[1].to_s] = block_successors(b[2..].last) }
       scope_in = {}
-      @blocks.each { |b| scope_in[b[1].to_s] = {} }
-      work = @blocks.map { |b| b[1].to_s }
+      work = []
       queued = {}
-      work.each { |n| queued[n] = true }
+      @blocks.each do |b|
+        bn = b[1].to_s
+        by_num[bn] = b
+        succs[bn] = block_successors(b[-1])
+        scope_in[bn] = {}
+        work << bn
+        queued[bn] = true
+      end
       until work.empty?
         n = work.shift
         queued[n] = false
         cur = scope_in[n].dup
-        by_num[n][2..].each { |it| scope_step(it, index, cur, nil, nil) }
+        blk = by_num[n]
+        k = 2
+        blen = blk.size
+        while k < blen
+          scope_step(blk[k], index, cur, nil, nil, nil)
+          k += 1
+        end
         succs[n].each do |s|
           next unless scope_in[s]
 
           grew = false
-          cur.each_key do |k|
-            next if scope_in[s][k]
+          cur.each_key do |k2|
+            next if scope_in[s][k2]
 
-            scope_in[s][k] = true
+            scope_in[s][k2] = true
             grew = true
           end
           next if !grew || queued[s]
@@ -986,9 +1038,15 @@ module Qbe
       rogue = {}
       @derived = derived_slots(index)
       return {} if @derived.nil?
+      tmp_out = []
       @blocks.each do |b|
         cur = scope_in[b[1].to_s].dup
-        b[2..].each { |it| scope_step(it, index, cur, conflict, rogue) }
+        k = 2
+        blen = b.size
+        while k < blen
+          scope_step(b[k], index, cur, conflict, rogue, tmp_out)
+          k += 1
+        end
       end
       share = {}
       members = {}   # representative => its members' indexes (itself included)
@@ -1010,11 +1068,19 @@ module Qbe
     # derived from a slot (derived_slots).
     def slots_named(x, index, out)
       if x.is_a?(Ref)
-        out << index["$#{x.raw}"] if x.sigil == "$" && index.key?("$#{x.raw}")
+        i = x.sigil == "$" ? index[x.raw] : nil
+        out << i if i
       elsif x.is_a?(String)
-        @derived[x].each { |i| out << i } if @derived && @derived.key?(x)
+        if @derived && (d = @derived[x])
+          out.concat(d)
+        end
       elsif x.is_a?(Array)
-        x.each { |y| slots_named(y, index, out) }
+        k = 0
+        n = x.size
+        while k < n
+          slots_named(x[k], index, out)
+          k += 1
+        end
       end
       out
     end
@@ -1023,7 +1089,7 @@ module Qbe
     # copy of those, and the pointer a call returns when it is given one): register => the indexes of the slots. A use of such a
     # register outside a slot's scope counts as naming the slot there, so a slot whose address is still in a register after its scope
     # has ended is not shared (the facts say where the language puts the end; the address may outlive it by a mistake of the facts).
-    DERIVING = %w[offset index bitcast addr select p2i i2p].freeze
+    DERIVING = { "offset" => true, "index" => true, "bitcast" => true, "addr" => true, "select" => true, "p2i" => true, "i2p" => true }.freeze
     DERIVED_LIMIT = 256
     DERIVED_WORK = 40
 
@@ -1031,14 +1097,31 @@ module Qbe
       derived = {}
       items = []
       users = {}   # register => the indexes of the items that read it
+      reads = []
       @blocks.each do |b|
-        b[2..].each do |it|
-          next unless head(it) == "let" || head(it) == "phi"
-
-          items << it
-          reads = []
-          collect_register_reads(it[3..], reads)
-          reads.each { |r| (users[r] ||= []) << (items.size - 1) }
+        k = 2
+        blen = b.size
+        while k < blen
+          it = b[k]
+          k += 1
+          h = head(it)
+          if h == "phi"
+            idx = items.size
+            items << it
+            reads.clear
+            collect_register_reads_from(it, 3, reads)
+            reads.each { |r| (users[r] ||= []) << idx }
+          elsif h == "let"
+            rv = it[3]
+            if rv.is_a?(Ref) || rv.is_a?(String) ||
+               (rv.is_a?(Array) && (DERIVING.key?(head(rv)) || (head(rv) == "call" && it[2].is_a?(Array) && head(it[2]) == "ptr")))
+              idx = items.size
+              items << it
+              reads.clear
+              collect_register_reads(rv, reads)
+              reads.each { |r| (users[r] ||= []) << idx }
+            end
+          end
         end
       end
       # A worklist, not passes over the whole function until nothing changes: an item is looked at again only when a register it
@@ -1053,7 +1136,12 @@ module Qbe
         it = items[k]
         src = []
         if head(it) == "phi"
-          it[3..].each { |_pred, v| slots_of_operand(v, index, derived, src) }
+          j = 3
+          n = it.size
+          while j < n
+            slots_of_operand(it[j][1], index, derived, src)
+            j += 1
+          end
         elsif it[3].is_a?(Array) && head(it[3]) == "call"
           slots_of_call(it, index, derived, src)
         else
@@ -1078,21 +1166,42 @@ module Qbe
     # The registers (strings) inside an item's operands.
     def collect_register_reads(x, out)
       if x.is_a?(String)
-        out << x
+        out << x if x.getbyte(0) == 37
       elsif x.is_a?(Array)
-        x.each { |y| collect_register_reads(y, out) }
+        k = 0
+        n = x.size
+        while k < n
+          collect_register_reads(x[k], out)
+          k += 1
+        end
+      end
+    end
+
+    def collect_register_reads_from(x, k, out)
+      n = x.size
+      while k < n
+        collect_register_reads(x[k], out)
+        k += 1
       end
     end
 
     # Adds to out the slots an operand or an address expression derives from.
     def slots_of_operand(v, index, derived, out)
       if v.is_a?(Ref)
-        i = v.sigil == "$" ? index["$#{v.raw}"] : nil
+        i = v.sigil == "$" ? index[v.raw] : nil
         out << i if i && !out.include?(i)
       elsif v.is_a?(String)
-        (derived[v] || []).each { |i| out << i unless out.include?(i) }
-      elsif v.is_a?(Array) && DERIVING.include?(head(v))
-        v.each { |y| slots_of_operand(y, index, derived, out) if y.is_a?(Ref) || y.is_a?(String) || y.is_a?(Array) }
+        if (d = derived[v])
+          d.each { |i| out << i unless out.include?(i) }
+        end
+      elsif v.is_a?(Array) && DERIVING.key?(head(v))
+        k = 1
+        n = v.size
+        while k < n
+          y = v[k]
+          slots_of_operand(y, index, derived, out) if y.is_a?(Ref) || y.is_a?(String) || y.is_a?(Array)
+          k += 1
+        end
       end
       out
     end
@@ -1101,16 +1210,22 @@ module Qbe
     def slots_of_call(it, index, derived, out)
       return out unless it[2].is_a?(Array) && head(it[2]) == "ptr"
 
-      it[3][3..].each { |a| slots_of_operand(a, index, derived, out) }
+      call = it[3]
+      k = 3
+      n = call.size
+      while k < n
+        slots_of_operand(call[k], index, derived, out)
+        k += 1
+      end
       out
     end
 
     # One statement of a block, run on the set `cur` of the slots in scope (indexes). With `conflict` and `rogue` (the last pass, on
     # the sets that the fixpoint found) it also records which slots overlap and which are named outside their scope.
-    def scope_step(it, index, cur, conflict, rogue)
+    def scope_step(it, index, cur, conflict, rogue, tmp_out)
       case head(it)
       when "life-start"
-        i = index[it[1].is_a?(Ref) ? "$#{it[1].raw}" : ""]
+        i = it[1].is_a?(Ref) ? index[it[1].raw] : nil
         return unless i
 
         if conflict
@@ -1124,12 +1239,14 @@ module Qbe
         end
         cur[i] = true
       when "life-end"
-        i = index[it[1].is_a?(Ref) ? "$#{it[1].raw}" : ""]
+        i = it[1].is_a?(Ref) ? index[it[1].raw] : nil
         cur.delete(i) if i
       else
         return unless rogue
 
-        slots_named(it, index, []).each { |i| rogue[i] = true unless cur[i] }
+        tmp_out.clear
+        slots_named(it, index, tmp_out)
+        tmp_out.each { |i| rogue[i] = true unless cur[i] }
       end
     end
 
@@ -1187,7 +1304,7 @@ module Qbe
       end
       order.each do |i|
         s = @slots[i]
-        @slot["$#{s[1].raw}"] = "%o#{@share[i] || i}"
+        @slot[s[1].raw] = "%o#{@share[i] || i}"
         next if @share.key?(i)   # a member of a group: its representative's object
 
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
@@ -1327,7 +1444,7 @@ end
       ref = item[1]
       return unless ref.is_a?(Ref) && ref.sigil == "$"
 
-      tmp = @slot["$#{ref.raw}"]
+      tmp = @slot[ref.raw]
       osz = tmp && @asan_osz[tmp]
       return unless osz
 
@@ -1403,12 +1520,30 @@ end
       rv = item[3]
       # An integer load can extend directly to a long. QBE also
       # accepts the low word of that long at any original word uses.
-      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::INT_W.include?(t)
+      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::CLASS[t] == "w"
         @narrow_loads[r] = true
       elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
         @wide_loads[rv[2]] = true
       end
     end
+
+    # -fsanitize: the location at the start of the block @label, which is the one at the end of the first block written that jumps to it
+    # (a statement goes on over the blocks of its conditions, and only its first block has the (loc ...)).
+    def ub_block_loc
+      @ub_locs ||= {}
+      @lines[(@ub_from || 0)..].each do |l|
+        l.scan(/@([^\s,]+)/) { |(name)| @ub_locs[name] ||= @loc } if @loc && l.start_with?("  j")
+      end
+      @ub_from = @lines.size
+      @ub_locs[@label]
+    end
+
+    # -fsanitize: the report of a failed check (be/nfcxx_ldrt.c, __nfcxx_ubsan_report), which does not return. KIND is scripts/pathb-qbe-emit.rb's
+    # UB_KIND.
+    def ub_report(kind) = "  call $__nfcxx_ubsan_report(w #{kind}, #{@loc ? sp_where : "l $__nfcxx_ubf#{@ubfiles["??"] ||= @ubfiles.length}, w 0"})"
+
+    # the kinds of check_call's codes: a zero divisor, an overflow, a shift count, a conversion from a float, a null pointer, a subscript
+    UB_CODE = [0, 2, 1, 3, 8, 5, 4, 9].freeze
 
     # The location a failed check reports: the file (its data name, see Qbe.ubfile_data) and the line of the last
     # (loc ...) statement before the check in its block, or 0 when there is none (pathb-qbe-emit.rb's sp_where).
@@ -1539,6 +1674,8 @@ end
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
       raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
       name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
+      # `%=` is a number of the helper's own: two templates of a unit can define labels of one name with it (gmp's asm_%=_top)
+      text = text.split(Qbe::ASM_UNIQUE, -1).join(name[-12..].to_i(16).to_s) if text.include?(Qbe::ASM_UNIQUE)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
       # 8 bytes, a register pair, is refused).
@@ -1604,7 +1741,7 @@ end
       end
     end
 
-    def reg(name) = "%v#{name[1..]}"
+    def reg(name) = @reg_cache[name] ||= "%v#{name.byteslice(1, name.bytesize - 1)}"
 
     # How often each SSA register (`%N`) appears in the function: a `let` names its register once, so 1 means unused.
     def reg_uses
@@ -1762,6 +1899,23 @@ end
       when "br" then term[1].to_s == target ? ["br", to] : term
       when "condbr" then ["condbr", term[1], term[2].to_s == target ? to : term[2], term[3].to_s == target ? to : term[3]]
       else ["switch", term[1], term[2].map { |v, bl| [v, bl.to_s == target ? to : bl] }, term[3].to_s == target ? to : term[3]]
+      end
+    end
+
+    # A block with a trap or unreachable is cut there (emit), so the jump at its end is not written: no phi may name the block.
+    # `c ? x : (__builtin_trap(), 0)` has such a phi. A phi with no operand left is in a block that nothing reaches.
+    def drop_halted_edges
+      halted = {}
+      @blocks.each { |b| halted[b[1].to_s] = true if b.drop(2).any? { |it| it[0] == "trap" || it[0] == "unreachable" } }
+      return if halted.empty?
+
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          it = b[k]
+          b[k] = it[0, 3] + it.drop(3).reject { |pred, _| halted[pred.to_s] } if it[0] == "phi"
+          k += 1
+        end
       end
     end
 
@@ -2244,17 +2398,17 @@ if x.sigil == "&"
 end
         raise QbeUnsupported, "address #{x.raw}" unless x.sigil == "$"
 
-        @slot.fetch("$#{x.raw}") { raise QbeUnsupported, "slot #{x.raw}" }
+        @slot.fetch(x.raw) { raise QbeUnsupported, "slot #{x.raw}" }
       when String
         raise QbeUnsupported, "operand #{x}" unless x.start_with?("%")
 
         return @alias[x] if @alias.key?(x)
 
-        @params_set[x] ? "%p#{x[1..]}" : reg(x)
+        @params_set[x] ? (@param_cache[x] ||= "%p#{x.byteslice(1, x.bytesize - 1)}") : reg(x)
       when Array
         case head(x)
         when "const"
-          return Qbe.half_bits(x).to_s if Qbe.f16?(x[1])
+          return Qbe.half_bits(x, x[1]).to_s if Qbe.f16?(x[1])
           return Qbe.float_lit(x[1], x[2]) if float_type?(x[1])
 
           Qbe.wrap_lit(Qbe.int_lit(x[2]), x[1]).to_s
@@ -2277,6 +2431,8 @@ end
     def item_lines(item)
       case head(item)
       when "phi"
+        return @lines << "  #{reg(item[1])} =#{Qbe.cls(item[2])} copy 0" if item.size == 3 # no block jumps here
+
         pairs = item[3..].map do |pred, v|
           text = phi_computed?(v) ? reg(@phi_expr.fetch([@cur, pred.to_s, item[1]])) : op(v)
           "#{phi_placeholder(@cur, pred)} #{text}"
@@ -2373,6 +2529,12 @@ end
           return
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_target_mismatch.')
+          raise QbeUnsupported, "inlining failed in call to 'always_inline' '#{item[1][2].raw[25..-2]}': target specific option mismatch"
+        end
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_bad_selector.')
+          raise QbeUnsupported, "selector must be an integer constant in the range [0, #{item[1][2].raw[22..-2]}]"
+        end
 
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
@@ -2441,7 +2603,9 @@ end
         else
           @lines << (item.size > 1 ? "  ret #{op(item[1])}" : "  ret")
         end
-      when "unreachable", "trap" then @lines << "  hlt"
+      when "unreachable", "trap"
+        @lines << ub_report(item[1] == "missing-return" ? 7 : 6) if Qbe.ubsan && !Qbe.trap_checks && head(item) == "unreachable"
+        @lines << "  hlt"
       when "loc" then set_loc(item)
       when "decl" then asan_scope(item, true)
       when "scope-end" then asan_scope(item, false)
@@ -2494,11 +2658,13 @@ end
 
       # Qbe.trap_checks (a unit with no hosted libc: the kernel's -mno-sse, -ffreestanding, -nostdinc): the trap block is
       # the trap instruction alone (hlt is ud2 on x86-64, as __builtin_trap), with no helper and so no reference to abort.
-      asm_helpers << "check" unless Qbe.trap_checks || asm_helpers.include?("check")
+      ubsan = Qbe.ubsan && !Qbe.trap_checks
+      asm_helpers << "check" unless ubsan || Qbe.trap_checks || asm_helpers.include?("check")
       @temps += 1
       ok = "cko#{@temps}"
       shared = (@traps ||= {})
       key = "#{code} #{@pad_line}"
+      key += @loc.inspect if ubsan
       if (trap = shared[key])
         @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
         @lines << "@#{ok}"
@@ -2508,7 +2674,7 @@ end
       trap = shared[key] = "ckt#{@temps}"
       @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
       @lines << "@#{trap}"
-      @lines << "  call $pathb_check(w 1, w #{code})" unless Qbe.trap_checks
+      @lines << (ubsan ? ub_report(UB_CODE.fetch(code)) : "  call $pathb_check(w 1, w #{code})") unless Qbe.trap_checks
       @lines << "  hlt"
       @lines << "@#{ok}"
       @label = ok # a jump out of the split block is the one that the phi of its target names
@@ -2578,21 +2744,21 @@ end
       when "cadd", "csub", "cmul", "cneg" then checked_arith_lines(dst, t, rv)
       when "fadd", "fsub", "fmul", "fdiv"
         if Qbe.f16?(t)
-          f16_call(dst, Qbe::FBIN[head(rv)], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, t, Qbe::FBIN[head(rv)], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
         else
           @lines << "  #{dst} =#{c} #{Qbe::FBIN[head(rv)]} #{op(rv[2])}, #{op(rv[3])}"
         end
       when "fneg" then @lines << (Qbe.f16?(t) ? "  #{dst} =w xor #{op(rv[2])}, 32768" : "  #{dst} =#{c} neg #{op(rv[2])}")
       when "eq", "ne", "lt.s", "lt.u", "le.s", "le.u"
         if Qbe.f16?(rv[1])
-          f16_call(dst, head(rv), ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, rv[1], head(rv), ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
         end
         oc = Qbe.cls(rv[1])
         @lines << "  #{dst} =w #{Qbe::CMP[head(rv)]}#{oc} #{op(rv[2])}, #{op(rv[3])}"
       when "lt.f", "le.f"
         if Qbe.f16?(rv[1])
-          f16_call(dst, head(rv)[0, 2], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
+          f16_call(dst, rv[1], head(rv)[0, 2], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
         end
         oc = Qbe.cls(rv[1])
@@ -3330,7 +3496,7 @@ end
         @lines << "  #{lo} =w ceq#{c} #{a}, #{-(1 << (w - 1))}"
         @lines << "  #{minus_one} =w ceq#{c} #{b}, -1"
         @lines << "  #{both} =w and #{lo}, #{minus_one}"
-        check_call(both, 2)
+        check_call(both, Qbe.ubsan ? 7 : 2)
       end
       d = const_int_value(rv[3])
       # (csky has a divide instruction and no 32x32->64 multiply: the magic number would be a libcall)
@@ -3974,9 +4140,9 @@ end
       @lines << "  #{dst} =w and #{raw}, 65535"
     end
 
-    # A call of the helper __nfcxx_f16_NAME on the given typed operands (`w X`, `l X`, `d X`); the result is a w.
-    def f16_call(dst, name, args, rcls = "w")
-      @lines << "  #{dst} =#{rcls} call $__nfcxx_f16_#{name}(#{args.join(', ')})"
+    # A call of the helper NAME of the 16-bit type t on the given typed operands (`w X`, `l X`, `d X`); the result is a w.
+    def f16_call(dst, t, name, args)
+      @lines << "  #{dst} =w call #{Qbe.f16_helper(t, name)}(#{args.join(', ')})"
     end
 
     def arg_cls(a)
@@ -4016,7 +4182,7 @@ end
           @lines << "  #{wide} =l #{signed ? 'extsw' : 'extuw'} #{v}"
           v = wide
         end
-        f16_call(dst, signed ? "from_s64" : "from_u64", ["l #{v}"])
+        f16_call(dst, t, signed ? "from_s64" : "from_u64", ["l #{v}"])
         return
       end
       raise QbeUnsupported, "integer to float of a float" if float_type?(src)
@@ -4034,15 +4200,19 @@ end
 
       if Qbe.f16?(t) || Qbe.f16?(src)
         v = op(x)
-        if Qbe.f16?(src) && Qbe.f16?(t)
+        if src == t
           @lines << "  #{dst} =w copy #{v}"
+        elsif Qbe.f16?(src) && Qbe.f16?(t) # (_Float16 and std::bfloat16_t: exact in double)
+          d = fresh
+          @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
+          f16_call(dst, t, "from_f64", ["d #{d}"])
         elsif Qbe.f16?(src) # exact in double, then to the target
           if t == "float"
             d = fresh
-            @lines << "  #{d} =d call $__nfcxx_f16_to_f64(w #{v})"
+            @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
             @lines << "  #{dst} =s truncd #{d}"
           else
-            @lines << "  #{dst} =d call $__nfcxx_f16_to_f64(w #{v})"
+            @lines << "  #{dst} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{v})"
           end
         else # to half from double (a float is widened first: exact)
           if src == "float"
@@ -4050,7 +4220,7 @@ end
             @lines << "  #{d} =d exts #{v}"
             v = d
           end
-          f16_call(dst, "from_f64", ["d #{v}"])
+          f16_call(dst, t, "from_f64", ["d #{v}"])
         end
         return
       end
@@ -4078,7 +4248,7 @@ end
       if Qbe.f16?(src)
         # Exact in double: the checks and the conversion are those of a double.
         d = fresh
-        @lines << "  #{d} =d call $__nfcxx_f16_to_f64(w #{xv})"
+        @lines << "  #{d} =d call #{Qbe.f16_helper(src, "to_f64")}(w #{xv})"
         xv = d
         src = "double"
       end
@@ -4119,7 +4289,14 @@ end
   # The QBE type declarations of the module's abi-type forms, and the AbiInfo of each by name. The shapes are those of
   # scripts/pathb-qbe-emit.rb (declare_abi_type): the leaves of a struct, a memory class, an empty one, or an unsupported
   # one (its reason is kept; a use of it is refused).
+  # The padding from FROM to TO of a class passed as System V does, the second half of an eightbyte that has a float in the first: it is
+  # declared as a float, because bytes there would make the eightbyte INTEGER, not SSE.
+  def sse_pad?(leaves, from, to)
+    from % 8 == 4 && to == from + 4 && leaves.none? { |off, k| off / 8 == from / 8 && k != "s" && k != "d" }
+  end
+
   def abi_types(forms)
+    sysv = !ptr32 && !aarch64 && !win64
     abi = {}
     decls = []
     texts = {}
@@ -4175,14 +4352,20 @@ end
           raise QbeUnsupported, "abi-type #{name}: leaf at #{off} out of order" if off < cur
           raise QbeUnsupported, "abi-type #{name}: member at #{off} is not aligned" if off % ks != 0
 
-          parts << "b #{off - cur}" if off > cur
+          parts << (sysv && sse_pad?(leaves, cur, off) ? "s" : "b #{off - cur}") if off > cur
           parts << k
           cur = off + ks
         end
-        raise QbeUnsupported, "abi-type #{name}: leaves exceed the size" if cur > size
+        # (a tail of half floats has a leaf with two bytes more: be/nfcxx_ir.c, ir_leaves_half)
+        raise QbeUnsupported, "abi-type #{name}: leaves exceed the size" if cur > size && (cur > size + 2 || !%w[s d].include?(leaves.last[1]))
 
-        parts << "b #{size - cur}" if size > cur
-        decls << "type #{tn} = align #{align} { #{parts.join(", ")} }"
+        talign = align
+        if sysv && size == 16 && cur <= 8
+          talign = 8 # the second eightbyte is padding: it has no class, and takes no register
+        elsif size > cur
+          parts << (sysv && sse_pad?(leaves, cur, size) ? "s" : "b #{size - cur}")
+        end
+        decls << "type #{tn} = align #{talign} { #{parts.join(", ")} }"
         # AArch64 (QBE's arm64 ABI): a homogeneous float aggregate of up to four members takes FP registers; any other that fits
         # in 16 bytes takes size/8 integer registers. A size that is not a multiple of 8 has no count (nil: a hidden-result use refuses it).
         floats = f.drop(4).all? { |lf| %w[s d].include?(lf[2]) } && f.length - 4 <= 4
@@ -4226,7 +4409,39 @@ end
 
   ASM_FLAG_CONDS = %w[a ae b be c e z g ge l le o p s na nae nb nbe nc ne ng nge nl nle no np ns nz pe po].freeze
   ASM_NOREG = %w[imm sym msym].freeze
+  ASM_UNIQUE = "\x01" # `%=` in a helper's text until the helper has its name
   ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
+
+  # An x86 template with the text of the AT&T dialect: `{att|intel}` is its first alternative, as gcc has it without -masm=intel.
+  # `%{`, `%|` and `%}` are the characters themselves.
+  def self.asm_dialect(tpl)
+    return tpl unless tpl.include?("{") || tpl.include?("|") || tpl.include?("}")
+
+    out = +""
+    alternative = nil # the number of the alternative inside braces
+    i = 0
+    while i < tpl.size
+      c = tpl[i]
+      if c == "%" && i + 1 < tpl.size
+        out << (["{", "|", "}"].include?(tpl[i + 1]) ? tpl[i + 1] : tpl[i, 2]) if alternative.nil? || alternative.zero?
+        i += 2
+        next
+      end
+      if c == "{" && alternative.nil?
+        alternative = 0
+      elsif c == "|" && alternative
+        alternative += 1
+      elsif c == "}" && alternative
+        alternative = nil
+      elsif alternative.nil? || alternative.zero?
+        out << c
+      end
+      i += 1
+    end
+    raise QbeUnsupported, "asm: an unterminated {" if alternative
+
+    out
+  end
 
   # An operand's text in the template: letter is the modifier (b w k q c P n a, or empty).
   def self.asm_operand_text(o, reg, letter)
@@ -4300,7 +4515,7 @@ end
   end
 
   def self.asm_block32(hex, ops, clobbers = [], labels = [])
-    tpl = [hex].pack("H*")
+    tpl = asm_dialect([hex].pack("H*"))
     raise QbeUnsupported, "asm: a template that names %ebp" if tpl.include?("%ebp") || tpl.include?("%bp")
     regs = Array.new(ops.size)
     used = {}
@@ -4356,13 +4571,14 @@ end
         next
       end
       if tpl[i + 1] == "="
-        body << "0"
+        body << ASM_UNIQUE
         i += 2
         next
       end
       j = i + 1
       letter = %w[b w k c P n a l].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"   # %cc0: a symbol without relocation text, as %c is here
       idx = nil
       if tpl[j] == "["
         close = j + 1
@@ -4586,7 +4802,7 @@ end
   # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
   # has its address.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
-    tpl = [hex].pack("H*")
+    tpl = asm_dialect([hex].pack("H*"))
     codes = ops.map { |o| o[:code] }
     regs = Array.new(ops.size)
     used = {}
@@ -4660,7 +4876,7 @@ end
         next
       end
       if tpl[i + 1] == "="
-        body << "0"
+        body << ASM_UNIQUE
         i += 2
         next
       end
@@ -4668,6 +4884,7 @@ end
       j = i + 1
       letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"
       idx = nil
       if tpl[j] == "["
         close = j + 1

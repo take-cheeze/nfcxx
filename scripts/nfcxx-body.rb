@@ -476,6 +476,7 @@ module NfcxxBody
       @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/hip:#{@env["ROCM"] || "/opt/rocm"}/include"
     end
     @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/vulkan" if v("cuda_target") == "vulkan"   # the runtime's header is there
+    return unless File.directory?(File.join(ROOT, "tools", "cuda-rewrite"))   # the Nix package for the host has no CUDA (nix/other-targets.json)
     st = run_cmd(*script_cmd("nfcxx-ensure-tool.rb"), File.join(ROOT, "tools", "cuda-rewrite"), File.join(ROOT, "build", "cuda-rewrite"))
     fail!("", st) unless st == 0
   end
@@ -511,6 +512,18 @@ module NfcxxBody
     raise Exit.new(st) unless st == 0
   end
 
+  # the cflags for a preprocessing by the host's C++ compiler (-E, the dependency files, the cache's list of headers): with
+  # -freflection where it knows the option, as __cpp_impl_reflection decides what a source includes
+  def host_cflags
+    return a("cflags") unless a("diag_opts").include?("--set_flag=reflection")
+    @host_reflection ||= begin
+      _o, _e, st = capture(@env["NFCXX_CXX"].to_s.empty? ? "g++" : @env["NFCXX_CXX"], "-std=c++26", "-freflection", "-E", "-x", "c++",
+                           "/dev/null", env: @env)
+      st == 0 ? ["-freflection"] : []
+    end
+    a("cflags") + @host_reflection
+  end
+
   # --- the -E route ---------------------------------------------------------------------------------------------------
 
   def preprocess_records
@@ -523,7 +536,7 @@ module NfcxxBody
     scalar.("out", v("out"))
     scalar.("stdin_src", v("stdin_src"))
     a("ppflags").each { |x| out << "e#{x}\0" }
-    a("cflags").each { |x| out << "c#{x}\0" }
+    host_cflags.each { |x| out << "c#{x}\0" }
     a("sysdirs").each { |x| out << "d#{x}\0" }
     a("preinc").each { |x| out << "i#{x}\0" }
     a("srcs").each { |x| out << "r#{x}\0" }
@@ -762,7 +775,10 @@ module NfcxxBody
       @a["ldopts"] = ["-shared"]
     end
     @a["ldopts"] << "-rdynamic" if flag?("rdynamic")
-    unless v("ld_name").empty?
+    if v("ld_name") == "nfld" # (gcc's -fuse-ld= takes no other linker's name; this directory has an ld: docs/notes/nfld.md)
+      @a["ldopts"] << "-B#{ROOT}/scripts/nfld-or-ld"
+      @a["picopts"] += ["--c_to_obj_option", "-B#{ROOT}/scripts/nfld-or-ld"]
+    elsif !v("ld_name").empty?
       unless File.executable?(File.join(ENV.fetch("PATH", "").split(":").map { |d| File.join(d, "ld.#{v("ld_name")}") }.find { |p| File.executable?(p) }.to_s)) &&
              ENV.fetch("PATH", "").split(":").any? { |d| File.executable?(File.join(d, "ld.#{v("ld_name")}")) }
         fail!("nfcxx: NFCXX_LD=#{v("ld_name")}: ld.#{v("ld_name")} is not on PATH", 2)
@@ -796,7 +812,7 @@ module NfcxxBody
       o = File.join(ctmp, "#{n}.o")
       t = trace_start
       if v("backend") == "pathb"
-        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), c, "-o", o])
+        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), *a("sysdirs").map { |d| "-isystem#{d}" }, c, "-o", o])
         if prc != 0
           fail_fallback(c, prc)
         end
@@ -906,7 +922,7 @@ module NfcxxBody
     vv.("cpp2_n", a("cpp2_inputs").size)
     @argv.each { |x| out << "a#{x}\0" }
     out << "s#{v("std")}\0"
-    a("cflags").each { |x| out << "f#{x}\0" }
+    host_cflags.each { |x| out << "f#{x}\0" }
     a("preinc").each { |x| out << "p#{x}\0" }
     a("sysdirs").each { |x| out << "d#{x}\0" }
     out
@@ -1244,7 +1260,7 @@ module NfcxxBody
     words = []
     recs, _e, st = capture(*script_cmd("nfcxx-depmode.rb"), "plan", "depmode=#{v("depmode")}", "out=#{out}",
                            "std=#{v("std")}", "cxx=#{@env["NFCXX_CXX"]}", "dfile=#{v("dfile")}", "dtarget=#{v("dtarget")}",
-                           "depphony=#{v("depphony")}", *a("cflags").map { |x| "cflags=#{x}" },
+                           "depphony=#{v("depphony")}", *host_cflags.map { |x| "cflags=#{x}" },
                            *a("sysdirs").map { |x| "sysdirs=#{x}" }, *a("srcs").map { |x| "srcs=#{x}" }, env: @env)
     recs.split("\0", -1).each { |w| words << w unless w.empty? }
     raise Exit.new(1) if words.empty?

@@ -5,14 +5,22 @@
 //
 // Input that is not the IL ends it with status 1 and a message with the line.
 #include <fcntl.h>
+#include <sched.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <system_error>
+#include <thread>
 
 #include "alloc.h"
 #include "ir.h"
+#include "../qbe-as/qbe-as.h"
 
 using namespace cg;
 
@@ -57,6 +65,7 @@ void usage(FILE *f) {
   fputs("pathb-cg [OPTIONS] {FILE, -}\n"
         "  -h           this help\n"
         "  -o FILE      the output, instead of the standard one\n"
+        "  --obj, -c    assemble directly to an object file in process\n"
         "  -t TARGET    one of:", f);
   for (const char *t : targets) fprintf(f, " %s%s", t, std::string(t) == host_target() ? " (default)" : "");
   fputs("\n  -p           position independent, for a shared object\n"
@@ -66,8 +75,144 @@ void usage(FILE *f) {
         "  -S           no tail calls\n"
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
+        "  -z           optimize for code size\n"
+        "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
         "  -m16         i386 code for real mode\n"
         "  -n           no floating-point registers in integer code\n", f);
+}
+
+int processors() {
+#if defined __APPLE__
+  return (int)std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
+#else
+  cpu_set_t s;
+  return sched_getaffinity(0, sizeof s, &s) ? 1 : CPU_COUNT(&s);
+#endif
+}
+
+struct TopItem {
+  bool is_func = false;
+  std::string_view text;
+};
+
+// Fast top-level scanner: splits the IL into non-function items (type/data/dbgfile) and function byte slices.
+// Returns false on any unexpected top-level token so the caller falls back to the sequential parser.
+bool scan_items(std::string_view t, std::vector<TopItem> &out) {
+  const char *p = t.data(), *const e = p + t.size();
+  auto quoted = [&] {
+    for (p++; p < e && *p != '"'; p++)
+      if (*p == '\\') p++;
+    p = p < e ? p + 1 : e;
+  };
+  auto comment = [&] {
+    p = (const char *)memchr(p, '\n', (size_t)(e - p));
+    if (!p) p = e;
+  };
+  auto blanks = [&] {
+    for (; p < e; p++)
+      if (*p == '#') {
+        if (comment(), p == e) return;
+      } else if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+        return;
+  };
+  auto word = [&] {
+    const char *b = p;
+    while (p < e && (unsigned char)*p > ' ' && *p != '"' && *p != '(' && *p != '=' && *p != '{' && *p != ',') p++;
+    return std::string_view(b, (size_t)(p - b));
+  };
+  for (;;) {
+    blanks();
+    if (p >= e) return true;
+    const char *at = p;
+    bool is_func = false;
+    bool is_dbgfile = false;
+    for (;;) {
+      blanks();
+      if (p < e && *p == '"') {
+        quoted();
+        continue;
+      }
+      std::string_view w = word();
+      if (w == "function") {
+        is_func = true;
+        break;
+      } else if (w == "data" || w == "type") {
+        break;
+      } else if (w == "export" || w == "thread" || w == "common" || w == "section") {
+        continue;
+      } else if (w == "dbgfile") {
+        blanks();
+        if (p < e && *p == '"') quoted();
+        is_dbgfile = true;
+        break;
+      } else {
+        return false;
+      }
+    }
+    if (!is_dbgfile) {
+      int depth = 0;
+      bool saw_brace = false;
+      while (p < e) {
+        char c = *p;
+        if (c == '"') {
+          quoted();
+          continue;
+        }
+        if (c == '#') {
+          comment();
+          continue;
+        }
+        p++;
+        if (c == '{') {
+          depth++;
+          saw_brace = true;
+        } else if (c == '}') {
+          depth--;
+          if (saw_brace && depth <= 0) break;
+        }
+      }
+      if (!saw_brace || depth != 0) return false;
+    }
+    out.push_back({is_func, {at, (size_t)(p - at)}});
+  }
+}
+
+struct Job {
+  std::string_view text;
+  int dbg_file = 0;
+  int worker_id = 0;
+  Fn fn;
+  std::string name;
+  const char *fn_pos = nullptr;
+  Pool pool;
+  MFn mf;
+  int label_base = 0;
+  std::string code;
+  std::vector<std::string> refs;
+  bool failed = false;
+  Error err{""};
+};
+
+template <class F>
+void run_parallel(int threads, size_t n, F &&body) {
+  std::atomic<size_t> next{0};
+  int workers = (int)std::min<size_t>((size_t)threads, n);
+  if (workers <= 1) {
+    for (size_t k = 0; k < n; k++) body(0, k);
+    return;
+  }
+  auto worker = [&](int wid) {
+    Heap heap;
+    for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(wid, k);
+  };
+  std::vector<std::thread> ts;
+  ts.reserve((size_t)(workers - 1));
+  try {
+    for (int wid = 1; wid < workers; wid++) ts.emplace_back(worker, wid);
+  } catch (const std::system_error &) {
+  }
+  for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(0, k);
+  for (std::thread &t : ts) t.join();
 }
 
 bool target(const std::string &t, Options &o) {
@@ -106,8 +251,12 @@ int main(int argc, char **argv) {
   std::string outfile = "-";
   std::vector<File> files;
   Module m;
-  target(host_target(), m.opt);
+  std::string tname = host_target();
+  target(tname, m.opt);
   bool code16 = false;
+  bool emit_obj = false;
+  int threads = 0;
+  if (const char *env = getenv("PATHB_CG_THREADS"); env && *env) threads = std::max(1, atoi(env));
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&](std::string &v) {   // -tX, or -t X
@@ -123,15 +272,20 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && value(v)) {
       if (v == "?") return puts(host_target()), 0;
       if (!target(v, m.opt)) return fprintf(stderr, "pathb-cg: unknown target '%s'\n", v.c_str()), 1;
-    } else if (a.compare(0, 2, "-G") == 0 && value(v)) {
+      tname = v;
+    } else if (a == "--obj" || a == "-c") emit_obj = true; else if (a.compare(0, 2, "-G") == 0 && value(v)) {
       if (v != "strong" && v != "all") return fprintf(stderr, "pathb-cg: unknown option -G %s\n", v.c_str()), 1;
       m.opt.guard = v == "all" ? 2 : 1;
+    } else if (a.compare(0, 2, "-j") == 0 && value(v)) {
+      threads = atoi(v.c_str());
+      if (threads < 1) return fprintf(stderr, "pathb-cg: invalid thread count '%s'\n", v.c_str()), 1;
     } else if (a == "-h") return usage(stdout), 0;
     else if (a == "-U") m.opt.unwind = false;
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
     else if (a == "-F") m.opt.assoc = true;
+    else if (a == "-z") m.opt.optsize = true;
     else if (a == "-R" || a == "-C") ;   // (remarks and no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
     else if (a == "-A") m.opt.abs = true;
@@ -142,6 +296,8 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
+  if (emit_obj && (m.opt.csky || m.opt.mips))
+    return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || m.opt.arch == R64);
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
@@ -165,20 +321,131 @@ int main(int argc, char **argv) {
   Input src;
   src.text = in;
   std::string name;   // of a function that has been read
+  constexpr size_t par_min_bytes = 64 << 10;
+  if (threads == 0) threads = in.size() >= par_min_bytes ? std::min(processors(), 8) : 1;
+  bool use_par = threads > 1 && in.size() >= par_min_bytes;
+  std::vector<TopItem> items;
+  if (use_par && !scan_items(in, items)) use_par = false;
+  size_t nfuncs = 0;
+  if (use_par)
+    for (const TopItem &it : items) nfuncs += it.is_func;
+  if (nfuncs < 4) use_par = false;
   try {
-    for (Fn f; next_function(m, src, data, f);) {
-      name = f.name;
-      build_cfg(f);
-      make_ssa(f);
-      promote(f, m.opt.ptr());
-      if (m.opt.csky || m.opt.mips) soften(m, f);
-      if (m.opt.words()) split_longs(m, f);
-      optimize(m, f);
-      MFn mf = select(m, f, pool);
-      vectors = vectors || mf.vector;
-      allocate(mf);
-      emit(m, mf, code, labels, refs);
-      name.clear();
+    if (!use_par) {
+      for (Fn f; next_function(m, src, data, f);) {
+        name = f.name;
+        build_cfg(f);
+        make_ssa(f);
+        promote(f, m.opt.ptr());
+        if (m.opt.csky || m.opt.mips) soften(m, f);
+        if (m.opt.words()) split_longs(m, f);
+        optimize(m, f);
+        MFn mf = select(m, f, pool);
+        vectors = vectors || mf.vector;
+        allocate(mf);
+        emit(m, mf, code, labels, refs);
+        name.clear();
+      }
+    } else {
+      std::vector<Job> jobs;
+      jobs.reserve(nfuncs);
+      for (const TopItem &it : items) {
+        if (it.is_func) {
+          Job j;
+          j.text = it.text;
+          j.dbg_file = src.file;
+          jobs.push_back(std::move(j));
+        } else {
+          Input piece;
+          piece.text = it.text;
+          piece.file = src.file;
+          piece.files = std::move(src.files);
+          Fn unused;
+          next_function(m, piece, data, unused);
+          src.file = piece.file;
+          src.files = std::move(piece.files);
+        }
+      }
+      const size_t n = jobs.size();
+      const int workers = (int)std::min<size_t>((size_t)threads, n);
+      std::vector<Module> wmods((size_t)workers);
+      for (Module &wm : wmods) {
+        wm.opt = m.opt;
+        wm.types = m.types;
+      }
+      std::vector<size_t> order(n);
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return jobs[a].text.size() > jobs[b].text.size(); });
+      run_parallel(workers, n, [&](int wid, size_t idx) {
+        Job &j = jobs[order[idx]];
+        j.worker_id = wid;
+        Module &wm = wmods[(size_t)wid];
+        Input slice;
+        slice.text = j.text;
+        slice.file = j.dbg_file;
+        std::string dummy_data;
+        try {
+          if (!next_function(wm, slice, dummy_data, j.fn)) return;
+          j.name = j.fn.name;
+          j.fn_pos = slice.fn;
+          build_cfg(j.fn);
+          make_ssa(j.fn);
+          promote(j.fn, wm.opt.ptr());
+          if (wm.opt.csky || wm.opt.mips) soften(wm, j.fn);
+          if (wm.opt.words()) split_longs(wm, j.fn);
+          optimize(wm, j.fn);
+          j.mf = select(wm, j.fn, j.pool);
+          allocate(j.mf);
+        } catch (const Error &e) {
+          j.failed = true;
+          j.err = e;
+        }
+      });
+      for (const Job &j : jobs) {
+        if (j.failed) {
+          src.fn = j.fn_pos;
+          name = j.name;
+          throw j.err;
+        }
+      }
+      for (Job &j : jobs) {
+        vectors = vectors || j.mf.vector;
+        if (!j.pool.v.empty()) {
+          std::vector<int32_t> remap(j.pool.v.size());
+          for (size_t i = 0; i < j.pool.v.size(); i++)
+            remap[i] = pool.get(j.pool.v[i].first, j.pool.v[i].second, j.pool.v[i].high);
+          for (MBlk &b : j.mf.blk)
+            for (MIns &ins : b.ins)
+              if (ins.mem.fcon >= 0) ins.mem.fcon = remap[(size_t)ins.mem.fcon];
+        }
+        j.label_base = labels;
+        labels += (int)j.mf.blk.size();
+      }
+      run_parallel(workers, n, [&](int, size_t idx) {
+        Job &j = jobs[order[idx]];
+        int lbl = j.label_base;
+        try {
+          emit(wmods[(size_t)j.worker_id], j.mf, j.code, lbl, j.refs);
+        } catch (const Error &e) {
+          j.failed = true;
+          j.err = e;
+        }
+      });
+      for (const Job &j : jobs) {
+        if (j.failed) {
+          src.fn = j.fn_pos;
+          name = j.name;
+          throw j.err;
+        }
+      }
+      size_t total_code = 0;
+      for (const Job &j : jobs) total_code += j.code.size();
+      code.reserve(total_code);
+      for (const Job &j : jobs) {
+        code += j.code;
+        for (const std::string &r : j.refs)
+          if (std::find(refs.begin(), refs.end(), r) == refs.end()) refs.push_back(r);
+      }
     }
   } catch (const Error &e) {
     if (e.at || name.empty()) fprintf(stderr, "pathb-cg: %s%s\n", place(in, files, e.at).c_str(), e.why.c_str());
@@ -194,6 +461,24 @@ int main(int argc, char **argv) {
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
+  if (emit_obj) {
+    Asm as;
+    as.rvc = true;
+    as.input = files[0].name;
+    if (m.opt.ia32) as.arch = ::Arch::I386;
+    else if (m.opt.arch == A64) as.arch = ::Arch::ARM64;
+    else if (m.opt.arch == R64) as.arch = ::Arch::RISCV64;
+    else as.arch = ::Arch::X86_64;
+    if (m.opt.win) as.format = Format::COFF;
+    else if (m.opt.apple) as.format = Format::MACHO;
+    else as.format = Format::ELF;
+    std::string obj;
+    if (!as.assemble(out, obj)) {
+      fprintf(stderr, "%s\n", obj.c_str());
+      return 3;
+    }
+    out = std::move(obj);
+  }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "pathb-cg: cannot write '%s'\n", outfile.c_str()), 1;
   return 0;

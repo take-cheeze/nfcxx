@@ -3747,6 +3747,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
   if (n >= 1 && n <= 2 && str_just_method(name, which)) return true;
   if (n == 2 && name == "setbyte") return true;
+  if (n == 3 && name == "bytesplice") return true;
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;

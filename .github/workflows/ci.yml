@@ -522,6 +522,7 @@ jobs:
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
       ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
+      nfld_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.nfld == 'true' }}
       mrustc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrustc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
@@ -549,6 +550,28 @@ jobs:
             - "3rd/mruby-json"
             - "scripts/pathb-cg.rb"
             - "tools/pathb-cg/**"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
+            # The linker, the programs its suites link, and what its native build is made of (mrbbc with its runtime, the emitter).
+            nfld:
+            - "tests/nfld/**"
+            - "scripts/nfld*"
+            - "scripts/nfld-bin/**"
+            - "scripts/nfld-or-ld/**"
+            - "scripts/nfcxx-mrbbc*"
+            - "scripts/setup-mrbbc*"
+            - "scripts/pathb-qbe-emit.rb"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
+            - "tests/pathb-cg/cases/**"
+            - "tests/realworld/lua_test.lua"
+            - "tools/mrbbc/**"
+            - "tests/mrbbc/runtime/**"
+            - "bc2cpp/tools/script_world/**"
+            - "bc2cpp/tools/mrbc_rb/**"
+            - "3rd/naraku"
+            - "Gemfile.lock"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
@@ -700,9 +723,6 @@ jobs:
             - "tests/driver-emithip/**"
             - "tests/driver-mrbbc/**"
             - "tests/mrb-mrbbc/**"
-            - "tests/nfld/**"
-            - "scripts/nfld*"
-            - "scripts/nfld-bin/**"
             - "scripts/mrb.rb"
             - "tests/mrbbc-run/**"
             - "scripts/mrbbc-run*"
@@ -989,7 +1009,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test, borrowck-gate,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
-      mrbbc, ocamlbc, mrustc]
+      mrbbc, ocamlbc, mrustc, nfld]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -1111,6 +1131,64 @@ jobs:
 
       - name: Suites of the Rust route
         run: tests/mrustc/run-all.sh
+
+  # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
+  # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
+  # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils.
+  nfld:
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.nfld_changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            native: "1"
+          - os: ubuntu-22.04
+            native: ""
+    name: nfld (${{ matrix.os }}${{ matrix.native && ', native' || ', Ruby' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
+      NFLD_REQUIRE_NATIVE: ${{ matrix.native }}
+      NFLD_REQUIRE_TOOLS: g++ clang++ ld.lld ld.gold rustc go
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Install the other linkers and the native build's libraries
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends lld binutils libuv1-dev pkg-config
+
+      # (the key and paths of the mrbc-rb job: four to five minutes to compile)
+      - name: Restore the mrbbc lowerer
+        if: matrix.native
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
+
+      - name: Native build
+        if: matrix.native
+        run: |
+          git submodule update --init --depth 1 3rd/naraku
+          [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower # (a restored one is older than the checkout)
+          scripts/setup-mrbbc.sh
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld
+
+      - name: Options, refusals, compilers
+        run: bash tests/nfld/run.sh
+
+      - name: Real programs
+        run: bash tests/nfld/programs.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
   # through scripts/pathb-qbe-emit.rb and tools/pathb-cg, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
@@ -1310,14 +1388,13 @@ jobs:
           # the driver's helpers and scripts/mrb.rb's native builds (tests/mrb-mrbbc, below: the most-run scripts;
           # worlds-mrbbc.list covers the rest), built at once (one process per helper, as many as processors)
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --all --script=pathb-wasm-emit --script=pathb-wgsl-emit \
-            --script=pathb-borrowck --script=pathb-c-emit --script=pathb-ssa --script=nfld
+            --script=pathb-borrowck --script=pathb-c-emit --script=pathb-ssa
           # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_host_backend.rb
           MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
           MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
-          NFLD_REQUIRE_NATIVE=1 bash tests/nfld/run.sh
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           ruby tests/bc2cpp/slot_bytecode.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb

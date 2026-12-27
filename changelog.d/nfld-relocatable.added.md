@@ -1,0 +1,1 @@
+- nfld links several objects into one (`-r`), and has a CI job of its own (`nfld`), which also links Lua and `tools/pathb-cg` with it.

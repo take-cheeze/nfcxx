@@ -1,0 +1,1 @@
+- A cast of a function to a reference to a function (`std::move(f)`, `static_cast<int (&&)(int)>(f)`) gives its address where a pointer is needed: the code read the bytes of the function as a pointer.

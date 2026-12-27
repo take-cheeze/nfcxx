@@ -622,6 +622,27 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
     echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
     fail=1
   fi
+  # WORD_STORE: bytesplice of one packed Integer is a store, for the formats of 4 and 8 bytes; not in a size build, nor when the
+  # program has a pack or a bytesplice of its own
+  word_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/word.rite" 2> /dev/null | grep -c '&"mrbbc_str_store"'; }
+  cat > "$work/word.rb" << 'RUBY'
+def put(s, i, v) = s.bytesplice(i, 4, [v].pack("V"))
+def put8(s, i, v) = s.bytesplice(i, 8, [v].pack("Q<"))
+def other(s, i, v) = s.bytesplice(i, 4, [v].pack("N"))
+def two(s, i, v) = s.bytesplice(i, 4, [v, v].pack("vv"))
+put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
+RUBY
+  "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
+  got="$(word_uses) $(word_uses --compact)"
+  for own in 'class Array; def pack(f) = "mine"; end' 'class String; alias bytesplice insert; end' 'String.define_method(:bytesplice) { |*a| a }'; do
+    { echo "$own"; cat "$work/word.rb"; } > "$work/word2.rb"
+    "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
+    got="$got $(word_uses)"
+  done
+  if [ "$got" != "2 0 0 0 0" ]; then
+    echo "FAIL word store: [$got], expected 2 0 0 0 0"
+    fail=$((fail + 1))
+  fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
   setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
   printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"

@@ -252,7 +252,7 @@ class Facts
   end
 
   def ld?(name)
-    @lds.include?(name)
+    name == "nfld" || @lds.include?(name)
   end
 
   def module?(path)
@@ -289,7 +289,7 @@ class Plan
     @srcs = []     # C++ sources (in order)
     @cfiles = []   # C sources (in order)
     @c_objs = []   # the C objects of this plan (TMP/N.o)
-    @sysdirs = []  # -isystem DIR (for the -E preprocess only)
+    @sysdirs = []  # -isystem DIR
     @ppflags = []  # -P (for the -E preprocess only)
     @diag = []     # EDG diagnostic options (-Wno-narrowing)
     @ncpp = 0
@@ -340,6 +340,7 @@ class Plan
     exit_with("nfcxx: no input files", 2) if @ncpp + @nobj + @cfiles.size + (@stdin_src ? 1 : 0) == 0
     (@srcs + @cfiles).each { |s| unported("source #{s} is not a file (the bash reports it)") unless @facts.source_ok?(s) }
     unported("-E with --trace (the bash writes the trace file before its exec)") if @preprocess && trace_file
+    unported("-E with -freflection: the driver body asks the host's compiler for it (host_cflags)") if @preprocess && @diag.include?("--set_flag=reflection")
     preprocess_exec if @preprocess
     checks
     compiled = (@srcs + @cfiles).empty? ? [] : @files # a link of objects alone compiles nothing: its options are the linker's
@@ -466,7 +467,7 @@ class Plan
         @std = x.delete_prefix("-std=")
       elsif x == "-E"
         @preprocess = true
-      elsif x == "-P"
+      elsif %w[-P -C -CC -dM -dD -dN -dI -dU -v].include?(x)
         @ppflags << x
       elsif x == "-x"
         unported("-x with no language") if nxt.nil?
@@ -474,7 +475,9 @@ class Plan
         i += 1
       elsif x == "-"
         @stdin_src = true
-      elsif %w[-pthread -fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
+      elsif x == "-pthread"
+        [@cflags, @files].each { |l| l << "-D_REENTRANT" } # as gcc (autoconf's AX_PTHREAD asks for it)
+      elsif %w[-fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
                -fPIE -fpie -pie].include?(x) || x.start_with?("-fvisibility=")
         nil # these reach only the gcc or EDG link, not pathb-cc
       elsif x.start_with?("-Wl,")
@@ -522,6 +525,15 @@ class Plan
         i += 1
       elsif x.start_with?("-isystem")
         @sysdirs << x.delete_prefix("-isystem")
+      # -iquote DIR: searched as -I; -idirafter DIR: as -isystem (scripts/nfcxx-loop.rb)
+      elsif x == "-iquote" || x == "-idirafter"
+        unported("#{x} with no directory") if nxt.nil?
+        x == "-iquote" ? [@cflags, @files].each { |l| l << "-I#{nxt}" } : @sysdirs << nxt
+        i += 1
+      elsif x.start_with?("-iquote")
+        [@cflags, @files].each { |l| l << "-I#{x.delete_prefix("-iquote")}" }
+      elsif x.start_with?("-idirafter")
+        @sysdirs << x.delete_prefix("-idirafter")
       elsif x.end_with?(".c") && !x.start_with?("-") # not -IDIR.c
         @cfiles << x
       elsif (x.start_with?("-I") || x.start_with?("-D") || x.start_with?("-U")) && x.size > 2
@@ -628,7 +640,7 @@ class Plan
     argv += @ppflags
     argv += @cflags
     argv << "-fopenmp" if PathbOptions.openmp?(@files) # its macro, _OPENMP
-    argv += @sysdirs.map { |d| "-isystem#{d}" }
+    argv += sysdir_opts
     argv += @preinc.flat_map { |h| ["-include", h] }
     argv += @srcs
     argv << "-" if @stdin_src
@@ -665,6 +677,10 @@ class Plan
     f
   end
 
+  def sysdir_opts
+    @sysdirs.map { |d| "-isystem#{d}" }
+  end
+
   # One pathb-cc call on a C++ source; returns its status (the pathb-status fact).
   def proof_on?
     @facts.env_value("NFCXX_PROOF") == "1"
@@ -672,7 +688,7 @@ class Plan
 
   def pathb_cc(source, dst)
     cuda = @cuda_unit ? ["--cuda"] : []   # cuda_opts of the bash: the host copy of a .cu input is compiled with --cuda
-    argv = [PATHB_CC, *@pb_flags, "-std=#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
+    argv = [PATHB_CC, *@pb_flags, "-std=#{@std}", *@cflags, *sysdir_opts, *@pb_pre, *cuda, source, "-o", dst]
     proof_gate(@lines, argv, proof_on?)
     @lines << ["RUN", *argv]
     @facts.status(source)
@@ -711,7 +727,7 @@ class Plan
   def compile_c_files
     @cfiles.each_with_index do |c, n|
       dst = "TMP/#{n}.o"
-      argv = [PATHB_CC, *@pb_flags, "-std=gnu17", *@cflags, c, "-o", dst]
+      argv = [PATHB_CC, *@pb_flags, "-std=gnu17", *@cflags, *sysdir_opts, c, "-o", dst]
       @lines << ["RUN", *argv]
       check_status(c, @facts.status(c))
       @c_objs << dst
@@ -786,7 +802,8 @@ class Plan
     o = []
     o << "-shared" if @shared
     o << "-rdynamic" if @rdynamic || @profile
-    o << "-fuse-ld=#{@ld_name}" if @ld_name
+    # (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
+    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name
     o
   end
 
@@ -1050,6 +1067,7 @@ class LiveFacts < Facts
   end
 
   def ld?(name)
+    return true if name == "nfld"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)

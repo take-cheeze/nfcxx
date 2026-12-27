@@ -1,0 +1,568 @@
+[
+{
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"tools": [],
+"thinking": true,
+"prompt": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"tools": [],
+"thinking": false,
+"prompt": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "system",
+"content": "Be brief."
+},
+{
+"role": "user",
+"content": "Hi\n"
+},
+{
+"role": "assistant",
+"content": "Hello."
+},
+{
+"role": "user",
+"content": "\nMore"
+}
+],
+"tools": [],
+"thinking": true,
+"prompt": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi\n<|im_end|>\n<|im_start|>assistant\nHello.<|im_end|>\n<|im_start|>user\n\nMore<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "system",
+"content": "Be brief."
+},
+{
+"role": "user",
+"content": "Hi\n"
+},
+{
+"role": "assistant",
+"content": "Hello."
+},
+{
+"role": "user",
+"content": "\nMore"
+}
+],
+"tools": [],
+"thinking": false,
+"prompt": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi\n<|im_end|>\n<|im_start|>assistant\nHello.<|im_end|>\n<|im_start|>user\n\nMore<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "system",
+"content": "S"
+},
+{
+"role": "user",
+"content": "w?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": true,
+"prompt": "<|im_start|>system\nS\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "system",
+"content": "S"
+},
+{
+"role": "user",
+"content": "w?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": false,
+"prompt": "<|im_start|>system\nS\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": true,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": false,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+},
+{
+"role": "assistant",
+"content": "",
+"reasoning_content": "I look.\n",
+"tool_calls": [
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "weather",
+"arguments": {
+"city": "京都",
+"days": 2
+}
+}
+},
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "now",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "{\"c\": 3}."
+},
+{
+"role": "tool",
+"content": "noon"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": true,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n<think>\nI look.\n</think>\n\n<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"京都\", \"days\": 2}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"c\": 3}.\n</tool_response>\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+},
+{
+"role": "assistant",
+"content": "",
+"reasoning_content": "I look.\n",
+"tool_calls": [
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "weather",
+"arguments": {
+"city": "京都",
+"days": 2
+}
+}
+},
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "now",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "{\"c\": 3}."
+},
+{
+"role": "tool",
+"content": "noon"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": false,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\n<think>\nI look.\n</think>\n\n<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"京都\", \"days\": 2}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"c\": 3}.\n</tool_response>\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+},
+{
+"role": "assistant",
+"content": "Wait.",
+"tool_calls": [
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "now",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "noon"
+},
+{
+"role": "assistant",
+"content": "<think>\nx.\n</think>\n\nIt is noon."
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": true,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\nWait.\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nx.\n</think>\n\nIt is noon.<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "w?"
+},
+{
+"role": "assistant",
+"content": "Wait.",
+"tool_calls": [
+{
+"type": "function",
+"id": "x",
+"function": {
+"name": "now",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "noon"
+},
+{
+"role": "assistant",
+"content": "<think>\nx.\n</think>\n\nIt is noon."
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "weather",
+"description": "Gets \"it\" 天気",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now",
+"parameters": {}
+}
+}
+],
+"thinking": false,
+"prompt": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Gets \\\"it\\\" 天気\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"parameters\": {}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nw?<|im_end|>\n<|im_start|>assistant\nWait.\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nx.\n</think>\n\nIt is noon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "<think>\nold\n</think>\n\nanswer"
+},
+{
+"role": "user",
+"content": "b"
+},
+{
+"role": "system",
+"content": "late"
+},
+{
+"role": "assistant",
+"content": "c",
+"reasoning_content": "r"
+},
+{
+"role": "user",
+"content": "<tool_response>x</tool_response>"
+},
+{
+"role": "assistant",
+"content": "d",
+"reasoning_content": "s"
+},
+{
+"role": "user",
+"content": "e"
+}
+],
+"tools": [],
+"thinking": true,
+"prompt": "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>system\nlate<|im_end|>\n<|im_start|>assistant\nc<|im_end|>\n<|im_start|>user\n<tool_response>x</tool_response><|im_end|>\n<|im_start|>assistant\nd<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n"
+},
+{
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "<think>\nold\n</think>\n\nanswer"
+},
+{
+"role": "user",
+"content": "b"
+},
+{
+"role": "system",
+"content": "late"
+},
+{
+"role": "assistant",
+"content": "c",
+"reasoning_content": "r"
+},
+{
+"role": "user",
+"content": "<tool_response>x</tool_response>"
+},
+{
+"role": "assistant",
+"content": "d",
+"reasoning_content": "s"
+},
+{
+"role": "user",
+"content": "e"
+}
+],
+"tools": [],
+"thinking": false,
+"prompt": "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>system\nlate<|im_end|>\n<|im_start|>assistant\nc<|im_end|>\n<|im_start|>user\n<tool_response>x</tool_response><|im_end|>\n<|im_start|>assistant\nd<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+]

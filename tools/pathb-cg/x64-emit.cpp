@@ -755,9 +755,10 @@ struct X64Emit : Emit {
   }
   static bool known(MBlk &b, size_t z) {
     const MIns &i = b.ins[z], &p = b.ins[z - 1];
-    /* Sub y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF). */
+    /* Sub d, y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF), when d is another register than both: d - x is another
+       comparison (`d = a - b; if (d < b)`). */
     if (i.op == MCmp && !i.fp && !i.hasimm && !i.mem.on && i.a > 0 && i.b > 0
-        && p.op == MAlu && p.alu == AluSub && !p.hasimm && !p.mem.on && p.sz == i.sz && p.b == i.b) {
+        && p.op == MAlu && p.alu == AluSub && !p.hasimm && !p.mem.on && p.sz == i.sz && p.b == i.b && p.d != i.a && p.d != i.b) {
       if (p.a == i.a) return true;
       if (z >= 2) {
         const MIns &m = b.ins[z - 2];
@@ -1033,7 +1034,7 @@ struct X64Emit : Emit {
       MBlk &b = f.blk[k];
       int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
       if (reached[k]) {
-        if (b.loop == k && !m.opt.code16) {
+        if (b.loop == k && !m.opt.code16 && !m.opt.optsize) {
           // (to the next line only from where it would cross into it)
           if (int z = ia32 ? 0 : tight(q); z > 16) t(".p2align 6,,"), n(z - 1), nl();
           t(".p2align 4\n");

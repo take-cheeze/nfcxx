@@ -214,7 +214,9 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     std::string addr = reg_of(pv.text, pv.ty);
     std::string list;
     for (size_t i = 0; i < vals.size(); i++) list += (i ? ", " : "") + vals[i];
-    emit("atom." + std::string(at_->op) + "." + at_->type + " " + dest + ", [" + addr + "], " + list + ";");
+    std::string where = "[" + addr + "]", space;
+    if (g_mem_opt && g_addr_space) space = space_of(addr, where);
+    emit("atom" + space + "." + std::string(at_->op) + "." + at_->type + " " + dest + ", " + where + ", " + list + ";");
   }
 }
 

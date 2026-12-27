@@ -1,7 +1,7 @@
 # Path B as the default backend
 
-On every host, `./nfcxx` builds a hosted program with Path B unless the request needs something only qbe or gcc does. This
-note says what the default covers, what falls back, and how to get the old behaviour. The hosts are x86-64 Linux, Linux aarch64
+On every host, `./nfcxx` builds a hosted program with Path B unless the request needs something only gcc does. This
+note says what the default covers, what falls back, and how to select the gcc backend. The hosts are x86-64 Linux, Linux aarch64
 (`scripts/setup-pathb.sh` patches the setjmp buffer for it) and macOS arm64 (`lib/pathb/clang_macros.h`, the libc++ layout macro).
 
 ## Rules (nfcxx, the backend choice before the ASan checks)
@@ -9,19 +9,19 @@ note says what the default covers, what falls back, and how to get the old behav
 Path B is chosen when all of these hold:
 
 - no `--backend=` and no `NFCXX_BACKEND` (both are used as given);
-- `--freestanding` takes Path B on x86-64 Linux only: the front end reads `lib/` and no host headers (`scripts/pathb-dump --freestanding`,
-  GNU 13 emulation), the program links EDG's runtime and libc, not the host's libstdc++ (`docs/notes/freestanding.md`); on other hosts it keeps qbe;
-- not `--cosmo` (cosmocc is a gcc-backend link);
+- `--freestanding` takes Path B on x86-64 and aarch64 Linux and arm64 macOS: the front end reads `lib/` and no host headers (`scripts/pathb-dump --freestanding`,
+  GNU 13 emulation), the program links EDG's runtime and libc, not the host's libstdc++ (`docs/notes/freestanding.md`); on other hosts it uses gcc;
+- not `--cosmo` (cosmocc is a gcc-backend link unless `--backend=pathb` is given);
 - not `--emit-c`, `--target=`, `-E` or `-M`. A shared object (`-shared`) is built by Path B too (`--pic` code, linked with `-shared`),
   and a compile with `-MD` or `-MMD` (the dependency files of CMake, ninja and
   make) takes Path B too: the driver writes the dependency file after the Path B compile with the host preprocessor's `-M`/`-MM`
   pass, as on the gcc route, so these builds get Path B's zero-cost exceptions instead of the gcc backend's setjmp/longjmp ones
   (`docs/notes/pathb-zero-cost-eh.md`). The Path B compile takes `-isystem DIR` and `-idirafter DIR`, and `-include FILE` is
   looked for in the working directory and then along the include path, as gcc does;
-- the host is any host the Path B harness builds on (x86-64 and aarch64 Linux, macOS arm64); `scripts/pathb-cc` takes the QBE target
+- the host is any host the Path B harness builds on (x86-64 and aarch64 Linux, macOS arm64); `scripts/pathb-cc` takes the codegen target
   from the host (`PATHB_QBE_TARGET` overrides it).
 
-Anything else gets qbe, as before (a fallback from Path B goes to gcc, below). `-fsanitize=address` is not an exclusion: since PR #892 Path B instruments the code itself
+Anything else gets gcc (the former `qbe`/cproc backend is removed: [cproc-removal.md](cproc-removal.md), [pathb-cg.md](pathb-cg.md)). `-fsanitize=address` is not an exclusion: since PR #892 Path B instruments the code itself
 (`scripts/pathb-cc --asan`, `docs/notes/asan.md` "Path B"), and a program it does not build is rebuilt with the gcc backend, which has ASan too.
 `-fsafe-pointers` still selects Path B, as it did (`-fsanitize=undefined` is meant to, `docs/notes/ubsan.md`).
 
@@ -35,7 +35,7 @@ the fallback; the flag wins.
 A `.cu` input takes Path B by default too. Its host copy is rewritten (the `<<<...>>>` launches become calls, the copy
 gets the forced `nfcxx_cuda.h` include and is read with the launch syntax, `--cuda`), and its device image is a
 file-scope asm block (`pathb-ptx-emit --embed`), which Path B writes into the object as it is. `tests/cuda/libs/run.sh`
-passes on the default driver and with `NFCXX_BACKEND=qbe`. `nfcc` (the C compiler for CMake) is C-only and keeps its own
+passes on the default driver. `nfcc` (the C compiler for CMake) is C-only and keeps its own
 backend choice.
 
 ## Fallback
@@ -50,14 +50,15 @@ shown. An explicit `--backend=pathb` (or `NFCXX_PATH=b`) keeps the hard errors.
 
 | Option | Under Path B | Default now |
 |---|---|---|
-| `--freestanding`, not x86-64 Linux | refused | qbe |
-| `--cosmo` | would run Path B silently | qbe (gcc) |
-| `--emit-c`, `--target=`, `-E`, `-M` | not an object Path B makes | qbe |
+| `--freestanding`, other hosts | refused | gcc |
+| `--cosmo` | opt-in (`--backend=pathb`) | gcc |
+| `--emit-c`, `--target=`, `-E`, `-M` | not an object Path B makes | gcc |
 
 `-fsanitize=address` is not in the table: it takes Path B by default, with the gcc fallback.
-## Going back
 
-`--backend=qbe` for one command, or `NFCXX_BACKEND=qbe` for a whole shell, restores the old default.
+## Selecting gcc
+
+`--backend=gcc` for one command, or `NFCXX_BACKEND=gcc` for a whole shell, selects the gcc backend. The former `--backend=qbe` backend has been removed.
 
 ## Known gaps behind the choice
 

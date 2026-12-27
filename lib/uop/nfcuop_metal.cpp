@@ -57,6 +57,12 @@ struct MetalModule::Impl {
   id device = nullptr, queue = nullptr, library = nullptr;
   std::vector<id> pipelines, buffers;   // buffers: inputs, outputs, arena
   std::vector<size_t> bytes;
+  std::map<size_t, size_t> states;      // input -> the output that is its next value
+  std::vector<bool> given;              // inputs with a value that runs need not give
+  bool next_value(size_t output) const {
+    for (const auto& s : states) if (s.second == output) return true;
+    return false;
+  }
   ~Impl() {
     for (id p : pipelines) objc::release(p);
     for (id b : buffers) objc::release(b);
@@ -69,7 +75,7 @@ struct MetalModule::Impl {
 MetalModule::MetalModule() = default;
 MetalModule::~MetalModule() = default;
 
-std::shared_ptr<MetalModule> MetalModule::build(const MetalProgram& p) {
+std::shared_ptr<MetalModule> MetalModule::build(const MetalProgram& p, const std::map<std::string, int>& state) {
   std::string why;
   id dev = device(&why);
   if (!dev) throw Error("MetalModule: " + why);
@@ -109,6 +115,18 @@ std::shared_ptr<MetalModule> MetalModule::build(const MetalProgram& p) {
     id buf = send(dev, "newBufferWithLength:options:", static_cast<unsigned long>(std::max<size_t>(b, 16)), kStorageShared);
     if (!buf) throw Error("MetalModule: no buffer of " + std::to_string(b) + " bytes on " + m->device_name_);
     I.buffers.push_back(buf);
+  }
+  I.given.assign(p.inputs.size(), false);
+  for (const auto& [name, number] : state) {
+    const size_t in = m->input(name), out = static_cast<size_t>(number);
+    if (number < 0 || out >= p.outputs.size()) throw Error("MetalModule: the state " + name + " has no output " + std::to_string(number));
+    if (I.next_value(out)) throw Error("MetalModule: output " + std::to_string(number) + " is the next value of two states");
+    if (p.inputs[in].half) throw Error("MetalModule: the state " + name + " is an input in 16 bits, and its next value is not");
+    if (p.inputs[in].dtype != p.outputs[out].dtype || p.inputs[in].shape != p.outputs[out].shape)
+      throw Error("MetalModule: the state " + name + " is " + to_string(p.inputs[in].shape) + ", its next value another shape or type");
+    I.states[in] = out;
+    I.given[in] = true;
+    std::memset(I.data(in), 0, I.bytes[in]);
   }
   return m;
 }
@@ -154,28 +172,66 @@ void MetalModule::run_raw(const std::vector<const void*>& in, const std::vector<
   const size_t ni = prog_.inputs.size(), no = prog_.outputs.size();
   if (in.size() != ni || out.size() != no)
     throw Error("MetalModule: run_raw needs " + std::to_string(ni) + " inputs and " + std::to_string(no) + " outputs");
-  for (size_t k = 0; k < ni; k++) std::memcpy(I.data(k), in[k], I.bytes[k]);
+  for (size_t k = 0; k < ni; k++) if (in[k]) std::memcpy(I.data(k), in[k], I.bytes[k]);
+  step();
+  for (size_t k = 0; k < no; k++) {
+    if (!out[k]) continue;
+    size_t from = ni + k;
+    for (const auto& s : I.states) if (s.second == k) from = s.first;   // (where the next run reads it)
+    std::memcpy(out[k], I.data(from), I.bytes[ni + k]);
+  }
+}
+
+// Runs, and a state's new value is its value.
+void MetalModule::step() {
+  Impl& I = *impl_;
   execute(0, prog_.kernels.size(), true, nullptr);
-  for (size_t k = 0; k < no; k++) std::memcpy(out[k], I.data(ni + k), I.bytes[ni + k]);
+  for (const auto& s : I.states) std::swap(I.buffers[s.first], I.buffers[prog_.inputs.size() + s.second]);
+}
+
+size_t MetalModule::input(const std::string& name) const {
+  for (size_t k = 0; k < prog_.inputs.size(); k++) if (prog_.inputs[k].name == name) return k;
+  throw Error("MetalModule: no input " + name);
+}
+
+void MetalModule::fill(size_t k, const Array& a) {
+  if (prog_.inputs[k].half) {
+    uint16_t* h = static_cast<uint16_t*>(impl_->data(k));
+    for (size_t i = 0; i < a.data.size(); i++) h[i] = half_of(static_cast<float>(a.data[i].f));
+    return;
+  }
+  const std::vector<unsigned char> raw = raw_of(a);
+  std::memcpy(impl_->data(k), raw.data(), impl_->bytes[k]);
+}
+
+void MetalModule::write(const std::string& name, const Array& value) {
+  const size_t k = input(name);
+  fill(k, feed_of({{name, value}}, prog_.inputs[k], "MetalModule"));
+  impl_->given[k] = true;
+}
+
+Array MetalModule::read(const std::string& name) const {
+  const size_t k = input(name);
+  const CInput& in = prog_.inputs[k];
+  if (in.half) throw Error("MetalModule: read of " + name + ", an input in 16 bits");
+  return array_of(in.dtype, in.shape, static_cast<const unsigned char*>(impl_->data(k)));
 }
 
 std::vector<Array> MetalModule::run(const std::map<std::string, Array>& feeds) {
   Impl& I = *impl_;
   const size_t ni = prog_.inputs.size();
-  for (size_t k = 0; k < ni; k++) {
-    const Array& a = feed_of(feeds, prog_.inputs[k], "MetalModule");
-    if (prog_.inputs[k].half) {
-      uint16_t* h = static_cast<uint16_t*>(I.data(k));
-      for (size_t i = 0; i < a.data.size(); i++) h[i] = half_of(static_cast<float>(a.data[i].f));
-      continue;
-    }
-    const std::vector<unsigned char> raw = raw_of(a);
-    std::memcpy(I.data(k), raw.data(), I.bytes[k]);
-  }
-  execute(0, prog_.kernels.size(), true, nullptr);
+  for (size_t k = 0; k < ni; k++)
+    if (!I.given[k] || feeds.count(prog_.inputs[k].name)) fill(k, feed_of(feeds, prog_.inputs[k], "MetalModule"));
+  step();
   std::vector<Array> out;
-  for (size_t k = 0; k < prog_.outputs.size(); k++)
-    out.push_back(array_of(prog_.outputs[k].dtype, prog_.outputs[k].shape, static_cast<const unsigned char*>(I.data(ni + k))));
+  for (size_t k = 0; k < prog_.outputs.size(); k++) {
+    const COutput& o = prog_.outputs[k];
+    if (!I.next_value(k)) { out.push_back(array_of(o.dtype, o.shape, static_cast<const unsigned char*>(I.data(ni + k)))); continue; }
+    Array a;
+    a.dtype = o.dtype;
+    a.shape = o.shape;
+    out.push_back(a);
+  }
   return out;
 }
 

@@ -440,7 +440,7 @@ class Main(Queue):
         core |= {0x1A90: zp_a, 0x1AD0: 0, 0x1B10: zp_y}
         core |= _fill(0xF50, 0xFC0, lane) | _zero(0xFD0, 0x1040)
         one = {0x4E0: 1, 0xA50: 0x680000, 0xAD0: r16(k) - 1}
-        if whole(k, rows):
+        if whole(k, rows) and (rows == 1 or stride == 2 * r16(k)):  # no gaps
             one |= {0x4E0: 2 * rows - 1, 0xAD0: (rows - 1) << 18 | (r16(k) - 1)}
             self._two(a, b, dst, core, k * rows, 1, 0, 0, one)
         else:
@@ -545,9 +545,12 @@ class Main(Queue):
         self._dst(2 * n, dst, 2 * n, rows)
         self._finish(0x100)
 
-    def softmax(self, src, tmp, dst, s_x, s_y, k, rows=1, stride=0) -> None:
+    def softmax(
+        self, src, tmp, dst, s_x, s_y, k, rows=1, stride=0, shifted=False
+    ) -> None:
         """Softmax of each row: ``exp`` below the row's maximum, then the division
-        by the sum. The input's zero point does not enter; the output's is 0."""
+        by the sum. The input's zero point does not enter; the output's is 0.
+        ``shifted``: write the codes minus 32768, as signed 16-bit integers."""
         w, part, more = -(-k // 8) * 8, k % 8 > 0, rows - 1
         step = stride if more else 0
         source = {0x280: 0x82 if part else 0x80, 0x290: 0x1FC80, 0x2A0: 2 * k - 1}
@@ -583,7 +586,8 @@ class Main(Queue):
                 0xEA0: 0,
             }
             | _fill(0xF50, 0xFC0, bits(1 / np.float32(s_y)))
-            | _zero(0xFD0, 0x1040),
+            | _zero(0xFD0, 0x1040)
+            | ({0x1B10: -32768, 0x1B50: 5} if shifted else {}),
         )
         self._dst(2 * k, dst, stride, rows)
         self._finish(0x500)
@@ -662,6 +666,24 @@ class Copy(Queue):
                 a8=(0x3A0,),
             )
             self.write(0x4C0, 0x100101)
+        self.launch()
+
+    def save(self, src: int, slot: int, off: int, size: int) -> None:
+        """Memory to a graph output of 16-bit codes (``kind`` 4)."""
+        ln = size - 1
+        self.unit(
+            0x100,
+            {0x440: 0, 0x210: 0x3FD00, 0x220: ln, 0x230: 0, 0x240: src}
+            | _zero(0x250, 0x2D0),
+            a8=(0x230,),
+        )
+        self.unit(0x1, _zero(0x450, 0x4C0))
+        self.unit(
+            0x100000,
+            {0x330: ln, 0x340: slot, 0x350: off} | _zero(0x360, 0x3E0),
+            a8=(0x340,),
+        )
+        self.write(0x160, 0x100101)
         self.launch()
 
     def transpose(self, src: int, dst: int, rows: int, stride: int) -> None:
@@ -1015,6 +1037,8 @@ def flat_queues(
     end, shared = {}, {}
     if live:
         (s_a, z_a), (s_b, z_b), (s_y, z_y) = (cal[t] for t in "aby")
+        if abs(z_y - (s_a * z_a + s_b * z_b) / s_y) >= 65535:
+            raise ValueError("the offset of the add does not fit 32 bits")
         offset = gs.add_offset(s_a, s_b, s_y, z_a, z_b, z_y)
     if table:
         act = cal | ({"act": cal["y"]} if op == "Silu" else {})
@@ -1202,14 +1226,16 @@ def silu_table(cal: dict, segments=None) -> tuple:
     return values.astype(int).tolist(), list(starts), list(scales)
 
 
-def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
+def wrap(qs, par: bytes, inputs, output, cores: int, codes=None) -> onnx.ModelProto:
     """The compiled model around the queues; float32 inputs and outputs (``output``: one
-    ``(name, shape)`` or a list in IO order)."""
+    ``(name, shape)`` or a list in IO order). ``codes``: bytes per element (1
+    or 2) of the tensors that are not float32."""
+    codes = codes or {}
     outputs = output if isinstance(output, list) else [output]
     segs = [lg.segment_bytes(q) for q in qs]
-    size = lambda shape: 4 * int(np.prod(shape))
+    size = lambda t: (n := t[0], codes.get(n, 4) * int(np.prod(t[1])))
     ins, outs, syms = gs.io_tables(
-        [(n, size(s)) for n, s in inputs], [(n, size(s)) for n, s in outputs], len(par)
+        [size(t) for t in inputs], [size(t) for t in outputs], len(par)
     )
     kinds = KINDS[cores]
     comp = [
@@ -1237,7 +1263,12 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
         name="subgraph_npu_0",
         neu_name="subgraph_npu_0",
         npu_graph_info=json.dumps(info),
-        outputs_info=json.dumps({n: ["FP32", list(s)] for n, s in outputs}),
+        outputs_info=json.dumps(
+            {
+                n: [{1: "U8", 2: "U16", 4: "FP32"}[codes.get(n, 4)], list(s)]
+                for n, s in outputs
+            }
+        ),
         version=1,
     )
 
@@ -1246,20 +1277,22 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
         t.dims.append(len(data))
         return t
 
-    vi, u8t, f32 = helper.make_tensor_value_info, TensorProto.UINT8, TensorProto.FLOAT
-    io_in = [vi(n, f32, s) for n, s in sorted(inputs)]
+    vi, u8t = helper.make_tensor_value_info, TensorProto.UINT8
+    dtype = {1: TensorProto.UINT8, 2: TensorProto.UINT16, 4: TensorProto.FLOAT}
+    io = lambda n, s: vi(n, dtype[codes.get(n, 4)], s)
+    io_in = [io(n, s) for n, s in sorted(inputs)]
     graph = helper.make_graph(
         [node],
         "ax-model",
         io_in,
-        [vi(n, f32, s) for n, s in sorted(outputs)],
+        [io(n, s) for n, s in sorted(outputs)],
         [u8("npu_params", par), u8("npu_dyn_params", b""), u8(lg.NEU, blob)],
     )
     graph.value_info.extend(
         [vi("npu_params", u8t, [len(par)]), vi("npu_dyn_params", u8t, [0])]
-        + [vi(n, f32, s) for n, s in inputs]
+        + [io(n, s) for n, s in inputs]
         + [vi(lg.NEU, u8t, [len(blob)])]
-        + [vi(n, f32, s) for n, s in outputs]
+        + [io(n, s) for n, s in outputs]
     )
     m = helper.make_model(
         graph, producer_name="Pulsar2", opset_imports=[helper.make_opsetid("", 18)]

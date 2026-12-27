@@ -795,6 +795,7 @@ void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opt
 void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
+void mrbbc_str_bytesplice(MV *dst, const MV *recv, const MV *at, const MV *count, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
 enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED, MRBBC_S_PRIVATE_METHOD_DEFINED,
@@ -1071,6 +1072,7 @@ int mrbbc_slice_at(MV *a, int exclude);
  * not frozen, to append). mrbbc_strcat_lit is mrbbc_strcat of the literal. */
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
+int mrbbc_str_store(const MV *a, int size);
 int mrbbc_add_lit(MV *a, const char *p, long n);
 /* a[0] + a[1] of two Strings of one encoding or of two Arrays, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
  * else 0 with nothing done. */
@@ -1637,6 +1639,14 @@ void mrbbc_packed_from(MV *dst, MV *argv, long argc);
  * the String at the offset. */
 void mrbbc_packed_view(MV *dst, MV *argv, long argc);
 void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n);
+/* dst = cls.shared(n): as array, with the records in memory that this process and the ones it forks have in common
+ * (NotImplementedError on a host without it). The next four work on an Integer member (key names it as recv[key] does) in one
+ * step, for those processes too: its value; the value set; the value before n was added; whether it was old and is val now. */
+void mrbbc_packed_shared(MV *dst, const MV *cls, const MV *n);
+void mrbbc_packed_atomic_get(MV *dst, const MV *recv, const MV *key);
+void mrbbc_packed_atomic_set(MV *dst, const MV *recv, const MV *key, const MV *val);
+void mrbbc_packed_fetch_add(MV *dst, const MV *recv, const MV *key, const MV *n);
+void mrbbc_packed_compare_and_set(MV *dst, const MV *recv, const MV *key, const MV *old, const MV *val);
 void mrbbc_packed_array_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block

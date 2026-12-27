@@ -115,6 +115,7 @@ const SendRow kSendRows[] = {
     {"scrub", 0, 0, 1, "mrbbc_str_scrub", "rron", 0, ' '},
     {"scrub!", 0, 0, 1, "mrbbc_str_scrub_bang", "rron", 0, 'u'},
     {"setbyte", 0, 2, 2, "mrbbc_str_setbyte", "rr12", 0, ' '},
+    {"bytesplice", 0, 3, 3, "mrbbc_str_bytesplice", "rr123", 0, ' '},
     {"instance_eval", 1, 0, 0, "mrbbc_instance_eval", "rrb", 0, 'b'},
     {"then yield_self", 1, 0, 0, "mrbbc_then", "rrb", 0, 'b'},
     // (a break takes loop's value, any other pending exit passes through)
@@ -217,6 +218,12 @@ const SendRow kSendRows[] = {
     // a view over a frozen String's bytes, and an array of records in one buffer
     {"view", 0, 1, 2, "mrbbc_packed_view", "rvC", 0, ' ', "pk"},
     {"array", 0, 1, 1, "mrbbc_packed_array", "rr1", 0, ' '},
+    // the array in memory that forked processes share, and what they do to a record's member in one step
+    {"shared", 0, 1, 1, "mrbbc_packed_shared", "rr1", 0, ' '},
+    {"atomic_get", 0, 1, 1, "mrbbc_packed_atomic_get", "rr1", 0, ' '},
+    {"atomic_set", 0, 2, 2, "mrbbc_packed_atomic_set", "rr12", 0, ' '},
+    {"fetch_add", 0, 2, 2, "mrbbc_packed_fetch_add", "rr12", 0, ' '},
+    {"compare_and_set", 0, 3, 3, "mrbbc_packed_compare_and_set", "rr123", 0, ' '},
     {"array_from", 0, 1, 3, "mrbbc_packed_array_from", "rvC", 0, ' ', "pk"},
     // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
     {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},
@@ -1580,7 +1587,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const SendRow *const row = k == 0 ? send_row(name, n, has_blk) : nullptr;
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
-       (name == "binwrite" && n == 2) ||
+       (name == "binwrite" && (n == 2 || n == 3)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?" || name == "writable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||

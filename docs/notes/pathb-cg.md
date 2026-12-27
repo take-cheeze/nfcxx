@@ -37,12 +37,18 @@ Forms that only hand-written IL has, and what becomes of them:
 
 ## The stages
 
-One function at a time (`ir.h` has the data):
+One function at a time (`ir.h` has the data); on inputs of at least 64 KiB with at least four functions, `main.cpp`
+splits top-level items with a fast scanner, parses `type`/`data`/`dbgfile` sequentially, and parses, compiles, and
+emits functions in parallel across up to 8 worker threads (`-j N` or `PATHB_CG_THREADS=N` overrides), scheduled
+largest-first with per-worker `Module` instances and per-function float constant pools merged in input order (O(1)
+hashed lookup once a pool reaches 16 entries) so the output is byte-identical to `-j 1`. In `opt.cpp` and `slp.cpp`,
+loop-only passes (`hoist`, `reduce`, `heads`, `vectorize`, `hoist_syms`, `hoist_loads`, `ivsr`) are skipped when the
+function has no loops, and SLP (`straight`) bails out before `count_uses` when no block has a candidate store pair.
 
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants; what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops); what a loop computes from values made before it goes before it (`hoist`: sums, products,
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
@@ -370,6 +376,7 @@ there where the condition does not hold.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 - `-N`: null checks are left to the processor (above).
+- `--obj` (or `-c`): assemble the generated assembly directly to an object file in process via `tools/qbe-as`, without writing a temporary `.s` file or spawning `qbe-as` (supported for `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple` and `rv64`; returns status 3 if `qbe-as` refuses an instruction).
 
 ## Checks
 
