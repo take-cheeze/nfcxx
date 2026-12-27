@@ -5333,9 +5333,11 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
   /* 'n'amespace, 'c'lass, 'e'num or 'o'ther */
   std::vector<char> braces;
   size_t head = 0; /* the start of the statement */
+  size_t last_init = npos;
 
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
+    if (t.kind == EDG_TOK_ASSIGN && !(i > 0 && is(i - 1, "operator"))) last_init = i;
     if (t.kind == EDG_TOK_LBRACE) {
       char what = 'o';
       for (size_t k = head; k < i; ++k) {
@@ -5424,8 +5426,7 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
       bool named = ident(i - 1) && !is(i - 1, "static_assert") && !is(i - 1, "decltype") &&
                    !is(i - 1, "sizeof") && !is(i - 1, "noexcept") && !is(i - 1, "__attribute__");
       for (size_t k = i > 3 ? i - 3 : 0; !named && k < i; ++k) named = is(k, "operator");
-      bool initializes = false;
-      for (size_t k = head; k < i; ++k) initializes |= is(k, "=") && !(k > 0 && is(k - 1, "operator"));
+      const bool initializes = last_init != npos && last_init >= head;
       if (declaring && named && ends && !initializes) {
         /* a body after `const` or `noexcept` makes it a definition */
         size_t k = after;
