@@ -246,8 +246,8 @@ def _deband(g, planes, a):
 
 def _varblur(g, planes, a):
     """vf_varblur.c: the mean of a square around each pixel, whose radius the second image says, between min and max; of a radius
-    between two whole ones, between the means of the two squares, in float. The means are of an integral image, whose sums here
-    are made by adding what is 1, 2, 4... places before, along the rows and then down the columns."""
+    between two whole ones, between the means of the two squares, in float. The means are of an integral image, two running
+    sums."""
     v, radius = planes
     h, w = v.size
     f32 = np.float32
@@ -257,20 +257,7 @@ def _varblur(g, planes, a):
     whole = np.floor(exact).astype(int)
     part = exact - whole.astype(f32)
 
-    def before(v, axis, d):  # what is d places before, and nothing before the first
-        n = v.size[axis - 2]
-        moved = g.pick(v, axis, np.maximum(np.arange(n) - d, 0))
-        there = (np.arange(n) >= d).astype(int)
-        return g.mul(moved, g.cols(there, v.h) if axis == 3 else g.rows(there, v.w))
-
-    sums = v
-    for axis, n in ((3, w), (2, h)):
-        sums = before(sums, axis, 1)  # of the pixels before this one, not with it
-        d = 1
-        while d < n:
-            sums = g.add(sums, before(sums, axis, d))
-            sums.lo, sums.hi = 0, min(sums.hi, 255 * w * h)
-            d *= 2
+    sums = g.cumsum(g.cumsum(v, 3, before=True), 2, before=True)  # of the pixels above and left of one, not with it
 
     x, y = g.cols(np.arange(w), h), g.rows(np.arange(h), w)
     right, under = g.cols(np.arange(w)[::-1], h), g.rows(np.arange(h)[::-1], w)

@@ -151,8 +151,11 @@ nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed pla
 there, then the arithmetic, so that the first and the last are vector loops. The top half of a 64-bit sum of a
 product by 16 bits, which the bilinear blend of the warps takes, is made there in 32-bit words.
 
-`varblur` makes its integral image by adding what is 1, 2, 4... pixels before, 22 passes over a 1080p frame, since the model has
-no running sum: 85 ms a frame on one thread where ffmpeg takes 46. It is there to be right, not fast.
+`varblur` makes its integral image with ONNX's `CumSum`, along the rows and then down the columns. In the C each is a
+pass of its own over a whole plane; the one down the columns adds to the row above, and divides the columns among the
+threads, not the rows. At 1080p gray on one thread a frame takes 11 to 14 ms with gcc and 13 to 16 ms with `nfcc`
+(4 runs each, together), where ffmpeg takes 46 to 49 and the 22 passes this replaced took 76 to 93. Most of what is left
+is the eight reads at computed places for each pixel, not the sums (about 2.5 ms).
 
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.

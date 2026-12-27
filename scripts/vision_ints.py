@@ -117,6 +117,15 @@ class Ints:
     def sub(self, a, b):
         return self._new(a, a.lo - b.hi, a.hi - b.lo, "Sub", a, b)
 
+    def cumsum(self, a, axis, before=False):
+        """The running sum along the rows (axis 3) or down the columns (2). before: of the places before a pixel, not with it."""
+        n = a.size[axis - 2]
+        lo, hi = min(a.lo, 0) * n, max(a.hi, 0) * n
+        if a.long or lo < -2 ** 31 or hi >= 2 ** 31:
+            raise OverflowError(f"CumSum has the range {lo}..{hi}")
+        got = self.op("CumSum", self.int(a), self.const(axis, np.int64), exclusive=int(before))
+        return Val(a.h, a.w, lo, hi, i32=got)
+
     def mul(self, a, k):
         if isinstance(k, Val):
             ends = [x * y for x in (a.lo, a.hi) for y in (k.lo, k.hi)]

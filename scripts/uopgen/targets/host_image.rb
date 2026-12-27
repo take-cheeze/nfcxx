@@ -54,12 +54,13 @@ module UopGen
     Load = Struct.new(:stage, :rows, :cols)
     Coef = Struct.new(:axis, :list, :wide) # axis: 2, a number for each row; 3, for each column. wide: of double
 
-    # A plane that is computed. kind: input, given (the numbers of src), rows (expr), transpose (of src). full: it is kept whole, not a few rows of it;
+    # A plane that is computed. kind: input, given (the numbers of src), rows (expr), transpose (of src), along or down (the running sum
+    # of src along its rows or down its columns; before: of those before a pixel, not with it). full: it is kept whole, not a few rows of it;
     # flat: and without gaps between the rows.
     # Of rows, in place of expr: stack, Stages one above the other, or [part, its row] for each row in at; beside, Stages next to each other; pack, the Expr of
     # each colour of [1, H, W, C]; fir, a Fir. All of them have w numbers in a row
     class Stage
-      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat
+      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat, :before
 
       def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, beside: nil, pack: nil, fir: nil, lo: 0, hi: 255)
         @id, @kind, @h, @w, @expr, @src, @stack, @beside, @pack, @fir = id, kind, h, w, expr, src, stack, beside, pack, fir
@@ -871,6 +872,27 @@ module UopGen
         Value.new(shape, HostImage.float(:"f#{op}", *es))
       end
 
+      # ONNX's CumSum of an int32 plane, along its rows (axis 3) or down its columns (2): a stage of its own, over a whole one
+      def on_CumSum(n)
+        v = value(n.inputs[0])
+        a = list(n.inputs[1])
+        axis = a.size == 1 && a[0] % 4
+        ok = [2, 3].include?(axis) && v.shape.size == 4 && plane?(v.shape) && !v.float && !v.long && image(v) && !v.flat && !HostImage.float?(v.expr)
+        raise Error, "CumSum of another kind" unless ok && (n["reverse"] || 0).zero?
+
+        h, w = v.shape[2, 2]
+        size = axis == 3 ? w : h
+        lo, hi = [v.expr.lo, 0].min * size, [v.expr.hi, 0].max * size
+        raise Error, "a sum outside of int32" unless lo >= -2**31 && hi < 2**31
+
+        l = v.expr.op == :load && v.expr.arg
+        s = l && [l.stage.h, l.stage.w] == [h, w] && l.rows == (0...h).to_a && l.cols == (0...w).to_a ? l.stage : rows_of(v.expr, h, w)
+        s.full = true
+        sums = add(axis == 3 ? :along : :down, h, w, src: s, lo: lo, hi: hi)
+        sums.before = !(n["exclusive"] || 0).zero?
+        Value.new(v.shape, whole(sums))
+      end
+
       # the type of the result must hold it, or the operator wraps
       def int32(v)
         n = v.long ? 63 : 31
@@ -1075,7 +1097,7 @@ module UopGen
 
       def self.forget = @needs = nil
 
-      def sources(s) = s.kind == :transpose ? [s.src] : s.kind == :rows ? Plan.needs(s).map(&:first) : []
+      def sources(s) = s.kind == :rows ? Plan.needs(s).map(&:first) : s.src.is_a?(Stage) ? [s.src] : []
 
       private
 
@@ -1202,7 +1224,7 @@ module UopGen
         lag = Array.new(@stages.size, 0)
         needs = @stages.map { |s| s.kind == :rows ? Plan.needs(s).reject { |p, *| p.full }.map { |p, lo, hi| [p, p.id, lo, hi] } : [] }
         @levels.each do |group|
-          next if group[0].kind == :transpose
+          next if group[0].kind != :rows
 
           at, low = [], []
           now, last = 0, [] # the row that is made, and the last one that needs each stage
@@ -1682,6 +1704,11 @@ module UopGen
             group.each do |s|
               @c << "  image_transpose(#{row(s, "0")}, #{pitch(s)}, (const uint8_t *)#{row(s.src, "0")}, #{pitch(s.src)}, from, to < #{h} ? to : #{h}, #{s.w});"
             end
+          elsif group[0].kind == :along
+            @c << "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
+            group.each { |s| along(s) }
+          elsif group[0].kind == :down
+            group.each { |s| down(s) }
           else
             @c << if (k = Plan.starts(h)) == 1 then "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
                   else "  const int from = (int)((int64_t)#{h} * t / n) / #{k} * #{k}, to = t + 1 < n ? (int)((int64_t)#{h} * (t + 1) / n) / #{k} * #{k} : #{h};"
@@ -1693,6 +1720,36 @@ module UopGen
           end
           @c << "}\n"
         end
+      end
+
+      # the running sum of each row from `from` to `to`
+      def along(s)
+        step = s.before ? "d[x] = a; a += s[x];" : "a += s[x]; d[x] = a;"
+        @c << "  for (int y = from; y < to; y++) {"
+        @c << "    const #{s.src.type} *restrict s = #{row(s.src, "y")};"
+        @c << "    #{s.type} *restrict d = #{row(s, "y")};"
+        @c << "    int32_t a = 0;"
+        @c << "    for (int x = 0; x < #{s.w}; x++) { #{step} }"
+        @c << "  }"
+      end
+
+      # The running sum down the columns, each row from the one above it. The columns are divided among the threads, not the rows,
+      # which each need all the rows above
+      def down(s)
+        blocks = (s.w + 15) / 16
+        first = s.before ? "0" : "s[x]"
+        @c << "  {"
+        @c << "    const int from = (int)((int64_t)#{blocks} * t / n) * 16, end = (int)((int64_t)#{blocks} * (t + 1) / n) * 16, to = end < #{s.w} ? end : #{s.w};"
+        @c << "    #{s.type} *restrict d = #{row(s, "0")};"
+        @c << "    const #{s.src.type} *restrict s = #{row(s.src, "0")};"
+        @c << "    for (int x = from; x < to; x++) d[x] = #{first};"
+        @c << "    for (int y = 1; y < #{s.h}; y++) {"
+        @c << "      #{s.type} *restrict e = #{row(s, "y")};"
+        @c << "      const #{s.type} *restrict p = #{row(s, "y - 1")};"
+        @c << "      const #{s.src.type} *restrict q = #{row(s.src, s.before ? "y - 1" : "y")};"
+        @c << "      for (int x = from; x < to; x++) e[x] = p[x] + q[x];"
+        @c << "    }"
+        @c << "  }"
       end
 
       def before(group)
