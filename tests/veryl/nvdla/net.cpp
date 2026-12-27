@@ -27,7 +27,7 @@ int main(int, char **argv) {
     if (count == 0 || (int)reference.size() != count * NET_OUT) return std::puts("FAIL: the files' sizes"), 1;
     int i = 0;
     for (const auto &n : net) {
-        if (!plan(n.l).kernels) return std::printf("FAIL: layer %d does not fit into the module\n", i), 1;
+        if (!n.cpu.op && !plan(n.l).kernels) return std::printf("FAIL: layer %d does not fit into the module\n", i), 1;
         i++;
     }
     std::ofstream to(argv[4], std::ios::binary);
@@ -37,9 +37,12 @@ int main(int, char **argv) {
         std::vector<std::vector<int8_t>> all = {x}; // the input and each layer's output
         for (const auto &n : net) {
             y.assign(n.l.out_bytes(), 0);
-            std::vector<int8_t> weight(n.l.kernels() * n.l.kernel_bytes());
-            unpack(n.l, (const int8_t *)weights.data() + n.weight, weight.data());
-            plain(n.l, all[n.from].data(), weight.data(), (const int16_t *)(operands.data() + n.operand), y.data(), all[n.with].data());
+            if (n.cpu.op) cpu_run(n.cpu, n.l.k, n.l.ow(), n.l.oh(), all[n.from].data(), all[n.with].data(), y.data());
+            else {
+                std::vector<int8_t> weight(n.l.kernels() * n.l.kernel_bytes());
+                unpack(n.l, (const int8_t *)weights.data() + n.weight, weight.data());
+                plain(n.l, all[n.from].data(), weight.data(), (const int16_t *)(operands.data() + n.operand), y.data(), all[n.with].data());
+            }
             all.push_back(y);
         }
         const Layer &last = net[sizeof net / sizeof *net - 1].l;

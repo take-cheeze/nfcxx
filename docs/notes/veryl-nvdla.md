@@ -549,8 +549,15 @@ not take is read by the converter's own reader, which it says. Both readers give
 - behind each the addition of a constant, `Relu` and `Clip`, which become the bias and the saturation,
 - `Flatten` and `Reshape` to a vector, which cost nothing. A `Softmax` or `ArgMax` at the end is left to the CPU.
 
-Anything else is refused with a reason: other branches, broadcasting, dilations, groups other than depthwise, weights with a zero point,
-averages that leave the padding out. An input of 1 to 4 channels has to go into a convolution, as an image.
+**Layers for the CPU.** What the module cannot run but integers can do is a layer of the network that the CPU runs (`tests/veryl/nvdla/cpu.h`), with
+layers of the module before and behind: `Sigmoid` and `Tanh` (a table of 256 bytes, so any function of one value would do), convolutions with dilations or
+with groups other than depthwise, `Add` with broadcasting, and averages that leave the padding out. Its weights, multipliers and offsets are arrays in
+`net.h`. `runs.cpp` ends the copier's list of runs before such a layer and begins another behind it, so `cnn.cpp` waits for the module, flushes the data
+cache, computes and starts the module again. It is slow: the VexRiscv of `CONV=4` has no data cache, and on a small test network the CPU's layers are
+most of the time (32 million cycles an image for two dilated convolutions, 8 million with the standard CPU of `CONV=1`, in simulation). Not measured on the
+board.
+
+Anything else is refused with a reason: other branches, weights with a zero point. An input of 1 to 4 channels has to go into a convolution, as an image.
 
 The module needs nothing new for a sum: it is a depthwise convolution with a kernel of two rows, one in each tensor. The copier puts a strip of
 both behind each other into the feature memory, as if they were two of a layer's surfaces, and the kernel's rows are a strip apart instead of a

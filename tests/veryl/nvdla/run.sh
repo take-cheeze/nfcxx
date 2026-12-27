@@ -80,7 +80,7 @@ wide_changes=( # with 4 kernels at a time
 relay() { # name, driver.h: relay.cpp with it
   local d=$tmp/$1.d name
   mkdir "$d"
-  cp "$here/layers.h" "$here/relay.cpp" "$d"
+  cp "$here/layers.h" "$here/cpu.h" "$here/relay.cpp" "$d"
   cp "$2" "$d/driver.h"
   { echo '#include <stdint.h>'
     for name in $(grep -o 'X([a-z_]*, [A-Z_]*)' "$2" | sed 's/X(\(.*\), .*/\1/') start; do
