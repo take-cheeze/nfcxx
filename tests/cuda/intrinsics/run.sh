@@ -139,6 +139,15 @@ pass nsdmi_leaf.cu "nsdmi leaf: no error, 0 mismatches"
 pass launch_arrow_args.cu "launch arrow args: no error, 0 mismatches"
 pass device_const_scalar.cu "device const scalar: no error, 0 mismatches"
 pass half2_cmp.cu "half2 cmp: no error, 0 mismatches"
+# the emitter's last passes (mem_opt.cpp): constant bank loads, reductions, 32-bit arithmetic, vector accesses, bytes to float
+pass mem_opt.cu "mem opt: no error, 0 wrong"
+NFCXX_SM=75 NFCXX_CUDA_JIT=1 pass mem_opt.cu "mem opt: no error, 0 wrong"
+NFCXX_IR_OPT=off pass mem_opt.cu "mem opt: no error, 0 wrong"
+# a check that one thread fails alone, in kernels with warp-wide operations: a fault and an exit, no trap, and the grid ends with an error
+pass check_stop.cu "check stop: 0 wrong"
+for m in bounds null; do
+  if run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/check_stop" $m 2>&1) && [ "$run" = "check stop $m: stopped" ]; then echo "check stop $m: ok"; else echo "FAIL check stop $m: $run"; fail=1; fi
+done
 pass device_forms.cu "device forms: no error, 0 mismatches"
 pass member_ref.cu "member ref: no error, 0 mismatches"
 pass cub_device_int.cu "cub device int: no error, 0 mismatches"
