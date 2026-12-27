@@ -16,11 +16,20 @@
 #include <numeric>
 #include <type_traits>
 
+// nvc++ -stdpar takes these in ordinary C++ (OpenFOAM writes them on its offloaded lambdas)
+#ifndef __host__
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+
 #ifdef __NFCXX_STDPAR_DEVICE__
 extern "C" unsigned __nfcxx_tid_x(void);
 extern "C" unsigned __nfcxx_ctaid_x(void);
 extern "C" unsigned __nfcxx_ntid_x(void);
 extern "C" unsigned __nfcxx_nctaid_x(void);
+extern "C" void __nfcxx_syncthreads(void);
 #else
 #include <cstdio>
 #include <cstdlib>
@@ -43,10 +52,12 @@ template <class F> void __nfcxx_range_kernel(F f, std::size_t n) {
   for (std::size_t i = (std::size_t)__nfcxx_ctaid_x() * __nfcxx_ntid_x() + __nfcxx_tid_x(); i < n; i += step) f(i);
 }
 
-template <class F> inline void launch(F, std::size_t) {
+template <class F> inline bool launch_gpu(F, std::size_t) {
   void (*volatile kernel)(F, std::size_t) = &__nfcxx_range_kernel<F>;
   (void)kernel;
+  return true;
 }
+template <class F> inline void launch(F f, std::size_t n) { launch_gpu(f, n); }
 // the partial results of a reduction
 inline void *scratch(std::size_t) { return nullptr; }
 
@@ -144,6 +155,7 @@ inline void *find_kernel(const char *type) {
   for (image *im = images; im; im = im->next)
     for (int i = 0; i < im->count; i++) {
       if (demangle(im->names[i]) != want) continue;
+      if (int e = d.set_current(d.context)) die("cuCtxSetCurrent", e);
       if (!im->module) {
         static char log[8192];
         int options[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* its size */};
@@ -159,26 +171,29 @@ inline void *find_kernel(const char *type) {
       if (e) die("the device image has no such entry", e);
       return found[type] = fn;
     }
-  std::fprintf(stderr, "nfcxx stdpar: no kernel for %s (was the file built by scripts/stdpar-build.rb?)\n", t.c_str());
-  std::abort();
+  return found[type] = nullptr;  // not lowered (the build said why), or an object built without the device pass
 }
 }  // namespace rt
 
-template <class F> inline void launch(F f, std::size_t n) {
-  if (n == 0) return;
+template <class F> inline bool launch_gpu(F f, std::size_t n) {
   if constexpr (std::is_trivially_copyable_v<F>) {
     rt::driver &d = rt::the_driver();
-    if (d.ok) {
+    void *kernel = d.ok ? rt::find_kernel(typeid(F).name()) : nullptr;
+    if (kernel) {
       if (int e = d.set_current(d.context)) rt::die("cuCtxSetCurrent", e);
-      void *kernel = rt::find_kernel(typeid(F).name());
       const std::size_t blocks = std::min<std::size_t>((n + 255) / 256, 256);
       void *args[2] = {static_cast<void *>(&f), static_cast<void *>(&n)};
       if (int e = d.launch(kernel, (unsigned)blocks, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr)) rt::die("cuLaunchKernel", e);
       if (int e = d.sync()) rt::die("a kernel failed", e);
       if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: gpu, %zu indices\n", n);
-      return;
+      return true;
     }
   }
+  return false;
+}
+
+template <class F> inline void launch(F f, std::size_t n) {
+  if (n == 0 || launch_gpu(f, n)) return;
   if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: host, %zu indices\n", n);
   for (std::size_t i = 0; i < n; i++) f(i);
 }
@@ -212,42 +227,59 @@ inline void *scratch(std::size_t bytes) {
 template <class It>
 inline constexpr bool random_access = std::is_base_of_v<std::random_access_iterator_tag, typename std::iterator_traits<It>::iterator_category>;
 
-// The loop bodies: named, so that the two passes give each instance one name.
+// The loop bodies: named, so that the two passes give each instance one name. Their members are mutable: the standard lets an
+// algorithm's function objects and iterators have non-const operators.
 template <class It, class F> struct each_body {
-  It first; F f;
-  void operator()(std::size_t i) const { F g = f; g(first[i]); }
+  mutable It first; mutable F f;
+  void operator()(std::size_t i) const { f(first[i]); }
 };
 template <class It, class Out, class Op> struct map_body {
-  It first; Out out; Op op;
+  mutable It first; mutable Out out; mutable Op op;
   void operator()(std::size_t i) const { out[i] = op(first[i]); }
 };
 template <class It1, class It2, class Out, class Op> struct zip_body {
-  It1 a; It2 b; Out out; Op op;
+  mutable It1 a; mutable It2 b; mutable Out out; mutable Op op;
   void operator()(std::size_t i) const { out[i] = op(a[i], b[i]); }
 };
 template <class It, class T> struct fill_body {
-  It first; T value;
+  mutable It first; T value;
   void operator()(std::size_t i) const { first[i] = value; }
 };
 template <class It, class Out> struct copy_body {
-  It first; Out out;
+  mutable It first; mutable Out out;
   void operator()(std::size_t i) const { out[i] = first[i]; }
 };
-// Lane t of `lanes` reduces the elements t, t + lanes, ...: one thread each.
+// Thread t of `lanes` (whole blocks of 256, so every thread of a block is here) reduces the elements t, t + lanes, ...; the
+// block then combines its threads' results in shared memory, and its first thread writes the one result the host reads.
 template <class T, class Get, class Op> struct reduce_body {
-  Get get; Op op; T *part; std::size_t lanes, n;
+  mutable Get get; mutable Op op; T *part; std::size_t lanes, n;
   void operator()(std::size_t t) const {
-    T acc = get(t);
-    for (std::size_t i = t + lanes; i < n; i += lanes) acc = op(acc, get(i));
-    part[t] = acc;
+#ifdef __NFCXX_STDPAR_DEVICE__
+    alignas(T) static unsigned char nfcxx_block_partials[256 * sizeof(T)];  // __shared__
+    T *shared = reinterpret_cast<T *>(nfcxx_block_partials);
+    const unsigned tid = __nfcxx_tid_x();
+    if (t < n) {
+      T acc = get(t);
+      for (std::size_t i = t + lanes; i < n; i += lanes) acc = op(acc, get(i));
+      shared[tid] = acc;
+    }
+    // the threads with an element are the first ones of the block
+    for (unsigned s = 1; s < 256; s *= 2) {
+      __nfcxx_syncthreads();
+      if (tid % (2 * s) == 0 && t + s < n) shared[tid] = op(shared[tid], shared[tid + s]);
+    }
+    if (tid == 0 && t < n) part[t / 256] = shared[0];
+#else
+    (void)t;
+#endif
   }
 };
 template <class It, class U> struct get_one {
-  It first; U u;
+  mutable It first; mutable U u;
   auto operator()(std::size_t i) const { return u(first[i]); }
 };
 template <class It1, class It2, class B> struct get_two {
-  It1 a; It2 b; B bin;
+  mutable It1 a; mutable It2 b; mutable B bin;
   auto operator()(std::size_t i) const { return bin(a[i], b[i]); }
 };
 struct same {
@@ -257,12 +289,19 @@ struct same {
 template <class T, class Get, class Op> T reduce_indices(std::size_t n, T init, Get get, Op op) {
   static_assert(std::is_trivially_copyable_v<T>, "nfcxx stdpar: a reduction's type must be trivially copyable");
   if (n == 0) return init;
-  // more lanes cost more than they save: each writes its partial to host memory across the bus, and the host adds them
-  const std::size_t lanes = n < 16384 ? n : 16384;
-  T *part = static_cast<T *>(scratch(lanes * sizeof(T)));
-  launch(reduce_body<T, Get, Op>{get, op, part, lanes, n}, lanes);
+  static_assert(sizeof(T) <= 128, "nfcxx stdpar: a reduction's type is at most 128 bytes");
+  const std::size_t lanes = ((n < 16384 ? n : 16384) + 255) / 256 * 256;
+  T *part = static_cast<T *>(scratch(lanes / 256 * sizeof(T)));
+  if (launch_gpu(reduce_body<T, Get, Op>{get, op, part, lanes, n}, lanes)) {
 #ifndef __NFCXX_STDPAR_DEVICE__
-  for (std::size_t t = 0; t < lanes; t++) init = op(init, part[t]);
+    const std::size_t blocks = ((n < lanes ? n : lanes) + 255) / 256;
+    for (std::size_t k = 0; k < blocks; k++) init = op(init, part[k]);
+#endif
+    return init;
+  }
+#ifndef __NFCXX_STDPAR_DEVICE__
+  if (rt::trace()) std::fprintf(stderr, "nfcxx stdpar: host, %zu indices\n", n);
+  for (std::size_t i = 0; i < n; i++) init = op(init, get(i));
 #endif
   return init;
 }

@@ -27,6 +27,12 @@ std::for_each(std::execution::par_unseq, v.begin(), v.end(), [a](double &x) { x 
 Algorithms: `for_each`, `for_each_n`, `transform` (both forms), `fill`, `fill_n`, `copy`, `reduce`, `transform_reduce`.
 The others that take a policy (`sort`, `stable_sort`, the scans, `count_if`, ...) keep the library's host implementation.
 
+## As a build system's compiler
+
+`CXX=scripts/stdpar-cxx` takes the arguments of a compiler. Each C++ compile is a `stdpar-build.rb --fallback -c`: a loop the
+device cannot take (a host variable, a call the device lacks) runs on the host, with a `stdpar-build: on the host:` message,
+where the plain build refuses it. A link gets `-ldl`. Only objects that launch something get the second (device) pass.
+
 ## What differs from the library
 
 - A loop that names a host variable directly (a global, or a static local) is refused at build time, unless the variable is a
@@ -35,15 +41,16 @@ The others that take a policy (`sort`, `stable_sort`, the scans, `count_if`, ...
   provides (`exp`, `log`, `pow`, `sin`, ...) is refused: the device path has no double-precision version of them.
 - No virtual calls or calls through pointers to host functions, no allocation, no exceptions (they are stripped from the
   kernel), no I/O other than `printf`.
-- `reduce` and `transform_reduce` need a trivially copyable result type and, as the standard says, an associative and commutative
+- A reduction is combined block by block in shared memory, so the host adds at most 64 partial results. `reduce` and
+  `transform_reduce` need a trivially copyable result type of at most 128 bytes and, as the standard says, an associative and commutative
   operation: the order differs from the host's, so floating-point sums differ in their last bits.
 - A functor that cannot be copied as bytes (it captures a `std::vector` by value) runs on the host.
-- Each call waits for its kernel. A launch and wait costs about 10 us, so short loops are faster on the host.
+- Each call waits for its kernel. A launch and wait costs about 9 us (a reduction 12 us), so short loops are faster on the host.
+  Spin waiting is already the driver's default here.
 
 ## Not done
 
-- One source file per invocation; `-c` makes an object that keeps its kernels, for linking several. Shared libraries and a
-  compiler driver option, which a build such as OpenFOAM's wmake needs, are not wired up.
+- A compiler driver option in `nfcxx` itself (`scripts/stdpar-cxx` stands in for it).
 - AMD GPUs and the Vulkan path.
 - Sorts and scans.
 

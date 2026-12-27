@@ -91,6 +91,16 @@ int main() {
       CHECK(reinterpret_cast<std::size_t>(w.data()) % 64 == 0);
     }
 
+  // function objects whose operator() is not const, as the standard allows (OpenFOAM's have it)
+  struct Twice { double operator()(double v) { return 2 * v; } };
+  struct Max { double operator()(double p, double q) { return p > q ? p : q; } };
+  std::transform(par, x.begin(), x.end(), z.begin(), Twice{});
+  CHECK(z[999] == 1998 && std::reduce(par, z.begin(), z.end(), 0.0, Max{}) == 1998);
+
+  // the qualifiers nvc++ takes in ordinary C++
+  std::transform(par, x.begin(), x.end(), z.begin(), [] __host__ __device__(double v) { return v + 1; });
+  CHECK(z[999] == 1000);
+
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
 }

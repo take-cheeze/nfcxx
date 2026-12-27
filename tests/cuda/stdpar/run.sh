@@ -35,4 +35,9 @@ if "$root/scripts/stdpar-build.rb" -c tu_other.cpp -o "$out/other.o" > "$out/tu.
 else echo "FAIL stdpar two units build: $(tail -3 "$out/tu.log")"; fail=1; fi
 got=$(NFCXX_STDPAR_MANAGED=0 timeout 120 "$out/algo" 2>&1)
 if [ "$got" = "stdpar algo: 0 wrong" ]; then echo "ok stdpar without managed memory"; else echo "FAIL stdpar without managed memory: $got"; fail=1; fi
+# --fallback (what scripts/stdpar-cxx passes): the loop the device cannot take runs on the host
+if "$root/scripts/stdpar-build.rb" --fallback refuse_global.cpp -o "$out/fallback" > "$out/fallback.log" 2>&1 &&
+   grep -q "on the host: .*hits" "$out/fallback.log" && NFCXX_STDPAR_TRACE=1 timeout 120 "$out/fallback" 2> "$out/trace2" &&
+   grep -q "stdpar: host" "$out/trace2"; then echo "ok stdpar fallback"
+else echo "FAIL stdpar fallback: $(tail -3 "$out/fallback.log")"; fail=1; fi
 exit $fail
