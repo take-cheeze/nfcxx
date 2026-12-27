@@ -239,7 +239,6 @@ static void gc_grow(const void *p, size_t n);
  * "Tenured objects" */
 #if GC_TENURE
 static void gc_remember(void *o);
-static void gc_old_back(void);
 #define GC_REMEMBER(o) do { if (HDR(o)->listed) gc_remember(o); } while (0)
 #else
 #define GC_REMEMBER(o) ((void)0)
@@ -944,8 +943,6 @@ static BigLink *big_objects = NULL;
 static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
 static size_t pool_nchunks = 0, pool_cap = 0;
 static char *pool_empty = NULL; /* the chunks with no object (the sweep), which pool_chunks has not: each links the next */
-static char **pool_old = NULL;    /* the chunks of tenured objects ("Tenured objects"), which pool_chunks has not either */
-static size_t pool_nold = 0, pool_old_cap = 0;
 
 /* room for one more in pool_chunks */
 static int pool_chunk_room(void) {
@@ -982,9 +979,9 @@ static int pool_chunk_room(void) {
 static char *pool_chunk_new(void) {
   static char *next, *end;
   char *c;
-  if ((size_t)(end - next) < POOL_CHUNK && (pool_nchunks + pool_nold) * POOL_CHUNK + 1 > MRBBC_POOL_BLOCKS_AFTER && POOL_CHUNK <= POOL_BLOCK) {
+  if ((size_t)(end - next) < POOL_CHUNK && pool_nchunks * POOL_CHUNK + 1 > MRBBC_POOL_BLOCKS_AFTER && POOL_CHUNK <= POOL_BLOCK) {
     void *b = NULL;
-    size_t run = (pool_nchunks + pool_nold) * POOL_CHUNK / 4 & ~(POOL_BLOCK - 1);  /* a quarter of the pool */
+    size_t run = pool_nchunks * POOL_CHUNK / 4 & ~(POOL_BLOCK - 1);  /* a quarter of the pool */
     if (run < POOL_BLOCK) run = POOL_BLOCK;
     if (run > POOL_RUN_MAX) run = POOL_RUN_MAX;
     while (posix_memalign(&b, POOL_BLOCK, run) != 0) {
@@ -39281,9 +39278,6 @@ static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
 #if MRBBC_GC_WALK
   BigLink *b;
   size_t i;
-#if GC_TENURE
-  gc_old_back();
-#endif
   for (b = big_objects; b != NULL; b = b->next) fn((GCHdr *)(void *)((char *)b + sizeof(BigLink)), ctx);
   for (i = 0; i < pool_nchunks; i++) {
     char *q = pool_chunks[i];
@@ -40728,10 +40722,7 @@ void mrbbc_gc_mark_maybe(uintptr_t w) {
  * The only references stored in a frozen object are the runtime's own (a singleton class kept in its owner, say): those
  * places say GC_REMEMBER(o) first, which makes o an ordinary object again and a root until the next full collection. An object
  * with rarer parts (singleton methods), or an unboxed Float (which its first reader boxes in place), is not tenured. The
- * classes of the tenured objects are roots too (an anonymous class may have no other reference).
- *
- * A chunk of the pool whose objects are all tenured and fill three quarters of it leaves the pool for pool_old: no sweep walks it
- * until a full collection, or a walk of all the objects, takes the chunks back (gc_old_back). Its free cells stay unused. */
+ * classes of the tenured objects are roots too (an anonymous class may have no other reference). */
 #define TENURE_CLS_MAX 64
 static MClass *tenure_cls[TENURE_CLS_MAX];
 static void **tenure_rem;
@@ -40739,37 +40730,6 @@ static size_t tenure_cls_n, tenure_rem_n, tenure_rem_cap;
 static size_t gc_tenured;                          /* the bytes of the tenured objects (of the last sweep) */
 static size_t gc_tenure_due = GC_MIN_THRESHOLD / 2; /* a full collection once they are more */
 static int gc_minor;                               /* the collection leaves the tenured objects as they are */
-static size_t old_live;                            /* the bytes of the objects in pool_old */
-static int gc_old_wake;                            /* an object there is no more tenured: the next collection sweeps them all */
-
-/* the chunk leaves the pool for pool_old, when there is room to note it */
-static int gc_old_put(char *chunk) {
-  if (pool_nold == pool_old_cap) {
-    size_t cap = pool_old_cap ? pool_old_cap * 2 : 16;
-    char **n = realloc(pool_old, cap * sizeof *n);
-    if (n == NULL) return 0;
-    pool_old = n;
-    pool_old_cap = cap;
-  }
-  pool_old[pool_nold++] = chunk;
-  return 1;
-}
-
-/* the chunks of pool_old go back to the pool, whose last chunk stays the one that is being cut */
-static void gc_old_back(void) {
-  char *current;
-  if (pool_nold == 0) return;
-  current = pool_chunks[--pool_nchunks];
-  while (pool_nold != 0) {
-    if (!pool_chunk_room()) abort(); /* (the objects would be lost to the sweep) */
-    pool_chunks[pool_nchunks++] = pool_old[--pool_nold];
-  }
-  if (!pool_chunk_room()) abort();
-  pool_chunks[pool_nchunks++] = current;
-  old_live = 0;
-  gc_old_wake = 0;
-}
-
 static void gc_remember(void *o) {
   if (tenure_rem_n == tenure_rem_cap) {
     size_t cap = tenure_rem_cap ? tenure_rem_cap * 2 : 16;
@@ -40779,7 +40739,6 @@ static void gc_remember(void *o) {
     tenure_rem_cap = cap;
   }
   tenure_rem[tenure_rem_n++] = o;
-  gc_old_wake = 1; /* (it may be in pool_old, where no sweep would clear its mark) */
   HDR(o)->listed = HDR(o)->marked = 0;
 }
 
@@ -40791,7 +40750,7 @@ static inline int tenure_value(const MV *v) {
   h = HDR((const void *)(uintptr_t)v->w);
 #else
   switch (tag_of(v)) {
-    case MRBBC_NIL: case MRBBC_BOOL: case MRBBC_INT: case MRBBC_SYM: return 1;
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: return 1;
     case MRBBC_STR: case MRBBC_ARY: case MRBBC_OBJ: h = HDR(ptr_of(v)); break;
     default: return 0;
   }
@@ -41081,8 +41040,7 @@ static void sweep(void) {
   size_t live = 0, i, used = 0;
   void **tail[POOL_SMALL / POOL_G + 1];
 #if GC_TENURE
-  size_t old = old_live;
-  gc_tenured = old_live;
+  gc_tenured = 0;
 #endif
   /* The free lists are made again, each in the order of the addresses, so that objects made one after the other are near each
    * other; and a chunk with no object left leaves pool_chunks for pool_empty, to be cut into cells of any size. */
@@ -41095,11 +41053,6 @@ static void sweep(void) {
     const int current = i + 1 == pool_nchunks;
     char *end = current ? pool_next : pool_chunks[i] + POOL_CHUNK;
     size_t kept = 0;
-#if GC_TENURE
-    size_t blocks = 0; /* of tenured objects */
-    const size_t live0 = live;
-    int young = current;
-#endif
     void **was[POOL_SMALL / POOL_G + 1]; /* the lists' ends before this chunk */
     memcpy(was, tail, sizeof was);
     while (q < end) {
@@ -41109,17 +41062,10 @@ static void sweep(void) {
       if (k == 0) abort(); /* a cell with no size class: the walk cannot go on */
       if (h->stack && h->kind != 0) { /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
         kept++;
-#if GC_TENURE
-        young = 1;
-#endif
       } else if (h->kind != 0 && (h->marked || rc_trace_keeps(h))) {
         sweep_kept(h);
         live += sizeof(GCHdr) + h->size;
         kept++;
-#if GC_TENURE
-        if (h->listed) blocks += k;
-        else young = 1;
-#endif
       } else {
         if (h->kind != 0) {
           if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
@@ -41135,21 +41081,12 @@ static void sweep(void) {
       memcpy(tail, was, sizeof was);
       *(char **)(void *)pool_chunks[i] = pool_empty;
       pool_empty = pool_chunks[i];
-#if GC_TENURE
-    } else if (!young && blocks * 16 >= POOL_CHUNK / 4 * 3 && gc_old_put(pool_chunks[i])) {
-      memcpy(tail, was, sizeof was);
-      old += live - live0;
-#endif
     } else {
       pool_chunks[used++] = pool_chunks[i];
     }
   }
   for (i = 0; i <= POOL_SMALL / POOL_G; i++) *tail[i] = NULL;
   pool_nchunks = used;
-#if GC_TENURE
-  live += old_live; /* (those of the earlier sweeps) */
-  old_live = old;
-#endif
   /* (after the pool's, which a big frozen Array's items are) */
   while (*pp != NULL) {
     GCHdr *h = (GCHdr *)(void *)((char *)*pp + sizeof(BigLink));
@@ -42040,7 +41977,6 @@ static void gc_collect(void) {
   tenure_full = !gc_minor;
   gc_minor = 0; /* (what asks for a collection in any other way asks for a full one) */
   if (tenure_full) gc_untenure();
-  else if (gc_old_wake) gc_old_back();
 #endif
   mark_roots();
 #if MRBBC_RC_CYCLES

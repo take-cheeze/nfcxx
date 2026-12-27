@@ -4337,11 +4337,21 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
 - A checker that the kernel kills (status 137, for lack of memory) is a note, `borrow check not run`, and the build goes on.
 - The reader (`parse_forms`) says each `(struct "N")`, `(ptr T)` and `(const T)` once, and makes each list at its size: a third less memory on
   `lib/ast/nfcast_nodes.cpp` and `lib/poly/nfcpoly.cpp` (818 to 534 MB, 790 to 523 MB), a tenth on `mrb_lower.cpp`. No code may change a type in place.
-- `tools/mrbbc/mrb_lower.cpp` (216 MB of IR) takes the compiled checker about 4.5 minutes and 6 GB. Four jobs on it ran a machine of 15 GB
-  out of memory. Before, it ran out of 9 GB: the runtime
-  collects after three times the live bytes were allocated. `gc_max` (`scripts/nfcxx-mrbbc.rb`, `-DMRBBC_GC_MAX_THRESHOLD`) bounds that at
-  1.5 GB for this helper. A smaller factor instead (`gc_growth: 100`) costs every module a third more time (`tools/lean/lean_lower.cpp` 18.8 and
-  25.0 s), and values of 4 bytes twice the time. CRuby takes 7 to 8 minutes and 1.4 GB.
+- `tools/mrbbc/mrb_lower.cpp` (219 MB of IR) takes the compiled checker @MT@ and @MM@, down from 4 minutes and 6 GB, with the same output.
+  What made the difference:
+  - The reader freezes what it makes (atoms, types, lists), so the runtime tenures it ("Tenured objects" in `mrbbc-pathb.md`): a collection no
+    longer goes through the module. **No code may change a form in place**: `without_slots` and `Devirtualizer#rewrite` return the
+    form itself where nothing changes and a new one otherwise.
+  - `gc_max` (`scripts/nfcxx-mrbbc.rb`, `-DMRBBC_GC_MAX_THRESHOLD`) is 384 MB for this helper instead of 1.5 GB. The runtime
+    collects after three times the live bytes were allocated, and `gc_max` bounds that. It costs little now that a collection is cheap.
+  - `eh_tables_setup` kept a copy of the scope's names for every statement that can throw (20000 lists of 6000 names in one function). It
+    keeps them only where an edge leads to a handler, and nodes share a list until one changes it.
+  - The states of `BorrowState` share tables of pages as well as pages, so a state of a function with thousands of places is small.
+  - `solve` settles a loop before it goes to what follows it (`visit_order`, a weak topological order); a reverse postorder may put the
+    code after a loop before the loop's body, and visited it in each round. The first sweep is still in reverse postorder until a statement
+    is found that cannot be checked: the report names the first one, which should not depend on this.
+  - `value` and `transfer` do the common forms themselves and leave the others to methods of their own: a compiled method that has a block
+    anywhere makes its frame on the heap on every call.
 
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |
