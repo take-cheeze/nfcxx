@@ -2599,6 +2599,11 @@ class BorrowState
     own(id).delete(key)
   end
 
+  # The entries of the bucket that KEY is in, only to read, or nil.
+  def entries(key)
+    bucket(@ids[key] || @keys.add(key))
+  end
+
   # The entries whose keys start with PREFIX, "KIND:SLOT:".
   def each_in(prefix, &block)
     b = bucket(@keys.bucket(prefix))
@@ -2741,6 +2746,23 @@ class SlotKeys
     r = {}
     size.times { |i| r[byte(slot, i)] = value }
     list[slot] = r.freeze
+  end
+
+  # The state of all the bytes of the slot, where their record ENTRIES is one that storage gave, or nil.
+  def whole(slot, entries)
+    @storage.each { |status, list| return LocalLifetime::STORAGE_STATUS[status] if entries.equal?(list[slot]) }
+    nil
+  end
+
+  # The bytes of a slot of SIZE bytes, REQUIRED initialized and the others not.
+  def partial(slot, size, required)
+    list = @partial ||= []
+    kept = list[slot]
+    return kept[1] if kept && kept[1].length == size && kept[0] == required
+    r = storage('uninitialized', slot, size).dup
+    required.each { |i| r[byte(slot, i)] = LocalLifetime::STORAGE_STATUS['initialized'] }
+    list[slot] = [required, r.freeze]
+    r
   end
 end
 
@@ -4506,9 +4528,16 @@ class LocalLifetime
   def write_memory(root, off, width, state, provenance = nil)
     drop_str_windows(root, off, width, state)
     forget_pointer_values(root, off, width, state)
-    width.times do |i|
-      key = byte_key(root, off + i)
-      state[key] = status_set(state[key] || STORAGE_STATUS['dead'], 'initialized')
+    slot, size = @slot_info[root]
+    entries = state.entries(@slot_keys.byte(slot, 0))
+    whole = entries && off >= 0 && off + width <= size && @slot_keys.whole(slot, entries)
+    if whole && whole[0] != 'dead' && (whole[0] == 'initialized' || (off == 0 && width == size))
+      set_storage(root, 'initialized', state) unless whole[0] == 'initialized'
+    else
+      width.times do |i|
+        key = byte_key(root, off + i)
+        state[key] = status_set(state[key] || STORAGE_STATUS['dead'], 'initialized')
+      end
     end
     state[pointer_key(root, off, width)] = provenance if provenance
   end
@@ -4582,6 +4611,30 @@ class LocalLifetime
   CODEGEN_MARKS = %w[noinline always-inline used section].freeze
 
   # The statuses OLD of a byte that TO takes the place of, but where the storage is dead.
+  # The states that the bytes OFFS (all if nil) of the N bytes of ROOT at LO have, each once.
+  def byte_statuses(root, lo, n, offs, state)
+    slot, size = @slot_info[root]
+    entries = state.entries(@slot_keys.byte(slot, 0))
+    out = nil
+    if offs
+      offs.each do |i|
+        v = (entries && entries[@slot_keys.byte(slot, lo + i)]) || STORAGE_STATUS['dead']
+        out = out ? out | v : v unless v.equal?(out)
+      end
+      return out || []
+    end
+    return [] unless n > 0
+    whole = entries && lo >= 0 && lo + n <= size && @slot_keys.whole(slot, entries)
+    return whole if whole
+    i = 0
+    while i < n
+      v = (entries && entries[@slot_keys.byte(slot, lo + i)]) || STORAGE_STATUS['dead']
+      out = out ? out | v : v unless v.equal?(out)
+      i += 1
+    end
+    out
+  end
+
   def status_set(old, to)
     return STORAGE_STATUS[to] || [to] unless old.empty? || old.include?('dead')
     old.map { |s| s == 'dead' ? s : to }.uniq.sort
@@ -5761,16 +5814,28 @@ class LocalLifetime
   end
 
   def lenient_init?(name)
-    @layouts.lenient_init && !@layouts.rust && (@regions.empty? || @regions.values.none? { |r| r[:name] == name })
+    return false unless @layouts.lenient_init && !@layouts.rust
+    if @region_count != @regions.length
+      @region_names = {}
+      @regions.each_value { |r| @region_names[r[:name]] = true }
+      @region_count = @regions.length
+    end
+    !@region_names.key?(name)
   end
+
+  MAYBE_SET = %w[initialized uninitialized].freeze
 
   # A write of some of the N bytes of ROOT at LO, not known which (a store at a dynamic index, fread): with --lenient-init each may be
   # set from here on. Without it the write initializes none.
   def maybe_set(root, lo, n, state)
     return unless lenient_init?(root)
+    slot, size = @slot_info[root]
+    entries = state.entries(@slot_keys.byte(slot, 0))
+    whole = entries && lo >= 0 && lo + n <= size && @slot_keys.whole(slot, entries)
+    return if whole && whole[0] != 'uninitialized'
     n.times do |i|
       k = byte_key(root, lo + i)
-      state[k] = %w[initialized uninitialized] if state[k] == ['uninitialized']
+      state[k] = MAYBE_SET if state[k] == STORAGE_STATUS['uninitialized']
     end
   end
 
@@ -5984,12 +6049,12 @@ class LocalLifetime
     @held_written[name] = true if (!read || borrowing == "exclusive") && @regions.key?(name)
     # An addr argument's callee takes its address only: an access to its bytes breaks the contract.
     address_only(name, label) if @addr_regions[name] && !@taking_address
-    status = (0...width).flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
+    status = byte_statuses(name, off, width, nil, state)
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
     required = semantic_type ? semantic_bytes(name, off, semantic_type) : nil
     if required
-      status = required.flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
+      status = byte_statuses(name, off, width, required, state)
     end
     if read && !copying && !@bytes_unchecked && !@maybe_out && status.include?('uninitialized') && unset_struct?(name, required || (0...width).to_a, off, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
@@ -6081,7 +6146,7 @@ class LocalLifetime
     end
     label = lo == 0 && n == @slot_info[name][1] ? name : name + '[' + lo.to_s + '..' + (lo + n).to_s + ']'
     forget_sym(name, lo, n, state) if @track_syms && !read
-    status = (0...n).flat_map { |i| state[byte_key(name, lo + i)] || ['dead'] }.uniq
+    status = byte_statuses(name, lo, n, nil, state)
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
     if read && status.include?('uninitialized') && unset_array?(name, lo, n, state)
@@ -9217,9 +9282,14 @@ class LocalLifetime
     initial['value:@eh'] = ['external']
     @regions.each do |reg, r|
       name = r[:name]
-      whole = r[:mode] != 'init' && r[:required].length == r[:width] && r[:required].uniq.length == r[:width]
-      set_storage(name, whole ? 'initialized' : 'uninitialized', initial)
-      r[:required].each { |i| initial[byte_key(name, i)] = ['initialized'] } unless whole || r[:mode] == 'init'
+      if r[:mode] == 'init'
+        set_storage(name, 'uninitialized', initial)
+      elsif r[:required].length == r[:width] && r[:required].uniq.length == r[:width]
+        set_storage(name, 'initialized', initial)
+      else
+        slot, size = @slot_info[name]
+        initial.set_bucket(@slot_keys.byte(slot, 0), @slot_keys.partial(slot, size, r[:required]))
+      end
       if r[:mode] == 'consume'
         initial['value:' + reg] = ['local:' + name]
         initial[drop_key(name)] = ['live']
