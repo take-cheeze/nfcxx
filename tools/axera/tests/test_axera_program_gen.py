@@ -26,6 +26,8 @@ class Joined(Machine):
     """The engine model of the MatMul test, with the main engine's jobs of the norm test
     and the matrix engines' jobs of the linear layers."""
 
+    in_place = False  # outputs are written in part
+
     def __init__(self, qs, par, inputs, out_shape, cores=1, more=(), types=None):
         """``more``: the shapes of further outputs, of 16-bit codes but for ``types``."""
         super().__init__(qs, par, inputs, out_shape, cores)
@@ -38,7 +40,7 @@ class Joined(Machine):
     def run(self, order):
         y = super().run(order)
         first = self.out + 1
-        assert all((n == 1).all() for n in self.wrote_io[first:])
+        assert self.in_place or all((n == 1).all() for n in self.wrote_io[first:])
         parts = zip(self.io[first:], self.more, self.types, strict=True)
         codes = [x.view(t).reshape(s) for x, s, t in parts]
         return (y, *codes) if codes else y
@@ -364,6 +366,39 @@ def test_decoder_attention_computes_without_races(sh, width, cores):
         assert error(v * cal["v"][0], want["v_new"]) < 5e-3
 
 
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize("sh, width", LAYERS[3:6])
+def test_new_positions_go_to_their_place_in_the_cache(sh, width, cores):
+    """The outputs are the cache's inputs as they would be with the new positions first."""
+    sh = sh._replace(in_place=True, recent=max(sh.recent, 2 * sh.rows, 16))
+    w, eps, scale, x = pg.random_decoder_attention(sh, width)
+    cal = pg.calibrate_decoder_attention(sh, w, eps, scale, x)
+    program = pg.decoder_attention(sh, w, eps, scale, cal)
+    given = pg.decoder_attention_inputs(sh, x, cal)
+    run = {}
+    for placed in (False, True):
+        ins, outs, codes = pg.decoder_attention_io(sh._replace(in_place=placed), width)
+        program = pg.decoder_attention(sh._replace(in_place=placed), w, eps, scale, cal)
+        qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x40000)
+        engines = list(range(len(qs)))
+        mixed = np.random.default_rng(width).permutation(engines).tolist()
+        for order in (engines, engines[::-1], mixed):
+            types = [{1: "|u1", 2: "<i2"}[codes[n]] for n, _ in outs[1:]]
+            m = Joined(qs, par, [given[t] for t, _ in ins], (sh.rows, width), cores, [s for _, s in outs[1:]], types)  # fmt: skip
+            m.in_place = placed
+            run[placed] = m.run(order)
+            if placed:
+                for n, (_, s) in zip(m.wrote_io[m.out + 1 :], outs[1:], strict=True):
+                    n = n.reshape(*s[:2], -1)
+                    assert (n[:, : sh.rows] == 1).all() and not n[:, sh.rows :].any()
+    y, k, v = run[False]
+    y1, high, low, v1 = run[True]
+    n = sh.rows
+    assert np.array_equal(y, y1) and np.array_equal(v, v1[:, :n])
+    assert np.array_equal(high[:, :n].view("i1"), k >> 8)
+    assert np.array_equal(low[:, :n], k.astype("u1"))
+
+
 @pytest.mark.parametrize("rows", [16, 128])  # in the scratch window, below it
 def test_fetch_into_memory_that_was_used_before(rows):
     shape, cal = (rows, 16), (1 / 32768, 0)
@@ -531,3 +566,20 @@ def test_weights_off_the_grid_are_refused():
     ins, outs, codes = pg.decoder_layer_io(pg.Shape(1, 64, 4, 2, 32), 96)
     with pytest.raises(ValueError, match="grid of the scales"):
         pg.compile_queues(program, ins, outs, 1, codes, 0x80000)
+
+
+@pytest.mark.parametrize("cores", [1, 3])
+def test_the_massive_channel_can_be_left_out(cores):
+    sh, width = pg.Shape(3, 64, 4, 2, 32), 96
+    w, eps, scale, x = pg.random_decoder_layer(sh, width, 592, width - 1)
+    cal = pg.calibrate_decoder_layer(sh, w, eps, scale, x, width - 1)
+    given, y = pg.decoder_layer_inputs(sh, x, cal, width - 1), {}
+    for drop in (False, True):
+        ins, outs, codes = pg.decoder_layer_io(sh, width, drop)
+        program = pg.decoder_layer(sh, w, eps, scale, cal, width - 1, drop)
+        qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x80000)
+        m = Joined(qs, par, [given[t] for t, _ in ins], outs[0][1], cores, [s for _, s in outs[1:]], ["<f4" if n not in codes else "<i2" for n, _ in outs[1:]])  # fmt: skip
+        y[drop] = m.run(list(range(len(qs))))[0]
+    assert y[True].shape == (3, 95) and np.array_equal(y[True], y[False][:, :-1])
+    with pytest.raises(ValueError, match="last channel"):
+        pg.decoder_layer(sh, w, eps, scale, cal, 0, True)
