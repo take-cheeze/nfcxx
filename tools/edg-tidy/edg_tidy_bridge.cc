@@ -464,6 +464,32 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       }
     }
 
+    /* performance-no-int-to-ptr: casting integer to pointer */
+    if (op == eok_cast && ops != NULL && in_prim) {
+      a_type_ptr dst = skip_typerefs(expr->type);
+      a_type_ptr src = skip_typerefs(ops->type);
+      if (dst && dst->kind == tk_pointer && !dst->variant.pointer.is_reference &&
+          !dst->variant.pointer.is_rvalue_reference &&
+          src && src->kind == tk_integer && !src->variant.integer.bool_type &&
+          !src->variant.integer.enum_type) {
+        a_boolean is_zero_const = FALSE;
+        if (ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
+            ops->variant.constant.ptr->kind == ck_integer) {
+          a_host_large_integer v = 0;
+          a_boolean err = FALSE;
+          a_boolean is_sig = int_kind_is_signed[(int)src->variant.integer.int_kind];
+          conv_integer_value_to_host_large_integer(&ops->variant.constant.ptr->variant.integer_value,
+                                                   is_sig, &v, &err);
+          if (!err && v == 0) is_zero_const = TRUE;
+        }
+        if (!is_zero_const) {
+          push_sem_diag(EDG_SEM_NO_INT_TO_PTR, "performance-no-int-to-ptr",
+                        (uint32_t)eline, ecol,
+                        "integer to pointer cast pessimizes optimization opportunities", NULL);
+        }
+      }
+    }
+
     /* cppcoreguidelines-slicing: value base-class cast (Derived -> Base by value) */
     if (op == eok_base_class_cast && ops != NULL) {
       a_type_ptr dst = skip_typerefs(expr->type);
@@ -545,6 +571,15 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
+        /* misc-no-recursion: direct recursive call */
+        if (g_curr_routine != NULL && callee == g_curr_routine) {
+          const char *rec_name = tidy_name(&callee->source_corresp);
+          char rmsg[512];
+          snprintf(rmsg, sizeof(rmsg), "function '%s' is within a recursive call chain",
+                   rec_name ? rec_name : "function");
+          push_sem_diag(EDG_SEM_NO_RECURSION, "misc-no-recursion",
+                        (uint32_t)eline, ecol, rmsg, rec_name);
+        }
         /* If calling a non-const member function, treat as potentially mutating `this` and receiver */
         if (callee->source_corresp.is_class_member && callee->storage_class != sc_static) {
           a_type_ptr crt_m = skip_typerefs(callee->type);
@@ -1046,6 +1081,26 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         if (s->variant.try_block != NULL) {
           tidy_check_stmt(s->variant.try_block->statement);
           for (a_handler_ptr h = s->variant.try_block->handlers; h != NULL; h = h->next) {
+            if (h->parameter != NULL && h->parameter->type != NULL) {
+              a_type_ptr ht = skip_typerefs(h->parameter->type);
+              a_line_number hline = 0;
+              if (ht != NULL && tidy_in_primary(&h->catch_position, &hline)) {
+                if (ht->kind == tk_pointer && !ht->variant.pointer.is_reference &&
+                    !ht->variant.pointer.is_rvalue_reference) {
+                  push_sem_diag(EDG_SEM_THROW_VAL_CATCH_REF,
+                                "misc-throw-by-value-catch-by-reference",
+                                (uint32_t)hline, (uint32_t)h->catch_position.column,
+                                "catch handler catches a pointer value; should throw a non-pointer value and catch by reference instead",
+                                NULL);
+                } else if (ht->kind == tk_class || ht->kind == tk_struct) {
+                  push_sem_diag(EDG_SEM_THROW_VAL_CATCH_REF,
+                                "misc-throw-by-value-catch-by-reference",
+                                (uint32_t)hline, (uint32_t)h->catch_position.column,
+                                "catch handler catches by value; should catch by reference instead",
+                                NULL);
+                }
+              }
+            }
             tidy_check_stmt(h->statement);
           }
         }
@@ -1228,12 +1283,143 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
     }
   }
 
+  /* 3b. Wave 4 declaration-level semantic checks */
+  /* performance-noexcept-move-constructor */
+  if (owner != NULL && !rout->is_deleted && extra != NULL &&
+      (rout->special_kind == sfk_constructor ||
+       (rout->special_kind == sfk_operator && rout->variant.opname_kind == onk_assign))) {
+    a_param_type_ptr fp = extra->param_type_list;
+    if (fp != NULL && (fp->next == NULL || fp->next->has_default_arg)) {
+      a_type_ptr pt = skip_typerefs(fp->type);
+      if (pt && pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference &&
+          skip_typerefs(pt->variant.pointer.type) == owner) {
+        an_exception_specification_ptr esp = extra->exception_specification;
+        if (esp == NULL || !esp->is_noexcept || esp->throw_any) {
+          push_sem_diag(EDG_SEM_NOEXCEPT_MOVE_CTOR, "performance-noexcept-move-constructor",
+                        (uint32_t)line, col,
+                        rout->special_kind == sfk_constructor
+                            ? "move constructors should be marked noexcept"
+                            : "move assignment operators should be marked noexcept",
+                        rname);
+        }
+      }
+    }
+  }
+
+  /* performance-noexcept-destructor */
+  if (rout->special_kind == sfk_destructor && !rout->is_deleted && extra != NULL &&
+      extra->exception_specification != NULL &&
+      extra->exception_specification->throw_any &&
+      !extra->exception_specification->compiler_generated) {
+    push_sem_diag(EDG_SEM_NOEXCEPT_DTOR, "performance-noexcept-destructor",
+                  (uint32_t)line, col,
+                  "destructors should be marked noexcept", rname);
+  }
+
+  /* performance-noexcept-swap */
+  if (rname && strcmp(rname, "swap") == 0 && !rout->is_deleted && extra != NULL) {
+    an_exception_specification_ptr esp = extra->exception_specification;
+    if (esp == NULL || !esp->is_noexcept || esp->throw_any) {
+      push_sem_diag(EDG_SEM_NOEXCEPT_SWAP, "performance-noexcept-swap",
+                    (uint32_t)line, col,
+                    "swap functions should be marked noexcept", rname);
+    }
+  }
+
+  /* misc-unconventional-assign-operator */
+  if (owner != NULL && rout->special_kind == sfk_operator &&
+      rout->variant.opname_kind == onk_assign && !rout->is_deleted) {
+    a_type_ptr ret = fn_type->variant.routine.return_type;
+    a_type_ptr ret_base = ret ? skip_typerefs(ret) : NULL;
+    a_boolean ok_ret = FALSE;
+    if (ret_base && ret_base->kind == tk_pointer &&
+        ret_base->variant.pointer.is_reference &&
+        !ret_base->variant.pointer.is_rvalue_reference &&
+        skip_typerefs(ret_base->variant.pointer.type) == owner &&
+        (f_get_type_qualifiers(ret_base->variant.pointer.type, TRUE) & TQ_CONST) == 0) {
+      ok_ret = TRUE;
+    }
+    if (!ok_ret) {
+      push_sem_diag(EDG_SEM_UNCONVENTIONAL_ASSIGN, "misc-unconventional-assign-operator",
+                    (uint32_t)line, col,
+                    "operator=() should return 'T&'", rname);
+    }
+  }
+
+  /* google-default-arguments: default arguments on virtual methods */
+  if (rout->is_virtual && extra != NULL) {
+    for (a_param_type_ptr p = extra->param_type_list; p != NULL; p = p->next) {
+      if (p->has_default_arg) {
+        push_sem_diag(EDG_SEM_DEFAULT_ARGS_VIRTUAL, "google-default-arguments",
+                      (uint32_t)line, col,
+                      "default arguments on virtual or override methods are prohibited",
+                      rname);
+        break;
+      }
+    }
+  }
+
+  /* modernize-use-nodiscard: const non-void member function without [[nodiscard]] */
+  if (owner != NULL && extra != NULL && extra->this_class != NULL &&
+      rout->storage_class != sc_static && rout->special_kind == sfk_none &&
+      !rout->is_virtual && !rout->has_nodiscard_attribute && !rout->is_deleted &&
+      (extra->qualifiers & TQ_CONST) != 0) {
+    a_type_ptr ret_t = skip_typerefs(fn_type->variant.routine.return_type);
+    if (ret_t && ret_t->kind != tk_void) {
+      a_boolean has_out_param = FALSE;
+      for (a_param_type_ptr p = extra->param_type_list; p != NULL; p = p->next) {
+        a_type_ptr pt = skip_typerefs(p->type);
+        if (pt && pt->kind == tk_pointer) {
+          if ((f_get_type_qualifiers(pt->variant.pointer.type, TRUE) & TQ_CONST) == 0) {
+            has_out_param = TRUE;
+            break;
+          }
+        }
+      }
+      if (!has_out_param) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "function '%s' should be marked [[nodiscard]]", rname ? rname : "method");
+        push_sem_diag(EDG_SEM_USE_NODISCARD, "modernize-use-nodiscard",
+                      (uint32_t)line, col, msg, rname);
+      }
+    }
+  }
+
   /* 4 & 5 & 6+: Checks on function definitions (parameters, body, this usage, = default) */
   if (rout->defined &&
       rout->function_def_number != NULL_function_def_number &&
       !rout->is_defaulted && !rout->is_deleted) {
     a_scope_ptr fscope = scope_for_routine_or_null(rout);
     if (fscope != NULL) {
+      /* bugprone-easily-swappable-parameters: adjacent parameters of identical type */
+      {
+        a_variable_ptr prev_p = NULL;
+        for (a_variable_ptr p = fscope->variant.routine.parameters; p != NULL; p = p->next) {
+          if (p->is_this_parameter || p->compiler_generated) continue;
+          if (prev_p != NULL && prev_p->type != NULL && p->type != NULL) {
+            const char *n1 = tidy_name(&prev_p->source_corresp);
+            const char *n2 = tidy_name(&p->source_corresp);
+            if (n1 && n1[0] && n2 && n2[0] &&
+                skip_typerefs(prev_p->type) == skip_typerefs(p->type)) {
+              a_line_number sline = 0;
+              if (tidy_in_primary(&prev_p->source_corresp.decl_position, &sline)) {
+                char msg[512];
+                snprintf(msg, sizeof(msg),
+                         "2 adjacent parameters of '%s' of similar type ('%s', '%s') are easily swapped by mistake",
+                         rname ? rname : "function", n1, n2);
+                push_sem_diag(EDG_SEM_SWAPPABLE_PARAMS,
+                              "bugprone-easily-swappable-parameters",
+                              (uint32_t)sline,
+                              (uint32_t)prev_p->source_corresp.decl_position.column,
+                              msg, n1);
+              }
+              break;
+            }
+          }
+          prev_p = p;
+        }
+      }
       for (a_variable_ptr param = fscope->variant.routine.parameters;
            param != NULL; param = param->next) {
         if (param->is_this_parameter) continue;
