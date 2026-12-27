@@ -3017,6 +3017,9 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
       if (unsafe_use) break;
     }
     if (unsafe_use) continue;
+    // H goes with its compare: a later branch or sum that takes the same value (GVN makes one of two equal compares) would have none.
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
 
     // Move H's phis to first_body, and materialize exit phis in exit_blk for any
     // H-phi that is live after the loop.

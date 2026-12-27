@@ -433,6 +433,39 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# the rotation of a counted loop (rotate_ivsr, opt.cpp) leaves the header's compare in place if the body uses it too
+cat > "$work/rot.il" <<'EOF'
+export function l $sum_count(l %p, l %end) {
+@start
+	jmp @head
+@head
+	%q =l phi @start %p, @latch %q2
+	%s =l phi @start 0, @latch %s2
+	%c =w cnel %q, %end
+	jnz %c, @body, @exit
+@body
+	%v =l loadl %q
+	%one =l extsw %c
+	%t =l add %s, %v
+	%s2 =l add %t, %one
+	%q2 =l add %q, 8
+	jmp @latch
+@latch
+	jmp @head
+@exit
+	ret %s
+}
+EOF
+cat > "$work/rot.c" <<'EOF'
+long sum_count(const long *, const long *);
+int main(void) {
+  long a[5] = {10, 20, 30, 40, 50};
+  return sum_count(a, a + 5) == 155 && sum_count(a, a) == 0 ? 0 : 1;
+}
+EOF
+if "$cg" -o "$work/rot.s" "$work/rot.il" && cc -o "$work/rot" "$work/rot.c" "$work/rot.s" && "$work/rot"; then echo "ok loop rotation beside a used compare"
+else echo "FAIL loop rotation beside a used compare"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
