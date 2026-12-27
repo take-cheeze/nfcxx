@@ -389,6 +389,7 @@ bool g_check_hoist = true;
 bool g_check_branch_facts = true;
 bool g_check_vote = true;
 bool g_range_fold = true;
+bool g_select = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;
