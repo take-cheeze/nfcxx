@@ -59,10 +59,32 @@ def device_image(work, src, std, front, sm, fallback)
   kernels = File.foreach(ir).filter_map { |l| l[/\A\(function "([^"]*__nfcxx_range_kernel[^"]*)"/, 1] }
   return none if kernels.empty?
 
+  # The IR is that of the whole unit, the host's code too (100 MB for a file of OpenFOAM): the passes get only what the kernels
+  # reach. What the host's code does with the globals is read on the way: the ones a store names directly (a type holds none of
+  # @ $ %, so the match cannot run into another instruction), and every one named.
+  stored = {}
+  refs = {}   # function or global => the names it refers to
+  text_of = {}
+  other = []
+  File.read(ir).split(/^(?=\()/).each do |f|
+    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true }
+    if (name = f[/\A\((?:function|global) "([^"]*)"/, 1])
+      refs[name] = f.scan(/[&$@]"([^"]+)"/).flatten.uniq
+      text_of[name] = f
+    else
+      other << f
+    end
+  end
+  device = reach(refs, kernels)
+  named = {}   # by the host's code alone
+  refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
+  File.write("#{ir}.kernels", (other + text_of.select { |n, _| device[n] }.values).join)
+  text_of = refs = nil
+
   roots = File.join(work, "kernels")
   File.write(roots, kernels.map { |k| "#{k}\n" }.join)
   unless system(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
-                "--runtime-unroll", "--kernel-roots=#{roots}", ir, out: "#{ir}.opt")
+                "--runtime-unroll", "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
     refuse("#{src}: the IR passes failed", fallback)
     return none
   end
@@ -80,18 +102,6 @@ def device_image(work, src, std, front, sm, fallback)
   opt_refs = {}
   functions.merge(globals).each { |n, f| opt_refs[n] = f.scan(/[&$@]"([^"]+)"/).flatten.uniq }
 
-  # What the host's code does with the globals is read from the IR as the front end wrote it (the passes dropped that code): the
-  # ones a store names directly (a type holds none of @ $ %, so the match cannot run into another instruction), and every one named
-  stored = {}
-  refs = {}   # function or global => the names it refers to
-  File.foreach(ir, "\n(") do |f|
-    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true }
-    name = f[/\A\(?(?:function|global) "([^"]*)"/, 1]
-    refs[name] = f.scan(/[&@]"([^"]+)"/).flatten.uniq if name
-  end
-  device = reach(refs, kernels)
-  named = {}   # by the host's code alone
-  refs.each { |n, r| r.each { |m| named[m] = true unless m == n } unless device[n] }
   unusable = globals.keys.select do |n|
     next false if n.include?("nfcxx_block_partials")   # a kernel's shared memory
 
