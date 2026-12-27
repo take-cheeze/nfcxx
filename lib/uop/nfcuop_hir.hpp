@@ -16,8 +16,8 @@
 // And Or Xor BitwiseAnd BitwiseOr BitwiseXor Equal Less Greater LessOrEqual GreaterOrEqual Where Clip MatMul Gemm
 // Transpose Reshape Squeeze Unsqueeze Expand ReduceSum ReduceMean ReduceMax ReduceMin Softmax LogSoftmax Slice Concat Pad (mode constant)
 // Pow Floor Ceil IsNaN IsInf CumSum ReduceProd ArgMax ArgMin Tile Gather Conv MaxPool AveragePool BatchNormalization (inference)
-// InstanceNormalization LayerNormalization, and the int8 quantization operators QuantizeLinear DequantizeLinear (per tensor and per
-// axis) MatMulInteger QLinearMatMul (ONNX's versions 13 and 10; uint8 is refused: nfcuop has no uint8 dtype) (see the operator
+// InstanceNormalization LayerNormalization Flatten GlobalAveragePool, and the int8 quantization operators QuantizeLinear DequantizeLinear (per tensor and per
+// axis) MatMulInteger QLinearMatMul (ONNX's versions 13 and 10; there is no uint8 dtype: the reader takes a uint8 tensor that only quantization reads as int8 less by 128) (see the operator
 // notes in nfcuop_lower.cpp for their lowering and cost). A dimension may be
 // a symbol (ONNX dim_param, e.g. "N"): see Dim, Graph::bind and Evaluator below. Everything is static once the symbols are bound.
 // See docs/notes/uop.md.

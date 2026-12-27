@@ -292,7 +292,12 @@ ut::Tensor Lowerer::lower_one(int id) {
     }
     else if (op == "MatMul") out = ut::matmul(arg(0), arg(1));
     else if (op == "Transpose") out = n.has_attr("perm") ? arg(0).transpose(n.attr("perm")->ints) : arg(0).transpose();
-    else if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze") out = arg(0).reshape(v.shape);
+    else if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Flatten") out = arg(0).reshape(v.shape);
+    else if (op == "GlobalAveragePool") {
+      Shape axes;
+      for (size_t k = 2; k < v.shape.size(); k++) axes.push_back(static_cast<int64_t>(k));
+      out = arg(0).mean(axes, true);
+    }
     else if (op == "Expand") out = arg(0).broadcast_to(v.shape);
     else if (op == "ReduceSum" || op == "ReduceMean" || op == "ReduceMax" || op == "ReduceMin" || op == "ReduceProd") {
       ut::Axes axes = has(1) ? ints(1) : ut::Axes{};   // none: all of them

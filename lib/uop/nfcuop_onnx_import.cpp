@@ -1,5 +1,7 @@
 // nfcuop::hir::Graph::merge_onnx / from_onnx: the ONNX ModelProto reader, a hand-written protobuf parser for the few messages
 // the writer (nfcuop_hir.cpp) writes and the tools that produce models (onnx, onnxruntime, onnxsim) emit. See nfcuop_hir.hpp.
+#include <algorithm>
+#include <set>
 #include <cstring>
 
 #include "nfcuop_hir.hpp"
@@ -109,13 +111,16 @@ DType need_dtype(int64_t t, const std::string& what) {
   DType d{};  // dtype_of writes it on its true paths only
   if (!dtype_of(t, d))
     throw Error("onnx import: " + what + " has element type " + onnx_type_name(t) + "; only FLOAT, DOUBLE, INT8, INT32, INT64 and BOOL are supported" +
-                (t == 2 ? " (nfcuop has no uint8 dtype, so uint8 quantization is not supported: quantize to int8)" : ""));
+                (t == 2 ? " (nfcuop has no uint8 dtype: a uint8 tensor is taken only where quantization reads it, as int8)" : ""));
   return d;
 }
 
+// There is no uint8 dtype: such a tensor is read as the int8 one of values less by 128 (u8). With its zero point moved the same way
+// (q - zero) * scale is what it was, so quantization means the same; merge_onnx() refuses every other use of one.
 struct TensorMsg {
   std::string name;
   Array a;
+  bool u8 = false;
 };
 
 TensorMsg read_tensor(const Bytes& b) {
@@ -146,7 +151,8 @@ TensorMsg read_tensor(const Bytes& b) {
     }
   }
   const std::string what = "tensor " + (t.name.empty() ? std::string("(unnamed)") : t.name);
-  DType d = need_dtype(dt, what);
+  t.u8 = dt == 2;
+  DType d = t.u8 ? DType::Int8 : need_dtype(dt, what);
   int64_t n = 1;
   for (int64_t k : dims) {
     if (k < 0) throw Error("onnx import: " + what + " has a negative dimension");
@@ -163,7 +169,7 @@ TensorMsg read_tensor(const Bytes& b) {
         case DType::Bool: v.push_back(Scalar::from_int(d, p[0] != 0)); break;
         case DType::Int32: { int32_t x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_int(d, x)); break; }
         case DType::Int64: { int64_t x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_int(d, x)); break; }
-        case DType::Int8: { int8_t x; std::memcpy(&x, p, 1); v.push_back(Scalar::from_int(d, x)); break; }
+        case DType::Int8: { uint8_t x; std::memcpy(&x, p, 1); v.push_back(Scalar::from_int(d, static_cast<int8_t>(t.u8 ? x - 128 : x))); break; }
         case DType::Float32: { float x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_double(d, x)); break; }
         case DType::Float64: { double x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_double(d, x)); break; }
       }
@@ -177,7 +183,7 @@ TensorMsg read_tensor(const Bytes& b) {
         case DType::Float32: v.push_back(Scalar::from_double(d, fd[q])); break;
         case DType::Float64: v.push_back(Scalar::from_double(d, dd[q])); break;
         case DType::Int64: v.push_back(Scalar::from_int(d, i64[q])); break;
-        default: v.push_back(Scalar::from_int(d, i32[q])); break;  // Int32, Int8 and Bool are in int32_data
+        default: v.push_back(Scalar::from_int(d, t.u8 ? i32[q] - 128 : i32[q])); break;  // Int32, Int8, UInt8 and Bool are in int32_data
       }
     }
   }
@@ -236,7 +242,7 @@ InfoMsg read_value_info(const Bytes& b, const DimExprs& exprs) {
   return vi;
 }
 
-Attribute read_attribute(const Bytes& b, const std::string& op) {
+Attribute read_attribute(const Bytes& b, const std::string& op, bool& u8) {
   std::string name, s;
   int64_t type = 0, i = 0;
   float f = 0;
@@ -262,7 +268,11 @@ Attribute read_attribute(const Bytes& b, const std::string& op) {
     case 1: return Attribute::Float(name, f);
     case 2: return Attribute::Int(name, i);
     case 3: return Attribute::String(name, s);
-    case 4: if (!has_t) throw Error("onnx import: " + op + ": attribute " + name + " has no tensor"); return Attribute::Tensor(name, t.a);
+    case 4:
+      if (!has_t) throw Error("onnx import: " + op + ": attribute " + name + " has no tensor");
+      if (t.u8 && op != "Constant") throw Error("onnx import: " + op + ": attribute " + name + " is a uint8 tensor (only a Constant's may be)");
+      u8 = u8 || t.u8;
+      return Attribute::Tensor(name, t.a);
     case 6: return Attribute::Floats(name, std::vector<double>(floats.begin(), floats.end()));
     case 7: return Attribute::Ints(name, ints);
     default: throw Error("onnx import: " + op + ": attribute " + name + " has unsupported type " + std::to_string(type) + " (INT, INTS, FLOAT, FLOATS, STRING and TENSOR are supported)");
@@ -273,6 +283,7 @@ struct NodeMsg {
   std::string op, name, domain;
   std::vector<std::string> in, out;
   std::vector<Attribute> attrs;
+  bool u8 = false;  // a Constant of uint8
 };
 
 NodeMsg read_node(const Bytes& b) {
@@ -289,7 +300,7 @@ NodeMsg read_node(const Bytes& b) {
       default: break;
     }
   }
-  for (const Bytes& a : attrs) n.attrs.push_back(read_attribute(a, n.op));
+  for (const Bytes& a : attrs) n.attrs.push_back(read_attribute(a, n.op, n.u8));
   return n;
 }
 
@@ -340,10 +351,12 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
 
   // initializers first: an input of the same name is the initializer
   std::map<std::string, int> init_names;
+  std::set<std::string> u8;  // the names that stand for a uint8 tensor
   for (const Bytes& b : inits) {
     TensorMsg t = read_tensor(b);
     if (t.name.empty()) throw Error("onnx import: an initializer has no name");
     init_names[t.name] = 1;
+    if (t.u8) u8.insert(t.name);
     int id = find_value(t.name);
     if (id >= 0) {
       const Array* have = initializer(id);
@@ -376,6 +389,16 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
   for (const Bytes& b : nodes) {
     NodeMsg n = read_node(b);
     if (n.domain == "ai.onnx") n.domain.clear();
+    if (std::any_of(n.in.begin(), n.in.end(), [&](const std::string& s) { return u8.count(s) != 0; })) {
+      auto is_u8 = [&](size_t k) { return k < n.in.size() && u8.count(n.in[k]) != 0; };
+      const bool moves = n.op == "Identity" || n.op == "Reshape" || n.op == "Transpose" || n.op == "Squeeze" || n.op == "Unsqueeze";
+      // an omitted zero point would be 0, which has moved to -128
+      const bool quant = ((n.op == "QuantizeLinear" || n.op == "DequantizeLinear") && is_u8(2)) || n.op == "QLinearMatMul" ||
+                         (n.op == "MatMulInteger" && (!is_u8(0) || is_u8(2)) && (!is_u8(1) || is_u8(3)));
+      if (!n.domain.empty() || !(moves || quant))
+        throw Error("onnx import: " + n.op + " reads a uint8 tensor; only quantization with its zero points given, and moving the elements, can (it is read as int8 less by 128)");
+      if (n.out.size() == 1 && ((moves && is_u8(0)) || (n.op == "QuantizeLinear") || (n.op == "QLinearMatMul" && is_u8(7)))) u8.insert(n.out[0]);
+    }
     if (!n.domain.empty()) {
       if (!find_custom_op(n.domain, n.op)) throw Error("onnx import: operator " + n.op + " is in the domain " + n.domain + ", which is not supported (register_custom_op)");
       if (n.out.empty() || n.out[0].empty()) throw Error("onnx import: " + n.op + " has no output name");
@@ -405,6 +428,7 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
         for (int64_t x : a.ints) v.push_back(Scalar::from_int(DType::Int64, x));
         arr = Array(DType::Int64, {static_cast<int64_t>(a.ints.size())}, std::move(v));
       } else throw Error("onnx import: Constant attribute " + a.name + " is not supported");
+      if (n.u8) u8.insert(n.out[0]);
       int id = find_value(n.out[0]);
       if (id >= 0) {
         const Array* have = initializer(id);
@@ -449,6 +473,7 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
   std::vector<int> result;
   for (const Bytes& b : outputs) {
     InfoMsg vi = read_value_info(b, exprs);
+    if (u8.count(vi.name)) throw Error("onnx import: graph output " + vi.name + " is uint8; nfcuop has no uint8 dtype");
     auto it = local.find(vi.name);
     if (it == local.end()) throw Error("onnx import: graph output " + vi.name + " is not defined");
     if (vi.has_type) check_existing(it->second, vi.dtype, vi.shape, vi.name);

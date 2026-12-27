@@ -487,7 +487,8 @@ Value infer(const Graph& g, const Node& n) {
     for (size_t k = 1; k < 3; k++)
       if (present(k)) {
         same_dtype(V(0), V(k));
-        if (!V(k).shape.empty()) fail("min and max must be scalars");
+        // a scalar by the standard; onnxruntime's quantizer and onnxsim also write one element in one dimension, which broadcasts to the same
+        if (!V(k).shape.empty() && !(V(k).shape == Shape{1} && !V(0).shape.empty())) fail("min and max must be scalars");
       }
     if (V(0).dtype == DType::Bool) fail("not defined for bool");
     return make_value("", V(0).dtype, D(0));
@@ -740,6 +741,26 @@ Value infer(const Graph& g, const Node& n) {
     if (!out) fail("cannot compute the output shape");
     return make_value("", x.dtype, from_shape(*out));
   }
+  if (op == "Flatten") {
+    // [d0..dn] -> [prod(d0..da-1), prod(da..dn)], a = axis (default 1; -rank..rank)
+    want_inputs(1, 1);
+    const Dims xd = D(0);
+    const int64_t rank = static_cast<int64_t>(xd.size()), axis = n.attr_int("axis", 1), a = axis < 0 ? axis + rank : axis;
+    if (a < 0 || a > rank) fail("axis " + std::to_string(axis) + " is out of range for rank " + std::to_string(rank));
+    Dims out{Dim(1), Dim(1)};
+    for (int64_t k = 0; k < rank; k++) out[k < a ? 0 : 1] = out[k < a ? 0 : 1] * xd[static_cast<size_t>(k)];
+    return make_value("", V(0).dtype, out);
+  }
+  if (op == "GlobalAveragePool") {
+    want_inputs(1, 1);
+    const Value& x = V(0);
+    if (!is_float(x.dtype)) fail("float input needed, got " + std::string(name(x.dtype)));
+    Dims out = D(0);
+    if (out.size() < 3) fail("X must be (N, C, D1, ...) with at least one spatial axis, got " + to_string(D(0)));
+    static_sizes(op, out, 1, "X");
+    for (size_t k = 2; k < out.size(); k++) out[k] = Dim(1);
+    return make_value("", x.dtype, out);
+  }
   if (op == "MaxPool" || op == "AveragePool") {
     want_inputs(1, 1);
     const Value& x = V(0);
@@ -827,7 +848,8 @@ Value infer(const Graph& g, const Node& n) {
     if (present(2)) {
       const DType zt = q ? DType::Int8 : x.dtype;
       if (V(2).dtype != zt) fail("the zero point must be " + std::string(name(zt)) + ", got " + name(V(2).dtype));
-      if (D(2) != D(1)) fail("the zero point " + to_string(D(2)) + " and the scale " + to_string(D(1)) + " must have the same shape");
+      auto one = [](const Dims& d) { return d.empty() || (d.size() == 1 && d[0] == Dim(1)); };  // per tensor, written either way
+      if (D(2) != D(1) && !(one(D(1)) && one(D(2)))) fail("the zero point " + to_string(D(2)) + " and the scale " + to_string(D(1)) + " must have the same shape");
       if (!q && x.dtype == DType::Int32 && !zero_initializer(g, n.inputs[2])) fail("an int32 x has no zero point (it must be absent or a constant 0)");
     } else if (q) {
       fail("y_zero_point is omitted, which makes the output uint8; nfcuop has no uint8 dtype: give an int8 y_zero_point");

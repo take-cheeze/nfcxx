@@ -181,7 +181,43 @@ g = h.make_graph(
                  nh.from_array(np.array([0.01, 0.02, 0.03], dtype=f32), "rs"), h.make_tensor("rz", TP.INT8, [3], [0, -100, 100])])
 save("imp_quant", g, 18, {"x": xq})
 
-# 7. uint8 quantization (QuantizeLinear without a zero point gives uint8; a uint8 tensor): the importer refuses both, naming the type
+# 8. uint8 quantization with its zero points given (onnxruntime's default), which the importer reads as int8 less by 128: weights stored as uint8
+# (one in a Constant), activations quantized with a uint8 zero point, both integer products; and Flatten and GlobalAveragePool
+u8 = np.uint8
+uw = rng.randint(0, 256, (8, 5)).astype(u8)
+image = rng.uniform(-1, 1, (2, 3, 4, 5)).astype(f32)
+g = h.make_graph(
+    [
+        h.make_node("GlobalAveragePool", ["image"], ["g"]),
+        h.make_node("Flatten", ["g"], ["gf"]),
+        h.make_node("Flatten", ["image"], ["f2"], axis=-2),
+        h.make_node("QuantizeLinear", ["x", "xs", "xz"], ["xq"]),
+        h.make_node("Constant", [], ["w"], value=nh.from_array(uw, "wv")),
+        h.make_node("MatMulInteger", ["xq", "w", "xz", "wz"], ["acc"]),
+        h.make_node("QLinearMatMul", ["xq", "xs", "xz", "w", "ws", "wz", "ys", "yz"], ["yq"]),
+        h.make_node("DequantizeLinear", ["yq", "ys", "yz"], ["yd"]),
+        h.make_node("Reshape", ["xq", "sh"], ["xq2"]),
+        h.make_node("DequantizeLinear", ["xq2", "xs", "xz"], ["xd"]),
+        h.make_node("DequantizeLinear", ["w", "ws", "wz"], ["wd"]),
+    ],
+    "uint8", [vi("x", TP.FLOAT, [3, 8]), vi("image", TP.FLOAT, [2, 3, 4, 5])],
+    [vi("acc", TP.INT32, [3, 5]), vi("yd", TP.FLOAT, [3, 5]), vi("xd", TP.FLOAT, [4, 6]), vi("wd", TP.FLOAT, [8, 5]), vi("gf", TP.FLOAT, [2, 3]),
+     vi("f2", TP.FLOAT, [6, 20])],
+    initializer=[nh.from_array(np.array(0.015, dtype=f32), "xs"), h.make_tensor("xz", TP.UINT8, [], [131]), h.make_tensor("wz", TP.UINT8, [], [126]),
+                 nh.from_array(np.array(0.01, dtype=f32), "ws"), nh.from_array(np.array(0.4, dtype=f32), "ys"), nh.from_array(np.array(7, dtype=u8), "yz"),
+                 nh.from_array(np.array([4, 6], dtype=np.int64), "sh")])
+save("imp_uint8", g, 18, {"x": xq, "image": image})
+
+# 9. one element written as a scalar or in one dimension, as onnxruntime's quantizer mixes them
+g = h.make_graph(
+    [h.make_node("Clip", ["x", "lo", "hi"], ["c"]), h.make_node("QuantizeLinear", ["c", "s1", "z0"], ["q"]),
+     h.make_node("DequantizeLinear", ["q", "s1", "z0"], ["y"])],
+    "one_element", [vi("x", TP.FLOAT, [3, 8])], [vi("y", TP.FLOAT, [3, 8])],
+    initializer=[nh.from_array(np.array([-0.5], dtype=f32), "lo"), nh.from_array(np.array([0.5], dtype=f32), "hi"),
+                 nh.from_array(np.array([0.01], dtype=f32), "s1"), nh.from_array(np.array(-3, dtype=i8), "z0")])
+save("imp_one_element", g, 18, {"x": xq})
+
+# 7. uint8 quantization without a zero point (QuantizeLinear then gives uint8) or with a uint8 tensor as an input: refused, naming the type
 g = h.make_graph([h.make_node("QuantizeLinear", ["x", "xs"], ["xq"])], "quant_uint8", [vi("x", TP.FLOAT, [3, 8])], [vi("xq", TP.UINT8, [3, 8])],
                  initializer=[nh.from_array(np.array(0.015, dtype=f32), "xs")])
 save("imp_quant_uint8", g, 18, {"x": xq})

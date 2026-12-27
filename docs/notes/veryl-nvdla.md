@@ -539,7 +539,10 @@ onnxruntime, which scales in float32, answers 18 of the 10000 images with an out
 
 `scripts/onnx-nvdla.rb [--kernels=N] MODEL.onnx OUTDIR` makes the driver's layers, their weights and operands of a quantized network, in either
 format onnxruntime's quantizer writes (`QLinearConv` and the like, or `DequantizeLinear` and `QuantizeLinear` around float operators), with int8 or
-uint8 activations and one scale for all weights or one for each kernel. It takes a network of:
+uint8 activations and one scale for all weights or one for each kernel. The model is read by uop's importer (`hir::Graph::from_onnx`, through
+`scripts/uopgen/onnx2hir.cpp`), so that the module and uop's CPU and GPU back ends take the same models with the same shapes and types; `hir` has no
+`QLinearConv`, so a model of `QLinear*` operators (or below opset 13) is read by the converter's own reader, which it says. Both readers give the same
+files (`tests/veryl/nvdla/onnx.sh`). Running what the module does not take on the CPU through `hir` is not done. It takes a network of:
 
 - `Conv` (also depthwise), `Gemm` and `MatMul` by constants; a fully connected layer is a convolution as large as its input,
 - `MaxPool`, `AveragePool`, `GlobalAveragePool`,

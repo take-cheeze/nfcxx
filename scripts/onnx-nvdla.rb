@@ -1,7 +1,9 @@
 #!/usr/bin/env ruby
 # ONNX to the NVDLA-style module (prototype, docs/notes/veryl-nvdla.md): a network of int8 or uint8 layers, as onnxruntime's
 # quantizer writes them in either format, becomes the layers of tests/veryl/nvdla/driver.h. Anything else is refused (exit 3).
-#   scripts/onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR
+#   scripts/onnx-nvdla.rb [--kernels=1|2|4] [--reader=uop|own] MODEL.onnx OUTDIR
+# The model is read by uop's importer (lib/uop, built into build/onnx2hir with the host's g++ on first use), as the rest of uop reads it. One that
+# it does not take, such as with QLinear* operators, is read by the reader of scripts/uopgen/targets and that is said. --reader takes only one.
 # Layers: Conv (also depthwise), Gemm and MatMul by constants, MaxPool, AveragePool, GlobalAveragePool and Add, each with what follows of adding a
 # constant, Relu and Clip; as QLinear* or between DequantizeLinear and QuantizeLinear. Flatten and Reshape to a vector are free. A
 # Softmax or ArgMax at the end is left to the CPU.
@@ -14,6 +16,7 @@
 # With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
 require_relative "uopgen/targets/onnx_graph"
+require_relative "uopgen/targets/onnx_hir"
 O = UopGen::OnnxModel
 OG = UopGen::OnnxGraph
 
@@ -23,10 +26,16 @@ def refuse(why)
 end
 
 kernels = 4
-args = ARGV.reject { |arg| arg =~ /\A--kernels=([124])\z/ && (kernels = $1.to_i) }
-abort "usage: onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
+reader = nil
+args = ARGV.reject { |arg| (arg =~ /\A--kernels=([124])\z/ && (kernels = $1.to_i)) || (arg =~ /\A--reader=(uop|own)\z/ && (reader = $1)) }
+abort "usage: onnx-nvdla.rb [--kernels=1|2|4] [--reader=uop|own] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
 model_path, outdir = args
-graph = O.load(model_path).graph
+graph, why = UopGen::OnnxHir.load(model_path) unless reader == "own"
+if graph.nil?
+  refuse why if reader == "uop"
+  puts "read without uop's importer: #{why}" if why
+  graph = O.load(model_path).graph
+end
 CONSTANTS = OG::Constants.new(graph)
 
 # What the shared reader does not take, as a refusal.
