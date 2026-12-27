@@ -4445,9 +4445,8 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
   - No single step stands out after that: no runtime call that a method makes is over 2% of the instructions. The solver's runs are
     50 to 70% of the time, setting up a checker and reading the module about 10% each. Collections are few (34 to 43 a file) and
     marking is about 2%, so a larger heap would not help.
-- Pitfall: in a block, do not use the value of an assignment of an outer local as an argument (`out = f(out, last = v)`). `mrbc` compiles it
-  so that `f` is given nil (`gen_setupvar` drops the MOVE before the SETUPVAR), `mrbc_rb` writes the same bytes, and so the compiled
-  checker differs from the script under Ruby.
+- The compiled checker once differed from the script under Ruby: in a block, `out = f(out, last = v)` with both outer locals gave
+  `f` nil. That was `mrbc_rb`'s copy of a bug of `mrbc` (`gen_setupvar`), fixed with `--mruby41`, which the native builds use.
 
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |

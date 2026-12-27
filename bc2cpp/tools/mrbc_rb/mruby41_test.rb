@@ -8,6 +8,8 @@
 #   #6830  string literal patterns, double-quoted and interpolated (the fork's grammar reads only '...' and %q there)
 #   and a fix of the fork's and 4.1.0's own: a case/in whose subject is a variable keeps it in the subject register, which
 #   the clauses after the first read (the peephole folded that write into the first clause's copy)
+#   and another of both: an assignment to a variable outside the block, whose value is used, leaves the value in its
+#   register (gen_setupvar dropped the MOVE, so `f(out, last = v)` passed what the register held before)
 #   bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb      (no oracle needed)
 #   MRUBY41=<mruby 4.1 bin dir> ...   also runs each program's .mrb on that mruby and compares with it running the source
 
@@ -122,6 +124,25 @@ end
 src = "def f = [1]\ncase f\nin [1] then 1\nin [] then 0\nend\n"
 check.call(on.call(src) == off.call(src), 'computed case/in subject changed')
 
+# The value of an assignment to an outer variable: [program, the value it prints with MRUBY41].
+UPVAR = {
+  'argument' => ["def f(a, b) = [a, b]\no = nil\nl = nil\n[1].each { |v| o = f(o, l = v) }\n[o, l]\n", "[[nil, 1], 1]\n"],
+  'block value' => ["l = nil\n[7, 8].map { |v| l = v }\n", "[7, 8]\n"],
+  'chain' => ["a = b = nil\n[3].each { |v| a = b = v }\n[a, b]\n", "[3, 3]\n"],
+  'or' => ["a = nil\n[3].map { |v| a ||= v }\n", "[3]\n"],
+  'and' => ["a = 1\n[3].map { |v| a &&= v }\n", "[3]\n"],
+  'array element' => ["a = nil\n[3].map { |v| [0, a = v] }\n", "[[0, 3]]\n"],
+  'two levels' => ["a = nil\n[3].map { |v| [4].map { |w| a = w } }\n", "[[4]]\n"]
+}.freeze
+moves = ->(image) { listing.call(image).scan(/\bMOVE\s+R\d+/).size }
+UPVAR.each do |name, (src, _)|
+  check.call(moves.call(on.call(src)) > moves.call(off.call(src)), "assignment to an outer variable, #{name}: on keeps no MOVE")
+end
+# An unused value is stored straight from its register either way.
+["a = nil\n[3].each { |v| a = v; 1 }\n", "a = nil\n[3].each { |v| a ||= v; 1 }\n"].each do |src|
+  check.call(on.call(src) == off.call(src), "unused assignment to an outer variable changed: #{src.inspect}")
+end
+
 # The command line: --mruby41 includes the codegen fixes.
 Dir.mktmpdir('mrbc_rb_mruby41') do |dir|
   path = File.join(dir, 's.rb')
@@ -146,12 +167,12 @@ if (bin = ENV.fetch('MRUBY41', '')) != ''
       got = IO.popen([mruby, '-b', mrb], err: %i[child out], &:read)
       check.call(want == got && !want.include?('Error'), "MRUBY41 #{name}: source #{want.inspect}, .mrb #{got.inspect}")
     end
-    SUBJECT.each_with_index do |(name, (body, want)), i|
+    SUBJECT.merge(UPVAR).each_with_index do |(name, (body, want)), i|
       prog = "v = begin\n#{body}end\np v\n"
       mrb = File.join(dir, "s#{i}.mrb")
       File.binwrite(mrb, MrbcRb.with_options(mruby41: true) { MrbcRb.compile(prog, 's.rb') })
       got = IO.popen([mruby, '-b', mrb], err: %i[child out], &:read)
-      check.call(got == want, "MRUBY41 subject #{name}: .mrb #{got.inspect} (want #{want.inspect})")
+      check.call(got == want, "MRUBY41 #{name}: .mrb #{got.inspect} (want #{want.inspect})")
     end
   end
 end
