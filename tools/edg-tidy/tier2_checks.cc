@@ -1,6 +1,7 @@
 #include "tier2_checks.h"
 #include "edg_tidy_bridge.h"
 
+#include <regex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -384,8 +385,44 @@ void run_tier2_checks(const SourceBuffer &buf,
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
     }
+    if (d.check == "readability-math-missing-parentheses") {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+      if (p > 0 && buf.text[p - 1] == '(') continue;
+    }
+    if (d.check == "modernize-use-trailing-return-type") {
+      size_t s = buf.text.find_last_of(";{}", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      const std::string head = buf.text.substr(s, at - s);
+      if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
+    }
     /* clang reports these at the start of the declaration. */
-    if (d.check == "misc-const-correctness") {
+    if (d.check == "readability-identifier-length") {
+      const size_t s = buf.text.find_last_of(";{}\n", at);
+      const std::string head = buf.text.substr(s == std::string::npos ? 0 : s + 1,
+                                               at - (s == std::string::npos ? 0 : s + 1));
+      if (std::regex_search(head, std::regex("\\bfor[ \\t]*\\(")) && sd.entity_name &&
+          std::string(sd.entity_name).find_first_of("ijk_") == 0 && sd.entity_name[1] == '\0') {
+        continue;
+      }
+    }
+    if (d.check == "google-explicit-constructor" &&
+        d.message.compare(0, 19, "conversion operator") == 0 &&
+        buf.text.compare(at, 8, "operator") == 0) {
+      size_t paren = buf.text.find('(', at);
+      if (paren != std::string::npos) {
+        while (paren > at && isspace((unsigned char)buf.text[paren - 1])) --paren;
+        d.message.replace(0, 19, "'" + buf.text.substr(at, paren - at) + "'");
+      }
+    }
+    if (d.check == "misc-multiple-inheritance") {
+      const size_t st = buf.text.rfind("struct", at);
+      const size_t cl = buf.text.rfind("class", at);
+      size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
+      if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
+    }
+    if (d.check == "misc-const-correctness" ||
+        d.check == "bugprone-derived-method-shadowing-base-method") {
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;

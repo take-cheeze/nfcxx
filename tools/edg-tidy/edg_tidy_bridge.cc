@@ -634,6 +634,190 @@ static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_
   }
 }
 
+/* ---- Wave 7 ---- */
+
+static int tidy_precedence(an_expr_operator_kind op) {
+  switch (op) {
+    case eok_multiply: case eok_divide: case eok_remainder: return 10;
+    case eok_add: case eok_subtract: case eok_padd: case eok_psubtract: return 9;
+    case eok_shiftl: case eok_shiftr: return 8;
+    case eok_and: return 5;
+    case eok_xor: return 4;
+    case eok_or: return 3;
+    default: return 0;
+  }
+}
+
+static void tidy_check_wave7_operation(an_expr_node_ptr expr) {
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (ops == NULL) return;
+  const int prec = tidy_precedence(op);
+  for (an_expr_node_ptr o = ops; prec != 0 && o != NULL; o = o->next) {
+    an_expr_node_ptr w = tidy_as_written(o);
+    if (w == NULL || w->kind != enk_operation) continue;
+    if (tidy_precedence(w->variant.operation.kind) <= prec) continue;
+    const an_expr_operator_kind inner = w->variant.operation.kind;
+    const char *mine = op == eok_multiply ? "*" : op == eok_add || op == eok_padd ? "+"
+                       : op == eok_subtract || op == eok_psubtract ? "-" : op == eok_shiftl ? "<<"
+                       : op == eok_shiftr ? ">>" : op == eok_and ? "&" : op == eok_xor ? "^" : "|";
+    const char *theirs = inner == eok_multiply ? "*" : inner == eok_divide ? "/"
+                         : inner == eok_remainder ? "%" : inner == eok_add || inner == eok_padd ? "+"
+                         : inner == eok_subtract || inner == eok_psubtract ? "-"
+                         : inner == eok_shiftl ? "<<" : inner == eok_shiftr ? ">>"
+                         : inner == eok_and ? "&" : "^";
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "'%s' has higher precedence than '%s'; add parentheses to explicitly specify the order of operations",
+             theirs, mine);
+    /* tier2_checks.cc drops it where the source has the parentheses. */
+    tidy_report(&w->expr_range.start, "readability-math-missing-parentheses", msg);
+  }
+
+  if ((op == eok_lt || op == eok_gt || op == eok_le || op == eok_ge || op == eok_eq || op == eok_ne) &&
+      ops->next != NULL) {
+    int sides = 0;
+    for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
+      an_expr_node_ptr w = tidy_as_written(o);
+      a_type_ptr t = w && w->type ? skip_typerefs(w->type) : NULL;
+      if (t == NULL || t->kind != tk_integer || t->variant.integer.bool_type ||
+          t->variant.integer.enum_type || w->kind == enk_constant ||
+          t->variant.integer.int_kind == ik_char) return;
+      sides |= int_kind_is_signed[(int)t->variant.integer.int_kind] ? 1 : 2;
+    }
+    if (sides == 3) {
+      tidy_report(&expr->expr_range.start, "modernize-use-integer-sign-comparison",
+                  "comparison between 'signed' and 'unsigned' integers");
+    }
+  }
+}
+
+static const char *tidy_access_name(an_access_specifier a) {
+  return a == as_public ? "public" : a == as_protected ? "protected" : "private";
+}
+
+/* The member function of `cls` or its bases with this name and these parameters. */
+static a_routine_ptr tidy_find_base_method(a_type_ptr cls, a_routine_ptr like, a_type_ptr *found) {
+  a_class_type_supplement_ptr supp = class_type_supp(cls);
+  const char *name = tidy_name(&like->source_corresp);
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_type_ptr base = skip_typerefs(bc->type);
+    a_class_type_supplement_ptr bs = class_type_supp(base);
+    for (an_il_entity_list_entry_ptr e = bs ? bs->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_routine) continue;
+      a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+      const char *rn = r ? tidy_name(&r->source_corresp) : NULL;
+      if (rn == NULL || strcmp(rn, name) != 0 || r->special_kind != sfk_none) continue;
+      a_param_type_ptr a = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
+      a_param_type_ptr b = skip_typerefs(like->type)->variant.routine.extra_info->param_type_list;
+      while (a && b && skip_typerefs(a->type) == skip_typerefs(b->type)) { a = a->next; b = b->next; }
+      if (a == NULL && b == NULL) { *found = base; return r; }
+    }
+    if (a_routine_ptr r = tidy_find_base_method(base, like, found)) return r;
+  }
+  return NULL;
+}
+
+static a_boolean tidy_is_interface(a_type_ptr t) {
+  t = skip_typerefs(t);
+  if (t->variant.class_struct_union.field_list != NULL) return FALSE;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r && !r->compiler_generated && r->special_kind == sfk_none && !r->pure_virtual &&
+        r->storage_class != sc_static) return FALSE;
+  }
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (!tidy_is_interface(bc->type)) return FALSE;
+  }
+  return TRUE;
+}
+
+static void tidy_check_wave7_class(a_type_ptr type) {
+  if (type->kind == tk_union) return;
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  const char *cname = tidy_name(&type->source_corresp);
+  if (supp == NULL || cname == NULL) return;
+  int bases = 0, concrete = 0;
+  for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
+    if (!bc->direct) continue;
+    ++bases;
+    if (!tidy_is_interface(bc->type)) ++concrete;
+  }
+  if (concrete > 1) {
+    tidy_report(&type->source_corresp.decl_position, "misc-multiple-inheritance",
+                "inheriting multiple classes that aren't pure virtual is discouraged");
+  }
+  if (bases == 0) return;
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->compiler_generated || r->special_kind != sfk_none ||
+        r->storage_class == sc_static) continue;
+    const char *rn = tidy_name(&r->source_corresp);
+    a_type_ptr base = NULL;
+    a_routine_ptr over = rn ? tidy_find_base_method(type, r, &base) : NULL;
+    if (over == NULL) continue;
+    const char *bn = tidy_name(&base->source_corresp);
+    char msg[512];
+    if (!r->is_virtual && !over->is_virtual) {
+      snprintf(msg, sizeof(msg), "'%s::%s' shadows method with the same name in class '%s'", cname, rn,
+               bn ? bn : "?");
+      tidy_report(&r->source_corresp.decl_position, "bugprone-derived-method-shadowing-base-method", msg);
+    } else if (r->is_virtual && r->source_corresp.access != over->source_corresp.access) {
+      snprintf(msg, sizeof(msg), "visibility of function '%s' is changed from %s in class '%s' to %s", rn,
+               tidy_access_name((an_access_specifier)over->source_corresp.access), bn ? bn : "?",
+               tidy_access_name((an_access_specifier)r->source_corresp.access));
+      tidy_report(&r->source_corresp.decl_position, "misc-override-with-different-visibility", msg);
+    }
+  }
+}
+
+static void tidy_check_length(a_source_correspondence *sc, const char *what) {
+  const char *name = tidy_name(sc);
+  if (name == NULL || name[0] == '\0' || name[1] == '\0') {
+    if (name == NULL || name[0] == '\0') return;
+  } else if (name[2] != '\0') {
+    return;
+  }
+  /* clang-tidy's default exceptions: loop counters, `e` in a catch, `n` parameters. */
+  if (name[1] == '\0') {
+    if (strcmp(what, "parameter") == 0 && name[0] == 'n') return;
+    if (strcmp(what, "loop variable") == 0 && strchr("ijk_", name[0])) return;
+    if (strcmp(what, "exception variable") == 0 && name[0] == 'e') return;
+  }
+  char msg[160];
+  snprintf(msg, sizeof(msg), "%s name '%s' is too short, expected at least 3 characters",
+           strcmp(what, "loop variable") == 0 ? "variable" : what, name);
+  tidy_report(&sc->decl_position, "readability-identifier-length", msg, name);
+}
+
+/* An object built by name and dropped at once: `Lock(m);`. */
+static void tidy_check_unused_raii(a_statement_ptr s) {
+  if (s->next == NULL || s->compiler_generated) return;
+  an_expr_node_ptr e = s->expr;
+  if (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+  if (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL &&
+      e->variant.operation.kind == eok_cast) {
+    e = e->variant.operation.operands;
+  }
+  if (e == NULL || e->kind != enk_temp_init || e->variant.init.dynamic_init == NULL) return;
+  a_type_ptr t = e->type ? skip_typerefs(e->type) : NULL;
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct)) return;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (an_il_entity_list_entry_ptr m = supp ? supp->member_declarations : NULL; m != NULL; m = m->next) {
+    if (m->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)m->entity.ptr;
+    if (r && r->special_kind == sfk_destructor && !r->compiler_generated && !r->is_defaulted) {
+      tidy_report(&e->expr_range.start, "bugprone-unused-raii",
+                  "object destroyed immediately after creation; did you mean to name the object?");
+      return;
+    }
+  }
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
 
@@ -678,6 +862,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     an_expr_operator_kind op = expr->variant.operation.kind;
     an_expr_node_ptr ops = expr->variant.operation.operands;
     tidy_check_wave6_operation(expr);
+    tidy_check_wave7_operation(expr);
 
     /* Cast-based semantic checks:
        - bugprone-narrowing-conversions
@@ -1129,6 +1314,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             }
           }
         }
+        tidy_check_unused_raii(s);
         tidy_check_expr(s->expr, !s->compiler_generated);
         break;
       case stmk_decl:
@@ -1462,6 +1648,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals,
     const char *lvname = tidy_name(&lv->source_corresp);
     a_type_ptr lvt = skip_typerefs(lv->type);
     if (!lvt) continue;
+    tidy_check_length(&lv->source_corresp, "variable");
 
     /* cppcoreguidelines-pro-type-member-init: a record left uninitialized */
     if (lv->init_kind == initk_none && (lvt->kind == tk_class || lvt->kind == tk_struct)) {
@@ -1541,6 +1728,14 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 
   const char *rname = tidy_name(&rout->source_corresp);
+
+  if ((rout->special_kind == sfk_none || rout->special_kind == sfk_operator) &&
+      !rout->compiler_generated && fn_type->variant.routine.return_type != NULL &&
+      skip_typerefs(fn_type->variant.routine.return_type)->kind != tk_void) {
+    /* tier2_checks.cc drops it where `auto` is already written. */
+    tidy_report(&rout->source_corresp.decl_position, "modernize-use-trailing-return-type",
+                "use a trailing return type for this function");
+  }
 
   /* 1. modernize-use-override & bugprone-virtual-near-miss */
   if (rout->is_virtual && rout->overrides_base_member &&
@@ -1768,6 +1963,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         if (!tidy_in_primary(&param->source_corresp.decl_position, &pline)) continue;
         uint32_t pcol = (uint32_t)param->source_corresp.decl_position.column;
         const char *pname = tidy_name(&param->source_corresp);
+        tidy_check_length(&param->source_corresp, "parameter");
 
         /* 4. misc-unused-parameters */
         if (pname != NULL && pname[0] != '\0' &&
@@ -1930,6 +2126,7 @@ static void tidy_check_type(a_type_ptr type) {
   }
   if (g_visited->count(type)) return;
   g_visited->insert(type);
+  if (!type->variant.class_struct_union.is_template_class) tidy_check_wave7_class(type);
 
   a_line_number line = 0;
   if (!tidy_in_primary(&type->source_corresp.decl_position, &line)) return;

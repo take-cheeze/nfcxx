@@ -239,7 +239,7 @@ const std::vector<CheckInfo> &all_checks() {
       {"hicpp-new-delete-operators", 1, false, "misc-new-delete-overloads"},
       {"hicpp-undelegated-constructor", 2, false, "bugprone-undelegated-constructor"},
       {"cert-oop54-cpp", 1, false, "bugprone-unhandled-self-assignment"},
-      {"cert-dcl50-cpp", 1, false, "cppcoreguidelines-pro-type-vararg"},
+      {"cert-dcl50-cpp", 1, false, "modernize-avoid-variadic-functions"},
       {"cert-dcl59-cpp", 1, false, "google-build-namespaces"},
       {"cert-sig30-c", 1, false, "bugprone-signal-handler"},
       {"cppcoreguidelines-noexcept-move-operations", 2, false, "performance-noexcept-move-constructor"},
@@ -305,6 +305,45 @@ const std::vector<CheckInfo> &all_checks() {
       {"hicpp-member-init", 2, false, "cppcoreguidelines-pro-type-member-init"},
       {"cppcoreguidelines-use-default-member-init", 2, false, "modernize-use-default-member-init"},
       {"llvm-qualified-auto", 1, false, "readability-qualified-auto"},
+      /* Wave 7: names new or renamed in clang-tidy 23 */
+      {"misc-predictable-rand", 1, false, "cert-msc50-cpp"},
+      {"bugprone-random-generator-seed", 1, false, "cert-msc51-cpp"},
+      {"bugprone-command-processor", 1, false, "cert-env33-c"},
+      {"bugprone-float-loop-counter", 1, false, "cert-flp30-c"},
+      {"bugprone-std-namespace-modification", 1, false, "cert-dcl58-cpp"},
+      {"modernize-avoid-setjmp-longjmp", 1, false, "cert-err52-cpp"},
+      {"bugprone-signed-bitwise", 2, false, "hicpp-signed-bitwise"},
+      {"bugprone-std-exception-baseclass", 2, false, "hicpp-exception-baseclass"},
+      {"misc-explicit-constructor", 2, false, "google-explicit-constructor"},
+      {"cppcoreguidelines-explicit-constructor", 2, false, "google-explicit-constructor"},
+      {"modernize-avoid-c-style-cast", 1, false, "google-readability-casting"},
+      {"bugprone-assignment-in-selection-statement", 1, false, "bugprone-assignment-in-if-condition"},
+      {"cert-exp45-c", 1, false, "bugprone-assignment-in-if-condition"},
+      {"cert-arr39-c", 1, false, "bugprone-sizeof-expression"},
+      {"performance-prefer-single-char-overloads", 1, false, "performance-faster-string-find"},
+      {"cert-int09-c", 1, false, "readability-enum-initial-value"},
+      {"portability-avoid-pragma-once", 1, false, nullptr},
+      {"portability-no-assembler", 1, false, nullptr},
+      {"modernize-avoid-variadic-functions", 1, false, nullptr},
+      {"cppcoreguidelines-use-enum-class", 1, false, nullptr},
+      {"readability-enum-initial-value", 1, false, nullptr},
+      {"readability-trailing-comma", 1, false, nullptr},
+      {"readability-use-concise-preprocessor-directives", 1, false, nullptr},
+      {"readability-redundant-lambda-parameter-list", 1, false, nullptr},
+      {"google-runtime-float", 1, false, nullptr},
+      {"readability-redundant-parentheses", 1, false, nullptr},
+      {"readability-redundant-nested-if", 1, false, nullptr},
+      {"readability-inconsistent-ifelse-braces", 1, false, nullptr},
+      {"readability-redundant-declaration", 1, false, nullptr},
+      {"misc-misplaced-const", 1, false, nullptr},
+      {"readability-math-missing-parentheses", 2, false, nullptr},
+      {"misc-multiple-inheritance", 2, false, nullptr},
+      {"bugprone-derived-method-shadowing-base-method", 2, false, nullptr},
+      {"misc-override-with-different-visibility", 2, false, nullptr},
+      {"modernize-use-integer-sign-comparison", 2, false, nullptr},
+      {"bugprone-unused-raii", 2, false, nullptr},
+      {"readability-identifier-length", 2, false, nullptr},
+      {"modernize-use-trailing-return-type", 2, false, nullptr},
   };
   return kChecks;
 }
@@ -341,7 +380,45 @@ void CheckFilter::add_rules(const std::string &glob_list) {
   }
 }
 
+/* Style checks that would drown a run that names no checks. */
+static bool is_opt_in(const std::string &name) {
+  return name == "readability-identifier-length" || name == "modernize-use-trailing-return-type";
+}
+
+static bool renames(const std::string &name) {
+  static const char *const kNames[] = {
+      "misc-predictable-rand", "bugprone-random-generator-seed", "bugprone-command-processor",
+      "bugprone-float-loop-counter", "bugprone-std-namespace-modification",
+      "modernize-avoid-setjmp-longjmp", "bugprone-signed-bitwise", "bugprone-std-exception-baseclass",
+      "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
+      "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
+      "performance-prefer-single-char-overloads"};
+  for (const char *n : kNames) {
+    if (name == n) return true;
+  }
+  return false;
+}
+
+std::string CheckFilter::reported_name(const std::string &check) const {
+  auto named = [&](const std::string &name) {
+    bool state = false;
+    for (const auto &r : rules_) {
+      if (glob_match(r.pattern, name)) state = r.enable;
+    }
+    return state;
+  };
+  if (rules_.empty() || named(check)) return check;
+  for (const auto &ci : all_checks()) {
+    /* Only the clang-tidy 23 names; older aliases keep reporting the check's own name. */
+    if (ci.alias_of != nullptr && check == ci.alias_of && renames(ci.name) && named(ci.name)) {
+      return ci.name;
+    }
+  }
+  return check;
+}
+
 bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
+  if (is_opt_in(check_name)) default_state = false;
   auto eval_direct = [&](const std::string &name, bool def) {
     bool state = def;
     for (const auto &r : rules_) {

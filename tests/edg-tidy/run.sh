@@ -1301,5 +1301,139 @@ assert_eq "signed char: the store, not the comparison" "$(grep -cF "[bugprone-si
 assert_contains "code in a namespace is checked, loop conditions too" "$out_w6n" "w6ns.cpp:8:"
 
 echo ""
+echo "=== 21. Wave 7 checks (positions taken from clang-tidy 23) ==="
+cat > "$TMP/w7a.cpp" <<'W7'
+#include <cstdlib>
+#include <csetjmp>
+#include <cstdio>
+#include <string>
+#pragma once
+jmp_buf jb;
+void sj() { if (setjmp(jb)) longjmp(jb, 1); }
+void var(int n, ...) {}
+void cmd() { system("ls"); popen("ls", "r"); }
+void rnd() { int x = rand(); std::srand(0); }
+void fl() { for (float f = 0; f < 1; f += 0.1f) {} }
+namespace std { int injected; }
+void as() { asm("nop"); }
+enum E1 { A1 = 1, B1, C1 };
+enum E2 { A2 = 1, B2 = 2, C2 };
+enum E3 { A3, B3, C3 };
+int math(int a, int b, int c) { return a + b * c; }
+int math2(int a, int b, int c) { return (a << 2) | b & c; }
+void nest(int a, int b) { if (a) { if (b) { rnd(); } } }
+void ielse(int a) { if (a) { rnd(); } else rnd(); }
+int par(int a) { int r = ((a)); if ((a == 1)) r = (5); return (r); }
+int arr[] = {
+  1,
+  2
+};
+enum E4 {
+  A4,
+  B4
+};
+#if defined(FOO)
+#elif !defined(BAR)
+#endif
+int assign_in(int a, int b) { while ((a = b)) return 1; return 0; }
+auto lam = [] () { return 1; };
+float ff; double dd; long double ld;
+W7
+out_w7a=$("$BIN" --semantic "--checks=-*,bugprone-command-processor,bugprone-float-loop-counter,bugprone-random-generator-seed,bugprone-std-namespace-modification,cppcoreguidelines-use-enum-class,google-runtime-float,misc-predictable-rand,modernize-avoid-setjmp-longjmp,modernize-avoid-variadic-functions,portability-avoid-pragma-once,portability-no-assembler,readability-enum-initial-value,readability-inconsistent-ifelse-braces,readability-math-missing-parentheses,readability-redundant-lambda-parameter-list,readability-redundant-nested-if,readability-redundant-parentheses,readability-trailing-comma,readability-use-concise-preprocessor-directives" "$TMP/w7a.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "portability-avoid-pragma-once at a:5:1" "$(grep -F "w7a.cpp:5:1: " <<<"$out_w7a" | grep -cF "[portability-avoid-pragma-once]")" 1
+assert_eq "modernize-avoid-setjmp-longjmp at a:7:17" "$(grep -F "w7a.cpp:7:17: " <<<"$out_w7a" | grep -cF "[modernize-avoid-setjmp-longjmp]")" 1
+assert_eq "modernize-avoid-setjmp-longjmp at a:7:29" "$(grep -F "w7a.cpp:7:29: " <<<"$out_w7a" | grep -cF "[modernize-avoid-setjmp-longjmp]")" 1
+assert_eq "modernize-avoid-variadic-functions at a:8:6" "$(grep -F "w7a.cpp:8:6: " <<<"$out_w7a" | grep -cF "[modernize-avoid-variadic-functions]")" 1
+assert_eq "bugprone-command-processor at a:9:14" "$(grep -F "w7a.cpp:9:14: " <<<"$out_w7a" | grep -cF "[bugprone-command-processor]")" 1
+assert_eq "bugprone-command-processor at a:9:28" "$(grep -F "w7a.cpp:9:28: " <<<"$out_w7a" | grep -cF "[bugprone-command-processor]")" 1
+assert_eq "misc-predictable-rand at a:10:22" "$(grep -F "w7a.cpp:10:22: " <<<"$out_w7a" | grep -cF "[misc-predictable-rand]")" 1
+assert_eq "bugprone-random-generator-seed at a:10:30" "$(grep -F "w7a.cpp:10:30: " <<<"$out_w7a" | grep -cF "[bugprone-random-generator-seed]")" 1
+assert_eq "bugprone-float-loop-counter at a:11:38" "$(grep -F "w7a.cpp:11:38: " <<<"$out_w7a" | grep -cF "[bugprone-float-loop-counter]")" 1
+assert_eq "bugprone-std-namespace-modification at a:12:21" "$(grep -F "w7a.cpp:12:21: " <<<"$out_w7a" | grep -cF "[bugprone-std-namespace-modification]")" 1
+assert_eq "portability-no-assembler at a:13:13" "$(grep -F "w7a.cpp:13:13: " <<<"$out_w7a" | grep -cF "[portability-no-assembler]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:14:6" "$(grep -F "w7a.cpp:14:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-enum-initial-value at a:15:1" "$(grep -F "w7a.cpp:15:1: " <<<"$out_w7a" | grep -cF "[readability-enum-initial-value]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:15:6" "$(grep -F "w7a.cpp:15:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:16:6" "$(grep -F "w7a.cpp:16:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-math-missing-parentheses at a:17:44" "$(grep -F "w7a.cpp:17:44: " <<<"$out_w7a" | grep -cF "[readability-math-missing-parentheses]")" 1
+assert_eq "readability-math-missing-parentheses at a:18:52" "$(grep -F "w7a.cpp:18:52: " <<<"$out_w7a" | grep -cF "[readability-math-missing-parentheses]")" 1
+assert_eq "readability-redundant-nested-if at a:19:27" "$(grep -F "w7a.cpp:19:27: " <<<"$out_w7a" | grep -cF "[readability-redundant-nested-if]")" 1
+assert_eq "readability-inconsistent-ifelse-braces at a:20:43" "$(grep -F "w7a.cpp:20:43: " <<<"$out_w7a" | grep -cF "[readability-inconsistent-ifelse-braces]")" 1
+assert_eq "readability-redundant-parentheses at a:21:26" "$(grep -F "w7a.cpp:21:26: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:27" "$(grep -F "w7a.cpp:21:27: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:51" "$(grep -F "w7a.cpp:21:51: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:63" "$(grep -F "w7a.cpp:21:63: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-trailing-comma at a:24:4" "$(grep -F "w7a.cpp:24:4: " <<<"$out_w7a" | grep -cF "[readability-trailing-comma]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:26:6" "$(grep -F "w7a.cpp:26:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-trailing-comma at a:28:5" "$(grep -F "w7a.cpp:28:5: " <<<"$out_w7a" | grep -cF "[readability-trailing-comma]")" 1
+assert_eq "readability-use-concise-preprocessor-directives at a:30:2" "$(grep -F "w7a.cpp:30:2: " <<<"$out_w7a" | grep -cF "[readability-use-concise-preprocessor-directives]")" 1
+assert_eq "readability-redundant-lambda-parameter-list at a:34:15" "$(grep -F "w7a.cpp:34:15: " <<<"$out_w7a" | grep -cF "[readability-redundant-lambda-parameter-list]")" 1
+assert_eq "google-runtime-float at a:35:22" "$(grep -F "w7a.cpp:35:22: " <<<"$out_w7a" | grep -cF "[google-runtime-float]")" 1
+cat > "$TMP/w7b.cpp" <<'W7'
+#include <memory>
+#include <string>
+#include <iostream>
+#include <algorithm>
+#include <vector>
+struct B1 { int x; }; struct B2 { int y; }; struct MI : B1, B2 {};
+struct Base { void hide() {} virtual void vf() {} };
+struct Der : Base { void hide() {} private: void vf() override {} };
+struct Ex { Ex() {} Ex(const Ex &) {} };
+void thr() { throw Ex(); }
+struct Glob { Glob() { throw 1; } };
+Glob g;
+struct Point { int x, y; };
+Point pt = {1, 2};
+struct R { void reset(int * = nullptr) {} };
+void sp(std::unique_ptr<R> p) { p.reset(); p->reset(); }
+void chr(std::ostream &os, signed char c, unsigned char u) { os << c << u; }
+void sv(std::string s) { s.find("a"); s += "b"; s.rfind("c"); s.starts_with("d"); }
+void end(std::vector<int> &v) { if (std::find(v.begin(), v.end(), 1)!= v.begin()) {} int *p; auto it = std::find(v.begin(), v.end(), 2); int q = *std::find(v.begin(), v.end(), 3); }
+bool cmp(int a, unsigned b) { return a < b; }
+struct Lock { Lock(int) {} ~Lock() {} };
+void raii() { Lock(1); }
+void decl(); void decl();
+typedef int *IP; void mp(const IP p) {}
+int sh(int x) { return x; }
+struct S { operator bool() const { return true; } S(int) {} };
+W7
+out_w7b=$("$BIN" --semantic "--checks=-*,bugprone-derived-method-shadowing-base-method,misc-explicit-constructor,misc-misplaced-const,misc-multiple-inheritance,misc-override-with-different-visibility,modernize-use-integer-sign-comparison,performance-prefer-single-char-overloads,readability-redundant-declaration" "$TMP/w7b.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "misc-multiple-inheritance at b:6:45" "$(grep -F "w7b.cpp:6:45: " <<<"$out_w7b" | grep -cF "[misc-multiple-inheritance]")" 1
+assert_eq "bugprone-derived-method-shadowing-base-method at b:8:21" "$(grep -F "w7b.cpp:8:21: " <<<"$out_w7b" | grep -cF "[bugprone-derived-method-shadowing-base-method]")" 1
+assert_eq "misc-override-with-different-visibility at b:8:50" "$(grep -F "w7b.cpp:8:50: " <<<"$out_w7b" | grep -cF "[misc-override-with-different-visibility]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:33" "$(grep -F "w7b.cpp:18:33: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:57" "$(grep -F "w7b.cpp:18:57: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:77" "$(grep -F "w7b.cpp:18:77: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "modernize-use-integer-sign-comparison at b:20:38" "$(grep -F "w7b.cpp:20:38: " <<<"$out_w7b" | grep -cF "[modernize-use-integer-sign-comparison]")" 1
+assert_eq "misc-explicit-constructor at b:21:15" "$(grep -F "w7b.cpp:21:15: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "readability-redundant-declaration at b:23:19" "$(grep -F "w7b.cpp:23:19: " <<<"$out_w7b" | grep -cF "[readability-redundant-declaration]")" 1
+assert_eq "misc-misplaced-const at b:24:35" "$(grep -F "w7b.cpp:24:35: " <<<"$out_w7b" | grep -cF "[misc-misplaced-const]")" 1
+assert_eq "misc-explicit-constructor at b:26:12" "$(grep -F "w7b.cpp:26:12: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "misc-explicit-constructor at b:26:51" "$(grep -F "w7b.cpp:26:51: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+cat > "$TMP/w7c.cpp" <<'W7'
+struct Lock { Lock(int) {} ~Lock() {} };
+void raii() { Lock(1); int after = 0; (void)after; }
+int twice(int v); int twice(int v);
+int ab(int ab, int n) { int x = 0; for (int i = 0; i < ab; ++i) {} try {} catch (int e) {} return x + n; }
+auto ok() -> int { return 0; }
+void nothing() {}
+int *ptrfn(int value) { return nullptr; }
+struct Sz { int size() const { return 1; } Sz() {} operator int() const { return 0; } };
+W7
+out_w7c=$("$BIN" --semantic "--checks=-*,bugprone-unused-raii,misc-explicit-constructor,modernize-use-trailing-return-type,readability-identifier-length,readability-redundant-declaration" "$TMP/w7c.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "misc-explicit-constructor at c:1:15" "$(grep -F "w7c.cpp:1:15: " <<<"$out_w7c" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "bugprone-unused-raii at c:2:15" "$(grep -F "w7c.cpp:2:15: " <<<"$out_w7c" | grep -cF "[bugprone-unused-raii]")" 1
+assert_eq "modernize-use-trailing-return-type at c:3:5" "$(grep -F "w7c.cpp:3:5: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "readability-redundant-declaration at c:3:23" "$(grep -F "w7c.cpp:3:23: " <<<"$out_w7c" | grep -cF "[readability-redundant-declaration]")" 1
+assert_eq "modernize-use-trailing-return-type at c:4:5" "$(grep -F "w7c.cpp:4:5: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "readability-identifier-length at c:4:12" "$(grep -F "w7c.cpp:4:12: " <<<"$out_w7c" | grep -cF "[readability-identifier-length]")" 1
+assert_eq "readability-identifier-length at c:4:29" "$(grep -F "w7c.cpp:4:29: " <<<"$out_w7c" | grep -cF "[readability-identifier-length]")" 1
+assert_eq "modernize-use-trailing-return-type at c:7:6" "$(grep -F "w7c.cpp:7:6: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "modernize-use-trailing-return-type at c:8:17" "$(grep -F "w7c.cpp:8:17: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "misc-explicit-constructor at c:8:52" "$(grep -F "w7c.cpp:8:52: " <<<"$out_w7c" | grep -cF "[misc-explicit-constructor]")" 1
+out_w7n=$("$BIN" --checks='-*,cert-env33-c' "$TMP/w7a.cpp" 2>&1 || true)
+assert_contains "a check keeps its own name when asked by it" "$out_w7n" "[cert-env33-c]"
+
+echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
