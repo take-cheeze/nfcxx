@@ -1,0 +1,2 @@
+- `std::is_layout_compatible` counts the members a class has from its bases, as gcc does: a class that adds none to its base is layout-compatible with it (protobuf's map iterators).
+- The `v` constraint of asm operands, any vector register, is taken (Highway's AVX-512 conversions).

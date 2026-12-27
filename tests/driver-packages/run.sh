@@ -21,6 +21,8 @@ raw_import() { "$cxx" -std=c++20 raw_import.cpp -o "$tmp/ri" && "$tmp/ri"; }
 check "lines in raw strings that look like imports" raw_import
 frontend() { local v; for v in 17 20 23; do "$cxx" -std=c++$v frontend.cpp -o "$tmp/f" && "$tmp/f" || { echo "c++$v"; return 1; }; done; }
 check "operator! in templates, visitors of lambdas, explicit conversions to aggregates" frontend
+layout() { local v; for v in 20 23; do "$cxx" -std=c++$v -c layout.cpp -o "$tmp/lay.o" || return 1; done; }
+check "layout-compatible classes with bases" layout
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
 check "static strings of two files" strings
 locals() {
@@ -58,6 +60,8 @@ if [ $x86 = 1 ]; then
   check "a vector element whose number is not a constant" run_c -O2 selector.c
   asm_class() { local o; for o in 0 2; do "$cxx" -O$o asm_class.cpp -o "$tmp/ac" && "$tmp/ac" || { echo "-O$o"; return 1; }; done; }
   check "class objects in the register operands of an asm" asm_class
+  asm_v() { local o; for o in 0 2; do "$cxx" -O$o asm_v.cpp -o "$tmp/av" && "$tmp/av" || { echo "-O$o"; return 1; }; done; }
+  check "asm: the v constraint" asm_v
   check "asm: %cc, %v, {att|intel}, X and vector operands" run_c -O2 asm_operands.c
   grep -qw avx /proc/cpuinfo 2>/dev/null && check "asm: the same, -mavx" run_c -O2 -mavx asm_operands.c
   target() {

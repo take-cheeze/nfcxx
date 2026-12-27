@@ -1381,6 +1381,36 @@ edit.call("lower_c99.c", [
 edit.call("pch.c", [
   ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
    "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])
+# Layout-compatible classes, as gcc has them: the members a standard-layout class has from its bases count, and one class has them all
+# (`struct Iter : Untyped {}` and Untyped; protobuf's map iterators).
+edit.call("types.c", [
+  ["static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n",
+   <<~'C' + "static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n", 1],
+     static a_field_ptr nfcxx_layout_fields(a_type_ptr  tp)
+     /*
+     Return the first nonstatic data member of the standard-layout class tp, its own or that of the one base class that has any.
+     */
+     {
+       a_field_ptr       fp = next_proper_initializable_field(fields_of(tp));
+       a_base_class_ptr  bcp;
+
+       if (fp == NULL && is_class_or_struct(tp)) {
+         for (bcp = direct_base_classes_of(tp); fp == NULL && bcp != NULL; bcp = bcp->next_direct) {
+           fp = nfcxx_layout_fields(skip_typerefs(bcp->type));
+         }  /* for */
+       }  /* if */
+       return fp;
+     }  /* nfcxx_layout_fields */
+
+
+   C
+  ["    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               base_classes_are_layout_compatible(tp1, tp2)) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n",
+   "    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               (gnu_mode || base_classes_are_layout_compatible(tp1, tp2))) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n", 1],
+  ["      fp1 = next_proper_initializable_field(fp1);\n      fp2 = next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)",
+   "      fp1 = gnu_mode ? nfcxx_layout_fields(tp1) : next_proper_initializable_field(fp1);\n      fp2 = gnu_mode ? nfcxx_layout_fields(tp2) : next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)", 1]], patched: true)
+# The "v" constraint, any vector register with AVX-512's: the registers of "x" are among them (Highway).
+edit.call("extasm.c", [
+  ["      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", "      case 'v':\n      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", 1]])
 RB
 # 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
 ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"
