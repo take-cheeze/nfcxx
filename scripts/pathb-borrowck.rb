@@ -2724,9 +2724,16 @@ class SlotKeys
   def initialize
     @bytes = []
     @pointers = []
-    @storage = {}
+    @initialized = []
+    @uninitialized = []
+    @dead = []
+    @storage = {'initialized' => @initialized, 'uninitialized' => @uninitialized, 'dead' => @dead}
     @names = {}
   end
+
+  INITIALIZED = ['initialized'].freeze
+  UNINITIALIZED = ['uninitialized'].freeze
+  DEAD = ['dead'].freeze
 
   def byte(slot, off)
     return "byte:#{slot}:#{off}" if off < 0 || off >= MAX_SLOT
@@ -2750,8 +2757,9 @@ class SlotKeys
 
   # The state of all the bytes of the slot, where their record ENTRIES is one that storage gave, or nil.
   def whole(slot, entries)
-    @storage.each { |status, list| return LocalLifetime::STORAGE_STATUS[status] if entries.equal?(list[slot]) }
-    nil
+    return INITIALIZED if entries.equal?(@initialized[slot])
+    return UNINITIALIZED if entries.equal?(@uninitialized[slot])
+    entries.equal?(@dead[slot]) ? DEAD : nil
   end
 
   # The bytes of a slot of SIZE bytes, REQUIRED initialized and the others not.
@@ -4660,7 +4668,8 @@ class LocalLifetime
     old.map { |s| s == 'dead' ? s : to }.uniq.sort
   end
 
-  STORAGE_STATUS = %w[dead uninitialized initialized dropped].to_h { |s| [s, [s].freeze] }.freeze
+  STORAGE_STATUS = {'dead' => SlotKeys::DEAD, 'uninitialized' => SlotKeys::UNINITIALIZED, 'initialized' => SlotKeys::INITIALIZED,
+                    'dropped' => ['dropped'].freeze}.freeze
 
   def set_storage(root, status, state)
     slot, size = @slot_info[root]
@@ -9063,6 +9072,8 @@ class LocalLifetime
     when 'condition', 'eval', 'nonnull'
       value(x[1], state)
       state
+    when 'drop-live', 'drop-state', 'drop-state-if-live', 'drop-vacant', 'drop-maybe'
+      drop_event(x, state)
     else
       transfer_form(x, state)
     end
@@ -9075,8 +9086,6 @@ class LocalLifetime
       check_eh_stack(state)
       check_contract_exit(state) if @summary
       check_pending_drops(state)
-    when 'drop-live', 'drop-state', 'drop-state-if-live', 'drop-vacant', 'drop-maybe'
-      return drop_event(x, state)
     when 'variant-is'
       return variant_is(x, state)
     when 'assume-flag'
