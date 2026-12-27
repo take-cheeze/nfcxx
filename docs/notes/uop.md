@@ -122,10 +122,17 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
   rounding of `QuantizeLinear` is built from integer operations, not a libm `round`, so `render_hexagon` takes it. All four are
   checked against values worked out by hand and loops (`tests/uop/test_nn.cpp`), in onnxruntime (`onnx_check.py`, and models made by
   the onnx package in `tests/uop/test_onnx.cpp`), on the C back end bit for bit and on the Hexagon script (`tests/uop/test_hexagon.cpp`).
-  **Not supported:** uint8 (nfcuop has no uint8 dtype: a uint8 tensor, and a `QuantizeLinear` without a zero point, whose output is
-  uint8, are refused with an error naming the type; a UInt8 dtype is the follow-up that would take onnxruntime's default asymmetric
-  activations), an int32 `x` for `QuantizeLinear`, the attributes of opsets 19 and 21 (`saturate`, `block_size`, `output_dtype`),
-  N-D zero points, `DynamicQuantizeLinear` (uint8) and the `com.microsoft` quantized operators.
+  **uint8**, onnxruntime's default asymmetric activations: nfcuop has no such dtype, so the reader takes a uint8 constant, or what a
+  `QuantizeLinear` with a uint8 zero point puts out, as int8 of the values less by 128, zero points included, which dequantizes to the
+  same reals. Only quantization and moving the elements (`Reshape`, `Transpose`, ...) may read one.
+  **The QOperator format**: `QLinearConv` (per tensor or per kernel weights) and the `com.microsoft` `QLinearAdd`,
+  `QLinearAveragePool`, `QLinearGlobalAveragePool`, `QGemm` (alpha 1) and `QLinearSoftmax`, which are nodes of no domain in the hir and
+  go back into `com.microsoft` in `to_onnx`; and `MaxPool` of int8. `tests/uop/onnx_import_gen.py` compares each with onnxruntime, in
+  int8 and uint8. The reader also takes opsets 11 and 12 for graphs of operators that mean the same from 13 on, and turns `auto_pad`
+  into the pads it means.
+  **Not supported:** other uses of uint8, a uint8 input or output of the graph, and a `QuantizeLinear` without a zero point (its output is
+  uint8), all refused with an error naming the type; an int32 `x` for `QuantizeLinear`, the attributes of opsets 19 and 21 (`saturate`, `block_size`, `output_dtype`),
+  N-D zero points, `DynamicQuantizeLinear` (uint8) and the other `com.microsoft` operators.
 
 ## The numpy-like API (`nfcuop_np.hpp`)
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env ruby
 # ONNX to the NVDLA-style module (prototype, docs/notes/veryl-nvdla.md): a network of int8 or uint8 layers, as onnxruntime's
 # quantizer writes them in either format, becomes the layers of tests/veryl/nvdla/driver.h. Anything else is refused (exit 3).
-#   scripts/onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR
+#   scripts/onnx-nvdla.rb [--kernels=1|2|4] [--reader=uop|own] MODEL.onnx OUTDIR
+# The model is read by uop's importer (lib/uop, built into build/onnx2hir with the host's g++ on first use), as the rest of uop reads it. One that
+# it does not take, such as with QLinear* operators, is read by the reader of scripts/uopgen/targets and that is said. --reader takes only one.
 # Layers: Conv (also depthwise), Gemm and MatMul by constants, MaxPool, AveragePool, GlobalAveragePool and Add, each with what follows of adding a
 # constant, Relu and Clip; as QLinear* or between DequantizeLinear and QuantizeLinear. Flatten and Reshape to a vector are free. A
 # Softmax or ArgMax at the end is left to the CPU.
@@ -14,6 +16,7 @@
 # With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
 require_relative "uopgen/targets/onnx_graph"
+require_relative "uopgen/targets/onnx_hir"
 O = UopGen::OnnxModel
 OG = UopGen::OnnxGraph
 
@@ -23,10 +26,16 @@ def refuse(why)
 end
 
 kernels = 4
-args = ARGV.reject { |arg| arg =~ /\A--kernels=([124])\z/ && (kernels = $1.to_i) }
-abort "usage: onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
+reader = nil
+args = ARGV.reject { |arg| (arg =~ /\A--kernels=([124])\z/ && (kernels = $1.to_i)) || (arg =~ /\A--reader=(uop|own)\z/ && (reader = $1)) }
+abort "usage: onnx-nvdla.rb [--kernels=1|2|4] [--reader=uop|own] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
 model_path, outdir = args
-graph = O.load(model_path).graph
+graph, why = UopGen::OnnxHir.load(model_path) unless reader == "own"
+if graph.nil?
+  refuse why if reader == "uop"
+  puts "read without uop's importer: #{why}" if why
+  graph = O.load(model_path).graph
+end
 CONSTANTS = OG::Constants.new(graph)
 
 # What the shared reader does not take, as a refusal.
@@ -395,9 +404,11 @@ layers.each_with_index do |l, i|
 
   atoms, columns = 1, l.kw
   pixels = 8 / l.c if image
+  two = false
   slide = kernels == 4 && l.depthwise && !l.max && !l.other && l.kw == 3 && l.kh == 3 # driver.h's
   if image then atoms, columns = (l.kw + pixels - 1) / pixels, 1
-  elsif slide then columns = 1
+  elsif slide then columns = 1 # and driver.h's `two`, behind a layer of 1x1, as these two are computed in turns
+    two = l.sy == 1 && l.from[0] && (before = layers[numbers_of[l.from[0]] - 1]) && !before.weight.nil? && !before.depthwise && before.kw == 1 && before.kh == 1
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
@@ -410,11 +421,11 @@ layers.each_with_index do |l, i|
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
   small = kernels == 4 && !one && !l.other && !l.depthwise && l.weight.all? { |v| v.between?(-8, 7) }
   any_small ||= small
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one, small]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one, small, two ? true : false]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
-      (l.other ? 2 : l.kh).times do |r|
+      (l.other ? 2 : two ? 4 : l.kh).times do |r|
         columns.times do |s|
           in_group = [8, rounded - group].min
           # driver.h's slots: of a row of 64 bytes, without wide the first 4 are used
@@ -423,13 +434,15 @@ layers.each_with_index do |l, i|
             8.times do |b| # driver.h's weight_at
               k = kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
               next bytes << 0 if k < 0
-              column, channel, there = if wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
+              row = two ? r - b / 4 : r
+              column, channel, there = if two then [2 - b % 4, 0, b % 4 < 3 && row.between?(0, 2)]
+                                       elsif wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
                                        elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]
                                        end
               there &&= column >= 0 && k < l.k
-              bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + r) * l.kw + column])
+              bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + row) * l.kw + column])
             end
           end
         end

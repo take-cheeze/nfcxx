@@ -79,10 +79,10 @@ else:
     refuses = wishbone.Interface(data_width=32, address_width=32, addressing="word") # LiteX acknowledges where there is nothing
     soc.comb += refuses.err.eq(refuses.cyc & refuses.stb)
     soc.bus.add_slave("refuses", refuses, SoCRegion(origin=0x50000000, size=0x1000, cached=False))
-if variant == "lite":
+for name in {"lite": ["cpu_bus1"], "minimal": ["cpu_bus0", "cpu_bus1"]}.get(variant, []):
     # Without a data cache the bus's answer goes through the CPU to its next fetch in the same cycle, 17 to 19 ns with the bus's grant and
-    # decoder before it. Here it is a cycle later, from registers.
-    cpu, slow = soc.bus.masters["cpu_bus1"], wishbone.Interface(data_width=32, address_width=32, addressing="word")
+    # decoder before it. Here it is a cycle later, from registers. The minimal CPU has no cache for its instructions either, whose bus is the first.
+    cpu, slow = soc.bus.masters[name], wishbone.Interface(data_width=32, address_width=32, addressing="word")
     answered = Signal()
     soc.comb += [getattr(slow, n).eq(getattr(cpu, n)) for n in ("adr", "dat_w", "sel", "we", "cti", "bte")]
     soc.comb += [slow.cyc.eq(cpu.cyc & ~answered), slow.stb.eq(cpu.stb & ~answered), answered.eq(cpu.ack | cpu.err)]
@@ -90,7 +90,7 @@ if variant == "lite":
         cpu.ack.eq(slow.cyc & slow.stb & slow.ack), cpu.err.eq(slow.cyc & slow.stb & slow.err),
         If(slow.ack, cpu.dat_r.eq(slow.dat_r)),
     ]
-    soc.bus.masters["cpu_bus1"] = slow
+    soc.bus.masters[name] = slow
 added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
 window, overlap = {"conv": "feature"}, {"conv": "out", "chain": "out"}
 into = {"conv": "feature"} if os.environ.get("CONV") == "4" else {} # a write of the others is less than a word
