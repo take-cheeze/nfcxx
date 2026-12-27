@@ -254,7 +254,12 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
   }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
-    const std::string ns = macro_value(buf.text, "LIBC_NAMESPACE");
+    /* Cached: this runs once per call in the file. */
+    static std::string seen, ns;
+    if (seen != buf.path) {
+      seen = buf.path;
+      ns = macro_value(buf.text, "LIBC_NAMESPACE");
+    }
     if (!ns.empty()) {
       size_t b = at;
       while (b > 0 && (ident_char(buf.text[b - 1]) || buf.text[b - 1] == ':')) --b;
