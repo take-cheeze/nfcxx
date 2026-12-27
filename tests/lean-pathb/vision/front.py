@@ -82,8 +82,15 @@ def by_code(model, images, threads=None):
     """Compiled for one of BUILDS and run on 2 to 5 threads, which the size chooses."""
     threads = threads or sum(i.size for i in images) // 7 % 4 + 2
     how = list(BUILDS)[sum(i.size for i in images) % len(BUILDS)] if os.uname().machine == "x86_64" else "this machine"
-    got = vision_host.load(model, threads, BUILDS[how])(*images)
-    return list(got) if isinstance(got, tuple) else [got]
+    f = vision_host.load(model, threads, BUILDS[how])
+    got = f(*images)
+    got = list(got) if isinstance(got, tuple) else [got]
+    if "#ifdef __EDG__\n  for (" in f.source:  # the rows that are written another way for nfcc, by the same compiler
+        edg = vision_host.load(model, threads, [*(BUILDS.get(how) or vision_host.FLAGS), "-D__EDG__"])(*images)
+        for i, e in enumerate(edg if isinstance(edg, tuple) else [edg]):
+            if not np.array_equal(e, got[i]):
+                got[i] = e  # which then differs from what is wanted
+    return got
 
 
 def same(got, want):

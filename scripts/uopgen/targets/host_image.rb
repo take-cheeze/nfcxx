@@ -1584,7 +1584,7 @@ module UopGen
           @got = nil
         end
         @words = false
-        args, place = yield("k", "at + k")
+        args, place = yield("k", "(at + k)") # in parentheses: an index may be 33 - x, or 2 * x
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
         names.each_with_index { |g, n| out << "    int32_t o#{n}[256];\n    #{g.type} u#{n}[256];" }
@@ -1670,7 +1670,7 @@ module UopGen
         @got = nil
         value = types.each_with_index.map { |t, n| "#{t} g#{n}" }
         @helpers << "static inline __attribute__((always_inline)) #{s.type} h#{id}_0(#{(params + value).join(", ")}) { return (#{s.type})#{result}; }"
-        args, place = yield("k", "at + k")
+        args, place = yield("k", "(at + k)") # in parentheses: an index may be 33 - x, or 2 * x
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
         types.each_with_index { |t, n| out << "    #{t} u#{n}[256];" }
