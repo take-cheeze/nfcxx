@@ -5,7 +5,8 @@
 # Lines that are empty or start with # are skipped. Commands must not share build outputs: run the shared setup serially first.
 # Each PASS/FAIL line carries the command's wall time. A command may also leave a short summary for the job log, passed or
 # not: it writes it to the file $RUN_PARALLEL_SUMMARY (its own, one per command; run_worlds.rb writes its per-world timings
-# there), and the summary is printed under the command's PASS/FAIL line.
+# there), and the summary is printed under the command's PASS/FAIL line. So are the lines of a passed command's log that start with
+# SKIP: what a suite left out must be seen.
 set -u
 jobs=${JOBS:-$(nproc 2>/dev/null || echo 2)}
 dir=$(mktemp -d)
@@ -33,7 +34,9 @@ seq 1 "$count" | xargs -P "$jobs" -I{} bash -c '
   fi
   # the status line and the summary in one write, so another command'"'"'s line cannot land inside them
   summary=$(cat "$RUN_PARALLEL_SUMMARY" 2>/dev/null)
-  printf "%s\n%s" "$head" "${summary:+$summary$'"'"'\n'"'"'}"
+  skips=
+  [ "$rc" != 0 ] || skips=$(grep -aiE "^ *(\[[^]]*\] *)?skip\b" "$log" | head -n 40)
+  printf "%s\n%s%s" "$head" "${summary:+$summary$'"'"'\n'"'"'}" "${skips:+$skips$'"'"'\n'"'"'}"
   [ "$rc" = 0 ] || { cat "$log"; exit 1; }
 '
 status=$?

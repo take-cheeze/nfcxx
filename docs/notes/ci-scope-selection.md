@@ -122,10 +122,9 @@ one, every suite but MMTk's to run in a host leg, and the value layouts, GC stre
 lowered in host legs.
 
 The value 8 suites are three legs (reader and runtime; lowering, GC stress, C and nfcast-rb; native programs, native
-gems and CRuby extensions) and the value 4 and 16 suites two (runtime; lowering), so the slowest leg is a runtime suite
-of about 20 minutes: that suite is bound by one test binary (the native gem test under forced collection with
-`MRBBC_RC`), which more legs would not shorten. A pull request inside the cross filter has 8 legs, as before (three of them
-short), one outside it has 5, and a push to main has 11.
+gems and CRuby extensions). The runtime suites of values 4 and 16 run beside value 8's in the first of them: each ends in one
+test binary on one core (the native gem test under forced collection with `MRBBC_RC`), which more legs would not shorten.
+The lowering suites of values 4 and 16 are a leg.
 
 ## Where a job's minutes go
 
@@ -146,3 +145,21 @@ queue. A run of all suites took about 680 of them (December 2026), and these par
 - **`mrbbc_prelude.rb`** is 218 programs in two value layouts, each a build of the whole prelude (about 8 s, 3 of them the native QBE
   emitter). Its 47 minutes beside the other tests of `mrbc-rb` set the length of the whole run, whatever the order, so it has a leg of its
   own. `--prune-uncalled` does not help, as the prelude makes Symbols at run time.
+
+## Short suites share a leg
+
+A pull request that touches the compiler started 41 jobs, and the runners took about 40 at a time for all of the pull requests:
+jobs waited up to 87 minutes for one. A job's setup is only about a minute of that (checkout with submodules is 40 s of it), so
+one more suite in a leg saves little if it runs after the others. But most of the short C++ suites run on one core of four, so
+they run side by side in one leg (`run_parallel.sh`, which prints each suite's time, and the `SKIP` lines of those that pass):
+
+- The short C++ suites were four legs of 22 minutes in all; the longest of them, `tests/pathb-egraph`, also shares its files
+  between processes now (260 s to 118 s with three, the same totals).
+- `tests/uop/run.sh` and `run_poly.sh` were three legs of 13 minutes. The programs of `run.sh` stay in one run of it: two runs would
+  build the library objects in the same directory at once.
+- A suite may join when it works in a temporary directory, and what it builds on first use is renamed into place or locked. The
+  profiler's tests share `build/prof` and some measure the machine, so they run alone at the end.
+- The long legs (`mrbc-rb`, Path B stage 3) stay as they are: one more suite there would lengthen the whole run.
+
+Do not test `matrix.name` in a step's `if:`. The step that restores Chromium for the SYCL leg did, and has not run since the leg
+was renamed; it tests the entry's `playwright` key now, and `tests/ci/scope_check.rb` refuses the other form.

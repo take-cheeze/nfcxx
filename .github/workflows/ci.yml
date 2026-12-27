@@ -362,15 +362,6 @@ jobs:
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
 
-      - name: Restore Playwright Chromium cache
-        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.local/share/pw
-          key: playwright-chromium-${{ runner.os }}-v2
-
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
 
@@ -895,6 +886,7 @@ jobs:
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
             run: NFCXX_PATHB_TIMEOUT=900 SAFEPTR_SWEEP=1 tests/safeptr/run.sh
           - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V), and uop WGSL
+            playwright: true   # restores Chromium and the module that drives it
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
@@ -943,7 +935,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       - name: Restore Playwright Chromium cache
-        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
+        if: matrix.playwright
         uses: actions/cache@v6
         with:
           path: |
