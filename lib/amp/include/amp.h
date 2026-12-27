@@ -59,7 +59,9 @@ enum queuing_mode { queuing_mode_immediate, queuing_mode_automatic };
 namespace details {
 // the operators index and extent share; D is the derived class
 template <class D, int N> struct vec_base {
-  int v[N] = {};
+  int v[N];
+  // a loop, not `= {}`: that reaches the device IR as a zero-filled static object, which the Vulkan emitter refuses
+  vec_base() { for (int d = 0; d < N; d++) v[d] = 0; }
   int operator[](int i) const { return v[i]; }
   int &operator[](int i) { return v[i]; }
   D &self() { return *static_cast<D *>(this); }
@@ -487,6 +489,27 @@ template <class T, int N> class array_view {
     return r;
   }
 
+  // the same data as elements of another type; a view of rank 1
+  template <class V> array_view<V, 1> reinterpret_as() const {
+    static_assert(N == 1, "reinterpret_as needs a view of rank 1");
+    static_assert(sizeof(V) % sizeof(int) == 0 && sizeof(T) % sizeof(int) == 0, "reinterpret_as needs types of int-sized parts");
+    static_assert(std::is_const<V>::value || !std::is_const<T>::value, "reinterpret_as cannot drop const");
+    const size_t first = (size_t)base_ * sizeof(T), bytes = (size_t)extent.size() * sizeof(T);
+#ifndef __NFCXX_SYCL_DEVICE__
+    if (first % sizeof(V) || bytes % sizeof(V)) fail("amp: reinterpret_as does not divide the data into whole elements");
+#endif
+    typedef std::remove_const_t<V> W;
+    array_view<V, 1> r{details::tag()};
+    r.src_ = src_;
+    r.dev_ = reinterpret_cast<W *>(const_cast<U *>(dev_));
+    r.host_ = reinterpret_cast<W *>(const_cast<U *>(host_));
+    r.base_ = (int)(first / sizeof(V));
+    r.extent = ::Concurrency::extent<1>((int)(bytes / sizeof(V)));
+    r.stride_[0] = 1;
+    r.retain();
+    return r;
+  }
+
   T *data() const {
     static_assert(N == 1, "data() needs a view of rank 1");
     return &at(0);
@@ -647,6 +670,7 @@ template <class T, int N> class array {
   array_view<T, N> section(const index_t &origin, const extent_t &e) { return view_.section(origin, e); }
   array_view<T, N> section(const extent_t &e) { return view_.section(e); }
   template <int K> array_view<T, K> view_as(const ::Concurrency::extent<K> &e) { return view_.view_as(e); }
+  template <class V> array_view<V, 1> reinterpret_as() { return view_.template reinterpret_as<V>(); }
   T *data() { return view_.data(); }
   const T *data() const { return view_.data(); }
   operator std::vector<T>() const {
@@ -706,6 +730,12 @@ template <class T, int N> void copy(const array<T, N> &src, array<T, N> &dest) {
 template <class S, class T, int N> void copy(const array_view<S, N> &src, array<T, N> &dest) { copy(src, array_view<T, N>(dest)); }
 template <class T, class D, int N> void copy(const array<T, N> &src, const array_view<D, N> &dest) {
   copy(array_view<const T, N>(src), dest);
+}
+
+// every copy is done when it returns
+template <class... A> completion_future copy_async(A &&...a) {
+  copy(static_cast<A &&>(a)...);
+  return completion_future();
 }
 
 // ------------------------------------------------------------------------------------------------ parallel_for_each

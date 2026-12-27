@@ -68,6 +68,15 @@ int main() {
   pv.b.synchronize();
   CHECK(pb[31] == 42);
 
+  // reinterpret_as: the bits of floats seen by a kernel as unsigned
+  std::vector<float> fl(8, 1.0f), back(8);
+  array_view<float, 1> flv(8, fl);
+  array_view<unsigned, 1> bits = flv.section(4, 4).reinterpret_as<unsigned>();
+  CHECK(bits.extent[0] == 4);
+  parallel_for_each(bits.extent, [=](index<1> i) restrict(amp) { bits[i] += 0x00800000u; });
+  copy_async(flv, back.begin()).get();
+  CHECK(back[3] == 1.0f && back[4] == 2.0f && back[7] == 2.0f);
+
   std::printf(bad ? "views FAIL %d\n" : "views ok\n", bad);
   return bad != 0;
 }
