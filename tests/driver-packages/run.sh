@@ -17,6 +17,8 @@ names() {
     diff <(LC_ALL=C comm -13 "$tmp/names" names.txt) /dev/null
 }
 [ "$(uname -s)" = Linux ] && check "symbol names are gcc's (class values, names outside ASCII, the C locale)" names
+raw_import() { "$cxx" -std=c++20 raw_import.cpp -o "$tmp/ri" && "$tmp/ri"; }
+check "lines in raw strings that look like imports" raw_import
 frontend() { local v; for v in 17 20 23; do "$cxx" -std=c++$v frontend.cpp -o "$tmp/f" && "$tmp/f" || { echo "c++$v"; return 1; }; done; }
 check "operator! in templates, visitors of lambdas, explicit conversions to aggregates" frontend
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }

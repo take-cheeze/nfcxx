@@ -25451,6 +25451,11 @@ void mrbbc_attr_value(MV *dst, const MV *argv, long argc, int kind) {
   MV r[2];
   MrbbcGCFrame frame;
   long i;
+  /* (15 arguments are the one Array that mrbc packs more than 14 into: its items are the names) */
+  if (argc == 15 && tag_of(&argv[1]) == MRBBC_ARY) {
+    argc = (long)ary_of(&argv[1])->len;
+    argv = ary_of(&argv[1])->items - 1;
+  }
   mrbbc_gc_enter(&frame, r, 2);
   mrbbc_ary_new(&r[0], 0);
   for (i = 1; i <= argc; i++) {
