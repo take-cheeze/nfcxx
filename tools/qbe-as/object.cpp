@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
-#include <stddef.h>
 #include <cstring>
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v) {
@@ -493,7 +493,7 @@ static void convert(Asm &as, Section &s) {
 	size_t fix = 0;
 	std::vector<size_t> wide; // the branches that may need a relocation
 	auto copy = [&](uint64_t to) {
-		out.insert(out.end(), s.data.begin() + (ptrdiff_t)done, s.data.begin() + (ptrdiff_t)to);
+		out.insert(out.end(), s.data.begin() + (std::ptrdiff_t)done, s.data.begin() + (std::ptrdiff_t)to);
 		done = to;
 	};
 	for (size_t i = 0; i < s.frags.size(); i++) {

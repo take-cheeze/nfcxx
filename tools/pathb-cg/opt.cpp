@@ -2990,30 +2990,14 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     if (end > 0 && (f.tmp[end].blk < 0 || !dom(f.tmp[end].blk, pre))) continue;
     if (!profitable(opt, {2, 4, f.blk[h].depth})) continue;
 
-    // The compare goes with H: a second reader of it (a branch after the loop on the same test) would read nothing.
-    bool unsafe_use = false;
-    for (int32_t bi : f.order) {
-      if (bi == h) continue;
-      const Blk &b = f.blk[bi];
-      if (b.jarg == hc.to) unsafe_use = true;
-      for (const Phi &ep : b.phi)
-        for (Ref r : ep.arg)
-          if (r == hc.to) unsafe_use = true;
-      for (const Ins &i : b.ins) {
-        if (i.op == Nop) continue;
-        if (i.a == hc.to || i.b == hc.to || (i.op == Select && i.aux == hc.to)) unsafe_use = true;
-        if (i.op == Call) {
-          const CallInfo &ci = f.calls[i.aux];
-          if (ci.env == hc.to) unsafe_use = true;
-          for (const Arg &a : ci.args) if (a.r == hc.to) unsafe_use = true;
-        }
-      }
-    }
-    if (unsafe_use) continue;
+    // The comparison goes with H's test: nothing else may read it (behind the loop, a test of the same pointer is the same value).
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
 
     // Ensure every use of H's phis outside the loop is dominated by exit_blk
     // (if the loop also has an early-break exit that merges with exit_blk, moving
     // H's phis to first_body would break dominance at the merge block).
+    bool unsafe_use = false;
     for (const Phi &qp : f.blk[h].phi) {
       for (int32_t bi : f.order) {
         if (bi == h) continue;
