@@ -114,26 +114,30 @@ are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 an
 Frames with alpha (also gbrap and yuva420p, yuva422p, yuva444p) are converted where ffmpeg does the same as without alpha: not scaled, and not between RGB and YUV that both have alpha. Filters:
 those of the table below, and the output's `-s`, `-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
 scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, by
-which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), and which rows `bwdif` makes without the
-frames around it at the ends of a video, in which builds differ. The model does
+which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), which rows `bwdif` makes without the
+frames around it at the ends of a video, and two things about `geq` (below), in which builds differ. The model does
 not see a file's metadata: a rotation, or a mark that the frames have the full range or another matrix than BT.601 (say so in `scale`).
 
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
-| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur`, and `erosion` and `dilation` with thresholds |
+| sizes and formats | `scale scale2ref format noformat null copy fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
+| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
-| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d pseudocolor monochrome` |
-| alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold lumakey hsvkey hsvhold despill` |
+| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
+| alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold chromakey lumakey hsvkey hsvhold despill` |
+| warps | `rotate shear perspective lenscorrection displace` |
+| wavelets | `vaguedenoiser owdenoise` |
+| pictures of a sphere | `v360` |
+| an expression for each pixel | `geq` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo stereo3d` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 
-That is 129 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 43%, on 17 of its pixel
+That is 152 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 50%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
+`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
@@ -141,9 +145,15 @@ odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on the time (`fade`) or on
-what the filter made before (`hqdn3d`, `lagfun`, `estdif`), modes that choose by looking at the picture (`phase=A`), `overlay` with alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `chromakey`.
+what the filter made before (`hqdn3d`, `lagfun`, `estdif`), modes that choose by looking at the picture (`phase=A`), `overlay` with alpha, recursive float filters (`gblur`), and `deblock`: where one
+row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
+`chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 Also refused: `stereo3d` to or from alternating frames, to `hdmi`, and from rows to a checkerboard (it reads below the frame); `delogo` with
 pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yaepblur` with sums above 32 bits; `lut3d` files other than `.cube`.
+`rotate`, `vignette`, `perspective` and `geq` take expressions of the size, not of the time; `vignette` needs `dither=0`, whose default goes on from frame to
+frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame, `guided` with a radius above 6 (the
+floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
+`nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`.
 Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
@@ -163,6 +173,62 @@ shared machine). Filters that ffmpeg has only in C gain most; against its hand-w
 | `monochrome` | 19.1 | 2.0 | `xbr=2`, bgr0 | 215.8 | 52.1 |
 | `chromanr` | 121.5 | 27.3 | `hqx=2`, bgra | 147.0 | 29.4 |
 | `yaepblur` | 43.9 | 7.0 | `epx=2`, rgba | 7.5 | 10.2 |
+
+Warps and the filters that came with them, ms for a 1080p frame (yuv420p unless said), against a stock ffmpeg 6.1.1. One run on a shared machine:
+
+| filter | here, 1 thread | 4 | ffmpeg, 1 thread | 4 |
+|---|---|---|---|---|
+| `rotate=.1` | 5.4 | 1.4 | 20.4 | 6.5 |
+| `shear=.1:.1` | 6.1 | 1.4 | 33.0 | 10.2 |
+| `perspective=50:30:W-70:40:20:H-30:W-40:H` | 6.4 | 2.1 | 11.2 | 4.3 |
+| `lenscorrection=k1=-.2:k2=.1` | 3.7 | 0.92 | 5.0 | 1.8 |
+| `vignette=dither=0` | 0.82 | 0.25 | 6.3 | 5.5 |
+| `deband` | 2.9 | 0.73 | 14.6 | 6.3 |
+| `gradfun` | 2.4 | 0.65 | 1.4 | 1.2 |
+| `guided` | 17.4 | 5.1 | 449.6 | 153.4 |
+| `noise=alls=20` | 0.53 | 0.16 | 0.45 | 0.20 |
+| `chromakey=green:.2:.1`, yuva420p | 5.6 | 1.5 | 56.4 | 17.1 |
+| `geq='p(X,Y)*0.7+20'`, gray | 0.22 | 0.05 | 55.5 | 16.2 |
+| `geq='p(X+9*sin(Y/20),Y)'`, gray | 2.9 | 0.72 | 99.2 | 27.8 |
+| `colorspace=all=bt2020:iall=bt709` | 7.8 | 2.0 | 9.3 | 3.6 |
+| `displace` | 0.92 | 0.23 | 4.9 | 1.4 |
+| `geq='p(X,Y)*(1-hypot(X-W/2,Y-H/2)/W)'` | 2.1 | 0.54 | 189.1 | 50.1 |
+
+`gradfun` is slower than ffmpeg on one thread: ffmpeg keeps running sums, and its last step is hand-written SIMD.
+
+Filters that take noise away, and `v360`, measured the same way (`owdenoise` and `nlmeans` on fewer frames):
+
+| filter, yuv420p | here, 1 thread | 4 | ffmpeg, 1 thread | 4 |
+|---|---|---|---|---|
+| `bitplanenoise=1:1` | 0.75 | 0.21 | 7.5 | 7.5 |
+| `pp7=8` | 19 | 8.2 | 58 | 58 |
+| `vaguedenoiser` | 30.1 | 8.56 | 85.8 | 85.6 |
+| `owdenoise` | 391 | 190 | 2248 | 2249 |
+| `nlmeans=r=5` | 113 | 56.3 | 216 | 152 |
+| `nlmeans` | 1802 | 779 | 1882 | 1822 |
+| `v360=e:flat:w=1920:h=1080` | 9.16 | 4.4 | 43 | 14.6 |
+| `v360=c3x2:e:cubic` | 54.1 | 14.9 | 158 | 52.9 |
+
+On four threads `owdenoise` and `nlmeans` gain only a factor of two; why has not been looked into.
+
+### Pictures of a sphere
+
+For `v360` nothing about the place of a pixel depends on the picture, so `vision_filters_360.py` works it all out while the model is made: from the pixel of the result to a
+direction, turned, and to a place in the input, in float32 and with the C library's functions, in the order of `vf_v360.c`. The model has a plane of places and two planes of
+fractions; the weights of the kernel are computed from the fractions as the picture is made. Where the 4 x 4 pixels are no block of the picture (at its edges, over a pole, from one face of a cube to the next), they
+are put together as blocks below the picture, so that all pixels are read alike. The model is large (25 MB for a 1080p gray frame to a flat view).
+
+There are 12 of ffmpeg's projections, each as input and as output: `e he c3x2 c6x1 c1x6 flat sg fisheye dfisheye cylindrical mercator ball`, and the kernels `near line lagrange9 cubic sp16`. The others are refused by name,
+as are `alpha_mask` and `out_stereo`: 6.1.1 never writes the second picture of a stereoscopic result, so its pixels are whatever was in memory. With `in_stereo` it reads the first picture alone, and so does the model.
+
+### An expression for each pixel
+
+`geq` is a small compiler (`vision_filters_geq.py`). What the expression makes of the place alone (`hypot(X-W/2,Y-H/2)`) is worked out while the model is
+made, with the C library's own functions, and is a plane of numbers in the model; what it makes of one pixel is a table of 256; the rest is arithmetic
+on doubles, which rounds as in C. So a function that does not (`sin`, `pow`) may have the place or one pixel in it, and not both, or two pixels: that is
+refused, as are a division by what may be 0, sums over the frame, `st`, `random`, `T` and `N`. Pixels are read at places that are known, or computed from pixels.
+Three things that ffmpeg 6.1.1 does are kept: `alpha_expr` that is not given is 0, not 255 as documented; a minus before `lerp`, `gauss` or `squish` is
+lost; and `p(X,Y)` in the last column or row is the pixel before it. A build without the last two (`--like`) is followed in them.
 
 ### Filters over time
 

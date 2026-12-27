@@ -4,11 +4,20 @@ Operators of the domain nfcxx.ffmpeg like those of scripts/vision_filters.py, wh
 depend on the pixels are worked out by scripts/vision_ffmpeg_key.py. All from the source of libavfilter 6.1.1; nothing here is
 proved: tests/lean-pathb/vision/front.py compares it with ffmpeg.
 """
+import ctypes
 import functools
 
 import numpy as np
 
 from vision_filters import _around, _clip, _distance, _overlay, _pad
+
+
+@functools.cache
+def libm(name, n=1, kind=np.float64):
+    """A function of the C library on Python's floats: numpy's own are not the same to the last bit."""
+    f, c = getattr(ctypes.CDLL("libm.so.6"), name), {np.float32: ctypes.c_float, np.float64: ctypes.c_double}[kind]
+    f.argtypes, f.restype = [c] * n, c
+    return f
 
 
 def _bit(g, op, a, b):
@@ -506,19 +515,19 @@ def _anaglyph(g, planes, a):
 
 # --- tables over three colours
 
-def _lut3d(g, planes, a):
+def _lut3d(g, planes, a, point=None):
     """R, G, B. at, part, step: for each value of each colour the number of the point before it, how far behind that it is, and what
-    the next point's number is more; tables: R, G and B of the points."""
+    the next point's number is more; points: R, G and B of them. point: in place of these, a function of a point's number."""
     at, part, step = (np.reshape(a[k], (3, 256)) for k in ("at", "part", "step"))
     here = [g.table(t.tolist(), v) for t, v in zip(at, planes)]
     first = functools.reduce(g.add, here)
-    tables = np.reshape(a["points"], (3, -1)).astype(np.float32)
+    if point is None:
+        tables = np.reshape(a["points"], (3, -1)).astype(np.float32)
+        tables = np.pad(tables, ((0, 0), (0, max(first.hi + sum(int(t.max()) for t in step) + 1 - tables.shape[1], 0))))  # as far as the sums may seem to go
 
-    tables = np.pad(tables, ((0, 0), (0, max(first.hi + sum(int(t.max()) for t in step) + 1 - tables.shape[1], 0))))  # as far as the sums may seem to go
-
-    def point(i):
-        i = g.clamp(i, 0, tables.shape[1] - 1)
-        return [g.real_table(t, i) for t in tables]
+        def point(i):
+            i = g.clamp(i, 0, tables.shape[1] - 1)
+            return [g.real_table(t, i) for t in tables]
     how = a["interp"]
     if how == "nearest":
         return [(c * np.float32(255)).byte() for c in point(first)]

@@ -1,19 +1,15 @@
 """ffmpeg filters for frames with alpha, for stereoscopic pictures, for pictures of few colours, and more
 (scripts/vision_ffmpeg_filters.py has the others): their options, as the operators of scripts/vision_filters_key.py."""
-import ctypes
-import functools
-
 import numpy as np
 
 from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _choice, _float, _floats, _int, _read_rows, _rgb, colour, evaluate, f32, one, whole
 from vision_ffmpeg_text import switch
+from vision_filters_key import libm
 
 
-@functools.cache
 def _libm(name, n=1):
-    """A function of the C library on arrays of float32: numpy's own are not the same to the last bit."""
-    f = getattr(ctypes.CDLL("libm.so.6"), name)
-    f.argtypes, f.restype = [ctypes.c_float] * n, ctypes.c_float
+    """A function of the C library on arrays of float32."""
+    f = libm(name, n, f32)
     return lambda *a: np.array([f(*map(float, v)) for v in zip(*map(np.ravel, a))], dtype=f32)
 
 
@@ -145,6 +141,7 @@ def _chromanr(f, o):
 
 def _yaepblur(f, o):
     r, planes, sigma = _int(o, "radius", 3, 0, 2 ** 31 - 1), _int(o, "planes", 1, 0, 15), _int(o, "sigma", 128, 1, 2 ** 31 - 1)
+    r = min(r, (min(f.w, f.h) + 1) // 2)
     if r > 80 or sigma > 2 ** 22:  # sums of squares, and sigma times a pixel, in 32 bits
         raise ValueError(f"yaepblur: a radius of {r} and a sigma of {sigma}")
     for p in range(len(f.sub)):
@@ -152,8 +149,12 @@ def _yaepblur(f, o):
             f.on([p], "yaepblur", radius=r, sigma=sigma)
 
 
+def interp3(o):
+    return _choice(o, "interp", "tetrahedral", {n: n for n in _INTERP3} | {str(i): n for i, n in enumerate(_INTERP3)})
+
+
 def _lut3d(f, o):
-    how = _choice(o, "interp", "tetrahedral", {n: n for n in _INTERP3} | {str(i): n for i, n in enumerate(_INTERP3)})
+    how = interp3(o)
     if "file" in o:
         points, scale = _read_rows(o["file"], "3D", 2, 65)
         n = round(len(points) ** (1 / 3))
@@ -162,13 +163,17 @@ def _lut3d(f, o):
         n, scale = 32, [f32(1)] * 3
         c = np.arange(n).astype(f32) * f32(1. / (n - 1))
         points = np.stack(np.meshgrid(c, c, c, indexing="ij"), -1)
+    f.on(_rgb(f), "lut3d", points=points.reshape(-1, 3).T.ravel().tolist(), **_between(n, scale, how, [n * n, n, 1]))
+
+
+def _between(n, scale, how, by):
+    """Between which of n points in each direction the 256 values are, for points that are numbered with the steps `by`."""
     top = f32(n - 1)
     v = np.arange(256).astype(f32) * (f32(1) / f32(255))
     x = np.stack([np.clip(v * (s * top), f32(0), top) for s in scale])
     at = np.trunc(x.astype(float) + (.5 if how == "nearest" else 0)).astype(int)
-    by = np.array([[n * n], [n], [1]])
-    f.on(_rgb(f), "lut3d", interp=how, at=(at * by).ravel().tolist(), part=(x - at.astype(f32)).ravel().tolist(), step=((np.minimum(at + 1, n - 1) - at) * by).ravel().tolist(),
-         points=points.reshape(-1, 3).T.ravel().tolist())
+    by = np.reshape(by, (3, 1))
+    return {"interp": how, "at": (at * by).ravel().tolist(), "part": (x - at.astype(f32)).ravel().tolist(), "step": ((np.minimum(at + 1, n - 1) - at) * by).ravel().tolist()}
 
 
 _INTERP3 = ("nearest", "trilinear", "tetrahedral", "pyramid", "prism")
