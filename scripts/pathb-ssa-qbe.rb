@@ -525,6 +525,9 @@ module Qbe
     init = g.find { |x| head(x) == "init" } or return nil
     size = int_lit(g[3])
     align = [int_lit(g[4]), 1].max
+    # x86-64 SysV ABI (3.1.2): align large global/static objects (>= 16 B, outside custom sections)
+    # to 16 bytes so vector loads/stores do not split cache lines.
+    align = [align, 16].max if size >= 16 && !Qbe.ptr32 && !sec
     items = []
     bits = {}   # byte offset -> the bits that the bit-field items put in that byte
     init[1..].each do |item|
@@ -662,14 +665,30 @@ module Qbe
       @abi = abi
       @link = link
       @name = Qbe.symbol(form[1].raw)
-      @ret = form.find { |x| head(x) == "ret" }
-      @params = form.find { |x| head(x) == "params" }.drop(1)
+      @ret = nil
+      @params = nil
+      @slots = []
+      @blocks = []
+      fi = 2
+      fn_len = form.size
+      while fi < fn_len
+        fx = form[fi]
+        fh = head(fx)
+        if fh == "bb"
+          @blocks << fx
+        elsif fh == "slot"
+          @slots << fx
+        elsif fh == "ret"
+          @ret ||= fx
+        elsif fh == "params"
+          @params ||= fx.drop(1)
+        end
+        fi += 1
+      end
       @sret = nil      # the AbiInfo of an aggregate result (the function returns its buffer, the C convention)
       @alias = {}      # a register that names another value: the sret parameter names the result buffer
       @tls_cache = {}  # a thread-local global (raw name) => the temporary that holds its address (hoist_tls)
       @empty_bufs = [] # the buffers of the empty by-value parameters (their registers name them)
-      @slots = form.select { |x| head(x) == "slot" }
-      @blocks = form.select { |x| head(x) == "bb" }
       @lines = []
       @zeroed = {}     # a local slot that a bit-field access reads before any store: zeroed (see zero_slot_once)
       @temps = 0
@@ -677,6 +696,8 @@ module Qbe
       @narrow_loads = {}
       @wide_loads = {}
       @params_set = {}
+      @param_cache = {}
+      @reg_cache = {}
       @f16_params = [] # the numbers of the _Float16 parameters (they arrive in an SSE register)
       @slot = {}
       @jumper = {}     # [target block, source block] => the emitted label whose jump reaches target
@@ -957,31 +978,53 @@ module Qbe
       return {} if Qbe.asan || Qbe.safe || !@facts.lifetimes
 
       index = {}
-      @slots.each_with_index { |s, i| index["$#{s[1].raw}"] = i }
-      return {} unless @blocks.any? { |b| b[2..].any? { |it| head(it) == "life-start" } }
+      @slots.each_with_index { |s, i| index[s[1].raw] = i }
+      has_life = false
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          if head(b[k]) == "life-start"
+            has_life = true
+            break
+          end
+          k += 1
+        end
+        break if has_life
+      end
+      return {} unless has_life
 
       by_num = {}
-      @blocks.each { |b| by_num[b[1].to_s] = b }
       succs = {}
-      @blocks.each { |b| succs[b[1].to_s] = block_successors(b[2..].last) }
       scope_in = {}
-      @blocks.each { |b| scope_in[b[1].to_s] = {} }
-      work = @blocks.map { |b| b[1].to_s }
+      work = []
       queued = {}
-      work.each { |n| queued[n] = true }
+      @blocks.each do |b|
+        bn = b[1].to_s
+        by_num[bn] = b
+        succs[bn] = block_successors(b[-1])
+        scope_in[bn] = {}
+        work << bn
+        queued[bn] = true
+      end
       until work.empty?
         n = work.shift
         queued[n] = false
         cur = scope_in[n].dup
-        by_num[n][2..].each { |it| scope_step(it, index, cur, nil, nil) }
+        blk = by_num[n]
+        k = 2
+        blen = blk.size
+        while k < blen
+          scope_step(blk[k], index, cur, nil, nil, nil)
+          k += 1
+        end
         succs[n].each do |s|
           next unless scope_in[s]
 
           grew = false
-          cur.each_key do |k|
-            next if scope_in[s][k]
+          cur.each_key do |k2|
+            next if scope_in[s][k2]
 
-            scope_in[s][k] = true
+            scope_in[s][k2] = true
             grew = true
           end
           next if !grew || queued[s]
@@ -994,9 +1037,15 @@ module Qbe
       rogue = {}
       @derived = derived_slots(index)
       return {} if @derived.nil?
+      tmp_out = []
       @blocks.each do |b|
         cur = scope_in[b[1].to_s].dup
-        b[2..].each { |it| scope_step(it, index, cur, conflict, rogue) }
+        k = 2
+        blen = b.size
+        while k < blen
+          scope_step(b[k], index, cur, conflict, rogue, tmp_out)
+          k += 1
+        end
       end
       share = {}
       members = {}   # representative => its members' indexes (itself included)
@@ -1018,11 +1067,19 @@ module Qbe
     # derived from a slot (derived_slots).
     def slots_named(x, index, out)
       if x.is_a?(Ref)
-        out << index["$#{x.raw}"] if x.sigil == "$" && index.key?("$#{x.raw}")
+        i = x.sigil == "$" ? index[x.raw] : nil
+        out << i if i
       elsif x.is_a?(String)
-        @derived[x].each { |i| out << i } if @derived && @derived.key?(x)
+        if @derived && (d = @derived[x])
+          out.concat(d)
+        end
       elsif x.is_a?(Array)
-        x.each { |y| slots_named(y, index, out) }
+        k = 0
+        n = x.size
+        while k < n
+          slots_named(x[k], index, out)
+          k += 1
+        end
       end
       out
     end
@@ -1031,7 +1088,7 @@ module Qbe
     # copy of those, and the pointer a call returns when it is given one): register => the indexes of the slots. A use of such a
     # register outside a slot's scope counts as naming the slot there, so a slot whose address is still in a register after its scope
     # has ended is not shared (the facts say where the language puts the end; the address may outlive it by a mistake of the facts).
-    DERIVING = %w[offset index bitcast addr select p2i i2p].freeze
+    DERIVING = { "offset" => true, "index" => true, "bitcast" => true, "addr" => true, "select" => true, "p2i" => true, "i2p" => true }.freeze
     DERIVED_LIMIT = 256
     DERIVED_WORK = 40
 
@@ -1039,14 +1096,31 @@ module Qbe
       derived = {}
       items = []
       users = {}   # register => the indexes of the items that read it
+      reads = []
       @blocks.each do |b|
-        b[2..].each do |it|
-          next unless head(it) == "let" || head(it) == "phi"
-
-          items << it
-          reads = []
-          collect_register_reads(it[3..], reads)
-          reads.each { |r| (users[r] ||= []) << (items.size - 1) }
+        k = 2
+        blen = b.size
+        while k < blen
+          it = b[k]
+          k += 1
+          h = head(it)
+          if h == "phi"
+            idx = items.size
+            items << it
+            reads.clear
+            collect_register_reads_from(it, 3, reads)
+            reads.each { |r| (users[r] ||= []) << idx }
+          elsif h == "let"
+            rv = it[3]
+            if rv.is_a?(Ref) || rv.is_a?(String) ||
+               (rv.is_a?(Array) && (DERIVING.key?(head(rv)) || (head(rv) == "call" && it[2].is_a?(Array) && head(it[2]) == "ptr")))
+              idx = items.size
+              items << it
+              reads.clear
+              collect_register_reads(rv, reads)
+              reads.each { |r| (users[r] ||= []) << idx }
+            end
+          end
         end
       end
       # A worklist, not passes over the whole function until nothing changes: an item is looked at again only when a register it
@@ -1061,7 +1135,12 @@ module Qbe
         it = items[k]
         src = []
         if head(it) == "phi"
-          it[3..].each { |_pred, v| slots_of_operand(v, index, derived, src) }
+          j = 3
+          n = it.size
+          while j < n
+            slots_of_operand(it[j][1], index, derived, src)
+            j += 1
+          end
         elsif it[3].is_a?(Array) && head(it[3]) == "call"
           slots_of_call(it, index, derived, src)
         else
@@ -1086,21 +1165,42 @@ module Qbe
     # The registers (strings) inside an item's operands.
     def collect_register_reads(x, out)
       if x.is_a?(String)
-        out << x
+        out << x if x.getbyte(0) == 37
       elsif x.is_a?(Array)
-        x.each { |y| collect_register_reads(y, out) }
+        k = 0
+        n = x.size
+        while k < n
+          collect_register_reads(x[k], out)
+          k += 1
+        end
+      end
+    end
+
+    def collect_register_reads_from(x, k, out)
+      n = x.size
+      while k < n
+        collect_register_reads(x[k], out)
+        k += 1
       end
     end
 
     # Adds to out the slots an operand or an address expression derives from.
     def slots_of_operand(v, index, derived, out)
       if v.is_a?(Ref)
-        i = v.sigil == "$" ? index["$#{v.raw}"] : nil
+        i = v.sigil == "$" ? index[v.raw] : nil
         out << i if i && !out.include?(i)
       elsif v.is_a?(String)
-        (derived[v] || []).each { |i| out << i unless out.include?(i) }
-      elsif v.is_a?(Array) && DERIVING.include?(head(v))
-        v.each { |y| slots_of_operand(y, index, derived, out) if y.is_a?(Ref) || y.is_a?(String) || y.is_a?(Array) }
+        if (d = derived[v])
+          d.each { |i| out << i unless out.include?(i) }
+        end
+      elsif v.is_a?(Array) && DERIVING.key?(head(v))
+        k = 1
+        n = v.size
+        while k < n
+          y = v[k]
+          slots_of_operand(y, index, derived, out) if y.is_a?(Ref) || y.is_a?(String) || y.is_a?(Array)
+          k += 1
+        end
       end
       out
     end
@@ -1109,16 +1209,22 @@ module Qbe
     def slots_of_call(it, index, derived, out)
       return out unless it[2].is_a?(Array) && head(it[2]) == "ptr"
 
-      it[3][3..].each { |a| slots_of_operand(a, index, derived, out) }
+      call = it[3]
+      k = 3
+      n = call.size
+      while k < n
+        slots_of_operand(call[k], index, derived, out)
+        k += 1
+      end
       out
     end
 
     # One statement of a block, run on the set `cur` of the slots in scope (indexes). With `conflict` and `rogue` (the last pass, on
     # the sets that the fixpoint found) it also records which slots overlap and which are named outside their scope.
-    def scope_step(it, index, cur, conflict, rogue)
+    def scope_step(it, index, cur, conflict, rogue, tmp_out)
       case head(it)
       when "life-start"
-        i = index[it[1].is_a?(Ref) ? "$#{it[1].raw}" : ""]
+        i = it[1].is_a?(Ref) ? index[it[1].raw] : nil
         return unless i
 
         if conflict
@@ -1132,12 +1238,14 @@ module Qbe
         end
         cur[i] = true
       when "life-end"
-        i = index[it[1].is_a?(Ref) ? "$#{it[1].raw}" : ""]
+        i = it[1].is_a?(Ref) ? index[it[1].raw] : nil
         cur.delete(i) if i
       else
         return unless rogue
 
-        slots_named(it, index, []).each { |i| rogue[i] = true unless cur[i] }
+        tmp_out.clear
+        slots_named(it, index, tmp_out)
+        tmp_out.each { |i| rogue[i] = true unless cur[i] }
       end
     end
 
@@ -1195,7 +1303,7 @@ module Qbe
       end
       order.each do |i|
         s = @slots[i]
-        @slot["$#{s[1].raw}"] = "%o#{@share[i] || i}"
+        @slot[s[1].raw] = "%o#{@share[i] || i}"
         next if @share.key?(i)   # a member of a group: its representative's object
 
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
@@ -1335,7 +1443,7 @@ end
       ref = item[1]
       return unless ref.is_a?(Ref) && ref.sigil == "$"
 
-      tmp = @slot["$#{ref.raw}"]
+      tmp = @slot[ref.raw]
       osz = tmp && @asan_osz[tmp]
       return unless osz
 
@@ -1411,7 +1519,7 @@ end
       rv = item[3]
       # An integer load can extend directly to a long. QBE also
       # accepts the low word of that long at any original word uses.
-      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::INT_W.include?(t)
+      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::CLASS[t] == "w"
         @narrow_loads[r] = true
       elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
         @wide_loads[rv[2]] = true
@@ -1612,7 +1720,7 @@ end
       end
     end
 
-    def reg(name) = "%v#{name[1..]}"
+    def reg(name) = @reg_cache[name] ||= "%v#{name.byteslice(1, name.bytesize - 1)}"
 
     # How often each SSA register (`%N`) appears in the function: a `let` names its register once, so 1 means unused.
     def reg_uses
@@ -2269,13 +2377,13 @@ if x.sigil == "&"
 end
         raise QbeUnsupported, "address #{x.raw}" unless x.sigil == "$"
 
-        @slot.fetch("$#{x.raw}") { raise QbeUnsupported, "slot #{x.raw}" }
+        @slot.fetch(x.raw) { raise QbeUnsupported, "slot #{x.raw}" }
       when String
         raise QbeUnsupported, "operand #{x}" unless x.start_with?("%")
 
         return @alias[x] if @alias.key?(x)
 
-        @params_set[x] ? "%p#{x[1..]}" : reg(x)
+        @params_set[x] ? (@param_cache[x] ||= "%p#{x.byteslice(1, x.bytesize - 1)}") : reg(x)
       when Array
         case head(x)
         when "const"

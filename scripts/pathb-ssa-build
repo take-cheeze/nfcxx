@@ -60,10 +60,7 @@ require "open3"
 require "rbconfig"
 require_relative "pathb-egraph"
 require_relative "pathb-ssa-qbe"
-require_relative "pathb-csky-dispatch"
-require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
-require "digest"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
@@ -163,44 +160,89 @@ def read_bytes(text)
       normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
       i += 1
     else
-      j = i
-      key = 0
       if b == 34 || ((b == 36 || b == 38 || b == 64) && text.getbyte(i + 1) == 34)   # "..." $"..." &"..." @"..."
-        j += b == 34 ? 1 : 2
+        j = i + (b == 34 ? 1 : 2)
+        esc = false
         while true
           return nil if j >= n
 
           d = text.getbyte(j)
-          break if d == 34
+          if d <= 92
+            break if d == 34
 
-          if d == 92
-            return nil if text.getbyte(j + 1) == 10
+            if d == 92
+              return nil if text.getbyte(j + 1) == 10
 
-            j += 1
+              esc = true
+              j += 1
+            end
           end
           j += 1
         end
         j += 1
+        len = j - i
+        if !esc && len <= 7
+          key = b
+          k = i + 1
+          while k < j
+            key = (key << 8) | text.getbyte(k)
+            k += 1
+          end
+          a = short[key]
+          if a.nil?
+            a = read_atom(text.byteslice(i, len))
+            short[key] = a
+          end
+        else
+          t = text.byteslice(i, len)
+          a = atoms[t] || read_atom(t)
+        end
       else
-        while j < n
-          d = text.getbyte(j)
-          break if d == 32 || d == 41 || d == 40 || d == 10
-          return nil if d == 34 || d < 32
+        return nil if b < 32
 
-          key = key * 256 + d if j - i < 7
+        j = i + 1
+        lim = i + 7
+        lim = n if lim > n
+        key = b
+        while j < lim
+          d = text.getbyte(j)
+          if d <= 41
+            break if d == 32 || d == 41 || d == 40 || d == 10
+            return nil if d == 34 || d < 32
+          end
+          key = (key << 8) | d
           j += 1
         end
-        key = 0 if j - i > 7
-      end
-      if key != 0
-        a = short[key]
-        if a.nil?
-          a = read_atom(text.byteslice(i, j - i))
-          short[key] = a
+        if j == lim && j < n
+          d = text.getbyte(j)
+          if d > 41 || (d != 32 && d != 41 && d != 40 && d != 10)
+            return nil if d == 34 || d < 32
+
+            j += 1
+            while j < n
+              d = text.getbyte(j)
+              if d <= 41
+                break if d == 32 || d == 41 || d == 40 || d == 10
+                return nil if d == 34 || d < 32
+              end
+              j += 1
+            end
+            t = text.byteslice(i, j - i)
+            a = atoms[t] || read_atom(t)
+          else
+            a = short[key]
+            if a.nil?
+              a = read_atom(text.byteslice(i, j - i))
+              short[key] = a
+            end
+          end
+        else
+          a = short[key]
+          if a.nil?
+            a = read_atom(text.byteslice(i, j - i))
+            short[key] = a
+          end
         end
-      else
-        t = text.byteslice(i, j - i)
-        a = atoms[t] || read_atom(t)
       end
       cur << a
       i = j
@@ -373,6 +415,17 @@ def qbe_target
   return "amd64_win" if $target_win
 
   ENV.fetch("PATHB_QBE_TARGET") { host_qbe_target }
+end
+
+def pathb_host_config(key)
+  return RbConfig::CONFIG[key] if defined?(RbConfig)
+
+  if $pathb_uname.nil?
+    names = %w[/proc/sys/kernel/ostype /proc/sys/kernel/arch]
+    $pathb_uname = names.map { |name| File.read(name).strip } if names.all? { |name| File.file?(name) }
+    $pathb_uname = Open3.capture3("uname", "-s", "-m")[0].split if $pathb_uname.nil? || $pathb_uname.any?(&:empty?)
+  end
+  key == "host_os" ? $pathb_uname[0].to_s.downcase : $pathb_uname[1].to_s
 end
 
 def host_qbe_target
@@ -886,32 +939,35 @@ end
 # KNOWN: what is live already, with all that it refers to ($keep has names now that it did not have then). LIKELY: more roots.
 def live_names(forms, known = {}, likely = {})
   defs = {}
-  forms.each do |f|
-    defs[f[1].raw.delete('"')] = f if %w[function global data].include?(head(f)) && f[1].is_a?(Str)
-  end
-  # An x87 entry thunk is the module's symbol for a long double function F, which is defined as __nfcxx_ldr_F: a
-  # reference to F keeps __nfcxx_ldr_F, and the thunk exists only when that function is kept (scripts/pathb-x87-thunks.rb).
   x87_entries = {}
+  aliases = []
   forms.each do |f|
-    next unless head(f) == "x87-thunk" && %w[entry entryc].include?(f[1].to_s)
-
-    entry = f[2].raw.delete('"')
-    x87_entries[entry] = ["x87-entry", Ref.new("@", "\"__nfcxx_ldr_#{entry}\"")]
-    defs[entry] = x87_entries[entry]
-  end
-  # A call thunk names the function it calls, which may be defined here with no other reference to it (a variadic function that
-  # is called with a long double on arm64 Linux; as prune_pass of scripts/pathb-ir-opt.rb).
-  forms.each do |f|
-    next unless head(f) == "x87-thunk" && %w[call callc callv callvc].include?(f[1].to_s)
-
-    callee = f[2].raw.delete('"')
-    thunk = if f[1].to_s.start_with?("callv")
-              "__nfcxx_x87cv_#{callee}" + (f[3].is_a?(Str) ? "_A#{f[3].raw.delete('"')}R#{f[4]}" : "_I#{f[3]}S#{f[4]}V#{f[5]}")
-            else
-              "__nfcxx_x87c_#{callee}"
-            end
-    x87_entries[thunk] = ["x87-call", Ref.new("&", f[2].raw)]
-    defs[thunk] = x87_entries[thunk]
+    h = head(f)
+    if (h == "function" || h == "global" || h == "data") && f[1].is_a?(Str)
+      defs[unquoted(f[1].raw)] = f
+    elsif h == "x87-thunk"
+      k = f[1].to_s
+      if k == "entry" || k == "entryc"
+        # An x87 entry thunk is the module's symbol for a long double function F, which is defined as __nfcxx_ldr_F: a
+        # reference to F keeps __nfcxx_ldr_F, and the thunk exists only when that function is kept (scripts/pathb-x87-thunks.rb).
+        entry = unquoted(f[2].raw)
+        x87_entries[entry] = ["x87-entry", Ref.new("@", "\"__nfcxx_ldr_#{entry}\"")]
+        defs[entry] = x87_entries[entry]
+      elsif k == "call" || k == "callc" || k == "callv" || k == "callvc"
+        # A call thunk names the function it calls, which may be defined here with no other reference to it (a variadic function that
+        # is called with a long double on arm64 Linux; as prune_pass of scripts/pathb-ir-opt.rb).
+        callee = unquoted(f[2].raw)
+        thunk = if k.start_with?("callv")
+                  "__nfcxx_x87cv_#{callee}" + (f[3].is_a?(Str) ? "_A#{unquoted(f[3].raw)}R#{f[4]}" : "_I#{f[3]}S#{f[4]}V#{f[5]}")
+                else
+                  "__nfcxx_x87c_#{callee}"
+                end
+        x87_entries[thunk] = ["x87-call", Ref.new("&", f[2].raw)]
+        defs[thunk] = x87_entries[thunk]
+      end
+    elsif h == "alias"
+      aliases << f
+    end
   end
   live = known.dup
   work = []
@@ -925,26 +981,37 @@ def live_names(forms, known = {}, likely = {})
     work << name
   end
   # An alias names a live symbol: its target (for an ifunc, the resolver) is kept, though nothing else refers to it.
-  forms.each do |f|
-    next unless head(f) == "alias"
-
-    target = (f[2].respond_to?(:raw) ? f[2].raw : f[2].to_s).delete('"')
+  aliases.each do |f|
+    target = f[2].respond_to?(:raw) ? unquoted(f[2].raw) : f[2].to_s.delete('"')
     next unless defs.key?(target) && !live.key?(target)
 
     live[target] = true
     work << target
   end
   until work.empty?
-    refs = {}
-    collect_symbol_refs(defs[work.pop], refs)
-    refs.each_key do |r|
-      next if live.key?(r) || !defs.key?(r)
-
-      live[r] = true
-      work << r
-    end
+    collect_live_refs(defs[work.pop], defs, live, work)
   end
   live
+end
+
+def collect_live_refs(x, defs, live, work)
+  if x.is_a?(Ref)
+    if x.sigil == "@" || x.sigil == "&"
+      r = unquoted(x.raw)
+      if !live.key?(r) && defs.key?(r)
+        live[r] = true
+        work << r
+      end
+    end
+  elsif x.is_a?(Array)
+    i = 0
+    n = x.size
+    while i < n   # (no call for a string leaf: most of a module's nodes)
+      y = x[i]
+      collect_live_refs(y, defs, live, work) if y.is_a?(Array) || y.is_a?(Ref)
+      i += 1
+    end
+  end
 end
 
 def linked_or_startup?(f)
@@ -1378,6 +1445,7 @@ ssa_forms = nil
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
 if csky || mips
+  require_relative "pathb-csky-dispatch"
   ir_forms.select { |f| head(f) == "function" }.each do |f|
     name, text = PathbCskyDispatch.il(f, ->(raw) { Qbe.symbol(raw).delete_prefix("$") })
     dispatch[name] = [f, text] if name
@@ -1462,7 +1530,12 @@ hidden_thunk_markers = (Qbe.hidden_thunks || {}).keys.map do |kind, sym, n|
   kind == "direct" ? "# pathb-hidden-thunk #{sym} #{n}" : "# pathb-hidden-ind #{n}"
 end
 il = ([data_text] + bodies + dispatch.values.map(&:last) + Qbe.ubfile_data(ctx[:link]) + [Qbe.asm_text_markers(ctx[:link])] + alias_markers + weak_ref_markers + startup_markers + [hidden_thunk_markers.join("\n"), asm_decl_markers.join("\n")]).reject(&:empty?).join("\n\n") + "\n"
-x87_asm = x87_thunks_asm(x87_forms, il)
+if x87_forms.empty?
+  x87_asm = ""
+else
+  require_relative "pathb-x87-thunks"
+  x87_asm = x87_thunks_asm(x87_forms, il)
+end
 if $ilp32 && (!x87_asm.empty? || il.include?("$__nfcxx_x87") || il.include?("__nfcxx_ldr_"))
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double is not supported on the 32-bit targets"
   return EXIT_PARTIAL
@@ -1476,7 +1549,7 @@ end
 # The thunks are x86-64 assembly (the x86 forms) or AArch64 Linux assembly (the forms with a class string, see
 # scripts/pathb-a64-thunks.rb). The x86 text is refused on any other target, as before; an AArch64 form on a target that is
 # not Linux arm64 gets no text, so the missing-thunk check above refuses the module.
-x86_asm = x87_thunks_asm(x87_forms.reject { |f| x87_a64_form?(f) }, il)
+x86_asm = x87_forms.empty? ? "" : x87_thunks_asm(x87_forms.reject { |f| x87_a64_form?(f) }, il)
 unless x86_asm.empty? || x87_target_x86_64?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double ABI thunks (x87) are x86-64 assembly; target is #{x87_target_name}"
   return EXIT_PARTIAL

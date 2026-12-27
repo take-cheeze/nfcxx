@@ -179,7 +179,12 @@ def head(x)
   h.is_a?(String) ? h : nil
 end
 def reg?(x) = x.is_a?(String) && x.start_with?("%")
-def slot_key(a) = a.is_a?(Ref) && a.sigil == "$" ? "$#{a.raw}" : nil
+SLOT_KEYS = {}
+def slot_key(a)
+  return nil unless a.is_a?(Ref) && a.sigil == "$"
+
+  SLOT_KEYS[a.raw] ||= -"$#{a.raw}"
+end
 def scalar_type?(t) = !(AGG_HEADS.include?(head(t)) || t == "long_double" || t == "void")
 def succs(term)
   case term[0]
@@ -210,12 +215,36 @@ FN_NOT_BODY_HEAD = { "ret" => true, "params" => true, "slot" => true, "eh-pad" =
 FN_ATTR_HEADS.each { |h| FN_NOT_BODY_HEAD[h] = true }
 
 def fn_of(form)
-  Fn.new(form[1], form.find { |x| head(x) == "ret" }, form.find { |x| head(x) == "params" },
-         form.select { |x| head(x) == "slot" },
-         form[2..].reject { |x| FN_NOT_BODY_HEAD.key?(head(x)) },
-         form[2..].select { |x| FN_ATTR_HEAD.key?(head(x)) },
-         form[2..].select { |x| head(x) == "eh-pad" },
-         form[2..].select { |x| head(x) == PAD_SPEC_HEAD }.group_by { |x| x[1].to_s }.transform_values { |xs| xs.map { |x| x[2..] } })
+  ret = nil
+  params = nil
+  slots = []
+  body = []
+  attrs = []
+  pads = []
+  spec_pads = {}
+  i = 2
+  n = form.size
+  while i < n
+    x = form[i]
+    h = head(x)
+    if h == "ret"
+      ret ||= x
+    elsif h == "params"
+      params ||= x
+    elsif h == "slot"
+      slots << x
+    elsif h == "eh-pad"
+      pads << x
+    elsif h == PAD_SPEC_HEAD
+      (spec_pads[x[1].to_s] ||= []) << x[2..]
+    elsif FN_ATTR_HEAD.key?(h)
+      attrs << x
+    else
+      body << x
+    end
+    i += 1
+  end
+  Fn.new(form[1], ret, params, slots, body, attrs, pads, spec_pads)
 end
 
 # The caller's own dynamic exception specification as the tail of the action chains of an inlined copy's pads (see build):
@@ -649,9 +678,15 @@ end
 # The second result is true when the code calls a function that returns twice (_setjmp: a try block of the C++ EH lowering): the
 # slots in the first result are then only candidates (Converter#drop_live_across_setjmp keeps the ones live after the call).
 def promotable_slots(fn)
-  types = fn.slots.to_h { |s| [s[1].raw, s[2]] }   # (by the quoted name: no string is made for each use of a slot)
+  types = {}
+  has_agg = false
+  fn.slots.each do |s|
+    t = s[2]
+    types[s[1].raw] = t
+    has_agg = true unless scalar_type?(t)
+  end
   bad = {}
-  @field_accesses = Hash.new { |h, k| h[k] = [] }
+  @field_accesses = has_agg ? Hash.new { |h, k| h[k] = [] } : nil
   # the landing pads' code too (fn.pads): a slot whose address a pad takes stays in memory
   twice = false
   fn.body.each { |s| twice = true if scan_slot_uses(s, types, bad) }
@@ -661,7 +696,7 @@ def promotable_slots(fn)
   index = {}   # "$name" of a slot promoted leaf by leaf => its pseudo-slots
   # A slot never used bare but only through constant field paths is promoted leaf by leaf (see
   # docs/notes/pathb-ssa-sroa.md): each leaf is a scalar pseudo-slot "slotvar#NAME#PATH".
-  @field_accesses.each do |key, paths|
+  @field_accesses&.each do |key, paths|
     next if bad[key[1..]] || promoted.key?(key)
     # Every access must be a whole access of one maximal path: a path that is also read or written
     # whole, or in part, cannot be split into independent scalars.
@@ -759,7 +794,7 @@ def scan_slot_uses(x, types, bad)
   end
   # A constant field path of a slot (a load or store of it) is recorded for field promotion; any
   # other use of the slot is marked bad above, and nothing is recorded for a slot that is bad already.
-  if access && (base = slot_base(x[2])) && !bad[base.raw] && !scalar_type?(types[base.raw] || "void") &&
+  if @field_accesses && access && (base = slot_base(x[2])) && !bad[base.raw] && !scalar_type?(types[base.raw] || "void") &&
      (sp = slot_path(x, { "$#{base.raw}" => types[base.raw] }))
     @field_accesses[sp[0]] << [sp[1], sp[3], sp[2]]
   end
@@ -1411,7 +1446,14 @@ class Converter
           a = i[2]
           slot_sites[a.raw]&.push(b) if a.is_a?(Ref) && a.sigil == "$"
         elsif h == "life-start"
-          fresh_vars(i).each { |k| k.start_with?("$") ? slot_sites[k[1..]] << b : (fresh_sites[k] ||= []) << b }
+          a = i[1]
+          if a.is_a?(Ref) && a.sigil == "$"
+            if (ss = slot_sites[a.raw])
+              ss << b
+            elsif !@leaf_index.empty?
+              fresh_vars(i).each { |k| (fresh_sites[k] ||= []) << b }
+            end
+          end
         end
       end
     end
@@ -1677,10 +1719,14 @@ class Converter
       # (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its scope ends (NFCXX_IR_SCOPES=1): about a slot in
       # memory, for AddressSanitizer's use after scope (pathb-ssa-qbe.rb); a promoted slot has no memory, so its facts are dropped.
       a = i[1]
-      if i[0] == "life-start"
-        fresh_vars(i).each do |k|
-          v = k.start_with?("$") ? @slot_var[k[1..]] : @leaf_var[k]
+      if i[0] == "life-start" && a.is_a?(Ref) && a.sigil == "$"
+        if (v = @slot_var[a.raw])
           push(v, zero_of(@var_types[v]), pushed)
+        elsif !@leaf_index.empty?
+          fresh_vars(i).each do |k|
+            v = @leaf_var[k]
+            push(v, zero_of(@var_types[v]), pushed)
+          end
         end
       end
       out << rw(i) unless a.is_a?(Ref) && a.sigil == "$" && @slot_var.key?(a.raw)
@@ -1828,12 +1874,17 @@ class Converter
     end
     @bool_regs = bools
     repl = {}
+    has_eq = false
     lets.each do |r, i|
-      next unless head(i[3]) == "ne" && i[2] == "bool"
-
-      b = truth_of(i, lets)
-      repl[r] = b if b
+      h = head(i[3])
+      if h == "eq"
+        has_eq = true
+      elsif h == "ne" && i[2] == "bool"
+        b = truth_of(i, lets)
+        repl[r] = b if b
+      end
     end
+    return if repl.empty? && !has_eq
     @out.each_value do |blk|
       blk[:instrs] = blk[:instrs].reject { |i| head(i) == "let" && repl.key?(i[1]) }.map { |i| map_atoms(i, repl) } unless repl.empty?
       blk[:term] = map_atoms(blk[:term], repl) unless repl.empty?

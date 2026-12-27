@@ -1133,6 +1133,12 @@ edit.call("lower_c99.c", [
     [body["void lower_#{f}"], "  if (nfcxx_cint_lower(expr)) return;\n", 1]
   end,
   ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
+# Precompiled headers via --preinclude (-include X, CMake's target_precompile_headers): a single X.gch built from a
+# stub in a build/temp directory must be reusable by sources in any subdirectory, since preincluded headers resolve
+# their own relative includes against the header's directory rather than primary_source_file_name's directory.
+edit.call("pch.c", [
+  ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
+   "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])
 RB
 # 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
 ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"
@@ -1210,6 +1216,11 @@ cat >> "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef" <<'CFG'
 TARG_SUPPORTS_X86_64=1
 GNU_X86_ASM_EXTENSIONS_ALLOWED=1
 GNU_X86_ATTRIBUTES_ALLOWED=1
+# Fixed virtual base for EDG's mmap memory regions so native precompiled headers (--create_pch / --use_pch) remap
+# reliably under ASLR without colliding with ld.so or heap mappings; EDG falls back to system addresses if busy.
+USE_MMAP_FOR_MEMORY_REGIONS=1
+USE_FIXED_ADDRESS_FOR_MMAP=1
+FIXED_ADDRESS_FOR_MMAP=0x1000000000ULL
 CFG
 fi
 if [ "$emscripten" = 1 ]; then

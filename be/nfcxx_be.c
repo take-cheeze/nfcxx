@@ -765,6 +765,9 @@ void back_end(void)
   const char *file_name = il_header.primary_source_file->file_name;
   const char *slash = strrchr(file_name, '/');
 
+  if (mode != NULL && strcmp(mode, "none") == 0) {
+    return;   /* front-end only (e.g., --create_pch) */
+  }
   if (mode != NULL && strcmp(mode, "ir") == 0) {
     nfcxx_ir_back_end();   /* mid-level IR (nfcxx_ir.c) instead of the IL dump */
     return;

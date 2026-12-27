@@ -1626,9 +1626,10 @@ struct Vectorizer {
     for (const Acc &a : acc) writes = writes || a.store;
     if (!writes && red.empty()) return no("no result");
     // A sum of floats waits for its last add: one vector a step runs at the add's latency, whatever the loads could feed. Such a loop
-    // (without stores) takes two vectors a step, with a sum each (make, V2).
+    // (without stores) takes two vectors a step, with a sum each (make, V2). Small unconditional store loops without reductions also benefit from 2x unrolling.
     pairwise = false;
     for (const Redn &d : red) pairwise = pairwise || (!writes && !opt.rvv && isfp(d.cls));
+    if (!pairwise && writes && red.empty() && guards.size() == 1 && acc.size() >= 2 && !opt.rvv && items.size() <= 12 && profitable(opt, {8, 80, 1})) pairwise = true;
     std::vector<int> was;
     for (const Acc &a : acc) was.push_back(a.g);
     const int z = opt.rvv && red.empty() ? small() : 4;
@@ -1785,6 +1786,7 @@ struct Vectorizer {
         for (Ins i : body) {
           if (i.op == Nop || (i.to == last && !test)) continue;
           i.a = in(m, i.a), i.b = in(m, i.b);
+          if (i.op == Select || i.op == Maskload || i.op == Maskstore) i.aux = in(m, i.aux);
           if (i.to > 0) i.to = m[i.to] = f.newtmp(f.tmp[i.to].cls);
           f.blk[V2].ins.push_back(i);
         }
