@@ -2769,7 +2769,12 @@ end
 class LocalLifetime
   attr_reader :errors, :vague
   # The last function looked at, its facts (text_facts) and its SlotKeys.
-  LAST_FACTS = [nil, nil, nil, nil]
+  LAST_FACTS = [nil, nil, nil, nil, nil]
+
+  # The summaries of other functions may have changed: what was made with them is not of use any more.
+  def self.forget_callees
+    LAST_FACTS[2] = LAST_FACTS[4] = nil
+  end
   # The callee without a contract that a call was refused for, or nil.
   attr_reader :no_contract
   # What the first statement that the check of this function took as opaque was (assume_statement), or nil.
@@ -3107,11 +3112,6 @@ class LocalLifetime
       raise BadIR, "drop obligation #{r[:name]} collides with a contract argument" if @drops.key?(r[:name])
       @drops[r[:name]] = {root: r[:name], off: 0, width: r[:width], type: r[:type], required: r[:required]}
     end
-    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor', 'system'].include?(bh(x)) || CODEGEN_MARKS.include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
-    @try_stack = []
-    @switch_stack = []
-    @switches = {} # the condition of a switch => [[the value of a case, or nil for the rest, where it goes] ...]
-    @exc = {}
     # These two ask of a callee whether it throws and has a success condition. While candidates for one function are tried, only what
     # a call of itself gives can change (LAST_FACTS).
     own = [@summary && @summary[:throws], @summary && @summary[:success]]
@@ -3121,26 +3121,42 @@ class LocalLifetime
       @eh_pending = [] if @eh_pending
       @guard_flags, @guard_units, @success_calls, @lets = kept[2]
       @success_keys = {}
-      body = body.reject { |x| bh(x) == 'eh-pad' }
     else
+      body = graph_body(f)
       eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
-      body = body.reject { |x| bh(x) == 'eh-pad' }
       guard_flags_setup(f)
       LAST_FACTS[2] = [own, [@eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending, @eh_pointer_catch], [@guard_flags, @guard_units, @success_calls, @lets]]
     end
-    @entry = sequence(body, node(['function-exit'], []), nil, nil)
-    eh_tables_edges
-    @nodes.each do |n|
-      n[1].map! do |edge|
-        if edge.is_a?(String)
-          raise BadIR, "unknown label #{edge}" unless @labels.key?(edge)
-          @labels[edge]
-        else
-          edge
+    # So is the graph of the function's statements, which nothing writes to once it is made, and the orders of its nodes (@orders).
+    key = [own, @summary.nil?, @assume]
+    if LAST_FACTS[4] && LAST_FACTS[4][0] == key
+      _key, @nodes, @labels, @exc, @entry, @switches, @orders = LAST_FACTS[4]
+    else
+      @try_stack = []
+      @switch_stack = []
+      @switches = {} # the condition of a switch => [[the value of a case, or nil for the rest, where it goes] ...]
+      @exc = {}
+      @orders = {}
+      @entry = sequence(graph_body(f).reject { |x| bh(x) == 'eh-pad' }, node(['function-exit'], []), nil, nil)
+      eh_tables_edges
+      @nodes.each do |n|
+        n[1].map! do |edge|
+          if edge.is_a?(String)
+            raise BadIR, "unknown label #{edge}" unless @labels.key?(edge)
+            @labels[edge]
+          else
+            edge
+          end
         end
       end
+      LAST_FACTS[4] = [key, @nodes, @labels, @exc, @entry, @switches, @orders]
     end
     @statements = @nodes.length
+  end
+
+  # The statements of F, and its landing pads.
+  def graph_body(f)
+    f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor', 'system'].include?(bh(x)) || CODEGEN_MARKS.include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
   end
 
   # Tells the paths of the function apart (PathFacts). False where there are too many.
@@ -3151,6 +3167,7 @@ class LocalLifetime
     found = paths.split(24) || paths.split(4)
     return false unless found
     @nodes, @exc, @entry = found
+    @orders = {}
     true
   end
 
@@ -3269,7 +3286,7 @@ class LocalLifetime
     @label_scopes = {}
     label_scopes(f.drop(4)) if jumps && !f.any? { |x| bh(x) == 'infer-intact' }
     LAST_FACTS[0] = f
-    LAST_FACTS[2] = nil
+    LAST_FACTS[2] = LAST_FACTS[4] = nil
     LAST_FACTS[3] = SlotKeys.new
     LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops, @label_scopes]
   end
@@ -9447,7 +9464,7 @@ class LocalLifetime
   # forward predecessors, so a loop settles in few rounds) and in breadth-first order (the order of the states solve
   # returns, which the final pass reports in).
   def flow_orders
-    return @flow_orders if @flow_orders
+    return @orders[:flow] if @orders[:flow]
     succs = lambda { |id| @nodes[id][1] + (@exc[id] || []).map(&:first) }
     post = []
     seen = { @entry => true }
@@ -9476,14 +9493,14 @@ class LocalLifetime
       end
       i += 1
     end
-    @flow_orders = [post.reverse, bfs]
+    @orders[:flow] = [post.reverse, bfs]
   end
 
   # Compress straight-line CFG chains into basic blocks so `solve` only stores
   # `incoming` states at block headers (entry, join points, exception handlers,
   # loop heads, and targets of multi-exit/throwing nodes).
   def basic_blocks
-    return @basic_blocks if @basic_blocks
+    return @orders[:blocks] if @orders[:blocks]
     rpo, bfs = flow_orders
     in_deg = Hash.new(0)
     is_header = { @entry => true }
@@ -9522,7 +9539,7 @@ class LocalLifetime
       end
       blocks[h] = chain
     end
-    @basic_blocks = [header_rpo, blocks, bfs]
+    @orders[:blocks] = [header_rpo, blocks, bfs]
   end
 
   # The order that the fixpoint visits the blocks in: each after its forward predecessors, and the blocks of a loop one after the
@@ -9623,7 +9640,8 @@ class LocalLifetime
     # A report names the first statement that cannot be checked in one sweep in reverse postorder. So there is one, until such a
     # statement is found; it solves a function without loops. Any other is solved from the start again, the first pending block in
     # visit_order next: going on from the states of the sweep, which have something of every loop's first round only, takes longer.
-    @visit_order ||= visit_order(header_rpo, blocks)
+    @orders[:visit] ||= [visit_order(header_rpo, blocks), @loops]
+    @visit_order, @loops = @orders[:visit]
     rank = {}
     @visit_order.each_with_index { |h, i| rank[h] = i }
     order = @loops && @assumed ? @visit_order : header_rpo
@@ -10703,10 +10721,16 @@ end
 # What the search for a summary asks of a run that found errors. The passes of a search try some candidates again
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
-  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :closed
+  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :closed, :refusal, :no_contract, :span_hint, :bound_region
 
-  # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end
-  def initialize(checker, closed)
+  # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
+  # where that was before there was one.
+  def initialize(checker, closed, refusal = nil)
+    @refusal = refusal
+    return if checker.nil?
+    @no_contract = checker.no_contract
+    @span_hint = checker.span_hint
+    @bound_region = checker.bound_region
     @errors = checker.errors
     @returned_sources = checker.returned_sources
     @ret_external = checker.ret_external
@@ -10854,6 +10878,7 @@ class SummaryInference
   # whether the result may be kept.
   def search_text(name)
     MayFree.asked!
+    LocalLifetime.forget_callees
     f = @functions[name]
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
@@ -11100,6 +11125,7 @@ class SummaryInference
 
   def check_text(name)
     MayFree.asked!
+    LocalLifetime.forget_callees
     f = @functions[name]
     # --assume-calls: a statement that cannot be checked is opaque, and refuses no function. The summaries are of functions
     # that are checked whole; a call of any other is one without a contract.
@@ -12134,6 +12160,7 @@ class SummaryInference
       begin
         if failed
           checker = failed
+          raise failed.refusal if failed.refusal
           form[5] = [failed.closed]
           open = failed.closed == 'open'
         else
@@ -12155,6 +12182,7 @@ class SummaryInference
           @failed[key] = FailedRun.new(checker, form[5][0]) unless checker.errors.empty? || checker.errors.any? { |e| e.split(': ', 3)[1] == 'loan-conflict' } || verified?(checker)
         end
       rescue BorrowRefused, BadIR => e
+        @failed[key] ||= FailedRun.new(checker, form[5][0], e)
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
           @hopeless = checker.no_contract
           return nil
