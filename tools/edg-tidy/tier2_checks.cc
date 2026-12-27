@@ -1,6 +1,7 @@
 #include "tier2_checks.h"
 #include "edg_tidy_bridge.h"
 
+#include <regex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -204,6 +205,55 @@ static bool compute_override_fixit(const SourceBuffer &buf,
   return true;
 }
 
+void place_at_initializer(const SourceBuffer &buf, size_t from, const std::string &field,
+                          Diagnostic &d) {
+  auto is_word = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+  for (size_t at = buf.text.find(field, from); at != std::string::npos;
+       at = buf.text.find(field, at + 1)) {
+    size_t after = at + field.size();
+    while (after < buf.text.size() && isspace((unsigned char)buf.text[after])) ++after;
+    if ((at == 0 || !is_word(buf.text[at - 1])) && after < buf.text.size() &&
+        (buf.text[after] == '(' || buf.text[after] == '{')) {
+      uint32_t line = 1;
+      size_t start = 0;
+      for (size_t i = 0; i < at; ++i) {
+        if (buf.text[i] == '\n') { ++line; start = i + 1; }
+      }
+      d.line = line;
+      d.col = static_cast<uint32_t>(at - start + 1);
+      return;
+    }
+  }
+}
+
+/* `at` is a `return`. True if it returns `Name(...)` and a function above is
+   declared to return `Name`; the diagnostic moves to the name. */
+bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnostic &d) {
+  auto is_name = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == ':'; };
+  if (buf.text.compare(at, 6, "return") != 0) return false;
+  size_t s = at + 6;
+  while (s < buf.text.size() && isspace((unsigned char)buf.text[s])) ++s;
+  size_t e = s;
+  while (e < buf.text.size() && is_name(buf.text[e])) ++e;
+  if (e == s || e >= buf.text.size() || buf.text[e] != '(') return false;
+  const std::string name = buf.text.substr(s, e - s);
+  for (size_t p = buf.text.rfind(name, at - 1); p != std::string::npos && p > 0;
+       p = buf.text.rfind(name, p - 1)) {
+    size_t q = p + name.size();
+    if (is_name(buf.text[p - 1]) || q >= buf.text.size() || !isspace((unsigned char)buf.text[q])) {
+      continue;
+    }
+    while (q < buf.text.size() && isspace((unsigned char)buf.text[q])) ++q;
+    const size_t id = q;
+    while (q < buf.text.size() && is_name(buf.text[q])) ++q;
+    if (q > id && q < buf.text.size() && buf.text[q] == '(') {
+      if (d.line > 0) d.col += static_cast<uint32_t>(s - at);
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void warmup_host_toolchain() {
@@ -316,6 +366,79 @@ void run_tier2_checks(const SourceBuffer &buf,
     d.col = sd.col;
     d.check = sd.check;
     d.message = sd.message ? sd.message : "";
+    const size_t at = buf.offset_of(sd.line, sd.col);
+    if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
+        buf.text.compare(at, 11, "static_cast") != 0) {
+      continue;
+    }
+    if (d.check == "bugprone-parent-virtual-call") {
+      const size_t paren = buf.text.find('(', at);
+      if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
+        continue;
+      }
+    }
+    /* Reported at the variable's name: move to where its declaration starts. */
+    if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&
+        strcmp(sd.entity_name, "record") == 0) {
+      size_t s = buf.text.find_last_of(";{}\n", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
+      d.col -= static_cast<uint32_t>(at - s);
+    }
+    if (d.check == "readability-math-missing-parentheses") {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+      if (p > 0 && buf.text[p - 1] == '(') continue;
+    }
+    if (d.check == "modernize-use-trailing-return-type") {
+      size_t s = buf.text.find_last_of(";{}", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      const std::string head = buf.text.substr(s, at - s);
+      if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
+    }
+    /* clang reports these at the start of the declaration. */
+    if (d.check == "readability-identifier-length") {
+      const size_t s = buf.text.find_last_of(";{}\n", at);
+      const std::string head = buf.text.substr(s == std::string::npos ? 0 : s + 1,
+                                               at - (s == std::string::npos ? 0 : s + 1));
+      if (std::regex_search(head, std::regex("\\bfor[ \\t]*\\(")) && sd.entity_name &&
+          std::string(sd.entity_name).find_first_of("ijk_") == 0 && sd.entity_name[1] == '\0') {
+        continue;
+      }
+    }
+    if (d.check == "google-explicit-constructor" &&
+        d.message.compare(0, 19, "conversion operator") == 0 &&
+        buf.text.compare(at, 8, "operator") == 0) {
+      size_t paren = buf.text.find('(', at);
+      if (paren != std::string::npos) {
+        while (paren > at && isspace((unsigned char)buf.text[paren - 1])) --paren;
+        d.message.replace(0, 19, "'" + buf.text.substr(at, paren - at) + "'");
+      }
+    }
+    if (d.check == "misc-multiple-inheritance") {
+      const size_t st = buf.text.rfind("struct", at);
+      const size_t cl = buf.text.rfind("class", at);
+      size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
+      if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
+    }
+    if (d.check == "fuchsia-statically-constructed-objects" ||
+        d.check == "misc-const-correctness" ||
+        d.check == "bugprone-derived-method-shadowing-base-method") {
+      size_t s = buf.text.find_last_of(";{}(\n", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
+      d.col -= static_cast<uint32_t>(at - s);
+    }
+    /* Only `return Type(...)` repeating the declared return type. */
+    if (d.check == "modernize-return-braced-init-list" &&
+        !place_at_repeated_return_type(buf, at, d)) {
+      continue;
+    }
+    /* Reported at the constructor: move to the member's initializer. */
+    if (sd.entity_name && (d.check == "performance-move-constructor-init" ||
+                           d.check == "readability-redundant-member-init")) {
+      place_at_initializer(buf, at, sd.entity_name, d);
+    }
     if (sd.check_kind == EDG_SEM_USE_OVERRIDE) {
       FixIt fix;
       if (compute_override_fixit(buf, sd.line, sd.col, fix)) {

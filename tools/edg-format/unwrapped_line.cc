@@ -11,7 +11,8 @@ enum class ScopeKind {
   Record,     /* struct/class/union/enum */
   Namespace,  /* namespace / extern "C" */
   Switch,     /* switch (...) { ... } */
-  Initializer /* = { ... } or { ... } expression/aggregate */
+  Initializer, /* = { ... } or { ... } expression/aggregate */
+  Unbraced    /* single statement body of if/for/while/else/do without braces */
 };
 
 struct ScopeFrame {
@@ -20,6 +21,8 @@ struct ScopeFrame {
   bool in_case_body = false;
   bool is_enum = false;
   bool is_extern_c = false;
+  bool is_do = false;
+  BodyKind body = BodyKind::None; /* Unbraced: its header; Block: opened by `if` */
   std::string namespace_name;
   size_t open_emitted_lines = 0;
 };
@@ -134,6 +137,7 @@ public:
         cur_.level = current_level();
         cur_.empty_lines_before = compute_empty_lines_before(t);
         cur_.is_initializer_item = in_initializer_scope() || in_enum_scope();
+        cur_.in_record = in_record_scope();
       }
 
       /* Track paren/bracket nesting inside the current unwrapped line */
@@ -147,6 +151,7 @@ public:
         if (paren_depth_ > 0) paren_depth_--;
         cur_.tokens.push_back(t);
         i++;
+        if (paren_depth_ == 0 && t.is(EDG_TOK_RPAREN)) maybe_open_unbraced(i);
         continue;
       }
 
@@ -156,6 +161,7 @@ public:
         i++;
         attach_trailing_comment(i);
         flush_line();
+        end_statement(i);
         continue;
       }
 
@@ -167,7 +173,8 @@ public:
         cur_.tokens.push_back(t);
         i++;
         attach_trailing_comment(i);
-        if (i < n && (tokens_[i].is_first_on_line || tokens_[i].is(EDG_TOK_RBRACE))) {
+        /* Enumerators are always split; join_short_lines() puts them back together. */
+        if (i < n && (in_enum_scope() || tokens_[i].is_first_on_line || tokens_[i].is(EDG_TOK_RBRACE))) {
           flush_line();
         }
         continue;
@@ -257,9 +264,25 @@ public:
             }
             attach_trailing_comment(i);
             flush_line();
+            if (sk == ScopeKind::Block) end_statement(i);
             continue;
           }
         }
+
+        OpenKind opens = OpenKind::None;
+        BodyKind block_body = BodyKind::None;
+        if (sk == ScopeKind::Record) {
+          opens = is_enum ? OpenKind::Enum : OpenKind::Record;
+        } else if (sk == ScopeKind::Switch) {
+          opens = OpenKind::Block;
+        } else if (sk == ScopeKind::Block) {
+          block_body = control_kind();
+          if (block_body != BodyKind::None) opens = OpenKind::Control;
+          else if (has_lambda_introducer()) opens = OpenKind::Lambda;
+          else opens = is_function_header() ? OpenKind::Function : OpenKind::Block;
+        }
+        const bool in_record = in_record_scope();
+        const bool is_do = !cur_.tokens.empty() && cur_.tokens.back().is_text("do");
 
         if (break_before && !cur_.tokens.empty()) {
           attach_trailing_comment(i);
@@ -270,9 +293,13 @@ public:
         cur_.tokens.push_back(t);
         i++;
         attach_trailing_comment(i);
+        cur_.opens = opens;
+        cur_.in_record = in_record;
         flush_line();
 
         ScopeFrame sf;
+        sf.body = block_body;
+        sf.is_do = is_do;
         sf.kind = sk;
         sf.indented = should_indent_scope(sk);
         sf.is_enum = is_enum;
@@ -288,6 +315,7 @@ public:
         if (!cur_.tokens.empty()) {
           flush_line();
         }
+        while (!scopes_.empty() && scopes_.back().kind == ScopeKind::Unbraced) scopes_.pop_back();
         ScopeFrame popped_frame;
         if (!scopes_.empty()) {
           popped_frame = std::move(scopes_.back());
@@ -309,7 +337,7 @@ public:
         }
         if (i < n && !tokens_[i].is_comment &&
             (tokens_[i].is_text("else") || tokens_[i].is_text("catch") ||
-             tokens_[i].is_text("while"))) {
+             (popped_frame.is_do && tokens_[i].is_text("while")))) {
           bool break_before_else =
               (style_.break_before_braces == BraceBreakingStyle::Allman ||
                style_.break_before_braces == BraceBreakingStyle::Stroustrup ||
@@ -346,17 +374,22 @@ public:
           cur_.tokens.push_back(std::move(cmt));
         }
         flush_line();
+        if (popped_kind == ScopeKind::Block &&
+            !((popped_frame.body == BodyKind::If || popped_frame.body == BodyKind::ElseIf) &&
+              next_code_is(i, "else"))) {
+          end_statement(i);
+        }
         continue;
       }
 
       /* `else` or `do` followed by a statement on the next line */
       if (paren_depth_ == 0 && (t.is_text("else") || t.is_text("do")) &&
-          i + 1 < n && !tokens_[i + 1].is(EDG_TOK_LBRACE) &&
-          !(t.is_text("else") && tokens_[i + 1].is_text("if"))) {
+          next_code(i + 1) < n && !tokens_[next_code(i + 1)].is(EDG_TOK_LBRACE) &&
+          !(t.is_text("else") && tokens_[next_code(i + 1)].is_text("if"))) {
+        const BodyKind bk = t.is_text("else") ? BodyKind::Else : BodyKind::Loop;
         cur_.tokens.push_back(t);
         i++;
-        attach_trailing_comment(i);
-        flush_line();
+        open_unbraced(i, bk);
         continue;
       }
 
@@ -420,6 +453,101 @@ private:
       }
     }
     return lvl;
+  }
+
+  bool in_record_scope() const {
+    for (size_t k = scopes_.size(); k > 0; k--) {
+      if (scopes_[k - 1].kind != ScopeKind::Unbraced) return scopes_[k - 1].kind == ScopeKind::Record;
+    }
+    return false;
+  }
+
+  size_t next_code(size_t i) const {
+    while (i < tokens_.size() && tokens_[i].is_comment) i++;
+    return i;
+  }
+
+  bool next_code_is(size_t i, const char *s) const {
+    i = next_code(i);
+    return i < tokens_.size() && tokens_[i].text == s;
+  }
+
+  /* Index in cur_ of the if/for/while/switch keyword starting the line (after `}` / `else`). */
+  int control_keyword_index() const {
+    for (size_t k = 0; k < cur_.tokens.size(); k++) {
+      const FormatToken &tk = cur_.tokens[k];
+      if (tk.is_comment || tk.is(EDG_TOK_RBRACE) || tk.is_text("else")) continue;
+      if (tk.is_text("if") || tk.is_text("for") || tk.is_text("while") || tk.is_text("switch"))
+        return (int)k;
+      return -1;
+    }
+    return -1;
+  }
+
+  BodyKind control_kind() const {
+    bool saw_else = false;
+    for (const auto &tk : cur_.tokens) {
+      if (tk.is_comment || tk.is(EDG_TOK_RBRACE)) continue;
+      if (tk.is_text("else")) {
+        saw_else = true;
+        continue;
+      }
+      if (tk.is_text("if")) return saw_else ? BodyKind::ElseIf : BodyKind::If;
+      if (tk.is_text("for") || tk.is_text("while")) return BodyKind::Loop;
+      if (tk.is_text("switch") || tk.is_text("do") || tk.is_text("try") || tk.is_text("catch"))
+        return BodyKind::Other;
+      break;
+    }
+    return saw_else ? BodyKind::Else : BodyKind::None;
+  }
+
+  bool has_lambda_introducer() const {
+    for (size_t k = 1; k < cur_.tokens.size(); k++) {
+      const FormatToken &p = cur_.tokens[k - 1];
+      if (cur_.tokens[k].is(EDG_TOK_LBRACKET) && (p.is(EDG_TOK_ASSIGN) || p.is_text("return")))
+        return true;
+    }
+    return false;
+  }
+
+  void open_unbraced(size_t &i, BodyKind bk) {
+    attach_trailing_comment(i);
+    cur_.body = bk;
+    flush_line();
+    ScopeFrame sf;
+    sf.kind = ScopeKind::Unbraced;
+    sf.body = bk;
+    scopes_.push_back(std::move(sf));
+  }
+
+  /* After the `)` of a control header: open a body scope when no `{` or `;` follows. */
+  void maybe_open_unbraced(size_t &i) {
+    int k = control_keyword_index();
+    if (k < 0 || cur_.tokens[(size_t)k].is_text("switch")) return;
+    size_t open = (size_t)k + 1;
+    if (open < cur_.tokens.size() && cur_.tokens[open].is_text("constexpr")) open++;
+    if (open >= cur_.tokens.size() || !cur_.tokens[open].is(EDG_TOK_LPAREN)) return;
+    int d = 0;
+    for (size_t j = open; j < cur_.tokens.size(); j++) {
+      if (cur_.tokens[j].is(EDG_TOK_LPAREN)) d++;
+      else if (cur_.tokens[j].is(EDG_TOK_RPAREN) && --d == 0 && j + 1 != cur_.tokens.size()) return;
+    }
+    size_t nx = next_code(i);
+    if (nx >= tokens_.size() || tokens_[nx].is(EDG_TOK_LBRACE) || tokens_[nx].is(EDG_TOK_SEMI) ||
+        tokens_[nx].is(EDG_TOK_LBRACKET) || tokens_[nx].is(EDG_TOK_SHARP)) {
+      return;
+    }
+    open_unbraced(i, control_kind());
+  }
+
+  /* A statement just ended: close the unbraced bodies it completes. */
+  void end_statement(size_t i) {
+    const bool has_else = next_code_is(i, "else");
+    while (!scopes_.empty() && scopes_.back().kind == ScopeKind::Unbraced) {
+      const BodyKind bk = scopes_.back().body;
+      scopes_.pop_back();
+      if (has_else && (bk == BodyKind::If || bk == BodyKind::ElseIf)) break;
+    }
   }
 
   bool in_switch_scope() const {
@@ -494,6 +622,10 @@ private:
 
   int compute_empty_lines_before(const FormatToken &t) const {
     if (lines_.empty()) return 0;
+    if (!style_.keep_empty_lines_at_the_start_of_blocks && !lines_.back().is_verbatim &&
+        lines_.back().opens != OpenKind::None) {
+      return 0;
+    }
     int blank = std::max(0, t.newlines_before - 1);
     return std::min(blank, style_.max_empty_lines_to_keep);
   }
@@ -588,8 +720,27 @@ private:
            prev.is_text("return");
   }
 
+  /* `Foo y{1};`: a brace right after a declarator name, outside any header
+     that takes a body. */
+  bool is_direct_init_name() const {
+    if (cur_.tokens.size() < 2) return false;
+    const FormatToken &prev = cur_.tokens.back();
+    if (!prev.is(EDG_TOK_IDENTIFIER) || prev.is_keyword) return false;
+    for (const auto &tk : cur_.tokens) {
+      if (tk.is(EDG_TOK_LPAREN) || tk.is_text("struct") || tk.is_text("class") ||
+          tk.is_text("union") || tk.is_text("enum") || tk.is_text("namespace") ||
+          tk.is_text("extern") || tk.is_text("concept") || tk.is_text("requires") ||
+          tk.is_text("export") || tk.is_text("module")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool is_inline_braced_initializer(size_t brace_idx) const {
-    if (!is_braced_initializer_context()) return false;
+    if (!is_braced_initializer_context() && !is_direct_init_name()) return false;
+    /* `T{}` is never split, wherever it falls in the line. */
+    if (brace_idx + 1 < tokens_.size() && tokens_[brace_idx + 1].is(EDG_TOK_RBRACE)) return true;
     int d = 1;
     size_t j = brace_idx + 1;
     int toks = 0;
@@ -616,6 +767,25 @@ private:
     }
     /* Keep single-line short initializers inline only if they fit ColumnLimit;
        otherwise promote to a ScopeKind::Initializer block on pass 1 for idempotence. */
+    /* The `;` and trailing comment after `}` must fit too, or the wrapper splits
+       the line and the next run sees a multi-line initializer. */
+    if (j + 1 < tokens_.size() && tokens_[j].is(EDG_TOK_SEMI) && tokens_[j + 1].is_comment &&
+        tokens_[j + 1].line == open_line) {
+      est_len += tokens_[j + 1].text.size() + style_.spaces_before_trailing_comments;
+    }
+    /* A temporary with a member access, `T{a, b}.f()`, is an expression: never
+       a block, however the source wrapped it. */
+    if (d == 0 && j < tokens_.size() &&
+        (tokens_[j].is(EDG_TOK_DOT) || tokens_[j].is(EDG_TOK_ARROW))) {
+      return true;
+    }
+    /* Likewise further declarators: `T a = {...}, *b = &a;`. */
+    if (d == 0 && j < tokens_.size() && tokens_[j].is(EDG_TOK_COMMA)) {
+      for (size_t k = j; k < tokens_.size() && k < j + 40; k++) {
+        est_len += tokens_[k].text.size() + 1;
+        if (tokens_[k].is(EDG_TOK_SEMI) || tokens_[k].is(EDG_TOK_LBRACE)) break;
+      }
+    }
     bool fits_limit = (style_.column_limit == 0) ||
                       (est_len + 2 <= (size_t)style_.column_limit);
     return d == 0 && !spans_lines && !has_trailing_comma && fits_limit;
