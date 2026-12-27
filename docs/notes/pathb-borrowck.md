@@ -4440,6 +4440,14 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
     theirs: some have a summary that asks less of the caller (`(addr T)` instead of `(external T)`).
   - A change to a run of bytes that all hold the same (a store, a move, a drop, a call's output) changes one record of the slot
     (`change_bytes`, `SlotKeys#record`), which the candidates share, not each byte.
+  - An access asks which states its bytes have (`byte_statuses`). Where a slot has bytes in several states, that made the union anew for
+    each byte that differs from the one before, though it had nothing new: 8% of the instructions of the check of `sq_lower.cpp`.
+  - No single step stands out after that: no runtime call that a method makes is over 2% of the instructions. The solver's runs are
+    50 to 70% of the time, setting up a checker and reading the module about 10% each. Collections are few (34 to 43 a file) and
+    marking is about 2%, so a larger heap would not help.
+- Pitfall: in a block, do not use the value of an assignment of an outer local as an argument (`out = f(out, last = v)`). `mrbc` compiles it
+  so that `f` is given nil (`gen_setupvar` drops the MOVE before the SETUPVAR), `mrbc_rb` writes the same bytes, and so the compiled
+  checker differs from the script under Ruby.
 
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |
