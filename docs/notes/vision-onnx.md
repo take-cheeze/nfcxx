@@ -151,6 +151,12 @@ nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed pla
 there, then the arithmetic, so that the first and the last are vector loops. The top half of a 64-bit sum of a
 product by 16 bits, which the bilinear blend of the warps takes, is made there in 32-bit words.
 
+With `-mavx2` the reads of bytes in between are gathers that the C holds as asm (`image_take`; `-DNFCXX_NO_GATHER` turns them
+off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, so it would store 8 bytes at a time, which the
+loop behind does not get forwarded, and that was slower than the scalar reads (deband 8.19 ms against 7.27 at 1080p). Gathering
+32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
+Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
+
 `varblur` makes its integral image with ONNX's `CumSum`, along the rows and then down the columns. In the C each is a
 pass of its own over a whole plane; the one down the columns adds to the row above, and divides the columns among the
 threads, not the rows. At 1080p gray on one thread a frame takes 11 to 14 ms with gcc and 13 to 16 ms with `nfcc`

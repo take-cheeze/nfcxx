@@ -575,6 +575,13 @@ EOF
   else echo "FAIL index checks: build"; fail=1; tail -5 "$work/bounds.log"; fi
 fi
 
+# the gathers of the image filters' C (host_image.rb): values, tails and no read outside an object's pages
+if grep -qw avx2 /proc/cpuinfo; then
+  ruby -e 'require "./scripts/uopgen/targets/host_image"; puts UopGen::HostImage::PRELUDE' > "$work/take.h"
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/take.c -o "$work/take" 2>"$work/take.log" && "$work/take")
+  if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
+  else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
+fi
 # local arrays are apart without a test; pointers into one of them from memory are still compared (vec.cpp)
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
   got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 tests/pathb-cg/apart.c -o "$work/apart" 2>&1 && "$work/apart")

@@ -1571,7 +1571,12 @@ module UopGen
         together.each do |some|
           out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }.join(" ")} }"
         end
-        out << "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
+        reads = "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
+        if names.all? { |g| g.type == "uint8_t" }
+          takes = names.each_with_index.map { |g, n| "image_take(u#{n}, a#{g.id}, o#{n}, n);" }
+          reads = "#ifdef IMAGE_TAKE\n    #{takes.join(" ")}\n#else\n#{reads}\n#endif"
+        end
+        out << reads
         each = values.map { |i, own| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" }).join(", ")});" }
         out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{each.join(" ")} }" << "  }"
         out.join("\n")
@@ -1774,6 +1779,9 @@ module UopGen
 
       // nfcc and nfcxx (EDG) make a call of each intrinsic, which gcc compiled: the loops in C, which they make vectors of
       // themselves, are far faster (a 5x5 box blur was 200 times). So the intrinsics below are left out for them
+      #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_GATHER)
+      #define IMAGE_TAKE 1 // the byte reads at computed places are gathers (below)
+      #endif
       #ifdef __EDG__
       #undef __SSE2__
       #undef __AVX2__
@@ -1793,6 +1801,38 @@ module UopGen
       #else
       static inline uint8_t image_at(const uint8_t *a, int32_t i) { return a[i]; }
       static inline uint8_t image_near(const uint8_t *a, int32_t i, int32_t last) { (void)last; return a[i]; }
+      #endif
+
+      #ifdef IMAGE_TAKE
+      // u[k] = a[o[k]] for k < n. nfcc's vectorizer has no gathers, and 8 lanes at a time would store 8 bytes, which the
+      // loop that reads u does not get forwarded: 32 bytes are gathered and stored at once. What is gathered is the
+      // aligned words that hold the bytes, so no read leaves the page of its byte.
+      static const int32_t image_order[8] __attribute__((aligned(32))) = {0, 4, 1, 5, 2, 6, 3, 7};
+      #define IMAGE_GATHER(at, to) \\
+        "vpaddd " #at "(%1), %%ymm5, %%ymm0\\n\\t" "vpandn %%ymm0, %%ymm4, %%ymm1\\n\\t" \\
+        "vpcmpeqd %%ymm6, %%ymm6, %%ymm6\\n\\t" "vpgatherdd %%ymm6, (%3,%%ymm1,1), " to "\\n\\t" \\
+        "vpand %%ymm4, %%ymm0, %%ymm0\\n\\t" "vpslld $3, %%ymm0, %%ymm0\\n\\t" \\
+        "vpsrlvd %%ymm0, " to ", " to "\\n\\t" "vpand %%ymm7, " to ", " to "\\n\\t"
+      static void image_take(uint8_t *u, const uint8_t *a, const int32_t *o, int n) {
+        const uint8_t *base = (const uint8_t *)((uintptr_t)a & ~(uintptr_t)3);
+        const int32_t odd = (int32_t)((uintptr_t)a & 3);
+        const int k = n & ~31;
+        if (k) { // the loop is in the asm: nfcc enters each asm as a call
+          uint8_t *to = u;
+          const int32_t *from = o;
+          long left = k;
+          __asm__ volatile("vmovd %4, %%xmm5\\n\\t" "vpbroadcastd %%xmm5, %%ymm5\\n\\t" "vpcmpeqd %%ymm6, %%ymm6, %%ymm6\\n\\t"
+                           "vpsrld $30, %%ymm6, %%ymm4\\n\\t" "vpsrld $24, %%ymm6, %%ymm7\\n\\t" "vmovdqa %5, %%ymm9\\n\\t"
+                           "1:\\n\\t"
+                           IMAGE_GATHER(0, "%%ymm2") IMAGE_GATHER(32, "%%ymm3") "vpackusdw %%ymm3, %%ymm2, %%ymm8\\n\\t"
+                           IMAGE_GATHER(64, "%%ymm2") IMAGE_GATHER(96, "%%ymm3") "vpackusdw %%ymm3, %%ymm2, %%ymm2\\n\\t"
+                           "vpackuswb %%ymm2, %%ymm8, %%ymm2\\n\\t" "vpermd %%ymm2, %%ymm9, %%ymm2\\n\\t"
+                           "vmovdqu %%ymm2, (%0)\\n\\t" "addq $32, %0\\n\\t" "addq $128, %1\\n\\t" "subq $32, %2\\n\\t" "jnz 1b"
+                           : "+r"(to), "+r"(from), "+r"(left) : "r"(base), "r"(odd), "m"(image_order)
+                           : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9");
+        }
+        for (int j = k; j < n; j++) u[j] = a[o[j]];
+      }
       #endif
 
       #define EXTREMES(T) \\
