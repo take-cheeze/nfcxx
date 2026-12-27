@@ -170,22 +170,23 @@ run, and `vision_ffmpeg.groups(model, n)` is that as code, for each run the numb
 and deinterlacers that ask each frame for its field order are refused; `setfield`, `setparams` or `parity=` answer that.
 
 `frames.py` compares every frame with ffmpeg, on videos of 1 to 12 frames. Milliseconds for a 1080p yuv420p frame, one run on a shared machine,
-stock 6.1.1 less the time of `null`; the deinterlacers have hand-written vector code there, and stay ahead of what gcc makes of ours:
+stock 6.1.1 less the time of `null`. `yadif`, `bwdif` and `w3fdif` have hand-written vector code there; `bwdif` is a tie, whose numbers
+move by a third from run to run:
 
 | | code, 1 thread | 4 threads | ffmpeg, 1 thread | 4 threads |
 |---|---|---|---|---|
-| `yadif` | 3.7 | 2.5 | 3.1 | 1.7 |
-| `bwdif=0` | 2.7 | 1.7 | 1.3 | 0.9 |
-| `w3fdif=mode=0` | 2.2 | 2.6 | 1.7 | 0.8 |
-| `kerndeint` | 0.9 | 0.6 | 9.3 | 7.4 |
-| `atadenoise` | 4.4 | 1.2 | 8.3 | 2.7 |
-| `dedot` | 1.2 | 0.5 | 16.0 | 4.9 |
-| `amplify` | 1.5 | 0.4 | 20.2 | 7.3 |
-| `tmix=5` | 0.8 | 0.3 | 5.3 | 2.0 |
-| `tmedian` | 0.5 | 0.2 | 48.2 | 16.5 |
-| `tblend=all_mode=difference` | 0.4 | 0.1 | 0.4 | 0.3 |
+| `yadif` | 2.3 | 1.1 | 3.3 | 1.6 |
+| `bwdif=0` | 1.6 | 0.5 | 1.2 | 0.8 |
+| `w3fdif=mode=0` | 0.8 | 0.2 | 1.5 | 0.6 |
+| `kerndeint` | 0.6 | 0.2 | 7.9 | 7.7 |
+| `atadenoise` | 2.8 | 1.5 | 8.7 | 3.1 |
+| `dedot` | 1.5 | 0.4 | 16.7 | 6.2 |
+| `amplify` | 1.2 | 0.4 | 23.9 | 7.2 |
+| `tmix=5` | 0.7 | 0.2 | 6.4 | 1.9 |
+| `tmedian` | 0.6 | 0.2 | 48.0 | 15.0 |
+| `tblend=all_mode=difference` | 0.4 | 0.1 | 0.4 | 0.2 |
 | `interlace` | 0.3 | 0.1 | 0.3 | 0.3 |
-| `super2xsai`, rgb24 (one frame) | 37.8 | 10.0 | 18.3 | 5.1 |
+| `super2xsai`, rgb24 (one frame) | 12.3 | 2.7 | 16.9 | 5.1 |
 
 ## Decoding and encoding
 

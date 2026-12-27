@@ -278,17 +278,26 @@ def _super2xsai(g, planes, a):
 
     def view(v):
         return [[g.pick(g.pick(v, 2, r), 3, c) for c in cols] for r in rows]
-    key = view(g.sum([(v, 1 << 8 * i) for i, v in enumerate(planes)]))
     parts = [view(v) for v in planes]
+    # with the pixels past the edges, so that two pixels at the same distance are one comparison wherever they are
+    wide = [g.pick(g.pick(v, 2, _clip(np.arange(-1, h + 2), h)), 3, _clip(np.arange(-1, w + 2), w)) for v in planes]
+    compared = {}
 
     def same(p, q):
         """1 or 0."""
-        return g.where("Equal", key[p // 10][p % 10], key[q // 10][q % 10], 1, 0)
+        (r, c), (y, x) = sorted((divmod(p, 10), divmod(q, 10)))
+        down, right = y - r, x - c
+        left = max(0, -right)
+        if (down, right) not in compared:
+            n, m = h + 3 - down, w + 3 - abs(right)
+            ends = [[g.pick(g.pick(v, 2, np.arange(n) + i), 3, np.arange(m) + j) for v in wide] for i, j in ((0, left), (down, left + right))]
+            compared[down, right] = all_(*[g.where("Equal", a, b, 1, 0) for a, b in zip(*ends)])
+        return g.pick(g.pick(compared[down, right], 2, np.arange(h) + r), 3, np.arange(w) + c - left)
 
     def all_(*bits):
         s = bits[0]
         for b in bits[1:]:
-            s = g.mul(s, b)
+            s = g.min(s, b)
         return s
 
     def no(b):

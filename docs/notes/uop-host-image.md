@@ -21,6 +21,13 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
 - **Tables.** What is around a table is folded into it, and it runs as `vpermi2b` (AVX-512 VBMI), 16 `vpshufb` (AVX2) or a loop.
 - **Fusion.** A value that is read once is computed in its reader's loop. Others keep the last rows that their readers need (the
   plan runs the rows to find how many), so a chain goes through the L1 cache a row at a time. A transposition, or a value read out of order, is a whole image.
+- **One loop.** A row that one other loop reads, at one place, is a variable of that loop and not in memory: `yadif` has 6 loops in place
+  of 30. What several loops read, or one at several distances, stays a row.
+- **Fields.** A deinterlacer makes the old and the new rows one above the other and then reads them in turns. The rows of such a stack are
+  made in the order in which they are read. Before, the stack was a whole image, and because its rows were divided among the
+  threads one after the other, some had only the copies and others all the work: 4 threads were 1.1 times as fast as one.
+- **Pairs.** A loop that is one sum of products in 32 bits, shifted and cut, takes `vpmaddwd` for each two of them, which gcc does not find.
+- **Choices.** One choice inside of another is made with bits (`image_choose`), since gcc makes branches of it and then no vectors.
 - **Resampling.** The pixels of a sum that resizing makes lie at uneven distances, which a compiler turns into single loads. For each
   block of 16 results and each two weights a table has a permutation (`vpermb`, or `vpshufb` with AVX2) that brings the pixels to one
   `vpmaddwd`. A block whose pixels are farther apart than a register is done one by one. Weights that change by the row are one number a row.
