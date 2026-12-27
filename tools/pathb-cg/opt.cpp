@@ -2990,6 +2990,10 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     if (end > 0 && (f.tmp[end].blk < 0 || !dom(f.tmp[end].blk, pre))) continue;
     if (!profitable(opt, {2, 4, f.blk[h].depth})) continue;
 
+    // The comparison goes with H's test: nothing else may read it (behind the loop, a test of the same pointer is the same value).
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
+
     // Ensure every use of H's phis outside the loop is dominated by exit_blk
     // (if the loop also has an early-break exit that merges with exit_blk, moving
     // H's phis to first_body would break dominance at the merge block).
@@ -3017,9 +3021,6 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
       if (unsafe_use) break;
     }
     if (unsafe_use) continue;
-    // H goes with its compare: a later branch or sum that takes the same value (GVN makes one of two equal compares) would have none.
-    count_uses(f);
-    if (f.tmp[hc.to].nuse != 1) continue;
 
     // Move H's phis to first_body, and materialize exit phis in exit_blk for any
     // H-phi that is live after the loop.

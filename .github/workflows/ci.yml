@@ -556,7 +556,6 @@ jobs:
             # The linker, the programs its suites link, and what its native build is made of (mrbbc with its runtime, the emitter).
             nfld:
             - "tests/nfld/**"
-            - "tools/qbe-as/**"
             - "scripts/nfld*"
             - "scripts/nfld-bin/**"
             - "scripts/nfld-or-ld/**"
@@ -565,6 +564,7 @@ jobs:
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-cg.rb"
             - "tools/pathb-cg/**"
+            - "tools/qbe-as/**"
             - "tests/pathb-cg/cases/**"
             - "tests/realworld/lua_test.lua"
             - "tools/mrbbc/**"
