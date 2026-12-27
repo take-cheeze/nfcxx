@@ -24,6 +24,22 @@ def run(env, *argv, out: nil)
   exit($?.exitstatus || 1)
 end
 
+# A pass that was killed (the out-of-memory killer) says nothing about the code: falling back would leave an object that runs
+# the loop on the host for good. The build fails instead.
+def pass_ok(*argv, **opts)
+  ok = system(*argv, **opts)
+  return ok unless [Signal.list["KILL"], Signal.list["TERM"], Signal.list["INT"]].include?($?.termsig)
+
+  warn "stdpar-build: a device pass was killed (out of memory?)"
+  exit 1
+end
+
+# The names a function or global refers to. Locals are written like globals, so the function's own shadow them.
+def names_in(form)
+  own = form.scan(/\((?:slot|param %\d+) "([^"]+)"/).flatten.to_h { |n| [n, true] }
+  form.scan(/[&$@]"([^"]+)"/).flatten.uniq.reject { |n| own[n] }
+end
+
 # The functions and constant globals each of `roots` reaches: name => true.
 def reach(refs, roots)
   seen = {}
@@ -51,7 +67,7 @@ def device_image(work, src, std, front, sm, fallback)
   ir = File.join(work, "device.ir")
   front = front.map { |a| a.sub(/\A-iquote/, "-I") }   # the front end takes only -I
   # the device pass: exceptions stay on (the library's headers use them) and are stripped from the IR
-  unless system({ "NFCXX_IR_DEVICE" => "1", "NFCXX_IR_RESTRICT" => "1" }, ruby, "#{ROOT}/scripts/pathb-dump.rb", "--ir", std,
+  unless pass_ok({ "NFCXX_IR_DEVICE" => "1", "NFCXX_IR_RESTRICT" => "1" }, ruby, "#{ROOT}/scripts/pathb-dump.rb", "--ir", std,
                 "-D__NFCXX_STDPAR_DEVICE__", "-include", HEADER, *front, src, out: ir)
     refuse("#{src}: the device pass does not compile it", fallback)
     return none
@@ -67,9 +83,11 @@ def device_image(work, src, std, front, sm, fallback)
   text_of = {}
   other = []
   File.read(ir).split(/^(?=\()/).each do |f|
-    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true }
+    used = names_in(f)
+    here = used.to_h { |n| [n, true] }
+    f.scan(/\(store (?:\w+|\([^@$%]*?\)) @"([^"]+)"/) { |m| stored[m[0]] = true if here[m[0]] }
     if (name = f[/\A\((?:function|global) "([^"]*)"/, 1])
-      refs[name] = f.scan(/[&$@]"([^"]+)"/).flatten.uniq
+      refs[name] = used
       text_of[name] = f
     else
       other << f
@@ -83,7 +101,7 @@ def device_image(work, src, std, front, sm, fallback)
 
   roots = File.join(work, "kernels")
   File.write(roots, kernels.map { |k| "#{k}\n" }.join)
-  unless system(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
+  unless pass_ok(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
                 "--runtime-unroll", "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
     refuse("#{src}: the IR passes failed", fallback)
     return none
@@ -100,7 +118,7 @@ def device_image(work, src, std, front, sm, fallback)
     end
   end
   opt_refs = {}
-  functions.merge(globals).each { |n, f| opt_refs[n] = f.scan(/[&$@]"([^"]+)"/).flatten.uniq }
+  functions.merge(globals).each { |n, f| opt_refs[n] = names_in(f) }
 
   unusable = globals.keys.select do |n|
     next false if n.include?("nfcxx_block_partials")   # a kernel's shared memory
@@ -129,7 +147,7 @@ def device_image(work, src, std, front, sm, fallback)
     end.join
     MATH.each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m}")) unless functions[m] }
     File.write("#{ptx_out}.ir", text)
-    system(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
+    pass_ok(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
            out: ptx_out, **(err ? { err: err } : {}))
   end
   return none if kernels.empty?
@@ -212,5 +230,6 @@ run({}, nfcxx, std, "-O1", *pic, "-c", reg, "-o", regobj)
 if compile_only
   run({}, "ld", "-r", host, regobj, "-o", out)
 else
-  run({}, nfcxx, *host_flags, host, regobj, *link, "-ldl", "-o", out)
+  tbb = File.exist?("/usr/include/tbb/version.h") ? ["-ltbb"] : []
+  run({}, nfcxx, *host_flags, host, regobj, *link, "-ldl", *tbb, "-o", out)
 end

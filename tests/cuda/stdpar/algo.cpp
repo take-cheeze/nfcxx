@@ -10,6 +10,7 @@ struct Vec3 { double x, y, z; };
 struct Add3 { Vec3 operator()(const Vec3 &a, const Vec3 &b) const { return {a.x + b.x, a.y + b.y, a.z + b.z}; } };
 static const int table[8] = {3, 1, 4, 1};   // zeros at the end, and only the loop names it
 static int wrong = 0;
+int shadowed = 7;   // a mutable global no loop names: a local of the same name is not it
 #define CHECK(c) do { if (!(c)) wrong++, std::printf("wrong: line %d\n", __LINE__); } while (0)
 
 template <class T> void scale(T *p, std::size_t n, T a) {   // a lambda in a function template: an instance per T
@@ -100,6 +101,12 @@ int main() {
   // the qualifiers nvc++ takes in ordinary C++
   std::transform(par, x.begin(), x.end(), z.begin(), [] __host__ __device__(double v) { return v + 1; });
   CHECK(z[999] == 1000);
+
+  std::transform(par, x.begin(), x.end(), z.begin(), [](double v) {
+    double shadowed = v * 2;
+    return shadowed + 1;
+  });
+  CHECK(z[999] == 1999 && shadowed == 7);
 
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
