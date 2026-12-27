@@ -287,7 +287,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -1157,6 +1157,34 @@ def assemble(il)
   [$function_sections ? with_table_sections(asm) : asm, nil]
 end
 
+DIRECT_OBJ_TARGETS = %w[amd64_sysv i386 i386_regparm3 arm64 rv64].freeze
+
+def direct_obj_ineligible(no_fp, target)
+  return "custom code generator" if $qbe_path || !ENV["NFCXX_QBE"].to_s.empty?
+  return "target #{target} is not supported for --obj" unless DIRECT_OBJ_TARGETS.include?(target)
+  return "--function-sections needs table section rewriting" if $function_sections
+  return "--no-fp checks the assembly text" if no_fp
+  return "debug locations from multiple files" unless Qbe.dbg_files.empty?
+  return "chunked assembly (NFCXX_SSA_CHUNK_MB)" if !ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && ENV["NFCXX_SSA_CHUNK_MB"].to_f > 0
+
+  nil
+end
+
+# Assemble QBE IL (plus any trailing marker/x87 assembly) directly to an object file via tools/pathb-cg --obj.
+def assemble_obj(il, tail_asm, output)
+  il = with_sections(il, $function_sections, $data_sections) if $function_sections || $data_sections
+  File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?
+  qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
+  qbe_args += $qbe_flags
+  qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+  qbe_args << $math if $math && qbe_args[1].start_with?("amd64") && !math_defined?(il)
+  qbe_args.push("--obj", "-o", output)
+  stdin = tail_asm.empty? ? il : "#{il}\n# pathb-cg-asm-tail\n#{tail_asm}"
+  _, err, st = Open3.capture3(codegen_binary, *qbe_args, "-", stdin_data: stdin)
+  err.each_line { |l| warn(l.chomp) if l.match?($vec_report) } if $vec_report && st.success?
+  [st.exitstatus || 1, err]
+end
+
 # The function of converter CONV as the emitter takes it, optimized, in a list. Nothing is printed, read or copied on the way: the
 # converter's blocks are what the e-graph pass works on, and the emitter gets its instructions as they are.
 def optimize_converted(name, conv)
@@ -1258,6 +1286,7 @@ end
 
 def pathb_ssa_build_main(raw_args)
 output = nil
+emit_obj = false
 no_opt = false
 no_prune = false
 keep_file = nil
@@ -1280,6 +1309,7 @@ while args.first&.start_with?("-") && args.first != "-"
   flag = args.shift
   case flag
   when "-o" then output = args.shift or usage_exit
+  when "--obj" then emit_obj = true
   when "--no-opt" then no_opt = true
   when "--no-prune" then no_prune = true
   when /\A--keep=(.+)\z/ then keep_file = $1   # (read after the functions that are live without it: see below)
@@ -1323,6 +1353,7 @@ while args.first&.start_with?("-") && args.first != "-"
 end
 usage_exit unless args.size == 1
 usage_exit if $il_only && $il_path.nil?
+usage_exit if emit_obj && (output.nil? || $il_only)
 usage_exit if safe && output.nil?
 usage_exit if asan && safe   # both replace malloc and check accesses: one at a time
 Qbe.safe = safe
@@ -1571,6 +1602,39 @@ if $il_only
   skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
   return(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
 end
+if (why = apple_refusal(il, qbe_target))
+  warn "pathb-ssa-build: refused: #{File.basename(file)}: #{why}"
+  return EXIT_PARTIAL
+end
+if emit_obj
+  unless skipped.empty?
+    phase_report
+    skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
+    return EXIT_PARTIAL
+  end
+  if (why = direct_obj_ineligible(no_fp, qbe_target))
+    warn "pathb-ssa-build: --obj: #{why}"
+    return EXIT_PARTIAL
+  end
+  tail_asm = marker_asm(il, qbe_target, "") + x87_asm
+  cg_rc, qbe_err = assemble_obj(il, tail_asm, output)
+  phase_lap("QBE (direct obj)")
+  if cg_rc != 0
+    if cg_rc == 3
+      warn "pathb-ssa-build: --obj: #{qbe_err.lines.first&.strip}"
+      return EXIT_PARTIAL
+    end
+    warn "pathb-ssa-build: #{qbe_err.lines.first&.strip}"
+    return qbe_err.include?("not supported on i386") ? EXIT_ERROR : EXIT_CODEGEN
+  end
+  if safe
+    rt_out, rt_err, rt_st = Open3.capture3(File.join(ROOT_DIR, "scripts", "safeptr-rt.rb"))
+    error_exit("safeptr-rt failed: #{rt_err.lines.first&.strip}") unless rt_st.success?
+    File.write("#{output}.link", rt_out.strip + "\n")
+  end
+  phase_report
+  return EXIT_OK
+end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
 if asm.nil?
@@ -1582,10 +1646,6 @@ end
 if no_fp && (hit = asm.lines.grep(/%[xyz]mm\d|%st\b|%st\(|^\s+f[a-z]+\s/).first)
   warn "pathb-ssa-build: refused: #{File.basename(file)}: the code QBE generated uses SSE or x87, which -mno-sse forbids: #{hit.strip}"
   return EXIT_NOFP
-end
-if (why = apple_refusal(il, qbe_target))
-  warn "pathb-ssa-build: refused: #{File.basename(file)}: #{why}"
-  return EXIT_PARTIAL
 end
 asm = dbg_file_locs(asm)
 asm = tls_wrapper_entries(asm, arm64_apple?(qbe_target)) if qbe_target.end_with?("_apple")

@@ -356,5 +356,28 @@ leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
 
+# 0xff00 sections or more: their number and the symbols' sections are beside the header and the symbol table
+awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  call f0\n  call f32999\n  mov v32999(%rip), %edi\n  mov $60, %eax\n  syscall";
+  for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: lea local%d(%%rip), %%rax\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+as many.s -o many.o
+says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' -o new many.o && ./new; echo \$?"
+says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
+leaves "-r: more than 65279 sections" -r many.o
+
+# debug sections compressed with zstd (when the compiler and assembler make them)
+if command -v zstd > /dev/null; then
+  says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"
+fi
+echo '#include <stdio.h>
+int main(void) { puts("zstd"); return 0; }' > zs.c
+if gcc -g -gz=zstd -c zs.c -o zs.o 2> /dev/null && readelf -t zs.o | grep -q ZSTD; then
+  if gcc "${nfld[@]}" -no-pie -o new zs.o; then
+    says "-gz=zstd" zstd ./new
+    says "-gz=zstd: the lines" "zs.c:2" sh -c "addr2line -e new \$(nm new | awk '/ T main$/{print \$1}') | sed 's/.*\///'"
+  else
+    bad "-gz=zstd: the link"
+  fi
+fi
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

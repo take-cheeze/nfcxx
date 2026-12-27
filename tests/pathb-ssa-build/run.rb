@@ -205,6 +205,62 @@ Dir.mktmpdir do |dir|
   end
 end
 
+# 7. --obj: direct object emission via pathb-cg --obj (including trailing marker assembly), usage without -o, and status 3 refusal.
+_, _, st = run_driver("--obj", case_ir)
+if st.exitstatus == 2
+  puts "ok   --obj without -o: status 2"
+else
+  failures << "--obj without -o: status #{st.exitstatus}, want 2"
+end
+
+if RbConfig::CONFIG["host_os"].include?("linux")
+  Dir.mktmpdir("pathb-ssa-build-obj") do |dir|
+    ir = File.join(dir, "obj.ir")
+    File.write(ir, <<~IR)
+      (ir-module "obj.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+      (function "add_weak" (ret int) (params (param %0 "x" int)) (weak) (return (wadd int %0 (const int 7))))
+      (function "call_weak" (ret int) (params (param %0 "x" int)) (let %1 int (call int &"add_weak" %0)) (return %1))
+    IR
+    obj_path = File.join(dir, "obj.o")
+    _, err, st = run_driver("--obj", "-o", obj_path, ir)
+    if st.success? && File.size?(obj_path)
+      nm_out, = Open3.capture2("nm", obj_path)
+      drv = File.join(dir, "drv.c")
+      File.write(drv, "#include <stdio.h>\nint call_weak(int);\nint main(void) { printf(\"%d\\n\", call_weak(35)); return 0; }\n")
+      exe = File.join(dir, "prog")
+      _, cc_err, cc_st = Open3.capture3("cc", drv, obj_path, "-o", exe)
+      if cc_st.success? && nm_out.include?(" W add_weak")
+        out, _, run_st = Open3.capture3(exe)
+        if run_st.success? && out.strip == "42"
+          puts "ok   --obj: direct object emission with weak symbol links and runs"
+        else
+          failures << "--obj: run output #{out.inspect}, status #{run_st.exitstatus}"
+        end
+      else
+        failures << "--obj: cc failed or weak symbol missing: #{cc_err.lines.first} nm=#{nm_out.inspect}"
+      end
+    else
+      failures << "--obj: status #{st.exitstatus}: #{err.lines.first}"
+    end
+
+    # When qbe-as refuses an instruction in trailing asm, --obj propagates status 3 with a --obj diagnostic.
+    bad_ir = File.join(dir, "bad.ir")
+    hex = ".pathb_unsupported_directive_xyz\n".unpack1("H*")
+    File.write(bad_ir, <<~IR)
+      (ir-module "bad.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+      (asm-decl #{hex})
+      (function "f" (ret int) (params) (return (const int 0)))
+    IR
+    bad_obj = File.join(dir, "bad.o")
+    _, bad_err, bad_st = run_driver("--obj", "-o", bad_obj, bad_ir)
+    if bad_st.exitstatus == 3 && bad_err.include?("pathb-ssa-build: --obj:") && !File.exist?(bad_obj)
+      puts "ok   --obj: qbe-as refusal propagates status 3"
+    else
+      failures << "--obj refusal: status #{bad_st.exitstatus}, stderr #{bad_err.inspect}, exists #{File.exist?(bad_obj)}"
+    end
+  end
+end
+
 failures.each { |m| puts "FAIL #{m}" }
 puts failures.empty? ? "ok   pathb-ssa-build tests" : "FAIL pathb-ssa-build tests: #{failures.size} failure(s)"
 exit(failures.empty? ? 0 : 1)

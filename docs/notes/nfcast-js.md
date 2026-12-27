@@ -220,6 +220,13 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `match`, `replace`, `split`, `search` and `test` run in one native call each. `SPAN`: a loop over one character
   (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
   follows can never match one of them.
+  `NEEDLE`: text that every match contains (found on the compiled program: the instructions no jump goes around) is searched
+  for first, eight units at a time with SSE2 or NEON. A search ends where there is none left, and otherwise starts no further
+  back from it than what the program can consume before it. `HEADS`: without a needle of three units or more, the first
+  three units a match can begin with, in eight sets of alternatives, so that `foo|bar|baz` is tried only where one of them
+  may be; made at the first search of 256 units or more. Both only skip positions; the matcher still decides. They are the
+  string extraction and the bucketed string matcher of "Hyperscan: A Fast Multi-pattern Regex Matcher for Modern CPUs"
+  (NSDI 2019), cut down to one pattern at a time.
 
 - `CELLS`: a freed block of up to 512 bytes (256 on a 32-bit target) goes on a list for its size and is given out again:
   objects, blocks of properties, array elements, upvalues. A collection first returns to the C library what the lists still

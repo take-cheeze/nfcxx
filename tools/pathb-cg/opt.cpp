@@ -3030,7 +3030,7 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
         if (b.jarg == qp.to) unsafe_use = true;
         for (const Ins &i : b.ins) {
           if (i.op == Nop) continue;
-          if (i.a == qp.to || i.b == qp.to || (i.op == Select && i.aux == qp.to)) unsafe_use = true;
+          if (i.a == qp.to || i.b == qp.to || ((i.op == Select || i.op == Maskstore) && i.aux == qp.to)) unsafe_use = true;
           if (i.op == Call) {
             const CallInfo &ci = f.calls[i.aux];
             if (ci.env == qp.to) unsafe_use = true;
@@ -3060,7 +3060,7 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
         if (b.jarg == qp.to) used_out = true;
         for (const Ins &i : b.ins) {
           if (i.op == Nop) continue;
-          if (i.a == qp.to || i.b == qp.to || (i.op == Select && i.aux == qp.to)) used_out = true;
+          if (i.a == qp.to || i.b == qp.to || ((i.op == Select || i.op == Maskstore) && i.aux == qp.to)) used_out = true;
           if (i.op == Call) {
             const CallInfo &ci = f.calls[i.aux];
             if (ci.env == qp.to) used_out = true;
@@ -3094,7 +3094,7 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
         if (i.op == Nop) continue;
         rw(i.a);
         rw(i.b);
-        if (i.op == Select) rw(i.aux);
+        if (i.op == Select || i.op == Maskstore) rw(i.aux);
         if (i.op == Call) {
           CallInfo &ci = f.calls[i.aux];
           rw(ci.env);

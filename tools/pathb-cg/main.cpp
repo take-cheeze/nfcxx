@@ -317,6 +317,12 @@ int main(int argc, char **argv) {
     if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "pathb-cg: cannot read '%s'\n", f.name.c_str()), 1;
     if (fd) close(fd);
   }
+  std::string tail_asm;
+  static const char tail_mark[] = "\n# pathb-cg-asm-tail\n";
+  if (size_t pos = in.find(tail_mark); pos != std::string::npos) {
+    tail_asm = in.substr(pos + sizeof(tail_mark) - 1);
+    in.resize(pos + 1);
+  }
 
   std::string code, data;
   std::vector<std::string> refs;
@@ -466,6 +472,7 @@ int main(int argc, char **argv) {
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
+  if (!tail_asm.empty()) out += tail_asm;
   if (emit_obj) {
     Asm as;
     as.rvc = true;
