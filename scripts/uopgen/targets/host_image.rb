@@ -1431,6 +1431,7 @@ module UopGen
           # always: gcc leaves large ones out of the loop, which then is no vector loop
           @c << "static inline __attribute__((always_inline)) #{s.type} f#{id}_#{i}(#{params.join(", ")}) {#{"\n" + lines.join + " " unless lines.empty?} return (#{s.type})#{code(e, loads, coefs)}; }"
         end
+        top = @c.size # (functions that the row needs and that are made with its body go before it)
         @c << "static void row#{id}(C *c, int y, #{s.type} *restrict d) {"
         rows(s, lists, lists.each_index.map { |i| "y#{i}" }) unless lists.empty?
         coefs.each_with_index do |k, i|
@@ -1484,10 +1485,72 @@ module UopGen
               body << "  int x = #{a};"
               body << pairs(s, pairs, b) { |l| "p#{of[i = loads.index { |k| key(k) == key(l) }]} + #{at(cols[i], a, 1, "x")}" }
             end
-            body << "  #pragma GCC ivdep\n  for (#{"int x = #{a}" unless pairs}; x < #{b}; x++) { #{each.(v, "x", "x")} }"
+            loop = "  #pragma GCC ivdep\n  for (#{"int x = #{a}" unless pairs}; x < #{b}; x++) { #{each.(v, "x", "x")} }"
+            apart = !pairs && split(s, id, exprs, loads, coefs, ats, params, a, b) do |k, x|
+              [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
+                 ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
+            end
+            body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
+        @c.insert(top, *@helpers.shift(@helpers.size)) if @helpers
         @c.concat(body) << "}\n"
+      end
+
+      # A row that reads pixels at places that it computes, for a compiler without gathers (nfcc): a part of the row at a time,
+      # first the places, then what is there, and the rest of the arithmetic with that, so that the first and the last are
+      # vector loops. nil: no such reads, or a place that needs one itself. The block: the arguments for pixel x, k of the part.
+      def split(s, id, exprs, loads, coefs, ats, params, a, b)
+        gathers = exprs.each_with_index.map do |e, i|
+          reads = [e, *e.leaves(:keep)].flat_map { |x| x.leaves(:at) }.uniq(&:object_id)
+          return if reads.any? { |r| [r.args[0], *r.args[0].leaves(:keep)].any? { |x| !x.leaves(:at).empty? } }
+
+          [e, i, reads]
+        end
+        return if gathers.all? { |_, _, reads| reads.empty? }
+
+        places, got, values, names = [], {}, [], []
+        gathers.each do |e, i, reads|
+          @kept, keeps, mine = {}.compare_by_identity, [], {}.compare_by_identity
+          @got = mine
+          e.leaves(:keep).each do |k|
+            t = HostImage.type(k.lo, k.hi, k.wide)
+            late = !k.args[0].leaves(:at).empty? || k.args[0].op == :at
+            reads.each { |r| mine[r] ||= "g#{got[[i, r.object_id]]}" if got[[i, r.object_id]] } if late
+            keeps << [late, "  const #{t} t#{@kept.size} = (#{t})", k]
+            @kept[k] = "t#{@kept.size}"
+          end
+          reads.each do |r|
+            n = got[[i, r.object_id]] = names.size
+            mine[r] = "g#{n}"
+            names << r.arg
+            @got = nil
+            early = keeps.reject { |late, *| late }.map { |_, head, k| "#{head}#{code(k.args[0], loads, coefs)};\n" }.join
+            (@helpers ||= []) << "static inline __attribute__((always_inline)) int32_t j#{id}_#{n}(#{params.join(", ")}) {#{"\n" + early + " " unless early.empty?} return #{code(r.args[0], loads, coefs)}; }"
+            places << n
+            @got = mine
+          end
+          all = keeps.map { |_, head, k| "#{head}#{code(k.args[0], loads, coefs)};\n" }.join
+          own = reads.map { |r| got[[i, r.object_id]] }
+          value = own.map { |n| "#{names[n].type} g#{n}" }
+          result = e.op == :load ? "v#{loads.index { |l| key(l) == key(e) }}" : "(#{s.type})#{code(e, loads, coefs)}"
+          (@helpers ||= []) << "static inline __attribute__((always_inline)) #{s.type} h#{id}_#{i}(#{(params + value).join(", ")}) {#{"\n" + all + " " unless all.empty?} return #{result}; }"
+          values << [i, own]
+          @got = nil
+        end
+        args, place = yield("k", "at + k")
+        out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
+        coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
+        names.each_with_index { |g, n| out << "    int32_t o#{n}[256];\n    #{g.type} u#{n}[256];" }
+        # in one loop, unless it would ask for more tests of overlapping arrays than the vectorizer makes (vec.cpp: 8)
+        together = loads.count { |l| l.arg.stage.kind != :given } * places.size <= 8 ? [places] : places.map { |n| [n] }
+        together.each do |some|
+          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }.join(" ")} }"
+        end
+        out << "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
+        each = values.map { |i, own| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" }).join(", ")});" }
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{each.join(" ")} }" << "  }"
+        out.join("\n")
       end
 
       # The blocks of a row whose sums are made of products of pairs, which a compiler does not find
@@ -1536,6 +1599,7 @@ module UopGen
 
       # Each operation in the type that holds its operands and its result
       def code(e, loads, coefs)
+        return @got[e] if @got&.key?(e)
         case e.op
         when :const then return literal(e.arg, e.wide)
         when :keep then return @kept[e]

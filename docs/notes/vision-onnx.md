@@ -146,6 +146,9 @@ compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and
 plane's two halves, again and again, so no backend has anything new to do. `maskfun` at 1080p, one thread: 0.26 ms with gcc, 0.67 with
 Path B.
 
+nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed places is made 256 at a time: the places, then what is
+there, then the arithmetic, so that the first and the last are vector loops.
+
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.
 
