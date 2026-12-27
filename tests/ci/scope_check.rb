@@ -293,19 +293,19 @@ nfld_read = Dir[File.join(repo, 'tests/nfld/*.sh')].flat_map { |file| File.read(
 end
 check.call('the nfld suites name repository paths') { nfld_read.length >= 4 }
 check.call("the nfld filter covers what the suites read (#{nfld_read.reject(&nfld_matches).join(' ')})") { nfld_read.all?(&nfld_matches) }
-%w[scripts/nfld.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
+%w[scripts/nfld.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
    scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb scripts/pathb-qbe-emit.rb .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the nfld filter covers #{path}") { nfld_matches.call(path) }
 end
 %w[docs/notes/nfld.md tools/ocamlbc/ocaml_lower.cpp lib/ast/rb/a.rb].each do |path|
   check.call("the nfld filter leaves out #{path}") { !nfld_matches.call(path) }
 end
-Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu)\.sh\z/).each do |file| # (run.sh runs options.sh and gnu.sh)
+Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64)\.sh\z/).each do |file| # (run.sh runs the others)
   check.call("the nfld job runs tests/nfld/#{file}") do
     ci_workflow.fetch('jobs').fetch('nfld').fetch('steps').any? { |step| step['run'].to_s.include?("tests/nfld/#{file}") }
   end
 end
-%w[options gnu].each do |name|
+%w[options gnu aarch64].each do |name|
   check.call("run.sh runs #{name}.sh") { File.read(File.join(repo, 'tests/nfld/run.sh')).include?("\"$here/#{name}.sh\"") }
 end
 

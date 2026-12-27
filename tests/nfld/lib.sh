@@ -49,3 +49,10 @@ same_bytes() {
   NFCXX_NFLD_BACKEND=mrbbc g++ "${nfld[@]}" -o out "$@"
   if cmp ruby.out out; then ok; else bad "the native build writes other bytes ($*)"; fi
 }
+
+arch=$(uname -m)
+libs=/usr/lib/$arch-linux-gnu # (where the C library is)
+case $arch in # the machine's name in messages; a code model whose addresses are whole ones; gcc's names of the ways to thread-local variables
+aarch64) machine=AArch64; model=large; dialects="desc trad" ;;
+*) machine=x86-64; model=medium; dialects="gnu2 gnu" ;;
+esac

@@ -563,6 +563,7 @@ jobs:
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-cg.rb"
+            - "tools/qbe-as/**"
             - "tools/pathb-cg/**"
             - "tests/pathb-cg/cases/**"
             - "tests/realworld/lua_test.lua"
@@ -1134,7 +1135,8 @@ jobs:
 
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
-  # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils.
+  # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils. On arm64 (its own relocations, tests/nfld/aarch64.sh)
+  # and on macOS (Mach-O, against Apple's ld: tests/nfld/macos.sh) with the native build too.
   nfld:
     needs: pathb-changes
     if: needs.pathb-changes.outputs.nfld_changed == 'true'
@@ -1144,15 +1146,23 @@ jobs:
         include:
           - os: ubuntu-24.04
             native: "1"
+            tools: g++ clang++ ld.lld ld.gold rustc go
           - os: ubuntu-22.04
             native: ""
+            tools: g++ clang++ ld.lld ld.gold rustc go
+          - os: ubuntu-24.04-arm
+            native: "1"
+            tools: g++ clang++ ld.lld ld.gold
+          - os: macos-15
+            native: "1"
+            tools: ""
     name: nfld (${{ matrix.os }}${{ matrix.native && ', native' || ', Ruby' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       RUBY_YJIT_ENABLE: "1"
       NFLD_REQUIRE_NATIVE: ${{ matrix.native }}
-      NFLD_REQUIRE_TOOLS: g++ clang++ ld.lld ld.gold rustc go
+      NFLD_REQUIRE_TOOLS: ${{ matrix.tools }}
     steps:
       - uses: actions/checkout@v7
 
@@ -1161,7 +1171,12 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
+      - name: Install the native build's libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libuv pkgconf
+
       - name: Install the other linkers and the native build's libraries
+        if: runner.os == 'Linux'
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends lld binutils libuv1-dev pkg-config
@@ -1184,10 +1199,16 @@ jobs:
           scripts/setup-mrbbc.sh
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld
 
+      - name: Against Apple's ld
+        if: runner.os == 'macOS'
+        run: /bin/bash tests/nfld/macos.sh
+
       - name: Options, refusals, compilers
+        if: runner.os == 'Linux'
         run: bash tests/nfld/run.sh
 
       - name: Real programs
+        if: runner.os == 'Linux'
         run: bash tests/nfld/programs.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted

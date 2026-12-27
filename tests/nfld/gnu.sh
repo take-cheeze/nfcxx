@@ -50,7 +50,7 @@ done
 
 # what a shared library needs and nothing has
 gcc "${nfld[@]}" -shared -o liblazy.so lazylib.o
-refuses "undefined symbol absent, used in ./liblazy.so" lazyuse.o -L. -llazy -lc -e main -L/usr/lib/x86_64-linux-gnu
+refuses "undefined symbol absent, used in ./liblazy.so" lazyuse.o -L. -llazy -lc -e main -L"$libs"
 echo 'int absent(int x) { return x; }' > has.c; gcc -shared -fPIC -Wl,-soname,libhas.so -o libhas.so has.c
 gcc "${nfld[@]}" -shared -o libneeds.so lazylib.o -L. -lhas
 gcc "${nfld[@]}" -no-pie -o new lazyuse.o libneeds.so -Wl,-rpath-link,. && ok || bad "-rpath-link"
@@ -111,13 +111,13 @@ cat > trel.s <<'END'
 .text
 .globl get
 .type get, @function
-get: movabs $value, %rax
- mov (%rax), %eax
- ret
+get: GET
 .section .note.GNU-stack,"",@progbits
 END
 echo 'int value = 42;' > tval.c; echo '#include <stdio.h>
 int get(void); int main(void) { printf("%d\n", get()); }' > tuse.c
+case $arch in aarch64) get='ldr x0, =value; ldr w0, [x0]; ret' ;; *) get='movabs $value, %rax; mov (%rax), %eax; ret' ;; esac
+sed -i "s/GET/$get/; s/@function/%function/" trel.s
 gcc -fPIC -c trel.s tval.c tuse.c
 gcc "${nfld[@]}" -shared -o libt.so trel.o tval.o 2> err; says "DT_TEXTREL: a warning" "1" grep -c 'warning: trel.o(.text): .*DT_TEXTREL' err
 gcc "${nfld[@]}" -shared -Wl,-z,notext -o libt.so trel.o tval.o 2> err; says "-z notext: none" "" cat err

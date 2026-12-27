@@ -111,7 +111,7 @@ W="-Wl,--wrap=malloc -Wl,--defsym=aliased=origin -Wl,--defsym=number=1 -Wl,--def
 gcc "${nfld[@]}" $W -o from-gz gz.o && gcc "${nfld[@]}" $W -o from-plain plain.o
 says "compressed debug sections" "" sh -c 'for s in info line str macro abbrev; do for f in gz plain; do objcopy -O binary --only-section=.debug_$s --set-section-flags .debug_$s=alloc from-$f $f.$s 2> /dev/null; done; [ -s gz.$s ] && cmp gz.$s plain.$s; done'
 # TLS descriptors: in a library, and gone from a program
-for std in gnu2 gnu; do
+for std in $dialects; do
   g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-lib.o "$here/shlib.cpp"; g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-main.o "$here/main.cpp"; g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-other.o "$here/other.cpp"
   mkdir -p tls-sys by-new; g++ -shared -Wl,-soname,libsh.so -o tls-sys/libsh.so tls-lib.o; g++ "${nfld[@]}" -shared -Wl,-soname,libsh.so -o by-new/libsh.so tls-lib.o
   for how in "-fPIC -pie" "-fPIC -no-pie"; do
@@ -121,7 +121,7 @@ for std in gnu2 gnu; do
   done
   same "TLS $std" g++ -static tls-main.o tls-other.o; same "TLS $std" g++ -pie tls-main.o tls-other.o
 done
-g++ "${nfld[@]}" -shared -o by-new/libsh.so tls-lib.o # (the last: gnu)
+g++ "${nfld[@]}" -shared -o by-new/libsh.so tls-lib.o # (the last: not descriptors)
 # the build's hash, both hash tables, a map, the stack's size
 echo 'int main(void) { return 0; }' > t-id.c
 gcc "${nfld[@]}" -o id1 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -o id2 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -DX -g -o id3 t-id.c -Wl,--build-id=sha1
@@ -235,8 +235,9 @@ inside: .quad named+6
 END
 for flags in "-O2 -g" "-O1 -g -fPIC" "-O2 -g -gz" "-O2 -fno-pic -no-pie"; do same "strings $flags" gcc $flags -DSAME str1.c str2.c str3.s; done
 if command -v clang > /dev/null; then clang -w -c -O2 -g -DSAME str1.c -o strc1.o && clang -w -c -O2 -g str2.c -o strc2.o && same "strings of clang" gcc strc1.o strc2.o str3.s; fi
-gcc -g -O2 -c str1.c str2.c str3.s; gcc "${nfld[@]}" -o once str1.o str2.o str3.o; gcc "${nfld[@]}" -Wl,-O0 -o twice str1.o str2.o str3.o
-says "a string is there once" "1 3" sh -c 'echo $(for f in once twice; do grep -ao "a string of both" $f | wc -l; done)'
+gcc -g -O2 -c str1.c str2.c str3.s; gcc -o ref str1.o str2.o str3.o; gcc "${nfld[@]}" -o once str1.o str2.o str3.o; gcc "${nfld[@]}" -Wl,-O0 -o twice str1.o str2.o str3.o
+# (once for each alignment that a file gives its strings, two on AArch64)
+says "a string is there once" "$(grep -ao "a string of both" ref | wc -l | tr -d ' ') 3" sh -c 'echo $(for f in once twice; do grep -ao "a string of both" $f | wc -l; done)'
 names() { readelf --debug-dump=info "$1" | sed -n 's/(indirect[^)]*)//; s/.*DW_AT_\(name\|producer\|comp_dir\) *://p' | sort; }
 if [ "$(names once)" = "$(names twice)" ] && [ "$(names once | wc -l)" -gt 10 ]; then ok; else bad "debug names of merged strings"; fi
 same_bytes str1.o str2.o str3.o

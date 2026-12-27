@@ -4,7 +4,7 @@
 # NFLD_REQUIRE_NATIVE=1: a missing native build is a failure; NFLD_REQUIRE_TOOLS (lib.sh): also Lua's sources are then required.
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
-[ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld programs: skipped (Linux x86-64 only)"; exit 0; }
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld programs: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
 if [ -n "$native" ]; then export NFCXX_NFLD_BACKEND=mrbbc
 elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then bad "no fresh native build (bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld)"
@@ -12,8 +12,9 @@ fi
 jobs=$(nproc)
 
 # ---- tools/pathb-cg, the repository's code generator: 600 KB of C++, whose output for its own tests is compared
-mkdir cg && printf '%s\0' "$repo"/tools/pathb-cg/*.cpp |
-  (cd cg && xargs -0 -P "$jobs" -n 1 g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c) || bad "compile tools/pathb-cg"
+mkdir cg && for f in "$repo"/tools/pathb-cg/*.cpp "$repo"/tools/qbe-as/*.cpp; do # (its assembler: scripts/pathb-cg.rb)
+  case $f in */qbe-as/main.cpp | */qbe-as/lib.cpp) ;; *) d=${f%/*}; printf '%s\0%s\0' "$f" "cg/${d##*/}-$(basename "$f" .cpp).o" ;; esac
+done | xargs -0 -P "$jobs" -n 2 sh -c 'g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c "$0" -o "$1"' || bad "compile tools/pathb-cg"
 run_cg() { # PROGRAM: what it makes of each test
   for il in "$repo"/tests/pathb-cg/cases/*.ssa; do "$1" "$il" 2>&1; echo "exit $?"; done | sha256sum
 }
@@ -66,9 +67,10 @@ cat > san.c <<'END'
 #include <string.h>
 int main(int argc, char **argv) { char *p = malloc(8); strcpy(p, "fine"); if (argc > 1) p[8] = 1; puts(p); free(p); return 0; }
 END
+protection=-fcf-protection=full; [ "$arch" != aarch64 ] || protection=-mbranch-protection=standard
 for cc in gcc clang; do
   command -v $cc > /dev/null || continue
-  for flags in -fsanitize=address,undefined -fsanitize=thread --coverage "-fstack-protector-all -fcf-protection=full"; do
+  for flags in -fsanitize=address,undefined -fsanitize=thread --coverage "-fstack-protector-all $protection"; do
     rm -f ./*.gcda ./*.gcno # (gcc and clang name san-ref's alike, and neither adds to the other's)
     # shellcheck disable=SC2086
     $cc $flags -o san-ref san.c 2> /dev/null || { echo "nfld programs: $cc $flags is not installed"; continue; }

@@ -10,7 +10,8 @@ nfcxx_mrbbc_fresh() {
   [ "${#lines[@]}" -ge 2 ] && [ "${lines[0]}" = "nfcxx-mrbbc-stamp 1" ] || return 1
   case ${lines[1]} in "digest "*) ;; *) return 1 ;; esac
   case ${lines[1]} in *" root="*) [ "${lines[1]#* root=}" -ef "$root" ] || return 1 ;; esac
-  for path in "${lines[@]:2}"; do
+  unset "lines[0]" "lines[1]"             # (bash 3 makes one word of "${lines[@]:2}" when IFS has no space)
+  for path in "${lines[@]}"; do
     case $path in /*) ;; *) path=$root/$path ;; esac
     [[ -e $path && ! $path -nt $exe ]] || return 1   # (one [[ is a third faster than two [ over the hundred inputs)
   done
