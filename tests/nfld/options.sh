@@ -356,5 +356,41 @@ leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
 
+# -z pack-relative-relocs: the relative relocations in .relr.dyn, when the C library can apply them (it names the version
+# GLIBC_ABI_DT_RELR); else they stay in .rela.dyn. Tables of pointers, far apart and at an odd address.
+{ echo '#include <stdio.h>'; echo 'static int y[500]; int *tab[] = {'; for i in $(seq 0 499); do echo "y+$i,"; done; echo '};'
+  cat <<'END'
+struct __attribute__((packed)) Odd { char c; int *p; } odd = {1, y + 7};
+struct Far { int *a; long gap[100]; int *b[3]; } far = {y, {0}, {y + 1, y + 2, y + 3}};
+int main(void) {
+  int wrong = 0;
+  for (int i = 0; i < 500; i++) wrong += tab[i] != y + i;
+  printf("%d %d %d %d\n", wrong, odd.p == y + 7, far.a == y, far.b[2] == y + 3);
+  return 0;
+}
+END
+} > relr.c
+knows_relr=$(readelf -W -V "$(gcc -print-file-name=libc.so.6)" | grep -c 'GLIBC_ABI_DT_RELR')
+modes="-pie -no-pie"; [ "$knows_relr" != 0 ] && modes="$modes -static-pie"
+gcc -O1 -fPIE -c relr.c || bad "compile relr.c"
+for mode in $modes; do
+  same "pack-relative-relocs $mode" gcc $mode -Wl,-z,pack-relative-relocs relr.o
+done
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
+says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
+says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+
+# An object of more than 65279 sections: the header's counts are in section 0, and a symbol's section in .symtab_shndx
+{ echo '#include <stdio.h>'
+  for i in $(seq 0 65999); do echo "int v$i = $((i % 251));"; done
+  for i in $(seq 0 999 65999); do echo "static int *p$i = &v$i;"; done
+  printf 'int main(void) { int s = 0;\n'
+  for i in $(seq 0 999 65999); do echo "s += *p$i + v$i;"; done
+  echo 'printf("%d\n", s); return 0; }'; } > many.c
+gcc -O0 -fdata-sections -c many.c || bad "compile many.c"
+same "an object of more than 65279 sections" gcc -pie many.o
+same "an object of more than 65279 sections, --gc-sections" gcc -pie -Wl,--gc-sections many.o
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

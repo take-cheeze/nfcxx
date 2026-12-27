@@ -87,9 +87,13 @@ commons, and strings are not merged, which the last link does. GNU ld, gold, lld
 `-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
 to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
 
+`-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
+`GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
+encoding is per output section, so it needs no second layout.
+
 ## What it does not do
 
-An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
+An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, an output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and

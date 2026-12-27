@@ -1,0 +1,1 @@
+- `nfld` handles `-z pack-relative-relocs` (it was accepted and ignored): relative relocations go to `.relr.dyn`, which takes about 14 MB off the whole-world Discourse binary's relocation table.
