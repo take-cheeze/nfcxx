@@ -304,6 +304,7 @@ class Program:
         self.held: list = []  # (first byte, end, engine, signal) of the ring's chunks
         self.head, self.turns = 0, 0
         self.coming: dict[int, int] = {}  # buffers a copy engine fills -> its signal
+        self.going: dict[int, int] = {}  # planes it reads -> its signal
         self.known: dict = {}  # (waiting engine, engine) -> last signal waited for
 
     # -- signals -----------------------------------------------------------------
@@ -980,8 +981,25 @@ class Program:
         if self.open and self.open[1] & {to.part[0][1], b.root}:
             self._sync()
         self._use(b, "all")
+        if to.part[0][1] in self.going:  # rows made before must have left
+            w = self.going.pop(to.part[0][1])
+            self._wait(self.e_main, w)
         part = [tuple(v + first * k for v in to.part[0])]
         self._split(b, [(0, k)], b.rows, part, True)
+
+    def emit_rows(self, names, x: Planes, first: int, rows: int, at: int) -> None:
+        """Write the high and the low bytes of ``rows`` rows that ``split_rows`` made to two
+        outputs of bytes, from byte ``at`` on, by copy engine 4."""
+        self._wait(self.e_consts, self.signal(self.e_main, self.main))
+        size = rows * x.k
+        for name, plane in zip(names, x.part[0][1:], strict=True):
+            if self.image.codes.get(name) != 1 or not x.turned:
+                raise ValueError(f"{name}: emit_rows needs an output of bytes")
+            if not 0 <= at <= int(np.prod(self.image.shapes[name])) - size:
+                raise ValueError(f"{name}: elements outside")
+            slot = gs.slot_io(self.image.names.index(name))
+            self.consts.save(plane + first * x.k, slot, at, size)
+        self.going[x.part[0][1]] = self.signal(self.e_consts, self.consts)
 
     def split_last(self, b: Codes, to: Planes) -> None:
         """The last segment of an ``archive``."""
@@ -1184,7 +1202,10 @@ class Shape(NamedTuple):
     """The attention half of a decoder layer: ``heads`` query heads of ``size``, of which
     ``heads / cached`` share a head of the cache of ``slots`` positions; the last ``rows``
     positions are new. The last ``recent`` positions of the cache of v are passed as codes
-    (0: as many as leave whole segments of a product)."""
+    (0: as many as leave whole segments of a product). ``in_place``: the new positions come
+    out as the cache is passed, in outputs of the cache's shape of which only the first
+    ``rows`` positions of each head are written. A host that binds them to the cache
+    itself, ``n`` positions further on, has them at position ``n`` without a copy."""
 
     rows: int
     slots: int
@@ -1192,6 +1213,7 @@ class Shape(NamedTuple):
     cached: int
     size: int
     recent: int = 0
+    in_place: bool = False
 
     @property
     def last(self) -> int:
@@ -1338,8 +1360,8 @@ def attention_part(
 
         def late(name: str, j: int) -> Codes:
             x = new(name, j, leaving.get((name, j)))
-            if (name, j) in leaving:
-                p.emit(name + "_new", x, j * rows * size)
+            if (name, j) in leaving and not (sh.in_place and name == "k"):
+                p.emit(name + "_new", x, j * size * (last - rows if sh.in_place else rows))
             return x
 
         order = list(groups)
@@ -1349,6 +1371,9 @@ def attention_part(
             k, v, recent = store[i % sets]
             marks = p.mem.at, p.mem.scratch
             p.split_rows(late("k", j), k, past)
+            if sh.in_place and ("k", j) in leaving:
+                names = "k_high_new", "k_low_new"
+                p.emit_rows(names, k, past, rows, j * past * size)
             k = k._replace(scale=cal["k"][0])
             for at in range(0, len(groups[j]), most):
                 h, n = groups[j][at], len(groups[j][at : at + most])
@@ -1404,9 +1429,14 @@ def decoder_attention_io(sh: Shape, width: int) -> tuple[list, list, tuple]:
     if sh.last > rows:
         ins.append(("v_recent", [cached, sh.last - rows, size]))
     outs = [("y", [rows, width]), ("k_new", new), ("v_new", new)]
+    if sh.in_place:
+        if not past or sh.last < 2 * rows:
+            raise ValueError("in_place: the cache has no room for new positions")
+        outs = [outs[0], *((n + "_new", s) for n, s in ins if n in ("k_high", "k_low"))]
+        outs.append(("v_new", ins[-1][1]))
     names = [n for n, _ in ins[4:]]
     codes = {n: 1 if n.endswith(("high", "low")) else 2 for n in names}
-    return ins, outs, codes | {"k_new": 2, "v_new": 2}
+    return ins, outs, codes | {n: 2 if n in ("k_new", "v_new") else 1 for n, _ in outs[1:]}
 
 
 def cache_inputs(sh: Shape, k: np.ndarray, v: np.ndarray) -> dict:
@@ -1595,9 +1625,9 @@ def decoder_layer_inputs(sh: Shape, x: dict, cal: dict, massive: int) -> dict:
     return decoder_attention_inputs(sh, x | apart, cal["attention"])
 
 
-def decoder_layer_model(sh, w, eps, scale, cal, massive, cores=1, ring=0x100000):
-    ins, outs, codes = decoder_layer_io(sh, w["qkv"].shape[0])
-    program = decoder_layer(sh, w, eps, scale, cal, massive)
+def decoder_layer_model(sh, w, eps, scale, cal, massive, cores=1, ring=0x100000, drop=False):  # fmt: skip
+    ins, outs, codes = decoder_layer_io(sh, w["qkv"].shape[0], drop)
+    program = decoder_layer(sh, w, eps, scale, cal, massive, drop)
     return build(program, ins, outs, cores, codes, ring)
 
 
@@ -1712,14 +1742,18 @@ TINY = 1e-12  # epsilon of a norm that only sets the range
 
 
 def decoder_layer(
-    sh: Shape, w: dict, eps: float, scale: float, cal: dict, massive: int
+    sh: Shape, w: dict, eps: float, scale: float, cal: dict, massive: int, drop=False
 ):
     """A whole layer of PLaMo 3 as a program for ``build``. ``w``: the weights of both
     halves. ``cal``: ``calibrate_decoder_layer``. ``massive``: the channel of the residual
     stream whose values are far larger than the others', kept apart from them.
 
     Inputs and outputs are those of ``decoder_attention``, and ``c [1, rows]`` and ``c_y``,
-    the massive channel. It must be 0 in ``x`` and is 0 in ``y``."""
+    the massive channel. It must be 0 in ``x`` and is 0 in ``y``. ``drop``: ``y`` comes
+    without it, which needs it to be the last one."""
+    width = w["qkv"].shape[0]
+    if drop and massive != width - 1:
+        raise ValueError("only the last channel can be dropped")
     first = attention_part(sh, w, eps, scale, cal["attention"], massive)
     second = mlp_part(w, eps, cal["mlp"], massive)
 
@@ -1731,16 +1765,16 @@ def decoder_layer(
             c = p.copy(c, p.mine(sh.rows, c.cal))
         p.free_after(x)
         x, c = second(p, x, c)
-        p.store("y", x)
+        p.store("y", x.columns(0, width - 1) if drop else x)
         p.store("c_y", c, p.share(sh.rows)[0])
 
     return program
 
 
-def decoder_layer_io(sh: Shape, width: int) -> tuple[list, list, dict]:
+def decoder_layer_io(sh: Shape, width: int, drop=False) -> tuple[list, list, dict]:
     ins, outs, codes = decoder_attention_io(sh, width)
-    c = [1, sh.rows]
-    return [ins[0], ("c", c), *ins[1:]], [outs[0], ("c_y", c), *outs[1:]], codes
+    c, y = [1, sh.rows], ("y", [sh.rows, width - drop])
+    return [ins[0], ("c", c), *ins[1:]], [y, ("c_y", c), *outs[1:]], codes
 
 
 def mlp(rows: int, w_in, w_out, g_in, g_out, eps: float, cal: dict):

@@ -129,9 +129,17 @@ The card adds no error of its own, but 4 bits do. With GPTQ codes the hidden sta
 (layer 0) and 10.0 % (layer 17), median over 32 rows of the held-out prompt. Exact arithmetic with the same
 weights gives the same figures; 8-bit weights give 0.97 and 0.52 %.
 
+## A cache that stays on the card
+
+With `Shape(in_place=True)` the outputs `k_high_new`, `k_low_new` and `v_new` have the shape of the cache inputs, and a pass
+writes only the first `rows` positions of each head. Bound to the cache buffer `n` positions further on, they put
+the new rows at position `n`: three bindings a layer, no copies. The buffer must be longer by that offset, because the
+runtime wants room for the whole tensor. The rest of the buffer stays as it is. `tools/axera/plamo3/run_joined.py` uses it
+for the whole model: 61 ms per token with 4-bit weights and draft trees, against 105 ms of the Pulsar2 layers.
+
 ## Not done
 
-- A runner that uses these layers: the host side of the cache layout, and several layers in one program.
+- Several layers in one program. The head is still a Pulsar2 build.
 - A mix of 8- and 4-bit layers or matrices chosen by the quality of the translations.
 - Shapes whose scores and weights do not fit a core's memory are refused (64 rows of a PLaMo 3 layer with 2048
   slots). One head shared by several cores.
