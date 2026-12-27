@@ -1162,6 +1162,12 @@ edit.call("interpret.c", [
 # Identifiers are kept in UTF-8, which is what gcc's symbols have: `größe` was gr_u00f6_u00dfe, and 15 long in a mangled name
 edit.call("host_envir.h", [
   ["#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS FALSE\n", "#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS TRUE\n", 1]])
+# The name of an unnamed namespace, in a file that defines no external name: made of the file's time and the working directory, which
+# are one for all files of a Nix build. a/x.cc and b/x.cc had one name then, and the linker took the instances of a template
+# for a type of one for those of the other. The path of the file is in it too.
+edit.call("host_envir.c", [
+  ["        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n        }  /* if */\n",
+   "        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n          crc = crc_32(file_name, crc);\n        }  /* if */\n", 1]])
 # The -m options of the unit, for the vector helpers it calls (be/nfcxx_ir.c, ir_vh_unit_target)
 edit.call("fe_wrapup.c", [
   ["#include \"pch.h\"\n", "#include \"pch.h\"\n#define NFCXX_OMP_WRAPUP 1\n#{inc}", 1],

@@ -25,6 +25,15 @@ layout() { local v; for v in 20 23; do "$cxx" -std=c++$v -c layout.cpp -o "$tmp/
 check "layout-compatible classes with bases" layout
 const_params() { local o; for o in 0 2; do "$cxx" -O$o const_params.cpp -o "$tmp/cp" && "$tmp/cp" || { echo "-O$o"; return 1; }; done; }
 check "conversions of const parameters" const_params
+extern_c_vars() { local o; for o in 0 2; do "$cxx" -O$o extern_c_vars.cpp -o "$tmp/ev" && "$tmp/ev" || { echo "-O$o"; return 1; }; done; }
+check "one C variable declared in two namespaces" extern_c_vars
+same_name() ( # (the files have one time, as in a Nix build)
+  cp -r same_name "$tmp/sn" && find "$tmp/sn" -type f -exec touch -d @1 {} + && cd "$tmp/sn" || return 1
+  local o; for o in 0 2; do
+    "$cxx" -O$o -c a/unit.cpp -o a.o && "$cxx" -O$o -c b/unit.cpp -o b.o && "$cxx" main.cpp a.o b.o -o sn && ./sn || { echo "-O$o"; return 1; }
+  done
+)
+check "two files of one name" same_name
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
 check "static strings of two files" strings
 locals() {

@@ -934,6 +934,7 @@
 (function "__sti___18_bitfield_union_cpp_g1"
   (ret void)
   (params)
+  (static)
   (constructor)
   (eval (call void &"_ZN2V2C1Ev" @"gv2"))
   (return))

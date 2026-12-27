@@ -2,3 +2,5 @@
 - The `v` constraint of asm operands, any vector register, is taken (Highway's AVX-512 conversions).
 - A loop whose test is made again after it (`while (p != end && ...) ...; if (p != end)`) could read the second test's result from nowhere: such a loop is no longer turned round (graphite2 refused every font).
 - Conversions of a `const float` parameter to an integer compile (protobuf's `sort` with `std::greater<int>`).
+- Two files with the same name in different directories link into one program: their start-up routines clashed, and templates over a type of an unnamed namespace could be mixed up (protobuf's tests).
+- A variable with C linkage that is declared in two namespaces is one variable (it was looked for under a name with `.1`).
