@@ -132,11 +132,12 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | an expression for each pixel | `geq` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo stereo3d` |
 | the whole frame's sum, least and largest | `maskfun normalize` |
+| an element that is a second video | `morpho` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 
-That is 154 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 50%, on 17 of its pixel
+That is 155 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 50%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
@@ -144,6 +145,9 @@ compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and
 `maskfun` and `normalize` need the sum, the least and the largest of a whole plane. The models get them from `Add`, `Min` and `Max` of the
 plane's two halves, again and again, so no backend has anything new to do. `maskfun` at 1080p, one thread: 0.26 ms with gcc, 0.67 with
 Path B.
+
+`morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
+work grows with its size: above 121 pixels it is refused, as is `structure=first`.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the

@@ -250,6 +250,14 @@ BRANCHES += [(f, "split[a][b];[b]hflip[c];[a][c]guided=guidance=on" + c) for f i
 BRANCHES += [(f, "split[a][b];[b]crop=20:30[c];[a][c]scale2ref=" + c + "[d][e];[d]pad=60:70[f];[e]pad=60:70[g];[f][g]hstack") for f in ("gray", "yuv420p", "rgb24") for c in ("iw:-2", "main_w:main_h/2", "w=oh*main_a:h=ih", "20:30:flags=area")]
 
 
+# The element of morpho is the second input: its pixels of 128 and more. All the sizes and modes, and an element with nothing in it
+BRANCHES += [(f, f"split[a][b];[b]crop={size}:7:9[c];[a][c]morpho={mode}") for f in ("gray", "gbrp", "yuv444p") for size in ("3:3", "5:4", "1:1", "7:2")
+             for mode in ("erode", "dilate", "open", "close", "gradient", "tophat", "blackhat")]
+BRANCHES += [("yuv420p", "split[a][b];[b]crop=10:6:4:8[c];[a][c]morpho=" + c) for c in ("open", "gradient:planes=2", "dilate:planes=1")]
+BRANCHES += [("gray", "split[a][b];[b]crop=11:11:5:6[c];[a][c]morpho=open")]  # the largest element that has a model
+BRANCHES += [("gray", "split[a][b];[b]crop=3:3,lut=" + c + "[d];[a][d]morpho=blackhat") for c in ("0", "127", "128")]
+
+
 # Conversions and scaling, with what follows the filters on the command line
 SCALES = [(f, c, "") for f, c in (
     ("yuv420p", "scale=97:41"), ("yuv420p", "scale=iw*2:ih*2:flags=bilinear"), ("yuv420p", "scale=20:-2"), ("yuv420p", "scale=w=-4:h=in_h/2"),
@@ -454,7 +462,7 @@ def commands():
                  "geq", "geq=r=1", "geq=T", "geq=lum=9:r=9", "geq='sin(p(X,Y)*X)'", "geq='p(X,Y)/(p(X+1,Y)-9)'", "geq='sqrt(p(X,Y)-p(X+1,Y))'", "geq='lumsum(X,Y)'", "geq='pow(p(X,Y),X)'", "geq='p(0/0,Y)'", "geq=9:i=cubic",
                  "format=rgb24,geq=r=1", "format=rgb24,split[a][b];[a][b]haldclut", "scale2ref", "deblock",
                  "bitplanenoise", "bitplanenoise=1:1,crop=1:1,bitplanenoise=1:1", "pp7", "crop=7:9,pp7=5", "crop=9:9,nlmeans=r=19", "nlmeans=r=19", "vaguedenoiser=type=bayes", "vaguedenoiser=0", "crop=4:4,vaguedenoiser",
-                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
+                 "owdenoise", "format=yuv420p,owdenoise=cs=0", "split[a][b];[a][b]morpho", "split[a][b];[b]crop=3:3[c];[a][c]morpho=structure=first", "split[a][b];[b]crop=12:11[c];[a][c]morpho", "v360=e:eac", "v360=tetrahedron:e", "v360=out_stereo=sbs", "v360=alpha_mask=1", "v360=interp=lanczos", "v360=w=20", "v360=in_forder=rrudfb"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))
     for text in ("ffmpeg -i a.mp4 -vf format=gray,negate b.mp4", "ffmpeg -s 9x9 -i a -vf negate b", "ffmpeg -s 9x9 -pix_fmt gray -i a -s 0x3 b",

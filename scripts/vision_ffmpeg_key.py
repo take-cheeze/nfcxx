@@ -2,7 +2,7 @@
 (scripts/vision_ffmpeg_filters.py has the others): their options, as the operators of scripts/vision_filters_key.py."""
 import numpy as np
 
-from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _choice, _float, _floats, _int, _planes, _read_rows, _rgb, colour, evaluate, f32, one, whole
+from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _alike, _choice, _float, _floats, _int, _planes, _read_rows, _rgb, colour, evaluate, f32, one, whole
 from vision_ffmpeg_text import switch
 from vision_filters_key import libm
 
@@ -225,6 +225,24 @@ def _maskfun(f, o):
     f.on(range(len(f.sub)), "maskfun", low=low, high=high, fill=min(fill, 255), limit=limit if pixels and limit <= 255 * pixels else -1, chosen=chosen)
 
 
+_MORPHS = ("erode", "dilate", "open", "close", "gradient", "tophat", "blackhat")
+
+
+def _morpho(fs, o):
+    """The second input is the element, of every frame anew."""
+    _alike(fs, False)
+    f, element = fs
+    mode = _choice(o, "mode", "erode", {m: m for m in _MORPHS} | {str(i): m for i, m in enumerate(_MORPHS)})
+    if o.get("structure", "all") not in ("all", "1"):
+        raise ValueError("morpho: the element of the first frame only")
+    for p in _planes({"planes": o.get("planes", "7")}, f):
+        h, w = element.size(p)
+        if h * w > 121:
+            raise ValueError(f"morpho: an element of {w}x{h}")
+        f.on([p], "morpho", others=[element], mode=mode)
+    return f
+
+
 def _normalize(f, o):
     if _int(o, "smoothing", 0, 0, 2 ** 28):
         raise ValueError("normalize: smoothing is over the frames before")
@@ -321,6 +339,7 @@ FILTERS = {
     "edgedetect": (PLANAR, ["high", "low", "mode", "planes"], one(_edgedetect)),
     "maskfun": ((*P4, "gray", "yuva420p", "yuva444p", "gbrp", "gbrap"), ["low", "high", "planes", "fill", "sum"], one(_maskfun)),
     "normalize": ((*RGBS, *RGBA4, "gbrap"), ["blackpt", "whitept", "smoothing", "independence", "strength"], one(_normalize)),
+    "morpho": ((*P4, "gray", "gbrp", "yuva420p", "yuva444p", "gbrap"), ["mode", "planes", "structure"], _morpho),
     "delogo": ((*P4, "gray", "yuva420p"), ["x", "y", "w", "h", "show"], one(_delogo)),
     "stereo3d": ((*P4, *RGBS, *RGBA4, *YUVA), ["in", "out"], one(_stereo3d)),
     "lut3d": ((*RGBS, *RGBA4, "gbrap"), ["file", "clut", "interp"], one(_lut3d)),

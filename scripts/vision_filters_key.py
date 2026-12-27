@@ -9,7 +9,7 @@ import functools
 
 import numpy as np
 
-from vision_filters import _around, _clip, _distance, _overlay, _pad
+from vision_filters import _around, _clip, _distance, _join, _overlay, _pad
 
 
 @functools.cache
@@ -658,6 +658,49 @@ def _lut3d(g, planes, a, point=None):
     return [(c * np.float32(255)).byte() for c in out]
 
 
+def _morpho(g, planes, a):
+    """Erosion, dilation and what is made of them, by an element that is the second image: its pixels of 128 and more, the middle
+    one (rounded to the left and up) at the pixel; outside of the first image is nothing. vf_morpho.c; an empty element copies."""
+    v, element = planes
+    cx, cy = (element.w - 1) // 2, (element.h - 1) // 2
+    ats = [(j, i) for j in range(element.h) for i in range(element.w)]
+    ons = [_spread(g, g.pick(g.pick(element, 2, [j]), 3, [i]), v) for j, i in ats]
+
+    def run(x, least):
+        none, out = 255 if least else 0, None
+        for (j, i), on in zip(ats, ons):
+            moved = x
+            for axis, d in ((2, j - cy), (3, i - cx)):
+                n = moved.size[axis - 2]
+                if not d:
+                    continue
+                if abs(d) >= n:
+                    moved = g.flat(moved.h, moved.w, none)
+                    break
+                kept = g.pick(moved, axis, range(max(d, 0), n + min(d, 0)))
+                beyond = g.flat(*((abs(d), moved.w) if axis == 2 else (moved.h, abs(d))), none)
+                moved = _join(g, axis, [kept, beyond] if d > 0 else [beyond, kept])
+            moved = g.where("Greater", on, 127, moved, none)
+            out = moved if out is None else (g.min if least else g.max)(out, moved)
+        return out
+
+    mode = a["mode"]
+    if mode in ("erode", "dilate"):
+        out = run(v, mode == "erode")
+    elif mode in ("open", "tophat"):
+        out = run(run(v, True), False)
+    elif mode in ("close", "blackhat"):
+        out = run(run(v, False), True)
+    else:  # gradient
+        out = g.clamp(g.sub(run(v, False), run(v, True)))
+    if mode == "tophat":
+        out = g.clamp(g.sub(v, out))
+    elif mode == "blackhat":
+        out = g.clamp(g.sub(out, v))
+    largest = _spread(g, _whole_plane(g, element, "max"), v)
+    return [g.where("Greater", largest, 127, out, v)]
+
+
 _KEY = ("color", "table", "first")
 _HSV = ("saturation", "hue", "value", "key", "shrink")
 WRITTEN = {
@@ -674,6 +717,7 @@ WRITTEN = {
     "delogo": (("box", "show"), _delogo),
     "maskfun": (("low", "high", "fill", "limit", "chosen"), _maskfun),
     "normalize": (("black", "white", "mix"), _normalize),
+    "morpho": (("mode",), _morpho),
     "checkerboard": ((), _checkerboard),
     "anaglyph": (("matrix",), _anaglyph),
     "lut3d": (("interp", "at", "part", "step", "points"), _lut3d),
