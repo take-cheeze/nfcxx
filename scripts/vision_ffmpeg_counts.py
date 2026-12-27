@@ -22,6 +22,8 @@ def _histeq(f, o):
 def _midequalizer(fs, o):
     _alike(fs)
     f = fs[0]
+    if f.w * f.h > 2 ** 24:
+        raise ValueError("midequalizer: more than 2^24 pixels, which ffmpeg counts in float")
     for p in _planes(o, f):
         f.on([p], "midequalizer", others=fs[1:])
     return f
