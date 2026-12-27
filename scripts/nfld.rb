@@ -45,6 +45,8 @@ module Nfld
   STT_IFUNC = 10
   SHN_ABS = 0xfff1
   SHN_COMMON = 0xfff2
+  SHN_XINDEX = 0xffff
+  SHT_SYMTAB_SHNDX = 18
 
   PAGE = 0x1000
   BASE = 0x400000
@@ -226,9 +228,16 @@ module Nfld
     def read(groups)
       shoff = @data.byteslice(@base + 40, 8).unpack1("Q<")
       num = u16(60)
-      raise Error, "#{@name}: too many sections" if num == 0 || shoff + 64 * num > @size
+      strings = u16(62)
+      # (with 0xff00 sections or more the header has no room for their number: section 0 has it, and which holds the names)
+      if shoff != 0 && shoff + 64 <= @size
+        num = @data.byteslice(@base + shoff + 32, 8).unpack1("Q<") if num == 0
+        strings = @data.byteslice(@base + shoff + 40, 4).unpack1("V") if strings == SHN_XINDEX
+      end
+      raise Error, "#{@name}: no sections" if num == 0
+      raise Error, "#{@name}: its sections are outside the file" if shoff + 64 * num > @size
       heads = @data.byteslice(@base + shoff, 64 * num).unpack("Q<*")  # eight words a section
-      names = @base + heads[8 * u16(62) + 3]
+      names = @base + heads[8 * strings + 3]
       @sections = Array.new(num)
       @symtab = []
       @nsyms = 0
@@ -256,7 +265,7 @@ module Nfld
           @strtab = @base + heads[8 * link + 3]
         when SHT_RELA then relas << info << pos << size
         when 9 then raise Unsupported, "#{@name}: SHT_REL relocations"
-        when 18 then raise Unsupported, "#{@name}: more than 65279 sections"
+        when SHT_SYMTAB_SHNDX then @xindex = @data.byteslice(pos, size).unpack("V*")
         when SHT_GROUP then group_heads << pos << size << info
         else
           name = cstring(names + (w & 0xffffffff))
@@ -272,7 +281,7 @@ module Nfld
             ordered << s << link if flags & SHF_LINK_ORDER != 0 && link != 0
             if flags & SHF_COMPRESSED != 0
               kind, _, s.size, s.align = @data.byteslice(pos, 24).unpack("VVQ<Q<")
-              raise Unsupported, "#{@name}: section #{name} is compressed with #{kind == 2 ? "zstd" : "method #{kind}"}, not zlib" if kind != 1
+              raise Unsupported, "#{@name}: section #{name} is compressed with method #{kind}, not zlib or zstd" if kind != 1 && kind != 2
               s.flags = flags & ~SHF_COMPRESSED
               s.packed = size
             end
@@ -292,11 +301,18 @@ module Nfld
       end
     end
 
+    # The number of the section of symbol i, whose word is w: one past 0xfeff is in a table of its own
+    def section_index(i, w)
+      shndx = w >> 48
+      shndx == SHN_XINDEX ? @xindex[i] : shndx
+    end
+
     # A section's bytes
     def bytes(s)
       return @data.byteslice(s.pos, s.size) if s.packed == 0
-      text = Inflate.new(@data, s.pos + 24, s.pos + s.packed, s.size).run
-      raise Error, "#{@name}: section #{s.name}: its zlib data is damaged" if text.nil?
+      zstd = @data.getbyte(s.pos) == 2 # (the compression header's method)
+      text = zstd ? Zstd.new(@data, s.pos + 24, s.pos + s.packed).run : Inflate.new(@data, s.pos + 24, s.pos + s.packed, s.size).run
+      raise Error, "#{@name}: section #{s.name}: its #{zstd ? "zstd" : "zlib"} data is damaged" if text.nil?
       raise Error, "#{@name}: section #{s.name} is #{text.bytesize} bytes, not #{s.size}" if text.bytesize != s.size
       text
     end
@@ -311,7 +327,7 @@ module Nfld
         next if words[0] & 1 == 0
         name = symbol_name(sym)
         if name.empty? # (a section symbol names the group by its section)
-          sec = @sections[@symtab[3 * sym] >> 48]
+          sec = @sections[section_index(sym, @symtab[3 * sym])]
           name = sec.nil? ? "" : sec.name
         end
         if groups.key?(name)
@@ -339,7 +355,7 @@ module Nfld
       if shndx == SHN_ABS
         s.kind = STRONG
       elsif shndx != 0
-        s.section = @sections[shndx]
+        s.section = @sections[section_index(i, w)]
         s.kind = s.section.nil? || !s.section.live ? UNDEF : STRONG
         s.weak_ref = false
       end
@@ -1497,12 +1513,13 @@ module Nfld
         shndx = w >> 48
         other = w >> 40 & 3
         s.other = other if other != 0 && (s.other == 0 || other < s.other)
-        section = shndx == 0 || shndx >= 0xff00 ? nil : obj.sections[shndx]
-        if shndx == 0 || (shndx < 0xff00 && (section.nil? || !section.live)) # (a dropped group's: the kept one defines it)
+        reserved = shndx >= 0xff00 && shndx != SHN_XINDEX
+        section = shndx == 0 || reserved ? nil : obj.sections[obj.section_index(i, w)]
+        if shndx == 0 || (!reserved && (section.nil? || !section.live)) # (a dropped group's: the kept one defines it)
           s.type = STT_TLS if @o.relocatable && s.kind < WEAK && w >> 32 & 15 == STT_TLS # (the next linker wants it said)
           reference(s, weak)
         else
-          raise Error, "#{obj.name}: symbol #{s.name} in section #{shndx}" if shndx >= 0xff00 && shndx != SHN_ABS && shndx != SHN_COMMON
+          raise Error, "#{obj.name}: symbol #{s.name} in section #{shndx}" if reserved && shndx != SHN_ABS && shndx != SHN_COMMON
           define(s, obj, shndx == SHN_COMMON ? COMMON : weak ? WEAK : STRONG, section, symtab[3 * i + 1], symtab[3 * i + 2], w >> 32 & 15)
         end
         i += 1
@@ -1868,8 +1885,7 @@ module Nfld
       i = 1
       while i < obj.nsyms
         w = obj.symtab[3 * i]
-        shndx = w >> 48
-        s = obj.sections[shndx]
+        s = obj.sections[obj.section_index(i, w)]
         if !s.nil? && !s.strings.nil? && w >> 32 & 15 != STT_SECTION
           sym = obj.symbol(i)
           sym.value = s.strings[obj.symtab[3 * i + 1]] if sym.section.equal?(s)
@@ -3550,7 +3566,7 @@ module Nfld
       put(".strtab", 3, 0, @strtab, 1)
       put(".shstrtab", 3, 0, "", 1)
       count = @heads.bytesize / 64
-      raise Error, "more than 65279 sections" if count >= 0xff00
+      raise Unsupported, "-r: more than 65279 sections" if count >= 0xff00
       at = @heads.bytesize - 64 # (its own names are known now)
       @heads[at + 24, 16] = [@at, @names.bytesize].pack("Q<Q<")
       File.binwrite(@o.out, @names, @at)
@@ -3611,5 +3627,6 @@ module Nfld
 end
 
 require_relative "nfld-script"
+require_relative "nfld-zstd"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__

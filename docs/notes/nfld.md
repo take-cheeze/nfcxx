@@ -34,7 +34,10 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
   than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
   and constants (`.rodata.cst16`) are merged the same way.
-- Thin archives, and debug sections compressed with zlib (`Nfld::Inflate`, as mrbbc's runtime has no Zlib).
+- Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
+  mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
+  slice of a String, and appending to the String then copies all of it, which made one link take a second more.
+- Objects of 65280 sections and more.
 
 rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
 
@@ -107,7 +110,7 @@ GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and
 
 ## What it does not do
 
-An error with exit status 3: some commands of linker scripts (above), other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
+An error with exit status 3: some commands of linker scripts (above), other machines, LTO objects, a `-r` output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and
