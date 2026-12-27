@@ -307,8 +307,12 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
       "module_exec", "binding", "callcc"};
   static const std::set<std::string> sends = {"send", "__send__", "public_send"};
   std::set<std::string> computed_names;
-  // (a self call: x.load is Marshal's or the program's own)
-  static const std::set<std::string> loads = {"require", "require_relative", "load", "autoload"};
+  // (a self call: x.load is Marshal's or the program's own. With MRBBC_CLOSED_REQUIRES every file a require names is compiled in, as
+  // rebinding_prepare has it, so only Kernel's load brings in code: a program's own load is no such thing)
+  const bool closed_requires = std::getenv("MRBBC_CLOSED_REQUIRES") != nullptr;
+  const std::set<std::string> loads = closed_requires ? (sh.defined.count("load") != 0 ? std::set<std::string>{}
+                                                                                       : std::set<std::string>{"load"})
+                                                      : std::set<std::string>{"require", "require_relative", "load", "autoload"};
   for (const mrb::Irep *irep : all) {
     const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {

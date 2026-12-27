@@ -1609,7 +1609,8 @@ It is right only while the program's own code is all that calls its methods and 
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
 - a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
-  a `method_missing` or loads code has no type flow at all;
+  a `method_missing` or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
+  `require`, `require_relative` and `autoload`, which may name a file the program lacks;
 - a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
   `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
