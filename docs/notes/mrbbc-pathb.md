@@ -6043,7 +6043,8 @@ tens of thousands of pairs of a class and a name, misses included.
 - `site_answers` (SITE_ANSWERS) has what the send cells were last filled with, by the receiver's class (a class value: itself), the name, the
   finder and the count of arguments, for one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that
   any caller and any receiver of the class gets are in it: a fast cell (public or a self call, no alias or `define_method` body), or a miss.
-  A value of a core class keeps the program's method in its cell as a plain object does.
+  A value of a core class keeps the program's method in its cell as a plain object does, except under a builtin's name: while an alias of
+  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), and nothing found then is kept.
 - `core_rows` is the index of `mrbbc_core_methods`' lines by class name; a class of the program, which has no line, read them all.
 - A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
   and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.

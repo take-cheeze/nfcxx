@@ -22606,6 +22606,10 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
+  /* (an alias of the builtin runs on this very value: the answer is for it alone) */
+  if (prim && alias_skips(recv, name))
+    return finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
+                                                          : mrbbc_find_any(recv, name, argc, kw);
 #if METH_CACHE_PRUNE
   key = name != NULL ? site_key(recv, prim, plain) : NULL;
   if (key != NULL) {
@@ -22644,8 +22648,10 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
   }
 #if METH_CACHE_PRUNE
-  if (prim && id >= 0 && name != NULL && class_of_value(recv) != NULL) {
-    /* a value of a core class, and the method that the program gives the class: kept as a plain object's is */
+  if (prim && id >= 0 && name != NULL && !builtin_name(name) && class_of_value(recv) != NULL) {
+    /* a value of a core class, and the method that the program gives the class: kept as a plain object's is. Not under a builtin's
+     * name: an alias of the builtin hides the program's method from the value it runs on (alias_skips), which a site that takes
+     * the hit in place does not ask. */
     MClass *owner = pending_alias_owner;
     MHit h = find_chain_hit(class_of_value(recv), name, NULL);
     MDef buf;

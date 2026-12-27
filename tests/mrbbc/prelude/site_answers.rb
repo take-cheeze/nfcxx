@@ -194,3 +194,50 @@ class Row
   remove_method :last
 end
 p ends(row)
+
+# a builtin's name, redefined on a core class or a subclass of one over an alias of the builtin, at sites that have asked before
+class Hash
+  alias plain_reject reject
+  def reject(&b) = [:hash, plain_reject(&b).to_a]
+end
+class Bag
+  alias plain_select select
+  def select(&b) = [:bag, plain_select(&b).to_a]
+end
+class String
+  alias plain_upcase upcase
+  def upcase = "<#{plain_upcase}>"
+end
+class Array
+  alias plain_first first
+  def first(*a) = [:first, plain_first(*a)]
+end
+def redone(v) = [v.reject { |k, _| k == :a }, v.select { |k, _| k == :a }]
+def loud(v) = v.upcase
+3.times do
+  p redone({ a: 1, b: 2 }), redone(Bag.new.merge!(a: 1, b: 2))
+  p loud("ab"), loud(Text.new("cd")), loud("ab"), [5, 6].first, [5, 6].first(1)
+end
+
+# the builtin aliased in a subclass that then overrides it, by the alias and by super
+class Keyed < Hash
+  alias_method :plain_set, :[]=
+  alias_method :plain_update, :update
+  alias_method :plain_key?, :key?
+  alias_method :plain_get, :[]
+  def []=(k, v)
+    plain_set(k.to_s, v)
+  end
+  def update(o) = o.each { |k, v| self[k] = v } && self
+  alias_method :merge!, :update
+  def key?(k) = super(k.to_s)
+  alias_method :include?, :key?
+  def [](k) = super(k.to_s)
+end
+3.times do
+  k = Keyed.new
+  k[:a] = 1
+  k.update(b: 2).merge!(c: 3)
+  k.plain_update("d" => 4)
+  p k, [k[:a], k.plain_get("b"), k.plain_get(:b)], [k.key?(:c), k.include?(:d), k.plain_key?(:c), k.plain_key?("c")]
+end
