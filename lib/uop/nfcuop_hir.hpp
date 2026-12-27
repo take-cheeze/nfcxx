@@ -17,7 +17,7 @@
 // Transpose Reshape Squeeze Unsqueeze Expand ReduceSum ReduceMean ReduceMax ReduceMin Softmax LogSoftmax Slice Concat Pad (mode constant)
 // Pow Floor Ceil IsNaN IsInf CumSum ReduceProd ArgMax ArgMin Tile Gather Conv MaxPool AveragePool BatchNormalization (inference)
 // InstanceNormalization LayerNormalization Flatten GlobalAveragePool, and the int8 quantization operators QuantizeLinear DequantizeLinear (per tensor and per
-// axis) MatMulInteger QLinearMatMul (ONNX's versions 13 and 10; there is no uint8 dtype: the reader takes a uint8 tensor that only quantization reads as int8 less by 128) (see the operator
+// axis) MatMulInteger QLinearMatMul QLinearConv (ONNX's versions 13 and 10), the com.microsoft ones of is_contrib_operator, MaxPool of int8 ( there is no uint8 dtype: the reader takes a uint8 tensor that only quantization reads as int8 less by 128) (see the operator
 // notes in nfcuop_lower.cpp for their lowering and cost). A dimension may be
 // a symbol (ONNX dim_param, e.g. "N"): see Dim, Graph::bind and Evaluator below. Everything is static once the symbols are bound.
 // See docs/notes/uop.md.
@@ -112,6 +112,9 @@ int onnx_dtype(DType d);
 // Whether `op` is an operator of the ONNX standard (the operators the hir names with ONNX's names). False for the operators with no
 // ONNX counterpart: Log2 Log10 Expm1 Log1p Atan2 BitwiseLeftShift BitwiseRightShift. The reader refuses them, to_onnx refuses them.
 bool is_onnx_operator(const std::string& op);
+// Whether `op` is one of the com.microsoft quantized operators that hir has as its own (a node of it has no domain here; the reader and
+// to_onnx put it in com.microsoft): QLinearAdd QLinearAveragePool QLinearGlobalAveragePool QGemm QLinearSoftmax.
+bool is_contrib_operator(const std::string& op);
 
 // ---- custom operators ----
 // An operator of a domain of its own: what its outputs are, and what they contain. The lowering to UOps does not know it, so a graph
@@ -153,7 +156,7 @@ class Graph {
   std::vector<int> add_custom_node(const std::string& domain, const std::string& op, std::vector<int> inputs, std::vector<Attribute> attrs = {},
                                    const std::vector<std::string>& out_names = {}, const std::string& node_name = "");
 
-  // The reader for to_onnx's format: parses a ModelProto (any producer; IR version 3+, default-domain opset 13+; nodes, initializers
+  // The reader for to_onnx's format: parses a ModelProto (any producer; IR version 3+, default-domain opset 13+, or 11 for the operators that mean the same there; auto_pad becomes pads; nodes, initializers
   // in raw_data or the typed fields, Constant nodes, int/ints/float/floats/string/tensor attributes, static shapes) and adds its
   // values to this graph. Values whose names already exist here (inputs, initializers, node outputs) are the existing values
   // (dtype and shape must agree, else Error), a node whose output exists is skipped, everything else is appended: this is how a

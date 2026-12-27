@@ -312,6 +312,40 @@ bool same_array(const Array& a, const Array& b) {
 
 }  // namespace
 
+// auto_pad of a convolution or pooling as the pads it means for an input of `x`'s shape (ONNX's rule), since the hir takes only pads. Where
+// that cannot be worked out (a spatial size is a symbol, an attribute has the wrong length) the node stays as it is, to be refused.
+void resolve_auto_pad(const std::string& op, const Shape& x, const Shape* w, std::vector<Attribute>& attrs) {
+  if (op != "Conv" && op != "QLinearConv" && op != "MaxPool" && op != "AveragePool" && op != "QLinearAveragePool") return;
+  const Attribute* mode = nullptr;
+  Shape kernel, strides, dilations;
+  for (const Attribute& a : attrs) {
+    if (a.name == "auto_pad") mode = &a;
+    else if (a.name == "kernel_shape") kernel = a.ints;
+    else if (a.name == "strides") strides = a.ints;
+    else if (a.name == "dilations") dilations = a.ints;
+    else if (a.name == "pads") return;  // both is not allowed
+  }
+  if (!mode || x.size() < 3) return;
+  const std::string how = mode->s;
+  if (how != "VALID" && how != "SAME_UPPER" && how != "SAME_LOWER") return;
+  const size_t d = x.size() - 2;
+  if (kernel.empty() && w && w->size() == d + 2) kernel.assign(w->begin() + 2, w->end());
+  if (strides.empty()) strides.assign(d, 1);
+  if (dilations.empty()) dilations.assign(d, 1);
+  if (kernel.size() != d || strides.size() != d || dilations.size() != d) return;
+  Shape pads(2 * d, 0);
+  if (how != "VALID")
+    for (size_t k = 0; k < d; k++) {
+      const int64_t in = x[2 + k], s = strides[k];
+      if (in < 1 || s < 1) return;
+      const int64_t all = std::max<int64_t>(((in + s - 1) / s - 1) * s + (kernel[k] - 1) * dilations[k] + 1 - in, 0);
+      pads[k] = how == "SAME_UPPER" ? all / 2 : all - all / 2;
+      pads[d + k] = all - pads[k];
+    }
+  attrs.erase(std::remove_if(attrs.begin(), attrs.end(), [](const Attribute& a) { return a.name == "auto_pad"; }), attrs.end());
+  attrs.push_back(Attribute::Ints("pads", pads));
+}
+
 std::vector<int> Graph::merge_onnx(const std::string& bytes) {
   std::vector<Bytes> nodes, inits, inputs, outputs;
   int64_t opset = 0;
@@ -339,7 +373,18 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
     }
   }
   if (!has_graph) throw Error("onnx import: the model has no graph");
-  if (opset < 13) throw Error("onnx import: the default-domain opset is " + std::to_string(opset) + "; opset 13 or newer is needed");
+  // opsets 11 and 12 only for operators that mean there what they mean from 13 on (a quantized model of those opsets has these)
+  if (opset < 13) {
+    static const std::set<std::string> same = {"Add", "AveragePool", "Clip", "Constant", "Conv", "DequantizeLinear", "Flatten", "Gemm", "GlobalAveragePool", "Identity",
+                                               "MatMul", "MaxPool", "Mul", "QGemm", "QLinearAdd", "QLinearAveragePool", "QLinearConv", "QLinearGlobalAveragePool",
+                                               "QLinearMatMul", "QLinearSoftmax", "QuantizeLinear", "Relu", "Reshape", "Transpose"};
+    for (const Bytes& b : nodes) {
+      const NodeMsg n = read_node(b);
+      if (opset < 11 || !same.count(n.op))
+        throw Error("onnx import: the default-domain opset is " + std::to_string(opset) + "; opset 13 or newer is needed (for " + n.op + ")");
+    }
+    if (nodes.empty()) throw Error("onnx import: the default-domain opset is " + std::to_string(opset) + "; opset 13 or newer is needed");
+  }
 
   std::map<std::string, int> local;  // name in the model -> value id here
   auto check_existing = [&](int id, DType d, const Dims& shape, const std::string& name) {
@@ -391,14 +436,30 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
     if (n.domain == "ai.onnx") n.domain.clear();
     if (std::any_of(n.in.begin(), n.in.end(), [&](const std::string& s) { return u8.count(s) != 0; })) {
       auto is_u8 = [&](size_t k) { return k < n.in.size() && u8.count(n.in[k]) != 0; };
-      const bool moves = n.op == "Identity" || n.op == "Reshape" || n.op == "Transpose" || n.op == "Squeeze" || n.op == "Unsqueeze";
-      // an omitted zero point would be 0, which has moved to -128
-      const bool quant = ((n.op == "QuantizeLinear" || n.op == "DequantizeLinear") && is_u8(2)) || n.op == "QLinearMatMul" ||
-                         (n.op == "MatMulInteger" && (!is_u8(0) || is_u8(2)) && (!is_u8(1) || is_u8(3)));
-      if (!n.domain.empty() || !(moves || quant))
+      // which inputs are a tensor and its zero point (both move, or neither: an omitted zero point would be 0, which has moved to -128),
+      // and which zero point is the output's
+      struct Quantized { const char* op; std::vector<std::pair<int, int>> pairs; int out; };
+      static const std::vector<Quantized> quantized = {
+          {"QuantizeLinear", {}, 2}, {"DequantizeLinear", {{0, 2}}, -1}, {"MatMulInteger", {{0, 2}, {1, 3}}, -1},
+          {"QLinearMatMul", {{0, 2}, {3, 5}}, 7}, {"QLinearConv", {{0, 2}, {3, 5}}, 7}, {"QLinearAdd", {{0, 2}, {3, 5}}, 7},
+          {"QGemm", {{0, 2}, {3, 5}}, 8}, {"QLinearAveragePool", {{0, 2}}, 4}, {"QLinearGlobalAveragePool", {{0, 2}}, 4},
+          {"QLinearSoftmax", {{0, 2}}, 4}};
+      // these put out the elements they are given (the largest stays the largest when all move)
+      const bool moves = n.op == "Identity" || n.op == "Reshape" || n.op == "Transpose" || n.op == "Squeeze" || n.op == "Unsqueeze" || n.op == "Flatten" || n.op == "MaxPool";
+      const Quantized* q = nullptr;
+      for (const Quantized& each : quantized)
+        if (n.op == each.op) q = &each;
+      bool fine = n.domain.empty() || (n.domain == "com.microsoft" && is_contrib_operator(n.op));
+      if (moves) fine = fine && is_u8(0);
+      else if (q)
+        for (const auto& p : q->pairs) fine = fine && is_u8(static_cast<size_t>(p.first)) == is_u8(static_cast<size_t>(p.second));
+      else fine = false;
+      if (!fine)
         throw Error("onnx import: " + n.op + " reads a uint8 tensor; only quantization with its zero points given, and moving the elements, can (it is read as int8 less by 128)");
-      if (n.out.size() == 1 && ((moves && is_u8(0)) || (n.op == "QuantizeLinear") || (n.op == "QLinearMatMul" && is_u8(7)))) u8.insert(n.out[0]);
+      if (!n.out.empty() && (moves || (q->out >= 0 && is_u8(static_cast<size_t>(q->out))))) u8.insert(n.out[0]);
     }
+    if (n.domain == "com.microsoft" && is_contrib_operator(n.op) && !find_custom_op(n.domain, n.op)) n.domain.clear();
+    else if (n.domain.empty() && is_contrib_operator(n.op)) throw Error("onnx import: " + n.op + " is not an ONNX operator");
     if (!n.domain.empty()) {
       if (!find_custom_op(n.domain, n.op)) throw Error("onnx import: operator " + n.op + " is in the domain " + n.domain + ", which is not supported (register_custom_op)");
       if (n.out.empty() || n.out[0].empty()) throw Error("onnx import: " + n.op + " has no output name");
@@ -465,7 +526,12 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
         attrs.push_back(a);
       }
     }
-    if (!is_onnx_operator(n.op)) throw Error("onnx import: " + n.op + " is not an ONNX operator");
+    if (!ins.empty() && ins[0] >= 0) {
+      const size_t iw = n.op == "QLinearConv" ? 3 : 1;
+      const Shape* w = (n.op == "Conv" || n.op == "QLinearConv") && ins.size() > iw && ins[iw] >= 0 ? &value(ins[iw]).shape : nullptr;
+      resolve_auto_pad(n.op, value(ins[0]).shape, w, attrs);
+    }
+    if (!is_onnx_operator(n.op) && !is_contrib_operator(n.op)) throw Error("onnx import: " + n.op + " is not an ONNX operator");
     int out = add_node_named(n.op, ins, attrs, n.out[0], n.name);
     local[n.out[0]] = out;
   }

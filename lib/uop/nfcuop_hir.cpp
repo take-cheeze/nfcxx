@@ -331,6 +331,9 @@ bool zero_initializer(const Graph& g, int id) {
 // The scale or zero point `p` of a QuantizeLinear / DequantizeLinear on x of dims `xd`: a scalar or a 1-element 1-D tensor
 // (per tensor; onnxruntime takes the 1-element form as per tensor too), or a 1-D tensor of the size of x's dimension `axis`
 // (per axis; `axis` defaults to 1 and may be negative). Returns whether it is per axis.
+// A scale or zero point of the whole tensor, written as a scalar or as one element in one dimension.
+bool one_element(const Dims& d) { return d.empty() || (d.size() == 1 && d[0] == Dim(1)); }
+
 bool quant_param_shape(const std::string& op, const char* what, const Dims& p, const Dims& xd, int64_t axis_attr) {
   if (p.empty() || (p.size() == 1 && p[0] == Dim(1))) return false;
   if (p.size() != 1) throw Error(op + ": " + what + " must be a scalar (per tensor) or 1-D (per axis), got " + to_string(p));
@@ -714,22 +717,38 @@ Value infer(const Graph& g, const Node& n) {
     if (!out) fail("cannot gather along axis " + std::to_string(ax));
     return make_value("", dv.dtype, from_shape(*out));
   }
-  if (op == "Conv") {
-    want_inputs(2, 3);
-    const Value &x = V(0), &w = V(1);
-    if (!is_float(x.dtype)) fail("float inputs needed, got " + std::string(name(x.dtype)));
-    same_dtype(x, w);
-    if (present(2)) same_dtype(x, V(2));
+  if (op == "Conv" || op == "QLinearConv") {
+    // QLinearConv: x, x_scale, x_zero_point, w, w_scale, w_zero_point, y_scale, y_zero_point, [B int32]
+    const bool q = op == "QLinearConv";
+    const size_t iw = q ? 3 : 1, ib = q ? 8 : 2;
+    want_inputs(q ? 8 : 2, q ? 9 : 3);
+    const Value &x = V(0), &w = V(iw);
+    if (!q) {
+      if (!is_float(x.dtype)) fail("float inputs needed, got " + std::string(name(x.dtype)));
+      same_dtype(x, w);
+      if (present(2)) same_dtype(x, V(2));
+    } else {
+      for (size_t k : {size_t(0), size_t(2), size_t(3), size_t(5), size_t(7)})
+        if (!present(k) || V(k).dtype != DType::Int8) fail("input " + std::to_string(k) + " must be int8 (uint8 has no nfcuop dtype)");
+      for (size_t k : {size_t(1), size_t(4), size_t(6)})
+        if (V(k).dtype != DType::Float32) fail("the scales must be float32");
+      for (size_t k : {size_t(1), size_t(2), size_t(6), size_t(7)})
+        if (!one_element(D(k))) fail("the activations' scales and zero points must be per tensor");
+      if (present(ib) && V(ib).dtype != DType::Int32) fail("B must be int32");
+    }
     if (x.shape.size() < 3) fail("X must be (N, C, D1, ...) with at least one spatial axis, got " + to_string(D(0)));
-    if (w.shape.size() != x.shape.size()) fail("W " + to_string(D(1)) + " must have the rank of X " + to_string(D(0)));
+    if (w.shape.size() != x.shape.size()) fail("W " + to_string(D(iw)) + " must have the rank of X " + to_string(D(0)));
     // N may be symbolic (it passes through); C, the kernel and the spatial sizes must be integers
-    const Shape xs = static_sizes(op, D(0), 1, "X"), ws = static_sizes(op, D(1), 0, "W");
+    const Shape xs = static_sizes(op, D(0), 1, "X"), ws = static_sizes(op, D(iw), 0, "W");
     const int64_t group = n.attr_int("group", 1), C = xs[0], M = ws[0];
     if (group < 1 || C % group != 0 || M % group != 0) fail("group " + std::to_string(group) + " must divide the channels C=" + std::to_string(C) + " and M=" + std::to_string(M));
     if (ws[1] != C / group) fail("W has " + std::to_string(ws[1]) + " input channels per group, expected C/group = " + std::to_string(C / group));
     Shape kernel(ws.begin() + 2, ws.end());
-    if (n.has_attr("kernel_shape") && n.attr_ints("kernel_shape") != kernel) fail("kernel_shape does not match the spatial shape of W " + to_string(D(1)));
-    if (present(2) && D(2) != Graph::to_dims(Shape{M})) fail("B must have shape [M] = [" + std::to_string(M) + "]");
+    if (n.has_attr("kernel_shape") && n.attr_ints("kernel_shape") != kernel) fail("kernel_shape does not match the spatial shape of W " + to_string(D(iw)));
+    if (q)
+      for (size_t k : {size_t(4), size_t(5)})
+        if (!one_element(D(k)) && D(k) != Graph::to_dims(Shape{M})) fail("the weights' scales and zero points must be per tensor or [M]");
+    if (present(ib) && D(ib) != Graph::to_dims(Shape{M})) fail("B must have shape [M] = [" + std::to_string(M) + "]");
     Window win = window(n, Shape(xs.begin() + 1, xs.end()), kernel, false);
     shaping::WindowAttrs attrs;
     attrs.strides = win.strides;
@@ -737,9 +756,9 @@ Value infer(const Graph& g, const Node& n) {
     attrs.pads = win.pads_begin;   // the rules take ONNX's layout: all begins, then all ends
     attrs.pads.insert(attrs.pads.end(), win.pads_end.begin(), win.pads_end.end());
     shaping::FreshDims fresh;
-    const std::optional<shaping::Shape> out = shaping::Conv(to_shape(D(0)), to_shape(D(1)), attrs, fresh);
+    const std::optional<shaping::Shape> out = shaping::Conv(to_shape(D(0)), to_shape(D(iw)), attrs, fresh);
     if (!out) fail("cannot compute the output shape");
-    return make_value("", x.dtype, from_shape(*out));
+    return make_value("", q ? DType::Int8 : x.dtype, from_shape(*out));
   }
   if (op == "Flatten") {
     // [d0..dn] -> [prod(d0..da-1), prod(da..dn)], a = axis (default 1; -rank..rank)
@@ -764,7 +783,7 @@ Value infer(const Graph& g, const Node& n) {
   if (op == "MaxPool" || op == "AveragePool") {
     want_inputs(1, 1);
     const Value& x = V(0);
-    if (!is_float(x.dtype)) fail("float input needed, got " + std::string(name(x.dtype)));
+    if (!is_float(x.dtype) && !(op == "MaxPool" && x.dtype == DType::Int8)) fail("float input needed, got " + std::string(name(x.dtype)));
     if (x.shape.size() < 3) fail("X must be (N, C, D1, ...) with at least one spatial axis, got " + to_string(D(0)));
     if (!n.has_attr("kernel_shape")) fail("attribute kernel_shape is required");
     const size_t d = x.shape.size() - 2;
@@ -848,8 +867,7 @@ Value infer(const Graph& g, const Node& n) {
     if (present(2)) {
       const DType zt = q ? DType::Int8 : x.dtype;
       if (V(2).dtype != zt) fail("the zero point must be " + std::string(name(zt)) + ", got " + name(V(2).dtype));
-      auto one = [](const Dims& d) { return d.empty() || (d.size() == 1 && d[0] == Dim(1)); };  // per tensor, written either way
-      if (D(2) != D(1) && !(one(D(1)) && one(D(2)))) fail("the zero point " + to_string(D(2)) + " and the scale " + to_string(D(1)) + " must have the same shape");
+      if (D(2) != D(1) && !(one_element(D(1)) && one_element(D(2)))) fail("the zero point " + to_string(D(2)) + " and the scale " + to_string(D(1)) + " must have the same shape");
       if (!q && x.dtype == DType::Int32 && !zero_initializer(g, n.inputs[2])) fail("an int32 x has no zero point (it must be absent or a constant 0)");
     } else if (q) {
       fail("y_zero_point is omitted, which makes the output uint8; nfcuop has no uint8 dtype: give an int8 y_zero_point");
@@ -894,6 +912,64 @@ Value infer(const Graph& g, const Node& n) {
     param(2, DType::Int8, "a_zero_point", &da, true);
     param(3, DType::Int8, "b_zero_point", &db, false);
     return make_value("", DType::Int32, out);
+  }
+  if (op == "QLinearAdd" || op == "QLinearAveragePool" || op == "QLinearGlobalAveragePool" || op == "QGemm" || op == "QLinearSoftmax") {
+    auto int8 = [&](size_t k) { if (!present(k) || V(k).dtype != DType::Int8) fail("input " + std::to_string(k) + " must be int8 (uint8 has no nfcuop dtype)"); };
+    auto scale = [&](size_t k) { if (!present(k) || V(k).dtype != DType::Float32 || !one_element(D(k))) fail("input " + std::to_string(k) + " must be a float32 scale of one element"); };
+    auto zero = [&](size_t k) { int8(k); if (!one_element(D(k))) fail("input " + std::to_string(k) + " must be a zero point of one element"); };
+    if (op == "QLinearAdd") {   // A, A_scale, A_zero_point, B, B_scale, B_zero_point, C_scale, C_zero_point
+      want_inputs(8, 8);
+      for (size_t k : {size_t(0), size_t(3)}) int8(k);
+      for (size_t k : {size_t(1), size_t(4), size_t(6)}) scale(k);
+      for (size_t k : {size_t(2), size_t(5), size_t(7)}) zero(k);
+      const Shape a = static_sizes(op, D(0), 0, "A"), b = static_sizes(op, D(3), 0, "B");
+      Shape out(std::max(a.size(), b.size()), 1);
+      for (size_t k = 0; k < out.size(); k++) {
+        const int64_t x = k < out.size() - a.size() ? 1 : a[k - (out.size() - a.size())], y = k < out.size() - b.size() ? 1 : b[k - (out.size() - b.size())];
+        if (x != y && x != 1 && y != 1) fail("cannot broadcast " + to_string(D(0)) + " with " + to_string(D(3)));
+        out[k] = x == 1 ? y : x;
+      }
+      return make_value("", DType::Int8, Graph::to_dims(out));
+    }
+    if (op == "QGemm") {   // A, A_scale, A_zero_point, B, B_scale, B_zero_point, Bias, Y_scale, Y_zero_point
+      want_inputs(9, 9);
+      int8(0); int8(3); scale(1); zero(2); scale(7); zero(8);
+      if (present(6) && V(6).dtype != DType::Int32) fail("Bias must be int32");
+      if (n.attr_float("alpha", 1.0) != 1.0) fail("alpha is not supported");
+      Shape a = static_sizes(op, D(0), 0, "A"), b = static_sizes(op, D(3), 0, "B");
+      if (a.size() != 2 || b.size() != 2) fail("A and B must be 2-D");
+      if (n.attr_int("transA", 0) != 0) std::swap(a[0], a[1]);
+      if (n.attr_int("transB", 0) != 0) std::swap(b[0], b[1]);
+      if (a[1] != b[0]) fail("A " + to_string(D(0)) + " and B " + to_string(D(3)) + " do not multiply");
+      if (V(4).dtype != DType::Float32 || V(5).dtype != DType::Int8 || (!one_element(D(4)) && D(4) != Graph::to_dims(Shape{b[1]})) || (!one_element(D(5)) && D(5) != Graph::to_dims(Shape{b[1]})))
+        fail("B's scale and zero point must be per tensor or per column of the product");
+      return make_value("", DType::Int8, Graph::to_dims(Shape{a[0], b[1]}));
+    }
+    // x, x_scale, x_zero_point, y_scale, y_zero_point
+    want_inputs(5, 5);
+    int8(0); scale(1); zero(2); scale(3); zero(4);
+    if (op == "QLinearSoftmax") {
+      const int64_t rank = static_cast<int64_t>(D(0).size()), axis = n.attr_int("axis", -1), a = axis < 0 ? axis + rank : axis;
+      if (a < 0 || a >= rank) fail("axis " + std::to_string(axis) + " is out of range for rank " + std::to_string(rank));
+      // before opset 13 the axes from `axis` on are one; only the last axis means the same in both
+      if (n.attr_int("opset", 13) < 13 && a != rank - 1) fail("opset below 13 only on the last axis");
+      return make_value("", DType::Int8, D(0));
+    }
+    if (n.attr_int("channels_last", 0) != 0) fail("channels_last is not supported");
+    const Shape x = static_sizes(op, D(0), 0, "X");
+    if (x.size() < 3) fail("X must be (N, C, D1, ...) with at least one spatial axis, got " + to_string(D(0)));
+    Shape out = x;
+    if (op == "QLinearGlobalAveragePool") {
+      for (size_t k = 2; k < out.size(); k++) out[k] = 1;
+    } else {
+      if (!n.has_attr("kernel_shape")) fail("attribute kernel_shape is required");
+      const Shape kernel = per_axis(n, "kernel_shape", x.size() - 2, 1, true);
+      const Window win = window(n, Shape(x.begin() + 2, x.end()), kernel, false);
+      if (n.attr_int("ceil_mode", 0) != 0) fail("ceil_mode is not supported");
+      for (size_t k = 0; k < kernel.size(); k++)
+        out[2 + k] = (x[2 + k] + win.pads_begin[k] + win.pads_end[k] - win.dilations[k] * (kernel[k] - 1) - 1) / win.strides[k] + 1;
+    }
+    return make_value("", DType::Int8, Graph::to_dims(out));
   }
   return fail("unsupported operator");
 }
@@ -1088,7 +1164,12 @@ PB value_info(const Value& v, PolyNames& poly, const std::set<std::string>& take
 
 bool is_onnx_operator(const std::string& op) {
   static const std::set<std::string> not_onnx = {"Log2", "Log10", "Expm1", "Log1p", "Atan2", "BitwiseLeftShift", "BitwiseRightShift"};
-  return not_onnx.count(op) == 0;
+  return not_onnx.count(op) == 0 && !is_contrib_operator(op);
+}
+
+bool is_contrib_operator(const std::string& op) {
+  static const std::set<std::string> contrib = {"QLinearAdd", "QLinearAveragePool", "QLinearGlobalAveragePool", "QGemm", "QLinearSoftmax"};
+  return contrib.count(op) != 0;
 }
 
 std::string Graph::to_onnx(const std::vector<int>& outputs, const std::string& graph_name) const {
@@ -1112,13 +1193,14 @@ std::string Graph::to_onnx(const std::vector<int>& outputs, const std::string& g
   for (size_t k = 0; k < nodes_.size(); k++) {
     if (!need_node[k]) continue;
     const Node& n = nodes_[k];
-    if (n.domain.empty() && !is_onnx_operator(n.op)) throw Error("hir: " + n.op + " has no ONNX operator, so the graph cannot be exported to ONNX");
+    if (n.domain.empty() && !is_onnx_operator(n.op) && !is_contrib_operator(n.op)) throw Error("hir: " + n.op + " has no ONNX operator, so the graph cannot be exported to ONNX");
     PB node;
     for (int in : n.inputs) node.bytes(1, in < 0 ? "" : values_[in].name);
     for (int o : n.outputs) node.bytes(2, values_[static_cast<size_t>(o)].name);
     node.bytes(3, n.name);
     node.bytes(4, n.op);
-    if (!n.domain.empty()) { node.bytes(7, n.domain); domains.insert(n.domain); }
+    const std::string domain = n.domain.empty() && is_contrib_operator(n.op) ? "com.microsoft" : n.domain;
+    if (!domain.empty()) { node.bytes(7, domain); domains.insert(domain); }
     for (const Attribute& a : n.attrs) {
       PB at;
       at.bytes(1, a.name);

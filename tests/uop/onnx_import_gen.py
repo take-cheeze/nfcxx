@@ -217,6 +217,50 @@ g = h.make_graph(
                  nh.from_array(np.array([0.01], dtype=f32), "s1"), nh.from_array(np.array(-3, dtype=i8), "z0")])
 save("imp_one_element", g, 18, {"x": xq})
 
+# 10. the quantized operators (QLinearConv and the com.microsoft ones) and MaxPool on the integers, as onnxruntime's quantizer writes them in the
+# QOperator format, in int8 and, with every tensor uint8, as the importer reads it
+def qops(name, T, ty, zero, opset=18):
+    def q(*a):  # random stored values, and the zero points moved to the type's range
+        return rng.randint(np.iinfo(T).min, np.iinfo(T).max + 1, a).astype(T)
+    Z = lambda v: np.array(v + zero, dtype=T)
+    F = lambda v: np.array(v, dtype=f32)
+    inits = {"xs": F(0.02), "xz": Z(3), "ws": F([0.004, 0.011, 0.007, 0.002]), "wz": np.array([zero + k for k in (0, 0, 0, 0)], dtype=T), "ys": F(0.11), "yz": Z(-5),
+             "w": q(4, 3, 3, 3), "wd": q(3, 1, 3, 3), "wds": F(0.006), "wdz": Z(2), "bias": rng.randint(-3000, 3000, 4).astype(np.int32),
+             "bs": F(0.03), "bz": Z(-7), "as": F(0.05), "az": Z(1), "ps": F(0.017), "pz": Z(4),
+             "m": q(4, 5), "ms": F([0.01, 0.02, 0.003, 0.008]), "mz": np.array([zero] * 4, dtype=T), "mb": rng.randint(-2000, 2000, 4).astype(np.int32),
+             "gs": F(0.09), "gz": Z(0), "ss": F(1 / 256), "sz": np.array(np.iinfo(T).min, dtype=T)}
+    nodes = [
+        h.make_node("QLinearConv", ["x", "xs", "xz", "w", "ws", "wz", "ys", "yz", "bias"], ["conv"], kernel_shape=[3, 3], pads=[1, 1, 1, 1], strides=[2, 1]),
+        h.make_node("QLinearConv", ["x", "xs", "xz", "wd", "wds", "wdz", "ys", "yz"], ["dw"], kernel_shape=[3, 3], group=3),
+        h.make_node("MaxPool", ["x"], ["most"], kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
+        h.make_node("QLinearAdd", ["x", "xs", "xz", "x2", "bs", "bz", "as", "az"], ["sum"], domain="com.microsoft"),
+        h.make_node("QLinearAveragePool", ["x", "xs", "xz", "ps", "pz"], ["avg"], domain="com.microsoft", kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
+        h.make_node("QLinearGlobalAveragePool", ["x", "xs", "xz", "ps", "pz"], ["mean"], domain="com.microsoft"),
+        h.make_node("QGemm", ["a", "xs", "xz", "m", "ms", "mz", "mb", "gs", "gz"], ["gemm"], domain="com.microsoft", transB=1),
+        h.make_node("MaxPool", ["x"], ["same"], kernel_shape=[3, 3], strides=[2, 2], auto_pad="SAME_UPPER"),
+        h.make_node("QLinearConv", ["x", "xs", "xz", "w", "ws", "wz", "ys", "yz"], ["lower"], kernel_shape=[3, 3], strides=[2, 2], auto_pad="SAME_LOWER"),
+        h.make_node("QLinearSoftmax", ["a", "xs", "xz", "ss", "sz"], ["soft"], domain="com.microsoft", axis=1, opset=13),
+    ]
+    outs = {"conv": [2, 4, 3, 6], "dw": [2, 3, 3, 4], "most": [2, 3, 3, 3], "sum": [2, 3, 5, 6], "avg": [2, 3, 3, 3], "mean": [2, 3, 1, 1], "gemm": [6, 4], "soft": [6, 5], "same": [2, 3, 3, 3], "lower": [2, 4, 3, 3]}
+    # the outputs through DequantizeLinear: the graph has no uint8 output
+    scales = {"conv": ("ys", "yz"), "dw": ("ys", "yz"), "most": ("xs", "xz"), "sum": ("as", "az"), "avg": ("ps", "pz"), "mean": ("ps", "pz"), "gemm": ("gs", "gz"),
+              "soft": ("ss", "sz"), "same": ("xs", "xz"), "lower": ("ys", "yz")}
+    nodes += [h.make_node("DequantizeLinear", [n, *scales[n]], [n + "_f"]) for n in outs]
+    feeds = {"xf": rng.uniform(-3, 3, (2, 3, 5, 6)).astype(f32), "x2f": rng.uniform(-3, 3, (2, 3, 5, 6)).astype(f32), "af": rng.uniform(-3, 3, (6, 5)).astype(f32)}
+    nodes = [h.make_node("QuantizeLinear", [n + "f", "xs" if n != "x2" else "bs", "xz" if n != "x2" else "bz"], [n]) for n in ("x", "x2", "a")] + nodes
+    g = h.make_graph(nodes, name, [vi(k, TP.FLOAT, list(v.shape)) for k, v in feeds.items()], [vi(n + "_f", TP.FLOAT, s) for n, s in outs.items()],
+                     initializer=[nh.from_array(np.asarray(v), k) for k, v in inits.items()])
+    m = h.make_model(g, opset_imports=[h.make_opsetid("", opset), h.make_opsetid("com.microsoft", 1)])
+    m.ir_version = 8
+    onnx.save(m, os.path.join(out, name + ".onnx"))
+    got = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feeds)
+    json.dump({"inputs": {k: arr_json(v) for k, v in feeds.items()}, "outputs": {n + "_f": arr_json(a) for n, a in zip(outs, got)}},
+              open(os.path.join(out, name + ".json"), "w"))
+
+qops("imp_qops_s8", np.int8, TP.INT8, 0)
+qops("imp_qops_u8", np.uint8, TP.UINT8, 128)
+qops("imp_qops_opset12", np.uint8, TP.UINT8, 128, 12)
+
 # 7. uint8 quantization without a zero point (QuantizeLinear then gives uint8) or with a uint8 tensor as an input: refused, naming the type
 g = h.make_graph([h.make_node("QuantizeLinear", ["x", "xs"], ["xq"])], "quant_uint8", [vi("x", TP.FLOAT, [3, 8])], [vi("xq", TP.UINT8, [3, 8])],
                  initializer=[nh.from_array(np.array(0.015, dtype=f32), "xs")])
