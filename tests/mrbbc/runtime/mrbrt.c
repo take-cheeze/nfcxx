@@ -2923,7 +2923,7 @@ static MethCache meth_cache[METH_CACHE_SIZE];
 static uint32_t meth_used[METH_CACHE_SIZE / 2];
 static unsigned char meth_listed[METH_CACHE_SIZE / 2];
 static size_t meth_used_n;
-#define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((const char *)(e)->cls - (const char *)(c))))
+#define METH_OFF(e, c) ((void)((e)->off = (unsigned char)((uintptr_t)(e)->cls - (uintptr_t)(c))))
 #else
 #define METH_CACHE_PRUNE 0
 #define METH_OFF(e, c) ((void)0)
@@ -42581,7 +42581,8 @@ static void meth_cache_prune(void) {
     for (k = 0; k < 2; k++, e++) {
       const void *cls;
       if (e->epoch == 0) continue;
-      cls = (const char *)e->cls - e->off;
+      /* (in integers: the class of an entry can be NULL, and a compiler may assume that pointer arithmetic never is) */
+      cls = (const void *)((uintptr_t)e->cls - e->off);
       if (METH_LIVE(cls) && METH_LIVE(e->hit.node) && METH_LIVE(e->where)) used = 1;
       else memset(e, 0, sizeof *e); /* (no lookup has the epoch 0) */
     }
