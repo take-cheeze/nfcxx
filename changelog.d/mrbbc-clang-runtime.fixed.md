@@ -1,0 +1,1 @@
+- The mrbbc runtime no longer crashes when compiled with clang: a collection's pruning of kept method lookups did pointer arithmetic on a NULL class, which let clang drop the NULL test after it.

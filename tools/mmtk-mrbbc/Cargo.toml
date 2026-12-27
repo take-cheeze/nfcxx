@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# valid-object bits, which a runtime with a conservative stack scan asks (mrbbc_mmtk_is_object)
+conservative = ["mmtk/vo_bit", "mmtk/vo_bit_access"]
+
 [dependencies]
 mmtk = { version = "=0.33.0", default-features = false, features = ["immix_non_moving"] }
 

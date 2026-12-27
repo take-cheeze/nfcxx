@@ -75,6 +75,9 @@ void usage(FILE *f) {
         "  -S           no tail calls\n"
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
+        "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -R           with -V: say which loops are vectorized, and why the others are not\n"
+        "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
         "  -m16         i386 code for real mode\n"
@@ -285,8 +288,10 @@ int main(int argc, char **argv) {
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
     else if (a == "-F") m.opt.assoc = true;
+    else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
-    else if (a == "-R" || a == "-C") ;   // (remarks and no cost model for QBE's vectorizer)
+    else if (a == "-R") m.opt.report = true;
+    else if (a == "-C") ;   // (no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
     else if (a == "-A") m.opt.abs = true;
     else if (a == "-S") m.opt.nosib = true;
@@ -311,6 +316,12 @@ int main(int argc, char **argv) {
     int fd = f.name == "-" ? 0 : open(f.name.c_str(), O_RDONLY);
     if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "pathb-cg: cannot read '%s'\n", f.name.c_str()), 1;
     if (fd) close(fd);
+  }
+  std::string tail_asm;
+  static const char tail_mark[] = "\n# pathb-cg-asm-tail\n";
+  if (size_t pos = in.find(tail_mark); pos != std::string::npos) {
+    tail_asm = in.substr(pos + sizeof(tail_mark) - 1);
+    in.resize(pos + 1);
   }
 
   std::string code, data;
@@ -461,6 +472,7 @@ int main(int argc, char **argv) {
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
+  if (!tail_asm.empty()) out += tail_asm;
   if (emit_obj) {
     Asm as;
     as.rvc = true;

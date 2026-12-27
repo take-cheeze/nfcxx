@@ -181,7 +181,7 @@ class LoopState
   attr_accessor :backend, :passthrough, :host_gnu_gcc
   attr_accessor :k, :pb_std, :pb_opts, :pb_reason
   attr_accessor :ld_before   # for each input, how many of the link options (ld) are before it on the command line
-  attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc
+  attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc, :pbtune, :pbisa
 
   def initialize(backend, passthrough, host_gnu_gcc)
     @mode = "link"
@@ -212,6 +212,8 @@ class LoopState
     @dbg = []
     @asf = []
     @isa = []
+    @pbtune = []   # Path B: the options of PathbOptions.flags that were given
+    @pbisa = []    # and those of PathbOptions.avx2?
     @picf = []
     @spguard = []
     @gccf = []
@@ -339,6 +341,19 @@ def pathb_option(state, arg)
     state.pbf << "--vectorize-assoc"
   elsif arg == "-fno-associative-math"
     nil
+  elsif %w[-fmath-errno -fno-math-errno -fno-builtin -fbuiltin].include?(arg) || PathbOptions::NO_BUILTIN.include?(arg) || PathbOptions::VEC_REPORT.key?(arg)
+    # sqrt, fmin, fmax, and the report on loops (scripts/pathb-options.rb): the last of each group
+    state.pbtune << arg
+    state.pbf.reject! { |x| x.start_with?("--math=", "--vec-report=") }
+    state.pbf.concat(PathbOptions.flags(state.pbtune))
+  elsif %w[-ffinite-math-only -fno-finite-math-only -fno-signed-zeros -fsigned-zeros].include?(arg)
+    nil   # (permissions that Path B has no use for)
+  elsif arg.start_with?("-mavx", "-mno-avx", "-march=", "-mprefer-vector-width=")
+    # the vectorizer's 32-byte vectors (tools/pathb-cg -Y). gcc gets the option as well where a unit goes there
+    state.pbisa << arg
+    state.pbf.delete("--avx2")
+    state.pbf.concat(PathbOptions.machine_flags(state.pbisa))
+    return false unless arg.start_with?("-mprefer") || matches_any?(arg, PATHB_NO_EFFECT)
   elsif PATHB_PBF_FLAGS.include?(arg) || PATHB_TRIVIAL.include?(arg)
     state.pbf << arg
   elsif arg == "-fopenmp" && RUBY_PLATFORM =~ /(x86_64|aarch64)-linux/
@@ -1003,7 +1018,9 @@ def link_mode(state, env)
     # for what the runtime and any C++ object use: a C library that uses none of them does not get to depend on them (as gcc
     # does with its own -lgcc_s; some systems' linkers have --as-needed on, others such as nixpkgs' do not)
     libs = ["-Wl,--push-state,--as-needed", *libs, "-Wl,--pop-state"] unless env.os == "Darwin"
-    link = [env.host, *objs, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *libs]
+    # libC.a by its path, as nfcxx has it: CMake reads the libraries of a C link and of a C++ one, and gives a C++ link those that
+    # only C has. A -lC stood before libstdc++ then, and EDG's std::type_info was taken for libstdc++'s unwinder.
+    link = [env.host, *objs, "-o", out, lazy_value(env.ldrt), "#{edg}/lib/libC.a", *libs]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
     if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)

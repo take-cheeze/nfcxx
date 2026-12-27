@@ -472,7 +472,7 @@ void *__nfcxx_f128w_fabsf128(void *ret, const void *a) { f128_wr(ret, __builtin_
    libc or libquadmath function of these names is there to call, so the wrapper builds the value: the binary128 bits (the
    f128 of this file is IEEE binary128, little-endian: the low 64 bits first). A tag is the payload of the NaN, read as an
    integer by strtoull (base 0), as glibc's nan reads its n-char-sequence; an empty or unparsable tag is payload 0. A quiet
-   NaN has the top mantissa bit set; a signaling NaN must have a nonzero mantissa, so its payload 0 becomes 1. */
+   NaN has the top mantissa bit set; a signaling NaN must have a nonzero mantissa, so with payload 0 the bit below that one is set. */
 static void f128_bits_wr(void *d, unsigned long long hi, unsigned long long lo)
 {
   memcpy(d, &lo, sizeof lo);
@@ -483,7 +483,7 @@ static void *f128_nan_wr(void *ret, const char *tag, int signaling)
   unsigned long long payload = tag != NULL ? strtoull(tag, NULL, 0) : 0;
   unsigned long long hi = 0x7fff000000000000ULL;   /* exponent all ones */
   if (!signaling) hi |= 0x0000800000000000ULL;     /* the quiet bit: the top mantissa bit */
-  else if (payload == 0) payload = 1;
+  else if (payload == 0) hi |= 0x0000400000000000ULL;   /* as gcc's */
   f128_bits_wr(ret, hi, payload);
   return ret;
 }

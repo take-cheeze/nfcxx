@@ -4,11 +4,20 @@ Operators of the domain nfcxx.ffmpeg like those of scripts/vision_filters.py, wh
 depend on the pixels are worked out by scripts/vision_ffmpeg_key.py. All from the source of libavfilter 6.1.1; nothing here is
 proved: tests/lean-pathb/vision/front.py compares it with ffmpeg.
 """
+import ctypes
 import functools
 
 import numpy as np
 
-from vision_filters import _around, _clip, _distance, _overlay, _pad
+from vision_filters import _around, _clip, _distance, _join, _overlay, _pad
+
+
+@functools.cache
+def libm(name, n=1, kind=np.float64):
+    """A function of the C library on Python's floats: numpy's own are not the same to the last bit."""
+    f, c = getattr(ctypes.CDLL("libm.so.6"), name), {np.float32: ctypes.c_float, np.float64: ctypes.c_double}[kind]
+    f.argtypes, f.restype = [c] * n, c
+    return f
 
 
 def _bit(g, op, a, b):
@@ -489,6 +498,64 @@ def _delogo(g, planes, a):
     return _overlay(g, [v, inside], {"x": x1 + 1, "y": y1 + 1})
 
 
+def _whole_plane(g, v, how):
+    """The sum, the least or the largest of all of an image, as an image of one pixel: its halves are joined until one is left."""
+    for axis in (3, 2):
+        while (n := v.size[axis - 2]) > 1:
+            half = (n + 1) // 2  # the halves and not every other one: rows of places beside each other are read fastest
+            a, b = (g.pick(v, axis, index) for index in (range(half), list(range(half, n)) + [n - 1] * (n % 2)))
+            if how == "sum":
+                if n % 2:  # the one without a partner was taken twice
+                    keep = [1] * (half - 1) + [0]
+                    b = _by(g, b, *((keep, None) if axis == 2 else (None, keep)))
+                v = g.add(a, b)
+            else:
+                v = (g.min if how == "min" else g.max)(a, b)
+    return v
+
+
+def _spread(g, v, like):
+    """An image of one pixel, at every place of an image like `like`."""
+    return g.pick(g.pick(v, 2, [0] * like.h), 3, [0] * like.w)
+
+
+def _maskfun(g, planes, a):
+    """Pixels up to `low` become 0, those above `high` 255; a frame whose chosen planes add up to `limit` or more is all `fill`."""
+    out = [g.where("Greater", v, a["low"], g.where("Greater", v, a["high"], 255, v), 0) if on else v for v, on in zip(planes, a["chosen"])]
+    if a["limit"] < 0:  # no sum of pixels reaches it
+        return out
+    total = None
+    for v, on in zip(planes, a["chosen"]):
+        if on:
+            s = _whole_plane(g, v, "sum")
+            s.hi = min(s.hi, 255 * v.h * v.w)
+            total = s if total is None else g.add(total, g.pick(s, 2, [0]))
+    return [g.where("Greater", _spread(g, total, v), a["limit"] - 1, a["fill"], o) for v, o in zip(planes, out)]
+
+
+def _normalize(g, planes, a):
+    """R, G, B stretched from the frame's own least and largest of them to those asked for, as vf_normalize.c does in float."""
+    f32 = np.float32
+    low = [_whole_plane(g, v, "min") for v in planes]
+    high = [_whole_plane(g, v, "max") for v in planes]
+    independence, strength = (f32(x) for x in a["mix"])
+    linked, kept = f32(1) - independence, f32(1) - strength
+    out = []
+    for c, v in enumerate(planes):
+        lo, hi = (g.real(_spread(g, e[c], v)) for e in (low, high))
+        of_all = [g.real(_spread(g, functools.reduce(g.min if e is low else g.max, e), v)) for e in (low, high)]
+        near, far = (x * independence + y * linked for x, y in zip((lo, hi), of_all))
+        black, white = (f32(a[k][c]) * strength for k in ("black", "white"))
+        start, end = lo * kept + black, hi * kept + white
+        width = far - near
+        scale = (end - start) / width.max(f32(1e-20))
+        stretched = ((g.real(v) - near) * scale + start + f32(.5)).byte()
+        flat = start.int()
+        flat = g.clamp(g.where("Greater", flat, 255, 0, flat))  # the table's 16 bits are cut to 8
+        out.append(g.above(width, f32(0), stretched, flat))
+    return out
+
+
 def _checkerboard(g, planes, a):
     """Pixels of two images by turns, from left to right and from row to row."""
     v, q = planes
@@ -506,19 +573,19 @@ def _anaglyph(g, planes, a):
 
 # --- tables over three colours
 
-def _lut3d(g, planes, a):
+def _lut3d(g, planes, a, point=None):
     """R, G, B. at, part, step: for each value of each colour the number of the point before it, how far behind that it is, and what
-    the next point's number is more; tables: R, G and B of the points."""
+    the next point's number is more; points: R, G and B of them. point: in place of these, a function of a point's number."""
     at, part, step = (np.reshape(a[k], (3, 256)) for k in ("at", "part", "step"))
     here = [g.table(t.tolist(), v) for t, v in zip(at, planes)]
     first = functools.reduce(g.add, here)
-    tables = np.reshape(a["points"], (3, -1)).astype(np.float32)
+    if point is None:
+        tables = np.reshape(a["points"], (3, -1)).astype(np.float32)
+        tables = np.pad(tables, ((0, 0), (0, max(first.hi + sum(int(t.max()) for t in step) + 1 - tables.shape[1], 0))))  # as far as the sums may seem to go
 
-    tables = np.pad(tables, ((0, 0), (0, max(first.hi + sum(int(t.max()) for t in step) + 1 - tables.shape[1], 0))))  # as far as the sums may seem to go
-
-    def point(i):
-        i = g.clamp(i, 0, tables.shape[1] - 1)
-        return [g.real_table(t, i) for t in tables]
+        def point(i):
+            i = g.clamp(i, 0, tables.shape[1] - 1)
+            return [g.real_table(t, i) for t in tables]
     how = a["interp"]
     if how == "nearest":
         return [(c * np.float32(255)).byte() for c in point(first)]
@@ -591,6 +658,49 @@ def _lut3d(g, planes, a):
     return [(c * np.float32(255)).byte() for c in out]
 
 
+def _morpho(g, planes, a):
+    """Erosion, dilation and what is made of them, by an element that is the second image: its pixels of 128 and more, the middle
+    one (rounded to the left and up) at the pixel; outside of the first image is nothing. vf_morpho.c; an empty element copies."""
+    v, element = planes
+    cx, cy = (element.w - 1) // 2, (element.h - 1) // 2
+    ats = [(j, i) for j in range(element.h) for i in range(element.w)]
+    ons = [_spread(g, g.pick(g.pick(element, 2, [j]), 3, [i]), v) for j, i in ats]
+
+    def run(x, least):
+        none, out = 255 if least else 0, None
+        for (j, i), on in zip(ats, ons):
+            moved = x
+            for axis, d in ((2, j - cy), (3, i - cx)):
+                n = moved.size[axis - 2]
+                if not d:
+                    continue
+                if abs(d) >= n:
+                    moved = g.flat(moved.h, moved.w, none)
+                    break
+                kept = g.pick(moved, axis, range(max(d, 0), n + min(d, 0)))
+                beyond = g.flat(*((abs(d), moved.w) if axis == 2 else (moved.h, abs(d))), none)
+                moved = _join(g, axis, [kept, beyond] if d > 0 else [beyond, kept])
+            moved = g.where("Greater", on, 127, moved, none)
+            out = moved if out is None else (g.min if least else g.max)(out, moved)
+        return out
+
+    mode = a["mode"]
+    if mode in ("erode", "dilate"):
+        out = run(v, mode == "erode")
+    elif mode in ("open", "tophat"):
+        out = run(run(v, True), False)
+    elif mode in ("close", "blackhat"):
+        out = run(run(v, False), True)
+    else:  # gradient
+        out = g.clamp(g.sub(run(v, False), run(v, True)))
+    if mode == "tophat":
+        out = g.clamp(g.sub(v, out))
+    elif mode == "blackhat":
+        out = g.clamp(g.sub(out, v))
+    largest = _spread(g, _whole_plane(g, element, "max"), v)
+    return [g.where("Greater", largest, 127, out, v)]
+
+
 _KEY = ("color", "table", "first")
 _HSV = ("saturation", "hue", "value", "key", "shrink")
 WRITTEN = {
@@ -605,6 +715,9 @@ WRITTEN = {
     "yaepblur": (("radius", "sigma"), _yaepblur),
     "edgedetect": (("low", "high", "mix"), _edgedetect),
     "delogo": (("box", "show"), _delogo),
+    "maskfun": (("low", "high", "fill", "limit", "chosen"), _maskfun),
+    "normalize": (("black", "white", "mix"), _normalize),
+    "morpho": (("mode",), _morpho),
     "checkerboard": ((), _checkerboard),
     "anaglyph": (("matrix",), _anaglyph),
     "lut3d": (("interp", "at", "part", "step", "points"), _lut3d),

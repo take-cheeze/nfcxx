@@ -1388,6 +1388,44 @@ static a_variable_ptr ir_expr_reg_var(an_expr_node_ptr e)
   return NULL;
 }
 
+/* The variables of the unit with external linkage, by symbol. Two entities can be one object: `extern "C" { extern int x; }` in
+   two namespaces, or a declaration with the asm label of another name. The entry is the definition, if the unit has it, or the
+   first declaration, and every reference goes to it (a second name would be made unique with a .N, which no object has). */
+static ir_tab ir_ext_vars;
+static int ir_var_is_decl(a_variable_ptr var)
+{
+  an_init_kind kind;
+  an_initializer_ptr ini;
+  if (var->storage_class != sc_extern || (var->is_gnu_alias && var->aliased_variable != NULL)) return 0;
+  get_variable_initializer(var, NULL, &kind, &ini);
+  return kind == (an_init_kind)initk_none;
+}
+
+static a_variable_ptr ir_var_object(a_variable_ptr var)
+{
+  const char *sym = ir_var_sym(var);
+  a_variable_ptr first;
+  ir_ent *en;
+  if (var->storage_class == sc_static || sym == NULL || sym[0] == '\0' || ir_var_is_reg(var)) return var;
+  if ((en = ir_raw_used(&ir_ext_vars, sym)) == NULL) {
+    en = ir_tab_push(&ir_ext_vars);
+    en->key = var;
+    en->raw = ir_dup(sym);
+    en->op = NULL;
+    return var;
+  }
+  first = (a_variable_ptr)en->key;
+  if (first == var) return var;
+  if (ir_var_is_decl(first) && !ir_var_is_decl(var) && ir_tab_find(&ir_mod, first) == NULL) {
+    if (first->is_weak) var->is_weak = TRUE;
+    en->key = var;
+    return var;
+  }
+  if (!ir_var_is_decl(var)) return var;
+  if (var->is_weak) first->is_weak = TRUE;
+  return first;
+}
+
 /* Static object (global, static local, or string data) operand; the module entry is printed on first use. */
 static int ir_force_weak; /* ir_global_print: the declaration being printed is the target of a weakref */
 static const char *ir_global_op(a_variable_ptr var)
@@ -1402,6 +1440,7 @@ static const char *ir_global_op(a_variable_ptr var)
     ir_force_weak = 0;
     return op;
   }
+  var = ir_var_object(var);
   fresh = ir_tab_find(&ir_mod, var) == NULL;
   op = ir_tab_get(&ir_mod, var, ir_name_or(ir_var_sym(var), "tmp"), "@");
   if (fresh) ir_global_print(var, op + 1);
@@ -3520,17 +3559,26 @@ static int ir_label_id(void *lbl)
 }
 
 /* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
-   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type of another size than theirs and _Float16's. */
 static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
 {
   unsigned long long size, exp, quiet;
   if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
   size = ir_size_of(t);
-  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  if (size != ir_size_of(c->type) || (size != 2 && size != 4 && size != 8)) return NULL;
   *bits = 0;
   memcpy(bits, c->variant.float_value.bytes, (size_t)size);
   exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
   quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if (size == 2) {
+    if (ir_is_bf16(t)) {   /* (the front end keeps it as a float) */
+      memcpy(bits, c->variant.float_value.bytes, 4);
+      *bits >>= 16;
+    }
+    exp = ir_is_bf16(t) ? 0x7f80 : 0x7c00;
+    quiet = ir_is_bf16(t) ? 0x7fc0 : 0x7e00;
+    return (*bits & exp) != exp || (*bits & 0x7fff) == exp || *bits == quiet ? NULL : "unsigned_short";
+  }
   if ((*bits & exp) != exp) return NULL;
   if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
   return size == 8 ? "unsigned_long" : "unsigned_int";
@@ -11273,6 +11321,10 @@ static void ir_function(a_routine_ptr rout)
   /* A local entity (a member of a class, or a lambda's operator(), defined in a function) has the linkage of that function:
      EDG gives it internal storage class, which it does not have. It is weak below, as a copy of an inline function. */
   if (rout->storage_class == sc_static && !ir_is_local_entity(rout)) fputs("\n  (static)", nf_out);
+  /* The routine that runs the unit's initializers is the unit's own, as gcc's _GLOBAL__sub_I_NAME is: its name holds the file's,
+     and two objects of one program can be made of files of one name. */
+  else if (rout->source_corresp.name != NULL && strncmp(rout->source_corresp.name, IL_LOWERING_INIT_ROUTINE_PREFIX, strlen(IL_LOWERING_INIT_ROUTINE_PREFIX)) == 0)
+    fputs("\n  (static)", nf_out);
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
@@ -11609,6 +11661,10 @@ static void ir_print_module(void)
   ir_buf_open(&ir_out_data);
   ir_buf_open_file(&ir_out_funcs);
   ir_mod.n = 0;
+  ir_ext_vars.n = 0;
+  for (var = scope->variables; var != NULL; var = var->next) {
+    if (!var->is_weakref && !ignore_variable_in_back_end(var) && !is_template_dependent_type(var->type)) (void)ir_var_object(var);
+  }
   ir_omp_module();
 
   /* A weakref variable first: its target is then printed as the weak declaration the weakref makes it. */

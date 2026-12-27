@@ -50,6 +50,7 @@ enum Op : uint8_t {
                          // (RVV: acls lanes; without a mask, each second element from there on)
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
   Rol,                   // x86-64: rotate left by constant
+  Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
@@ -60,14 +61,16 @@ enum VOp : uint8_t {
   VMull,                 // AVX: the products of all lanes of w
   VHalf, VPair,          // AVX: a half of a Y as an X (aux: 1 the high one); a Y of two X
   VPack,                 // the lanes of a, then of b, with half the bytes (aux: 0 of w, signed; 1 AVX: of w, unsigned; 2 of h, unsigned)
-  VMovx,                 // AVX: the first lanes of a, longer (aux: the bytes of one; + 16: signed)
+  VMovx,                 // AVX: the first lanes of a, longer: of h, w or l (aux: the bytes of one of a; + 16: signed)
   VShuf2,                // shufps: two lanes of a, two of b
   VPermq, VPerm2,        // AVX: the l lanes of a Y in the order aux; two halves of a and b
   VCmpf,                 // cmpps, cmppd: aux the condition
   VCvt,                  // aux: 0 w to d, 1 w to s, 2 d to w, 3 s to w, 4 s to d, 5 d to s (+ 16: a is a Y)
   VMaskload, VMaskstore, // (of the selection: Maskload, Maskstore)
-  // RVV, which has VMovx and VMull as well (VGt: aux 1: without a sign)
+  VMulh,                 // the high halves of the products of h (aux 1: without a sign)
+  VSqrt, VFminmax,       // of floats, as Fsqrt, Fmin (aux 0) and Fmax (1)
   VMinmax,               // the larger lanes (aux 0), the smaller ones (1), or the same without a sign (2, 3)
+  // RVV, which has VMovx, VMull and VMinmax as well (VGt: aux 1: without a sign)
   VNarrow,               // the lanes of a with half the bytes, which acls is
   VTurn,                 // the lanes of a the other way round
   VSlide,                // the lanes of a from the one of number aux on
@@ -183,6 +186,7 @@ struct Tmp {
 };
 
 struct Fn {
+  bool roots = false;      // it calls sqrt for errno's sake (fpmath.cpp)
   std::string name;              // as in the text (with its quotes)
   bool exported = false, variadic = false;
   std::string sec, secflags;
@@ -247,6 +251,9 @@ struct Options {
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
+  bool report = false;           // -R: say which loops are vectorized, and why the others are not
+  bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
+  bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
   bool optsize = false;          // -z: optimize for code size
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
@@ -324,6 +331,8 @@ void soften(Module &m, Fn &f);        // csky, mips: floats as words (mips: doub
 // vec.cpp
 bool heads(Fn &f);                    // makes the head of each loop one block; is there one that was more?
 bool vectorize(Fn &f, const Options &opt);
+// fpmath.cpp
+bool fpmath(const Module &m, Fn &f);
 
 // slp.cpp
 bool straight(Fn &f, const Options &opt);
@@ -415,7 +424,7 @@ enum MOp : uint8_t {
 
 // a64: what is done to the operand b before its use, by imm bits (the extended ones after the extension)
 enum Mod : uint8_t { ModNone, ModLsl, ModLsr, ModAsr, ModUxtw, ModSxtw };
-enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFxor, AluFand };
+enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFmin, AluFmax, AluFxor, AluFand };
 
 struct Mem {
   int32_t base = 0, index = 0;   // temporaries, after the allocation registers + 1 (0: none)

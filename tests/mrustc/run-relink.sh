@@ -170,6 +170,30 @@ refusal() {   # refusal WANT ASSEMBLY [STACK-NOTE]
 refusal true '.text\n.globl _ZN4more\n_ZN4more: ret'
 [ "$(./unit-program 2>/dev/null)" = "$(./program 2>/dev/null)" ] || fail "the unit's program"
 rm unit-program
+# A session's worker that has time to fork the next build's child after a link was announced: the child does not keep the
+# program open for writing, with which it could not be started ("Text file busy").
+ruby -rtimeout - "$root" "$PWD" "${libs[@]}" <<'EOF' || fail "a program that the worker's child has open"
+root, dir, *libs = ARGV
+io = IO.popen({ "NFCXX_SESSION_MEMO" => nil }, ["ruby", "--disable-gems", "#{root}/scripts/mrustc-backend-session.rb"], "r+", err: File::NULL)
+send = ->(*fields) { io.write([fields.size, *fields].map { |f| "#{f}\0" }.join); io.flush }
+out = "#{dir}/held-program"
+send.("relink-ready", "#{dir}/unit", "", "#{dir}/prog.o", out, "#{dir}/crates", *libs)
+sleep 0.05 until Dir.glob("#{out}.nfcxx-*").any?
+File.write("#{dir}/held.mir", "")
+send.("learn", "#{dir}/held.mir", "")
+send.("relink", "")
+answer = Timeout.timeout(60) { io.gets }
+begin
+  system(out, out: File::NULL, err: File::NULL, exception: true)
+  started = true
+rescue SystemCallError => e
+  warn e.message
+  started = false
+end
+io.close
+exit(answer == "0\n" && started)
+EOF
+rm held-program
 refusal "a library's name getenv" '.text\n.globl getenv\ngetenv: ret'
 refusal "a library's name malloc" '.text\n.weak malloc\nmalloc: ret'
 refusal "a second definition of $crate_name" ".text\\n.globl \"$crate_name\"\\n\"$crate_name\": ret"

@@ -13,6 +13,10 @@
 # at about 90 bytes for a byte of IR); DIR/objects.txt lists the objects, a response file for the link. --resume keeps the
 # objects that a run of the same IR and options left in DIR when it stopped, and does the rest.
 #
+# A file is named after its first function or definition, and where it ends depends on the function there alone (stable_runs):
+# after a change to the program, the files of the parts that did not change are the same text under the same name, so a
+# compiler cache (--cc="ccache cc ...", with the same DIR) compiles only the others.
+#
 # The files are the --stream C: the same function bodies. What is static there and used across files is a hidden symbol here:
 #   cells (the inline caches) and tables  defined once, in data.c or dataNNNN.c
 #   strings                               a literal in each file that uses one (the linker merges equal ones)
@@ -21,6 +25,7 @@
 require "etc"
 require "fileutils"
 require "shellwords"
+require "zlib"
 
 # pathb-c-emit.rb's definitions, without the two lines that run it
 emitter = File.join(__dir__, "pathb-c-emit.rb")
@@ -28,6 +33,22 @@ emitter_tail = "rc = main(ARGV)\nexit(rc) if rc != 0\n"
 emitter_source = File.read(emitter, encoding: "UTF-8")
 abort "error: #{emitter} no longer ends with its tail" unless emitter_source.end_with?(emitter_tail)
 eval(emitter_source.delete_suffix(emitter_tail), TOPLEVEL_BINDING, emitter)
+
+# [first, count] of each run of items, [name, bytes] pairs, of about target bytes: a run ends after an item whose name's hash
+# falls within its share of target (so runs average it), but no run under a quarter of it ends, and none passes three times it.
+def stable_runs(items, target)
+  runs = [[0, 0]]
+  bytes = 0
+  items.each_with_index do |(name, size), i|
+    runs << [i, 0] and bytes = 0 if runs.last[1].positive? && (bytes >= 3 * target || bytes + size > 3 * target)
+    runs.last[1] += 1
+    bytes += size
+    next unless bytes >= target / 4 && i + 1 < items.length && Zlib.crc32(name) * target < size << 32
+    runs << [i + 1, 0]
+    bytes = 0
+  end
+  runs
+end
 
 class CSplit < CEmit
   HIDDEN = '__attribute__((visibility("hidden")))'.freeze
@@ -60,16 +81,10 @@ class CSplit < CEmit
      *bodies].join("\n") + "\n"
   end
 
-  # The definitions as runs of about size bytes, one file each: [first, count]. One run at least.
+  # The definitions as runs of about size bytes, one file each: [first, count, name]. One run at least.
   def data_runs(size)
-    runs = [[0, 0]]
-    bytes = 0
-    @defs.each_with_index do |d, i|
-      runs << [i, 0] and bytes = 0 if bytes.positive? && bytes + d.bytesize > size
-      bytes += d.bytesize
-      runs.last[1] += 1
-    end
-    runs
+    names = @defs.map { |d| d[/\A[^=;]*?(\w+)(?=(?:\[\d+\])*(?: __attribute__\(\(used\)\))?\s*[=;])/, 1] || d[0, 64] }
+    stable_runs(names.zip(@defs.map(&:bytesize)), size).map { |first, count| [first, count, names[first]] }
   end
 
   # The file of the definitions first...first + count, after what they name (each its own extern declaration, which has its type).
@@ -146,7 +161,7 @@ def split_main(argv)
     top_ranges(path).each do |at, length, line|
       if line.start_with?("(function ")
         signatures << parse_forms(tokenize(line.chomp + ")"))[0]
-        fns << [at, length]
+        fns << [at, length, signatures.last[1].to_s]
       else
         file.seek(at)
         parse_forms(tokenize(file.read(length))).each { |f| forms << f }
@@ -160,21 +175,19 @@ def split_main(argv)
   text = forms = signatures = nil
 
   # the files, the ones that take longest first: [name, functions]
-  big, rest = fns.partition { |_, length| length >= opts["big-bytes"].to_i }
-  files = big.sort_by { |_, length| -length }.each_with_index.map { |f, i| [format("big%04d", i), [f]] }
+  big, rest = fns.partition { |_, length, _| length >= opts["big-bytes"].to_i }
+  files = big.sort_by { |_, length, _| -length }.map { |f| ["big_#{f[2]}", [f]] }
   data = emit.data_runs(4 * opts["chunk-bytes"].to_i)
-  data.each_with_index { |(first, count), i| files << [data.length == 1 ? "data" : format("data%04d", i), [:data, first, count]] }
-  size = 0
-  rest.slice_when do |a, b|
-    size += a[1]
-    (size + b[1] > opts["chunk-bytes"].to_i).tap { |cut| size = 0 if cut }
-  end.each_with_index { |run, i| files << [format("c%04d", i), run] }
+  data.each { |first, count, name| files << [data.length == 1 ? "data" : "data_#{name}", [:data, first, count]] }
+  stable_runs(rest.map { |_, length, name| [name, length] }, opts["chunk-bytes"].to_i).each do |first, count|
+    files << ["c_#{rest[first][2]}", rest[first, count]] if count.positive?
+  end
 
   # (the tables stay shared with the workers' processes)
   Process.respond_to?(:warmup) ? Process.warmup : GC.start
   running = {}
   budget = free_memory * 8 / 10 / BYTES_PER_IR
-  weight = files.to_h { |name, run| [name, run[0] == :data ? 0 : run.sum { |_, length| length }] }
+  weight = files.to_h { |name, run| [name, run[0] == :data ? 0 : run.sum { |_, length, _| length }] }
   failed = nil
   queue = files.reject { |name, _| resume && opts["cc"] && File.exist?(File.join(dir, "#{name}.o")) }
   until (queue.empty? || failed) && running.empty?
@@ -218,7 +231,7 @@ def split_file(emit, path, base, run, cc)
     File.binwrite(base + ".c", emit.data_file(run[1], run[2]))
   else
     bodies = File.open(path, "rb") do |file|
-      run.flat_map do |at, length|
+      run.flat_map do |at, length, _|
         file.seek(at)
         parse_forms(tokenize(file.read(length))).map { |f| emit.emit_function(f) }
       end

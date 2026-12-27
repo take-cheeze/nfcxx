@@ -282,7 +282,7 @@ static void error_slots(void) {
   mrbbc_gc_leave((MrbbcGCFrame *)&gf);
 }
 
-#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
 /* The conservative pool returns a chunk whose cells are all free to malloc after a collection: a burst of small objects
  * grows the malloc'd bytes, and once only the first tenth survives the heap falls back toward the survivors, which still read
  * back whole. (The chunks are the pool's, so only the glibc total is a view of them.) */
@@ -572,7 +572,7 @@ static void body(MV *ret) {
 #if !MRBBC_GC_CONSERVATIVE
   frozen_trees();
 #endif
-#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
   pool_release();
   pool_native();
 #endif

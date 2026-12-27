@@ -22,6 +22,7 @@ tests/antt/run.sh         # the AnTT proofs in antt/: antt check, the slow kerne
 ./nfcxx --emit-c hello.cpp   # print the generated C
 ./nfcxx x.cpp -o x           # loop vectorizer of tools/pathb-cg, on by default on amd64 Linux (SSE2; docs/notes/pathb-cg.md)
 ./nfcxx -fno-tree-vectorize x.cpp -o x # the same without the vectorizer
+./nfcxx -mavx2 -fopt-info-vec-all x.cpp -o x # 32-byte vectors (also with -march=haswell, native, ...), and a line for each loop: vectorized, or why not
 ./nfcxx -fassociative-math x.cpp -o x # also vectorize float sums: they are reassociated, so the last bits can change (tests/vectorize/assoc/run.sh)
 ./nfcxx -fsanitize=address x.cpp -o x # AddressSanitizer via the gcc backend (docs/notes/asan.md); tests/asan/run.sh
 ./nfcxx -fsafe-pointers x.cpp -o x # Fil-C-style pointer checks on Path B, prototype (docs/notes/safe-pointers.md); tests/safeptr/run.sh
