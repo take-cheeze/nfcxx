@@ -1508,10 +1508,11 @@ module UopGen
               body << pairs(s, pairs, b) { |l| "p#{of[i = loads.index { |k| key(k) == key(l) }]} + #{at(cols[i], a, 1, "x")}" }
             end
             loop = "  #pragma GCC ivdep\n  for (#{"int x = #{a}" unless pairs}; x < #{b}; x++) { #{each.(v, "x", "x")} }"
-            apart = !pairs && split(s, id, exprs, loads, coefs, ats, params, a, b) do |k, x|
+            args = lambda do |k, x|
               [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
                  ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
             end
+            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
             body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
@@ -1579,6 +1580,83 @@ module UopGen
         out << reads
         each = values.map { |i, own| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" }).join(", ")});" }
         out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{each.join(" ")} }" << "  }"
+        out.join("\n")
+      end
+
+      # A row whose arithmetic is mostly of 16 bits and ends in one of 32 bits, for a compiler that has one lane width in a loop
+      # (nfcc): a part of the row at a time, first the values of 16 bits from which the wide end is made, then that end. So the
+      # first loop has twice as many lanes. nil: no such row, too little to gain, or more values between them than CUTS.
+      CUTS = 32
+      def mixed(s, id, exprs, loads, coefs, ats, params, a, b)
+        return unless ats.empty? && exprs.size == 1 && exprs[0].op != :load && b - a >= 64
+
+        e = exprs[0]
+        return if [e, *e.leaves(:keep)].any? { |x| HostImage.float?(x) }
+
+        wide = {}.compare_by_identity
+        short = ->(x) { x.lo >= -32_768 && x.hi <= 32_767 || x.lo >= 0 && x.hi <= 65_535 }
+        walk = lambda do |x|
+          wide.fetch(x) { wide[x] = x.args.map { |y| walk.(y) }.any? | !short.(x) }
+        end
+        keeps = e.leaves(:keep) # those inside of others come first
+        return if keeps.any? { |k| walk.(k.args[0]) }
+
+        walk.(e)
+        cuts, above, seen = {}.compare_by_identity, 0, {}.compare_by_identity
+        cut = lambda do |x|
+          next if seen[x]
+
+          seen[x] = true
+          if wide[x]
+            above += 1
+            x.args.each { |y| cut.(y) }
+          elsif !%i[const coef load].include?(x.op)
+            cuts[x] ||= "g#{cuts.size}"
+          end
+        end
+        cut.(e)
+        return unless wide[e] && cuts.size.between?(1, CUTS)
+
+        below, todo = {}.compare_by_identity, cuts.keys
+        while (x = todo.pop)
+          next if below[x] || %i[const coef load].include?(x.op)
+
+          below[x] = true
+          todo.concat(x.op == :keep ? x.args[0, 1] : x.args)
+        end
+        return unless below.size >= [2 * above, 100].max # (less than that costs more in loads and stores than it gains)
+
+        @kept, lines = {}.compare_by_identity, []
+        keeps.each do |k|
+          t = HostImage.type(k.lo, k.hi, k.wide)
+          lines << "  const #{t} t#{@kept.size} = (#{t})#{code(k.args[0], loads, coefs)};\n"
+          @kept[k] = "t#{@kept.size}"
+        end
+        types = cuts.keys.map { |x| HostImage.type(x.lo, x.hi) }
+        # (a loop may have 48 accesses to memory: vec.cpp)
+        groups = (0...cuts.size).each_slice([48 - loads.size - coefs.size, 16].min.clamp(1, 16)).to_a
+        groups.each_with_index do |group, g|
+          sets = group.map { |n| "  u#{n}[at] = (#{types[n]})#{code(cuts.keys[n], loads, coefs)};\n" }
+          used = {}.compare_by_identity
+          mark = ->(x) { x.leaves(:keep).each { |k| used[k] = true and mark.(k.args[0]) unless used[k] } }
+          group.each { |n| (x = cuts.keys[n]).op == :keep ? (used[x] = true and mark.(x.args[0])) : mark.(x) }
+          own = keeps.each_with_index.filter_map { |k, i| lines[i] if used[k] }
+          out = group.map { |n| "#{types[n]} *restrict u#{n}" }
+          (@helpers ||= []) << "static inline __attribute__((always_inline)) void m#{id}_#{g}(#{(params + out + ["int at"]).join(", ")}) {\n#{own.join}#{sets.join}}"
+        end
+        @got = cuts
+        result = code(e, loads, coefs)
+        @got = nil
+        value = types.each_with_index.map { |t, n| "#{t} g#{n}" }
+        @helpers << "static inline __attribute__((always_inline)) #{s.type} h#{id}_0(#{(params + value).join(", ")}) { return (#{s.type})#{result}; }"
+        args, place = yield("k", "at + k")
+        out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
+        coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
+        types.each_with_index { |t, n| out << "    #{t} u#{n}[256];" }
+        groups.each_with_index do |group, g|
+          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { m#{id}_#{g}(#{(args + group.map { |n| "u#{n}" } + ["k"]).join(", ")}); }"
+        end
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { d[#{place}] = h#{id}_0(#{(args + cuts.size.times.map { |n| "u#{n}[k]" }).join(", ")}); }" << "  }"
         out.join("\n")
       end
 

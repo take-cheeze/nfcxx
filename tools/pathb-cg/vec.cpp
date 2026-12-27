@@ -204,11 +204,53 @@ struct Vectorizer {
         if (const Ref x = object(t.v, 0); x >= 0) return x;
     return -1;
   }
-  // An alloc is apart from another one and from a symbol's object.
+  // What is computed from which alloc, and which allocs' addresses go anywhere else than into the address of a load or a
+  // store: into memory, a call, a phi, a jump, other arithmetic than the sums with one address. An alloc that does not is
+  // private: nothing that is not computed from it (by those sums and copies) points into it.
+  void privates(std::vector<Ref> &of, std::vector<char> &gone) const {
+    of.assign(f.tmp.size(), 0), gone.assign(f.tmp.size(), 0);
+    auto from = [&](Ref r) { return r > 0 ? of[r] : 0; };
+    auto esc = [&](Ref r) { if (from(r)) gone[from(r)] = 1; };
+    for (int32_t bi : f.order)   // (a definition is before its uses, but for a phi's, and those end the privacy)
+      for (const Ins &i : f.blk[bi].ins) {
+        switch (i.op) {
+          case Nop: continue;
+          case Alloc: of[i.to] = i.to; esc(i.a); continue;
+          case Copy:
+            if (i.cls == L) of[i.to] = from(i.a); else esc(i.a);
+            continue;
+          case Add: case Sub:
+            if (i.cls == L && !(from(i.a) && from(i.b)) && !(i.op == Sub && from(i.b))) of[i.to] = from(i.a) ? from(i.a) : from(i.b);
+            else esc(i.a), esc(i.b);
+            continue;
+          case Load: continue;
+          case Store: esc(i.a); continue;
+          case Call:
+            for (const Arg &a : f.calls[i.aux].args) esc(a.r);
+            esc(f.calls[i.aux].env);
+            break;
+          default: break;
+        }
+        esc(i.a), esc(i.b);
+        if (i.op == Select) esc((Ref)i.aux);
+        if (i.op == Vec || i.op == Maskload || i.op == Maskstore) esc((Ref)i.aux);
+      }
+    for (int32_t bi : f.order) {
+      esc(f.blk[bi].jarg);
+      for (const Phi &p : f.blk[bi].phi)
+        for (Ref r : p.arg) esc(r);
+    }
+  }
+  // An alloc is apart from another one and from a symbol's object, and a private one from all but what is computed from it.
   bool apart(const Acc &a, const Acc &b) {
     const Ref x = object(a), y = object(b);
-    return x >= 0 && y >= 0 && x != y;
+    if (x >= 0 && y >= 0 && x != y) return true;
+    if (of.empty()) privates(of, gone);
+    const Ref p = a.at > 0 && (size_t)a.at < of.size() ? of[a.at] : 0, q = b.at > 0 && (size_t)b.at < of.size() ? of[b.at] : 0;
+    return p != q && ((p && !gone[p]) || (q && !gone[q]));
   }
+  std::vector<Ref> of;       // privates(), made when the first pair of a loop is asked for
+  std::vector<char> gone;
 
   // Adds R * TIMES to the parts of A.
   void split(Acc &a, Ref r, int64_t times, int depth) {
@@ -1587,7 +1629,7 @@ struct Vectorizer {
     loc = f.blk[H].loc;
 
     info.assign(f.tmp.size(), Info());
-    ind.clear(), red.clear(), acc.clear(), checks.clear(), offs.clear();
+    ind.clear(), red.clear(), acc.clear(), checks.clear(), of.clear(), offs.clear();
     nb = 4;
     in[cmp->to] = 1;
     for (int32_t b : body) {

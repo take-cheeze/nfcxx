@@ -582,10 +582,12 @@ if grep -qw avx2 /proc/cpuinfo; then
   if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
   else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
 fi
-# local arrays are apart without a test; pointers into one of them from memory are still compared (vec.cpp)
+# local arrays are apart without a test, and one whose address goes nowhere else also from what parameters point into (own:
+# more pairs than are tested, so it is a vector loop only with that); pointers into one of them from memory are still compared
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
-  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 tests/pathb-cg/apart.c -o "$work/apart" 2>&1 && "$work/apart")
-  if [ "$got" = "-1863605760 1463877761 1463877761" ]; then echo "ok overlapping arrays"; else echo "FAIL overlapping arrays: $got"; fail=1; fi
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -fopt-info-vec-all tests/pathb-cg/apart.c -o "$work/apart" 2>"$work/apart.log" && "$work/apart")
+  if [ "$got" = "-1863605760 1463877761 1463877761 1355953408 1463877761" ] && grep -q "own: loop vectorized" "$work/apart.log"; then echo "ok overlapping arrays"
+  else echo "FAIL overlapping arrays: $got"; fail=1; grep own "$work/apart.log"; fi
 fi
 
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)

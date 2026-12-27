@@ -664,6 +664,15 @@ def code():
                 expect(f"code ({how}) {[f[:40] for f in filters]}", ok, how)
     print(f"{skipped} of {len(cases)} chains have no model")
 
+    # The rows that are written in parts for nfcc (__EDG__), by any C compiler. pp7's: arithmetic of 16 bits, cut off from
+    # its wide end. What does not fit 16 bits (the products of the end) is not to be cut there
+    for text in ("pp7=5", "pp7=40:hard"):
+        model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt gray -i a -vf {text} b")
+        expect(f"{text} is written in parts", "void m" in vision_host.render(model), "no part of 16 bits")
+        f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
+        for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
+            expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
     from onnx import helper
     one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))
     refused("an operator that is not known", lambda: vision_host.render(one))
