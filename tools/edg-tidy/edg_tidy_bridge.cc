@@ -917,6 +917,7 @@ struct RegisterSem {
 #include "ext/modern.inc"
 #include "ext/core.inc"
 #include "ext/libs.inc"
+#include "ext/tokfix.inc"
 
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;

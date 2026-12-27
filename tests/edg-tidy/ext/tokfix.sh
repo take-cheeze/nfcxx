@@ -505,3 +505,136 @@ assert_eq "tokfix modernize-loop-convert lc.cc" "$(tokfix_run modernize-loop-con
 4:3 use range-based for loop instead
 EOF
 )"
+
+cat > "$TMP/tokfix_sw3.c" <<'EOF'
+typedef struct { int a; } cnd_t; typedef struct { int a; } mtx_t; typedef struct { int a; } pthread_cond_t; typedef struct { int a; } pthread_mutex_t;
+int cnd_wait(cnd_t *, mtx_t *); int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *); int cnd_timedwait(cnd_t *, mtx_t *, int);
+void f1(cnd_t *c, mtx_t *m, int r) { if (r) cnd_wait(c, m); }
+void f2(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_wait(c, m); } }
+void f3(cnd_t *c, mtx_t *m, int r) { cnd_wait(c, m); }
+void f4(cnd_t *c, mtx_t *m, int r) { while (r) { cnd_wait(c, m); } }
+void f5(pthread_cond_t *c, pthread_mutex_t *m, int r) { if (r) pthread_cond_wait(c, m); }
+void f6(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_timedwait(c, m, 1); } }
+EOF
+assert_eq "tokfix bugprone-spuriously-wake-up-functions sw3.c" "$(tokfix_run bugprone-spuriously-wake-up-functions tokfix_sw3.c -std=c11)" "$(cat <<'EOF'
+3:45 'cnd_wait' should be placed inside a while statement 
+4:47 'cnd_wait' should be placed inside a while statement 
+8:47 'cnd_timedwait' should be placed inside a while statement 
+EOF
+)"
+
+cat > "$TMP/tokfix_sr.cc" <<'EOF'
+#include <memory>
+struct R { void reset(); };
+struct R2 { void reset(int = 0); };
+struct R3 { void reset(int); };
+struct N { int x; };
+void f(std::unique_ptr<R> a, std::shared_ptr<R2> b, std::unique_ptr<R3> c, std::unique_ptr<N> d, std::unique_ptr<R> *p) {
+  a.reset();
+  b.reset();
+  c.reset();
+  d.reset();
+  a->reset();
+  (*p)->reset();
+  p->reset();
+  a.reset(nullptr);
+}
+EOF
+assert_eq "tokfix readability-ambiguous-smartptr-reset-call sr.cc" "$(tokfix_run readability-ambiguous-smartptr-reset-call tokfix_sr.cc -std=c++17)" "$(cat <<'EOF'
+7:3 ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach
+8:3 ambiguous call to 'reset()' on a smart pointer with pointee that also has a 'reset()' method, prefer more explicit approach
+11:3 ambiguous call to 'reset()' on a pointee of a smart pointer, prefer more explicit approach
+12:3 ambiguous call to 'reset()' on a pointee of a smart pointer, prefer more explicit approach
+EOF
+)"
+
+cat > "$TMP/tokfix_cc.cc" <<'EOF'
+#include <string>
+struct B { B(); B(const B &); int x; };
+struct E {};
+struct P { int y; };
+struct D : B { D(); D(const D &o) : B() {} };
+struct D2 : B { D2(const D2 &o) {} };
+struct D3 : B { D3(const D3 &o) : B(o) {} };
+struct D4 : E { D4(const D4 &o) {} };
+struct D5 : P { D5(const D5 &o) {} };
+struct D6 : B, P { D6(const D6 &o) : B(), P() {} };
+struct D7 : virtual B { D7(const D7 &o) {} };
+struct D8 : B { D8(const D8 &) = default; };
+struct D9 : B { int z; D9(const D9 &o) : z(1) {} };
+template <class T> struct TD : T { TD(const TD &o) {} };
+struct D10 : B { D10(const D10 &o); };
+D10::D10(const D10 &o) : B{} {}
+
+struct Ex1 { Ex1(); Ex1(const Ex1 &); };
+struct Ex2 { Ex2(); Ex2(const Ex2 &) noexcept; };
+struct Ex3 { std::string s; };
+struct Ex4 { int a; };
+struct Ex5 : Ex1 {};
+struct Ex6 { Ex6(); Ex6(const Ex6 &) = default; };
+void t(int i, Ex1 &r) {
+  if (i == 1) throw Ex1();
+  if (i == 2) throw Ex2();
+  if (i == 3) throw Ex3();
+  if (i == 4) throw Ex4{1};
+  if (i == 5) throw r;
+  if (i == 6) throw Ex5();
+  if (i == 7) throw Ex6();
+  if (i == 8) throw 1;
+  if (i == 9) throw std::string("x");
+}
+void t2() { try {} catch (Ex1 e) {} }
+void t3() { try {} catch (const Ex1 &e) {} }
+void t4() { try {} catch (Ex3 e) {} }
+EOF
+assert_eq "tokfix bugprone-copy-constructor-init,bugprone-exception-copy-constructor-throws cc.cc" "$(tokfix_run bugprone-copy-constructor-init,bugprone-exception-copy-constructor-throws tokfix_cc.cc -std=c++17)" "$(cat <<'EOF'
+5:21 calling a base constructor other than the copy constructor
+6:17 calling a base constructor other than the copy constructor
+9:17 calling a base constructor other than the copy constructor
+10:20 calling a base constructor other than the copy constructor
+11:25 calling a base constructor other than the copy constructor
+13:24 calling a base constructor other than the copy constructor
+16:6 calling a base constructor other than the copy constructor
+29:21 thrown exception type is not nothrow copy constructible
+EOF
+)"
+
+cat > "$TMP/tokfix_di.cc" <<'EOF'
+#include <utility>
+struct S { int i, j; };
+struct One { int i; };
+struct C { C(int, int); };
+struct Nest { S s; int k; };
+struct Base { int a; }; struct Der : Base { int b; };
+S a = {1, 2};
+S b{1, 2};
+S c = {.i = 1, .j = 2};
+S d = {};
+S e{1};
+One f = {1};
+C g{1, 2};
+Nest h = {{1, 2}, 3};
+Nest h2 = {1, 2, 3};
+int arr[] = {1, 2};
+S arr2[] = {{1, 2}, {3, 4}};
+std::pair<int,int> p = {1, 2};
+S make() { return {1, 2}; }
+S make2() { return S{3, 4}; }
+void take(S); void u() { take({1, 2}); take(S{1, 2}); }
+Der dd = {{1}, 2};
+EOF
+assert_eq "tokfix modernize-use-designated-initializers di.cc" "$(tokfix_run modernize-use-designated-initializers tokfix_di.cc -std=c++20)" "$(cat <<'EOF'
+7:7 use designated initializer list to initialize 'S'
+8:4 use designated initializer list to initialize 'S'
+11:4 use designated initializer list to initialize 'S'
+14:10 use designated initializer list to initialize 'Nest'
+14:11 use designated initializer list to initialize 'S'
+15:11 use designated initializer list to initialize 'Nest'
+17:13 use designated initializer list to initialize 'S'
+17:21 use designated initializer list to initialize 'S'
+19:19 use designated initializer list to initialize 'S'
+20:21 use designated initializer list to initialize 'S'
+21:31 use designated initializer list to initialize 'S'
+21:46 use designated initializer list to initialize 'S'
+EOF
+)"
