@@ -157,6 +157,7 @@ module UopGen
 
                  [0, (1 << [x.hi, y.hi].max.bit_length) - 1]
                end
+      lo = [lo, 0].max if op == :max && (minus?(x, y) || minus?(y, x))
       return x if op == :min && x.hi <= y.lo || op == :max && x.lo >= y.hi
       return y if op == :min && y.hi <= x.lo || op == :max && y.lo >= x.hi
 
@@ -251,6 +252,9 @@ module UopGen
 
     # x is the greater and y the lesser of the same two
     def spread?(x, y) = x.op == :max && y.op == :min && x.args.zip(y.args).all? { |a, b| same?(a, b) }
+
+    # y is -x
+    def minus?(x, y) = y.op == :mul && [y.args, y.args.reverse].any? { |a, b| b.op == :const && b.arg == -1 && same?(a, x) }
 
     def same?(a, b)
       return true if a.equal?(b)
@@ -442,7 +446,7 @@ module UopGen
         @uses = OnnxGraph.uses(graph)
         @stages, @inputs, @values, @planes = [], [], {}, {}
         graph.inputs.each do |v|
-          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || colours?(v.dims))
+          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3 or 4]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || colours?(v.dims))
 
           h, w, c = plane?(v.dims) ? v.dims[2, 2] : v.dims[1, 3]
           @inputs << add(:input, h, w * (c || 1))
@@ -457,7 +461,7 @@ module UopGen
 
       def plane?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] == 1 && d.min.positive?
 
-      def colours?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] > 1 && d[3] == 3
+      def colours?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] > 1 && d[3].between?(3, 4)
 
       def unpacked(stage, n)
         Array.new(n) { |c| Value.new([1, 1, stage.h, stage.w / n], HostImage.load(stage, (0...stage.h).to_a, (c...stage.w).step(n).to_a)) }
@@ -674,8 +678,8 @@ module UopGen
         axis = n["axis"] || 0
         if axis.zero? && (c = @constants[n.inputs[0]])
           at = value(n.inputs[1])
-          raise Error, "a table of the shape #{c.dims}" unless c.dims.size == 1 && c.data.all?(Integer)
-          raise Error, "a table's index is outside of it" unless at.expr.lo >= 0 && at.expr.hi < c.data.size && c.data.size <= 65_536
+          raise Error, "a table of the shape #{c.dims}" unless c.dims.size == 1 && (c.data.all?(Integer) || c.data.all?(Float))
+          raise Error, "a table's index is outside of it" unless at.expr.lo >= 0 && at.expr.hi < c.data.size && c.data.size <= 1 << 19
 
           return Value.new(at.shape, HostImage.table(c.data, at.expr))
         end
@@ -1029,8 +1033,7 @@ module UopGen
 
           readers = @stages.select { |x| Plan.needs(x).any? { |p, *| p.equal?(s) } }
           sort(s, readers) if s.stack
-          copied(s, readers[0]) if readers.size == 1
-          Plan.forget
+          Plan.forget if (readers.size == 1 && copied(s, readers[0])) || s.stack
         end
       end
 
@@ -1081,17 +1084,17 @@ module UopGen
         end
       end
 
-      # A reader that only copies s makes it itself, also as a part of an image
+      # A reader that only copies s makes it itself, also as a part of an image. Whether there is one
       def copied(s, reader)
         same = lambda do |x|
           e = x.expr
           e&.op == :load && e.arg.stage.equal?(s) && [x.h, x.w] == [s.h, s.w] && e.arg.rows == (0...s.h).to_a && e.arg.cols == (0...s.w).to_a
         end
-        return reader.become(s) if same.(reader)
+        return reader.become(s) || true if same.(reader)
 
         i = reader.stack&.index(&same) or return
         return if reader.stack.each_with_index.any? { |x, k| k != i && Plan.needs(x).any? { |p, *| p.equal?(s) } } || s.beside
-        return reader.stack[i].become(s) unless s.stack
+        return reader.stack[i].become(s) || true unless s.stack
 
         n = reader.stack.size
         reader.at = reader.at.map { |k, y| k == i ? [n + s.at[y][0], s.at[y][1]] : [k, y] }
@@ -1232,8 +1235,8 @@ module UopGen
 
       def offset(v, o) = o.zero? ? v : "#{v} #{o.negative? ? "-" : "+"} #{o.abs}"
 
-      def ints(name, l)
-        "  static const int #{name}[] = {#{l.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
+      def ints(name, l, type = "int")
+        "  static const #{type} #{name}[] = {#{l.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
       end
 
       # y's row in each list: a formula, or a table before and after the part where there is one
@@ -1391,7 +1394,7 @@ module UopGen
         return if @luts[e.arg]
 
         @luts[e.arg] = "lut#{@luts.size}"
-        @c << ints(@luts[e.arg], e.arg).strip
+        @c << (HostImage.float?(e) ? ints(@luts[e.arg], e.arg.map { |v| literal(v) }, "float") : ints(@luts[e.arg], e.arg)).strip
       end
 
       def fir(s, id)

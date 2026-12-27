@@ -110,7 +110,8 @@ it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
 
 reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph with its quoting, and expressions, the
 last after `eval.c` and the filters after their sources; `front.py` and `frames.py` run the same commands with ffmpeg. The model takes the frames as they
-are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`. Filters:
+are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`, and rgba, bgra, argb, abgr and bgr0 frames one of `[1, H, W, 4]`.
+Frames with alpha (also gbrap and yuva420p, yuva422p, yuva444p) are converted where ffmpeg does the same as without alpha: not scaled, and not between RGB and YUV that both have alpha. Filters:
 those of the table below, and the output's `-s`, `-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
 scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, by
 which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), and which rows `bwdif` makes without the
@@ -120,18 +121,19 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai` |
-| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize`, and `erosion` and `dilation` with thresholds |
-| edges | `sobel prewitt roberts scharr kirsch` |
-| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d pseudocolor` |
-| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid` |
+| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
+| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur`, and `erosion` and `dilation` with thresholds |
+| edges | `sobel prewitt roberts scharr kirsch edgedetect` |
+| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d pseudocolor monochrome` |
+| alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold lumakey hsvkey hsvhold despill` |
+| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo stereo3d` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 
-That is 111 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 37%, on 8 of its pixel
+That is 129 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 43%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`, and for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
+`vision_ffmpeg_filters.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
@@ -139,7 +141,10 @@ odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on the time (`fade`) or on
-what the filter made before (`hqdn3d`, `lagfun`, `estdif`), modes that choose by looking at the picture (`phase=A`), `overlay` with alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `monochrome`, tables from files (`lut3d`).
+what the filter made before (`hqdn3d`, `lagfun`, `estdif`), modes that choose by looking at the picture (`phase=A`), `overlay` with alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `chromakey`.
+Also refused: `stereo3d` to or from alternating frames, to `hdmi`, and from rows to a checkerboard (it reads below the frame); `delogo` with
+pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yaepblur` with sums above 32 bits; `lut3d` files other than `.cube`.
+Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
 shared machine). Filters that ffmpeg has only in C gain most; against its hand-written SSE2 of `removegrain` the search for the closest pixel loses:
@@ -152,6 +157,12 @@ shared machine). Filters that ffmpeg has only in C gain most; against its hand-w
 | `selectivecolor`, 3 ranges, rgb24 | 54.7 | 7.1 | `removegrain=15` | 1.0 | 2.5 |
 | `xmedian` of 3 | 56.5 | 0.4 | `scroll=hpos=.3` | 0.4 | 0.5 |
 | `chromahold=red:.3:.1` | 3.6 | 0.5 | `swaprect` | 0.6 | 0.4 |
+| `colorkey=white:.3:.2`, bgra | 10.7 | 1.7 | `edgedetect`, gray | 55.3 | 5.7 |
+| `hsvkey=30:.5:.5:.3:.2`, yuva420p | 63.4 | 2.1 | `lut3d`, gbrp | 50.9 | 8.2 |
+| `despill`, bgra | 17.5 | 7.3 | `stereo3d`, rgb24 | 2.6 | 1.8 |
+| `monochrome` | 19.1 | 2.0 | `xbr=2`, bgr0 | 215.8 | 52.1 |
+| `chromanr` | 121.5 | 27.3 | `hqx=2`, bgra | 147.0 | 29.4 |
+| `yaepblur` | 43.9 | 7.0 | `epx=2`, rgba | 7.5 | 10.2 |
 
 ### Filters over time
 
@@ -238,7 +249,7 @@ filters make of it. `threads` share each frame. Planes whose rows have gaps are 
 other memory than the CPU's, filters with several inputs, filters over time (the element refuses such a library), a size that changes, and a conversion to RGB by the matrix that the caps name: the
 model has BT.601 unless the filters say another (`scale=in_color_matrix=bt709`), and HD video is mostly BT.709.
 
-`gst.py` compares 12 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is
+`gst.py` compares 17 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is
 refused. Milliseconds a frame, 1080p I420, one picture again and again (`imagefreeze`), one run; GStreamer 1.24.2's elements do like work, not
 the same pixels:
 

@@ -16,6 +16,9 @@ from vision_ffmpeg_text import Expression, colour, number, options, switch
 P4 = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")
 PLANAR, RGBS = ("gray", "gbrp", *P4), ("gbrp", "rgb24", "bgr24")
 ALL = (*PLANAR, "rgb24", "bgr24")
+RGBA = {"rgba": "rgba", "bgra": "bgra", "argb": "argb", "abgr": "abgr", "bgr0": "bgrx", "gbrap": "gbra"}  # the components of each
+RGBA4, YUVA = ("rgba", "bgra", "argb", "abgr"), ("yuva420p", "yuva422p", "yuva444p")
+ALPHA = (*RGBA4, "gbrap", *YUVA)
 f32 = np.float32
 
 
@@ -39,7 +42,7 @@ def pads(name, args):
     if name == "limitdiff":
         return 2 + switch(options(name, args, FILTERS[name][1]).get("reference", "0")), 1
     return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "premultiply": 2, "unpremultiply": 2}.get(name, 1), 1
+            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
@@ -508,7 +511,7 @@ def _extractplanes(f, o):
         raise ValueError(f"planes {'+'.join(names)} of {f.fmt}")
     f.flush()
     out = []
-    for n in sorted(names, key="yuvrgb".index):
+    for n in sorted(names, key="yuvrgba".index):
         p = comps.index(n)
         g = f.fork()
         h, w = f.size(p)
@@ -652,7 +655,8 @@ def _super2xsai(f, o):
 def _lut1d(f, o):
     how = _choice(o, "interp", "linear", {str(i): n for i, n in enumerate(_INTERP1)} | {n: n for n in _INTERP1})
     if "file" in o:
-        lut, scale = _read_lut1d(o["file"])
+        rows, scale = _read_rows(o["file"], "1D", 2, 65536)
+        lut = list(rows.T)
     else:
         lut, scale = [(np.arange(32) * f32(1. / 31)).astype(f32)] * 3, [f32(1)] * 3
     n = len(lut[0])
@@ -679,9 +683,9 @@ def _lut1d(f, o):
 _INTERP1 = ("nearest", "linear", "cubic", "cosine", "spline")
 
 
-def _read_lut1d(path):
-    """A .cube file with LUT_1D_SIZE -> (the values for R, G and B, the scales of what is looked up)."""
-    if not path.lower().endswith((".cube", ".1dlut")):
+def _read_rows(path, kind, least, most):
+    """A .cube file with LUT_1D_SIZE or LUT_3D_SIZE -> (its rows of three numbers, the scales of what is looked up)."""
+    if not path.lower().endswith((".cube", ".1dlut")[:2 if kind == "1D" else 1]):
         raise ValueError(f"the file {path}: only .cube")
     try:
         with open(path) as file:
@@ -692,20 +696,21 @@ def _read_lut1d(path):
     for s in lines:
         words = s.split()
         if not size:
-            size = int(words[1]) if words and words[0] == "LUT_1D_SIZE" else 0
-        elif len(rows) == size:
+            size = int(words[1]) if words and words[0] == f"LUT_{kind}_SIZE" else 0
+        elif len(rows) == size ** (3 if kind == "3D" else 1):
             break
         elif s.startswith("DOMAIN_MIN "):
             lo = [f32(v) for v in words[1:4]]
         elif s.startswith("DOMAIN_MAX "):
             hi = [f32(v) for v in words[1:4]]
-        elif s.startswith("LUT_1D_INPUT_RANGE "):
+        elif s.startswith("LUT_1D_INPUT_RANGE ") and kind == "1D":
             lo, hi = ([f32(v)] * 3 for v in words[1:3])
         elif words and words[0][0] not in "#T":
             rows.append([f32(v) for v in words[:3]])
-    if not 2 <= size <= 65536 or len(rows) != size or any(len(r) != 3 or not np.isfinite(r).all() for r in rows) or not np.isfinite([lo, hi]).all():
-        raise ValueError(f"the file {path}: no table LUT_1D_SIZE")
-    return list(np.array(rows, dtype=f32).T), [f32(min(max(1. / float(b - a), 0), 1)) if b != a else f32(1) for a, b in zip(lo, hi)]
+    if (not least <= size <= most or len(rows) != size ** (3 if kind == "3D" else 1) or any(len(r) != 3 or not np.isfinite(r).all() for r in rows)
+            or not np.isfinite([lo, hi]).all()):
+        raise ValueError(f"the file {path}: no table LUT_{kind}_SIZE from {least} to {most}")
+    return np.array(rows, dtype=f32), [f32(min(max(1. / float(b - a), 0), 1)) if b != a else f32(1) for a, b in zip(lo, hi)]
 
 
 def _field(f, o):
@@ -1015,7 +1020,7 @@ def _hstack(fs, o):
     f = fs[0]
     if any(g.h != f.h for g in fs):
         raise ValueError("inputs of different heights")
-    if any(g.w % (1 << f.sub[-1][0]) for g in fs[:-1]):
+    if any(g.w % (1 << max(s[0] for s in f.sub)) for g in fs[:-1]):
         raise ValueError("an odd width before the last")
     for p in range(len(f.sub)):
         _both(fs, "hstack", p)
@@ -1028,7 +1033,7 @@ def _vstack(fs, o):
     f = fs[0]
     if any(g.w != f.w for g in fs):
         raise ValueError("inputs of different widths")
-    if any(g.h % (1 << f.sub[-1][1]) for g in fs[:-1]):
+    if any(g.h % (1 << max(s[1] for s in f.sub)) for g in fs[:-1]):
         raise ValueError("an odd height before the last")
     for p in range(len(f.sub)):
         _both(fs, "vstack", p)
@@ -1364,8 +1369,9 @@ def _setparams(f, o):
         f.matrix = v
 
 
-def _nothing(f, o):
-    """What only marks the frames: their pixels are the same."""
+def _shape(f, o):
+    """The shape of the pixels, which only `delogo` asks for."""
+    f.square = o in ({"sar": "1"}, {"sar": "1/1"})
 
 
 def one(f):
@@ -1411,7 +1417,7 @@ FILTERS = {
     "rgbashift": (("gbrp",), ["rh", "rv", "gh", "gv", "bh", "bv", "ah", "av", "edge"], one(_shift([(0, "g"), (1, "b"), (2, "r")]))),
     "swapuv": (P4, [], one(_swapuv)),
     "shuffleplanes": (PLANAR, [f"map{i}" for i in range(4)], one(_shuffleplanes)),
-    "extractplanes": (ALL, ["planes"], one(_extractplanes)),
+    "extractplanes": ((*ALL, *ALPHA), ["planes"], one(_extractplanes)),
     "mergeplanes": (ALL, ["mapping", "format", *(f"map{i}{k}" for i in range(4) for k in "sp")], _mergeplanes),
     "field": (ALL, ["type"], one(_field)),
     "il": (ALL, ["luma_mode/l", "chroma_mode/c", "alpha_mode/a", "luma_swap/ls", "chroma_swap/cs", "alpha_swap/as"], one(_il)),
@@ -1424,8 +1430,8 @@ FILTERS = {
     "vibrance": (RGBS, ["intensity", "rbal", "gbal", "bbal", "rlum", "glum", "blum", "alternate"], one(_vibrance)),
     "colorcontrast": (RGBS, ["rc", "gm", "by", "rcw", "gmw", "byw", "pl"], one(_colorcontrast)),
     "colorcorrect": (P4, ["rl", "bl", "rh", "bh", "saturation", "analyze"], one(_colorcorrect)),
-    "split": (ALL, ["outputs"], one(_split)),
-    "hstack": (ALL, ["inputs", "shortest"], _hstack), "vstack": (ALL, ["inputs", "shortest"], _vstack),
+    "split": ((*ALL, *ALPHA, "bgr0"), ["outputs"], one(_split)),
+    "hstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _hstack), "vstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _vstack),
     "xstack": (ALL, ["inputs", "layout", "grid", "shortest", "fill"], _xstack),
     "overlay": (ALL, ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
     "blend": (PLANAR, [*(f"c{i}_mode" for i in range(4)), "all_mode", *(f"c{i}_expr" for i in range(4)), "all_expr", *(f"c{i}_opacity" for i in range(4)), "all_opacity",
@@ -1438,7 +1444,7 @@ FILTERS = {
     "pseudocolor": (("gray", "gbrp", "yuv420p", "yuv422p", "yuv444p"), ["c0", "c1", "c2", "c3", "index/i", "preset/p", "opacity"], one(_pseudocolor)),
     "super2xsai": (("rgb24", "bgr24"), [], one(_super2xsai)),
     "lut1d": (RGBS, ["file", "interp"], one(_lut1d)),
-    "setsar": (ALL, ["sar/ratio/r", "max"], one(_nothing)), "setdar": (ALL, ["dar/ratio/r", "max"], one(_nothing)),
-    "setfield": (ALL, ["mode"], one(_setfield("mode"))), "setrange": (ALL, ["range"], one(_setrange)),
-    "setparams": (ALL, ["field_mode", "range", "color_primaries", "color_trc", "colorspace"], one(_setparams)),
+    "setsar": ((*ALL, *ALPHA), ["sar/ratio/r", "max"], one(_shape)), "setdar": ((*ALL, *ALPHA), ["dar/ratio/r", "max"], one(_shape)),
+    "setfield": ((*ALL, *ALPHA), ["mode"], one(_setfield("mode"))), "setrange": (ALL, ["range"], one(_setrange)),
+    "setparams": ((*ALL, *ALPHA), ["field_mode", "range", "color_primaries", "color_trc", "colorspace"], one(_setparams)),
 }

@@ -152,6 +152,8 @@ class Job:
             raise ValueError(f"a conversion from {have.fmt} to {want.fmt}")
         names = [f[0] for chain in vision_ffmpeg_text.parse_graph(c["graph"]) for f in chain] + [n for n, _ in after]
         last = {n: i for i, n in enumerate(names)}
+        if "delogo" in names and have.sar not in (None, "0:1", "1:1"):
+            raise ValueError(f"delogo of pixels of the shape {have.sar}")
         if "untile" in names:
             raise ValueError("untile: ffmpeg says of each of its frames that it is there as long as the whole one was")
         if have.fmt in PADDED and any(n.op_type == "scale" for n in frame.nodes):

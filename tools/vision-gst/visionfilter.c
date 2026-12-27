@@ -40,7 +40,7 @@ G_DEFINE_TYPE(VisionFilter, vision_filter, GST_TYPE_VIDEO_FILTER)
 
 enum { PROP_0, PROP_LOCATION, PROP_THREADS };
 
-#define FORMATS "{ GRAY8, GBR, I420, Y42B, Y444, RGB, BGR }"
+#define FORMATS "{ GRAY8, GBR, I420, Y42B, Y444, RGB, BGR, RGBA, BGRA, ARGB, ABGR, BGRx, GBRA, A420 }"
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE("sink", GST_PAD_SINK, GST_PAD_ALWAYS, GST_STATIC_CAPS(GST_VIDEO_CAPS_MAKE(FORMATS)));
 static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE("src", GST_PAD_SRC, GST_PAD_ALWAYS, GST_STATIC_CAPS(GST_VIDEO_CAPS_MAKE(FORMATS)));
 
@@ -48,13 +48,15 @@ static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE("src", GST_PA
 static GstVideoFormat format_of(const char *name) {
   static const struct { const char *name; GstVideoFormat format; } all[] = {
     {"gray", GST_VIDEO_FORMAT_GRAY8}, {"gbrp", GST_VIDEO_FORMAT_GBR}, {"yuv420p", GST_VIDEO_FORMAT_I420}, {"yuv422p", GST_VIDEO_FORMAT_Y42B},
-    {"yuv444p", GST_VIDEO_FORMAT_Y444}, {"rgb24", GST_VIDEO_FORMAT_RGB}, {"bgr24", GST_VIDEO_FORMAT_BGR}};
+    {"yuv444p", GST_VIDEO_FORMAT_Y444}, {"rgb24", GST_VIDEO_FORMAT_RGB}, {"bgr24", GST_VIDEO_FORMAT_BGR},
+    {"rgba", GST_VIDEO_FORMAT_RGBA}, {"bgra", GST_VIDEO_FORMAT_BGRA}, {"argb", GST_VIDEO_FORMAT_ARGB}, {"abgr", GST_VIDEO_FORMAT_ABGR}, {"bgr0", GST_VIDEO_FORMAT_BGRx},
+    {"gbrap", GST_VIDEO_FORMAT_GBRA}, {"yuva420p", GST_VIDEO_FORMAT_A420}};
   for (guint i = 0; i < G_N_ELEMENTS(all); i++)
     if (!strcmp(name, all[i].name)) return all[i].format;
   return GST_VIDEO_FORMAT_UNKNOWN;
 }
 
-static gboolean is_yuv(GstVideoFormat f) { return f == GST_VIDEO_FORMAT_I420 || f == GST_VIDEO_FORMAT_Y42B || f == GST_VIDEO_FORMAT_Y444; }
+static gboolean is_yuv(GstVideoFormat f) { return f == GST_VIDEO_FORMAT_I420 || f == GST_VIDEO_FORMAT_Y42B || f == GST_VIDEO_FORMAT_Y444 || f == GST_VIDEO_FORMAT_A420; }
 
 // --- the library
 

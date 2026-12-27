@@ -159,6 +159,33 @@ class Ints:
         seen = values[a.lo:a.hi + 1]
         return self._new(a, min(seen), max(seen), "Gather", self.const(values), self.int(a))
 
+    def real_table(self, values, a):
+        """values[a] as a Real, for a table of float32."""
+        values = np.asarray(values, dtype=np.float32)
+        assert a.lo >= 0 and a.hi < len(values)
+        seen = values[a.lo:a.hi + 1]
+        return Real(self, a.h, a.w, self.op("Gather", self.const(values, np.float32), self.int(a)), seen.min(), seen.max())
+
+    def real_where(self, op, a, b, yes, no):
+        """The Real yes where `a op b` for images or numbers of integers, else the Real no."""
+        test = self.op(op, self.int(a), self.int(b) if isinstance(b, Val) else self.const(b))
+        return Real(self, yes.h, yes.w, self.op("Where", test, yes.name, no.name), min(yes.lo, no.lo), max(yes.hi, no.hi))
+
+    def over(self, a, b, most=None):
+        """a / b rounded down, for images a >= 0 and b > 0. most: what it can be at most, if that is known better than from their ranges."""
+        if b.lo == b.hi:
+            return self.div(a, b.lo)
+        assert a.lo >= 0 and b.lo > 0
+        most = a.hi // b.lo if most is None else most
+        q = (self.real(a) / self.real(b)).min(most)
+        q = Val(a.h, a.w, 0, most, i32=self.op("Cast", q.name, to=TensorProto.INT32))
+        if a.hi > 2 ** 24 or b.hi > 2 ** 16 or most > 255:  # else no quotient is so near below a whole number that it is rounded to it
+            assert most < 2 ** 21, most
+            rest = self.sub(a, self.mul(q, b))  # from -b to 2 * b
+            q = self.add(q, self.sub(self.where("Greater", b, rest, 0, 1), self.where("Greater", self.mul(rest, -1), 0, 1, 0)))
+            q = self.clamp(q, 0, most)
+        return q
+
     # --- rows and columns: axis 2 or 3
 
     def pick(self, a, axis, index):

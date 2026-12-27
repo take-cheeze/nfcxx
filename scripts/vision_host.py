@@ -51,7 +51,7 @@ class load:  # noqa: N801
     def __init__(self, model, threads=None, flags=None):
         self.plan = None
         self.source = render(model)
-        def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, 3] of three
+        def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, C] of C
             d = tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
             return d[2:] if d[1] == 1 else d[1:]
         const = {t.name for t in model.graph.initializer}

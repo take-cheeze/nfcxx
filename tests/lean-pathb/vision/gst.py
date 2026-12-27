@@ -19,10 +19,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import vision_ffmpeg  # noqa: E402
 import vision_host  # noqa: E402
 
-GST = {"gray": "gray8", "gbrp": "gbr", "yuv420p": "i420", "yuv422p": "y42b", "yuv444p": "y444", "rgb24": "rgb", "bgr24": "bgr"}
+GST = {"gray": "gray8", "gbrp": "gbr", "yuv420p": "i420", "yuv422p": "y42b", "yuv444p": "y444", "rgb24": "rgb", "bgr24": "bgr",
+       "rgba": "rgba", "bgra": "bgra", "argb": "argb", "abgr": "abgr", "bgr0": "bgrx", "gbrap": "gbra", "yuva420p": "a420"}
 CASES = [("yuv420p", 64, 48, "boxblur=2,hue=s=1.4"), ("yuv420p", 53, 37, "removegrain=2,scale=31:45"), ("yuv422p", 61, 30, "unsharp"), ("yuv444p", 33, 20, "format=gbrp"),
          ("gray", 49, 31, "sobel"), ("gbrp", 35, 22, "colorbalance=rs=.3:bh=-.2,rgbashift=3:1"), ("rgb24", 45, 20, "huesaturation=40"), ("bgr24", 46, 33, "scale=flags=accurate_rnd,format=yuv420p"),
          ("yuv420p", 66, 50, "format=rgb24,colortemperature=4000"), ("yuv420p", 64, 48, "split[a][b];[b]hflip[c];[a][c]hstack"), ("yuv444p", 34, 22, "format=gray"),
+         ("rgba", 47, 31, "colorkey=red:.4:.2"), ("bgr0", 40, 30, "xbr=2"), ("yuv420p", 64, 48, "format=rgba"), ("yuva420p", 52, 38, "lumakey=.4:.2:.1"), ("gbrap", 45, 32, "alphaextract"),
          ("yuv420p", 320, 240, "transpose=1,cas=0.5")]
 FRAMES = 5
 fail = 0
@@ -38,8 +40,9 @@ def expect(name, ok, why=""):
 def layout(fmt, w, h):
     """(rows, bytes of a row, bytes with the filling) of each plane of a frame as GStreamer lays it out, and how many rows it takes"""
     f = vision_ffmpeg.Frame(fmt, w, h)
-    if fmt in ("rgb24", "bgr24"):
-        return [(h, 3 * w, 3 * w + 3 & -4, h)]
+    if fmt in vision_ffmpeg.PACKED:
+        n = len(f.sub)
+        return [(h, n * w, n * w + 3 & -4, h)]
     out = []
     for p, (sw, sh) in enumerate(f.sub):
         rows, cols = f.size(p)
@@ -116,7 +119,7 @@ def main():
             with open(b, "rb") as f:
                 made = unpack(ofmt, ow, oh, f.read(), FRAMES)
             for x, y in zip(frames, made):
-                x = [p[None] if fmt in ("rgb24", "bgr24") else p[None, None] for p in x]
+                x = [p[None] if fmt in vision_ffmpeg.PACKED else p[None, None] for p in x]
                 want = session.run(None, dict(zip(images, x)))
                 if not all(np.array_equal(p.ravel(), q.ravel()) for p, q in zip(want, y)):
                     return "other pixels"

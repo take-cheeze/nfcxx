@@ -8,7 +8,8 @@
         --like FFMPEG   `convolution` and `huesaturation` as this program has them, for builds differ (default: the source of 6.1.1)
 
 The model has an input and an output of [1, 1, H, W] for each plane: x and y for gray, else x0, x1, x2 and y0, y1, y2 in
-ffmpeg's order (Y U V; G B R); rgb24 and bgr24 frames are one image [1, H, W, 3]. It takes the frames as they are decoded,
+ffmpeg's order (Y U V; G B R), and x3 for alpha; rgb24 and bgr24 frames are one image [1, H, W, 3], and rgba, bgra, argb, abgr and
+bgr0 frames one of [1, H, W, 4]. It takes the frames as they are decoded,
 in the format that the command names, or if it names none in the first `format` of the filters. -filter_complex may have several
 branches of the one input ("split[a][b];[b]negate[c];[a][c]hstack"). scripts/vision_run.py runs the whole command, files too.
 
@@ -37,20 +38,25 @@ import numpy as np
 from onnx import TensorProto, helper
 
 import vision_ffmpeg_filters
+import vision_ffmpeg_key
 import vision_ffmpeg_time
 import vision_onnx
 import vision_swscale
 from vision_ffmpeg_filters import Results
-from vision_ffmpeg_text import Expression, link, number, options
+from vision_ffmpeg_text import Expression, link, number, options, switch
 
-vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS)
+vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
            "yuv420p": ([(0, 0), (1, 1), (1, 1)], "yuv", True), "yuv422p": ([(0, 0), (1, 0), (1, 0)], "yuv", True),
            "yuv444p": ([(0, 0)] * 3, "yuv", True), "yuv440p": ([(0, 0), (0, 1), (0, 1)], "yuv", True),
            "rgb24": ([(0, 0)] * 3, "rgb", False), "bgr24": ([(0, 0)] * 3, "bgr", False)}
-RGB, PACKED = ("gbrp", "rgb24", "bgr24"), ("rgb24", "bgr24")
+# With alpha (a), or a byte that says nothing (x)
+FORMATS |= {name: ([(0, 0)] * 4, comps, False) for name, comps in vision_ffmpeg_filters.RGBA.items()}
+FORMATS |= {f"yuva{n}p": ([*FORMATS[f"yuv{n}p"][0], (0, 0)], "yuva", True) for n in (420, 422, 444)}
+RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
+PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
 STOCK = ("ffmpeg", False, False, False)  # what probe() says of the source of 6.1.1
@@ -69,7 +75,7 @@ class Frame:
     def __init__(self, fmt, w, h, full=None, matrix=None, like=STOCK, field=None, edge=()):
         self.first = (fmt, w, h)
         self.window, self.around, self.several = Window(), False, False
-        self.field, self.edge, self.edges = field, frozenset(edge), set()
+        self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
         self.names = _names("x", len(self.sub))
@@ -85,7 +91,7 @@ class Frame:
 
     def shape(self):
         """The shape of a frame as an array, for a packed format; else one for each plane."""
-        return [(self.h, self.w, 3)] if self.fmt in PACKED else [self.size(p) for p in range(len(self.sub))]
+        return [(self.h, self.w, len(self.sub))] if self.fmt in PACKED else [self.size(p) for p in range(len(self.sub))]
 
     def all(self, *lines):
         for own in self.lines:
@@ -147,9 +153,12 @@ class Frame:
         for f in (self, *others):
             f.flush()
         outs = [self._name() for _ in out or planes]
-        self.nodes.append(vision_onnx.custom_node(vision_onnx.FF, name, [f.names[p] for p in planes for f in (self, *others)], outs, **attrs))
+        self._node(name, [f.names[p] for p in planes for f in (self, *others)], outs, **attrs)
         for p, n in zip(out or planes, outs):
             self.names[p] = n
+
+    def _node(self, name, inp, out, **attrs):
+        self.nodes.append(vision_onnx.custom_node(vision_onnx.FF, name, inp, out, **attrs))
 
     def flush(self):
         """The planes' lines as nodes."""
@@ -169,6 +178,8 @@ class Frame:
         if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
             return
         self.flush()
+        if {"a", "x"} & {*self.comps, *FORMATS[fmt][1]}:
+            return self._alpha(fmt, w, h, flags, **more)
         grey = self.fmt == "gray"
         source = next(int(v) for v in (o["in_range"], self.full, grey) if v is not None)
         if grey and not source:
@@ -185,6 +196,36 @@ class Frame:
         self._be(fmt, w, h)
         self.full = bool(full)
         if fmt in RGB:
+            self.matrix = None
+
+
+    def _alpha(self, fmt, w, h, flags, **more):
+        """`scale` from or to a format with a fourth component. Only where ffmpeg does the same as with three of them: of one size,
+        and between RGB and YUV those formats for which that is so."""
+        if (w, h) != (self.w, self.h):
+            raise ValueError(f"scaling {self.fmt} to {fmt}: put a format=... without alpha before")
+        comps, have = FORMATS[fmt][1], self.comps
+        rgb, was = fmt in RGB, self.fmt in RGB
+        if rgb != was:
+            if was and have != "gbr" and not set(comps) & {"a", "x"} and not (w % 2 and FORMATS[fmt][0][-1][0]):
+                self._alpha("gbrp", w, h, flags)
+                return self.scale(fmt, w, h, flags, **more)
+            if rgb and self.fmt in (("gray", "yuv444p") if fmt in ("argb", "abgr", "gbrap") else ("gray", "yuv420p", "yuv422p", "yuv444p")):
+                self.scale("rgb24", w, h, flags, **more)
+                return self._alpha(fmt, w, h, flags)
+            raise ValueError(f"{self.fmt} to {fmt}: put a format=... between the two")
+        if any(v is not None and v != "auto" and v == v for k, v in more.items() if k != "params"):
+            raise ValueError(f"scale: a range or a matrix for {self.fmt} to {fmt}")
+        if set(comps) ^ set(have) == {"a", "x"} or fmt == "gbrap" and "a" in have or not rgb and (self.full or self.sub[:3] != FORMATS[fmt][0][:3]):
+            raise ValueError(f"{self.fmt} to {fmt}: put a format=... between the two")
+        names = dict(zip(have, self.names))
+        for c in set(comps) - set(have):
+            names[c] = self._name()
+            self._node("opaque", self.names[:1], [names[c]])
+        self.names = [names[c] for c in comps]
+        self._be(fmt, w, h)
+        self.full = False
+        if rgb:
             self.matrix = None
 
 
@@ -225,18 +266,19 @@ def _planar(f, name):
 
 def _negate(f, args, _):
     o = options("negate", args, ["components", "negate_alpha"])
-    rgb = f.fmt == "gbrp"
+    comps = "y" if f.fmt == "gray" else f.comps
+    if "x" in comps:
+        raise ValueError(f"negate would convert {f.fmt}")
     if "components" in o:
-        _planar(f, "negate of some components")
-    flags = {c: i for i, c in enumerate("yuv")} | {c: "gbr".index(c) for c in "rgb"}
-    if "components" in o:
+        if f.fmt in ("rgb24", "bgr24"):
+            _planar(f, "negate of some components")
         names = o["components"].split("+")
-        if not all(n in flags and (n in "rgb") == rgb and flags[n] < len(f.lines) for n in names):
+        if not all(len(n) == 1 and n in comps for n in names):
             raise ValueError(f"negate: the components {o['components']} of {f.fmt}")
-        for p in {flags[n] for n in names}:
-            f.lines[p].append("negate")
     else:
-        f.all("negate")
+        names = comps if switch(o.get("negate_alpha", "0")) and f.fmt not in PACKED else comps.replace("a", "")  # as ffmpeg does it
+    for p in {comps.index(n) for n in names}:
+        f.lines[p].append("negate")
 
 
 def _lut(f, args, _):
@@ -251,12 +293,14 @@ def _lut(f, args, _):
     def bt709(e, g):
         v = level(e)
         return scaled(e, 4.5 * v if v < 0.018 else 1.099 * math.pow(v, 1.0 / g) - 0.099)
+    if "x" in f.comps:
+        raise ValueError(f"lut would convert {f.fmt}")
     funcs = {"gammaval": lambda e, g: scaled(e, math.pow(level(e), g)), "gammaval709": bt709}
     for p in range(len(f.lines)):
-        comp = "rgb".index(f.comps[p]) if f.fmt in RGB else p
-        text = o.get(["c0", "c1", "c2"][comp], "clipval")
+        comp = "rgba".index(f.comps[p]) if f.fmt in RGB else p
+        text = o.get(f"c{comp}", "clipval")
         e = Expression(text, ("w", "h", "val", "maxval", "minval", "negval", "clipval"), funcs)
-        lo, hi = (16, 240 if p else 235) if f.limited else (0, 255)
+        lo, hi = (16, 240 if p else 235) if f.limited and comp < 3 else (0, 255)
         t = []
         for v in range(256):
             r = e({"w": f.w, "h": f.h, "val": v, "maxval": hi, "minval": lo, "negval": min(max(lo + hi - v, lo), hi),
@@ -447,7 +491,7 @@ def _wanted(steps, link, now):
     while todo:
         link = todo.pop()
         name, args, _, outs = next((s for s in steps if link in s[2]), (None,) * 4)
-        if name in (None, "scale", "extractplanes", "mergeplanes"):
+        if name in (None, "scale", "extractplanes", "alphaextract", "mergeplanes"):
             out.add(now)
         elif name in ("format", "noformat"):
             out.add(_format(name, args, now))
@@ -626,7 +670,7 @@ def frame_model(frames, custom=False):
 
     def ends(f, v, times):
         if f.fmt in PACKED:
-            return [helper.make_tensor_value_info(_later(v, k), TensorProto.UINT8, [1, f.h, f.w, 3]) for k in times]
+            return [helper.make_tensor_value_info(_later(v, k), TensorProto.UINT8, [1, f.h, f.w, len(f.sub)]) for k in times]
         return [vision_onnx.image(_later(n, k), f.size(p)) for k in times for p, n in enumerate(_names(v, len(f.sub)))]
     names, nodes = [n for f in frames for n in f.names], list(frame.nodes)
     outs = [_later(n, k) for k in range(len(frames)) for n in _names("y", len(frame.sub))]
@@ -646,13 +690,15 @@ def frame_model(frames, custom=False):
     for n in nodes:
         n.input[:] = [new.get(i, i) for i in n.input]
         n.output[:] = [new.get(o, o) for o in n.output]
-    if first.fmt in PACKED:  # [1, H, W, 3] -> three planes
+    if first.fmt in PACKED:  # [1, H, W, C] -> C planes
+        c = len(first.sub)
         nodes = [n for k in times for n in (
             helper.make_node("Transpose", [_later("x", k)], [_later("x_planes", k)], perm=[0, 3, 1, 2]),
-            helper.make_node("Split", [_later("x_planes", k)], [_later(n, k) for n in _names("x", 3)], axis=1, num_outputs=3))] + nodes
+            helper.make_node("Split", [_later("x_planes", k)], [_later(n, k) for n in _names("x", c)], axis=1, num_outputs=c))] + nodes
     if frame.fmt in PACKED:
+        c = len(frame.sub)
         nodes += [n for k in range(len(frames)) for n in (
-            helper.make_node("Concat", outs[3 * k:3 * k + 3], [_later("y_planes", k)], axis=1),
+            helper.make_node("Concat", outs[c * k:c * k + c], [_later("y_planes", k)], axis=1),
             helper.make_node("Transpose", [_later("y_planes", k)], [_later("y", k)], perm=[0, 2, 3, 1]))]
     graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times), ends(frame, "y", range(len(frames))))
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
