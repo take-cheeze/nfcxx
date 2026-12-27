@@ -279,8 +279,92 @@ class Prover {
   // definitions becomes mov c. llama.cpp's mul_mat_vec_q divides tid by 2 as a signed int (the emitter's shr.s32 t, x, 31;
   // shr.u32; add; shr.s32 sequence); tid is non-negative, so the sign's shift is 0 and ptxas folds the rest away (nvcc
   // divides unsigned there). So does one whose result the low bits of its operands give: `j >> 1 & 1` of a j that goes by 16.
+  // What a 32-bit register holds, as a function of another one's value (Sym: of register ROOT as its write VER left it), followed through
+  // the copies between two labels:
+  //   Sum:   neg ? c - ROOT : ROOT + c
+  //   Bits:  its low W bits are the bits of ROOT from C on (what is above them is not known)
+  //   Top8:  bits C..C+7 of ROOT, in its top byte; the rest is 0
+  // Two sequences become one instruction: 2^(e + 127 << 23) of an exponent e, (e + c) << k, is mad.lo e, 2^k, c << k (ptxas makes it a
+  // LEA), and a signed byte of a word, ((x >> c) << 24) >> 24, is bfe.s32 x, c, 8.
+  struct Sym {
+    enum Kind { Sum, Bits, Top8 } kind = Sum;
+    int root = -1;
+    unsigned ver = 0;
+    bool neg = false;
+    unsigned c = 0;
+    int w = 32;
+  };
+  std::unordered_map<int, Sym> sym_;
+  std::vector<unsigned> writes_;
+
+  // the instruction that replaces IN ("" for none); records what IN gives its register. KNOWN: an operand's constant
+  template <class Known>
+  std::string combine(const Insn &in, int dest, const Known &known) {
+    const std::vector<std::string> &p = in.parts;
+    const auto sym = [&](const std::string &t) {
+      Sym v;
+      auto it = is_reg(t) ? reg_id_.find(t) : reg_id_.end();
+      if (it == reg_id_.end() || opaque_[it->second]) return v;   // (opaque: writes_ does not count all its writes)
+      if (auto k = sym_.find(it->second); k != sym_.end()) return k->second;
+      v.root = it->second;
+      v.ver = writes_[it->second];
+      return v;
+    };
+    const auto live = [&](const Sym &v) { return v.root >= 0 && writes_[v.root] == v.ver; };
+    std::string out;
+    Sym r;
+    unsigned c = 0;
+    const bool one = p.size() == 2 && type_bits(p[1]) == 32;
+    if (!in.guarded && in.ops.size() >= 2) {
+      const std::string &x = in.ops[1];
+      if (in.ops.size() == 2) {
+        const bool cvt = p[0] == "cvt" && p.size() == 3 && type_bits(p[1]) == 32 && type_bits(p[2]) == 32 && p[1][0] != 'f' && p[2][0] != 'f';
+        if ((p[0] == "mov" && one && p[1][0] != 'f') || cvt) r = sym(x);
+      } else if (in.ops.size() == 3 && one && p[1][0] != 'f') {
+        const std::string &y = in.ops[2];
+        const Sym v = sym(x);
+        if (p[0] == "add" || p[0] == "sub") {
+          if (known(y, c) && v.kind == Sym::Sum) {
+            r = v;
+            r.c += p[0] == "add" ? c : 0u - c;
+          } else if (const Sym u = sym(y); known(x, c) && u.kind == Sym::Sum) {
+            r = u;
+            if (p[0] == "sub") r.neg = !u.neg, r.c = c - u.c;
+            else r.c += c;
+          }
+        } else if ((p[0] == "shr" || p[0] == "and") && known(y, c) && ((v.kind == Sym::Sum && !v.neg && v.c == 0) || v.kind == Sym::Bits)) {
+          const int w = v.kind == Sym::Bits ? v.w : 32;
+          const int n = p[0] == "shr" ? (c < 32 ? w - static_cast<int>(c) : 0) : std::min(w, ~c == 0 ? 32 : __builtin_ctz(~c));
+          if (n >= 8) {
+            r = v;
+            r.kind = Sym::Bits;
+            r.w = n;
+            r.c = (v.kind == Sym::Bits ? v.c : 0) + (p[0] == "shr" ? c : 0);
+          }
+        } else if (p[0] == "shl" && known(y, c) && c < 32) {
+          if (v.kind == Sym::Sum && (v.neg || v.c != 0) && c >= 16 && live(v))
+            out = "mad.lo.s32 " + in.ops[0] + ", " + reg_name_[v.root] + ", " + std::to_string(v.neg ? -(i64(1) << c) : i64(1) << c) + ", " +
+                  std::to_string(static_cast<int>(v.c << c)) + ";";
+          if (c == 24 && v.root >= 0 && ((v.kind == Sym::Sum && !v.neg && v.c == 0) || v.kind == Sym::Bits)) {
+            r = v;
+            r.kind = Sym::Top8;
+            r.c = v.kind == Sym::Bits ? v.c : 0;
+          }
+        } else if (p[0] == "shr" && p[1] == "s32" && known(y, c) && c == 24 && v.kind == Sym::Top8 && live(v) && v.c != 0) {
+          out = v.c == 24 ? "shr.s32 " + in.ops[0] + ", " + reg_name_[v.root] + ", 24;"
+                          : "bfe.s32 " + in.ops[0] + ", " + reg_name_[v.root] + ", " + std::to_string(v.c) + ", 8;";
+        }
+      }
+    }
+    writes_[dest]++;
+    if (r.root >= 0 && !opaque_[dest]) sym_[dest] = r;
+    else sym_.erase(dest);
+    return out;
+  }
+
   void fold() {
     parse();
+    writes_.assign(reg_name_.size(), 0);
     const std::vector<Rng> r0 = fixpoint(spec0_);
     const std::vector<Low> l0 = low_fixpoint();
     static const std::unordered_set<std::string> ops = {"add", "sub", "mul", "mad", "shl", "shr", "and", "or",
@@ -292,15 +376,27 @@ class Prover {
     for (size_t k = 0; k < insns_.size(); k++) {
       const Insn &in = insns_[k];
       for (; from < in.line; from++)
-        if (!all_[from]->empty() && all_[from]->back() == ':') now.clear();
+        if (!all_[from]->empty() && all_[from]->back() == ':') now.clear(), sym_.clear();
       Low lo;
+      std::string shorter;
       if (dest_[k] >= 0) {
         const auto held = [&](int r) { auto it = now.find(r); return it == now.end() ? l0[r] : it->second; };
         lo = opaque_[dest_[k]] ? low(0, 0) : eval_low(in, [&](const std::string &t) {
           auto it = is_reg(t) ? reg_id_.find(t) : reg_id_.end();
           return it == reg_id_.end() ? low_operand(t, l0) : held(it->second);
         });
+        shorter = combine(in, dest_[k], [&](const std::string &t, unsigned &c) {
+          auto it = is_reg(t) ? reg_id_.find(t) : reg_id_.end();
+          const Low v = it == reg_id_.end() ? low_operand(t, l0) : opaque_[it->second] ? low(0, 0) : held(it->second);
+          c = static_cast<unsigned>(v.v);
+          return v.n >= 32;
+        });
+        if (opaque_[dest_[k]]) shorter.clear();
         now[dest_[k]] = in.guarded ? join(held(dest_[k]), lo) : lo;
+      }
+      if (!shorter.empty() && in.line >= npro_) {
+        std::string &l = body_[in.line - npro_];
+        l = l.substr(0, l.find_first_not_of(" \t")) + shorter;
       }
       if (in.guarded || in.line < npro_ || in.ops.empty() || !is_reg(in.ops[0]) || !ops.count(in.parts[0])) continue;
       const int r = reg_id_.at(in.ops[0]);
@@ -725,6 +821,12 @@ class Prover {
     if ((base == "min" || base == "max") && p.size() == 2 && known(2) && a[0].lo >= 0 && a[1].lo >= 0)
       return base == "min" ? fit(std::min(a[0].lo, a[1].lo), std::min(a[0].hi, a[1].hi), bits)
                            : fit(std::max(a[0].lo, a[1].lo), std::max(a[0].hi, a[1].hi), bits);
+    // one operand is known: a signed max is at least that, an unsigned min at most
+    if (p.size() == 2 && a.size() == 2 && (a[0].st == 1) != (a[1].st == 1)) {
+      const Rng &k = a[0].st == 1 ? a[0] : a[1];
+      if (base == "max" && p[1][0] == 's' && k.lo >= 0) return fit(k.lo, static_cast<i64>((i128(1) << (bits - 1)) - 1), bits);
+      if (base == "min" && p[1][0] == 'u' && k.lo >= 0) return fit(0, k.hi, bits);
+    }
     if (base == "selp" && p.size() == 2 && a.size() == 3) {
       if (a[0].st != 1 || a[1].st != 1) return top();
       return fit(std::min(a[0].lo, a[1].lo), std::max(a[0].hi, a[1].hi), bits);

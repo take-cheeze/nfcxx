@@ -6106,6 +6106,9 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     if (at != std::string::npos)
       pre.replace(at, arch_line.size(), "#define __CUDA_ARCH__ " + std::to_string(device_cuda_arch()) + "\n");
     out += pre;
+    // The shaders and AMD's back end have no PTX conversions, whatever NFCXX_SM says
+    const char *target = std::getenv("NFCXX_CUDA_TARGET");
+    if (target && *target && std::string(target) != "nvidia") out += "#define __NFCXX_NO_PTX_FP8 1\n";
     // the kernels' __launch_bounds__ (strip_launch_bounds): the arguments, and the call the emitter reads
     if (g_launch_bounds_used)
       out += "extern \"C\" void __nfcxx_launch_bounds(unsigned int, unsigned int);\n"

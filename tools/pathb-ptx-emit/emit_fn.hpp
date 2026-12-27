@@ -119,6 +119,12 @@ bool set_target(const std::string &atom);
   // the range and the sum a let's value is known as (ub_regs, add_regs), for the element addresses (lower_mem's index)
   void value_facts(const Node &rv, const std::string &dest, const Ty &ty);
   std::string value_key(const Node &rv);
+  // (if C (then LET... (set T X)) (else LET... (set T Y))) whose lets only compute: both arms are computed and T is chosen
+  bool choice(const Node &cond, const std::string &pred, const Node *then_f, const Node *else_f);
+  std::string choice_key(const Node &x);   // names the value of an operand: equal keys are equal values
+  std::map<std::string, std::string> slot_let_;             // a let of a slot's load, since the last statement that is no let => slot
+  struct Compared { std::string op, ty, a, b; };
+  std::map<std::string, Compared> compared_;                // the comparisons since then
 std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  // body => (its size, set targets)
   void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);

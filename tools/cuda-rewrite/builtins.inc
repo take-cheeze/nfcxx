@@ -290,11 +290,15 @@ typedef unsigned short __nv_fp8x2_storage_t;
 enum __nv_fp8_interpretation_t { __NV_E5M2, __NV_E4M3 };
 enum __nv_saturation_t { __NV_NOSAT, __NV_SATFINITE };
 )NFCXX"},
-{"__nv_cvt_fp8x2_to_halfraw2", R"NFCXX(// cuda_fp8.h's conversion where there is no cvt.f16x2.e4m3x2 (below sm_89). e4m3's 7 bits placed at a half's exponent and
+{"__nv_cvt_fp8x2_to_halfraw2", R"NFCXX(// cuda_fp8.h's conversion: cvt.f16x2.e4m3x2 from sm_89 on. Else e4m3's 7 bits placed at a half's exponent and
 // mantissa are the value over 2^8 (the biases are 15 and 7), subnormals included, so one exact packed multiply gives the
 // half. A NaN is the canonical 0x7fff, without its sign.
 static inline __half2_raw __nv_cvt_fp8x2_to_halfraw2(const __nv_fp8x2_storage_t x, const __nv_fp8_interpretation_t kind) {
   unsigned lo = x & 0xffu, hi = (unsigned)x >> 8, r;
+#if __CUDA_ARCH__ >= 890 && !defined(__NFCXX_NO_PTX_FP8)
+  if (kind == __NV_E5M2) asm("cvt.rn.f16x2.e5m2x2 %0, %1;" : "=r"(r) : "h"(x));
+  else asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(x));
+#else
   if (kind == __NV_E5M2) {
     lo <<= 8; hi <<= 8;
     if ((lo & 0x7fffu) > 0x7c00u) lo = 0x7fffu;
@@ -305,13 +309,20 @@ static inline __half2_raw __nv_cvt_fp8x2_to_halfraw2(const __nv_fp8x2_storage_t 
     if ((lo & 0x7fu) == 0x7fu) r = (r & 0xffff0000u) | 0x7fffu;
     if ((hi & 0x7fu) == 0x7fu) r = (r & 0xffffu) | 0x7fff0000u;
   }
+#endif
   __half2_raw h; h.x = (unsigned short)r; h.y = (unsigned short)(r >> 16);
   return h;
 }
 )NFCXX"},
 {"__nv_cvt_float2_to_fp8x2", R"NFCXX(// e4m3 with saturation to 448, the class's own conversion; the other modes are a compile error
 template <typename S, typename K> static inline __nv_fp8x2_storage_t __nfcxx_f2_to_fp8x2(float2 f) {
+#if __CUDA_ARCH__ >= 890 && !defined(__NFCXX_NO_PTX_FP8)
+  __nv_fp8x2_storage_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(f.x), "f"(f.y));
+  return r;
+#else
   return (__nv_fp8x2_storage_t)(__nv_fp8_e4m3(f.x).__x | ((unsigned)__nv_fp8_e4m3(f.y).__x << 8));
+#endif
 }
 template <__nv_saturation_t S, __nv_fp8_interpretation_t K> struct __nfcxx_fp8x2_mode { static_assert(S == __NV_SATFINITE && K == __NV_E4M3, "__nv_cvt_float2_to_fp8x2: only (__NV_SATFINITE, __NV_E4M3) is lowered"); };
 #define __nv_cvt_float2_to_fp8x2(f, s, k) __nfcxx_f2_to_fp8x2<__nfcxx_fp8x2_mode<s, k>, __nfcxx_fp8x2_mode<s, k>>(f)

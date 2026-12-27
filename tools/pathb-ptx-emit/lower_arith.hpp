@@ -121,6 +121,9 @@ extern bool g_check_vote;
 // shows always gives one value becomes a mov of it (fold_ranges: the sign fixup of a signed division of a non-negative
 // value, as llama.cpp's mul_mat_vec_q's tid / 2).
 extern bool g_range_fold;
+// --select=off: a choice between two values is a branch. On by default: one whose arms only compute (Fn::choice) is a selp, or a min
+// or max when it chooses between the values it compares.
+extern bool g_select;
 void fold_ranges(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 // Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
 // kernel's .maxntid (0: none, or not a kernel), KERNEL whether the function is a kernel, FRESH a new register of a class

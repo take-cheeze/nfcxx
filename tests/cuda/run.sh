@@ -198,5 +198,6 @@ fi
 "$root/tests/cuda/nsw/run.sh" || fail=1
 # Small structs in registers: the host's results, and no stack frame (tests/cuda/structs/run.sh).
 "$root/tests/cuda/structs/run.sh" || fail=1
+"$root/tests/cuda/occupancy/run.sh" || fail=1
 
 exit $fail
