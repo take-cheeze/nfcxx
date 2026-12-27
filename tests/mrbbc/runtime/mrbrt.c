@@ -25377,8 +25377,15 @@ void mrbbc_world_restore(const unsigned char *image, size_t len, const char *nam
 
 #if defined(__GNUC__) || defined(__clang__)
 /* an image linked into the program (scripts/mrbbc-world-image.rb --embed): its bytes and their count */
+#if defined(__APPLE__) /* (Mach-O's linker wants a definition: an empty image, which the program's own replaces) */
+const unsigned char mrbbc_world_image[1] __attribute__((weak)) = {0};
+const unsigned long mrbbc_world_image_size __attribute__((weak)) = 0;
+#define WORLD_IMAGE_LINKED (mrbbc_world_image_size != 0)
+#else
 extern const unsigned char mrbbc_world_image[] __attribute__((weak));
 extern const unsigned long mrbbc_world_image_size __attribute__((weak));
+#define WORLD_IMAGE_LINKED (&mrbbc_world_image_size != NULL && mrbbc_world_image != NULL)
+#endif
 #endif
 
 /* The start of a program (driver.c): 1 when it ran from a world image, MRBBC_WORLD_RESTORE=FILE's or the one linked into the
@@ -25417,7 +25424,7 @@ int mrbbc_world_start(MV *ret) {
     return 1;
   }
 #if defined(__GNUC__) || defined(__clang__)
-  if (&mrbbc_world_image_size != NULL && mrbbc_world_image != NULL) {
+  if (WORLD_IMAGE_LINKED) {
     mrbbc_world_restore(mrbbc_world_image, (size_t)mrbbc_world_image_size, "(linked into the program)", ret);
     return 1;
   }

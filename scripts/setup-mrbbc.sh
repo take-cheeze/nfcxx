@@ -11,7 +11,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$root/build/mrbbc
 src=$root/tools/mrbbc
 cxx=${CXX:-c++}
-flags=(-std=c++17 -O1 -Wall -Wextra -Werror -I"$src")
+flags=(-std=c++17 -O1 -Wall -Wextra -Werror -Wno-missing-braces -I"$src") # (clang's -Wall has that one, gcc's has not)
 srcs=("$src/mrb_rite.cpp" "$src/mrb_lower.cpp" "$src/mrbbc_lower_main.cpp")
 mkdir -p "$work"
 stamp=$work/mrbbc_lower.stamp

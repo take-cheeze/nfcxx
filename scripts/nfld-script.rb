@@ -2155,7 +2155,8 @@ module Nfld
       set.("_GLOBAL_OFFSET_TABLE_", @got_base)
       set.("__GNU_EH_FRAME_HDR", @hdr_section.nil? ? 0 : @hdr_section.addr)
       set.("_DYNAMIC", @dynamic_section.addr) if @dynamic
-      set.("_TLS_MODULE_BASE_", @shared ? @tls_start : @tls_end)
+      @thread_pointer = thread_pointer
+      set.("_TLS_MODULE_BASE_", tls_module_base)
       @globals.each_value do |s|
         next if s.kind >= WEAK
         name = boundary(s.name)

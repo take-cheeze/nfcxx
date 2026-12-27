@@ -1,7 +1,7 @@
 # nfld: a linker in Ruby
 
-`scripts/nfld.rb` links x86-64 ELF programs (dynamic or static, position-independent or not) and shared libraries. It takes the
-command line that gcc and clang give `ld`:
+`scripts/nfld.rb` links ELF programs (dynamic or static, position-independent or not) and shared libraries for x86-64, AArch64 and riscv64, and
+programs, dynamic libraries and bundles for macOS on arm64. It takes the command line that gcc and clang give `ld`:
 
 ```
 g++ -B scripts/nfld-bin main.o other.o -o prog
@@ -90,6 +90,46 @@ commons, and strings are not merged, which the last link does. GNU ld, gold, lld
 `-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
 to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
 
+## AArch64
+
+The machine is that of the first object file, or `-m aarch64linux`; objects of the other are refused. `scripts/nfld-aarch64.rb`
+(`Aarch64Linker`) has what differs from x86-64: the relocations, the PLT, the thread-local models. The rest is shared.
+
+- A `GOT` load of a name that the output itself defines becomes an address (`adrp`+`add`). That is decided for a name in the whole
+  link: every load of it changes alike, as the two instructions of a load need not be beside each other.
+- Thread-local descriptors (the default there) and initial-exec loads become local-exec in a program. The thread pointer is before the
+  variables: the first is at `tp + max(16, alignment)`.
+- A call reaches 128 MB. Code beyond 64 MB gets islands, one after each 64 MB, with an `adrp`, `add`, `br` for each far target.
+- `--fix-cortex-a53-843419`: an `adrp` in the last two words of a page before a load that the erratum breaks becomes an `adr`, or moves to
+  an island when its page is more than 1 MB away. The older erratum 835769 is not looked for.
+- Functions with a calling convention of their own (`STO_AARCH64_VARIANT_PCS`) are marked for the dynamic linker (`DT_AARCH64_VARIANT_PCS`).
+- Segments are aligned to 64 KB.
+
+Branch protection (`-mbranch-protection`) is not carried to the output: its PLT has no `bti`, and the output is not marked as protected.
+
+## macOS on arm64
+
+```
+clang++ -B scripts/nfld-bin main.o other.o -o prog
+```
+
+`-arch`, `-platform_version` or `-syslibroot` on the command line makes it Apple's: `scripts/nfld-macho.rb` reads the options and the inputs
+(object files, archives, fat files, `.tbd` stubs and dynamic libraries), `scripts/nfld-macho-link.rb` (`MachLinker`) links.
+
+- Sections are cut at their symbols, so `-dead_strip` drops functions and data one by one; equal strings and constants are one.
+- What the program takes from libraries is written as chained fixups, for macOS 11 and later. Weak definitions (inline functions, templates,
+  `operator new`) are one for the program and its libraries.
+- `__unwind_info` from the objects' compact unwind information; a function that has none keeps its `__eh_frame` record.
+- Objective-C: method call stubs, categories, `-ObjC`, `-framework`.
+- `-dylib`, `-bundle` with `-bundle_loader`, `-undefined dynamic_lookup`, exported and unexported names, `-alias`, `-force_load`, `-sectcreate`,
+  `-sectalign`, `-map`, `-headerpad`, weak and re-exported libraries, `-rpath`.
+- The debug map that `dsymutil` and `lldb` follow to the objects, a UUID that is a hash of the output, and the ad-hoc signature that
+  arm64 requires.
+
+Accepted and ignored: `-order_file`, `-lto_library`, `-dependency_info` (the file is not written), and others that change neither what
+the program does nor whether it links (`MACH_IGNORED`).
+Left to Apple's ld with exit status 3: calls of more than 128 MB (there are no islands), `-r`, LTO objects, `x86_64`, `arm64e`, other platforms, `-no_fixup_chains`.
+
 ## Linker scripts
 
 `-T FILE` (`scripts/nfld-script.rb`) is GNU ld's language: `SECTIONS` with patterns (`KEEP`, `SORT*`, `EXCLUDE_FILE`, `ARCHIVE:FILE`), `/DISCARD/`,
@@ -106,7 +146,7 @@ GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and
 - What differs from GNU ld: sections on one page with the same access may share a segment where ld makes two, and the sizes of the dynamic
   tables do (nfld's are smaller).
 - Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
-  command line, `-r`, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
+  command line, `-r`, AArch64, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
 
 ## RISC-V
 
@@ -206,5 +246,9 @@ compares what they print, and checks each refusal.
 of C++, whose output for its own tests must be that of the system-linked one, and whose functions and lines `addr2line` must find), Lua
 with a C module, from an archive and from a shared library, and programs with sanitizers, coverage and `-pg`.
 
-The `nfld` job of `.github/workflows/ci.yml` runs both on Ubuntu 24.04 with the native build and on 22.04 in Ruby, when the linker, its
+On AArch64 `run.sh` runs `aarch64.sh` too: each relocation at its limits, far calls, the erratum. `tests/nfld/macos.sh` compares with Apple's
+ld on a Mac, has Apple's tools check the output (`dyld_info`, `codesign`, `unwinddump`, `dsymutil`, `strip`), and tries each refusal.
+
+The `nfld` job of `.github/workflows/ci.yml` runs the first two on Ubuntu 24.04 (x86-64 and arm64) with the native build and on 22.04 in
+Ruby, and the last on macOS 15 with the native build, when the linker, its
 tests, mrbbc or its runtime changes. There `NFLD_REQUIRE_NATIVE=1` and `NFLD_REQUIRE_TOOLS` turn what is missing into a failure.

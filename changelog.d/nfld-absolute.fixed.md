@@ -1,0 +1,1 @@
+- nfld takes the value of an absolute symbol as a signed number, so that a negative one can be used in a 32-bit relocation.
