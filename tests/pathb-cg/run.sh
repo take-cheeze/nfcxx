@@ -433,6 +433,40 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# loop rotation (rotate_ivsr) deletes the header's compare: a loop whose compare is read after it too is left as it is
+cat > "$work/rotflag.il" <<'EOF'
+export function l $rot_flag(l %p, l %end, l %out) {
+@start
+	jmp @loop
+@loop
+	%q =l phi @start %p, @latch %q1
+	%s =l phi @start 0, @latch %s1
+	%more =w cnel %q, %end
+	jnz %more, @body, @done
+@body
+	%v =l loadl %q
+	%s1 =l add %s, %v
+	jmp @latch
+@latch
+	%q1 =l add %q, 8
+	jmp @loop
+@done
+	storew %more, %out
+	ret %s
+}
+EOF
+cat > "$work/rotflag.c" <<'EOF'
+long rot_flag(long *, long *, int *);
+int main(void) {
+  long a[5] = {1, 2, 3, 4, 5};
+  int m = 7, n = 7;
+  return !(rot_flag(a, a + 5, &m) == 15 && rot_flag(a, a, &n) == 0 && m == 0 && n == 0);
+}
+EOF
+if "$cg" -o "$work/rotflag.s" "$work/rotflag.il" && cc -o "$work/rotflag" "$work/rotflag.c" "$work/rotflag.s" && "$work/rotflag"; then
+  echo "ok a rotated loop's compare read after it"
+else echo "FAIL a rotated loop's compare read after it"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
