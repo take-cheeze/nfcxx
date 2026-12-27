@@ -1,0 +1,1 @@
+- mrbbc: type flow stays on for a program with `require` when every required file is compiled in (`--closed-requires`), which gives nfld and other native helpers inferred types.

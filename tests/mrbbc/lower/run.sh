@@ -1427,6 +1427,40 @@ none --type-flow-in=In --type-flow-apart=Away
 TABLE
 fi
 
+# TYPE_FLOW and require: with --closed-requires every file a require names is compiled in, so a require leaves type flow on; Kernel's
+# load still turns it off (a program's own load is not Kernel's).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
+  while read -r want closed loader; do
+    cat > "$work/type_flow_require.rb" <<RUBY
+require "digest"
+require_relative "other"
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+$([ "$loader" = own ] && echo 'def load(x) = x')
+$([ "$loader" = none ] || echo 'load "more.rb"')
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_require.rite" "$work/type_flow_require.rb" > /dev/null 2>&1
+    opts=""; if [ "$closed" = closed ]; then opts=--closed-requires; fi
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" $opts --report-facts "$work/type_flow_require.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_require $closed $loader: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<TABLE
+instx:Pt closed none
+none open none
+none closed kernel
+instx:Pt closed own
+TABLE
+fi
+
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then

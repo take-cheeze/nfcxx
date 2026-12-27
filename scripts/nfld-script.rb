@@ -1936,7 +1936,7 @@ module Nfld
         segments = @loads
       else
         segments = @script.phdrs.map do |p|
-          flags = p.flags || p.sections.map { |s| segment_flags(s) }.inject(p.file_header || p.headers ? 4 : 0, :|)
+          flags = p.flags || p.sections.map { |s| segment_flags(s) }.inject(0) { |all, f| all | f } | (p.file_header || p.headers ? 4 : 0)
           Segment.new(p.type, flags, p.sections)
         end
       end
