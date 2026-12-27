@@ -50,6 +50,14 @@ typedef struct ir_eh_frame {
   char *label[IR_EH_MAXH];
 } ir_eh_frame;
 
+/* (the frames of a function go with its text) */
+static ir_eh_frame *ir_eh_frame_new(void)
+{
+  ir_eh_frame *f = (ir_eh_frame *)ir_text_alloc(sizeof *f);
+  memset(f, 0, sizeof *f);
+  return f;
+}
+
 typedef struct ir_eh_pad {
   unsigned long region;
   ir_eh_frame *frame;
@@ -713,7 +721,7 @@ static ir_val ir_eh_construct(an_expr_node_ptr e)
       an_expr_node_ptr tryx = e->variant.lowered_eh.variant.try_and_catch_expr;
       ir_eh_frame *f, *outer;
       if (tryx == NULL || tryx->next == NULL) return ir_gap(e->type, "internal try", 2, (int)e->kind);
-      f = (ir_eh_frame *)calloc(1, sizeof *f);
+      f = ir_eh_frame_new();
       f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
       f->entry_region = ir_eh_region;
       f->id = ++ir_eh_nframe;
@@ -764,7 +772,7 @@ static ir_val ir_eh_throw(an_expr_node_ptr e)
        the eh.thrown slot. The operand is written to a buffer first: one that makes no call (throw 42) throws nothing,
        and gets neither the frame nor the slot. */
     ir_buf ob;
-    ir_eh_frame *f = (ir_eh_frame *)calloc(1, sizeof *f), *outer = ir_eh_cur;
+    ir_eh_frame *f = ir_eh_frame_new(), *outer = ir_eh_cur;
     int npad0 = ir_eh_npad, last0 = ir_eh_last;
     f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
     f->entry_region = ir_eh_region;
@@ -794,7 +802,6 @@ static ir_val ir_eh_throw(an_expr_node_ptr e)
       f->free_thr = 0;
     }
     ir_buf_close(&ob);
-    free(ob.data);
   }
   {
     /* The exception object is complete: __cxa_throw owns it, and the unwind from that call must not destroy its
@@ -835,7 +842,7 @@ static void ir_eh_try(a_statement_ptr s, int d)
     ir_line(d, "(unsupported stmt try_block (catch clauses))");
     return;
   }
-  f = (ir_eh_frame *)calloc(1, sizeof *f);
+  f = ir_eh_frame_new();
   ir_eh_on = 1;
   f->parent = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
   f->entry_region = ir_eh_region;
