@@ -21,6 +21,8 @@ class CheckFilter {
   void add_rules(const std::string &glob_list);
   bool is_enabled(const std::string &check_name, bool default_state = true) const;
   bool empty() const { return rules_.empty(); }
+  /* The name to report `check` under: an alias of it, when only the alias was asked for. */
+  std::string reported_name(const std::string &check) const;
 
  private:
   struct Rule {
