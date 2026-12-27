@@ -7,6 +7,12 @@
 
 #include "nfcast_js_impl.hpp"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace nfcast {
 namespace js {
 
@@ -89,6 +95,19 @@ struct RegexProg {
   // is never empty. anchored: a match starts at position 0 only.
   bool has_first = false, first_other = false, anchored = false;
   std::uint64_t first[2] = {0, 0};
+  // NEEDLE: text every match contains (empty: none known). What a match has before its first NEEDLE is at most
+  // before_max units (-1: no limit), each an ASCII unit of BEFORE or, if before_other, any other unit.
+  std::u16string needle;
+  bool before_other = false;
+  std::uint64_t before[2] = {0, 0};
+  int before_max = 0;
+  // HEADS (empty: not used): the ways a match can begin, in eight sets of them: heads[k * 129 + c] has a bit for each set
+  // with a way whose unit K (of the first three) can be C, 128 being any unit past ASCII; head_ends: with a way that may
+  // be over before unit K.
+  // Made when a text long enough to pay for it is first searched (heads_asked).
+  bool heads_asked = false;
+  std::vector<std::uint8_t> heads;
+  std::uint8_t head_ends[3] = {0, 0, 0};
 };
 
 namespace {
@@ -1378,6 +1397,235 @@ static RClass set_of(const RegexProg& p, const RIns& in) {
   return k;
 }
 
+// NEEDLE: the longest text that is on every way through the program (the dominant paths of "Hyperscan: A Fast Multi-pattern
+// Regex Matcher for Modern CPUs", NSDI 2019). But for the ends of loops all jumps go forwards, so one walk in the order of the
+// code finds the instructions no way goes around: those that no jump from before them passes. What the instructions before
+// one of them consume is what a match has before its first run of it.
+static void find_needle(RegexProg& p) {
+  const int n = static_cast<int>(p.code.size());
+  std::vector<int> len(n, -1);  // the most units consumed on a way here; -1: no way comes here
+  std::uint64_t before[2] = {0, 0};
+  bool other = false, endless = false;
+  const int wide = p.unicode ? 2 : 1;  // units of a character
+  int far = 0;                         // where the farthest jump so far goes
+  std::size_t taken = 0;               // the instructions before this one are part of a text already looked at
+  auto to = [&](int target, int l) {
+    len[target] = std::max(len[target], std::min(l, 1 << 20));
+    far = std::max(far, target);
+  };
+  auto eats = [&](const RIns& in) {
+    if (in.op == R_CHAR) {
+      if ((in.fl & F_ICASE) || in.x >= 128) other = true;
+      if (in.x < 128) before[in.x >> 6] |= std::uint64_t(1) << (in.x & 63);
+      for (std::uint32_t c = 0; (in.fl & F_ICASE) && c < 128; c++)
+        if (regex_canon(c, p.unicode) == static_cast<std::uint32_t>(in.y)) before[c >> 6] |= std::uint64_t(1) << (c & 63);
+      return;
+    }
+    other = true;
+    for (std::uint32_t c = 0; c < 128; c++)
+      if (in.op == R_CLASS ? class_has(p.classes[in.x], c) : in.op != R_ANY || (in.fl & F_DOTALL) || !is_line_end(c)) before[c >> 6] |= std::uint64_t(1) << (c & 63);
+  };
+  // the character IN stands for, in one case only and not half of a pair that /u reads as one
+  auto plain = [&](const RIns& in) { return in.op == R_CHAR && !in.back && !(in.fl & F_ICASE) && !(p.unicode && in.x >= 0xd800 && in.x < 0xe000); };
+  to(0, 0);
+  for (int pc = 0; pc < n; pc++) {
+    if (len[pc] < 0) continue;
+    const RIns& in = p.code[pc];
+    if (in.back) return;
+    if (plain(in) && far <= pc && static_cast<std::size_t>(pc) >= taken) {
+      std::u16string text;
+      int q = pc;
+      while (text.size() < 32) {
+        const RIns& c = p.code[q];
+        if (plain(c)) {
+          if (c.x >= 0x10000) {
+            text += static_cast<char16_t>(0xd800 + ((c.x - 0x10000) >> 10));
+            text += static_cast<char16_t>(0xdc00 + ((c.x - 0x10000) & 0x3ff));
+          } else {
+            text += static_cast<char16_t>(c.x);
+          }
+          q++;
+        } else if (c.op == R_SAVE || c.op == R_BOL || c.op == R_EOL || c.op == R_BUF_START || c.op == R_BUF_END || c.op == R_WORDB || c.op == R_NWORDB) {
+          q++;
+        } else if (c.op == R_LOOK || (c.op == R_JMP && c.y != 1 && c.x > q)) {
+          q = c.x;
+        } else {
+          break;
+        }
+      }
+      taken = q;
+      if (text.size() > p.needle.size()) {
+        p.needle = text;
+        p.before[0] = before[0], p.before[1] = before[1];
+        p.before_other = other;
+        p.before_max = endless ? -1 : len[pc];
+      }
+    }
+    int l = len[pc];
+    switch (in.op) {
+      case R_MATCH: return;
+      case R_CHAR:
+        eats(in);
+        to(pc + 1, l + (in.x >= 0x10000 ? 2 : 1));
+        break;
+      case R_CLASS:
+      case R_ANY:
+        eats(in);
+        to(pc + 1, l + wide);
+        break;
+      case R_BACKREF:
+        eats(in);
+        endless = true;
+        to(pc + 1, l);
+        break;
+      case R_SPAN:
+        if (in.max != 0) eats(p.code[pc + 1]);
+        if (in.max < 0 || in.max > 1 << 16) endless = true;
+        to(pc + 2, l + (in.max > 0 ? std::min(in.max, 1 << 16) * wide : 0));
+        break;
+      case R_JMP:
+        if (in.x <= pc) {  // (none is made)
+          p.needle.clear();
+          return;
+        }
+        if (in.y == 1) to(pc + 1, l);
+        to(in.x, l);
+        break;
+      case R_LOOK: to(in.x, l); break;
+      case R_LOOP:
+        if (in.max != 0) to(pc + 1, l);
+        if (in.min == 0 || in.max == 0) to(in.y, l);
+        break;
+      case R_LOOP_END:
+        endless = true;
+        to(p.code[in.y].y, l);
+        break;
+      default: to(pc + 1, l); break;
+    }
+  }
+}
+
+// HEADS: follows each way into the program up to its third unit, so that of foo|bar|baz only what begins like one of them is
+// tried (FIRST_SET knows the first unit alone). A way that comes to a loop or a back reference may go on with anything.
+static void find_heads(RegexProg& p) {
+  p.heads_asked = true;
+  if (!p.has_first || p.needle.size() > 2 || p.anchored) return;  // (a longer NEEDLE is rare enough by itself)
+  struct Way {
+    int pc, depth, at[3];  // the instructions that consume its units
+  };
+  std::vector<Way> todo{Way{0, 0, {0, 0, 0}}};
+  std::vector<std::uint8_t> heads(3 * 129, 0);
+  std::uint8_t ends[3] = {0, 0, 0};
+  int ways = 0;
+  bool known = false;  // whether a second unit says anything
+  for (int steps = 0; !todo.empty(); steps++) {
+    if (steps > 1000) return;
+    Way w = todo.back();
+    todo.pop_back();
+    const RIns& in = p.code[w.pc];
+    bool over = w.depth == 3;
+    if (!over) switch (in.op) {
+      case R_CHAR:
+      case R_CLASS:
+      case R_ANY:
+        w.at[w.depth++] = w.pc++;
+        // with /u a character may be two units
+        if (p.unicode && (in.op != R_CHAR || in.x >= 128 || (in.fl & F_ICASE))) over = true;
+        else todo.push_back(w);
+        break;
+      case R_JMP:
+        if (in.y == 1) {
+          Way other = w;
+          other.pc = in.x;
+          todo.push_back(other);
+          w.pc++;
+        } else {
+          w.pc = in.x;
+        }
+        todo.push_back(w);
+        break;
+      case R_LOOK:
+        w.pc = in.x;
+        todo.push_back(w);
+        break;
+      case R_SAVE:
+      case R_BOL:
+      case R_EOL:
+      case R_BUF_START:
+      case R_BUF_END:
+      case R_WORDB:
+      case R_NWORDB:
+        w.pc++;
+        todo.push_back(w);
+        break;
+      default: over = true; break;
+    }
+    if (!over) continue;
+    if (w.depth == 0) return;
+    if (w.depth > 1) known = true;
+    const std::uint8_t bit = static_cast<std::uint8_t>(1 << (ways++ & 7));
+    for (int k = 0; k < 3; k++) {
+      std::uint8_t* row = &heads[k * 129];
+      if (k >= w.depth) ends[k] |= bit;
+      for (std::uint32_t c = 0; c <= 128; c++) {
+        bool can = k >= w.depth;
+        if (!can) {
+          const RIns& one = p.code[w.at[k]];
+          if (one.op == R_CHAR) can = c < 128 ? c == static_cast<std::uint32_t>(one.x) || ((one.fl & F_ICASE) && regex_canon(c, p.unicode) == static_cast<std::uint32_t>(one.y)) : one.x >= 128 || (one.fl & F_ICASE);
+          else can = c == 128 || (one.op == R_CLASS ? class_has(p.classes[one.x], c) : (one.fl & F_DOTALL) || !is_line_end(c));
+        }
+        if (can) row[c] |= bit;
+      }
+    }
+  }
+  if (!known) return;
+  p.heads = std::move(heads);
+  std::copy(ends, ends + 3, p.head_ends);
+}
+
+// Whether a match can begin at AT, a unit of S, as far as HEADS tells.
+static inline bool head_at(const RegexProg& p, std::u16string_view s, std::size_t at) {
+  const std::uint8_t* h = p.heads.data();
+  auto unit = [&](std::size_t i) { return s[i] < 128 ? s[i] : 128; };
+  std::uint8_t ways = h[unit(at)];
+  ways &= at + 1 < s.size() ? h[129 + unit(at + 1)] : p.head_ends[1];
+  return ways && (ways & (at + 2 < s.size() ? h[258 + unit(at + 2)] : p.head_ends[2]));
+}
+
+// The first NEEDLE in S at or after AT, or npos. Eight positions at a time by its first and last unit where the processor can.
+static std::size_t needle_at(std::u16string_view s, std::u16string_view needle, std::size_t at) {
+  const std::size_t m = needle.size(), n = s.size();
+  if (n < m || at > n - m) return std::u16string_view::npos;
+  const char16_t* t = s.data();
+  const std::size_t last = n - m;  // the last position it can be at
+  const char16_t a = needle[0], b = needle[m - 1];
+#if defined(__SSE2__)
+  const __m128i va = _mm_set1_epi16(static_cast<short>(a)), vb = _mm_set1_epi16(static_cast<short>(b));
+  for (; last - at >= 7; at += 8) {
+    const __m128i x = _mm_cmpeq_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + at)), va);
+    const __m128i y = _mm_cmpeq_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + at + m - 1)), vb);
+    int hits = _mm_movemask_epi8(_mm_and_si128(x, y));
+    if (hits)
+      for (std::size_t k = 0; k < 8; k++)
+        if (((hits >> (2 * k)) & 1) && s.compare(at + k, m, needle) == 0) return at + k;
+    if (last - at < 8) return std::u16string_view::npos;
+  }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+  const uint16x8_t va = vdupq_n_u16(a), vb = vdupq_n_u16(b);
+  for (; last - at >= 7; at += 8) {
+    const uint16x8_t x = vceqq_u16(vld1q_u16(reinterpret_cast<const std::uint16_t*>(t + at)), va);
+    const uint16x8_t y = vceqq_u16(vld1q_u16(reinterpret_cast<const std::uint16_t*>(t + at + m - 1)), vb);
+    if (vmaxvq_u16(vandq_u16(x, y)))
+      for (std::size_t k = 0; k < 8; k++)
+        if (t[at + k] == a && s.compare(at + k, m, needle) == 0) return at + k;
+    if (last - at < 8) return std::u16string_view::npos;
+  }
+#endif
+  for (; at <= last; at++)
+    if (t[at] == a && t[at + m - 1] == b && s.compare(at, m, needle) == 0) return at;
+  return std::u16string_view::npos;
+}
+
 // SPAN: whether what comes after a greedy one leaves it any use in giving characters back.
 static void span_follow(RegexProg& p) {
   for (std::size_t at = 0; at < p.code.size(); at++) {
@@ -1443,6 +1691,7 @@ RegexProg* regex_compile(std::u16string_view pattern, std::u16string_view flags,
   }
   first_set(*p);
   span_follow(*p);
+  find_needle(*p);
   return p.release();
 }
 
@@ -1475,21 +1724,41 @@ void StateImpl::regex_cache_clear() {
 int regex_groups(const RegexProg* p) { return p->ngroups; }
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p) { return p->names; }
 
-// The first match at or after FROM (at FROM only when STICKY). Positions that FIRST_SET rules out are not tried.
+// The first match at or after FROM (at FROM only when STICKY). Positions that FIRST_SET, HEADS or NEEDLE rules out are not tried.
 bool regex_search(RegexProg* p, std::u16string_view s, std::size_t from, bool sticky, std::vector<int>& caps) {
   std::size_t n = s.size();
   caps.assign(p->ngroups * 2, -1);
   Matcher M(*p, s, caps);
+  if (!p->heads_asked && !sticky && from < n && n - from >= 256) find_heads(*p);
+  const bool by_needle = !p->needle.empty() && !sticky && !p->anchored;
+  std::size_t needle = 0;  // the first one at or after AT
+  bool found = false;
   for (std::size_t at = from; at <= n; at++) {
     if (p->anchored && at > 0) return false;
+    if (by_needle && (!found || at > needle)) {
+      needle = needle_at(s, p->needle, at);
+      if (needle == std::u16string_view::npos) return false;
+      found = true;
+      // A match that starts before this one has only BEFORE's units up to it: the start is not further back than they go.
+      const char16_t* t = s.data();
+      std::size_t back = needle, least = at;
+      if (p->before_max >= 0 && needle - at > static_cast<std::size_t>(p->before_max)) least = needle - p->before_max;
+      while (back > least && (t[back - 1] < 128 ? (p->before[t[back - 1] >> 6] >> (t[back - 1] & 63)) & 1 : p->before_other)) back--;
+      if (p->unicode && back > at && back < n && s[back] >= 0xdc00 && s[back] < 0xe000 && s[back - 1] >= 0xd800 && s[back - 1] < 0xdc00) back--;
+      at = back;
+    }
     bool worth = true;
     if (p->has_first) {
       const char16_t* t = s.data();
       auto may = [&](char16_t c) { return c < 128 ? (p->first[c >> 6] >> (c & 63)) & 1 : p->first_other; };
       if (!sticky && !p->unicode)
-        while (at < n && !may(t[at])) at++;
+        while (at < n && !(may(t[at]) && (p->heads.empty() || head_at(*p, s, at)))) at++;
       if (at == n) return false;
-      worth = may(t[at]);
+      if (by_needle && at > needle) {  // past it: the next one decides where to go on
+        at--;
+        continue;
+      }
+      worth = may(t[at]) && (p->heads.empty() || head_at(*p, s, at));
     }
     if (worth) {
       int end;
