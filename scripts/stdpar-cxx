@@ -1,0 +1,12 @@
+#!/usr/bin/env ruby
+# nfcxx as a build system's C++ compiler with par_unseq loops on the GPU (docs/notes/stdpar.md): CXX="scripts/stdpar-cxx".
+# A compile (-c of a C++ source) goes to scripts/stdpar-build.rb --fallback: a loop the device cannot take runs on the host, with a
+# message. Everything else is nfcxx's, with -ldl added to a link.
+root = File.expand_path("..", __dir__)
+source = ARGV.grep(/\.(cpp|cc|cxx|C)\z/)
+if ARGV.include?("-c") && source.size == 1 && ARGV.include?("-o")
+  args = ARGV.grep_v(/\A--backend=/)
+  exec(ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"], "#{root}/scripts/stdpar-build.rb", "--fallback", *args)
+end
+link = (ARGV & %w[-c -E -S -M -MM -fsyntax-only]).empty?
+exec("#{root}/nfcxx", *ARGV, *(link ? ["-ldl"] : []))
