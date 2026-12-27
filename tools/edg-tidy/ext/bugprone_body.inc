@@ -111,7 +111,7 @@ static void check_widening(an_expr_node_ptr e) {
 static bool enum_range(a_type_ptr t, long long *lo, long long *hi) {
   t = skip(t);
   bool any = false;
-  for (a_constant_ptr c = t->variant.integer.enum_info.constant_list; c != NULL; c = c->next) {
+  for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
     if (c->kind != ck_integer) return false;
     a_host_large_integer v = 0;
     a_boolean err = FALSE;
@@ -595,6 +595,179 @@ static void check_two_news(an_expr_node_ptr args) {
          "exception; order of these allocations is undefined");
 }
 
+/* ---- argument-comment ---- */
+
+/* Every named argument is a candidate; bugprone.cc keeps those with a comment. */
+static void argument_candidates(a_routine_ptr r, an_expr_node_ptr a) {
+  static std::unordered_set<unsigned long long> seen;
+  if (r == NULL || r->compiler_generated) return;
+  a_param_type_ptr p = param_types(r);
+  for (; p != NULL && a != NULL; p = p->next, a = a->next) {
+    if (p->name == NULL) continue;
+    an_expr_node_ptr e = strip(a);
+    if (e == NULL) continue;
+    a_line_number line = 0;
+    a_source_position *pos = at(e);
+    if (!tidy_in_primary(pos, &line)) pos = at(a);
+    if (!tidy_in_primary(pos, &line)) continue;
+    if (!seen.insert(((unsigned long long)line << 24) | (unsigned long long)pos->column).second) {
+      continue;
+    }
+    push_sem_diag(EDG_SEM_PLAIN, "bugprone-argument-comment", (uint32_t)line,
+                  (uint32_t)pos->column, "", p->name);
+  }
+}
+
+/* ---- capturing-this-in-member-variable ---- */
+
+static bool captures_this(a_lambda_ptr l) {
+  if (l == NULL) return false;
+  for (a_lambda_capture_ptr c = l->capture_list; c != NULL; c = c->next) {
+    if (!c->is_init_capture && c->captured.variable != NULL &&
+        c->captured.variable->is_this_parameter) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ThisLambda : Visitor {
+  an_expr_node_ptr found = NULL;
+  void expr(an_expr_node_ptr e) override {
+    a_lambda_ptr l = NULL;
+    if (e->kind == enk_lambda) {
+      l = e->variant.init.source.lambda;
+    } else if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+               e->variant.init.dynamic_init->kind == dik_lambda) {
+      l = e->variant.init.dynamic_init->variant.constant.lambda;
+    }
+    if (found == NULL && captures_this(l)) found = e;
+  }
+};
+
+/* A copy or move of the object would take the stored `this` along. */
+static bool declares_copy_or_move(a_type_ptr t) {
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (an_il_entity_list_entry_ptr m = supp != NULL ? supp->member_declarations : NULL; m != NULL;
+       m = m->next) {
+    if (m->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)m->entity.ptr;
+    if (r == NULL || r->special_kind != sfk_constructor || r->compiler_generated) continue;
+    a_param_type_ptr p = param_types(r);
+    if (p != NULL && p->next == NULL && is_ref(p->type) && skip(deref(p->type)) == t) return true;
+  }
+  return false;
+}
+
+static void check_captured_this(a_routine_ptr r) {
+  if (r->special_kind != sfk_constructor || owner_of(r) == NULL || !r->defined ||
+      r->function_def_number == NULL_function_def_number || r->is_defaulted || r->is_deleted) {
+    return;
+  }
+  a_scope_ptr f = scope_for_routine_or_null(r);
+  if (f == NULL || declares_copy_or_move(skip(owner_of(r)))) return;
+  for (a_constructor_init_ptr ci = f->variant.routine.constructor_inits; ci != NULL;
+       ci = ci->next) {
+    if (ci->kind != cik_field || ci->initializer == NULL) continue;
+    a_type_ptr ft = skip(ci->variant.field->type);
+    if (!(std_class(ft, "function") || std_class(ft, "move_only_function"))) continue;
+    ThisLambda find;
+    Walker w(find);
+    /* The lambda's own body is not searched: it was not stored by it. */
+    w.seen.insert(r);
+    w.dynamic(ci->initializer);
+    if (find.found == NULL) continue;
+    report(find.found, "bugprone-capturing-this-in-member-variable",
+           "'this' captured by a lambda and stored in a class member variable; disable implicit "
+           "class copying/moving to prevent potential use-after-free");
+  }
+}
+
+/* ---- misleading-setter-of-reference ---- */
+
+static void check_setter(a_routine_ptr r) {
+  if (owner_of(r) == NULL || r->special_kind != sfk_none || !r->defined ||
+      r->function_def_number == NULL_function_def_number) {
+    return;
+  }
+  a_param_type_ptr p = param_types(r);
+  if (p == NULL || p->next != NULL || pointee(p->type) == NULL ||
+      (f_get_type_qualifiers(pointee(p->type), TRUE) & TQ_CONST) != 0) {
+    return;
+  }
+  a_scope_ptr f = scope_for_routine_or_null(r);
+  if (f == NULL || f->assoc_block == NULL) return;
+  a_statement_ptr s = f->assoc_block;
+  if (s->kind == stmk_block) s = s->variant.block.statements;
+  if (s == NULL || s->kind != stmk_expr || (s->next != NULL && !s->next->compiler_generated) ||
+      !is_op(s->expr, eok_assign)) {
+    return;
+  }
+  an_expr_node_ptr l = operands(s->expr), v = l != NULL ? l->next : NULL;
+  if (l == NULL || v == NULL || !is_op(l, eok_ref_indirect)) return;
+  l = operands(l);
+  if (!(is_op(l, eok_dot_field) || is_op(l, eok_points_to_field))) return;
+  an_expr_node_ptr field = operands(l) != NULL ? operands(l)->next : NULL;
+  if (field == NULL || field->kind != enk_field) return;
+  v = strip(v);
+  if (!is_op(v, eok_indirect)) return;
+  a_variable_ptr var = named_variable(operands(v));
+  if (var == NULL || !var->is_parameter) return;
+  const std::string msg =
+      "function '" + std::string(name_of(&r->source_corresp)) +
+      "' can be mistakenly used in order to change the reference '" +
+      std::string(name_of(&field->variant.field.ptr->source_corresp)) +
+      "' instead of the value of it; consider not using a pointer as argument";
+  /* bugprone.cc moves it to the start of the declaration. */
+  tidy_report(&r->source_corresp.decl_position, "bugprone-misleading-setter-of-reference",
+              msg.c_str());
+}
+
+/* ---- invalid-enum-default-initialization ---- */
+
+static a_type_ptr zeroless_enum(a_type_ptr t) {
+  t = skip(t);
+  if (t == NULL || !is_enum(t) || enumerators(t) == NULL) return NULL;
+  for (a_constant_ptr c = enumerators(t); c != NULL; c = c->next) {
+    if (c->kind != ck_integer) return NULL;
+    a_host_large_integer v = 0;
+    a_boolean err = FALSE;
+    conv_integer_value_to_host_large_integer(
+        &c->variant.integer_value, int_kind_is_signed[(int)skip(c->type)->variant.integer.int_kind],
+        &v, &err);
+    if (!err && v == 0) return NULL;
+  }
+  return t;
+}
+
+/* Which of these is value-initialized is read from the source by bugprone.cc. */
+static void enum_candidates(a_variable_ptr v) {
+  a_type_ptr t = skip(v->type);
+  char bound[24] = "";
+  if (t->kind == tk_array) {
+    if (t->variant.array.variant.number_of_elements > 0) {
+      snprintf(bound, sizeof(bound), "%llu",
+               (unsigned long long)t->variant.array.variant.number_of_elements);
+    }
+    t = skip(t->variant.array.element_type);
+  }
+  a_type_ptr e = zeroless_enum(t);
+  if (e == NULL && t->kind == tk_struct) {
+    for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL && e == NULL;
+         f = f->next) {
+      if (!f->has_initializer) e = zeroless_enum(f->type);
+    }
+    bound[0] = '\0';
+  }
+  if (e == NULL) return;
+  const std::string msg = "enum value of type '" + std::string(name_of(&e->source_corresp)) +
+                          "' initialized with invalid value of 0, enum doesn't have a zero-value "
+                          "enumerator";
+  const std::string entity = std::string(bound) + ":" + name_of(&e->source_corresp);
+  tidy_report(&v->source_corresp.decl_position, "bugprone-invalid-enum-default-initialization",
+              msg.c_str(), entity.c_str());
+}
+
 /* ---- the visitor ---- */
 
 struct BodyChecks : Visitor {
@@ -627,6 +800,7 @@ struct BodyChecks : Visitor {
 
   void call(an_expr_node_ptr e) {
     a_routine_ptr r = callee_of(e);
+    if (r != NULL && r->special_kind != sfk_operator) argument_candidates(r, args_of(e));
     check_swapped(e);
     check_fold(e);
     check_char_ostream(e);
@@ -692,6 +866,7 @@ struct BodyChecks : Visitor {
   }
 
   void construct(a_dynamic_init_ptr d) override {
+    argument_candidates(d->variant.constructor.ptr, d->variant.constructor.args);
     check_optional_init(d);
     check_view_data(d->variant.constructor.args);
     if (bad_alloc_caught() && !d->is_braced_initializer) {
@@ -711,6 +886,7 @@ struct BodyChecks : Visitor {
   void init(a_variable_ptr v, a_dynamic_init_ptr d) override {
     a_line_number line = 0;
     if (v->compiler_generated || !tidy_in_primary(&v->source_corresp.decl_position, &line)) return;
+    enum_candidates(v);
     if (d != NULL && d->kind == dik_expression) {
       check_multilevel(d->variant.expression);
       check_widening(d->variant.expression);

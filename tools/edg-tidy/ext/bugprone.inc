@@ -30,6 +30,14 @@ static bool is_enum(a_type_ptr t) {
   return t != NULL && t->kind == tk_integer && t->variant.integer.enum_type;
 }
 
+/* A scoped enumeration keeps its enumerators in a scope of its own. */
+static a_constant_ptr enumerators(a_type_ptr t) {
+  t = skip(t);
+  if (!t->variant.integer.is_scoped_enum) return t->variant.integer.enum_info.constant_list;
+  a_scope_ptr s = t->variant.integer.enum_info.assoc_scope;
+  return s != NULL ? s->constants : NULL;
+}
+
 static bool is_bool(a_type_ptr t) {
   t = skip(t);
   return t != NULL && t->kind == tk_integer && t->variant.integer.bool_type;
@@ -349,7 +357,12 @@ struct Walker {
     if (s == NULL) return;
     v.stmt(s);
     switch (s->kind) {
-      case stmk_block: list(s->variant.block.statements); break;
+      case stmk_block:
+        if (s->variant.block.extra_info != NULL) {
+          declared(s->variant.block.extra_info->assoc_scope);
+        }
+        list(s->variant.block.statements);
+        break;
       case stmk_expr: expr(s->expr); break;
       case stmk_if:
         expr(s->expr);
@@ -432,6 +445,16 @@ struct Walker {
     } else if (var->init_kind == initk_static) {
       v.init(var, NULL);
       constant(var->initializer.constant);
+    } else {
+      v.init(var, NULL);
+    }
+  }
+
+  /* A variable with no run-time initializer may have no statement of its own. */
+  void declared(a_scope_ptr scope) {
+    if (scope == NULL) return;
+    for (a_variable_ptr var = scope->variables; var != NULL; var = var->next) {
+      if (var->init_kind != initk_dynamic) variable(var);
     }
   }
 
@@ -447,6 +470,7 @@ struct Walker {
          ci = ci->next) {
       dynamic(ci->initializer);
     }
+    declared(f);
     statement(f->assoc_block);
   }
 };
@@ -630,8 +654,8 @@ static void check_exception_escape(a_routine_ptr r) {
   tidy_report(&r->source_corresp.decl_position, "bugprone-exception-escape", msg.c_str());
 }
 
-#include "bugprone_body.inc"
 #include "bugprone_types.inc"
+#include "bugprone_body.inc"
 
 static void on_routine(a_routine_ptr r, a_type_ptr owner) {
   if (r->compiler_generated || is_instance(r)) return;
@@ -640,6 +664,8 @@ static void on_routine(a_routine_ptr r, a_type_ptr owner) {
   static std::unordered_set<const void *> done;
   if (!done.insert(r).second) return;
   check_exception_escape(r);
+  check_captured_this(r);
+  check_setter(r);
   BodyChecks c;
   c.routine = r;
   Walker w(c);
