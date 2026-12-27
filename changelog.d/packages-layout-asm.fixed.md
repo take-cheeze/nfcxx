@@ -1,2 +1,4 @@
 - `std::is_layout_compatible` counts the members a class has from its bases, as gcc does: a class that adds none to its base is layout-compatible with it (protobuf's map iterators).
 - The `v` constraint of asm operands, any vector register, is taken (Highway's AVX-512 conversions).
+- A loop whose test is made again after it (`while (p != end && ...) ...; if (p != end)`) could read the second test's result from nowhere: such a loop is no longer turned round (graphite2 refused every font).
+- Conversions of a `const float` parameter to an integer compile (protobuf's `sort` with `std::greater<int>`).
