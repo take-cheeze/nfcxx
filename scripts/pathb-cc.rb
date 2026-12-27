@@ -1130,7 +1130,7 @@ if emitter == "ssa" && !LTO[:parted]
   end
   # the vectorizer's report (--vec-report): tools/pathb-cg's lines, with the unit's name
   if vec_report
-    File.foreach(emit_err) { |l| warn("#{src}: #{l.chomp.delete_prefix("pathb-cg: ")}") if l.start_with?("pathb-cg: ") && l.include?(": loop ") }
+    File.read(emit_err).each_line { |l| warn("#{src}: #{l.chomp.delete_prefix("pathb-cg: ")}") if l.start_with?("pathb-cg: ") && l.include?(": loop ") }
   end
   if il_only
     File.open(out, "a") { |f| f.write("# pathb-object #{[File.binread(vec_obj)].pack("m0")}\n") } if vec_obj

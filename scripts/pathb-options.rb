@@ -156,7 +156,7 @@ module PathbOptions
   end
 
   def host_avx2?
-    File.foreach("/proc/cpuinfo").any? { |l| l.start_with?("flags") && l.split.include?("avx2") }
+    File.read("/proc/cpuinfo").lines.any? { |l| l.start_with?("flags") && l.split.include?("avx2") }
   rescue SystemCallError
     false
   end

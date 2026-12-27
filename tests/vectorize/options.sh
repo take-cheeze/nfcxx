@@ -8,6 +8,7 @@ top=$(mktemp -d); trap 'rm -rf "$top"' EXIT
 jobs=${JOBS:-$(nproc)}
 export NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=none
 src=tests/vectorize/options.c
+native=n; grep -qw avx2 /proc/cpuinfo && native=y
 cp "$src" "$top/options.cpp"
 # is DRIVER YMM SQRT OPTIONS...: are there 32-byte registers in the code (y, n), and is sqrtf an instruction for several lanes (y) or a call (n)?
 is() {
@@ -43,6 +44,7 @@ for cc in nfcc nfcxx; do
   one is $cc y n -mavx2
   one is $cc y n -march=haswell
   one is $cc y n -march=x86-64-v3
+  one is $cc $native n -march=native
   one is $cc n n -march=nehalem
   one is $cc n n -mno-avx2 -march=haswell
   one is $cc n n -mavx2 -mno-avx2
