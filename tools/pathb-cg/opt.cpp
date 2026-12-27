@@ -2969,10 +2969,6 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins hc = f.blk[h].ins[(size_t)hcmp_idx];
-    // The test goes with the header, so its value must have no user but the header's jump (a branch after the loop that
-    // tests the same is this value too, after gvn).
-    count_uses(f);
-    if (f.tmp[hc.to].nuse != 1) continue;
     int32_t s1 = f.blk[h].s1, s2 = f.blk[h].s2;
     if (s1 < 0 || s2 < 0 || s1 == s2 || s1 == h || s2 == h) continue;
     bool s1_in = dom(s1, latch), s2_in = dom(s2, latch);
@@ -2993,6 +2989,10 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     if (p_phi < 0) continue;
     if (end > 0 && (f.tmp[end].blk < 0 || !dom(f.tmp[end].blk, pre))) continue;
     if (!profitable(opt, {2, 4, f.blk[h].depth})) continue;
+
+    // The comparison goes with H's test: nothing else may read it (behind the loop, a test of the same pointer is the same value).
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
 
     // Ensure every use of H's phis outside the loop is dominated by exit_blk
     // (if the loop also has an early-break exit that merges with exit_blk, moving
