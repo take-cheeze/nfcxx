@@ -33,7 +33,7 @@ pathb_wgsl_emit              24
 pathb_spirv_emit             71
 pathb_wasm_emit              51
 pathb_ir_opt                 18
-pathb_borrowck              132
+pathb_borrowck              152
 llvm_to_pathb                34
 pathb_egraph                 78
 pathb_structure              79

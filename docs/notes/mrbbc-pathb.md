@@ -6035,6 +6035,25 @@ by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in. RA
 the 192 KiB after the static data and the 24 KiB main stack,
 shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRBBC_FIBER_STACK`).
 
+### Tenured objects
+
+With the tracing collector on the walking pool (precise roots, no counts, no MMTk) a frozen object can be left out of later collections
+(`GC_TENURE`; `-DMRBBC_GC_TENURE=0` turns it off). A frozen Array or plain object whose references are all to such objects, or to
+immediates, can never refer to a new object. The sweep leaves its mark bit set (`listed`), so the next collection neither goes through it nor
+frees it. A program that reads a large file into frozen trees pays for them once.
+
+- Dead ones are freed by a full collection: `GC.start`, any other collection that the threshold did not ask for, and the threshold's own
+  once the tenured bytes are twice the live bytes of the last full one.
+- The runtime itself stores in frozen objects (the singleton class in its owner, a hidden variable). **Every such store says
+  `GC_REMEMBER(o)` first**, which makes the object an ordinary one and a root until the next full collection. A new place that stores a
+  reference in an object that may be frozen must do the same.
+- Not tenured: an object with singleton methods or variables past its slots, an Array of packed doubles, an unboxed Float, a Hash.
+- The tenured bytes earn half the garbage of others before the next collection, as they are swept over but not traced.
+
+The sweep also makes the free lists again in the order of the addresses, and a chunk without an object left can be cut for cells of any size
+(`pool_empty`) instead of staying with the size that it had. The 2 MiB blocks come in runs of up to 64 MiB as the pool grows: one at a time,
+aligned, they took twice their size of the heap. `tests/mrbbc/runtime/gc_test.c` (`frozen_trees`) and `tests/mrbbc/lower/tenured_objects.rb` are the tests.
+
 ### The method table of a large program
 
 Measured on Discourse's pages (32 pages, repeated in one process), where the call sites' own cells do not reach: a request looks up
