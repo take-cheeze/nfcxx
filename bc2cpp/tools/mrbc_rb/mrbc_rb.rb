@@ -1124,20 +1124,24 @@ module MrbcRb
 
     # `a = value` with +a+ in an enclosing scope: the value goes to the first temporary and SETUPVAR stores it, using the
     # source of a MOVE just before it (gen_setupvar). The statement's value register is the temporary, even when the
-    # rewound MOVE left it unloaded (verified: `foo { |x| a = x }` returns R3).
+    # rewound MOVE left it unloaded (verified: `foo { |x| a = x }` returns R3); with mruby41 a used value keeps its MOVE.
     def write_upvar(node, last:)
       t = temp
       value_into(node.value, t)
       idx, lv = upvar_operands(node.name, node.depth)
       name, operands, start = @last
       src = t
-      if name == :MOVE && operands[0] == t && !noop? && !@labels.include?(@code.size)
+      if name == :MOVE && operands[0] == t && !noop? && !@labels.include?(@code.size) && !keep_upvar_move?(last)
         truncate(start)
         src = operands[1]
       end
       emit(:SETUPVAR, src, idx, lv)
       last ? t : nil
     end
+
+    # gen_setupvar drops the MOVE into the assignment's temporary even where that temporary is read next, as in
+    # `f(out, last = v)`: the reader finds what the register held before. The mruby41 mode keeps it there.
+    def keep_upvar_move?(used) = used && MrbcRb.options[:mruby41]
 
     # A call with a literal block (codegen_call with a block argument): the receiver (when there is one), the arguments, then
     # the block in the register after them (BLOCK, whose body is a child irep) and SENDB or SSENDB. The fork then skips the
@@ -2754,10 +2758,10 @@ module MrbcRb
       case kind
       when :local then gen_move(local_register(node.name), t, val)
       when :upvar
-        # gen_setupvar: a MOVE just before is dropped whether or not the value is used.
+        # gen_setupvar: a MOVE just before is dropped whether or not the value is used (see keep_upvar_move?).
         idx, lv = upvar_operands(node.name, node.depth)
         name, ops, start = @insns.last
-        if !no_peephole? && name == :MOVE && ops[0] == t
+        if !no_peephole? && name == :MOVE && ops[0] == t && !keep_upvar_move?(val)
           truncate(start)
           t = ops[1]
         end

@@ -1351,6 +1351,12 @@ jobs:
     # runner was cancelled at 45, then at 60 (its other jobs took about half as long again as on main). Most of the native
     # tests' time was compiling the runtime for every program; it is now compiled once per flag set (MrbbcRuntimeCache).
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine.
+      matrix:
+        part: [prelude, rest]
+    name: mrbc-rb (${{ matrix.part }})
     env:
       RUBY_YJIT_ENABLE: "1"
     steps:
@@ -1362,6 +1368,7 @@ jobs:
           bundler-cache: true
 
       - name: Install build tools
+        if: matrix.part == 'rest'
         run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
 
       # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
@@ -1371,10 +1378,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mrbbc/rt-cache
-          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
-          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ matrix.part }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-${{ matrix.part }}-
 
       - name: Restore the pinned world
+        if: matrix.part == 'rest'
         uses: actions/cache@v6
         with:
           path: build/bc2cpp/rpg-maker-clone
@@ -1393,7 +1401,17 @@ jobs:
           key: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/mrbbc/runtime/naraku.sh', '.git/modules/3rd/naraku/HEAD') }}
           restore-keys: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: The closed world prelude's programs
+        if: matrix.part == 'prelude'
+        run: |
+          sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
+          git submodule update --init --depth 1 3rd/naraku
+          bash tests/mrbbc/runtime/naraku.sh > /dev/null
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit  # (half the time of each build under Ruby)
+          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+
       - name: mrbbc backend lowering and runtime
+        if: matrix.part == 'rest'
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
           git submodule update --init --depth 1 3rd/naraku
@@ -1405,7 +1423,6 @@ jobs:
             --script=pathb-borrowck --script=pathb-c-emit --script=pathb-ssa
           # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
@@ -1540,10 +1557,12 @@ jobs:
       # fetched afresh is rebuilt. Restored after the native tests, which never had a built mruby in the world, and saved right
       # after the build: the llvm-to-pathb step below builds the probe's mruby there too, and its bin/ is not the oracle's.
       - name: Cache key of the fork's mrbc
+        if: matrix.part == 'rest'
         id: oracle-key
         run: echo "key=mrbc-rb-oracle-${{ runner.os }}-${{ runner.arch }}-$ImageOS-$ImageVersion-${{ hashFiles('tests/bc2cpp/fetch.sh', 'Gemfile.lock') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore the fork's mrbc
+        if: matrix.part == 'rest'
         id: oracle
         uses: actions/cache/restore@v6
         with:
@@ -1554,10 +1573,11 @@ jobs:
           key: ${{ steps.oracle-key.outputs.key }}
 
       - name: Golden, CLI and integration tests against the fork's mrbc
+        if: matrix.part == 'rest'
         run: tests/bc2cpp/run_mrbc_rb.sh
 
       - name: Save the fork's mrbc
-        if: steps.oracle.outputs.cache-hit != 'true'
+        if: matrix.part == 'rest' && (steps.oracle.outputs.cache-hit != 'true')
         uses: actions/cache/save@v6
         with:
           path: |
@@ -1570,6 +1590,7 @@ jobs:
       # its boot (scripts/mrbbc-world-dump.rb in nfcast-rb, which needs the libuv installed above) as BC2CPP_WORLD_DUMP. The
       # cases must match the interpreter and main-root reachability must prune.
       - name: bc2cpp build from the world dump (llvm-to-pathb)
+        if: matrix.part == 'rest'
         timeout-minutes: 20
         run: LLVM_PATHB_WORLD_DUMP=1 LLVM_PATHB_BENCH_REPEAT=1 bundle exec tests/bc2cpp/run_llvm_to_pathb.sh
 

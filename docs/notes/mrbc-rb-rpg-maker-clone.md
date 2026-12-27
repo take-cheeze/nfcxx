@@ -183,7 +183,10 @@ It also fixes a bug that the fork and mruby 4.1.0's own mrbc share: in a case/in
 folds the subject's `MOVE head local` into the first clause's `MOVE t head`, so `head` is never written and every later
 array, find or hash clause reads a stale register (`case x in [1, *r] ... in [] ...` fails on `[]`). With `--mruby41` the
 subject's write stays (no peephole after it); mruby 4.1 running such a source has the bug, so `mruby41_test.rb` checks those
-programs against their expected values.
+programs against their expected values. And another of both: the value of an assignment to a variable outside the block.
+`gen_setupvar` drops the MOVE into the assignment's register even where that register is read next, so in
+`xs.each { |v| out = f(out, last = v) }` f got what the register held before (nil). With `--mruby41` a used value keeps its
+MOVE (`tests/mrbbc/gem_forms/outer_assignment_value.rb` runs it).
 The bytes stay the fork's codegen otherwise; mruby 4.1's own registers differ, so the check is by behaviour:
 `mruby41_test.rb` checks the option on and off, and with `MRUBY41=<bin dir>` runs each program's `.mrb` on mruby 4.1 against
 that mruby running the source. bc2cpp compiles with `mruby41: true`.
