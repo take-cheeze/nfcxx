@@ -9,4 +9,6 @@ if ARGV.include?("-c") && source.size == 1 && ARGV.include?("-o")
   exec(ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"], "#{root}/scripts/stdpar-build.rb", "--fallback", *args)
 end
 link = (ARGV & %w[-c -E -S -M -MM -fsyntax-only]).empty?
-exec("#{root}/nfcxx", *ARGV, *(link ? ["-ldl"] : []))
+# libstdc++ runs the policies nfcxx_stdpar.hpp does not overload with TBB when its headers are there
+tbb = File.exist?("/usr/include/tbb/version.h") ? ["-ltbb"] : []
+exec("#{root}/nfcxx", *ARGV, *(link ? ["-ldl", *tbb] : []))
