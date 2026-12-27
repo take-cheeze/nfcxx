@@ -737,3 +737,14 @@ modern_uc.cc:14:33: warning: use C++20 requires constraints instead of enable_if
 modern_uc.cc:15:26: warning: use C++20 requires constraints instead of enable_if [modernize-use-constraints]
 modern_uc.cc:16:34: warning: use C++20 requires constraints instead of enable_if [modernize-use-constraints]
 EOF
+
+cat > "$TMP/modern_c.c" <<'EOF'
+int g;
+int f(int *p) { return *p; }
+static int h(void) { return g; }
+EOF
+modern_case c-language misc-use-internal-linkage,readability-non-const-parameter c11 modern_c.c <<'EOF'
+modern_c.c:1:5: warning: variable 'g' can be made static to enforce internal linkage [misc-use-internal-linkage]
+modern_c.c:2:5: warning: function 'f' can be made static to enforce internal linkage [misc-use-internal-linkage]
+modern_c.c:2:12: warning: pointer parameter 'p' can be pointer to const [readability-non-const-parameter]
+EOF

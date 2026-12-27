@@ -640,7 +640,9 @@ static bool declared_extern_c(a_source_position *pos) {
 static void use_internal_linkage(Unit &u) {
   std::unordered_map<const void *, Decls> decls;
   note_decls(il_header.primary_scope->source_sequence_list, decls);
-  const std::string tail = " can be made static or moved into an anonymous namespace to enforce internal linkage";
+  const std::string tail = C_mode() ? " can be made static to enforce internal linkage"
+                                    : " can be made static or moved into an anonymous namespace to enforce "
+                                      "internal linkage";
   for (const Fn &f : u.fns) {
     a_routine_ptr r = f.r;
     a_source_correspondence *sc = &r->source_corresp;
