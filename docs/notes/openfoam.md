@@ -81,7 +81,7 @@ first time: watch the first two, and expect the third to fail. `./ldu_vk N` take
 **3. OpenFOAM on the CPU.**
 
 ```
-tools/openfoam/build.sh                   # fetches v2612 into build/openfoam; about 25 minutes on 4 cores
+tools/openfoam/build.sh                   # fetches v2612 into build/openfoam; about 12 minutes on 4 cores
 ```
 
 ## Next steps
