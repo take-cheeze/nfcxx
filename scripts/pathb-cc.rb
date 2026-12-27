@@ -1111,12 +1111,38 @@ end
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
+direct_obj_target = cc32.empty? ? qbe_target : "i386"
+direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only &&
+             csky == 0 && mingw == 0 &&
+             ENV["NFCXX_GCC"].to_s.empty? &&
+             ENV["NFCXX_QBE"].to_s.empty? &&
+             ["", "qbe-as"].include?(ENV["NFCXX_PATHB_AS"].to_s) &&
+             %w[amd64_sysv i386 arm64 rv64].include?(direct_obj_target) &&
+             asopt.empty? && keep.empty? && ir_count.nil? &&
+             safe_on == 0 && nofp == 0 && fsections == 0 && debug_on == 0 &&
+             (ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? || ENV["NFCXX_SSA_CHUNK_MB"].to_f <= 0)
+direct_obj_done = false
 if emitter == "ssa" && !LTO[:parted]
-  rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+  run_ssa = lambda do
+    if direct_obj
+      obj_args = ["--obj", "-o", out, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+      r = ssa_build_status(ssa_timeout, obj_args, emit_err, File.size(ir))
+      if r == 0
+        direct_obj_done = true
+        next 0
+      elsif r == 3 && first_line(emit_err).start_with?("pathb-ssa-build: --obj:")
+        next ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+      end
+      r
+    else
+      ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+    end
+  end
+  rc = run_ssa.call
   if rc != 0 && rc != 124 && rc != 5 && rc != 98 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
     FileUtils.cp("#{ir}.raw", ir)
-    rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+    rc = run_ssa.call
   end
   if rc != 0
     # a function outside the SSA route's subset refuses the unit (no fallback to the mruby emitter)
@@ -1203,8 +1229,8 @@ elsif lto_macho && LTO[:ir] && File.size?("#{LTO[:ir]}.hidden")
   File.open(s_path, "a") { |f| f.write(names.map { |s| "\t.globl #{s}\n\t.private_extern #{s}\n" }.join) }
 end
 
-if LTO[:parted]
-  nil   # the parts' objects are joined already
+if LTO[:parted] || direct_obj_done
+  nil   # the object is written already
 elsif csky == 1
   # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s

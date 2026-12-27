@@ -1404,7 +1404,7 @@ jobs:
             --script=pathb-borrowck --script=pathb-c-emit --script=pathb-ssa
           # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
