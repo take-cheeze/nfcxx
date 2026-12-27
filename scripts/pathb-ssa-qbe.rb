@@ -525,6 +525,9 @@ module Qbe
     init = g.find { |x| head(x) == "init" } or return nil
     size = int_lit(g[3])
     align = [int_lit(g[4]), 1].max
+    # x86-64 SysV ABI (3.1.2): align large global/static objects (>= 16 B, outside custom sections)
+    # to 16 bytes so vector loads/stores do not split cache lines.
+    align = [align, 16].max if size >= 16 && !Qbe.ptr32 && !sec
     items = []
     bits = {}   # byte offset -> the bits that the bit-field items put in that byte
     init[1..].each do |item|
