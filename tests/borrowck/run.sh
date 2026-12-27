@@ -354,6 +354,9 @@ if diff "$tmp/helpers.want" "$tmp/helpers.got"; then ok "helpers_bad.cpp: each e
 if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_partly.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && grep -q 'partly checked: 2 of ' "$tmp/err"
 then ok "helpers_partly.cpp: the callers stay partly checked"; else bad "helpers_partly.cpp"; cat "$tmp/err"; fi
 
+if $nfcxx -std=c++20 -fborrowck -c "$cases/own_current_exception.cpp" -o "$tmp/own.o" 2>"$tmp/err"
+then ok "own_current_exception.cpp: no error against a contract of the library"; else bad "own_current_exception.cpp"; cat "$tmp/err"; fi
+
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.
 echo 'int g() { return 0; }' > "$tmp/g.cpp"

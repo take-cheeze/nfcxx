@@ -3427,6 +3427,8 @@ class LocalLifetime
         next @into_loaded << [dest[:name], at, 'null', nil, nil]
       end
       if t[:source][:external] && !t[:source][:null]
+        # (That of an effects file says of the library's own body what this check cannot see, such as an exception that the runtime keeps.)
+        raise BorrowRefused, 'an external into effect is trusted at calls only' if @summary[:declared]
         raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
         next @into_external << [dest[:name], at]
       end
