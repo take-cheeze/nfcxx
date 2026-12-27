@@ -76,6 +76,8 @@ template <class V> struct OMap {
 void collect_calls(const Node &x, std::vector<std::string> &acc);
 // the functions a form names by address (calls, and the addresses it stores or passes)
 void collect_fn_refs(const Node &x, std::vector<std::string> &acc);
+// the names of the globals a form refers to
+void collect_global_refs(const Node &x, std::vector<std::string> &acc);
 // unrolls the __cxa_vec_ctor calls of a function form (in place)
 void expand_cxa_vec_ctor(Node &body);
 // folds the constexpr function-pointer slots of a body (the function's statements: pointers into its form)

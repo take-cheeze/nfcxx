@@ -369,7 +369,20 @@ def mentions_wgs?(t)
   t.any? { |y| mentions_wgs?(y) }
 end
 
-def wgs_layout(defs, groups = nil)
+# the names of the globals a form refers to
+def collect_global_refs(x, acc)
+  if x.is_a?(IRSym)
+    acc << x.name if x.sig == "@"
+    return acc
+  end
+  return acc unless x.is_a?(Array)
+  x.each { |y| collect_global_refs(y, acc) }
+  acc
+end
+
+# A thread_local global is one object per work-group as well (SYCL device code has no other use for thread_local; C++ AMP's
+# tile_static is `static thread_local`). Each gets its own offset, ahead of the work_group_static slots.
+def wgs_layout(defs, groups = nil, globals = {})
   slots = {}   # function name => [[slot name, size, align]] of its work-group statics
   defs.each do |fname, form|
     next unless form.is_a?(Array)
@@ -382,9 +395,26 @@ def wgs_layout(defs, groups = nil)
   map = {}
   ends = {}    # function name => the end of its statics
   total = 0
+  threads = {} # global name => offset
+  defs.each do |fname, form|
+    next unless groups.nil? || groups.any? { |g| g.include?(fname) }   # only what a kernel reaches
+    collect_global_refs(form, []).each do |name|
+      f = globals[name]
+      next unless f && f.drop(5).any? { |x| head_of(x) == "thread" }
+      unless threads.key?(name)
+        raise Refused, "thread_local @\"#{name}\" has an initializer" unless f.drop(5).all? { |x| head_of(x) != "init" || x.drop(1).all? { |i| head_of(i) == "zero" } }
+        align = [as_int(f[4]), 16].max
+        total = (total + align - 1) / align * align
+        threads[name] = total
+        total += as_int(f[3])
+      end
+      map[[fname, "@#{name}"]] = threads[name]
+    end
+  end
+  base = total
   slots.each do |fname, list|
     peers = groups ? groups.select { |g| g.include?(fname) }.flatten.uniq : ends.keys
-    off = peers.map { |n| ends[n] || 0 }.max || 0
+    off = peers.map { |n| ends[n] || base }.max || base
     list.each do |sname, size, align|
       off = (off + align - 1) / align * align
       map[[fname, sname]] = off
@@ -1618,6 +1648,11 @@ class SFn
       return [res(IADD, @spv.t_int(64), frame_base, @spv.c_u64(off)), ["ptr"]]
     end
     if x.is_a?(IRSym) && x.sig == "@"
+      wgs = @mod.wgs && @mod.wgs[[@name, "@#{x.name}"]]
+      if wgs
+        lu = res(IADD, @spv.t_int(64), local_base, to_u64(push_load(:local_user, nil), ["int", 4, false, false]))
+        return [res(IADD, @spv.t_int(64), lu, @spv.c_u64(1024 + wgs)), ["ptr"]]
+      end
       off = @mod.static_offset_of(x.name)
       return [res(IADD, @spv.t_int(64), push_load(:statics, nil), @spv.c_u64(off)), ["ptr"]]
     end
@@ -1960,9 +1995,31 @@ class SFn
 
   # ---- the atomic compare-and-swap loop of a float atomic (WebGPU and Vulkan lack a float min/max)
   def float_atomic(p_addr, t, v, op)
-    raise Refused, "an atomic on memory in #{@name}, which may be a work-group static (not routed)" if @wgs_mode
+    atomic_route(p_addr, nil) { |wp| float_atomic_on(wp, v, op) }
+  end
+
+  # yields the 32-bit word pointer of the address for an atomic. A work-group-static clone branches on where the address
+  # lies, as its loads and stores do, and joins the results (of type result, or none) with a phi.
+  def atomic_route(addr, result)
+    return yield(res(120, @spv.t_ptr(psb_sc, @spv.t_int(32)), addr)) unless @wgs_mode
+    raise Refused, "a work-group static access in #{@name} without the Workgroup variable" unless @mod.wgs_var
+    rel, inside = wgs_range(addr)
+    b_in, b_out, merge = new_label, new_label, new_label
+    ins([247, merge, 0])
+    cond_branch(inside, b_in, b_out)
+    label(b_in)
+    vin = yield(wgs_word(rel))
+    end_in = result ? b_in : nil
+    branch(merge)
+    label(b_out)
+    vout = yield(res(120, @spv.t_ptr(psb_sc, @spv.t_int(32)), addr))
+    branch(merge)
+    label(merge)
+    res(245, result, vin, end_in, vout, b_out) if result
+  end
+
+  def float_atomic_on(wp, v, op)
     expected = var_decl(@spv.t_int(32))
-    wp = res(120, @spv.t_ptr(psb_sc, @spv.t_int(32)), p_addr)
     ins([62, expected, res(61, @spv.t_int(32), wp, 2, 4)])
     hdr = new_label
     body = new_label
@@ -2371,13 +2428,14 @@ class SFn
       lt = res(177, @spv.t_bool, a, zero_of(aty))
       return [res(169, sty(aty), lt, neg, a), aty]
     when "__nfcxx_sycl_atomic_load"
-      p = atomic_ptr(args[0])
-      return [res(227, @spv.t_int(32), p, @spv.c_u32(SCOPE_DEVICE), @spv.c_u32(SEM_RELAXED)), ["int", 4, false, false]]
+      a, _ = operand(args[0])
+      r = atomic_route(a, @spv.t_int(32)) { |p| res(227, @spv.t_int(32), p, @spv.c_u32(SCOPE_DEVICE), @spv.c_u32(SEM_RELAXED)) }
+      return [r, ["int", 4, false, false]]
     when "__nfcxx_sycl_atomic_cas"
-      p = atomic_ptr(args[0])
+      a, _ = operand(args[0])
       e = u32_of(operand(args[1])[0], ["int", 4, false, false])
       d = u32_of(operand(args[2])[0], ["int", 4, false, false])
-      return [res_cas_value(p, e, d), ["int", 4, false, false]]
+      return [atomic_route(a, @spv.t_int(32)) { |p| res_cas_value(p, e, d) }, ["int", 4, false, false]]
     when "__nfcxx_sycl_atomic_fadd", "__nfcxx_sycl_atomic_fmin", "__nfcxx_sycl_atomic_fmax"
       p_addr, _ = operand(args[0])
       v, _ = operand(args[1])
@@ -2389,9 +2447,12 @@ class SFn
       kind = name[20..-1]
       code = { "add" => 234, "max" => 238, "min" => 236, "umax" => 239, "umin" => 237, "and" => 240, "or" => 241,
                "xor" => 242, "xchg" => 229 }[kind]
-      p = atomic_ptr(args[0])
+      a, _ = operand(args[0])
       v = u32_of(operand(args[1])[0], ["int", 4, false, false])
-      return [res(code, @spv.t_int(32), p, @spv.c_u32(SCOPE_DEVICE), @spv.c_u32(SEM_RELAXED), v), ["int", 4, false, false]]
+      r = atomic_route(a, @spv.t_int(32)) do |p|
+        res(code, @spv.t_int(32), p, @spv.c_u32(SCOPE_DEVICE), @spv.c_u32(SEM_RELAXED), v)
+      end
+      return [r, ["int", 4, false, false]]
     end
     if name == "__nfcxx_sycl_h2f" || name == "__nfcxx_sycl_f2h"
       # binary16 bits (the low half of a 32-bit word) to float and back, in the hardware: the OpenCL module converts a half
@@ -2517,12 +2578,6 @@ class SFn
     end
     c, _ = operand(args[2])
     res(IADD, t, dot, c)
-  end
-
-  def atomic_ptr(x)
-    raise Refused, "an atomic on memory in #{@name}, which may be a work-group static (not routed)" if @wgs_mode
-    a, _ = operand(x)
-    res(120, @spv.t_ptr(psb_sc, @spv.t_int(32)), a)
   end
 
   def res_cas_value(p, e, d)
@@ -3043,7 +3098,7 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
     end
     seen.keys
   end
-  if kernel_cl
+  begin
     # the layout runs before the functions' setup folds constexpr function-pointer slots into direct calls
     # (fold_fnptr_slots), so its reach follows every address of a function, not only the calls: a superset of the callees
     # that only adds conflicts
@@ -3058,7 +3113,7 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
       end
       seen.keys
     end
-    smod.wgs, smod.wgs_total = wgs_layout(mod.defs, entries.map { |e| refs.call(e) })
+    smod.wgs, smod.wgs_total = wgs_layout(mod.defs, entries.map { |e| refs.call(e) }, mod.globals)
     # the static storage: a Workgroup variable (OpenCL local memory) of the group's static bytes, when there are statics
     smod.wgs_var = spv.wgs_var(smod.wgs_total / 4) if smod.wgs_total > 0
   end
@@ -3117,6 +3172,7 @@ def emit_module(src, kernel_cl = false, no_div_trap = false, no_checks = false)
   end
   iface = kernel_cl ? [smod.gid, smod.lid, smod.wid] : [smod.gid, smod.lid, smod.wid, smod.sp, smod.dead, smod.push]
   iface += [smod.sg_size_var] if smod.sg_size_var
+  iface += [smod.wgs_var] if smod.wgs_var && !kernel_cl   # SPIR-V 1.4+ lists every global an entry point uses
   manifest = []
   entries.each_with_index do |e, k|
     f = smod.fns_wgs.key?(e) ? smod.fns_wgs[e] : fns[e]

@@ -71,7 +71,7 @@ if [ $have_nfcxx = 1 ] && command -v spirv-val >/dev/null && [ -n "$libvk" ]; th
 if [ $vk_ok = 1 ]; then
   vkbuild() { "$root/scripts/sycl-build.rb" --backend=vulkan --cxx="$nfcxx" "$1.cpp" -o "$out/vk_$1" > "$out/vk_$1.log" 2>&1; }
   vkprobe=1
-  vk_tests=(vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom double copysign slices mulhi std_array bool_to_float static_closure vulkan_slab calculate_offset usm_align slab_inner slab_wide big_tables)
+  vk_tests=(vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom double copysign slices mulhi std_array bool_to_float static_closure vulkan_slab calculate_offset usm_align slab_inner slab_wide big_tables wgs_share wgs_storage_class wgs_disjoint wgs_fnptr wgs_thread)
   prebuild vkbuild vk_ vecadd
   no_runtime "$out/vk_vecadd" "Vulkan runtime" || prebuild vkbuild vk_ "${vk_tests[@]}" trap_div
   for t in "${vk_tests[@]}"; do
