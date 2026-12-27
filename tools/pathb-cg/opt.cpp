@@ -3387,6 +3387,76 @@ static bool has_loops(const Fn &f) {
   return false;
 }
 
+// An extension of a byte or a half whose readers look at no more bits than it keeps is its operand: in C's arithmetic of narrow types,
+// (int16_t)((int16_t)(a + b) + c) has one extension more than it needs, which is two instructions of each in a loop of vectors.
+// How many low bits of each temporary are read: it only grows, so phis in a circle settle.
+static bool lowbits(Fn &f) {
+  std::vector<uint8_t> need(f.tmp.size(), 0);
+  bool ch = false;
+  auto want = [&](Ref r, int n) {
+    if (r > 0 && need[r] < n) need[r] = (uint8_t)n, ch = true;
+  };
+  auto width = [](const Ins &i) { return i.size * 8; };
+  do {
+    ch = false;
+    for (size_t k = f.order.size(); k-- > 0;) {
+      Blk &b = f.blk[f.order[k]];
+      want(b.jarg, 64);
+      for (size_t j = b.ins.size(); j-- > 0;) {
+        const Ins &i = b.ins[j];
+        if (i.op == Nop) continue;
+        const int d = i.to > 0 ? need[i.to] : 64;
+        switch (i.op) {
+          case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor: case Copy: want(i.a, d), want(i.b, d); break;
+          case Shl: want(i.a, d), want(i.b, 64); break;
+          case Ext: want(i.a, std::min(d, width(i))); break;
+          case Store: want(i.a, width(i)), want(i.b, 64); break;
+          case Select: want(i.a, d), want(i.b, d), want(i.aux, 64); break;
+          case Call: {
+            const CallInfo &c = f.calls[i.aux];
+            want(i.a, 64), want(c.env, 64);
+            for (const Arg &x : c.args) want(x.r, 64);
+            break;
+          }
+          case Maskstore: want(i.a, 64), want(i.b, 64), want(i.aux, 64); break;
+          default: want(i.a, 64), want(i.b, 64); break;
+        }
+      }
+      for (const Phi &p : b.phi)
+        for (Ref r : p.arg) want(r, need[p.to]);
+    }
+  } while (ch);
+  std::vector<Ref> same(f.tmp.size(), 0);
+  bool any = false;
+  for (int32_t bi : f.order)
+    for (Ins &i : f.blk[bi].ins)
+      if (i.op == Ext && i.size <= 2 && i.to > 0 && i.a > 0 && need[i.to] && need[i.to] <= width(i) && f.tmp[i.a].cls == i.cls) {
+        same[i.to] = i.a;
+        i = Ins();
+        any = true;
+      }
+  if (!any) return false;
+  auto to = [&](Ref &r) {
+    while (r > 0 && (size_t)r < same.size() && same[r]) r = same[r];
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    for (Phi &p : b.phi)
+      for (Ref &r : p.arg) to(r);
+    for (Ins &i : b.ins) {
+      if (i.op == Nop) continue;
+      to(i.a), to(i.b);
+      if (i.op == Select || i.op == Maskstore) to(i.aux);
+      if (i.op == Call) {
+        to(f.calls[i.aux].env);
+        for (Arg &x : f.calls[i.aux].args) to(x.r);
+      }
+    }
+    to(b.jarg);
+  }
+  return true;
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -3406,6 +3476,15 @@ void optimize(Module &m, Fn &f) {
     o.gvn();
     o.unread();
     o.overwritten();
+    if (o.changed) {
+      prune_edges(f);
+      repair(f);
+    }
+  }
+  if (lowbits(f)) {
+    repair(f);
+    Opt o(f, opt.ptr(), &m);
+    o.gvn();
     if (o.changed) {
       prune_edges(f);
       repair(f);

@@ -348,6 +348,22 @@ vectors of 64 bytes:
 
 `deband` and `rotate` read computed places. gcc has gathers for those, and `tools/qbe-as` has no VSIB addresses yet. Their loops also have a second exit, the check of a variable shift.
 
+Measured again on 2026-12-27 on another machine (a 2.1 GHz Xeon with AVX-512, one thread, best of 1.2 s), after two changes. `lowbits`
+(`opt.cpp`) takes away an extension of a byte or half that only extensions and stores as narrow look behind, which C's arithmetic on
+`int16_t` leaves after each operation. And `vision_host.py`'s programs leave their intrinsics out for nfcc, which makes a call of
+each one ([pathb-vectors.md](pathb-vectors.md)):
+
+| filter | before | now | gcc `-march=native` | gcc `-mavx2` |
+|---|---|---|---|---|
+| `boxblur=2` | 276 | 1.37 | 1.54 | 2.07 |
+| `sobel` | 2.6 | 1.7 | 1.0 | 1.2 |
+| `pp7=8` | 33 | 22 | 11 | 15 |
+| `dilation` | 0.17 | 0.17 | 0.15 | 0.16 |
+| `rotate=.1` | 28 | 28 | 3.6 | 5.8 |
+| `deband` | 26 | 25 | 2.2 | 3.1 |
+
+The last two read computed places in loops that stay scalar.
+
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
 constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
 of the addresses chooses between the vectors and the scalar code. There has to be an operation: a mere copy would wait for the smaller

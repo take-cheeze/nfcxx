@@ -486,6 +486,51 @@ if "$cg" -o "$work/rotuse.s" "$work/rotuse.il" && cc -o "$work/rotuse" "$work/ro
   echo "ok a loop's test that is read behind it"
 else echo "FAIL a loop's test that is read behind it"; fail=1; fi
 
+# extensions of a half or a byte that only an extension, or a store of as few bytes, looks behind (lowbits, opt.cpp) go; the others stay
+cat > "$work/lowbits.il" <<'EOF'
+export function w $sums(w %a, w %b, w %c) {
+@start
+	%t =w add %a, %b
+	%x =w extsh %t
+	%u =w add %x, %c
+	%y =w extsh %u
+	ret %y
+}
+export function w $kept(w %a, w %b) {
+@start
+	%t =w add %a, %b
+	%x =w extsb %t
+	%y =w sar %x, 1
+	ret %y
+}
+export function w $mixed(w %a, w %b, l %p) {
+@start
+	%t =w add %a, %b
+	%x =w extub %t
+	%u =w mul %x, 3
+	storeb %u, %p
+	%v =w extsh %u
+	ret %v
+}
+EOF
+cat > "$work/lowbits.c" <<'EOF'
+int sums(int, int, int), kept(int, int), mixed(int, int, unsigned char *);
+int main(void) {
+  for (int a = -70000; a < 70000; a += 331)
+    for (int b = -700; b < 70000; b += 977) {
+      unsigned char p;
+      if (sums(a, b, 40000) != (short)((short)(a + b) + 40000)) return 1;
+      if (kept(a, b) != (signed char)(a + b) >> 1) return 2;
+      if (mixed(a, b, &p) != (short)((unsigned char)(a + b) * 3) || p != (unsigned char)((unsigned char)(a + b) * 3)) return 3;
+    }
+  return 0;
+}
+EOF
+if "$cg" -o "$work/lowbits.s" "$work/lowbits.il" && cc -o "$work/lowbits" "$work/lowbits.c" "$work/lowbits.s" && "$work/lowbits" &&
+   [ "$(awk '/^sums:/ { f = 1 } /^kept:/ { f = 0 } f && /movs[wb]l|movswq/ { n++ } END { print n + 0 }' "$work/lowbits.s")" = 1 ]; then
+  echo "ok extensions that nothing looks behind"
+else echo "FAIL extensions that nothing looks behind"; fail=1; awk '/^sums:/,/ret/' "$work/lowbits.s"; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"

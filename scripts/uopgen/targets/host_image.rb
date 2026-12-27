@@ -1625,6 +1625,15 @@ module UopGen
       #include <omp.h>
       #endif
 
+      // nfcc and nfcxx (EDG) make a call of each intrinsic, which gcc compiled: the loops in C, which they make vectors of
+      // themselves, are far faster (a 5x5 box blur was 200 times). So the intrinsics below are left out for them
+      #ifdef __EDG__
+      #undef __SSE2__
+      #undef __AVX2__
+      #undef __AVX512BW__
+      #undef __AVX512VBMI__
+      #endif
+
       // Pixel i of a plane. As 4 bytes at once, since there are vector instructions that read 32 bits at any places, but none for 8
       #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
       typedef uint32_t __attribute__((aligned(1), may_alias)) image_any32;
