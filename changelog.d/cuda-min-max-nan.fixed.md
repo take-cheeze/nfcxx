@@ -1,0 +1,1 @@
+- CUDA: `min` and `max` of two floats give the other operand when one is NaN, as `fminf` and `fmaxf` do.
