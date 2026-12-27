@@ -44,11 +44,15 @@ module Nfld
       @start = MachPiece.new(nil, nil, 0, 0, 1) # the output's first byte
       @start.addr = @base
       @thread_start = 0
+      @island_of = {}   # a piece of code -> the island after it
+      @islands = []     # Island
+      @sought = {}      # a file's path -> whether it is there
     end
 
     def link
       read_inputs
       resolve
+      pass_on
       linker_names
       check_undefined
       settle
@@ -58,9 +62,12 @@ module Nfld
       assign
       scan
       synthesize
+      order unless @o.order_file.nil?
       layout
+      place_islands
       check
       write
+      write_dependencies unless @o.dependencies.nil?
     end
 
     def error(text)
@@ -73,6 +80,7 @@ module Nfld
     end
 
     def warn(text)
+      return error(text) if @o.fatal
       $stderr.puts "nfld: warning: #{text}" if @o.warn
     end
 
@@ -94,7 +102,8 @@ module Nfld
         read_file(path, how, true)
       end
       if !@o.loader.nil?
-        file = MachDylib.new(@o.loader)
+        file = MachDylib.new(@o.loader, @o.platform)
+        raise Error, "cannot open #{@o.loader}" unless there?(@o.loader)
         data = File.binread(@o.loader)
         base, size = Nfld.mach_slice(@o.loader, data)
         file.read_binary(data, base, size)
@@ -102,6 +111,7 @@ module Nfld
         @libraries << file
       end
       @o.forced.each { |n| want(global(n), nil, false) }
+      @o.reexported&.each_exact { |n| want(global(n), nil, false) }
       want(global(@o.entry), nil, false) if @program
       @o.aliases.each do |from, to|
         if from == :lookup then global(to).flat = true
@@ -121,14 +131,20 @@ module Nfld
       dirs = @o.paths.map { |d| in_sdk(d) }
       dirs += [in_sdk("/usr/lib"), in_sdk("/usr/local/lib")] if @o.standard_paths
       exact = name.end_with?(".o") || name.end_with?(".dylib") || name.end_with?(".a")
-      dirs.each do |d|
-        (exact ? [name] : ["lib#{name}.tbd", "lib#{name}.dylib", "lib#{name}.a"]).each do |f|
-          path = File.join(d, f)
-          return path if File.file?(path)
+      forms = exact ? [[name]] : [["lib#{name}.tbd", "lib#{name}.dylib", "lib#{name}.a"]]
+      forms = [forms[0].first(2), forms[0].last(1)] if !exact && @o.dylibs_first
+      forms.each do |files|
+        dirs.each do |d|
+          files.each do |f|
+            path = File.join(d, f)
+            return path if there?(path)
+          end
         end
       end
       nil
     end
+
+    def there?(path) = @sought[path] = File.file?(path)
 
     def find_framework(name)
       dirs = @o.framework_paths.map { |d| in_sdk(d) }
@@ -136,14 +152,14 @@ module Nfld
       dirs.each do |d|
         [".tbd", ""].each do |suffix|
           path = File.join(d, "#{name}.framework", name + suffix)
-          return path if File.file?(path)
+          return path if there?(path)
         end
       end
       nil
     end
 
     def read_file(path, how, explicit)
-      raise Error, "cannot open #{path}" unless File.file?(path)
+      raise Error, "cannot open #{path}" unless there?(path)
       real = File.realpath(path)
       if @known.key?(real)
         before = @known[real]
@@ -153,7 +169,7 @@ module Nfld
       end
       puts path if @o.trace
       if path.end_with?(".tbd")
-        file = MachDylib.new(path)
+        file = MachDylib.new(path, @o.platform)
         file.read_stub(File.binread(path))
         @known[real] = add_dylib(file, how, explicit)
         return file
@@ -169,7 +185,7 @@ module Nfld
         load_all(archive, how == :force || @o.all_load) if how == :force || @o.all_load || @o.objc
         archive
       elsif size >= 16 && data.byteslice(base, 4) == "\xcf\xfa\xed\xfe".b && data.byteslice(base + 12, 4).unpack1("V") != 1
-        file = MachDylib.new(path)
+        file = MachDylib.new(path, @o.platform)
         file.read_binary(data, base, size)
         @known[real] = add_dylib(file, how, explicit)
       else
@@ -214,12 +230,12 @@ module Nfld
     def passed_on(file, name)
       name = name.sub(/\A@(loader_path|executable_path|rpath)/) { File.dirname(file.path) }
       stub = name.sub(/\.dylib\z/, "") + ".tbd"
-      path = [in_sdk(stub), in_sdk(name)].find { |f| File.file?(f) }
+      path = [in_sdk(stub), in_sdk(name)].find { |f| there?(f) }
       if path.nil?
         warn("#{file.path} re-exports #{name}, which is not here")
         return nil
       end
-      other = MachDylib.new(path)
+      other = MachDylib.new(path, @o.platform)
       if path.end_with?(".tbd") then other.read_stub(File.binread(path))
       else
         data = File.binread(path)
@@ -232,6 +248,9 @@ module Nfld
     def add_object(obj, hidden)
       puts obj.name if @o.trace && obj.archive_member
       obj.read
+      unless obj.platforms.empty? || obj.platforms.include?(@o.platform)
+        raise Unsupported, "#{obj.name}: an object for #{PLATFORM_ROWS[obj.platforms[0]]&.at(1) || "platform #{obj.platforms[0]}"}, not #{PLATFORM_ROWS[@o.platform][1]}"
+      end
       @objects << obj
       obj.each_symbol do |i, type, number, desc, value|
         name = obj.symbol_name(i)
@@ -357,10 +376,50 @@ module Nfld
         next if at.nil?
         obj = lib.member(at)
         next if obj.nil?
+        puts "#{s.name} forced load of #{obj.name}" if @o.why_load
         add_object(obj, lib.hidden)
         return if s.kind != 0
       end
       want(global("_objc_msgSend"), s.user, false) if s.name.start_with?("_objc_msgSend$") # (the call of a method: its stub is the linker's)
+    end
+
+    # What the output gives of its libraries as its own: whole ones (-sub_library), and names (-reexported_symbols_list, -alias)
+    def pass_on
+      @o.sub_libraries.each do |name|
+        file = @dylibs.find { |f| File.basename(f.name)[/\A[^.]+/] == name }
+        raise Error, "-sub_library #{name}: no such library in the link" if file.nil?
+        file.how = :reexport
+      end
+      @passed = []
+      list = @o.reexported
+      @globals.each_value { |s| @passed << s if s.kind == 1 && list.match?(s.name) } unless list.nil?
+      return if @program
+      @o.aliases.each do |from, to|
+        of = from == :lookup ? nil : @globals[from]
+        next if of.nil? || of.kind != 1
+        s = MachSymbol.new(to)
+        s.kind = 1
+        s.dylib = of.dylib
+        s.original = of.name
+        @passed << s
+      end
+    ensure
+      @passed.each { |s| s.reexported = true }
+    end
+
+    # -alias: another name of a definition
+    def name_aliases
+      @o.aliases.each do |from, to|
+        next if from == :lookup
+        of = @globals[from]
+        next if of.kind < 3
+        s = global(to)
+        s.kind = 4
+        s.piece = of.piece
+        s.value = of.value
+        s.obj = of.obj
+        s.hidden = false
+      end
     end
 
     # The names that the linker defines
@@ -373,17 +432,7 @@ module Nfld
         s.piece = @start
         s.hidden = name != "__mh_execute_header"
       end
-      @o.aliases.each do |from, to|
-        next if from == :lookup
-        of = @globals[from]
-        next if of.kind < 3
-        s = global(to)
-        s.kind = 4
-        s.piece = of.piece
-        s.value = of.value
-        s.obj = of.obj
-        s.hidden = false
-      end
+      name_aliases
       @globals.each_value do |s|
         next if s.kind != 0
         text = s.name
@@ -422,6 +471,7 @@ module Nfld
           s.dylib.strong = true unless s.weak_ref
         end
         next if s.kind < 2
+        error("#{s.name}: a weak definition that others see (-no_weak_exports)") if @o.no_weak_exports && s.kind == 3 && !s.hidden
         s.hidden = true if (!list.nil? && !list.match?(s.name) && s.name != "__mh_execute_header") || (!hide.nil? && hide.match?(s.name))
       end
       @dylibs.select! { |f| f.used || f.how == :needed || f.how == :reexport || (f.explicit && !@o.dead_dylibs) || f.name == "/usr/lib/libSystem.B.dylib" }
@@ -530,8 +580,15 @@ module Nfld
     # ---- the output sections
 
     def output(segment, name, flags)
-      name = RENAMED["#{segment},#{name}"] || name
-      segment = "__DATA_CONST" if segment == "__DATA" && CONSTANT.key?(name)
+      renamed = @o.renames["#{segment},#{name}"]
+      if renamed.nil?
+        name = RENAMED["#{segment},#{name}"] || name
+        segment = "__DATA_CONST" if segment == "__DATA" && @o.data_const && CONSTANT.key?(name)
+      end
+      from = segment
+      segment, name = renamed unless renamed.nil?
+      segment = @o.segment_renames[segment] || segment
+      raise Unsupported, "a section renamed from #{from} to #{segment}" if (from == "__TEXT") != (segment == "__TEXT")
       key = "#{segment},#{name}"
       out = @by_name[key]
       if out.nil?
@@ -566,6 +623,9 @@ module Nfld
     end
 
     def assign
+      unless @o.init.nil?
+        own("__DATA", "__mod_init_func", 9, 8, 8).rels = [0, 0x30, @globals[@o.init], 0, nil]
+      end
       @objects.each do |obj|
         obj.sections.each do |s|
           next if s.pieces.empty? || s.pieces.none?(&:live)
@@ -580,7 +640,7 @@ module Nfld
         s.value = 0
       end
       @o.sections.each do |segment, name, path|
-        raise Error, "cannot open #{path}" unless File.file?(path)
+        raise Error, "cannot open #{path}" unless there?(path)
         data = File.binread(path)
         own(segment, name, 0, data.bytesize, 1, data)
       end
@@ -590,7 +650,8 @@ module Nfld
     # ---- what the relocations need
 
     # Whether dyld decides what the name is: a library's, or a weak definition that other images can have too
-    def bound?(s) = s.kind < 2 || (s.kind == 3 && !s.hidden)
+    # (-interposable, -flat_namespace: or any that the others see)
+    def bound?(s) = s.kind < 2 || (!s.hidden && (s.kind == 3 || @o.interposable || @o.flat) && !s.piece.equal?(@start))
 
     def need_got(s)
       return if s.got >= 0
@@ -696,6 +757,122 @@ module Nfld
       @unwind_piece = own("__TEXT", "__unwind_info", 0, 0, 4) if @unwound
     end
 
+    # -order_file: the pieces with the names that it has come first in their sections, in its order. A line: [arm64:][file.o:]name
+    def order
+      raise Error, "cannot open #{@o.order_file}" unless there?(@o.order_file)
+      wanted = {} # a name -> [its file or nil, its line] each
+      File.read(@o.order_file).split("\n").each_with_index do |line, i|
+        line = line.sub(/\s#.*/, "").strip
+        next if line.empty? || line.start_with?("#", "\"") # (strings are in no order that one can ask for)
+        arch, rest = line.split(":", 2)
+        unless rest.nil? || !%w[arm64 arm64e x86_64 x86_64h i386 armv7 armv7s].include?(arch)
+          next if arch != "arm64"
+          line = rest
+        end
+        file = line[/\A[^:\s]+\.o(?=:)/]
+        line = line[file.size + 1..] unless file.nil?
+        (wanted[line] ||= []) << [file, i]
+      end
+      ranks = {}
+      @objects.each do |obj|
+        short = File.basename(obj.name).delete_suffix(")").split("(").last
+        obj.symbols.each do |s|
+          next if s.nil? || s.name.nil? || s.piece.nil? || !s.obj.equal?(obj) || !wanted.key?(s.name)
+          line = wanted[s.name].find { |file, _| file.nil? || file == short }
+          next if line.nil?
+          piece = home(s)
+          ranks[piece] = line[1] if !ranks.key?(piece) || line[1] < ranks[piece]
+        end
+      end
+      return if ranks.empty?
+      @sections.each do |out|
+        first, rest = out.pieces.partition { |piece| ranks.key?(piece) }
+        out.pieces = first.sort_by { |piece| ranks[piece] } + rest unless first.empty?
+      end
+    end
+
+    # ---- branches of more than 128 MB: they go to an island, code of nfld's own after each 64 MB
+
+    class Island
+      attr_reader :piece, :entries, :places
+
+      def initialize(piece)
+        @piece = piece
+        @entries = [] # [symbol, addend] each, of 12 bytes
+        @places = {}  # an entry -> its number
+      end
+    end
+
+    REACH = 0x8000000
+    ISLAND_EVERY = 0x4000000
+
+    # What is in an island depends on the addresses, and these on the islands' sizes: again until no island grows.
+    def place_islands
+      loop do
+        code = @sections.select { |out| out.segment == "__TEXT" && out.flags & 0x80000400 != 0 && out.size > 0 }
+        return if code.empty? || code.map { |out| out.addr + out.size }.max - code.map(&:addr).min < REACH
+        grown = false
+        code.each { |out| out.pieces.dup.each { |piece| grown = true if !piece.rels.nil? && far_branches(piece) } }
+        return unless grown
+        layout
+      end
+    end
+
+    def far_branches(piece)
+      rels = piece.rels
+      grown = false
+      i = 0
+      while i < rels.size
+        if rels[i + 1] & 15 == 2
+          v = target(rels[i + 2]) + rels[i + 3] - piece.addr - rels[i]
+          if v < -REACH || v >= REACH
+            island = island_after(piece)
+            key = [rels[i + 2], rels[i + 3]]
+            unless island.places.key?(key)
+              island.places[key] = island.entries.size
+              island.entries << key
+              island.piece.size = 12 * island.entries.size
+              grown = true
+            end
+          end
+        end
+        i += 5
+      end
+      grown
+    end
+
+    def island_after(piece)
+      found = @island_of[piece]
+      return found unless found.nil?
+      pieces = []
+      waiting = []
+      room = 0
+      out = piece.out
+      out.pieces.each do |code|
+        pieces << code
+        waiting << code
+        room += code.size
+        next if room < ISLAND_EVERY
+        pieces << put_island(out, waiting)
+        waiting = []
+        room = 0
+      end
+      pieces << put_island(out, waiting) unless waiting.empty?
+      out.pieces = pieces
+      @island_of[piece]
+    end
+
+    def put_island(out, pieces)
+      piece = MachPiece.new(nil, nil, 0, 0, 4)
+      piece.out = out
+      made = Island.new(piece)
+      @islands << made
+      pieces.each { |code| @island_of[code] = made }
+      piece
+    end
+
+    def target(s) = s.objc_stub >= 0 ? @objc_piece.addr + 32 * s.objc_stub : s.stub >= 0 ? @stub_piece.addr + 12 * s.stub : address(s)
+
     # ---- addresses
 
     def layout
@@ -706,6 +883,7 @@ module Nfld
       names.each do |name|
         segment = MachSegment.new(name, name == "__TEXT" ? 5 : 3, name == "__DATA_CONST" ? 0x10 : 0)
         segment.sections = @sections.select { |out| out.segment == name }
+        segment.most, segment.prot = @o.segprots[name] if @o.segprots.key?(name)
         @segments << segment unless segment.sections.empty? && name != "__TEXT"
       end
       @linkedit = MachSegment.new("__LINKEDIT", 1)
@@ -732,6 +910,7 @@ module Nfld
         break if segment.equal?(@linkedit)
         at = 0
         at = 32 + load_commands.bytesize + [@o.headerpad, @o.max_names ? 1024 * @dylibs.size : 0].max if segment.name == "__TEXT"
+        at = Nfld.align(at, MACH_PAGE) if @o.encrypted && segment.name == "__TEXT" # (the commands are not encrypted)
         filled = at
         segment.sections.each do |out|
           at = Nfld.align(at, out.align)
@@ -793,17 +972,29 @@ module Nfld
       heads = header
       @out[0, heads.bytesize] = heads
       @out << tail
-      if @o.uuid # (a hash of the rest: the same inputs have the same one)
-        id = Digest::SHA256.digest(@out).byteslice(0, 16)
+      @pages = (0...(@out.bytesize + 4095) / 4096).map { |i| page_hash(i) }
+      if @o.uuid # (a hash of the pages' hashes: the same inputs have the same one)
+        id = Digest::SHA256.digest(@pages.join).byteslice(0, 16)
         id.setbyte(6, id.getbyte(6) & 15 | 0x40)
         id.setbyte(8, id.getbyte(8) & 63 | 0x80)
         @out[@id_at, 16] = id
+        [@id_at / 4096, (@id_at + 15) / 4096].uniq.each { |i| @pages[i] = page_hash(i) }
       end
       @out << signature unless @signature.nil?
       File.delete(@o.out) if File.file?(@o.out) || File.symlink?(@o.out) # (the kernel remembers a file's signature)
       File.binwrite(@o.out, @out)
       File.chmod(0o755, @o.out) if File.file?(@o.out)
       write_map unless @o.map.nil?
+    end
+
+    # -dependency_info, which Xcode reads: this linker's name, the files that were read, those that were looked for, and the output
+    def write_dependencies
+      read, absent = @sought.keys.sort.partition { |path| @sought[path] }
+      text = "\0nfld\0".b
+      read.each { |path| text << "\x10" << path.b << "\0" }
+      absent.each { |path| text << "\x11" << path.b << "\0" }
+      text << "\x40" << @o.out.b << "\0"
+      File.binwrite(@o.dependencies, text)
     end
 
     def put32(at, v)
@@ -839,9 +1030,12 @@ module Nfld
       case type & 15
       when 0 then apply_pointer(piece, at, place, type >> 4, s, addend, from)
       when 2 # BRANCH26
-        to = s.objc_stub >= 0 ? @objc_piece.addr + 32 * s.objc_stub : s.stub >= 0 ? @stub_piece.addr + 12 * s.stub : address(s)
-        v = to + addend - place
-        raise Unsupported, "#{where(piece)}: a branch of more than 128 MB" if v < -0x8000000 || v >= 0x8000000
+        v = target(s) + addend - place
+        if v < -REACH || v >= REACH
+          island = @island_of[piece]
+          raise Unsupported, "#{where(piece)}: a branch of more than 128 MB" if island.nil? # (one from outside of __TEXT)
+          v = island.piece.addr + 12 * island.places[[s, addend]] - place
+        end
         put32(at, word(at) & 0xfc000000 | v >> 2 & 0x3ffffff)
       when 3 then put_page(at, place, address(s) + addend) # PAGE21
       when 4 then put_low(piece, at, address(s) + addend, s) # PAGEOFF12
@@ -939,6 +1133,16 @@ module Nfld
         load(at + 8, place + 8, 16, got_slot(@globals["_objc_msgSend"]))
         put32(at + 16, 0xd61f0200)
         3.times { |k| put32(at + 20 + 4 * k, 0xd4200020) }
+      end
+      @islands.each do |island| # adrp x16, page; add x16, x16, #low; br x16
+        island.entries.each_with_index do |(s, addend), i|
+          place = island.piece.addr + 12 * i
+          at = position(island.piece) + 12 * i
+          to = target(s) + addend
+          put32(at, Nfld.adrp(16, to, place))
+          put32(at + 4, 0x91000210 | (to & 0xfff) << 10)
+          put32(at + 8, 0xd61f0200)
+        end
       end
       write_eh_frame unless @eh_piece.nil?
       return if @unwind_piece.nil?
@@ -1074,7 +1278,10 @@ module Nfld
       names = "\0".b
       entries = "".b
       @imports.each do |s, addend|
-        ordinal = s.kind >= 2 || (s.kind == 1 && s.weak_import) ? WEAK_LOOKUP : s.kind == 0 || s.flat ? FLAT_LOOKUP : s.dylib.ordinal
+        ordinal = if s.kind == 3 || (s.kind == 1 && s.weak_import) then WEAK_LOOKUP
+                  elsif s.kind == 0 || s.flat || @o.flat then FLAT_LOOKUP
+                  else s.kind == 1 ? s.dylib.ordinal : 0 # (this image)
+                  end
         raise Unsupported, "more than 8 MB of imported names" if names.bytesize >= 1 << 23
         entries << [ordinal | (s.weak_ref && s.kind < 2 ? 0x100 : 0) | names.bytesize << 9].pack("V")
         entries << [addend].pack("l<") if @wide_addends
@@ -1120,9 +1327,10 @@ module Nfld
 
     def exports_trie
       @exported = @globals.values.select { |s| s.kind >= 2 && !s.hidden && (s.piece.nil? || !home(s).out.nil? || s.piece.equal?(@start)) }.sort_by(&:name)
-      return "".b if @exported.empty?
+      all = @passed.empty? ? @exported : (@exported + @passed).sort_by(&:name)
+      return "".b if all.empty?
       nodes = []
-      trie(@exported, 0, @exported.size, 0, nodes)
+      trie(all, 0, all.size, 0, nodes)
       loop do # (a node's size depends on where the others are)
         at = 0
         moved = false
@@ -1143,8 +1351,14 @@ module Nfld
       if list[low].name.bytesize == depth
         s = list[low]
         node.value = "".b
-        Nfld.put_uleb(node.value, (s.kind == 3 ? 4 : 0) | (s.piece.nil? ? 2 : s.tlv ? 1 : 0))
-        Nfld.put_uleb(node.value, s.piece.nil? ? s.value : address(s) - @base)
+        if s.reexported
+          Nfld.put_uleb(node.value, 8)
+          Nfld.put_uleb(node.value, s.dylib.ordinal)
+          node.value << (s.original || "").b << "\0"
+        else
+          Nfld.put_uleb(node.value, (s.kind == 3 ? 4 : 0) | (s.piece.nil? ? 2 : s.tlv ? 1 : 0))
+          Nfld.put_uleb(node.value, s.piece.nil? ? s.value : address(s) - @base)
+        end
         low += 1
       end
       while low < high
@@ -1196,27 +1410,31 @@ module Nfld
 
     def placed?(s) = s.piece.nil? || !home(s).out.nil?
 
+    # -non_global_symbols_strip_list, -non_global_symbols_no_strip_list: a name that only the output has, and not in its table
+    def left_out?(name) = (!@o.local_strip.nil? && @o.local_strip.match?(name)) || (!@o.local_keep.nil? && !@o.local_keep.match?(name))
+
     def symbol_table
       @strtab = " \0".b
       @string_at = {}
       @rows = "".b
       @count = 0
-      @objects.each { |obj| debug_map(obj) unless obj.debug["__debug_info"].nil? } if @o.strip == 0
+      @objects.each { |obj| obj.debug["__debug_info"].nil? ? old_debug_map(obj) : debug_map(obj) } if @o.strip == 0
       if @o.strip < 2
         @objects.each do |obj|
           obj.symbols.each do |s|
             next if s.nil? || s.name.nil? || s.name.empty? || s.name.start_with?("l", "L") || !s.obj.equal?(obj) || @globals[s.name].equal?(s) || !s.piece&.twin.nil? || !placed?(s)
+            next if left_out?(s.name)
             add_symbol(s, 0x0e, 0)
           end
         end
-        @globals.each_value { |s| add_symbol(s, 0x1e, s.kind == 3 ? 0x80 : 0) if s.kind >= 2 && s.hidden && placed?(s) && !s.name.start_with?("l", "L") && (!s.piece.equal?(@start)) }
+        @globals.each_value { |s| add_symbol(s, 0x1e, s.kind == 3 ? 0x80 : 0) if s.kind >= 2 && s.hidden && placed?(s) && !left_out?(s.name) && !s.name.start_with?("l", "L") && (!s.piece.equal?(@start)) }
       end
       @locals = @count
       @exported.each { |s| add_symbol(s, 0x0f, (s.kind == 3 ? 0x80 : 0) | (s.name == "__mh_execute_header" ? 0x10 : 0)) }
       @defined_count = @count - @locals
       undefined = @globals.values.select { |s| s.kind < 2 && (s.got >= 0 || !s.import.nil?) }.sort_by(&:name)
       undefined.each do |s|
-        ordinal = s.kind == 0 || s.flat ? FLAT_LOOKUP : s.dylib.ordinal
+        ordinal = @o.flat ? 0 : s.kind == 0 || s.flat ? FLAT_LOOKUP : s.dylib.ordinal
         s.index = @count
         row(add_string(s.name), 1, 0, ordinal << 8 | (s.weak_ref ? 0x40 : 0) | (s.weak_import ? 0x80 : 0), 0)
       end
@@ -1273,6 +1491,33 @@ module Nfld
         end
       end
       row(EMPTY, 0x64, 1, 0, 0)
+    end
+
+    # The entries that an object file of several (-r) has already, with the new addresses, without those of what is dropped
+    def old_debug_map(obj)
+      gone = false
+      obj.each_stab do |text, type, number, desc, value|
+        case type
+        when 0x2e, 0x24, 0x4e, 0x26
+          to = value
+          if type == 0x24 && text.empty? then next if gone # (the function's size)
+          else
+            section = obj.sections[number - 1]
+            next if number == 0 || section.nil? || section.pieces.empty?
+            piece = section.piece_at(value - section.addr)
+            off = piece.out.nil?
+            gone = off if type != 0x26
+            next if off
+            to = piece.addr + value - section.addr - piece.from
+            number = piece.out.index
+          end
+          row(text.empty? ? EMPTY : add_string(text), type, number, desc, to)
+        when 0x20
+          s = @globals[text]
+          row(add_string(text), type, 0, desc, 0) if !s.nil? && s.obj.equal?(obj) && s.kind >= 2
+        else row(text.empty? ? EMPTY : add_string(text), type, number, desc, value)
+        end
+      end
     end
 
     # The source file's name and directory, which the first entry of .debug_info has
@@ -1348,7 +1593,7 @@ module Nfld
     # The symbols of the stubs and of the GOT, for tools
     def indirect_symbols
       @by_name["__TEXT,__stubs"].reserved2 = 12 unless @stubs.empty?
-      @by_name["__DATA_CONST,__got"].reserved1 = @stubs.size unless @got.empty?
+      @got_piece.out.reserved1 = @stubs.size unless @got.empty?
       (@stubs + @got).map { |s| s.name.nil? || (s.kind >= 2 && s.hidden) || s.piece.equal?(@start) ? 0x80000000 : s.index }.pack("V*")
     end
 
@@ -1358,6 +1603,7 @@ module Nfld
       commands = load_commands
       flags = 0x200085 # (MH_NOUNDEFS, MH_DYLDLINK, MH_TWOLEVEL, MH_PIE)
       flags &= ~0x200000 unless @program
+      flags &= ~0x81 if @o.flat
       flags &= ~1 if @globals.each_value.any? { |s| s.kind == 0 && s.flat && !s.import.nil? }
       flags |= 0x8000 if @exported.any? { |s| s.kind == 3 }
       flags |= 0x10000 if @imports.any? { |s, _| s.kind == 3 || (s.kind == 1 && s.weak_import) }
@@ -1381,7 +1627,7 @@ module Nfld
         @commands += 1
       end
       @segments.each do |s|
-        body = [s.name, s.addr, s.size, s.pos, s.filesize, s.prot, s.prot, s.sections.size, s.flags].pack("a16Q<Q<Q<Q<VVVV")
+        body = [s.name, s.addr, s.size, s.pos, s.filesize, s.most, s.prot, s.sections.size, s.flags].pack("a16Q<Q<Q<Q<VVVV")
         s.sections.each do |c|
           align = 0
           align += 1 while 1 << align < c.align
@@ -1404,12 +1650,15 @@ module Nfld
         @id_at = 32 + out.bytesize + 8
         add.(0x1b, "\0".b * 16)
       end
-      add.(0x32, [1, @o.min_os, @o.sdk, 0].pack("VVVV"))
+      add.(0x32, [@o.platform, @o.min_os, @o.sdk, 0].pack("VVVV"))
+      add.(0x2c, [MACH_PAGE, @segments.find { |s| s.name == "__TEXT" }.filesize - MACH_PAGE, 0, 0].pack("V4")) if @o.encrypted
+      add.(0x12, [12].pack("V") + @o.umbrella.b + "\0") unless @o.umbrella.nil?
+      @o.clients.each { |name| add.(0x14, [12].pack("V") + name.b + "\0") }
       add.(0x2a, [0].pack("Q<"))
       add.(0x80000028, [@program && !@parts.nil? ? address(@globals[@o.entry]) - @base : 0, @o.stack_size].pack("Q<Q<")) if @program
       @dylibs.each do |f|
         weak = f.how == :weak || (f.used && !f.strong)
-        add.(f.how == :reexport ? 0x8000001f : weak ? 0x80000018 : 0xc, [24, 2, f.current, f.compatibility].pack("VVVV") + f.name.b + "\0")
+        add.(f.how == :reexport ? 0x8000001f : f.how == :upward ? 0x80000023 : weak ? 0x80000018 : 0xc, [24, 2, f.current, f.compatibility].pack("VVVV") + f.name.b + "\0")
       end
       @o.rpaths.uniq.each { |path| add.(0x8000001c, [12].pack("V") + path.b + "\0") }
       add.(0x26, parts[:functions].pack("VV")) if @o.function_starts
@@ -1419,6 +1668,8 @@ module Nfld
     end
 
     # ---- the ad-hoc signature: a hash of each 4096 bytes of the file
+
+    def page_hash(i) = Digest::SHA256.digest(@out.byteslice(4096 * i, 4096))
 
     def signature_size(limit) = Nfld.align(20 + 88 + identifier.bytesize + 1 + 32 * ((limit + 4095) / 4096), 16)
 
@@ -1434,7 +1685,7 @@ module Nfld
       out << [0xfade0c02, length, 0x20400, 0x20002, hashes, 88, 0, slots, limit, 32, 2, 0, 12, 0, 0, 0, 0, 0, text.pos, text.filesize, @program ? 1 : 0]
              .pack("N9C4N4Q>Q>Q>Q>")
       out << identifier << "\0"
-      slots.times { |i| out << Digest::SHA256.digest(@out.byteslice(4096 * i, 4096)) }
+      @pages.each { |hash| out << hash }
       out << "\0".b * (@signature[1] - out.bytesize)
     end
 

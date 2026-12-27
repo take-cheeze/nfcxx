@@ -233,6 +233,25 @@ clang -g -O0 -c dbg.c && clang "${nfld[@]}" -o dbg dbg.o && ./dbg && dsymutil db
 says "functions in the debug information" "add_numbers main quiet" sh -c "dwarfdump --debug-info dbg.dSYM | awk '/TAG_subprogram/ { f = 1 } f && /AT_name/ { gsub(/[(\")]/, \"\", \$2); print \$2; f = 0 }' | sort | tr '\n' ' ' | sed 's/ \$//'"
 says "a line" "quiet (in dbg) (dbg.c:6)" sh -c 'atos -o dbg.dSYM/Contents/Resources/DWARF/dbg $(nm dbg | awk "/ _quiet/ { print \"0x\" \$1 }" | xargs -I{} printf "0x%x" $(( $(nm dbg | awk "/ _quiet/ { print \"0x\" \$1 }") + 12 )))'
 
+# -order_file: these first, in this order; a name of one file; other machines' lines
+printf '# order\n_seen_too\nx86_64:_seen\narm64:exp.o:_other\nnone.o:_seen\n' > order
+clang "${nfld[@]}" -shared -o e.dylib exp.o -Wl,-order_file,order; says "-order_file" "_seen_too _other _seen" sh -c "nm -n e.dylib | awk '/ T / { printf \"%s%s\", s, \$3; s = \" \" }'"
+clang -shared -o ref.dylib exp.o -Wl,-order_file,order; says "-order_file: Apple's" "$(nm -n ref.dylib | awk '{ print $3 }')" sh -c "nm -n e.dylib | awk '{ print \$3 }'"
+clang "${nfld[@]}" -o e part.o part2.o -Wl,-alias,_original,_alias_name -Wl,-U,_maybe -Wl,-order_file,order -Wl,-dependency_info,deps && ./e > /dev/null && ok || bad "a program with -order_file"
+says "-dependency_info" "@e|^order|^part.o|^part2.o" ruby -e 'd = File.binread("deps").split("\0"); puts d.map { |x| x.sub("\x10", "^").sub("\x40", "@") }.grep(/\A[@^](e|order|part2?\.o)\z/).sort.join("|")'
+
+# branches of more than 128 MB, both ways, to a stub and to a function, and an exception across it
+cat > far1.cpp <<'END'
+#include <cstdio>
+#include <stdexcept>
+int last(int); int middle(int); int first(int x) { return x + 1; }
+int main() { try { printf("%d %d\n", middle(2), last(1)); last(-1); } catch (std::exception &e) { puts(e.what()); } return 0; }
+END
+echo 'int first(int); int last(int); int middle(int x) { return first(x) + last(x); }' > far2.cpp
+printf '#include <stdexcept>\n#include <cstdio>\nint first(int); int last(int x) { if (x < 0) throw std::runtime_error("from afar"); puts("last"); return first(x) * 10; }\n' > far3.cpp
+for i in 1 2; do printf '.globl _pad%d\n_pad%d: .space 0x5000000\n.subsections_via_symbols\n' $i $i > pad$i.s; done
+clang++ -O1 -c far1.cpp far2.cpp far3.cpp pad1.s pad2.s && same "far branches" clang++ far1.o pad1.o far2.o pad2.o far3.o; rm -f new ref pad*.o
+
 # ---- the compiler's run-time libraries: sanitizers, coverage, profiles
 cat > san.c <<'END'
 #include <stdio.h>
@@ -248,6 +267,115 @@ says "coverage" "1" sh -c 'ls *san.gcda | wc -l | tr -d " "'
 clang -g "${nfld[@]}" -fsanitize=address san.c -o san; says "what the sanitizer finds" "1" sh -c './san x 2>&1 | grep -c "#0 .* in main san.c:4"'
 clang "${nfld[@]}" -Wl,-sectalign,__TEXT,__const,0x1000 -Wl,-sectalign,__DATA,__mine,800 -o e part.o part2.o -Wl,-alias,_original,_alias_name -Wl,-U,_maybe
 ./e > /dev/null && says "-sectalign" "2^11 (2048)" sh -c 'otool -l e | awk "/sectname __mine/ { p = 1 } p && / align / { print \$2, \$3; p = 0 }"' || bad "-sectalign: the program"
+
+# ---- one object of several (-r), by each linker, then a program of it by each linker
+for flags in "-O0 -g" "-O2 -ffunction-sections" "-O1 -g -femit-dwarf-unwind=always" "-O1 -fvisibility=hidden -fvisibility-inlines-hidden"; do
+  for f in lib main other; do $cxx $flags -c $f.cpp -o $f.o; done
+  clang++ -o ref main.o other.o lib.o && ./ref > ref.out
+  keep=-Wl,-w; case $flags in *hidden*) keep=-Wl,-keep_private_externs ;; esac # (else main is private to the object too)
+  clang++ -r $keep -o rel.sys main.o other.o lib.o 2> /dev/null; [ -s rel.sys ] || bad "-r: $flags: Apple's ld"; clang++ "${nfld[@]}" -r $keep -o rel.new main.o other.o lib.o || { bad "-r: $flags"; continue; }
+  clang++ "${nfld[@]}" -r $keep -o rel.two main.o other.o && clang++ "${nfld[@]}" -r $keep -o rel.again rel.two lib.o || bad "-r: $flags: of its own output"
+  says "-r: $flags: otool, nm" "" sh -c "{ otool -lrv rel.new; nm -m rel.new; otool -lrv rel.again; nm -m rel.again; } 2>&1 > /dev/null"
+  says "-r: $flags: the names" "$(nm -gU rel.sys | cut -d' ' -f2- | sort)" sh -c "nm -gU rel.new | cut -d' ' -f2- | sort"
+  for of in rel.new rel.again rel.sys; do for linker in sys new; do
+    with=(); [ $linker = new ] && with=("${nfld[@]}")
+    for strip in -Wl,-w -Wl,-dead_strip; do
+      rm -f prog; cp $of one.o; clang++ ${with[@]+"${with[@]}"} $strip -o prog one.o; ./prog > new.out; rc=$?
+      if [ $rc = 3 ] && cmp -s ref.out new.out; then ok; else bad "-r: $flags, then $linker $strip of $of: exit $rc"; diff ref.out new.out | head -5; fi
+    done
+  done; done
+  sound prog
+done
+clang -r "${nfld[@]}" -o one.o part.o part2.o; same "-r: C" clang one.o -Wl,-alias,_original,_alias_name -Wl,-U,_maybe
+clang -r "${nfld[@]}" -o one.o objc.o category.o; same "-r: Objective-C" clang one.o -framework Foundation
+clang -g -O0 -c dbg.c exp.c; clang -r "${nfld[@]}" -o one.o dbg.o exp.o && clang "${nfld[@]}" -o dbg one.o && dsymutil dbg -o one.dSYM 2> err; says "-r: dsymutil" "" cat err
+says "-r: the debug information" "add_numbers main other quiet seen seen_too" sh -c "dwarfdump --debug-info one.dSYM | awk '/TAG_subprogram/ { f = 1 } f && /AT_name/ { gsub(/[(\")]/, \"\", \$2); print \$2; f = 0 }' | sort | tr '\n' ' ' | sed 's/ \$//'"
+clang -O1 -c exp.c; for f in lib main other; do $cxx -g -O1 -c $f.cpp -o $f.o; done
+
+# ---- the other platforms: Apple's tools find nothing wrong, and the load commands are those of Apple's ld
+cat > plat.c <<'END'
+#include <stdio.h>
+#include <stdlib.h>
+__thread int tls = 4; static int (*volatile say)(const char *) = puts;
+static int by(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+int main(void) { int v[3] = {3, 1, 2}; qsort(v, 3, sizeof *v, by); printf("%d%d%d %d\n", v[0], v[1], v[2], tls); return say("said") < 0; }
+END
+commands() { otool -l "$1" | awk '/^ *cmd / { print $2 } /^ *(platform|minos|cryptid|cryptoff) / { print }' | sort; }
+while read -r system target; do
+  root=$(xcrun --sdk "$system" --show-sdk-path 2> /dev/null) || { echo "  (no SDK of $system)"; continue; }
+  clang -isysroot "$root" -target "$target" -c plat.c && clang -isysroot "$root" -target "$target" -o ref plat.o &&
+    clang -isysroot "$root" -target "$target" "${nfld[@]}" -o new plat.o || { bad "$target: the link"; continue; }
+  says "$target: the load commands" "$(commands ref)" commands new
+  says "$target: dyld_info" "" sh -c "dyld_info -validate_only new 2>&1 | grep -v '^new' | grep ."
+  clang -isysroot "$root" -target "$target" -dynamiclib "${nfld[@]}" -o libnew.dylib plat.o || bad "$target: a library"
+done <<'END'
+iphoneos arm64-apple-ios17.0
+iphonesimulator arm64-apple-ios17.0-simulator
+macosx arm64-apple-ios17.0-macabi
+appletvos arm64-apple-tvos17.0
+appletvsimulator arm64-apple-tvos17.0-simulator
+watchsimulator arm64-apple-watchos10.0-simulator
+xros arm64-apple-xros1.0
+xrsimulator arm64-apple-xros1.0-simulator
+END
+if root=$(xcrun --sdk iphoneos --show-sdk-path 2> /dev/null); then
+  clang -isysroot "$root" -target arm64-apple-ios17.0 -c plat.c
+  leaves "plat.o: an object for ios, not macos" plat.o -lSystem
+  clang -isysroot "$root" -target arm64-apple-ios12.0 -c plat.c; clang -isysroot "$root" -target arm64-apple-ios12.0 "${nfld[@]}" -o e plat.o 2> err
+  says "iOS 12" "1" grep -c "a system before ios 13.4" err
+fi
+
+# ---- options of libraries
+cat > opt.c <<'END'
+#include <stdio.h>
+int first; __attribute__((constructor)) static void later(void) { printf("constructor after %d\n", first); }
+void begin(void) { first = 1; } int own(void) { return 1; } __attribute__((weak)) int weak_one(void) { return 2; }
+int asks(void) { return 10 * own() + weak_one(); } static int quiet_one(void) { return 3; } static int quiet_two(void) { return 4; }
+int quiet(void) { return quiet_one() + quiet_two(); }
+END
+echo 'int own(void) { return 5; } int asks(void); int quiet(void); int printf(const char *, ...); int main(void) { return printf("%d %d %d\n", own(), asks(), quiet()) < 0; }' > user.c
+echo 'int put_it(const char *); int main(void) { return put_it("by another name") < 0; }' > named.c
+echo 'int puts(const char *); int main(void) { return puts("by its name") < 0; }' > plain.c
+clang -O0 -c opt.c user.c named.c plain.c; printf '_quiet_one\n' > one.list; printf '# aliases\n_puts _put_it\n\n_own _mine\n' > alias.list; echo _puts > puts.list
+facts() { dyld_info -exports -fixups "$1" | sed '1d; s/0x[0-9A-Fa-f]*//' | awk '{$1 = $1} 1'; otool -hv "$1" | tail -1 | awk '{$5 = $6 = $7 = ""; print}' | sed 's/NO_REEXPORTED_DYLIBS//'; otool -l "$1" | awk '/^ *(client|umbrella|sub_|cmd LC_(LOAD|REEXPORT|SUB))/ { print $1, $2 }'; }
+# (Apple's ld has the constructors as places in the image, nfld as pointers)
+library() { # NAME OPTIONS...: the library is as Apple's, and does the same
+  local name=$1 linker; shift
+  for linker in ref new; do
+    local with=(); [ $linker = ref ] || with=("${nfld[@]}")
+    clang ${with[@]+"${with[@]}"} -dynamiclib -install_name @rpath/libopt.dylib -o libopt.dylib opt.o "$@" 2> /dev/null || { bad "$name: $linker"; return; }
+    facts libopt.dylib | grep -v __mod_init_func | sort > $linker.facts; nm -m libopt.dylib | sed 's/^................//' | grep -v "(indirect)\|(undefined)" | sort > $linker.names
+    clang -o user user.o libopt.dylib -Wl,-rpath,. && ./user > $linker.out 2>&1
+  done
+  if cmp ref.facts new.facts && cmp ref.out new.out && cmp ref.names new.names; then ok; else bad "$name"; diff ref.facts new.facts; diff ref.out new.out; diff ref.names new.names; fi
+  sound libopt.dylib
+}
+library "a library"
+library "-interposable" -Wl,-interposable
+library "-flat_namespace" -Wl,-flat_namespace
+library "-umbrella, -allowable_client" -Wl,-umbrella,Umb -Wl,-allowable_client,user -Wl,-allowable_client,other
+library "-upward-l" -Wl,-upward-lz
+library "-reexported_symbols_list" -Wl,-reexported_symbols_list,puts.list
+library "-non_global_symbols_strip_list" -Wl,-non_global_symbols_strip_list,one.list
+library "-non_global_symbols_no_strip_list" -Wl,-non_global_symbols_no_strip_list,one.list
+library "-rename_section" -Wl,-rename_section,__DATA,__common,__DATA,__mine
+library "-rename_segment" -Wl,-rename_segment,__DATA,__OWN
+library "-no_data_const" -Wl,-no_data_const
+library "-sub_library" -Wl,-sub_library,libz -lz
+library "-adhoc_codesign, -image_base" -Wl,-adhoc_codesign -Wl,-image_base,0x200000000
+clang "${nfld[@]}" -dynamiclib -install_name @rpath/libopt.dylib -o libopt.dylib opt.o -Wl,-init,_begin; clang -o user user.o libopt.dylib -Wl,-rpath,.
+says "-init" "constructor after 1|5 12 7" sh -c './user | tr "\n" "|" | sed "s/.$//"'; sound libopt.dylib
+clang "${nfld[@]}" -dynamiclib -install_name @rpath/libopt.dylib -o libopt.dylib opt.o -Wl,-alias_list,alias.list -Wl,-reexported_symbols_list,puts.list
+clang -o named named.o libopt.dylib -Wl,-rpath,. && says "-alias_list: a library's function by another name" "constructor after 0|by another name" sh -c './named | tr "\n" "|" | sed "s/.$//"'
+clang "${nfld[@]}" -o named named.o libopt.dylib -Wl,-rpath,. && says "-alias_list, linked with nfld" "constructor after 0|by another name" sh -c './named | tr "\n" "|" | sed "s/.$//"'
+says "-alias_list: a definition" "1" sh -c 'nm libopt.dylib | grep -c " T _mine"'; sound libopt.dylib
+same "-pagezero_size" clang plain.o -Wl,-pagezero_size,0x100000000; says "-pagezero_size" "0x0000000100000000" sh -c "otool -l new | awk '/vmsize/ { print \$2; exit }'"
+same "-segprot" clang opt.o plain.o -Wl,-segprot,__DATA,rw,rw -Wl,-interposable -Wl,-search_dylibs_first 2> /dev/null
+clang -dynamiclib "${nfld[@]}" -o e opt.o -Wl,-no_weak_exports 2> err; says "-no_weak_exports" "1" grep -c "_weak_one: a weak definition that others see" err
+clang "${nfld[@]}" -r -o one.o opt.o -Wl,-alias,_own,_mine; says "-r with -alias" "2" sh -c 'nm one.o | grep -c " T _\(own\|mine\)$"'
+same "-r with -alias, then a program" clang one.o plain.o
+rm -f libwhy.a; ar -qc libwhy.a one.o 2> /dev/null; ranlib libwhy.a; echo 'int mine(void); int main(void) { return mine() - 1; }' > why.c; clang -c why.c
+says "-why_load" "_mine forced load of ./libwhy.a(one.o)" clang "${nfld[@]}" -o e why.o -L. -lwhy -Wl,-why_load
 
 # ---- the native build
 for f in lib main other; do $cxx -g -O1 -c $f.cpp -o $f.o; done
@@ -266,7 +394,7 @@ refuses "plain.o: not a Mach-O file" plain.o
 refuses "cut.o:" cut.o
 leaves "x86.o: not a file for arm64" t1.o x86.o
 leaves "lto.o: LLVM bitcode" t1.o lto.o
-leaves "option -r: not supported for macOS" -r t1.o
+leaves "-r with -dead_strip" -r -dead_strip t1.o
 leaves "option -frobnicate: not supported" -frobnicate t1.o
 leaves "-arch x86_64: only arm64" -arch x86_64 t1.o
 clang "${nfld[@]}" -B "$repo/scripts/nfld-or-ld" -o e t1.o -flto 2> /dev/null; NFLD_FALLBACK_LOG=$work/log clang -B "$repo/scripts/nfld-or-ld" -o e t1.o -Wl,-no_fixup_chains && ./e && says "what nfld leaves, Apple's ld links" "nfld: option -no_fixup_chains: not supported for macOS" cat log

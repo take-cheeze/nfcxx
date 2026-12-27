@@ -12,6 +12,7 @@ module Nfld
     # The relocations of an adrp, whose place in a page can be one of an erratum's
     PAGE_TYPES = [275, 276, 311, 513, 518, 541, 562].to_h { |t| [t, true] }.freeze
     REACH = 0x8000000 # of a branch, either way
+    PAGE_REACH = 0x100000000 # of an adrp
     ISLAND_EVERY = 0x4000000 # bytes of code between two islands
     NOP = 0xd503201f
 
@@ -20,6 +21,8 @@ module Nfld
       @sites = []    # where Cortex-A53's erratum 843419 can be: [section, offset of an adrp, relocation type, symbol, addend]
       @islands = []  # code of nfld's own between the inputs' (Island)
       @island_of = {} # a section -> the island after it
+      @landings = {} # [symbol, addend] -> [island, entry]: a `bti c` beside a function without one, for the branches of other islands
+      @bti = false
       @bent = {}     # a section -> {the offset of an adrp that is in the island -> its place there}
     end
 
@@ -43,6 +46,29 @@ module Nfld
     def machine_dirs = %w[/lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu]
 
     def plt_head_size = 32
+
+    # (with a `bti c` first when the output is marked for BTI: an island's branch and a function's address can be an entry's)
+    def plt_entry_size = @bti || @o.pac_plt ? 24 : 16
+
+    # What every object of the program is marked with: 1 for BTI, 2 for PAC, 4 for GCS
+    def self.features(objects, force)
+      all = 7
+      objects.each do |obj|
+        its = obj.features || 0
+        $stderr.puts "nfld: warning: #{obj.name}: -z force-bti, but it is not marked for BTI" if force && its & 1 == 0
+        all &= its
+      end
+      all = 0 if objects.empty?
+      force ? all | 1 : all
+    end
+
+    def self.property_note(features) = features == 0 ? nil : [4, 16, 5].pack("V3") + "GNU\0".b + [0xc0000000, 4, features, 0].pack("V4")
+
+    def property_note
+      features = Aarch64Linker.features(@objects, @o.force_bti)
+      @bti = features & 1 != 0
+      Aarch64Linker.property_note(features)
+    end
 
     # The thread pointer is at 16 bytes of the C library's, which the program's variables follow.
     def thread_pointer = @tls_start - (@tls.nil? ? 16 : Nfld.align(16, @tls_align))
@@ -95,7 +121,13 @@ module Nfld
         end
       when 260..262, 273..278, 284..286, 299, 287..293 then need_address(obj, s, sym, type) if dyn
       when 307, 308 then not_pic(obj, s, sym, type) if dyn
-      when 311, 312 then need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
+      when 312
+        if sym.plt >= 0 && !dyn && sym.type == STT_IFUNC && stores?(obj, s.pos + rels[i - 1])
+          sym.got = @plt[sym.plt][1] # (str x, [y, :got_lo12:foo]: the program itself fills in what foo's PLT entry jumps through)
+        else
+          need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
+        end
+      when 311 then need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
       when 309, 310, 313, 315 then need_got(sym)
       when 512..516 then need_gd(sym)
       when 517..519
@@ -112,6 +144,8 @@ module Nfld
         end
       end
     end
+
+    def stores?(obj, at) = obj.data.getbyte(at + 3) == 0xf9 && obj.data.getbyte(at + 2) & 0xc0 == 0
 
     # Whether `adrp x, :got:foo` and `ldr y, [x, :got_lo12:foo]` can be `adrp x, foo` and `add y, x, :lo12:foo`: foo's address is the
     # output's own. When one use of a name has to have the slot, there is one and every use loads it.
@@ -143,13 +177,81 @@ module Nfld
 
       def initialize(section)
         @section = section
-        @entries = [] # 16 bytes each: [symbol, addend], or [nil, section, offset, relocation type, symbol, addend] of an adrp
+        @entries = [] # 16 bytes each: [symbol, addend], [nil, symbol, addend] of a landing, [nil, section, offset, instruction]
+                      # of a multiply, [symbol, addend, nil, nil, nil] and an empty one of a branch over 4 GB, or [nil, section, offset, relocation type, symbol, addend] of an adrp
         @places = {}  # [symbol, addend] -> its entry's number
       end
     end
 
+    # Cortex-A53's erratum 835769: a 64-bit multiply-accumulate right after a load or store can give a wrong result, unless it needs what
+    # is loaded. It goes to the island (@patches: a section -> [its place, its entry there] each).
+    def find_multiplies
+      @objects.each do |obj|
+        code = obj.sections.select { |s| !s.nil? && !s.out.nil? && s.type == SHT_PROGBITS && s.flags & (SHF_EXEC | SHF_ALLOC) == SHF_EXEC | SHF_ALLOC }
+        next if code.empty?
+        marks = marks_of(obj)
+        code.each do |s|
+          words = obj.data.byteslice(s.pos, s.size / 4 * 4).unpack("V*")
+          found = []
+          i = 1
+          while i < words.size
+            w = words[i]
+            found << i if w & 0xff000000 == 0x9b000000 && [0, 1, 5].include?(w >> 21 & 7) && w >> 10 & 31 != 31 && before_multiply?(words[i - 1], w)
+            i += 1
+          end
+          found.reject! { |k| !code_at?(marks[s], 4 * k) || !code_at?(marks[s], 4 * k - 4) }
+          @patches[s] = found.map { |k| [4 * k, add_entry(island(s), [nil, s, 4 * k, words[k]])] } unless found.empty?
+        end
+      end
+      !@patches.empty?
+    end
+
+    # A section -> [place, whether code starts there] each, in order: the mapping symbols $x and $d
+    def marks_of(obj)
+      marks = {}
+      i = 1
+      while i < obj.first_global
+        name = obj.symbol_name(i)
+        if name.start_with?("$x", "$d")
+          sym = obj.symbol(i)
+          (marks[sym.section] ||= []) << [sym.value, name.start_with?("$x")] unless sym.section.nil?
+        end
+        i += 1
+      end
+      marks.each_value { |list| list.sort_by!(&:first) }
+      marks
+    end
+
+    def code_at?(marks, off)
+      return true if marks.nil?
+      last = marks.reverse_each.find { |at, _| at <= off }
+      last.nil? || last[1]
+    end
+
+    # Whether w is a load or store that the multiply does not wait for
+    def before_multiply?(w, multiply)
+      return false if w & 0x0a000000 != 0x08000000
+      return true if w & 0x04000000 != 0 # (of a vector register)
+      pair = w & 0x3a000000 == 0x28000000
+      load = if w & 0x3b000000 == 0x18000000 then true # (a literal)
+             elsif pair || w & 0x3f000000 == 0x08000000 then w & 0x00400000 != 0
+             else w & 0x00c00000 != 0
+             end
+      return true unless load
+      needs = [multiply >> 5 & 31, multiply >> 16 & 31, multiply >> 10 & 31]
+      !needs.include?(w & 31) && !(pair && needs.include?(w >> 10 & 31))
+    end
+
+    def patch(out, at, s)
+      list = @patches[s]
+      return if list.nil?
+      island = @island_of[s].section.addr
+      list.each { |off, entry| put32(out, at + off, 0x14000000 | (island + 16 * entry - s.addr - off) >> 2 & 0x3ffffff) }
+    end
+
     # What is in an island depends on the addresses, and these on the islands' sizes: again until no island grows.
     def place_islands
+      layout if @o.fix_835769 && find_multiplies
       loop do
         grown = false
         @sites.each { |site| grown = true if bend(site) }
@@ -228,8 +330,11 @@ module Nfld
             if v < -REACH || v >= REACH
               key = [sym, rels[i + 2]]
               places = island(s).places
+              land(key) if @bti
               unless places.key?(key)
-                places[key] = add_entry(island(s), key)
+                long = v.abs >= PAGE_REACH - 2 * ISLAND_EVERY
+                places[key] = add_entry(island(s), long ? key + [nil, nil, nil] : key)
+                add_entry(island(s), []) if long
                 grown = true
               end
             end
@@ -240,20 +345,55 @@ module Nfld
       grown
     end
 
+    LANDS = [0xd503245f, 0xd50324df, 0xd503233f, 0xd503237f].to_h { |w| [w, true] }.freeze # bti c, bti jc, paciasp, pacibsp
+
+    # In a program marked for BTI an island's `br` may only go to a `bti c` or the like. A function that is only called by `bl` can be
+    # without one: it gets one in the island of its own section, with a plain branch to it.
+    def land(key)
+      sym, addend = key
+      s = sym.section
+      return if sym.plt >= 0 || @landings.key?(key) || s.nil? || s.obj.nil? || s.out.nil?
+      at = sym.value + addend
+      return if at < 0 || at + 4 > s.size || LANDS.key?(s.obj.data.byteslice(s.pos + at, 4).unpack1("V"))
+      near = island(s)
+      @landings[key] = [near, add_entry(near, [nil, sym, addend])]
+    end
+
     def write_islands(out)
       @islands.each do |island|
         start = island.section.addr
         island.entries.each_with_index do |entry, i|
           place = start + 16 * i
           at = file_pos(island.section) + 16 * i
-          if entry[0].nil? # adrp x, page; b back
+          next if entry.empty? # (the second half of the one before it)
+          if entry.size == 4 # the multiply-accumulate; b back
+            put32(out, at, entry[3])
+            put32(out, at + 4, 0x14000000 | (entry[1].addr + entry[2] - place) >> 2 & 0x3ffffff)
+            put32(out, at + 8, NOP)
+          elsif entry.size == 3 # bti c; b function
+            put32(out, at, 0xd503245f)
+            put32(out, at + 4, 0x14000000 | (address(entry[1]) + entry[2] - place - 4) >> 2 & 0x3ffffff)
+            put32(out, at + 8, NOP)
+          elsif entry.size == 5 # ldr x16, distance; adr x17, .; add x16, x16, x17; br x16; the distance
+            near, number = @landings[entry.first(2)]
+            to = near.nil? ? target(entry[0]) + entry[1] : near.section.addr + 16 * number
+            put32(out, at, 0x58000090)
+            put32(out, at + 4, 0x10000011)
+            put32(out, at + 8, 0x8b110210)
+            put32(out, at + 12, 0xd61f0200)
+            put64(out, at + 16, to - place - 4)
+            put32(out, at + 24, NOP)
+            put32(out, at + 28, NOP)
+            next
+          elsif entry[0].nil? # adrp x, page; b back
             _, s, off, type, sym, addend = entry
             reg = s.obj.data.getbyte(s.pos + off) & 31
             put32(out, at, adrp(reg, page_wanted(type, sym, addend), place))
             put32(out, at + 4, 0x14000000 | (s.addr + off - place) >> 2 & 0x3ffffff)
             put32(out, at + 8, NOP)
           else # adrp x16, page; add x16, x16, #low; br x16
-            to = target(entry[0]) + entry[1]
+            near, number = @landings[entry]
+            to = near.nil? ? target(entry[0]) + entry[1] : near.section.addr + 16 * number
             put32(out, at, adrp(16, to, place))
             put32(out, at + 4, 0x91000210 | (to & 0xfff) << 10)
             put32(out, at + 8, 0xd61f0200)
@@ -267,7 +407,11 @@ module Nfld
 
     def word(out, at) = out.getbyte(at) | out.getbyte(at + 1) << 8 | out.getbyte(at + 2) << 16 | out.getbyte(at + 3) << 24
 
-    def adrp(reg, address, place) = Nfld.adrp(reg, address, place)
+    def adrp(reg, address, place)
+      v = (address >> 12) - (place >> 12)
+      raise Error, "0x#{(address & 0xffffffffffffffff).to_s(16)} is too far from the linker's code at 0x#{(place & 0xffffffffffffffff).to_s(16)}" if v < -0x100000 || v > 0xfffff
+      Nfld.adrp(reg, address, place)
+    end
 
     # The address whose page an adrp's relocation asks for, or nil when the instruction becomes another one
     def page_wanted(type, sym, addend)
@@ -541,8 +685,26 @@ module Nfld
       write_islands(out)
     end
 
-    # adrp x16, slot; ldr x17, [x16, #slot]; add x16, x16, #slot; br x17
     def write_plt_entry(out, at, entry, slot)
+      size = plt_entry_size
+      if @bti
+        put32(out, at, 0xd503245f) # bti c
+        at += 4
+        entry += 4
+        size -= 4
+      end
+      write_jump(out, at, entry, slot)
+      if @o.pac_plt # (the slot's address is signed, with the slot's own place)
+        put32(out, at + 12, 0xd503219f) # autia1716
+        put32(out, at + 16, 0xd61f0220) # br x17
+        at += 4
+        size -= 4
+      end
+      put32(out, at + 16, NOP) if size > 16
+    end
+
+    # adrp x16, slot; ldr x17, [x16, #slot]; add x16, x16, #slot; br x17
+    def write_jump(out, at, entry, slot)
       put32(out, at, adrp(16, slot, entry))
       put32(out, at + 4, 0xf9400211 | (slot & 0xfff) >> 3 << 10)
       put32(out, at + 8, 0x91000210 | (slot & 0xfff) << 10)
@@ -555,14 +717,16 @@ module Nfld
       plt = @plt_section.addr
       at = file_pos(@plt_section)
       got = @gotplt_section.addr
-      put32(out, at, 0xa9bf7bf0) # stp x16, x30, [sp, #-16]!
-      write_plt_entry(out, at + 4, plt + 4, got + 16)
-      3.times { |i| put32(out, at + 20 + 4 * i, NOP) }
+      from = @bti ? 4 : 0
+      put32(out, at, 0xd503245f) if @bti # bti c
+      put32(out, at + from, 0xa9bf7bf0) # stp x16, x30, [sp, #-16]!
+      write_jump(out, at + from + 4, plt + from + 4, got + 16)
+      (from + 20).step(28, 4) { |i| put32(out, at + i, NOP) }
       words = [@dynamic_section.addr, 0, 0]
       rows = []
       @lazies.each_with_index do |sym, n|
         slot = got + 24 + 8 * n
-        off = @plt_head + 16 * sym.plt
+        off = @plt_head + plt_entry_size * sym.plt
         write_plt_entry(out, at + off, plt + off, slot)
         words << plt
         rows << slot << (sym.dyn << 32 | @r_jump) << 0
@@ -571,8 +735,10 @@ module Nfld
       out[file_pos(@jump_section), 8 * rows.size] = rows.pack("q<*")
     end
 
-    # DT_AARCH64_VARIANT_PCS: a function called through the PLT keeps more registers than others
+    # DT_AARCH64_BTI_PLT: the PLT has its landings.  DT_AARCH64_VARIANT_PCS: a function called through the PLT keeps more registers than others
     def machine_entries(rows)
+      rows << [0x70000001, :number, 0] if @bti && !@plt.empty?
+      rows << [0x70000003, :number, 0] if @o.pac_plt && !@plt.empty?
       rows << [0x70000005, :number, 0] if @plt.any? { |sym, _| sym.pcs && preemptible?(sym) }
     end
   end
