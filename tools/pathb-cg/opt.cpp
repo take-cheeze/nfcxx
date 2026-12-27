@@ -2947,7 +2947,6 @@ static bool unroll(Fn &f, const Options &opt) {
 static bool rotate_ivsr(Fn &f, const Options &opt) {
   if (opt.words() || opt.code16) return false;
   auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
-  bool counted = false;
   for (size_t oi = f.order.size(); oi-- > 0;) {
     int32_t h = f.order[oi];
     if (f.blk[h].loop != h || f.blk[h].wide || f.blk[h].cold || f.blk[h].eh >= 0 || f.blk[h].pad >= 0 || f.blk[h].jt != Jnz) continue;
@@ -2970,9 +2969,6 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins hc = f.blk[h].ins[(size_t)hcmp_idx];
-    // The test itself goes: nothing else may read it (`while (p != end && ...) ...; if (p != end)`, where the two are one after gvn).
-    if (!counted) counted = true, count_uses(f);
-    if (f.tmp[hc.to].nuse != 1) continue;
     int32_t s1 = f.blk[h].s1, s2 = f.blk[h].s2;
     if (s1 < 0 || s2 < 0 || s1 == s2 || s1 == h || s2 == h) continue;
     bool s1_in = dom(s1, latch), s2_in = dom(s2, latch);
@@ -2993,6 +2989,10 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     if (p_phi < 0) continue;
     if (end > 0 && (f.tmp[end].blk < 0 || !dom(f.tmp[end].blk, pre))) continue;
     if (!profitable(opt, {2, 4, f.blk[h].depth})) continue;
+
+    // The comparison goes with H's test: nothing else may read it (behind the loop, a test of the same pointer is the same value).
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
 
     // Ensure every use of H's phis outside the loop is dominated by exit_blk
     // (if the loop also has an early-break exit that merges with exit_blk, moving

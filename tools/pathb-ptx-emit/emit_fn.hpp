@@ -207,6 +207,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void merge_check_traps();
   // the frame when nothing reads it: its pointer only feeds dead address computations (the slots of an inlined helper
   // whose accesses all became registers): those lines and the depot go (ptxas drops the dead adds but keeps the frame)
+  void stop_threads();
   void drop_dead_frame();
   void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
   std::unordered_map<std::string, char> addr_nonnull_;

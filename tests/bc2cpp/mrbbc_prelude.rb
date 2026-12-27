@@ -9,6 +9,8 @@
 # The IL is emitted by the native build of scripts/pathb-qbe-emit.rb when there is a fresh one (scripts/setup-mrbbc-scripts.rb; under
 # CRuby that step is three quarters of a build). MRBBC_PRELUDE_NATIVE=1: it is an error when there is none.
 # With names, only those programs. MRBBC_PRELUDE_JOBS: how many run at a time (the processors' number by default).
+# The programs are emitted by the native build of scripts/pathb-qbe-emit.rb where there is a fresh one
+# (scripts/setup-mrbbc-scripts.rb): under Ruby that step is most of the time of the test's hundreds of builds.
 require 'etc'
 require 'open3'
 require 'rbconfig'
@@ -23,6 +25,8 @@ EMITTER =
   end
 abort 'no fresh native build of scripts/pathb-qbe-emit.rb' if ENV['MRBBC_PRELUDE_NATIVE'] == '1' && EMITTER.nil?
 PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/closed_world_prelude.rb')
+
+EMITTER = ScriptWorldMrbbcBuild.native_emitter
 
 # The number of checks of a program, or an exception that says what differs
 def check(program, dir)
