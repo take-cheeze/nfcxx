@@ -1,7 +1,7 @@
 # nfld: a linker in Ruby
 
-`scripts/nfld.rb` links x86-64 ELF programs (dynamic or static, position-independent or not) and shared libraries. It takes the
-command line that gcc and clang give `ld`:
+`scripts/nfld.rb` links ELF programs (dynamic or static, position-independent or not) and shared libraries for x86-64, AArch64 and riscv64, and
+programs, dynamic libraries and bundles for macOS on arm64. It takes the command line that gcc and clang give `ld`:
 
 ```
 g++ -B scripts/nfld-bin main.o other.o -o prog
@@ -11,6 +11,11 @@ g++ -B scripts/nfld-bin -shared part.o -o libpart.so
 `-B` makes the compiler driver run `scripts/nfld-bin/ld`, which runs the native build of the linker when it is fresh and Ruby
 otherwise (`NFCXX_NFLD_BACKEND=ruby` or `mrbbc` picks one). The native build:
 `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld`. Both write the same bytes.
+
+`scripts/nfld-or-ld` in place of `scripts/nfld-bin` runs the system's linker for what nfld does not do (below), which it says with exit
+status 3; an error in the program is an error, with status 1. `NFLD_FALLBACK_LOG=FILE` gets a line with the reason for each such link.
+`NFCXX_LD=nfld` and `-fuse-ld=nfld` give the compiler this directory, in nfcxx and in the Rust route (`scripts/mrustc-monomir.sh`): gcc's
+own `-fuse-ld=` takes a fixed list of names.
 
 ## What it links
 
@@ -25,6 +30,42 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   models (`TLSGD`, `TLSLD`) become local-exec in a program, or initial-exec for a library's variable; a shared library keeps them.
 - IFUNCs through a PLT entry each and `IRELATIVE` relocations, in a static program between `__rela_iplt_start` and `__rela_iplt_end`.
 - Read-only, code and data segments, RELRO, a symbol table, debug information as it comes; `-s`, `-S`.
+- Equal strings of several files are one (sections with `SHF_MERGE` and `SHF_STRINGS`, of one-byte characters), unless `-O0` is given: a C++
+  program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
+  than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
+  and constants (`.rodata.cst16`) are merged the same way.
+- Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
+  mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
+  slice of a String, and appending to the String then copies all of it, which made one link take a second more.
+- Objects of 65280 sections and more.
+
+rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
+
+## Options that builds use
+
+- `--gc-sections`, `--print-gc-sections`: a section stays when the entry, `-u`, a name that other files can see, a constructor, a note
+  or a retained section (`__attribute__((retain))`) reaches it through relocations. A function's `.eh_frame` record and its
+  exception table live and go with it, a COMDAT group goes as a whole, and `__start_NAME` keeps every section `NAME`
+  (`-z start-stop-gc`: it does not). Debug information does not keep anything; what it says about a dropped function becomes 0.
+- `--version-script`: hidden names, versions with the ones they follow (`.gnu.version_d`), `.symver`'s `name@V` and `name@@V`. Patterns of
+  C++ names as they are written (`extern "C++"`) are refused.
+- `--dynamic-list`, `--export-dynamic-symbol`, `--exclude-libs`.
+- `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
+  `--warn-unresolved-symbols` (such a name is 0).
+- `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
+- `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
+- TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
+
+## One object of several: `-r`
+
+`PartialLinker` reads the inputs as a program's (archive members too), then puts sections of the same name, type, flags and entry size one
+after the other and keeps the relocations, with the symbols' new numbers. COMDAT groups stay groups with their sections apart, commons stay
+commons, and strings are not merged, which the last link does. GNU ld, gold, lld and nfld link the result.
+
+- An undefined thread-local symbol keeps its type: GNU ld refuses to match one without it.
+- gcc names some groups with a local symbol in the group's own section; that symbol is written again so.
+- `-s` drops debug information as `-S` does; the symbols stay. `.note.gnu.property` is dropped. An error: `--gc-sections`, `-Map`,
+  `-shared`.
 
 ## Dynamic linking
 
@@ -36,44 +77,214 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   library has for that address. A function whose address it uses has that address in its PLT entry, for the libraries too; the
   entry then has a slot of its own, filled by a `JUMP_SLOT` relocation, whose lookup passes over the entry itself.
 - The versions of the libraries' symbols (`.gnu.version_r`), `.gnu.hash`.
-- Always `-z now`: every function is found at the start, through `GLOB_DAT` relocations of the GOT, which is then read-only.
-  `-z lazy` is taken and has no effect, so a library whose missing function is never called does not load.
+- A library's function is found at its first call, as with GNU ld (`.got.plt`, `.rela.plt`), so a library whose missing function is never
+  called loads. With `-z now` (what some systems' gcc gives) it is found at the start, through a slot of the GOT that is then read-only.
+- What a shared library needs and nothing has is a program's error, unless `--allow-shlib-undefined`: the libraries that libraries need are
+  looked for in `-rpath-link`, `-rpath`, their own run path, `LD_LIBRARY_PATH`, `-L` and the system's directories. A library that needs one
+  that is not found is not checked (GNU ld warns).
+- An address in a read-only section that the dynamic linker has to write (`DT_TEXTREL`): a warning, nothing with `-z notext`, an error with
+  `-z text`.
+
+## Addresses
+
+`-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
+to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
+
+## AArch64
+
+The machine is that of the first object file, or `-m aarch64linux`; objects of the other are refused. `scripts/nfld-aarch64.rb`
+(`Aarch64Linker`) has what differs from x86-64: the relocations, the PLT, the thread-local models. The rest is shared.
+
+- A `GOT` load of a name that the output itself defines becomes an address (`adrp`+`add`). That is decided for a name in the whole
+  link: every load of it changes alike, as the two instructions of a load need not be beside each other.
+- Thread-local descriptors (the default there) and initial-exec loads become local-exec in a program. The thread pointer is before the
+  variables: the first is at `tp + max(16, alignment)`.
+- A call reaches 128 MB. Code beyond 64 MB gets islands, one after each 64 MB, with an `adrp`, `add`, `br` for each far target.
+- `--fix-cortex-a53-843419`: an `adrp` in the last two words of a page before a load that the erratum breaks becomes an `adr`, or moves to
+  an island when its page is more than 1 MB away. `--fix-cortex-a53-835769`: a multiply-accumulate right after a load or store that it does
+  not wait for moves to an island.
+- Functions with a calling convention of their own (`STO_AARCH64_VARIANT_PCS`) are marked for the dynamic linker (`DT_AARCH64_VARIANT_PCS`).
+- Segments are aligned to 64 KB.
+
+- Branch protection (`-mbranch-protection`): the output is marked (`.note.gnu.property`) with what every object is marked with, or with BTI by
+  `-z force-bti`, which names the objects that are not. In an output marked for BTI the PLT's entries begin with `bti c`, and an island that
+  jumps to a function without one goes through a `bti c` in the island next to that function. `-z pac-plt` gives the PLT entries
+  that check the slots' signatures, for a dynamic linker that signs them (glibc does not).
+
+## macOS on arm64
+
+```
+clang++ -B scripts/nfld-bin main.o other.o -o prog
+```
+
+`-arch`, `-platform_version` or `-syslibroot` on the command line makes it Apple's: `scripts/nfld-macho.rb` reads the options and the inputs
+(object files, archives, fat files, `.tbd` stubs and dynamic libraries), `scripts/nfld-macho-link.rb` (`MachLinker`) links.
+
+- Sections are cut at their symbols, so `-dead_strip` drops functions and data one by one; equal strings and constants are one.
+- What the program takes from libraries is written as chained fixups, for macOS 11 and later. Weak definitions (inline functions, templates,
+  `operator new`) are one for the program and its libraries.
+- `__unwind_info` from the objects' compact unwind information; a function that has none keeps its `__eh_frame` record.
+- Objective-C: method call stubs, categories, `-ObjC`, `-framework`.
+- `-dylib`, `-bundle` with `-bundle_loader`, `-undefined dynamic_lookup`, exported and unexported names, `-alias`, `-force_load`, `-sectcreate`,
+  `-sectalign`, `-map`, `-headerpad`, weak and re-exported libraries, `-rpath`.
+- A call of more than 128 MB goes through an island, as on AArch64 Linux.
+- `-order_file` puts the functions and variables it names first; the strings in it are passed over. `-dependency_info` writes what Xcode reads:
+  the files that were read, those that were looked for, and the output.
+- `-r` (`scripts/nfld-macho-partial.rb`, `MachPartial`): one of several equal inline functions stays, names that are private to the output
+  become the file's own unless `-keep_private_externs`, and the debug map is carried to the program that is linked of it. Not with
+  `-dead_strip`, which Apple's ld refuses too.
+- iOS, tvOS, watchOS, visionOS, their simulators and Mac Catalyst (`-platform_version`, `PLATFORMS`), from the first version whose dyld reads
+  chained fixups (iOS 13.4). As with Apple's ld, a program for a device has `LC_ENCRYPTION_INFO_64` and no signature. A
+  program for the iOS 18 simulator was run there; those for devices were only compared by their load commands.
+- For libraries: `-init`, `-umbrella`, `-allowable_client`, `-sub_library`, `-reexported_symbols_list` and `-alias` of a library's function,
+  `-upward-l`, `-interposable`, `-flat_namespace`, `-rename_section`, `-rename_segment`, `-segprot`. A constructor is a pointer of
+  `__mod_init_func`, not a place in Apple's `__init_offsets`.
+- The debug map that `dsymutil` and `lldb` follow to the objects, a UUID that is a hash of the output, and the ad-hoc signature that
+  arm64 requires.
+
+Accepted and ignored: `-lto_library` and others that change neither what
+the program does nor whether it links (`MACH_IGNORED`).
+Left to Apple's ld with exit status 3: clang's LTO objects, `x86_64`, `arm64e`, DriverKit, one output for two platforms,
+`-no_fixup_chains`.
+
+A program of 5 MB (`mrbbc_lower` with `-g`) takes the native build 0.07 s of processor time and Apple's ld 0.05 s. Most of it is reading the
+objects' relocations, the SDK's text stubs, and the hashes of the signature, for which mrbbc's `Digest::SHA256` uses the processor's instructions.
+
+## Link-time optimization with gcc
+
+`gcc -flto` gives the linker `-plugin-opt=.../lto-wrapper`; then `scripts/nfld-lto.rb` links objects that have gcc's trees (with
+`-ffat-lto-objects` too). gcc's plugin itself, a shared library, is not used. The link is done twice:
+
+1. The inputs are read with the names in the trees' tables (`.gnu.lto_.symtab.*`). For each name nfld writes who defines it and whether
+   something else than the trees asks for it, and runs `lto-wrapper`, which compiles the trees and prints the object files it made.
+2. The inputs are read again, with these object files in the place of the first tree and nothing in that of the others.
+
+What the trees ask for stays in the link though the optimized code may not use it, as with GNU ld. Left to the system's linker: `--wrap`, `-r`, `-T`,
+code for accelerators, and optimized code that needs a tree which the first link did not (a `memcpy` of one's own in an archive).
+
+## Linker scripts
+
+`-T FILE` (`scripts/nfld-script.rb`) is GNU ld's language: `SECTIONS` with patterns (`KEEP`, `SORT*`, `EXCLUDE_FILE`, `ARCHIVE:FILE`), `/DISCARD/`,
+`AT`, `ALIGN`, `SUBALIGN`, `NOLOAD`, fills and data (`BYTE` ... `ASCIZ`), `MEMORY` with `> REGION AT > REGION`, `PHDRS`, `PROVIDE`, `ASSERT`, `ENTRY`,
+`INPUT`, `GROUP`, `EXTERN`, `INCLUDE`, `VERSION`, `REGION_ALIAS`, `INSERT` (into the layout of ld's default script) and the expressions. It links what
+GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and RAM, a kernel at -2 GiB, a vDSO, and cosmopolitan's `ape.lds`.
+The module `Scripted` gives a machine's linker the layout that the script says: `ScriptLinker` for x86-64, `Aarch64ScriptLinker` for AArch64.
+Without `-T` nothing changes.
+
+- The addresses are worked out again until nothing moves, as `SIZEOF` and names may come before what they stand for.
+- A value is relative to a section inside of its braces, and an address outside of them, by GNU ld's rules: `x = . - start` differs.
+- A section that no pattern takes goes after the last one like it, as with GNU ld. Gaps in x86-64's code are filled with its no-operations.
+- A `--defsym` after the `-T` of a name that the script defines too is the last word on it, but the script does not see it.
+- `. = ...` backwards in a section, a full memory region, sections in the same place, unknown names: errors.
+- What differs from GNU ld: sections on one page with the same access may share a segment where ld makes two, and the sizes of the dynamic
+  tables do (nfld's are smaller).
+- On AArch64 the linker's own code (for branches over 128 MB and Cortex-A53's errata) goes into the pattern that took the code, after each
+  64 MB of it and after the last, so a name that the script defines after the pattern is after it too. A branch over 4 GB (a kernel's high
+  half) goes through a 64-bit distance. Gaps in code are zeros, as with GNU ld, unless the script has a fill.
+- Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
+  command line, `-r`, other formats than the machine's (`elf64-x86-64`, `elf64-littleaarch64`), riscv64's too, the linker's own names (`_DYNAMIC`) in an expression.
+
+## RISC-V
+
+riscv64 programs and shared libraries are linked too (`riscv64-linux-gnu-gcc`, static, PIE or not, `-shared`):
+`scripts/nfld-riscv.rb`. The objects say what the program is for, and one for another machine, or with another float ABI,
+is an error.
+
+- Bytes go out of code once, after a first layout, with the symbols and relocations moved; then it is laid out again.
+  `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
+- A call (`auipc`, `jalr`) within 1 MiB of its target becomes a `jal`, unless `--no-relax`. That is one pass, not GNU ld's
+  repeated ones, and nothing else is relaxed (no `c.j`, nothing addressed from `gp` or `tp`); the code of the programs
+  compared is within 1% of GNU ld's.
+- TLS keeps what the compiler wrote; the GOT slots of a general-dynamic access hold module 1.
+- An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
+- Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).
+- In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
+- `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
+
+`-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
+`GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
+encoding is per output section, so it needs no second layout.
 
 ## What it does not do
 
-An error: `-r`, linker, version and dynamic list scripts (a library's own symbols have no versions), `--exclude-libs`, `--defsym`,
-`--wrap`, other machines, compressed debug sections, LTO objects, `TLSDESC`, relocations of read-only sections (`-z notext`).
+An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
+sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
-Accepted and ignored: `--gc-sections` (the output is larger), `--build-id`, `-O`, `--hash-style` (always `gnu`),
-`--compress-debug-sections`. Equal strings are not merged. A name that a shared library needs and no input has is not reported.
+Accepted and ignored: `-O1` and up, `--compress-debug-sections=zstd` (the output is larger), `--icf=safe`, and
+`-z cet-report=error` (nfld does not look at the objects' CET marks).
 
-`gcc -fuse-ld=` takes a fixed list of names, so nfcxx's `NFCXX_LD` cannot select nfld with gcc as its linker driver.
+## Compressed debug sections
+
+`--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
+mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
+processors, in shards of 1 MiB, and what follows the loaded part is written again. `zstd` is taken and ignored.
+
+The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
+
+| | plain | zlib |
+|---|---|---|
+| nfld (native) | 0.13 s, 64.1 MB | 0.92 s, 25.3 MB |
+| mold 3.1 | 0.08 s, 63.5 MB | 0.13 s, 28.8 MB |
+| GNU ld | 0.41 s | 2.3 s, 21.8 MB |
+
+Nearly all of that time is the compressor's own loops. Their arithmetic is compiled with Float checks, because the type facts
+do not know that `String#getbyte` gives an Integer or nil; teaching them that would be the next thing to try.
 
 ## Speed
 
-On a 4-core cloud machine, the linker alone, best of several runs (nfld uses one thread and keeps the output in memory). The large
-program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9 million relocations, 64 MB of output. Both are PIE.
+On a 4-core cloud machine, the linker alone, best of several runs. The large program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9
+million relocations, 64 MB of output. Both are PIE.
 
 | | large program | a small C++ program |
 |---|---|---|
-| mold 3.1.0 | 0.09 s | 0.015 s |
+| mold 3.1.0 | 0.08 s | 0.013 s |
 | mold 3.1.0, one thread | 0.10 s | 0.010 s |
-| mold 2.40.4 | 0.10 s | 0.016 s |
-| lld | 0.12 s | 0.019 s |
-| lld, one thread | 0.16 s | 0.017 s |
-| GNU ld | 0.38 s | 0.045 s |
-| nfld, native | 0.48 s | 0.031 s |
-| nfld, Ruby 3.3 | 2.13 s | 0.13 s |
+| mold 2.40.4 | 0.10 s | 0.013 s |
+| lld | 0.11 s | 0.019 s |
+| lld, one thread | 0.16 s | 0.018 s |
+| nfld, native | 0.12 s | 0.020 s |
+| nfld, native, `--threads=1` | 0.25 s | 0.020 s |
+| GNU ld | 0.41 s | 0.046 s |
 
-One thread of mold is five times as fast as nfld on the large program, so threads are not what nfld lacks first. Of its time about
-half is applying relocations, 95% of which are debug information's `R_X86_64_64` and `R_X86_64_32`, and a quarter is reading the
-inputs into Strings of its own (mold and lld map the files). A relocation's bytes are stored one at a time (`Linker#put32`,
-`put64`), each with the tests of `String#setbyte`.
+The table is without `--build-id`, whose hash costs nfld another 0.02 s for the large program. Three things made it this fast (it was 0.48
+s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
+docs/notes/mrbbc-pathb.md), and the output is written by several processes.
 
-## Next
+## Several processes
 
-Storing a word at once (`out[at, 8] = [v].pack("Q<")` as one store in mrbbc), mapping the inputs, applying relocations in parallel,
-`--gc-sections`, merging of strings, version scripts.
+mrbbc's threads are green ones, which take turns on one processor, so nfld forks (`write_with_others`). When every address is known, the
+output is cut into slices of about 8 MB of work, where a relocation counts as 60 bytes. A large debug section is cut too, between two of its
+relocations. Each process takes the number of the next slice from a pipe, makes the slice, applies its relocations and writes it into its
+place of the file (`File.binwrite` with an offset). The first process writes the headers and the tables that nfld makes, then helps.
 
-`tests/nfld/run.sh` links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
+- The output does not depend on the number of processes: the slices do not, and the build ID is a hash of the slices' hashes, which the
+  others send back through a pipe.
+- When a process fails or finds an error, the first one writes everything again alone, so errors read as they do with one process.
+- A split section whose relocations are not in the order of their places is written unsplit.
+- An output with less than 8 MB of work is written by one process, as a fork costs about half a millisecond.
+- `--threads=N`, `--thread-count=N` and `--no-threads` set the number; it is that of the processors the process may use, 16 at most.
+
+What is left for one process is about 42 ms on the large program: 20 ms to read the inputs and resolve symbols, 12 ms to scan the
+relocations of the code and data for what they need (GOT and PLT entries), 5 ms to merge strings. Splitting these between processes would
+gain little: three forks cost 4 ms, and what a process finds (names, symbols) has to come back through a pipe and be put in the
+one symbol table, which is most of the work. That needs threads that share memory.
+
+Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) does not change that. A scan by four processes that
+wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
+where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
+
+## Tests
+
+`tests/nfld/run.sh` (with `options.sh`, the options above, and `script.sh`, the linker scripts, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.
+
+`tests/nfld/programs.sh` links programs that others wrote, by the native build when it is fresh: the code generator `tools/pathb-cg` (600 KB
+of C++, whose output for its own tests must be that of the system-linked one, and whose functions and lines `addr2line` must find), Lua
+with a C module, from an archive and from a shared library, and programs with sanitizers, coverage and `-pg`.
+
+On AArch64 `run.sh` runs `aarch64.sh` too: each relocation at its limits, far calls, the erratum. `tests/nfld/macos.sh` compares with Apple's
+ld on a Mac, has Apple's tools check the output (`dyld_info`, `codesign`, `unwinddump`, `dsymutil`, `strip`), and tries each refusal.
+
+The `nfld` job of `.github/workflows/ci.yml` runs the first two on Ubuntu 24.04 (x86-64 and arm64) with the native build and on 22.04 in
+Ruby, and the last on macOS 15 with the native build, when the linker, its
+tests, mrbbc or its runtime changes. There `NFLD_REQUIRE_NATIVE=1` and `NFLD_REQUIRE_TOOLS` turn what is missing into a failure.

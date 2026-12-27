@@ -140,6 +140,18 @@ int main(int argc, char **argv) {
       g_range_fold = true;
     } else if (a == "--range-fold=off") {
       g_range_fold = false;
+    } else if (a == "--select=on") {
+      g_select = true;
+    } else if (a == "--select=off") {
+      g_select = false;
+    } else if (a == "--check-stop=fault") {
+      g_check_stop = true;
+    } else if (a == "--check-stop=trap") {
+      g_check_stop = false;
+    } else if (a == "--mem-opt=on") {
+      g_mem_opt = true;
+    } else if (a == "--mem-opt=off") {
+      g_mem_opt = false;
     } else if (a == "--check-hoist=on") {
       g_check_hoist = true;
     } else if (a == "--check-hoist=off") {
@@ -188,13 +200,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--dead-frame=on|off] [--check-prove=on|off] [--check-branch-facts=on|off] [--check-vote=on|off] [--range-fold=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--dead-frame=on|off] [--check-prove=on|off] [--check-branch-facts=on|off] [--check-vote=on|off] [--range-fold=on|off] [--select=on|off] [--check-stop=fault|trap] [--mem-opt=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--dead-frame=on|off] [--check-prove=on|off] [--check-branch-facts=on|off] [--check-vote=on|off] [--range-fold=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--check-merge=on|off] [--assume-sink=on|off] [--hoist-parts=on|off] [--dead-frame=on|off] [--check-prove=on|off] [--check-branch-facts=on|off] [--check-vote=on|off] [--range-fold=on|off] [--select=on|off] [--check-stop=fault|trap] [--mem-opt=on|off] [--check-hoist=on|off] [--index-fold=on|off] [--addr-space=on|off] [--nc=on|off] [--inline=device|off] [--promote=slots|off] [--max-ptx-lines=N] [--group-lines=N] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }

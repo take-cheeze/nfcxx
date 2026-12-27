@@ -16,6 +16,7 @@
 #define NO (-ENOSYS)
 
 HOST_DEFAULT int mrbbc_uv_open(const char *path, int writing) { (void)path; (void)writing; return NO; }
+HOST_DEFAULT int mrbbc_uv_open_at(const char *path, long long offset) { (void)path; (void)offset; return NO; }
 HOST_DEFAULT int mrbbc_uv_open_flags(const char *path, int flags, int perm) {
   (void)perm;
   /* File.open's reads come here: a backend with mrbbc_uv_open only still opens */

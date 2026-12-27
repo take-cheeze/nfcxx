@@ -170,7 +170,7 @@ module PathbCachedEmission
   attr_writer :emission_version
 
   def function_text(ctx, form)
-    return super if safe || asan || prof || debug_lines || aarch64 || ptr32 || darwin || cxx
+    return super if ubsan || safe || asan || prof || debug_lines || aarch64 || ptr32 || darwin || cxx
     return super unless cacheable_link?(ctx)
 
     unless @emission_context.equal?(ctx)
@@ -721,7 +721,7 @@ module PathbIncrementalBuild
   def asm_cache_usable?
     RUBY_PLATFORM.include?("linux") && qbe_target == "amd64_sysv" && ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? &&
       ($qbe_flags.empty? || $qbe_flags == ["-V"]) &&
-      !(Qbe.safe || Qbe.asan || Qbe.prof || Qbe.debug_lines || Qbe.aarch64 || Qbe.ptr32 || Qbe.darwin || Qbe.cxx || Qbe.pic)
+      !(Qbe.ubsan || Qbe.safe || Qbe.asan || Qbe.prof || Qbe.debug_lines || Qbe.aarch64 || Qbe.ptr32 || Qbe.darwin || Qbe.cxx || Qbe.pic)
   end
 
   def asm_cache_restores?

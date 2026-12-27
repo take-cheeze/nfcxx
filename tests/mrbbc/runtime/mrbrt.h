@@ -176,9 +176,6 @@ int mrbbc_tag(const MV *v);
 #ifndef MRBBC_GC_MMTK
 #define MRBBC_GC_MMTK 0
 #endif
-#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
-#error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
-#endif
 /* MRBBC_GC_SPLIT=1 (with mrbbc_lower --gc-split): a MrbbcGCFrame is its first five words (prev .. alias_owner); only a frame with a
  * heap frame, an open closure list or a rescue has the tail after them (MrbbcGCFrameFull: own .. saved_error), and n says so
  * (MRBBC_GCF_TAIL; mrbbc_gc_enter_heap, mrbbc_gc_tail and mrbbc_error_roots set it). With source positions their two words come
@@ -305,6 +302,9 @@ extern struct MClass *mrbbc_rt_alias_owner;
 extern struct MClass *mrbbc_rt_pkarr;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* CASE_GUARD: 0 while the == and the === of a Symbol, String, Integer, nil, true and false are the core's, 1 when a method table
+ * changed since that was last looked up, 2 when the program has one of its own. Lowered code tests a literal in place only at 0. */
+extern int mrbbc_rt_case_eq;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
 extern long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
 extern double mrbbc_rt_fret_d;
@@ -795,6 +795,7 @@ void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opt
 void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
+void mrbbc_str_bytesplice(MV *dst, const MV *recv, const MV *at, const MV *count, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
 enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED, MRBBC_S_PRIVATE_METHOD_DEFINED,
@@ -1071,6 +1072,7 @@ int mrbbc_slice_at(MV *a, int exclude);
  * not frozen, to append). mrbbc_strcat_lit is mrbbc_strcat of the literal. */
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
+int mrbbc_str_store(const MV *a, int size);
 int mrbbc_add_lit(MV *a, const char *p, long n);
 /* a[0] + a[1] of two Strings of one encoding or of two Arrays, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
  * else 0 with nothing done. */
@@ -1637,6 +1639,14 @@ void mrbbc_packed_from(MV *dst, MV *argv, long argc);
  * the String at the offset. */
 void mrbbc_packed_view(MV *dst, MV *argv, long argc);
 void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n);
+/* dst = cls.shared(n): as array, with the records in memory that this process and the ones it forks have in common
+ * (NotImplementedError on a host without it). The next four work on an Integer member (key names it as recv[key] does) in one
+ * step, for those processes too: its value; the value set; the value before n was added; whether it was old and is val now. */
+void mrbbc_packed_shared(MV *dst, const MV *cls, const MV *n);
+void mrbbc_packed_atomic_get(MV *dst, const MV *recv, const MV *key);
+void mrbbc_packed_atomic_set(MV *dst, const MV *recv, const MV *key, const MV *val);
+void mrbbc_packed_fetch_add(MV *dst, const MV *recv, const MV *key, const MV *n);
+void mrbbc_packed_compare_and_set(MV *dst, const MV *recv, const MV *key, const MV *old, const MV *val);
 void mrbbc_packed_array_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block

@@ -34,6 +34,7 @@ or builtin with a vector operand. The back end does not need to know any instruc
   returned.
 - The name is `__nfcxx_vh_<FNV-1a of the line>`, so equal helpers in different files are one symbol. Helpers are
   `weak` and `visibility("hidden")`, and carry `target(...)`, so an AVX2 helper is only called from an AVX2 function.
+  The unit's own instruction sets (`-mavx`) are in that list before the function's: they are looked up once, at the end of the front end.
 - `scripts/pathb-vec-helpers.rb` builds the helpers into one object (`-x c++ -std=gnu++17 -O2 -fPIC
   -flax-vector-conversions -fno-exceptions`). `scripts/pathb-cc.rb` joins it to the QBE object with `ld -r`.
 - Immediates: a constant argument of a builtin is written into the body (`(int)27`). When an intrinsic's immediate is

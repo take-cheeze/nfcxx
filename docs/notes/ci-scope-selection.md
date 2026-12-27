@@ -122,7 +122,44 @@ one, every suite but MMTk's to run in a host leg, and the value layouts, GC stre
 lowered in host legs.
 
 The value 8 suites are three legs (reader and runtime; lowering, GC stress, C and nfcast-rb; native programs, native
-gems and CRuby extensions) and the value 4 and 16 suites two (runtime; lowering), so the slowest leg is a runtime suite
-of about 20 minutes: that suite is bound by one test binary (the native gem test under forced collection with
-`MRBBC_RC`), which more legs would not shorten. A pull request inside the cross filter has 8 legs, as before (three of them
-short), one outside it has 5, and a push to main has 11.
+gems and CRuby extensions). The runtime suites of values 4 and 16 run beside value 8's in the first of them: each ends in one
+test binary on one core (the native gem test under forced collection with `MRBBC_RC`), which more legs would not shorten.
+The lowering suites of values 4 and 16 are a leg.
+
+## Where a job's minutes go
+
+The runners are shared by the open pull requests, so what counts is a run's machine minutes; more legs do not shorten a
+queue. A run of all suites took about 680 of them (December 2026), and these parts were repeated or idle, not tests:
+
+- **The mrbbc lowerer.** Each `mrbbc` leg, the worlds job and each driver leg compiled `mrbbc_lower` when the caches of the
+  driver's helpers missed (3 to 4 minutes), and the lowering suites compiled it once more. `.github/actions/mrbbc-lower` is now
+  its one place: a cache entry keyed on its sources alone, saved right after the build, so that a job of the same run that
+  starts later finds it. It is built at `-O1`: 115 s against 270 s here, the same speed on the prelude and on
+  `pathb-borrowck.rb`, and the same IR. The driver's helpers are also saved before the tests of their leg, not after.
+- **`tests/pathb-borrow/run.sh`** ran its 2,300 checks one at a time (13 to 15 minutes); it now runs one part for each
+  processor (3 minutes 15 on four). `SHARD=I SHARDS=N` runs one part.
+- **`tests/pathb-jit/host.sh` for RISC-V** spent its time in the linker, which relaxed the whole 65 MB library for each of nine
+  programs: 170 s, and 17 s with `--no-relax`.
+- **The order of the `mrbc-rb` list** is by measured seconds (`run_parallel.sh` prints them). A new test of more than about
+  40 s goes to its place in it.
+- **`mrbbc_prelude.rb`** is 218 programs in two value layouts, each a build of the whole prelude (about 8 s, 3 of them the native QBE
+  emitter). Its 47 minutes beside the other tests of `mrbc-rb` set the length of the whole run, whatever the order, so it has a leg of its
+  own. `--prune-uncalled` does not help, as the prelude makes Symbols at run time.
+
+## Short suites share a leg
+
+A pull request that touches the compiler started 41 jobs, and the runners took about 40 at a time for all of the pull requests:
+jobs waited up to 87 minutes for one. A job's setup is only about a minute of that (checkout with submodules is 40 s of it), so
+one more suite in a leg saves little if it runs after the others. But most of the short C++ suites run on one core of four, so
+they run side by side in one leg (`run_parallel.sh`, which prints each suite's time, and the `SKIP` lines of those that pass):
+
+- The short C++ suites were four legs of 22 minutes in all; the longest of them, `tests/pathb-egraph`, also shares its files
+  between processes now (260 s to 118 s with three, the same totals).
+- `tests/uop/run.sh` and `run_poly.sh` were three legs of 13 minutes. The programs of `run.sh` stay in one run of it: two runs would
+  build the library objects in the same directory at once.
+- A suite may join when it works in a temporary directory, and what it builds on first use is renamed into place or locked. The
+  profiler's tests share `build/prof` and some measure the machine, so they run alone at the end.
+- The long legs (`mrbc-rb`, Path B stage 3) stay as they are: one more suite there would lengthen the whole run.
+
+Do not test `matrix.name` in a step's `if:`. The step that restores Chromium for the SYCL leg did, and has not run since the leg
+was renamed; it tests the entry's `playwright` key now, and `tests/ci/scope_check.rb` refuses the other form.

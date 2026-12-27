@@ -1,0 +1,36 @@
+# Two ways out of a loop, and its test is made again after it: the compare of the loop's head is read there, so the loop is
+# not turned round (graphite2's Pass::readRanges).
+export
+function w $fill(l %p, l %end, w %c, l %done) {
+@start
+@head
+	%q =l phi @start %p, @next %r
+	%t =w cnel %q, %end
+	jnz %t, @look, @all
+@look
+	%v =w loaduh %q
+	%f =w ceqw %v, 65535
+	jnz %f, @next, @out
+@next
+	storeh %c, %q
+	%r =l add %q, 2
+	jmp @head
+@all
+	storew 1, %done
+	jmp @out
+@out
+	%u =w add %t, 1
+	ret %u
+}
+
+# >>> driver
+# int fill(unsigned short *, unsigned short *, int, int *);
+# int main(void) {
+#   unsigned short a[4] = {65535, 65535, 1, 65535};
+#   int done = 0;
+#   if (fill(a, a + 2, 7, &done) != 1 || !done || a[0] != 7 || a[1] != 7 || a[2] != 1) return 1;
+#   done = 0;
+#   if (fill(a + 2, a + 4, 7, &done) != 2 || done || a[2] != 1 || a[3] != 65535) return 2;
+#   return fill(a, a, 7, &done) != 1 || !done;
+# }
+# <<<

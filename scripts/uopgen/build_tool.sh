@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a tool of scripts/uopgen (onnx2graph, decide_train) with the host g++ against lib/uop into build/<tool> (nothing when it is
+# Builds a tool of scripts/uopgen (onnx2graph, onnx2hir, decide_train) with the host g++ against lib/uop into build/<tool> (nothing when it is
 # newer than lib/uop and its source). usage: build_tool.sh TOOL [OUT]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -11,4 +11,6 @@ lib=(nfcuop nfcuop_pattern nfcuop_symbolic nfcuop_ut nfcuop_sym_expr nfcuop_shap
 for b in "${lib[@]}"; do g++ -std=c++17 -O2 -c -I lib/uop "lib/uop/$b.cpp" -o "$dir/$b.o" & done
 wait
 mkdir -p "$(dirname "$out")"
-g++ -std=c++17 -O2 -I lib/uop "scripts/uopgen/$tool.cpp" "$dir"/*.o -ldl -o "$out"
+# to another name first: several may build one tool at once, and run it
+g++ -std=c++17 -O2 -I lib/uop "scripts/uopgen/$tool.cpp" "$dir"/*.o -ldl -o "$out.$$"
+mv -f "$out.$$" "$out"

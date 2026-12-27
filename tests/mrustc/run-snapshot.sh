@@ -133,7 +133,10 @@ ok "library crate"
 
 # A changed library file ends the image's use. The copy has the same content and time, and another inode.
 mkdir libs
-cp -as "$std"/. libs/
+# (without the store beside the libraries, where suites that run at the same time write and remove files)
+for file in "$std"/*; do
+  [ "$file" = "$std/nfcxx-snapshot" ] || cp -as "$file" libs/
+done
 compile mrustc "$tmp/libs" "$tmp/ref" "$src"
 export NFCXX_MRUSTC_SNAPSHOT_DIR=$tmp/images2
 compile mrustc-snapshot "$tmp/libs" "$tmp/snap" "$src" && [ "$(how)" = prepared ] || fail "linked libraries"
@@ -156,6 +159,8 @@ for low in 0 3f800000; do
   [ "$(how)" = prepared ] && cmp -s "$tmp/ref.mir" "$tmp/snap.mir" || fail "stack at $low: $(how)"
   # (if the first process is never refused any more, this case has nothing to show)
   grep -q 'the prepared state refers to this process' snap.stderr || fail "stack at $low: not refused"
+  # (here, where what the second process said is still in the file)
+  ls "$NFCXX_MRUSTC_SNAPSHOT_DIR"/*.image >/dev/null 2>&1 || fail "stack at $low: the second process wrote no image"
   same "an image after a stack at $low" restored "$src"
 done
 

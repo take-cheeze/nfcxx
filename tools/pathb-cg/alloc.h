@@ -12,6 +12,7 @@ struct Heap {
   Heap(const Heap &) = delete;
   Heap &operator=(const Heap &) = delete;
   bool outer;
+  static bool on_exit(void (*fn)());
 };
 
 }  // namespace cg

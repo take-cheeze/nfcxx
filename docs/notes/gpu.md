@@ -95,7 +95,8 @@ placeholders, and each device module is registered with the runtime.
   decided differently in the two copies (ggml-cuda's `GGML_CUDA_USE_CUB`: the host launched CUB-path kernels whose
   device bodies were the other branch). The CUDA 11.8+ device code ggml-cuda then compiles needs `movmatrix` asm (a
   PTX template the IR passes through, `be/nfcxx_ir.c`), and the prelude has `__nv_fp8_e4m3`, `__nv_cvt_e8m0_to_bf16raw`
-  and `__nv_fp4x4_e2m1` (software conversions; they match cuda_fp8.hpp and cuda_fp4.hpp bit for bit on all 256 e4m3
+  and `__nv_fp4x4_e2m1` (software conversions; the pair functions, `__nv_cvt_float2_to_fp8x2` and `__nv_cvt_fp8x2_to_halfraw2`, are the
+  hardware's `cvt` from sm_89 on, but not for Vulkan and AMD; they match cuda_fp8.hpp and cuda_fp4.hpp bit for bit on all 256 e4m3
   values and 2 million random floats).
 - **Device-wide CUB** (`cub::DeviceReduce::Sum`, `DeviceScan::InclusiveSum` for float and bf16, and the float/int
   `SortPairs` and `SortPairsDescending` of `DeviceRadixSort`, `DeviceSegmentedRadixSort` and `DeviceSegmentedSort`):
@@ -281,6 +282,29 @@ placeholders, and each device module is registered with the runtime.
   The pass also knows the low bits of a register (its value modulo a power of two, `eval_low`), where the interval is unknown: a
   loop's counter that starts at 0 and goes by 16 is 0 modulo 16, so `(j >> 1) & 1` is 0. Between two labels it goes in the order of
   the text, as the copies of an unrolled body write the same registers (`j + 2`, then `j + 4`).
+  In the same walk two sequences of shifts become one instruction (`combine`): `(e + 127) << 23`, the power of two that scales a block
+  floating-point value, is a `mad.lo` that ptxas makes a LEA, and `(signed char)(word >> 8)` a `bfe.s32`.
+- **Choices** (`pathb-ptx-emit --select=off` to turn off; on by default): `c ? a : b` whose arms only read registers and do at most two
+  operations that cannot trap is a `selp` and not a branch (`Fn::choice`), and `min` or `max` when it chooses between the two integers
+  that `c` compares. ptxas made two predicated moves of the branches, with a compare for each integer min and max. With these two and the
+  conversions above InstantGS's optimizer step has 8,400 instructions, not 10,384 (nvcc: 6,456), and takes 253 ms, not 342 (nvcc: 211).
+- **Checks beside warp operations** (`pathb-ptx-emit --check-stop=trap` for the old form; `Fn::stop_threads`): ptxas guards every shuffle
+  and vote after a `trap` that single threads may reach with `BRA.DIV` and `WARPSYNC`. In a function with warp-wide operations (sm_70 on) a
+  check that is not voted is therefore a predicated store to address 0 and an `exit`. The launch still ends with an error, but
+  `cudaErrorIllegalAddress`, not the trap's.
+- **half2 compares** are one `set.<op>.u32.f16x2` that gives the mask, not a `setp` and two `selp`.
+- **Last passes over the PTX text** (`tools/pathb-ptx-emit/mem_opt.cpp`, `--mem-opt=off` to turn off). They follow registers with one definition, or
+  within straight code, and leave anything else alone:
+  - a load through `cvta.const` is an `ld.const`, and atomics name their state space;
+  - an atomic whose result nobody reads is a `red`;
+  - 64-bit integers of which only the low half is read are 32-bit; a 64-bit product of widened values is a `mul.wide`, or a shift;
+  - `(j + 6) >> 1`, where j is a multiple of 8, is `(j >> 1) + 3`, and the constant leaves a 32-bit product behind it (`shifts`): the elements
+    of an unrolled loop's chunk are at constant distances from one base. A data-flow analysis over the blocks says what each register is a
+    constant distance from;
+  - a signed byte of a word to float is `cvt.rn.f32.s8`;
+  - the members of a `float4` or `float2` are one `.v4` or `.v2` access when the pointer's type gives the alignment. Three of the four
+    members are enough for a load. A base computed twice counts as one (`value()` numbers the computations).
+- `min` and `max` of two floats are `fminf` and `fmaxf`, as in CUDA: a NaN loses. A float divided by a power of two is a product.
 - **Hoisted null checks** (`NFCXX_CUDA_CHECKS` governs them; `pathb-ptx-emit --check-hoist=off` keeps each in its loop;
   on by default): a null check in a loop's body of a pointer whose null root (a kernel pointer parameter, or a pointer
   field of a byval parameter read at the function's top level) cannot change, reached on every trip before the body can
@@ -290,7 +314,7 @@ placeholders, and each device module is registered with the runtime.
   slot that a later store overwrites before any read (`vgate = nullptr; vgate = fusion.gate;`).
 - **Occupancy steps** (`NFCXX_CUDA_OCCUPANCY=0` to turn off; on by default): ptxas runs through
   `scripts/ptxas-occupancy.rb`, which gives a kernel with `__launch_bounds__` whose register count misses one more block
-  per SM by at most 8 registers a thread, and which keeps fewer than half the SM's warps resident, a `.maxnreg` of the step
+  per SM by at most 8 registers a thread (or a quarter more blocks by at most a fifth of its registers), and which keeps fewer than half the SM's warps resident, a `.maxnreg` of the step
   and compiles again, keeping the cap only where nothing spills and the stack frame does not grow (a kernel at half
   the warps or more hides its latency already: the q4_0 mul_mat_vec_q without the gate went from 9.69 to 9.93 us at 12
   blocks, and the fused-gate one at 80 registers, 24 of 48 warps, from 18.8 to 20.5 us for 1216 blocks capped to 72). With `.maxntid` ptxas may use up to 255 registers and lands where its schedule

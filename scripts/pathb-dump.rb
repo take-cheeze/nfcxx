@@ -29,6 +29,9 @@ given_dirs = []       # the include directories and the forced includes as given
 given_includes = []
 user_opts = []
 mode = "il"
+pch_create = nil
+pch_use = nil
+pch_verbose = false
 hosted = ENV["PATHB_HOSTED"].to_s.empty? ? "1" : ENV["PATHB_HOSTED"]
 target = ""
 eh_runtime = false
@@ -52,6 +55,10 @@ while i < args.size
   arg = args[i]
   case arg
   when "--ir" then mode = "ir"
+  when "--no-emit" then mode = "none"
+  when /\A--create[-_]pch=/ then pch_create = HostSys.abs_path(arg.sub(/\A--create[-_]pch=/, ""))
+  when /\A--use[-_]pch=/ then pch_use = HostSys.abs_path(arg.sub(/\A--use[-_]pch=/, ""))
+  when "--pch-verbose", "--pch_verbose" then pch_verbose = true
   when "--stats" then env["NFCXX_PATHB_STATS"] = "1"
   when "--ir-loc" then env["NFCXX_IR_LOC"] = "1"
   when "--ir-scopes" then env["NFCXX_IR_SCOPES"] = "1"
@@ -127,7 +134,15 @@ while i < args.size
     given_includes << v if File.exist?(v)
     # gcc looks for FILE in the working directory first, then along the include path (-I, -isystem): a name that is not
     # there is left as it is for the front end to search
-    user_opts.push("--preinclude", File.exist?(v) ? HostSys.abs_path(v) : v)
+    abs_inc = File.exist?(v) ? HostSys.abs_path(v) : v
+    user_opts.push("--preinclude", abs_inc)
+    # Auto-use an EDG precompiled header beside -include FILE (FILE.gch) when present and no explicit PCH option was given
+    if pch_create.nil? && pch_use.nil? && ENV["NFCXX_NO_PCH"] != "1" && File.exist?(v)
+      gch = "#{abs_inc}.gch"
+      if File.file?(gch) && (File.open(gch, "rb") { |fh| fh.read(18) } rescue nil) == "EDG C/C++ version "
+        pch_use = gch
+      end
+    end
   when /\A--gnu[-_]version=/ then user_gnu = ["--gnu_version=#{arg.sub(/\A--gnu[-_]version=/, "")}"]
   # the front end's own limit on constexpr call nesting (default 256): 1 stops its interpreter from folding a large
   # container initializer, which crashes it under C++20 and later (docs/notes/pathb-borrowck.md, "Front-end crashes")
@@ -258,6 +273,11 @@ end
 # Hosted on Linux aarch64: an empty math-vector header stands in for GCC's AdvSIMD/SVE one
 if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "arm64")
   darwin_opts.push("-I", "#{ROOT}/lib/pathb/linux-aarch64-include")
+end
+if pch_create
+  user_opts.push("--create_pch=#{pch_create}", pch_verbose ? "--pch_verbose" : "--no_pch_messages")
+elsif pch_use
+  user_opts.push("--use_pch=#{pch_use}", pch_verbose ? "--pch_verbose" : "--no_pch_messages")
 end
 env["NFCXX_PATHB_MODE"] = mode
 # the front end adds the host's /usr/include last unless USR_INCLUDE names another: a header newlib or MinGW-w64 lacks is missing there

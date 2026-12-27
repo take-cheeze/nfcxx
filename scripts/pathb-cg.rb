@@ -14,7 +14,7 @@ module PathbCg
 
   module_function
 
-  def sources = Dir.glob("#{ROOT}/tools/pathb-cg/*.{cpp,h}").sort
+  def sources = Dir.glob("#{ROOT}/tools/{pathb-cg,qbe-as}/*.{cpp,h}").sort << "#{ROOT}/be/nfcxx_repro.h"
 
   def stale? = !File.file?(BIN) || sources.any? { |s| File.mtime(s) > File.mtime(BIN) }
 
@@ -45,8 +45,8 @@ module PathbCg
 
   def compile(tmp)
     cxx = (ENV["CXX"].to_s.empty? ? "c++" : ENV["CXX"]).split
-    srcs = sources.grep(/\.cpp\z/)
-    objs = srcs.map { |s| "#{tmp}/#{File.basename(s, '.cpp')}.o" }
+    srcs = sources.grep(/\.cpp\z/).reject { |s| s.end_with?("/qbe-as/main.cpp", "/qbe-as/lib.cpp") }
+    objs = srcs.map { |s| "#{tmp}/#{s.split('/').last(2).join('-').delete_suffix('.cpp')}.o" }
     # (nothing of the compiler's goes to the standard output, which is a caller's value)
     ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", "-pthread", "-c", s, "-o", o, out: :err) } }.map(&:value).all?
     static = RUBY_PLATFORM.include?("darwin") ? [] : %w[-static-libstdc++ -static-libgcc] # (Apple's clang has neither)

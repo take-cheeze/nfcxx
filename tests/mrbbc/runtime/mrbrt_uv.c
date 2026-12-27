@@ -1,5 +1,8 @@
 /* Synchronous Ruby operations on libuv. NULL callbacks complete before returning, so no Ruby stack/GC pointer escapes.
  * Every filesystem request is cleaned on success and failure. No event loop or worker callback owns a Ruby value. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1 /* flock, SIGWINCH: what POSIX has not */
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -30,6 +33,24 @@ int mrbbc_uv_open(const char *path, int writing) {
   int result = uv_fs_open(NULL, &req, path, flags, 0666, NULL);
   uv_fs_req_cleanup(&req);
   return result;
+}
+
+int mrbbc_uv_open_at(const char *path, long long offset) {
+#ifdef _WIN32
+  (void)path;
+  (void)offset;
+  return UV_ENOSYS;
+#else
+  uv_fs_t req;
+  int fd = uv_fs_open(NULL, &req, path, O_WRONLY | O_CREAT, 0666, NULL);
+  uv_fs_req_cleanup(&req);
+  if (fd >= 0 && lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+    int e = uv_translate_sys_error(errno);
+    close(fd);
+    return e;
+  }
+  return fd;
+#endif
 }
 
 int mrbbc_uv_close(int fd) {

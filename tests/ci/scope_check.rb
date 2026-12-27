@@ -93,6 +93,13 @@ workflow = File.read(File.expand_path('../../.github/workflows/ci.yml', __dir__)
 check.call('ci.yml takes the test matrix from the selection step') do
   workflow.include?('fromJSON(needs.pathb-changes.outputs.test_matrix)') && workflow.include?('test_matrix: ${{ steps.paths.outputs.test_matrix }}')
 end
+# What a leg runs from the isolated trees must start the general suites when it changes.
+matrix.flat_map { |entry| entry['run'].scan(%r{(?:#{CiScope::ISOLATED_PREFIXES.join('|')})[\w./-]+}) }.uniq.each do |path|
+  check.call("a change to #{path}, which a test leg runs, selects the general suites") do
+    CiScope.select('pull_request', [path])['full_ci'] == 'true'
+  end
+end
+check.call('ci.yml tests no leg by its name') { !workflow.match?(/if:.*matrix\.name\s*==/) }
 check.call('ci.yml has no gcc_only gating (comments aside)') do
   workflow.lines.reject { |line| line.lstrip.start_with?('#') }.none? { |line| line.include?('gcc_only') }
 end
@@ -126,9 +133,9 @@ check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_s
 end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
-MRBBC_LEGS = ['reader and runtime (value 8)', 'Cortex-M4 (qemu) value cases'].freeze
+MRBBC_LEGS = ['reader and runtime (values 8, 4 and 16)', 'Cortex-M4 (qemu) value cases'].freeze
 
-def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc = false)
+def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc = false, nfld = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
     'full_ci' => full.to_s, 'changed' => pathb.to_s, 'macos' => full.to_s,
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
@@ -136,11 +143,12 @@ def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc
     'mrbbc_changed' => mrbbc.to_s,
     'mrbbc_matrix' => JSON.generate(MRBBC_LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'ocamlbc_changed' => ocamlbc.to_s,
-    'mrustc_changed' => mrustc.to_s
+    'mrustc_changed' => mrustc.to_s,
+    'nfld_changed' => nfld.to_s
   } } }
   [[CiScope::FULL_JOBS, full], [CiScope::MACOS_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
    [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc],
-   [CiScope::MRUSTC_JOBS, mrustc]].each do |names, enabled|
+   [CiScope::MRUSTC_JOBS, mrustc], [CiScope::NFLD_JOBS, nfld]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
   end
   needs[CiScope::SELF_AOT_JOB] = { 'result' => bc2cpp ? 'success' : 'skipped' }
@@ -262,6 +270,51 @@ check.call('the ocamlbc job runs tests/ocamlbc/run.sh') do
   ci_workflow.fetch('jobs').fetch('ocamlbc').fetch('steps').any? { |step| step['run'].to_s.include?('tests/ocamlbc/run.sh') }
 end
 check.call('no separate ocamlbc workflow') { !File.exist?(File.join(repo, '.github/workflows/ocamlbc.yml')) }
+
+# nfld: as ocamlbc, its job is selected by its own filter and must have run when selected.
+check.call('nfld change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, false, true), nil, 'pull_request'); true }
+%w[skipped failure cancelled].each do |status|
+  needs = outcomes(false, false, false, false, false, false, true)
+  needs['nfld']['result'] = status
+  rejects.call("nfld change: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
+end
+needs = outcomes(false, false)
+needs['nfld']['result'] = 'success'
+rejects.call('no nfld change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
+['', 'unknown', nil, true].each do |value|
+  needs = outcomes(false, false, false, false, false, false, true)
+  needs['pathb-changes']['outputs']['nfld_changed'] = value
+  rejects.call("invalid nfld changed=#{value.inspect}") { CiScope.validate(needs) }
+end
+nfld_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
+                                        .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('nfld')
+nfld_matches = lambda do |path|
+  nfld_filter.any? do |glob|
+    glob.end_with?('/**') ? path.start_with?(glob.delete_suffix('**')) : File.fnmatch?(glob, path, File::FNM_PATHNAME)
+  end
+end
+# What the suites read ($repo/PATH in tests/nfld) and what the native build is made of (tools/mrbbc, its runtime, its launcher)
+nfld_read = Dir[File.join(repo, 'tests/nfld/*.sh')].flat_map { |file| File.read(file).scan(%r{\$repo["']?/([\w./-]+)}).flatten }
+                                                  .uniq.reject { |path| path.start_with?('build/') }.map do |path|
+  File.directory?(File.join(repo, path)) ? "#{path.chomp('/')}/a" : path
+end
+check.call('the nfld suites name repository paths') { nfld_read.length >= 4 }
+check.call("the nfld filter covers what the suites read (#{nfld_read.reject(&nfld_matches).join(' ')})") { nfld_read.all?(&nfld_matches) }
+%w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
+   scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb scripts/pathb-qbe-emit.rb .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
+  check.call("the nfld filter covers #{path}") { nfld_matches.call(path) }
+end
+%w[docs/notes/nfld.md tools/ocamlbc/ocaml_lower.cpp lib/ast/rb/a.rb].each do |path|
+  check.call("the nfld filter leaves out #{path}") { !nfld_matches.call(path) }
+end
+Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64|script|riscv|compress)\.sh\z/).each do |file| # (run.sh runs the others)
+  check.call("the nfld job runs tests/nfld/#{file}") do
+    ci_workflow.fetch('jobs').fetch('nfld').fetch('steps').any? { |step| step['run'].to_s.include?("tests/nfld/#{file}") }
+  end
+end
+%w[options gnu aarch64 script riscv compress].each do |name|
+  check.call("run.sh runs #{name}.sh") { File.read(File.join(repo, 'tests/nfld/run.sh')).include?("\"$here/#{name}.sh\"") }
+end
 
 # mrustc: as ocamlbc, its job is selected by its own filter and must have run when selected.
 check.call('mrustc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, true), nil, 'pull_request'); true }

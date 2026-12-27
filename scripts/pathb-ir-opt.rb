@@ -266,7 +266,8 @@ end
 NODE_WEIGHT = Hash.new(1).merge(
   "function" => 0, "slot" => 0, "params" => 0, "param" => 0, "noalias-ro" => 0, "ret" => 0, "weak" => 0, "const" => 0, "type" => 0,
   "ptr" => 0, "volatile" => 0, "struct" => 0, "array" => 0, "union" => 0, "enum" => 0, "func" => 0,   # type forms
-  "block" => 0, "then" => 0, "else" => 0, "body" => 0, "step" => 0, "let" => 0, "addr" => 0, "offset" => 0, "bitcast" => 0,
+  "block" => 0, "then" => 0, "else" => 0, "body" => 0, "step" => 0, "let" => 0, "eval" => 0, "addr" => 0, "offset" => 0, "bitcast" => 0,
+  "sret" => 0, "byval" => 0, "nonnull" => 0, "return" => 0,
   "decl" => 0, "scope-end" => 0, "life-start" => 0, "life-end" => 0, "loc" => 0,
   "call" => 4, "if" => 2, "switch" => 2, "loop" => 3, "break" => 1, "continue" => 1
 ).freeze
@@ -2047,6 +2048,26 @@ def split_fields(acc)
   out
 end
 
+# --device-module: the width of the pieces in which a field of type t at offset k of the memory side of a copy must be moved, when the
+# copy's alignment does not allow the whole (the GPU faults on a misaligned access); nil when it does, or when no alignment is given.
+def unaligned_piece(copy, k, t)
+  return nil unless $device_module && copy.length >= 5
+  size = scalar_size_of(t).to_i
+  w = [copy[4].to_i, 1].max
+  w /= 2 while w > 1 && k % w != 0
+  size > w && SPLIT_INT.key?(size) && SPLIT_INT.key?(w) ? w : nil
+end
+
+# The pointers to those pieces, from p + k: offset in the field => register
+def piece_pointers(p, k, t, w, fresh, out)
+  at = {}
+  0.step(scalar_size_of(t).to_i - 1, w) do |o|
+    at[o] = fresh.call
+    out << ["let", at[o], ["ptr", SPLIT_INT[w]], ["offset", p, (k + o).to_s]]
+  end
+  at
+end
+
 # The statements that leave the value of type t at offset k of the object, whose fields are fs, in the register v.
 # slot_of: the field slot's name of an offset; tmp: makes a scalar slot of a type, for a value moved between an integer and
 # a float or a pointer as bits.
@@ -2577,6 +2598,13 @@ def sroa_function(children, counter)
       end
       fs_of.call(db[0]).each do |k, t|
         next if done[k - db[1]] || done[k]
+        if (w = unaligned_piece(s, k, t))   # memcpy(&word, bytes, 4)
+          v = fresh.call
+          at = piece_pointers(s[3], k, t, w, fresh, out)
+          out.concat(split_load(v, t, 0, at.transform_values { SPLIT_INT[w] }, lambda { |o| at[o] }, fresh, tmp))
+          out << ["store", t, "$" + field_name.call(db[0], db[1] + k), v]
+          next
+        end
         q = fresh.call
         v = fresh.call
         out << ["let", q, ["ptr", t], ["offset", s[3], k.to_s]]
@@ -2607,6 +2635,12 @@ def sroa_function(children, counter)
       fs_of.call(sb[0]).each do |k, t|
         next if done[k]
         v = fresh.call
+        if (w = unaligned_piece(s, k, t))
+          out << ["let", v, t, ["load", t, "$" + field_name.call(sb[0], sb[1] + k)]]
+          at = piece_pointers(s[2], k, t, w, fresh, out)
+          out.concat(split_store(v, t, 0, at.transform_values { SPLIT_INT[w] }, lambda { |o| at[o] }, fresh, tmp))
+          next
+        end
         q = fresh.call
         out << ["let", v, t, ["load", t, "$" + field_name.call(sb[0], sb[1] + k)]]
         out << ["let", q, ["ptr", t], ["offset", s[2], k.to_s]]

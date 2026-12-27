@@ -18,6 +18,7 @@
 #   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
+#   pass:    choice.cu (choices between two values, shifts that combine) and fp8x2.cu (cuda_fp8.h's pair conversions).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -121,6 +122,16 @@ if "$root/nfcxx" -c -I"$cuda/include" isinf_assume_mutant.cu -o "$out/ia.o" > "$
 else
   echo "FAIL isinf_assume_mutant: the mutant was not caught"; fail=1
 fi
+pass choice.cu "choice: no error, 0 mismatches"
+# choice.cu's choices between the compared values are min and max, its bytes of a word bfe, its shifted sums mad (PTX)
+NFCXX_CU_CACHE=$out/ch NFCXX_KEEP_DEVICE_IR=$out/choice "$root/nfcxx" -c -I"$root/lib/cuda/host" -I"$cuda/include" choice.cu -o "$out/ch.o" > "$out/ch.log" 2>&1 || true
+"$root/build/pathb-ptx-emit" --emit --sm=75 --f2i=convert --int=gpu "$out/choice.post" > "$out/choice.ptx" 2>> "$out/ch.log" || true
+shape=$(for i in min.s32 max.s32 min.u32 max.u32 min.s64 max.s64 bfe.s32 mad.lo.s32; do grep -c "^  $i " "$out/choice.ptx" || true; done | xargs)
+if [ "$shape" = "3 5 1 1 1 1 5 5" ]; then echo "choice: one instruction each: ok"
+else echo "FAIL choice: min, max, bfe, mad: $shape (want 3 5 1 1 1 1 5 5)"; fail=1; fi
+# the 8-bit float pairs: the hardware's conversions from sm_89 on, integer code below (sm_75's PTX, which the driver compiles for this GPU)
+pass fp8x2.cu "fp8x2: no error, 0 pairs unpacked and 0 packed wrong"
+NFCXX_SM=75 NFCXX_CUDA_JIT=1 pass fp8x2.cu "fp8x2: no error, 0 pairs unpacked and 0 packed wrong"
 pass cg_tile.cu "cg tile: no error, 0 mismatches"
 pass cub_block.cu "cub block: no error, 0 mismatches"
 pass shared_align.cu "shared align: no error, 0 mismatches"
@@ -128,6 +139,18 @@ pass nsdmi_leaf.cu "nsdmi leaf: no error, 0 mismatches"
 pass launch_arrow_args.cu "launch arrow args: no error, 0 mismatches"
 pass device_const_scalar.cu "device const scalar: no error, 0 mismatches"
 pass half2_cmp.cu "half2 cmp: no error, 0 mismatches"
+# the emitter's last passes (mem_opt.cpp): constant bank loads, reductions, 32-bit arithmetic, vector accesses, bytes to float
+pass mem_opt.cu "mem opt: no error, 0 wrong"
+NFCXX_SM=75 NFCXX_CUDA_JIT=1 pass mem_opt.cu "mem opt: no error, 0 wrong"
+NFCXX_IR_OPT=off pass mem_opt.cu "mem opt: no error, 0 wrong"
+pass memcpy_unaligned.cu "memcpy unaligned: no error, 0 wrong"
+pass shift_offsets.cu "shift offsets: no error, 0 wrong"
+NFCXX_IR_OPT=off pass shift_offsets.cu "shift offsets: no error, 0 wrong"
+# a check that one thread fails alone, in kernels with warp-wide operations: a fault and an exit, no trap, and the grid ends with an error
+pass check_stop.cu "check stop: 0 wrong"
+for m in bounds null; do
+  if run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/check_stop" $m 2>&1) && [ "$run" = "check stop $m: stopped" ]; then echo "check stop $m: ok"; else echo "FAIL check stop $m: $run"; fail=1; fi
+done
 pass device_forms.cu "device forms: no error, 0 mismatches"
 pass member_ref.cu "member ref: no error, 0 mismatches"
 pass cub_device_int.cu "cub device int: no error, 0 mismatches"

@@ -20,6 +20,7 @@ module PathbEgraph
   INF = Float::INFINITY
   TERMINATORS = %w[br condbr switch ret unreachable eh-entry].freeze
   TYPE_HEADS = %w[ptr struct union array fn].freeze
+  TYPE_HEAD_SET = TYPE_HEADS.to_h { |h| [h, true] }.freeze
   # Checked operators: they may trap, so they are never removed while they can trap. A node of one is built only
   # when its operands are pure values; it is never merged with another node of the same operator (each one keeps
   # its own site, see build_checked), and it is folded only where it cannot trap (fold_checked).
@@ -463,10 +464,6 @@ module PathbEgraph
       @max_nodes = nodes
       @types = {}
       fn.params[1..].each { |p| @types[p[1]] = p[3] }
-      fn.blocks.each_value do |blk|
-        blk[:phis].each { |ph| @types[ph.name] = ph.type }
-        blk[:instrs].each { |i| @types[i[1]] = i[2] if head(i) == "let" }
-      end
       @subst = {}      # a dropped let => the operand that replaces it (global; registers are unique)
       @subst_applied = 0   # the size of @subst when apply_subst last ran
       @fresh = 0
@@ -475,9 +472,13 @@ module PathbEgraph
       @safe_checked = {} # checked let registers proven non-trapping by interval analysis
       @def_expr = {}    # register => RHS of its defining let (for cross-block branch fact extraction)
       fn.blocks.each_value do |blk|
+        blk[:phis].each { |ph| @types[ph.name] = ph.type }
         blk[:instrs].each do |i|
           collect_slot_reads(i, @read_slots)
-          @def_expr[i[1]] = i[3] if head(i) == "let"
+          if head(i) == "let"
+            @types[i[1]] = i[2]
+            @def_expr[i[1]] = i[3]
+          end
         end
       end
       analyze_addresses
@@ -1371,17 +1372,34 @@ module PathbEgraph
     end
 
     def build_node(t, rv)
+      n_rv = rv.size
+      if (n_rv == 4 || n_rv == 3) && (t1 = rv[1]) && (t1.is_a?(String) || (t1.is_a?(Array) && TYPE_HEAD_SET.key?(head(t1))))
+        k0 = kid_class(rv[2])
+        if k0
+          if n_rv == 3
+            op = PathbEgraph.op_id(rv[0])
+            tid = PathbEgraph.type_id(t)
+            a0 = PathbEgraph.type_id(t1)
+            return hashcons(op, tid, 1, k0, 0, nil, a0, nil, stat_id(op, tid, a0 * 8 + 1))
+          elsif (k1 = kid_class(rv[3]))
+            op = PathbEgraph.op_id(rv[0])
+            tid = PathbEgraph.type_id(t)
+            a0 = PathbEgraph.type_id(t1)
+            return hashcons(op, tid, 2, k0, k1, nil, a0, nil, stat_id(op, tid, a0 * 8 + 2))
+          end
+        end
+      end
       args = []
       kids = []
       i = 1
-      while i < rv.size
+      while i < n_rv
         x = rv[i]
         i += 1
         k = kid_class(x)
         if k
           args << kids.size
           kids << k
-        elsif x.is_a?(String) || (x.is_a?(Array) && TYPE_HEADS.include?(head(x)))
+        elsif x.is_a?(String) || (x.is_a?(Array) && TYPE_HEAD_SET.key?(head(x)))
           args << x
         else
           return nil
@@ -2254,8 +2272,10 @@ module PathbEgraph
     # Operators that read or compute but never write memory; a `let` of one of them keeps the memory state.
     MEMORY_FREE = (PURE_OPS + %w[bitcast bfload cshl cshr wshl cdiv crem pdiff fconv cf2i p2i i2p lt.f le.f fadd fsub fmul
                                 fdiv fneg i2f u2f]).freeze
+    MEMORY_FREE_SET = MEMORY_FREE.to_h { |o| [o, true] }.freeze
     # Operators that read memory (a silent instruction neither reads nor writes it).
     READS_MEMORY = %w[load load.v bfload bfload.v call vaarg].freeze
+    READS_MEMORY_SET = READS_MEMORY.to_h { |o| [o, true] }.freeze
 
     # The slot key of a plain load `(load T $"x")`, or nil.
     def plain_slot_load(rv) = head(rv) == "load" ? mem_key(rv[2]) : nil
@@ -2265,10 +2285,18 @@ module PathbEgraph
       return false unless x.is_a?(Array)
 
       h = head(x)
-      return false if TYPE_HEADS.include?(h)
-      return true if h && !MEMORY_FREE.include?(h)
+      return false if TYPE_HEAD_SET.key?(h)
+      return true if h && !MEMORY_FREE_SET.key?(h)
 
-      x.any? { |y| memory_write?(y) }
+      i = 1
+      n = x.size
+      while i < n
+        y = x[i]
+        return true if y.is_a?(Array) && memory_write?(y)
+
+        i += 1
+      end
+      false
     end
 
     # True when a statement may write memory other than by a store to a known location (a call, a copy, a volatile or
@@ -2301,26 +2329,34 @@ module PathbEgraph
       @roots = {}
       @escaping = {}
       @all_escape = false
-      @fn.blocks.each_value do |b|
-        if b[:instrs].any? { |i| calls_setjmp?(i) }
-          @all_escape = true
-          break
+      derive_lets = []
+      @fn.blocks.each_value do |blk|
+        blk[:instrs].each do |i|
+          @all_escape = true if !@all_escape && calls_setjmp?(i)
+          if head(i) == "let"
+            rv = i[3]
+            derive_lets << [i[1], rv] if rv.is_a?(Array) && DERIVE_BASE.key?(head(rv))
+          end
         end
       end
-      changed = true
-      while changed
-        changed = false
-        each_let do |r, rv|
-          next if @roots.key?(r)
+      unless derive_lets.empty?
+        changed = true
+        while changed
+          changed = false
+          derive_lets.each do |r, rv|
+            next if @roots.key?(r)
 
-          base, delta = derivation(rv)
-          root = base && root_of(base)
-          next unless root
+            base, delta = derivation(rv)
+            root = base && root_of(base)
+            next unless root
 
-          @roots[r] = [root[0], root[1] && delta ? root[1] + delta : nil]
-          changed = true
+            @roots[r] = [root[0], root[1] && delta ? root[1] + delta : nil]
+            changed = true
+          end
         end
       end
+      return if @roots.empty? && @fn.header.none? { |h| head(h) == "slot" }
+
       @fn.blocks.each_value do |blk|
         blk[:instrs].each do |i|
           case head(i)
@@ -2366,14 +2402,22 @@ module PathbEgraph
     end
 
     def int_or_nil(x)
-      Integer(x.to_s, 10)
+      return x if x.is_a?(Integer)
+
+      s = x.is_a?(String) ? x : x.to_s
+      b = s.getbyte(0)
+      return nil unless b && ((b >= 48 && b <= 57) || b == 45 || b == 43)
+
+      Integer(s, 10)
     rescue ArgumentError
       nil
     end
 
     # [slot key, offset] of an address operand: a slot's own address, or a derived address; nil otherwise.
     def root_of(op)
-      return [slot_key(op), 0] if slot_key(op)
+      if (k = slot_key(op))
+        return [k, 0]
+      end
 
       @roots[op] if reg?(op)
     end
@@ -2382,15 +2426,20 @@ module PathbEgraph
     def escape_in(x, allowed = nil)
       case x
       when Array
-        x.each do |y|
+        i = 0
+        n = x.size
+        while i < n
+          y = x[i]
+          i += 1
           # a string that is not a derived address marks nothing (the String branch below)
           next if y.is_a?(String) && !@roots.key?(y)
 
           escape_in(y, allowed)
         end
       when Ref
-        k = slot_key(x)
-        @escaping[k] = true if k && !x.equal?(allowed)
+        if x.sigil == "$" && !x.equal?(allowed)
+          @escaping[slot_key(x)] = true
+        end
       when String
         if reg?(x) && @roots.key?(x) && !x.equal?(allowed)
           @escaping[@roots[x][0]] = true
@@ -2400,57 +2449,85 @@ module PathbEgraph
 
     def calls_setjmp?(x)
       return false unless x.is_a?(Array)
-      return true if x.any? { |y| y.is_a?(Ref) && y.sigil == "&" && SETJMP_NAMES.include?(y.raw) }
 
-      x.any? { |y| calls_setjmp?(y) }
+      i = 0
+      n = x.size
+      while i < n
+        y = x[i]
+        i += 1
+        if y.is_a?(Ref)
+          return true if y.sigil == "&" && SETJMP_NAMES.key?(y.raw)
+        elsif y.is_a?(Array)
+          return true if calls_setjmp?(y)
+        end
+      end
+      false
     end
 
     # The memory location of an address operand: a slot's own address (its key), or a derived address with a known
     # offset (the slot key and the offset). nil for an unknown location.
     def mem_key(op)
-      return slot_key(op) if slot_key(op)
-      return nil unless reg?(op) && @roots[op] && @roots[op][1]
+      if (k = slot_key(op))
+        return k
+      end
+      return nil unless reg?(op) && (r = @roots[op]) && r[1]
 
-      root, off = @roots[op]
+      root, off = r
       off.zero? ? root : "#{root}\u0001#{off}"
     end
 
     # The slot an address operand names (its own key, or a derived address's), or nil.
     def addr_root(op)
-      root_of(op)&.first
+      if (k = slot_key(op))
+        return k
+      end
+
+      (r = @roots[op]) && r[0] if reg?(op)
     end
 
     def root_key(k) = k.split("\u0001", 2).first
 
     def kill_root(root, keep)
-      @mem.keys.each { |k| @mem.delete(k) if k != keep && @mem[k][MEM_ROOT] == root }
+      @mem.delete_if { |k, v| k != keep && v[MEM_ROOT] == root }
     end
 
     # The slots that escape lose their remembered values (a call or a pointer write may write them).
     def forget_escaping
       return if @mem.empty?
 
-      @mem.keys.each { |k| @mem.delete(k) if @all_escape || @escaping.key?(@mem[k][MEM_ROOT]) }
+      if @all_escape
+        @mem.clear
+      else
+        @mem.delete_if { |_k, v| @escaping.key?(v[MEM_ROOT]) }
+      end
     end
 
     # True when an instruction contains a read of memory (a load of any kind, a call).
     def reads_memory?(x)
       return false unless x.is_a?(Array)
-      return true if READS_MEMORY.include?(head(x))
+      return true if READS_MEMORY_SET.key?(head(x))
 
-      x.any? { |y| reads_memory?(y) }
+      i = 1
+      n = x.size
+      while i < n
+        y = x[i]
+        return true if y.is_a?(Array) && reads_memory?(y)
+
+        i += 1
+      end
+      false
     end
 
     # Runs before the instruction's own value is classified: a write that may touch any slot forgets every
     # remembered value, and a plain store records the value its slot now holds.
     def memory_step(ins)
       if head(ins) == "store" && (root = addr_root(ins[2]))
-        forget_escaping if memory_write?(ins[3])
-        kill_root(root, mem_key(ins[2]))
+        forget_escaping if !@mem.empty? && memory_write?(ins[3])
+        kill_root(root, mem_key(ins[2])) unless @mem.empty?
         note_store(ins)
         return
       end
-      forget_escaping if clobbers?(ins)
+      forget_escaping if !@mem.empty? && clobbers?(ins)
     end
 
     def forget_memory = (@mem = {})
@@ -2519,19 +2596,24 @@ module PathbEgraph
     def dead_stores(instrs)
       dead = {}
       pending = {}   # slot key => index of a removable store with no read after it
-      instrs.each_with_index do |ins, idx|
-        unless !clobbers?(ins) && !reads_memory?(ins)
+      idx = 0
+      n = instrs.size
+      while idx < n
+        ins = instrs[idx]
+        if pending.empty?
+          if head(ins) == "store" && (k = slot_key(ins[2])) && !@read_slots.include?(k)
+            if !clobbers?(ins) && !reads_memory?(ins) && (reg?(ins[3]) || const_operand?(ins[3]))
+              pending[k] = idx
+            end
+          end
+        elsif clobbers?(ins) || reads_memory?(ins)
           pending.clear
-          next
+        elsif head(ins) == "store" && (k = slot_key(ins[2])) && !@read_slots.include?(k)
+          dead[pending[k]] = true if pending.key?(k)
+          pending.delete(k)
+          pending[k] = idx if reg?(ins[3]) || const_operand?(ins[3])
         end
-        next unless head(ins) == "store" && slot_key(ins[2])
-
-        k = slot_key(ins[2])
-        next if @read_slots.include?(k)
-
-        dead[pending[k]] = true if pending.key?(k)
-        pending.delete(k)
-        pending[k] = idx if reg?(ins[3]) || const_operand?(ins[3])
+        idx += 1
       end
       dead
     end
@@ -2820,6 +2902,8 @@ module PathbEgraph
 
     # x with @subst applied; x itself (not a copy) when nothing in it is replaced (no pass changes a form in place).
     def subst_deep(x)
+      return x if @subst.empty?
+
       case x
       when Array
         y = nil

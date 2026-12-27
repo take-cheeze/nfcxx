@@ -1,5 +1,6 @@
 // The layers layers.cpp runs, their data, and a plain convolution of them. The host computes the answers with this too
 // (-DEXPECTED: a program that writes them), so that the board gets only those.
+#include "cpu.h"
 #include "driver.h"
 
 static uint32_t random_state = 1;
@@ -53,6 +54,8 @@ static Layer layer(int i) {
         if (depthwise) l.depthwise = true, l.k = l.c, l.max = pick(0, 1);
         if (depthwise && pick(0, 1)) l.pool = true;
         l.small = KERNELS == 4 && i % 4 == 3 && !l.pool;
+        l.two = KERNELS == 4 && i % 2 == 0 && l.depthwise && !l.sum && !l.max;
+        if (l.two) l.pool = false, l.kw = l.kh = 3, l.sy = 1, l.left = pick(0, 2), l.right = pick(0, 2), l.top = pick(0, 2), l.bottom = pick(0, 2);
         if (depthwise && pick(0, 2) == 0) l.sum = true, l.max = false, l.kw = l.kh = l.sx = l.sy = 1, l.left = l.right = l.top = l.bottom = 0;
         if (l.left + l.w + l.right >= l.kw && l.top + l.h + l.bottom >= l.kh && l.macs() < 1000000 && plan(l).kernels) return l;
     }
@@ -80,6 +83,7 @@ static void layers(int i, Layer &a, Layer &b) {
         b = Layer{w, h, k, k, three ? 3 : pick(1, 5), three ? 3 : pick(1, 5), pick(1, 3), pick(1, 3)};
         b.left = pick(0, b.kw - 1), b.right = pick(0, b.kw - 1), b.top = pick(0, b.kh - 1), b.bottom = pick(0, b.kh - 1);
         b.depthwise = true, b.max = pick(0, 3) == 0;
+        if (three && !b.max && pick(0, 2)) b.two = true, b.sy = 1;
         for (Layer *l = &a; l; l = l == &a ? &b : nullptr) l->pad = pick(-128, 127), l->clip = pick(0, 3), l->bias_shift = pick(0, 5), l->shift = pick(5, 12), l->relu = pick(0, 1);
         if (b.left + w + b.right < b.kw || b.top + h + b.bottom < b.kh || a.macs() + b.macs() > 1000000) continue;
         const int lines = pair(a, b).lines;
@@ -99,11 +103,15 @@ static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *opera
     };
     for (int i = 0; feature && i < inputs(l); i++) feature[i] = random_bits() >> 8;
     int column, channel;
+    static int rows[4][8][3];
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
-            for (int rs = 0; rs < l.rows() * l.columns(); rs++)
+            for (int rs = 0; rs < l.step_rows() * l.columns(); rs++)
                 for (int slot = group; slot < group + l.slots(group); slot++)
-                    for (int b = 0; b < 8; b++) put(!l.weight_at(group, slot, a, rs, b, column, channel) ? 0 : l.pool ? 1 : random_bits() >> 8 & 255);
+                    for (int b = 0; b < 8; b++) if (l.two) { // the upper line's three are new ones, and the lower line's those of the row before
+                        const int v = b < 3 && rs < 3 && slot < l.k ? random_bits() >> 8 & 255 : 0;
+                        put(b < 3 ? (rows[rs][slot % 8][b] = v) : b > 3 && b < 7 && rs > 0 ? rows[rs - 1][slot % 8][b - 4] : 0);
+                    } else put(!l.weight_at(group, slot, a, rs, b, column, channel) ? 0 : l.pool ? 1 : random_bits() >> 8 & 255);
     for (int k = 0; k < l.kernels(); k++) operand[2 * k] = pick(-300, 300), operand[2 * k + 1] = pick(1, 20);
 }
 

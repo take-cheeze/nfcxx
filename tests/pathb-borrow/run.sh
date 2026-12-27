@@ -1,12 +1,30 @@
 #!/usr/bin/env bash
 # Local lifetime checker: positive, negative, refusal, and frontend integration tests.
+#   tests/pathb-borrow/run.sh   in one part for each processor, at the same time (JOBS: how many). The files of the loops are divided among the
+#                               parts; what is not in a loop takes about half a minute, uses the files made before it, and runs in each.
+#   SHARD=I SHARDS=N tests/pathb-borrow/run.sh   one of them alone (from 0)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [ -z "${SHARDS:-}" ]; then
+  export SHARDS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+  ruby scripts/pathb-cg.rb > /dev/null   # (built once, before the parts ask for it)
+  logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+  parts=(); fail=0
+  for ((i = 0; i < SHARDS; i++)); do SHARD=$i bash "$PWD/tests/pathb-borrow/run.sh" > "$logs/$i" 2>&1 & parts+=($!); done
+  for ((i = 0; i < SHARDS; i++)); do wait "${parts[i]}" || { fail=1; echo "FAIL part $i of $SHARDS:"; }; cat "$logs/$i"; done
+  [ "$fail" = 0 ] && echo "pathb-borrow: all $SHARDS parts passed"
+  exit "$fail"
+fi
+case ${SHARD:-} in ''|*[!0-9]*) echo "SHARDS needs SHARD, 0 to $((SHARDS - 1))" >&2; exit 2 ;; esac
+[ "$SHARD" -lt "$SHARDS" ] || { echo "no part $SHARD of $SHARDS" >&2; exit 2; }
+turn=0
+mine() { turn=$((turn + 1)); [ $((turn % SHARDS)) = "$SHARD" ]; }   # whether the next file of a loop is this part's
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 codegen=${QBE:-$(ruby scripts/pathb-cg.rb)}   # (tools/pathb-cg, or a QBE)
 pass=0
 for src in tests/pathb-borrow/cases/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -31,6 +49,7 @@ done
 # --emitted-only checks the functions the QBE emitter keeps, in both loan modes (NAME.expect); without it every
 # function is checked (NAME.all.expect, else NAME.expect).
 for src in tests/pathb-borrow/emitted/*.ir; do
+  mine || continue
   for options in "--emitted-only" "--emitted-only --infer-loan-ends" ""; do
     expected=${src%.ir}.expect
     [ -n "$options" ] || [ ! -f "${src%.ir}.all.expect" ] || expected=${src%.ir}.all.expect
@@ -48,6 +67,7 @@ for src in tests/pathb-borrow/emitted/*.ir; do
 done
 # Lowered C++: EXIT and DIAG with --emitted-only (inferred summaries and loan ends), ALL the exit without it.
 for src in tests/pathb-borrow/emitted/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -70,6 +90,7 @@ members_effects="--effects scripts/pathb-runtime.effects --effects scripts/pathb
   --effects scripts/pathb-heap.effects --effects scripts/pathb-stdio.effects --effects scripts/pathb-containers.effects
   --effects scripts/pathb-stdlib.effects --effects scripts/pathb-sqlite.effects"
 for src in tests/pathb-borrow/members/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -111,6 +132,7 @@ done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
   for options in "" "--infer-loan-ends"; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -128,6 +150,7 @@ done
 # Success conditions ((success zero), (success arg K)): fread's and stat's outputs are initialized only where a test
 # of the result says the call succeeded.
 for src in tests/pathb-borrow/success/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
   for options in "" "--infer-loan-ends"; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -146,6 +169,7 @@ for src in tests/pathb-borrow/success/*.cpp; do
 done
 # Inference is opt-in: compare each fixture with exact expectations in both modes.
 for src in tests/pathb-borrow/inferred/*.ir; do
+  mine || continue
   for mode in explicit inferred; do
     options=()
     [ "$mode" = explicit ] || options=(--infer-loan-ends)
@@ -164,6 +188,7 @@ for src in tests/pathb-borrow/inferred/*.ir; do
 done
 # Value transfers are checked in explicit and inferred loan modes.
 for src in tests/pathb-borrow/moves/*.ir tests/pathb-borrow/fields/*.ir tests/pathb-borrow/layouts/*.ir tests/pathb-borrow/drops/*.ir tests/pathb-borrow/calls/*.ir tests/pathb-borrow/returned/*.ir tests/pathb-borrow/verify/*.ir tests/pathb-borrow/index/*.ir tests/pathb-borrow/eh/*.ir tests/pathb-borrow/copy/*.ir tests/pathb-borrow/throws/*.ir tests/pathb-borrow/interior/*.ir; do
+  mine || continue
   for mode in explicit inferred; do
     options=()
     expected=${src%.ir}.expect
@@ -185,6 +210,7 @@ for src in tests/pathb-borrow/moves/*.ir tests/pathb-borrow/fields/*.ir tests/pa
 done
 # Summary inference is opt-in; each fixture runs with it in both loan modes.
 for src in tests/pathb-borrow/summaries/*.ir; do
+  mine || continue
   for mode in explicit inferred; do
     options=(--infer-summaries)
     [ "$mode" = explicit ] || options+=(--infer-loan-ends)
@@ -208,6 +234,7 @@ done
 # Real C++ lowering already emits decl/scope-end facts. Compare the checker
 # against source expectations, and require accepted IR to remain emit-able.
 for src in tests/pathb-borrow/cpp/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
@@ -434,6 +461,7 @@ pass=$((pass + 1))
 dtor_cpfe=${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}
 dtor_norm=cat; [ -f "$(dirname "$dtor_cpfe")/eh-tables" ] || dtor_norm="sed -E s/\b(tmp)\.[0-9]+\b/\1/g"
 for src in tests/pathb-borrow/destructors/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/dtor.ir" 2>/dev/null
   grep -Fq '(drop-obligation ' "$tmp/dtor.ir" || { echo "FAIL $src: no drop obligation"; exit 1; }
   rc=0
@@ -864,6 +892,7 @@ pass=$((pass + 1))
 # each call is refused. With it the calls check, and a read through an extent the checker does not know is refused when
 # it may reach bytes that are not initialized. The emitter and its oracle accept the positive modules alike.
 for src in tests/pathb-borrow/strings/*.ir; do
+  mine || continue
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb "$src" > "$tmp/out" 2>&1 || rc=$?
   [ "$rc" = 3 ] && grep -Fxq 'refused: calls require lifetime/effect contracts' "$tmp/out" || { echo "FAIL $src without the string summaries: expected refusal, got $rc"; cat "$tmp/out"; exit 1; }
@@ -885,6 +914,7 @@ for src in tests/pathb-borrow/strings/*.ir; do
 done
 # An owned returned source, (owned K KIND), is parsed alike by the checker, the QBE emitter and its oracle.
 for src in tests/pathb-borrow/inferred/owned_read.ir tests/pathb-borrow/returned/owned_field.ir; do
+  mine || continue
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned-oracle.qbe"
   cmp "$tmp/owned.qbe" "$tmp/owned-oracle.qbe"
@@ -899,6 +929,7 @@ for src in tests/pathb-borrow/inferred/owned_read.ir tests/pathb-borrow/returned
 done
 # An addr argument (the callee takes the address only) is parsed alike by the emitter and its oracle.
 for src in tests/pathb-borrow/calls/addr_uninit_ok.ir tests/pathb-borrow/returned/addr_alias.ir; do
+  mine || continue
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr-oracle.qbe"
   cmp "$tmp/addr.qbe" "$tmp/addr-oracle.qbe"
@@ -910,6 +941,7 @@ done
 # ends and summaries; the accepted modules are emitted alike by the emitter and its oracle.
 # system-effects templates (tests/pathb-borrow/system/templates.effects) for (system) functions.
 for src in tests/pathb-borrow/system/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --emitted-only \
@@ -938,6 +970,7 @@ done
 #                      and its oracle
 # The emitter and its oracle parse every module alike (identical QBE, or the same refusal).
 for src in tests/pathb-borrow/iterators/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -961,6 +994,7 @@ done
 # The same through the C++ frontend and the gate's effects files (scripts/pathb-containers.effects): vector iterators
 # and range-based for. // EXIT: gives the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/iterators/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -978,6 +1012,7 @@ done
 # C++ output streams through the gate's effects files: std::ostringstream and its inserters
 # (scripts/pathb-stdio.effects), whose classes have a virtual base (an opaque layout, be/nfcxx_ir.c ir_layout_opaque).
 for src in tests/pathb-borrow/streams/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -996,6 +1031,7 @@ done
 # std::string members, std::function and std::initializer_list through the C++ frontend (scripts/pathb-string.effects,
 # scripts/pathb-containers.effects). // EXIT: gives the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/strings/*.cpp tests/pathb-borrow/functions/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1015,6 +1051,7 @@ done
 # insert, emplace, erase, range-based for, iterator operations: scripts/pathb-stdlib.effects), checked as the build gate
 # checks them. // EXIT: gives the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/containers/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1033,6 +1070,7 @@ done
 # std::deque, the vector members that keep or move elements (pointer elements, insert, erase, constructors, assignment),
 # and std::array (refused): scripts/pathb-containers.effects, checked as the build gate checks them.
 for src in tests/pathb-borrow/deques/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1051,6 +1089,7 @@ done
 # libc and SQLite contracts (scripts/pathb-libc.effects, scripts/pathb-sqlite.effects) through the C++ frontend and the gate's
 # effects files: // EXIT: gives the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/libc2/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1067,6 +1106,7 @@ done
 # calls (scripts/pathb-stdio.effects, pathb-string.effects, pathb-containers.effects, pathb-libc.effects): // EXIT: gives
 # the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/fstreams/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1083,6 +1123,7 @@ done
 # istreambuf_iterator ranges, vector and string comparisons, std::filesystem::path and the libc process and stdio calls
 # (// EXIT: the exit status, // DIAG: a line of the output).
 for src in tests/pathb-borrow/library3/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1101,6 +1142,7 @@ done
 # (// EXIT: the exit status, // DIAG: a line of the output); library4/*.ir: toy modules whose (system) functions take their contracts
 # from the real effects files, checked with every effects file (NAME.expect: the exit status, then the output).
 for src in tests/pathb-borrow/library4/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1114,6 +1156,7 @@ for src in tests/pathb-borrow/library4/*.cpp; do
   pass=$((pass + 1))
 done
 for src in tests/pathb-borrow/library4/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --emitted-only $members_effects "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -1131,6 +1174,7 @@ done
 # C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); a *_refused.cpp is the must-reject mutation of
 # the contract beside it (a pointer, std::string_view or std::reference_wrapper element, a local destination).
 for src in tests/pathb-borrow/library5/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1148,6 +1192,7 @@ done
 # accepted ones capture only plain data; the refused ones keep a local's address (a reference or pointer capture, a view, a
 # pointer or reference member of the object make_shared builds).
 for src in tests/pathb-borrow/function_lambda/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1165,6 +1210,7 @@ done
 # namespace) or on a local object; the refused ones are open classes, objects whose class is not known, function pointers, a join
 # of overrides with different effects, and multiple inheritance.
 for src in tests/pathb-borrow/indirect/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1187,6 +1233,7 @@ done
 # declared call-effects form appended to the module (a function that takes the vector by reference is checked against it:
 # an inferred summary of one that only passes the vector on is external, which checks nothing).
 for src in tests/pathb-borrow/elements/*.cpp tests/pathb-borrow/header/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   sed -n 's,^// CONTRACT: ,,p' "$src" >> "$tmp/source.ir"
   want=$(sed -n 's,^// EXIT: ,,p' "$src")
@@ -1210,6 +1257,7 @@ done
 #   form_same_const, form_push  the same index twice, and a push, while an element reference is live
 #   form_index_not_value, form_index_addr, form_elem_void  malformed sources: refused or rejected alike by all three parsers
 for src in tests/pathb-borrow/elements/*.ir tests/pathb-borrow/header/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -1254,6 +1302,7 @@ rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/span-writ
 echo "ok   a span body that writes through its pointer is refused"
 pass=$((pass + 1))
 for src in tests/pathb-borrow/heap/*.ir; do
+  mine || continue
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -1271,6 +1320,7 @@ for src in tests/pathb-borrow/heap/*.ir; do
   pass=$((pass + 1))
 done
 for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/str_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
+  mine || continue
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"
   cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
@@ -1337,6 +1387,7 @@ pass=$((pass + 1))
 # noreturn (docs/notes/pathb-borrowck.md, "noreturn"): a (noreturn) summary, declared or inferred from a body that no normal
 # return reaches, ends the path at a call; each fixture runs with summary inference and inferred loan ends.
 for src in tests/pathb-borrow/noreturn/*.ir; do
+  mine || continue
   expected=${src%.ir}.expect
   want=$(head -1 "$expected")
   rc=0
@@ -1362,6 +1413,7 @@ done
 # Lowered C++ with a [[noreturn]] helper (`fail`): the helper's summary is inferred noreturn, so the path after a call to it is
 # dead. EXIT and DIAG with --emitted-only (the std::string effects cover the helper, not the whole library).
 for src in tests/pathb-borrow/noreturn/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1378,6 +1430,7 @@ done
 # external objects"): a closure passed by value, an object in external memory, and the must-reject cases (a local struct
 # bound to a local, returned, escaping, or used after either dies). EXIT and DIAG with --emitted-only, ALL without it.
 for src in tests/pathb-borrow/refmembers/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -1398,6 +1451,7 @@ done
 # the callee rebinds or frees, a pointee that another argument or member aliases and a mutation reaches, a pointee that
 # a vector growth moved). EXIT and DIAG with --emitted-only, ALL without it.
 for src in tests/pathb-borrow/ptrmembers/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -1438,6 +1492,7 @@ done
 # a library result that is its destination, and into effects whose destination is external memory. EXIT and DIAG with
 # --emitted-only, ALL without it.
 for src in tests/pathb-borrow/provenance2/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
@@ -1460,6 +1515,7 @@ done
 # and the must-reject mutations (a stale iterator or reference, a range of two objects, an element type with program code, a local's
 # address given to a unique_ptr), and known_*.cpp for the current behaviour of a known gap.
 for src in tests/pathb-borrow/library6/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1478,6 +1534,7 @@ done
 # library7/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); the accepted ones
 # and the must-reject mutations (an uninitialized or ended operand, a stale view, a count past a local buffer, a program's manipulator).
 for src in tests/pathb-borrow/library7/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1496,6 +1553,7 @@ done
 # library8/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); the accepted ones and the
 # must-reject mutations (an ended lock object, a local atomic, a local array kept by address, an uninitialized array, a stale bit reference or iterator).
 for src in tests/pathb-borrow/library8/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1513,6 +1571,7 @@ done
 # library9/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); the accepted ones and the
 # must-reject mutations (a pair of references that outlives an argument, a temporary, a reallocation under a live reference, an element that keeps an address).
 for src in tests/pathb-borrow/library9/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1532,6 +1591,7 @@ done
 # must-reject cases (returned, stored in a global or an out parameter, passed to a callee, put in a container, a shared_ptr, a
 # thread or a thrown exception, captured by another closure, used after a captured local ended, a call that invalidates a reference).
 for src in tests/pathb-borrow/closures/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1549,6 +1609,7 @@ done
 # owns the object (algorithms, a std::function that stays in the frame, a local call), refused when it could outlive the object (returned,
 # stored in a member, a global, the heap, a container, an exception, a callee that may keep it) or when its writes meet what another argument reaches.
 for src in tests/pathb-borrow/closures2/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir $(sed -n 's,^// FLAGS: ,,p' "$src") "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1572,6 +1633,7 @@ done
 # is refused (it was a false `uninitialized` error). A read of a member that is left uninitialized stays an error in emitted/partial_struct_read_error.cpp
 # and emitted/ctor_object_member_read_error.cpp.
 for src in tests/pathb-borrow/uninit_members/*.cpp; do
+  mine || continue
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
@@ -1587,4 +1649,4 @@ done
 # The work grows with the size of a function, not with its square.
 ruby tests/pathb-borrow/scaling.rb || exit 1
 pass=$((pass + 1))
-echo "pass $pass fail 0"
+echo "pass $pass fail 0 (part $SHARD of $SHARDS)"

@@ -200,3 +200,33 @@ fi
 ptx-interp/run_sched.sh
 # The timing model: per-thread cycle estimates, barriers, --sms, --lat, and the range over schedules (ptx-interp/timing).
 ptx-interp/timing/run_timing.sh
+
+# ld.const reads a module's constant by its name, or through a register that holds its address in that space; a read past the
+# object is a fault (exit 4).
+cat > "$out/const.ptx" <<'X'
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .const .align 4 .b8 table[8] = {1,0,0,0,40,0,0,0};
+.visible .entry k(.param .u64 k_param_0)
+{
+  .reg .b32 %r<4>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [k_param_0];
+  ld.const.s32 %r0, [table+4];
+  mov.u64 %rd1, table;
+  cvta.const.u64 %rd2, %rd1;
+  cvta.to.const.u64 %rd3, %rd2;
+  ld.const.s32 %r1, [%rd3+0];
+  add.s32 %r2, %r0, %r1;
+  st.global.s32 [%rd0], %r2;
+  ret;
+}
+X
+got=$("$out/ptxi" "$out/const.ptx" k --grid 1 --block 1 ptr:1 --dump 0)
+[ "$got" = 41 ] || { echo "ld.const: expected 41, got $got" >&2; exit 1; }
+sed 's/table+4/table+8/' "$out/const.ptx" > "$out/const_past.ptx"
+status=0
+"$out/ptxi" "$out/const_past.ptx" k --grid 1 --block 1 ptr:1 > /dev/null 2>&1 || status=$?
+[ "$status" -eq 4 ] || { echo "ld.const past the object: expected exit 4, got $status" >&2; exit 1; }
+echo "ld.const: ok"

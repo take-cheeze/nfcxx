@@ -775,7 +775,10 @@ module NfcxxBody
       @a["ldopts"] = ["-shared"]
     end
     @a["ldopts"] << "-rdynamic" if flag?("rdynamic")
-    unless v("ld_name").empty?
+    if v("ld_name") == "nfld" # (gcc's -fuse-ld= takes no other linker's name; this directory has an ld: docs/notes/nfld.md)
+      @a["ldopts"] << "-B#{ROOT}/scripts/nfld-or-ld"
+      @a["picopts"] += ["--c_to_obj_option", "-B#{ROOT}/scripts/nfld-or-ld"]
+    elsif !v("ld_name").empty?
       unless File.executable?(File.join(ENV.fetch("PATH", "").split(":").map { |d| File.join(d, "ld.#{v("ld_name")}") }.find { |p| File.executable?(p) }.to_s)) &&
              ENV.fetch("PATH", "").split(":").any? { |d| File.executable?(File.join(d, "ld.#{v("ld_name")}")) }
         fail!("nfcxx: NFCXX_LD=#{v("ld_name")}: ld.#{v("ld_name")} is not on PATH", 2)
@@ -866,6 +869,7 @@ module NfcxxBody
     debug = @argv.reverse.find { |x| x.match?(/\A-g(gdb)?[0-3]?\z/) }   # the last -g, as scripts/nfcxx-pathb.rb
     flags << "-g" if debug && !debug.end_with?("0")
     flags.concat(PathbOptions.flags(a("files") + openmp_options + frame_options) - flags)
+    flags.concat(PathbOptions.machine_flags(a("isa")) - flags)
     flags
   end
 

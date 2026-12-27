@@ -209,6 +209,20 @@ if [ "$BACKEND" = nfcast-rb ]; then
   fi
 fi
 
+# cc_obj OBJ ARGS...: compile to OBJ; with MRBBC_THUMB_OUTLINE=1 (cortex-m4) through scripts/thumb-outline.rb, which
+# moves repeated instruction sequences of the assembly out of line.
+cc_obj() {
+  local obj=$1
+  shift
+  if [ "${MRBBC_THUMB_OUTLINE:-0}" != 1 ] || [ "$TARGET" != cortex-m4 ]; then
+    $CC "$@" -c -o "$obj"
+    return
+  fi
+  # shellcheck disable=SC2086
+  $CC "$@" -S -o "$obj.s" && ruby "$root/scripts/thumb-outline.rb" --cc="$CC $TFLAGS" -o "$obj.ol.s" "$obj.s" \
+    && $CC $TFLAGS -c -o "$obj" "$obj.ol.s"
+}
+
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
@@ -235,7 +249,7 @@ build() {
     c_emit "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
     # shellcheck disable=SC2086
-    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
+    cc_obj "$work/$base.o" $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
     local rt_obj=$work/mrbrt.o rt_link=()
     [ -n "$onig_lib" ] && rt_link=("$onig_lib")
@@ -246,8 +260,8 @@ build() {
       ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
         || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
       # shellcheck disable=SC2086
-      $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
-        -include "$work/$base.used.h" -I"$rt" -c -o "$work/$base.rt.o" "$rt/mrbrt.c" 2> "$work/$base.err" \
+      cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+        -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
         || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
       rt_obj=$work/$base.rt.o rt_link=()
     fi
@@ -622,6 +636,27 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
     echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
     fail=1
   fi
+  # WORD_STORE: bytesplice of one packed Integer is a store, for the formats of 4 and 8 bytes; not in a size build, nor when the
+  # program has a pack or a bytesplice of its own
+  word_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/word.rite" 2> /dev/null | grep -c '&"mrbbc_str_store"'; }
+  cat > "$work/word.rb" << 'RUBY'
+def put(s, i, v) = s.bytesplice(i, 4, [v].pack("V"))
+def put8(s, i, v) = s.bytesplice(i, 8, [v].pack("Q<"))
+def other(s, i, v) = s.bytesplice(i, 4, [v].pack("N"))
+def two(s, i, v) = s.bytesplice(i, 4, [v, v].pack("vv"))
+put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
+RUBY
+  "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
+  got="$(word_uses) $(word_uses --compact)"
+  for own in 'class Array; def pack(f) = "mine"; end' 'class String; alias bytesplice insert; end' 'String.define_method(:bytesplice) { |*a| a }'; do
+    { echo "$own"; cat "$work/word.rb"; } > "$work/word2.rb"
+    "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
+    got="$got $(word_uses)"
+  done
+  if [ "$got" != "2 0 0 0 0" ]; then
+    echo "FAIL word store: [$got], expected 2 0 0 0 0"
+    fail=$((fail + 1))
+  fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
   setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
   printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
@@ -894,6 +929,18 @@ if [ "$VALUE" != 16 ]; then
       fail=1
     fi
   done
+  # CASE_GUARD: where only the runtime can tell (a def in a module), the test in place is there too, behind its flag
+  for form in caselit "caselit_sym" "caselit_mod --no-case-guard" "caselit_mod --module=100,100" "caselit_mod --no-ic"; do
+    # shellcheck disable=SC2086
+    if caselit_ir $form | grep -q 'mrbbc_rt_case_eq'; then
+      echo "FAIL case literal: $form tests the flag of ==="
+      fail=1
+    fi
+  done
+  if ! caselit_ir caselit_mod | grep -q 'mrbbc_rt_case_eq'; then
+    echo "FAIL case literal: a program with a module's == has no test in place"
+    fail=1
+  fi
 fi
 
 # ARY_INCLUDE: a literal array that is only asked include? is not made: its items are compared in place (mrbbc_vals_include),
@@ -1412,6 +1459,40 @@ RUBY
       fail=1
     fi
   done
+fi
+
+# TYPE_FLOW and require: with --closed-requires every file a require names is compiled in, so a require leaves type flow on; Kernel's
+# load still turns it off (a program's own load is not Kernel's).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
+  while read -r want closed loader; do
+    cat > "$work/type_flow_require.rb" <<RUBY
+require "digest"
+require_relative "other"
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+$([ "$loader" = own ] && echo 'def load(x) = x')
+$([ "$loader" = none ] || echo 'load "more.rb"')
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_require.rite" "$work/type_flow_require.rb" > /dev/null 2>&1
+    opts=""; if [ "$closed" = closed ]; then opts=--closed-requires; fi
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" $opts --report-facts "$work/type_flow_require.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_require $closed $loader: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<TABLE
+instx:Pt closed none
+none open none
+none closed kernel
+instx:Pt closed own
+TABLE
 fi
 
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's

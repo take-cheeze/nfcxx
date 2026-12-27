@@ -358,6 +358,7 @@ struct Emit {
       MBlk &b = f.blk[k];
       if (b.s1 >= 0) b.s1 = target(b.s1);
       if (b.s2 >= 0) b.s2 = target(b.s2);
+      if (b.loop >= 0) b.loop = target(b.loop);
       for (int32_t &x : b.tab) x = target(x);
     }
     for (int32_t k : f.layout)

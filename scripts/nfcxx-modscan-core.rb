@@ -9,11 +9,46 @@ module NfcxxModscan
   # mod_is_module_src's line test (the bash grep -E: [[:space:]] is space, tab, newline, vertical tab, form feed, carriage return)
   MODULE_LINE = /\A[[:space:]]*(?:export[[:space:]]+)?(?:module|import)[[:space:]]+[A-Za-z_<"]/
 
+  # what a line can have before a raw string that is no part of it: a comment, a string or a character (its digits' separators are not)
+  RAW_TOKEN = %r{//|/\*.*?(?:\*/|\z)|(?:\b(?:u8|[uUL])?R)"([^()\\\s"]*)\(|"(?:\\.|[^"\\])*"|(?<![0-9A-Za-z_])'(?:\\.|[^'\\])*'}n
+
   module_function
 
-  # each line of PATH as bytes (binary), as grep reads it; raises the system error when PATH cannot be read
-  def each_line_bytes(path, &block)
-    File.open(path, "rb") { |f| f.each_line(&block) }
+  # each line of PATH as bytes (binary), as grep reads it, but the lines that begin inside a raw string (protobuf's tests have
+  # .proto files in them, with `import "..."`); raises the system error when PATH cannot be read
+  def each_line_bytes(path)
+    close = nil
+    File.open(path, "rb") do |f|
+      f.each_line do |line|
+        at = 0
+        if close
+          at = line.index(close)
+          next unless at
+
+          at += close.bytesize
+        else
+          yield line
+        end
+        close = line.include?('R"') ? raw_open(line, at) : nil
+      end
+    end
+  end
+
+  # the end `)DELIM"` of the raw string that LINE leaves open, looking from AT, or nil
+  def raw_open(line, at)
+    while (m = RAW_TOKEN.match(line, at))
+      return nil if m[0] == "//"
+
+      at = m.end(0)
+      next unless m[1]
+
+      close = ")#{m[1]}\""
+      at = line.index(close, at)
+      return close unless at
+
+      at += close.bytesize
+    end
+    nil
   end
 
   # true when some line of FILE is a module declaration or import (mod_is_module_src)

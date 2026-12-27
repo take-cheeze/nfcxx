@@ -1,0 +1,1 @@
+- Path B, wrong code: `d = a - b; if (d < b)` used the flags of the subtraction for the comparison where `d` took the register of `b` (GMP's division).

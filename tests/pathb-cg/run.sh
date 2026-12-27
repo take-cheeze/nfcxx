@@ -96,8 +96,9 @@ export as
 loops() {
   local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
   case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight ;; *) opt="-V $avx" exact=straight ;; esac
+  [ -z "${pixels-}" ] || { exact=pixels least=8; case $(($1 % 4)) in 0) opt="-V -M" ;; 1) opt="-V -M $avx" ;; 2) opt="-V -Me $avx" ;; *) opt=-V ;; esac; }
   ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
-    cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
+    cc -no-pie -o "$p.x" "$p.x.s" -lm || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   n=$(grep -c 'movups %[xy]mm\|pshufd \$238\|vpmaskmov' "$p.x.s")
   if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6
@@ -110,6 +111,8 @@ loops() {
 export -f loops
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | pixels=1 xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/pixels.$1" 2>&1' _ {}
+cat "$work"/pixels.* > "$work/pixels"; result "random loops over pixels" "$work/pixels"
 # an index that is extended without its sign in a loop that counts with one may step by 4 GB once: a comparison more, of its last value (that the
 # loop is right then: cases/vec-edge.ssa)
 loop() { # EXT START CC
@@ -355,6 +358,238 @@ if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/re
    [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
 else echo "FAIL counts for products in loops"; fail=1; fi
 
+# jump threading (jumpthread, opt.cpp): redirects unconditional predecessors through pure Jnz blocks
+# whose Phi (or Cmp on Phi) is known along the incoming edge, eliminating the redundant branch
+cat > "$work/jthread.il" <<'EOF'
+export function w $jt_phi(w %x, l %p) {
+@start
+	%c =w csgtw %x, 0
+	jnz %c, @pos, @neg
+@pos
+	storew 1, %p
+	jmp @join
+@neg
+	storew 2, %p
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg 0
+	jnz %flag, @then, @else
+@then
+	ret 111
+@else
+	ret 222
+}
+export function w $jt_cmp(w %x, w %y) {
+@start
+	jnz %x, @fast, @slow
+@fast
+	jmp @check
+@slow
+	jmp @check
+@check
+	%v =w phi @fast 42, @slow %y
+	%eq =w ceqw %v, 42
+	jnz %eq, @hit, @miss
+@hit
+	%out =w phi @check 100
+	ret %out
+@miss
+	ret 200
+}
+export function w $jt_phi_val(w %x, w %y) {
+@start
+	%c0 =w ceqw %x, 0
+	jnz %c0, @direct, @branch
+@direct
+	jmp @hit
+@branch
+	%c1 =w csgtw %x, 0
+	jnz %c1, @pos, @neg
+@pos
+	jmp @join
+@neg
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg %y
+	%val =w phi @pos 77, @neg %x
+	jnz %flag, @hit, @miss
+@hit
+	%res =w phi @direct 10, @join %val
+	ret %res
+@miss
+	ret 99
+}
+EOF
+cat > "$work/jthread.c" <<'EOF'
+int jt_phi(int, int *), jt_cmp(int, int), jt_phi_val(int, int);
+int main(void) {
+  int m = 0;
+  if (jt_phi(5, &m) != 111 || m != 1) return 1;
+  if (jt_phi(-3, &m) != 222 || m != 2) return 2;
+  if (jt_cmp(1, 0) != 100 || jt_cmp(0, 42) != 100 || jt_cmp(0, 7) != 200) return 3;
+  if (jt_phi_val(0, 0) != 10 || jt_phi_val(5, 0) != 77 || jt_phi_val(-4, 1) != -4 || jt_phi_val(-4, 0) != 99) return 4;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work/jthread.c" "$work/jthread.s" && "$work/jthread" &&
+   [ "$(awk '/^jt_phi:/ { f = 1 } /^jt_cmp:/ { f = 0 } f && /^\tj[a-ln-z]+ / { n++ } END { print n + 0 }' "$work/jthread.s")" = 1 ]; then
+  echo "ok jump threading"
+else echo "FAIL jump threading"; fail=1; fi
+
+# a loop's test that is read again behind the loop (rotate_ivsr, opt.cpp): the search of a list that asks at its end whether it found something
+# (jump threading takes the && of its condition away, which leaves the test of the pointer alone in the loop's head)
+cat > "$work/rotuse.il" <<'EOF'
+export function w $find(l %r, l %t, w %on) {
+@start
+	jnz %on, @init, @none
+@init
+	%p0 =l loadl %r
+	jmp @head
+@head
+	%p =l phi @init %p0, @next %q
+	%c =w cnel %p, 0
+	jnz %c, @body, @no
+@body
+	%k =l add %p, 8
+	%tok =l loadl %k
+	%d =w cnel %tok, %t
+	jmp @both
+@no
+	jmp @both
+@both
+	%b =w phi @body %d, @no 0
+	jnz %b, @next, @end
+@next
+	%q =l loadl %p
+	jmp @head
+@end
+	%e =w cnel %p, 0
+	jnz %e, @found, @none
+@found
+	ret 1
+@none
+	ret 2
+}
+EOF
+cat > "$work/rotuse.c" <<'EOF'
+struct F { struct F *parent; void *token; };
+int find(struct F **, void *, int);
+int main(void) {
+  int k[3];
+  struct F a = {0, &k[0]}, b = {&a, &k[1]}, *r = &b, *e = 0;
+  if (find(&r, &k[0], 1) != 1 || find(&r, &k[1], 1) != 1) return 1;
+  if (find(&r, &k[2], 1) != 2 || find(&e, &k[0], 1) != 2) return 2;
+  return find(&r, &k[0], 0) != 2;
+}
+EOF
+if "$cg" -o "$work/rotuse.s" "$work/rotuse.il" && cc -o "$work/rotuse" "$work/rotuse.c" "$work/rotuse.s" && "$work/rotuse"; then
+  echo "ok a loop's test that is read behind it"
+else echo "FAIL a loop's test that is read behind it"; fail=1; fi
+
+# extensions of a half or a byte that only an extension, or a store of as few bytes, looks behind (lowbits, opt.cpp) go; the others stay
+cat > "$work/lowbits.il" <<'EOF'
+export function w $sums(w %a, w %b, w %c) {
+@start
+	%t =w add %a, %b
+	%x =w extsh %t
+	%u =w add %x, %c
+	%y =w extsh %u
+	ret %y
+}
+export function w $kept(w %a, w %b) {
+@start
+	%t =w add %a, %b
+	%x =w extsb %t
+	%y =w sar %x, 1
+	ret %y
+}
+export function w $mixed(w %a, w %b, l %p) {
+@start
+	%t =w add %a, %b
+	%x =w extub %t
+	%u =w mul %x, 3
+	storeb %u, %p
+	%v =w extsh %u
+	ret %v
+}
+EOF
+cat > "$work/lowbits.c" <<'EOF'
+int sums(int, int, int), kept(int, int), mixed(int, int, unsigned char *);
+int main(void) {
+  for (int a = -70000; a < 70000; a += 331)
+    for (int b = -700; b < 70000; b += 977) {
+      unsigned char p;
+      if (sums(a, b, 40000) != (short)((short)(a + b) + 40000)) return 1;
+      if (kept(a, b) != (signed char)(a + b) >> 1) return 2;
+      if (mixed(a, b, &p) != (short)((unsigned char)(a + b) * 3) || p != (unsigned char)((unsigned char)(a + b) * 3)) return 3;
+    }
+  return 0;
+}
+EOF
+if "$cg" -o "$work/lowbits.s" "$work/lowbits.il" && cc -o "$work/lowbits" "$work/lowbits.c" "$work/lowbits.s" && "$work/lowbits" &&
+   [ "$(awk '/^sums:/ { f = 1 } /^kept:/ { f = 0 } f && /movs[wb]l|movswq/ { n++ } END { print n + 0 }' "$work/lowbits.s")" = 1 ]; then
+  echo "ok extensions that nothing looks behind"
+else echo "FAIL extensions that nothing looks behind"; fail=1; awk '/^sums:/,/ret/' "$work/lowbits.s"; fi
+
+# checks of indexes that are shown to hold go (boundschecks, opt.cpp); every access that is out of its array still ends the program
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  if NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 tests/pathb-cg/bounds.c -o "$work/bounds" >"$work/bounds.log" 2>&1; then
+    bad=
+    while read -r want name args; do
+      # shellcheck disable=SC2086
+      got=$( ("$work/bounds" "$name" $args) 2>/dev/null) || got=trap
+      [ "$got" = "$want" ] || bad="$bad $name($args)=$got"
+    done <<'EOF'
+55 upto 10
+trap upto 11
+trap le10
+55 lt10
+55 from 0
+trap from -1
+55 down -1
+trap down -2
+55 uns 10
+trap uns 11
+10 mask 9
+trap mask 10
+trap mask -1
+8 mask7 -1
+9 scaled 2
+trap scaled 3
+trap mins 20 0
+55 mins 10 0
+55 mins 30 20
+45 mins9 50
+0 mins9 -5
+45 maxs 5
+trap maxs 11
+22 step3 10
+trap step3 13
+0 shifts 100 3
+trap shifts 100 4
+-1 shift3 -256 -1
+55 two 10
+trap two 11
+EOF
+    if [ -z "$bad" ]; then echo "ok index checks"; else echo "FAIL index checks:$bad"; fail=1; fi
+  else echo "FAIL index checks: build"; fail=1; tail -5 "$work/bounds.log"; fi
+fi
+
+# the gathers of the image filters' C (host_image.rb): values, tails and no read outside an object's pages
+if grep -qw avx2 /proc/cpuinfo; then
+  ruby -e 'require "./scripts/uopgen/targets/host_image"; puts UopGen::HostImage::PRELUDE' > "$work/take.h"
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/take.c -o "$work/take" 2>"$work/take.log" && "$work/take")
+  if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
+  else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
+fi
+# local arrays are apart without a test, and one whose address goes nowhere else also from what parameters point into (own:
+# more pairs than are tested, so it is a vector loop only with that); pointers into one of them from memory are still compared
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -fopt-info-vec-all tests/pathb-cg/apart.c -o "$work/apart" 2>"$work/apart.log" && "$work/apart")
+  if [ "$got" = "-1863605760 1463877761 1463877761 1355953408 1463877761" ] && grep -q "own: loop vectorized" "$work/apart.log"; then echo "ok overlapping arrays"
+  else echo "FAIL overlapping arrays: $got"; fail=1; grep own "$work/apart.log"; fi
+fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
@@ -428,7 +663,17 @@ usage() { # STATUS PATTERN ARGUMENTS...
   "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
 }
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
-  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; usage 1 'not supported for target' -t csky --obj; } > "$work/usage"; result "the command line" "$work/usage"
+
+# direct object emission (--obj / -c): identical to pathb-cg -o a.s && qbe-as -o b.o a.s, and links & runs
+if "$cg" --obj -o "$work/obj_a.o" "$work/hoist.il" && "$cg" -o "$work/obj_a.s" "$work/hoist.il" &&
+   { [ -z "$as" ] || { "$as" -o "$work/obj_b.o" "$work/obj_a.s" && cmp -s "$work/obj_a.o" "$work/obj_b.o"; }; } &&
+   cc -o "$work/obj_run" "$work/hoist.c" "$work/obj_a.o" && "$work/obj_run" &&
+   "$cg" -c -o "$work/obj_c.o" "$work/hoist.il" && cmp -s "$work/obj_a.o" "$work/obj_c.o"; then
+  echo "ok direct object emission (--obj / -c)"
+else
+  echo "FAIL direct object emission (--obj / -c)"; fail=1
+fi
 
 # parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
 ruby -e '

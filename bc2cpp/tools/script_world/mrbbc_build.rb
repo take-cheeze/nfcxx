@@ -114,6 +114,7 @@ module ScriptWorldMrbbcBuild
   # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
   # extra_c: C files linked into the program (a world image's --embed file: the program starts from the image).
+  # emitter: an executable that emits the assembly's IL in place of scripts/pathb-qbe-emit.rb under Ruby (native_emitter), or nil.
   # MRBBC_BACKEND=c: the program is emitted as C (scripts/pathb-c-emit.rb) and compiled by CC (MRBBC_C_CFLAGS, default -O2)
   # in place of QBE: a slower build of faster code (docs/notes/mrbbc-run.md).
   def self.backend
@@ -122,8 +123,17 @@ module ScriptWorldMrbbcBuild
     backend
   end
 
+  # The native build of scripts/pathb-qbe-emit.rb where scripts/mrb.rb has a fresh one, else nil: the same output in a fraction of the
+  # time, which is most of a build's, for a test that builds many programs.
+  def self.native_emitter
+    return nil if backend == 'c'
+
+    exe = capture(RbConfig.ruby, File.join(ROOT, 'scripts/mrb.rb'), '--which', File.join(ROOT, 'scripts/pathb-qbe-emit.rb')).strip
+    exe.empty? ? nil : exe
+  end
+
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
-                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil)
+                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -147,9 +157,11 @@ module ScriptWorldMrbbcBuild
                                    closed_native: closed_native))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
+      native = emitter
       emitter = File.join(root, c_backend ? 'scripts/pathb-c-emit.rb' : 'scripts/pathb-qbe-emit.rb')
+      emit = native ? [native] : [ruby_env.merge(record_env), *ruby, *record, emitter]
       c_file = File.join(dir, 'program.c')
-      File.binwrite(c_backend ? c_file : ssa, capture(ruby_env.merge(record_env), *ruby, *record, emitter, ir))
+      File.binwrite(c_backend ? c_file : ssa, capture(*emit, ir))
       asm = File.join(dir, 'program.s')
       File.binwrite(asm, capture(codegen, ssa)) unless c_backend
       runtime = File.join(root, 'tests/mrbbc/runtime')

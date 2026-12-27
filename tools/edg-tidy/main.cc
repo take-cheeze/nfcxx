@@ -189,6 +189,16 @@ FileResult process_single_file(const std::string &file_path,
   active.reserve(diags.size());
   for (auto &d : diags) {
     if (buf.is_suppressed(d.line, d.check)) continue;
+    const std::string shown = check_filter.reported_name(d.check);
+    if (shown != d.check) {
+      if (buf.is_suppressed(d.line, shown)) continue;
+      d.check = shown;
+      /* clang-tidy words this one differently under its newer name. */
+      const size_t word = d.message.find("more effective overload");
+      if (shown == "performance-prefer-single-char-overloads" && word != std::string::npos) {
+        d.message.replace(word, 14, "more efficient");
+      }
+    }
     if (!werror_filter.empty() && werror_filter.is_enabled(d.check, false)) {
       d.is_error = true;
       res.had_error = true;

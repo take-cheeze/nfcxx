@@ -76,16 +76,19 @@ driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the 
     if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" || ! grep -q "needs a C++17 compiler" "$t/err"; then ok=0; fi
   done
   [ ! -e "$t/build/pathb-cg/pathb-cg" ] && [ -e "$t/build/pathb-cg/pathb-cg.failed" ] || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
-  # with the code generator, and no compiler for the assembler: cc assembles, but not when qbe-as is asked for
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp tools/qbe-as/*.cpp | wc -l)" ] || ok=0
   cp "$codegen" "$t/build/pathb-cg/"   # (newer than the sources)
-  PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ -e "$t/build/qbe-as/qbe-as.failed" ] || ok=0
-  NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
+  # with the code generator alone: it writes the object itself, and the assembler is not built
+  PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ ! -e "$t/build/qbe-as/qbe-as.failed" ] &&
+    cmp "$work/a.qbe-as.o" "$t/o.o" || ok=0
+  # by way of the assembly (--keep), and no compiler for the assembler: cc assembles, but not when qbe-as is asked for
+  PATH="$t/no-c++:$PATH" "$t/$c" --keep="$t/keep" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ -e "$t/build/qbe-as/qbe-as.failed" ] || ok=0
+  NFCXX_PATHB_AS=qbe-as "$t/$c" --keep="$t/keep" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
   rm "$t/build/pathb-cg/pathb-cg"
   [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
-  # several compiles at once build them once, with c++ and not CXX
+  # several compiles at once (--keep: with the assembler as well) build them once, with c++ and not CXX
   ok=1; rm -f "$t/build/qbe-as/qbe-as.failed" "$t/build/pathb-cg/pathb-cg.failed"
-  for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
+  for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" --keep="$t/keep$i" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
   for i in "${pids[@]}"; do wait "$i" || ok=0; done
   [ -x "$t/build/qbe-as/qbe-as" ] && ! compgen -G "$t/build/qbe-as/tmp*" > /dev/null || ok=0
   for i in 1 2 3 4; do cmp "$work/a.qbe-as.o" "$t/$i.o" || ok=0; done

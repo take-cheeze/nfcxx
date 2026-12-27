@@ -1,19 +1,15 @@
 """ffmpeg filters for frames with alpha, for stereoscopic pictures, for pictures of few colours, and more
 (scripts/vision_ffmpeg_filters.py has the others): their options, as the operators of scripts/vision_filters_key.py."""
-import ctypes
-import functools
-
 import numpy as np
 
-from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _choice, _float, _floats, _int, _read_rows, _rgb, colour, evaluate, f32, one, whole
+from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _alike, _choice, _float, _floats, _int, _planes, _read_rows, _rgb, colour, evaluate, f32, one, whole
 from vision_ffmpeg_text import switch
+from vision_filters_key import libm
 
 
-@functools.cache
 def _libm(name, n=1):
-    """A function of the C library on arrays of float32: numpy's own are not the same to the last bit."""
-    f = getattr(ctypes.CDLL("libm.so.6"), name)
-    f.argtypes, f.restype = [ctypes.c_float] * n, ctypes.c_float
+    """A function of the C library on arrays of float32."""
+    f = libm(name, n, f32)
     return lambda *a: np.array([f(*map(float, v)) for v in zip(*map(np.ravel, a))], dtype=f32)
 
 
@@ -145,6 +141,7 @@ def _chromanr(f, o):
 
 def _yaepblur(f, o):
     r, planes, sigma = _int(o, "radius", 3, 0, 2 ** 31 - 1), _int(o, "planes", 1, 0, 15), _int(o, "sigma", 128, 1, 2 ** 31 - 1)
+    r = min(r, (min(f.w, f.h) + 1) // 2)
     if r > 80 or sigma > 2 ** 22:  # sums of squares, and sigma times a pixel, in 32 bits
         raise ValueError(f"yaepblur: a radius of {r} and a sigma of {sigma}")
     for p in range(len(f.sub)):
@@ -152,8 +149,12 @@ def _yaepblur(f, o):
             f.on([p], "yaepblur", radius=r, sigma=sigma)
 
 
+def interp3(o):
+    return _choice(o, "interp", "tetrahedral", {n: n for n in _INTERP3} | {str(i): n for i, n in enumerate(_INTERP3)})
+
+
 def _lut3d(f, o):
-    how = _choice(o, "interp", "tetrahedral", {n: n for n in _INTERP3} | {str(i): n for i, n in enumerate(_INTERP3)})
+    how = interp3(o)
     if "file" in o:
         points, scale = _read_rows(o["file"], "3D", 2, 65)
         n = round(len(points) ** (1 / 3))
@@ -162,13 +163,17 @@ def _lut3d(f, o):
         n, scale = 32, [f32(1)] * 3
         c = np.arange(n).astype(f32) * f32(1. / (n - 1))
         points = np.stack(np.meshgrid(c, c, c, indexing="ij"), -1)
+    f.on(_rgb(f), "lut3d", points=points.reshape(-1, 3).T.ravel().tolist(), **_between(n, scale, how, [n * n, n, 1]))
+
+
+def _between(n, scale, how, by):
+    """Between which of n points in each direction the 256 values are, for points that are numbered with the steps `by`."""
     top = f32(n - 1)
     v = np.arange(256).astype(f32) * (f32(1) / f32(255))
     x = np.stack([np.clip(v * (s * top), f32(0), top) for s in scale])
     at = np.trunc(x.astype(float) + (.5 if how == "nearest" else 0)).astype(int)
-    by = np.array([[n * n], [n], [1]])
-    f.on(_rgb(f), "lut3d", interp=how, at=(at * by).ravel().tolist(), part=(x - at.astype(f32)).ravel().tolist(), step=((np.minimum(at + 1, n - 1) - at) * by).ravel().tolist(),
-         points=points.reshape(-1, 3).T.ravel().tolist())
+    by = np.reshape(by, (3, 1))
+    return {"interp": how, "at": (at * by).ravel().tolist(), "part": (x - at.astype(f32)).ravel().tolist(), "step": ((np.minimum(at + 1, n - 1) - at) * by).ravel().tolist()}
 
 
 _INTERP3 = ("nearest", "trilinear", "tetrahedral", "pyramid", "prism")
@@ -206,6 +211,44 @@ def _delogo(f, o):
         px, py = x >> sx, y >> sy
         lw, lh = -(-(w + x % (1 << sx)) >> sx), -(-(h + y % (1 << sy)) >> sy)
         f.on([p], "delogo", box=[px, py, min(px + lw, pw) - 1, min(py + lh, ph) - 1], show=int(switch(o.get("show", "0"))))
+
+
+# --- what looks at the whole frame
+
+def _maskfun(f, o):
+    low, high, fill, total = (_int(o, k, d, 0, 65535) for k, d in (("low", 10), ("high", 10), ("fill", 0), ("sum", 10)))
+    chosen = [int(p in _planes(o, f)) for p in range(len(f.sub))]
+    pixels = sum(h * w for p in range(len(f.sub)) if chosen[p] for h, w in [f.size(p)])
+    if 255 * sum(h * w for h, w in map(f.size, range(len(f.sub)))) >= 2 ** 30:
+        raise ValueError(f"maskfun: the sum of a {f.w}x{f.h} frame needs more than 32 bits")
+    limit = total * pixels
+    f.on(range(len(f.sub)), "maskfun", low=low, high=high, fill=min(fill, 255), limit=limit if pixels and limit <= 255 * pixels else -1, chosen=chosen)
+
+
+_MORPHS = ("erode", "dilate", "open", "close", "gradient", "tophat", "blackhat")
+
+
+def _morpho(fs, o):
+    """The second input is the element, of every frame anew."""
+    _alike(fs, False)
+    f, element = fs
+    mode = _choice(o, "mode", "erode", {m: m for m in _MORPHS} | {str(i): m for i, m in enumerate(_MORPHS)})
+    if o.get("structure", "all") not in ("all", "1"):
+        raise ValueError("morpho: the element of the first frame only")
+    for p in _planes({"planes": o.get("planes", "7")}, f):
+        h, w = element.size(p)
+        if h * w > 121:
+            raise ValueError(f"morpho: an element of {w}x{h}")
+        f.on([p], "morpho", others=[element], mode=mode)
+    return f
+
+
+def _normalize(f, o):
+    if _int(o, "smoothing", 0, 0, 2 ** 28):
+        raise ValueError("normalize: smoothing is over the frames before")
+    black, white = (colour(o.get(k, d))[:3] for k, d in (("blackpt", "black"), ("whitept", "white")))
+    mix = [_float(o, k, 1, 0, 1) for k in ("independence", "strength")]
+    f.on(_rgb(f), "normalize", black=[v + (v & 1) for v in black], white=[v + (v & 1) for v in white], mix=mix)
 
 
 # --- stereoscopic pictures: the arithmetic of config_output and filter_frame in vf_stereo3d.c
@@ -294,6 +337,9 @@ FILTERS = {
     "chromanr": ((*P4, *YUVA), ["thres", "sizew", "sizeh", "stepw", "steph", "threy", "threu", "threv", "distance"], one(_chromanr)),
     "yaepblur": ((*P4, *YUVA), ["radius/r", "planes/p", "sigma/s"], one(_yaepblur)),
     "edgedetect": (PLANAR, ["high", "low", "mode", "planes"], one(_edgedetect)),
+    "maskfun": ((*P4, "gray", "yuva420p", "yuva444p", "gbrp", "gbrap"), ["low", "high", "planes", "fill", "sum"], one(_maskfun)),
+    "normalize": ((*RGBS, *RGBA4, "gbrap"), ["blackpt", "whitept", "smoothing", "independence", "strength"], one(_normalize)),
+    "morpho": ((*P4, "gray", "gbrp", "yuva420p", "yuva444p", "gbrap"), ["mode", "planes", "structure"], _morpho),
     "delogo": ((*P4, "gray", "yuva420p"), ["x", "y", "w", "h", "show"], one(_delogo)),
     "stereo3d": ((*P4, *RGBS, *RGBA4, *YUVA), ["in", "out"], one(_stereo3d)),
     "lut3d": ((*RGBS, *RGBA4, "gbrap"), ["file", "clut", "interp"], one(_lut3d)),

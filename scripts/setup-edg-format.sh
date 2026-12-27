@@ -38,6 +38,7 @@ sed 's/^void cpp_driver(void)/void edg_orig_cpp_driver_unused(void)/' \
   "$SRC/src/preproc.c" > "$TREE/src/preproc.c"
 grep -q 'edg_orig_cpp_driver_unused(void)' "$TREE/src/preproc.c"
 
+cp "$ROOT/tools/edg_utf8_column.h" "$TREE/src/"
 cp "$ROOT/tools/edg-format/edg_lex_bridge.cc" "$TREE/src/"
 cp "$ROOT/tools/edg-format/edg_lex_bridge.h" "$TREE/src/"
 

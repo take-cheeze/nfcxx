@@ -15,9 +15,11 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/pathb-jit/arch.sh"
 h=$root/tests/pathb-jit/host fail=0
 build() {
-  local mac=
+  local mac= relax=
+  # (relaxing the whole library takes RISC-V's linker over a minute for each program)
+  [ "$jitarch" != riscv64 ] || relax=-Wl,--no-relax
   [ "$jitos" = Linux ] || mac=-DPATHB_JIT_MACHO
-  $CXX -std=c++17 -O1 -Wall -Wextra -I "$root/tools/pathb-jit" -o "$tmp/$1" "$h/$1.cpp" "$jit/libpathb-jit.a" -rdynamic $mac -ldl -lpthread
+  $CXX -std=c++17 -O1 -Wall -Wextra -I "$root/tools/pathb-jit" -o "$tmp/$1" "$h/$1.cpp" "$jit/libpathb-jit.a" -rdynamic $mac $relax -ldl -lpthread
 }
 run() {   # PROGRAM ARGS...
   local n=$1
