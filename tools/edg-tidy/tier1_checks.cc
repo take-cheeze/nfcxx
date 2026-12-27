@@ -1,7 +1,9 @@
 #include "tier1_checks.h"
 #include "ext.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
@@ -12,6 +14,33 @@
 namespace edgtidy {
 
 namespace {
+
+/* readability-magic-numbers' IgnoredIntegerValues / IgnoredFloatingPointValues /
+   IgnorePowersOf2IntegerValues; zero is always ignored. */
+bool is_ignored_number(const std::string &text) {
+  const char *check = "readability-magic-numbers";
+  std::string digits;
+  for (char c : text) {
+    if (c != '\'') digits += c;
+  }
+  const bool hex = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
+  const bool binary = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'b' || digits[1] == 'B');
+  if (!binary && digits.find_first_of(hex ? ".pP" : ".eE") != std::string::npos) {
+    const double v = std::strtod(digits.c_str(), nullptr);
+    if (v == 0.0) return true;
+    for (const std::string &s : option_list(check, "IgnoredFloatingPointValues", "1.0;100.0;")) {
+      if (std::strtod(s.c_str(), nullptr) == v) return true;
+    }
+    return false;
+  }
+  const unsigned long long v = std::strtoull(digits.c_str() + (binary ? 2 : 0), nullptr, binary ? 2 : 0);
+  if (v == 0) return true;
+  if ((v & (v - 1)) == 0 && option_bool(check, "IgnorePowersOf2IntegerValues", false)) return true;
+  for (const std::string &s : option_list(check, "IgnoredIntegerValues", "1;2;3;4;")) {
+    if (std::strtoull(s.c_str(), nullptr, 10) == v) return true;
+  }
+  return false;
+}
 
 struct MacroDef {
   std::string name;
@@ -441,6 +470,11 @@ void check_control_flow(const SourceBuffer &buf,
       d.col = toks[head_end].col + toks[head_end].len;
       d.check = "readability-braces-around-statements";
       d.message = "statement should be inside braces";
+      if (body_end != std::string::npos &&
+          static_cast<long long>(toks[body_end].line) - static_cast<long long>(toks[head_end].line) <
+              option_int("readability-braces-around-statements", "ShortStatementLines", 0)) {
+        continue;
+      }
       if (body_end != std::string::npos) {
         size_t open_ins = toks[head_end].offset + toks[head_end].len;
         size_t close_ins = toks[body_end].offset + toks[body_end].len;
@@ -512,8 +546,10 @@ void check_use_nullptr(const SourceBuffer &buf,
     }
   }
 
+  const std::vector<std::string> null_macros = option_list("modernize-use-nullptr", "NullMacros", "NULL");
   for (size_t i = 0; i < n; ++i) {
-    if (toks[i].is_id("NULL")) {
+    if (toks[i].kind == EDG_TOK_IDENTIFIER &&
+        std::find(null_macros.begin(), null_macros.end(), toks[i].text) != null_macros.end()) {
       Diagnostic d;
       d.file = buf.path;
       d.line = toks[i].line;
@@ -966,6 +1002,20 @@ void check_extra_token_rules(const SourceBuffer &buf,
           if (c >= 'a' && c <= 'z') {
             has_lower = true;
             c = static_cast<char>(c - 'a' + 'A');
+          }
+        }
+        const std::vector<std::string> wanted =
+            option_list("readability-uppercase-literal-suffix", "NewSuffixes", "");
+        if (!wanted.empty()) { /* only these spellings, in this case */
+          has_lower = false;
+          for (const std::string &w : wanted) {
+            std::string up = w;
+            for (char &c : up) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+            if (up == upper_suf) {
+              has_lower = w != orig_suf;
+              upper_suf = w;
+              break;
+            }
           }
         }
         if (has_lower) {
@@ -1587,8 +1637,7 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     /* 26. readability-magic-numbers: non-trivial numeric literal in code (outside const/constexpr/enum) */
     if (do_magic && t.kind == EDG_TOK_NUMBER && brace_depth > 0) {
       const std::string &s = t.text;
-      bool trivial = (s == "0" || s == "1" || s == "2" || s == "0.0" || s == "1.0" ||
-                      s == "0.0f" || s == "1.0f" || s == "0U" || s == "1U" || s == "0u" || s == "1u");
+      const bool trivial = is_ignored_number(s);
       if (!trivial) {
         /* Skip if preceded by `const`/`constexpr`/`case`/`[` on same statement */
         bool in_const_init = false;
@@ -2591,10 +2640,22 @@ void check_wave4_rules(const SourceBuffer &buf,
             for (size_t k = lb + 1; k < rb; ++k) {
               if (toks[k].kind == EDG_TOK_SEMI) ++stmts;
             }
-            if (commas >= 6 || stmts > 100) {
+            const char *fs = "readability-function-size";
+            bool too_big = commas >= 6 || stmts > 100;
+            if (find_option(fs, "ParameterThreshold") || find_option(fs, "StatementThreshold") ||
+                find_option(fs, "LineThreshold")) {
+              const long long params = rp == i + 1 || (rp == i + 2 && toks[i + 1].is_id("void")) ? 0 : commas + 1;
+              auto over = [&](const char *option, long long def, long long value) {
+                const long long limit = option_int(fs, option, def);
+                return limit >= 0 && value > limit;
+              };
+              too_big = over("ParameterThreshold", -1, params) || over("StatementThreshold", 800, stmts) ||
+                        over("LineThreshold", -1, toks[rb].line - toks[lb].line);
+            }
+            if (too_big) {
               out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
                              "readability-function-size",
-                             "function '" + toks[i - 1].text + "' exceeds recommended size/parameter threshold",
+                             "function '" + toks[i - 1].text + "' exceeds recommended size/complexity thresholds",
                              {}, false});
             }
           }
@@ -3377,8 +3438,9 @@ void check_wave5_rules(const SourceBuffer &buf,
       while (kind(j) == EDG_TOK_IDENTIFIER || kind(j) == EDG_TOK_COLON_COLON) name += toks[j++].text;
       size_t end = kind(j) == EDG_TOK_LBRACE ? find_matching(toks, j) : std::string::npos;
       /* Upstream's defaults: ShortNamespaceLines is 10 for google, 1 for llvm. */
-      const uint32_t short_lines =
-          filter.reported_name("google-readability-namespace-comments") == "llvm-namespace-comment" ? 1 : 10;
+      const uint32_t short_lines = static_cast<uint32_t>(option_int(
+          "google-readability-namespace-comments", "ShortNamespaceLines",
+          filter.reported_name("google-readability-namespace-comments") == "llvm-namespace-comment" ? 1 : 10));
       if (end != std::string::npos && toks[end].line - t.line + 1 > short_lines) {
         const Tok &close = toks[end];
         std::string rest(buf.line_text(close.line).substr(close.col));
@@ -3394,8 +3456,10 @@ void check_wave5_rules(const SourceBuffer &buf,
         if (!matched) {
           d.message = what + " not terminated with a closing comment";
           if (rest.empty()) {
-            d.fixes.push_back({close.offset + 1, 0,
-                               name.empty() ? "  // namespace" : "  // namespace " + name});
+            const std::string gap(static_cast<size_t>(option_int("google-readability-namespace-comments",
+                                                                  "SpacesBeforeComments", 2)), ' ');
+              d.fixes.push_back({close.offset + 1, 0,
+                               name.empty() ? gap + "// namespace" : gap + "// namespace " + name});
           }
           out.push_back(std::move(d));
         } else if (m[5].str() != name) {
@@ -4145,10 +4209,11 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   for (const FunctionSpan &f : functions) {
     if (do_complex) {
       const int score = cognitive_complexity(toks, f.body, f.end);
-      if (score > 25) {
+      const long long limit = option_int("readability-function-cognitive-complexity", "Threshold", 25);
+      if (score > limit) {
         report(toks[f.name], "readability-function-cognitive-complexity",
                "function '" + toks[f.name].text + "' has cognitive complexity of " +
-                   std::to_string(score) + " (threshold 25)");
+                   std::to_string(score) + " (threshold " + std::to_string(limit) + ")");
       }
     }
 
