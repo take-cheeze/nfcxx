@@ -2410,7 +2410,9 @@ class BorrowKeys
   SINGLE_KINDS = %w[flag drop].freeze
   CHUNK = 16
 
-  def initialize
+  # SPLIT: see SlotKeys#names
+  def initialize(split)
+    @split = split
     @ids = {}     # key => bucket
     @names = {}   # bucket name => bucket
     @kinds = {}   # kind => [bucket ...]
@@ -2422,11 +2424,14 @@ class BorrowKeys
   end
 
   def add(key)
+    known = @split[key]
+    return @ids[key] = @names[known[0]] || bucket(known[0], known[1]) if known
     c1 = key.index(':')
     raise "state key #{key}" unless c1
     kind = key[0...c1]
     if SLOT_KINDS.include?(kind)
       name = key[0..key.index(':', c1 + 1)]
+      @split[key] = [name, kind]
     elsif kind == 'guard0' || kind == 'guard1'
       # "guardV:FLAG" or "guardV:FLAG:OBJ"; FLAG may start with "succ:" (contains a colon).
       start = key[7, 5] == 'succ:' ? 12 : 7
@@ -2705,10 +2710,44 @@ class BorrowState
   end
 end
 
+# The state keys of a function's slots, by the number of the slot, and the records of their bytes. They say nothing of a summary, so all
+# the candidates that are tried on a function share them (LAST_FACTS): making them for each was a sixth of the time.
+class SlotKeys
+  # a key => [the name of its bucket, its kind] (BorrowKeys#add)
+  attr_reader :names
+
+  def initialize
+    @bytes = []
+    @pointers = []
+    @storage = {}
+    @names = {}
+  end
+
+  def byte(slot, off)
+    return "byte:#{slot}:#{off}" if off < 0 || off >= MAX_SLOT
+    (@bytes[slot] ||= [])[off] ||= "byte:#{slot}:#{off}".freeze
+  end
+
+  def pointer(slot, off, width)
+    (@pointers[slot] ||= {})[(off << 16) | width] ||= "pointer:#{slot}:#{off}:#{width}".freeze
+  end
+
+  # The bytes of a slot of SIZE bytes that all have the state STATUS. A state copies it before it changes a byte (BorrowState#own).
+  def storage(status, slot, size)
+    list = @storage[status] ||= []
+    r = list[slot]
+    return r if r && r.length == size
+    value = LocalLifetime::STORAGE_STATUS[status]
+    r = {}
+    size.times { |i| r[byte(slot, i)] = value }
+    list[slot] = r.freeze
+  end
+end
+
 class LocalLifetime
   attr_reader :errors, :vague
-  # The last function looked at and its facts (text_facts).
-  LAST_FACTS = [nil, nil, nil]
+  # The last function looked at, its facts (text_facts) and its SlotKeys.
+  LAST_FACTS = [nil, nil, nil, nil]
   # The callee without a contract that a call was refused for, or nil.
   attr_reader :no_contract
   # What the first statement that the check of this function took as opaque was (assume_statement), or nil.
@@ -2778,6 +2817,7 @@ class LocalLifetime
     # What the text of the function says: the same for every candidate summary that is tried on it (text_facts).
     text_facts unless LAST_FACTS[0].equal?(f)
     facts = LAST_FACTS[1]
+    @slot_keys = LAST_FACTS[3]
     @register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs = facts
     @declared = facts[10].dup
     @label_scopes = facts[12]
@@ -3208,6 +3248,7 @@ class LocalLifetime
     label_scopes(f.drop(4)) if jumps && !f.any? { |x| bh(x) == 'infer-intact' }
     LAST_FACTS[0] = f
     LAST_FACTS[2] = nil
+    LAST_FACTS[3] = SlotKeys.new
     LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops, @label_scopes]
   end
 
@@ -4046,14 +4087,11 @@ class LocalLifetime
   end
 
   def byte_key(root, off)
-    slot_keys = (@byte_keys ||= {})[root] ||= {}
-    slot_keys[off] ||= "byte:#{@slot_info[root][0]}:#{off}".freeze
+    @slot_keys.byte(@slot_info[root][0], off)
   end
 
   def pointer_key(root, off, width)
-    slot_keys = (@pointer_keys ||= {})[root] ||= {}
-    pk = (off << 16) | width
-    slot_keys[pk] ||= "pointer:#{@slot_info[root][0]}:#{off}:#{width}".freeze
+    @slot_keys.pointer(@slot_info[root][0], off, width)
   end
 
   def overlaps(a, n, b, m)
@@ -4551,14 +4589,17 @@ class LocalLifetime
 
   STORAGE_STATUS = %w[dead uninitialized initialized dropped].to_h { |s| [s, [s].freeze] }.freeze
 
+  def set_storage(root, status, state)
+    slot, size = @slot_info[root]
+    state.set_bucket(@slot_keys.byte(slot, 0), @slot_keys.storage(status, slot, size))
+  end
+
   def reset_storage(root, state, status, clear_pointers = true)
     state.delete(linger_key(root)) if @deep_borrows
     state.delete(leak_key(root)) if @assume && status != 'dropped'
     drop_all_str_windows(root, state)
     forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
-    # A new record of the slot's bytes, shared by all states that have it.
-    fresh = ((@storage_states ||= {})[status] ||= {})[root] ||= (0...@slot_info[root][1]).to_h { |i| [byte_key(root, i), STORAGE_STATUS[status]] }
-    state.set_bucket(byte_key(root, 0), fresh)
+    set_storage(root, status, state)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.keys_in(prefix).each { |key| state[key] = ['unknown'] } if clear_pointers
   end
@@ -9156,7 +9197,7 @@ class LocalLifetime
   end
 
   def initial_state
-    initial = BorrowState.new(@state_keys ||= BorrowKeys.new)
+    initial = BorrowState.new(@state_keys ||= BorrowKeys.new(@slot_keys.names))
     @slots.each_key { |s| reset_storage(s, initial, 'dead') }
     @drops.each_key { |id| initial[drop_key(id)] = ['dead'] }
     @params.each do |p, name, pointer|
@@ -9176,10 +9217,9 @@ class LocalLifetime
     initial['value:@eh'] = ['external']
     @regions.each do |reg, r|
       name = r[:name]
-      r[:width].times { |i| initial[byte_key(name, i)] = ['uninitialized'] }
-      unless r[:mode] == 'init'
-        r[:required].each { |i| initial[byte_key(name, i)] = ['initialized'] }
-      end
+      whole = r[:mode] != 'init' && r[:required].length == r[:width] && r[:required].uniq.length == r[:width]
+      set_storage(name, whole ? 'initialized' : 'uninitialized', initial)
+      r[:required].each { |i| initial[byte_key(name, i)] = ['initialized'] } unless whole || r[:mode] == 'init'
       if r[:mode] == 'consume'
         initial['value:' + reg] = ['local:' + name]
         initial[drop_key(name)] = ['live']
