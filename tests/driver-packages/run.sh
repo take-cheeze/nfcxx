@@ -23,6 +23,8 @@ frontend() { local v; for v in 17 20 23; do "$cxx" -std=c++$v frontend.cpp -o "$
 check "operator! in templates, visitors of lambdas, explicit conversions to aggregates" frontend
 layout() { local v; for v in 20 23; do "$cxx" -std=c++$v -c layout.cpp -o "$tmp/lay.o" || return 1; done; }
 check "layout-compatible classes with bases" layout
+const_params() { local o; for o in 0 2; do "$cxx" -O$o const_params.cpp -o "$tmp/cp" && "$tmp/cp" || { echo "-O$o"; return 1; }; done; }
+check "conversions of const parameters" const_params
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
 check "static strings of two files" strings
 locals() {
