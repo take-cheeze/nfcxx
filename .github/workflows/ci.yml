@@ -1189,6 +1189,13 @@ jobs:
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends lld binutils libuv1-dev pkg-config
 
+      # (tests/nfld/riscv.sh, which the other leg skips)
+      - name: Install the riscv64 cross compiler and qemu
+        if: matrix.native
+        run: |
+          sudo apt-get install -y --no-install-recommends g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          echo NFLD_REQUIRE_RISCV=1 >> "$GITHUB_ENV"
+
       - uses: ./.github/actions/mrbbc-lower
         if: matrix.native
 

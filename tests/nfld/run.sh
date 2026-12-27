@@ -7,9 +7,12 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
 . "$here/lib.sh"
-# the options' tests and those of what GNU ld does at the same time (options.sh, gnu.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
+bash "$here/script.sh" > script.log 2>&1 & script=$!
+bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
+bash "$here/compress.sh" > compress.log 2>&1 & compress=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -37,6 +40,13 @@ for flags in "" "-fcommon -O2 -fPIC"; do
   same "archive $flags" gcc -pie archive.o -L. -lparts
 done
 grep -q '^1 99 -1 0$' new.out || bad "archive: a weak reference read a member"
+# a member that defines two of the wanted names is read once: another that has only the second stays out
+echo 'int first(void) { return 1; } __attribute__((weak)) int second(void) { return 2; }' > both.c
+echo '__attribute__((weak)) int second(void) { return 3; } int only_here = 4;' > again.c
+echo 'int first(void), second(void); int main(void) { return first() + second() - 3; }' > two.c
+gcc -c both.c again.c two.c && rm -f libtwice.a && ar rcs libtwice.a both.o again.o
+same "a member for two names" gcc -static two.o -L. -ltwice
+says "no second member for a name that is defined" "0" sh -c "nm new | grep -c only_here"
 
 # A shared library and its program, each linked by the system's linker and by nfld, in every combination
 mkdir -p by-sys by-new
@@ -109,7 +119,7 @@ gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian x
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-leaves "-T: not supported yet" -T script t1.o
+refuses "VERSION: a { is missing before" -T script t1.o
 refuses "cannot open x" -shared --version-script=x t1.o
 echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
 echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c
@@ -139,5 +149,11 @@ wait $options; rc=$?; cat options.log
 [ $rc = 0 ] || bad "options.sh"
 wait $gnu; rc=$?; cat gnu.log
 [ $rc = 0 ] || bad "gnu.sh"
+wait $script; rc=$?; cat script.log
+[ $rc = 0 ] || bad "script.sh"
+wait $riscv; rc=$?; cat riscv.log
+[ $rc = 0 ] || bad "riscv.sh"
+wait $compress; rc=$?; cat compress.log
+[ $rc = 0 ] || bad "compress.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

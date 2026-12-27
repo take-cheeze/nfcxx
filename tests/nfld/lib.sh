@@ -1,4 +1,4 @@
-# What run.sh, options.sh and gnu.sh share: a directory to work in, the helpers and the counts (sourced: $here and $repo are set)
+# What run.sh, options.sh, gnu.sh and script.sh share: a directory to work in, the helpers and the counts (sourced: $here and $repo are set)
 work=$(mktemp -d "${TMPDIR:-/tmp}/nfld.XXXXXX"); trap 'rm -rf "$work"' EXIT
 cd "$work" || exit 1
 pass=0; fail=0

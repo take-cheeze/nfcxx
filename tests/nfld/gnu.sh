@@ -138,9 +138,9 @@ gcc "${or[@]}" -o new tuse.o 2> err; says "nfld-or-ld: an error is one" "1 nfld:
 says "nfld-or-ld: an error has no other linker" "" cat log
 gcc -O2 -flto -c tval.c tuse.c && gcc "${or[@]}" -flto -O2 -no-pie -o new tuse.o tval.o trel.o && says "nfld-or-ld -flto" "42" ./new || bad "nfld-or-ld -flto: the link"
 says "nfld-or-ld -flto: the reason" "1" sh -c 'grep -c "link-time optimization" log | sed "s/[1-9][0-9]*/1/"'
-gcc -c tval.c tuse.c; echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
-gcc "${or[@]}" -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -T" "42" ./new || bad "nfld-or-ld -T: the link"
-says "nfld-or-ld -T: the reason" "nfld: -T: not supported yet" cat log
+gcc -c tval.c tuse.c; : > log
+gcc "${or[@]}" -no-pie -Wl,--emit-relocs -o new tuse.o tval.o trel.o && says "nfld-or-ld --emit-relocs" "42" ./new || bad "nfld-or-ld --emit-relocs: the link"
+says "nfld-or-ld --emit-relocs: the reason" "nfld: --emit-relocs: not supported yet" cat log
 says "nfld-or-ld --version" "1" sh -c "'$repo/scripts/nfld-or-ld/ld' --version | grep -c '^GNU ld'"
 PATH=$repo/scripts/nfld-or-ld:$PATH "$repo/scripts/nfld-or-ld/ld" --version > out 2>&1 && ok || bad "nfld-or-ld first in PATH: $(head -1 out)"
 unset NFLD_FALLBACK_LOG
