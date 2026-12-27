@@ -12,6 +12,7 @@ module Nfld
     # The relocations of an adrp, whose place in a page can be one of an erratum's
     PAGE_TYPES = [275, 276, 311, 513, 518, 541, 562].to_h { |t| [t, true] }.freeze
     REACH = 0x8000000 # of a branch, either way
+    PAGE_REACH = 0x100000000 # of an adrp
     ISLAND_EVERY = 0x4000000 # bytes of code between two islands
     NOP = 0xd503201f
 
@@ -120,7 +121,13 @@ module Nfld
         end
       when 260..262, 273..278, 284..286, 299, 287..293 then need_address(obj, s, sym, type) if dyn
       when 307, 308 then not_pic(obj, s, sym, type) if dyn
-      when 311, 312 then need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
+      when 312
+        if sym.plt >= 0 && !dyn && sym.type == STT_IFUNC && stores?(obj, s.pos + rels[i - 1])
+          sym.got = @plt[sym.plt][1] # (str x, [y, :got_lo12:foo]: the program itself fills in what foo's PLT entry jumps through)
+        else
+          need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
+        end
+      when 311 then need_got(sym) unless direct_got?(obj, s, rels[i - 1], type, sym, addend)
       when 309, 310, 313, 315 then need_got(sym)
       when 512..516 then need_gd(sym)
       when 517..519
@@ -137,6 +144,8 @@ module Nfld
         end
       end
     end
+
+    def stores?(obj, at) = obj.data.getbyte(at + 3) == 0xf9 && obj.data.getbyte(at + 2) & 0xc0 == 0
 
     # Whether `adrp x, :got:foo` and `ldr y, [x, :got_lo12:foo]` can be `adrp x, foo` and `add y, x, :lo12:foo`: foo's address is the
     # output's own. When one use of a name has to have the slot, there is one and every use loads it.
@@ -169,7 +178,7 @@ module Nfld
       def initialize(section)
         @section = section
         @entries = [] # 16 bytes each: [symbol, addend], [nil, symbol, addend] of a landing, [nil, section, offset, instruction]
-                      # of a multiply, or [nil, section, offset, relocation type, symbol, addend] of an adrp
+                      # of a multiply, [symbol, addend, nil, nil, nil] and an empty one of a branch over 4 GB, or [nil, section, offset, relocation type, symbol, addend] of an adrp
         @places = {}  # [symbol, addend] -> its entry's number
       end
     end
@@ -323,7 +332,9 @@ module Nfld
               places = island(s).places
               land(key) if @bti
               unless places.key?(key)
-                places[key] = add_entry(island(s), key)
+                long = v.abs >= PAGE_REACH - 2 * ISLAND_EVERY
+                places[key] = add_entry(island(s), long ? key + [nil, nil, nil] : key)
+                add_entry(island(s), []) if long
                 grown = true
               end
             end
@@ -354,6 +365,7 @@ module Nfld
         island.entries.each_with_index do |entry, i|
           place = start + 16 * i
           at = file_pos(island.section) + 16 * i
+          next if entry.empty? # (the second half of the one before it)
           if entry.size == 4 # the multiply-accumulate; b back
             put32(out, at, entry[3])
             put32(out, at + 4, 0x14000000 | (entry[1].addr + entry[2] - place) >> 2 & 0x3ffffff)
@@ -362,6 +374,17 @@ module Nfld
             put32(out, at, 0xd503245f)
             put32(out, at + 4, 0x14000000 | (address(entry[1]) + entry[2] - place - 4) >> 2 & 0x3ffffff)
             put32(out, at + 8, NOP)
+          elsif entry.size == 5 # ldr x16, distance; adr x17, .; add x16, x16, x17; br x16; the distance
+            near, number = @landings[entry.first(2)]
+            to = near.nil? ? target(entry[0]) + entry[1] : near.section.addr + 16 * number
+            put32(out, at, 0x58000090)
+            put32(out, at + 4, 0x10000011)
+            put32(out, at + 8, 0x8b110210)
+            put32(out, at + 12, 0xd61f0200)
+            put64(out, at + 16, to - place - 4)
+            put32(out, at + 24, NOP)
+            put32(out, at + 28, NOP)
+            next
           elsif entry[0].nil? # adrp x, page; b back
             _, s, off, type, sym, addend = entry
             reg = s.obj.data.getbyte(s.pos + off) & 31
@@ -384,7 +407,11 @@ module Nfld
 
     def word(out, at) = out.getbyte(at) | out.getbyte(at + 1) << 8 | out.getbyte(at + 2) << 16 | out.getbyte(at + 3) << 24
 
-    def adrp(reg, address, place) = Nfld.adrp(reg, address, place)
+    def adrp(reg, address, place)
+      v = (address >> 12) - (place >> 12)
+      raise Error, "0x#{(address & 0xffffffffffffffff).to_s(16)} is too far from the linker's code at 0x#{(place & 0xffffffffffffffff).to_s(16)}" if v < -0x100000 || v > 0xfffff
+      Nfld.adrp(reg, address, place)
+    end
 
     # The address whose page an adrp's relocation asks for, or nil when the instruction becomes another one
     def page_wanted(type, sym, addend)

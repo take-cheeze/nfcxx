@@ -3902,8 +3902,7 @@ module Nfld
   def self.linker_for(options)
     return PartialLinker.new(options) if options.relocatable
     if options.machine == AARCH64
-      raise Unsupported, "-T: not supported for AArch64" unless options.scripts.empty?
-      return Aarch64Linker.new(options)
+      return options.scripts.empty? ? Aarch64Linker.new(options) : Aarch64ScriptLinker.new(options)
     end
     options.scripts.empty? ? Linker.new(options) : ScriptLinker.new(options)
   end

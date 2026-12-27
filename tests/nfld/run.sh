@@ -132,8 +132,7 @@ leaves "alien.o: not a file for little-endian $machine" t1.o alien.o
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-if [ "$arch" = aarch64 ]; then leaves "-T: not supported for AArch64" -T script t1.o
-else refuses "VERSION: a { is missing before" -T script t1.o; fi
+refuses "VERSION: a { is missing before" -T script t1.o
 refuses "cannot open x" -shared --version-script=x t1.o
 echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
 echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c

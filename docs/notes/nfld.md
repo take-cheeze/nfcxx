@@ -168,17 +168,21 @@ code for accelerators, and optimized code that needs a tree which the first link
 `AT`, `ALIGN`, `SUBALIGN`, `NOLOAD`, fills and data (`BYTE` ... `ASCIZ`), `MEMORY` with `> REGION AT > REGION`, `PHDRS`, `PROVIDE`, `ASSERT`, `ENTRY`,
 `INPUT`, `GROUP`, `EXTERN`, `INCLUDE`, `VERSION`, `REGION_ALIAS`, `INSERT` (into the layout of ld's default script) and the expressions. It links what
 GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and RAM, a kernel at -2 GiB, a vDSO, and cosmopolitan's `ape.lds`.
-`ScriptLinker` is a `Linker` whose layout the script says; without `-T` nothing changes.
+The module `Scripted` gives a machine's linker the layout that the script says: `ScriptLinker` for x86-64, `Aarch64ScriptLinker` for AArch64.
+Without `-T` nothing changes.
 
 - The addresses are worked out again until nothing moves, as `SIZEOF` and names may come before what they stand for.
 - A value is relative to a section inside of its braces, and an address outside of them, by GNU ld's rules: `x = . - start` differs.
-- A section that no pattern takes goes after the last one like it, as with GNU ld. Gaps in code are filled with its no-operations.
+- A section that no pattern takes goes after the last one like it, as with GNU ld. Gaps in x86-64's code are filled with its no-operations.
 - A `--defsym` after the `-T` of a name that the script defines too is the last word on it, but the script does not see it.
 - `. = ...` backwards in a section, a full memory region, sections in the same place, unknown names: errors.
 - What differs from GNU ld: sections on one page with the same access may share a segment where ld makes two, and the sizes of the dynamic
   tables do (nfld's are smaller).
+- On AArch64 the linker's own code (for branches over 128 MB and Cortex-A53's errata) goes into the pattern that took the code, after each
+  64 MB of it and after the last, so a name that the script defines after the pattern is after it too. A branch over 4 GB (a kernel's high
+  half) goes through a 64-bit distance. Gaps in code are zeros, as with GNU ld, unless the script has a fill.
 - Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
-  command line, `-r`, AArch64, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
+  command line, `-r`, other formats than the machine's (`elf64-x86-64`, `elf64-littleaarch64`), riscv64's too, the linker's own names (`_DYNAMIC`) in an expression.
 
 ## RISC-V
 

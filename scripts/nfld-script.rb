@@ -1,4 +1,5 @@
-# nfld's linker scripts (-T FILE; docs/notes/nfld.md): Script reads the text, ScriptLinker lays the output out as it says.
+# nfld's linker scripts (-T FILE; docs/notes/nfld.md): Script reads the text, and Scripted, which ScriptLinker and Aarch64ScriptLinker
+# are a machine's linker with, lays the output out as it says.
 #
 # The order of the work is Linker#link's. Which statement takes which input section is known once the inputs are read
 # (take_sections); the addresses come from walking the statements (walk) again and again until nothing moves, as an expression
@@ -213,8 +214,14 @@ module Nfld
   class Script
     attr_reader :statements, :regions, :phdrs, :entry, :externs, :files, :paths, :inserts, :versions, :references
 
-    def initialize(paths)
+    # What OUTPUT_FORMAT, TARGET and OUTPUT_ARCH may say
+    FORMATS = { X86_64 => %w[elf64-x86-64], AARCH64 => %w[elf64-littleaarch64 elf64-aarch64] }.freeze
+    ARCHITECTURES = { X86_64 => %w[i386:x86-64 x86_64 i386:x86-64:intel], AARCH64 => %w[aarch64] }.freeze
+
+    def initialize(paths, machine)
       @search = paths
+      @formats = FORMATS[machine] || FORMATS[X86_64]
+      @architectures = ARCHITECTURES[machine] || ARCHITECTURES[X86_64]
       @statements = []
       @regions = {}
       @phdrs = nil
@@ -353,10 +360,10 @@ module Nfld
         when "OUTPUT_FORMAT" then formats
         when "OUTPUT_ARCH"
           arch = argument
-          unknown("OUTPUT_ARCH(#{arch})") unless %w[i386:x86-64 x86_64 i386:x86-64:intel].include?(arch)
+          unknown("OUTPUT_ARCH(#{arch})") unless @architectures.include?(arch)
         when "TARGET"
           format = argument
-          unknown("TARGET(#{format})") unless format == "elf64-x86-64"
+          unknown("TARGET(#{format})") unless @formats.include?(format)
         when "SEARCH_DIR" then @paths << argument
         when "INPUT", "GROUP" then input_files(false)
         when "EXTERN"
@@ -393,7 +400,7 @@ module Nfld
       name = word
       word while take?(",")
       take(")")
-      unknown("OUTPUT_FORMAT(#{name})") unless name == "elf64-x86-64"
+      unknown("OUTPUT_FORMAT(#{name})") unless @formats.include?(name)
     end
 
     def input_files(as_needed)
@@ -891,7 +898,7 @@ module Nfld
     end
   end
 
-  class ScriptLinker < Linker
+  module Scripted
     # What a value is relative to when it is no section: an address that stays, and one (. outside of the sections) that moves
     # with the program
     FIXED = OutputStatement.new("*absolute*")
@@ -900,13 +907,13 @@ module Nfld
     def initialize(options)
       super
       @page_mask = @page - 1
-      @script = Script.new(options.paths)
+      @script = Script.new(options.paths, @machine)
       options.scripts.each { |path| @script.read(path) }
       unless @script.inserts.empty?
         unless @script.statements.empty? && @script.phdrs.nil?
           raise Unsupported, "#{options.scripts.last}: commands beside those of an INSERT"
         end
-        whole = Script.new(options.paths)
+        whole = Script.new(options.paths, @machine)
         whole.read_text("the default script", DEFAULT)
         @inserted = true
       end
@@ -941,7 +948,7 @@ module Nfld
       each_assign { |a| given[a.name] = true unless a.provide }
       late, @o.defsyms = @o.defsyms.partition { |name, _, after| after && given.key?(name) }
       return if late.empty?
-      text = Script.new([])
+      text = Script.new([], @machine)
       text.read_text("--defsym", late.map { |name, value, _| "#{name} = #{value};" }.join("\n"))
       @references.concat(text.references)
       @statements.concat(text.statements)
@@ -965,6 +972,7 @@ module Nfld
 
     def link
       read_all
+      raise Unsupported, "-T: not supported for riscv64" if @riscv # (its code changes its size after the layout: riscv_relax)
       raise Unsupported, "-T with link-time optimization" unless @trees.empty? # (the script has changed the options: no second link)
       make_common
       assign_defsyms
@@ -980,6 +988,7 @@ module Nfld
       synthesize
       drop_discarded
       layout
+      place_islands
       define_linker_symbols
       check
       write
@@ -1222,7 +1231,7 @@ module Nfld
     end
 
     # nfld's own sections
-    TOLERATED = %w[.note.gnu.build-id .eh_frame_hdr .interp].freeze
+    TOLERATED = %w[.note.gnu.build-id .note.gnu.property .eh_frame_hdr .interp].freeze
     ALONE = %w[.dynsym .dynstr .hash .gnu.hash .gnu.version .gnu.version_d .gnu.version_r .rela.dyn .rela.plt .got.plt .dynamic].freeze
 
     def add_input(s)
@@ -1247,6 +1256,7 @@ module Nfld
       @build_id = nil if !@build_id.nil? && @build_id.out.nil?
       @hdr_section = nil if !@hdr_section.nil? && @hdr_section.out.nil?
       @interp = nil if !@interp.nil? && @interp.out.nil?
+      @property = nil if !@property.nil? && @property.out.nil?
     end
 
     # A section that no pattern takes gets an output section of its name, after the last one of its kind, as GNU ld places it.
@@ -1566,6 +1576,7 @@ module Nfld
         v = absolute(args[1])
         @of = MOVING
         return v if !@o.relro || @relro_from.nil?
+        more = 0 if @gotplt_section.nil? # (what is read-only of .got.plt; without one .data starts there)
         @relro_to = aligned(v + more, PAGE)
         @relro_to - more
       when "DATA_SEGMENT_END" then value(args[0])
@@ -1799,13 +1810,13 @@ module Nfld
     end
 
     # The bytes of =0x90 or FILL in what lies between the sections
-    # and, without one, the no-operations of GNU ld in code
+    # and, without one, the no-operations of GNU ld in x86-64's code
     NOPS = ["", "\x90", "\x66\x90", "\x0f\x1f\0", "\x0f\x1f\x40\0", "\x0f\x1f\x44\0\0", "\x66\x0f\x1f\x44\0\0", "\x0f\x1f\x80\0\0\0\0",
             "\x0f\x1f\x84\0\0\0\0\0", "\x66\x0f\x1f\x84\0\0\0\0\0", "\x66\x2e\x0f\x1f\x84\0\0\0\0\0"].map(&:b).freeze
 
     def fill_gap(from, to)
       return if @gaps.nil? || to <= from || @here.nil?
-      return if @fill.nil? && (@here.out.nil? || @here.out.flags & SHF_EXEC == 0)
+      return if @fill.nil? && (@machine == AARCH64 || @here.out.nil? || @here.out.flags & SHF_EXEC == 0)
       return if !@here.out.nil? && @here.out.type == SHT_NOBITS && @here.parts.none? { |p| p.is_a?(Bytes) }
       gap = Section.new(nil, "*fill*", SHT_PROGBITS, 0, to - from, 1, 0)
       size = to - from
@@ -1880,6 +1891,7 @@ module Nfld
       others += 1 if loaded.any? { |s| !s.out.nil? && s.out.flags & SHF_TLS != 0 }
       others += 1 unless @hdr_section.nil?
       others += 1 if !@relro_to.nil?
+      others += 1 unless @property.nil?
       count = @loads.size + others
       @phnum = count if count > @phnum
     end
@@ -2082,6 +2094,7 @@ module Nfld
         size = @relro[1] - @relro[0]
         ph.(0x6474e552, 4, @relro[2], @relro[0], @relro[0], size, size, 1)
       end
+      ph.(0x6474e553, 4, file_pos(@property), @property.addr, @property.addr, @property.size, @property.size, 8) unless @property.nil?
       ph.(0, 0, 0, 0, 0, 0, 0, 0) while heads.bytesize < 56 * @phnum
       raise Error, "internal: #{heads.bytesize / 56} program headers, not #{@phnum}" if heads.bytesize != 56 * @phnum
       heads
@@ -2152,7 +2165,7 @@ module Nfld
         s.value = addr
       end
       set.("__ehdr_start", @headers_loaded) unless @headers_loaded.nil?
-      @got_base = !@gotplt_section.nil? ? @gotplt_section.addr : !@got_section.nil? ? @got_section.addr : @end
+      @got_base = (@machine == AARCH64 ? @got_section || @gotplt_section : @gotplt_section || @got_section)&.addr || @end
       set.("_GLOBAL_OFFSET_TABLE_", @got_base)
       set.("__GNU_EH_FRAME_HDR", @hdr_section.nil? ? 0 : @hdr_section.addr)
       set.("_DYNAMIC", @dynamic_section.addr) if @dynamic
@@ -2245,5 +2258,44 @@ module Nfld
         . = DATA_SEGMENT_END(.);
       }
     TEXT
+  end
+
+  class ScriptLinker < Linker
+    include Scripted
+  end
+
+  class Aarch64ScriptLinker < Aarch64Linker
+    include Scripted
+
+    # Islands are where the pattern puts the code: after each 64 MB of it, and after the last of the output section. (An output
+    # section's inputs are made again with each layout.)
+    def island(s)
+      found = @island_of[s]
+      return found unless found.nil?
+      parts = statement_of(s.out).parts.select { |p| p.is_a?(Inputs) && !p.list.empty? }
+      last = parts.reverse.find { |p| p.list.any? { |x| x.flags & SHF_EXEC != 0 } }
+      waiting = []
+      room = 0
+      parts.each do |part|
+        list = []
+        part.list.each do |input|
+          list << input
+          waiting << input
+          room += input.size
+          next if room < ISLAND_EVERY
+          list << put_island(s.out, waiting)
+          waiting = []
+          room = 0
+        end
+        if part.equal?(last) && !waiting.empty?
+          list << put_island(s.out, waiting)
+          waiting = []
+          room = 0
+        end
+        part.list = list
+      end
+      waiting.each { |input| @island_of[input] = @islands.last } # (what follows the last code is data)
+      @island_of[s]
+    end
   end
 end
