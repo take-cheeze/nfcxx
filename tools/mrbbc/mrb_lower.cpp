@@ -776,6 +776,7 @@ struct Shared {
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
   int case_eq_guard = -1;  // case_eq_guarded's answer
+  int own_attr = -1;  // own_attr_call's answer once the plans are made (it walks every method of the program)
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   std::map<std::string, bool> core_names;  // core_name's answers
   std::map<std::pair<const mrb::Irep *, unsigned>, unsigned> arg_known, arg_open;  // ARG_USE: a body's parameter -> its ArgUse

@@ -5926,6 +5926,11 @@ a program whose C is too large for an optimizing compiler to take whole. The cac
 functions have files of their own (`--big-bytes`, `--big-cc` for another command). `tests/bc2cpp/mrbbc_c_stream.rb` checks that
 the result prints what the whole-module C does.
 
+**Incremental builds.** A file is named after its first function, and where it ends depends on the function there alone (its name's
+hash against its size), so a change to the program leaves the files of its unchanged parts as they were. With `--cc="ccache cc ..."`,
+the same `DIR` (emptied) each time, the unchanged ones come from the cache. A lowering rule that changes 1% of the functions still
+changes many files; a method added or removed renumbers the methods after it, which changes most of them.
+
 ### WebAssembly
 
 The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled
