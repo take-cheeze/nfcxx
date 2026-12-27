@@ -4360,7 +4360,8 @@ Calls and places that need no contract, in the same mode:
 A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
 more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
 `nfcpoly.cpp` 23 and 55 s, elapsed, two at a time on a shared machine), since functions that ended at their first call without a contract are now searched
-to the end.
+to the end. (Before the changes of "Speed" below that keep candidates from being solved twice: with them the 247 first-party files that lower
+take 1590 s in all, two at a time, 2762 s without them, and 1019 s before this search; other work ran beside each.)
 
 | 14 first-party files | before | after |
 | --- | --- | --- |
