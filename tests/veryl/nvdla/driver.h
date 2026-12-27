@@ -218,7 +218,7 @@ inline Plan plan(const Layer &l) {
                 if (lines == 1) break;
                 continue;
             }
-            const bool ring = half && !l.image && !l.sum && (l.depthwise ? k == 8 : l.atoms() == 1); // prepare()'s: such lines stay
+            const bool ring = half && !l.sum && (l.depthwise ? k == 8 : l.image || l.atoms() == 1); // prepare()'s: such lines stay
             const long again = strips == 1 || ring ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
             const long times = strips == 1 || l.depthwise || resident ? 1 : parts;               // the input is loaded
             long input = times * (l.h + again) * line_cost * (l.sum ? 2 : 1);
@@ -513,7 +513,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
     const int parts = (kernels + p.kernels - 1) / p.kernels, strips = (oh + p.lines - 1) / p.lines;
     // The input's memory is a ring (conv.cpp). With one surface in a run, what is loaded goes behind what was loaded last, and a strip loads only
     // the lines that the one before it does not have: a strip is half the memory at most, so the run before has its lines until it is through.
-    const bool ring = p.wait == 0 && p.half_feature && strips > 1 && !l.image && !l.sum && (l.depthwise ? p.kernels == 8 : l.atoms() == 1);
+    const bool ring = p.wait == 0 && p.half_feature && strips > 1 && !l.sum && (l.depthwise ? p.kernels == 8 : l.image || l.atoms() == 1);
     int ring_at = 0, ring_first = 0, ring_from = 0, ring_to = 0, ring_part = -1; // atoms: the next load's place, the first line's; the lines there
     for (int i = 0; i < parts * strips; i++) {
         const int part = by_strip ? i % parts : i / strips, strip = by_strip ? i / parts : i % strips;
@@ -558,9 +558,11 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         int ring_load = 0;
         if (ring && r.dma_feature_load) {
             const int of = by_strip ? 0 : part, have = of == ring_part && from >= ring_from && from <= ring_to && to >= ring_to ? ring_to - from : 0;
-            ring_first = (ring_at - have * l.w) & (FEATURES / 8 - 1), ring_load = ring_at;
-            r.dma_feature_base = base + have * l.w * 8, r.dma_feature_load = (to - from - have) * l.w * 8;
-            ring_at = (ring_at + (to - from - have) * l.w) & (FEATURES / 8 - 1), ring_from = from, ring_to = to, ring_part = of;
+            const int more = to - from - have; // lines
+            ring_first = (ring_at - have * line) & (FEATURES / 8 - 1), ring_load = ring_at;
+            r.dma_feature_base = base + have * l.w * (l.image ? l.c : 8), r.dma_feature_load = more * l.w * 8;
+            if (l.image) r.dma_feature_window = l.c | (l.pad & 255) << 8 | more << 16, r.dma_feature_load = more ? more * l.w * l.c + r.dma_feature_base % 4 : 0;
+            ring_at = (ring_at + more * line) & (FEATURES / 8 - 1), ring_from = from, ring_to = to, ring_part = of;
         }
         if (swap && p.half_feature && r.dma_feature_load && !ring) in_half ^= 1;
         if (swap && r.dma_weight_load && !p.weights_wait) weight_half ^= 1;
@@ -574,8 +576,8 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         if (chain) {
             Chain next = *chain;
             // The input that is there for the run, loaded now or before; an image goes through the window, so all the place it may have.
-            if (l.image) next.feature = {(int)r.dma_feature_at * 4, p.half_feature ? FEATURES / 2 : FEATURES};
-            else if (ring) next.feature = {ring_first * 8, (to - from) * l.w * 8};
+            if (ring) next.feature = {ring_first * 8, (to - from) * line * 8};
+            else if (l.image) next.feature = {(int)r.dma_feature_at * 4, p.half_feature ? FEATURES / 2 : FEATURES};
             else if (r.dma_feature_load) next.feature = {(int)r.dma_feature_at * 4, (int)(r.dma_feature_load * (r.dma_feature_more + 1))};
             if (r.dma_weight_load) next.weight = {(int)r.dma_weight_at * 4, (int)r.dma_weight_load};
             if (r.dma_operand_load) next.operand = {(int)r.dma_operand_at * 4, (int)r.dma_operand_load};

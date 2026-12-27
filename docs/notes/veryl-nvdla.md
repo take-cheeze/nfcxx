@@ -419,6 +419,15 @@ padding: the pixel's channels are at the end, and those of the pixels before it 
 kernel's row and not one: all 3 of a 3x3 kernel on a grey image. A row that needs more takes the atoms before, which the module sees as
 other surfaces, so it has nothing for this. The copier makes a byte a cycle, while the weights already come.
 
+Strips of an image overlap as those of other inputs do, and with one line of the output a strip a kernel of 3x3 with a stride of 2 copied 3 lines for 2 new
+ones. For the first layer of MobileNetV2 (224x224x3) that was 225,000 cycles of the copier for a picture of 150,528 bytes, and more with the stores than the module's
+302,736 steps. Now the lines stay in the ring (`ring` in `driver.h`'s `prepare()`), with the padding the window makes: 306,557 cycles for the layer and not 343,657. Nothing
+of the hardware is different.
+
+The module computes 6 steps for the 27 weights of such a kernel, as an atom has 2 pixels of 3 channels and a third in part. 4 would do, with the missing bytes from the atoms held
+for `slide`. Simulated with 4 steps (and wrong outputs) the layer takes 342,015 cycles without the ring and 267,277 with it: then the copier is the
+limit again. That is 0.6 % of the network for more logic in front of the multipliers, and was left out.
+
 ## Clock
 
 At 48 MHz one placement of an earlier version had 2 of 1000 images of the network below wrong, by 1, and a while later 12 %; another had none.
@@ -622,8 +631,9 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | a depthwise layer and the 1x1 one behind it line by line | 6,805,187 |
 | the last layer's weights of 4 bits | 6,640,037 |
 | two lines of a depthwise layer at a time | 6,486,608 |
+| an image's lines stay in the ring | 6,449,869 |
 
-The last is 108.1 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+The last is 107.5 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
 of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.4 million words
 are loaded and 0.8 stored, before the last layer's weights went from 0.32 to 0.16. 64 products in every cycle
 would be 4.7 million. ResNet-8 takes 253,614 cycles, 4.2 ms, and the digit network 10,153, 0.17 ms.
