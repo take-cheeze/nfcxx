@@ -9654,7 +9654,8 @@ class LocalLifetime
     found
   end
 
-  def solve(expire = false)
+  # WATCH: see WatchedBlocks.
+  def solve(expire = false, watch = nil)
     @loans_at = @descendants = nil
     @joined_buckets = {}
     header_rpo, blocks, bfs = basic_blocks
@@ -9704,8 +9705,14 @@ class LocalLifetime
       last_idx = chain.length - 1
       cur = incoming[h].dup
       cur.take_loans_set
+      watch_block if watch
       chain.each_with_index do |nid, idx|
         cur = expire_dead_loans(cur, chain[idx - 1], nid) if expire && idx > 0
+        if watch
+          @at = nid
+          watch.uses[nid] = @record_uses = []
+          watch.defs[nid] = @record_defs = []
+        end
         excs = @exc[nid]
         need_before = has_guards || (excs && !excs.empty?)
         before = need_before ? cur.dup : nil
@@ -9737,6 +9744,7 @@ class LocalLifetime
           cur = out
         end
       end
+      watch.found[h] = [@errors, @returned_sources, @into_mismatch, @rebound, @escapes] if watch
     end
     result = {}
     bfs.each { |id| result[id] = incoming.delete(id) if incoming.key?(id) }
@@ -9908,14 +9916,15 @@ class LocalLifetime
   # Recover uses from converged provenance first, without shrinking lifetimes.
   # This prevents tentative expiry from hiding a later use. Creation and
   # explicit end kill demands for the previous instance of a static loan ID.
+  # WATCH: the WatchedBlocks that have what the replay would find, or nil.
   # (Not of a run on a candidate summary that ends here, see settled?: KEPT is the number of errors before.)
-  def infer_needed_loans(incoming, kept)
+  def infer_needed_loans(incoming, kept, watch = nil)
     _, _, bfs = basic_blocks
-    uses = {}
-    defs = {}
+    uses = watch ? watch.uses : {}
+    defs = watch ? watch.defs : {}
     slot_uses = {}
     remade = {} # node => [[loan, the locals that hold its previous instance]]
-    replay_blocks(incoming, false) do |id, state|
+    replay_blocks(watch ? {} : incoming, false) do |id, state|
       @at = id
       @record_uses = []
       @record_defs = []
@@ -9985,6 +9994,58 @@ class LocalLifetime
     before == loans ? loans : before
   end
 
+  # What the statements of a function without loops do while it is solved. Each block is entered once then, with all that reaches it, so
+  # the pass over the solved states (infer_needed_loans) would see the same again.
+  class WatchedBlocks
+    # USES, DEFS: node => loans. FOUND: a block => its errors, returned sources, mismatches, rebound members and escapes.
+    attr_reader :uses, :defs, :found, :active
+
+    def initialize
+      @uses = {}
+      @defs = {}
+      @found = {}
+      @active = []
+    end
+  end
+
+  def watch_block
+    @errors = []
+    @returned_sources = []
+    @into_mismatch = []
+    @rebound = []
+    @escapes = []
+  end
+
+  def forget_watched
+    watch_block
+    @left_outside = {}
+  end
+
+  def loops?
+    header_rpo, blocks, = basic_blocks
+    @orders[:visit] ||= [visit_order(header_rpo, blocks), @loops]
+    @orders[:visit][1]
+  end
+
+  def watched_solve(watch)
+    @report = true
+    @while_active = watch.active
+    incoming = solve(false, watch)
+    @report = false
+    @while_active = @record_uses = @record_defs = nil
+    watch_block
+    # In the order of the pass that this stands for.
+    incoming.each_key do |h|
+      errors, returned, mismatch, rebound, escapes = watch.found[h]
+      @errors |= errors
+      @returned_sources |= returned
+      @into_mismatch |= mismatch
+      @rebound |= rebound
+      @escapes |= escapes
+    end
+    incoming
+  end
+
   # Errors about an argument of the summary that is checked, whatever the loans in the body do: the mode that it has, or its bytes.
   SETTLED = %w[write-through-shared-loan external-argument uninitialized contract-output-uninitialized contract-address-only].to_h { |k| [k, true] }.freeze
 
@@ -10001,17 +10062,25 @@ class LocalLifetime
 
   def run
     return if @entry.nil?
-    incoming = solve
+    watch = @infer_loan_ends && !@deep_borrows && !@track_syms && !loops? ? WatchedBlocks.new : nil
+    if watch
+      incoming = watched_solve(watch)
+      # (A pointer of an element loan that moved past its element concerns the blocks before it too.)
+      watch = nil unless @elem_demoted.empty?
+      forget_watched unless watch
+    else
+      incoming = solve
+    end
     # Each round lists at least one more parent of a reborrow, and there are only so many (adopt_found_parents).
     incoming = solve while adopt_found_parents
     if @infer_loan_ends
       # A loan that ends only takes conflicts away. So where nothing is reported while every loan lasts (most functions), nothing is
       # when they end, and the second solution is not needed.
-      kept = @errors.length
+      kept = watch ? 0 : @errors.length
       vague = @vague
       @report = true
-      @while_active = []
-      infer_needed_loans(incoming, kept)
+      @while_active = watch ? watch.active : []
+      infer_needed_loans(incoming, kept, watch)
       active = @while_active
       @while_active = nil
       @report = false
