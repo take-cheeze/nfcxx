@@ -5,6 +5,7 @@
 #include <climits>
 #include <memory>
 
+#include "alloc.h"
 #include "ir.h"
 
 namespace cg {
@@ -101,13 +102,25 @@ struct Scratch {
   std::vector<MIns> edges_o;
 };
 
-thread_local std::unique_ptr<Scratch> spare_bundle;
+thread_local Scratch *spare_bundle = nullptr;
+
+void release_spare_bundle() {
+  delete spare_bundle;
+  spare_bundle = nullptr;
+}
 
 struct BorrowBundle {
   std::unique_ptr<Scratch> buf;
-  BorrowBundle() : buf(spare_bundle ? std::move(spare_bundle) : std::make_unique<Scratch>()) {}
+  BorrowBundle() {
+    if (spare_bundle) {
+      buf.reset(spare_bundle);
+      spare_bundle = nullptr;
+    } else {
+      buf = std::make_unique<Scratch>();
+    }
+  }
   ~BorrowBundle() {
-    if (buf && !spare_bundle) spare_bundle = std::move(buf);
+    if (buf && !spare_bundle && Heap::on_exit(release_spare_bundle)) spare_bundle = buf.release();
   }
   BorrowBundle(const BorrowBundle &) = delete;
   BorrowBundle &operator=(const BorrowBundle &) = delete;

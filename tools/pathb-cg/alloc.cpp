@@ -5,6 +5,7 @@
 #if defined PATHB_KEEP_NEW || __SIZEOF_POINTER__ < 8
 cg::Heap::Heap() : outer(false) {}
 cg::Heap::~Heap() {}
+bool cg::Heap::on_exit(void (*)(void)) { return false; }
 #else
 
 #include <sys/mman.h>
@@ -45,6 +46,7 @@ inline int classof(size_t n) {
 inline size_t sizeofclass(int c) { return c < 16 ? (size_t)(c + 1) << 4 : (size_t)(5 + (c - 16) % 4) << (6 + (c - 16) / 4); }
 
 __thread Lists *mine __attribute__((tls_model("initial-exec")));
+__thread void (*exit_hook)() __attribute__((tls_model("initial-exec")));
 std::mutex lock;      // of the lists that no thread has
 Lists *spare;
 std::atomic<char *> range{nullptr}, unused{nullptr};
@@ -165,8 +167,17 @@ Heap::Heap() : outer(!mine) {
   }
   if (void *p = malloc(sizeof(Lists))) mine = new (p) Lists;
 }
+bool Heap::on_exit(void (*fn)()) {
+  if (!mine) return false;
+  exit_hook = fn;
+  return true;
+}
 Heap::~Heap() {
   if (!outer || !mine) return;
+  if (void (*fn)() = exit_hook) {
+    exit_hook = nullptr;
+    fn();
+  }
   std::lock_guard<std::mutex> g(lock);
   mine->next = spare, spare = mine, mine = nullptr;
 }
