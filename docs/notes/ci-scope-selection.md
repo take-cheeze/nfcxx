@@ -142,7 +142,7 @@ queue. A run of all suites took about 680 of them (December 2026), and these par
 - **`tests/pathb-jit/host.sh` for RISC-V** spent its time in the linker, which relaxed the whole 65 MB library for each of nine
   programs: 170 s, and 17 s with `--no-relax`.
 - **The order of the `mrbc-rb` list** is by measured seconds (`run_parallel.sh` prints them). A new test of more than about
-  40 s goes to its place in it: `mrbbc_prelude.rb`, the longest by far, had started a quarter of an hour late.
-
-`mrbbc_prelude.rb` is what is left there: 218 programs in two value layouts, each a build of the whole prelude (about 10 s,
-half of it the QBE emitter). `--prune-uncalled` does not help, as the prelude makes Symbols at run time.
+  40 s goes to its place in it.
+- **`mrbbc_prelude.rb`** is 218 programs in two value layouts, each a build of the whole prelude (about 8 s, 3 of them the native QBE
+  emitter). Its 47 minutes beside the other tests of `mrbc-rb` set the length of the whole run, whatever the order, so it has a leg of its
+  own. `--prune-uncalled` does not help, as the prelude makes Symbols at run time.
