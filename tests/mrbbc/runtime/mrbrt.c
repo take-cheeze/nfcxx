@@ -676,8 +676,8 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
 /* An error no handler takes: its copies are in this frame, not in raise_record's, which every raise runs. */
 static void uncaught_exit(const char *cls, const char *message) {
   /* the program's at_exit blocks run before the error is printed, as CRuby runs them */
+  char cls_copy[160], message_copy[4096]; /* (read below, past the if) */
   if (at_exit_pending()) {
-    char cls_copy[160], message_copy[4096];
     snprintf(cls_copy, sizeof cls_copy, "%s", cls);
     snprintf(message_copy, sizeof message_copy, "%s", message);
     run_at_exit();
@@ -1050,13 +1050,25 @@ static void raw_free(void *p, unsigned block) {
  * part of a microcontroller's heap). Sorted by base. */
 #define POOL_WORDS ((POOL_CHUNK / POOL_G + 31) / 32)
 #if POOL_RUNS
-/* (the bits stand after the chunk's cells: a large heap has thousands of chunks, and the sorted table is moved for a new one) */
-typedef struct PoolChunk { uintptr_t base; uint32_t *used; int empty; } PoolChunk;
+/* (the bits stand after the chunk's cells: a large heap has thousands of chunks, and the sorted table is moved for a new one)
+ * Four maps of POOL_WORDS words: used (a live object starts at the granule), then POOL_MARK (the collection found it),
+ * POOL_COVER (the granules of the objects it found) and POOL_OWNS (its death frees more than its cell: free_owned). The sweep reads
+ * these and the headers of the dead that own something, and of no other object: most of a heap is dead cells that no cache holds. */
+typedef struct PoolChunk { uintptr_t base; uint32_t *used; int empty, fixed; } PoolChunk; /* fixed: its cells with the stack bit */
+#define POOL_USED(w) ((w) * 2) /* (used and mark side by side: the marks ask both, in one line of the cache) */
+#define POOL_MARK(w) ((w) * 2 + 1)
+#define POOL_OWNS(w) (((w) + POOL_WORDS) * 2)
+#define POOL_COVER(w) (((w) + POOL_WORDS) * 2 + 1)
+#define POOL_MAPS (4 * POOL_WORDS * sizeof(uint32_t))
 #else
 typedef struct PoolChunk { uintptr_t base; uint32_t used[POOL_WORDS]; } PoolChunk;
+#define POOL_USED(w) (w)
 #endif
 static PoolChunk *pool_chunks;
 static size_t pool_nchunks, pool_chunk_cap;
+#if POOL_RUNS
+static void pool_map_renew(void);
+#endif
 
 /* the index of the first chunk past p */
 static size_t pool_chunk_upper(uintptr_t p) {
@@ -1094,9 +1106,12 @@ static int pool_chunk_add(const char *chunk) {
   memset(&pool_chunks[i], 0, sizeof *pool_chunks);
   pool_chunks[i].base = (uintptr_t)chunk;
 #if POOL_RUNS
-  pool_chunks[i].used = memset((char *)(uintptr_t)chunk + POOL_CHUNK, 0, POOL_WORDS * sizeof(uint32_t));
+  pool_chunks[i].used = memset((char *)(uintptr_t)chunk + POOL_CHUNK, 0, POOL_MAPS);
 #endif
   pool_nchunks++;
+#if POOL_RUNS
+  pool_map_renew();
+#endif
   return 1;
 }
 #endif
@@ -1195,7 +1210,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
     return big_alloc(n);
   }
   if (!pool_room(k)) {
-    char *chunk = malloc(POOL_CHUNK + POOL_WORDS * sizeof(uint32_t));
+    char *chunk = malloc(POOL_CHUNK + POOL_MAPS);
     if (chunk == NULL) return NULL;
     if (!pool_chunk_add(chunk)) {
       free(chunk);
@@ -1486,6 +1501,9 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     memcpy(h + 1, &bits, sizeof(double));
 #if MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
     set_insert(h + 1); /* its pool bit: a pooled cell in use (pool_rebuild) */
+#endif
+#if POOL_RUNS
+    pool_chunk_of((uintptr_t)h)->fixed++;
 #endif
     *cell = ptr_value(MRBBC_FLT, h + 1);
   }
@@ -1930,7 +1948,7 @@ static MV sym_string(const MV *v) {
  * owner (an MStr that owns the buffer, never given to a program) for the collector to keep alive (traverse). A heap String
  * becomes the view of a fresh owner when it is first sliced (str_part). Not with reference counting, or MMTk, which would
  * have to count or trace that edge. -DMRBBC_NO_STR_VIEW turns it off (a small target that measures a copy against it). */
-#if !MRBBC_RC_FREEING && !MRBBC_GC_MMTK && !RC_VERIFY_ON && !RC_COUNT_ON && !defined(MRBBC_NO_STR_VIEW)
+#if !MRBBC_RC_FREEING && !RC_VERIFY_ON && !RC_COUNT_ON && !defined(MRBBC_NO_STR_VIEW)
 #define STR_VIEW_ON 1
 #else
 #define STR_VIEW_ON 0
@@ -2162,7 +2180,8 @@ static void weak_release(void *data) {
   free(r);
 }
 
-/* Under MMTk the sweep visits only the objects on its list (gc_grow): a weakly referred object must be on it to be cleared */
+/* The sweep of MMTk, and of the pool's runs, visits only the objects it knows to own something (gc_grow): a weakly referred object
+ * must be one of them to be cleared */
 static void gc_list_object(void *p);
 
 /* WeakRef.new(target): dst is a new weak reference to target. A weak reference to a C frame's stack object is refused: the
@@ -2833,14 +2852,15 @@ RT_SHARED const char *class_name(const MV *v);
  * cached), so a name buffer that changes under the same pointer never hits an entry made for another name. Each cache has an
  * epoch that its entries must match: a collection (it may free an object, its ivar nodes, or a class) bumps both, and a
  * change of any method table, include list or superclass bumps the method cache's. */
+int mrbbc_rt_case_eq = 1; /* (CASE_GUARD, mrbrt.h) */
 unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_rt_meth_epoch, RT_DIRECT) */
 /* The method cache's own epoch, METH_CACHE_EPOCH(name): meth_epoch also grows with each constant, and a program that starts
  * by defining thousands of methods and constants would look up every name again after each one. tables_epoch grows with every change
  * that may give any name another answer, and name_epochs with a method defined, or a module of it included, under a name of that start. Both only grow,
  * so their sum is a number that no earlier state of the two had. */
 #if MRBBC_SMALL_SYMBOLS
-#define METH_TABLES_CHANGED() ((void)meth_epoch++)
-#define METH_NAME_CHANGED(name) ((void)meth_epoch++)
+#define METH_TABLES_CHANGED() ((void)(meth_epoch++, mrbbc_rt_case_eq = 1))
+#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, mrbbc_rt_case_eq = 1))
 #define METH_CACHE_EPOCH(name) meth_epoch
 #else
 static unsigned long tables_epoch = 1, name_epochs[8192];
@@ -2853,8 +2873,9 @@ static inline unsigned name_start(const char *name) {
   return h ^ h >> 13;
 }
 static inline unsigned long *name_epoch(const char *name) { return &name_epochs[name_start(name) & 8191]; }
-#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++))
-#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name)))
+#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++, mrbbc_rt_case_eq = 1))
+#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name), CASE_EQ_NAMED(name)))
+#define CASE_EQ_NAMED(name) ((name)[0] == '=' ? mrbbc_rt_case_eq = 1 : 0)
 #define METH_CACHE_EPOCH(name) (tables_epoch + *name_epoch(name))
 #endif
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
@@ -2896,7 +2917,7 @@ static MethCache meth_cache[METH_CACHE_SIZE];
 /* METH_CACHE_PRUNE: a collection takes out the entries that name a class or a method it frees and keeps the others (a server makes
  * and drops a few singleton classes at each request, and would look every name up again after each collection). meth_used: the pairs
  * that have had an entry, so that the walk is as long as the program's lookups are many. */
-#if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_GC_MMTK && !MRBBC_STABLE_LOOKUP && \
+#if !MRBBC_SMALL_SYMBOLS && !RC_ZCT_ON && !RC_FREE_ON && !MRBBC_STABLE_LOOKUP && \
     (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
 #define METH_CACHE_PRUNE 1
 static uint32_t meth_used[METH_CACHE_SIZE / 2];
@@ -3259,6 +3280,7 @@ static void names_changed(const MDef *d, int from) {
 #if MRBBC_SMALL_SYMBOLS
   (void)d;
   (void)from;
+  mrbbc_rt_case_eq = 1;
 #else
   int i;
   for (i = is_run(d) ? run_len(d) : 1; i-- > from;) {
@@ -3272,6 +3294,7 @@ static void names_changed(const MDef *d, int from) {
       }
     }
     ++*name_epoch(n);
+    (void)CASE_EQ_NAMED(n);
   }
 #endif
 }
@@ -4935,6 +4958,7 @@ static void prepend_native(MClass *target, MClass *m) {
     mrbbc_raise("NotImplementedError", msg);
   }
   cls_list_add(&cls_x(target)->pres, &cls_x(target)->npre, m);
+  mrbbc_rt_case_eq = 1;
 }
 static const MDef *class_hook(const MV *cls, const char *name, MDef *buf);
 static void prepended_hook(const MV *module, const MV *base) {
@@ -5456,6 +5480,29 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
       (d = find_chain(c, name, NULL, buf)) != NULL && core_shape(c, name) == NULL && !object_method_name(name))
     return d;
   return NULL;
+}
+
+/* CASE_GUARD (mrbbc_rt_case_eq): whether the program gives == or === to a class that a literal of a `when` can be of, by the lookup
+ * a send of the name makes (core_override). Not decided while a core method runs in place of the program's. */
+static void case_eq_settle(void) {
+  static const char *const names[] = {"==", "==="};
+  MV v[5];
+  MClass *str = builtin_cls(BC_STRING);
+  MDef buf;
+  int i, j, own = 0;
+  if (core_call_name != NULL || alias_skip_name != NULL) return;
+  v[0] = sym_value(intern("=="));
+  v[1] = int_value(1);
+  v[2] = nil_value();
+  v[3] = bool_value(1);
+  v[4] = bool_value(0);
+  for (j = 0; j < 2; j++) {
+    long sym = -2;
+    for (i = 0; i < 5; i++) own |= core_override(&v[i], names[j], &buf) != NULL;
+    own |= cls_xr(str)->npre != 0 && find_in_pres_hit(str, names[j], NULL, &sym).node != NULL;
+    own |= find_own_cached(str, names[j]).node != NULL;
+  }
+  mrbbc_rt_case_eq = own ? 2 : 0;
 }
 
 /* Kernel.warn, Kernel.puts and Kernel.print: module functions, which are Kernel's own singleton methods, so a method that the
@@ -8118,7 +8165,7 @@ static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_const
  * yet defined, or false) takes the read through the lookup, which raises the NameError or finds the false. A slot holds the value
  * its constant holds, so no epoch applies. The collector marks the slots (mark_root_set): the class's constant list keeps most
  * of them alive, but not a native member that is made anew at each read (Float::INFINITY, File::SEPARATOR; --closed-native). */
-#if MRBBC_VALUE != 16 && !MRBBC_GC_MMTK /* (the word layouts: the zero word is no value; a moving collector would leave a slot stale) */
+#if MRBBC_VALUE != 16 /* (the word layouts: the zero word is no value; a moving collector would leave a slot stale) */
 static MV *cslots;
 static int cslots_n;
 #ifdef MRBBC_CSLOT_PROFILE
@@ -12411,6 +12458,29 @@ static MV *hash_ivslot(const MHash *h) {
   uintptr_t p = ((uintptr_t)(h + 1) + sizeof(MV) - 1) & ~(uintptr_t)(sizeof(MV) - 1);
   return (MV *)(void *)p;
 }
+/* The pairs of a Hash are in one buffer of (cap + 1) * 2 values: the keys, then vals. HASH_INLINE_MAX: a Hash that is made with room for
+ * so few (a literal, the keywords of a call) has them right after the MHash, in its own cell, as an Array's literal has: nothing to
+ * free with it. It moves them to a buffer of its own when it grows past them. */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_INLINE_MAX 0
+#else
+#define HASH_INLINE_MAX 8
+#endif
+static int hash_inline(const MHash *h) { return h->keys == (const MV *)(const void *)(h + 1); }
+static size_t hash_inline_bytes(long cap) { return cap > 0 && cap <= HASH_INLINE_MAX ? (size_t)(cap + 1) * 2 * sizeof(MV) : 0; }
+/* the pairs' room of a new Hash (gc_alloc'd with hash_inline_bytes(cap) more bytes when inl) */
+static void hash_room(MHash *h, long cap, int inl) {
+  h->cap = cap > 0 ? cap : 0;
+  h->keys = h->vals = NULL;
+  if (h->cap == 0) return; /* HASH_EMPTY: hash_grow makes them at the first store */
+  if (inl && hash_inline_bytes(cap) != 0) {
+    h->keys = (MV *)(void *)(h + 1);
+  } else {
+    h->keys = alloc((size_t)(h->cap + 1) * 2 * sizeof(MV));
+    gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
+  }
+  h->vals = h->keys + h->cap + 1;
+}
 /* An instance of a program's subclass of Hash (`class OrderedOptions < Hash`): a Hash of the class whose header's multi is
  * MULTI_SUBCLASS, with the holder of its instance variables after the MHash. cap is the room for pairs. */
 static MV hash_sub_value(MClass *c, long cap) {
@@ -12420,14 +12490,7 @@ static MV hash_sub_value(MClass *c, long cap) {
   h->len = 0;
   h->dflt = nil_value();
   h->fl.has_dflt = 0;
-  h->cap = cap > 0 ? cap : 0;
-  if (h->cap > 0) {
-    h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
-    h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
-    gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
-  } else {
-    h->keys = h->vals = NULL;
-  }
+  hash_room(h, cap, 0);
   h->cls = c;
   HDR(h)->multi = MULTI_SUBCLASS;
   *hash_ivslot(h) = nil_value();
@@ -12613,7 +12676,11 @@ static int flt_seen_busy = -1;
  * through the runtime's accessors in the middle of a collection. ary_flt_seen then marks each box it makes, since the
  * collector may have traced the Array already (its unboxed items are words it skips) and the sweep would free an unmarked
  * box. Under MMTk a scan may not allocate at all: the items stay unboxed there, words that mrbbc_gc_mark skips. */
+#if MRBBC_GC_MMTK
+static __thread int foreign_marking; /* (each GC worker its own) */
+#else
 static int foreign_marking;
+#endif
 static void mark_value(const MV *v);
 static void flt_seen_abort(void) {
   if (flt_seen_busy >= 0) {
@@ -13929,20 +13996,12 @@ void mrbbc_nokey(const MV *kdict) {
 }
 
 void mrbbc_hash_new(MV *dst, long cap) {
-  MHash *h = gc_alloc(GC_HASH, sizeof *h);
+  MHash *h = gc_alloc(GC_HASH, sizeof *h + hash_inline_bytes(cap));
   MV v;
   h->len = 0;
   h->dflt = nil_value();
   h->fl.has_dflt = 0;
-  h->cap = cap > 0 ? cap : 0;
-  /* HASH_EMPTY: a hash of no room has no key and value arrays; hash_grow makes them at the first store. */
-  if (h->cap > 0) {
-    h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
-    h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
-    gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
-  } else {
-    h->keys = h->vals = NULL;
-  }
+  hash_room(h, cap, 1);
   v = ptr_value(MRBBC_HASH, h);
   rc_fput(dst, v);
 }
@@ -13955,14 +14014,20 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
 }
 
 static void hash_grow(MHash *h) {
-  long oldcap;
-  if (h->len < h->cap) return;
-  oldcap = h->cap;
-  h->cap = h->cap ? h->cap * 2 : 4;
-  h->keys = realloc(h->keys, (size_t)(h->cap + 1) * sizeof(MV));
-  h->vals = realloc(h->vals, (size_t)(h->cap + 1) * sizeof(MV));
-  if (h->keys == NULL || h->vals == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  gc_grow(h, (size_t)(h->cap - oldcap) * 2 * sizeof(MV));
+  const long oldcap = h->cap, cap = oldcap ? oldcap * 2 : 4;
+  MV *keys;
+  if (h->len < oldcap) return;
+  keys = malloc((size_t)(cap + 1) * 2 * sizeof(MV));
+  if (keys == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (h->len > 0) {
+    memcpy(keys, h->keys, (size_t)h->len * sizeof(MV));
+    memcpy(keys + cap + 1, h->vals, (size_t)h->len * sizeof(MV));
+  }
+  if (!hash_inline(h)) free(h->keys);
+  h->keys = keys;
+  h->vals = keys + cap + 1;
+  h->cap = cap;
+  gc_grow(h, (size_t)(cap - oldcap) * 2 * sizeof(MV));
 }
 
 /* ENV[key] = value: the process's environment changes at once (so a child process gets it), and ENV's Hash keeps frozen
@@ -15854,6 +15919,16 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
       rat_binop(op, dst, a, b)) {
     return;
   }
+  /* a number and an object with an == of its own: the object's answer (num_equal) */
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(b) == MRBBC_OBJ &&
+      (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT || tag_of(a) == MRBBC_BIG)) {
+    const int id = user_method(b, "==", 1);
+    if (id >= 0) {
+      call_user(dst, id, b, a);
+      if (!mrbbc_unwinding()) rc_fput(dst, bool_value(mrbbc_truthy_ptr(dst) == (op == MRBBC_OP_EQ)));
+      return;
+    }
+  }
   /* the operators of an Integer or a Float that coerce the object on the right (CRuby's coerce_bin and coerce_relop; & | ^
    * and the shifts do not coerce, and == is the other operand's) */
   if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) && tag_of(b) == MRBBC_OBJ &&
@@ -16967,6 +17042,12 @@ static char *escape_literal(const MStr *s, long *n) {
 }
 #endif
 
+#if !MRBBC_NO_REGEXP && !MRBBC_SMALL_SYMBOLS
+/* The Regexps of short String patterns are kept, by the pattern's bytes: a program gives the same few to gsub, split and scan. The
+ * collector marks them (mark_root_set). */
+#define LIT_REGEXPS 64
+static struct { MV re; long n, flags; char p[24]; int on; } lit_regexps[LIT_REGEXPS];
+#endif
 /* The Regexp of a pattern argument: itself, or one that matches the String literally, built into *keep (which the caller
  * protects). Any other argument is a TypeError, as mruby-onig raises it. */
 static const MV *pattern_regexp(const MV *pat, MV *keep) {
@@ -16989,10 +17070,38 @@ static const MV *pattern_regexp(const MV *pat, MV *keep) {
   rx_of(keep)->src = esc;
   rx_of(keep)->srclen = n;
 #else
-  esc = escape_literal(str_of(pat), &n);
-  set_obj(keep, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
-  regex_compile(rx_of(keep), esc, n, 0);
-  free(esc);
+  {
+    /* the bytes of a String of another encoding than UTF-8 are matched as bytes */
+    const long flags = str_of(pat)->enc != MRBBC_ENC_UTF8 && !str_ascii_only(str_of(pat)) ? RX_BIN : 0;
+#if !MRBBC_SMALL_SYMBOLS
+    const MStr *s = str_of(pat);
+    uint32_t c = 2166136261u;
+    size_t at = LIT_REGEXPS;
+    if (s->len <= (long)sizeof lit_regexps[0].p) {
+      for (n = 0; n < s->len; n++) c = (c ^ (unsigned char)s->p[n]) * 16777619u;
+      at = (c ^ c >> 13) % (LIT_REGEXPS);
+      if (lit_regexps[at].on && lit_regexps[at].n == s->len && lit_regexps[at].flags == flags && memcmp(lit_regexps[at].p, s->p, (size_t)s->len) == 0) {
+        rc_fput(keep, lit_regexps[at].re);
+        return keep;
+      }
+    }
+#endif
+    esc = escape_literal(str_of(pat), &n);
+    set_obj(keep, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+    regex_compile(rx_of(keep), esc, n, flags);
+    free(esc);
+#if !MRBBC_SMALL_SYMBOLS
+    if (at < LIT_REGEXPS) {
+      s = str_of(pat);
+      memcpy(lit_regexps[at].p, s->p, (size_t)s->len);
+      lit_regexps[at].n = s->len;
+      lit_regexps[at].flags = flags;
+      if (!lit_regexps[at].on) lit_regexps[at].re = nil_value();
+      lit_regexps[at].on = 1;
+      rc_fput(&lit_regexps[at].re, *keep);
+    }
+#endif
+  }
 #endif
   return keep;
 }
@@ -19978,7 +20087,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         MHash *h = hash_of(recv), *n;
         long k;
         const int sub = h->cls != NULL && HDR(h)->multi == MULTI_SUBCLASS;
-        n = gc_alloc(GC_HASH, sizeof *n + (sub ? 2 * sizeof(MV) : 0));
+        n = gc_alloc(GC_HASH, sizeof *n + (sub ? 2 * sizeof(MV) : hash_inline_bytes(h->len)));
         if (sub) {
           HDR(n)->multi = MULTI_SUBCLASS;
           *hash_ivslot(n) = nil_value();
@@ -19987,10 +20096,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         rc_push_item(&n->dflt, h->dflt);
         n->fl.has_dflt = h->fl.has_dflt;
         n->cls = h->cls;
-        n->cap = h->len;
-        n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
-        n->vals = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
-        gc_grow(n, sizeof(MV) * (size_t)(h->len ? h->len : 1) * 2);
+        hash_room(n, h->len, !sub);
         for (k = 0; k < h->len; k++) {
           rc_push_item(&n->keys[k], h->keys[k]);
           rc_push_item(&n->vals[k], h->vals[k]);
@@ -22011,6 +22117,7 @@ static MV str_part(const MStr *s, long off, long n) {
       owner->p = parent->p;
       owner->len = parent->len;
       HDR(owner)->multi = 0;
+      gc_list_object(owner);
 #if !MRBBC_NARROW_HDR
       if (HDR(parent)->size >= parent->cap) {  /* (the buffer's bytes count for its owner now) */
         HDR(owner)->size += (uint32_t)parent->cap;
@@ -22573,7 +22680,7 @@ static SiteAnswer site_answers[SITE_ANSWERS];
 static const void *site_key(const MV *recv, int prim, int plain) {
   if (prim) return class_of_value(recv);
   if (tag_of(recv) == MRBBC_CLS) return cls_of(recv);
-  return plain && !weakref_made ? obj_of(recv)->cls : NULL;
+  return plain && (!weakref_made || obj_of(recv)->cls != builtin_cls(BC_WEAKREF)) ? obj_of(recv)->cls : NULL;
 }
 static SiteAnswer *site_answer(const void *key, const char *name, int finder) {
   return &site_answers[lookup_slot((const char *)key + finder, name, SITE_ANSWERS)];
@@ -22606,6 +22713,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
+  if (mrbbc_rt_case_eq == 1) case_eq_settle();
   /* (an alias of the builtin runs on this very value: the answer is for it alone) */
   if (prim && alias_skips(recv, name))
     return finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
@@ -22684,6 +22792,28 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->recv = *recv;
       ic->checked = IC_CALL(argc, kw);
       ic_fast(ic, finder, d);
+    }
+  }
+  if (tag_of(recv) == MRBBC_OBJ && !plain && id >= 0 && obj_of(recv)->cls != builtin_cls(BC_WEAKREF)) {
+    /* an object with singleton methods or extended modules, kept for itself as a class is: a def, an extend and a collection bump
+     * the epoch. (One of its own singleton methods is looked up each time.) */
+    MObj *o = obj_of(recv);
+    MDef buf;
+    MHit h = {NULL, -1};
+    if (obj_sdefs(o) == NULL) h = find_ext_cached(obj_ext(o), name);
+    if (h.node == NULL && find_obj_sdef(recv, name, &buf) == NULL) h = find_chain_hit(o->cls, name, NULL);
+    if (h.node != NULL) {
+      const MDef *d = hit_def(h, &buf);
+      if (d->id == id) {
+        ic->cls = NULL;
+        ic->def = h.node;
+        ic->row = h.row;
+        ic->epoch = meth_epoch;
+        ic->recv = *recv;
+        ic->checked = IC_CALL(argc, kw);
+        o->kept = 1;
+        ic_fast(ic, finder, d);
+      }
     }
   }
   if (!prim && id == -1 && !unwind_pending &&
@@ -39620,6 +39750,15 @@ void *mrbbc_mmtk_alloc(size_t bytes);
 uintptr_t *mrbbc_mmtk_fast_path(size_t *los);
 void mrbbc_mmtk_collect(void);
 int mrbbc_mmtk_is_live(void *obj);
+#if MRBBC_GC_CONSERVATIVE
+/* The valid-object bits (tools/mmtk-mrbbc built with its `conservative` feature): whether a word is the address of an object, and
+ * the table of the bits, one for each 8 bytes, where the inline allocation sets an object's */
+int mrbbc_mmtk_is_object(uintptr_t word);
+static int set_has(const void *p) { return mrbbc_mmtk_is_object((uintptr_t)p); }
+unsigned char *mrbbc_mmtk_vo_bits(void);
+static unsigned char *mmtk_vo;
+static uintptr_t mmtk_sp_lo; /* the lowest word of the program's stack that a GC worker scans */
+#endif
 size_t mrbbc_mmtk_used_bytes(void);
 typedef void (*MmtkVisit)(void *ctx, void *obj);
 /* the visitor of the GC worker that runs the scan (each worker its own): mark_obj gives each object it finds to it */
@@ -39649,8 +39788,17 @@ static void mmtk_start(void) {
   if (mmtk_ready) return;
   mrbbc_mmtk_init();
   mmtk_bump = mrbbc_mmtk_fast_path(&mmtk_los);
+#if MRBBC_GC_CONSERVATIVE
+  mmtk_vo = mrbbc_mmtk_vo_bits();
+#endif
   mmtk_ready = 1;
 }
+#endif
+#if POOL_RUNS
+/* the kinds whose every object owns something; a String, an Array or a Hash does from its first heap buffer on (gc_grow) */
+#define POOL_KIND_OWNS(k) \
+  (((uint32_t)1 << (k) & ((uint32_t)1 << GC_FOREIGN | (uint32_t)1 << GC_BIG | (uint32_t)1 << GC_CLS | \
+                          (uint32_t)1 << GC_REGEX | (uint32_t)1 << GC_MATCH)) != 0)
 #endif
 static long gc_count = 0;             /* the objects allocated and not yet swept */
 static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
@@ -40322,8 +40470,8 @@ static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (si
 /* the bit of the pooled object at p, which is in chunk c */
 static void pool_bit(PoolChunk *c, const void *p, int on) {
   size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / POOL_G;
-  if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
-  else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
+  if (on) c->used[POOL_USED(g / 32)] |= (uint32_t)1 << (g % 32);
+  else c->used[POOL_USED(g / 32)] &= ~((uint32_t)1 << (g % 32));
 }
 #endif
 
@@ -40349,6 +40497,12 @@ static void pool_map_drop(void) {
   pool_map = NULL;
   pool_map_n = 0;
 }
+/* a new chunk (a mark callback of an extension made an object) moves the numbers of the ones after it */
+static void pool_map_renew(void) {
+  if (pool_map_n == 0) return;
+  pool_map_drop();
+  pool_map_make();
+}
 static inline PoolChunk *pool_chunk_at(uintptr_t at) {
   const size_t w = at / POOL_CHUNK - pool_map_lo; /* (an address below wraps round to a large number) */
   PoolChunk *c;
@@ -40369,7 +40523,7 @@ static int set_has(const void *p) {
   PoolChunk *c = pool_chunk_at(at);
   if (c != NULL) {
     size_t off = at - c->base;
-    return off % POOL_G == 0 && (c->used[off / POOL_G / 32] >> (off / POOL_G % 32) & 1) != 0;
+    return off % POOL_G == 0 && (c->used[POOL_USED(off / POOL_G / 32)] >> (off / POOL_G % 32) & 1) != 0;
   }
 #endif
   if (obj_cap == 0) return 0;
@@ -40471,6 +40625,9 @@ void *mrbbc_pool_native_alloc(size_t n) {
   h->marked = 1;
   h->stack = 1;
   set_insert(h + 1);
+#if POOL_RUNS
+  pool_chunk_of((uintptr_t)h)->fixed++;
+#endif
   return h + 1;
 }
 
@@ -40479,6 +40636,9 @@ int mrbbc_pool_native_free(void *p) {
   GCHdr *h;
   if (pool_chunk_of((uintptr_t)p - sizeof(GCHdr)) == NULL) return 0;
   h = HDR(p);
+#if POOL_RUNS
+  pool_chunk_of((uintptr_t)h)->fixed--;
+#endif
   set_remove(p);
   raw_free(h, hdr_block(h));
   return 1;
@@ -40535,6 +40695,9 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
 #endif
 #if MRBBC_GC_SETS
   if (!has_bit) set_insert(h + 1);
+#if POOL_RUNS
+  if (!has_bit && POOL_KIND_OWNS(kind)) gc_list_object(h + 1);
+#endif
 #else
   (void)has_bit;
 #endif
@@ -40547,6 +40710,22 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   return h + 1;
 }
 
+#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
+/* A call of MMTk that may collect: a GC worker scans this thread's stack, so the callee-saved registers are spilled first */
+static __attribute__((noinline)) void *mmtk_call(void *(*fn)(size_t *), size_t *arg) {
+  jmp_buf regs;
+  volatile int here = 0;
+  void *r;
+  __builtin_unwind_init();
+  setjmp(regs);
+  mmtk_sp_lo = (uintptr_t)&here < (uintptr_t)&regs ? (uintptr_t)&here : (uintptr_t)&regs;
+  r = fn(arg);
+  __asm__("" : : "r"(&regs) : "memory");
+  (void)here;
+  return r;
+}
+static void *mmtk_alloc_call(size_t *n) { return mrbbc_mmtk_alloc(*n); }
+#endif
 /* gc_alloc's path for what its fast one (below) does not take: a collection due, a block from malloc or a fresh chunk */
 static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, int zero) {
   size_t need = sizeof(GCHdr) + size;
@@ -40570,9 +40749,17 @@ static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, 
     if (cur != 0 && cur + need <= mmtk_bump[1]) {
       mmtk_bump[0] = cur + need;
       h = (GCHdr *)cur;
+#if MRBBC_GC_CONSERVATIVE
+      cur += sizeof(GCHdr);
+      mmtk_vo[cur >> 6] |= (unsigned char)(1u << (cur >> 3 & 7));
+#endif
     }
   }
+#if MRBBC_GC_CONSERVATIVE
+  if (h == NULL) h = mmtk_call(mmtk_alloc_call, &need);
+#else
   if (h == NULL) h = mrbbc_mmtk_alloc(need);
+#endif
   (void)raw_alloc;
   (void)raw_free;
 #else
@@ -40603,7 +40790,8 @@ static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
     uint64_t *q = (uint64_t *)(void *)pool_next;
     size_t g = (size_t)(pool_next - pool_base) / POOL_G;
     pool_next += k * POOL_G;
-    pool_used[g / 32] |= (uint32_t)1 << (g % 32);
+    pool_used[POOL_USED(g / 32)] |= (uint32_t)1 << (g % 32);
+    if (POOL_KIND_OWNS(kind)) pool_used[POOL_OWNS(g / 32)] |= (uint32_t)1 << (g % 32);
     if (zero) {
       for (i = 0; i < 2 * k; i += 2) {
         q[i] = q[i + 1] = 0;
@@ -40648,8 +40836,17 @@ RT_SHARED void *gc_alloc(uint8_t kind, size_t size) { return gc_alloc_in(kind, s
 /* gc_alloc without the zeroing of the payload: for an object whose every field the caller sets before anything else runs */
 static void *gc_alloc_dirty(uint8_t kind, size_t size) { return gc_alloc_in(kind, size, 0); }
 
-/* An object goes on the sweep's list if it is not there yet (MMTk only: the other collector visits every object). */
+/* An object goes on the sweep's list if it is not there yet (MMTk, and the pool's runs, whose list is the bits of POOL_OWNS: the
+ * other collectors visit every object). */
 static void gc_list_object(void *p) {
+#if POOL_RUNS
+  if (hdr_block(HDR(p)) != 0 && !HDR(p)->stack) {
+    const uintptr_t at = (uintptr_t)p - sizeof(GCHdr);
+    const PoolChunk *c = pool_chunk_of(at);
+    const size_t g = (at - c->base) / POOL_G;
+    c->used[POOL_OWNS(g / 32)] |= (uint32_t)1 << (g % 32);
+  }
+#endif
 #if MRBBC_GC_MMTK
   GCHdr *h = HDR(p);
   if (!h->listed) {
@@ -40678,6 +40875,9 @@ static void gc_grow(const void *p, size_t n) {
   HDR(p)->size += (uint32_t)n;
 #else
   (void)p;
+#endif
+#if POOL_RUNS
+  gc_list_object((void *)(uintptr_t)p);
 #endif
 #endif
   gc_allocated += n;
@@ -40801,7 +41001,21 @@ static void rc_pin(const void *p);
 /* MARK_AHEAD: a reference waits here while its object's header comes from memory (a live heap is far larger than the processor's
  * caches): mark_obj marks the one that has waited longest. */
 #define MARK_AHEAD 16
-static const void *mark_ahead[MARK_AHEAD];
+static struct { const void *p; uint32_t *used; } mark_ahead[MARK_AHEAD]; /* (used: the maps of its chunk; NULL: not the pool's) */
+static size_t mark_live, mark_kinds[GC_KIND_LIMIT + 1]; /* the bytes and the objects of each kind that this collection found */
+/* p's place in the maps of its chunk (used), or NULL: a big object, or no object */
+static inline uint32_t *mark_maps(const void *p, size_t *granule) {
+  const uintptr_t at = (uintptr_t)p - sizeof(GCHdr);
+  const PoolChunk *c = pool_chunk_at(at);
+  if (c == NULL) return NULL;
+  *granule = (at - c->base) / POOL_G;
+  return (at & (POOL_G - 1)) == (c->base & (POOL_G - 1)) ? c->used : NULL;
+}
+static int gc_found(const void *p) { /* whether the marks reached the object */
+  size_t g;
+  const uint32_t *used = mark_maps(p, &g);
+  return used != NULL ? (used[POOL_MARK(g / 32)] >> (g % 32) & 1) != 0 : HDR(p)->marked;
+}
 static unsigned mark_ahead_at;
 static int mark_flush; /* propagate has nothing else left: a mark of NULL takes one of those that wait */
 #else
@@ -40819,26 +41033,70 @@ static void mark_obj(const void *p) {
 #endif
 #if MRBBC_GC_MMTK
   /* marked: a Float literal's box or a block record, born marked and not MMTk's (mrbbc_flt_lit, mrbbc_block_rec) */
+#if MRBBC_GC_CONSERVATIVE
+  if (foreign_marking && p != NULL && !set_has(p)) return;
+#endif
   if (p != NULL && !HDR(p)->marked) mmtk_visit(mmtk_visit_ctx, (void *)p);
   return;
 #elif MARK_AHEAD
   {
-    const unsigned at = mark_ahead_at++ % MARK_AHEAD;
-    const void *next = p != NULL && set_has(p) ? p : NULL;
-    if (next != NULL) __builtin_prefetch(HDR(next), 1);
-    else if (p != NULL || !mark_flush) return;
-    p = mark_ahead[at];
-    mark_ahead[at] = next;
-    if (p == NULL || HDR(p)->marked) return;
+    uint32_t *used = NULL;
+    size_t g = 0;
+    unsigned at;
+    if (p != NULL) {
+      used = mark_maps(p, &g);
+      if (used != NULL) {
+        /* a cell of the pool: once is enough, and its header is not read before it has arrived */
+        const uint32_t bit = (uint32_t)1 << (g % 32);
+        if ((used[POOL_USED(g / 32)] & bit) == 0 || (used[POOL_MARK(g / 32)] & bit) != 0) return;
+        used[POOL_MARK(g / 32)] |= bit;
+      } else if (!set_has(p)) {
+        return;
+      }
+      __builtin_prefetch(HDR(p), 0);
+      if (used != NULL) __builtin_prefetch(&used[POOL_COVER(g / 32)], 1);
+    } else if (!mark_flush) {
+      return;
+    }
+    at = mark_ahead_at++ % MARK_AHEAD;
+    {
+      const void *next = p;
+      uint32_t *next_used = used;
+      p = mark_ahead[at].p;
+      used = mark_ahead[at].used;
+      mark_ahead[at].p = next;
+      mark_ahead[at].used = next_used;
+    }
+    if (p == NULL) return;
+    if (used != NULL) {
+      const GCHdr *h = HDR(p);
+      uint64_t cover;
+      g = (size_t)((const char *)h - ((const char *)used - POOL_CHUNK)) / POOL_G;
+      cover = (((uint64_t)1 << hdr_block(h)) - 1) << (g % 32);
+      used[POOL_COVER(g / 32)] |= (uint32_t)cover;
+      if (cover >> 32 != 0) used[POOL_COVER(g / 32 + 1)] |= (uint32_t)(cover >> 32);
+      if (h->stack) return; /* (a Float literal's box or a native block: no references) */
+    } else {
+      if (HDR(p)->marked || HDR(p)->stack) return;
+      HDR(p)->marked = 1;
+    }
+    mark_live += obj_live_bytes(HDR(p));
+    mark_kinds[HDR(p)->kind < GC_KIND_LIMIT ? HDR(p)->kind : GC_KIND_LIMIT]++;
+    switch (HDR(p)->kind) { /* nothing to follow (traverse) */
+      case GC_FLT: case GC_INT: case GC_BIG: case GC_IVL: return;
+      default: break;
+    }
   }
 #elif MRBBC_GC_CONSERVATIVE
   if (p == NULL || !set_has(p) || HDR(p)->marked) return;
 #else
   if (p == NULL || HDR(p)->marked) return;
 #endif
+#if !MARK_AHEAD
   /* an object of a C frame's slot (mrbbc_new_stack) is on no list and never swept: its mark bit stays clear, so each reach
    * traverses it (nothing of the heap refers to one, so the reaches are the frames' registers and slots) */
   if (!HDR(p)->stack) HDR(p)->marked = 1;
+#endif
   if (gray_n == gray_cap) {
     gray_cap = gray_cap == 0 ? 256 : gray_cap * 2;
     gray = realloc(gray, gray_cap * sizeof(void *));
@@ -40942,8 +41200,8 @@ static void traverse(const void *p) {
         }
       }
       if (o->iv != NULL) {
-#if MRBBC_GC_MMTK
-        mark_obj(o->iv); /* MMTk keeps its own marks: the list is traced (GC_IVL: nothing more) */
+#if MRBBC_GC_MMTK || POOL_RUNS
+        mark_obj(o->iv); /* the marks are not the header's: the list is traced (GC_IVL: nothing more) */
 #else
         HDR(o->iv)->marked = 1;
 #endif
@@ -41124,6 +41382,10 @@ MRBBC_NO_ASAN static void scan_c_stack(void) {
   jmp_buf regs;
   volatile int here = 0;
   uintptr_t lo;
+#if MRBBC_GC_MMTK
+  scan_range(mmtk_sp_lo, (uintptr_t)fiber_stack_hi()); /* (a GC worker, of the program's stack) */
+  return;
+#endif
   __builtin_unwind_init();
   setjmp(regs);
   lo = (uintptr_t)&here;
@@ -41255,7 +41517,11 @@ static void mark_root_set(void) {
   mark_value(&loaded_features_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
-#if MRBBC_VALUE != 16 && !MRBBC_GC_MMTK
+#if !MRBBC_NO_REGEXP && !MRBBC_SMALL_SYMBOLS
+  for (i = 0; i < LIT_REGEXPS; i++)
+    if (lit_regexps[i].on) mark_value(&lit_regexps[i].re);
+#endif
+#if MRBBC_VALUE != 16
   /* the slots of the constants: a native member read once at the start (--closed-native) may be in no constant list */
   for (i = 0; i < (size_t)cslots_n; i++)
     if (cslots[i].w != 0) mark_value(&cslots[i]);
@@ -41313,8 +41579,7 @@ static void free_owned(GCHdr *h) {
       free(((MAry *)p)->fd);
       break;
     case GC_HASH:
-      free(((MHash *)p)->keys);
-      free(((MHash *)p)->vals);
+      if (!hash_inline(p)) free(((MHash *)p)->keys); /* (and vals) */
       free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
@@ -41356,7 +41621,7 @@ static __attribute__((unused)) void free_object(GCHdr *h) {
 #endif
 }
 
-#if GC_TRACE_ON && !MRBBC_GC_MMTK  /* (MMTk's sweep asks MMTk which objects live) */
+#if GC_TRACE_ON && !MRBBC_GC_MMTK && !POOL_RUNS  /* (the sweeps of these ask MMTk, or the pool's maps, which objects live) */
 /* The backup trace (MRBBC_RC_TRACE_BACKUP) leaves an unreachable object that still has a count: a release can still come
  * for it (a register's old value, released after the call that replaced it), so it is not freed. Its count sticks and it is
  * reported once (MRBBC_GC_STATS=2, by trace): the counts missed it, a cycle or a count that runs high. */
@@ -41387,7 +41652,7 @@ static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
     char *base = (char *)c->base;
     size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
     for (w = 0; w * 32 < limit; w++) {
-      uint32_t bits = c->used[w];
+      uint32_t bits = c->used[POOL_USED(w)];
       while (bits != 0) {
         size_t g = w * 32 + (size_t)__builtin_ctz(bits);
         bits &= bits - 1;
@@ -41443,10 +41708,53 @@ static void sweep(void) {
   gc_live = live;
 }
 #elif POOL_RUNS
-/* Frees the unmarked objects and makes the free runs (pool_run) in one pass over each chunk's bits. Chunks without an object
- * go back to malloc, but for as many bytes of them as this collection leaves alive: the next objects need them. */
+#ifdef MRBBC_GC_OWNS_CHECK
+/* A dead object without its bit of POOL_OWNS (bits, of word w of the chunk's maps) has nothing to free */
+static void sweep_check(const char *base, size_t w, uint32_t bits) {
+  for (; bits != 0; bits &= bits - 1) {
+    const GCHdr *h = (const GCHdr *)(const void *)(base + (w * 32 + (size_t)__builtin_ctz(bits)) * POOL_G);
+    const void *p = h + 1;
+    if (h->stack) continue;
+    if (h->weakd || POOL_KIND_OWNS(h->kind) ||
+        (h->kind == GC_HASH && ((((const MHash *)p)->keys != NULL && !hash_inline(p)) || ((const MHash *)p)->idx != NULL)) ||
+        (h->kind == GC_STR && ((const MStr *)p)->p != ((const MStr *)p)->inline_buf && ((const MStr *)p)->cap != 0) ||
+        (h->kind == GC_ARY && ((!ary_inline(p) && ((const MAry *)p)->items != NULL) || ((const MAry *)p)->fd != NULL))) {
+      fprintf(stderr, "mrbbc: a dead object of kind %d owns a buffer the sweep does not know\n", h->kind);
+      abort();
+    }
+  }
+}
+#endif
+/* The dead that own something wait here until their headers, then the buffers they name, have come from memory; NULL: no more */
+#define SWEEP_AHEAD 32
+static void sweep_owner(GCHdr *h) {
+  static GCHdr *wait[SWEEP_AHEAD];
+  static unsigned n;
+  unsigned i;
+  if (h != NULL) {
+    __builtin_prefetch(h, 1);
+    __builtin_prefetch((const char *)(h + 1) + 48, 0);
+    wait[n++] = h;
+    if (n < SWEEP_AHEAD) return;
+  }
+  for (i = 0; i < n; i++) {
+    const void *p = wait[i] + 1, *q = NULL;
+    switch (wait[i]->kind) {
+      case GC_STR: q = ((const MStr *)p)->p; break;
+      case GC_ARY: q = ((const MAry *)p)->items; break;
+      case GC_HASH: q = ((const MHash *)p)->keys; break;
+      default: break;
+    }
+    if (q != NULL) __builtin_prefetch((const char *)q - 16, 1); /* (malloc's own word is before the buffer) */
+  }
+  for (i = 0; i < n; i++) free_owned(wait[i]);
+  n = 0;
+}
+/* Frees the objects that the marks did not reach and makes the free runs (pool_run) from the maps of each chunk. Chunks without an
+ * object go back to malloc, but for as many bytes of them as this collection leaves alive: the next objects need them. */
 static void sweep(void) {
-  size_t live = 0, i, w, out, kept = 0;
+  size_t i, w, out, kept = 0;
+  long found = 0;
   pool_reset();
   pool_sweeping = 1;
   for (i = 0; i < pool_nchunks; i++) {
@@ -41454,47 +41762,71 @@ static void sweep(void) {
     uint32_t *used = pool_chunks[i].used;
     size_t gap = 0;
     int any = 0;
-    for (w = 0; w < POOL_WORDS; w++) {
-      uint32_t bits = used[w];
-      while (bits != 0) {
-        unsigned b = (unsigned)__builtin_ctz(bits);
-        size_t g = w * 32 + b;
-        GCHdr *h = (GCHdr *)(void *)(base + g * POOL_G);
-        bits &= bits - 1;
-        if (h->stack || h->marked || rc_trace_keeps(h)) { /* (stack: a Float literal's box, mrbbc_flt_lit, or a native block: never freed here) */
-          if (!h->stack) {
-            h->marked = 0;
-            live += obj_live_bytes(h);
-          }
-          pool_run(base + gap * POOL_G, g - gap);
-          gap = g + hdr_block(h);
-          any = 1;
-        } else {
-          used[w] &= ~((uint32_t)1 << b);
-          if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
-          free_owned(h);
-        }
+    for (w = 0; pool_chunks[i].fixed != 0 && w < POOL_WORDS; w++) {
+      /* the cells with the stack bit stay, reached or not */
+      uint32_t bits = used[POOL_USED(w)] & ~used[POOL_MARK(w)];
+      for (; bits != 0; bits &= bits - 1) {
+        const size_t g = w * 32 + (size_t)__builtin_ctz(bits);
+        const GCHdr *h = (const GCHdr *)(const void *)(base + g * POOL_G);
+        const uint64_t cover = (((uint64_t)1 << hdr_block(h)) - 1) << (g % 32);
+        if (!h->stack) continue;
+        used[POOL_MARK(w)] |= bits & (0u - bits);
+        used[POOL_COVER(w)] |= (uint32_t)cover;
+        if (cover >> 32 != 0) used[POOL_COVER(w + 1)] |= (uint32_t)(cover >> 32);
       }
     }
-    if (any) pool_run(base + gap * POOL_G, POOL_CHUNK / POOL_G - gap);
+    for (w = 0; w < POOL_WORDS; w++) {
+      const uint32_t alive = used[POOL_MARK(w)];
+      uint32_t bits = used[POOL_USED(w)] & ~alive;
+#ifdef MRBBC_GC_OWNS_CHECK
+      sweep_check(base, w, bits & ~used[POOL_OWNS(w)]);
+#endif
+      bits &= used[POOL_OWNS(w)];
+      used[POOL_OWNS(w)] &= alive;
+      used[POOL_USED(w)] = alive;
+      for (; bits != 0; bits &= bits - 1) sweep_owner((GCHdr *)(void *)(base + (w * 32 + (size_t)__builtin_ctz(bits)) * POOL_G));
+    }
+    sweep_owner(NULL); /* (before the runs are written into the dead cells) */
+    /* the runs of zeros of the cover: gap is where the one that is open starts */
+    for (w = 0; w < POOL_WORDS; w++) {
+      uint32_t cover = used[POOL_COVER(w)];
+      size_t g = w * 32;
+      if (cover == 0) continue;
+      any = 1;
+      if (cover == 0xffffffffu) {
+        if (gap < g) pool_run(base + gap * POOL_G, g - gap);
+        gap = g + 32;
+        continue;
+      }
+      while (cover != 0) {
+        const unsigned zeros = (unsigned)__builtin_ctz(cover);
+        unsigned ones;
+        g += zeros;
+        cover >>= zeros;
+        ones = (unsigned)__builtin_ctz(~cover); /* (below 32: the word is not all ones) */
+        if (gap < g) pool_run(base + gap * POOL_G, g - gap);
+        g += ones;
+        gap = g;
+        cover = ones < 32 ? cover >> ones : 0;
+      }
+    }
+    if (any) {
+      pool_run(base + gap * POOL_G, POOL_CHUNK / POOL_G - gap);
+      for (w = 0; w < POOL_WORDS; w++) used[POOL_MARK(w)] = used[POOL_COVER(w)] = 0;
+    }
     pool_chunks[i].empty = !any;
   }
   for (i = 0; i < obj_cap; i++) {
     void *p = obj_set[i];
     if (p == NULL || p == GC_TOMB) continue;
-    if (HDR(p)->marked || rc_trace_keeps(HDR(p))) {
-      HDR(p)->marked = 0;
-      live += obj_live_bytes(HDR(p));
-    } else if (!HDR(p)->stack) {
-      if (HDR(p)->kind < GC_KIND_LIMIT) kind_freed[HDR(p)->kind]++;
-      free_object(HDR(p));
-    }
+    if (HDR(p)->marked) HDR(p)->marked = HDR(p)->stack; /* (a big Float literal's box there is none) */
+    else if (!HDR(p)->stack) free_object(HDR(p));
   }
   pool_sweeping = 0;
   for (i = out = 0; i < pool_nchunks; i++) {
     char *base = (char *)pool_chunks[i].base;
     if (pool_chunks[i].empty) {
-      if (kept + POOL_CHUNK > live) {
+      if (kept + POOL_CHUNK > mark_live) {
         free(base);
         continue;
       }
@@ -41504,7 +41836,12 @@ static void sweep(void) {
     pool_chunks[out++] = pool_chunks[i];
   }
   pool_nchunks = out;
-  gc_live = live;
+  for (i = 0; i <= GC_KIND_LIMIT; i++) {
+    if (i < GC_KIND_LIMIT) kind_freed[i] = kind_allocs[i] - mark_kinds[i];
+    found += (long)mark_kinds[i];
+  }
+  gc_count = found;
+  gc_live = mark_live;
 }
 #elif MRBBC_GC_BITS
 static void sweep_one(GCHdr *h, void *ctx) {
@@ -41951,6 +42288,35 @@ static size_t auto_threshold(void) { return (size_t)MRBBC_RC_DRAIN; }
 static size_t auto_threshold(void) { return grow_threshold(gc_live > pk_live ? gc_live - pk_live : 0); }
 #endif
 
+#if METH_CACHE_PRUNE
+/* after the marking: what an entry names is marked, or static */
+#if MARK_AHEAD
+#define METH_LIVE(p) ((p) == NULL || gc_found(p) || HDR(p)->stack)
+#else
+#if MRBBC_GC_MMTK
+#define METH_LIVE(p) ((p) == NULL || HDR(p)->marked || HDR(p)->stack || mrbbc_mmtk_is_live((void *)(uintptr_t)(p)))
+#else
+#define METH_LIVE(p) ((p) == NULL || HDR(p)->marked || HDR(p)->stack)
+#endif
+#endif
+static void meth_cache_prune(void) {
+  size_t i, n = 0;
+  for (i = 0; i < meth_used_n; i++) {
+    MethCache *e = &meth_cache[(size_t)meth_used[i] * 2];
+    int k, used = 0;
+    for (k = 0; k < 2; k++, e++) {
+      const void *cls;
+      if (e->epoch == 0) continue;
+      cls = (const char *)e->cls - e->off;
+      if (METH_LIVE(cls) && METH_LIVE(e->hit.node) && METH_LIVE(e->where)) used = 1;
+      else memset(e, 0, sizeof *e); /* (no lookup has the epoch 0) */
+    }
+    if (used) meth_used[n++] = meth_used[i];
+    else meth_listed[meth_used[i]] = 0;
+  }
+  meth_used_n = n;
+}
+#endif
 #if MRBBC_GC_MMTK
 /* The runtime's part of a collection, from the GC worker that processes the weak references (the program's thread waits
  * in the collection): the transitive closure is complete, so the objects that are not live are the dead ones; the sweep
@@ -41972,7 +42338,13 @@ int mrbbc_mmtk_weak(MmtkVisit visit, void *ctx) {
   gc_runs++;
   gc_account();
   ivar_epoch++;
+#if METH_CACHE_PRUNE
+  meth_epoch++;
+  meth_cache_prune();
+#else
   METH_TABLES_CHANGED();
+#endif
+  CLASSES_FREED();
   sweep();
   /* the counts of the live objects are the scan's: the list holds only the objects whose sweep frees something */
   for (k = 0; k <= GC_KIND_LIMIT; k++) {
@@ -42009,11 +42381,22 @@ void mrbbc_mmtk_scan_roots(MmtkVisit visit, void *ctx) {
   mark_roots();
 }
 
+#if MRBBC_GC_CONSERVATIVE
+static void *mmtk_collect_call(size_t *unused) {
+  (void)unused;
+  mrbbc_mmtk_collect();
+  return NULL;
+}
+#endif
 static void gc_collect(void) {
   uint64_t t0;
   if (stack_base == NULL || gc_busy || !mmtk_ready) return;
   t0 = mmtk_now_ns();
+#if MRBBC_GC_CONSERVATIVE
+  mmtk_call(mmtk_collect_call, NULL);
+#else
   mrbbc_mmtk_collect();
+#endif
   mmtk_gc_ns += mmtk_now_ns() - t0;
 }
 #else
@@ -42320,27 +42703,6 @@ static void rc_cycle_report(void) {
 #if MRBBC_STABLE_LOOKUP && ((RC_ZCT_ON && !MRBBC_RC_COLLECT) || RC_FREE_ON || MRBBC_GC_MMTK)
 #error "MRBBC_STABLE_LOOKUP needs the runtime's tracing collector, alone or with MRBBC_RC_COLLECT"
 #endif
-#if METH_CACHE_PRUNE
-/* after the marking: what an entry names is marked, or static */
-#define METH_LIVE(p) ((p) == NULL || HDR(p)->marked || HDR(p)->stack)
-static void meth_cache_prune(void) {
-  size_t i, n = 0;
-  for (i = 0; i < meth_used_n; i++) {
-    MethCache *e = &meth_cache[(size_t)meth_used[i] * 2];
-    int k, used = 0;
-    for (k = 0; k < 2; k++, e++) {
-      const void *cls;
-      if (e->epoch == 0) continue;
-      cls = (const char *)e->cls - e->off;
-      if (METH_LIVE(cls) && METH_LIVE(e->hit.node) && METH_LIVE(e->where)) used = 1;
-      else memset(e, 0, sizeof *e); /* (no lookup has the epoch 0) */
-    }
-    if (used) meth_used[n++] = meth_used[i];
-    else meth_listed[meth_used[i]] = 0;
-  }
-  meth_used_n = n;
-}
-#endif
 static void gc_collect(void) {
 #if MRBBC_STABLE_LOOKUP
   size_t stable_freed;
@@ -42369,11 +42731,10 @@ static void gc_collect(void) {
   gray_n = 0;
 #if MARK_AHEAD
   pool_map_make();
+  mark_live = 0;
+  memset(mark_kinds, 0, sizeof mark_kinds);
 #endif
   mark_roots();
-#if MARK_AHEAD
-  pool_map_drop();
-#endif
 #if MRBBC_RC_CYCLES
   rc_cycle_report();  /* before anything is freed: the dead objects' fields are still whole */
 #endif
@@ -42389,6 +42750,9 @@ static void gc_collect(void) {
 #endif
 #if METH_CACHE_PRUNE
   meth_cache_prune();
+#endif
+#if MARK_AHEAD
+  pool_map_drop();
 #endif
   sweep();
 #if MRBBC_STABLE_LOOKUP

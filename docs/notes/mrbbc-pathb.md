@@ -5015,6 +5015,14 @@ Nanoseconds for one `case` of five `when`s (a loop over an Array, 2 to 5 million
 | Symbols | 86 | 10 | 35 |
 | Strings | 76 | 21 | 55 |
 
+**CASE_GUARD.** In a large program that proof always fails somewhere (one module with an `==`, one name made at run time), so there the runtime
+tells: `mrbbc_rt_case_eq` is 0 while no method table gives a literal's class an `==` or an `===`. Any change of the tables that could (a def
+of a name that starts with `=`, a prepend, a removal) sets it to 1, and the next lookup that misses its cell asks the
+tables again (`case_eq_settle`: 0, or 2 for a program with its own). The lowering puts the same tests in place behind a load of the flag,
+and the call after them for the other values. It is off in module mode, without the inline caches, with `--no-case-guard`, and in a program
+with a visible def in one of the literals' classes, whose guard would never pass. In Discourse's pages 59% of the sends that ended in a
+builtin were such an `===`. `lower/case_guard.rb` redefines `===` in the middle of a program.
+
 `lower/case_literal.rb` has the values, `case_literal_*_eqq.rb` the programs with an `===` of their own, and `lower/run.sh` checks
 that the call is gone in the one and there in the other. A module that is prepended to a core class is not looked up for a
 builtin receiver, before this rule or with it (`prepend` in `Symbol` of a module with `===`).
@@ -6063,6 +6071,15 @@ for the chunk. Empty chunks are kept up to the bytes that this collection leaves
 The mark phase finds the chunk of an address in `pool_map` (made for each collection) instead of a binary search, and `mark_ahead` holds
 the last `MARK_AHEAD` references while the headers they name are fetched from memory. Marking Discourse's 130 MB takes about 90 ms with
 the two against 130.
+
+**Maps beside the cells.** Each chunk has four bitmaps after its cells: used, marked, owns a buffer, and covered by a longer cell. The mark
+bit is in the map, so an object that is marked already is not read again, and the sweep reads the maps alone: it touches only the dead
+objects that own a buffer (`sweep_owner`, 32 at a time, with their headers fetched ahead). Every path that gives an object a buffer must
+set its owns bit (`gc_grow`, `gc_list_object`, or a kind in `POOL_KIND_OWNS`); `-DMRBBC_GC_OWNS_CHECK` aborts on a dead object that owns a
+buffer nobody listed. On Discourse's pages the sweep went from about 100 ms to about 50.
+
+A Hash keeps its keys and values in one buffer, and one that is made with room for up to `HASH_INLINE_MAX` (8) pairs has them in its own cell
+(`hash_room`), so a small Hash owns no buffer. `pattern_regexp` keeps the Regexps of the last short String patterns (`lit_regexps`).
 
 A closure (`Clo`) is as long as its nesting depth needs (`clo_bytes`): the frames it can reach, `nd` of them and their owners, stand
 after the fields every closure has, and only a Method or an UnboundMethod has the fields from `mname` on. Read a frame through

@@ -894,6 +894,18 @@ if [ "$VALUE" != 16 ]; then
       fail=1
     fi
   done
+  # CASE_GUARD: where only the runtime can tell (a def in a module), the test in place is there too, behind its flag
+  for form in caselit "caselit_sym" "caselit_mod --no-case-guard" "caselit_mod --module=100,100" "caselit_mod --no-ic"; do
+    # shellcheck disable=SC2086
+    if caselit_ir $form | grep -q 'mrbbc_rt_case_eq'; then
+      echo "FAIL case literal: $form tests the flag of ==="
+      fail=1
+    fi
+  done
+  if ! caselit_ir caselit_mod | grep -q 'mrbbc_rt_case_eq'; then
+    echo "FAIL case literal: a program with a module's == has no test in place"
+    fail=1
+  fi
 fi
 
 # ARY_INCLUDE: a literal array that is only asked include? is not made: its items are compared in place (mrbbc_vals_include),

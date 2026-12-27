@@ -347,7 +347,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       if (k == kCaseNone) return k;
       const std::uint32_t a = sd.args.at(0);
       if (ld.args.at(0) != a || mv.args.at(0) != a + 1 || mv.args.at(1) >= a || a < irep.nlocals) return kCaseNone;
-      if (sym_at(irep, sd.args.at(1), sd.pc) != "===" || !case_eq_is_core(sh)) return kCaseNone;
+      if (sym_at(irep, sd.args.at(1), sd.pc) != "===" || !(case_eq_is_core(sh) || case_eq_guarded(sh))) return kCaseNone;
       // a register that is held as an unboxed Float is not read here
       for (const std::uint32_t r : {mv.args.at(1), a, a + 1}) {
         if (unboxed.count(r) != 0 || flt_local.count(r) != 0) return kCaseNone;
@@ -862,8 +862,21 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         case_site.kind = when;
         case_site.send = idx + 2;
         case_site.cmp = c.fresh();
+        case_site.guard = case_eq_guarded(sh);
         c.line("(let " + case_site.cmp + " bool (const bool 0))");
-        if (when == kCaseSym || when == kCaseWord) {
+        if (case_site.guard && (when == kCaseSym || when == kCaseWord)) {
+          // CASE_GUARD: the answer, and a jump past the load, the MOVE and the ===, which stay for a program with one of its own
+          case_site.done = done_label(c);
+          c.line("(if " + case_guard(c) + " (then");
+          emit_case_word(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), case_site.cmp);
+          c.line("(goto " + case_site.done + ")))");
+        } else if (case_site.guard && when == kCaseStr) {
+          case_site.got = c.fresh();
+          c.line("(let " + case_site.got + " int (const int -1))");
+          c.line("(if " + case_guard(c) + " (then");
+          const std::string got = emit_case_str(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), std::string());
+          c.line("(set " + case_site.got + " " + got + ")))");
+        } else if (when == kCaseSym || when == kCaseWord) {
           case_site.skip_end = idx + 3;
           emit_case_word(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), case_site.cmp);
         } else if (when == kCaseStr) {
@@ -881,7 +894,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       c.line("(let " + slow + " bool (lt.s int " + case_site.got + " (const int 0)))");
       c.line("(if " + slow + " (then");
     }
-    if (idx == case_site.send && !case_skip) {
+    if (idx == case_site.send && !case_skip && case_site.done.empty()) {
       case_site.done = done_label(c);
       emit_case_answer(c, case_site, c.reg(x[0]), c.reg(x[0] + 1));
     }
@@ -1280,8 +1293,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         std::string sym_done;
         if (op == kOpEq && word_layout() && !g_no_ic && idx > 0 && insns[idx - 1].op == mrb::OP_LOADSYM &&
             insns[idx - 1].args.at(0) == x[0] + 1 && landing.count(in.pc) == 0 && unboxed.empty() && flt_local.count(x[0]) == 0 &&
-            case_eq_is_core(sh)) {
+            (case_eq_is_core(sh) || case_eq_guarded(sh))) {
+          const bool guard = case_eq_guarded(sh);
           sym_done = done_label(c);
+          if (guard) c.line("(if " + case_guard(c) + " (then");
           const std::string w = wty(), va = load_word(c, c.reg(x[0])), vb = load_word(c, c.reg(x[0] + 1)), r = c.fresh(),
                             m = c.fresh(), imm = c.fresh();
           c.line("(let " + r + " bool (eq " + w + " " + va + " " + vb + "))");
@@ -1295,6 +1310,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(if " + imm + " (then");
           store_tag(c, c.reg(x[0]), kTagFalse);
           c.line("(goto " + sym_done + ")))");
+          if (guard) c.line("))");
         }
         opsend_begin(c, in);  // (an operator method's call on the slow path: opsend_call)
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
