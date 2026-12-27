@@ -364,6 +364,11 @@ each one ([pathb-vectors.md](pathb-vectors.md)):
 
 The last two read computed places in loops that stay scalar.
 
+`boundschecks` (`opt.cpp`) takes away a check of an index or a shift count, `x >= N` without a sign, where `x` is shown to be one of
+0..N-1: from the test of its loop (a counter that goes up from 0 or above), a mask, a product with a number, a narrow load, or a phi of
+such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
+check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
+
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
 constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
 of the addresses chooses between the vectors and the scalar code. There has to be an operation: a mere copy would wait for the smaller

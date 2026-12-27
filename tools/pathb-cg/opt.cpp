@@ -3457,6 +3457,184 @@ static bool lowbits(Fn &f) {
   return true;
 }
 
+// A check `x >= N, unsigned` of an index or a shift count goes where x is shown to be one of 0..N-1: by the test of its loop, a
+// mask, a product with a number, or the arms of a minimum. (gvn's `went` only finds a check that was made before.) A check left in a
+// loop is a second way out of it, which the vectorizer refuses. All is signed arithmetic of words, and what cannot be shown stays.
+namespace {
+struct Bounds {
+  Fn &f;
+  struct Fact {   // in the blocks that s dominates: x cc y
+    Ref x, y;
+    uint8_t cc;
+    int32_t s;
+  };
+  std::vector<Fact> facts;
+  std::vector<char> open;
+  static constexpr int64_t None = INT64_MAX;
+  static constexpr int64_t Top = INT32_MAX;
+
+  const Ins *def(Ref r) const {
+    if (r <= 0) return nullptr;
+    const Tmp &t = f.tmp[r];
+    return t.blk >= 0 && t.ins >= 0 ? &f.blk[t.blk].ins[t.ins] : nullptr;
+  }
+  const Phi *phi(Ref r) const {
+    if (r <= 0 || f.tmp[r].blk < 0 || f.tmp[r].ins >= 0) return nullptr;
+    for (const Phi &p : f.blk[f.tmp[r].blk].phi)
+      if (p.to == r) return &p;
+    return nullptr;
+  }
+  bool dom(int32_t a, int32_t b) const { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; }
+  bool num(Ref r, int64_t &v) const {
+    if (r >= 0 || !f.isnum(r)) return false;
+    v = (int32_t)f.num(r);
+    return true;
+  }
+  // What a jnz of b says on the way to s (one of its two)
+  bool says(int32_t b, int32_t s, Fact &out) const {
+    const Blk &k = f.blk[b];
+    if (k.jt != Jnz || k.s1 == k.s2 || (s != k.s1 && s != k.s2)) return false;
+    const Ins *c = def(k.jarg);
+    if (!c || c->op != Cmp || c->acls != W) return false;
+    out = {c->a, c->b, s == k.s1 ? c->cc : (uint8_t)invert(c->cc), s};
+    return true;
+  }
+  explicit Bounds(Fn &fn) : f(fn), open(fn.tmp.size(), 0) {
+    for (int32_t b : f.order) {
+      const Blk &k = f.blk[b];
+      for (int32_t s : {k.s1, k.s2}) {
+        Fact t;
+        if (s >= 0 && f.blk[s].pred.size() == 1 && says(b, s, t)) facts.push_back(t);
+      }
+    }
+  }
+  // The most that x can be where t holds, or None
+  int64_t by(const Fact &t, Ref x, int32_t at, int depth) {
+    int64_t n;
+    if (t.x == x) {
+      if (t.cc == CcL || t.cc == CcLE) {
+        const int64_t m = most(t.y, at, depth + 1);
+        return m == None ? None : m - (t.cc == CcL);
+      }
+      if ((t.cc == CcB || t.cc == CcBE) && num(t.y, n) && n >= 0) return n - (t.cc == CcB);
+    } else if (t.y == x && (t.cc == CcG || t.cc == CcGE)) {
+      const int64_t m = most(t.x, at, depth + 1);
+      return m == None ? None : m - (t.cc == CcG);
+    }
+    return None;
+  }
+  // x is not above this in the block at
+  int64_t most(Ref x, int32_t at, int depth) {
+    int64_t n, k;
+    if (num(x, n)) return n;
+    if (x <= 0 || depth > 8 || f.tmp[x].cls != W) return None;
+    int64_t best = None;
+    for (const Fact &t : facts)
+      if ((t.x == x || t.y == x) && dom(t.s, at)) best = std::min(best, by(t, x, at, depth));
+    if (const Ins *d = def(x)) {
+      switch (d->op) {
+        case Copy: best = std::min(best, most(d->a, at, depth + 1)); break;
+        case And:
+          for (Ref r : {d->a, d->b})
+            if (num(r, k) && k >= 0) best = std::min(best, k);
+          break;
+        case Load: case Ext:
+          if (d->size == 1) best = std::min<int64_t>(best, d->sign ? 127 : 255);
+          else if (d->size == 2) best = std::min<int64_t>(best, d->sign ? 32767 : 65535);
+          break;
+        case Mul:
+          if (num(d->b, k) && k >= 0 && natural(d->a, at, depth + 1)) {
+            const int64_t a = most(d->a, at, depth + 1);
+            if (a != None && a * k <= Top) best = std::min(best, a * k);
+          }
+          break;
+        case Add:
+          if (natural(d->a, at, depth + 1) && natural(d->b, at, depth + 1)) {
+            const int64_t a = most(d->a, at, depth + 1), b = most(d->b, at, depth + 1);
+            if (a != None && b != None && a + b <= Top) best = std::min(best, a + b);
+          }
+          break;
+        case Shr:
+          if (num(d->b, k) && (k &= 31) > 0) {
+            const int64_t a = natural(d->a, at, depth + 1) ? most(d->a, at, depth + 1) : None;
+            best = std::min(best, (a != None ? a : (int64_t)UINT32_MAX) >> k);
+          }
+          break;
+        default: break;
+      }
+    } else if (const Phi *p = phi(x); p && !open[x]) {
+      open[x] = 1;
+      const int32_t here = f.tmp[x].blk;
+      int64_t all = -Top - 1;
+      for (size_t a = 0; a < p->arg.size(); a++) {
+        int64_t m = most(p->arg[a], p->blk[a], depth + 1);
+        Fact t;
+        if (says(p->blk[a], here, t) && (t.x == p->arg[a] || t.y == p->arg[a])) m = std::min(m, by(t, p->arg[a], p->blk[a], depth));
+        all = std::max(all, m);
+      }
+      open[x] = 0;
+      best = std::min(best, all);
+    }
+    return best;
+  }
+  // x is not below 0 in the block at
+  bool natural(Ref x, int32_t at, int depth) {
+    int64_t n, k;
+    if (num(x, n)) return n >= 0;
+    if (x <= 0 || depth > 8 || f.tmp[x].cls != W) return false;
+    if (const Ins *d = def(x)) {
+      switch (d->op) {
+        case Copy: return natural(d->a, at, depth + 1);
+        case And: return natural(d->a, at, depth + 1) || natural(d->b, at, depth + 1);
+        case Load: case Ext: return d->size < 4 && !d->sign;
+        case Shr: return num(d->b, k) && (k & 31) > 0;
+        case Mul: case Add: {
+          if (!natural(d->a, at, depth + 1) || !natural(d->b, at, depth + 1)) return false;
+          const int64_t a = most(d->a, at, depth + 1), b = most(d->b, at, depth + 1);
+          return a != None && b != None && (d->op == Mul ? a * b : a + b) <= Top;
+        }
+        default: return false;
+      }
+    }
+    const Phi *p = phi(x);
+    if (!p || p->arg.size() != 2 || open[x]) return false;
+    // a counter: it starts at 0 or above and goes up, and a test that holds where it is stepped keeps it from wrapping
+    for (int a = 0; a < 2; a++) {
+      const Ins *d = def(p->arg[a]);
+      if (!d || d->op != Add || d->a != x || !num(d->b, k) || k <= 0) continue;
+      const int32_t latch = f.tmp[p->arg[a]].blk;
+      int64_t below = None;
+      open[x] = 1;
+      for (const Fact &t : facts)
+        if ((t.x == x || t.y == x) && dom(t.s, latch)) below = std::min(below, by(t, x, latch, depth));
+      const bool ok = below != None && below + k <= Top && natural(p->arg[1 - a], p->blk[1 - a], depth + 1);
+      open[x] = 0;
+      return ok;
+    }
+    return false;
+  }
+};
+}  // namespace
+
+static bool boundschecks(Fn &f) {
+  Bounds b(f);
+  bool any = false;
+  for (int32_t bi : f.order) {
+    Blk &k = f.blk[bi];
+    if (k.jt != Jnz || k.s1 == k.s2) continue;
+    const Ins *c = b.def(k.jarg);
+    int64_t n;
+    if (!c || c->op != Cmp || c->acls != W || c->cc != CcAE || !b.num(c->b, n) || n <= 0) continue;
+    if (!b.natural(c->a, bi, 0) || b.most(c->a, bi, 0) >= n) continue;
+    k.jt = Jjmp;
+    k.jarg = 0;
+    k.s1 = k.s2;
+    k.s2 = -1;
+    any = true;
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -3491,6 +3669,17 @@ void optimize(Module &m, Fn &f) {
     }
   }
   place(f);
+  if (boundschecks(f)) {
+    prune_edges(f);
+    repair(f);
+    Opt o(f, opt.ptr(), &m);
+    o.gvn();
+    if (o.changed) {
+      prune_edges(f);
+      repair(f);
+    }
+    place(f);
+  }
   if (f.order.size() > 2 && jumpthread(f, opt)) {
     prune_edges(f);
     repair(f);

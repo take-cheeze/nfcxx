@@ -531,6 +531,50 @@ if "$cg" -o "$work/lowbits.s" "$work/lowbits.il" && cc -o "$work/lowbits" "$work
   echo "ok extensions that nothing looks behind"
 else echo "FAIL extensions that nothing looks behind"; fail=1; awk '/^sums:/,/ret/' "$work/lowbits.s"; fi
 
+# checks of indexes that are shown to hold go (boundschecks, opt.cpp); every access that is out of its array still ends the program
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  if NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 tests/pathb-cg/bounds.c -o "$work/bounds" >"$work/bounds.log" 2>&1; then
+    bad=
+    while read -r want name args; do
+      # shellcheck disable=SC2086
+      got=$( ("$work/bounds" "$name" $args) 2>/dev/null) || got=trap
+      [ "$got" = "$want" ] || bad="$bad $name($args)=$got"
+    done <<'EOF'
+55 upto 10
+trap upto 11
+trap le10
+55 lt10
+55 from 0
+trap from -1
+55 down -1
+trap down -2
+55 uns 10
+trap uns 11
+10 mask 9
+trap mask 10
+trap mask -1
+8 mask7 -1
+9 scaled 2
+trap scaled 3
+trap mins 20 0
+55 mins 10 0
+55 mins 30 20
+45 mins9 50
+0 mins9 -5
+45 maxs 5
+trap maxs 11
+22 step3 10
+trap step3 13
+0 shifts 100 3
+trap shifts 100 4
+-1 shift3 -256 -1
+55 two 10
+trap two 11
+EOF
+    if [ -z "$bad" ]; then echo "ok index checks"; else echo "FAIL index checks:$bad"; fail=1; fi
+  else echo "FAIL index checks: build"; fail=1; tail -5 "$work/bounds.log"; fi
+fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
