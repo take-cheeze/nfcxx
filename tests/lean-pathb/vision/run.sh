@@ -6,7 +6,8 @@
 # compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
 # front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
-# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime.
+# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime. video.py compares whole commands, with files (scripts/vision_run.py),
+# frames.py the filters over time on short videos, and gst.py pipelines with the GStreamer element of tools/vision-gst, where GStreamer and its headers are installed.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -30,6 +31,14 @@ if python3 -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
     if sh "$root/tools/vision-ops/build.sh" "$work/vision_ops.so" > "$work/log" 2>&1; then export VISION_OPS="$work/vision_ops.so"
     else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-ops"; fail=1; fi
   fi
+  if command -v gst-launch-1.0 >/dev/null && pkg-config gstreamer-video-1.0 2>/dev/null; then
+    mkdir "$work/gst"
+    if sh "$root/tools/vision-gst/build.sh" "$work/gst/libgstvisionfilter.so" > "$work/log" 2>&1; then
+      VISION_GST="$work/gst" python3 "$here/gst.py" > "$work/pipelines" 2>&1 & pids+=("$!:pipelines")
+    else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-gst"; fail=1; fi
+  else
+    echo "skipped: gst (needs gst-launch-1.0 and libgstreamer-plugins-base1.0-dev)"
+  fi
   python3 "$here/custom.py" > "$work/custom" 2>&1 & pids+=("$!:custom")
   python3 "$here/front.py" code > "$work/code" 2>&1 & pids+=("$!:code")
 else
@@ -40,6 +49,10 @@ for part in ffmpeg opencv; do
   if python3 -c "import onnx, onnxruntime, $module" 2>/dev/null && { [ "$part" = opencv ] || command -v "${FFMPEG:-ffmpeg}" >/dev/null; }; then
     python3 "$here/check.py" "$part" > "$work/$part" 2>&1 & pids+=("$!:$part")
     front=opencv; [ "$part" = ffmpeg ] && front=commands
+    if [ "$part" = ffmpeg ]; then
+      python3 "$here/video.py" > "$work/video" 2>&1 & pids+=("$!:video")
+      python3 "$here/frames.py" > "$work/frames" 2>&1 & pids+=("$!:frames")
+    fi
     python3 "$here/front.py" "$front" > "$work/front-$part" 2>&1 & pids+=("$!:front-$part")
   else
     echo "skipped: $part (needs onnx, onnxruntime and $part)"
@@ -72,7 +85,7 @@ else
 fi
 
 for p in "${pids[@]}"; do
-  wait "${p%%:*}" || { echo "FAIL: ${p#*:}"; fail=1; }
+  wait "${p%%:*}" || [ $? = 77 ] || { echo "FAIL: ${p#*:}"; fail=1; }
   tail -n 12 "$work/${p#*:}"
 done
 [ "$fail" = 0 ] && echo "PASS tests/lean-pathb/vision"

@@ -3,279 +3,80 @@
 
     vision_ffmpeg.py -o OUT.onnx 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -f rawvideo -i in.yuv -vf "hflip,crop=960:540" out.yuv'
     vision_ffmpeg.py -o OUT.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
+        -o OUT.so       compiled for this machine (scripts/vision_host.py; tools/vision-gst runs it in GStreamer)
         --custom        nodes of the domain nfcxx.ffmpeg, with their definitions; else ai.onnx operators only
-        --like FFMPEG   the edges and the rdiv of `convolution` as this program has them (default: the source of 6.1.1)
+        --like FFMPEG   `convolution` and `huesaturation` as this program has them, for builds differ (default: the source of 6.1.1)
 
 The model has an input and an output of [1, 1, H, W] for each plane: x and y for gray, else x0, x1, x2 and y0, y1, y2 in
-ffmpeg's order (Y U V; G B R); rgb24 and bgr24 frames are one image [1, H, W, 3]. It takes the frames as they are decoded,
-in the format that the command names, or if it names none in the first `format` of the filters.
+ffmpeg's order (Y U V; G B R), and x3 for alpha; rgb24 and bgr24 frames are one image [1, H, W, 3], and rgba, bgra, argb, abgr and
+bgr0 frames one of [1, H, W, 4]. It takes the frames as they are decoded,
+in the format that the command names, or if it names none in the first `format` of the filters. -filter_complex may have several
+branches of the one input ("split[a][b];[b]negate[c];[a][c]hstack"). scripts/vision_run.py runs the whole command, files too.
 
 `scale`, a `format` that converts, and the output's -s and -pix_fmt are nfcxx.ffmpeg::scale, with -sws_flags. A frame that
 a decoder marks as of the full range, or of another matrix than BT.601, needs in_range and in_color_matrix in `scale`: the
 command does not show such marks. What would make other pixels than the model is refused, by name: filters and options that
 are not known here, an expression that depends on time.
+
+What a filter over time makes of a frame is a function of the frames around it. Those are inputs of their own, x0@-1 for the
+plane x0 of the frame before, and a filter that makes several frames of one has outputs like y0@1. The model's property
+`window` says which frames of a video they are, see Window. Two such filters in a row, a limit that depends on the time (fade)
+and filters that go on from what they made before (hqdn3d) are refused.
 """
 import argparse
+import copy
+import functools
+import itertools
 import math
 import re
 import shlex
 import subprocess
 import sys
+import typing
 
 import numpy as np
 from onnx import TensorProto, helper
 
+import vision_ffmpeg_filters
+import vision_ffmpeg_key
+import vision_ffmpeg_time
 import vision_onnx
 import vision_swscale
+from vision_ffmpeg_filters import Results
+from vision_ffmpeg_text import Expression, link, number, options, switch
+
+vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
            "yuv420p": ([(0, 0), (1, 1), (1, 1)], "yuv", True), "yuv422p": ([(0, 0), (1, 0), (1, 0)], "yuv", True),
            "yuv444p": ([(0, 0)] * 3, "yuv", True), "yuv440p": ([(0, 0), (0, 1), (0, 1)], "yuv", True),
            "rgb24": ([(0, 0)] * 3, "rgb", False), "bgr24": ([(0, 0)] * 3, "bgr", False)}
-RGB, PACKED = ("gbrp", "rgb24", "bgr24"), ("rgb24", "bgr24")
+# With alpha (a), or a byte that says nothing (x)
+FORMATS |= {name: ([(0, 0)] * 4, comps, False) for name, comps in vision_ffmpeg_filters.RGBA.items()}
+FORMATS |= {f"yuva{n}p": ([*FORMATS[f"yuv{n}p"][0], (0, 0)], "yuva", True) for n in (420, 422, 444)}
+RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
+PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
-
-# --- Expressions, as libavutil/eval.c reads them.
-
-
-def _div(a, b):
-    return a / b if b else a * math.inf
-
-
-def _round(a):
-    return math.copysign(math.floor(abs(a) + 0.5), a) if math.isfinite(a) and abs(a) < 2 ** 52 else a
-
-
-def _whole(f):
-    return lambda a: float(f(a)) if math.isfinite(a) else a
-
-
-def _clip(a, lo, hi):
-    return math.nan if math.isnan(lo) or math.isnan(hi) or lo > hi else min(max(a, lo), hi)
-
-
-FUNCS = {
-    "sin": (1, math.sin), "cos": (1, math.cos), "tan": (1, math.tan), "exp": (1, math.exp), "log": (1, math.log),
-    "atan": (1, math.atan), "asin": (1, math.asin), "acos": (1, math.acos), "sinh": (1, math.sinh), "cosh": (1, math.cosh),
-    "tanh": (1, math.tanh), "abs": (1, abs), "sqrt": (1, math.sqrt), "pow": (2, math.pow), "hypot": (2, math.hypot),
-    "floor": (1, _whole(math.floor)), "ceil": (1, _whole(math.ceil)), "trunc": (1, _whole(math.trunc)), "round": (1, _round),
-    "mod": (2, lambda a, b: a - math.floor(_div(a, b)) * b), "min": (2, lambda a, b: a if a < b else b),
-    "max": (2, lambda a, b: a if a > b else b), "eq": (2, lambda a, b: float(a == b)), "gt": (2, lambda a, b: float(a > b)),
-    "gte": (2, lambda a, b: float(a >= b)), "lt": (2, lambda a, b: float(a < b)), "lte": (2, lambda a, b: float(a <= b)),
-    "not": (1, lambda a: float(a == 0)), "between": (3, lambda a, lo, hi: float(lo <= a <= hi)), "clip": (3, _clip),
-    "bitand": (2, lambda a, b: float(int(a) & int(b))), "bitor": (2, lambda a, b: float(int(a) | int(b))),
-}
-
-
-class Expression:
-    """Text -> a function of the variables. `names` are the variables, `funcs` one-argument functions that see them."""
-
-    def __init__(self, text, names=(), funcs=None):
-        self.text, self.names, self.funcs = text, sorted(names, key=len, reverse=True), funcs or {}
-        self.s, self.used = re.sub(r"\s", "", text), set()
-        self.f = self._sum()
-        if self.s:
-            self._bad()
-
-    def __call__(self, env):
-        try:
-            return float(self.f(env))
-        except (ValueError, OverflowError):  # C has a NaN or an infinity there
-            raise ValueError(f"the expression '{self.text}' has no value ffmpeg's would be sure to equal") from None
-
-    def _bad(self):
-        raise ValueError(f"the expression '{self.text}' is not understood at '{self.s}'")
-
-    def _take(self, c):
-        if self.s.startswith(c):
-            self.s = self.s[len(c):]
-            return True
-        return False
-
-    def _sum(self):
-        f = self._term()
-        while self.s[:1] in ("+", "-"):  # the sign belongs to the next term
-            a, b = f, self._term()
-            f = lambda e, a=a, b=b: a(e) + b(e)  # noqa: E731
-        return f
-
-    def _term(self):
-        f = self._factor()
-        while self.s[:1] in ("*", "/"):
-            op = self.s[0]
-            self.s = self.s[1:]
-            a, b = f, self._factor()
-            f = (lambda e, a=a, b=b: a(e) * b(e)) if op == "*" else (lambda e, a=a, b=b: _div(a(e), b(e)))
-        return f
-
-    def _signed(self):
-        sign = 1
-        if self.s[:1] in ("+", "-"):
-            sign = 1 if self.s[0] == "+" else -1
-            self.s = self.s[1:]
-        return sign, self._primary()
-
-    def _factor(self):  # the sign is applied last: -2^2 is -4; and 2^3^2 is 8^2
-        sign, f = self._signed()
-        while self._take("^"):
-            s, b = self._signed()
-            f = lambda e, a=f, b=b, s=s: math.pow(a(e), s * b(e))  # noqa: E731
-        return f if sign == 1 else (lambda e, f=f: -f(e))
-
-    def _args(self):
-        out = [self._sum()]
-        while self._take(","):
-            out.append(self._sum())
-        if not self._take(")"):
-            self._bad()
-        return out
-
-    def _primary(self):
-        m = re.match(r"(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?(?![A-Za-z_0-9.])", self.s)
-        if m:
-            self.s = self.s[m.end():]
-            return lambda e, v=float(m[0]): v
-        if self._take("("):
-            f = self._sum()
-            if not self._take(")"):
-                self._bad()
-            return f
-        m = re.match(r"[A-Za-z_]\w*", self.s)
-        if not m:
-            self._bad()
-        name = m[0]
-        self.s = self.s[m.end():]
-        if name in self.names:
-            self.used.add(name)
-            return lambda e: e[name]
-        if name in ("PI", "E", "PHI"):
-            return lambda e, v={"PI": math.pi, "E": math.e, "PHI": (1 + 5 ** 0.5) / 2}[name]: v
-        if self._take("("):
-            a = self._args()
-            if name in ("if", "ifnot") and len(a) in (2, 3):
-                other = a[2] if len(a) == 3 else (lambda e: 0.0)
-                return lambda e, want=name == "if": a[1](e) if (a[0](e) != 0) == want else other(e)
-            if name in FUNCS and len(a) == FUNCS[name][0]:
-                return lambda e: FUNCS[name][1](*(x(e) for x in a))
-            if name in self.funcs and len(a) == 1:
-                self.used.add(name)
-                return lambda e: self.funcs[name](e, a[0](e))
-        self.s = name + self.s
-        self._bad()
-
-
-def _number(text):
-    return Expression(text)({})
-
-
-# --- The filter graph's text.
-
-def _token(s, ends):
-    """av_get_token: (text without quotes and backslashes, the rest from the first of `ends`)."""
-    s, out, keep, i = s.lstrip(" \n\t\r"), [], 0, 0
-    while i < len(s) and s[i] not in ends:
-        if s[i] == "\\" and i + 1 < len(s):
-            out.append(s[i + 1])
-            i, keep = i + 2, len(out)
-        elif s[i] == "'":
-            end = s.find("'", i + 1)
-            end = len(s) if end < 0 else end
-            out += s[i + 1:end]
-            i, keep = end + 1, len(out)
-        else:
-            out.append(s[i])
-            i += 1
-    text = "".join(out)
-    return text[:keep] + text[keep:].rstrip(" \n\t\r"), s[i:]
-
-
-def _labels(s):
-    out = []
-    s = s.lstrip()
-    while s.startswith("["):
-        if "]" not in s:
-            raise ValueError("a label without ]")
-        name, s = s[1:].split("]", 1)
-        out.append(name)
-        s = s.lstrip()
-    return out, s
-
-
-def parse_graph(text):
-    """The filters [(name, arguments)] of a graph that is one chain, which may be written in parts joined by labels."""
-    chains, s = [], text
-    while s.strip():
-        filters, first, last = [], None, None
-        while True:
-            into, s = _labels(s)
-            if filters and into:
-                raise ValueError(f"the graph '{text}' is not one chain")
-            first = into if first is None else first
-            m = re.match(r"\s*([\w]+)(@\w+)?\s*", s)
-            if not m:
-                raise ValueError(f"no filter at '{s[:40]}'")
-            s, args = s[m.end():], ""
-            if s.startswith("="):
-                args, s = _token(s[1:], "[],;")
-            filters.append((m[1], args))
-            last, s = _labels(s)
-            if s.startswith(",") and not last:
-                s = s[1:]
-                continue
-            if s and not s.startswith(";"):
-                raise ValueError(f"the graph '{text}' is not one chain")
-            s = s[1:]
-            break
-        if len(first) > 1 or len(last) > 1:
-            raise ValueError("a filter with more than one input or output")
-        chains.append((first[0] if first else None, filters, last[0] if last else None))
-    at = [c for c in chains if c[0] is None or re.fullmatch(r"in|0(:v(:0)?)?", c[0])]
-    if len(at) != 1:
-        raise ValueError(f"the graph '{text}' is not one chain from the video")
-    out, c = [], at[0]
-    while True:
-        chains.remove(c)
-        out += c[1]
-        after = [d for d in chains if d[0] is not None and d[0] == c[2]]
-        if not after:
-            break
-        c = after[0]
-    if chains:
-        raise ValueError(f"the graph '{text}' is not one chain")
-    return out
-
-
-def _options(name, args, order, constants=None):
-    """The options a filter is given, by position in `order` or by name."""
-    out, named, at = {}, False, 0
-    alias = {k: k.split("/")[0] for k in order}
-    names = {n: v for k, v in alias.items() for n in k.split("/")}
-    while args:
-        m = re.match(r"\s*(\w+)\s*=", args)
-        if m:
-            named, key, args = True, m[1], args[m.end():]
-        else:
-            if named or at >= len(order):
-                raise ValueError(f"{name}: more options than it has at '{args}'")
-            key, at = alias[order[at]], at + 1
-        value, args = _token(args, ":")
-        args = args[1:]
-        if key not in names:
-            raise ValueError(f"{name}: the option {key} is not supported")
-        out[names[key]] = (constants or {}).get(value, value)
-    return out
-
+STOCK = ("ffmpeg", False, False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
 
 class Frame:
-    """What the filters so far make of a frame: `nodes` that end in the planes `names`, then `lines` for each plane."""
+    """What the filters so far make of a frame: `nodes` that end in the planes `names`, then `lines` for each plane.
 
-    def __init__(self, fmt, w, h):
+    full, matrix: the marks of the frame: the range (None: not marked), and the matrix by its name in vision_swscale. like: that
+    of probe(). The frames of one graph, which `split` makes, have the same `nodes`. window: which frames of the video it is made
+    of. field: "tff" or "bff" if it is marked as interlaced, "?" if that is not known. edge: what is special about the frame that
+    is asked for, "first" and "last" of the video; `edges`, one set for all frames of a graph: where that made a difference.
+    """
+
+    def __init__(self, fmt, w, h, full=None, matrix=None, like=STOCK, field=None, edge=()):
         self.first = (fmt, w, h)
-        self.nodes, self.count, self.full = [], 0, None  # full: the range that the last `scale` marked the frame with
+        self.window, self.around, self.several = Window(), False, False
+        self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
+        self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
         self.names = _names("x", len(self.sub))
 
@@ -290,15 +91,74 @@ class Frame:
 
     def shape(self):
         """The shape of a frame as an array, for a packed format; else one for each plane."""
-        return [(self.h, self.w, 3)] if self.fmt in PACKED else [self.size(p) for p in range(len(self.sub))]
+        return [(self.h, self.w, len(self.sub))] if self.fmt in PACKED else [self.size(p) for p in range(len(self.sub))]
 
     def all(self, *lines):
         for own in self.lines:
             own += lines
 
     def _name(self):
-        self.count += 1
-        return f"t{self.count}"
+        return f"t{next(self.count)}"
+
+    def fork(self):
+        """One more frame that is this one now."""
+        self.flush()
+        f = copy.copy(self)
+        f.names, f.lines = list(self.names), [[] for _ in self.sub]
+        return f
+
+    def at(self, k):
+        """One more frame: this one, made of the frames that come k later in the video."""
+        self.flush()
+        made = {o: n for n in self.nodes for o in n.output}
+
+        def later(name):
+            base, _, t = name.partition("@")
+            new = f"{base}@{int(t or 0) + k}".removesuffix("@0")
+            if name in made and new not in made:
+                n = made[name]
+                ins, outs = [later(i) for i in n.input], [f"{b}@{int(t or 0) + k}".removesuffix("@0") for b, _, t in (o.partition("@") for o in n.output)]
+                m = copy.deepcopy(n)
+                m.input[:], m.output[:] = ins, outs
+                self.nodes.append(m)
+                made.update(dict.fromkeys(outs, m))
+            return new
+        f = self.fork()
+        if k:
+            f.names, f.around = [later(n) for n in self.names], True
+        return f
+
+    def times(self, offsets, repeat=True, **window):
+        """The frames that come this much later, for a filter over time. repeat: before the first frame and behind the last one
+        the filter takes these again; else it makes no frames there, as `window` (see Window) says."""
+        w = self.window
+        if w.step != 1 or w.full or self.edges or self.several or repeat and (self.around or w != Window()):
+            raise ValueError("behind another filter over time")
+        w = w._replace(first=w.first + window.get("first", 0), after=w.after + window.get("after", 0), late=w.late + window.get("late", 0),
+                       step=window.get("step", 1), full=window.get("full", False), least=max(w.least, window.get("least", 1)),
+                       end=max(w.end, window.get("end", 1)))
+        out = [self.at(k) for k in offsets]
+        for f in out:
+            f.window = w
+        return out
+
+    def interlaced(self):
+        """The field that comes first if the frame is marked as interlaced, else None."""
+        if self.field == "?":
+            raise ValueError("the frames are marked as interlaced, each for itself: say which field is first, if the filter has an option for that")
+        return self.field
+
+    def on(self, planes, name, others=(), out=None, **attrs):
+        """An operator of vision_filters on some planes, with the same planes of `others`, that makes the planes `out`."""
+        for f in (self, *others):
+            f.flush()
+        outs = [self._name() for _ in out or planes]
+        self._node(name, [f.names[p] for p in planes for f in (self, *others)], outs, **attrs)
+        for p, n in zip(out or planes, outs):
+            self.names[p] = n
+
+    def _node(self, name, inp, out, **attrs):
+        self.nodes.append(vision_onnx.custom_node(vision_onnx.FF, name, inp, out, **attrs))
 
     def flush(self):
         """The planes' lines as nodes."""
@@ -318,10 +178,14 @@ class Frame:
         if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
             return
         self.flush()
+        if {"a", "x"} & {*self.comps, *FORMATS[fmt][1]}:
+            return self._alpha(fmt, w, h, flags, **more)
         grey = self.fmt == "gray"
         source = next(int(v) for v in (o["in_range"], self.full, grey) if v is not None)
         if grey and not source:
             raise ValueError("scale: gray frames of the limited range")
+        if o["in_matrix"] == "auto" and self.matrix:
+            o["in_matrix"] = self.matrix
         full = int(fmt == "gray") if o["out_range"] is None else o["out_range"]
         outs = [self._name() for _ in FORMATS[fmt][0]]
         self.nodes.append(vision_onnx.custom_node(
@@ -331,6 +195,54 @@ class Frame:
         self.names = outs
         self._be(fmt, w, h)
         self.full = bool(full)
+        if fmt in RGB:
+            self.matrix = None
+
+
+    def _alpha(self, fmt, w, h, flags, **more):
+        """`scale` from or to a format with a fourth component. Only where ffmpeg does the same as with three of them: of one size,
+        and between RGB and YUV those formats for which that is so."""
+        if (w, h) != (self.w, self.h):
+            raise ValueError(f"scaling {self.fmt} to {fmt}: put a format=... without alpha before")
+        comps, have = FORMATS[fmt][1], self.comps
+        rgb, was = fmt in RGB, self.fmt in RGB
+        if rgb != was:
+            if was and have != "gbr" and not set(comps) & {"a", "x"} and not (w % 2 and FORMATS[fmt][0][-1][0]):
+                self._alpha("gbrp", w, h, flags)
+                return self.scale(fmt, w, h, flags, **more)
+            if rgb and self.fmt in (("gray", "yuv444p") if fmt in ("argb", "abgr", "gbrap") else ("gray", "yuv420p", "yuv422p", "yuv444p")):
+                self.scale("rgb24", w, h, flags, **more)
+                return self._alpha(fmt, w, h, flags)
+            raise ValueError(f"{self.fmt} to {fmt}: put a format=... between the two")
+        if any(v is not None and v != "auto" and v == v for k, v in more.items() if k != "params"):
+            raise ValueError(f"scale: a range or a matrix for {self.fmt} to {fmt}")
+        if set(comps) ^ set(have) == {"a", "x"} or fmt == "gbrap" and "a" in have or not rgb and (self.full or self.sub[:3] != FORMATS[fmt][0][:3]):
+            raise ValueError(f"{self.fmt} to {fmt}: put a format=... between the two")
+        names = dict(zip(have, self.names))
+        for c in set(comps) - set(have):
+            names[c] = self._name()
+            self._node("opaque", self.names[:1], [names[c]])
+        self.names = [names[c] for c in comps]
+        self._be(fmt, w, h)
+        self.full = False
+        if rgb:
+            self.matrix = None
+
+
+class Window(typing.NamedTuple):
+    """Of which frames of the video the results are, for an input of n frames that are numbered from 0.
+
+    The results come in groups. Group i is made around the frame t = first + i * step: the input x0@k is of the frame t + k, or if
+    there is none, of the first frame or of frame n - end, so the last one. A result is there if the frame t + after is, and a group ends with its first
+    result that is not. Its time is that of the frame t + late; the others of a group are at equal times up to the next group.
+    full: a rest of the video that makes no whole group would make a frame of another kind. least: how many frames there must be."""
+    first: int = 0
+    step: int = 1
+    after: int = 0
+    late: int = 0
+    full: bool = False
+    least: int = 1
+    end: int = 1
 
 
 def _names(v, n):
@@ -353,23 +265,24 @@ def _planar(f, name):
 
 
 def _negate(f, args, _):
-    o = _options("negate", args, ["components", "negate_alpha"])
-    rgb = f.fmt == "gbrp"
+    o = options("negate", args, ["components", "negate_alpha"])
+    comps = "y" if f.fmt == "gray" else f.comps
+    if "x" in comps:
+        raise ValueError(f"negate would convert {f.fmt}")
     if "components" in o:
-        _planar(f, "negate of some components")
-    flags = {c: i for i, c in enumerate("yuv")} | {c: "gbr".index(c) for c in "rgb"}
-    if "components" in o:
+        if f.fmt in ("rgb24", "bgr24"):
+            _planar(f, "negate of some components")
         names = o["components"].split("+")
-        if not all(n in flags and (n in "rgb") == rgb and flags[n] < len(f.lines) for n in names):
+        if not all(len(n) == 1 and n in comps for n in names):
             raise ValueError(f"negate: the components {o['components']} of {f.fmt}")
-        for p in {flags[n] for n in names}:
-            f.lines[p].append("negate")
     else:
-        f.all("negate")
+        names = comps if switch(o.get("negate_alpha", "0")) and f.fmt not in PACKED else comps.replace("a", "")  # as ffmpeg does it
+    for p in {comps.index(n) for n in names}:
+        f.lines[p].append("negate")
 
 
 def _lut(f, args, _):
-    o = _options("lut", args, ["c0/y/r", "c1/u/g", "c2/v/b", "c3/a"])
+    o = options("lut", args, ["c0/y/r", "c1/u/g", "c2/v/b", "c3/a"])
 
     def level(e):
         return (e["clipval"] - e["minval"]) / (e["maxval"] - e["minval"])
@@ -380,12 +293,14 @@ def _lut(f, args, _):
     def bt709(e, g):
         v = level(e)
         return scaled(e, 4.5 * v if v < 0.018 else 1.099 * math.pow(v, 1.0 / g) - 0.099)
+    if "x" in f.comps:
+        raise ValueError(f"lut would convert {f.fmt}")
     funcs = {"gammaval": lambda e, g: scaled(e, math.pow(level(e), g)), "gammaval709": bt709}
     for p in range(len(f.lines)):
-        comp = "rgb".index(f.comps[p]) if f.fmt in RGB else p
-        text = o.get(["c0", "c1", "c2"][comp], "clipval")
+        comp = "rgba".index(f.comps[p]) if f.fmt in RGB else p
+        text = o.get(f"c{comp}", "clipval")
         e = Expression(text, ("w", "h", "val", "maxval", "minval", "negval", "clipval"), funcs)
-        lo, hi = (16, 240 if p else 235) if f.limited else (0, 255)
+        lo, hi = (16, 240 if p else 235) if f.limited and comp < 3 else (0, 255)
         t = []
         for v in range(256):
             r = e({"w": f.w, "h": f.h, "val": v, "maxval": hi, "minval": lo, "negval": min(max(lo + hi - v, lo), hi),
@@ -397,8 +312,8 @@ def _lut(f, args, _):
 
 def _limiter(f, args, _):
     _planar(f, "limiter")
-    o = _options("limiter", args, ["min", "max", "planes"])
-    lo, hi, planes = (int(_number(o.get(k, d))) for k, d in (("min", "0"), ("max", "65535"), ("planes", "15")))
+    o = options("limiter", args, ["min", "max", "planes"])
+    lo, hi, planes = (int(number(o.get(k, d))) for k, d in (("min", "0"), ("max", "65535"), ("planes", "15")))
     lo, hi = min(lo, 255), min(hi, 255)
     if lo > hi:
         raise ValueError("limiter: min is more than max")
@@ -417,8 +332,8 @@ def _plain(*lines):
 
 def _transpose(f, args, _):
     names = {"cclock_flip": 0, "clock": 1, "cclock": 2, "clock_flip": 3}
-    o = _options("transpose", args, ["dir", "passthrough"], names)
-    d = int(_number(str(o.get("dir", 0))))
+    o = options("transpose", args, ["dir", "passthrough"], names)
+    d = int(number(str(o.get("dir", 0))))
     if o.get("passthrough", "none") not in ("none", "0") or d not in range(4):
         raise ValueError("transpose: passthrough is not supported")
     if any(a != b for a, b in f.sub):
@@ -428,7 +343,7 @@ def _transpose(f, args, _):
 
 
 def _crop(f, args, _):
-    o = _options("crop", args, ["w/out_w", "h/out_h", "x", "y", "keep_aspect", "exact"])
+    o = options("crop", args, ["w/out_w", "h/out_h", "x", "y", "keep_aspect", "exact"])
     sw, sh = max(s[0] for s in f.sub), max(s[1] for s in f.sub)
     env = dict.fromkeys(("x", "y", "out_w", "ow", "out_h", "oh", "t"), math.nan)
     env |= {"in_w": f.w, "iw": f.w, "in_h": f.h, "ih": f.h, "a": float(np.float32(f.w) / f.h), "hsub": 1 << sw, "vsub": 1 << sh, "n": 0}
@@ -462,8 +377,8 @@ def _crop(f, args, _):
 
 def _convolution(f, args, like):
     _planar(f, "convolution")
-    o = _options("convolution", args, [f"{p}{k}" for k in ("m", "rdiv", "bias", "mode") for p in range(4)])
-    border, reads_rdiv = like
+    o = options("convolution", args, [f"{p}{k}" for k in ("m", "rdiv", "bias", "mode") for p in range(4)])
+    border, reads_rdiv = like[:2]
     for p, own in enumerate(f.lines):
         text = o.get(f"{p}m", "0 0 0 0 1 0 0 0 0")
         if o.get(f"{p}mode", "square") not in ("square", "0"):
@@ -473,31 +388,15 @@ def _convolution(f, args, like):
         m = [int(v) for v in re.split(r"[ |]+", text.strip())]
         if len(m) not in (9, 25, 49):
             raise ValueError(f"convolution: a matrix of {len(m)} numbers")
-        rdiv = float(np.float32(_number(o.get(f"{p}rdiv", "0")))) if reads_rdiv else 0
+        rdiv = float(np.float32(number(o.get(f"{p}rdiv", "0")))) if reads_rdiv else 0
         rdiv = rdiv or float(np.float32(1.0 / (sum(m) or 1)))
-        bias = float(np.float32(_number(o.get(f"{p}bias", "0"))))
+        bias = float(np.float32(number(o.get(f"{p}bias", "0"))))
         if sum(map(abs, m)) == 1 and m[len(m) // 2] == 1 and rdiv == 1 and bias == 0:
             continue
         if rdiv <= 0:
             raise ValueError("convolution: a matrix with a negative sum")
         own.append(vision_onnx.filter_of(vision_onnx.custom_node(
             vision_onnx.FF, "convolution", "x", "y", matrix=m, rdiv=rdiv, bias=bias, border=border)))
-
-
-def _neighbour(line):
-    def add(f, args, _):
-        _planar(f, line[3:])
-        o = _options(line[3:], args, ["coordinates", *(f"threshold{i}" for i in range(4))])
-        if _number(o.get("coordinates", "255")) != 255:
-            raise ValueError("only all 8 coordinates")
-        for p, own in enumerate(f.lines):
-            t = _number(o.get(f"threshold{p}", "65535"))
-            if t == 0:
-                continue  # ffmpeg copies the plane
-            if t < 255:
-                raise ValueError("a threshold")
-            own.append(line)
-    return add
 
 
 _SCALE = ["w/width", "h/height", "flags", "interl", "size/s", "in_color_matrix", "out_color_matrix", "in_range", "out_range",
@@ -512,7 +411,7 @@ def _near(a, b, c):
 
 def _scale(f, args, flags, fmt):
     """fmt: the pixel format that what follows wants."""
-    o = _options("scale", args, _SCALE)
+    o = options("scale", args, _SCALE)
     if o.get("interl", "0") not in ("0", "false", "no", "off") or o.get("eval", "init") not in ("init", "0"):
         raise ValueError("scale: only frames that are not interlaced, and eval=init")
     if "w" in o and "h" not in o and "size" not in o:
@@ -541,7 +440,7 @@ def _scale(f, args, flags, fmt):
         w = _near(h, f.w, f.h * by_w) * by_w
     if h < 0:
         h = _near(w, f.h, f.w * by_h) * by_h
-    keep, by = o.get("force_original_aspect_ratio", "0"), int(_number(o.get("force_divisible_by", "1")))
+    keep, by = o.get("force_original_aspect_ratio", "0"), int(number(o.get("force_divisible_by", "1")))
     keep = {"disable": "0", "decrease": "1", "increase": "2"}.get(keep, keep)
     if keep not in ("0", "1", "2") or not 1 <= by <= 256:
         raise ValueError("scale: force_original_aspect_ratio or force_divisible_by")
@@ -561,18 +460,20 @@ def _scale(f, args, flags, fmt):
     if w < 1 or h < 1 or w * h > 2 ** 28:
         raise ValueError(f"scale to {w}x{h}")
     f.scale(fmt, w, h, o.get("flags", flags), **ranges, in_matrix=o.get("in_color_matrix", "auto"), out_matrix=o.get("out_color_matrix"),
-            params=[_number(o[k]) if k in o else math.nan for k in ("param0", "param1")])
+            params=[number(o[k]) if k in o else math.nan for k in ("param0", "param1")])
 
 
 FILTERS = {"negate": _negate, "lut": _lut, "lutyuv": _lut, "lutrgb": _lut, "limiter": _limiter, "hflip": _plain("hflip"),
            "vflip": _plain("vflip"), "transpose": _transpose, "crop": _crop, "convolution": _convolution,
-           "erosion": _neighbour("ff.erosion"), "dilation": _neighbour("ff.dilation"), "null": _plain(), "copy": _plain()}
+           "null": _plain(), "copy": _plain()}
 
 
 def _format(name, args, now):
     """The pixel format that a `format` leaves frames of the format `now` in."""
-    o = _options(name, args, ["pix_fmts"])
+    o = options(name, args, ["pix_fmts"])
     fmts = [ALIAS.get(v, v) for v in o.get("pix_fmts", "").split("|")]
+    if name == "noformat" and now and now not in fmts:
+        return now
     if name == "noformat" or (now not in fmts and len(fmts) != 1):
         raise ValueError(f"{name}={args} chooses what to convert {now or 'the frames'} to")
     fmt = now if now in fmts else fmts[0]
@@ -581,44 +482,90 @@ def _format(name, args, now):
     return fmt
 
 
-def filters(text, w=None, h=None, fmt=None, like=("ffmpeg", False), after=(), flags=""):
-    """A filter graph's text -> the Frame it answers, for frames of w x h in the pixel format fmt.
-    after: more filters [(name, arguments)]; flags: -sws_flags."""
-    chain, frame = [*(parse_graph(text) if text else []), *after], None
-    for i, (name, args) in enumerate(chain):
+KNOWN = [*FILTERS, *vision_ffmpeg_filters.FILTERS, "format", "noformat", "scale"]
+
+
+def _wanted(steps, link, now):
+    """The pixel format that a `scale` which makes `link` converts to: what the next `format` wants, if no other `scale` can."""
+    mixed, todo, out = False, [link], set()
+    while todo:
+        link = todo.pop()
+        name, args, _, outs = next((s for s in steps if link in s[2]), (None,) * 4)
+        if name in (None, "scale", "extractplanes", "alphaextract", "mergeplanes"):
+            out.add(now)
+        elif name in ("format", "noformat"):
+            out.add(_format(name, args, now))
+        else:
+            mixed |= vision_ffmpeg_filters.pads(name, args) != (1, 1)
+            todo += outs
+    if len(out) > 1 or mixed and out != {now}:
+        raise ValueError(f"scale: put a format=... behind it, for what follows does not say which one it makes of {now}")
+    return out.pop()
+
+
+def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=()):
+    """A filter graph's text -> the Frame it answers, or if it makes several of one, a list of them, for frames of w x h in the pixel format fmt.
+    after: more filters [(name, arguments)]; flags: -sws_flags; full, matrix, field: how the frames are marked;
+    edge: whether it is for the first or the last group of results, see Frame."""
+    steps, end = link(text, vision_ffmpeg_filters.pads) if text and text.strip() else ([], None)
+    for i, (name, args) in enumerate(after):
+        steps.append((name, args, [end], [("after", i)]))
+        end = ("after", i)
+    frames = {}
+    for i, (name, args, ins, outs) in enumerate(steps):
+        if fmt is None and name in ("format", "noformat") and sum(None in s[2] for s in steps) == 1:
+            fmt = _format(name, args, None)
+        if None in ins and None not in frames:
+            frames[None] = Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+        if name not in KNOWN:
+            raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(KNOWN))})")
+        got = [Results(f.fork() for f in frames[None]) if k is None else frames.pop(k) for k in ins]
+        if len({tuple(f.window for f in g) for g in got}) > 1:
+            raise ValueError(f"{name}: its inputs have frames at different times")
+        made = [_one(name, args, list(mine), steps[i + 1:], outs, like, flags) for mine in zip(*got)]
+        if any(isinstance(m, Results) for m in made):
+            if len(made) > 1:
+                raise ValueError(f"{name}: behind another filter over time")
+            for f in made[0]:
+                f.several = True
+            frames[outs[0]] = made[0]
+        else:
+            frames.update((o, Results(m[j] for m in made)) for j, o in enumerate(outs))
+    got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+    return got if len(got) > 1 else got[0]
+
+
+def _one(name, args, mine, steps, outs, like, flags):
+    """What a filter makes of the frames of its inputs: a list with a frame for each output, or Results. steps: the filters behind it."""
+    f = mine[0]
+    try:
         if name in ("format", "noformat"):
-            if frame is None and fmt is None:
-                fmt = _format(name, args, None)
-                continue
-            frame = frame or _frame(fmt, w, h)
-            frame.scale(_format(name, args, frame.fmt), frame.w, frame.h, flags)
-            continue
-        if frame is None:
-            frame = _frame(fmt, w, h)
-        if name == "scale":  # it converts to what the next `format` wants, if no other `scale` can
-            until = next((n for n, _ in chain[i + 1:] if n in ("format", "noformat", "scale")), None)
-            args_ = next((a for n, a in chain[i + 1:] if n == until), "")
-            _scale(frame, args, flags, frame.fmt if until in (None, "scale") else _format(until, args_, frame.fmt))
-            continue
-        if name not in FILTERS:
-            raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted([*FILTERS, 'format', 'scale']))})")
-        if name == {"yuv": "lutrgb", "rgb": "lutyuv"}["rgb" if frame.fmt in RGB else "yuv"] or (name == "lutyuv" and frame.fmt == "gray"):
-            raise ValueError(f"{name} would convert {frame.fmt}")
-        try:
-            FILTERS[name](frame, args, like)
-        except ValueError as e:
-            raise ValueError(f"{name}={args}: {e}" if name not in str(e) else str(e)) from None
-    return frame or _frame(fmt, w, h)
+            f.scale(_format(name, args, f.fmt), f.w, f.h, flags)
+        elif name == "scale":
+            _scale(f, args, flags, _wanted(steps, outs[0], f.fmt))
+        elif name in FILTERS:
+            if name == {"yuv": "lutrgb", "rgb": "lutyuv"}["rgb" if f.fmt in RGB else "yuv"] or (name == "lutyuv" and f.fmt == "gray"):
+                raise ValueError(f"{name} would convert {f.fmt}")
+            FILTERS[name](f, args, like)
+        else:
+            fmts, order, run = vision_ffmpeg_filters.FILTERS[name]
+            for g in mine:
+                if g.fmt not in fmts:
+                    raise ValueError(f"{name} would convert {g.fmt}")
+            f = run(mine, options(name, args, order))
+    except (ValueError, OverflowError, ZeroDivisionError) as e:
+        raise ValueError(f"{name}={args}: {e}" if name not in str(e) else str(e)) from None
+    return f if isinstance(f, list) else [f]
 
 
-def _frame(fmt, w, h):
+def _frame(fmt, w, h, *marks):
     if fmt is None:
         raise ValueError("the pixel format of the frames is not known: begin the filters with format=..., or give -pix_fmt before -i")
     if fmt not in FORMATS:
         raise ValueError(f"the pixel format {fmt} is not supported (there are {', '.join(FORMATS)})")
     if not w:
         raise ValueError("the size of the frames is not known: give --size WxH, or -s before -i")
-    return Frame(fmt, w, h)
+    return Frame(fmt, w, h, *marks)
 
 
 # --- The command line.
@@ -702,26 +649,40 @@ def parse_command(command):
     return got | {"after": after + ([("format", out_fmt)] if out_fmt else [])}
 
 
-def to_model(command, size=None, custom=False, like=("ffmpeg", False)):
-    """The model of a command's filters. size: (W, H), if the command does not say."""
+def to_model(command, size=None, custom=False, like=STOCK, edge=()):
+    """The model of a command's filters. size: (W, H), if the command does not say. edge: see Frame."""
     c = parse_command(command)
     if size and c["size"] and tuple(size) != c["size"]:
         raise ValueError(f"the command's size is {c['size'][0]}x{c['size'][1]}")
     w, h = c["size"] or size or (None, None)
-    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"]), custom)
+    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"], edge=edge), custom)
 
 
-def frame_model(frame, custom=False):
+def frame_model(frames, custom=False):
+    """The model that makes a Frame, or the frames of a list."""
+    frames = frames if isinstance(frames, list) else [frames]
+    frame = frames[0]
     first = Frame(*frame.first)
-    frame.flush()
+    for f in frames:
+        f.flush()
+        if (f.fmt, f.w, f.h, f.full, f.matrix) != (frame.fmt, frame.w, frame.h, frame.full, frame.matrix):
+            raise ValueError("frames of different kinds one after the other")
 
-    def ends(f, v):
+    def ends(f, v, times):
         if f.fmt in PACKED:
-            return [helper.make_tensor_value_info(v, TensorProto.UINT8, [1, f.h, f.w, 3])]
-        return [vision_onnx.image(n, f.size(p)) for p, n in enumerate(_names(v, len(f.sub)))]
-    outs, nodes = _names("y", len(frame.sub)), list(frame.nodes)
+            return [helper.make_tensor_value_info(_later(v, k), TensorProto.UINT8, [1, f.h, f.w, len(f.sub)]) for k in times]
+        return [vision_onnx.image(_later(n, k), f.size(p)) for k in times for p, n in enumerate(_names(v, len(f.sub)))]
+    names, nodes = [n for f in frames for n in f.names], list(frame.nodes)
+    outs = [_later(n, k) for k in range(len(frames)) for n in _names("y", len(frame.sub))]
     made, new = {o for n in nodes for o in n.output}, {}
-    for name, out in zip(frame.names, outs):
+    need, live = set(names), []
+    for n in reversed(nodes):  # what a plane that is not used was made by
+        if need & set(n.output):
+            live.append(n)
+            need |= set(n.input)
+    nodes = live[::-1]
+    times = sorted({int(n.partition("@")[2] or 0) for n in need - made}) or [0]
+    for name, out in zip(names, outs):
         if name in made and name not in new:
             new[name] = out
         else:
@@ -729,18 +690,72 @@ def frame_model(frame, custom=False):
     for n in nodes:
         n.input[:] = [new.get(i, i) for i in n.input]
         n.output[:] = [new.get(o, o) for o in n.output]
-    if first.fmt in PACKED:  # [1, H, W, 3] -> three planes
-        nodes = [helper.make_node("Transpose", ["x"], ["x_planes"], perm=[0, 3, 1, 2]),
-                 helper.make_node("Split", ["x_planes"], _names("x", 3), axis=1, num_outputs=3)] + nodes
+    if first.fmt in PACKED:  # [1, H, W, C] -> C planes
+        c = len(first.sub)
+        nodes = [n for k in times for n in (
+            helper.make_node("Transpose", [_later("x", k)], [_later("x_planes", k)], perm=[0, 3, 1, 2]),
+            helper.make_node("Split", [_later("x_planes", k)], [_later(n, k) for n in _names("x", c)], axis=1, num_outputs=c))] + nodes
     if frame.fmt in PACKED:
-        nodes += [helper.make_node("Concat", outs, ["y_planes"], axis=1), helper.make_node("Transpose", ["y_planes"], ["y"], perm=[0, 2, 3, 1])]
-    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x"), ends(frame, "y"))
+        c = len(frame.sub)
+        nodes += [n for k in range(len(frames)) for n in (
+            helper.make_node("Concat", outs[c * k:c * k + c], [_later("y_planes", k)], axis=1),
+            helper.make_node("Transpose", [_later("y_planes", k)], [_later("y", k)], perm=[0, 2, 3, 1]))]
+    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times), ends(frame, "y", range(len(frames))))
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
-    return (vision_onnx.define if custom else vision_onnx.lower)(model)
+    model = (vision_onnx.define if custom else vision_onnx.lower)(model)
+    # For who runs it on frames that say what they are (tools/vision-gst). The matrix is that of ISO/IEC 23091-2, or -1 like the range
+    matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
+    full = -1 if frame.full is None else int(frame.full)
+    props = {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"}
+    if times != [0] or len(frames) > 1 or frame.window != Window():
+        w = frame.window
+        after = ",".join(str(f.window.after) for f in frames)
+        props["window"] = f"frames={','.join(map(str, times))} first={w.first} step={w.step} after={after} late={w.late} full={int(w.full)} least={w.least} end={w.end}"
+        if frame.edges:
+            props["window"] += f" edges={','.join(sorted(frame.edges))}"
+    helper.set_model_props(model, props)
+    return model
+
+
+def _later(name, k):
+    return f"{name}@{k}" if k else name
+
+
+def window(model):
+    """The property `window` of a model as {name: numbers}; edges: names."""
+    text = next((p.value for p in model.metadata_props if p.key == "window"), "frames=0 first=0 step=1 after=0 late=0 full=0 least=1 end=1")
+    return {"edges": []} | {k: v.split(",") if k == "edges" else [int(x) for x in v.split(",")] for k, v in (p.split("=") for p in text.split())}
+
+
+def groups(model, have):
+    """How a model runs over a video, for each run: (the numbers of its input frames, how many of its results there are, its edges
+    among those that the property names). have: the number of frames, or a function of i that says how many of the first i + 1
+    frames there are. So a video can be read on the way: only frames that `have` was asked for are used."""
+    if isinstance(have, int):
+        have = functools.partial(lambda n, i: min(n, i + 1), have)
+    w = window(model)
+    first, step, full, least, end = (w[k][0] for k in ("first", "step", "full", "least", "end"))
+    n = have(least - 1)
+    if 0 < n < least:
+        raise ValueError(f"{n} frames: the filters want {least} or more")
+    t = first
+    while n:
+        there = [have(t + a) > t + a for a in w["after"]]
+        count = there.index(False) if False in there else len(there)
+        if not count:
+            if full and have(t) > t:
+                raise ValueError("the last frames make no whole group")
+            return
+        at = [(max(t + k, 0), have(max(t + k, 0))) for k in w["frames"]]
+        edges = [e for e in w["edges"] if (t == first if e == "first" else have(t + step + w["after"][0]) <= t + step + w["after"][0])]
+        yield [i if i < n else n - end for i, n in at], count, edges
+        t += step
 
 
 def probe(ffmpeg="ffmpeg"):
-    """(border, whether rdiv is read) of `convolution` in this ffmpeg: builds of one version differ in both."""
+    """(border, whether rdiv is read) of `convolution` in this ffmpeg, and whether `huesaturation` with lightness=1 weighs red by rw,
+    not by gw, and whether `bwdif` takes the frame alone at the ends of a video only where it has three rows above and below:
+    builds of one version differ in all four."""
     def run(row, matrix):
         x = np.tile(np.array(row, dtype=np.uint8), (8, 1))
         cmd = [ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{len(row)}x8", "-i", "-", "-vf",
@@ -750,8 +765,15 @@ def probe(ffmpeg="ffmpeg"):
     edge = run(range(20), "0m='0 0 0 0 0 1 0 0 0'")[19]
     if edge not in (18, 19):
         raise ValueError(f"{ffmpeg} has unknown edges in convolution")
+    # nothing, if it was built without the filter
+    turned = subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1x1", "-i", "-", "-vf", "huesaturation=50:lightness=1:rw=.8:gw=.1:bw=.1",
+                             "-f", "rawvideo", "-"], input=bytes([200, 50, 20]), capture_output=True).stdout
+    # row 1 of the first frame, whose other rows are 0. Alone it would be 0 too
+    row = bytes(8) + bytes([90] * 8) + bytes(8 * 14)
+    ends = subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "8x16", "-i", "-", "-vf", "bwdif=0:tff", "-f", "rawvideo", "-"],
+                          input=2 * row, capture_output=True).stdout
     return ("ffmpeg" if edge == 19 else "reflect101",
-            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50)
+            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50, turned == bytes([191, 126, 17]), ends[8:9] not in (b"", b"\0"))
 
 
 def main():
@@ -763,10 +785,13 @@ def main():
     ap.add_argument("command", nargs="+", help="the command, as one argument or after --")
     a = ap.parse_args()
     try:
-        like = probe(a.like) if a.like else ("ffmpeg", False)
+        like = probe(a.like) if a.like else STOCK
         model = to_model(a.command[0] if len(a.command) == 1 else a.command, a.size and parse_size(a.size), a.custom, like)
     except ValueError as e:
         sys.exit("vision_ffmpeg: %s" % e)
+    if a.o.endswith(".so"):
+        import vision_host
+        return vision_host.build(vision_host.render(model), a.o)
     with open(a.o, "wb") as f:
         f.write(model.SerializeToString())
 

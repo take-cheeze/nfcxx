@@ -7,6 +7,7 @@
     run = vision_host.load(model, threads=4)     from Python: images in, images out, arrays of shape [H, W] or [H, W, 3]
 """
 import argparse
+import copy
 import ctypes
 import os
 import subprocess
@@ -17,6 +18,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
+# What float32 needs to be ONNX's: no product and sum in one step. The others change no result, and let gcc make vectors:
+# host_image.rb refuses floats that may be infinite and a division by what may be 0, so there are no NaNs, and the sign of a zero
+# cannot reach a pixel. Said to gcc, fminf and fmaxf are one operation; as branches they keep it from making vectors
+FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fno-signed-zeros", "-ffinite-math-only"]
 
 
 def render(model):
@@ -28,14 +33,15 @@ def render(model):
                              capture_output=True, text=True)
     if got.returncode:
         raise ValueError(got.stderr.strip())
-    return got.stdout
+    # what vision_ffmpeg.py says of the frames, and if there are several, of which ones they are
+    return got.stdout + "".join(f'\nconst char image_{p.key}[] = "{p.value}";\n' for p in model.metadata_props if p.key in ("video", "window"))
 
 
 def build(source, out, flags=None):
     flags = FLAGS if flags is None else flags
     if os.uname().machine not in ("x86_64", "i686"):
         flags = [f for f in flags if not f.startswith("-mprefer")]
-    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
+    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, *FLOATS, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
                    input=source, text=True, check=True)
 
 
@@ -45,7 +51,7 @@ class load:  # noqa: N801
     def __init__(self, model, threads=None, flags=None):
         self.plan = None
         self.source = render(model)
-        def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, 3] of three
+        def size(v):  # [1, 1, H, W] is an image of one channel, [1, H, W, C] of C
             d = tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
             return d[2:] if d[1] == 1 else d[1:]
         const = {t.name for t in model.graph.initializer}
@@ -60,6 +66,14 @@ class load:  # noqa: N801
         self.plan = self.lib.image_new(threads or os.cpu_count())
         if not self.plan:
             raise MemoryError("image_new")
+
+    def twin(self, threads=1):
+        """The same code with memory of its own, to run at the same time as this one."""
+        t = copy.copy(self)
+        t.plan = self.lib.image_new(threads)
+        if not t.plan:
+            raise MemoryError("image_new")
+        return t
 
     def __call__(self, *images, out=None):
         if [i.shape for i in images] != self.inputs or any(i.dtype != np.uint8 for i in images):
