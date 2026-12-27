@@ -114,6 +114,7 @@ module ScriptWorldMrbbcBuild
   # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
   # extra_c: C files linked into the program (a world image's --embed file: the program starts from the image).
+  # emitter: the native build of the backend's emitter (scripts/mrb.rb --which) to run in place of the Ruby script; not with inputs.
   # MRBBC_BACKEND=c: the program is emitted as C (scripts/pathb-c-emit.rb) and compiled by CC (MRBBC_C_CFLAGS, default -O2)
   # in place of QBE: a slower build of faster code (docs/notes/mrbbc-run.md).
   def self.backend
@@ -123,12 +124,14 @@ module ScriptWorldMrbbcBuild
   end
 
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
-                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil)
+                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil,
+                 emitter: nil)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
+    raise ArgumentError, 'a native emitter has no list of inputs' if emitter && inputs
     c_backend = backend == 'c'
     codegen = c_backend ? nil : ensure_codegen
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
@@ -147,9 +150,10 @@ module ScriptWorldMrbbcBuild
                                    closed_native: closed_native))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
-      emitter = File.join(root, c_backend ? 'scripts/pathb-c-emit.rb' : 'scripts/pathb-qbe-emit.rb')
+      script = File.join(root, c_backend ? 'scripts/pathb-c-emit.rb' : 'scripts/pathb-qbe-emit.rb')
+      emit = emitter ? [emitter] : [*ruby, *record, script]
       c_file = File.join(dir, 'program.c')
-      File.binwrite(c_backend ? c_file : ssa, capture(ruby_env.merge(record_env), *ruby, *record, emitter, ir))
+      File.binwrite(c_backend ? c_file : ssa, capture(ruby_env.merge(record_env), *emit, ir))
       asm = File.join(dir, 'program.s')
       File.binwrite(asm, capture(codegen, ssa)) unless c_backend
       runtime = File.join(root, 'tests/mrbbc/runtime')
@@ -186,7 +190,7 @@ module ScriptWorldMrbbcBuild
       if inputs
         loaded = File.file?(features) ? File.readlines(features, chomp: true) : nil
         # without the list (a step that left through exit!), every Ruby file of the compiler counts
-        loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), emitter]
+        loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), script]
         inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
                                                 File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],

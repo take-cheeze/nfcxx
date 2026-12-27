@@ -1461,7 +1461,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_implicit_namespaces.rb
           bundle exec ruby tests/bc2cpp/mrbbc_deferred_files.rb
           bundle exec ruby tests/bc2cpp/mrbbc_autoload.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_methods.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
