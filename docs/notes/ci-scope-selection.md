@@ -126,3 +126,23 @@ gems and CRuby extensions) and the value 4 and 16 suites two (runtime; lowering)
 of about 20 minutes: that suite is bound by one test binary (the native gem test under forced collection with
 `MRBBC_RC`), which more legs would not shorten. A pull request inside the cross filter has 8 legs, as before (three of them
 short), one outside it has 5, and a push to main has 11.
+
+## Where a job's minutes go
+
+The runners are shared by the open pull requests, so what counts is a run's machine minutes; more legs do not shorten a
+queue. A run of all suites took about 680 of them (December 2026), and these parts were repeated or idle, not tests:
+
+- **The mrbbc lowerer.** Each `mrbbc` leg, the worlds job and each driver leg compiled `mrbbc_lower` when the caches of the
+  driver's helpers missed (3 to 4 minutes), and the lowering suites compiled it once more. `.github/actions/mrbbc-lower` is now
+  its one place: a cache entry keyed on its sources alone, saved right after the build, so that a job of the same run that
+  starts later finds it. It is built at `-O1`: 115 s against 270 s here, the same speed on the prelude and on
+  `pathb-borrowck.rb`, and the same IR. The driver's helpers are also saved before the tests of their leg, not after.
+- **`tests/pathb-borrow/run.sh`** ran its 2,300 checks one at a time (13 to 15 minutes); it now runs one part for each
+  processor (3 minutes 15 on four). `SHARD=I SHARDS=N` runs one part.
+- **`tests/pathb-jit/host.sh` for RISC-V** spent its time in the linker, which relaxed the whole 65 MB library for each of nine
+  programs: 170 s, and 17 s with `--no-relax`.
+- **The order of the `mrbc-rb` list** is by measured seconds (`run_parallel.sh` prints them). A new test of more than about
+  40 s goes to its place in it: `mrbbc_prelude.rb`, the longest by far, had started a quarter of an hour late.
+
+`mrbbc_prelude.rb` is what is left there: 218 programs in two value layouts, each a build of the whole prelude (about 10 s,
+half of it the QBE emitter). `--prune-uncalled` does not help, as the prelude makes Symbols at run time.
