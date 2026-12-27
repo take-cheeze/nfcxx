@@ -1,6 +1,6 @@
 // C++ AMP on nfcxx's SYCL subset (docs/notes/amp.md), built by scripts/sycl-build.rb --amp. A kernel is a SYCL kernel, so it runs as C++ loops (--cpu) or on a GPU (--backend=vulkan).
 //
-// restrict(...) is erased by a macro: functions are not overloaded on the restriction and amp restrictions are not checked.
+// restrict(...) is nfcxx's front end's (docs/notes/amp.md): overloads and checks. Another compiler erases it with a macro.
 // Not supported: textures, short vectors, Direct3D interop. A kernel cannot capture a concurrency::array by reference on
 // a GPU: capture an array_view of it.
 //

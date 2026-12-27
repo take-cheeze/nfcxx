@@ -201,7 +201,7 @@ pathb = ->(name) { File.join(ROOT, "scripts", name) }
 rb = envd("RUBY", "ruby")
 
 st = run_status({}, [pathb.call("pathb-dump.rb")] + ["--ir", "-std=#{std}", "-D__NFCXX_SYCL_DEVICE__"] +
-                    (ndebug ? [ndebug] : []) + ["-I#{inc}"] + (opts | amp_device) + diag + [src], out: dev_ir)
+                    (ndebug ? [ndebug] : []) + ["-I#{inc}"] + (opts | amp_device) + (amp ? ["-fcppamp-device"] : []) + diag + [src], out: dev_ir)
 exit st unless st.zero?
 
 # NFCXX_IR_OPT (see docs/notes/pathb-ir-passes.md): the IR-to-IR passes before the device emitter.

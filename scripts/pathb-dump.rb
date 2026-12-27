@@ -86,6 +86,7 @@ while i < args.size
   when "--eh-runtime" then eh_runtime = true
   when "--cuda" then user_opts << "--cuda"
   when "--cppamp", "-fcppamp" then cxx_opts << "--cppamp"
+  when "-fcppamp-device" then cxx_opts << "--cppamp_device"   # sycl-build.rb's device pass (3rd/edg)
   when /\A--target=/ then target = arg.delete_prefix("--target=")
   when "--target"
     i += 1

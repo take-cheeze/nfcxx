@@ -48,10 +48,28 @@ refused() {
   fi
 }
 
+# refused_lines NAME: NAME.cpp must not build, with the error that each "// ERR: text" line names on that line, and no
+# error elsewhere. One compile checks them all.
+refused_lines() {
+  local t=$1 log="$out/$1.log" bad=0 n text
+  if "$root/scripts/sycl-build.rb" --amp --cpu --cxx="$root/nfcxx" "$t.cpp" -o "$out/$t.bin" > "$log" 2>&1; then
+    echo "refused    $t: FAIL (it built)"; fail=1; return
+  fi
+  while IFS=: read -r n text; do
+    text=${text##*// ERR: }
+    grep -F "$t.cpp\", line $n: error" "$log" | grep -qF -- "$text" || { echo "refused    $t: no \"$text\" on line $n"; bad=1; }
+  done < <(grep -n '// ERR: ' "$t.cpp")
+  for n in $(grep -o "$t.cpp\", line [0-9]*: error" "$log" | sed 's/.*line \([0-9]*\).*/\1/' | sort -un); do
+    sed -n "${n}p" "$t.cpp" | grep -q '// ERR: ' || { echo "refused    $t: unexpected error on line $n"; grep -A3 -F "line $n: error" "$log" | head -4; bad=1; }
+  done
+  if [ $bad = 0 ]; then echo "refused    $t: ok ($(grep -c '// ERR: ' "$t.cpp") lines)"; else fail=1; fi
+}
+
 if [ $have_nfcxx = 1 ]; then
   for t in "${nfcxx_tests[@]}"; do
-    run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx"
+    run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx" -DAMP_CPU
   done
+  refused_lines restrict_body
   refused kernel_calls_cpu "cannot be called" 'void c() {} int main() { extent<1> e(1); parallel_for_each(e, [](index<1>) restrict(amp) { c(); }); }'
   refused cpu_calls_amp "cannot be called" 'void a() restrict(amp) {} int main() { a(); }'
   refused overlap "nothing in common" 'void v() restrict(amp) {} void v() restrict(cpu, amp) {} int main() {}'

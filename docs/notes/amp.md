@@ -47,6 +47,33 @@ With nfcxx (`--amp` passes `-fcppamp`, the front end's `--cppamp`) `restrict(cpu
 - Not held to this: calls made in system headers (`<amp.h>` calling the kernel), calls of functions declared there, and
   of compiler-generated and defaulted members.
 - A `restrict(amp)` function is mangled with the abi tag `amp`.
+- A `cpu, amp` function may call a function split into a `cpu` one and an `amp` one with the same parameters and return
+  type. It is compiled once per pass, as C++ AMP compiles it once per target: the device pass (`sycl-build.rb` adds
+  `-fcppamp-device`, the front end's `--cppamp_device`) takes the `amp` one, the host pass the `cpu` one. With `--cpu`
+  there is no device pass, so a kernel that goes through a `cpu, amp` function runs the `cpu` one (a kernel's own direct
+  call still takes the `amp` one). Do not let such a call decide a type or a constant (a `constexpr` split function as a
+  template argument): the two passes would disagree about the program.
+
+### What `amp` code may not contain
+
+Checked in every `restrict(amp)` and `restrict(cpu, amp)` function and lambda outside system headers, templates when they
+are instantiated. `tests/amp/restrict_body.cpp` has one line for each.
+
+- Types of parameters, results, locals, members used and intermediate values: `char`, `signed char`, `unsigned char`,
+  `wchar_t`, `char8_t`, `char16_t`, `char32_t`, `short`, `long long`, `long double` and other floating types than `float`
+  and `double`; pointers to pointers or to functions; pointers to members. `bool`, `int`, `long` and their unsigned
+  forms, enumerations of these, references, pointers and arrays of allowed types are fine. (`long` is 64 bits here, not
+  MSVC's 32.)
+- A class needs members of these types, and no pointer member, bit-field, `bool` off a 4-byte boundary, virtual function
+  or virtual base. The classes of `<amp.h>` are trusted, and a lambda's captures are checked where its body uses them (so
+  a captured pointer or `this` is refused).
+- Virtual functions and calls, direct recursion, variable argument lists, `throw`, `try`, `new`, `delete`, `goto`, labels,
+  `dynamic_cast`, `typeid`, `asm`.
+- Variables with static or thread storage that are not `const`. `tile_static` and other `thread_local` locals are allowed.
+
+Not checked: recursion through another function; a `volatile` variable; capture by reference; a character literal that
+is converted at once (`return 'a';` from an `int` function); calls of library functions from system headers (`printf`,
+though its string is refused). The signature of a function that is only declared is not looked at.
 
 ## Data model
 
@@ -78,9 +105,6 @@ rewrites uses of an MSVC `__declspec(property)` member to its getter.
 
 ## Differences and limits
 
-- The rules of what an `amp` function may do (no recursion, `char`, `short`, virtual calls, exceptions, function
-  pointers, ...) are not checked: what the device emitter refuses is what fails.
-- A `cpu, amp` function cannot call a function overloaded into separate `cpu` and `amp` versions.
 - Function pointer and member pointer types do not print their restriction.
 - A kernel cannot capture an `array` by reference on a GPU (SYCL has no reference captures); the launch throws. Capture an
   `array_view` of it.
@@ -92,5 +116,4 @@ rewrites uses of an MSVC `__declspec(property)` member to its getter.
 
 ## Next
 
-1. The body rules of `restrict(amp)`.
-2. `sampler` and sampling; mipmaps.
+1. `sampler` and sampling; mipmaps.
