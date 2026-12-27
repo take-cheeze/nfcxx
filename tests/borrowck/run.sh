@@ -388,4 +388,12 @@ route "--freestanding" $nfcxx --backend=pathb --freestanding
 if grep -q '^refused: no functions to analyze' "$tmp/many.out"
 then ok "a module of many forms is read in little memory by ruby"; else bad "the reader's memory"; tail -2 "$tmp/many.out" | cut -c1-200; fi
 
+# The search for a summary does not try every byte of a large object as what a result points to, once a run says that it is none of them
+# (tools/pathb-jit/jit.cpp took 50 s; this one runs into the limit, and is done in about a second).
+NFCXX_PATHB_BORROW=1 ruby scripts/pathb-dump.rb --ir "$cases/helpers_name_in_large_object.cpp" >"$tmp/large.ir" 2>"$tmp/err"
+if timeout 60 ruby scripts/pathb-borrowck.rb --assume-calls --lenient-init --heap-use --emitted-only --infer-loan-ends --infer-summaries \
+     $(printf -- "--effects %s " scripts/pathb-*.effects) "$tmp/large.ir" >"$tmp/large.out" 2>&1 &&
+   grep -q '^inferred: (call-effects "_Z7name_ofP5TablePv" (returns (ptr (const char)) (external))' "$tmp/large.out"
+then ok "helpers_name_in_large_object.cpp: the summary is found in time"; else bad "helpers_name_in_large_object.cpp"; tail -3 "$tmp/err" "$tmp/large.out" | cut -c1-200; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

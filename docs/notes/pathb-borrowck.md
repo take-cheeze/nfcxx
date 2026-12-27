@@ -4384,7 +4384,8 @@ runs the front end itself when there is none (the front end failed, or `-fopenmp
 
 What is left is mostly the checker, one thread. The search for a summary dominates it. It keeps what it derives from a function's text
 between candidates, does not check a function again that it has verified as clean, and leaves out the result sources that no earlier run
-saw the body return. Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
+saw the body return. That includes the offsets into an argument where a finished run saw none returned: a `const char *` out of a map's node was
+tried at each byte of the 750 byte object it came from (`pathb_jit_name`, 1500 runs, 45 of the 49 s of `tools/pathb-jit/jit.cpp`). Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
 after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.4, nfcast_js_regex 7.4 and 6.4, nfcuop_hir 8.7 and 7.0.
 
 `--assume-calls` checks the functions that were refused before, which is more work. These keep it down:

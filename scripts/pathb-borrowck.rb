@@ -11676,9 +11676,12 @@ class SummaryInference
     end
     # What the runs so far say of the other offsets into an argument: the body returns the RETURNED ones whatever candidate it is
     # checked against, so an offset that is none of them does not verify, and a body refused for something other than its result is
-    # refused for each offset into the same argument, which the candidates give the same modes. This holds for offsets only: a run
-    # sees a pointer that an argument holds or owns only when its candidate declares that source.
+    # refused for each offset into the same argument, which the candidates give the same modes. So is one that a run saw to the end
+    # without an offset returned (it returns what a map's node holds): its other errors are the same for each. A body that calls itself
+    # may return what the candidate says. This holds for offsets only: a run sees a pointer that an argument holds or owns only when its
+    # candidate declares that source.
     refused = {}
+    recursive = aliases.length > 1 && names_symbol?(f.drop(4), name)
     aliases.each do |a|
       offset = a && a[1].is_a?(Integer)
       next if offset && (refused[a[0]] || (!returned.empty? && !returned.include?(a[0, 2])))
@@ -11686,7 +11689,7 @@ class SummaryInference
       form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
       return form if form
       return search_modes(f, name, ret, slots, :external, []) if @returns_external
-      refused[a[0]] = true if offset && @only_refused
+      refused[a[0]] = true if offset && (@only_refused || (@only_refused == false && returned.empty? && !recursive))
     end
     if @ptr_nested_pass && bh(ret) != 'ptr'
       # Members of held objects that the body sets: to an argument, to what an argument's member refers to, or to null; on every
