@@ -369,6 +369,9 @@ The last two read computed places in loops that stay scalar.
 such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
 check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
 
+The vectorizer compares two arrays in C where they could overlap, at most 8 pairs a loop. Two local arrays, or a local array and a
+symbol's, need no comparison (`object`, `vec.cpp`): nothing else is known to be apart.
+
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
 constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
 of the addresses chooses between the vectors and the scalar code. There has to be an operation: a mere copy would wait for the smaller

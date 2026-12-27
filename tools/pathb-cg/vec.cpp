@@ -185,6 +185,31 @@ struct Vectorizer {
     return true;
   }
 
+  // What an address is in, where that is known: the alloc (its temporary), 0 a symbol, else -1. One operand of a sum that
+  // is an address is the address, and no other one may be: so what is found in one of them is it. (Not what a parameter or a
+  // load brings: that could be the number that is added.)
+  Ref object(Ref r, int depth) {
+    if (r < 0) return f.con[~r].sym >= 0 ? 0 : -1;
+    const Ins *d = def(r);
+    if (!d || depth > 4 || d->cls != L) return -1;
+    if (d->op == Alloc) return r;
+    if (d->op == Copy) return object(d->a, depth + 1);
+    if (d->op != Add) return -1;
+    const Ref a = object(d->a, depth + 1);
+    return a >= 0 ? a : object(d->b, depth + 1);
+  }
+  Ref object(const Acc &a) {
+    for (const Term &t : a.sum)
+      if (!t.ext && t.times == 1)
+        if (const Ref x = object(t.v, 0); x >= 0) return x;
+    return -1;
+  }
+  // An alloc is apart from another one and from a symbol's object.
+  bool apart(const Acc &a, const Acc &b) {
+    const Ref x = object(a), y = object(b);
+    return x >= 0 && y >= 0 && x != y;
+  }
+
   // Adds R * TIMES to the parts of A.
   void split(Acc &a, Ref r, int64_t times, int depth) {
     if (r < 0 && f.isnum(r)) {
@@ -901,6 +926,7 @@ struct Vectorizer {
         const Acc &a = acc[x], &b = acc[y];
         if (!a.store && !b.store) continue;
         if (a.root != b.root) {
+          if (apart(a, b)) continue;
           const int st = (int)(a.store ? x : y), to = (int)(a.store ? y : x);   // (a store, and what it could write over)
           bool have = false;
           for (Pair &p : pairs) {

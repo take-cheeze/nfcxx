@@ -575,6 +575,12 @@ EOF
   else echo "FAIL index checks: build"; fail=1; tail -5 "$work/bounds.log"; fi
 fi
 
+# local arrays are apart without a test; pointers into one of them from memory are still compared (vec.cpp)
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 tests/pathb-cg/apart.c -o "$work/apart" 2>&1 && "$work/apart")
+  if [ "$got" = "-1863605760 1463877761 1463877761" ]; then echo "ok overlapping arrays"; else echo "FAIL overlapping arrays: $got"; fail=1; fi
+fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
