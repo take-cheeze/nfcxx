@@ -1380,6 +1380,40 @@ none --type-flow-in=In --type-flow-apart=Away
 TABLE
 fi
 
+# --native-owners + direct self-calls: a pure-Ruby class chain binds a name in --native-method directly when
+# --native-owners proves no native owner can intercept it, and refuses when an owner is on the chain.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_native_free == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/direct_native_free.rb" <<'RUBY'
+class NativeFreeBox
+  def initialize(w)
+    @w = w
+  end
+  def width
+    @w
+  end
+  def area
+    width * 2
+  end
+end
+class NativeFreeSub < NativeFreeBox
+end
+[NativeFreeSub.new(7)].first.area
+RUBY
+  printf 'ForeignNative\n' > "$work/dnf_other.owners"
+  printf 'NativeFreeBox\n' > "$work/dnf_box.owners"
+  mrbc -o "$work/direct_native_free.rite" "$work/direct_native_free.rb" > /dev/null 2>&1
+  for pair in "1:" "2:--native-owners=$work/dnf_other.owners" "1:--native-owners=$work/dnf_box.owners"; do
+    want=${pair%%:*}
+    opt=${pair#*:}
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" --native-method=width $opt "$work/direct_native_free.rite" 2>&1 >/dev/null | sed -n 's/.*direct_static_sends: \([0-9]*\) sends.*/\1/p')
+    if [ "${got:-0}" != "$want" ]; then
+      echo "FAIL direct_native_free ($opt): got ${got:-0} direct sends, want $want"
+      fail=1
+    fi
+  done
+fi
+
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then
