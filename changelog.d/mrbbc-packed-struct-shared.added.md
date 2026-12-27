@@ -1,0 +1,1 @@
+- mrbbc: `Klass.shared(n)` of a `Struct.packed` class is a packed array in memory that a process shares with the ones it forks, and `fetch_add`, `compare_and_set`, `atomic_get` and `atomic_set` work on a record's Integer member in one step for all of them. See `docs/notes/mrbbc-packed-struct.md`.

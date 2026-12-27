@@ -1637,6 +1637,14 @@ void mrbbc_packed_from(MV *dst, MV *argv, long argc);
  * the String at the offset. */
 void mrbbc_packed_view(MV *dst, MV *argv, long argc);
 void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n);
+/* dst = cls.shared(n): as array, with the records in memory that this process and the ones it forks have in common
+ * (NotImplementedError on a host without it). The next four work on an Integer member (key names it as recv[key] does) in one
+ * step, for those processes too: its value; the value set; the value before n was added; whether it was old and is val now. */
+void mrbbc_packed_shared(MV *dst, const MV *cls, const MV *n);
+void mrbbc_packed_atomic_get(MV *dst, const MV *recv, const MV *key);
+void mrbbc_packed_atomic_set(MV *dst, const MV *recv, const MV *key, const MV *val);
+void mrbbc_packed_fetch_add(MV *dst, const MV *recv, const MV *key, const MV *n);
+void mrbbc_packed_compare_and_set(MV *dst, const MV *recv, const MV *key, const MV *old, const MV *val);
 void mrbbc_packed_array_from(MV *dst, MV *argv, long argc);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block

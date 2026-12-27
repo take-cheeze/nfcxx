@@ -218,6 +218,12 @@ const SendRow kSendRows[] = {
     // a view over a frozen String's bytes, and an array of records in one buffer
     {"view", 0, 1, 2, "mrbbc_packed_view", "rvC", 0, ' ', "pk"},
     {"array", 0, 1, 1, "mrbbc_packed_array", "rr1", 0, ' '},
+    // the array in memory that forked processes share, and what they do to a record's member in one step
+    {"shared", 0, 1, 1, "mrbbc_packed_shared", "rr1", 0, ' '},
+    {"atomic_get", 0, 1, 1, "mrbbc_packed_atomic_get", "rr1", 0, ' '},
+    {"atomic_set", 0, 2, 2, "mrbbc_packed_atomic_set", "rr12", 0, ' '},
+    {"fetch_add", 0, 2, 2, "mrbbc_packed_fetch_add", "rr12", 0, ' '},
+    {"compare_and_set", 0, 3, 3, "mrbbc_packed_compare_and_set", "rr123", 0, ' '},
     {"array_from", 0, 1, 3, "mrbbc_packed_array_from", "rvC", 0, ' ', "pk"},
     // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
     {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},

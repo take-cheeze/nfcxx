@@ -120,6 +120,10 @@ relocations of the code and data for what they need (GOT and PLT entries), 5 ms 
 gain little: three forks cost 4 ms, and what a process finds (names, symbols) has to come back through a pipe and be put in the
 one symbol table, which is most of the work. That needs threads that share memory.
 
+Memory that the processes share (`Klass.shared` of `mrbbc-packed-struct.md`) does not change that. A scan by four processes that
+wrote the relocations worth a look (89 000) into such an array, for the first process to act on in order, took 18 to 22 ms
+where one process takes 12 to 13: the children alone took 14 to 16. As the slices' queue it could save about 1.4 µs a slice.
+
 ## Tests
 
 `tests/nfld/run.sh` (with `options.sh`, the options above, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
