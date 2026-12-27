@@ -33,19 +33,23 @@ run_op() {  # run_op OP: res = "passed/total" ("" when the process died before i
   local op=$1 l=$out/ops/$1.log
   mkdir -p "$out/ops"
   # 40 minutes: FLASH_ATTN_EXT has 4004 cases and takes about 20 (RTX 2060, Ryzen 7 2700X)
-  timeout 2400 "$prog" test -b CUDA0 -o "^$op\$" > "$l" 2>&1
+  timeout 2400 "$prog" test -b CUDA0 -o "$op" > "$l" 2>&1
   res=$(grep -oE '[0-9]+/[0-9]+ tests passed' "$l" | head -1 | cut -d' ' -f1)
   err=$(grep -m1 -oE 'CUDA error: [^/]*|no device code[^ ]*|Aborted' "$l")
 }
+ran=0
 for op in $PASS; do
   run_op "$op"
+  # 0/0: this llama.cpp has no case of the op for CUDA (or the filter's syntax changed: then no op has one, which fails below)
+  if [ "$res" = 0/0 ]; then echo "none $op: no case ran"; continue; fi
+  ran=1
   if [ -n "$res" ] && [ "${res%/*}" = "${res#*/}" ]; then echo "ok   $op $res"
   else echo "FAIL $op ${res:--} $err"; fail=1; fi
 done
 while IFS='|' read -r op why; do
   [ -n "$op" ] || continue   # an empty KNOWN is one empty line
   run_op "$op"
-  if [ -n "$res" ] && [ "${res%/*}" = "${res#*/}" ]; then echo "NOW PASSES $op $res: move it to PASS"; fail=1
+  if [ -n "$res" ] && [ "$res" != 0/0 ] && [ "${res%/*}" = "${res#*/}" ]; then echo "NOW PASSES $op $res: move it to PASS"; fail=1
   else echo "known $op ${res:--}: $why"; fi
 done <<< "$KNOWN"
 for op in $("$prog" --list-ops 2>/dev/null | awk '/^  [A-Z0-9_]+$/ {print $1}'); do
@@ -54,4 +58,5 @@ for op in $("$prog" --list-ops 2>/dev/null | awk '/^  [A-Z0-9_]+$/ {print $1}');
   run_op "$op"
   [ "$res" = 0/0 ] || echo "unchecked $op ${res:--} $err"
 done
+[ $ran = 1 ] || { echo "FAIL: no op ran a case"; fail=1; }
 exit $fail

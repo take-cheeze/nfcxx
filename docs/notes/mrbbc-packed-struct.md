@@ -63,6 +63,44 @@ hdr = Sym.view(FILE, 0x40)                # reads the String's own bytes, no cop
   stay at their address.)
 - Offsets need no alignment: members are read and written with `memcpy`.
 
+## Memory that forked processes share
+
+```ruby
+Work = Struct.packed(next: :u32, done: :u32)
+work = Work.shared(1)                          # as Work.array(1), in memory that children have in common with the parent
+pids = 4.times.map do
+  fork do
+    while (i = work[0].fetch_add(:next, 1)) < 1000  # each number goes to one process
+      # ...
+      work[0].fetch_add(:done, 1)
+    end
+    exit!(0)
+  end
+end
+```
+
+- `Klass.shared(n)` is a packed array of `n` zeroed records whose buffer is a `mmap` of shared memory: what one process writes
+  there, the processes it forks afterwards see, and it sees what they write. It has a fixed size and is otherwise an array as
+  above. The mapping goes with the array and its last view, in each process on its own. `dup` gives an ordinary array with a
+  copy. A host without `fork` and `mmap` raises NotImplementedError.
+- Four operations on an Integer member are one step for every process. They name the member as `record[key]` does:
+
+  | | value |
+  |---|---|
+  | `record.atomic_get(:m)` | the member |
+  | `record.atomic_set(:m, v)` | `v` |
+  | `record.fetch_add(:m, n)` | the member before `n` (negative too) was added |
+  | `record.compare_and_set(:m, old, v)` | whether it was `old`, and then it is `v` now |
+
+  They check values as `record.m = v` does. A sum outside the type's range is RangeError and leaves the member as it was: a
+  counter never wraps. A Float member is TypeError. They work on every packed instance, so code need not know where a record is.
+- All are sequentially consistent: what a process wrote before an `atomic_set` is there for one that has seen its value with
+  `atomic_get`. The plain `record.m` and `record.m = v` promise nothing between processes. **A loop that waits for another
+  process must read with `atomic_get`**: the C compiler may read a plain member once.
+- `record.m += 1` and a record copied with `[]=` are several steps. There is no lock and no way to sleep until a member
+  changes; a pipe does that.
+- A record holds numbers only. A String or any other object made in one process is not in the others.
+
 ## Closed world
 
 The members and their types must be literal at the call, on the constant `Struct`: the lowering makes the accessors from
@@ -77,12 +115,13 @@ runtime's instance variable calls, which test the receiver. `tests/mrbbc/lower/p
 with packed instances, plain Struct instances and `attr_accessor` objects in turn, a redefined reader, a writer reached
 through `public_send`, and reflection.
 
-`array`, `array_from` and `view` are rows of `kSendRows`: the runtime's entry tests that the receiver is a packed class and is
+`array`, `shared`, `array_from`, `view` and the four atomic operations are rows of `kSendRows`: the runtime's entry tests that the receiver is a packed class (or instance) and is
 NoMethodError (or `method_missing`) otherwise. The methods of an array have no rule of their own: they are cases of the entries
 that serve `[]`, `[]=`, `size`, `each`, `each_with_index` and `to_a` of every receiver, after the program's own methods.
 `tests/mrbbc/lower/packed_struct_array_mixed.rb` runs those sites with packed arrays, Arrays, Hashes and program objects in
 turn, member sites with views and ordinary instances, members changed by `[]=` between two reads, a class only ever made
-through an array, sends of computed names, and the program's own methods of the three names.
+through an array, sends of computed names, and the program's own methods of the three names. `packed_atomic_mixed.rb` does the
+same for `shared` and the atomic operations, with members read in place around the calls. `tests/mrbbc/host_io/shared.rb` forks.
 
 ## Reads and writes in place (PACKED_DIRECT)
 
@@ -129,6 +168,11 @@ a record kept in a variable, and the index written as a literal `0` (an opcode o
   it; the mark, the reference counts and the cycle report name it (`pk_owner`).
 - An array is an object of a class of the runtime's own (`pkarr_cls`) with the same `PkRef`, the class of its records and
   their number after the address. Its buffer is a String the program never sees.
+- The buffer of `Klass.shared` is a foreign object that holds the mapping; its release unmaps it. The atomic operations
+  (`pk_atomic`) use the compiler's `__atomic` builtins only for such an owner. A mapping starts a page and the layout is C's, so
+  a member there is always aligned. Any other bytes belong to one process, whose green threads never switch inside the
+  runtime, so a plain access is enough, and works at a view's odd address.
+- The collector does not count a mapping's bytes. When `mmap` fails it collects and tries once more.
 - The buffers are left out of the live bytes that set the next collection's threshold (`pk_live`, `auto_threshold`): views
   are short-lived, and with the buffer counted they piled up to twice its size before a collection (207 MB for the loop
   below, not 69).
@@ -154,8 +198,12 @@ An array's records are the smallest and slower to walk than an Array of instance
 | `Klass.array` | 0.86 s | 69 MB |
 | `Klass.array`, `--no-recv-guards` (a view a read) | 4.44 s | 69 MB |
 
+One step on a `u64` member (4 cores, `-O2` runtime): `fetch_add` 41 ns in shared memory and 60 ns a step with four processes at
+it; `r.n += 1` in place 17 ns. A number written to a pipe and read back takes 1.4 µs.
+
 ## Not done
 
+- A lock, or a wait for a member to change, in shared memory.
 - A record in a variable (`r = arr[i]`), a block's parameter or a write that makes no object where the view does not escape.
 - `map` and the rest of Enumerable on a packed array, and iteration of one without a block.
 - A byte order other than the host's, and members that are byte arrays or nested records.

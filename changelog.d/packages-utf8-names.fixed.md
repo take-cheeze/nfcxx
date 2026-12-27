@@ -1,0 +1,1 @@
+- Path B: identifiers outside ASCII are in UTF-8 in the object's symbols, as with gcc and clang (they were written as `\uXXXX`), in any locale.

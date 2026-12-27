@@ -683,6 +683,17 @@ else
   echo "skip flags: -fuse-ld=NAME (no ld.bfd, ld.lld, ld.gold or ld.mold on PATH)"
 fi
 
+# nfld is this repository's (gcc has no such name): both ways to ask for it, a shared library, and a link that nfld leaves to the
+# system's linker, which NFLD_FALLBACK_LOG tells
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+  : > "$f16/nfld.log"
+  check "flags: -fuse-ld=nfld, NFCXX_LD=nfld" sh -c "export NFLD_FALLBACK_LOG='$f16/nfld.log'
+    '$nfcxx' -fuse-ld=nfld '$f16/m.cpp' -o '$f16/m4' && '$f16/m4' && NFCXX_LD=nfld '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m5' && '$f16/m5' &&
+    NFCXX_LD=nfld '$nfcxx' --backend=gcc -shared -fPIC '$f16/m.cpp' -o '$f16/m.so' && test ! -s '$f16/nfld.log'"
+  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--emit-relocs -o '$f16/m6' && '$f16/m6' &&
+    grep -q 'emit-relocs' '$f16/nfld.log'"
+fi
+
 # 17. An option that ends like a source is an option: a directory named NAME.c, the output NAME.cpp.
 f17=$tmp/f17; mkdir -p "$f17/inc.c"; printf '#define VALUE 0\n' > "$f17/inc.c/value.h"
 printf '#include "value.h"\nint main() { return VALUE; }\n' > "$f17/m.cpp"; printf '#include "value.h"\nint main(void) { return VALUE; }\n' > "$f17/m.c"

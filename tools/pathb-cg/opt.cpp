@@ -3188,6 +3188,174 @@ static void hoist_syms(Fn &f, const Options &opt) {
   }
 }
 
+// Jump threading: when a block B has no side-effecting instructions (empty, or a single Cmp feeding its Jnz)
+// and a predecessor P jumps unconditionally to B with incoming Phi value(s) that determine B's Jnz outcome,
+// redirect P directly to the known successor of B and update Phis accordingly.
+static bool jumpthread(Fn &f, const Options &opt) {
+  (void)opt;
+  bool any = false, counted = false;
+  auto dom = [&](int32_t a, int32_t b) {
+    return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost;
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    if (bi == 0 || b.rpo < 0 || b.jt != Jnz || b.s1 == b.s2 || b.s1 < 0 || b.s2 < 0) continue;
+    if (b.pad >= 0 || b.eh >= 0 || b.wide || b.zero || b.phi.empty() || b.jarg <= 0) continue;
+
+    // B must have 0 non-Nop instructions, or a single integer Cmp producing b.jarg.
+    const Ins *cmp = nullptr;
+    bool ok = true;
+    for (const Ins &i : b.ins) {
+      if (i.op == Nop) continue;
+      if (!cmp && i.op == Cmp && i.to == b.jarg && !isfp(i.acls)) cmp = &i;
+      else { ok = false; break; }
+    }
+    if (!ok) continue;
+
+    auto find_phi = [&](Ref r) -> const Phi * {
+      if (r <= 0 || f.tmp[r].blk != bi || f.tmp[r].ins >= 0) return nullptr;
+      for (const Phi &p : b.phi)
+        if (p.to == r) return &p;
+      return nullptr;
+    };
+
+    const Phi *jp = cmp ? nullptr : find_phi(b.jarg);
+    const Phi *pa = cmp ? find_phi(cmp->a) : nullptr;
+    const Phi *pb = cmp ? find_phi(cmp->b) : nullptr;
+    if (!cmp && !jp) continue;
+    if (cmp && !pa && !pb) continue;
+
+    bool has_cand_pred = false;
+    for (int32_t pi : b.pred) {
+      if (pi == bi || f.blk[pi].rpo < 0) continue;
+      const Blk &p = f.blk[pi];
+      if (p.jt == Jjmp && p.s1 == bi && p.s2 < 0 && p.tab.empty() && p.eh < 0) { has_cand_pred = true; break; }
+    }
+    if (!has_cand_pred) continue;
+
+    if (!counted) {
+      count_uses(f);
+      counted = true;
+    }
+
+    if (cmp && f.tmp[cmp->to].nuse != 1) continue;
+
+    // Every Phi of B must only be used in B's cmp/jarg or as the B-edge argument of s1/s2's Phis,
+    // so bypassing B cannot violate SSA dominance for downstream uses of B's Phis.
+    bool phis_safe = true;
+    for (const Phi &p : b.phi) {
+      int32_t allowed = 0;
+      if (cmp) {
+        if (cmp->a == p.to) allowed++;
+        if (cmp->b == p.to) allowed++;
+      } else {
+        if (b.jarg == p.to) allowed++;
+      }
+      for (int32_t si : {b.s1, b.s2}) {
+        for (const Phi &q : f.blk[si].phi)
+          for (size_t k = 0; k < q.blk.size(); k++)
+            if (q.blk[k] == bi && q.arg[k] == p.to) allowed++;
+      }
+      if (allowed != f.tmp[p.to].nuse) {
+        phis_safe = false;
+        break;
+      }
+    }
+    if (!phis_safe) continue;
+
+    auto phi_in = [](const Phi &p, int32_t pi) -> Ref {
+      for (size_t k = 0; k < p.blk.size(); k++)
+        if (p.blk[k] == pi) return p.arg[k];
+      return 0;
+    };
+
+    std::vector<int32_t> preds = b.pred;
+    for (int32_t pi : preds) {
+      if (pi == bi || f.blk[pi].rpo < 0) continue;
+      Blk &pb_blk = f.blk[pi];
+      if (pb_blk.jt != Jjmp || pb_blk.s1 != bi || pb_blk.s2 >= 0 || !pb_blk.tab.empty() || pb_blk.eh >= 0) continue;
+
+      int cond = -1;
+      if (!cmp) {
+        Ref v = phi_in(*jp, pi);
+        if (f.isnum(v)) cond = (int32_t)f.num(v) != 0 ? 1 : 0;
+      } else {
+        Ref ra = pa ? phi_in(*pa, pi) : cmp->a;
+        Ref rb = pb ? phi_in(*pb, pi) : cmp->b;
+        if (f.isnum(ra) && f.isnum(rb)) {
+          uint8_t c = cmp->acls;
+          bool w = c == W;
+          int64_t a = f.num(ra), bval = f.num(rb);
+          int64_t sa = trunc(a, c), sb = trunc(bval, c);
+          uint64_t ua = w ? (uint32_t)a : (uint64_t)a, ub = w ? (uint32_t)bval : (uint64_t)bval;
+          switch (cmp->cc) {
+            case CcE:  cond = ua == ub; break;
+            case CcNE: cond = ua != ub; break;
+            case CcGE: cond = sa >= sb; break;
+            case CcG:  cond = sa > sb; break;
+            case CcLE: cond = sa <= sb; break;
+            case CcL:  cond = sa < sb; break;
+            case CcAE: cond = ua >= ub; break;
+            case CcA:  cond = ua > ub; break;
+            case CcBE: cond = ua <= ub; break;
+            case CcB:  cond = ua < ub; break;
+            default: break;
+          }
+        } else if (ra > 0 && ra == rb) {
+          switch (cmp->cc) {
+            case CcE: case CcGE: case CcLE: case CcAE: case CcBE: cond = 1; break;
+            case CcNE: case CcG: case CcL: case CcA: case CcB: cond = 0; break;
+            default: break;
+          }
+        }
+      }
+      if (cond < 0) continue;
+
+      int32_t target = cond ? b.s1 : b.s2;
+      if (target == bi || target == 0 || f.blk[target].pad >= 0) continue;
+
+      // Avoid creating an irreducible loop: if target is a non-header block inside loop L,
+      // only allow threading if L already dominates P.
+      int32_t tl = f.blk[target].loop;
+      if (tl >= 0 && target != tl && !dom(tl, pi)) continue;
+
+      pb_blk.s1 = target;
+
+      Blk &tb = f.blk[target];
+      for (Phi &q : tb.phi) {
+        Ref v = 0;
+        for (size_t k = 0; k < q.blk.size(); k++)
+          if (q.blk[k] == bi) { v = q.arg[k]; break; }
+        if (const Phi *bp = find_phi(v)) {
+          Ref r = phi_in(*bp, pi);
+          // A W-phi value used in an L-phi stands for its zero-extended 32 bits (Opt::find).
+          if (bp->cls == W && q.cls == L && r < 0 && f.isnum(r) && f.num(r) != (int64_t)(uint32_t)f.num(r))
+            r = f.number((int64_t)(uint32_t)f.num(r));
+          v = r;
+        }
+        q.blk.push_back(pi);
+        q.arg.push_back(v);
+        if (v > 0) f.tmp[v].nuse++;
+      }
+      tb.pred.push_back(pi);
+
+      for (Phi &p : b.phi) {
+        for (size_t k = 0; k < p.blk.size(); k++) {
+          if (p.blk[k] == pi) {
+            if (p.arg[k] > 0) f.tmp[p.arg[k]].nuse--;
+            p.blk.erase(p.blk.begin() + (long)k);
+            p.arg.erase(p.arg.begin() + (long)k);
+            break;
+          }
+        }
+      }
+      b.pred.erase(std::remove(b.pred.begin(), b.pred.end(), pi), b.pred.end());
+      any = true;
+    }
+  }
+  return any;
+}
+
 static bool has_loops(const Fn &f) {
   for (int32_t bi : f.order)
     if (f.blk[bi].loop == bi) return true;
@@ -3218,6 +3386,11 @@ void optimize(Module &m, Fn &f) {
     }
   }
   place(f);
+  if (f.order.size() > 2 && jumpthread(f, opt)) {
+    prune_edges(f);
+    repair(f);
+    place(f);
+  }
   bool loops = has_loops(f);
   if (loops) {
     hoist(f);

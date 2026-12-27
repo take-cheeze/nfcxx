@@ -7471,6 +7471,56 @@ bool lookup_def(const std::vector<std::pair<std::string, std::string>> &tbl, con
 // Ruby DEVICE_AXES (line 1520).
 const std::vector<std::string> DEVICE_AXES = {"x", "y", "z"};
 
+// True when the expression X may do more than give a value: an assignment, ++ or --, or a call of anything that is not a cast. What
+// the callee does is not known here, so every call counts.
+bool may_have_effects(const std::string &x) {
+  static const std::set<std::string> harmless = {"bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed", "size_t",
+                                                 "sizeof", "alignof", "static_cast", "reinterpret_cast", "const_cast"};
+  const long n = (long)x.size();
+  for (long i = 0; i < n;) {
+    const long e = skip_literal(x, i);
+    if (e >= 0) {
+      i = e;
+      continue;
+    }
+    const int c = ch(x, i), next = ch(x, i + 1);
+    if ((c == '+' || c == '-') && next == c) return true;
+    if (c == '=') {
+      if (next == '=') {
+        i += 2;
+        continue;
+      }
+      const int prev = i > 0 ? ch(x, i - 1) : 0;
+      const bool shift = (prev == '<' || prev == '>') && i > 1 && ch(x, i - 2) == prev;
+      if (shift || !(prev == '!' || prev == '<' || prev == '>')) return true;
+    }
+    if (!ident_c(c)) {
+      i += 1;
+      continue;
+    }
+    long j = i;
+    while (j < n && ident_c(ch(x, j))) j += 1;
+    const bool cast = harmless.count(sl(x, i, j)) > 0;
+    i = j;
+    while (j < n && white_c(ch(x, j))) j += 1;
+    if (ch(x, j) == '<') {
+      // name<T>(...): the brackets of a comparison do not close in front of a parenthesis
+      long k = j + 1, depth = 1;
+      while (k < n && depth > 0 && ch(x, k) != '(' && ch(x, k) != '&' && ch(x, k) != '|') {
+        if (ch(x, k) == '<') depth += 1;
+        if (ch(x, k) == '>') depth -= 1;
+        k += 1;
+      }
+      if (depth == 0) {
+        while (k < n && white_c(ch(x, k))) k += 1;
+        if (ch(x, k) == '(' && !cast) return true;
+      }
+    }
+    if (ch(x, j) == '(' && !cast) return true;
+  }
+  return false;
+}
+
 // Ruby rewrite_builtins (line 1528): threadIdx.x and the others become calls of the intrinsics, and the syncthreads and
 // syncwarp spellings become the nfcxx names.
 std::string rewrite_builtins(const std::string &t) {
@@ -7490,6 +7540,15 @@ std::string rewrite_builtins(const std::string &t) {
       while (j < n && (ch(t, j) == ' ' || ch(t, j) == '\t' || ch(t, j) == '\n')) j += 1;
       if (word_at(t, j, "__shared__")) {
         i = j;
+        continue;
+      }
+    }
+    // the argument of an assume is not evaluated: one that may have side effects says nothing, as in clang
+    if (word_at(t, i, "__builtin_assume") && ch(t, i + 16) == '(') {
+      const long close = matching_paren(t, i + 16);
+      if (close > 0 && may_have_effects(sl(t, i + 17, close))) {
+        out += "((void)0)";
+        i = close + 1;
         continue;
       }
     }

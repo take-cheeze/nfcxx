@@ -224,7 +224,7 @@ class Facts
 
   # ld.NAME is on PATH (the -fuse-ld= names)
   def ld_available?(name)
-    @ld.include?(name)
+    name == "nfld" || @ld.include?(name)
   end
 
   # the facts' sources that declare or import a module (the port does not plan those)
@@ -337,6 +337,7 @@ class LiveFacts < Facts
   end
 
   def ld_available?(name)
+    return true if name == "nfld"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)
@@ -788,7 +789,7 @@ class Plan
       lk = ["-shared"]
       prev = nil
       (picopts + eflist + inst_opts).each do |a|
-        lk << a if prev == "--c_to_obj_option" && (a.start_with?("-Wl,", "-fuse-ld=") || a == "-pthread" || a == "-rdynamic")
+        lk << a if prev == "--c_to_obj_option" && (a.start_with?("-Wl,", "-fuse-ld=") || a.end_with?("/scripts/nfld-or-ld") || a == "-pthread" || a == "-rdynamic")
         prev = a
       end
     end
@@ -965,8 +966,10 @@ class Plan
       unless @facts.ld_available?(@ld_name)
         raise NfcxxExit.new("nfcxx: NFCXX_LD=#{@ld_name}: ld.#{@ld_name} is not on PATH", 2)
       end
-      ldopts << "-fuse-ld=#{@ld_name}"
-      picopts.push("--c_to_obj_option", "-fuse-ld=#{@ld_name}")
+      # (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
+      option = @ld_name == "nfld" ? "-B#{ROOT}/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}"
+      ldopts << option
+      picopts.push("--c_to_obj_option", option)
     end
     [picopts, ldopts, cflags_pic]
   end

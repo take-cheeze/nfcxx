@@ -288,6 +288,20 @@ placeholders, and each device module is registered with the runtime.
   operations that cannot trap is a `selp` and not a branch (`Fn::choice`), and `min` or `max` when it chooses between the two integers
   that `c` compares. ptxas made two predicated moves of the branches, with a compare for each integer min and max. With these two and the
   conversions above InstantGS's optimizer step has 8,400 instructions, not 10,384 (nvcc: 6,456), and takes 253 ms, not 342 (nvcc: 211).
+- **Checks beside warp operations** (`pathb-ptx-emit --check-stop=trap` for the old form; `Fn::stop_threads`): ptxas guards every shuffle
+  and vote after a `trap` that single threads may reach with `BRA.DIV` and `WARPSYNC`. In a function with warp-wide operations (sm_70 on) a
+  check that is not voted is therefore a predicated store to address 0 and an `exit`. The launch still ends with an error, but
+  `cudaErrorIllegalAddress`, not the trap's.
+- **half2 compares** are one `set.<op>.u32.f16x2` that gives the mask, not a `setp` and two `selp`.
+- **Last passes over the PTX text** (`tools/pathb-ptx-emit/mem_opt.cpp`, `--mem-opt=off` to turn off). They follow registers with one definition, or
+  within straight code, and leave anything else alone:
+  - a load through `cvta.const` is an `ld.const`, and atomics name their state space;
+  - an atomic whose result nobody reads is a `red`;
+  - 64-bit integers of which only the low half is read are 32-bit; a 64-bit product of widened values is a `mul.wide`, or a shift;
+  - a signed byte of a word to float is `cvt.rn.f32.s8`;
+  - the members of a `float4` or `float2` are one `.v4` or `.v2` access when the pointer's type gives the alignment. Three of the four
+    members are enough for a load. A base computed twice counts as one (`value()` numbers the computations).
+- `min` and `max` of two floats are `fminf` and `fmaxf`, as in CUDA: a NaN loses. A float divided by a power of two is a product.
 - **Hoisted null checks** (`NFCXX_CUDA_CHECKS` governs them; `pathb-ptx-emit --check-hoist=off` keeps each in its loop;
   on by default): a null check in a loop's body of a pointer whose null root (a kernel pointer parameter, or a pointer
   field of a byval parameter read at the function's top level) cannot change, reached on every trip before the body can

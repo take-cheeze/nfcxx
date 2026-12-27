@@ -103,7 +103,7 @@
  *
  * Accepted: .version, .target, .address_size (ignored), .visible .entry and .func with .param, call (of a
  * .func of the module, no recursion), st.param (call arguments), .reg (ignored:
- * registers are created on first use), .local, labels, ld (param, generic, global, local), st,
+ * registers are created on first use), .local, labels, ld (param, generic, global, local, const), st,
  * byte-array parameters (.param .align A .b8 NAME[N], in a function's header, a call's block, or a result
  * "(.param .align A .b8 func_retval0[N])": their bytes live in the thread's frame, ld.param and st.param of
  * [NAME+OFF] move them, and call copies them by value, as nvcc's struct parameters),
@@ -376,6 +376,12 @@ static Operand parse_operand(const char *tok) {
       char key[MAXNAME];
       scoped(key, sizeof key, inner);
       int p = param_index(key);
+      if (p < 0 && gvar_index(inner) >= 0) {   /* ld.const [NAME+OFF] */
+        o.kind = K_GVAR;
+        o.idx = gvar_index(inner);
+        o.imm = off;
+        return o;
+      }
       if (p < 0) fail(EXIT_BAD, "unknown parameter in '%s'", tok);
       if (params[p].is_array) {
         if (off < 0 || (uint64_t)off > params[p].size) fail(EXIT_BAD, "offset past the parameter in '%s'", tok);
@@ -576,6 +582,7 @@ static void add_inst(char *stmt) {
     if (!strcmp(m, "param")) in.space = SPACE_PARAM;
     else if (!strcmp(m, "global")) in.space = SPACE_GLOBAL;
     else if (!strcmp(m, "local")) in.space = SPACE_LOCAL;
+    else if (!strcmp(m, "const") && !strcmp(op, "ld")) in.space = SPACE_GLOBAL;   /* an object's buffer, as cvta.to.const leaves it */
     else if (!strcmp(m, "lo")) ;
     else if (!strcmp(m, "wide")) in.wide = 1;
     else if (!strcmp(op, "cvta") && (!strcmp(m, "to") || !strcmp(m, "const"))) ;
@@ -678,7 +685,8 @@ static void add_inst(char *stmt) {
   /* Operand kinds the emitter's code shapes use. */
   if (in.op == OP_LD) {
     if (in.a[0].kind != K_REG) fail(EXIT_BAD, "ld destination must be a register: '%s'", stmt);
-    if (in.space == SPACE_PARAM ? (in.a[1].kind != K_PARAM && in.a[1].kind != K_PARR) : in.a[1].kind != K_MEM)
+    if (in.space == SPACE_PARAM ? (in.a[1].kind != K_PARAM && in.a[1].kind != K_PARR)
+                                : in.a[1].kind != K_MEM && !(in.a[1].kind == K_GVAR && strstr(stmt, "ld.const.")))
       fail(EXIT_BAD, "bad ld source: '%s'", stmt);
   } else if (in.op == OP_ST) {
     if (in.a[0].kind != K_MEM && !(in.space == SPACE_PARAM && (in.a[0].kind == K_PARAM || in.a[0].kind == K_PARR)))
@@ -1678,7 +1686,7 @@ static void step(Thread *t) {
       } else if (in->space == SPACE_PARAM) {
         v = t->pv[in->a[1].idx];
       } else {
-        uint64_t addr = r[in->a[1].idx] + (uint64_t)in->a[1].imm;
+        uint64_t addr = (in->a[1].kind == K_GVAR ? gvars[in->a[1].idx].addr : r[in->a[1].idx]) + (uint64_t)in->a[1].imm;
         v = load_bytes(tmem(t, addr, nbytes, in), nbytes);
       }
       r[in->a[0].idx] = canon(in->ty, v);

@@ -156,6 +156,8 @@ for low in 0 3f800000; do
   [ "$(how)" = prepared ] && cmp -s "$tmp/ref.mir" "$tmp/snap.mir" || fail "stack at $low: $(how)"
   # (if the first process is never refused any more, this case has nothing to show)
   grep -q 'the prepared state refers to this process' snap.stderr || fail "stack at $low: not refused"
+  # (here, where what the second process said is still in the file)
+  ls "$NFCXX_MRUSTC_SNAPSHOT_DIR"/*.image >/dev/null 2>&1 || fail "stack at $low: the second process wrote no image"
   same "an image after a stack at $low" restored "$src"
 done
 

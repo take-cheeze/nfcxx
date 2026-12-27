@@ -336,6 +336,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &cmpd = std::get<134>(plans);
   auto &icnd = std::get<135>(plans);
   auto &dead_syms = std::get<136>(plans);
+  auto &word_store = std::get<137>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -1446,6 +1447,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           ary_opnds[insns[idx + 1].pc] = o;
           break;
+        }
+        // WORD_STORE: `s.bytesplice(at, 4, [v].pack("V"))`: the runtime stores the word, and the code goes past the bytesplice, or
+        // it does nothing (mrbbc_str_store) and the Array and the String are made as anywhere
+        if (const int size = word_store(idx); size != 0) {
+          const std::string got = c.fresh(), some = c.fresh();
+          std::string &done = piece.far[idx + 3];
+          if (done.empty()) done = done_label(c);
+          c.line("(let " + got + " int (call int &\"mrbbc_str_store\" " + c.reg(x[0] - 3) + " (const int " + num(size) + ")))");
+          temp_answered(got, some, 0, done, piece_clear(idx + 3));
         }
         const AryFuse fuse = ary_fuse(idx);
         // (the STRINGs that were left out for this array were left out for a rule that now does not take it)
@@ -6901,6 +6911,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (op == "<<") return lit ? Piece::kAppend : Piece::kChr;
     return lit && insns[at].op == mrb::OP_ADD && op == "+" ? Piece::kAdd : Piece::kNone;
   };
+  // WORD_STORE: the ARRAY at idx is the [v] of `s.bytesplice(at, n, [v].pack("V"))`, the pack and the bytesplice the core's, and
+  // nothing but these four instructions sees the temporaries: the format's size in bytes, else 0.
+  auto word_store = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    if (g_compact || in.op != mrb::OP_ARRAY || in.args.at(1) != 1 || idx + 3 >= insns.size() || in.pc == pend_leave) return 0;
+    const unsigned a = in.args.at(0);
+    if (a < 3 || a - 3 < irep.nlocals || !unboxed.empty() || !flt_local.empty() || idx + 3 < def_run_end || idx + 3 < lit_run_end) return 0;
+    for (std::size_t j = idx + 1; j <= idx + 3; ++j) {
+      if (!straight(idx, j) || vsites.calls.count(j) != 0 || fret_site(j) != 0) return 0;
+    }
+    const mrb::Insn &lit = insns[idx + 1], &pack = insns[idx + 2], &splice = insns[idx + 3];
+    if ((lit.op != mrb::OP_STRING && lit.op != mrb::OP_FSTRING) || lit.args.at(0) != a + 1 || pack.op != mrb::OP_SEND ||
+        pack.args.at(0) != a || pack.args.at(2) != 1 || splice.op != mrb::OP_SEND || splice.args.at(0) != a - 3 ||
+        splice.args.at(2) != 3 || vsites.arrays.count(idx) != 0)
+      return 0;
+    if (sym_at(irep, pack.args.at(1), pack.pc) != "pack" || sym_at(irep, splice.args.at(1), splice.pc) != "bytesplice" ||
+        !ary_operand_core(sh, "pack") || !ary_operand_core(sh, "bytesplice"))
+      return 0;
+    const std::string format = pool_at(irep, lit.args.at(1), lit.pc).s;
+    return format == "V" || format == "L<" || format == "l<" ? 4 : format == "Q<" || format == "q<" ? 8 : 0;
+  };
   // RANGE_INDEX: the RANGE at idx is only the index of the GETIDX right after, `x[a..b]` (temp_read, core_op).
   std::string range_got;
   auto range_site = [&](std::size_t idx) {
@@ -7204,7 +7235,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   } cmpd;
   IcondSite icnd;  // INLINE_COND: the last call before a jump that tests it
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, far_append, piece_op, own_match, match_slot, cmpd, icnd, dead_syms, word_store);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

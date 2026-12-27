@@ -6,25 +6,11 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
-work=$(mktemp -d "${TMPDIR:-/tmp}/nfld.XXXXXX"); trap 'rm -rf "$work"' EXIT
-cd "$work" || exit 1
-pass=0; fail=0
-ok() { pass=$((pass + 1)); }
-bad() { fail=$((fail + 1)); echo "FAIL $*"; }
-export NFCXX_NFLD_BACKEND=ruby
-nfld=(-B "$repo/scripts/nfld-bin")
-echo 'int main(void) { return 0; }' > probe.c
-gcc -static -o probe probe.c 2> /dev/null || { echo "nfld: skipped (no static C library)"; exit 0; }
+. "$here/lib.sh"
+# the options' tests and those of what GNU ld does at the same time (options.sh, gnu.sh)
+bash "$here/options.sh" > options.log 2>&1 & options=$!
+bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 
-# same NAME DRIVER MODE OBJECTS...: linked twice, run twice
-same() {
-  local name="$1 $3" driver=$2; shift 2
-  "$driver" -o ref "$@" || { bad "$name: the system's linker"; return; }
-  "$driver" "${nfld[@]}" -o new "$@" || { bad "$name: nfld"; return; }
-  timeout 60 ./ref > ref.out 2>&1; local want=$?
-  timeout 60 ./new > new.out 2>&1; local got=$?
-  if [ "$want" = "$got" ] && cmp -s ref.out new.out; then ok; else bad "$name: exit $got, expected $want"; diff ref.out new.out | head -5; fi
-}
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
   for flags in "-O0" "-O2 -g" "-O2 -fPIC -ffunction-sections -fdata-sections" "-O1 -fno-pic -mcmodel=medium"; do
@@ -76,11 +62,6 @@ for cxx in "${compilers[@]}"; do
   done
 done
 
-# says NAME EXPECTED COMMAND...: a command's output
-says() {
-  local name=$1 want=$2 got; shift 2
-  got=$("$@" 2>&1); if [ "$got" = "$want" ]; then ok; else bad "$name: [$got], expected [$want]"; fi
-}
 # (clang binds a file's calls of its own functions when it compiles: g++'s)
 g++ -O2 -fPIC -c -o shlib.o "$here/shlib.cpp"; g++ "${nfld[@]}" -shared -o by-new/libsh.so shlib.o && ./prog > new.out 2>&1
 says "the program's definition replaces the library's" "21 3022 1007" sed -n 2p new.out
@@ -115,43 +96,35 @@ says "readelf's warnings" "" sh -c 'readelf -aW prog 2>&1 > /dev/null; readelf -
 says "the parts read-only after the start" "0" sh -c "readelf -lW prog | grep -c 'LOAD.*RWE'"
 
 # the native build: the same bytes
-. "$repo/scripts/nfcxx-mrbbc-fresh.sh"
-if nfcxx_mrbbc_fresh "$repo" "$repo/build/mrbbc-scripts/nfld"; then
-  "$cxx" -fPIC -O2 -c -o main.o "$here/main.cpp"; "$cxx" -fPIC -O2 -c -o other.o "$here/other.cpp"
-  for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lby-sys -lsh" "-static-pie main.o other.o" "-shared shlib.o"; do
-    # shellcheck disable=SC2086
-    g++ "${nfld[@]}" -o out $args && mv out ruby.out
-    # shellcheck disable=SC2086
-    NFCXX_NFLD_BACKEND=mrbbc g++ "${nfld[@]}" -o out $args
-    if cmp ruby.out out; then ok; else bad "the native build writes other bytes ($args)"; fi
-  done
-elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then
-  bad "no fresh native build (bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld)"
-fi
+"$cxx" -fPIC -O2 -c -o main.o "$here/main.cpp"; "$cxx" -fPIC -O2 -c -o other.o "$here/other.cpp"
+for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lby-sys -lsh" "-static-pie main.o other.o" "-shared shlib.o"; do
+  # shellcheck disable=SC2086
+  same_bytes $args
+done
 
-# refuses MESSAGE ARGS...: an error with this text, exit 1, and no output file
-refuses() {
-  local want=$1; shift
-  rm -f e; ruby "$repo/scripts/nfld.rb" -o e "$@" > err 2>&1; local rc=$?
-  if [ "$rc" = 1 ] && [ ! -e e ] && grep -qF -- "$want" err; then ok; else bad "nfld $*: exit $rc, expected: $want"; head -3 err; fi
-}
 echo 'extern int missing(void); void _start(void) { missing(); }' > u.c; gcc -c u.c
 echo 'int twice = 1; void _start(void) {}' > t1.c; echo 'int twice = 2;' > t2.c; gcc -c t1.c t2.c
 gcc -shared -fPIC -o s.so t2.c; echo 'VERSION { x; }' > script; ar rcS noindex.a t2.o; head -c 200 t1.o > cut.o
-gcc -m32 -c -o m32.o t2.c 2> /dev/null && refuses "not a file for little-endian x86-64" t1.o m32.o
+gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian x86-64" t1.o m32.o
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-refuses "--version-script=x: not supported yet" -shared --version-script=x t1.o
+leaves "-T: not supported yet" -T script t1.o
+refuses "cannot open x" -shared --version-script=x t1.o
+echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
+echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c
+refuses "no version NONE in a --version-script" -shared symver.o
+refuses "missing is not defined in an object" -shared --defsym=a=missing t1.o
+gcc -flto -c -o lto.o t2.c && leaves "lto.o: an object of link-time optimization" lto.o
 refuses "undefined symbol missing" -pie u.o s.so
 refuses "undefined symbol missing" -shared -z defs u.o
 echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -c np2.c
 refuses "needs an object compiled with -fPIC" -shared np2.o
 ruby "$repo/scripts/nfld.rb" -shared -o undef.so u.o && ok || bad "an undefined name in a shared library"
-refuses "unknown option --frobnicate" --frobnicate t1.o
+leaves "unknown option --frobnicate" --frobnicate t1.o
 refuses "cannot find -lnosuch" t1.o -lnosuch
 refuses "cannot open none.o" none.o
-refuses "neither an object" script
+leaves "neither an object" script
 refuses "the archive has no index" t1.o noindex.a
 refuses "cut.o:" cut.o
 refuses "undefined symbol start_here: the program has no entry" -e start_here t2.o
@@ -162,5 +135,9 @@ echo 'int whole_marker = 3;' > w.c; gcc -c w.c; ar rcs libw.a w.o
 ruby "$repo/scripts/nfld.rb" @args && [ -x rsp ] && ! readelf -SW rsp | grep -q symtab && ok || bad "response file"
 ruby "$repo/scripts/nfld.rb" -o whole t1.o --whole-archive libw.a && nm whole | grep -q ' D whole_marker' && ok || bad "--whole-archive"
 
+wait $options; rc=$?; cat options.log
+[ $rc = 0 ] || bad "options.sh"
+wait $gnu; rc=$?; cat gnu.log
+[ $rc = 0 ] || bad "gnu.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]
