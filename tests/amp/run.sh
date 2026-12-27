@@ -34,7 +34,7 @@ for t in "${tests[@]}"; do
   [ $have_nfcxx = 1 ] && run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx" -DAMP_CPU
 done
 
-if [ $have_nfcxx = 1 ] && command -v spirv-val >/dev/null && ldconfig -p 2>/dev/null | grep -q libvulkan; then
+if [ $have_nfcxx = 1 ] && command -v spirv-val >/dev/null && ldconfig -p 2>/dev/null | grep libvulkan >/dev/null; then
   for t in "${tests[@]}"; do
     run "vulkan    " "$t" --backend=vulkan --cxx="$root/nfcxx" || break
   done
