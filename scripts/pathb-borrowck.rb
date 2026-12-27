@@ -9788,7 +9788,8 @@ class LocalLifetime
   # Recover uses from converged provenance first, without shrinking lifetimes.
   # This prevents tentative expiry from hiding a later use. Creation and
   # explicit end kill demands for the previous instance of a static loan ID.
-  def infer_needed_loans(incoming)
+  # (Not of a run on a candidate summary that ends here, see settled?: KEPT is the number of errors before.)
+  def infer_needed_loans(incoming, kept)
     _, _, bfs = basic_blocks
     uses = {}
     defs = {}
@@ -9814,6 +9815,7 @@ class LocalLifetime
     @record_uses = nil
     @record_defs = nil
     @slot_uses = nil
+    return if @while_active.empty? && @errors.length > kept && settled?(kept)
     keep_remade_loans(remade, uses, slot_uses, bfs.select { |id| uses.key?(id) }) unless remade.empty?
     @needed = Array.new(@nodes.length) { [] }
     # From the last block back, and a loop again until it settles before what comes before it (visit_order). The lists are the
@@ -9889,7 +9891,7 @@ class LocalLifetime
       vague = @vague
       @report = true
       @while_active = []
-      infer_needed_loans(incoming)
+      infer_needed_loans(incoming, kept)
       active = @while_active
       @while_active = nil
       @report = false
@@ -10785,7 +10787,8 @@ class SummaryInference
     f = @functions[name]
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
-    @failed = {}
+    @failed = {} # the text of a candidate => its FailedRun
+    @observed = {} # the text of a form => what observed_intos saw, nil where it was refused
     @whys = []
     @hopeless = nil
     form = search(f)
@@ -11654,15 +11657,23 @@ class SummaryInference
     returns = ['returns', ret]
     returns << ['from-arg', k.to_s, '0', 'exclusive'] if result
     form = ['call-effects', IRStr.new(name), returns, ['may-throw'], ['noescape'], ['open'], ['args'] + args]
-    begin
-      checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, form), @abi_sizes, true)
-      checker.run
-    rescue BorrowRefused, BadIR
-      return nil
+    # (The passes of a search ask this again: see @failed.)
+    key = form_text([returns, args])
+    unless @observed.key?(key)
+      @observed[key] = nil
+      begin
+        checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, form), @abi_sizes, true)
+        checker.run
+      rescue BorrowRefused, BadIR
+        return nil
+      end
+      @observed[key] = checker.escapes
     end
+    escapes = @observed[key]
+    return nil unless escapes
     names = slots.map { |s| '*' + s[0] }
     items = []
-    checker.escapes.each do |root, off, source|
+    escapes.each do |root, off, source|
       return nil unless root == names[k] && source
       j = names.index(source[1] ? source[0] : source[0][0...source[0].rindex('@')])
       return nil unless j && j != k
