@@ -373,8 +373,9 @@ END
 knows_relr=$(readelf -W -V "$(gcc -print-file-name=libc.so.6)" | grep -c 'GLIBC_ABI_DT_RELR')
 modes="-pie -no-pie"; [ "$knows_relr" != 0 ] && modes="$modes -static-pie"
 gcc -O1 -fPIE -c relr.c || bad "compile relr.c"
+# (not against the system's ld: GNU ld packs them also for a C library that cannot apply them, and its program fails)
 for mode in $modes; do
-  same "pack-relative-relocs $mode" gcc $mode -Wl,-z,pack-relative-relocs relr.o
+  gcc "${nfld[@]}" $mode -Wl,-z,pack-relative-relocs -o new relr.o && says "pack-relative-relocs $mode" "0 1 1 1" ./new
 done
 gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
 says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
