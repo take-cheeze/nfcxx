@@ -2,7 +2,7 @@
 (scripts/vision_ffmpeg_filters.py has the others): their options, as the operators of scripts/vision_filters_key.py."""
 import numpy as np
 
-from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _choice, _float, _floats, _int, _read_rows, _rgb, colour, evaluate, f32, one, whole
+from vision_ffmpeg_filters import ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _choice, _float, _floats, _int, _planes, _read_rows, _rgb, colour, evaluate, f32, one, whole
 from vision_ffmpeg_text import switch
 from vision_filters_key import libm
 
@@ -213,6 +213,26 @@ def _delogo(f, o):
         f.on([p], "delogo", box=[px, py, min(px + lw, pw) - 1, min(py + lh, ph) - 1], show=int(switch(o.get("show", "0"))))
 
 
+# --- what looks at the whole frame
+
+def _maskfun(f, o):
+    low, high, fill, total = (_int(o, k, d, 0, 65535) for k, d in (("low", 10), ("high", 10), ("fill", 0), ("sum", 10)))
+    chosen = [int(p in _planes(o, f)) for p in range(len(f.sub))]
+    pixels = sum(h * w for p in range(len(f.sub)) if chosen[p] for h, w in [f.size(p)])
+    if 255 * sum(h * w for h, w in map(f.size, range(len(f.sub)))) >= 2 ** 30:
+        raise ValueError(f"maskfun: the sum of a {f.w}x{f.h} frame needs more than 32 bits")
+    limit = total * pixels
+    f.on(range(len(f.sub)), "maskfun", low=low, high=high, fill=min(fill, 255), limit=limit if pixels and limit <= 255 * pixels else -1, chosen=chosen)
+
+
+def _normalize(f, o):
+    if _int(o, "smoothing", 0, 0, 2 ** 28):
+        raise ValueError("normalize: smoothing is over the frames before")
+    black, white = (colour(o.get(k, d))[:3] for k, d in (("blackpt", "black"), ("whitept", "white")))
+    mix = [_float(o, k, 1, 0, 1) for k in ("independence", "strength")]
+    f.on(_rgb(f), "normalize", black=[v + (v & 1) for v in black], white=[v + (v & 1) for v in white], mix=mix)
+
+
 # --- stereoscopic pictures: the arithmetic of config_output and filter_frame in vf_stereo3d.c
 
 _GREY = (19595, 38470, 7471)
@@ -299,6 +319,8 @@ FILTERS = {
     "chromanr": ((*P4, *YUVA), ["thres", "sizew", "sizeh", "stepw", "steph", "threy", "threu", "threv", "distance"], one(_chromanr)),
     "yaepblur": ((*P4, *YUVA), ["radius/r", "planes/p", "sigma/s"], one(_yaepblur)),
     "edgedetect": (PLANAR, ["high", "low", "mode", "planes"], one(_edgedetect)),
+    "maskfun": ((*P4, "gray", "yuva420p", "yuva444p", "gbrp", "gbrap"), ["low", "high", "planes", "fill", "sum"], one(_maskfun)),
+    "normalize": ((*RGBS, *RGBA4, "gbrap"), ["blackpt", "whitept", "smoothing", "independence", "strength"], one(_normalize)),
     "delogo": ((*P4, "gray", "yuva420p"), ["x", "y", "w", "h", "show"], one(_delogo)),
     "stereo3d": ((*P4, *RGBS, *RGBA4, *YUVA), ["in", "out"], one(_stereo3d)),
     "lut3d": ((*RGBS, *RGBA4, "gbrap"), ["file", "clut", "interp"], one(_lut3d)),

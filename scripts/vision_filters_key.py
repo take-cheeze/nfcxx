@@ -498,6 +498,64 @@ def _delogo(g, planes, a):
     return _overlay(g, [v, inside], {"x": x1 + 1, "y": y1 + 1})
 
 
+def _whole_plane(g, v, how):
+    """The sum, the least or the largest of all of an image, as an image of one pixel: its halves are joined until one is left."""
+    for axis in (3, 2):
+        while (n := v.size[axis - 2]) > 1:
+            half = (n + 1) // 2  # the halves and not every other one: rows of places beside each other are read fastest
+            a, b = (g.pick(v, axis, index) for index in (range(half), list(range(half, n)) + [n - 1] * (n % 2)))
+            if how == "sum":
+                if n % 2:  # the one without a partner was taken twice
+                    keep = [1] * (half - 1) + [0]
+                    b = _by(g, b, *((keep, None) if axis == 2 else (None, keep)))
+                v = g.add(a, b)
+            else:
+                v = (g.min if how == "min" else g.max)(a, b)
+    return v
+
+
+def _spread(g, v, like):
+    """An image of one pixel, at every place of an image like `like`."""
+    return g.pick(g.pick(v, 2, [0] * like.h), 3, [0] * like.w)
+
+
+def _maskfun(g, planes, a):
+    """Pixels up to `low` become 0, those above `high` 255; a frame whose chosen planes add up to `limit` or more is all `fill`."""
+    out = [g.where("Greater", v, a["low"], g.where("Greater", v, a["high"], 255, v), 0) if on else v for v, on in zip(planes, a["chosen"])]
+    if a["limit"] < 0:  # no sum of pixels reaches it
+        return out
+    total = None
+    for v, on in zip(planes, a["chosen"]):
+        if on:
+            s = _whole_plane(g, v, "sum")
+            s.hi = min(s.hi, 255 * v.h * v.w)
+            total = s if total is None else g.add(total, g.pick(s, 2, [0]))
+    return [g.where("Greater", _spread(g, total, v), a["limit"] - 1, a["fill"], o) for v, o in zip(planes, out)]
+
+
+def _normalize(g, planes, a):
+    """R, G, B stretched from the frame's own least and largest of them to those asked for, as vf_normalize.c does in float."""
+    f32 = np.float32
+    low = [_whole_plane(g, v, "min") for v in planes]
+    high = [_whole_plane(g, v, "max") for v in planes]
+    independence, strength = (f32(x) for x in a["mix"])
+    linked, kept = f32(1) - independence, f32(1) - strength
+    out = []
+    for c, v in enumerate(planes):
+        lo, hi = (g.real(_spread(g, e[c], v)) for e in (low, high))
+        of_all = [g.real(_spread(g, functools.reduce(g.min if e is low else g.max, e), v)) for e in (low, high)]
+        near, far = (x * independence + y * linked for x, y in zip((lo, hi), of_all))
+        black, white = (f32(a[k][c]) * strength for k in ("black", "white"))
+        start, end = lo * kept + black, hi * kept + white
+        width = far - near
+        scale = (end - start) / width.max(f32(1e-20))
+        stretched = ((g.real(v) - near) * scale + start + f32(.5)).byte()
+        flat = start.int()
+        flat = g.clamp(g.where("Greater", flat, 255, 0, flat))  # the table's 16 bits are cut to 8
+        out.append(g.above(width, f32(0), stretched, flat))
+    return out
+
+
 def _checkerboard(g, planes, a):
     """Pixels of two images by turns, from left to right and from row to row."""
     v, q = planes
@@ -614,6 +672,8 @@ WRITTEN = {
     "yaepblur": (("radius", "sigma"), _yaepblur),
     "edgedetect": (("low", "high", "mix"), _edgedetect),
     "delogo": (("box", "show"), _delogo),
+    "maskfun": (("low", "high", "fill", "limit", "chosen"), _maskfun),
+    "normalize": (("black", "white", "mix"), _normalize),
     "checkerboard": ((), _checkerboard),
     "anaglyph": (("matrix",), _anaglyph),
     "lut3d": (("interp", "at", "part", "step", "points"), _lut3d),
