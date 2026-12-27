@@ -168,7 +168,7 @@ WRITTEN += [(f, c) for fs, cs in (
     (("yuva420p",), ("format=yuv420p", "delogo=10:12:20:15", "chromanr=thres=70:distance=euclidean")), (("yuv444p",), ("format=yuva444p,negate=components=a",)),
     (("yuv420p", "yuv422p", "yuv444p"), ("format=rgba", "format=bgra", "hsvhold", "hsvhold=200:.4:-.3:.3:.3", "hsvhold=30:.4:.6:.5", "edgedetect=mode=canny", "edgedetect=mode=canny:low=.1:high=.4:planes=y+v")),
     (YUV, ("monochrome", "monochrome=.3:-.2:2:.4", "monochrome=cb=-1:cr=1:size=.1:high=1", "chromanr", "chromanr=20:3:2:2:1", "chromanr=100:1:4:1:3:distance=euclidean", "yaepblur", "yaepblur=9:7:1000", "yaepblur=1:1:1",
-           "yaepblur=r=20:s=100000", "yaepblur=70:3:300", "delogo=1:1:20:9", "delogo=11:13:21:17:show=1", "delogo=x=30:y=40:w=25:h=27", "stereo3d=sbsl:abr", "stereo3d=icr:ml", "stereo3d=abr:chl", "stereo3d=icl:chr", "stereo3d=sbs2r:irl")),
+           "yaepblur=r=20:s=100000", "crop=30:20,yaepblur=14:3:300", "delogo=1:1:20:9", "delogo=11:13:21:17:show=1", "delogo=x=30:y=40:w=25:h=27", "stereo3d=sbsl:abr", "stereo3d=icr:ml", "stereo3d=abr:chl", "stereo3d=icl:chr", "stereo3d=sbs2r:irl")),
     (("gray",), ("edgedetect", "edgedetect=mode=colormix:high=0:low=0", "edgedetect=low=.05:high=.1", "delogo=3:4:40:50")),
     (("gbrp",), ("edgedetect=mode=colormix", "edgedetect=mode=canny:planes=r+b", "edgedetect=mode=2")),
     (("rgb24", "bgr24", "gbrp"), tuple(f"lut3d={f}interp={i}" for f in ("", f"{COLOURS}:") for i in ("nearest", "trilinear", "tetrahedral", "pyramid", "prism"))),
