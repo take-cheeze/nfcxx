@@ -316,7 +316,7 @@ out_cfg="$("$BIN" --fast "$TMP/proj/sub/a.cc")"
 rc_cfg=$?
 set -e
 assert_eq ".clang-tidy WarningsAsErrors exit code 1" "$rc_cfg" "1"
-assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr]"
+assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr,-warnings-as-errors]"
 assert_not_contains ".clang-tidy disables braces check" "$out_cfg" "readability-braces-around-statements"
 
 echo "=== 8. -p compile_commands.json ==="
@@ -489,6 +489,14 @@ void sem_body(double d, long long big) {
   DerivedNear dn;
   take_base(dn);
 }
+
+class NameHolder {
+public:
+  explicit NameHolder(const std::string &name) : name_(name) {}
+
+private:
+  std::string name_;
+};
 EOF
 out_t2x="$("$BIN" --semantic "$TMP/t2_extra.cpp")"
 assert_contains "performance-enum-size" "$out_t2x" "[performance-enum-size]"
@@ -571,6 +579,10 @@ void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, st
     s = s + "x";
     vec.push_back(s);
   }
+}
+void wave2_fill() {
+  std::vector<int> filled;
+  for (int i = 0; i < 10; ++i) filled.push_back(i);
 }
 EOF
 out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
@@ -908,6 +920,11 @@ void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
   int num = atoi("123");
   for (float f = 0.0f; f < 1.0f; f += 0.1f) {}
 }
+int sum_all(const std::vector<int> &v) {
+  int s = 0;
+  for (size_t i = 0; i < v.size(); ++i) s += v[i];
+  return s;
+}
 EOF
 out_w4t1="$("$BIN" --fast "$TMP/wave4_t1.cpp")"
 assert_contains "performance-inefficient-algorithm" "$out_w4t1" "[performance-inefficient-algorithm]"
@@ -1013,6 +1030,14 @@ void cast_and_catch(std::uintptr_t addr) {
   } catch (Err e) {
     (void)e;
   }
+}
+
+void sink_one(int);
+void two_ints(int width, int depth) {
+  sink_one(width);
+  sink_one(depth + 1);
+  int *unused_ptr = nullptr;
+  (void)unused_ptr;
 }
 EOF
 out_w4t2="$("$BIN" --semantic "$TMP/wave4_t2.cpp")"
@@ -1592,6 +1617,10 @@ assert_eq "cppcoreguidelines-no-suspend-with-lock at c:21:73" "$(grep -F "w8c.cp
 printf 'void f(int n) { for (int i = 0; i < n; i++) {} }\n' > "$TMP/w8n.cpp"
 out_w8n=$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/w8n.cpp" 2>&1 || true)
 assert_not_contains "a for initializer is no default argument" "$out_w8n" "[fuchsia-default-arguments-declarations]"
+
+for ext in "$(dirname "${BASH_SOURCE[0]}")"/ext/*.sh; do
+  . "$ext"
+done
 
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"

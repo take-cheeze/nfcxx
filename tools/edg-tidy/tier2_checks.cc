@@ -1,4 +1,5 @@
 #include "tier2_checks.h"
+#include "ext.h"
 #include "edg_tidy_bridge.h"
 
 #include <regex>
@@ -254,13 +255,94 @@ bool place_at_repeated_return_type(const SourceBuffer &buf, size_t at, Diagnosti
   return false;
 }
 
+/* `text` with comments, literals and preprocessor lines blanked. */
+std::string code_only(const std::string &text) {
+  std::string out = text;
+  auto blank = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to && i < out.size(); ++i) {
+      if (out[i] != '\n') out[i] = ' ';
+    }
+  };
+  bool line_start = true;
+  for (size_t i = 0; i < text.size();) {
+    const char c = text[i];
+    size_t end = i + 1;
+    if (c == '/' && text.compare(i, 2, "//") == 0) {
+      end = text.find('\n', i);
+    } else if (c == '/' && text.compare(i, 2, "/*") == 0) {
+      end = text.find("*/", i + 2);
+      if (end != std::string::npos) end += 2;
+    } else if (c == '"' || (c == '\'' && (i == 0 || !isalnum((unsigned char)text[i - 1])))) {
+      while (end < text.size() && text[end] != c && text[end] != '\n') end += text[end] == '\\' ? 2 : 1;
+      ++end;
+    } else if (c == '#' && line_start) {
+      end = text.find('\n', i);
+      while (end != std::string::npos && text[end - 1] == '\\') end = text.find('\n', end + 1);
+    } else {
+      if (c == '\n') line_start = true;
+      else if (!isspace((unsigned char)c)) line_start = false;
+      ++i;
+      continue;
+    }
+    if (end == std::string::npos || end > text.size()) end = text.size();
+    blank(i, end);
+    i = end;
+  }
+  return out;
+}
+
+/* Where the declaration (or, with `in_list`, the parameter) holding `at` begins. */
+size_t start_of_declaration(const std::string &code, size_t at, bool in_list) {
+  int depth = 0;
+  size_t p = at;
+  for (; p > 0; --p) {
+    const char c = code[p - 1];
+    if (c == ')' || c == ']' || (in_list && c == '>' && !(p > 1 && code[p - 2] == '-'))) {
+      ++depth;
+    } else if (c == '(' || c == '[' || (in_list && c == '<')) {
+      if (depth == 0) break;
+      --depth;
+    } else if (depth == 0 && (c == ';' || c == '{' || c == '}' || (in_list && c == ','))) {
+      break;
+    } else if (depth == 0 && c == ':' && !(p > 1 && code[p - 2] == ':') && code[p] != ':') {
+      break;
+    }
+  }
+  while (p < at && isspace((unsigned char)code[p])) ++p;
+  return p;
+}
+
+void move_to(const std::string &text, size_t offset, Diagnostic &d) {
+  uint32_t line = 1;
+  size_t start = 0;
+  for (size_t i = 0; i < offset; ++i) {
+    if (text[i] == '\n') { ++line; start = i + 1; }
+  }
+  d.line = line;
+  d.col = static_cast<uint32_t>(offset - start + 1);
+}
+
+/* EDG does not record how a name was qualified: take `std::` from the source. */
+void qualify_as_written(const std::string &head, Diagnostic &d) {
+  for (size_t q = d.message.find('\''); q != std::string::npos; q = d.message.find('\'', q + 1)) {
+    size_t e = q + 1;
+    if (d.message.compare(e, 6, "const ") == 0) e += 6;
+    size_t n = e;
+    while (n < d.message.size() && (isalnum((unsigned char)d.message[n]) || d.message[n] == '_')) ++n;
+    if (n - e < 3 || d.message.compare(n - 2, 2, "_t") != 0) continue;
+    if (head.find("std::" + d.message.substr(e, n - e)) != std::string::npos) {
+      d.message.insert(e, "std::");
+    }
+  }
+}
+
 }  // namespace
 
 void warmup_host_toolchain() {
   (void)get_host_toolchain();
 }
 
-void run_tier2_checks(const SourceBuffer &buf,
+bool run_tier2_checks(const SourceBuffer &buf,
                       bool is_cpp,
                       bool is_cuda,
                       const std::vector<std::string> &extra_flags,
@@ -274,7 +356,7 @@ void run_tier2_checks(const SourceBuffer &buf,
       break;
     }
   }
-  if (!any_tier2) return;
+  if (!any_tier2) return true;
 
   /* Check if user specified -std= */
   std::string std_flag;
@@ -293,6 +375,8 @@ void run_tier2_checks(const SourceBuffer &buf,
   std::vector<std::string> args;
   args.push_back("edg-tidy");
   args.push_back("-w"); /* suppress EDG's own compiler warnings */
+  /* Keep unreferenced entities in the IL: they are checked too. */
+  args.push_back("--no_remove_unneeded_entities");
   args.push_back("-D_POSIX_SOURCE");
   args.push_back("-D__CHAR_BIT__=8");
 
@@ -354,9 +438,10 @@ void run_tier2_checks(const SourceBuffer &buf,
 
   EdgSemanticDiag *sem_diags = nullptr;
   size_t sem_count = 0;
-  (void)edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
-                              &sem_diags, &sem_count);
+  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
+                                           &sem_diags, &sem_count);
 
+  const std::string code = sem_count != 0 ? code_only(buf.text) : std::string();
   for (size_t i = 0; i < sem_count; ++i) {
     const EdgSemanticDiag &sd = sem_diags[i];
     if (!sd.check || !filter.is_enabled(sd.check)) continue;
@@ -390,20 +475,38 @@ void run_tier2_checks(const SourceBuffer &buf,
       while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
       if (p > 0 && buf.text[p - 1] == '(') continue;
     }
-    if (d.check == "modernize-use-trailing-return-type") {
+    if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
+      const size_t body = code.find('{', at);
+      if (body == std::string::npos || code.substr(at, body - at).find("->") != std::string::npos) continue;
+    } else if (d.check == "modernize-use-trailing-return-type") {
       size_t s = buf.text.find_last_of(";{}", at);
       s = s == std::string::npos ? 0 : s + 1;
       const std::string head = buf.text.substr(s, at - s);
       if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
     }
+    bool keep = true;
+    for (const Extension &e : extensions()) {
+      if (keep && e.post != nullptr) keep = e.post(buf, at, sd.entity_name, d);
+    }
+    if (!keep) continue;
     /* clang reports these at the start of the declaration. */
-    if (d.check == "readability-identifier-length") {
-      const size_t s = buf.text.find_last_of(";{}\n", at);
-      const std::string head = buf.text.substr(s == std::string::npos ? 0 : s + 1,
-                                               at - (s == std::string::npos ? 0 : s + 1));
-      if (std::regex_search(head, std::regex("\\bfor[ \\t]*\\(")) && sd.entity_name &&
-          std::string(sd.entity_name).find_first_of("ijk_") == 0 && sd.entity_name[1] == '\0') {
-        continue;
+    /* A counter declared by `for (...;...;...)` only needs two characters. */
+    if (d.check == "readability-identifier-length" && d.message.compare(0, 14, "variable name ") == 0 &&
+        sd.entity_name && !find_option(d.check, "IgnoredLoopCounterNames")) {
+      const size_t s0 = start_of_declaration(code, at, false);
+      size_t p = s0;
+      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+      bool counter = false;
+      if (p > 0 && code[p - 1] == '(') {
+        --p;
+        while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+        const size_t stop = code.find(';', at), colon = code.find(" : ", at);
+        counter = p >= 3 && code.compare(p - 3, 3, "for") == 0 && stop < colon;
+      }
+      if (counter) {
+        const std::string name = sd.entity_name;
+        if (name.size() >= 2 || std::string("ijk_").find(name) != std::string::npos) continue;
+        d.message = "loop variable name '" + name + "' is too short, expected at least 2 characters";
       }
     }
     if (d.check == "google-explicit-constructor" &&
@@ -421,8 +524,57 @@ void run_tier2_checks(const SourceBuffer &buf,
       size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
       if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
     }
+    /* Named again below the using declaration, so used. */
+    if (d.check == "misc-unused-using-decls" && sd.entity_name &&
+        std::regex_search(code.substr(std::min(code.size(), code.find(';', at))),
+                          std::regex(std::string("\\b") + sd.entity_name + "\\b"))) {
+      continue;
+    }
+    /* What a system macro such as WIFEXITED expands to is not reported. */
+    if (d.check == "hicpp-signed-bitwise" &&
+        std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
+      continue;
+    }
+    /* clang reports these on the declaration in the class, not on an
+       out-of-line definition. */
+    if ((d.check == "modernize-use-nodiscard" || d.check == "google-explicit-constructor" ||
+         d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
+      continue;
+    }
+    if (d.check == "misc-const-correctness") {
+      const size_t s = start_of_declaration(code, at, false);
+      qualify_as_written(buf.text.substr(s, at - s), d);
+      move_to(buf.text, s, d);
+      /* One per declaration. */
+      if (!out_diags.empty() && out_diags.back().check == d.check && out_diags.back().line == d.line &&
+          out_diags.back().col == d.col) {
+        continue;
+      }
+    }
+    if (d.check == "bugprone-easily-swappable-parameters") {
+      const size_t s = start_of_declaration(code, at, true);
+      qualify_as_written(buf.text.substr(s, at - s), d);
+      move_to(buf.text, s, d);
+    }
+    if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
+    if (d.check == "performance-enum-size" && at > 0) {
+      /* An enum without a name of its own is reported at `enum`. */
+      const size_t before = code.find_last_not_of(" \t\r\n", at - 1);
+      const size_t key = code.rfind("enum", at);
+      const bool named = code[at] != '{' && before != std::string::npos &&
+                         (code.compare(before >= 3 ? before - 3 : 0, 4, "enum") == 0 ||
+                          code.compare(before >= 4 ? before - 4 : 0, 5, "class") == 0 ||
+                          code.compare(before >= 5 ? before - 5 : 0, 6, "struct") == 0 || code[before] == ']');
+      if (!named && key != std::string::npos) {
+        const std::string was = ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'";
+        move_to(buf.text, key, d);
+        const size_t p = d.message.find(was);
+        if (p != std::string::npos) {
+          d.message.replace(p, was.size(), ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'");
+        }
+      }
+    }
     if (d.check == "fuchsia-statically-constructed-objects" ||
-        d.check == "misc-const-correctness" ||
         d.check == "bugprone-derived-method-shadowing-base-method") {
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
@@ -449,6 +601,7 @@ void run_tier2_checks(const SourceBuffer &buf,
   }
 
   edg_tidy_free_diags(sem_diags, sem_count);
+  return status == 0;
 }
 
 }  // namespace edgtidy
