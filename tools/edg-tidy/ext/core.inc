@@ -69,71 +69,7 @@ static a_routine_ptr core_callee(an_expr_node_ptr e) {
 /* ---- variables: llvm-twine-local, llvm-prefer-register-over-unsigned ---- */
 
 static void core_check_lambda(a_lambda_ptr l);
-static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
-static void tidy_check_stmt(a_statement_ptr stmt);
 static void core_block_variables(a_scope_ptr s, int depth);
-
-static bool core_is_mine(const char *check) {
-  static const char *const kNames[] = {
-      "llvm-redundant-casting", "llvm-use-new-mlir-op-builder",
-      "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
-      "cppcoreguidelines-misleading-capture-default-by-value", "llvm-twine-local",
-      "llvm-prefer-register-over-unsigned"};
-  for (const char *n : kNames) {
-    if (strcmp(check, n) == 0) return true;
-  }
-  return false;
-}
-
-/* Walk parts the bridge skips, for the checks of this file only: whatever else
-   the walk says is dropped. */
-template <class Fn>
-static void core_only(const Fn &fn) {
-  std::unordered_set<const void *> mutated;
-  std::vector<a_variable_ptr> locals;
-  std::unordered_set<const void *> *old_mutated = g_mutated_vars;
-  std::vector<a_variable_ptr> *old_locals = g_local_vars;
-  const a_boolean old_uses_this = g_body_uses_this;
-  g_mutated_vars = &mutated;
-  g_local_vars = &locals;
-  const size_t before = g_diag_count;
-  fn();
-  size_t kept = before;
-  for (size_t i = before; i < g_diag_count; ++i) {
-    if (core_is_mine(g_diags[i].check)) g_diags[kept++] = g_diags[i];
-    else free(g_diags[i].message), free(g_diags[i].entity_name);
-  }
-  g_diag_count = kept;
-  g_mutated_vars = old_mutated;
-  g_local_vars = old_locals;
-  g_body_uses_this = old_uses_this;
-}
-
-static void core_walk_init(a_dynamic_init_ptr d, int depth);
-
-static void core_walk_constant(a_constant_ptr c, int depth) {
-  if (c == NULL || depth > 40) return;
-  if (c->kind == ck_dynamic_init) {
-    core_walk_init(c->variant.dynamic_init.ptr, depth + 1);
-  } else if (c->kind == ck_aggregate && c->variant.aggregate.has_dynamic_init_component) {
-    for (a_constant_ptr x = c->variant.aggregate.first_constant; x != NULL; x = x->next) {
-      core_walk_constant(x, depth + 1);
-    }
-  }
-}
-
-static void core_walk_init(a_dynamic_init_ptr d, int depth) {
-  if (d == NULL || depth > 40) return;
-  if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
-    tidy_check_expr(d->variant.expression, FALSE);
-  } else if (d->kind == dik_constructor) {
-    for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) {
-      tidy_check_expr(a, FALSE);
-    }
-  } else if (d->kind == dik_nonconstant_aggregate) {
-    core_walk_constant(d->variant.constant.ptr, depth);
-  }
-}
 
 static void core_lambda_body(a_lambda_ptr l) {
   static std::unordered_set<const void *> seen;
@@ -144,16 +80,7 @@ static void core_lambda_body(a_lambda_ptr l) {
   }
   a_scope_ptr fscope = scope_for_routine_or_null(r);
   if (fscope == NULL || fscope->assoc_block == NULL) return;
-  core_only([&] { tidy_check_stmt(fscope->assoc_block); });
   core_block_variables(fscope, 0);
-}
-
-static void core_statement(a_statement_ptr s) {
-  if (s->kind != stmk_range_based_for || s->variant.range_based_for_loop.extra_info == NULL) return;
-  a_variable_ptr range = s->variant.range_based_for_loop.extra_info->range;
-  if (range != NULL && range->init_kind == initk_dynamic) {
-    core_only([&] { core_walk_init(range->initializer.dynamic, 0); });
-  }
 }
 
 static void core_check_register(a_variable_ptr v) {
@@ -201,9 +128,6 @@ static void core_check_variable(a_variable_ptr v) {
     core_check_lambda(v->initializer.dynamic->variant.constant.lambda);
   }
   if (v->compiler_generated || v->is_parameter || v->is_this_parameter || v->type == NULL) return;
-  if (v->init_kind == initk_dynamic) {
-    core_only([&] { core_walk_init(v->initializer.dynamic, 0); });
-  }
   if (core_is_class(v->type, "llvm", "Twine")) {
     tidy_report(&v->source_corresp.decl_position, "llvm-twine-local",
                 "twine variables are prone to use-after-free bugs");
@@ -502,10 +426,6 @@ static void core_global_initializers(a_scope_ptr s) {
 
 static void core_expr(an_expr_node_ptr e) {
   if (e->kind == enk_operation) core_check_call(e);
-  if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
-      e->variant.init.dynamic_init->kind == dik_nonconstant_aggregate) {
-    core_only([&] { core_walk_init(e->variant.init.dynamic_init, 0); });
-  }
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
       e->variant.init.dynamic_init->kind == dik_lambda) {
     core_check_lambda(e->variant.init.dynamic_init->variant.constant.lambda);
@@ -540,4 +460,4 @@ static void core_type(a_type_ptr t) {
   }
 }
 
-static RegisterSem core_reg({core_expr, core_statement, core_routine, core_type, core_scope});
+static RegisterSem core_reg({core_expr, NULL, core_routine, core_type, core_scope});

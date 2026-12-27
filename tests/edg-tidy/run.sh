@@ -489,6 +489,14 @@ void sem_body(double d, long long big) {
   DerivedNear dn;
   take_base(dn);
 }
+
+class NameHolder {
+public:
+  explicit NameHolder(const std::string &name) : name_(name) {}
+
+private:
+  std::string name_;
+};
 EOF
 out_t2x="$("$BIN" --semantic "$TMP/t2_extra.cpp")"
 assert_contains "performance-enum-size" "$out_t2x" "[performance-enum-size]"
@@ -1022,6 +1030,14 @@ void cast_and_catch(std::uintptr_t addr) {
   } catch (Err e) {
     (void)e;
   }
+}
+
+void sink_one(int);
+void two_ints(int width, int depth) {
+  sink_one(width);
+  sink_one(depth + 1);
+  int *unused_ptr = nullptr;
+  (void)unused_ptr;
 }
 EOF
 out_w4t2="$("$BIN" --semantic "$TMP/wave4_t2.cpp")"
