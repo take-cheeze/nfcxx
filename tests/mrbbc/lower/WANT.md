@@ -37,7 +37,7 @@ def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or
 private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 visibility of a singleton method).
-sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
+sdef_send_cache and tenured_objects are CRuby's runs (the pinned mruby has no singleton_class).
 digest_sha256 and digest_program_defined are CRuby's run (the pinned mruby has no Digest and no require).
 scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
 visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
