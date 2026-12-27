@@ -1453,6 +1453,9 @@ SYSTEM_SAME = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
+# The refusals of a call whose callee takes external memory only, or an argument that holds pointers to such only.
+NOT_EXTERNAL = 'external-only call argument may name local storage'.freeze
+HOLDS_NOT_EXTERNAL = 'the argument holds a pointer that may name local storage'.freeze
 # Argument effects that write bytes through the pointer without reading them, over a counted extent (memcpy's destination).
 COUNTED_WRITES = %w[counted-init counted-write counted-write-str].freeze
 # Library functions whose `(unknown)` result is their first argument: the result has the provenance of that pointer.
@@ -2841,7 +2844,7 @@ class LocalLifetime
   attr_reader :ret_external, :ret_source
   # The argument whose reference member a store was refused for: only a constructor binds one, whose object is an init argument.
   attr_reader :bound_region
-  attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
+  attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used, :unset
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
     @probe = probe
@@ -3068,6 +3071,7 @@ class LocalLifetime
     @left_outside = {} # [argument region, offset] => whether every return seen left external memory there
     @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
     @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
+    @unset = [] # those where that is no pointer that this function put there, whatever the summary says it is: none, or one of a callee's making
     @held_used = {}
     @held_written = {}
     @byval_external = [] # [by-value slot, offset] of the pointers it holds on entry, external memory in a body checked without a summary
@@ -3701,6 +3705,7 @@ class LocalLifetime
       next unless values.empty? || values.any? { |p| !into_value?(p, name, at, exact) }
       diagnostic('contract-into-mismatch', dest)
       @into_mismatch << [dest, off] if @report && !@into_mismatch.include?([dest, off])
+      @unset << [dest, off] if @report && (values.empty? || values.include?(INIT_POINTER)) && !@unset.include?([dest, off])
     end
   end
 
@@ -7615,7 +7620,7 @@ class LocalLifetime
           # In a body checked against a summary, an argument region passed here names that argument, so summary
           # inference can make it external in turn (an allocator's deallocate passes its pointer to operator delete).
           region = origins.length == 1 && @regions.values.find { |r| r[:name] == storage(origins[0]) }
-          raise BorrowRefused, 'external-only call argument may name local storage' unless @summary && region
+          raise BorrowRefused, NOT_EXTERNAL unless @summary && region
           diagnostic('external-argument', region[:name])
         end
         check_memory_argument_abi(arg)
@@ -8201,7 +8206,7 @@ class LocalLifetime
         values && values.all? { |v| v == 'external' }
       end
     end
-    raise BorrowRefused, 'the argument holds a pointer that may name local storage' unless ok
+    raise BorrowRefused, HOLDS_NOT_EXTERNAL unless ok
   end
 
   # True when every origin in ORIGINS (the pointers of a call argument that names external or owned memory) is external.
@@ -9783,7 +9788,7 @@ class LocalLifetime
           cur = out
         end
       end
-      watch.found[h] = [@errors, @returned_sources, @into_mismatch, @rebound, @escapes] if watch
+      watch.found[h] = [@errors, @returned_sources, @into_mismatch, @rebound, @escapes, @unset] if watch
     end
     result = {}
     bfs.each { |id| result[id] = incoming.delete(id) if incoming.key?(id) }
@@ -10051,6 +10056,7 @@ class LocalLifetime
     @errors = []
     @returned_sources = []
     @into_mismatch = []
+    @unset = []
     @rebound = []
     @escapes = []
   end
@@ -10081,10 +10087,11 @@ class LocalLifetime
     watch_block
     # In the order of the pass that this stands for.
     incoming.each_key do |h|
-      errors, returned, mismatch, rebound, escapes = watch.found[h]
+      errors, returned, mismatch, rebound, escapes, unset = watch.found[h]
       @errors |= errors
       @returned_sources |= returned
       @into_mismatch |= mismatch
+      @unset |= unset
       @rebound |= rebound
       @escapes |= escapes
     end
@@ -10873,7 +10880,7 @@ end
 # What the search for a summary asks of a run that found errors. The passes of a search try some candidates again
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
-  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :closed, :refusal, :no_contract, :span_hint, :bound_region
+  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :unset, :closed, :refusal, :no_contract, :span_hint, :bound_region
 
   # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
   # where that was before there was one.
@@ -10888,6 +10895,7 @@ class FailedRun
     @ret_external = checker.ret_external
     @ret_source = checker.ret_source
     @into_mismatch = checker.into_mismatch
+    @unset = checker.unset
     @closed = closed
   end
 end
@@ -11035,6 +11043,9 @@ class SummaryInference
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
     @failed = {} # the text of a candidate => its FailedRun
+    @passed_on = {}
+    @unset = {}
+    @stuck = false
     @observed = {} # the text of a form => what observed_intos saw, nil where it was refused
     @whys = []
     @hopeless = nil
@@ -11369,6 +11380,7 @@ class SummaryInference
   # do. So such a function is searched without that choice first, the pointer members it reaches included.
   def search(f)
     @hopeless = nil
+    @passed_on = {} # the arguments that a run found passed on as external memory
     @outside = @holding = NOTHING_OUTSIDE
     return search_members(f) || (@assume_calls ? search_outside(f) : nil) unless f.any? { |x| bh(x) == 'infer-intact' }
     @no_external = true
@@ -11699,6 +11711,8 @@ class SummaryInference
       return no_type(ret)
     end
     returned = []
+    @unset = {}
+    @stuck = false
     # The signature's sources (declared_sources) are sources of every candidate: each one the candidate lacks is added
     # at the first place in that argument the result fits.
     declared = bh(ret) == 'ptr' ? declared_sources(f) : nil
@@ -12198,7 +12212,12 @@ class SummaryInference
   # no other is tried, and @unsummarized names that callee.
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
     @returns_external = false
-    return nil if @hopeless
+    return nil if @hopeless || @stuck
+    unless intos.empty? || @unset.empty?
+      # A run found that the body puts no pointer there, so none of the sources is what it puts there.
+      intos = intos.reject { |k, o, _j, _src| @unset[into_place(slots, k, o)] }
+      return nil if intos.empty?
+    end
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i| # without ['external'] below, see search
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
       if ty == 'void' && desc
@@ -12252,6 +12271,10 @@ class SummaryInference
     choices = choices.map { |c| c.reject { |m| m[0] == 'external' } } if @no_external
     return nil if choices.any?(&:empty?)
     index = Array.new(slots.length, 0)
+    # An argument that a run found passed on as external memory is that whatever the candidate says of the others.
+    @passed_on.each_key do |i|
+      index[i] = choices[i].index(['external']) || (return nil)
+    end
     open = false
     # The success conditions to try when an init argument is not written on every path ("Out-parameters written on
     # success"): a bool or integer result is a success value where it is nonzero (or, for an integer, zero), and the init
@@ -12366,12 +12389,16 @@ class SummaryInference
         @whys << e.message if @whys.length < 200
         @last_refusal = e.message if e.is_a?(BorrowRefused) && !(@no_external && @last_refusal && @last_refusal.include?('provenance'))
         i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (@holding.include?(k) || !@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
+        # A callee that takes external memory only is given something else. What the candidates say is returned or stored does not make
+        # that external: with a source named, the pointer is one into that source. Only another set of outside arguments does.
+        @stuck = true if i.nil? && !@no_external && (e.message == NOT_EXTERNAL || e.message == HOLDS_NOT_EXTERNAL)
         return nil unless i
         index[i] += 1
         next
       end
       @only_refused = false
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
+      checker.unset.each { |place| @unset[place] = true } unless @no_external
       # Whatever source the candidate names, the body returns external memory only.
       return nil if (@returns_external = sources.is_a?(Array) && !@no_external && @assume_calls && checker.ret_external && !checker.ret_source)
       if verified?(checker)
@@ -12428,7 +12455,9 @@ class SummaryInference
         @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
         return no_mode(e) unless i
         blamed << i unless blamed.include?(i)
-        external << i if kind == 'external-argument'
+        next unless kind == 'external-argument'
+        external << i
+        @passed_on[i] = true unless @no_external
       end
       return nil if blamed.empty? # no mode to change: the same candidate would be tried again
       # An argument passed on as external memory can only be external: no other choice removes that diagnostic. Its
