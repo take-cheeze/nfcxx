@@ -316,6 +316,7 @@
 (function "__sti___20_dyn_global_forms_cpp__Z1fi__prio150"
   (ret void)
   (params)
+  (static)
   (constructor 150)
   (eval (call void &"_ZN1AC1Ei" @"early" (const int 7)))
   (let %0 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZN1AD1Ev"))
@@ -325,6 +326,7 @@
 (function "__sti___20_dyn_global_forms_cpp__Z1fi"
   (ret void)
   (params)
+  (static)
   (constructor)
   (slot "tmp" int 4 4)
   (slot "tmp.1" unsigned_long 8 8)

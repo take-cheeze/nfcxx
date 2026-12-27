@@ -120,7 +120,7 @@ double mrbbc_crm_pow(double x, double y);
  * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
 /* MRBBC_GC_SETS: the pool keeps a live bit per cell and a set of the other objects (POOL_BITS): for the conservative scan,
  * and for the 4-byte header (MRBBC_NARROW_HDR), whose sweep finds the objects by them under either kind of roots. */
-#if MRBBC_GC_CONSERVATIVE || (defined(MRBBC_NARROW_HDR) && MRBBC_NARROW_HDR)
+#if (MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK) || (defined(MRBBC_NARROW_HDR) && MRBBC_NARROW_HDR)
 #define MRBBC_GC_SETS 1
 #else
 #define MRBBC_GC_SETS 0
@@ -151,6 +151,16 @@ double mrbbc_crm_pow(double x, double y);
 #define MRBBC_RC_FREEING 1
 #else
 #define MRBBC_RC_FREEING 0
+#endif
+/* GC_TENURE: a frozen object whose references are all tenured can never refer to a new object, so a collection need not trace
+ * it: it is left marked (see "Tenured objects" in mrbrt.c). For the walking pool's tracing collector. */
+#ifndef MRBBC_GC_TENURE
+#define MRBBC_GC_TENURE 1
+#endif
+#if MRBBC_GC_TENURE && MRBBC_GC_WALK && !MRBBC_RC_COUNTING && !MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK
+#define GC_TENURE 1
+#else
+#define GC_TENURE 0
 #endif
 #ifndef MRBBC_STABLE_LOOKUP
 #define MRBBC_STABLE_LOOKUP 0
@@ -225,7 +235,8 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
-  /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow); under MRBBC_RC: on the zero-count table */
+  /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow); under MRBBC_RC: on the zero-count table;
+   * with GC_TENURE: tenured (its mark bit stays set between collections) */
   uint8_t listed : 1;
   /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
   uint8_t weakd : 1;

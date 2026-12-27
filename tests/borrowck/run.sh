@@ -333,7 +333,7 @@ done
 
 # Objects that keep pointers (constructors that take a view by value, spans, optionals), and iterators around erase(it): the valid
 # programs build and run with no error, and each `// ERROR:` line of the others is reported.
-for src in kept erase element element_target optional; do
+for src in kept erase element element_target optional released outlived moved; do
   if $nfcxx -std=c++20 -fborrowck "$cases/${src}_ok.cpp" -o "$tmp/${src}_ok" 2>"$tmp/err" && "$tmp/${src}_ok"; then ok "${src}_ok.cpp: nothing reported"
   else bad "${src}_ok.cpp"; cat "$tmp/err"; fi
   if $nfcxx -std=c++20 -fborrowck -c "$cases/${src}_bad.cpp" -o "$tmp/$src.o" 2>"$tmp/err"; then bad "${src}_bad.cpp was built"; fi
@@ -341,6 +341,29 @@ for src in kept erase element element_target optional; do
     if grep -Fq -- "$want" "$tmp/err"; then ok "${src}_bad.cpp: $want"; else bad "${src}_bad.cpp: no $want"; fi
   done < <(sed -n 's,^// ERROR: ,,p' "$cases/${src}_bad.cpp")
 done
+
+# Helpers with inferred summaries (helpers.h): the valid callers are checked whole and run, each bug is reported at its line, and a
+# summary that cannot say what a helper needs leaves its callers partly checked.
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_ok.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && ! [ -s "$tmp/err" ] &&
+  $nfcxx "$tmp/helpers.o" "$cases/helpers_callee.cpp" -o "$tmp/helpers" && "$tmp/helpers"
+then ok "helpers_ok.cpp: checked whole, nothing reported"; else bad "helpers_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_bad.cpp" -o "$tmp/helpers.o" 2>"$tmp/err"; then bad "helpers_bad.cpp was built"; fi
+grep -E '^_Z[^ ]*: [a-z-]+: ' "$tmp/err" | sed -E 's/^(_Z[^:]*): ([a-z-]+): .*:([0-9]+)$/\1 \2 \3/' | sort >"$tmp/helpers.got"
+sed -n 's,^// ERROR: ,,p' "$cases/helpers_bad.cpp" | sort >"$tmp/helpers.want"
+if diff "$tmp/helpers.want" "$tmp/helpers.got"; then ok "helpers_bad.cpp: each error is reported at its place"; else bad "helpers_bad.cpp: other errors than the listed"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_partly.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && grep -q 'partly checked: 2 of ' "$tmp/err"
+then ok "helpers_partly.cpp: the callers stay partly checked"; else bad "helpers_partly.cpp"; cat "$tmp/err"; fi
+
+# The passes over a function (without loops, with nested ones, with a handler in one): each error at its line, in the order of the function.
+if $nfcxx -std=c++20 -fborrowck "$cases/passes_ok.cpp" -o "$tmp/passes" 2>"$tmp/err" && ! [ -s "$tmp/err" ] && "$tmp/passes"
+then ok "passes_ok.cpp: checked whole, nothing reported"; else bad "passes_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/passes_bad.cpp" -o "$tmp/passes.o" 2>"$tmp/err"; then bad "passes_bad.cpp was built"; fi
+grep -E '^_Z[^ ]*: [a-z-]+: ' "$tmp/err" | sed -E 's/^(_Z[^:]*): ([a-z-]+): .*:([0-9]+)$/\1 \2 \3/' >"$tmp/passes.got"
+sed -n 's,^// ERROR: ,,p' "$cases/passes_bad.cpp" >"$tmp/passes.want"
+if diff "$tmp/passes.want" "$tmp/passes.got"; then ok "passes_bad.cpp: each error is reported at its place"; else bad "passes_bad.cpp: other errors than the listed"; fi
+
+if $nfcxx -std=c++20 -fborrowck -c "$cases/own_library_functions.cpp" -o "$tmp/own.o" 2>"$tmp/err"
+then ok "own_library_functions.cpp: no error against a contract of the library"; else bad "own_library_functions.cpp"; cat "$tmp/err"; fi
 
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.
@@ -364,5 +387,31 @@ route "--freestanding" $nfcxx --backend=pathb --freestanding
 (ulimit -v 1500000; ruby scripts/pathb-borrowck.rb "$tmp/many.ir") >"$tmp/many.out" 2>&1 || true   # (it has no function: refused)
 if grep -q '^refused: no functions to analyze' "$tmp/many.out"
 then ok "a module of many forms is read in little memory by ruby"; else bad "the reader's memory"; tail -2 "$tmp/many.out" | cut -c1-200; fi
+
+# The search for a summary does not try every byte of a large object as what a result points to, once a run says that it is none of them
+# (tools/pathb-jit/jit.cpp took 50 s; this one runs into the limit, and is done in about a second).
+NFCXX_PATHB_BORROW=1 ruby scripts/pathb-dump.rb --ir "$cases/helpers_name_in_large_object.cpp" >"$tmp/large.ir" 2>"$tmp/err"
+if timeout 60 ruby scripts/pathb-borrowck.rb --assume-calls --lenient-init --heap-use --emitted-only --infer-loan-ends --infer-summaries \
+     $(printf -- "--effects %s " scripts/pathb-*.effects) "$tmp/large.ir" >"$tmp/large.out" 2>&1 &&
+   grep -q '^inferred: (call-effects "_Z7name_ofP5TablePv" (returns (ptr (const char)) (external))' "$tmp/large.out"
+then ok "helpers_name_in_large_object.cpp: the summary is found in time"; else bad "helpers_name_in_large_object.cpp"; tail -3 "$tmp/err" "$tmp/large.out" | cut -c1-200; fi
+
+# What one run of a function shows for every candidate is not tried again: an argument passed on where external memory is needed, a place
+# where no pointer is stored, a call that no result or stored pointer explains. The summaries are those of the whole search, and
+# copy_part, where the pointer is stored, keeps its source. The most runs each may take: they took 24, 27 and 3.
+NFCXX_PATHB_BORROW=1 ruby scripts/pathb-dump.rb --ir "$cases/helpers_passed_on.cpp" >"$tmp/passed.ir" 2>"$tmp/err"
+ruby tests/borrowck/search_runs.rb "$tmp/passed.ir" scripts/pathb-*.effects 2>"$tmp/passed.out" >/dev/null || true
+searched() { # NAME MOST SUMMARY-PART...
+  local name=$1 most=$2 line n; shift 2
+  line=$(grep "^$name " "$tmp/passed.out") || { bad "search of $name: no line"; tail -3 "$tmp/err" "$tmp/passed.out" | cut -c1-200; return; }
+  n=$(echo "$line" | cut -d' ' -f2)
+  for part in "$@"; do
+    case $line in *"$part"*) ;; *) bad "search of $name: no $part"; echo "$line" | cut -c1-400; return;; esac
+  done
+  if [ "$n" -le "$most" ]; then ok "search of $name: $n runs"; else bad "search of $name: $n runs, at most $most expected"; fi
+}
+searched _Z4takeB5cxx11P6HolderRK5NamedS3_ 17 '(returns void)' '(external (struct "Holder")) (read (struct "Named")) (read (struct "Named"))'
+searched _Z7replaceP5WholePKS_ 9 '(loaded 1 32 exact)' '(args (external (struct "Whole")) (read (struct "Whole")))'
+searched _Z9copy_partR4PartRKS_ 3 '(into 0 0 (loaded 1 0 exact))'
 
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

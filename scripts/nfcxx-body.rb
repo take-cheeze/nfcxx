@@ -869,6 +869,7 @@ module NfcxxBody
     debug = @argv.reverse.find { |x| x.match?(/\A-g(gdb)?[0-3]?\z/) }   # the last -g, as scripts/nfcxx-pathb.rb
     flags << "-g" if debug && !debug.end_with?("0")
     flags.concat(PathbOptions.flags(a("files") + openmp_options + frame_options) - flags)
+    flags.concat(PathbOptions.machine_flags(a("isa")) - flags)
     flags
   end
 

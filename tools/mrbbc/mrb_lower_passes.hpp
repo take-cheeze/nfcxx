@@ -5428,6 +5428,31 @@ bool case_eq_is_core(Shared &sh) {
   return ok;
 }
 
+// CASE_GUARD: where the program as a whole does not prove case_eq_is_core (a module with an ==, a name made at run time: any
+// large program), the runtime does: mrbbc_rt_case_eq is 0 while no method table gives one of those classes an == or an ===, and
+// each test in place is made only then; else the call. Not for a program that has such a def in one of the classes themselves,
+// whose guard would never pass. In module mode the call stays, as with CASE_LIT.
+bool case_eq_guarded(Shared &sh) {
+  if (!g_case_guard || g_module_mode || !g_rt_direct || g_no_ic || case_eq_is_core(sh)) return false;
+  if (sh.case_eq_guard >= 0) return sh.case_eq_guard != 0;
+  static const std::set<std::string> lits = {"Symbol", "String", "Integer", "NilClass", "TrueClass", "FalseClass"};
+  bool ok = true;
+  for (const auto &[body, mname] : sh.method_names) {
+    const auto lx = sh.lexical.find(body);
+    if ((mname == "==" || mname == "===") && lx != sh.lexical.end() && lits.count(lx->second) != 0) ok = false;
+  }
+  sh.case_eq_guard = ok ? 1 : 0;
+  return ok;
+}
+
+// The bool register of the guard: the core's == and === are in place.
+std::string case_guard(Ctx &c) {
+  const std::string f = c.fresh(), ok = c.fresh();
+  c.line("(let " + f + " int (load int @\"mrbbc_rt_case_eq\"))");
+  c.line("(let " + ok + " bool (eq int " + f + " (const int 0)))");
+  return ok;
+}
+
 // Whether the method `name` of the core classes `core` is the core's own. A closed-world rule, as CASE_LIT's: every def of the
 // name must be an instance method of a class body (not of a module, a singleton or a block, whose receivers the lowering does
 // not follow) other than those classes', and nothing may give the name another way (an alias, a native, a gem's Ruby,
@@ -5478,6 +5503,7 @@ struct CaseLitSite {
   std::string got;              // a String literal: mrbbc_case_str's answer
   long long value = 0;          // an Integer literal
   std::string done;             // the label past the ===
+  bool guard = false;           // CASE_GUARD: the test in place is made only where the guard passes
 };
 
 bool loadi_value(const mrb::Insn &in, long long &v);
@@ -5578,6 +5604,8 @@ std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::
 // At the === of an Integer or a String literal: the answer when the subject (R[a+1]) decides it, and a jump past the call.
 void emit_case_answer(Ctx &c, const CaseLitSite &site, const std::string &dst, const std::string &subject) {
   const std::string known = site.kind == kCaseStr ? c.fresh() : std::string(), r = c.fresh();
+  const bool guard = site.guard && site.kind != kCaseStr;  // (a String's is in site.got)
+  if (guard) c.line("(if " + case_guard(c) + " (then");
   if (site.kind == kCaseStr) {
     c.line("(let " + known + " bool (le.s int (const int 0) " + site.got + "))");
     c.line("(if " + known + " (then");
@@ -5590,6 +5618,7 @@ void emit_case_answer(Ctx &c, const CaseLitSite &site, const std::string &dst, c
   }
   case_give(c, r, dst, site.cmp);
   c.line("(goto " + site.done + ")))");
+  if (guard) c.line("))");
 }
 
 // EXACT_CORE_ARMS (bc2cpp exact_core_arms): push or << on a kTyArr receiver (an ARRAY literal, exactly Array in a closed

@@ -41,8 +41,12 @@ def pads(name, args):
         return 1, len(options(name, args, ["planes"]).get("planes", "r").split("+"))
     if name == "limitdiff":
         return 2 + switch(options(name, args, FILTERS[name][1]).get("reference", "0")), 1
+    if name == "guided":
+        return 1 + (options(name, args, FILTERS[name][1]).get("guidance", "off") in ("on", "1")), 1
+    if name == "scale2ref":
+        return 2, 2
     return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2}.get(name, 1), 1
+            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
@@ -116,12 +120,12 @@ def _rgb(f):
 def fill(f, rgba):
     """What drawutils makes of a colour, for each plane."""
     r, g, b = (v / 255 for v in rgba[:3])
-    if f.fmt in RGBS:
-        return [dict(zip("rgb", rgba))[c] for c in f.comps]
+    if "r" in f.comps:
+        return [dict(zip("rgba", rgba))[c] for c in f.comps]
     kr, kg, kb = .299, .587, .114
     y = kr * r + kg * g + kb * b
     yuv = y * 219 / 255 + 16 / 255, (b - y) / (2 * (1 - kb)) * 224 / 255 + 128 / 255, (r - y) / (2 * (1 - kr)) * 224 / 255 + 128 / 255
-    return [int(v * 255 + .5) for v in yuv[:len(f.sub)]]
+    return [*(int(v * 255 + .5) for v in yuv), rgba[3]][:len(f.sub)]
 
 
 # --- tables
@@ -983,14 +987,18 @@ def _selectivecolor(f, o):
         f.on(_rgb(f), "selectivecolor", adjust=adjust, relative=how)
 
 
+def chroma_key(rgb, o):
+    """The colour of chromakey and chromahold as U and V, of the full range."""
+    if switch(o.get("yuv", "0")):
+        return rgb[1:3]
+    return [(sum(round(k * 1024) * c for k, c in zip(ks, rgb)) + 511 >> 10) + 128 for ks in ((-.16874, -.33126, .5), (.5, -.41869, -.08131))]
+
+
 def _chromahold(f, o):
     if f.w % (1 << f.sub[1][0]) or f.h % (1 << f.sub[1][1]):
         raise ValueError("an odd size")  # ffmpeg leaves the last row or column of the chroma
     rgb = colour(o.get("color", "black"))
-    if switch(o.get("yuv", "0")):
-        cu, cv = rgb[1:3]
-    else:
-        cu, cv = ((sum(round(k * 1024) * c for k, c in zip(ks, rgb)) + 511 >> 10) + 128 for ks in ((-.16874, -.33126, .5), (.5, -.41869, -.08131)))
+    cu, cv = chroma_key(rgb, o)
     near, blend = (float(f32(_float(o, k, d, lo, 1))) for k, d, lo in (("similarity", .01, .00001), ("blend", 0, 0)))
     u, v = _pairs()
     diff = np.sqrt(((u - cu) ** 2 + (v - cv) ** 2) / (255. * 255. * 2.))

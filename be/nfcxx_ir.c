@@ -1388,6 +1388,44 @@ static a_variable_ptr ir_expr_reg_var(an_expr_node_ptr e)
   return NULL;
 }
 
+/* The variables of the unit with external linkage, by symbol. Two entities can be one object: `extern "C" { extern int x; }` in
+   two namespaces, or a declaration with the asm label of another name. The entry is the definition, if the unit has it, or the
+   first declaration, and every reference goes to it (a second name would be made unique with a .N, which no object has). */
+static ir_tab ir_ext_vars;
+static int ir_var_is_decl(a_variable_ptr var)
+{
+  an_init_kind kind;
+  an_initializer_ptr ini;
+  if (var->storage_class != sc_extern || (var->is_gnu_alias && var->aliased_variable != NULL)) return 0;
+  get_variable_initializer(var, NULL, &kind, &ini);
+  return kind == (an_init_kind)initk_none;
+}
+
+static a_variable_ptr ir_var_object(a_variable_ptr var)
+{
+  const char *sym = ir_var_sym(var);
+  a_variable_ptr first;
+  ir_ent *en;
+  if (var->storage_class == sc_static || sym == NULL || sym[0] == '\0' || ir_var_is_reg(var)) return var;
+  if ((en = ir_raw_used(&ir_ext_vars, sym)) == NULL) {
+    en = ir_tab_push(&ir_ext_vars);
+    en->key = var;
+    en->raw = ir_dup(sym);
+    en->op = NULL;
+    return var;
+  }
+  first = (a_variable_ptr)en->key;
+  if (first == var) return var;
+  if (ir_var_is_decl(first) && !ir_var_is_decl(var) && ir_tab_find(&ir_mod, first) == NULL) {
+    if (first->is_weak) var->is_weak = TRUE;
+    en->key = var;
+    return var;
+  }
+  if (!ir_var_is_decl(var)) return var;
+  if (var->is_weak) first->is_weak = TRUE;
+  return first;
+}
+
 /* Static object (global, static local, or string data) operand; the module entry is printed on first use. */
 static int ir_force_weak; /* ir_global_print: the declaration being printed is the target of a weakref */
 static const char *ir_global_op(a_variable_ptr var)
@@ -1402,6 +1440,7 @@ static const char *ir_global_op(a_variable_ptr var)
     ir_force_weak = 0;
     return op;
   }
+  var = ir_var_object(var);
   fresh = ir_tab_find(&ir_mod, var) == NULL;
   op = ir_tab_get(&ir_mod, var, ir_name_or(ir_var_sym(var), "tmp"), "@");
   if (fresh) ir_global_print(var, op + 1);
@@ -2067,7 +2106,9 @@ static void ir_fact_block_vars(a_statement_ptr blk, int d)
    the block, a case label, would skip), and (scope-end OP) where its block ends, or at a return. The facts are printed marked, as
    \006OP\002FACT\002, and ir_cl_write keeps them at the end of the function only where they are safe (see there). A jump (break,
    continue, goto) leaves the temporary open, like a lazily opened local: its scope end is the block's, so a pointer kept past
-   the jump is not reported. */
+   the jump is not reported.
+   With the borrow facts the storage of temporaries has facts of its own (ir_tmp_write), and only the end of the block is noted here,
+   for a temporary of any aggregate type, as \010OP\002(block-end "NAME")\002: ir_tmp_write keeps those of compound literals. */
 typedef struct ir_cl_frame {
   a_scope_ptr scope;
   struct ir_cl_frame *prev;
@@ -2087,6 +2128,7 @@ static int ir_cl_candidate(a_variable_ptr var)
 {
   a_type_ptr t = skip_typerefs(var->type);
   int is_array = t->kind == tk_array;
+  if (ir_borrow) return var->lowering_generated && var->source_corresp.name == NULL && ir_fact_var(var) && ir_is_aggregate(var->type);
   if (!var->lowering_generated || !ir_fact_var(var) || var->source_corresp.name != NULL || ir_is_ref_type(var->type)) return 0;
   while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
   if (t->kind == tk_struct || t->kind == tk_union || t->kind == tk_class) {
@@ -2102,7 +2144,7 @@ static int ir_cl_candidate(a_variable_ptr var)
 static a_scope_ptr ir_cl_enter(a_scope_ptr scope)
 {
   ir_cl_frame *f;
-  if (!ir_scopes || ir_borrow || scope == NULL) return NULL;
+  if ((!ir_scopes && !ir_borrow) || scope == NULL) return NULL;
   f = (ir_cl_frame *)malloc(sizeof *f);
   if (f == NULL) abort();
   f->scope = scope;
@@ -2113,6 +2155,10 @@ static a_scope_ptr ir_cl_enter(a_scope_ptr scope)
 
 static void ir_cl_end_line(int d, ir_cl_rec *r)
 {
+  if (ir_borrow) {
+    ir_line(d, ir_fmt("\010%s\002(block-end %s)\002", r->op, r->op + 1));
+    return;
+  }
   ir_line(d, ir_fmt("\006%s\002(scope-end %s)\002", r->op, r->op));
 }
 
@@ -2139,6 +2185,7 @@ static void ir_cl_leave(a_scope_ptr scope, int d, int emit)
 static void ir_cl_end_all(int d)
 {
   ir_cl_rec *r;
+  if (ir_borrow) return;
   for (r = ir_cl_recs; r != NULL; r = r->next)
     if (r->open) ir_cl_end_line(d, r);
 }
@@ -2149,7 +2196,7 @@ static void ir_cl_use(a_variable_ptr var, const char *op)
   ir_cl_rec *r;
   ir_cl_frame *f;
   a_variable_ptr v;
-  if (!ir_scopes || ir_borrow) return;
+  if (!ir_scopes && !ir_borrow) return;
   for (r = ir_cl_recs; r != NULL; r = r->next)
     if (r->var == var) return;
   r = (ir_cl_rec *)malloc(sizeof *r);
@@ -2169,7 +2216,7 @@ static void ir_cl_use(a_variable_ptr var, const char *op)
       }
   if (r->scope == NULL) return;
   r->open = 1;
-  ir_line(ir_depth, ir_fmt("\006%s\002(decl %s temp)\002", op, op));
+  if (!ir_borrow) ir_line(ir_depth, ir_fmt("\006%s\002(decl %s temp)\002", op, op));
 }
 
 /* Forget the locals of the function (at its end). */
@@ -2473,6 +2520,7 @@ typedef struct ir_tmp_use {
   char *ref; /* the local reference that is bound to it (ir_tmp_extend), or NULL */
   int zeroed; /* its declaration zeroes it before its full expression (ir_tmp_zeroed) */
   int loop;   /* the loop that this is in (ir_loop_cur) */
+  int literal; /* a compound literal whose address is stored (ir_tmp_bind): it lives as long as its block */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
@@ -2489,6 +2537,7 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   u->ref = NULL;
   u->zeroed = 0;
   u->loop = 0;
+  u->literal = 0;
   u->next = NULL;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
@@ -2695,6 +2744,15 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   return val;
 }
 
+/* Whether the temporary in slot OP is an array. */
+static int ir_cl_is_array(const char *op)
+{
+  ir_cl_rec *r;
+  for (r = ir_cl_recs; r != NULL; r = r->next)
+    if (strcmp(r->op, op) == 0) return skip_typerefs(r->var->type)->kind == tk_array;
+  return 0;
+}
+
 /* Bind the temporary that VALUE names to the scope of DEST, if DEST extends it. */
 static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *value, const char *dest, unsigned long long off, int literal, int ilist)
 {
@@ -2702,6 +2760,7 @@ static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *valu
   ir_tmp_use *val = ir_tmp_named(data, len, p, value, &literal);
   int bound;
   if (val == NULL || val->uses != 1 || val->ref != NULL) return;
+  if (literal && !ilist) val->literal = 1;
   bound = (literal || ilist) && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
   for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
   if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
@@ -2745,6 +2804,17 @@ static void ir_tmp_extend(const char *data, size_t len)
     if (vb <= p + 1) continue;
     db = vb - 1;
     while (db > p && data[db - 1] != ' ') db--;
+    if (!ilist && (data[db] == '@' || data[db] == '%')) {
+      /* a compound literal's address in a global, a member or behind a pointer (`s.p = (int[]){n, 2};`): it lives on in its block, but
+         no declaration in this function says for how long, so the storage ends with the function, and the literal with its block. */
+      int whole = 1;
+      ir_tmp_use *val = ir_tmp_named(data, len, p, ir_fmt("%.*s", (int)(eol - vb), data + vb), &whole);
+      if (val != NULL && whole && val->uses == 1 && val->ref == NULL && ir_cl_is_array(val->op)) {
+        val->uses = -1;
+        val->literal = 1;
+        continue;
+      }
+    }
     if (data[db] != '$' && data[db] != '%') continue;
     dest = ir_fmt("%.*s", (int)(vb - 1 - db), data + db);
     value = ir_fmt("%.*s", (int)(eol - vb), data + vb);
@@ -2856,7 +2926,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       }
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
+      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
                  strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
                  ir_line_mentions(data, p, eol, op)) {
         if (n == cap) {
@@ -2906,6 +2976,19 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       while (end < eol && data[end] != '\002') end++;
       u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
       if (u->uses == 1 && !(u->ref != NULL && data[fact + 2] == 's')) { /* (an extended one's (scope-end) is the reference's) */
+        fputc('\n', out);
+        fwrite(data + i, 1, p - i, out);
+        fwrite(data + fact + 1, 1, end - fact - 1, out);
+      }
+      rest = end + 1;
+    } else if (p < eol && data[p] == '\010') { /* the end of a temporary's block (ir_cl_end_line) */
+      size_t op = p + 1, fact, end;
+      fact = op;
+      while (fact < eol && data[fact] != '\002') fact++;
+      end = fact + 1;
+      while (end < eol && data[end] != '\002') end++;
+      u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
+      if (u->uses != 0 && u->literal) {
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -3411,7 +3494,7 @@ static ir_val ir_stmt_expr(an_expr_node_ptr e)
   /* A class value is a place, the block's local itself (`({ P q; q; })`), which is copied after this: for the borrow checker the
      block's locals then end with the enclosing block. */
   if (!ir_borrow || v.s == NULL || !ir_is_aggregate(e->type)) ir_fact_close_to(mark, d, !ir_ends_in_return(blk));
-  ir_cl_leave(cl_scope, d, !ir_ends_in_return(blk));
+  ir_cl_leave(cl_scope, d, !ir_borrow && !ir_ends_in_return(blk));
   ir_depth = d;
   if (v.s == NULL && !ir_is_void(e->type)) return ir_gap(e->type, "statement-expression-value", 2, (int)enk_statement);
   return v;
@@ -3476,17 +3559,26 @@ static int ir_label_id(void *lbl)
 }
 
 /* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
-   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type of another size than theirs and _Float16's. */
 static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
 {
   unsigned long long size, exp, quiet;
   if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
   size = ir_size_of(t);
-  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  if (size != ir_size_of(c->type) || (size != 2 && size != 4 && size != 8)) return NULL;
   *bits = 0;
   memcpy(bits, c->variant.float_value.bytes, (size_t)size);
   exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
   quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if (size == 2) {
+    if (ir_is_bf16(t)) {   /* (the front end keeps it as a float) */
+      memcpy(bits, c->variant.float_value.bytes, 4);
+      *bits >>= 16;
+    }
+    exp = ir_is_bf16(t) ? 0x7f80 : 0x7c00;
+    quiet = ir_is_bf16(t) ? 0x7fc0 : 0x7e00;
+    return (*bits & exp) != exp || (*bits & 0x7fff) == exp || *bits == quiet ? NULL : "unsigned_short";
+  }
   if ((*bits & exp) != exp) return NULL;
   if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
   return size == 8 ? "unsigned_long" : "unsigned_int";
@@ -11241,6 +11333,10 @@ static void ir_function(a_routine_ptr rout)
   /* A local entity (a member of a class, or a lambda's operator(), defined in a function) has the linkage of that function:
      EDG gives it internal storage class, which it does not have. It is weak below, as a copy of an inline function. */
   if (rout->storage_class == sc_static && !ir_is_local_entity(rout)) fputs("\n  (static)", nf_out);
+  /* The routine that runs the unit's initializers is the unit's own, as gcc's _GLOBAL__sub_I_NAME is: its name holds the file's,
+     and two objects of one program can be made of files of one name. */
+  else if (rout->source_corresp.name != NULL && strncmp(rout->source_corresp.name, IL_LOWERING_INIT_ROUTINE_PREFIX, strlen(IL_LOWERING_INIT_ROUTINE_PREFIX)) == 0)
+    fputs("\n  (static)", nf_out);
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
@@ -11577,6 +11673,10 @@ static void ir_print_module(void)
   ir_buf_open(&ir_out_data);
   ir_buf_open_file(&ir_out_funcs);
   ir_mod.n = 0;
+  ir_ext_vars.n = 0;
+  for (var = scope->variables; var != NULL; var = var->next) {
+    if (!var->is_weakref && !ignore_variable_in_back_end(var) && !is_template_dependent_type(var->type)) (void)ir_var_object(var);
+  }
   ir_omp_module();
 
   /* A weakref variable first: its target is then printed as the weak declaration the weakref makes it. */

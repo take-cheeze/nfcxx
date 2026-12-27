@@ -227,7 +227,10 @@ def spare_child(ssa_fn_cache, ssa_helper = nil, ssa_flags = nil)
   drop_spare
   requests, send = IO.pipe
   answers, answer = IO.pipe
+  # (a link may have been announced already. Its copy of the base is waited for, so that the child knows what to close.)
+  link = $relinking&.value
   pid = fork do
+    link&.forget
     send.close
     answers.close
     $stdin.reopen(File::NULL, "r")

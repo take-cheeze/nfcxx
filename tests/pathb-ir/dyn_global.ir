@@ -242,6 +242,7 @@
 (function "__sti___14_dyn_global_cpp_fin"
   (ret void)
   (params)
+  (static)
   (constructor)
   (slot "eh.exc" (ptr void) 8 8)
   (slot "eh.sel" long 8 8)

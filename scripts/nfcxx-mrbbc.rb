@@ -168,7 +168,7 @@ module NfcxxMrbbc
                         pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
                         driver-options response-file pathb-c-emit].map do |name|
     Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
-               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 1536 : nil)
+               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 384 : nil)
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
@@ -188,7 +188,7 @@ module NfcxxMrbbc
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
-    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-main.rb], stale: [], status: true,
+    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true),
   ].freeze
 

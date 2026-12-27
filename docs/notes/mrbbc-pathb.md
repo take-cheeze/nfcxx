@@ -5028,6 +5028,14 @@ Nanoseconds for one `case` of five `when`s (a loop over an Array, 2 to 5 million
 | Symbols | 86 | 10 | 35 |
 | Strings | 76 | 21 | 55 |
 
+**CASE_GUARD.** In a large program that proof always fails somewhere (one module with an `==`, one name made at run time), so there the runtime
+tells: `mrbbc_rt_case_eq` is 0 while no method table gives a literal's class an `==` or an `===`. Any change of the tables that could (a def
+of a name that starts with `=`, a prepend, a removal) sets it to 1, and the next lookup that misses its cell asks the
+tables again (`case_eq_settle`: 0, or 2 for a program with its own). The lowering puts the same tests in place behind a load of the flag,
+and the call after them for the other values. It is off in module mode, without the inline caches, with `--no-case-guard`, and in a program
+with a visible def in one of the literals' classes, whose guard would never pass. In Discourse's pages 59% of the sends that ended in a
+builtin were such an `===`. `lower/case_guard.rb` redefines `===` in the middle of a program.
+
 `lower/case_literal.rb` has the values, `case_literal_*_eqq.rb` the programs with an `===` of their own, and `lower/run.sh` checks
 that the call is gone in the one and there in the other. A module that is prepended to a core class is not looked up for a
 builtin receiver, before this rule or with it (`prepend` in `Symbol` of a module with `===`).
@@ -5931,6 +5939,11 @@ a program whose C is too large for an optimizing compiler to take whole. The cac
 functions have files of their own (`--big-bytes`, `--big-cc` for another command). `tests/bc2cpp/mrbbc_c_stream.rb` checks that
 the result prints what the whole-module C does.
 
+**Incremental builds.** A file is named after its first function, and where it ends depends on the function there alone (its name's
+hash against its size), so a change to the program leaves the files of its unchanged parts as they were. With `--cc="ccache cc ..."`,
+the same `DIR` (emptied) each time, the unchanged ones come from the cache. A lowering rule that changes 1% of the functions still
+changes many files; a method added or removed renumbers the methods after it, which changes most of them.
+
 ### WebAssembly
 
 The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled
@@ -5987,6 +6000,17 @@ operand. Its choices:
   variables; it compiles with `-std=c99 -Wall -Wextra -Werror` at `-O1`, `-O2` and `-Os` with GCC (host, armhf and
   arm-none-eabi).
 
+### Outlining the Thumb-2 assembly
+
+GCC has no outliner for Arm, so `scripts/thumb-outline.rb` rewrites the assembly it writes (`gcc -S`, then the script, then
+`gcc -c`). It moves instruction sequences that repeat within one file into local functions, found with a suffix array and its
+LCP intervals (the structure of llvm/llvm-project#256553). A sequence that leaves the function is reached with `b.w`. Any
+other is reached with `bl`, only where a liveness pass shows lr dead, and never if it moves sp; a call may end it and
+becomes a jump. An IT block, a branch, a label, a literal, a use of lr or pc, inline asm or a directive ends a sequence.
+`MRBBC_THUMB_OUTLINE=1` makes the cortex-m4 leg of `tests/mrbbc/lower/run.sh` compile the program and the trimmed runtime
+through it; `ruby tests/thumb-outline/test.rb` tests what it moves and what it leaves. It is off by default. Each call to an
+outlined sequence costs two branches at run time.
+
 ### Running the suite through C
 
 `tests/mrbbc/lower/run.sh` takes:
@@ -6023,7 +6047,8 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
   `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
   fibers needs the same from its core's `_sbrk`.
-- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
+- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target (live + 64 MiB once
+  more than 32 MiB is live, `GC_GROWTH_FULL`),
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
   (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`, and at most `-DMRBBC_GC_MAX_THRESHOLD=bytes`, unset by default); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
@@ -6035,12 +6060,32 @@ by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in. RA
 the 192 KiB after the static data and the 24 KiB main stack,
 shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRBBC_FIBER_STACK`).
 
+### Tenured objects
+
+With the tracing collector on the walking pool (precise roots, no counts, no MMTk) a frozen object can be left out of later collections
+(`GC_TENURE`; `-DMRBBC_GC_TENURE=0` turns it off). A frozen Array or plain object whose references are all to such objects, or to
+immediates, can never refer to a new object. The sweep leaves its mark bit set (`listed`), so the next collection neither goes through it nor
+frees it. A program that reads a large file into frozen trees pays for them once.
+
+- Dead ones are freed by a full collection: `GC.start`, any other collection that the threshold did not ask for, and the threshold's own
+  once the tenured bytes are twice the live bytes of the last full one.
+- The runtime itself stores in frozen objects (the singleton class in its owner, a hidden variable). **Every such store says
+  `GC_REMEMBER(o)` first**, which makes the object an ordinary one and a root until the next full collection. A new place that stores a
+  reference in an object that may be frozen must do the same.
+- Not tenured: an object with singleton methods or variables past its slots, an Array of packed doubles, an unboxed Float, a Hash.
+- The tenured bytes earn half the garbage of others before the next collection, as they are swept over but not traced.
+
+The sweep also makes the free lists again in the order of the addresses, and a chunk without an object left can be cut for cells of any size
+(`pool_empty`) instead of staying with the size that it had. The 2 MiB blocks come in runs of up to 64 MiB as the pool grows: one at a time,
+aligned, they took twice their size of the heap. `tests/mrbbc/runtime/gc_test.c` (`frozen_trees`) and `tests/mrbbc/lower/tenured_objects.rb` are the tests.
+
 ### The method table of a large program
 
 Measured on Discourse's pages (32 pages, repeated in one process), where the call sites' own cells do not reach: a request looks up
 tens of thousands of pairs of a class and a name, misses included.
 
-- `meth_cache` has two places for each hash (`meth_cache_second`). What an entry is keyed by is the class for `find_chain_hit`, the
+- `meth_cache` has two places for each hash (`meth_cache_second`), and both belong to one slot (`METH_SLOT`): while the two were each
+  other's second place, two lookups with the two as their slots drove each other out at every call. What an entry is keyed by is the class for `find_chain_hit`, the
   address of its `sdefs` for `find_sdef_cached`, of its `defs` for `find_own_cached`, and one byte into the singleton of an extended
   object for `find_ext_cached`; `off` says how far that is into the class.
 - An entry holds while its name's epoch does (`METH_CACHE_EPOCH`). A collection used to end them all, as it may free a class; on a
@@ -6049,8 +6094,44 @@ tens of thousands of pairs of a class and a name, misses included.
 - `obj.extend(Mod)` changes no lookup kept by a class. A cell that keeps a class tests each object for a singleton (`obj_ext`,
   `obj_sdefs`), and one that keeps the object itself has set `MObj.kept`, so only the first extend of such an object moves
   `meth_epoch`.
+- `super_cache` keeps where a `super` goes on (`super_def`) by the class of self, the owner, the kind and the name, for one
+  `meth_epoch`: the walk lists all of self's ancestors. An object with singleton methods or modules of its own is not kept.
+- `site_answers` (SITE_ANSWERS) has what the send cells were last filled with, by the receiver's class (a class value: itself), the name, the
+  finder and the count of arguments, for one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that
+  any caller and any receiver of the class gets are in it: a fast cell (public or a self call, no alias or `define_method` body), or a miss.
+  A value of a core class keeps the program's method in its cell as a plain object does, except under a builtin's name: while an alias of
+  the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), and nothing found then is kept.
+- `core_rows` is the index of `mrbbc_core_methods`' lines by class name; a class of the program, which has no line, read them all.
+- A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
+  and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.
 - `super_key` keeps the text of `__super__NAME`, the prelude's methods, so that a lookup of one has the same address each time.
 - The compiled patterns (`rx_cache`) are counted by the Regexps that have them; a full table gives up those with none.
+
+### The conservative collector's pool on a 64-bit host
+
+`POOL_RUNS` (`mrbrt.c`): with the live bits (`MRBBC_GC_BITS`), 16-byte granules and no counting, the pool has no free list per size to be
+sorted back after a sweep. The sweep goes over each chunk's bits once, frees the dead objects' buffers and turns the gaps between the
+live objects into runs: one of `POOL_SMALL` bytes or more goes on `pool_runs`, a shorter one on the list of its length. An allocation
+cuts from the current run (`pool_next` to `pool_end`) and sets its bit in the chunk that `pool_base` and `pool_used` name, without a search
+for the chunk. Empty chunks are kept up to the bytes that this collection leaves alive, and the rest go back to `malloc`.
+`-DPOOL_RUNS=0` gives the lists again. On Discourse's pages a collection takes about 300 ms with it against 470.
+
+The mark phase finds the chunk of an address in `pool_map` (made for each collection) instead of a binary search, and `mark_ahead` holds
+the last `MARK_AHEAD` references while the headers they name are fetched from memory. Marking Discourse's 130 MB takes about 90 ms with
+the two against 130.
+
+**Maps beside the cells.** Each chunk has four bitmaps after its cells: used, marked, owns a buffer, and covered by a longer cell. The mark
+bit is in the map, so an object that is marked already is not read again, and the sweep reads the maps alone: it touches only the dead
+objects that own a buffer (`sweep_owner`, 32 at a time, with their headers fetched ahead). Every path that gives an object a buffer must
+set its owns bit (`gc_grow`, `gc_list_object`, or a kind in `POOL_KIND_OWNS`); `-DMRBBC_GC_OWNS_CHECK` aborts on a dead object that owns a
+buffer nobody listed. On Discourse's pages the sweep went from about 100 ms to about 50.
+
+A Hash keeps its keys and values in one buffer, and one that is made with room for up to `HASH_INLINE_MAX` (8) pairs has them in its own cell
+(`hash_room`), so a small Hash owns no buffer. `pattern_regexp` keeps the Regexps of the last short String patterns (`lit_regexps`).
+
+A closure (`Clo`) is as long as its nesting depth needs (`clo_bytes`): the frames it can reach, `nd` of them and their owners, stand
+after the fields every closure has, and only a Method or an UnboundMethod has the fields from `mname` on. Read a frame through
+`clo_disp`, and none past `nd`.
 
 ### libm on the Wio
 

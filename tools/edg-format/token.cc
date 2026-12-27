@@ -212,6 +212,25 @@ static void scan_gap(const std::string &src, const std::vector<size_t> &line_sta
 static size_t find_token_end(const std::string &src, size_t start,
                              const std::string &tok_text, EdgRawTokKind kind) {
   if (start >= src.size()) return src.size();
+  /* A raw string ends at its `)delim"`, which the source says reliably; the
+     token text EDG returns for a multi-line one does not match the file. */
+  /* Not keyed on the token kind: a suffixed literal has another one. */
+  {
+    size_t q = start;
+    while (q < src.size() && (src[q] == 'u' || src[q] == 'U' || src[q] == 'L' || src[q] == '8')) q++;
+    if (q + 1 < src.size() && src[q] == 'R' && src[q + 1] == '"') {
+      const size_t paren = src.find('(', q + 2);
+      if (paren != std::string::npos) {
+        const std::string close = ")" + src.substr(q + 2, paren - q - 2) + "\"";
+        size_t end = src.find(close, paren + 1);
+        if (end != std::string::npos) {
+          end += close.size();
+          while (end < src.size() && (isalnum((unsigned char)src[end]) || src[end] == '_')) end++;
+          return end;
+        }
+      }
+    }
+  }
   /* Fast path: exact match at `start`. */
   if (start + tok_text.size() <= src.size() &&
       src.compare(start, tok_text.size(), tok_text) == 0) {

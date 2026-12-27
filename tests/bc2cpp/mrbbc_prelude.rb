@@ -7,6 +7,9 @@
 #   bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb [NAME...]
 #
 # With names, only those programs. MRBBC_PRELUDE_JOBS: how many run at a time (the processors' number by default).
+# The programs are emitted by the native build of scripts/pathb-qbe-emit.rb where there is a fresh one
+# (scripts/setup-mrbbc-scripts.rb): under Ruby that step is most of the time of the test's hundreds of builds.
+# MRBBC_PRELUDE_NATIVE=1: it is an error when there is none.
 require 'etc'
 require 'open3'
 require 'rbconfig'
@@ -15,6 +18,9 @@ require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 ROOT = File.expand_path('../..', __dir__)
 PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/closed_world_prelude.rb')
+
+EMITTER = ScriptWorldMrbbcBuild.native_emitter
+abort 'no fresh native build of scripts/pathb-qbe-emit.rb' if ENV['MRBBC_PRELUDE_NATIVE'] == '1' && EMITTER.nil?
 
 # The number of checks of a program, or an exception that says what differs
 def check(program, dir)
@@ -27,7 +33,7 @@ def check(program, dir)
   with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(PRELUDE), file) }
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
-    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value) unless File.exist?(exe)
+    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER) unless File.exist?(exe)
     out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size

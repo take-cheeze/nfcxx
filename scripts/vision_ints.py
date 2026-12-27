@@ -3,15 +3,20 @@
 A Val is an image [1, 1, H, W] of int32 whose least and greatest value are known, so that a sum that could leave int32 and
 a cast that could cut a value are errors here and not wrong pixels. scripts/vision_resize.py (OpenCV) and
 scripts/vision_swscale.py (ffmpeg) write their functions with it; scripts/vision_onnx.py makes nodes and models of them.
+A Val may also be of int64 (Ints.long), and a Real is an image of float32 or double.
 Nothing here is proved, unlike lean/Vision: tests/lean-pathb/vision/front.py compares it with OpenCV and ffmpeg.
 """
+import math
+
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
 
 class Val:
-    def __init__(self, h, w, lo=0, hi=255, u8=None, i32=None):
-        self.h, self.w, self.lo, self.hi, self.u8, self.i32 = h, w, int(lo), int(hi), u8, i32
+    """i32: its int32 value's name, or if it is long, the int64 one's."""
+
+    def __init__(self, h, w, lo=0, hi=255, u8=None, i32=None, long=False):
+        self.h, self.w, self.lo, self.hi, self.u8, self.i32, self.long = h, w, int(lo), int(hi), u8, i32, long
 
     @property
     def size(self):
@@ -82,28 +87,52 @@ class Ints:
             v.u8 = self.op("Cast", v.i32, to=TensorProto.UINT8)
         return v.u8
 
-    def _new(self, like, lo, hi, op, *ins):
-        if lo < -2 ** 31 or hi >= 2 ** 31:
+    def long(self, v):
+        """The same in int64: what is made of it may leave int32."""
+        return v if v.long else Val(v.h, v.w, v.lo, v.hi, i32=self.op("Cast", self.int(v), to=TensorProto.INT64), long=True)
+
+    def short(self, v):
+        if not v.long:
+            return v
+        assert v.lo >= -2 ** 31 and v.hi < 2 ** 31, (v.lo, v.hi)
+        return Val(v.h, v.w, v.lo, v.hi, i32=self.op("Cast", v.i32, to=TensorProto.INT32))
+
+    def _new(self, like, lo, hi, op, *ins, long=False):
+        """ins: names, or images and numbers, which are brought to one type."""
+        if any(not isinstance(i, str) for i in ins):
+            long = any(isinstance(i, Val) and i.long for i in ins)
+            ins = [i if isinstance(i, str) else self.int(self.long(i) if long else i) if isinstance(i, Val) else
+                   self.const(i, np.int64 if long else np.int32) for i in ins]
+        if lo < -2 ** (63 if long else 31) or hi >= 2 ** (63 if long else 31):
             raise OverflowError(f"{op} has the range {lo}..{hi}")
-        return Val(like.h, like.w, lo, hi, i32=self.op(op, *ins))
+        return Val(like.h, like.w, lo, hi, i32=self.op(op, *ins), long=long)
 
     def add(self, a, b):
         if not isinstance(b, Val):
-            return a if b == 0 else self._new(a, a.lo + b, a.hi + b, "Add", self.int(a), self.const(b))
+            return a if b == 0 else self._new(a, a.lo + b, a.hi + b, "Add", a, b)
         if a.size != b.size:
             raise ValueError(f"planes of {a.size} and {b.size}")
-        return self._new(a, a.lo + b.lo, a.hi + b.hi, "Add", self.int(a), self.int(b))
+        return self._new(a, a.lo + b.lo, a.hi + b.hi, "Add", a, b)
 
     def sub(self, a, b):
-        return self._new(a, a.lo - b.hi, a.hi - b.lo, "Sub", self.int(a), self.int(b))
+        return self._new(a, a.lo - b.hi, a.hi - b.lo, "Sub", a, b)
+
+    def cumsum(self, a, axis, before=False):
+        """The running sum along the rows (axis 3) or down the columns (2). before: of the places before a pixel, not with it."""
+        n = a.size[axis - 2]
+        lo, hi = min(a.lo, 0) * n, max(a.hi, 0) * n
+        if a.long or lo < -2 ** 31 or hi >= 2 ** 31:
+            raise OverflowError(f"CumSum has the range {lo}..{hi}")
+        got = self.op("CumSum", self.int(a), self.const(axis, np.int64), exclusive=int(before))
+        return Val(a.h, a.w, lo, hi, i32=got)
 
     def mul(self, a, k):
         if isinstance(k, Val):
             ends = [x * y for x in (a.lo, a.hi) for y in (k.lo, k.hi)]
-            return self._new(a, min(ends), max(ends), "Mul", self.int(a), self.int(k))
+            return self._new(a, min(ends), max(ends), "Mul", a, k)
         if k == 1:
             return a
-        return self._new(a, min(a.lo * k, a.hi * k), max(a.lo * k, a.hi * k), "Mul", self.int(a), self.const(k))
+        return self._new(a, min(a.lo * k, a.hi * k), max(a.lo * k, a.hi * k), "Mul", a, k)
 
     def sum(self, terms, plus=0):
         """The sum of weight * image over (image, weight), and a number."""
@@ -114,7 +143,7 @@ class Ints:
                 s = t if s is None else self.add(s, t)
         if s is None:
             v = terms[0][0]
-            s = self._new(v, 0, 0, "Mul", self.int(v), self.const(0))
+            s = self._new(v, 0, 0, "Mul", v, 0)
         return self.add(s, plus)
 
     def div(self, a, k):
@@ -123,35 +152,41 @@ class Ints:
             return a
         up = -(a.lo // k) if a.lo < 0 else 0
         a = self.add(a, up * k)
-        return self.add(self._new(a, a.lo // k, a.hi // k, "Div", self.int(a), self.const(k)), -up)
+        return self.add(self._new(a, a.lo // k, a.hi // k, "Div", a, k), -up)
 
     def shr(self, a, s):
         return self.div(a, 1 << s)
 
     def clamp(self, a, lo=0, hi=255):
         if a.hi > hi:
-            a = self._new(a, min(a.lo, hi), hi, "Min", self.int(a), self.const(hi))
+            a = self._new(a, min(a.lo, hi), hi, "Min", a, hi)
         if a.lo < lo:
-            a = self._new(a, lo, max(a.hi, lo), "Max", self.int(a), self.const(lo))
+            a = self._new(a, lo, max(a.hi, lo), "Max", a, lo)
         return a
 
     def max(self, a, b):
-        return self._new(a, max(a.lo, b.lo), max(a.hi, b.hi), "Max", self.int(a), self.int(b))
+        return self._new(a, max(a.lo, b.lo), max(a.hi, b.hi), "Max", a, b)
 
     def min(self, a, b):
-        return self._new(a, min(a.lo, b.lo), min(a.hi, b.hi), "Min", self.int(a), self.int(b))
+        return self._new(a, min(a.lo, b.lo), min(a.hi, b.hi), "Min", a, b)
 
     def where(self, op, a, b, yes, no):
         """yes where `a op b` (Equal, Greater; b may be a number), else no (an image or a number)."""
-        test = self.op(op, self.int(a), self.int(b) if isinstance(b, Val) else self.const(b))
         ends = [(x.lo, x.hi) if isinstance(x, Val) else (x, x) for x in (yes, no)]
-        ins = [self.int(x) if isinstance(x, Val) else self.const(x) for x in (yes, no)]
-        return self._new(a, min(e[0] for e in ends), max(e[1] for e in ends), "Where", test, *ins)
+        return self._new(a, min(e[0] for e in ends), max(e[1] for e in ends), "Where", self._test(op, a, b), yes, no)
+
+    def _test(self, op, a, b):
+        long = a.long or isinstance(b, Val) and b.long
+        a, b = (self.int(self.long(x) if long else x) if isinstance(x, Val) else self.const(x, np.int64 if long else np.int32) for x in (a, b))
+        return self.op(op, a, b)
 
     def above(self, a, b, yes, no):
         """yes where a > b, else no: Reals or numbers a and b, images yes and no."""
-        x, y = (v.name if isinstance(v, Real) else self.const(v, np.float32) for v in (a, b))
-        return self._new(yes, min(yes.lo, no.lo), max(yes.hi, no.hi), "Where", self.op("Greater", x, y), self.int(yes), self.int(no))
+        kind = next(v.dtype for v in (a, b) if isinstance(v, Real))
+        x, y = (v.name if isinstance(v, Real) else self.const(v, kind) for v in (a, b))
+        ends = [(v.lo, v.hi) if isinstance(v, Val) else (v, v) for v in (yes, no)]
+        like = next(v for v in (yes, no, a, b) if isinstance(v, (Val, Real)))
+        return self._new(like, min(e[0] for e in ends), max(e[1] for e in ends), "Where", self.op("Greater", x, y), yes, no)
 
     def table(self, values, a):
         """values[a], for a table of numbers."""
@@ -159,17 +194,77 @@ class Ints:
         seen = values[a.lo:a.hi + 1]
         return self._new(a, min(seen), max(seen), "Gather", self.const(values), self.int(a))
 
-    def real_table(self, values, a):
-        """values[a] as a Real, for a table of float32."""
-        values = np.asarray(values, dtype=np.float32)
+    def real_table(self, values, a, dtype=np.float32):
+        """values[a] as a Real, for a table of float32 or double."""
+        values = np.asarray(values, dtype=dtype)
         assert a.lo >= 0 and a.hi < len(values)
         seen = values[a.lo:a.hi + 1]
-        return Real(self, a.h, a.w, self.op("Gather", self.const(values, np.float32), self.int(a)), seen.min(), seen.max())
+        return Real(self, a.h, a.w, self.op("Gather", self.const(values, dtype), self.int(a)), seen.min(), seen.max(), dtype)
+
+    def real_above(self, a, b, yes, no):
+        """The Real yes where a > b, else the Real no; one of a and b, and of yes and no, may be a number."""
+        kind = next(v.dtype for v in (a, b) if isinstance(v, Real))
+        x, y = (v.name if isinstance(v, Real) else self.const(v, kind) for v in (a, b))
+        like = yes if isinstance(yes, Real) else no
+        yes, no = (v if isinstance(v, Real) else Real(self, like.h, like.w, self.const(v, like.dtype), v, v, like.dtype) for v in (yes, no))
+        return like._made(self.op("Where", self.op("Greater", x, y), yes.name, no.name), min(yes.lo, no.lo), max(yes.hi, no.hi))
 
     def real_where(self, op, a, b, yes, no):
         """The Real yes where `a op b` for images or numbers of integers, else the Real no."""
-        test = self.op(op, self.int(a), self.int(b) if isinstance(b, Val) else self.const(b))
-        return Real(self, yes.h, yes.w, self.op("Where", test, yes.name, no.name), min(yes.lo, no.lo), max(yes.hi, no.hi))
+        return Real(self, yes.h, yes.w, self.op("Where", self._test(op, a, b), yes.name, no.name), min(yes.lo, no.lo), max(yes.hi, no.hi), yes.dtype)
+
+    # --- places
+
+    def plane(self, values):
+        """An image of given numbers [H, W]: a row or a column of numbers if that is all they are."""
+        values = np.asarray(values)
+        lo, hi = int(values.min()), int(values.max())
+        if (values == values[:1]).all():
+            return self.cols(values[0], len(values))
+        if (values == values[:, :1]).all():
+            return self.rows(values[:, 0], values.shape[1])
+        shape = (1, 1, *values.shape)
+        if hi - lo < 256:  # a byte for each
+            return self.add(Val(*values.shape, 0, hi - lo, u8=self.const((values - lo).reshape(shape), np.uint8)), lo)
+        return Val(*values.shape, lo, hi, i32=self.const(values.reshape(shape)))
+
+    def real_plane(self, values):
+        """An image of given float32 or doubles [H, W]."""
+        values = np.asarray(values)
+        return Real(self, *values.shape, self.const(values.reshape(1, 1, *values.shape), values.dtype), values.min(), values.max(), values.dtype.type)
+
+    def _spread(self, values, shape, h, w, dtype):
+        values = np.asarray(values)
+        return self.op("Expand", self.const(values.reshape(shape), dtype), self.const([1, 1, h, w], np.int64)), values.min(), values.max()
+
+    def rows(self, values, w):
+        """An image whose rows have one number each."""
+        got, lo, hi = self._spread(values, (1, 1, -1, 1), len(values), w, np.int32)
+        return Val(len(values), w, lo, hi, i32=got)
+
+    def cols(self, values, h):
+        """An image whose columns have one number each."""
+        got, lo, hi = self._spread(values, (1, 1, 1, -1), h, len(values), np.int32)
+        return Val(h, len(values), lo, hi, i32=got)
+
+    def real_rows(self, values, w, dtype=np.float64):
+        got, lo, hi = self._spread(values, (1, 1, -1, 1), len(values), w, dtype)
+        return Real(self, len(values), w, got, lo, hi, dtype)
+
+    def real_cols(self, values, h, dtype=np.float64):
+        got, lo, hi = self._spread(values, (1, 1, 1, -1), h, len(values), dtype)
+        return Real(self, h, len(values), got, lo, hi, dtype)
+
+    def at(self, a, y, x):
+        """The pixels of a in the rows y and columns x, images of numbers inside of it."""
+        assert 0 <= y.lo and y.hi < a.h and 0 <= x.lo and x.hi < a.w, ((y.lo, y.hi, a.h), (x.lo, x.hi, a.w))
+        return self.taken(a, self.add(self.mul(self.short(y), a.w), self.short(x)))
+
+    def taken(self, a, index):
+        """The pixels of a at places that are counted along its rows."""
+        assert 0 <= index.lo and index.hi < a.h * a.w and not a.long
+        got = self.op("Gather", self.op("Reshape", a.u8 if a.u8 is not None else a.i32, self.const([-1], np.int64)), self.int(self.short(index)), axis=0)
+        return Val(index.h, index.w, a.lo, a.hi, **{"u8" if a.u8 is not None else "i32": got})
 
     def over(self, a, b, most=None):
         """a / b rounded down, for images a >= 0 and b > 0. most: what it can be at most, if that is known better than from their ranges."""
@@ -189,6 +284,10 @@ class Ints:
     # --- rows and columns: axis 2 or 3
 
     def pick(self, a, axis, index):
+        """These rows or columns of an image or a Real."""
+        if isinstance(a, Real):
+            v = self.pick(Val(a.h, a.w, i32=a.name), axis, index)
+            return Real(self, v.h, v.w, v.i32, a.lo, a.hi, a.dtype)
         index = [int(i) for i in index]
         n = a.size[axis - 2]
         if index == list(range(n)):
@@ -245,27 +344,52 @@ class Ints:
 
     # --- float32
 
-    def real(self, v):
+    def real(self, v, dtype=np.float32):
         """The image as a Real."""
-        return Real(self, v.h, v.w, self.op("Cast", self.int(v), to=TensorProto.FLOAT), v.lo, v.hi)
+        return Real(self, v.h, v.w, self.op("Cast", self.int(v), to=TYPE[dtype]), v.lo, v.hi, dtype)
+
+
+TYPE = {np.float32: TensorProto.FLOAT, np.float64: TensorProto.DOUBLE}
 
 
 class Real:
-    """An image of float32 with its least and greatest value: + - * / with images and numbers, each rounded once, as in C."""
+    """An image of float32 or double with its least and greatest value: + - * / with images and numbers, each rounded once, as in C."""
     __array_ufunc__ = None  # numpy's numbers leave the operation to us
 
-    def __init__(self, g, h, w, name, lo, hi):
-        self.g, self.h, self.w, self.name, self.lo, self.hi = g, h, w, name, float(np.float32(lo)), float(np.float32(hi))
+    def __init__(self, g, h, w, name, lo, hi, dtype=np.float32):
+        self.g, self.h, self.w, self.name, self.lo, self.hi, self.dtype = g, h, w, name, float(dtype(lo)), float(dtype(hi)), dtype
         if not np.isfinite([self.lo, self.hi]).all():
             raise OverflowError("a float that may be infinite")
 
     def _with(self, op, b, f, swap=False):
         """f: the operation on numbers. Rounding keeps the order, so the rounded ends are the ends of what is rounded."""
         if not isinstance(b, Real):
-            b = Real(self.g, self.h, self.w, self.g.const(b, np.float32), b, b)
+            b = Real(self.g, self.h, self.w, self.g.const(b, self.dtype), b, b, self.dtype)
+        assert self.dtype is b.dtype
         a, b = (b, self) if swap else (self, b)
         ends = [f(x, y) for x in (a.lo, a.hi) for y in (b.lo, b.hi)]
-        return Real(self.g, self.h, self.w, self.g.op(op, a.name, b.name), min(ends), max(ends))
+        return self._made(self.g.op(op, a.name, b.name), min(ends), max(ends))
+
+    def _made(self, name, lo, hi, dtype=None):
+        return Real(self.g, self.h, self.w, name, lo, hi, dtype or self.dtype)
+
+    def to(self, dtype):
+        """Rounded to float32, or the same as a double."""
+        return self if dtype is self.dtype else self._made(self.g.op("Cast", self.name, to=TYPE[dtype]), self.lo, self.hi, dtype)
+
+    def floor(self):
+        return self._made(self.g.op("Floor", self.name), math.floor(self.lo), math.floor(self.hi))
+
+    def int(self):
+        """(int) of it, towards 0; in int64 if that is needed."""
+        lo, hi = int(self.lo), int(self.hi)
+        long = lo < -2 ** 31 or hi >= 2 ** 31
+        assert -2 ** 63 <= lo and hi < 2 ** 63
+        return Val(self.h, self.w, lo, hi, i32=self.g.op("Cast", self.name, to=TensorProto.INT64 if long else TensorProto.INT32), long=long)
+
+    def lrint(self):
+        """The nearest whole number, halves to the even one."""
+        return self._made(self.g.op("Round", self.name), round(self.lo), round(self.hi)).int()
 
     def __add__(self, b):
         return self._with("Add", b, lambda x, y: x + y)
@@ -297,11 +421,11 @@ class Real:
 
     def square(self):
         most = max(self.lo ** 2, self.hi ** 2)
-        return Real(self.g, self.h, self.w, self.g.op("Mul", self.name, self.name), 0 if self.lo <= 0 <= self.hi else min(self.lo ** 2, self.hi ** 2), most)
+        return self._made(self.g.op("Mul", self.name, self.name), 0 if self.lo <= 0 <= self.hi else min(self.lo ** 2, self.hi ** 2), most)
 
     def sqrt(self):
         assert self.lo >= 0
-        return Real(self.g, self.h, self.w, self.g.op("Sqrt", self.name), self.lo ** .5, self.hi ** .5)
+        return self._made(self.g.op("Sqrt", self.name), self.lo ** .5, self.hi ** .5)
 
     def byte(self):
         """What av_clip_uint8 of it is: towards 0, and cut to 0..255."""

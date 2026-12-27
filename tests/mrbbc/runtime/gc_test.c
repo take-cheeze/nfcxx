@@ -282,7 +282,7 @@ static void error_slots(void) {
   mrbbc_gc_leave((MrbbcGCFrame *)&gf);
 }
 
-#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
 /* The conservative pool returns a chunk whose cells are all free to malloc after a collection: a burst of small objects
  * grows the malloc'd bytes, and once only the first tenth survives the heap falls back toward the survivors, which still read
  * back whole. (The chunks are the pool's, so only the glibc total is a view of them.) */
@@ -389,6 +389,59 @@ static void pool_native(void) {
   check(mrbbc_pool_native_alloc(100000) == NULL, "a block past the pool's cells is refused", 0);
   mrbbc_gc_collect();
   mrbbc_gc_set_threshold(0);
+  mrbbc_gc_leave(&gf);
+}
+#endif
+
+#if !MRBBC_GC_CONSERVATIVE /* (a stale word on the stack may keep a tree: the counts are not exact) */
+/* dst = a frozen Array of n frozen Strings */
+static void frozen_strings(MV *dst, long n) {
+  MrbbcGCFrame gf;
+  MV kept[2];
+  long i;
+  mrbbc_gc_enter(&gf, kept, 2);
+  mrbbc_ary_new(&kept[0], 0);
+  for (i = 0; i < n; i++) {
+    item_str(&kept[1], i);
+    mrbbc_send0(&kept[1], &kept[1], MRBBC_M_FREEZE);
+    mrbbc_ary_push(&kept[0], &kept[1]);
+  }
+  mrbbc_send0(dst, &kept[0], MRBBC_M_FREEZE);
+  mrbbc_gc_leave(&gf);
+}
+
+/* Frozen trees ("Tenured objects" in mrbrt.c): they and what is stored in them by the runtime live on, and a dead one is freed,
+ * by a full collection and, when many die, by those of the threshold. */
+static void frozen_trees(void) {
+  MrbbcGCFrame gf;
+  MV kept[4], nil = MRBBC_NIL_INIT;
+  int64_t n = -1;
+  long base, i, most = 0;
+  mrbbc_gc_enter(&gf, kept, 4);
+  mrbbc_gc_set_threshold(0);
+  mrbbc_gc_collect();
+  base = mrbbc_gc_count();
+  frozen_strings(&kept[0], 1000);
+  for (i = 0; i < 3; i++) {
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() >= base + 1001, "a frozen tree lives", mrbbc_gc_count() - base);
+  }
+  mrbbc_int_new(&kept[1], 999);
+  mrbbc_getidx(&kept[1], &kept[0], &kept[1]);
+  mrbbc_send0(&kept[1], &kept[1], MRBBC_M_BYTESIZE);
+  check(mrbbc_int_read(&kept[1], &n) && n == 7, "a frozen tree's leaf", (long)n);
+  kept[0] = kept[1] = nil;
+  mrbbc_gc_collect();
+  check(mrbbc_gc_count() <= base + 2, "a dead frozen tree is freed", mrbbc_gc_count() - base);
+  /* 400 trees of about 1000 objects, one alive at a time: far more than the automatic threshold lets pile up twice */
+  for (i = 0; i < 400; i++) {
+    frozen_strings(&kept[0], 1000);
+    if (mrbbc_gc_count() > most) most = mrbbc_gc_count();
+  }
+  check(most < base + 400000, "dead frozen trees are freed as others are made", most - base);
+  kept[0] = nil;
+  mrbbc_gc_collect();
+  check(mrbbc_gc_count() <= base + 2, "the last frozen tree is freed", mrbbc_gc_count() - base);
   mrbbc_gc_leave(&gf);
 }
 #endif
@@ -516,7 +569,10 @@ static void body(MV *ret) {
 
   ivar_order();
   ivar_static_order();
-#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+#if !MRBBC_GC_CONSERVATIVE
+  frozen_trees();
+#endif
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
   pool_release();
   pool_native();
 #endif

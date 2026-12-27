@@ -176,9 +176,6 @@ int mrbbc_tag(const MV *v);
 #ifndef MRBBC_GC_MMTK
 #define MRBBC_GC_MMTK 0
 #endif
-#if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
-#error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
-#endif
 /* MRBBC_GC_SPLIT=1 (with mrbbc_lower --gc-split): a MrbbcGCFrame is its first five words (prev .. alias_owner); only a frame with a
  * heap frame, an open closure list or a rescue has the tail after them (MrbbcGCFrameFull: own .. saved_error), and n says so
  * (MRBBC_GCF_TAIL; mrbbc_gc_enter_heap, mrbbc_gc_tail and mrbbc_error_roots set it). With source positions their two words come
@@ -305,6 +302,9 @@ extern struct MClass *mrbbc_rt_alias_owner;
 extern struct MClass *mrbbc_rt_pkarr;
 extern int mrbbc_rt_unwind_pending;
 extern unsigned long mrbbc_rt_ivar_epoch, mrbbc_rt_meth_epoch;
+/* CASE_GUARD: 0 while the == and the === of a Symbol, String, Integer, nil, true and false are the core's, 1 when a method table
+ * changed since that was last looked up, 2 when the program has one of its own. Lowered code tests a literal in place only at 0. */
+extern int mrbbc_rt_case_eq;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
 extern long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
 extern double mrbbc_rt_fret_d;
