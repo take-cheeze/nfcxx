@@ -29,6 +29,19 @@ extern_c_vars() { local o; for o in 0 2; do "$cxx" -O$o extern_c_vars.cpp -o "$t
 check "one C variable declared in two namespaces" extern_c_vars
 inf_nan() { local o; for o in 0 2; do "$cxx" -std=c++23 -O$o inf_nan.cpp -o "$tmp/in" && "$tmp/in" || { echo "-O$o"; return 1; }; done; }
 check "infinities and NaNs of every floating type" inf_nan
+# CMake (4 and later) gives a C++ link of a program with C files the libraries that a C link names and a C++ one does not, with the
+# C link's directories, and asks the linker for both with -Wl,-v.
+link_words() { "$@" -Wl,-v 2>&1 | tr ' ' '\n' | tr -d '"' | grep "^-$opt" | sort -u; }
+c_libs() (
+  "$cc" -c c_libs_part.c -o "$tmp/part.o" && "$cxx" -c c_libs.cpp -o "$tmp/c_libs.o" || exit 1
+  echo 'int main(void) { return 0; }' > "$tmp/m.c" && "$cc" -c "$tmp/m.c" -o "$tmp/m.o" || exit 1
+  opt=l; link_words "$cc" "$tmp/m.o" -o "$tmp/m" > "$tmp/c.l"; link_words "$cxx" "$tmp/m.o" -o "$tmp/m" > "$tmp/cxx.l"
+  opt=L; dirs=$(link_words "$cc" "$tmp/m.o" -o "$tmp/m")
+  test -s "$tmp/c.l" && test -s "$tmp/cxx.l" || { echo "no library in the link's -v"; exit 1; }
+  # shellcheck disable=SC2046,SC2086
+  "$cxx" "$tmp/c_libs.o" "$tmp/part.o" -o "$tmp/c_libs" $(comm -23 "$tmp/c.l" "$tmp/cxx.l" | grep -v gcc) $dirs && "$tmp/c_libs"
+)
+[ "$(uname -s)" = Linux ] && check "a C++ link with the libraries of a C one (CMake)" c_libs
 same_name() ( # (the files have one time, as in a Nix build)
   cp -r same_name "$tmp/sn" && find "$tmp/sn" -type f -exec touch -d @1 {} + && cd "$tmp/sn" || return 1
   local o; for o in 0 2; do

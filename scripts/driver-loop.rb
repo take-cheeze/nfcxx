@@ -1003,7 +1003,9 @@ def link_mode(state, env)
     # for what the runtime and any C++ object use: a C library that uses none of them does not get to depend on them (as gcc
     # does with its own -lgcc_s; some systems' linkers have --as-needed on, others such as nixpkgs' do not)
     libs = ["-Wl,--push-state,--as-needed", *libs, "-Wl,--pop-state"] unless env.os == "Darwin"
-    link = [env.host, *objs, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *libs]
+    # libC.a by its path, as nfcxx has it: CMake reads the libraries of a C link and of a C++ one, and gives a C++ link those that
+    # only C has. A -lC stood before libstdc++ then, and EDG's std::type_info was taken for libstdc++'s unwinder.
+    link = [env.host, *objs, "-o", out, lazy_value(env.ldrt), "#{edg}/lib/libC.a", *libs]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
     if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)
