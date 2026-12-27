@@ -376,6 +376,7 @@ there where the condition does not hold.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 - `-N`: null checks are left to the processor (above).
+- `--obj` (or `-c`): assemble the generated assembly directly to an object file in process via `tools/qbe-as`, without writing a temporary `.s` file or spawning `qbe-as` (supported for `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple` and `rv64`; returns status 3 if `qbe-as` refuses an instruction).
 
 ## Checks
 

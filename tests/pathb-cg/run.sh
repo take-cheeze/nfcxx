@@ -506,7 +506,17 @@ usage() { # STATUS PATTERN ARGUMENTS...
   "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
 }
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
-  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; usage 1 'not supported for target' -t csky --obj; } > "$work/usage"; result "the command line" "$work/usage"
+
+# direct object emission (--obj / -c): identical to pathb-cg -o a.s && qbe-as -o b.o a.s, and links & runs
+if "$cg" --obj -o "$work/obj_a.o" "$work/hoist.il" && "$cg" -o "$work/obj_a.s" "$work/hoist.il" &&
+   { [ -z "$as" ] || { "$as" -o "$work/obj_b.o" "$work/obj_a.s" && cmp -s "$work/obj_a.o" "$work/obj_b.o"; }; } &&
+   cc -o "$work/obj_run" "$work/hoist.c" "$work/obj_a.o" && "$work/obj_run" &&
+   "$cg" -c -o "$work/obj_c.o" "$work/hoist.il" && cmp -s "$work/obj_a.o" "$work/obj_c.o"; then
+  echo "ok direct object emission (--obj / -c)"
+else
+  echo "FAIL direct object emission (--obj / -c)"; fail=1
+fi
 
 # parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
 ruby -e '
