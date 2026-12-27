@@ -257,7 +257,8 @@ struct same {
 template <class T, class Get, class Op> T reduce_indices(std::size_t n, T init, Get get, Op op) {
   static_assert(std::is_trivially_copyable_v<T>, "nfcxx stdpar: a reduction's type must be trivially copyable");
   if (n == 0) return init;
-  const std::size_t lanes = n < 65536 ? n : 65536;
+  // more lanes cost more than they save: each writes its partial to host memory across the bus, and the host adds them
+  const std::size_t lanes = n < 16384 ? n : 16384;
   T *part = static_cast<T *>(scratch(lanes * sizeof(T)));
   launch(reduce_body<T, Get, Op>{get, op, part, lanes, n}, lanes);
 #ifndef __NFCXX_STDPAR_DEVICE__
