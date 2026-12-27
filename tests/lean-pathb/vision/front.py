@@ -263,6 +263,26 @@ BRANCHES += [(f, "split[a][b];[b]" + second + "[c];[a][c]varblur" + c) for f in 
              for c in ("", "=max_r=3", "=min_r=2:max_r=20", "=min_r=7:max_r=2:planes=1", "=max_r=255")]
 
 
+# The filters that count pixels
+BRANCHES += [(f, "histeq" + o) for f in ("rgb24", "bgr24", "argb", "rgba", "abgr", "bgra")
+             for o in ("", "=strength=1:intensity=1", "=.6:.02", "=strength=0:intensity=.5", "=.9:.9")]
+BRANCHES += [(f, "split[a][b];[b]" + second + "[c];[a][c]midequalizer" + o) for f in ("gray", "yuv420p", "yuv444p", "gbrp")
+             for second in ("negate", "lut=val/3", "hflip") for o in ("", "=planes=1")]
+BRANCHES += [(f, "histogram" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=level_height=50:scale_height=3", "=display_mode=overlay", "=display_mode=parade:components=5", "=colors_mode=blackonwhite",
+                       "=colors_mode=coloronwhite", "=colors_mode=blackoncolor:d=parade", "=colors_mode=grayoncolor", "=300:20:stack:linear:7")
+             if f != "gray" or "components" not in o]
+BRANCHES += [(f, "waveform" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=mode=row", "=mirror=0:intensity=.5", "=display=overlay", "=display=parade:mode=row:mirror=0", "=intensity=1",
+                       *(("=components=7", "=components=7:display=parade", "=components=7:mode=row", "=components=5:display=overlay", "=column:.1:1:stack:6")
+                         if f != "gray" else ()))]
+BRANCHES += [(f, "vectorscope" + o) for f in ("yuv420p", "yuv422p", "yuv444p", "gbrp")
+             for o in ("", "=intensity=.1", "=color", "=color2", "=mode=color3:intensity=.02", "=color5", "=x=2:y=1",
+                       *(("=color:x=0:y=2", "=color5:x=1:y=0") if f in ("yuv444p", "gbrp") else ()))]
+BRANCHES += [(f, v + ",format=rgb24") for f in ("yuv420p", "gray") for v in ("waveform", "histogram=level_height=60", "vectorscope=color")
+             if f != "gray" or v != "vectorscope=color"]
+
+
 # Conversions and scaling, with what follows the filters on the command line
 SCALES = [(f, c, "") for f, c in (
     ("yuv420p", "scale=97:41"), ("yuv420p", "scale=iw*2:ih*2:flags=bilinear"), ("yuv420p", "scale=20:-2"), ("yuv420p", "scale=w=-4:h=in_h/2"),

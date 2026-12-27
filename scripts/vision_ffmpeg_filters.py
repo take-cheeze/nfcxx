@@ -46,7 +46,7 @@ def pads(name, args):
     if name == "scale2ref":
         return 2, 2
     return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
-            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2}.get(name, 1), 1
+            "framepack": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
