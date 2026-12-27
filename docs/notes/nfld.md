@@ -125,6 +125,10 @@ is an error.
 - In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
 - `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
 
+`-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
+`GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
+encoding is per output section, so it needs no second layout.
+
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, LTO objects, a `-r` output of more than 65279

@@ -1,0 +1,1 @@
+- The mrbbc runtime no longer corrupts its free lists when a collection tenures a frozen object: the sweep could create a built-in class on the way, which crashed a native `pathb-borrowck` on a large input.

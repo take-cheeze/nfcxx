@@ -379,5 +379,31 @@ if gcc -g -gz=zstd -c zs.c -o zs.o 2> /dev/null && readelf -t zs.o | grep -q ZST
   fi
 fi
 
+# -z pack-relative-relocs: the relative relocations in .relr.dyn, when the C library can apply them (it names the version
+# GLIBC_ABI_DT_RELR); else they stay in .rela.dyn. Tables of pointers, far apart and at an odd address.
+{ echo '#include <stdio.h>'; echo 'static int y[500]; int *tab[] = {'; for i in $(seq 0 499); do echo "y+$i,"; done; echo '};'
+  cat <<'END'
+struct __attribute__((packed)) Odd { char c; int *p; } odd = {1, y + 7};
+struct Far { int *a; long gap[100]; int *b[3]; } far = {y, {0}, {y + 1, y + 2, y + 3}};
+int main(void) {
+  int wrong = 0;
+  for (int i = 0; i < 500; i++) wrong += tab[i] != y + i;
+  printf("%d %d %d %d\n", wrong, odd.p == y + 7, far.a == y, far.b[2] == y + 3);
+  return 0;
+}
+END
+} > relr.c
+knows_relr=$(readelf -W -V "$(gcc -print-file-name=libc.so.6)" | grep -c 'GLIBC_ABI_DT_RELR')
+modes="-pie -no-pie"; [ "$knows_relr" != 0 ] && modes="$modes -static-pie"
+gcc -O1 -fPIE -c relr.c || bad "compile relr.c"
+# (not against the system's ld: GNU ld packs them also for a C library that cannot apply them, and its program fails)
+for mode in $modes; do
+  gcc "${nfld[@]}" $mode -Wl,-z,pack-relative-relocs -o new relr.o && says "pack-relative-relocs $mode" "0 1 1 1" ./new
+done
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
+says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
+says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]
