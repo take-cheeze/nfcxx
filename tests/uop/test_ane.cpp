@@ -10,6 +10,7 @@
 #include "device_cases.hpp"
 #include "nfcuop_ane.hpp"
 #include "nfcuop_raw.hpp"
+#include "window_cases.hpp"
 
 using namespace nfcuop;
 using namespace device_cases;
@@ -174,6 +175,52 @@ int main(int argc, char** argv) {
     const auto x = s.placeholder("x", {64, 96});
     check(render_coreml({(x + s.placeholder("w", {64, 96})).uop()}, sum).compressed == 0, "weights in a sum");
     check(render_coreml({ut::matmul(x, s.placeholder("v", {96, 8})).uop()}, small).compressed == 0, "small weights");
+  }
+  // Convolutions and poolings
+  for (const auto& w : window_cases::windows()) {
+    CoreMLOptions o = for_ane();
+    o.weights = w.weights;
+    try {
+      const CoreMLProgram p = render_coreml(w.roots, o);
+      check(p.windows == w.windows, w.label + ": " + std::to_string(p.windows) + " windows");
+      const double err = rel_err(ANEModule::build(p)->run(w.feeds)[0], evaluate_array(w.roots[0], w.all()));
+      check(err <= 1e-2, w.label + ": relative error " + std::to_string(err));
+    } catch (const Error& e) {
+      check(false, w.label + ": " + e.what());
+    }
+  }
+  {   // with weights in 8 and 4 bits: random ones, so an error of the rounding's size
+    const auto w = window_cases::window({"Conv", {1, 32, 20, 20}, {32, 32, 3, 3}, {1, 1}, {1, 1, 1, 1}, {1, 1}}, 9);
+    const Array ref = evaluate_array(w.roots[0], w.all());
+    for (const int bits : {8, 4}) {
+      CoreMLOptions o = for_ane();
+      o.weights = w.weights;
+      o.weight_bits = bits;
+      const CoreMLProgram p = render_coreml(w.roots, o);
+      const double err = rel_err(ANEModule::build(p)->run(w.feeds)[0], ref);
+      check(p.windows == 1 && p.compressed == 1 && err <= (bits == 8 ? 0.02 : 0.3), "a conv with weights in " + std::to_string(bits) + " bits: relative error " + std::to_string(err));
+    }
+  }
+  // The maximum of two multiples of x, which the compiler makes a leaky ReLU, wrong for some: max(x, 2 * x), max(-x, 0 * x)
+  for (const double p : {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0})
+    for (const double q : {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0}) {
+      ut::Session s;
+      const auto x = s.placeholder("x", {8, 40}), y = ut::maximum(x * p, x * q);
+      const std::map<std::string, Array> f{{"x", random_array({8, 40}, 1)}};
+      check(rel_err(ANEModule::build(render_coreml({y.uop()}, for_ane()))->run(f)[0], evaluate_array(y.uop(), f)) <= 2e-3,
+            "max(" + std::to_string(p) + " x, " + std::to_string(q) + " x)");
+    }
+  // A product per group whose weights are a reshape of the constant, with as many groups as inner elements, came out wrong
+  for (const int64_t G : {2, 3}) {
+    ut::Session s;
+    const auto x = s.placeholder("x", {1, G * G, 10, 10}), w = s.placeholder("w", {G * 4, G, 1, 1});
+    CoreMLOptions o = for_ane();
+    o.weights = {{"w", random_array({G * 4, G, 1, 1}, 1)}};
+    const auto y = ut::matmul(w.reshape({G, 4, G}), x.reshape({G, G, 100})).reshape({1, G * 4, 10, 10});
+    std::map<std::string, Array> f{{"x", random_array({1, G * G, 10, 10}, 2)}};
+    const Array got = ANEModule::build(render_coreml({y.uop()}, o))->run(f)[0];
+    f["w"] = o.weights["w"];
+    check(rel_err(got, evaluate_array(y.uop(), f)) <= 5e-3, "a product per group, " + std::to_string(G) + " groups");
   }
   // A state: c' = c / 2 + x, beside an output that reads it, for some shapes
   for (const Shape& sh : {Shape{8, 64}, Shape{3, 37}, Shape{2, 4, 5, 33}, Shape{70}}) {

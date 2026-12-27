@@ -52,6 +52,12 @@ The runtime calls the Objective-C runtime through `dlopen` (`nfcuop_objc.hpp`), 
 framework and builds on Linux, where `metal_available` is false. It needs a GPU of family Apple7 (M1) or later, for the
 SIMD-group matrices. Buffers are in shared memory and kept between runs.
 
+**State and weights stay on the device**, as with `ANEModule`. `MetalModule::build(program, {{"cache", 1}})` makes output 1 the value of the
+input `cache` in the next run: the two buffers change places after each run, and nothing is copied. A state starts as zeros. `write` sets an
+input once for all later runs (weights), `read` gives its value now. In `run_raw` a null input keeps its value and a null output is not
+copied. A step with weights of 16 MB and a cache of 8 MB takes 0.51 ms, and 1.27 ms if the host gives and takes them each time
+(`tests/uop/metal/run.sh bench`).
+
 ## Measured (Apple M4, macOS 26.5)
 
 GPU time of an N x N matmul, all its kernels, median of 20 (`tests/uop/metal/run.sh bench`):

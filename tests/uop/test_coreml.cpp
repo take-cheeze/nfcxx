@@ -8,6 +8,7 @@
 
 #include "device_cases.hpp"
 #include "nfcuop_coreml.hpp"
+#include "window_cases.hpp"
 
 using namespace nfcuop;
 using namespace device_cases;
@@ -285,6 +286,36 @@ int main(int argc, char** argv) {
     try { CoreMLModule::build(p); } catch (const Error&) { refused = true; }
     check(refused, "CoreMLModule refuses a program for the ANE alone");
   }
+  // Outputs that are a reshape: Core ML's CPU code ended the process at the first ones
+  for (const int64_t W : {14, 16, 18, 19})
+    for (const int form : {0, 1, 2}) {
+      if (!here) continue;
+      ut::Session s;
+      const auto x = s.placeholder("x", {1, 4, 6, W}), t = form == 0 ? x * 2.0 : form == 1 ? (x + 1.0).relu() : x.exp();
+      const auto y = t.reshape({2, 2, 6 * W});
+      CoreMLOptions o;
+      o.fp16 = false;
+      const std::map<std::string, Array> f{{"x", random_array({1, 4, 6, W}, 1)}};
+      check(rel_err(CoreMLModule::build(render_coreml({y.uop()}, o), Units::CPUOnly)->run(f)[0], evaluate_array(y.uop(), f)) <= 1e-5, "a reshape as output, " + std::to_string(form));
+    }
+  // Convolutions and poolings: the rendering in Float32 on the CPU and in Float16 where Core ML places it
+  for (const auto& w : window_cases::windows())
+    for (const bool fp16 : {false, true}) {
+      CoreMLOptions o;
+      o.fp16 = fp16;
+      o.weights = w.weights;
+      const std::string who = w.label + (fp16 ? " (fp16)" : " (fp32)");
+      try {
+        const CoreMLProgram p = render_coreml(w.roots, o);
+        // (in Float32 the patches are a conv: that form is for the ANE)
+        check(p.windows == w.windows || (!fp16 && p.windows > 0 && w.label.find("14,14") != std::string::npos), who + ": " + std::to_string(p.windows) + " windows");
+        if (!here || (fp16 && !ane)) continue;
+        const double err = rel_err(CoreMLModule::build(p, fp16 ? Units::CPUAndANE : Units::CPUOnly)->run(w.feeds)[0], evaluate_array(w.roots[0], w.all()));
+        check(err <= (fp16 ? 2e-2 : 1e-5), who + ": relative error " + std::to_string(err));
+      } catch (const Error& e) {
+        check(false, who + ": " + e.what());
+      }
+    }
   if (ane && argc > 1 && !std::strcmp(argv[1], "bench")) {
     const struct { const char* name; Units u; } units[] = {{"CPU", Units::CPUOnly}, {"CPU+GPU", Units::CPUAndGPU}, {"CPU+ANE", Units::CPUAndANE}};
     for (const int64_t N : {512, 1024, 2048}) {

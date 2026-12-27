@@ -1,0 +1,3 @@
+- Core ML back end: a program that returned a reshape could end the process on the CPU, and a `MaxPool` with padding did not compile.
+- Neural Engine: a product per group with as many groups as inner elements, such as a 1 x 1 `Conv` of 2 groups and 4 channels, was wrong.
+- Neural Engine: the maximum of two multiples of one value, such as `max(x, 2 * x)`, was wrong for some factors.
