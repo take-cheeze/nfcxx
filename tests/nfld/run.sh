@@ -39,6 +39,13 @@ for flags in "" "-fcommon -O2 -fPIC"; do
   same "archive $flags" gcc -pie archive.o -L. -lparts
 done
 grep -q '^1 99 -1 0$' new.out || bad "archive: a weak reference read a member"
+# a member that defines two of the wanted names is read once: another that has only the second stays out
+echo 'int first(void) { return 1; } __attribute__((weak)) int second(void) { return 2; }' > both.c
+echo '__attribute__((weak)) int second(void) { return 3; } int only_here = 4;' > again.c
+echo 'int first(void), second(void); int main(void) { return first() + second() - 3; }' > two.c
+gcc -c both.c again.c two.c && rm -f libtwice.a && ar rcs libtwice.a both.o again.o
+same "a member for two names" gcc -static two.o -L. -ltwice
+says "no second member for a name that is defined" "0" sh -c "nm new | grep -c only_here"
 
 # A shared library and its program, each linked by the system's linker and by nfld, in every combination
 mkdir -p by-sys by-new

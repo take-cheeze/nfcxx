@@ -371,6 +371,7 @@ module Nfld
   class SharedFile
     attr_reader :name, :soname, :names, :syms, :versions, :undefined, :hidden, :needed, :runpath, :required
     attr_accessor :as_needed, :used, :version_ids
+    attr_reader :machine
 
     def initialize(name, data)
       @name = name
@@ -386,8 +387,10 @@ module Nfld
       @hidden = []      # [name@version, symbol] of the definitions that are not the default ones
       @version_ids = {} # version name -> its number in the output's .gnu.version_r
       @by_value = nil
-      raise Unsupported, "#{name}: not a file for little-endian x86-64" unless data.getbyte(4) == 2 && data.getbyte(5) == 1 &&
-                                                                         data.byteslice(18, 2).unpack1("v") == 62
+      @machine = data.byteslice(18, 2).unpack1("v")
+      unless data.getbyte(4) == 2 && data.getbyte(5) == 1 && (@machine == 62 || @machine == 243)
+        raise Unsupported, "#{name}: not a file for little-endian x86-64 or riscv64"
+      end
       shoff = data.byteslice(40, 8).unpack1("Q<")
       num = data.byteslice(60, 2).unpack1("v")
       raise Unsupported, "#{name}: a shared library without section headers" if num == 0 || shoff + 64 * num > data.bytesize
@@ -1185,7 +1188,7 @@ module Nfld
       @objects = []
       @globals = {}
       @groups = {}
-      @loads = []      # the archive members to read: [archive, place]
+      @loads = []      # the archive members to read: [archive, place, the name that asks for it]
       @errors = []
       @got = []        # [symbol, what], a word each: :addr, :tpoff, :jump, :resolver (an IFUNC's answer),
                        # :module and :dtpoff (TLSGD), :zero
@@ -1228,9 +1231,8 @@ module Nfld
       make_common
       assign_defsyms
       check
-      if @riscv && (@shared || @pic || @dynamic || @o.relocatable)
-        raise Unsupported, "riscv64: only static executables that are not position independent (gcc -static)"
-      end
+      other = @libraries.find { |f| (f.machine == 243) != @riscv }
+      raise Error, "#{other.name}: a shared library for another machine" unless other.nil?
       name_versions
       collect_garbage if @o.gc
       assign
@@ -1375,7 +1377,7 @@ module Nfld
         @wanted[name] = true
         s = global(name)
         s.wanted = true
-        @loads << [s.archive, s.member] if s.kind == LAZY
+        @loads << [s.archive, s.member, s] if s.kind == LAZY
       end
     end
 
@@ -1466,7 +1468,7 @@ module Nfld
 
     def add_archive(archive, whole)
       if whole
-        archive.each_member { |at| @loads << [archive, at] }
+        archive.each_member { |at| @loads << [archive, at, nil] }
         return
       end
       archive.each_name do |name, at|
@@ -1477,14 +1479,17 @@ module Nfld
           s.archive = archive
           s.member = at
         else
-          @loads << [archive, at]
+          # (read now, as a member often defines names that are further on in the index too: COMDAT and weak ones)
+          @loads << [archive, at, s]
+          drain
         end
       end
     end
 
     def drain
       until @loads.empty?
-        archive, at = @loads.shift
+        archive, at, s = @loads.shift
+        next unless s.nil? || s.kind < SHARED # (another member has defined it meanwhile)
         obj = archive.member(at)
         add_object(obj) unless obj.nil?
       end
@@ -1494,7 +1499,7 @@ module Nfld
     def reference(s, weak)
       return if weak
       s.weak_ref = false
-      @loads << [s.archive, s.member] if s.kind == LAZY
+      @loads << [s.archive, s.member, s] if s.kind == LAZY
     end
 
     # The first object says what machine the program is for
@@ -1502,6 +1507,7 @@ module Nfld
       if @objects.empty?
         @riscv = obj.machine == 243
         @elf_flags = obj.elf_flags
+        raise Unsupported, "riscv64: -r is not supported" if @riscv && @o.relocatable
         return
       end
       raise Error, "#{obj.name}: an object for another machine than #{@objects[0].name}" if (obj.machine == 243) != @riscv
@@ -2009,7 +2015,7 @@ module Nfld
               i += 3
               next
             end
-            if type > 8 || (@pic && type == 1) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
+            if type > 8 || (@pic && type == (@riscv ? 2 : 1)) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
               gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
             end
             i += gone ? 6 : 3
@@ -2040,7 +2046,7 @@ module Nfld
         sym.canonical = true
         need_plt(sym, :resolver)
       end
-      return riscv_scan(type, sym) if @riscv
+      return riscv_scan(obj, s, at, type, sym, addend, dyn) if @riscv
       case type
       when 1 then scan_word(obj, s, at, sym, addend, dyn)
       when 2, 10, 11, 12, 13, 14, 15, 24, 25
@@ -2175,7 +2181,7 @@ module Nfld
     # -1 - N for the Nth one of .got.plt, which the dynamic linker fills in at the first call.
     def need_plt(sym, what)
       return if sym.plt >= 0
-      if what == :addr && !@o.now && sym.got < 0
+      if what == :addr && !@o.now && !@riscv && sym.got < 0
         import(sym)
         sym.plt = @plt.size
         @plt << [sym, -1 - @lazies.size]
@@ -3242,11 +3248,12 @@ module Nfld
       unless @rels.empty?
         rows = @rels.map do |s, off, type, sym, addend|
           at = s.addr + off
+          wire = @riscv ? RISCV_DYNAMIC[type] : type # (the types here are x86-64's)
           case type
-          when 8 then [at, 8, address(sym) + addend]
-          when 37 then [at, 37, resolver(sym)]
-          when 18, 36 then sym.dyn > 0 && preemptible?(sym) ? [at, sym.dyn << 32 | type, 0] : [at, type, address(sym) - @tls_start]
-          else [at, (sym.nil? ? 0 : sym.dyn << 32) | type, addend]
+          when 8 then [at, wire, address(sym) + addend]
+          when 37 then [at, wire, resolver(sym)]
+          when 18, 36 then sym.dyn > 0 && preemptible?(sym) ? [at, sym.dyn << 32 | wire, 0] : [at, wire, address(sym) - @tls_start]
+          else [at, (sym.nil? ? 0 : sym.dyn << 32) | wire, addend]
           end
         end
         head = rows.first(@relative_count).sort_by(&:first)

@@ -89,7 +89,7 @@ asm_sum:
   addi sp, sp, 16
   ret
   .size asm_sum, .-asm_sum
-  .section .rodata
+  .section .data.rel.ro, "aw"
   .p2align 3
 table:
   .dword 2b
@@ -103,14 +103,85 @@ for flags in "-O0 -g" "-O2" "-Os -ffunction-sections -fdata-sections -Wl,--gc-se
   # shellcheck disable=SC2086
   same_riscv "$flags" g++ $flags main.cpp other.cpp align.s -pthread
 done
-echo '#include <stdio.h>
-int main(void) { puts("c"); return 0; }' > c.c
+printf '#include <stdio.h>\nint main(void) { puts("c"); return 0; }\n' > c.c
 same_riscv "C" gcc -O2 c.c
+
+# dynamic programs: PIE and not, static PIE, and a shared library with its program, each linked by either linker
+run() { timeout 60 qemu-riscv64 -L /usr/$cross "$@"; }
+dynamic() { # NAME DRIVER MODE ARGS...
+  local name="riscv $1 $3" driver=$cross-$2 mode=$3; shift 3
+  # shellcheck disable=SC2086
+  "$driver" $mode -o ref "$@" || { bad "$name: GNU ld"; return; }
+  # shellcheck disable=SC2086
+  "$driver" $mode "${nfld[@]}" -o new "$@" || { bad "$name: nfld"; return; }
+  run ./ref > ref.out 2>&1; local want=$?
+  run ./new > new.out 2>&1; local got=$?
+  if [ "$want" = "$got" ] && cmp -s ref.out new.out; then ok; else bad "$name: exit $got, expected $want"; diff ref.out new.out | head -5; fi
+  says "$name: readelf's warnings" "" sh -c "$cross-readelf -aW new 2>&1 > /dev/null"
+  if [ -n "$native" ]; then
+    # shellcheck disable=SC2086
+    NFCXX_NFLD_BACKEND=mrbbc "$driver" $mode "${nfld[@]}" -o native "$@"
+    if cmp -s new native; then ok; else bad "$name: the native build writes other bytes"; fi
+  fi
+}
+for flags in "-O0 -g" "-O2 -fPIE"; do
+  # shellcheck disable=SC2086
+  for mode in -pie -no-pie -rdynamic; do # (no -static-pie: Ubuntu's cross C library has no rcrt1.o)
+    dynamic "$flags" g++ "$mode" $flags -fPIE main.cpp other.cpp align.s -pthread
+  done
+done
+cat > lib.cpp <<'END'
+#include <stdexcept>
+__thread int in_lib = 7;
+static __thread int mine = 3;
+int counter = 40;
+int hook() { return 1; }
+int use(int x) { mine += x; in_lib += 1; return hook() + mine + in_lib + counter; }
+void fail() { throw std::runtime_error("from the library"); }
+END
+cat > app.cpp <<'END'
+#include <cstdio>
+#include <dlfcn.h>
+#include <stdexcept>
+extern __thread int in_lib;
+extern int counter;
+int use(int);
+void fail();
+int hook() { return 100; }
+int missing() __attribute__((weak));
+int (*volatile taken)(int) = use;
+int main() {
+  counter += 2;
+  printf("%d %d %d %d %d\n", use(1), taken(2), in_lib, counter, missing ? 1 : 0);
+  try { fail(); } catch (const std::exception &e) { puts(e.what()); }
+}
+END
+mkdir -p by-sys by-new
+for opt in -O0 -O2; do
+  $cross-g++ $opt -fPIC -shared -Wl,-soname,libr.so -o by-sys/libr.so lib.cpp || bad "riscv: GNU ld: libr.so"
+  $cross-g++ $opt -fPIC -shared -Wl,-soname,libr.so "${nfld[@]}" -o by-new/libr.so lib.cpp || bad "riscv: nfld: libr.so"
+  for how in "-fPIE -pie" "-fno-pie -no-pie"; do
+    # shellcheck disable=SC2086
+    $cross-g++ $opt $how -o ref app.cpp -Lby-sys -lr -Wl,-rpath,'$ORIGIN/by-sys' && run ./ref > ref.out 2>&1 || bad "riscv $opt $how: the reference"
+    for lib in sys new; do
+      for linker in sys new; do
+        [ $lib$linker = syssys ] && continue
+        with=(); [ $linker = new ] && with=("${nfld[@]}")
+        rm -f prog
+        # shellcheck disable=SC2086
+        $cross-g++ $opt $how ${with[@]+"${with[@]}"} -o prog app.cpp -Lby-$lib -lr -Wl,-rpath,'$ORIGIN/by-'$lib && run ./prog > new.out 2>&1
+        rc=$?
+        if [ $rc = 0 ] && cmp -s ref.out new.out; then ok; else bad "riscv $opt $how: library by $lib, program by $linker: exit $rc"; diff ref.out new.out | head -5; fi
+      done
+    done
+  done
+done
 
 # what it does not take is left to another linker
 $cross-gcc -c c.c -o c.o
-leaves "only static executables" -shared c.o
-leaves "only static executables" -pie c.o
+leaves "riscv64: -r is not supported" -r c.o
+echo 'int near = 1; int get(void) { return near; }' > np.c; $cross-gcc -O2 -fno-pic -c np.c
+refuses "needs an object compiled with -fPIC" -shared np.o
 gcc -c -o x86.o probe.c
 refuses "an object for another machine" c.o x86.o
 echo "nfld riscv: $pass passed, $fail failed"

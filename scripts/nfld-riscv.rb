@@ -152,13 +152,24 @@ module Nfld
   end
 
   class Linker
-    def riscv_scan(type, sym)
+    # The dynamic relocation that stands for each of x86-64's that the linker makes: 64, COPY, GLOB_DAT (64 here), JUMP_SLOT,
+    # RELATIVE, DTPMOD64, DTPOFF64, TPOFF64, IRELATIVE
+    RISCV_DYNAMIC = { 1 => 2, 5 => 4, 6 => 2, 7 => 5, 8 => 3, 16 => 7, 17 => 9, 18 => 11, 37 => 58 }.freeze
+
+    # What the program needs for a relocation; dyn: the name may be another's when the program runs
+    def riscv_scan(obj, s, at, type, sym, addend, dyn)
       case type
+      when 2 then scan_word(obj, s, at, sym, addend, dyn)
+      when 16, 17, 18, 19, 44, 45 then need_plt(sym, :addr) if dyn # (branches, jumps and calls)
       when 20 then need_got(sym)
       when 21 then need_gottp(sym)
-      when 22 then need_gd(sym) # (a static program's: __tls_get_addr stays, and the pair says module 1)
-      when 1, 2, 16, 17, 18, 19, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 44, 45, 51, 52, 53,
-           54, 55, 56, 57, 60, 61 then nil
+      when 22 then need_gd(sym) # (__tls_get_addr stays; a static program's pair says module 1)
+      when 1, 23, 26 # 32, PCREL_HI20, HI20: the address is in the program
+        if dyn then need_address(obj, s, sym, type)
+        elsif @pic && type != 23 && moves?(sym) then not_pic(obj, s, sym, type)
+        end
+      when 29 then not_pic(obj, s, sym, type) if @shared || dyn # (local exec)
+      when 24, 25, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 51, 52, 53, 54, 55, 56, 57, 60, 61 then nil
       else raise Unsupported, "RISC-V relocation type #{type} against #{sym.name || "a local symbol"} is not supported"
       end
       false
@@ -189,9 +200,12 @@ module Nfld
       when 20 then got_slot(sym.got) + addend - place
       when 21 then got_slot(sym.gottp) + addend - place
       when 22 then got_slot(sym.gd) + addend - place
-      else address(sym) + addend - place
+      else riscv_absolute?(sym) ? addend : address(sym) + addend - place
       end
     end
+
+    # A weak name that nothing defines is 0, which a program that moves cannot reach from where it is: its auipc becomes a lui
+    def riscv_absolute?(sym) = @pic && sym.kind < WEAK && !sym.canonical && sym.plt < 0
 
     # The relocations of s that others look for, by their place: a %pcrel_hi, and a uleb128's first half
     def riscv_pairs(s)
@@ -227,6 +241,7 @@ module Nfld
       when 20, 21, 22, 23 # GOT_HI20, TLS_GOT_HI20, TLS_GD_HI20, PCREL_HI20
         v = riscv_hi(type, sym, addend, place)
         fits(v, -0x80000800, 0x7ffff7ff, obj, s, sym, type)
+        riscv_bits(out, at, 0xf80, 0x37) if type == 23 && riscv_absolute?(sym)
         riscv_u(out, at, v)
       when 24, 25 # PCREL_LO12_I, _S: the symbol is the label of the auipc, whose relocation has the target
         pairs = riscv_pairs(s)

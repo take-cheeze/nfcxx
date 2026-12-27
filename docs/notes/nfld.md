@@ -110,8 +110,9 @@ GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and
 
 ## RISC-V
 
-A static riscv64 program (`riscv64-linux-gnu-gcc -static`, objects and archives) is linked too: `scripts/nfld-riscv.rb`. The
-objects say what the program is for, and one for another machine, or with another float ABI, is an error.
+riscv64 programs and shared libraries are linked too (`riscv64-linux-gnu-gcc`, static, PIE or not, `-shared`):
+`scripts/nfld-riscv.rb`. The objects say what the program is for, and one for another machine, or with another float ABI,
+is an error.
 
 - `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
   The bytes that are not needed go as the object is read, with its symbols and relocations moved, so nothing after that
@@ -120,7 +121,9 @@ objects say what the program is for, and one for another machine, or with anothe
   `jalr`, and nothing is addressed from `gp`.
 - TLS keeps what the compiler wrote; the GOT slots of a general-dynamic access hold module 1.
 - An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
-- Position-independent and dynamic programs, shared libraries, `-r` and compressed (RVC) relaxation are not done: exit 3.
+- Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).
+- In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
+- `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
 
 ## What it does not do
 
