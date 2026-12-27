@@ -56,6 +56,7 @@ PY
 cp "$ROOT/tools/edg_utf8_column.h" "$TREE/src/"
 cp "$ROOT/tools/edg-tidy/edg_tidy_bridge.cc" "$TREE/src/"
 cp "$ROOT/tools/edg-tidy/edg_tidy_bridge.h" "$TREE/src/"
+rm -rf "$TREE/src/ext" && mkdir -p "$TREE/src/ext" && cp "$ROOT"/tools/edg-tidy/ext/*.inc "$TREE/src/ext/"
 
 cp "$SRC/src/CMakeLists.txt" "$TREE/src/CMakeLists.txt"
 cat >> "$TREE/src/CMakeLists.txt" <<'EOF'

@@ -1,4 +1,5 @@
 #include "tier2_checks.h"
+#include "ext.h"
 #include "edg_tidy_bridge.h"
 
 #include <regex>
@@ -396,6 +397,11 @@ void run_tier2_checks(const SourceBuffer &buf,
       const std::string head = buf.text.substr(s, at - s);
       if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
     }
+    bool keep = true;
+    for (const Extension &e : extensions()) {
+      if (keep && e.post != nullptr) keep = e.post(buf, at, sd.entity_name, d);
+    }
+    if (!keep) continue;
     /* clang reports these at the start of the declaration. */
     if (d.check == "readability-identifier-length") {
       const size_t s = buf.text.find_last_of(";{}\n", at);

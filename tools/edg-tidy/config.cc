@@ -1,4 +1,5 @@
 #include "config.h"
+#include "ext.h"
 #include "diagnostic.h"
 
 #include <climits>
@@ -10,7 +11,12 @@
 
 namespace edgtidy {
 
-const std::vector<CheckInfo> &all_checks() {
+std::vector<Extension> &extensions() {
+  static std::vector<Extension> kExtensions;
+  return kExtensions;
+}
+
+static const std::vector<CheckInfo> &builtin_checks() {
   static const std::vector<CheckInfo> kChecks = {
       /* Tier 1 (fast, no headers needed) — 55 checks */
       {"readability-braces-around-statements", 1, true, nullptr},
@@ -388,6 +394,15 @@ const std::vector<CheckInfo> &all_checks() {
   return kChecks;
 }
 
+const std::vector<CheckInfo> &all_checks() {
+  static const std::vector<CheckInfo> kAll = [] {
+    std::vector<CheckInfo> all = builtin_checks();
+    for (const Extension &e : extensions()) all.insert(all.end(), e.checks.begin(), e.checks.end());
+    return all;
+  }();
+  return kAll;
+}
+
 static std::string trim(const std::string &s) {
   size_t a = 0, b = s.size();
   while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
@@ -422,12 +437,22 @@ void CheckFilter::add_rules(const std::string &glob_list) {
 
 /* Style checks that would drown a run that names no checks. */
 static bool is_opt_in(const std::string &name) {
+  for (const Extension &e : extensions()) {
+    for (const char *n : e.opt_in) {
+      if (name == n) return true;
+    }
+  }
   return name == "readability-identifier-length" || name == "modernize-use-trailing-return-type" ||
          name == "modernize-use-ranges" || /* C++20 only */
          name.compare(0, 8, "fuchsia-") == 0 || name.compare(0, 8, "android-") == 0;
 }
 
 static bool renames(const std::string &name) {
+  for (const Extension &e : extensions()) {
+    for (const char *n : e.renames) {
+      if (name == n) return true;
+    }
+  }
   static const char *const kNames[] = {
       "misc-predictable-rand", "bugprone-random-generator-seed", "bugprone-command-processor",
       "bugprone-float-loop-counter", "bugprone-std-namespace-modification",

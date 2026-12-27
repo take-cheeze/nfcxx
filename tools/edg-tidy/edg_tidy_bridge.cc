@@ -897,8 +897,32 @@ static void tidy_check_static_object(a_variable_ptr v) {
   }
 }
 
+/* Semantic hooks of the ext/ files: each registers what it looks at. */
+struct SemExtension {
+  void (*expr)(an_expr_node_ptr) = NULL;
+  void (*statement)(a_statement_ptr) = NULL;
+  void (*routine)(a_routine_ptr, a_type_ptr owner) = NULL;
+  void (*type)(a_type_ptr) = NULL;
+  void (*scope)(a_scope_ptr) = NULL;
+};
+static std::vector<SemExtension> &sem_extensions() {
+  static std::vector<SemExtension> v;
+  return v;
+}
+struct RegisterSem {
+  explicit RegisterSem(const SemExtension &e) { sem_extensions().push_back(e); }
+};
+
+#include "ext/bugprone.inc"
+#include "ext/modern.inc"
+#include "ext/core.inc"
+#include "ext/libs.inc"
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.expr != NULL) e.expr(expr);
+  }
 
   if (expr->kind == enk_throw && expr->variant.throw_info != NULL) {
     a_throw_supplement_ptr ts = expr->variant.throw_info;
@@ -1369,6 +1393,9 @@ static a_boolean stmt_contains_exit_or_mod(a_statement_ptr stmt, a_variable_ptr 
 
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
+    for (const SemExtension &e : sem_extensions()) {
+      if (e.statement != NULL) e.statement(s);
+    }
     switch (s->kind) {
       case stmk_block:
         tidy_check_stmt(s->variant.block.statements);
@@ -1786,6 +1813,9 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals,
 }
 
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
+  }
   if (rout == NULL || rout->compiler_generated) return;
   if (g_visited->count(rout)) return;
   g_visited->insert(rout);
@@ -2194,6 +2224,9 @@ static void tidy_check_enum(a_type_ptr type) {
 }
 
 static void tidy_check_type(a_type_ptr type) {
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.type != NULL && type != NULL) e.type(type);
+  }
   if (type == NULL) return;
   if (type->kind == tk_integer && type->variant.integer.enum_type) {
     tidy_check_enum(type);
@@ -2353,6 +2386,9 @@ static void tidy_check_type(a_type_ptr type) {
 }
 
 static void tidy_check_scope(a_scope_ptr scope) {
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.scope != NULL && scope != NULL) e.scope(scope);
+  }
   if (scope == NULL) return;
   /* misc-unused-using-decls */
   for (a_using_decl_ptr ud = scope->using_declarations; ud != NULL; ud = ud->next) {

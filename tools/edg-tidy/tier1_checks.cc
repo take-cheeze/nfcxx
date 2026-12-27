@@ -1,4 +1,5 @@
 #include "tier1_checks.h"
+#include "ext.h"
 
 #include <cctype>
 #include <cstring>
@@ -11,19 +12,6 @@
 namespace edgtidy {
 
 namespace {
-
-struct Tok {
-  int kind = 0;
-  uint32_t line = 0;
-  uint32_t col = 0;
-  size_t offset = 0;
-  uint32_t len = 0;
-  std::string text;
-
-  bool is_id(const char *s) const {
-    return kind == EDG_TOK_IDENTIFIER && text == s;
-  }
-};
 
 struct MacroDef {
   std::string name;
@@ -166,6 +154,8 @@ void partition_tokens(const SourceBuffer &buf,
 }
 
 /* Match `(` -> `)`, `{` -> `}`, `[` -> `]`, `<` -> `>`. Returns closing index or npos. */
+}  // namespace
+
 size_t find_matching(const std::vector<Tok> &toks, size_t open_idx) {
   int open_k = toks[open_idx].kind;
   int close_k = (open_k == EDG_TOK_LPAREN) ? EDG_TOK_RPAREN
@@ -183,7 +173,11 @@ size_t find_matching(const std::vector<Tok> &toks, size_t open_idx) {
   return std::string::npos;
 }
 
+namespace {
+
 /* Find the end index (inclusive) of a single statement starting at `start`. */
+}  // namespace
+
 size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   if (start >= toks.size()) return std::string::npos;
   if (toks[start].kind == EDG_TOK_LBRACE) {
@@ -243,6 +237,8 @@ size_t find_statement_end(const std::vector<Tok> &toks, size_t start) {
   }
   return std::string::npos;
 }
+
+namespace {
 
 bool is_binary_macro_op(int k) {
   switch (k) {
@@ -1112,6 +1108,8 @@ void check_extra_token_rules(const SourceBuffer &buf,
   }
 }
 
+}  // namespace
+
 bool is_header_path(const std::string &path) {
   auto ew = [&](const char *suf) {
     size_t sl = std::strlen(suf);
@@ -1119,6 +1117,8 @@ bool is_header_path(const std::string &path) {
   };
   return ew(".h") || ew(".hpp") || ew(".hh") || ew(".hxx") || ew(".h++");
 }
+
+namespace {
 
 void check_wave2_token_rules(const SourceBuffer &buf,
                              const std::vector<Tok> &toks,
@@ -4305,6 +4305,10 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave5_rules(buf, code, is_cpp, filter, out_diags);
   check_wave7_rules(buf, code, is_cpp, filter, out_diags);
   check_wave8_rules(buf, code, is_cpp, filter, out_diags);
+  const TokenPass pass{buf, code, is_cpp, filter, out_diags};
+  for (const Extension &e : extensions()) {
+    if (e.tokens != nullptr) e.tokens(pass);
+  }
 }
 
 
