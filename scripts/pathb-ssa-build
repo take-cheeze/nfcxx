@@ -287,7 +287,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -297,6 +297,8 @@ def error_exit(msg)
 end
 
 $qbe_path = nil
+$math = "-M"      # tools/pathb-cg's flag for sqrt, fmin and fmax
+$vec_report = nil # the lines of its report on loops that are shown
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
 $function_sections = false   # --function-sections, --data-sections: see with_sections
 $data_sections = false
@@ -1134,6 +1136,11 @@ def with_table_sections(asm)
   end.join
 end
 
+# Does the module define one of the functions that tools/pathb-cg -M takes for the C library's?
+def math_defined?(il)
+  %w[sqrt fmin fmax].any? { |n| [n, "#{n}f"].any? { |s| il.include?(" $#{s}(") && il.match?(/^[^%\n]*function [^\n]*\$#{s}\(/) } }
+end
+
 # The assembly of the QBE IL text, or nil with the QBE error text in `err`. QBE reads the IL from its standard input (no
 # temporary file: the native build of this script has no Dir.mktmpdir).
 def assemble(il)
@@ -1142,8 +1149,10 @@ def assemble(il)
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
   qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+  qbe_args << $math if $math && qbe_args[1].start_with?("amd64") && !math_defined?(il)
   asm, err, st = Open3.capture3(codegen_binary, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
+  err.each_line { |l| warn(l.chomp) if l.match?($vec_report) } if $vec_report
 
   [$function_sections ? with_table_sections(asm) : asm, nil]
 end
@@ -1168,9 +1177,11 @@ def assemble_obj(il, tail_asm, output)
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
   qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+  qbe_args << $math if $math && qbe_args[1].start_with?("amd64") && !math_defined?(il)
   qbe_args.push("--obj", "-o", output)
   stdin = tail_asm.empty? ? il : "#{il}\n# pathb-cg-asm-tail\n#{tail_asm}"
   _, err, st = Open3.capture3(codegen_binary, *qbe_args, "-", stdin_data: stdin)
+  err.each_line { |l| warn(l.chomp) if l.match?($vec_report) } if $vec_report && st.success?
   [st.exitstatus || 1, err]
 end
 
@@ -1312,6 +1323,11 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--math=lib" then $math = nil         # sqrt, fmin and fmax stay calls
+  when "--math=noerrno" then $math = "-Me"   # and sqrt sets no errno
+  when "--vec-report=optimized" then $qbe_flags << "-R"; $vec_report = /: loop vectorized/
+  when "--vec-report=missed" then $qbe_flags << "-R"; $vec_report = /: loop not vectorized/
+  when "--vec-report=all" then $qbe_flags << "-R"; $vec_report = /: loop /
   when "--optsize" then $qbe_flags << "-z"
   when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true

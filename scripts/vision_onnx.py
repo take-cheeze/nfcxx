@@ -26,8 +26,12 @@ import onnx
 from onnx import TensorProto, checker, helper, numpy_helper, shape_inference
 
 import vision_filters
+import vision_filters_geq
 import vision_filters_key
 import vision_filters_time
+import vision_filters_360
+import vision_filters_denoise
+import vision_filters_warp
 import vision_ints
 import vision_resize
 import vision_swscale
@@ -103,7 +107,8 @@ OPS = {
 
 
 # Those that are written in scripts, on planes: (domain, name) -> (attributes, f(Ints, planes, attributes) -> planes)
-WRITTEN = {(d, n): v for d, m in ((CV, vision_resize), (FF, vision_swscale), (FF, vision_filters), (FF, vision_filters_time), (FF, vision_filters_key)) for n, v in m.WRITTEN.items()}
+WRITTEN = {(d, n): v for d, m in ((CV, vision_resize), *((FF, m) for m in (vision_swscale, vision_filters, vision_filters_time, vision_filters_key, vision_filters_warp, vision_filters_geq,
+                                                              vision_filters_denoise, vision_filters_360))) for n, v in m.WRITTEN.items()}
 
 
 def custom_node(domain, name, inp, out, **attrs):
@@ -111,7 +116,9 @@ def custom_node(domain, name, inp, out, **attrs):
     want = (WRITTEN if (domain, name) in WRITTEN else OPS)[domain, name][0]
     if set(attrs) != set(want):
         raise ValueError(f"{domain}::{name} has the attributes {', '.join(want) or 'none'}")
-    return helper.make_node(name, *([v] if isinstance(v, str) else list(v) for v in (inp, out)), domain=domain, **attrs)
+    node = helper.make_node(name, *([v] if isinstance(v, str) else list(v) for v in (inp, out)), domain=domain, **{k: v for k, v in attrs.items() if v != []})
+    node.attribute.extend(helper.make_attribute(k, v, attr_type=onnx.AttributeProto.INTS) for k, v in attrs.items() if v == [])
+    return node
 
 
 def attributes(node):
