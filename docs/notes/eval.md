@@ -88,7 +88,7 @@ snippet. `bind(name, obj, "spelling")` and `eval<R>(code, "spelling")` override 
 |---|---|---|
 | driver | `set_driver`, env `NFCXX`, `-DNFCEVAL_DEFAULT_DRIVER="path"`, `<repo>/nfcxx` found from `__FILE__`, `nfcxx` on PATH | in that order |
 | cache dir | `set_cache_dir`, env `NFCEVAL_CACHE` | `$TMPDIR` (or `/tmp`)`/nfceval-cache-<uid>`, mode 0700 |
-| backend | environment `NFCXX_BACKEND=gcc|qbe`, or `add_flag("--backend=gcc")` | the driver's default (qbe) |
+| backend | environment `NFCXX_BACKEND=gcc|pathb`, or `add_flag("--backend=gcc")` | the driver's default (pathb) |
 | flags | `add_flag("-I...")`, `-D...`, ... | none |
 | compile timeout | `set_compile_timeout(seconds)`, 0 disables | 300 s, the compiler's process group is killed |
 | route | `set_route(Engine::Route::jit)`, env `NFCEVAL_JIT=pathb` | `shared_object` (`nfcxx -shared` + `dlopen`) |
