@@ -456,10 +456,11 @@ def ssa_build_status(timeout_s, args, err, size)
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   limit = mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", script.size > 1 || LTO[:part] ? 1024 * 1024 : 16 * 1024 * 1024)
   exe = begin
-    # A part of a module (--lto-part) is a few MB of IR, where the helper now takes about a third less time than CRuby
-    # without YJIT (a 3.7 MB part of sqlite3.c: 6.4 s against 9.8 s, 290 MB, the same assembly). Up to 16 parts run at once,
-    # so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free memory.
-    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920 && !ruby_yjit?
+    # A part of a module (--lto-part) is a few MB of IR, where the helper takes less time than CRuby, with YJIT too (eight 2 MB
+    # parts of mrbbc's C: 0.5 to 1.8 s each against 1.8 to 2.7 s, the same assembly; docs/notes/mrbbc-pathb-speed.md). Up to 16
+    # parts run at once, so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free
+    # memory.
+    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920
     NfcxxMrbbc.exe("pathb-ssa-build") if forced || part || size <= limit
   rescue NfcxxMrbbc::Unavailable => e
     die(e.message)

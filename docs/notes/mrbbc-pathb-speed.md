@@ -132,7 +132,11 @@ it builds the other helpers. `scripts/pathb-cc.rb` uses them as follows:
 
 - `pathb-ssa-build` (the SSA route, the default emitter):
   - It uses the native helper when the helper is built and fresh and the input is at most `NFCXX_SSA_BUILD_MRBBC_MAX`
-    bytes (default 1048576, 1 MiB). Otherwise it runs `scripts/pathb-ssa-build` under CRuby.
+    bytes (default 16 MiB; 1 MiB for the merged module of a link). Otherwise it runs `scripts/pathb-ssa-build` under CRuby.
+  - A part of a large unit or of a merged module (`--lto-part`) also goes to the helper while 1920 times its size is
+    within the free memory, whether or not the CRuby has YJIT. It used to go to a CRuby with YJIT. On a 1.7 MB file of
+    mrbbc's whole-world C (eight parts of about 2 MB of IR, CRuby 4.0.6) a part took 0.5 to 1.8 s in the helper against
+    1.8 to 2.7 s under CRuby with YJIT, with the same object.
   - `NFCXX_PATHB_SSA_BUILD_BACKEND=mrbbc` forces the helper for every size. `=ruby` never uses it.
   - If the helper exits with a status other than the script's own (0, 3 for a refusal, 5 for `-mno-sse`, 124 for a
     timeout) and was not forced, the driver reruns the script under CRuby.

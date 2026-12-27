@@ -8222,6 +8222,18 @@ static void ir_init_constant(ir_val dst, a_constant_ptr c, a_type_ptr t)
         ir_store(elem, sub.s, v.s, 0);
       }
     }
+    /* The elements the list does not name are zero. A host unit of C zeroes them as one range (`unsigned char b[640] = {0}`
+       is one memset, not 639 stores): byte-aligned elements past 32 bytes are a zero-fill (a call of memset), else the
+       widest aligned stores, as `= {}` has them. A device unit's emitters may have no zero-fill, a volatile element keeps
+       its own store, and C++ keeps the element-wise form of its goldens. */
+    if (i < n && C_mode() && !ir_is_volatile(elem) && getenv("NFCXX_IR_DEVICE") == NULL) {
+      unsigned long long left = (n - i) * esz;
+      if (ir_align_of(elem) == 1 && left > 32)
+        ir_emit(ir_fmt("(zero-fill %llu %s)", left, ir_subobject(dst.s, i * esz, integer_type(ik_unsigned_char), 0).s));
+      else
+        ir_zero_bytes(dst.s, i * esz, left, ir_align_of(elem));
+      i = n;
+    }
     for (; i < n; i++) ir_zero_object(ir_subobject(dst.s, i * esz, elem, 0), elem);
     ir_note(4, dik_constant, 1);
     return;
