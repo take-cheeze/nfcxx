@@ -9892,8 +9892,9 @@ class LocalLifetime
       replay_blocks(incoming, @infer_loan_ends) { |id, s| @at = id; step(@nodes[id][0], s) }
     end
     @report = true
-    # A summary that says nothrow must not describe a body that calls a throwing callee.
-    diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
+    # A summary that says nothrow must not describe a body that calls a throwing callee, unless it is noexcept: what is thrown there ends
+    # the program.
+    diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws] && @fn_form.none? { |x| bh(x) == 'eh-noexcept' }
     # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried
     # after the sources, so a caller may keep it past the arguments' lifetimes.
     diagnostic('contract-return-mismatch', 'external memory') if @summary && @summary[:alias] && @ret_external && !@ret_source
