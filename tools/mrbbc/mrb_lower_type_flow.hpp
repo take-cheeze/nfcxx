@@ -73,6 +73,87 @@ std::vector<int> flow_targets(const Shared &sh, int recv, const std::string &nam
   return out;
 }
 
+// The class or module that declares method m ("" when the lowering names none)
+std::string flow_home(const Shared &sh, int m) {
+  std::string home = method_home_raw(sh, m);
+  for (char &ch : home) {
+    if (ch == '|') ch = ':';
+  }
+  return home;
+}
+
+// The superclasses of class cls and every module they include or prepend (unknown: one of them has a mixin the lowering
+// could not name)
+std::set<std::string> flow_ancestors(const std::string &cls, bool &unknown) {
+  std::set<std::string> seen;
+  std::vector<std::string> todo{cls};
+  if (const auto chain = g_class_chain.find(cls); chain != g_class_chain.end()) todo = chain->second;
+  while (!todo.empty()) {
+    const std::string at = todo.back();
+    todo.pop_back();
+    if (!seen.insert(at).second) continue;
+    unknown = unknown || (g_chain_unknown.count(at) != 0 && kCoreSuper.count(at) == 0);
+    for (const auto *mixed : {&g_includes, &g_prepends}) {
+      if (const auto it = mixed->find(at); it != mixed->end()) todo.insert(todo.end(), it->second.begin(), it->second.end());
+    }
+  }
+  return seen;
+}
+
+// METHOD_MISSING: whether a send of name to a receiver of kind recv may run the program's method_missing: the receiver may be
+// an instance of a class that has one (g_flow.mm_classes) and no public method of the name on its chain. Only instance
+// methods of the program's own classes and modules get here (mm_local), so a class object's or a core value's send never does.
+bool flow_mm_reach(const Shared &sh, int recv, const std::string &name) {
+  if (g_flow.mm_classes.empty()) return false;
+  const int k = ty_strip_nil(recv);
+  if (k == kTyBot || ty_exact_core(k) || ty_is_cls(k) || ty_is_cls_sub(k) || ty_is_mod(k)) return false;
+  const int id = flow_class(recv);
+  const auto named = sh.methods_named.find(name);
+  for (const auto &[cls, chain] : g_flow.mm_classes) {
+    if (id >= 0) {
+      const std::string &want = g_fact_classes[static_cast<std::size_t>(id)];
+      if (ty_is_inst_x(k) ? cls != want : chain.count(want) == 0) continue;
+    }
+    bool defines = false;
+    if (named != sh.methods_named.end()) {
+      for (const int m : named->second) {
+        const mrb::Irep *body = m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() ? sh.methods[static_cast<std::size_t>(m)] : nullptr;
+        if (body != nullptr && sh.singleton_bodies.count(body) != 0) continue;
+        const std::string home = flow_home(sh, m);
+        // (a private or protected method is method_missing's for a send with a receiver)
+        defines = defines || (chain.count(home) != 0 && !direct_visibility_blocked(sh, home, name));
+      }
+    }
+    if (!defines) return true;
+  }
+  return false;
+}
+
+// Whether every method_missing is an instance method that a class or module of the program declares, so that only the sends
+// flow_mm_reach names can run one
+bool flow_mm_local(const Shared &sh) {
+  if (sh.native_names.count("method_missing") != 0 || sh.top.count("method_missing") != 0 || sh.direct_no_bind.count("method_missing") != 0)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == "method_missing" || al.second == "method_missing") return false;
+  }
+  const auto named = sh.methods_named.find("method_missing");
+  if (named == sh.methods_named.end()) return false;  // (defined some way the lowering does not list)
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return false;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.instance_defs.count(body) == 0 || sh.singleton_bodies.count(body) != 0) return false;
+    const std::string home = flow_home(sh, m);
+    if (home.empty() || kCoreSuper.count(home) != 0) return false;
+    // (included in Object, Kernel or another core class, it would answer every object)
+    bool unknown = false;
+    for (const auto &core : kCoreSuper) {
+      if (flow_ancestors(core.first, unknown).count(home) != 0) return false;
+    }
+  }
+  return true;
+}
+
 // The kind of what a send of name to a receiver of kind recv gives (kTyNone: anything)
 int flow_result(const Shared &sh, int recv, const std::string &name) {
   struct Quiet {
@@ -80,7 +161,7 @@ int flow_result(const Shared &sh, int recv, const std::string &name) {
     ~Quiet() { --g_arrs.quiet; }
   } quiet;
   if (recv == kTyBot) return kTyBot;
-  if (sh.methods_named.count(name) == 0) return kTyNone;
+  if (sh.methods_named.count(name) == 0 || flow_mm_reach(sh, recv, name)) return kTyNone;
   auto known = g_flow.bindable.find(name);
   if (known == g_flow.bindable.end())
     known = g_flow.bindable.emplace(name, bindable_name(sh, name, true) && !is_foreign_singleton(name)).first;
@@ -297,7 +378,8 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
   if (sh.direct_disabled || g_self_fact.empty()) return "a rebinding of methods";
   if (g_subclass_unknown || g_chain_unknown_global) return "a class not known";
   if (sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return "methods defined at run time";
-  if (sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) return "method_missing";
+  if ((sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) && !flow_mm_local(sh))
+    return "method_missing";
   const bool named = options.native_names_given && !sh.native_owners.empty() && !options.type_flow_in.empty();
   if (!sh.native_names.empty() && !named) return "natives of unknown calls";
   static const std::set<std::string> computed = {
@@ -430,7 +512,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     }
   }
 
-  for (const char *hook : {"coerce", "method_added", "singleton_method_added", "method_removed", "method_undefined", "to_ary", "to_hash",
+  for (const char *hook : {"method_missing", "coerce", "method_added", "singleton_method_added", "method_removed", "method_undefined", "to_ary", "to_hash",
                            "respond_to_missing?", "prepended", "const_added", "deconstruct", "deconstruct_keys", "append_features",
                            "prepend_features", "extend_object"})
     open.insert(hook);
@@ -449,6 +531,19 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
            (name != "initialize" && (options.native_names.count(name) != 0 || mruby_builtin_name(name)));
   };
   const bool new_open = !g_new_safe || open.count("new") != 0;
+  // METHOD_MISSING: the classes whose instances may run one
+  if (sh.defined.count("method_missing") != 0) {
+    std::set<std::string> owners;
+    for (const int m : sh.methods_named.at("method_missing")) owners.insert(flow_home(sh, m));
+    for (const auto &chain : g_class_chain) {
+      if (kCoreSuper.count(chain.first) != 0) continue;
+      bool unknown = false;
+      std::set<std::string> up = flow_ancestors(chain.first, unknown);
+      bool has = unknown;  // (a mixin of no name may bring one)
+      for (const std::string &home : owners) has = has || up.count(home) != 0;
+      if (has) fl.mm_classes.emplace_back(chain.first, std::move(up));
+    }
+  }
   std::map<int, std::vector<int>> writer;  // an attr_writer's number -> the kind given it (one element)
   std::map<int, std::vector<int> *> params_of_method;
   std::set<int> loose;  // the methods that take more than their required parameters
@@ -1136,8 +1231,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                 } else if (!mruby_builtin_name(name) && sh.native_names.count(name) == 0 && name != "new") {
                   // a method of the program's: each one the call may reach only yields
                   const std::vector<int> targets = flow_targets(sh, recv, name);
-                  verdict = targets.empty() ? 0 : 1;
-                  bool unused = !targets.empty();
+                  verdict = targets.empty() || flow_mm_reach(sh, recv, name) ? 0 : 1;
+                  bool unused = verdict == 1;
                   for (const int m : targets) {
                     if (sh.accessors.count(m) != 0 || !runs_block_now(m)) verdict = 0;
                     unused = unused && verdict == 1 && block_value_unused(m);
@@ -1443,7 +1538,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             pass(m, args, positional, kw);
           }
           // (ARRAY_ELEMS: no method of the program takes the arguments: a NoMethodError, or code the flow does not see)
-          if (passes == passed && !arrs_args_kept) {
+          // (METHOD_MISSING: it may take them too, whatever the builtin of the name would keep)
+          if ((passes == passed && !arrs_args_kept) || (!sup && flow_mm_reach(sh, recv, name))) {
             for (const int v : args) arrs_lose(v);
             for (const auto &kv : kws) arrs_lose(kv.second);
           }
