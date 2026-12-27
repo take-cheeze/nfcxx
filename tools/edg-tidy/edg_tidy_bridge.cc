@@ -777,20 +777,30 @@ static void tidy_check_wave7_class(a_type_ptr type) {
 
 static void tidy_check_length(a_source_correspondence *sc, const char *what) {
   const char *name = tidy_name(sc);
-  if (name == NULL || name[0] == '\0' || name[1] == '\0') {
-    if (name == NULL || name[0] == '\0') return;
-  } else if (name[2] != '\0') {
-    return;
+  if (name == NULL || name[0] == '\0') return;
+  /* The options' names, and clang-tidy's defaults for them. */
+  const char *kind = "Variable", *ignore = "";
+  int min = 3;
+  if (strcmp(what, "parameter") == 0) {
+    kind = "Parameter", ignore = "^[n]$";
+  } else if (strcmp(what, "loop variable") == 0) {
+    kind = "LoopCounter", ignore = "^[ijk_]$", min = 2;
+  } else if (strcmp(what, "exception variable") == 0) {
+    kind = "Exception", ignore = "^[e]$", min = 2;
   }
-  /* clang-tidy's default exceptions: loop counters, `e` in a catch, `n` parameters. */
-  if (name[1] == '\0') {
-    if (strcmp(what, "parameter") == 0 && name[0] == 'n') return;
-    if (strcmp(what, "loop variable") == 0 && strchr("ijk_", name[0])) return;
-    if (strcmp(what, "exception variable") == 0 && name[0] == 'e') return;
-  }
+  char option[64];
+  snprintf(option, sizeof(option), "Minimum%sNameLength", kind);
+  min = (int)edg_tidy_option_int("readability-identifier-length", option, min);
+  const int length = (int)strlen(name);
+  if (length >= min) return;
+  snprintf(option, sizeof(option), "Ignored%s%sNames", kind,
+           strcmp(kind, "Exception") == 0 ? "Variable" : "");
+  const char *set = edg_tidy_option("readability-identifier-length", option);
+  if (set != NULL) ignore = set;
+  if (ignore[0] != '\0' && edg_tidy_regex_found(ignore, name)) return;
   char msg[160];
-  snprintf(msg, sizeof(msg), "%s name '%s' is too short, expected at least 3 characters",
-           strcmp(what, "loop variable") == 0 ? "variable" : what, name);
+  snprintf(msg, sizeof(msg), "%s name '%s' is too short, expected at least %d characters",
+           strcmp(what, "loop variable") == 0 ? "variable" : what, name, min);
   tidy_report(&sc->decl_position, "readability-identifier-length", msg, name);
 }
 
@@ -2047,12 +2057,23 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
             const char *n2 = tidy_name(&p->source_corresp);
             if (n1 && n1[0] && n2 && n2[0] &&
                 skip_typerefs(prev_p->type) == skip_typerefs(p->type)) {
+              /* MinimumLength: how many in a row share the type. */
+              int length = 2;
+              for (a_variable_ptr q = p->next;
+                   q != NULL && q->type != NULL && skip_typerefs(q->type) == skip_typerefs(p->type);
+                   q = q->next) {
+                ++length;
+              }
               a_line_number sline = 0;
+              if (length < edg_tidy_option_int("bugprone-easily-swappable-parameters", "MinimumLength", 2)) {
+                prev_p = p;
+                continue;
+              }
               if (tidy_in_primary(&prev_p->source_corresp.decl_position, &sline)) {
                 char msg[512];
                 snprintf(msg, sizeof(msg),
-                         "2 adjacent parameters of '%s' of similar type ('%s', '%s') are easily swapped by mistake",
-                         rname ? rname : "function", n1, n2);
+                         "%d adjacent parameters of '%s' of similar type ('%s', '%s') are easily swapped by mistake",
+                         length, rname ? rname : "function", n1, n2);
                 push_sem_diag(EDG_SEM_SWAPPABLE_PARAMS,
                               "bugprone-easily-swappable-parameters",
                               (uint32_t)sline,
@@ -2254,6 +2275,7 @@ static void tidy_check_type(a_type_ptr type) {
   a_boolean dtor_is_protected = FALSE;
   a_boolean user_dtor = FALSE, user_copy_ctor = FALSE, user_copy_assign = FALSE;
   a_boolean user_move_ctor = FALSE, user_move_assign = FALSE;
+  a_boolean dtor_is_defaulted = FALSE, copy_is_deleted = TRUE;
 
   for (an_il_entity_list_entry_ptr entry = supp->member_declarations;
        entry != NULL; entry = entry->next) {
@@ -2264,6 +2286,7 @@ static void tidy_check_type(a_type_ptr type) {
           if (r->is_virtual) has_virtual = TRUE;
           if (r->special_kind == sfk_destructor) {
             user_dtor = TRUE;
+            dtor_is_defaulted = r->is_defaulted;
             if (r->is_virtual) has_virtual_dtor = TRUE;
             if (r->source_corresp.access == as_protected ||
                 r->source_corresp.access == as_private) {
@@ -2284,10 +2307,10 @@ static void tidy_check_type(a_type_ptr type) {
                 if (tgt == type) {
                   if (r->special_kind == sfk_constructor) {
                     if (pt->variant.pointer.is_rvalue_reference) user_move_ctor = TRUE;
-                    else user_copy_ctor = TRUE;
+                    else user_copy_ctor = TRUE, copy_is_deleted &= r->is_deleted;
                   } else {
                     if (pt->variant.pointer.is_rvalue_reference) user_move_assign = TRUE;
-                    else user_copy_assign = TRUE;
+                    else user_copy_assign = TRUE, copy_is_deleted &= r->is_deleted;
                   }
                   /* modernize-use-equals-delete: private unimplemented copy ctor / assign */
                   if (r->source_corresp.access == as_private &&
@@ -2373,7 +2396,15 @@ static void tidy_check_type(a_type_ptr type) {
   if (special_count > 0) {
     a_boolean rule_of_3 = user_dtor && user_copy_ctor && user_copy_assign;
     a_boolean rule_of_5 = rule_of_3 && user_move_ctor && user_move_assign;
-    if (!rule_of_3 && !rule_of_5) {
+    const char *smf = "cppcoreguidelines-special-member-functions";
+    const a_boolean no_moves = !user_move_ctor && !user_move_assign;
+    const a_boolean allowed =
+        (special_count == 1 && user_dtor && dtor_is_defaulted &&
+         edg_tidy_option_bool(smf, "AllowSoleDefaultDtor", FALSE)) ||
+        (rule_of_3 && no_moves && edg_tidy_option_bool(smf, "AllowMissingMoveFunctions", FALSE)) ||
+        (rule_of_3 && no_moves && copy_is_deleted &&
+         edg_tidy_option_bool(smf, "AllowMissingMoveFunctionsWhenCopyIsDeleted", FALSE));
+    if (!rule_of_3 && !rule_of_5 && !allowed) {
       char msg[512];
       snprintf(msg, sizeof(msg),
                "class '%s' defines some special member functions but not all (Rule of 3/5)",

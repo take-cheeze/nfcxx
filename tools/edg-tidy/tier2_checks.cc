@@ -261,7 +261,7 @@ void warmup_host_toolchain() {
   (void)get_host_toolchain();
 }
 
-void run_tier2_checks(const SourceBuffer &buf,
+bool run_tier2_checks(const SourceBuffer &buf,
                       bool is_cpp,
                       bool is_cuda,
                       const std::vector<std::string> &extra_flags,
@@ -275,7 +275,7 @@ void run_tier2_checks(const SourceBuffer &buf,
       break;
     }
   }
-  if (!any_tier2) return;
+  if (!any_tier2) return true;
 
   /* Check if user specified -std= */
   std::string std_flag;
@@ -355,8 +355,8 @@ void run_tier2_checks(const SourceBuffer &buf,
 
   EdgSemanticDiag *sem_diags = nullptr;
   size_t sem_count = 0;
-  (void)edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
-                              &sem_diags, &sem_count);
+  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
+                                           &sem_diags, &sem_count);
 
   for (size_t i = 0; i < sem_count; ++i) {
     const EdgSemanticDiag &sd = sem_diags[i];
@@ -403,7 +403,8 @@ void run_tier2_checks(const SourceBuffer &buf,
     }
     if (!keep) continue;
     /* clang reports these at the start of the declaration. */
-    if (d.check == "readability-identifier-length") {
+    if (d.check == "readability-identifier-length" &&
+        !find_option(d.check, "IgnoredLoopCounterNames")) {
       const size_t s = buf.text.find_last_of(";{}\n", at);
       const std::string head = buf.text.substr(s == std::string::npos ? 0 : s + 1,
                                                at - (s == std::string::npos ? 0 : s + 1));
@@ -455,6 +456,7 @@ void run_tier2_checks(const SourceBuffer &buf,
   }
 
   edg_tidy_free_diags(sem_diags, sem_count);
+  return status == 0;
 }
 
 }  // namespace edgtidy

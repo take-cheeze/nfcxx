@@ -316,7 +316,7 @@ out_cfg="$("$BIN" --fast "$TMP/proj/sub/a.cc")"
 rc_cfg=$?
 set -e
 assert_eq ".clang-tidy WarningsAsErrors exit code 1" "$rc_cfg" "1"
-assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr]"
+assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr,-warnings-as-errors]"
 assert_not_contains ".clang-tidy disables braces check" "$out_cfg" "readability-braces-around-statements"
 
 echo "=== 8. -p compile_commands.json ==="
