@@ -14,7 +14,7 @@
 require_relative "nfcxx-iseq-cache"
 if $PROGRAM_NAME == __FILE__
   ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
-                    "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
+                    "--disable=gems", *NfcxxIseqCacheOpt.encoding(ENV["RUBYOPT"]), *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 end
 
 require "etc"
@@ -22,6 +22,7 @@ require "fileutils"
 require "tmpdir"
 require_relative "nfcc-args"
 require_relative "nfcxx-pch"
+require_relative "nfcxx-isa-macros"
 
 ROOT = File.expand_path("..", __dir__)
 
@@ -92,6 +93,7 @@ def front_setup(config)
   env.host_version_line = lambda do
     NfcxxQuery.host_line(host) # with "Free Software Foundation" for a gcc: Meson knows a compiler by it
   end
+  env.isa_macros = ->(isa) { NfcxxIsaMacros.options(isa) }
   # -fshort-wchar: the host preprocessor shows a wide literal (the same options, as nfcc's pathb_reason runs it)
   env.wide_literal = lambda do |state, csrc|
     wide = File.join(env.tmp, "wide#{state.k}.i")

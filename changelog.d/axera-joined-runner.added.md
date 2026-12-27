@@ -1,0 +1,1 @@
+- `tools/axera/plamo3/run_joined.py`: PLaMo 3 on the AX8850 with layers built without Pulsar2. With 4-bit weights and draft trees a token takes 61 ms instead of 105, with 8-bit weights 98. The layers write their new K/V to its place in the cache on the card (`program_gen.Shape(in_place=True)`).

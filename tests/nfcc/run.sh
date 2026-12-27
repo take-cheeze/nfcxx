@@ -376,7 +376,7 @@ if ! pb -c "$tmp/vec.c" -o "$tmp/x.o" >/dev/null 2>&1; then
     ok "NFCXX_PATHB_FALLBACK=gcc: gcc builds it, the log says why" || bad "NFCXX_PATHB_FALLBACK=gcc" "$(tail -1 "$tmp/log")"
 else bad "vec.c is refused by Path B (the fallback test's input)" "it builds now: use another unit"; fi
 # the instrumentation options stay refused: gcc would instrument, QBE's output would not
-refuses "-fsanitize refused" "fsanitize" pb -c -fsanitize=address "$tmp/a.c" -o "$tmp/x.o"
+refuses "-fsanitize=address refused" "fsanitize" pb -c -fsanitize=address "$tmp/a.c" -o "$tmp/x.o"
 refuses "C++ refused" "C++" pb -c -x c++ "$tmp/a.c" -o "$tmp/x.o"
 refuses "unknown backend refused" "unknown NFCXX_BACKEND" env NFCXX_BACKEND=nope "$nfcc" -c "$tmp/a.c"
 

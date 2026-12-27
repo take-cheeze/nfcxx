@@ -352,7 +352,7 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
                  cur.is(EDG_TOK_COMMA) || prev.is(EDG_TOK_EXCLAIM)) {
         cur.space_required_before = false;
       } else if (cur.is(EDG_TOK_LPAREN) && prev.is(EDG_TOK_IDENTIFIER) &&
-                 !prev.is_text("if") && !prev.is_text("elif") && !prev.is_text("defined")) {
+                 !prev.is_text("if") && !prev.is_text("elif")) {
         cur.space_required_before = false;
       } else {
         cur.space_required_before = true;
@@ -368,7 +368,10 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
       continue;
     }
     if (prev.is_comment) {
-      cur.space_required_before = true;
+      bool no_space = (prev.role == TokenRole::BlockComment) &&
+                      (cur.is(EDG_TOK_COMMA) || cur.is(EDG_TOK_SEMI) ||
+                       cur.is(EDG_TOK_RPAREN) || cur.is(EDG_TOK_RBRACKET));
+      cur.space_required_before = !no_space;
       cur.can_break_before = (prev.role == TokenRole::BlockComment);
       cur.must_break_before = (prev.role == TokenRole::LineComment);
       continue;
@@ -489,6 +492,9 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
     /* Inline `{` / `}` */
     if (prev.is(EDG_TOK_LBRACE) && cur.is(EDG_TOK_RBRACE)) {
       sp = false;
+    } else if (style.cpp11_braced_list_style &&
+               (prev.is(EDG_TOK_LBRACE) || cur.is(EDG_TOK_RBRACE))) {
+      sp = false;
     }
     /* Ellipsis `...` */
     if (cur.is(EDG_TOK_ELLIPSIS) &&
@@ -538,7 +544,10 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
       }
     } else if (cur.is(EDG_TOK_QUESTION) || cur.role == TokenRole::ConditionalExpr) {
       can_break = true;
-      penalty = 40;
+      penalty = style.break_before_ternary_operators ? 35 : 150;
+    } else if (prev.role == TokenRole::ConditionalExpr && !cur.is(EDG_TOK_LBRACE)) {
+      can_break = true;
+      penalty = style.break_before_ternary_operators ? 150 : 35;
     } else if (prev.is(EDG_TOK_STRING) && cur.is(EDG_TOK_STRING)) {
       can_break = true;
       penalty = 15;

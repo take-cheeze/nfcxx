@@ -19,7 +19,7 @@ struct TierLoop;
 // A node, seen through the interface the tier needs: its kind, its operator, and its children. Everything the lowering knows
 // about the node classes of nfcast_nodes.cpp is in this struct; a node of a class it does not list is K_NONE (not a kernel).
 struct TierView {
-  enum Kind {
+  enum Kind : int {  // a fixed type: the JIT has values of its own past the enumerators (nfcast_jit.hpp)
     K_NONE,
     // expressions
     K_CONST,   // k

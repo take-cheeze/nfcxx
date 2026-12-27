@@ -26,6 +26,8 @@ class Joined(Machine):
     """The engine model of the MatMul test, with the main engine's jobs of the norm test
     and the matrix engines' jobs of the linear layers."""
 
+    in_place = False  # outputs are written in part
+
     def __init__(self, qs, par, inputs, out_shape, cores=1, more=(), types=None):
         """``more``: the shapes of further outputs, of 16-bit codes but for ``types``."""
         super().__init__(qs, par, inputs, out_shape, cores)
@@ -38,7 +40,7 @@ class Joined(Machine):
     def run(self, order):
         y = super().run(order)
         first = self.out + 1
-        assert all((n == 1).all() for n in self.wrote_io[first:])
+        assert self.in_place or all((n == 1).all() for n in self.wrote_io[first:])
         parts = zip(self.io[first:], self.more, self.types, strict=True)
         codes = [x.view(t).reshape(s) for x, s, t in parts]
         return (y, *codes) if codes else y
@@ -141,39 +143,65 @@ class Joined(Machine):
 
     def matrix(self, e, r, launch):
         state = self.state[e]
-        linear = r[0x370] in (0x40018, 0x4005C)
+        linear = r[0x370] in (0x40018, 0x4005C, 0x40010, 0x40054)
         if not linear:
             return super().matrix(e, r, launch)
         assert not any(r[t] for t in (0x300, 0x310, 0x320, 0x330))
         if launch & 0x1000000:
             self.product(e, r, *state["banks"].pop(0))
         if launch & 0x2000000:
-            data = self.load(e, r[0x260], r[0x240] + 1, [], np.uint8)[0]
-            if r[0x370] == 0x40018:
+            size, twice = r[0x240] + 1, r[0x370] == 0x40054 and r[0x350] >> 4
+            if r[0x370] == 0x40010 and r[0x350] >> 8:
+                # 16 biases or multipliers and 16 that are not used, twice each
+                assert (size, r[0x270], r[0x2B0]) == (128, 64, 3)
+                f = self.load(e, r[0x260], 64, [(64, 3)], "<f4").reshape(2, 32)
+                state["next"] = f.astype(float)
+                return
+            # weights of 2 x 32 outputs: 16 of each are used, the first half
+            data = self.load(e, r[0x260], size >> twice, [], np.uint8)[0]
+            if r[0x370] in (0x40018, 0x40010):
                 state["next"] = data.view("<f4").reshape(2, -1).astype(float)
+            elif r[0x370] == 0x40054:
+                blocks = (r[0x350] & 15) + 1
+                if twice:
+                    t = data.reshape(8, blocks, 2, 2, 18).transpose(2, 0, 3, 1, 4)
+                else:
+                    t = data.reshape(16, blocks, 2, 18).transpose(0, 2, 1, 3)
+                t = t.reshape(32, -1)
+                w = np.stack([t & 15, t >> 4], -1).reshape(32, -1).astype(int) - 8
+                state.setdefault("banks", []).append((state.pop("next"), w, 0x2205))
+                assert len(state["banks"]) <= 2
             else:
                 blocks, whole = (r[0x350] & 15) + 1, r[0x350] >> 4
                 t = data.reshape(16, blocks, 1 + whole, 2, 18)
                 low, high = t[:, :, :, 0], t[:, :, :, 1]
                 w = np.stack([low & 15 | (high & 15) << 4, low >> 4 | high >> 4 << 4], -1)  # fmt: skip
                 w = w.transpose(2, 0, 1, 3, 4).reshape(16 * (1 + whole), -1)
-                state.setdefault("banks", []).append((state.pop("next"), w.astype(int)))
+                state.setdefault("banks", []).append((state.pop("next"), w.astype(int) - 128, 0x3205))
                 assert len(state["banks"]) <= 2
 
-    def product(self, e, r, requant, w):
+    def product(self, e, r, requant, w, mode):
         rows, first = (r[0x3C0] & 0xFFFFFF) + 1, r[0x480] == 0x80
         size, at, base, n = (r[t] for t in ((0xCD0, 0xCF0, 0xD00, 0xD40) if first else (0xBB0, 0xBD0, 0xBE0, 0xC20)))  # fmt: skip
         x = self.load(e, at, size + 1, [(base, n)], "<u2").reshape(rows, -1)
         bias, scale = requant
         assert len(w) == len(scale)
+        assert r[0x390] & 0x3FFF == mode
         used = x.shape[1]
-        assert (w[:, used:] == 128).all()
-        total = (x.astype(np.int64) @ (w[:, :used] - 128).T) * scale
+        assert (w[:, used:] == 0).all()
+        total = (x.astype(np.int64) @ w[:, :used].T) * scale
         if not first:
-            old = self.load(e, r[0xCF0], r[0xCD0] + 1, [(r[0xD00], r[0xD40])], "<f4")
+            if mode == 0x2205 and r[0x3D0] >> 16 == 0x601:
+                assert (r[0xCD0] + 1, r[0xD00], r[0xD40]) == (256, 256 * (rows > 1), rows - 1)  # fmt: skip
+                # the engine reads the 64 bytes between them as well
+                old = self.load(e, r[0xCF0], 64, [(128, 2 * rows - 1)], "<f4")
+                old = old.reshape(rows, 32)
+            else:
+                old = self.load(e, r[0xCF0], r[0xCD0] + 1, [(r[0xD00], r[0xD40])], "<f4")
             total = total + old
         out = [(r[0x1070], r[0x10B0])]
         if r[0x3D0] >> 16 in (0x600, 0x601):
+            assert mode != 0x2205 or r[0x3C0] >> 24 == 1
             data = total.astype("<f4").reshape(r[0x10B0] + 1, -1)
         else:
             assert r[0x3D0] >> 16 in (0x300, 0x301)
@@ -338,6 +366,39 @@ def test_decoder_attention_computes_without_races(sh, width, cores):
         assert error(v * cal["v"][0], want["v_new"]) < 5e-3
 
 
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize("sh, width", LAYERS[3:6])
+def test_new_positions_go_to_their_place_in_the_cache(sh, width, cores):
+    """The outputs are the cache's inputs as they would be with the new positions first."""
+    sh = sh._replace(in_place=True, recent=max(sh.recent, 2 * sh.rows, 16))
+    w, eps, scale, x = pg.random_decoder_attention(sh, width)
+    cal = pg.calibrate_decoder_attention(sh, w, eps, scale, x)
+    program = pg.decoder_attention(sh, w, eps, scale, cal)
+    given = pg.decoder_attention_inputs(sh, x, cal)
+    run = {}
+    for placed in (False, True):
+        ins, outs, codes = pg.decoder_attention_io(sh._replace(in_place=placed), width)
+        program = pg.decoder_attention(sh._replace(in_place=placed), w, eps, scale, cal)
+        qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x40000)
+        engines = list(range(len(qs)))
+        mixed = np.random.default_rng(width).permutation(engines).tolist()
+        for order in (engines, engines[::-1], mixed):
+            types = [{1: "|u1", 2: "<i2"}[codes[n]] for n, _ in outs[1:]]
+            m = Joined(qs, par, [given[t] for t, _ in ins], (sh.rows, width), cores, [s for _, s in outs[1:]], types)  # fmt: skip
+            m.in_place = placed
+            run[placed] = m.run(order)
+            if placed:
+                for n, (_, s) in zip(m.wrote_io[m.out + 1 :], outs[1:], strict=True):
+                    n = n.reshape(*s[:2], -1)
+                    assert (n[:, : sh.rows] == 1).all() and not n[:, sh.rows :].any()
+    y, k, v = run[False]
+    y1, high, low, v1 = run[True]
+    n = sh.rows
+    assert np.array_equal(y, y1) and np.array_equal(v, v1[:, :n])
+    assert np.array_equal(high[:, :n].view("i1"), k >> 8)
+    assert np.array_equal(low[:, :n], k.astype("u1"))
+
+
 @pytest.mark.parametrize("rows", [16, 128])  # in the scratch window, below it
 def test_fetch_into_memory_that_was_used_before(rows):
     shape, cal = (rows, 16), (1 / 32768, 0)
@@ -384,6 +445,8 @@ def rounded_layer(w, massive):
         rest = w[name].copy()
         if name in ("qkv", "gate_up"):
             rest[massive] = 0
+        if name + "_scales" in w:
+            continue
         codes, s_w = le.weight_codes(rest)
         out[name] = ((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T
         if name in ("qkv", "gate_up"):
@@ -391,14 +454,17 @@ def rounded_layer(w, massive):
     return out
 
 
+@pytest.mark.parametrize("four", [False, True])
 @pytest.mark.parametrize("cores", [1, 3])
 @pytest.mark.parametrize("sh, width, inner, massive", [
     (pg.Shape(1, 64, 4, 2, 32), 96, 592, 0),
     (pg.Shape(5, 624, 8, 4, 32), 640, 608, 380),
     (pg.Shape(32, 96, 6, 3, 64), 592, 624, 591),
 ])  # fmt: skip
-def test_decoder_layer_computes_without_races(sh, width, inner, massive, cores):
+def test_decoder_layer_computes_without_races(sh, width, inner, massive, cores, four):
     w, eps, scale, x = pg.random_decoder_layer(sh, width, inner, massive)
+    if four:
+        w = pg.four_bits(w, [n for n in ("qkv", "o", "gate_up", "down") if w[n].shape[1] % 32 == 0])
     cal = pg.calibrate_decoder_layer(sh, w, eps, scale, x, massive)
     want = pg.decoder_layer_values(sh, rounded_layer(w, massive), eps, scale, x, massive)  # fmt: skip
     ins, outs, codes = pg.decoder_layer_io(sh, width)
@@ -472,3 +538,48 @@ def test_sum_whose_parts_cancel():
     y = Joined(*model(cal_y), [a, b], a.shape).run([0, 1, 2, 3, 4])
     low, high = -cal_y[1] * cal_y[0], (65535 - cal_y[1]) * cal_y[0]
     assert np.abs(y - np.clip(want, low, high)).max() < 3 * cal_y[0]
+
+
+def test_nibble_table_is_what_llm_build_stores():
+    """The compiler's 4-bit layers hold the same bytes for the weights; the blocks after them
+    differ, as its activations are bf16."""
+    import llm_int4_requant as li
+
+    q = np.random.default_rng(0).integers(-8, 8, (32, 1100))
+    ours, at, start = le.nibble_table(q, np.zeros(32), np.ones(32)), 0, 0
+    for n in (2 * v for v in le.u16_segments(1100)):
+        size = 16 * 36 * -(-n // 36)
+        theirs = li._encode_part(q[:, start : start + n], np.ones(32), 32)[:size]
+        theirs = np.frombuffer(theirs, np.uint8).reshape(2, 8, -1, 36)
+        if start + n < 1100:  # rows 0 to 7 and 8 to 15 alternate
+            theirs = theirs.transpose(1, 2, 0, 3)
+        assert np.array_equal(ours[at : at + size], theirs.reshape(-1))
+        at, start = at + size + 256, start + n
+    assert at == len(ours)
+
+
+def test_weights_off_the_grid_are_refused():
+    w, eps, scale, x = pg.random_decoder_layer(pg.Shape(1, 64, 4, 2, 32), 96, 592, 0)
+    cal = pg.calibrate_decoder_layer(pg.Shape(1, 64, 4, 2, 32), w, eps, scale, x, 0)
+    w["o_scales"] = np.full(96, 0.1, "f4")
+    program = pg.decoder_layer(pg.Shape(1, 64, 4, 2, 32), w, eps, scale, cal, 0)
+    ins, outs, codes = pg.decoder_layer_io(pg.Shape(1, 64, 4, 2, 32), 96)
+    with pytest.raises(ValueError, match="grid of the scales"):
+        pg.compile_queues(program, ins, outs, 1, codes, 0x80000)
+
+
+@pytest.mark.parametrize("cores", [1, 3])
+def test_the_massive_channel_can_be_left_out(cores):
+    sh, width = pg.Shape(3, 64, 4, 2, 32), 96
+    w, eps, scale, x = pg.random_decoder_layer(sh, width, 592, width - 1)
+    cal = pg.calibrate_decoder_layer(sh, w, eps, scale, x, width - 1)
+    given, y = pg.decoder_layer_inputs(sh, x, cal, width - 1), {}
+    for drop in (False, True):
+        ins, outs, codes = pg.decoder_layer_io(sh, width, drop)
+        program = pg.decoder_layer(sh, w, eps, scale, cal, width - 1, drop)
+        qs, par = pg.compile_queues(program, ins, outs, cores, codes, 0x80000)
+        m = Joined(qs, par, [given[t] for t, _ in ins], outs[0][1], cores, [s for _, s in outs[1:]], ["<f4" if n not in codes else "<i2" for n, _ in outs[1:]])  # fmt: skip
+        y[drop] = m.run(list(range(len(qs))))[0]
+    assert y[True].shape == (3, 95) and np.array_equal(y[True], y[False][:, :-1])
+    with pytest.raises(ValueError, match="last channel"):
+        pg.decoder_layer(sh, w, eps, scale, cal, 0, True)

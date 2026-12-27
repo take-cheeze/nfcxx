@@ -1,0 +1,1 @@
+- `nfcc`: a C99 inline definition whose calls are not all inlined has a weak copy in the object, so SQLite's `always_inline` functions link with `-g` and `-O0`.

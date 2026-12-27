@@ -76,7 +76,7 @@ driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the 
     if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" || ! grep -q "needs a C++17 compiler" "$t/err"; then ok=0; fi
   done
   [ ! -e "$t/build/pathb-cg/pathb-cg" ] && [ -e "$t/build/pathb-cg/pathb-cg.failed" ] || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp tools/qbe-as/*.cpp | wc -l)" ] || ok=0
   cp "$codegen" "$t/build/pathb-cg/"   # (newer than the sources)
   # with the code generator alone: it writes the object itself, and the assembler is not built
   PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ ! -e "$t/build/qbe-as/qbe-as.failed" ] &&

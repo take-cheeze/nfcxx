@@ -63,12 +63,12 @@ module NfcxxEccpPlan
 
   # EDG_OBJ_TO_EXEC_DEFAULT_OPTIONS of a shared link: the link options among picopts, eflist and inst_opts (in that order),
   # which EDG takes in place of its own link options (-shared first). The option that follows --c_to_obj_option is kept
-  # when it is a -Wl, option, -fuse-ld=, -pthread or -rdynamic: a shared library keeps its SONAME and RUNPATH this way.
+  # when it is a -Wl, option, -fuse-ld=, nfld's -B, -pthread or -rdynamic: a shared library keeps its SONAME and RUNPATH this way.
   def shared_link_options(groups)
     lk = ["-shared"]
     prev = nil
     (groups.fetch("picopts", []) + groups.fetch("eflist", []) + groups.fetch("inst_opts", [])).each do |a|
-      if prev == "--c_to_obj_option" && (a.start_with?("-Wl,", "-fuse-ld=") || a == "-pthread" || a == "-rdynamic")
+      if prev == "--c_to_obj_option" && (a.start_with?("-Wl,", "-fuse-ld=") || a.end_with?("/scripts/nfld-or-ld") || a == "-pthread" || a == "-rdynamic")
         lk << a
       end
       prev = a

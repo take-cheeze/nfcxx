@@ -355,6 +355,84 @@ if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/re
    [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
 else echo "FAIL counts for products in loops"; fail=1; fi
 
+# jump threading (jumpthread, opt.cpp): redirects unconditional predecessors through pure Jnz blocks
+# whose Phi (or Cmp on Phi) is known along the incoming edge, eliminating the redundant branch
+cat > "$work/jthread.il" <<'EOF'
+export function w $jt_phi(w %x, l %p) {
+@start
+	%c =w csgtw %x, 0
+	jnz %c, @pos, @neg
+@pos
+	storew 1, %p
+	jmp @join
+@neg
+	storew 2, %p
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg 0
+	jnz %flag, @then, @else
+@then
+	ret 111
+@else
+	ret 222
+}
+export function w $jt_cmp(w %x, w %y) {
+@start
+	jnz %x, @fast, @slow
+@fast
+	jmp @check
+@slow
+	jmp @check
+@check
+	%v =w phi @fast 42, @slow %y
+	%eq =w ceqw %v, 42
+	jnz %eq, @hit, @miss
+@hit
+	%out =w phi @check 100
+	ret %out
+@miss
+	ret 200
+}
+export function w $jt_phi_val(w %x, w %y) {
+@start
+	%c0 =w ceqw %x, 0
+	jnz %c0, @direct, @branch
+@direct
+	jmp @hit
+@branch
+	%c1 =w csgtw %x, 0
+	jnz %c1, @pos, @neg
+@pos
+	jmp @join
+@neg
+	jmp @join
+@join
+	%flag =w phi @pos 1, @neg %y
+	%val =w phi @pos 77, @neg %x
+	jnz %flag, @hit, @miss
+@hit
+	%res =w phi @direct 10, @join %val
+	ret %res
+@miss
+	ret 99
+}
+EOF
+cat > "$work/jthread.c" <<'EOF'
+int jt_phi(int, int *), jt_cmp(int, int), jt_phi_val(int, int);
+int main(void) {
+  int m = 0;
+  if (jt_phi(5, &m) != 111 || m != 1) return 1;
+  if (jt_phi(-3, &m) != 222 || m != 2) return 2;
+  if (jt_cmp(1, 0) != 100 || jt_cmp(0, 42) != 100 || jt_cmp(0, 7) != 200) return 3;
+  if (jt_phi_val(0, 0) != 10 || jt_phi_val(5, 0) != 77 || jt_phi_val(-4, 1) != -4 || jt_phi_val(-4, 0) != 99) return 4;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work/jthread.c" "$work/jthread.s" && "$work/jthread" &&
+   [ "$(awk '/^jt_phi:/ { f = 1 } /^jt_cmp:/ { f = 0 } f && /^\tj[a-ln-z]+ / { n++ } END { print n + 0 }' "$work/jthread.s")" = 1 ]; then
+  echo "ok jump threading"
+else echo "FAIL jump threading"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"

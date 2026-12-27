@@ -706,6 +706,32 @@ def _u16_table(codes, bias, m) -> np.ndarray:
     return t.reshape(-1)
 
 
+def nibble_table(q: np.ndarray, bias, m) -> np.ndarray:
+    """The weight-and-requantization table of a U16 layer with 4-bit weights ``q [out,
+    in]`` (-8 to 7). Per group of 32 outputs and per segment: 16 rows (outputs ``2r`` and
+    ``2r + 1``) of 36-byte blocks, 18 bytes per output, of 36 inputs (``q + 8``, the first
+    of two in the low nibble); then bias and M of the 32 outputs. In all segments but the
+    last, blocks of rows 0 to 7 alternate with those of rows 8 to 15, and 16 biases or
+    multipliers are followed by the 16 next ones, then by what is not used (see
+    ``linear_gen.stage_compute``)."""
+    n, k = q.shape
+    if n % 32 or q.min() < -8 or q.max() > 7:
+        raise ValueError("4-bit weights: codes of -8 to 7, a multiple of 32 outputs")
+    rq = np.stack([bias, m], 1).astype("<f4").reshape(n // 32, 32, 2)
+    rq = rq.transpose(0, 2, 1).reshape(n // 32, 64).copy().view(np.uint8)
+    parts, start = [], 0
+    for pairs in u16_segments(k):
+        blocks = -(-pairs // U16_BLOCK)
+        c = np.full((n, 36 * blocks), 8, np.uint8)
+        c[:, : 2 * pairs] = q[:, start : start + 2 * pairs] + 8
+        b = (c[:, 0::2] | c[:, 1::2] << 4).reshape(n // 32, 16, 2, blocks, 18)
+        b, start = b.transpose(0, 1, 3, 2, 4), start + 2 * pairs
+        if start < k:
+            b = b.reshape(n // 32, 2, 8, blocks, 36).transpose(0, 2, 3, 1, 4)
+        parts += [b.reshape(n // 32, -1), rq]
+    return np.concatenate(parts, 1).reshape(-1)
+
+
 def linear_params_u16(
     template_params: bytes,
     w: np.ndarray,

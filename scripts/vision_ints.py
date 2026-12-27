@@ -112,6 +112,9 @@ class Ints:
             if k:
                 t = self.mul(v, int(k))
                 s = t if s is None else self.add(s, t)
+        if s is None:
+            v = terms[0][0]
+            s = self._new(v, 0, 0, "Mul", self.int(v), self.const(0))
         return self.add(s, plus)
 
     def div(self, a, k):
@@ -145,11 +148,43 @@ class Ints:
         ins = [self.int(x) if isinstance(x, Val) else self.const(x) for x in (yes, no)]
         return self._new(a, min(e[0] for e in ends), max(e[1] for e in ends), "Where", test, *ins)
 
+    def above(self, a, b, yes, no):
+        """yes where a > b, else no: Reals or numbers a and b, images yes and no."""
+        x, y = (v.name if isinstance(v, Real) else self.const(v, np.float32) for v in (a, b))
+        return self._new(yes, min(yes.lo, no.lo), max(yes.hi, no.hi), "Where", self.op("Greater", x, y), self.int(yes), self.int(no))
+
     def table(self, values, a):
         """values[a], for a table of numbers."""
         assert a.lo >= 0 and a.hi < len(values)
         seen = values[a.lo:a.hi + 1]
         return self._new(a, min(seen), max(seen), "Gather", self.const(values), self.int(a))
+
+    def real_table(self, values, a):
+        """values[a] as a Real, for a table of float32."""
+        values = np.asarray(values, dtype=np.float32)
+        assert a.lo >= 0 and a.hi < len(values)
+        seen = values[a.lo:a.hi + 1]
+        return Real(self, a.h, a.w, self.op("Gather", self.const(values, np.float32), self.int(a)), seen.min(), seen.max())
+
+    def real_where(self, op, a, b, yes, no):
+        """The Real yes where `a op b` for images or numbers of integers, else the Real no."""
+        test = self.op(op, self.int(a), self.int(b) if isinstance(b, Val) else self.const(b))
+        return Real(self, yes.h, yes.w, self.op("Where", test, yes.name, no.name), min(yes.lo, no.lo), max(yes.hi, no.hi))
+
+    def over(self, a, b, most=None):
+        """a / b rounded down, for images a >= 0 and b > 0. most: what it can be at most, if that is known better than from their ranges."""
+        if b.lo == b.hi:
+            return self.div(a, b.lo)
+        assert a.lo >= 0 and b.lo > 0
+        most = a.hi // b.lo if most is None else most
+        q = (self.real(a) / self.real(b)).min(most)
+        q = Val(a.h, a.w, 0, most, i32=self.op("Cast", q.name, to=TensorProto.INT32))
+        if a.hi > 2 ** 24 or b.hi > 2 ** 16 or most > 255:  # else no quotient is so near below a whole number that it is rounded to it
+            assert most < 2 ** 21, most
+            rest = self.sub(a, self.mul(q, b))  # from -b to 2 * b
+            q = self.add(q, self.sub(self.where("Greater", b, rest, 0, 1), self.where("Greater", self.mul(rest, -1), 0, 1, 0)))
+            q = self.clamp(q, 0, most)
+        return q
 
     # --- rows and columns: axis 2 or 3
 
@@ -200,3 +235,85 @@ class Ints:
     def stack(self, a, b):
         """a above b."""
         return Val(a.h + b.h, a.w, min(a.lo, b.lo), max(a.hi, b.hi), u8=self.op("Concat", self.byte(a), self.byte(b), axis=2))
+
+    def beside(self, *vals):
+        """Images from left to right."""
+        if len(vals) == 1:
+            return vals[0]
+        return Val(vals[0].h, sum(v.w for v in vals), min(v.lo for v in vals), max(v.hi for v in vals),
+                   u8=self.op("Concat", *(self.byte(v) for v in vals), axis=3))
+
+    # --- float32
+
+    def real(self, v):
+        """The image as a Real."""
+        return Real(self, v.h, v.w, self.op("Cast", self.int(v), to=TensorProto.FLOAT), v.lo, v.hi)
+
+
+class Real:
+    """An image of float32 with its least and greatest value: + - * / with images and numbers, each rounded once, as in C."""
+    __array_ufunc__ = None  # numpy's numbers leave the operation to us
+
+    def __init__(self, g, h, w, name, lo, hi):
+        self.g, self.h, self.w, self.name, self.lo, self.hi = g, h, w, name, float(np.float32(lo)), float(np.float32(hi))
+        if not np.isfinite([self.lo, self.hi]).all():
+            raise OverflowError("a float that may be infinite")
+
+    def _with(self, op, b, f, swap=False):
+        """f: the operation on numbers. Rounding keeps the order, so the rounded ends are the ends of what is rounded."""
+        if not isinstance(b, Real):
+            b = Real(self.g, self.h, self.w, self.g.const(b, np.float32), b, b)
+        a, b = (b, self) if swap else (self, b)
+        ends = [f(x, y) for x in (a.lo, a.hi) for y in (b.lo, b.hi)]
+        return Real(self.g, self.h, self.w, self.g.op(op, a.name, b.name), min(ends), max(ends))
+
+    def __add__(self, b):
+        return self._with("Add", b, lambda x, y: x + y)
+
+    def __mul__(self, b):
+        return self._with("Mul", b, lambda x, y: x * y)
+
+    def __sub__(self, b):
+        return self._with("Sub", b, lambda x, y: x - y)
+
+    def __rsub__(self, b):
+        return self._with("Sub", b, lambda x, y: x - y, True)
+
+    def __truediv__(self, b):
+        if (b.lo <= 0 <= b.hi) if isinstance(b, Real) else b == 0:
+            raise ZeroDivisionError("a divisor that may be 0")
+        return self._with("Div", b, lambda x, y: x / y)
+
+    __radd__, __rmul__ = __add__, __mul__
+
+    def min(self, b):
+        return self._with("Min", b, min)
+
+    def max(self, b):
+        return self._with("Max", b, max)
+
+    def clip(self, lo, hi):
+        return self.max(lo).min(hi)
+
+    def square(self):
+        most = max(self.lo ** 2, self.hi ** 2)
+        return Real(self.g, self.h, self.w, self.g.op("Mul", self.name, self.name), 0 if self.lo <= 0 <= self.hi else min(self.lo ** 2, self.hi ** 2), most)
+
+    def sqrt(self):
+        assert self.lo >= 0
+        return Real(self.g, self.h, self.w, self.g.op("Sqrt", self.name), self.lo ** .5, self.hi ** .5)
+
+    def byte(self):
+        """What av_clip_uint8 of it is: towards 0, and cut to 0..255."""
+        a = self.clip(0, 255)
+        return Val(self.h, self.w, int(a.lo), int(a.hi), i32=self.g.op("Cast", a.name, to=TensorProto.INT32))
+
+    def round(self):
+        """lrintf of a number below 2^22, of either sign."""
+        assert -2 ** 22 < self.lo and self.hi < 2 ** 22
+        a = self + 1.5 * 2.0 ** 23 - 1.5 * 2.0 ** 23
+        return Val(self.h, self.w, round(self.lo), round(self.hi), i32=self.g.op("Cast", a.name, to=TensorProto.INT32))
+
+    def nearest(self):
+        """lrintf, with halves to the even neighbour, cut to 0..255: above 2^23 a float has no fraction."""
+        return (self.clip(0, 255) + 2.0 ** 23 - 2.0 ** 23).byte()

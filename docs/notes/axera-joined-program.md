@@ -105,9 +105,41 @@ calibrated on the same prompts:
 One row can be much worse than the median: 6.6 % in layer 5. (An earlier version of this note took PLaMo 3
 for a model of 32 layers with 16 heads and 8192 inner units, and its Pulsar2 layers for 3.25 ms.)
 
+## 4-bit weights
+
+`linear(..., scales=)` takes weights that are multiples (-8 to 7) of one scale per output. The inputs stay 16-bit
+codes. The weights are half the bytes, and the last segment also half the work.
+
+- Mode `0x2205` of `0x390` is unsigned 16-bit codes times 4-bit weights, exact. Mode `0x2A05`, which Pulsar2's
+  `llm_build` uses for bf16, reads the same codes with the top bit flipped. `0x370` is `0x40054` for the weights and
+  `0x40010` for the biases and multipliers.
+- The engine computes 32 outputs at once but stores 64 bytes, so it can store 32 codes, but only 16 float32
+  sums. `llm_build` stores its sums as bf16. Here the jobs that store sums compute 2 x 32 outputs and store the first
+  16 of each; the weight table of these segments is interleaved for that. Two jobs of 16 outputs work too, but
+  each reads the inputs again, which cost the whole gain at 32 rows.
+
+A PLaMo 3 layer, three cores, the least of three runs:
+
+| rows | slots | 8-bit | 4-bit |
+| --- | --- | --- | --- |
+| 1 | 1024 | 4.81 ms | 2.78 ms |
+| 32 | 2048 | 5.65 ms | 4.49 ms |
+
+The card adds no error of its own, but 4 bits do. With GPTQ codes the hidden state after one layer is off by 12.8 %
+(layer 0) and 10.0 % (layer 17), median over 32 rows of the held-out prompt. Exact arithmetic with the same
+weights gives the same figures; 8-bit weights give 0.97 and 0.52 %.
+
+## A cache that stays on the card
+
+With `Shape(in_place=True)` the outputs `k_high_new`, `k_low_new` and `v_new` have the shape of the cache inputs, and a pass
+writes only the first `rows` positions of each head. Bound to the cache buffer `n` positions further on, they put
+the new rows at position `n`: three bindings a layer, no copies. The buffer must be longer by that offset, because the
+runtime wants room for the whole tensor. The rest of the buffer stays as it is. `tools/axera/plamo3/run_joined.py` uses it
+for the whole model: 61 ms per token with 4-bit weights and draft trees, against 105 ms of the Pulsar2 layers.
+
 ## Not done
 
-- A runner that uses these layers: the host side of the cache layout, and several layers in one program.
-- 8-bit weights are at most a fifth away from the limit of the memory. 4-bit weights would halve it.
+- Several layers in one program. The head is still a Pulsar2 build.
+- A mix of 8- and 4-bit layers or matrices chosen by the quality of the translations.
 - Shapes whose scores and weights do not fit a core's memory are refused (64 rows of a PLaMo 3 layer with 2048
   slots). One head shared by several cores.

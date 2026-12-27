@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <limits>
+#include <regex>
 #include <sstream>
 #include <stack>
 
@@ -31,25 +32,62 @@ int line_base_indent(const UnwrappedLine &line, const FormatStyle &style) {
   return std::max(0, indent);
 }
 
-std::string extract_include_key(const UnwrappedLine &line, bool case_insensitive) {
-  std::string key;
+std::string extract_include_header(const UnwrappedLine &line) {
   for (size_t i = 0; i < line.tokens.size(); i++) {
     const auto &t = line.tokens[i];
     if (t.is(EDG_TOK_HEADER_NAME) || t.is(EDG_TOK_STRING)) {
-      char prefix = (!t.text.empty() && t.text[0] == '"') ? '0' : '1';
-      key = prefix + t.text;
-      break;
+      return t.text;
     }
   }
-  if (case_insensitive) {
-    for (char &c : key) c = (char)std::tolower((unsigned char)c);
+  return "";
+}
+
+struct CompiledIncludeCategory {
+  std::regex re;
+  int priority = 0;
+};
+
+std::pair<int, std::string> extract_include_sort_key(
+    const UnwrappedLine &line, bool case_insensitive,
+    const std::vector<CompiledIncludeCategory> &cats) {
+  std::string hdr = extract_include_header(line);
+  int prio = 0;
+  if (!cats.empty()) {
+    prio = std::numeric_limits<int>::max();
+    for (const auto &c : cats) {
+      if (std::regex_search(hdr, c.re)) {
+        prio = c.priority;
+        break;
+      }
+    }
+  } else {
+    prio = (!hdr.empty() && hdr[0] == '"') ? 0 : 1;
   }
-  return key;
+  std::string name = hdr;
+  if (case_insensitive) {
+    for (char &ch : name) ch = (char)std::tolower((unsigned char)ch);
+  }
+  return {prio, std::move(name)};
 }
 
 void sort_include_blocks(std::vector<UnwrappedLine> &lines, const FormatStyle &style) {
   if (style.sort_includes == IncludeSortStyle::Never) return;
   bool ci = (style.sort_includes == IncludeSortStyle::CaseInsensitive);
+
+  std::vector<CompiledIncludeCategory> compiled_cats;
+  for (const auto &cat : style.include_categories) {
+    if (cat.regex.empty()) continue;
+    try {
+      auto flags = std::regex::ECMAScript;
+      if (!cat.case_sensitive) flags |= std::regex::icase;
+      CompiledIncludeCategory cc;
+      cc.re = std::regex(cat.regex, flags);
+      cc.priority = (cat.sort_priority != 0) ? cat.sort_priority : cat.priority;
+      compiled_cats.push_back(std::move(cc));
+    } catch (const std::regex_error &) {
+      /* Ignore malformed regex entries gracefully */
+    }
+  }
 
   size_t i = 0;
   while (i < lines.size()) {
@@ -65,8 +103,9 @@ void sort_include_blocks(std::vector<UnwrappedLine> &lines, const FormatStyle &s
     if (j - start > 1) {
       int saved_empty = lines[start].empty_lines_before;
       std::stable_sort(lines.begin() + (ptrdiff_t)start, lines.begin() + (ptrdiff_t)j,
-                       [ci](const UnwrappedLine &a, const UnwrappedLine &b) {
-                         return extract_include_key(a, ci) < extract_include_key(b, ci);
+                       [ci, &compiled_cats](const UnwrappedLine &a, const UnwrappedLine &b) {
+                         return extract_include_sort_key(a, ci, compiled_cats) <
+                                extract_include_sort_key(b, ci, compiled_cats);
                        });
       lines[start].empty_lines_before = saved_empty;
       for (size_t k = start + 1; k < j; k++) {
@@ -161,6 +200,77 @@ EmittedLine emit_single_line(const UnwrappedLine &line, int base_indent,
   return el;
 }
 
+/* Detects if `line` is a function declaration/definition header and returns the
+   index of its parameter-list `(` (or -1 if not a function parameter list). */
+int find_function_param_list_open(const std::vector<FormatToken> &toks,
+                                  const std::vector<int> &enclosing_open) {
+  const size_t n = toks.size();
+  size_t first = 0;
+  while (first < n && toks[first].is_comment) first++;
+  if (first >= n) return -1;
+  if (toks[first].is_control_keyword || toks[first].is_text("return") ||
+      toks[first].is_text("case") || toks[first].is_text("else") ||
+      toks[first].is_text("do") || toks[first].is_text("typedef")) {
+    return -1;
+  }
+
+  /* Find the first top-level `(` that is not preceded by `=` or a binary op */
+  int open_idx = -1;
+  for (size_t i = first; i < n; i++) {
+    const auto &t = toks[i];
+    if (t.is_comment) continue;
+    if (enclosing_open[i] >= 0) continue;
+    if (t.is(EDG_TOK_ASSIGN) || t.is(EDG_TOK_ASSIGN_OP) ||
+        t.role == TokenRole::BinaryOperator || t.is(EDG_TOK_SEMI)) {
+      return -1;
+    }
+    if (t.is(EDG_TOK_LPAREN)) {
+      open_idx = (int)i;
+      break;
+    }
+  }
+  if (open_idx <= (int)first || toks[(size_t)open_idx].matching_index < 0) return -1;
+  int close_idx = toks[(size_t)open_idx].matching_index;
+
+  /* Require either a return type / qualifier before the function name (>= 2 tokens
+     before `(`) or a function-definition suffix (`{`, `const`, `noexcept`, `override`,
+     `final`, `->`). */
+  bool has_prefix_type = (open_idx >= (int)first + 2);
+  bool has_fn_suffix = false;
+  for (size_t j = (size_t)close_idx + 1; j < n; j++) {
+    if (toks[j].is_comment) continue;
+    if (toks[j].is(EDG_TOK_LBRACE) || toks[j].is_text("const") ||
+        toks[j].is_text("noexcept") || toks[j].is_text("override") ||
+        toks[j].is_text("final") || toks[j].is(EDG_TOK_ARROW) ||
+        toks[j].is(EDG_TOK_SEMI) || toks[j].is(EDG_TOK_COLON)) {
+      has_fn_suffix = true;
+    }
+    break;
+  }
+  if (!has_prefix_type && !has_fn_suffix) return -1;
+
+  /* Verify at least one comma at depth 1 inside `(...)` and parameter-like tokens */
+  bool has_comma = false;
+  bool looks_like_params = false;
+  int seg_tokens = 0;
+  for (int k = open_idx + 1; k < close_idx; k++) {
+    const auto &t = toks[(size_t)k];
+    if (t.is_comment) continue;
+    if (t.is(EDG_TOK_COMMA) && enclosing_open[(size_t)k] == open_idx) {
+      has_comma = true;
+      if (seg_tokens >= 2) looks_like_params = true;
+      seg_tokens = 0;
+    } else {
+      if (t.is_type_keyword || t.role == TokenRole::PointerOrReference) {
+        looks_like_params = true;
+      }
+      if (enclosing_open[(size_t)k] == open_idx) seg_tokens++;
+    }
+  }
+  if (seg_tokens >= 2) looks_like_params = true;
+  return (has_comma && looks_like_params) ? open_idx : -1;
+}
+
 /* Shortest-path DP line wrapper with exact AlignAfterOpenBracket support. */
 void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
                         const FormatStyle &style, std::vector<EmittedLine> &out_lines) {
@@ -189,6 +299,11 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
     }
   }
 
+  int param_list_open = -1;
+  if (!style.bin_pack_parameters) {
+    param_list_open = find_function_param_list_open(toks, enclosing_open);
+  }
+
   /* Approximate column of each opener if the line were not wrapped before it,
      so AlignAfterOpenBracket can align continuation lines right under `(` + 1. */
   std::vector<int> open_align_col(n, -1);
@@ -198,7 +313,8 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
       if (i > 0 && toks[i].space_required_before) col++;
       col += (int)toks[i].text.size();
       if (toks[i].is(EDG_TOK_LPAREN) || toks[i].is(EDG_TOK_LBRACKET)) {
-        /* Only align to open bracket if it leaves reasonable room before ColumnLimit */
+        /* Only align to open bracket if it leaves reasonable room before ColumnLimit
+           and the first item inside the parens can fit on the opening line. */
         int max_align = (limit > 0) ? (limit - 20) : col;
         if (col <= max_align && col > cont_indent) {
           open_align_col[i] = col;
@@ -213,10 +329,16 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
       return base_indent;
     }
     int enc = enclosing_open[idx];
-    if (style.align_after_open_bracket && enc >= 0 && open_align_col[(size_t)enc] > 0) {
+    /* Breaking immediately after `(` falls back to continuation indent rather
+       than aligning under `(` (which wouldn't reduce line width at all). */
+    if (style.align_after_open_bracket && enc >= 0 && open_align_col[(size_t)enc] > 0 &&
+        idx != (size_t)enc + 1) {
       return open_align_col[(size_t)enc];
     }
     int extra = std::min(paren_depth[idx], 4) * style.indent_width;
+    if (enc >= 0 && idx == (size_t)enc + 1) {
+      extra = std::min(std::max(0, paren_depth[idx] - 1), 4) * style.indent_width;
+    }
     return cont_indent + extra;
   };
 
@@ -229,6 +351,7 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
     if (dp[start] >= INF) continue;
     int seg_indent = indent_for_break(start);
     int col = seg_indent;
+    int unpacked_param_commas = 0;
 
     for (size_t end = start; end < n; end++) {
       if (end > start) {
@@ -242,6 +365,14 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
         col = (int)(toks[end].text.size() - last_nl - 1);
       }
 
+      /* Track commas inside a BinPackParameters:false parameter list that are
+         NOT broken after (i.e. another token follows on the same segment). */
+      if (param_list_open >= 0 && end > start &&
+          toks[end - 1].is(EDG_TOK_COMMA) &&
+          enclosing_open[end - 1] == param_list_open) {
+        unpacked_param_commas++;
+      }
+
       size_t next_idx = end + 1;
       bool can_end_here = (next_idx == n) || toks[next_idx].can_break_before ||
                           toks[next_idx].must_break_before;
@@ -251,6 +382,9 @@ void wrap_line_dijkstra(const UnwrappedLine &line, int base_indent,
       if (limit > 0 && col > limit) {
         long long excess = col - limit;
         cost += 1000LL * excess + 2000LL;
+      }
+      if (unpacked_param_commas > 0) {
+        cost += 500LL * unpacked_param_commas;
       }
       if (next_idx < n) {
         cost += toks[next_idx].split_penalty;

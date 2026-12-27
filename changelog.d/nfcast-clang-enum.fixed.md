@@ -1,0 +1,1 @@
+- nfcast: builds with Clang 16 and later (`TierView::Kind` has a fixed underlying type).

@@ -18,6 +18,10 @@ struct ScopeFrame {
   ScopeKind kind = ScopeKind::Block;
   bool indented = true;
   bool in_case_body = false;
+  bool is_enum = false;
+  bool is_extern_c = false;
+  std::string namespace_name;
+  size_t open_emitted_lines = 0;
 };
 
 struct PPBranchFrame {
@@ -129,7 +133,7 @@ public:
       if (cur_.tokens.empty()) {
         cur_.level = current_level();
         cur_.empty_lines_before = compute_empty_lines_before(t);
-        cur_.is_initializer_item = in_initializer_scope();
+        cur_.is_initializer_item = in_initializer_scope() || in_enum_scope();
       }
 
       /* Track paren/bracket nesting inside the current unwrapped line */
@@ -155,9 +159,11 @@ public:
         continue;
       }
 
-      /* Inside a multi-line initializer table `{ row1, row2, ... }`, break after
-         `,` when the next token was on a new physical line (preserves table rows). */
-      if (t.is(EDG_TOK_COMMA) && paren_depth_ == 0 && in_initializer_scope()) {
+      /* Inside a multi-line initializer table `{ row1, row2, ... }` or multi-line
+         enum `{ A, B, ... }`, break after `,` when the next token was on a new
+         physical line (preserves table rows and enumerator lines). */
+      if (t.is(EDG_TOK_COMMA) && paren_depth_ == 0 &&
+          (in_initializer_scope() || in_enum_scope())) {
         cur_.tokens.push_back(t);
         i++;
         attach_trailing_comment(i);
@@ -229,6 +235,10 @@ public:
 
         ScopeKind sk = classify_brace_scope(i);
         bool break_before = should_break_before_brace(sk);
+        bool is_enum = (sk == ScopeKind::Record) && is_enum_header();
+        bool is_extern_c = (sk == ScopeKind::Namespace) && is_extern_c_header();
+        std::string ns_name =
+            (sk == ScopeKind::Namespace && !is_extern_c) ? extract_namespace_name() : "";
 
         /* Check if this is a short/empty block `{}` that can stay on one line */
         if (i + 1 < n && tokens_[i + 1].is(EDG_TOK_RBRACE) &&
@@ -265,7 +275,11 @@ public:
         ScopeFrame sf;
         sf.kind = sk;
         sf.indented = should_indent_scope(sk);
-        scopes_.push_back(sf);
+        sf.is_enum = is_enum;
+        sf.is_extern_c = is_extern_c;
+        sf.namespace_name = std::move(ns_name);
+        sf.open_emitted_lines = lines_.size();
+        scopes_.push_back(std::move(sf));
         continue;
       }
 
@@ -274,11 +288,12 @@ public:
         if (!cur_.tokens.empty()) {
           flush_line();
         }
-        ScopeKind popped_kind = ScopeKind::Block;
+        ScopeFrame popped_frame;
         if (!scopes_.empty()) {
-          popped_kind = scopes_.back().kind;
+          popped_frame = std::move(scopes_.back());
           scopes_.pop_back();
         }
+        ScopeKind popped_kind = popped_frame.kind;
         cur_.level = current_level();
         cur_.empty_lines_before = compute_empty_lines_before(t);
         cur_.tokens.push_back(t);
@@ -305,14 +320,31 @@ public:
           }
           continue;
         }
-        /* Struct/typedef declarator after `}` like `} Foo;` */
+        /* Struct/typedef declarator after `}` like `} Foo;` or `} name_t;` */
         if (popped_kind == ScopeKind::Record && i < n && !tokens_[i].is_comment &&
-            !tokens_[i].is_first_on_line &&
+            !is_statement_macro_at(i) &&
             ((tokens_[i].is(EDG_TOK_IDENTIFIER) && !tokens_[i].is_keyword) ||
              tokens_[i].is(EDG_TOK_STAR) || tokens_[i].is(EDG_TOK_COMMA))) {
           continue;
         }
         attach_trailing_comment(i);
+        /* FixNamespaceComments: append `// namespace <name>` on multi-line namespace `}` */
+        if (style_.fix_namespace_comments &&
+            popped_kind == ScopeKind::Namespace && !popped_frame.is_extern_c &&
+            lines_.size() > popped_frame.open_emitted_lines &&
+            !cur_.tokens.empty() && !cur_.tokens.back().is_comment) {
+          FormatToken cmt;
+          cmt.kind = EDG_TOK_UNKNOWN;
+          cmt.role = TokenRole::LineComment;
+          cmt.is_comment = true;
+          cmt.is_trailing_comment = true;
+          cmt.text = popped_frame.namespace_name.empty()
+                         ? "// namespace"
+                         : ("// namespace " + popped_frame.namespace_name);
+          cmt.line = t.line;
+          cmt.end_line = t.line;
+          cur_.tokens.push_back(std::move(cmt));
+        }
         flush_line();
         continue;
       }
@@ -396,6 +428,10 @@ private:
 
   bool in_initializer_scope() const {
     return !scopes_.empty() && scopes_.back().kind == ScopeKind::Initializer;
+  }
+
+  bool in_enum_scope() const {
+    return !scopes_.empty() && scopes_.back().is_enum;
   }
 
   static bool is_all_caps_macro_name(const std::string &s) {
@@ -585,6 +621,54 @@ private:
     return d == 0 && !spans_lines && !has_trailing_comma && fits_limit;
   }
 
+  static bool is_leading_decl_prefix(const FormatToken &tk) {
+    return tk.is_text("typedef") || tk.is_text("static") ||
+           tk.is_text("const") || tk.is_text("volatile") ||
+           tk.is_text("mutable") || tk.is_text("inline") ||
+           tk.is_text("constexpr") || tk.is_text("thread_local") ||
+           tk.is_text("register") || tk.is_text("auto") ||
+           tk.is_text("__extension__") || tk.is_text("restrict") ||
+           tk.is_text("__restrict") || tk.is_text("__restrict__");
+  }
+
+  bool is_enum_header() const {
+    for (const auto &tk : cur_.tokens) {
+      if (tk.is_comment || is_leading_decl_prefix(tk) || tk.is_text("extern")) continue;
+      return tk.is_text("enum");
+    }
+    return false;
+  }
+
+  bool is_extern_c_header() const {
+    bool saw_extern = false;
+    bool has_string = false;
+    bool has_paren = false;
+    for (const auto &tk : cur_.tokens) {
+      if (tk.is_comment) continue;
+      if (tk.is_text("extern")) saw_extern = true;
+      if (tk.is(EDG_TOK_STRING)) has_string = true;
+      if (tk.is(EDG_TOK_LPAREN)) has_paren = true;
+    }
+    return saw_extern && has_string && !has_paren;
+  }
+
+  std::string extract_namespace_name() const {
+    bool after_ns = false;
+    std::string name;
+    for (const auto &tk : cur_.tokens) {
+      if (tk.is_comment) continue;
+      if (!after_ns) {
+        if (tk.is_text("namespace")) after_ns = true;
+        continue;
+      }
+      if (tk.is_text("inline")) continue;
+      if (tk.is(EDG_TOK_IDENTIFIER) || tk.is(EDG_TOK_COLON_COLON)) {
+        name += tk.text;
+      }
+    }
+    return name;
+  }
+
   ScopeKind classify_brace_scope(size_t brace_idx) const {
     (void)brace_idx;
     if (is_braced_initializer_context()) {
@@ -592,16 +676,13 @@ private:
     }
     for (const auto &tk : cur_.tokens) {
       if (tk.is_comment) continue;
+      if (is_leading_decl_prefix(tk)) continue;
       if (tk.is_text("namespace")) return ScopeKind::Namespace;
       if (tk.is_text("extern")) {
-        /* Only `extern "C" {` (no parens / function declarator) is a linkage block */
-        bool has_string = false;
-        bool has_paren = false;
-        for (const auto &tk2 : cur_.tokens) {
-          if (tk2.is(EDG_TOK_STRING)) has_string = true;
-          if (tk2.is(EDG_TOK_LPAREN)) has_paren = true;
-        }
-        if (has_string && !has_paren) return ScopeKind::Namespace;
+        /* Only `extern "C" {` (no parens / function declarator) is a linkage block;
+           otherwise `extern struct { ... } g;` continues scanning for `struct`. */
+        if (is_extern_c_header()) return ScopeKind::Namespace;
+        continue;
       }
       if (tk.is_text("switch")) return ScopeKind::Switch;
       if (tk.is_text("struct") || tk.is_text("class") ||

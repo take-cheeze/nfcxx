@@ -31,7 +31,7 @@ module CiScope
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
       pathb-(?:jit|ldrt|x87-thunks))\.rb\z|
     tools/pathb-cg/a64|tests/pathb-cg/apple|
-    lib/uop/nfcuop_(?:metal|coreml|ane|objc|raw)\.|tests/uop/(?:metal/|coreml/|test_metal|test_coreml|test_ane|device_cases)|
+    lib/uop/nfcuop_(?:metal|coreml|window|ane|objc|raw)\.|tests/uop/(?:metal/|coreml/|test_metal|test_coreml|test_ane|device_cases|window_cases)|
     tools/pathb-jit/|tests/pathb-jit/|tools/qbe-as/(?:arm64|dwarf|lib|macho)\.cpp\z|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
@@ -46,6 +46,8 @@ module CiScope
   OCAMLBC_JOBS = %w[ocamlbc].freeze
   # The Rust route's suites of ci.yml (tests/mrustc): required whenever its filter reports a change (or on a manual run).
   MRUSTC_JOBS = %w[mrustc].freeze
+  # The linker's suites of ci.yml (tests/nfld): required whenever its filter reports a change (or on a manual run).
+  NFLD_JOBS = %w[nfld].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
   SELF_AOT_JOB = 'bc2cpp-self-aot'
 
@@ -169,9 +171,14 @@ module CiScope
       raise ArgumentError, 'mrustc selection output is missing or invalid'
     end
 
+    nfld_changed = outputs['nfld_changed']
+    unless %w[true false].include?(nfld_changed)
+      raise ArgumentError, 'nfld selection output is missing or invalid'
+    end
+
     [[FULL_JOBS, full], [MACOS_JOBS, macos], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
      [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed],
-     [MRUSTC_JOBS, mrustc_changed]].each do |names, enabled|
+     [MRUSTC_JOBS, mrustc_changed], [NFLD_JOBS, nfld_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
         actual = needs.fetch(name, {})['result']

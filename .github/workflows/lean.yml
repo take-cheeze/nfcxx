@@ -16,6 +16,7 @@ on:
       - "scripts/vision_*.py"
       - "scripts/uopgen/targets/host_image.rb"
       - "scripts/uopgen/targets/onnx_*.rb"
+      - "tools/vision-gst/**"
       - "tools/vision-ops/**"
       - "scripts/pathb-qbe-emit.rb"
       - "scripts/pathb-cg.rb"
@@ -78,7 +79,8 @@ jobs:
 
       - name: The proved filters against ffmpeg and OpenCV
         run: |
-          sudo apt-get install -y --no-install-recommends ffmpeg libopencv-imgproc-dev
+          sudo apt-get install -y --no-install-recommends ffmpeg libopencv-imgproc-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good libgstreamer-plugins-base1.0-dev
           export ORT_INCLUDE="$RUNNER_TEMP/ort"
           mkdir -p "$ORT_INCLUDE"
           for f in c_api cxx_api cxx_inline float16 ep_c_api ep_device_ep_metadata_keys error_code; do

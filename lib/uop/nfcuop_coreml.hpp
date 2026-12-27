@@ -58,6 +58,7 @@ struct CoreMLProgram {
   bool ane = false;                // rendered with CoreMLOptions::ane: for ANEModule
   int operations = 0;
   int matmuls = 0;
+  int windows = 0;                 // conv and max_pool operations
   int compressed = 0;              // constants in 8 or 4 bits
 };
 
