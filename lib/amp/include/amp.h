@@ -1,8 +1,8 @@
 // C++ AMP on nfcxx's SYCL subset (docs/notes/amp.md), built by scripts/sycl-build.rb --amp. A kernel is a SYCL kernel, so it runs as C++ loops (--cpu) or on a GPU (--backend=vulkan).
 //
 // restrict(...) is erased by a macro: functions are not overloaded on the restriction and amp restrictions are not checked.
-// Not supported: tiled_extent and tile_static, textures, short vectors, Direct3D interop. A kernel cannot capture a
-// concurrency::array by reference on a GPU: capture an array_view of it.
+// Not supported: textures, short vectors, Direct3D interop. A kernel cannot capture a concurrency::array by reference on
+// a GPU: capture an array_view of it.
 //
 // Data model: a data source (the host memory under array_views, or the memory an array owns) has a USM shadow that kernels
 // use. The host memory is the truth for host code. A launch uploads the sources its closure points into and marks them
@@ -30,6 +30,9 @@
 #include <vector>
 
 #define restrict(...)
+// one object per tile: the tiles run one after another on the CPU, and the SPIR-V emitter puts a kernel's thread_local
+// variables in the work-group's memory
+#define tile_static static thread_local
 
 namespace Concurrency {
 
@@ -92,6 +95,8 @@ template <int N> class index : public details::vec_base<index<N>, N> {
   explicit index(const int *p) { for (int d = 0; d < N; d++) this->v[d] = p[d]; }
 };
 
+template <int D0, int D1 = 0, int D2 = 0> class tiled_extent;
+
 template <int N> class extent : public details::vec_base<extent<N>, N> {
  public:
   static const int rank = N;
@@ -110,6 +115,81 @@ template <int N> class extent : public details::vec_base<extent<N>, N> {
   }
   extent operator+(const index<N> &i) const { extent r = *this; for (int d = 0; d < N; d++) r.v[d] += i.v[d]; return r; }
   extent operator-(const index<N> &i) const { extent r = *this; for (int d = 0; d < N; d++) r.v[d] -= i.v[d]; return r; }
+  template <int D0> tiled_extent<D0> tile() const { static_assert(N == 1, "one tile size needs rank 1"); return tiled_extent<D0>(*this); }
+  template <int D0, int D1> tiled_extent<D0, D1> tile() const {
+    static_assert(N == 2, "two tile sizes need rank 2");
+    return tiled_extent<D0, D1>(*this);
+  }
+  template <int D0, int D1, int D2> tiled_extent<D0, D1, D2> tile() const {
+    static_assert(N == 3, "three tile sizes need rank 3");
+    return tiled_extent<D0, D1, D2>(*this);
+  }
+};
+
+// ------------------------------------------------------------------------------------------------ tiles
+
+template <int D0, int D1, int D2> class tiled_extent : public extent<D2 ? 3 : D1 ? 2 : 1> {
+  static_assert(D0 > 0 && D1 >= 0 && D2 >= 0 && (D1 || !D2), "tile sizes are positive");
+
+ public:
+  static const int rank = D2 ? 3 : D1 ? 2 : 1;
+  static const int tile_dim0 = D0;
+  static const int tile_dim1 = D1;
+  static const int tile_dim2 = D2;
+  tiled_extent() = default;
+  tiled_extent(const extent<rank> &e) : extent<rank>(e) {}
+  extent<rank> get_tile_extent() const {
+    const int t[3] = {D0, D1, D2};
+    return extent<rank>(t);
+  }
+  // the next larger / smaller extent that the tiles divide
+  tiled_extent pad() const {
+    const int t[3] = {D0, D1, D2};
+    tiled_extent r = *this;
+    for (int d = 0; d < rank; d++) r[d] = (r[d] + t[d] - 1) / t[d] * t[d];
+    return r;
+  }
+  tiled_extent truncate() const {
+    const int t[3] = {D0, D1, D2};
+    tiled_extent r = *this;
+    for (int d = 0; d < rank; d++) r[d] = r[d] / t[d] * t[d];
+    return r;
+  }
+};
+
+// Every barrier is a full one, which is at least as strong as each of the fences AMP names.
+class tile_barrier {
+ public:
+  void wait() const {
+#ifdef __NFCXX_SYCL_DEVICE__
+    __nfcxx_sycl_barrier();
+#else
+    sycl::detail::barrier_on_host();
+#endif
+  }
+  void wait_with_all_memory_fence() const { wait(); }
+  void wait_with_global_memory_fence() const { wait(); }
+  void wait_with_tile_static_memory_fence() const { wait(); }
+};
+
+template <int D0, int D1 = 0, int D2 = 0> class tiled_index {
+ public:
+  static const int rank = D2 ? 3 : D1 ? 2 : 1;
+  static const int tile_dim0 = D0;
+  static const int tile_dim1 = D1;
+  static const int tile_dim2 = D2;
+  const index<rank> global;
+  const index<rank> local;
+  const index<rank> tile;
+  const index<rank> tile_origin;
+  const tile_barrier barrier;
+  tiled_index(const index<rank> &g, const index<rank> &l, const index<rank> &t)
+      : global(g), local(l), tile(t), tile_origin(g - l), barrier() {}
+  operator index<rank>() const { return global; }
+  extent<rank> get_tile_extent() const {
+    const int t[3] = {D0, D1, D2};
+    return extent<rank>(t);
+  }
 };
 
 // ------------------------------------------------------------------------------------------------ accelerators
@@ -649,7 +729,53 @@ template <int N, class F> struct kernel {
     call(i);
   }
 };
+template <class F, int D0, int D1, int D2> struct tiled_kernel {
+  F f;
+  void operator()(sycl::nd_item<tiled_index<D0, D1, D2>::rank> it) const {
+    const int N = tiled_index<D0, D1, D2>::rank;
+    ::Concurrency::index<N> g, l, t;
+    for (int d = 0; d < N; d++) {
+      g[d] = (int)it.get_global_id(d);
+      l[d] = (int)it.get_local_id(d);
+      t[d] = (int)it.get_group(d);
+    }
+#ifndef __NFCXX_SYCL_DEVICE__
+    // left set until the launch ends: other items of the tile are suspended inside f at a barrier
+    in_kernel() = true;
+#endif
+    f(tiled_index<D0, D1, D2>(g, l, t));
+  }
+};
 }  // namespace details
+
+template <int D0, int D1, int D2, class F> void parallel_for_each(const tiled_extent<D0, D1, D2> &e, const F &f) {
+  const int N = tiled_extent<D0, D1, D2>::rank;
+  const extent<N> tile = e.get_tile_extent();
+  for (int d = 0; d < N; d++) {
+    if (e[d] <= 0) throw invalid_compute_domain("amp: parallel_for_each over an extent that is not positive");
+    if (e[d] % tile[d]) throw invalid_compute_domain("amp: the tiles do not divide the extent (use pad() or truncate())");
+  }
+  details::tiled_kernel<F, D0, D1, D2> k{f};
+#ifndef __NFCXX_SYCL_DEVICE__
+  std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+  details::prepare_launch(&k, sizeof(k));
+  sycl::queue &q = details::rt().queue;
+#else
+  sycl::queue q;
+#endif
+  if constexpr (N == 1) q.parallel_for(sycl::nd_range<1>(sycl::range<1>(e[0]), sycl::range<1>(D0)), k).wait();
+  else if constexpr (N == 2)
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(e[0], e[1]), sycl::range<2>(D0, D1)), k).wait();
+  else
+    q.parallel_for(sycl::nd_range<3>(sycl::range<3>(e[0], e[1], e[2]), sycl::range<3>(D0, D1, D2)), k).wait();
+#ifndef __NFCXX_SYCL_DEVICE__
+  details::in_kernel() = false;
+#endif
+}
+template <int D0, int D1, int D2, class F>
+void parallel_for_each(const accelerator_view &, const tiled_extent<D0, D1, D2> &e, const F &f) {
+  parallel_for_each(e, f);
+}
 
 template <int N, class F> void parallel_for_each(const extent<N> &e, const F &f) {
   for (int d = 0; d < N; d++)

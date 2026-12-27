@@ -20,8 +20,19 @@ specification is unclear.
 
 `index<N>`, `extent<N>` and their arithmetic; `array_view<T, N>` (over pointers, containers, C arrays, arrays and no
 source; `section`, rows with `[i]`, `view_as`, `synchronize`, `refresh`, `discard_data`); `array<T, N>`;
-`parallel_for_each` over an extent of any rank; `copy`; 32-bit integer atomics; `fast_math` and `precise_math` float
+`parallel_for_each` over an extent of any rank; tiles (below); `copy`; 32-bit integer atomics; `fast_math` and `precise_math` float
 functions; minimal `accelerator` and `accelerator_view`, which are not used to pick a device.
+
+## Tiles
+
+`extent.tile<D0, D1, D2>()` gives a `tiled_extent` (with `pad()` and `truncate()`), and `parallel_for_each` over it runs
+the kernel with a `tiled_index` in work-groups of that size (a SYCL `nd_range`). It throws `invalid_compute_domain` when
+the tiles do not divide the extent.
+
+- `tile_barrier`: all of `wait` and `wait_with_*_memory_fence` are one full barrier.
+- `tile_static` is a macro for `static thread_local`. On the CPU the items of a tile are fibers of one thread; on Vulkan
+  the emitter places a kernel's `thread_local` variables in Workgroup memory (`wgs_layout`), with atomics routed there.
+  As in AMP it takes no initializer, and its contents at the start of a tile are unspecified.
 
 ## Data model
 
@@ -44,11 +55,10 @@ use. Host code uses the program's memory.
 - `index` is also a POSIX function. `<amp.h>` hides it only when it comes before any header that includes `<strings.h>`
   (`<cstring>`, `<string>`, ...). Include `<amp.h>` first, or write `concurrency::index`.
 - `extent` of an `array_view` or `array` is a plain data member, where MSVC has a read-only property: do not assign to it.
-- Missing: `tiled_extent`, barriers and `tile_static`; textures and short vectors; `reinterpret_as`; `copy_async`;
-  Direct3D interop.
+- Missing: textures and short vectors; `reinterpret_as`; `copy_async`; Direct3D interop.
+- Tile sizes are not held to AMP's limit of 1024 items; the device's limit applies.
 
 ## Next
 
-1. Tiles: `nd_range`, group barriers, and `tile_static` as work-group memory.
-2. `restrict` in the EDG front end: overloading and checks, which also allows fixing the `index` clash properly.
-3. Textures and short vectors, then the shaders of [shampoo](https://github.com/wx257osn2/shampoo) offscreen.
+1. `restrict` in the EDG front end: overloading and checks, which also allows fixing the `index` clash properly.
+2. Textures and short vectors, then the shaders of [shampoo](https://github.com/wx257osn2/shampoo) offscreen.
