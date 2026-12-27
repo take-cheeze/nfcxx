@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <set>
 
 namespace edgtidy {
@@ -1023,6 +1025,107 @@ void token_checks(const TokenPass &pass) {
   }
 }
 
+/* ---- semantic diagnostics (ext/core.inc) ---- */
+
+bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
+  const std::string &t = buf.text;
+  auto is_word = [](char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+  auto move_to = [&](size_t to) {
+    const size_t start = t.rfind('\n', to);
+    d.line = 1 + static_cast<uint32_t>(std::count(t.begin(), t.begin() + to, '\n'));
+    d.col = static_cast<uint32_t>(to - (start == std::string::npos ? 0 : start + 1) + 1);
+  };
+  /* The declaration's text before the name. */
+  auto head = [&] {
+    size_t s = at == 0 ? std::string::npos : t.find_last_of(";{}(", at - 1);
+    if (s != std::string::npos && s > 0 && t[s] == '(') {
+      s = t.find_last_of(";{}", at - 1);
+    }
+    return t.substr(s == std::string::npos ? 0 : s + 1, at - (s == std::string::npos ? 0 : s + 1));
+  };
+  /* clang's matchers do not see through `using llvm::X;`. */
+  auto by_using = [&](const char *name) {
+    return std::regex_search(t.substr(0, at),
+                             std::regex(std::string("\\busing\\s+(::)?llvm::") + name + "\\s*;"));
+  };
+  if (d.check == "llvm-twine-local") {
+    const std::string h = head();
+    if (std::regex_search(h, std::regex("\\bdecltype\\b"))) return false;
+    if (by_using("Twine") && !std::regex_search(h, std::regex("llvm::Twine|\\bauto\\b"))) {
+      return false;
+    }
+  } else if (d.check == "llvm-prefer-register-over-unsigned") {
+    if (by_using("Register")) return false;
+    size_t i = at;
+    while (i < t.size() && is_word(t[i])) ++i;
+    while (i < t.size() && isspace(static_cast<unsigned char>(t[i]))) ++i;
+    if (i < t.size() && t[i] == '{') return false;
+  } else if (d.check == "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access") {
+    unsigned line = 0, col = 0;
+    if (t[at] != '[' && entity != nullptr && sscanf(entity, "%u:%u", &line, &col) == 2 && line > 0) {
+      d.line = line;
+      d.col = col;
+    }
+  } else if (d.check == "llvm-prefer-static-over-anonymous-namespace") {
+    if (std::regex_search(head(), std::regex("\\bstatic\\b")) && entity != nullptr) {
+      d.message = std::string("place static function '") + entity +
+                  "' outside of an anonymous namespace";
+    }
+    const size_t op = d.message.find("'operator'");
+    if (op != std::string::npos) {
+      size_t paren = t.find('(', at);
+      if (paren == at + 8) paren = t.find('(', paren + 1); /* operator() */
+      if (paren != std::string::npos) d.message.replace(op, 10, "'" + t.substr(at, paren - at) + "'");
+    }
+  } else if (d.check == "cppcoreguidelines-misleading-capture-default-by-value") {
+    const size_t close = t.find(']', at), eq = t.find('=', at);
+    if (close == std::string::npos || eq == std::string::npos || eq > close) return false;
+    if (std::regex_search(t.substr(at, close - at), std::regex("\\bthis\\b"))) {
+      d.message.replace(d.message.find("implicitly capture"), 18, "capture");
+    }
+    move_to(eq);
+  } else if (d.check == "cppcoreguidelines-interfaces-global-init") {
+    /* The initializer: from the name to the end of this declarator. */
+    size_t i = at;
+    while (i < t.size() && is_word(t[i])) ++i;
+    int depth = 0;
+    bool initializer = false;
+    for (; i < t.size(); ++i) {
+      const char c = t[i];
+      if (c == '"' || c == '\'') {
+        for (++i; i < t.size() && t[i] != c; ++i) {
+          if (t[i] == '\\') ++i;
+        }
+        continue;
+      }
+      if (c == '(' || c == '{' || c == '[') {
+        initializer |= c != '[';
+        ++depth;
+      } else if (c == ')' || c == '}' || c == ']') {
+        --depth;
+      } else if (depth <= 0 && (c == ';' || c == ',')) {
+        break;
+      } else if (c == '=') {
+        initializer = true;
+      }
+      if (!initializer || !is_word(c) || isdigit(static_cast<unsigned char>(c))) continue;
+      size_t e = i;
+      while (e < t.size() && is_word(t[e])) ++e;
+      const std::string name = t.substr(i, e - i);
+      const bool member = (i > 0 && t[i - 1] == '.') || (i > 1 && t[i - 1] == '>' && t[i - 2] == '-');
+      if (!member && entity != nullptr &&
+          std::string(entity).find("," + name + ",") != std::string::npos) {
+        d.message = "initializing non-local variable with non-const expression depending on "
+                    "uninitialized non-local variable '" + name + "'";
+        return true;
+      }
+      i = e - 1;
+    }
+    return false;
+  }
+  return true;
+}
+
 RegisterExtension reg({
     {{"llvm-header-guard", 1, false, nullptr},
      {"llvm-include-order", 1, false, nullptr},
@@ -1032,11 +1135,21 @@ RegisterExtension reg({
      {"llvm-use-ranges", 1, false, nullptr},
      {"llvm-use-vector-utils", 1, false, nullptr},
      {"cppcoreguidelines-missing-std-forward", 1, false, nullptr},
-     {"cppcoreguidelines-rvalue-reference-param-not-moved", 1, false, nullptr}},
-    {"llvm-header-guard", "llvm-include-order"},
+     {"cppcoreguidelines-rvalue-reference-param-not-moved", 1, false, nullptr},
+     {"llvm-twine-local", 2, false, nullptr},
+     {"llvm-prefer-register-over-unsigned", 2, false, nullptr},
+     {"llvm-prefer-static-over-anonymous-namespace", 2, false, nullptr},
+     {"llvm-redundant-casting", 2, false, nullptr},
+     {"llvm-use-new-mlir-op-builder", 2, false, nullptr},
+     {"cppcoreguidelines-pro-bounds-avoid-unchecked-container-access", 2, false, nullptr},
+     {"cppcoreguidelines-misleading-capture-default-by-value", 2, false, nullptr},
+     {"cppcoreguidelines-interfaces-global-init", 2, false, nullptr},
+     {"cppcoreguidelines-prefer-member-initializer", 2, false, nullptr}},
+    {"llvm-header-guard", "llvm-include-order", "llvm-prefer-static-over-anonymous-namespace",
+     "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access"},
     {},
     token_checks,
-    nullptr});
+    post});
 
 }  // namespace
 }  // namespace edgtidy
