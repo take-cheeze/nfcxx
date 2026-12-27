@@ -305,7 +305,7 @@ end
 
 # The processes the borrow checker may use (its --jobs): NFCXX_BORROWCK_JOBS, else the processors that nothing runs on now, at most
 # 4, so that a build that keeps the machine busy with compiles gets one for each check. No more than the free memory holds either: one
-# process takes up to about 30 times the SIZE of the IR.
+# process takes up to about 16 times the SIZE of the IR.
 def borrowck_jobs(size)
   given = ENV["NFCXX_BORROWCK_JOBS"].to_i
   return given if given > 0
@@ -314,7 +314,7 @@ def borrowck_jobs(size)
   running = File.read("/proc/loadavg").split[3].to_i   # ("2/310": the runnable tasks, this one among them)
   fit = 4
   if File.file?("/proc/meminfo") && (free = File.read("/proc/meminfo")[/^MemAvailable:\s+(\d+)/, 1])
-    fit = free.to_i * 1024 / (30 * size + 1)
+    fit = free.to_i * 1024 / (16 * size + 1)
   end
   [[processors - running + 1, 4, fit].min, 1].max
 end

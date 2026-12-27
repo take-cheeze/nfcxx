@@ -4405,7 +4405,10 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
 - A checker that the kernel kills (status 137, for lack of memory) is a note, `borrow check not run`, and the build goes on.
 - The reader (`parse_forms`) says each `(struct "N")`, `(ptr T)` and `(const T)` once, and makes each list at its size: a third less memory on
   `lib/ast/nfcast_nodes.cpp` and `lib/poly/nfcpoly.cpp` (818 to 534 MB, 790 to 523 MB), a tenth on `mrb_lower.cpp`. No code may change a type in place.
-- `tools/mrbbc/mrb_lower.cpp` (219 MB of IR) takes the compiled checker @MT@ and @MM@, down from 4 minutes and 6 GB, with the same output.
+- `tools/mrbbc/mrb_lower.cpp` (219 MB of IR) takes the compiled checker 350 s and 2.0 GB in one process, 216 s with `--jobs 2`, down from
+  715 s and 6.5 GB, with the same output (the machine's speed changed by up to 1.5 times between runs). One process may still pass the
+  driver's limit of 300 s, and then the file is not checked. `lib/uop/nfcuop_cgen.cpp` went from 129 to 45 s, `lib/ast/rb/nfcast_rb.cpp`
+  from 165 to 90 s.
   What made the difference:
   - The reader freezes what it makes (atoms, types, lists), so the runtime tenures it ("Tenured objects" in `mrbbc-pathb.md`): a collection no
     longer goes through the module. **No code may change a form in place**: `without_slots` and `Devirtualizer#rewrite` return the
@@ -4418,6 +4421,12 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
   - `solve` settles a loop before it goes to what follows it (`visit_order`, a weak topological order); a reverse postorder may put the
     code after a loop before the loop's body, and visited it in each round. The first sweep is still in reverse postorder until a statement
     is found that cannot be checked: the report names the first one, which should not depend on this.
+  - The candidates for a function share what its text alone decides: the graph (`LAST_FACTS`) and the state keys of its slots (`SlotKeys`).
+    A candidate that failed is not tried again (`FailedRun`), and is not solved a second time where the end of a loan cannot help it
+    (`settled?`).
+  - A function without loops enters each block once, so the pass that finds where loans are needed is the first solution itself
+    (`WatchedBlocks`). What that solution saw is dropped where something learned later changes what a statement does
+    (`adopt_found_parents`, `@elem_demoted`). Anything new of that kind must drop it too.
   - `value` and `transfer` do the common forms themselves and leave the others to methods of their own: a compiled method that has a block
     anywhere makes its frame on the heap on every call.
 
@@ -4455,7 +4464,7 @@ nfcuop_hir have 9 functions in common, of 726 and 576).
 `--jobs N` searches and checks functions in up to N forks (`BorrowWorkers`); with less than about 20000 statements and expressions to do
 it starts none. A function is searched once the callees before it in the order of one process are done, so the answer is the same. A
 worker that is gone or fails is noticed, and its functions are done by the checker itself. The driver gives N as the processors that are
-idle when the check starts, at most 4 and at most what the free memory holds (30 times the IR's size for each), so the checks of a parallel build stay at one process each; `NFCXX_BORROWCK_JOBS=N` sets it.
+idle when the check starts, at most 4 and at most what the free memory holds (16 times the IR's size for each), so the checks of a parallel build stay at one process each; `NFCXX_BORROWCK_JOBS=N` sets it.
 
 | file | one process | `--jobs 4` | all results kept |
 | --- | --- | --- | --- |
