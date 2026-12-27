@@ -1,0 +1,1 @@
+- `nfcxx`: a line of a raw string that looks like a module declaration or an import (`import "foo.proto";` in protobuf's tests) is no longer taken for one.

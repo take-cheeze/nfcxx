@@ -163,5 +163,8 @@ core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#
 packed_struct, packed_struct_mixed, packed_direct, packed_direct_names, packed_direct_undef, packed_direct_view, packed_direct_elem and rterr/packed_struct_ivar_set use `Struct.packed`, an extension of mrbbc no Ruby has
 (docs/notes/mrbbc-packed-struct.md): the value programs are CRuby's run with `tools/mrbbc/packed_struct.rb` loaded (its
 definition of the method), and the error is the closed world's NotImplementedError.
-packed_struct_array and packed_struct_array_mixed (its arrays and views) are CRuby's run with the same file loaded, and so are
+packed_struct_array, packed_struct_array_mixed (its arrays and views), packed_atomic and packed_atomic_mixed (shared arrays, atomic operations) are CRuby's run with the same file loaded, and so are
 the errors of rterr/packed_struct_view_set, rterr/packed_struct_view_unfrozen and rterr/packed_struct_array_other.
+string_bytesplice, word_store, word_store_redefined, word_store_own_splice, word_store_other_class and pack_bignum are CRuby's: mruby's
+bytesplice counts characters in its errors, and its pack refuses an Integer past 64 bits.
+sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in this build, and its sort is not stable.

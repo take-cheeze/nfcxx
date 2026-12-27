@@ -31,6 +31,11 @@ if ! grep -q '(call int &"decls"' "$out/wc_w.ir" && grep -q '(call int &"decls"'
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 weighted_cost.ir > "$out/tiny_on.ir" || fail=1
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 --max-tiny=0 weighted_cost.ir > "$out/tiny_off.ir" || fail=1
 if ! grep -q '(call int &"decls"' "$out/tiny_on.ir" && grep -q '(call int &"decls"' "$out/tiny_off.ir"; then echo "tiny callee: ok"; else echo "tiny callee: FAIL"; fail=1; fi
+# Small struct helpers carrying nonnull/sret/eval/return scaffolding stay under --max-tiny (16) and still inline past --max-growth.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 tiny_struct_ops.ir > "$out/tiny_struct_on.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=0.5 --max-tiny=0 tiny_struct_ops.ir > "$out/tiny_struct_off.ir" || fail=1
+if ! grep -q '(call ' "$out/tiny_struct_on.ir" && grep -q '(call double &"vec_dot"' "$out/tiny_struct_off.ir" && grep -q '(call void &"vec_scale"' "$out/tiny_struct_off.ir"; then
+  echo "tiny struct helpers: ok"; else echo "tiny struct helpers: FAIL"; fail=1; fi
 # Tiers: the small callees go in before the budget is spent on big ones. "first" calls a 100-op callee and "second" a 25-op one;
 # with a tight budget the big inline would use it up before "second" is reached, so without tiers "second" stays a call.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 tiers.ir > "$out/tiers_on.ir" || fail=1

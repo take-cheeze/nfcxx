@@ -267,13 +267,14 @@ assert_contains "explicit-ctor Widget(int, int=0)" "$out" "tier2.cc:31:"
 assert_contains "explicit-ctor check name" "$out" "[google-explicit-constructor]"
 assert_not_contains "explicit-ctor already explicit clean" "$out" "tier2.cc:32:"
 assert_not_contains "explicit-ctor copy ctor clean" "$out" "tier2.cc:33:"
-assert_not_contains "explicit-ctor move ctor clean" "$out" "tier2.cc:34:"
-assert_not_contains "explicit-ctor 3-arg ctor clean" "$out" "tier2.cc:35:"
+out_ec="$("$BIN" --semantic --checks='-*,google-explicit-constructor' "$TMP/tier2.cc")"
+assert_not_contains "explicit-ctor move ctor clean" "$out_ec" "tier2.cc:34:"
+assert_not_contains "explicit-ctor 3-arg ctor clean" "$out_ec" "tier2.cc:35:"
 # readability-const-return-type
 assert_contains "const-return-type const int" "$out" "tier2.cc:39:"
 assert_not_contains "const-return-type const int* clean" "$out" "tier2.cc:40:"
 assert_contains "const-return-type int* const" "$out" "tier2.cc:41:"
-assert_not_contains "const-return-type const int& clean" "$out" "tier2.cc:42:"
+assert_not_contains "const-return-type const int& clean" "$out" "tier2.cc:42:.*readability-const-return-type"
 # misc-unused-parameters
 assert_contains "unused-parameters unused_x" "$out" "parameter 'unused_x' is unused [misc-unused-parameters]"
 assert_not_contains "unused-parameters used clean" "$out" "parameter 'used' is unused"
@@ -502,6 +503,529 @@ assert_contains "bugprone-narrowing-conversions" "$out_t2x" "[bugprone-narrowing
 assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
 assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
 assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
+
+echo "=== 12. Wave 2 Tier 1 checks + --fix + header checks ==="
+cat > "$TMP/wave2_t1.cpp" <<'EOF'
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace outer { namespace inner { int v = 0; } }
+
+void decl_const(const int x);
+void vararg_fn(int a, ...);
+
+class InlineCls {
+public:
+  inline int get() const { return 1; }
+};
+
+void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, std::string s) {
+  int a = 1, b = 2;
+  int magic = 42;
+  (void)a; (void)b; (void)magic;
+  int *q = const_cast<int *>(p);
+  long r = reinterpret_cast<long>(p);
+  void *m = malloc(16);
+  free(m);
+  (void)q; (void)r;
+
+  int n = 0;
+  assert(n++);
+  char buf[8];
+  memset(buf, sizeof(buf), 0);
+  int sz = sizeof(sizeof(n));
+  (void)sz;
+  if (n++ > 0 && n < 10) {}
+
+  std::string_view sv = std::string("tmp");
+  std::string bad1('a', 5);
+  std::string bad2(s, 0);
+  (void)sv; (void)bad1; (void)bad2;
+
+  if (vec.size() == 0) {}
+  int val = *up.get();
+  (void)val;
+  int w = up.get()->operator int();
+  (void)w;
+  std::string dup = std::string(s.c_str());
+  if (s.compare("hi") == 0) {}
+  if (s.find("pre") == 0) {}
+  if (p != nullptr) delete p;
+
+  std::less<int> cmp;
+  (void)cmp;
+  int *np = new int(3);
+  int sc = static_cast<int>(3.5);
+  (void)np; (void)sc;
+  auto u1 = std::unique_ptr<int>(new int(1));
+  auto s1 = std::shared_ptr<int>(new int(2));
+  (void)u1; (void)s1;
+
+  vec.push_back(std::string("hi"));
+  for (int i = 0; i < 10; ++i) {
+    s = s + "x";
+    vec.push_back(s);
+  }
+}
+EOF
+out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
+assert_contains "modernize-concat-nested-namespaces" "$out_w2t1" "[modernize-concat-nested-namespaces]"
+assert_contains "readability-avoid-const-params-in-decls" "$out_w2t1" "[readability-avoid-const-params-in-decls]"
+assert_contains "cppcoreguidelines-pro-type-vararg" "$out_w2t1" "[cppcoreguidelines-pro-type-vararg]"
+assert_contains "readability-redundant-inline-specifier" "$out_w2t1" "[readability-redundant-inline-specifier]"
+assert_contains "readability-isolate-declaration" "$out_w2t1" "[readability-isolate-declaration]"
+assert_contains "readability-magic-numbers" "$out_w2t1" "[readability-magic-numbers]"
+assert_contains "cppcoreguidelines-pro-type-const-cast" "$out_w2t1" "[cppcoreguidelines-pro-type-const-cast]"
+assert_contains "cppcoreguidelines-pro-type-reinterpret-cast" "$out_w2t1" "[cppcoreguidelines-pro-type-reinterpret-cast]"
+assert_contains "cppcoreguidelines-no-malloc" "$out_w2t1" "[cppcoreguidelines-no-malloc]"
+assert_contains "bugprone-assert-side-effect" "$out_w2t1" "[bugprone-assert-side-effect]"
+assert_contains "bugprone-suspicious-memset-usage" "$out_w2t1" "[bugprone-suspicious-memset-usage]"
+assert_contains "bugprone-sizeof-expression" "$out_w2t1" "[bugprone-sizeof-expression]"
+assert_contains "bugprone-inc-dec-in-conditions" "$out_w2t1" "[bugprone-inc-dec-in-conditions]"
+assert_contains "bugprone-dangling-handle" "$out_w2t1" "[bugprone-dangling-handle]"
+assert_contains "bugprone-string-constructor" "$out_w2t1" "[bugprone-string-constructor]"
+assert_contains "readability-container-size-empty" "$out_w2t1" "[readability-container-size-empty]"
+assert_contains "readability-redundant-smartptr-get" "$out_w2t1" "[readability-redundant-smartptr-get]"
+assert_contains "readability-redundant-string-cstr" "$out_w2t1" "[readability-redundant-string-cstr]"
+assert_contains "readability-string-compare" "$out_w2t1" "[readability-string-compare]"
+assert_contains "modernize-use-starts-ends-with" "$out_w2t1" "[modernize-use-starts-ends-with]"
+assert_contains "readability-delete-null-pointer" "$out_w2t1" "[readability-delete-null-pointer]"
+assert_contains "modernize-use-transparent-functors" "$out_w2t1" "[modernize-use-transparent-functors]"
+assert_contains "modernize-use-auto" "$out_w2t1" "[modernize-use-auto]"
+assert_contains "modernize-make-unique" "$out_w2t1" "[modernize-make-unique]"
+assert_contains "modernize-make-shared" "$out_w2t1" "[modernize-make-shared]"
+assert_contains "modernize-use-emplace" "$out_w2t1" "[modernize-use-emplace]"
+assert_contains "performance-inefficient-string-concatenation" "$out_w2t1" "[performance-inefficient-string-concatenation]"
+assert_contains "performance-inefficient-vector-operation" "$out_w2t1" "[performance-inefficient-vector-operation]"
+
+# Header-specific checks
+cat > "$TMP/wave2_hdr.hpp" <<'EOF'
+using namespace std;
+int bad_hdr_def(int x) { return x + 1; }
+EOF
+out_hdr="$("$BIN" --fast "$TMP/wave2_hdr.hpp")"
+assert_contains "google-global-names-in-headers" "$out_hdr" "[google-global-names-in-headers]"
+assert_contains "misc-definitions-in-headers" "$out_hdr" "[misc-definitions-in-headers]"
+
+# Wave 2 --fix (container-size-empty + redundant-smartptr-get)
+cat > "$TMP/wave2_fix.cpp" <<'EOF'
+void f(auto &v, auto &p) {
+  if (v.size() == 0) {
+    p.get()->run();
+  }
+}
+EOF
+"$BIN" --fast --checks='-*,readability-container-size-empty,readability-redundant-smartptr-get' --fix "$TMP/wave2_fix.cpp" >/dev/null
+w2_fixed="$(cat "$TMP/wave2_fix.cpp")"
+assert_contains "--fix container-size-empty" "$w2_fixed" "v.empty()"
+assert_contains "--fix redundant-smartptr-get" "$w2_fixed" "p->run()"
+
+echo "=== 13. Wave 2 Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/wave2_t2.cpp" <<'EOF'
+#include <string>
+#include <vector>
+
+namespace helper_ns {
+int unused_sym = 1;
+}
+using helper_ns::unused_sym;
+
+class OldNonCopyable {
+  OldNonCopyable(const OldNonCopyable &);
+public:
+  int x = 0;
+  int read_x() { return x; }
+};
+
+std::string no_auto_move() {
+  const std::string res = "hello";
+  return res;
+}
+
+void wave2_sem(const std::vector<std::string> &v, int a, int b, signed char sc, bool *bp) {
+  for (auto s : v) {
+    (void)s;
+  }
+  double d = a / b;
+  long long prod = a * b;
+  int widened = sc;
+  if (bp) {
+    (void)d; (void)prod; (void)widened;
+  }
+  int flag = 1;
+  while (flag) {
+    int local = 0;
+    (void)local;
+  }
+}
+EOF
+out_w2t2="$("$BIN" --semantic "$TMP/wave2_t2.cpp")"
+assert_contains "misc-unused-using-decls" "$out_w2t2" "[misc-unused-using-decls]"
+assert_contains "modernize-use-equals-delete" "$out_w2t2" "[modernize-use-equals-delete]"
+assert_contains "readability-make-member-function-const" "$out_w2t2" "[readability-make-member-function-const]"
+assert_contains "performance-no-automatic-move" "$out_w2t2" "[performance-no-automatic-move]"
+assert_contains "performance-for-range-copy" "$out_w2t2" "[performance-for-range-copy]"
+assert_contains "bugprone-integer-division" "$out_w2t2" "[bugprone-integer-division]"
+assert_contains "bugprone-implicit-widening-of-multiplication-result" "$out_w2t2" "[bugprone-implicit-widening-of-multiplication-result]"
+assert_contains "bugprone-signed-char-misuse" "$out_w2t2" "[bugprone-signed-char-misuse]"
+assert_contains "bugprone-bool-pointer-implicit-conversion" "$out_w2t2" "[bugprone-bool-pointer-implicit-conversion]"
+assert_contains "bugprone-infinite-loop" "$out_w2t2" "[bugprone-infinite-loop]"
+
+echo "=== 14. Wave 3 Tier 1 checks + --fix ==="
+cat > "$TMP/wave3_t1.cpp" <<'EOF'
+#include "impl.cpp"
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#define MULTI_STMT(x) x = 1; x = 2;
+
+class _ReservedName {
+  DISALLOW_COPY_AND_ASSIGN(_ReservedName);
+};
+
+void wave3_fn(int a, int b, int c, double d, char *dst, const char *src,
+              std::vector<int> &v, std::string &s, void *vp) {
+  pthread_kill(0, SIGKILL);
+  int *ip = static_cast<int *>(static_cast<void *>(vp));
+  (void)ip;
+  if (a < b < c) {}
+  v.erase(std::remove(v.begin(), v.end(), 1));
+  int rounded = static_cast<int>(d + 0.5);
+  (void)rounded;
+  auto lam = []() { return __func__; };
+  (void)lam;
+  memcpy(dst, src, strlen(src));
+  if (pthread_mutex_lock(nullptr) < 0) {}
+  v.empty();
+  if (strcmp(dst, src)) {}
+  do {
+    continue;
+  } while (0);
+  std::runtime_error("forgot throw");
+
+  auto bound = std::bind(lam);
+  std::auto_ptr<int> ap;
+  std::random_shuffle(v.begin(), v.end());
+  bool same = std::is_same<int, int>::value;
+  (void)bound; (void)ap; (void)same;
+
+  int *dp = &v[0];
+  (void)dp;
+  if (a and b) {}
+  std::string empty_s = "";
+  (void)empty_s;
+  if (a < b) a = b;
+  auto pos = s.find("x");
+  (void)pos;
+  std::cout << "hi" << std::endl;
+  assert(false);
+}
+EOF
+out_w3t1="$("$BIN" --fast "$TMP/wave3_t1.cpp")"
+assert_contains "bugprone-suspicious-include" "$out_w3t1" "[bugprone-suspicious-include]"
+assert_contains "bugprone-multiple-statement-macro" "$out_w3t1" "[bugprone-multiple-statement-macro]"
+assert_contains "bugprone-reserved-identifier" "$out_w3t1" "[bugprone-reserved-identifier]"
+assert_contains "modernize-replace-disallow-copy-and-assign-macro" "$out_w3t1" "[modernize-replace-disallow-copy-and-assign-macro]"
+assert_contains "bugprone-bad-signal-to-kill-thread" "$out_w3t1" "[bugprone-bad-signal-to-kill-thread]"
+assert_contains "bugprone-casting-through-void" "$out_w3t1" "[bugprone-casting-through-void]"
+assert_contains "bugprone-chained-comparison" "$out_w3t1" "[bugprone-chained-comparison]"
+assert_contains "bugprone-inaccurate-erase" "$out_w3t1" "[bugprone-inaccurate-erase]"
+assert_contains "bugprone-incorrect-roundings" "$out_w3t1" "[bugprone-incorrect-roundings]"
+assert_contains "bugprone-lambda-function-name" "$out_w3t1" "[bugprone-lambda-function-name]"
+assert_contains "bugprone-not-null-terminated-result" "$out_w3t1" "[bugprone-not-null-terminated-result]"
+assert_contains "bugprone-posix-return" "$out_w3t1" "[bugprone-posix-return]"
+assert_contains "bugprone-standalone-empty" "$out_w3t1" "[bugprone-standalone-empty]"
+assert_contains "bugprone-suspicious-string-compare" "$out_w3t1" "[bugprone-suspicious-string-compare]"
+assert_contains "bugprone-terminating-continue" "$out_w3t1" "[bugprone-terminating-continue]"
+assert_contains "bugprone-throw-keyword-missing" "$out_w3t1" "[bugprone-throw-keyword-missing]"
+assert_contains "modernize-avoid-bind" "$out_w3t1" "[modernize-avoid-bind]"
+assert_contains "modernize-replace-auto-ptr" "$out_w3t1" "[modernize-replace-auto-ptr]"
+assert_contains "modernize-replace-random-shuffle" "$out_w3t1" "[modernize-replace-random-shuffle]"
+assert_contains "modernize-type-traits" "$out_w3t1" "[modernize-type-traits]"
+assert_contains "readability-container-data-pointer" "$out_w3t1" "[readability-container-data-pointer]"
+assert_contains "readability-operators-representation" "$out_w3t1" "[readability-operators-representation]"
+assert_contains "readability-redundant-string-init" "$out_w3t1" "[readability-redundant-string-init]"
+assert_contains "readability-use-std-min-max" "$out_w3t1" "[readability-use-std-min-max]"
+assert_contains "performance-faster-string-find" "$out_w3t1" "[performance-faster-string-find]"
+assert_contains "performance-avoid-endl" "$out_w3t1" "[performance-avoid-endl]"
+assert_contains "misc-static-assert" "$out_w3t1" "[misc-static-assert]"
+
+# Wave 3 header check: bugprone-dynamic-static-initializers
+cat > "$TMP/wave3_hdr.hpp" <<'EOF'
+inline int get_s() {
+  static int counter = 0;
+  return counter;
+}
+EOF
+out_w3h="$("$BIN" --fast "$TMP/wave3_hdr.hpp")"
+assert_contains "bugprone-dynamic-static-initializers" "$out_w3h" "[bugprone-dynamic-static-initializers]"
+
+# Wave 3 --fix (auto_ptr, container-data-pointer, faster-string-find, avoid-endl)
+cat > "$TMP/wave3_fix.cpp" <<'EOF'
+void f(auto &v, auto &s, auto &os) {
+  std::auto_ptr<int> p;
+  int *d = &v[0];
+  auto idx = s.find("z");
+  os << idx << std::endl;
+}
+EOF
+"$BIN" --fast --checks='-*,modernize-replace-auto-ptr,readability-container-data-pointer,performance-faster-string-find,performance-avoid-endl' --fix "$TMP/wave3_fix.cpp" >/dev/null
+w3_fixed="$(cat "$TMP/wave3_fix.cpp")"
+assert_contains "--fix auto_ptr -> unique_ptr" "$w3_fixed" "std::unique_ptr<int> p;"
+assert_contains "--fix &v[0] -> v.data()" "$w3_fixed" "int *d = v.data();"
+assert_contains "--fix find(\"z\") -> find('z')" "$w3_fixed" "s.find('z')"
+assert_contains "--fix std::endl -> '\\n'" "$w3_fixed" "os << idx << '\\n';"
+
+echo "=== 15. Wave 3 Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/wave3_t2.cpp" <<'EOF'
+#include <string>
+
+int g_mutable_global = 0;
+
+struct Pair {
+  int a, b;
+  Pair(int x, int y) : a(x), b(y) {}
+  Pair() { Pair(0, 0); }
+  static int sfn() { return 1; }
+};
+
+Pair make_pair_val(int x, int y) {
+  return Pair(x, y);
+}
+
+const std::string &bad_ref_ret(const std::string &in) {
+  return in;
+}
+
+const std::string &get_global_str();
+
+void wave3_sem(Pair p) {
+  int uninit_x;
+  (void)uninit_x;
+  int could_be_const = 5;
+  int res = could_be_const + 1;
+  (void)res;
+  std::string unused_str("hi");
+  std::string copy_from_ref = get_global_str();
+  (void)copy_from_ref;
+  std::string s;
+  int code = 65;
+  s = code;
+  int v = p.sfn();
+  (void)v;
+}
+EOF
+out_w3t2="$("$BIN" --semantic "$TMP/wave3_t2.cpp")"
+assert_contains "cppcoreguidelines-avoid-non-const-global-variables" "$out_w3t2" "[cppcoreguidelines-avoid-non-const-global-variables]"
+assert_contains "bugprone-undelegated-constructor" "$out_w3t2" "[bugprone-undelegated-constructor]"
+assert_contains "modernize-return-braced-init-list" "$out_w3t2" "[modernize-return-braced-init-list]"
+assert_contains "bugprone-return-const-ref-from-parameter" "$out_w3t2" "[bugprone-return-const-ref-from-parameter]"
+assert_contains "cppcoreguidelines-init-variables" "$out_w3t2" "[cppcoreguidelines-init-variables]"
+assert_contains "misc-const-correctness" "$out_w3t2" "[misc-const-correctness]"
+assert_contains "bugprone-unused-local-non-trivial-variable" "$out_w3t2" "[bugprone-unused-local-non-trivial-variable]"
+assert_contains "performance-unnecessary-copy-initialization" "$out_w3t2" "[performance-unnecessary-copy-initialization]"
+assert_contains "bugprone-string-integer-assignment" "$out_w3t2" "[bugprone-string-integer-assignment]"
+assert_contains "readability-static-accessed-through-instance" "$out_w3t2" "[readability-static-accessed-through-instance]"
+
+echo "=== 16. Wave 4 Tier 1 checks + --fix + header checks + aliases ==="
+cat > "$TMP/wave4_t1.cpp" <<'EOF'
+#define ENUM_A 1
+#define ENUM_B 2
+
+#ifdef FOO
+#ifdef FOO
+int dup_pp = 0;
+#endif
+#endif
+
+// TODO: fix this without username
+
+static int file_static_helper() { return 1; }
+
+void *operator new(size_t sz);
+
+void sig_cb(int) {
+  printf("in signal\n");
+}
+
+void too_many_params(int a, int b, int c, int d, int e, int f, int g) {
+  (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g;
+}
+
+struct BadAssign {
+  int *p;
+  BadAssign &operator=(const BadAssign &rhs) {
+    delete p;
+    p = new int(*rhs.p);
+    return *this;
+  }
+};
+
+void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
+              std::unique_ptr<int> &b, void (*fp)(), int x, int y, int z) throw() {
+  auto it = std::find(st.begin(), st.end(), 3);
+  double dv = sin(1.0f);
+  std::ios_base::io_state ios_st;
+  for (size_t i = 0; i < v.size(); ++i) {}
+  int mn = std::min(x, std::min(y, z));
+  const char *raw = "C:\\path\\to\\file";
+  std::vector<int>(v).swap(v);
+  static_assert(sizeof(int) > 0, "");
+  std::lock_guard<std::mutex> lk(mtx);
+  double pi = 3.14159265;
+  printf("hello %d\n", x);
+  bool unc = std::uncaught_exception();
+  auto pr = std::make_pair<int, int>(1, 2);
+  long lv = 10;
+  a.reset(b.release());
+  bool rc = static_cast<bool>(true);
+  auto ptr = &x;
+  (*fp)();
+  bool has = st.find(1) != st.end();
+  bool ib = 1;
+  if (x > 0) { if (x > 0) { ++x; } }
+  signal(SIGINT, sig_cb);
+  int cmp = memcmp(&x, &y, sizeof(x));
+  switch (x) { case 1: break; }
+  do { ++x; } while (x < 0);
+  asm("nop");
+  int r = rand();
+  srand(42);
+  system("echo hi");
+  int num = atoi("123");
+  for (float f = 0.0f; f < 1.0f; f += 0.1f) {}
+}
+EOF
+out_w4t1="$("$BIN" --fast "$TMP/wave4_t1.cpp")"
+assert_contains "performance-inefficient-algorithm" "$out_w4t1" "[performance-inefficient-algorithm]"
+assert_contains "performance-type-promotion-in-math-fn" "$out_w4t1" "[performance-type-promotion-in-math-fn]"
+assert_contains "modernize-deprecated-ios-base-aliases" "$out_w4t1" "[modernize-deprecated-ios-base-aliases]"
+assert_contains "modernize-loop-convert" "$out_w4t1" "[modernize-loop-convert]"
+assert_contains "modernize-macro-to-enum" "$out_w4t1" "[modernize-macro-to-enum]"
+assert_contains "modernize-min-max-use-initializer-list" "$out_w4t1" "[modernize-min-max-use-initializer-list]"
+assert_contains "modernize-raw-string-literal" "$out_w4t1" "[modernize-raw-string-literal]"
+assert_contains "modernize-shrink-to-fit" "$out_w4t1" "[modernize-shrink-to-fit]"
+assert_contains "modernize-unary-static-assert" "$out_w4t1" "[modernize-unary-static-assert]"
+assert_contains "modernize-use-noexcept" "$out_w4t1" "[modernize-use-noexcept]"
+assert_contains "modernize-use-scoped-lock" "$out_w4t1" "[modernize-use-scoped-lock]"
+assert_contains "modernize-use-std-numbers" "$out_w4t1" "[modernize-use-std-numbers]"
+assert_contains "modernize-use-std-print" "$out_w4t1" "[modernize-use-std-print]"
+assert_contains "modernize-use-uncaught-exceptions" "$out_w4t1" "[modernize-use-uncaught-exceptions]"
+assert_contains "google-build-explicit-make-pair" "$out_w4t1" "[google-build-explicit-make-pair]"
+assert_contains "google-runtime-int" "$out_w4t1" "[google-runtime-int]"
+assert_contains "google-readability-todo" "$out_w4t1" "[google-readability-todo]"
+assert_contains "misc-uniqueptr-reset-release" "$out_w4t1" "[misc-uniqueptr-reset-release]"
+assert_contains "misc-new-delete-overloads" "$out_w4t1" "[misc-new-delete-overloads]"
+assert_contains "misc-use-anonymous-namespace" "$out_w4t1" "[misc-use-anonymous-namespace]"
+assert_contains "readability-function-size" "$out_w4t1" "[readability-function-size]"
+assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
+assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
+assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"
+assert_contains "readability-redundant-function-ptr-dereference" "$out_w4t1" "[readability-redundant-function-ptr-dereference]"
+assert_contains "readability-container-contains" "$out_w4t1" "[readability-container-contains]"
+assert_contains "readability-implicit-bool-conversion" "$out_w4t1" "[readability-implicit-bool-conversion]"
+assert_contains "bugprone-redundant-branch-condition" "$out_w4t1" "[bugprone-redundant-branch-condition]"
+assert_contains "bugprone-signal-handler" "$out_w4t1" "[bugprone-signal-handler]"
+assert_contains "bugprone-suspicious-memory-comparison" "$out_w4t1" "[bugprone-suspicious-memory-comparison]"
+assert_contains "bugprone-switch-missing-default-case" "$out_w4t1" "[bugprone-switch-missing-default-case]"
+assert_contains "bugprone-unhandled-self-assignment" "$out_w4t1" "[bugprone-unhandled-self-assignment]"
+assert_contains "cppcoreguidelines-avoid-do-while" "$out_w4t1" "[cppcoreguidelines-avoid-do-while]"
+assert_contains "hicpp-no-assembler" "$out_w4t1" "[hicpp-no-assembler]"
+assert_contains "cert-msc50-cpp" "$out_w4t1" "[cert-msc50-cpp]"
+assert_contains "cert-msc51-cpp" "$out_w4t1" "[cert-msc51-cpp]"
+assert_contains "cert-env33-c" "$out_w4t1" "[cert-env33-c]"
+assert_contains "cert-err34-c" "$out_w4t1" "[cert-err34-c]"
+assert_contains "cert-flp30-c" "$out_w4t1" "[cert-flp30-c]"
+
+# Wave 4 header check: google-build-namespaces + cert-dcl59-cpp alias
+cat > "$TMP/wave4_hdr.hpp" <<'EOF'
+namespace {
+int hidden = 1;
+}
+EOF
+out_w4h="$("$BIN" --fast --checks='-*,cert-dcl59-cpp' "$TMP/wave4_hdr.hpp")"
+assert_contains "google-build-namespaces via cert-dcl59-cpp alias" "$out_w4h" "[google-build-namespaces]"
+
+# Wave 4 --fix (unary-static-assert, use-noexcept, use-uncaught-exceptions)
+cat > "$TMP/wave4_fix.cpp" <<'EOF'
+void f() throw() {
+  static_assert(sizeof(int) > 0, "");
+  bool u = std::uncaught_exception();
+  (void)u;
+}
+EOF
+"$BIN" --fast --checks='-*,modernize-unary-static-assert,modernize-use-noexcept,modernize-use-uncaught-exceptions' --fix "$TMP/wave4_fix.cpp" >/dev/null
+w4_fixed="$(cat "$TMP/wave4_fix.cpp")"
+assert_contains "--fix throw() -> noexcept" "$w4_fixed" "void f() noexcept {"
+assert_contains "--fix unary static_assert" "$w4_fixed" "static_assert(sizeof(int) > 0);"
+assert_contains "--fix uncaught_exceptions" "$w4_fixed" "std::uncaught_exceptions()"
+
+echo "=== 17. Wave 4 Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/wave4_t2.cpp" <<'EOF'
+#include <cstdint>
+
+struct Err { int code; };
+
+struct Resource {
+  int val;
+  Resource(int v) : val(v) {}
+  Resource(Resource &&o) : val(o.val) {}
+  ~Resource() noexcept(false) {}
+  void operator=(const Resource &o) { val = o.val; }
+  int get() const { return val; }
+};
+
+void swap(Resource &a, Resource &b) {
+  int t = a.val; a.val = b.val; b.val = t;
+}
+
+struct Poly {
+  virtual ~Poly() = default;
+  virtual int calc(int x = 1) { return x; }
+};
+
+int fact(int n) {
+  return n <= 1 ? 1 : n * fact(n - 1);
+}
+
+int swap_params(int width, int height) {
+  return width + height;
+}
+
+void cast_and_catch(std::uintptr_t addr) {
+  int *p = reinterpret_cast<int *>(addr);
+  (void)p;
+  try {
+    throw Err{1};
+  } catch (Err e) {
+    (void)e;
+  }
+}
+EOF
+out_w4t2="$("$BIN" --semantic "$TMP/wave4_t2.cpp")"
+assert_contains "performance-noexcept-move-constructor" "$out_w4t2" "[performance-noexcept-move-constructor]"
+assert_contains "performance-noexcept-destructor" "$out_w4t2" "[performance-noexcept-destructor]"
+assert_contains "performance-noexcept-swap" "$out_w4t2" "[performance-noexcept-swap]"
+assert_contains "performance-no-int-to-ptr" "$out_w4t2" "[performance-no-int-to-ptr]"
+assert_contains "misc-unconventional-assign-operator" "$out_w4t2" "[misc-unconventional-assign-operator]"
+assert_contains "misc-no-recursion" "$out_w4t2" "[misc-no-recursion]"
+assert_contains "misc-throw-by-value-catch-by-reference" "$out_w4t2" "[misc-throw-by-value-catch-by-reference]"
+assert_contains "google-default-arguments" "$out_w4t2" "[google-default-arguments]"
+assert_contains "bugprone-easily-swappable-parameters" "$out_w4t2" "[bugprone-easily-swappable-parameters]"
+assert_contains "modernize-use-nodiscard" "$out_w4t2" "[modernize-use-nodiscard]"
 
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"

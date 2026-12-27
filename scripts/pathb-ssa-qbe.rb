@@ -195,7 +195,7 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
+    attr_accessor :ubsan, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
@@ -227,6 +227,7 @@ module Qbe
   self.module_has_data = false
   self.sp_objects = []
   self.sp_funcs = []
+  self.ubsan = false   # -fsanitize=undefined (docs/notes/ubsan.md): a failed check reports its kind, file and line
   self.debug_lines = false   # -g (pathb-cc): the line table of every function, as --asan has it
   self.dbg_files = {}        # -g: the files of locations outside their function's own file, name => number (asan_dbgloc)
   self.nothrow = {}   # the callees that let no exception out (module_context, nothrow_callees): symbol => true
@@ -466,14 +467,14 @@ module Qbe
     n = s.bytesize
     while i < n   # (most names need no escape: then the name is the symbol)
       c = s.getbyte(i)
-      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || (c == 36 && i > 0)
+      break unless (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || (c == 36 && i > 0) || c >= 128
 
       i += 1
     end
     return s if i == n
 
     s.each_char.with_index.map do |c, j|
-      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." || (c == "$" && j > 0) ? c : "_x#{c.ord.to_s(16)}_"
+      (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || DIGITS.include?(c) || c == "_" || c == "." || (c == "$" && j > 0) || c.ord >= 128 ? c : "_x#{c.ord.to_s(16)}_"
     end.join
   end
 
@@ -525,6 +526,9 @@ module Qbe
     init = g.find { |x| head(x) == "init" } or return nil
     size = int_lit(g[3])
     align = [int_lit(g[4]), 1].max
+    # x86-64 SysV ABI (3.1.2): align large global/static objects (>= 16 B, outside custom sections)
+    # to 16 bytes so vector loads/stores do not split cache lines.
+    align = [align, 16].max if size >= 16 && !Qbe.ptr32 && !sec
     items = []
     bits = {}   # byte offset -> the bits that the bit-field items put in that byte
     init[1..].each do |item|
@@ -721,8 +725,8 @@ module Qbe
       @prof_pass_through = Qbe.prof && Qbe.cxx && @form.drop(2).none? { |p| p.is_a?(Array) && %w[eh-noexcept eh-spec].include?(head(p)) }
       @blocks.each do |b|
         @cur = b[1].to_s
-        @loc = nil
         @label = block_label(@cur)
+        @loc = Qbe.ubsan ? ub_block_loc : nil
         @lines << "@#{@label}"
         items = b
         first = 2
@@ -1523,6 +1527,24 @@ end
       end
     end
 
+    # -fsanitize: the location at the start of the block @label, which is the one at the end of the first block written that jumps to it
+    # (a statement goes on over the blocks of its conditions, and only its first block has the (loc ...)).
+    def ub_block_loc
+      @ub_locs ||= {}
+      @lines[(@ub_from || 0)..].each do |l|
+        l.scan(/@([^\s,]+)/) { |(name)| @ub_locs[name] ||= @loc } if @loc && l.start_with?("  j")
+      end
+      @ub_from = @lines.size
+      @ub_locs[@label]
+    end
+
+    # -fsanitize: the report of a failed check (be/nfcxx_ldrt.c, __nfcxx_ubsan_report), which does not return. KIND is scripts/pathb-qbe-emit.rb's
+    # UB_KIND.
+    def ub_report(kind) = "  call $__nfcxx_ubsan_report(w #{kind}, #{@loc ? sp_where : "l $__nfcxx_ubf#{@ubfiles["??"] ||= @ubfiles.length}, w 0"})"
+
+    # the kinds of check_call's codes: a zero divisor, an overflow, a shift count, a conversion from a float, a null pointer, a subscript
+    UB_CODE = [0, 2, 1, 3, 8, 5, 4, 9].freeze
+
     # The location a failed check reports: the file (its data name, see Qbe.ubfile_data) and the line of the last
     # (loc ...) statement before the check in its block, or 0 when there is none (pathb-qbe-emit.rb's sp_where).
     def sp_where
@@ -1652,6 +1674,8 @@ end
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
       raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
       name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
+      # `%=` is a number of the helper's own: two templates of a unit can define labels of one name with it (gmp's asm_%=_top)
+      text = text.split(Qbe::ASM_UNIQUE, -1).join(name[-12..].to_i(16).to_s) if text.include?(Qbe::ASM_UNIQUE)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
       # 8 bytes, a register pair, is refused).
@@ -2505,6 +2529,12 @@ end
           return
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_target_mismatch.')
+          raise QbeUnsupported, "inlining failed in call to 'always_inline' '#{item[1][2].raw[25..-2]}': target specific option mismatch"
+        end
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_bad_selector.')
+          raise QbeUnsupported, "selector must be an integer constant in the range [0, #{item[1][2].raw[22..-2]}]"
+        end
 
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
@@ -2573,7 +2603,9 @@ end
         else
           @lines << (item.size > 1 ? "  ret #{op(item[1])}" : "  ret")
         end
-      when "unreachable", "trap" then @lines << "  hlt"
+      when "unreachable", "trap"
+        @lines << ub_report(item[1] == "missing-return" ? 7 : 6) if Qbe.ubsan && !Qbe.trap_checks && head(item) == "unreachable"
+        @lines << "  hlt"
       when "loc" then set_loc(item)
       when "decl" then asan_scope(item, true)
       when "scope-end" then asan_scope(item, false)
@@ -2626,11 +2658,13 @@ end
 
       # Qbe.trap_checks (a unit with no hosted libc: the kernel's -mno-sse, -ffreestanding, -nostdinc): the trap block is
       # the trap instruction alone (hlt is ud2 on x86-64, as __builtin_trap), with no helper and so no reference to abort.
-      asm_helpers << "check" unless Qbe.trap_checks || asm_helpers.include?("check")
+      ubsan = Qbe.ubsan && !Qbe.trap_checks
+      asm_helpers << "check" unless ubsan || Qbe.trap_checks || asm_helpers.include?("check")
       @temps += 1
       ok = "cko#{@temps}"
       shared = (@traps ||= {})
       key = "#{code} #{@pad_line}"
+      key += @loc.inspect if ubsan
       if (trap = shared[key])
         @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
         @lines << "@#{ok}"
@@ -2640,7 +2674,7 @@ end
       trap = shared[key] = "ckt#{@temps}"
       @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
       @lines << "@#{trap}"
-      @lines << "  call $pathb_check(w 1, w #{code})" unless Qbe.trap_checks
+      @lines << (ubsan ? ub_report(UB_CODE.fetch(code)) : "  call $pathb_check(w 1, w #{code})") unless Qbe.trap_checks
       @lines << "  hlt"
       @lines << "@#{ok}"
       @label = ok # a jump out of the split block is the one that the phi of its target names
@@ -3462,7 +3496,7 @@ end
         @lines << "  #{lo} =w ceq#{c} #{a}, #{-(1 << (w - 1))}"
         @lines << "  #{minus_one} =w ceq#{c} #{b}, -1"
         @lines << "  #{both} =w and #{lo}, #{minus_one}"
-        check_call(both, 2)
+        check_call(both, Qbe.ubsan ? 7 : 2)
       end
       d = const_int_value(rv[3])
       # (csky has a divide instruction and no 32x32->64 multiply: the magic number would be a libcall)
@@ -4255,7 +4289,14 @@ end
   # The QBE type declarations of the module's abi-type forms, and the AbiInfo of each by name. The shapes are those of
   # scripts/pathb-qbe-emit.rb (declare_abi_type): the leaves of a struct, a memory class, an empty one, or an unsupported
   # one (its reason is kept; a use of it is refused).
+  # The padding from FROM to TO of a class passed as System V does, the second half of an eightbyte that has a float in the first: it is
+  # declared as a float, because bytes there would make the eightbyte INTEGER, not SSE.
+  def sse_pad?(leaves, from, to)
+    from % 8 == 4 && to == from + 4 && leaves.none? { |off, k| off / 8 == from / 8 && k != "s" && k != "d" }
+  end
+
   def abi_types(forms)
+    sysv = !ptr32 && !aarch64 && !win64
     abi = {}
     decls = []
     texts = {}
@@ -4311,14 +4352,20 @@ end
           raise QbeUnsupported, "abi-type #{name}: leaf at #{off} out of order" if off < cur
           raise QbeUnsupported, "abi-type #{name}: member at #{off} is not aligned" if off % ks != 0
 
-          parts << "b #{off - cur}" if off > cur
+          parts << (sysv && sse_pad?(leaves, cur, off) ? "s" : "b #{off - cur}") if off > cur
           parts << k
           cur = off + ks
         end
-        raise QbeUnsupported, "abi-type #{name}: leaves exceed the size" if cur > size
+        # (a tail of half floats has a leaf with two bytes more: be/nfcxx_ir.c, ir_leaves_half)
+        raise QbeUnsupported, "abi-type #{name}: leaves exceed the size" if cur > size && (cur > size + 2 || !%w[s d].include?(leaves.last[1]))
 
-        parts << "b #{size - cur}" if size > cur
-        decls << "type #{tn} = align #{align} { #{parts.join(", ")} }"
+        talign = align
+        if sysv && size == 16 && cur <= 8
+          talign = 8 # the second eightbyte is padding: it has no class, and takes no register
+        elsif size > cur
+          parts << (sysv && sse_pad?(leaves, cur, size) ? "s" : "b #{size - cur}")
+        end
+        decls << "type #{tn} = align #{talign} { #{parts.join(", ")} }"
         # AArch64 (QBE's arm64 ABI): a homogeneous float aggregate of up to four members takes FP registers; any other that fits
         # in 16 bytes takes size/8 integer registers. A size that is not a multiple of 8 has no count (nil: a hidden-result use refuses it).
         floats = f.drop(4).all? { |lf| %w[s d].include?(lf[2]) } && f.length - 4 <= 4
@@ -4362,6 +4409,7 @@ end
 
   ASM_FLAG_CONDS = %w[a ae b be c e z g ge l le o p s na nae nb nbe nc ne ng nge nl nle no np ns nz pe po].freeze
   ASM_NOREG = %w[imm sym msym].freeze
+  ASM_UNIQUE = "\x01" # `%=` in a helper's text until the helper has its name
   ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
 
   # An x86 template with the text of the AT&T dialect: `{att|intel}` is its first alternative, as gcc has it without -masm=intel.
@@ -4523,13 +4571,14 @@ end
         next
       end
       if tpl[i + 1] == "="
-        body << "0"
+        body << ASM_UNIQUE
         i += 2
         next
       end
       j = i + 1
       letter = %w[b w k c P n a l].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"   # %cc0: a symbol without relocation text, as %c is here
       idx = nil
       if tpl[j] == "["
         close = j + 1
@@ -4827,7 +4876,7 @@ end
         next
       end
       if tpl[i + 1] == "="
-        body << "0"
+        body << ASM_UNIQUE
         i += 2
         next
       end
@@ -4835,6 +4884,7 @@ end
       j = i + 1
       letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
+      j += 1 if letter == "c" && tpl[j] == "c"
       idx = nil
       if tpl[j] == "["
         close = j + 1

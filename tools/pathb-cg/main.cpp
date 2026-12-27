@@ -20,6 +20,7 @@
 
 #include "alloc.h"
 #include "ir.h"
+#include "../qbe-as/qbe-as.h"
 
 using namespace cg;
 
@@ -64,6 +65,7 @@ void usage(FILE *f) {
   fputs("pathb-cg [OPTIONS] {FILE, -}\n"
         "  -h           this help\n"
         "  -o FILE      the output, instead of the standard one\n"
+        "  --obj, -c    assemble directly to an object file in process\n"
         "  -t TARGET    one of:", f);
   for (const char *t : targets) fprintf(f, " %s%s", t, std::string(t) == host_target() ? " (default)" : "");
   fputs("\n  -p           position independent, for a shared object\n"
@@ -249,8 +251,10 @@ int main(int argc, char **argv) {
   std::string outfile = "-";
   std::vector<File> files;
   Module m;
-  target(host_target(), m.opt);
+  std::string tname = host_target();
+  target(tname, m.opt);
   bool code16 = false;
+  bool emit_obj = false;
   int threads = 0;
   if (const char *env = getenv("PATHB_CG_THREADS"); env && *env) threads = std::max(1, atoi(env));
   for (int i = 1; i < argc; i++) {
@@ -268,7 +272,8 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && value(v)) {
       if (v == "?") return puts(host_target()), 0;
       if (!target(v, m.opt)) return fprintf(stderr, "pathb-cg: unknown target '%s'\n", v.c_str()), 1;
-    } else if (a.compare(0, 2, "-G") == 0 && value(v)) {
+      tname = v;
+    } else if (a == "--obj" || a == "-c") emit_obj = true; else if (a.compare(0, 2, "-G") == 0 && value(v)) {
       if (v != "strong" && v != "all") return fprintf(stderr, "pathb-cg: unknown option -G %s\n", v.c_str()), 1;
       m.opt.guard = v == "all" ? 2 : 1;
     } else if (a.compare(0, 2, "-j") == 0 && value(v)) {
@@ -291,6 +296,8 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
+  if (emit_obj && (m.opt.csky || m.opt.mips))
+    return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
   m.opt.avx = m.opt.avx && (m.opt.arch == X64 || m.opt.arch == R64);
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
@@ -454,6 +461,24 @@ int main(int argc, char **argv) {
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
+  if (emit_obj) {
+    Asm as;
+    as.rvc = true;
+    as.input = files[0].name;
+    if (m.opt.ia32) as.arch = ::Arch::I386;
+    else if (m.opt.arch == A64) as.arch = ::Arch::ARM64;
+    else if (m.opt.arch == R64) as.arch = ::Arch::RISCV64;
+    else as.arch = ::Arch::X86_64;
+    if (m.opt.win) as.format = Format::COFF;
+    else if (m.opt.apple) as.format = Format::MACHO;
+    else as.format = Format::ELF;
+    std::string obj;
+    if (!as.assemble(out, obj)) {
+      fprintf(stderr, "%s\n", obj.c_str());
+      return 3;
+    }
+    out = std::move(obj);
+  }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "pathb-cg: cannot write '%s'\n", outfile.c_str()), 1;
   return 0;

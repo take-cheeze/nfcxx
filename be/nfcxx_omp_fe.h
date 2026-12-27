@@ -1002,6 +1002,26 @@ static long nfcxx_omp_file_number(const char *text)
 END_EDG_NAMESPACE
 #endif
 
+#if defined(NFCXX_OMP_PRAGMAS) || defined(NFCXX_OMP_WRAPUP)
+/* The instruction sets of the unit, from the macros of its -m options: where a `declare variant` is read, else at the end of the unit
+   (for its vector helpers, ir_vh_unit_target). */
+BEGIN_EDG_NAMESPACE
+static void nfcxx_omp_find_isas(void)
+{
+  const char *const *n;
+  char *isas = nfcxx_omp_cat("|", (char *)NULL);
+  if (nfcxx_omp_isas() != NULL) return;
+  for (n = nfcxx_omp_isa_names(); *n != NULL; n++) {
+    a_symbol_locator loc;
+    char *m = nfcxx_omp_isa_macro(*n);
+    clear_locator(&loc, &pos_curr_token);
+    if (find_macro_symbol_by_name(m, strlen(m), &loc) != NULL) isas = nfcxx_omp_cat(isas, *n, "|", strcmp(*n, "sse4.2") == 0 ? "sse4|" : "", (char *)NULL);
+  }
+  nfcxx_omp_isas() = isas;
+}
+END_EDG_NAMESPACE
+#endif
+
 #ifdef NFCXX_OMP_PRAGMAS
 BEGIN_EDG_NAMESPACE
 /* `int f [[omp::directive(declare variant(g) match(...))]] (int)`: the current token is a declarator's name or the `(` after it,
@@ -1161,20 +1181,6 @@ static void nfcxx_omp_tokens(a_token_cache *out, const char *text, a_source_posi
    finds a member's template by the number of its first token: it has to be the same tokens each time. */
 typedef struct nfcxx_omp_made { a_source_position pos; char *line; a_token_cache *tokens; struct nfcxx_omp_made *next; } nfcxx_omp_made;
 static nfcxx_omp_made *nfcxx_omp_mades;
-
-static void nfcxx_omp_find_isas(void)
-{
-  const char *const *n;
-  char *isas = nfcxx_omp_cat("|", (char *)NULL);
-  if (nfcxx_omp_isas() != NULL) return;
-  for (n = nfcxx_omp_isa_names(); *n != NULL; n++) {
-    a_symbol_locator loc;
-    char *m = nfcxx_omp_isa_macro(*n);
-    clear_locator(&loc, &pos_curr_token);
-    if (find_macro_symbol_by_name(m, strlen(m), &loc) != NULL) isas = nfcxx_omp_cat(isas, *n, "|", strcmp(*n, "sse4.2") == 0 ? "sse4|" : "", (char *)NULL);
-  }
-  nfcxx_omp_isas() = isas;
-}
 
 static int nfcxx_omp_in_instance(void)      /* of a class template, whose tokens are read again for each one */
 {
