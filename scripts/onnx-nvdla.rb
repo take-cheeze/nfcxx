@@ -395,9 +395,11 @@ layers.each_with_index do |l, i|
 
   atoms, columns = 1, l.kw
   pixels = 8 / l.c if image
+  two = false
   slide = kernels == 4 && l.depthwise && !l.max && !l.other && l.kw == 3 && l.kh == 3 # driver.h's
   if image then atoms, columns = (l.kw + pixels - 1) / pixels, 1
-  elsif slide then columns = 1
+  elsif slide then columns = 1 # and driver.h's `two`, behind a layer of 1x1, as these two are computed in turns
+    two = l.sy == 1 && l.from[0] && (before = layers[numbers_of[l.from[0]] - 1]) && !before.weight.nil? && !before.depthwise && before.kw == 1 && before.kh == 1
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
@@ -410,11 +412,11 @@ layers.each_with_index do |l, i|
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
   small = kernels == 4 && !one && !l.other && !l.depthwise && l.weight.all? { |v| v.between?(-8, 7) }
   any_small ||= small
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one, small]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one, small, two ? true : false]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
-      (l.other ? 2 : l.kh).times do |r|
+      (l.other ? 2 : two ? 4 : l.kh).times do |r|
         columns.times do |s|
           in_group = [8, rounded - group].min
           # driver.h's slots: of a row of 64 bytes, without wide the first 4 are used
@@ -423,13 +425,15 @@ layers.each_with_index do |l, i|
             8.times do |b| # driver.h's weight_at
               k = kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
               next bytes << 0 if k < 0
-              column, channel, there = if wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
+              row = two ? r - b / 4 : r
+              column, channel, there = if two then [2 - b % 4, 0, b % 4 < 3 && row.between?(0, 2)]
+                                       elsif wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
                                        elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]
                                        end
               there &&= column >= 0 && k < l.k
-              bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + r) * l.kw + column])
+              bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + row) * l.kw + column])
             end
           end
         end

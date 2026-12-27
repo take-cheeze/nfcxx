@@ -25,6 +25,9 @@ struct Layer {
     bool pool;
     // With KERNELS 4: the weights are of 4 bits in the SDRAM, two in a byte with the first in its low half, and the copier makes bytes of them.
     bool small;
+    // conv.cpp's `second`, for slide() with a stride of 1 along the height: two lines of the output at a time, of 4 steps a column and not 6. The weights are
+    // there twice, so they are 4 rows: a row's three for the upper line, and in the other half of the slot those of the row before, for the lower line.
+    bool two;
     int packed(int bytes) const { return small ? bytes / 2 : bytes; } // of the weights' in the module's memory, those in the SDRAM
     bool shared() const { return pool && depthwise && k % 8 == 0; }
     int ow() const { return (left + w + right - kw) / sx + 1; }
@@ -39,7 +42,10 @@ struct Layer {
     int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
-    int taps() const { return columns() * rows() * atoms(); } // steps of a sum
+    int step_rows() const { return two ? 4 : rows(); }
+    int taps() const { return columns() * step_rows() * atoms(); } // steps of a sum, or with two of two
+    int turns(int lines) const { return two ? (lines + 1) / 2 : lines; } // of the module's loop over the lines of the output
+    int written(int lines) const { return two ? turns(lines) * 2 : lines; } // one more than an odd number, behind them
     // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out. A row of
     // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, its weight and 7 of 0
     // (with slide the row's three, the last column first, and 5). Without wide a row's second half is not used.
@@ -56,7 +62,7 @@ struct Layer {
     int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
     int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
-    // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s`: false for none, which has to be 0.
+    // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s` (but for two): false for none, which has to be 0.
     bool weight_at(int group, int slot, int a, int s, int b, int &column, int &channel) const {
         if (wide() && depthwise) return column = slide() ? 2 - b : s, channel = slot, slot < k && b < (slide() ? 3 : 1);
         const int n = kernel_of(group, slot);
@@ -185,7 +191,7 @@ static_assert((FEATURES & (FEATURES - 1)) == 0, "the input's memory is a ring");
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
-    const long steps = (long)l.kernels() / l.at_once() * l.sums() * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long steps = (long)l.kernels() / l.at_once() * l.sums() * l.turns(oh) * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
     const bool resident = l.weights_fit() || l.shared(), by_strip = resident && !l.depthwise; // prepare()'s
     const int jump = l.w * l.h < 128 ? l.w * l.h / 16 : 8; // cycles from a block of the input to the next: few if both are in a row of the SDRAM
     Plan best;
@@ -201,9 +207,11 @@ inline Plan plan(const Layer &l) {
         if (l.image && l.line() * l.c > 1023) by_input = 0; // the registers of the window
         if (l.sum) by_input = k == 8 ? in_lines / 2 : 0;    // 8 channels at a time, of both tensors
         int lines = (mode < 3 ? OUTS / 2 : OUTS) / (ow * k);
-        if (lines > by_input) lines = by_input;
+        if (l.two) lines &= ~1; // an odd number only for the last ones, and then the surfaces of a run would not be one behind the other
+        if (l.two && oh % 2 && k > 8) continue;
+        if (lines > by_input) lines = l.two && by_input < oh ? by_input & ~1 : by_input;
         if (lines > oh) lines = oh;
-        for (long before = 0; lines > 0; lines = (lines + 1) / 2) {
+        for (long before = 0; lines > 0; lines = l.two && lines > 2 ? ((lines + 1) / 2 + 1) & ~1 : (lines + 1) / 2) {
             const long strips = (oh + lines - 1) / lines, runs = parts * strips;
             if (mode == 1 && (strips > 1 || (l.depthwise && parts > 1))) break; // the input would not stay
             if (apart && strips == 1) { // every run would wait
@@ -228,7 +236,7 @@ inline Plan plan(const Layer &l) {
                               : mode == 2 ? groups * (load + longer + others * longer) + store
                                           : loads + stores + computing + runs * 100;
             if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, best.weights_wait = apart, best.cost = least = cost;
-            if (lines == 1 || (before && cost >= before)) break;
+            if (lines == (l.two ? 2 : 1) || lines == 1 || (before && cost >= before)) break;
             before = cost;
         }
     }
@@ -251,11 +259,13 @@ inline Pair pair(const Layer &a, const Layer &b) {
     if (weights * 4 > WEIGHTS) return p; // prepare_pair() has those of up to 3 in the memory, and may begin behind another layer's
     const int ow = b.ow(), oh = b.oh(), in_lines = FEATURES / 8 / (a.w * (a.surfaces() + 1)); // of a's input and 8 channels of its output
     p.lines = b.h <= in_lines ? oh : in_lines < b.kh ? 0 : (in_lines - b.kh) / b.sy + 1;
-    if (p.lines > OUTS / 2 / (ow * 8)) p.lines = OUTS / 2 / (ow * 8);
+    const int most = b.two ? OUTS / 2 / (ow * 8) & ~1 : OUTS / 2 / (ow * 8);
+    if (p.lines > most) p.lines = most;
+    if (b.two && p.lines < oh) p.lines &= ~1; // only the last strip may have an odd number
     if (p.lines <= 0) return p.lines = 0, p;
     const long groups = (a.k + 7) / 8, strips = (oh + p.lines - 1) / p.lines, again = (strips - 1) * (b.kh > b.sy ? b.kh - b.sy : 0);
     const bool resident = groups * weights <= WEIGHTS;
-    const long steps = (a.h + again) * a.w * a.taps() * (a.kernels() / a.at_once()) + (long)oh * b.sums() * b.taps() * (b.kernels() / b.at_once());
+    const long steps = (a.h + again) * a.w * a.taps() * (a.kernels() / a.at_once()) + (long)b.turns(oh) * b.sums() * b.taps() * (b.kernels() / b.at_once());
     const long words = (a.h + again) * a.line_bytes(8) / 4 + (resident ? 1 : strips) * groups * weights / 4 + groups * strips * 16 + groups * 2 * ow * oh;
     const long computing = steps + groups * strips * 60, copying = words * 9 / 8 + groups * strips * 100; // a run's 30 and 50
     p.cost = computing > copying ? computing : copying;
@@ -277,7 +287,7 @@ struct Stream {
 inline Stream stream(const Layer &a, const Layer &b) {
     const int ring = FEATURES / 8, w = a.w, surfaces = a.surfaces(), size = w * surfaces, lines = a.kh, b_groups = b.kernels() / 8;
     Stream p;
-    if (KERNELS != 4 || a.small || b.small || !a.depthwise || a.sum || a.pool || a.image || a.sy != 1 || a.ow() != w || a.oh() != a.h || !a.wide() || a.top >= lines || a.h <= lines) return p;
+    if (KERNELS != 4 || a.small || b.small || a.two || !a.depthwise || a.sum || a.pool || a.image || a.sy != 1 || a.ow() != w || a.oh() != a.h || !a.wide() || a.top >= lines || a.h <= lines) return p;
     if (b.depthwise || b.image || b.c != a.k || b.w != w || b.h != a.h || b.kw != 1 || b.kh != 1 || b.sx != 1 || b.sy != 1 || !b.wide()) return p;
     if (b.left || b.right || b.top || b.bottom) return p;
     if (a.kernels() * a.kernel_bytes() + b.kernels() * b.kernel_bytes() > WEIGHTS || (a.kernels() + b.kernels()) * 4 > OPERANDS * 2 || b_groups * w * 8 > OUTS / 2) return p;
@@ -315,7 +325,7 @@ struct Ran {
     X(arg_oh, ARG_OH) X(arg_out_surface, ARG_OUT_SURFACE) X(arg_pad, ARG_PAD) X(arg_clip, ARG_CLIP) X(arg_bias_shift, ARG_BIAS_SHIFT) \
     X(arg_shift, ARG_SHIFT) X(arg_relu, ARG_RELU) X(arg_weight_row, ARG_WEIGHT_ROW) X(arg_depthwise, ARG_DEPTHWISE) X(arg_max, ARG_MAX) \
     X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) \
-    X(arg_slide, ARG_SLIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
+    X(arg_slide, ARG_SLIDE) X(arg_second, ARG_SECOND) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
     X(dma_feature_more, DMA_FEATURE_MORE) X(dma_feature_stride, DMA_FEATURE_STRIDE) X(dma_feature_window, DMA_FEATURE_WINDOW) \
     X(dma_feature_line, DMA_FEATURE_LINE) X(dma_weight_base, DMA_WEIGHT_BASE) X(dma_weight_load, DMA_WEIGHT_LOAD) \
     X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
@@ -337,11 +347,20 @@ struct Run {
 inline void begin() {
     while (conv_ready_read() == 0) {}
 }
+// In the SoC's own RAM where that has code: a CPU without a cache fetches the loop again and again, and each fetch from the SDRAM holds the copies up.
+#ifndef IN_RAM
+#define IN_RAM
+#endif
+IN_RAM __attribute__((noinline)) static uint32_t wait_for_status() {
+    uint32_t status;
+    while ((status = *(volatile uint32_t *)CSR_CONV_STATUS_ADDR) == 0) {}
+    return status;
+}
 // Until all runs are through and stored.
 inline void finish(Ran &ran) {
     uint32_t status;
     static uint32_t steps_before;
-    while ((status = conv_status_read()) == 0) {}
+    status = wait_for_status();
     const uint32_t steps = conv_cycles_read();
     ran.ok &= status == 1, ran.steps += steps - steps_before, steps_before = steps;
 }
@@ -358,7 +377,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == (KERNELS == 4 ? 50 : 48) * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == (KERNELS == 4 ? 51 : 49) * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -420,10 +439,10 @@ inline void link(Chain &chain, Chain &next, const Chain::Blocks &in, bool first,
 inline Run whole(const Layer &l) {
     const int line = l.line();
     Run r = {};
-    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
+    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.two ? 4 : l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.two ? 2 : l.sy;
     r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
     r.arg_ow = l.sums(), r.arg_slide = l.slide() ? l.sx : 0, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
-    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
+    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * r.arg_sy, r.arg_wide = l.wide(), r.arg_second = l.two ? l.ow() * 8 + 8 : 0;
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
     r.dma_out_stride = l.ow() * l.oh() * 8;
@@ -511,7 +530,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         int from = y * l.sy - l.top, to = from + (lines - 1) * l.sy + l.kh, top = 0; // lines of the input
         if (from < 0) top = -from, from = 0;
         if (to > l.h) to = l.h;
-        r.arg_h = to - from, r.arg_top = top, r.arg_corner = -(top * line) - r.arg_left, r.arg_oh = lines, r.arg_out_surface = ow * lines;
+        r.arg_h = to - from, r.arg_top = top, r.arg_corner = -(top * line) - r.arg_left, r.arg_oh = l.turns(lines), r.arg_out_surface = ow * l.written(lines);
         r.arg_surface = l.image ? -l.pixels() : (to - from) * l.w; // the other atoms of a kernel's row are in front of the last
         const uint32_t base = (uint32_t)(feature + (l.depthwise ? k * l.w * l.h : 0) + from * l.w * (l.image ? l.c : 8));
         r.dma_feature_base = base;
@@ -560,7 +579,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
             else if (r.dma_feature_load) next.feature = {(int)r.dma_feature_at * 4, (int)(r.dma_feature_load * (r.dma_feature_more + 1))};
             if (r.dma_weight_load) next.weight = {(int)r.dma_weight_at * 4, (int)r.dma_weight_load};
             if (r.dma_operand_load) next.operand = {(int)r.dma_operand_at * 4, (int)r.dma_operand_load};
-            next.out = {(int)r.dma_out_at * 4, (int)(r.dma_out_store * (r.dma_out_more + 1))};
+            next.out = {(int)r.dma_out_at * 4, (int)(r.arg_out_surface * 8 * (r.dma_out_more + 1))};
             const Chain::Blocks in = {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride};
             link(*chain, next, in, i == 0, r);
         }
@@ -619,10 +638,10 @@ void prepare_pair(const Layer &a, const Layer &b, const Pair &p, const int8_t *f
             r.dma_feature_base = (uint32_t)(feature + from * a.w * 8), r.dma_feature_at = input * 2;
             r.dma_feature_load = second || group > 0 ? 0 : atoms * 8;
             if (second) {
-                r.arg_top = top, r.arg_corner = between - top * b.w - b.left, r.arg_oh = lines, r.arg_out_surface = ow * lines, r.dma_feature_more = 0;
+                r.arg_top = top, r.arg_corner = between - top * b.w - b.left, r.arg_oh = b.turns(lines), r.arg_out_surface = ow * b.written(lines), r.dma_feature_more = 0;
                 r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
                 r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8, r.dma_out_more = 0;
-                next.feature = {between * 8, atoms * 8}, next.out = {out_half * (OUTS / 2), ow * lines * 8}, out_half ^= 1;
+                next.feature = {between * 8, atoms * 8}, next.out = {out_half * (OUTS / 2), ow * b.written(lines) * 8}, out_half ^= 1;
             } else {
                 r.arg_corner = input, r.arg_oh = to - from, r.arg_out_surface = atoms, r.dma_out_into = between * 2 << 1 | 1;
                 r.dma_out_base = (uint32_t)out;
