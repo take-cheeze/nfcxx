@@ -311,7 +311,16 @@ struct Toks {
     return s;
   }
 
+  mutable std::map<std::string, bool> usings;
+
   bool has_using(const char *ns, const char *name) const {
+    const std::string key = std::string(ns) + "::" + (name != nullptr ? name : "");
+    const auto it = usings.find(key);
+    if (it != usings.end()) return it->second;
+    return usings[key] = find_using(ns, name);
+  }
+
+  bool find_using(const char *ns, const char *name) const {
     for (size_t i = 0; i + 2 < t.size(); ++i) {
       if (!is(i, "using")) continue;
       if (is(i + 1, "namespace") && is(i + 2, ns)) return true;
@@ -755,6 +764,36 @@ void check_vector_utils(const TokenPass &pass, const Toks &k) {
   }
 }
 
+/* ---- portability-simd-intrinsics ---- */
+
+/* The x86 intrinsics with a std::experimental::simd counterpart; default options
+   name no replacement. */
+void check_simd(const TokenPass &pass, const Toks &k) {
+  for (size_t i = 0; i + 1 < k.size(); ++i) {
+    if (!k.id(i) || k.kind(i + 1) != EDG_TOK_LPAREN) continue;
+    const std::string &name = k.t[i].text;
+    size_t rest = 0;
+    for (const char *p : {"_mm_", "_mm256_", "_mm512_"}) {
+      if (name.compare(0, strlen(p), p) == 0) rest = strlen(p);
+    }
+    if (rest == 0) continue;
+    const std::string op = name.substr(rest, 4);
+    if (op != "max_" && op != "min_" && op != "add_" && op != "sub_" && op != "mul_") continue;
+    size_t start = i;
+    if (i > 0 && k.kind(i - 1) == EDG_TOK_COLON_COLON) {
+      if (i > 1 && k.id(i - 2)) continue;
+      start = i - 1;
+    }
+    /* A declaration has the return type before it. */
+    if (start > 0 && (k.kind(start - 1) == EDG_TOK_DOT || k.kind(start - 1) == EDG_TOK_ARROW ||
+                      (k.id(start - 1) && !k.is(start - 1, "return")))) {
+      continue;
+    }
+    pass.report(k.t[start], "portability-simd-intrinsics",
+                "'" + name + "' is a non-portable x86_64 intrinsic function");
+  }
+}
+
 /* ---- cppcoreguidelines-missing-std-forward,
         cppcoreguidelines-rvalue-reference-param-not-moved ---- */
 
@@ -1013,6 +1052,7 @@ void token_checks(const TokenPass &pass) {
   if (on("llvm-header-guard")) check_header_guard(pass);
   if (on("llvm-include-order")) check_include_order(pass);
   const Toks k(pass.toks);
+  if (on("portability-simd-intrinsics")) check_simd(pass, k);
   if (!pass.is_cpp) return;
   if (on("llvm-prefer-isa-or-dyn-cast-in-conditionals")) check_isa_conditionals(pass, k);
   if (on("llvm-formatv-string")) check_formatv(pass, k);
@@ -1136,6 +1176,7 @@ RegisterExtension reg({
      {"llvm-use-vector-utils", 1, false, nullptr},
      {"cppcoreguidelines-missing-std-forward", 1, false, nullptr},
      {"cppcoreguidelines-rvalue-reference-param-not-moved", 1, false, nullptr},
+     {"portability-simd-intrinsics", 1, false, nullptr},
      {"llvm-twine-local", 2, false, nullptr},
      {"llvm-prefer-register-over-unsigned", 2, false, nullptr},
      {"llvm-prefer-static-over-anonymous-namespace", 2, false, nullptr},
