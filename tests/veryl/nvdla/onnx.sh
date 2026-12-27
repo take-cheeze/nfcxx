@@ -2,7 +2,7 @@
 # scripts/onnx-nvdla.rb on networks that onnxruntime quantized, against onnxruntime: computed on the host in the module's integers (net.cpp), for
 # 1, 2 and 4 kernels at a time. onnxruntime scales in float32, so an output may be off by 1, and through several layers by 2 (3 with averages of 4, see
 # onnx_models.py, and from onnxsim, which quantizes in front of a Relu too: onnxruntime rounds there, the module does not). Skips unless
-# $ONNX_PYTHON (default python3) has onnx and onnxruntime.
+# $ONNX_PYTHON (default python3) has onnx and onnxruntime. The models are read by uop's importer, which has to give the files the converter's own reader gives.
 #   tests/veryl/nvdla/onnx.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,8 +19,17 @@ one() { # directory of a model, kernels at a time
   ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$2" "$1/model.onnx" "$to" >"$to.log" 2>&1 || { cat "$to.log"; return 1; }
   "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED -DKERNELS=$2 -DFEATURES=8192 -DWEIGHTS=$((8192 * $2)) -DOPERANDS=128 -DOUTS=$outs -DOFF=$off \
     "-DNET=\"$to/net.h\"" "$here/net.cpp" -o "$to/net"
-  "$to/net" "$to" "$1/inputs.bin" "$1/reference.bin" "$to/outputs.bin"
+  "$to/net" "$to" "$1/inputs.bin" "$1/reference.bin" "$to/outputs.bin" >"$to.net" || { cat "$to.net"; return 1; }
+  # uop's importer reads every model, and the files are those the converter's own reader gives
+  if [ "$2" = 4 ]; then
+    ! grep -q "^read without" "$to.log" || { grep "^read without" "$to.log"; return 1; }
+    ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$2" --reader=own "$1/model.onnx" "$to.own" >"$to.log" 2>&1 || { cat "$to.log"; return 1; }
+    cmp "$to/weights.bin" "$to.own/weights.bin" && cmp "$to/operands.bin" "$to.own/operands.bin" && cmp <(sed 's,//.*,,' "$to/net.h") <(sed 's,//.*,,' "$to.own/net.h") ||
+      { echo "the two readers differ"; return 1; }
+  fi
+  cat "$to.net"
 }
+"$root/scripts/uopgen/build_tool.sh" onnx2hir "$root/build/onnx2hir" # once, not by every conversion at a time
 status=0 pids=() names=()
 for model in "$tmp"/models/*-*/; do
   for n in 1 2 4; do

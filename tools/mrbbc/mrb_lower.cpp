@@ -775,6 +775,8 @@ struct Shared {
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
+  int case_eq_guard = -1;  // case_eq_guarded's answer
+  int own_attr = -1;  // own_attr_call's answer once the plans are made (it walks every method of the program)
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   std::map<std::string, bool> core_names;  // core_name's answers
   std::map<std::pair<const mrb::Irep *, unsigned>, unsigned> arg_known, arg_open;  // ARG_USE: a body's parameter -> its ArgUse
@@ -1291,6 +1293,7 @@ bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.cou
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
 // have a switch of their own are off.
 bool g_compact = false;
+bool g_case_guard = true;  // CASE_GUARD (--no-case-guard turns it off)
 bool g_jump_thread = true;  // LowerOptions::jump_thread
 bool g_cmp_direct = true;   // LowerOptions::cmp_direct (off with COMPACT)
 // The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
@@ -6650,6 +6653,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;
   g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
@@ -6796,6 +6800,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;
   g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
@@ -7849,6 +7854,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;
   g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;

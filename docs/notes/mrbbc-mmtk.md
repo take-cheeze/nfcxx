@@ -8,6 +8,7 @@ build is unchanged: the runtime's own collector, which remains the only one for 
 
 ```
 tools/mmtk-mrbbc/build.sh            # cargo: tools/mmtk-mrbbc/target/release/libmmtk_mrbbc.a
+tools/mmtk-mrbbc/build.sh conservative  # with the vo bits a conservative stack scan needs: target/conservative/release/libmmtk_mrbbc.a
 tools/mmtk-mrbbc/build.sh mrustc     # mrustc, the monomir route (Path B, QBE): build/mmtk-monomir/libmmtk_mrbbc-monomir.a
 tests/mrbbc/mmtk/run.sh              # gc_test, fiber_test (3 stack kinds) at both thresholds, then tests/mrbbc/lower/run.sh
 MRBBC_MMTK_BUILD=mrustc tests/mrbbc/mmtk/run.sh   # the same with the mrustc build (MRBBC_MMTK_LIB=<archive>: a built one)
@@ -71,6 +72,27 @@ A call to `mrbbc_mmtk_alloc` costs about 42 ns with Immix and 73-94 ns with Mark
 only the buffer-owning kinds on the sweep list took binary_trees' sweep from about 300 ms to under 0.1 ms. Listing a String or an Array only once it owns a heap buffer did the same for short_arrays and strings. What remains
 is the hand-off to the GC workers: a forced collection costs about 1.1-1.4 ms with Immix, against about 0.3 ms with MarkSweep, so
 `gc_test` at threshold 1 takes about 50 s.
+
+### Discourse
+
+With `-DMRBBC_GC_CONSERVATIVE=1` (C extensions hold references in C frames) the runtime asks MMTk whether a word of the stack is an object:
+the `conservative` build has mmtk's `vo_bit` feature, the inline allocation sets the bit itself, and `mmtk_call` spills the registers
+before it hands the stack over. The whole closed world of the pinned Discourse, with its C extensions, runs on it: the 32 probed pages
+are CRuby's.
+
+It is not faster there. The two binaries at the same moment on two CPUs each, warm rounds of the 32 pages (2026-12-27, 4 cores, a busy machine):
+
+| | the runtime's own collector | MMTk Immix, 1 GC thread | MMTk Immix, 2 GC threads |
+| --- | ---: | ---: | ---: |
+| mean round, ms | 405-426 | 515-571 | 473-526 |
+| median round, ms | 375-403 | 407-413 | 389-439 |
+| one collection, ms | 130-155 | about 265 | about 171 |
+| collections in the run | 15 | 26 | 26 |
+| settled RSS, MB | 824 | 798 | |
+
+(The first column's means and medians are the ranges over the runs beside the others.) It collects more often because its count of the live bytes leaves the
+malloc'd buffers out, and the walk of the objects that own a buffer is serial. Non-moving Immix brings no bump-pointer gain that the pool's
+runs do not have already. What could pay is a generational plan (GenImmix, StickyImmix), which needs write barriers (below).
 
 ## mrustc
 

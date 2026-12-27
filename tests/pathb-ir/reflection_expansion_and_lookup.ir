@@ -43079,6 +43079,7 @@
 (function "__sti___35_reflection_expansion_and_lookup_cpp_b32e6407"
   (ret void)
   (params)
+  (static)
   (constructor)
   (eval (call void &"_ZNSt8functionIFiiEEC1Ev" @"callback"))
   (let %0 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZNSt8functionIFiiEED1Ev"))

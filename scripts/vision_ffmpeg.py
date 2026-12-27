@@ -40,12 +40,14 @@ from onnx import TensorProto, helper
 import vision_ffmpeg_filters
 import vision_ffmpeg_key
 import vision_ffmpeg_time
+import vision_ffmpeg_denoise
+import vision_ffmpeg_warp
 import vision_onnx
 import vision_swscale
 from vision_ffmpeg_filters import Results
 from vision_ffmpeg_text import Expression, link, number, options, switch
 
-vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS)
+vision_ffmpeg_filters.FILTERS.update(vision_ffmpeg_time.FILTERS | vision_ffmpeg_key.FILTERS | vision_ffmpeg_warp.FILTERS | vision_ffmpeg_denoise.FILTERS)
 
 # name: (the planes' log2 shrink of width and height, component of each plane in `lut`, limited range)
 FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
@@ -59,7 +61,7 @@ RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
 PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
-STOCK = ("ffmpeg", False, False, False)  # what probe() says of the source of 6.1.1
+STOCK = ("ffmpeg", False, False, False, False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
 
@@ -409,8 +411,8 @@ def _near(a, b, c):
     return (a * b + c // 2) // c
 
 
-def _scale(f, args, flags, fmt):
-    """fmt: the pixel format that what follows wants."""
+def _scale(f, args, flags, fmt, ref=None):
+    """fmt: the pixel format that what follows wants. ref: the frame whose size the expressions are about, if it is not this one."""
     o = options("scale", args, _SCALE)
     if o.get("interl", "0") not in ("0", "false", "no", "off") or o.get("eval", "init") not in ("init", "0"):
         raise ValueError("scale: only frames that are not interlaced, and eval=init")
@@ -420,32 +422,35 @@ def _scale(f, args, flags, fmt):
         if "w" in o or "h" in o:
             raise ValueError("scale: a size, and a width or a height")
         o["w"], o["h"] = map(str, parse_size(o["size"]))
-    sub, to = (tuple(max(s[i] for s in FORMATS[x][0]) for i in (0, 1)) for x in (f.fmt, fmt))
+    r = ref or f
+    sub, to, own = (tuple(max(s[i] for s in FORMATS[x][0]) for i in (0, 1)) for x in (r.fmt, fmt, f.fmt))
     env = dict.fromkeys(("out_w", "ow", "out_h", "oh"), float(-2 ** 31))
-    env |= {"in_w": f.w, "iw": f.w, "in_h": f.h, "ih": f.h, "a": f.w / f.h, "hsub": 1 << sub[0], "vsub": 1 << sub[1],
+    env |= {"in_w": r.w, "iw": r.w, "in_h": r.h, "ih": r.h, "a": r.w / r.h, "hsub": 1 << sub[0], "vsub": 1 << sub[1],
             "ohsub": 1 << to[0], "ovsub": 1 << to[1]}
+    if ref:
+        env |= {"main_w": f.w, "main_h": f.h, "main_a": f.w / f.h, "main_hsub": 1 << own[0], "main_vsub": 1 << own[1]}
     ew, eh = Expression(o.get("w", "iw"), env), Expression(o.get("h", "ih"), env)
 
     def let(names, e, else_):
         v = int(_integer(e(env), "scale: a size")) or else_
         env.update(dict.fromkeys(names, float(v)))
         return v
-    let(("out_w", "ow"), ew, f.w)
-    h = let(("out_h", "oh"), eh, f.h)
-    w = let(("out_w", "ow"), ew, f.w)
+    let(("out_w", "ow"), ew, r.w)
+    h = let(("out_h", "oh"), eh, r.h)
+    w = let(("out_w", "ow"), ew, r.w)
     by_w, by_h = max(-w, 1), max(-h, 1)
     if w < 0 and h < 0:
-        w, h = f.w, f.h
+        w, h = r.w, r.h
     if w < 0:
-        w = _near(h, f.w, f.h * by_w) * by_w
+        w = _near(h, r.w, r.h * by_w) * by_w
     if h < 0:
-        h = _near(w, f.h, f.w * by_h) * by_h
+        h = _near(w, r.h, r.w * by_h) * by_h
     keep, by = o.get("force_original_aspect_ratio", "0"), int(number(o.get("force_divisible_by", "1")))
     keep = {"disable": "0", "decrease": "1", "increase": "2"}.get(keep, keep)
     if keep not in ("0", "1", "2") or not 1 <= by <= 256:
         raise ValueError("scale: force_original_aspect_ratio or force_divisible_by")
     if keep != "0":
-        fit = _near(h, f.w, f.h * by) * by, _near(w, f.h, f.w * by) * by
+        fit = _near(h, r.w, r.h * by) * by, _near(w, r.h, r.w * by) * by
         w, h = (min if keep == "1" else max)(fit[0], w), (min if keep == "1" else max)(fit[1], h)
         up = by - 1 if keep == "2" else 0
         w, h = (w + up) // by * by, (h + up) // by * by
@@ -482,7 +487,7 @@ def _format(name, args, now):
     return fmt
 
 
-KNOWN = [*FILTERS, *vision_ffmpeg_filters.FILTERS, "format", "noformat", "scale"]
+KNOWN = [*FILTERS, *vision_ffmpeg_filters.FILTERS, "format", "noformat", "scale", "scale2ref"]
 
 
 def _wanted(steps, link, now):
@@ -491,7 +496,7 @@ def _wanted(steps, link, now):
     while todo:
         link = todo.pop()
         name, args, _, outs = next((s for s in steps if link in s[2]), (None,) * 4)
-        if name in (None, "scale", "extractplanes", "alphaextract", "mergeplanes"):
+        if name in (None, "scale", "scale2ref", "extractplanes", "alphaextract", "mergeplanes"):
             out.add(now)
         elif name in ("format", "noformat"):
             out.add(_format(name, args, now))
@@ -543,6 +548,9 @@ def _one(name, args, mine, steps, outs, like, flags):
             f.scale(_format(name, args, f.fmt), f.w, f.h, flags)
         elif name == "scale":
             _scale(f, args, flags, _wanted(steps, outs[0], f.fmt))
+        elif name == "scale2ref":
+            _scale(f, args, flags, _wanted(steps, outs[0], f.fmt), mine[1])
+            f = [f, mine[1]]
         elif name in FILTERS:
             if name == {"yuv": "lutrgb", "rgb": "lutyuv"}["rgb" if f.fmt in RGB else "yuv"] or (name == "lutyuv" and f.fmt == "gray"):
                 raise ValueError(f"{name} would convert {f.fmt}")
@@ -755,7 +763,8 @@ def groups(model, have):
 def probe(ffmpeg="ffmpeg"):
     """(border, whether rdiv is read) of `convolution` in this ffmpeg, and whether `huesaturation` with lightness=1 weighs red by rw,
     not by gw, and whether `bwdif` takes the frame alone at the ends of a video only where it has three rows above and below:
-    builds of one version differ in all four."""
+    builds of one version differ in all four. Whether `geq` reads the last column and row where 6.1.1 takes those before them, and whether it
+    keeps a minus before lerp, gauss and squish."""
     def run(row, matrix):
         x = np.tile(np.array(row, dtype=np.uint8), (8, 1))
         cmd = [ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{len(row)}x8", "-i", "-", "-vf",
@@ -772,8 +781,12 @@ def probe(ffmpeg="ffmpeg"):
     row = bytes(8) + bytes([90] * 8) + bytes(8 * 14)
     ends = subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "8x16", "-i", "-", "-vf", "bwdif=0:tff", "-f", "rawvideo", "-"],
                           input=2 * row, capture_output=True).stdout
+    def geq(e):
+        return subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "4x4", "-i", "-", "-vf", f"geq={e}", "-f", "rawvideo", "-"],
+                              input=bytes(range(0, 160, 10)), capture_output=True).stdout[-1:]
     return ("ffmpeg" if edge == 19 else "reflect101",
-            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50, turned == bytes([191, 126, 17]), ends[8:9] not in (b"", b"\0"))
+            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50, turned == bytes([191, 126, 17]), ends[8:9] not in (b"", b"\0"), geq("'p(X,Y)'") == bytes([150]),
+            geq("'9-lerp(2,4,.5)'") == bytes([6]))
 
 
 def main():

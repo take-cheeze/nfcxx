@@ -181,9 +181,14 @@ g++ "${nfld[@]}" -flto -O2 -shared -Wl,--version-script=v.map -o libv.so b.o c.o
 says "-flto: nothing is left over" "" sh -c 'ls | grep "ltrans\|\.res\|args\|objects"'
 g++ "${nfld[@]}" -flto -O2 -o e a.o b.o d.o 2> err; says "-flto: an undefined name" "1" sh -c 'grep "undefined symbol _Z5plaini" err | wc -l | tr -d " "'
 cd ..
-gcc -c tval.c tuse.c; echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
-gcc "${or[@]}" -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -T" "42" ./new || bad "nfld-or-ld -T: the link"
-says "nfld-or-ld -T: the reason" "nfld: -T: not supported yet" cat log
+if [ "$arch" = x86_64 ]; then # (a script is AArch64's other linker's anyway)
+  echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
+  gcc "${or[@]}" -flto -O2 -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -flto -T" "42" ./new || bad "nfld-or-ld -flto -T: the link"
+  says "nfld-or-ld -flto -T: the reason" "nfld: -T with link-time optimization" cat log
+fi
+gcc -c tval.c tuse.c; : > log
+gcc "${or[@]}" -no-pie -Wl,--emit-relocs -o new tuse.o tval.o trel.o && says "nfld-or-ld --emit-relocs" "42" ./new || bad "nfld-or-ld --emit-relocs: the link"
+says "nfld-or-ld --emit-relocs: the reason" "nfld: --emit-relocs: not supported yet" cat log
 says "nfld-or-ld --version" "1" sh -c "'$repo/scripts/nfld-or-ld/ld' --version | grep -c '^GNU ld'"
 PATH=$repo/scripts/nfld-or-ld:$PATH "$repo/scripts/nfld-or-ld/ld" --version > out 2>&1 && ok || bad "nfld-or-ld first in PATH: $(head -1 out)"
 unset NFLD_FALLBACK_LOG

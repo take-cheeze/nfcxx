@@ -358,5 +358,59 @@ leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
 
+# 0xff00 sections or more: their number and the symbols' sections are beside the header and the symbol table
+if [ "$arch" = aarch64 ]; then
+  awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  bl f0\n  bl f32999\n  adrp x0, v32999\n  ldr w0, [x0, #:lo12:v32999]\n  mov x8, #93\n  svc #0";
+    for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: adrp x0, local%d\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+else
+  awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  call f0\n  call f32999\n  mov v32999(%rip), %edi\n  mov $60, %eax\n  syscall";
+  for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: lea local%d(%%rip), %%rax\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+fi
+as many.s -o many.o
+says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' -o new many.o && ./new; echo \$?"
+says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
+leaves "-r: more than 65279 sections" -r many.o
+
+# debug sections compressed with zstd (when the compiler and assembler make them)
+if command -v zstd > /dev/null; then
+  says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"
+fi
+echo '#include <stdio.h>
+int main(void) { puts("zstd"); return 0; }' > zs.c
+if gcc -g -gz=zstd -c zs.c -o zs.o 2> /dev/null && readelf -t zs.o | grep -q ZSTD; then
+  if gcc "${nfld[@]}" -no-pie -o new zs.o; then
+    says "-gz=zstd" zstd ./new
+    says "-gz=zstd: the lines" "zs.c:2" sh -c "addr2line -e new \$(nm new | awk '/ T main$/{print \$1}') | sed 's/.*\///'"
+  else
+    bad "-gz=zstd: the link"
+  fi
+fi
+
+# -z pack-relative-relocs: the relative relocations in .relr.dyn, when the C library can apply them (it names the version
+# GLIBC_ABI_DT_RELR); else they stay in .rela.dyn. Tables of pointers, far apart and at an odd address.
+{ echo '#include <stdio.h>'; echo 'static int y[500]; int *tab[] = {'; for i in $(seq 0 499); do echo "y+$i,"; done; echo '};'
+  cat <<'END'
+struct __attribute__((packed)) Odd { char c; int *p; } odd = {1, y + 7};
+struct Far { int *a; long gap[100]; int *b[3]; } far = {y, {0}, {y + 1, y + 2, y + 3}};
+int main(void) {
+  int wrong = 0;
+  for (int i = 0; i < 500; i++) wrong += tab[i] != y + i;
+  printf("%d %d %d %d\n", wrong, odd.p == y + 7, far.a == y, far.b[2] == y + 3);
+  return 0;
+}
+END
+} > relr.c
+knows_relr=$(readelf -W -V "$(gcc -print-file-name=libc.so.6)" | grep -c 'GLIBC_ABI_DT_RELR')
+modes="-pie -no-pie"; [ "$knows_relr" != 0 ] && modes="$modes -static-pie"
+gcc -O1 -fPIE -c relr.c || bad "compile relr.c"
+# (not against the system's ld: GNU ld packs them also for a C library that cannot apply them, and its program fails)
+for mode in $modes; do
+  gcc "${nfld[@]}" $mode -Wl,-z,pack-relative-relocs -o new relr.o && says "pack-relative-relocs $mode" "0 1 1 1" ./new
+done
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
+says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
+says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

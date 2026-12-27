@@ -92,7 +92,7 @@ module Nfld
       return if @asked.empty?
       @asked.uniq.each do |name|
         s = global(name)
-        @loads << [s.archive, s.member] if s.kind == LAZY
+        @loads << [s.archive, s.member, s] if s.kind == LAZY
       end
       drain
     end

@@ -13,7 +13,10 @@ def _div(a, b):
 
 
 def _round(a):
-    return math.copysign(math.floor(abs(a) + 0.5), a) if math.isfinite(a) and abs(a) < 2 ** 52 else a
+    if not math.isfinite(a) or abs(a) >= 2 ** 52:
+        return a
+    n = math.floor(abs(a))
+    return math.copysign(n + (abs(a) - n >= 0.5), a)
 
 
 def _whole(f):
@@ -33,15 +36,23 @@ FUNCS = {
     "max": (2, lambda a, b: a if a > b else b), "eq": (2, lambda a, b: float(a == b)), "gt": (2, lambda a, b: float(a > b)),
     "gte": (2, lambda a, b: float(a >= b)), "lt": (2, lambda a, b: float(a < b)), "lte": (2, lambda a, b: float(a <= b)),
     "not": (1, lambda a: float(a == 0)), "between": (3, lambda a, lo, hi: float(lo <= a <= hi)), "clip": (3, _clip),
+    "sgn": (1, lambda a: float((a > 0) - (a < 0))), "lerp": (3, lambda a, b, t: a + (b - a) * t),
+    "squish": (1, lambda a: 1 / (1 + math.exp(4 * a))), "gauss": (1, lambda a: math.exp(-a * a / 2) / math.sqrt(2 * math.pi)), "atan2": (2, math.atan2),
     "bitand": (2, lambda a, b: float(int(a) & int(b))), "bitor": (2, lambda a, b: float(int(a) | int(b))),
 }
 
 
-class Expression:
-    """Text -> a function of the variables. `names` are the variables, `funcs` one-argument functions that see them."""
+_SIGNS = {"add": lambda a, b: a + b, "mul": lambda a, b: a * b, "div": _div, "neg": lambda a: -a, "pow": math.pow}
 
-    def __init__(self, text, names=(), funcs=None):
-        self.text, self.names, self.funcs = text, sorted(names, key=len, reverse=True), funcs or {}
+
+class Expression:
+    """Text -> a function of the variables. `names` are the variables, `funcs` functions f(variables, x) that see them, or of
+    `takes` numbers. do: what works out a function's or a sign's value in place of Python: do(name, values). signs: a minus before lerp and the like counts."""
+
+    def __init__(self, text, names=(), funcs=None, takes=1, do=None, signs=False):
+        self.text, self.names, self.funcs, self.takes, self.do = text, sorted(names, key=len, reverse=True), funcs or {}, takes, do
+        self.signs = signs
+        self.sign = do or (lambda name, *v: _SIGNS[name](*v))
         self.s, self.used = re.sub(r"\s", "", text), set()
         self.f = self._sum()
         if self.s:
@@ -66,7 +77,7 @@ class Expression:
         f = self._term()
         while self.s[:1] in ("+", "-"):  # the sign belongs to the next term
             a, b = f, self._term()
-            f = lambda e, a=a, b=b: a(e) + b(e)  # noqa: E731
+            f = lambda e, a=a, b=b: self.sign("add", a(e), b(e))  # noqa: E731
         return f
 
     def _term(self):
@@ -75,7 +86,7 @@ class Expression:
             op = self.s[0]
             self.s = self.s[1:]
             a, b = f, self._factor()
-            f = (lambda e, a=a, b=b: a(e) * b(e)) if op == "*" else (lambda e, a=a, b=b: _div(a(e), b(e)))
+            f = lambda e, a=a, b=b, op={"*": "mul", "/": "div"}[op]: self.sign(op, a(e), b(e))  # noqa: E731
         return f
 
     def _signed(self):
@@ -89,8 +100,11 @@ class Expression:
         sign, f = self._signed()
         while self._take("^"):
             s, b = self._signed()
-            f = lambda e, a=f, b=b, s=s: math.pow(a(e), s * b(e))  # noqa: E731
-        return f if sign == 1 else (lambda e, f=f: -f(e))
+            f = lambda e, a=f, b=self._negative(b) if s < 0 else b: self.sign("pow", a(e), b(e))  # noqa: E731
+        return self._negative(f) if sign < 0 else f
+
+    def _negative(self, f):  # ffmpeg 6.1 forgets the sign before these functions
+        return f if getattr(f, "bare", False) and not self.signs else (lambda e: self.sign("neg", f(e)))
 
     def _args(self):
         out = [self._sum()]
@@ -129,12 +143,16 @@ class Expression:
             a = self._args()
             if name in ("if", "ifnot") and len(a) in (2, 3):
                 other = a[2] if len(a) == 3 else (lambda e: 0.0)
+                if self.do:
+                    return lambda e: self.do(name, a[0](e), a[1](e), other(e))
                 return lambda e, want=name == "if": a[1](e) if (a[0](e) != 0) == want else other(e)
             if name in FUNCS and len(a) == FUNCS[name][0]:
-                return lambda e: FUNCS[name][1](*(x(e) for x in a))
-            if name in self.funcs and len(a) == 1:
+                f = lambda e: self.do(name, *(x(e) for x in a)) if self.do else FUNCS[name][1](*(x(e) for x in a))  # noqa: E731
+                f.bare = name in ("lerp", "squish", "gauss")
+                return f
+            if name in self.funcs and len(a) == self.takes:
                 self.used.add(name)
-                return lambda e: self.funcs[name](e, a[0](e))
+                return lambda e: self.funcs[name](e, *(x(e) for x in a))
         self.s = name + self.s
         self._bad()
 
