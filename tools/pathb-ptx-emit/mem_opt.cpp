@@ -3,11 +3,13 @@
 //               read of memory
 //   reductions  an atomic whose old value nothing uses is a red
 //   narrowing   a 64-bit integer of which only the low 32 bits are used (the grid's thread rank as an int) is computed in 32
+//   shifts      (j + 6) >> 1, where j is a multiple of 8, is (j >> 1) + 3: the addresses of an unrolled loop's elements are at constant
+//               distances from one
 //   products    a 64-bit product of two widened 32-bit values is one mul.wide, and one by a power of two a shift
 //   bytes       a signed byte of a word to float is one cvt from .s8 (and a shift), not two shifts and a cvt from .s32
 //   vectors     the loads and stores of a float4's members, or a float2's, are one access of 16 or 8 bytes. The alignment is the
 //               pointee type's, as for nvcc.
-// Only registers with one definition are followed, and a line that is not understood is a use of every register in it.
+// Only registers with one definition are followed (shifts has a data-flow analysis for the others), and a line that is not understood is a use of every register in it.
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -124,6 +126,9 @@ class MemOpt {
     reductions();
     narrow();
     scan();
+    std::unordered_set<std::string> halves;
+    shifts(halves, false);
+    if (!halves.empty()) shifts(halves, true);
     products();
     bytes();
     vectors();
@@ -267,6 +272,268 @@ class MemOpt {
     }
     lines_ = std::move(next);
     scan();
+  }
+
+  // What a 32-bit register holds: the value of ROOT plus OFF, modulo 2^32, or the number OFF. A root is a register with a single definition,
+  // or what a register with several holds where paths join at a block (a loop's variable at its head), until that block is entered again.
+  struct Fact {
+    static constexpr int TOP = -3, NONE = -2, NUMBER = -1;
+    int root = TOP;
+    long long off = 0;
+    bool operator==(const Fact &o) const { return root == o.root && off == o.off; }
+  };
+
+  static bool word_reg(const std::string &r) { return r.size() > 2 && r[1] == 'r' && isdigit(static_cast<unsigned char>(r[2])); }
+  static bool word_copy(const std::string &op) {
+    return op == "mov.u32" || op == "mov.s32" || op == "mov.b32" || op == "cvt.s32.u32" || op == "cvt.u32.s32" || op == "cvt.s32.s32" ||
+           op == "cvt.u32.u32";
+  }
+
+  // How many low bits of each 32-bit register are zero, whichever of its definitions gave it its value
+  std::vector<int> low_zeros(const std::unordered_map<std::string, int> &id, const std::vector<char> &unknown) const {
+    std::vector<int> z(id.size(), 32);
+    for (size_t i = 0; i < z.size(); i++)
+      if (unknown[i]) z[i] = 0;
+    auto of = [&](const std::string &t) {
+      if (is_int(t)) {
+        const unsigned v = static_cast<unsigned>(std::stoll(t));
+        return v ? __builtin_ctz(v) : 32;
+      }
+      auto i = id.find(t);
+      return i == id.end() ? 0 : z[static_cast<size_t>(i->second)];
+    };
+    for (bool more = true; more;) {
+      more = false;
+      for (const Line &l : code_) {
+        if (!l.code || l.args.size() < 2 || !is_reg(l.args[0])) continue;
+        auto d = id.find(l.args[0]);
+        if (d == id.end() || starts(l.op, "st.")) continue;
+        const size_t n = l.args.size();
+        int v = 0;
+        if (word_copy(l.op) && n == 2) v = of(l.args[1]);
+        else if ((l.op == "add.s32" || l.op == "add.u32" || l.op == "sub.s32" || l.op == "sub.u32" || l.op == "or.b32") && n == 3)
+          v = std::min(of(l.args[1]), of(l.args[2]));
+        else if (l.op == "and.b32" && n == 3) v = std::max(of(l.args[1]), of(l.args[2]));
+        else if ((l.op == "mul.lo.s32" || l.op == "mul.lo.u32") && n == 3) v = std::min(32, of(l.args[1]) + of(l.args[2]));
+        else if (l.op == "shl.b32" && n == 3 && is_int(l.args[2])) v = static_cast<int>(std::min(32LL, of(l.args[1]) + std::stoll(l.args[2])));
+        int &old = z[static_cast<size_t>(d->second)];
+        if (v < old) {
+          old = v;
+          more = true;
+        }
+      }
+    }
+    return z;
+  }
+
+  // First (j + 6) >> 1 => (j >> 1) + 3, the register of j >> 1 noted in HALVES; then, as PRODUCTS, (h + 3) * 16 + p with such an h =>
+  // (h * 16 + p) + 48, so that the elements of one chunk have one base
+  void shifts(std::unordered_set<std::string> &halves, bool in_products) {
+    std::unordered_map<std::string, int> id;
+    std::vector<std::string> name;
+    std::vector<char> unknown;  // written by a line that is not understood
+    auto add = [&](const std::string &r, bool bad) {
+      if (!word_reg(r)) return;
+      auto i = id.emplace(r, static_cast<int>(name.size()));
+      if (i.second) {
+        name.push_back(r);
+        unknown.push_back(0);
+      }
+      if (bad) unknown[static_cast<size_t>(i.first->second)] = 1;
+    };
+    bool any = false;
+    for (const std::string &l : prologue_)
+      for (const std::string &r : regs_in(l)) add(r, true);
+    for (size_t k = 0; k < lines_.size(); k++) {
+      const Line &l = code_[k];
+      if (starts(l.op, "brx")) return;  // its targets are in a table
+      any = any || l.op == "shr.s32" || l.op == "shr.u32";
+      const bool bad = !l.code || l.args.empty() || !is_reg(l.args[0]) || starts(l.op, "call");
+      if (bad && starts(l.op, "st.")) continue;
+      for (const std::string &r : regs_in(lines_[k])) add(r, bad);
+    }
+    if (!any) return;
+    const std::vector<int> zeros = low_zeros(id, unknown);
+
+    // the registers with several definitions have a fact at each point, the others one
+    std::vector<int> slot(name.size(), -1);
+    int slots = 0;
+    for (size_t i = 0; i < name.size(); i++)
+      if (!once(name[i])) slot[i] = slots++;
+
+    // basic blocks
+    std::vector<size_t> start{0};
+    std::unordered_map<std::string, int> label;
+    auto leaves = [&](const Line &l) { return l.code && (starts(l.op, "bra") || l.op == "ret" || starts(l.op, "ret.") || l.op == "exit"); };
+    for (size_t k = 0; k < lines_.size(); k++) {
+      const size_t i = lines_[k].find_first_not_of(" \t");
+      const bool at_label = i != std::string::npos && lines_[k][i] == '$' && lines_[k].find(':') != std::string::npos;
+      if ((at_label || (k > 0 && leaves(code_[k - 1]))) && start.back() != k) start.push_back(k);
+      if (at_label) label[lines_[k].substr(i, lines_[k].find(':') - i)] = static_cast<int>(start.size()) - 1;
+    }
+    const size_t blocks = start.size();
+    if (blocks * static_cast<size_t>(slots) > 40000000) return;
+    start.push_back(lines_.size());
+    std::vector<std::vector<int>> before(blocks);
+    for (size_t b = 0; b < blocks; b++) {
+      const Line &l = code_[start[b + 1] - 1];
+      if (l.code && starts(l.op, "bra")) {
+        auto t = l.args.empty() ? label.end() : label.find(l.args[0]);
+        if (t == label.end()) return;
+        before[static_cast<size_t>(t->second)].push_back(static_cast<int>(b));
+      }
+      if (b + 1 < blocks && !(leaves(l) && !l.guarded)) before[b + 1].push_back(static_cast<int>(b));
+    }
+
+    std::vector<Fact> single(name.size()), now;
+    std::vector<char> is_root(name.size(), 0), changes(name.size(), 0);
+    struct Join {
+      size_t block;
+      int reg;
+    };
+    std::vector<Join> joins;  // root number names + i
+    std::map<std::pair<size_t, size_t>, int> join_of;
+    const int names = static_cast<int>(name.size());
+    std::vector<int> reg_of(static_cast<size_t>(slots));
+    for (size_t i = 0; i < name.size(); i++)
+      if (slot[i] >= 0) reg_of[static_cast<size_t>(slot[i])] = static_cast<int>(i);
+    auto join = [&](size_t b, size_t i) {
+      auto j = join_of.emplace(std::make_pair(b, i), names + static_cast<int>(joins.size()));
+      if (j.second) joins.push_back({b, reg_of[i]});
+      return Fact{j.first->second, 0};
+    };
+    // the register to read for a root here, "" when none has its value any more
+    auto holder = [&](const Fact &f) -> std::string {
+      if (f.root < names) return name[static_cast<size_t>(f.root)];
+      const int reg = joins[static_cast<size_t>(f.root - names)].reg;
+      return now[static_cast<size_t>(slot[static_cast<size_t>(reg)])] == Fact{f.root, 0} ? name[static_cast<size_t>(reg)] : "";
+    };
+    auto root_zeros = [&](const Fact &f) {
+      return zeros[static_cast<size_t>(f.root < names ? f.root : joins[static_cast<size_t>(f.root - names)].reg)];
+    };
+    std::vector<std::vector<Fact>> out(blocks, std::vector<Fact>(static_cast<size_t>(slots)));
+    bool more = false;
+    auto read = [&](const std::string &t) -> Fact {
+      if (is_int(t)) return {Fact::NUMBER, std::stoll(t)};
+      auto i = id.find(t);
+      if (i == id.end()) return {Fact::NONE, 0};
+      const size_t n = static_cast<size_t>(i->second);
+      if (slot[n] >= 0) return now[static_cast<size_t>(slot[n])];
+      return unknown[n] ? Fact{i->second, 0} : single[n];
+    };
+    auto step = [&](size_t k) {
+      const Line &l = code_[k];
+      if (!l.code) {
+        if (lines_[k].find('%') != std::string::npos)
+          for (const std::string &r : regs_in(lines_[k]))
+            if (auto i = id.find(r); i != id.end() && slot[static_cast<size_t>(i->second)] >= 0) now[static_cast<size_t>(slot[static_cast<size_t>(i->second)])] = {Fact::NONE, 0};
+        return;
+      }
+      if (l.args.empty() || starts(l.op, "st.")) return;
+      const bool whole = !is_reg(l.args[0]);  // a list, or a form that is not understood: whatever it names
+      for (const std::string &r : regs_in(whole ? lines_[k] : l.args[0])) {
+        auto i = id.find(r);
+        if (i == id.end()) continue;
+        const size_t n = static_cast<size_t>(i->second);
+        Fact f{Fact::NONE, 0};
+        if (!whole && !l.guarded) {
+          if (word_copy(l.op) && l.args.size() == 2) f = read(l.args[1]);
+          else if ((l.op == "add.s32" || l.op == "add.u32") && l.args.size() == 3) {
+            const Fact a = read(l.args[1]), b = read(l.args[2]);
+            if (a.root == Fact::TOP || b.root == Fact::TOP) f = {Fact::TOP, 0};
+            else if (b.root == Fact::NUMBER && a.root != Fact::NONE) f = {a.root, a.off + b.off};
+            else if (a.root == Fact::NUMBER && b.root != Fact::NONE) f = {b.root, a.off + b.off};
+          }
+        }
+        if (f.off > 0x7fffffff || f.off < -0x7fffffffLL) f = {Fact::NONE, 0};
+        if (slot[n] >= 0) {
+          now[static_cast<size_t>(slot[n])] = f;
+          if (f.root >= 0 && f.root < names) is_root[static_cast<size_t>(f.root)] = 1;
+          continue;
+        }
+        if (whole) continue;  // `unknown`, its own root
+        // Facts start as good as they can be and get worse until all agree; one that keeps changing is the register itself
+        if (f.root == Fact::NONE || changes[n] > 6) f = {i->second, 0};
+        if (single[n].root == i->second) f = single[n];
+        if (f.root != Fact::TOP && !(f == single[n])) {
+          single[n] = f;
+          changes[n]++;
+          more = true;
+        }
+        // a new value of a root: what the registers got from the one before is no distance from it
+        if (is_root[n])
+          for (Fact &o : now)
+            if (o.root == i->second) o = {Fact::NONE, 0};
+      }
+    };
+    auto enter = [&](size_t b) {
+      now.assign(static_cast<size_t>(slots), Fact{b == 0 ? Fact::NONE : Fact::TOP, 0});
+      if (b)
+        for (const int p : before[b])
+          for (size_t i = 0; i < now.size(); i++) {
+            if (join_of.count({b, i})) {
+              now[i] = join(b, i);
+              continue;
+            }
+            const Fact &o = out[static_cast<size_t>(p)][i];
+            if (o.root == Fact::TOP) continue;
+            if (o.root >= names && joins[static_cast<size_t>(o.root - names)].block == b) now[i] = join(b, i);  // of the last time through
+            else if (now[i].root == Fact::TOP) now[i] = o;
+            else if (!(now[i] == o)) now[i] = join(b, i);
+          }
+    };
+    int sweeps = 0;
+    do {
+      if (++sweeps > 40) return;
+      more = false;
+      for (size_t b = 0; b < blocks; b++) {
+        enter(b);
+        for (size_t k = start[b]; k < start[b + 1]; k++) step(k);
+        if (now != out[b]) {
+          out[b] = now;
+          more = true;
+        }
+      }
+    } while (more);
+
+    std::vector<std::pair<size_t, std::string>> put;
+    for (size_t b = 0; b < blocks; b++) {
+      enter(b);
+      for (size_t k = start[b]; k < start[b + 1]; k++) {
+        const Line &l = code_[k];
+        const bool mad = l.op == "mad.lo.s32" || l.op == "mad.lo.u32", mul = l.op == "mul.lo.s32" || l.op == "mul.lo.u32";
+        if (in_products && l.code && !l.guarded && l.args.size() == (mad ? 4u : 3u) && (mad || mul) && is_reg(l.args[1])) {
+          const Fact x = read(l.args[1]), c = read(l.args[2]);
+          if (x.root >= 0 && x.off != 0 && c.root == Fact::NUMBER && c.off > 0 && c.off < 65536 && x.root < names && halves.count(name[static_cast<size_t>(x.root)])) {
+            const std::string t = fresh_("r"), op = l.op, dest = l.args[0];
+            const unsigned far = static_cast<unsigned>(x.off * c.off);
+            put.emplace_back(k, indent(lines_[k]) + op + " " + t + ", " + name[static_cast<size_t>(x.root)] + ", " + std::to_string(c.off) + (mad ? ", " + l.args[3] : "") + ";");
+            step(k);
+            set(k, "add" + op.substr(6) + " " + dest + ", " + t + ", " + std::to_string(static_cast<int>(far)) + ";");
+            continue;
+          }
+        }
+        if (!in_products && l.code && !l.guarded && (l.op == "shr.s32" || l.op == "shr.u32") && l.args.size() == 3 && is_reg(l.args[1])) {
+          const Fact x = read(l.args[1]), c = read(l.args[2]);
+          if (x.root >= 0 && c.root == Fact::NUMBER && c.off > 0 && c.off < 32) {
+            const int z = std::min(31, root_zeros(x));
+            const std::string from = holder(x);
+            // the low bits of the root are zero, so the sum carries nothing
+            if (z >= c.off && x.off > 0 && x.off < (1LL << z) && !from.empty()) {
+              const std::string t = fresh_("r"), op = l.op;
+              put.emplace_back(k, indent(lines_[k]) + op + " " + t + ", " + from + ", " + std::to_string(c.off) + ";");
+              const std::string dest = l.args[0];
+              halves.insert(t);
+              step(k);
+              set(k, "add" + op.substr(3) + " " + dest + ", " + t + ", " + std::to_string(x.off >> c.off) + ";");
+              continue;
+            }
+          }
+        }
+        step(k);
+      }
+    }
+    insert(put);
   }
 
   void constants() {
