@@ -10,3 +10,7 @@ namespace std {
 		return r;
 	}
 }
+// And its own operator delete, which is noexcept, so it throws nothing whatever its callees do.
+void put(void *p);
+void operator delete(void *p) noexcept { put(p); }
+void operator delete(void *p, unsigned long) noexcept { put(p); }
