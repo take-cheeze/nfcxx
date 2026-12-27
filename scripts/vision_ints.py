@@ -117,6 +117,16 @@ class Ints:
     def sub(self, a, b):
         return self._new(a, a.lo - b.hi, a.hi - b.lo, "Sub", a, b)
 
+    def counts(self, index, bins):
+        """A row of `bins` numbers: how many pixels of the image `index` have each of them (ONNX ScatterElements, adding)."""
+        assert 0 <= index.lo and index.hi < bins and not index.long
+        n = index.h * index.w
+        at = self.op("Reshape", self.op("Cast", self.int(index), to=TensorProto.INT64), self.const([1, 1, 1, -1], np.int64))
+        zero, one = (helper.make_tensor("v", TensorProto.INT32, [1], [v]) for v in (0, 1))
+        got = self.op("ScatterElements", self.op("ConstantOfShape", self.const([1, 1, 1, bins], np.int64), value=zero), at,
+                      self.op("ConstantOfShape", self.const([1, 1, 1, n], np.int64), value=one), axis=3, reduction="add")
+        return Val(1, bins, 0, n, i32=got)
+
     def cumsum(self, a, axis, before=False):
         """The running sum along the rows (axis 3) or down the columns (2). before: of the places before a pixel, not with it."""
         n = a.size[axis - 2]

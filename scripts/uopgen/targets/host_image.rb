@@ -762,6 +762,8 @@ module UopGen
         v = value(n.inputs[0])
         s = list(n.inputs[1]).dup
         return Value.new([v.rows * v.cols], v.expr, flat: [v.rows, v.cols]) if [[-1], [v.rows * v.cols]].include?(s) && v.expr && v.shape.size == 4
+        # all pixels in one row, for ScatterElements
+        return Value.new([1, 1, 1, v.rows * v.cols], v.expr, flat: [v.rows, v.cols], long: v.long) if s[0, 3] == [1, 1, 1] && [-1, v.rows * v.cols].include?(s[3]) && v.rows > 1 && v.expr && v.shape.size == 4
 
         ok = s.size == 4 && s.all?(&:positive?) && s[0] == 1 && s[3] == v.shape[3] && s[1] * s[2] == v.rows
         raise Error, "Reshape of #{v.shape} to #{s}" unless ok
@@ -902,6 +904,25 @@ module UopGen
       end
 
       def two(n, op) = join(op, n.inputs.map { |i| value(i) })
+      # ONNX's ScatterElements that counts: ones are added to a row of zeros at computed places. A stage of its own, over the
+      # whole plane of the places
+      def on_ScatterElements(n)
+        data, at, ones = n.inputs.map { |i| value(i) }
+        ok = n["axis"] == 3 && n["reduction"].to_s == "add" && data.expr&.op == :const && data.expr.arg.zero? && ones.expr&.op == :const &&
+             ones.expr.arg == 1 && data.shape.size == 4 && at.shape.size == 4 && at.expr && ones.shape == at.shape
+        raise Error, "ScatterElements of another kind" unless ok
+
+        bins = data.shape[3]
+        h, w = at.flat || at.shape[2, 2]
+        raise Error, "a count's place is outside of it" unless at.expr.lo >= 0 && at.expr.hi < bins
+
+        s = rows_of(at.expr, h, w)
+        s.full = true
+        sums = add(:counts, 1, bins, src: s, lo: 0, hi: h * w)
+        sums.full = sums.flat = true
+        Value.new(data.shape, whole(sums))
+      end
+
       def on_Identity(n) = value(n.inputs[0])
       def on_Max(n) = n.inputs.map { |i| value(i) }.reduce { |a, b| join(:max, [a, b]) }
       def on_Min(n) = n.inputs.map { |i| value(i) }.reduce { |a, b| join(:min, [a, b]) }
@@ -1792,6 +1813,8 @@ module UopGen
             group.each { |s| along(s) }
           elsif group[0].kind == :down
             group.each { |s| down(s) }
+          elsif group[0].kind == :counts
+            group.each { |s| counts(s) }
           else
             @c << if (k = Plan.starts(h)) == 1 then "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
                   else "  const int from = (int)((int64_t)#{h} * t / n) / #{k} * #{k}, to = t + 1 < n ? (int)((int64_t)#{h} * (t + 1) / n) / #{k} * #{k} : #{h};"
@@ -1831,6 +1854,18 @@ module UopGen
         @c << "      const #{s.type} *restrict p = #{row(s, "y - 1")};"
         @c << "      const #{s.src.type} *restrict q = #{row(s.src, s.before ? "y - 1" : "y")};"
         @c << "      for (int x = from; x < to; x++) e[x] = p[x] + q[x];"
+        @c << "    }"
+        @c << "  }"
+      end
+
+      # how often each number is in the plane src: one thread, as each adds to any of them
+      def counts(s)
+        @c << "  if (t == 0) {"
+        @c << "    #{s.type} *restrict d = #{row(s, "0")};"
+        @c << "    for (int x = 0; x < #{s.w}; x++) d[x] = 0;"
+        @c << "    for (int y = 0; y < #{s.src.h}; y++) {"
+        @c << "      const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "      for (int x = 0; x < #{s.src.w}; x++) d[q[x]]++;"
         @c << "    }"
         @c << "  }"
       end
