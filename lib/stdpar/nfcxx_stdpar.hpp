@@ -10,6 +10,7 @@
 #define NFCXX_STDPAR_HPP
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <execution>
 #include <functional>
 #include <iterator>
@@ -31,6 +32,7 @@ extern "C" unsigned __nfcxx_ntid_x(void);
 extern "C" unsigned __nfcxx_nctaid_x(void);
 extern "C" void __nfcxx_syncthreads(void);
 #else
+#include <cfenv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -149,6 +151,12 @@ inline void *find_kernel(const char *type) {
   std::lock_guard<std::mutex> guard(lock);
   const auto hit = found.find(type);
   if (hit != found.end()) return hit->second;
+  // The driver compiles the image with floating-point operations that may trap, when the program has enabled the traps.
+  struct hold {
+    std::fenv_t env;
+    hold() { std::feholdexcept(&env); }
+    ~hold() { std::fesetenv(&env); }
+  } no_traps;
   driver &d = the_driver();
   const std::string t = demangle(type);
   const std::string want = "void nfcxx_stdpar::__nfcxx_range_kernel<" + t + (t.back() == '>' ? " " : "") + ">(" + t + ", unsigned long)";
@@ -223,6 +231,17 @@ inline void *scratch(std::size_t bytes) {
 }
 
 #endif  // host
+
+#ifdef __NFCXX_STDPAR_DEVICE__
+}  // namespace nfcxx_stdpar
+// The integer abs the emitter has no instruction for, under the C library's names (std::abs calls these).
+extern "C" {
+int abs(int x) noexcept { return x < 0 ? -x : x; }
+long labs(long x) noexcept { return x < 0 ? -x : x; }
+long long llabs(long long x) noexcept { return x < 0 ? -x : x; }
+}
+namespace nfcxx_stdpar {
+#endif
 
 template <class It>
 inline constexpr bool random_access = std::is_base_of_v<std::random_access_iterator_tag, typename std::iterator_traits<It>::iterator_category>;

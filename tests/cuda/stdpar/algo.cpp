@@ -1,7 +1,9 @@
 // Every algorithm of lib/stdpar against its sequential result, on heap, stack and vector memory. Prints "stdpar algo: 0 wrong".
 #include <algorithm>
 #include <cmath>
+#include <cfenv>
 #include <cstdio>
+#include <cstdlib>
 #include <execution>
 #include <numeric>
 #include <vector>
@@ -18,6 +20,7 @@ template <class T> void scale(T *p, std::size_t n, T a) {   // a lambda in a fun
 }
 
 int main() {
+  feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);   // as a solver does: loading the kernels must not trap
   const auto par = std::execution::par_unseq;
   const std::size_t n = 100003;
   std::vector<double> x(n), y(n), z(n);
@@ -119,6 +122,10 @@ int main() {
   CHECK(by_value(std::execution::par_unseq) == sum);
   auto temporary = std::execution::par_unseq;
   CHECK(std::reduce(std::move(temporary), z.begin(), z.end()) == sum);
+
+  std::vector<long> neg(1000, -3);
+  std::for_each(par, neg.begin(), neg.end(), [](long &v) { v = std::abs(v) + std::abs((int)v); });
+  CHECK(neg[999] == 6 && fegetexcept() == (FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW));
 
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
