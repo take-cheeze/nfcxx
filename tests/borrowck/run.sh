@@ -333,7 +333,7 @@ done
 
 # Objects that keep pointers (constructors that take a view by value, spans, optionals), and iterators around erase(it): the valid
 # programs build and run with no error, and each `// ERROR:` line of the others is reported.
-for src in kept erase element element_target optional; do
+for src in kept erase element element_target optional released outlived moved; do
   if $nfcxx -std=c++20 -fborrowck "$cases/${src}_ok.cpp" -o "$tmp/${src}_ok" 2>"$tmp/err" && "$tmp/${src}_ok"; then ok "${src}_ok.cpp: nothing reported"
   else bad "${src}_ok.cpp"; cat "$tmp/err"; fi
   if $nfcxx -std=c++20 -fborrowck -c "$cases/${src}_bad.cpp" -o "$tmp/$src.o" 2>"$tmp/err"; then bad "${src}_bad.cpp was built"; fi
@@ -341,6 +341,18 @@ for src in kept erase element element_target optional; do
     if grep -Fq -- "$want" "$tmp/err"; then ok "${src}_bad.cpp: $want"; else bad "${src}_bad.cpp: no $want"; fi
   done < <(sed -n 's,^// ERROR: ,,p' "$cases/${src}_bad.cpp")
 done
+
+# Helpers with inferred summaries (helpers.h): the valid callers are checked whole and run, each bug is reported at its line, and a
+# summary that cannot say what a helper needs leaves its callers partly checked.
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_ok.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && ! [ -s "$tmp/err" ] &&
+  $nfcxx "$tmp/helpers.o" "$cases/helpers_callee.cpp" -o "$tmp/helpers" && "$tmp/helpers"
+then ok "helpers_ok.cpp: checked whole, nothing reported"; else bad "helpers_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_bad.cpp" -o "$tmp/helpers.o" 2>"$tmp/err"; then bad "helpers_bad.cpp was built"; fi
+grep -E '^_Z[^ ]*: [a-z-]+: ' "$tmp/err" | sed -E 's/^(_Z[^:]*): ([a-z-]+): .*:([0-9]+)$/\1 \2 \3/' | sort >"$tmp/helpers.got"
+sed -n 's,^// ERROR: ,,p' "$cases/helpers_bad.cpp" | sort >"$tmp/helpers.want"
+if diff "$tmp/helpers.want" "$tmp/helpers.got"; then ok "helpers_bad.cpp: each error is reported at its place"; else bad "helpers_bad.cpp: other errors than the listed"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_partly.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && grep -q 'partly checked: 2 of ' "$tmp/err"
+then ok "helpers_partly.cpp: the callers stay partly checked"; else bad "helpers_partly.cpp"; cat "$tmp/err"; fi
 
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.

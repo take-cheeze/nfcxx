@@ -4180,6 +4180,24 @@ could leave its frame); `functions/capture_refused.cpp` and `function_lambda/lam
 The Path B CI workflow runs this suite
 alongside the stage 1/2 tests.
 
+### The world check: the native checker against CRuby
+
+The CI job `mrbbc-worlds` compiles the checker with mrbbc and compares stdout, stderr and the exit status of nearly 5000 command
+lines with CRuby's (`tests/bc2cpp/run_pathb_borrowck.sh`): every IR of `tests/pathb-borrow` in each mode, the driver's options, and
+`--jobs` and `--cache` (whose files must be the same too, after a first run and after one that reads them). To run it locally:
+
+    # Ruby 4.0 first in PATH (3.x fails the check at once), and libuv1-dev and pkg-config installed
+    git submodule update --init --depth 1 3rd/naraku
+    export BUNDLE_PATH=/some/folder RUBY_YJIT_ENABLE=1    # gems of this Ruby, apart from another version's
+    bundle install
+    rm -rf build/mrbbc-scripts    # CRuby must not hand its work to a compiled helper; setup-mrbbc-scripts.rb --all makes them again
+    scripts/setup-mrbbc.sh && touch build/mrbbc/mrbbc_lower
+    bash tests/mrbbc/runtime/naraku.sh
+    SCRIPT_WORLD_JOBS=2 bundle exec ruby tests/bc2cpp/run_worlds.rb pathb_borrowck
+
+`SCRIPT_WORLD_JOBS` is the number of cases at a time (default: one per processor). A case that differs is named on a `DIFF` line.
+An apt or distribution Ruby is usually older than 4.0; building 4.0 from source with `--prefix` in a scratch folder is enough.
+
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
@@ -4247,8 +4265,10 @@ first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp`
 - **A temporary bound to a reference member of an aggregate** (`W w{n + 1};`) lives as long as the aggregate. One bound in a
   constructor (`C(const int &x) : r(x)`) does not, and a pointer member extends nothing: both are still reported.
 - **A GNU compound literal** (`int *p = (int[]){n, 2};`, `P *s = &(P){n, 4};`). This compiler gives it the lifetime of its block, as
-  AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
-  through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
+  AddressSanitizer's facts have it; the front end ends its storage with the pointer it is first stored in (at the function's end, for an
+  array whose address goes into a global, a member or through a pointer) and prints `(block-end "tmp")` where its own block ends. Only
+  the walk of `--heap-use` reads that fact ("What a call does with pointers"). A block that is left by a jump has none on that way, nor
+  has a statement expression, so a pointer kept past those is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
   IR it is the address of any class temporary.
 - **A temporary with constant parts** (`P{n, 2}`, a braced list): the lowering writes the constants in a statement of its own, before
   the full expression. The storage starts there and ends with the full expression, or with what the temporary is bound to
@@ -4306,6 +4326,54 @@ In the first-party files what is not checked at all is a function of over 20000 
 `lib/ehshim` defines (`lib/ast/js/nfcast_js_vm.cpp`, the largest, was not measured again). What is assumed is mostly a call without a
 contract; then a function that holds a closure over `this` and calls something that may free an object, and pointers of
 unknown value.
+
+### Helpers that reach external memory only
+
+With `--assume-calls` a function whose plain search finds no summary is searched again (`SummaryInference#search_outside`). Most first-party
+helpers without one walk memory that their arguments reach (`f->parent->vars`), which no loan of an argument can name. What a summary can
+say of them now:
+
+- `(external T)` for a pointer argument, and `(outside K)`: the pointers that argument `K` holds (`BorrowLayouts#outside_offsets`: not its
+  reference members, nor those inside a library class that owns memory) are external or null before the call. The body is checked with
+  that, and `check_outside` checks the caller: `the argument holds a pointer that may name local storage` leaves the caller partly checked. All
+  pointer arguments are tried first, then the summary is searched without each one that need not be external, and `drop_outside` takes
+  out each `(outside K)` that the body does not need.
+- `(into K OFF (external))`: the body leaves an external pointer (or null) there at every return.
+- `(into 0 OFF ...)` beside a result `(from-arg 0 0)`: `return *this` of a move assignment, and placement new.
+
+**A function that releases memory gets no `(outside K)`.** The checker takes external memory as what nothing ends. A summary of `~Own() { delete p; }`
+that called `p` external would hide that a pointer which the caller got from the object dangles. `find_releases` finds the functions that free memory
+they did not get from operator new themselves, and all that call them; their callers stay partly checked, and `--heap-use` follows them.
+This is the largest first-party cause that is left (`nfcpoly::detail::Var` and what holds one).
+
+Calls and places that need no contract, in the same mode:
+
+- A call given only scalars and external memory, in the body of a helper too: open, may throw, and its result is external.
+- One that returns a class by value (`(sret T PLACE)`): the form is used only for a class that is returned in registers or in a buffer of the
+  callee's own (`pathb-hosted.md`, "Aggregates by value"), so the callee never has the address of the caller's object. It is filled with
+  external pointers.
+- A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
+  is all that it can touch.
+- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
+- A bit-field of external memory. One of a local is still refused, since the layout does not describe it.
+
+A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
+more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
+`nfcpoly.cpp` 23 and 55 s, elapsed, two at a time on a shared machine), since functions that ended at their first call without a contract are now searched
+to the end.
+
+| 14 first-party files | before | after |
+| --- | --- | --- |
+| functions | about 8270 | about 9200 |
+| partly checked | 2509 | 1413 |
+| of these, for a helper without a summary | 1358 | 458 |
+| for an external function without a contract | 829 | 343 |
+| for a statement of their own | 322 | 612 |
+
+No file has a new report. What is left, by size: external functions that are given the address of a local (a summary would have to come from
+another translation unit); classes whose destructor releases memory (a summary would have to say what it releases, and the caller to
+know which pointers came from the object); pointers of unknown value; bit-fields of locals; an object that holds a pointer into itself.
+`--per-function` prints `FNNOSUMMARY`, the function and why each candidate was refused, for a function that got no summary.
 
 ### Speed
 
@@ -4421,6 +4489,41 @@ writes. So what is reported is wrong whenever the line is reached, and these are
 (`if (i == 0) delete p;` in a loop, whose next round is not known to be reached), one with two `shared_ptr`s,
 and a pointer that passes through memory that a call may write.
 
+### What a call does with pointers
+
+`tests/borrowck/cases/released_bad.cpp`, `outlived_bad.cpp`, and their valid twins `released_ok.cpp` and `outlived_ok.cpp`. Four kinds of
+error passed because one call between the pointer and its use had no contract: the result, or what the call wrote, was unknown from there
+on. `HeapWalk` now asks what the callee does with the pointers in the memory of its arguments (`HeapUse#flow`). It walks the body of the
+callee (one of at most 400 forms, a library function too), giving each pointer that was there at the call a number of its own, and
+finds at its returns
+
+- which of them it released, or read or wrote through, on every path (`~B() { delete[] a; }` releases the pointer at 0 of its object),
+- the pointers that it put into its arguments' memory (`R r() const { return {a, a + 2}; }`, the converting constructor of `std::tuple`),
+- the pointer that it returned, and
+- which bytes it wrote; where that is all, the caller keeps what it knows of the rest.
+
+Each says where the pointer came from: an argument, a place in an argument's memory (three pointers deep at most), operator new, null, or
+a local of the callee. Anything else is unknown. The walk of the body takes two arguments to point to different memory; a caller that
+cannot tell uses nothing of the result. Nothing is reported inside such a walk.
+
+A value may also be the address of a local. It is released where the local's scope ends, its destructor has run, or its block ends (a
+compound literal), and alive again wherever the local is named. A read or a write through it then is `use-after-scope: NAME`. This is
+reported with `--assume-calls` only, for a function in which the check of the loans found nothing itself.
+
+- **The value of an optional.** `reset()`, `= std::nullopt`, `emplace` and the optional's end run the destructor of the value, as a call
+  of it does, if a pointer in the value was read before (so there is one). A read through a reference or a pointer to the value of a
+  local optional that is empty by now is `empty-optional: o`. After `emplace` or an assignment such a reference names the new value,
+  as the standard has it, and nothing is reported.
+- **The first round of a loop** (`first_round`). `for (int x : B(n).r())` reads the freed array in its loop, whose head forgets what the
+  loop writes. If something was released before the loop, its first round is walked by itself. An error there counts only if every
+  round that comes to the line has it in the first: not in an arm of an undecided test (unless the other arm leaves the loop), in a
+  `switch` or an inner loop, or after a `continue` or a jump.
+- **A copied owner.** Two objects that release one pointer are `double-free` where it is from operator new; any other may be null, which
+  may be deleted twice.
+
+Missed: what a callee releases on some paths only (a count of references), after a call in it that is not known (a destructor that logs
+first), or in a loop; and a call by a pointer to a function.
+
 ### Spans, optionals and erased iterators
 
 What the build gate learned from a set of small programs with one lifetime error each (`tests/borrowck/cases/kept_bad.cpp`,
@@ -4466,14 +4569,34 @@ there: `int &r = v[0]; v.push_back(r); return r;` is `inactive-loan` (`tests/bor
 names it, and the front end wrote its `(decl ...)` at the first use, here on one path only, so that the use after the condition was
 `use-after-scope`. It is written at the start of the block now (`ir_fact_block_vars`, `be/nfcxx_ir.c`).
 
-Not reported: an iterator of a vector's `erase` or of `clear()`, a reference member that is copied from one object to another's
-(`std::tuple<const int &, int> t = std::forward_as_tuple(n + 1, 2)`), what an object's own destructor frees when a member function gave
-the pointer to it, and a compound literal used after its block.
+Not reported: an iterator of a vector's `erase` or of `clear()`.
 
 **Rounds of a loop** (`HeapWalk#first_rounds`). The walk of heap memory knows small integer locals, and takes only the arm of a test that they
 decide. From the state before a loop it walks up to three rounds one by one, and goes on while each round is known to run whole: every test
 that could leave the loop is decided, with no jump taken. So `for (int i = 0; i < 2; i++) { n += *p; if (i == 0) delete p; }` is reported, and a
 loop whose length depends on a call or an argument is not walked this way. A new value gets another number in each round.
+
+**Tests that go together** (`PathFacts`, `SummaryInference#confirmed`). The loan checker joins the states of the paths that meet, so
+`if (c) p = &k; ... if (c) use(p);` was reported on the path that no run takes. A C++ function with errors is therefore checked a second
+time on a graph in which paths are kept apart by what is known on them: the constants and comparisons that locals and scalar members of
+locals hold, and the outcome of earlier tests of the same values. An arm (or a `switch` case) that contradicts them is left out, and only an
+error that both runs find is reported. What is known of a local ends at each write of it, and, once its address was given away (other
+than to a callee that only reads it and gives no pointer back), at each call and each store through a pointer. Where a statement would get more
+than 24 copies (4 on a second try), a function has over 20,000 statements or the graph 60,000, or the second run is refused, the first
+run's errors stand. So a test of a value in memory that is reached through a pointer is not known to go with another, and
+these valid programs are still reported: a test that calls a function again (`if (big(n)) p = &k; ... if (!big(n)) use(p);`), a flag that is an
+element of an array or of a `vector<bool>`, and `if (v.capacity() == before) use(p);` after a `push_back`.
+
+**Storage that is used again.** Placement new in the storage of a local whose object was destroyed (also `std::construct_at`, or another
+function that is given the address and is no other member of the class) gives the local an object again, whose destructor is due at the end of the scope.
+References to the storage are good for the new object. Pointers to what the old object owned are not.
+
+**Containers that are moved** (`TakesBuffer`). The move constructor, move assignment and swap of a `vector`, `deque`, `list`, `map`, `set` and
+their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
+that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
+found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
+were found before, when every such pointer counted as dead: a vector moved into an `optional` that dies first, or into an element of
+a `vector<vector<int>>` that grows. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
 
 ### What a vector's elements point to
 

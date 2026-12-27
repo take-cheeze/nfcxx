@@ -16,7 +16,8 @@
 #     --cases    a file of command lines, one case each (shell words; blank lines and # lines are skipped; a first word
 #                `<FILE` gives the run FILE as stdin, otherwise stdin is empty). A line
 #                starting with `!` is an uncaught-exception case: stdout and the exit status must match and stderr must
-#                match without its backtrace
+#                match without its backtrace. `{scratch}` in a word is a directory of the case's own, empty at first and one
+#                for each side: the case runs twice on each, and the files left there must be the same too
 #     --bench    arguments of a timed run (repeatable); --repeat N runs each N times (default 3) and keeps the best;
 #                --bench-status N is the exit status a timed run must give (default 0)
 #     --jobs N   run N cases at a time (0: one per processor), the CRuby side starting while the native build is made.
