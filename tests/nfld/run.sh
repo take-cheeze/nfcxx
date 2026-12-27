@@ -7,10 +7,11 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
 . "$here/lib.sh"
-# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 bash "$here/script.sh" > script.log 2>&1 & script=$!
+bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -142,5 +143,7 @@ wait $gnu; rc=$?; cat gnu.log
 [ $rc = 0 ] || bad "gnu.sh"
 wait $script; rc=$?; cat script.log
 [ $rc = 0 ] || bad "script.sh"
+wait $riscv; rc=$?; cat riscv.log
+[ $rc = 0 ] || bad "riscv.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -108,6 +108,20 @@ GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and
 - Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
   command line, `-r`, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
 
+## RISC-V
+
+A static riscv64 program (`riscv64-linux-gnu-gcc -static`, objects and archives) is linked too: `scripts/nfld-riscv.rb`. The
+objects say what the program is for, and one for another machine, or with another float ABI, is an error.
+
+- `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
+  The bytes that are not needed go as the object is read, with its symbols and relocations moved, so nothing after that
+  knows. This depends only on places within a section, which is aligned at least as much.
+- No other relaxation is done (`R_RISCV_RELAX` is passed over), so the code is larger than GNU ld's: a call stays `auipc` and
+  `jalr`, and nothing is addressed from `gp`.
+- TLS keeps what the compiler wrote; the GOT slots of a general-dynamic access hold module 1.
+- An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
+- Position-independent and dynamic programs, shared libraries, `-r` and compressed (RVC) relaxation are not done: exit 3.
+
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, LTO objects, a `-r` output of more than 65279

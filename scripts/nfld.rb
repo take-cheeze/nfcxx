@@ -194,6 +194,7 @@ module Nfld
   class ObjectFile
     attr_reader :name, :data, :base, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
     attr_accessor :exec_stack, :archive
+    attr_reader :machine, :elf_flags
 
     def initialize(name, data, base, size)
       @name = name
@@ -205,9 +206,11 @@ module Nfld
       @groups = []   # its COMDAT groups: [the number of the symbol that names it, its sections]
       @addresses = [] # (of its symbols by number, as relocations ask for them)
       raise Error, "#{name}: not an ELF file" unless size >= 64 && data.byteslice(base, 4) == "\x7fELF".b
-      unless data.getbyte(base + 4) == 2 && data.getbyte(base + 5) == 1 && u16(18) == 62
-        raise Unsupported, "#{name}: not a file for little-endian x86-64"
+      unless data.getbyte(base + 4) == 2 && data.getbyte(base + 5) == 1 && (u16(18) == 62 || u16(18) == 243)
+        raise Unsupported, "#{name}: not a file for little-endian x86-64 or riscv64"
       end
+      @machine = u16(18)
+      @elf_flags = u16(48) # (RISC-V: compressed instructions 1, the float ABI 6, RVE 8, TSO 16)
       raise Error, "#{name}: not a relocatable object (type #{u16(16)})" unless u16(16) == 1
     end
 
@@ -274,7 +277,7 @@ module Nfld
           elsif name.start_with?(".gnu.lto_.lto.") && size > 4 && @data.getbyte(pos + 4) != 0
             raise Unsupported, "#{@name}: an object of link-time optimization (gcc -flto), which has no code: compile it without -flto or " \
                          "with -ffat-lto-objects"
-          elsif flags & SHF_EXCLUDE == 0 && name != ".note.gnu.property" && type != 0x6fff4c03 # (.llvm_addrsig)
+          elsif flags & SHF_EXCLUDE == 0 && name != ".note.gnu.property" && type != 0x6fff4c03 && !(type == 0x70000003 && @machine == 243) # (.llvm_addrsig, .riscv.attributes)
             s = Section.new(self, name, type, flags, size, heads[h + 6], pos)
             s.entsize = heads[h + 7]
             @sections[i] = s
@@ -299,6 +302,7 @@ module Nfld
         of = @sections[link]
         (of.followers ||= []) << s unless of.nil?
       end
+      riscv_align if @machine == 243
     end
 
     # The number of the section of symbol i, whose word is w: one past 0xfeff is in a table of its own
@@ -654,9 +658,9 @@ module Nfld
       when "-eh-frame-hdr" then o.eh_hdr = true
       when "-no-eh-frame-hdr" then o.eh_hdr = false
       when "-t", "-trace" then o.trace = true
-      when "-m"
-        m = value.(a)
-        raise Unsupported, "-m #{m}: only elf_x86_64" unless m == "elf_x86_64"
+      when "-m", /\A-melf/
+        m = a.bytesize > 2 ? a.byteslice(2, a.bytesize - 2) : value.(a)
+        raise Unsupported, "-m #{m}: only elf_x86_64 and elf64lriscv" unless m == "elf_x86_64" || m == "elf64lriscv"
       when "-z"
         z = value.(a)
         case z
@@ -1161,7 +1165,7 @@ module Nfld
   # The output section of an input section's name: .text.foo is .text's. Names that are C identifiers keep their own, for the
   # __start_ and __stop_ symbols.
   PREFIXES = %w[.data.rel.ro .text .rodata .data .bss .tdata .tbss .init_array .fini_array .preinit_array .gcc_except_table
-                .ldata .lrodata .lbss].freeze
+                .ldata .lrodata .lbss .sdata .sbss .srodata].freeze
   def self.out_name(name)
     return name unless name.start_with?(".")
     if name.start_with?(".gnu.linkonce.")
@@ -1175,6 +1179,9 @@ module Nfld
   class Linker
     def initialize(options)
       @o = options
+      @riscv = false
+      @elf_flags = 0
+      @riscv_paired = nil
       @objects = []
       @globals = {}
       @groups = {}
@@ -1221,6 +1228,9 @@ module Nfld
       make_common
       assign_defsyms
       check
+      if @riscv && (@shared || @pic || @dynamic || @o.relocatable)
+        raise Unsupported, "riscv64: only static executables that are not position independent (gcc -static)"
+      end
       name_versions
       collect_garbage if @o.gc
       assign
@@ -1487,9 +1497,23 @@ module Nfld
       @loads << [s.archive, s.member] if s.kind == LAZY
     end
 
+    # The first object says what machine the program is for
+    def take_machine(obj)
+      if @objects.empty?
+        @riscv = obj.machine == 243
+        @elf_flags = obj.elf_flags
+        return
+      end
+      raise Error, "#{obj.name}: an object for another machine than #{@objects[0].name}" if (obj.machine == 243) != @riscv
+      return unless @riscv
+      raise Error, "#{obj.name}: its float ABI is not that of #{@objects[0].name}" if obj.elf_flags & 14 != @elf_flags & 14
+      @elf_flags |= obj.elf_flags
+    end
+
     def add_object(obj)
       puts obj.name if @o.trace
       obj.read(@groups)
+      take_machine(obj)
       @objects << obj
       @o.exec_stack = true if obj.exec_stack
       symtab = obj.symtab
@@ -2016,6 +2040,7 @@ module Nfld
         sym.canonical = true
         need_plt(sym, :resolver)
       end
+      return riscv_scan(type, sym) if @riscv
       case type
       when 1 then scan_word(obj, s, at, sym, addend, dyn)
       when 2, 10, 11, 12, 13, 14, 15, 24, 25
@@ -2196,6 +2221,7 @@ module Nfld
     def linker_symbol?(sym)
       return false if sym.name.nil?
       return sym.name != "_DYNAMIC" || @dynamic if LINKER_SYMBOLS.key?(sym.name)
+      return @riscv if sym.name == "__global_pointer$"
       name = boundary(sym.name)
       !name.nil? && @by_name.key?(name)
     end
@@ -2593,6 +2619,10 @@ module Nfld
         s.value = addr
       end
       set.("__ehdr_start", @base)
+      if @riscv # (what gp is set to: nothing nfld writes is relative to it)
+        small = find.(".sdata") || find.(".sbss") || find.(".data")
+        set.("__global_pointer$", (small.nil? ? @base : small.addr) + 0x800)
+      end
       set.("__executable_start", @base)
       { "__rela_iplt" => ".rela.plt", "__preinit_array" => ".preinit_array", "__init_array" => ".init_array",
         "__fini_array" => ".fini_array" }.each do |sym, name|
@@ -2919,6 +2949,7 @@ module Nfld
     end
 
     def relocate_piece(out, base, s, rels, skip)
+      return riscv_relocate(out, base, s, rels, skip) if @riscv
       obj = s.obj
       addresses = obj.addresses
       alloc = s.flags & SHF_ALLOC != 0
@@ -2988,7 +3019,8 @@ module Nfld
       (i - n) / 3
     end
 
-    def tpoff(sym) = sym.kind < WEAK ? 0 : address(sym) - @tls_end
+    # (RISC-V: the thread pointer is at the start of the block, x86-64: at its end)
+    def tpoff(sym) = sym.kind < WEAK ? 0 : address(sym) - (@riscv ? @tls_start : @tls_end)
 
     # One of the rarer relocations, for the word at out[at]; gives how many relocations after it were part of the same sequence.
     def apply(out, at, place, type, sym, addend, s, alloc)
@@ -3109,6 +3141,12 @@ module Nfld
           sym = s.obj.symbol(rels[i + 1] >> 32)
           off = rels[i] - rec.pos
           place = s.addr + rec.new_pos + off
+          if @riscv
+            type = rels[i + 1] & 0xffffffff
+            riscv_apply(out, at + off, place, type, sym, rels[i + 2], s) unless type == 0 || type == 51
+            i += 3
+            next
+          end
           v = address(sym) + rels[i + 2]
           case rels[i + 1] & 0xffffffff
           when 0 then nil
@@ -3135,7 +3173,8 @@ module Nfld
         v = case what
             when :addr then address(sym)
             when :tpoff then @shared || sym.kind < WEAK ? 0 : tpoff(sym)
-            when :dtpoff then sym.kind < WEAK ? 0 : address(sym) - @tls_start
+            when :dtpoff then sym.kind < WEAK ? 0 : address(sym) - @tls_start - (@riscv ? 0x800 : 0) # (RISC-V's DTV offsets)
+            when :module then @riscv ? 1 : 0
             else 0
             end
         put64(out, file_pos(@got_section) + 8 * i, v)
@@ -3144,6 +3183,10 @@ module Nfld
       @plt.each_with_index do |(_, slot), i|
         next if slot < 0
         entry = file_pos(@plt_section) + @plt_head + 16 * i
+        if @riscv
+          riscv_plt_entry(out, entry, got_slot(slot) - (@plt_section.addr + @plt_head + 16 * i))
+          next
+        end
         put_bytes(out, entry, [0xff, 0x25, 0, 0, 0, 0, 0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, 0x90]) # jmp *slot(%rip); nops
         put32(out, entry + 2, got_slot(slot) - (@plt_section.addr + @plt_head + 16 * i + 6))
       end
@@ -3153,7 +3196,7 @@ module Nfld
         k = 0
         @got.each_with_index do |(sym, what), i|
           next unless what == :resolver
-          out[file_pos(@rela_section) + 24 * k, 24] = [got_slot(i), 37, resolver(sym)].pack("Q<Q<Q<") # (R_X86_64_IRELATIVE)
+          out[file_pos(@rela_section) + 24 * k, 24] = [got_slot(i), @riscv ? 58 : 37, resolver(sym)].pack("Q<Q<Q<") # (R_X86_64_IRELATIVE, R_RISCV_IRELATIVE)
           k += 1
         end
       end
@@ -3268,7 +3311,7 @@ module Nfld
       tables.each { |n, type, pos, size, link, info, align, ent| tail << [n, type, 0, 0, pos, size, link, info, align, ent].pack("VVQ<Q<Q<Q<VVQ<Q<") }
       shnum = 1 + @outs.size + tables.size
       out[0, 64] = "\x7fELF\x02\x01\x01".b + (@gnu_abi ? "\x03".b : "\0".b) + "\0".b * 8 +
-                   [@pic ? 3 : 2, 62, 1, entry_address, 64, shoff, 0, 64, 56, @phnum, 64, shnum, shnum - 1].pack("vvVQ<Q<Q<Vvvvvvv")
+                   [@pic ? 3 : 2, @riscv ? 243 : 62, 1, entry_address, 64, shoff, @riscv ? @elf_flags : 0, 64, 56, @phnum, 64, shnum, shnum - 1].pack("vvVQ<Q<Q<Vvvvvvv")
       heads = program_headers
       out[64, heads.bytesize] = heads
     end
@@ -3628,5 +3671,6 @@ end
 
 require_relative "nfld-script"
 require_relative "nfld-zstd"
+require_relative "nfld-riscv"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__
