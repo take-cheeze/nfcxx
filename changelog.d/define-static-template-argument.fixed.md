@@ -1,0 +1,1 @@
+- `S<std::define_static_string("abc")>` was an internal error, and equal strings, arrays and objects of `std::define_static_*` were not one object (magic_enum).

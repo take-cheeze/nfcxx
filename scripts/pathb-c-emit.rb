@@ -1189,6 +1189,7 @@ class CEmit
       wide = %w[int long long_long].include?(t) && xt == "unsigned_char"
       wide ||= %w[long long_long].include?(t) && %w[short int].include?(xt)
       low = %w[unsigned_char short int].include?(t) && %w[long long_long].include?(xt)
+      low ||= %w[unsigned_char short].include?(t) && xt == "int" # the word of a 32-bit target
       unless e[1] == t && (wide || low)
         raise Refused, "iconv of #{text_of(e[2])} into #{text_of(t)}"
       end

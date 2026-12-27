@@ -1043,20 +1043,21 @@ def expand_call(s, fns, st)
   stmts = info[:stmts]
   ret_op = info[:ret_op]
   if info[:early]
-    # (loop (body STMTS... (break)) (step)): each return stores its operand to the result slot and breaks (early_returns)
+    # (loop (body STMTS... (break)) (step)): each return stores its operand to the result slot and breaks (early_returns).
+    # The slots are inl.ret and inl.done: a callee's own local named ret or done is ret.iK or done.iK in the copy.
     rslot = nil
     if dest
       rt = unqualified(rtype)
       size = scalar_size_of(rt).to_s
-      rslot = "$\"ret.i#{k}\""
-      hoisted_ret = [["slot", "\"ret.i#{k}\"", rt, size, size]]
+      rslot = "$\"inl.ret.i#{k}\""
+      hoisted_ret = [["slot", "\"inl.ret.i#{k}\"", rt, size, size]]
     end
     pre = byval_pre
     dslot = nil
     if info[:deep]
       # the done flag of the returns inside loops or switches (early_returns); false on each entry
-      dslot = "$\"done.i#{k}\""
-      hoisted += [["slot", "\"done.i#{k}\"", "bool", "1", "1"]]
+      dslot = "$\"inl.done.i#{k}\""
+      hoisted += [["slot", "\"inl.done.i#{k}\"", "bool", "1", "1"]]
       pre += [["store", "bool", dslot, ["const", "bool", "0"]]]
     end
     body = early_returns(stmts.map { |x| subst(x, map, st) }, rt, rslot, dslot, st)[0]
@@ -2341,8 +2342,14 @@ def sroa_function(children, counter)
           group_fields[ga].to_a.each do |k, t|
             e = k + scalar_size_of(t).to_i
             next if e <= oa || k >= oa + bytes
-            if k < oa || e > oa + bytes   # cut at the edge: bytes on both sides of it
-              (k...e).each { |q| (acc[ga][q] ||= {})["unsigned_char"] = true }
+            if k < oa || e > oa + bytes   # cut at the edge: the widest aligned pieces on both sides of it
+              q = k
+              while q < e
+                edge = [oa, oa + bytes, e].find { |x| x > q }
+                w = [4, 2, 1].find { |c| q % c == 0 && q + c <= edge }
+                (acc[ga][q] ||= {})[SPLIT_INT[w]] = true
+                q += w
+              end
               changed = true
               next
             end

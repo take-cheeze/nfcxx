@@ -136,6 +136,7 @@ while i < args.size
   when "--dialect=g++" then fe_dialect = "g++"
   when "--dialect=clang" then fe_dialect = "clang"
   when /\A--dialect=/ then die("pathb-dump: unknown dialect #{arg.delete_prefix("--dialect=")}")
+  when "-w" then user_opts << "-w"
   when /\A-W/ then nil
   else files << arg
   end
@@ -272,7 +273,7 @@ files.each do |file|
       end
   env["NFCXX_FILE_SPELLING"] = HostSys.file_spelling([file, *given_includes], given_dirs)
   run = lambda do |used|
-    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, *(gnu_std ? ["--no_strict_gnu"] : []), dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
+    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, *(gnu_std ? ["--no_strict_gnu"] : []), dialect, "--wdir", "/", "--diag_suppress=unrecognized_gcc_pragma", "--no_wrap_diagnostics", *gnu_opts, *used, *user_opts,
            *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
     system(env, *cmd, chdir: base)
     $?

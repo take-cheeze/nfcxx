@@ -7,4 +7,10 @@ rescue RangeError => e
   puts e.message
 end
 begin; 300.chr("ASCII-8BIT"); rescue RangeError => e; p e.class; end  # (the message differs between patch releases of 4.0)
+# a rescue ends the call of the builtin that raised: the next chr of another receiver is the method again
+[[256, []], [0x110000, ["UTF-8"]]].each do |n, a|
+  p n.chr(*a)
+rescue RangeError => e
+  puts e.message
+end
 p [65, 0x3042].map { |c| c.chr(Encoding::UTF_8).bytes }

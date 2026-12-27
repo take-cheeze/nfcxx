@@ -11,10 +11,17 @@
 let
   stages = callPackage ./stages.nix { };
   # what the driver runs for other targets and languages, and what belongs to other programs: patterns of names in scripts/, and directories
-  # of lib/. A file that none has is in the package. tests/driver-nix-host compiles without them.
+  # of lib/ and tools/. A file that none has is in the package. tests/driver-nix-host compiles without them.
   other = lib.importJSON ./other-targets.json;
   scripts =
-    if hostOnly then lib.fileset.fileFilter (f: !lib.any (p: builtins.match p f.name != null) other.scripts) ../scripts else ../scripts;
+    if hostOnly then
+      lib.fileset.unions (
+        map (n: ../scripts + "/${n}") (
+          lib.filter (n: !lib.any (p: builtins.match p n != null) other.scripts) (lib.attrNames (builtins.readDir ../scripts))
+        )
+      )
+    else
+      ../scripts;
   libs = if hostOnly then lib.fileset.difference ../lib (lib.fileset.unions (map (d: ../lib + "/${d}") other.lib)) else ../lib;
 in
 stdenv.mkDerivation {
@@ -24,7 +31,7 @@ stdenv.mkDerivation {
   src = lib.fileset.toSource {
     root = ../.;
     # (be and tools: runtime libraries are compiled from be, and a tool is compared with its sources)
-    fileset = lib.fileset.unions ([ ../nfcxx ../nfcc ../LICENSE ../be scripts libs ] ++ stages.toolSources);
+    fileset = lib.fileset.unions ([ ../nfcxx ../nfcc ../LICENSE ../be scripts libs ] ++ stages.toolSources ++ lib.optional (!hostOnly) stages.cudaSource);
   };
 
   strictDeps = true;
@@ -36,9 +43,10 @@ stdenv.mkDerivation {
     root=$out/share/nfcxx
     mkdir -p $root/3rd $root/build
     cp -r . $root/
+    ${lib.optionalString hostOnly "cp ${./no-helpers.rb} $root/scripts/nfcxx-mrbbc.rb"}
     patchShebangs --build $root/nfcxx $root/nfcc $root/scripts
     ln -s ${stages.frontEndC}/share/nfcxx/3rd/edg $root/3rd/edg
-    for stage in ${stages.frontEndC} ${stages.frontEndPathB} ${stages.tools}; do
+    for stage in ${stages.frontEndC} ${stages.frontEndPathB} ${stages.tools} ${lib.optionalString (!hostOnly) stages.cudaTool}; do
       ln -s $stage/share/nfcxx/build/* $root/build/
     done
     find $root -exec touch -h -d @1 {} + # as in the store: a tool that is older than its sources would be built again
@@ -83,6 +91,6 @@ stdenv.mkDerivation {
     homepage = "https://github.com/take-cheeze/nfcxx";
     license = lib.licenses.mit;
     mainProgram = "nfcxx";
-    platforms = [ "x86_64-linux" ];
+    platforms = [ "x86_64-linux" "aarch64-linux" ];
   };
 }

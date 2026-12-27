@@ -164,6 +164,10 @@ emit_cmp() {
   "$mrb" "$oracle/pathb-qbe-emit.rb" "$@" <"$in" >"$tmp/em.orc.out" 2>"$tmp/em.orc.err"; local rcp=$?
   "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$@" <"$in" >"$tmp/em.rb.out" 2>"$tmp/em.rb.err"; local rcr=$?
   emit_rc=$rcp
+  # known difference: a class aligned to 32 or 64 (it holds an AVX vector) is a type that QBE does not have, so it is refused (3);
+  # the oracle called the IR malformed (1)
+  if [ $rcp = 1 ] && [ $rcr = 3 ] && grep -qE '^error: abi-type .*: alignment (32|64)$' "$tmp/em.orc.err" &&
+     grep -qE '^refused: abi-type .*: alignment (32|64) \(a class with an AVX vector\)$' "$tmp/em.rb.err"; then emit_rc=3; return; fi
   if [ $rcp -ne $rcr ]; then report fail "pathb-qbe-emit $label: exit status oracle=$rcp rb=$rcr"; head -2 "$tmp/em.orc.err" "$tmp/em.rb.err"; emit_rc=-1
   elif ! cmp -s "$tmp/em.orc.out" "$tmp/em.rb.out"; then report fail "pathb-qbe-emit $label: output differs"; diff "$tmp/em.orc.out" "$tmp/em.rb.out" | head -5; emit_rc=-1
   elif ! cmp -s "$tmp/em.orc.err" "$tmp/em.rb.err"; then report fail "pathb-qbe-emit $label: stderr differs"; head -2 "$tmp/em.orc.err" "$tmp/em.rb.err"; emit_rc=-1

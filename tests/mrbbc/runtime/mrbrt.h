@@ -454,6 +454,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* the answer of an alias of block_given? for the calling frame */
 void mrbbc_note_block(const MV *self, const char *name, const MV *given);
 long mrbbc_enum_kept(MV *recv, const char *name);
+long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name);
 /* a call of one of Enumerable's methods, in a program that names Enumerable: an object of a class that includes it, with no
  * method of its own by the name, becomes the Enumerator of its each (1); 0 and nothing changed for any other receiver */
 long mrbbc_enum_wrap(MV *recv, const char *name);
@@ -1524,7 +1525,8 @@ enum {
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
   MRBBC_IT_EACH_INDEX = 22,
-  MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
+  MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10,
+  MRBBC_IT_GUARD = 2048 /* (mrbbc_it_begin) the program may define the name on the receiver's class: look first */
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
 typedef void (*MrbbcItBlock)(MV *ret, MV *argv, long argc, MV *frame, MV *home, MV *disp);

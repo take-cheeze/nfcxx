@@ -2397,6 +2397,7 @@ files+=-Wl,--as-needed
 files+=-c
 files+=a.cpp
 srcs+=a.cpp
+diag_opts+=-w
 diag_opts+=--diag_warning=narrowing_conversion
 @@ -m64 -march=native -mavx2 -c a.cpp
 @status 0

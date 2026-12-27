@@ -25,8 +25,14 @@ lean_lib Autograd where
 lean_lib Arith where
   roots := #[`Arith]
 
+lean_lib Vision where
+  roots := #[`Vision]
+
 lean_exe onnx_autograd where
   root := `AutogradMain
 
 lean_exe proved_arith where
   root := `ArithMain
+
+lean_exe vision_onnx where
+  root := `VisionMain

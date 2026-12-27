@@ -214,6 +214,55 @@ __host__ __device__ __forceinline__ int keep_cases(int i) {
   return s;
 }
 
+// A struct of words whose parts are copied at several sizes (the rows and colors of InstantGS's forward pass)
+struct Word { unsigned v; };
+struct alignas(16) Colors { Word rg[2], ba[2]; };
+struct Ends { Word lo, hi; };
+struct Pair { Colors colors; Ends ends; };
+__host__ __device__ __forceinline__ Pair make_pair_of(const Colors *c, int j, unsigned e) { return {c[j], {{e}, {e ^ 5u}}}; }
+__host__ __device__ __forceinline__ unsigned mix(Word a, Word b, unsigned k) { return a.v * k + (b.v ^ k); }
+__host__ __device__ __forceinline__ unsigned mix_pair(const Pair p, bool second) {
+  unsigned r = 0;
+  if (p.ends.lo.v & 1u) r = mix(p.colors.rg[0], p.colors.ba[0], 3u);
+  if (second) r = r * 7u + mix(p.colors.rg[1], p.colors.ba[1], p.ends.hi.v);
+  return r;
+}
+__host__ __device__ int by_words(const Colors *c, int x) {
+  unsigned r = 0;
+  for (int j = 0; j < (x & 7); j++) {
+    const Pair p = make_pair_of(c, j, (unsigned)(x + j));
+    r = r * 31u + mix_pair(p, x & 8);
+  }
+  return (int)r;
+}
+
+// The low bits of a counter that starts at 0 and goes by 16 are known, in each of the uses below (pathb-ptx-emit's fold_ranges)
+__host__ __device__ int by_steps(int x) {
+  int s = 0;
+  for (int j = 0; j < x; j += 16) s = s * 3 + (j >> 1 & 1) + (j + 2 >> 1 & 1) * 5 + (j + 6 & 7) * 7 + (j * 4 + 3 & 31 | 0);
+  return s;
+}
+// and here they are not, or not all: other starts, steps that a condition or a negative value decides, a shift that brings
+// unknown bits down, 64 bits, a counter that is written on two ways
+__host__ __device__ int keep_steps(int x) {
+  int s = 0;
+  for (int j = x; j < x + 70; j += 16) s = s * 3 + (j >> 1 & 1) + (j & 15);
+  for (int j = 3; j < x; j += 16) s = s * 3 + (j & 15) + (j >> 4 & 1) + (j >> 1 & 7);
+  for (int j = 0; j > -x; j -= 6) s = s * 5 + (j & 1) + (j >> 1 & 1) + (j & 7);
+  int k = 8;
+  for (int j = 0; j < 9; j++) {
+    if (x >> j & 1) k += 4;
+    s = s * 3 + (k & 7) + (k & 3) + (k >> 2 & 1);
+    if (j == (x & 7)) k = k * 2 + 1;
+  }
+  long long w = 16;
+  for (int j = 0; j < (x & 15); j++) { w = w * 48 + 32; s ^= (int)(w >> 4 & 7) + (int)(w >> 33 & 3) + (int)(w & 31); }
+  unsigned m = (unsigned)x << 5, q = x > 9 ? 12u : 4u;
+  s = s * 3 + (int)(m & 31) + (int)((m | 9) & 15) + (int)((m ^ 6) & 31) + (int)((m >> 5) & 1) + (int)(q & 7) + (int)(q & 15);
+  for (int j = x - x % 16; j < x + 40; j += 8) s = s * 3 + (j & 15) + ((x > 20 ? j : j + 4) & 7);
+  return s;
+}
+
 __global__ void k_by_memcpy(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_memcpy(i - 40); }
 __global__ void k_by_union(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_union(i - 40); }
 __global__ void k_by_value(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_value(i - 40); }
@@ -235,10 +284,14 @@ __global__ void k_keep_union(int *out) { int i = threadIdx.x + blockIdx.x * bloc
 __global__ void k_keep_choice(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_choice(i - 40); }
 __global__ void k_keep_counter(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_counter(i - 40); }
 __global__ void k_keep_index(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_index(i - 40); }
+__global__ void k_by_words(const Colors *c, int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_words(c, i); }
+__global__ void k_by_steps(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_steps(i - 40); }
+__global__ void k_keep_steps(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_steps(i - 40); }
 __global__ void k_by_param(Params p, int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_param(p, i); }
 __global__ void k_by_param_this(Views p, int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_param_this(p, i - 40); }
 
 static int host_out[256], *dev_out;
+static Colors colors[8];
 static Views views = {{{{1, 2}, 3}, {{4, 5}, 6}, {{7, 8}, 9}, {{10, 11}, 12}}};
 static int check(const char *name, int (*f)(int), const Params *p) {
   cudaError_t e = cudaDeviceSynchronize();
@@ -272,6 +325,13 @@ int main() {
   k_keep_choice<<<4, 64>>>(dev_out); bad += check("keep_choice", keep_choice, 0);
   k_keep_counter<<<4, 64>>>(dev_out); bad += check("keep_counter", keep_counter, 0);
   k_keep_index<<<4, 64>>>(dev_out); bad += check("keep_index", keep_index, 0);
+  k_by_steps<<<4, 64>>>(dev_out); bad += check("by_steps", by_steps, 0);
+  k_keep_steps<<<4, 64>>>(dev_out); bad += check("keep_steps", keep_steps, 0);
+  Colors *dev_colors;
+  for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) colors[i].rg[j].v = 0x9e3779b9u * (unsigned)(4 * i + j + 1), colors[i].ba[j].v = 0x85ebca6bu * (unsigned)(4 * i + j + 3);
+  cudaMalloc((void **)&dev_colors, sizeof colors);
+  cudaMemcpy(dev_colors, colors, sizeof colors, cudaMemcpyHostToDevice);
+  k_by_words<<<4, 64>>>(dev_colors, dev_out); bad += check("by_words", [](int i) { return by_words(colors, i + 40); }, 0);
   Params p = {{1, 2, 3, 4}, {{5, 6, 7, 8}, 9}, 10};
   k_by_param<<<4, 64>>>(p, dev_out); bad += check("by_param", 0, &p);
   k_by_param_this<<<4, 64>>>(views, dev_out); bad += check("by_param_this", 0, 0);

@@ -1,0 +1,73 @@
+(ir-module "sfinae_first_failure.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(abi-type "weak" 1 1 (empty))
+(global "_ZN46_INTERNAL_24_sfinae_first_failure_cpp_45fea39c4sameIiiEE" (const bool) 1 1 (static) (init
+    (scalar 0 bool (const bool 0x1))))
+(global "_ZN46_INTERNAL_24_sfinae_first_failure_cpp_45fea39c9requires_ILb1EEE" (const int) 4 4 (static) (init (zero 0 4)))
+(global "_ZN46_INTERNAL_24_sfinae_first_failure_cpp_45fea39c4sameI4weakvEE" (const bool) 1 1 (static) (init
+    (scalar 0 bool (const bool 0x0))))
+(global "_ZN3hasIiE5valueE" (const bool) 1 1 (extern))
+
+(function "_Z13incrementablez"
+  (ret int)
+  (params (ellipsis))
+  (return (const int 0)))
+
+(function "main"
+  (ret int)
+  (params)
+  (slot "tmp" (const int) 4 4)
+  (slot "tmp.1" (struct "weak") 1 1)
+  (slot "tmp.2" (struct "weak") 1 1)
+  (store int $"tmp" (const int 1))
+  (let %0 int (call int &"_Z4postIiEiRKT_ll" $"tmp" (const long 1) (const long 2)))
+  (let %1 bool (eq int %0 (const int 7)))
+  (let %2 bool (const bool 0))
+  (if %1
+    (then
+      (let %3 char (call char &"_Z13incrementableIiEDTcmL_Z9requires_EcvcLi0EET_" (const int 1)))
+      (let %4 bool (ne char %3 (const char 0)))
+      (set %2 %4)))
+  (let %5 bool (const bool 0))
+  (if %2
+    (then
+      (copy 1 $"tmp.2" $"tmp.1")
+      (let %6 int (call int &"_Z13incrementablez" (variadic 0) (byval (struct "weak") $"tmp.2")))
+      (let %7 bool (eq int %6 (const int 0)))
+      (set %5 %7)))
+  (let %8 int (const int 0))
+  (if %5
+    (then
+      (set %8 (const int 0)))
+    (else
+      (set %8 (const int 1))))
+  (return %8))
+
+(function "_Z4postIiEiRKT_ll"
+  (ret int)
+  (params (param %0 "tmp" (ptr (const int))) (param %1 "tmp" long) (param %2 "tmp" long))
+  (weak)
+  (slot "tmp" (ptr (const int)) 8 8)
+  (slot "tmp.1" long 8 8)
+  (slot "tmp.2" long 8 8)
+  (store (ptr (const int)) $"tmp" %0)
+  (store long $"tmp.1" %1)
+  (store long $"tmp.2" %2)
+  (return (const int 7)))
+
+(function "_Z13incrementableIiEDTcmL_Z9requires_EcvcLi0EET_"
+  (ret char)
+  (params (param %0 "i" int))
+  (weak)
+  (slot "i" int 4 4)
+  (store int $"i" %0)
+  (return (const char 1)))
+
+(function "_ZN4weakppEi"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "weak")))) (param %1 "tmp" int))
+  (weak)
+  (slot "tmp" (const (ptr (struct "weak"))) 8 8)
+  (slot "tmp.1" int 4 4)
+  (store (ptr (struct "weak")) $"tmp" %0)
+  (store int $"tmp.1" %1)
+  (return))

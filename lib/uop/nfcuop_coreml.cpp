@@ -1,6 +1,7 @@
 // nfcuop Core ML back end (nfcuop_coreml.hpp): the renderer to an ML Program, written as protobuf by hand (the messages of
 // coremltools' Model.proto, FeatureTypes.proto and MIL.proto), and the runtime over CoreML.framework (nfcuop_objc.hpp).
 #include "nfcuop_coreml.hpp"
+#include "nfcuop_window.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -37,7 +39,7 @@ struct Pb {
   Pb& entry(int field, const std::string& key, const Pb& value) { return m(field, Pb().s(1, key).m(2, value)); }   // of a map<string, message>
 };
 
-enum MilType { kBool = 1, kString = 2, kF16 = 10, kF32 = 11, kI32 = 23 };   // MILSpec.DataType
+enum MilType { kBool = 1, kString = 2, kF16 = 10, kF32 = 11, kI8 = 21, kI32 = 23, kI4 = 25 };   // MILSpec.DataType
 
 const char* mil_name(MilType t) {
   switch (t) {
@@ -45,7 +47,9 @@ const char* mil_name(MilType t) {
     case kString: return "string";
     case kF16: return "fp16";
     case kF32: return "fp32";
+    case kI8: return "int8";
     case kI32: return "int32";
+    case kI4: return "int4";
   }
   return "?";
 }
@@ -110,7 +114,9 @@ constexpr int kMixed = 4;
 class Renderer {
  public:
   // `products`: Float16 sums as products with ones.
-  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
+  Renderer(const CoreMLOptions& o, bool products) : opt_(o), products_(products), fl_(o.fp16 || o.ane || o.weight_bits != 16 ? kF16 : kF32) {
+    if (o.weight_bits != 16 && o.weight_bits != 8 && !(o.weight_bits == 4 && o.ane)) throw Error("render_coreml: weights of " + std::to_string(o.weight_bits) + " bits: 16, 8, or 4 with CoreMLOptions::ane");
+  }
   // Whether the program has the reductions that the ANE's compiler can mix up: a Float16 sum and three others (see sum()).
   bool mixes() const { return summed_ && reductions_ >= kMixed; }
 
@@ -157,6 +163,8 @@ class Renderer {
       prog_.features.push_back(same->second);
       if (!fresh) continue;
       if (v.t != t) op("cast", {{"x", ref(v)}, {"dtype", text(mil_name(t))}}, v.shape, t, f);
+      else if (!opt_.ane && source_.count(v.name) && (t == kF16 || t == kF32))   // Core ML's CPU code (macOS 26) can end the process at an output that is a reshape
+        op("mul", {{"x", ref(v)}, {"y", ref(constant(t, Shape(v.shape.size(), 1), 1))}}, v.shape, t, f);
       else op("identity", {{"x", ref(v)}}, v.shape, t, f);
       desc.m(10, feature(f, v.shape, t));
       outs.push_back(f);
@@ -166,7 +174,7 @@ class Renderer {
       block.s(2, f);
       results += (results.empty() ? "" : ", ") + f;
     }
-    prog_.text = "program(1.0)\n{\n    func main<ios16>(" + params + ") {\n" + prog_.text + "    } -> (" + results + ");\n}\n";   // CoreML6 is ios16
+    prog_.text = "program(1.0)\n{\n    func main<" + std::string(prog_.compressed && opt_.weight_bits == 4 ? "ios18" : "ios16") + ">(" + params + ") {\n" + prog_.text + "    } -> (" + results + ");\n}\n";   // CoreML6 is ios16
     block.b += ops_.b;
     const char* opset = "CoreML6";   // specification version 7: macOS 13
     fn.s(2, opset).entry(3, opset, block);
@@ -209,6 +217,7 @@ class Renderer {
     Lit val;
     bool has_val;
     std::function<std::string()> blob;   // the elements of a constant in weight.bin
+    int bits = 16;   // 8 or 4: they are floats, to be stored in so many bits with a scale for each row
   };
   std::vector<Node> nodes_;
   // What transposes and reshapes made of another tensor: its axes longer than 1 are the base's axes `order`, in that order. So a
@@ -218,6 +227,7 @@ class Renderer {
   std::unordered_map<std::string, Val> source_;   // what a reshape reshaped
   std::map<std::string, Val> made_;   // the views there are, by base, order and shape
   std::unordered_map<std::string, const Array*> data_;   // the Float32 weights
+  std::unordered_map<std::string, Val> shaped_;          // the same in other shapes
   std::unordered_map<const UOp*, Val> vals_;
   std::unordered_map<const UOp*, bool> constant_;
   std::set<std::string> sums_;   // the matmuls that are sums
@@ -303,6 +313,7 @@ class Renderer {
       if (live[k]) write(nodes_[k]);
   }
   void write(Node& n) {
+    if (n.bits != 16) return write_compressed(n);
     if (n.blob) {
       n.val = blob(n.t, n.shape, n.blob());
       n.has_val = true;
@@ -319,8 +330,52 @@ class Renderer {
     if (n.has_val) o.entry(5, "val", n.val.pb);
     ops_.m(3, o);
     prog_.operations++;
+    prog_.windows += n.type == "conv" || n.type == "max_pool";
     prog_.matmuls += n.type == "matmul" && !sums_.count(n.out);
     prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out + " = " + n.type + "(" + params + ")[name = " + string(n.out).s + (n.has_val ? ", val = " + n.val.s : "") + "];\n";
+  }
+  // [rows, ...] weights as integers of `bits` bits, each row with a scale of its own, and the operation that Core ML and the ANE's compiler
+  // take for "weights stored so" (the ANE expands them as it reads them)
+  void write_compressed(const Node& n) {
+    const std::string raw = n.blob();
+    const size_t rows = static_cast<size_t>(n.shape[0]), k = static_cast<size_t>(numel(n.shape)) / rows;
+    const int most = (1 << (n.bits - 1)) - 1;
+    std::string stored(rows * k * static_cast<size_t>(n.bits) / 8, '\0');
+    std::vector<uint16_t> scales(rows);
+    std::vector<float> row(k);
+    for (size_t r = 0; r < rows; r++) {
+      std::memcpy(row.data(), raw.data() + r * k * 4, k * 4);
+      float top = 0;
+      for (float v : row) top = std::max(top, std::fabs(v));
+      if (!std::isfinite(top)) throw Error("render_coreml: weights that are not finite cannot be stored in " + std::to_string(n.bits) + " bits");
+      scales[r] = half_of(top / static_cast<float>(most));
+      if (scales[r] == 0) scales[r] = half_of(1);   // (all of them 0, or below what Float16 has)
+      const float scale = float_of_half(scales[r]);
+      for (size_t c = 0; c < k; c++) {
+        const int q = static_cast<int>(std::max<float>(static_cast<float>(-most), std::min(static_cast<float>(most), std::nearbyint(row[c] / scale))));
+        const size_t at = r * k + c;
+        if (n.bits == 8) stored[at] = static_cast<char>(q);
+        else stored[at / 2] = static_cast<char>(static_cast<unsigned char>(stored[at / 2]) | (q & 15) << (at % 2 * 4));
+      }
+    }
+    const Lit data = blob(n.bits == 8 ? kI8 : kI4, n.shape, stored);
+    const std::string name = string(n.out).s;
+    prog_.operations++;
+    prog_.compressed++;
+    prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out;
+    if (n.bits == 4) {   // (ANEModule's only: there is no message of it)
+      Shape each(n.shape.size(), 1);
+      each[0] = n.shape[0];
+      prog_.text += " = constexpr_blockwise_shift_scale(data = " + data.s + ", scale = " + blob(kF16, each, packed(scales)).s + ")[name = " + name + "];\n";
+      return;
+    }
+    const Lit scale = blob(kF16, {n.shape[0]}, packed(scales)), axis = number(kI32, {}, 0);
+    const Lit zero = immediate(kI8, {}, Pb().m(7, Pb().s(1, std::string(1, '\0'))), "0");
+    Pb o;
+    o.s(1, "constexpr_affine_dequantize").m(3, Pb().s(1, n.out).m(2, tensor_type(n.t, n.shape)));
+    o.entry(5, "name", string(n.out).pb).entry(5, "axis", axis.pb).entry(5, "quantized_data", data.pb).entry(5, "scale", scale.pb).entry(5, "zero_point", zero.pb);
+    ops_.m(3, o);
+    prog_.text += " = constexpr_affine_dequantize()[axis = " + axis.s + ", name = " + name + ", quantized_data = " + data.s + ", scale = " + scale.s + ", zero_point = " + zero.s + "];\n";
   }
   Val constant(MilType t, const Shape& shape, double v) {
     const Lit val = number(t, shape, v);
@@ -388,6 +443,18 @@ class Renderer {
     const auto it = source_.find(v.name);
     const Val from = it != source_.end() ? it->second : v;
     if (from.shape == s) return from;
+    const auto data = data_.find(from.name);
+    if (data != data_.end()) {   // weights are written in the shape: of a product with a reshape of a constant the ANE's compiler (macOS 26) can make another
+      const Array* a = data->second;
+      const MilType t = from.t;
+      Val& c = shaped_[from.name + to_string(s)];
+      if (c.name.empty()) c = elements(s, t, [a, t] { return floats(t, a->data.size(), [a](size_t k) { return a->data[k].f; }); });
+      const Val r = c;
+      data_[r.name] = a;
+      source_[r.name] = from;
+      if (w) views_[r.name] = *w;
+      return r;
+    }
     const Val r = op("reshape", {{"x", ref(from)}, {"shape", ints(s)}}, s, v.t);
     source_[r.name] = from;
     if (w) views_[r.name] = *w;
@@ -463,7 +530,7 @@ class Renderer {
   }
   Lit blob(MilType t, const Shape& s, const std::string& data) {   // 64 bytes that describe it, then its data, both at multiples of 64
     const uint64_t at = weights_.size();
-    struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : 2u, data.size(), at + 64, {}};
+    struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : t == kF32 ? 2u : t == kI8 ? 4u : 8u, data.size(), at + 64, {}};
     weights_.append(reinterpret_cast<const char*>(&meta), 64);
     weights_ += data;
     weights_.resize((weights_.size() + 63) / 64 * 64, '\0');
@@ -479,6 +546,16 @@ class Renderer {
     bool c = u->op != Op::Var || opt_.weights.count(u->name) != 0;
     for (const UOp* s : u->src) c = c && is_constant(s);
     return constant_[u] = c;
+  }
+
+  // The x that u is a multiple of, with constant factors, in x's shape or another; and constants added, which can be 0.
+  const UOp* multiple_of(const UOp* u) {
+    for (;;) {
+      if (is_movement(u->op) || u->op == Op::Neg) u = u->src[0];
+      else if ((u->op == Op::Mul || u->op == Op::FDiv || u->op == Op::Add || u->op == Op::Sub) && is_constant(u->src[1])) u = u->src[0];
+      else if ((u->op == Op::Mul || u->op == Op::Add || u->op == Op::Sub) && is_constant(u->src[0])) u = u->src[1];
+      else return u;
+    }
   }
 
   // ---- what the ANE has no operation for (CoreMLOptions::ane) ----
@@ -584,7 +661,7 @@ class Renderer {
     auto two = [&](const char* type) { const Val x = X(0), y = X(1); return binary(type, x, y, t); };
     auto logical = [&](const char* type) { const Val x = X(0), y = X(1); return both(type, x, y); };
     Val made;
-    if (composed(u, &made)) return made;
+    if (composed(u, &made) || windowed(u, &made)) return made;
     auto one = [&](const char* type) { return unary(type, X(0)); };
     switch (u->op) {
       case Op::Neg: return times(X(0), -1);
@@ -606,7 +683,14 @@ class Renderer {
       case Op::Sub: return two("sub");
       case Op::Mul: return two("mul");
       case Op::FDiv: return two("real_div");
-      case Op::Max: return b ? logical("logical_or") : two("maximum");
+      case Op::Max: {
+        if (b) return logical("logical_or");
+        // Of max(p * x, q * x) the ANE's compiler (macOS 26) makes a leaky ReLU, which is wrong for some p and q: max(x, 2 * x), max(-x, 0 * x)
+        const UOp* of = multiple_of(u->src[0]);
+        if (fl_ != kF16 || t != kF16 || is_constant(of) || of != multiple_of(u->src[1])) return two("maximum");
+        const Val x = X(0), y = X(1);
+        return pick(binary("less", x, y, kBool), y, x);
+      }
       case Op::CmpLt:
         if (b) { const Val x = unary("logical_not", X(0)), y = X(1); return both("logical_and", x, y); }
         {
@@ -633,8 +717,165 @@ class Renderer {
     refuse(u, std::string("not rendered") + (fl ? "" : " for integers"));
   }
 
+  // A chain of products over the positions of a kernel, as one conv, and so a chain of sums, with ones; a chain of maxima as a max_pool
+  // (nfcuop_window.hpp). The ANE's compiler (macOS 26, M4) refuses a conv with a kernel wider than 15 or higher than 31, which is made of
+  // several, and a max_pool with a stride of 3 or above 4 or a kernel above 8, which keeps its chain.
+  bool windowed(const UOp* u, Val* made) {
+    static const bool off = std::getenv("NFCUOP_COREML_NO_CONV") != nullptr;
+    window::Window w;
+    if (off || (u->op != Op::Add && u->op != Op::Max) || is_constant(u)) return false;
+    auto weights_of = [&](const UOp* v) -> const Array* {
+      const auto it = opt_.weights.find(v->name);
+      return it == opt_.weights.end() || it->second.dtype != DType::Float32 || it->second.shape != v->shape ? nullptr : &it->second;
+    };
+    if (!window::match_window(u, weights_of, &w)) return false;
+    const bool max = w.kind == window::Window::Max;
+    if (max) unpadded(&w);
+    if (w.kind == window::Window::Sum) {
+      w.groups = w.channels;
+      w.weights.assign(static_cast<size_t>(w.channels * w.kernel[0] * w.kernel[1]), 1.0f);
+    }
+    if (!max && std::max(w.stride[0], w.stride[1]) > 2 && std::max(w.dilation[0], w.dilation[1]) > 1) spread(&w);   // (refused too)
+    // (the limits are of the places from the first to the last: with a dilation, some programs with an operation after the conv are refused)
+    const int64_t most[2] = {max ? 8 : 30 / w.dilation[0] + 1, max ? 8 : 14 / w.dilation[1] + 1};
+    if (max)
+      for (size_t k = 0; k < 2; k++)
+        if (w.kernel[k] > most[k] || w.stride[k] == 3 || w.stride[k] > 4 || w.dilation[k] > 1 || (!w.infinite && w.from[k] < 0) || (w.infinite && 2 * -w.from[k] > w.kernel[k]) ||
+            w.from[k] + (w.out[k] - 1) * w.stride[k] + w.kernel[k] > w.in[k] + (w.infinite ? w.kernel[k] / 2 : 0)) return false;
+    const int64_t parts[2] = {(w.kernel[0] + most[0] - 1) / most[0], (w.kernel[1] + most[1] - 1) / most[1]};
+    if (parts[0] * parts[1] > 16) return false;
+    Val x = reshape(transpose(full(value(w.x), ms(w.x->shape)), w.perm), axes_of(w, {w.batch, w.channels, w.in[0], w.in[1]}));
+    // Core ML's CPU code (macOS 26) gives a conv of a reshaped input other elements, if the last axis is no multiple of 64 bytes: not of a copy
+    if (!opt_.ane && source_.count(x.name)) x = times(x, 1);
+    Val y;
+    if (patches(x, w, &y)) {
+      *made = reshape(transpose(reshape(y, w.digits), w.back), ms(u->shape));
+      return true;
+    }
+    for (int64_t i = 0; i < parts[0]; i++)   // a larger kernel is the sum of kernels beside each other
+      for (int64_t j = 0; j < parts[1]; j++) {
+        Val part;
+        if (!windowed_part(x, w, {w.kernel[0] * i / parts[0], w.kernel[1] * j / parts[1]}, {w.kernel[0] * (i + 1) / parts[0], w.kernel[1] * (j + 1) / parts[1]}, &part)) continue;
+        y = y.name.empty() ? part : binary("add", y, part, y.t);
+      }
+    if (y.name.empty()) return false;
+    *made = reshape(transpose(reshape(y, w.digits), w.back), ms(u->shape));
+    return true;
+  }
+  // Large kernels beside each other (the patches of a vision transformer): one product with the patches as rows. Of these sizes a conv is
+  // slower on the ANE, up to four times, or refused by its compiler (macOS 26, M4); it is faster up to 12, and for 16.
+  bool patches(const Val& x, const window::Window& w, Val* made) {
+    if (w.kind != window::Window::Conv || w.batch != 1 || w.groups != 1 || x.t != kF16) return false;
+    for (size_t k = 0; k < 2; k++)
+      if (w.kernel[k] <= 12 || w.kernel[k] == 16 || w.stride[k] != w.kernel[k] || w.dilation[k] != 1 || w.from[k] != 0 || w.out[k] * w.kernel[k] > w.in[k]) return false;
+    const int64_t n = w.out[0] * w.out[1], size = w.channels * w.kernel[0] * w.kernel[1];
+    const Shape cut{1, w.channels, w.out[0] * w.kernel[0], w.out[1] * w.kernel[1]};
+    Val p = x;
+    if (cut != x.shape) p = op("slice_by_size", {{"x", ref(p)}, {"begin", ints({0, 0, 0, 0})}, {"size", ints(cut)}}, cut, p.t);
+    p = reshape(transpose(reshape(p, {w.channels, w.out[0], w.kernel[0], w.out[1], w.kernel[1]}), {1, 3, 0, 2, 4}), {n, size});
+    const auto data = std::make_shared<std::vector<float>>(w.weights.size());   // [size, outputs]
+    for (int64_t o = 0; o < w.outputs; o++)
+      for (int64_t k = 0; k < size; k++) (*data)[static_cast<size_t>(k * w.outputs + o)] = w.weights[static_cast<size_t>(o * size + k)];
+    const Val f = elements({size, w.outputs}, kF16, [data] { return floats(kF16, data->size(), [&](size_t k) { return (*data)[k]; }); });
+    const Val y = op("matmul", {{"x", ref(p)}, {"y", ref(f)}, {"transpose_x", flag(false)}, {"transpose_y", flag(false)}}, {n, w.outputs}, p.t);
+    *made = reshape(transpose(y, {1, 0}), {1, w.outputs, w.out[0], w.out[1]});
+    return true;
+  }
+  // A maximum of where(pad(true), pad(x), -inf) is one of x, whose outside is -inf, as a max_pool's is.
+  static void unpadded(window::Window* w) {
+    const UOp* u = w->x;
+    if (u->op != Op::Where) return;
+    const UOp *mask = u->src[0], *pad = u->src[1], *out = u->src[2];
+    if (mask->op != Op::Pad || pad->op != Op::Pad || mask->arg != pad->arg || !mask->src[0]->is_const() || !mask->src[0]->value.i || !out->is_const() ||
+        out->value.f != -std::numeric_limits<double>::infinity()) return;
+    const size_t r = u->shape.size(), first = r - (w->one ? 1 : 2);   // w->perm[first]: the first spatial axis
+    for (size_t k = 0; k < first; k++) {
+      const size_t axis = static_cast<size_t>(w->perm[k]);
+      if (pad->arg[axis] || pad->arg[r + axis]) return;
+    }
+    w->x = pad->src[0];
+    w->infinite = true;
+    for (size_t k = first; k < r; k++) {
+      const size_t axis = static_cast<size_t>(w->perm[k]);
+      w->from[k - first] -= pad->arg[axis];
+      w->in[k - first] = w->x->shape[axis];
+    }
+  }
+  // Shapes of a window along one axis are without the second one, but for the ANE's compiler: it takes them so too, and Core ML's CPU
+  // code (macOS 26) reads a reshaped input of [n, c, l, 1] at other places.
+  Shape axes_of(const window::Window& w, Shape s) const {
+    if (w.one && !opt_.ane) s.pop_back();
+    return s;
+  }
+  // The conv or max_pool of x with the kernel's places begin <= at < end; false if all that they read is outside of x.
+  bool windowed_part(Val x, const window::Window& w, const Shape& begin, const Shape& end, Val* made) {
+    Shape pad, first(x.shape.size(), 0), size = x.shape;
+    const size_t axes = x.shape.size() - 2;
+    const Shape kernel = axes_of(w, {end[0] - begin[0], end[1] - begin[1]});
+    for (size_t k = 0; k < axes; k++) {
+      const int64_t from = w.from[k] + begin[k] * w.dilation[k];
+      const int64_t past = from + (w.out[k] - 1) * w.stride[k] + (kernel[k] - 1) * w.dilation[k] + 1;   // one past the last place read
+      if (past <= 0 || from >= w.in[k]) return false;
+      pad.push_back(std::max<int64_t>(0, -from));
+      pad.push_back(std::max<int64_t>(0, past - w.in[k]));
+      first[2 + k] = std::max<int64_t>(0, from);
+      size[2 + k] = (w.in[k] - past >= w.stride[k] ? past : w.in[k]) - first[2 + k];   // (a place more would be an output more)
+    }
+    if (size != x.shape) x = op("slice_by_size", {{"x", ref(x)}, {"begin", ints(first)}, {"size", ints(size)}}, size, x.t);
+    const Shape to = axes_of(w, {w.batch, w.outputs, w.out[0], w.out[1]}), strides = axes_of(w, {w.stride[0], w.stride[1]}), dilations = axes_of(w, {w.dilation[0], w.dilation[1]});
+    if (w.kind == window::Window::Max) {
+      *made = op("max_pool", {{"x", ref(x)}, {"kernel_sizes", ints(kernel)}, {"strides", ints(strides)}, {"pad_type", text("custom")}, {"pad", ints(pad)}, {"ceil_mode", flag(false)}}, to, x.t);
+      return true;
+    }
+    const Shape ws = axes_of(w, {w.outputs, w.channels / w.groups, end[0] - begin[0], end[1] - begin[1]});
+    const auto data = std::make_shared<std::vector<float>>();
+    data->reserve(static_cast<size_t>(numel(ws)));
+    for (int64_t o = 0; o < ws[0] * ws[1]; o++)
+      for (int64_t i = begin[0]; i < end[0]; i++)
+        for (int64_t j = begin[1]; j < end[1]; j++) data->push_back(w.weights[static_cast<size_t>((o * w.kernel[0] + i) * w.kernel[1] + j)]);
+    const int bits = w.kind == window::Window::Conv && numel(ws) >= 4096 && numel(ws) / ws[0] % 2 == 0 ? opt_.weight_bits : 16;
+    const MilType t = bits == 16 ? x.t : kF32;   // (floats, until write_compressed rounds them)
+    Val f = elements(ws, t, [data, t] { return floats(t, data->size(), [&](size_t k) { return (*data)[k]; }); });
+    nodes_.back().t = f.t = x.t;
+    nodes_.back().bits = bits;
+    Val y = op("conv", {{"x", ref(x)}, {"weight", ref(f)}, {"strides", ints(strides)}, {"pad_type", text("custom")}, {"pad", ints(pad)}, {"dilations", ints(dilations)}, {"groups", bound(number(kI32, {}, static_cast<double>(w.groups)))}}, to, x.t);
+    if (y.t == kF16 && std::max(w.stride[0], w.stride[1]) > 2) {
+      // A quotient of a conv with such a stride comes out wrong from the ANE's compiler (macOS 26), unless something it does not see
+      // through is between them: a column more, and off again
+      Shape more = to, by(2 * to.size(), 0);
+      more.back()++;
+      by.back() = 1;
+      y = op("pad", {{"x", ref(y)}, {"pad", ints(by)}, {"mode", text("constant")}, {"constant_val", bound(number(y.t, {}, 0))}}, more, y.t);
+      y = op("slice_by_size", {{"x", ref(y)}, {"begin", ints(Shape(to.size(), 0))}, {"size", ints(to)}}, to, y.t);
+    }
+    *made = y;
+    return true;
+  }
+  static void spread(window::Window* w) {   // the same kernel without dilation: zeros between its weights
+    const int64_t k0 = w->kernel[0], k1 = w->kernel[1], h = (k0 - 1) * w->dilation[0] + 1, l = (k1 - 1) * w->dilation[1] + 1;
+    const int64_t n = static_cast<int64_t>(w->weights.size()) / (k0 * k1);
+    std::vector<float> to(static_cast<size_t>(n * h * l), 0.0f);
+    for (int64_t j = 0; j < n; j++)
+      for (int64_t a = 0; a < k0; a++)
+        for (int64_t b = 0; b < k1; b++)
+          to[static_cast<size_t>((j * h + a * w->dilation[0]) * l + b * w->dilation[1])] = w->weights[static_cast<size_t>((j * k0 + a) * k1 + b)];
+    w->weights = std::move(to);
+    w->kernel[0] = h;
+    w->kernel[1] = l;
+    w->dilation[0] = w->dilation[1] = 1;
+  }
+
   Val movement(const UOp* u) {
     const UOp* x = u->src[0];
+    window::Slice sl;
+    // x[::2] as one operation, not as the Pad, two Reshapes and Shrinks that it is in the graph
+    if (u->op == Op::Reshape && x->op == Op::Shrink && x->src[0]->op == Op::Reshape && u->dtype != DType::Bool && window::match_slice(u, &sl)) {
+      Val v = full(value(sl.x), ms(sl.x->shape));
+      Shape end;
+      for (size_t k = 0; k < sl.begin.size(); k++) end.push_back(sl.begin[k] + (sl.count[k] - 1) * sl.stride[k] + 1);
+      v = op("slice_by_index", {{"x", ref(v)}, {"begin", ints(sl.begin)}, {"end", ints(end)}, {"stride", ints(sl.stride)}}, sl.count, v.t);
+      return reshape(transpose(v, sl.perm), ms(u->shape));
+    }
     Val v = value(x);
     const Shape xs = ms(x->shape), us = ms(u->shape);
     const size_t r = us.size();
@@ -679,7 +920,7 @@ class Renderer {
         }
         v = full(v, s);
         for (size_t k = 0; k < r; k++) s[k] += pad[2 * k] + pad[2 * k + 1];
-        if (v.t == kBool) v = convert(v, opt_.ane ? kF16 : kI32);
+        if (v.t == kBool) v = convert(v, fl_);   // (Core ML pads floats only)
         v = op("pad", {{"x", ref(v)}, {"pad", ints(pad)}, {"mode", text("constant")}, {"constant_val", bound(number(v.t, {}, 0))}}, s, v.t);
         return convert(v, mil(u));
       }
@@ -771,16 +1012,19 @@ class Renderer {
     if (fl_ != kF16 || k < 8192) return {k};
     return pieces(k, (k + 4095) / 4096);
   }
-  // The ANE (M4) reads weights at some 60 GB/s, but at 23 GB/s when they are within 256 KB of a multiple of 16 MB. With up to 128 rows
+  // The bits that weights are stored in as the right side of a product.
+  int weight_bits(const Val& y) const { return data_.count(view(y).base.name) && numel(y.shape) >= 4096 ? opt_.weight_bits : 16; }
+  // The ANE (M4) reads weights at some 60 GB/s, but at 23 GB/s when they are, as stored, within 256 KB of a multiple of 16 MB. With up to 128 rows
   // that is what the product takes, so such weights go in two parts of other sizes, by columns.
   std::vector<int64_t> split_weight(const Val& y, int64_t rows, int64_t n, int64_t k, const std::vector<int64_t>& ks) const {
+    const int64_t bits = weight_bits(y);
     auto slow = [](int64_t bytes) {
       const int64_t whole = 16 << 20, near = 256 << 10, over = bytes % whole;
       return bytes > whole / 2 && (over < near || over > whole - near);
     };
     if (fl_ != kF16 || rows > 128 || y.shape.empty() || !data_.count(view(y).base.name) || numel(y.shape) != n * k) return {n};
     auto any_slow = [&](int64_t columns) {
-      return std::any_of(ks.begin(), ks.end(), [&](int64_t kk) { return slow(2 * columns * kk); });
+      return std::any_of(ks.begin(), ks.end(), [&](int64_t kk) { return slow(columns * kk * bits / 8); });
     };
     if (any_slow(n))
       for (int64_t first = n / 2 / 64 * 64; first > 0; first -= 64)
@@ -827,7 +1071,8 @@ class Renderer {
       return op("matmul", {{"x", ref(p)}, {"y", ref(q)}, {"transpose_x", flag(false)}, {"transpose_y", flag(tq)}}, to, p.t);
     };
     Val z;
-    if (ks.size() == 1 && ns.size() == 1) {
+    const int bits = B.empty() && numel(y.shape) == cols * depth && depth % 2 == 0 ? weight_bits(y) : 16;
+    if (ks.size() == 1 && ns.size() == 1 && bits == 16) {
       z = product(a, operand(y, K, N), false, cols);
     } else {
       const View w = view(y);
@@ -869,11 +1114,13 @@ class Renderer {
           if (weights) {
             const Array* from = data->second;
             const std::vector<int64_t> cn(pn.begin() + n0, pn.begin() + n0 + nn), ck(pk.begin() + k0, pk.begin() + k0 + kk);
-            const MilType t = y.t;
+            const MilType t = bits == 16 ? y.t : kF32;   // (floats, until write_compressed rounds them)
             bp = elements({nn, kk}, t, [from, cn, ck, t] {
               const size_t wide = ck.size();
               return floats(t, cn.size() * wide, [&](size_t j) { return from->data[static_cast<size_t>(cn[j / wide] + ck[j % wide])].f; });
             });
+            nodes_.back().t = bp.t = y.t;
+            nodes_.back().bits = bits;
           } else {
             bp = part(b, last - 1, k0, kk);   // (columns are split for weights only)
           }

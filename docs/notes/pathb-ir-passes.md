@@ -470,7 +470,9 @@ slower than with nvcc's kernels. These steps run for device modules only (`--dev
 - **memcpy** of a constant size is a `copy` before inlining (`memcpy_to_copy`). Its alignment is that of what the arguments point
   to before their conversion to `void *`, also through the argument's temporary (`pointer_sources`).
 - **Fields that overlap with different types** (a float read as its bits, a union) are split into unsigned pieces
-  (`split_fields`, `split_load`, `split_store`).
+  (`split_fields`, `split_load`, `split_store`). A field that a copy of a part cuts is cut at the part's edges into the widest
+  aligned pieces. It was cut into bytes, and InstantGS's blend loop put each color together from 4 of them: 68 instructions a
+  step, now 26, as nvcc.
 - **Addresses**: a pointer slot that holds one object's address (`forward_address_slots`), an address chosen by an `if`
   (`value_of_chosen_address`), an inline asm's output (`asm_outputs_to_scalars`), a copy of part of an object
   (`partial_copies_to_words`). A register whose value changes after the choice is left alone.

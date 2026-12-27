@@ -39,10 +39,24 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 - Chains of transposes and reshapes are one of each at most, and operations nothing uses are not written. This saves no time (Apple's
   compiler does it too), but it avoids a bug, below.
 - Weights are blobs in `weights/weight.bin`, in Float16.
+- **Weights in fewer bits** (`CoreMLOptions::weight_bits`): the weights of a `matmul` in 8 bits, or in 4 with `ane`, with a scale for each
+  column of the product (of each part, if the sum is split). The hardware expands them as it reads them, so a product that waits for its
+  weights is faster; which sizes are slow depends on the size as stored, so the split does too. The rounding costs accuracy: on random
+  weights an rms error of 0.9% of the result in 8 bits and 15% in 4. Use 4 only for weights that were trained or chosen for it. Scales
+  for blocks of a column (128 weights) are refused by the ANE's compiler.
 - Rendered: Float32, Int32, Bool, up to 5 dimensions. Refused with `Error`: Int8, Int64, Float64; integer division, shifts and bit
   operations; `Acosh`, `Asinh`, `Atan2`, `Expm1`, `Log1p`; Bool reductions; a graph without an input.
-- There is no convolution: a UOp graph has none (`Conv` is lowered to a matmul per kernel position), and it is not recognised back.
-  Such a graph renders, but not as the `conv` operation the ANE is built for.
+- **Convolutions and poolings are found again** (`lib/uop/nfcuop_window.hpp`). A UOp graph has none: a `Conv` is lowered to a product
+  for each kernel position and a chain of `Add`s, a `MaxPool` to a chain of `Max`es of slices. The renderer follows the index of an
+  element of such a chain down to the input and the weights, and if these are the indices of a window it writes one `conv` or
+  `max_pool`. The weights must be in `CoreMLOptions::weights`; `weight_bits` applies to them. Strides, dilations, padding, groups, one or
+  two axes, bias, and a chain that no `Conv` made but means the same all match; anything else keeps its chain, also right and slower.
+  A sum pooling is a `conv` with ones. `CoreMLProgram::windows` counts them; `NFCUOP_COREML_NO_CONV=1` turns this off.
+  - The ANE takes kernels of up to 15 columns and 31 rows, from the first place to the last. Larger ones are a sum of several. A
+    dilation beside a stride above 2 is refused: it is written as zeros in the kernel.
+  - A `max_pool` with a stride of 3 or above 4, or with a kernel above 8, is refused, and keeps its chain.
+  - Patches (kernel = stride) of 13 to 15 or more than 16 are one `matmul` with the patches as rows: a `conv` takes up to 1.8 ms where that
+    takes 0.5, or is refused.
 
 ## Results against the interpreter
 
@@ -83,9 +97,19 @@ compiler.
   54 x 112). `ANEModule` throws; Core ML moves the program to the CPU. The renderer writes the square as `v * identity(v)`, which
   compiles.
 - A `reshape` to 5 axes and one back to 4 can swap two axes. The renderer writes one reshape.
+- **The quotient of a `conv` with a stride above 2, by a constant, is wrong** for most such strides (5 and 7 always, 6 and 8 when square
+  are right). The renderer adds a column to the `conv`'s result and takes it off again, which the compiler does not see through.
+- **A `matmul` of n groups with n inner elements, whose weights are a `reshape` of a constant, is wrong** (a 1 x 1 `Conv` of 2 groups and 4
+  channels). Constants are written in the shape they are used in.
+- **The maximum of two multiples of one value is wrong for some factors**: `max(x, 2 * x)`, `max(-x, 0 * x)`, 8 of 49 pairs tried. The
+  compiler makes a leaky ReLU of it. The renderer writes `select(less(p, q), q, p)`.
 - `log(x + 1)` is 0 from x = 32767 on, though `log(x)` is right. `Log1p` below does not use it there.
 
-### A bug of Core ML's CPU code (macOS 26.5, M4)
+### Bugs of Core ML's CPU code (macOS 26.5, M4)
+
+**An output that is a `reshape` can end the process**: `(x * 2).reshape(2, 2, 84)` of a 1 x 4 x 6 x 14 input traps in `libBNNS`. And
+**a `conv` of an input that is reshaped first can read other elements**. Both when the last axis is no multiple of the row alignment. The
+renderer multiplies by 1 between the two, and writes convolutions along one axis with three axes, not four with a 1.
 
 **A Float16 maximum or minimum along the last axis is taken over part of the row only**, in the rows after the last multiple of 32,
 when the row has a multiple of 32 elements, 256 or more, and the program has a `matmul` and a `reshape`. (Several last axes reduced
@@ -122,6 +146,9 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
   `localModelPath`, without which the compiler only answers `InvalidMILProgram`; compile, load; one IOSurface per input and output,
   laid out as `modelAttributes` says (rows are padded); `_ANERequest`; evaluate. The sequence is from the reverse engineering in
   [maderix/ANE](https://github.com/maderix/ANE).
+- **State stays on the ANE**: `build(program, {{"cache", 1}})` says that output 1 is the input `cache` of the next run. The program has two
+  requests with the two buffers exchanged, and `run` takes them in turn; nothing is copied. `read` and `write` give and set the value.
+- `run_raw` takes and gives `float` buffers, without the `Array`s; a null input keeps its value, a null output is not read.
 - Multi-input programs work. 150 modules built in one process work too.
 
 | `x @ w`, w constant | `ANEModule`, `ane` | Core ML | without the split: `ANEModule` | Core ML |
@@ -137,8 +164,22 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
 (Evaluation only; Core ML's time includes its handling of the arrays.)
 
 Tried, and not faster on an M4: a 1 x 1 `conv` instead of the `matmul` (in 5 layouts), splitting by rows, more parts than two, and
-`transpose_y`. Not done: Int8 weights, which take another 40% off the products that wait for their weights (4096 x 4096: 0.61 to
-0.37 ms), with an error of 1% on random weights.
+`transpose_y`.
+
+`ANEModule`, by `weight_bits`:
+
+| `x @ w` | 16 | 8 | 4 |
+| --- | --- | --- | --- |
+| 1 x 2048 x 4096 | 0.34 ms | 0.22 ms | 0.14 ms |
+| 1 x 4096 x 4096 | 0.57 ms | 0.35 ms | 0.22 ms |
+| 128 x 4096 x 4096 | 0.63 ms | 0.38 ms | 0.36 ms |
+
+A whole run with a state of 2048 x 2048 takes 0.59 ms, and 1.03 ms if the state goes to the host and back.
+
+**A run costs 0.08 ms at least**, however small the program. No other way into the framework is faster: `_ANEClient`'s
+`evaluateWithModel:` and `doEvaluateDirectWithModel:`, buffers mapped before (`mapIOSurfacesWithRequest:`), and any QoS class take the
+same; requests from 2 or 4 threads take longer. `beginRealTimeTask`, for `evaluateRealTimeWithModel:`, answers no. So
+small work belongs in one program, or on the CPU, where Core ML puts it (0.03 ms for 1 x 1024 x 1024).
 
 ## Measured (Apple M4, macOS 26.5)
 
@@ -149,3 +190,13 @@ Tried, and not faster on an M4: a 1 x 1 `conv` instead of the `matmul` (in 5 lay
 | 512 | 0.20 ms | 0.10 ms | 0.16 ms |
 | 1024 | 0.72 ms | 1.54 ms | 0.34 ms |
 | 2048 | 6.78 ms | 5.99 ms | 1.61 ms (10.7 TFLOPS) |
+
+Convolutions and poolings, `ANEModule`, a run, against the chain of products they were before (0.07 ms is what any run takes):
+
+| | chain | now |
+| --- | --- | --- |
+| 3 x 3, 64 to 64 channels, 56 x 56 | 0.23 ms | 0.08 ms (2.9 TFLOPS) |
+| 7 x 7, stride 2, 3 to 64 channels, 224 x 224 | 4.57 ms | 0.08 ms (2.9 TFLOPS) |
+| 3 x 3 depthwise, 256 channels, 28 x 28 | 0.28 ms | 0.07 ms |
+| patches of 16 x 16, 3 to 768 channels, 224 x 224 | 2.75 ms | 0.21 ms |
+| patches of 14 x 14, 3 to 768 channels, 224 x 224 | 2.76 ms | 0.5 ms |

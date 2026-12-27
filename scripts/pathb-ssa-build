@@ -75,7 +75,7 @@ TOKEN_RE = /\(|\)|"(?:\\.|[^"\\])*"|[$@&]"(?:\\.|[^"\\])*"|[^\s()"]+/
 
 def normalise_const!(x)
   type, val = x[1], x[2]
-  if float_type?(type) || type == "std::float16_t"
+  if float_type?(type) || type == "std::float16_t" || type == "std::bfloat16_t"
     x[2] = "1e999" if val == "+Infinity"
     x[2] = "-1e999" if val == "-Infinity"
   elsif hex_literal?(val) && INT_TYPES.key?(type)
@@ -1216,6 +1216,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--optsize" then $qbe_flags << "-z"
   when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true
   when "--data-sections" then $data_sections = true

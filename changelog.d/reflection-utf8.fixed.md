@@ -1,0 +1,1 @@
+- `std::meta::identifier_of`, `u8identifier_of` and `display_string_of` give the characters of a name outside ASCII in UTF-8, not as `\u00f6`, and `data_member_spec` takes such a name (magic_enum).

@@ -1,0 +1,1 @@
+- `nfcxx` and `nfcc` honour `-w`, and give no warning about a `#pragma GCC` they do not know (as GCC does by default).

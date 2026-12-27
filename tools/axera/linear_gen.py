@@ -481,12 +481,139 @@ def copy_queue(e: int, p: Plan) -> list[tuple]:
     return q.pad()
 
 
+def load_requant(
+    q: Queue, at: int, size: int, rows: int, whole: bool, four: bool = False, pieces=1
+) -> None:
+    """Load a requantization block of ``size`` bytes; ``rows``: 72-byte blocks of a
+    weight row, ``whole``: for 32 outputs, else 16. ``four``: of 4-bit weights, 32
+    outputs in the place of 16. ``pieces`` of ``size`` bytes, each 64 after the last."""
+    q.unit(
+        0x10000,
+        {0x240: size - 1, 0x250: 0, 0x260: at} | _zero(0x270, 0x2F0)
+        | ({0x270: 64, 0x2B0: pieces - 1} if pieces > 1 else {}),
+        a8=(0x250,),
+    )
+    mode = 0x40010 if four else 0x40018
+    q.unit(0x2, {0x350: whole << 8 | (rows - 1), 0x360: 0, 0x370: mode})
+    q.write(0x230, 0x10002)
+    q.launch(0x2000000)
+
+
+def stage_weights(
+    q: Queue, at: int, size: int, rows: int, whole: bool, B: int, four: bool = False
+) -> None:
+    """Set up the load of ``size`` bytes of weight rows; the caller launches it."""
+    q.unit(
+        0x10000,
+        {0x240: size - 1, 0x250: 0, 0x260: at} | _zero(0x270, 0x2F0),
+        a8=(0x250,),
+    )
+    mode = 0x40054 if four else 0x4005B if B == 1 else 0x4005C
+    q.unit(0x2, {0x350: whole << 4 | (rows - 1), 0x360: 0, 0x370: mode})
+
+
+def stage_compute(
+    q: Queue, kind: str, x: int, stride: int, ks: int, R: int, outs: int, B: int,
+    zp_x: int, sums: int, y: int, y_width: int, y_stride: int, four: bool = False,
+    packed: bool = True,
+) -> None:  # fmt: skip
+    """Set up the product of ``R`` rows of ``ks`` inputs (``stride`` bytes apart) and the
+    loaded weights; the caller launches it. ``kind``: the only segment (F), the first
+    (A), a middle (M) or the last (B). ``y_width``: outputs stored, of ``outs``.
+    ``four``: 4-bit weights and 16-bit inputs, 32 outputs. The engine computes 32 at
+    once but stores 64 bytes, so jobs that store sums (A, M) compute 2 x 32, of which
+    the first 16 of each are stored. They read 2 x 32 as well, so sums lie 16 of 32
+    apart, but for the last job, which reads 32 (``packed``)."""
+    if four and (B, outs) != (2, 32):
+        raise ValueError("4-bit weights need 16-bit inputs and 32 outputs")
+    # bytes of the sums of a row that are read
+    apart = 256 if four and kind == "M" else 4 * outs
+    block, half, more = 72 // B, 36 // B, R - 1
+    rows = -(-ks // block)  # 72-byte blocks of a weight row
+    full = (ks % block) // half if ks % block else 2  # whole halves of the last
+    partial = kind in "AM"
+    # 32 outputs of 4-bit weights are as many bytes as 16 of 8-bit ones
+    whole = outs == 32 and (partial or not four)
+    # one bit is set when the outputs of all rows are not a multiple of 64
+    # bytes; wrong, the card stops the run
+    mode_4 = 0x03185 if partial else 0x0F185
+    if B == 2:
+        mode_4 = 0x02205 if four else 0x03205
+    if not partial and B * outs * R % 64:
+        mode_4 |= 0x40000
+    q.unit(0x4, {0x390: mode_4 | (rows - 1 + 32 * whole) << 19})
+    if kind in "FA":
+        flat = kind == "F" and stride in (0, B * ks)  # rows without gaps
+        q.unit(
+            0x8000,
+            {
+                0xCC0: 0x1FF00,
+                0xCD0: B * (ks * R if flat else ks) - 1,
+                0xCE0: 0,
+                0xCF0: x,
+            }
+            | _zero(0xD00, 0xD80)
+            | ({} if flat else {0xD00: stride, 0xD40: more}),
+            a8=(0xCE0,),
+        )
+    else:
+        q.unit(
+            0xC000,
+            {0xBA0: 0xFE80, 0xBB0: B * ks - 1, 0xBC0: 0, 0xBD0: x}
+            | _zero(0xBE0, 0xC60)
+            | {0xBE0: stride, 0xC20: more}
+            | {
+                0xCC0: 0x101FE80,
+                0xCD0: apart - 1,
+                0xCE0: 0,
+                0xCF0: sums,
+                0xD00: apart if more else 0,
+                0xD40: more,
+                0xF40: 0,
+                0xF50: 0,
+            },
+            a8=(0xBC0, 0xCE0),
+        )
+    mode = {"F": 0, "A": 0x1000000, "M": 0x9000000, "B": 0x8000000}[kind]
+    if B == 2:
+        mode = {"F": 0x3000000, "A": 0x6000000, "M": 0x6010000, "B": 0x3010000}[kind]
+    q.unit(
+        0x1,
+        {
+            0x380: (1 + whole) * rows * R - 1,
+            0x3A0: 0x11000000 | (0 if kind in "FA" else more),
+            0x3B0: (rows - 1 + 272 * whole) << 17 | (rows - 1) << 12 | more,
+            0x3C0: whole << 24 | more,
+            0x3D0: mode | zp_x,
+            0x3E0: outs * R if partial else B * outs // 4,
+            0x3F0: 0 if kind in "FA" else apart,
+            0x400: (B * ks // 32 * R - 1) * 0x10001,
+            0x410: 0x200000,
+            0x420: (2 * full + 1) << 24 | (rows - 1) << 12 | more,
+            0x430: (B * ks // 4) * 0x100001,
+            0x440: (1 << B * (ks % half)) - 1,
+            0x470: 0,
+            0x480: 0x80 if kind in "FA" else 0x40,
+            0x4D0: 0x76543210,
+        },
+    )
+    if partial:
+        out = {0x1040: 4 * outs * R - 1, 0x1050: 0, 0x1060: sums}
+    else:
+        out = {0x1040: B * y_width - 1, 0x1050: 0, 0x1060: y}
+    out |= _zero(0x1070, 0x10F0)
+    if more and not partial:
+        out |= {0x1070: y_stride, 0x10B0: more}
+    if four and partial and not packed:
+        out |= {0x1040: 63, 0x1070: 128, 0x10B0: 2 * R - 1}
+    q.unit(0x100000, out, a8=(0x1050,))
+
+
 def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
     """Matrix engine ``e``. ``slot_table``: the order of queue 0's final waits,
     one per other engine (per-build noise in native builds; any order is
     accepted)."""
     n, R, B = p.n, p.R, p.B
-    more = R - 1
     stride = 0 if R == 1 else B * p.K  # of the rows of x
     chunks = p.work[e]
     q = Queue(0)
@@ -516,22 +643,13 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
         ready = wait(c, place * S + sg + 1)
         ks = p.seg_in[sg]
         rows = -(-ks // p.block)  # 72-byte blocks of a weight row
-        half = p.block // 2
-        full = (ks % p.block) // half if ks % p.block else 2  # whole halves of the last
         dst, ln = p.dst[(chunk, sg)], p.part(chunk, sg)[1]
         outs = p.outs(chunk)
         whole, rq = outs == 32, 8 * outs  # rq: bytes of the requantization block
         kind = "F" if S == 1 else "A" if sg == 0 else "B" if sg == S - 1 else "M"
         q.raw(A2, 0, ready)
         # the requantization block of this part of the chunk (its end)
-        q.unit(
-            0x10000,
-            {0x240: rq - 1, 0x250: 0, 0x260: dst + ln - rq} | _zero(0x270, 0x2F0),
-            a8=(0x250,),
-        )
-        q.unit(0x2, {0x350: whole << 8 | (rows - 1), 0x360: 0, 0x370: 0x40018})
-        q.write(0x230, 0x10002)
-        q.launch(0x2000000)
+        load_requant(q, dst + ln - rq, rq, rows, whole)
         if job == 0:
             q.raw(A2, 0, ready)
         if S == 1:
@@ -540,19 +658,7 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
             if d > 0:
                 q.raw(A4, 0, d)
         # its weight rows
-        q.unit(
-            0x10000,
-            {0x240: ln - rq - 1, 0x250: 0, 0x260: dst} | _zero(0x270, 0x2F0),
-            a8=(0x250,),
-        )
-        q.unit(
-            0x2,
-            {
-                0x350: whole << 4 | (rows - 1),
-                0x360: 0,
-                0x370: 0x4005B if B == 1 else 0x4005C,
-            },
-        )
+        stage_weights(q, dst, ln - rq, rows, whole, B)
         if pending:
             q.write(0x230, 0x11FF03)
             q.launch(0x3000000)  # this load and the compute staged before it
@@ -566,88 +672,10 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
                 if j < len(p.x_jobs):
                     q.raw(A2, 0, wait(m, p.main_signals(j)[1]))
         # stage the compute of this part
-        partial = kind in "AM"
-        # one bit is set when the outputs of all rows are not a multiple of 64
-        # bytes; wrong, the card stops the run
-        mode_4 = 0x03185 if partial else 0x0F185
-        if B == 2:
-            mode_4 = 0x03205
-        if not partial and B * outs * R % 64:
-            mode_4 |= 0x40000
-        q.unit(0x4, {0x390: mode_4 | (rows - 1 + 32 * whole) << 19})
-        if kind in "FA":
-            q.unit(
-                0x8000,
-                {
-                    0xCC0: 0x1FF00,
-                    0xCD0: B * (ks if partial else ks * R) - 1,
-                    0xCE0: 0,
-                    0xCF0: p.x,
-                }
-                | _zero(0xD00, 0xD80)
-                | ({0xD00: stride, 0xD40: more} if partial else {}),
-                a8=(0xCE0,),
-            )
-        else:
-            q.unit(
-                0xC000,
-                {
-                    0xBA0: 0xFE80,
-                    0xBB0: B * ks - 1,
-                    0xBC0: 0,
-                    0xBD0: p.x + B * p.seg_x[sg],
-                }
-                | _zero(0xBE0, 0xC60)
-                | {0xBE0: stride, 0xC20: more}
-                | {
-                    0xCC0: 0x101FE80,
-                    0xCD0: 4 * outs - 1,
-                    0xCE0: 0,
-                    0xCF0: p.acc[chunk],
-                    0xD00: 4 * outs if more else 0,
-                    0xD40: more,
-                    0xF40: 0,
-                    0xF50: 0,
-                },
-                a8=(0xBC0, 0xCE0),
-            )
-        mode = {"F": 0, "A": 0x1000000, "M": 0x9000000, "B": 0x8000000}[kind]
-        if B == 2:
-            mode = {"F": 0x3000000, "A": 0x6000000, "M": 0x6010000, "B": 0x3010000}[
-                kind
-            ]
-        q.unit(
-            0x1,
-            {
-                0x380: (1 + whole) * rows * R - 1,
-                0x3A0: 0x11000000 | (0 if kind in "FA" else more),
-                0x3B0: (rows - 1 + 272 * whole) << 17 | (rows - 1) << 12 | more,
-                0x3C0: whole << 24 | more,
-                0x3D0: mode | zp_x,
-                0x3E0: outs * R if partial else B * outs // 4,
-                0x3F0: 0 if kind in "FA" else 4 * outs,
-                0x400: (B * ks // 32 * R - 1) * 0x10001,
-                0x410: 0x200000,
-                0x420: (2 * full + 1) << 24 | (rows - 1) << 12 | more,
-                0x430: (B * ks // 4) * 0x100001,
-                0x440: (1 << B * (ks % half)) - 1,
-                0x470: 0,
-                0x480: 0x80 if kind in "FA" else 0x40,
-                0x4D0: 0x76543210,
-            },
-        )
-        if partial:
-            out = {0x1040: 4 * outs * R - 1, 0x1050: 0, 0x1060: p.acc[chunk]}
-        else:
-            out = {
-                0x1040: B * min(32, n - 32 * chunk) - 1,
-                0x1050: 0,
-                0x1060: p.y + B * 32 * chunk,
-            }
-        out |= _zero(0x1070, 0x10F0)
-        if not partial and more:
-            out |= {0x1070: B * p.N, 0x10B0: more}
-        q.unit(0x100000, out, a8=(0x1050,))
+        stage_compute(
+            q, kind, p.x + B * p.seg_x[sg], stride, ks, R, outs, B, zp_x,
+            p.acc.get(chunk, 0), p.y + B * 32 * chunk, min(32, n - 32 * chunk), B * p.N,
+        )  # fmt: skip
         if kind == "A" and R == 1 and B == 1:
             q.write(0x230, 0x108001)
             q.launch(0x1000000)

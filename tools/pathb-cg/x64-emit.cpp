@@ -1033,7 +1033,7 @@ struct X64Emit : Emit {
       MBlk &b = f.blk[k];
       int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
       if (reached[k]) {
-        if (b.loop == k && !m.opt.code16) {
+        if (b.loop == k && !m.opt.code16 && !m.opt.optsize) {
           // (to the next line only from where it would cross into it)
           if (int z = ia32 ? 0 : tight(q); z > 16) t(".p2align 6,,"), n(z - 1), nl();
           t(".p2align 4\n");

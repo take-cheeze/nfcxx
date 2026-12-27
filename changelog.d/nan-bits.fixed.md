@@ -1,0 +1,1 @@
+- `std::numeric_limits<T>::signaling_NaN()`, `__builtin_nans` and the payload of `__builtin_nan("0x55")` have their bits: every NaN constant was the plain quiet one.

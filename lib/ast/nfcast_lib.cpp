@@ -50,7 +50,7 @@ std::int64_t check_int(State& S, Args a, int i, const char* fname) {
     if (to_number(v, &n)) {
       if (n.t == T_INT) return n.i;
       std::int64_t r;
-      if (float_to_integer(n.d, &r)) return r;
+      if (float_to_integer(n.d, &r) || (S.lua51 && float_to_integer(std::trunc(n.d), &r))) return r;
       S.arg_error(i, fname, "number has no integer representation");
     }
   }
@@ -76,7 +76,7 @@ String* check_str(State& S, Args a, int i, const char* fname) {
     Value& v = a.v[i - 1];
     if (v.t == T_STR) return v.s();
     if (v.is_number()) {
-      v = Value::str(S.str(number_to_string(v)));
+      v = Value::str(S.str(number_to_string(v, S.lua51)));
       return v.s();
     }
   }
@@ -149,6 +149,8 @@ void b_tonumber(State& S, Args a, Rets& r, Native&) {
     Value out;
     if (a.v[0].is_number()) {
       r.push(a.v[0]);
+    } else if (a.v[0].t == T_STR && S.lua51 && string_to_number(a.v[0].s()->view(), &out)) {
+      r.push(Value::number(out.t == T_INT ? static_cast<double>(out.i) : out.d));
     } else if (a.v[0].t == T_STR && (count_bytes(a.v[0].s()->len, 0), true) && string_to_number(a.v[0].s()->view(), &out)) {
       r.push(out);
     } else {
@@ -968,7 +970,9 @@ void add_s(MatchState* ms, std::string& b, const char* s, const char* e, String*
     } else if (std::isdigit(uchar(p[i]))) {
       Value v = get_one_capture(ms, p[i] - '1', s, e);
       if (v.t == T_STR) b.append(v.s()->data(), v.s()->len);
-      else b += number_to_string(v);
+      else b += number_to_string(v, ms->S->lua51);
+    } else if (ms->S->lua51) {
+      b.push_back(p[i]);
     } else {
       ms->S->rt_error("invalid use of '%' in replacement string");
     }
@@ -985,7 +989,7 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
   Value repl = a[2];
   if (!(repl.t == T_STR || repl.is_number() || repl.t == T_TAB || repl.t == T_FUN)) type_err(S, a, 3, "gsub", "string/function/table");
   if (repl.is_number()) {
-    a.v[2] = Value::str(S.str(number_to_string(repl)));
+    a.v[2] = Value::str(S.str(number_to_string(repl, S.lua51)));
     repl = a.v[2];
   }
   std::int64_t max_s = opt_int(S, a, 4, "gsub", static_cast<std::int64_t>(srcl) + 1);
@@ -1025,7 +1029,7 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
         } else if (result.t == T_STR) {
           b.append(result.s()->data(), result.s()->len);
         } else if (result.is_number()) {
-          b += number_to_string(result);
+          b += number_to_string(result, S.lua51);
         } else {
           S.rt_error(std::string("invalid replacement value (a ") + State::type_name(result) + ")");
         }
@@ -1246,6 +1250,11 @@ void t_insert(State& S, Args a, Rets&, Native&) {
     case 2: pos = e; break;
     case 3: {
       pos = check_int(S, a, 2, "insert");
+      if (S.lua51 && pos > e) e = pos;
+      if (S.lua51 && pos < 1) {  // no error there, and the items from POS on move up
+        for (std::int64_t i = e; i > pos; --i) seti(S, a.v[0], i, geti(S, a.v[0], i - 1));
+        break;
+      }
       if (static_cast<std::uint64_t>(pos) - 1u >= static_cast<std::uint64_t>(e)) S.arg_error(2, "insert", "position out of bounds");
       for (std::int64_t i = e; i > pos; --i) seti(S, a.v[0], i, geti(S, a.v[0], i - 1));
       break;
@@ -1258,6 +1267,7 @@ void t_insert(State& S, Args a, Rets&, Native&) {
 void t_remove(State& S, Args a, Rets& r, Native&) {
   std::int64_t size = len_of(S, a, 1, "remove");
   std::int64_t pos = opt_int(S, a, 2, "remove", size);
+  if (S.lua51 && (pos < 1 || pos > size)) return;
   if (a.n >= 2 && pos != size && static_cast<std::uint64_t>(pos) - 1u > static_cast<std::uint64_t>(size))
     S.arg_error(2, "remove", "position out of bounds");
   Value res = geti(S, a.v[0], pos);
@@ -1275,7 +1285,7 @@ void t_concat(State& S, Args a, Rets& r, Native&) {
   for (; i <= j; ++i) {
     Value v = geti(S, a.v[0], i);
     if (v.t == T_STR) b.append(v.s()->data(), v.s()->len);
-    else if (v.is_number()) b += number_to_string(v);
+    else if (v.is_number()) b += number_to_string(v, S.lua51);
     else S.rt_error(std::string("invalid value (") + State::type_name(v) + ") at index " + std::to_string(i) + " in table for 'concat'");
     if (i != j) b += sep;
   }
@@ -1382,9 +1392,9 @@ void t_sort(State& S, Args a, Rets&, Native&) {
 // ==================================================================================================================
 // math library
 // ==================================================================================================================
-void push_numint(Rets& r, double d) {
+void push_numint(State& S, Rets& r, double d) {
   std::int64_t n;
-  if (float_to_integer(d, &n)) r.push(Value::integer(n));
+  if (!S.lua51 && float_to_integer(d, &n)) r.push(Value::integer(n));
   else r.push(Value::number(d));
 }
 
@@ -1393,7 +1403,7 @@ void m_floor(State& S, Args a, Rets& r, Native&) {
     r.push(a.v[0]);
     return;
   }
-  push_numint(r, std::floor(check_num(S, a, 1, "floor")));
+  push_numint(S, r, std::floor(check_num(S, a, 1, "floor")));
 }
 
 void m_ceil(State& S, Args a, Rets& r, Native&) {
@@ -1401,7 +1411,7 @@ void m_ceil(State& S, Args a, Rets& r, Native&) {
     r.push(a.v[0]);
     return;
   }
-  push_numint(r, std::ceil(check_num(S, a, 1, "ceil")));
+  push_numint(S, r, std::ceil(check_num(S, a, 1, "ceil")));
 }
 
 void m_abs(State& S, Args a, Rets& r, Native&) {
@@ -1440,7 +1450,7 @@ void m_modf(State& S, Args a, Rets& r, Native&) {
   }
   double n = check_num(S, a, 1, "modf");
   double ip = n < 0 ? std::ceil(n) : std::floor(n);
-  push_numint(r, ip);
+  push_numint(S, r, ip);
   r.push(Value::number(n == ip ? 0.0 : n - ip));
 }
 
@@ -2097,11 +2107,112 @@ void open_ffi(State& S) {
   f->set_str(S, S.str("arch"), S.strv("x64"));
 }
 
+// ---- Lua 5.1 (State::lua51, docs/notes/ast.md, "Lua 5.1") --------------------------------------------------------------
+namespace {
+
+// loadstring(s [, name]): load, for a string.
+void b_loadstring(State& S, Args a, Rets& r, Native& self) {
+  Args two = {a.v, a.n > 2 ? 2 : a.n};
+  b_load(S, two, r, self);
+}
+
+void t_getn(State& S, Args a, Rets& r, Native&) { r.push(Value::integer(check_table(S, a, 1, "getn")->length())); }
+
+void t_maxn(State& S, Args a, Rets& r, Native&) {
+  Table* t = check_table(S, a, 1, "maxn");
+  double m = 0;
+  for (std::uint32_t i = 0; i < t->asize; ++i)
+    if (!t->arr[i].is_nil()) m = i + 1.0;
+  for (std::uint32_t i = 0; i < t->hcap; ++i) {
+    const auto& n = t->nodes[i];
+    if (n.val.is_nil() || !n.key.is_number()) continue;
+    double k = n.key.t == T_INT ? static_cast<double>(n.key.i) : n.key.d;
+    if (k > m) m = k;
+  }
+  r.push(Value::number(m));
+}
+
+void t_foreachi(State& S, Args a, Rets& r, Native&) {
+  std::int64_t n = check_table(S, a, 1, "foreachi")->length();
+  if (a.n < 2 || a.v[1].t != T_FUN) type_err(S, a, 2, "foreachi", "function");
+  for (std::int64_t i = 1; i <= n; ++i) {
+    Value args[2] = {Value::integer(i), geti(S, a.v[0], i)};
+    Rets res;
+    S.call(a.v[1], args, 2, res);
+    if (!res.first().is_nil()) {
+      r.push(res.first());
+      return;
+    }
+  }
+}
+
+void m_pow(State& S, Args a, Rets& r, Native&) {
+  double x = check_num(S, a, 1, "pow"), y = check_num(S, a, 2, "pow");
+  r.push(Value::number(std::pow(x, y)));
+}
+void m_log10(State& S, Args a, Rets& r, Native&) { r.push(Value::number(std::log10(check_num(S, a, 1, "log10")))); }
+void m_sinh(State& S, Args a, Rets& r, Native&) { r.push(Value::number(std::sinh(check_num(S, a, 1, "sinh")))); }
+void m_cosh(State& S, Args a, Rets& r, Native&) { r.push(Value::number(std::cosh(check_num(S, a, 1, "cosh")))); }
+void m_tanh(State& S, Args a, Rets& r, Native&) { r.push(Value::number(std::tanh(check_num(S, a, 1, "tanh")))); }
+void m_atan2(State& S, Args a, Rets& r, Native&) {
+  double y = check_num(S, a, 1, "atan2"), x = check_num(S, a, 2, "atan2");
+  r.push(Value::number(std::atan2(y, x)));
+}
+void m_deg(State& S, Args a, Rets& r, Native&) { r.push(Value::number(check_num(S, a, 1, "deg") / (3.14159265358979323846 / 180.0))); }
+void m_rad(State& S, Args a, Rets& r, Native&) { r.push(Value::number(check_num(S, a, 1, "rad") * (3.14159265358979323846 / 180.0))); }
+void m_ldexp(State& S, Args a, Rets& r, Native&) {
+  double x = check_num(S, a, 1, "ldexp");
+  std::int64_t e = check_int(S, a, 2, "ldexp");
+  r.push(Value::number(std::ldexp(x, static_cast<int>(e < -10000 ? -10000 : e > 10000 ? 10000 : e))));
+}
+void m_frexp(State& S, Args a, Rets& r, Native&) {
+  int e = 0;
+  r.push(Value::number(std::frexp(check_num(S, a, 1, "frexp"), &e)));
+  r.push(Value::integer(e));
+}
+
+void open_lua51(State& S) {
+  Table* g = S.globals;
+  Table* s = g->get_str(S.str("string")).tab();
+  Table* t = g->get_str(S.str("table")).tab();
+  Table* m = g->get_str(S.str("math")).tab();
+  g->set_str(S, S.str("_VERSION"), S.strv("Lua 5.1"));
+  register_function(S, g, "", "unpack", t_unpack);
+  register_function(S, g, "", "loadstring", b_loadstring);
+  register_function(S, s, "string.", "gfind", s_gmatch);
+  register_function(S, t, "table.", "getn", t_getn);
+  register_function(S, t, "table.", "maxn", t_maxn);
+  register_function(S, t, "table.", "foreachi", t_foreachi);
+  register_function(S, m, "math.", "mod", m_fmod);
+  register_function(S, m, "math.", "pow", m_pow);
+  register_function(S, m, "math.", "log10", m_log10);
+  register_function(S, m, "math.", "sinh", m_sinh);
+  register_function(S, m, "math.", "cosh", m_cosh);
+  register_function(S, m, "math.", "tanh", m_tanh);
+  register_function(S, m, "math.", "atan2", m_atan2);
+  register_function(S, m, "math.", "deg", m_deg);
+  register_function(S, m, "math.", "rad", m_rad);
+  register_function(S, m, "math.", "ldexp", m_ldexp);
+  register_function(S, m, "math.", "frexp", m_frexp);
+  // written in Lua, as `next`'s state is the loop's
+  std::string err;
+  Closure* c = S.load(
+      "local next = next "
+      "return function(t, f) for k, v in next, t do local r = f(k, v) if r ~= nil then return r end end end",
+      "foreach", &err);
+  Rets out;
+  S.call(Value::function(c), nullptr, 0, out);
+  t->set_str(S, S.str("foreach"), out.first());
+}
+
+}  // namespace
+
 void State::open_libs() {
   open_base(*this);
   open_string(*this);
   open_table(*this);
   open_math(*this);
+  if (lua51) open_lua51(*this);
   if (ext_syntax) open_luajit(*this);  // bit, table.new, table.clear (docs/notes/luajit.md)
   if (allow_ffi) open_ffi(*this);      // ffi (docs/notes/luajit.md, "ffi")
 }

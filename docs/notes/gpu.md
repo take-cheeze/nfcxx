@@ -278,6 +278,9 @@ placeholders, and each device module is registered with the runtime.
   integer instruction whose register the interval analysis above shows only ever holds one value becomes a `mov` of it
   (`fold_ranges`). A signed `tid / 2` (the emitter's `shr.s32 t, x, 31; shr.u32; add; shr.s32`) of a non-negative
   thread index loses its sign fixup, as nvcc's unsigned division has none (mul_mat_vec_q's `kbx` and `kqs`).
+  The pass also knows the low bits of a register (its value modulo a power of two, `eval_low`), where the interval is unknown: a
+  loop's counter that starts at 0 and goes by 16 is 0 modulo 16, so `(j >> 1) & 1` is 0. Between two labels it goes in the order of
+  the text, as the copies of an unrolled body write the same registers (`j + 2`, then `j + 4`).
 - **Hoisted null checks** (`NFCXX_CUDA_CHECKS` governs them; `pathb-ptx-emit --check-hoist=off` keeps each in its loop;
   on by default): a null check in a loop's body of a pointer whose null root (a kernel pointer parameter, or a pointer
   field of a byval parameter read at the function's top level) cannot change, reached on every trip before the body can

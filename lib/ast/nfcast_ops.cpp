@@ -383,9 +383,9 @@ Value len_slow(State& S, const Value& v, Node* where) {
 
 static inline bool str_or_num(const Value& v) { return v.t == T_STR || v.is_number(); }
 
-static void append_piece(std::string& out, const Value& v) {
+static void append_piece(State& S, std::string& out, const Value& v) {
   if (v.t == T_STR) out.append(v.s()->data(), v.s()->len);
-  else out += number_to_string(v);
+  else out += number_to_string(v, S.lua51);
 }
 
 Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
@@ -398,7 +398,7 @@ Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
     }
   if (all) {
     std::string buf;
-    for (int i = 0; i < n; ++i) append_piece(buf, vals[i]);
+    for (int i = 0; i < n; ++i) append_piece(S, buf, vals[i]);
     count_bytes(buf.size(), buf.size());
     return S.strv(buf);
   }
@@ -407,8 +407,8 @@ Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
     Value a = vals[i], b = vals[i + 1];
     if (str_or_num(a) && str_or_num(b)) {
       std::string buf;
-      append_piece(buf, a);
-      append_piece(buf, b);
+      append_piece(S, buf, a);
+      append_piece(S, buf, b);
       count_bytes(buf.size(), buf.size());
       vals[i] = S.strv(buf);
       continue;

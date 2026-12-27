@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 constexpr int N = 1024;
@@ -14,6 +15,16 @@ __global__ void sums(const float *a, const double *d, float *f, double *g, float
   const __half x = __float2half(a[2 * N + i]);
   h[i] = __half2float(__hsub(__hmul(x, x), __float2half(a[3 * N + i])));
 }
+
+// Destroyed after the device is gone (the runtime ends it when the program ends, before what was there at the first kernel): a call
+// is refused then. Status 3 when it is not
+struct Late {
+  void *p = nullptr;
+  ~Late() {
+    void *q = nullptr;
+    if (p && (cudaFree(p) == cudaSuccess || cudaMalloc(&q, 16) == cudaSuccess)) { std::puts("FAIL a call after the end"); std::fflush(stdout); std::_Exit(3); }
+  }
+} late;
 
 int main() {
   int n = 0;
@@ -33,6 +44,7 @@ int main() {
   }
   float *da, *df, *dh;
   double *dd, *dg;
+  cudaMalloc(&late.p, 16);
   cudaMalloc(&da, 4 * N * 4); cudaMalloc(&df, N * 4); cudaMalloc(&dh, N * 4); cudaMalloc(&dd, 2 * N * 8); cudaMalloc(&dg, N * 8);
   cudaMemcpy(da, a.data(), 4 * N * 4, cudaMemcpyHostToDevice);
   cudaMemcpy(dd, d.data(), 2 * N * 8, cudaMemcpyHostToDevice);

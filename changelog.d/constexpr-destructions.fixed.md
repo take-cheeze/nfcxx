@@ -1,0 +1,1 @@
+- The front end crashed on a long `static const` table of structures with `std::string` members in C++20 (flatbuffers).

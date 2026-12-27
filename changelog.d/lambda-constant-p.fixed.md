@@ -1,0 +1,1 @@
+- A lambda in the operand of `__builtin_constant_p` is accepted before C++20, as GCC does (`CHECK` of Catch2 has one).

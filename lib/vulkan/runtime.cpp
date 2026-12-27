@@ -8,6 +8,7 @@
 //   NFCXX_VK_DEVICE=N or NAME   the device by its index or a part of its name (default: the first one that can run the kernels)
 //   NFCXX_VK_PROFILE=1          the time of each kernel on the device, printed at the end
 //   NFCXX_VK_VALIDATE=1         the validation layer
+//   NFCXX_VK_DOT2=0             no VK_VALVE_shader_mixed_float_dot_product
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -76,6 +77,7 @@ struct nfcxx_vk_kernel {
   std::map<std::vector<uint32_t>, VkPipeline> pipelines;
   double ms = 0;
   uint64_t runs = 0;
+  bool subgroups = false;   // it has warp operations
 };
 struct nfcxx_vk_stream { int unused; };
 struct nfcxx_vk_event { uint64_t value = 0; int stamp = -1; std::chrono::steady_clock::time_point host; };
@@ -88,6 +90,8 @@ struct Launch {
   uint32_t smem = 0;
   std::vector<char> args;
 };
+
+void at_exit();
 
 struct Ctx {
   VkInstance instance = VK_NULL_HANDLE;
@@ -117,6 +121,7 @@ struct Ctx {
   uint32_t waiting = 0;
   std::condition_variable_any recording;  // `cmd` has work that is not submitted
   bool stop = false;                      // the program ends
+  bool has_warps = true;                   // subgroups of 32; false only with NFCXX_VK_ANY_SUBGROUP
   uint64_t submitted = 0;
   std::deque<std::pair<uint64_t, VkCommandBuffer>> flying;
   std::deque<std::pair<uint64_t, Buf>> dying;
@@ -135,15 +140,19 @@ struct Ctx {
   }
 
   // What GLSL cannot say. A GLSL fma may be a product and a sum, and Mesa makes it that; OpFmaKHR (VK_KHR_shader_fma) may not. A
-  // conversion to a half and back may be left out unless the conversion is decorated as an exact operation.
-  static std::vector<uint32_t> exact(const std::vector<uint32_t> &w, bool fma) {
+  // conversion to a half and back may be left out unless the conversion is decorated as an exact operation. The tensor cores' product
+  // is written with the dot product of VK_VALVE_shader_mixed_float_dot_product (AMD's v_dot2_f32_f16), and without it in floats.
+  static std::vector<uint32_t> exact(const std::vector<uint32_t> &w, bool fma, bool dot2) {
     std::vector<uint32_t> o(w.begin(), w.begin() + 5), halves;
     uint32_t half = 0;
     std::set<uint32_t> small;
+    uint32_t bound = w[3], single = 0, pair = 0;   // the types float and vec2
     for (size_t i = 5; i < w.size(); i += std::max(1u, w[i] >> 16)) {
       const uint32_t op = w[i] & 0xffff;
       if (op == 22 && w[i + 2] == 16) half = w[i + 1], small.insert(half);
       if (op == 23 && small.count(w[i + 2])) small.insert(w[i + 1]);
+      if (op == 22 && w[i + 2] == 32) single = w[i + 1];
+      if (op == 23 && w[i + 2] == single && w[i + 3] == 2) pair = w[i + 1];
       if (op == 115 && small.count(w[i + 1])) halves.push_back(w[i + 2]);
     }
     int at = 0;
@@ -161,9 +170,18 @@ struct Ctx {
         for (uint32_t id : halves) o.insert(o.end(), {3u << 16 | 71, id, 42});   // NoContraction
       }
       if (fma && op == 12 && n == 8 && w[i + 4] == 50) o.insert(o.end(), {6u << 16 | 4427, w[i + 1], w[i + 2], w[i + 5], w[i + 6], w[i + 7]});
+      else if (!dot2 && !pair && op == 22 && w[i + 2] == 32) o.insert(o.end(), {w[i], w[i + 1], w[i + 2], 4u << 16 | 23, pair = bound++, single, 2});
+      else if (!dot2 && op == 17 && w[i + 1] == 6912) {}   // (the extension's capability and name)
+      else if (!dot2 && op == 10 && std::strcmp(reinterpret_cast<const char *>(&w[i + 1]), "SPV_VALVE_mixed_float_dot_product") == 0) {}
+      else if (!dot2 && op == 6916) {   // OpFDot2MixAcc32VALVE type, id, a, b, c: the halves as floats, their dot product, plus c
+        const uint32_t a = bound++, b = bound++, d = bound++;
+        o.insert(o.end(), {4u << 16 | 115, pair, a, w[i + 3], 4u << 16 | 115, pair, b, w[i + 4], 5u << 16 | 148, w[i + 1], d, a, b,
+                           5u << 16 | 129, w[i + 1], w[i + 2], d, w[i + 5]});
+      }
       else o.insert(o.end(), w.begin() + static_cast<long>(i), w.begin() + static_cast<long>(i + n));
       i += n;
     }
+    o[3] = bound;
     return o;
   }
 
@@ -191,7 +209,7 @@ struct Ctx {
   };
   static constexpr const char *kExtensions[] = {"VK_EXT_shader_atomic_float", "VK_KHR_workgroup_memory_explicit_layout",
                                                 "VK_KHR_shader_maximal_reconvergence"};
-  bool fma = false;
+  bool fma = false, dot2 = false;
   static bool has(VkPhysicalDevice p, const char *name) {
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(p, nullptr, &n, nullptr);
@@ -210,8 +228,24 @@ struct Ctx {
     VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v13, {}};
     vkGetPhysicalDeviceProperties2(p, &p2);
-    return v13.minSubgroupSize <= 32 && v13.maxSubgroupSize >= 32 && (v13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-           pr.limits.maxPushConstantsSize >= 256;
+    return (warps(v13) || any_subgroup()) && pr.limits.maxPushConstantsSize >= 256;
+  }
+  static bool warps(const VkPhysicalDeviceVulkan13Properties &p) {
+    return p.minSubgroupSize <= 32 && p.maxSubgroupSize >= 32 && (p.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  }
+  // NFCXX_VK_ANY_SUBGROUP=1 takes a device without subgroups of 32 too (Mesa's CPU device), for kernels that have no warp operations
+  static bool any_subgroup() {
+    const char *v = std::getenv("NFCXX_VK_ANY_SUBGROUP");
+    return v && *v == '1';
+  }
+  // Whether a shader has operations of a subgroup, or reads one of its built-in variables
+  static bool uses_subgroups(const std::vector<uint32_t> &w) {
+    for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) {
+      const uint32_t op = w[i] & 0xffffu;
+      if (op >= 333 && op <= 366) return true;   // OpGroupNonUniformElect to OpGroupNonUniformQuadSwap
+      if (op == 71 && (w[i] >> 16) == 4 && w[i + 2] == 11 && ((w[i + 3] >= 36 && w[i + 3] <= 41) || (w[i + 3] >= 4416 && w[i + 3] <= 4420))) return true;
+    }
+    return false;
   }
 
   bool init() {
@@ -240,6 +274,10 @@ struct Ctx {
       return false;
     }
     vkGetPhysicalDeviceProperties(phys, &props);
+    VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v13, {}};
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    has_warps = warps(v13);
     vkGetPhysicalDeviceMemoryProperties(phys, &mem);
     max_shared = props.limits.maxComputeSharedMemorySize;
     max_groups = props.limits.maxComputeWorkGroupCount[0];
@@ -264,6 +302,15 @@ struct Ctx {
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &qc;
     std::vector<const char *> ext(std::begin(kExtensions), std::end(kExtensions));
+    // (VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE, newer than most headers)
+    struct { VkStructureType sType; void *pNext; VkBool32 half, half_to_half, bf16, fp8; } df{static_cast<VkStructureType>(1000673000), nullptr, 0, 0, 0, 0};
+    const char *use = std::getenv("NFCXX_VK_DOT2");
+    if (has(phys, "VK_VALVE_shader_mixed_float_dot_product") && !(use && *use == '0')) {
+      VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &df, {}};
+      vkGetPhysicalDeviceFeatures2(phys, &q);
+      dot2 = df.half;
+      if (dot2) { df = {df.sType, const_cast<void *>(dc.pNext), VK_TRUE, 0, 0, 0}; dc.pNext = &df; ext.push_back("VK_VALVE_shader_mixed_float_dot_product"); }
+    }
 #ifdef VK_KHR_shader_fma
     VkPhysicalDeviceShaderFmaFeaturesKHR ff{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
     if (has(phys, "VK_KHR_shader_fma")) {
@@ -313,6 +360,9 @@ struct Ctx {
   bool create(size_t size, bool cached, Buf &b) {
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bc.size = std::max<size_t>(16, (size + 3) / 4 * 4);
+    // Mesa's CPU device goes on with a loop's body after the last lane has left, and does not mask a load from an address that all lanes
+    // share: `for (i = 0; i < n; i++) s += p[i];` reads p[n]. The page after a buffer may not be there.
+    if (!has_warps) bc.size += 4096;
     bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (vkCreateBuffer(dev, &bc, nullptr, &b.buffer) != VK_SUCCESS) return false;
     VkMemoryRequirements rq;
@@ -579,6 +629,10 @@ struct Ctx {
     auto it = k.pipelines.find(key);
     if (it != k.pipelines.end()) return it->second;
     if (key[0] == 0 || key[0] > props.limits.maxComputeWorkGroupInvocations || key[0] > props.limits.maxComputeWorkGroupSize[0] || words * 4 > max_shared) return VK_NULL_HANDLE;
+    if (!has_warps && k.subgroups) {
+      std::fprintf(stderr, "nfcxx vulkan: %s has warp operations, and the device has no subgroups of 32\n", k.name.c_str());
+      return VK_NULL_HANDLE;
+    }
     VkSpecializationMapEntry e[5];
     for (uint32_t i = 0; i < 5; i++) e[i] = {i, i * 4, 4};
     VkSpecializationInfo si{5, e, 20, key.data()};
@@ -586,8 +640,8 @@ struct Ctx {
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    ci.stage.pNext = &rs;
-    if (key[0] % 32 == 0) ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    if (has_warps) ci.stage.pNext = &rs;
+    if (has_warps && key[0] % 32 == 0) ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = k.module;
     ci.stage.pName = "main";
@@ -599,6 +653,7 @@ struct Ctx {
     ok(vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &p), ("the pipeline of " + k.name).c_str());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     compile_ms += ms;
+    std::atexit(at_exit);
     if ((trace || watch || profile) && ms > 100) std::fprintf(stderr, "nfcxx vulkan: %.0f ms to compile %s\n", ms, k.name.c_str());
     return k.pipelines[key] = p;
   }
@@ -680,23 +735,40 @@ void report() {
   for (auto *k : ks) std::fprintf(stderr, "%10.3f %8llu %10.2f  %s\n", k->ms, static_cast<unsigned long long>(k->runs), 1e3 * k->ms / static_cast<double>(k->runs), k->name.c_str());
 }
 
-// The context, made at the first use; never destroyed (the driver's library may be gone before a destructor would run).
+bool ended = false;   // the program ends and the device is gone: every call fails from here on
+std::thread &submitting() { static auto *t = new std::thread; return *t; }
+
+// The context, made at the first use, and ended by at_exit.
 Ctx *ctx() {
   static Ctx *c = [] {
     Ctx *x = new Ctx;
     if (!x->init()) return static_cast<Ctx *>(nullptr);
-    static std::thread t;   // ended before the driver's library is
-    t = std::thread([x] { x->submitter(); });
-    std::atexit([] {
-      Ctx *k = ctx();
-      { Lock g(g_lock); k->stop = true; }
-      k->recording.notify_all();
-      t.join();
-    });
-    if (x->profile) std::atexit([] { Lock g(g_lock); if (Ctx *k = ctx()) { k->sync(); report(); } });
+    submitting() = std::thread([x] { x->submitter(); });
+    std::atexit(at_exit);
     return x;
   }();
-  return c;
+  return ended ? nullptr : c;
+}
+
+// NVIDIA's driver goes on compiling in threads of its own, with a library that it loads at the first pipeline. When the program
+// ends, that library's destructors run before the exit functions registered until then, and the threads read what they freed. So
+// this is registered again after each pipeline: the first to run ends the threads with the device.
+void at_exit() {
+  Ctx *k = ctx();
+  if (!k) return;
+  { Lock g(g_lock); k->stop = true; }
+  k->recording.notify_all();
+  submitting().join();
+  Lock g(g_lock);
+  k->sync();
+  if (k->profile) report();
+  for (nfcxx_vk_library *l : libraries())
+    for (auto &kernel : l->kernels) {
+      for (auto &p : kernel.second->pipelines) vkDestroyPipeline(k->dev, p.second, nullptr);
+      kernel.second->pipelines.clear();
+    }
+  vkDestroyDevice(k->dev, nullptr);
+  ended = true;
 }
 
 cudaError_t pack(Launch &l, void **args) {
@@ -878,7 +950,8 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
       for (uint32_t a, b; f >> a >> colon >> b;) k->params.push_back({a, b});
       std::vector<uint32_t> words(size / 4);
       std::memcpy(words.data(), code + off, size);
-      words = Ctx::exact(words, c->fma);
+      k->subgroups = Ctx::uses_subgroups(words);
+      words = Ctx::exact(words, c->fma, c->dot2);
       VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words.size() * 4, words.data()};
       if (!c->ok(vkCreateShaderModule(c->dev, &mi, nullptr, &k->module), "vkCreateShaderModule")) return fail(cudaErrorInvalidKernelImage);
       k->lib = lib.get();

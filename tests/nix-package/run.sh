@@ -3,7 +3,8 @@
 # output, its run-time dependencies, the same output from a second build) and the packages of nix/checks.nix with their tests.
 # Needs a network the first time, and user namespaces. NFCXX_NIX_STORE: the store to use (default: the user's).
 #   NIXPKGS=DIR   a nixpkgs tree in place of the locked one
-#   CACHE=DIR     a binary cache in DIR (absolute), used and written: the front ends and the tools, with what they refer to
+#   CACHE=DIR     a binary cache in DIR (absolute), used and written: the front ends, the tools and the packages of nix/checks.nix, with what they
+#                 refer to. A package that is there was built from the same compiler, sources and nixpkgs, and its tests passed.
 #   NIX=COMMAND   another nix than "nfcxx nix" (2.18.1 and 2.34.6 pass); it uses /nix/store
 #   CHECKS="..."  the packages of nix/checks.nix to build (default: all)
 cd "$(dirname "$0")/../.."
@@ -16,7 +17,7 @@ if [ -n "${NIX:-}" ]; then N=$NIX; export NIX_CONFIG="${NIX_CONFIG:-}"$'\n''extr
 else ./nfcxx nix --version > /dev/null || exit 1; N=$root/build/nfcnix; fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) ]; }"
-else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.x86_64-linux"; fi
+else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.\${builtins.currentSystem}"; fi
 cat > "$tmp/t.nix" <<NIX
 let pkgs = $src; in {
   inherit (pkgs) nfcxx;
@@ -36,13 +37,21 @@ out=$("$N" shell --impure -f "$tmp/t.nix" prog -c x 2> "$tmp/err")
 out=$("$N" path-info -r "$tmp/prog" 2>&1)
 if grep -qE -- '-nfcxx-(0|host|edg|pathb|tools)|gcc-[0-9.]+$|-dev$' <<<"$out"; then bad "its run-time dependencies: no compiler" "$out"; else ok "its run-time dependencies: no compiler"; fi
 out=$(build prog --rebuild -o "$tmp/again") && ok "a second build gives the same" || bad "a second build gives the same" "$out"
+checked=()
 for p in ${CHECKS:-$("$N" eval --impure --raw -f "$tmp/t.nix" checks --apply 'c: toString (builtins.attrNames c)')}; do
-  out=$(build "checks.$p" -o "$tmp/$p") && ok "$p, with its tests" || bad "$p, with its tests" "$out"
+  if out=$(build "checks.$p" -o "$tmp/$p"); then
+    checked+=("checks.$p")
+    if grep -q "^building '" <<<"$out"; then ok "$p, with its tests"; else ok "$p: there already, and nothing that it is built from has changed"; fi
+  else
+    bad "$p, with its tests" "$out"
+    # what went wrong stands far from the end of a parallel build with warnings
+    "$N" log --impure -f "$tmp/t.nix" "checks.$p" 2> /dev/null | grep -aE -B6 -A6 'error:|: Error |refused|FAILED|Failed|timed out|Killed|undefined reference' | head -80 | cut -c1-400
+  fi
 done
 if [ -n "${CACHE:-}" ]; then
   rm -rf "$CACHE.new"
-  kept=$("$N" path-info --impure -f "$tmp/t.nix" stages.frontEndC stages.frontEndPathB stages.tools) &&
+  kept=$("$N" path-info --impure -f "$tmp/t.nix" stages.frontEndC stages.frontEndPathB stages.tools stages.cudaTool "${checked[@]}") &&
     out=$("$N" copy --to "file://$CACHE.new?compression=zstd" $kept 2>&1) && rm -rf "$CACHE" && mv "$CACHE.new" "$CACHE" &&
-    ok "the compiler's parts, in the cache" || bad "the compiler's parts, in the cache" "$out"
+    ok "the compiler's parts and the packages, in the cache" || bad "the compiler's parts and the packages, in the cache" "$out"
 fi
 exit $fail
