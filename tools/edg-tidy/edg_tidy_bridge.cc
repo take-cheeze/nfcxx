@@ -190,6 +190,43 @@ static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out
   return sfp == il_header.primary_source_file;
 }
 
+/* Trivial copyability from the IL.  The front end's own
+   is_trivially_copyable_type reads symbol data that is not there by the time
+   the back end runs, and crashes; the macro sends every use here. */
+static a_boolean tidy_trivially_copyable(a_type_ptr t) {
+  if (t == NULL) return TRUE;
+  t = skip_typerefs(t);
+  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union) return TRUE;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (supp == NULL) return FALSE;
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL) continue;
+    if (r->is_virtual) return FALSE;
+    if (r->compiler_generated || r->is_defaulted || r->is_deleted) continue;
+    if (r->special_kind == sfk_destructor) return FALSE;
+    const a_boolean assign = r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign;
+    if (r->special_kind != sfk_constructor && !assign) continue;
+    a_param_type_ptr p = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
+    if (p == NULL || (p->next != NULL && !p->next->has_default_arg)) continue;
+    a_type_ptr pt = skip_typerefs(p->type);
+    if (pt->kind == tk_pointer && (pt->variant.pointer.is_reference || pt->variant.pointer.is_rvalue_reference)) {
+      pt = skip_typerefs(pt->variant.pointer.type);
+    }
+    if (pt == t) return FALSE;
+  }
+  for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
+    if (bc->is_virtual || !tidy_trivially_copyable(bc->type)) return FALSE;
+  }
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_type_ptr ft = skip_typerefs(f->type);
+    if (ft->kind != tk_pointer && !tidy_trivially_copyable(ft)) return FALSE;
+  }
+  return TRUE;
+}
+
 static const char *tidy_name(a_source_correspondence *corr) {
   if (corr == NULL) return NULL;
   if (corr->name_has_been_mangled && corr->unmangled_name_or_mangled_encoding != NULL) {
@@ -296,41 +333,6 @@ static void tidy_check_local_types(a_scope_ptr scope);
 static void tidy_check_loop(a_statement_ptr s);
 static std::unordered_set<const void *> g_range_vars;
 
-/* Trivial copyability from the IL.  The front end's own
-   is_trivially_copyable_type reads symbol data that is not there by the time
-   the back end runs, and crashes; the macro sends every use here. */
-static a_boolean tidy_trivially_copyable(a_type_ptr t) {
-  t = skip_typerefs(t);
-  while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
-  if (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union) return TRUE;
-  a_class_type_supplement_ptr supp = class_type_supp(t);
-  if (supp == NULL) return FALSE;
-  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
-    if (e->entity.kind != iek_routine) continue;
-    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
-    if (r == NULL) continue;
-    if (r->is_virtual) return FALSE;
-    if (r->compiler_generated || r->is_defaulted || r->is_deleted) continue;
-    if (r->special_kind == sfk_destructor) return FALSE;
-    const a_boolean assign = r->special_kind == sfk_operator && r->variant.opname_kind == onk_assign;
-    if (r->special_kind != sfk_constructor && !assign) continue;
-    a_param_type_ptr p = skip_typerefs(r->type)->variant.routine.extra_info->param_type_list;
-    if (p == NULL || (p->next != NULL && !p->next->has_default_arg)) continue;
-    a_type_ptr pt = skip_typerefs(p->type);
-    if (pt->kind == tk_pointer && (pt->variant.pointer.is_reference || pt->variant.pointer.is_rvalue_reference)) {
-      pt = skip_typerefs(pt->variant.pointer.type);
-    }
-    if (pt == t) return FALSE;
-  }
-  for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
-    if (bc->is_virtual || !tidy_trivially_copyable(bc->type)) return FALSE;
-  }
-  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
-    a_type_ptr ft = skip_typerefs(f->type);
-    if (ft->kind != tk_pointer && !tidy_trivially_copyable(ft)) return FALSE;
-  }
-  return TRUE;
-}
 #define is_trivially_copyable_type(t) tidy_trivially_copyable(t)
 
 /* ---- Body analysis: which variables a function may modify, whom it calls ---- */
@@ -1410,7 +1412,7 @@ static void tidy_check_wave8_operation(an_expr_node_ptr expr) {
     a_type_ptr pt = w && w->type ? skip_typerefs(w->type) : NULL;
     if (pt == NULL || pt->kind != tk_pointer) continue;
     a_type_ptr obj = skip_typerefs(pt->variant.pointer.type);
-    if ((obj->kind != tk_class && obj->kind != tk_struct) || is_trivially_copyable_type(obj)) continue;
+    if ((obj->kind != tk_class && obj->kind != tk_struct) || tidy_trivially_copyable(obj)) continue;
     const char *tn = tidy_name(&obj->source_corresp);
     const a_boolean is_const =
         (f_get_type_qualifiers(pt->variant.pointer.type, TRUE) & TQ_CONST) != 0;
@@ -2088,7 +2090,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             a_type_ptr lbase = skip_typerefs(lv->type);
             if ((lq & TQ_CONST) != 0 && lbase != NULL &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
-                !is_trivially_copyable_type(lbase)) {
+                !tidy_trivially_copyable(lbase)) {
               a_line_number rline = 0;
               if (tidy_in_primary(&s->position, &rline)) {
                 const char *vname = tidy_name(&lv->source_corresp);
@@ -2338,7 +2340,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
 
     /* bugprone-unused-local-non-trivial-variable */
     if ((lvt->kind == tk_class || lvt->kind == tk_struct) &&
-        !is_trivially_copyable_type(lvt) &&
+        !tidy_trivially_copyable(lvt) &&
         !lv->source_corresp.maybe_unused &&
         !lv->used && !lv->address_taken &&
         lvname && lvname[0]) {
