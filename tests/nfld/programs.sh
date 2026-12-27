@@ -11,9 +11,12 @@ elif [ -n "${NFLD_REQUIRE_NATIVE:-}" ]; then bad "no fresh native build (bundle 
 fi
 jobs=$(nproc)
 
-# ---- tools/pathb-cg, the repository's code generator: 600 KB of C++, whose output for its own tests is compared
-mkdir cg && printf '%s\0' "$repo"/tools/pathb-cg/*.cpp |
-  (cd cg && xargs -0 -P "$jobs" -n 1 g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c) || bad "compile tools/pathb-cg"
+# ---- tools/pathb-cg, the repository's code generator, with the assembler it has in it (tools/qbe-as): 1 MB of C++, whose output for
+# its own tests is compared (the sources are those of scripts/pathb-cg.rb; both directories have a parse.cpp)
+mkdir cg && for f in "$repo"/tools/pathb-cg/*.cpp "$repo"/tools/qbe-as/*.cpp; do
+  case $f in */qbe-as/main.cpp | */qbe-as/lib.cpp) ;; *) d=${f%/*}; printf '%s\0%s\0' "$f" "cg/${d##*/}-$(basename "$f" .cpp).o" ;; esac
+done | xargs -0 -P "$jobs" -n 2 sh -c 'exec g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c "$1" -o "$2"' sh ||
+  bad "compile tools/pathb-cg"
 run_cg() { # PROGRAM: what it makes of each test
   for il in "$repo"/tests/pathb-cg/cases/*.ssa; do "$1" "$il" 2>&1; echo "exit $?"; done | sha256sum
 }
