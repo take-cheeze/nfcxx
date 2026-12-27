@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 namespace {
@@ -390,6 +391,8 @@ bool g_check_branch_facts = true;
 bool g_check_vote = true;
 bool g_range_fold = true;
 bool g_select = true;
+bool g_check_stop = true;
+bool g_mem_opt = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;
@@ -537,10 +540,25 @@ bool FnCtx::arith(const std::string &h0, const Node &x, const std::string &dest,
     std::string op = h == "fadd" ? "add" : (h == "fsub" ? "sub" : (h == "fmul" ? "mul" : "div"));
     std::string ra = reg_of(a.text, ty);
     const bool f32 = type_size(ty) == 4;
+    // x / 2^k is x * 2^-k, to the bit, when both are normal numbers
+    std::string inverse;
+    if (op == "div" && f32 && b.text.find_first_not_of("0123456789.eE+-") == std::string::npos) {
+      int e = 0;
+      const double v = std::strtod(b.text.c_str(), nullptr);
+      if (std::fabs(std::frexp(v, &e)) == 0.5 && e > -125 && e < 126) {
+        char text[24];
+        const float f = static_cast<float>(1.0 / v);
+        unsigned bits;
+        std::memcpy(&bits, &f, sizeof bits);
+        std::snprintf(text, sizeof text, "0f%08X", bits);
+        inverse = text;
+        op = "mul";
+      }
+    }
     std::string mods;
     if (op == "div") mods = g_fast_math && f32 ? ".approx.ftz" : ".rn";
     else mods = std::string(g_fmad ? "" : ".rn") + (g_fast_math && f32 ? ".ftz" : "");
-    emit(op + mods + "." + ptx_type(ty) + " " + dest + ", " + ra + ", " + b.text + ";");
+    emit(op + mods + "." + ptx_type(ty) + " " + dest + ", " + ra + ", " + (inverse.empty() ? b.text : inverse) + ";");
     return true;
   }
   if (h == "fneg") {

@@ -124,6 +124,14 @@ extern bool g_range_fold;
 // --select=off: a choice between two values is a branch. On by default: one whose arms only compute (Fn::choice) is a selp, or a min
 // or max when it chooses between the values it compares.
 extern bool g_select;
+// --check-stop=trap: a check that fails is always a trap. On by default (fault): in a function with warp-wide operations one that a
+// thread can fail alone is a store to address 0 and an exit (Fn::stop_threads).
+extern bool g_check_stop;
+// --mem-opt=off: none of the last passes of mem_opt.cpp (constant bank loads, reductions, 32-bit arithmetic, vector accesses). ALIGN is
+// each pointer register's alignment, by its pointee type.
+extern bool g_mem_opt;
+void mem_opt(std::vector<std::string> &lines, const std::vector<std::string> &prologue, const std::map<std::string, long long> &align,
+             const std::function<std::string(const std::string &)> &fresh);
 void fold_ranges(std::vector<std::string> &lines, const std::vector<std::string> &prologue, long long maxntid);
 // Fn::compile's pass for --check-prove: LINES is the body, PROLOGUE the lines before it (parameter loads), MAXNTID the
 // kernel's .maxntid (0: none, or not a kernel), KERNEL whether the function is a kernel, FRESH a new register of a class

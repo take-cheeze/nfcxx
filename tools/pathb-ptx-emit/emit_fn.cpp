@@ -1147,8 +1147,47 @@ void Fn::compile() {
   if (g_range_fold) fold_ranges(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0, kernel, [this](const std::string &c) { return fresh(c); });
   if (g_device_checks && g_check_merge) merge_check_traps();
+  if (g_device_checks && g_check_stop && g_sm_num >= 70) stop_threads();
   forward_halves();
   if (g_dead_frame) drop_dead_frame();
+  if (g_mem_opt && g_addr_space) mem_opt(lines, prologue_, ptr_align, [this](const std::string &c) { return fresh(c); });
+}
+
+// --check-stop: in a function with warp-wide operations (.sync), a check that one thread can fail alone (@P trap, P not of a vote) stops
+// the thread with a store to address 0, which faults and ends the grid, and an exit, so that the thread does nothing after it even
+// before the fault is reported. ptxas takes a warp for split after a trap that not all of it takes, wherever the trap is, and guards each
+// later shuffle and vote with a divergence test (BRA.DIV) and a second copy (WARPSYNC); after an exit it does not.
+void Fn::stop_threads() {
+  static const char *const WARP[] = {"shfl.sync", "vote.sync.ballot", "bar.warp.sync", "mma.sync"};
+  std::unordered_set<std::string> voted;
+  bool warp = false;
+  std::vector<size_t> traps;
+  for (size_t k = 0; k < lines.size(); k++) {
+    const std::string &l = lines[k];
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l.compare(i, 2, "//") == 0) continue;
+    for (const char *w : WARP) warp = warp || l.find(w, i) != std::string::npos;
+    if (l.compare(i, 19, "vote.sync.any.pred ") == 0) {
+      voted.insert(l.substr(i + 19, l.find(',', i) - i - 19));
+      warp = warp || l.find("0xffffffff;", i) != std::string::npos;
+    }
+    const size_t t = l.find(" trap;", i);
+    if (l.compare(i, 3, "@%p") == 0 && t != std::string::npos && t + 6 == l.size() && l.find(' ', i) == t) traps.push_back(k);
+  }
+  if (!warp) return;
+  std::string zero;
+  for (auto k = traps.rbegin(); k != traps.rend(); ++k) {
+    const std::string l = lines[*k];
+    const size_t i = l.find('@');
+    const std::string guard = l.substr(0, l.size() - 5);  // the indent, @P and a space
+    if (voted.count(l.substr(i + 1, l.find(' ', i) - i - 1))) continue;
+    if (zero.empty()) {
+      zero = fresh("rd");
+      prologue_.push_back("mov.u64 " + zero + ", 0;");
+    }
+    lines[*k] = guard + "st.global.u32 [" + zero + "], 0;";
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(*k) + 1, guard + "exit;");
+  }
 }
 
 void Fn::drop_dead_frame() {
@@ -2648,11 +2687,9 @@ void Fn::half2_builtin(const std::string &name, const Node &x, const std::string
       if (!(o.ty.kind == "int" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
       rs[i] = reg_of(o.text, o.ty);
     }
-    std::string p = fresh("p"), q = fresh("p"), lo = fresh("r"), hi = fresh("r");
-    emit(std::string("setp.") + cmp + ".f16x2 " + p + "|" + q + ", " + rs[0] + ", " + rs[1] + ";");
-    emit("selp.b32 " + lo + ", 65535, 0, " + p + ";");
-    emit("selp.b32 " + hi + ", -65536, 0, " + q + ";");
-    emit("or.b32 " + dest + ", " + lo + ", " + hi + ";");
+    // One instruction that writes the mask, and no predicates: two of them and two selects cost InstantGS's backward render 20 instructions a
+    // step, and there are only six predicates.
+    emit(std::string("set.") + cmp + ".u32.f16x2 " + dest + ", " + rs[0] + ", " + rs[1] + ";");
     return;
   }
   const KvOp *e = find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name);

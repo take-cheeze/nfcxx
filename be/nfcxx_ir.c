@@ -2067,7 +2067,9 @@ static void ir_fact_block_vars(a_statement_ptr blk, int d)
    the block, a case label, would skip), and (scope-end OP) where its block ends, or at a return. The facts are printed marked, as
    \006OP\002FACT\002, and ir_cl_write keeps them at the end of the function only where they are safe (see there). A jump (break,
    continue, goto) leaves the temporary open, like a lazily opened local: its scope end is the block's, so a pointer kept past
-   the jump is not reported. */
+   the jump is not reported.
+   With the borrow facts the storage of temporaries has facts of its own (ir_tmp_write), and only the end of the block is noted here,
+   for a temporary of any aggregate type, as \010OP\002(block-end "NAME")\002: ir_tmp_write keeps those of compound literals. */
 typedef struct ir_cl_frame {
   a_scope_ptr scope;
   struct ir_cl_frame *prev;
@@ -2087,6 +2089,7 @@ static int ir_cl_candidate(a_variable_ptr var)
 {
   a_type_ptr t = skip_typerefs(var->type);
   int is_array = t->kind == tk_array;
+  if (ir_borrow) return var->lowering_generated && var->source_corresp.name == NULL && ir_fact_var(var) && ir_is_aggregate(var->type);
   if (!var->lowering_generated || !ir_fact_var(var) || var->source_corresp.name != NULL || ir_is_ref_type(var->type)) return 0;
   while (t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
   if (t->kind == tk_struct || t->kind == tk_union || t->kind == tk_class) {
@@ -2102,7 +2105,7 @@ static int ir_cl_candidate(a_variable_ptr var)
 static a_scope_ptr ir_cl_enter(a_scope_ptr scope)
 {
   ir_cl_frame *f;
-  if (!ir_scopes || ir_borrow || scope == NULL) return NULL;
+  if ((!ir_scopes && !ir_borrow) || scope == NULL) return NULL;
   f = (ir_cl_frame *)malloc(sizeof *f);
   if (f == NULL) abort();
   f->scope = scope;
@@ -2113,6 +2116,10 @@ static a_scope_ptr ir_cl_enter(a_scope_ptr scope)
 
 static void ir_cl_end_line(int d, ir_cl_rec *r)
 {
+  if (ir_borrow) {
+    ir_line(d, ir_fmt("\010%s\002(block-end %s)\002", r->op, r->op + 1));
+    return;
+  }
   ir_line(d, ir_fmt("\006%s\002(scope-end %s)\002", r->op, r->op));
 }
 
@@ -2139,6 +2146,7 @@ static void ir_cl_leave(a_scope_ptr scope, int d, int emit)
 static void ir_cl_end_all(int d)
 {
   ir_cl_rec *r;
+  if (ir_borrow) return;
   for (r = ir_cl_recs; r != NULL; r = r->next)
     if (r->open) ir_cl_end_line(d, r);
 }
@@ -2149,7 +2157,7 @@ static void ir_cl_use(a_variable_ptr var, const char *op)
   ir_cl_rec *r;
   ir_cl_frame *f;
   a_variable_ptr v;
-  if (!ir_scopes || ir_borrow) return;
+  if (!ir_scopes && !ir_borrow) return;
   for (r = ir_cl_recs; r != NULL; r = r->next)
     if (r->var == var) return;
   r = (ir_cl_rec *)malloc(sizeof *r);
@@ -2169,7 +2177,7 @@ static void ir_cl_use(a_variable_ptr var, const char *op)
       }
   if (r->scope == NULL) return;
   r->open = 1;
-  ir_line(ir_depth, ir_fmt("\006%s\002(decl %s temp)\002", op, op));
+  if (!ir_borrow) ir_line(ir_depth, ir_fmt("\006%s\002(decl %s temp)\002", op, op));
 }
 
 /* Forget the locals of the function (at its end). */
@@ -2473,6 +2481,7 @@ typedef struct ir_tmp_use {
   char *ref; /* the local reference that is bound to it (ir_tmp_extend), or NULL */
   int zeroed; /* its declaration zeroes it before its full expression (ir_tmp_zeroed) */
   int loop;   /* the loop that this is in (ir_loop_cur) */
+  int literal; /* a compound literal whose address is stored (ir_tmp_bind): it lives as long as its block */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
@@ -2489,6 +2498,7 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   u->ref = NULL;
   u->zeroed = 0;
   u->loop = 0;
+  u->literal = 0;
   u->next = NULL;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
@@ -2695,6 +2705,15 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   return val;
 }
 
+/* Whether the temporary in slot OP is an array. */
+static int ir_cl_is_array(const char *op)
+{
+  ir_cl_rec *r;
+  for (r = ir_cl_recs; r != NULL; r = r->next)
+    if (strcmp(r->op, op) == 0) return skip_typerefs(r->var->type)->kind == tk_array;
+  return 0;
+}
+
 /* Bind the temporary that VALUE names to the scope of DEST, if DEST extends it. */
 static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *value, const char *dest, unsigned long long off, int literal, int ilist)
 {
@@ -2702,6 +2721,7 @@ static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *valu
   ir_tmp_use *val = ir_tmp_named(data, len, p, value, &literal);
   int bound;
   if (val == NULL || val->uses != 1 || val->ref != NULL) return;
+  if (literal && !ilist) val->literal = 1;
   bound = (literal || ilist) && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
   for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
   if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
@@ -2745,6 +2765,17 @@ static void ir_tmp_extend(const char *data, size_t len)
     if (vb <= p + 1) continue;
     db = vb - 1;
     while (db > p && data[db - 1] != ' ') db--;
+    if (!ilist && (data[db] == '@' || data[db] == '%')) {
+      /* a compound literal's address in a global, a member or behind a pointer (`s.p = (int[]){n, 2};`): it lives on in its block, but
+         no declaration in this function says for how long, so the storage ends with the function, and the literal with its block. */
+      int whole = 1;
+      ir_tmp_use *val = ir_tmp_named(data, len, p, ir_fmt("%.*s", (int)(eol - vb), data + vb), &whole);
+      if (val != NULL && whole && val->uses == 1 && val->ref == NULL && ir_cl_is_array(val->op)) {
+        val->uses = -1;
+        val->literal = 1;
+        continue;
+      }
+    }
     if (data[db] != '$' && data[db] != '%') continue;
     dest = ir_fmt("%.*s", (int)(vb - 1 - db), data + db);
     value = ir_fmt("%.*s", (int)(eol - vb), data + vb);
@@ -2856,7 +2887,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       }
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
+      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
                  strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
                  ir_line_mentions(data, p, eol, op)) {
         if (n == cap) {
@@ -2906,6 +2937,19 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       while (end < eol && data[end] != '\002') end++;
       u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
       if (u->uses == 1 && !(u->ref != NULL && data[fact + 2] == 's')) { /* (an extended one's (scope-end) is the reference's) */
+        fputc('\n', out);
+        fwrite(data + i, 1, p - i, out);
+        fwrite(data + fact + 1, 1, end - fact - 1, out);
+      }
+      rest = end + 1;
+    } else if (p < eol && data[p] == '\010') { /* the end of a temporary's block (ir_cl_end_line) */
+      size_t op = p + 1, fact, end;
+      fact = op;
+      while (fact < eol && data[fact] != '\002') fact++;
+      end = fact + 1;
+      while (end < eol && data[end] != '\002') end++;
+      u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
+      if (u->uses != 0 && u->literal) {
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -3411,7 +3455,7 @@ static ir_val ir_stmt_expr(an_expr_node_ptr e)
   /* A class value is a place, the block's local itself (`({ P q; q; })`), which is copied after this: for the borrow checker the
      block's locals then end with the enclosing block. */
   if (!ir_borrow || v.s == NULL || !ir_is_aggregate(e->type)) ir_fact_close_to(mark, d, !ir_ends_in_return(blk));
-  ir_cl_leave(cl_scope, d, !ir_ends_in_return(blk));
+  ir_cl_leave(cl_scope, d, !ir_borrow && !ir_ends_in_return(blk));
   ir_depth = d;
   if (v.s == NULL && !ir_is_void(e->type)) return ir_gap(e->type, "statement-expression-value", 2, (int)enk_statement);
   return v;

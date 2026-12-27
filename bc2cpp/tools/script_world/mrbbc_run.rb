@@ -6,6 +6,11 @@ require 'json'
 
 # The mrbbc script-world route uses the existing shell-word case format and exact CRuby parity.
 module ScriptWorldMrbbcRun
+  # In a case's argument: a directory of the case's own, empty at first and one for each side. The case then runs twice on each
+  # side, the second time with what the first left there, and the files left are compared with the output of both runs.
+  SCRATCH = '{scratch}'
+  SCRATCH_PARTS = ['first run', 'second run', 'files'].freeze
+
   def self.run(options)
     raise ArgumentError, '--repeat must be positive' unless options[:repeat].positive?
     source = File.read(options.fetch(:script))
@@ -43,15 +48,26 @@ module ScriptWorldMrbbcRun
       # one case: nil when CRuby and the native build agree, else its DIFF line
       compare = lambda do |(case_args, uncaught), executable|
         args, input = options[:cases_format] == 'base64-json' ? [case_args, ''] : split_stdin(case_args, chdir)
-        expected = capture([*ruby, reference, *args], chdir, input, ruby_env)
-        actual = capture([executable.call, *args], chdir, input)
-        if uncaught
-          expected[1] = without_backtrace(expected[1])
-          actual[1] = without_backtrace(actual[1], executable.call)
+        if args.any? { |arg| arg.include?(SCRATCH) }
+          Dir.mktmpdir('scratch-', dir) do |both|
+            expected = twice([*ruby, reference], args, File.join(both, 'ruby'), chdir, input, ruby_env)
+            actual = twice([executable.call], args, File.join(both, 'mrbbc'), chdir, input)
+            next if expected == actual
+            next "DIFF #{case_args.inspect}: " + SCRATCH_PARTS.each_with_index.map { |part, i|
+              "#{part} #{expected[i] == actual[i] ? 'same' : 'differs'}"
+            }.join(', ') + "; Ruby status #{expected[0][2]}, mrbbc status #{actual[0][2]}"
+          end
+        else
+          expected = capture([*ruby, reference, *args], chdir, input, ruby_env)
+          actual = capture([executable.call, *args], chdir, input)
+          if uncaught
+            expected[1] = without_backtrace(expected[1])
+            actual[1] = without_backtrace(actual[1], executable.call)
+          end
+          next if expected == actual
+          "DIFF #{case_args.inspect}: Ruby status #{expected[2]}, mrbbc status #{actual[2]}; " \
+            "stdout #{expected[0] == actual[0] ? 'same' : 'differs'}, stderr #{expected[1] == actual[1] ? 'same' : 'differs'}"
         end
-        next if expected == actual
-        "DIFF #{case_args.inspect}: Ruby status #{expected[2]}, mrbbc status #{actual[2]}; " \
-          "stdout #{expected[0] == actual[0] ? 'same' : 'differs'}, stderr #{expected[1] == actual[1] ? 'same' : 'differs'}"
       end
       jobs = options.fetch(:jobs, 1)
       jobs = Etc.nprocessors if jobs <= 0
@@ -108,6 +124,16 @@ module ScriptWorldMrbbcRun
   def self.split_stdin(args, chdir)
     return [args, ''] unless args.first&.start_with?('<')
     [args.drop(1), File.binread(File.expand_path(args.first[1..], chdir))]
+  end
+
+  # [the first run, the second, the files left in SCRATCH_DIR as path => bytes]
+  def self.twice(command, args, scratch_dir, chdir, input, env = {})
+    FileUtils.mkdir_p(scratch_dir)
+    args = args.map { |arg| arg.gsub(SCRATCH) { scratch_dir } }
+    runs = Array.new(2) { capture([*command, *args], chdir, input, env) }
+    files = Dir.glob('**/*', File::FNM_DOTMATCH, base: scratch_dir).sort
+               .select { |path| File.file?(File.join(scratch_dir, path)) }
+    [*runs, files.to_h { |path| [path, File.binread(File.join(scratch_dir, path))] }]
   end
 
   def self.capture(command, chdir, input, env = {})
