@@ -6010,7 +6010,8 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
   `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
   fibers needs the same from its core's `_sbrk`.
-- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
+- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target (live + 64 MiB once
+  more than 32 MiB is live, `GC_GROWTH_FULL`),
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
   (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`, and at most `-DMRBBC_GC_MAX_THRESHOLD=bytes`, unset by default); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
@@ -6039,6 +6040,11 @@ tens of thousands of pairs of a class and a name, misses included.
   `meth_epoch`.
 - `super_cache` keeps where a `super` goes on (`super_def`) by the class of self, the owner, the kind and the name, for one
   `meth_epoch`: the walk lists all of self's ancestors. An object with singleton methods or modules of its own is not kept.
+- `site_answers` (SITE_ANSWERS) has what the send cells were last filled with, by the receiver's class (a class value: itself), the name, the
+  finder and the count of arguments, for one `meth_epoch`. A site that sees several classes takes its next answer from there. Only answers that
+  any caller and any receiver of the class gets are in it: a fast cell (public or a self call, no alias or `define_method` body), or a miss.
+  A value of a core class keeps the program's method in its cell as a plain object does.
+- `core_rows` is the index of `mrbbc_core_methods`' lines by class name; a class of the program, which has no line, read them all.
 - A method name given as a String (`public_send("x_#{y}")`) is looked up as its symbol's text (`name_cstr`), which has one address,
   and `sym_text_cache` finds the symbol of a text at another address, or that there is none, without searching the table.
 - `super_key` keeps the text of `__super__NAME`, the prelude's methods, so that a lookup of one has the same address each time.
@@ -6052,6 +6058,10 @@ live objects into runs: one of `POOL_SMALL` bytes or more goes on `pool_runs`, a
 cuts from the current run (`pool_next` to `pool_end`) and sets its bit in the chunk that `pool_base` and `pool_used` name, without a search
 for the chunk. Empty chunks are kept up to the bytes that this collection leaves alive, and the rest go back to `malloc`.
 `-DPOOL_RUNS=0` gives the lists again. On Discourse's pages a collection takes about 300 ms with it against 470.
+
+The mark phase finds the chunk of an address in `pool_map` (made for each collection) instead of a binary search, and `mark_ahead` holds
+the last `MARK_AHEAD` references while the headers they name are fetched from memory. Marking Discourse's 130 MB takes about 90 ms with
+the two against 130.
 
 A closure (`Clo`) is as long as its nesting depth needs (`clo_bytes`): the frames it can reach, `nd` of them and their owners, stand
 after the fields every closure has, and only a Method or an UnboundMethod has the fields from `mname` on. Read a frame through
