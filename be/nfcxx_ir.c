@@ -7524,6 +7524,18 @@ static int ir_class_members(a_type_ptr t, ir_member *out, int max)
     out[n].fld = f;
     n++;
   }
+  /* The entries of an aggregate constant follow the layout of the lowered class, not "bases first": the vtable
+     pointer comes before a non-polymorphic base that lies behind it (struct D : NonPolymorphic with a virtual
+     function), and a polymorphic base comes before the bases declared ahead of it. So order the members by offset
+     (stably: bit-fields of one storage unit share it and keep their order). */
+  {
+    int i, j;
+    for (i = 1; i < n; i++) {
+      ir_member m = out[i];
+      for (j = i - 1; j >= 0 && out[j].off > m.off; j--) out[j + 1] = out[j];
+      out[j + 1] = m;
+    }
+  }
   return n;
 }
 
