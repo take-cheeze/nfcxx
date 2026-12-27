@@ -2772,6 +2772,36 @@ class SlotKeys
     list[slot] = [required, r.freeze]
     r
   end
+
+  # The records and the changes of them that are kept for a slot, and those of one change.
+  RECORDS = 12
+  CHANGES = 8
+
+  # The kept record that is equal to ENTRIES, a record of the slot of SIZE bytes, which is a copy of it if there was none.
+  def record(slot, size, entries)
+    return entries if entries.frozen?
+    list = (@records ||= [])[slot] ||= %w[initialized uninitialized dead].map { |s| storage(s, slot, size) }
+    list.each { |r| return r if r == entries }
+    list.delete_at(3) if list.length >= RECORDS
+    kept = entries.dup.freeze
+    list << kept
+    kept
+  end
+
+  # What the change STEP for the bytes OFFS made of the record FROM the last time, or nil.
+  def changed(slot, step, offs, from)
+    kept = (@changes ||= [])[slot]
+    list = kept && kept[step]
+    return nil unless list
+    list.each { |was, at, to| return to if was.equal?(from) && (at.equal?(offs) || at == offs) }
+    nil
+  end
+
+  def keep_change(slot, step, offs, from, to)
+    list = ((@changes ||= [])[slot] ||= {})[step] ||= []
+    list.shift if list.length >= CHANGES
+    list << [from, offs, to]
+  end
 end
 
 class LocalLifetime
@@ -4562,10 +4592,7 @@ class LocalLifetime
     if whole && whole[0] != 'dead' && (whole[0] == 'initialized' || (off == 0 && width == size))
       set_storage(root, 'initialized', state) unless whole[0] == 'initialized'
     else
-      width.times do |i|
-        key = byte_key(root, off + i)
-        state[key] = status_set(state[key] || STORAGE_STATUS['dead'], 'initialized')
-      end
+      change_bytes(root, off, width, state, 'write') { |old| status_set(old, 'initialized') }
     end
     state[pointer_key(root, off, width)] = provenance if provenance
   end
@@ -4604,10 +4631,7 @@ class LocalLifetime
       elsif state[key]
         state[key] = ['unknown']
       end
-      width.times do |i|
-        k = byte_key(root, off + i)
-        state[k] = (state[k] || ['dead']).flat_map { |s| s == 'dead' ? [s] : [s, 'initialized'] }.uniq.sort
-      end
+      change_bytes(root, off, width, state, 'weak-write') { |old| old.flat_map { |s| s == 'dead' ? [s] : [s, 'initialized'] }.uniq.sort }
     end
     state
   end
@@ -4670,6 +4694,44 @@ class LocalLifetime
 
   STORAGE_STATUS = {'dead' => SlotKeys::DEAD, 'uninitialized' => SlotKeys::UNINITIALIZED, 'initialized' => SlotKeys::INITIALIZED,
                     'dropped' => ['dropped'].freeze}.freeze
+
+  # Gives each of the N bytes of ROOT at LO the states that the block makes of those it has: of OFFS among them only, or with REST of the
+  # others only. The candidates that are tried on a function do the same to the same objects over and over, so what a change makes of a
+  # record is kept with the slot's keys: STEP names the change, which must say all that the block's result depends on but the states it is given.
+  def change_bytes(root, lo, n, state, step, offs = nil, rest = false)
+    slot, size = @slot_info[root]
+    entries = n > 8 && lo >= 0 && lo + n <= size ? state.entries(@slot_keys.byte(slot, 0)) : nil
+    if entries.nil?
+      at = rest ? (0...n).to_a - offs : offs || (0...n).to_a
+      at.each do |i|
+        k = byte_key(root, lo + i)
+        old = state[k] || STORAGE_STATUS['dead']
+        now = yield(old)
+        state[k] = now unless now.equal?(old)
+      end
+      return
+    end
+    step = "#{step}:#{lo}:#{n}:#{rest}"
+    from = @slot_keys.record(slot, size, entries)
+    to = @slot_keys.changed(slot, step, offs, from)
+    unless to
+      at = rest ? (0...n).to_a - offs : offs || (0...n).to_a
+      made = from.dup
+      last = now = nil
+      at.each do |i|
+        k = @slot_keys.byte(slot, lo + i)
+        old = made[k] || STORAGE_STATUS['dead']
+        unless old.equal?(last)
+          last = old
+          now = yield(old)
+        end
+        made[k] = now unless now.equal?(old)
+      end
+      to = made == from ? from : @slot_keys.record(slot, size, made)
+      @slot_keys.keep_change(slot, step, offs, from, to)
+    end
+    state.set_bucket(@slot_keys.byte(slot, 0), to) unless to.equal?(from)
+  end
 
   def set_storage(root, status, state)
     slot, size = @slot_info[root]
@@ -4886,13 +4948,10 @@ class LocalLifetime
     # A deep obligation's cleanup (a Rust Drop impl) may use what the value's pointers reach.
     read_through(root, off, width, state, []) if d[:deep]
     drop_str_windows(root, off, width, state)
-    width.times do |i|
-      key = byte_key(root, off + i)
-      state[key] = if flags == ['live']
-                     ['dropped']
-                   else
-                     (state[key].map { |s| s == 'initialized' ? 'dropped' : s } + ['dropped']).uniq.sort
-                   end
+    if flags == ['live']
+      change_bytes(root, off, width, state, 'drop') { |_old| DROPPED }
+    else
+      change_bytes(root, off, width, state, 'maybe-drop') { |old| (old.map { |s| s == 'initialized' ? 'dropped' : s } + ['dropped']).uniq.sort }
     end
     state[drop_key(id)] = flags.map { |f| f == 'live' ? 'dropped' : f }.uniq.sort
     state
@@ -4907,13 +4966,12 @@ class LocalLifetime
   def object_event(x, id, d, state)
     flags = state[drop_key(id)]
     root, width = d[:root], d[:width]
-    keys = (0...width).map { |i| byte_key(root, i) }
     drop_all_str_windows(root, state)
     if bh(x) == 'drop-live'
       diagnostic('drop-outside-storage', id) if flags.include?('dead')
       raise BorrowRefused, 'construction of a C++ object over a live one' if flags.include?('live') && !@assume
       if flags.include?('dropped')
-        keys.each { |k| state[k] = state[k].map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
+        change_bytes(root, 0, width, state, 'object-again') { |old| old.map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
         origins = ['local:' + root]
         loans_at(root).each do |lid, loan|
           next unless loan[0] == root
@@ -4934,10 +4992,14 @@ class LocalLifetime
     end
     return state unless flags.include?('live')
     guarded = state.dup
-    keys.each { |k| guarded[k] = state[k].map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
+    change_bytes(root, 0, width, guarded, 'revive') { |old| old.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
     access('local:' + root, guarded, false, nil, width)
     record_memory_loan_values(root, 0, width, state)
-    keys.each { |k| state[k] = flags == ['live'] ? ['dropped'] : (state[k] + ['dropped']).uniq.sort }
+    if flags == ['live']
+      change_bytes(root, 0, width, state, 'drop') { |_old| DROPPED }
+    else
+      change_bytes(root, 0, width, state, 'maybe-object-end') { |old| (old + ['dropped']).uniq.sort }
+    end
     state[drop_key(id)] = flags.map { |f| f == 'live' ? 'dropped' : f }.uniq.sort
     state
   end
@@ -5873,6 +5935,7 @@ class LocalLifetime
   end
 
   MAYBE_SET = %w[initialized uninitialized].freeze
+  DROPPED = ['dropped'].freeze
 
   # A write of some of the N bytes of ROOT at LO, not known which (a store at a dynamic index, fread): with --lenient-init each may be
   # set from here on. Without it the write initializes none.
@@ -5882,10 +5945,7 @@ class LocalLifetime
     entries = state.entries(@slot_keys.byte(slot, 0))
     whole = entries && lo >= 0 && lo + n <= size && @slot_keys.whole(slot, entries)
     return if whole && whole[0] != 'uninitialized'
-    n.times do |i|
-      k = byte_key(root, lo + i)
-      state[k] = MAYBE_SET if state[k] == STORAGE_STATUS['uninitialized']
-    end
+    change_bytes(root, lo, n, state, 'maybe-set') { |old| old == STORAGE_STATUS['uninitialized'] ? MAYBE_SET : old }
   end
 
   # LOAN: the message is only that this loan is active where the statement starts. While loans do not end yet (infer_needed_loans), it
@@ -6484,10 +6544,7 @@ class LocalLifetime
       end
       if moving
         drop_str_windows(root, off, n, state)
-        n.times do |i|
-          key = byte_key(root, off + i)
-          state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
-        end
+        change_bytes(root, off, n, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
       end
     end
     return unless dst
@@ -6813,10 +6870,8 @@ class LocalLifetime
 
   # weak: the argument may name this place or another one, so the place may also keep its old bytes.
   def apply_call_output(root, off, width, ty, state, initialize, weak = false)
-    required = semantic_bytes(root, off, ty) || (0...width).to_a
+    required = semantic_bytes(root, off, ty)
     drop_str_windows(root, off, width, state)
-    mask = {}
-    required.each { |i| mask[i] = true }
     forget_pointer_values(root, off, width, state)
     # An init argument's pointers are those the callee stored. A summary that stores no address of an argument (a
     # contract-escape otherwise) other than an into effect's source (set by the caller after this) leaves only pointers
@@ -6824,32 +6879,23 @@ class LocalLifetime
     # a transfer (an into effect's loaded source, a copy into the caller's buffer) takes it as external memory, but a
     # load gives it as unknown, since the callee may have left null or a singular value, which no access may use.
     initialized_pointers(ty).each { |o| state[pointer_key(root, off + o, 8)] = [INIT_POINTER] if o >= 0 && o + 8 <= width } if initialize
-    update = lambda do |key, to|
-      old = state[key]
-      state[key] = if weak
-                     old.flat_map { |v| v == 'dead' ? [v] : [v, to] }.uniq.sort
-                   else
-                     status_set(old, to)
-                   end
-    end
     # An opaque record (a library class with a virtual base) has no padding: every byte of its object is meaningful and
     # the callee's mutation of a base of it leaves the others as they were, so none becomes uninitialized.
-    opaque = opaque_root?(root)
-    width.times do |i|
-      key = byte_key(root, off + i)
-      if mask[i]
-        update.call(key, 'initialized') if initialize
-      elsif opaque
-        update.call(key, 'initialized') if initialize
-      else
-        # A typed mutation/construction does not promise to preserve or define
-        # padding, even when the caller had initialized those bytes earlier.
-        update.call(key, 'uninitialized')
-      end
-    end
+    required = nil if initialize && opaque_root?(root)
+    call_output_bytes(root, off, width, state, 'initialized', weak, required, false) if initialize
+    # A typed mutation/construction does not promise to preserve or define
+    # padding, even when the caller had initialized those bytes earlier.
+    call_output_bytes(root, off, width, state, 'uninitialized', weak, required, true) if required && !opaque_root?(root)
     # Which member of a union the callee set (or a writing one left) is not known, so with --lenient-init each of its bytes may be set.
     return unless lenient_init?(root) && (desc = @layouts.lookup(ty))
-    desc[:unions].each { |i| maybe_set(root, off + i, 1, state) }
+    change_bytes(root, off, width, state, 'maybe-set', desc[:unions]) { |old| old == STORAGE_STATUS['uninitialized'] ? MAYBE_SET : old } unless desc[:unions].empty?
+  end
+
+  # Gives the bytes OFFS (all if nil; the others with REST) that a callee may write the state TO.
+  def call_output_bytes(root, off, width, state, to, weak, offs, rest)
+    change_bytes(root, off, width, state, "call-#{to}-#{weak}", offs, rest) do |old|
+      weak ? old.flat_map { |v| v == 'dead' ? [v] : [v, to] }.uniq.sort : status_set(old, to)
+    end
   end
 
   # A C++ object is in EDG's region table while it is live, and the unwind runs its destructor: only the other
@@ -8691,10 +8737,7 @@ class LocalLifetime
       result = bh(x[1]) == 'ptr' ? record_loan_values(pointer_loaded(state[pointer_key(name, off, width)] || ['unknown'])) : []
       if moving
         drop_str_windows(name, off, width, state)
-        width.times do |i|
-          key = byte_key(name, off + i)
-          state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
-        end
+        change_bytes(name, off, width, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
       end
       result
     when 'borrow'
@@ -9018,11 +9061,7 @@ class LocalLifetime
   end
 
   def revive(root, state)
-    @slot_info[root][1].times do |i|
-      k = byte_key(root, i)
-      now = state[k]
-      state[k] = now.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort if now && now.include?('dropped')
-    end
+    change_bytes(root, 0, @slot_info[root][1], state, 'revive') { |old| old.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
   end
 
   # After a statement that was followed, once a local's address has leaked: whether it may have written that local.
