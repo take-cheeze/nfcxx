@@ -133,11 +133,12 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo stereo3d` |
 | the whole frame's sum, least and largest | `maskfun normalize` |
 | an element that is a second video | `morpho` |
+| a radius for each pixel from a second video | `varblur` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 
-That is 155 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 50%, on 17 of its pixel
+That is 156 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 50%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
@@ -149,6 +150,9 @@ Path B.
 nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed places is made 256 at a time: the places, then what is
 there, then the arithmetic, so that the first and the last are vector loops. The top half of a 64-bit sum of a
 product by 16 bits, which the bilinear blend of the warps takes, is made there in 32-bit words.
+
+`varblur` makes its integral image by adding what is 1, 2, 4... pixels before, 22 passes over a 1080p frame, since the model has
+no running sum: 85 ms a frame on one thread where ffmpeg takes 46. It is there to be right, not fast.
 
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.

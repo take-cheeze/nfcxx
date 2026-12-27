@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from vision_ffmpeg_filters import (_SPACE, ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _alike, _choice, _float, _floats, _int, _Random, _rgb, chroma_key, colour,
+from vision_ffmpeg_filters import (_SPACE, ALPHA, P4, PLANAR, RGBA4, RGBS, YUVA, _alike, _choice, _float, _floats, _int, _planes, _Random, _rgb, chroma_key, colour,
                                    evaluate, f32, fill, one, whole)
 from vision_ffmpeg_key import _between, interp3
 from vision_ffmpeg_text import Expression, switch
@@ -258,6 +258,19 @@ def _gradfun(f, o):
         f.on([p], "gradfun", radius=min(max(((r >> sw) + (r >> sh)) // 2 + 1 & ~1, 4), 32) if p else r, threshold=thresh)
 
 
+def _varblur(fs, o):
+    """The second input has the radius of each pixel."""
+    _alike(fs)
+    f = fs[0]
+    least, most = _int(o, "min_r", 0, 0, 254), _int(o, "max_r", 8, 1, 255)
+    for p in _planes(o, f):
+        h, w = f.size(p)
+        if min(w, h) < 2 or 255 * w * h >= 2 ** 30:
+            raise ValueError(f"varblur: a plane of {w}x{h}")
+        f.on([p], "varblur", others=fs[1:], least=least, most=max(most, least + 1))
+    return f
+
+
 def _guided(fs, o):
     _alike(fs)
     f, sub = fs[0], _int(o, "sub", 4, 2, 64)
@@ -487,6 +500,7 @@ FILTERS = {
     "deband": (_GBR, ["1thr", "2thr", "3thr", "4thr", "range/r", "direction/d", "blur/b", "coupling/c"], one(_deband)),
     "noise": (_GBR[1:], [v for c in ("all", "c0", "c1", "c2", "c3") for v in (f"{c}_seed", f"{c}_strength/{c}s", f"{c}_flags/{c}f")], one(_noise)),
     "gradfun": (PLANAR, ["strength", "radius"], one(_gradfun)),
+    "varblur": (_GBR, ["min_r", "max_r", "planes"], _varblur),
     "guided": (_GBR, ["radius", "eps", "mode", "sub", "guidance", "planes"], _guided),
     "chromakey": (YUVA, ["color", "similarity", "blend", "yuv"], one(_chromakey)),
     "haldclut": ((*RGBS, *RGBA4, "gbrap"), ["clut", "interp", *_THREE], _haldclut),

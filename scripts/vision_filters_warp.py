@@ -244,6 +244,52 @@ def _deband(g, planes, a):
     return [g.where("Equal", f, 1, n, v) for f, n, v in zip(fits, new, planes)]
 
 
+def _varblur(g, planes, a):
+    """vf_varblur.c: the mean of a square around each pixel, whose radius the second image says, between min and max; of a radius
+    between two whole ones, between the means of the two squares, in float. The means are of an integral image, whose sums here
+    are made by adding what is 1, 2, 4... places before, along the rows and then down the columns."""
+    v, radius = planes
+    h, w = v.size
+    f32 = np.float32
+    small, large = f32(2) * f32(a["least"]) + f32(1), f32(2) * f32(a["most"]) + f32(1)
+    scale = (large - small) / f32(255)
+    exact = small + np.maximum(f32(0), (2 * np.arange(256) + 1).astype(f32) - small) * scale
+    whole = np.floor(exact).astype(int)
+    part = exact - whole.astype(f32)
+
+    def before(v, axis, d):  # what is d places before, and nothing before the first
+        n = v.size[axis - 2]
+        moved = g.pick(v, axis, np.maximum(np.arange(n) - d, 0))
+        there = (np.arange(n) >= d).astype(int)
+        return g.mul(moved, g.cols(there, v.h) if axis == 3 else g.rows(there, v.w))
+
+    sums = v
+    for axis, n in ((3, w), (2, h)):
+        sums = before(sums, axis, 1)  # of the pixels before this one, not with it
+        d = 1
+        while d < n:
+            sums = g.add(sums, before(sums, axis, d))
+            sums.lo, sums.hi = 0, min(sums.hi, 255 * w * h)
+            d *= 2
+
+    x, y = g.cols(np.arange(w), h), g.rows(np.arange(h), w)
+    right, under = g.cols(np.arange(w)[::-1], h), g.rows(np.arange(h)[::-1], w)
+
+    def mean(r):
+        left, rg, top, bottom = (g.min(r, side) for side in (x, right, y, under))
+        x0, x1 = g.clamp(g.sub(x, left), 0, w - 1), g.clamp(g.add(x, rg), 0, w - 1)
+        y0, y1 = g.clamp(g.sub(y, top), 0, h - 1), g.clamp(g.add(y, bottom), 0, h - 1)
+        tl, tr, bl, br = g.at(sums, y0, x0), g.at(sums, y0, x1), g.at(sums, y1, x0), g.at(sums, y1, x1)
+        area = g.mul(g.add(left, rg), g.add(top, bottom))
+        area = g.clamp(area, 1, area.hi)
+        total = g.clamp(g.sub(g.add(br, tl), g.add(bl, tr)), 0, sums.hi)
+        return g.over(total, area, most=255)
+
+    r = g.table([int(i) for i in whole], radius)
+    one, two = g.real(mean(r)), g.real(mean(g.add(r, 1)))
+    return [(one + (two - one) * g.real_table(part, radius)).nearest()]
+
+
 def _noise(g, planes, a):
     """noise: what is added, from the row's own place on, and again from there after 4096 pixels."""
     v = planes[0]
@@ -451,6 +497,7 @@ WRITTEN = {
     "displace": (("edge", "fill"), _displace),
     "vignette": (("place", "step", "backward", "chroma"), _vignette),
     "deband": (("threshold", "offset", "blur", "coupling"), _deband),
+    "varblur": (("least", "most"), _varblur),
     "noise": (("noise", "shift"), _noise),
     "gradfun": (("radius", "threshold"), _gradfun),
     "guided": (("radius", "sub", "eps"), _guided),
