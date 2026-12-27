@@ -9863,6 +9863,20 @@ class LocalLifetime
     before == loans ? loans : before
   end
 
+  # Errors about an argument of the summary that is checked, whatever the loans in the body do: the mode that it has, or its bytes.
+  SETTLED = %w[write-through-shared-loan external-argument uninitialized contract-output-uninitialized contract-address-only].to_h { |k| [k, true] }.freeze
+
+  # Whether a run on a candidate summary ends with the errors of the first solution (those from KEPT on). The loan of an argument, *%N, lasts
+  # the whole call, so what names only that is in the second solution too. Such a run says which candidate is next. None of these errors is one
+  # that a summary may be taken with (SummaryInference#body_error?), so no summary rests on this.
+  def settled?(kept)
+    return false if @summary.nil? || @gate || @deep_borrows
+    @errors.drop(kept).all? do |e|
+      _fn, kind, place = e.split(': ', 3)
+      kind == 'contract-not-closed' || (SETTLED.key?(kind) && place.to_s.start_with?('*%'))
+    end
+  end
+
   def run
     return if @entry.nil?
     incoming = solve
@@ -9879,7 +9893,7 @@ class LocalLifetime
       active = @while_active
       @while_active = nil
       @report = false
-      again = @errors.length > kept || @vague != vague || active.any? { |at, loan, held| held || @needed[at].include?(loan) }
+      again = (@errors.length > kept && !settled?(kept)) || @vague != vague || active.any? { |at, loan, held| held || @needed[at].include?(loan) }
       if again
         @errors = @errors[0, kept]
         @vague = vague
@@ -10614,6 +10628,22 @@ class BorrowWorkers
   end
 end
 
+# What the search for a summary asks of a run that found errors. The passes of a search try some candidates again
+# (SummaryInference#search_members, #search_outside), which would say the same.
+class FailedRun
+  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :closed
+
+  # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end
+  def initialize(checker, closed)
+    @errors = checker.errors
+    @returned_sources = checker.returned_sources
+    @ret_external = checker.ret_external
+    @ret_source = checker.ret_source
+    @into_mismatch = checker.into_mismatch
+    @closed = closed
+  end
+end
+
 # Opt-in summary inference. Each defined function other than main without a
 # summary gets the first candidate summary its body verifies against, so its
 # callers can be checked without hand-written contracts. Callees are searched first, and a
@@ -10755,6 +10785,7 @@ class SummaryInference
     f = @functions[name]
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
+    @failed = {}
     @whys = []
     @hopeless = nil
     form = search(f)
@@ -12017,22 +12048,31 @@ class SummaryInference
       # body does: may-throw when it calls a throwing callee (other than itself), else nothrow.
       form = ['call-effects', IRStr.new(name), returns, ['may-throw'], ['noescape'], [open ? 'open' : 'closed'], ['args'] + args]
       checker = nil
+      key = form_text([returns, form[5], args])
+      failed = @failed[key]
       begin
-        candidate = @effects.with(name, form)
-        candidate.log = {}
-        checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
-        checker.run
-        if form[5] == ['closed'] && checker.errors.any? { |e| not_closed?(e) } && !asks_itself?(candidate.log, name)
-          # That is all that (closed) changes in a run whose calls do not read the function's own summary: it is the run of the open one.
-          open = true
-          form[5] = ['open']
-          checker.errors.reject! { |e| not_closed?(e) }
-          log = candidate.log
+        if failed
+          checker = failed
+          form[5] = [failed.closed]
+          open = failed.closed == 'open'
+        else
           candidate = @effects.with(name, form)
-          log[name] = candidate.lookup(name)
-          candidate.log = log
+          candidate.log = {}
+          checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
+          checker.run
+          if form[5] == ['closed'] && checker.errors.any? { |e| not_closed?(e) } && !asks_itself?(candidate.log, name)
+            # That is all that (closed) changes in a run whose calls do not read the function's own summary: it is the run of the open one.
+            open = true
+            form[5] = ['open']
+            checker.errors.reject! { |e| not_closed?(e) }
+            log = candidate.log
+            candidate = @effects.with(name, form)
+            log[name] = candidate.lookup(name)
+            candidate.log = log
+          end
+          note_clean(checker, candidate)
+          @failed[key] = FailedRun.new(checker, form[5][0]) unless checker.errors.empty? || checker.errors.any? { |e| e.split(': ', 3)[1] == 'loan-conflict' } || verified?(checker)
         end
-        note_clean(checker, candidate)
       rescue BorrowRefused, BadIR => e
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
           @hopeless = checker.no_contract
