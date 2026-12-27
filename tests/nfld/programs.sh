@@ -12,8 +12,10 @@ fi
 jobs=$(nproc)
 
 # ---- tools/pathb-cg, the repository's code generator: 600 KB of C++, whose output for its own tests is compared
-mkdir cg && printf '%s\0' "$repo"/tools/pathb-cg/*.cpp |
-  (cd cg && xargs -0 -P "$jobs" -n 1 g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c) || bad "compile tools/pathb-cg"
+# (with the assembler of tools/qbe-as, which it calls, as scripts/pathb-cg.rb builds it; two files of the two have one name)
+mkdir cg && printf '%s\0' "$repo"/tools/pathb-cg/*.cpp "$repo"/tools/qbe-as/*.cpp | grep -zv '/qbe-as/\(main\|lib\)\.cpp$' |
+  (cd cg && xargs -0 -P "$jobs" -I{} sh -c 'f=$1; d=${f%/*}; o=${f##*/}; g++ -std=c++17 -O1 -g -fPIC -ffunction-sections -fdata-sections -c "$f" -o "${d##*/}-${o%.cpp}.o"' _ {}) ||
+  bad "compile tools/pathb-cg"
 run_cg() { # PROGRAM: what it makes of each test
   for il in "$repo"/tests/pathb-cg/cases/*.ssa; do "$1" "$il" 2>&1; echo "exit $?"; done | sha256sum
 }
