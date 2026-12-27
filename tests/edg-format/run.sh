@@ -54,15 +54,10 @@ exp="$(printf '%s\n' \
   '' \
   '#define ADD(a,b) ((a)+(b))' \
   '#if 0' \
-  'int dead_branch(int *x) {' \
-  '  return *x + 1;' \
-  '}' \
+  'int dead_branch(int *x) { return *x + 1; }' \
   '#else' \
   'namespace nfcxx {' \
-  'template <typename T>' \
-  'auto add(const T &a, const T &b) -> T {' \
-  '  return a + b;' \
-  '}' \
+  'template <typename T> auto add(const T &a, const T &b) -> T { return a + b; }' \
   '// C++26 reflection' \
   'constexpr auto r = ^^int;' \
   '[:r:] val = 42;' \
@@ -363,6 +358,411 @@ for f in \
     FAIL=$((FAIL + 1))
   fi
 done
+
+# Style options: expected text is clang-format 18 output
+assert_eq "unbraced_bodies_split" "$(cat <<'EOF'
+void f(int n) {
+  if (n)
+    a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;)
+    d();
+  while (n)
+    e();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+void f(int n) {
+  if (n) a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;) d();
+  while (n) e();
+}
+EOF
+)"
+assert_eq "short_if_without_else" "$(cat <<'EOF'
+void f(int n) {
+  if (n) a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;)
+    d();
+  while (n)
+    e();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortIfStatementsOnASingleLine: WithoutElse}'
+void f(int n) {
+  if (n) a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;) d();
+  while (n) e();
+}
+EOF
+)"
+assert_eq "short_if_all" "$(cat <<'EOF'
+void f(int n) {
+  if (n) a();
+  if (n) b();
+  else c();
+  for (;;)
+    d();
+  while (n)
+    e();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortIfStatementsOnASingleLine: AllIfsAndElse}'
+void f(int n) {
+  if (n) a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;) d();
+  while (n) e();
+}
+EOF
+)"
+assert_eq "short_loops" "$(cat <<'EOF'
+void f(int n) {
+  if (n)
+    a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;) d();
+  while (n) e();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortLoopsOnASingleLine: true}'
+void f(int n) {
+  if (n) a();
+  if (n)
+    b();
+  else
+    c();
+  for (;;) d();
+  while (n) e();
+}
+EOF
+)"
+assert_eq "dangling_else" "$(cat <<'EOF'
+void f() {
+  if (a)
+    if (b)
+      x();
+    else
+      y();
+  else
+    z();
+  do
+    n--;
+  while (n);
+  if (c) {
+    d();
+  }
+  e();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+void f() {
+if (a) if (b) x(); else y(); else z();
+do n--; while (n);
+if (c) { d(); }
+e();
+}
+EOF
+)"
+assert_eq "short_functions_all" "$(cat <<'EOF'
+int g() { return 1; }
+struct S {
+  int f() { return 2; }
+};
+int h() {
+  a();
+  return 1;
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+int g()
+{
+  return 1;
+}
+struct S {
+  int f() {
+    return 2;
+  }
+};
+int h() {
+  a();
+  return 1;
+}
+EOF
+)"
+assert_eq "short_functions_inline" "$(cat <<'EOF'
+int g() {
+  return 1;
+}
+struct S {
+  int f() { return 2; }
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortFunctionsOnASingleLine: Inline}'
+int g() { return 1; }
+struct S {
+  int f() { return 2; }
+};
+EOF
+)"
+assert_eq "short_functions_none" "$(cat <<'EOF'
+int g() {
+  return 1;
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortFunctionsOnASingleLine: None}'
+int g() { return 1; }
+EOF
+)"
+assert_eq "short_enums_off" "$(cat <<'EOF'
+enum E {
+  A,
+  B
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortEnumsOnASingleLine: false}'
+enum E { A, B };
+EOF
+)"
+assert_eq "short_enums_on" "$(cat <<'EOF'
+enum E { A, B };
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+enum E {
+  A,
+  B
+};
+EOF
+)"
+assert_eq "short_case_labels" "$(cat <<'EOF'
+void f(int n) {
+  switch (n) {
+  case 1: a(); break;
+  default: break;
+  }
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortCaseLabelsOnASingleLine: true}'
+void f(int n) {
+  switch (n) {
+  case 1:
+    a();
+    break;
+  default:
+    break;
+  }
+}
+EOF
+)"
+assert_eq "short_blocks_always" "$(cat <<'EOF'
+void f(int n) {
+  if (n) { a(); }
+  while (n) { --n; }
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AllowShortBlocksOnASingleLine: Always, AllowShortIfStatementsOnASingleLine: AllIfsAndElse, AllowShortLoopsOnASingleLine: true}'
+void f(int n) {
+  if (n) {
+    a();
+  }
+  while (n) {
+    --n;
+  }
+}
+EOF
+)"
+assert_eq "keep_empty_lines_at_block_start_off" "$(cat <<'EOF'
+void f() {
+  a();
+
+  b();
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, KeepEmptyLinesAtTheStartOfBlocks: false}'
+void f() {
+
+  a();
+
+  b();
+}
+EOF
+)"
+assert_eq "empty_line_before_access_logical_block" "$(cat <<'EOF'
+class C {
+  int m;
+
+public:
+  int n;
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+class C {
+  int m;
+public:
+  int n;
+};
+EOF
+)"
+assert_eq "empty_line_before_access_never" "$(cat <<'EOF'
+class C {
+  int m;
+public:
+  int n;
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, EmptyLineBeforeAccessModifier: Never}'
+class C {
+  int m;
+
+public:
+  int n;
+};
+EOF
+)"
+assert_eq "align_consecutive" "$(cat <<'EOF'
+#define A           1
+#define LONGER_NAME 22
+#define F(x)        ((x) + 1)
+void f() {
+  int a         = 1;
+  double bbbbbb = 2.0;
+  a += 3;
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AlignConsecutiveAssignments: Consecutive, AlignConsecutiveMacros: Consecutive}'
+#define A 1
+#define LONGER_NAME 22
+#define F(x) ((x) + 1)
+void f() {
+  int a = 1;
+  double bbbbbb = 2.0;
+  a += 3;
+}
+EOF
+)"
+assert_eq "escaped_newlines_right" "$(cat <<'EOF'
+#define M(a)                                                                   \
+  a();                                                                         \
+  b();
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+#define M(a) \
+  a(); \
+  b();
+EOF
+)"
+assert_eq "escaped_newlines_left" "$(cat <<'EOF'
+#define M(a) \
+  a();       \
+  long_name_here();
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AlignEscapedNewlines: Left}'
+#define M(a) \
+  a(); \
+  long_name_here();
+EOF
+)"
+assert_eq "spacing_options" "$(cat <<'EOF'
+template<class T> struct S {
+  unsigned b:1;
+  S(): m(! a) {}
+};
+void f() {
+  for (auto x: v)
+    w[ x ]= 1;
+  g(Foo {1});
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, SpaceAfterLogicalNot: true, SpaceAfterTemplateKeyword: false, SpaceBeforeAssignmentOperators: false, SpaceBeforeCpp11BracedList: true, SpaceBeforeCtorInitializerColon: false, SpaceBeforeRangeBasedForLoopColon: false, SpacesInSquareBrackets: true, BitFieldColonSpacing: None}'
+template <class T>
+struct S {
+  unsigned b : 1;
+  S() : m(!a) {}
+};
+void f() {
+  for (auto x : v) w[x] = 1;
+  g(Foo{1});
+}
+EOF
+)"
+assert_eq "spacing_case_and_inheritance" "$(cat <<'EOF'
+class D: public B {};
+void f(int n) {
+  switch (n) {
+  case 1 :
+    break;
+  }
+}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, SpaceBeforeCaseColon: true, SpaceBeforeInheritanceColon: false}'
+class D : public B {};
+void f(int n) {
+  switch (n) {
+  case 1:
+    break;
+  }
+}
+EOF
+)"
+assert_eq "template_declarations_multiline" "$(cat <<'EOF'
+template <class T> void f(T x) {}
+template <class T> struct S {
+  int a;
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+template <class T>
+void f(T x) {}
+template <class T>
+struct S {
+  int a;
+};
+EOF
+)"
+assert_eq "template_declarations_yes" "$(cat <<'EOF'
+template <class T>
+void f(T x) {}
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM, AlwaysBreakTemplateDeclarations: Yes}'
+template <class T> void f(T x) {}
+EOF
+)"
+assert_eq "direct_init_braces" "$(cat <<'EOF'
+struct S {
+  Foo y{1};
+};
+EOF
+)" "$(cat <<'EOF' | "$FMT" --style='{BasedOnStyle: LLVM}'
+struct S {
+  Foo y{1};
+};
+EOF
+)"
+assert_eq "insert_newline_at_eof" 'a;\n' "$(printf 'a;' | "$FMT" --style='{InsertNewlineAtEOF: true}' | od -An -c | tr -d ' ')"
+assert_eq "no_newline_at_eof_by_default" "a;" "$(printf 'a;' | "$FMT" --style=LLVM | od -An -c | tr -d ' ')"
+assert_eq "line_ending_derive_crlf" 'a;\r\nb;\r\n' "$(printf 'a;\r\nb;\r\n' | "$FMT" --style=LLVM | od -An -c | tr -d ' ')"
+assert_eq "line_ending_lf" 'a;\nb;\n' "$(printf 'a;\r\nb;\r\n' | "$FMT" --style='{LineEnding: LF}' | od -An -c | tr -d ' ')"
 
 echo ""
 echo "edg-format tests: $PASS passed, $FAIL failed"

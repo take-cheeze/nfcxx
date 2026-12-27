@@ -123,6 +123,9 @@ struct EmittedLine {
   bool align_break = false; /* starts a new trailing-comment alignment group */
   int empty_lines_before = 0;
   bool is_verbatim = false;
+  int indent = 0;
+  int assign_pos = -1; /* offset in `code` of the `=` to align */
+  int macro_pos = -1;  /* offset in `code` of an object/function macro's value */
 };
 
 /* Formats a preprocessor directive line (preserving `#define` multi-line `\` continuations). */
@@ -146,15 +149,45 @@ EmittedLine format_pp_line(const UnwrappedLine &line, const FormatStyle &style) 
   if (style.indent_pp_directives && line.pp_level > 0 && end_idx > 1) {
     out += std::string((size_t)(line.pp_level * style.indent_width), ' ');
   }
+  std::vector<std::string> rows;
+  int paren = 0;
+  bool value_seen = false;
   for (size_t i = 1; i < end_idx; i++) {
     const auto &t = toks[i];
     if (t.is_escaped_newline_before) {
-      out += " \\\n";
-      out += make_indent(style.indent_width, style);
+      rows.push_back(std::move(out));
+      out = make_indent(style.indent_width, style);
     } else if (t.space_required_before) {
       out += ' ';
     }
+    /* `#define NAME value` / `#define NAME(a) value`: remember where the value starts */
+    if (line.is_define && i >= 3 && !value_seen && paren == 0 && rows.empty()) {
+      bool params = t.is(EDG_TOK_LPAREN) && i == 3 && !t.had_space_before;
+      bool after_name = i == 3 ? !params : toks[i - 1].is(EDG_TOK_RPAREN) && toks[3].is(EDG_TOK_LPAREN);
+      if (after_name && t.had_space_before) {
+        el.macro_pos = (int)out.size();
+        value_seen = true;
+      }
+    }
+    if (t.is(EDG_TOK_LPAREN)) paren++;
+    else if (t.is(EDG_TOK_RPAREN) && paren > 0) paren--;
     out += t.text;
+  }
+  if (!rows.empty()) {
+    rows.push_back(std::move(out));
+    size_t width = 0;
+    for (size_t r = 0; r + 1 < rows.size(); r++) width = std::max(width, rows[r].size() + 1);
+    if (style.align_escaped_newlines == EscapedNewlineAlignment::Right && style.column_limit > 0) {
+      width = std::max(width, (size_t)style.column_limit - 1);
+    }
+    out.clear();
+    for (size_t r = 0; r + 1 < rows.size(); r++) {
+      size_t pad = style.align_escaped_newlines == EscapedNewlineAlignment::DontAlign
+                       ? 1
+                       : width - rows[r].size();
+      out += rows[r] + std::string(pad, ' ') + "\\\n";
+    }
+    out += rows.back();
   }
   el.code = std::move(out);
   return el;
@@ -192,8 +225,16 @@ EmittedLine emit_single_line(const UnwrappedLine &line, int base_indent,
   }
 
   std::string out = make_indent(base_indent, style);
+  el.indent = base_indent;
+  int paren = 0;
   for (size_t i = 0; i < end_idx; i++) {
     if (i > 0 && toks[i].space_required_before) out += ' ';
+    if (toks[i].is(EDG_TOK_LPAREN) || toks[i].is(EDG_TOK_LBRACKET)) paren++;
+    else if (toks[i].is(EDG_TOK_RPAREN) || toks[i].is(EDG_TOK_RBRACKET)) paren--;
+    else if (i > 0 && paren == 0 && el.assign_pos < 0 && !toks[0].is_control_keyword &&
+             toks[i].is(EDG_TOK_ASSIGN)) {
+      el.assign_pos = (int)out.size();
+    }
     out += toks[i].text;
   }
   el.code = std::move(out);
@@ -481,7 +522,222 @@ void align_trailing_comments(std::vector<EmittedLine> &emitted, const FormatStyl
   }
 }
 
+/* AlignConsecutiveAssignments / AlignConsecutiveMacros: pad runs of adjacent
+   lines so that the `=` (or macro value) columns line up. */
+void align_consecutive(std::vector<EmittedLine> &emitted, const FormatStyle &style,
+                       int EmittedLine::*pos) {
+  auto eligible = [pos](const EmittedLine &el) {
+    return !el.is_verbatim && el.*pos >= 0 && el.code.find('\n') == std::string::npos;
+  };
+  size_t i = 0;
+  while (i < emitted.size()) {
+    if (!eligible(emitted[i])) {
+      i++;
+      continue;
+    }
+    size_t j = i + 1;
+    int target = emitted[i].*pos;
+    while (j < emitted.size() && eligible(emitted[j]) && emitted[j].empty_lines_before == 0 &&
+           !emitted[j].align_break && emitted[j].indent == emitted[i].indent) {
+      target = std::max(target, emitted[j].*pos);
+      j++;
+    }
+    for (size_t k = i; k < j; k++) {
+      EmittedLine &el = emitted[k];
+      int pad = target - el.*pos;
+      if (pad == 0 || (style.column_limit > 0 && (int)el.code.size() + pad > style.column_limit))
+        continue;
+      el.code.insert((size_t)(el.*pos), (size_t)pad, ' ');
+    }
+    i = j;
+  }
+}
+
+bool is_closing_line(const UnwrappedLine &l) {
+  return !l.tokens.empty() && l.tokens[0].is(EDG_TOK_RBRACE);
+}
+
+bool is_simple_statement(const UnwrappedLine &l) {
+  if (l.is_pp_directive || l.is_verbatim || l.is_comment_only || l.is_access_modifier ||
+      l.is_case_or_default || l.opens != OpenKind::None || l.body != BodyKind::None ||
+      l.tokens.empty() || is_closing_line(l)) {
+    return false;
+  }
+  size_t e = l.tokens.size();
+  while (e > 0 && l.tokens[e - 1].is_comment) e--;
+  return e > 0 && l.tokens[e - 1].is(EDG_TOK_SEMI);
+}
+
+/* Joins lines [i, end) into line i when the result fits in the column limit. */
+bool try_join(std::vector<UnwrappedLine> &lines, size_t i, size_t end, const FormatStyle &style) {
+  UnwrappedLine joined = lines[i];
+  for (size_t k = i + 1; k < end; k++) {
+    const UnwrappedLine &l = lines[k];
+    if (l.is_pp_directive || l.is_verbatim || l.is_comment_only || l.empty_lines_before > 0 ||
+        l.tokens.empty() || joined.tokens.back().is_comment) {
+      return false;
+    }
+    size_t first = joined.tokens.size();
+    joined.tokens.insert(joined.tokens.end(), l.tokens.begin(), l.tokens.end());
+    joined.tokens[first].space_required_before = true;
+    joined.tokens[first].must_break_before = false;
+    joined.orig_end_line = std::max(joined.orig_end_line, l.orig_end_line);
+  }
+  int len = single_line_length(joined, line_base_indent(joined, style), style);
+  if (len < 0 || (style.column_limit > 0 && len > style.column_limit)) return false;
+  joined.opens = OpenKind::None;
+  joined.body = BodyKind::None;
+  lines[i] = std::move(joined);
+  lines.erase(lines.begin() + (ptrdiff_t)i + 1, lines.begin() + (ptrdiff_t)end);
+  return true;
+}
+
+/* The AllowShort*OnASingleLine options. The builder always splits these
+   constructs, so the result doesn't depend on the input layout. */
+void join_short_lines(std::vector<UnwrappedLine> &lines, const FormatStyle &style) {
+  const bool allman = style.break_before_braces == BraceBreakingStyle::Allman ||
+                      style.break_before_braces == BraceBreakingStyle::GNU;
+  for (size_t i = 0; i + 1 < lines.size(); i++) {
+    const UnwrappedLine &head = lines[i];
+    if (head.is_pp_directive || head.is_verbatim || head.is_comment_only) continue;
+
+    if (head.body != BodyKind::None && head.opens == OpenKind::None) {
+      const UnwrappedLine &body = lines[i + 1];
+      if (!is_simple_statement(body) || body.level != head.level + 1) continue;
+      const ShortIfStyle ifs = style.allow_short_if_statements_on_a_single_line;
+      bool ok = false;
+      if (head.body == BodyKind::If) {
+        bool has_else = i + 2 < lines.size() && !lines[i + 2].tokens.empty() &&
+                        lines[i + 2].tokens[0].is_text("else");
+        ok = ifs == ShortIfStyle::Always || (ifs == ShortIfStyle::WithoutElse && !has_else);
+      } else if (head.body == BodyKind::ElseIf || head.body == BodyKind::Else) {
+        ok = ifs == ShortIfStyle::Always;
+      } else if (head.body == BodyKind::Loop) {
+        ok = style.allow_short_loops_on_a_single_line;
+      }
+      if (ok) try_join(lines, i, i + 2, style);
+      continue;
+    }
+
+    if (head.is_case_or_default) {
+      if (!style.allow_short_case_labels_on_a_single_line || head.opens != OpenKind::None) continue;
+      size_t e = i + 1;
+      while (e < lines.size() && lines[e].level > head.level && is_simple_statement(lines[e])) e++;
+      bool complete = e < lines.size() && (lines[e].is_case_or_default || is_closing_line(lines[e]));
+      if (e > i + 1 && complete) try_join(lines, i, e, style);
+      continue;
+    }
+
+    /* Braced blocks: `head {` or, with Allman braces, `head` followed by `{`. */
+    size_t open = i;
+    if (head.opens == OpenKind::None && lines[i + 1].opens != OpenKind::None &&
+        lines[i + 1].tokens[0].is(EDG_TOK_LBRACE)) {
+      open = i + 1;
+    }
+    const UnwrappedLine &o = lines[open];
+    bool ok = false;
+    switch (o.opens) {
+      case OpenKind::Function: {
+        const ShortFunctionStyle fs = style.allow_short_functions_on_a_single_line;
+        ok = fs == ShortFunctionStyle::All || (fs == ShortFunctionStyle::Inline && o.in_record);
+        break;
+      }
+      case OpenKind::Lambda:
+        ok = !allman;
+        break;
+      case OpenKind::Enum:
+        ok = !allman && style.allow_short_enums_on_a_single_line;
+        break;
+      case OpenKind::Control:
+      case OpenKind::Block: {
+        if (style.allow_short_blocks_on_a_single_line != ShortBlockStyle::Always || allman) break;
+        ok = true;
+        for (const auto &t : head.tokens) {
+          if (t.is_text("if")) {
+            ok = style.allow_short_if_statements_on_a_single_line != ShortIfStyle::Never;
+          } else if (t.is_text("for") || t.is_text("while")) {
+            ok = style.allow_short_loops_on_a_single_line;
+          } else if (t.is_text("else") || t.is_text("switch")) {
+            ok = false;
+          } else {
+            continue;
+          }
+          break;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    if (!ok) continue;
+    size_t close = open + 1;
+    while (close < lines.size() && lines[close].level > lines[open].level &&
+           lines[close].opens == OpenKind::None && lines[close].body == BodyKind::None &&
+           !lines[close].is_case_or_default) {
+      close++;
+    }
+    if (close >= lines.size() || !is_closing_line(lines[close]) ||
+        lines[close].opens != OpenKind::None || lines[close].level != lines[open].level) {
+      continue;
+    }
+    bool has_else = false;
+    for (const auto &t : lines[close].tokens) has_else |= t.is_text("else") || t.is_text("while");
+    if (close + 1 < lines.size() && !lines[close + 1].tokens.empty()) {
+      has_else |= lines[close + 1].tokens[0].is_text("else");
+    }
+    if (has_else) continue;
+    if (o.opens == OpenKind::Enum) {
+      /* A trailing comma keeps one enumerator per line, as clang-format does. */
+      const auto &last = lines[close - 1].tokens;
+      size_t e = last.size();
+      while (e > 0 && last[e - 1].is_comment) e--;
+      if (close > open + 1 && e > 0 && last[e - 1].is(EDG_TOK_COMMA)) continue;
+    }
+    /* Functions and blocks: at most one statement. Enums: any number of items. */
+    if (o.opens != OpenKind::Enum &&
+        (close > open + 2 || (close == open + 2 && !is_simple_statement(lines[open + 1])))) {
+      continue;
+    }
+    try_join(lines, i, close + 1, style);
+  }
+}
+
+/* BreakTemplateDeclarations: MultiLine puts `template <...>` in front of the
+   declaration when the two fit on one line. */
+void join_template_headers(std::vector<UnwrappedLine> &lines, const FormatStyle &style) {
+  if (style.break_template_declarations) return;
+  for (size_t i = lines.size(); i >= 2; i--) {
+    const size_t h = i - 2;
+    const UnwrappedLine &head = lines[h];
+    if (head.is_pp_directive || head.is_verbatim || head.tokens.empty() ||
+        !head.tokens[0].is_text("template") || !head.tokens.back().is(EDG_TOK_GT)) {
+      continue;
+    }
+    const OpenKind opens = lines[h + 1].opens;
+    if (try_join(lines, h, h + 2, style)) lines[h].opens = opens;
+  }
+}
+
+void separate_access_modifiers(std::vector<UnwrappedLine> &lines, const FormatStyle &style) {
+  const EmptyLineBeforeAccessStyle mode = style.empty_line_before_access_modifier;
+  if (mode == EmptyLineBeforeAccessStyle::Leave) return;
+  for (size_t i = 1; i < lines.size(); i++) {
+    if (!lines[i].is_access_modifier || lines[i - 1].is_pp_directive) continue;
+    if (mode == EmptyLineBeforeAccessStyle::Never) {
+      lines[i].empty_lines_before = 0;
+    } else if (mode == EmptyLineBeforeAccessStyle::Always || lines[i - 1].opens == OpenKind::None) {
+      bool starts_block = lines[i - 1].is_comment_only || lines[i - 1].is_access_modifier;
+      if (!starts_block) lines[i].empty_lines_before = std::max(lines[i].empty_lines_before, 1);
+    } else {
+      lines[i].empty_lines_before = 0;
+    }
+  }
+}
+
 std::string render_emitted(std::vector<EmittedLine> &emitted, const FormatStyle &style) {
+  if (style.align_consecutive_macros) align_consecutive(emitted, style, &EmittedLine::macro_pos);
+  if (style.align_consecutive_assignments)
+    align_consecutive(emitted, style, &EmittedLine::assign_pos);
   align_trailing_comments(emitted, style);
 
   std::string out;
@@ -499,10 +755,32 @@ std::string render_emitted(std::vector<EmittedLine> &emitted, const FormatStyle 
       out += el.comment;
     }
   }
-  if (!out.empty() && out.back() != '\n') {
+  return out;
+}
+
+/* InsertNewlineAtEOF and LineEnding, applied to the whole result. */
+std::string finish_text(std::string out, const std::string &orig, const FormatStyle &style) {
+  if (!out.empty() && out.back() != '\n' &&
+      (style.insert_newline_at_eof || (!orig.empty() && orig.back() == '\n'))) {
     out += '\n';
   }
-  return out;
+  size_t lf = 0, crlf = 0;
+  for (size_t i = 0; i < orig.size(); i++) {
+    if (orig[i] != '\n') continue;
+    if (i > 0 && orig[i - 1] == '\r') crlf++;
+    else lf++;
+  }
+  bool use_crlf = style.line_ending == LineEndingStyle::CRLF;
+  if (style.line_ending == LineEndingStyle::DeriveLF) use_crlf = crlf > lf;
+  if (style.line_ending == LineEndingStyle::DeriveCRLF) use_crlf = crlf >= lf;
+  std::string res;
+  res.reserve(out.size() + (use_crlf ? out.size() / 16 : 0));
+  for (size_t i = 0; i < out.size(); i++) {
+    if (out[i] == '\r' && i + 1 < out.size() && out[i + 1] == '\n') continue;
+    if (out[i] == '\n' && use_crlf) res += '\r';
+    res += out[i];
+  }
+  return res;
 }
 
 bool overlaps_ranges(uint32_t s, uint32_t e, const std::vector<LineRange> &ranges) {
@@ -538,6 +816,9 @@ std::string format_lines(std::vector<UnwrappedLine> &lines, const FormatStyle &s
       annotate_line(line, style);
     }
   }
+
+  join_short_lines(lines, style);
+  join_template_headers(lines, style);
 
   /* Range-restricted formatting (--lines=<start>:<end>):
      Only reformat unwrapped lines overlapping `ranges`; copy untouched lines
@@ -582,6 +863,7 @@ std::string format_lines(std::vector<UnwrappedLine> &lines, const FormatStyle &s
         j++;
       }
       out += render_emitted(hunk, style);
+      out += '\n';
       cur_orig_line = (size_t)hunk_end + 1;
       i = j - 1;
     }
@@ -594,6 +876,7 @@ std::string format_lines(std::vector<UnwrappedLine> &lines, const FormatStyle &s
   }
 
   sort_include_blocks(lines, style);
+  separate_access_modifiers(lines, style);
 
   std::vector<EmittedLine> emitted;
   emitted.reserve(lines.size() + 16);
@@ -620,7 +903,7 @@ std::string format_lines(std::vector<UnwrappedLine> &lines, const FormatStyle &s
     }
   }
 
-  return render_emitted(emitted, style);
+  return finish_text(render_emitted(emitted, style), orig_src, style);
 }
 
 } // namespace edgfmt

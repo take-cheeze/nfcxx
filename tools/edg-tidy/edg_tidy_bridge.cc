@@ -1659,6 +1659,24 @@ static void tidy_check_type(a_type_ptr type) {
       }
       case iek_field: {
         a_field_ptr f = (a_field_ptr)entry->entity.ptr;
+        a_line_number mline = 0;
+        if (f && !f->compiler_generated &&
+            tidy_in_primary(&f->source_corresp.decl_position, &mline)) {
+          a_type_ptr ft = skip_typerefs(f->type);
+          const a_boolean is_ref = ft && ft->kind == tk_pointer &&
+                                   (ft->variant.pointer.is_reference ||
+                                    ft->variant.pointer.is_rvalue_reference);
+          if (is_ref || (f_get_type_qualifiers(f->type, TRUE) & TQ_CONST) != 0) {
+            const char *fname = tidy_name(&f->source_corresp);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "member '%s' %s", fname ? fname : "<unnamed>",
+                     is_ref ? "is a reference" : "is const qualified");
+            push_sem_diag(EDG_SEM_CONST_OR_REF_MEMBER,
+                          "cppcoreguidelines-avoid-const-or-ref-data-members",
+                          (uint32_t)mline, (uint32_t)f->source_corresp.decl_position.column,
+                          msg, fname);
+          }
+        }
         if (type->kind == tk_class && f && !f->compiler_generated &&
             f->source_corresp.access == as_public) {
           a_line_number fline = 0;

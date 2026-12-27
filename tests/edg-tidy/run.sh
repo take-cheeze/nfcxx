@@ -1027,6 +1027,182 @@ assert_contains "google-default-arguments" "$out_w4t2" "[google-default-argument
 assert_contains "bugprone-easily-swappable-parameters" "$out_w4t2" "[bugprone-easily-swappable-parameters]"
 assert_contains "modernize-use-nodiscard" "$out_w4t2" "[modernize-use-nodiscard]"
 
+echo "=== 18. Wave 5 checks (expected lines are clang-tidy 18's) ==="
+w5_checks='-*,readability-avoid-nested-conditional-operator,readability-avoid-unconditional-preprocessor-if,readability-avoid-return-with-void-value,readability-misplaced-array-index,readability-simplify-subscript-expr,readability-uniqueptr-delete-release,misc-unused-alias-decls,misc-non-copyable-objects,misc-misleading-bidirectional,bugprone-suspicious-realloc-usage,bugprone-string-literal-with-embedded-nul,bugprone-*-array-mismatch,bugprone-misplaced-*-alloc,bugprone-unsafe-functions,cert-err52-cpp,cert-dcl58-cpp,cppcoreguidelines-avoid-capturing-lambda-coroutines,google-readability-avoid-underscore-in-googletest-name'
+cat > "$TMP/w5.cpp" <<'EOF'
+#include <csetjmp>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#if 0
+int dead;
+#endif
+#if (1)
+#endif
+
+namespace fs_alias = std;
+namespace used_alias = std;
+used_alias::string g_s;
+
+int nested(int a, int b) { return a ? (b ? 1 : 2) : 3; }
+void vret();
+void vcall() { return vret(); }
+int idx(int *p) { return 0[p] + 1["ab"]; }
+int sub(std::string &s) { return s.data()[1]; }
+void urel(std::unique_ptr<int> p) { delete p.release(); }
+void ral(void *p, void *q, size_t n) { p = std::realloc(p, n); q = realloc(p, n); }
+const char *nul = "a\0b";
+std::string nul2 = "\x00";
+const char ok_nul[] = "ab\0";
+std::string_view sv1 = nullptr;
+std::string_view sv2{nullptr};
+void ptrs() {
+  std::unique_ptr<int> a(new int[3]);
+  std::unique_ptr<int[]> b(new int[3]);
+  std::shared_ptr<int> c(new int[3]);
+}
+void al(char *s, int n) {
+  void *a = malloc(strlen(s + 1));
+  void *b = malloc(strlen(s) + 1);
+  char *c = (char *)malloc(n) + 10;
+  char *d = new char[strlen(s + 1)];
+}
+void unsafe(char *d, const char *s, FILE *f) {
+  gets(d);
+  rewind(f);
+  setbuf(f, d);
+  asctime(nullptr);
+}
+jmp_buf env;
+void jmp() { if (setjmp(env)) return; longjmp(env, 1); }
+namespace std { int injected; }
+void deref(FILE *f) { FILE copy = *f; }
+void byval(FILE f);
+void wait(std::condition_variable &cv, std::unique_lock<std::mutex> &l, bool r) {
+  if (r) { cv.wait(l); }
+  while (r) { cv.wait(l); }
+  cv.wait(l, [&] { return r; });
+}
+EOF
+cat > "$TMP/w5b.cpp" <<'EOF'
+namespace a {
+namespace b {
+int x;
+int y;
+}
+}  // namespace wrong
+namespace {
+int q;
+int r;
+}
+namespace one { int z; }
+#define TEST(a, b) void a##b()
+#define TEST_F(a, b) void a##b##f()
+TEST(Foo_Test, Bar) {}
+TEST(Foo, DISABLED_Bar_baz) {}
+TEST_F(Foo, DISABLED_Ok) {}
+struct Task { };
+void lam(int v) {
+  auto c = [v]() -> Task { co_return; };
+}
+// ‮ rtl
+EOF
+for f in w5 w5b; do
+  "$BIN" --fast --checks="$w5_checks" "$TMP/$f.cpp" > "$TMP/$f.raw" || true
+  sed -n "s/.*$f\.cpp://p" "$TMP/$f.raw" > "$TMP/$f.out"
+done
+cat > "$TMP/w5.want" <<'EOF'
+11:2: warning: preprocessor condition is always 'false', consider removing both the condition and its contents [readability-avoid-unconditional-preprocessor-if]
+14:2: warning: preprocessor condition is always 'true', consider removing condition but leaving its contents [readability-avoid-unconditional-preprocessor-if]
+17:11: warning: namespace alias decl 'fs_alias' is unused [misc-unused-alias-decls]
+21:40: warning: conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators [readability-avoid-nested-conditional-operator]
+23:16: warning: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+24:26: warning: confusing array subscript expression, usually the index is inside the [] [readability-misplaced-array-index]
+24:33: warning: confusing array subscript expression, usually the index is inside the [] [readability-misplaced-array-index]
+25:36: warning: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+26:37: warning: prefer '= nullptr' to reset 'unique_ptr<>' objects [readability-uniqueptr-delete-release]
+27:44: warning: 'p' may be set to null if 'realloc' fails, which may result in a leak of the original buffer [bugprone-suspicious-realloc-usage]
+29:20: warning: truncated string literal with embedded NUL character [bugprone-string-literal-with-embedded-nul]
+34:26: warning: unique pointer to non-array is initialized with array [bugprone-unique-ptr-array-mismatch]
+36:26: warning: shared pointer to non-array is initialized with array [bugprone-shared-ptr-array-mismatch]
+39:13: warning: addition operator is applied to the argument of strlen instead of its result [bugprone-misplaced-operator-in-strlen-in-alloc]
+41:13: warning: arithmetic operation is applied to the result of malloc() instead of its size-like argument [bugprone-misplaced-pointer-arithmetic-in-alloc]
+42:13: warning: addition operator is applied to the argument of strlen instead of its result [bugprone-misplaced-operator-in-strlen-in-alloc]
+45:3: warning: function 'gets' is insecure, was deprecated and removed in C11 and C++14; 'fgets' should be used instead [bugprone-unsafe-functions]
+46:3: warning: function 'rewind' has no error detection; 'fseek' should be used instead [bugprone-unsafe-functions]
+47:3: warning: function 'setbuf' has no error detection; 'setvbuf' should be used instead [bugprone-unsafe-functions]
+48:3: warning: function 'asctime' is not bounds-checking and non-reentrant; 'strftime' should be used instead [bugprone-unsafe-functions]
+51:18: warning: do not call 'setjmp'; consider using exception handling instead [cert-err52-cpp]
+51:39: warning: do not call 'longjmp'; consider using exception handling instead [cert-err52-cpp]
+52:21: warning: modification of 'std' namespace can result in undefined behavior [cert-dcl58-cpp]
+53:28: warning: 'copy' declared as type 'FILE', which is unsafe to copy; did you mean 'FILE *'? [misc-non-copyable-objects]
+53:35: warning: expression has opaque data structure type 'FILE'; type should only be used as a pointer and not dereferenced [misc-non-copyable-objects]
+54:17: warning: 'f' declared as type 'FILE', which is unsafe to copy; did you mean 'FILE *'? [misc-non-copyable-objects]
+EOF
+cat > "$TMP/w5b.want" <<'EOF'
+14:6: warning: avoid using "_" in test suite name "Foo_Test" according to Googletest FAQ [google-readability-avoid-underscore-in-googletest-name]
+15:11: warning: avoid using "_" in test name "Bar_baz" according to Googletest FAQ [google-readability-avoid-underscore-in-googletest-name]
+19:12: warning: coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime [cppcoreguidelines-avoid-capturing-lambda-coroutines]
+21:1: warning: comment contains misleading bidirectional Unicode characters [misc-misleading-bidirectional]
+EOF
+assert_eq "wave5 diagnostics" "$(cat "$TMP/w5.out")" "$(cat "$TMP/w5.want")"
+assert_eq "wave5 googletest, coroutine, bidi" "$(cat "$TMP/w5b.out")" "$(cat "$TMP/w5b.want")"
+
+# Constructs the checks above must leave alone.
+cat > "$TMP/w5ok.cpp" <<'EOF'
+#include <memory>
+#if FOO
+#endif
+namespace used = std;
+used::size_t sz;
+int a(int x, int (*f)(int)) { return x ? f(x > 1 ? 1 : 2) : 0; }
+void b() { auto l = [] { return 1; }; (void)l; return; }
+void c(int *p, unsigned n) {
+  int *old = p;
+  p = (int *)realloc(p, n);
+  std::unique_ptr<int[]> u(new int[3]);
+  void *m = malloc(strlen("x") + 1);
+  obj.rewind(); s->gets(x);
+}
+namespace std { template <> struct hash<int> {}; }
+EOF
+out_w5ok="$("$BIN" --fast --checks="$w5_checks" "$TMP/w5ok.cpp")"
+assert_not_contains "wave5 negatives" "$out_w5ok" "warning:"
+
+{
+  echo 'namespace a {'; for i in $(seq 1 12); do echo "int v$i;"; done; echo '}'
+  echo 'namespace b::c {'; for i in $(seq 1 12); do echo "int x$i;"; done; echo '}  // namespace wrong'
+  echo 'namespace {'; for i in $(seq 1 12); do echo "int w$i;"; done; echo '}  // anonymous namespace'
+} > "$TMP/w5ns.cpp"
+out_w5ns="$("$BIN" --fast --checks='-*,google-readability-namespace-comments' "$TMP/w5ns.cpp")"
+assert_contains "namespace comment missing" "$out_w5ns" "14:1: warning: namespace 'a' not terminated with a closing comment"
+assert_contains "namespace comment wrong" "$out_w5ns" "28:2: warning: namespace 'b::c' ends with a comment that refers to a wrong namespace 'wrong'"
+assert_not_contains "anonymous namespace comment ok" "$out_w5ns" ":42:"
+"$BIN" --fast --checks='-*,google-readability-namespace-comments' --fix "$TMP/w5ns.cpp" >/dev/null || true
+assert_contains "--fix namespace comment" "$(cat "$TMP/w5ns.cpp")" "}  // namespace a"
+
+cat > "$TMP/w5sem.cpp" <<'EOF'
+struct C { const int a = 0; int &r; const int *p; int v; };
+EOF
+out_w5sem="$("$BIN" --semantic --checks='-*,cppcoreguidelines-avoid-const-or-ref-data-members' "$TMP/w5sem.cpp")"
+assert_contains "const data member" "$out_w5sem" "member 'a' is const qualified"
+assert_contains "reference data member" "$out_w5sem" "member 'r' is a reference"
+assert_not_contains "pointer to const member" "$out_w5sem" "member 'p'"
+
+# Wave 5 aliases
+for alias in cert-err09-cpp cert-err61-cpp cert-dcl54-cpp cert-msc30-c cert-msc32-c cert-msc54-cpp \
+  cert-exp42-c cert-flp37-c cert-msc24-c cert-msc33-c cert-fio38-c \
+  cppcoreguidelines-c-copy-assignment-signature cppcoreguidelines-macro-to-enum \
+  cppcoreguidelines-non-private-member-variables-in-classes; do
+  assert_contains "alias $alias" "$("$BIN" --list-checks --checks="-*,$alias")" "$alias"
+done
+
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

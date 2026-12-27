@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <regex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2868,6 +2869,510 @@ void check_wave4_rules(const SourceBuffer &buf,
   }
 }
 
+/* ---- Wave 5 ---- */
+
+/* True if a string literal has a `\0` / `\x00` escape, which truncates a
+   std::string built from it. */
+bool has_embedded_nul(const std::string &lit) {
+  if (lit.find('R') < lit.find('"')) return false; /* raw string */
+  for (size_t i = 0; i + 1 < lit.size(); ++i) {
+    if (lit[i] != '\\') continue;
+    size_t j = i + 1;
+    if (lit[j] == 'x') {
+      size_t k = ++j;
+      while (k < lit.size() && lit[k] == '0') ++k;
+      if (k > j && !std::isxdigit(static_cast<unsigned char>(lit[k]))) return true;
+    } else if (lit[j] >= '0' && lit[j] <= '7') {
+      int value = 0;
+      for (size_t k = j; k < j + 3 && k < lit.size() && lit[k] >= '0' && lit[k] <= '7'; ++k) {
+        value = value * 8 + (lit[k] - '0');
+      }
+      if (value == 0) return true;
+    }
+    i = j; /* skip the escaped character */
+  }
+  return false;
+}
+
+/* Does the line hold unterminated bidirectional embeddings or isolates? */
+bool has_unbalanced_bidi(const std::string &line) {
+  int embed = 0, isolate = 0;
+  for (size_t i = 0; i + 2 < line.size(); ++i) {
+    if (static_cast<unsigned char>(line[i]) != 0xE2) continue;
+    unsigned char b = line[i + 1], c = line[i + 2];
+    if (b == 0x80 && (c == 0xAA || c == 0xAB || c == 0xAD || c == 0xAE)) ++embed;
+    else if (b == 0x80 && c == 0xAC && embed > 0) --embed;
+    else if (b == 0x81 && c >= 0xA6 && c <= 0xA8) ++isolate;
+    else if (b == 0x81 && c == 0xA9 && isolate > 0) --isolate;
+  }
+  return embed > 0 || isolate > 0;
+}
+
+void check_wave5_rules(const SourceBuffer &buf,
+                       const std::vector<Tok> &toks,
+                       bool is_cpp,
+                       const CheckFilter &filter,
+                       std::vector<Diagnostic> &out) {
+  const bool do_nested = filter.is_enabled("readability-avoid-nested-conditional-operator");
+  const bool do_uncond_pp = filter.is_enabled("readability-avoid-unconditional-preprocessor-if");
+  const bool do_void_ret = filter.is_enabled("readability-avoid-return-with-void-value");
+  const bool do_index = filter.is_enabled("readability-misplaced-array-index");
+  const bool do_subscript = is_cpp && filter.is_enabled("readability-simplify-subscript-expr");
+  const bool do_del_rel = is_cpp && filter.is_enabled("readability-uniqueptr-delete-release");
+  const bool do_alias = is_cpp && filter.is_enabled("misc-unused-alias-decls");
+  const bool do_noncopy = filter.is_enabled("misc-non-copyable-objects");
+  const bool do_bidi = filter.is_enabled("misc-misleading-bidirectional");
+  const bool do_realloc = filter.is_enabled("bugprone-suspicious-realloc-usage");
+  const bool do_nul = is_cpp && filter.is_enabled("bugprone-string-literal-with-embedded-nul");
+  const bool do_uptr_arr = is_cpp && filter.is_enabled("bugprone-unique-ptr-array-mismatch");
+  const bool do_sptr_arr = is_cpp && filter.is_enabled("bugprone-shared-ptr-array-mismatch");
+  const bool do_strlen = filter.is_enabled("bugprone-misplaced-operator-in-strlen-in-alloc");
+  const bool do_alloc_arith = filter.is_enabled("bugprone-misplaced-pointer-arithmetic-in-alloc");
+  const bool do_unsafe = filter.is_enabled("bugprone-unsafe-functions");
+  const bool do_setjmp = is_cpp && filter.is_enabled("cert-err52-cpp");
+  const bool do_std_ns = is_cpp && filter.is_enabled("cert-dcl58-cpp");
+  const bool do_coro = is_cpp && filter.is_enabled("cppcoreguidelines-avoid-capturing-lambda-coroutines");
+  const bool do_ns_comment = is_cpp && filter.is_enabled("google-readability-namespace-comments");
+  const bool do_gtest = is_cpp && filter.is_enabled("google-readability-avoid-underscore-in-googletest-name");
+
+  const size_t n = toks.size();
+  const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
+  const auto id = [&](size_t i, const char *s) { return i < n && toks[i].is_id(s); };
+  const auto report = [&](const Tok &t, const char *check, std::string msg) {
+    out.push_back({buf.path, t.line, t.col, check, std::move(msg), {}, false});
+  };
+  const auto is_open = [](int k) {
+    return k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACE || k == EDG_TOK_LBRACKET;
+  };
+  const auto is_close = [](int k) {
+    return k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACE || k == EDG_TOK_RBRACKET;
+  };
+  /* A `[` that starts a lambda, as opposed to a subscript or an attribute. */
+  const auto is_lambda_intro = [&](size_t i) {
+    if (!is_cpp || kind(i) != EDG_TOK_LBRACKET || kind(i + 1) == EDG_TOK_LBRACKET) return false;
+    if (i == 0) return true;
+    const Tok &p = toks[i - 1];
+    if (p.kind == EDG_TOK_IDENTIFIER) return p.text == "return" || p.text == "co_return";
+    return p.kind != EDG_TOK_RPAREN && p.kind != EDG_TOK_RBRACKET &&
+           p.kind != EDG_TOK_LBRACKET && p.kind != EDG_TOK_STRING;
+  };
+  /* Body `{` of the lambda whose intro is at `i`, or npos. */
+  const auto lambda_body = [&](size_t i) -> size_t {
+    size_t j = find_matching(toks, i);
+    if (j == std::string::npos) return j;
+    for (++j; j < n; ++j) {
+      if (kind(j) == EDG_TOK_LBRACE) return j;
+      if (kind(j) == EDG_TOK_LPAREN) {
+        j = find_matching(toks, j);
+        if (j == std::string::npos) return j;
+      } else if (kind(j) == EDG_TOK_SEMI || is_close(kind(j))) {
+        break;
+      }
+    }
+    return std::string::npos;
+  };
+
+  /* Names of variables declared with one of the given standard class templates
+     or plain types: `name<...> [*&] var` and `name [*&] var`. */
+  std::unordered_set<std::string> containers, unique_ptrs, files;
+  for (size_t i = 0; i + 1 < n; ++i) {
+    if (kind(i) != EDG_TOK_IDENTIFIER) continue;
+    const std::string &s = toks[i].text;
+    std::unordered_set<std::string> *set = nullptr;
+    if (s == "string" || s == "wstring" || s == "string_view" || s == "vector" ||
+        s == "array" || s == "span") set = &containers;
+    else if (s == "unique_ptr") set = &unique_ptrs;
+    else if (s == "FILE") set = &files;
+    if (!set) continue;
+    size_t j = i + 1;
+    if (kind(j) == EDG_TOK_LT) {
+      int depth = 0;
+      for (; j < n && kind(j) != EDG_TOK_SEMI; ++j) {
+        if (kind(j) == EDG_TOK_LT) ++depth;
+        else if (kind(j) == EDG_TOK_GT) --depth;
+        else if (kind(j) == EDG_TOK_GT_GT) depth -= 2;
+        if (depth <= 0) break;
+      }
+      ++j;
+    }
+    bool pointer = false;
+    while (kind(j) == EDG_TOK_STAR || kind(j) == EDG_TOK_AMP || id(j, "const")) {
+      pointer = pointer || kind(j) == EDG_TOK_STAR;
+      ++j;
+    }
+    if (kind(j) != EDG_TOK_IDENTIFIER) continue;
+    if (set == &files && !pointer) {
+      if (do_noncopy && !id(i ? i - 1 : n, "typedef")) {
+        report(toks[j], "misc-non-copyable-objects",
+               "'" + toks[j].text + "' declared as type 'FILE', which is unsafe to copy; did you mean 'FILE *'?");
+      }
+    } else {
+      set->insert(toks[j].text);
+    }
+  }
+
+  std::unordered_set<size_t> nested_reported;
+  for (size_t i = 0; i < n; ++i) {
+    const Tok &t = toks[i];
+
+    if (do_nested && t.kind == EDG_TOK_QUESTION) {
+      /* Look through the branches of this `?` for a directly nested one. */
+      int depth = 0, skip_at = 0;
+      for (size_t j = i + 1; j < n; ++j) {
+        const int k = kind(j);
+        if (is_open(k)) {
+          ++depth;
+          const bool call = k != EDG_TOK_LPAREN ||
+                            (kind(j - 1) == EDG_TOK_IDENTIFIER && !id(j - 1, "return"));
+          if (call && !skip_at) skip_at = depth;
+        } else if (is_close(k)) {
+          if (skip_at == depth) skip_at = 0;
+          if (--depth < 0) break;
+        } else if (depth == 0 && (k == EDG_TOK_SEMI || k == EDG_TOK_COMMA)) {
+          break;
+        } else if (k == EDG_TOK_QUESTION && !skip_at) {
+          size_t s = j;
+          while (s > i + 1) {
+            const Tok &p = toks[s - 1];
+            if (p.kind == EDG_TOK_QUESTION || p.kind == EDG_TOK_COLON ||
+                p.kind == EDG_TOK_LPAREN || p.is_id("return")) break;
+            --s;
+          }
+          if (nested_reported.insert(j).second) {
+            report(toks[s], "readability-avoid-nested-conditional-operator",
+                   "conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators");
+          }
+        }
+      }
+    }
+
+    /* A function definition returning plain `void`. */
+    if (do_void_ret && t.is_id("void") && kind(i + 1) == EDG_TOK_IDENTIFIER) {
+      size_t j = i + 1;
+      while (kind(j + 1) == EDG_TOK_COLON_COLON && kind(j + 2) == EDG_TOK_IDENTIFIER) j += 2;
+      if (kind(j + 1) == EDG_TOK_LPAREN) {
+        size_t rp = find_matching(toks, j + 1);
+        size_t b = rp == std::string::npos ? n : rp + 1;
+        while (id(b, "const") || id(b, "noexcept") || id(b, "override") || id(b, "final")) ++b;
+        size_t end = kind(b) == EDG_TOK_LBRACE ? find_matching(toks, b) : std::string::npos;
+        for (size_t k = b + 1; end != std::string::npos && k < end; ++k) {
+          size_t body = std::string::npos;
+          if (is_lambda_intro(k)) {
+            body = lambda_body(k);
+          } else if (id(k, "class") || id(k, "struct")) {
+            for (size_t m = k + 1; m < end && kind(m) != EDG_TOK_SEMI; ++m) {
+              if (kind(m) == EDG_TOK_LBRACE) { body = m; break; }
+              if (kind(m) == EDG_TOK_ASSIGN || kind(m) == EDG_TOK_RPAREN) break;
+            }
+          }
+          if (body != std::string::npos) {
+            size_t close = find_matching(toks, body);
+            if (close == std::string::npos) break;
+            k = close;
+          } else if (id(k, "return") && kind(k + 1) != EDG_TOK_SEMI) {
+            report(toks[k], "readability-avoid-return-with-void-value",
+                   "return statement within a void function should not have a specified return value");
+          }
+        }
+      }
+    }
+
+    if (do_index && (t.kind == EDG_TOK_NUMBER || t.kind == EDG_TOK_STRING) &&
+        kind(i + 1) == EDG_TOK_LBRACKET && !id(i ? i - 1 : n, "operator")) {
+      report(t, "readability-misplaced-array-index",
+             "confusing array subscript expression, usually the index is inside the []");
+    }
+
+    if (do_subscript && t.kind == EDG_TOK_IDENTIFIER && containers.count(t.text) &&
+        kind(i + 1) == EDG_TOK_DOT && id(i + 2, "data") && kind(i + 3) == EDG_TOK_LPAREN &&
+        kind(i + 4) == EDG_TOK_RPAREN && kind(i + 5) == EDG_TOK_LBRACKET) {
+      report(toks[i + 2], "readability-simplify-subscript-expr",
+             "accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'?");
+    }
+
+    if (do_del_rel && t.is_id("delete") && kind(i + 1) == EDG_TOK_IDENTIFIER &&
+        unique_ptrs.count(toks[i + 1].text) && kind(i + 2) == EDG_TOK_DOT && id(i + 3, "release")) {
+      report(t, "readability-uniqueptr-delete-release",
+             "prefer '= nullptr' to reset 'unique_ptr<>' objects");
+    }
+
+    if (do_alias && t.is_id("namespace") && kind(i + 1) == EDG_TOK_IDENTIFIER &&
+        kind(i + 2) == EDG_TOK_ASSIGN && !is_header_path(buf.path)) {
+      const std::string &name = toks[i + 1].text;
+      bool used = false;
+      for (size_t j = 0; j < n && !used; ++j) {
+        used = j != i + 1 && toks[j].is_id(name.c_str());
+      }
+      if (!used) {
+        report(toks[i + 1], "misc-unused-alias-decls",
+               "namespace alias decl '" + name + "' is unused");
+      }
+    }
+
+    if (do_noncopy && t.kind == EDG_TOK_STAR && i > 0 && kind(i + 1) == EDG_TOK_IDENTIFIER &&
+        files.count(toks[i + 1].text)) {
+      const Tok &p = toks[i - 1];
+      if (p.kind == EDG_TOK_ASSIGN || p.kind == EDG_TOK_LPAREN || p.kind == EDG_TOK_COMMA ||
+          p.is_id("return")) {
+        report(t, "misc-non-copyable-objects",
+               "expression has opaque data structure type 'FILE'; type should only be used as a pointer and not dereferenced");
+      }
+    }
+
+    /* p = realloc(p, n), unless p was saved in another variable first. */
+    if (do_realloc && t.kind == EDG_TOK_ASSIGN && i > 0 && kind(i - 1) == EDG_TOK_IDENTIFIER) {
+      size_t c = i + 1;
+      while (id(c, "std") || kind(c) == EDG_TOK_COLON_COLON) ++c;
+      /* Skip a C cast in front of the call. */
+      if (kind(c) == EDG_TOK_LPAREN) {
+        size_t rp = find_matching(toks, c);
+        if (rp != std::string::npos) c = rp + 1;
+      }
+      if (id(c, "realloc") && kind(c + 1) == EDG_TOK_LPAREN &&
+          id(c + 2, toks[i - 1].text.c_str()) && kind(c + 3) == EDG_TOK_COMMA) {
+        bool saved = false;
+        for (size_t j = 1; j + 1 < i && !saved; ++j) {
+          saved = kind(j - 1) == EDG_TOK_ASSIGN && toks[j].is_id(toks[i - 1].text.c_str()) &&
+                  kind(j + 1) == EDG_TOK_SEMI;
+        }
+        if (!saved) {
+          report(toks[i + 1], "bugprone-suspicious-realloc-usage",
+                 "'" + toks[i - 1].text + "' may be set to null if 'realloc' fails, which may result in a leak of the original buffer");
+        }
+      }
+    }
+
+    if (do_nul && (t.is_id("string") || t.is_id("string_view")) && kind(i + 1) == EDG_TOK_IDENTIFIER) {
+      size_t v = i + 2;
+      if (kind(v) == EDG_TOK_ASSIGN || kind(v) == EDG_TOK_LPAREN || kind(v) == EDG_TOK_LBRACE) ++v;
+      if (kind(v) == EDG_TOK_STRING && has_embedded_nul(toks[v].text) &&
+          (kind(v + 1) == EDG_TOK_SEMI || kind(v + 1) == EDG_TOK_RPAREN ||
+           kind(v + 1) == EDG_TOK_RBRACE)) {
+        report(toks[v], "bugprone-string-literal-with-embedded-nul",
+               "truncated string literal with embedded NUL character");
+      }
+    }
+
+    /* unique_ptr<T> p(new T[n]) without [] in the template argument. */
+    const bool is_uptr = do_uptr_arr && t.is_id("unique_ptr");
+    const bool is_sptr = do_sptr_arr && t.is_id("shared_ptr");
+    if ((is_uptr || is_sptr) && kind(i + 1) == EDG_TOK_LT) {
+      int depth = 0;
+      bool array = false;
+      size_t j = i + 1;
+      for (; j < n && kind(j) != EDG_TOK_SEMI; ++j) {
+        if (kind(j) == EDG_TOK_LT) ++depth;
+        else if (kind(j) == EDG_TOK_GT) --depth;
+        else if (kind(j) == EDG_TOK_GT_GT) depth -= 2;
+        else if (kind(j) == EDG_TOK_LBRACKET) array = true;
+        if (depth <= 0) break;
+      }
+      ++j;
+      if (kind(j) == EDG_TOK_IDENTIFIER) ++j;
+      if (!array && (kind(j) == EDG_TOK_LPAREN || kind(j) == EDG_TOK_LBRACE) && id(j + 1, "new")) {
+        for (size_t k = j + 2; k < n; ++k) {
+          if (kind(k) == EDG_TOK_LBRACKET) {
+            report(toks[j + 1],
+                   is_uptr ? "bugprone-unique-ptr-array-mismatch" : "bugprone-shared-ptr-array-mismatch",
+                   std::string(is_uptr ? "unique" : "shared") +
+                       " pointer to non-array is initialized with array");
+            break;
+          }
+          if (kind(k) != EDG_TOK_IDENTIFIER && kind(k) != EDG_TOK_COLON_COLON) break;
+        }
+      }
+    }
+
+    const bool is_alloc_call =
+        (t.is_id("malloc") || t.is_id("calloc") || t.is_id("alloca") || t.is_id("realloc")) &&
+        kind(i + 1) == EDG_TOK_LPAREN;
+    if (do_strlen && (is_alloc_call || t.is_id("new"))) {
+      size_t open = i + 1;
+      if (t.is_id("new")) {
+        while (kind(open) == EDG_TOK_IDENTIFIER || kind(open) == EDG_TOK_COLON_COLON) ++open;
+        if (kind(open) != EDG_TOK_LBRACKET) open = n;
+      }
+      size_t close = open < n ? find_matching(toks, open) : std::string::npos;
+      for (size_t j = open + 1; close != std::string::npos && j < close; ++j) {
+        if (!(id(j, "strlen") || id(j, "wcslen") || id(j, "strnlen")) || kind(j + 1) != EDG_TOK_LPAREN) continue;
+        size_t rp = find_matching(toks, j + 1);
+        if (rp != std::string::npos && rp >= j + 4 && kind(rp - 2) == EDG_TOK_PLUS &&
+            kind(rp - 1) == EDG_TOK_NUMBER && toks[rp - 1].text == "1") {
+          report(t, "bugprone-misplaced-operator-in-strlen-in-alloc",
+                 "addition operator is applied to the argument of strlen instead of its result");
+        }
+      }
+    }
+    if (do_alloc_arith && is_alloc_call) {
+      size_t close = find_matching(toks, i + 1);
+      if (close != std::string::npos &&
+          (kind(close + 1) == EDG_TOK_PLUS || kind(close + 1) == EDG_TOK_MINUS)) {
+        /* The diagnostic starts at the cast in front of the call, if any. */
+        size_t s = i;
+        if (s >= 2 && kind(s - 1) == EDG_TOK_RPAREN && kind(s - 2) == EDG_TOK_STAR) {
+          while (s > 0 && kind(s) != EDG_TOK_LPAREN) --s;
+        }
+        report(toks[s], "bugprone-misplaced-pointer-arithmetic-in-alloc",
+               "arithmetic operation is applied to the result of " + t.text +
+                   "() instead of its size-like argument");
+      }
+    }
+
+    /* A call of a free function (not a member and not a declaration of one). */
+    if ((do_unsafe || do_setjmp) && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
+      size_t p = i;
+      if (p >= 1 && kind(p - 1) == EDG_TOK_COLON_COLON) p -= (p >= 2 && id(p - 2, "std")) ? 2 : 1;
+      const bool free_call =
+          p == 0 || (kind(p - 1) != EDG_TOK_DOT && kind(p - 1) != EDG_TOK_ARROW &&
+                     kind(p - 1) != EDG_TOK_STAR && kind(p - 1) != EDG_TOK_AMP &&
+                     (kind(p - 1) != EDG_TOK_IDENTIFIER || id(p - 1, "return")));
+      if (free_call && do_unsafe) {
+        static const struct { const char *name, *why, *instead; } kUnsafe[] = {
+            {"gets", "is insecure, was deprecated and removed in C11 and C++14", "fgets"},
+            {"asctime", "is not bounds-checking and non-reentrant", "strftime"},
+            {"asctime_r", "is not bounds-checking and non-reentrant", "strftime"},
+            {"rewind", "has no error detection", "fseek"},
+            {"setbuf", "has no error detection", "setvbuf"},
+            {"bcmp", "is deprecated", "memcmp"},
+            {"bcopy", "is deprecated", "memmove"},
+            {"bzero", "is deprecated", "memset"},
+            {"getpw", "is dangerous as it may overflow the provided buffer", "getpwuid"},
+            {"vfork", "is insecure as it can lead to denial of service situations in the parent process", "posix_spawn"},
+        };
+        for (const auto &u : kUnsafe) {
+          if (t.text == u.name) {
+            report(t, "bugprone-unsafe-functions",
+                   "function '" + t.text + "' " + u.why + "; '" + u.instead + "' should be used instead");
+          }
+        }
+      }
+      if (free_call && do_setjmp && (t.text == "setjmp" || t.text == "longjmp")) {
+        report(t, "cert-err52-cpp",
+               "do not call '" + t.text + "'; consider using exception handling instead");
+      }
+    }
+
+    /* Anything but an explicit specialization added to namespace std. */
+    if (do_std_ns && t.is_id("namespace") && id(i + 1, "std") && kind(i + 2) == EDG_TOK_LBRACE) {
+      size_t end = find_matching(toks, i + 2);
+      for (size_t s = i + 3; end != std::string::npos && s < end;) {
+        const bool specialization = id(s, "template") && kind(s + 1) == EDG_TOK_LT && kind(s + 2) == EDG_TOK_GT;
+        size_t e = s, name = s;
+        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE &&
+               kind(e) != EDG_TOK_LPAREN && kind(e) != EDG_TOK_ASSIGN; ++e) {
+          if (kind(e) == EDG_TOK_IDENTIFIER) name = e;
+        }
+        if (!specialization && e > s) {
+          report(toks[name], "cert-dcl58-cpp",
+                 "modification of 'std' namespace can result in undefined behavior");
+          break;
+        }
+        for (; e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LBRACE; ++e) {}
+        if (kind(e) == EDG_TOK_LBRACE) e = find_matching(toks, e);
+        if (e == std::string::npos) break;
+        s = e + 1;
+        if (kind(s) == EDG_TOK_SEMI) ++s;
+      }
+    }
+
+    if (do_coro && is_lambda_intro(i) && kind(i + 1) != EDG_TOK_RBRACKET) {
+      size_t body = lambda_body(i);
+      size_t end = body == std::string::npos ? body : find_matching(toks, body);
+      for (size_t j = body + 1; end != std::string::npos && j < end; ++j) {
+        if (is_lambda_intro(j)) {
+          size_t inner = lambda_body(j);
+          if (inner != std::string::npos) {
+            size_t close = find_matching(toks, inner);
+            if (close == std::string::npos) break;
+            j = close;
+            continue;
+          }
+        }
+        if (id(j, "co_await") || id(j, "co_return") || id(j, "co_yield")) {
+          report(t, "cppcoreguidelines-avoid-capturing-lambda-coroutines",
+                 "coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime");
+          break;
+        }
+      }
+    }
+
+    if (do_ns_comment && t.is_id("namespace") && !id(i ? i - 1 : n, "using")) {
+      std::string name;
+      size_t j = i + 1;
+      while (kind(j) == EDG_TOK_IDENTIFIER || kind(j) == EDG_TOK_COLON_COLON) name += toks[j++].text;
+      size_t end = kind(j) == EDG_TOK_LBRACE ? find_matching(toks, j) : std::string::npos;
+      /* Upstream's google default: ShortNamespaceLines = 10. */
+      if (end != std::string::npos && toks[end].line - t.line + 1 > 10) {
+        const Tok &close = toks[end];
+        std::string rest(buf.line_text(close.line).substr(close.col));
+        size_t p = rest.find_first_not_of(" \t");
+        rest = p == std::string::npos ? "" : rest.substr(p);
+        static const std::regex comment_re(
+            "^/[/*] *(end +(of +)?)?(anonymous +|unnamed +)?namespace( +([A-Za-z0-9_:]+))?\\.? *(\\*/)?[ \\t\\r]*$",
+            std::regex::icase);
+        std::smatch m;
+        const bool matched = std::regex_match(rest, m, comment_re);
+        const std::string what = name.empty() ? "anonymous namespace" : "namespace '" + name + "'";
+        Diagnostic d{buf.path, close.line, close.col, "google-readability-namespace-comments", "", {}, false};
+        if (!matched) {
+          d.message = what + " not terminated with a closing comment";
+          if (rest.empty()) {
+            d.fixes.push_back({close.offset + 1, 0,
+                               name.empty() ? "  // namespace" : "  // namespace " + name});
+          }
+          out.push_back(std::move(d));
+        } else if (m[5].str() != name) {
+          d.col = close.col + 1;
+          d.message = what + " ends with a comment that refers to a wrong namespace '" + m[5].str() + "'";
+          out.push_back(std::move(d));
+        }
+      }
+    }
+
+    if (do_gtest && (t.is_id("TEST") || t.is_id("TEST_F") || t.is_id("TEST_P") ||
+                     t.is_id("TYPED_TEST") || t.is_id("TYPED_TEST_P")) &&
+        kind(i + 1) == EDG_TOK_LPAREN && kind(i + 2) == EDG_TOK_IDENTIFIER &&
+        kind(i + 3) == EDG_TOK_COMMA && kind(i + 4) == EDG_TOK_IDENTIFIER) {
+      for (size_t a : {i + 2, i + 4}) {
+        std::string name = toks[a].text;
+        if (name.rfind("DISABLED_", 0) == 0) name.erase(0, 9);
+        if (name.find('_') != std::string::npos) {
+          report(toks[a], "google-readability-avoid-underscore-in-googletest-name",
+                 std::string("avoid using \"_\" in test ") + (a == i + 2 ? "suite " : "") + "name \"" +
+                     name + "\" according to Googletest FAQ");
+        }
+      }
+    }
+  }
+
+  /* Line-based checks on the source text. */
+  if (do_uncond_pp || do_bidi) {
+    for (uint32_t ln = 1; ln <= buf.line_count(); ++ln) {
+      const std::string line(buf.line_text(ln));
+      if (do_uncond_pp) {
+        static const std::regex if_re(
+            "^[ \\t]*#[ \\t]*if[ \\t]+\\(?[ \\t]*(0|1|true|false)[ \\t]*\\)?[ \\t]*(//.*|/\\*.*)?$");
+        std::smatch m;
+        if (std::regex_match(line, m, if_re)) {
+          const bool always = m[1] == "1" || m[1] == "true";
+          const uint32_t col = static_cast<uint32_t>(line.find('#') + 2);
+          out.push_back({buf.path, ln, col, "readability-avoid-unconditional-preprocessor-if",
+                         always ? "preprocessor condition is always 'true', consider removing condition but leaving its contents"
+                                : "preprocessor condition is always 'false', consider removing both the condition and its contents",
+                         {}, false});
+        }
+      }
+      if (do_bidi && has_unbalanced_bidi(line)) {
+        size_t c = std::min(line.find("//"), line.find("/*"));
+        if (c != std::string::npos) {
+          out.push_back({buf.path, ln, static_cast<uint32_t>(c + 1), "misc-misleading-bidirectional",
+                         "comment contains misleading bidirectional Unicode characters", {}, false});
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void run_tier1_checks(const SourceBuffer &buf,
@@ -2918,6 +3423,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave2_token_rules(buf, code, is_cpp, filter, out_diags);
   check_wave3_rules(buf, code, macros, includes, is_cpp, filter, out_diags);
   check_wave4_rules(buf, code, defines, is_cpp, filter, out_diags);
+  check_wave5_rules(buf, code, is_cpp, filter, out_diags);
 }
 
 
