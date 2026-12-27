@@ -4131,6 +4131,17 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   if (!(do_moved || do_names || do_complex || do_suspend || do_coref)) return;
   const std::vector<FunctionSpan> functions = function_definitions(toks);
 
+  /* Where each `name(...);` is, so a definition looks its declarations up. */
+  std::unordered_map<std::string, std::vector<size_t>> declared;
+  for (size_t j = 1; do_names && j + 1 < n; ++j) {
+    if (kind(j) != EDG_TOK_IDENTIFIER || kind(j + 1) != EDG_TOK_LPAREN || kind(j - 1) == EDG_TOK_DOT ||
+        kind(j - 1) == EDG_TOK_ARROW) {
+      continue;
+    }
+    const size_t close = find_matching(toks, j + 1);
+    if (close != npos && kind(close + 1) == EDG_TOK_SEMI) declared[toks[j].text].push_back(j);
+  }
+
   for (const FunctionSpan &f : functions) {
     if (do_complex) {
       const int score = cognitive_complexity(toks, f.body, f.end);
@@ -4225,13 +4236,9 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     /* A definition and an earlier declaration that name parameters differently. */
     if (do_names) {
       const std::vector<std::string> mine = parameter_names(toks, f.open, f.close);
-      for (size_t j = 1; j + 1 < f.name; ++j) {
-        if (kind(j + 1) != EDG_TOK_LPAREN || toks[j].text != toks[f.name].text ||
-            kind(j - 1) == EDG_TOK_DOT || kind(j - 1) == EDG_TOK_ARROW) {
-          continue;
-        }
+      for (size_t j : declared[toks[f.name].text]) {
+        if (j >= f.name) break;
         const size_t close = find_matching(toks, j + 1);
-        if (close == npos || kind(close + 1) != EDG_TOK_SEMI) continue;
         const std::vector<std::string> theirs = parameter_names(toks, j + 1, close);
         bool differ = false;
         for (size_t p = 0; theirs.size() == mine.size() && p < mine.size(); ++p) {
