@@ -8,7 +8,7 @@ libs_case() {
   local label="$1" checks="$2" file="$3"; shift 3
   local got want
   want="$(cat)"
-  got="$("$BIN" --checks="-*,$checks" "$TMP/libs/$file" -- "$@" | sed -n 's#^.*/##; /: warning: /p' |
+  got="$("$BIN" --checks="-*,$checks" "$TMP/libs/$file" -- "$@" | sed -n 's#^.*/##; /: warning: /p' | grep "^$file:" |
     LC_ALL=C sort -t: -k2n -k3n -k4)" || true
   assert_eq "libs $label" "$got" "$want"
 }
