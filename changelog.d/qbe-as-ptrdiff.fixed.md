@@ -1,1 +1,0 @@
-- `tools/qbe-as` compiles with GCC 11.

@@ -235,6 +235,14 @@ RT_SHARED int gc_protect(const MV *v) {
 #endif
 RT_SHARED void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
+/* before a reference is stored in the object o where it may be a frozen one (the runtime's own variables of an object):
+ * "Tenured objects" */
+#if GC_TENURE
+static void gc_remember(void *o);
+#define GC_REMEMBER(o) do { if (HDR(o)->listed) gc_remember(o); } while (0)
+#else
+#define GC_REMEMBER(o) ((void)0)
+#endif
 static void gc_collect(void);
 static void gc_due(void);
 static void *gc_alloc_dirty(uint8_t kind, size_t size);
@@ -934,6 +942,7 @@ typedef struct BigLink {
 static BigLink *big_objects = NULL;
 static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
 static size_t pool_nchunks = 0, pool_cap = 0;
+static char *pool_empty = NULL; /* the chunks with no object (the sweep), which pool_chunks has not: each links the next */
 
 /* room for one more in pool_chunks */
 static int pool_chunk_room(void) {
@@ -950,7 +959,9 @@ static int pool_chunk_room(void) {
 /* POOL_BLOCKS: past the first POOL_BLOCKS_AFTER bytes a program on Linux cuts its chunks from blocks of a huge page's size and
  * alignment, which the kernel is asked to back with one: a page fault for each 4 KiB was a seventh of the time of the
  * translator scripts/monomir-to-pathb.rb. The walking pool gives no chunk back, so none has to be malloc's own.
- * -DMRBBC_POOL_BLOCKS=0 takes every chunk from malloc. */
+ * -DMRBBC_POOL_BLOCKS=0 takes every chunk from malloc. The blocks come several at a time, more as the pool grows: malloc puts
+ * its header before each aligned allocation, so the next one starts a whole block later, and a pool made of single blocks took
+ * twice its size of the heap. (The part of a run that is not used yet has no memory behind it.) */
 #ifndef MRBBC_POOL_BLOCKS
 #if defined(__linux__) && UINTPTR_MAX > 0xffffffffu
 #define MRBBC_POOL_BLOCKS 1
@@ -961,6 +972,7 @@ static int pool_chunk_room(void) {
 #if MRBBC_POOL_BLOCKS
 #include <sys/mman.h>
 #define POOL_BLOCK ((size_t)2 << 20)
+#define POOL_RUN_MAX ((size_t)64 << 20)
 #ifndef MRBBC_POOL_BLOCKS_AFTER
 #define MRBBC_POOL_BLOCKS_AFTER ((size_t)4 << 20)
 #endif
@@ -969,12 +981,20 @@ static char *pool_chunk_new(void) {
   char *c;
   if ((size_t)(end - next) < POOL_CHUNK && pool_nchunks * POOL_CHUNK + 1 > MRBBC_POOL_BLOCKS_AFTER && POOL_CHUNK <= POOL_BLOCK) {
     void *b = NULL;
-    if (posix_memalign(&b, POOL_BLOCK, POOL_BLOCK) == 0) {
+    size_t run = pool_nchunks * POOL_CHUNK / 4 & ~(POOL_BLOCK - 1);  /* a quarter of the pool */
+    if (run < POOL_BLOCK) run = POOL_BLOCK;
+    if (run > POOL_RUN_MAX) run = POOL_RUN_MAX;
+    while (posix_memalign(&b, POOL_BLOCK, run) != 0) {
+      b = NULL;
+      if (run == POOL_BLOCK) break;
+      run = POOL_BLOCK;
+    }
+    if (b != NULL) {
 #ifdef MADV_HUGEPAGE
-      (void)madvise(b, POOL_BLOCK, MADV_HUGEPAGE);  /* (a kernel without huge pages gives the small ones) */
+      (void)madvise(b, run, MADV_HUGEPAGE);  /* (a kernel without huge pages gives the small ones) */
 #endif
       next = b;
-      end = next + POOL_BLOCK;
+      end = next + run;
     }
   }
   if ((size_t)(end - next) < POOL_CHUNK) return malloc(POOL_CHUNK);
@@ -1005,7 +1025,10 @@ static void *raw_alloc(size_t n, unsigned *block) {
   }
   if ((size_t)(pool_end - pool_next) < sz) {
     char *chunk;
-    if (!pool_chunk_room() || (chunk = pool_chunk_new()) == NULL) return NULL;
+    if (!pool_chunk_room()) return NULL;
+    chunk = pool_empty;
+    if (chunk != NULL) pool_empty = *(char **)(void *)chunk;
+    else if ((chunk = pool_chunk_new()) == NULL) return NULL;
     pool_chunks[pool_nchunks++] = chunk;
     /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
     while ((size_t)(pool_end - pool_next) >= POOL_G) {
@@ -8478,6 +8501,7 @@ static IvList *obj_iv_room(MObj *o, long need, long oneed) {
     l->sdefs = old->sdefs;
     l->ext = old->ext;
   }
+  GC_REMEMBER(o); /* (after the allocation, which may tenure it) */
   o->iv = l;
   if (old != NULL) {
     ivar_epoch++;
@@ -8529,6 +8553,7 @@ static MV *obj_ivar_add_at(const MV *self, long sym, long j) {
       iv_ord(l)[l->nord++] = (unsigned char)j;
       if (o->hi <= j) o->hi = (unsigned char)(j + 1);
     }
+    GC_REMEMBER(o);
     o->slot[j].val = nil_value();
     return &o->slot[j].val;
   }
@@ -9491,6 +9516,7 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
       v = obj_ivar_at(o, j, sym);
     } else v = obj_ivar_find(o, name, &sym, &j);
     if (v != NULL) {
+      GC_REMEMBER(o);
       rc_set_item(v, *val);
       return;
     }
@@ -21972,6 +21998,10 @@ static MV str_part(const MStr *s, long off, long n) {
       }
 #endif
       parent->cap = 0;
+#if GC_TENURE
+      /* a tenured parent is not traced, so its owner (which refers to nothing) is tenured with it ("Tenured objects") */
+      if (HDR(parent)->listed) HDR(owner)->listed = HDR(owner)->marked = 1;
+#endif
       parent->ascii_len = (long)(uintptr_t)owner;
       HDR(parent)->multi = 1;
     }
@@ -40958,6 +40988,110 @@ void mrbbc_gc_mark_maybe(uintptr_t w) {
 #endif
 }
 
+#if GC_TENURE
+/* ---- Tenured objects ----
+ * A frozen Array or plain object, once each of its references is to a tenured object, can never refer to one that is made
+ * later: nothing below it has to be traced again. Such an object that a collection reached is tenured by the sweep (the
+ * header's `listed` bit): its mark bit stays set, so the next collections stop at it, and it is not freed. A frozen String
+ * refers to nothing. The sweep meets the objects in the order of their addresses, so a tree made from its leaves up is
+ * tenured in one collection or a few. So a program that keeps a large frozen structure (a parsed file) pays for it once.
+ *
+ * What is dead among them is freed by a full collection, which takes the bit from every object first (gc_untenure): GC.start
+ * and every other collection but the threshold's, and that one too once the tenured bytes are twice the live bytes of the
+ * last full collection (gc_tenure_due).
+ *
+ * The only references stored in a frozen object are the runtime's own (a singleton class kept in its owner, say): those
+ * places say GC_REMEMBER(o) first, which makes o an ordinary object again and a root until the next full collection. An object
+ * with rarer parts (singleton methods), or an unboxed Float (which its first reader boxes in place), is not tenured. The
+ * classes of the tenured objects are roots too (an anonymous class may have no other reference). */
+#define TENURE_CLS_MAX 64
+static MClass *tenure_cls[TENURE_CLS_MAX];
+static void **tenure_rem;
+static size_t tenure_cls_n, tenure_rem_n, tenure_rem_cap;
+static size_t gc_tenured;                          /* the bytes of the tenured objects (of the last sweep) */
+static size_t gc_tenure_due = GC_MIN_THRESHOLD / 2; /* a full collection once they are more */
+static int gc_minor;                               /* the collection leaves the tenured objects as they are */
+static void gc_remember(void *o) {
+  if (tenure_rem_n == tenure_rem_cap) {
+    size_t cap = tenure_rem_cap ? tenure_rem_cap * 2 : 16;
+    void **r = realloc(tenure_rem, cap * sizeof *r);
+    if (r == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    tenure_rem = r;
+    tenure_rem_cap = cap;
+  }
+  tenure_rem[tenure_rem_n++] = o;
+  HDR(o)->listed = HDR(o)->marked = 0;
+}
+
+/* whether v refers to nothing that a collection must reach through it: an immediate, or an object that is tenured or static */
+static inline int tenure_value(const MV *v) {
+  const GCHdr *h;
+#if MRBBC_VALUE != 16
+  if ((v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return v->w != MRBBC_W_FLTIV;
+  h = HDR((const void *)(uintptr_t)v->w);
+#else
+  switch (tag_of(v)) {
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: return 1;
+    case MRBBC_STR: case MRBBC_ARY: case MRBBC_OBJ: h = HDR(ptr_of(v)); break;
+    default: return 0;
+  }
+#endif
+  return h->listed || (h->stack && h->marked); /* (a static object of the lowering, or a literal's Float, is born marked) */
+}
+
+static int new_plain(MClass *c);
+/* an instance of a class whose instances have no variables of the runtime's own */
+static int tenure_class(MClass *c) {
+  size_t i;
+  for (i = tenure_cls_n; i > 0; i--) {
+    if (tenure_cls[i - 1] == c) return 1;
+  }
+  if (tenure_cls_n == TENURE_CLS_MAX || !new_plain(c)) return 0;
+  tenure_cls[tenure_cls_n++] = c;
+  return 1;
+}
+
+/* the sweep asks of a marked, frozen object whether it is tenured from now on */
+static int tenure_ready(const GCHdr *h) {
+  const void *p = h + 1;
+  long k;
+  switch (h->kind) {
+    case GC_STR:
+      if (((const MStr *)p)->sub) return 0;
+      if (str_is_view(p)) HDR(str_view_owner(p))->listed = HDR(str_view_owner(p))->marked = 1; /* (it refers to nothing) */
+      return 1;
+    case GC_ARY: {
+      const MAry *a = p;
+      if (h->multi != 0 || a->fd != NULL) return 0;
+      for (k = 0; k < a->len; k++) {
+        if (!tenure_value(&a->items[k])) return 0;
+      }
+      return 1;
+    }
+    case GC_OBJ: {
+      const MObj *o = p;
+      if (o->iv != NULL || o->pk_ref || o->ordered) return 0;
+      for (k = 0; k < o->hi; k++) {
+        if (!iv_unset(&o->slot[k].val) && !tenure_value(&o->slot[k].val)) return 0;
+      }
+      return tenure_class(o->cls);
+    }
+    default: return 0;
+  }
+}
+
+static void untenure_one(GCHdr *h, void *ctx) {
+  (void)ctx;
+  if (h->listed) h->listed = h->marked = 0;
+}
+/* before a full collection: no object is tenured */
+static void gc_untenure(void) {
+  if (gc_tenured != 0) gc_each_object(untenure_one, NULL);
+  gc_tenured = 0;
+  tenure_cls_n = tenure_rem_n = 0;
+}
+#endif
+
 static void mark_error_roots(const MrbbcGCFrame *top) {
   const MrbbcGCFrame *f;
   for (f = top; f != NULL; f = f->prev) {
@@ -41027,6 +41161,10 @@ static void mark_root_set(void) {
   for (i = 0; i < (size_t)rc_arena_n; i++) mark_value(&rc_arena[i]);  /* (the natives' arena: what their C locals hold) */
 #endif
   if (entry_ret != NULL) mark_value(entry_ret);
+#if GC_TENURE
+  for (i = 0; i < tenure_cls_n; i++) mark_obj(tenure_cls[i]);
+  for (i = 0; i < tenure_rem_n; i++) mark_obj(tenure_rem[i]);
+#endif
   /* the objects of a world image being restored (and the frame of the values it is setting) */
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
   mark_error_roots(gc_top);
@@ -41048,8 +41186,8 @@ static void mark_roots(void) {
 }
 #endif
 
-/* Frees an unmarked object and the buffers it owns. */
-static void free_object(GCHdr *h) {
+/* What an unmarked object owns, freed: its cell is the caller's to free. */
+static inline void free_owned(GCHdr *h) {
   void *p = h + 1;
 #if MRBBC_GC_SETS
   set_remove(p);
@@ -41110,6 +41248,11 @@ static void free_object(GCHdr *h) {
     default: break;
   }
   gc_count--;
+}
+
+/* Frees an unmarked object and the buffers it owns. */
+static void free_object(GCHdr *h) {
+  free_owned(h);
 #if !MRBBC_GC_MMTK
   raw_free(h, hdr_block(h));  /* under MMTk the cell is MMTk's: released after this collection's weak-reference phase */
 #endif
@@ -41162,13 +41305,74 @@ static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
 #endif
 #if !GC_TRACE_ON
 #elif MRBBC_GC_WALK
+/* A marked object at the sweep: its mark is cleared, unless it is tenured, or is now */
+static inline void sweep_kept(GCHdr *h) {
+#if GC_TENURE
+  if (h->listed || (h->frozen && tenure_ready(h))) {
+    h->listed = 1;
+    gc_tenured += sizeof(GCHdr) + h->size;
+    return;
+  }
+#endif
+  h->marked = 0;
+}
 static void sweep(void) {
   BigLink **pp = &big_objects;
-  size_t live = 0, i;
+  size_t live = 0, i, used = 0;
+  void **tail[POOL_SMALL / POOL_G + 1];
+#if GC_TENURE
+  gc_tenured = 0;
+#endif
+  /* The free lists are made again, each in the order of the addresses, so that objects made one after the other are near each
+   * other; and a chunk with no object left leaves pool_chunks for pool_empty, to be cut into cells of any size. */
+  for (i = 0; i <= POOL_SMALL / POOL_G; i++) {
+    pool_free[i] = NULL;
+    tail[i] = &pool_free[i];
+  }
+  for (i = 0; i < pool_nchunks; i++) {
+    char *q = pool_chunks[i];
+    const int current = i + 1 == pool_nchunks;
+    char *end = current ? pool_next : pool_chunks[i] + POOL_CHUNK;
+    size_t kept = 0;
+    void **was[POOL_SMALL / POOL_G + 1]; /* the lists' ends before this chunk */
+    memcpy(was, tail, sizeof was);
+    while (q < end) {
+      GCHdr *h = (GCHdr *)(void *)q;
+      const size_t k = hdr_block(h);
+      __builtin_prefetch(q + 512);
+      if (k == 0) abort(); /* a cell with no size class: the walk cannot go on */
+      if (h->stack && h->kind != 0) { /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
+        kept++;
+      } else if (h->kind != 0 && (h->marked || rc_trace_keeps(h))) {
+        sweep_kept(h);
+        live += sizeof(GCHdr) + h->size;
+        kept++;
+      } else {
+        if (h->kind != 0) {
+          if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+          free_owned(h);
+          h->kind = 0;
+        }
+        *tail[k] = q;
+        tail[k] = (void **)(void *)(q + POOL_LINK_OFF);
+      }
+      q += k * 16;
+    }
+    if (kept == 0 && !current) {
+      memcpy(tail, was, sizeof was);
+      *(char **)(void *)pool_chunks[i] = pool_empty;
+      pool_empty = pool_chunks[i];
+    } else {
+      pool_chunks[used++] = pool_chunks[i];
+    }
+  }
+  for (i = 0; i <= POOL_SMALL / POOL_G; i++) *tail[i] = NULL;
+  pool_nchunks = used;
+  /* (after the pool's, which a big frozen Array's items are) */
   while (*pp != NULL) {
     GCHdr *h = (GCHdr *)(void *)((char *)*pp + sizeof(BigLink));
     if (h->marked || rc_trace_keeps(h)) {
-      h->marked = 0;
+      sweep_kept(h);
       live += sizeof(GCHdr) + h->size;
       pp = &(*pp)->next;
     } else {
@@ -41178,25 +41382,6 @@ static void sweep(void) {
 #endif
       if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
       free_object(h);
-    }
-  }
-  for (i = 0; i < pool_nchunks; i++) {
-    char *q = pool_chunks[i];
-    char *end = i + 1 == pool_nchunks ? pool_next : pool_chunks[i] + POOL_CHUNK;
-    while (q < end) {
-      GCHdr *h = (GCHdr *)(void *)q;
-      size_t sz = (size_t)hdr_block(h) * 16;
-      if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
-      if (h->kind != 0 && !h->stack) {  /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
-        if (h->marked || rc_trace_keeps(h)) {
-          h->marked = 0;
-          live += sizeof(GCHdr) + h->size;
-        } else {
-          if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
-          free_object(h);
-        }
-      }
-      q += sz;
     }
   }
   gc_live = live;
@@ -41638,7 +41823,16 @@ static size_t auto_threshold(void) { return (size_t)MRBBC_RC_DRAIN; }
 #else
 /* (A packed array's buffer is live bytes a collection does not visit, so it earns no more garbage before the next one: reading
  * its records makes short-lived views only, which would pile up to twice the buffer.) */
-static size_t auto_threshold(void) { return grow_threshold(gc_live > pk_live ? gc_live - pk_live : 0); }
+static size_t auto_threshold(void) {
+  const size_t live = gc_live > pk_live ? gc_live - pk_live : 0;
+#if GC_TENURE
+  /* the tenured bytes are swept over, but not traced: they earn half of the garbage that others do */
+  const size_t old = gc_tenured < live ? gc_tenured : live;
+  return grow_threshold(live - old + old / 2);
+#else
+  return grow_threshold(live);
+#endif
+}
 #endif
 
 #if MRBBC_GC_MMTK
@@ -42032,6 +42226,9 @@ static void meth_cache_prune(void) {
 }
 #endif
 static void gc_collect(void) {
+#if GC_TENURE
+  int tenure_full;
+#endif
 #if MRBBC_STABLE_LOOKUP
   size_t stable_freed;
 #endif
@@ -42057,6 +42254,11 @@ static void gc_collect(void) {
   if (rc_pins_n != 0) qsort(rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp);
 #endif
   gray_n = 0;
+#if GC_TENURE
+  tenure_full = !gc_minor;
+  gc_minor = 0; /* (what asks for a collection in any other way asks for a full one) */
+  if (tenure_full) gc_untenure();
+#endif
   mark_roots();
 #if MRBBC_RC_CYCLES
   rc_cycle_report();  /* before anything is freed: the dead objects' fields are still whole */
@@ -42075,6 +42277,9 @@ static void gc_collect(void) {
   meth_cache_prune();
 #endif
   sweep();
+#if GC_TENURE
+  if (tenure_full) gc_tenure_due = gc_live * 2 > GC_MIN_THRESHOLD / 2 ? gc_live * 2 : GC_MIN_THRESHOLD / 2;
+#endif
 #if MRBBC_STABLE_LOOKUP
   if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) METH_TABLES_CHANGED(), CLASSES_FREED();
 #endif
@@ -42102,6 +42307,9 @@ static void gc_due(void) {
   rc_drain();
   if (gc_forced || gc_live > rc_full_due) gc_collect();  /* (cycles and saturated counts grew the live bytes) */
 #else
+#if GC_TENURE
+  gc_minor = gc_tenured <= gc_tenure_due;
+#endif
   gc_collect();
 #endif
 }
