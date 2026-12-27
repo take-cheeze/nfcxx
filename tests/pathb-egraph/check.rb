@@ -13,6 +13,7 @@
 #
 # Exit status 1 on any failure.
 
+require 'etc'
 require_relative '../../scripts/pathb-egraph'
 
 # Converted SSA text of every function of an IR file that pathb-ssa.rb converts (a function the converter cannot
@@ -87,9 +88,8 @@ rescue Unsupported => e
   [:skip, e.class.name]
 end
 
-def check_goldens(files)
-  totals = Hash.new(0)
-  failures = []
+# Checks the files, adding to totals (counts) and failures (messages).
+def check_golden_files(files, totals, failures)
   files.each do |f|
     # The whole module's functions and globals: a call in one function reaches the others.
     module_forms = ssa_texts(f).flat_map { |t| read_forms(t) } + read_forms(File.read(f)).select { |g| head(g) == "global" }
@@ -138,6 +138,41 @@ def check_goldens(files)
       rescue Fail, Unsupported => e
         failures << "#{File.basename(f)} #{text[/\(ssa-function ("[^"]*")/, 1]}: #{e.message}"
       end
+    end
+  end
+end
+
+# The files are independent of each other: they are dealt, the largest first, to one process per processor (EGRAPH_JOBS), and
+# the counts and failures of the processes are put together.
+def check_goldens(files)
+  totals = Hash.new(0)
+  failures = []
+  jobs = Integer(ENV.fetch("EGRAPH_JOBS", Etc.nprocessors)).clamp(1, files.size)
+  parts = Array.new(jobs) { [] }
+  files.sort_by { |f| -File.size(f) }.each_with_index { |f, i| parts[i % jobs] << f }
+  workers = parts.map do |part|
+    reader, writer = IO.pipe(binmode: true)
+    pid = fork do
+      reader.close
+      counts = Hash.new(0)
+      messages = []
+      check_golden_files(part, counts, messages)
+      writer.write(Marshal.dump([counts.to_a, messages]))
+      writer.close
+      exit!(0)
+    end
+    writer.close
+    [pid, reader, part]
+  end
+  workers.each do |pid, reader, part|
+    result = reader.read
+    _, status = Process.wait2(pid)
+    if status.success?
+      counts, messages = Marshal.load(result)
+      counts.each { |key, n| totals[key] += n }
+      failures.concat(messages)
+    else
+      failures << "the process of #{part.map { |f| File.basename(f) }.join(' ')} ended with #{status}"
     end
   end
   puts "#{failures.empty? ? 'ok  ' : 'FAIL'} goldens: #{totals[:functions]} functions from #{files.size} files verified after optimization, " \

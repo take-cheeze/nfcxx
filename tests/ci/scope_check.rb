@@ -93,6 +93,13 @@ workflow = File.read(File.expand_path('../../.github/workflows/ci.yml', __dir__)
 check.call('ci.yml takes the test matrix from the selection step') do
   workflow.include?('fromJSON(needs.pathb-changes.outputs.test_matrix)') && workflow.include?('test_matrix: ${{ steps.paths.outputs.test_matrix }}')
 end
+# What a leg runs from the isolated trees must start the general suites when it changes.
+matrix.flat_map { |entry| entry['run'].scan(%r{(?:#{CiScope::ISOLATED_PREFIXES.join('|')})[\w./-]+}) }.uniq.each do |path|
+  check.call("a change to #{path}, which a test leg runs, selects the general suites") do
+    CiScope.select('pull_request', [path])['full_ci'] == 'true'
+  end
+end
+check.call('ci.yml tests no leg by its name') { !workflow.match?(/if:.*matrix\.name\s*==/) }
 check.call('ci.yml has no gcc_only gating (comments aside)') do
   workflow.lines.reject { |line| line.lstrip.start_with?('#') }.none? { |line| line.include?('gcc_only') }
 end
@@ -126,7 +133,7 @@ check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_s
 end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
-MRBBC_LEGS = ['reader and runtime (value 8)', 'Cortex-M4 (qemu) value cases'].freeze
+MRBBC_LEGS = ['reader and runtime (values 8, 4 and 16)', 'Cortex-M4 (qemu) value cases'].freeze
 
 def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc = false, nfld = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
