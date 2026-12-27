@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <stddef.h>
 #include <cstring>
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v) {
