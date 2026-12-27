@@ -108,6 +108,18 @@ int main() {
   });
   CHECK(z[999] == 1999 && shadowed == 7);
 
+  // a policy passed by value, as a generic lambda gets it: a non-const lvalue, and a temporary
+  auto by_value = [&](auto policy) {
+    std::fill(policy, z.begin(), z.end(), 1.0);
+    std::copy(policy, x.begin(), x.end(), z.begin());
+    return std::transform_reduce(policy, z.begin(), z.end(), 0.0, std::plus<>(), [](double v) { return v; });
+  };
+  double sum = 0;
+  for (double v : x) sum += v;
+  CHECK(by_value(std::execution::par_unseq) == sum);
+  auto temporary = std::execution::par_unseq;
+  CHECK(std::reduce(std::move(temporary), z.begin(), z.end()) == sum);
+
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
 }

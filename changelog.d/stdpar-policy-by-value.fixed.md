@@ -1,0 +1,1 @@
+- stdpar: a `par_unseq` policy passed by value (or as a temporary) ran on the host threads instead of the GPU.
