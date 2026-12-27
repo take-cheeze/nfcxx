@@ -12,6 +12,11 @@ g++ -B scripts/nfld-bin -shared part.o -o libpart.so
 otherwise (`NFCXX_NFLD_BACKEND=ruby` or `mrbbc` picks one). The native build:
 `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld`. Both write the same bytes.
 
+`scripts/nfld-or-ld` in place of `scripts/nfld-bin` runs the system's linker for what nfld does not do (below), which it says with exit
+status 3; an error in the program is an error, with status 1. `NFLD_FALLBACK_LOG=FILE` gets a line with the reason for each such link.
+`NFCXX_LD=nfld` and `-fuse-ld=nfld` give the compiler this directory, in nfcxx and in the Rust route (`scripts/mrustc-monomir.sh`): gcc's
+own `-fuse-ld=` takes a fixed list of names.
+
 ## What it links
 
 Programs against glibc, libstdc++ and libgcc, by `-pie`, `-no-pie`, `-static` and `-static-pie`, and shared libraries: exceptions,
@@ -27,7 +32,8 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
 - Read-only, code and data segments, RELRO, a symbol table, debug information as it comes; `-s`, `-S`.
 - Equal strings of several files are one (sections with `SHF_MERGE` and `SHF_STRINGS`, of one-byte characters), unless `-O0` is given: a C++
   program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
-  than four fifths of them, as there is little to gain. A string that ends another one is not merged with it.
+  than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
+  and constants (`.rodata.cst16`) are merged the same way.
 - Thin archives, and debug sections compressed with zlib (`Nfld::Inflate`, as mrbbc's runtime has no Zlib).
 
 rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
@@ -68,18 +74,26 @@ commons, and strings are not merged, which the last link does. GNU ld, gold, lld
   library has for that address. A function whose address it uses has that address in its PLT entry, for the libraries too; the
   entry then has a slot of its own, filled by a `JUMP_SLOT` relocation, whose lookup passes over the entry itself.
 - The versions of the libraries' symbols (`.gnu.version_r`), `.gnu.hash`.
-- Always `-z now`: every function is found at the start, through `GLOB_DAT` relocations of the GOT, which is then read-only.
-  `-z lazy` is taken and has no effect, so a library whose missing function is never called does not load.
+- A library's function is found at its first call, as with GNU ld (`.got.plt`, `.rela.plt`), so a library whose missing function is never
+  called loads. With `-z now` (what some systems' gcc gives) it is found at the start, through a slot of the GOT that is then read-only.
+- What a shared library needs and nothing has is a program's error, unless `--allow-shlib-undefined`: the libraries that libraries need are
+  looked for in `-rpath-link`, `-rpath`, their own run path, `LD_LIBRARY_PATH`, `-L` and the system's directories. A library that needs one
+  that is not found is not checked (GNU ld warns).
+- An address in a read-only section that the dynamic linker has to write (`DT_TEXTREL`): a warning, nothing with `-z notext`, an error with
+  `-z text`.
+
+## Addresses
+
+`-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
+to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
 
 ## What it does not do
 
-An error: linker scripts, other machines, debug sections compressed with zstd, LTO objects, relocations of read-only sections
-(`-z notext`), objects of more than 65279 sections.
+An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
+sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
-Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`. Equal constants (`.rodata.cst16`) and
-strings of wide characters are not merged. A name that a shared library needs and no input has is not reported.
-
-`gcc -fuse-ld=` takes a fixed list of names, so nfcxx's `NFCXX_LD` cannot select nfld with gcc as its linker driver.
+Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and
+`-z cet-report=error` (nfld does not look at the objects' CET marks).
 
 ## Speed
 

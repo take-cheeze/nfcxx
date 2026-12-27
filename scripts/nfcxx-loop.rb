@@ -688,12 +688,12 @@ end
 # loop assigned, then each array element in order (appended). A refusal goes to standard
 # error with status 2 (the driver ends with it, as before); a value option given last prints the statement that makes the driver
 # end as the bash did (loop_no_value). The statements are the ones the bash read loop and apply loop made.
-# the -fuse-ld=NAME values whose ld.NAME program is on PATH (command -v ld.NAME in the bash: an executable file, not a directory)
+# nfld (docs/notes/nfld.md), which is this repository's, and the -fuse-ld=NAME values whose ld.NAME program is on PATH (command -v ld.NAME in the bash: an executable file, not a directory)
 def ld_on_path(argv)
   names = argv.map { |a| a[/\A-fuse-ld=(.+)\z/, 1] }.compact.reject(&:empty?).uniq
   dirs = ENV.fetch("PATH", "").split(":")
   names.select do |n|
-    dirs.any? do |d|
+    n == "nfld" || dirs.any? do |d|
       f = File.join(d.empty? ? "." : d, "ld.#{n}")
       File.file?(f) && File.executable?(f)
     end

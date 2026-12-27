@@ -300,12 +300,14 @@ end
 %w[docs/notes/nfld.md tools/ocamlbc/ocaml_lower.cpp lib/ast/rb/a.rb].each do |path|
   check.call("the nfld filter leaves out #{path}") { !nfld_matches.call(path) }
 end
-Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options)\.sh\z/).each do |file| # (run.sh runs options.sh)
+Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu)\.sh\z/).each do |file| # (run.sh runs options.sh and gnu.sh)
   check.call("the nfld job runs tests/nfld/#{file}") do
     ci_workflow.fetch('jobs').fetch('nfld').fetch('steps').any? { |step| step['run'].to_s.include?("tests/nfld/#{file}") }
   end
 end
-check.call('run.sh runs options.sh') { File.read(File.join(repo, 'tests/nfld/run.sh')).include?('"$here/options.sh"') }
+%w[options gnu].each do |name|
+  check.call("run.sh runs #{name}.sh") { File.read(File.join(repo, 'tests/nfld/run.sh')).include?("\"$here/#{name}.sh\"") }
+end
 
 # mrustc: as ocamlbc, its job is selected by its own filter and must have run when selected.
 check.call('mrustc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, true), nil, 'pull_request'); true }

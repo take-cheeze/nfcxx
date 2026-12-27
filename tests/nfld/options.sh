@@ -249,7 +249,7 @@ if [ "$(names skewed)" = "$(names twice)" ]; then ok; else bad "debug names besi
 mkdir -p root/lib; echo 'int in_root = 1;' > in-root.c; gcc -c in-root.c && ar rcs root/lib/libreal.a in-root.o; echo 'GROUP ( /lib/libreal.a )' > root/lib/libscript.a
 echo 'extern int in_root; void _start(void) { in_root++; }' > use-root.c; gcc -fno-pic -c use-root.c
 ruby "$repo/scripts/nfld.rb" -o rooted use-root.o --sysroot="$work/root" -L=/lib -lscript && says "--sysroot" "in_root" sh -c "nm rooted | sed -n 's/.* D //p' | grep in_root"
-echo 'V { extern "C++" { "f(int)"; }; };' > cxx.map; refuses 'extern "C++" is not supported' -shared --version-script=cxx.map in-root.o
+echo 'V { extern "C++" { "f(int)"; }; };' > cxx.map; leaves 'extern "C++" is not supported' -shared --version-script=cxx.map in-root.o
 
 # other compilers' own ways to call a linker, where they are installed: rustc (a cdylib has a version script), Go with cgo
 if command -v rustc > /dev/null; then
@@ -352,7 +352,7 @@ says "-r: names with versions stay" "f@@V1" sh -c "echo '__asm__(\".symver g, f@
 export NFCXX_NFLD_BACKEND=ruby
 same_bytes -r rel1.o rel2.o reld.o -L. -Wl,-lrel
 refuses "-r with -shared" -r -shared rel1.o
-refuses "-r with --gc-sections" -r --gc-sections rel1.o
+leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
 

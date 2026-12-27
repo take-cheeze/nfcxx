@@ -7,8 +7,9 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
 . "$here/lib.sh"
-# the options' tests at the same time (options.sh)
+# the options' tests and those of what GNU ld does at the same time (options.sh, gnu.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
+bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -104,26 +105,26 @@ done
 echo 'extern int missing(void); void _start(void) { missing(); }' > u.c; gcc -c u.c
 echo 'int twice = 1; void _start(void) {}' > t1.c; echo 'int twice = 2;' > t2.c; gcc -c t1.c t2.c
 gcc -shared -fPIC -o s.so t2.c; echo 'VERSION { x; }' > script; ar rcS noindex.a t2.o; head -c 200 t1.o > cut.o
-gcc -m32 -c -o m32.o t2.c 2> /dev/null && refuses "not a file for little-endian x86-64" t1.o m32.o
+gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian x86-64" t1.o m32.o
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-refuses "-T: not supported yet" -T script t1.o
+leaves "-T: not supported yet" -T script t1.o
 refuses "cannot open x" -shared --version-script=x t1.o
 echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
 echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c
 refuses "no version NONE in a --version-script" -shared symver.o
 refuses "missing is not defined in an object" -shared --defsym=a=missing t1.o
-gcc -flto -c -o lto.o t2.c && refuses "lto.o: an object of link-time optimization" lto.o
+gcc -flto -c -o lto.o t2.c && leaves "lto.o: an object of link-time optimization" lto.o
 refuses "undefined symbol missing" -pie u.o s.so
 refuses "undefined symbol missing" -shared -z defs u.o
 echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -c np2.c
 refuses "needs an object compiled with -fPIC" -shared np2.o
 ruby "$repo/scripts/nfld.rb" -shared -o undef.so u.o && ok || bad "an undefined name in a shared library"
-refuses "unknown option --frobnicate" --frobnicate t1.o
+leaves "unknown option --frobnicate" --frobnicate t1.o
 refuses "cannot find -lnosuch" t1.o -lnosuch
 refuses "cannot open none.o" none.o
-refuses "neither an object" script
+leaves "neither an object" script
 refuses "the archive has no index" t1.o noindex.a
 refuses "cut.o:" cut.o
 refuses "undefined symbol start_here: the program has no entry" -e start_here t2.o
@@ -136,5 +137,7 @@ ruby "$repo/scripts/nfld.rb" -o whole t1.o --whole-archive libw.a && nm whole | 
 
 wait $options; rc=$?; cat options.log
 [ $rc = 0 ] || bad "options.sh"
+wait $gnu; rc=$?; cat gnu.log
+[ $rc = 0 ] || bad "gnu.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

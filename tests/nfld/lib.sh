@@ -1,4 +1,4 @@
-# What run.sh and options.sh share: a directory to work in, the helpers and the counts (sourced: $here and $repo are set)
+# What run.sh, options.sh and gnu.sh share: a directory to work in, the helpers and the counts (sourced: $here and $repo are set)
 work=$(mktemp -d "${TMPDIR:-/tmp}/nfld.XXXXXX"); trap 'rm -rf "$work"' EXIT
 cd "$work" || exit 1
 pass=0; fail=0
@@ -27,11 +27,14 @@ says() {
   got=$("$@" 2>&1); if [ "$got" = "$want" ]; then ok; else bad "$name: [$got], expected [$want]"; fi
 }
 
-# refuses MESSAGE ARGS...: an error with this text, exit 1, and no output file
-refuses() {
-  local want=$1; shift
+# refuses MESSAGE ARGS...: an error with this text, exit 1, and no output file. leaves: the same with exit 3, which is for what
+# another linker may do (scripts/nfld-or-ld/ld)
+refuses() { fails 1 "$@"; }
+leaves() { fails 3 "$@"; }
+fails() {
+  local status=$1 want=$2; shift 2
   rm -f e; ruby "$repo/scripts/nfld.rb" -o e "$@" > err 2>&1; local rc=$?
-  if [ "$rc" = 1 ] && [ ! -e e ] && grep -qF -- "$want" err; then ok; else bad "nfld $*: exit $rc, expected: $want"; head -3 err; fi
+  if [ "$rc" = "$status" ] && [ ! -e e ] && grep -qF -- "$want" err; then ok; else bad "nfld $*: exit $rc, expected $status: $want"; head -3 err; fi
 }
 
 # same_bytes ARGS...: the native build, when it is fresh, writes what Ruby does

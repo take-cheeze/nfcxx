@@ -252,7 +252,7 @@ class Facts
   end
 
   def ld?(name)
-    @lds.include?(name)
+    name == "nfld" || @lds.include?(name)
   end
 
   def module?(path)
@@ -802,7 +802,8 @@ class Plan
     o = []
     o << "-shared" if @shared
     o << "-rdynamic" if @rdynamic || @profile
-    o << "-fuse-ld=#{@ld_name}" if @ld_name
+    # (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
+    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name
     o
   end
 
@@ -1066,6 +1067,7 @@ class LiveFacts < Facts
   end
 
   def ld?(name)
+    return true if name == "nfld"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)

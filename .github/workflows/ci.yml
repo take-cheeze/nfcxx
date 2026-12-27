@@ -558,6 +558,7 @@ jobs:
             - "tests/nfld/**"
             - "scripts/nfld*"
             - "scripts/nfld-bin/**"
+            - "scripts/nfld-or-ld/**"
             - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
