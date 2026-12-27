@@ -572,6 +572,10 @@ void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, st
     vec.push_back(s);
   }
 }
+void wave2_fill() {
+  std::vector<int> filled;
+  for (int i = 0; i < 10; ++i) filled.push_back(i);
+}
 EOF
 out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
 assert_contains "modernize-concat-nested-namespaces" "$out_w2t1" "[modernize-concat-nested-namespaces]"
@@ -907,6 +911,11 @@ void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
   system("echo hi");
   int num = atoi("123");
   for (float f = 0.0f; f < 1.0f; f += 0.1f) {}
+}
+int sum_all(const std::vector<int> &v) {
+  int s = 0;
+  for (size_t i = 0; i < v.size(); ++i) s += v[i];
+  return s;
 }
 EOF
 out_w4t1="$("$BIN" --fast "$TMP/wave4_t1.cpp")"

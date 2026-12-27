@@ -170,7 +170,17 @@ FileResult process_single_file(const std::string &file_path,
       break;
     }
   }
+  any_tier1 |= check_filter.is_enabled("readability-identifier-length") ||
+               check_filter.is_enabled("modernize-use-trailing-return-type");
   if (any_tier1) {
+    edg_tidy_cxx_year = 0;
+    for (const std::string &f : flags) {
+      if (f.rfind("-std=", 0) != 0) continue;
+      edg_tidy_cxx_year = 2017;
+      for (const char *later : {"2a", "20", "2b", "23", "2c", "26"}) {
+        if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2020;
+      }
+    }
     EdgRawToken *tokens = nullptr;
     size_t tok_count = 0;
     edg_tidy_lex_file(file_path.c_str(), is_cpp ? 1 : 0, is_cuda ? 1 : 0,
