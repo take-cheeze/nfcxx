@@ -49,6 +49,7 @@ def device_image(work, src, std, front, sm, fallback)
   none = [[], ""]
   ruby = ENV["RUBY"].to_s.empty? ? "ruby" : ENV["RUBY"]
   ir = File.join(work, "device.ir")
+  front = front.map { |a| a.sub(/\A-iquote/, "-I") }   # the front end takes only -I
   # the device pass: exceptions stay on (the library's headers use them) and are stripped from the IR
   unless system({ "NFCXX_IR_DEVICE" => "1", "NFCXX_IR_RESTRICT" => "1" }, ruby, "#{ROOT}/scripts/pathb-dump.rb", "--ir", std,
                 "-D__NFCXX_STDPAR_DEVICE__", "-include", HEADER, *front, src, out: ir)
