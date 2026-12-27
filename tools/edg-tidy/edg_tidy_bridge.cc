@@ -336,8 +336,324 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
   }
 }
 
+/* ---- Wave 6 ---- */
+
+static void tidy_report(a_source_position *pos, const char *check, const char *msg,
+                        const char *entity = NULL) {
+  a_line_number line = 0;
+  if (tidy_in_primary(pos, &line)) {
+    /* An operand can be reached twice; say it once. */
+    const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
+    for (size_t i = 0; i < g_diag_count; ++i) {
+      if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
+          strcmp(g_diags[i].check, check) == 0 && strcmp(g_diags[i].message, msg) == 0) return;
+    }
+    push_sem_diag(EDG_SEM_PLAIN, check, (uint32_t)line, (uint32_t)pos->column, msg, entity);
+  }
+}
+
+/* The operand as written: behind the conversions the front end added. */
+static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_operation &&
+         (e->variant.operation.kind == eok_cast || e->variant.operation.kind == eok_parens) &&
+         e->variant.operation.operands != NULL) {
+    an_expr_node_ptr in = e->variant.operation.operands;
+    if (e->variant.operation.kind == eok_cast && e->expr_range.start.seq != 0 &&
+        (e->expr_range.start.seq != in->expr_range.start.seq ||
+         e->expr_range.start.column != in->expr_range.start.column)) {
+      break; /* a cast the source spells out */
+    }
+    e = in;
+  }
+  return e;
+}
+
+static a_boolean tidy_is_signed_int(a_type_ptr t) {
+  if (t == NULL) return FALSE;
+  t = skip_typerefs(t);
+  return t->kind == tk_integer && !t->variant.integer.bool_type &&
+         !t->variant.integer.enum_type &&
+         int_kind_is_signed[(int)t->variant.integer.int_kind];
+}
+
+static a_boolean tidy_is_std_exception(a_type_ptr t) {
+  if (t == NULL) return FALSE;
+  t = skip_typerefs(t);
+  if (t->kind != tk_class && t->kind != tk_struct) return FALSE;
+  const char *name = tidy_name(&t->source_corresp);
+  if (name != NULL && strcmp(name, "exception") == 0) return TRUE;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
+    if (tidy_is_std_exception(bc->type)) return TRUE;
+  }
+  return FALSE;
+}
+
+static a_boolean tidy_is_signed_char(a_type_ptr t) {
+  if (t == NULL) return FALSE;
+  t = skip_typerefs(t);
+  return t->kind == tk_integer &&
+         (t->variant.integer.int_kind == ik_signed_char ||
+          (t->variant.integer.int_kind == ik_char && int_kind_is_signed[(int)ik_char]));
+}
+
+/* bugprone-signed-char-misuse: `e` is being stored into a wider integer. */
+static void tidy_check_signed_char_store(an_expr_node_ptr e) {
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_cast) return;
+  an_expr_node_ptr in = e->variant.operation.operands;
+  a_type_ptr dst = e->type ? skip_typerefs(e->type) : NULL;
+  if (in == NULL || in->kind == enk_constant || dst == NULL || dst->kind != tk_integer ||
+      dst->variant.integer.bool_type || dst->size <= 1 || !tidy_is_signed_char(in->type) ||
+      tidy_as_written(e) == e) {
+    return;
+  }
+  tidy_report(&in->expr_range.start, "bugprone-signed-char-misuse",
+              "'signed char' to wider integer conversion; consider casting to 'unsigned char' first");
+}
+
+static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (ops == NULL) return;
+  a_type_ptr first = ops->type ? skip_typerefs(ops->type) : NULL;
+
+  if (op == eok_assign && ops->next != NULL) tidy_check_signed_char_store(ops->next);
+  if ((op == eok_eq || op == eok_ne) && ops->next != NULL) {
+    an_expr_node_ptr l = tidy_as_written(ops), r = tidy_as_written(ops->next);
+    a_type_ptr lt = l && l->type ? skip_typerefs(l->type) : NULL;
+    a_type_ptr rt = r && r->type ? skip_typerefs(r->type) : NULL;
+    if (lt && rt && lt->kind == tk_integer && rt->kind == tk_integer &&
+        ((tidy_is_signed_char(lt) && rt->variant.integer.int_kind == ik_unsigned_char) ||
+         (tidy_is_signed_char(rt) && lt->variant.integer.int_kind == ik_unsigned_char))) {
+      tidy_report(&expr->expr_range.start, "bugprone-signed-char-misuse",
+                  "comparison between 'signed char' and 'unsigned char'");
+    }
+  }
+
+  if (op == eok_dot_field || op == eok_points_to_field) {
+    a_type_ptr obj = first;
+    if (op == eok_points_to_field && obj && obj->kind == tk_pointer) {
+      obj = skip_typerefs(obj->variant.pointer.type);
+    }
+    if (obj && obj->kind == tk_union && ops->next != NULL) {
+      tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
+                  "do not access members of unions; use (boost::)variant instead");
+    }
+  }
+
+  const a_boolean on_pointer = first != NULL && first->kind == tk_pointer &&
+                               !first->variant.pointer.is_reference;
+  const char *arith = "do not use pointer arithmetic";
+  if (op == eok_padd || op == eok_psubtract || op == eok_padd_assign ||
+      op == eok_psubtract_assign) {
+    tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
+  } else if (on_pointer && (op == eok_pre_incr || op == eok_post_incr ||
+                            op == eok_pre_decr || op == eok_post_decr)) {
+    tidy_report(&expr->position, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
+  } else if (op == eok_subscript) {
+    an_expr_node_ptr base = tidy_as_written(ops);
+    const a_boolean of_array = base != NULL && base->kind == enk_operation &&
+                               base->variant.operation.kind == eok_array_to_pointer;
+    if (of_array) {
+      an_expr_node_ptr index = tidy_as_written(ops->next);
+      if (index != NULL && index->kind != enk_constant) {
+        tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-constant-array-index",
+                    "do not use array subscript when the index is not an integer constant expression");
+      }
+    } else {
+      tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
+    }
+  }
+
+  const a_boolean unary_bit = op == eok_complement;
+  if (unary_bit || op == eok_and || op == eok_or || op == eok_xor || op == eok_shiftl ||
+      op == eok_shiftr || op == eok_and_assign || op == eok_or_assign ||
+      op == eok_xor_assign || op == eok_shiftl_assign || op == eok_shiftr_assign) {
+    for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
+      an_expr_node_ptr w = tidy_as_written(o);
+      if (w != NULL && tidy_is_signed_int(w->type)) {
+        a_source_position at = o->expr_range.start;
+        tidy_report(&at, "hicpp-signed-bitwise",
+                    unary_bit ? "use of a signed integer operand with a unary bitwise operator"
+                              : "use of a signed integer operand with a binary bitwise operator");
+        break;
+      }
+    }
+  }
+
+  if (op == eok_derived_class_cast) {
+    /* tier2_checks.cc keeps this only where the source says static_cast. */
+    tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-type-static-cast-downcast",
+                "do not use static_cast to downcast from a base to a derived class; use dynamic_cast instead");
+  }
+}
+
+/* bugprone-parent-virtual-call: `Grand::f()` skipping an override in a base.
+   tier2_checks.cc keeps it only where the call is written qualified. */
+static void tidy_check_parent_call(an_expr_node_ptr expr, a_routine_ptr callee, a_type_ptr owner) {
+  if (callee == NULL || owner == NULL || !callee->is_virtual ||
+      !callee->source_corresp.is_class_member) return;
+  a_type_ptr target = parent_class_of(callee);
+  const char *fname = tidy_name(&callee->source_corresp);
+  a_class_type_supplement_ptr supp = class_type_supp(skip_typerefs(owner));
+  if (supp == NULL || fname == NULL || target == skip_typerefs(owner)) return;
+  for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
+    a_type_ptr mid = skip_typerefs(bc->type);
+    if (!bc->direct || mid == target || !is_derived_from(mid, target)) continue;
+    a_class_type_supplement_ptr ms = class_type_supp(mid);
+    for (an_il_entity_list_entry_ptr e = ms ? ms->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind != iek_routine) continue;
+      a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+      const char *rn = r ? tidy_name(&r->source_corresp) : NULL;
+      if (rn != NULL && strcmp(rn, fname) == 0) {
+        const char *tn = tidy_name(&target->source_corresp);
+        const char *mn = tidy_name(&mid->source_corresp);
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "qualified name '%s::%s' refers to a member overridden in subclass; did you mean '%s'?",
+                 tn ? tn : "?", fname, mn ? mn : "?");
+        tidy_report(&expr->expr_range.start, "bugprone-parent-virtual-call", msg, fname);
+        return;
+      }
+    }
+  }
+}
+
+static a_boolean tidy_class_has_move_ctor(a_type_ptr type) {
+  a_class_type_supplement_ptr supp = class_type_supp(type);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->special_kind != sfk_constructor || r->is_deleted) continue;
+    a_type_ptr ft = skip_typerefs(r->type);
+    a_param_type_ptr p = ft->variant.routine.extra_info->param_type_list;
+    a_type_ptr pt = p ? skip_typerefs(p->type) : NULL;
+    if (pt && pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference &&
+        skip_typerefs(pt->variant.pointer.type) == type) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/* Fields assigned somewhere in a constructor body. */
+static void tidy_assigned_fields(an_expr_node_ptr e, std::unordered_set<const void *> &out) {
+  if (e == NULL) return;
+  if (e->kind == enk_object_lifetime) {
+    tidy_assigned_fields(e->variant.object_lifetime.expr, out);
+    return;
+  }
+  if (e->kind != enk_operation) return;
+  an_expr_node_ptr ops = e->variant.operation.operands;
+  if (e->variant.operation.kind == eok_assign && ops != NULL && ops->kind == enk_operation &&
+      (ops->variant.operation.kind == eok_dot_field ||
+       ops->variant.operation.kind == eok_points_to_field)) {
+    an_expr_node_ptr f = ops->variant.operation.operands->next;
+    if (f != NULL && f->kind == enk_field) out.insert(f->variant.field.ptr);
+  }
+  for (an_expr_node_ptr o = ops; o != NULL; o = o->next) tidy_assigned_fields(o, out);
+}
+
+static void tidy_assigned_in(a_statement_ptr s, std::unordered_set<const void *> &out) {
+  for (; s != NULL; s = s->next) {
+    if (s->kind == stmk_expr) tidy_assigned_fields(s->expr, out);
+    else if (s->kind == stmk_block) tidy_assigned_in(s->variant.block.statements, out);
+  }
+}
+
+/* The checks on a constructor's member initializers. Positions of the
+   initializers themselves are found in the source by tier2_checks.cc, from the
+   constructor's position and the field name. */
+static void tidy_check_wave6_ctor(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
+                                  uint32_t line, uint32_t col) {
+  if (owner == NULL || rout->special_kind != sfk_constructor) return;
+  a_type_ptr cls = skip_typerefs(owner);
+  if (cls->kind == tk_union) return;
+  a_param_type_ptr first =
+      skip_typerefs(rout->type)->variant.routine.extra_info->param_type_list;
+  a_type_ptr pt = first ? skip_typerefs(first->type) : NULL;
+  const a_boolean is_move = pt && pt->kind == tk_pointer &&
+                            pt->variant.pointer.is_rvalue_reference &&
+                            skip_typerefs(pt->variant.pointer.type) == cls;
+
+  std::unordered_set<const void *> initialized;
+  a_boolean delegating = FALSE;
+  for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+    if (ci->kind == cik_delegation) delegating = TRUE;
+    if (ci->kind != cik_field) continue;
+    a_field_ptr f = ci->variant.field;
+    if (ci->compiler_generated || ci->use_field_initializer) continue;
+    initialized.insert(f);
+    a_dynamic_init_ptr di = ci->initializer;
+    const char *fname = tidy_name(&f->source_corresp);
+    if (di == NULL || fname == NULL) continue;
+    a_type_ptr ft = skip_typerefs(f->type);
+    const a_boolean is_class = ft->kind == tk_class || ft->kind == tk_struct;
+    if (di->kind == dik_constructor && is_class) {
+      a_routine_ptr used = di->variant.constructor.ptr;
+      a_type_ptr ut = used ? skip_typerefs(used->type) : NULL;
+      a_param_type_ptr up = ut ? ut->variant.routine.extra_info->param_type_list : NULL;
+      a_type_ptr upt = up ? skip_typerefs(up->type) : NULL;
+      const a_boolean copies = upt && upt->kind == tk_pointer &&
+                               upt->variant.pointer.is_reference &&
+                               !upt->variant.pointer.is_rvalue_reference &&
+                               skip_typerefs(upt->variant.pointer.type) == ft;
+      if (is_move && copies && tidy_class_has_move_ctor(ft)) {
+        push_sem_diag(EDG_SEM_PLAIN, "performance-move-constructor-init", line, col,
+                      "move constructor initializes class member by calling a copy constructor", fname);
+      }
+      if (di->variant.constructor.args == NULL) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "initializer for member '%s' is redundant", fname);
+        push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-member-init", line, col, msg, fname);
+      }
+    }
+    if (first == NULL && !f->has_initializer &&
+        (di->kind == dik_constant || di->kind == dik_zero) && !is_class) {
+      char msg[256];
+      snprintf(msg, sizeof(msg), "use default member initializer for '%s'", fname);
+      tidy_report(&f->source_corresp.decl_position, "modernize-use-default-member-init", msg, fname);
+    }
+  }
+
+  if (delegating || rout->is_defaulted || rout->compiler_generated) return;
+  if (fscope->assoc_block != NULL) tidy_assigned_in(fscope->assoc_block, initialized);
+  std::string missing;
+  for (a_field_ptr f = cls->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_type_ptr ft = skip_typerefs(f->type);
+    const a_boolean scalar = ft->kind == tk_integer || ft->kind == tk_float ||
+                             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference);
+    const char *fname = tidy_name(&f->source_corresp);
+    if (!scalar || fname == NULL || f->has_initializer || initialized.count(f)) continue;
+    if (!missing.empty()) missing += ", ";
+    missing += fname;
+  }
+  if (!missing.empty()) {
+    const std::string msg = "constructor does not initialize these fields: " + missing;
+    push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init", line, col, msg.c_str(), NULL);
+  }
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
+
+  if (expr->kind == enk_throw && expr->variant.throw_info != NULL) {
+    a_throw_supplement_ptr ts = expr->variant.throw_info;
+    a_type_ptr t = ts->type ? skip_typerefs(ts->type) : NULL;
+    if (t != NULL && !tidy_is_std_exception(t)) {
+      const char *tn = (t->kind == tk_class || t->kind == tk_struct) ? tidy_name(&t->source_corresp)
+                       : (t->kind == tk_integer && t->variant.integer.int_kind == ik_int) ? "int"
+                       : (t->kind == tk_pointer) ? "a pointer" : "a fundamental type";
+      char msg[256];
+      snprintf(msg, sizeof(msg),
+               "throwing an exception whose type '%s' is not derived from 'std::exception'",
+               tn ? tn : "?");
+      /* The column is that of the thrown operand, after `throw`. */
+      a_source_position pos = expr->expr_range.start;
+      pos.column += 6;
+      tidy_report(&pos, "hicpp-exception-baseclass", msg);
+    }
+  }
 
   if (expr->kind == enk_variable) {
     if (expr->variant.variable.ptr != NULL && expr->variant.variable.ptr->is_this_parameter) {
@@ -361,6 +677,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr->kind == enk_operation) {
     an_expr_operator_kind op = expr->variant.operation.kind;
     an_expr_node_ptr ops = expr->variant.operation.operands;
+    tidy_check_wave6_operation(expr);
 
     /* Cast-based semantic checks:
        - bugprone-narrowing-conversions
@@ -417,18 +734,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                           "bugprone-implicit-widening-of-multiplication-result",
                           (uint32_t)nline, ncol,
                           "performing an implicit widening conversion to type larger than multiplication result; consider casting one operand before multiplying",
-                          NULL);
-          }
-          /* bugprone-signed-char-misuse: signed char -> wider int */
-          if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-              dst->size > 1 && src->kind == tk_integer &&
-              (src->variant.integer.int_kind == ik_signed_char ||
-               (src->variant.integer.int_kind == ik_char &&
-                int_kind_is_signed[(int)ik_char])) &&
-              ops->kind != enk_constant) {
-            push_sem_diag(EDG_SEM_SIGNED_CHAR_MISUSE, "bugprone-signed-char-misuse",
-                          (uint32_t)nline, ncol,
-                          "'signed char' to wider integer conversion; consider casting to 'unsigned char' first",
                           NULL);
           }
           /* bugprone-bool-pointer-implicit-conversion: bool* -> bool */
@@ -494,7 +799,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     }
 
     /* cppcoreguidelines-slicing: value base-class cast (Derived -> Base by value) */
-    if (op == eok_base_class_cast && ops != NULL) {
+    if (op == eok_base_class_cast && ops != NULL && !expr->is_lvalue && !expr->is_xvalue) {
       a_type_ptr dst = skip_typerefs(expr->type);
       a_type_ptr src = skip_typerefs(ops->type);
       if (dst && (dst->kind == tk_class || dst->kind == tk_struct) &&
@@ -560,6 +865,9 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
               fn_expr->variant.operation.kind == eok_cast ||
               fn_expr->variant.operation.kind == eok_address_of)) {
         fn_expr = fn_expr->variant.operation.operands;
+      }
+      if (fn_expr && fn_expr->kind == enk_routine) {
+        tidy_check_parent_call(expr, fn_expr->variant.routine.ptr, g_curr_owner_class);
       }
       a_routine_ptr callee = (fn_expr && fn_expr->kind == enk_routine)
                                  ? fn_expr->variant.routine.ptr
@@ -748,6 +1056,15 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     }
 
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
+      an_expr_node_ptr w = tidy_as_written(o);
+      if (op != eok_subscript && w != NULL && w->kind == enk_operation &&
+          w->variant.operation.kind == eok_array_to_pointer &&
+          w->variant.operation.operands != NULL &&
+          w->variant.operation.operands->kind != enk_constant) {
+        tidy_report(&w->variant.operation.operands->expr_range.start,
+                    "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
+                    "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
+      }
       tidy_check_expr(o, FALSE);
     }
   }
@@ -827,6 +1144,9 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
       case stmk_init: {
         /* performance-unnecessary-copy-initialization: `T copy = fn_returning_const_ref();` */
         a_dynamic_init_ptr di = s->variant.dynamic_init;
+        if (di != NULL && di->kind == dik_expression) {
+          tidy_check_signed_char_store(di->variant.expression);
+        }
         if (di != NULL && di->variable != NULL && !di->variable->compiler_generated &&
             di->variable->type != NULL) {
           a_type_ptr vt = skip_typerefs(di->variable->type);
@@ -1038,6 +1358,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
           }
         }
         if (s->expr) tidy_check_expr(s->expr, FALSE);
+        if (s->expr) tidy_check_expr(s->expr, FALSE);
         tidy_check_stmt(s->variant.loop_statement);
         break;
       }
@@ -1141,6 +1462,22 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals,
     const char *lvname = tidy_name(&lv->source_corresp);
     a_type_ptr lvt = skip_typerefs(lv->type);
     if (!lvt) continue;
+
+    /* cppcoreguidelines-pro-type-member-init: a record left uninitialized */
+    if (lv->init_kind == initk_none && (lvt->kind == tk_class || lvt->kind == tk_struct)) {
+      for (a_field_ptr f = lvt->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+        a_type_ptr ft = skip_typerefs(f->type);
+        if (!f->has_initializer &&
+            (ft->kind == tk_integer || ft->kind == tk_float ||
+             (ft->kind == tk_pointer && !ft->variant.pointer.is_reference))) {
+          char msg[256];
+          snprintf(msg, sizeof(msg), "uninitialized record type: '%s'", lvname ? lvname : "?");
+          push_sem_diag(EDG_SEM_PLAIN, "cppcoreguidelines-pro-type-member-init",
+                        (uint32_t)lvline, lvcol, msg, "record");
+          break;
+        }
+      }
+    }
 
     /* cppcoreguidelines-init-variables: uninitialized scalar/pointer local */
     if (lv->init_kind == initk_none &&
@@ -1493,6 +1830,8 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                       rname);
       }
 
+      tidy_check_wave6_ctor(rout, owner, fscope, (uint32_t)line, col);
+
       /* Walk statements & expressions first so g_body_uses_this / g_body_mutates_this / g_mutated_vars are exact */
       g_body_uses_this = FALSE;
       g_body_mutates_this = FALSE;
@@ -1786,11 +2125,15 @@ static void tidy_check_scope(a_scope_ptr scope) {
   }
   for (a_namespace_ptr ns = scope->namespaces; ns != NULL; ns = ns->next) {
     if (ns->is_namespace_alias) continue;
-    a_line_number line = 0;
-    if (tidy_in_primary(&ns->source_corresp.decl_position, &line) &&
-        ns->variant.assoc_scope != NULL) {
-      tidy_check_scope(ns->variant.assoc_scope);
+    /* A namespace's position is its first opening, usually in a header, so it
+       says nothing about the members; each of those is filtered by its own
+       position. The standard library has none in the primary file. */
+    const char *name = tidy_name(&ns->source_corresp);
+    if (scope->kind == sck_file && name != NULL &&
+        (strcmp(name, "std") == 0 || strcmp(name, "__gnu_cxx") == 0)) {
+      continue;
     }
+    if (ns->variant.assoc_scope != NULL) tidy_check_scope(ns->variant.assoc_scope);
   }
   for (a_type_ptr type = scope->types; type != NULL; type = type->next) {
     tidy_check_type(type);

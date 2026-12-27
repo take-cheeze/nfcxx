@@ -1212,5 +1212,94 @@ printf 'struct B { virtual void f(); };\nstruct D : B { /* \xc2\xab\xc2\xbb */ v
 assert_contains "semantic fix position" "$(cat "$TMP/u8o.cpp")" 'void f() override; };'
 
 echo ""
+echo "=== 20. Wave 6 checks (positions taken from clang-tidy 18) ==="
+cat > "$TMP/w6.cpp" <<'W6'
+struct Base { virtual void f() {} int b = 0; };
+struct Mid : Base { void f() override {} };
+struct Leaf : Mid { void f() override { Base::f(); } };
+union U { int i; float f; };
+int uni(U u) { return u.i; }
+int arith(int *p, int n) { p = p + 1; ++p; return p[n]; }
+void take(const int *);
+void decay() { int a[4] = {}; take(a); int i = 1; a[i] = 0; a[2] = 0; }
+int bits(int x, unsigned u) { return (x & 1) + (u << 2) + (x >> 1) + ~x; }
+struct NotEx {};
+void th() { throw NotEx(); }
+void th2() { throw 1; }
+Leaf *down(Base *b) { return static_cast<Leaf *>(b); }
+struct Copy { Copy() {} Copy(const Copy &) {} };
+struct Derived : Copy { Derived(const Derived &o) {} };
+void loop(long n) { for (int i = 0; i < n; ++i) {} }
+struct Str { Str() {} Str(const Str &) {} Str(Str &&) noexcept {} };
+struct Mv { Str s; Mv(Mv &&o) : s(o.s) {} };
+struct NoInit { int x; int *p; int y = 0; NoInit() {} };
+struct Dflt { int v; int w; Dflt() : v(0), w(2) {} };
+struct Red { Str s; Red() : s() {} };
+W6
+cat > "$TMP/w6tok.cpp" <<'W6'
+#include <csignal>
+#include <condition_variable>
+#include <cstdlib>
+#include <ctime>
+#include <mutex>
+#include <pthread.h>
+#include <threads.h>
+#include <vector>
+std::vector<const int> vc;
+void mt(const time_t *t) { std::localtime(t); rand(); getenv("A"); exit(1); }
+void ca() { pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr); }
+namespace { static int sv; static void sf() {} struct S { static int m; }; int S::m; }
+void cw(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_wait(c, m); } while (r) { cnd_wait(c, m); } }
+void cw2(std::condition_variable &cv, std::unique_lock<std::mutex> &l, int r) { if (r) cv.wait(l); }
+#define TYPED_TEST_CASE(a, b) int a##_t
+TYPED_TEST_CASE(Suite, int);
+W6
+cat > "$TMP/w6ns.cpp" <<'W6'
+namespace app {
+struct Base { bool ok() const { return true; } };
+struct Derived : Base {};
+bool use(Derived d) { return d.ok(); }
+bool same(const char *s, char c) { return s[0] == c; }
+const char *pick(const char *p) { return p; }
+int wid(signed char c) { int v = c; return v; }
+int loop(int *p) { while (p[1]) return 1; return 0; }
+}
+W6
+out_w6=$("$BIN" --semantic "--checks=-*,bugprone-parent-virtual-call,cppcoreguidelines-pro-bounds-array-to-pointer-decay,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-member-init,cppcoreguidelines-pro-type-static-cast-downcast,cppcoreguidelines-pro-type-union-access,hicpp-exception-baseclass,hicpp-signed-bitwise,modernize-use-default-member-init,performance-move-constructor-init,readability-redundant-member-init" "$TMP/w6.cpp" -- -std=c++17 2>&1 || true)
+out_w6t=$("$BIN" --fast "--checks=-*,concurrency-mt-unsafe,concurrency-thread-canceltype-asynchronous,portability-std-allocator-const,readability-static-definition-in-anonymous-namespace" "$TMP/w6tok.cpp" 2>&1 || true)
+assert_eq "bugprone-parent-virtual-call at 3:41" "$(grep -F "w6.cpp:3:41: " <<<"$out_w6" | grep -cF "[bugprone-parent-virtual-call]")" 1
+assert_eq "cppcoreguidelines-pro-type-union-access at 5:25" "$(grep -F "w6.cpp:5:25: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-union-access]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:34" "$(grep -F "w6.cpp:6:34: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:39" "$(grep -F "w6.cpp:6:39: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:51" "$(grep -F "w6.cpp:6:51: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-array-to-pointer-decay at 8:36" "$(grep -F "w6.cpp:8:36: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-array-to-pointer-decay]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-constant-array-index at 8:51" "$(grep -F "w6.cpp:8:51: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-constant-array-index]")" 1
+assert_eq "hicpp-signed-bitwise at 9:39" "$(grep -F "w6.cpp:9:39: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:54" "$(grep -F "w6.cpp:9:54: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:60" "$(grep -F "w6.cpp:9:60: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:71" "$(grep -F "w6.cpp:9:71: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-exception-baseclass at 11:19" "$(grep -F "w6.cpp:11:19: " <<<"$out_w6" | grep -cF "[hicpp-exception-baseclass]")" 1
+assert_eq "hicpp-exception-baseclass at 12:20" "$(grep -F "w6.cpp:12:20: " <<<"$out_w6" | grep -cF "[hicpp-exception-baseclass]")" 1
+assert_eq "cppcoreguidelines-pro-type-static-cast-downcast at 13:30" "$(grep -F "w6.cpp:13:30: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-static-cast-downcast]")" 1
+assert_eq "performance-move-constructor-init at 18:33" "$(grep -F "w6.cpp:18:33: " <<<"$out_w6" | grep -cF "[performance-move-constructor-init]")" 1
+assert_eq "cppcoreguidelines-pro-type-member-init at 19:43" "$(grep -F "w6.cpp:19:43: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-member-init]")" 1
+assert_eq "modernize-use-default-member-init at 20:19" "$(grep -F "w6.cpp:20:19: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
+assert_eq "modernize-use-default-member-init at 20:26" "$(grep -F "w6.cpp:20:26: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
+assert_eq "readability-redundant-member-init at 21:29" "$(grep -F "w6.cpp:21:29: " <<<"$out_w6" | grep -cF "[readability-redundant-member-init]")" 1
+assert_eq "portability-std-allocator-const at 9:6" "$(grep -F "w6tok.cpp:9:6: " <<<"$out_w6t" | grep -cF "[portability-std-allocator-const]")" 1
+assert_eq "concurrency-mt-unsafe at 10:28" "$(grep -F "w6tok.cpp:10:28: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:47" "$(grep -F "w6tok.cpp:10:47: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:55" "$(grep -F "w6tok.cpp:10:55: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:68" "$(grep -F "w6tok.cpp:10:68: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-thread-canceltype-asynchronous at 11:13" "$(grep -F "w6tok.cpp:11:13: " <<<"$out_w6t" | grep -cF "[concurrency-thread-canceltype-asynchronous]")" 1
+assert_eq "readability-static-definition-in-anonymous-namespace at 12:24" "$(grep -F "w6tok.cpp:12:24: " <<<"$out_w6t" | grep -cF "[readability-static-definition-in-anonymous-namespace]")" 1
+assert_eq "readability-static-definition-in-anonymous-namespace at 12:40" "$(grep -F "w6tok.cpp:12:40: " <<<"$out_w6t" | grep -cF "[readability-static-definition-in-anonymous-namespace]")" 1
+out_w6n=$("$BIN" --semantic "--checks=-*,cppcoreguidelines-slicing,bugprone-signed-char-misuse,modernize-return-braced-init-list,cppcoreguidelines-pro-bounds-pointer-arithmetic" "$TMP/w6ns.cpp" -- -std=c++17 2>&1 || true)
+assert_not_contains "base member call is not slicing" "$out_w6n" "[cppcoreguidelines-slicing]"
+assert_not_contains "returning a variable is not braced init" "$out_w6n" "[modernize-return-braced-init-list]"
+assert_eq "signed char: the store, not the comparison" "$(grep -cF "[bugprone-signed-char-misuse]" <<<"$out_w6n")" 1
+assert_contains "code in a namespace is checked, loop conditions too" "$out_w6n" "w6ns.cpp:8:"
+
+echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

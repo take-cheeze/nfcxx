@@ -2935,6 +2935,11 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_ns_comment = is_cpp && filter.is_enabled("google-readability-namespace-comments");
   const bool do_gtest = is_cpp && filter.is_enabled("google-readability-avoid-underscore-in-googletest-name");
 
+  const bool do_alloc_const = is_cpp && filter.is_enabled("portability-std-allocator-const");
+  const bool do_mt = filter.is_enabled("concurrency-mt-unsafe");
+  const bool do_cancel = filter.is_enabled("concurrency-thread-canceltype-asynchronous");
+  const bool do_anon_static = is_cpp && filter.is_enabled("readability-static-definition-in-anonymous-namespace");
+
   const size_t n = toks.size();
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto id = [&](size_t i, const char *s) { return i < n && toks[i].is_id(s); };
@@ -3014,6 +3019,66 @@ void check_wave5_rules(const SourceBuffer &buf,
   std::unordered_set<size_t> nested_reported;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
+
+    if (do_alloc_const && (t.is_id("vector") || t.is_id("deque") || t.is_id("list")) &&
+        kind(i + 1) == EDG_TOK_LT && id(i + 2, "const")) {
+      /* `const T *` is a pointer to const, which an allocator takes. */
+      size_t j = i + 3;
+      bool pointer = false;
+      for (int depth = 1; j < n && depth > 0 && kind(j) != EDG_TOK_SEMI; ++j) {
+        if (kind(j) == EDG_TOK_LT) ++depth;
+        else if (kind(j) == EDG_TOK_GT) --depth;
+        else if (kind(j) == EDG_TOK_GT_GT) depth -= 2;
+        else if (depth == 1 && kind(j) == EDG_TOK_STAR) pointer = !id(j + 1, "const");
+      }
+      if (!pointer) {
+        report(t, "portability-std-allocator-const",
+               "container using std::allocator<const T> is a deprecated libc++ extension; remove const for compatibility with other standard libraries");
+      }
+    }
+
+    if (do_mt && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
+      static const std::unordered_set<std::string> kUnsafe = {
+          "asctime", "ctime", "exit", "getenv", "getgrgid", "getgrnam", "getlogin", "getpwnam",
+          "getpwuid", "gmtime", "localtime", "rand", "readdir", "setenv", "setlocale", "strerror",
+          "strsignal", "strtok", "system", "tmpnam", "unsetenv"};
+      size_t s = i;
+      if (s >= 1 && kind(s - 1) == EDG_TOK_COLON_COLON) s -= (s >= 2 && id(s - 2, "std")) ? 2 : 1;
+      const bool member_or_decl =
+          s > 0 && (kind(s - 1) == EDG_TOK_DOT || kind(s - 1) == EDG_TOK_ARROW ||
+                    kind(s - 1) == EDG_TOK_STAR ||
+                    (kind(s - 1) == EDG_TOK_IDENTIFIER && !id(s - 1, "return")));
+      if (!member_or_decl && kUnsafe.count(t.text)) {
+        report(toks[s], "concurrency-mt-unsafe", "function is not thread safe");
+      }
+    }
+
+    if (do_cancel && t.is_id("pthread_setcanceltype") && kind(i + 1) == EDG_TOK_LPAREN &&
+        id(i + 2, "PTHREAD_CANCEL_ASYNCHRONOUS")) {
+      report(t, "concurrency-thread-canceltype-asynchronous",
+             "the cancel type for a pthread should not be 'PTHREAD_CANCEL_ASYNCHRONOUS'");
+    }
+
+    /* `static` directly inside an anonymous namespace. */
+    if (do_anon_static && t.is_id("namespace") && kind(i + 1) == EDG_TOK_LBRACE) {
+      size_t end = find_matching(toks, i + 1);
+      for (size_t j = i + 2; end != std::string::npos && j < end; ++j) {
+        if (kind(j) == EDG_TOK_LBRACE) {
+          j = find_matching(toks, j);
+          if (j == std::string::npos) break;
+          continue;
+        }
+        if (!id(j, "static")) continue;
+        size_t e = j + 1;
+        while (e < end && kind(e) != EDG_TOK_SEMI && kind(e) != EDG_TOK_LPAREN &&
+               kind(e) != EDG_TOK_ASSIGN && kind(e) != EDG_TOK_LBRACE &&
+               kind(e) != EDG_TOK_LBRACKET) ++e;
+        if (e > j + 1 && kind(e - 1) == EDG_TOK_IDENTIFIER) {
+          report(toks[e - 1], "readability-static-definition-in-anonymous-namespace",
+                 "'" + toks[e - 1].text + "' is a static definition in anonymous namespace; static is redundant here");
+        }
+      }
+    }
 
     if (do_nested && t.kind == EDG_TOK_QUESTION) {
       /* Look through the branches of this `?` for a directly nested one. */

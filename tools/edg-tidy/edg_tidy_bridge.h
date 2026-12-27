@@ -125,7 +125,8 @@ typedef enum {
   EDG_SEM_DEFAULT_ARGS_VIRTUAL = 45,
   EDG_SEM_SWAPPABLE_PARAMS = 46,
   EDG_SEM_USE_NODISCARD = 47,
-  EDG_SEM_CONST_OR_REF_MEMBER = 48
+  EDG_SEM_CONST_OR_REF_MEMBER = 48,
+  EDG_SEM_PLAIN = 49          /* wave 6: identified by name alone */
 } EdgSemanticCheckKind;
 
 typedef struct {
