@@ -7,9 +7,10 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
 . "$here/lib.sh"
-# the options' tests and those of what GNU ld does at the same time (options.sh, gnu.sh)
+# the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
+bash "$here/script.sh" > script.log 2>&1 & script=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
@@ -109,7 +110,7 @@ gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian x
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
-leaves "-T: not supported yet" -T script t1.o
+refuses "VERSION: a { is missing before" -T script t1.o
 refuses "cannot open x" -shared --version-script=x t1.o
 echo 'V1 { a; ' > open.map; refuses "open.map: a } is missing" -shared --version-script=open.map t1.o
 echo '__asm__(".symver f, g@@NONE"); void f(void) {}' > symver.c; gcc -fPIC -c symver.c
@@ -139,5 +140,7 @@ wait $options; rc=$?; cat options.log
 [ $rc = 0 ] || bad "options.sh"
 wait $gnu; rc=$?; cat gnu.log
 [ $rc = 0 ] || bad "gnu.sh"
+wait $script; rc=$?; cat script.log
+[ $rc = 0 ] || bad "script.sh"
 echo "nfld: $pass passed, $fail failed"
 [ "$fail" = 0 ]

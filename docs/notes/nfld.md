@@ -87,9 +87,27 @@ commons, and strings are not merged, which the last link does. GNU ld, gold, lld
 `-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
 to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
 
+## Linker scripts
+
+`-T FILE` (`scripts/nfld-script.rb`) is GNU ld's language: `SECTIONS` with patterns (`KEEP`, `SORT*`, `EXCLUDE_FILE`, `ARCHIVE:FILE`), `/DISCARD/`,
+`AT`, `ALIGN`, `SUBALIGN`, `NOLOAD`, fills and data (`BYTE` ... `ASCIZ`), `MEMORY` with `> REGION AT > REGION`, `PHDRS`, `PROVIDE`, `ASSERT`, `ENTRY`,
+`INPUT`, `GROUP`, `EXTERN`, `INCLUDE`, `VERSION`, `REGION_ALIAS`, `INSERT` (into the layout of ld's default script) and the expressions. It links what
+GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and RAM, a kernel at -2 GiB, a vDSO, and cosmopolitan's `ape.lds`.
+`ScriptLinker` is a `Linker` whose layout the script says; without `-T` nothing changes.
+
+- The addresses are worked out again until nothing moves, as `SIZEOF` and names may come before what they stand for.
+- A value is relative to a section inside of its braces, and an address outside of them, by GNU ld's rules: `x = . - start` differs.
+- A section that no pattern takes goes after the last one like it, as with GNU ld. Gaps in code are filled with its no-operations.
+- A `--defsym` after the `-T` of a name that the script defines too is the last word on it, but the script does not see it.
+- `. = ...` backwards in a section, a full memory region, sections in the same place, unknown names: errors.
+- What differs from GNU ld: sections on one page with the same access may share a segment where ld makes two, and the sizes of the dynamic
+  tables do (nfld's are smaller).
+- Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
+  command line, `-r`, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
+
 ## What it does not do
 
-An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
+An error with exit status 3: some commands of linker scripts (above), other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and
@@ -140,7 +158,7 @@ where one process takes 12 to 13: the children alone took 14 to 16. As the slice
 
 ## Tests
 
-`tests/nfld/run.sh` (with `options.sh`, the options above, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
+`tests/nfld/run.sh` (with `options.sh`, the options above, and `script.sh`, the linker scripts, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.
 
 `tests/nfld/programs.sh` links programs that others wrote, by the native build when it is fresh: the code generator `tools/pathb-cg` (600 KB
