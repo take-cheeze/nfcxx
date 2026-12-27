@@ -4,3 +4,4 @@
 - Conversions of a `const float` parameter to an integer compile (protobuf's `sort` with `std::greater<int>`).
 - Two files with the same name in different directories link into one program: their start-up routines clashed, and templates over a type of an unnamed namespace could be mixed up (protobuf's tests).
 - A variable with C linkage that is declared in two namespaces is one variable (it was looked for under a name with `.1`).
+- `std::numeric_limits` of `_Float16`, `bfloat16_t`, `_Float32`, `_Float64` and `_Float128`: `infinity()`, `quiet_NaN()` and `signaling_NaN()` link, are constant expressions, and have gcc's bits.

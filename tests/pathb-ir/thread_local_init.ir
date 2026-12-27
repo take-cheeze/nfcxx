@@ -248,36 +248,18 @@
     (bytes 0 24 @"const.40")))
 (global "_ZZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE8_M_checkEmPKcEs" (const (array 55 (const char))) 55 1 (weak) (init
     (bytes 0 55 @"const.41")))
-(global "_ZZNSt14numeric_limitsIDF16_E9quiet_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.42")))
-(global "_ZZNSt14numeric_limitsIDF16_E13signaling_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.43")))
-(global "_ZZNSt14numeric_limitsIDF32_E9quiet_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.44")))
-(global "_ZZNSt14numeric_limitsIDF32_E13signaling_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.45")))
-(global "_ZZNSt14numeric_limitsIDF64_E9quiet_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.46")))
-(global "_ZZNSt14numeric_limitsIDF64_E13signaling_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.47")))
-(global "_ZZNSt14numeric_limitsIDF128_E9quiet_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.48")))
-(global "_ZZNSt14numeric_limitsIDF128_E13signaling_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.49")))
-(global "_ZZNSt14numeric_limitsIDF16bE13signaling_NaNEvEs" (const (array 1 (const char))) 1 1 (weak) (init
-    (bytes 0 1 @"const.50")))
 (global "_ZZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_Es" (const (array 50 (const char))) 50 1 (weak) (init
-    (bytes 0 50 @"const.51")))
+    (bytes 0 50 @"const.42")))
 (global "_ZZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendEPKcEs" (const (array 21 (const char))) 21 1 (weak) (init
-    (bytes 0 21 @"const.52")))
+    (bytes 0 21 @"const.43")))
 (global "_ZZNSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEE9_M_createERmmEs" (const (array 24 (const char))) 24 1 (weak) (init
-    (bytes 0 24 @"const.53")))
+    (bytes 0 24 @"const.44")))
 (global "_ZZNSt7__cxx1112basic_stringIDuSt11char_traitsIDuESaIDuEE9_M_createERmmEs" (const (array 24 (const char))) 24 1 (weak) (init
-    (bytes 0 24 @"const.54")))
+    (bytes 0 24 @"const.45")))
 (global "_ZZNSt7__cxx1112basic_stringIDsSt11char_traitsIDsESaIDsEE9_M_createERmmEs" (const (array 24 (const char))) 24 1 (weak) (init
-    (bytes 0 24 @"const.55")))
+    (bytes 0 24 @"const.46")))
 (global "_ZZNSt7__cxx1112basic_stringIDiSt11char_traitsIDiESaIDiEE9_M_createERmmEs" (const (array 24 (const char))) 24 1 (weak) (init
-    (bytes 0 24 @"const.56")))
+    (bytes 0 24 @"const.47")))
 (global "_ZTVSt11logic_error" (const (array 5 (const long))) 40 8 (extern))
 (global "_ZTVSt12domain_error" (const (array 5 (const long))) 40 8 (extern))
 (global "_ZTVSt16invalid_argument" (const (array 5 (const long))) 40 8 (extern))
@@ -3003,28 +2985,19 @@
 (data "const.39" (const (array 25 (const char))) (string "basic_string::_M_replace\000"))
 (data "const.40" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
 (data "const.41" (const (array 55 (const char))) (string "%s: __pos (which is %zu) > this->size() (which is %zu)\000"))
-(data "const.42" (const (array 1 (const char))) (string "\000"))
-(data "const.43" (const (array 1 (const char))) (string "\000"))
-(data "const.44" (const (array 1 (const char))) (string "\000"))
-(data "const.45" (const (array 1 (const char))) (string "\000"))
-(data "const.46" (const (array 1 (const char))) (string "\000"))
-(data "const.47" (const (array 1 (const char))) (string "\000"))
-(data "const.48" (const (array 1 (const char))) (string "\000"))
-(data "const.49" (const (array 1 (const char))) (string "\000"))
-(data "const.50" (const (array 1 (const char))) (string "\000"))
-(data "const.51" (const (array 50 (const char))) (string "basic_string: construction from null is not valid\000"))
-(data "const.52" (const (array 21 (const char))) (string "basic_string::append\000"))
-(data "const.53" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
-(data "const.54" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
-(data "const.55" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
-(data "const.56" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
-(data "const.57" (const (array 6 (const char))) (string "local\000"))
-(data "const.58" (const (array 3 (const char))) (string "hi\000"))
-(data "const.59" (const (array 7 (const char))) (string "member\000"))
-(data "const.60" (const (array 2 (const char))) (string "!\000"))
-(data "const.61" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
-(data "const.62" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
-(data "const.63" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
+(data "const.42" (const (array 50 (const char))) (string "basic_string: construction from null is not valid\000"))
+(data "const.43" (const (array 21 (const char))) (string "basic_string::append\000"))
+(data "const.44" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
+(data "const.45" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
+(data "const.46" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
+(data "const.47" (const (array 24 (const char))) (string "basic_string::_M_create\000"))
+(data "const.48" (const (array 6 (const char))) (string "local\000"))
+(data "const.49" (const (array 3 (const char))) (string "hi\000"))
+(data "const.50" (const (array 7 (const char))) (string "member\000"))
+(data "const.51" (const (array 2 (const char))) (string "!\000"))
+(data "const.52" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
+(data "const.53" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
+(data "const.54" (const (array 201 (const char))) (string "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\000"))
 
 (function "_ZnwmPv"
   (ret (ptr void))
@@ -3668,7 +3641,7 @@
         (block
           (eh-state 3)
           (let %7 (ptr (const (struct "_ZSaIcE"))) (bitcast (ptr (const (struct "_ZSaIcE"))) $"tmp"))
-          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"ls" @"const.57" %7))
+          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"ls" @"const.48" %7))
           (let %8 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev"))
           (let %9 int (call int &"__cxa_thread_atexit" %8 @"ls" @"__dso_handle"))
           (eh-state 2)
@@ -3694,7 +3667,7 @@
       (else
         (set %17 (const int 1))))
     (let %18 (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) (bitcast (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) @"ls"))
-    (let %19 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %18 @"const.57"))
+    (let %19 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %18 @"const.48"))
     (let %20 int (const int 0))
     (if %19
       (then
@@ -3766,7 +3739,7 @@
   (store long @"gnu_static" %10)
   (let %11 (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (call (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) &"_ZTW3strB5cxx11"))
   (let %12 (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) (bitcast (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) %11))
-  (let %13 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %12 @"const.58"))
+  (let %13 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %12 @"const.49"))
   (let %14 bool (eq bool %13 (const bool 0)))
   (let %15 bool (const bool 1))
   (if %14
@@ -3774,7 +3747,7 @@
     (else
       (let %16 (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (call (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) &"_ZTWN6Holder6memberB5cxx11E"))
       (let %17 (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) (bitcast (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) %16))
-      (let %18 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %17 @"const.59"))
+      (let %18 bool (call bool &"_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" %17 @"const.50"))
       (let %19 bool (eq bool %18 (const bool 0)))
       (set %15 %19)))
   (if %15
@@ -3846,7 +3819,7 @@
         (let %53 int (load int $"r"))
         (let %54 int (or int %53 (const int 16)))
         (store int $"r" %54))))
-  (store (ptr (const char)) $"tmp" @"const.60")
+  (store (ptr (const char)) $"tmp" @"const.51")
   (let %55 (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (call (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) &"_ZTW3strB5cxx11"))
   (let %56 (ptr (const char)) (load (ptr (const char)) $"tmp"))
   (let %57 (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (call (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEpLEPKc" %55 %56))
@@ -20576,24 +20549,14 @@
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" std::float16_t 2 2)
-  (block
-    (let %0 std::float16_t (call std::float16_t &"huge_valf16"))
-    (store std::float16_t $"tmp" %0)
-    (let %1 std::float16_t (load std::float16_t $"tmp"))
-    (return %1)))
+  (return (const std::float16_t +Infinity)))
 
 (function "_ZNSt14numeric_limitsIDF16_E9quiet_NaNEv"
   (ret std::float16_t)
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" std::float16_t 2 2)
-  (block
-    (let %0 std::float16_t (call std::float16_t &"nanf16" @"_ZZNSt14numeric_limitsIDF16_E9quiet_NaNEvEs"))
-    (store std::float16_t $"tmp" %0)
-    (let %1 std::float16_t (load std::float16_t $"tmp"))
-    (return %1)))
+  (return (const std::float16_t NaN)))
 
 (function "_ZNSt14numeric_limitsIDF16_E13signaling_NaNEv"
   (ret std::float16_t)
@@ -20601,11 +20564,9 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" std::float16_t 2 2)
-  (block
-    (let %0 std::float16_t (call std::float16_t &"nansf16" @"_ZZNSt14numeric_limitsIDF16_E13signaling_NaNEvEs"))
-    (store std::float16_t $"tmp" %0)
-    (let %1 std::float16_t (load std::float16_t $"tmp"))
-    (return %1)))
+  (store unsigned_short $"tmp" (const unsigned_short 32000))
+  (let %0 std::float16_t (load std::float16_t $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIDF16_E10denorm_minEv"
   (ret std::float16_t)
@@ -20654,24 +20615,14 @@
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" float 4 4)
-  (block
-    (let %0 float (call float &"huge_valf32"))
-    (store float $"tmp" %0)
-    (let %1 float (load float $"tmp"))
-    (return %1)))
+  (return (const float +Infinity)))
 
 (function "_ZNSt14numeric_limitsIDF32_E9quiet_NaNEv"
   (ret float)
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" float 4 4)
-  (block
-    (let %0 float (call float &"nanf32" @"_ZZNSt14numeric_limitsIDF32_E9quiet_NaNEvEs"))
-    (store float $"tmp" %0)
-    (let %1 float (load float $"tmp"))
-    (return %1)))
+  (return (const float NaN)))
 
 (function "_ZNSt14numeric_limitsIDF32_E13signaling_NaNEv"
   (ret float)
@@ -20679,11 +20630,9 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" float 4 4)
-  (block
-    (let %0 float (call float &"nansf32" @"_ZZNSt14numeric_limitsIDF32_E13signaling_NaNEvEs"))
-    (store float $"tmp" %0)
-    (let %1 float (load float $"tmp"))
-    (return %1)))
+  (store unsigned_int $"tmp" (const unsigned_int 2141192192))
+  (let %0 float (load float $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIDF32_E10denorm_minEv"
   (ret float)
@@ -20732,24 +20681,14 @@
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" double 8 8)
-  (block
-    (let %0 double (call double &"huge_valf64"))
-    (store double $"tmp" %0)
-    (let %1 double (load double $"tmp"))
-    (return %1)))
+  (return (const double +Infinity)))
 
 (function "_ZNSt14numeric_limitsIDF64_E9quiet_NaNEv"
   (ret double)
   (params)
   (weak)
   (eh-noexcept)
-  (slot "tmp" double 8 8)
-  (block
-    (let %0 double (call double &"nanf64" @"_ZZNSt14numeric_limitsIDF64_E9quiet_NaNEvEs"))
-    (store double $"tmp" %0)
-    (let %1 double (load double $"tmp"))
-    (return %1)))
+  (return (const double NaN)))
 
 (function "_ZNSt14numeric_limitsIDF64_E13signaling_NaNEv"
   (ret double)
@@ -20757,11 +20696,9 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" double 8 8)
-  (block
-    (let %0 double (call double &"nansf64" @"_ZZNSt14numeric_limitsIDF64_E13signaling_NaNEvEs"))
-    (store double $"tmp" %0)
-    (let %1 double (load double $"tmp"))
-    (return %1)))
+  (store unsigned_long $"tmp" (const unsigned_long 9219994337134247936))
+  (let %0 double (load double $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIDF64_E10denorm_minEv"
   (ret double)
@@ -20836,14 +20773,11 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" (array 16 unsigned_char) 16 16)
-  (slot "tmp.1" (array 16 unsigned_char) 16 16)
-  (slot "tmp.2" (array 16 unsigned_char) 16 16)
-  (block
-    (eval (call void &"__nfcxx_f128w_huge_valf128" (sret (struct "__nfcxx_f128") $"tmp")))
-    (copy 16 $"tmp.1" $"tmp")
-    (copy 16 $"tmp.2" $"tmp.1")
-    (copy 16 %0 $"tmp.2")
-    (return)))
+  (let %1 (ptr unsigned_long) (offset $"tmp" 8))
+  (store unsigned_long $"tmp" (const unsigned_long 0))
+  (store unsigned_long %1 (const unsigned_long 9223090561878065152))
+  (copy 16 %0 $"tmp")
+  (return))
 
 (function "_ZNSt14numeric_limitsIDF128_E9quiet_NaNEv"
   (ret void)
@@ -20851,14 +20785,11 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" (array 16 unsigned_char) 16 16)
-  (slot "tmp.1" (array 16 unsigned_char) 16 16)
-  (slot "tmp.2" (array 16 unsigned_char) 16 16)
-  (block
-    (eval (call void &"__nfcxx_f128w_nanf128" (sret (struct "__nfcxx_f128") $"tmp") @"_ZZNSt14numeric_limitsIDF128_E9quiet_NaNEvEs"))
-    (copy 16 $"tmp.1" $"tmp")
-    (copy 16 $"tmp.2" $"tmp.1")
-    (copy 16 %0 $"tmp.2")
-    (return)))
+  (let %1 (ptr unsigned_long) (offset $"tmp" 8))
+  (store unsigned_long $"tmp" (const unsigned_long 0))
+  (store unsigned_long %1 (const unsigned_long 9223231299366420480))
+  (copy 16 %0 $"tmp")
+  (return))
 
 (function "_ZNSt14numeric_limitsIDF128_E13signaling_NaNEv"
   (ret void)
@@ -20866,14 +20797,11 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" (array 16 unsigned_char) 16 16)
-  (slot "tmp.1" (array 16 unsigned_char) 16 16)
-  (slot "tmp.2" (array 16 unsigned_char) 16 16)
-  (block
-    (eval (call void &"__nfcxx_f128w_nansf128" (sret (struct "__nfcxx_f128") $"tmp") @"_ZZNSt14numeric_limitsIDF128_E13signaling_NaNEvEs"))
-    (copy 16 $"tmp.1" $"tmp")
-    (copy 16 $"tmp.2" $"tmp.1")
-    (copy 16 %0 $"tmp.2")
-    (return)))
+  (let %1 (ptr unsigned_long) (offset $"tmp" 8))
+  (store unsigned_long $"tmp" (const unsigned_long 0))
+  (store unsigned_long %1 (const unsigned_long 9223160930622242816))
+  (copy 16 %0 $"tmp")
+  (return))
 
 (function "_ZNSt14numeric_limitsIDF128_E10denorm_minEv"
   (ret void)
@@ -20942,11 +20870,9 @@
   (weak)
   (eh-noexcept)
   (slot "tmp" std::bfloat16_t 2 2)
-  (block
-    (let %0 std::bfloat16_t (call std::bfloat16_t &"nansf16b" @"_ZZNSt14numeric_limitsIDF16bE13signaling_NaNEvEs"))
-    (store std::bfloat16_t $"tmp" %0)
-    (let %1 std::bfloat16_t (load std::bfloat16_t $"tmp"))
-    (return %1)))
+  (store unsigned_short $"tmp" (const unsigned_short 32672))
+  (let %0 std::bfloat16_t (load std::bfloat16_t $"tmp"))
+  (return %0))
 
 (function "_ZNSt14numeric_limitsIDF16bE10denorm_minEv"
   (ret std::bfloat16_t)
@@ -36964,7 +36890,7 @@
   (store (ptr char) $"__first" %0)
   (store unsigned_int $"__len" %1)
   (store unsigned_int $"__val" %2)
-  (copy 201 $"__digits" @"const.61")
+  (copy 201 $"__digits" @"const.52")
   (let %3 unsigned_int (load unsigned_int $"__len"))
   (let %4 unsigned_int (wsub unsigned_int %3 (const unsigned_int 1)))
   (store unsigned_int $"__pos" %4)
@@ -37153,7 +37079,7 @@
   (store (ptr char) $"__first" %0)
   (store unsigned_int $"__len" %1)
   (store unsigned_long $"__val" %2)
-  (copy 201 $"__digits" @"const.62")
+  (copy 201 $"__digits" @"const.53")
   (let %3 unsigned_int (load unsigned_int $"__len"))
   (let %4 unsigned_int (wsub unsigned_int %3 (const unsigned_int 1)))
   (store unsigned_int $"__pos" %4)
@@ -37344,7 +37270,7 @@
   (store (ptr char) $"__first" %0)
   (store unsigned_int $"__len" %1)
   (store unsigned_long_long $"__val" %2)
-  (copy 201 $"__digits" @"const.63")
+  (copy 201 $"__digits" @"const.54")
   (let %3 unsigned_int (load unsigned_int $"__len"))
   (let %4 unsigned_int (wsub unsigned_int %3 (const unsigned_int 1)))
   (store unsigned_int $"__pos" %4)
@@ -46481,7 +46407,7 @@
         (block
           (eh-state 1)
           (let %2 (ptr (const (struct "_ZSaIcE"))) (bitcast (ptr (const (struct "_ZSaIcE"))) $"tmp"))
-          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"_Z3strB5cxx11" @"const.58" %2))
+          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"_Z3strB5cxx11" @"const.49" %2))
           (let %3 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev"))
           (let %4 int (call int &"__cxa_thread_atexit" %3 @"_Z3strB5cxx11" @"__dso_handle"))
           (eh-state 0)
@@ -46493,7 +46419,7 @@
         (block
           (eh-state 2)
           (let %5 (ptr (const (struct "_ZSaIcE"))) (bitcast (ptr (const (struct "_ZSaIcE"))) $"tmp.1"))
-          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"_ZN6Holder6memberB5cxx11E" @"const.59" %5))
+          (eval (call void &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" @"_ZN6Holder6memberB5cxx11E" @"const.50" %5))
           (let %6 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev"))
           (let %7 int (call int &"__cxa_thread_atexit" %6 @"_ZN6Holder6memberB5cxx11E" @"__dso_handle"))
           (eh-state 0)

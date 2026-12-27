@@ -3515,17 +3515,26 @@ static int ir_label_id(void *lbl)
 }
 
 /* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
-   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type of another size than theirs and _Float16's. */
 static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
 {
   unsigned long long size, exp, quiet;
   if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
   size = ir_size_of(t);
-  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  if (size != ir_size_of(c->type) || (size != 2 && size != 4 && size != 8)) return NULL;
   *bits = 0;
   memcpy(bits, c->variant.float_value.bytes, (size_t)size);
   exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
   quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if (size == 2) {
+    if (ir_is_bf16(t)) {   /* (the front end keeps it as a float) */
+      memcpy(bits, c->variant.float_value.bytes, 4);
+      *bits >>= 16;
+    }
+    exp = ir_is_bf16(t) ? 0x7f80 : 0x7c00;
+    quiet = ir_is_bf16(t) ? 0x7fc0 : 0x7e00;
+    return (*bits & exp) != exp || (*bits & 0x7fff) == exp || *bits == quiet ? NULL : "unsigned_short";
+  }
   if ((*bits & exp) != exp) return NULL;
   if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
   return size == 8 ? "unsigned_long" : "unsigned_int";

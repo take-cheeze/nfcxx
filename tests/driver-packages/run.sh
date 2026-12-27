@@ -27,6 +27,8 @@ const_params() { local o; for o in 0 2; do "$cxx" -O$o const_params.cpp -o "$tmp
 check "conversions of const parameters" const_params
 extern_c_vars() { local o; for o in 0 2; do "$cxx" -O$o extern_c_vars.cpp -o "$tmp/ev" && "$tmp/ev" || { echo "-O$o"; return 1; }; done; }
 check "one C variable declared in two namespaces" extern_c_vars
+inf_nan() { local o; for o in 0 2; do "$cxx" -std=c++23 -O$o inf_nan.cpp -o "$tmp/in" && "$tmp/in" || { echo "-O$o"; return 1; }; done; }
+check "infinities and NaNs of every floating type" inf_nan
 same_name() ( # (the files have one time, as in a Nix build)
   cp -r same_name "$tmp/sn" && find "$tmp/sn" -type f -exec touch -d @1 {} + && cd "$tmp/sn" || return 1
   local o; for o in 0 2; do

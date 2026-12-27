@@ -1162,6 +1162,15 @@ edit.call("interpret.c", [
 # Identifiers are kept in UTF-8, which is what gcc's symbols have: `größe` was gr_u00f6_u00dfe, and 15 long in a mangled name
 edit.call("host_envir.h", [
   ["#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS FALSE\n", "#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS TRUE\n", 1]])
+# __builtin_huge_val, nan, nans and inf of _Float16, bfloat16, _Float32, _Float32x, _Float64 and _Float128 (<limits>) are folded as those of
+# float and double are: a call was left, of a function that no library has, and it was no constant expression
+edit.call("folding.c", [
+  ["      case bfk_huge_vall:\n", "      case bfk_huge_vall:\n      case bfk_huge_valf16:\n      case bfk_huge_valf32:\n      case bfk_huge_valf32x:\n      case bfk_huge_valf64:\n      case bfk_huge_valf128:\n", 2],
+  ["      case bfk_nansl:\n", "      case bfk_nansl:\n      case bfk_nansf16:\n      case bfk_nansf16b:\n      case bfk_nansf32:\n      case bfk_nansf32x:\n      case bfk_nansf64:\n      case bfk_nansf128:\n", 2],
+  ["      case bfk_nanl:\n", "      case bfk_nanl:\n      case bfk_nanf16:\n      case bfk_nanf32:\n      case bfk_nanf32x:\n      case bfk_nanf64:\n      case bfk_nanf128:\n", 2],
+  ["      case bfk_infl:\n", "      case bfk_infl:\n      case bfk_inff16:\n      case bfk_inff32:\n      case bfk_inff32x:\n      case bfk_inff64:\n      case bfk_inff128:\n", 2],
+  ["                kind == (a_builtin_function_kind)bfk_nansl) {\n",
+   "                kind == (a_builtin_function_kind)bfk_nansl ||\n                kind == (a_builtin_function_kind)bfk_nansf16 ||\n                kind == (a_builtin_function_kind)bfk_nansf16b ||\n                kind == (a_builtin_function_kind)bfk_nansf32 ||\n                kind == (a_builtin_function_kind)bfk_nansf32x ||\n                kind == (a_builtin_function_kind)bfk_nansf64 ||\n                kind == (a_builtin_function_kind)bfk_nansf128) {\n", 1]], patched: true)
 # The name of an unnamed namespace, in a file that defines no external name: made of the file's time and the working directory, which
 # are one for all files of a Nix build. a/x.cc and b/x.cc had one name then, and the linker took the instances of a template
 # for a type of one for those of the other. The path of the file is in it too.
