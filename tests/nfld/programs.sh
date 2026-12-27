@@ -69,11 +69,15 @@ END
 for cc in gcc clang; do
   command -v $cc > /dev/null || continue
   for flags in -fsanitize=address,undefined -fsanitize=thread --coverage "-fstack-protector-all -fcf-protection=full"; do
+    rm -f ./*.gcda ./*.gcno # (gcc and clang name san-ref's alike, and neither adds to the other's)
     # shellcheck disable=SC2086
     $cc $flags -o san-ref san.c 2> /dev/null || { echo "nfld programs: $cc $flags is not installed"; continue; }
     # shellcheck disable=SC2086
     $cc "${nfld[@]}" $flags -o san san.c && says "$cc $flags" "$(./san-ref 2>&1)" ./san || bad "$cc $flags"
-    case $flags in *address*) ./san x 2>&1 | grep -q heap-buffer-overflow && ok || bad "$cc $flags: finds nothing" ;; esac
+    case $flags in
+    *address*) ./san x 2>&1 | grep -q heap-buffer-overflow && ok || bad "$cc $flags: finds nothing" ;;
+    *coverage*) [ -s san.gcda ] || [ -s san-san.gcda ] && ok || bad "$cc $flags: writes no counts" ;;
+    esac
   done
 done
 gcc "${nfld[@]}" -pg -o san san.c && ./san > /dev/null && [ -s gmon.out ] && ok || bad "gcc -pg"
