@@ -773,6 +773,19 @@ private:
         tokens_[j + 1].line == open_line) {
       est_len += tokens_[j + 1].text.size() + style_.spaces_before_trailing_comments;
     }
+    /* A temporary with a member access, `T{a, b}.f()`, is an expression: never
+       a block, however the source wrapped it. */
+    if (d == 0 && j < tokens_.size() &&
+        (tokens_[j].is(EDG_TOK_DOT) || tokens_[j].is(EDG_TOK_ARROW))) {
+      return true;
+    }
+    /* Likewise further declarators: `T a = {...}, *b = &a;`. */
+    if (d == 0 && j < tokens_.size() && tokens_[j].is(EDG_TOK_COMMA)) {
+      for (size_t k = j; k < tokens_.size() && k < j + 40; k++) {
+        est_len += tokens_[k].text.size() + 1;
+        if (tokens_[k].is(EDG_TOK_SEMI) || tokens_[k].is(EDG_TOK_LBRACE)) break;
+      }
+    }
     bool fits_limit = (style_.column_limit == 0) ||
                       (est_len + 2 <= (size_t)style_.column_limit);
     return d == 0 && !spans_lines && !has_trailing_comma && fits_limit;

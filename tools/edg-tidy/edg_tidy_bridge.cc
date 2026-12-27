@@ -18,6 +18,7 @@ Compiled into libedgtidy-fe.a with EDG_MAIN=edg_tidy_edg_main, with:
 #include "const_ints.h"
 
 #include "edg_tidy_bridge.h"
+#include "edg_utf8_column.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -42,6 +43,8 @@ static EdgRawToken *g_tokens = NULL;
 static size_t g_token_count = 0;
 static size_t g_token_cap = 0;
 
+static EdgByteColumns g_columns;
+
 static void push_token(int kind, uint32_t line, uint32_t col,
                        const char *text, size_t len) {
   if (g_token_count == g_token_cap) {
@@ -60,7 +63,7 @@ static void push_token(int kind, uint32_t line, uint32_t col,
   EdgRawToken *t = &g_tokens[g_token_count++];
   t->kind = kind;
   t->line = line;
-  t->col = col;
+  t->col = g_columns.byte_col(line, col);
   t->text = copy;
   t->len = (uint32_t)len;
 }
@@ -170,7 +173,7 @@ static void push_sem_diag(int check_kind, const char *check_name,
   d->check_kind = check_kind;
   d->check = check_name;
   d->line = line;
-  d->col = col;
+  d->col = g_columns.byte_col(line, col);
   d->message = msg ? strdup(msg) : strdup("");
   d->entity_name = entity_name ? strdup(entity_name) : NULL;
 }
@@ -1893,6 +1896,7 @@ extern "C" int edg_tidy_lex_file(const char *path, int is_cpp, int is_cuda,
   g_token_count = 0;
   g_token_cap = 0;
   g_semantic_active = 0;
+  g_columns.load(path);
 
   const char *argv_buf[16];
   int argc = 0;
@@ -1963,6 +1967,7 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
   g_diag_count = 0;
   g_diag_cap = 0;
   g_semantic_active = 1;
+  g_columns.load(argv[argc - 1]); /* the primary source file is last */
 
   fflush(stdout);
   fflush(stderr);

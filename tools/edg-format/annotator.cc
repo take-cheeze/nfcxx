@@ -626,6 +626,17 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
     cur.can_break_before = can_break;
     cur.split_penalty = penalty;
   }
+
+  /* A comment the source put on its own line keeps it, and nothing may ever
+     follow a line comment: the statement after a `GUARD({` or `CASE(x)` with no
+     `;` would otherwise be pulled up behind it. */
+  for (size_t i = 1; i < n; i++) {
+    const bool own_line = toks[i].is_comment && toks[i].is_first_on_line;
+    if (own_line || toks[i - 1].role == TokenRole::LineComment) {
+      toks[i].must_break_before = true;
+      toks[i].space_required_before = true;
+    }
+  }
 }
 
 } // namespace edgfmt

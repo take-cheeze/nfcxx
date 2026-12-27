@@ -22,6 +22,7 @@ following #includes, or skipping #if 0 branches.
 #include "src_seq.h"
 
 #include "edg_lex_bridge.h"
+#include "edg_utf8_column.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -38,6 +39,7 @@ USING_NAMESPACE_EDG
 static EdgRawToken *g_tokens = NULL;
 static size_t g_token_count = 0;
 static size_t g_token_cap = 0;
+static EdgByteColumns g_columns;
 
 static void push_token(int kind, uint32_t line, uint32_t col,
                        const char *text, size_t len) {
@@ -57,7 +59,7 @@ static void push_token(int kind, uint32_t line, uint32_t col,
   EdgRawToken *t = &g_tokens[g_token_count++];
   t->kind = kind;
   t->line = line;
-  t->col = col;
+  t->col = g_columns.byte_col(line, col);
   t->text = copy;
   t->len = (uint32_t)len;
 }
@@ -224,6 +226,7 @@ extern "C" int edg_format_lex_file(const char *path, int is_cpp, int is_cuda,
   g_tokens = NULL;
   g_token_count = 0;
   g_token_cap = 0;
+  g_columns.load(path);
 
   /* Build minimal argv for EDG_MAIN in preprocess-only mode. */
   const char *argv_buf[16];

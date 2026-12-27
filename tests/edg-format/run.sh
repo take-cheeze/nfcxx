@@ -764,6 +764,38 @@ assert_eq "no_newline_at_eof_by_default" "a;" "$(printf 'a;' | "$FMT" --style=LL
 assert_eq "line_ending_derive_crlf" 'a;\r\nb;\r\n' "$(printf 'a;\r\nb;\r\n' | "$FMT" --style=LLVM | od -An -c | tr -d ' ')"
 assert_eq "line_ending_lf" 'a;\nb;\n' "$(printf 'a;\r\nb;\r\n' | "$FMT" --style='{LineEnding: LF}' | od -An -c | tr -d ' ')"
 
+# Source positions: EDG counts characters, not bytes, and skips a BOM.
+printf 'int   a=1; /*\xc2\xab\xe2\x80\xa6*/\nconst char *s = "\xa4\xa2x\xe3\x81";int   b=2;\n' > "$TMP/u8.cpp"
+printf 'int a = 1; /*\xc2\xab\xe2\x80\xa6*/\nconst char *s = "\xa4\xa2x\xe3\x81";\nint b = 2;\n' > "$TMP/u8.want"
+"$FMT" --style=LLVM "$TMP/u8.cpp" > "$TMP/u8.out"
+if diff -a "$TMP/u8.want" "$TMP/u8.out" >/dev/null; then echo "PASS: utf8_columns"; PASS=$((PASS + 1))
+else echo "FAIL: utf8_columns" >&2; cat -v "$TMP/u8.out" >&2; FAIL=$((FAIL + 1)); fi
+
+printf '\xef\xbb\xbfint   a=1; // \xc3\xa9\n' > "$TMP/bom.cpp"
+printf '\xef\xbb\xbfint a = 1; // \xc3\xa9\n' > "$TMP/bom.want"
+"$FMT" --style=LLVM "$TMP/bom.cpp" > "$TMP/bom.out"
+if cmp -s "$TMP/bom.want" "$TMP/bom.out"; then echo "PASS: bom_columns"; PASS=$((PASS + 1))
+else echo "FAIL: bom_columns" >&2; od -c "$TMP/bom.out" >&2; FAIL=$((FAIL + 1)); fi
+
+printf 'auto a = ID(R"x(p\n"q\n)x"_sv);\nint   text;\n' > "$TMP/raw.cpp"
+printf 'auto a = ID(R"x(p\n"q\n)x"_sv);\nint text;\n' > "$TMP/raw.want"
+"$FMT" --style=LLVM "$TMP/raw.cpp" > "$TMP/raw.out"
+if diff "$TMP/raw.want" "$TMP/raw.out" >/dev/null; then echo "PASS: suffixed_raw_string"; PASS=$((PASS + 1))
+else echo "FAIL: suffixed_raw_string" >&2; cat "$TMP/raw.out" >&2; FAIL=$((FAIL + 1)); fi
+
+# A `//` comment after a macro call without `;` must not swallow the next one.
+printf 'void f() {\n  GUARD({\n    // first\n    // second\n    g();\n  });\n}\n' > "$TMP/cm.cpp"
+"$FMT" --style=LLVM "$TMP/cm.cpp" > "$TMP/cm.out"
+if ! grep -q '//.*//' "$TMP/cm.out" && grep -q '// second' "$TMP/cm.out"; then
+  echo "PASS: comment_lines_stay_apart"; PASS=$((PASS + 1))
+else echo "FAIL: comment_lines_stay_apart" >&2; cat "$TMP/cm.out" >&2; FAIL=$((FAIL + 1)); fi
+
+printf 'void f() {\n  nfcxx_ci_code code = {NULL, integer_type(nfcxx_cint_int(fk)), NULL}, *c = &code;\n}\n' > "$TMP/decl.cpp"
+"$FMT" --style=Google "$TMP/decl.cpp" > "$TMP/decl.1"
+"$FMT" --style=Google "$TMP/decl.1" > "$TMP/decl.2"
+if cmp -s "$TMP/decl.1" "$TMP/decl.2"; then echo "PASS: idempotent (braced init, two declarators)"; PASS=$((PASS + 1))
+else echo "FAIL: idempotent (braced init, two declarators)" >&2; diff "$TMP/decl.1" "$TMP/decl.2" >&2; FAIL=$((FAIL + 1)); fi
+
 echo ""
 echo "edg-format tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -764,6 +764,10 @@ std::string finish_text(std::string out, const std::string &orig, const FormatSt
       (style.insert_newline_at_eof || (!orig.empty() && orig.back() == '\n'))) {
     out += '\n';
   }
+  /* The byte order mark is not a token, so put it back. */
+  if (orig.compare(0, 3, "\xef\xbb\xbf") == 0 && out.compare(0, 3, "\xef\xbb\xbf") != 0) {
+    out.insert(0, "\xef\xbb\xbf");
+  }
   size_t lf = 0, crlf = 0;
   for (size_t i = 0; i < orig.size(); i++) {
     if (orig[i] != '\n') continue;

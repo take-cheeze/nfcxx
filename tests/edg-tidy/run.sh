@@ -1203,6 +1203,14 @@ for alias in cert-err09-cpp cert-err61-cpp cert-dcl54-cpp cert-msc30-c cert-msc3
   assert_contains "alias $alias" "$("$BIN" --list-checks --checks="-*,$alias")" "$alias"
 done
 
+echo "=== 19. --fix positions after non-ASCII text and a BOM ==="
+printf '\xef\xbb\xbfvoid *q = 0;\nconst char *s = "\xc2\xab\xe2\x80\xa6"; void *p = 0 ;\n' > "$TMP/u8.cpp"
+"$BIN" --fast --checks='-*,modernize-use-nullptr' --fix "$TMP/u8.cpp" >/dev/null || true
+assert_eq "fix positions" "$(cat "$TMP/u8.cpp")" "$(printf '\xef\xbb\xbfvoid *q = nullptr;\nconst char *s = "\xc2\xab\xe2\x80\xa6"; void *p = nullptr ;')"
+printf 'struct B { virtual void f(); };\nstruct D : B { /* \xc2\xab\xc2\xbb */ void f(); };\n' > "$TMP/u8o.cpp"
+"$BIN" --semantic --checks='-*,modernize-use-override' --fix "$TMP/u8o.cpp" >/dev/null || true
+assert_contains "semantic fix position" "$(cat "$TMP/u8o.cpp")" 'void f() override; };'
+
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
