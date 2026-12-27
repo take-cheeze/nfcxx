@@ -3217,8 +3217,26 @@ static void hoist_syms(Fn &f, const Options &opt) {
 // and a predecessor P jumps unconditionally to B with incoming Phi value(s) that determine B's Jnz outcome,
 // redirect P directly to the known successor of B and update Phis accordingly.
 static bool jumpthread(Fn &f, const Options &opt) {
-  (void)opt;
   bool any = false, counted = false;
+  const bool moves = opt.arch != R64 && (!opt.words() || opt.mips);   // (ifconvert's)
+  // The join of the two ways from H's branch, if they do nothing but choose integers (or nothing): ifconvert takes that. Else -1.
+  auto choice = [&](int32_t h) -> int32_t {
+    const Blk &head = f.blk[h];
+    if (head.jt != Jnz || head.s1 == head.s2 || head.s1 < 0 || head.s2 < 0 || head.eh >= 0) return -1;
+    const int32_t x = head.s1, y = head.s2;
+    auto empty = [&](int32_t s) {
+      const Blk &e = f.blk[s];
+      if (e.pred.size() != 1 || e.jt != Jjmp || !e.phi.empty() || e.pad >= 0 || e.eh >= 0) return false;
+      for (const Ins &i : e.ins)
+        if (i.op != Nop) return false;
+      return true;
+    };
+    const int32_t j = empty(x) && f.blk[x].s1 == y ? y : empty(y) && f.blk[y].s1 == x ? x : empty(x) && empty(y) && f.blk[x].s1 == f.blk[y].s1 ? f.blk[x].s1 : -1;
+    if (j <= 0 || f.blk[j].pred.size() != 2 || f.blk[j].phi.size() > 2) return -1;
+    for (const Phi &p : f.blk[j].phi)
+      if (isfp(p.cls)) return -1;
+    return j;
+  };
   auto dom = [&](int32_t a, int32_t b) {
     return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost;
   };
@@ -3226,6 +3244,19 @@ static bool jumpthread(Fn &f, const Options &opt) {
     Blk &b = f.blk[bi];
     if (bi == 0 || b.rpo < 0 || b.jt != Jnz || b.s1 == b.s2 || b.s1 < 0 || b.s2 < 0) continue;
     if (b.pad >= 0 || b.eh >= 0 || b.wide || b.zero || b.phi.empty() || b.jarg <= 0) continue;
+    // A clamp (min and then max) whose value is not used: a jump that skips the second choice on the way that knows its
+    // answer leaves branches around nothing, which the vectorizer does not take. ifconvert drops both choices.
+    if (moves && b.pred.size() == 2) {
+      const int32_t after = choice(bi);
+      bool chosen = false;
+      if (after >= 0 && f.blk[after].phi.empty())
+        for (int32_t p : b.pred) {
+          const Blk &pb = f.blk[p];
+          const int32_t h = pb.jt == Jnz ? p : pb.pred.size() == 1 ? pb.pred[0] : -1;
+          chosen = chosen || (h >= 0 && choice(h) == bi);
+        }
+      if (chosen) continue;
+    }
 
     // B must have 0 non-Nop instructions, or a single integer Cmp producing b.jarg.
     const Ins *cmp = nullptr;

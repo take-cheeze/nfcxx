@@ -700,6 +700,16 @@ def code():
         for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
             expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
 
+    # Rows that read computed places, whose loops of 32-bit lanes are written without the narrow casts: rotate's blend
+    # in 32-bit words, shear's in floats, deband's places
+    for text in ("rotate=.1", "shear=shx=0.1:shy=0.05", "deband"):
+        model = vision_ffmpeg.to_model(f"ffmpeg -s 640x40 -pix_fmt gray -i a -vf {text} b")
+        c = vision_host.render(model)
+        expect(f"{text} is written in parts", "int32_t j" in c, "no computed places")
+        f = vision_host.load(model, 1, [*vision_host.FLAGS, "-D__EDG__"])
+        for p in (check.rng.integers(0, 256, (40, 640), dtype=np.uint8), np.where(check.rng.random((40, 640)) < .5, 0, 255).astype(np.uint8)):
+            expect(f"{text} in parts", np.array_equal(f(p), by_ort(model, [p])[0]))
+
     from onnx import helper
     one = helper.make_model(helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "g", [vision_onnx.image("x", (9, 9))], [vision_onnx.image("y", (9, 9))]))
     refused("an operator that is not known", lambda: vision_host.render(one))

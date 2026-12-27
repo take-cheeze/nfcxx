@@ -590,6 +590,13 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
   else echo "FAIL overlapping arrays: $got"; fail=1; grep own "$work/apart.log"; fi
 fi
 
+# min and then max whose result is not used leaves no branches, so the loop is a vector loop (opt.cpp: jumpthread)
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -fopt-info-vec-all tests/pathb-cg/clamp.c -o "$work/clamp" 2>"$work/clamp.log" && "$work/clamp")
+  if [ "$got" = ok ] && grep -q "unused: loop vectorized" "$work/clamp.log"; then echo "ok the clamps of integers"
+  else echo "FAIL the clamps of integers: $got"; fail=1; grep unused "$work/clamp.log"; fi
+fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"

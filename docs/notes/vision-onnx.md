@@ -155,6 +155,13 @@ Path B.
 nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed places is made 256 at a time: the places, then what is
 there, then the arithmetic, so that the first and the last are vector loops. The top half of a 64-bit sum of a
 product by 16 bits, which the bilinear blend of the warps takes, is made there in 32-bit words.
+In the loops that have 32-bit lanes anyway (the places, and a blend in such words or in floats) the casts to 8 and 16 bits are
+not written: a value that does not fit its type is refused when the model is read, so they changed nothing, and each cost two
+shifts in a lane, or (from an unsigned to a float) the vector loop. With that, and a clamp whose result is not used no longer
+leaving branches (`opt.cpp`, `jumpthread`), 1080p gray on one thread of a busy 4-core Xeon went from 7.1 to 4.1 ms for
+`rotate`, 5.9 to 3.4 for `deband` and 27.9 to 8.9 for `shear`. `perspective` (76 ms) and `lenscorrection` (47 ms) are still
+scalar, where gcc takes about 6: the first converts `rint` of a quotient of doubles to an integer, which is checked and may
+abort, and the second multiplies 64-bit integers, and the vectorizer takes neither.
 
 With `-mavx2` the reads of bytes in between are gathers that the C holds as asm (`image_take`; `-DNFCXX_NO_GATHER` turns them
 off). It is not the vectorizer's work: 8 places fill a vector of 32-bit words, so it would store 8 bytes at a time, which the

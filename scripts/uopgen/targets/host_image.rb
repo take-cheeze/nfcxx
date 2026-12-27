@@ -1562,7 +1562,7 @@ module UopGen
             t = HostImage.type(k.lo, k.hi, k.wide)
             late = !k.args[0].leaves(:at).empty? || k.args[0].op == :at
             reads.each { |r| mine[r] ||= "g#{got[[i, r.object_id]]}" if got[[i, r.object_id]] } if late
-            keeps << [late, "  const #{t} t#{@kept.size} = (#{t})", k]
+            keeps << [late, t, "t#{@kept.size}", k]
             @kept[k] = "t#{@kept.size}"
           end
           reads.each do |r|
@@ -1570,18 +1570,22 @@ module UopGen
             mine[r] = "g#{n}"
             names << r.arg
             @got = nil
-            early = keeps.reject { |late, *| late }.map { |_, head, k| "#{head}#{code(k.args[0], loads, coefs)};\n" }.join
+            @wide = true # (the places are of 32 bits)
+            early = keeps.reject { |late, *| late }.map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" }.join
             (@helpers ||= []) << "static inline __attribute__((always_inline)) int32_t j#{id}_#{n}(#{params.join(", ")}) {#{"\n" + early + " " unless early.empty?} return #{code(r.args[0], loads, coefs)}; }"
+            @wide = false
             places << n
             @got = mine
           end
-          all = keeps.map { |_, head, k| "#{head}#{code(k.args[0], loads, coefs)};\n" }.join
+          @wide = [e, *e.leaves(:keep)].any? { |x| lanes32?(x) }
+          all = keeps.map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" }.join
           own = reads.map { |r| got[[i, r.object_id]] }
           value = own.map { |n| "#{names[n].type} g#{n}" }
           result = e.op == :load ? "v#{loads.index { |l| key(l) == key(e) }}" : "(#{s.type})#{code(e, loads, coefs)}"
           (@helpers ||= []) << "static inline __attribute__((always_inline)) #{s.type} h#{id}_#{i}(#{(params + value).join(", ")}) {#{"\n" + all + " " unless all.empty?} return #{result}; }"
           values << [i, own]
           @got = nil
+          @wide = false
         end
         @words = false
         args, place = yield("k", "(at + k)") # in parentheses: an index may be 33 - x, or 2 * x
@@ -1744,13 +1748,25 @@ module UopGen
 
       def literal(v, wide = false) = v.is_a?(Float) ? format(wide ? "%a" : "%af", v) : v.abs >= 2**31 ? "#{v}ll" : v.to_s
 
+      # The type of a value in code of 32-bit lanes (@wide): int32_t for the narrower ones. The ranges are exact (a value that
+      # would wrap is refused), so a cast to the narrow type changes nothing, but in a lane of 32 bits it costs two shifts
+      def lane(t) = @wide && %w[int8_t uint8_t int16_t uint16_t].include?(t) ? "int32_t" : t
+
+      # whether the loop of e is one of 32-bit lanes anyway: it computes with floats, or a value is made by words()
+      def lanes32?(e, seen = {}.compare_by_identity)
+        return false if seen[e]
+
+        seen[e] = true
+        (HostImage.float?(e) && !e.wide) || !words(e).nil? || e.args.any? { |x| x.is_a?(Expr) && lanes32?(x, seen) }
+      end
+
       # Each operation in the type that holds its operands and its result
       def code(e, loads, coefs)
         return @got[e] if @got&.key?(e)
         if @words && (w = words(e))
           a, d, f = w.map { |x| "(int32_t)(#{code(x, loads, coefs)})" }
           high = "(#{d} >> 16) * #{f} + (int32_t)(((uint32_t)(#{d} & 65535) * (uint32_t)#{f}) >> 16)"
-          return "((#{HostImage.type(e.lo, e.hi)})((#{a} + (#{high})) >> 16))"
+          return "((#{lane(HostImage.type(e.lo, e.hi))})((#{a} + (#{high})) >> 16))"
         end
         case e.op
         when :const then return literal(e.arg, e.wide)
@@ -1759,9 +1775,11 @@ module UopGen
         when :load then return "v#{loads.index { |l| key(l) == key(e) }}"
         end
         a = e.args.map { |x| code(x, loads, coefs) }
-        t = HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max) unless [e, *e.args].any? { |x| HostImage.float?(x) }
+        t = lane(HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max)) unless [e, *e.args].any? { |x| HostImage.float?(x) }
         case e.op
-        when :float, :double then "((#{e.op})#{a[0]})"
+        when :float, :double # (in lanes of 32 bits, from int32_t: the vectorizer converts no unsigned)
+          from = e.args[0]
+          "((#{e.op})#{@wide && !HostImage.float?(from) && from.lo >= -2**31 && from.hi < 2**31 ? "(int32_t)#{a[0]}" : a[0]})"
         when :trunc then "((#{e.lo < -2**31 || e.hi >= 2**31 ? "int64_t" : "int32_t"})#{a[0]})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
         when :fmin, :fmax then "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
