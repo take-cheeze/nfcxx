@@ -5,6 +5,7 @@
 #include "tier2_checks.h"
 #include "yaml.h"
 
+#include <unordered_set>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
