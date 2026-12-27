@@ -26,6 +26,7 @@ and filters that go on from what they made before (hqdn3d) are refused.
 import argparse
 import copy
 import functools
+import hashlib
 import itertools
 import math
 import re
@@ -77,7 +78,8 @@ class Frame:
 
     def __init__(self, fmt, w, h, full=None, matrix=None, like=STOCK, field=None, edge=()):
         self.first = (fmt, w, h)
-        self.window, self.around, self.several = Window(), False, False
+        self.window, self.around, self.several, self.view = Window(), False, False, ()
+        self.timed = False  # made by a filter over time
         self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
@@ -142,8 +144,15 @@ class Frame:
                        end=max(w.end, window.get("end", 1)))
         out = [self.at(k) for k in offsets]
         for f in out:
-            f.window = w
+            f.window, f.timed = w, True
         return out
+
+    def reorder(self, *op):
+        """The video that the filters behind see is this one with its frames taken out, again or in another order (see view_of).
+        The filters before work on a frame by itself, so it does not matter that they come first."""
+        if self.timed or self.several:
+            raise ValueError("behind another filter over time")
+        self.view = (*self.view, ":".join(map(str, op)))
 
     def interlaced(self):
         """The field that comes first if the frame is marked as interlaced, else None."""
@@ -526,7 +535,7 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
         if name not in KNOWN:
             raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(KNOWN))})")
         got = [Results(f.fork() for f in frames[None]) if k is None else frames.pop(k) for k in ins]
-        if len({tuple(f.window for f in g) for g in got}) > 1:
+        if len({tuple((f.window, f.view) for f in g) for g in got}) > 1:
             raise ValueError(f"{name}: its inputs have frames at different times")
         made = [_one(name, args, list(mine), steps[i + 1:], outs, like, flags) for mine in zip(*got)]
         if any(isinstance(m, Results) for m in made):
@@ -716,12 +725,14 @@ def frame_model(frames, custom=False):
     matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
     full = -1 if frame.full is None else int(frame.full)
     props = {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"}
-    if times != [0] or len(frames) > 1 or frame.window != Window():
+    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view:
         w = frame.window
         after = ",".join(str(f.window.after) for f in frames)
         props["window"] = f"frames={','.join(map(str, times))} first={w.first} step={w.step} after={after} late={w.late} full={int(w.full)} least={w.least} end={w.end}"
         if frame.edges:
             props["window"] += f" edges={','.join(sorted(frame.edges))}"
+        if frame.view:
+            props["window"] += f" view={';'.join(frame.view)}"
     helper.set_model_props(model, props)
     return model
 
@@ -733,7 +744,132 @@ def _later(name, k):
 def window(model):
     """The property `window` of a model as {name: numbers}; edges: names."""
     text = next((p.value for p in model.metadata_props if p.key == "window"), "frames=0 first=0 step=1 after=0 late=0 full=0 least=1 end=1")
-    return {"edges": []} | {k: v.split(",") if k == "edges" else [int(x) for x in v.split(",")] for k, v in (p.split("=") for p in text.split())}
+    words = {"edges": lambda v: v.split(","), "view": lambda v: v.split(";")}
+    return {"edges": [], "view": []} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
+
+
+def _lfg(seed, n, size):
+    """The frames that vf_random.c answers of n, one after the other: it keeps `size` of them and answers the one that av_lfg_get
+    picks, in whose place the next one goes; at the end it answers what it has from the last place to the first."""
+    state, tmp = [0] * 64, bytes(16)
+    for i in range(8, 64, 4):
+        tmp = hashlib.md5(seed.to_bytes(4, "little") + bytes([i]) + tmp[5:]).digest()
+        state[i:i + 4] = (int.from_bytes(tmp[k:k + 4], "little") for k in (0, 4, 8, 12))
+    kept, out = list(range(min(n, size))), []
+    for i, frame in enumerate(range(size, n)):
+        state[i & 63] = (state[(i - 24) & 63] + state[(i - 55) & 63]) & 0xffffffff
+        at = state[i & 63] % size
+        out.append(kept[at])
+        kept[at] = frame
+    return out + kept[::-1]
+
+
+def _view(op, get):
+    """get(i) -> (the number of frame i of a video, None), or (None, how many frames there are) if there is no frame i. The same
+    for the video that the operation `op` of Frame.reorder makes of it."""
+    name, *args = op.split(":")
+
+    def length():
+        return get(1 << 62)[1]
+    if name == "trim":
+        first, end = (int(v) for v in args)
+
+        def trim(i):
+            if i < end - first:
+                got = get(first + i)
+                if got[1] is None:
+                    return got
+            return None, max(0, min(length(), end) - first)
+        return trim
+    if name == "tpad":
+        before, after = (int(v) for v in args)
+
+        def tpad(i):
+            if i < before:
+                return get(0)
+            got = get(i - before)
+            if got[1] is None:
+                return got
+            n = got[1]
+            if n and i < before + n + after:
+                return get(n - 1)
+            return None, before + n + after if n else 0
+        return tpad
+    if name == "loop":
+        times, size, first = (int(v) for v in args)
+
+        def loop(i):
+            if i < first:
+                return get(i)
+            last = get(first + size - 1)
+            kept = size if last[1] is None else max(0, last[1] - first)
+            if not kept:
+                return get(i)
+            if i - first < kept * (times + 1):
+                return get(first + (i - first) % kept)
+            got = get(i - kept * times)
+            return got if got[1] is None else (None, got[1] + kept * times)
+        return loop
+    if name == "select":
+        head, period = int(args[0]), int(args[1])
+        prefix, rest = ([int(v) for v in a.split(".") if v] for a in args[2:])
+
+        def select(i):
+            want = None
+            if i < len(prefix):
+                want = prefix[i]
+            elif rest:
+                turns, k = divmod(i - len(prefix), len(rest))
+                want = head + turns * period + rest[k]
+            if want is not None:
+                got = get(want)
+                if got[1] is None:
+                    return got
+            n = length()
+            return None, sum(v < n for v in prefix) + sum(max(0, -((head + v - n) // period)) for v in rest)
+        return select
+    if name == "reverse":
+        def reverse(i):
+            n = length()
+            return get(n - 1 - i) if i < n else (None, n)
+        return reverse
+    assert name == "random", name
+    seed, size = (int(v) for v in args)
+    made = []
+
+    def shuffled(i):
+        if not made:
+            made.append(_lfg(seed, length(), size))
+        return get(made[0][i]) if i < len(made[0]) else (None, len(made[0]))
+    return shuffled
+
+
+def view_of(ops, have):
+    """For the operations of Frame.reorder on a video that `have` is of (see groups): (that function for the video they make,
+    the number that its frame i has in the video)."""
+    def get(i):
+        n = have(i)
+        return (i, None) if n > i else (None, n)
+    for op in ops:
+        get = functools.lru_cache(maxsize=None)(_view(op, get))
+
+    def has(i):
+        got = get(i)
+        return i + 1 if got[1] is None else got[1]
+    return has, lambda i: get(i)[0]
+
+
+def keeps(ops, i):
+    """The first frame of the video that the frames from i on of what `ops` make of it may be."""
+    for op in reversed(ops):
+        name, *args = op.split(":")
+        if name == "trim":
+            i += int(args[0])
+        elif name == "tpad":
+            i = max(0, i - int(args[0]))
+        elif name != "select":  # they go back: all are kept
+            return 0
+    return i  # a frame that select keeps does not come before its number there
 
 
 def groups(model, have):
@@ -744,6 +880,9 @@ def groups(model, have):
         have = functools.partial(lambda n, i: min(n, i + 1), have)
     w = window(model)
     first, step, full, least, end = (w[k][0] for k in ("first", "step", "full", "least", "end"))
+    source = int
+    if w["view"]:
+        have, source = view_of(w["view"], have)
     n = have(least - 1)
     if 0 < n < least:
         raise ValueError(f"{n} frames: the filters want {least} or more")
@@ -757,7 +896,7 @@ def groups(model, have):
             return
         at = [(max(t + k, 0), have(max(t + k, 0))) for k in w["frames"]]
         edges = [e for e in w["edges"] if (t == first if e == "first" else have(t + step + w["after"][0]) <= t + step + w["after"][0])]
-        yield [i if i < n else n - end for i, n in at], count, edges
+        yield [source(i if i < n else n - end) for i, n in at], count, edges
         t += step
 
 

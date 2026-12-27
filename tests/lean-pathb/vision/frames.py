@@ -38,10 +38,25 @@ CASES = [(f, c) for fs, cs in (
         "setfield=tff,bwdif=deint=interlaced", "setfield=tff,separatefields", "setfield=bff,w3fdif", "tile=2x2,avgblur", "avgblur=2,tile=2x1", "framestep=3,framestep=1")),
     (("yuv420p",), ("setfield=tff,tinterlace=6", "framestep=2,scale=40:30", "scale=40:32,yadif=1,format=gbrp", "tmix=2,format=gray", "kerndeint=map=1,negate", "format=gbrp,tmedian,format=yuv420p")),
     (("gray",), ("split[a][b];[a]tmix[c];[b][c]hstack", "split[a][b];[a]tmix[c];[b]tmix=5[d];[c][d]blend=all_mode=difference", "split[a][b];[a]yadif=1[c];[b]yadif=3[d];[c][d]hstack", "split[a][b];[a]tblend=all_mode=average[c];[b]tlut2=x[d];[c][d]vstack")),
+    # frames taken out, again or in another order, and frames that one of the pattern's is made of
+    (("gray", *P4, "rgb24"), (
+        "trim=start_frame=3", "trim=end_frame=5", "trim=start_frame=2:end_frame=9", "reverse", "tpad=start=3:start_mode=clone", "tpad=stop=4:stop_mode=clone",
+        "tpad=start=2:stop=2:start_mode=clone:stop_mode=clone", "loop=loop=2:size=3:start=4", "loop=2:3", "loop=loop=1:size=50:start=2", "loop=loop=3:size=1:start=1", "loop=loop=2:size=4:start=30",
+        "random=frames=4:seed=7", "random=frames=2:seed=4294967295", "random=seed=1", "select='not(mod(n,3))'", "select='eq(mod(n,5),1)+eq(mod(n,5),3)'", "select='gte(n,5)'", "select='lt(n,4)'",
+        "select='between(n,2,6)'", "select='gt(n,3)*not(mod(n,2))'")),
+    (("yuv420p",), (
+        "trim=start_frame=2,tmix", "reverse,tmedian", "tpad=start=2:start_mode=clone,yadif", "negate,reverse,crop=30:20", "trim=start_frame=1,reverse,framestep=2", "reverse,trim=end_frame=6",
+        "loop=2:3:2,trim=start_frame=2:end_frame=11", "random=frames=3:seed=9,tblend=all_mode=difference", "select='not(mod(n,2))',bwdif", "reverse,bwdif=1", "tpad=stop=4:stop_mode=clone,tile=2x2")),
+    (("gray",), (
+        "split[a][b];[a]negate[c];[c][b]streamselect=map=1", "split[a][b];[a]negate[c];[b][c]streamselect=map=0",
+        "reverse,split[a][b];[a]negate[c];[b][c]hstack", "split[a][b];[a]negate[c];[c][b]interleave", "split=3[a][b][c];[a]negate[d];[b]hflip[e];[d][e][c]interleave=3,framestep=1",
+        "reverse,split[a][b];[b]vflip[c];[a][c]interleave,hflip")),
 ) for f in fs for c in cs]
 REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]framestep=2[c];[b][c]hstack", "tmix=99", "tmedian=60", "phase", "phase=A", "atadenoise=0s=3", "telecine=pattern=ab",
            "telecine=pattern=0", "shuffleframes=1 0 -1", "shuffleframes=5", "tile=2x2:overlap=1", "tile=3x3:nb_frames=4", "tile=0x2", "untile=3x3", "kerndeint", "doubleweave,yadif", "weave,yadif=deint=interlaced", "tinterlace=9", "bwdif=3",
-           "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack"]
+           "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack",
+           "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
+           "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
 
 
 def video(fmt, w, h, n, seed):
@@ -80,6 +95,17 @@ def randoms(r):
         if r.random() < .3:
             parts.append(pick("tblend=all_mode=average", "tmedian", "framestep=2", "tile=2x1", "weave"))
         yield pick("gray", *P4, "gbrp"), ",".join(parts), (2 * r.randint(4, 40), 4 * r.randint(3, 16)), r.randint(1, 12)
+    # frames taken out, again or in another order, one after the other and before a filter over time
+    for _ in range(int(os.environ.get("CHAINS", "80"))):
+        def order():
+            k = r.randint(2, 6)
+            return r.choice((f"trim=start_frame={r.randint(0, 6)}:end_frame={r.randint(1, 14)}", "reverse", f"tpad={r.randint(0, 3)}:{r.randint(0, 3)}:start_mode=clone:stop_mode=clone",
+                             f"loop={r.randint(1, 3)}:{r.randint(1, 8)}:{r.randint(0, 9)}", f"random={r.randint(2, 9)}:{r.randint(0, 2 ** 32 - 1)}",
+                             f"select='eq(mod(n,{k}),{r.randrange(k)})+lt(n,{r.randint(0, 4)})'", f"select='between(n,{r.randint(0, 5)},{r.randint(3, 12)})+not(mod(n,{k}))'"))
+        parts = [order() for _ in range(r.randint(1, 3))]
+        if r.random() < .5:
+            parts.append(r.choice(("tmix", "yadif", "bwdif=1", "framestep=2", "tmedian", "tblend=all_mode=average", "negate", "hflip")))
+        yield r.choice(("gray", "yuv420p", "gbrp")), ",".join(parts), (2 * r.randint(8, 24), 4 * r.randint(3, 10)), r.randint(1, 24)
 
 
 def main():

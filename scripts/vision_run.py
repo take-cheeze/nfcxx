@@ -154,6 +154,8 @@ class Job:
         last = {n: i for i, n in enumerate(names)}
         if "delogo" in names and have.sar not in (None, "0:1", "1:1"):
             raise ValueError(f"delogo of pixels of the shape {have.sar}")
+        if "interleave" in names:
+            raise ValueError("interleave: its frames keep their times, two at one time")
         if "untile" in names:
             raise ValueError("untile: ffmpeg says of each of its frames that it is there as long as the whole one was")
         if have.fmt in PADDED and any(n.op_type == "scale" for n in frame.nodes):
@@ -166,7 +168,10 @@ class Job:
         self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
         self.window = w = vision_ffmpeg.window(self.model)
         rate = fractions.Fraction(self.rate) * len(w["after"]) / w["step"][0]
-        start = (w["first"][0] + w["late"][0]) / fractions.Fraction(self.rate)
+        if any(op.startswith("select:") for op in w["view"]):
+            raise ValueError("select: its frames keep their times, which need not be equal ones")
+        trimmed = sum(int(op.split(":")[1]) for op in w["view"] if op.startswith("trim:"))  # these keep their times
+        start = (w["first"][0] + w["late"][0] + trimmed) / fractions.Fraction(self.rate)
         pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", f"{rate.numerator}/{rate.denominator}", *(["-itsoffset", f"{float(start):.9f}"] if start else []), "-i", "pipe:0"]
         maps = ["-map", "0:v:0", *(a for s in self.others for a in ("-map", f"1:{s}")), "-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:0", f"1:s:{first}",
                 "-disposition:0", "default" if want.default else "0"]
@@ -230,7 +235,8 @@ class Job:
                     ready.put((m, (numbers, store.use(numbers), count, tuple(edges))))
                     m += 1
                     w = self.window
-                    store.drop(min(w["first"][0] + m * w["step"][0] + min(w["frames"]), n - w["end"][0]))
+                    needed = w["first"][0] + m * w["step"][0] + min(w["frames"])
+                    store.drop(min(vision_ffmpeg.keeps(w["view"], max(0, needed)), n - w["end"][0]))
             finally:
                 for _ in range(threads):
                     ready.put((m, None))

@@ -34,6 +34,12 @@ def pads(name, args):
         if "grid" in o:
             n = math.prod(_grid(o["grid"]))
         return (1, n) if name == "split" else (n, 1)
+    if name == "interleave":
+        o = options(name, args, ["nb_inputs/n"])
+        return int(number(o.get("nb_inputs", "2"))), 1
+    if name == "streamselect":
+        o = options(name, args, ["inputs", "map"])
+        return int(number(o.get("inputs", "2"))), len(o.get("map", "").split())
     if name == "mergeplanes":
         o = options(name, args, FILTERS[name][1])
         return max(s for s, _ in _mapping(o)) + 1, 1

@@ -3,11 +3,14 @@
 FILTERS is as in scripts/vision_ffmpeg_filters.py. Such a filter asks its frame for those of other times (Frame.times), and answers
 the frame that it makes, or Results if one run makes several. The arithmetic is that of scripts/vision_filters_time.py.
 """
+import math
+import re
+
 import numpy as np
 
 import vision_ffmpeg_filters as base
-from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _choice, _float, _int, _is, _planes, colour, f32, one, pick
-from vision_ffmpeg_text import switch
+from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
+from vision_ffmpeg_text import Expression, switch
 
 _TOP = {"top": 0, "t": 0, "0": 0, "bottom": 1, "b": 1, "1": 1}
 _MARK = ("tff", "bff")
@@ -345,6 +348,143 @@ def _untile(f, o):
     return out if len(out) > 1 else out[0]
 
 
+# --- frames taken out, again or in another order
+
+def _trim(f, o):
+    if not set(o) <= {"start_frame", "end_frame"}:
+        raise ValueError("times")
+    first, end = (_int(o, k, -1, -1, 2 ** 31 - 1) if k in o else d for k, d in (("start_frame", 0), ("end_frame", 2 ** 31 - 1)))
+    if first < 0 or end < 0:
+        raise ValueError("a frame number of -1")
+    f.reorder("trim", first, max(first, end))
+    return f
+
+
+def _tpad(f, o):
+    before, after = _int(o, "start", 0, 0, 1024), _int(o, "stop", 0, -1, 1024)
+    modes = {"add": "add", "0": "add", "clone": "clone", "1": "clone"}
+    start_mode, stop_mode = (_choice(o, k, "add", modes) for k in ("start_mode", "stop_mode"))
+    if after < 0:
+        raise ValueError("frames without end")
+    if before and start_mode != "clone" or after and stop_mode != "clone":
+        raise ValueError("frames of one colour: only mode=clone")
+    f.reorder("tpad", before, after)
+    return f
+
+
+def _loop(f, o):
+    times, size, start = _int(o, "loop", 0, -1, 1024), _int(o, "size", 0, 0, 32767), _int(o, "start", 0, -1, 2 ** 31 - 1)
+    if times < 0 or start < 0:
+        raise ValueError("a loop without end, or one by the time")
+    if times and size:
+        f.reorder("loop", times, size, max(start - 1, 0))  # 6.1.1 counts the frame before it asks whether it is the first
+    return f
+
+
+def _reverse(f, o):
+    f.reorder("reverse")
+    return f
+
+
+def _random(f, o):
+    size, seed = _int(o, "frames", 30, 2, 512), _int(o, "seed", -1, -1, 2 ** 32 - 1)
+    if seed < 0:
+        raise ValueError("without a seed the order is another one every time")
+    f.reorder("random", seed, size)
+    return f
+
+
+_OF_N = {"not": 1, "mod": 2, "eq": 2, "gt": 2, "gte": 2, "lt": 2, "lte": 2, "between": 3}
+
+
+def _periodic(text):
+    """For an expression of n that says which frames `select` keeps: (from which frame on it repeats, after how many frames).
+    Such are numbers, mod(n, k), comparisons of n with numbers, and what is made of these without n itself."""
+    pieces = re.findall(r"\s*(\d+|[a-z]+|.)", text)
+    head, period = 0, 1
+
+    def take(*want):
+        nonlocal at
+        if at < len(pieces) and (not want or pieces[at] in want):
+            at += 1
+            return pieces[at - 1]
+        raise ValueError(f"the expression '{text}'")
+
+    def value():
+        """"n", a number, or None for what is some other periodic thing."""
+        v = term()
+        while at < len(pieces) and pieces[at] in ("+", "*", "-"):
+            take()
+            if "n" in (v, term()):
+                raise ValueError(f"the expression '{text}': n alone does not repeat")
+            v = None
+        return v
+
+    def term():
+        nonlocal head, period
+        t = take()
+        if t == "n":
+            return t
+        if t.isdigit():
+            return int(t)
+        if t == "(":
+            v = value()
+            take(")")
+            return v
+        if t not in _OF_N:
+            raise ValueError(f"the expression '{text}': {t}")
+        take("(")
+        args = [value()]
+        while take(",", ")") == ",":
+            args.append(value())
+        if len(args) != _OF_N[t]:
+            raise ValueError(f"the expression '{text}'")
+        if "n" in args:
+            others = args[1:]
+            if args[0] != "n" or not all(isinstance(a, int) and a <= 4096 for a in others) or t == "not":
+                raise ValueError(f"the expression '{text}': what it says of n does not repeat")
+            if t == "mod":
+                if not others[0]:
+                    raise ValueError("mod(n,0)")
+                period = math.lcm(period, others[0])
+            else:
+                head = max(head, max(others) + 1)
+        return None
+    at = 0
+    if value() == "n" or at != len(pieces):
+        raise ValueError(f"the expression '{text}'")
+    return head, period
+
+
+def _select(f, o):
+    if _int(o, "outputs", 1, 1, 2 ** 31 - 1) != 1:
+        raise ValueError("more than one output")
+    text = o.get("expr", "1")
+    head, period = _periodic(text)
+    if period > 1024:
+        raise ValueError(f"a period of {period} frames")
+    kept = Expression(text, ["n"])
+    prefix, rest = ([v - at for v in range(at, at + n) if kept({"n": float(v)}) != 0] for at, n in ((0, head), (head, period)))
+    f.reorder("select", head, period, ".".join(map(str, prefix)), ".".join(map(str, rest)))
+    return f
+
+
+def _interleave(fs, o):
+    """A frame of each input in turn: of two with one time, the one of the earlier input comes first."""
+    _alike(fs)
+    return Results(f.fork() for f in fs)
+
+
+def _streamselect(fs, o):
+    order = o.get("map", "").split()
+    if len(order) != 1:
+        raise ValueError("6.1.1 aborts with more than one output, and makes none without a map")
+    if any(not v.isdigit() or int(v) >= len(fs) for v in order):
+        raise ValueError(f"the map {o.get('map')}")
+    _alike(fs)
+    return fs[int(order[0])].fork()
+
+
 _YADIF = {"send_frame": 0, "0": 0, "send_field": 1, "1": 1, "send_frame_nospatial": 2, "2": 2, "send_field_nospatial": 3, "3": 3}
 _BWDIF = {k: v for k, v in _YADIF.items() if v < 2}
 FILTERS = {
@@ -369,4 +509,12 @@ FILTERS = {
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
     "untile": (ALL, ["layout"], one(_untile)),
+    "trim": (ALL, ["start", "end", "start_pts", "end_pts", "duration", "start_frame", "end_frame"], one(_trim)),
+    "tpad": (ALL, ["start", "stop", "start_mode", "stop_mode"], one(_tpad)),
+    "loop": (ALL, ["loop", "size", "start"], one(_loop)),
+    "reverse": (ALL, [], one(_reverse)),
+    "random": (ALL, ["frames", "seed"], one(_random)),
+    "select": (ALL, ["expr/e", "outputs/n"], one(_select)),
+    "interleave": (ALL, ["nb_inputs/n"], _interleave),
+    "streamselect": (ALL, ["inputs", "map"], _streamselect),
 }
