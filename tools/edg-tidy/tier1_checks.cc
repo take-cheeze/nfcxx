@@ -1107,6 +1107,557 @@ void check_extra_token_rules(const SourceBuffer &buf,
   }
 }
 
+bool is_header_path(const std::string &path) {
+  auto ew = [&](const char *suf) {
+    size_t sl = std::strlen(suf);
+    return path.size() >= sl && path.compare(path.size() - sl, sl, suf) == 0;
+  };
+  return ew(".h") || ew(".hpp") || ew(".hh") || ew(".hxx") || ew(".h++");
+}
+
+void check_wave2_token_rules(const SourceBuffer &buf,
+                             const std::vector<Tok> &toks,
+                             bool is_cpp,
+                             const CheckFilter &filter,
+                             std::vector<Diagnostic> &out) {
+  const bool do_assert_se = filter.is_enabled("bugprone-assert-side-effect");
+  const bool do_memset = filter.is_enabled("bugprone-suspicious-memset-usage");
+  const bool do_sizeof = filter.is_enabled("bugprone-sizeof-expression");
+  const bool do_dangling = is_cpp && filter.is_enabled("bugprone-dangling-handle");
+  const bool do_str_ctor = is_cpp && filter.is_enabled("bugprone-string-constructor");
+  const bool do_inc_cond = filter.is_enabled("bugprone-inc-dec-in-conditions");
+  const bool do_emplace = is_cpp && filter.is_enabled("modernize-use-emplace");
+  const bool do_starts = is_cpp && filter.is_enabled("modernize-use-starts-ends-with");
+  const bool do_transp = is_cpp && filter.is_enabled("modernize-use-transparent-functors");
+  const bool do_use_auto = is_cpp && filter.is_enabled("modernize-use-auto");
+  const bool do_concat_ns = is_cpp && filter.is_enabled("modernize-concat-nested-namespaces");
+  const bool do_mk_uniq = is_cpp && filter.is_enabled("modernize-make-unique");
+  const bool do_mk_shr = is_cpp && filter.is_enabled("modernize-make-shared");
+  const bool do_size_empty = is_cpp && filter.is_enabled("readability-container-size-empty");
+  const bool do_smartptr_get = is_cpp && filter.is_enabled("readability-redundant-smartptr-get");
+  const bool do_cstr = is_cpp && filter.is_enabled("readability-redundant-string-cstr");
+  const bool do_str_cmp = is_cpp && filter.is_enabled("readability-string-compare");
+  const bool do_del_null = is_cpp && filter.is_enabled("readability-delete-null-pointer");
+  const bool do_const_param_decl = filter.is_enabled("readability-avoid-const-params-in-decls");
+  const bool do_isolate = filter.is_enabled("readability-isolate-declaration");
+  const bool do_red_inline = is_cpp && filter.is_enabled("readability-redundant-inline-specifier");
+  const bool do_magic = filter.is_enabled("readability-magic-numbers");
+  const bool do_hdr_def = is_header_path(buf.path) && filter.is_enabled("misc-definitions-in-headers");
+  const bool do_hdr_global = is_cpp && is_header_path(buf.path) && filter.is_enabled("google-global-names-in-headers");
+  const bool do_str_concat = is_cpp && filter.is_enabled("performance-inefficient-string-concatenation");
+  const bool do_vec_op = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
+  const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
+  const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
+  const bool do_vararg = filter.is_enabled("cppcoreguidelines-pro-type-vararg");
+  const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
+
+  const size_t n = toks.size();
+  int brace_depth = 0;
+  int loop_depth = 0;
+  int class_depth = 0;
+  std::vector<int> brace_kind_stack; /* 0=other, 1=loop, 2=class/struct */
+
+  auto is_scalar_type_kw = [](const Tok &t) {
+    return t.is_id("int") || t.is_id("char") || t.is_id("short") || t.is_id("long") ||
+           t.is_id("float") || t.is_id("double") || t.is_id("bool") ||
+           t.is_id("unsigned") || t.is_id("signed") || t.is_id("size_t") ||
+           t.is_id("uint32_t") || t.is_id("int32_t") || t.is_id("uint64_t") || t.is_id("int64_t");
+  };
+
+  int pending_brace_kind = 0;
+  int paren_depth_w2 = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const Tok &t = toks[i];
+
+    if (t.kind == EDG_TOK_LPAREN) ++paren_depth_w2;
+    else if (t.kind == EDG_TOK_RPAREN && paren_depth_w2 > 0) --paren_depth_w2;
+
+    if (paren_depth_w2 == 0) {
+      if ((t.is_id("for") || t.is_id("while") || t.is_id("do")) && i + 1 < n) {
+        pending_brace_kind = 1;
+      } else if ((t.is_id("class") || t.is_id("struct")) && i + 1 < n &&
+                 toks[i + 1].kind == EDG_TOK_IDENTIFIER) {
+        pending_brace_kind = 2;
+      } else if (t.kind == EDG_TOK_SEMI) {
+        pending_brace_kind = 0;
+      }
+    }
+
+    if (t.kind == EDG_TOK_LBRACE) {
+      ++brace_depth;
+      brace_kind_stack.push_back(pending_brace_kind);
+      if (pending_brace_kind == 1) ++loop_depth;
+      if (pending_brace_kind == 2) ++class_depth;
+      pending_brace_kind = 0;
+    } else if (t.kind == EDG_TOK_RBRACE) {
+      if (brace_depth > 0) --brace_depth;
+      if (!brace_kind_stack.empty()) {
+        int bk = brace_kind_stack.back();
+        brace_kind_stack.pop_back();
+        if (bk == 1 && loop_depth > 0) --loop_depth;
+        if (bk == 2 && class_depth > 0) --class_depth;
+      }
+    }
+
+    /* 1. cppcoreguidelines-pro-type-const-cast */
+    if (do_const_cast && t.is_id("const_cast")) {
+      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-const-cast",
+                     "do not use const_cast", {}, false});
+    }
+
+    /* 2. cppcoreguidelines-pro-type-reinterpret-cast */
+    if (do_reinterp && t.is_id("reinterpret_cast")) {
+      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-reinterpret-cast",
+                     "do not use reinterpret_cast", {}, false});
+    }
+
+    /* 3. cppcoreguidelines-pro-type-vararg: C-style `...` parameter (not parameter pack `T...` or `catch (...)`) */
+    if (do_vararg && t.kind == EDG_TOK_ELLIPSIS && i > 0 && toks[i - 1].kind == EDG_TOK_COMMA &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_RPAREN) {
+      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-vararg",
+                     "do not define a C-style variadic function; consider using a function parameter pack or currying instead",
+                     {}, false});
+    }
+
+    /* 4. cppcoreguidelines-no-malloc */
+    if (do_no_malloc && (t.is_id("malloc") || t.is_id("calloc") || t.is_id("realloc") || t.is_id("free")) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
+        (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW))) {
+      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-no-malloc",
+                     "do not manage memory manually; consider a container or a smart pointer",
+                     {}, false});
+    }
+
+    /* 5. bugprone-assert-side-effect: `assert(expr)` containing `++`, `--`, or `=` */
+    if (do_assert_se && t.is_id("assert") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS ||
+              toks[k].kind == EDG_TOK_ASSIGN || toks[k].kind == EDG_TOK_ASSIGN_OP) {
+            out.push_back({buf.path, t.line, t.col, "bugprone-assert-side-effect",
+                           "found assert() with side effect", {}, false});
+            break;
+          }
+        }
+      }
+    }
+
+    /* 6. bugprone-suspicious-memset-usage: `memset(dst, val, 0)` (3rd arg is literal 0) */
+    if (do_memset && t.is_id("memset") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        int pd = 0;
+        std::vector<size_t> commas;
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].kind == EDG_TOK_LPAREN) ++pd;
+          else if (toks[k].kind == EDG_TOK_RPAREN && pd > 0) --pd;
+          else if (pd == 0 && toks[k].kind == EDG_TOK_COMMA) commas.push_back(k);
+        }
+        if (commas.size() == 2 && commas[1] + 2 == rp &&
+            toks[commas[1] + 1].kind == EDG_TOK_NUMBER && toks[commas[1] + 1].text == "0") {
+          out.push_back({buf.path, t.line, t.col, "bugprone-suspicious-memset-usage",
+                         "memset of size zero; did you swap the second and third arguments?",
+                         {}, false});
+        }
+      }
+    }
+
+    /* 7. bugprone-sizeof-expression: `sizeof(sizeof(...))` or `sizeof(this)` or `sizeof(123)` */
+    if (do_sizeof && t.is_id("sizeof") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp > i + 2) {
+        if (toks[i + 2].is_id("sizeof") ||
+            (rp == i + 3 && (toks[i + 2].is_id("this") || toks[i + 2].kind == EDG_TOK_NUMBER))) {
+          out.push_back({buf.path, t.line, t.col, "bugprone-sizeof-expression",
+                         "suspicious usage of 'sizeof(...)'", {}, false});
+        }
+      }
+    }
+
+    /* 8. bugprone-dangling-handle: `string_view sv = std::string(...)` */
+    if (do_dangling && t.is_id("string_view") && i + 4 < n &&
+        toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_ASSIGN) {
+      size_t j = i + 3;
+      if (j + 2 < n && toks[j].is_id("std") && toks[j + 1].kind == EDG_TOK_COLON_COLON) j += 2;
+      if (j + 1 < n && toks[j].is_id("string") && toks[j + 1].kind == EDG_TOK_LPAREN) {
+        out.push_back({buf.path, toks[i + 1].line, toks[i + 1].col, "bugprone-dangling-handle",
+                       "std::string_view outlives temporary std::string", {}, false});
+      }
+    }
+
+    /* 9. bugprone-string-constructor: `std::string(str, 0)` / `std::string s('c', n)` */
+    if (do_str_ctor && t.is_id("string") && i + 1 < n) {
+      size_t lp = i + 1;
+      if (toks[lp].kind == EDG_TOK_IDENTIFIER && lp + 1 < n) ++lp;
+      if (toks[lp].kind == EDG_TOK_LPAREN) {
+        size_t rp = find_matching(toks, lp);
+        if (rp != std::string::npos) {
+          int pd = 0;
+          size_t comma = std::string::npos;
+          int ccount = 0;
+          for (size_t k = lp + 1; k < rp; ++k) {
+            if (toks[k].kind == EDG_TOK_LPAREN) ++pd;
+            else if (toks[k].kind == EDG_TOK_RPAREN && pd > 0) --pd;
+            else if (pd == 0 && toks[k].kind == EDG_TOK_COMMA) {
+              comma = k;
+              ++ccount;
+            }
+          }
+          if (ccount == 1 && comma != std::string::npos) {
+            if (toks[lp + 1].kind == EDG_TOK_CHAR && comma == lp + 2) {
+              out.push_back({buf.path, t.line, t.col, "bugprone-string-constructor",
+                             "string constructor parameters are probably swapped; expected (count, char)",
+                             {}, false});
+            } else if (comma + 2 == rp && toks[comma + 1].kind == EDG_TOK_NUMBER &&
+                       toks[comma + 1].text == "0") {
+              out.push_back({buf.path, t.line, t.col, "bugprone-string-constructor",
+                             "constructor creating an empty string with zero length", {}, false});
+            }
+          }
+        }
+      }
+    }
+
+    /* 10. bugprone-inc-dec-in-conditions: `if (... x++ ... x ...)` */
+    if (do_inc_cond && (t.is_id("if") || t.is_id("while")) && i + 1 < n &&
+        toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos) {
+        std::unordered_set<std::string> inc_vars;
+        std::unordered_map<std::string, int> var_refs;
+        for (size_t k = i + 2; k < rp; ++k) {
+          if (toks[k].kind == EDG_TOK_IDENTIFIER) var_refs[toks[k].text]++;
+          if ((toks[k].kind == EDG_TOK_PLUS_PLUS || toks[k].kind == EDG_TOK_MINUS_MINUS)) {
+            if (k > i + 2 && toks[k - 1].kind == EDG_TOK_IDENTIFIER) inc_vars.insert(toks[k - 1].text);
+            else if (k + 1 < rp && toks[k + 1].kind == EDG_TOK_IDENTIFIER) inc_vars.insert(toks[k + 1].text);
+          }
+        }
+        for (const auto &v : inc_vars) {
+          if (var_refs[v] >= 2) {
+            out.push_back({buf.path, t.line, t.col, "bugprone-inc-dec-in-conditions",
+                           "modification of '" + v + "' in condition is also read in the same condition",
+                           {}, false});
+            break;
+          }
+        }
+      }
+    }
+
+    /* 11. modernize-use-emplace: `.push_back(T(...))` or `.push_back(std::make_pair(...))` */
+    if (do_emplace && t.is_id("push_back") && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp > i + 3) {
+        size_t j = i + 2;
+        bool has_std = false;
+        if (j + 2 < rp && toks[j].is_id("std") && toks[j + 1].kind == EDG_TOK_COLON_COLON) {
+          has_std = true;
+          j += 2;
+        }
+        if (j + 1 < rp && toks[j].kind == EDG_TOK_IDENTIFIER &&
+            toks[j + 1].kind == EDG_TOK_LPAREN &&
+            (has_std || toks[j].text == "make_pair" ||
+             (!toks[j].text.empty() && std::isupper((unsigned char)toks[j].text[0])))) {
+          out.push_back({buf.path, t.line, t.col, "modernize-use-emplace",
+                         "use emplace_back instead of push_back", {}, false});
+        }
+      }
+    }
+
+    /* 12. modernize-use-starts-ends-with: `.find(x) == 0` / `.rfind(x, 0) == 0` */
+    if (do_starts && (t.is_id("find") || t.is_id("rfind")) && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp + 2 < n &&
+          (toks[rp + 1].kind == EDG_TOK_EQ_EQ || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ) &&
+          toks[rp + 2].kind == EDG_TOK_NUMBER && toks[rp + 2].text == "0") {
+        out.push_back({buf.path, t.line, t.col, "modernize-use-starts-ends-with",
+                       "use starts_with instead of find() == 0", {}, false});
+      }
+    }
+
+    /* 13. modernize-use-transparent-functors: `std::less<T>` / `std::greater<T>` / `std::equal_to<T>` */
+    if (do_transp && (t.is_id("less") || t.is_id("greater") || t.is_id("less_equal") ||
+                      t.is_id("greater_equal") || t.is_id("equal_to") || t.is_id("not_equal_to")) &&
+        i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
+        i + 2 < n && toks[i + 1].kind == EDG_TOK_LT && toks[i + 2].kind != EDG_TOK_GT) {
+      out.push_back({buf.path, t.line, t.col, "modernize-use-transparent-functors",
+                     "prefer transparent functors 'std::" + t.text + "<>'", {}, false});
+    }
+
+    /* 14. modernize-use-auto: `Foo *p = new Foo(...)` or `int x = static_cast<int>(...)` */
+    if (do_use_auto && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n) {
+      if (toks[i + 1].kind == EDG_TOK_STAR && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
+          toks[i + 3].kind == EDG_TOK_ASSIGN && toks[i + 4].is_id("new") &&
+          i + 5 < n && toks[i + 5].text == t.text) {
+        out.push_back({buf.path, t.line, t.col, "modernize-use-auto",
+                       "use auto when initializing with new to avoid duplicating the type name",
+                       {}, false});
+      } else if (toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_ASSIGN &&
+                 (toks[i + 3].is_id("static_cast") || toks[i + 3].is_id("reinterpret_cast") ||
+                  toks[i + 3].is_id("dynamic_cast") || toks[i + 3].is_id("const_cast")) &&
+                 i + 5 < n && toks[i + 4].kind == EDG_TOK_LT && toks[i + 5].text == t.text) {
+        out.push_back({buf.path, t.line, t.col, "modernize-use-auto",
+                       "use auto when initializing with a cast to avoid duplicating the type name",
+                       {}, false});
+      }
+    }
+
+    /* 15. modernize-concat-nested-namespaces: `namespace a { namespace b {` */
+    if (do_concat_ns && t.is_id("namespace") && i + 5 < n &&
+        toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_LBRACE &&
+        toks[i + 3].is_id("namespace") && toks[i + 4].kind == EDG_TOK_IDENTIFIER &&
+        toks[i + 5].kind == EDG_TOK_LBRACE) {
+      out.push_back({buf.path, t.line, t.col, "modernize-concat-nested-namespaces",
+                     "nested namespaces can be concatenated into 'namespace " +
+                         toks[i + 1].text + "::" + toks[i + 4].text + "'",
+                     {}, false});
+    }
+
+    /* 16 & 17. modernize-make-unique / modernize-make-shared */
+    if ((do_mk_uniq && t.is_id("unique_ptr")) || (do_mk_shr && t.is_id("shared_ptr"))) {
+      size_t j = i + 1;
+      if (j < n && toks[j].kind == EDG_TOK_LT) {
+        int ad = 1;
+        ++j;
+        while (j < n && ad > 0) {
+          if (toks[j].kind == EDG_TOK_LT) ++ad;
+          else if (toks[j].kind == EDG_TOK_GT) --ad;
+          ++j;
+        }
+        /* Match `unique_ptr<T>(new T...)` or `unique_ptr<T> p(new T...)` */
+        if (j < n && toks[j].kind == EDG_TOK_IDENTIFIER) ++j;
+        if (j + 1 < n && toks[j].kind == EDG_TOK_LPAREN && toks[j + 1].is_id("new")) {
+          bool is_u = t.is_id("unique_ptr");
+          out.push_back({buf.path, t.line, t.col,
+                         is_u ? "modernize-make-unique" : "modernize-make-shared",
+                         is_u ? "use std::make_unique instead" : "use std::make_shared instead",
+                         {}, false});
+        }
+      }
+    }
+
+    /* 18. readability-container-size-empty: `.size() == 0` / `.size() != 0` / `.size() > 0` */
+    if (do_size_empty && t.is_id("size") && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 4 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
+        (toks[i + 3].kind == EDG_TOK_EQ_EQ || toks[i + 3].kind == EDG_TOK_EXCLAIM_EQ ||
+         toks[i + 3].kind == EDG_TOK_GT) &&
+        toks[i + 4].kind == EDG_TOK_NUMBER && toks[i + 4].text == "0") {
+      bool is_eq = (toks[i + 3].kind == EDG_TOK_EQ_EQ);
+      Diagnostic d{buf.path, t.line, t.col, "readability-container-size-empty",
+                   "the 'empty' method should be used to check for emptiness instead of 'size'",
+                   {}, false};
+      if (is_eq) {
+        size_t span_end = toks[i + 4].offset + toks[i + 4].len;
+        if (span_end > t.offset) {
+          d.fixes.push_back({t.offset, span_end - t.offset, "empty()"});
+        }
+      }
+      out.push_back(std::move(d));
+    }
+
+    /* 19. readability-redundant-smartptr-get: `.get()->` */
+    if (do_smartptr_get && t.is_id("get") && i > 0 && toks[i - 1].kind == EDG_TOK_DOT &&
+        i + 3 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
+        toks[i + 3].kind == EDG_TOK_ARROW) {
+      size_t start_off = toks[i - 1].offset;
+      size_t end_off = toks[i + 2].offset + toks[i + 2].len;
+      Diagnostic d{buf.path, t.line, t.col, "readability-redundant-smartptr-get",
+                   "redundant get() call on smart pointer", {}, false};
+      if (end_off > start_off) {
+        d.fixes.push_back({start_off, end_off - start_off, ""});
+      }
+      out.push_back(std::move(d));
+    }
+
+    /* 20. readability-redundant-string-cstr: `std::string(x.c_str())` */
+    if (do_cstr && t.is_id("c_str") && i >= 3 && toks[i - 1].kind == EDG_TOK_DOT &&
+        i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
+        toks[i - 3].kind == EDG_TOK_LPAREN && i >= 4 && toks[i - 4].is_id("string")) {
+      out.push_back({buf.path, t.line, t.col, "readability-redundant-string-cstr",
+                     "redundant call to 'c_str'", {}, false});
+    }
+
+    /* 21. readability-string-compare: `.compare(...) == 0` / `!= 0` */
+    if (do_str_cmp && t.is_id("compare") && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
+        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp + 2 < n &&
+          (toks[rp + 1].kind == EDG_TOK_EQ_EQ || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ) &&
+          toks[rp + 2].kind == EDG_TOK_NUMBER && toks[rp + 2].text == "0") {
+        out.push_back({buf.path, t.line, t.col, "readability-string-compare",
+                       "do not use 'compare' to test equality of strings; use the string equality operator instead",
+                       {}, false});
+      }
+    }
+
+    /* 22. readability-delete-null-pointer: `if (p) delete p;` / `if (p != nullptr) delete p;` */
+    if (do_del_null && t.is_id("if") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
+      size_t rp = find_matching(toks, i + 1);
+      if (rp != std::string::npos && rp + 2 < n) {
+        std::string cond_var;
+        if (rp == i + 3 && toks[i + 2].kind == EDG_TOK_IDENTIFIER) {
+          cond_var = toks[i + 2].text;
+        } else if (rp == i + 5 && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
+                   toks[i + 3].kind == EDG_TOK_EXCLAIM_EQ &&
+                   (toks[i + 4].is_id("nullptr") || toks[i + 4].is_id("NULL"))) {
+          cond_var = toks[i + 2].text;
+        }
+        if (!cond_var.empty()) {
+          size_t body = rp + 1;
+          if (toks[body].kind == EDG_TOK_LBRACE && body + 1 < n) ++body;
+          if (body + 1 < n && toks[body].is_id("delete") &&
+              toks[body + 1].text == cond_var) {
+            out.push_back({buf.path, t.line, t.col, "readability-delete-null-pointer",
+                           "'if' statement is unnecessary; deleting null pointer has no effect",
+                           {}, false});
+          }
+        }
+      }
+    }
+
+    /* 23. readability-avoid-const-params-in-decls: `void f(const int x);` */
+    if (do_const_param_decl && t.kind == EDG_TOK_LPAREN && i > 0 &&
+        toks[i - 1].kind == EDG_TOK_IDENTIFIER && brace_depth == 0) {
+      size_t rp = find_matching(toks, i);
+      if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_SEMI) {
+        for (size_t k = i + 1; k + 2 < rp; ++k) {
+          if (toks[k].is_id("const") && is_scalar_type_kw(toks[k + 1]) &&
+              toks[k + 2].kind == EDG_TOK_IDENTIFIER &&
+              (k + 3 == rp || toks[k + 3].kind == EDG_TOK_COMMA)) {
+            out.push_back({buf.path, toks[k].line, toks[k].col,
+                           "readability-avoid-const-params-in-decls",
+                           "parameter '" + toks[k + 2].text + "' is const-qualified in the function declaration; const-qualification of parameters only has an effect in function definitions",
+                           {}, false});
+          }
+        }
+      }
+    }
+
+    /* 24. readability-isolate-declaration: `int a = 1, b = 2;` */
+    if (do_isolate && is_scalar_type_kw(t) &&
+        (i == 0 || toks[i - 1].kind == EDG_TOK_SEMI || toks[i - 1].kind == EDG_TOK_LBRACE ||
+         toks[i - 1].kind == EDG_TOK_RBRACE) &&
+        brace_depth > 0) {
+      int pd = 0;
+      size_t k = i + 1;
+      bool saw_comma = false;
+      while (k < n && toks[k].kind != EDG_TOK_SEMI && toks[k].kind != EDG_TOK_LBRACE &&
+             toks[k].kind != EDG_TOK_RBRACE) {
+        if (toks[k].kind == EDG_TOK_LPAREN || toks[k].kind == EDG_TOK_LBRACKET) ++pd;
+        else if ((toks[k].kind == EDG_TOK_RPAREN || toks[k].kind == EDG_TOK_RBRACKET) && pd > 0) --pd;
+        else if (pd == 0 && toks[k].kind == EDG_TOK_COMMA) {
+          saw_comma = true;
+        }
+        ++k;
+      }
+      if (saw_comma && k < n && toks[k].kind == EDG_TOK_SEMI) {
+        out.push_back({buf.path, t.line, t.col, "readability-isolate-declaration",
+                       "multiple declarations in a single statement reduces readability",
+                       {}, false});
+      }
+    }
+
+    /* 25. readability-redundant-inline-specifier: `inline` on in-class member definition */
+    if (do_red_inline && class_depth > 0 && t.is_id("inline")) {
+      size_t k = i + 1;
+      bool saw_paren = false;
+      while (k < n && toks[k].kind != EDG_TOK_SEMI && toks[k].kind != EDG_TOK_LBRACE &&
+             toks[k].kind != EDG_TOK_RBRACE) {
+        if (toks[k].kind == EDG_TOK_LPAREN) saw_paren = true;
+        ++k;
+      }
+      if (saw_paren && k < n && toks[k].kind == EDG_TOK_LBRACE) {
+        out.push_back({buf.path, t.line, t.col, "readability-redundant-inline-specifier",
+                       "function defined inside a class is implicitly inline; 'inline' specifier is redundant",
+                       {}, false});
+      }
+    }
+
+    /* 26. readability-magic-numbers: non-trivial numeric literal in code (outside const/constexpr/enum) */
+    if (do_magic && t.kind == EDG_TOK_NUMBER && brace_depth > 0) {
+      const std::string &s = t.text;
+      bool trivial = (s == "0" || s == "1" || s == "2" || s == "0.0" || s == "1.0" ||
+                      s == "0.0f" || s == "1.0f" || s == "0U" || s == "1U" || s == "0u" || s == "1u");
+      if (!trivial) {
+        /* Skip if preceded by `const`/`constexpr`/`case`/`[` on same statement */
+        bool in_const_init = false;
+        for (size_t back = i; back > 0 && back + 6 > i; --back) {
+          const Tok &bt = toks[back - 1];
+          if (bt.kind == EDG_TOK_SEMI || bt.kind == EDG_TOK_LBRACE || bt.kind == EDG_TOK_RBRACE) break;
+          if (bt.is_id("const") || bt.is_id("constexpr") || bt.is_id("case") ||
+              bt.kind == EDG_TOK_LBRACKET) {
+            in_const_init = true;
+            break;
+          }
+        }
+        if (!in_const_init) {
+          out.push_back({buf.path, t.line, t.col, "readability-magic-numbers",
+                         s + " is a magic number; consider replacing it with a named constant",
+                         {}, false});
+        }
+      }
+    }
+
+    /* 27. performance-inefficient-string-concatenation: `s = s + ...` inside a loop */
+    if (do_str_concat && loop_depth > 0 && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n &&
+        toks[i + 1].kind == EDG_TOK_ASSIGN && toks[i + 2].text == t.text &&
+        toks[i + 3].kind == EDG_TOK_PLUS &&
+        (toks[i + 4].kind == EDG_TOK_STRING || toks[i + 4].kind == EDG_TOK_IDENTIFIER)) {
+      out.push_back({buf.path, t.line, t.col, "performance-inefficient-string-concatenation",
+                     "string concatenation results in allocation of unnecessary temporary strings; consider using 'operator+=' or 'append()' instead",
+                     {}, false});
+    }
+
+    /* 28. performance-inefficient-vector-operation: `.push_back(...)` inside a loop */
+    if (do_vec_op && loop_depth > 0 && t.is_id("push_back") && i > 0 &&
+        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW)) {
+      out.push_back({buf.path, t.line, t.col, "performance-inefficient-vector-operation",
+                     "'push_back' is called inside a loop; consider pre-allocating the container capacity before the loop",
+                     {}, false});
+    }
+
+    /* 29. google-global-names-in-headers: `using namespace` or `using std::` at file scope in header */
+    if (do_hdr_global && brace_depth == 0 && t.is_id("using") && i + 1 < n &&
+        (toks[i + 1].is_id("namespace") ||
+         (i + 2 < n && toks[i + 1].kind == EDG_TOK_IDENTIFIER &&
+          toks[i + 2].kind == EDG_TOK_COLON_COLON))) {
+      out.push_back({buf.path, t.line, t.col, "google-global-names-in-headers",
+                     "using declarations in the global namespace in headers are prohibited",
+                     {}, false});
+    }
+
+    /* 30. misc-definitions-in-headers: non-inline/static/constexpr/template function def at file scope in header */
+    if (do_hdr_def && brace_depth == 0 && t.kind == EDG_TOK_LPAREN && i >= 2 &&
+        toks[i - 1].kind == EDG_TOK_IDENTIFIER && is_scalar_type_kw(toks[i - 2])) {
+      size_t rp = find_matching(toks, i);
+      if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_LBRACE) {
+        bool ok_qual = false;
+        for (size_t back = i - 2; back > 0 && back + 5 > i - 2; --back) {
+          const Tok &bt = toks[back - 1];
+          if (bt.kind == EDG_TOK_SEMI || bt.kind == EDG_TOK_RBRACE) break;
+          if (bt.is_id("inline") || bt.is_id("static") || bt.is_id("constexpr") ||
+              bt.is_id("consteval") || bt.is_id("template")) {
+            ok_qual = true;
+            break;
+          }
+        }
+        if (!ok_qual) {
+          out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col,
+                         "misc-definitions-in-headers",
+                         "function '" + toks[i - 1].text + "' defined in a header file; function definitions in header files can lead to ODR violations",
+                         {}, false});
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void run_tier1_checks(const SourceBuffer &buf,
@@ -1154,6 +1705,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   if (do_nullptr) check_use_nullptr(buf, code, out_diags);
   if (do_redundant) check_redundant_expression(buf, code, out_diags);
   check_extra_token_rules(buf, code, is_cpp, filter, out_diags);
+  check_wave2_token_rules(buf, code, is_cpp, filter, out_diags);
 }
 
 }  // namespace edgtidy

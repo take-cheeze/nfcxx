@@ -503,6 +503,178 @@ assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-retu
 assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
 assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
 
+echo "=== 12. Wave 2 Tier 1 checks + --fix + header checks ==="
+cat > "$TMP/wave2_t1.cpp" <<'EOF'
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace outer { namespace inner { int v = 0; } }
+
+void decl_const(const int x);
+void vararg_fn(int a, ...);
+
+class InlineCls {
+public:
+  inline int get() const { return 1; }
+};
+
+void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, std::string s) {
+  int a = 1, b = 2;
+  int magic = 42;
+  (void)a; (void)b; (void)magic;
+  int *q = const_cast<int *>(p);
+  long r = reinterpret_cast<long>(p);
+  void *m = malloc(16);
+  free(m);
+  (void)q; (void)r;
+
+  int n = 0;
+  assert(n++);
+  char buf[8];
+  memset(buf, sizeof(buf), 0);
+  int sz = sizeof(sizeof(n));
+  (void)sz;
+  if (n++ > 0 && n < 10) {}
+
+  std::string_view sv = std::string("tmp");
+  std::string bad1('a', 5);
+  std::string bad2(s, 0);
+  (void)sv; (void)bad1; (void)bad2;
+
+  if (vec.size() == 0) {}
+  int val = *up.get();
+  (void)val;
+  int w = up.get()->operator int();
+  (void)w;
+  std::string dup = std::string(s.c_str());
+  if (s.compare("hi") == 0) {}
+  if (s.find("pre") == 0) {}
+  if (p != nullptr) delete p;
+
+  std::less<int> cmp;
+  (void)cmp;
+  int *np = new int(3);
+  int sc = static_cast<int>(3.5);
+  (void)np; (void)sc;
+  auto u1 = std::unique_ptr<int>(new int(1));
+  auto s1 = std::shared_ptr<int>(new int(2));
+  (void)u1; (void)s1;
+
+  vec.push_back(std::string("hi"));
+  for (int i = 0; i < 10; ++i) {
+    s = s + "x";
+    vec.push_back(s);
+  }
+}
+EOF
+out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
+assert_contains "modernize-concat-nested-namespaces" "$out_w2t1" "[modernize-concat-nested-namespaces]"
+assert_contains "readability-avoid-const-params-in-decls" "$out_w2t1" "[readability-avoid-const-params-in-decls]"
+assert_contains "cppcoreguidelines-pro-type-vararg" "$out_w2t1" "[cppcoreguidelines-pro-type-vararg]"
+assert_contains "readability-redundant-inline-specifier" "$out_w2t1" "[readability-redundant-inline-specifier]"
+assert_contains "readability-isolate-declaration" "$out_w2t1" "[readability-isolate-declaration]"
+assert_contains "readability-magic-numbers" "$out_w2t1" "[readability-magic-numbers]"
+assert_contains "cppcoreguidelines-pro-type-const-cast" "$out_w2t1" "[cppcoreguidelines-pro-type-const-cast]"
+assert_contains "cppcoreguidelines-pro-type-reinterpret-cast" "$out_w2t1" "[cppcoreguidelines-pro-type-reinterpret-cast]"
+assert_contains "cppcoreguidelines-no-malloc" "$out_w2t1" "[cppcoreguidelines-no-malloc]"
+assert_contains "bugprone-assert-side-effect" "$out_w2t1" "[bugprone-assert-side-effect]"
+assert_contains "bugprone-suspicious-memset-usage" "$out_w2t1" "[bugprone-suspicious-memset-usage]"
+assert_contains "bugprone-sizeof-expression" "$out_w2t1" "[bugprone-sizeof-expression]"
+assert_contains "bugprone-inc-dec-in-conditions" "$out_w2t1" "[bugprone-inc-dec-in-conditions]"
+assert_contains "bugprone-dangling-handle" "$out_w2t1" "[bugprone-dangling-handle]"
+assert_contains "bugprone-string-constructor" "$out_w2t1" "[bugprone-string-constructor]"
+assert_contains "readability-container-size-empty" "$out_w2t1" "[readability-container-size-empty]"
+assert_contains "readability-redundant-smartptr-get" "$out_w2t1" "[readability-redundant-smartptr-get]"
+assert_contains "readability-redundant-string-cstr" "$out_w2t1" "[readability-redundant-string-cstr]"
+assert_contains "readability-string-compare" "$out_w2t1" "[readability-string-compare]"
+assert_contains "modernize-use-starts-ends-with" "$out_w2t1" "[modernize-use-starts-ends-with]"
+assert_contains "readability-delete-null-pointer" "$out_w2t1" "[readability-delete-null-pointer]"
+assert_contains "modernize-use-transparent-functors" "$out_w2t1" "[modernize-use-transparent-functors]"
+assert_contains "modernize-use-auto" "$out_w2t1" "[modernize-use-auto]"
+assert_contains "modernize-make-unique" "$out_w2t1" "[modernize-make-unique]"
+assert_contains "modernize-make-shared" "$out_w2t1" "[modernize-make-shared]"
+assert_contains "modernize-use-emplace" "$out_w2t1" "[modernize-use-emplace]"
+assert_contains "performance-inefficient-string-concatenation" "$out_w2t1" "[performance-inefficient-string-concatenation]"
+assert_contains "performance-inefficient-vector-operation" "$out_w2t1" "[performance-inefficient-vector-operation]"
+
+# Header-specific checks
+cat > "$TMP/wave2_hdr.hpp" <<'EOF'
+using namespace std;
+int bad_hdr_def(int x) { return x + 1; }
+EOF
+out_hdr="$("$BIN" --fast "$TMP/wave2_hdr.hpp")"
+assert_contains "google-global-names-in-headers" "$out_hdr" "[google-global-names-in-headers]"
+assert_contains "misc-definitions-in-headers" "$out_hdr" "[misc-definitions-in-headers]"
+
+# Wave 2 --fix (container-size-empty + redundant-smartptr-get)
+cat > "$TMP/wave2_fix.cpp" <<'EOF'
+void f(auto &v, auto &p) {
+  if (v.size() == 0) {
+    p.get()->run();
+  }
+}
+EOF
+"$BIN" --fast --checks='-*,readability-container-size-empty,readability-redundant-smartptr-get' --fix "$TMP/wave2_fix.cpp" >/dev/null
+w2_fixed="$(cat "$TMP/wave2_fix.cpp")"
+assert_contains "--fix container-size-empty" "$w2_fixed" "v.empty()"
+assert_contains "--fix redundant-smartptr-get" "$w2_fixed" "p->run()"
+
+echo "=== 13. Wave 2 Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/wave2_t2.cpp" <<'EOF'
+#include <string>
+#include <vector>
+
+namespace helper_ns {
+int unused_sym = 1;
+}
+using helper_ns::unused_sym;
+
+class OldNonCopyable {
+  OldNonCopyable(const OldNonCopyable &);
+public:
+  int x = 0;
+  int read_x() { return x; }
+};
+
+std::string no_auto_move() {
+  const std::string res = "hello";
+  return res;
+}
+
+void wave2_sem(const std::vector<std::string> &v, int a, int b, signed char sc, bool *bp) {
+  for (auto s : v) {
+    (void)s;
+  }
+  double d = a / b;
+  long long prod = a * b;
+  int widened = sc;
+  if (bp) {
+    (void)d; (void)prod; (void)widened;
+  }
+  int flag = 1;
+  while (flag) {
+    int local = 0;
+    (void)local;
+  }
+}
+EOF
+out_w2t2="$("$BIN" --semantic "$TMP/wave2_t2.cpp")"
+assert_contains "misc-unused-using-decls" "$out_w2t2" "[misc-unused-using-decls]"
+assert_contains "modernize-use-equals-delete" "$out_w2t2" "[modernize-use-equals-delete]"
+assert_contains "readability-make-member-function-const" "$out_w2t2" "[readability-make-member-function-const]"
+assert_contains "performance-no-automatic-move" "$out_w2t2" "[performance-no-automatic-move]"
+assert_contains "performance-for-range-copy" "$out_w2t2" "[performance-for-range-copy]"
+assert_contains "bugprone-integer-division" "$out_w2t2" "[bugprone-integer-division]"
+assert_contains "bugprone-implicit-widening-of-multiplication-result" "$out_w2t2" "[bugprone-implicit-widening-of-multiplication-result]"
+assert_contains "bugprone-signed-char-misuse" "$out_w2t2" "[bugprone-signed-char-misuse]"
+assert_contains "bugprone-bool-pointer-implicit-conversion" "$out_w2t2" "[bugprone-bool-pointer-implicit-conversion]"
+assert_contains "bugprone-infinite-loop" "$out_w2t2" "[bugprone-infinite-loop]"
+
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

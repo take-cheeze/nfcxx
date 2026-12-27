@@ -263,6 +263,7 @@ static a_boolean is_derived_from(a_type_ptr derived, a_type_ptr base) {
 }
 
 static a_boolean g_body_uses_this = FALSE;
+static a_boolean g_body_mutates_this = FALSE;
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top);
 
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
@@ -353,8 +354,12 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     an_expr_operator_kind op = expr->variant.operation.kind;
     an_expr_node_ptr ops = expr->variant.operation.operands;
 
-    /* bugprone-narrowing-conversions: implicit float->int or wider->narrower int cast.
-       In EDG IL, compiler-generated implicit casts either have seq == 0 or share start with operand. */
+    /* Cast-based semantic checks:
+       - bugprone-narrowing-conversions
+       - bugprone-integer-division
+       - bugprone-signed-char-misuse
+       - bugprone-implicit-widening-of-multiplication-result
+       - bugprone-bool-pointer-implicit-conversion */
     if (op == eok_cast && ops != NULL) {
       a_line_number nline = 0;
       uint32_t ncol = 0;
@@ -373,6 +378,7 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         a_type_ptr dst = skip_typerefs(expr->type);
         a_type_ptr src = skip_typerefs(ops->type);
         if (dst && src) {
+          /* bugprone-narrowing-conversions */
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
               src->kind == tk_float) {
             push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
@@ -386,8 +392,61 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                           (uint32_t)nline, ncol,
                           "narrowing conversion from wider integer type to narrower integer type", NULL);
           }
+          /* bugprone-integer-division: int / int implicitly converted to float/double */
+          if (dst->kind == tk_float && src->kind == tk_integer &&
+              ops->kind == enk_operation && ops->variant.operation.kind == eok_divide) {
+            push_sem_diag(EDG_SEM_INTEGER_DIVISION, "bugprone-integer-division",
+                          (uint32_t)nline, ncol,
+                          "result of integer division used in a floating point context; possible loss of precision",
+                          NULL);
+          }
+          /* bugprone-implicit-widening-of-multiplication-result */
+          if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
+              src->kind == tk_integer && !src->variant.integer.bool_type &&
+              dst->size > src->size &&
+              ops->kind == enk_operation && ops->variant.operation.kind == eok_multiply) {
+            push_sem_diag(EDG_SEM_IMPLICIT_WIDENING_MUL,
+                          "bugprone-implicit-widening-of-multiplication-result",
+                          (uint32_t)nline, ncol,
+                          "performing an implicit widening conversion to type larger than multiplication result; consider casting one operand before multiplying",
+                          NULL);
+          }
+          /* bugprone-signed-char-misuse: signed char -> wider int */
+          if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
+              dst->size > 1 && src->kind == tk_integer &&
+              (src->variant.integer.int_kind == ik_signed_char ||
+               (src->variant.integer.int_kind == ik_char &&
+                int_kind_is_signed[(int)ik_char])) &&
+              ops->kind != enk_constant) {
+            push_sem_diag(EDG_SEM_SIGNED_CHAR_MISUSE, "bugprone-signed-char-misuse",
+                          (uint32_t)nline, ncol,
+                          "'signed char' to wider integer conversion; consider casting to 'unsigned char' first",
+                          NULL);
+          }
+          /* bugprone-bool-pointer-implicit-conversion: bool* -> bool */
+          if (dst->kind == tk_integer && dst->variant.integer.bool_type &&
+              src->kind == tk_pointer && !src->variant.pointer.is_reference) {
+            a_type_ptr pt = skip_typerefs(src->variant.pointer.type);
+            if (pt && pt->kind == tk_integer && pt->variant.integer.bool_type) {
+              push_sem_diag(EDG_SEM_BOOL_PTR_IMPLICIT_CONV,
+                            "bugprone-bool-pointer-implicit-conversion",
+                            (uint32_t)nline, ncol,
+                            "dubious check of 'bool *' against 'nullptr', did you mean to dereference it?",
+                            NULL);
+            }
+          }
         }
       }
+    }
+
+    /* Track mutations through `this` for readability-make-member-function-const */
+    if (op == eok_assign || op == eok_add_assign || op == eok_subtract_assign ||
+        op == eok_multiply_assign || op == eok_divide_assign || op == eok_remainder_assign ||
+        op == eok_shiftl_assign || op == eok_shiftr_assign || op == eok_and_assign ||
+        op == eok_or_assign ||
+        op == eok_pre_incr || op == eok_post_incr ||
+        op == eok_pre_decr || op == eok_post_decr) {
+      g_body_mutates_this = TRUE;
     }
 
     /* cppcoreguidelines-slicing: value base-class cast (Derived -> Base by value) */
@@ -462,6 +521,14 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
+        /* If calling a non-const member function, treat as potentially mutating `this` */
+        if (callee->source_corresp.is_class_member && callee->storage_class != sc_static) {
+          a_type_ptr crt_m = skip_typerefs(callee->type);
+          if (crt_m && crt_m->kind == tk_routine && crt_m->variant.routine.extra_info &&
+              (crt_m->variant.routine.extra_info->qualifiers & TQ_CONST) == 0) {
+            g_body_mutates_this = TRUE;
+          }
+        }
         const char *cname = tidy_name(&callee->source_corresp);
         /* bugprone-unused-return-value */
         if (is_discarded_top) {
@@ -579,6 +646,38 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   }
 }
 
+static a_boolean stmt_contains_exit_or_mod(a_statement_ptr stmt, a_variable_ptr var) {
+  for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
+    if (s->kind == stmk_return || s->kind == stmk_goto || s->kind == stmk_asm) {
+      return TRUE;
+    }
+    if (s->kind == stmk_block && stmt_contains_exit_or_mod(s->variant.block.statements, var)) {
+      return TRUE;
+    }
+    if (s->kind == stmk_if) {
+      if (stmt_contains_exit_or_mod(s->variant.if_stmt.then_statement, var) ||
+          stmt_contains_exit_or_mod(s->variant.if_stmt.else_statement, var)) {
+        return TRUE;
+      }
+    }
+    if (s->kind == stmk_expr && s->expr != NULL) {
+      /* Conservative: any call, assignment, or inc/dec in the loop body might exit or modify */
+      an_expr_node_ptr e = s->expr;
+      if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+      if (e && e->kind == enk_operation) {
+        an_expr_operator_kind k = e->variant.operation.kind;
+        if (k == eok_call || k == eok_assign || k == eok_pre_incr || k == eok_post_incr ||
+            k == eok_pre_decr || k == eok_post_decr || k == eok_add_assign ||
+            k == eok_subtract_assign || k == eok_multiply_assign || k == eok_divide_assign ||
+            k == eok_and_assign || k == eok_or_assign) {
+          return TRUE;
+        }
+      }
+    }
+  }
+  return FALSE;
+}
+
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
     switch (s->kind) {
@@ -591,20 +690,147 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
       case stmk_init:
         tidy_check_dynamic_init(s->variant.dynamic_init);
         break;
-      case stmk_return:
+      case stmk_return: {
+        /* performance-no-automatic-move: returning a const non-trivial local variable */
+        an_expr_node_ptr rv = s->expr;
+        if (rv == NULL && s->variant.return_dynamic_init != NULL) {
+          a_dynamic_init_ptr rdi = s->variant.return_dynamic_init;
+          if (rdi->kind == dik_expression || rdi->kind == dik_class_result_via_ctor) {
+            rv = rdi->variant.expression;
+          } else if (rdi->kind == dik_constructor) {
+            rv = rdi->variant.constructor.args;
+          }
+        }
+        an_expr_node_ptr inner = rv;
+        for (int g = 0; inner && g < 8; ++g) {
+          if (inner->kind == enk_operation && inner->variant.operation.kind != eok_call &&
+              inner->variant.operation.operands != NULL) {
+            inner = inner->variant.operation.operands;
+            continue;
+          }
+          break;
+        }
+        if (inner && inner->kind == enk_variable && inner->variant.variable.ptr != NULL) {
+          a_variable_ptr lv = inner->variant.variable.ptr;
+          if (!lv->is_parameter && !lv->is_this_parameter &&
+              lv->storage_class != sc_static && lv->type != NULL) {
+            a_type_qualifier_set lq = f_get_type_qualifiers(lv->type, /*top_level=*/TRUE);
+            a_type_ptr lbase = skip_typerefs(lv->type);
+            if ((lq & TQ_CONST) != 0 && lbase != NULL &&
+                (lbase->kind == tk_class || lbase->kind == tk_struct) &&
+                !is_trivially_copyable_type(lbase)) {
+              a_line_number rline = 0;
+              if (tidy_in_primary(&s->position, &rline)) {
+                const char *vname = tidy_name(&lv->source_corresp);
+                char msg[512];
+                snprintf(msg, sizeof(msg),
+                         "constness of '%s' prevents automatic move",
+                         vname ? vname : "variable");
+                push_sem_diag(EDG_SEM_NO_AUTOMATIC_MOVE, "performance-no-automatic-move",
+                              (uint32_t)rline, (uint32_t)s->position.column, msg, vname);
+              }
+            }
+          }
+        }
         if (s->expr) tidy_check_expr(s->expr, FALSE);
         if (s->variant.return_dynamic_init) tidy_check_dynamic_init(s->variant.return_dynamic_init);
         break;
-      case stmk_if:
-        if (s->expr) tidy_check_expr(s->expr, FALSE);
+      }
+      case stmk_if: {
+        if (s->expr) {
+          /* bugprone-bool-pointer-implicit-conversion: `if (bool_ptr)` (not explicit `bp != nullptr`) */
+          an_expr_node_ptr ce = s->expr;
+          a_boolean is_explicit_cmp = (ce->kind == enk_operation &&
+                                       (ce->variant.operation.kind == eok_ne ||
+                                        ce->variant.operation.kind == eok_eq) &&
+                                       ce->variant.operation.operands != NULL &&
+                                       ce->variant.operation.operands->next != NULL &&
+                                       ce->variant.operation.operands->next->expr_range.start.seq != 0);
+          if (!is_explicit_cmp) {
+            for (int g = 0; ce && g < 8; ++g) {
+              a_type_ptr ct = skip_typerefs(ce->type);
+              if (ct && ct->kind == tk_pointer && !ct->variant.pointer.is_reference) {
+                a_type_ptr pt = skip_typerefs(ct->variant.pointer.type);
+                if (pt && pt->kind == tk_integer && pt->variant.integer.bool_type) {
+                  a_line_number iline = 0;
+                  if (tidy_in_primary(&s->position, &iline)) {
+                    push_sem_diag(EDG_SEM_BOOL_PTR_IMPLICIT_CONV,
+                                  "bugprone-bool-pointer-implicit-conversion",
+                                  (uint32_t)iline, (uint32_t)s->position.column,
+                                  "dubious check of 'bool *' against 'nullptr', did you mean to dereference it?",
+                                  NULL);
+                  }
+                  break;
+                }
+              }
+              if (ce->kind == enk_operation && ce->variant.operation.kind != eok_call &&
+                  ce->variant.operation.operands != NULL) {
+                ce = ce->variant.operation.operands;
+                continue;
+              }
+              break;
+            }
+          }
+          tidy_check_expr(s->expr, FALSE);
+        }
         tidy_check_stmt(s->variant.if_stmt.then_statement);
         tidy_check_stmt(s->variant.if_stmt.else_statement);
         break;
+      }
       case stmk_while:
-      case stmk_end_test_while:
+      case stmk_end_test_while: {
+        /* bugprone-infinite-loop: while (cond_var) with no mutation or exit in body */
+        if (s->kind == stmk_while && s->expr != NULL) {
+          an_expr_node_ptr cond = s->expr;
+          for (int g = 0; cond && g < 8; ++g) {
+            if (cond->kind == enk_operation && cond->variant.operation.kind != eok_call &&
+                cond->variant.operation.operands != NULL) {
+              cond = cond->variant.operation.operands;
+              continue;
+            }
+            break;
+          }
+          if (cond && cond->kind == enk_variable && cond->variant.variable.ptr != NULL &&
+              !cond->variant.variable.ptr->address_taken &&
+              !stmt_contains_exit_or_mod(s->variant.loop_statement, cond->variant.variable.ptr)) {
+            a_line_number wline = 0;
+            if (tidy_in_primary(&s->position, &wline)) {
+              push_sem_diag(EDG_SEM_INFINITE_LOOP, "bugprone-infinite-loop",
+                            (uint32_t)wline, (uint32_t)s->position.column,
+                            "this loop is infinite; none of its condition variables are updated in the loop body",
+                            NULL);
+            }
+          }
+        }
         if (s->expr) tidy_check_expr(s->expr, FALSE);
         tidy_check_stmt(s->variant.loop_statement);
         break;
+      }
+      case stmk_range_based_for: {
+        /* performance-for-range-copy: range-for variable copied by value for non-trivial class */
+        if (s->variant.range_based_for_loop.extra_info != NULL) {
+          a_variable_ptr iv = s->variant.range_based_for_loop.extra_info->iterator;
+          if (iv != NULL && !iv->compiler_generated && iv->type != NULL) {
+            a_type_ptr it = skip_typerefs(iv->type);
+            if (it != NULL && (it->kind == tk_class || it->kind == tk_struct) &&
+                !is_trivially_copyable_type(it)) {
+              a_line_number fline = 0;
+              if (tidy_in_primary(&iv->source_corresp.decl_position, &fline)) {
+                const char *iname = tidy_name(&iv->source_corresp);
+                char msg[512];
+                snprintf(msg, sizeof(msg),
+                         "loop variable '%s' creates a copy from type; consider making it a const reference",
+                         iname ? iname : "var");
+                push_sem_diag(EDG_SEM_FOR_RANGE_COPY, "performance-for-range-copy",
+                              (uint32_t)fline, (uint32_t)iv->source_corresp.decl_position.column,
+                              msg, iname);
+              }
+            }
+          }
+        }
+        tidy_check_stmt(s->variant.range_based_for_loop.statement);
+        break;
+      }
       case stmk_for:
         if (s->variant.for_loop.extra_info) {
           tidy_check_stmt(s->variant.for_loop.extra_info->initialization);
@@ -830,8 +1056,9 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
                       rname);
       }
 
-      /* Walk statements & expressions first so g_body_uses_this is exact */
+      /* Walk statements & expressions first so g_body_uses_this / g_body_mutates_this are exact */
       g_body_uses_this = FALSE;
+      g_body_mutates_this = FALSE;
       if (fscope->assoc_block != NULL) {
         tidy_check_stmt(fscope->assoc_block);
       }
@@ -845,6 +1072,17 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
         snprintf(msg, sizeof(msg), "method '%s' can be made static", rname);
         push_sem_diag(EDG_SEM_CONVERT_TO_STATIC,
                       "readability-convert-member-functions-to-static",
+                      (uint32_t)line, col, msg, rname);
+      } else if (owner != NULL && g_body_uses_this && !g_body_mutates_this &&
+                 !rout->is_virtual && rout->storage_class != sc_static &&
+                 rout->special_kind == sfk_none && rname && rname[0] &&
+                 extra != NULL && (extra->qualifiers & TQ_CONST) == 0 &&
+                 !is_empty_block_body(fscope->assoc_block)) {
+        /* readability-make-member-function-const */
+        char msg[512];
+        snprintf(msg, sizeof(msg), "method '%s' can be made const", rname);
+        push_sem_diag(EDG_SEM_MAKE_MEMBER_CONST,
+                      "readability-make-member-function-const",
                       (uint32_t)line, col, msg, rname);
       }
     }
@@ -950,6 +1188,18 @@ static void tidy_check_type(a_type_ptr type) {
                     if (pt->variant.pointer.is_rvalue_reference) user_move_assign = TRUE;
                     else user_copy_assign = TRUE;
                   }
+                  /* modernize-use-equals-delete: private unimplemented copy ctor / assign */
+                  if (r->source_corresp.access == as_private &&
+                      !r->defined && !r->is_deleted && !r->is_defaulted) {
+                    a_line_number dline = 0;
+                    if (tidy_in_primary(&r->source_corresp.decl_position, &dline)) {
+                      push_sem_diag(EDG_SEM_USE_EQUALS_DELETE, "modernize-use-equals-delete",
+                                    (uint32_t)dline,
+                                    (uint32_t)r->source_corresp.decl_position.column,
+                                    "use '= delete' to prohibit calling of a special member function",
+                                    tidy_name(&r->source_corresp));
+                    }
+                  }
                 }
               }
             }
@@ -1018,6 +1268,32 @@ static void tidy_check_type(a_type_ptr type) {
 
 static void tidy_check_scope(a_scope_ptr scope) {
   if (scope == NULL) return;
+  /* misc-unused-using-decls */
+  for (a_using_decl_ptr ud = scope->using_declarations; ud != NULL; ud = ud->next) {
+    if (ud->is_using_directive || ud->is_class_member) continue;
+    a_line_number uline = 0;
+    if (!tidy_in_primary(&ud->position, &uline)) continue;
+    a_source_correspondence *sc = NULL;
+    a_boolean is_unused = FALSE;
+    if (ud->entity.kind == iek_routine && ud->entity.ptr) {
+      sc = &((a_routine_ptr)ud->entity.ptr)->source_corresp;
+      is_unused = !sc->referenced;
+    } else if (ud->entity.kind == iek_variable && ud->entity.ptr) {
+      a_variable_ptr uv = (a_variable_ptr)ud->entity.ptr;
+      sc = &uv->source_corresp;
+      is_unused = !uv->used && !uv->address_taken;
+    } else if (ud->entity.kind == iek_type && ud->entity.ptr) {
+      sc = &((a_type_ptr)ud->entity.ptr)->source_corresp;
+      is_unused = !sc->referenced;
+    }
+    if (sc != NULL && is_unused) {
+      const char *uname = tidy_name(sc);
+      char msg[512];
+      snprintf(msg, sizeof(msg), "using decl '%s' is unused", uname ? uname : "<entity>");
+      push_sem_diag(EDG_SEM_UNUSED_USING_DECLS, "misc-unused-using-decls",
+                    (uint32_t)uline, (uint32_t)ud->position.column, msg, uname);
+    }
+  }
   for (a_namespace_ptr ns = scope->namespaces; ns != NULL; ns = ns->next) {
     if (ns->is_namespace_alias) continue;
     a_line_number line = 0;
