@@ -420,6 +420,7 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (str_idx_method(name, which)) return n == 1 || n == 2;
   if (str_just_method(name, which)) return n == 1 || n == 2;
   if (name == "setbyte") return n == 2;
+  if (name == "bytesplice") return n == 3;
   if (mod_query_method(name, which)) return n == 1 || n == 2;
   if (name == "tap") return n == 0;
   // dup, clone, freeze and frozen? of self: the SEND0 builtins (a program object's copy runs its initialize_copy)

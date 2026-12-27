@@ -176,7 +176,7 @@ LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target
             "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
-LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
 LTO_OFF = ["--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
@@ -611,6 +611,7 @@ while !args.empty?
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
   when "--modules_directory", "--create_module_interface" then opts.push(x, args.shift.to_s)
+  when /\A--create[-_]pch=/, /\A--use[-_]pch=/, "--pch-verbose", "--pch_verbose" then opts << x
   when "-include" then opts.push("-include", args.shift.to_s)
   when /\A-[IDU]./, /\A-std=(c|gnu)\+\+/, /\A-std=(c|gnu)(89|99|11|17|18|23)\z/,
        "--freestanding", "--eh-runtime", "--cuda"
@@ -676,9 +677,27 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
+# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
+def tmo_status(timeout_s, *cmd, **io)
+  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
+  if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
+    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
+  else
+    status_of(*env, *cmd, **io)
+  end
+end
+
 # (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
 if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
+end
+
+# --create-pch=FILE (or NFCXX_PATHB_CREATE_PCH from scripts/nfcxx-pch.rb): front-end only, no IR lowering, borrowck, or codegen.
+if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && (opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } || !ENV["NFCXX_PATHB_CREATE_PCH"].to_s.empty?)
+  pch_flag = opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } ? [] : ["--create-pch=#{ENV["NFCXX_PATHB_CREATE_PCH"]}"]
+  frc = tmo_status(timeout_s, *dump_cmd, "--no-emit", *pch_flag, *dump_opts, *opts, src, out: File::NULL)
+  warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
+  exit frc
 end
 
 # What makes the assembly (docs/notes/pathb-cg.md); NFCXX_PATHB_IL stops at the IL
@@ -712,16 +731,8 @@ if debug_on == 1
   debug = ["--debug-lines"]
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
 end
-
-# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
-def tmo_status(timeout_s, *cmd, **io)
-  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
-  if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
-    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
-  else
-    status_of(*env, *cmd, **io)
-  end
-end
+ubsan_on = dump_opts.any? { |x| x.start_with?("--sanitize=") }
+debug += ["--ubsan"] if ubsan_on && emitter == "ssa" && i386 == 0 && csky == 0 # (the other emitter reads the locations)
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
 vec_list = File.join(tmp, "#{n}.vh")
@@ -1044,7 +1055,7 @@ ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
 # process. Not for a unit without an operating system (its checks are trap instructions), not next to the checks that report an
 # error, and not in a Rust build that keeps functions' assembly between builds (its keys do not have the option).
 if nullfaults.nil? && emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" && qbe_target == "amd64_sysv" && i386 == 0 &&
-   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
+   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ubsan_on && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
   ldopt << "--null-faults"
 end
 if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1

@@ -5,6 +5,7 @@
 #define MRBBC_MRBRT_UV_H
 #include <stddef.h>
 int mrbbc_uv_open(const char *path, int writing);
+int mrbbc_uv_open_at(const char *path, long long offset); /* to write there: made if missing, not truncated */
 int mrbbc_uv_close(int fd);
 int mrbbc_uv_dup(int fd);
 int mrbbc_uv_dup2(int oldfd, int newfd);

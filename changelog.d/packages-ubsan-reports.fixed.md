@@ -1,0 +1,1 @@
+- `-fsanitize=undefined`: a failed check prints its file, line and kind again; it only aborted since the SSA emitter is the default. `nfcc` takes the option too.

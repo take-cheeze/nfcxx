@@ -1,0 +1,1 @@
+- Path B: an intrinsic called in a function without its instruction set is an error, as with gcc, so configure checks find that they need `-mavx2` (Opus).

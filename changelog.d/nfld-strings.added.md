@@ -1,0 +1,1 @@
+- nfld merges the equal strings of several files (`-O0` turns it off): a C++ program of 40 files with `-g` is 3.7 MB rather than 6.9 MB.

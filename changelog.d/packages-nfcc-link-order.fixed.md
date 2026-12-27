@@ -1,0 +1,1 @@
+- `nfcc`: the link gets the objects, libraries and linker options in the order of the command line (`-Wl,--whole-archive a.a -Wl,--no-whole-archive`).

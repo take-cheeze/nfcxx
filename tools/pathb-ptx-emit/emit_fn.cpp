@@ -1147,8 +1147,47 @@ void Fn::compile() {
   if (g_range_fold) fold_ranges(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0, kernel, [this](const std::string &c) { return fresh(c); });
   if (g_device_checks && g_check_merge) merge_check_traps();
+  if (g_device_checks && g_check_stop && g_sm_num >= 70) stop_threads();
   forward_halves();
   if (g_dead_frame) drop_dead_frame();
+  if (g_mem_opt && g_addr_space) mem_opt(lines, prologue_, ptr_align, [this](const std::string &c) { return fresh(c); });
+}
+
+// --check-stop: in a function with warp-wide operations (.sync), a check that one thread can fail alone (@P trap, P not of a vote) stops
+// the thread with a store to address 0, which faults and ends the grid, and an exit, so that the thread does nothing after it even
+// before the fault is reported. ptxas takes a warp for split after a trap that not all of it takes, wherever the trap is, and guards each
+// later shuffle and vote with a divergence test (BRA.DIV) and a second copy (WARPSYNC); after an exit it does not.
+void Fn::stop_threads() {
+  static const char *const WARP[] = {"shfl.sync", "vote.sync.ballot", "bar.warp.sync", "mma.sync"};
+  std::unordered_set<std::string> voted;
+  bool warp = false;
+  std::vector<size_t> traps;
+  for (size_t k = 0; k < lines.size(); k++) {
+    const std::string &l = lines[k];
+    const size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l.compare(i, 2, "//") == 0) continue;
+    for (const char *w : WARP) warp = warp || l.find(w, i) != std::string::npos;
+    if (l.compare(i, 19, "vote.sync.any.pred ") == 0) {
+      voted.insert(l.substr(i + 19, l.find(',', i) - i - 19));
+      warp = warp || l.find("0xffffffff;", i) != std::string::npos;
+    }
+    const size_t t = l.find(" trap;", i);
+    if (l.compare(i, 3, "@%p") == 0 && t != std::string::npos && t + 6 == l.size() && l.find(' ', i) == t) traps.push_back(k);
+  }
+  if (!warp) return;
+  std::string zero;
+  for (auto k = traps.rbegin(); k != traps.rend(); ++k) {
+    const std::string l = lines[*k];
+    const size_t i = l.find('@');
+    const std::string guard = l.substr(0, l.size() - 5);  // the indent, @P and a space
+    if (voted.count(l.substr(i + 1, l.find(' ', i) - i - 1))) continue;
+    if (zero.empty()) {
+      zero = fresh("rd");
+      prologue_.push_back("mov.u64 " + zero + ", 0;");
+    }
+    lines[*k] = guard + "st.global.u32 [" + zero + "], 0;";
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(*k) + 1, guard + "exit;");
+  }
 }
 
 void Fn::drop_dead_frame() {
@@ -1719,8 +1758,88 @@ std::string Fn::text() const {
   return text;
 }
 
+std::string Fn::choice_key(const Node &x) {
+  if (long long v = 0; known_int(x, v)) return "=" + std::to_string(v);
+  if (x.kind != Node::Atom) return "";
+  if (auto it = slot_let_.find(x.text); it != slot_let_.end()) return "$" + it->second;
+  return set_target(x.text) ? "" : x.text;
+}
+
+bool Fn::choice(const Node &cond, const std::string &pred, const Node *then_f, const Node *else_f) {
+  if (!g_select || !then_f || !else_f) return false;
+  // the arms: lets of loads from registers and at most two operations that cannot trap, then the set
+  auto arm = [&](const Node &f) -> const Node * {
+    if (f.items.size() < 2) return nullptr;
+    const Node &last = f.items.back();
+    if (head_of(last) != "set" || last.items.size() != 3) return nullptr;
+    int ops = 0;
+    for (size_t i = 1; i + 1 < f.items.size(); i++) {
+      const Node &l = f.items[i];
+      if (head_of(l) != "let" || l.items.size() != 4 || set_target(l.items[1].text)) return nullptr;
+      const Ty ty = parse_type(&l.items[2]);
+      if ((ty.kind != "int" && ty.kind != "float") || ty.is_bool) return nullptr;
+      const Node &v = l.items[3];
+      if (v.kind == Node::Atom) continue;
+      const std::string h = head_of(v);
+      if (h == "const") continue;
+      if (h == "load") {
+        if (v.items.size() != 3 || v.items[2].kind != Node::Sym || v.items[2].sig != '$' || !promoted_slot(v.items[2])) return nullptr;
+        continue;
+      }
+      static const std::set<std::string> cheap = {"nadd", "nsub", "wadd", "wsub", "and", "or", "xor", "iconv", "fadd", "fsub", "fmul", "fneg"};
+      if (!cheap.count(h) || ++ops > 2) return nullptr;
+      for (size_t k = 1; k < v.items.size(); k++)
+        if (v.items[k].kind == Node::Sym) return nullptr;
+    }
+    return &last;
+  };
+  const Node *a = arm(*then_f), *b = arm(*else_f);
+  if (!a || !b || a->items[1].text != b->items[1].text) return false;
+  const std::string name = a->items[1].text;
+  auto it = regs.find(name);
+  if (it == regs.end()) return false;
+  const Ty ty = it->second.ty;
+  if ((ty.kind != "int" && ty.kind != "float") || ty.is_bool || (type_size(ty) != 4 && type_size(ty) != 8)) return false;
+  for (const Node *s : {a, b})
+    if (s->items[2].kind == Node::Sym || !token_value(s->items[2]).empty()) return false;
+  const std::string dest = it->second.ptx;
+  for (const Node *f : {then_f, else_f})
+    for (size_t i = 1; i + 1 < f->items.size(); i++) {
+      const Node &l = f->items[i];
+      if (const Node &v = l.items[3]; head_of(v) == "load") slot_let_[l.items[1].text] = v.items[2].text;
+      stmt(l);
+    }
+  // the values compared and the values chosen are the same: min or max (not of floats: a NaN is not the source's choice)
+  std::string op;
+  if (auto c = compared_.find(cond.text); c != compared_.end() && ty.kind == "int" && c->second.ty == ptx_type(ty)) {
+    const std::string x = choice_key(a->items[2]), y = choice_key(b->items[2]);
+    const bool less = c->second.op == "lt" || c->second.op == "le";
+    if (!x.empty() && !y.empty() && x != y && (less || c->second.op == "gt" || c->second.op == "ge")) {
+      if (x == c->second.a && y == c->second.b) op = less ? "min" : "max";
+      else if (x == c->second.b && y == c->second.a) op = less ? "max" : "min";
+    }
+  }
+  const Operand x = operand(a->items[2]), y = operand(b->items[2]);
+  expect(ty, x.ty);
+  expect(ty, y.ty);
+  reg_gen[dest]++;
+  reg_vkey.erase(dest);
+  set_consts_.erase(name);
+  if (!op.empty()) {
+    const bool swap = x.text[0] != '%';   // the immediate is the second operand
+    emit(op + "." + ptx_type(ty) + " " + dest + ", " + reg_of(swap ? y.text : x.text, ty) + ", " + (swap ? x.text : y.text) + ";");
+  } else {
+    emit("selp." + ptx_type(ty) + " " + dest + ", " + x.text + ", " + y.text + ", " + pred + ";");
+  }
+  return true;
+}
+
 void Fn::stmt(const Node &s) {
   std::string h = head_of(s);
+  if (h != "let" && h != "if") {
+    slot_let_.clear();
+    compared_.clear();
+  }
   const bool unroll = std::exchange(unroll_next_, false);
   if (h == "store") forward_store(s);
   // a store of a shared address in a pointer slot: the slot's twin register gets its shared-state address (addr_space)
@@ -1762,6 +1881,23 @@ void Fn::stmt(const Node &s) {
     }
     // the register held an alias token (a set of a struct slot in registers, below): this let gives it a value again
     if (auto r = regs.find(at(s, 1).text); r != regs.end() && !r->second.ptx.empty() && r->second.ptx[0] == '@') regs.erase(r);
+    // what choice() reads: a slot's value, and what is compared
+    slot_let_.erase(at(s, 1).text);
+    compared_.erase(at(s, 1).text);
+    if (head_of(v) == "call") {
+      slot_let_.clear();
+      compared_.clear();
+    } else if (head_of(v) == "load" && v.items.size() == 3 && v.items[2].kind == Node::Sym && v.items[2].sig == '$') {
+      slot_let_[at(s, 1).text] = v.items[2].text;
+    } else if (ty.is_bool && v.items.size() == 4) {
+      const std::string op = head_of(v).substr(0, 2);
+      if ((op == "lt" || op == "le" || op == "gt" || op == "ge") && !set_target(at(s, 1).text)) {
+        const Ty cty = parse_type(&v.items[1]);
+        if (cty.kind == "int" && !cty.is_bool)
+          if (const std::string ka = choice_key(v.items[2]), kb = choice_key(v.items[3]); !ka.empty() && !kb.empty())
+            compared_[at(s, 1).text] = {op, ptx_type(cty), ka, kb};
+      }
+    }
     std::string dest = ir_reg(at(s, 1).text, ty);
     const_regs.erase(dest);
     if (set_target(at(s, 1).text)) let_branch_[at(s, 1).text] = branch_id_;
@@ -1950,6 +2086,9 @@ void Fn::stmt(const Node &s) {
         for (size_t i = 1; i < taken->items.size(); i++) stmt(taken->items[i]);
       return;
     }
+    if (choice(at(s, 1), c.text, then_f, else_f)) return;
+    slot_let_.clear();
+    compared_.clear();
     std::string lab_else = new_label();
     std::string lab_end = new_label();
     const size_t bra_at = lines.size();
@@ -2548,11 +2687,9 @@ void Fn::half2_builtin(const std::string &name, const Node &x, const std::string
       if (!(o.ty.kind == "int" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
       rs[i] = reg_of(o.text, o.ty);
     }
-    std::string p = fresh("p"), q = fresh("p"), lo = fresh("r"), hi = fresh("r");
-    emit(std::string("setp.") + cmp + ".f16x2 " + p + "|" + q + ", " + rs[0] + ", " + rs[1] + ";");
-    emit("selp.b32 " + lo + ", 65535, 0, " + p + ";");
-    emit("selp.b32 " + hi + ", -65536, 0, " + q + ";");
-    emit("or.b32 " + dest + ", " + lo + ", " + hi + ";");
+    // One instruction that writes the mask, and no predicates: two of them and two selects cost InstantGS's backward render 20 instructions a
+    // step, and there are only six predicates.
+    emit(std::string("set.") + cmp + ".u32.f16x2 " + dest + ", " + rs[0] + ", " + rs[1] + ";");
     return;
   }
   const KvOp *e = find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name);

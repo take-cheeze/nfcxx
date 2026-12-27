@@ -57,6 +57,12 @@ Limits, stated so that they are not mistaken for coverage:
    same file, is the 64-bit signed multiply check: QBE has no wide product, so the emitter asks the library
    (`__builtin_mul_overflow`). Before, a checked 64-bit `cmul` was refused, which also made programs with a variable-length
    array fail in trap mode.
+5. The default emitter, `scripts/pathb-ssa-qbe.rb`, does the same with `--ubsan` (scripts/pathb-cc.rb gives it with `--sanitize=`): `check_call`
+   writes a report block for each (kind, file, line). A statement is spread over the blocks of its conditions and only the first has the `(loc ...)`, so a
+   block starts with the location of the first block that jumps to it (`ub_block_loc`). The null checks stay tests (no `--null-faults`).
+
+`nfcc` takes the same `-fsanitize=` lists for C, and `-fno-sanitize-recover`, which is what the program does anyway. Its link has the runtime library
+too; an object linked by another compiler driver needs `libnfcxxld.a`.
 
 ## `[[likely]]` and `[[unlikely]]`
 
@@ -80,6 +86,7 @@ EDG records the attributes on statements and does nothing with them; the lowerin
 
 ## Tests
 
+- `tests/driver-packages/run.sh`: the reports of each check through `nfcxx` and `nfcc`, at `-O0`, `-O2` and with `-g`.
 - `tests/pathb-qbe/traps/ubsan_*.cpp`: one program per check; each must abort and its stderr must contain
   `FILE:LINE: runtime error: ...` (`// TRAP-SANITIZE: undefined`, `// TRAP-STDERR: ...`).
 - `tests/pathb-qbe/cases/ubsan_clean.cpp` (`// SANITIZE: undefined`): a program with no undefined behavior, at the edges of
