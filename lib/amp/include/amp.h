@@ -1,0 +1,719 @@
+// C++ AMP on nfcxx's SYCL subset (docs/notes/amp.md), built by scripts/sycl-build.rb --amp. A kernel is a SYCL kernel, so it runs as C++ loops (--cpu) or on a GPU (--backend=vulkan).
+//
+// restrict(...) is erased by a macro: functions are not overloaded on the restriction and amp restrictions are not checked.
+// Not supported: tiled_extent and tile_static, textures, short vectors, Direct3D interop. A kernel cannot capture a
+// concurrency::array by reference on a GPU: capture an array_view of it.
+//
+// Data model: a data source (the host memory under array_views, or the memory an array owns) has a USM shadow that kernels
+// use. The host memory is the truth for host code. A launch uploads the sources its closure points into and marks them
+// written; synchronize(), a host access through a view, and the death of the last view copy them back (as vcamp does).
+#ifndef NFCXX_AMP_H
+#define NFCXX_AMP_H
+
+// POSIX declares ::index() in <strings.h>, which makes `index<2>` ambiguous after `using namespace concurrency`.
+// Renaming it here works when amp.h is included before any other header that pulls <strings.h> in.
+#define index nfcxx_libc_index
+#include <strings.h>
+#undef index
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+#include <stdexcept>
+#include <type_traits>
+#include <vector>
+
+#define restrict(...)
+
+namespace Concurrency {
+
+class runtime_exception : public std::runtime_error {
+ public:
+  explicit runtime_exception(const char *what) : std::runtime_error(what) {}
+};
+class invalid_compute_domain : public runtime_exception {
+ public:
+  using runtime_exception::runtime_exception;
+};
+
+enum access_type { access_type_none, access_type_read, access_type_write, access_type_read_write, access_type_auto };
+enum queuing_mode { queuing_mode_immediate, queuing_mode_automatic };
+
+// ------------------------------------------------------------------------------------------------ index, extent
+
+namespace details {
+// the operators index and extent share; D is the derived class
+template <class D, int N> struct vec_base {
+  int v[N] = {};
+  int operator[](int i) const { return v[i]; }
+  int &operator[](int i) { return v[i]; }
+  D &self() { return *static_cast<D *>(this); }
+  const D &self() const { return *static_cast<const D *>(this); }
+#define NFCXX_AMP_OP(op)                                                                                  \
+  D &operator op##=(const D &o) { for (int d = 0; d < N; d++) v[d] op## = o.v[d]; return self(); }        \
+  D &operator op##=(int s) { for (int d = 0; d < N; d++) v[d] op## = s; return self(); }                  \
+  friend D operator op(const D &a, const D &b) { D r = a; r op## = b; return r; }                         \
+  friend D operator op(const D &a, int s) { D r = a; r op## = s; return r; }                              \
+  friend D operator op(int s, const D &a) { D r; for (int d = 0; d < N; d++) r.v[d] = s; r op## = a; return r; }
+  NFCXX_AMP_OP(+)
+  NFCXX_AMP_OP(-)
+  NFCXX_AMP_OP(*)
+  NFCXX_AMP_OP(/)
+  NFCXX_AMP_OP(%)
+#undef NFCXX_AMP_OP
+  D &operator++() { return self() += 1; }
+  D &operator--() { return self() -= 1; }
+  D operator++(int) { D r = self(); self() += 1; return r; }
+  D operator--(int) { D r = self(); self() -= 1; return r; }
+  friend bool operator==(const D &a, const D &b) {
+    for (int d = 0; d < N; d++) if (a.v[d] != b.v[d]) return false;
+    return true;
+  }
+  friend bool operator!=(const D &a, const D &b) { return !(a == b); }
+};
+}  // namespace details
+
+template <int N> class index : public details::vec_base<index<N>, N> {
+ public:
+  static const int rank = N;
+  typedef int value_type;
+  index() = default;
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> index(int i0) { this->v[0] = i0; }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> index(int i0, int i1) { this->v[0] = i0; this->v[1] = i1; }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> index(int i0, int i1, int i2) {
+    this->v[0] = i0; this->v[1] = i1; this->v[2] = i2;
+  }
+  explicit index(const int *p) { for (int d = 0; d < N; d++) this->v[d] = p[d]; }
+};
+
+template <int N> class extent : public details::vec_base<extent<N>, N> {
+ public:
+  static const int rank = N;
+  typedef int value_type;
+  extent() = default;
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> explicit extent(int e0) { this->v[0] = e0; }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> extent(int e0, int e1) { this->v[0] = e0; this->v[1] = e1; }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> extent(int e0, int e1, int e2) {
+    this->v[0] = e0; this->v[1] = e1; this->v[2] = e2;
+  }
+  explicit extent(const int *p) { for (int d = 0; d < N; d++) this->v[d] = p[d]; }
+  unsigned size() const { unsigned s = 1; for (int d = 0; d < N; d++) s *= (unsigned)this->v[d]; return s; }
+  bool contains(const index<N> &i) const {
+    for (int d = 0; d < N; d++) if (i.v[d] < 0 || i.v[d] >= this->v[d]) return false;
+    return true;
+  }
+  extent operator+(const index<N> &i) const { extent r = *this; for (int d = 0; d < N; d++) r.v[d] += i.v[d]; return r; }
+  extent operator-(const index<N> &i) const { extent r = *this; for (int d = 0; d < N; d++) r.v[d] -= i.v[d]; return r; }
+};
+
+// ------------------------------------------------------------------------------------------------ accelerators
+
+class accelerator_view {
+ public:
+  queuing_mode get_queuing_mode() const { return queuing_mode_automatic; }
+  void flush() {}
+  void wait() {}
+};
+class accelerator {
+ public:
+  static constexpr const wchar_t *default_accelerator = L"default";
+  static constexpr const wchar_t *cpu_accelerator = L"cpu";
+  accelerator() = default;
+  explicit accelerator(const wchar_t *) {}
+  accelerator_view get_default_view() const { return accelerator_view(); }
+  accelerator_view create_view(queuing_mode = queuing_mode_automatic) const { return accelerator_view(); }
+  accelerator_view default_view;
+};
+
+class completion_future {
+ public:
+  void get() const {}
+  void wait() const {}
+  bool valid() const { return true; }
+  template <class F> void then(const F &f) const { f(); }
+};
+
+// ------------------------------------------------------------------------------------------------ data sources
+
+#ifndef __NFCXX_SYCL_DEVICE__
+namespace details {
+
+struct source {
+  char *host = nullptr;      // the program's memory, or `owned_mem`
+  char *dev = nullptr;       // USM shadow: what kernels address
+  size_t bytes = 0;
+  bool owned = false;        // no program memory under it: nothing to write back when it dies
+  bool host_valid = true;    // the host copy has the latest data
+  bool dev_valid = false;    // the shadow has the latest data
+  int refs = 0;
+  std::vector<char> owned_mem;
+};
+
+struct runtime {
+  std::recursive_mutex mutex;
+  sycl::queue queue;
+  std::vector<source *> sources;
+  std::vector<std::pair<const char *, size_t>> arrays;  // live concurrency::array objects, to refuse reference captures
+};
+// never destroyed: views with static storage may die after any other static object
+inline runtime &rt() { static runtime *r = new runtime; return *r; }
+inline bool &in_kernel() { static thread_local bool b = false; return b; }
+
+inline void download(source *s) {
+  if (!s->host_valid) {
+    std::memcpy(s->host, s->dev, s->bytes);
+    s->host_valid = true;
+  }
+}
+
+inline source *new_source(void *host, size_t bytes) {
+  runtime &r = rt();
+  source *s = new source;
+  s->bytes = bytes;
+  if (host) {
+    s->host = static_cast<char *>(host);
+  } else {
+    s->owned = true;
+    s->owned_mem.resize(bytes);
+    s->host = s->owned_mem.data();
+  }
+  s->dev = static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, r.queue));
+  if (!s->dev) throw runtime_exception("amp: out of accelerator memory");
+  r.sources.push_back(s);
+  return s;
+}
+
+// the source that holds [host, host + bytes), made if there is none; `base` gets the byte offset of host in it
+inline source *attach(void *host, size_t bytes, size_t &base) {
+  runtime &r = rt();
+  std::lock_guard<std::recursive_mutex> lock(r.mutex);
+  char *p = static_cast<char *>(host);
+  base = 0;
+  for (source *s : r.sources) {
+    if (s->owned || p + bytes <= s->host || p >= s->host + s->bytes) continue;
+    if (p >= s->host && p + bytes <= s->host + s->bytes) {
+      base = (size_t)(p - s->host);
+      s->refs++;
+      return s;
+    }
+    throw runtime_exception("amp: an array_view partly overlaps the data of another one (make the larger view first)");
+  }
+  source *s = new_source(host, bytes);
+  s->refs++;
+  return s;
+}
+
+inline void retain(source *s) {
+  if (!s) return;
+  std::lock_guard<std::recursive_mutex> lock(rt().mutex);
+  s->refs++;
+}
+
+inline void release(source *s) {
+  if (!s) return;
+  runtime &r = rt();
+  std::lock_guard<std::recursive_mutex> lock(r.mutex);
+  if (--s->refs) return;
+  if (!s->owned) download(s);
+  r.sources.erase(std::find(r.sources.begin(), r.sources.end(), s));
+  sycl::free(s->dev, r.queue);
+  delete s;
+}
+
+// Host code is about to use the host copy.
+inline void host_access(source *s, bool write) {
+  if (!s || (s->host_valid && (!write || !s->dev_valid))) return;  // every element access comes through here
+  std::lock_guard<std::recursive_mutex> lock(rt().mutex);
+  download(s);
+  if (write) s->dev_valid = false;
+}
+
+// A launch: the sources the closure's bytes point into are uploaded and marked as written by the kernel.
+inline void prepare_launch(const void *closure, size_t size) {
+  runtime &r = rt();
+  const char *bytes = static_cast<const char *>(closure);
+  std::vector<source *> used;
+  for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
+    char *p;
+    std::memcpy(&p, bytes + off, sizeof(p));
+    for (const auto &a : r.arrays)
+      if (p >= a.first && p < a.first + a.second)
+        throw runtime_exception("amp: a kernel captured a concurrency::array by reference; capture an array_view of it");
+    for (source *s : r.sources)
+      if (p == s->dev && std::find(used.begin(), used.end(), s) == used.end()) used.push_back(s);
+  }
+  for (source *s : used) {
+    if (!s->dev_valid) {
+      std::memcpy(s->dev, s->host, s->bytes);
+      s->dev_valid = true;
+    }
+    s->host_valid = false;
+  }
+}
+
+}  // namespace details
+#endif
+
+// ------------------------------------------------------------------------------------------------ array_view
+
+template <class T, int N = 1> class array_view;
+template <class T, int N = 1> class array;
+
+namespace details {
+struct source;
+struct tag {};
+// data() and size(): a std::vector or std::array, not an array_view (which has no size())
+template <class C, class T> struct is_container {
+  template <class U>
+  static auto test(int) -> decltype(std::declval<U &>().size(), std::is_convertible<decltype(std::declval<U &>().data()), T *>());
+  template <class> static std::false_type test(...);
+  static constexpr bool value = decltype(test<C>(0))::value;
+};
+}  // namespace details
+
+template <class T, int N> class array_view {
+  typedef std::remove_const_t<T> U;
+  typedef ::Concurrency::extent<N> extent_t;
+  typedef ::Concurrency::index<N> index_t;
+  template <class, int> friend class array_view;
+  template <class, int> friend class array;
+
+ public:
+  static const int rank = N;
+  typedef T value_type;
+
+  extent_t extent;
+
+  array_view(const extent_t &e, T *src) : extent(e) { init(const_cast<U *>(src)); }
+  template <class C, std::enable_if_t<details::is_container<C, T>::value, int> = 0>
+  array_view(const extent_t &e, C &src) : extent(e) {
+    if (src.size() < (size_t)e.size()) fail("amp: the container has fewer elements than the extent");
+    init(const_cast<U *>(static_cast<const U *>(src.data())));
+  }
+  // an array_view without a data source
+  explicit array_view(const extent_t &e) : extent(e) { init(nullptr); }
+
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> array_view(int e0, T *src) : array_view(extent_t(e0), src) {}
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> array_view(int e0, int e1, T *src) : array_view(extent_t(e0, e1), src) {}
+  template <int M = N, std::enable_if_t<M == 3, int> = 0>
+  array_view(int e0, int e1, int e2, T *src) : array_view(extent_t(e0, e1, e2), src) {}
+  template <class C, int M = N, std::enable_if_t<M == 1 && details::is_container<C, T>::value, int> = 0>
+  array_view(int e0, C &src) : array_view(extent_t(e0), src) {}
+  template <class C, int M = N, std::enable_if_t<M == 2 && details::is_container<C, T>::value, int> = 0>
+  array_view(int e0, int e1, C &src) : array_view(extent_t(e0, e1), src) {}
+  template <class C, int M = N, std::enable_if_t<M == 3 && details::is_container<C, T>::value, int> = 0>
+  array_view(int e0, int e1, int e2, C &src) : array_view(extent_t(e0, e1, e2), src) {}
+  template <class C, int M = N, std::enable_if_t<M == 1 && details::is_container<C, T>::value, int> = 0>
+  explicit array_view(C &src) : array_view(extent_t((int)src.size()), src) {}
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> explicit array_view(int e0) : array_view(extent_t(e0)) {}
+  template <int Size, int M = N, std::enable_if_t<M == 1, int> = 0>
+  explicit array_view(T (&src)[Size]) : array_view(extent_t(Size), &src[0]) {}
+
+  array_view(array<U, N> &a);
+  template <class V = T, std::enable_if_t<std::is_const<V>::value, int> = 0> array_view(const array<U, N> &a);
+  template <class V, std::enable_if_t<std::is_same<const V, T>::value && !std::is_same<V, T>::value, int> = 0>
+  array_view(const array_view<V, N> &o) : extent(o.extent) { copy_fields(o); retain(); }
+
+#ifdef __NFCXX_SYCL_DEVICE__
+  // trivial on the device, where a kernel passes views by value
+  array_view(const array_view &) = default;
+  array_view &operator=(const array_view &) = default;
+  ~array_view() = default;
+#else
+  array_view(const array_view &o) : extent(o.extent) { copy_fields(o); retain(); }
+  array_view &operator=(const array_view &o) {
+    if (this != &o) {
+      details::source *old = src_;
+      extent = o.extent;
+      copy_fields(o);
+      retain();
+      details::release(old);
+    }
+    return *this;
+  }
+  ~array_view() { details::release(src_); }
+#endif
+
+  extent_t get_extent() const { return extent; }
+
+  T &operator[](const index_t &i) const { return at(linear(i)); }
+  T &operator()(const index_t &i) const { return at(linear(i)); }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> T &operator()(int i0, int i1) const { return at(linear(index_t(i0, i1))); }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> T &operator()(int i0, int i1, int i2) const {
+    return at(linear(index_t(i0, i1, i2)));
+  }
+  // v[i]: the element at rank 1, else the view of one row
+  decltype(auto) operator[](int i) const {
+    if constexpr (N == 1) {
+      return at(i * stride_[0]);
+    } else {
+      array_view<T, N - 1> r{details::tag()};
+      r.src_ = src_; r.dev_ = dev_; r.host_ = host_; r.base_ = base_ + i * stride_[0];
+      for (int d = 1; d < N; d++) { r.extent[d - 1] = extent[d]; r.stride_[d - 1] = stride_[d]; }
+      r.retain();
+      return r;
+    }
+  }
+  decltype(auto) operator()(int i) const { return (*this)[i]; }
+
+  array_view section(const index_t &origin, const extent_t &e) const {
+#ifndef __NFCXX_SYCL_DEVICE__
+    for (int d = 0; d < N; d++)
+      if (origin[d] < 0 || e[d] < 0 || origin[d] + e[d] > extent[d]) fail("amp: a section outside the array_view");
+#endif
+    array_view r(*this);
+    r.base_ += linear(origin);
+    r.extent = e;
+    return r;
+  }
+  array_view section(const index_t &origin) const {
+    extent_t e = extent;
+    for (int d = 0; d < N; d++) e[d] -= origin[d];
+    return section(origin, e);
+  }
+  array_view section(const extent_t &e) const { return section(index_t(), e); }
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> array_view section(int i0, int e0) const {
+    return section(index_t(i0), extent_t(e0));
+  }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> array_view section(int i0, int i1, int e0, int e1) const {
+    return section(index_t(i0, i1), extent_t(e0, e1));
+  }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0>
+  array_view section(int i0, int i1, int i2, int e0, int e1, int e2) const {
+    return section(index_t(i0, i1, i2), extent_t(e0, e1, e2));
+  }
+  template <int K> array_view<T, K> view_as(const ::Concurrency::extent<K> &e) const {
+    static_assert(N == 1, "view_as needs a view of rank 1");
+#ifndef __NFCXX_SYCL_DEVICE__
+    if (e.size() > extent.size()) fail("amp: view_as needs more elements than the view has");
+#endif
+    array_view<T, K> r{details::tag()};
+    r.src_ = src_; r.dev_ = dev_; r.host_ = host_; r.base_ = base_; r.extent = e;
+    int s = 1;
+    for (int d = K - 1; d >= 0; d--) { r.stride_[d] = s; s *= e[d]; }
+    r.retain();
+    return r;
+  }
+
+  T *data() const {
+    static_assert(N == 1, "data() needs a view of rank 1");
+    return &at(0);
+  }
+
+  // host only; the device pass compiles the program's host code too, so these are declared there with empty bodies
+  void synchronize(access_type type = access_type_read) const {
+#ifndef __NFCXX_SYCL_DEVICE__
+    details::host_access(src_, !std::is_const<T>::value && type != access_type_read);
+#endif
+  }
+  completion_future synchronize_async(access_type type = access_type_read) const { synchronize(type); return {}; }
+  void synchronize_to(const accelerator_view &, access_type type = access_type_read) const { synchronize(type); }
+  // the program changed the data source itself
+  void refresh() const {
+#ifndef __NFCXX_SYCL_DEVICE__
+    std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+    src_->host_valid = true;
+    src_->dev_valid = false;
+#endif
+  }
+  // the kernel will overwrite it all: no upload. Only for the whole source; a part of it is left as it is.
+  void discard_data() const {
+    static_assert(!std::is_const<T>::value, "an array_view<const T> has no discard_data");
+#ifndef __NFCXX_SYCL_DEVICE__
+    std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+    if (base_ == 0 && extent.size() * sizeof(T) == src_->bytes && contiguous()) {
+      src_->dev_valid = true;
+      src_->host_valid = true;
+    }
+#endif
+  }
+
+ private:
+  explicit array_view(details::tag) {}
+
+  T *dev_ = nullptr;  // USM, found by a launch when it scans the closure
+  T *host_ = nullptr;
+  details::source *src_ = nullptr;
+  int base_ = 0;       // of element (0, ..., 0) in the source, in elements
+  int stride_[N] = {};
+
+  static void fail(const char *what) {
+#ifndef __NFCXX_SYCL_DEVICE__
+    throw runtime_exception(what);
+#else
+    (void)what;
+#endif
+  }
+  void init(U *host) {
+#ifndef __NFCXX_SYCL_DEVICE__
+    for (int d = 0; d < N; d++)
+      if (extent[d] <= 0) fail("amp: an extent that is not positive");
+    int s = 1;
+    for (int d = N - 1; d >= 0; d--) { stride_[d] = s; s *= extent[d]; }
+    size_t base = 0;
+    const size_t bytes = (size_t)extent.size() * sizeof(T);
+    if (host) {
+      src_ = details::attach(host, bytes, base);
+    } else {
+      std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+      src_ = details::new_source(nullptr, bytes);
+      src_->refs++;
+    }
+    if (base % sizeof(T)) fail("amp: an array_view not aligned with the data of another one");
+    base_ = (int)(base / sizeof(T));
+    dev_ = reinterpret_cast<U *>(src_->dev);
+    host_ = reinterpret_cast<U *>(src_->host);
+#else
+    (void)host;
+#endif
+  }
+  void copy_fields(const array_view &o) { dev_ = o.dev_; host_ = o.host_; src_ = o.src_; base_ = o.base_; for (int d = 0; d < N; d++) stride_[d] = o.stride_[d]; }
+  template <class V> void copy_fields(const array_view<V, N> &o) {
+    dev_ = o.dev_; host_ = o.host_; src_ = o.src_; base_ = o.base_;
+    for (int d = 0; d < N; d++) stride_[d] = o.stride_[d];
+  }
+  void retain() const {
+#ifndef __NFCXX_SYCL_DEVICE__
+    details::retain(src_);
+#endif
+  }
+  int linear(const index_t &i) const {
+    int o = 0;
+    for (int d = 0; d < N; d++) o += i[d] * stride_[d];
+    return o;
+  }
+  bool contiguous() const {
+    int s = 1;
+    for (int d = N - 1; d >= 0; d--) { if (stride_[d] != s) return false; s *= extent[d]; }
+    return true;
+  }
+  T &at(int off) const {
+#ifdef __NFCXX_SYCL_DEVICE__
+    return dev_[base_ + off];
+#else
+    if (details::in_kernel()) return dev_[base_ + off];
+    details::host_access(src_, !std::is_const<T>::value);
+    return host_[base_ + off];
+#endif
+  }
+};
+
+// ------------------------------------------------------------------------------------------------ array
+
+template <class T, int N> class array {
+  typedef ::Concurrency::extent<N> extent_t;
+  typedef ::Concurrency::index<N> index_t;
+  template <class, int> friend class array_view;
+
+ public:
+  static const int rank = N;
+  typedef T value_type;
+  extent_t extent;
+
+  explicit array(const extent_t &e) : extent(e), view_(e) { track(); }
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> explicit array(int e0) : array(extent_t(e0)) {}
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> array(int e0, int e1) : array(extent_t(e0, e1)) {}
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> array(int e0, int e1, int e2) : array(extent_t(e0, e1, e2)) {}
+  template <class It, class = typename std::iterator_traits<It>::iterator_category> array(const extent_t &e, It first) : array(e) {
+    It it = first;
+    for (size_t k = 0; k < (size_t)e.size(); k++, ++it) view_.host_[k] = *it;
+  }
+  template <class It, class = typename std::iterator_traits<It>::iterator_category> array(const extent_t &e, It first, It last) : array(e) {
+    size_t k = 0;
+    for (It it = first; it != last && k < (size_t)e.size(); ++it, ++k) view_.host_[k] = *it;
+  }
+  template <class It, int M = N, std::enable_if_t<M == 1, int> = 0, class = typename std::iterator_traits<It>::iterator_category>
+  array(int e0, It first) : array(extent_t(e0), first) {}
+  template <class It, int M = N, std::enable_if_t<M == 1, int> = 0, class = typename std::iterator_traits<It>::iterator_category>
+  array(int e0, It first, It last) : array(extent_t(e0), first, last) {}
+  template <class It, int M = N, std::enable_if_t<M == 2, int> = 0, class = typename std::iterator_traits<It>::iterator_category>
+  array(int e0, int e1, It first) : array(extent_t(e0, e1), first) {}
+  explicit array(const array_view<const T, N> &src) : array(src.extent) { fill_from(src); }
+  array(const array &o) : array(o.extent) { fill_from(array_view<const T, N>(o)); }
+  array &operator=(const array &o) {
+    if (this != &o) fill_from(array_view<const T, N>(o));
+    return *this;
+  }
+#ifndef __NFCXX_SYCL_DEVICE__
+  ~array() {
+    details::runtime &r = details::rt();
+    std::lock_guard<std::recursive_mutex> lock(r.mutex);
+    for (size_t k = 0; k < r.arrays.size(); k++)
+      if (r.arrays[k].first == reinterpret_cast<const char *>(this)) { r.arrays.erase(r.arrays.begin() + k); break; }
+  }
+#endif
+
+  extent_t get_extent() const { return extent; }
+  T &operator[](const index_t &i) { return view_[i]; }
+  const T &operator[](const index_t &i) const { return view_[i]; }
+  T &operator()(const index_t &i) { return view_[i]; }
+  const T &operator()(const index_t &i) const { return view_[i]; }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> T &operator()(int i0, int i1) { return view_(i0, i1); }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> T &operator()(int i0, int i1, int i2) { return view_(i0, i1, i2); }
+  decltype(auto) operator[](int i) { return view_[i]; }
+  decltype(auto) operator()(int i) { return view_[i]; }
+  array_view<T, N> section(const index_t &origin, const extent_t &e) { return view_.section(origin, e); }
+  array_view<T, N> section(const extent_t &e) { return view_.section(e); }
+  template <int K> array_view<T, K> view_as(const ::Concurrency::extent<K> &e) { return view_.view_as(e); }
+  T *data() { return view_.data(); }
+  const T *data() const { return view_.data(); }
+  operator std::vector<T>() const {
+    std::vector<T> r(extent.size());
+    for (size_t k = 0; k < r.size(); k++) r[k] = view_.at((int)k);
+    return r;
+  }
+
+ private:
+  array_view<T, N> view_;
+  void track() {
+#ifndef __NFCXX_SYCL_DEVICE__
+    std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+    details::rt().arrays.push_back({reinterpret_cast<const char *>(this), sizeof(*this)});
+#endif
+  }
+  template <class V> void fill_from(const array_view<V, N> &src);
+};
+
+template <class T, int N> array_view<T, N>::array_view(array<U, N> &a) : extent(a.extent) { copy_fields(a.view_); retain(); }
+template <class T, int N>
+template <class V, std::enable_if_t<std::is_const<V>::value, int>>
+array_view<T, N>::array_view(const array<U, N> &a) : extent(a.extent) { copy_fields(a.view_); retain(); }
+
+// ------------------------------------------------------------------------------------------------ copy
+
+namespace details {
+// calls f(index) for every element of e in row-major order
+template <int N, class F> void for_each_index(const ::Concurrency::extent<N> &e, const F &f) {
+  ::Concurrency::index<N> i;
+  for (unsigned k = 0, n = e.size(); k < n; k++) {
+    f(i);
+    for (int d = N - 1; d >= 0 && ++i[d] == e[d]; d--) i[d] = 0;
+  }
+}
+}  // namespace details
+
+template <class T, int N> template <class V> void array<T, N>::fill_from(const array_view<V, N> &src) {
+  details::for_each_index(extent, [&](const index_t &i) { view_[i] = src[i]; });
+}
+
+template <class S, class D, int N> void copy(const array_view<S, N> &src, const array_view<D, N> &dest) {
+  if (src.extent != dest.extent) throw runtime_exception("amp: copy between different extents");
+  details::for_each_index(src.extent, [&](const index<N> &i) { dest[i] = src[i]; });
+}
+template <class S, int N, class OutIt> void copy(const array_view<S, N> &src, OutIt dest) {
+  details::for_each_index(src.extent, [&](const index<N> &i) { *dest = src[i]; ++dest; });
+}
+template <class InIt, class D, int N> void copy(InIt first, const array_view<D, N> &dest) {
+  details::for_each_index(dest.extent, [&](const index<N> &i) { dest[i] = *first; ++first; });
+}
+template <class InIt, class D, int N> void copy(InIt first, InIt, const array_view<D, N> &dest) { copy(first, dest); }
+template <class T, int N, class OutIt> void copy(const array<T, N> &src, OutIt dest) { copy(array_view<const T, N>(src), dest); }
+template <class InIt, class T, int N> void copy(InIt first, array<T, N> &dest) { copy(first, array_view<T, N>(dest)); }
+template <class InIt, class T, int N> void copy(InIt first, InIt, array<T, N> &dest) { copy(first, array_view<T, N>(dest)); }
+template <class T, int N> void copy(const array<T, N> &src, array<T, N> &dest) { dest = src; }
+template <class S, class T, int N> void copy(const array_view<S, N> &src, array<T, N> &dest) { copy(src, array_view<T, N>(dest)); }
+template <class T, class D, int N> void copy(const array<T, N> &src, const array_view<D, N> &dest) {
+  copy(array_view<const T, N>(src), dest);
+}
+
+// ------------------------------------------------------------------------------------------------ parallel_for_each
+
+namespace details {
+// The SYCL kernel. A SYCL item is row-major like an AMP index; ranks above 3 run over a flat range.
+template <int N, class F> struct kernel {
+  ::Concurrency::extent<N> e;
+  F f;
+  void call(const ::Concurrency::index<N> &i) const {
+#ifndef __NFCXX_SYCL_DEVICE__
+    in_kernel() = true;
+#endif
+    f(i);
+#ifndef __NFCXX_SYCL_DEVICE__
+    in_kernel() = false;
+#endif
+  }
+  template <class Item> void operator()(Item it) const {
+    ::Concurrency::index<N> i;
+    if constexpr (N <= 3) {
+      for (int d = 0; d < N; d++) i[d] = (int)it.get_id(d);
+    } else {
+      unsigned lin = (unsigned)it.get_id(0);
+      for (int d = N - 1; d >= 0; d--) { i[d] = (int)(lin % (unsigned)e[d]); lin /= (unsigned)e[d]; }
+    }
+    call(i);
+  }
+};
+}  // namespace details
+
+template <int N, class F> void parallel_for_each(const extent<N> &e, const F &f) {
+  for (int d = 0; d < N; d++)
+    if (e[d] <= 0) throw invalid_compute_domain("amp: parallel_for_each over an extent that is not positive");
+  details::kernel<N, F> k{e, f};
+#ifndef __NFCXX_SYCL_DEVICE__
+  std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
+  details::prepare_launch(&k, sizeof(k));
+  sycl::queue &q = details::rt().queue;
+#else
+  sycl::queue q;
+#endif
+  if constexpr (N == 1) q.parallel_for(sycl::range<1>(e[0]), k).wait();
+  else if constexpr (N == 2) q.parallel_for(sycl::range<2>(e[0], e[1]), k).wait();
+  else if constexpr (N == 3) q.parallel_for(sycl::range<3>(e[0], e[1], e[2]), k).wait();
+  else q.parallel_for(sycl::range<1>(e.size()), k).wait();
+}
+template <int N, class F> void parallel_for_each(const accelerator_view &, const extent<N> &e, const F &f) {
+  parallel_for_each(e, f);
+}
+
+// ------------------------------------------------------------------------------------------------ atomics
+
+#define NFCXX_AMP_ATOMIC(T)                                                                                      \
+  inline T atomic_fetch_add(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_add(v); }                          \
+  inline T atomic_fetch_sub(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_sub(v); }                          \
+  inline T atomic_fetch_max(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_max(v); }                          \
+  inline T atomic_fetch_min(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_min(v); }                          \
+  inline T atomic_fetch_and(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_and(v); }                          \
+  inline T atomic_fetch_or(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_or(v); }                            \
+  inline T atomic_fetch_xor(T *p, T v) { return sycl::atomic_ref<T>(*p).fetch_xor(v); }                          \
+  inline T atomic_fetch_inc(T *p) { return sycl::atomic_ref<T>(*p).fetch_add(1); }                               \
+  inline T atomic_fetch_dec(T *p) { return sycl::atomic_ref<T>(*p).fetch_sub(1); }                               \
+  inline T atomic_exchange(T *p, T v) { return sycl::atomic_ref<T>(*p).exchange(v); }                            \
+  inline bool atomic_compare_exchange(T *p, T *expected, T desired) {                                            \
+    return sycl::atomic_ref<T>(*p).compare_exchange_strong(*expected, desired);                                  \
+  }
+NFCXX_AMP_ATOMIC(int)
+NFCXX_AMP_ATOMIC(unsigned)
+#undef NFCXX_AMP_ATOMIC
+inline float atomic_exchange(float *p, float v) { return sycl::atomic_ref<float>(*p).exchange(v); }
+
+// ------------------------------------------------------------------------------------------------ math
+
+// the float functions of <amp_math.h>; both namespaces give the same results here
+#define NFCXX_AMP_MATH1(n) inline float n(float x) { return sycl::n(x); } inline float n##f(float x) { return sycl::n(x); }
+#define NFCXX_AMP_MATH2(n) \
+  inline float n(float x, float y) { return sycl::n(x, y); } inline float n##f(float x, float y) { return sycl::n(x, y); }
+#define NFCXX_AMP_MATH                                                                                       \
+  NFCXX_AMP_MATH1(sqrt) NFCXX_AMP_MATH1(rsqrt) NFCXX_AMP_MATH1(exp) NFCXX_AMP_MATH1(exp2)                   \
+  NFCXX_AMP_MATH1(log) NFCXX_AMP_MATH1(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
+  NFCXX_AMP_MATH1(tan) NFCXX_AMP_MATH1(asin) NFCXX_AMP_MATH1(acos) NFCXX_AMP_MATH1(atan)                    \
+  NFCXX_AMP_MATH1(sinh) NFCXX_AMP_MATH1(cosh) NFCXX_AMP_MATH1(tanh) NFCXX_AMP_MATH1(fabs)                   \
+  NFCXX_AMP_MATH1(floor) NFCXX_AMP_MATH1(ceil) NFCXX_AMP_MATH1(round) NFCXX_AMP_MATH1(trunc)                \
+  NFCXX_AMP_MATH2(pow) NFCXX_AMP_MATH2(atan2) NFCXX_AMP_MATH2(fmod) NFCXX_AMP_MATH2(fmin)                   \
+  NFCXX_AMP_MATH2(fmax)
+namespace fast_math { NFCXX_AMP_MATH }
+namespace precise_math { NFCXX_AMP_MATH }
+#undef NFCXX_AMP_MATH
+#undef NFCXX_AMP_MATH1
+#undef NFCXX_AMP_MATH2
+
+}  // namespace Concurrency
+
+namespace concurrency = Concurrency;
+
+#endif

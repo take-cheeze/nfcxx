@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Build a SYCL program (lib/sycl, docs/notes/sycl-webgpu.md) for the host CPU or for WebGPU.
 #
-#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero|shokado] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
+#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero|shokado] [--amp] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
 #                         [-L dir] [-l lib] [-Wl,...] [-rpath dir] prog.cpp -o prog
 #
 # WebGPU (the default): a device pass compiles prog.cpp with -D__NFCXX_SYCL_DEVICE__ through the Path B front end
@@ -131,6 +131,7 @@ while (a = args.shift)
       usage_exit "sycl-build: --backend must be webgpu, vulkan, opencl, level-zero or shokado"
     end
   when "--keep-ir" then keep = 1
+  when "--amp" then opts << "-I#{File.join(ROOT, 'lib/amp/include')}"   # C++ AMP's <amp.h> (docs/notes/amp.md)
   when "--ndebug"
     ndebug = "-DNDEBUG"
     emitopts << "--no-checks"
