@@ -354,6 +354,14 @@ if diff "$tmp/helpers.want" "$tmp/helpers.got"; then ok "helpers_bad.cpp: each e
 if $nfcxx -std=c++20 -fborrowck -c "$cases/helpers_partly.cpp" -o "$tmp/helpers.o" 2>"$tmp/err" && grep -q 'partly checked: 2 of ' "$tmp/err"
 then ok "helpers_partly.cpp: the callers stay partly checked"; else bad "helpers_partly.cpp"; cat "$tmp/err"; fi
 
+# The passes over a function (without loops, with nested ones, with a handler in one): each error at its line, in the order of the function.
+if $nfcxx -std=c++20 -fborrowck "$cases/passes_ok.cpp" -o "$tmp/passes" 2>"$tmp/err" && ! [ -s "$tmp/err" ] && "$tmp/passes"
+then ok "passes_ok.cpp: checked whole, nothing reported"; else bad "passes_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -std=c++20 -fborrowck -c "$cases/passes_bad.cpp" -o "$tmp/passes.o" 2>"$tmp/err"; then bad "passes_bad.cpp was built"; fi
+grep -E '^_Z[^ ]*: [a-z-]+: ' "$tmp/err" | sed -E 's/^(_Z[^:]*): ([a-z-]+): .*:([0-9]+)$/\1 \2 \3/' >"$tmp/passes.got"
+sed -n 's,^// ERROR: ,,p' "$cases/passes_bad.cpp" >"$tmp/passes.want"
+if diff "$tmp/passes.want" "$tmp/passes.got"; then ok "passes_bad.cpp: each error is reported at its place"; else bad "passes_bad.cpp: other errors than the listed"; fi
+
 if $nfcxx -std=c++20 -fborrowck -c "$cases/own_library_functions.cpp" -o "$tmp/own.o" 2>"$tmp/err"
 then ok "own_library_functions.cpp: no error against a contract of the library"; else bad "own_library_functions.cpp"; cat "$tmp/err"; fi
 

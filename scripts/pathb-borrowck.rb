@@ -10018,6 +10018,7 @@ class LocalLifetime
 
   def forget_watched
     watch_block
+    @vague = nil
     @left_outside = {}
   end
 
@@ -10030,7 +10031,12 @@ class LocalLifetime
   def watched_solve(watch)
     @report = true
     @while_active = watch.active
-    incoming = solve(false, watch)
+    begin
+      incoming = solve(false, watch)
+    rescue BorrowRefused, BadIR
+      forget_watched
+      raise
+    end
     @report = false
     @while_active = @record_uses = @record_defs = nil
     watch_block
@@ -10062,7 +10068,9 @@ class LocalLifetime
 
   def run
     return if @entry.nil?
-    watch = @infer_loan_ends && !@deep_borrows && !@track_syms && !loops? ? WatchedBlocks.new : nil
+    vague = @vague
+    # (@approximate goes from one statement to the next in the order of the pass; Rust's IR has it.)
+    watch = @infer_loan_ends && !@deep_borrows && !@layouts.rust && !@track_syms && !loops? ? WatchedBlocks.new : nil
     if watch
       incoming = watched_solve(watch)
       # (A pointer of an element loan that moved past its element concerns the blocks before it too.)
@@ -10072,12 +10080,16 @@ class LocalLifetime
       incoming = solve
     end
     # Each round lists at least one more parent of a reborrow, and there are only so many (adopt_found_parents).
-    incoming = solve while adopt_found_parents
+    while adopt_found_parents
+      # (what was seen under the shorter lists is not what a statement does now)
+      forget_watched if watch
+      watch = nil
+      incoming = solve
+    end
     if @infer_loan_ends
       # A loan that ends only takes conflicts away. So where nothing is reported while every loan lasts (most functions), nothing is
       # when they end, and the second solution is not needed.
       kept = watch ? 0 : @errors.length
-      vague = @vague
       @report = true
       @while_active = watch ? watch.active : []
       infer_needed_loans(incoming, kept, watch)
