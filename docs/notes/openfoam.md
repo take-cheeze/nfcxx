@@ -1,6 +1,7 @@
 # OpenFOAM: CPU build and accelerator offload (handoff to a GPU machine)
 
-State on 2026-12-27, x86-64 Linux, OpenFOAM v2612 (`48d196c29aabdc989c23834c09a55e83f632d7f5`), **no GPU**. No test
+State on 2026-12-27, x86-64 Linux, OpenFOAM v2612 (`48d196c29aabdc989c23834c09a55e83f632d7f5`), written with **no GPU**; see
+"Results on a GPU machine" below. No test
 script or CI job covers OpenFOAM; what is below was run by hand.
 
 ## Where it stands
@@ -83,6 +84,20 @@ first time: watch the first two, and expect the third to fail. `./ldu_vk N` take
 ```
 tools/openfoam/build.sh                   # fetches v2612 into build/openfoam; about 12 minutes on 4 cores
 ```
+
+## Results on a GPU machine
+
+2026-12-27, RTX 5050 (driver 620.70, `Addressing Mode: HMM`), x86-64 Linux.
+
+- **Kernels reach host memory.** `hmm_probe.cu`, built by nfcxx and by nvcc: `pageableMemoryAccess=1`, `heap: ok`, `stack: ok`,
+  exit 0. OpenFOAM's reference members need no rewrite on such a machine.
+- **Solver prototype.** `ldu_cg.cpp` on the CPU and on Vulkan (the RTX): both `iters 189 true residual 9.166e-11`; max rel diff
+  2.63e-16 and 2.69e-16. With `-D REFS` the Vulkan run faults on the device (`Xid 13`, MMU fault), as expected.
+- **Time, 64^3 cells** (one run each, cause not looked into): CPU 0.66 s, Vulkan on the RTX 21 s.
+- **The CUDA path cannot take the shape a `par_unseq` layer needs yet.** A kernel template over the functor, launched from a
+  function template, builds with nvcc and runs; nfcxx refuses it (exit 3): the rewriter deduces the instance from the source
+  text. It does not take `Axpy{...}` as an argument, nor find the declaration `Axpy ax{...};`, and a lambda's type has no name to
+  find. So the layer needs the device pass to discover the instances (the plan above), not more deduction rules.
 
 ## Next steps
 
