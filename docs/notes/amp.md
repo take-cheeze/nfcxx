@@ -34,6 +34,20 @@ the tiles do not divide the extent.
   the emitter places a kernel's `thread_local` variables in Workgroup memory (`wgs_layout`), with atomics routed there.
   As in AMP it takes no initializer, and its contents at the start of a tile are unspecified.
 
+## restrict
+
+With nfcxx (`--amp` passes `-fcppamp`, the front end's `--cppamp`) `restrict(cpu)`, `restrict(amp)` and
+`restrict(cpu, amp)` are part of the language; no specifier means `cpu`. Another compiler gets an empty macro.
+
+- Functions with the same signature and disjoint restrictions overload, and a call takes the one that runs where the
+  caller does. Overlapping ones (`amp` and `cpu, amp`) are an error.
+- A function may only be called from code whose targets it covers: `cpu` code cannot call an `amp` function, an `amp`
+  function cannot call an unannotated one, and a `cpu, amp` function can only call `cpu, amp` ones.
+- A lambda without a specifier takes the one of the function around it.
+- Not held to this: calls made in system headers (`<amp.h>` calling the kernel), calls of functions declared there, and
+  of compiler-generated and defaulted members.
+- A `restrict(amp)` function is mangled with the abi tag `amp`.
+
 ## Data model
 
 A data source (the memory under `array_view`s, or what an `array` owns) has a shadow in USM shared memory, which kernels
@@ -48,8 +62,10 @@ use. Host code uses the program's memory.
 
 ## Differences and limits
 
-- `restrict(...)` is a macro that drops its arguments. There is no overloading on `cpu` and `amp`, and the `amp`
-  restrictions are not checked: what the device emitter refuses is what fails.
+- The rules of what an `amp` function may do (no recursion, `char`, `short`, virtual calls, exceptions, function
+  pointers, ...) are not checked: what the device emitter refuses is what fails.
+- A `cpu, amp` function cannot call a function overloaded into separate `cpu` and `amp` versions.
+- Function pointer and member pointer types do not print their restriction.
 - A kernel cannot capture an `array` by reference on a GPU (SYCL has no reference captures); the launch throws. Capture an
   `array_view` of it.
 - `index` is also a POSIX function. `<amp.h>` hides it only when it comes before any header that includes `<strings.h>`
@@ -60,5 +76,5 @@ use. Host code uses the program's memory.
 
 ## Next
 
-1. `restrict` in the EDG front end: overloading and checks, which also allows fixing the `index` clash properly.
+1. The body rules of `restrict(amp)`.
 2. Textures and short vectors, then the shaders of [shampoo](https://github.com/wx257osn2/shampoo) offscreen.

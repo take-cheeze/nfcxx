@@ -29,7 +29,13 @@
 #include <type_traits>
 #include <vector>
 
+// nfcxx's front end knows restrict(...) (-fcppamp, which --amp passes); other compilers drop it
+#ifndef __NFCXX_CPPAMP__
 #define restrict(...)
+#endif
+#ifdef __GNUC__
+#pragma GCC system_header  // calls from here are not held to the caller's restriction
+#endif
 // one object per tile: the tiles run one after another on the CPU, and the SPIR-V emitter puts a kernel's thread_local
 // variables in the work-group's memory
 #define tile_static static thread_local

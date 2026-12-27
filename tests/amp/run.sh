@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# C++ AMP tests (lib/amp/include/amp.h, docs/notes/amp.md). Each program prints "NAME ok".
+# C++ AMP tests (lib/amp/include/amp.h, docs/notes/amp.md). Each program prints "NAME ok". restrict(...) is checked by
+# nfcxx only: the restrict test and the rejected programs need it.
 #   host path    scripts/sycl-build.rb --amp --cpu with g++, and with nfcxx when it is built.
 #   Vulkan path  --backend=vulkan with nfcxx (lavapipe will do). Skips when nfcxx, spirv-val, the loader or a device is
 #                missing.
@@ -10,6 +11,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 fail=0
 tests=(saxpy views array_atomics tiles)
+nfcxx_tests=(restrict)
 have_nfcxx=0
 [ -x "$root/build/edg/bin/eccp" ] && have_nfcxx=1
 
@@ -34,8 +36,29 @@ for t in "${tests[@]}"; do
   [ $have_nfcxx = 1 ] && run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx" -DAMP_CPU
 done
 
+# refused NAME MESSAGE SOURCE: the program must not build, and the compiler must say MESSAGE
+refused() {
+  printf '#include <amp.h>\nusing namespace concurrency;\n%s\n' "$3" > "$out/$1.cpp"
+  if "$root/scripts/sycl-build.rb" --amp --cpu --cxx="$root/nfcxx" "$out/$1.cpp" -o "$out/$1.bin" > "$out/$1.log" 2>&1; then
+    echo "refused    $1: FAIL (it built)"; fail=1
+  elif grep -q "$2" "$out/$1.log"; then
+    echo "refused    $1: ok"
+  else
+    echo "refused    $1: FAIL (another error)"; grep -v prelinker "$out/$1.log" | head -5; fail=1
+  fi
+}
+
+if [ $have_nfcxx = 1 ]; then
+  for t in "${nfcxx_tests[@]}"; do
+    run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx"
+  done
+  refused kernel_calls_cpu "cannot be called" 'void c() {} int main() { extent<1> e(1); parallel_for_each(e, [](index<1>) restrict(amp) { c(); }); }'
+  refused cpu_calls_amp "cannot be called" 'void a() restrict(amp) {} int main() { a(); }'
+  refused overlap "nothing in common" 'void v() restrict(amp) {} void v() restrict(cpu, amp) {} int main() {}'
+fi
+
 if [ $have_nfcxx = 1 ] && command -v spirv-val >/dev/null && ldconfig -p 2>/dev/null | grep libvulkan >/dev/null; then
-  for t in "${tests[@]}"; do
+  for t in "${tests[@]}" "${nfcxx_tests[@]}"; do
     run "vulkan    " "$t" --backend=vulkan --cxx="$root/nfcxx" || break
   done
 else

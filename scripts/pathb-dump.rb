@@ -85,6 +85,7 @@ while i < args.size
   when "--freestanding" then hosted = "0"
   when "--eh-runtime" then eh_runtime = true
   when "--cuda" then user_opts << "--cuda"
+  when "--cppamp", "-fcppamp" then cxx_opts << "--cppamp"
   when /\A--target=/ then target = arg.delete_prefix("--target=")
   when "--target"
     i += 1
