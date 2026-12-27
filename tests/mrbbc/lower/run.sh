@@ -1461,6 +1461,41 @@ instx:Pt closed own
 TABLE
 fi
 
+# TYPE_FLOW and method_missing: one that an instance method of a class or module of the program declares leaves type flow on
+# (lower/type_flow_method_missing.rb runs such a program). A singleton's, a top-level one, one that every object would
+# answer and an alias of the name turn it off.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_mm == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want definition; do
+    cat > "$work/type_flow_mm.rb" <<RUBY
+$definition
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_mm.rite" "$work/type_flow_mm.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_mm.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_mm $label: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+module|instx:Pt|module F; def method_missing(n) = 1; end; class A; include F; end
+class|instx:Pt|class A; def method_missing(n) = 1; end
+singleton|none|class A; def self.method_missing(n) = 1; end
+singleton_class|none|class A; class << self; def method_missing(n) = 1; end; end
+top_level|none|def method_missing(n) = 1
+object|none|class Object; def method_missing(n) = 1; end
+included_in_object|none|module F; def method_missing(n) = 1; end; class Object; include F; end
+core_class|none|class Integer; def method_missing(n) = 1; end
+alias|none|class A; def go(n) = 1; alias method_missing go; end
+TABLE
+fi
+
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then

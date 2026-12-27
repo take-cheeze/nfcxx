@@ -1455,6 +1455,8 @@ std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
 // whole program. type_facts_raw reads them; on is false for a program they are not proved for.
 struct TypeFlow {
+  // METHOD_MISSING: each class whose instances may run the program's, with its ancestors (flow_mm_reach)
+  std::vector<std::pair<std::string, std::set<std::string>>> mm_classes;
   bool on = false;
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
   std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
