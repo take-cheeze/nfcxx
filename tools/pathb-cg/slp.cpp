@@ -453,6 +453,16 @@ struct Slp {
     }
   }
   bool run() {
+    bool has_pair = false;
+    for (int32_t b : f.order) {
+      if (f.blk[b].cold || f.blk[b].wide) continue;
+      int nst = 0;
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Store && i.cls < X && (i.size == 4 || i.size == 8) && (isfp(i.cls) ? i.size == (i.cls == S ? 4 : 8) : true))
+          if (++nst >= 2) { has_pair = true; break; }
+      if (has_pair) break;
+    }
+    if (!has_pair) return false;
     count_uses(f);
     bool any = false;
     const std::vector<int32_t> order = f.order;

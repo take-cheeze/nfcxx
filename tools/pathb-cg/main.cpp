@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <system_error>
 #include <thread>
@@ -87,11 +88,100 @@ int processors() {
 #endif
 }
 
+struct TopItem {
+  bool is_func = false;
+  std::string_view text;
+};
+
+// Fast top-level scanner: splits the IL into non-function items (type/data/dbgfile) and function byte slices.
+// Returns false on any unexpected top-level token so the caller falls back to the sequential parser.
+bool scan_items(std::string_view t, std::vector<TopItem> &out) {
+  const char *p = t.data(), *const e = p + t.size();
+  auto quoted = [&] {
+    for (p++; p < e && *p != '"'; p++)
+      if (*p == '\\') p++;
+    p = p < e ? p + 1 : e;
+  };
+  auto comment = [&] {
+    p = (const char *)memchr(p, '\n', (size_t)(e - p));
+    if (!p) p = e;
+  };
+  auto blanks = [&] {
+    for (; p < e; p++)
+      if (*p == '#') {
+        if (comment(), p == e) return;
+      } else if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+        return;
+  };
+  auto word = [&] {
+    const char *b = p;
+    while (p < e && (unsigned char)*p > ' ' && *p != '"' && *p != '(' && *p != '=' && *p != '{' && *p != ',') p++;
+    return std::string_view(b, (size_t)(p - b));
+  };
+  for (;;) {
+    blanks();
+    if (p >= e) return true;
+    const char *at = p;
+    bool is_func = false;
+    bool is_dbgfile = false;
+    for (;;) {
+      blanks();
+      if (p < e && *p == '"') {
+        quoted();
+        continue;
+      }
+      std::string_view w = word();
+      if (w == "function") {
+        is_func = true;
+        break;
+      } else if (w == "data" || w == "type") {
+        break;
+      } else if (w == "export" || w == "thread" || w == "common" || w == "section") {
+        continue;
+      } else if (w == "dbgfile") {
+        blanks();
+        if (p < e && *p == '"') quoted();
+        is_dbgfile = true;
+        break;
+      } else {
+        return false;
+      }
+    }
+    if (!is_dbgfile) {
+      int depth = 0;
+      bool saw_brace = false;
+      while (p < e) {
+        char c = *p;
+        if (c == '"') {
+          quoted();
+          continue;
+        }
+        if (c == '#') {
+          comment();
+          continue;
+        }
+        p++;
+        if (c == '{') {
+          depth++;
+          saw_brace = true;
+        } else if (c == '}') {
+          depth--;
+          if (saw_brace && depth <= 0) break;
+        }
+      }
+      if (!saw_brace || depth != 0) return false;
+    }
+    out.push_back({is_func, {at, (size_t)(p - at)}});
+  }
+}
+
 struct Job {
+  std::string_view text;
+  int dbg_file = 0;
+  int worker_id = 0;
   Fn fn;
   std::string name;
   const char *fn_pos = nullptr;
-  size_t work = 0;
   Pool pool;
   MFn mf;
   int label_base = 0;
@@ -104,22 +194,22 @@ struct Job {
 template <class F>
 void run_parallel(int threads, size_t n, F &&body) {
   std::atomic<size_t> next{0};
-  auto worker = [&]() {
-    Heap heap;
-    for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(k);
-  };
   int workers = (int)std::min<size_t>((size_t)threads, n);
   if (workers <= 1) {
-    for (size_t k = 0; k < n; k++) body(k);
+    for (size_t k = 0; k < n; k++) body(0, k);
     return;
   }
+  auto worker = [&](int wid) {
+    Heap heap;
+    for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(wid, k);
+  };
   std::vector<std::thread> ts;
   ts.reserve((size_t)(workers - 1));
   try {
-    while ((int)ts.size() < workers - 1) ts.emplace_back(worker);
+    for (int wid = 1; wid < workers; wid++) ts.emplace_back(worker, wid);
   } catch (const std::system_error &) {
   }
-  for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(k);
+  for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < n;) body(0, k);
   for (std::thread &t : ts) t.join();
 }
 
@@ -226,7 +316,13 @@ int main(int argc, char **argv) {
   std::string name;   // of a function that has been read
   constexpr size_t par_min_bytes = 64 << 10;
   if (threads == 0) threads = in.size() >= par_min_bytes ? std::min(processors(), 8) : 1;
-  const bool use_par = threads > 1 && in.size() >= par_min_bytes;
+  bool use_par = threads > 1 && in.size() >= par_min_bytes;
+  std::vector<TopItem> items;
+  if (use_par && !scan_items(in, items)) use_par = false;
+  size_t nfuncs = 0;
+  if (use_par)
+    for (const TopItem &it : items) nfuncs += it.is_func;
+  if (nfuncs < 4) use_par = false;
   try {
     if (!use_par) {
       for (Fn f; next_function(m, src, data, f);) {
@@ -244,43 +340,54 @@ int main(int argc, char **argv) {
         name.clear();
       }
     } else {
-      const bool needs_sym_mut = m.opt.csky || m.opt.mips || m.opt.words();
       std::vector<Job> jobs;
-      for (Fn f; next_function(m, src, data, f);) {
-        Job j;
-        j.name = f.name;
-        j.fn_pos = src.fn;
-        size_t w = 0;
-        for (const Blk &b : f.blk) w += b.ins.size() + 1;
-        j.work = w;
-        j.fn = std::move(f);
-        if (needs_sym_mut) {
-          name = j.name;
-          build_cfg(j.fn);
-          make_ssa(j.fn);
-          promote(j.fn, m.opt.ptr());
-          if (m.opt.csky || m.opt.mips) soften(m, j.fn);
-          if (m.opt.words()) split_longs(m, j.fn);
-          name.clear();
+      jobs.reserve(nfuncs);
+      for (const TopItem &it : items) {
+        if (it.is_func) {
+          Job j;
+          j.text = it.text;
+          j.dbg_file = src.file;
+          jobs.push_back(std::move(j));
+        } else {
+          Input piece;
+          piece.text = it.text;
+          piece.file = src.file;
+          piece.files = std::move(src.files);
+          Fn unused;
+          next_function(m, piece, data, unused);
+          src.file = piece.file;
+          src.files = std::move(piece.files);
         }
-        jobs.push_back(std::move(j));
       }
       const size_t n = jobs.size();
-      const int workers = n < 4 ? 1 : threads;
+      const int workers = (int)std::min<size_t>((size_t)threads, n);
+      std::vector<Module> wmods((size_t)workers);
+      for (Module &wm : wmods) {
+        wm.opt = m.opt;
+        wm.types = m.types;
+      }
       std::vector<size_t> order(n);
       std::iota(order.begin(), order.end(), 0);
-      if (workers > 1)
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return jobs[a].work > jobs[b].work; });
-      run_parallel(workers, n, [&](size_t idx) {
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return jobs[a].text.size() > jobs[b].text.size(); });
+      run_parallel(workers, n, [&](int wid, size_t idx) {
         Job &j = jobs[order[idx]];
+        j.worker_id = wid;
+        Module &wm = wmods[(size_t)wid];
+        Input slice;
+        slice.text = j.text;
+        slice.file = j.dbg_file;
+        std::string dummy_data;
         try {
-          if (!needs_sym_mut) {
-            build_cfg(j.fn);
-            make_ssa(j.fn);
-            promote(j.fn, m.opt.ptr());
-          }
-          optimize(m, j.fn);
-          j.mf = select(m, j.fn, j.pool);
+          if (!next_function(wm, slice, dummy_data, j.fn)) return;
+          j.name = j.fn.name;
+          j.fn_pos = slice.fn;
+          build_cfg(j.fn);
+          make_ssa(j.fn);
+          promote(j.fn, wm.opt.ptr());
+          if (wm.opt.csky || wm.opt.mips) soften(wm, j.fn);
+          if (wm.opt.words()) split_longs(wm, j.fn);
+          optimize(wm, j.fn);
+          j.mf = select(wm, j.fn, j.pool);
           allocate(j.mf);
         } catch (const Error &e) {
           j.failed = true;
@@ -307,11 +414,11 @@ int main(int argc, char **argv) {
         j.label_base = labels;
         labels += (int)j.mf.blk.size();
       }
-      run_parallel(workers, n, [&](size_t idx) {
+      run_parallel(workers, n, [&](int, size_t idx) {
         Job &j = jobs[order[idx]];
         int lbl = j.label_base;
         try {
-          emit(m, j.mf, j.code, lbl, j.refs);
+          emit(wmods[(size_t)j.worker_id], j.mf, j.code, lbl, j.refs);
         } catch (const Error &e) {
           j.failed = true;
           j.err = e;

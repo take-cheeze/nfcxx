@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -532,12 +533,31 @@ struct Pool {                    // float constants of the module: bits and size
     int64_t first;
     int second;
     int64_t high;
+    bool operator==(const Num &o) const { return first == o.first && second == o.second && high == o.high; }
+  };
+  struct Hash {
+    size_t operator()(const Num &n) const {
+      uint64_t h = (uint64_t)n.first ^ ((uint64_t)n.high * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(uint32_t)n.second * 0x517cc1b727220a95ull);
+      return (size_t)(h ^ (h >> 32));
+    }
   };
   std::vector<Num> v;
+  std::unordered_map<Num, int32_t, Hash> idx;
   int32_t get(int64_t bits, int size, int64_t high = 0) {
+    const Num key{bits, size, high};
+    if (v.size() >= 16) {
+      if (idx.empty()) {
+        idx.reserve(v.size() * 2);
+        for (size_t i = 0; i < v.size(); i++) idx.emplace(v[i], (int32_t)i);
+      }
+      auto [it, inserted] = idx.emplace(key, (int32_t)v.size());
+      if (!inserted) return it->second;
+      v.push_back(key);
+      return it->second;
+    }
     for (size_t i = 0; i < v.size(); i++)
-      if (v[i].first == bits && v[i].second == size && v[i].high == high) return (int32_t)i;
-    v.push_back({bits, size, high});
+      if (v[i] == key) return (int32_t)i;
+    v.push_back(key);
     return (int32_t)v.size() - 1;
   }
 };
