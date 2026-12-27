@@ -138,10 +138,11 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
+| frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect` |
 
-That is 161 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 53%, on 17 of its pixel
+That is 169 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 56%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last two rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
+`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last three rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `front.py`
@@ -307,7 +308,7 @@ An ONNX model has no files, no streams and no memory from frame to frame, so the
 
 The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
-Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `fps`, `untile`
+Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `fps`, `untile`, `select`, `interleave`
 (ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, more than one input, and formats that the models do not have.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
