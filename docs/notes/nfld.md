@@ -133,6 +133,23 @@ sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
 
+## Compressed debug sections
+
+`--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
+mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
+processors, in shards of 1 MiB, and what follows the loaded part is written again. `zstd` is taken and ignored.
+
+The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
+
+| | plain | zlib |
+|---|---|---|
+| nfld (native) | 0.13 s, 64.1 MB | 0.92 s, 25.3 MB |
+| mold 3.1 | 0.08 s, 63.5 MB | 0.13 s, 28.8 MB |
+| GNU ld | 0.41 s | 2.3 s, 21.8 MB |
+
+Nearly all of that time is the compressor's own loops. Their arithmetic is compiled with Float checks, because the type facts
+do not know that `String#getbyte` gives an Integer or nil; teaching them that would be the next thing to try.
+
 ## Speed
 
 On a 4-core cloud machine, the linker alone, best of several runs. The large program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9

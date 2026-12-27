@@ -537,7 +537,7 @@ module Nfld
   end
 
   class Options
-    attr_accessor :relax, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :relax, :compress_debug, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths,
@@ -553,6 +553,7 @@ module Nfld
       @undefined = []
       @relro = true
       @relax = true
+      @compress_debug = false
       @exec_stack = false
       @trace = false
       @static = false     # -static: no shared library may be linked
@@ -787,8 +788,10 @@ module Nfld
       when "-threads", "-no-threads" then o.jobs = a == "-threads" ? nil : 1
       when /\A-threads=(\d+)\z/, /\A-thread-count=(\d+)\z/ then o.jobs = $1.to_i
       when "-thread-count" then o.jobs = value.(a).to_i
-      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/,
-           /\A-compress-debug-sections/ then nil
+      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/ then nil
+      # (zstd is not written: the sections stay as they are)
+      when "-compress-debug-sections" then o.compress_debug = zlib?(value.(a))
+      when /\A-compress-debug-sections=(.*)/ then o.compress_debug = zlib?($1)
       when "-r", "-relocatable", "-i" then o.relocatable = true
       when "-check-sections" then o.check_sections = true
       when "-no-check-sections" then o.check_sections = false
@@ -825,6 +828,8 @@ module Nfld
   rescue SystemCallError
     1
   end
+
+  def self.zlib?(format) = format == "zlib" || format == "zlib-gabi"
 
   def self.hash_style(o, style)
     raise Unsupported, "--hash-style=#{style}: gnu, sysv or both" unless %w[gnu sysv both].include?(style)
@@ -2691,6 +2696,7 @@ module Nfld
       File.delete(@o.out) if File.file?(@o.out) # (/dev/null stays)
       File.binwrite(@o.out, "")
       write_file
+      compress_debug if @o.compress_debug
       File.chmod(0o755, @o.out) if File.file?(@o.out)
     rescue Error, SystemCallError
       File.delete(@o.out) if File.file?(@o.out)
@@ -3685,5 +3691,6 @@ end
 require_relative "nfld-script"
 require_relative "nfld-zstd"
 require_relative "nfld-riscv"
+require_relative "nfld-deflate"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__
