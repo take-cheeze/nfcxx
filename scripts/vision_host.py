@@ -9,6 +9,7 @@
 import argparse
 import copy
 import ctypes
+import functools
 import os
 import subprocess
 import sys
@@ -22,6 +23,20 @@ FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
 # host_image.rb refuses floats that may be infinite and a division by what may be 0, so there are no NaNs, and the sign of a zero
 # cannot reach a pixel. Said to gcc, fminf and fmaxf are one operation; as branches they keep it from making vectors
 FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fno-signed-zeros", "-ffinite-math-only"]
+
+
+# gcc takes no gathers for Intel's processors before Sapphire Rapids, whose microcode against Downfall made them slow. The loops that read computed places
+# (rotate, deband, nlmeans) are slower still one pixel at a time: `rotate` took 23 ms with single loads and 7 with gathers on such a processor
+GATHERS = "-mtune-ctrl=use_gather_2parts,use_gather_4parts,use_gather_8parts"
+
+
+@functools.lru_cache
+def gathers(cc):
+    """[GATHERS] where the compiler knows the option (gcc's, for x86)."""
+    if os.uname().machine != "x86_64":
+        return []
+    got = subprocess.run([cc, GATHERS, "-x", "c", "-", "-S", "-o", os.devnull], input="int x;", text=True, capture_output=True)
+    return [] if got.returncode or got.stderr else [GATHERS]
 
 
 def render(model):
@@ -41,7 +56,10 @@ def build(source, out, flags=None):
     flags = FLAGS if flags is None else flags
     if os.uname().machine not in ("x86_64", "i686"):
         flags = [f for f in flags if not f.startswith("-mprefer")]
-    subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", *flags, *FLOATS, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
+    cc = os.environ.get("CC", "cc")
+    if "-march=native" in flags:
+        flags = [*flags, *gathers(cc)]
+    subprocess.run([cc, "-std=gnu11", *flags, *FLOATS, "-shared", "-fPIC", "-x", "c", "-", "-o", out],
                    input=source, text=True, check=True)
 
 

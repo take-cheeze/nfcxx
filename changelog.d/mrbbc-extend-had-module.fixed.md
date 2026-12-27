@@ -1,0 +1,1 @@
+- mrbbc: `obj.extend(M)` changes nothing when the object's class already includes `M`. It put `M`'s methods before the class's own.

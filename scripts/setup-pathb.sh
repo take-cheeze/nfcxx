@@ -1162,6 +1162,21 @@ edit.call("interpret.c", [
 # Identifiers are kept in UTF-8, which is what gcc's symbols have: `größe` was gr_u00f6_u00dfe, and 15 long in a mangled name
 edit.call("host_envir.h", [
   ["#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS FALSE\n", "#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS TRUE\n", 1]])
+# __builtin_huge_val, nan, nans and inf of _Float16, bfloat16, _Float32, _Float32x, _Float64 and _Float128 (<limits>) are folded as those of
+# float and double are: a call was left, of a function that no library has, and it was no constant expression
+edit.call("folding.c", [
+  ["      case bfk_huge_vall:\n", "      case bfk_huge_vall:\n      case bfk_huge_valf16:\n      case bfk_huge_valf32:\n      case bfk_huge_valf32x:\n      case bfk_huge_valf64:\n      case bfk_huge_valf128:\n", 2],
+  ["      case bfk_nansl:\n", "      case bfk_nansl:\n      case bfk_nansf16:\n      case bfk_nansf16b:\n      case bfk_nansf32:\n      case bfk_nansf32x:\n      case bfk_nansf64:\n      case bfk_nansf128:\n", 2],
+  ["      case bfk_nanl:\n", "      case bfk_nanl:\n      case bfk_nanf16:\n      case bfk_nanf32:\n      case bfk_nanf32x:\n      case bfk_nanf64:\n      case bfk_nanf128:\n", 2],
+  ["      case bfk_infl:\n", "      case bfk_infl:\n      case bfk_inff16:\n      case bfk_inff32:\n      case bfk_inff32x:\n      case bfk_inff64:\n      case bfk_inff128:\n", 2],
+  ["                kind == (a_builtin_function_kind)bfk_nansl) {\n",
+   "                kind == (a_builtin_function_kind)bfk_nansl ||\n                kind == (a_builtin_function_kind)bfk_nansf16 ||\n                kind == (a_builtin_function_kind)bfk_nansf16b ||\n                kind == (a_builtin_function_kind)bfk_nansf32 ||\n                kind == (a_builtin_function_kind)bfk_nansf32x ||\n                kind == (a_builtin_function_kind)bfk_nansf64 ||\n                kind == (a_builtin_function_kind)bfk_nansf128) {\n", 1]], patched: true)
+# The name of an unnamed namespace, in a file that defines no external name: made of the file's time and the working directory, which
+# are one for all files of a Nix build. a/x.cc and b/x.cc had one name then, and the linker took the instances of a template
+# for a type of one for those of the other. The path of the file is in it too.
+edit.call("host_envir.c", [
+  ["        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n        }  /* if */\n",
+   "        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n          crc = crc_32(file_name, crc);\n        }  /* if */\n", 1]])
 # The -m options of the unit, for the vector helpers it calls (be/nfcxx_ir.c, ir_vh_unit_target)
 edit.call("fe_wrapup.c", [
   ["#include \"pch.h\"\n", "#include \"pch.h\"\n#define NFCXX_OMP_WRAPUP 1\n#{inc}", 1],
@@ -1381,6 +1396,36 @@ edit.call("lower_c99.c", [
 edit.call("pch.c", [
   ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
    "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])
+# Layout-compatible classes, as gcc has them: the members a standard-layout class has from its bases count, and one class has them all
+# (`struct Iter : Untyped {}` and Untyped; protobuf's map iterators).
+edit.call("types.c", [
+  ["static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n",
+   <<~'C' + "static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n", 1],
+     static a_field_ptr nfcxx_layout_fields(a_type_ptr  tp)
+     /*
+     Return the first nonstatic data member of the standard-layout class tp, its own or that of the one base class that has any.
+     */
+     {
+       a_field_ptr       fp = next_proper_initializable_field(fields_of(tp));
+       a_base_class_ptr  bcp;
+
+       if (fp == NULL && is_class_or_struct(tp)) {
+         for (bcp = direct_base_classes_of(tp); fp == NULL && bcp != NULL; bcp = bcp->next_direct) {
+           fp = nfcxx_layout_fields(skip_typerefs(bcp->type));
+         }  /* for */
+       }  /* if */
+       return fp;
+     }  /* nfcxx_layout_fields */
+
+
+   C
+  ["    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               base_classes_are_layout_compatible(tp1, tp2)) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n",
+   "    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               (gnu_mode || base_classes_are_layout_compatible(tp1, tp2))) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n", 1],
+  ["      fp1 = next_proper_initializable_field(fp1);\n      fp2 = next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)",
+   "      fp1 = gnu_mode ? nfcxx_layout_fields(tp1) : next_proper_initializable_field(fp1);\n      fp2 = gnu_mode ? nfcxx_layout_fields(tp2) : next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)", 1]], patched: true)
+# The "v" constraint, any vector register with AVX-512's: the registers of "x" are among them (Highway).
+edit.call("extasm.c", [
+  ["      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", "      case 'v':\n      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", 1]])
 RB
 # 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
 ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"

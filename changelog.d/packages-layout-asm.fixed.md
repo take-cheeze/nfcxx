@@ -1,0 +1,8 @@
+- `std::is_layout_compatible` counts the members a class has from its bases, as gcc does: a class that adds none to its base is layout-compatible with it (protobuf's map iterators).
+- The `v` constraint of asm operands, any vector register, is taken (Highway's AVX-512 conversions).
+- A loop whose test is made again after it (`while (p != end && ...) ...; if (p != end)`) could read the second test's result from nowhere: such a loop is no longer turned round (graphite2 refused every font).
+- Conversions of a `const float` parameter to an integer compile (protobuf's `sort` with `std::greater<int>`).
+- Two files with the same name in different directories link into one program: their start-up routines clashed, and templates over a type of an unnamed namespace could be mixed up (protobuf's tests).
+- A variable with C linkage that is declared in two namespaces is one variable (it was looked for under a name with `.1`).
+- `std::numeric_limits` of `_Float16`, `bfloat16_t`, `_Float32`, `_Float64` and `_Float128`: `infinity()`, `quiet_NaN()` and `signaling_NaN()` link, are constant expressions, and have gcc's bits.
+- `nfcc` links its runtime by path: CMake 4 gave the C++ links of a project with C files a `-lC` before libstdc++, and `dynamic_cast` or a caught library exception then crashed (protobuf's tests).

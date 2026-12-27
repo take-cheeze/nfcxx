@@ -1,0 +1,1 @@
+- mrbbc: `procs.map(&:call)` calls the procs. It stopped with a NotImplementedError.

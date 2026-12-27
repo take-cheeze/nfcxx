@@ -21,6 +21,34 @@ raw_import() { "$cxx" -std=c++20 raw_import.cpp -o "$tmp/ri" && "$tmp/ri"; }
 check "lines in raw strings that look like imports" raw_import
 frontend() { local v; for v in 17 20 23; do "$cxx" -std=c++$v frontend.cpp -o "$tmp/f" && "$tmp/f" || { echo "c++$v"; return 1; }; done; }
 check "operator! in templates, visitors of lambdas, explicit conversions to aggregates" frontend
+layout() { local v; for v in 20 23; do "$cxx" -std=c++$v -c layout.cpp -o "$tmp/lay.o" || return 1; done; }
+check "layout-compatible classes with bases" layout
+const_params() { local o; for o in 0 2; do "$cxx" -O$o const_params.cpp -o "$tmp/cp" && "$tmp/cp" || { echo "-O$o"; return 1; }; done; }
+check "conversions of const parameters" const_params
+extern_c_vars() { local o; for o in 0 2; do "$cxx" -O$o extern_c_vars.cpp -o "$tmp/ev" && "$tmp/ev" || { echo "-O$o"; return 1; }; done; }
+check "one C variable declared in two namespaces" extern_c_vars
+inf_nan() { local o; for o in 0 2; do "$cxx" -std=c++23 -O$o inf_nan.cpp -o "$tmp/in" && "$tmp/in" || { echo "-O$o"; return 1; }; done; }
+check "infinities and NaNs of every floating type" inf_nan
+# CMake (4 and later) gives a C++ link of a program with C files the libraries that a C link names and a C++ one does not, with the
+# C link's directories, and asks the linker for both with -Wl,-v.
+link_words() { "$@" -Wl,-v 2>&1 | tr ' ' '\n' | tr -d '"' | grep "^-$opt" | sort -u; }
+c_libs() (
+  "$cc" -c c_libs_part.c -o "$tmp/part.o" && "$cxx" -c c_libs.cpp -o "$tmp/c_libs.o" || exit 1
+  echo 'int main(void) { return 0; }' > "$tmp/m.c" && "$cc" -c "$tmp/m.c" -o "$tmp/m.o" || exit 1
+  opt=l; link_words "$cc" "$tmp/m.o" -o "$tmp/m" > "$tmp/c.l"; link_words "$cxx" "$tmp/m.o" -o "$tmp/m" > "$tmp/cxx.l"
+  opt=L; dirs=$(link_words "$cc" "$tmp/m.o" -o "$tmp/m")
+  test -s "$tmp/c.l" && test -s "$tmp/cxx.l" || { echo "no library in the link's -v"; exit 1; }
+  # shellcheck disable=SC2046,SC2086
+  "$cxx" "$tmp/c_libs.o" "$tmp/part.o" -o "$tmp/c_libs" $(comm -23 "$tmp/c.l" "$tmp/cxx.l" | grep -v gcc) $dirs && "$tmp/c_libs"
+)
+[ "$(uname -s)" = Linux ] && check "a C++ link with the libraries of a C one (CMake)" c_libs
+same_name() ( # (the files have one time, as in a Nix build)
+  cp -r same_name "$tmp/sn" && find "$tmp/sn" -type f -exec touch -d @1 {} + && cd "$tmp/sn" || return 1
+  local o; for o in 0 2; do
+    "$cxx" -O$o -c a/unit.cpp -o a.o && "$cxx" -O$o -c b/unit.cpp -o b.o && "$cxx" main.cpp a.o b.o -o sn && ./sn || { echo "-O$o"; return 1; }
+  done
+)
+check "two files of one name" same_name
 strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
 check "static strings of two files" strings
 locals() {
@@ -58,6 +86,8 @@ if [ $x86 = 1 ]; then
   check "a vector element whose number is not a constant" run_c -O2 selector.c
   asm_class() { local o; for o in 0 2; do "$cxx" -O$o asm_class.cpp -o "$tmp/ac" && "$tmp/ac" || { echo "-O$o"; return 1; }; done; }
   check "class objects in the register operands of an asm" asm_class
+  asm_v() { local o; for o in 0 2; do "$cxx" -O$o asm_v.cpp -o "$tmp/av" && "$tmp/av" || { echo "-O$o"; return 1; }; done; }
+  check "asm: the v constraint" asm_v
   check "asm: %cc, %v, {att|intel}, X and vector operands" run_c -O2 asm_operands.c
   grep -qw avx /proc/cpuinfo 2>/dev/null && check "asm: the same, -mavx" run_c -O2 -mavx asm_operands.c
   target() {
