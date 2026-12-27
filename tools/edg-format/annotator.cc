@@ -168,6 +168,20 @@ bool looks_like_type_before_ptr(const std::vector<FormatToken> &toks, size_t idx
   return false;
 }
 
+/* Is the `{` at `open` a braced initializer (`T{1}`), not a type or function body? */
+bool is_braced_list(const std::vector<FormatToken> &toks, size_t open) {
+  for (size_t k = 0; k < open; k++) {
+    if (toks[k].is_text("struct") || toks[k].is_text("class") || toks[k].is_text("union") ||
+        toks[k].is_text("enum") || toks[k].is_text("namespace") || toks[k].is_text("->")) {
+      return false;
+    }
+  }
+  for (size_t k = open + 1; k < toks.size(); k++) {
+    if (toks[k].is(EDG_TOK_RBRACE)) return true;
+  }
+  return false;
+}
+
 } // namespace
 
 void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
@@ -313,6 +327,11 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
         ternary_depth--;
       } else if (i > 0 && toks[0].is_text("for")) {
         t.role = TokenRole::RangeBasedForColon;
+      } else if (i > 0 && (toks[i - 1].is(EDG_TOK_RPAREN) || toks[i - 1].is_text("noexcept"))) {
+        t.role = TokenRole::CtorInitializerColon;
+      } else if (i > 0 && i + 1 < n && toks[i + 1].is(EDG_TOK_NUMBER) &&
+                 toks[i - 1].is(EDG_TOK_IDENTIFIER)) {
+        t.role = TokenRole::BitFieldColon;
       } else {
         t.role = TokenRole::InheritanceColon;
       }
@@ -489,9 +508,55 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
     if (cur.role == TokenRole::LabelColon) {
       sp = false;
     }
+    /* Configurable spacing */
+    if (prev.is(EDG_TOK_EXCLAIM) && style.space_after_logical_not) sp = true;
+    if (cur.is(EDG_TOK_LPAREN) && prev.is(EDG_TOK_RBRACKET) &&
+        prev.role != TokenRole::AttributeRBracket) {
+      sp = false; /* `[](int x)`, `table[i](x)` */
+    }
+    if (cur.role == TokenRole::TemplateOpener && prev.is_text("template")) {
+      sp = style.space_after_template_keyword;
+    }
+    if (is_assignment_op(cur) && !prev.is_text("operator") &&
+        prev.role != TokenRole::AttributeLBracket && prev.role != TokenRole::PointerOrReference &&
+        !prev.is(EDG_TOK_LBRACKET)) {
+      sp = style.space_before_assignment_operators;
+    }
+    if (cur.role == TokenRole::LabelColon && line.is_case_or_default) {
+      sp = style.space_before_case_colon;
+    }
+    if (cur.role == TokenRole::CtorInitializerColon) sp = style.space_before_ctor_initializer_colon;
+    if (cur.role == TokenRole::InheritanceColon && !toks[0].is_text("enum")) {
+      sp = style.space_before_inheritance_colon;
+    }
+    if (cur.role == TokenRole::RangeBasedForColon) sp = style.space_before_range_based_for_loop_colon;
+    if (cur.role == TokenRole::BitFieldColon) {
+      sp = style.bit_field_colon_spacing == BitFieldColonStyle::Both ||
+           style.bit_field_colon_spacing == BitFieldColonStyle::Before;
+    }
+    if (prev.role == TokenRole::BitFieldColon) {
+      sp = style.bit_field_colon_spacing == BitFieldColonStyle::Both ||
+           style.bit_field_colon_spacing == BitFieldColonStyle::After;
+    }
+    if (style.spaces_in_square_brackets) {
+      /* Subscripts and array bounds only, not attributes, lambdas or `[]`. */
+      if (prev.is(EDG_TOK_LBRACKET) && !cur.is(EDG_TOK_RBRACKET) && !cur.is(EDG_TOK_LBRACKET) &&
+          prev.role != TokenRole::AttributeLBracket) {
+        sp = true;
+      }
+      if (cur.is(EDG_TOK_RBRACKET) && !prev.is(EDG_TOK_LBRACKET) && !prev.is(EDG_TOK_RBRACKET) &&
+          cur.role != TokenRole::AttributeRBracket) {
+        sp = true;
+      }
+    }
+    if (cur.is(EDG_TOK_LBRACE) && style.cpp11_braced_list_style &&
+        ((prev.is(EDG_TOK_IDENTIFIER) && !prev.is_keyword) || prev.role == TokenRole::TemplateCloser) &&
+        is_braced_list(toks, i)) {
+      sp = style.space_before_cpp11_braced_list;
+    }
     /* Inline `{` / `}` */
     if (prev.is(EDG_TOK_LBRACE) && cur.is(EDG_TOK_RBRACE)) {
-      sp = false;
+      sp = style.space_in_empty_block;
     } else if (style.cpp11_braced_list_style &&
                (prev.is(EDG_TOK_LBRACE) || cur.is(EDG_TOK_RBRACE))) {
       sp = false;
@@ -560,6 +625,17 @@ void annotate_line(UnwrappedLine &line, const FormatStyle &style) {
 
     cur.can_break_before = can_break;
     cur.split_penalty = penalty;
+  }
+
+  /* A comment the source put on its own line keeps it, and nothing may ever
+     follow a line comment: the statement after a `GUARD({` or `CASE(x)` with no
+     `;` would otherwise be pulled up behind it. */
+  for (size_t i = 1; i < n; i++) {
+    const bool own_line = toks[i].is_comment && toks[i].is_first_on_line;
+    if (own_line || toks[i - 1].role == TokenRole::LineComment) {
+      toks[i].must_break_before = true;
+      toks[i].space_required_before = true;
+    }
   }
 }
 

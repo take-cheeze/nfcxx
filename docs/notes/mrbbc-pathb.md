@@ -6000,6 +6000,17 @@ operand. Its choices:
   variables; it compiles with `-std=c99 -Wall -Wextra -Werror` at `-O1`, `-O2` and `-Os` with GCC (host, armhf and
   arm-none-eabi).
 
+### Outlining the Thumb-2 assembly
+
+GCC has no outliner for Arm, so `scripts/thumb-outline.rb` rewrites the assembly it writes (`gcc -S`, then the script, then
+`gcc -c`). It moves instruction sequences that repeat within one file into local functions, found with a suffix array and its
+LCP intervals (the structure of llvm/llvm-project#256553). A sequence that leaves the function is reached with `b.w`. Any
+other is reached with `bl`, only where a liveness pass shows lr dead, and never if it moves sp; a call may end it and
+becomes a jump. An IT block, a branch, a label, a literal, a use of lr or pc, inline asm or a directive ends a sequence.
+`MRBBC_THUMB_OUTLINE=1` makes the cortex-m4 leg of `tests/mrbbc/lower/run.sh` compile the program and the trimmed runtime
+through it; `ruby tests/thumb-outline/test.rb` tests what it moves and what it leaves. It is off by default. Each call to an
+outlined sequence costs two branches at run time.
+
 ### Running the suite through C
 
 `tests/mrbbc/lower/run.sh` takes:

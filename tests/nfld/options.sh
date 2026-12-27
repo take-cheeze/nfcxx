@@ -356,6 +356,29 @@ leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
 
+# 0xff00 sections or more: their number and the symbols' sections are beside the header and the symbol table
+awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  call f0\n  call f32999\n  mov v32999(%rip), %edi\n  mov $60, %eax\n  syscall";
+  for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: lea local%d(%%rip), %%rax\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+as many.s -o many.o
+says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' -o new many.o && ./new; echo \$?"
+says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
+leaves "-r: more than 65279 sections" -r many.o
+
+# debug sections compressed with zstd (when the compiler and assembler make them)
+if command -v zstd > /dev/null; then
+  says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"
+fi
+echo '#include <stdio.h>
+int main(void) { puts("zstd"); return 0; }' > zs.c
+if gcc -g -gz=zstd -c zs.c -o zs.o 2> /dev/null && readelf -t zs.o | grep -q ZSTD; then
+  if gcc "${nfld[@]}" -no-pie -o new zs.o; then
+    says "-gz=zstd" zstd ./new
+    says "-gz=zstd: the lines" "zs.c:2" sh -c "addr2line -e new \$(nm new | awk '/ T main$/{print \$1}') | sed 's/.*\///'"
+  else
+    bad "-gz=zstd: the link"
+  fi
+fi
+
 # -z pack-relative-relocs: the relative relocations in .relr.dyn, when the C library can apply them (it names the version
 # GLIBC_ABI_DT_RELR); else they stay in .rela.dyn. Tables of pointers, far apart and at an odd address.
 { echo '#include <stdio.h>'; echo 'static int y[500]; int *tab[] = {'; for i in $(seq 0 499); do echo "y+$i,"; done; echo '};'
@@ -381,17 +404,6 @@ gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
 says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
 says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
-
-# An object of more than 65279 sections: the header's counts are in section 0, and a symbol's section in .symtab_shndx
-{ echo '#include <stdio.h>'
-  for i in $(seq 0 65999); do echo "int v$i = $((i % 251));"; done
-  for i in $(seq 0 999 65999); do echo "static int *p$i = &v$i;"; done
-  printf 'int main(void) { int s = 0;\n'
-  for i in $(seq 0 999 65999); do echo "s += *p$i + v$i;"; done
-  echo 'printf("%d\n", s); return 0; }'; } > many.c
-gcc -O0 -fdata-sections -c many.c || bad "compile many.c"
-same "an object of more than 65279 sections" gcc -pie many.o
-same "an object of more than 65279 sections, --gc-sections" gcc -pie -Wl,--gc-sections many.o
 
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

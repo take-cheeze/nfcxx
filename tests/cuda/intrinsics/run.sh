@@ -144,6 +144,8 @@ pass mem_opt.cu "mem opt: no error, 0 wrong"
 NFCXX_SM=75 NFCXX_CUDA_JIT=1 pass mem_opt.cu "mem opt: no error, 0 wrong"
 NFCXX_IR_OPT=off pass mem_opt.cu "mem opt: no error, 0 wrong"
 pass memcpy_unaligned.cu "memcpy unaligned: no error, 0 wrong"
+pass shift_offsets.cu "shift offsets: no error, 0 wrong"
+NFCXX_IR_OPT=off pass shift_offsets.cu "shift offsets: no error, 0 wrong"
 # a check that one thread fails alone, in kernels with warp-wide operations: a fault and an exit, no trap, and the grid ends with an error
 pass check_stop.cu "check stop: 0 wrong"
 for m in bounds null; do

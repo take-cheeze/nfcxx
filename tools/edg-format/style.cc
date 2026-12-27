@@ -47,7 +47,7 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
     out.column_limit = 80;
     out.pointer_alignment = PointerAlignmentStyle::Right;
     out.break_before_braces = BraceBreakingStyle::Attach;
-    out.cpp11_braced_list_style = false;
+    out.cpp11_braced_list_style = true;
     out.fix_namespace_comments = false;
     out.bin_pack_parameters = true;
     out.break_before_ternary_operators = true;
@@ -55,6 +55,10 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
   }
   if (low == "google") {
     out.based_on_style = "Google";
+    out.break_template_declarations = true;
+    out.allow_short_loops_on_a_single_line = true;
+    out.keep_empty_lines_at_the_start_of_blocks = false;
+    out.align_escaped_newlines = EscapedNewlineAlignment::Left;
     out.indent_width = 2;
     out.continuation_indent_width = 4;
     out.column_limit = 80;
@@ -62,7 +66,8 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
     out.indent_case_labels = true;
     out.pointer_alignment = PointerAlignmentStyle::Left;
     out.break_before_braces = BraceBreakingStyle::Attach;
-    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::All;
+    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::WithoutElse;
     out.spaces_before_trailing_comments = 2;
     out.cpp11_braced_list_style = true;
     out.fix_namespace_comments = true;
@@ -73,6 +78,8 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
   if (low == "chromium") {
     get_predefined_style("Google", out);
     out.based_on_style = "Chromium";
+    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::Never;
+    out.allow_short_loops_on_a_single_line = false;
     out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
     out.cpp11_braced_list_style = true;
     out.fix_namespace_comments = true;
@@ -88,6 +95,8 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
   }
   if (low == "mozilla") {
     out.based_on_style = "Mozilla";
+    out.break_template_declarations = true;
+    out.space_after_template_keyword = false;
     out.indent_width = 2;
     out.continuation_indent_width = 2;
     out.column_limit = 80;
@@ -98,6 +107,8 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
   }
   if (low == "webkit") {
     out.based_on_style = "WebKit";
+    out.allow_short_blocks_on_a_single_line = ShortBlockStyle::Empty;
+    out.space_in_empty_block = true;
     out.indent_width = 4;
     out.continuation_indent_width = 4;
     out.column_limit = 0;
@@ -109,6 +120,8 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
   }
   if (low == "microsoft") {
     out.based_on_style = "Microsoft";
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::None;
+    out.allow_short_enums_on_a_single_line = false;
     out.indent_width = 4;
     out.continuation_indent_width = 4;
     out.column_limit = 120;
@@ -132,6 +145,10 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
        right-aligned pointers, Linux braces (new line before { on functions, attached
        on control statements), aligned trailing comments, no include reordering. */
     out.based_on_style = "nfcxx";
+    out.break_template_declarations = true;
+    out.allow_short_loops_on_a_single_line = true;
+    out.empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::Leave;
+    out.align_escaped_newlines = EscapedNewlineAlignment::DontAlign;
     out.indent_width = 2;
     out.continuation_indent_width = 2;
     out.column_limit = 120;
@@ -383,6 +400,108 @@ static bool apply_kv(const std::string &key, const std::string &val,
     parse_bool(v, s.break_before_ternary_operators);
     return true;
   }
+  if (key == "AllowShortLoopsOnASingleLine") {
+    parse_bool(v, s.allow_short_loops_on_a_single_line);
+    return true;
+  }
+  if (key == "AllowShortCaseLabelsOnASingleLine") {
+    parse_bool(v, s.allow_short_case_labels_on_a_single_line);
+    return true;
+  }
+  if (key == "AllowShortEnumsOnASingleLine") {
+    parse_bool(v, s.allow_short_enums_on_a_single_line);
+    return true;
+  }
+  if (key == "KeepEmptyLinesAtTheStartOfBlocks") {
+    parse_bool(v, s.keep_empty_lines_at_the_start_of_blocks);
+    return true;
+  }
+  if (key == "InsertNewlineAtEOF") {
+    parse_bool(v, s.insert_newline_at_eof);
+    return true;
+  }
+  if (key == "SpaceAfterLogicalNot") {
+    parse_bool(v, s.space_after_logical_not);
+    return true;
+  }
+  if (key == "SpaceAfterTemplateKeyword") {
+    parse_bool(v, s.space_after_template_keyword);
+    return true;
+  }
+  if (key == "SpaceBeforeAssignmentOperators") {
+    parse_bool(v, s.space_before_assignment_operators);
+    return true;
+  }
+  if (key == "SpaceBeforeCaseColon") {
+    parse_bool(v, s.space_before_case_colon);
+    return true;
+  }
+  if (key == "SpaceBeforeCpp11BracedList") {
+    parse_bool(v, s.space_before_cpp11_braced_list);
+    return true;
+  }
+  if (key == "SpaceBeforeCtorInitializerColon") {
+    parse_bool(v, s.space_before_ctor_initializer_colon);
+    return true;
+  }
+  if (key == "SpaceBeforeInheritanceColon") {
+    parse_bool(v, s.space_before_inheritance_colon);
+    return true;
+  }
+  if (key == "SpaceBeforeRangeBasedForLoopColon") {
+    parse_bool(v, s.space_before_range_based_for_loop_colon);
+    return true;
+  }
+  if (key == "SpaceInEmptyBlock") {
+    parse_bool(v, s.space_in_empty_block);
+    return true;
+  }
+  if (key == "SpacesInSquareBrackets") {
+    parse_bool(v, s.spaces_in_square_brackets);
+    return true;
+  }
+  if (key == "AlwaysBreakTemplateDeclarations" || key == "BreakTemplateDeclarations") {
+    std::string low = to_lower(v);
+    s.break_template_declarations = low == "yes" || low == "true";
+    return true;
+  }
+  if (key == "AlignConsecutiveAssignments" || key == "AlignConsecutiveMacros") {
+    std::string low = to_lower(v);
+    bool on = low != "none" && low != "false";
+    (key == "AlignConsecutiveMacros" ? s.align_consecutive_macros : s.align_consecutive_assignments) = on;
+    return true;
+  }
+  if (key == "EmptyLineBeforeAccessModifier") {
+    std::string low = to_lower(v);
+    if (low == "never") s.empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::Never;
+    else if (low == "leave") s.empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::Leave;
+    else if (low == "always") s.empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::Always;
+    else s.empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::LogicalBlock;
+    return true;
+  }
+  if (key == "AlignEscapedNewlines") {
+    std::string low = to_lower(v);
+    if (low == "dontalign") s.align_escaped_newlines = EscapedNewlineAlignment::DontAlign;
+    else if (low == "left") s.align_escaped_newlines = EscapedNewlineAlignment::Left;
+    else s.align_escaped_newlines = EscapedNewlineAlignment::Right;
+    return true;
+  }
+  if (key == "LineEnding") {
+    std::string low = to_lower(v);
+    if (low == "lf") s.line_ending = LineEndingStyle::LF;
+    else if (low == "crlf") s.line_ending = LineEndingStyle::CRLF;
+    else if (low == "derivecrlf") s.line_ending = LineEndingStyle::DeriveCRLF;
+    else s.line_ending = LineEndingStyle::DeriveLF;
+    return true;
+  }
+  if (key == "BitFieldColonSpacing") {
+    std::string low = to_lower(v);
+    if (low == "none") s.bit_field_colon_spacing = BitFieldColonStyle::None;
+    else if (low == "before") s.bit_field_colon_spacing = BitFieldColonStyle::Before;
+    else if (low == "after") s.bit_field_colon_spacing = BitFieldColonStyle::After;
+    else s.bit_field_colon_spacing = BitFieldColonStyle::Both;
+    return true;
+  }
   /* Ignore unknown clang-format keys gracefully so real-world .clang-format
      files (e.g. 3rd/mir/.clang-format) work out of the box. */
   return true;
@@ -480,6 +599,14 @@ bool parse_style_yaml(const std::string &text, FormatStyle &style, std::string &
             std::string v = trim(trimmed.substr(colon + 1));
             apply_include_category_kv(k, v, style.include_categories.back());
           }
+        }
+      } else if (active_section == "AlignConsecutiveAssignments" ||
+                 active_section == "AlignConsecutiveMacros") {
+        size_t colon = trimmed.find(':');
+        if (colon != std::string::npos && trim(trimmed.substr(0, colon)) == "Enabled") {
+          parse_bool(unquote_yaml(trimmed.substr(colon + 1)),
+                     active_section == "AlignConsecutiveMacros" ? style.align_consecutive_macros
+                                                                : style.align_consecutive_assignments);
         }
       } else if (active_section == "AlignTrailingComments") {
         size_t colon = trimmed.find(':');
@@ -649,6 +776,38 @@ std::string dump_style_yaml(const FormatStyle &s) {
   os << "BinPackParameters: " << (s.bin_pack_parameters ? "true" : "false") << "\n";
   os << "BreakBeforeTernaryOperators: "
      << (s.break_before_ternary_operators ? "true" : "false") << "\n";
+  os << "AllowShortLoopsOnASingleLine: " << (s.allow_short_loops_on_a_single_line ? "true" : "false") << "\n";
+  os << "AllowShortCaseLabelsOnASingleLine: " << (s.allow_short_case_labels_on_a_single_line ? "true" : "false") << "\n";
+  os << "AllowShortEnumsOnASingleLine: " << (s.allow_short_enums_on_a_single_line ? "true" : "false") << "\n";
+  os << "KeepEmptyLinesAtTheStartOfBlocks: " << (s.keep_empty_lines_at_the_start_of_blocks ? "true" : "false") << "\n";
+  os << "InsertNewlineAtEOF: " << (s.insert_newline_at_eof ? "true" : "false") << "\n";
+  os << "SpaceAfterLogicalNot: " << (s.space_after_logical_not ? "true" : "false") << "\n";
+  os << "SpaceAfterTemplateKeyword: " << (s.space_after_template_keyword ? "true" : "false") << "\n";
+  os << "SpaceBeforeAssignmentOperators: " << (s.space_before_assignment_operators ? "true" : "false") << "\n";
+  os << "SpaceBeforeCaseColon: " << (s.space_before_case_colon ? "true" : "false") << "\n";
+  os << "SpaceBeforeCpp11BracedList: " << (s.space_before_cpp11_braced_list ? "true" : "false") << "\n";
+  os << "SpaceBeforeCtorInitializerColon: " << (s.space_before_ctor_initializer_colon ? "true" : "false") << "\n";
+  os << "SpaceBeforeInheritanceColon: " << (s.space_before_inheritance_colon ? "true" : "false") << "\n";
+  os << "SpaceBeforeRangeBasedForLoopColon: " << (s.space_before_range_based_for_loop_colon ? "true" : "false") << "\n";
+  os << "SpaceInEmptyBlock: " << (s.space_in_empty_block ? "true" : "false") << "\n";
+  os << "SpacesInSquareBrackets: " << (s.spaces_in_square_brackets ? "true" : "false") << "\n";
+  os << "AlwaysBreakTemplateDeclarations: " << (s.break_template_declarations ? "Yes" : "MultiLine") << "\n";
+  os << "AlignConsecutiveAssignments: " << (s.align_consecutive_assignments ? "Consecutive" : "None") << "\n";
+  os << "AlignConsecutiveMacros: " << (s.align_consecutive_macros ? "Consecutive" : "None") << "\n";
+  static const char *const kFn[] = {"None", "Empty", "Inline", "All"};
+  static const char *const kIf[] = {"Never", "WithoutElse", "AllIfsAndElse"};
+  static const char *const kBlock[] = {"Never", "Empty", "Always"};
+  static const char *const kAccess[] = {"Never", "Leave", "LogicalBlock", "Always"};
+  static const char *const kEsc[] = {"DontAlign", "Left", "Right"};
+  static const char *const kEol[] = {"LF", "CRLF", "DeriveLF", "DeriveCRLF"};
+  static const char *const kBit[] = {"Both", "None", "Before", "After"};
+  os << "AllowShortFunctionsOnASingleLine: " << kFn[(int)s.allow_short_functions_on_a_single_line] << "\n";
+  os << "AllowShortIfStatementsOnASingleLine: " << kIf[(int)s.allow_short_if_statements_on_a_single_line] << "\n";
+  os << "AllowShortBlocksOnASingleLine: " << kBlock[(int)s.allow_short_blocks_on_a_single_line] << "\n";
+  os << "EmptyLineBeforeAccessModifier: " << kAccess[(int)s.empty_line_before_access_modifier] << "\n";
+  os << "AlignEscapedNewlines: " << kEsc[(int)s.align_escaped_newlines] << "\n";
+  os << "LineEnding: " << kEol[(int)s.line_ending] << "\n";
+  os << "BitFieldColonSpacing: " << kBit[(int)s.bit_field_colon_spacing] << "\n";
   if (!s.include_categories.empty()) {
     os << "IncludeCategories:\n";
     for (const auto &cat : s.include_categories) {

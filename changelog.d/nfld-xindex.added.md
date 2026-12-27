@@ -1,1 +1,0 @@
-- `nfld` reads objects of more than 65279 sections (extended section numbering); the whole-world Discourse build has one.

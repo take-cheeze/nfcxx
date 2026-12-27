@@ -53,6 +53,9 @@
 // are what was read 3 and 6 steps before, in the same line. So kw is 1, sx is 1 and ow counts the columns of the input from the first kernel's
 // last one on, with those between two kernels: (outputs of a line - 1) * slide + 3 with the two in front, slide being the stride. The sum of
 // a column where no kernel ends is stored where the next one's goes.
+// With `second` too (slide with a stride of 1 along the height) it is two lines of the output at a time, from 4 rows of the input: kh is 4, oh counts
+// such pairs, step_row is line * 2, sy is 2 and second = ow * 8 + 8 of the output's line, in bytes. Each kernel then has two sums: the first three of its 8 bytes are for the
+// upper line, whose fourth row is of 0, and those from the fifth on for the lower line, whose first row is of 0. The columns before are 4 and 8 steps back.
 // The kernels' operands begin at first_kernel, the output at out[first_out], both multiples of 8. corner may have a place in feature added.
 #ifndef FEATURES
 #define FEATURES 4096
@@ -61,7 +64,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
                      int16_t left, int16_t top, int16_t ow, int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip,
                      uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max,
-                     int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out, bool wide, uint8_t slide) {
+                     int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out, bool wide, uint8_t slide, int16_t second) {
     const bool eight = KERNELS == 4 && wide;
     const int16_t at_once = eight ? 8 : KERNELS;
     // What to add before a shift right by clip that rounds halves away from 0: to a sum below 0 one less.
@@ -79,40 +82,53 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
     bool first = true, done = false;
     int16_t skip = slide != 0 ? 2 : 0; // with slide: columns before the next one that a kernel ends in
 #if KERNELS == 4
-    // The atoms of the last 6 steps.
-#define HELD(L) int8_t held1##L = 0, held2##L = 0, held3##L = 0, held4##L = 0, held5##L = 0, held6##L = 0;
+    // The atoms of the last 8 steps.
+#define HELD(L) int8_t held1##L = 0, held2##L = 0, held3##L = 0, held4##L = 0, held5##L = 0, held6##L = 0, held7##L = 0, held8##L = 0;
     HELD(0) HELD(1) HELD(2) HELD(3) HELD(4) HELD(5) HELD(6) HELD(7)
     const bool own = wide && depthwise; // each kernel has its channel
 #define IN0(N) (own ? d##N : d0)
-#define IN1(N) (own ? held3##N : d1)
-#define IN2(N) (own ? held6##N : d2)
+#define IN1(N) (own ? back1##N : d1)
+#define IN2(N) (own ? back2##N : d2)
+#define IN4(N) (own ? d##N : d4)
+#define IN5(N) (own ? back1##N : d5)
+#define IN6(N) (own ? back2##N : d6)
+    const bool two = second != 0;
+    const int16_t to_lower = second - 12; // from the upper line's last 4 kernels to the lower line's first
+    bool lower1 = false, lower2 = false; // what is stored with the step is of the lower line
+    bool first_lower1 = false;           // the step is the first of the lower line's sums
 #else
 #define IN0(N) d0
 #define IN1(N) d1
 #define IN2(N) d2
 #endif
-#define IN3(N) d3
+#if KERNELS != 4
 #define IN4(N) d4
 #define IN5(N) d5
 #define IN6(N) d6
+#endif
+#define IN3(N) d3
 #define IN7(N) d7
     // What one step leaves for the next one to go on with is in a register, so these cut the arithmetic into shorter paths. The
-    // number is how many steps ago the step began that a value belongs to; `done5` ends the loop when the last one is through.
-    bool first1 = false, done1 = false, done2 = false, done3 = false, done4 = false, done5 = false;
-    int16_t k1 = 0, k2 = 0, to1 = first_out, to2 = first_out, to3 = first_out, to4 = first_out, to5 = first_out; // written from the start on
+    // number is how many steps ago the step began that a value belongs to; `done6` ends the loop when the last one is through.
+    // Nothing long is behind a multiplier: nextpnr knows no times for one that uses its register, and so does not look at what follows.
+    bool first0 = false, done0 = false, first1 = false, done1 = false, done2 = false, done3 = false, done4 = false, done5 = false, done6 = false;
+    int16_t k0 = 0, r0 = 0, to0 = first_out, k1 = 0, k2 = 0, to1 = first_out, to2 = first_out, to3 = first_out, to4 = first_out, to5 = first_out, to6 = first_out; // written from the start on
 #define STATE(N) \
-    int32_t sum##N = 0, acc##N = 0, clipped##N = 0, bias##N = 0, factor##N = 0, magnitude##N = 0; \
-    int16_t scale##N = 0, scale4##N = 0; \
-    bool minus##N = false;
+    int32_t pair0##N = 0, pair1##N = 0, pair2##N = 0, pair3##N = 0, sum##N = 0, acc##N = 0, clipped##N = 0, bias##N = 0, magnitude##N = 0; \
+    uint32_t factor##N = 0; /* a magnitude, and the next */ \
+    uint16_t scale4##N = 0; \
+    uint64_t scaled##N = 0; \
+    int16_t scale##N = 0; \
+    bool minus##N = false, minus4##N = false, minus5##N = false;
     EACH(STATE)
-#define STATE_MORE(M, N) int32_t sum##M = 0, acc##M = 0, late##N = 0;
+#define STATE_MORE(M, N) int32_t pair0##M = 0, pair1##M = 0, pair2##M = 0, pair3##M = 0, sum##M = 0, acc##M = 0, late##N = 0, low_sum##N = 0, low_sum##M = 0, low_acc##N = 0, low_acc##M = 0;
     EACH_MORE(STATE_MORE)
     bool high1 = false, high2 = false; // the step is the first of a sum, and what is stored with it are the last 4 kernels' outputs of the sum before
     (void)high2;
     int32_t half1 = 0, half_below1 = 0; // the two above in registers, else their shift is in one path with the sum's; first used by the third step
-    while (!done5) {
+    while (!done6) {
         // From the last to the first, since each reads what the one before it left in the step before.
-        const int32_t store_at = to5, param = k2 * 2;
+        const int32_t store_at = to6, param = k2 * 2;
 #define STORE(N) \
         const int32_t rounded##N = (magnitude##N + 1) >> 1; /* at most 256 */ \
         const int32_t y##N = minus##N ? (relu ? 0 : rounded##N > 128 ? -128 : -rounded##N) : rounded##N > 127 ? 127 : rounded##N; \
@@ -122,23 +138,30 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         const uint32_t TO##N = (shift & BY ? FROM##N >> BY : FROM##N) & ((1 << BITS) - 1); \
         const bool TO##more##N = ((shift & BY ? FROM##N >> BY : FROM##N) >> BITS) != 0;
 #define SCALE(N) /* twice the product's magnitude, shifted; from 511 on it is all the same */ \
-        const int64_t scaled##N = (int64_t)factor##N * scale4##N; \
-        minus##N = ((scaled##N >> 47) & 1) != 0; /* it is below 2**47: no logic for the other bits */ \
-        const uint64_t m##N = ((uint64_t)(minus##N ? -scaled##N : scaled##N) << 1) & 0xffffffffffff; \
+        const uint64_t m##N = scaled##N << 1; \
+        minus##N = minus5##N; \
         const uint64_t m16##N = shift & 16 ? m##N >> 16 : m##N; \
         const uint32_t ma##N = (uint32_t)m16##N & 0xffffff; \
         NARROW(ma, mb, 8, 16, N) NARROW(mb, mc, 4, 12, N) NARROW(mc, md, 2, 10, N) NARROW(md, me, 1, 9, N) \
         const bool more##N = (m16##N >> 24) != 0 || mbmore##N || mcmore##N || mdmore##N || memore##N; \
         magnitude##N = more##N ? 511 : (int32_t)me##N;
         EACH(SCALE)
+#define HALVES(N) /* the product in halves, each for one multiplier of the chip, whose output register is in it */ \
+        const uint32_t upper_part##N = (uint32_t)(uint16_t)(factor##N >> 16) * scale4##N, lower_part##N = (uint32_t)(uint16_t)factor##N * scale4##N; \
+        scaled##N = (((uint64_t)upper_part##N << 16) + lower_part##N) & 0x7fffffffffff; /* it is below 2**47 */ \
+        minus5##N = minus4##N;
+        EACH(HALVES)
 #define BIAS(N) \
         const int32_t biased##N = (int32_t)((uint32_t)clipped##N + (uint32_t)bias##N); \
         const bool wide##N = ((clipped##N ^ biased##N) & (bias##N ^ biased##N)) < 0; /* the sum has the sign of neither */ \
-        factor##N = !wide##N ? biased##N : bias##N < 0 ? INT32_MIN : INT32_MAX; \
-        scale4##N = scale##N;
+        const bool below##N = wide##N ? bias##N < 0 : biased##N < 0; \
+        const uint32_t positive##N = biased##N < 0 ? 0u - (uint32_t)biased##N : (uint32_t)biased##N; \
+        factor##N = !wide##N ? positive##N : bias##N < 0 ? 0x80000000u : 0x7fffffffu; \
+        scale4##N = (uint16_t)(scale##N < 0 ? -scale##N : scale##N); \
+        minus4##N = below##N != (scale##N < 0);
         EACH(BIAS)
 #if KERNELS == 4
-#define TAKE(N) (high2 ? late##N : acc##N)
+#define TAKE(N) (high2 ? late##N : lower2 ? low_acc##N : acc##N)
 #else
 #define TAKE(N) acc##N
 #endif
@@ -157,19 +180,50 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         const bool keep##N = max && !first1 && (int16_t)acc##N >= (int16_t)sum##N; \
         const int32_t before##N = first1 || max ? 0 : acc##N; \
         acc##N = keep##N ? acc##N : before##N + sum##N;
-#define LATE(M, N) late##N = acc##M;
+#define LATE(M, N) late##N = lower1 ? low_acc##M : acc##M;
         EACH_MORE(LATE)
         EACH(ACCUMULATE)
 #define ACCUMULATE_MORE(M, N) ACCUMULATE(M)
         EACH_MORE(ACCUMULATE_MORE)
-        const bool high = eight && first;
-        to5 = to4, to4 = to3, to3 = to2, to2 = to1, to1 = high ? to1 + 4 : to + (k & 7);
-        k2 = k1, k1 = high ? k1 + 4 : k;
+#if KERNELS == 4
+        // At most 9 products: 19 bits. It stays in a column's first step, which is no step of it: there may be none after the last column.
+#define LOWER(N) low_acc##N = first1 ? low_acc##N : (int32_t)((uint32_t)((first_lower1 ? 0 : low_acc##N) + low_sum##N) << 13) >> 13;
+#define LOWER_MORE(M, N) LOWER(N) LOWER(M)
+        EACH_MORE(LOWER_MORE)
+        // The upper line's sums are there after a column's third step and stored with that and the fourth, the lower line's with the next two.
+        const bool lower = two && r0 >= 3, high = two ? r0 == 1 || r0 == 3 : eight && first0, through = !high && !lower;
+        first_lower1 = r0 == 3;
+        lower2 = lower1, lower1 = lower;
+        to6 = to5, to5 = to4, to4 = to3, to3 = to2, to2 = to1, to1 = high ? to1 + 4 : lower ? to1 + to_lower : to0 + (k0 & 7);
+        k2 = k1, k1 = high ? k1 + 4 : lower ? k1 & ~4 : k0;
+#else
+        const bool high = false, through = true;
+        to6 = to5, to5 = to4, to4 = to3, to3 = to2, to2 = to1, to1 = to0 + (k0 & 7);
+        k2 = k1, k1 = k0;
+#endif
         high2 = high1, high1 = high;
-        done5 = done4, done4 = done3, done3 = done2, done2 = done1, done1 = done && !high;
-        first1 = first;
+        done6 = done5, done5 = done4, done4 = done3, done3 = done2, done2 = done1, done1 = done0 && through;
+        first1 = first0;
+        first0 = first, done0 = done, r0 = r, k0 = k, to0 = to;
+        (void)r0;
+
+#if KERNELS == 4
+#define UPPER(N, V) low_sum##N = (V); const int32_t upper##N = two ? 0 : (V);
+#else
+#define UPPER(N, V) const int32_t upper##N = (V);
+#endif
+#define SUM(N) \
+        UPPER(N, pair2##N + pair3##N) \
+        sum##N = (pair0##N + pair1##N) + upper##N;
+        EACH(SUM)
+#define SUM_MORE(M, N) SUM(M)
+        EACH_MORE(SUM_MORE)
 
         const bool inside = (uint16_t)col < (uint16_t)w && (uint16_t)row < (uint16_t)h && !done;
+#if KERNELS == 4
+#define BACK(L) const int8_t back1##L = two ? held4##L : held3##L, back2##L = two ? held8##L : held6##L;
+        BACK(0) BACK(1) BACK(2) BACK(3) BACK(4) BACK(5) BACK(6) BACK(7)
+#endif
         const int32_t from = (inside ? at : 0) & (FEATURES / 8 - 1), wt_row = done ? 0 : wt; // the memory is a ring
 #define INPUT(L) const int8_t v##L = feature[from * 8 + L], d##L = inside ? v##L : pad;
         INPUT(0) INPUT(1) INPUT(2) INPUT(3) INPUT(4) INPUT(5) INPUT(6) INPUT(7)
@@ -178,20 +232,15 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         const int8_t w##N##L = weight[wt_row * ROW + N * 8 + L]; \
         const int32_t p##N##L = IN##L(N) * w##N##L;
 #define PRODUCTS(N) MULTIPLY(N, 0) MULTIPLY(N, 1) MULTIPLY(N, 2) MULTIPLY(N, 3) MULTIPLY(N, 4) MULTIPLY(N, 5) MULTIPLY(N, 6) MULTIPLY(N, 7)
-        EACH(PRODUCTS)
-#define SUM(N) \
-        const int32_t all##N = ((PRODUCT(N, 0) + PRODUCT(N, 1)) + (PRODUCT(N, 2) + PRODUCT(N, 3))) + \
-                               ((PRODUCT(N, 4) + PRODUCT(N, 5)) + (PRODUCT(N, 6) + PRODUCT(N, 7))); \
-        sum##N = all##N;
-        EACH(SUM)
-#define SUM_MORE(M, N) \
-        PRODUCTS(M) \
-        const int32_t all##M = ((PRODUCT(M, 0) + PRODUCT(M, 1)) + (PRODUCT(M, 2) + PRODUCT(M, 3))) + \
-                               ((PRODUCT(M, 4) + PRODUCT(M, 5)) + (PRODUCT(M, 6) + PRODUCT(M, 7))); \
-        sum##M = all##M;
-        EACH_MORE(SUM_MORE)
+#define PAIR(N, K, L) ((int32_t)((uint32_t)(PRODUCT(N, K) + PRODUCT(N, L)) << 15) >> 15) /* 17 bits: no logic for the others */
+#define PAIRS(N) \
+        PRODUCTS(N) \
+        pair0##N = PAIR(N, 0, 1), pair1##N = PAIR(N, 2, 3), pair2##N = PAIR(N, 4, 5), pair3##N = PAIR(N, 6, 7);
+        EACH(PAIRS)
+#define PAIRS_MORE(M, N) PAIRS(M)
+        EACH_MORE(PAIRS_MORE)
 #if KERNELS == 4
-#define HOLD(L) held6##L = held5##L, held5##L = held4##L, held4##L = held3##L, held3##L = held2##L, held2##L = held1##L, held1##L = d##L;
+#define HOLD(L) held8##L = held7##L, held7##L = held6##L, held6##L = held5##L, held5##L = held4##L, held4##L = held3##L, held3##L = held2##L, held2##L = held1##L, held1##L = d##L;
         HOLD(0) HOLD(1) HOLD(2) HOLD(3) HOLD(4) HOLD(5) HOLD(6) HOLD(7)
 #endif
 
@@ -217,7 +266,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         wt_k = end_group ? after_wt : end_y ? after_k : wt_k;
         wt = end_a ? wt_k : next_wt;
         step = end_group && rest < 8 ? rest >> LOG_KERNELS : step;
-        const int16_t next_to = to + 8, next_surface = to_surface + out_surface * 8;
+        const int16_t next_to = to + (end_x && second != 0 ? second : 8), next_surface = to_surface + out_surface * 8;
         to_surface = end_group ? next_surface : to_surface;
         to = end_y ? to_surface : end_a && skip == 0 ? next_to : to;
         skip = slide == 0 ? 0 : end_x ? 2 : !end_a ? skip : skip == 0 ? slide - 1 : skip - 1;

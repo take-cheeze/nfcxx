@@ -1,0 +1,34 @@
+name: mrbbc lowerer
+description: >
+  Provide build/mrbbc/mrbbc_lower (scripts/setup-mrbbc.sh: minutes to compile, one compiler), restored from the Actions cache
+  when its sources are unchanged and built otherwise. A build is saved at once, not at the end of the job, so the jobs
+  of the same run that start later find it. The script checks the stamp's digest (the compiler's version, the flags and every
+  file the sources read), so a restored lowerer that is not this checkout's build is compiled again.
+
+runs:
+  using: composite
+  steps:
+    - name: Restore the mrbbc lowerer
+      id: lower
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          build/mrbbc/mrbbc_lower
+          build/mrbbc/mrbbc_lower.stamp
+        key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
+
+    # (a restored one is older than the checkout's sources, which would make every build that runs it ask setup-mrbbc.sh again)
+    - name: Build the mrbbc lowerer
+      shell: bash
+      run: |
+        [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
+        scripts/setup-mrbbc.sh
+
+    - name: Save the mrbbc lowerer
+      if: steps.lower.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          build/mrbbc/mrbbc_lower
+          build/mrbbc/mrbbc_lower.stamp
+        key: ${{ steps.lower.outputs.cache-primary-key }}

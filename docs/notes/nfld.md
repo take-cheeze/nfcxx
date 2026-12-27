@@ -34,7 +34,10 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   program of 40 files with `-g` is 3.7 MB rather than 6.9 MB, as GNU ld makes it. Debug strings stay as they are when one file has more
   than four fifths of them, as there is little to gain. A string that ends another one is not merged with it. Strings of wide characters
   and constants (`.rodata.cst16`) are merged the same way.
-- Thin archives, and debug sections compressed with zlib (`Nfld::Inflate`, as mrbbc's runtime has no Zlib).
+- Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
+  mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
+  slice of a String, and appending to the String then copies all of it, which made one link take a second more.
+- Objects of 65280 sections and more.
 
 rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's sanitizers, `-pg` and `--coverage` link with it.
 
@@ -87,17 +90,69 @@ commons, and strings are not merged, which the last link does. GNU ld, gold, lld
 `-Ttext-segment` (`--image-base`) moves the program; `-Ttext`, `-Tdata`, `-Tbss` and `--section-start` give a section's address, which is not
 to be before the sections that come before it. `-z max-page-size` aligns the segments, without filling the file.
 
+## Linker scripts
+
+`-T FILE` (`scripts/nfld-script.rb`) is GNU ld's language: `SECTIONS` with patterns (`KEEP`, `SORT*`, `EXCLUDE_FILE`, `ARCHIVE:FILE`), `/DISCARD/`,
+`AT`, `ALIGN`, `SUBALIGN`, `NOLOAD`, fills and data (`BYTE` ... `ASCIZ`), `MEMORY` with `> REGION AT > REGION`, `PHDRS`, `PROVIDE`, `ASSERT`, `ENTRY`,
+`INPUT`, `GROUP`, `EXTERN`, `INCLUDE`, `VERSION`, `REGION_ALIAS`, `INSERT` (into the layout of ld's default script) and the expressions. It links what
+GNU ld's own default scripts (`ld --verbose`) say, a microcontroller's flash and RAM, a kernel at -2 GiB, a vDSO, and cosmopolitan's `ape.lds`.
+`ScriptLinker` is a `Linker` whose layout the script says; without `-T` nothing changes.
+
+- The addresses are worked out again until nothing moves, as `SIZEOF` and names may come before what they stand for.
+- A value is relative to a section inside of its braces, and an address outside of them, by GNU ld's rules: `x = . - start` differs.
+- A section that no pattern takes goes after the last one like it, as with GNU ld. Gaps in code are filled with its no-operations.
+- A `--defsym` after the `-T` of a name that the script defines too is the last word on it, but the script does not see it.
+- `. = ...` backwards in a section, a full memory region, sections in the same place, unknown names: errors.
+- What differs from GNU ld: sections on one page with the same access may share a segment where ld makes two, and the sizes of the dynamic
+  tables do (nfld's are smaller).
+- Exit status 3: `OVERLAY`, `NOCROSSREFS`, `READONLY` and `TYPE` of a section, `REVERSE`, `INPUT_SECTION_FLAGS`, a file name in a pattern that is not in the
+  command line, `-r`, other formats than `elf64-x86-64`, the linker's own names (`_DYNAMIC`) in an expression.
+
+## RISC-V
+
+riscv64 programs and shared libraries are linked too (`riscv64-linux-gnu-gcc`, static, PIE or not, `-shared`):
+`scripts/nfld-riscv.rb`. The objects say what the program is for, and one for another machine, or with another float ABI,
+is an error.
+
+- Bytes go out of code once, after a first layout, with the symbols and relocations moved; then it is laid out again.
+  `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
+- A call (`auipc`, `jalr`) within 1 MiB of its target becomes a `jal`, unless `--no-relax`. That is one pass, not GNU ld's
+  repeated ones, and nothing else is relaxed (no `c.j`, nothing addressed from `gp` or `tp`); the code of the programs
+  compared is within 1% of GNU ld's.
+- TLS keeps what the compiler wrote; the GOT slots of a general-dynamic access hold module 1.
+- An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
+- Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).
+- In a program that moves, the `auipc` for a weak name that nothing defines becomes a `lui` of 0, as GNU ld does.
+- `-r`, TLS descriptors and `-static-pie` (untested: the cross C library has no `rcrt1.o`) are not done.
+
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
 encoding is per output section, so it needs no second layout.
 
 ## What it does not do
 
-An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, an output of more than 65279
+An error with exit status 3: some commands of linker scripts (above), other machines, LTO objects, a `-r` output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
+
+## Compressed debug sections
+
+`--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
+mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
+processors, in shards of 1 MiB, and what follows the loaded part is written again. `zstd` is taken and ignored.
+
+The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
+
+| | plain | zlib |
+|---|---|---|
+| nfld (native) | 0.13 s, 64.1 MB | 0.92 s, 25.3 MB |
+| mold 3.1 | 0.08 s, 63.5 MB | 0.13 s, 28.8 MB |
+| GNU ld | 0.41 s | 2.3 s, 21.8 MB |
+
+Nearly all of that time is the compressor's own loops. Their arithmetic is compiled with Float checks, because the type facts
+do not know that `String#getbyte` gives an Integer or nil; teaching them that would be the next thing to try.
 
 ## Speed
 
@@ -144,7 +199,7 @@ where one process takes 12 to 13: the children alone took 14 to 16. As the slice
 
 ## Tests
 
-`tests/nfld/run.sh` (with `options.sh`, the options above, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
+`tests/nfld/run.sh` (with `options.sh`, the options above, and `script.sh`, the linker scripts, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.
 
 `tests/nfld/programs.sh` links programs that others wrote, by the native build when it is fresh: the code generator `tools/pathb-cg` (600 KB

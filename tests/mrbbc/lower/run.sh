@@ -209,6 +209,20 @@ if [ "$BACKEND" = nfcast-rb ]; then
   fi
 fi
 
+# cc_obj OBJ ARGS...: compile to OBJ; with MRBBC_THUMB_OUTLINE=1 (cortex-m4) through scripts/thumb-outline.rb, which
+# moves repeated instruction sequences of the assembly out of line.
+cc_obj() {
+  local obj=$1
+  shift
+  if [ "${MRBBC_THUMB_OUTLINE:-0}" != 1 ] || [ "$TARGET" != cortex-m4 ]; then
+    $CC "$@" -c -o "$obj"
+    return
+  fi
+  # shellcheck disable=SC2086
+  $CC "$@" -S -o "$obj.s" && ruby "$root/scripts/thumb-outline.rb" --cc="$CC $TFLAGS" -o "$obj.ol.s" "$obj.s" \
+    && $CC $TFLAGS -c -o "$obj" "$obj.ol.s"
+}
+
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
@@ -235,7 +249,7 @@ build() {
     c_emit "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
       || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
     # shellcheck disable=SC2086
-    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
+    cc_obj "$work/$base.o" $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
     local rt_obj=$work/mrbrt.o rt_link=()
     [ -n "$onig_lib" ] && rt_link=("$onig_lib")
@@ -246,8 +260,8 @@ build() {
       ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
         || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
       # shellcheck disable=SC2086
-      $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
-        -include "$work/$base.used.h" -I"$rt" -c -o "$work/$base.rt.o" "$rt/mrbrt.c" 2> "$work/$base.err" \
+      cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+        -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
         || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
       rt_obj=$work/$base.rt.o rt_link=()
     fi

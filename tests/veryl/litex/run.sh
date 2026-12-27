@@ -6,9 +6,9 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60 (and seed 3). COPIES=dma is for copies over the bus there;
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
-# and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite.
+# and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite and on the board minimal.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -68,7 +68,9 @@ if [ -n "${CONV:-}" ]; then
     # With layers in turns seed 2 has no legal placement, 1, 3 and 4 have 62.6, 61.9 and 60.0, but 1 sends nothing on the board: so seed 3.
     # With loads of 4 bits seeds 1 to 5 have 61.3, 61.2, 57.2, 60.2 and 60.9; 1, 4 and 5 were run and pass: so seed 1. A
     # changed SoC wants its seeds looked at again, and run (docs/notes/veryl-nvdla.md).
-    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-1}
+    # With two lines of a depthwise output at a time there is no room for the lite CPU on the board: the minimal one. In simulation the lite one stays, as
+    # the tests have it compute too. Of seeds 1 to 6, 1, 4 and 5 have 64.6, 58.3 and 61.7 MHz by the analyser, and 2, 3 and 6 found no legal placement: so seed 1 again.
+    export CPU_VARIANT=${CPU_VARIANT:-$([ -n "$tty" ] && echo minimal || echo lite)} CLOCK=${CLOCK:-60} SEED=${SEED:-1}
   fi
   export CLOCK=${CLOCK:-63} CONV
   sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60} RELAYS=${RELAYS:-1})
@@ -106,14 +108,29 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
     "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED "${sizes[@]/#/-D}" -DOFF=$([ -n "${ONNX:-}" ] && echo "${OFF:-2}" || echo 0) "-DNET=\"$tmp/net.h\"" \
       "$here/../nvdla/net.cpp" -o "$tmp/net"
     "$tmp/net" "$tmp" "$tmp/inputs.bin" "$tmp/reference.bin" "$tmp/expected.bin"
+    # The runs, made here: the SoC's CPU would take long. The registers have their numbers in CONV_REGISTERS for addresses.
+    { echo '#include <stdint.h>'
+      count=0
+      for name in start $(grep -o 'X([a-z_]*, [A-Z_]*)' "$here/../nvdla/driver.h" | sed 's/X(\(.*\), .*/\1/'); do # not all are there with fewer kernels
+        echo "static void conv_${name}_write(uint32_t) {}"
+        echo "#define CSR_CONV_${name^^}_ADDR $((count++))"
+      done
+      for name in ready status cycles; do echo "static uint32_t conv_${name}_read() { return 1; }"; done
+      echo '#define CSR_CONV_DMA_OUT_STRIDE_SIZE 1'
+      echo '#define CSR_CONV_STATUS_ADDR 0'
+    } >"$tmp/registers.h"
+    # -fpermissive: the SDRAM's addresses have 32 bits
+    "${CXX:-g++}" -std=c++20 -O2 -w -fpermissive "${sizes[@]/#/-D}" -DTIMES="${TIMES:-0}" -DPAIRS="${PAIRS:-1}" "-DNET=\"$tmp/net.h\"" "-DREGISTERS=\"$tmp/registers.h\"" \
+      "$here/runs.cpp" -o "$tmp/runs"
+    "$tmp/runs" "$tmp"
     run_firmware="$(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define DIR \"$tmp\"
 #define NET \"$tmp/net.h\"
+#define RUNS_H \"$tmp/runs.h\"
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
 #define PASSES ${PASSES:-1}
 #define TIMES ${TIMES:-0}
-#define PAIRS ${PAIRS:-1}
-#define CPU_PRODUCTS $([ -n "$tty" ] && echo 20000000 || echo 1000000)
+#define CPU_PRODUCTS $([ -n "$tty" ] && [ "${CPU_VARIANT:-}" != minimal ] && echo 20000000 || echo 1000000)
 #include \"$here/cnn.cpp\""
   fi
 fi
@@ -202,7 +219,8 @@ cat >"$tmp/bin/yosys" <<EOF
 #!/bin/sh
 for script; do :; done
 sed -i "s/^synth_gowin /synth_gowin -nowidelut /; s|^write_json|techmap -map $root/scripts/veryl-lut4.v\nopt_clean\nwrite_json|" "\$script"
-exec "$root/build/veryl/venv/bin/yowasp-yosys" "\$@"
+"$root/build/veryl/venv/bin/yowasp-yosys" "\$@" || exit
+"$(command -v ruby)" "$root/scripts/veryl-dsp-registers.rb" "\$(sed -n 's/^write_json *//p' "\$script")" # each register it takes frees a LUT too
 EOF
 chmod +x "$tmp/bin/yosys"
 ln -s "$root/build/veryl/venv/bin/yowasp-nextpnr-himbaechel-gowin" "$tmp/bin/nextpnr-himbaechel"
@@ -225,7 +243,8 @@ flock 9
 # tests/veryl/board had left it at 1000000 baud, the board's USB serial bridge sometimes stopped until it was plugged in again.
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
 limit=$((90 + $(stat -c %s demo/demo.bin) / 9000)) # sending takes a second for about 11 KB
-timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END$run $tty" "$tmp/raw" >/dev/null < <(sleep $limit) &
+if [ "${CPU_VARIANT:-}" = minimal ]; then limit=$((limit + 900)); fi # which makes the layers' data and looks at their output
+timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END$run $tty" "$tmp/raw" >/dev/null < <(exec 9>&-; sleep $limit) & # without the lock, which it would keep when this is through
 term=$!
 sleep 3
 "$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; kill $term; exit 1; }

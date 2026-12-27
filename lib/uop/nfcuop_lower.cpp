@@ -52,7 +52,8 @@ ut::Tensor pad_spatial(const ut::Tensor& x, const Shape& pb, const Shape& pe, bo
   if (std::all_of(pb.begin(), pb.end(), [](int64_t v) { return v == 0; }) && std::all_of(pe.begin(), pe.end(), [](int64_t v) { return v == 0; })) return x;
   Shape before(x.ndim(), 0), after(x.ndim(), 0);
   for (size_t k = 0; k < d; k++) { before[2 + k] = pb[k]; after[2 + k] = pe[k]; }
-  if (neg_inf) return x.pad(before, after, Scalar::from_double(x.dtype(), -std::numeric_limits<double>::infinity()));
+  if (neg_inf)
+    return x.pad(before, after, x.dtype() == DType::Int8 ? Scalar::from_int(DType::Int8, -128) : Scalar::from_double(x.dtype(), -std::numeric_limits<double>::infinity()));
   return x.pad(before, after);
 }
 
@@ -188,6 +189,27 @@ ut::Tensor int8_matmul(const ut::Tensor& a, const ut::Tensor& b, const ut::Tenso
   return p;
 }
 
+// The sum of x (N, C, D1, ...) times w (M, C / group, K1, ...) under the node's window, `shape` (N, M, O1, ...), without a bias.
+ut::Tensor convolve(const Node& n, const ut::Tensor& x, const ut::Tensor& w, const Shape& shape) {
+  const size_t d = static_cast<size_t>(x.ndim()) - 2;
+  const int64_t N = x.shape()[0], C = x.shape()[1], M = w.shape()[0], G = n.attr_int("group", 1);
+  Shape kernel(w.shape().begin() + 2, w.shape().end());
+  Shape strides = attr_axes(n, "strides", d, 1), dil = attr_axes(n, "dilations", d, 1), pads = attr_axes(n, "pads", 2 * d, 0);
+  Shape pb(pads.begin(), pads.begin() + static_cast<std::ptrdiff_t>(d)), pe(pads.begin() + static_cast<std::ptrdiff_t>(d), pads.end());
+  const Shape O(shape.begin() + 2, shape.end());
+  const int64_t L = numel(O);
+  ut::Tensor xp = pad_spatial(x, pb, pe, false);
+  ut::Tensor acc;
+  for_each_index(kernel, [&](const Shape& kap) {
+    ut::Tensor p = window_slice(xp, kap, O, strides, dil).reshape({N, G, C / G, L});
+    ut::Tensor wk = w;
+    for (size_t k = 0; k < d; k++) wk = wk.slice(static_cast<int64_t>(2 + k), true, kap[k], true, kap[k] + 1, 1);
+    ut::Tensor term = ut::matmul(wk.reshape({G, M / G, C / G}), p);   // (N, G, M/G, L)
+    acc = acc.valid() ? acc + term : term;
+  });
+  return acc.reshape(shape);
+}
+
 }  // namespace
 
 ut::Tensor Lowerer::get(int id) {
@@ -292,7 +314,12 @@ ut::Tensor Lowerer::lower_one(int id) {
     }
     else if (op == "MatMul") out = ut::matmul(arg(0), arg(1));
     else if (op == "Transpose") out = n.has_attr("perm") ? arg(0).transpose(n.attr("perm")->ints) : arg(0).transpose();
-    else if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze") out = arg(0).reshape(v.shape);
+    else if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Flatten") out = arg(0).reshape(v.shape);
+    else if (op == "GlobalAveragePool") {
+      Shape axes;
+      for (size_t k = 2; k < v.shape.size(); k++) axes.push_back(static_cast<int64_t>(k));
+      out = arg(0).mean(axes, true);
+    }
     else if (op == "Expand") out = arg(0).broadcast_to(v.shape);
     else if (op == "ReduceSum" || op == "ReduceMean" || op == "ReduceMax" || op == "ReduceMin" || op == "ReduceProd") {
       ut::Axes axes = has(1) ? ints(1) : ut::Axes{};   // none: all of them
@@ -399,30 +426,84 @@ ut::Tensor Lowerer::lower_one(int id) {
       out = y;
     }
     else if (op == "Conv") {
-      ut::Tensor x = arg(0), w = arg(1);
-      const size_t d = static_cast<size_t>(x.ndim()) - 2;
-      const int64_t N = x.shape()[0], C = x.shape()[1], M = w.shape()[0], G = n.attr_int("group", 1);
-      Shape kernel(w.shape().begin() + 2, w.shape().end());
-      Shape strides = attr_axes(n, "strides", d, 1), dil = attr_axes(n, "dilations", d, 1), pads = attr_axes(n, "pads", 2 * d, 0);
-      Shape pb(pads.begin(), pads.begin() + static_cast<std::ptrdiff_t>(d)), pe(pads.begin() + static_cast<std::ptrdiff_t>(d), pads.end());
-      const Shape O(v.shape.begin() + 2, v.shape.end());
-      const int64_t L = numel(O);
-      ut::Tensor xp = pad_spatial(x, pb, pe, false);
-      ut::Tensor acc;
-      for_each_index(kernel, [&](const Shape& kap) {
-        ut::Tensor p = window_slice(xp, kap, O, strides, dil).reshape({N, G, C / G, L});
-        ut::Tensor wk = w;
-        for (size_t k = 0; k < d; k++) wk = wk.slice(static_cast<int64_t>(2 + k), true, kap[k], true, kap[k] + 1, 1);
-        ut::Tensor term = ut::matmul(wk.reshape({G, M / G, C / G}), p);   // (N, G, M/G, L)
-        acc = acc.valid() ? acc + term : term;
-      });
-      ut::Tensor y = acc.reshape(v.shape);
+      ut::Tensor y = convolve(n, arg(0), arg(1), v.shape);
       if (has(2)) {
         Shape bs(v.shape.size(), 1);
-        bs[1] = M;
+        bs[1] = v.shape[1];
         y = y + arg(2).reshape(bs);
       }
       out = y;
+    }
+    else if (op == "QLinearConv") {
+      // the sum of (x - x_zero_point) * (w - w_zero_point) and B in int32, then onnxruntime's requantization (see QLinearMatMul). The padding
+      // is after the zero point is taken off, so it is the real 0.
+      const int64_t M = v.shape[1];
+      auto per_kernel = [&](size_t k, const Shape& s) { const ut::Tensor p = arg(k); return p.size() == 1 ? p.reshape({}) : p.reshape(s); };
+      Shape ws(v.shape.size(), 1), bs(v.shape.size(), 1);
+      ws[0] = M;
+      bs[1] = M;
+      const ut::Tensor x = arg(0).astype(DType::Int32) - per_kernel(2, {}).astype(DType::Int32);
+      const ut::Tensor w = arg(3).astype(DType::Int32) - per_kernel(5, ws).astype(DType::Int32);
+      ut::Tensor acc = convolve(n, x, w, v.shape);
+      if (has(8)) acc = acc + arg(8).reshape(bs);
+      const ut::Tensor m = per_kernel(1, {}) * per_kernel(4, bs) / per_kernel(6, {});
+      const ut::Tensor yz = per_kernel(7, {});
+      out = saturate_int8(acc.astype(DType::Float32) * m, &yz);
+    }
+    else if (op == "QLinearAdd") {
+      auto one = [&](size_t k) { return arg(k).reshape({}); };
+      auto side = [&](size_t k) { return (arg(k).astype(DType::Int32) - one(k + 2).astype(DType::Int32)).astype(DType::Float32) * (one(k + 1) / one(6)); };
+      const ut::Tensor yz = one(7);
+      out = saturate_int8(side(0) + side(3), &yz);
+    }
+    else if (op == "QLinearAveragePool" || op == "QLinearGlobalAveragePool") {
+      // the int32 sum of x - x_zero_point under the window, times x_scale / (y_scale * how many there are)
+      auto one = [&](size_t k) { return arg(k).reshape({}); };
+      const ut::Tensor x = arg(0).astype(DType::Int32) - one(2).astype(DType::Int32);
+      const ut::Tensor yz = one(4);
+      ut::Tensor sum, count;
+      if (op == "QLinearGlobalAveragePool") {
+        Shape axes;
+        int64_t size = 1;
+        for (int64_t k = 2; k < x.ndim(); k++) { axes.push_back(k); size *= x.shape()[static_cast<size_t>(k)]; }
+        sum = x.sum(ut::Axes(axes.begin(), axes.end()), true);
+        out = saturate_int8(sum.astype(DType::Float32) * (one(1) / (one(3) * static_cast<double>(size))), &yz);
+      } else {
+        const size_t d = static_cast<size_t>(x.ndim()) - 2;
+        Shape kernel = attr_axes(n, "kernel_shape", d, 1), strides = attr_axes(n, "strides", d, 1), dil = attr_axes(n, "dilations", d, 1);
+        Shape pads = attr_axes(n, "pads", 2 * d, 0);
+        Shape pb(pads.begin(), pads.begin() + static_cast<std::ptrdiff_t>(d)), pe(pads.begin() + static_cast<std::ptrdiff_t>(d), pads.end());
+        const Shape O(v.shape.begin() + 2, v.shape.end()), in(x.shape().begin() + 2, x.shape().end());
+        ut::Tensor xp = pad_spatial(x, pb, pe, false);
+        for_each_index(kernel, [&](const Shape& kap) {
+          ut::Tensor t = window_slice(xp, kap, O, strides, dil);
+          sum = !sum.valid() ? t : sum + t;
+        });
+        Shape ds(v.shape.size(), 1);
+        std::copy(O.begin(), O.end(), ds.begin() + 2);
+        count = s_.from(average_divisors(in, O, kernel, strides, dil, pb, n.attr_int("count_include_pad", 0) != 0, DType::Float32)).reshape(ds);
+        out = saturate_int8(sum.astype(DType::Float32) * (one(1) / (one(3) * count)), &yz);
+      }
+    }
+    else if (op == "QGemm") {
+      // QLinearMatMul's product and requantization, with A and B transposed first as the attributes say and Bias (scaled by
+      // a_scale * b_scale) added to the int32 sum
+      ut::Tensor a = arg(0), b = arg(3);
+      if (n.attr_int("transA", 0) != 0) a = a.transpose();
+      if (n.attr_int("transB", 0) != 0) b = b.transpose();
+      const ut::Tensor za = arg(2).reshape({}).astype(DType::Int32);
+      const ut::Tensor zb = along_axis(arg(5), 2, 1).astype(DType::Int32);
+      ut::Tensor acc = int8_matmul(a, b, &za, &zb);
+      if (has(6)) acc = acc + arg(6);
+      const ut::Tensor m = arg(1).reshape({}) * along_axis(arg(4), 2, 1) / arg(7).reshape({});
+      const ut::Tensor yz = arg(8).reshape({});
+      out = saturate_int8(acc.astype(DType::Float32) * m, &yz);
+    }
+    else if (op == "QLinearSoftmax") {
+      auto one = [&](size_t k) { return arg(k).reshape({}); };
+      const ut::Tensor x = (arg(0).astype(DType::Int32) - one(2).astype(DType::Int32)).astype(DType::Float32) * one(1);
+      const ut::Tensor yz = one(4);
+      out = saturate_int8(x.softmax(n.attr_int("axis", -1)) / one(3), &yz);
     }
     else if (op == "MaxPool" || op == "AveragePool") {
       ut::Tensor x = arg(0);
