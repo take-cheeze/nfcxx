@@ -501,10 +501,10 @@ const RegisterExtension reg({
      {"bugprone-move-forwarding-reference", 1, false, nullptr},
      {"bugprone-forward-declaration-namespace", 1, false, nullptr},
      {"cert-ctr56-cpp", 2, false, "bugprone-pointer-arithmetic-on-polymorphic-object"},
-     {"bugprone-unchecked-string-to-number-conversion", 1, false, "cert-err34-c"},
+     {"bugprone-unchecked-string-to-number-conversion", 2, false, nullptr},
     },
     {},
-    {"bugprone-unchecked-string-to-number-conversion"},
+    {},
     tokens,
     post,
 });

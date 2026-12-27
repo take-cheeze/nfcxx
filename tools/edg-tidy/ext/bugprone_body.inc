@@ -544,6 +544,79 @@ static void check_memcpy_cast(an_expr_node_ptr call) {
   report(call, "bugprone-bitwise-pointer-cast", "do not use 'memcpy' to cast between pointers");
 }
 
+/* ---- unchecked-string-to-number-conversion ---- */
+
+/* The number the first numeric conversion of a scanf format reads: its words
+   and the function to use instead. */
+static bool scanned_number(const std::string &f, const char **kind, const char **use) {
+  for (size_t i = 0; i + 1 < f.size(); ++i) {
+    if (f[i] != '%') continue;
+    size_t j = i + 1;
+    if (f[j] == '%' || f[j] == '*') {
+      i = j;
+      continue;
+    }
+    while (j < f.size() && isdigit((unsigned char)f[j])) ++j;
+    std::string length;
+    while (j < f.size() && strchr("hljztLq", f[j]) != NULL) length += f[j++];
+    if (j >= f.size()) return false;
+    const char c = f[j];
+    if (c == '[') return false;
+    const bool wide = length == "ll" || length == "q";
+    if (strchr("di", c) != NULL) {
+      *kind = "an integer value";
+      *use = wide ? "strtoll" : length == "j" ? "strtoimax" : "strtol";
+      return true;
+    }
+    if (strchr("ouxX", c) != NULL) {
+      *kind = "an unsigned integer value";
+      *use = wide ? "strtoull" : length == "j" ? "strtoumax" : "strtoul";
+      return true;
+    }
+    if (strchr("aAeEfFgG", c) != NULL) {
+      *kind = "a floating-point value";
+      *use = length == "l" ? "strtod" : length == "L" ? "strtold" : "strtof";
+      return true;
+    }
+    i = j;
+  }
+  return false;
+}
+
+static void check_string_to_number(an_expr_node_ptr call) {
+  a_routine_ptr r = callee_of(call);
+  if (r == NULL || r->source_corresp.is_class_member) return;
+  const std::string n = name_of(&r->source_corresp);
+  const char *kind = "an integer value", *use = "strtol";
+  if (n == "atoll") {
+    use = "strtoll";
+  } else if (n == "atof") {
+    kind = "a floating-point value";
+    use = "strtod";
+  } else if (n != "atoi" && n != "atol") {
+    int format;
+    if (n == "scanf" || n == "vscanf") format = 0;
+    else if (n == "sscanf" || n == "fscanf" || n == "vsscanf" || n == "vfscanf") format = 1;
+    else return;
+    an_expr_node_ptr a = args_of(call);
+    for (int i = 0; i < format && a != NULL; ++i) a = a->next;
+    a = strip(a);
+    while (a != NULL && a->kind == enk_operation) a = strip(operands(a));
+    if (a == NULL || a->kind != enk_constant) return;
+    a_constant_ptr c = a->variant.constant.ptr;
+    if (c->kind == ck_address && c->variant.address.kind == abk_constant) {
+      c = c->variant.address.variant.constant;
+    }
+    if (c == NULL || c->kind != ck_string) return;
+    const std::string text(c->variant.string.value, (size_t)c->variant.string.length);
+    if (!scanned_number(text, &kind, &use)) return;
+  }
+  report(call, "bugprone-unchecked-string-to-number-conversion",
+         "'" + n + "' used to convert a string to " + kind +
+             ", but function will not report conversion errors; consider using '" + use +
+             "' instead");
+}
+
 /* ---- allocations ---- */
 
 static bool is_throwing_new(an_expr_node_ptr e) {
@@ -805,6 +878,7 @@ struct BodyChecks : Visitor {
     check_fold(e);
     check_char_ostream(e);
     check_memcpy_cast(e);
+    check_string_to_number(e);
     an_expr_node_ptr a = args_of(e);
     check_view_data(a);
     if (bad_alloc_caught()) check_two_news(a);

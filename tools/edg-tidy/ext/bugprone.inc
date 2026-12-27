@@ -603,11 +603,23 @@ struct Escapes : Throws {
   }
 };
 
-static std::unordered_set<const void *> throws_nothing;
+static std::unordered_set<const void *> throws_nothing, throws_something;
+static std::vector<std::pair<const void *, std::vector<a_type_ptr>>> thrown_by;
+/* Times recursion was cut short; a result computed across a cut is not kept. */
+static unsigned escape_cuts = 0;
 
 static std::vector<a_type_ptr> escaping(a_routine_ptr r, std::unordered_set<const void *> &active) {
   if (throws_nothing.count(r) != 0) return {};
-  if (!active.insert(r).second || active.size() > 64) return {};
+  if (throws_something.count(r) != 0) {
+    for (const auto &k : thrown_by) {
+      if (k.first == r) return k.second;
+    }
+  }
+  if (active.size() >= 64 || !active.insert(r).second) {
+    ++escape_cuts;
+    return {};
+  }
+  const unsigned cuts = escape_cuts;
   Escapes es(active);
   Walker w(es);
   w.body(r);
@@ -618,7 +630,14 @@ static std::vector<a_type_ptr> escaping(a_routine_ptr r, std::unordered_set<cons
     for (a_type_ptr o : out) known = known || o == t;
     if (!known) out.push_back(t);
   }
-  if (active.empty() && out.empty()) throws_nothing.insert(r);
+  if (cuts == escape_cuts) {
+    if (out.empty()) {
+      throws_nothing.insert(r);
+    } else {
+      throws_something.insert(r);
+      thrown_by.emplace_back(r, out);
+    }
+  }
   return out;
 }
 
