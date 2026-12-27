@@ -173,7 +173,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -503,6 +503,7 @@ emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMIT
 nofp = 0
 nounwind = 0
 nosib = 0
+optsize = 0
 guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
@@ -586,6 +587,7 @@ while !args.empty?
   when /\A--as-opt=/ then asopt << x.delete_prefix("--as-opt=")
   when "--no-unwind" then nounwind = 1
   when "--no-sibling-calls" then nosib = 1   # -fno-optimize-sibling-calls
+  when "--optsize", "-Os", "-Oz" then optsize = 1
   when "--vectorize" then vectorize = 1
   when "--no-vectorize" then vectorize = 0
   when "--vectorize-assoc" then assoc = 1
@@ -609,6 +611,7 @@ while !args.empty?
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
   when "--modules_directory", "--create_module_interface" then opts.push(x, args.shift.to_s)
+  when /\A--create[-_]pch=/, /\A--use[-_]pch=/, "--pch-verbose", "--pch_verbose" then opts << x
   when "-include" then opts.push("-include", args.shift.to_s)
   when /\A-[IDU]./, /\A-std=(c|gnu)\+\+/, /\A-std=(c|gnu)(89|99|11|17|18|23)\z/,
        "--freestanding", "--eh-runtime", "--cuda"
@@ -674,9 +677,27 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
+# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
+def tmo_status(timeout_s, *cmd, **io)
+  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
+  if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
+    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
+  else
+    status_of(*env, *cmd, **io)
+  end
+end
+
 # (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
 if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
+end
+
+# --create-pch=FILE (or NFCXX_PATHB_CREATE_PCH from scripts/nfcxx-pch.rb): front-end only, no IR lowering, borrowck, or codegen.
+if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && (opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } || !ENV["NFCXX_PATHB_CREATE_PCH"].to_s.empty?)
+  pch_flag = opts.any? { |o| o.start_with?("--create-pch=", "--create_pch=") } ? [] : ["--create-pch=#{ENV["NFCXX_PATHB_CREATE_PCH"]}"]
+  frc = tmo_status(timeout_s, *dump_cmd, "--no-emit", *pch_flag, *dump_opts, *opts, src, out: File::NULL)
+  warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
+  exit frc
 end
 
 # What makes the assembly (docs/notes/pathb-cg.md); NFCXX_PATHB_IL stops at the IL
@@ -709,16 +730,6 @@ debug = []
 if debug_on == 1
   debug = ["--debug-lines"]
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
-end
-
-# run a stage under --timeout (timeout(1) when it is there): its status. CMD may start with an environment Hash (system's).
-def tmo_status(timeout_s, *cmd, **io)
-  env = cmd.first.is_a?(Hash) ? [cmd.shift] : []
-  if timeout_s != "0" && !ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "timeout")) }
-    status_of(*env, "timeout", "-k", "5", timeout_s, *cmd, **io)
-  else
-    status_of(*env, *cmd, **io)
-  end
 end
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
@@ -1015,6 +1026,7 @@ ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # (QBE makes tail calls on amd64_sysv only: elsewhere, and in the mruby emitter's debug route, there is nothing to turn off)
 ldopt << "--no-sibling-calls" if nosib != 0 && emitter == "ssa"
+ldopt << "--optsize" if optsize != 0 && emitter == "ssa"
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
 if vectorize.nil?

@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 
 # ptxas-occupancy.rb PTXAS -arch=sm_NN IN.ptx -o OUT.cubin: ptxas, then once more with a register cap for the kernels that
-# miss one more block per SM by at most one allocation step (8 registers a thread). The device driver runs it in place of
+# miss one more block per SM by at most one allocation step (8 registers a thread), or a quarter more blocks by at most a
+# fifth of their registers. The device driver runs it in place of
 # ptxas (scripts/nfcxx-cuda-device.rb; NFCXX_CUDA_OCCUPANCY=0 runs ptxas alone).
 #
 # A kernel with __launch_bounds__ (.maxntid N in the PTX) leaves ptxas free to use up to 255 registers a thread, and it
@@ -12,8 +13,9 @@
 # such entry (no .maxnreg of its own) that keeps fewer than half the SM's warps resident, the PTX gets `.maxnreg C`, C the
 # most registers that still give the next block, and ptxas runs again; a cap is kept only where that compile spills
 # nothing and its stack frame is no larger, else the entry is compiled as it was. Registers are counted as the GPU
-# allocates them (in steps of 8 a thread, 64K a SM), with the SM's warp and block limits and the kernel's static shared
-# memory; a kernel whose next block is not reachable that way, or more than one step away, is left alone. A kernel with
+# allocates them (in steps of 8 a thread, 16K in each of the SM's four partitions), with the SM's warp and block limits and the kernel's static shared
+# memory; a kernel whose next block is not reachable that way, or further away, is left alone. InstantGS's backward render
+# (blocks of one warp) took 114 registers, 16 warps per SM; in 96, nvcc's count, 20 run and it spills nothing. A kernel with
 # half the warps or more already hides its latency: the q4_0 mul_mat_vec_q without the gate (10 blocks of 4 warps, 40
 # of 48) capped from 48 to 40 registers took 9.93 us per call in decode instead of 9.69. Only performance changes: the
 # code is the same program either way.
@@ -105,8 +107,13 @@ end
 fail_with(first, status) unless status.success?
 rep = report(first)
 
+# A warp's registers are in one of the SM's four partitions, 16K each: the warps that fit are those of a partition, times four. (One
+# pool of 64K gives the same for blocks of 4 warps, but 18 warps at 112 registers, where 16 run.)
+PARTITIONS = 4
+PARTITION_REGS = 65536 / PARTITIONS
 blocks = lambda do |regs, warps, smem|
-  b = [65536 / (((regs + 7) / 8 * 8) * 32 * warps), max_warps / warps, max_blocks].min
+  fit = PARTITIONS * (PARTITION_REGS / ((regs + 7) / 8 * 8 * 32))
+  b = [fit / warps, max_warps / warps, max_blocks].min
   b = [b, smem_sm / (smem + 1024)].min if smem.positive?
   b
 end
@@ -123,9 +130,12 @@ bounds.each do |name, threads|
   nxt = now + 1
   next if nxt * warps > max_warps || nxt > max_blocks
   next if e[:smem].positive? && nxt * (e[:smem] + 1024) > smem_sm
-  cap = 65536 / (nxt * warps * 32) / 8 * 8
+  cap = PARTITION_REGS / ((nxt * warps + PARTITIONS - 1) / PARTITIONS * 32) / 8 * 8
   cap = 255 if cap > 255
-  next if cap < 32 || (e[:regs] + 7) / 8 * 8 - cap > 8 || cap >= e[:regs]
+  # one allocation step, or a fifth of the registers for a quarter more blocks (120 to 96: a fifth warp in each partition)
+  have = (e[:regs] + 7) / 8 * 8
+  far = blocks.call(cap, warps, e[:smem]) * 4 >= now * 5 ? have / 5 : 8
+  next if cap < 32 || have - cap > [8, far].max || cap >= e[:regs]
   caps[name] = cap
 end
 

@@ -2342,8 +2342,14 @@ def sroa_function(children, counter)
           group_fields[ga].to_a.each do |k, t|
             e = k + scalar_size_of(t).to_i
             next if e <= oa || k >= oa + bytes
-            if k < oa || e > oa + bytes   # cut at the edge: bytes on both sides of it
-              (k...e).each { |q| (acc[ga][q] ||= {})["unsigned_char"] = true }
+            if k < oa || e > oa + bytes   # cut at the edge: the widest aligned pieces on both sides of it
+              q = k
+              while q < e
+                edge = [oa, oa + bytes, e].find { |x| x > q }
+                w = [4, 2, 1].find { |c| q % c == 0 && q + c <= edge }
+                (acc[ga][q] ||= {})[SPLIT_INT[w]] = true
+                q += w
+              end
               changed = true
               next
             end

@@ -1,0 +1,1 @@
+- `tools/axera/program_gen.py`: 4-bit weights for the linear layers of joined AX650 / AX8850 programs, with 16-bit activations. A PLaMo 3 layer takes 2.8 ms instead of 4.8 for one row and 4.5 instead of 5.7 for 32. `joined_layer.py --codes` builds the layers from GPTQ codes.

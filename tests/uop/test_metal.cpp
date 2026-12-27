@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -213,6 +215,56 @@ static void edge_cases(bool gpu) {
   }
 }
 
+// State on the device: c' = c / 2 + x beside an output that reads c, and weights given once.
+static void state_cases() {
+  ut::Session s;
+  const Shape sh{9, 21};
+  const auto x = s.placeholder("x", sh), c = s.placeholder("c", sh), w = s.placeholder("w", {21, 5}), next = c * 0.5 + x;
+  const MetalProgram p = render_metal({ut::matmul(c, w).uop(), next.uop(), next.uop()});
+  const auto m = MetalModule::build(p, {{"c", 1}});
+  const Array a = random_array(sh, 1), b = random_array(sh, 2), ws = random_array({21, 5}, 3);
+  Array now = a;
+  for (Scalar& v : now.data) v.f = 0;
+  bool threw = false;
+  try { m->run({{"x", a}}); } catch (const Error&) { threw = true; }
+  check(threw, "weights that were never given");
+  m->write("w", ws);
+  for (int step = 0; step < 7; step++) {
+    std::map<std::string, Array> f{{"x", step % 2 ? a : b}};
+    if (step == 4) f["c"] = now = b;   // given for one run
+    if (step == 5) m->write("c", now = a);
+    const std::string who = "state, run " + std::to_string(step);
+    const std::vector<Array> got = m->run(f);
+    f["w"] = ws;
+    f["c"] = now;
+    check(rel_err(got[0], evaluate_array(ut::matmul(c, w).uop(), f)) <= 1e-5, who + ": the other output");
+    now = evaluate_array(next.uop(), f);
+    check(got[1].data.empty() && got[1].shape == sh && rel_err(got[2], now) <= 1e-6 && rel_err(m->read("c"), now) <= 1e-6, who);
+    if (step == 2) { m->time_ms(3); m->kernel_us(); check(rel_err(m->read("c"), now) <= 1e-6, "timing leaves the state"); }
+  }
+  // raw: null inputs keep what is there, null outputs are not read
+  std::vector<float> to(now.data.size(), -7), y(45);
+  std::vector<const void*> in(3, nullptr);
+  m->run_raw(in, {nullptr, to.data(), nullptr});
+  now = evaluate_array(next.uop(), {{"x", b}, {"c", now}});
+  bool right = true;
+  for (size_t k = 0; k < to.size(); k++) right &= std::fabs(to[k] - now.data[k].f) <= 1e-5;
+  m->run_raw(in, {y.data(), nullptr, nullptr});
+  const Array ref = evaluate_array(ut::matmul(c, w).uop(), {{"c", now}, {"w", ws}});
+  for (size_t k = 0; k < y.size(); k++) right &= std::fabs(y[k] - ref.data[k].f) <= 1e-4;
+  check(right, "state: raw");
+
+  auto refused = [](const MetalProgram& q, const std::map<std::string, int>& state, const std::string& what) {
+    try { MetalModule::build(q, state); check(false, "accepted: " + what); }
+    catch (const Error& e) { check(std::string(e.what()).find(what) != std::string::npos, what + ": " + e.what()); }
+  };
+  refused(p, {{"z", 1}}, "no input z");
+  refused(p, {{"c", 3}}, "no output 3");
+  refused(p, {{"c", 0}}, "another shape");
+  refused(p, {{"c", 1}, {"x", 1}}, "of two states");
+  refused(render_metal({ut::matmul(c, w).uop(), next.uop()}, {true, true, {"w"}}), {{"w", 1}}, "in 16 bits");
+}
+
 int main(int argc, char** argv) {
   std::string why;
   const bool gpu = metal_available(&why);
@@ -221,6 +273,7 @@ int main(int argc, char** argv) {
   std::deque<ut::Session> ss;
   for (const Case& c : net_cases(ss)) run_case(c, gpu);
   edge_cases(gpu);
+  if (gpu) state_cases();
 
   {
     ut::Session s;
@@ -260,6 +313,31 @@ int main(int argc, char** argv) {
   check(threw, "a kernel of 41 buffers is refused");
 
   if (gpu && argc > 1 && !std::strcmp(argv[1], "bench")) {
+    {   // a cache of 2048 x 1024 beside weights of 4096 x 1024: whole runs, where they stay and where they go to the host and back
+      ut::Session s;
+      const auto w = s.placeholder("w", {4096, 1024}), c = s.placeholder("c", {2048, 1024}), x = s.placeholder("x", {1, 1024});
+      const MetalProgram p = render_metal({ut::matmul(x, w.transpose({1, 0})).uop(), (c + x).uop()});
+      const auto stays = MetalModule::build(p, {{"c", 1}}), goes = MetalModule::build(p);
+      const std::vector<float> cache(2048 * 1024), weights(4096 * 1024), row(1024);
+      std::vector<float> next(cache.size()), out(4096);
+      std::vector<const void*> in;
+      for (const CInput& i : p.inputs) in.push_back(i.name == "w" ? weights.data() : i.name == "c" ? cache.data() : row.data());
+      stays->run_raw(in, {out.data(), nullptr});
+      std::vector<const void*> later;
+      for (const CInput& i : p.inputs) later.push_back(i.name == "x" ? row.data() : nullptr);
+      auto median = [](const std::function<void()>& f) {
+        std::vector<double> t;
+        for (int i = 0; i < 41; i++) {
+          const auto t0 = std::chrono::steady_clock::now();
+          f();
+          t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(t.begin(), t.end());
+        return t[20];
+      };
+      std::printf("a cache of 8 MB and weights of 16 MB: %.3f ms a run", median([&] { stays->run_raw(later, {out.data(), nullptr}); }));
+      std::printf(", %.3f ms if the host has them\n", median([&] { goes->run_raw(in, {out.data(), next.data()}); }));
+    }
     for (const int64_t N : {512, 1024, 2048, 4096}) {
       const struct { const char* name; MetalOptions o; } modes[] = {{"fp32", {true, false, {}}}, {"fp16, inputs copied", {true, true, {}}}, {"fp16, half inputs", {true, true, {"a", "b"}}}};
       for (const auto& mode : modes) {

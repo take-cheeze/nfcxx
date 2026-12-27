@@ -37,7 +37,9 @@ int main(int, char **argv) {
         std::vector<std::vector<int8_t>> all = {x}; // the input and each layer's output
         for (const auto &n : net) {
             y.assign(n.l.out_bytes(), 0);
-            plain(n.l, all[n.from].data(), (const int8_t *)weights.data() + n.weight, (const int16_t *)(operands.data() + n.operand), y.data(), all[n.with].data());
+            std::vector<int8_t> weight(n.l.kernels() * n.l.kernel_bytes());
+            unpack(n.l, (const int8_t *)weights.data() + n.weight, weight.data());
+            plain(n.l, all[n.from].data(), weight.data(), (const int16_t *)(operands.data() + n.operand), y.data(), all[n.with].data());
             all.push_back(y);
         }
         const Layer &last = net[sizeof net / sizeof *net - 1].l;

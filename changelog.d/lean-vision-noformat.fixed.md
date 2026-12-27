@@ -1,0 +1,1 @@
+- `noformat` works in `scripts/vision_ffmpeg.py` when it leaves the frames as they are. The notes listed it, but it was refused.

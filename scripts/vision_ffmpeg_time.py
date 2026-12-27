@@ -1,0 +1,372 @@
+"""The filters of an ffmpeg graph that make a frame of several frames of the video, or other numbers of frames than they get.
+
+FILTERS is as in scripts/vision_ffmpeg_filters.py. Such a filter asks its frame for those of other times (Frame.times), and answers
+the frame that it makes, or Results if one run makes several. The arithmetic is that of scripts/vision_filters_time.py.
+"""
+import numpy as np
+
+import vision_ffmpeg_filters as base
+from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _choice, _float, _int, _is, _planes, colour, f32, one, pick
+from vision_ffmpeg_text import switch
+
+_TOP = {"top": 0, "t": 0, "0": 0, "bottom": 1, "b": 1, "1": 1}
+_MARK = ("tff", "bff")
+
+
+# --- windows
+
+def _tmix(f, o):
+    n = _int(o, "frames", 3, 1, 1024)
+    if n > 32:
+        raise ValueError(f"{n} frames")
+    return base._mix(f.times(range(1 - n, 1)), {"weights": "1 1 1"} | o, True) if n > 1 else f
+
+
+def _tmedian(f, o):
+    r = _int(o, "radius", 1, 1, 127)
+    if r > 7:
+        raise ValueError(f"the radius {r}")
+    return base._xmedian(f.times(range(-r, r + 1), False, first=r, after=r, late=-r, least=2 * r + 1), o)
+
+
+def _with_previous(run):
+    """tblend and tlut2: the first frame makes none."""
+    return lambda f, o: run(f.times([0, -1], False, first=1, least=2), o)
+
+
+def _amplify(f, o):
+    r = _int(o, "radius", 2, 1, 63)
+    if r > 16:
+        raise ValueError(f"the radius {r}")
+    k = {n: float(f32(_float(o, n, d, 0, 65535))) for n, d in (("factor", 2), ("threshold", 10), ("tolerance", 0), ("low", 65535), ("high", 65535))}
+    k |= {n: int(k[n]) for n in ("low", "high")}
+    fs = f.times(range(-r, r + 1), False, first=r + 1, after=r, late=-r, least=2 * r + 2)
+    out, bits = fs[r], _int(o, "planes", 7, 0, 15)
+    before = out.fork()
+    for p in range(len(out.sub)):
+        if bits >> p & 1:
+            fs[r] = before
+            fs[0].on([p], "amplify", others=fs[1:], **k)
+            out.names[p] = fs[0].names[p]
+    return out
+
+
+def _atadenoise(f, o):
+    n = _int(o, "s", 9, 5, 129) | 1
+    if n > 33:
+        raise ValueError(f"{n} frames")
+    serial = _choice(o, "a", "p", {"p": 0, "0": 0, "s": 1, "1": 1})
+    fs = f.times(range(-(n // 2), n // 2 + 1), least=n // 2, end=n // 2)  # behind the last frame it takes that one again
+    out = fs[n // 2].fork()
+    for p in range(len(f.sub)):
+        a, b = (int(f32(_float(o, f"{p}{k}", d, 0, most)) * f32(256) - f32(1)) for k, d, most in (("a", .02, .3), ("b", .04, 5)))
+        if _float(o, f"{p}s", 32767, 0, 32767) != 32767:
+            raise ValueError("sigma")
+        if _int(o, "p", 7, 0, 15) >> p & 1:
+            if min(a, b) < 0:
+                raise ValueError("a threshold of 0")
+            fs[0].on([p], "atadenoise", others=fs[1:], thresholds=[a, b], serial=serial)
+            out.names[p] = fs[0].names[p]
+    return out
+
+
+def _dedot(f, o):
+    what = o.get("m", "dotcrawl+rainbows").split("+")
+    if any(w not in ("dotcrawl", "rainbows", "0", "1", "2", "3") for w in what):
+        raise ValueError(f"m={o['m']}")
+    lt, tl, tc, ct = (int(f32(_float(o, k, d, 0, 1)) * f32(255)) for k, d in (("lt", .079), ("tl", .079), ("tc", .058), ("ct", .019)))
+    fs = f.times([-2, -1, 0, 1, 2], least=2)
+    out = fs[2].fork()
+    for p, name, on, a in [(0, "dotcrawl", {"dotcrawl", "1", "3"}, {"spatial": lt, "temporal": tl})] + [
+            (p, "rainbows", {"rainbows", "2", "3"}, {"temporal": tc, "least": ct}) for p in (1, 2)]:
+        if on & set(what):
+            fs[0].on([p], name, others=fs[1:], **a)
+            out.names[p] = fs[0].names[p]
+    return out
+
+
+# --- interlaced video
+
+_PARITY = {"tff": "tff", "0": "tff", "bff": "bff", "1": "bff", "auto": None, "-1": None}
+_DEINT = {"all": 0, "0": 0, "interlaced": 1, "1": 1}
+
+
+def _deinterlace(name, modes, default):
+    def add(f, o):
+        parity = _choice(o, "parity", "auto", _PARITY)
+        mode = _choice(o, "mode", default, modes)
+        if _choice(o, "deint", "all", _DEINT) and not f.interlaced():
+            return f
+        tff = (parity or f.interlaced() or "tff") == "tff"
+        if f.h < (4 if name == "bwdif" else 3) or f.w < 3:
+            raise ValueError(f"{f.w}x{f.h}")
+        fs = f.times([-1, 0, 1], least=1 if name == "yadif" else 2)
+        out, alone = Results(), "inner" if f.like[3] else "all"
+        for second in range(1 + mode % 2):
+            g, prev = fs[1].fork(), fs[0].fork()
+            for p in range(len(f.sub)):
+                if name == "w3fdif":  # what it calls the first field is the other one
+                    g.on([p], name, others=[fs[2 if second else 0]], made=int(second != tff), complex=_choice(o, "filter", "complex", {"simple": 0, "0": 0, "complex": 1, "1": 1}))
+                    continue
+                more = {"spatial": int(mode < 2)} if name == "yadif" else {"intra": alone if ("last" if second else "first") in f.edge else "none"}
+                prev.on([p], name, others=fs[1:], made=int(tff) ^ second, second=second, **more)
+                g.names[p] = prev.names[p]
+            g.field = None
+            if name == "bwdif":
+                g.edges |= {"last" if second else "first"}
+            out.append(g)
+        return out if len(out) > 1 else out[0]
+    return add
+
+
+def _kerndeint(f, o):
+    threshold, order, how, two_way = _int(o, "thresh", 10, 0, 255), *(int(switch(o.get(k, "0"))) for k in ("order", "map", "twoway"))
+    if switch(o.get("sharp", "0")) and not how:
+        raise ValueError("sharp")
+    fs = f.times([-1, 0])
+    everywhere = int("first" in f.edge or not threshold)
+    for p in range(len(f.sub)):
+        fs[0].on([p], "kerndeint", others=fs[1:], made=order, threshold=threshold, two_way=two_way, all=everywhere, alone=int("first" in f.edge), range=[16, 240 if p else 235], color=(128 if p else 235) if how else -1)
+    fs[0].field = None
+    fs[0].edges |= {"first"}
+    return fs[0]
+
+
+def _phase(f, o):
+    mode = _choice(o, "mode", "A", {"p": None, "0": None, "t": 1, "1": 1, "b": 0, "2": 0})
+    if mode is None:
+        return f
+    fs = f.times([0, -1])
+    for p in range(len(f.sub)):
+        y = np.arange(f.size(p)[0])
+        pick(fs, p, np.where(y % 2 == mode, y + len(y), y))
+    return fs[0]
+
+
+def _woven(fs, upper, h):
+    """A frame of the height h whose even rows are those of fs[not upper], and the odd ones those of the other."""
+    f = fs[0]
+    for p, (_, sh) in enumerate(f.sub):
+        n, rows = f.size(p)[0], np.arange(-(-h >> sh))
+        if rows[-1] // 2 >= n:
+            raise ValueError(f"{f.h} rows of {f.fmt}")
+        pick(fs, p, rows // 2 + n * (rows % 2 != (0 if upper else 1)))
+    f.h = h
+    return f
+
+
+def _fields(fs, upper):
+    """A frame of the even rows of the one and the odd rows of the other: upper: the even rows are those of the first."""
+    for p in range(len(fs[0].sub)):
+        n = np.arange(fs[0].size(p)[0])
+        pick(fs, p, np.where((n % 2 == 0) == upper, n, n + len(n)))
+    return fs[0]
+
+
+def _marked(f, mark):
+    f.field = mark
+    return f
+
+
+def _weave(f, o):
+    first = _choice(o, "first_field", "top", _TOP)
+    return _marked(_woven(f.times([0, 1], False, step=2, after=1, least=2), not first, 2 * f.h), _MARK[first])
+
+
+def _doubleweave(f, o):
+    first = _choice(o, "first_field", "top", _TOP)
+    out = Results()
+    for i in (0, 1):
+        g = _woven(f.times([i, i + 1], False, step=2, after=i + 1, least=2), bool(first) == bool(i), 2 * f.h)
+        out.append(_marked(g, _MARK[first]))
+    return out
+
+
+def _separatefields(f, o):
+    if f.h % (2 << f.sub[-1][1]):
+        raise ValueError(f"{f.h} rows of {f.fmt}")
+    second = f.interlaced() == "tff"  # the other field is first in a frame without a mark
+    out = Results()
+    for start in (not second, second):
+        g = f.fork()
+        for p in range(len(f.sub)):
+            g.on([p], "field", type="bottom" if start else "top")
+        g.h, g.field = f.h // 2, None
+        out.append(g)
+    return out
+
+
+_MODES = "merge drop_even drop_odd pad interleave_top interleave_bottom interlacex2 mergex2".split()
+_FLAGS = {"low_pass_filter": 1, "vlpf": 1, "complex_filter": 2, "cvlpf": 2, "exact_tb": 0, "bypass_il": 4, "0": 0}
+
+
+def _tinterlace(f, o):
+    mode = _choice(o, "mode", "merge", {n: n for n in _MODES} | {str(i): n for i, n in enumerate(_MODES)})
+    flags = [_FLAGS.get(w) for w in o.get("flags", "0").split("+")]
+    if None in flags:
+        raise ValueError(f"flags={o['flags']}")
+    if mode.startswith("interleave"):
+        return _interleaved(f, mode == "interleave_top", max((v for v in flags if v < 4), default=0), 4 in flags)
+    if mode.startswith("drop"):
+        odd = int(mode == "drop_odd")
+        return f.times([odd], False, step=2, after=1, late=odd, least=2)[0]
+    if mode in ("merge", "mergex2", "pad") and (f.h % 2 and f.sub[-1][1]):
+        raise ValueError(f"{f.h} rows of {f.fmt}")
+    if mode == "merge":
+        return _marked(_woven(f.times([0, 1], False, step=2, after=1, least=2), True, 2 * f.h), "tff")
+    out = Results()
+    if mode == "interlacex2":
+        cur, after = f.times([0, 1], False, after=1, least=2)
+        tff = f.interlaced() == "tff"
+        out.append(_marked(cur.fork(), "tff" if tff else "bff"))
+        out.append(_marked(_fields([cur, after], not tff), "bff" if tff else "tff"))
+        return out
+    for i in (0, 1):
+        fs = f.times([i, i + 1], False, step=2, after=i + 1, least=2)
+        if mode == "pad":
+            fs[1] = fs[0].fork()
+            for p, own in enumerate(fs[1].lines):
+                _is([(0 if f.full else 16) if p == 0 else 128] * 256, fs[1], p)
+        out.append(_woven(fs, i == 0, 2 * f.h))
+        if mode == "mergex2":
+            out[-1].field = "tff"
+    return out
+
+
+def _interleaved(f, tff, lowpass, bypass):
+    if bypass and f.interlaced():
+        raise ValueError("frames that are interlaced already")
+    fs = f.times([0, 1], False, step=2, after=1, least=2)
+    for i, g in enumerate(fs):
+        for p in range(len(f.sub)):
+            n, start = f.size(p)[0], int(tff) ^ i ^ 1
+            if lowpass and n > 1:
+                g.on([p], "lowpass", first=start, complex=int(lowpass == 2))
+            else:
+                pick([g], p, range(start, n, 2) if n > 1 else [0])
+    for p in range(len(f.sub)):
+        n = np.arange(f.size(p)[0])
+        both = [len(n[int(tff) ^ i ^ 1::2]) for i in (0, 1)]
+        pick(fs, p, n // 2 + both[0] * (n % 2 != 1 - int(tff)))
+    return _marked(fs[0], "tff" if tff else "bff")
+
+
+def _interlace(f, o):
+    tff = _choice(o, "scan", "tff", {"tff": True, "0": True, "bff": False, "1": False})
+    return _interleaved(f, tff, _choice(o, "lowpass", "linear", {"off": 0, "0": 0, "linear": 1, "1": 1, "complex": 2, "2": 2}), True)
+
+
+def _telecine(f, o):
+    first, pattern = _choice(o, "first_field", "top", _TOP), o.get("pattern", "23")
+    if not pattern.isdigit() or not pattern.isascii():
+        raise ValueError(f"the pattern {pattern}")
+    results, kept, n = [], None, 0  # (the frame for one field, that for the other)
+    while not n or n % len(pattern) or kept is not None:
+        count = int(pattern[n % len(pattern)])
+        if count and kept is not None:
+            results.append((kept, n))
+            count, kept = count - 1, None
+        results += [(n, n)] * (count // 2)
+        kept = n if count % 2 else kept
+        n += 1
+    if not results or n > 64:
+        raise ValueError(f"the pattern {pattern}")
+    out = Results()
+    for a, b in results:
+        fs = f.times([a, b], False, step=n, after=b)
+        out.append(fs[0] if a == b else _marked(_fields(fs, not first), _MARK[first]))
+    return out if len(out) > 1 else out[0]
+
+
+# --- other numbers of frames
+
+def _framestep(f, o):
+    step = _int(o, "step", 1, 1, 2 ** 31 - 1)
+    return f.times([0], False, step=step)[0] if step > 1 else f
+
+
+def _shuffleframes(f, o):
+    to = [_whole(t) for t in o.get("mapping", "0").replace("|", " ").split()]
+    if any(not 0 <= i < len(to) for i in to) or len(to) > 64:
+        raise ValueError(f"the mapping {o['mapping']}")
+    out = Results(f.times([i], False, step=len(to), after=len(to) - 1)[0] for i in to)
+    return out if len(out) > 1 else out[0]
+
+
+def _whole(text):
+    if not text.isdigit():
+        raise ValueError(f"the number {text}")
+    return int(text)
+
+
+def _layout(o):
+    w, x, h = o.get("layout", "6x5").partition("x")
+    w, h = _whole(w), _whole(h)
+    if not 0 < w * h <= 256:
+        raise ValueError(f"the layout {o['layout']}")
+    return w, h
+
+
+def _tile(f, o):
+    cols, rows = _layout(o)
+    n = _int(o, "nb_frames", 0, 0, 2 ** 31 - 1) or cols * rows
+    margin, padding = _int(o, "margin", 0, 0, 1024), _int(o, "padding", 0, 0, 1024)
+    if n > cols * rows or _int(o, "overlap", 0, 0, 2 ** 31 - 1) or _int(o, "init_padding", 0, 0, 2 ** 31 - 1):
+        raise ValueError("overlap, init_padding, or more frames than places")
+    if n < cols * rows and not (margin or padding):
+        raise ValueError("places that nothing is written to")
+    c, (sw, sh) = base.fill(f, colour(o.get("color", "black"))), f.sub[-1]
+    at = [(margin + (f.w + padding) * (i % cols), margin + (f.h + padding) * (i // cols)) for i in range(n)]
+    if any(x % (1 << sw) or y % (1 << sh) for x, y in at) or f.w % (1 << sw) or f.h % (1 << sh):
+        raise ValueError("odd positions")
+    w, h = ((s + padding) * k - padding + 2 * margin for s, k in ((f.w, cols), (f.h, rows)))
+    fs = f.times(range(n), False, step=n, after=n - 1, full=True)
+    out = fs[0]
+    for p, (a, b) in enumerate(f.sub):
+        out.on([p], "pad", x=at[0][0] >> a, y=at[0][1] >> b, width=-(-w >> a), height=-(-h >> b), value=c[p])
+        for (x, y), g in zip(at[1:], fs[1:]):
+            out.on([p], "overlay", others=[g], x=x >> a, y=y >> b)
+    out.w, out.h = w, h
+    return out
+
+
+def _untile(f, o):
+    cols, rows = _layout(o)
+    sw, sh = f.sub[-1]
+    if f.w % (cols << sw) or f.h % (rows << sh):
+        raise ValueError(f"{f.w}x{f.h} is no multiple of {cols}x{rows}")
+    out, w, h = Results(), f.w // cols, f.h // rows
+    for i in range(cols * rows):
+        g = f.fork()
+        for own, (a, b) in zip(g.lines, f.sub):
+            own.append(f"crop {i // cols * h >> b} {i % cols * w >> a} {h >> b} {w >> a}")
+        g.w, g.h = w, h
+        out.append(g)
+    return out if len(out) > 1 else out[0]
+
+
+_YADIF = {"send_frame": 0, "0": 0, "send_field": 1, "1": 1, "send_frame_nospatial": 2, "2": 2, "send_field_nospatial": 3, "3": 3}
+_BWDIF = {k: v for k, v in _YADIF.items() if v < 2}
+FILTERS = {
+    "tmix": (ALL, ["frames", "weights", "scale", "planes"], one(_tmix)),
+    "tmedian": (PLANAR, ["radius", "planes", "percentile"], one(_tmedian)),
+    "tblend": (PLANAR, base.FILTERS["blend"][1][:-3], one(_with_previous(base._blend))),
+    "tlut2": (PLANAR, base.FILTERS["lut2"][1][:4], one(_with_previous(base._lut2))),
+    "amplify": (PLANAR, ["radius", "factor", "threshold", "tolerance", "low", "high", "planes"], one(_amplify)),
+    "atadenoise": (PLANAR, ["0a", "0b", "1a", "1b", "2a", "2b", "s", "p", "a", "0s", "1s", "2s"], one(_atadenoise)),
+    "dedot": (P4, ["m", "lt", "tl", "tc", "ct"], one(_dedot)),
+    "yadif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("yadif", _YADIF, "0"))),
+    "bwdif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("bwdif", _BWDIF, "1"))),
+    "w3fdif": (PLANAR, ["filter", "mode", "parity", "deint"], one(_deinterlace("w3fdif", {"frame": 0, "0": 0, "field": 1, "1": 1}, "1"))),
+    "kerndeint": (("yuv420p",), ["thresh", "map", "order", "sharp", "twoway"], one(_kerndeint)),
+    "phase": (PLANAR, ["mode"], one(_phase)),
+    "weave": (ALL, ["first_field"], one(_weave)), "doubleweave": (ALL, ["first_field"], one(_doubleweave)),
+    "separatefields": (ALL, [], one(_separatefields)),
+    "tinterlace": (("gray", *P4), ["mode", "flags"], one(_tinterlace)),
+    "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
+    "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
+    "framestep": (ALL, ["step"], one(_framestep)),
+    "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
+    "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
+    "untile": (ALL, ["layout"], one(_untile)),
+}

@@ -27,7 +27,11 @@ end
 # every 8th program of the lowering suite (sorted), and every 24th also for ILP32; then whole scripts as their native builds
 # are lowered: the emitter itself (the benchmark) and the QBE emitter. Each on its own thread (MrbbcHarness.map: the work
 # is processes), the IR paths in this order.
-programs = Dir[File.join(root, 'tests/mrbbc/lower/*.rb')].sort.each_with_index.select { |_, i| (i % 8).zero? }
+# A program that stores a byte of a word, which is an int on ILP32, is there for both layouts too.
+BYTE_STORES = %w[core_first_escape].freeze
+programs = Dir[File.join(root, 'tests/mrbbc/lower/*.rb')].sort.each_with_index.select do |rb, i|
+  (i % 8).zero? || BYTE_STORES.include?(File.basename(rb, '.rb'))
+end
 jobs = programs + %w[pathb-c-emit pathb-qbe-emit].map { |name| [name, nil] }
 paths = MrbbcHarness.map(jobs) do |rb, i|
   if i.nil?
@@ -40,9 +44,11 @@ paths = MrbbcHarness.map(jobs) do |rb, i|
   base = File.join(out, File.basename(rb, '.rb'))
   run.call(*ruby, mrbc, '-o', "#{base}.rite", rb, to: nil)
   run.call(lower, '--value=8', '--pointer=8', "#{base}.rite", to: "#{base}.ir")
-  next ["#{base}.ir"] unless (i % 24).zero?
+  next ["#{base}.ir"] unless (i % 24).zero? || BYTE_STORES.include?(File.basename(rb, '.rb'))
 
   run.call(lower, '--value=4', '--pointer=4', '--no-ic', '--sym-ids', "#{base}.rite", to: "#{base}.p4.ir")
+  # (the world compares a refusal with CRuby's refusal, so it is caught here)
+  run.call(*ruby, File.join(root, 'scripts/pathb-c-emit.rb'), "#{base}.p4.ir", to: "#{base}.p4.c")
   ["#{base}.ir", "#{base}.p4.ir"]
 end.flatten
 # malformed text: an unclosed form, and a stray closing parenthesis

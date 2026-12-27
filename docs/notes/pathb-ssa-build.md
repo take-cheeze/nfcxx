@@ -29,7 +29,7 @@ complete program.
 | status | meaning |
 |---|---|
 | 0 | every function emitted |
-| 1 | error: conversion, optimization, or QBE failed (the message is on stderr) |
+| 1 | error: conversion, optimization, or pathb-cg failed (the message is on stderr) |
 | 2 | usage |
 | 3 | some functions not emitted; the names and reasons are on stderr, and the assembly has the rest |
 

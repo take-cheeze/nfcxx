@@ -156,16 +156,23 @@ EOF
 printf '#include <stdlib.h>\nint far; int next(int x) { return x + 1; } int last(int); struct big { long x[9]; } copy(struct big); int smash(long);\nvoid see(long *p, int *t, int *f) { p[8] += *t + (f == &far); }\nint main(int c, char **v) { struct big b = {{1,2,3,4,5,6,7,8,9}}; b = copy(b); return b.x[0] != 1 || b.x[8] != 11 || last(4) != 5 || smash(atoi(v[1])) != 65; }\n' > "$work/opt.c"
 options() {
   local o out=
-  for o in "" "-G strong" "-G all" -n -A -S; do
+  for o in "" "-G strong" "-G all" -n -A -S -z; do
     "$work/pathb-cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
     case $o in
       -G*) out=$( ("$work/opt" 28) 2>&1); [ $? = 134 ] && grep -q smashing <<<"$out" ;;
       -n) ! grep -q xmm "$work/opt.s" ;;
       -A) grep -q 'movq \$there, ' "$work/opt.s" && grep -q 'movq \$far, ' "$work/opt.s" && ! grep -q GOTPCREL "$work/opt.s" ;;
       -S) ! grep -q 'jmp next' "$work/opt.s" && grep -q 'callq next' "$work/opt.s" ;;
-      "") grep -q 'jmp next' "$work/opt.s" ;;
+      -z) ! grep -q 'p2align 4' "$work/opt.s" ;;
+      "") grep -q 'jmp next' "$work/opt.s" && grep -q 'p2align 4' "$work/opt.s" ;;
     esac && echo "ok $o" || echo "FAIL $o: ${out-}"
   done
+  # -z: straight-line non-pow2 div keeps idiv, loop div still expands to magic multiply, -z -V skips loop vectorization
+  printf 'export function w $d0(w %%x) {\n@s\n\t%%q =w div %%x, 10\n\tret %%q\n}\n' > "$work/div0.il"
+  "$work/pathb-cg" -z -o "$work/div0z.s" "$work/div0.il" && "$work/pathb-cg" -o "$work/div0o.s" "$work/div0.il" &&
+    grep -q 'idivl' "$work/div0z.s" && ! grep -q 'idivl' "$work/div0o.s" && echo "ok -z div0" || echo "FAIL -z div0"
+  printf 'export function w $d1(w %%x, w %%n) {\n@s\n\tjmp @h\n@h\n\t%%i =w phi @s 0, @h %%j\n\t%%a =w phi @s %%x, @h %%q\n\t%%q =w div %%a, 10\n\t%%j =w add %%i, 1\n\t%%c =w csltw %%j, %%n\n\tjnz %%c, @h, @e\n@e\n\tret %%q\n}\n' > "$work/div1.il"
+  "$work/pathb-cg" -z -o "$work/div1z.s" "$work/div1.il" && ! grep -q 'idivl' "$work/div1z.s" && echo "ok -z div1" || echo "FAIL -z div1"
   # -N: the null check goes before a load that is used and before a store, not before a call, another page or a load that nothing uses
   local f
   for f in "gone %v =w loadsw %q|%q 16|ret %v" "gone storew 1, %q|%q 4092|ret 0" "gone %u =w vloadub %q|%q 0|ret 0" "stays storew 1, %q|%q 4096|ret 0" \
@@ -421,7 +428,25 @@ usage() { # STATUS PATTERN ARGUMENTS...
   "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
 }
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
-  usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+  usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+
+# parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
+ruby -e '
+  puts "type :pair = { d, l }"
+  puts "data $g0 = { l 42 }"
+  400.times do |i|
+    puts "dbgfile \"f#{i % 5}.c\"" if i % 40 == 0
+    puts "export function d $f_#{i}(d %x, l %n) {\n@start\n  dbgloc #{i + 1}, 1\n  %c0 =w csgtl %n, 0\n  jnz %c0, @loop, @done"
+    puts "@loop\n  %i =l phi @start 0, @loop %i1\n  %s =d phi @start d_#{i + 1}.5, @loop %s1"
+    puts "  %s1 =d add %s, %x\n  %i1 =l add %i, 1\n  %c =w csltl %i1, %n\n  jnz %c, @loop, @done"
+    puts "@done\n  %r =d phi @start d_0.25, @loop %s1\n  ret %r\n}"
+  end
+' > "$work/par.il"
+if "$cg" -V -j 1 -o "$work/par1.s" "$work/par.il" && "$cg" -V -j 4 -o "$work/par4.s" "$work/par.il" && cmp -s "$work/par1.s" "$work/par4.s"; then
+  echo "ok parallel codegen (-j 1 == -j 4)"
+else
+  echo "FAIL parallel codegen (-j 1 != -j 4)"; fail=1
+fi
 
 # values that change places, in slots near and far (swap.rb)
 for n in 24 300; do

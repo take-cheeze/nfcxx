@@ -746,6 +746,7 @@ class CudaDevicePlan
       FileUtils.rm_f(vars_file) if @exec
       st = group(soft: !err.nil?, err: err) do
         env1("NFCXX_SM", @sm)
+        env1("NFCXX_CUDA_TARGET", vulkan? ? "vulkan" : "amdgpu") if one_image?
         out_to("#{@dev}.cpp")
         run_cmd(rewriter, *@incs, *@defs, *fast_math_defs, *@ver, *@obf, *@hs, "--device", *opts, "--kernels=#{@dev}.kernels", @src)
       end

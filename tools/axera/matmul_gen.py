@@ -305,30 +305,13 @@ def job_outs(k: int) -> int:
     return 16 * g
 
 
-def shares(count: int, unit: int, cores: int) -> list[tuple[int, int]]:
-    """``(first, count)`` per core: near equal parts in multiples of ``unit``."""
-    units = -(-count // unit)
-    cut = [min(count, unit * (units * c // cores)) for c in range(cores + 1)]
-    return [(a, b - a) for a, b in itertools.pairwise(cut)]
-
-
-def multiply(
-    engines: dict, signal, segs, rows, width, outs, rq, a, b, part, sums, y, ready=(),
-    turned=False, shifted=False,
-) -> list[int]:  # fmt: skip
-    """``y = a @ b`` for ``width`` columns (a multiple of 16) of codes in memory.
-
-    ``engines``: queue number -> queue of one core's main engine, copy engine 3 and
-    two matrix engines, in this order. ``b`` and ``y`` are ``(address, bytes from row
-    to row)``. ``part``: per segment, buffers for the transposed codes and the two byte
-    planes. With ``turned`` ``b`` holds ``[width, k]`` already and is not transposed.
-    ``shifted``: ``a`` holds unsigned codes minus 32768.
-    ``ready``: more waits for the matrix engines' first job. Returns the waits for the
-    finished ``y``."""
-    (e_main, q), (e_copy, turn), *mats = engines.items()
-    k = sum(ks for _, ks in segs)
+def split_bytes(e_main, q, e_copy, turn, signal, segs, width, b, part, turned) -> int:
+    """The byte planes of ``width`` columns (a multiple of 16) of ``b``, codes in memory
+    at ``(address, bytes from row to row)``. ``part``: per segment, buffers for the
+    transposed codes and the two planes. With ``turned`` ``b`` holds ``[width, k]``
+    already and is not transposed. Returns the wait for the finished planes."""
     if turned:
-        if len(segs) > 1 or b[1] != 2 * k:
+        if len(segs) > 1 or b[1] != 2 * segs[0][1]:
             raise ValueError("a transposed b must be one dense segment")
         part = [(b[0], *part[0][1:])]
     else:
@@ -346,13 +329,24 @@ def multiply(
         for c in range(0, width, step):
             m = min(step, width - c)
             q.low_bytes(whole + 2 * ks * c, high + ks * c, low + ks * c, ks * m)
-    planes, done = signal(e_main, q), []
+    return signal(e_main, q)
+
+
+def products(
+    mats, signal, segs, rows, width, outs, rq, a, part, sums, y, waits, shifted=False
+) -> list[int]:
+    """``y = a @ b`` from the byte planes of ``b`` (``part``, as for ``split_bytes``) on
+    the matrix engines ``mats`` (queue number -> queue). ``y``: ``(address, bytes from
+    row to row)``. ``sums(engine, column)``: the address of a job's sums. ``shifted``:
+    ``a`` holds unsigned codes minus 32768. ``waits``: what each engine waits for
+    first. Returns the waits for the finished ``y``."""
+    k, done = sum(ks for _, ks in segs), []
     starts = range(0, width, outs)
-    for own, (e, mat) in enumerate(mats):
+    for own, (e, mat) in enumerate(mats.items()):
         jobs = [(c, min(outs, width - c)) for c in starts[own::2]]
         if not jobs:
             continue
-        for w in [planes, *ready]:
+        for w in waits:
             mat.raw(A2, 0, w)
         for c, m in jobs:
             for s, ((i, ks), (_, high, low)) in enumerate(zip(segs, part, strict=True)):
@@ -364,11 +358,35 @@ def multiply(
                     mat.load_requant(rq[upper] + 4 * (outs - m), m, blocks)
                     mat.load_plane(plane + ks * c, m, ks, bool(upper), blocks)
                     mat.compute(
-                        a + 2 * i, 2 * k, ks, rows, m, sums + 4 * rows * c,
+                        a + 2 * i, 2 * k, ks, rows, m, sums(own, c),
                         y[0] + 2 * c, y[1], kind, bool(upper), shifted,
                     )  # fmt: skip
         done.append(signal(e, mat))
     return done
+
+
+def multiply(
+    engines: dict, signal, segs, rows, width, outs, rq, a, b, part, sums, y, ready=(),
+) -> list[int]:  # fmt: skip
+    """``y = a @ b`` for ``width`` columns of codes in memory: ``split_bytes``, then
+    ``products``. ``engines``: queue number -> queue of one core's main engine, copy
+    engine 3 and two matrix engines, in this order. ``ready``: more waits for the
+    matrix engines' first job."""
+    (e_main, q), (e_copy, turn), *mats = engines.items()
+    planes = split_bytes(
+        e_main, q, e_copy, turn, signal, segs, width, b, part, turned=False
+    )
+    return products(
+        dict(mats), signal, segs, rows, width, outs, rq, a, part,
+        lambda _, c: sums + 4 * rows * c, y, [planes, *ready],
+    )  # fmt: skip
+
+
+def shares(count: int, unit: int, cores: int) -> list[tuple[int, int]]:
+    """``(first, count)`` per core: near equal parts in multiples of ``unit``."""
+    units = -(-count // unit)
+    cut = [min(count, unit * (units * c // cores)) for c in range(cores + 1)]
+    return [(a, b - a) for a, b in itertools.pairwise(cut)]
 
 
 def matmul_queues(rows: int, k: int, n: int, cal: dict, slot_table=None, cores=1):

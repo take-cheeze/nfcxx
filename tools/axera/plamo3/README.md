@@ -1,4 +1,4 @@
-# PLaMo 3 on the AX8850 (Pulsar2 int8 layers, resident KV)
+# PLaMo 3 on the AX8850 (int8 and int4 layers, resident KV)
 
 Greedy decode of `pfnet/plamo-3-translate-2b` on the LLM-8850 M.2 card through AXCL. Each of the 24 decoder layers and
 the LM head is its own Pulsar2 build (U16 activations, int8 weights, split residual: the massive channel 380 travels as
@@ -13,6 +13,8 @@ layers and the head.
 | head with draft heads | `HEAD_ROWS=8 NPU_MODE=NPU3 BUILD_MEMORY=18g DRAFT_HEADS=HEADS.npz build.py head` | `builds/out_head_r8_d2_npu3` |
 | token choice on the card | `DRAFT_HEADS=HEADS.npz pick.py head_r8_d2_npu3` | `builds/out_argmax_<head>`, `out_top4_<head>` |
 | decode with draft trees | `run_tree.py tokyo library train battery` | `tree.json` |
+| layers without Pulsar2, 4-bit weights | `joined_layer.py --codes CODES --build-only 32x1024,16x1008 0 1 ... 23` | `joined/layer<L>_r<R>_s<S>_w4.axmodel` |
+| decode with them | `run_joined.py tokyo library train battery --four all` | `joined.json` |
 | bulk layers: 64 rows, 2048 slots | `PLAMO_CL=2047 ROWS=64 PV_CHUNK=512 CALIB_PER_PROMPT=20 TAG=u16sc2 NPU_MODE=NPU3 KV_SPLIT=1 build.py 0 ... 23` | `builds/out_layer<L>_kvs_r64_c2047_npu3_u16sc2` |
 | bulk head and its argmax | `HEAD_ROWS=32 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r32_npu3_u16mm` | `builds/out_head_r32_npu3_u16mm`, `out_argmax_head_r32_npu3_u16mm` |
 | bulk head, 64 rows | `HEAD_ROWS=64 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r64_npu3_u16mm` | `builds/out_head_r64_npu3_u16mm`, `out_argmax_head_r64_npu3_u16mm` |
@@ -34,6 +36,28 @@ each target; before that they piled up at ~440 MB a layer, 6.3 GB after 7 layers
 ~3.7 GB (capped by `BUILD_MEMORY`, default 8g). Each layer also writes ~1.8 GB of files (calibration tars, float ONNX,
 Pulsar2 intermediates). Run builds as memory-capped `systemd-run --user` units; systemd-oomd acts on the pressure of the
 whole user session, not on a unit's own cap, so keep other large jobs off the machine while they run.
+
+## Layers without Pulsar2
+
+`run_joined.py` runs the whole model on `joined_layer.py`'s layers, which `program_gen.py` makes from the checkpoint and the
+calibration trajectories (about 14 s a layer, no container). The head, argmax and top4 models are still Pulsar2 builds. The four held-out
+prompts on 2026-12-27, one model load each, ms per token over all of them:
+
+| layers | layer rows | pass ms | plain | draft tree |
+| --- | --- | --- | --- | --- |
+| Pulsar2 `kvs_r32_npu3_u16mm` (`run_tree.py`) | 32 | 158 | 155 | 105.2 |
+| joined, 8-bit weights | 16 | 141 | 140 | 97.8 |
+| joined, 4-bit weights | 16, the prompt 32 | 93 | 90 | 61.3 |
+
+- A draft tree has at most 8 rows, so decoding uses 16-row layers and the prompt 32-row ones. Both have the same grids and share the
+  cache buffers. 32-row layers for all passes took 77.8 ms per token (4-bit).
+- A layer writes its new K/V to their place in the cache itself. Only when the 416 slots of v that are kept as codes
+  are full does the host move them to the part stored by column (100 to 170 ms, `--recent 48` forces it: same tokens).
+- Quality: tokyo gives the float model's tokens with all three. 8-bit gives them for library too; train and battery differ
+  from it in a few words, as with Pulsar2's layers. With 4-bit weights library, train and battery are other, correct wordings. Four prompts say little:
+  a larger comparison has not been done on the card.
+- `--codes` takes GPTQ codes, one `<layer>.npz` each (format in `joined_layer.py`). The script that made these is not in this
+  repository.
 
 ## Rows are almost free, so use them
 

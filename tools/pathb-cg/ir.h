@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -246,6 +247,7 @@ struct Options {
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
+  bool optsize = false;          // -z: optimize for code size
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)
@@ -261,6 +263,22 @@ struct Options {
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
+
+// Speed vs code-size profitability decision shared by optimization passes.
+// speed_gain: estimated uops/cycles saved per execution; size_delta: estimated
+// net .text bytes added (<= 0 means code shrinks or stays the same).
+struct PassCost {
+  int speed_gain;
+  int size_delta;
+  int depth;
+};
+inline bool profitable(const Options &opt, PassCost c) {
+  if (c.size_delta <= 0) return c.speed_gain >= 0;
+  int weight = c.depth <= 0 ? 1 : c.depth == 1 ? 8 : c.depth == 2 ? 64 : 256;
+  int benefit = c.speed_gain * weight;
+  if (opt.optsize || opt.code16) return c.depth > 0 && benefit >= c.size_delta * 4;
+  return benefit * 4 >= c.size_delta;
+}
 
 struct Module {
   std::vector<std::string> syms;
@@ -515,12 +533,31 @@ struct Pool {                    // float constants of the module: bits and size
     int64_t first;
     int second;
     int64_t high;
+    bool operator==(const Num &o) const { return first == o.first && second == o.second && high == o.high; }
+  };
+  struct Hash {
+    size_t operator()(const Num &n) const {
+      uint64_t h = (uint64_t)n.first ^ ((uint64_t)n.high * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(uint32_t)n.second * 0x517cc1b727220a95ull);
+      return (size_t)(h ^ (h >> 32));
+    }
   };
   std::vector<Num> v;
+  std::unordered_map<Num, int32_t, Hash> idx;
   int32_t get(int64_t bits, int size, int64_t high = 0) {
+    const Num key{bits, size, high};
+    if (v.size() >= 16) {
+      if (idx.empty()) {
+        idx.reserve(v.size() * 2);
+        for (size_t i = 0; i < v.size(); i++) idx.emplace(v[i], (int32_t)i);
+      }
+      auto [it, inserted] = idx.emplace(key, (int32_t)v.size());
+      if (!inserted) return it->second;
+      v.push_back(key);
+      return it->second;
+    }
     for (size_t i = 0; i < v.size(); i++)
-      if (v[i].first == bits && v[i].second == size && v[i].high == high) return (int32_t)i;
-    v.push_back({bits, size, high});
+      if (v[i] == key) return (int32_t)i;
+    v.push_back(key);
     return (int32_t)v.size() - 1;
   }
 };

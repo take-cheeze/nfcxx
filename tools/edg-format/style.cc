@@ -47,6 +47,10 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
     out.column_limit = 80;
     out.pointer_alignment = PointerAlignmentStyle::Right;
     out.break_before_braces = BraceBreakingStyle::Attach;
+    out.cpp11_braced_list_style = false;
+    out.fix_namespace_comments = false;
+    out.bin_pack_parameters = true;
+    out.break_before_ternary_operators = true;
     return true;
   }
   if (low == "google") {
@@ -59,12 +63,27 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
     out.pointer_alignment = PointerAlignmentStyle::Left;
     out.break_before_braces = BraceBreakingStyle::Attach;
     out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    out.spaces_before_trailing_comments = 2;
+    out.cpp11_braced_list_style = true;
+    out.fix_namespace_comments = true;
+    out.bin_pack_parameters = true;
+    out.break_before_ternary_operators = true;
     return true;
   }
   if (low == "chromium") {
     get_predefined_style("Google", out);
     out.based_on_style = "Chromium";
     out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    out.cpp11_braced_list_style = true;
+    out.fix_namespace_comments = true;
+    out.bin_pack_parameters = false;
+    out.break_before_ternary_operators = true;
+    out.include_categories = {
+        {"^<ext/.*\\.h>", 2, 0, false},
+        {"^<.*\\.h>", 1, 0, false},
+        {"^<.*", 2, 0, false},
+        {".*", 3, 0, false},
+    };
     return true;
   }
   if (low == "mozilla") {
@@ -128,19 +147,29 @@ bool get_predefined_style(const std::string &name, FormatStyle &out) {
     return true;
   }
   if (low == "rmc") {
-    /* Matches rmc / mrbbc C/mruby style: 2-space indent, 100-col limit,
-       right-aligned pointers, attached braces, no include reordering. */
+    /* Matches rpg-maker-clone/.clang-format (Chromium-based): 2-space indent,
+       4-space continuation indent, 80-col limit, -1 access modifier offset,
+       left-aligned pointers, attached braces, Cpp11BracedListStyle,
+       FixNamespaceComments, BinPackParameters: false,
+       BreakBeforeTernaryOperators: true, CaseSensitive include sorting. */
+    get_predefined_style("Chromium", out);
     out.based_on_style = "rmc";
     out.indent_width = 2;
-    out.continuation_indent_width = 2;
-    out.column_limit = 100;
-    out.pointer_alignment = PointerAlignmentStyle::Right;
+    out.continuation_indent_width = 4;
+    out.column_limit = 80;
+    out.access_modifier_offset = -1;
+    out.indent_case_labels = true;
+    out.pointer_alignment = PointerAlignmentStyle::Left;
     out.break_before_braces = BraceBreakingStyle::Attach;
-    out.indent_case_labels = false;
-    out.sort_includes = IncludeSortStyle::Never;
-    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Empty;
-    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::WithoutElse;
-    out.allow_short_blocks_on_a_single_line = ShortBlockStyle::Empty;
+    out.cpp11_braced_list_style = true;
+    out.fix_namespace_comments = true;
+    out.bin_pack_parameters = false;
+    out.break_before_ternary_operators = true;
+    out.sort_includes = IncludeSortStyle::CaseSensitive;
+    out.spaces_before_trailing_comments = 2;
+    out.allow_short_functions_on_a_single_line = ShortFunctionStyle::Inline;
+    out.allow_short_if_statements_on_a_single_line = ShortIfStyle::Never;
+    out.allow_short_blocks_on_a_single_line = ShortBlockStyle::Never;
     return true;
   }
   return false;
@@ -338,9 +367,60 @@ static bool apply_kv(const std::string &key, const std::string &val,
     s.indent_pp_directives = (low != "none" && low != "false");
     return true;
   }
+  if (key == "Cpp11BracedListStyle") {
+    parse_bool(v, s.cpp11_braced_list_style);
+    return true;
+  }
+  if (key == "FixNamespaceComments") {
+    parse_bool(v, s.fix_namespace_comments);
+    return true;
+  }
+  if (key == "BinPackParameters") {
+    parse_bool(v, s.bin_pack_parameters);
+    return true;
+  }
+  if (key == "BreakBeforeTernaryOperators") {
+    parse_bool(v, s.break_before_ternary_operators);
+    return true;
+  }
   /* Ignore unknown clang-format keys gracefully so real-world .clang-format
      files (e.g. 3rd/mir/.clang-format) work out of the box. */
   return true;
+}
+
+static std::string unquote_yaml(const std::string &raw) {
+  std::string v = trim(raw);
+  if (v.size() >= 2 && ((v.front() == '\'' && v.back() == '\'') ||
+                        (v.front() == '"' && v.back() == '"'))) {
+    return v.substr(1, v.size() - 2);
+  }
+  return v;
+}
+
+static std::string strip_yaml_comment(const std::string &line) {
+  bool in_sq = false;
+  bool in_dq = false;
+  for (size_t i = 0; i < line.size(); i++) {
+    char c = line[i];
+    if (c == '\'' && !in_dq) in_sq = !in_sq;
+    else if (c == '"' && !in_sq) in_dq = !in_dq;
+    else if (c == '#' && !in_sq && !in_dq) return line.substr(0, i);
+  }
+  return line;
+}
+
+static void apply_include_category_kv(const std::string &k, const std::string &v,
+                                      IncludeCategory &cat) {
+  std::string uv = unquote_yaml(v);
+  if (k == "Regex") {
+    cat.regex = uv;
+  } else if (k == "Priority") {
+    cat.priority = std::stoi(uv);
+  } else if (k == "SortPriority") {
+    cat.sort_priority = std::stoi(uv);
+  } else if (k == "CaseSensitive") {
+    parse_bool(uv, cat.case_sensitive);
+  }
 }
 
 bool parse_style_yaml(const std::string &text, FormatStyle &style, std::string &err) {
@@ -370,34 +450,63 @@ bool parse_style_yaml(const std::string &text, FormatStyle &style, std::string &
   /* Line-oriented YAML (.clang-format) */
   std::istringstream iss(text);
   std::string line;
-  std::string active_list_key;
+  std::string active_section;
   while (std::getline(iss, line)) {
-    /* Strip comments */
-    size_t hash = line.find('#');
-    if (hash != std::string::npos) line = line.substr(0, hash);
+    line = strip_yaml_comment(line);
+    size_t indent = 0;
+    while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) indent++;
     std::string trimmed = trim(line);
     if (trimmed.empty() || trimmed == "---" || trimmed == "...") continue;
-    /* YAML list items under e.g. StatementMacros: */
-    if (trimmed.front() == '-') {
-      if (active_list_key == "StatementMacros") {
-        std::string item = trim(trimmed.substr(1));
-        if (item.size() >= 2 && ((item.front() == '\'' && item.back() == '\'') ||
-                                 (item.front() == '"' && item.back() == '"'))) {
-          item = item.substr(1, item.size() - 2);
-        }
+
+    /* Nested lines (indented or list items under an active section) */
+    if (indent > 0 || trimmed.front() == '-') {
+      if (active_section == "StatementMacros" && trimmed.front() == '-') {
+        std::string item = unquote_yaml(trimmed.substr(1));
         if (!item.empty()) style.statement_macros.insert(item);
+      } else if (active_section == "IncludeCategories") {
+        if (trimmed.front() == '-') {
+          style.include_categories.push_back(IncludeCategory{});
+          std::string rest = trim(trimmed.substr(1));
+          size_t colon = rest.find(':');
+          if (colon != std::string::npos) {
+            std::string k = trim(rest.substr(0, colon));
+            std::string v = trim(rest.substr(colon + 1));
+            apply_include_category_kv(k, v, style.include_categories.back());
+          }
+        } else if (!style.include_categories.empty()) {
+          size_t colon = trimmed.find(':');
+          if (colon != std::string::npos) {
+            std::string k = trim(trimmed.substr(0, colon));
+            std::string v = trim(trimmed.substr(colon + 1));
+            apply_include_category_kv(k, v, style.include_categories.back());
+          }
+        }
+      } else if (active_section == "AlignTrailingComments") {
+        size_t colon = trimmed.find(':');
+        if (colon != std::string::npos) {
+          std::string k = trim(trimmed.substr(0, colon));
+          std::string v = unquote_yaml(trimmed.substr(colon + 1));
+          if (k == "Kind") {
+            std::string low = to_lower(v);
+            style.align_trailing_comments = (low != "never" && low != "false");
+          }
+        }
       }
       continue;
     }
+
     size_t colon = trimmed.find(':');
     if (colon == std::string::npos) continue;
     std::string k = trim(trimmed.substr(0, colon));
     std::string v = trim(trimmed.substr(colon + 1));
     if (v.empty()) {
-      active_list_key = k;
+      active_section = k;
+      if (k == "IncludeCategories") {
+        style.include_categories.clear();
+      }
       continue;
     }
-    active_list_key.clear();
+    active_section.clear();
     if (!apply_kv(k, v, style, err)) return false;
   }
   return true;
@@ -535,6 +644,20 @@ std::string dump_style_yaml(const FormatStyle &s) {
   os << "AlignTrailingComments: " << (s.align_trailing_comments ? "true" : "false") << "\n";
   os << "SpacesBeforeTrailingComments: " << s.spaces_before_trailing_comments << "\n";
   os << "IndentPPDirectives: " << (s.indent_pp_directives ? "BeforeHash" : "None") << "\n";
+  os << "Cpp11BracedListStyle: " << (s.cpp11_braced_list_style ? "true" : "false") << "\n";
+  os << "FixNamespaceComments: " << (s.fix_namespace_comments ? "true" : "false") << "\n";
+  os << "BinPackParameters: " << (s.bin_pack_parameters ? "true" : "false") << "\n";
+  os << "BreakBeforeTernaryOperators: "
+     << (s.break_before_ternary_operators ? "true" : "false") << "\n";
+  if (!s.include_categories.empty()) {
+    os << "IncludeCategories:\n";
+    for (const auto &cat : s.include_categories) {
+      os << "  - Regex: '" << cat.regex << "'\n";
+      os << "    Priority: " << cat.priority << "\n";
+      os << "    SortPriority: " << cat.sort_priority << "\n";
+      os << "    CaseSensitive: " << (cat.case_sensitive ? "true" : "false") << "\n";
+    }
+  }
   os << "...\n";
   return os.str();
 }

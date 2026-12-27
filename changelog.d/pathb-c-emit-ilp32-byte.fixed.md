@@ -1,0 +1,1 @@
+- pathb-c-emit: takes the ILP32 lowering's stores of a word's low byte (`int` to `unsigned char`).

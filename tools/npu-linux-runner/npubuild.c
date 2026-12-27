@@ -1,9 +1,9 @@
 /* npubuild.exe: compile, assemble and link SHAVE kernels with the MoviTools DLLs.
  *
  * Run under wine from a directory that holds the MoviTools bin/ directory. Each mode mirrors one step of
- * tools/build_ptl_kernel.py (flags, target and linker script are the pinned ones):
+ * tools/build_ptl_kernel.py (target, linker script and flags are the pinned ones, plus native fp16):
  *
- *   npubuild.exe compile  <root> <entry.c> <out.s> <diag>  compile C (SHAVE, -O2, pinned cc1 flags)
+ *   npubuild.exe compile  <root> <entry.c> <out.s> <diag>  compile C (SHAVE, -O2, pinned cc1 flags and fp16)
  *   npubuild.exe asm      <root> <in.s> <out.o> <diag>  assemble to an ELF32 relocatable object
  *   npubuild.exe link     <root> <in.o> <out.elf> <entry>  link with the pinned SHAVE script
  *
@@ -65,7 +65,9 @@ int main(int argc, char **argv) {
         compile_fn compile;
         free_fn release;
         char *cargv[] = {"moviCompile.dll", "-cc1", "-triple", "shave", "-target-cpu", "5000xx", "-S", "-O2",
-                         "-fno-jump-tables", "-ffp-contract=off", "-DNR_SHAVE=1", "-x", "c", "entry.c",
+                         "-fno-jump-tables", "-ffp-contract=off", "-DNR_SHAVE=1",
+                         /* not among the pinned flags: without them a vector of __fp16 is computed as int16 */
+                         "-fnative-half-type", "-fallow-half-arguments-and-returns", "-x", "c", "entry.c",
                          "-ffunction-sections", "-fdata-sections", "-o", "-", NULL};
         void *out = NULL, *diag = NULL;
         size_t osz = 0, dsz = 0;

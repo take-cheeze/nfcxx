@@ -435,6 +435,10 @@ struct State {
   // `continue`, `const`, short functions, `...name`, `1_000`, `# line "file"`. A program that is valid Lua 5.4 means the same with
   // them; false reads Lua 5.4's syntax only. Read by `load`; NFCAST_EXT=0 switches them off.
   bool ext_syntax = true;
+  // Lua 5.1 programs (docs/notes/ast.md, "Lua 5.1"): a numeral is a float and numbers print without ".0", an integer argument is
+  // truncated, `goto` is a name, an unknown escape stands for its character, a vararg function has `arg`, and the libraries have
+  // 5.1's functions. Set it before open_libs; NFCAST_LUA51=1 switches it on.
+  bool lua51 = false;
   // Early binding of library fields (LuaJIT 3.0's planned "repurposed global+ scope", docs/notes/luajit.md): `math.abs`, where `math`
   // is a global that holds a table when the chunk is loaded and the chunk never assigns to `math` or its fields, is replaced by the
   // value `math.abs` has then (a later change of `math` does not reach it), and a field that is nil then is a load error, which catches
@@ -543,8 +547,8 @@ void bc_stack_top(State& S, Args a, Rets& r, Native& self);
 // Binds the three as the globals stack_get, stack_set and stack_top (a host may also register bc_stack_* under other names).
 void bc_bind_stack_access(State& S);
 
-// Number formatting and parsing exactly as Lua does it ("%.14g", integral floats print with ".0").
-std::string number_to_string(const Value& v);
+// Number formatting and parsing exactly as Lua does it ("%.14g", integral floats print with ".0"; as Lua 5.1 does without).
+std::string number_to_string(const Value& v, bool lua51 = false);
 // A string as a number (decimal, hex, exponent, surrounding spaces); false when it is not one.
 bool string_to_number(std::string_view s, Value* out);
 // A float with an exact integer value as that integer.

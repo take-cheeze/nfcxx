@@ -46,7 +46,7 @@ class Machine:
         self.mem = np.random.default_rng(1).integers(0, 256, size, dtype=np.uint8)
         self.io = [np.frombuffer(x.tobytes(), np.uint8) for x in inputs]
         self.io.append(np.zeros(4 * int(np.prod(out_shape)), np.uint8))
-        self.written = np.zeros(self.io[-1].size, int)
+        self.written, self.out = np.zeros(self.io[-1].size, int), len(inputs)
         self.shape = out_shape
         self.wrote = np.full((2, size), -1, np.int32)  # engine, job
         self.reads = np.full((count, size), -1, np.int32)  # last job of each engine
@@ -242,7 +242,7 @@ class Machine:
                 break
         assert all(p == len(q) for p, q in zip(pos, self.qs)), "deadlock"
         assert (self.written == 1).all(), "an output byte is not written exactly once"
-        return self.io[-1].view("<f4").reshape(self.shape)
+        return self.io[self.out].view("<f4").reshape(self.shape)
 
 
 NATIVE_COUNT = 24

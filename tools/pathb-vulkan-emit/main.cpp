@@ -1743,9 +1743,11 @@ const std::vector<std::pair<string, string>> kHelpers = {
     // product's rows g and g + 8 at columns 2t and 2t + 1. mma_lanes: a word of B from the lanes of columns 2t and 2t + 1
     {"mma_lanes", "uint[8] mma_lanes(uint b) {\n  uint t = 8u * (gl_SubgroupInvocationID & 3u), r[8];\n"
                   "  for (uint s = 0u; s < 8u; s++) r[s] = subgroupShuffle(b, t + s);\n  return r;\n}\n"},
-    {"mma8", "vec4 mma8(uvec2 a, uint b[8]) {\n  uint l = gl_SubgroupInvocationID & ~3u;\n  vec4 r = vec4(0.0);\n  for (uint s = 0u; s < 4u; s++) {\n"
-             "    uvec2 x = subgroupShuffle(a, l + s);\n    vec2 p = unpackHalf2x16(b[s]), q = unpackHalf2x16(b[4u + s]), u = unpackHalf2x16(x.x), v = unpackHalf2x16(x.y);\n"
-             "    r += vec4(dot(u, p), dot(u, q), dot(v, p), dot(v, q));\n  }\n  return r;\n}\n"},
+    // (the runtime writes dot2_add out as dot(vec2(a), vec2(b)) + c where the driver does not have it)
+    {"mma8", "spirv_instruction(extensions = [\"SPV_VALVE_mixed_float_dot_product\"], capabilities = [6912], id = 6916) float dot2_add(f16vec2 a, f16vec2 b, float c);\n"
+             "vec4 mma8(uvec2 a, uint b[8]) {\n  uint l = gl_SubgroupInvocationID & ~3u;\n  vec4 r = vec4(0.0);\n  for (uint s = 0u; s < 4u; s++) {\n"
+             "    uvec2 x = subgroupShuffle(a, l + s);\n    f16vec2 p = unpackFloat2x16(b[s]), q = unpackFloat2x16(b[4u + s]), u = unpackFloat2x16(x.x), v = unpackFloat2x16(x.y);\n"
+             "    r = vec4(dot2_add(u, p, r.x), dot2_add(u, q, r.y), dot2_add(v, p, r.z), dot2_add(v, q, r.w));\n  }\n  return r;\n}\n"},
     {"mma16", "vec4 mma16(uvec4 a, uint b[8], uint c[8]) { return mma8(a.xy, b) + mma8(a.zw, c); }\n"},
     // the exact value, d + e (d the nearest double), rounded down or up from the nearest float
     // (Mesa takes double(float(d)) for d, and so double(f) > d for false: f is compared as the sum of two parts)
