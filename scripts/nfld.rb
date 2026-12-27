@@ -302,7 +302,6 @@ module Nfld
         of = @sections[link]
         (of.followers ||= []) << s unless of.nil?
       end
-      riscv_align if @machine == 243
     end
 
     # The number of the section of symbol i, whose word is w: one past 0xfeff is in a table of its own
@@ -538,7 +537,7 @@ module Nfld
   end
 
   class Options
-    attr_accessor :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :relax, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths,
@@ -553,6 +552,7 @@ module Nfld
       @inputs = []
       @undefined = []
       @relro = true
+      @relax = true
       @exec_stack = false
       @trace = false
       @static = false     # -static: no shared library may be linked
@@ -658,6 +658,8 @@ module Nfld
       when "-no-whole-archive" then o.inputs << [:whole, false]
       when "-s", "-strip-all" then o.strip = 2
       when "-S", "-strip-debug" then o.strip = 1 if o.strip == 0
+      when "-relax" then o.relax = true
+      when "-no-relax" then o.relax = false
       when "-eh-frame-hdr" then o.eh_hdr = true
       when "-no-eh-frame-hdr" then o.eh_hdr = false
       when "-t", "-trace" then o.trace = true
@@ -742,7 +744,7 @@ module Nfld
       when "-no-undefined" then o.defs = true
       when "-start-group", "-end-group", "-(", "-)", "-X", "-discard-locals",
            "-no-copy-dt-needed-entries", "-nostdlib", "-sort-common", "-warn-common", "-fatal-warnings", "-no-fatal-warnings",
-           "-relax", "-no-relax", "-no-keep-memory", "-cref", "-no-print-gc-sections", "-no-warn-rwx-segments", "-no-warn-execstack",
+           "-no-keep-memory", "-cref", "-no-print-gc-sections", "-no-warn-rwx-segments", "-no-warn-execstack",
            "-warn-execstack", "-warn-rwx-segments", "-no-warn-mismatch", "-no-ld-generated-unwind-info", "-ld-generated-unwind-info",
            "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-gdb-index", "-no-gdb-index",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
@@ -1240,6 +1242,10 @@ module Nfld
       scan
       synthesize
       layout
+      if @riscv
+        riscv_relax
+        layout # (with the code's new sizes)
+      end
       define_linker_symbols
       check
       write

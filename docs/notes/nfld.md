@@ -114,11 +114,11 @@ riscv64 programs and shared libraries are linked too (`riscv64-linux-gnu-gcc`, s
 `scripts/nfld-riscv.rb`. The objects say what the program is for, and one for another machine, or with another float ABI,
 is an error.
 
-- `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
-  The bytes that are not needed go as the object is read, with its symbols and relocations moved, so nothing after that
-  knows. This depends only on places within a section, which is aligned at least as much.
-- No other relaxation is done (`R_RISCV_RELAX` is passed over), so the code is larger than GNU ld's: a call stays `auipc` and
-  `jalr`, and nothing is addressed from `gp`.
+- Bytes go out of code once, after a first layout, with the symbols and relocations moved; then it is laid out again.
+  `R_RISCV_ALIGN` is the one relaxation a linker has to do: the assembler leaves the longest padding an alignment may need.
+- A call (`auipc`, `jalr`) within 1 MiB of its target becomes a `jal`, unless `--no-relax`. That is one pass, not GNU ld's
+  repeated ones, and nothing else is relaxed (no `c.j`, nothing addressed from `gp` or `tp`); the code of the programs
+  compared is within 1% of GNU ld's.
 - TLS keeps what the compiler wrote; the GOT slots of a general-dynamic access hold module 1.
 - An IFUNC gets a PLT entry and `R_RISCV_IRELATIVE`. `.riscv.attributes` is dropped.
 - Every PLT slot is filled when the program is loaded (no lazy binding, as with `-z now`, so no PLT header).

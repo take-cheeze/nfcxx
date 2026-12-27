@@ -2,33 +2,39 @@
 # and the PLT entry of an IFUNC.
 module Nfld
   class ObjectFile
-    # The assembler leaves the longest padding an alignment may need (R_RISCV_ALIGN, its bytes in the addend), and the linker
-    # takes out what is not needed. How much that is depends only on the place in the section, which is aligned at least as much,
-    # so it is done as the object is read: the section's bytes, its relocations, its symbols and what refers to a place in it
-    # through its section symbol get new values, and nothing after this knows about it.
-    def riscv_align
-      cuts = {} # by section number: [the places bytes went from, how many went before the next one, and in all]
+    # Two things take bytes out of code. The assembler leaves the longest padding an alignment may need (R_RISCV_ALIGN, its bytes
+    # in the addend), and the linker takes out what is not needed. And a call of auipc and jalr that reaches its target with one
+    # jal loses its second instruction (`calls`: by section number, the relocations that do). How much padding stays depends only
+    # on the place in the section, which is aligned at least as much. The section's bytes, its relocations and what refers to a
+    # place in it through its section symbol get new values here; the symbols are the linker's to move (riscv_moved).
+    # Gives [places, gone, total, bytes] by the number of each section that changed.
+    def riscv_shrink(calls)
+      cuts = {}
       patches = []
       i = 1
       while i < @sections.size
         s = @sections[i]
         i += 1
-        next if s.nil? || s.rela.nil? || s.flags & SHF_EXEC == 0
+        next if s.nil? || !s.live || s.rela.nil? || s.flags & SHF_EXEC == 0
         rels = @data.byteslice(s.rela[0], s.rela[1]).unpack("q<*")
-        k = 0
-        k += 3 while k < rels.size && rels[k + 1] & 0xffffffff != 43
-        next if k >= rels.size
+        short = calls[i - 1]
+        if short.nil?
+          k = 0
+          k += 3 while k < rels.size && rels[k + 1] & 0xffffffff != 43
+          next if k >= rels.size
+        end
         patches << s << rels
-        cuts[i - 1] = riscv_cut(s, rels)
+        cuts[i - 1] = riscv_cut(s, rels, short)
       end
-      return if patches.empty?
+      return cuts if patches.empty?
       riscv_own_data
+      numbers = cuts.keys
       n = 0
       while n < patches.size
         s = patches[n]
         rels = patches[n + 1]
+        cut = cuts[numbers[n / 2]]
         n += 2
-        cut = cuts[@sections.index { |x| x.equal?(s) }]
         text = cut[3]
         k = 0
         while k < rels.size
@@ -55,10 +61,11 @@ module Nfld
       end
       riscv_section_addends(cuts)
       @size = @data.bytesize
+      cuts
     end
 
-    # [places, gone, total, the new bytes] of a section
-    def riscv_cut(s, rels)
+    # [places, gone, total, the new bytes] of a section; its relocations of the calls that become a jal are made that
+    def riscv_cut(s, rels, short)
       places = []
       gone = []
       total = 0
@@ -88,6 +95,16 @@ module Nfld
             total += pad - keep
             gone << total
           end
+        elsif !short.nil? && short.key?(k)
+          # auipc rs, hi; jalr rd, lo(rs) -> jal rd, target
+          rd = (@data.getbyte(s.pos + off + 4) >> 7) | (@data.getbyte(s.pos + off + 5) & 15) << 1
+          text << @data.byteslice(s.pos + from, off - from)
+          text << [0x6f | rd << 7].pack("V")
+          from = off + 8
+          places << off + 4
+          total += 4
+          gone << total
+          rels[k + 1] = rels[k + 1] >> 32 << 32 | 17
         end
         k += 3
       end
@@ -155,6 +172,48 @@ module Nfld
     # The dynamic relocation that stands for each of x86-64's that the linker makes: 64, COPY, GLOB_DAT (64 here), JUMP_SLOT,
     # RELATIVE, DTPMOD64, DTPOFF64, TPOFF64, IRELATIVE
     RISCV_DYNAMIC = { 1 => 2, 5 => 4, 6 => 2, 7 => 5, 8 => 3, 16 => 7, 17 => 9, 18 => 11, 37 => 58 }.freeze
+
+    # With every address known once, the calls that a jal reaches are shortened and the padding is cut; the symbols move with
+    # their bytes, and the caller lays out again. A distance only gets shorter by this, but for what an alignment rounds: hence
+    # the margin below jal's 1 MiB.
+    def riscv_relax
+      moved = {} # by section: its cut
+      @objects.each do |obj|
+        calls = {}
+        obj.sections.each_with_index do |s, i|
+          next if !@o.relax || s.nil? || s.out.nil? || !s.live || s.rela.nil? || s.flags & SHF_EXEC == 0
+          rels = relocations(s)
+          k = 0
+          while k + 3 < rels.size
+            type = rels[k + 1] & 0xffffffff
+            if (type == 18 || type == 19) && rels[k + 4] & 0xffffffff == 51 && rels[k + 3] == rels[k]
+              sym = obj.symbol(rels[k + 1] >> 32)
+              unless sym.kind < WEAK && sym.plt < 0
+                v = target(sym) + rels[k + 2] - (s.addr + rels[k])
+                (calls[i] ||= {})[k] = true if v > -0xfe000 && v < 0xfe000
+              end
+            end
+            k += 3
+          end
+        end
+        obj.riscv_shrink(calls).each { |i, cut| moved[obj.sections[i]] = cut }
+        obj.symbols.each_with_index { |sym, i| riscv_moved(obj, sym, moved) if i < obj.first_global && !sym.nil? }
+      end
+      @globals.each_value { |sym| riscv_moved(sym.obj, sym, moved) }
+      @rels.each do |row| # (a dynamic relocation's addend that is a place in a section)
+        sym = row[3]
+        next if sym.nil? || sym.type != STT_SECTION || !moved.key?(sym.section)
+        row[4] = sym.obj.riscv_place(moved[sym.section], row[4])
+      end
+    end
+
+    def riscv_moved(obj, sym, moved)
+      cut = sym.section.nil? ? nil : moved[sym.section]
+      return if cut.nil?
+      at = obj.riscv_place(cut, sym.value)
+      sym.size = obj.riscv_place(cut, sym.value + sym.size) - at
+      sym.value = at
+    end
 
     # What the program needs for a relocation; dyn: the name may be another's when the program runs
     def riscv_scan(obj, s, at, type, sym, addend, dyn)

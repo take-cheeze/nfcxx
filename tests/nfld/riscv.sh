@@ -99,7 +99,7 @@ size:
 END
 # (`call 1f` leaves ra inside: the ld of it at the end puts the caller's back)
 for flags in "-O0 -g" "-O2" "-Os -ffunction-sections -fdata-sections -Wl,--gc-sections" "-O2 -g -mno-relax" \
-             "-O1 -march=rv64g -mabi=lp64d" "-O2 -mcmodel=medany -Wl,--build-id"; do
+             "-O1 -march=rv64g -mabi=lp64d" "-O2 -mcmodel=medany -Wl,--build-id" "-O2 -g -Wl,--no-relax"; do
   # shellcheck disable=SC2086
   same_riscv "$flags" g++ $flags main.cpp other.cpp align.s -pthread
 done
@@ -184,5 +184,12 @@ echo 'int near = 1; int get(void) { return near; }' > np.c; $cross-gcc -O2 -fno-
 refuses "needs an object compiled with -fPIC" -shared np.o
 gcc -c -o x86.o probe.c
 refuses "an object for another machine" c.o x86.o
+# a call that reaches its target is one jal; a far one stays two instructions
+printf 'int f(int);\nint main(void) { return f(1) - 2; }\n' > near.c; printf 'int f(int x) { return x + 1; }\n' > f.c
+$cross-gcc -O2 -static "${nfld[@]}" -o relaxed near.c f.c && $cross-gcc -O2 -static "${nfld[@]}" -Wl,--no-relax -o long near.c f.c || bad "riscv: relax: link"
+says "relaxed calls" "jal" sh -c "$cross-objdump -d relaxed | sed -n '/<main>:/,/^$/p' | grep -o 'jalr\?\b' | sort -u"
+says "--no-relax" "jalr" sh -c "$cross-objdump -d long | sed -n '/<main>:/,/^$/p' | grep -o 'jalr\?\b' | sort -u"
+printf '.text\n.globl _start\n_start: call far\n li a7, 93\n ecall\n.zero 0x200000\nfar: li a0, 7\n ret\n' > far.s
+$cross-gcc -nostdlib -static "${nfld[@]}" -o far far.s && { qemu-riscv64 ./far; [ $? = 7 ]; } && ok || bad "riscv: a far call"
 echo "nfld riscv: $pass passed, $fail failed"
 [ "$fail" = 0 ]
