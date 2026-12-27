@@ -444,7 +444,8 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
   }
 }
 
-bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const CheckFilter &filter,
+bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
+                      const std::vector<std::string> &flags, const CheckFilter &filter,
                       std::vector<Diagnostic> &diags) {
   bool any = false;
   for (const auto &ci : all_checks()) {
@@ -453,7 +454,18 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const 
       break;
     }
   }
+  any |= filter.is_enabled("readability-identifier-length") ||
+         filter.is_enabled("modernize-use-trailing-return-type");
   if (!any) return false;
+  /* The language level decides which token checks apply. */
+  edg_tidy_cxx_year = 0;
+  for (const std::string &f : flags) {
+    if (f.rfind("-std=", 0) != 0) continue;
+    edg_tidy_cxx_year = 2017;
+    for (const char *later : {"2a", "20", "2b", "23", "2c", "26"}) {
+      if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2020;
+    }
+  }
   EdgRawToken *tokens = nullptr;
   size_t tok_count = 0;
   edg_tidy_lex_file(buf.path.c_str(), is_cpp ? 1 : 0, is_cuda ? 1 : 0, &tokens, &tok_count);
@@ -500,7 +512,7 @@ FileResult process_single_file(const std::string &file_path,
 
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
-  const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, check_filter, diags);
+  const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
   /* Tier 2: semantic EDG IL checks */
   if (run_semantic) {
     res.compile_error = !run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, diags);
@@ -524,7 +536,7 @@ FileResult process_single_file(const std::string &file_path,
       SourceBuffer hbuf;
       if (!hbuf.load(h.path)) continue;
       std::vector<Diagnostic> hdiags;
-      run_token_checks(hbuf, is_cpp, is_cuda, check_filter, hdiags);
+      run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, hdiags);
       finish_diags(hbuf, hdiags, opts, check_filter, werror_filter, res);
     }
   }

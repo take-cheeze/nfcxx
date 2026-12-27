@@ -412,6 +412,13 @@ bool run_tier2_checks(const SourceBuffer &buf,
           std::string(sd.entity_name).find_first_of("ijk_") == 0 && sd.entity_name[1] == '\0') {
         continue;
       }
+      /* a loop counter needs two characters, not three */
+      if (std::regex_search(head, std::regex("\\bfor[ \\t]*\\([^:;]*$")) && sd.entity_name &&
+          d.message.compare(0, 14, "variable name ") == 0) {
+        if (sd.entity_name[1] != '\0') continue;
+        d.message = std::string("loop variable name '") + sd.entity_name +
+                    "' is too short, expected at least 2 characters";
+      }
     }
     if (d.check == "google-explicit-constructor" &&
         d.message.compare(0, 19, "conversion operator") == 0 &&
