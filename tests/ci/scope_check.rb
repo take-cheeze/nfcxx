@@ -293,7 +293,7 @@ nfld_read = Dir[File.join(repo, 'tests/nfld/*.sh')].flat_map { |file| File.read(
 end
 check.call('the nfld suites name repository paths') { nfld_read.length >= 4 }
 check.call("the nfld filter covers what the suites read (#{nfld_read.reject(&nfld_matches).join(' ')})") { nfld_read.all?(&nfld_matches) }
-%w[scripts/nfld.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
+%w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
    scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb scripts/pathb-qbe-emit.rb .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the nfld filter covers #{path}") { nfld_matches.call(path) }
 end

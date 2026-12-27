@@ -12,8 +12,9 @@ module Nfld
   class MachOptions
     attr_accessor :out, :kind, :inputs, :paths, :framework_paths, :sysroot, :entry, :install_name, :current, :compatibility, :rpaths,
                   :dead_strip, :strip, :undefined, :forced, :exported, :unexported, :min_os, :sdk, :sections, :headerpad, :max_names, :map,
-                  :stack_size, :uuid, :sign, :section_aligns, :trace, :objc, :all_load, :export_dynamic, :loader, :aliases, :dead_dylibs, :app_extension,
-                  :warn, :standard_paths, :function_starts, :mark_dead_strippable
+                  :stack_size, :uuid, :sign, :keep_private, :section_aligns, :order_file, :dependencies, :trace, :objc, :all_load, :export_dynamic, :loader, :aliases, :dead_dylibs, :app_extension,
+                  :warn, :platform, :init, :umbrella, :clients, :sub_libraries, :reexported, :flat, :interposable, :no_weak_exports, :why_load,
+                  :dylibs_first, :encrypted, :data_const, :fatal, :renames, :segment_renames, :segprots, :local_strip, :local_keep, :standard_paths, :function_starts, :mark_dead_strippable
 
     def initialize
       @out = "a.out"
@@ -36,13 +37,34 @@ module Nfld
       @min_os = 0
       @sdk = 0
       @sections = []        # -sectcreate: [segment, section, file]
+      @order_file = nil
+      @dependencies = nil   # -dependency_info: the file to write
       @section_aligns = {}  # -sectalign: "segment,section" => bytes
       @headerpad = 32
       @max_names = false
       @map = nil
       @stack_size = 0
       @uuid = true
-      @sign = true
+      @sign = nil           # (nil: where code that is not signed does not run)
+      @platform = nil       # 1 macOS, 2 iOS, ...
+      @init = nil
+      @umbrella = nil
+      @clients = []         # -allowable_client
+      @sub_libraries = []   # -sub_library, -sub_umbrella: the libraries' names that are passed on
+      @reexported = nil     # Names
+      @flat = false         # -flat_namespace
+      @interposable = false
+      @no_weak_exports = false
+      @why_load = false
+      @dylibs_first = false
+      @encrypted = nil      # (nil: a program for a device)
+      @data_const = true
+      @fatal = false
+      @renames = {}         # -rename_section: "segment,section" => [segment, section]
+      @segment_renames = {}
+      @segprots = {}        # -segprot: a segment => [the most, at the start]
+      @local_strip = nil    # Names: -non_global_symbols_strip_list
+      @local_keep = nil
       @trace = false
       @objc = false
       @all_load = false
@@ -68,16 +90,44 @@ module Nfld
     (a & 0xffff) << 16 | ((b || 0) & 255) << 8 | (c || 0) & 255
   end
 
-  MACH_IGNORED = %w[-demangle -no_demangle -dynamic -execute -search_paths_first -adhoc_codesign -pie -no_deduplicate
+  # -platform_version's names: the number, the name in text stubs, the first version whose dyld reads chained fixups, and whether
+  # programs are made for a store that encrypts them, and signed by another tool than the linker
+  PLATFORMS = {
+    "macos" => [1, "macos", 0, false], "ios" => [2, "ios", 0xd0400, true], "tvos" => [3, "tvos", 0xe0000, true],
+    "watchos" => [4, "watchos", 0x70000, true], "mac-catalyst" => [6, "maccatalyst", 0xe0000, false],
+    "ios-simulator" => [7, "ios-simulator", 0xe0000, false], "tvos-simulator" => [8, "tvos-simulator", 0xe0000, false],
+    "watchos-simulator" => [9, "watchos-simulator", 0x70000, false], "xros" => [11, "xros", 0, true],
+    "xros-simulator" => [12, "xros-simulator", 0, false]
+  }.freeze
+  PLATFORM_ROWS = PLATFORMS.each_value.to_h { |row| [row[0], row] }.freeze
+  PLATFORM_OPTIONS = {
+    "-macos_version_min" => 1, "-macosx_version_min" => 1, "-ios_version_min" => 2, "-iphoneos_version_min" => 2, "-tvos_version_min" => 3,
+    "-watchos_version_min" => 4, "-maccatalyst_version_min" => 6, "-ios_simulator_version_min" => 7, "-iphonesimulator_version_min" => 7,
+    "-tvos_simulator_version_min" => 8, "-watchos_simulator_version_min" => 9
+  }.freeze
+
+  def self.mach_platform(o, option, number)
+    raise Unsupported, "#{option}: for two platforms" unless o.platform.nil? || o.platform == number
+    o.platform = number
+  end
+
+  # rwx and the like
+  def self.protection(text) = (text.include?("r") ? 1 : 0) | (text.include?("w") ? 2 : 0) | (text.include?("x") ? 4 : 0)
+
+  MACH_IGNORED = %w[-demangle  -no_demangle -dynamic -execute -search_paths_first -pie -no_deduplicate
                     -noall_load -fixup_chains -warn_commons -keep_dwarf_unwind -no_keep_dwarf_unwind -no_warn_duplicate_libraries
                     -warn_duplicate_libraries -ld_new -reproducible -no_objc_category_merging -objc_relative_method_lists
                     -no_objc_relative_method_lists -data_in_code_info -no_data_in_code_info -no_implicit_dylibs
                     -twolevel_namespace -no_dead_strip_inits_and_terms -bind_at_load
                     -no_eh_labels -no_branch_islands -no_order_inits -no_order_data -prebind -noprebind -single_module
-                    -no_encryption -print_statistics -v].to_h { |n| [n, true] }.freeze
-  MACH_IGNORED_VALUES = %w[-lto_library -mllvm -object_path_lto -multiply_defined -oso_prefix -add_ast_path -order_file -objc_abi_version
-                           -dependency_info -final_output -debug_variant_name -client_name -mcpu
-                           -commons -source_version].to_h { |n| [n, true] }.freeze
+                    -print_statistics -v -no_pie -data_const -no_arch_warnings -arch_multiple
+                    -nofixprebinding -merge_zero_fill_sections -order_file_statistics -debug_variant -allow_heap_execute -warn_unused_dylibs
+                    -no_warn_unused_dylibs -warn_weak_exports -no_warn_inits -warn_compact_unwind -force_cpusubtype_ALL -multi_module
+                    -no_warn_reduced_section_align -dead_strip_inits_and_terms -not_for_dyld_shared_cache -no_implicit_dylibs].to_h { |n| [n, true] }.freeze
+  MACH_IGNORED_VALUES = %w[-lto_library -mllvm -object_path_lto -multiply_defined -oso_prefix -add_ast_path -objc_abi_version
+                           -final_output -debug_variant_name -client_name -mcpu
+                           -commons -source_version -image_base -seg1addr -dirty_data_list -unaligned_pointers -weak_reference_mismatches
+                           -deployment_target_mismatches -max_default_common_align].to_h { |n| [n, true] }.freeze
 
   def self.parse_mach(argv)
     o = MachOptions.new
@@ -102,24 +152,68 @@ module Nfld
         raise Unsupported, "-arch #{arch}: only arm64" if arch != "arm64"
       when "-platform_version"
         platform = value.(a)
-        raise Unsupported, "-platform_version #{platform}: only macos" unless platform == "macos" || platform == "1"
+        row = PLATFORM_ROWS[platform.to_i] || PLATFORMS[platform.tr(" ", "-")]
+        raise Unsupported, "-platform_version #{platform}: not supported" if row.nil?
+        mach_platform(o, a, row[0])
         o.min_os = mach_version(a, value.(a))
         o.sdk = mach_version(a, value.(a))
-      when "-macos_version_min", "-macosx_version_min" then o.min_os = mach_version(a, value.(a))
+      when /\A-\w+_version_min\z/
+        raise Unsupported, "option #{a}: not supported for macOS" unless PLATFORM_OPTIONS.key?(a)
+        mach_platform(o, a, PLATFORM_OPTIONS[a])
+        o.min_os = mach_version(a, value.(a))
+      when "-adhoc_codesign" then o.sign = true
+      when "-no_encryption" then o.encrypted = false
+      when "-encryptable" then o.encrypted = true
+      when "-init" then o.forced << (o.init = value.(a))
+      when "-umbrella" then o.umbrella = value.(a)
+      when "-allowable_client" then o.clients << value.(a)
+      when "-sub_library", "-sub_umbrella" then o.sub_libraries << value.(a)
+      when "-reexported_symbols_list" then o.reexported = names_list(value.(a), o.reexported)
+      when "-flat_namespace" then o.flat = true
+      when "-interposable" then o.interposable = true
+      when "-no_weak_exports" then o.no_weak_exports = true
+      when "-why_load", "-whyload" then o.why_load = true
+      when "-search_dylibs_first" then o.dylibs_first = true
+      when "-no_data_const" then o.data_const = false
+      when "-fatal_warnings" then o.fatal = true
+      when "-rename_section"
+        from = "#{value.(a)},#{value.(a)}"
+        o.renames[from] = [value.(a), value.(a)]
+      when "-rename_segment"
+        from = value.(a)
+        o.segment_renames[from] = value.(a)
+      when "-segprot"
+        segment = value.(a)
+        o.segprots[segment] = [protection(value.(a)), protection(value.(a))]
+      when "-pagezero_size"
+        raise Unsupported, "-pagezero_size: less than 4 GB" if value.(a).hex < 0x100000000 # (more is 4 GB)
+      when "-non_global_symbols_strip_list" then o.local_strip = names_list(value.(a), o.local_strip)
+      when "-non_global_symbols_no_strip_list" then o.local_keep = names_list(value.(a), o.local_keep)
+      when "-alias_list"
+        path = value.(a)
+        raise Error, "cannot open #{path}" unless File.file?(path)
+        File.read(path).split("\n").each do |line|
+          words = line.sub(/#.*/, "").split
+          next if words.empty?
+          raise Error, "#{path}: not a name and its alias: #{line}" if words.size != 2
+          o.aliases << words
+        end
       when "-sdk_version" then o.sdk = mach_version(a, value.(a))
       when "-syslibroot" then o.sysroot = value.(a)
       when "-dylib" then o.kind = 6
       when "-bundle" then o.kind = 8
+      when "-r" then o.kind = 1
+      when "-keep_private_externs" then o.keep_private = true
       when "-L" then o.paths << value.(a)
       when "-F" then o.framework_paths << value.(a)
       when "-Z" then o.standard_paths = false
       when /\A-L(.+)/ then o.paths << $1
       when /\A-F(.+)/ then o.framework_paths << $1
       when "-l" then o.inputs << [:lib, value.(a), nil]
-      when /\A-(weak|reexport|needed|hidden)-l(.+)/ then o.inputs << [:lib, $2, { "weak" => :weak, "reexport" => :reexport, "needed" => :needed, "hidden" => :hidden }[$1]]
+      when /\A-(weak|reexport|needed|hidden|upward)-l(.+)/ then o.inputs << [:lib, $2, { "weak" => :weak, "reexport" => :reexport, "needed" => :needed, "hidden" => :hidden, "upward" => :upward }[$1]]
       when "-framework" then o.inputs << [:framework, value.(a).split(",")[0], nil]
-      when /\A-(weak|reexport|needed)_framework\z/ then o.inputs << [:framework, value.(a).split(",")[0], { "weak" => :weak, "reexport" => :reexport, "needed" => :needed }[$1]]
-      when /\A-(weak|reexport|needed)_library\z/ then o.inputs << [:file, value.(a), { "weak" => :weak, "reexport" => :reexport, "needed" => :needed }[$1]]
+      when /\A-(weak|reexport|needed|upward)_framework\z/ then o.inputs << [:framework, value.(a).split(",")[0], { "weak" => :weak, "reexport" => :reexport, "needed" => :needed, "upward" => :upward }[$1]]
+      when /\A-(weak|reexport|needed|upward)_library\z/ then o.inputs << [:file, value.(a), { "weak" => :weak, "reexport" => :reexport, "needed" => :needed, "upward" => :upward }[$1]]
       when "-force_load" then o.inputs << [:file, value.(a), :force]
       when "-load_hidden" then o.inputs << [:file, value.(a), :hidden]
       when "-all_load" then o.all_load = true
@@ -155,6 +249,8 @@ module Nfld
         bytes = value.(a).to_i(16)
         raise Error, "-sectalign #{section}: not a power of two up to 0x4000" if bytes < 1 || bytes > MACH_PAGE || bytes & (bytes - 1) != 0
         o.section_aligns[section] = bytes
+      when "-order_file" then o.order_file = value.(a)
+      when "-dependency_info" then o.dependencies = value.(a)
       when "-sectcreate" then o.sections << [value.(a), value.(a), value.(a)]
       when "-headerpad" then o.headerpad = value.(a).hex
       when "-headerpad_max_install_names" then o.max_names = true
@@ -178,6 +274,11 @@ module Nfld
       end
       i += 1
     end
+    o.platform ||= 1
+    row = PLATFORM_ROWS[o.platform]
+    o.sign = !row[3] if o.sign.nil?
+    o.encrypted = row[3] if o.encrypted.nil?
+    raise Unsupported, "a system before #{row[1]} #{row[2] >> 16}.#{row[2] >> 8 & 255}: its dyld reads no chained fixups" if o.min_os < row[2] && o.kind != 1
     o
   end
 
@@ -195,7 +296,7 @@ module Nfld
   # A name. kind: 0 undefined, 1 a dynamic library's, 2 common, 3 defined weakly, 4 defined.
   class MachSymbol
     attr_accessor :name, :kind, :piece, :value, :size, :align, :obj, :dylib, :hidden, :weak_ref, :got, :stub, :objc_stub, :kept, :user, :tlv,
-                  :weak_import, :wanted, :import, :index, :reexported, :flat, :alt
+                  :weak_import, :wanted, :import, :index, :reexported, :original, :flat, :alt
 
     def initialize(name)
       @name = name
@@ -218,6 +319,8 @@ module Nfld
       @wanted = false     # (it is in the list of names to look for)
       @import = nil       # its numbers in the chained fixups' imports, by addend
       @index = 0          # in the symbol table
+      @reexported = false # (a library's, which the output passes on)
+      @original = nil     # (its name there, when that is another one)
       @flat = false       # -undefined dynamic_lookup: any image's
       @alt = false        # (.alt_entry: a name inside a piece)
     end
@@ -335,8 +438,8 @@ module Nfld
   end
 
   class MachObject
-    attr_reader :name, :data, :base, :sections, :symbols, :options, :imageinfo, :eh_frame, :debug, :time
-    attr_accessor :archive_member
+    attr_reader :name, :data, :base, :sections, :symbols, :subsections, :options, :imageinfo, :eh_frame, :debug, :time
+    attr_accessor :archive_member, :platforms
 
     MACHINE = 0x0100000c
 
@@ -375,7 +478,7 @@ module Nfld
       flags = word(24)
       @subsections = flags & 0x2000 != 0
       @nsyms = 0
-      platforms = [] # (two in an object for macOS and Mac Catalyst)
+      @platforms = [] # (two in an object for macOS and Mac Catalyst)
       word(16).times do
         cmd = word(at)
         size = word(at + 4)
@@ -387,13 +490,12 @@ module Nfld
           @nsyms = word(at + 12)
           @strtab = @base + word(at + 16)
         when 0x32
-          platforms << word(at + 8)
+          @platforms << word(at + 8)
         when 0x2d
           @options << @data.byteslice(@base + at + 12, size - 12).split("\0").first(word(at + 8))
         end
         at += size
       end
-      raise Unsupported, "#{@name}: an object for platform #{platforms[0]}, not macOS" unless platforms.empty? || platforms.include?(1)
       @rows = @data.byteslice(@base + (@symoff || 0), 16 * @nsyms).unpack("VVQ<" * @nsyms) if @nsyms > 0
       @rows ||= []
       cut
@@ -479,6 +581,16 @@ module Nfld
       while i < n
         info = @rows[3 * i + 1]
         yield i, info & 255, info >> 8 & 255, info >> 16, @rows[3 * i + 2] if info & 0xe0 == 0
+        i += 1
+      end
+    end
+
+    # Yields each debugging entry (a stab, which an output of -r has): its text, type, section number, description and value
+    def each_stab
+      i = 0
+      while i < @nsyms
+        info = @rows[3 * i + 1]
+        yield cstring(@strtab + @rows[3 * i]), info & 255, info >> 8 & 255, info >> 16, @rows[3 * i + 2] if info & 0xe0 != 0
         i += 1
       end
     end
@@ -682,8 +794,9 @@ module Nfld
     attr_reader :path, :name, :tables, :current, :compatibility, :reexports
     attr_accessor :how, :ordinal, :used, :strong, :explicit
 
-    def initialize(path)
+    def initialize(path, platform)
       @path = path
+      @platform = platform
       @name = path
       @tables = []        # its own names and those of the libraries it re-exports, in one Hash each
       @current = 0x10000
@@ -710,6 +823,7 @@ module Nfld
       raise Unsupported, "#{@path}: not a file for arm64" if word.(4) != MachObject::MACHINE
       raise Error, "#{@path}: neither a dynamic library nor a program (type #{word.(12)})" unless [6, 9, 2].include?(word.(12))
       at = 32
+      platforms = []
       trie = nil
       symtab = nil
       word.(16).times do
@@ -720,6 +834,7 @@ module Nfld
           @name = data.byteslice(base + at + word.(at + 8), length).unpack1("Z*")
           @current = word.(at + 16)
           @compatibility = word.(at + 20)
+        when 0x32 then platforms << word.(at + 8)
         when 0x8000001f then @reexports << data.byteslice(base + at + word.(at + 8), length).unpack1("Z*")
         when 0x22, 0x80000022 then trie = [word.(at + 40), word.(at + 44)]
         when 0x80000033 then trie = [word.(at + 8), word.(at + 12)]
@@ -727,6 +842,7 @@ module Nfld
         end
         at += length
       end
+      raise Error, "#{@path}: made for #{PLATFORM_ROWS[platforms[0]]&.at(1) || "platform #{platforms[0]}"}" unless platforms.empty? || platforms.include?(@platform)
       names = {}
       if !trie.nil? && trie[1] > 0 then read_trie(data.byteslice(base + trie[0], trie[1]), 0, "".b, names)
       elsif !symtab.nil?
@@ -760,18 +876,17 @@ module Nfld
     # The stub's documents: each a library, the first this one, the others those it re-exports that have no file
     def read_stub(text)
       raise Unsupported, "#{@path}: a text stub of another version than 4" unless text.start_with?("--- !tapi-tbd\n") && text.match?(/^tbd-version:\s*4$/)
+      target = PLATFORM_ROWS[@platform][1]
       docs = {}
       doc = nil
       section = ""
       ours = true
-      waiting = nil
-      text.each_line do |line|
-        unless waiting.nil?
-          waiting << line
-          next unless line.include?("]")
-          line = waiting
-          waiting = nil
-        end
+      pos = 0
+      while pos < text.bytesize
+        stop = text.index("\n", pos) || text.bytesize
+        line = text.byteslice(pos, stop - pos)
+        start = pos
+        pos = stop + 1
         if line.start_with?("---")
           doc = { "names" => {}, "reexports" => [], "current" => 0x10000, "compatibility" => 0x10000 }
           next
@@ -779,9 +894,10 @@ module Nfld
         at = line.index(":")
         next if at.nil? || doc.nil?
         value = line.byteslice(at + 1, line.bytesize).strip
-        if value.start_with?("[") && !value.include?("]")
-          waiting = line.dup
-          next
+        if value.start_with?("[") && !value.include?("]") # (a list of several lines)
+          stop = text.index("]", pos) || text.bytesize
+          pos = (text.index("\n", stop) || text.bytesize) + 1
+          value = text.byteslice(start + at + 1, stop - start - at) if ours || !line.start_with?(" ") || line.include?("targets:")
         end
         key = line.byteslice(0, at)
         if !key.start_with?(" ")
@@ -797,7 +913,8 @@ module Nfld
         end
         key = key.delete(" -")
         if key == "targets"
-          ours = value.match?(/\barm64e?-macos\b/)
+          targets = list(value)
+          ours = targets.include?("arm64-#{target}") || targets.include?("arm64e-#{target}")
           next
         end
         next unless ours
@@ -821,7 +938,7 @@ module Nfld
       doc["reexports"].each { |name| docs.key?(name) ? gather(docs, docs[name], seen) : @reexports << name }
     end
 
-    def list(value) = value.delete("[]'\"\n").split(",").map(&:strip).reject(&:empty?)
+    def list(value) = value.delete("[]'\"\n ").split(",").reject(&:empty?)
 
     def take(names, key, value) # (the keys without their hyphens)
       case key
@@ -922,11 +1039,12 @@ module Nfld
   end
 
   class MachSegment
-    attr_accessor :name, :prot, :sections, :addr, :size, :pos, :filesize, :flags, :starts
+    attr_accessor :name, :prot, :most, :sections, :addr, :size, :pos, :filesize, :flags, :starts
 
     def initialize(name, prot, flags = 0)
       @name = name
       @prot = prot
+      @most = prot
       @flags = flags
       @sections = []
       @addr = 0
@@ -959,3 +1077,4 @@ module Nfld
 end
 
 require_relative "nfld-macho-link"
+require_relative "nfld-macho-partial"

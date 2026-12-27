@@ -98,11 +98,15 @@ The machine is that of the first object file, or `-m aarch64linux`; objects of t
   variables: the first is at `tp + max(16, alignment)`.
 - A call reaches 128 MB. Code beyond 64 MB gets islands, one after each 64 MB, with an `adrp`, `add`, `br` for each far target.
 - `--fix-cortex-a53-843419`: an `adrp` in the last two words of a page before a load that the erratum breaks becomes an `adr`, or moves to
-  an island when its page is more than 1 MB away. The older erratum 835769 is not looked for.
+  an island when its page is more than 1 MB away. `--fix-cortex-a53-835769`: a multiply-accumulate right after a load or store that it does
+  not wait for moves to an island.
 - Functions with a calling convention of their own (`STO_AARCH64_VARIANT_PCS`) are marked for the dynamic linker (`DT_AARCH64_VARIANT_PCS`).
 - Segments are aligned to 64 KB.
 
-Branch protection (`-mbranch-protection`) is not carried to the output: its PLT has no `bti`, and the output is not marked as protected.
+- Branch protection (`-mbranch-protection`): the output is marked (`.note.gnu.property`) with what every object is marked with, or with BTI by
+  `-z force-bti`, which names the objects that are not. In an output marked for BTI the PLT's entries begin with `bti c`, and an island that
+  jumps to a function without one goes through a `bti c` in the island next to that function. `-z pac-plt` gives the PLT entries
+  that check the slots' signatures, for a dynamic linker that signs them (glibc does not).
 
 ## macOS on arm64
 
@@ -120,16 +124,44 @@ clang++ -B scripts/nfld-bin main.o other.o -o prog
 - Objective-C: method call stubs, categories, `-ObjC`, `-framework`.
 - `-dylib`, `-bundle` with `-bundle_loader`, `-undefined dynamic_lookup`, exported and unexported names, `-alias`, `-force_load`, `-sectcreate`,
   `-sectalign`, `-map`, `-headerpad`, weak and re-exported libraries, `-rpath`.
+- A call of more than 128 MB goes through an island, as on AArch64 Linux.
+- `-order_file` puts the functions and variables it names first; the strings in it are passed over. `-dependency_info` writes what Xcode reads:
+  the files that were read, those that were looked for, and the output.
+- `-r` (`scripts/nfld-macho-partial.rb`, `MachPartial`): one of several equal inline functions stays, names that are private to the output
+  become the file's own unless `-keep_private_externs`, and the debug map is carried to the program that is linked of it. Not with
+  `-dead_strip`, which Apple's ld refuses too.
+- iOS, tvOS, watchOS, visionOS, their simulators and Mac Catalyst (`-platform_version`, `PLATFORMS`), from the first version whose dyld reads
+  chained fixups (iOS 13.4). As with Apple's ld, a program for a device has `LC_ENCRYPTION_INFO_64` and no signature. A
+  program for the iOS 18 simulator was run there; those for devices were only compared by their load commands.
+- For libraries: `-init`, `-umbrella`, `-allowable_client`, `-sub_library`, `-reexported_symbols_list` and `-alias` of a library's function,
+  `-upward-l`, `-interposable`, `-flat_namespace`, `-rename_section`, `-rename_segment`, `-segprot`. A constructor is a pointer of
+  `__mod_init_func`, not a place in Apple's `__init_offsets`.
 - The debug map that `dsymutil` and `lldb` follow to the objects, a UUID that is a hash of the output, and the ad-hoc signature that
   arm64 requires.
 
-Accepted and ignored: `-order_file`, `-lto_library`, `-dependency_info` (the file is not written), and others that change neither what
+Accepted and ignored: `-lto_library` and others that change neither what
 the program does nor whether it links (`MACH_IGNORED`).
-Left to Apple's ld with exit status 3: calls of more than 128 MB (there are no islands), `-r`, LTO objects, `x86_64`, `arm64e`, other platforms, `-no_fixup_chains`.
+Left to Apple's ld with exit status 3: clang's LTO objects, `x86_64`, `arm64e`, DriverKit, one output for two platforms,
+`-no_fixup_chains`.
+
+A program of 5 MB (`mrbbc_lower` with `-g`) takes the native build 0.07 s of processor time and Apple's ld 0.05 s. Most of it is reading the
+objects' relocations, the SDK's text stubs, and the hashes of the signature, for which mrbbc's `Digest::SHA256` uses the processor's instructions.
+
+## Link-time optimization with gcc
+
+`gcc -flto` gives the linker `-plugin-opt=.../lto-wrapper`; then `scripts/nfld-lto.rb` links objects that have gcc's trees (with
+`-ffat-lto-objects` too). gcc's plugin itself, a shared library, is not used. The link is done twice:
+
+1. The inputs are read with the names in the trees' tables (`.gnu.lto_.symtab.*`). For each name nfld writes who defines it and whether
+   something else than the trees asks for it, and runs `lto-wrapper`, which compiles the trees and prints the object files it made.
+2. The inputs are read again, with these object files in the place of the first tree and nothing in that of the others.
+
+What the trees ask for stays in the link though the optimized code may not use it, as with GNU ld. Left to the system's linker: `--wrap`, `-r`,
+code for accelerators, and optimized code that needs a tree which the first link did not (a `memcpy` of one's own in an archive).
 
 ## What it does not do
 
-An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, LTO objects, objects of more than 65279
+An error with exit status 3: linker scripts, other machines, debug sections compressed with zstd, clang's LTO objects, objects of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`, and

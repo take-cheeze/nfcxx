@@ -218,6 +218,46 @@ END
   says "no erratum 843419, $size" "42 adrp" sh -c "$(declare -f first); echo \$(./new) \$(first new)"
 done
 
+# erratum 835769: a multiply-accumulate right after a load or store that it does not need goes to an island; the others and data stay
+cat > multiply.s <<'END'
+.text
+.globl multiply
+.type multiply, %function
+multiply:
+ mov x5, #3
+ ldr x6, [x0]
+ madd x1, x5, x5, x5
+ ldr x7, [x0]
+ madd x2, x7, x5, x5
+ str x1, [x0, #8]
+ msub x3, x5, x5, x1
+ ldp x8, x9, [x0]
+ madd x4, x9, x5, x5
+ ldr x6, [x0]
+ mul x10, x5, x5
+ ldr d0, [x0]
+ smaddl x11, w5, w5, x5
+ add x0, x1, x2
+ add x0, x0, x3
+ add x0, x0, x4
+ add x0, x0, x10
+ add x0, x0, x11
+ ret
+ .word 0xf9400006, 0x9b0514a1
+.section .note.GNU-stack,"",%progbits
+END
+echo '#include <stdio.h>
+long multiply(long *); int main(void) { long x[2] = {10, 0}; printf("%ld\n", multiply(x)); return 0; }' > usemul.c
+gcc -O1 -c multiply.s usemul.c; gcc -o ref usemul.o multiply.o
+moved() { objdump -d "$1" | sed -n '/<multiply>:/,/ret/p' | grep -c '	b	'; }
+for mode in -pie -static "-pie -Wl,--threads=3"; do
+  # shellcheck disable=SC2086
+  gcc "${nfld[@]}" $mode -Wl,--fix-cortex-a53-835769 -o new usemul.o multiply.o && says "erratum 835769 $mode" "$(./ref)" ./new
+  says "erratum 835769 $mode: moved" "3" moved new
+  says "erratum 835769 $mode: data stays (and the island has the same word)" "2" sh -c "objdump -s -j .text new | tr -d ' ' | grep -c '060040f9.*a114059b\|a114059b'"
+done
+gcc "${nfld[@]}" -o new usemul.o multiply.o; says "no erratum 835769" "0" moved new
+
 # a function that keeps vector registers is not found at its first call, whose code does not keep them
 printf '.text\n.globl vec\n.type vec, %%function\n.variant_pcs vec\nvec: mov w0, #9\n ret\n.section .note.GNU-stack,"",%%progbits\n' > vec.s
 echo '#include <stdio.h>
@@ -225,6 +265,51 @@ int vec(void); int main(void) { printf("%d\n", vec()); return 0; }' > usevec.c
 gcc "${nfld[@]}" -shared -o libvec.so vec.s && gcc "${nfld[@]}" -Wl,-z,lazy -o new usevec.c -L. -lvec -Wl,-rpath,'$ORIGIN' && says "a variant PCS" "9" ./new || bad "a variant PCS: the link"
 says "a variant PCS: said" "2" sh -c "{ readelf -dW new | grep VARIANT_PCS; readelf --dyn-syms -W libvec.so | grep 'VARIANT_PCS.* vec'; } | wc -l | tr -d ' '"
 says "a variant PCS: no lazy slot" "0" sh -c "readelf -rW new | grep -c 'JUMP_SLO.* vec'"
+
+# branch protection: the output is marked with what all its objects are, and its PLT and far branches then land on a `bti c`
+marks() { readelf -nW "$1" 2>&1 | sed -n 's/.*AArch64 feature: //p' | tr '\n' ' ' | sed 's/ $//'; }
+cat > bti.c <<'END'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int far_called(int); int (*volatile through)(const char *) = puts; int (*volatile compare)(const void *, const void *);
+static int order(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+int main(void) { int v[3] = {3, 1, 2}; compare = order; qsort(v, 3, sizeof v[0], compare); through("pointer"); printf("%d%d%d %d %zu\n", v[0], v[1], v[2], far_called(4), strlen("four")); return 0; }
+END
+# (far_called is without a landing, as gcc leaves a function that it knows only `bl` to reach)
+printf '.section far_text,"ax"\n.globl far_called\n.type far_called, %%function\nfar_called: add w0, w0, #1\n ret\n.section .note.GNU-stack,"",%%progbits\n.section .note.gnu.property,"a"\n.balign 8\n.word 4, 16, 5\n.asciz "GNU"\n.word 0xc0000000, 4, 3, 0\n' > landing.s
+# (the start files of some systems' C libraries are not marked)
+echo '__attribute__((noreturn)) void exit(int); int main(void); __attribute__((used)) void begin(void) { exit(main()); }
+__asm__(".globl _start\n.type _start, %function\n_start: bti c\n mov x29, #0\n mov x30, #0\n b begin");' > start.c
+gcc -O1 -mbranch-protection=standard -c bti.c landing.s start.c; gcc -O1 -mbranch-protection=none -c -o plain.o bti.c
+runner=; command -v qemu-aarch64 > /dev/null && runner="qemu-aarch64 -cpu max" # (which stops at a branch to no landing)
+for mode in -no-pie "-no-pie -Wl,-z,lazy" -pie "-pie -Wl,-z,lazy"; do
+  # shellcheck disable=SC2086
+  gcc -nostartfiles $mode -o ref start.o bti.o landing.o
+  # shellcheck disable=SC2086
+  gcc "${nfld[@]}" -nostartfiles $mode -Wl,--section-start=far_text=0x20000000 -o new start.o bti.o landing.o || { bad "BTI $mode: the link"; continue; }
+  says "BTI $mode: the marks" "BTI, PAC" marks new; says "BTI $mode: GNU ld's" "BTI, PAC" marks ref
+  # shellcheck disable=SC2086
+  says "BTI $mode" "pointer 123 5 4" sh -c './new | tr "\n" " " | sed "s/ $//"'
+  # shellcheck disable=SC2086
+  [ -z "$runner" ] || says "BTI $mode, enforced" "pointer 123 5 4" sh -c "$runner ./new | tr '\n' ' ' | sed 's/ \$//'"
+  says "BTI $mode: the property's segment" "1" sh -c "readelf -lW new | grep -c 'GNU_PROPERTY.* 0x8\$'"
+done
+says "BTI: the PLT is said to have landings" "1" sh -c "readelf -dW new | grep -c BTI_PLT"
+gcc "${nfld[@]}" -nostartfiles -o new start.o plain.o landing.o; says "one object is without: no marks" "" marks new
+says "...and no landings" "0" sh -c "readelf -dW new | grep -c BTI_PLT"
+gcc "${nfld[@]}" -nostartfiles -Wl,-z,force-bti -o new start.o plain.o landing.o 2> err; says "-z force-bti" "BTI" marks new
+says "-z force-bti: a warning" "1" grep -c "plain.o: -z force-bti, but it is not marked for BTI" err
+# -z pac-plt: the entries are GNU ld's (no dynamic linker here signs the slots, so nothing runs)
+printf '#include <stdio.h>\nint main(void) { return puts("x"); }\n' > pac.c
+for kind in none standard; do
+  gcc -mbranch-protection=$kind -c pac.c && gcc -Wl,-z,pac-plt,-z,now -o ref pac.o && gcc "${nfld[@]}" -Wl,-z,pac-plt,-z,now -o new pac.o || { bad "-z pac-plt: the link"; continue; }
+  entry() { objdump -d -j .plt "$1" | awk -F'\t' '/autia1716/ { n++ } { print $3 }' | tail -6; }
+  says "-z pac-plt, $kind" "$(entry ref)" entry new
+  says "-z pac-plt, $kind: the mark" "1" sh -c "readelf -dW new | grep -c AARCH64_PAC_PLT"
+done
+gcc "${nfld[@]}" -r -o rel.o bti.o landing.o && says "-r keeps the marks" "BTI, PAC" marks rel.o && gcc "${nfld[@]}" -o new rel.o && says "-r, then a program" "pointer 123 5 4" sh -c './new | tr "\n" " " | sed "s/ $//"'
+gcc "${nfld[@]}" -r -o rel.o plain.o landing.o && says "-r: one is without" "" marks rel.o
 
 # pages of 64 KB, the dynamic linker, readelf's opinion
 gcc "${nfld[@]}" -o new usevec.c -L. -lvec
@@ -239,7 +324,6 @@ refuses "needs an object compiled with -fPIC" -shared abs.o
 refuses "relocation 263 against _start does not fit" abs.o
 printf '.text\n.globl _start\n_start: ldr x0, [x0, :lo12:odd]\n.data\n.byte 1\nodd: .byte 2\n' > odd.s; gcc -c odd.s
 refuses "its place is no multiple of 8" odd.o
-leaves "-z force-bti: not supported" -z force-bti odd.o
 leaves "-m aarch64linuxb: only" -m aarch64linuxb odd.o
 
 echo "nfld on AArch64: $pass passed, $fail failed"

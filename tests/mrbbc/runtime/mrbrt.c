@@ -37240,6 +37240,43 @@ static int sha256_has_ni(void) {
   if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 19 & 1) || !(c >> 9 & 1)) return 0; /* SSE4.1, SSSE3 */
   return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1);
 }
+#elif defined(__aarch64__) && !defined(__AARCH64EB__) && !defined(__TINYC__) && \
+    (defined(__ARM_FEATURE_SHA2) || (defined(__linux__) && defined(__GNUC__) && (!defined(__clang__) || __clang_major__ >= 16)))
+#include <arm_neon.h>
+#define MRBBC_SHA_NI 1
+#ifdef __ARM_FEATURE_SHA2 /* (every processor that this is compiled for has them: Apple's) */
+#define SHA_TARGET
+static int sha256_has_ni(void) { return 1; }
+#else
+#include <sys/auxv.h>
+#ifdef __clang__
+#define SHA_TARGET __attribute__((target("sha2")))
+#else
+#define SHA_TARGET __attribute__((target("+crypto")))
+#endif
+static int sha256_has_ni(void) { return (getauxval(AT_HWCAP) >> 6 & 1) != 0; } /* HWCAP_SHA2 */
+#endif
+SHA_TARGET static void sha256_blocks_ni(uint32_t h[8], const unsigned char *p, size_t blocks) {
+  uint32x4_t abcd = vld1q_u32(h), efgh = vld1q_u32(h + 4);
+  for (; blocks > 0; blocks--, p += 64) {
+    const uint32x4_t abcd0 = abcd, efgh0 = efgh;
+    uint32x4_t w[4];
+    int i;
+    for (i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+    for (i = 0; i < 16; i++) {
+      uint32x4_t x, before = abcd;
+      if (i >= 4) w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
+      x = vaddq_u32(w[i % 4], vld1q_u32(sha256_k + i * 4));
+      abcd = vsha256hq_u32(abcd, efgh, x);
+      efgh = vsha256h2q_u32(efgh, before, x);
+    }
+    abcd = vaddq_u32(abcd, abcd0);
+    efgh = vaddq_u32(efgh, efgh0);
+  }
+  vst1q_u32(h, abcd);
+  vst1q_u32(h + 4, efgh);
+}
+#undef SHA_TARGET
 #endif
 
 static void sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) {

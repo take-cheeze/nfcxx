@@ -196,7 +196,7 @@ module Nfld
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
-    attr_accessor :exec_stack, :archive
+    attr_accessor :exec_stack, :archive, :features
 
     def initialize(name, data, base, size)
       @name = name
@@ -205,6 +205,8 @@ module Nfld
       @size = size
       @exec_stack = false
       @archive = nil # (the name of the archive it is a member of)
+      @tables = nil
+      @tree_symbols = nil
       @groups = []   # its COMDAT groups: [the number of the symbol that names it, its sections]
       @addresses = [] # (of its symbols by number, as relocations ask for them)
       raise Error, "#{name}: not an ELF file" unless size >= 64 && data.byteslice(base, 4) == "\x7fELF".b
@@ -261,10 +263,14 @@ module Nfld
           name = cstring(names + (w & 0xffffffff))
           if name == ".note.GNU-stack"
             @exec_stack = true if flags & SHF_EXEC != 0
-          elsif name.start_with?(".gnu.lto_.lto.") && size > 4 && @data.getbyte(pos + 4) != 0
+          elsif !@tables.nil? && name.start_with?(".gnu.lto_.symtab.") then @tables << [name.byteslice(17, name.bytesize), pos, size]
+          elsif !@tables.nil? && name.start_with?(".gnu.offload_lto_") then raise Unsupported, "#{@name}: code for an accelerator"
+          elsif name.start_with?(".gnu.lto_.lto.") && size > 4 && @data.getbyte(pos + 4) != 0 && @tables.nil?
             raise Unsupported, "#{@name}: an object of link-time optimization (gcc -flto), which has no code: compile it without -flto or " \
                          "with -ffat-lto-objects"
-          elsif flags & SHF_EXCLUDE == 0 && name != ".note.gnu.property" && type != 0x6fff4c03 # (.llvm_addrsig)
+          elsif name == ".note.gnu.property"
+            @features = read_features(pos, size) if @machine == AARCH64
+          elsif flags & SHF_EXCLUDE == 0 && type != 0x6fff4c03 # (.llvm_addrsig)
             s = Section.new(self, name, type, flags, size, heads[h + 6], pos)
             s.entsize = heads[h + 7]
             @sections[i] = s
@@ -279,6 +285,7 @@ module Nfld
         end
         i += 1
       end
+      return @symbols = [] unless @tables.nil? || @tables.empty? # (gcc makes its code: nfld-lto.rb)
       @symbols = Array.new(@nsyms)
       take_groups(group_heads, groups)
       relas.each_slice(3) do |of, pos, size|
@@ -289,6 +296,20 @@ module Nfld
         of = @sections[link]
         (of.followers ||= []) << s unless of.nil?
       end
+    end
+
+    # GNU_PROPERTY_AARCH64_FEATURE_1_AND of a .note.gnu.property: 1 for BTI, 2 for PAC, 4 for GCS
+    def read_features(pos, size)
+      name, length, type = @data.byteslice(pos, 12).unpack("V3")
+      return 0 if size < 16 || name != 4 || type != 5 || length > size - 16
+      at = pos + 16
+      last = at + length
+      while at + 12 <= last
+        kind, bytes, value = @data.byteslice(at, 12).unpack("V3")
+        return value if kind == 0xc0000000 && bytes == 4
+        at += 8 + Nfld.align(bytes, 8)
+      end
+      0
     end
 
     # A section's bytes
@@ -516,10 +537,10 @@ module Nfld
   end
 
   class Options
-    attr_accessor :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
+    attr_accessor :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
-                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :fix_843419
+                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :fix_843419, :fix_835769
 
     def initialize
       @out = "a.out"
@@ -572,7 +593,11 @@ module Nfld
       @check_shlibs = true # what a shared library needs and nothing has is a program's error
       @link_paths = []    # -rpath-link: where the libraries that libraries need are
       @machine = nil      # -m, or the first file's
-      @fix_843419 = false # (an erratum of Cortex-A53)
+      @fix_843419 = false # (errata of Cortex-A53)
+      @fix_835769 = false
+      @pac_plt = false
+      @wrapper = nil      # gcc's lto-wrapper, and the file with the names' resolutions that gcc asks for
+      @resolution = nil
     end
   end
 
@@ -643,13 +668,21 @@ module Nfld
       when "-EL" then nil
       when /\A-fix-cortex-a53-843419(=(adr|adrp|full))?\z/ then o.fix_843419 = true
       when "-no-fix-cortex-a53-843419" then o.fix_843419 = false
-      when "-no-fix-cortex-a53-835769", "-no-apply-dynamic-relocs" then nil
+      when "-fix-cortex-a53-835769" then o.fix_835769 = true
+      when "-no-fix-cortex-a53-835769" then o.fix_835769 = false
+      when "-no-apply-dynamic-relocs" then nil
       when "-z"
         z = value.(a)
         case z
         when "relro" then o.relro = true
         when "norelro" then o.relro = false
         when "execstack" then o.exec_stack = true
+        when "force-bti"
+          raise Unsupported, "-z force-bti: only for AArch64" if o.machine == X86_64
+          o.force_bti = true
+        when "pac-plt"
+          raise Unsupported, "-z pac-plt: only for AArch64" if o.machine == X86_64
+          o.pac_plt = true
         when "defs" then o.defs = true
         when "undefs" then o.defs = false
         when "nodelete" then o.flags1 |= 8
@@ -765,7 +798,13 @@ module Nfld
       when "-threads", "-no-threads" then o.jobs = a == "-threads" ? nil : 1
       when /\A-threads=(\d+)\z/, /\A-thread-count=(\d+)\z/ then o.jobs = $1.to_i
       when "-thread-count" then o.jobs = value.(a).to_i
-      when /\A-plugin-opt=/, /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/,
+      when /\A-plugin-opt=(.*)/
+        text = $1
+        if text.start_with?("-fresolution=") then o.resolution = text[13..]
+        elsif File.basename(text) == "lto-wrapper" then o.wrapper = text
+        end
+      when /\A-flto(=.*)?\z/ then nil
+      when /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/,
            /\A-compress-debug-sections/ then nil
       when "-r", "-relocatable", "-i" then o.relocatable = true
       when "-T", "-script", /\A-script=/, "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
@@ -833,6 +872,9 @@ module Nfld
   # a version's name, or :local.
   class Names
     attr_reader :versions
+
+    # (the names that are no patterns)
+    def each_exact = @exact.each_key { |name| yield name }
 
     def initialize
       @exact = {}
@@ -1192,10 +1234,16 @@ module Nfld
       @dynamic = @pic
       @rela_section = nil
       @hdr_section = nil
+      @property = nil
+      @patches = {}
       @eh_sections = []
       @warned = {}
       @named = nil
       @build_id = nil
+      @trees = []        # the objects of link-time optimization, in the first link
+      @translated = nil
+      @placed = false
+      @asked = []
     end
 
     # What differs between the machines: the numbers of the relocations that the dynamic linker applies,
@@ -1222,6 +1270,11 @@ module Nfld
 
     def plt_head_size = 16
 
+    def plt_entry_size = 16
+
+    # (.note.gnu.property's bytes: AArch64's)
+    def property_note = nil
+
     # Where the thread pointer is in the addresses of the program's thread-local variables, and what _TLS_MODULE_BASE_ is (what a
     # TLSDESC sequence for the file's own variables starts from: their DTPOFF32 is from the thread pointer in a program)
     def thread_pointer = @tls_end
@@ -1230,6 +1283,7 @@ module Nfld
 
     def link
       read_all
+      return optimize unless @trees.empty?
       make_common
       assign_defsyms
       check
@@ -1262,6 +1316,7 @@ module Nfld
         value.scan(DEFSYM_NAME) { |n| reference(global(n), false) }
       end
       read_inputs
+      read_asked
       settle_libraries
       check
     end
@@ -1513,7 +1568,9 @@ module Nfld
     def add_object(obj)
       puts obj.name if @o.trace
       check_machine(obj)
+      obj.tables = [] unless @o.wrapper.nil? || @o.relocatable
       obj.read(@groups)
+      return add_trees(obj) unless obj.tables.nil? || obj.tables.empty?
       @objects << obj
       @o.exec_stack = true if obj.exec_stack
       symtab = obj.symtab
@@ -2242,9 +2299,11 @@ module Nfld
     def synthesize
       add_input(@copies) unless @copies.nil?
       own_build_id unless @o.build_id.nil?
+      note = property_note
+      @property = own(".note.gnu.property", SHT_NOTE, SHF_ALLOC, note.bytesize, 8, note) unless note.nil?
       @got_section = own(".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 8 * @got.size, 8) unless @got.empty?
       @plt_head = @lazies.empty? ? 0 : plt_head_size # (what calls the dynamic linker's resolver)
-      @plt_section = own(".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXEC, 16 * @plt.size + @plt_head, 16) unless @plt.empty?
+      @plt_section = own(".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXEC, plt_entry_size * @plt.size + @plt_head, 16) unless @plt.empty?
       @gotplt_section = own(".got.plt", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 8 * @lazies.size + 24, 8) unless @lazies.empty?
       if @dynamic
         dynamic_tables
@@ -2532,7 +2591,7 @@ module Nfld
       starts = @o.starts.select { |name, _| loaded.any? { |out| out.name == name } }
       @loads_max = 3 + starts.size
       phnum = @loads_max + 1 + (tls.empty? ? 0 : 1) + 1 + (@hdr_section.nil? ? 0 : 1) + loaded.count { |out| out.type == SHT_NOTE } +
-              (@interp.nil? ? 0 : 2) + (@dynamic ? 1 : 0)
+              (@interp.nil? ? 0 : 2) + (@dynamic ? 1 : 0) + (@property.nil? ? 0 : 1)
       pos = 64 + 56 * phnum
       addr = @base + pos
       @segments << [4, 0, @base, pos, pos] # flags, file position, address, bytes in the file, bytes in memory
@@ -2664,7 +2723,7 @@ module Nfld
       sym.section.nil? ? sym.value : sym.section.addr + sym.value
     end
 
-    def plt_address(sym) = @plt_section.addr + @plt_head + 16 * sym.plt
+    def plt_address(sym) = @plt_section.addr + @plt_head + plt_entry_size * sym.plt
 
     # What a call goes to
     def target(sym) = sym.plt >= 0 ? plt_address(sym) : address(sym)
@@ -2797,9 +2856,13 @@ module Nfld
         end
         out << (s.packed == 0 ? s.obj.data.byteslice(s.pos + low, high - low) : s.obj.bytes(s))
         relocate(out, at - low, s, from, to) if to > from
+        patch(out, at, s) unless @patches.empty?
       end
       out
     end
+
+    # (instructions that are moved: AArch64's)
+    def patch(out, at, s) = nil
 
     # What no input has, each at its place: the headers, nfld's sections, and what follows the last section
     def write_rest
@@ -3173,7 +3236,8 @@ module Nfld
       end
       write_lazy(out) unless @lazies.empty?
       @plt.each_with_index do |(_, slot), i|
-        write_plt_entry(out, file_pos(@plt_section) + @plt_head + 16 * i, @plt_section.addr + @plt_head + 16 * i, got_slot(slot)) if slot >= 0
+        off = @plt_head + plt_entry_size * i
+        write_plt_entry(out, file_pos(@plt_section) + off, @plt_section.addr + off, got_slot(slot)) if slot >= 0
       end
       if @dynamic
         write_dynamic(out)
@@ -3327,6 +3391,7 @@ module Nfld
       (@loads_max - @segments.size).times { ph.(0, 0, 0, 0, 0, 0, 0) }
       ph.(2, 6, file_pos(@dynamic_section), @dynamic_section.addr, @dynamic_section.size, @dynamic_section.size, 8) if @dynamic
       @outs.each { |o| ph.(4, 4, o.pos, o.addr, o.size, o.size, o.align) if o.type == SHT_NOTE && o.flags & SHF_ALLOC != 0 }
+      ph.(0x6474e553, 4, file_pos(@property), @property.addr, @property.size, @property.size, 8) unless @property.nil?
       unless @tls.nil?
         filesz = @tls.sum { |o| o.type == SHT_NOBITS ? 0 : o.size }
         ph.(7, 4, @tls[0].pos, @tls_start, filesz, @tls_size, @tls_align)
@@ -3459,6 +3524,19 @@ module Nfld
           out.align = align if align > out.align
           out.inputs << s
         end
+      end
+      note = @o.machine == AARCH64 ? Aarch64Linker.property_note(Aarch64Linker.features(@objects, false)) : nil
+      unless note.nil?
+        section = Section.new(nil, ".note.gnu.property", SHT_NOTE, SHF_ALLOC, note.bytesize, 8, 0)
+        section.data = note
+        section.addr = 0
+        out = OutSection.new(section.name, SHT_NOTE, SHF_ALLOC, 0)
+        out.size = note.bytesize
+        out.align = 8
+        out.inputs << section
+        section.out = out
+        @kept << out
+        out.info = @kept.size
       end
       @groups_kept = @objects.flat_map { |obj| obj.groups.map { |sym, members| [obj, sym, members.reject { |s| s.out.nil? }] } }
       @groups_kept.reject! { |_, _, members| members.empty? }
@@ -3622,7 +3700,7 @@ module Nfld
       out.inputs.each do |s|
         text << "\0".b * (s.addr - text.bytesize) if s.addr > text.bytesize
         if s.records.nil?
-          text << s.obj.bytes(s)
+          text << (s.obj.nil? ? s.data : s.obj.bytes(s))
         else
           s.records.each { |rec| text << record(s, rec) if rec.live }
         end
@@ -3663,7 +3741,7 @@ module Nfld
     if mach_line?(argv)
       options = parse_mach(argv)
       raise Error, "no input files" if options.inputs.empty?
-      MachLinker.new(options).link
+      (options.kind == 1 ? MachPartial : MachLinker).new(options).link
       return 0
     end
     options = parse(argv)
@@ -3680,6 +3758,7 @@ module Nfld
   end
 end
 
+require_relative "nfld-lto"
 require_relative "nfld-aarch64"
 require_relative "nfld-macho"
 
