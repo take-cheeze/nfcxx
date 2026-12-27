@@ -674,6 +674,12 @@ class MrustcRelink
     @file = @staged = nil
   end
 
+  # In a forked child, which has the copy open too: a program that anyone has open for writing cannot be started.
+  def forget
+    @file&.close
+    @file = @staged = nil
+  end
+
   # After a refusal: the object and the list are kept for `start`, which makes a base with room for them in a process of
   # its own. This is before the driver has its answer: it links then, and removes the object when that is done.
   def keep

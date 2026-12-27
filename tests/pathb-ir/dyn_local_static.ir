@@ -622,6 +622,7 @@
 (function "__sti___20_dyn_local_static_cpp__Z4oncei"
   (ret void)
   (params)
+  (static)
   (constructor)
   (let %0 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZN5FinalD1Ev"))
   (let %1 int (call int &"__cxa_atexit" %0 @"fin" @"__dso_handle"))

@@ -33209,6 +33209,7 @@
 (function "__sti___20_eval_order_calls_cpp_main"
   (ret void)
   (params)
+  (static)
   (constructor)
   (eval (call void &"_ZN2MSC1Ev" @"gm"))
   (let %0 (ptr (fn void ((ptr void)))) (bitcast (ptr (fn void ((ptr void)))) &"_ZN2MSD1Ev"))

@@ -1158,6 +1158,7 @@
 (function "__sti___18_dyn_init_forms_cpp__Z2mki"
   (ret void)
   (params)
+  (static)
   (constructor)
   (slot "tmp" (struct "A") 4 4)
   (slot "eh.exc" (ptr void) 8 8)
