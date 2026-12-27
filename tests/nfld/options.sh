@@ -125,7 +125,8 @@ g++ "${nfld[@]}" -shared -o by-new/libsh.so tls-lib.o # (the last: gnu)
 # the build's hash, both hash tables, a map, the stack's size
 echo 'int main(void) { return 0; }' > t-id.c
 gcc "${nfld[@]}" -o id1 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -o id2 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -DX -g -o id3 t-id.c -Wl,--build-id=sha1
-id() { readelf -nW "$1" | sed -n 's/.*Build ID: //p'; }
+# (an old readelf warns of a build ID as short as the 4 bytes below)
+id() { readelf -nW "$1" 2> /dev/null | sed -n 's/.*Build ID: //p'; }
 if [ "$(id id1 | wc -c)" = 41 ] && [ "$(id id1)" = "$(id id2)" ] && [ "$(id id1)" != "$(id id3)" ]; then ok; else bad "--build-id: $(id id1) $(id id2) $(id id3)"; fi
 gcc "${nfld[@]}" -o id4 t-id.c -Wl,--build-id=0xdeadbeef && says "--build-id=0x" "deadbeef" id id4
 gcc "${nfld[@]}" -o id5 t-id.c -Wl,--build-id=none && says "--build-id=none" "" id id5
@@ -330,7 +331,9 @@ for cxx in g++ clang++; do
     $cxx $flags -c rel1.cpp rel2.cpp || { bad "-r: $cxx $flags: compile"; continue; }
     $cxx -o relprog rel1.o rel2.o relc.o && want=$(./relprog) || { bad "-r: $cxx $flags: the reference"; continue; }
     $cxx "${nfld[@]}" -r -o rel.o rel1.o rel2.o reld.o -L. -Wl,-lrel || { bad "-r: $cxx $flags"; continue; }
-    says "-r: $cxx $flags: readelf's warnings" "" sh -c 'readelf -aW rel.o 2>&1 > /dev/null'
+    # (an old readelf does not know all that the compiler writes: what it says of GNU ld's own output is no fault of this one's)
+    $cxx -r -o relsys.o rel1.o rel2.o reld.o -L. -Wl,-lrel; readelf -aW relsys.o 2>&1 > /dev/null | sort -u > known.txt
+    says "-r: $cxx $flags: readelf's warnings" "" sh -c 'readelf -aW rel.o 2>&1 > /dev/null | sort -u | comm -13 known.txt -'
     $cxx "${nfld[@]}" -r -o again.o rel.o || bad "-r: of its own output" # (one object goes through as it is)
     for by in "" "${nfld[*]}" -fuse-ld=lld -fuse-ld=gold "${nfld[*]} -static" "${nfld[*]} -Wl,--gc-sections"; do
       [ "$by" != -fuse-ld=lld ] || command -v ld.lld > /dev/null || continue
@@ -343,7 +346,7 @@ for cxx in g++ clang++; do
     says "-r: a stripped one has no debug sections" "0" sh -c "$cxx ${nfld[*]} -r -Wl,-S -o rels.o rel1.o rel2.o && readelf -SW rels.o | grep -c '[.]debug_'"
   done
 done
-says "-r: commons stay" "COM" sh -c "readelf -sW rel.o | awk '\$8 == \"unused_common\" { print \$7 }'"
+says "-r: commons stay" "COM" sh -c "readelf -sW rel.o 2> /dev/null | awk '\$8 == \"unused_common\" { print \$7 }'"
 says "-r: a weak reference stays one" "w maybe" sh -c "nm rel.o | sed -n 's/^ *//;/maybe/p'"
 says "-r: names with versions stay" "f@@V1" sh -c "echo '__asm__(\".symver g, f@@@V1\"); void g(void) {}' | gcc -xc -fPIC -c -o relv.o - && gcc ${nfld[*]} -r -o relw.o relv.o && nm relw.o | sed -n 's/.* \(f@.*\)/\1/p'"
 export NFCXX_NFLD_BACKEND=ruby
