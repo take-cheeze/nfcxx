@@ -706,12 +706,14 @@ bool restore(const char* path, uint64_t entry, uint64_t key, const Stamp& exe)
 
 // True when a word of [from, to) could be a pointer to memory of this process alone: the
 // private heap or the stack. Both lie where no small integer or hash is likely to point.
+// (Of the private heap only what it has handed out: no pointer goes further, and the whole 16 GiB reservation covers values
+// that are none, two 32-bit fields such as 0x7f01:0 in about one of a hundred processes.)
 extern "C" void* __libc_stack_end;
 bool refers_to_process(const char* from, const char* to)
 {
     char local;
     const uintptr_t ranges[2][2] = {
-        { reinterpret_cast<uintptr_t>(private_heap.base), reinterpret_cast<uintptr_t>(private_heap.limit) },
+        { reinterpret_cast<uintptr_t>(private_heap.base), reinterpret_cast<uintptr_t>(private_heap.top) + 1 },
         { reinterpret_cast<uintptr_t>(&local) - (size_t(1) << 20), reinterpret_cast<uintptr_t>(__libc_stack_end) + (size_t(1) << 20) },
     };
     for (const char* p = from; p + 8 <= to; p += 8) {
@@ -730,7 +732,8 @@ bool refers_to_process(const char* from, const char* to)
     return false;
 }
 
-// Set for the process that prepares an image a second time: it writes the image and compiles nothing.
+// Set for the process that prepares an image again: it writes the image and compiles nothing. The value counts these: the
+// second can have such a stack as well, and a state that is refused three times has a pointer.
 const char AGAIN[] = "NFCXX_MRUSTC_SNAPSHOT_AGAIN";
 
 // Write the current state to `path`. Runs in a forked child, which sees a frozen copy.
@@ -920,7 +923,8 @@ extern "C" int __wrap_main(int argc, char** argv)
             usable = usable && snprintf(probe, sizeof probe, "%s/%s", req.dir, name) < int(sizeof probe) &&
                      !access(probe, R_OK);
     }
-    const bool again = getenv(AGAIN) != nullptr;
+    const char* const attempt = getenv(AGAIN);
+    const bool again = attempt != nullptr;
     if (again && !usable)
         return 1;
     if (usable) {
@@ -993,7 +997,7 @@ extern "C" int __wrap_main(int argc, char** argv)
                     bool refused = false;
                     if (save(path, tmp, entry, key, exe, files, refused))
                         _exit(0);
-                    if (refused && !again && !setenv(AGAIN, "1", 1))
+                    if (refused && (!again || !strcmp(attempt, "1")) && !setenv(AGAIN, again ? "2" : "1", 1))
                         execv("/proc/self/exe", argv);
                     _exit(1);
                 }

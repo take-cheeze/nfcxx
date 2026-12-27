@@ -25,6 +25,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include "float_pt.h"
 #include "il_to_str.h"
 #include "il_walk.h"
+#include "nfcxx_omp_fe.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -888,6 +889,16 @@ static int ir_intr_only(a_routine_ptr r)
   if (conv_seq_to_file_and_line(r->source_corresp.decl_position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return 0;
   return strstr(fname, "/gcc/") != NULL && strstr(fname, "/include/") != NULL;
 }
+/* An inline definition of C99 (`inline` and no `extern`, SQLite's `__attribute__((always_inline)) inline u64 f(...)`): the unit may use it, and has
+   no external definition. gcc inlines the calls, and refers to a definition elsewhere for the others. Here one still referred to after inlining
+   is a weak copy, which the external definition, where there is one, replaces. (Not a gnu_inline function: see above;
+   and without always_inline the reference stays undefined, as gcc's.) */
+static int ir_c99_inline_only(a_routine_ptr r)
+{
+  return C_mode() && c99_mode && r->is_inline && r->suppress_inline_body && r->definition_for_inlining_only && r->always_inline &&
+         !r->gnu_c89_inline &&
+         r->storage_class != sc_static && !ir_intr_only(r);
+}
 static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
 static size_t ir_intr_n, ir_intr_cap;
 static int ir_intr_draining;     /* ir_function emits an intrinsic body only while the queue is emitted */
@@ -908,7 +919,7 @@ static const char *ir_rout_name(a_routine_ptr r)
   const char *n = ir_rout_sym(r);
   const char *op;
   char *s;
-  if (ir_intr_only(r)) ir_intr_want(r);
+  if (ir_intr_only(r) || ir_c99_inline_only(r)) ir_intr_want(r);
   /* __attribute__((weakref("target"))): the routine is a local name for a weak reference to target (an undefined
      target reads as a null address); every reference goes to the target's symbol, declared weak. */
   if (r->is_weakref && has_gnu_routine_supp(r) && gnu_routine_supp(r)->aliased_routine != NULL) {
@@ -4380,6 +4391,7 @@ static char *ir_vh_ctype(a_type_ptr t)
         case fk_float: case fk_std_float32: return (char *)"float";
         case fk_double: case fk_std_float64: return (char *)"double";
         case fk_float16: case fk_std_float16: return (char *)"_Float16";
+        case fk_std_bfloat16: return (char *)"__bf16";
         default: return NULL;
       }
     case tk_pointer: {
@@ -4407,9 +4419,8 @@ static char *ir_vh_ctype(a_type_ptr t)
 }
 
 /* The target options of the routine being lowered: the strings of its target attributes, comma-separated. */
-static char *ir_vh_target(void)
+static char *ir_target_of(a_routine_ptr r)
 {
-  a_routine_ptr r = ir_cur_scope != NULL ? ir_cur_scope->variant.routine.ptr : NULL;
   an_attribute_ptr ap;
   char *out = (char *)"";
   if (r == NULL) return out;
@@ -4425,11 +4436,18 @@ static char *ir_vh_target(void)
   return out;
 }
 
+static char *ir_vh_target(void)
+{
+  return ir_target_of(ir_cur_scope != NULL ? ir_cur_scope->variant.routine.ptr : NULL);
+}
+
 static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
 {
   for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
   return h;
 }
+
+static char *ir_vh_unit_target(void);
 
 /* A call of a helper whose body is BODY (a C++ expression over a0..aN-1, with the vector operands written *aK), for the
    operand values ops of the types tys (NULL: the operand's own type), with a result of type rt. Returns the result
@@ -4438,7 +4456,7 @@ static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
 static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, const char *const *cst, const char *why)
 {
   FILE *f = ir_vh_file();
-  char *params = (char *)"", *args = (char *)"", *rct, *proto, *name, *tgt = ir_vh_target();
+  char *params = (char *)"", *args = (char *)"", *rct, *proto, *name, *tgt = ir_vh_unit_target();
   int k, vres = ir_is_vec(rt), vd = rt == NULL || ir_is_void(rt);
   unsigned long long h;
   ir_val d;
@@ -5784,6 +5802,15 @@ static ir_val ir_vh_builtin(an_expr_node_ptr e, const char *name)
     }
     body = ir_fmt("%s%s%s", body, n ? ", " : "", cst[n] != NULL ? cst[n] : ir_vh_opnd(ops, n));
   }
+  /* An element's number that the vector does not have (xsimd's _mm_extract_epi16(v, 9) behind an `if (9 < size)`) is an error, as with gcc,
+     unless the call is dropped as dead: scripts/pathb-ssa-qbe.rb refuses this one. */
+  if (n > 1 && (strncmp(name, "ia32_vec_ext_v", 14) == 0 || strncmp(name, "ia32_vec_set_v", 14) == 0) && cst[n - 1] != NULL) {
+    long long lanes = atoi(name + 14), at = atoll(strchr(cst[n - 1], ')') + 1);
+    if (lanes > 0 && (at < 0 || at >= lanes)) {
+      ir_emit(ir_fmt("(eval (call void &\"__nfcxx_bad_selector.%lld\"))", lanes - 1));
+      return ir_mk_value(ir_is_vec(e->type) ? ops[0].s : ir_zero(e->type), e->type);
+    }
+  }
   ir_note(0, eok_call, 1);
   return ir_vh_call(e->type, ir_fmt("%s)", body), ops, n, cst, ir_fmt("builtin %s", name));
 }
@@ -6793,6 +6820,7 @@ static int ir_f128_wrapped(const char *sym)
    written through a trailing pointer (see the x87 thunks above). */
 static ir_val ir_call_to(an_expr_node_ptr e);
 static a_routine_ptr ir_omp_variant_of(a_routine_ptr r);
+static void ir_intr_target(a_routine_ptr r);
 /* A call. With OpenMP's `declare variant`, the function that is called can be another one here (ir_omp_variant_of). */
 static ir_val ir_call(an_expr_node_ptr e)
 {
@@ -6806,8 +6834,42 @@ static ir_val ir_call(an_expr_node_ptr e)
       f->variant.routine.ptr = r;
       return v;
     }
+    if (r->always_inline) ir_intr_target(r);
   }
   return ir_call_to(e);
+}
+
+static int ir_intr_only(a_routine_ptr r);
+static char *ir_omp_function_isas(void);
+/* A call of an intrinsic whose instruction sets (`target("avx2")`) the function being lowered does not have: gcc's "inlining failed in call to
+   'always_inline' ...: target specific option mismatch", which configure checks look for. A call that the passes drop is no error, so the call
+   is marked with one of a function of this name, which the emitter refuses (scripts/pathb-ssa-qbe.rb). */
+static void ir_intr_target(a_routine_ptr r)
+{
+  static a_routine_ptr caller;
+  static char *has;
+  char *p, *e;
+  if (ir_cur_scope == NULL || !ir_intr_only(r) || ir_intr_only(ir_cur_scope->variant.routine.ptr)) return;
+  p = ir_target_of(r);
+  if (*p == '\0') return;
+  if (caller != ir_cur_scope->variant.routine.ptr) {
+    caller = ir_cur_scope->variant.routine.ptr;
+    has = ir_omp_function_isas();
+    if (has != NULL) has = strdup(has);
+  }
+  if (has == NULL || *has == '?') return;
+  for (; *p != '\0'; p = e) {
+    const char *const *n;
+    char *w;
+    p += strspn(p, "\", \t");
+    e = p + strcspn(p, "\", \t");
+    if (e == p) break;
+    w = ir_fmt("%.*s", (int)(e - p), p);
+    for (n = nfcxx_omp_isa_names(); *n != NULL && strcmp(*n, w) != 0; n++) ;
+    if (*n == NULL || strstr(has, ir_fmt("|%s|", w)) != NULL) continue;
+    ir_emit(ir_fmt("(eval (call void &\"__nfcxx_target_mismatch.%s\"))", r->source_corresp.name));
+    return;
+  }
 }
 
 static ir_val ir_call_to(an_expr_node_ptr e)
@@ -7462,6 +7524,29 @@ struct ir_leaf {
 
 #define IR_LEAF_MAX 32
 
+/* The kind 'f' is a _Float16 (class SSE), which QBE has no name for. Before the leaves are written: beside another member of its
+   eightbyte it is that one's class (nothing beside a float, two bytes beside an integer), and an eightbyte of half floats alone is a
+   double, or a float when the class ends within four bytes. */
+static void ir_leaves_half(ir_leaf *lv, int *n, unsigned long long size)
+{
+  int i, j, m = 0;
+  for (i = 0; i < *n; i++) {
+    unsigned long long e = lv[i].off / 8;
+    int integer = 0, sse = 0, first = 1;
+    if (lv[i].kind != 'f') { lv[m++] = lv[i]; continue; }
+    for (j = 0; j < *n; j++) {
+      unsigned long long o = j < i && j >= m ? ~0ULL : lv[j].off;  /* (the ones gone already) */
+      if (o / 8 != e) continue;
+      if (lv[j].kind == 's' || lv[j].kind == 'd') sse = 1;
+      else if (lv[j].kind != 'f') integer = 1;
+      else if (j < i) first = 0;
+    }
+    if (integer) { lv[m] = lv[i]; lv[m++].kind = 'h'; }
+    else if (!sse && first) { lv[m].off = e * 8; lv[m++].kind = size - e * 8 > 4 ? 'd' : 's'; }
+  }
+  *n = m;
+}
+
 /* A leaf list that still has a long double or _Float128 marker: the aggregate's class is not one the leaves describe. */
 static int ir_leaves_have_m(const ir_leaf *lv, int n)
 {
@@ -7471,6 +7556,11 @@ static int ir_leaves_have_m(const ir_leaf *lv, int n)
 }
 
 static const char ir_why_vec[] = "vector";
+#if defined(__aarch64__)
+static const int ir_abi_half = 0;   /* (a homogeneous aggregate of half floats is in registers of its own there) */
+#else
+static const int ir_abi_half = 1;
+#endif
 
 /* The scalars of t at offset base: 1 on success, else 0 with the reason in *why. */
 static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, int *n, const char **why)
@@ -7502,9 +7592,9 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
         lv[*n].off = base + 8; lv[*n].kind = 'm'; (*n)++;
         return 1;
       }
-      if (sz != 4 && sz != 8) { *why = "float of this size"; return 0; }
+      if (sz != 4 && sz != 8 && (sz != 2 || !ir_abi_half)) { *why = "float of this size"; return 0; }
       if (*n >= IR_LEAF_MAX) { *why = "too many members"; return 0; }
-      lv[*n].off = base; lv[*n].kind = sz == 4 ? 's' : 'd'; (*n)++;
+      lv[*n].off = base; lv[*n].kind = sz == 2 ? 'f' : sz == 4 ? 's' : 'd'; (*n)++;
       return 1;
     case tk_ptr_to_member:
       if (sz != 8 && sz != 16) { *why = "pointer to member of this size"; return 0; }
@@ -7577,8 +7667,8 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
           return 0;
         }
         for (i = 0; i < sn; i++) {
-          unsigned long long lo = sub[i].off, len = sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8, e;
-          unsigned char c = sub[i].kind == 'm' ? 4 : (sub[i].kind == 's' || sub[i].kind == 'd') ? 2 : 1;
+          unsigned long long lo = sub[i].off, len = sub[i].kind == 'b' ? 1 : sub[i].kind == 'h' || sub[i].kind == 'f' ? 2 : (sub[i].kind == 'w' || sub[i].kind == 's') ? 4 : 8, e;
+          unsigned char c = sub[i].kind == 'm' ? 4 : (sub[i].kind == 'f' || sub[i].kind == 's' || sub[i].kind == 'd') ? 2 : 1;
           for (e = lo / 8; e < nb && e * 8 < lo + len; e++) cl[e] |= c;
         }
       }
@@ -7588,6 +7678,11 @@ static int ir_abi_collect(a_type_ptr t, unsigned long long base, ir_leaf *lv, in
         if (is_m && !is_int) { *why = "long double or _Float128 without an integer member in an eightbyte"; free(cl); return 0; }
         if (!is_int && !is_sse) continue;
         if (!is_int) {
+          if (left == 2) {
+            if (*n >= IR_LEAF_MAX) { *why = "too many members"; free(cl); return 0; }
+            lv[*n].off = base + off; lv[*n].kind = 'f'; (*n)++;
+            continue;
+          }
           if (left != 8 && left != 4) { *why = "union with a float in an odd-sized eightbyte"; free(cl); return 0; }
           if (*n >= IR_LEAF_MAX) { *why = "too many members"; free(cl); return 0; }
           lv[*n].off = base + off; lv[*n].kind = left == 8 ? 'd' : 's'; (*n)++;
@@ -7634,8 +7729,8 @@ static int ir_is_vec_agg(a_type_ptr t)
    vector slot (16 bytes at fp_offset), when enough of both kinds are left (gp_offset <= 48 - 8 * n_int and
    fp_offset <= 176 - 16 * n_sse); otherwise, and for every larger or memory-class aggregate (more than 16 bytes, a long
    double member), it is copied from overflow_arg_area, which then advances by the size rounded up to 8. An empty class
-   takes nothing from the list. An aggregate aligned to 16 bytes or more, or a shape the by-value convention cannot
-   describe, stays a gap marker. */
+   takes nothing from the list. One aligned to 16 bytes is at a multiple of 16 in overflow_arg_area. An aggregate aligned to
+   more, or a shape the by-value convention cannot describe, stays a gap marker. */
 static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
 {
   a_type_ptr t = e->type;
@@ -7663,12 +7758,12 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
     }
     return ir_mk_addr(tmp.s, t, 0);
   }
-  if (align > 8) return ir_gap(t, "op va_arg (aggregate aligned to 16 bytes)", 0, (int)eok_va_arg);
+  if (align > 16) return ir_gap(t, "op va_arg (aggregate aligned to more than 16 bytes)", 0, (int)eok_va_arg);
   if (size <= 16) {
     if (ir_abi_collect(t, 0, lv, &n, &why) && !ir_leaves_have_m(lv, n)) {
       reg = n > 0;
       for (i = 0; i < n; i++) {
-        int c = (lv[i].kind == 's' || lv[i].kind == 'd') ? 2 : 1, idx = (int)(lv[i].off / 8);
+        int c = (lv[i].kind == 'f' || lv[i].kind == 's' || lv[i].kind == 'd') ? 2 : 1, idx = (int)(lv[i].off / 8);
         if (idx > 1) { reg = 0; break; }
         if (cls[idx] == 0 || c == 1) cls[idx] = c;
       }
@@ -7678,7 +7773,7 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
         return ir_mk_addr(tmp.s, t, 0);
       }
       if (reg) {
-        for (i = 0; i < (int)((size + 7) / 8); i++) { if (cls[i] == 0) cls[i] = 1; if (cls[i] == 1) ngp++; else nfp++; }
+        for (i = 0; i < (int)((size + 7) / 8); i++) { if (cls[i] == 1) ngp++; else if (cls[i] == 2) nfp++; }   /* (0: padding, in no register) */
       }
     } else if (strcmp(why, "long double") != 0) {
       return ir_gap(t, ir_fmt("op va_arg (aggregate: %s)", why), 0, (int)eok_va_arg);
@@ -7716,6 +7811,7 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
       int gi = 0, fi = 0;
       for (i = 0; i < (int)((size + 7) / 8); i++) {
         unsigned long long nb = size - 8ULL * (unsigned long long)i < 8 ? size - 8ULL * (unsigned long long)i : 8;
+        if (cls[i] == 0) continue;
         char *src = cls[i] == 1 ? ir_let("(ptr void)", ir_fmt("(offset %s %d)", gb, 8 * gi++)) : ir_let("(ptr void)", ir_fmt("(offset %s %d)", fb, 16 * fi++));
         char *dst = ir_let("(ptr void)", ir_fmt("(offset %s %d)", tmp.s, 8 * i));
         ir_emit(ir_fmt("(copy %llu %s %s)", nb, dst, src));
@@ -7730,6 +7826,11 @@ static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap)
   {
     char *pov = ir_let("(ptr void)", ir_fmt("(offset %s 8)", ap));
     char *ov = ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", pov));
+    if (align > 8) { /* the next multiple of 16 */
+      char *at = ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", ov));
+      char *up = ir_o2("and", "unsigned_long", ir_let("unsigned_long", ir_fmt("(wneg unsigned_long %s)", at)), ir_k("unsigned_long", 15));
+      ov = ir_let("(ptr void)", ir_fmt("(index %s %s 1)", ov, ir_cv("long", up)));
+    }
     ir_emit(ir_fmt("(copy %llu %s %s)", size, tmp.s, ov));
     ir_emit(ir_fmt("(store (ptr void) %s %s)", pov, ir_let("(ptr void)", ir_fmt("(offset %s %llu)", ov, (size + 7) & ~7ULL))));
   }
@@ -7748,7 +7849,7 @@ static int ir_leaves_unaligned(const ir_leaf *lv, int n)
 {
   int i;
   for (i = 0; i < n; i++) {
-    unsigned long long w = lv[i].kind == 'b' ? 1 : lv[i].kind == 'h' ? 2 : (lv[i].kind == 'w' || lv[i].kind == 's') ? 4 : 8;
+    unsigned long long w = lv[i].kind == 'b' ? 1 : lv[i].kind == 'h' || lv[i].kind == 'f' ? 2 : (lv[i].kind == 'w' || lv[i].kind == 's') ? 4 : 8;
     if (lv[i].off % w != 0) return 1;
   }
   return 0;
@@ -7939,6 +8040,7 @@ static void ir_abi_note(a_type_ptr t)
   } else if (n == 0) {
     fputs(" (empty))\n", nf_out);
   } else {
+    ir_leaves_half(lv, &n, size);
     for (i = 0; i < n; i++) fprintf(nf_out, " (leaf %llu %c)", lv[i].off, lv[i].kind);
     fputs(")\n", nf_out);
   }
@@ -9109,6 +9211,13 @@ static int ir_asm_scalar(a_type_ptr t)
   return t != NULL && !ir_is_aggregate(t) && !ir_is_void(t);
 }
 
+/* A class, struct or union that a general register can hold: gcc passes its bytes ("+r"(o) of Highway's float16_t). */
+static int ir_asm_reg_class(a_type_ptr t)
+{
+  long long n = t != NULL && ir_is_aggregate(t) && skip_typerefs(t)->kind != tk_array ? (long long)ir_size_of(t) : 0;
+  return n == 1 || n == 2 || n == 4 || n == 8;
+}
+
 /* 24 operands: the wmma.mma of m8n32k16 (8 inout accumulators, 8 A and 8 B registers). */
 #define IR_ASM_OPS_MAX 24
 
@@ -9222,7 +9331,9 @@ static int ir_asm_general_code(an_asm_operand_ptr op, int *allow, char *reg, cha
       case aoc_reg_di: *reg = 'D'; *allow |= IR_AO_REG; break;
       case aoc_general: case aoc_any: case aoc_reg_integer: case aoc_reg_q: case aoc_reg_Q:
         if (!*reg) *reg = 'r';
-        *allow |= IR_AO_REG; break;
+        *allow |= IR_AO_REG;
+        if (c->kind == aoc_any) *allow |= IR_AO_IMM_SYM; /* "X": the name of a function, for a %c or %cc */
+        break;
       case aoc_match_0: case aoc_match_1: case aoc_match_2: case aoc_match_3: case aoc_match_4:
       case aoc_match_5: case aoc_match_6: case aoc_match_7: case aoc_match_8: case aoc_match_9:
         *tie = (char)('0' + ((int)c->kind - (int)aoc_match_0)); break;
@@ -9472,6 +9583,88 @@ static void ir_emit_goto(a_label_ptr lbl, int d);
 
 static ir_val ir_asm_out_lval(an_expr_node_ptr e);
 
+#if !defined(__aarch64__)
+/* The template of a gnu-form x86 asm with its `%v` read: a `v` where the function has AVX, else nothing (`%vcvttsd2si`). The helper's parser does
+   the rest, `{att|intel}` included. Returns tx, or a new text with its length in *n. */
+static const char *ir_asm_x86_text(const char *tx, size_t *n)
+{
+  size_t i, m = 0, len = *n;
+  char *out = (char *)malloc(len + 1), *isas = NULL;
+  int found = 0;
+  for (i = 0; i < len; i++) {
+    if (tx[i] != '%' || i + 1 == len) { out[m++] = tx[i]; continue; }
+    if (tx[++i] != 'v') { out[m++] = '%'; out[m++] = tx[i]; continue; }
+    if (!found) isas = ir_omp_function_isas();
+    found = 1;
+    if (isas != NULL && strstr(isas, "|avx|") != NULL) out[m++] = 'v';
+  }
+  if (!found) { free(out); return tx; }
+  out[m] = '\0';
+  *n = m;
+  return out;
+}
+
+/* An asm statement with vector operands (`asm("vcvttsd2si %1, %0" : "=r"(i) : "x"(v))`): the C++ compiler's, in a vector helper that has the
+   operands by value. One output or none; returns 0 for the ones that are none of these. */
+static int ir_asm_vector(an_asm_entry_ptr ae)
+{
+  an_asm_operand_ptr op, dst = NULL;
+  a_named_register_list_ptr cl;
+  const char *tx = ae->asm_string->variant.string.value;
+  size_t n = (size_t)ae->asm_string->variant.string.length, k;
+  char *outs = (char *)"", *ins = (char *)"", *init = (char *)"", *body, *text;
+  ir_val ops[IR_ASM_OPS_MAX], at, v;
+  int nops = 0, nin = 0, vec = 0, sep = 0;
+  while (n > 0 && tx[n - 1] == '\0') n--;
+  if (!ae->gnu_asm_form || ae->is_asm_goto) return 0;
+  for (op = ae->operands; op != NULL; op = op->next, nops++) {
+    int allow, out = (op->modifiers & aom_output) != 0;
+    char reg, tie;
+    const char *cond;
+    an_expr_node_ptr e = op->expression;
+    if (nops >= IR_ASM_OPS_MAX || e == NULL || e->type == NULL || !ir_asm_general_code(op, &allow, &reg, &tie, &cond) || (allow & IR_AO_CC)) return 0;
+    if (ir_is_vec(e->type)) vec = 1;
+    else if (!(ir_is_float(e->type) && ir_size_of(e->type) <= 8) && !ir_asm_scalar(e->type)) return 0;
+    if (ir_vh_ctype(e->type) == NULL || (out && (dst != NULL || !e->is_lvalue)) || (!tie && !(allow & (IR_AO_REG | IR_AO_MEM)))) return 0;
+    if (out) dst = op;
+  }
+  if (!vec) return 0;
+  text = (char *)malloc(4 * n + 1);
+  for (k = 0; k < n; k++) sprintf(text + 4 * k, "\\%03o", (unsigned char)tx[k]);
+  text[4 * n] = '\0';
+  if (dst != NULL) at = ir_lval(dst->expression);
+  for (op = ae->operands; op != NULL; op = op->next) {
+    int allow, out = (op->modifiers & aom_output) != 0;
+    char reg, tie, code[8], *name;
+    const char *cond;
+    a_type_ptr t = op->expression->type;
+    ir_asm_general_code(op, &allow, &reg, &tie, &cond);
+    if (tie) snprintf(code, sizeof code, "%c", tie);
+    else if (allow & IR_AO_REG) snprintf(code, sizeof code, "%c", reg ? reg : ir_is_vec(t) ? 'x' : 'r');
+    else snprintf(code, sizeof code, "m");
+    name = op->name != NULL ? ir_fmt("[%s] ", op->name) : (char *)"";
+    if (out) outs = ir_fmt("%s\"%s%s\"(r)", name, (op->modifiers & aom_input) != 0 ? "+" : "=", code);
+    if (out && (op->modifiers & aom_input) == 0) continue;
+    v = out ? ir_load(at) : op->expression->is_lvalue ? ir_load(ir_lval(op->expression)) : ir_rval(op->expression);
+    ops[nin] = v;
+    if (out) init = ir_fmt(" = %sa%d", ir_is_vec(t) ? "*" : "", nin);
+    else ins = ir_fmt("%s%s%s\"%s\"(%sa%d)", ins, *ins ? ", " : "", name, code, ir_is_vec(t) ? "*" : "", nin);
+    nin++;
+  }
+  body = ir_fmt("({ %s __asm__ volatile(\"%s\" : %s : %s", dst != NULL ? ir_fmt("%s r%s;", ir_vh_ctype(dst->expression->type), init) : "", text, outs, ins);
+  for (cl = ae->clobbers; cl != NULL; cl = cl->next) {
+    if (cl->reg == anr_flags) continue;
+    body = ir_fmt("%s%s\"%s\"", body, sep ? ", " : " : ", named_register_names[cl->reg]);
+    sep = 1;
+  }
+  body = ir_fmt("%s); %s})", body, dst != NULL ? "r; " : "");
+  v = ir_vh_call(dst != NULL ? dst->expression->type : NULL, body, ops, nin, NULL, "asm with a vector");
+  if (dst != NULL && ir_is_vec(dst->expression->type)) ir_copy(dst->expression->type, at.s, v.s);
+  else if (dst != NULL) ir_store_lv(at, v.s);
+  return 1;
+}
+#endif
+
 static int ir_asm_general(an_asm_entry_ptr ae, int d)
 {
   an_asm_operand_ptr op;
@@ -9487,6 +9680,10 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
   tx = ae->asm_string->variant.string.value;
   n = (size_t)ae->asm_string->variant.string.length;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
+#if !defined(__aarch64__)
+  if (ir_asm_vector(ae)) return 1;
+  if (ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
+#endif
   if (ae->is_asm_goto) {
     a_label_list_ptr ll;
     for (ll = ae->labels; ll != NULL; ll = ll->next) nlabels++;
@@ -9505,7 +9702,7 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
     if (ir_is_float(ot) != (plans[nops].code[0] == 'x')) { ok = 0; break; }
     if (ir_is_float(ot) && ir_size_of(ot) != 4 && ir_size_of(ot) != 8) { ok = 0; break; }
     /* a bool takes the byte of an output (the setcc of the kernel's CC_OUT(nz) fallback, `"=qm"(diff)`), not an input: that needs a 0 or 1 */
-    if (!ir_is_float(ot) && (!ir_asm_scalar(ot) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&
+    if (!ir_is_float(ot) && ((!ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&
                                                               ir_size_of(ot) != 4 && ir_size_of(ot) != 8))) { ok = 0; break; }
   }
   if (!ok) return 0;
@@ -9543,6 +9740,10 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
       v = ir_mk_value((char *)plans[nops].base, op->expression->type);
     } else if (strcmp(kind, "out") == 0 || strcmp(kind, "inout") == 0 || strcmp(kind, "flag") == 0) {
       v = ir_asm_out_lval(op->expression);
+    } else if (ir_asm_reg_class(op->expression->type)) {
+      long long sz = (long long)ir_size_of(op->expression->type);
+      const char *it = sz == 1 ? "unsigned_char" : sz == 2 ? "unsigned_short" : sz == 4 ? "unsigned_int" : "unsigned_long";
+      v = ir_mk_value(ir_let(it, ir_fmt("(load %s %s)", it, ir_rval(op->expression).s)), op->expression->type);
     } else {
       v = ir_rval(op->expression);
     }
@@ -9787,7 +9988,8 @@ static void ir_asm_stmt(an_asm_entry_ptr ae, int d)
       if (nin > 0 || !op->expression->is_lvalue) { why = "asm-operands"; break; } /* outputs come first and are lvalues */
       if (mem_ok) mem = 1;
       if (cls == IR_ASM_EMPTY) {
-        if (!mem_ok && !ir_asm_scalar(ot)) why = "asm-operands";
+        if (!mem_ok && !ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) why = "asm-operands";
+        if (ir_asm_reg_class(ot)) mem = 1;
       } else if (op->modifiers != aom_output || (reg != 'a' && reg != 'd') || !ir_is_integer(ot) || ir_is_bool(ot) ||
                  (ir_size_of(ot) != 4 && ir_size_of(ot) != 8)) {
         why = "asm-operands"; /* rdtsc: exactly "=a" and "=d", integers of 4 or 8 bytes */
@@ -9812,7 +10014,7 @@ static void ir_asm_stmt(an_asm_entry_ptr ae, int d)
                ((ir_is_pointer(ot) && ir_is_integer(o2->expression->type)) || (ir_is_integer(ot) && ir_is_pointer(o2->expression->type)))))) {
           why = "asm-operands";
         }
-      } else if (!mem_ok && !ir_asm_scalar(ot)) {
+      } else if (!mem_ok && !ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) {
         why = "asm-operands"; /* an aggregate needs a memory alternative */
       }
     }
@@ -10240,6 +10442,23 @@ static void ir_guarded_atexit(an_expr_node_ptr e, int d)
 #include "nfcxx_omp.h"
 #include "nfcxx_nested_ir.h"
 
+/* ir_vh_target with the instruction sets of the unit before them (its -m options, which are macros here): a helper is compiled by itself,
+   and the units of a program that have other ones must not share it. */
+static char *ir_vh_unit_target(void)
+{
+  static const char base[] = "|mmx|sse|sse2|fxsr|sahf|cx16|";
+  static char *unit;
+  char *own = ir_vh_target();
+  if (unit == NULL) {
+    char *p = nfcxx_omp_isas() != NULL ? strdup(nfcxx_omp_isas()) : NULL;
+    unit = (char *)"";
+    for (p = p != NULL ? strtok(p, "|") : NULL; p != NULL; p = strtok(NULL, "|"))
+      if (strstr(base, ir_fmt("|%s|", p)) == NULL) unit = ir_fmt("%s%s\"%s\"", unit, *unit ? "," : "", p);
+    unit = strdup(unit);
+  }
+  return *own == '\0' ? unit : *unit == '\0' ? own : ir_fmt("%s,%s", unit, own);
+}
+
 static void ir_stmt(a_statement_ptr s, int d)
 {
   int loop;
@@ -10649,8 +10868,13 @@ static int ir_ends_in_return(a_statement_ptr body)
 /* A source name as a quoted atom, with a placeholder when it has none. */
 static void nf_put_quoted_name(const char *name)
 {
-  const char *n = ir_name_or(name, "tmp");
-  nf_put_quoted(n, strlen(n));
+  const char *n = ir_name_or(name, "tmp"), *p;
+  for (p = n; (unsigned char)*p > ' ' && *p != 127 && *p != '"' && *p != '\\'; p++) {}
+  if (*p != '\0') {
+    nf_put_quoted(n, strlen(n));
+  } else {   /* as at the uses of the name: a letter outside ASCII is its UTF-8 */
+    fprintf(nf_out, "\"%s\"", n);
+  }
 }
 
 /* Startup and exit markers of a function: (constructor [PRIO]) and (destructor [PRIO]). A routine runs before main
@@ -10736,7 +10960,7 @@ static void ir_function(a_routine_ptr rout)
      `extern template` class such as std::allocator<char>::allocate, whose copy gcc inlines in the C back end's
      output. Path B has no inliner, so that body is emitted (weak), and the emitter keeps it only when something
      refers to it. An intrinsic body (ir_intr_only) is emitted from the queue of those referred to (ir_intr_want). */
-  if (ir_intr_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
+  if (ir_intr_only(rout) || ir_c99_inline_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
   scope = scope_for_routine(rout);
   if (scope == NULL || scope->assoc_block == NULL) return;
   ir_omp_hids = NULL;                /* the clauses of the function before */
