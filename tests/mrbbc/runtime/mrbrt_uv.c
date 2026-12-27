@@ -32,6 +32,24 @@ int mrbbc_uv_open(const char *path, int writing) {
   return result;
 }
 
+int mrbbc_uv_open_at(const char *path, long long offset) {
+#ifdef _WIN32
+  (void)path;
+  (void)offset;
+  return UV_ENOSYS;
+#else
+  uv_fs_t req;
+  int fd = uv_fs_open(NULL, &req, path, O_WRONLY | O_CREAT, 0666, NULL);
+  uv_fs_req_cleanup(&req);
+  if (fd >= 0 && lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+    int e = uv_translate_sys_error(errno);
+    close(fd);
+    return e;
+  }
+  return fd;
+#endif
+}
+
 int mrbbc_uv_close(int fd) {
   uv_fs_t req;
   int result = uv_fs_close(NULL, &req, fd, NULL);

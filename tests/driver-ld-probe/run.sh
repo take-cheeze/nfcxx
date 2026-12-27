@@ -36,5 +36,8 @@ want=$(env PATH="$PATH_EMPTY" "$BASHBIN" -c "$(declare -f bash_probe); bash_prob
 got=$(env PATH="$PATH_EMPTY" "$RUBYBIN" "$repo/scripts/nfcxx-loop.rb" --shell --probe-ld -- "${args[@]}" 2>&1; echo "rc=$?")
 rm -rf "$PATH_EMPTY"
 if [ "$want" = "$got" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL empty PATH"; echo "$want"; echo "$got"; fi
+# nfld is this repository's: there on any PATH
+got=$(ruby "$repo/scripts/nfcxx-loop.rb" --shell --probe-ld -- -c m.cpp -fuse-ld=nfld 2>&1 | grep '^ld_name=')
+if [ "$got" = ld_name=nfld ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL -fuse-ld=nfld: $got"; fi
 echo "driver-ld-probe: $pass passed, $fail failed"
 [ $fail = 0 ]

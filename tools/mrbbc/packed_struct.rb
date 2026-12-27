@@ -3,7 +3,79 @@
 # ordinary values here; only what a program can observe is the same: the checks, the conversions, the errors and the bytes.
 # A packed array keeps one instance a record here and gives that same one each time, where mrbbc gives a new view: so equal?,
 # and freeze or an instance variable of one view, are not the same.
+# Klass.shared keeps the bytes in an IO::Buffer that forked processes share: a record copies its members from there before a
+# read and back after a write (a frozen one keeps what it had when it was made). The atomic operations hold a lock, one for
+# the program, against each other only, and a process killed inside one keeps it.
 class Struct
+  # The bytes of Klass.shared's records, and the lock: a pipe with one byte in it, which the holder has taken out
+  class PackedShared
+    def self.lock
+      @take.readpartial(1)
+      begin
+        yield
+      ensure
+        @give.syswrite("x")
+      end
+    end
+
+    def initialize(size)
+      warned, $VERBOSE = $VERBOSE, nil # (IO::Buffer warns that it is experimental)
+      raise NotImplementedError, "shared memory is not on this host" unless defined?(IO::Buffer::SHARED) && Process.respond_to?(:fork)
+      @buffer = IO::Buffer.new([size, 1].max, IO::Buffer::MAPPED | IO::Buffer::SHARED)
+      self.class.instance_eval { @take, @give = IO.pipe.each(&:binmode).tap { |_, w| w.syswrite("x") } unless @take }
+    ensure
+      $VERBOSE = warned
+    end
+
+    def read(at, n) = @buffer.get_string(at, n)
+    def write(at, bytes) = @buffer.set_string(bytes, at)
+
+    # What a record of Klass.shared does before it reads itself (extend, on the instance)
+    module Record
+      def packed_share(shared, at)
+        @packed_shared = shared
+        @packed_at = at
+        self
+      end
+
+      def packed_sync
+        return if frozen?
+        self.class.packed_layout.each do |m, (at, size, code)|
+          Struct.instance_method(:[]=).bind_call(self, m, @packed_shared.read(@packed_at + at, size).unpack1(code))
+        end
+      end
+      private :packed_sync
+
+      %i[[] == eql? hash to_a deconstruct to_h deconstruct_keys values each each_pair inspect to_s values_at dig select filter
+         to_bytes].each do |name|
+        define_method(name) do |*args, &blk|
+          packed_sync
+          super(*args, &blk)
+        end
+      end
+
+      def packed_store(m, v)
+        super
+        at, _, code = self.class.packed_layout[m]
+        @packed_shared.write(@packed_at + at, [v].pack(code))
+      end
+      private :packed_store
+
+      def packed_load(m)
+        packed_sync
+        super
+      end
+
+      def packed_atomic = PackedShared.lock { yield }
+      private :packed_load, :packed_atomic
+
+      # (an instance of its own, as a view's copy is)
+      def dup = self.class.from_bytes(to_bytes)
+      def clone(freeze: nil) = freeze || (freeze.nil? && frozen?) ? dup.freeze : dup
+      def instance_variables = super - [:@packed_shared, :@packed_at]
+    end
+  end
+
   # Klass.array and Klass.array_from
   class PackedArray
     def initialize(cls, rows) = (@cls = cls; @rows = rows)
@@ -81,6 +153,25 @@ class Struct
         raise ArgumentError, "negative array size" if n < 0
         PackedArray.new(self, Array.new(n) { from_bytes("\0" * bytes) })
       end
+      define_singleton_method(:packed_layout) do
+        types.keys.each_with_index.to_h { |m, i| [m, [offsets[i], *PACKED_TYPES[types[m]].first(2)]] }
+      end
+      readers = Module.new do
+        types.each_key do |m|
+          define_method(m) do
+            packed_sync
+            super()
+          end
+        end
+      end
+      define_singleton_method(:shared) do |n|
+        raise TypeError, "shared of a count that is not an Integer" unless n.is_a?(Integer)
+        raise ArgumentError, "negative array size" if n < 0
+        memory = PackedShared.new(n * bytes)
+        PackedArray.new(self, Array.new(n) { |i|
+          from_bytes("\0" * bytes).extend(readers, PackedShared::Record).packed_share(memory, i * bytes)
+        })
+      end
       define_singleton_method(:array_from) do |string, offset = 0, count = (rest = true; 0)|
         packed_bytes_arg(string, offset, "array_from", 0)
         max = (string.bytesize - offset) / bytes
@@ -137,6 +228,39 @@ class Struct
       define_method(:[]=) do |key, v|
         m = key.is_a?(Integer) ? members.fetch(key) { super(key, v) } : key.to_sym
         types.key?(m) ? packed_store(m, packed_check(m, v)) : super(key, v)
+      end
+      define_method(:packed_load) { |m| Struct.instance_method(:[]).bind_call(self, m) }
+      define_method(:packed_atomic) { |&blk| blk.call }
+      define_method(:packed_atomic_member) do |key|
+        self[key] # (NameError or IndexError for no member)
+        m = key.is_a?(Integer) ? members[key] : key.to_sym
+        raise TypeError, "no atomic operation for the packed member #{m} (#{types[m]})" if PACKED_TYPES[types[m]].size == 2
+        m
+      end
+      private :packed_load, :packed_atomic, :packed_atomic_member
+      define_method(:atomic_get) { |key| packed_load(packed_atomic_member(key)) }
+      define_method(:atomic_set) do |key, v|
+        m = packed_atomic_member(key)
+        packed_atomic { packed_store(m, packed_check(m, v)) }
+        v
+      end
+      define_method(:fetch_add) do |key, n|
+        m = packed_atomic_member(key)
+        packed_store(m, n) if frozen?
+        packed_check(m, n) unless n.is_a?(Integer)
+        raise RangeError, "bignum is out of range for the packed member #{m} (#{types[m]})" unless n.between?(-2**63, 2**63 - 1)
+        packed_atomic do
+          old = packed_load(m)
+          packed_store(m, packed_check(m, old + n))
+          old
+        end
+      end
+      define_method(:compare_and_set) do |key, old, v|
+        m = packed_atomic_member(key)
+        packed_store(m, v) if frozen?
+        packed_check(m, old)
+        packed_check(m, v)
+        packed_atomic { packed_load(m) == old && (packed_store(m, v); true) }
       end
       define_method(:to_bytes) do
         out = "\0".b * bytes

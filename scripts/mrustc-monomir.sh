@@ -7,7 +7,7 @@
 #   NFCXX_BACKEND_WORKER=0  no Ruby starts before the frontend ends: an edit build runs the translator and the SSA step
 #                     as two processes, not in one worker, and any other build starts the translator after mrustc
 #   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
-#   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
+#   NFCXX_LD=lld       choose a linker as in nfcxx (nfld too; empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_RELINK=0     always run the linker; NFCXX_RELINK_SHARED=DIR  where the linked library is that programs are written into
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
@@ -101,6 +101,9 @@ tool_path cc || true
 link_cc=$REPLY
 link_out=""
 link_ld=${NFCXX_LD:-}
+# (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
+ld_option=${NFCXX_LD:+-fuse-ld=$NFCXX_LD}
+[ "$link_ld" != nfld ] || ld_option=-B$PWD/scripts/nfld-or-ld
 
 # The cache helper's requests go to one process: the session's (descriptor 6), or this build's own, started at the
 # first request. A build that misses asks four times (lookup, probe, store, link-store), and each was a Ruby start.
@@ -199,8 +202,8 @@ NFCXX_ASM_SHARED=${NFCXX_ASM_SHARED-${NFCXX_MRUSTC_SNAPSHOT_DIR:-$std/nfcxx-snap
 case $NFCXX_ASM_SHARED in ""|/*) ;; *) NFCXX_ASM_SHARED=$start/$NFCXX_ASM_SHARED ;; esac
 export NFCXX_ASM_SHARED
 relink_in="" relink_out=""
-relink_on() {
-  [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}$relink_shared" ]
+relink_on() {   # (not with nfld: the base has not been tried with its layout)
+  [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}$relink_shared" ] && [ "$link_ld" != nfld ]
 }
 relinker_start() {
   [ -z "$relink_out" ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && relink_on || return 0
@@ -219,7 +222,7 @@ relink_ready() {
   local to=$out
   if [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ]; then relink_in=$backend_in relink_out=$backend_out; fi
   [ -n "$relink_out" ] || return 0
-  set -- relink-ready "${cache:+$cache/mrustc/base}" "$relink_shared" "$tmp/prog.o" "$to" "$1" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}"
+  set -- relink-ready "${cache:+$cache/mrustc/base}" "$relink_shared" "$tmp/prog.o" "$to" "$1" ${ld_option:+"$ld_option"} "${link_libs[@]}"
   ( trap '' PIPE; printf '%s\0' "$#" "$@" >&"$relink_out" ) 2>/dev/null && : >"$tmp/relink" || true
 }
 relink() {
@@ -772,7 +775,7 @@ fi
 [ "$cache_state" != hit ] || relink_ready "$tmp/crates"
 link_status=0
 if ! relink; then
-  cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" "${link_libs[@]}" || link_status=$?
+  cc ${ld_option:+"$ld_option"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" "${link_libs[@]}" || link_status=$?
 fi
 if [ -n "$store_key" ]; then
   wait "$store_pid" || true
