@@ -54487,6 +54487,11 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
 /* Process.clock_gettime(id, unit) */
 static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
   MV f;
+#if !MRBBC_HAS_CLOCK_GETTIME
+  /* sys_clock_gettime always raises here; GCC does not see it and warns of an unset f in the conversions */
+  (void)dst, (void)unit;
+  sys_clock_gettime(&f, recv, id);
+#else
   const char *u = tag_of(unit) == MRBBC_SYM ? sym_of(unit) : "";
   char msg[160];
   sys_clock_gettime(&f, recv, id);
@@ -54507,6 +54512,7 @@ static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *
       mrbbc_raise("ArgumentError", msg);
     }
   }
+#endif
 }
 
 /* Time's methods by name (mrbbc_time_send): argv is the receiver then argc arguments, and the keyword hash after them when
