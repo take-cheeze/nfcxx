@@ -12,20 +12,71 @@ namespace edgtidy {
 
 const std::vector<CheckInfo> &all_checks() {
   static const std::vector<CheckInfo> kChecks = {
-      /* Tier 1 (fast, no headers needed) */
-      {"readability-braces-around-statements", 1, true},
-      {"bugprone-suspicious-semicolon", 1, false},
-      {"bugprone-macro-parentheses", 1, false},
-      {"bugprone-branch-clone", 1, false},
-      {"modernize-use-nullptr", 1, true},
-      {"readability-else-after-return", 1, false},
-      {"misc-redundant-expression", 1, false},
-      /* Tier 2 (semantic EDG IL) */
-      {"modernize-use-override", 2, true},
-      {"google-explicit-constructor", 2, false},
-      {"readability-const-return-type", 2, false},
-      {"misc-unused-parameters", 2, false},
-      {"performance-unnecessary-value-param", 2, false},
+      /* Tier 1 (fast, no headers needed) — 27 checks */
+      {"readability-braces-around-statements", 1, true, nullptr},
+      {"bugprone-suspicious-semicolon", 1, false, nullptr},
+      {"bugprone-macro-parentheses", 1, false, nullptr},
+      {"bugprone-macro-repeated-side-effects", 1, false, nullptr},
+      {"bugprone-branch-clone", 1, false, nullptr},
+      {"bugprone-empty-catch", 1, false, nullptr},
+      {"bugprone-assignment-in-if-condition", 1, false, nullptr},
+      {"bugprone-suspicious-missing-comma", 1, false, nullptr},
+      {"modernize-use-nullptr", 1, true, nullptr},
+      {"modernize-deprecated-headers", 1, true, nullptr},
+      {"modernize-use-using", 1, false, nullptr},
+      {"modernize-use-bool-literals", 1, false, nullptr},
+      {"modernize-redundant-void-arg", 1, true, nullptr},
+      {"modernize-avoid-c-arrays", 1, false, nullptr},
+      {"readability-else-after-return", 1, false, nullptr},
+      {"readability-simplify-boolean-expr", 1, false, nullptr},
+      {"readability-redundant-control-flow", 1, false, nullptr},
+      {"readability-redundant-access-specifiers", 1, false, nullptr},
+      {"readability-uppercase-literal-suffix", 1, true, nullptr},
+      {"readability-misleading-indentation", 1, false, nullptr},
+      {"readability-duplicate-include", 1, false, nullptr},
+      {"readability-named-parameter", 1, false, nullptr},
+      {"misc-redundant-expression", 1, false, nullptr},
+      {"google-build-using-namespace", 1, false, nullptr},
+      {"google-readability-casting", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-goto", 1, false, nullptr},
+      {"cppcoreguidelines-macro-usage", 1, false, nullptr},
+
+      /* Tier 2 (semantic EDG IL) — 17 checks */
+      {"modernize-use-override", 2, true, nullptr},
+      {"modernize-use-equals-default", 2, false, nullptr},
+      {"modernize-pass-by-value", 2, false, nullptr},
+      {"google-explicit-constructor", 2, false, nullptr},
+      {"readability-const-return-type", 2, false, nullptr},
+      {"readability-convert-member-functions-to-static", 2, false, nullptr},
+      {"misc-unused-parameters", 2, false, nullptr},
+      {"misc-non-private-member-variables-in-classes", 2, false, nullptr},
+      {"performance-unnecessary-value-param", 2, false, nullptr},
+      {"performance-move-const-arg", 2, false, nullptr},
+      {"performance-enum-size", 2, false, nullptr},
+      {"bugprone-narrowing-conversions", 2, false, nullptr},
+      {"bugprone-unused-return-value", 2, false, nullptr},
+      {"bugprone-virtual-near-miss", 2, false, nullptr},
+      {"cppcoreguidelines-virtual-class-destructor", 2, false, nullptr},
+      {"cppcoreguidelines-special-member-functions", 2, false, nullptr},
+      {"cppcoreguidelines-slicing", 2, false, nullptr},
+
+      /* Standard clang-tidy check aliases — 16 aliases (total 60 check names) */
+      {"hicpp-braces-around-statements", 1, true, "readability-braces-around-statements"},
+      {"google-readability-braces-around-statements", 1, true, "readability-braces-around-statements"},
+      {"hicpp-use-nullptr", 1, true, "modernize-use-nullptr"},
+      {"hicpp-deprecated-headers", 1, true, "modernize-deprecated-headers"},
+      {"hicpp-avoid-c-arrays", 1, false, "modernize-avoid-c-arrays"},
+      {"cppcoreguidelines-avoid-c-arrays", 1, false, "modernize-avoid-c-arrays"},
+      {"hicpp-avoid-goto", 1, false, "cppcoreguidelines-avoid-goto"},
+      {"hicpp-uppercase-literal-suffix", 1, true, "readability-uppercase-literal-suffix"},
+      {"cert-dcl16-c", 1, true, "readability-uppercase-literal-suffix"},
+      {"cppcoreguidelines-pro-type-cstyle-cast", 1, false, "google-readability-casting"},
+      {"hicpp-use-override", 2, true, "modernize-use-override"},
+      {"hicpp-use-equals-default", 2, false, "modernize-use-equals-default"},
+      {"hicpp-explicit-conversions", 2, false, "google-explicit-constructor"},
+      {"hicpp-special-member-functions", 2, false, "cppcoreguidelines-special-member-functions"},
+      {"cppcoreguidelines-narrowing-conversions", 2, false, "bugprone-narrowing-conversions"},
+      {"cert-dcl03-c", 1, false, "bugprone-macro-parentheses"},
   };
   return kChecks;
 }
@@ -63,13 +114,23 @@ void CheckFilter::add_rules(const std::string &glob_list) {
 }
 
 bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
-  bool state = default_state;
-  for (const auto &r : rules_) {
-    if (glob_match(r.pattern, check_name)) {
-      state = r.enable;
+  auto eval_direct = [&](const std::string &name, bool def) {
+    bool state = def;
+    for (const auto &r : rules_) {
+      if (glob_match(r.pattern, name)) {
+        state = r.enable;
+      }
+    }
+    return state;
+  };
+  if (eval_direct(check_name, default_state)) return true;
+  if (rules_.empty()) return false;
+  for (const auto &ci : all_checks()) {
+    if (ci.alias_of != nullptr && check_name == ci.alias_of) {
+      if (eval_direct(ci.name, false)) return true;
     }
   }
-  return state;
+  return false;
 }
 
 static bool file_exists(const std::string &p) {

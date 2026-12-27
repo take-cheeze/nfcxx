@@ -10,6 +10,7 @@ struct CheckInfo {
   const char *name;
   int tier; /* 1 = fast raw-lexer, 2 = semantic EDG IL */
   bool supports_fix;
+  const char *alias_of = nullptr; /* non-null if this check is an alias of another check */
 };
 
 const std::vector<CheckInfo> &all_checks();

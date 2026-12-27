@@ -121,7 +121,7 @@ EOF
 out="$("$BIN" --fast "$TMP/tier1.cc")"
 assert_contains "macro-parentheses BAD_ADD" "$out" "tier1.cc:3:"
 assert_contains "macro-parentheses check name" "$out" "[bugprone-macro-parentheses]"
-assert_not_contains "macro-parentheses GOOD_ADD clean" "$out" "tier1.cc:4:"
+assert_not_contains "macro-parentheses GOOD_ADD clean" "$out" "tier1.cc:4:.*bugprone-macro-parentheses"
 assert_contains "braces-around-statements" "$out" "tier1.cc:7:"
 assert_contains "braces check name" "$out" "[readability-braces-around-statements]"
 assert_contains "suspicious-semicolon if" "$out" "tier1.cc:10:"
@@ -230,7 +230,7 @@ struct Derived : Base {
 struct Widget {
   Widget(int n) : val(n) {}
   Widget(int a, int b = 0) : val(a + b) {}
-  explicit Widget(double d) : val((int)d) {}
+  explicit Widget(double d) : val(static_cast<int>(d)) {}
   Widget(const Widget &other) : val(other.val) {}
   Widget(Widget &&other) : val(other.val) {}
   Widget(int a, int b, int c) : val(a + b + c) {}
@@ -363,6 +363,145 @@ done
 out_j1="$("$BIN" --fast -j 1 "$TMP/par"/f*.cc)"
 out_j4="$("$BIN" --fast -j 4 "$TMP/par"/f*.cc)"
 assert_eq "parallel -j 4 matches -j 1 exactly" "$out_j4" "$out_j1"
+
+echo "=== 10. Expanded Tier 1 checks, --fix, and aliases ==="
+cat > "$TMP/t1_extra.cpp" <<'EOF'
+#include <stdio.h>
+#include <stdio.h>
+#define SQ(x) ((x) * (x))
+#define MY_CONST 42
+using namespace std;
+typedef int my_int;
+int foo(void) {
+  int arr[4];
+  bool flag = 1;
+  unsigned long v = 123ul;
+  int c = (int)3.14;
+  if (flag == true) {
+    goto done;
+  }
+  if (c = 5) {
+    arr[0] = c;
+  }
+  const char *s[] = { "a" "b", "c" };
+  try {
+    (void)s;
+    (void)v;
+  } catch (...) {}
+done:
+  return 0;
+}
+void bar(int) {
+  return;
+}
+class Acc {
+public:
+  int a;
+public:
+  int b;
+};
+void mislead(int x) {
+  if (x > 0)
+    x = 1;
+    x = 2;
+}
+EOF
+out_t1x="$("$BIN" --fast "$TMP/t1_extra.cpp")"
+assert_contains "modernize-deprecated-headers" "$out_t1x" "[modernize-deprecated-headers]"
+assert_contains "readability-duplicate-include" "$out_t1x" "[readability-duplicate-include]"
+assert_contains "bugprone-macro-repeated-side-effects" "$out_t1x" "[bugprone-macro-repeated-side-effects]"
+assert_contains "cppcoreguidelines-macro-usage" "$out_t1x" "[cppcoreguidelines-macro-usage]"
+assert_contains "google-build-using-namespace" "$out_t1x" "[google-build-using-namespace]"
+assert_contains "modernize-use-using" "$out_t1x" "[modernize-use-using]"
+assert_contains "modernize-redundant-void-arg" "$out_t1x" "[modernize-redundant-void-arg]"
+assert_contains "modernize-avoid-c-arrays" "$out_t1x" "[modernize-avoid-c-arrays]"
+assert_contains "modernize-use-bool-literals" "$out_t1x" "[modernize-use-bool-literals]"
+assert_contains "readability-uppercase-literal-suffix" "$out_t1x" "[readability-uppercase-literal-suffix]"
+assert_contains "google-readability-casting" "$out_t1x" "[google-readability-casting]"
+assert_contains "readability-simplify-boolean-expr" "$out_t1x" "[readability-simplify-boolean-expr]"
+assert_contains "cppcoreguidelines-avoid-goto" "$out_t1x" "[cppcoreguidelines-avoid-goto]"
+assert_contains "bugprone-assignment-in-if-condition" "$out_t1x" "[bugprone-assignment-in-if-condition]"
+assert_contains "bugprone-suspicious-missing-comma" "$out_t1x" "[bugprone-suspicious-missing-comma]"
+assert_contains "bugprone-empty-catch" "$out_t1x" "[bugprone-empty-catch]"
+assert_contains "readability-named-parameter" "$out_t1x" "[readability-named-parameter]"
+assert_contains "readability-redundant-control-flow" "$out_t1x" "[readability-redundant-control-flow]"
+assert_contains "readability-redundant-access-specifiers" "$out_t1x" "[readability-redundant-access-specifiers]"
+assert_contains "readability-misleading-indentation" "$out_t1x" "[readability-misleading-indentation]"
+
+# Test alias enablement (--checks='-*,cert-dcl16-c,hicpp-avoid-goto')
+out_alias="$("$BIN" --fast --checks='-*,cert-dcl16-c,hicpp-avoid-goto' "$TMP/t1_extra.cpp")"
+assert_contains "alias cert-dcl16-c enables uppercase-literal-suffix" "$out_alias" "[readability-uppercase-literal-suffix]"
+assert_contains "alias hicpp-avoid-goto enables avoid-goto" "$out_alias" "[cppcoreguidelines-avoid-goto]"
+
+# Test --fix on deprecated-headers, redundant-void-arg, uppercase-literal-suffix
+cp "$TMP/t1_extra.cpp" "$TMP/t1_fix.cpp"
+"$BIN" --fast --checks='-*,modernize-deprecated-headers,modernize-redundant-void-arg,readability-uppercase-literal-suffix' --fix "$TMP/t1_fix.cpp" >/dev/null
+fixed_txt="$(cat "$TMP/t1_fix.cpp")"
+assert_contains "--fix replaces <stdio.h> with <cstdio>" "$fixed_txt" "#include <cstdio>"
+assert_contains "--fix removes redundant void arg" "$fixed_txt" "int foo()"
+assert_contains "--fix uppercases literal suffix" "$fixed_txt" "123UL"
+
+echo "=== 11. Expanded Tier 2 semantic EDG IL checks ==="
+cat > "$TMP/t2_extra.cpp" <<'EOF'
+#include <string>
+#include <utility>
+
+enum SmallEnum { E_A = 0, E_B = 1, E_C = 2 };
+
+class PolyBase {
+public:
+  int base_val = 0;
+  virtual void draw() {}
+  ~PolyBase() {}
+};
+
+struct DerivedNear : PolyBase {
+  int extra_val = 0;
+  void drax() {}
+};
+
+class PublicField {
+public:
+  int exposed;
+  explicit PublicField(const std::string &s) : exposed(static_cast<int>(s.size())) {}
+  int helper(int a) { return a + 1; }
+};
+
+class RuleOfThreeBroken {
+public:
+  ~RuleOfThreeBroken() {}
+};
+
+[[nodiscard]] int important_val() { return 42; }
+
+void take_base(PolyBase b) { (void)b; }
+
+void sem_body(double d, long long big) {
+  int i = d;
+  int j = big;
+  (void)i;
+  (void)j;
+  important_val();
+  const std::string cs = "hi";
+  std::string moved = std::move(cs);
+  (void)moved;
+  DerivedNear dn;
+  take_base(dn);
+}
+EOF
+out_t2x="$("$BIN" --semantic "$TMP/t2_extra.cpp")"
+assert_contains "performance-enum-size" "$out_t2x" "[performance-enum-size]"
+assert_contains "cppcoreguidelines-virtual-class-destructor" "$out_t2x" "[cppcoreguidelines-virtual-class-destructor]"
+assert_contains "bugprone-virtual-near-miss" "$out_t2x" "[bugprone-virtual-near-miss]"
+assert_contains "misc-non-private-member-variables-in-classes" "$out_t2x" "[misc-non-private-member-variables-in-classes]"
+assert_contains "modernize-pass-by-value" "$out_t2x" "[modernize-pass-by-value]"
+assert_contains "readability-convert-member-functions-to-static" "$out_t2x" "[readability-convert-member-functions-to-static]"
+assert_contains "modernize-use-equals-default" "$out_t2x" "[modernize-use-equals-default]"
+assert_contains "cppcoreguidelines-special-member-functions" "$out_t2x" "[cppcoreguidelines-special-member-functions]"
+assert_contains "bugprone-narrowing-conversions" "$out_t2x" "[bugprone-narrowing-conversions]"
+assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
+assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
+assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
 
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"
