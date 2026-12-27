@@ -153,7 +153,8 @@ pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yae
 `rotate`, `vignette`, `perspective` and `geq` take expressions of the size, not of the time; `vignette` needs `dither=0`, whose default goes on from frame to
 frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` is refused with the horizon in the frame, `guided` with a radius above 6 (the
 floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
-`nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`.
+`nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`. So is `owdenoise=cs=0` on subsampled formats: 6.1.1 copies the chroma with the
+luma's size, and aborts. Another build of 6.1.1 was seen to round differently (by up to 2) from yuv420p to rgb24 at widths below 16; the models are what the stock build gives.
 Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a

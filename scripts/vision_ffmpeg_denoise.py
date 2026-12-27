@@ -60,6 +60,8 @@ def _vaguedenoiser(f, o):
 
 def _owdenoise(f, o):
     depth, strength = _int(o, "depth", 8, 8, 16), [_float(o, k, 1, 0, 1000) for k in ("luma_strength", "chroma_strength")]
+    if strength[1] <= 0 and f.sub[1] != (0, 0):
+        raise ValueError("owdenoise with chroma_strength=0: ffmpeg 6.1.1 copies as many columns and rows as the luma has, and aborts")
     for p in range(min(len(f.sub), 3)):
         if strength[p > 0] > 0:
             f.on([p], "owdenoise", depth=min(depth, int(math.log2(min(f.size(p))))), strength=repr(strength[p > 0]))
