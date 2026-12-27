@@ -173,7 +173,7 @@ class LoopState
   attr_accessor :pb_m16, :pb_regparm, :nofp, :nounwind, :wchar16
   attr_accessor :backend, :passthrough, :host_gnu_gcc
   attr_accessor :k, :pb_std, :pb_opts, :pb_reason
-  attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc
+  attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc, :pbtune, :pbisa
 
   def initialize(backend, passthrough, host_gnu_gcc)
     @mode = "link"
@@ -203,6 +203,8 @@ class LoopState
     @dbg = []
     @asf = []
     @isa = []
+    @pbtune = []   # Path B: the options of PathbOptions.flags that were given
+    @pbisa = []    # and those of PathbOptions.avx2?
     @picf = []
     @spguard = []
     @gccf = []
@@ -329,6 +331,19 @@ def pathb_option(state, arg)
     state.pbf << "--vectorize-assoc"
   elsif arg == "-fno-associative-math"
     nil
+  elsif %w[-fmath-errno -fno-math-errno -fno-builtin -fbuiltin].include?(arg) || PathbOptions::NO_BUILTIN.include?(arg) || PathbOptions::VEC_REPORT.key?(arg)
+    # sqrt, fmin, fmax, and the report on loops (scripts/pathb-options.rb): the last of each group
+    state.pbtune << arg
+    state.pbf.reject! { |x| x.start_with?("--math=", "--vec-report=") }
+    state.pbf.concat(PathbOptions.flags(state.pbtune))
+  elsif %w[-ffinite-math-only -fno-finite-math-only -fno-signed-zeros -fsigned-zeros].include?(arg)
+    nil   # (permissions that Path B has no use for)
+  elsif arg.start_with?("-mavx", "-mno-avx", "-march=", "-mprefer-vector-width=")
+    # the vectorizer's 32-byte vectors (tools/pathb-cg -Y). gcc gets the option as well where a unit goes there
+    state.pbisa << arg
+    state.pbf.delete("--avx2")
+    state.pbf.concat(PathbOptions.machine_flags(state.pbisa))
+    return false unless arg.start_with?("-mprefer") || matches_any?(arg, PATHB_NO_EFFECT)
   elsif PATHB_PBF_FLAGS.include?(arg) || PATHB_TRIVIAL.include?(arg)
     state.pbf << arg
   elsif arg == "-fopenmp" && RUBY_PLATFORM =~ /(x86_64|aarch64)-linux/

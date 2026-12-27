@@ -847,6 +847,7 @@ jobs:
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
+              tests/vectorize/options.sh
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh

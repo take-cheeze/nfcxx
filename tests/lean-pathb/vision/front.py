@@ -56,7 +56,7 @@ def kept(build, d):
         cpu = next((x for x in i if x.startswith(("flags", "Features"))), "")
 
     def f(source, out, flags=None):
-        key = os.path.join(d, hashlib.sha256(repr((source, flags, vision_host.FLAGS, vision_host.FLOATS, os.environ.get("CC"), cpu)).encode()).hexdigest())
+        key = os.path.join(d, hashlib.sha256(repr((source, flags, vision_host.FLAGS, vision_host.GATHERS, vision_host.FLOATS, os.environ.get("CC"), cpu)).encode()).hexdigest())
         if not os.path.exists(key):
             build(source, out, flags)
             shutil.copy(out, f"{key}.{os.getpid()}.{threading.get_ident()}")

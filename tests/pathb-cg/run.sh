@@ -96,8 +96,9 @@ export as
 loops() {
   local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
   case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight ;; *) opt="-V $avx" exact=straight ;; esac
+  [ -z "${pixels-}" ] || { exact=pixels least=8; case $(($1 % 4)) in 0) opt="-V -M" ;; 1) opt="-V -M $avx" ;; 2) opt="-V -Me $avx" ;; *) opt=-V ;; esac; }
   ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
-    cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
+    cc -no-pie -o "$p.x" "$p.x.s" -lm || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   n=$(grep -c 'movups %[xy]mm\|pshufd \$238\|vpmaskmov' "$p.x.s")
   if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6
@@ -110,6 +111,8 @@ loops() {
 export -f loops
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | pixels=1 xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/pixels.$1" 2>&1' _ {}
+cat "$work"/pixels.* > "$work/pixels"; result "random loops over pixels" "$work/pixels"
 # an index that is extended without its sign in a loop that counts with one may step by 4 GB once: a comparison more, of its last value (that the
 # loop is right then: cases/vec-edge.ssa)
 loop() { # EXT START CC

@@ -244,6 +244,7 @@ struct X64Emit : Emit {
   }
 
   static constexpr const char *Pack[] = {"packssdw ", "packusdw ", "packuswb "};
+  static constexpr const char *Minmax[] = {"maxs", "mins", "maxu", "minu"};
   static constexpr const char *Cvt[] = {"cvtdq2pd", "cvtdq2ps", "cvttpd2dq", "cvttps2dq", "cvtps2pd", "cvtpd2ps"};
   static constexpr const char *Unpk[2][9] = {{"", "lbw ", "lwd ", "", "ldq ", "", "", "", "lqdq "}, {"", "hbw ", "hwd ", "", "hdq ", "", "", "", "hqdq "}};
   void vector(const MIns &i) {   // MVec in VEX, whose result has a register of its own
@@ -265,8 +266,12 @@ struct X64Emit : Emit {
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMovx:
-        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t((i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : (i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
         break;
+      case VMulh: t(i.imm ? "\tvpmulhuw " : "\tvpmulhw "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VSqrt: t(i.size == S ? "\tvsqrtps " : "\tvsqrtpd "), r(i.a, z); break;
+      case VFminmax: t(i.imm ? "\tvmax" : "\tvmin"), t(i.size == S ? "ps " : "pd "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VMinmax: t("\tvp"), t(Minmax[i.imm]), t(i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:
@@ -447,7 +452,7 @@ struct X64Emit : Emit {
         if (i.alu >= AluFadd) {
           if (i.alu >= AluFxor) v(i.alu == AluFxor ? "xorps " : "andps ");
           else {
-            static const char *const Fp[4] = {"add", "sub", "mul", "div"};
+            static const char *const Fp[6] = {"add", "sub", "mul", "div", "min", "max"};
             v(Fp[i.alu - AluFadd]);
             t(fsuf(i.sz));
             o += ' ';
@@ -588,8 +593,12 @@ struct X64Emit : Emit {
           case VShl: name = "psll"; break;
           case VShr: name = "psrl"; break;
           case VSar: name = "psra"; break;
-          case VEq: name = "pcmpeqd "; break;
-          case VGt: name = "pcmpgtd "; break;
+          case VEq: name = "pcmpeq"; break;
+          case VGt: name = "pcmpgt"; break;
+          case VMulh: o += '\t', t(i.imm ? "pmulhuw " : "pmulhw "), r(i.b, 16); break;
+          case VSqrt: t(ps ? "\tsqrtps " : "\tsqrtpd "), r(i.a, 16); break;
+          case VFminmax: t(i.imm ? "\tmax" : "\tmin"), t(ps ? "ps " : "pd "), r(i.b, 16); break;
+          case VMinmax: t("\tp"), t(Minmax[i.imm]), t(lane), r(i.b, 16); break;   // (SSE2: maxub, minub, maxsw, minsw)
           case VUnpk: t("\tpunpck"), t(Unpk[i.imm >> 4][i.imm & 15]), r(i.b, 16); break;
           case VPack: o += '\t', t(Pack[i.imm]), r(i.b, 16); break;
           case VShuf2: case VCmpf: t(i.cc == VShuf2 ? "\tshufps $" : ps ? "\tcmpps $" : "\tcmppd $"), n(i.imm), comma(), r(i.b, 16); break;
@@ -647,6 +656,11 @@ struct X64Emit : Emit {
         r(i.d, 4);
         return nl();
       }
+      case MSqrt:
+        if (vex) throw Error{"a square root among vectors of 32 bytes"};
+        if (i.d != i.a) t("\txorps "), r(i.d, 16), comma(), r(i.d, 16), nl();   // (it would wait for what the register had)
+        t(i.sz == 4 ? "\tsqrtss " : "\tsqrtsd "), src(i, i.a, 16), comma(), r(i.d, 16);
+        return nl();
       case MCvt:
         if (vex) throw Error{"a conversion among vectors of 32 bytes"};
         if (i.fp) {
@@ -864,7 +878,7 @@ struct X64Emit : Emit {
       case MSet: return n + 6 + prefix;
       case MCmov: return n + 3 + rex;
       case MFmov: return n + 4 + rex;
-      case MCvt: return n + 7 + rex;
+      case MCvt: case MSqrt: return n + 7 + rex;
       case MVec: return n + 5 + prefix;
       default: return 0;
     }

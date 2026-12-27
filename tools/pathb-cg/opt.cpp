@@ -369,7 +369,14 @@ struct Opt {
           return x >> (f.num(d->b) & 63);
         }
         break;
-      case Add: case Sub: case Mul: case Neg: case Sar: case Shl: case Div: case Rem: case Udiv: case Urem: case Xadd: break;
+      case Shl: case Mul: {
+        int k = 0;
+        if (!f.isnum(d->b) || (d->op == Mul && !pow2(f.num(d->b), &k))) break;
+        if (d->op == Shl) k = (int)(f.num(d->b) & (d->cls == W ? 31 : 63));
+        const uint64_t x = bits(d->a, depth + 1), all = d->cls == W ? 0xffffffffull : ~0ull;
+        return (x & all) <= all >> k ? (x & all) << k : all;
+      }
+      case Add: case Sub: case Neg: case Sar: case Div: case Rem: case Udiv: case Urem: case Xadd: break;
       default: return ~0ull;
     }
     return d->cls == W ? 0xffffffffull : ~0ull;
@@ -465,6 +472,8 @@ struct Opt {
       if (eval(i, f.num(i.a), nb ? f.num(i.b) : 0, &v)) return f.number(v);
     }
     if (i.op != Cmp && i.op != Ext && isfp(i.cls)) return 0;
+    if ((i.op == Ftosi || i.op == Ftoui) && i.acls == D)   // (a float as a double has its value)
+      if (Ins *d = def(i.a); d && d->op == Exts && d->a > 0 && P == L) i.a = d->a, i.acls = S;
     switch (i.op) {
       case Add: case Mul: case And: case Or: case Xor:
         if (na && !nb) {
@@ -594,6 +603,9 @@ struct Opt {
         // a value that has one bit or none, against that bit: against 0, which is no number to load (a tag's test)
         if ((i.cc == CcE || i.cc == CcNE) && k > 0 && !(k & (k - 1)) && !isfp(i.acls) && !(bits(i.a) & ~(uint64_t)k))
           i.cc = i.cc == CcE ? CcNE : CcE, i.b = f.number(k = 0);
+        if (i.cc == CcB || i.cc == CcAE || i.cc == CcA || i.cc == CcBE)   // (the check of a shift count: ((x & 3) * 8) < 32)
+          if (const uint64_t u = i.acls == W ? (uint32_t)k : (uint64_t)k; !isfp(i.acls) && (i.cc == CcB || i.cc == CcAE ? bits(i.a) < u : bits(i.a) <= u))
+            return f.number(i.cc == CcB || i.cc == CcBE);
         if (i.cc == CcB && k == 0) return f.number(0);
         if (i.cc == CcAE && k == 0) return f.number(1);
         if (i.cc == CcA && k == 0) i.cc = CcNE;
@@ -1499,7 +1511,7 @@ bool hoist(Fn &f) {
     for (Ins &i : b.ins) {
       switch (i.op) {
         case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor: case Sar: case Shr: case Shl: case Ext: case Exts: case Truncd:
-        case Sitof: case Uitof: case Cast: case Mulh: break;   // (not a comparison: it is one instruction with the jump that it is for)
+        case Sitof: case Uitof: case Cast: case Mulh: case Fsqrt: case Fmin: case Fmax: break;   // (not a comparison: it is one instruction with the jump that it is for)
         default: continue;
       }
       if (i.to <= 0 || i.cls >= X || (i.a <= 0 && i.b <= 0) || !before(i.a) || !before(i.b)) continue;
@@ -1723,7 +1735,7 @@ bool reduce(Fn &f) {
 // Small branches that only choose values: both sides are computed, and conditional moves choose. As in QBE's ifopt.c, two
 // instructions a side and two values at most. Returns whether there was one.
 // moves: the machine has them; else only what becomes a comparison's value changes.
-bool ifconvert(Fn &f, bool moves) {
+bool ifconvert(Fn &f, bool moves, bool mm) {
   auto side = [&](int32_t from, int32_t x, int32_t join) {   // does X do no more than that on its way to JOIN?
     if (x == join) return true;
     const Blk &b = f.blk[x];
@@ -1756,7 +1768,15 @@ bool ifconvert(Fn &f, bool moves) {
       if (d && d->cc >= CcFE) ok = false;   // (two flags)
       for (const Phi &p : to.phi)
         ok = ok && (moves || (f.isnum(p.arg[0]) && f.isnum(p.arg[1]) && (f.num(p.arg[0]) | f.num(p.arg[1])) == 1 && (f.num(p.arg[0]) & f.num(p.arg[1])) == 0 && !(d && isfp(d->acls))));
-      if (!ok) break;
+      // (x86-64: a < b ? a : b of floats is one instruction, with the same result for a NaN and for two zeros)
+      uint8_t pick = 0;
+      if (mm && !ok && d && isfp(d->acls) && (d->cc == CcA || d->cc == CcB) && to.phi.size() == 1 && to.phi[0].cls == d->acls && (x == j || f.blk[x].ins.empty()) && (y == j || f.blk[y].ins.empty())) {
+        const Phi &p = to.phi[0];
+        const size_t k = p.blk[0] == (x == j ? bi : x) ? 0 : 1;   // (the value where the condition holds)
+        if (p.arg[k] == d->a && p.arg[1 - k] == d->b) pick = d->cc == CcB ? Fmin : Fmax;
+        else if (p.arg[k] == d->b && p.arg[1 - k] == d->a) pick = d->cc == CcB ? Fmax : Fmin;
+      }
+      if (!ok && !pick) break;
       Ins cond;
       if (d) cond = *d;
       for (int32_t s : {x, y})
@@ -1772,7 +1792,8 @@ bool ifconvert(Fn &f, bool moves) {
         i.b = p.arg[1 - k];
         i.aux = b.jarg;
         i.loc = b.loc;
-        if (f.isnum(i.a) && f.isnum(i.b) && (f.num(i.a) | f.num(i.b)) == 1 && (f.num(i.a) & f.num(i.b)) == 0 && !(d && isfp(cond.acls))) {
+        if (pick) i.op = pick, i.acls = p.cls, i.aux = 0;
+        else if (f.isnum(i.a) && f.isnum(i.b) && (f.num(i.a) | f.num(i.b)) == 1 && (f.num(i.a) & f.num(i.b)) == 0 && !(d && isfp(cond.acls))) {
           bool no = f.num(i.a) == 0;   // 1 or 0: the condition itself
           i.op = Cmp;
           i.a = d ? cond.a : b.jarg;
@@ -2805,6 +2826,7 @@ static bool has_loops(const Fn &f) {
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
+    fpmath(m, f);
     Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
@@ -2843,7 +2865,7 @@ void optimize(Module &m, Fn &f) {
       loops = has_loops(f);
     }
   }
-  if (f.order.size() > 1 && ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips))) {
+  if (f.order.size() > 1 && ifconvert(f, opt.arch != R64 && (!opt.words() || opt.mips), opt.arch == X64 && !opt.ia32 && !opt.nofp)) {
     repair(f);
     place(f);
     loops = has_loops(f);

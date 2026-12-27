@@ -304,9 +304,10 @@ front of it, and the scalar loop does what is left. The head of the file has the
 Taken:
 
 - elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
-  `char` or `short` to `int`, `int` to `double`, and back. A loop of bytes or shorts only, of which no operation needs the high bits, has them as lanes;
+  `char` or `short` to `int`, `int` to `double`, and back. Where no value of the loop needs more than 8 or 16 bits, the lanes have 1 or 2 bytes (below);
 - add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
   the index itself as a value, several inductions;
+- `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
 - a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
 
@@ -319,6 +320,33 @@ Left scalar, because the vectors would touch memory that the scalar loop does no
 
 And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
+
+**Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
+loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
+elements that may be smaller still: 8 or 16 pixels in a vector in place of 4 or 8. A 3x3 dilation has lanes of bytes, a box blur of 16 bits. Two forms need the high half
+of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on, and a division by a constant, whose 16-bit inverse is tried
+for all of the dividend's values when it is chosen. SSE2 has the smaller and larger only of unsigned bytes and signed shorts; for the other two a comparison and masks do.
+
+**Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a
+float fits its integer goes away behind a clamp, and no longer is a second exit. With `-M` `sqrt`, `fmin` and `fmax` (and the `f` ones) are instructions: `sqrt` where its argument cannot be
+below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
+those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
+
+**Overlap.** Up to 8 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+
+Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
+vectors of 64 bytes:
+
+| filter | before | now | `-mavx2` | gcc |
+|---|---|---|---|---|
+| `dilation` | 2.6 | 0.26 | 0.24 | 0.17 |
+| box blur | 8.3 | 1.5 | 1.2 | 1.0 |
+| `sobel` | 18 | 6.4 | 4.4 | 1.2 |
+| `pp7` | 133 | 81 | 48 | 14 |
+| `deband` | 36 | 28 | 28 | 5.6 |
+| `rotate` | 33 | 29 | 29 | 7.3 |
+
+`deband` and `rotate` read computed places. gcc has gathers for those, and `tools/qbe-as` has no VSIB addresses yet. Their loops also have a second exit, the check of a variable shift.
 
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
 constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
@@ -376,6 +404,24 @@ there where the condition does not hold.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 - `-N`: null checks are left to the processor (above).
+- `-V`, `-Y`, `-F`: loops of vectors, of 32 bytes, with sums of floats in another order.
+- `-M`, `-Me`: `sqrt`, `fmin` and `fmax` are the C library's, and may be instructions; `-Me`: `errno` does not matter.
+- `-R`: a line on the standard error output for each loop: how many elements a vector has, or why it was left scalar, with the line of the source if there is a line table.
+
+What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb-options.rb`; `tests/vectorize/options.sh`):
+
+| option | `tools/pathb-cg` |
+|---|---|
+| `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
+| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
+| `-fassociative-math` | `-F` |
+| `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |
+| `-fno-math-errno` | `-Me` |
+| `-fno-builtin`, `-fno-builtin-sqrtf` and so on, `-ffreestanding` | no `-M` (else it is the default) |
+| `-fopt-info-vec`, `-fopt-info-vec-missed`, `-fopt-info-vec-all` | `-R`: the loops that are vectorized, those that are not, both. Functions out of a cache are not listed |
+
+`nfcc` does not define `__AVX2__` for these, `nfcxx` does. A loop that stays scalar for want of an option says so: `root: line 14: loop not vectorized: a call (of sqrt, which may set errno: -fno-math-errno)`.
 
 ## Checks
 
@@ -386,7 +432,8 @@ values that change places far away in a frame, and input that is not the IL has 
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 The random loops (`loops.rb`) run with four kinds of bodies, with and without `-Y` and `-F`, against `il-c.rb`'s scalar code: one size of elements, the same with floats
-that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
+that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). A fifth kind (`pixels`) has the arithmetic of images: neighbours, rounding shifts, divisions, clamps, and floats that become
+pixels again, with `-M` and `-Me`. `cases/vec-edge.ssa`
 has arrays next to pages without access, or that are only read, and indices that wrap.
 
 `tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky`, `cross.sh csky_fpu` and `cross.sh mips_psp` do the same for those, on such a machine or with a cross compiler and an emulator (qemu; the PSP's is PPSSPP). `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.

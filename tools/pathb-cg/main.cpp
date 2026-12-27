@@ -73,6 +73,9 @@ void usage(FILE *f) {
         "  -S           no tail calls\n"
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
+        "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -R           with -V: say which loops are vectorized, and why the others are not\n"
+        "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
         "  -m16         i386 code for real mode\n"
@@ -280,8 +283,10 @@ int main(int argc, char **argv) {
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
     else if (a == "-F") m.opt.assoc = true;
+    else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
-    else if (a == "-R" || a == "-C") ;   // (remarks and no cost model for QBE's vectorizer)
+    else if (a == "-R") m.opt.report = true;
+    else if (a == "-C") ;   // (no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
     else if (a == "-A") m.opt.abs = true;
     else if (a == "-S") m.opt.nosib = true;

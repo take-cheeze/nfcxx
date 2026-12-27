@@ -35,6 +35,8 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
 - **Computed places.** `Gather` on a plane that was reshaped to one row, at places that are an image of int32, is a load `a[i]` of a plane that is kept
   whole: this is how warps read. The range of the places must lie in the plane, so the models clamp them. A byte is
   read as the four around it and a shift, since x86 has gathers of 32 bits and none of 8: `deband` and the warps became 3.5 to 13 times faster.
+  gcc has no gathers in its tuning for Intel's processors before Sapphire Rapids (microcode against Downfall made them slow), so `vision_host.py` turns them on with `-mtune-ctrl=`: on an Ice Lake
+  server `rotate` of a gray 1080p frame takes 7.3 ms instead of 23.2, `deband` 5.6 instead of 7.1; `pp7` is the same.
 - **Planes of numbers.** A constant of the image's size is an array of the program, written as a string, which gcc reads much faster than a list.
 - **Colours.** Packed pixels are loads with a step of 3, and a result of three channels is one loop.
 - **Mirrored windows** are computed from left to right and the row is mirrored: gcc's code for the other way was 4 times slower.
