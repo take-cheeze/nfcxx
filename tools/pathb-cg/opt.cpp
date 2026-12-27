@@ -2937,7 +2937,7 @@ static bool unroll(Fn &f, const Options &opt) {
       qp.blk.push_back(ub);
       qp.arg.push_back(cur[pi]);
     }
-    any = true;
+    return true;
   }
   return any;
 }
@@ -2947,7 +2947,6 @@ static bool unroll(Fn &f, const Options &opt) {
 static bool rotate_ivsr(Fn &f, const Options &opt) {
   if (opt.words() || opt.code16) return false;
   auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
-  bool any = false;
   for (size_t oi = f.order.size(); oi-- > 0;) {
     int32_t h = f.order[oi];
     if (f.blk[h].loop != h || f.blk[h].wide || f.blk[h].cold || f.blk[h].eh >= 0 || f.blk[h].pad >= 0 || f.blk[h].jt != Jnz) continue;
@@ -2970,9 +2969,13 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins hc = f.blk[h].ins[(size_t)hcmp_idx];
-    int32_t first_body = hc.cc == CcNE ? f.blk[h].s1 : f.blk[h].s2;
-    int32_t exit_blk = hc.cc == CcNE ? f.blk[h].s2 : f.blk[h].s1;
-    if (first_body < 0 || exit_blk < 0 || first_body == h || exit_blk == h || first_body == exit_blk) continue;
+    int32_t s1 = f.blk[h].s1, s2 = f.blk[h].s2;
+    if (s1 < 0 || s2 < 0 || s1 == s2 || s1 == h || s2 == h) continue;
+    bool s1_in = dom(s1, latch), s2_in = dom(s2, latch);
+    if (s1_in == s2_in) continue;
+    bool body_on_true = s1_in;
+    int32_t first_body = body_on_true ? s1 : s2;
+    int32_t exit_blk = body_on_true ? s2 : s1;
     if (f.blk[first_body].pred.size() != 1 || f.blk[first_body].pred[0] != h || !f.blk[first_body].phi.empty() || f.blk[first_body].pad >= 0) continue;
     if (f.blk[exit_blk].pred.size() != 1 || f.blk[exit_blk].pred[0] != h || !f.blk[exit_blk].phi.empty() || f.blk[exit_blk].pad >= 0) continue;
 
@@ -2986,6 +2989,34 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     if (p_phi < 0) continue;
     if (end > 0 && (f.tmp[end].blk < 0 || !dom(f.tmp[end].blk, pre))) continue;
     if (!profitable(opt, {2, 4, f.blk[h].depth})) continue;
+
+    // Ensure every use of H's phis outside the loop is dominated by exit_blk
+    // (if the loop also has an early-break exit that merges with exit_blk, moving
+    // H's phis to first_body would break dominance at the merge block).
+    bool unsafe_use = false;
+    for (const Phi &qp : f.blk[h].phi) {
+      for (int32_t bi : f.order) {
+        if (bi == h) continue;
+        const Blk &b = f.blk[bi];
+        for (const Phi &ep : b.phi)
+          for (size_t k = 0; k < ep.arg.size(); k++)
+            if (ep.arg[k] == qp.to && !dom(first_body, ep.blk[k]) && !dom(exit_blk, ep.blk[k])) unsafe_use = true;
+        if (dom(first_body, bi) || dom(exit_blk, bi)) continue;
+        if (b.jarg == qp.to) unsafe_use = true;
+        for (const Ins &i : b.ins) {
+          if (i.op == Nop) continue;
+          if (i.a == qp.to || i.b == qp.to || (i.op == Select && i.aux == qp.to)) unsafe_use = true;
+          if (i.op == Call) {
+            const CallInfo &ci = f.calls[i.aux];
+            if (ci.env == qp.to) unsafe_use = true;
+            for (const Arg &a : ci.args) if (a.r == qp.to) unsafe_use = true;
+          }
+        }
+        if (unsafe_use) break;
+      }
+      if (unsafe_use) break;
+    }
+    if (unsafe_use) continue;
 
     // Move H's phis to first_body, and materialize exit phis in exit_blk for any
     // H-phi that is live after the loop.
@@ -3060,18 +3091,18 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     f.blk[pre].ins.push_back(cmp0);
     f.tmp[c0].blk = pre;
     f.blk[pre].jt = Jnz; f.blk[pre].jarg = c0;
-    f.blk[pre].s1 = hc.cc == CcNE ? first_body : exit_blk;
-    f.blk[pre].s2 = hc.cc == CcNE ? exit_blk : first_body;
+    f.blk[pre].s1 = body_on_true ? first_body : exit_blk;
+    f.blk[pre].s2 = body_on_true ? exit_blk : first_body;
 
     f.blk[latch].ins.push_back(cmp1);
     f.tmp[c1].blk = latch;
     f.blk[latch].jt = Jnz; f.blk[latch].jarg = c1;
-    f.blk[latch].s1 = hc.cc == CcNE ? first_body : exit_blk;
-    f.blk[latch].s2 = hc.cc == CcNE ? exit_blk : first_body;
+    f.blk[latch].s1 = body_on_true ? first_body : exit_blk;
+    f.blk[latch].s2 = body_on_true ? exit_blk : first_body;
 
-    any = true;
+    return true;
   }
-  return any;
+  return false;
 }
 
 // Hoist loop-invariant symbol addresses used in Add inside call-free loops into
@@ -3239,8 +3270,13 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
-  if (unroll(f, opt)) {
+  bool unrolled = false;
+  for (int iter = 0; iter < 16 && unroll(f, opt); iter++) {
     repair(f);
+    place(f);
+    unrolled = true;
+  }
+  if (unrolled) {
     Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
@@ -3249,7 +3285,7 @@ void optimize(Module &m, Fn &f) {
     }
     place(f);
   }
-  if (rotate_ivsr(f, opt)) {
+  for (int iter = 0; iter < 32 && rotate_ivsr(f, opt); iter++) {
     repair(f);
     place(f);
   }
