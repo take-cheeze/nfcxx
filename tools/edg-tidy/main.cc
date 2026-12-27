@@ -4,6 +4,7 @@
 #include "tier1_checks.h"
 #include "tier2_checks.h"
 
+#include <unordered_set>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -325,8 +326,9 @@ int main(int argc, char **argv) {
     if (cfg.found && !cfg.checks.empty()) f.add_rules(cfg.checks);
     if (!opts.checks_arg.empty()) f.add_rules(opts.checks_arg);
     std::cout << "Enabled checks:\n";
+    std::unordered_set<std::string> listed; /* a check may be in both tiers */
     for (const auto &ci : all_checks()) {
-      if (f.is_enabled(ci.name)) {
+      if (f.is_enabled(ci.name) && listed.insert(ci.name).second) {
         std::cout << "    " << ci.name << "\n";
       }
     }

@@ -1,1 +1,929 @@
-/* libs: semantic checks, included into edg_tidy_bridge.cc. */
+/* libs: semantic checks of the library groups (abseil, altera, boost, darwin,
+   fuchsia, linuxkernel, llvmlibc, mpi), included into edg_tidy_bridge.cc.
+   Where a check depends on how something is spelled, the diagnostic carries
+   positions of the source text in its entity and ext/libs.cc decides. */
+
+#include <functional>
+#include <string>
+
+static std::unordered_set<const void *> lib_skip;   /* nodes a parent reported */
+static std::unordered_set<const void *> lib_id_vars; /* altera ID-dependent */
+
+/* "a::b::name", without inline namespaces; class members get the class. */
+static std::string lib_qname(a_source_correspondence *sc) {
+  const char *n = tidy_name(sc);
+  std::string out = n != NULL ? n : "";
+  for (a_scope_ptr p = sc->parent_scope; p != NULL;) {
+    a_source_correspondence *up = NULL;
+    a_boolean skip = FALSE;
+    if (p->kind == sck_namespace && p->variant.assoc_namespace != NULL) {
+      skip = p->variant.assoc_namespace->is_inline;
+      up = &p->variant.assoc_namespace->source_corresp;
+    } else if (p->kind == sck_class_struct_union && p->variant.assoc_type != NULL) {
+      up = &p->variant.assoc_type->source_corresp;
+    } else {
+      break;
+    }
+    if (!skip && tidy_name(up) != NULL) out = std::string(tidy_name(up)) + "::" + out;
+    p = up->parent_scope;
+  }
+  return out;
+}
+
+static std::string lib_type_name(a_type_ptr t) {
+  if (t == NULL) return "";
+  t = skip_typerefs(t);
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) {
+    t = skip_typerefs(t->variant.pointer.type);
+  }
+  if (t->kind != tk_class && t->kind != tk_struct) return "";
+  return lib_qname(&t->source_corresp);
+}
+
+/* Behind what the front end added: conversions, temporaries, bindings. With
+   `ctors`, also behind a one-argument constructor (an implicit conversion). */
+static an_expr_node_ptr lib_strip(an_expr_node_ptr e, a_boolean ctors = FALSE) {
+  for (int guard = 0; e != NULL && guard < 32; ++guard) {
+    if (e->kind == enk_object_lifetime) {
+      e = e->variant.object_lifetime.expr;
+    } else if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL &&
+               !e->is_static_cast && !e->is_functional_notation_cast) {
+      a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+      if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+        e = d->variant.expression;
+      } else if (ctors && d->kind == dik_constructor && d->variant.constructor.args != NULL &&
+                 (d->variant.constructor.args->next == NULL ||
+                  d->variant.constructor.args->next->generated_default_arg)) {
+        e = d->variant.constructor.args;
+      } else {
+        break;
+      }
+    } else if (e->kind == enk_operation && e->variant.operation.operands != NULL &&
+               e->variant.operation.operands->next == NULL &&
+               (e->variant.operation.kind == eok_parens ||
+                (e->compiler_generated && e->variant.operation.kind != eok_call))) {
+      e = e->variant.operation.operands;
+    } else if (e->kind == enk_operation && e->variant.operation.kind == eok_cast &&
+               !e->is_static_cast && !e->is_functional_notation_cast &&
+               e->variant.operation.operands != NULL &&
+               (e->expr_range.start.seq == 0 ||
+                (e->expr_range.start.seq == e->variant.operation.operands->expr_range.start.seq &&
+                 e->expr_range.start.column ==
+                     e->variant.operation.operands->expr_range.start.column))) {
+      e = e->variant.operation.operands;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+struct LibCall {
+  an_expr_node_ptr node = NULL; /* the call operation */
+  an_expr_node_ptr fn = NULL;   /* the routine node */
+  a_routine_ptr routine = NULL;
+  an_expr_node_ptr args = NULL; /* first argument (after the object) */
+  an_expr_node_ptr object = NULL;
+  std::string name;             /* qualified */
+  explicit operator bool() const { return routine != NULL; }
+};
+
+static LibCall lib_call_at(an_expr_node_ptr e) {
+  LibCall c;
+  if (e == NULL || e->kind != enk_operation) return c;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_call && op != eok_dot_member_call && op != eok_points_to_member_call) return c;
+  an_expr_node_ptr fn = e->variant.operation.operands;
+  if (fn == NULL) return c;
+  an_expr_node_ptr args = fn->next;
+  an_expr_node_ptr f = fn;
+  while (f != NULL && f->kind == enk_operation && f->variant.operation.operands != NULL) {
+    f = f->variant.operation.operands;
+  }
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return c;
+  c.node = e;
+  c.fn = f;
+  c.routine = f->variant.routine.ptr;
+  if (op != eok_call) {
+    c.object = args;
+    args = args != NULL ? args->next : NULL;
+  }
+  c.args = args;
+  c.name = lib_qname(&c.routine->source_corresp);
+  return c;
+}
+
+static LibCall lib_call(an_expr_node_ptr e) { return lib_call_at(lib_strip(e)); }
+
+/* "line:byte-column" of a position in the primary file, else "0:0". */
+static std::string lib_at(const a_source_position &pos) {
+  a_source_position p = pos;
+  a_line_number line = 0;
+  if (!tidy_in_primary(&p, &line)) return "0:0";
+  return std::to_string((long)line) + ":" +
+         std::to_string((long)g_columns.byte_col((uint32_t)line, (uint32_t)p.column));
+}
+
+static void lib_report(const a_source_position &pos, const char *check, const std::string &msg,
+                       const std::string &entity = std::string()) {
+  a_source_position p = pos;
+  tidy_report(&p, check, msg.c_str(), entity.empty() ? NULL : entity.c_str());
+}
+
+/* ---- abseil ---- */
+
+static const char *const lib_factories[] = {"Hours",        "Minutes",      "Seconds",
+                                            "Milliseconds", "Microseconds", "Nanoseconds"};
+static const char *const lib_unix_names[] = {"Hours",  "Minutes", "Seconds",
+                                             "Millis", "Micros",  "Nanos"};
+
+static int lib_scale_of(const std::string &name, const char *prefix, const char *const *names) {
+  const size_t n = strlen(prefix);
+  if (name.compare(0, n, prefix) != 0) return -1;
+  for (int i = 0; i < 6; ++i) {
+    if (name.compare(n, std::string::npos, names[i]) == 0) return i;
+  }
+  return -1;
+}
+static int lib_factory_scale(const LibCall &c) {
+  return c ? lib_scale_of(c.name, "absl::", lib_factories) : -1;
+}
+static int lib_to_double(const LibCall &c) {
+  return c ? lib_scale_of(c.name, "absl::ToDouble", lib_factories) : -1;
+}
+static int lib_to_int(const LibCall &c) {
+  return c ? lib_scale_of(c.name, "absl::ToInt64", lib_factories) : -1;
+}
+static int lib_to_unix(const LibCall &c) {
+  return c ? lib_scale_of(c.name, "absl::ToUnix", lib_unix_names) : -1;
+}
+
+static a_boolean lib_is_duration(a_type_ptr t) { return lib_type_name(t) == "absl::Duration"; }
+
+static a_boolean lib_explicit_cast(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_cast ||
+      e->variant.operation.operands == NULL) return FALSE;
+  an_expr_node_ptr in = e->variant.operation.operands;
+  if (e->is_static_cast || e->is_functional_notation_cast) return TRUE;
+  return !e->compiler_generated && e->expr_range.start.seq != 0 &&
+         (e->expr_range.start.seq != in->expr_range.start.seq ||
+          e->expr_range.start.column != in->expr_range.start.column);
+}
+
+static a_boolean lib_is_integer(a_type_ptr t) {
+  if (t == NULL) return FALSE;
+  t = skip_typerefs(t);
+  return t->kind == tk_integer && !t->variant.integer.bool_type;
+}
+static a_boolean lib_is_float(a_type_ptr t) {
+  return t != NULL && skip_typerefs(t)->kind == tk_float;
+}
+
+/* x / Factory(1) or FDivDuration(x, Factory(1)) in units of `scale`. */
+static a_boolean lib_divides_by_unit(const LibCall &c, int scale) {
+  if (!c || (c.name != "absl::operator/" && c.name != "absl::FDivDuration")) return FALSE;
+  if (c.args == NULL || c.args->next == NULL) return FALSE;
+  const LibCall unit = lib_call(c.args->next);
+  if (lib_factory_scale(unit) != scale || unit.args == NULL) return FALSE;
+  an_expr_node_ptr one = lib_strip(unit.args);
+  return one != NULL && one->kind == enk_constant && lib_is_duration(c.args->type);
+}
+
+static void lib_abseil_factory(an_expr_node_ptr expr, const LibCall &c, int scale) {
+  if (c.args == NULL || (c.args->next != NULL)) return;
+  a_source_position at = expr->expr_range.start;
+  an_expr_node_ptr arg = lib_strip(c.args);
+  if (arg == NULL) return;
+  const LibCall in = lib_call_at(arg);
+  if (in && (((lib_to_double(in) == scale || lib_to_int(in) == scale) && in.args != NULL) ||
+             lib_divides_by_unit(in, scale))) {
+    lib_report(at, "abseil-duration-unnecessary-conversion",
+               "remove unnecessary absl::Duration conversions");
+    return;
+  }
+  if (arg->kind == enk_operation && arg->variant.operation.kind == eok_subtract &&
+      arg->variant.operation.operands != NULL) {
+    an_expr_node_ptr l = arg->variant.operation.operands;
+    if (l->next != NULL &&
+        (lib_to_unix(lib_call(l)) == scale || lib_to_unix(lib_call(l->next)) == scale)) {
+      lib_skip.insert(arg);
+      lib_report(at, "abseil-time-subtraction", "perform subtraction in the time domain");
+    }
+    return;
+  }
+  /* The literals are read from the text, in ext/libs.cc. */
+  const std::string factory = lib_factories[scale];
+  if (arg->kind == enk_constant) {
+    lib_report(at, "abseil-duration-factory-scale", "use ZeroDuration() for zero-length time intervals",
+               "zero;" + lib_at(arg->expr_range.start));
+    lib_report(at, "abseil-duration-factory-float", "use the integer version of absl::" + factory,
+               "whole;" + lib_at(arg->expr_range.start));
+  } else if (lib_explicit_cast(arg) && lib_is_float(arg->type) &&
+             lib_is_integer(arg->variant.operation.operands->type)) {
+    lib_report(at, "abseil-duration-factory-float", "use the integer version of absl::" + factory);
+  } else if (arg->kind == enk_operation &&
+             (arg->variant.operation.kind == eok_multiply ||
+              arg->variant.operation.kind == eok_divide)) {
+    an_expr_node_ptr l = arg->variant.operation.operands;
+    if (l == NULL || l->next == NULL) return;
+    an_expr_node_ptr a = lib_strip(l), b = lib_strip(l->next);
+    const a_boolean div = arg->variant.operation.kind == eok_divide;
+    std::string spec = std::string(div ? "div;" : "mul;") + std::to_string(scale) + ";";
+    if (b != NULL && b->kind == enk_constant) {
+      spec += lib_at(b->expr_range.start);
+    } else if (!div && a != NULL && a->kind == enk_constant) {
+      spec += lib_at(a->expr_range.start);
+    } else {
+      return;
+    }
+    lib_report(at, "abseil-duration-factory-scale", "internal duration scaling can be removed", spec);
+  }
+}
+
+static void lib_abseil_operation(an_expr_node_ptr expr) {
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr l = expr->variant.operation.operands;
+  if (l == NULL) return;
+  an_expr_node_ptr r = l->next;
+  a_source_position at = expr->expr_range.start;
+  if (r != NULL && (op == eok_add || op == eok_subtract || op == eok_eq || op == eok_lt ||
+                    op == eok_gt || op == eok_le || op == eok_ge)) {
+    const LibCall a = lib_call(l), b = lib_call(r);
+    if (op == eok_add) {
+      if (lib_to_unix(a) >= 0 || lib_to_unix(b) >= 0) {
+        lib_report(at, "abseil-duration-addition", "perform addition in the duration domain");
+      }
+    } else if (op == eok_subtract) {
+      if (lib_to_double(a) >= 0 || lib_to_int(a) >= 0) {
+        lib_report(at, "abseil-duration-subtraction", "perform subtraction in the duration domain");
+      }
+      if (lib_to_unix(b) >= 0 && !lib_skip.count(expr)) {
+        lib_report(at, "abseil-time-subtraction", "perform subtraction in the time domain");
+      }
+    } else {
+      if (lib_to_double(a) >= 0 || lib_to_int(a) >= 0 || lib_to_double(b) >= 0 || lib_to_int(b) >= 0) {
+        lib_report(at, "abseil-duration-comparison", "perform comparison in the duration domain");
+      }
+      if (lib_to_unix(a) >= 0 || lib_to_unix(b) >= 0) {
+        lib_report(at, "abseil-time-comparison", "perform comparison in the time domain");
+      }
+    }
+  }
+  if (lib_explicit_cast(expr)) {
+    const LibCall c = lib_call(l);
+    if (lib_to_int(c) >= 0 && lib_is_float(expr->type)) {
+      lib_report(at, "abseil-duration-conversion-cast",
+                 "duration should be converted directly to a floating-point number rather than through a type cast");
+    } else if (lib_to_double(c) >= 0 && lib_is_integer(expr->type)) {
+      lib_report(at, "abseil-duration-conversion-cast",
+                 "duration should be converted directly to an integer rather than through a type cast");
+    }
+  } else if (op == eok_cast && lib_is_float(expr->type) && lib_is_integer(l->type)) {
+    const LibCall c = lib_call_at(lib_strip(l));
+    if (c && c.name == "absl::operator/" && c.args != NULL && c.args->next != NULL &&
+        lib_is_duration(c.args->type) && lib_is_duration(c.args->next->type)) {
+      lib_report(c.node->position, "abseil-duration-division",
+                 "operator/ on absl::Duration objects performs integer division; did you mean to use FDivDuration()?");
+    }
+  }
+}
+
+/* An argument of an absl::Duration operator or factory template that reaches
+   an integer through a conversion function. */
+static void lib_upgrade_args(const LibCall &c) {
+  if (!c.routine->is_template_function) return;
+  const a_boolean member = c.object != NULL;
+  const a_boolean is_op = c.routine->special_kind == sfk_operator &&
+                          ((member && lib_is_duration(c.object->type)) || c.name == "absl::operator*" ||
+                           c.name == "absl::operator/");
+  if (!is_op && lib_factory_scale(c) < 0) return;
+  for (an_expr_node_ptr a = c.args; a != NULL; a = a->next) {
+    an_expr_node_ptr w = lib_strip(a, TRUE);
+    if (w == NULL || lib_type_name(w->type).empty() || lib_is_duration(w->type)) continue;
+    a_type_ptr t = skip_typerefs(w->type);
+    a_class_type_supplement_ptr supp = class_type_supp(t);
+    a_boolean converts = FALSE;
+    for (an_il_entity_list_entry_ptr m = supp ? supp->member_declarations : NULL; m != NULL; m = m->next) {
+      if (m->entity.kind == iek_routine &&
+          ((a_routine_ptr)m->entity.ptr)->special_kind == sfk_conversion) converts = TRUE;
+    }
+    if (converts) {
+      lib_report(w->expr_range.start, "abseil-upgrade-duration-conversions",
+                 "implicit conversion to 'int64_t' is deprecated in this context; use an explicit cast instead");
+    }
+  }
+}
+
+static a_boolean lib_is_strcat(const LibCall &c) { return c && c.name == "absl::StrCat"; }
+
+/* Marks the StrCat calls nested in `c`; true if there is one. */
+static a_boolean lib_mark_nested(const LibCall &c) {
+  a_boolean found = FALSE;
+  for (an_expr_node_ptr a = c.args; a != NULL; a = a->next) {
+    const LibCall in = lib_call_at(lib_strip(a, TRUE));
+    if (lib_is_strcat(in)) {
+      found = TRUE;
+      lib_skip.insert(in.node);
+      lib_mark_nested(in);
+    }
+  }
+  return found;
+}
+
+static a_boolean lib_mentions(an_expr_node_ptr e, const std::function<a_boolean(an_expr_node_ptr)> &pred,
+                              int depth = 0) {
+  if (e == NULL || depth > 64) return FALSE;
+  if (pred(e)) return TRUE;
+  if (e->kind == enk_operation) {
+    for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+      if (lib_mentions(o, pred, depth + 1)) return TRUE;
+    }
+  } else if (e->kind == enk_object_lifetime) {
+    return lib_mentions(e->variant.object_lifetime.expr, pred, depth + 1);
+  } else if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL) {
+    a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+    if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+      return lib_mentions(d->variant.expression, pred, depth + 1);
+    }
+    if (d->kind == dik_constructor) {
+      for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) {
+        if (lib_mentions(a, pred, depth + 1)) return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static void lib_str_append(an_expr_node_ptr expr, const LibCall &assign) {
+  if (assign.routine->special_kind != sfk_operator || assign.routine->variant.opname_kind != onk_assign ||
+      assign.name.find("basic_string") == std::string::npos) return;
+  an_expr_node_ptr lhs = assign.object != NULL ? assign.object : assign.args;
+  an_expr_node_ptr rhs = assign.object != NULL ? assign.args : (assign.args ? assign.args->next : NULL);
+  an_expr_node_ptr v = lib_strip(lhs);
+  if (v == NULL || v->kind != enk_variable || rhs == NULL) return;
+  const LibCall cat = lib_call_at(lib_strip(rhs));
+  if (!lib_is_strcat(cat) || cat.args == NULL) return;
+  an_expr_node_ptr first = lib_strip(cat.args, TRUE);
+  if (first == NULL || first->kind != enk_variable ||
+      first->variant.variable.ptr != v->variant.variable.ptr) return;
+  for (an_expr_node_ptr a = cat.args->next; a != NULL; a = a->next) {
+    if (lib_mentions(a, [&](an_expr_node_ptr n) {
+          return (a_boolean)(n->kind == enk_variable &&
+                             n->variant.variable.ptr == v->variant.variable.ptr);
+        })) return;
+  }
+  lib_report(expr->expr_range.start, "abseil-str-cat-append",
+             cat.args->next == NULL
+                 ? "call to 'absl::StrCat' has no effect"
+                 : "call 'absl::StrAppend' instead of 'absl::StrCat' when appending to a string to avoid a performance penalty");
+}
+
+/* s.find(x) == 0 / == npos, also rfind(x, 0) == 0. */
+static void lib_string_find(an_expr_node_ptr expr) {
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr l = expr->variant.operation.operands;
+  if ((op != eok_eq && op != eok_ne) || l == NULL || l->next == NULL) return;
+  an_expr_node_ptr other = l->next;
+  LibCall c = lib_call(l);
+  if (!c) {
+    c = lib_call(l->next);
+    other = l;
+  }
+  if (!c || c.object == NULL || c.args == NULL) return;
+  const char *fname = tidy_name(&c.routine->source_corresp);
+  if (fname == NULL || (strcmp(fname, "find") != 0 && strcmp(fname, "rfind") != 0)) return;
+  a_type_ptr owner = c.routine->source_corresp.is_class_member ? parent_class_of(c.routine) : NULL;
+  const char *cls = owner != NULL ? tidy_name(&owner->source_corresp) : NULL;
+  if (cls == NULL || (strncmp(cls, "basic_string", 12) != 0 && strcmp(cls, "string_view") != 0)) return;
+  an_expr_node_ptr value = lib_strip(other);
+  if (value == NULL) return;
+  const a_boolean reverse = fname[0] == 'r';
+  an_expr_node_ptr pos = c.args->next;
+  const a_boolean pos_default = pos == NULL || pos->generated_default_arg;
+  an_expr_node_ptr pos_value = pos != NULL ? lib_strip(pos) : NULL;
+  const a_boolean pos_const = pos_value != NULL && pos_value->kind == enk_constant && !pos_default;
+  const std::string spec = lib_at(value->expr_range.start) + ";" +
+                           (pos_const ? lib_at(pos_value->expr_range.start) : std::string("0:0"));
+  const std::string cmp = op == eok_eq ? "==" : "!=";
+  /* The npos of the class searched, not of another one. */
+  a_boolean npos = FALSE;
+  if (value->kind == enk_variable && value->variant.variable.ptr != NULL) {
+    a_variable_ptr v = value->variant.variable.ptr;
+    const char *vn = tidy_name(&v->source_corresp);
+    npos = vn != NULL && strcmp(vn, "npos") == 0 && v->source_corresp.is_class_member &&
+           parent_class_of(v) == owner;
+  }
+  if (reverse ? pos_const : (pos_default || pos_const)) {
+    if (value->kind == enk_constant) {
+      lib_report(expr->expr_range.start, "abseil-string-find-startswith",
+                 std::string("use ") + (op == eok_eq ? "" : "!") + "absl::StartsWith instead of " + fname +
+                     "() " + cmp + " 0",
+                 "starts;" + spec);
+    }
+  }
+  if (!reverse && (pos_default || pos_const) && (npos || value->kind == enk_constant)) {
+    lib_report(expr->expr_range.start, "abseil-string-find-str-contains",
+               std::string("use ") + (op == eok_eq ? "!" : "") + "absl::StrContains instead of find() " +
+                   cmp + " npos",
+               "npos;" + spec);
+  }
+}
+
+/* ---- boost ---- */
+
+static void lib_boost_to_string(an_expr_node_ptr expr, const LibCall &c) {
+  if (c.name != "boost::lexical_cast" || c.args == NULL) return;
+  a_type_ptr ret = skip_typerefs(c.routine->type);
+  if (ret == NULL || ret->kind != tk_routine) return;
+  ret = skip_typerefs(ret->variant.routine.return_type);
+  const std::string rn = lib_type_name(ret);
+  if (rn.find("basic_string") == std::string::npos) return;
+  a_class_type_supplement_ptr supp = class_type_supp(ret);
+  a_template_arg_ptr ta = supp != NULL ? supp->template_arg_list : NULL;
+  if (ta == NULL || ta->kind != tak_type || ta->variant.type == NULL) return;
+  a_type_ptr ch = skip_typerefs(ta->variant.type);
+  if (ch->kind != tk_integer) return;
+  const a_boolean wide = ch->variant.integer.wchar_t_type;
+  if (!wide && (ch->variant.integer.int_kind != ik_char || ch->variant.integer.char8_t_type)) return;
+  an_expr_node_ptr a = lib_strip(c.args);
+  a_type_ptr t = a != NULL && a->type != NULL ? skip_typerefs(a->type) : NULL;
+  if (t == NULL || t->kind != tk_integer || t->variant.integer.bool_type ||
+      t->variant.integer.enum_type || t->variant.integer.wchar_t_type ||
+      t->variant.integer.char8_t_type || t->variant.integer.char16_t_type ||
+      t->variant.integer.char32_t_type || t->variant.integer.int_kind == ik_char ||
+      t->variant.integer.int_kind == ik_signed_char ||
+      t->variant.integer.int_kind == ik_unsigned_char) return;
+  lib_report(expr->expr_range.start, "boost-use-to-string",
+             wide ? "use std::to_wstring instead of boost::lexical_cast<std::wstring>"
+                  : "use std::to_string instead of boost::lexical_cast<std::string>");
+}
+
+/* ---- fuchsia ---- */
+
+static const char *const lib_default_msg = "calling a function that uses a default argument is disallowed";
+
+static a_boolean lib_has_default(an_expr_node_ptr args) {
+  for (an_expr_node_ptr a = args; a != NULL; a = a->next) {
+    if (a->generated_default_arg) return TRUE;
+  }
+  return FALSE;
+}
+
+static void lib_default_ctor(a_dynamic_init_ptr d, const a_source_position &pos) {
+  if (d != NULL && d->kind == dik_constructor && lib_has_default(d->variant.constructor.args)) {
+    lib_report(pos, "fuchsia-default-arguments-calls", lib_default_msg);
+  }
+}
+
+/* ---- llvmlibc ---- */
+
+static a_boolean lib_outer_namespace_is_libc(a_source_correspondence *sc, a_boolean *in_class) {
+  const char *outer = NULL;
+  for (a_scope_ptr p = sc->parent_scope; p != NULL;) {
+    if (p->kind == sck_namespace && p->variant.assoc_namespace != NULL) {
+      outer = tidy_name(&p->variant.assoc_namespace->source_corresp);
+      p = p->variant.assoc_namespace->source_corresp.parent_scope;
+    } else {
+      if (p->kind == sck_class_struct_union) *in_class = TRUE;
+      break;
+    }
+  }
+  return outer != NULL && strncmp(outer, "__llvm_libc", 11) == 0;
+}
+
+/* C library and std functions clang knows as builtins, which it lets pass. */
+static a_boolean lib_is_builtin(a_source_correspondence *sc) {
+  static const std::unordered_set<std::string> c = {
+      "abort",   "abs",     "labs",    "llabs",   "calloc",  "malloc",  "realloc", "free",    "exit",
+      "memchr",  "memcmp",  "memcpy",  "memmove", "memset",  "strcat",  "strchr",  "strcmp",  "strcpy",
+      "strcspn", "strdup",  "strlen",  "strncat", "strncmp", "strncpy", "strndup", "strpbrk", "strrchr",
+      "strspn",  "strstr",  "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower",
+      "isprint", "ispunct", "isspace", "isupper", "isxdigit", "tolower", "toupper", "printf", "fprintf",
+      "sprintf", "snprintf", "vprintf", "vfprintf", "vsnprintf", "scanf", "fscanf", "sscanf", "puts",
+      "putchar", "fopen",   "fread",   "fwrite",  "fputs",   "fputc",   "fabs",    "sqrt",    "pow",
+      "exp",     "log",     "sin",     "cos",     "floor",   "ceil",    "round",   "fmod",    "setjmp",
+      "longjmp", "alloca"};
+  static const std::unordered_set<std::string> cxx = {"move", "forward", "move_if_noexcept",
+                                                      "addressof", "as_const", "__addressof"};
+  const std::string q = lib_qname(sc);
+  if (q.compare(0, 5, "std::") == 0) {
+    /* std::move(first, last, out) is the algorithm, not the builtin. */
+    const std::string rest = q.substr(5);
+    return c.count(rest) != 0 || cxx.count(rest) != 0;
+  }
+  return c.count(q) != 0;
+}
+
+static void lib_callee_namespace(an_expr_node_ptr e) {
+  if (e->kind != enk_routine || e->variant.routine.ptr == NULL || e->compiler_generated) return;
+  a_routine_ptr r = e->variant.routine.ptr;
+  if (r->special_kind != sfk_none || r->compiler_generated) return;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL || strncmp(n, "__builtin", 9) == 0) return;
+  a_type_ptr ft = skip_typerefs(r->type);
+  int params = 0;
+  for (a_param_type_ptr p = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
+                                ? ft->variant.routine.extra_info->param_type_list : NULL;
+       p != NULL; p = p->next) ++params;
+  if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
+  a_boolean in_class = FALSE;
+  if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || in_class) return;
+  lib_report(e->expr_range.start, "llvmlibc-callee-namespace",
+             std::string("'") + n +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "callee");
+}
+
+/* An overloaded operator names its function too; the call has the position. */
+static void lib_operator_namespace(an_expr_node_ptr expr, const LibCall &c) {
+  a_routine_ptr r = c.routine;
+  if (r->special_kind != sfk_operator || r->compiler_generated || c.fn->expr_range.start.seq != 0) return;
+  a_boolean in_class = FALSE;
+  if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class)) return;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL) return;
+  lib_report(expr->position, "llvmlibc-callee-namespace",
+             std::string("'") + n +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "callee");
+}
+
+static void lib_outside(a_source_correspondence *sc) {
+  a_line_number line = 0;
+  if (sc->is_class_member || sc->decl_position.seq == 0 || !tidy_in_primary(&sc->decl_position, &line) ||
+      tidy_name(sc) == NULL) return;
+  if (sc->parent_scope != NULL && sc->parent_scope->kind != sck_file) return;
+  lib_report(sc->decl_position, "llvmlibc-implementation-in-namespace",
+             "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace", "outside");
+}
+
+/* ---- mpi ---- */
+
+struct LibMpi {
+  const char *name;
+  int buf, type, buf2, type2;
+};
+static const LibMpi lib_mpi_calls[] = {
+    {"Send", 0, 2, -1, -1},          {"Bsend", 0, 2, -1, -1},        {"Ssend", 0, 2, -1, -1},
+    {"Rsend", 0, 2, -1, -1},         {"Isend", 0, 2, -1, -1},        {"Ibsend", 0, 2, -1, -1},
+    {"Issend", 0, 2, -1, -1},        {"Irsend", 0, 2, -1, -1},       {"Recv", 0, 2, -1, -1},
+    {"Irecv", 0, 2, -1, -1},         {"Bcast", 0, 2, -1, -1},        {"Ibcast", 0, 2, -1, -1},
+    {"Send_init", 0, 2, -1, -1},     {"Recv_init", 0, 2, -1, -1},    {"Bsend_init", 0, 2, -1, -1},
+    {"Ssend_init", 0, 2, -1, -1},    {"Rsend_init", 0, 2, -1, -1},   {"Sendrecv_replace", 0, 2, -1, -1},
+    {"Sendrecv", 0, 2, 5, 7},        {"Reduce", 0, 3, 1, 3},         {"Ireduce", 0, 3, 1, 3},
+    {"Allreduce", 0, 3, 1, 3},       {"Iallreduce", 0, 3, 1, 3},     {"Scan", 0, 3, 1, 3},
+    {"Iscan", 0, 3, 1, 3},           {"Exscan", 0, 3, 1, 3},         {"Iexscan", 0, 3, 1, 3},
+    {"Reduce_scatter", 0, 3, 1, 3},  {"Reduce_scatter_block", 0, 3, 1, 3},
+    {"Gather", 0, 2, 3, 5},          {"Igather", 0, 2, 3, 5},        {"Scatter", 0, 2, 3, 5},
+    {"Iscatter", 0, 2, 3, 5},        {"Allgather", 0, 2, 3, 5},      {"Iallgather", 0, 2, 3, 5},
+    {"Alltoall", 0, 2, 3, 5},        {"Ialltoall", 0, 2, 3, 5},      {"Gatherv", 0, 2, 3, 6},
+    {"Allgatherv", 0, 2, 3, 6},      {"Scatterv", 0, 3, 4, 6},       {"Alltoallv", 0, 3, 4, 7},
+};
+
+static std::string lib_builtin_name(a_type_ptr t) {
+  /* Fixed-width typedefs keep their names; other typedefs are not judged. */
+  static const char *const fixed[] = {"int8_t",  "int16_t",  "int32_t",  "int64_t",
+                                      "uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+  while (t != NULL && t->kind == tk_typeref) {
+    const char *n = tidy_name(&t->source_corresp);
+    if (n != NULL) {
+      for (const char *f : fixed) {
+        if (strcmp(n, f) == 0) return n;
+      }
+      return "";
+    }
+    t = t->variant.typeref.type;
+  }
+  if (t == NULL) return "";
+  if (t->kind == tk_float) {
+    switch (t->variant.float_kind) {
+      case fk_float: return "float";
+      case fk_double: return "double";
+      case fk_long_double: return "long double";
+      default: return "";
+    }
+  }
+  if (t->kind != tk_integer || t->variant.integer.enum_type) return "";
+  if (t->variant.integer.bool_type) return "bool";
+  if (t->variant.integer.wchar_t_type) return "wchar_t";
+  if (t->variant.integer.char8_t_type || t->variant.integer.char16_t_type ||
+      t->variant.integer.char32_t_type) return "";
+  switch (t->variant.integer.int_kind) {
+    case ik_char: return "char";
+    case ik_signed_char: return "signed char";
+    case ik_unsigned_char: return "unsigned char";
+    case ik_short: return "short";
+    case ik_unsigned_short: return "unsigned short";
+    case ik_int: return "int";
+    case ik_unsigned_int: return "unsigned int";
+    case ik_long: return "long";
+    case ik_unsigned_long: return "unsigned long";
+    case ik_long_long: return "long long";
+    case ik_unsigned_long_long: return "unsigned long long";
+    default: return "";
+  }
+}
+
+/* `skip` is how many arguments after the buffer the datatype is; its macro name
+   is read from the text. */
+static void lib_mpi_buffer(an_expr_node_ptr buf, int skip) {
+  an_expr_node_ptr b = tidy_as_written(buf);
+  /* An array that decayed is still an array in the source. */
+  while (b != NULL && b->kind == enk_operation && b->variant.operation.kind == eok_array_to_pointer &&
+         b->variant.operation.operands != NULL) {
+    b = b->variant.operation.operands;
+  }
+  if (b == NULL || b->type == NULL) return;
+  a_type_ptr t = skip_typerefs(b->type);
+  a_type_ptr elem = NULL;
+  if (t->kind == tk_pointer) elem = t->variant.pointer.type;
+  else if (t->kind == tk_array) elem = t->variant.array.element_type;
+  if (elem == NULL) return;
+  std::string chain = "pointer";
+  int levels = 1;
+  for (a_type_ptr u = skip_typerefs(elem); u->kind == tk_pointer || u->kind == tk_array;) {
+    chain += u->kind == tk_pointer ? "->pointer" : "->array";
+    ++levels;
+    u = skip_typerefs(u->kind == tk_pointer ? u->variant.pointer.type : u->variant.array.element_type);
+  }
+  a_source_position at = buf->expr_range.start.seq != 0 ? buf->expr_range.start : b->expr_range.start;
+  if (levels > 1) {
+    lib_report(at, "mpi-buffer-deref", "buffer is insufficiently dereferenced: " + chain);
+    return;
+  }
+  const std::string name = lib_builtin_name(elem);
+  if (name.empty()) return;
+  lib_report(at, "mpi-type-mismatch", "buffer type '" + name + "' does not match the MPI datatype",
+             name + ";" + std::to_string(skip));
+}
+
+static void lib_mpi_call(const LibCall &c) {
+  if (c.name.compare(0, 4, "MPI_") != 0) return;
+  std::vector<an_expr_node_ptr> args;
+  for (an_expr_node_ptr a = c.args; a != NULL; a = a->next) args.push_back(a);
+  for (const LibMpi &m : lib_mpi_calls) {
+    if (c.name.compare(4, std::string::npos, m.name) != 0) continue;
+    const int pairs[2][2] = {{m.buf, m.type}, {m.buf2, m.type2}};
+    for (const auto &p : pairs) {
+      if (p[0] >= 0 && p[0] < (int)args.size() && p[1] < (int)args.size()) {
+        lib_mpi_buffer(args[p[0]], p[1] - p[0]);
+      }
+    }
+  }
+}
+
+/* ---- altera-id-dependent-backward-branch ---- */
+
+static a_boolean lib_is_id_call(an_expr_node_ptr e) {
+  const LibCall c = lib_call_at(e);
+  return c && (c.name == "get_local_id" || c.name == "get_compute_id");
+}
+
+/* A node below `root` that satisfies `pred`. */
+static a_boolean lib_has_descendant(an_expr_node_ptr root,
+                                    const std::function<a_boolean(an_expr_node_ptr)> &pred) {
+  if (root == NULL) return FALSE;
+  return lib_mentions(root, [&](an_expr_node_ptr n) { return (a_boolean)(n != root && pred(n)); });
+}
+
+static a_boolean lib_is_id_ref(an_expr_node_ptr e) {
+  return e->kind == enk_variable && e->variant.variable.ptr != NULL &&
+         lib_id_vars.count(e->variant.variable.ptr) != 0;
+}
+
+static void lib_id_init(a_variable_ptr v, a_dynamic_init_ptr di, a_constant_ptr) {
+  if (v == NULL || di == NULL) return;
+  an_expr_node_ptr root = NULL;
+  a_boolean dep = FALSE;
+  if (di->kind == dik_expression || di->kind == dik_class_result_via_ctor) {
+    root = di->variant.expression;
+    dep = lib_has_descendant(root, lib_is_id_call) || lib_mentions(root, lib_is_id_ref);
+  }
+  if (dep) lib_id_vars.insert(v);
+}
+
+static void lib_id_loop(a_statement_ptr s) {
+  const char *kind = s->kind == stmk_while ? "while"
+                     : s->kind == stmk_end_test_while ? "do"
+                     : s->kind == stmk_for ? "for" : NULL;
+  if (kind == NULL || s->expr == NULL) return;
+  an_expr_node_ptr cond = s->expr;
+  if (cond->kind == enk_object_lifetime) cond = cond->variant.object_lifetime.expr;
+  if (cond == NULL) return;
+  const std::string head = std::string("backward branch (") + kind + " loop) is ID-dependent due to ";
+  const std::string tail = " and may cause performance degradation";
+  a_variable_ptr v = NULL;
+  lib_mentions(cond, [&](an_expr_node_ptr n) {
+    if (v == NULL && lib_is_id_ref(n)) v = n->variant.variable.ptr;
+    return (a_boolean)(v != NULL);
+  });
+  if (v != NULL) {
+    const char *n = tidy_name(&v->source_corresp);
+    lib_report(cond->expr_range.start, "altera-id-dependent-backward-branch",
+               head + "variable reference to '" + (n ? n : "?") + "'" + tail);
+  } else if (lib_has_descendant(cond, lib_is_id_call)) {
+    lib_report(cond->expr_range.start, "altera-id-dependent-backward-branch",
+               head + "ID function call" + tail);
+  }
+}
+
+/* ---- hooks ---- */
+
+static void lib_expr(an_expr_node_ptr expr) {
+  lib_callee_namespace(expr);
+  if (expr->kind == enk_temp_init) {
+    lib_default_ctor(expr->variant.init.dynamic_init, expr->expr_range.start);
+    return;
+  }
+  if (expr->kind == enk_new_delete && expr->variant.new_delete != NULL &&
+      expr->variant.new_delete->is_new) {
+    /* tier2 moves it past `new`. */
+    a_dynamic_init_ptr d = expr->variant.new_delete->dynamic_init;
+    lib_default_ctor(d, expr->expr_range.start);
+    return;
+  }
+  if (expr->kind != enk_operation) return;
+  lib_abseil_operation(expr);
+  lib_string_find(expr);
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  an_expr_node_ptr ops = expr->variant.operation.operands;
+  if (op == eok_assign && ops != NULL && ops->next != NULL) {
+    an_expr_node_ptr v = lib_strip(ops);
+    if (v != NULL && v->kind == enk_variable && lib_has_descendant(ops->next, lib_is_id_call)) {
+      /* only member targets take the value from a call */
+    }
+    if (v != NULL && v->kind == enk_variable &&
+        lib_has_descendant(expr, [&](an_expr_node_ptr n) {
+          return (a_boolean)(n != ops && lib_is_id_ref(n));
+        })) {
+      lib_id_vars.insert(v->variant.variable.ptr);
+    }
+  }
+  if ((op == eok_add_assign || op == eok_subtract_assign || op == eok_multiply_assign) &&
+      ops != NULL && ops->next != NULL) {
+    an_expr_node_ptr v = lib_strip(ops);
+    if (v != NULL && v->kind == enk_variable && lib_mentions(ops->next, lib_is_id_ref)) {
+      lib_id_vars.insert(v->variant.variable.ptr);
+    }
+  }
+
+  const LibCall c = lib_call_at(expr);
+  if (!c) return;
+  lib_operator_namespace(expr, c);
+  if (lib_has_default(c.args)) {
+    lib_report(c.object != NULL ? c.fn->expr_range.start : expr->expr_range.start,
+               "fuchsia-default-arguments-calls", lib_default_msg);
+  }
+  const int scale = lib_factory_scale(c);
+  if (scale >= 0) lib_abseil_factory(expr, c, scale);
+  if (c.name.compare(0, 6, "absl::") == 0 || (c.object != NULL && lib_is_duration(c.object->type))) {
+    lib_upgrade_args(c);
+  }
+  if (c.name == "absl::StrSplit" && c.args != NULL && c.args->next != NULL) {
+    an_expr_node_ptr d = lib_strip(c.args->next);
+    if (d != NULL) {
+      lib_report(d->expr_range.start, "abseil-faster-strsplit-delimiter",
+                 "absl::StrSplit() called with a string literal consisting of a single character; consider using the character overload",
+                 "onechar");
+    }
+  }
+  if ((lib_is_strcat(c) || c.name == "absl::StrAppend") && !lib_skip.count(expr) &&
+      lib_mark_nested(c)) {
+    lib_report(expr->expr_range.start, "abseil-redundant-strcat-calls",
+               "multiple calls to 'absl::StrCat' can be flattened into a single call");
+  }
+  lib_str_append(expr, c);
+  lib_boost_to_string(expr, c);
+  lib_mpi_call(c);
+  if (c.name == "OSSpinlockLock" || c.name == "OSSpinlockUnlock" || c.name == "OSSpinlockTry") {
+    lib_report(expr->expr_range.start, "darwin-avoid-spinlock",
+               "use os_unfair_lock_lock() or dispatch queue APIs instead of the deprecated OSSpinLock");
+  }
+}
+
+static void lib_statement(a_statement_ptr s) {
+  if (s->kind == stmk_init && s->variant.dynamic_init != NULL) {
+    a_dynamic_init_ptr di = s->variant.dynamic_init;
+    lib_id_init(di->variable, di, NULL);
+    if (di->variable != NULL && !di->variable->compiler_generated) {
+      lib_default_ctor(di, di->variable->source_corresp.decl_position);
+    }
+  }
+  lib_id_loop(s);
+  if (s->kind == stmk_block && !s->compiler_generated) {
+    static const char *const must[] = {"ERR_PTR",        "PTR_ERR",         "IS_ERR",
+                                       "IS_ERR_OR_NULL", "ERR_CAST",        "PTR_ERR_OR_ZERO"};
+    a_statement_ptr prev = NULL;
+    for (a_statement_ptr k = s->variant.block.statements; k != NULL; prev = k, k = k->next) {
+      /* After a label, the call is the label's statement, not the block's. */
+      if (prev != NULL && (prev->kind == stmk_switch_case || prev->kind == stmk_label)) continue;
+      if (k->kind != stmk_expr || k->expr == NULL || k->compiler_generated) continue;
+      an_expr_node_ptr e = k->expr;
+      if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+      const LibCall c = lib_call_at(e);
+      if (!c) continue;
+      for (const char *m : must) {
+        if (c.name == m) {
+          lib_report(c.node->expr_range.start, "linuxkernel-must-check-errs",
+                     "result from function '" + c.name + "' is unused");
+        }
+      }
+    }
+  }
+}
+
+static void lib_scope(a_scope_ptr scope) {
+  if (scope == NULL || (scope->kind != sck_file && scope->kind != sck_namespace)) return;
+  for (a_variable_ptr v = scope->variables; v != NULL; v = v->next) {
+    if (v->compiler_generated) continue;
+    if (v->init_kind == initk_dynamic) {
+      lib_default_ctor(v->initializer.dynamic, v->source_corresp.decl_position);
+    }
+  }
+  if (scope->kind != sck_file) return;
+  for (a_variable_ptr v = scope->variables; v != NULL; v = v->next) {
+    if (!v->compiler_generated && v->source_corresp.name_linkage != nlk_external) lib_outside(&v->source_corresp);
+    if (!v->compiler_generated && v->storage_class == sc_extern) lib_outside(&v->source_corresp);
+  }
+  for (a_routine_ptr r = scope->routines; r != NULL; r = r->next) {
+    if (r->compiler_generated || r->source_corresp.name_linkage == nlk_external) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    if (n != NULL && strcmp(n, "main") == 0) continue;
+    lib_outside(&r->source_corresp);
+  }
+  for (a_type_ptr t = scope->types; t != NULL; t = t->next) lib_outside(&t->source_corresp);
+  for (a_namespace_ptr n = scope->namespaces; n != NULL; n = n->next) {
+    /* Namespaces themselves are seen by the token pass, at each opening. */
+    if (n->is_namespace_alias) lib_outside(&n->source_corresp);
+  }
+  for (a_using_decl_ptr u = scope->using_declarations; u != NULL; u = u->next) {
+    a_line_number line = 0;
+    if (u->is_class_member || !tidy_in_primary(&u->position, &line)) continue;
+    lib_report(u->position, "llvmlibc-implementation-in-namespace",
+               "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace", "outside");
+  }
+}
+
+static void lib_routine(a_routine_ptr r, a_type_ptr owner) {
+  (void)owner;
+  if (r->compiler_generated || r->is_deleted) return;
+  if (!r->is_inline && !r->is_constexpr && !r->is_declared_constexpr) return;
+  a_line_number line = 0;
+  if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) return;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL) return;
+  std::string name = n;
+  if (r->special_kind == sfk_constructor || r->special_kind == sfk_destructor) {
+    a_type_ptr c = parent_class_of(r);
+    const char *cn = c ? tidy_name(&c->source_corresp) : NULL;
+    if (cn == NULL) return;
+    name = (r->special_kind == sfk_destructor ? "~" : "") + std::string(cn);
+  }
+  lib_report(r->source_corresp.decl_position, "llvmlibc-inline-function-decl",
+             "'" + name +
+                 "' must be tagged with the LIBC_INLINE macro; the macro should be placed at the beginning of the declaration",
+             "inline");
+}
+
+static void lib_type(a_type_ptr t) {
+  if (t->kind != tk_struct || t->incomplete || t->alignment == 0) return;
+  a_line_number line = 0;
+  if (!tidy_in_primary(&t->source_corresp.decl_position, &line)) return;
+  unsigned long bits = 0;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    /* A bit-field counts as its whole type, as in clang-tidy. */
+    if (f->type != NULL) bits += (unsigned long)skip_typerefs(f->type)->size * 8;
+  }
+  const unsigned long need = (bits + 7) / 8, size = (unsigned long)t->size,
+                      align = (unsigned long)t->alignment;
+  if (need == 0) return;
+  unsigned long best = 128;
+  if (need <= 128) {
+    for (best = 1; best < need;) best *= 2;
+  }
+  const char *tn = tidy_name(&t->source_corresp);
+  const std::string name = tn != NULL ? tn : "(anonymous)";
+  if (need < size && size != best) {
+    lib_report(t->source_corresp.decl_position, "altera-struct-pack-align",
+               "accessing fields in struct '" + name + "' is inefficient due to padding; only needs " +
+                   std::to_string(need) + " bytes but is using " + std::to_string(size) + " bytes",
+               "struct");
+  }
+  if (best != align) {
+    lib_report(t->source_corresp.decl_position, "altera-struct-pack-align",
+               "accessing fields in struct '" + name +
+                   "' is inefficient due to poor alignment; currently aligned to " + std::to_string(align) +
+                   " bytes, but recommended alignment is " + std::to_string(best) + " bytes",
+               "struct");
+  }
+}
+
+static RegisterSem lib_reg([] {
+  SemExtension e;
+  e.expr = lib_expr;
+  e.statement = lib_statement;
+  e.routine = lib_routine;
+  e.type = lib_type;
+  e.scope = lib_scope;
+  return e;
+}());
