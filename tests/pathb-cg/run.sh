@@ -436,6 +436,56 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# a loop's test that is read again behind the loop (rotate_ivsr, opt.cpp): the search of a list that asks at its end whether it found something
+# (jump threading takes the && of its condition away, which leaves the test of the pointer alone in the loop's head)
+cat > "$work/rotuse.il" <<'EOF'
+export function w $find(l %r, l %t, w %on) {
+@start
+	jnz %on, @init, @none
+@init
+	%p0 =l loadl %r
+	jmp @head
+@head
+	%p =l phi @init %p0, @next %q
+	%c =w cnel %p, 0
+	jnz %c, @body, @no
+@body
+	%k =l add %p, 8
+	%tok =l loadl %k
+	%d =w cnel %tok, %t
+	jmp @both
+@no
+	jmp @both
+@both
+	%b =w phi @body %d, @no 0
+	jnz %b, @next, @end
+@next
+	%q =l loadl %p
+	jmp @head
+@end
+	%e =w cnel %p, 0
+	jnz %e, @found, @none
+@found
+	ret 1
+@none
+	ret 2
+}
+EOF
+cat > "$work/rotuse.c" <<'EOF'
+struct F { struct F *parent; void *token; };
+int find(struct F **, void *, int);
+int main(void) {
+  int k[3];
+  struct F a = {0, &k[0]}, b = {&a, &k[1]}, *r = &b, *e = 0;
+  if (find(&r, &k[0], 1) != 1 || find(&r, &k[1], 1) != 1) return 1;
+  if (find(&r, &k[2], 1) != 2 || find(&e, &k[0], 1) != 2) return 2;
+  return find(&r, &k[0], 0) != 2;
+}
+EOF
+if "$cg" -o "$work/rotuse.s" "$work/rotuse.il" && cc -o "$work/rotuse" "$work/rotuse.c" "$work/rotuse.s" && "$work/rotuse"; then
+  echo "ok a loop's test that is read behind it"
+else echo "FAIL a loop's test that is read behind it"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
