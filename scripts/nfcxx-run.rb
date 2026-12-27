@@ -144,8 +144,8 @@ def parse_plan(text)
 end
 
 def expand(field, root, tmp)
-  # the placeholder may follow an -I or a --NAME= option (-I ROOT/lib, --gen_c_file_name=TMP/out.c), as the bash expands it
-  head = field[/\A(-I|--[A-Za-z][\w-]*=)?/].to_s
+  # the placeholder may follow an -I, a -B or a --NAME= option (-I ROOT/lib, --gen_c_file_name=TMP/out.c), as the bash expands it
+  head = field[/\A(-[IB]|--[A-Za-z][\w-]*=)?/].to_s
   rest = field[head.size..]
   { "ROOT" => root, "TMP" => tmp }.each do |name, dir|
     return head + dir if rest == name

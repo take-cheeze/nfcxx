@@ -5580,7 +5580,7 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
-  /* PACKED_STRUCT: super in a packed class's own array, view, array_from, from_bytes or to_bytes */
+  /* PACKED_STRUCT: super in a packed class's own array, shared, view, array_from, from_bytes, to_bytes or atomic operation */
   if (kw == 0 && pk_super_name(self, name, argc)) {
     super_builtin_name = name;
     return -1;
@@ -8744,6 +8744,17 @@ typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 
  * read does not allocate). A NoMemoryError gives gc_busy back (flt_seen_abort). */
 static int gc_busy;
 static int flt_seen_busy;
+/* dst = the Integer member of the kind whose bytes are the low ones of w */
+static void pk_int_put(MV *dst, int kind, uint64_t w) {
+  switch (kind) {
+    case MRBBC_PK_I8: rc_fput(dst, int_value((int8_t)w)); break;
+    case MRBBC_PK_I16: rc_fput(dst, int_value((int16_t)w)); break;
+    case MRBBC_PK_I32: rc_fput(dst, int_value((int32_t)w)); break;
+    case MRBBC_PK_I64: rc_fput(dst, int_value((int64_t)w)); break;
+    case MRBBC_PK_U64: int_of_u64(dst, w); break;
+    default: rc_fput(dst, int_value((int64_t)w));
+  }
+}
 static void pk_get(MV *dst, const MV *self, const PkField *f) {
   const unsigned char *p = pk_data(obj_of(self)) + f->off;
   uint64_t w = 0;
@@ -8754,23 +8765,19 @@ static void pk_get(MV *dst, const MV *self, const PkField *f) {
   flt_seen_busy = gc_busy;
   gc_busy = 1;
   switch (f->kind) {
-    case MRBBC_PK_U8: case MRBBC_PK_U16: case MRBBC_PK_U32: rc_fput(dst, int_value((int64_t)w)); break;
-    case MRBBC_PK_I8: rc_fput(dst, int_value((int8_t)w)); break;
-    case MRBBC_PK_I16: rc_fput(dst, int_value((int16_t)w)); break;
-    case MRBBC_PK_I32: rc_fput(dst, int_value((int32_t)w)); break;
-    case MRBBC_PK_I64: rc_fput(dst, int_value((int64_t)w)); break;
-    case MRBBC_PK_U64: int_of_u64(dst, w); break;
     case MRBBC_PK_F32: {
       float x;
       memcpy(&x, p, sizeof x);
       mv_fstore(dst, flt_value((double)x));
       break;
     }
-    default: {
+    case MRBBC_PK_F64: {
       double x;
       memcpy(&x, p, sizeof x);
       mv_fstore(dst, flt_value(x));
+      break;
     }
+    default: pk_int_put(dst, f->kind, w);
   }
   gc_busy = flt_seen_busy;
   flt_seen_busy = -1;
@@ -8803,9 +8810,33 @@ static void pk_arr_set(const MV *recv, const MV *idx, const MV *v);
 static void pk_arr_to_a(MV *dst, const MV *recv);
 static int pk_named_call(MV *ret, MV *argv, const MV *blk, long argc, const char *name);
 static void pk_arr_each(MV *dst, const MV *recv, const MV *blk, int with_index);
+static void pk_range_fail(const PkField *f, int64_t i) __attribute__((noreturn));
+static void pk_range_fail(const PkField *f, int64_t i) {
+  char what[60];
+  snprintf(what, sizeof what, "%lld is out of range", (long long)i);
+  pk_bad("RangeError", what, f);
+}
+/* (of a u64, the largest that is a small enough Integer to be no Bignum) */
+static const int64_t pk_lo[] = {0, INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN};
+static const int64_t pk_hi[] = {UINT8_MAX, INT8_MAX, UINT16_MAX, INT16_MAX, UINT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX};
+/* the word of val for the Integer member f, checked as pk_set says */
+static uint64_t pk_int_word(const PkField *f, const MV *val) {
+  const int tag = tag_of(val);
+  uint64_t w = 0;
+  if (tag == MRBBC_INT) {
+    const int64_t i = int_of(val);
+    if (i < pk_lo[f->kind] || i > pk_hi[f->kind]) pk_range_fail(f, i);
+    w = (uint64_t)i;
+  } else if (tag == MRBBC_BIG) {
+    if (f->kind != MRBBC_PK_U64 || !pk_u64_of_big(val, &w)) pk_bad("RangeError", "bignum is out of range", f);
+  } else {
+    char what[60];
+    snprintf(what, sizeof what, "%.40s is not an Integer", tag == MRBBC_NIL ? "nil" : type_text(val));
+    pk_bad("TypeError", what, f);
+  }
+  return w;
+}
 static void pk_set(const MV *self, const PkField *f, const MV *val) {
-  static const int64_t lo[] = {0, INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN};
-  static const int64_t hi[] = {UINT8_MAX, INT8_MAX, UINT16_MAX, INT16_MAX, UINT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX};
   const int tag = tag_of(val);
   uint64_t w;
   check_mutable(self); /* (a frozen object raises before the value is looked at) */
@@ -8820,21 +8851,7 @@ static void pk_set(const MV *self, const PkField *f, const MV *val) {
     }
     return;
   }
-  if (tag == MRBBC_INT) {
-    const int64_t i = int_of(val);
-    if (i < lo[f->kind] || i > hi[f->kind]) {
-      char what[60];
-      snprintf(what, sizeof what, "%lld is out of range", (long long)i);
-      pk_bad("RangeError", what, f);
-    }
-    w = (uint64_t)i;
-  } else if (tag == MRBBC_BIG) {
-    if (f->kind != MRBBC_PK_U64 || !pk_u64_of_big(val, &w)) pk_bad("RangeError", "bignum is out of range", f);
-  } else {
-    char what[60];
-    snprintf(what, sizeof what, "%.40s is not an Integer", tag == MRBBC_NIL ? "nil" : type_text(val));
-    pk_bad("TypeError", what, f);
-  }
+  w = pk_int_word(f, val);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
   w <<= 8 * (8 - pk_bytes[f->kind]);
 #endif
@@ -14268,9 +14285,46 @@ void mrbbc_packed_view(MV *dst, MV *argv, long argc) {
   set_obj(dst, MRBBC_OBJ, pk_view_new(cls_of(&argv[0]), &argv[1], (unsigned char *)str_of(&argv[1])->p + off, 1));
 }
 
-/* dst = a new packed array of n records of the class c (rooted by the caller): the bytes at str's from off, or zeroes without
- * str (rooted by the caller too). The buffer is a String of the array's own. */
-static void pk_arr_new(MV *dst, MClass *c, int64_t n, const MV *str, int64_t off) {
+#if (defined(__unix__) || defined(__APPLE__)) && defined(__GNUC__)
+#define PK_SHARED_ON 1
+#else
+#define PK_SHARED_ON 0
+#endif
+#if PK_SHARED_ON
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+/* The buffer of Klass.shared: memory that a process has in common with the children it forks. The owner of the bytes is a
+ * foreign object, which no program can reach, whose release unmaps them in the process that collects it. */
+typedef struct PkShared { void *p; size_t n; } PkShared;
+static const char pk_shared_domain;
+static void pk_shared_release(void *data) {
+  PkShared *m = data;
+  munmap(m->p, m->n);
+  free(m);
+}
+static unsigned char *pk_shared_new(MV *dst, size_t n) {
+  PkShared *m = malloc(sizeof *m);
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  m->n = n > 0 ? n : 1;
+  m->p = mmap(NULL, m->n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (m->p == MAP_FAILED) { /* (the collector does not count a mapping: one that nothing uses may be in the way) */
+    gc_collect();
+    m->p = mmap(NULL, m->n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  }
+  if (m->p == MAP_FAILED) {
+    free(m);
+    mrbbc_raise("NoMemoryError", "failed to map shared memory");
+  }
+  mrbbc_foreign_new(dst, &pk_shared_domain, m, pk_shared_release);
+  return m->p;
+}
+#endif
+
+/* dst = a new packed array of n records of the class c (rooted by the caller): the bytes at src (of an object the caller has
+ * rooted), or zeroes without src. The buffer is a String of the array's own, or for shared a mapping (pk_shared_new). */
+static void pk_arr_new(MV *dst, MClass *c, int64_t n, const void *src, int shared) {
   const int64_t size = (int64_t)cls_xr(c)->pk->size;
   MV buf, out;
   MObj *o;
@@ -14292,24 +14346,37 @@ static void pk_arr_new(MV *dst, MClass *c, int64_t n, const MV *str, int64_t off
   pk_ref(o)->elem = c;
   out = ptr_value(MRBBC_OBJ, o);
   mark = gc_protect(&out);
+#if PK_SHARED_ON
+  if (shared) {
+    pk_ref(o)->p = pk_shared_new(pk_owner(o), (size_t)(n * size));
+    gc_unprotect(mark);
+    pk_ref(o)->n = (long)n;
+    *dst = out;
+    return;
+  }
+#endif
+  (void)shared;
   buf = ptr_value(MRBBC_STR, new_str_storage((long)(n * size)));
   gc_unprotect(mark);
   str_of(&buf)->enc = MRBBC_ENC_BINARY;
-  if (str != NULL) memcpy(str_of(&buf)->p, str_of(str)->p + off, (size_t)(n * size));
+  if (src != NULL) memcpy(str_of(&buf)->p, src, (size_t)(n * size));
   else memset(str_of(&buf)->p, 0, (size_t)(n * size));
   rc_push_item(pk_owner(o), buf);
   pk_ref(o)->p = (unsigned char *)str_of(&buf)->p;
   pk_ref(o)->n = (long)n;
   *dst = out;
 }
-void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n) {
+static void pk_arr_zeroed(MV *dst, const MV *cls, const MV *n, const char *name, int shared) {
   MV out;
-  if (tag_of(cls) != MRBBC_CLS || !cls_of(cls)->is_packed) mrbbc_no_method(cls, "array");
-  if (tag_of(n) != MRBBC_INT) mrbbc_raise("TypeError", "array of a count that is not an Integer");
+  if (tag_of(cls) != MRBBC_CLS || !cls_of(cls)->is_packed) mrbbc_no_method(cls, name);
+  if (tag_of(n) != MRBBC_INT) pk_msg("TypeError", name, "of a count that is not an Integer");
   if (int_of(n) < 0) mrbbc_raise("ArgumentError", "negative array size");
-  pk_arr_new(&out, cls_of(cls), int_of(n), NULL, 0);
+  if (shared && !PK_SHARED_ON) mrbbc_raise("NotImplementedError", "shared memory is not on this host");
+  pk_arr_new(&out, cls_of(cls), int_of(n), NULL, shared);
   rc_fput(dst, out);
 }
+void mrbbc_packed_array(MV *dst, const MV *cls, const MV *n) { pk_arr_zeroed(dst, cls, n, "array", 0); }
+void mrbbc_packed_shared(MV *dst, const MV *cls, const MV *n) { pk_arr_zeroed(dst, cls, n, "shared", 1); }
 void mrbbc_packed_array_from(MV *dst, MV *argv, long argc) {
   const int64_t off = pk_bytes_arg(argv, argc, "array_from", 0);
   const int64_t max = ((int64_t)str_of(&argv[1])->len - off) / (int64_t)cls_xr(cls_of(&argv[0]))->pk->size;
@@ -14326,12 +14393,12 @@ void mrbbc_packed_array_from(MV *dst, MV *argv, long argc) {
       mrbbc_raise("ArgumentError", persist_name(msg));
     }
   }
-  pk_arr_new(&out, cls_of(&argv[0]), n, &argv[1], off);
+  pk_arr_new(&out, cls_of(&argv[0]), n, str_of(&argv[1])->p + off, 0);
   rc_fput(dst, out);
 }
 static void pk_arr_copy(MV *dst, const MV *recv) {
   const PkRef *a = pk_ref(obj_of(recv));
-  pk_arr_new(dst, a->elem, a->n, pk_owner(obj_of(recv)), 0);
+  pk_arr_new(dst, a->elem, a->n, a->p, 0); /* (of a shared one too: a copy of this process's own) */
 }
 
 /* the index idx of the packed array a, or -1 when it is out of range */
@@ -14404,6 +14471,131 @@ static void pk_arr_each(MV *dst, const MV *recv, const MV *blk, int with_index) 
   }
   rc_fput(dst, r[0]);
   mrbbc_gc_leave(&frame);
+}
+
+/* PACKED_ATOMIC: a record's Integer member read, written, added to or exchanged in one step. In shared memory (Klass.shared)
+ * that is one step for every process: the bytes are at their type's alignment there (a mapping starts a page, the layout is
+ * C's). Any other bytes are this process's own, and its threads take turns only where the program waits, so a plain access is
+ * one step for them, wherever the bytes lie (a view's need no alignment). */
+enum { PK_LOAD, PK_STORE, PK_CAS };
+static uint64_t pk_word(const PkField *f, const void *p) { /* (as pk_int_put takes it) */
+  uint64_t w = 0;
+  memcpy(&w, p, pk_bytes[f->kind]);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w >>= 8 * (8 - pk_bytes[f->kind]);
+#endif
+  return w;
+}
+#if PK_SHARED_ON
+#define PK_ATOMIC(T) \
+  { \
+    T old = (T)*seen; \
+    if (op == PK_LOAD) *seen = __atomic_load_n((const T *)(const void *)p, __ATOMIC_SEQ_CST); \
+    else if (op == PK_STORE) __atomic_store_n((T *)(void *)p, (T)w, __ATOMIC_SEQ_CST); \
+    else if (!__atomic_compare_exchange_n((T *)(void *)p, &old, (T)w, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { \
+      *seen = old; \
+      return 0; \
+    } \
+    return 1; \
+  }
+#endif
+/* *seen = the member's word; the member = w; or the member = w if it is *seen, else 0 and *seen = what it is */
+static int pk_atomic(const MObj *o, const PkField *f, int op, uint64_t *seen, uint64_t w) {
+  unsigned char *p = pk_data(o) + f->off;
+#if PK_SHARED_ON
+  if (o->pk_ref && tag_of(pk_owner(o)) != MRBBC_STR) {
+    switch (pk_bytes[f->kind]) {
+      case 1: PK_ATOMIC(uint8_t)
+      case 2: PK_ATOMIC(uint16_t)
+      case 4: PK_ATOMIC(uint32_t)
+      default:
+#if defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && __GCC_ATOMIC_LLONG_LOCK_FREE == 2
+        PK_ATOMIC(uint64_t)
+#else
+        mrbbc_raise("NotImplementedError", "atomic operations on 8 bytes are not on this host");
+#endif
+    }
+  }
+#endif
+  {
+    const uint64_t old = pk_word(f, p);
+    const unsigned bits = 8u * pk_bytes[f->kind];
+    if (op == PK_CAS && ((old ^ *seen) << (64 - bits)) != 0) {
+      *seen = old;
+      return 0;
+    }
+    if (op == PK_LOAD) *seen = old;
+    else {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+      w <<= 64 - bits;
+#endif
+      memcpy(p, &w, pk_bytes[f->kind]);
+    }
+  }
+  return 1;
+}
+/* The Integer member key names of recv, a packed instance: else NoMethodError for the call name (or its method_missing),
+ * NameError as recv[key] raises, TypeError for a Float member */
+static const PkField *pk_atomic_field(const MV *recv, const MV *key, const char *name) {
+  const PkField *f;
+  if (!pk_obj(recv)) mrbbc_no_method(recv, name);
+  f = pk_named(obj_of(recv)->cls, struct_member_key(recv, key));
+  if (f->kind >= MRBBC_PK_F32) pk_bad("TypeError", "no atomic operation", f);
+  return f;
+}
+void mrbbc_packed_atomic_get(MV *dst, const MV *recv, const MV *key) {
+  const PkField *f = pk_atomic_field(recv, key, "atomic_get");
+  uint64_t w = 0;
+  pk_atomic(obj_of(recv), f, PK_LOAD, &w, 0);
+  pk_int_put(dst, f->kind, w);
+}
+void mrbbc_packed_atomic_set(MV *dst, const MV *recv, const MV *key, const MV *val) {
+  const PkField *f = pk_atomic_field(recv, key, "atomic_set");
+  uint64_t w = 0;
+  check_mutable(recv);
+  w = pk_int_word(f, val);
+  pk_atomic(obj_of(recv), f, PK_STORE, &w, w);
+  if (dst != val) rc_fput(dst, *val);
+}
+/* dst = the member before n was added to it; RangeError, and the member as it is, when the sum is out of the type's range */
+void mrbbc_packed_fetch_add(MV *dst, const MV *recv, const MV *key, const MV *n) {
+  const PkField *f = pk_atomic_field(recv, key, "fetch_add");
+  uint64_t old = 0;
+  int64_t d;
+  check_mutable(recv);
+  if (tag_of(n) == MRBBC_BIG) pk_bad("RangeError", "bignum is out of range", f);
+  if (tag_of(n) != MRBBC_INT) (void)pk_int_word(f, n); /* (raises) */
+  d = int_of(n);
+  pk_atomic(obj_of(recv), f, PK_LOAD, &old, 0);
+  for (;;) {
+    uint64_t sum;
+    if (f->kind == MRBBC_PK_U64) {
+      sum = old + (uint64_t)d;
+      if (d >= 0 ? sum < old : sum > old) {
+        if (d >= 0) pk_bad("RangeError", "bignum is out of range", f);
+        pk_range_fail(f, (int64_t)sum);
+      }
+    } else {
+      const unsigned shift = 64 - 8u * pk_bytes[f->kind];
+      const int64_t was = f->kind & 1 ? (int64_t)(old << shift) >> shift : (int64_t)old;
+      int64_t to;
+      if (d >= 0 ? was > INT64_MAX - d : was < INT64_MIN - d) pk_bad("RangeError", "bignum is out of range", f);
+      to = was + d;
+      if (to < pk_lo[f->kind] || to > pk_hi[f->kind]) pk_range_fail(f, to);
+      sum = (uint64_t)to;
+    }
+    if (pk_atomic(obj_of(recv), f, PK_CAS, &old, sum)) break;
+  }
+  pk_int_put(dst, f->kind, old);
+}
+/* dst = whether the member was old, and then it is val now */
+void mrbbc_packed_compare_and_set(MV *dst, const MV *recv, const MV *key, const MV *old, const MV *val) {
+  const PkField *f = pk_atomic_field(recv, key, "compare_and_set");
+  uint64_t seen, w;
+  check_mutable(recv);
+  seen = pk_int_word(f, old);
+  w = pk_int_word(f, val);
+  rc_fput(dst, bool_value(pk_atomic(obj_of(recv), f, PK_CAS, &seen, w)));
 }
 
 void mrbbc_packed_from(MV *dst, MV *argv, long argc) {
@@ -18255,6 +18447,56 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
   return 1;
 }
 
+/* Array#sort's order (sort_by_order): whether b goes before a, that is a > b */
+static int sort_before(MV *two, const MV *b, const MV *a) {
+  const int ta = tag_of(a), tb = tag_of(b);
+  int gt = 0, c;
+  if (ta == MRBBC_INT && tb == MRBBC_INT) return int_of(a) > int_of(b);
+  if ((ta == MRBBC_INT || ta == MRBBC_FLT) && (tb == MRBBC_INT || tb == MRBBC_FLT))
+    return (ta == MRBBC_INT ? (double)int_of(a) : flt_of(a)) > (tb == MRBBC_INT ? (double)int_of(b) : flt_of(b));
+  if (ta == MRBBC_STR && tb == MRBBC_STR) {
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    c = memcmp(sa->p, sb->p, (size_t)(sa->len < sb->len ? sa->len : sb->len));
+    return c > 0 || (c == 0 && sa->len > sb->len);
+  }
+  if (ta == MRBBC_SYM && tb == MRBBC_SYM) return strcmp(sym_of(a), sym_of(b)) > 0; /* Symbol#<=>: their names, bytewise */
+  if (ta == MRBBC_TIME && tb == MRBBC_TIME) return time_key_cmp(a, b) > 0;
+  if (unwind_pending) return 0; /* (a <=> of the program left: no more of its code runs) */
+  rc_fput(&two[0], *a); /* (a <=> of the program may allocate) */
+  rc_fput(&two[1], *b);
+  if (ta == MRBBC_ARY && tb == MRBBC_ARY) {
+    c = ary_spaceship(&two[0], &two[1]);
+    if (c == 2 && !mrbbc_unwinding()) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
+    return c == 1;
+  }
+  c = sort_obj_gt(&two[0], &two[1], &gt);
+  if (c == 0) cmp_fail(&two[0], &two[1]);
+  return c == 1 && gt;
+}
+typedef int (*SortBefore)(MV *two, const MV *a, const MV *b);
+static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n, SortBefore before);
+/* The items of ary, which the caller keeps, in their order */
+static void sort_items(MV *ary) {
+  const long n = ary_of(ary)->len;
+  MV roots[4];
+  MrbbcGCFrame frame;
+  int *idx;
+  long i;
+  if (n < 2) return;
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_fput(&roots[0], *ary);
+  idx = malloc((size_t)n * 2 * sizeof *idx);
+  if (idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  sort_by_order(&roots[0], &roots[1], idx, idx + n, n, sort_before);
+  if (!mrbbc_unwinding()) {
+    rc_fput(&roots[3], new_ary_value(n));
+    for (i = 0; i < n; i++) mrbbc_ary_push(&roots[3], &ary_of(&roots[0])->items[idx[i]]);
+    for (i = 0; i < n; i++) rc_set_item(&ary_of(ary)->items[i], ary_of(&roots[3])->items[i]);
+  }
+  free(idx);
+  mrbbc_gc_leave(&frame);
+}
+
 static void send0_more(MV *dst, const MV *recv, int m);
 /* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. lit: a literal's, whose
  * item is the receiver of <=> (CRuby's opt_newarray_send), as the value so far is otherwise. Only a <=> of objects
@@ -19277,9 +19519,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_SORT: {
       /* Array#sort without a block: Integers and Floats compare as numbers, Strings bytewise, Arrays element by element
        * (<=>); any other pair (or a mix of a String with a number) is an ArgumentError, as CRuby's comparison failure. A
-       * stable insertion sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
+       * stable merge sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
       MV out, src;
-      long i, j;
+      long i;
       int mark, omark;
       if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method("sort", recv);
       src = enum_elements(recv, "sort");
@@ -19289,46 +19531,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_HASH) out = src;
       else for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
       omark = gc_protect(&out); /* a program's <=> may allocate */
-      for (i = 1; i < ary_of(&out)->len; i++) {
-        MV key = ary_of(&out)->items[i];
-        j = i;
-        while (j > 0) {
-          MV prev = ary_of(&out)->items[j - 1];
-          int gt;
-          if ((tag_of(&prev) == MRBBC_INT || tag_of(&prev) == MRBBC_FLT) && (tag_of(&key) == MRBBC_INT || tag_of(&key) == MRBBC_FLT)) {
-            double pa = tag_of(&prev) == MRBBC_INT ? (double)int_of(&prev) : flt_of(&prev);
-            double pb = tag_of(&key) == MRBBC_INT ? (double)int_of(&key) : flt_of(&key);
-            gt = pa > pb;
-          } else if (tag_of(&prev) == MRBBC_STR && tag_of(&key) == MRBBC_STR) {
-            const MStr *sa = str_of(&prev), *sb = str_of(&key);
-            long common = sa->len < sb->len ? sa->len : sb->len;
-            int c = memcmp(sa->p, sb->p, (size_t)common);
-            gt = c > 0 || (c == 0 && sa->len > sb->len);
-          } else if (tag_of(&prev) == MRBBC_ARY && tag_of(&key) == MRBBC_ARY) {
-            int c = ary_spaceship(&prev, &key);
-            if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
-            gt = c > 0;
-          } else if (tag_of(&prev) == MRBBC_SYM && tag_of(&key) == MRBBC_SYM) {
-            gt = strcmp(sym_of(&prev), sym_of(&key)) > 0;  /* Symbol#<=>: their names, bytewise */
-          } else if (tag_of(&prev) == MRBBC_TIME && tag_of(&key) == MRBBC_TIME) {
-            gt = time_key_cmp(&prev, &key) > 0;
-          } else {
-            int oc = sort_obj_gt(&prev, &key, &gt);
-            if (oc == 2) { gc_unprotect(omark); r = nil_value(); goto sort_done; }
-            if (oc == 0) {
-              cmp_fail(&prev, &key);
-              gt = 0;
-            }
-          }
-          if (!gt) break;
-          rc_set_item(&ary_of(&out)->items[j], ary_of(&out)->items[j - 1]);
-          j--;
-        }
-        rc_set_item(&ary_of(&out)->items[j], key);
-      }
+      sort_items(&out);
       gc_unprotect(omark);
       r = out;
-    sort_done:
+      if (mrbbc_unwinding()) r = nil_value();
       break;
     }
     case MRBBC_M_KEYS:
@@ -25146,10 +25352,14 @@ static int time_named_call(MV *ret, MV *argv, long argc, long kw, const char *na
 
 /* PACKED_STRUCT: a method of a packed class, instance or array that no other table names, called by a name known at run time */
 static int pk_super_name(const MV *self, const char *name, long argc) {
-  if (pk_obj(self)) return argc == 0 && strcmp(name, "to_bytes") == 0;
+  if (pk_obj(self)) {
+    return (argc == 0 && strcmp(name, "to_bytes") == 0) || (argc == 1 && strcmp(name, "atomic_get") == 0) ||
+           (argc == 2 && (strcmp(name, "atomic_set") == 0 || strcmp(name, "fetch_add") == 0)) ||
+           (argc == 3 && strcmp(name, "compare_and_set") == 0);
+  }
   if (tag_of(self) != MRBBC_CLS || !cls_of(self)->is_packed || argc < 1) return 0;
   return (argc <= 2 && (strcmp(name, "from_bytes") == 0 || strcmp(name, "view") == 0)) ||
-         (argc == 1 && strcmp(name, "array") == 0) || (argc <= 3 && strcmp(name, "array_from") == 0);
+         (argc == 1 && (strcmp(name, "array") == 0 || strcmp(name, "shared") == 0)) || (argc <= 3 && strcmp(name, "array_from") == 0);
 }
 static int pk_named_call(MV *ret, MV *argv, const MV *blk, long argc, const char *name) {
   if (blk != NULL && tag_of(blk) != MRBBC_NIL) {
@@ -25162,6 +25372,11 @@ static int pk_named_call(MV *ret, MV *argv, const MV *blk, long argc, const char
   else if (strcmp(name, "from_bytes") == 0) mrbbc_packed_from(ret, argv, argc);
   else if (strcmp(name, "view") == 0) mrbbc_packed_view(ret, argv, argc);
   else if (strcmp(name, "array") == 0) mrbbc_packed_array(ret, &argv[0], &argv[1]);
+  else if (strcmp(name, "shared") == 0) mrbbc_packed_shared(ret, &argv[0], &argv[1]);
+  else if (strcmp(name, "atomic_get") == 0) mrbbc_packed_atomic_get(ret, &argv[0], &argv[1]);
+  else if (strcmp(name, "atomic_set") == 0) mrbbc_packed_atomic_set(ret, &argv[0], &argv[1], &argv[2]);
+  else if (strcmp(name, "fetch_add") == 0) mrbbc_packed_fetch_add(ret, &argv[0], &argv[1], &argv[2]);
+  else if (strcmp(name, "compare_and_set") == 0) mrbbc_packed_compare_and_set(ret, &argv[0], &argv[1], &argv[2], &argv[3]);
   else mrbbc_packed_array_from(ret, argv, argc);
   return 1;
 }
@@ -27319,9 +27534,18 @@ static int has_class_mm(const MV *recv) {
 }
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) __attribute__((noinline));
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
-  const char *name = sym_of(sym);
+  /* The last builtin without arguments that a Symbol was found to be for a plain value of a core class (rows.map(&:first)):
+   * a method the program defines later ends the epoch. */
+  static struct { MV sym; unsigned long epoch; int tag, method; } kept = {{0}, 0, -1, -1};
+  const char *name;
   int id, method = -1;
   if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
+  if (argc == 1 && kept.epoch == meth_epoch && plain_core_tag(&argv[1]) == kept.tag && same_value(&kept.sym, sym)) {
+    method = kept.method;
+    mrbbc_send0(ret, &argv[1], method);
+    return;
+  }
+  name = sym_of(sym);
 #if !MRBBC_NO_SYMTAB
   if (sym_static_p(sym_index(sym)) && sym_index(sym) >= SYM_STATIC_BASE + symtab_n) {
     find_sym_override = sym_index(sym);
@@ -27421,6 +27645,12 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     }
     if (method < 0 && name != NULL && (!builtin_name(name) || core_lacks_method(CORE_LISTS_CUT, &argv[1], name))) no_method(name, &argv[1]);
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
+    if (plain_core_tag(&argv[1]) >= 0) {
+      kept.sym = *sym;
+      kept.tag = plain_core_tag(&argv[1]);
+      kept.method = method;
+      kept.epoch = meth_epoch;
+    }
     mrbbc_send0(ret, &argv[1], method);
   }
 }
@@ -30996,6 +31226,13 @@ RT_SHARED void int_of_u64(MV *dst, uint64_t w) {
   bn_free(&big);
 }
 
+/* The low 64 bits of a Bignum's two's complement (Array#pack) */
+RT_SHARED uint64_t big_low_bits(const MV *v) {
+  const MBig *big = (const MBig *)ptr_of(v);
+  const uint64_t w = big->d[0] | (uint64_t)(big->n > 1 ? big->d[1] : 0) << 32;
+  return big->neg ? 0 - w : w;
+}
+
 /* exc 0 (Integer(s, exception: false)): an invalid String is nil, not an ArgumentError; a bad radix still raises */
 RT_SHARED void kernel_integer_str(MV *dst, const MV *str, long base, int exc) {
   const MStr *s = str_of(str);
@@ -32995,7 +33232,7 @@ static int key_before(MV *two, const MV *a, const MV *b) {
 /* idx[0, n]: the indices of keys in the order of the keys, equal ones as they were (a merge sort: runs of 8 by insertion, then
  * merged in tmp, where two that are in order already stay). A key that cannot be compared leaves by longjmp or an unwind; the
  * order is then of no use to the caller. */
-static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
+static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n, SortBefore before) {
   const long run = 8;
   long lo, i, j, w;
 #define SORT_KEY(k) (&ary_of(keys)->items[k])
@@ -33004,7 +33241,7 @@ static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
     const long end = n - lo < run ? n : lo + run;
     for (i = lo + 1; i < end; i++) {
       const int cur = idx[i];
-      for (j = i; j > lo && key_before(two, SORT_KEY(cur), SORT_KEY(idx[j - 1])); j--) idx[j] = idx[j - 1];
+      for (j = i; j > lo && before(two, SORT_KEY(cur), SORT_KEY(idx[j - 1])); j--) idx[j] = idx[j - 1];
       idx[j] = cur;
     }
   }
@@ -33012,9 +33249,9 @@ static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
     for (lo = 0; n - lo > w; lo += 2 * w) {
       const long mid = lo + w, end = n - lo < 2 * w ? n : lo + 2 * w;
       long a = 0, b = mid, k = lo;
-      if (!key_before(two, SORT_KEY(idx[mid]), SORT_KEY(idx[mid - 1]))) continue;
+      if (!before(two, SORT_KEY(idx[mid]), SORT_KEY(idx[mid - 1]))) continue;
       memcpy(tmp, idx + lo, (size_t)w * sizeof *tmp);
-      while (a < w && b < end) idx[k++] = key_before(two, SORT_KEY(idx[b]), SORT_KEY(tmp[a])) ? idx[b++] : tmp[a++];
+      while (a < w && b < end) idx[k++] = before(two, SORT_KEY(idx[b]), SORT_KEY(tmp[a])) ? idx[b++] : tmp[a++];
       while (a < w) idx[k++] = tmp[a++];
     }
   }
@@ -33054,7 +33291,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   }
   idx = malloc((size_t)(n > 0 ? n : 1) * 2 * sizeof *idx);
   if (!idx) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  sort_by_order(&roots[2], &roots[6], idx, idx + n, n);
+  sort_by_order(&roots[2], &roots[6], idx, idx + n, n, key_before);
   rc_fput(&roots[3], new_ary_value(0));
   for (i = 0; i < n; i++) {
     rc_fput(&roots[8], ary_of(&roots[0])->items[idx[i]]);
@@ -34996,12 +35233,32 @@ static void host_put_bytes(int fd, const char *p, long len) {
 /* The rest of fd as a String in dst. size is the file's size when known (else -1): the bytes are then read straight into a
  * String of that size, so a whole-file read holds one copy of the file rather than a doubling buffer and a String made from
  * it (a small heap's largest blocks); bytes past it, a file that grew, take the buffered path. */
+#if defined(MRBBC_MAP_READS) && defined(__linux__)
+/* -DMRBBC_MAP_READS=1, for a program whose large input files do not change while it runs (a linker): the String of a whole
+ * file of 1 MiB or more is the file mapped into memory, which is neither copied nor unmapped before the end. The bytes of the
+ * last page after the file are 0, the NUL that a String has; a file that ends with its page is read as any other. */
+static int host_map(MV *dst, int fd, long long size) {
+  void *m;
+  if (size < 1048576 || size > (long long)(UINT32_MAX - sizeof(MStr) - 1) || size % sysconf(_SC_PAGESIZE) == 0) return 0;
+  m = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+  if (m == MAP_FAILED) return 0;
+  rc_fput(dst, new_str_static_value((const char *)m, (long)size));
+  return 1;
+}
+#endif
 static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   Buf b = BUF_INIT;
   char chunk[HOST_READ_CHUNK];
   long n = 0, got = 0;
   int closed = 0;
   MStr *s = NULL;
+#if defined(MRBBC_MAP_READS) && defined(__linux__)
+  if (owned && host_map(dst, fd, size)) {
+    closed = mrbbc_uv_close(fd);
+    if (closed < 0) host_error(closed);
+    return;
+  }
+#endif
   if (size > 0 && size <= (long long)(UINT32_MAX - sizeof(MStr) - 1) && (unsigned long long)size <= (unsigned long long)LONG_MAX) {
     s = new_str_storage((long)size);  /* (exactly the file's bytes and the NUL) */
     s->len = 0;
@@ -35030,6 +35287,13 @@ static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   buf_release(&b);
 }
 static void host_read(MV *dst, int fd, int owned) { host_read_sized(dst, fd, owned, -1); }
+/* The file at path, open at its start on fd, which is closed */
+static void host_read_whole(MV *dst, int fd, const char *path) {
+  long long size = -1;
+  int kind = 0;
+  if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
+  host_read_sized(dst, fd, 1, size);
+}
 
 /* owned 1: the descriptor is closed after the write; 2: it is an IO's (a pipe's, say), whose reader may be gone (Errno::EPIPE) */
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
@@ -35235,11 +35499,13 @@ static void fd_io_new(MV *dst, const char *cls, int fd, int access) {
 
 /* An IO's bytes read ahead by gets, eof? and getbyte: the String file_buf past file_skip. fd_fill reads more (0: the end). */
 static void fd_take(MV *dst, const MV *io, long n);
-static int fd_fill(const MV *io, int fd) {
+static int fd_fill_most(const MV *io, int fd, long most);
+static int fd_fill(const MV *io, int fd) { return fd_fill_most(io, fd, HOST_READ_CHUNK); }
+static int fd_fill_most(const MV *io, int fd, long most) {
   char chunk[HOST_READ_CHUNK];
   MV roots[2];
   MrbbcGCFrame frame;
-  long got = mrbbc_uv_read(fd, chunk, (unsigned int)sizeof chunk);
+  long got = mrbbc_uv_read(fd, chunk, (unsigned int)(most < (long)sizeof chunk ? most : (long)sizeof chunk));
   if (got < 0) host_error((int)got);
   if (got == 0) return 0;
   mrbbc_gc_enter(&frame, roots, 2);
@@ -35480,7 +35746,9 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     int64_t want = host_int_arg(&argv[1]);
     if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
     if (want < 0) mrbbc_raise("ArgumentError", "negative length given");
-    if (want > 0 && ahead == 0 && !fd_fill(&argv[0], fd)) mrbbc_raise("EOFError", "end of file reached");
+    /* (no more than was asked for: the rest of a pipe can be another process's to read) */
+    if (want > 0 && ahead == 0 && !fd_fill_most(&argv[0], fd, want < HOST_READ_CHUNK ? (long)want : HOST_READ_CHUNK))
+      mrbbc_raise("EOFError", "end of file reached");
     fd_ahead(&argv[0], &ahead);
     fd_take(dst, &argv[0], want < ahead ? (long)want : ahead);
     str_of(dst)->enc = MRBBC_ENC_BINARY;
@@ -35601,13 +35869,10 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
   {
-    long long size = -1;
-    int kind = 0;
-    if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
     mrbbc_gc_enter(&frame, roots, 6);
     rc_fput(&roots[0], args[0]);
     rc_fput(&roots[1], *blk);
-    host_read_sized(&roots[2], fd, 1, size);
+    host_read_whole(&roots[2], fd, path);
     if (bom && str_of(&roots[2])->len >= 3 && memcmp(str_of(&roots[2])->p, "\xef\xbb\xbf", 3) == 0)
       rc_fput(&roots[2], new_str_value(str_of(&roots[2])->p + 3, str_of(&roots[2])->len - 3));
   }
@@ -37600,11 +37865,15 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
     if (is_file && (strcmp(name, "read") == 0 || strcmp(name, "binread") == 0) && argc == 1) {
       fd = mrbbc_uv_open(path, 0);
       if (fd < 0) host_open_error(fd, path);
-      host_read(dst, fd, 1);
+      host_read_whole(dst, fd, path);
       if (bin) str_of(dst)->enc = MRBBC_ENC_BINARY; /* binread's String is ASCII-8BIT */
-    } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) && argc == 2) {
+    } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) &&
+               (argc == 2 || argc == 3)) {
+      /* a third argument is where to write: the file is not truncated then */
+      const int at_given = argc == 3 && tag_of(&args[2]) != MRBBC_NIL;
+      const long long at = at_given ? (long long)host_int_arg(&args[2]) : 0;
       rc_fput(&roots[2], to_s_string(&roots[2])); /* (before the destination is opened, which truncates it) */
-      fd = mrbbc_uv_open(path, 1);
+      fd = at_given ? mrbbc_uv_open_at(path, at) : mrbbc_uv_open(path, 1);
       if (fd < 0) host_open_error(fd, path);
       host_write(dst, fd, &roots[2], 1);
     } else if (argc == 1 && strcmp(cls, "IO") != 0 && (strcmp(name, "exist?") == 0 ||
@@ -40440,7 +40709,7 @@ static void traverse(const void *p) {
         if (o->cls == pkarr_cls && pk_ref(o)->elem != NULL) {
           mark_obj(pk_ref(o)->elem);
 #if !MRBBC_GC_MMTK
-          pk_live += (size_t)pk_ref(o)->n * cls_xr(pk_ref(o)->elem)->pk->size;
+          if (tag_of(pk_owner(o)) == MRBBC_STR) pk_live += (size_t)pk_ref(o)->n * cls_xr(pk_ref(o)->elem)->pk->size;
 #endif
         }
       }
@@ -49536,6 +49805,72 @@ static void str_replace_bytes(const MV *recv, long at, long count, const MV *val
   mrbbc_str_resize(&roots[0], total);
   memcpy(str_of(&roots[0])->p, out->p, (size_t)total);
   mrbbc_gc_leave(&frame);
+}
+
+/* String#bytesplice(start, length, replacement): the String itself (CRuby's; the forms with a Range or a part of the replacement are not lowered) */
+static int splice_inside_char(const MStr *s, long at) {
+  return s->enc == MRBBC_ENC_UTF8 && at > 0 && at < s->len && ((unsigned char)s->p[at] & 0xC0) == 0x80;
+}
+void mrbbc_str_bytesplice(MV *dst, const MV *recv, const MV *at, const MV *count, const MV *value) {
+  long long i, n;
+  const MStr *s, *v;
+  char msg[96];
+  if (tag_of(recv) != MRBBC_STR) no_method("bytesplice", recv);
+  value = conv_arg(value, MRBBC_STR);
+  i = str_to_index(at);
+  n = str_to_index(count);
+  s = str_of(recv);
+  v = str_of(value);
+  if (n < 0) {
+    snprintf(msg, sizeof msg, "negative length %lld", n);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (i < -(long long)s->len || i > s->len) {
+    snprintf(msg, sizeof msg, "index %lld out of string", i);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (i < 0) i += s->len;
+  if (n > s->len - i) n = s->len - i;
+  if (splice_inside_char(s, (long)i) || splice_inside_char(s, (long)(i + n))) {
+    snprintf(msg, sizeof msg, "offset %lld does not land on character boundary", splice_inside_char(s, (long)i) ? i : i + n);
+    mrbbc_raise("IndexError", msg);
+  }
+  if (s->enc != v->enc && !str_ascii_only(v)) mrbbc_raise("NotImplementedError", "bytesplice of a String with another encoding is not lowered yet");
+  if (v->len - n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
+  check_mutable(recv);
+  {
+    MV self = *recv;
+    str_replace_bytes(recv, (long)i, (long)n, value);
+    rc_fput(dst, self);
+  }
+}
+/* WORD_STORE: a[0].bytesplice(a[1], a[2], [a[3]].pack(...)) for a little-endian Integer of size bytes (V, L<, l<, Q<, q<),
+ * with neither the Array nor the String made. 1 when it was done: a[0] is a binary String that owns its bytes, the Integers
+ * are not Bignums and the place is all inside it. Any other case, and every error, is the calls'. */
+int mrbbc_str_store(const MV *a, int size) {
+  MStr *s;
+  unsigned char *p;
+  int64_t at;
+  uint64_t v;
+  if (!is_str(a) || tag_of(a + 1) != MRBBC_INT || tag_of(a + 2) != MRBBC_INT || tag_of(a + 3) != MRBBC_INT) return 0;
+  s = str_of(a);
+  if (HDR(s)->frozen || HDR(s)->stack || str_borrowed(s) || s->sub || s->enc != MRBBC_ENC_BINARY || int_of(a + 2) != size) return 0;
+  at = int_of(a + 1);
+  if (at < 0 || at > (int64_t)s->len - size) return 0;
+  v = (uint64_t)int_of(a + 3);
+  p = (unsigned char *)s->p + at;
+  s->ascii_len = 0;
+  p[0] = (unsigned char)v;
+  p[1] = (unsigned char)(v >> 8);
+  p[2] = (unsigned char)(v >> 16);
+  p[3] = (unsigned char)(v >> 24);
+  if (size == 8) {
+    p[4] = (unsigned char)(v >> 32);
+    p[5] = (unsigned char)(v >> 40);
+    p[6] = (unsigned char)(v >> 48);
+    p[7] = (unsigned char)(v >> 56);
+  }
+  return 1;
 }
 
 /* String#[]=(start, length, replacement), in characters */
