@@ -2969,6 +2969,10 @@ static bool rotate_ivsr(Fn &f, const Options &opt) {
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins hc = f.blk[h].ins[(size_t)hcmp_idx];
+    // The test goes with the header, so its value must have no user but the header's jump (a branch after the loop that
+    // tests the same is this value too, after gvn).
+    count_uses(f);
+    if (f.tmp[hc.to].nuse != 1) continue;
     int32_t s1 = f.blk[h].s1, s2 = f.blk[h].s2;
     if (s1 < 0 || s2 < 0 || s1 == s2 || s1 == h || s2 == h) continue;
     bool s1_in = dom(s1, latch), s2_in = dom(s2, latch);

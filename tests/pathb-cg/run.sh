@@ -433,6 +433,39 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# loop rotation (rotate_ivsr, opt.cpp) takes the header's test away: not when that value is used after the loop too
+cat > "$work/rotuse.il" <<'EOF'
+export function l $rot_reuse(l %p, l %end) {
+@start
+	jmp @head
+@head
+	%q =l phi @start %p, @body %q1
+	%s =l phi @start 0, @body %s1
+	%c =w cnel %q, %end
+	jnz %c, @body, @exit
+@body
+	%v =l loadl %q
+	%s1 =l add %s, %v
+	%q1 =l add %q, 8
+	jmp @head
+@exit
+	%w =l extuw %c
+	%w1 =l mul %w, 1000
+	%r =l add %s, %w1
+	ret %r
+}
+EOF
+cat > "$work/rotuse.c" <<'EOF'
+long rot_reuse(long *, long *);
+int main(void) {
+  long a[5] = {1, 2, 3, 4, 5};
+  return rot_reuse(a, a + 5) != 15 || rot_reuse(a, a) != 0;
+}
+EOF
+if "$cg" -o "$work/rotuse.s" "$work/rotuse.il" && cc -o "$work/rotuse" "$work/rotuse.c" "$work/rotuse.s" && timeout 10 "$work/rotuse"; then
+  echo "ok rotation keeps a test that is used again"
+else echo "FAIL rotation keeps a test that is used again"; fail=1; fi
+
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
 for k in $(seq 0 15); do
   echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
