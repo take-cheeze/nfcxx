@@ -1816,6 +1816,10 @@ module Nfld
             type = info & 0xffffffff
             sym = obj.symbol(info >> 32)
             gone = false
+            if type == 4 && sym.plt >= 0 # (one more call of a library's function)
+              i += 3
+              next
+            end
             if type > 8 || (@pic && type == 1) || sym.type == STT_IFUNC || sym.kind < WEAK || (@shared && !sym.name.nil?)
               gone = scan_one(obj, s, rels[i - 1], type, sym, rels[i + 1])
             end

@@ -47,6 +47,17 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
 
+## One object of several: `-r`
+
+`PartialLinker` reads the inputs as a program's (archive members too), then puts sections of the same name, type, flags and entry size one
+after the other and keeps the relocations, with the symbols' new numbers. COMDAT groups stay groups with their sections apart, commons stay
+commons, and strings are not merged, which the last link does. GNU ld, gold, lld and nfld link the result.
+
+- An undefined thread-local symbol keeps its type: GNU ld refuses to match one without it.
+- gcc names some groups with a local symbol in the group's own section; that symbol is written again so.
+- `-s` drops debug information as `-S` does; the symbols stay. `.note.gnu.property` is dropped. An error: `--gc-sections`, `-Map`,
+  `-shared`.
+
 ## Dynamic linking
 
 - `-lNAME` finds `libNAME.so` before `libNAME.a`, but for `-Bstatic`; `--as-needed`, `--push-state`; `-soname`, `-rpath`,
@@ -62,7 +73,7 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 
 ## What it does not do
 
-An error: `-r`, linker scripts, other machines, debug sections compressed with zstd, LTO objects, relocations of read-only sections
+An error: linker scripts, other machines, debug sections compressed with zstd, LTO objects, relocations of read-only sections
 (`-z notext`), objects of more than 65279 sections.
 
 Accepted and ignored: `-O1` and up, `--compress-debug-sections` (the output is larger), `--icf=safe`. Equal constants (`.rodata.cst16`) and
@@ -104,12 +115,19 @@ place of the file (`File.binwrite` with an offset). The first process writes the
 - An output with less than 8 MB of work is written by one process, as a fork costs about half a millisecond.
 - `--threads=N`, `--thread-count=N` and `--no-threads` set the number; it is that of the processors the process may use, 16 at most.
 
-What is left for one process is about 45 ms on the large program: 20 ms to read the inputs and resolve symbols, 16 ms to scan the
-relocations of the code and data for what they need (GOT and PLT entries).
+What is left for one process is about 42 ms on the large program: 20 ms to read the inputs and resolve symbols, 12 ms to scan the
+relocations of the code and data for what they need (GOT and PLT entries), 5 ms to merge strings. Splitting these between processes would
+gain little: three forks cost 4 ms, and what a process finds (names, symbols) has to come back through a pipe and be put in the
+one symbol table, which is most of the work. That needs threads that share memory.
 
-## Next
-
-`-r`, reading the inputs by several processes.
+## Tests
 
 `tests/nfld/run.sh` (with `options.sh`, the options above, beside it) links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.
+
+`tests/nfld/programs.sh` links programs that others wrote, by the native build when it is fresh: the code generator `tools/pathb-cg` (600 KB
+of C++, whose output for its own tests must be that of the system-linked one, and whose functions and lines `addr2line` must find), Lua
+with a C module, from an archive and from a shared library, and programs with sanitizers, coverage and `-pg`.
+
+The `nfld` job of `.github/workflows/ci.yml` runs both on Ubuntu 24.04 with the native build and on 22.04 in Ruby, when the linker, its
+tests, mrbbc or its runtime changes. There `NFLD_REQUIRE_NATIVE=1` and `NFLD_REQUIRE_TOOLS` turn what is missing into a failure.
