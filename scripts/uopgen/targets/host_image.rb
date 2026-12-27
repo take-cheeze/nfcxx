@@ -1510,6 +1510,7 @@ module UopGen
         return if gathers.all? { |_, _, reads| reads.empty? }
 
         places, got, values, names = [], {}, [], []
+        @words = true # (the loops made here are to be vector loops)
         gathers.each do |e, i, reads|
           @kept, keeps, mine = {}.compare_by_identity, [], {}.compare_by_identity
           @got = mine
@@ -1538,6 +1539,7 @@ module UopGen
           values << [i, own]
           @got = nil
         end
+        @words = false
         args, place = yield("k", "at + k")
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
@@ -1593,6 +1595,25 @@ module UopGen
         @c << "}"
       end
 
+      # [a, d, f] where e is (a * 65536 + d * f) >> 32 with f of 16 bits: a product of 64 bits, which a vector has no word for,
+      # and which is (a + (d >> 16) * f + ((d & 65535) * f >> 16)) >> 16 in 32 bits where the ranges leave no carry out
+      def words(e)
+        return unless e.op == :shr && e.args[1].op == :const && e.args[1].arg == 32 && !HostImage.float?(e)
+
+        sum = e.args[0]
+        return unless sum.op == :add && sum.lo >= -2**46 && sum.hi < 2**46 && sum.args.all? { |x| x.op == :mul }
+
+        whole, part = sum.args
+        whole, part = part, whole unless whole.args.any? { |x| x.op == :const && x.arg == 65536 }
+        a = whole.args.find { |x| !(x.op == :const && x.arg == 65536) }
+        f, d = part.args.partition { |x| x.lo >= 0 && x.hi <= 65535 }
+        d += f.drop(1)
+        return unless a && whole.args.any? { |x| x.op == :const && x.arg == 65536 } && f[0] && d.size == 1
+        return unless a.lo >= -2**30 && a.hi < 2**30 && d[0].lo >= -2**30 && d[0].hi < 2**30
+
+        [a, d[0], f[0]]
+      end
+
       SIGN = { add: "+", sub: "-", mul: "*", and: "&", or: "|", xor: "^", shr: ">>", div: "/" }.freeze
 
       def literal(v, wide = false) = v.is_a?(Float) ? format(wide ? "%a" : "%af", v) : v.abs >= 2**31 ? "#{v}ll" : v.to_s
@@ -1600,6 +1621,11 @@ module UopGen
       # Each operation in the type that holds its operands and its result
       def code(e, loads, coefs)
         return @got[e] if @got&.key?(e)
+        if @words && (w = words(e))
+          a, d, f = w.map { |x| "(int32_t)(#{code(x, loads, coefs)})" }
+          high = "(#{d} >> 16) * #{f} + (int32_t)(((uint32_t)(#{d} & 65535) * (uint32_t)#{f}) >> 16)"
+          return "((#{HostImage.type(e.lo, e.hi)})((#{a} + (#{high})) >> 16))"
+        end
         case e.op
         when :const then return literal(e.arg, e.wide)
         when :keep then return @kept[e]

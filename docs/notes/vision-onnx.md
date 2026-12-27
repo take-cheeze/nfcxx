@@ -147,7 +147,8 @@ plane's two halves, again and again, so no backend has anything new to do. `mask
 Path B.
 
 nfcc has no gathers. For it (`__EDG__`), a row that reads pixels at computed places is made 256 at a time: the places, then what is
-there, then the arithmetic, so that the first and the last are vector loops.
+there, then the arithmetic, so that the first and the last are vector loops. The top half of a 64-bit sum of a
+product by 16 bits, which the bilinear blend of the warps takes, is made there in 32-bit words.
 
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.
