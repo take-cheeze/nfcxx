@@ -341,6 +341,9 @@ def pathb_option(state, arg)
     state.pbf << "--vectorize-assoc"
   elsif arg == "-fno-associative-math"
     nil
+  elsif arg.start_with?("-ffp-contract=")
+    # Path B never makes one instruction of a product and a sum, which every setting allows; gcc still gets it
+    gccplain(state, arg)
   elsif %w[-fmath-errno -fno-math-errno -fno-builtin -fbuiltin].include?(arg) || PathbOptions::NO_BUILTIN.include?(arg) || PathbOptions::VEC_REPORT.key?(arg)
     # sqrt, fmin, fmax, and the report on loops (scripts/pathb-options.rb): the last of each group
     state.pbtune << arg
