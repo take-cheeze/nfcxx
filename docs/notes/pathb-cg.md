@@ -422,7 +422,7 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 | `-fno-builtin`, `-fno-builtin-sqrtf` and so on, `-ffreestanding` | no `-M` (else it is the default) |
 | `-fopt-info-vec`, `-fopt-info-vec-missed`, `-fopt-info-vec-all` | `-R`: the loops that are vectorized, those that are not, both. Functions out of a cache are not listed |
 
-`nfcc` does not define `__AVX2__` for these, `nfcxx` does. A loop that stays scalar for want of an option says so: `root: line 14: loop not vectorized: a call (of sqrt, which may set errno: -fno-math-errno)`.
+A loop that stays scalar for want of an option says so: `root: line 14: loop not vectorized: a call (of sqrt, which may set errno: -fno-math-errno)`.
 
 ## Checks
 

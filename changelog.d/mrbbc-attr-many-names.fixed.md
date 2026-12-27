@@ -1,0 +1,1 @@
+- mrbbc: two `attr_accessor` (or `attr_reader`, `attr_writer`) calls of more than 14 names each in one class body, and the value of such a call, raised a TypeError.

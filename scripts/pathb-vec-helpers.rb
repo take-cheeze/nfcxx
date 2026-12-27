@@ -116,6 +116,9 @@ module PathbVecHelpers
         next unless e.include?(": error: ")
         first ||= e.strip
         m = e.match(/:(\d+):\d+: error: the (.+?) argument must be an? (\d+)-bit immediate/)
+        # (an element's number, as the last argument of __builtin_ia32_vec_ext_v8hi)
+        sel = m.nil? ? e.match(/:(\d+):\d+: error: selector must be an integer constant in the range \[0, (\d+)\]/) : nil
+        m = [nil, sel[1], "last", sel[2].to_i.to_s(2).size] if sel
         next if m.nil?
         h = line_of[m[1].to_i]
         next if h.nil?

@@ -176,7 +176,7 @@ LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target
             "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
-LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
 LTO_OFF = ["--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
@@ -735,6 +735,8 @@ if debug_on == 1
   debug = ["--debug-lines"]
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
 end
+ubsan_on = dump_opts.any? { |x| x.start_with?("--sanitize=") }
+debug += ["--ubsan"] if ubsan_on && emitter == "ssa" && i386 == 0 && csky == 0 # (the other emitter reads the locations)
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
 vec_list = File.join(tmp, "#{n}.vh")
@@ -1059,7 +1061,7 @@ ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
 # process. Not for a unit without an operating system (its checks are trap instructions), not next to the checks that report an
 # error, and not in a Rust build that keeps functions' assembly between builds (its keys do not have the option).
 if nullfaults.nil? && emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" && qbe_target == "amd64_sysv" && i386 == 0 &&
-   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
+   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ubsan_on && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
   ldopt << "--null-faults"
 end
 if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1

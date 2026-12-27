@@ -379,7 +379,7 @@
     (scalar 1856 int (const int 0))
     (scalar 1920 int (const int 0))
     (scalar 1984 int (const int 0))))
-(global "_ZTAXtlA5_KcLc84ELc86ELcn61ELcn123ELc0EEE" (const (array 5 (const char))) 5 1 (weak) (init
+(global "_ZTAXtlA5_KcLS_84ELS_86ELS_195ELS_133EEE" (const (array 5 (const char))) 5 1 (weak) (init
     (scalar 0 char (const char 84))
     (scalar 1 char (const char 86))
     (scalar 2 char (const char -61))
@@ -2429,7 +2429,7 @@
   (slot "tmp.3" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
   (slot "tmp.4" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
   (slot "tmp.5" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
-  (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp" @"_ZTAXtlA5_KcLc84ELc86ELcn61ELcn123ELc0EEE"))
+  (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp" @"_ZTAXtlA5_KcLS_84ELS_86ELS_195ELS_133EEE"))
   (copy 16 $"tmp.1" $"tmp")
   (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp.2" @"const.70"))
   (copy 16 $"tmp.3" $"tmp.2")

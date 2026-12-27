@@ -122,6 +122,7 @@
 # The children also load scripts/nfcxx-iseq-cache.rb first (RUBYOPT -r, as the driver requires it below), so they load the
 # compiled forms of the files they require instead of parsing them again; not for a checkout whose path has a space in it,
 # which RUBYOPT cannot carry.
+# They read text as UTF-8 (NfcxxIseqCacheOpt.encoding), whatever the locale: the IR has the identifiers of the program.
 # -fborrowck / -fno-borrowck: the local borrow checker on each Path B compile (docs/notes/pathb-borrowck.md, pathb-cc.rb).
 # The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for pathb-cc.rb, which checks. The
 # compile cache's key holds both variables and every file of scripts/, the checker's among them, and only a build that succeeds is
@@ -167,7 +168,7 @@ if proof_flag
 end
 require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
-                  "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
+                  "--disable=gems", *NfcxxIseqCacheOpt.encoding(ENV["RUBYOPT"]), *NfcxxIseqCacheOpt::RUBYOPT].join(" ")
 
 require "tempfile"
 require "tmpdir"
