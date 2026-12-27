@@ -3,6 +3,7 @@
 // fits the registers, so the second walk only picks them: with hints, and with parallel moves where an instruction or a block wants others.
 #include <algorithm>
 #include <climits>
+#include <memory>
 
 #include "ir.h"
 
@@ -44,10 +45,18 @@ struct Move {
   uint8_t cls;
 };
 
-struct Alloc_ {
-  MFn &f;
-  const Machine &mc;
-  int32_t nv;
+struct Loop {
+  int press[2] = {0, 0};
+  bool call = false;
+};
+struct Cand {
+  int32_t v, key;
+};
+struct Seg {
+  int32_t a, b;
+};
+
+struct Scratch {
   std::vector<BlkInfo> bi;
   std::vector<char> spilled, cross;
   std::vector<int32_t> slot;            // the frame object of a value
@@ -55,14 +64,143 @@ struct Alloc_ {
   std::vector<MIns> made;
   std::vector<int8_t> reg, hint;
   std::vector<int32_t> hintv;
-  explicit Alloc_(MFn &fn) : f(fn), mc(*fn.mc), nv((int32_t)fn.cls.size()), bi(fn.blk.size()) {
+  std::vector<int32_t> nu;              // the position of the next use, in the block
+  std::vector<int32_t> inr[2];
+  std::vector<char> inW;
+  std::vector<Loop> loops;
+  std::vector<Cand> cand[2];            // (entry's)
+  std::vector<int> seen;
+  std::vector<int32_t> gone;
+  std::vector<char> bytewise;           // mc.byte: the values whose low byte is read or written
+  std::vector<int32_t> dying;
+  std::vector<Move> cmv;                // (constrained's, kept for their memory)
+  std::vector<int32_t> ckeep, cmove;
+  std::vector<std::pair<int32_t, int8_t>> cfix;
+  std::vector<int32_t> after, reload;
+  std::vector<std::pair<int32_t, int8_t>> newreg;
+  std::vector<int> mark;
+  std::vector<char> dead_, hoisted;
+  std::vector<char> isphi;
+
+  // Per-pass scratch vectors
+  std::vector<int32_t> defdepth, usedepth;
+  std::vector<int32_t> live_D, live_touched;
+  std::vector<Live> live_in;
+  std::vector<int32_t> belady_next, belady_dout, belady_U, belady_stamp, belady_fixed, belady_again;
+  std::vector<int32_t> slots_id, slots_vals, slots_last, slots_touched, slots_rep, slots_blocks;
+  std::vector<std::vector<Seg>> slots_seg;
+  std::vector<std::pair<int32_t, std::vector<Seg>>> slots_objs;
+  std::vector<Seg> slots_join;
+  std::vector<int32_t> hints_deep;
+  std::vector<MIns> assign_o;
+  std::vector<int32_t> assign_rest;
+  std::vector<Move> assign_mv;
+  std::vector<std::vector<int32_t>> edges_behind;
+  std::vector<int32_t> edges_ss;
+  std::vector<Move> edges_mv;
+  std::vector<MIns> edges_o;
+};
+
+thread_local std::unique_ptr<Scratch> spare_bundle;
+
+struct BorrowBundle {
+  std::unique_ptr<Scratch> buf;
+  BorrowBundle() : buf(spare_bundle ? std::move(spare_bundle) : std::make_unique<Scratch>()) {}
+  ~BorrowBundle() {
+    if (buf && !spare_bundle) spare_bundle = std::move(buf);
+  }
+  BorrowBundle(const BorrowBundle &) = delete;
+  BorrowBundle &operator=(const BorrowBundle &) = delete;
+  Scratch &operator*() { return *buf; }
+};
+
+struct Alloc_ {
+  MFn &f;
+  const Machine &mc;
+  int32_t nv;
+  Scratch &sc;
+  std::vector<BlkInfo> &bi;
+  std::vector<char> &spilled, &cross;
+  std::vector<int32_t> &slot;           // the frame object of a value
+  std::vector<int32_t> &remat;          // f.made + 1 of the instruction that makes the value anew
+  std::vector<MIns> &made;
+  std::vector<int8_t> &reg, &hint;
+  std::vector<int32_t> &hintv;
+  std::vector<int32_t> &nu;
+  std::vector<int32_t> (&inr)[2];
+  std::vector<char> &inW;
+  std::vector<Loop> &loops;
+  std::vector<Cand> (&cand)[2];
+  std::vector<int> &seen;
+  std::vector<int32_t> &gone;
+  std::vector<char> &bytewise;
+  std::vector<int32_t> &dying;
+  std::vector<Move> &cmv;
+  std::vector<int32_t> &ckeep, &cmove;
+  std::vector<std::pair<int32_t, int8_t>> &cfix;
+  std::vector<int32_t> &after, &reload;
+  std::vector<std::pair<int32_t, int8_t>> &newreg;
+  std::vector<int> &mark;
+  std::vector<char> &dead_, &hoisted;
+  std::vector<char> &isphi;
+
+  explicit Alloc_(MFn &fn, Scratch &sc_)
+      : f(fn),
+        mc(*fn.mc),
+        nv((int32_t)fn.cls.size()),
+        sc(sc_),
+        bi(sc_.bi),
+        spilled(sc_.spilled),
+        cross(sc_.cross),
+        slot(sc_.slot),
+        remat(sc_.remat),
+        made(sc_.made),
+        reg(sc_.reg),
+        hint(sc_.hint),
+        hintv(sc_.hintv),
+        nu(sc_.nu),
+        inr(sc_.inr),
+        inW(sc_.inW),
+        loops(sc_.loops),
+        cand(sc_.cand),
+        seen(sc_.seen),
+        gone(sc_.gone),
+        bytewise(sc_.bytewise),
+        dying(sc_.dying),
+        cmv(sc_.cmv),
+        ckeep(sc_.ckeep),
+        cmove(sc_.cmove),
+        cfix(sc_.cfix),
+        after(sc_.after),
+        reload(sc_.reload),
+        newreg(sc_.newreg),
+        mark(sc_.mark),
+        dead_(sc_.dead_),
+        hoisted(sc_.hoisted),
+        isphi(sc_.isphi) {
+    size_t nblk = fn.blk.size();
+    if (bi.size() < nblk) bi.resize(nblk);
+    for (size_t k = 0; k < nblk; k++) {
+      bi[k].in.clear();
+      bi[k].wentry.clear();
+      bi[k].wexit.clear();
+      bi[k].rentry.clear();
+      bi[k].rexit.clear();
+      bi[k].ev.clear();
+      bi[k].base = 0;
+    }
     spilled.assign(nv, 0);
     cross.assign(nv, 0);
     slot.assign(nv, -1);
     remat.assign(nv, 0);
+    made.clear();
     reg.assign(nv, NoReg);
     hint.assign(nv, NoReg);
     hintv.assign(nv, 0);
+    inr[0].clear();
+    inr[1].clear();
+    gone.clear();
+    newreg.clear();
   }
 
   // fn(value, register it has to be in or NoReg, 1: a, 2: b, 0: another)
@@ -86,8 +224,11 @@ struct Alloc_ {
 
   void liveness() {
     size_t n = f.blk.size();
-    std::vector<int32_t> D(nv, Inf), touched;
-    std::vector<Live> in;
+    std::vector<int32_t> &D = sc.live_D, &touched = sc.live_touched;
+    std::vector<Live> &in = sc.live_in;
+    D.assign(nv, Inf);
+    touched.clear();
+    in.clear();
     auto low = [&](int32_t v, int32_t d) {
       if (D[v] == Inf) touched.push_back(v);
       if (d < D[v]) D[v] = d;
@@ -152,10 +293,6 @@ struct Alloc_ {
 
   // ---- what is in registers
 
-  std::vector<int32_t> nu;              // the position of the next use, in the block
-  std::vector<int32_t> inr[2];
-  std::vector<char> inW;
-
   void spill(int32_t v) { spilled[v] = 1; }
   void drop(int32_t v) {
     auto &w = inr[kind(f.cls[v])];
@@ -168,16 +305,6 @@ struct Alloc_ {
     inr[kind(f.cls[v])].push_back(v);
     inW[v] = 1;
   }
-
-  struct Loop {
-    int press[2] = {0, 0};
-    bool call = false;
-  };
-  std::vector<Loop> loops;
-  struct Cand {
-    int32_t v, key;
-  };
-  std::vector<Cand> cand[2];   // (entry's)
 
   // (a call keeps the registers of its kind that are saved: 8 bytes of them)
   bool kept(int32_t v) const { return f.cls[v] < X && (mc.saved & mc.regs[kind(f.cls[v])]); }
@@ -265,7 +392,6 @@ struct Alloc_ {
     for (const Live &l : bi[k].in)
       if (!inW[l.v]) spill(l.v);
   }
-  std::vector<int> seen;
 
   void pressure() {
     loops.assign(f.blk.size(), {});
@@ -315,8 +441,13 @@ struct Alloc_ {
     inW.assign(nv, 0);
     seen.assign(nv, 0);
     pressure();
-    std::vector<int32_t> next, dout;
-    std::vector<int32_t> U, stamp(nv, -1), fixed(nv, -1);
+    std::vector<int32_t> &next = sc.belady_next, &dout = sc.belady_dout;
+    std::vector<int32_t> &U = sc.belady_U, &stamp = sc.belady_stamp, &fixed = sc.belady_fixed;
+    next.clear();
+    dout.clear();
+    U.clear();
+    stamp.assign(nv, -1);
+    fixed.assign(nv, -1);
     int32_t clock = 0;
     for (int32_t k = 0; k < (int32_t)f.blk.size(); k++) {
       MBlk &b = f.blk[k];
@@ -447,7 +578,8 @@ struct Alloc_ {
         if (x.op == MCall) {
           // mips: an address in the frame, or a small number, is one instruction wherever it is made: it takes no register over
           // the call (which would be one that the function has to save), and is made again behind it
-          std::vector<int32_t> again;
+          std::vector<int32_t> &again = sc.belady_again;
+          again.clear();
           for (auto &w : inr)
             for (int32_t v : w) {
               const MIns *m = remat[v] ? &made[remat[v] - 1] : nullptr;
@@ -496,7 +628,6 @@ struct Alloc_ {
         for (int32_t v : bi[k].wexit) inW[v] = 0;
       });
   }
-  std::vector<int32_t> gone;
   static bool soon(const MBlk &b, int32_t i, int32_t next) {
     if (next >= (int32_t)b.ins.size()) return false;
     for (int32_t k = i + 1; k < next; k++)
@@ -514,9 +645,6 @@ struct Alloc_ {
 
   // ---- the slots
 
-  struct Seg {
-    int32_t a, b;
-  };
   static bool meet(const std::vector<Seg> &x, const std::vector<Seg> &y) {
     size_t i = 0, j = 0;
     while (i < x.size() && j < y.size()) {
@@ -526,27 +654,33 @@ struct Alloc_ {
     }
     return false;
   }
-  static void join(std::vector<Seg> &x, const std::vector<Seg> &y) {
-    std::vector<Seg> r(x.size() + y.size());
+  void join(std::vector<Seg> &x, const std::vector<Seg> &y) {
+    std::vector<Seg> &r = sc.slots_join;
+    r.resize(x.size() + y.size());
     std::merge(x.begin(), x.end(), y.begin(), y.end(), r.begin(), [](const Seg &p, const Seg &q) { return p.a < q.a; });
     size_t n = 0;
     for (const Seg &s : r)
       if (n && r[n - 1].b >= s.a) r[n - 1].b = std::max(r[n - 1].b, s.b);
       else r[n++] = s;
-    r.resize(n);
-    x = std::move(r);
+    x.assign(r.begin(), r.begin() + n);
   }
 
   void slots() {
-    std::vector<int32_t> id(nv, -1), vals;
+    std::vector<int32_t> &id = sc.slots_id, &vals = sc.slots_vals;
+    id.assign(nv, -1);
+    vals.clear();
     for (int32_t v = 1; v < nv; v++)
       if (spilled[v] && !remat[v] && slot[v] < 0) {
         id[v] = (int32_t)vals.size();
         vals.push_back(v);
       }
     if (vals.empty()) return;
-    std::vector<std::vector<Seg>> seg(vals.size());
-    std::vector<int32_t> last(nv, -1), touched;
+    std::vector<std::vector<Seg>> &seg = sc.slots_seg;
+    if (seg.size() < vals.size()) seg.resize(vals.size());
+    for (size_t i = 0; i < vals.size(); i++) seg[i].clear();
+    std::vector<int32_t> &last = sc.slots_last, &touched = sc.slots_touched;
+    last.assign(nv, -1);
+    touched.clear();
     for (size_t k = 0; k < f.blk.size(); k++) {
       const MBlk &b = f.blk[k];
       int32_t base = bi[k].base, e = base + (int32_t)b.ins.size() + 2;
@@ -578,13 +712,15 @@ struct Alloc_ {
       touched.clear();
     }
     // the arguments of a phi in its own slot, where they do not meet
-    std::vector<int32_t> rep(vals.size());
+    std::vector<int32_t> &rep = sc.slots_rep;
+    rep.resize(vals.size());
     for (size_t i = 0; i < rep.size(); i++) rep[i] = (int32_t)i;
     auto find = [&](int32_t i) {
       while (rep[i] != i) i = rep[i] = rep[rep[i]];
       return i;
     };
-    std::vector<int32_t> blocks(f.blk.size());
+    std::vector<int32_t> &blocks = sc.slots_blocks;
+    blocks.resize(f.blk.size());
     for (size_t i = 0; i < blocks.size(); i++) blocks[i] = (int32_t)i;
     std::stable_sort(blocks.begin(), blocks.end(), [&](int32_t a, int32_t b) { return f.blk[a].depth > f.blk[b].depth; });
     for (int32_t k : blocks)
@@ -599,17 +735,23 @@ struct Alloc_ {
           rep[y] = x;
         }
       }
-    std::vector<std::pair<int32_t, std::vector<Seg>>> objs;
+    std::vector<std::pair<int32_t, std::vector<Seg>>> &objs = sc.slots_objs;
+    size_t nobjs = 0;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
       uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
-      size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
-      for (o = from; o < objs.size(); o++)
+      size_t from = nobjs > 64 ? nobjs - 64 : 0;
+      for (o = from; o < nobjs; o++)
         if (!f.twice && f.objs[objs[o].first].size == size && !meet(objs[o].second, seg[i])) break;
-      if (o == objs.size()) {
+      if (o == nobjs) {
         f.objs.push_back({size, std::min(size, 16u)});   // (as the frame is: 32 bytes are read and written unaligned)
-        objs.push_back({(int32_t)f.objs.size() - 1, {}});
+        if (nobjs == objs.size()) objs.push_back({(int32_t)f.objs.size() - 1, {}});
+        else {
+          objs[nobjs].first = (int32_t)f.objs.size() - 1;
+          objs[nobjs].second.clear();
+        }
+        nobjs++;
       }
       join(objs[o].second, seg[i]);
       slot[vals[i]] = objs[o].first;
@@ -624,7 +766,8 @@ struct Alloc_ {
   int32_t at[64];
 
   void hints() {
-    std::vector<int32_t> deep(hintv.size(), -1);
+    std::vector<int32_t> &deep = sc.hints_deep;
+    deep.assign(hintv.size(), -1);
     for (size_t k = f.blk.size(); k-- > 0;)   // the phi of the deepest loop
       succs(f.blk[k], [&](int32_t s) {
         size_t pi = predix(f.blk[s], (int32_t)k);
@@ -651,7 +794,6 @@ struct Alloc_ {
             if (a.v && hint[a.v] != NoReg) hint[p.d] = hint[a.v];
   }
 
-  std::vector<char> bytewise;   // mc.byte: the values whose low byte is read or written
   void bytewise_values() {
     bytewise.assign(nv, 0);
     if (!mc.byte) return;
@@ -884,11 +1026,7 @@ struct Alloc_ {
     if (d) saved(d);
   }
   bool dead(int32_t v) const { return std::find(dying.begin(), dying.end(), v) != dying.end(); }
-  std::vector<int32_t> dying;
 
-  std::vector<Move> cmv;   // (constrained's, kept for their memory)
-  std::vector<int32_t> ckeep, cmove;
-  std::vector<std::pair<int32_t, int8_t>> cfix;
   void constrained(MIns &x, RegSet F) {
     std::vector<Move> &mv = cmv;
     // what stays or is read in any register: outside of F
@@ -989,8 +1127,6 @@ struct Alloc_ {
     if (d) saved(d);
     if (d2) saved(d2);
   }
-  std::vector<int32_t> after, reload;
-  std::vector<std::pair<int32_t, int8_t>> newreg;
 
   // MFn::webs: a phi and its arguments are live across a call when one of them is, so that all of them ask for a register that a call keeps.
   void webs() {
@@ -1012,9 +1148,9 @@ struct Alloc_ {
     if (f.webs) webs();
     hints();
     bytewise_values();
-    std::vector<MIns> o;
-    std::vector<int32_t> rest;
-    o.reserve(64);
+    std::vector<MIns> &o = sc.assign_o;
+    std::vector<int32_t> &rest = sc.assign_rest;
+    if (o.capacity() < 64) o.reserve(64);
     for (int32_t k = 0; k < (int32_t)f.blk.size(); k++) {
       MBlk &b = f.blk[k];
       BlkInfo &q = bi[k];
@@ -1023,7 +1159,8 @@ struct Alloc_ {
       for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
       busy = 0;
       if (k == 0) {
-        std::vector<Move> mv;
+        std::vector<Move> &mv = sc.assign_mv;
+        mv.clear();
         for (auto &p : f.params) {
           int32_t v = p.first;
           if (spilled[v] && !remat[v]) store(slot[v], p.second, f.cls[v]);
@@ -1113,17 +1250,17 @@ struct Alloc_ {
     for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
     busy = 0;
   }
-  std::vector<int> mark;
-  std::vector<char> dead_, hoisted;
   bool lives(int32_t, int32_t, int32_t v) const { return !dead_[v]; }
 
   // The moves between the blocks.
   void edges() {
     int32_t n = (int32_t)f.blk.size();
-    std::vector<std::vector<int32_t>> behind(n);
-    std::vector<int32_t> ss;
-    std::vector<Move> mv;
-    std::vector<MIns> o;
+    std::vector<std::vector<int32_t>> &behind = sc.edges_behind;
+    if (behind.size() < (size_t)n) behind.resize(n);
+    for (int32_t k = 0; k < n; k++) behind[k].clear();
+    std::vector<int32_t> &ss = sc.edges_ss;
+    std::vector<Move> &mv = sc.edges_mv;
+    std::vector<MIns> &o = sc.edges_o;
     for (int32_t k = 0; k < n; k++) {
       ss.clear();
       succs(f.blk[k], [&](int32_t s) {
@@ -1190,7 +1327,7 @@ struct Alloc_ {
           x.depth = std::min(f.blk[k].depth, t.depth);
           x.cold = t.cold;
           x.loop = f.blk[k].loop == t.loop || t.depth > f.blk[k].depth ? f.blk[k].loop : t.loop;
-          x.ins = std::move(o);
+          x.ins = o;
           int32_t id = (int32_t)f.blk.size();
           f.blk.push_back(std::move(x));
           MBlk &b = f.blk[k];
@@ -1212,7 +1349,6 @@ struct Alloc_ {
         for (int32_t s : behind[k]) f.layout.push_back(s);
       }
   }
-  std::vector<char> isphi;
   MIns constant(const MPhiArg &a, uint8_t k) {
     const Con &c = a.con;
     MIns i;
@@ -1245,7 +1381,9 @@ struct Alloc_ {
     // what is as cheap to make again as to load
     dead_.assign(nv, 1);
     hoisted.assign(nv, 0);
-    std::vector<int32_t> defdepth(nv, -1), usedepth(nv, -1);
+    std::vector<int32_t> &defdepth = sc.defdepth, &usedepth = sc.usedepth;
+    defdepth.assign(nv, -1);
+    usedepth.assign(nv, -1);
     isphi.assign(nv, 0);
     mark.assign(nv, NoReg);
     for (const MBlk &b : f.blk) {
@@ -1290,7 +1428,8 @@ struct Alloc_ {
 }  // namespace
 
 void allocate(MFn &f) {
-  Alloc_ a(f);
+  BorrowBundle bundle;
+  Alloc_ a(f, *bundle);
   a.run();
 }
 
