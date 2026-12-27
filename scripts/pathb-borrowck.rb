@@ -3066,6 +3066,7 @@ class LocalLifetime
     @loans.each_value do |loan|
       raise BadIR, "loan refers to unknown slot #{loan[0]}" unless @slots[loan[0]]
     end
+    drops_of = {} # slot => the obligations in it
     @owned_seen = false # an owned pointer given through a loan the call did not take exists (expire_owned)
     f.drop(4).each do |part|
       next unless bh(part) == 'drop-obligation'
@@ -3088,10 +3089,11 @@ class LocalLifetime
         # A C++ object with a destructor: the whole slot, live from its registration to its destructor call,
         # whatever its bytes hold (see "C++ destructors" in docs/notes/pathb-borrowck.md).
         raise BadIR, 'object drop obligations name a whole local slot' unless off == 0 && part[3].is_a?(IRSym)
-        if @drops.values.any? { |d| d[:root] == root }
+        if drops_of[root]
           raise BorrowRefused, 'overlapping drop obligations require hierarchical cleanup contracts'
         end
         @drops[id] = {root: root, off: 0, width: @slot_info[root][1], type: ty, required: [], object: true}
+        drops_of[root] = [@drops[id]]
         next
       end
       desc = @layouts.lookup(ty)
@@ -3101,11 +3103,12 @@ class LocalLifetime
       width = type_width(ty, root, off)
       check_range(root, off, width)
       required = semantic_bytes(root, off, ty) || (0...width).to_a
-      if @drops.values.any? { |d| d[:root] == root && overlaps(off, width, d[:off], d[:width]) && !variant_alternatives?(variants, d[:variants]) }
+      if (drops_of[root] || NO_LOANS).any? { |d| overlaps(off, width, d[:off], d[:width]) && !variant_alternatives?(variants, d[:variants]) }
         raise BorrowRefused, 'overlapping drop obligations require hierarchical cleanup contracts'
       end
       @drops[id] = {root: root, off: off, width: width, type: ty, required: required, deep: extras.include?('deep')}
       @drops[id][:variants] = variants unless variants.empty?
+      (drops_of[root] ||= []) << @drops[id]
     end
     @regions.each_value do |r|
       next unless r[:mode] == 'consume'
@@ -5638,14 +5641,16 @@ class LocalLifetime
     # the locals in scope (decl ... scope-end) at each throw point and each label: the edge into a handler ends the ones
     # in scope at the throw and not at the handler (the try body's), as the frames model does. Only those edges ask for the
     # scopes, so they are kept for the throw points and the labels of one: a function may have thousands of locals in scope at
-    # each of its thousands of calls. SCOPE is not written to, so the places between two declarations share one list.
+    # each of its thousands of calls. The places between two declarations share one list (LIST, that of SCOPE).
     @eh_state_of = {}
     @eh_scope_of = {}
     @eh_label_scope = {}
     entered = {} # the labels of the handlers
     @eh_pad_handlers.each_value { |to| to.each { |l, _| entered[l] = true } }
     cur = 0
-    scope = []
+    scope = {}
+    mine = true # nothing else has SCOPE: it is written to, not copied
+    list = nil
     walk = lambda do |xs|
       xs.each do |s|
         next unless s.is_a?(Array)
@@ -5653,20 +5658,35 @@ class LocalLifetime
         when 'eh-state'
           cur = s[1].to_s.to_i
         when 'decl'
-          scope += [s[1].name] if !entered.empty? && s[1].is_a?(IRSym) && s[1].sig == '$' && !scope.include?(s[1].name)
+          if !entered.empty? && s[1].is_a?(IRSym) && s[1].sig == '$' && !scope.key?(s[1].name)
+            scope = scope.dup unless mine
+            mine = true
+            list = nil
+            scope[s[1].name] = true
+          end
         when 'scope-end'
-          scope -= [s[1].name] if s[1].is_a?(IRSym) && scope.include?(s[1].name)
+          if s[1].is_a?(IRSym) && scope.key?(s[1].name)
+            scope = scope.dup unless mine
+            mine = true
+            list = nil
+            scope.delete(s[1].name)
+          end
         when 'label'
-          @eh_label_scope[bname(s[1])] = scope if entered.key?(bname(s[1]))
+          @eh_label_scope[bname(s[1])] = (list ||= scope.keys) if entered.key?(bname(s[1]))
         else
           @eh_state_of[s.object_id] = cur
           to = @eh_pad_handlers[cur]
-          @eh_scope_of[s.object_id] = scope if to && !to.empty? && throw_point?(s)
+          @eh_scope_of[s.object_id] = (list ||= scope.keys) if to && !to.empty? && throw_point?(s)
           next if LEAF_STATEMENTS.key?(bh(s))
           # a nested statement's locals end with it, and the ends on its exit paths (before a return) are not this path's
           saved = scope
+          saved_mine = mine
+          saved_list = list
+          mine = false
           walk.call(s.drop(1))
           scope = saved
+          mine = saved_mine
+          list = saved_list
         end
       end
     end
@@ -5712,14 +5732,17 @@ class LocalLifetime
 
   def eh_tables_edges
     return unless @eh_pad_handlers
+    made = {} # state => the identity of the list of the locals in scope => the edges
     @eh_pending.each do |id, st, x|
-      (@eh_pad_handlers[st] || []).each do |l, slots|
+      scope = @eh_scope_of[x] || NO_LOANS
+      edges = (made[st] ||= {})[scope.object_id] ||= (@eh_pad_handlers[st] || []).map do |l, slots|
         raise BadIR, "unknown label #{l}" unless @labels.key?(l)
-        ended = slots + ((@eh_scope_of[x] || []) - (@eh_label_scope[l] || [])).reject { |n| slots.include?(n) }
+        ended = slots + (scope - (@eh_label_scope[l] || [])).reject { |n| slots.include?(n) }
         # (a temporary that the cleanups destroyed and whose storage the handler still has: only its object ended)
         kept = slots.select { |n| @temps[n] && (@eh_label_scope[l] || []).include?(n) }
-        (@exc[id] ||= []) << [@labels[l], nil, ended, kept]
+        [@labels[l], nil, ended, kept]
       end
+      (@exc[id] ||= []).concat(edges) unless edges.empty?
     end
   end
 
