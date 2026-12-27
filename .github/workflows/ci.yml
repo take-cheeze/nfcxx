@@ -564,6 +564,7 @@ jobs:
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-cg.rb"
             - "tools/pathb-cg/**"
+            - "tools/qbe-as/**"
             - "tests/pathb-cg/cases/**"
             - "tests/realworld/lua_test.lua"
             - "tools/mrbbc/**"
