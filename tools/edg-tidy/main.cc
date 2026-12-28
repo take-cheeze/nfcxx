@@ -540,6 +540,9 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
     for (const char *later : {"2a", "20", "2b", "23", "2c", "26"}) {
       if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2020;
     }
+    for (const char *later : {"2b", "23", "2c", "26"}) {
+      if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2023;
+    }
   }
   EdgRawToken *tokens = nullptr;
   size_t tok_count = 0;
