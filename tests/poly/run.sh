@@ -163,7 +163,7 @@ for be in $backends; do
     [ -z "${POLY_OUT:-}" ] || { mkdir -p "$POLY_OUT" && cp "$tmp/$t-$be" "$POLY_OUT/$t-$be"; }
     # (a failure until the job has written its result: a job that is killed must not go unnoticed)
     echo "the job ended without a result" > "$tmp/run-$t.out"; echo 1 > "$tmp/run-$t.rc"
-    (if out=$("$tmp/$t-$be" tests/poly/sql 2>&1); then printf '%s\n' "$out" > "$tmp/run-$t.out"; echo 0 > "$tmp/run-$t.rc"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
+    (rc=0; out=$("$tmp/$t-$be" tests/poly/sql 2>&1) || rc=$?; printf '%s\n' "$out" > "$tmp/run-$t.out"; echo "$rc" > "$tmp/run-$t.rc") &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
@@ -172,7 +172,11 @@ for be in $backends; do
     if [ "$(cat "$tmp/run-$t.rc")" = 0 ]; then
       echo "ok   $be poly/$t [${built[*]}]: $(tail -1 "$tmp/run-$t.out")"
     else
-      echo "FAIL $be poly/$t [${built[*]}]"; head -60 "$tmp/run-$t.out"; fail=1
+      # A test's section lines ("-- ...") alone can be more than the log shows: the failed checks and the messages of a crash are
+      # the other lines, and the last lines say how far the program came. Above 128, the status is 128 + the signal.
+      echo "FAIL $be poly/$t [${built[*]}] (exit status $(cat "$tmp/run-$t.rc"))"; fail=1
+      grep -v '^-- ' "$tmp/run-$t.out" | head -60
+      echo "     last lines:"; tail -20 "$tmp/run-$t.out"
     fi
   done
 done
