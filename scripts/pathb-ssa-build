@@ -287,7 +287,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|rv32|rv32i|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--obj] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--math=lib|noerrno] [--vec-report=optimized|missed|all] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -1175,7 +1175,7 @@ def assemble(il)
   [$function_sections ? with_table_sections(asm) : asm, nil]
 end
 
-DIRECT_OBJ_TARGETS = %w[amd64_sysv i386 i386_regparm3 arm64 rv64].freeze
+DIRECT_OBJ_TARGETS = %w[amd64_sysv i386 i386_regparm3 arm64 rv64 rv32 rv32i rv32f rv32d].freeze
 
 def direct_obj_ineligible(no_fp, target)
   return "custom code generator" if $qbe_path || !ENV["NFCXX_QBE"].to_s.empty?
@@ -1360,7 +1360,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--pic" then pic = true
   when "--no-pie" then no_pie = true   # -fno-PIE: a function address is the symbol, not a cell
   when "--trap-checks" then trap_checks = true   # a failed check is the trap instruction, not a call of abort (no libc)
-  when /\A--target=(i386|i386_regparm3|rv32|rv32i|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
+  when /\A--target=(i386|i386_regparm3|rv32|rv32i|rv32f|rv32d|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
   when "--target=amd64_win" then $target_win = true
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
@@ -1405,7 +1405,7 @@ $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
 csky = $target32 == "csky" || $target32 == "csky_fpu"
 mips = $target32 == "mips_psp"
-rv32 = $target32 == "rv32" || $target32 == "rv32i"
+rv32 = %w[rv32 rv32i rv32f rv32d].include?($target32)
 $uchar = csky || rv32
 $word_structs = csky || mips || rv32
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: --target=amd64_win or PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
@@ -1591,7 +1591,7 @@ else
   x87_asm = x87_thunks_asm(x87_forms, il)
 end
 if $ilp32 && (!x87_asm.empty? || il.include?("$__nfcxx_x87") || il.include?("__nfcxx_ldr_"))
-  warn "pathb-ssa-build: refused: #{File.basename(file)}: long double is not supported on the 32-bit targets"
+  warn "pathb-ssa-build: refused: #{File.basename(file)}: this use of long double is not supported on the 32-bit targets"
   return EXIT_PARTIAL
 end
 thunk_refs = il.scan(/\$(__nfcxx_x87\w*)\(/).flatten.uniq
