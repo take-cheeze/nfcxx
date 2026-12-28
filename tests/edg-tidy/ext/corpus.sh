@@ -211,3 +211,80 @@ corpus_expect "corpus redundant function pointer dereference" 'readability-redun
 16:32: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
 EOF
 )"
+
+echo "=== corpus: identifier length ==="
+cat > "$TMP/corpus_idlen.cpp" <<'EOF'
+#include <string>
+#include <vector>
+#include <utility>
+struct P { int a, b; };
+struct S { static int q; static const int cs = 1; int mm; };
+int S::q = 0;
+static int gg = 0;
+int h;
+const int *gp = nullptr;
+namespace ns { int nn; }
+void f(int ab, int n) {
+  static int k = 1;
+  static int trace[64], nt;
+  static const int cst = 2;
+  int aaa = 0, bb = 1;
+  try { } catch (int x) { }
+  try { } catch (double dd) { }
+  try { } catch (const std::string &t) { }
+  try { } catch (int e) { } catch (...) { }
+  auto [x, y] = P{1, 2};
+  auto &&[qq, rr] = P{1, 2};
+  for (auto [u, v] : std::vector<P>{}) {}
+  for (int i = 0, m = 0; i < 1; ++i) {}
+  int arr[2] = {1, 2}; for (int zz : arr) {}
+  if (int w = ab; w) {}
+  if (int *zq = nullptr) {}
+  auto l = [cc = 1](int d) { int yy = 0; return cc + d; };
+  extern int ex;
+  typedef int (*fn)();
+  using T = int;
+}
+struct Q { void m(int a, int b); Q(int c) : d(c) {} int d; };
+void Q::m(int aa, int) {}
+void proto(int pp);
+typedef void (*F)(int zz);
+template <class T> void tf(T tt) { T vv = tt; }
+EOF
+corpus_expect "corpus identifier length" 'readability-identifier-length' "$TMP/corpus_idlen.cpp" "$(cat <<'EOF'
+5:23: warning: variable name 'q' is too short, expected at least 3 characters [readability-identifier-length]
+5:43: warning: variable name 'cs' is too short, expected at least 3 characters [readability-identifier-length]
+6:8: warning: variable name 'q' is too short, expected at least 3 characters [readability-identifier-length]
+7:12: warning: variable name 'gg' is too short, expected at least 3 characters [readability-identifier-length]
+8:5: warning: variable name 'h' is too short, expected at least 3 characters [readability-identifier-length]
+9:12: warning: variable name 'gp' is too short, expected at least 3 characters [readability-identifier-length]
+10:20: warning: variable name 'nn' is too short, expected at least 3 characters [readability-identifier-length]
+11:12: warning: parameter name 'ab' is too short, expected at least 3 characters [readability-identifier-length]
+12:14: warning: variable name 'k' is too short, expected at least 3 characters [readability-identifier-length]
+13:25: warning: variable name 'nt' is too short, expected at least 3 characters [readability-identifier-length]
+15:16: warning: variable name 'bb' is too short, expected at least 3 characters [readability-identifier-length]
+16:22: warning: exception variable name 'x' is too short, expected at least 2 characters [readability-identifier-length]
+18:37: warning: exception variable name 't' is too short, expected at least 2 characters [readability-identifier-length]
+20:9: warning: binding variable name 'x' is too short, expected at least 2 characters [readability-identifier-length]
+20:12: warning: binding variable name 'y' is too short, expected at least 2 characters [readability-identifier-length]
+22:14: warning: binding variable name 'u' is too short, expected at least 2 characters [readability-identifier-length]
+22:17: warning: binding variable name 'v' is too short, expected at least 2 characters [readability-identifier-length]
+23:19: warning: loop variable name 'm' is too short, expected at least 2 characters [readability-identifier-length]
+24:33: warning: variable name 'zz' is too short, expected at least 3 characters [readability-identifier-length]
+25:11: warning: variable name 'w' is too short, expected at least 3 characters [readability-identifier-length]
+26:12: warning: variable name 'zq' is too short, expected at least 3 characters [readability-identifier-length]
+27:8: warning: variable name 'l' is too short, expected at least 3 characters [readability-identifier-length]
+27:13: warning: variable name 'cc' is too short, expected at least 3 characters [readability-identifier-length]
+27:25: warning: parameter name 'd' is too short, expected at least 3 characters [readability-identifier-length]
+27:34: warning: variable name 'yy' is too short, expected at least 3 characters [readability-identifier-length]
+28:14: warning: variable name 'ex' is too short, expected at least 3 characters [readability-identifier-length]
+32:23: warning: parameter name 'a' is too short, expected at least 3 characters [readability-identifier-length]
+32:30: warning: parameter name 'b' is too short, expected at least 3 characters [readability-identifier-length]
+32:40: warning: parameter name 'c' is too short, expected at least 3 characters [readability-identifier-length]
+33:15: warning: parameter name 'aa' is too short, expected at least 3 characters [readability-identifier-length]
+34:16: warning: parameter name 'pp' is too short, expected at least 3 characters [readability-identifier-length]
+35:23: warning: parameter name 'zz' is too short, expected at least 3 characters [readability-identifier-length]
+36:30: warning: parameter name 'tt' is too short, expected at least 3 characters [readability-identifier-length]
+36:38: warning: variable name 'vv' is too short, expected at least 3 characters [readability-identifier-length]
+EOF
+)" -std=c++20

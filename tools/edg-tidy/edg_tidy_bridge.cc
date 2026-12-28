@@ -2503,6 +2503,10 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         if (s->variant.try_block != NULL) {
           tidy_check_stmt(s->variant.try_block->statement);
           for (a_handler_ptr h = s->variant.try_block->handlers; h != NULL; h = h->next) {
+            a_line_number pline = 0;
+            if (h->parameter != NULL && tidy_in_primary(&h->parameter->source_corresp.decl_position, &pline)) {
+              tidy_check_length(&h->parameter->source_corresp, "exception variable");
+            }
             if (h->parameter != NULL && h->parameter->type != NULL) {
               a_type_ptr ht = skip_typerefs(h->parameter->type);
               a_line_number hline = 0;
@@ -2582,7 +2586,13 @@ static bool tidy_unused_local_type(a_type_ptr t) {
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {
   for (a_variable_ptr lv : locals) {
     if (lv == NULL || lv->compiler_generated || lv->is_parameter || lv->is_this_parameter) continue;
-    if (lv->storage_class == sc_extern || lv->storage_class == sc_static) continue;
+    if (lv->storage_class == sc_extern || lv->storage_class == sc_static) {
+      a_line_number line = 0;
+      if (tidy_in_primary(&lv->source_corresp.decl_position, &line)) {
+        tidy_check_length(&lv->source_corresp, "variable");
+      }
+      continue;
+    }
     a_line_number lvline = 0;
     if (!tidy_in_primary(&lv->source_corresp.decl_position, &lvline)) continue;
     uint32_t lvcol = (uint32_t)lv->source_corresp.decl_position.column;

@@ -6109,7 +6109,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
         const bool named = ident(i + 2) && close == i + 3;
         int open = 0;
         for (size_t k = head; k < i; ++k) open += is(k, "(") ? 1 : is(k, ")") ? -1 : 0;
-        if (named && !in_function[i]) length_report(i + 2, open > 0 ? "parameter" : "variable", 3);
+        if (named && !in_function[i] && !is(head, "typedef") && !is(head, "using")) {
+          length_report(i + 2, open > 0 ? "parameter" : "variable", 3);
+        }
         if (close == i + 2 || named) {
           const size_t end = find_matching(toks, close + 1);
           if (end != npos) parameters(close + 1, end);
@@ -6162,7 +6164,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
     }
 
     /* Globals and static data members */
-    if (ident(i) && i > head && declaring && (ident(i - 1) || is(i - 1, "*") || is(i - 1, "&") || is(i - 1, ">")) &&
+    const size_t typed = i >= 3 && is(i - 1, "::") ? i - 3 : i - 1; /* `int S::q = 0;` */
+    if (ident(i) && i > head && typed >= head && declaring &&
+        (ident(typed) || is(typed, "*") || is(typed, "&") || is(typed, ">")) &&
         (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, "{") || is(i + 1, "[") || is(i + 1, ","))) {
       bool is_static = false, other = false;
       int depth = 0;
