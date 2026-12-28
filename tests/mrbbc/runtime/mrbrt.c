@@ -45465,14 +45465,20 @@ void mrbbc_cls_word_init(long *cell, const char *name) {
   }
   *cell = (long)(uintptr_t)cur;
 }
+long mrbbc_guard_off(const char *offs, long idx) {
+  const unsigned char *o = (const unsigned char *)offs + idx * 2;
+  return (long)(o[0] | o[1] << 8);
+}
 int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
   const unsigned char *row = (const unsigned char *)rows;
-  const unsigned char *arm = row + 7;
+  const unsigned esc = row[0] == 0xff;
+  const unsigned count = esc ? row[7] : (row[0] >> 5) + 1;
+  const unsigned char *arm = row + (esc ? 8 : 3);
   const char *cname;
   unsigned i, id;
   if (tag_of(recv) != MRBBC_OBJ) return -1;
   cname = obj_of(recv)->cls->name;
-  for (i = 0; i < row[6]; i++, arm += id & 0x8000 ? 6 : 4) {
+  for (i = 0; i < count; i++, arm += id & 0x8000 ? 6 : 4) {
     id = arm[2] | arm[3] << 8;
     const unsigned cls = arm[0] | arm[1] << 8;
     if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
@@ -45494,17 +45500,18 @@ int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV 
   }
   return -1;
 }
-long mrbbc_guard_meta(const char *rows) {
+long mrbbc_guard_meta(const char *rows, const char *metas) {
   const unsigned char *row = (const unsigned char *)rows;
-  return (long)((uint32_t)row[0] | (uint32_t)row[1] << 8 | (uint32_t)row[2] << 16 | (uint32_t)row[3] << 24);
+  const unsigned char *m = row[0] == 0xff ? row + 1 : (const unsigned char *)metas + (row[0] & 0x1f) * 4;
+  return (long)((uint32_t)m[0] | (uint32_t)m[1] << 8 | (uint32_t)m[2] << 16 | (uint32_t)m[3] << 24);
 }
 int mrbbc_guard_selector(const char *rows) {
   const unsigned char *row = (const unsigned char *)rows;
-  return row[4] | row[5] << 8;
+  const unsigned char *s = row + (row[0] == 0xff ? 5 : 1);
+  return s[0] | s[1] << 8;
 }
 const char *mrbbc_guard_selector_str(const char *rows, const void *names) {
-  const unsigned char *row = (const unsigned char *)rows;
-  return ((const char *const *)names)[row[4] | row[5] << 8];
+  return ((const char *const *)names)[mrbbc_guard_selector(rows)];
 }
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }

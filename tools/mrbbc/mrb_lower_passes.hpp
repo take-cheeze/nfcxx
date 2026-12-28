@@ -7315,9 +7315,11 @@ void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
 }
 
 // RECV_GUARD_TABLE: the call a guarded site makes in place of the shared find-and-call, with its result (meta as
-// mrbbc_find_and_call_nb's). The arms are a row of mrbbc_garms -- meta, the selector (the name's symbol index), a count, then per
-// arm the class name's index (bit 15: a reopened class's) and a method number, or for an accessor 0x8000 | writer << 14 | slot + 1 and its variable's symbol --
-// which mrbbc_guard_run searches, so a site costs one constant.
+// mrbbc_find_and_call_nb's). The arms are a row of mrbbc_garms (indexed by mrbbc_goffs, hot rows first, so frequent sites
+// take 1-byte indices) -- a 3-byte compact header (meta_idx:5 | (count-1):3, selector u16) when meta_idx < 31 and
+// 1 <= count <= 8, or an 8-byte escape header (0xff, meta u32, selector u16, count u8), then per arm the class name's
+// index (bit 15: a reopened class's) and a method number, or for an accessor 0x8000 | writer << 14 | slot + 1 and its
+// variable's symbol -- which mrbbc_guard_run searches, so a site costs one constant.
 std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, const std::string &self, const std::string &dst) {
   auto u16 = [](std::string &out, std::size_t v) {
     out += static_cast<char>(v & 0xff);
@@ -7327,7 +7329,10 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
   const bool sel_is_id = sym_send_fn("") == "_i";
   const std::string selector = sel_is_id ? sym_send_arg(sh, name) : "";
   std::size_t sel_gname = 0;
-  if (!sel_is_id) {
+  std::size_t sel_sym_id = 0;
+  if (sel_is_id) {
+    sel_sym_id = std::stoul(selector.substr(selector.find('\001') + 1));
+  } else {
     const std::string sel_item = symbol_data(sh, name);
     const auto sel_named = sh.guard_name_ids.emplace(sel_item, sh.guard_names.size());
     if (sel_named.second) sh.guard_names.push_back(sel_item);
@@ -7361,36 +7366,121 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
       u16(arms, 0);
     }
   }
-  std::string row;
-  u16(row, static_cast<std::size_t>(meta) & 0xffff);
-  u16(row, static_cast<std::size_t>(meta) >> 16);
-  u16(row, sel_is_id ? 0 : sel_gname);
-  row += static_cast<char>(count);
-  const std::size_t head = row.size();
-  row += arms;
-  std::string key = row + selector;
+  std::string key;
+  u16(key, static_cast<std::size_t>(meta) & 0xffff);
+  u16(key, static_cast<std::size_t>(meta) >> 16);
+  u16(key, sel_is_id ? 0 : sel_gname);
+  key += static_cast<char>(count);
+  key += arms;
+  key += selector;
   for (const auto &[at, id] : syms) key += "," + std::to_string(at) + ":" + std::to_string(id);
-  const auto found = sh.guard_row_at.emplace(key, sh.guard_rows.size());
+  const auto found = sh.guard_row_id.emplace(key, sh.guard_row_list.size());
   if (found.second) {
-    if (sel_is_id)
-      sh.guard_syms.push_back({sh.guard_rows.size() + 4, std::stoul(selector.substr(selector.find('\001') + 1))});
-    for (const auto &[at, id] : syms) sh.guard_syms.push_back({sh.guard_rows.size() + head + at, id});
-    sh.guard_rows += row;
+    Shared::GuardRow row;
+    row.meta = static_cast<std::uint32_t>(meta);
+    row.sel_gname = sel_gname;
+    row.sel_sym_id = sel_sym_id;
+    row.sel_is_id = sel_is_id;
+    row.count = count;
+    row.arms = std::move(arms);
+    row.syms = std::move(syms);
+    sh.guard_row_list.push_back(std::move(row));
   }
+  sh.guard_row_list[found.first->second].uses++;
   sh.find_and_call_nb = true;
   sh.user_call_kw = true;
   sh.find_and_call_guard = true;
-  return "(call int &\"mrbbc_find_and_call_guard\" (const long " + std::to_string(found.first->second) + ") " + self + " " + dst + ")";
+  // \004<id>\004 is patched in guard_rows_data once rows are sorted hot-first
+  return "(call int &\"mrbbc_find_and_call_guard\" (const long \004" + std::to_string(found.first->second) + "\004) " + self +
+         " " + dst + ")";
 }
 
-// mrbbc_garms, once number_sym_ids has given each symbol its index
+// mrbbc_garms, mrbbc_goffs and mrbbc_gmetas, once number_sym_ids has given each symbol its index
 void guard_rows_data(Shared &sh) {
   if (!sh.find_and_call_guard) return;
-  for (const auto &[at, id] : sh.guard_syms) {
-    const std::size_t index = sh.sym_final.at(id);
-    if (index > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
-    sh.guard_rows[at] = static_cast<char>(index & 0xff);
-    sh.guard_rows[at + 1] = static_cast<char>(index >> 8);
+  auto u16 = [](std::string &out, std::size_t v) {
+    out += static_cast<char>(v & 0xff);
+    out += static_cast<char>((v >> 8) & 0xff);
+  };
+  auto u32 = [](std::string &out, std::uint32_t v) {
+    out += static_cast<char>(v & 0xff);
+    out += static_cast<char>((v >> 8) & 0xff);
+    out += static_cast<char>((v >> 16) & 0xff);
+    out += static_cast<char>((v >> 24) & 0xff);
+  };
+  const std::size_t n = sh.guard_row_list.size();
+  std::vector<std::size_t> order(n);
+  for (std::size_t i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    const auto &ra = sh.guard_row_list[a], &rb = sh.guard_row_list[b];
+    if (ra.uses != rb.uses) return ra.uses > rb.uses;
+    if (ra.arms.size() != rb.arms.size()) return ra.arms.size() < rb.arms.size();
+    return a < b;
+  });
+  std::vector<std::size_t> final_idx(n, 0);
+  for (std::size_t i = 0; i < n; ++i) final_idx[order[i]] = i;
+
+  std::map<std::uint32_t, std::size_t> meta_uses;
+  for (const auto &row : sh.guard_row_list) meta_uses[row.meta] += row.uses;
+  std::vector<std::uint32_t> metas;
+  metas.reserve(meta_uses.size());
+  for (const auto &[m, u] : meta_uses) {
+    (void)u;
+    metas.push_back(m);
   }
+  std::sort(metas.begin(), metas.end(), [&](std::uint32_t a, std::uint32_t b) {
+    if (meta_uses[a] != meta_uses[b]) return meta_uses[a] > meta_uses[b];
+    return a < b;
+  });
+  std::map<std::uint32_t, std::size_t> meta_idx;
+  for (std::size_t i = 0; i < metas.size(); ++i) meta_idx[metas[i]] = i;
+  std::string gmetas;
+  const std::size_t pal_n = std::min<std::size_t>(metas.size(), 31);
+  for (std::size_t i = 0; i < pal_n; ++i) u32(gmetas, metas[i]);
+  if (gmetas.empty()) u32(gmetas, 0);
+
+  std::string offs;
+  offs.reserve(n * 2);
+  sh.guard_rows.clear();
+  for (const std::size_t orig : order) {
+    const auto &row = sh.guard_row_list[orig];
+    if (sh.guard_rows.size() > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: rows past 16 bits");
+    u16(offs, sh.guard_rows.size());
+    const std::size_t sel = row.sel_is_id ? sh.sym_final.at(row.sel_sym_id) : row.sel_gname;
+    if (sel > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
+    const std::size_t midx = meta_idx.at(row.meta);
+    if (midx < 31 && row.count >= 1 && row.count <= 8) {
+      sh.guard_rows += static_cast<char>(midx | ((row.count - 1) << 5));
+      u16(sh.guard_rows, sel);
+    } else {
+      sh.guard_rows += static_cast<char>(0xff);
+      u32(sh.guard_rows, row.meta);
+      u16(sh.guard_rows, sel);
+      sh.guard_rows += static_cast<char>(row.count);
+    }
+    std::string arms = row.arms;
+    for (const auto &[at, sym_id] : row.syms) {
+      const std::size_t index = sh.sym_final.at(sym_id);
+      if (index > 0xffff) throw std::runtime_error("RECV_GUARD_TABLE: a symbol index past 16 bits");
+      arms[at] = static_cast<char>(index & 0xff);
+      arms[at + 1] = static_cast<char>(index >> 8);
+    }
+    sh.guard_rows += arms;
+  }
+
+  std::string patched;
+  patched.reserve(sh.functions.size());
+  std::size_t from = 0;
+  for (std::size_t at = sh.functions.find('\004'); at != std::string::npos; at = sh.functions.find('\004', from)) {
+    const std::size_t end = sh.functions.find('\004', at + 1);
+    patched.append(sh.functions, from, at - from);
+    patched += std::to_string(final_idx.at(std::stoul(sh.functions.substr(at + 1, end - at - 1))));
+    from = end + 1;
+  }
+  patched.append(sh.functions, from, std::string::npos);
+  sh.functions = std::move(patched);
+
   add_data(sh, "mrbbc_garms", sh.guard_rows);
+  add_data(sh, "mrbbc_goffs", offs);
+  add_data(sh, "mrbbc_gmetas", gmetas);
 }
