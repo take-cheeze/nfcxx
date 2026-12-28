@@ -1,4 +1,5 @@
 /* audit2: token checks rewritten after the per-check audit against clang-tidy; see ext.h. */
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1230,6 +1231,196 @@ void more_delete_null(const TokenPass &pass) {
   }
 }
 
+
+/* ---- modernize-type-traits ---- */
+void type_traits(const TokenPass &pass) {
+  const char *check = "modernize-type-traits";
+  if (!pass.is_cpp || !pass.filter.is_enabled(check)) return;
+  if (edg_tidy_cxx_year != 0 && edg_tidy_cxx_year < 2014) return;
+  const Toks &t = pass.toks;
+  const size_t n = t.size();
+  for (size_t i = 2; i + 1 < n; ++i) {
+    if (t[i - 1].kind != EDG_TOK_COLON_COLON || !t[i - 2].is_id("std") || t[i + 1].kind != EDG_TOK_LT) continue;
+    size_t j = i + 2;
+    for (int depth = 1; j < n; ++j) {
+      if (t[j].kind == EDG_TOK_LT) ++depth;
+      else if (t[j].kind == EDG_TOK_GT) --depth;
+      else if (t[j].kind == EDG_TOK_GT_GT) depth -= 2;
+      else if (t[j].kind == EDG_TOK_SEMI) depth = 0, --j;
+      if (depth <= 0) break;
+    }
+    if (j + 2 >= n || t[j + 1].kind != EDG_TOK_COLON_COLON) continue;
+    const bool value = t[j + 2].is_id("value"), type = t[j + 2].is_id("type");
+    const std::string &name = t[i].text;
+    if (!(value ? name.rfind("is_", 0) == 0 || name.rfind("has_", 0) == 0 || name == "alignment_of" ||
+                      name == "rank" || name == "extent" || name == "tuple_size" || name == "negation" ||
+                      name == "conjunction" || name == "disjunction"
+                : type && (name.rfind("remove_", 0) == 0 || name.rfind("add_", 0) == 0 || name.rfind("make_", 0) == 0 ||
+                           name == "enable_if" || name == "conditional" || name == "decay" || name == "common_type" ||
+                           name == "underlying_type" || name == "result_of" || name == "invoke_result"))) {
+      continue;
+    }
+    const size_t start = i >= 3 && t[i - 3].kind == EDG_TOK_COLON_COLON ? i - 3 : i - 2;
+    pass.report(t[start], check, value ? "use c++17 style variable templates" : "use c++14 style type templates");
+  }
+}
+
+/* ---- readability-simplify-boolean-expr: the literal forms ---- */
+void simplify_boolean(const TokenPass &pass) {
+  const char *check = "readability-simplify-boolean-expr";
+  if (!pass.filter.is_enabled(check)) return;
+  const Toks &t = pass.toks;
+  const size_t n = t.size();
+  const auto literal = [&](size_t i) { return i < n && (t[i].is_id("true") || t[i].is_id("false")); };
+  const auto report = [&](size_t i, const char *what) {
+    report_once(pass, t[i].line, t[i].col, check, std::string("redundant boolean literal ") + what);
+  };
+  /* `return true;` or `x = true;`, maybe braced: the literal's index, and where it ends */
+  struct Branch { size_t at = 0, end = 0; std::string target; };
+  const auto branch = [&](size_t i) {
+    Branch b;
+    const bool block = i < n && t[i].kind == EDG_TOK_LBRACE;
+    if (block) ++i;
+    if (i + 2 < n && t[i].is_id("return") && literal(i + 1) && t[i + 2].kind == EDG_TOK_SEMI) {
+      b = {i + 1, i + 2, "return"};
+    } else if (i + 3 < n && is_word(t[i]) && t[i + 1].kind == EDG_TOK_ASSIGN && literal(i + 2) &&
+               t[i + 3].kind == EDG_TOK_SEMI) {
+      b = {i + 2, i + 3, t[i].text};
+    }
+    if (b.at && block) {
+      if (b.end + 1 >= n || t[b.end + 1].kind != EDG_TOK_RBRACE) return Branch();
+      ++b.end;
+    }
+    return b;
+  };
+  for (size_t i = 1; i + 1 < n; ++i) {
+    if (literal(i)) {
+      const Tok &b = t[i - 1], &a = t[i + 1];
+      const auto joins = [](const Tok &k) {
+        return is_equality(k) || k.kind == EDG_TOK_AMP_AMP || k.kind == EDG_TOK_PIPE_PIPE;
+      };
+      if (joins(b) || joins(a)) report(i, "supplied to boolean operator");
+      if (b.kind == EDG_TOK_QUESTION && a.kind == EDG_TOK_COLON && literal(i + 2)) {
+        report(i, "in ternary expression result");
+      }
+      if (b.kind == EDG_TOK_LPAREN && a.kind == EDG_TOK_RPAREN && i >= 2 && t[i - 2].is_id("if")) {
+        report(i, "in if statement condition");
+      }
+      continue;
+    }
+    if (!t[i].is_id("if") || t[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const size_t close = find_matching(t, i + 1);
+    if (close == std::string::npos || close + 1 >= n) continue;
+    const Branch then = branch(close + 1);
+    if (!then.at) continue;
+    Branch other;
+    if (then.end + 1 < n && t[then.end + 1].is_id("else")) other = branch(then.end + 2);
+    else if (then.target == "return") other = branch(then.end + 1); /* `if (x) return true; return false;` */
+    if (!other.at || other.target != then.target || t[other.at].text == t[then.at].text) continue;
+    report(then.at, then.target == "return" ? "in conditional return statement" : "in conditional assignment");
+  }
+}
+
+/* ---- misc-static-assert ---- */
+void static_assertion(const TokenPass &pass) {
+  const char *check = "misc-static-assert";
+  if (!pass.filter.is_enabled(check)) return;
+  if (pass.is_cpp ? edg_tidy_cxx_year != 0 && edg_tidy_cxx_year < 2011 : false) return;
+  const Toks &t = pass.toks;
+  const size_t n = t.size();
+  std::unordered_set<std::string> constants = {"true", "sizeof", "alignof", "NULL"};
+  for (size_t i = 0; i + 2 < n; ++i) {
+    /* `const int k = 3`, `constexpr bool yes()` */
+    if (t[i].is_id("constexpr") || t[i].is_id("const")) {
+      size_t k = i + 2;
+      if (k + 1 < n && is_word(t[k]) && ((t[k + 1].kind == EDG_TOK_ASSIGN && k + 3 < n && t[k + 2].kind == EDG_TOK_NUMBER) ||
+                                         (t[i].is_id("constexpr") && t[k + 1].kind == EDG_TOK_LPAREN))) {
+        constants.insert(t[k].text);
+      }
+    }
+  }
+  const std::string &text = pass.buf.text;
+  for (size_t p = text.find("#define "); p != std::string::npos; p = text.find("#define ", p + 8)) {
+    const std::string line = text.substr(p + 8, text.find('\n', p) - p - 8);
+    const size_t space = line.find(' ');
+    if (space != std::string::npos && line.find_first_not_of("0123456789 ()", space) == std::string::npos) {
+      constants.insert(line.substr(0, space));
+    }
+  }
+  for (size_t i = 0; i + 2 < n; ++i) {
+    if (!t[i].is_id("assert") || t[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const size_t close = find_matching(t, i + 1);
+    if (close == std::string::npos || close == i + 2) continue;
+    /* `assert(false)` and `assert(0 && "why")` mark what must not be reached */
+    const Tok &first = t[i + 2];
+    if (first.is_id("false") || first.text == "0" || (first.kind == EDG_TOK_EXCLAIM && t[i + 3].kind == EDG_TOK_STRING)) {
+      continue;
+    }
+    bool constant = true;
+    for (size_t k = i + 2; constant && k < close; ++k) {
+      if (t[k].is_id("sizeof") || t[k].is_id("alignof")) {
+        const size_t end = find_matching(t, k + 1);
+        if (end != std::string::npos) k = end;
+      } else if (is_word(t[k])) {
+        constant = constants.count(t[k].text) != 0;
+      } else {
+        constant = t[k].kind != EDG_TOK_ASSIGN && t[k].kind != EDG_TOK_PLUS_PLUS && t[k].kind != EDG_TOK_MINUS_MINUS;
+      }
+    }
+    if (constant) pass.report(t[i], check, "found assert() that could be replaced by static_assert()");
+  }
+}
+
+/* ---- misc-new-delete-overloads ---- */
+void new_delete_overloads(const TokenPass &pass) {
+  const char *check = "misc-new-delete-overloads";
+  if (!pass.is_cpp || !pass.filter.is_enabled(check)) return;
+  const Toks &t = pass.toks;
+  const size_t n = t.size();
+  struct Found { size_t scope, at; int what; bool array; };
+  std::vector<Found> found;
+  std::vector<std::pair<size_t, bool>> scopes = {{0, false}}; /* the `{`, and whether access is private */
+  for (size_t i = 0; i < n; ++i) {
+    if (t[i].kind == EDG_TOK_LBRACE) {
+      scopes.push_back({i + 1, i >= 2 && (t[i - 2].is_id("class"))});
+    } else if (t[i].kind == EDG_TOK_RBRACE && scopes.size() > 1) {
+      scopes.pop_back();
+    } else if (i + 1 < n && t[i + 1].kind == EDG_TOK_COLON && (t[i].is_id("public") || t[i].is_id("protected"))) {
+      scopes.back().second = false;
+    } else if (i + 1 < n && t[i + 1].kind == EDG_TOK_COLON && t[i].is_id("private")) {
+      scopes.back().second = true;
+    }
+    if (!t[i].is_id("operator") || i + 2 >= n || scopes.back().second) continue;
+    const bool is_new = t[i + 1].is_id("new");
+    if (!is_new && !t[i + 1].is_id("delete")) continue;
+    const bool array = t[i + 2].kind == EDG_TOK_LBRACKET;
+    size_t open = i + (array ? 4 : 2);
+    if (open >= n || t[open].kind != EDG_TOK_LPAREN) continue;
+    const size_t close = find_matching(t, open);
+    if (close == std::string::npos || (close + 2 < n && t[close + 1].kind == EDG_TOK_ASSIGN && t[close + 2].is_id("delete"))) {
+      continue;
+    }
+    /* a placement form has more than the size (new) or the pointer and size (delete) */
+    std::vector<std::string> extra;
+    int commas = 0;
+    for (size_t k = open + 1; k < close; ++k) {
+      if (t[k].kind == EDG_TOK_COMMA) ++commas;
+      else if (commas && is_word(t[k])) extra.push_back(t[k].text);
+    }
+    if (commas && (is_new || std::find(extra.begin(), extra.end(), "size_t") == extra.end())) continue;
+    found.push_back({scopes.back().first, i, is_new ? 0 : 1, array});
+  }
+  for (const Found &f : found) {
+    bool matched = false;
+    for (const Found &g : found) matched |= g.scope == f.scope && g.array == f.array && g.what != f.what;
+    if (matched) continue;
+    const std::string mine = std::string("operator ") + (f.what == 0 ? "new" : "delete") + (f.array ? "[]" : "");
+    const std::string other = std::string("operator ") + (f.what == 0 ? "delete" : "new") + (f.array ? "[]" : "");
+    pass.report(t[f.at], check, "declaration of '" + mine + "' has no matching declaration of '" + other +
+                                    "' at the same scope");
+  }
+}
+
 void audit2_tokens(const TokenPass &pass) {
   void_arg(pass);
   concat_namespaces(pass);
@@ -1251,9 +1442,53 @@ void audit2_tokens(const TokenPass &pass) {
   more_nullptr(pass, decls);
   more_bool_literals(pass, decls);
   more_delete_null(pass);
+  type_traits(pass);
+  simplify_boolean(pass);
+  static_assertion(pass);
+  new_delete_overloads(pass);
 }
 
-static RegisterExtension reg({{}, {}, {}, audit2_tokens, nullptr});
+/* Semantic findings that clang places elsewhere in the text than the front end does. */
+bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d) {
+  const std::string &text = buf.text;
+  if (at >= text.size()) return true;
+  const auto move_to = [&](size_t to) { d.col = static_cast<uint32_t>(d.col + to - at); };
+  const auto after_spaces = [&](size_t p) {
+    while (p < at && isspace(static_cast<unsigned char>(text[p]))) ++p;
+    return p;
+  };
+  const size_t line = text.rfind('\n', at) == std::string::npos ? 0 : text.rfind('\n', at) + 1;
+  if (d.check == "modernize-pass-by-value") {
+    size_t p = at; /* back to the '(' or ',' before the parameter */
+    for (int depth = 0; p > line; --p) {
+      const char c = text[p - 1];
+      if (c == '>' || c == ')') ++depth;
+      else if (c == '<') --depth;
+      else if (c == '(' && depth-- == 0) break;
+      else if (c == ',' && depth == 0) break;
+    }
+    if (p > line) move_to(after_spaces(p));
+  } else if (d.check == "performance-no-automatic-move" && text.compare(at, 6, "return") == 0) {
+    move_to(after_spaces(at + 6 < text.size() ? at + 6 : at));
+  } else if (d.check == "misc-unconventional-assign-operator") {
+    /* where the declaration starts */
+    size_t p = text.find_last_of(";{}:\n", at);
+    while (p != std::string::npos && p > 0 && text[p] == ':' && (text[p - 1] == ':' || text[p + 1] == ':')) {
+      p = text.find_last_of(";{}:\n", p - 2);
+    }
+    move_to(after_spaces(p == std::string::npos ? 0 : p + 1));
+  } else if (d.check == "misc-throw-by-value-catch-by-reference" && text.compare(at, 5, "catch") == 0) {
+    const size_t open = text.find('(', at);
+    if (open != std::string::npos) {
+      size_t p = open + 1;
+      while (p < text.size() && text[p] == ' ') ++p;
+      move_to(p);
+    }
+  }
+  return true;
+}
+
+static RegisterExtension reg({{}, {}, {}, audit2_tokens, audit2_post});
 
 }  // namespace
 }  // namespace edgtidy

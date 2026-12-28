@@ -1591,6 +1591,25 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr->kind == enk_throw && expr->variant.throw_info != NULL) {
     a_throw_supplement_ptr ts = expr->variant.throw_info;
     a_type_ptr t = ts->type ? skip_typerefs(ts->type) : NULL;
+    a_dynamic_init_ptr di = ts->dynamic_init;
+    a_source_position operand = expr->expr_range.start;
+    operand.column += 6; /* past `throw ` */
+    if (t != NULL && t->kind == tk_pointer && !t->variant.pointer.is_reference) {
+      a_type_ptr to = skip_typerefs(t->variant.pointer.type);
+      if (!(to->kind == tk_integer && to->size == 1)) {
+        tidy_report(&operand, "misc-throw-by-value-catch-by-reference",
+                    "throw expression throws a pointer; it should throw a non-pointer value instead");
+      }
+    }
+    if (di != NULL) {
+      an_expr_node_ptr source = di->kind == dik_expression ? di->variant.expression
+                                : di->kind == dik_constructor ? di->variant.constructor.args : NULL;
+      a_variable_ptr v = source != NULL ? tidy_variable_of(source) : NULL;
+      if (v != NULL && v->source_corresp.is_local_to_function && !v->is_parameter && !v->is_handler_param) {
+        tidy_report(&operand, "misc-throw-by-value-catch-by-reference",
+                    "throw expression should throw anonymous temporary values instead");
+      }
+    }
     if (t != NULL && !tidy_is_std_exception(t)) {
       const char *tn = (t->kind == tk_class || t->kind == tk_struct) ? tidy_name(&t->source_corresp)
                        : (t->kind == tk_integer && t->variant.integer.int_kind == ik_int) ? "int"
@@ -2210,7 +2229,9 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               lv->storage_class != sc_static && lv->type != NULL) {
             a_type_qualifier_set lq = f_get_type_qualifiers(lv->type, /*top_level=*/TRUE);
             a_type_ptr lbase = skip_typerefs(lv->type);
-            if ((lq & TQ_CONST) != 0 && lbase != NULL &&
+            a_type_ptr result = g_curr_routine != NULL
+                                    ? skip_typerefs(g_curr_routine->type)->variant.routine.return_type : NULL;
+            if ((lq & TQ_CONST) != 0 && lbase != NULL && (result == NULL || skip_typerefs(result) != lbase) &&
                 (lbase->kind == tk_class || lbase->kind == tk_struct) &&
                 !tidy_trivially_copyable(lbase)) {
               a_line_number rline = 0;
@@ -2393,7 +2414,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
                                 (uint32_t)hline, (uint32_t)h->catch_position.column,
                                 "catch handler catches a pointer value; should throw a non-pointer value and catch by reference instead",
                                 NULL);
-                } else if (ht->kind == tk_class || ht->kind == tk_struct) {
+                } else if ((ht->kind == tk_class || ht->kind == tk_struct) && !is_trivially_copyable_type(ht)) {
                   push_sem_diag(EDG_SEM_THROW_VAL_CATCH_REF,
                                 "misc-throw-by-value-catch-by-reference",
                                 (uint32_t)hline, (uint32_t)h->catch_position.column,
@@ -2773,23 +2794,24 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
       if (!copyable) continue;
       if ((f_get_type_qualifiers(p->type, TRUE) & TQ_CONST) != 0) {
         snprintf(msg, sizeof(msg),
-                 "the const qualified parameter '%s' is copied for each invocation; consider making it a reference",
-                 name);
+                 "the const qualified parameter '%s' of type %s is copied for each invocation; consider making it a reference",
+                 name, tidy_quoted_type(p->type).c_str());
       } else {
         snprintf(msg, sizeof(msg),
-                 "the parameter '%s' is copied for each invocation but only used as a const reference; consider making it a const reference",
-                 name);
+                 "the parameter '%s' of type %s is copied for each invocation but only used as a const reference; consider making it a const reference",
+                 name, tidy_quoted_type(p->type).c_str());
       }
       tidy_report(&p->source_corresp.decl_position, "performance-unnecessary-value-param", msg, name);
       continue;
     }
-    if (rout->special_kind != sfk_constructor || owner == NULL || t->kind != tk_pointer ||
-        !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
-        uses == m.uses.end() || uses->second != 1) {
+    const bool by_value = tidy_is_class(t);
+    if (rout->special_kind != sfk_constructor || owner == NULL || uses == m.uses.end() || uses->second != 1 ||
+        (!by_value && (t->kind != tk_pointer || !t->variant.pointer.is_reference ||
+                       t->variant.pointer.is_rvalue_reference))) {
       continue;
     }
-    a_type_ptr ref = t->variant.pointer.type, base = skip_typerefs(ref);
-    if ((f_get_type_qualifiers(ref, TRUE) & TQ_CONST) == 0 || !tidy_is_class(base) ||
+    a_type_ptr ref = by_value ? p->type : t->variant.pointer.type, base = skip_typerefs(ref);
+    if ((!by_value && (f_get_type_qualifiers(ref, TRUE) & TQ_CONST) == 0) || !tidy_is_class(base) ||
         base == skip_typerefs(owner) || is_trivially_copyable_type(base) || !tidy_class_has_move_ctor(base)) {
       continue;
     }
@@ -3198,7 +3220,7 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   if (rout->special_kind == sfk_destructor && !rout->is_deleted && extra != NULL &&
       extra->exception_specification != NULL &&
       extra->exception_specification->throw_any &&
-      !extra->exception_specification->compiler_generated) {
+      extra->exception_specification->compiler_generated) {
     push_sem_diag(EDG_SEM_NOEXCEPT_DTOR, "performance-noexcept-destructor",
                   (uint32_t)line, col,
                   "destructors should be marked noexcept", rname);
@@ -3216,22 +3238,35 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
 
   /* misc-unconventional-assign-operator */
   if (owner != NULL && rout->special_kind == sfk_operator &&
-      rout->variant.opname_kind == onk_assign && !rout->is_deleted) {
+      rout->variant.opname_kind == onk_assign && !rout->is_deleted && !rout->compiler_generated &&
+      !rout->is_defaulted) {
+    const char *cls = tidy_name(&skip_typerefs(owner)->source_corresp);
+    const std::string name = cls != NULL ? cls : "T";
+    const auto say = [&](const std::string &msg) {
+      push_sem_diag(EDG_SEM_UNCONVENTIONAL_ASSIGN, "misc-unconventional-assign-operator", (uint32_t)line, col,
+                    msg.c_str(), rname);
+    };
     a_type_ptr ret = fn_type->variant.routine.return_type;
     a_type_ptr ret_base = ret ? skip_typerefs(ret) : NULL;
-    a_boolean ok_ret = FALSE;
-    if (ret_base && ret_base->kind == tk_pointer &&
-        ret_base->variant.pointer.is_reference &&
-        !ret_base->variant.pointer.is_rvalue_reference &&
-        skip_typerefs(ret_base->variant.pointer.type) == owner &&
-        (f_get_type_qualifiers(ret_base->variant.pointer.type, TRUE) & TQ_CONST) == 0) {
-      ok_ret = TRUE;
+    if (ret_base == NULL || ret_base->kind != tk_pointer || !ret_base->variant.pointer.is_reference ||
+        ret_base->variant.pointer.is_rvalue_reference ||
+        skip_typerefs(ret_base->variant.pointer.type) != owner ||
+        (f_get_type_qualifiers(ret_base->variant.pointer.type, TRUE) & TQ_CONST) != 0) {
+      say("operator=() should return '" + name + "&'");
     }
-    if (!ok_ret) {
-      push_sem_diag(EDG_SEM_UNCONVENTIONAL_ASSIGN, "misc-unconventional-assign-operator",
-                    (uint32_t)line, col,
-                    "operator=() should return 'T&'", rname);
+    a_param_type_ptr fp = extra != NULL ? extra->param_type_list : NULL;
+    a_type_ptr pt = fp != NULL ? skip_typerefs(fp->type) : NULL;
+    if (pt != NULL) {
+      const bool reference = pt->kind == tk_pointer && pt->variant.pointer.is_reference;
+      const bool rvalue = pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference;
+      a_type_ptr to = reference || rvalue ? pt->variant.pointer.type : fp->type;
+      if (skip_typerefs(to) == skip_typerefs(owner) && (reference || rvalue)) {
+        const bool is_const = (f_get_type_qualifiers(to, TRUE) & TQ_CONST) != 0;
+        if (reference != is_const) say("operator=() should take '" + name + " const&', '" + name + "&&' or '" + name + "'");
+      }
     }
+    if ((extra->this_qualifiers & TQ_CONST) != 0) say("operator=() should not be marked 'const'");
+    if (rout->is_virtual) say("operator=() should not be marked 'virtual'");
   }
 
   /* google-default-arguments: default arguments on virtual methods */

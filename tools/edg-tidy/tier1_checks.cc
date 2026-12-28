@@ -959,105 +959,100 @@ bool is_expr_delim(const Tok &t, int op_kind) {
   }
 }
 
-bool has_side_effects(const std::vector<Tok> &toks, size_t s, size_t e) {
-  for (size_t i = s; i <= e; ++i) {
-    int k = toks[i].kind;
-    if (k == EDG_TOK_PLUS_PLUS || k == EDG_TOK_MINUS_MINUS ||
-        k == EDG_TOK_ASSIGN || k == EDG_TOK_ASSIGN_OP) {
-      return true;
-    }
-    /* Function call `ident(...)` may have side effects */
-    if (k == EDG_TOK_LPAREN && i > s && toks[i - 1].kind == EDG_TOK_IDENTIFIER) {
-      return true;
-    }
+/* The precedence of the binary operator at `i`, or 0: the lower, the looser. */
+static int binary_precedence(const std::vector<Tok> &toks, size_t i) {
+  const Tok &t = toks[i];
+  const auto after_operand = [&]() {
+    if (i == 0) return false;
+    const Tok &p = toks[i - 1];
+    return (p.kind == EDG_TOK_IDENTIFIER && !p.is_id("return") && !p.is_id("case") && !p.is_id("operator")) ||
+           p.kind == EDG_TOK_NUMBER || p.kind == EDG_TOK_STRING || p.kind == EDG_TOK_CHAR ||
+           p.kind == EDG_TOK_RPAREN || p.kind == EDG_TOK_RBRACKET;
+  };
+  switch (t.kind) {
+    case EDG_TOK_PIPE_PIPE: return 3;
+    case EDG_TOK_AMP_AMP: return after_operand() ? 4 : 0;
+    case EDG_TOK_PIPE: return 5;
+    case EDG_TOK_CARET: return 6;
+    case EDG_TOK_AMP: return after_operand() ? 7 : 0;
+    case EDG_TOK_EQ_EQ: case EDG_TOK_EXCLAIM_EQ: return 8;
+    case EDG_TOK_LT: case EDG_TOK_GT: case EDG_TOK_LE: case EDG_TOK_GE: return 9;
+    case EDG_TOK_LT_LT: case EDG_TOK_GT_GT: return 10;
+    case EDG_TOK_PLUS: case EDG_TOK_MINUS: return after_operand() ? 11 : 0;
+    case EDG_TOK_STAR: return after_operand() ? 12 : 0;
+    case EDG_TOK_SLASH: case EDG_TOK_PERCENT: return 12;
+    default: return 0;
   }
-  return false;
 }
 
 void check_redundant_expression(const SourceBuffer &buf,
                                 const std::vector<Tok> &toks,
                                 std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
+  const auto ends = [&](size_t j, int op_kind) {
+    return is_expr_delim(toks[j], op_kind) && toks[j].kind != EDG_TOK_AMP_AMP && toks[j].kind != EDG_TOK_PIPE_PIPE;
+  };
   for (size_t i = 1; i + 1 < n; ++i) {
-    int k = toks[i].kind;
-    if (k != EDG_TOK_EQ_EQ && k != EDG_TOK_EXCLAIM_EQ &&
-        k != EDG_TOK_AMP_AMP && k != EDG_TOK_PIPE_PIPE) {
+    const int k = toks[i].kind;
+    const bool ternary = k == EDG_TOK_COLON;
+    int precedence = ternary ? 1 : binary_precedence(toks, i);
+    /* `+`, `*`, shifts and `>` are often meant twice, or close a template */
+    if (precedence == 0 || k == EDG_TOK_PLUS || k == EDG_TOK_STAR || k == EDG_TOK_LT_LT || k == EDG_TOK_GT_GT ||
+        k == EDG_TOK_GT) {
       continue;
     }
 
-    /* Scan LHS backward */
-    size_t lhs_end = i - 1;
-    size_t lhs_start = lhs_end;
-    int pdepth = 0, bdepth = 0;
-    for (size_t j = lhs_end + 1; j-- > 0; ) {
-      int tk = toks[j].kind;
-      if (tk == EDG_TOK_RPAREN) ++pdepth;
-      else if (tk == EDG_TOK_LPAREN) {
-        if (pdepth == 0) break;
-        --pdepth;
-      } else if (tk == EDG_TOK_RBRACKET) ++bdepth;
-      else if (tk == EDG_TOK_LBRACKET) {
-        if (bdepth == 0) break;
-        --bdepth;
-      } else if (pdepth == 0 && bdepth == 0 && is_expr_delim(toks[j], k)) {
-        break;
+    /* The left operand: back to anything that binds looser. */
+    size_t lhs_start = i;
+    int depth = 0;
+    bool question = false;
+    for (size_t j = i; j-- > 0;) {
+      const int tk = toks[j].kind;
+      if (tk == EDG_TOK_RPAREN || tk == EDG_TOK_RBRACKET) ++depth;
+      else if (tk == EDG_TOK_LPAREN || tk == EDG_TOK_LBRACKET) {
+        if (depth == 0) break;
+        --depth;
+      } else if (depth == 0) {
+        if (ternary && tk == EDG_TOK_QUESTION) {
+          question = true;
+          break;
+        }
+        const int p = binary_precedence(toks, j);
+        if (ends(j, k) || (p != 0 && p < precedence)) break;
       }
       lhs_start = j;
     }
-    if (pdepth != 0 || bdepth != 0) continue;
-    /* Guard when loop broke immediately */
-    if (toks[lhs_end].kind == EDG_TOK_LPAREN || toks[lhs_end].kind == EDG_TOK_LBRACKET ||
-        is_expr_delim(toks[lhs_end], k)) {
-      continue;
-    }
+    if (lhs_start == i || depth != 0 || (ternary && !question)) continue;
 
-    /* Scan RHS forward */
-    size_t rhs_start = i + 1;
-    size_t rhs_end = rhs_start;
-    pdepth = 0;
-    bdepth = 0;
-    bool got_rhs = false;
-    for (size_t j = rhs_start; j < n; ++j) {
-      int tk = toks[j].kind;
-      if (tk == EDG_TOK_LPAREN) ++pdepth;
-      else if (tk == EDG_TOK_RPAREN) {
-        if (pdepth == 0) break;
-        --pdepth;
-      } else if (tk == EDG_TOK_LBRACKET) ++bdepth;
-      else if (tk == EDG_TOK_RBRACKET) {
-        if (bdepth == 0) break;
-        --bdepth;
-      } else if (pdepth == 0 && bdepth == 0 && is_expr_delim(toks[j], k)) {
-        break;
+    /* The right one: up to anything that binds no tighter. */
+    size_t rhs_end = i;
+    depth = 0;
+    for (size_t j = i + 1; j < n; ++j) {
+      const int tk = toks[j].kind;
+      if (tk == EDG_TOK_LPAREN || tk == EDG_TOK_LBRACKET) ++depth;
+      else if (tk == EDG_TOK_RPAREN || tk == EDG_TOK_RBRACKET) {
+        if (depth == 0) break;
+        --depth;
+      } else if (depth == 0) {
+        const int p = binary_precedence(toks, j);
+        if (ends(j, k) || (p != 0 && p <= precedence)) break;
       }
       rhs_end = j;
-      got_rhs = true;
     }
-    if (!got_rhs || pdepth != 0 || bdepth != 0) continue;
-
-    size_t len_l = lhs_end - lhs_start + 1;
-    size_t len_r = rhs_end - rhs_start + 1;
-    if (len_l != len_r || len_l == 0) continue;
-    if (has_side_effects(toks, lhs_start, lhs_end)) continue;
-
-    /* Ignore float NaN check `x != x`? No, clang-tidy flags or warns, keep simple */
-    bool same = true;
-    for (size_t t = 0; t < len_l; ++t) {
-      if (toks[lhs_start + t].kind != toks[rhs_start + t].kind ||
-          toks[lhs_start + t].text != toks[rhs_start + t].text) {
-        same = false;
-        break;
-      }
+    const size_t len = i - lhs_start;
+    if (rhs_end - i != len || depth != 0 || len == 0) continue;
+    bool same = true, effect = false;
+    for (size_t t = 0; t < len && same; ++t) {
+      const Tok &a = toks[lhs_start + t], &b = toks[i + 1 + t];
+      same = a.kind == b.kind && a.text == b.text;
+      effect |= a.kind == EDG_TOK_PLUS_PLUS || a.kind == EDG_TOK_MINUS_MINUS || a.kind == EDG_TOK_ASSIGN ||
+                a.kind == EDG_TOK_ASSIGN_OP || a.is_id("new");
     }
-    if (same) {
-      Diagnostic d;
-      d.file = buf.path;
-      d.line = toks[i].line;
-      d.col = toks[i].col;
-      d.check = "misc-redundant-expression";
-      d.message = "both sides of operator are equivalent";
-      out.push_back(std::move(d));
-    }
+    /* `0 - 0`-like constants of one token are still reported; calls repeat their effect to clang too */
+    if (!same || effect) continue;
+    out.push_back({buf.path, toks[i].line, toks[i].col, "misc-redundant-expression",
+                   ternary ? "'true' and 'false' expressions are equivalent" : "both sides of operator are equivalent",
+                   {}, false});
   }
 }
 
@@ -1380,12 +1375,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
 
     /* 7. readability-simplify-boolean-expr: `== true`, `== false`, `!= true`, `!= false`, `!true`, `!false` */
     if (do_simp_bool) {
-      if ((t.kind == EDG_TOK_EQ_EQ || t.kind == EDG_TOK_EXCLAIM_EQ) &&
-          i + 1 < n && (toks[i + 1].is_id("true") || toks[i + 1].is_id("false"))) {
-        Diagnostic d{buf.path, t.line, t.col, "readability-simplify-boolean-expr",
-                     "redundant boolean literal supplied to boolean operator", {}, false};
-        out.push_back(std::move(d));
-      } else if (t.kind == EDG_TOK_EXCLAIM && i + 1 < n &&
+      if (t.kind == EDG_TOK_EXCLAIM && i + 1 < n &&
                  (toks[i + 1].is_id("true") || toks[i + 1].is_id("false"))) {
         Diagnostic d{buf.path, t.line, t.col, "readability-simplify-boolean-expr",
                      "redundant boolean literal in logical negation", {}, false};
@@ -1972,12 +1962,10 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_auto_ptr = is_cpp && filter.is_enabled("modernize-replace-auto-ptr");
   const bool do_disallow = is_cpp && filter.is_enabled("modernize-replace-disallow-copy-and-assign-macro");
   const bool do_rand_shuf = is_cpp && filter.is_enabled("modernize-replace-random-shuffle");
-  const bool do_type_traits = is_cpp && filter.is_enabled("modernize-type-traits");
   const bool do_data_ptr = is_cpp && filter.is_enabled("readability-container-data-pointer");
   const bool do_red_str_init = is_cpp && filter.is_enabled("readability-redundant-string-init");
   const bool do_std_minmax = is_cpp && filter.is_enabled("readability-use-std-min-max");
   const bool do_avoid_endl = is_cpp && filter.is_enabled("performance-avoid-endl");
-  const bool do_stat_assert = is_cpp && filter.is_enabled("misc-static-assert");
 
   const size_t n = toks.size();
   int brace_depth = 0;
@@ -2269,26 +2257,6 @@ void check_wave3_rules(const SourceBuffer &buf,
                      {}, false});
     }
 
-    /* 21. modernize-type-traits: `std::is_...<...>::value` -> `_v` */
-    if (do_type_traits && t.kind == EDG_TOK_IDENTIFIER &&
-        (t.text.rfind("is_", 0) == 0 || t.text.rfind("has_", 0) == 0) &&
-        i >= 2 && toks[i - 1].kind == EDG_TOK_COLON_COLON && toks[i - 2].is_id("std") &&
-        i + 2 < n && toks[i + 1].kind == EDG_TOK_LT) {
-      size_t j = i + 2;
-      int ad = 1;
-      while (j < n && ad > 0) {
-        if (toks[j].kind == EDG_TOK_LT) ++ad;
-        else if (toks[j].kind == EDG_TOK_GT) --ad;
-        ++j;
-      }
-      if (j + 1 < n && toks[j].kind == EDG_TOK_COLON_COLON && toks[j + 1].is_id("value")) {
-        /* clang-tidy reports at the start of the qualified name. */
-        const Tok &first = i >= 3 && toks[i - 3].kind == EDG_TOK_COLON_COLON ? toks[i - 3] : toks[i - 2];
-        out.push_back({buf.path, first.line, first.col, "modernize-type-traits",
-                       "use c++17 style variable templates ('" + t.text + "_v')", {}, false});
-      }
-    }
-
     /* 22. readability-container-data-pointer: `&v[0]` -> `v.data()` */
     if (do_data_ptr && t.kind == EDG_TOK_AMP && i + 4 < n &&
         toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_LBRACKET &&
@@ -2351,14 +2319,6 @@ void check_wave3_rules(const SourceBuffer &buf,
                      {{start_off, end_off - start_off, "'\\n'"}}, false});
     }
 
-    /* 28. misc-static-assert: `assert(0)` / `assert(false)` */
-    if (do_stat_assert && t.is_id("assert") && i + 3 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN &&
-        (toks[i + 2].text == "0" || toks[i + 2].is_id("false")) &&
-        toks[i + 3].kind == EDG_TOK_RPAREN) {
-      out.push_back({buf.path, t.line, t.col, "misc-static-assert",
-                     "found assert() that could be replaced by static_assert()", {}, false});
-    }
   }
 }
 
@@ -2384,7 +2344,6 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_rt_int = is_cpp && filter.is_enabled("google-runtime-int");
   bool do_todo = filter.is_enabled("google-readability-todo");
   bool do_uptr_rr = is_cpp && filter.is_enabled("misc-uniqueptr-reset-release");
-  bool do_new_del = is_cpp && filter.is_enabled("misc-new-delete-overloads");
   bool do_anon_ns = is_cpp && filter.is_enabled("misc-use-anonymous-namespace");
   bool do_fn_size = filter.is_enabled("readability-function-size");
   bool do_red_pp = filter.is_enabled("readability-redundant-preprocessor");
@@ -2480,7 +2439,7 @@ void check_wave4_rules(const SourceBuffer &buf,
             if (!cond.empty()) {
               for (const auto &prev : ifdef_stack) {
                 if (prev == cond) {
-                  out.push_back({buf.path, lineno, 1, "readability-redundant-preprocessor",
+                  out.push_back({buf.path, lineno, static_cast<uint32_t>(line.find(dir, line.find('#')) + 1), "readability-redundant-preprocessor",
                                  "nested redundant #" + dir + "; consider removing it", {}, false});
                   break;
                 }
@@ -2499,9 +2458,6 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
   }
 
-  /* misc-new-delete-overloads tracking */
-  bool saw_op_new = false, saw_op_delete = false;
-  uint32_t op_new_line = 0, op_new_col = 0, op_del_line = 0, op_del_col = 0;
 
   /* Brace depth for top-level checks */
   int brace_depth = 0;
@@ -2702,19 +2658,6 @@ void check_wave4_rules(const SourceBuffer &buf,
           (toks[rp - 4].kind == EDG_TOK_DOT || toks[rp - 4].kind == EDG_TOK_ARROW)) {
         out.push_back({buf.path, t.line, t.col, "misc-uniqueptr-reset-release",
                        "prefer 'unique_ptr<>' assignment over 'release' and 'reset'", {}, false});
-      }
-    }
-
-    /* 18. misc-new-delete-overloads */
-    if (do_new_del && t.is_id("operator") && i + 1 < n) {
-      if (toks[i + 1].is_id("new")) {
-        saw_op_new = true;
-        op_new_line = t.line;
-        op_new_col = t.col;
-      } else if (toks[i + 1].is_id("delete")) {
-        saw_op_delete = true;
-        op_del_line = t.line;
-        op_del_col = t.col;
       }
     }
 
@@ -3028,17 +2971,6 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
   }
 
-  if (do_new_del) {
-    if (saw_op_new && !saw_op_delete) {
-      out.push_back({buf.path, op_new_line, op_new_col, "misc-new-delete-overloads",
-                     "declaration of 'operator new' has no matching overloaded 'operator delete'",
-                     {}, false});
-    } else if (saw_op_delete && !saw_op_new) {
-      out.push_back({buf.path, op_del_line, op_del_col, "misc-new-delete-overloads",
-                     "declaration of 'operator delete' has no matching overloaded 'operator new'",
-                     {}, false});
-    }
-  }
 }
 
 /* ---- Wave 5 ---- */
@@ -3192,7 +3124,8 @@ void check_wave5_rules(const SourceBuffer &buf,
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
-    if (do_alloc_const && (t.is_id("vector") || t.is_id("deque") || t.is_id("list")) &&
+    if (do_alloc_const && (t.is_id("vector") || t.is_id("deque") || t.is_id("list") || t.is_id("set") || t.is_id("multiset") ||
+                           t.is_id("unordered_set")) &&
         kind(i + 1) == EDG_TOK_LT && id(i + 2, "const")) {
       /* `const T *` is a pointer to const, which an allocator takes. */
       size_t j = i + 3;
@@ -3204,7 +3137,7 @@ void check_wave5_rules(const SourceBuffer &buf,
         else if (depth == 1 && kind(j) == EDG_TOK_STAR) pointer = !id(j + 1, "const");
       }
       if (!pointer) {
-        report(t, "portability-std-allocator-const",
+        report(toks[qualified_start(toks, i)], "portability-std-allocator-const",
                "container using std::allocator<const T> is a deprecated libc++ extension; remove const for compatibility with other standard libraries");
       }
     }
@@ -5515,7 +5448,15 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         const unsigned char c = t.text[k], d = t.text[k + 1];
         /* Hebrew and Arabic lead bytes */
         if ((c >= 0xD6 && c <= 0xDD) && d >= 0x80) {
-          report(t, "misc-misleading-identifier", "identifier has right-to-left codepoints");
+          /* declarations only, where they start */
+          size_t first = i;
+          while (first > 0 && (toks[first - 1].kind == EDG_TOK_IDENTIFIER || toks[first - 1].kind == EDG_TOK_STAR ||
+                               toks[first - 1].kind == EDG_TOK_AMP || toks[first - 1].kind == EDG_TOK_COLON_COLON)) {
+            --first;
+          }
+          if (first < i && !toks[first].is_id("return")) {
+            report(toks[first], "misc-misleading-identifier", "identifier has right-to-left codepoints");
+          }
           break;
         }
       }
