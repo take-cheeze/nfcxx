@@ -2281,6 +2281,12 @@ module TakesBuffer
     name.match?(HOLDERS)
   end
 
+  # A std::vector of containers that a container is pushed into keeps the elements too, until it is cleared or ends; where it
+  # grows it moves the containers and their elements stay. So it is followed only where the function does nothing with the
+  # outer vector that hands out one of them (NEST_USES), so that none can have been moved out again.
+  NEST_PUSH = /\A_ZNSt6vectorI(S_I|St5dequeI|NSt7__cxx114listI|St3mapI|St3setI)\w*?E9push_backEO/.freeze
+  NEST_USES = /\A_ZNK?St6vectorI\w*?E(9push_backE|5clearEv|4sizeEv|5emptyEv|7reserveE|8capacityEv|C[12]Ev|D[12]Ev)/.freeze
+
   def self.build(forms)
     @bodies = {}
     @known = {}
@@ -2952,6 +2958,7 @@ class LocalLifetime
     @moved_to = {} # a call that moves a container's elements => {the argument that has them after it => the loan of that}
     @moved_count = 0
     @owned_src_loans = {} # implicit loans of an owned source: they grant the memory the container owns, not its header
+    @nested_loans = {} # those of the containers a vector of containers was given, which only its clear() and end release
     @byval = {}
     @byval_regs = {} # the by-value parameters' registers, known before the scan (see cast_place)
     f[3].drop(1).each { |p| @byval_regs[p[1]] = '*' + p[1] if bh(p) == 'param' && p.length == 4 && p[1].is_a?(String) && bh(p[3]) == 'byval' }
@@ -3037,7 +3044,7 @@ class LocalLifetime
         end
       end
       if bh(x) == 'call' && x.length == 5 && @infer_loan_ends && @layouts.lenient_init && !@layouts.rust && x[2].is_a?(IRSym) && x[2].sig == '&' &&
-         ((kind = TakesBuffer.kind(x[2].name)) || TakesBuffer.holder?(x[2].name))
+         ((kind = TakesBuffer.kind(x[2].name)) || TakesBuffer.holder?(x[2].name) || nest_push?(x))
         # What had pointers into the source's elements has them into the new owner's: a loan of that, for take_buffers.
         [0, 1].each do |i|
           next if i == 1 && kind != 'swap'
@@ -3048,6 +3055,7 @@ class LocalLifetime
           id = '&' + x[2].name + '@' + @moved_count.to_s
           @loans[id] = [place[0], 'exclusive', nil, place[1], ty, ty]
           @owned_src_loans[id] = true
+          @nested_loans[id] = true if !kind && TakesBuffer::NEST_PUSH.match?(x[2].name)
           (@moved_to[x.object_id] ||= {})[i] = id
         end
       end
@@ -6063,7 +6071,7 @@ class LocalLifetime
   # iterator is held), not a read of that object, another pointer into it, or a write of an object that a reference names.
   def loan_conflict(label, id, state, changes)
     if @layouts.lenient_init && !@layouts.rust
-      return unless changes && !@creating_loan && @owned_src_loans[id] && moves_elements?
+      return unless changes && !@creating_loan && @owned_src_loans[id] && (@nested_loans[id] ? releases_all? : moves_elements?)
       return if @report && !loan_held?(id, state)
     end
     diagnostic('loan-conflict', label + ' (' + id + ')', id)
@@ -6073,13 +6081,56 @@ class LocalLifetime
   # containers keep an element where it is, and what a function of the program does to the elements is not in its summary; pop_back, erase and
   # resize end only some pointers. A function that calls reserve or pop_back may push without a move.
   MOVES_ELEMENTS = /\A_ZN(St6vectorI|St7__cxx1112basic_stringI|Ss).*E(9push_back|12emplace_back|6insert|7emplace|7reserve|13shrink_to_fit|6assign|6append|aS|pL)|\A_ZNSt.*E5clearEv\z/.freeze
+  # A std::optional destroys what it holds, and with it the elements of a container.
+  ENDS_HELD = /\A_ZNSt8optionalI.*E(5resetEv|aSESt9nullopt_t|7emplaceI)/.freeze
   KEEPS_ROOM = /\A_ZN(St6vectorI|St7__cxx1112basic_stringI|Ss).*E(7reserve|8pop_back)/.freeze
+
+  # Whether the statement destroys every element of its container.
+  def releases_all?
+    f = @at && direct_callee(call_in(@nodes[@at][0]))
+    f && f.start_with?('_ZN') && f.end_with?('D1Ev', 'D2Ev', 'E5clearEv')
+  end
+
+  # Whether the call X pushes a container into a local vector of them that the function only ever uses in the ways of NEST_USES.
+  def nest_push?(x)
+    return false unless TakesBuffer::NEST_PUSH.match?(x[2].name) && x[3].is_a?(IRSym) && x[3].sig == '$'
+    (@nest_only ||= {}).fetch(x[3].name) do |n|
+      # (an inlined constructor stores the empty vector through registers that are its members' addresses)
+      members = {}
+      work = [@fn_form]
+      until work.empty?
+        e = work.pop
+        members[e[1]] = true if bh(e) == 'let' && bh(e[-1]) == 'offset' && e[-1][1].is_a?(IRSym) && e[-1][1].sig == '$' && e[-1][1].name == n
+        e.each { |y| work << y if y.is_a?(Array) }
+      end
+      @nest_only[n] = nest_use?(@fn_form, n, members)
+    end
+  end
+
+  def nest_use?(e, name, members)
+    return !(e.sig == '$' && e.name == name) if e.is_a?(IRSym)
+    return !members[e] if e.is_a?(String)
+    return true unless e.is_a?(Array)
+    case bh(e)
+    when 'decl', 'scope-end', 'drop-obligation', 'drop-live', 'drop-state', 'drop-state-if-live', 'drop-vacant', 'drop-maybe' then return true
+    when 'let' then return true if members[e[1]]
+    when 'store'
+      own = (e[2].is_a?(IRSym) && e[2].sig == '$' && e[2].name == name) || members[e[2]]
+      return true if own && bh(e[3]) == 'null'
+    when 'call'
+      if e[2].is_a?(IRSym) && e[3].is_a?(IRSym) && e[3].sig == '$' && e[3].name == name
+        return TakesBuffer::NEST_USES.match?(e[2].name) && e.drop(4).all? { |y| nest_use?(y, name, members) }
+      end
+    end
+    e.all? { |y| nest_use?(y, name, members) }
+  end
 
   def moves_elements?
     f = @at && direct_callee(call_in(@nodes[@at][0]))
     return false unless f
     # The end of the object that owns the memory, a temporary's too (`p = f().c_str();`), whatever its type.
     return true if f.start_with?('_ZN') && f.end_with?('D1Ev', 'D2Ev')
+    return true if f.match?(ENDS_HELD)
     return false unless f.match?(MOVES_ELEMENTS)
     @keeps_room ||= @nodes.each_index.select { |i| (g = direct_callee(call_in(@nodes[i][0]))) && g.match?(KEEPS_ROOM) }
     # (the function's one reserve is itself what moves the elements)
@@ -9107,7 +9158,7 @@ class LocalLifetime
       end
       next if ids.empty?
       to = kind == 'swap' ? 1 - i : 0
-      holds = !kind && i == 1 && TakesBuffer.holder?(name)
+      holds = !kind && i == 1 && (TakesBuffer.holder?(name) || TakesBuffer::NEST_PUSH.match?(name))
       id = (kind || holds) && (@moved_to[x.object_id] || {})[to]
       id = nil unless id && args[to] && args[to].length == 1 && args[to][0][0] == @loans[id][0] && args[to][0][1] == @loans[id][3]
       gone = lambda { |p| ids[owned_loan(base_origin(p))] }

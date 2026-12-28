@@ -4628,10 +4628,12 @@ References to the storage are good for the new object. Pointers to what the old 
 their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
 that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
 found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
-were found before, when every such pointer counted as dead: a vector moved into an element of a `vector<vector<int>>` that is
-cleared or ends. A `std::optional` of a container is the one exception (`TakesBuffer.holder?`): it holds the one object its
-constructor, `emplace` or assignment was given, so it is the new owner (`tests/borrowck/cases/moved_optional_bad.cpp`,
-`moved_optional_ok.cpp`). A `clear()` or `reset()` of a new owner is not yet found to end the pointers, after any move. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+were found before, when every such pointer counted as dead. Two owners are followed (`tests/borrowck/cases/moved_held_bad.cpp`,
+`moved_held_ok.cpp`): a `std::optional` of a container, which holds the one object its constructor, `emplace` or assignment was
+given (`TakesBuffer.holder?`; `reset()`, `emplace` and `= std::nullopt` end the elements' pointers), and a local vector of
+containers that a container is pushed into (`NEST_PUSH`), whose `clear()` and end release them while growth does not. The
+latter only where the function does nothing with the outer vector that hands out an element (`NEST_USES`), so that none was
+moved out again. Elsewhere, as for a callee's move or an element of a container of containers that is used, the new owner is not known. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
 
 ### What a vector's elements point to
 
