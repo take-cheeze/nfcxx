@@ -221,8 +221,10 @@ Accepted and ignored: `-O1` and up, and
 
 ## Compressed debug sections
 
-The output is written, then its debug sections are compressed by as many processes as there are processors, in shards of
-1 MiB, and what follows the loaded part is written again. As mold does, `zlib` (and `zlib-gabi`) is the system's zlib at
+The processes that write the output compress the debug sections they relocate, a slice of about 2 MiB at a time in shards of
+1 MiB, so that their bytes are never written as they are; the parent puts the shards together and writes what follows the
+loaded part again. (A section below 64 KiB is written first and compressed after; when a large one does not get smaller, the
+output is written again, whole.) The build ID is thus not the one of the same link without compression. As mold does, `zlib` (and `zlib-gabi`) is the system's zlib at
 level 1 and `zstd` its libzstd at level 3: the compiled linker opens them with `dlopen` (`scripts/nfld-codec.c`, called
 through mrbbc's `--module-natives`), CRuby through `zlib` and `fiddle` (`scripts/nfld-codec-ruby.rb`), so both write the
 same bytes. A zlib shard ends with a sync flush; a zstd shard is a frame.

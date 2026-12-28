@@ -3127,7 +3127,12 @@ module Nfld
       File.delete(@o.out) if File.file?(@o.out) # (/dev/null stays)
       File.binwrite(@o.out, "")
       write_file
-      compress_debug if @o.compress_debug
+      if @o.compress_debug && !compress_debug # (a section that does not get smaller stays as it is: written whole, then)
+        @unstreamed = true
+        File.binwrite(@o.out, "")
+        write_file
+        compress_debug
+      end
       File.chmod(0o755, @o.out) if File.file?(@o.out)
     rescue Error, SystemCallError
       File.delete(@o.out) if File.file?(@o.out)
@@ -3141,7 +3146,8 @@ module Nfld
         begin
           digests = write_slices(list)
         rescue Unsorted
-          digests = write_slices(slices(false))
+          list = slices(false)
+          digests = write_slices(list)
         end
         check
       end
@@ -3155,6 +3161,10 @@ module Nfld
     class Slice
       attr_reader :pos, :parts
       attr_accessor :cost, :digest
+      # A slice of a section that is compressed as it is made has, in place of being written: lead and room, the zeros before
+      # it and the bytes it stands for in the section; chunks, [checksum, compressed bytes, length] of each. data: the bytes of
+      # one that is nfld's own (merged strings).
+      attr_accessor :lead, :room, :chunks, :data
       def initialize(pos)
         @pos = pos
         @parts = []
@@ -3167,24 +3177,37 @@ module Nfld
     end
 
     SLICE = 8 << 20 # about what a slice costs, in bytes copied
+    STREAM_SLICE = 2 << 20 # of a compressed one, whose bytes cost more: the processes end closer together
+    STREAM_LEAST = 1 << 16 # smaller debug sections are written, then compressed
+    STREAM_COST = 4 # (compressing is the longer part: for the order in which slices are taken)
+
+    # Whether a section is compressed where it is made, its bytes never written as they are
+    def streamed?(o)
+      return false if !@o.compress_debug || @unstreamed || o.flags & SHF_ALLOC != 0 || o.type == SHT_NOBITS
+      o.name.start_with?(".debug_") && o.size >= STREAM_LEAST && o.inputs.all? { |s| !s.obj.nil? || !s.sources.nil? || s.size == 0 }
+    end
     RELOCATION_COST = 60 # (as many bytes)
 
     def cost(bytes, relocations) = bytes + relocations / 24 * RELOCATION_COST
 
     def slices(split)
       all = []
+      @streamed = {} # section -> its slices in the order of their places
       @outs.each do |o|
         next if o.type == SHT_NOBITS
         last = nil
+        stream = streamed?(o)
+        limit = stream ? STREAM_SLICE : SLICE
+        first = all.size
         o.inputs.each do |s|
           if s.obj.nil? # (nfld's own: a slice does not go over it)
             last = nil
             next
           end
           next if s.type == SHT_NOBITS || s.size == 0
-          parts_of(s, split).each do |part|
+          parts_of(s, split, limit).each do |part|
             more = cost(part[2] - part[1], part[4] - part[3])
-            if last.nil? || last.cost + more > SLICE
+            if last.nil? || last.cost + more > limit
               last = Slice.new(file_pos(s) + part[1])
               all << last
             end
@@ -3192,14 +3215,37 @@ module Nfld
             last.cost += more
           end
         end
+        lay_out(o, all, first) if stream
       end
       all
     end
 
+    # The slices of a streamed section, all[first..] and those of nfld's own bytes in it: what each stands for
+    def lay_out(o, all, first)
+      o.inputs.each do |s|
+        next if s.sources.nil?
+        at = 0
+        while at < s.data.bytesize
+          piece = Slice.new(file_pos(s) + at)
+          piece.data = s.data.byteslice(at, STREAM_SLICE)
+          piece.cost = piece.data.bytesize
+          all << piece
+          at += STREAM_SLICE
+        end
+      end
+      mine = all[first..].sort_by(&:pos)
+      mine.each_with_index do |slice, k|
+        slice.lead = k == 0 ? slice.pos - o.pos : 0
+        slice.room = (k + 1 < mine.size ? mine[k + 1].pos : o.pos + o.size) - slice.pos + slice.lead
+        slice.cost *= STREAM_COST
+      end
+      @streamed[o] = mine
+    end
+
     # Debug information of one file can be most of the output: it is cut between two relocations.
-    def parts_of(s, split)
+    def parts_of(s, split, limit)
       table = s.rela.nil? ? 0 : s.rela[1]
-      count = cost(s.size, table) / SLICE + 1
+      count = cost(s.size, table) / limit + 1
       return [[s, 0, s.size, 0, table]] if !split || count == 1 || s.flags & SHF_ALLOC != 0 || s.packed != 0 || !s.records.nil?
       parts = []
       low = 0
@@ -3229,10 +3275,15 @@ module Nfld
       list.map { |slice| write_slice(slice) } << own
     end
 
+    # Writes or compresses a slice; the digest of its bytes (none for nfld's own, which write_rest counts)
     def write_slice(slice)
-      out = slice_bytes(slice)
-      File.binwrite(@o.out, out, slice.pos)
-      build_id_hash? ? Digest::SHA256.digest(out) : ""
+      out = slice.data.nil? ? slice_bytes(slice) : slice.data
+      if slice.room.nil?
+        File.binwrite(@o.out, out, slice.pos)
+      else
+        slice.chunks = chunks_of(slice, out)
+      end
+      slice.data.nil? && build_id_hash? ? Digest::SHA256.digest(out) : ""
     end
 
     def slice_bytes(slice)
@@ -3273,9 +3324,10 @@ module Nfld
         text << part if build_id_hash?
       end
       @outs.each do |o|
+        stream = streamed?(o)
         o.inputs.each do |s|
           next if s.sources.nil?
-          File.binwrite(@o.out, s.data, file_pos(s))
+          File.binwrite(@o.out, s.data, file_pos(s)) unless stream
           text << s.data if build_id_hash?
         end
       end
@@ -3311,8 +3363,7 @@ module Nfld
         pipe.close
         Process.wait(pid)
         failed = true unless $?.success?
-        size = build_id_hash? ? 36 : 4
-        (0...text.bytesize / size).each { |k| digests[text.byteslice(size * k, 4).unpack("V")[0]] = text.byteslice(size * k + 4, size - 4) }
+        read_results(text, list, digests)
       end
       return digests if !failed && @errors.empty? && digests.none?(&:nil?)
       @errors.clear
@@ -3320,6 +3371,31 @@ module Nfld
     end
 
     MOST_SLICES = 1 << 13 # (their numbers fit in a pipe, whose reader comes later)
+
+    # What another process says of each slice it took: number, the digest, and the compressed chunks
+    def result(i, slice, digest)
+      chunks = slice.chunks || []
+      text = [i, digest.bytesize, chunks.size].pack("VVV") << digest
+      chunks.each { |sum, bytes, length| text << [sum, bytes.bytesize, length].pack("VVV") << bytes }
+      text
+    end
+
+    def read_results(text, list, digests)
+      at = 0
+      while at + 12 <= text.bytesize
+        i, size, count = text.byteslice(at, 12).unpack("VVV")
+        digests[i] = text.byteslice(at + 12, size)
+        at += 12 + size
+        next if count == 0
+        chunks = []
+        count.times do
+          sum, bytes, length = text.byteslice(at, 12).unpack("VVV")
+          chunks << [sum, text.byteslice(at + 12, bytes), length]
+          at += 12 + bytes
+        end
+        list[i].chunks = chunks
+      end
+    end
 
     def take_slices(list, queue)
       loop do
@@ -3337,7 +3413,7 @@ module Nfld
         done = false
         begin
           text = "".b
-          take_slices(list, queue) { |i, digest| text << [i].pack("V") << digest }
+          take_slices(list, queue) { |i, digest| text << result(i, list[i], digest) }
           if @errors.empty?
             answer.write(text)
             done = true

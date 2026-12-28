@@ -328,13 +328,22 @@ module Nfld
     SHF_COMPRESSED_OUT = 0x800
 
     # The debug sections of the written output are made zlib ones, and what follows the loaded part is written again
+    # false, with nothing changed, when a section that was compressed as it was made is not smaller that way
     def compress_debug
       back = @outs.select { |o| o.flags & SHF_ALLOC == 0 && o.type != SHT_NOBITS }
-      return if back.none? { |o| o.name.start_with?(".debug_") && o.size > 0 }
+      return true if back.none? { |o| o.name.start_with?(".debug_") && o.size > 0 }
+      zstd = @o.compress_debug == :zstd
+      made = {} # a streamed section -> its contents
+      (@streamed || {}).each do |o, slices|
+        chunks = []
+        slices.each { |slice| chunks.concat(slice.chunks) }
+        made[o] = compressed(o, chunks)
+        return false if made[o].bytesize >= o.size
+      end
       file = File.binread(@o.out)
       shards = [] # [section, from, to] in the file
       back.each do |o|
-        next unless o.name.start_with?(".debug_")
+        next unless o.name.start_with?(".debug_") && !made.key?(o)
         at = o.pos
         while at < o.pos + o.size
           to = at + Deflate::SHARD < o.pos + o.size ? at + Deflate::SHARD : o.pos + o.size
@@ -344,29 +353,26 @@ module Nfld
       end
       done = deflate_shards(file, shards)
       start = back.map(&:pos).min
-      zstd = @o.compress_debug == :zstd
       out = "".b
       out << file.byteslice(0, start)
       k = 0
       back.each do |o|
-        part = file.byteslice(o.pos, o.size)
-        if o.name.start_with?(".debug_") && o.size > 0
-          # Elf64_Chdr; then for zlib its two bytes, the shards, a last empty block and the checksum, for zstd the frames
-          packed = "".b
-          packed << [zstd ? 2 : 1, 0, o.size, o.align].pack("VVQ<Q<")
-          packed << "\x78\x01".b unless zstd
-          sum = 1
+        packed = made[o]
+        if packed.nil? && o.name.start_with?(".debug_") && o.size > 0
+          chunks = []
           while k < shards.size && shards[k][0].equal?(o)
-            packed << done[k][1]
-            sum = Deflate.adler32_join(sum, done[k][0], shards[k][2] - shards[k][1]) unless zstd
+            chunks << [done[k][0], done[k][1], shards[k][2] - shards[k][1]]
             k += 1
           end
-          packed << "\x03\0".b << [sum].pack("N") unless zstd
-          if packed.bytesize < o.size
-            part = packed
-            o.flags |= SHF_COMPRESSED_OUT
-            o.align = 8
-          end
+          packed = compressed(o, chunks)
+          packed = nil if packed.bytesize >= o.size
+        end
+        if packed.nil?
+          part = file.byteslice(o.pos, o.size)
+        else
+          part = packed
+          o.flags |= SHF_COMPRESSED_OUT
+          o.align = 8
         end
         at = Nfld.align(out.bytesize, o.align)
         out << "\0".b * (at - out.bytesize)
@@ -381,6 +387,44 @@ module Nfld
       out.bytesplice(0, head.bytesize, head)
       out << tail
       File.binwrite(@o.out, out)
+      true
+    end
+
+    # A section's contents from its chunks, [checksum, compressed bytes, length]: Elf64_Chdr; then for zlib its two bytes, the
+    # chunks, a last empty block and the checksum, for zstd the frames
+    def compressed(o, chunks)
+      zstd = @o.compress_debug == :zstd
+      packed = "".b
+      packed << [zstd ? 2 : 1, 0, o.size, o.align].pack("VVQ<Q<")
+      packed << "\x78\x01".b unless zstd
+      sum = 1
+      chunks.each do |checksum, bytes, length|
+        packed << bytes
+        sum = Deflate.adler32_join(sum, checksum, length) unless zstd
+      end
+      packed << "\x03\0".b << [sum].pack("N") unless zstd
+      packed
+    end
+
+    # [checksum, compressed bytes, length] of each Deflate::SHARD of a streamed slice's bytes, with the zeros around them
+    def chunks_of(slice, bytes)
+      run = bytes
+      if slice.lead > 0 || slice.room != bytes.bytesize
+        run = "".b
+        run << "\0".b * slice.lead
+        run << bytes
+        run << "\0".b * (slice.room - run.bytesize)
+      end
+      z = (@compressor ||= compressor)
+      chunks = []
+      at = 0
+      while at < run.bytesize
+        to = at + Deflate::SHARD < run.bytesize ? at + Deflate::SHARD : run.bytesize
+        sum, packed_bytes = packed(z, run, [nil, at, to])
+        chunks << [sum, packed_bytes, to - at]
+        at = to
+      end
+      chunks
     end
 
     # [checksum, bytes] of each shard, by as many processes as there are processors
