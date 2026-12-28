@@ -1,4 +1,5 @@
 // A class assigned through a reference cast from a scalar, and read back through one (OpenFOAM's compressedSend).
+// EXPECT: 0
 struct V { double v[3]; };
 struct W {
   double v[3];
