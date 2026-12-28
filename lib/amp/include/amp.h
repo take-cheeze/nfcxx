@@ -247,7 +247,7 @@ struct runtime {
   std::recursive_mutex mutex;
   sycl::queue queue;
   std::vector<source *> sources;
-  std::vector<std::pair<const char *, size_t>> arrays;  // live concurrency::array objects, to refuse reference captures
+  std::vector<std::pair<const char *, size_t>> arrays;  // live array and texture objects, which kernels may refer to
 };
 // never destroyed: views with static storage may die after any other static object
 inline runtime &rt() { static runtime *r = new runtime; return *r; }
@@ -322,28 +322,62 @@ inline void host_access(source *s, bool write) {
   if (write) s->dev_valid = false;
 }
 
-// A launch: the sources the closure's bytes point into are uploaded and marked as written by the kernel.
-inline void prepare_launch(const void *closure, size_t size) {
-  runtime &r = rt();
-  const char *bytes = static_cast<const char *>(closure);
-  std::vector<source *> used;
-  for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
-    char *p;
-    std::memcpy(&p, bytes + off, sizeof(p));
-    for (const auto &a : r.arrays)
-      if (p >= a.first && p < a.first + a.second)
-        throw runtime_exception("amp: a kernel captured a concurrency::array by reference; capture an array_view of it");
-    for (source *s : r.sources)
-      if (p == s->dev && std::find(used.begin(), used.end(), s) == used.end()) used.push_back(s);
-  }
-  for (source *s : used) {
-    if (!s->dev_valid) {
-      std::memcpy(s->dev, s->host, s->bytes);
-      s->dev_valid = true;
+// A launch. A kernel that captured an array or a texture by reference holds the address of the object, in the program's
+// memory: for the length of the launch the closure points to a copy of the object that the accelerator can address. The
+// sources that the closure, or such an object, points into are uploaded and marked as written by the kernel.
+class launch {
+ public:
+  launch(void *closure, size_t size) {
+    runtime &r = rt();
+    char *bytes = static_cast<char *>(closure);
+    std::vector<std::pair<const char *, char *>> copies;  // object, its copy
+    for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
+      char *p;
+      std::memcpy(&p, bytes + off, sizeof(p));
+      for (const auto &a : r.arrays) {
+        if (p < a.first || p >= a.first + a.second) continue;
+        char *copy = nullptr;
+        for (const auto &c : copies)
+          if (c.first == a.first) copy = c.second;
+        if (!copy) {
+          copy = static_cast<char *>(sycl::malloc_shared(a.second, r.queue));
+          if (!copy) throw runtime_exception("amp: out of accelerator memory");
+          mirrors_.push_back(copy);
+          std::memcpy(copy, a.first, a.second);
+          copies.push_back({a.first, copy});
+          scan(a.first, a.second);
+        }
+        char *q = copy + (p - a.first);
+        std::memcpy(bytes + off, &q, sizeof(q));
+        break;
+      }
     }
-    s->host_valid = false;
+    scan(bytes, size);
+    for (source *s : used_) {
+      if (!s->dev_valid) {
+        std::memcpy(s->dev, s->host, s->bytes);
+        s->dev_valid = true;
+      }
+      s->host_valid = false;
+    }
   }
-}
+  launch(const launch &) = delete;
+  ~launch() {
+    for (char *m : mirrors_) sycl::free(m, rt().queue);
+  }
+
+ private:
+  std::vector<source *> used_;
+  std::vector<char *> mirrors_;
+  void scan(const char *bytes, size_t size) {
+    for (size_t off = 0; off + sizeof(char *) <= size; off += sizeof(char *)) {
+      char *p;
+      std::memcpy(&p, bytes + off, sizeof(p));
+      for (source *s : rt().sources)
+        if (p == s->dev && std::find(used_.begin(), used_.end(), s) == used_.end()) used_.push_back(s);
+    }
+  }
+};
 
 }  // namespace details
 #endif
@@ -794,7 +828,7 @@ template <int D0, int D1, int D2, class F> void parallel_for_each(const tiled_ex
   details::tiled_kernel<F, D0, D1, D2> k{f};
 #ifndef __NFCXX_SYCL_DEVICE__
   std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
-  details::prepare_launch(&k, sizeof(k));
+  details::launch launching(&k, sizeof(k));
   sycl::queue &q = details::rt().queue;
 #else
   sycl::queue q;
@@ -819,7 +853,7 @@ template <int N, class F> void parallel_for_each(const extent<N> &e, const F &f)
   details::kernel<N, F> k{e, f};
 #ifndef __NFCXX_SYCL_DEVICE__
   std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
-  details::prepare_launch(&k, sizeof(k));
+  details::launch launching(&k, sizeof(k));
   sycl::queue &q = details::rt().queue;
 #else
   sycl::queue q;
@@ -873,6 +907,54 @@ namespace precise_math { NFCXX_AMP_MATH }
 #undef NFCXX_AMP_MATH
 #undef NFCXX_AMP_MATH1
 #undef NFCXX_AMP_MATH2
+
+// ------------------------------------------------------------------------------------------------ direct3d intrinsics
+
+// HLSL's intrinsics. Missing: noise (HLSL no longer has it either) and direct3d_printf and friends.
+namespace direct3d {
+inline float abs(float x) { return sycl::fabs(x); }
+inline int abs(int x) { return x < 0 ? (int)(0u - (unsigned)x) : x; }
+inline float clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
+inline int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
+inline int imax(int a, int b) { return a > b ? a : b; }
+inline int imin(int a, int b) { return a < b ? a : b; }
+inline unsigned umax(unsigned a, unsigned b) { return a > b ? a : b; }
+inline unsigned umin(unsigned a, unsigned b) { return a < b ? a : b; }
+inline float mad(float x, float y, float z) { return x * y + z; }
+inline int mad(int x, int y, int z) { return x * y + z; }
+inline unsigned mad(unsigned x, unsigned y, unsigned z) { return x * y + z; }
+inline float radians(float degrees) { return degrees * 0.01745329251994f; }
+inline float rcp(float x) { return 1.0f / x; }
+inline float saturate(float x) { return x > 1.0f ? 1.0f : x > 0.0f ? x : 0.0f; }
+inline int sign(float x) { return (x > 0.0f) - (x < 0.0f); }
+inline int sign(int x) { return (x > 0) - (x < 0); }
+inline float step(float edge, float x) { return x >= edge ? 1.0f : 0.0f; }
+inline float smoothstep(float lo, float hi, float x) {
+  const float t = saturate((x - lo) / (hi - lo));
+  return t * t * (3.0f - 2.0f * t);
+}
+inline unsigned countbits(unsigned x) {
+  x -= (x >> 1) & 0x55555555u;
+  x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+  return (((x + (x >> 4)) & 0x0f0f0f0fu) * 0x01010101u) >> 24;
+}
+inline unsigned reversebits(unsigned x) {
+  x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
+  x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);
+  x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4);
+  x = ((x >> 8) & 0x00ff00ffu) | ((x & 0x00ff00ffu) << 8);
+  return (x >> 16) | (x << 16);
+}
+// the position of the highest or lowest bit that is set (of a negative int, the highest that is clear); -1 for none
+inline int firstbithigh(unsigned x) {
+  int n = -1;
+  for (; x; x >>= 1) n++;
+  return n;
+}
+inline int firstbithigh(int x) { return firstbithigh((unsigned)(x < 0 ? ~x : x)); }
+inline int firstbitlow(unsigned x) { return x ? (int)countbits((x & (0u - x)) - 1u) : -1; }
+inline int firstbitlow(int x) { return firstbitlow((unsigned)x); }
+}  // namespace direct3d
 
 }  // namespace Concurrency
 

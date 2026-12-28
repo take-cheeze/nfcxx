@@ -10,7 +10,7 @@ root=$(cd ../.. && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 fail=0
-tests=(saxpy views array_atomics tiles textures)
+tests=(saxpy views array_atomics tiles textures refs math)
 nfcxx_tests=(restrict)
 have_nfcxx=0
 [ -x "$root/build/edg/bin/eccp" ] && have_nfcxx=1

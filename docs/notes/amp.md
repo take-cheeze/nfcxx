@@ -103,11 +103,18 @@ and on Vulkan (lavapipe). shampoo states no licence, so the script takes a check
 use the author's `will` library; `tests/amp/shampoo/will_shim.hpp` stands in for the part they need, and the script
 rewrites uses of an MSVC `__declspec(property)` member to its getter.
 
+## Math
+
+`fast_math` and `precise_math` give the same `float` results. `<amp_math.h>` has the rest of them and the `double` overloads
+of `precise_math` (not tried on Vulkan); `concurrency::direct3d` has HLSL's intrinsics. Vulkan has no `log1p`, `expm1` or
+`erf`, so those are computed from `log` and `exp`; `erf` and `erfc` are good to a few millionths. Missing: `lgamma`,
+`tgamma`, `erfinv`, `erfcinv`, `remquo` and `noise`.
+
 ## Differences and limits
 
 - Function pointer and member pointer types do not print their restriction.
-- A kernel cannot capture an `array` by reference on a GPU (SYCL has no reference captures); the launch throws. Capture an
-  `array_view` of it.
+- A kernel may capture an `array` or a `texture` by reference. SYCL has no reference captures, so for the length of the
+  launch the closure points to a copy of the object that the accelerator can address.
 - `index` is also a POSIX function. `<amp.h>` hides it only when it comes before any header that includes `<strings.h>`
   (`<cstring>`, `<string>`, ...). Include `<amp.h>` first, or write `concurrency::index`.
 - `extent` of an `array_view` or `array` is a plain data member, where MSVC has a read-only property: do not assign to it.

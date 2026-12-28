@@ -37,14 +37,8 @@ int main() {
     parallel_for_each(extent<1>(0), [=](index<1> i) restrict(amp) { s[i] = 0; });
   } catch (const invalid_compute_domain &) { threw = 1; }
   CHECK(threw);
-#ifndef AMP_CPU
-  // a GPU kernel cannot reach an array captured by reference: the launch refuses it
-  threw = 0;
-  try {
-    parallel_for_each(other.extent, [&](index<1> i) restrict(amp) { other[i] += 1; });
-  } catch (const runtime_exception &) { threw = 1; }
-  CHECK(threw);
-#endif
+  parallel_for_each(other.extent, [&](index<1> i) restrict(amp) { other[i] += 1; });
+  CHECK(ov[999] == 1999);
   std::printf(bad ? "array_atomics FAIL %d\n" : "array_atomics ok\n", bad);
   return bad != 0;
 }
