@@ -999,6 +999,8 @@ std::vector<std::string> extract_compiler_flags(const std::vector<std::string> &
     } else if (a == "-x" && i + 1 < raw_args.size()) {
       out.push_back(a);
       out.push_back(raw_args[++i]);
+    } else if (a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0) {
+      out.push_back("-fopenmp"); /* tier2_checks.cc: openmp-exception-escape */
     }
   }
   return out;

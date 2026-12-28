@@ -596,9 +596,17 @@ bool run_tier2_checks(const SourceBuffer &buf,
   }
 
   /* User / compile_commands flags */
+  unsetenv("EDG_TIDY_OPENMP");
   for (size_t i = 0; i < extra_flags.size(); ++i) {
     const std::string &f = extra_flags[i];
     if (f.rfind("-std=", 0) == 0) continue; /* already mapped */
+    /* EDG has no OpenMP and rejects the option: openmp-exception-escape
+       reads the pragmas itself. */
+    if (f.rfind("-fopenmp", 0) == 0) {
+      setenv("EDG_TIDY_OPENMP", "1", 1);
+      args.push_back("-D_OPENMP=201511");
+      continue;
+    }
     if (f == "-x" && i + 1 < extra_flags.size()) {
       ++i;
       continue;

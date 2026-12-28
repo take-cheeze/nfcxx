@@ -1878,3 +1878,303 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace own
+
+/* openmp-exception-escape.  EDG ignores OpenMP pragmas, so the structured
+   block of each is found in the text: the statement starting on the next
+   line of code. */
+namespace omp {
+
+struct Region {
+  std::string directive;
+  bool loop;
+};
+
+/* (line, column) of a structured block -> the directives in front of it. */
+static std::map<std::pair<long, long>, std::vector<Region> > g_regions;
+static std::set<std::string> g_read;
+
+static void read_regions(const char *path) {
+  if (path == NULL || !g_read.insert(path).second) return;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) return;
+  std::string text;
+  char buf[4096];
+  for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+  fclose(f);
+  std::vector<Region> pending;
+  long line = 0;
+  bool comment = false;
+  for (size_t at = 0; at < text.size();) {
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    std::string l = text.substr(at, end - at);
+    at = end + 1;
+    ++line;
+    while (!l.empty() && l[l.size() - 1] == '\r') l.erase(l.size() - 1);
+    size_t p = 0;
+    for (;;) {
+      if (comment) {
+        const size_t c = l.find("*/", p);
+        if (c == std::string::npos) {
+          p = l.size();
+          break;
+        }
+        comment = false;
+        p = c + 2;
+      }
+      p = l.find_first_not_of(" \t", p);
+      if (p == std::string::npos) p = l.size();
+      if (l.compare(p, 2, "/*") != 0) break;
+      comment = true;
+      p += 2;
+    }
+    if (p >= l.size() || l.compare(p, 2, "//") == 0) continue;
+    if (l[p] != '#') {
+      if (!pending.empty()) g_regions[std::make_pair(line, (long)p + 1)] = pending;
+      pending.clear();
+      continue;
+    }
+    while (!l.empty() && l[l.size() - 1] == '\\' && at < text.size()) {
+      end = text.find('\n', at);
+      if (end == std::string::npos) end = text.size();
+      l.erase(l.size() - 1);
+      l += " " + text.substr(at, end - at);
+      at = end + 1;
+      ++line;
+    }
+    std::vector<std::string> words;
+    std::string word;
+    for (size_t i = p + 1; i <= l.size(); ++i) {
+      if (i < l.size() && (isalnum((unsigned char)l[i]) || l[i] == '_')) {
+        word += l[i];
+        continue;
+      }
+      if (!word.empty()) words.push_back(word);
+      word.clear();
+      if (i < l.size() && l[i] != ' ' && l[i] != '\t') break;
+    }
+    if (words.size() < 3 || words[0] != "pragma" || words[1] != "omp") continue;
+    static const char *const names[] = {"parallel", "for",      "sections", "section", "single",     "task",
+                                        "taskgroup", "taskloop", "simd",    "critical", "master",     "masked",
+                                        "ordered",   "target",   "teams",   "distribute", "loop",     "atomic"};
+    Region r;
+    r.loop = false;
+    for (size_t i = 2; i < words.size(); ++i) {
+      bool known = false;
+      for (const char *n : names) known = known || words[i] == n;
+      if (!known) break;
+      r.directive += (r.directive.empty() ? "" : " ") + words[i];
+      r.loop = r.loop || words[i] == "for" || words[i] == "simd" || words[i] == "taskloop" ||
+               words[i] == "distribute" || words[i] == "loop";
+    }
+    if (!r.directive.empty() && r.directive != "atomic") pending.push_back(r);
+  }
+}
+
+typedef std::set<a_type_ptr> Thrown;
+
+static a_type_ptr plain(a_type_ptr t) {
+  if (t == NULL) return NULL;
+  return skip_typerefs(flow::deref_type(t));
+}
+
+static std::map<a_routine_ptr, Thrown> g_routines;
+static std::set<a_routine_ptr> g_busy;
+
+static Thrown of_routine(a_routine_ptr r);
+
+struct Escape {
+  Thrown out;
+
+  void constant(a_constant_ptr c, const Thrown &handled) {
+    if (c == NULL) return;
+    if (c->kind == ck_dynamic_init) {
+      dinit(c->variant.dynamic_init.ptr, handled);
+    } else if (c->kind == ck_aggregate) {
+      for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) constant(e, handled);
+    }
+  }
+  void called(a_routine_ptr r) {
+    const Thrown t = of_routine(r);
+    out.insert(t.begin(), t.end());
+  }
+  void dinit(a_dynamic_init_ptr d, const Thrown &handled) {
+    if (d == NULL) return;
+    switch (d->kind) {
+      case dik_expression:
+      case dik_class_result_via_ctor:
+        expr(d->variant.expression, handled);
+        break;
+      case dik_constructor:
+        called(d->variant.constructor.ptr);
+        for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) expr(a, handled);
+        break;
+      case dik_constant:
+      case dik_nonconstant_aggregate:
+        constant(d->variant.constant.ptr, handled);
+        break;
+      default:
+        break;
+    }
+  }
+  void expr(an_expr_node_ptr e, const Thrown &handled) {
+    if (e == NULL) return;
+    switch (e->kind) {
+      case enk_temp_init:
+        dinit(e->variant.init.dynamic_init, handled);
+        break;
+      case enk_object_lifetime:
+        expr(e->variant.object_lifetime.expr, handled);
+        break;
+      case enk_new_delete:
+        if (e->variant.new_delete != NULL) {
+          for (an_expr_node_ptr a = e->variant.new_delete->arg; a != NULL; a = a->next) expr(a, handled);
+          dinit(e->variant.new_delete->dynamic_init, handled);
+        }
+        break;
+      case enk_throw:
+        if (e->variant.throw_info == NULL) {
+          out.insert(handled.begin(), handled.end());
+        } else {
+          dinit(e->variant.throw_info->dynamic_init, handled);
+          a_type_ptr t = plain(e->variant.throw_info->type);
+          if (t != NULL) out.insert(t);
+        }
+        break;
+      case enk_condition:
+        if (e->variant.condition != NULL) {
+          dinit(e->variant.condition->dynamic_init, handled);
+          expr(e->variant.condition->expr, handled);
+        }
+        break;
+      case enk_statement:
+        stmts(e->variant.statement, handled);
+        break;
+      case enk_operation: {
+        flow::Call c;
+        if (flow::call_of(e, c)) called(c.routine);
+        for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) expr(o, handled);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  void stmts(a_statement_ptr s, const Thrown &handled) {
+    for (; s != NULL; s = s->next) one(s, handled);
+  }
+  void one(a_statement_ptr s, const Thrown &handled) {
+    switch (s->kind) {
+      case stmk_block:
+        stmts(s->variant.block.statements, handled);
+        break;
+      case stmk_init:
+        dinit(s->variant.dynamic_init, handled);
+        break;
+      case stmk_return:
+        expr(s->expr, handled);
+        dinit(s->variant.return_dynamic_init, handled);
+        break;
+      case stmk_if:
+        expr(s->expr, handled);
+        stmts(s->variant.if_stmt.then_statement, handled);
+        stmts(s->variant.if_stmt.else_statement, handled);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        expr(s->expr, handled);
+        stmts(s->variant.loop_statement, handled);
+        break;
+      case stmk_for:
+        if (s->variant.for_loop.extra_info != NULL) {
+          stmts(s->variant.for_loop.extra_info->initialization, handled);
+          expr(s->variant.for_loop.extra_info->increment, handled);
+        }
+        expr(s->expr, handled);
+        stmts(s->variant.for_loop.statement, handled);
+        break;
+      case stmk_range_based_for:
+        stmts(s->variant.range_based_for_loop.statement, handled);
+        break;
+      case stmk_switch:
+        expr(s->expr, handled);
+        stmts(s->variant.switch_stmt.body_statement, handled);
+        break;
+      case stmk_try_block: {
+        if (s->variant.try_block == NULL) break;
+        Escape body;
+        body.stmts(s->variant.try_block->statement, handled);
+        Thrown left = body.out;
+        for (a_handler_ptr h = s->variant.try_block->handlers; h != NULL; h = h->next) {
+          a_type_ptr want = h->parameter != NULL ? plain(h->parameter->type) : NULL;
+          Thrown caught;
+          for (Thrown::iterator it = left.begin(); it != left.end();) {
+            if (h->parameter == NULL || *it == want || (want != NULL && is_derived_from(*it, want))) {
+              caught.insert(*it);
+              it = left.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          stmts(h->statement, caught);
+        }
+        out.insert(left.begin(), left.end());
+        break;
+      }
+      case stmk_expr:
+        expr(s->expr, handled);
+        break;
+      default:
+        break;
+    }
+  }
+};
+
+/* What a call of `r` may throw, from its body; an unknown one says nothing. */
+static Thrown of_routine(a_routine_ptr r) {
+  if (r == NULL || !r->defined || r->is_deleted || r->function_def_number == NULL_function_def_number) return Thrown();
+  std::map<a_routine_ptr, Thrown>::iterator it = g_routines.find(r);
+  if (it != g_routines.end()) return it->second;
+  if (!g_busy.insert(r).second) return Thrown();
+  Escape e;
+  a_scope_ptr fscope = scope_for_routine_or_null(r);
+  if (fscope != NULL) e.stmts(fscope->assoc_block, Thrown());
+  g_busy.erase(r);
+  g_routines[r] = e.out;
+  return e.out;
+}
+
+static void statement_hook(a_statement_ptr s) {
+  if (getenv("EDG_TIDY_OPENMP") == NULL || s->position.seq == 0) return;
+  a_line_number line = 0;
+  a_source_position pos = s->position;
+  if (!tidy_in_primary(&pos, &line)) return;
+  a_const_char *fname = NULL, *full = NULL;
+  a_boolean at_end = FALSE;
+  a_line_number physical = 0;
+  conv_seq_to_file_and_line(pos.seq, &fname, &full, &physical, &at_end);
+  read_regions(full);
+  const long col = (long)g_columns.byte_col((uint32_t)line, (uint32_t)pos.column);
+  std::map<std::pair<long, long>, std::vector<Region> >::iterator it = g_regions.find(std::make_pair((long)line, col));
+  if (it == g_regions.end()) return;
+  Escape e;
+  e.one(s, Thrown());
+  if (e.out.empty()) return;
+  for (const Region &r : it->second) {
+    a_source_position at = s->position;
+    if (r.loop && s->kind == stmk_for && s->variant.for_loop.statement != NULL) {
+      at = s->variant.for_loop.statement->position;
+    }
+    const std::string msg = "an exception thrown inside of the OpenMP '" + r.directive +
+                            "' region is not caught in that same region";
+    tidy_report(&at, "openmp-exception-escape", msg.c_str());
+  }
+}
+
+static RegisterSem reg([] {
+  SemExtension e;
+  e.statement = statement_hook;
+  return e;
+}());
+
+}  // namespace omp
