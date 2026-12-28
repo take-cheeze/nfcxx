@@ -179,6 +179,8 @@ struct LowerOptions {
   // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)
   // runs the builtin with no lookup.
   bool no_core_first = false;
+  // CASE_GUARD off (--no-case-guard): a literal of a `when` is tested in place only where the program proves == and === the core's.
+  bool no_case_guard = false;
   // --no-core-natives: no native method of a name CORE_FIRST answers is on the class chain of an Array, String, Hash, closure or
   // Integer, so the rule also holds for a name a native has elsewhere (File#size). The runtime raises when one is registered.
   // With --sym-names only (the check compares names).
@@ -271,6 +273,9 @@ struct LowerOptions {
   // register, so the runtime can say where the program is (mrbbc_source_positions: caller, a native's location). Needs the
   // program's debug information (mrbc -g). Off (the default), the output is unchanged.
   bool source_positions = false;
+  // --coverage-map=FILE: emit mrbbc_cov_hit(site_id) at every lowered source line and write site_id<TAB>file<TAB>line
+  // entries to FILE (used with MRBBC_COVERAGE_OUT at run time for line coverage).
+  std::string coverage_map;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

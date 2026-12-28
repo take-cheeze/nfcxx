@@ -111,7 +111,7 @@ W="-Wl,--wrap=malloc -Wl,--defsym=aliased=origin -Wl,--defsym=number=1 -Wl,--def
 gcc "${nfld[@]}" $W -o from-gz gz.o && gcc "${nfld[@]}" $W -o from-plain plain.o
 says "compressed debug sections" "" sh -c 'for s in info line str macro abbrev; do for f in gz plain; do objcopy -O binary --only-section=.debug_$s --set-section-flags .debug_$s=alloc from-$f $f.$s 2> /dev/null; done; [ -s gz.$s ] && cmp gz.$s plain.$s; done'
 # TLS descriptors: in a library, and gone from a program
-for std in gnu2 gnu; do
+for std in $dialects; do
   g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-lib.o "$here/shlib.cpp"; g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-main.o "$here/main.cpp"; g++ -O2 -fPIC -mtls-dialect=$std -c -o tls-other.o "$here/other.cpp"
   mkdir -p tls-sys by-new; g++ -shared -Wl,-soname,libsh.so -o tls-sys/libsh.so tls-lib.o; g++ "${nfld[@]}" -shared -Wl,-soname,libsh.so -o by-new/libsh.so tls-lib.o
   for how in "-fPIC -pie" "-fPIC -no-pie"; do
@@ -121,7 +121,7 @@ for std in gnu2 gnu; do
   done
   same "TLS $std" g++ -static tls-main.o tls-other.o; same "TLS $std" g++ -pie tls-main.o tls-other.o
 done
-g++ "${nfld[@]}" -shared -o by-new/libsh.so tls-lib.o # (the last: gnu)
+g++ "${nfld[@]}" -shared -o by-new/libsh.so tls-lib.o # (the last: not descriptors)
 # the build's hash, both hash tables, a map, the stack's size
 echo 'int main(void) { return 0; }' > t-id.c
 gcc "${nfld[@]}" -o id1 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -o id2 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -DX -g -o id3 t-id.c -Wl,--build-id=sha1
@@ -235,8 +235,9 @@ inside: .quad named+6
 END
 for flags in "-O2 -g" "-O1 -g -fPIC" "-O2 -g -gz" "-O2 -fno-pic -no-pie"; do same "strings $flags" gcc $flags -DSAME str1.c str2.c str3.s; done
 if command -v clang > /dev/null; then clang -w -c -O2 -g -DSAME str1.c -o strc1.o && clang -w -c -O2 -g str2.c -o strc2.o && same "strings of clang" gcc strc1.o strc2.o str3.s; fi
-gcc -g -O2 -c str1.c str2.c str3.s; gcc "${nfld[@]}" -o once str1.o str2.o str3.o; gcc "${nfld[@]}" -Wl,-O0 -o twice str1.o str2.o str3.o
-says "a string is there once" "1 3" sh -c 'echo $(for f in once twice; do grep -ao "a string of both" $f | wc -l; done)'
+gcc -g -O2 -c str1.c str2.c str3.s; gcc -o ref str1.o str2.o str3.o; gcc "${nfld[@]}" -o once str1.o str2.o str3.o; gcc "${nfld[@]}" -Wl,-O0 -o twice str1.o str2.o str3.o
+# (once for each alignment that a file gives its strings, two on AArch64)
+says "a string is there once" "$(grep -ao "a string of both" ref | wc -l | tr -d ' ') 3" sh -c 'echo $(for f in once twice; do grep -ao "a string of both" $f | wc -l; done)'
 names() { readelf --debug-dump=info "$1" | sed -n 's/(indirect[^)]*)//; s/.*DW_AT_\(name\|producer\|comp_dir\) *://p' | sort; }
 if [ "$(names once)" = "$(names twice)" ] && [ "$(names once | wc -l)" -gt 10 ]; then ok; else bad "debug names of merged strings"; fi
 same_bytes str1.o str2.o str3.o
@@ -265,7 +266,8 @@ fn main() {
 END
   echo '#[no_mangle] pub extern "C" fn twice(x: i32) -> i32 { format!("{}", x).len() as i32 + x * 2 }' > rl.rs
   printf '#include <stdio.h>\nint twice(int); int main(void) { printf("%%d\\n", twice(21)); return 0; }\n' > userl.c
-  rust=(-C linker=gcc -C "link-arg=-B$repo/scripts/nfld-bin" -C link-self-contained=no)
+  rust=(-C linker=gcc -C "link-arg=-B$repo/scripts/nfld-bin")
+  [ "$arch" != x86_64 ] || rust+=(-C link-self-contained=no) # (rustc's own lld, which other machines have not)
   rustc -O r.rs -o rprog "${rust[@]}" 2> err && says "a Rust program" "2 14 true" ./rprog || { bad "rustc"; head -5 err; }
   rustc --crate-type cdylib rl.rs -o librl.so "${rust[@]}" 2> err && gcc "${nfld[@]}" -o userl userl.c -L. -lrl -Wl,-rpath,'$ORIGIN' &&
     says "a Rust cdylib" "44" ./userl && says "what it exports" "twice" sh -c "nm -D --defined-only librl.so | sed 's/.* //'" || { bad "rustc --crate-type cdylib"; head -5 err; }
@@ -355,6 +357,60 @@ refuses "-r with -shared" -r -shared rel1.o
 leaves "-r with --gc-sections" -r --gc-sections rel1.o
 gcc -shared -fPIC -o relso.so relc.c; refuses "a shared library in a -r link" -r rel1.o relso.so
 refuses "duplicate symbol main" -r rel1.o rel.o
+
+# 0xff00 sections or more: their number and the symbols' sections are beside the header and the symbol table
+if [ "$arch" = aarch64 ]; then
+  awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  bl f0\n  bl f32999\n  adrp x0, v32999\n  ldr w0, [x0, #:lo12:v32999]\n  mov x8, #93\n  svc #0";
+    for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: adrp x0, local%d\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+else
+  awk 'BEGIN { n = 33000; print ".text\n.globl _start\n_start:\n  call f0\n  call f32999\n  mov v32999(%rip), %edi\n  mov $60, %eax\n  syscall";
+  for (i = 0; i < n; i++) printf ".section .text.f%d,\"ax\"\n.globl f%d\nf%d: lea local%d(%%rip), %%rax\n  ret\n.section .data.v%d,\"aw\"\n.globl v%d\nv%d: .long %d\nlocal%d: .long 0\n", i, i, i, i, i, i, i, i == n - 1 ? 42 : i, i }' > many.s
+fi
+as many.s -o many.o
+says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' -o new many.o && ./new; echo \$?"
+says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
+leaves "-r: more than 65279 sections" -r many.o
+
+# debug sections compressed with zstd (when the compiler and assembler make them)
+if command -v zstd > /dev/null; then
+  says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"
+fi
+echo '#include <stdio.h>
+int main(void) { puts("zstd"); return 0; }' > zs.c
+if gcc -g -gz=zstd -c zs.c -o zs.o 2> /dev/null && readelf -t zs.o | grep -q ZSTD; then
+  if gcc "${nfld[@]}" -no-pie -o new zs.o; then
+    says "-gz=zstd" zstd ./new
+    says "-gz=zstd: the lines" "zs.c:2" sh -c "addr2line -e new \$(nm new | awk '/ T main$/{print \$1}') | sed 's/.*\///'"
+  else
+    bad "-gz=zstd: the link"
+  fi
+fi
+
+# -z pack-relative-relocs: the relative relocations in .relr.dyn, when the C library can apply them (it names the version
+# GLIBC_ABI_DT_RELR); else they stay in .rela.dyn. Tables of pointers, far apart and at an odd address.
+{ echo '#include <stdio.h>'; echo 'static int y[500]; int *tab[] = {'; for i in $(seq 0 499); do echo "y+$i,"; done; echo '};'
+  cat <<'END'
+struct __attribute__((packed)) Odd { char c; int *p; } odd = {1, y + 7};
+struct Far { int *a; long gap[100]; int *b[3]; } far = {y, {0}, {y + 1, y + 2, y + 3}};
+int main(void) {
+  int wrong = 0;
+  for (int i = 0; i < 500; i++) wrong += tab[i] != y + i;
+  printf("%d %d %d %d\n", wrong, odd.p == y + 7, far.a == y, far.b[2] == y + 3);
+  return 0;
+}
+END
+} > relr.c
+knows_relr=$(readelf -W -V "$(gcc -print-file-name=libc.so.6)" | grep -c 'GLIBC_ABI_DT_RELR')
+modes="-pie -no-pie"; [ "$knows_relr" != 0 ] && modes="$modes -static-pie"
+gcc -O1 -fPIE -c relr.c || bad "compile relr.c"
+# (not against the system's ld: GNU ld packs them also for a C library that cannot apply them, and its program fails)
+for mode in $modes; do
+  gcc "${nfld[@]}" $mode -Wl,-z,pack-relative-relocs -o new relr.o && says "pack-relative-relocs $mode" "0 1 1 1" ./new
+done
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
+says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
+says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

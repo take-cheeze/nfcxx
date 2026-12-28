@@ -13,8 +13,8 @@ module CiScope
                          tools/ocamlbc/ tests/ocamlbc/].freeze
   # Inside the isolated trees, what nfcpoly's Ruby engine (scripts/setup-poly-rb.rb) is built from or runs at run time: the
   # lowerer, the runtime with its mruby C API layer, and mrbc_rb. The poly, ffi and uop-poly suites of the general jobs read
-  # them, so a change there keeps the general suites enabled.
-  SHARED_PREFIXES = %w[tools/mrbbc/ tests/mrbbc/runtime/ bc2cpp/tools/mrbc_rb/].freeze
+  # them, so a change there keeps the general suites enabled. And run_parallel.sh, which runs suites of the general jobs.
+  SHARED_PREFIXES = %w[tools/mrbbc/ tests/mrbbc/runtime/ bc2cpp/tools/mrbc_rb/ tests/bc2cpp/run_parallel.sh].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
   PATHB = %r{\A(?:be/|3rd/edg\z|scripts/|nfcc/|lib/|tests/run\.sh\z|

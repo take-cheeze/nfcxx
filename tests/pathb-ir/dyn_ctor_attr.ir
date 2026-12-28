@@ -188,6 +188,7 @@
 (function "__sti___17_dyn_ctor_attr_cpp_g"
   (ret void)
   (params)
+  (static)
   (constructor)
   (eval (call void &"_ZN1GC1Ev" @"g"))
   (return))

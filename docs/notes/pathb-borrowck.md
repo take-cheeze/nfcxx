@@ -4431,6 +4431,22 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
     (`adopt_found_parents`, `@elem_demoted`). Anything new of that kind must drop it too.
   - `value` and `transfer` do the common forms themselves and leave the others to methods of their own: a compiled method that has a block
     anywhere makes its frame on the heap on every call.
+  - What one run shows for every candidate of a function is not tried again (`tests/borrowck/search_runs.rb` counts the runs). An argument
+    that a run found passed on as external memory starts at `external` (`@passed_on`). A place where a run saw no pointer of the arguments
+    stored is not given a source (`@unset`). A run that ends at a call whose callee takes external memory only, or an argument that holds
+    such pointers only, ends the search for that set of `(outside K)` (`@stuck`): what is returned or stored does not change what the callee
+    is given. All of them only leave candidates out, so they can cost a summary but not accept a wrong one, and none applies to a function
+    with an `(infer-intact)` fact, where `external` comes last. The `std::` functions with a bounded number of candidates get further with
+    theirs: some have a summary that asks less of the caller (`(addr T)` instead of `(external T)`).
+  - A change to a run of bytes that all hold the same (a store, a move, a drop, a call's output) changes one record of the slot
+    (`change_bytes`, `SlotKeys#record`), which the candidates share, not each byte.
+  - An access asks which states its bytes have (`byte_statuses`). Where a slot has bytes in several states, that made the union anew for
+    each byte that differs from the one before, though it had nothing new: 8% of the instructions of the check of `sq_lower.cpp`.
+  - No single step stands out after that: no runtime call that a method makes is over 2% of the instructions. The solver's runs are
+    50 to 70% of the time, setting up a checker and reading the module about 10% each. Collections are few (34 to 43 a file) and
+    marking is about 2%, so a larger heap would not help.
+- The compiled checker once differed from the script under Ruby: in a block, `out = f(out, last = v)` with both outer locals gave
+  `f` nil. That was `mrbc_rb`'s copy of a bug of `mrbc` (`gen_setupvar`), fixed with `--mruby41`, which the native builds use.
 
 | file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
 | --- | --- | --- |

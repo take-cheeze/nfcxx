@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# --compress-debug-sections (scripts/nfld-deflate.rb, docs/notes/nfld.md): what binutils inflates is what the link without it
+# writes.   bash tests/nfld/compress.sh (run.sh runs it)
+set -u
+here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
+. "$here/lib.sh"
+z=-Wl,--compress-debug-sections=zlib
+
+# inflated FILE PLAIN NAME: FILE's debug sections, inflated, are PLAIN's, and the rest of its sections too
+inflated() {
+  objcopy --decompress-debug-sections "$1" un 2> err || { bad "$3: objcopy"; head -3 err; return; }
+  local s differ=""
+  for s in $(readelf -SW "$2" | sed -n 's/^ *\[ *[0-9]*\] \(\.[^ ]*\) .*/\1/p' | grep -v '^\.shstrtab$\|\.bss'); do
+    objcopy -O binary --only-section="$s" --set-section-flags "$s"=alloc "$2" a.bin 2> /dev/null
+    objcopy -O binary --only-section="$s" --set-section-flags "$s"=alloc un b.bin 2> /dev/null
+    cmp -s a.bin b.bin || differ="$differ $s"
+  done
+  if [ -z "$differ" ]; then ok; else bad "$3: differs in$differ"; fi
+}
+
+printf '#include <iostream>\n#include <map>\n#include <regex>\n#include <string>\nint main() { std::map<std::string, int> m; m["a"] = 1; std::cout << m.size() << std::regex_match("aaa", std::regex("a+")) << "\\n"; }\n' > t.cpp
+g++ -g -O1 -c t.cpp || bad "compile"
+g++ "${nfld[@]}" -o plain t.o && g++ "${nfld[@]}" -o packed t.o $z || bad "link"
+says "it runs" "11" ./packed
+says "the sections are marked compressed" "yes" sh -c "readelf -SW packed | grep -q '\.debug_info .* C ' && echo yes"
+says "readelf's warnings" "" sh -c 'readelf -aW --debug-dump=info packed 2>&1 > /dev/null | head -3'
+[ "$(stat -c%s packed)" -lt $(($(stat -c%s plain) * 6 / 10)) ] && ok || bad "not much smaller"
+# a section of more than one shard
+echo 'const char big[] __attribute__((used, section(".debug_nfld_big"))) = { [0 ... 3000000] = 7, 1, 2, 3 };' > big.c && gcc -c -w big.c &&
+  g++ "${nfld[@]}" -o plain t.o big.o && g++ "${nfld[@]}" -o packed t.o big.o $z || bad "link a large section"
+inflated packed plain "zlib"
+g++ "${nfld[@]}" -o one t.o big.o $z -Wl,--threads=1 && cmp -s one packed && ok || bad "one process writes other bytes"
+g++ "${nfld[@]}" -o gabi t.o big.o -Wl,--compress-debug-sections,zlib-gabi && cmp -s gabi packed && ok || bad "zlib-gabi"
+g++ "${nfld[@]}" -o none t.o big.o $z -Wl,--compress-debug-sections=none && cmp -s none plain && ok || bad "=none"
+# -r, and a link of what it gives
+g++ -g -c -o u.o -x c++ - <<< 'int f() { return 3; }'; g++ -g -c -o v.o -x c++ - <<< 'int f(); int main() { return f() - 3; }'
+ruby "$repo/scripts/nfld.rb" -r -o r.o u.o v.o --compress-debug-sections=zlib && g++ -g "${nfld[@]}" -o from_r r.o && ./from_r && ok || bad "-r with --compress-debug-sections"
+same_bytes t.o big.o $z
+echo "nfld compressed debug sections: $pass passed, $fail failed"
+[ "$fail" = 0 ]

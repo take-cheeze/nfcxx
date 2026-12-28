@@ -316,7 +316,7 @@ out_cfg="$("$BIN" --fast "$TMP/proj/sub/a.cc")"
 rc_cfg=$?
 set -e
 assert_eq ".clang-tidy WarningsAsErrors exit code 1" "$rc_cfg" "1"
-assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr]"
+assert_contains ".clang-tidy upgrades to error" "$out_cfg" "error: use nullptr [modernize-use-nullptr,-warnings-as-errors]"
 assert_not_contains ".clang-tidy disables braces check" "$out_cfg" "readability-braces-around-statements"
 
 echo "=== 8. -p compile_commands.json ==="
@@ -489,6 +489,14 @@ void sem_body(double d, long long big) {
   DerivedNear dn;
   take_base(dn);
 }
+
+class NameHolder {
+public:
+  explicit NameHolder(const std::string &name) : name_(name) {}
+
+private:
+  std::string name_;
+};
 EOF
 out_t2x="$("$BIN" --semantic "$TMP/t2_extra.cpp")"
 assert_contains "performance-enum-size" "$out_t2x" "[performance-enum-size]"
@@ -571,6 +579,10 @@ void wave2_fn(int *p, std::unique_ptr<int> up, std::vector<std::string> &vec, st
     s = s + "x";
     vec.push_back(s);
   }
+}
+void wave2_fill() {
+  std::vector<int> filled;
+  for (int i = 0; i < 10; ++i) filled.push_back(i);
 }
 EOF
 out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
@@ -908,6 +920,11 @@ void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
   int num = atoi("123");
   for (float f = 0.0f; f < 1.0f; f += 0.1f) {}
 }
+int sum_all(const std::vector<int> &v) {
+  int s = 0;
+  for (size_t i = 0; i < v.size(); ++i) s += v[i];
+  return s;
+}
 EOF
 out_w4t1="$("$BIN" --fast "$TMP/wave4_t1.cpp")"
 assert_contains "performance-inefficient-algorithm" "$out_w4t1" "[performance-inefficient-algorithm]"
@@ -1014,6 +1031,14 @@ void cast_and_catch(std::uintptr_t addr) {
     (void)e;
   }
 }
+
+void sink_one(int);
+void two_ints(int width, int depth) {
+  sink_one(width);
+  sink_one(depth + 1);
+  int *unused_ptr = nullptr;
+  (void)unused_ptr;
+}
 EOF
 out_w4t2="$("$BIN" --semantic "$TMP/wave4_t2.cpp")"
 assert_contains "performance-noexcept-move-constructor" "$out_w4t2" "[performance-noexcept-move-constructor]"
@@ -1026,6 +1051,576 @@ assert_contains "misc-throw-by-value-catch-by-reference" "$out_w4t2" "[misc-thro
 assert_contains "google-default-arguments" "$out_w4t2" "[google-default-arguments]"
 assert_contains "bugprone-easily-swappable-parameters" "$out_w4t2" "[bugprone-easily-swappable-parameters]"
 assert_contains "modernize-use-nodiscard" "$out_w4t2" "[modernize-use-nodiscard]"
+
+echo "=== 18. Wave 5 checks (expected lines are clang-tidy 18's) ==="
+w5_checks='-*,readability-avoid-nested-conditional-operator,readability-avoid-unconditional-preprocessor-if,readability-avoid-return-with-void-value,readability-misplaced-array-index,readability-simplify-subscript-expr,readability-uniqueptr-delete-release,misc-unused-alias-decls,misc-non-copyable-objects,misc-misleading-bidirectional,bugprone-suspicious-realloc-usage,bugprone-string-literal-with-embedded-nul,bugprone-*-array-mismatch,bugprone-misplaced-*-alloc,bugprone-unsafe-functions,cert-err52-cpp,cert-dcl58-cpp,cppcoreguidelines-avoid-capturing-lambda-coroutines,google-readability-avoid-underscore-in-googletest-name'
+cat > "$TMP/w5.cpp" <<'EOF'
+#include <csetjmp>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#if 0
+int dead;
+#endif
+#if (1)
+#endif
+
+namespace fs_alias = std;
+namespace used_alias = std;
+used_alias::string g_s;
+
+int nested(int a, int b) { return a ? (b ? 1 : 2) : 3; }
+void vret();
+void vcall() { return vret(); }
+int idx(int *p) { return 0[p] + 1["ab"]; }
+int sub(std::string &s) { return s.data()[1]; }
+void urel(std::unique_ptr<int> p) { delete p.release(); }
+void ral(void *p, void *q, size_t n) { p = std::realloc(p, n); q = realloc(p, n); }
+const char *nul = "a\0b";
+std::string nul2 = "\x00";
+const char ok_nul[] = "ab\0";
+std::string_view sv1 = nullptr;
+std::string_view sv2{nullptr};
+void ptrs() {
+  std::unique_ptr<int> a(new int[3]);
+  std::unique_ptr<int[]> b(new int[3]);
+  std::shared_ptr<int> c(new int[3]);
+}
+void al(char *s, int n) {
+  void *a = malloc(strlen(s + 1));
+  void *b = malloc(strlen(s) + 1);
+  char *c = (char *)malloc(n) + 10;
+  char *d = new char[strlen(s + 1)];
+}
+void unsafe(char *d, const char *s, FILE *f) {
+  gets(d);
+  rewind(f);
+  setbuf(f, d);
+  asctime(nullptr);
+}
+jmp_buf env;
+void jmp() { if (setjmp(env)) return; longjmp(env, 1); }
+namespace std { int injected; }
+void deref(FILE *f) { FILE copy = *f; }
+void byval(FILE f);
+void wait(std::condition_variable &cv, std::unique_lock<std::mutex> &l, bool r) {
+  if (r) { cv.wait(l); }
+  while (r) { cv.wait(l); }
+  cv.wait(l, [&] { return r; });
+}
+EOF
+cat > "$TMP/w5b.cpp" <<'EOF'
+namespace a {
+namespace b {
+int x;
+int y;
+}
+}  // namespace wrong
+namespace {
+int q;
+int r;
+}
+namespace one { int z; }
+#define TEST(a, b) void a##b()
+#define TEST_F(a, b) void a##b##f()
+TEST(Foo_Test, Bar) {}
+TEST(Foo, DISABLED_Bar_baz) {}
+TEST_F(Foo, DISABLED_Ok) {}
+struct Task { };
+void lam(int v) {
+  auto c = [v]() -> Task { co_return; };
+}
+// ‮ rtl
+EOF
+for f in w5 w5b; do
+  "$BIN" --fast --checks="$w5_checks" "$TMP/$f.cpp" > "$TMP/$f.raw" || true
+  sed -n "s/.*$f\.cpp://p" "$TMP/$f.raw" > "$TMP/$f.out"
+done
+cat > "$TMP/w5.want" <<'EOF'
+11:2: warning: preprocessor condition is always 'false', consider removing both the condition and its contents [readability-avoid-unconditional-preprocessor-if]
+14:2: warning: preprocessor condition is always 'true', consider removing condition but leaving its contents [readability-avoid-unconditional-preprocessor-if]
+17:11: warning: namespace alias decl 'fs_alias' is unused [misc-unused-alias-decls]
+21:40: warning: conditional operator is used as sub-expression of parent conditional operator, refrain from using nested conditional operators [readability-avoid-nested-conditional-operator]
+23:16: warning: return statement within a void function should not have a specified return value [readability-avoid-return-with-void-value]
+24:26: warning: confusing array subscript expression, usually the index is inside the [] [readability-misplaced-array-index]
+24:33: warning: confusing array subscript expression, usually the index is inside the [] [readability-misplaced-array-index]
+25:36: warning: accessing an element of the container does not require a call to 'data()'; did you mean to use 'operator[]'? [readability-simplify-subscript-expr]
+26:37: warning: prefer '= nullptr' to reset 'unique_ptr<>' objects [readability-uniqueptr-delete-release]
+27:44: warning: 'p' may be set to null if 'realloc' fails, which may result in a leak of the original buffer [bugprone-suspicious-realloc-usage]
+29:20: warning: truncated string literal with embedded NUL character [bugprone-string-literal-with-embedded-nul]
+34:26: warning: unique pointer to non-array is initialized with array [bugprone-unique-ptr-array-mismatch]
+36:26: warning: shared pointer to non-array is initialized with array [bugprone-shared-ptr-array-mismatch]
+39:13: warning: addition operator is applied to the argument of strlen instead of its result [bugprone-misplaced-operator-in-strlen-in-alloc]
+41:13: warning: arithmetic operation is applied to the result of malloc() instead of its size-like argument [bugprone-misplaced-pointer-arithmetic-in-alloc]
+42:13: warning: addition operator is applied to the argument of strlen instead of its result [bugprone-misplaced-operator-in-strlen-in-alloc]
+45:3: warning: function 'gets' is insecure, was deprecated and removed in C11 and C++14; 'fgets' should be used instead [bugprone-unsafe-functions]
+46:3: warning: function 'rewind' has no error detection; 'fseek' should be used instead [bugprone-unsafe-functions]
+47:3: warning: function 'setbuf' has no error detection; 'setvbuf' should be used instead [bugprone-unsafe-functions]
+48:3: warning: function 'asctime' is not bounds-checking and non-reentrant; 'strftime' should be used instead [bugprone-unsafe-functions]
+51:18: warning: do not call 'setjmp'; consider using exception handling instead [cert-err52-cpp]
+51:39: warning: do not call 'longjmp'; consider using exception handling instead [cert-err52-cpp]
+52:21: warning: modification of 'std' namespace can result in undefined behavior [cert-dcl58-cpp]
+53:28: warning: 'copy' declared as type 'FILE', which is unsafe to copy; did you mean 'FILE *'? [misc-non-copyable-objects]
+53:35: warning: expression has opaque data structure type 'FILE'; type should only be used as a pointer and not dereferenced [misc-non-copyable-objects]
+54:17: warning: 'f' declared as type 'FILE', which is unsafe to copy; did you mean 'FILE *'? [misc-non-copyable-objects]
+EOF
+cat > "$TMP/w5b.want" <<'EOF'
+14:6: warning: avoid using "_" in test suite name "Foo_Test" according to Googletest FAQ [google-readability-avoid-underscore-in-googletest-name]
+15:11: warning: avoid using "_" in test name "Bar_baz" according to Googletest FAQ [google-readability-avoid-underscore-in-googletest-name]
+19:12: warning: coroutine lambda may cause use-after-free, avoid captures or ensure lambda closure object has guaranteed lifetime [cppcoreguidelines-avoid-capturing-lambda-coroutines]
+21:1: warning: comment contains misleading bidirectional Unicode characters [misc-misleading-bidirectional]
+EOF
+assert_eq "wave5 diagnostics" "$(cat "$TMP/w5.out")" "$(cat "$TMP/w5.want")"
+assert_eq "wave5 googletest, coroutine, bidi" "$(cat "$TMP/w5b.out")" "$(cat "$TMP/w5b.want")"
+
+# Constructs the checks above must leave alone.
+cat > "$TMP/w5ok.cpp" <<'EOF'
+#include <memory>
+#if FOO
+#endif
+namespace used = std;
+used::size_t sz;
+int a(int x, int (*f)(int)) { return x ? f(x > 1 ? 1 : 2) : 0; }
+void b() { auto l = [] { return 1; }; (void)l; return; }
+void c(int *p, unsigned n) {
+  int *old = p;
+  p = (int *)realloc(p, n);
+  std::unique_ptr<int[]> u(new int[3]);
+  void *m = malloc(strlen("x") + 1);
+  obj.rewind(); s->gets(x);
+}
+namespace std { template <> struct hash<int> {}; }
+EOF
+out_w5ok="$("$BIN" --fast --checks="$w5_checks" "$TMP/w5ok.cpp")"
+assert_not_contains "wave5 negatives" "$out_w5ok" "warning:"
+
+{
+  echo 'namespace a {'; for i in $(seq 1 12); do echo "int v$i;"; done; echo '}'
+  echo 'namespace b::c {'; for i in $(seq 1 12); do echo "int x$i;"; done; echo '}  // namespace wrong'
+  echo 'namespace {'; for i in $(seq 1 12); do echo "int w$i;"; done; echo '}  // anonymous namespace'
+} > "$TMP/w5ns.cpp"
+out_w5ns="$("$BIN" --fast --checks='-*,google-readability-namespace-comments' "$TMP/w5ns.cpp")"
+assert_contains "namespace comment missing" "$out_w5ns" "14:1: warning: namespace 'a' not terminated with a closing comment"
+assert_contains "namespace comment wrong" "$out_w5ns" "28:2: warning: namespace 'b::c' ends with a comment that refers to a wrong namespace 'wrong'"
+assert_not_contains "anonymous namespace comment ok" "$out_w5ns" ":42:"
+"$BIN" --fast --checks='-*,google-readability-namespace-comments' --fix "$TMP/w5ns.cpp" >/dev/null || true
+assert_contains "--fix namespace comment" "$(cat "$TMP/w5ns.cpp")" "}  // namespace a"
+
+cat > "$TMP/w5sem.cpp" <<'EOF'
+struct C { const int a = 0; int &r; const int *p; int v; };
+EOF
+out_w5sem="$("$BIN" --semantic --checks='-*,cppcoreguidelines-avoid-const-or-ref-data-members' "$TMP/w5sem.cpp")"
+assert_contains "const data member" "$out_w5sem" "member 'a' is const qualified"
+assert_contains "reference data member" "$out_w5sem" "member 'r' is a reference"
+assert_not_contains "pointer to const member" "$out_w5sem" "member 'p'"
+
+# Wave 5 aliases
+for alias in cert-err09-cpp cert-err61-cpp cert-dcl54-cpp cert-msc30-c cert-msc32-c cert-msc54-cpp \
+  cert-exp42-c cert-flp37-c cert-msc24-c cert-msc33-c cert-fio38-c \
+  cppcoreguidelines-c-copy-assignment-signature cppcoreguidelines-macro-to-enum \
+  cppcoreguidelines-non-private-member-variables-in-classes; do
+  assert_contains "alias $alias" "$("$BIN" --list-checks --checks="-*,$alias")" "$alias"
+done
+
+echo "=== 19. --fix positions after non-ASCII text and a BOM ==="
+printf '\xef\xbb\xbfvoid *q = 0;\nconst char *s = "\xc2\xab\xe2\x80\xa6"; void *p = 0 ;\n' > "$TMP/u8.cpp"
+"$BIN" --fast --checks='-*,modernize-use-nullptr' --fix "$TMP/u8.cpp" >/dev/null || true
+assert_eq "fix positions" "$(cat "$TMP/u8.cpp")" "$(printf '\xef\xbb\xbfvoid *q = nullptr;\nconst char *s = "\xc2\xab\xe2\x80\xa6"; void *p = nullptr ;')"
+printf 'struct B { virtual void f(); };\nstruct D : B { /* \xc2\xab\xc2\xbb */ void f(); };\n' > "$TMP/u8o.cpp"
+"$BIN" --semantic --checks='-*,modernize-use-override' --fix "$TMP/u8o.cpp" >/dev/null || true
+assert_contains "semantic fix position" "$(cat "$TMP/u8o.cpp")" 'void f() override; };'
+
+echo ""
+echo "=== 20. Wave 6 checks (positions taken from clang-tidy 18) ==="
+cat > "$TMP/w6.cpp" <<'W6'
+struct Base { virtual void f() {} int b = 0; };
+struct Mid : Base { void f() override {} };
+struct Leaf : Mid { void f() override { Base::f(); } };
+union U { int i; float f; };
+int uni(U u) { return u.i; }
+int arith(int *p, int n) { p = p + 1; ++p; return p[n]; }
+void take(const int *);
+void decay() { int a[4] = {}; take(a); int i = 1; a[i] = 0; a[2] = 0; }
+int bits(int x, unsigned u) { return (x & 1) + (u << 2) + (x >> 1) + ~x; }
+struct NotEx {};
+void th() { throw NotEx(); }
+void th2() { throw 1; }
+Leaf *down(Base *b) { return static_cast<Leaf *>(b); }
+struct Copy { Copy() {} Copy(const Copy &) {} };
+struct Derived : Copy { Derived(const Derived &o) {} };
+void loop(long n) { for (int i = 0; i < n; ++i) {} }
+struct Str { Str() {} Str(const Str &) {} Str(Str &&) noexcept {} };
+struct Mv { Str s; Mv(Mv &&o) : s(o.s) {} };
+struct NoInit { int x; int *p; int y = 0; NoInit() {} };
+struct Dflt { int v; int w; Dflt() : v(0), w(2) {} };
+struct Red { Str s; Red() : s() {} };
+W6
+cat > "$TMP/w6tok.cpp" <<'W6'
+#include <csignal>
+#include <condition_variable>
+#include <cstdlib>
+#include <ctime>
+#include <mutex>
+#include <pthread.h>
+#include <threads.h>
+#include <vector>
+std::vector<const int> vc;
+void mt(const time_t *t) { std::localtime(t); rand(); getenv("A"); exit(1); }
+void ca() { pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr); }
+namespace { static int sv; static void sf() {} struct S { static int m; }; int S::m; }
+void cw(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_wait(c, m); } while (r) { cnd_wait(c, m); } }
+void cw2(std::condition_variable &cv, std::unique_lock<std::mutex> &l, int r) { if (r) cv.wait(l); }
+#define TYPED_TEST_CASE(a, b) int a##_t
+TYPED_TEST_CASE(Suite, int);
+W6
+cat > "$TMP/w6ns.cpp" <<'W6'
+namespace app {
+struct Base { bool ok() const { return true; } };
+struct Derived : Base {};
+bool use(Derived d) { return d.ok(); }
+bool same(const char *s, char c) { return s[0] == c; }
+const char *pick(const char *p) { return p; }
+int wid(signed char c) { int v = c; return v; }
+int loop(int *p) { while (p[1]) return 1; return 0; }
+}
+W6
+out_w6=$("$BIN" --semantic "--checks=-*,bugprone-parent-virtual-call,cppcoreguidelines-pro-bounds-array-to-pointer-decay,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-member-init,cppcoreguidelines-pro-type-static-cast-downcast,cppcoreguidelines-pro-type-union-access,hicpp-exception-baseclass,hicpp-signed-bitwise,modernize-use-default-member-init,performance-move-constructor-init,readability-redundant-member-init" "$TMP/w6.cpp" -- -std=c++17 2>&1 || true)
+out_w6t=$("$BIN" --fast "--checks=-*,concurrency-mt-unsafe,concurrency-thread-canceltype-asynchronous,portability-std-allocator-const,readability-static-definition-in-anonymous-namespace" "$TMP/w6tok.cpp" 2>&1 || true)
+assert_eq "bugprone-parent-virtual-call at 3:41" "$(grep -F "w6.cpp:3:41: " <<<"$out_w6" | grep -cF "[bugprone-parent-virtual-call]")" 1
+assert_eq "cppcoreguidelines-pro-type-union-access at 5:25" "$(grep -F "w6.cpp:5:25: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-union-access]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:34" "$(grep -F "w6.cpp:6:34: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:39" "$(grep -F "w6.cpp:6:39: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-pointer-arithmetic at 6:51" "$(grep -F "w6.cpp:6:51: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-pointer-arithmetic]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-array-to-pointer-decay at 8:36" "$(grep -F "w6.cpp:8:36: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-array-to-pointer-decay]")" 1
+assert_eq "cppcoreguidelines-pro-bounds-constant-array-index at 8:51" "$(grep -F "w6.cpp:8:51: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-bounds-constant-array-index]")" 1
+assert_eq "hicpp-signed-bitwise at 9:39" "$(grep -F "w6.cpp:9:39: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:54" "$(grep -F "w6.cpp:9:54: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:60" "$(grep -F "w6.cpp:9:60: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-signed-bitwise at 9:71" "$(grep -F "w6.cpp:9:71: " <<<"$out_w6" | grep -cF "[hicpp-signed-bitwise]")" 1
+assert_eq "hicpp-exception-baseclass at 11:19" "$(grep -F "w6.cpp:11:19: " <<<"$out_w6" | grep -cF "[hicpp-exception-baseclass]")" 1
+assert_eq "hicpp-exception-baseclass at 12:20" "$(grep -F "w6.cpp:12:20: " <<<"$out_w6" | grep -cF "[hicpp-exception-baseclass]")" 1
+assert_eq "cppcoreguidelines-pro-type-static-cast-downcast at 13:30" "$(grep -F "w6.cpp:13:30: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-static-cast-downcast]")" 1
+assert_eq "performance-move-constructor-init at 18:33" "$(grep -F "w6.cpp:18:33: " <<<"$out_w6" | grep -cF "[performance-move-constructor-init]")" 1
+assert_eq "cppcoreguidelines-pro-type-member-init at 19:43" "$(grep -F "w6.cpp:19:43: " <<<"$out_w6" | grep -cF "[cppcoreguidelines-pro-type-member-init]")" 1
+assert_eq "modernize-use-default-member-init at 20:19" "$(grep -F "w6.cpp:20:19: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
+assert_eq "modernize-use-default-member-init at 20:26" "$(grep -F "w6.cpp:20:26: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
+assert_eq "readability-redundant-member-init at 21:29" "$(grep -F "w6.cpp:21:29: " <<<"$out_w6" | grep -cF "[readability-redundant-member-init]")" 1
+assert_eq "portability-std-allocator-const at 9:6" "$(grep -F "w6tok.cpp:9:6: " <<<"$out_w6t" | grep -cF "[portability-std-allocator-const]")" 1
+assert_eq "concurrency-mt-unsafe at 10:28" "$(grep -F "w6tok.cpp:10:28: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:47" "$(grep -F "w6tok.cpp:10:47: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:55" "$(grep -F "w6tok.cpp:10:55: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-mt-unsafe at 10:68" "$(grep -F "w6tok.cpp:10:68: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
+assert_eq "concurrency-thread-canceltype-asynchronous at 11:13" "$(grep -F "w6tok.cpp:11:13: " <<<"$out_w6t" | grep -cF "[concurrency-thread-canceltype-asynchronous]")" 1
+assert_eq "readability-static-definition-in-anonymous-namespace at 12:24" "$(grep -F "w6tok.cpp:12:24: " <<<"$out_w6t" | grep -cF "[readability-static-definition-in-anonymous-namespace]")" 1
+assert_eq "readability-static-definition-in-anonymous-namespace at 12:40" "$(grep -F "w6tok.cpp:12:40: " <<<"$out_w6t" | grep -cF "[readability-static-definition-in-anonymous-namespace]")" 1
+out_w6n=$("$BIN" --semantic "--checks=-*,cppcoreguidelines-slicing,bugprone-signed-char-misuse,modernize-return-braced-init-list,cppcoreguidelines-pro-bounds-pointer-arithmetic" "$TMP/w6ns.cpp" -- -std=c++17 2>&1 || true)
+assert_not_contains "base member call is not slicing" "$out_w6n" "[cppcoreguidelines-slicing]"
+assert_not_contains "returning a variable is not braced init" "$out_w6n" "[modernize-return-braced-init-list]"
+assert_eq "signed char: the store, not the comparison" "$(grep -cF "[bugprone-signed-char-misuse]" <<<"$out_w6n")" 1
+assert_contains "code in a namespace is checked, loop conditions too" "$out_w6n" "w6ns.cpp:8:"
+
+echo ""
+echo "=== 21. Wave 7 checks (positions taken from clang-tidy 23) ==="
+cat > "$TMP/w7a.cpp" <<'W7'
+#include <cstdlib>
+#include <csetjmp>
+#include <cstdio>
+#include <string>
+#pragma once
+jmp_buf jb;
+void sj() { if (setjmp(jb)) longjmp(jb, 1); }
+void var(int n, ...) {}
+void cmd() { system("ls"); popen("ls", "r"); }
+void rnd() { int x = rand(); std::srand(0); }
+void fl() { for (float f = 0; f < 1; f += 0.1f) {} }
+namespace std { int injected; }
+void as() { asm("nop"); }
+enum E1 { A1 = 1, B1, C1 };
+enum E2 { A2 = 1, B2 = 2, C2 };
+enum E3 { A3, B3, C3 };
+int math(int a, int b, int c) { return a + b * c; }
+int math2(int a, int b, int c) { return (a << 2) | b & c; }
+void nest(int a, int b) { if (a) { if (b) { rnd(); } } }
+void ielse(int a) { if (a) { rnd(); } else rnd(); }
+int par(int a) { int r = ((a)); if ((a == 1)) r = (5); return (r); }
+int arr[] = {
+  1,
+  2
+};
+enum E4 {
+  A4,
+  B4
+};
+#if defined(FOO)
+#elif !defined(BAR)
+#endif
+int assign_in(int a, int b) { while ((a = b)) return 1; return 0; }
+auto lam = [] () { return 1; };
+float ff; double dd; long double ld;
+W7
+out_w7a=$("$BIN" --semantic "--checks=-*,bugprone-command-processor,bugprone-float-loop-counter,bugprone-random-generator-seed,bugprone-std-namespace-modification,cppcoreguidelines-use-enum-class,google-runtime-float,misc-predictable-rand,modernize-avoid-setjmp-longjmp,modernize-avoid-variadic-functions,portability-avoid-pragma-once,portability-no-assembler,readability-enum-initial-value,readability-inconsistent-ifelse-braces,readability-math-missing-parentheses,readability-redundant-lambda-parameter-list,readability-redundant-nested-if,readability-redundant-parentheses,readability-trailing-comma,readability-use-concise-preprocessor-directives" "$TMP/w7a.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "portability-avoid-pragma-once at a:5:1" "$(grep -F "w7a.cpp:5:1: " <<<"$out_w7a" | grep -cF "[portability-avoid-pragma-once]")" 1
+assert_eq "modernize-avoid-setjmp-longjmp at a:7:17" "$(grep -F "w7a.cpp:7:17: " <<<"$out_w7a" | grep -cF "[modernize-avoid-setjmp-longjmp]")" 1
+assert_eq "modernize-avoid-setjmp-longjmp at a:7:29" "$(grep -F "w7a.cpp:7:29: " <<<"$out_w7a" | grep -cF "[modernize-avoid-setjmp-longjmp]")" 1
+assert_eq "modernize-avoid-variadic-functions at a:8:6" "$(grep -F "w7a.cpp:8:6: " <<<"$out_w7a" | grep -cF "[modernize-avoid-variadic-functions]")" 1
+assert_eq "bugprone-command-processor at a:9:14" "$(grep -F "w7a.cpp:9:14: " <<<"$out_w7a" | grep -cF "[bugprone-command-processor]")" 1
+assert_eq "bugprone-command-processor at a:9:28" "$(grep -F "w7a.cpp:9:28: " <<<"$out_w7a" | grep -cF "[bugprone-command-processor]")" 1
+assert_eq "misc-predictable-rand at a:10:22" "$(grep -F "w7a.cpp:10:22: " <<<"$out_w7a" | grep -cF "[misc-predictable-rand]")" 1
+assert_eq "bugprone-random-generator-seed at a:10:30" "$(grep -F "w7a.cpp:10:30: " <<<"$out_w7a" | grep -cF "[bugprone-random-generator-seed]")" 1
+assert_eq "bugprone-float-loop-counter at a:11:38" "$(grep -F "w7a.cpp:11:38: " <<<"$out_w7a" | grep -cF "[bugprone-float-loop-counter]")" 1
+assert_eq "bugprone-std-namespace-modification at a:12:21" "$(grep -F "w7a.cpp:12:21: " <<<"$out_w7a" | grep -cF "[bugprone-std-namespace-modification]")" 1
+assert_eq "portability-no-assembler at a:13:13" "$(grep -F "w7a.cpp:13:13: " <<<"$out_w7a" | grep -cF "[portability-no-assembler]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:14:6" "$(grep -F "w7a.cpp:14:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-enum-initial-value at a:15:1" "$(grep -F "w7a.cpp:15:1: " <<<"$out_w7a" | grep -cF "[readability-enum-initial-value]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:15:6" "$(grep -F "w7a.cpp:15:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:16:6" "$(grep -F "w7a.cpp:16:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-math-missing-parentheses at a:17:44" "$(grep -F "w7a.cpp:17:44: " <<<"$out_w7a" | grep -cF "[readability-math-missing-parentheses]")" 1
+assert_eq "readability-math-missing-parentheses at a:18:52" "$(grep -F "w7a.cpp:18:52: " <<<"$out_w7a" | grep -cF "[readability-math-missing-parentheses]")" 1
+assert_eq "readability-redundant-nested-if at a:19:27" "$(grep -F "w7a.cpp:19:27: " <<<"$out_w7a" | grep -cF "[readability-redundant-nested-if]")" 1
+assert_eq "readability-inconsistent-ifelse-braces at a:20:43" "$(grep -F "w7a.cpp:20:43: " <<<"$out_w7a" | grep -cF "[readability-inconsistent-ifelse-braces]")" 1
+assert_eq "readability-redundant-parentheses at a:21:26" "$(grep -F "w7a.cpp:21:26: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:27" "$(grep -F "w7a.cpp:21:27: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:51" "$(grep -F "w7a.cpp:21:51: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-redundant-parentheses at a:21:63" "$(grep -F "w7a.cpp:21:63: " <<<"$out_w7a" | grep -cF "[readability-redundant-parentheses]")" 1
+assert_eq "readability-trailing-comma at a:24:4" "$(grep -F "w7a.cpp:24:4: " <<<"$out_w7a" | grep -cF "[readability-trailing-comma]")" 1
+assert_eq "cppcoreguidelines-use-enum-class at a:26:6" "$(grep -F "w7a.cpp:26:6: " <<<"$out_w7a" | grep -cF "[cppcoreguidelines-use-enum-class]")" 1
+assert_eq "readability-trailing-comma at a:28:5" "$(grep -F "w7a.cpp:28:5: " <<<"$out_w7a" | grep -cF "[readability-trailing-comma]")" 1
+assert_eq "readability-use-concise-preprocessor-directives at a:30:2" "$(grep -F "w7a.cpp:30:2: " <<<"$out_w7a" | grep -cF "[readability-use-concise-preprocessor-directives]")" 1
+assert_eq "readability-redundant-lambda-parameter-list at a:34:15" "$(grep -F "w7a.cpp:34:15: " <<<"$out_w7a" | grep -cF "[readability-redundant-lambda-parameter-list]")" 1
+assert_eq "google-runtime-float at a:35:22" "$(grep -F "w7a.cpp:35:22: " <<<"$out_w7a" | grep -cF "[google-runtime-float]")" 1
+cat > "$TMP/w7b.cpp" <<'W7'
+#include <memory>
+#include <string>
+#include <iostream>
+#include <algorithm>
+#include <vector>
+struct B1 { int x; }; struct B2 { int y; }; struct MI : B1, B2 {};
+struct Base { void hide() {} virtual void vf() {} };
+struct Der : Base { void hide() {} private: void vf() override {} };
+struct Ex { Ex() {} Ex(const Ex &) {} };
+void thr() { throw Ex(); }
+struct Glob { Glob() { throw 1; } };
+Glob g;
+struct Point { int x, y; };
+Point pt = {1, 2};
+struct R { void reset(int * = nullptr) {} };
+void sp(std::unique_ptr<R> p) { p.reset(); p->reset(); }
+void chr(std::ostream &os, signed char c, unsigned char u) { os << c << u; }
+void sv(std::string s) { s.find("a"); s += "b"; s.rfind("c"); s.starts_with("d"); }
+void end(std::vector<int> &v) { if (std::find(v.begin(), v.end(), 1)!= v.begin()) {} int *p; auto it = std::find(v.begin(), v.end(), 2); int q = *std::find(v.begin(), v.end(), 3); }
+bool cmp(int a, unsigned b) { return a < b; }
+struct Lock { Lock(int) {} ~Lock() {} };
+void raii() { Lock(1); }
+void decl(); void decl();
+typedef int *IP; void mp(const IP p) {}
+int sh(int x) { return x; }
+struct S { operator bool() const { return true; } S(int) {} };
+W7
+out_w7b=$("$BIN" --semantic "--checks=-*,bugprone-derived-method-shadowing-base-method,misc-explicit-constructor,misc-misplaced-const,misc-multiple-inheritance,misc-override-with-different-visibility,modernize-use-integer-sign-comparison,performance-prefer-single-char-overloads,readability-redundant-declaration" "$TMP/w7b.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "misc-multiple-inheritance at b:6:45" "$(grep -F "w7b.cpp:6:45: " <<<"$out_w7b" | grep -cF "[misc-multiple-inheritance]")" 1
+assert_eq "bugprone-derived-method-shadowing-base-method at b:8:21" "$(grep -F "w7b.cpp:8:21: " <<<"$out_w7b" | grep -cF "[bugprone-derived-method-shadowing-base-method]")" 1
+assert_eq "misc-override-with-different-visibility at b:8:50" "$(grep -F "w7b.cpp:8:50: " <<<"$out_w7b" | grep -cF "[misc-override-with-different-visibility]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:33" "$(grep -F "w7b.cpp:18:33: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:57" "$(grep -F "w7b.cpp:18:57: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "performance-prefer-single-char-overloads at b:18:77" "$(grep -F "w7b.cpp:18:77: " <<<"$out_w7b" | grep -cF "[performance-prefer-single-char-overloads]")" 1
+assert_eq "modernize-use-integer-sign-comparison at b:20:38" "$(grep -F "w7b.cpp:20:38: " <<<"$out_w7b" | grep -cF "[modernize-use-integer-sign-comparison]")" 1
+assert_eq "misc-explicit-constructor at b:21:15" "$(grep -F "w7b.cpp:21:15: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "readability-redundant-declaration at b:23:19" "$(grep -F "w7b.cpp:23:19: " <<<"$out_w7b" | grep -cF "[readability-redundant-declaration]")" 1
+assert_eq "misc-misplaced-const at b:24:35" "$(grep -F "w7b.cpp:24:35: " <<<"$out_w7b" | grep -cF "[misc-misplaced-const]")" 1
+assert_eq "misc-explicit-constructor at b:26:12" "$(grep -F "w7b.cpp:26:12: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "misc-explicit-constructor at b:26:51" "$(grep -F "w7b.cpp:26:51: " <<<"$out_w7b" | grep -cF "[misc-explicit-constructor]")" 1
+cat > "$TMP/w7c.cpp" <<'W7'
+struct Lock { Lock(int) {} ~Lock() {} };
+void raii() { Lock(1); int after = 0; (void)after; }
+int twice(int v); int twice(int v);
+int ab(int ab, int n) { int x = 0; for (int i = 0; i < ab; ++i) {} try {} catch (int e) {} return x + n; }
+auto ok() -> int { return 0; }
+void nothing() {}
+int *ptrfn(int value) { return nullptr; }
+struct Sz { int size() const { return 1; } Sz() {} operator int() const { return 0; } };
+W7
+out_w7c=$("$BIN" --semantic "--checks=-*,bugprone-unused-raii,misc-explicit-constructor,modernize-use-trailing-return-type,readability-identifier-length,readability-redundant-declaration" "$TMP/w7c.cpp" -- -std=c++20 2>&1 || true)
+assert_eq "misc-explicit-constructor at c:1:15" "$(grep -F "w7c.cpp:1:15: " <<<"$out_w7c" | grep -cF "[misc-explicit-constructor]")" 1
+assert_eq "bugprone-unused-raii at c:2:15" "$(grep -F "w7c.cpp:2:15: " <<<"$out_w7c" | grep -cF "[bugprone-unused-raii]")" 1
+assert_eq "modernize-use-trailing-return-type at c:3:5" "$(grep -F "w7c.cpp:3:5: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "readability-redundant-declaration at c:3:23" "$(grep -F "w7c.cpp:3:23: " <<<"$out_w7c" | grep -cF "[readability-redundant-declaration]")" 1
+assert_eq "modernize-use-trailing-return-type at c:4:5" "$(grep -F "w7c.cpp:4:5: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "readability-identifier-length at c:4:12" "$(grep -F "w7c.cpp:4:12: " <<<"$out_w7c" | grep -cF "[readability-identifier-length]")" 1
+assert_eq "readability-identifier-length at c:4:29" "$(grep -F "w7c.cpp:4:29: " <<<"$out_w7c" | grep -cF "[readability-identifier-length]")" 1
+assert_eq "modernize-use-trailing-return-type at c:7:6" "$(grep -F "w7c.cpp:7:6: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "modernize-use-trailing-return-type at c:8:17" "$(grep -F "w7c.cpp:8:17: " <<<"$out_w7c" | grep -cF "[modernize-use-trailing-return-type]")" 1
+assert_eq "misc-explicit-constructor at c:8:52" "$(grep -F "w7c.cpp:8:52: " <<<"$out_w7c" | grep -cF "[misc-explicit-constructor]")" 1
+out_w7n=$("$BIN" --checks='-*,cert-env33-c' "$TMP/w7a.cpp" 2>&1 || true)
+assert_contains "a check keeps its own name when asked by it" "$out_w7n" "[cert-env33-c]"
+
+echo ""
+echo "=== 22. Wave 8 checks (positions taken from clang-tidy 23) ==="
+cat > "$TMP/w8a.cpp" <<'W8'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdlib.h>
+void fds(sockaddr *a, socklen_t *l, int *p) {
+  open("f", O_RDONLY);
+  openat(0, "f", O_RDONLY);
+  open64("f", O_RDONLY);
+  open("f", O_RDONLY | O_CLOEXEC);
+  fopen("f", "r");
+  fopen("f", "re");
+  socket(1, SOCK_STREAM, 0);
+  accept(0, a, l);
+  accept4(0, a, l, SOCK_NONBLOCK);
+  creat("f", 0);
+  dup(0);
+  epoll_create(1);
+  epoll_create1(0);
+  inotify_init();
+  inotify_init1(IN_NONBLOCK);
+  memfd_create("n", 0);
+  pipe(p);
+  pipe2(p, O_NONBLOCK);
+}
+namespace ns {
+int inner;
+}
+namespace other {
+int x;
+int y;
+int z;
+int w;
+int v;
+int u;
+int t;
+int s;
+int r;
+int q;
+int o;
+}
+W8
+out_w8a=$("$BIN" --semantic "--checks=-*,android-cloexec-accept,android-cloexec-creat,android-cloexec-dup,android-cloexec-epoll-create,android-cloexec-epoll-create1,android-cloexec-fopen,android-cloexec-inotify-init,android-cloexec-memfd-create,android-cloexec-open,android-cloexec-pipe,android-cloexec-pipe2,llvm-namespace-comment" "$TMP/w8a.cpp" -- -std=c++20 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "android-cloexec-open at a:10:21" "$(grep -F "w8a.cpp:10:21: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-open at a:11:26" "$(grep -F "w8a.cpp:11:26: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-open at a:12:23" "$(grep -F "w8a.cpp:12:23: " <<<"$out_w8a" | grep -F "[android-cloexec-open]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-fopen at a:14:14" "$(grep -F "w8a.cpp:14:14: " <<<"$out_w8a" | grep -F "[android-cloexec-fopen]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-accept at a:17:3" "$(grep -F "w8a.cpp:17:3: " <<<"$out_w8a" | grep -F "[android-cloexec-accept]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-creat at a:19:3" "$(grep -F "w8a.cpp:19:3: " <<<"$out_w8a" | grep -F "[android-cloexec-creat]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-dup at a:20:3" "$(grep -F "w8a.cpp:20:3: " <<<"$out_w8a" | grep -F "[android-cloexec-dup]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-epoll-create at a:21:3" "$(grep -F "w8a.cpp:21:3: " <<<"$out_w8a" | grep -F "[android-cloexec-epoll-create]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-epoll-create1 at a:22:18" "$(grep -F "w8a.cpp:22:18: " <<<"$out_w8a" | grep -F "[android-cloexec-epoll-create1]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-inotify-init at a:23:3" "$(grep -F "w8a.cpp:23:3: " <<<"$out_w8a" | grep -F "[android-cloexec-inotify-init]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-memfd-create at a:25:22" "$(grep -F "w8a.cpp:25:22: " <<<"$out_w8a" | grep -F "[android-cloexec-memfd-create]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-pipe at a:26:3" "$(grep -F "w8a.cpp:26:3: " <<<"$out_w8a" | grep -F "[android-cloexec-pipe]" | head -1 | wc -l)" 1
+assert_eq "android-cloexec-pipe2 at a:27:22" "$(grep -F "w8a.cpp:27:22: " <<<"$out_w8a" | grep -F "[android-cloexec-pipe2]" | head -1 | wc -l)" 1
+assert_eq "llvm-namespace-comment at a:31:1" "$(grep -F "w8a.cpp:31:1: " <<<"$out_w8a" | grep -F "[llvm-namespace-comment]" | head -1 | wc -l)" 1
+assert_eq "llvm-namespace-comment at a:44:1" "$(grep -F "w8a.cpp:44:1: " <<<"$out_w8a" | grep -F "[llvm-namespace-comment]" | head -1 | wc -l)" 1
+cat > "$TMP/w8b.cpp" <<'W8'
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include <algorithm>
+#include <cstring>
+#include <new>
+void take(std::string);
+void uam(std::string a, std::string b, std::string c, bool k) {
+  take(std::move(a));
+  a.size();
+  take(std::move(b));
+  b = "x";
+  b.size();
+  if (k) { take(std::move(c)); return; }
+  c.size();
+}
+struct Base { Base() {} Base(const Base &) {} };
+struct D : Base { D(const D &o) {} };
+struct Mut { int n; Mut(Mut &o) : n(o.n) { o.n = 0; } };
+struct Thr { Thr() {} Thr(const Thr &) noexcept(false) { throw 1; } };
+struct Glob { Glob() { throw 1; } };
+Glob g;
+enum E { A = 1, B = 2 };
+bool nz(E e) { return static_cast<bool>(e); }
+int szc(std::vector<int> v) { return sizeof(v); }
+struct NT { std::string s; };
+void um(NT *d, const NT *s) { memcpy(d, s, sizeof(NT)); memset(d, 0, sizeof(NT)); }
+template <class T, class = std::enable_if<true>> void eif(T) {}
+int trivial(int v) { switch (v) { case 0: return 1; default: return 0; } }
+void decl(int alpha, int beta);
+void decl(int first, int second) {}
+struct Pt { int x, y; };
+Pt pt = {1, 2};
+void rng(std::vector<int> &v) { std::sort(v.begin(), v.end()); std::find(v.begin(), v.end(), 1); }
+struct Dt { ~Dt(); int i; };
+Dt::~Dt() = default;
+template <class T> struct TV { virtual void f() {} };
+struct Op { Op operator+(const Op &) const { return *this; } };
+struct VI : virtual Base {};
+void dflt(int a = 1) {}
+void two(int *p, int *q) {}
+void mn() { two(new int, new int); }
+W8
+out_w8b=$("$BIN" --semantic "--checks=-*,bugprone-copy-constructor-mutates-argument,bugprone-incorrect-enable-if,bugprone-non-zero-enum-to-bool-conversion,bugprone-sizeof-container,bugprone-throwing-static-initialization,bugprone-undefined-memory-manipulation,bugprone-use-after-move,fuchsia-default-arguments-declarations,fuchsia-overloaded-operator,fuchsia-statically-constructed-objects,fuchsia-virtual-inheritance,modernize-use-ranges,performance-trivially-destructible,readability-inconsistent-declaration-parameter-name,readability-trivial-switch" "$TMP/w8b.cpp" -- -std=c++23 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "bugprone-use-after-move at b:11:3" "$(grep -F "w8b.cpp:11:3: " <<<"$out_w8b" | grep -F "[bugprone-use-after-move]" | head -1 | wc -l)" 1
+assert_eq "bugprone-copy-constructor-mutates-argument at b:20:44" "$(grep -F "w8b.cpp:20:44: " <<<"$out_w8b" | grep -F "[bugprone-copy-constructor-mutates-argument]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-statically-constructed-objects at b:23:1" "$(grep -F "w8b.cpp:23:1: " <<<"$out_w8b" | grep -F "[fuchsia-statically-constructed-objects]" | head -1 | wc -l)" 1
+assert_eq "bugprone-throwing-static-initialization at b:23:6" "$(grep -F "w8b.cpp:23:6: " <<<"$out_w8b" | grep -F "[bugprone-throwing-static-initialization]" | head -1 | wc -l)" 1
+assert_eq "bugprone-non-zero-enum-to-bool-conversion at b:25:41" "$(grep -F "w8b.cpp:25:41: " <<<"$out_w8b" | grep -F "[bugprone-non-zero-enum-to-bool-conversion]" | head -1 | wc -l)" 1
+assert_eq "bugprone-sizeof-container at b:26:38" "$(grep -F "w8b.cpp:26:38: " <<<"$out_w8b" | grep -F "[bugprone-sizeof-container]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:31" "$(grep -F "w8b.cpp:28:31: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:31" "$(grep -F "w8b.cpp:28:31: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-undefined-memory-manipulation at b:28:57" "$(grep -F "w8b.cpp:28:57: " <<<"$out_w8b" | grep -F "[bugprone-undefined-memory-manipulation]" | head -1 | wc -l)" 1
+assert_eq "bugprone-incorrect-enable-if at b:29:20" "$(grep -F "w8b.cpp:29:20: " <<<"$out_w8b" | grep -F "[bugprone-incorrect-enable-if]" | head -1 | wc -l)" 1
+assert_eq "readability-trivial-switch at b:30:22" "$(grep -F "w8b.cpp:30:22: " <<<"$out_w8b" | grep -F "[readability-trivial-switch]" | head -1 | wc -l)" 1
+assert_eq "readability-inconsistent-declaration-parameter-name at b:31:6" "$(grep -F "w8b.cpp:31:6: " <<<"$out_w8b" | grep -F "[readability-inconsistent-declaration-parameter-name]" | head -1 | wc -l)" 1
+assert_eq "modernize-use-ranges at b:35:33" "$(grep -F "w8b.cpp:35:33: " <<<"$out_w8b" | grep -F "[modernize-use-ranges]" | head -1 | wc -l)" 1
+assert_eq "modernize-use-ranges at b:35:64" "$(grep -F "w8b.cpp:35:64: " <<<"$out_w8b" | grep -F "[modernize-use-ranges]" | head -1 | wc -l)" 1
+assert_eq "performance-trivially-destructible at b:36:13" "$(grep -F "w8b.cpp:36:13: " <<<"$out_w8b" | grep -F "[performance-trivially-destructible]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-overloaded-operator at b:39:13" "$(grep -F "w8b.cpp:39:13: " <<<"$out_w8b" | grep -F "[fuchsia-overloaded-operator]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-virtual-inheritance at b:40:1" "$(grep -F "w8b.cpp:40:1: " <<<"$out_w8b" | grep -F "[fuchsia-virtual-inheritance]" | head -1 | wc -l)" 1
+assert_eq "fuchsia-default-arguments-declarations at b:41:11" "$(grep -F "w8b.cpp:41:11: " <<<"$out_w8b" | grep -F "[fuchsia-default-arguments-declarations]" | head -1 | wc -l)" 1
+cat > "$TMP/w8c.cpp" <<'W8'
+#include <mutex>
+#include <condition_variable>
+#include <coroutine>
+#include <threads.h>
+int cc(int a, int b) {
+  int r = 0;
+  for (int i = 0; i < a; ++i) {
+    if (i && b) {
+      while (r < b) {
+        if (r) { if (a) { if (b) { r++; } else if (a > 1) { r--; } else { r = 0; } } }
+        switch (a) { case 1: break; default: break; }
+      }
+    }
+  }
+  if (a) { if (b) { if (r) { if (a > b) { r = 1; } } } }
+  return r;
+}
+void w(cnd_t *c, mtx_t *m, int r) { if (r) { cnd_wait(c, m); } int k; while (r) { cnd_wait(c, m); } }
+void w2(std::condition_variable &cv, std::unique_lock<std::mutex> &l, int r) { if (r) { cv.wait(l); } }
+struct Task { struct promise_type { Task get_return_object() { return {}; } std::suspend_never initial_suspend() { return {}; } std::suspend_never final_suspend() noexcept { return {}; } void return_void() {} void unhandled_exception() {} }; };
+Task co(const int &x) { std::mutex m; std::lock_guard<std::mutex> g(m); co_await std::suspend_never{}; }
+W8
+out_w8c=$("$BIN" --semantic "--checks=-*,cppcoreguidelines-avoid-reference-coroutine-parameters,cppcoreguidelines-no-suspend-with-lock,readability-function-cognitive-complexity" "$TMP/w8c.cpp" -- -std=c++20 -D_GNU_SOURCE -D_LARGEFILE64_SOURCE 2>&1 || true)
+assert_eq "readability-function-cognitive-complexity at c:5:5" "$(grep -F "w8c.cpp:5:5: " <<<"$out_w8c" | grep -F "[readability-function-cognitive-complexity]" | head -1 | wc -l)" 1
+assert_eq "cppcoreguidelines-avoid-reference-coroutine-parameters at c:21:9" "$(grep -F "w8c.cpp:21:9: " <<<"$out_w8c" | grep -F "[cppcoreguidelines-avoid-reference-coroutine-parameters]" | head -1 | wc -l)" 1
+assert_eq "cppcoreguidelines-no-suspend-with-lock at c:21:73" "$(grep -F "w8c.cpp:21:73: " <<<"$out_w8c" | grep -F "[cppcoreguidelines-no-suspend-with-lock]" | head -1 | wc -l)" 1
+printf 'void f(int n) { for (int i = 0; i < n; i++) {} }\n' > "$TMP/w8n.cpp"
+out_w8n=$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/w8n.cpp" 2>&1 || true)
+assert_not_contains "a for initializer is no default argument" "$out_w8n" "[fuchsia-default-arguments-declarations]"
+
+for ext in "$(dirname "${BASH_SOURCE[0]}")"/ext/*.sh; do
+  . "$ext"
+done
 
 echo ""
 echo "edg-tidy tests: $PASS passed, $FAIL failed"

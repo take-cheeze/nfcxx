@@ -188,6 +188,25 @@ pub extern "C" fn mrbbc_mmtk_is_live(obj: *mut c_void) -> i32 {
     }
 }
 
+/// Whether a word is the address of an object (its reference, not a place inside it): for a scan of the C stack, whose words
+/// may be anything.
+#[cfg(feature = "conservative")]
+#[no_mangle]
+pub extern "C" fn mrbbc_mmtk_is_object(word: usize) -> i32 {
+    if word < 4096 || word & 15 != 0 || word >= 1 << 47 {
+        return 0;
+    }
+    memory_manager::is_mmtk_object(unsafe { Address::from_usize(word) }).is_some() as i32
+}
+
+/// The table of the valid-object bits: the bit of an object is number `address >> 3 & 7` of the byte at `address >> 6`. The
+/// runtime's inline allocation sets it, as `post_alloc` does for the others.
+#[cfg(feature = "conservative")]
+#[no_mangle]
+pub extern "C" fn mrbbc_mmtk_vo_bits() -> *mut u8 {
+    mmtk::util::metadata::vo_bit::vo_bit_side_metadata_addr().to_mut_ptr()
+}
+
 /// The bytes MMTk's spaces use now (MRBBC_GC_STATS).
 #[no_mangle]
 pub extern "C" fn mrbbc_mmtk_used_bytes() -> usize {

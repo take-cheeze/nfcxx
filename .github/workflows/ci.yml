@@ -233,7 +233,7 @@ jobs:
       - name: Restore the driver's compiled helpers
         if: matrix.mrbbc
         id: mrbbc-scripts
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             build/mrbbc-scripts
@@ -249,11 +249,27 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
+      - uses: ./.github/actions/mrbbc-lower
+        if: matrix.mrbbc && steps.mrbbc-scripts.outputs.cache-hit != 'true'
+
       - name: Build the driver's compiled helpers
         if: matrix.mrbbc && steps.mrbbc-scripts.outputs.cache-hit != 'true'
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
           scripts/setup-mrbbc-scripts.sh --require
+
+      # (before the tests, for the jobs of this run that start meanwhile; the --check below is what trusts an entry)
+      - name: Save the driver's compiled helpers
+        if: matrix.mrbbc && steps.mrbbc-scripts.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
 
       - name: Check the driver's compiled helpers
         if: matrix.mrbbc
@@ -345,15 +361,6 @@ jobs:
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
-
-      - name: Restore Playwright Chromium cache
-        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.local/share/pw
-          key: playwright-chromium-${{ runner.os }}-v2
 
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
@@ -623,6 +630,8 @@ jobs:
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/pathb-c-emit.rb"
+            - "scripts/thumb-outline.rb"
+            - "tests/thumb-outline/**"
             - "scripts/mrb.rb"
             - "lib/ast/rb/**"
             - "tests/nfcast-rb/**"
@@ -667,6 +676,8 @@ jobs:
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
             - "scripts/pathb-c-emit.rb"
+            - "scripts/thumb-outline.rb"
+            - "tests/thumb-outline/**"
             - "3rd/naraku"
             - "tools/mmtk-mrbbc/**"
             - "tests/lua54bc/mmtk/**"
@@ -868,6 +879,7 @@ jobs:
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
+              tests/vectorize/options.sh
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
@@ -876,6 +888,7 @@ jobs:
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
             run: NFCXX_PATHB_TIMEOUT=900 SAFEPTR_SWEEP=1 tests/safeptr/run.sh
           - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V), and uop WGSL
+            playwright: true   # restores Chromium and the module that drives it
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
@@ -926,7 +939,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       - name: Restore Playwright Chromium cache
-        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
+        if: matrix.playwright
         uses: actions/cache@v6
         with:
           path: |
@@ -1119,6 +1132,7 @@ jobs:
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore the driver's compiled helpers
+        id: mrbbc-scripts
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -1129,6 +1143,9 @@ jobs:
             build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
+      - uses: ./.github/actions/mrbbc-lower
+        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
+
       - name: Compiled SSA step and translator
         run: bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build --script=monomir-to-pathb
 
@@ -1137,7 +1154,8 @@ jobs:
 
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
-  # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils.
+  # writes; on 22.04 in Ruby alone, for its older compilers, C library and binutils. On arm64 (its own relocations, tests/nfld/aarch64.sh)
+  # and on macOS (Mach-O, against Apple's ld: tests/nfld/macos.sh) with the native build too.
   nfld:
     needs: pathb-changes
     if: needs.pathb-changes.outputs.nfld_changed == 'true'
@@ -1147,15 +1165,23 @@ jobs:
         include:
           - os: ubuntu-24.04
             native: "1"
+            tools: g++ clang++ ld.lld ld.gold rustc go
           - os: ubuntu-22.04
             native: ""
+            tools: g++ clang++ ld.lld ld.gold rustc go
+          - os: ubuntu-24.04-arm
+            native: "1"
+            tools: g++ clang++ ld.lld ld.gold
+          - os: macos-15
+            native: "1"
+            tools: ""
     name: nfld (${{ matrix.os }}${{ matrix.native && ', native' || ', Ruby' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       RUBY_YJIT_ENABLE: "1"
       NFLD_REQUIRE_NATIVE: ${{ matrix.native }}
-      NFLD_REQUIRE_TOOLS: g++ clang++ ld.lld ld.gold rustc go
+      NFLD_REQUIRE_TOOLS: ${{ matrix.tools }}
     steps:
       - uses: actions/checkout@v7
 
@@ -1164,33 +1190,42 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
+      - name: Install the native build's libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libuv pkgconf
+
       - name: Install the other linkers and the native build's libraries
+        if: runner.os == 'Linux'
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends lld binutils libuv1-dev pkg-config
 
-      # (the key and paths of the mrbc-rb job: four to five minutes to compile)
-      - name: Restore the mrbbc lowerer
+      # (tests/nfld/riscv.sh, which the other legs skip)
+      - name: Install the riscv64 cross compiler and qemu
+        if: matrix.native && matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get install -y --no-install-recommends g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          echo NFLD_REQUIRE_RISCV=1 >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/mrbbc-lower
         if: matrix.native
-        uses: actions/cache@v6
-        with:
-          path: |
-            build/mrbbc/mrbbc_lower
-            build/mrbbc/mrbbc_lower.stamp
-          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
 
       - name: Native build
         if: matrix.native
         run: |
           git submodule update --init --depth 1 3rd/naraku
-          [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower # (a restored one is older than the checkout)
-          scripts/setup-mrbbc.sh
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld
 
+      - name: Against Apple's ld
+        if: runner.os == 'macOS'
+        run: /bin/bash tests/nfld/macos.sh
+
       - name: Options, refusals, compilers
+        if: runner.os == 'Linux'
         run: bash tests/nfld/run.sh
 
       - name: Real programs
+        if: runner.os == 'Linux'
         run: bash tests/nfld/programs.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
@@ -1274,6 +1309,7 @@ jobs:
         run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore the driver's compiled helpers
+        id: mrbbc-scripts
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -1283,6 +1319,9 @@ jobs:
             build/mrbbc-naraku/naraku/include
             build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
+
+      - uses: ./.github/actions/mrbbc-lower
+        if: steps.mrbbc-scripts.outputs.cache-hit != 'true'
 
       - name: Native QBE and C emitters
         run: |
@@ -1328,6 +1367,12 @@ jobs:
     # runner was cancelled at 45, then at 60 (its other jobs took about half as long again as on main). Most of the native
     # tests' time was compiling the runtime for every program; it is now compiled once per flag set (MrbbcRuntimeCache).
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # The prelude's programs, 436 builds of the whole prelude, took 47 of the job's 53 minutes beside the other tests on one machine.
+      matrix:
+        part: [prelude, rest]
+    name: mrbc-rb (${{ matrix.part }})
     env:
       RUBY_YJIT_ENABLE: "1"
     steps:
@@ -1339,6 +1384,7 @@ jobs:
           bundler-cache: true
 
       - name: Install build tools
+        if: matrix.part == 'rest'
         run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
 
       # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
@@ -1348,26 +1394,19 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/mrbbc/rt-cache
-          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
-          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ matrix.part }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-${{ matrix.part }}-
 
       - name: Restore the pinned world
+        if: matrix.part == 'rest'
         uses: actions/cache@v6
         with:
           path: build/bc2cpp/rpg-maker-clone
           key: bc2cpp-world-${{ runner.os }}-default-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
 
-      # The mrbbc lowerer with its stamp (scripts/setup-mrbbc.sh: about a minute to compile, one compiler). The script checks the
-      # stamp's digest (the compiler's version, the flags and every file the sources read), so a restored lowerer that is not
-      # this checkout's build is compiled again. Not the test job's cache of the driver's helpers: its Onigmo is the header and
-      # the archive alone, and the runtime objects of build/mrbbc/rt-cache are keyed on every header of that directory.
-      - name: Restore the mrbbc lowerer
-        uses: actions/cache@v6
-        with:
-          path: |
-            build/mrbbc/mrbbc_lower
-            build/mrbbc/mrbbc_lower.stamp
-          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
+      # Not from the test job's cache of the driver's helpers: its Onigmo is the header and the archive alone, and the runtime
+      # objects of build/mrbbc/rt-cache are keyed on every header of that directory.
+      - uses: ./.github/actions/mrbbc-lower
 
       - name: Restore Naraku
         uses: actions/cache@v6
@@ -1378,14 +1417,20 @@ jobs:
           key: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/mrbbc/runtime/naraku.sh', '.git/modules/3rd/naraku/HEAD') }}
           restore-keys: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: The closed world prelude's programs
+        if: matrix.part == 'prelude'
+        run: |
+          sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
+          git submodule update --init --depth 1 3rd/naraku
+          bash tests/mrbbc/runtime/naraku.sh > /dev/null
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-qbe-emit  # (half the time of each build under Ruby)
+          MRBBC_PRELUDE_NATIVE=1 bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+
       - name: mrbbc backend lowering and runtime
+        if: matrix.part == 'rest'
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
           git submodule update --init --depth 1 3rd/naraku
-          # a restored lowerer is older than the checkout's sources, which would make every build that runs it (ensure_lower in
-          # bc2cpp/tools/script_world/mrbbc_build.rb) run setup-mrbbc.sh again; nothing built before it here lists it
-          [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
-          scripts/setup-mrbbc.sh
           scripts/setup-slot-bytecode.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           # the driver's helpers and scripts/mrb.rb's native builds (tests/mrb-mrbbc, below: the most-run scripts;
@@ -1395,35 +1440,55 @@ jobs:
           # the longest first (run_parallel.sh starts them in order), so that none of them is the last to start
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_host_backend.rb
+          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
+          bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_call.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_many_methods.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_autoload.rb
           MRB_MRBBC_REQUIRE=pathb-qbe-emit,pathb-wasm-emit,pathb-wgsl-emit,pathb-borrowck,pathb-c-emit,pathb-ssa bash tests/mrb-mrbbc/run.sh
-          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
-          ruby tests/bc2cpp/slot_bytecode.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_templates.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
+          MRBBC_RUN_TEST_REQUIRE=1 ruby tests/mrbbc-run/run.rb
           bundle exec ruby tests/bc2cpp/mrbbc_range_slices.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_forwardable.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_it_param.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_deferred_files.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_numeric.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_implicit_namespaces.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_split_requires.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_host_backend.rb
+          ruby tests/bc2cpp/slot_bytecode.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_with_object.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
           bundle exec ruby tests/bc2cpp/mrbbc_native_kwargs.rb
           bundle exec ruby tests/bc2cpp/mrbbc_core_natives.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hip.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sanitizer.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scrub.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_referrer.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_parts.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_csp.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_profiler.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_site.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_discourse_numeric.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_text.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_utils.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_onpdiff.rb
@@ -1454,44 +1519,24 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch13.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_forms.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
           bundle exec ruby tests/bc2cpp/mrbbc_far_jumps.rb
           bundle exec ruby tests/bc2cpp/mrbbc_large_literal.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_eval_templates.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_forwardable.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_split_requires.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_implicit_namespaces.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_deferred_files.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_autoload.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_many_methods.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_opdefs.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sclass_calls.rb
           bundle exec ruby tests/bc2cpp/mrbbc_visibility.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lambda.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_it_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_embedded_vars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_mruby41_runtime.rb
           bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
           bundle exec ruby tests/bc2cpp/mrbbc_patterns_mm.rb
           bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
           bundle exec ruby tests/bc2cpp/pathb_c_share.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
-          bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb
           bundle exec ruby tests/bc2cpp/mrbbc_activesupport_boot.rb  # skips without ACTIVESUPPORT_GEMS
           bundle exec ruby tests/bc2cpp/mrbbc_classvars.rb
@@ -1520,7 +1565,6 @@ jobs:
           NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
-          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           bash tests/pathb-ssa/run.sh
           CMDS
 
@@ -1529,10 +1573,12 @@ jobs:
       # fetched afresh is rebuilt. Restored after the native tests, which never had a built mruby in the world, and saved right
       # after the build: the llvm-to-pathb step below builds the probe's mruby there too, and its bin/ is not the oracle's.
       - name: Cache key of the fork's mrbc
+        if: matrix.part == 'rest'
         id: oracle-key
         run: echo "key=mrbc-rb-oracle-${{ runner.os }}-${{ runner.arch }}-$ImageOS-$ImageVersion-${{ hashFiles('tests/bc2cpp/fetch.sh', 'Gemfile.lock') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore the fork's mrbc
+        if: matrix.part == 'rest'
         id: oracle
         uses: actions/cache/restore@v6
         with:
@@ -1543,10 +1589,11 @@ jobs:
           key: ${{ steps.oracle-key.outputs.key }}
 
       - name: Golden, CLI and integration tests against the fork's mrbc
+        if: matrix.part == 'rest'
         run: tests/bc2cpp/run_mrbc_rb.sh
 
       - name: Save the fork's mrbc
-        if: steps.oracle.outputs.cache-hit != 'true'
+        if: matrix.part == 'rest' && (steps.oracle.outputs.cache-hit != 'true')
         uses: actions/cache/save@v6
         with:
           path: |
@@ -1559,6 +1606,7 @@ jobs:
       # its boot (scripts/mrbbc-world-dump.rb in nfcast-rb, which needs the libuv installed above) as BC2CPP_WORLD_DUMP. The
       # cases must match the interpreter and main-root reachability must prune.
       - name: bc2cpp build from the world dump (llvm-to-pathb)
+        if: matrix.part == 'rest'
         timeout-minutes: 20
         run: LLVM_PATHB_WORLD_DUMP=1 LLVM_PATHB_BENCH_REPEAT=1 bundle exec tests/bc2cpp/run_llvm_to_pathb.sh
 
@@ -1587,31 +1635,13 @@ jobs:
           key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
           restore-keys: mrbbc-rt-cache-${{ runner.os }}-
 
-      # mrbbc_lower (about a minute, one compiler) and Onigmo from the test job's cache of the driver's compiled helpers, any
-      # entry (restore only; the same paths, which a cache entry's version is made of): scripts/setup-mrbbc.sh keeps the
-      # lowerer only when its stamp holds this checkout's digest of the build, and rebuilds it otherwise. The helpers
-      # themselves are removed below: a world's Ruby reference must not hand its work to a compiled helper.
-      - name: Restore the mrbbc lowerer and Onigmo
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            build/mrbbc-scripts
-            build/mrbbc/mrbbc_lower
-            build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-naraku/naraku/include
-            build/mrbbc-naraku/naraku/build/libnaraku.a
-          key: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-none
-          restore-keys: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/mrbbc-lower
 
       # The worlds run 4 at a time from one queue, the heaviest (worlds-mrbbc.list's weights: CI seconds, from
       # scripts/ci/rebalance_worlds.rb) first; the log ends with each world's time.
       - name: Native mrbbc worlds (4 at a time)
         run: |
           git submodule update --init --depth 1 3rd/naraku
-          rm -rf build/mrbbc-scripts
-          scripts/setup-mrbbc.sh
-          # up to date by its stamp: newer than the checkout's sources, so a world's build does not ask setup-mrbbc.sh again
-          touch build/mrbbc/mrbbc_lower
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby tests/bc2cpp/run_worlds.rb --jobs 4
 

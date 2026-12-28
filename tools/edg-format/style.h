@@ -17,6 +17,10 @@ enum class ShortFunctionStyle { None, Empty, Inline, All };
 enum class ShortIfStyle { Never, WithoutElse, Always };
 enum class ShortBlockStyle { Never, Empty, Always };
 enum class BinaryOperatorBreakStyle { None, NonAssignment, All };
+enum class EmptyLineBeforeAccessStyle { Never, Leave, LogicalBlock, Always };
+enum class EscapedNewlineAlignment { DontAlign, Left, Right };
+enum class LineEndingStyle { LF, CRLF, DeriveLF, DeriveCRLF };
+enum class BitFieldColonStyle { Both, None, Before, After };
 
 struct IncludeCategory {
   std::string regex;
@@ -44,6 +48,30 @@ struct FormatStyle {
   ShortIfStyle allow_short_if_statements_on_a_single_line = ShortIfStyle::Never;
   ShortBlockStyle allow_short_blocks_on_a_single_line = ShortBlockStyle::Never;
   BinaryOperatorBreakStyle break_before_binary_operators = BinaryOperatorBreakStyle::None;
+
+  EmptyLineBeforeAccessStyle empty_line_before_access_modifier = EmptyLineBeforeAccessStyle::LogicalBlock;
+  EscapedNewlineAlignment align_escaped_newlines = EscapedNewlineAlignment::Right;
+  LineEndingStyle line_ending = LineEndingStyle::DeriveLF;
+  BitFieldColonStyle bit_field_colon_spacing = BitFieldColonStyle::Both;
+
+  bool allow_short_loops_on_a_single_line = false;
+  bool allow_short_case_labels_on_a_single_line = false;
+  bool allow_short_enums_on_a_single_line = true;
+  bool keep_empty_lines_at_the_start_of_blocks = true;
+  bool break_template_declarations = false; /* false: MultiLine */
+  bool align_consecutive_assignments = false;
+  bool align_consecutive_macros = false;
+  bool insert_newline_at_eof = false;
+  bool space_after_logical_not = false;
+  bool space_after_template_keyword = true;
+  bool space_before_assignment_operators = true;
+  bool space_before_case_colon = false;
+  bool space_before_cpp11_braced_list = false;
+  bool space_before_ctor_initializer_colon = true;
+  bool space_before_inheritance_colon = true;
+  bool space_before_range_based_for_loop_colon = true;
+  bool space_in_empty_block = false;
+  bool spaces_in_square_brackets = false;
 
   bool indent_case_labels = false;
   bool space_after_c_style_cast = false;

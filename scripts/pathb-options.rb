@@ -110,7 +110,61 @@ module PathbOptions
     out << "--openmp" if openmp?(options)
     sibling = options.reverse.find { |x| x.end_with?("optimize-sibling-calls") }
     out << "--no-sibling-calls" if sibling == "-fno-optimize-sibling-calls"
+    out.concat(math(options))
+    report = options.reverse.find { |x| VEC_REPORT.key?(x) }
+    out << "--vec-report=#{VEC_REPORT[report]}" if report
     out
+  end
+
+  NO_BUILTIN = %w[-fno-builtin-sqrt -fno-builtin-sqrtf -fno-builtin-fmin -fno-builtin-fminf -fno-builtin-fmax -fno-builtin-fmaxf].freeze
+
+  # What tools/pathb-cg may do with sqrt, fmin and fmax (docs/notes/pathb-cg.md, "Floats"), and with sums of floats
+  # (-fassociative-math itself is the argument loops'). The last of a pair wins; -ffast-math sets both.
+  def math(options)
+    last = ->(on, off) { on.include?(options.reverse.find { |x| on.include?(x) || off.include?(x) }) }
+    out = []
+    if last.call(%w[-fno-builtin -ffreestanding], %w[-fbuiltin -fhosted]) || options.any? { |x| NO_BUILTIN.include?(x) } then out << "--math=lib"
+    elsif last.call(%w[-fno-math-errno -ffast-math], %w[-fmath-errno -fno-fast-math]) then out << "--math=noerrno"
+    end
+    out << "--vectorize-assoc" if last.call(%w[-ffast-math -funsafe-math-optimizations], %w[-fno-fast-math -fno-unsafe-math-optimizations -fno-associative-math])
+    out
+  end
+
+  # GCC's options for a report of the loops that are vectorized and of those that are not, on the standard error output
+  VEC_REPORT = { "-fopt-info" => "optimized", "-fopt-info-vec" => "optimized", "-fopt-info-vec-optimized" => "optimized",
+                 "-fopt-info-vec-missed" => "missed", "-fopt-info-vec-all" => "all" }.freeze
+
+  # The -march= names of x86-64 processors with AVX2, and the options that have it in them.
+  AVX2_ARCH = %w[
+    x86-64-v3 x86-64-v4 core-avx2 haswell broadwell skylake* cannonlake icelake* cascadelake cooperlake tigerlake rocketlake sapphirerapids
+    emeraldrapids graniterapids* alderlake raptorlake meteorlake gracemont arrowlake* lunarlake pantherlake sierraforest grandridge
+    clearwaterforest knl knm bdver4 znver*
+  ].freeze
+
+  # Do the -m options of a compile (in their order) let the vectorizer use AVX2? As with GCC, -mavx2 and -mno-avx2 win over any -march=.
+  # -mprefer-vector-width=128 asks for the short vectors.
+  def avx2?(isa)
+    return false if isa.reverse.find { |x| x.start_with?("-mprefer-vector-width=") } == "-mprefer-vector-width=128"
+
+    said = isa.reverse.find { |x| x == "-mavx2" || x == "-mno-avx2" || x == "-mno-avx" || x.start_with?("-mavx512") }
+    return said == "-mavx2" || said.start_with?("-mavx512") if said
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_avx2? : match?(AVX2_ARCH, name)
+  end
+
+  def host_avx2?
+    File.read("/proc/cpuinfo").lines.any? { |l| l.start_with?("flags") && l.split.include?("avx2") }
+  rescue SystemCallError
+    false
+  end
+
+  # scripts/pathb-cc.rb's options for the -m options
+  def machine_flags(isa)
+    avx2?(isa) ? ["--avx2"] : []
   end
 
   REFUSED = %w[
@@ -137,6 +191,7 @@ module PathbOptions
     -fconstexpr-* -fvar-tracking* -fno-var-tracking* -fno-record-gcc-switches -fverbose-asm -fno-verbose-asm
     -fthreadsafe-statics -fno-threadsafe-statics -fenforce-eh-specs -fno-enforce-eh-specs -fuse-cxa-atexit
     -fcoroutines -fconcepts* -fsized-deallocation -faligned-new* -fvisibility-* -ftrapv -fno-trapv
+    -fopt-info -fopt-info-vec -fopt-info-vec-optimized -fopt-info-vec-missed -fopt-info-vec-all -fassociative-math -fno-associative-math
     -fno-short-double -fno-non-call-exceptions -fno-openmp -fno-openmp-simd
   ].freeze
 

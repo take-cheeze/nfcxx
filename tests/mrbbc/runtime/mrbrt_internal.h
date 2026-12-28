@@ -23,6 +23,9 @@
 #if MRBBC_VALUE == 4 && defined(__x86_64__)
 #define _GNU_SOURCE /* MAP_32BIT, see raw_alloc */
 #include <sys/mman.h>
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* MAP_ANON, with */
+#define _XOPEN_SOURCE 700  /* the fibers' ucontext */
 #elif !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L /* clock_gettime (Process.clock_gettime) */
 #define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
@@ -120,7 +123,7 @@ double mrbbc_crm_pow(double x, double y);
  * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
 /* MRBBC_GC_SETS: the pool keeps a live bit per cell and a set of the other objects (POOL_BITS): for the conservative scan,
  * and for the 4-byte header (MRBBC_NARROW_HDR), whose sweep finds the objects by them under either kind of roots. */
-#if MRBBC_GC_CONSERVATIVE || (defined(MRBBC_NARROW_HDR) && MRBBC_NARROW_HDR)
+#if (MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK) || (defined(MRBBC_NARROW_HDR) && MRBBC_NARROW_HDR)
 #define MRBBC_GC_SETS 1
 #else
 #define MRBBC_GC_SETS 0

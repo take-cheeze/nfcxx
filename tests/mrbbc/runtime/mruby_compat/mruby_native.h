@@ -394,17 +394,30 @@ inline void nfcx_type_error(mrb_value v, const char *want) {
   mrbbc_raise("TypeError", msg);
 }
 
+#ifndef MRB_KWARGS_DEFINED
+#define MRB_KWARGS_DEFINED
+typedef struct mrb_kwargs {
+  uint32_t num;
+  uint32_t required;
+  const mrb_sym *table;
+  mrb_value *values;
+  mrb_value *rest;
+} mrb_kwargs;
+#endif
+
 static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t);  /* below */
 inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);                                       /* below */
 __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
   const char *p;
   mrb_int req = 0, opt = 0, i = 0, argc = f->argc;
-  int seen_opt = 0, rest = 0;
+  int seen_opt = 0, rest = 0, has_kw = 0, has_kw_hash = 0;
+  mrb_value kw_hash = mrb_nil_value();
   (void)M;
   for (p = fmt; *p; p++) {
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
+    else if (*p == ':') has_kw = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
     else if (nfcx_spec_known(*p)) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
@@ -415,6 +428,10 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
       snprintf(msg, sizeof msg, "mrb_get_args: specifier '%c' is not supported yet", *p);
       mrbbc_raise("NotImplementedError", msg);
     }
+  }
+  if (has_kw && argc > 0 && mrb_type(f->argv[argc - 1]) == MRB_TT_HASH) {
+    kw_hash = f->argv[--argc];
+    has_kw_hash = 1;
   }
   if (argc < req || (!rest && argc > req + opt)) {
     char msg[160], expected[48];
@@ -430,6 +447,57 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     if (c == '&') {
       mrb_value *out = va_arg(ap, mrb_value *);
       *out = f->blk;
+      continue;
+    }
+    if (c == ':') {
+      const mrb_kwargs *kw = va_arg(ap, const mrb_kwargs *);
+      long hlen = has_kw_hash ? mrbbc_hash_size(&kw_hash) : 0;
+      if (kw->rest != NULL) *kw->rest = mrb_hash_new(M);
+      for (uint32_t j = 0; j < kw->num; j++) {
+        mrb_value sym_k = mrb_symbol_value(kw->table[j]);
+        int found = 0;
+        for (long hi = 0; hi < hlen; hi++) {
+          mrb_value k;
+          mrbbc_hash_key(&k, &kw_hash, hi);
+          nfcx_out(k);
+          if (nfcx_eq(k, sym_k)) {
+            mrb_value v;
+            mrbbc_hash_val(&v, &kw_hash, hi);
+            kw->values[j] = nfcx_out(v);
+            found = 1;
+            break;
+          }
+        }
+        if (!found) {
+          if (j < kw->required) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "missing keyword: :%s", nfcx_sym_name(kw->table[j]));
+            mrbbc_raise("ArgumentError", msg);
+          }
+          kw->values[j] = mrb_nil_value();
+        }
+      }
+      for (long hi = 0; hi < hlen; hi++) {
+        mrb_value k;
+        int matched = 0;
+        mrbbc_hash_key(&k, &kw_hash, hi);
+        nfcx_out(k);
+        for (uint32_t j = 0; j < kw->num; j++) {
+          if (nfcx_eq(k, mrb_symbol_value(kw->table[j]))) { matched = 1; break; }
+        }
+        if (!matched) {
+          if (kw->rest != NULL) {
+            mrb_value v;
+            mrbbc_hash_val(&v, &kw_hash, hi);
+            mrb_hash_set(M, *kw->rest, k, nfcx_out(v));
+          } else {
+            char msg[160];
+            const char *kn = mrb_type(k) == MRB_TT_SYMBOL ? nfcx_sym_name(mrb_symbol(k)) : "?";
+            snprintf(msg, sizeof msg, "unknown keyword: :%s", kn);
+            mrbbc_raise("ArgumentError", msg);
+          }
+        }
+      }
       continue;
     }
     if (c == '*') {

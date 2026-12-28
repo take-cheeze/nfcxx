@@ -8,10 +8,13 @@
 # `loops.rb SEED N mixed`: loops with elements of several sizes and conversions, branches with stores and loads, steps of two, that count
 # down, or that read an array backwards; floats as with exact, and sums of integers only (no -F). `loops.rb SEED N straight`: the same with a
 # body of statements for elements side by side (a[i], a[i + 1] ...), which are vectors without a loop, and arrays that overlap by any distance.
+# `loops.rb SEED N pixels`: elements of one and two bytes, the arithmetic of images on them (sums of neighbours, products with a rounding shift,
+# divisions by constants, minima, maxima and clamps, as branches and masks), and floats with sqrt, fmin and fmax that become pixels again.
 seed = Integer(ARGV[0])
 count = Integer(ARGV[1])
 STRAIGHT = ARGV[2] == "straight"
-MIXED = ARGV[2] == "mixed" || STRAIGHT
+PIXELS = ARGV[2] == "pixels"
+MIXED = ARGV[2] == "mixed" || STRAIGHT || PIXELS
 EXACT = ARGV[2] == "exact" || MIXED
 
 class Loop
@@ -363,6 +366,129 @@ class Mixed
   end
 end
 
+class Pixels < Mixed
+  def neighbour(t = pick(*@types))
+    k = %w[s d].include?(t) ? "%#{t == 's' ? 'f' : 'd'}#{@r.rand(2)}" : "%p#{pick(0, 1, 1, 2, 2)}"
+    off = pick(0, 0, 1, 2, 3, -1, -2, -3)
+    if @ic == "w" && one?(2)
+      v = off.zero? ? "%i" : emit("w", "#{off.negative? ? 'sub' : 'add'} %i, #{off.abs}")
+      a = at(k, emit("l", "extsw #{v}"), bytes(t), 0)
+    else
+      a = at(k, @ic == "l" ? "%i" : emit("l", "extsw %i"), bytes(t), off * bytes(t))
+    end
+    c = %w[b h].include?(t) ? "w" : t
+    keep(c, emit(c, "load#{%w[b h].include?(t) ? "#{pick('u', 'u', 's')}#{t}" : t} #{a}"))
+  end
+
+  def narrowed(v) = one?(3) ? emit("w", "ext#{pick('sh', 'uh', 'sh', 'uh', 'ub', 'sb')} #{v}") : v
+
+  def choice(c, a, b)
+    k = @n += 1
+    @out << "\tjnz #{c}, @y#{k}, @n#{k}" << "@y#{k}" << "\tjmp @j#{k}" << "@n#{k}" << "\tjmp @j#{k}" << "@j#{k}"
+    v = fresh
+    @out << "\t#{v} =w phi @y#{k} #{a}, @n#{k} #{b}"
+    v
+  end
+
+  def pixel_step
+    a = value("w")
+    b = value("w")
+    v =
+      case @r.rand(14)
+      when 0..2 then narrowed(emit("w", "#{pick('add', 'add', 'sub')} #{a}, #{b}"))
+      when 3 then narrowed(emit("w", "mul #{a}, #{pick(2, 3, -1, -2, 7, 77, 151, 9362, 255, 40_000, 2, 5, b)}"))
+      when 4   # (x * c + r) >> k
+        x = one?(3) ? emit("w", "ext#{pick('uh', 'sh')} #{a}") : a
+        p = emit("w", "mul #{x}, #{pick(9362, 77, 257, 65_535, 32_767, -5, -32_768, 66_000)}")
+        p = emit("w", "add #{p}, #{pick(32_768, 32_768, 65_536, 98_304, 128, 1)}") unless one?(3)
+        emit("w", "#{pick('sar', 'sar', 'shr')} #{p}, #{pick(16, 16, 17, 18, 20, 7, 8)}")
+      when 5
+        x = one?(3) ? a : emit("w", "ext#{pick('ub', 'uh', 'uh', 'sh')} #{a}")
+        emit("w", "#{pick('udiv', 'div', 'udiv', 'urem', 'rem')} #{x}, #{pick(3, 5, 7, 9, 10, 25, 49, 100, 255, 641, 1000, 40_000, 8)}")
+      when 6 then emit("w", "#{pick('sar', 'shr', 'shl')} #{a}, #{pick(1, 2, 4, 7, 8, 15, 16)}")
+      when 7 then emit("w", "#{pick('and', 'or', 'xor')} #{a}, #{b}")
+      when 8, 9   # the larger, the smaller, or something else
+        c = emit("w", "c#{pick('slt', 'sgt', 'ult', 'ugt', 'sle', 'sge', 'ule', 'uge', 'eq')}w #{a}, #{b}")
+        if one?(3)   # b ^ ((a ^ b) & -c)
+          m = emit("w", "neg #{c}")
+          emit("w", "xor #{b}, #{emit('w', "and #{emit('w', "xor #{a}, #{b}")}, #{m}")}")
+        else choice(c, *(one?(4) ? [value("w"), b] : one?(2) ? [a, b] : [b, a]))
+        end
+      when 10, 11
+        lo, hi = pick([0, 255], [0, 255], [-128, 127], [16, 235], [0, 65_535])
+        x = choice(emit("w", "csltw #{a}, #{lo}"), lo, a)
+        choice(emit("w", "csgtw #{x}, #{hi}"), hi, x)
+      when 12 then emit("w", "ext#{pick('ub', 'sb', 'uh', 'sh')} #{a}")
+      else return neighbour
+      end
+    keep("w", v)
+  end
+
+  # a value as a float, and back to a pixel
+  def through(c)
+    f = emit(c, "swtof #{value('w')}")
+    suffix = c == "s" ? "f" : ""
+    (1 + @r.rand(3)).times do
+      f = case @r.rand(5)
+          when 0 then emit(c, "mul #{f}, #{c}_#{pick(0.5, 1.7, 0.01)}")
+          when 1 then emit(c, "add #{emit(c, "mul #{f}, #{f}")}, #{emit(c, "swtof #{value('w')}")}")
+          when 2
+            q = emit(c, "mul #{f}, #{f}")
+            g = emit(c, "swtof #{value('w')}")
+            q = emit(c, "add #{q}, #{emit(c, "mul #{g}, #{g}")}") if one?(2)
+            emit(c, "call $sqrt#{suffix}(#{c} #{q})")
+          when 3 then emit(c, "sub #{f}, #{emit(c, "swtof #{value('w')}")}")
+          else emit(c, "add #{f}, #{c}_#{pick(0.5, 128, -16)}")
+          end
+    end
+    lo, hi = pick([0, 255], [0, 254.5], [-128, 127])
+    first = [%w[fmax fmin], [lo, hi]].transpose
+    first.reverse! if one?(3)
+    first.each do |n, k|
+      if one?(3)   # a comparison and a phi
+        t = @n += 1
+        c1 = emit("w", "c#{n == 'fmax' ? 'lt' : 'gt'}#{c} #{f}, #{c}_#{k}")
+        @out << "\tjnz #{c1}, @y#{t}, @n#{t}" << "@y#{t}" << "\tjmp @j#{t}" << "@n#{t}" << "\tjmp @j#{t}" << "@j#{t}"
+        v = fresh
+        @out << "\t#{v} =#{c} phi @y#{t} #{c}_#{k}, @n#{t} #{f}"
+        f = v
+      else f = emit(c, "call $#{n}#{suffix}(#{(one?(2) ? [f, "#{c}_#{k}"] : ["#{c}_#{k}", f]).map { |x| "#{c} #{x}" }.join(', ')})")
+      end
+    end
+    f = emit("d", "exts #{f}") if c == "s" && one?(2)
+    keep("w", emit("w", "#{c == 's' && @out.last.include?('exts') ? 'd' : c}tosi #{f}"))
+  end
+
+  def function
+    @types = pick(%w[b], %w[b], %w[h], %w[b h], %w[b h], %w[b h w], %w[b w], %w[b s])
+    @ic = pick("w", "l")
+    @down = false
+    @vals = {}
+    (1 + @r.rand(9)).times { neighbour(pick(*(@types & %w[b h]))) }
+    (1 + @r.rand(6)).times { pixel_step }
+    through(pick("s", "s", "d")) if one?(4)
+    (1 + @r.rand(2)).times { @out << "\tstore#{t = pick(*(@types & %w[b h w]))} #{value('w')}, #{at('%p0', @ic == 'l' ? '%i' : emit('l', 'extsw %i'), bytes(t), 0)}" }
+    <<~IL
+      function l $#{@name}(l %p0, l %p1, l %p2, l %f0, l %f1, l %d0, l %d1, #{@ic} %from, #{@ic} %n, w %x) {
+      @start
+      	jmp @head
+      @head
+      	%i =#{@ic} phi @start %from, @latch %i2
+      	%c =w cslt#{@ic} %i, %n
+      	jnz %c, @body, @end
+      @body
+      #{@out.join("\n")}
+      	jmp @latch
+      @latch
+      	%i2 =#{@ic} add %i, 1
+      	jmp @head
+      @end
+      	ret 0
+      }
+    IL
+  end
+end
+
 class Straight < Mixed
   # element K + OFF of an array
   def element(t, arr, off)
@@ -456,7 +582,7 @@ rng = Random.new(seed)
 SIZE = MIXED ? 6144 : 2048
 puts "data $buf = align 16 { z #{SIZE + 64} }", "data $fmt = { b \"%d %016lx\\n\", b 0 }"
 loops = Array.new(count) do |k|
-  l = (STRAIGHT ? Straight : MIXED ? Mixed : Loop).new(rng, "f#{k}")
+  l = (STRAIGHT ? Straight : PIXELS ? Pixels : MIXED ? Mixed : Loop).new(rng, "f#{k}")
   puts l.function
   l
 end

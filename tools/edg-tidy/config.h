@@ -1,7 +1,10 @@
 #ifndef EDG_TIDY_CONFIG_H
 #define EDG_TIDY_CONFIG_H
 
+#include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace edgtidy {
@@ -21,6 +24,8 @@ class CheckFilter {
   void add_rules(const std::string &glob_list);
   bool is_enabled(const std::string &check_name, bool default_state = true) const;
   bool empty() const { return rules_.empty(); }
+  /* The name to report `check` under: an alias of it, when only the alias was asked for. */
+  std::string reported_name(const std::string &check) const;
 
  private:
   struct Rule {
@@ -30,20 +35,58 @@ class CheckFilter {
   std::vector<Rule> rules_;
 };
 
+using CheckOptionMap = std::map<std::string, std::string>; /* "check.Option" -> value */
+
 struct ClangTidyConfig {
   std::string checks;
   std::string warnings_as_errors;
-  std::string header_filter_regex;
+  std::optional<std::string> header_filter;
+  std::optional<std::string> exclude_header_filter;
+  std::optional<std::string> format_style;
+  std::optional<std::string> user;
+  std::optional<bool> system_headers;
+  std::optional<bool> use_color;
+  bool inherit_parent = false;
+  std::vector<std::string> extra_args, extra_args_before, removed_args;
+  CheckOptionMap options;
+  /* Where each `Checks` came from, outermost first (for --explain-config). */
+  std::vector<std::pair<std::string, std::string>> check_sources;
   bool found = false;
 };
 
-/* Searches upward from `file_path` for `.clang-tidy` and parses it. */
+/* Reads one YAML/JSON configuration; `source` names it in messages and in
+   check_sources. An unknown key is an error when `strict`, else a warning. */
+bool parse_clang_tidy_config(const std::string &text, const std::string &source, bool strict,
+                             ClangTidyConfig &out, std::string &error);
+
+/* Searches upward from `file_path` for `.clang-tidy`, following InheritParentConfig. */
 ClangTidyConfig discover_clang_tidy_config(const std::string &file_path);
+
+/* CheckOptions of the file being checked. A check reads its own option through
+   these: they try the name it is reported under, its own name, then its
+   aliases, so `alias.Option` works too. */
+void set_check_options(const CheckOptionMap &options, const CheckFilter &filter);
+const std::string *find_option(const std::string &check, const std::string &name);
+std::string option_string(const std::string &check, const std::string &name, const std::string &def);
+long long option_int(const std::string &check, const std::string &name, long long def);
+bool option_bool(const std::string &check, const std::string &name, bool def);
+/* A `;`- or `,`-separated value. */
+std::vector<std::string> option_list(const std::string &check, const std::string &name,
+                                     const std::string &def);
+
+/* The options edg-tidy's own checks honour, with their defaults ("none": unset). */
+struct KnownOption {
+  const char *check;
+  const char *name;
+  const char *def;
+};
+const std::vector<KnownOption> &known_options();
 
 struct CompileCommand {
   std::string directory;
   std::string file;
   std::vector<std::string> args; /* extracted compiler flags (-I, -D, -std=, etc.) */
+  std::vector<std::string> raw;  /* the whole command line, as in the database */
   bool found = false;
 };
 

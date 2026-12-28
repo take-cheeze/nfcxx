@@ -372,6 +372,45 @@ The same answer for 2783 of the 2825; 15 were right only with 8 bits and 15 only
 builds (seeds 1 and 4), all outputs exact, and the 60 layers and the 24 pairs on three (seed 5 too). ResNet-8, whose weights stay of 8 bits, takes 253,476 cycles.
 The SoC has 16,980 LUTs with this and seed 3, 64 more than without. Of seeds 1 to 5 all but 3 reach 60 MHz by the analyser (61.3, 61.2, 57.2, 60.2, 60.9), so `run.sh` takes 1 now.
 
+### Two lines of a depthwise output at a time
+
+With `slide` a step takes a kernel's row of 3 weights, and 3 of the 8 multipliers of a kernel. Two lines of the output one below the other have two of their three rows of
+the input in common, so with `second` (`Layer::two`; `slide` with a stride of 1 along the height, 4 kernels at a time) the module goes through 4 rows of a column and
+computes both: 4 steps for two outputs and not 6. The weights of a row are there twice in a step, bytes 0 to 2 for the upper line and 4 to 6, those of the row before,
+for the lower one, whose sums have adders of their own. The four halves of the two atoms of the output go through the rounding one in each of the 4 steps. `second` is how far the lower
+line's outputs are behind the upper one's. An odd number of lines computes one more, behind the last, which is not stored.
+
+`onnx-nvdla.rb` takes it for the depthwise layers of a stride of 1 along the height that are behind a 1x1 one, so in turns with it or alone. Line by line (`Stream`) needs one line at a time.
+
+| MobileNetV2 in simulation, a layer after the other | a line at a time | two |
+| --- | --- | --- |
+| cycles | 6,672,608 | 6,509,871 |
+| of those computing | 5,984,796 | 5,808,888 |
+
+(Without the two cycles more a run that came later, below.)
+
+The module alone is 829 LUT4, 330 ALUs and 615 flip-flops larger. The chip was full, so on the board the CPU is LiteX's `minimal` VexRiscv now, without a cache for
+its instructions: about 875 LUT4, 214 ALUs and 2 block RAMs less than `lite`. Three things came with that:
+
+- The list of the runs is made on the host (`tests/veryl/litex/runs.cpp`), as this CPU did not get through it within the simulator's 400 million cycles. The firmware only puts the real addresses in.
+- The loop that waits for the end is in the SoC's own RAM. In the SDRAM its fetches held the copies up: ResNet-8 took 260,821 cycles, and 253,799 so.
+- The bus of the instructions has a register on the way back too, as that of the data. Without it the longest path was the CPU's, up to 19.9 ns.
+
+It fitted, but not well. Of the builds with that register one, of seed 1 and with 62.2 MHz by the analyser, had 20 of 200 answers of MobileNetV2 wrong on the board, though it had passed
+the 60 layers, the pairs and ResNet-8, and seeds 4 and 6 (56.9 and 57.4 MHz) gave no answers. In simulation all was right, for the same images too, and on the board layer by layer.
+What was wrong in those builds is not known; the module's paths, up to 16.3 ns, were longer than in any build before. So these were made shorter:
+
+- The 32 bits times 16 of the scaling took two multipliers and an adder in one path, and a negation of 48 bits behind it. Now the factors are made positive before, the
+  halves are multiplied apart, and their sum has a step of its own.
+- `scripts/veryl-dsp-registers.rb` puts the registers behind all 72 multipliers into their DSP blocks (`OUT_REG`), 1276 flip-flops. The way to a flip-flop goes through the LUT beside it,
+  so each of these had cost a LUT: of the chip's 20,736 places about all were taken, and with 256 more such flip-flops no seed of six could be placed.
+- nextpnr knows no times for a multiplier that uses its register and does not look at what follows. With the sum of 8 products there the longest paths were 17 to 19 ns, so products are added
+  in pairs first, a step more, and nothing long is behind a multiplier.
+
+A run takes 2 cycles more, 9,000 of the network's 6.5 million. The module's own longest path is 13.7 ns in the build of seed 1.
+
+On the board MobileNetV2 takes 6,486,608 cycles and not 6,640,037, 108.1 ms at 60 MHz: 8 images 100 times on each of two builds (seeds 1 and 5), all outputs exact, and on each ResNet-8, 200 images 20 times (253,823 cycles). The 60 layers and the 24 pairs are right too, but as seen above they do not tell a bad build from a good one: a new SoC wants MobileNetV2 as well. Of seeds 1 to 6, 1, 4 and 5 have 64.6, 58.3 and 61.7 MHz by the analyser, and 2, 3 and 6 found no legal placement: so seed 1 again.
+
 ## An image as the input
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -379,6 +418,15 @@ An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empt
 padding: the pixel's channels are at the end, and those of the pixels before it in front. A step then takes 8 / channels weights of a
 kernel's row and not one: all 3 of a 3x3 kernel on a grey image. A row that needs more takes the atoms before, which the module sees as
 other surfaces, so it has nothing for this. The copier makes a byte a cycle, while the weights already come.
+
+Strips of an image overlap as those of other inputs do, and with one line of the output a strip a kernel of 3x3 with a stride of 2 copied 3 lines for 2 new
+ones. For the first layer of MobileNetV2 (224x224x3) that was 225,000 cycles of the copier for a picture of 150,528 bytes, and more with the stores than the module's
+302,736 steps. Now the lines stay in the ring (`ring` in `driver.h`'s `prepare()`), with the padding the window makes: 306,557 cycles for the layer and not 343,657. Nothing
+of the hardware is different.
+
+The module computes 6 steps for the 27 weights of such a kernel, as an atom has 2 pixels of 3 channels and a third in part. 4 would do, with the missing bytes from the atoms held
+for `slide`. Simulated with 4 steps (and wrong outputs) the layer takes 342,015 cycles without the ring and 267,277 with it: then the copier is the
+limit again. That is 0.6 % of the network for more logic in front of the multipliers, and was left out.
 
 ## Clock
 
@@ -413,7 +461,7 @@ both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 
 short, often one to a block, and does not move them when the small ones find no place. Giving them places beforehand fails too: it does not
 place the cells that belong to a multiplier with it. 4-bit products of LUTs cost 1,900 LUT4 for half of them.
 
-So `run.sh` takes LiteX's `lite` VexRiscv for 4 kernels at a time (`CPU_VARIANT=standard` for the other): it multiplies with an adder, a bit a
+So `run.sh` took LiteX's `lite` VexRiscv for 4 kernels at a time (on the board `minimal` since "Two lines of a depthwise output at a time"; `CPU_VARIANT=standard` for the other): it multiplies with an adder, a bit a
 cycle, which leaves 8 MULT18X18, and then the small ones have their 16 blocks wherever those are. It is 400 LUT4 smaller and has no
 data cache, so 6 block RAMs are free again. Two things came with it:
 
@@ -491,7 +539,9 @@ onnxruntime, which scales in float32, answers 18 of the 10000 images with an out
 
 `scripts/onnx-nvdla.rb [--kernels=N] MODEL.onnx OUTDIR` makes the driver's layers, their weights and operands of a quantized network, in either
 format onnxruntime's quantizer writes (`QLinearConv` and the like, or `DequantizeLinear` and `QuantizeLinear` around float operators), with int8 or
-uint8 activations and one scale for all weights or one for each kernel. It takes a network of:
+uint8 activations and one scale for all weights or one for each kernel. The model is read by uop's importer (`hir::Graph::from_onnx`, through
+`scripts/uopgen/onnx2hir.cpp`), so that the module and uop's CPU and GPU back ends take the same models with the same shapes and types, in either format. A model that `hir` does
+not take is read by the converter's own reader, which it says. Both readers give the same files (`tests/veryl/nvdla/onnx.sh`). Running what the module does not take on the CPU through `hir` is not done. It takes a network of:
 
 - `Conv` (also depthwise), `Gemm` and `MatMul` by constants; a fully connected layer is a convolution as large as its input,
 - `MaxPool`, `AveragePool`, `GlobalAveragePool`,
@@ -499,8 +549,15 @@ uint8 activations and one scale for all weights or one for each kernel. It takes
 - behind each the addition of a constant, `Relu` and `Clip`, which become the bias and the saturation,
 - `Flatten` and `Reshape` to a vector, which cost nothing. A `Softmax` or `ArgMax` at the end is left to the CPU.
 
-Anything else is refused with a reason: other branches, broadcasting, dilations, groups other than depthwise, weights with a zero point,
-averages that leave the padding out. An input of 1 to 4 channels has to go into a convolution, as an image.
+**Layers for the CPU.** What the module cannot run but integers can do is a layer of the network that the CPU runs (`tests/veryl/nvdla/cpu.h`), with
+layers of the module before and behind: `Sigmoid` and `Tanh` (a table of 256 bytes, so any function of one value would do), convolutions with dilations or
+with groups other than depthwise, `Add` with broadcasting, and averages that leave the padding out. Its weights, multipliers and offsets are arrays in
+`net.h`. `runs.cpp` ends the copier's list of runs before such a layer and begins another behind it, so `cnn.cpp` waits for the module, flushes the data
+cache, computes and starts the module again. It is slow: the VexRiscv of `CONV=4` has no data cache, and on a small test network the CPU's layers are
+most of the time (32 million cycles an image for two dilated convolutions, 8 million with the standard CPU of `CONV=1`, in simulation). Not measured on the
+board.
+
+Anything else is refused with a reason: other branches, weights with a zero point. An input of 1 to 4 channels has to go into a convolution, as an image.
 
 The module needs nothing new for a sum: it is a depthwise convolution with a kernel of two rows, one in each tensor. The copier puts a strip of
 both behind each other into the feature memory, as if they were two of a layer's surfaces, and the kernel's rows are a strip apart instead of a
@@ -582,8 +639,10 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | groups of kernels relieve one another | 6,902,276 |
 | a depthwise layer and the 1x1 one behind it line by line | 6,805,187 |
 | the last layer's weights of 4 bits | 6,640,037 |
+| two lines of a depthwise layer at a time | 6,486,608 |
+| an image's lines stay in the ring | 6,449,869 |
 
-The last is 111 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+The last is 107.5 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
 of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.4 million words
 are loaded and 0.8 stored, before the last layer's weights went from 0.32 to 0.16. 64 products in every cycle
 would be 4.7 million. ResNet-8 takes 253,614 cycles, 4.2 ms, and the digit network 10,153, 0.17 ms.

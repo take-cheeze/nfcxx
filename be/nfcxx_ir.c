@@ -35,6 +35,9 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #if !defined(_WIN32)
 #include <sys/types.h>
 #endif
+#ifdef IR_TEXT_CHECK
+#include <sys/mman.h>
+#endif
 
 USING_NAMESPACE_EDG
 
@@ -132,12 +135,77 @@ static void ir_buf_write(ir_buf *b, FILE *out)
   if (ferror(out)) ir_write_failed();
 }
 
+/* The text goes with the buffer: a function has several of them, and a unit up to a hundred thousand functions. */
 static void ir_buf_close(ir_buf *b)
 {
   if (b->f != NULL) fclose(b->f);
   b->f = NULL;
+  if (!b->in_file) free(b->data);
+  b->data = NULL;
 }
 
+/* The memory of one function's text. A function is printed by way of many small strings (each operand and each line is one),
+   which nothing uses after it: they were kept to the end of the unit, which took gigabytes for a unit with 80,000 functions,
+   on top of the front end's own memory. While ir_text_on is set, ir_text_alloc takes them from here, and ir_text_end drops
+   them all. What has to live longer (a name in a table of the module) is copied by ir_keep.
+   IR_TEXT_CHECK: a test build in which a use of a dropped string crashes. */
+#define IR_TEXT_CHUNK ((size_t)1 << 20)
+typedef struct ir_text_chunk {
+  struct ir_text_chunk *next;
+  size_t size, used;              /* the bytes after the header (IR_TEXT_HEAD) */
+} ir_text_chunk;
+#define IR_TEXT_HEAD ((sizeof(ir_text_chunk) + 15) & ~(size_t)15)
+static ir_text_chunk *ir_text;    /* the chunk in use first */
+static int ir_text_on;
+
+static void *ir_text_alloc(size_t n)
+{
+  char *p;
+  if (!ir_text_on) {
+    p = (char *)malloc(n);
+    if (p == NULL) abort();
+    return p;
+  }
+  n = (n + 15) & ~(size_t)15;
+  if (ir_text == NULL || ir_text->size - ir_text->used < n) {
+    size_t size = n > IR_TEXT_CHUNK - IR_TEXT_HEAD ? n : IR_TEXT_CHUNK - IR_TEXT_HEAD;
+#ifdef IR_TEXT_CHECK
+    ir_text_chunk *c = (ir_text_chunk *)mmap(NULL, IR_TEXT_HEAD + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (c == (ir_text_chunk *)MAP_FAILED) abort();
+#else
+    ir_text_chunk *c = (ir_text_chunk *)malloc(IR_TEXT_HEAD + size);
+    if (c == NULL) abort();
+#endif
+    c->size = size;
+    c->used = 0;
+    c->next = ir_text;
+    ir_text = c;
+  }
+  p = (char *)ir_text + IR_TEXT_HEAD + ir_text->used;
+  ir_text->used += n;
+  return p;
+}
+
+/* The function is printed: its strings go, but for one chunk of memory, which the next function uses. */
+static void ir_text_end(void)
+{
+#ifdef IR_TEXT_CHECK
+  while (ir_text != NULL) {
+    ir_text_chunk *next = ir_text->next;
+    if (mprotect(ir_text, IR_TEXT_HEAD + ir_text->size, PROT_NONE) != 0) abort();
+    ir_text = next;
+  }
+#else
+  while (ir_text != NULL && (ir_text->next != NULL || ir_text->size > IR_TEXT_CHUNK)) {
+    ir_text_chunk *next = ir_text->next;
+    free(ir_text);
+    ir_text = next;
+  }
+  if (ir_text != NULL) ir_text->used = 0;
+#endif
+}
+
+/* A new string that lives until it is freed. */
 static char *ir_dup(const char *s)
 {
   size_t n = strlen(s) + 1;
@@ -147,7 +215,14 @@ static char *ir_dup(const char *s)
   return p;
 }
 
-/* printf into a new string. Strings are not freed: the back end runs once per process. */
+/* A string of the function's text (ir_fmt and the captures make those), for the rest of the unit. */
+static char *ir_keep(char *s)
+{
+  return ir_text_on ? ir_dup(s) : s;
+}
+
+/* printf into a new string, which lives as long as the text of the function that is being printed (ir_text_alloc). Outside of the
+   functions, strings are not freed: the back end runs once per process. */
 static char *ir_fmt(const char *fmt, ...)
 {
   char buf[512];
@@ -158,9 +233,11 @@ static char *ir_fmt(const char *fmt, ...)
   n = vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
   if (n < 0) abort();
-  if ((size_t)n < sizeof buf) return ir_dup(buf);
-  out = (char *)malloc((size_t)n + 1);
-  if (out == NULL) abort();
+  out = (char *)ir_text_alloc((size_t)n + 1);
+  if ((size_t)n < sizeof buf) {
+    memcpy(out, buf, (size_t)n + 1);
+    return out;
+  }
   va_start(ap, fmt);
   (void)vsnprintf(out, (size_t)n + 1, fmt, ap);
   va_end(ap);
@@ -202,13 +279,11 @@ static char *ir_capture_end(ir_buf *b)
   ir_capture_depth--;
   n = ftell(b->f);
   if (n < 0) ir_write_failed();
-  text = (char *)malloc((size_t)n + 1);
-  if (text == NULL) abort();
+  text = (char *)ir_text_alloc((size_t)n + 1);
   memcpy(text, b->data, (size_t)n);
   text[n] = 0;
   if (ir_capture_depth >= IR_CAPTURES) {
     ir_buf_close(b);
-    free(b->data);
     free(b);
   }
   return text;
@@ -595,6 +670,17 @@ static ir_tab ir_slots;
 static ir_tab ir_labels;
 static ir_tab ir_mod;
 
+/* A string of an entry of t: a function's tables end with its text. */
+static char *ir_tab_str(ir_tab *t, const char *s)
+{
+  char *p;
+  size_t n = strlen(s) + 1;
+  if (t != &ir_slots && t != &ir_labels) return ir_dup(s);
+  p = (char *)ir_text_alloc(n);
+  memcpy(p, s, n);
+  return p;
+}
+
 /* The entry of a name, NULL if it is free */
 static ir_ent *ir_raw_used(ir_tab *t, const char *raw)
 {
@@ -630,8 +716,9 @@ static const char *ir_tab_add(ir_tab *t, const void *key, const char *base, cons
   }
   en = ir_tab_push(t);
   en->key = key;
-  en->raw = ir_dup(cand);
+  en->raw = ir_tab_str(t, cand);
   en->op = ir_fmt("%s\"%s\"", sigil, cand);
+  if (t != &ir_slots && t != &ir_labels) en->op = ir_keep(en->op);
   free(cand);
   return en->op;
 }
@@ -666,7 +753,7 @@ static void ir_tab_put(ir_tab *t, const void *key, const char *op)
   ir_ent *en = ir_tab_push(t);
   en->key = key;
   en->raw = NULL;
-  en->op = ir_dup(op);
+  en->op = ir_tab_str(t, op);
 }
 
 static const char *ir_name_or(const char *name, const char *fallback)
@@ -685,7 +772,7 @@ static void ir_reserve_name(const char *name)
   en = ir_tab_push(&ir_mod);
   en->key = NULL;
   en->raw = ir_dup(name);
-  en->op = ir_fmt("&\"%s\"", name);
+  en->op = ir_keep(ir_fmt("&\"%s\"", name));
 }
 
 /* The symbol of a routine: its GNU asm label (`int f() __asm__("g")`, which glibc's string.h gives the C++ overloads
@@ -1388,6 +1475,44 @@ static a_variable_ptr ir_expr_reg_var(an_expr_node_ptr e)
   return NULL;
 }
 
+/* The variables of the unit with external linkage, by symbol. Two entities can be one object: `extern "C" { extern int x; }` in
+   two namespaces, or a declaration with the asm label of another name. The entry is the definition, if the unit has it, or the
+   first declaration, and every reference goes to it (a second name would be made unique with a .N, which no object has). */
+static ir_tab ir_ext_vars;
+static int ir_var_is_decl(a_variable_ptr var)
+{
+  an_init_kind kind;
+  an_initializer_ptr ini;
+  if (var->storage_class != sc_extern || (var->is_gnu_alias && var->aliased_variable != NULL)) return 0;
+  get_variable_initializer(var, NULL, &kind, &ini);
+  return kind == (an_init_kind)initk_none;
+}
+
+static a_variable_ptr ir_var_object(a_variable_ptr var)
+{
+  const char *sym = ir_var_sym(var);
+  a_variable_ptr first;
+  ir_ent *en;
+  if (var->storage_class == sc_static || sym == NULL || sym[0] == '\0' || ir_var_is_reg(var)) return var;
+  if ((en = ir_raw_used(&ir_ext_vars, sym)) == NULL) {
+    en = ir_tab_push(&ir_ext_vars);
+    en->key = var;
+    en->raw = ir_dup(sym);
+    en->op = NULL;
+    return var;
+  }
+  first = (a_variable_ptr)en->key;
+  if (first == var) return var;
+  if (ir_var_is_decl(first) && !ir_var_is_decl(var) && ir_tab_find(&ir_mod, first) == NULL) {
+    if (first->is_weak) var->is_weak = TRUE;
+    en->key = var;
+    return var;
+  }
+  if (!ir_var_is_decl(var)) return var;
+  if (var->is_weak) first->is_weak = TRUE;
+  return first;
+}
+
 /* Static object (global, static local, or string data) operand; the module entry is printed on first use. */
 static int ir_force_weak; /* ir_global_print: the declaration being printed is the target of a weakref */
 static const char *ir_global_op(a_variable_ptr var)
@@ -1402,6 +1527,7 @@ static const char *ir_global_op(a_variable_ptr var)
     ir_force_weak = 0;
     return op;
   }
+  var = ir_var_object(var);
   fresh = ir_tab_find(&ir_mod, var) == NULL;
   op = ir_tab_get(&ir_mod, var, ir_name_or(ir_var_sym(var), "tmp"), "@");
   if (fresh) ir_global_print(var, op + 1);
@@ -2566,7 +2692,6 @@ static void ir_tmp_flush(ir_tmp_scope *t, int d)
     if (!ir_tmp_use_of(t->ops[i])->zeroed) ir_line(d, ir_fmt("\001%s\002(decl %s temp)\002", t->ops[i], t->ops[i]));
   ir_buf_write(&t->buf, nf_out);
   ir_buf_close(&t->buf);
-  free(t->buf.data);
 }
 
 /* The value of the full expression has been used: end the temporaries, most recent first (marked). */
@@ -3520,17 +3645,26 @@ static int ir_label_id(void *lbl)
 }
 
 /* A NaN is written NaN, which is the positive quiet one without a payload. The integer type and the bits of any other (signaling_NaN(),
-   nan("5"), its negation), NULL if it is that one, no NaN or of a type other than float and double. */
+   nan("5"), its negation), NULL if it is that one, no NaN or of a type of another size than theirs and _Float16's. */
 static const char *ir_nan_bits(a_constant_ptr c, a_type_ptr t, unsigned long long *bits)
 {
   unsigned long long size, exp, quiet;
   if (c->kind != ck_float || ir_is_fobj(t) || ir_is_fobj(c->type) || skip_typerefs(t)->kind != tk_float) return NULL;
   size = ir_size_of(t);
-  if (size != ir_size_of(c->type) || (size != 4 && size != 8)) return NULL;
+  if (size != ir_size_of(c->type) || (size != 2 && size != 4 && size != 8)) return NULL;
   *bits = 0;
   memcpy(bits, c->variant.float_value.bytes, (size_t)size);
   exp = size == 8 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
   quiet = size == 8 ? 0x7ff8000000000000ULL : 0x7fc00000ULL;
+  if (size == 2) {
+    if (ir_is_bf16(t)) {   /* (the front end keeps it as a float) */
+      memcpy(bits, c->variant.float_value.bytes, 4);
+      *bits >>= 16;
+    }
+    exp = ir_is_bf16(t) ? 0x7f80 : 0x7c00;
+    quiet = ir_is_bf16(t) ? 0x7fc0 : 0x7e00;
+    return (*bits & exp) != exp || (*bits & 0x7fff) == exp || *bits == quiet ? NULL : "unsigned_short";
+  }
   if ((*bits & exp) != exp) return NULL;
   if ((*bits & (size == 8 ? 0x7fffffffffffffffULL : 0x7fffffffULL)) == exp || *bits == quiet) return NULL;   /* an infinity, or that NaN */
   return size == 8 ? "unsigned_long" : "unsigned_int";
@@ -6609,7 +6743,7 @@ static void ir_a64_form(const char *kind, const char *name, const char *link, co
     if (strcmp(ir_a64_tab[i], key) == 0) return;
   if (ir_a64_n >= IR_X87T_MAX) return;
   ir_a64_tab = (char **)realloc(ir_a64_tab, sizeof *ir_a64_tab * (ir_a64_n + 1));
-  ir_a64_tab[ir_a64_n++] = key;
+  ir_a64_tab[ir_a64_n++] = ir_keep(key);
   ir_buf_begin(&ir_out_types);
   if (link != NULL) fprintf(nf_out, "(x87-thunk %s \"%s\" %s \"%s\" %c)\n", kind, name, link, cls, res);
   else fprintf(nf_out, "(x87-thunk %s \"%s\" \"%s\" %c)\n", kind, name, cls, res);
@@ -7476,6 +7610,18 @@ static int ir_class_members(a_type_ptr t, ir_member *out, int max)
     out[n].fld = f;
     n++;
   }
+  /* The entries of an aggregate constant follow the layout of the lowered class, not "bases first": the vtable
+     pointer comes before a non-polymorphic base that lies behind it (struct D : NonPolymorphic with a virtual
+     function), and a polymorphic base comes before the bases declared ahead of it. So order the members by offset
+     (stably: bit-fields of one storage unit share it and keep their order). */
+  {
+    int i, j;
+    for (i = 1; i < n; i++) {
+      ir_member m = out[i];
+      for (j = i - 1; j >= 0 && out[j].off > m.off; j--) out[j + 1] = out[j];
+      out[j + 1] = m;
+    }
+  }
   return n;
 }
 
@@ -8161,6 +8307,18 @@ static void ir_init_constant(ir_val dst, a_constant_ptr c, a_type_ptr t)
         ir_val v = ir_constant(ce, elem);
         ir_store(elem, sub.s, v.s, 0);
       }
+    }
+    /* The elements the list does not name are zero. A host unit of C zeroes them as one range (`unsigned char b[640] = {0}`
+       is one memset, not 639 stores): byte-aligned elements past 32 bytes are a zero-fill (a call of memset), else the
+       widest aligned stores, as `= {}` has them. A device unit's emitters may have no zero-fill, a volatile element keeps
+       its own store, and C++ keeps the element-wise form of its goldens. */
+    if (i < n && C_mode() && !ir_is_volatile(elem) && getenv("NFCXX_IR_DEVICE") == NULL) {
+      unsigned long long left = (n - i) * esz;
+      if (ir_align_of(elem) == 1 && left > 32)
+        ir_emit(ir_fmt("(zero-fill %llu %s)", left, ir_subobject(dst.s, i * esz, integer_type(ik_unsigned_char), 0).s));
+      else
+        ir_zero_bytes(dst.s, i * esz, left, ir_align_of(elem));
+      i = n;
     }
     for (; i < n; i++) ir_zero_object(ir_subobject(dst.s, i * esz, elem, 0), elem);
     ir_note(4, dik_constant, 1);
@@ -8919,7 +9077,7 @@ static void ir_cu_live(ir_cu_item *c)
   c->state = IR_CU_LIVE;
 #if IR_EH_TABLES
   if (ir_cu_eh()) {
-    if ((c->frame = (ir_eh_frame *)calloc(1, sizeof *c->frame)) == NULL) abort();
+    c->frame = ir_eh_frame_new();
     c->frame->parent = ir_eh_cur;
     c->frame->entry_region = ir_eh_region;
     c->frame->id = ++ir_eh_nframe;
@@ -11273,6 +11431,10 @@ static void ir_function(a_routine_ptr rout)
   /* A local entity (a member of a class, or a lambda's operator(), defined in a function) has the linkage of that function:
      EDG gives it internal storage class, which it does not have. It is weak below, as a copy of an inline function. */
   if (rout->storage_class == sc_static && !ir_is_local_entity(rout)) fputs("\n  (static)", nf_out);
+  /* The routine that runs the unit's initializers is the unit's own, as gcc's _GLOBAL__sub_I_NAME is: its name holds the file's,
+     and two objects of one program can be made of files of one name. */
+  else if (rout->source_corresp.name != NULL && strncmp(rout->source_corresp.name, IL_LOWERING_INIT_ROUTINE_PREFIX, strlen(IL_LOWERING_INIT_ROUTINE_PREFIX)) == 0)
+    fputs("\n  (static)", nf_out);
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
@@ -11341,6 +11503,21 @@ static void ir_function(a_routine_ptr rout)
     if (ir_a64_sig_scope(scope, fn_type, cls, sizeof cls - 1, &res))
       ir_a64_form("entry", ir_rout_sym(rout), rout->storage_class == sc_static ? "local" : weak ? "weak" : "global", a64_va ? ir_fmt("%s.", cls) : cls, res);
   }
+}
+
+/* Print a routine of the unit, and drop the text it was made of. Not where strings of one function are used by a later one: the
+   records of the borrow checker, the regions of OpenMP, and the function around a nested one. */
+static void ir_function_top(a_routine_ptr rout)
+{
+  ir_text_on = !ir_borrow && !ir_scopes && !ir_proof && !ir_omp && *nfcxx_nested_list() == NULL;
+  ir_function(rout);
+  if (ir_text_on) {
+    ir_slots.n = ir_labels.n = 0;
+    ir_sret = ir_va_init = NULL;
+    ir_agd_slot = NULL;
+    ir_text_end();
+  }
+  ir_text_on = 0;
 }
 
 /* With -fno-exceptions the loops over an array of objects are the unit's own, not the C++ runtime's __cxa_vec_ctor and the others
@@ -11609,6 +11786,10 @@ static void ir_print_module(void)
   ir_buf_open(&ir_out_data);
   ir_buf_open_file(&ir_out_funcs);
   ir_mod.n = 0;
+  ir_ext_vars.n = 0;
+  for (var = scope->variables; var != NULL; var = var->next) {
+    if (!var->is_weakref && !ignore_variable_in_back_end(var) && !is_template_dependent_type(var->type)) (void)ir_var_object(var);
+  }
   ir_omp_module();
 
   /* A weakref variable first: its target is then printed as the weak declaration the weakref makes it. */
@@ -11634,7 +11815,7 @@ static void ir_print_module(void)
     if (rout->is_tls_init_alias && rout->function_def_number == NULL_function_def_number) ir_tls_init_alias(rout, scope);
     else {
       ir_proof_record_rout(rout);
-      ir_function(rout);
+      ir_function_top(rout);
     }
   }
   if (ir_proof && ir_proof_decls_n > 0) {
@@ -11653,7 +11834,7 @@ static void ir_print_module(void)
   ir_nest_entries();
   /* The intrinsic bodies the emitted ones refer to; emitting one can queue more. */
   ir_intr_draining = 1;
-  { size_t i; for (i = 0; i < ir_intr_n; i++) ir_function(ir_intr_q[i]); }
+  { size_t i; for (i = 0; i < ir_intr_n; i++) ir_function_top(ir_intr_q[i]); }
   ir_intr_draining = 0;
   ir_intr_n = 0;
   ir_vec_routines();

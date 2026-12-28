@@ -82,7 +82,8 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
 cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
-   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" "$tree/src/"
+   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" \
+   "$root/be/nfcxx_fetched_token.h" "$root/be/nfcxx_region_file.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
 # patched: the file has edits already, and these go on top of them
@@ -860,6 +861,40 @@ edit.call("lexical.c", [
   ["        if (err) {\n          /* conv_string_literal will replace an erroneous multibyte\n",
    "        if (err && literal_kind != SCLK_ORDINARY_LITERAL && literal_kind != SCLK_UTF8_LITERAL) {\n" \
    "          /* conv_string_literal will replace an erroneous multibyte\n", 1]], patched: true)
+# The memory of a very large unit. A token that comes out of a cache and is saved in another is the same token (be/nfcxx_fetched_token.h)
+edit.call("lexical.c", [
+  ["a_shared_token a_token_factory::copy_curr_token()\n/*\nConstruct and return a shared token representing the current token.\n*/\n{\n",
+   "#include \"nfcxx_fetched_token.h\"\n\na_shared_token a_token_factory::copy_curr_token()\n/*\nConstruct and return a shared token representing the current token.\n*/\n{\n  if (curr_token_is_fetched_token()) return *fetched_token;\n", 1],
+  ["  }  /* if */\n  return result;\n}  /* a_token_factory::copy_curr_token */",
+   "  }  /* if */\n  *fetched_token = result;\n  return result;\n}  /* a_token_factory::copy_curr_token */", 1],
+  # (get_token_from_cached_token_rescan_stack, once it has one that is no flush)
+  [%r{cached_token_rescan_stack->pop_back\(\);\n    \}  /\* while \*/\n    check_assertion_str2.*?\n  /\* Entry is for a token \(normal case\)\. \*/\n}m,
+   ->(m) { m[0] + "  *detail::fetched_token = token;\n" }, 1],
+  ["    /* Remove the first entry from the list. */\n    token = (*(reusable_cache_stack->next_token)).ptr();\n",
+   "    /* Remove the first entry from the list. */\n    *detail::fetched_token = *(reusable_cache_stack->next_token);\n    token = detail::fetched_token->ptr();\n", 1],
+  ["      pch_saved_var_array_elem(cached_token_rescan_stack),\n",
+   "      pch_saved_var_array_elem(cached_token_rescan_stack),\n      pch_saved_var_array_elem(detail::fetched_token),\n", 1],
+  ["  avail_scanning_token_caches = new_fe<Dyn_array<a_token_cache*>>(\n",
+   "  detail::fetched_token = new_fe<a_shared_token>();\n  avail_scanning_token_caches = new_fe<Dyn_array<a_token_cache*>>(\n", 1]], patched: true)
+# (a routine's flag that nothing set to FALSE: whether a constructor that does nothing was called depended on what the memory had been)
+edit.call("il_alloc.c", [
+  ["  rp->has_no_effect               = FALSE;\n",
+   "  rp->has_no_effect               = FALSE;\n  rp->eh_frame_elided             = FALSE;\n", 1]])
+# When memory is short, the program's own data goes to a mapped file, which the kernel can write out (be/nfcxx_region_file.h)
+edit.call("mem_manage.c", [
+  [%(#include "direct_allocator.h"\n), %(#include "direct_allocator.h"\n#include "nfcxx_region_file.h"\n), 1],
+  ["  } else {\n    alloc_addr = malloc_with_check(alloc_size);\n  }  /* if */\n",
+   "  } else {\n" \
+   "    /* (the blocks of ordinary size, which are kept to the end: a larger one can be freed) */\n" \
+   "    alloc_addr = alloc_size == HOST_ALLOCATION_INCREMENT ? nfcxx_region_block((int)region_number, alloc_size) : NULL;\n" \
+   "    if (alloc_addr != NULL) {\n      in_chunk = TRUE;\n    } else {\n" \
+   "      alloc_addr = malloc_with_check(alloc_size);\n    }  /* if */\n  }  /* if */\n", 1],
+  ["  a_mem_block_header_ptr prev_hdr_found = NULL;\n\n  db_enter(5, \"alloc_mem_block\");\n",
+   "  a_mem_block_header_ptr prev_hdr_found = NULL;\n  a_boolean              in_chunk = FALSE;\n\n  db_enter(5, \"alloc_mem_block\");\n", 1],
+  ["  hdr->malloc_size = alloc_size;\n  hdr->start_of_block", "  hdr->malloc_size = in_chunk ? 0 : alloc_size;\n  hdr->start_of_block", 1],
+  ["    available_local_constants = NULL;\n  }  /* if */\n  db_exit();\n}  /* free_memory_region */\n",
+   "    available_local_constants = NULL;\n  }  /* if */\n" \
+   "  if (region_number == FRONT_END_REGION_NUMBER) nfcxx_region_front_end_done();\n  db_exit();\n}  /* free_memory_region */\n", 1]])
 # __PRETTY_FUNCTION__ in GCC's words (be/nfcxx_pretty.h): the types, and a parameter pack as `E ...V = {A, B}`
 pretty = %(#include "nfcxx_pretty.h"\n)
 # (an enum of a class template that is declared and not defined has no enumerators to instantiate: it is an assertion there)
@@ -1162,6 +1197,21 @@ edit.call("interpret.c", [
 # Identifiers are kept in UTF-8, which is what gcc's symbols have: `größe` was gr_u00f6_u00dfe, and 15 long in a mangled name
 edit.call("host_envir.h", [
   ["#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS FALSE\n", "#define IDENTIFIER_STRINGS_ALLOW_MULTIBYTE_CHARS TRUE\n", 1]])
+# __builtin_huge_val, nan, nans and inf of _Float16, bfloat16, _Float32, _Float32x, _Float64 and _Float128 (<limits>) are folded as those of
+# float and double are: a call was left, of a function that no library has, and it was no constant expression
+edit.call("folding.c", [
+  ["      case bfk_huge_vall:\n", "      case bfk_huge_vall:\n      case bfk_huge_valf16:\n      case bfk_huge_valf32:\n      case bfk_huge_valf32x:\n      case bfk_huge_valf64:\n      case bfk_huge_valf128:\n", 2],
+  ["      case bfk_nansl:\n", "      case bfk_nansl:\n      case bfk_nansf16:\n      case bfk_nansf16b:\n      case bfk_nansf32:\n      case bfk_nansf32x:\n      case bfk_nansf64:\n      case bfk_nansf128:\n", 2],
+  ["      case bfk_nanl:\n", "      case bfk_nanl:\n      case bfk_nanf16:\n      case bfk_nanf32:\n      case bfk_nanf32x:\n      case bfk_nanf64:\n      case bfk_nanf128:\n", 2],
+  ["      case bfk_infl:\n", "      case bfk_infl:\n      case bfk_inff16:\n      case bfk_inff32:\n      case bfk_inff32x:\n      case bfk_inff64:\n      case bfk_inff128:\n", 2],
+  ["                kind == (a_builtin_function_kind)bfk_nansl) {\n",
+   "                kind == (a_builtin_function_kind)bfk_nansl ||\n                kind == (a_builtin_function_kind)bfk_nansf16 ||\n                kind == (a_builtin_function_kind)bfk_nansf16b ||\n                kind == (a_builtin_function_kind)bfk_nansf32 ||\n                kind == (a_builtin_function_kind)bfk_nansf32x ||\n                kind == (a_builtin_function_kind)bfk_nansf64 ||\n                kind == (a_builtin_function_kind)bfk_nansf128) {\n", 1]], patched: true)
+# The name of an unnamed namespace, in a file that defines no external name: made of the file's time and the working directory, which
+# are one for all files of a Nix build. a/x.cc and b/x.cc had one name then, and the linker took the instances of a template
+# for a type of one for those of the other. The path of the file is in it too.
+edit.call("host_envir.c", [
+  ["        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n        }  /* if */\n",
+   "        if (len2 != 0) {\n          crc = crc_32(str2, crc);\n          crc = crc_32(file_name, crc);\n        }  /* if */\n", 1]])
 # The -m options of the unit, for the vector helpers it calls (be/nfcxx_ir.c, ir_vh_unit_target)
 edit.call("fe_wrapup.c", [
   ["#include \"pch.h\"\n", "#include \"pch.h\"\n#define NFCXX_OMP_WRAPUP 1\n#{inc}", 1],
@@ -1381,6 +1431,36 @@ edit.call("lower_c99.c", [
 edit.call("pch.c", [
   ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
    "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])
+# Layout-compatible classes, as gcc has them: the members a standard-layout class has from its bases count, and one class has them all
+# (`struct Iter : Untyped {}` and Untyped; protobuf's map iterators).
+edit.call("types.c", [
+  ["static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n",
+   <<~'C' + "static a_boolean base_classes_are_layout_compatible(a_type_ptr tp1,\n", 1],
+     static a_field_ptr nfcxx_layout_fields(a_type_ptr  tp)
+     /*
+     Return the first nonstatic data member of the standard-layout class tp, its own or that of the one base class that has any.
+     */
+     {
+       a_field_ptr       fp = next_proper_initializable_field(fields_of(tp));
+       a_base_class_ptr  bcp;
+
+       if (fp == NULL && is_class_or_struct(tp)) {
+         for (bcp = direct_base_classes_of(tp); fp == NULL && bcp != NULL; bcp = bcp->next_direct) {
+           fp = nfcxx_layout_fields(skip_typerefs(bcp->type));
+         }  /* for */
+       }  /* if */
+       return fp;
+     }  /* nfcxx_layout_fields */
+
+
+   C
+  ["    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               base_classes_are_layout_compatible(tp1, tp2)) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n",
+   "    } else if (cssp1->standard_layout && cssp2->standard_layout &&\n               (gnu_mode || base_classes_are_layout_compatible(tp1, tp2))) {\n      a_field_ptr  fp1 = fields_of(tp1), fp2;\n", 1],
+  ["      fp1 = next_proper_initializable_field(fp1);\n      fp2 = next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)",
+   "      fp1 = gnu_mode ? nfcxx_layout_fields(tp1) : next_proper_initializable_field(fp1);\n      fp2 = gnu_mode ? nfcxx_layout_fields(tp2) : next_proper_initializable_field(fields_of(tp2));\n      if (is_class_or_struct(tp1)", 1]], patched: true)
+# The "v" constraint, any vector register with AVX-512's: the registers of "x" are among them (Highway).
+edit.call("extasm.c", [
+  ["      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", "      case 'v':\n      case 'x':\n        ck = (an_asm_operand_constraint_kind)aoc_reg_sse;", 1]])
 RB
 # 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
 ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"

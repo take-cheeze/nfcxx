@@ -665,6 +665,7 @@ class Plan
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)
     f.concat(PathbOptions.flags(@files + @asanopts))
+    f.concat(PathbOptions.machine_flags(@isa))
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
     if @freestanding

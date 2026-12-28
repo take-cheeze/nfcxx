@@ -2,6 +2,9 @@
  * scripts/setup-mrbbc-wasm.rb, docs/notes/mrbbc-pathb.md, "WebAssembly"). Link it in place of mrbrt_uv.c, with the runtime
  * compiled with MRBBC_LIBUV=1. The file system, the working directory and the environment are the host's; child processes
  * are not: every spawn fails with ENOSYS. Error codes are negative errno values, as libuv's are on a POSIX host. C99. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1 /* flock, SIGWINCH: what POSIX has not */
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif

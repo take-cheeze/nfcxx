@@ -396,4 +396,22 @@ if timeout 60 ruby scripts/pathb-borrowck.rb --assume-calls --lenient-init --hea
    grep -q '^inferred: (call-effects "_Z7name_ofP5TablePv" (returns (ptr (const char)) (external))' "$tmp/large.out"
 then ok "helpers_name_in_large_object.cpp: the summary is found in time"; else bad "helpers_name_in_large_object.cpp"; tail -3 "$tmp/err" "$tmp/large.out" | cut -c1-200; fi
 
+# What one run of a function shows for every candidate is not tried again: an argument passed on where external memory is needed, a place
+# where no pointer is stored, a call that no result or stored pointer explains. The summaries are those of the whole search, and
+# copy_part, where the pointer is stored, keeps its source. The most runs each may take: they took 24, 27 and 3.
+NFCXX_PATHB_BORROW=1 ruby scripts/pathb-dump.rb --ir "$cases/helpers_passed_on.cpp" >"$tmp/passed.ir" 2>"$tmp/err"
+ruby tests/borrowck/search_runs.rb "$tmp/passed.ir" scripts/pathb-*.effects 2>"$tmp/passed.out" >/dev/null || true
+searched() { # NAME MOST SUMMARY-PART...
+  local name=$1 most=$2 line n; shift 2
+  line=$(grep "^$name " "$tmp/passed.out") || { bad "search of $name: no line"; tail -3 "$tmp/err" "$tmp/passed.out" | cut -c1-200; return; }
+  n=$(echo "$line" | cut -d' ' -f2)
+  for part in "$@"; do
+    case $line in *"$part"*) ;; *) bad "search of $name: no $part"; echo "$line" | cut -c1-400; return;; esac
+  done
+  if [ "$n" -le "$most" ]; then ok "search of $name: $n runs"; else bad "search of $name: $n runs, at most $most expected"; fi
+}
+searched _Z4takeB5cxx11P6HolderRK5NamedS3_ 17 '(returns void)' '(external (struct "Holder")) (read (struct "Named")) (read (struct "Named"))'
+searched _Z7replaceP5WholePKS_ 9 '(loaded 1 32 exact)' '(args (external (struct "Whole")) (read (struct "Whole")))'
+searched _Z9copy_partR4PartRKS_ 3 '(into 0 0 (loaded 1 0 exact))'
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

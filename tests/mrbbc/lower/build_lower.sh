@@ -29,6 +29,11 @@ if [ -n "$cache" ] && [ -x "$cache" ]; then
   cp "$cache" "$out"
   exit
 fi
+# scripts/setup-mrbbc.sh's, where there is one of these sources: the same compiler, flags and files
+if [ -z "${FORCE:-}" ] && env -u CXX "$root/scripts/setup-mrbbc.sh" --check > /dev/null 2>&1; then
+  cp "$root/build/mrbbc/mrbbc_lower" "$out"
+  exit
+fi
 c++ "${flags[@]}" -o "$out" "${srcs[@]}" || exit 1
 if [ -n "$cache" ] && mkdir -p "${cache%/*}" 2> /dev/null; then
   find "${cache%/*}" -maxdepth 1 -type f -mmin +1440 -delete 2> /dev/null

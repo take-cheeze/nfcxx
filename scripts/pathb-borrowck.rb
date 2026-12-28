@@ -1453,6 +1453,9 @@ SYSTEM_SAME = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
+# The refusals of a call whose callee takes external memory only, or an argument that holds pointers to such only.
+NOT_EXTERNAL = 'external-only call argument may name local storage'.freeze
+HOLDS_NOT_EXTERNAL = 'the argument holds a pointer that may name local storage'.freeze
 # Argument effects that write bytes through the pointer without reading them, over a counted extent (memcpy's destination).
 COUNTED_WRITES = %w[counted-init counted-write counted-write-str].freeze
 # Library functions whose `(unknown)` result is their first argument: the result has the provenance of that pointer.
@@ -2418,7 +2421,7 @@ class BorrowKeys
     @kinds = {}   # kind => [bucket ...]
     @chunks = {}  # kind => the keys counted so far
     @count = 0
-    @seen = []    # bucket of pointer values => { value a state has held in it => true }; false for one of loan: entries
+    @seen = []    # bucket of pointer values => { value a state has held in it => true }, or true before the first; false for one of loan: entries
     @guards = {}  # the buckets of guard entries
     @fresh = []   # [bucket, value] of those not yet asked for (LocalLifetime#buckets_holding)
   end
@@ -2458,7 +2461,7 @@ class BorrowKeys
     kind ||= name[0...name.index(':')]
     (@kinds[kind] ||= []) << id
     @guards[id] = true if kind == 'guard'
-    @seen[id] = kind == 'loan' ? false : POINTER_KINDS.include?(kind) ? {} : nil
+    @seen[id] = kind == 'loan' ? false : POINTER_KINDS.include?(kind) ? true : nil
     id
   end
 
@@ -2466,6 +2469,7 @@ class BorrowKeys
   def note(id, values)
     seen = @seen[id]
     return unless seen
+    seen = @seen[id] = {} if seen.equal?(true)
     values.each do |v|
       next if seen[v]
       seen[v] = true
@@ -2650,7 +2654,8 @@ class BorrowState
   def set_bucket(key, entries)
     id = @ids[key] || @keys.add(key)
     mine = bucket(id)
-    put_bucket(id, entries) unless mine.equal?(entries) || mine == entries
+    # (two frozen ones are records of a slot, which SlotKeys keeps once each: no need to compare them)
+    put_bucket(id, entries) unless mine.equal?(entries) || (!(mine.frozen? && entries.frozen?) && mine == entries)
   end
 
   # Gives the bucket NAME the ENTRIES. If those are what the state OTHER holds there, it shares OTHER's bucket.
@@ -2772,6 +2777,36 @@ class SlotKeys
     list[slot] = [required, r.freeze]
     r
   end
+
+  # The records and the changes of them that are kept for a slot, and those of one change.
+  RECORDS = 12
+  CHANGES = 8
+
+  # The kept record that is equal to ENTRIES, a record of the slot of SIZE bytes, which is a copy of it if there was none.
+  def record(slot, size, entries)
+    return entries if entries.frozen?
+    list = (@records ||= [])[slot] ||= %w[initialized uninitialized dead].map { |s| storage(s, slot, size) }
+    list.each { |r| return r if r == entries }
+    list.delete_at(3) if list.length >= RECORDS
+    kept = entries.dup.freeze
+    list << kept
+    kept
+  end
+
+  # What the change STEP for the bytes OFFS made of the record FROM the last time, or nil.
+  def changed(slot, step, offs, from)
+    kept = (@changes ||= [])[slot]
+    list = kept && kept[step]
+    return nil unless list
+    list.each { |was, at, to| return to if was.equal?(from) && (at.equal?(offs) || at == offs) }
+    nil
+  end
+
+  def keep_change(slot, step, offs, from, to)
+    list = ((@changes ||= [])[slot] ||= {})[step] ||= []
+    list.shift if list.length >= CHANGES
+    list << [from, offs, to]
+  end
 end
 
 class LocalLifetime
@@ -2811,7 +2846,7 @@ class LocalLifetime
   attr_reader :ret_external, :ret_source
   # The argument whose reference member a store was refused for: only a constructor binds one, whose object is an init argument.
   attr_reader :bound_region
-  attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
+  attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used, :unset
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
     @probe = probe
@@ -3038,6 +3073,7 @@ class LocalLifetime
     @left_outside = {} # [argument region, offset] => whether every return seen left external memory there
     @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
     @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
+    @unset = [] # those where that is no pointer that this function put there, whatever the summary says it is: none, or one of a callee's making
     @held_used = {}
     @held_written = {}
     @byval_external = [] # [by-value slot, offset] of the pointers it holds on entry, external memory in a body checked without a summary
@@ -3671,6 +3707,7 @@ class LocalLifetime
       next unless values.empty? || values.any? { |p| !into_value?(p, name, at, exact) }
       diagnostic('contract-into-mismatch', dest)
       @into_mismatch << [dest, off] if @report && !@into_mismatch.include?([dest, off])
+      @unset << [dest, off] if @report && (values.empty? || values.include?(INIT_POINTER)) && !@unset.include?([dest, off])
     end
   end
 
@@ -4562,10 +4599,7 @@ class LocalLifetime
     if whole && whole[0] != 'dead' && (whole[0] == 'initialized' || (off == 0 && width == size))
       set_storage(root, 'initialized', state) unless whole[0] == 'initialized'
     else
-      width.times do |i|
-        key = byte_key(root, off + i)
-        state[key] = status_set(state[key] || STORAGE_STATUS['dead'], 'initialized')
-      end
+      change_bytes(root, off, width, state, 'write') { |old| status_set(old, 'initialized') }
     end
     state[pointer_key(root, off, width)] = provenance if provenance
   end
@@ -4604,10 +4638,7 @@ class LocalLifetime
       elsif state[key]
         state[key] = ['unknown']
       end
-      width.times do |i|
-        k = byte_key(root, off + i)
-        state[k] = (state[k] || ['dead']).flat_map { |s| s == 'dead' ? [s] : [s, 'initialized'] }.uniq.sort
-      end
+      change_bytes(root, off, width, state, 'weak-write') { |old| old.flat_map { |s| s == 'dead' ? [s] : [s, 'initialized'] }.uniq.sort }
     end
     state
   end
@@ -4643,11 +4674,13 @@ class LocalLifetime
   def byte_statuses(root, lo, n, offs, state)
     slot, size = @slot_info[root]
     entries = state.entries(@slot_keys.byte(slot, 0))
-    out = nil
+    out = last = nil
     if offs
       offs.each do |i|
         v = (entries && entries[@slot_keys.byte(slot, lo + i)]) || STORAGE_STATUS['dead']
-        out = out ? out | v : v unless v.equal?(out)
+        next if v.equal?(last)
+        out = with_statuses(out, v)
+        last = v
       end
       return out || []
     end
@@ -4657,10 +4690,19 @@ class LocalLifetime
     i = 0
     while i < n
       v = (entries && entries[@slot_keys.byte(slot, lo + i)]) || STORAGE_STATUS['dead']
-      out = out ? out | v : v unless v.equal?(out)
+      unless v.equal?(last)
+        out = with_statuses(out, v)
+        last = v
+      end
       i += 1
     end
     out
+  end
+
+  # OUT | V. Most often V is one status that OUT has: `|` would make a table to find that.
+  def with_statuses(out, v)
+    return v unless out
+    v.length == 1 && out.include?(v[0]) ? out : out | v
   end
 
   def status_set(old, to)
@@ -4670,6 +4712,44 @@ class LocalLifetime
 
   STORAGE_STATUS = {'dead' => SlotKeys::DEAD, 'uninitialized' => SlotKeys::UNINITIALIZED, 'initialized' => SlotKeys::INITIALIZED,
                     'dropped' => ['dropped'].freeze}.freeze
+
+  # Gives each of the N bytes of ROOT at LO the states that the block makes of those it has: of OFFS among them only, or with REST of the
+  # others only. The candidates that are tried on a function do the same to the same objects over and over, so what a change makes of a
+  # record is kept with the slot's keys: STEP names the change, which must say all that the block's result depends on but the states it is given.
+  def change_bytes(root, lo, n, state, step, offs = nil, rest = false)
+    slot, size = @slot_info[root]
+    entries = n > 8 && lo >= 0 && lo + n <= size ? state.entries(@slot_keys.byte(slot, 0)) : nil
+    if entries.nil?
+      at = rest ? (0...n).to_a - offs : offs || (0...n).to_a
+      at.each do |i|
+        k = byte_key(root, lo + i)
+        old = state[k] || STORAGE_STATUS['dead']
+        now = yield(old)
+        state[k] = now unless now.equal?(old)
+      end
+      return
+    end
+    step = "#{step}:#{lo}:#{n}:#{rest}"
+    from = @slot_keys.record(slot, size, entries)
+    to = @slot_keys.changed(slot, step, offs, from)
+    unless to
+      at = rest ? (0...n).to_a - offs : offs || (0...n).to_a
+      made = from.dup
+      last = now = nil
+      at.each do |i|
+        k = @slot_keys.byte(slot, lo + i)
+        old = made[k] || STORAGE_STATUS['dead']
+        unless old.equal?(last)
+          last = old
+          now = yield(old)
+        end
+        made[k] = now unless now.equal?(old)
+      end
+      to = made == from ? from : @slot_keys.record(slot, size, made)
+      @slot_keys.keep_change(slot, step, offs, from, to)
+    end
+    state.set_bucket(@slot_keys.byte(slot, 0), to) unless to.equal?(from)
+  end
 
   def set_storage(root, status, state)
     slot, size = @slot_info[root]
@@ -4886,13 +4966,10 @@ class LocalLifetime
     # A deep obligation's cleanup (a Rust Drop impl) may use what the value's pointers reach.
     read_through(root, off, width, state, []) if d[:deep]
     drop_str_windows(root, off, width, state)
-    width.times do |i|
-      key = byte_key(root, off + i)
-      state[key] = if flags == ['live']
-                     ['dropped']
-                   else
-                     (state[key].map { |s| s == 'initialized' ? 'dropped' : s } + ['dropped']).uniq.sort
-                   end
+    if flags == ['live']
+      change_bytes(root, off, width, state, 'drop') { |_old| DROPPED }
+    else
+      change_bytes(root, off, width, state, 'maybe-drop') { |old| (old.map { |s| s == 'initialized' ? 'dropped' : s } + ['dropped']).uniq.sort }
     end
     state[drop_key(id)] = flags.map { |f| f == 'live' ? 'dropped' : f }.uniq.sort
     state
@@ -4907,13 +4984,12 @@ class LocalLifetime
   def object_event(x, id, d, state)
     flags = state[drop_key(id)]
     root, width = d[:root], d[:width]
-    keys = (0...width).map { |i| byte_key(root, i) }
     drop_all_str_windows(root, state)
     if bh(x) == 'drop-live'
       diagnostic('drop-outside-storage', id) if flags.include?('dead')
       raise BorrowRefused, 'construction of a C++ object over a live one' if flags.include?('live') && !@assume
       if flags.include?('dropped')
-        keys.each { |k| state[k] = state[k].map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
+        change_bytes(root, 0, width, state, 'object-again') { |old| old.map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
         origins = ['local:' + root]
         loans_at(root).each do |lid, loan|
           next unless loan[0] == root
@@ -4934,10 +5010,14 @@ class LocalLifetime
     end
     return state unless flags.include?('live')
     guarded = state.dup
-    keys.each { |k| guarded[k] = state[k].map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
+    change_bytes(root, 0, width, guarded, 'revive') { |old| old.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
     access('local:' + root, guarded, false, nil, width)
     record_memory_loan_values(root, 0, width, state)
-    keys.each { |k| state[k] = flags == ['live'] ? ['dropped'] : (state[k] + ['dropped']).uniq.sort }
+    if flags == ['live']
+      change_bytes(root, 0, width, state, 'drop') { |_old| DROPPED }
+    else
+      change_bytes(root, 0, width, state, 'maybe-object-end') { |old| (old + ['dropped']).uniq.sort }
+    end
     state[drop_key(id)] = flags.map { |f| f == 'live' ? 'dropped' : f }.uniq.sort
     state
   end
@@ -5873,6 +5953,7 @@ class LocalLifetime
   end
 
   MAYBE_SET = %w[initialized uninitialized].freeze
+  DROPPED = ['dropped'].freeze
 
   # A write of some of the N bytes of ROOT at LO, not known which (a store at a dynamic index, fread): with --lenient-init each may be
   # set from here on. Without it the write initializes none.
@@ -5882,10 +5963,7 @@ class LocalLifetime
     entries = state.entries(@slot_keys.byte(slot, 0))
     whole = entries && lo >= 0 && lo + n <= size && @slot_keys.whole(slot, entries)
     return if whole && whole[0] != 'uninitialized'
-    n.times do |i|
-      k = byte_key(root, lo + i)
-      state[k] = MAYBE_SET if state[k] == STORAGE_STATUS['uninitialized']
-    end
+    change_bytes(root, lo, n, state, 'maybe-set') { |old| old == STORAGE_STATUS['uninitialized'] ? MAYBE_SET : old }
   end
 
   # LOAN: the message is only that this loan is active where the statement starts. While loans do not end yet (infer_needed_loans), it
@@ -6484,10 +6562,7 @@ class LocalLifetime
       end
       if moving
         drop_str_windows(root, off, n, state)
-        n.times do |i|
-          key = byte_key(root, off + i)
-          state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
-        end
+        change_bytes(root, off, n, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
       end
     end
     return unless dst
@@ -6813,10 +6888,8 @@ class LocalLifetime
 
   # weak: the argument may name this place or another one, so the place may also keep its old bytes.
   def apply_call_output(root, off, width, ty, state, initialize, weak = false)
-    required = semantic_bytes(root, off, ty) || (0...width).to_a
+    required = semantic_bytes(root, off, ty)
     drop_str_windows(root, off, width, state)
-    mask = {}
-    required.each { |i| mask[i] = true }
     forget_pointer_values(root, off, width, state)
     # An init argument's pointers are those the callee stored. A summary that stores no address of an argument (a
     # contract-escape otherwise) other than an into effect's source (set by the caller after this) leaves only pointers
@@ -6824,32 +6897,23 @@ class LocalLifetime
     # a transfer (an into effect's loaded source, a copy into the caller's buffer) takes it as external memory, but a
     # load gives it as unknown, since the callee may have left null or a singular value, which no access may use.
     initialized_pointers(ty).each { |o| state[pointer_key(root, off + o, 8)] = [INIT_POINTER] if o >= 0 && o + 8 <= width } if initialize
-    update = lambda do |key, to|
-      old = state[key]
-      state[key] = if weak
-                     old.flat_map { |v| v == 'dead' ? [v] : [v, to] }.uniq.sort
-                   else
-                     status_set(old, to)
-                   end
-    end
     # An opaque record (a library class with a virtual base) has no padding: every byte of its object is meaningful and
     # the callee's mutation of a base of it leaves the others as they were, so none becomes uninitialized.
-    opaque = opaque_root?(root)
-    width.times do |i|
-      key = byte_key(root, off + i)
-      if mask[i]
-        update.call(key, 'initialized') if initialize
-      elsif opaque
-        update.call(key, 'initialized') if initialize
-      else
-        # A typed mutation/construction does not promise to preserve or define
-        # padding, even when the caller had initialized those bytes earlier.
-        update.call(key, 'uninitialized')
-      end
-    end
+    required = nil if initialize && opaque_root?(root)
+    call_output_bytes(root, off, width, state, 'initialized', weak, required, false) if initialize
+    # A typed mutation/construction does not promise to preserve or define
+    # padding, even when the caller had initialized those bytes earlier.
+    call_output_bytes(root, off, width, state, 'uninitialized', weak, required, true) if required && !opaque_root?(root)
     # Which member of a union the callee set (or a writing one left) is not known, so with --lenient-init each of its bytes may be set.
     return unless lenient_init?(root) && (desc = @layouts.lookup(ty))
-    desc[:unions].each { |i| maybe_set(root, off + i, 1, state) }
+    change_bytes(root, off, width, state, 'maybe-set', desc[:unions]) { |old| old == STORAGE_STATUS['uninitialized'] ? MAYBE_SET : old } unless desc[:unions].empty?
+  end
+
+  # Gives the bytes OFFS (all if nil; the others with REST) that a callee may write the state TO.
+  def call_output_bytes(root, off, width, state, to, weak, offs, rest)
+    change_bytes(root, off, width, state, "call-#{to}-#{weak}", offs, rest) do |old|
+      weak ? old.flat_map { |v| v == 'dead' ? [v] : [v, to] }.uniq.sort : status_set(old, to)
+    end
   end
 
   # A C++ object is in EDG's region table while it is live, and the unwind runs its destructor: only the other
@@ -7569,7 +7633,7 @@ class LocalLifetime
           # In a body checked against a summary, an argument region passed here names that argument, so summary
           # inference can make it external in turn (an allocator's deallocate passes its pointer to operator delete).
           region = origins.length == 1 && @regions.values.find { |r| r[:name] == storage(origins[0]) }
-          raise BorrowRefused, 'external-only call argument may name local storage' unless @summary && region
+          raise BorrowRefused, NOT_EXTERNAL unless @summary && region
           diagnostic('external-argument', region[:name])
         end
         check_memory_argument_abi(arg)
@@ -8155,7 +8219,7 @@ class LocalLifetime
         values && values.all? { |v| v == 'external' }
       end
     end
-    raise BorrowRefused, 'the argument holds a pointer that may name local storage' unless ok
+    raise BorrowRefused, HOLDS_NOT_EXTERNAL unless ok
   end
 
   # True when every origin in ORIGINS (the pointers of a call argument that names external or owned memory) is external.
@@ -8691,10 +8755,7 @@ class LocalLifetime
       result = bh(x[1]) == 'ptr' ? record_loan_values(pointer_loaded(state[pointer_key(name, off, width)] || ['unknown'])) : []
       if moving
         drop_str_windows(name, off, width, state)
-        width.times do |i|
-          key = byte_key(name, off + i)
-          state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
-        end
+        change_bytes(name, off, width, state, 'move') { |old| old.map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort }
       end
       result
     when 'borrow'
@@ -9018,11 +9079,7 @@ class LocalLifetime
   end
 
   def revive(root, state)
-    @slot_info[root][1].times do |i|
-      k = byte_key(root, i)
-      now = state[k]
-      state[k] = now.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort if now && now.include?('dropped')
-    end
+    change_bytes(root, 0, @slot_info[root][1], state, 'revive') { |old| old.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort }
   end
 
   # After a statement that was followed, once a local's address has leaked: whether it may have written that local.
@@ -9079,7 +9136,9 @@ class LocalLifetime
     end
   end
 
-  # `transfer` of the rarer statements (see scalar_value)
+  # `transfer` of the rarer statements (see scalar_value): the state after X, or nil where no path goes on. The forms whose work
+  # has blocks are methods of their own (store_form and those after it): a method with a block has its frame on the heap in the
+  # native build, and this one runs for each statement.
   def transfer_form(x, state)
     case bh(x)
     when 'function-exit'
@@ -9095,42 +9154,18 @@ class LocalLifetime
       return nil if known && known.length == 1 && %w[0 1].include?(known[0]) && known[0] != x[2]
       guard_assume(x[1], x[2], state)
     when 'assume-implied', 'assume-implied-zero'
-      flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
-      flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
+      assume_implied_form(x, state)
     when 'assume-null'
-      # The pointers a test found null (null_arms): they name no place here.
-      x.drop(1).each do |s|
-        key = s.is_a?(IRSym) ? pointer_key(s.name, 0, 8) : 'value:' + s
-        state[key] = state[key].select { |v| v == 'external' || v == 'unknown' } if state[key]
-      end
+      assume_null_form(x, state)
     when 'assign-whole'
-      # (assign-whole $"x"): the stores after this one, of its fields, assign the whole local.
-      raise BadIR, 'assign-whole form' unless x.length == 2 && x[1].is_a?(IRSym) && @slot_info[x[1].name]
-      root = x[1].name
-      state.delete(linger_key(root))
-      prefix = "pointer:#{@slot_info[root][0]}:"
-      state.keys_in(prefix).each { |key| state[key] = [] }
+      assign_whole_form(x, state)
     when 'through-mut'
       # (through-mut ADDR): the `&mut` stored at ADDR is written through, which needs the place that holds it to itself: a loan
       # of that place, a shared one too, conflicts. Reading the reference there is a statement of its own.
       raise BadIR, 'through-mut form' unless x.length == 2
       exclusive_use(value(x[1], state), 8, state)
     when 'may-hold'
-      # (may-hold DEST SOURCE...): the signature of the function called lets it leave the references SOURCE in DEST (or make its
-      # result, DEST, of them), whatever its body does: their loans are needed while what DEST names is used. DEST is (at "SLOT") or
-      # (behind "SLOT"), what the pointer in the slot refers to. SOURCE is the pointer at an offset of either, or all of them.
-      raise BadIR, 'may-hold form' unless x.length > 2 && x.drop(1).all? { |s| %w[at behind].include?(bh(s)) && s[1].is_a?(IRStr) }
-      values = held_values_of(x.drop(2), state)
-      # (a parameter's loan has no end in the body)
-      values = values.reject { |v| (b = base_origin(v)).start_with?('loan:') && @regions.values.any? { |r| r[:name] == b[5..-1] } }
-      # With an offset, (behind "SLOT" OFF), the pointer there may be any of them from here on, or what it was: a Cell's `set`.
-      held_places(x[1], state).each do |root, off, _width|
-        if x[1][2] && x[1][2] != 'all' && @regions.values.none? { |r| r[:name] == root }
-          key = pointer_key(root, off + @layouts.number(x[1][2]), 8)
-          state[key] = ((state[key] || ['unknown']) + values).uniq
-        end
-        linger(root, values, state)
-      end unless values.empty?
+      may_hold_form(x, state)
     when 'approximate'
       @approximate = x[1] == '1'
     when 'let-go'
@@ -9142,14 +9177,9 @@ class LocalLifetime
     when 'infer-intact'
       # (infer-intact): for summary inference (SummaryInference#intact_pointers).
     when 'result-sources'
-      # (result-sources %N...): the parameters a reference result may borrow from, by the function's signature (a Rust
-      # function's lifetimes). Summary inference makes each a source of the result and reports a body that returns a
-      # borrow of any other (SummaryInference#declared_sources).
-      raise BadIR, 'result-sources form' unless x.drop(1).all? { |r| r.is_a?(String) && @params.any? { |p| p[0] == r && p[2] } }
+      result_sources_form(x, state)
     when 'readonly'
-      # (readonly %N): the parameter is a pointer the function never writes through (a Rust `&T`). Summary
-      # inference gives it read-only modes; a summary verified against the body enforces that.
-      raise BadIR, 'readonly form' unless x[1].is_a?(String) && @params.any? { |p| p[0] == x[1] && p[2] }
+      readonly_form(x, state)
     when 'decl'
       raise BadIR, 'decl form' unless x.length == 3 && %w[val ref param temp].include?(x[2])
       k = key(x[1])
@@ -9161,135 +9191,15 @@ class LocalLifetime
         reset_drop_flags(name, state, 'vacant')
       end
     when 'enter-scopes'
-      # A jump into the scope of the variables X[1..] (enter_scopes): one that was not declared is alive from here on, with no value.
-      x.drop(1).each do |name|
-        next unless (0...@slot_info[name][1]).all? { |i| state[byte_key(name, i)] == ['dead'] }
-        reset_storage(name, state, 'uninitialized')
-        reset_drop_flags(name, state, 'vacant')
-      end
+      enter_scopes_form(x, state)
     when 'scope-end'
-      k = key(x[1])
-      k = 'slot:' + @byval[k] if k && @byval[k] # (scope-end %N) ends a by-value parameter's copy
-      raise BadIR, 'scope-end requires a local slot' unless k && k.start_with?('slot:')
-      name = k[5..-1]
-      raise BadIR, "unknown local slot #{name}" unless @slots[name]
-      check_pending_drops(state, name)
-      reset_storage(name, state, 'dead', false)
-      reset_drop_flags(name, state, 'dead')
-      # A new lifetime in this slot cannot revive pointers from the old one.
-      origins = ['local:' + name]
-      loans_at(name).each do |id, loan|
-        next unless loan[0] == name
-        record_loan_definition(id)
-        diagnostic('scope-end-with-loan', id, id) if state['loan:' + id].include?('active')
-        origins << 'loan:' + id
-        state['loan:' + id] = ['ended']
-      end
-      end_lingering(state, origins, 'ended:' + name) if @deep_borrows
-      invalidate_pointers(state, origins, 'ended:' + name)
+      scope_end_form(x, state)
     when 'loan-end'
-      raise BadIR, 'loan-end form' unless x[1].is_a?(IRStr)
-      id = bname(x[1])
-      raise BadIR, "unknown loan #{id}" unless @loans.key?(id)
-      raise BadIR, "contract argument loan #{id} cannot end inside the call" if contract_loan?(id)
-      record_loan_definition(id)
-      status = state['loan:' + id]
-      valid = status == ['active'] || (@infer_loan_ends && status.all? { |s| ['active', 'inferred-ended'].include?(s) })
-      diagnostic('inactive-loan', id) unless valid
-      descendants(id).each do |child|
-        record_loan_definition(child)
-        diagnostic('loan-end-with-child', id) if state['loan:' + child].include?('active')
-        state['loan:' + child] = ['ended']
-        invalidate_pointers(state, ['loan:' + child], 'expired:' + child)
-      end
-      state['loan:' + id] = ['ended']
-      invalidate_pointers(state, ['loan:' + id], 'expired:' + id)
+      loan_end_form(x, state)
     when 'store', 'zero-fill'
-      if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && @guard_flags.key?(x[2].name)
-        state['flag:' + x[2].name] = [x[3][2]] # a constant 0 or 1 (guard_flags_setup)
-        guard_shadow_drop(x[2].name, state)
-      end
-      zero = bh(x) == 'zero-fill'
-      borrow_scalar_type!(x[1]) unless zero
-      width = zero ? constant_offset(x[1]) : type_width(x[1])
-      raise BadIR, 'negative zero-fill length' if width < 0
-      v = zero ? nil : value(x[3], state)
-      stored_sym = @track_syms && !zero && SYM_INTS[x[1]] ? sym_value(x[3], state) : nil
-      return state if eh_region?(x[2]) && !zero
-      if !zero && eh_top?(x[2]) && bh(x[1]) == 'ptr'
-        # Pushing or popping a frame of EDG's exception-handling stack.
-        raise BorrowRefused, 'exception-stack entry of unknown provenance' if v.empty? || v.include?('unknown')
-        state['value:@eh'] = v
-        return state
-      end
-      dest = value(x[2], state)
-      apply = lambda do |s|
-        next weak_store(dest, width, nil, s) if dest.length > 1
-        a = address(dest[0])
-        write_memory(a[0], a[1], width, s)
-      end
-      if !zero && bh(x[1]) != 'ptr' && interior_write?(dest, width, state, &apply)
-        with_alternatives(dest) { dest.each { |p| access(p, state, true, nil, width) } }
-        return state
-      end
-      with_alternatives(dest) { dest.each { |p| access(p, state, false, nil, width) } }
-      if dest.all? { |p| p == 'external' || owned_loan(p) } || dest == ['eh']
-        # External memory and the exception object are not tracked; only a local address can escape into them.
-        if v && v.any? { |p| p != 'external' && !(p == 'eh' && dest == ['eh']) }
-          raise BorrowRefused, 'store into the exception object may escape a local address' if dest == ['eh']
-          raise BorrowRefused, 'store through external storage may escape a local address'
-        end
-        return state
-      end
-      raise BorrowRefused, 'store through external storage may escape a local address' if dest.any? { |p| %w[external eh].include?(base_origin(p)) || owned_loan(base_origin(p)) }
-      raise BorrowRefused, 'store through an aliased destination' if dest.empty?
-      return weak_store(dest, width, !zero && bh(x[1]) == 'ptr' ? v : nil, state) if dest.length > 1
-      if ranged?(dest[0])
-        raise BorrowRefused, 'pointer store through a dynamic index' if !zero && bh(x[1]) == 'ptr'
-        raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
-        root, lo, n, = array_range(base_origin(dest[0]))
-        raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
-        forget_pointer_values(root, lo, n, state)
-        maybe_set(root, lo, n, state)
-        return state
-      end
-      a = address(dest[0])
-      return state unless a
-      check_marked_store(a[0], a[1], width, !zero && bh(x[1]) == 'ptr' ? v : nil)
-      if v && @regions.values.any? { |r| r[:name] == a[0] }
-        raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if v.include?('unknown')
-        check_escape(a[0], a[1], v)
-      end
-      track_drop_write(a[0], a[1], width, state, zero ? nil : x[1], dest[0])
-      write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
-      # the variable holds the stored value, when it is a known one (sym_value), until the next write of it
-      state[sval_key(a[0], a[1], width)] = [stored_sym] if stored_sym && sval_slot(x[2]) == [a[0], a[1]]
+      return store_form(x, state)
     when 'return'
-      @returned = true
-      check_eh_stack(state)
-      refs = x[1] ? value(x[1], state) : []
-      raise BorrowRefused, 'return with unknown pointer provenance' if refs.include?('unknown')
-      if @summary
-        check_contract_return(refs)
-        check_contract_exit(state, true, x[1])
-      end
-      refs.each do |p|
-        next if p == 'external'
-        raise BorrowRefused, 'returning the address of an exception object' if p == 'eh'
-        # Argument pointers are checked against the returned alias contract.
-        next if @regions.values.any? { |r| r[:name] == storage(p) }
-        # Memory a by-value parameter's copy refers to (an initializer_list's backing array) belongs to the caller, so
-        # a pointer to it may outlive the copy: not an error, and not checked.
-        own = owned_loan(p)
-        raise BorrowRefused, 'returning memory that a by-value parameter refers to' if own && @loans[own] && @byval_regs.values.include?(@loans[own][0].to_s)
-        raise BorrowRefused, 'returning memory that a by-value parameter refers to' if p.start_with?('expired:') && @loans[p[8..-1]] && @byval_regs.values.include?(@loans[p[8..-1]][0].to_s)
-        if p.start_with?('expired:')
-          diagnostic('inactive-loan', p[8..-1])
-        else
-          diagnostic('return-local-address', base_origin(p).start_with?('ended:') ? base_origin(p)[6..-1] : storage(p))
-        end
-      end
-      check_pending_drops(state)
+      return_form(x, state)
     when 'copy', 'move'
       copy_memory(x, state, bh(x) == 'move')
     when 'bounds'
@@ -9308,6 +9218,200 @@ class LocalLifetime
       raise BorrowRefused, "statement #{bh(x)}"
     end
     state
+  end
+
+  def assume_implied_form(x, state)
+    flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
+    flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
+  end
+
+  def assume_null_form(x, state)
+    # The pointers a test found null (null_arms): they name no place here.
+    x.drop(1).each do |s|
+      key = s.is_a?(IRSym) ? pointer_key(s.name, 0, 8) : 'value:' + s
+      state[key] = state[key].select { |v| v == 'external' || v == 'unknown' } if state[key]
+    end
+  end
+
+  def assign_whole_form(x, state)
+    # (assign-whole $"x"): the stores after this one, of its fields, assign the whole local.
+    raise BadIR, 'assign-whole form' unless x.length == 2 && x[1].is_a?(IRSym) && @slot_info[x[1].name]
+    root = x[1].name
+    state.delete(linger_key(root))
+    prefix = "pointer:#{@slot_info[root][0]}:"
+    state.keys_in(prefix).each { |key| state[key] = [] }
+  end
+
+  def may_hold_form(x, state)
+    # (may-hold DEST SOURCE...): the signature of the function called lets it leave the references SOURCE in DEST (or make its
+    # result, DEST, of them), whatever its body does: their loans are needed while what DEST names is used. DEST is (at "SLOT") or
+    # (behind "SLOT"), what the pointer in the slot refers to. SOURCE is the pointer at an offset of either, or all of them.
+    raise BadIR, 'may-hold form' unless x.length > 2 && x.drop(1).all? { |s| %w[at behind].include?(bh(s)) && s[1].is_a?(IRStr) }
+    values = held_values_of(x.drop(2), state)
+    # (a parameter's loan has no end in the body)
+    values = values.reject { |v| (b = base_origin(v)).start_with?('loan:') && @regions.values.any? { |r| r[:name] == b[5..-1] } }
+    # With an offset, (behind "SLOT" OFF), the pointer there may be any of them from here on, or what it was: a Cell's `set`.
+    held_places(x[1], state).each do |root, off, _width|
+      if x[1][2] && x[1][2] != 'all' && @regions.values.none? { |r| r[:name] == root }
+        key = pointer_key(root, off + @layouts.number(x[1][2]), 8)
+        state[key] = ((state[key] || ['unknown']) + values).uniq
+      end
+      linger(root, values, state)
+    end unless values.empty?
+  end
+
+  def result_sources_form(x, state)
+    # (result-sources %N...): the parameters a reference result may borrow from, by the function's signature (a Rust
+    # function's lifetimes). Summary inference makes each a source of the result and reports a body that returns a
+    # borrow of any other (SummaryInference#declared_sources).
+    raise BadIR, 'result-sources form' unless x.drop(1).all? { |r| r.is_a?(String) && @params.any? { |p| p[0] == r && p[2] } }
+  end
+
+  def readonly_form(x, state)
+    # (readonly %N): the parameter is a pointer the function never writes through (a Rust `&T`). Summary
+    # inference gives it read-only modes; a summary verified against the body enforces that.
+    raise BadIR, 'readonly form' unless x[1].is_a?(String) && @params.any? { |p| p[0] == x[1] && p[2] }
+  end
+
+  def enter_scopes_form(x, state)
+    # A jump into the scope of the variables X[1..] (enter_scopes): one that was not declared is alive from here on, with no value.
+    x.drop(1).each do |name|
+      next unless (0...@slot_info[name][1]).all? { |i| state[byte_key(name, i)] == ['dead'] }
+      reset_storage(name, state, 'uninitialized')
+      reset_drop_flags(name, state, 'vacant')
+    end
+  end
+
+  def scope_end_form(x, state)
+    k = key(x[1])
+    k = 'slot:' + @byval[k] if k && @byval[k] # (scope-end %N) ends a by-value parameter's copy
+    raise BadIR, 'scope-end requires a local slot' unless k && k.start_with?('slot:')
+    name = k[5..-1]
+    raise BadIR, "unknown local slot #{name}" unless @slots[name]
+    check_pending_drops(state, name)
+    reset_storage(name, state, 'dead', false)
+    reset_drop_flags(name, state, 'dead')
+    # A new lifetime in this slot cannot revive pointers from the old one.
+    origins = ['local:' + name]
+    loans_at(name).each do |id, loan|
+      next unless loan[0] == name
+      record_loan_definition(id)
+      diagnostic('scope-end-with-loan', id, id) if state['loan:' + id].include?('active')
+      origins << 'loan:' + id
+      state['loan:' + id] = ['ended']
+    end
+    end_lingering(state, origins, 'ended:' + name) if @deep_borrows
+    invalidate_pointers(state, origins, 'ended:' + name)
+  end
+
+  def loan_end_form(x, state)
+    raise BadIR, 'loan-end form' unless x[1].is_a?(IRStr)
+    id = bname(x[1])
+    raise BadIR, "unknown loan #{id}" unless @loans.key?(id)
+    raise BadIR, "contract argument loan #{id} cannot end inside the call" if contract_loan?(id)
+    record_loan_definition(id)
+    status = state['loan:' + id]
+    valid = status == ['active'] || (@infer_loan_ends && status.all? { |s| ['active', 'inferred-ended'].include?(s) })
+    diagnostic('inactive-loan', id) unless valid
+    descendants(id).each do |child|
+      record_loan_definition(child)
+      diagnostic('loan-end-with-child', id) if state['loan:' + child].include?('active')
+      state['loan:' + child] = ['ended']
+      invalidate_pointers(state, ['loan:' + child], 'expired:' + child)
+    end
+    state['loan:' + id] = ['ended']
+    invalidate_pointers(state, ['loan:' + id], 'expired:' + id)
+  end
+
+  def store_form(x, state)
+    if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && @guard_flags.key?(x[2].name)
+      state['flag:' + x[2].name] = [x[3][2]] # a constant 0 or 1 (guard_flags_setup)
+      guard_shadow_drop(x[2].name, state)
+    end
+    zero = bh(x) == 'zero-fill'
+    borrow_scalar_type!(x[1]) unless zero
+    width = zero ? constant_offset(x[1]) : type_width(x[1])
+    raise BadIR, 'negative zero-fill length' if width < 0
+    v = zero ? nil : value(x[3], state)
+    stored_sym = @track_syms && !zero && SYM_INTS[x[1]] ? sym_value(x[3], state) : nil
+    return state if eh_region?(x[2]) && !zero
+    if !zero && eh_top?(x[2]) && bh(x[1]) == 'ptr'
+      # Pushing or popping a frame of EDG's exception-handling stack.
+      raise BorrowRefused, 'exception-stack entry of unknown provenance' if v.empty? || v.include?('unknown')
+      state['value:@eh'] = v
+      return state
+    end
+    dest = value(x[2], state)
+    apply = lambda do |s|
+      next weak_store(dest, width, nil, s) if dest.length > 1
+      a = address(dest[0])
+      write_memory(a[0], a[1], width, s)
+    end
+    if !zero && bh(x[1]) != 'ptr' && interior_write?(dest, width, state, &apply)
+      with_alternatives(dest) { dest.each { |p| access(p, state, true, nil, width) } }
+      return state
+    end
+    with_alternatives(dest) { dest.each { |p| access(p, state, false, nil, width) } }
+    if dest.all? { |p| p == 'external' || owned_loan(p) } || dest == ['eh']
+      # External memory and the exception object are not tracked; only a local address can escape into them.
+      if v && v.any? { |p| p != 'external' && !(p == 'eh' && dest == ['eh']) }
+        raise BorrowRefused, 'store into the exception object may escape a local address' if dest == ['eh']
+        raise BorrowRefused, 'store through external storage may escape a local address'
+      end
+      return state
+    end
+    raise BorrowRefused, 'store through external storage may escape a local address' if dest.any? { |p| %w[external eh].include?(base_origin(p)) || owned_loan(base_origin(p)) }
+    raise BorrowRefused, 'store through an aliased destination' if dest.empty?
+    return weak_store(dest, width, !zero && bh(x[1]) == 'ptr' ? v : nil, state) if dest.length > 1
+    if ranged?(dest[0])
+      raise BorrowRefused, 'pointer store through a dynamic index' if !zero && bh(x[1]) == 'ptr'
+      raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
+      root, lo, n, = array_range(base_origin(dest[0]))
+      raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
+      forget_pointer_values(root, lo, n, state)
+      maybe_set(root, lo, n, state)
+      return state
+    end
+    a = address(dest[0])
+    return state unless a
+    check_marked_store(a[0], a[1], width, !zero && bh(x[1]) == 'ptr' ? v : nil)
+    if v && @regions.values.any? { |r| r[:name] == a[0] }
+      raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if v.include?('unknown')
+      check_escape(a[0], a[1], v)
+    end
+    track_drop_write(a[0], a[1], width, state, zero ? nil : x[1], dest[0])
+    write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
+    # the variable holds the stored value, when it is a known one (sym_value), until the next write of it
+    state[sval_key(a[0], a[1], width)] = [stored_sym] if stored_sym && sval_slot(x[2]) == [a[0], a[1]]
+    state
+  end
+
+  def return_form(x, state)
+    @returned = true
+    check_eh_stack(state)
+    refs = x[1] ? value(x[1], state) : []
+    raise BorrowRefused, 'return with unknown pointer provenance' if refs.include?('unknown')
+    if @summary
+      check_contract_return(refs)
+      check_contract_exit(state, true, x[1])
+    end
+    refs.each do |p|
+      next if p == 'external'
+      raise BorrowRefused, 'returning the address of an exception object' if p == 'eh'
+      # Argument pointers are checked against the returned alias contract.
+      next if @regions.values.any? { |r| r[:name] == storage(p) }
+      # Memory a by-value parameter's copy refers to (an initializer_list's backing array) belongs to the caller, so
+      # a pointer to it may outlive the copy: not an error, and not checked.
+      own = owned_loan(p)
+      raise BorrowRefused, 'returning memory that a by-value parameter refers to' if own && @loans[own] && @byval_regs.values.include?(@loans[own][0].to_s)
+      raise BorrowRefused, 'returning memory that a by-value parameter refers to' if p.start_with?('expired:') && @loans[p[8..-1]] && @byval_regs.values.include?(@loans[p[8..-1]][0].to_s)
+      if p.start_with?('expired:')
+        diagnostic('inactive-loan', p[8..-1])
+      else
+        diagnostic('return-local-address', base_origin(p).start_with?('ended:') ? base_origin(p)[6..-1] : storage(p))
+      end
+    end
+    check_pending_drops(state)
   end
 
   def initial_state
@@ -9744,7 +9848,7 @@ class LocalLifetime
           cur = out
         end
       end
-      watch.found[h] = [@errors, @returned_sources, @into_mismatch, @rebound, @escapes] if watch
+      watch.found[h] = [@errors, @returned_sources, @into_mismatch, @rebound, @escapes, @unset] if watch
     end
     result = {}
     bfs.each { |id| result[id] = incoming.delete(id) if incoming.key?(id) }
@@ -10012,6 +10116,7 @@ class LocalLifetime
     @errors = []
     @returned_sources = []
     @into_mismatch = []
+    @unset = []
     @rebound = []
     @escapes = []
   end
@@ -10042,10 +10147,11 @@ class LocalLifetime
     watch_block
     # In the order of the pass that this stands for.
     incoming.each_key do |h|
-      errors, returned, mismatch, rebound, escapes = watch.found[h]
+      errors, returned, mismatch, rebound, escapes, unset = watch.found[h]
       @errors |= errors
       @returned_sources |= returned
       @into_mismatch |= mismatch
+      @unset |= unset
       @rebound |= rebound
       @escapes |= escapes
     end
@@ -10577,11 +10683,30 @@ class PathFacts
 end
 
 def form_text(x)
-  return '(' + x.map { |y| form_text(y) }.join(' ') + ')' if x.is_a?(Array)
-  return x.sig + form_text(IRStr.new(x.name)) if x.is_a?(IRSym)
-  return x unless x.is_a?(IRStr)
-  out = '"'
-  x.codes.each do |c|
+  add_form_text(+'', x)
+end
+
+# Text that is the same between quotes in the IR: no quote, backslash or byte to escape.
+PLAIN_TEXT = /\A[ !#-\[\]-~]*\z/
+
+# Adds the text of X to OUT.
+def add_form_text(out, x)
+  if x.is_a?(Array)
+    out << '('
+    first = true
+    x.each do |y|
+      out << ' ' unless first
+      first = false
+      add_form_text(out, y)
+    end
+    return out << ')'
+  end
+  return out << x.to_s unless x.is_a?(IRStr) || x.is_a?(IRSym) # (a part that a form was made without is nil)
+  out << x.sig if x.is_a?(IRSym)
+  text = x.is_a?(IRSym) ? x.name : x.to_s
+  return out << '"' << text << '"' if text.match?(PLAIN_TEXT)
+  out << '"'
+  text.bytes.each do |c|
     out << if c == 34 || c == 92
              92.chr + c.chr
            elsif c >= 32 && c < 127
@@ -10590,7 +10715,7 @@ def form_text(x)
              format('\\%03o', c)
            end
   end
-  out + '"'
+  out << '"'
 end
 
 # What the search and the check of a function found, kept between runs (--cache DIR, docs/notes/pathb-borrowck.md, "Kept
@@ -10834,7 +10959,7 @@ end
 # What the search for a summary asks of a run that found errors. The passes of a search try some candidates again
 # (SummaryInference#search_members, #search_outside), which would say the same.
 class FailedRun
-  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :closed, :refusal, :no_contract, :span_hint, :bound_region
+  attr_reader :errors, :returned_sources, :ret_external, :ret_source, :into_mismatch, :unset, :closed, :refusal, :no_contract, :span_hint, :bound_region
 
   # CLOSED: 'open' or 'closed', the candidate that the errors are of in the end. REFUSAL: what the run raised, or nil; CHECKER is nil
   # where that was before there was one.
@@ -10849,6 +10974,7 @@ class FailedRun
     @ret_external = checker.ret_external
     @ret_source = checker.ret_source
     @into_mismatch = checker.into_mismatch
+    @unset = checker.unset
     @closed = closed
   end
 end
@@ -10996,6 +11122,9 @@ class SummaryInference
     @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
     @runs = []
     @failed = {} # the text of a candidate => its FailedRun
+    @passed_on = {}
+    @unset = {}
+    @stuck = false
     @observed = {} # the text of a form => what observed_intos saw, nil where it was refused
     @whys = []
     @hopeless = nil
@@ -11330,6 +11459,7 @@ class SummaryInference
   # do. So such a function is searched without that choice first, the pointer members it reaches included.
   def search(f)
     @hopeless = nil
+    @passed_on = {} # the arguments that a run found passed on as external memory
     @outside = @holding = NOTHING_OUTSIDE
     return search_members(f) || (@assume_calls ? search_outside(f) : nil) unless f.any? { |x| bh(x) == 'infer-intact' }
     @no_external = true
@@ -11516,7 +11646,7 @@ class SummaryInference
     begin
       @effects.with(name, candidate)
       # (The run that saw it is the check of it, unless the function calls itself.)
-      return form if names_symbol?(f.drop(4), name) && !run_with(f, name, candidate).errors.empty?
+      return form if names_itself?(f, name) && !run_with(f, name, candidate).errors.empty?
     rescue BorrowRefused, BadIR
       return form
     end
@@ -11660,6 +11790,8 @@ class SummaryInference
       return no_type(ret)
     end
     returned = []
+    @unset = {}
+    @stuck = false
     # The signature's sources (declared_sources) are sources of every candidate: each one the candidate lacks is added
     # at the first place in that argument the result fits.
     declared = bh(ret) == 'ptr' ? declared_sources(f) : nil
@@ -11681,7 +11813,7 @@ class SummaryInference
     # may return what the candidate says. This holds for offsets only: a run sees a pointer that an argument holds or owns only when its
     # candidate declares that source.
     refused = {}
-    recursive = aliases.length > 1 && names_symbol?(f.drop(4), name)
+    recursive = aliases.length > 1 && names_itself?(f, name)
     aliases.each do |a|
       offset = a && a[1].is_a?(Integer)
       next if offset && (refused[a[0]] || (!returned.empty? && !returned.include?(a[0, 2])))
@@ -12057,7 +12189,7 @@ class SummaryInference
   # body writes its object, so a caller lends no more than the body needs. The narrowed summary is checked again.
   def held_narrow(f, name, slots, form, checker)
     found, run = held_reached(f, name, slots, form, checker)
-    return [found, run] unless found && f.any? { |x| bh(x) == 'infer-intact' } && (!@layouts.interior.empty? || names_symbol?(f.drop(4), name))
+    return [found, run] unless found && f.any? { |x| bh(x) == 'infer-intact' } && (!@layouts.interior.empty? || names_itself?(f, name))
     # A Rust function that calls itself: the call wrote what the candidate said it does. Tried again with reads. So is one that
     # writes a member's object, which may be the inside of a cell (`h.c.borrow_mut()`): for the caller that is a read, as it
     # is for a cell that is an argument itself (interior_write?).
@@ -12071,6 +12203,12 @@ class SummaryInference
       return [found, run]
     end
     again.errors.empty? ? [candidate, again] : [found, run]
+  end
+
+  # Whether the function F, NAME, names itself. The answer for the last one is kept: a search asks for each candidate.
+  def names_itself?(f, name)
+    @names_itself = [f, names_symbol?(f.drop(4), name)] unless @names_itself && @names_itself[0].equal?(f)
+    @names_itself[1]
   end
 
   # Whether NAME is one of the function symbols in X.
@@ -12141,7 +12279,7 @@ class SummaryInference
 
   # Whether a call of a run that asked for the contracts of LOG may be of the function NAME itself.
   def asks_itself?(log, name)
-    names_symbol?(@functions[name].drop(4), name) || log.any? { |callee, _| VIRTUAL_CALLS.key?(callee) && VIRTUAL_CALLS[callee].include?(name) }
+    names_itself?(@functions[name], name) || log.any? { |callee, _| VIRTUAL_CALLS.key?(callee) && VIRTUAL_CALLS[callee].include?(name) }
   end
 
   def note_clean(checker, effects)
@@ -12159,7 +12297,12 @@ class SummaryInference
   # no other is tried, and @unsummarized names that callee.
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
     @returns_external = false
-    return nil if @hopeless
+    return nil if @hopeless || @stuck
+    unless intos.empty? || @unset.empty?
+      # A run found that the body puts no pointer there, so none of the sources is what it puts there.
+      intos = intos.reject { |k, o, _j, _src| @unset[into_place(slots, k, o)] }
+      return nil if intos.empty?
+    end
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i| # without ['external'] below, see search
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
       if ty == 'void' && desc
@@ -12213,6 +12356,10 @@ class SummaryInference
     choices = choices.map { |c| c.reject { |m| m[0] == 'external' } } if @no_external
     return nil if choices.any?(&:empty?)
     index = Array.new(slots.length, 0)
+    # An argument that a run found passed on as external memory is that whatever the candidate says of the others.
+    @passed_on.each_key do |i|
+      index[i] = choices[i].index(['external']) || (return nil)
+    end
     open = false
     # The success conditions to try when an init argument is not written on every path ("Out-parameters written on
     # success"): a bool or integer result is a success value where it is nonzero (or, for an integer, zero), and the init
@@ -12327,12 +12474,16 @@ class SummaryInference
         @whys << e.message if @whys.length < 200
         @last_refusal = e.message if e.is_a?(BorrowRefused) && !(@no_external && @last_refusal && @last_refusal.include?('provenance'))
         i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (@holding.include?(k) || !@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
+        # A callee that takes external memory only is given something else. What the candidates say is returned or stored does not make
+        # that external: with a source named, the pointer is one into that source. Only another set of outside arguments does.
+        @stuck = true if i.nil? && !@no_external && (e.message == NOT_EXTERNAL || e.message == HOLDS_NOT_EXTERNAL)
         return nil unless i
         index[i] += 1
         next
       end
       @only_refused = false
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
+      checker.unset.each { |place| @unset[place] = true } unless @no_external
       # Whatever source the candidate names, the body returns external memory only.
       return nil if (@returns_external = sources.is_a?(Array) && !@no_external && @assume_calls && checker.ret_external && !checker.ret_source)
       if verified?(checker)
@@ -12389,7 +12540,9 @@ class SummaryInference
         @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
         return no_mode(e) unless i
         blamed << i unless blamed.include?(i)
-        external << i if kind == 'external-argument'
+        next unless kind == 'external-argument'
+        external << i
+        @passed_on[i] = true unless @no_external
       end
       return nil if blamed.empty? # no mode to change: the same candidate would be tried again
       # An argument passed on as external memory can only be external: no other choice removes that diagnostic. Its

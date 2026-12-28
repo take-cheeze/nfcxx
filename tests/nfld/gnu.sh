@@ -50,7 +50,7 @@ done
 
 # what a shared library needs and nothing has
 gcc "${nfld[@]}" -shared -o liblazy.so lazylib.o
-refuses "undefined symbol absent, used in ./liblazy.so" lazyuse.o -L. -llazy -lc -e main -L/usr/lib/x86_64-linux-gnu
+refuses "undefined symbol absent, used in ./liblazy.so" lazyuse.o -L. -llazy -lc -e main -L"$libs"
 echo 'int absent(int x) { return x; }' > has.c; gcc -shared -fPIC -Wl,-soname,libhas.so -o libhas.so has.c
 gcc "${nfld[@]}" -shared -o libneeds.so lazylib.o -L. -lhas
 gcc "${nfld[@]}" -no-pie -o new lazyuse.o libneeds.so -Wl,-rpath-link,. && ok || bad "-rpath-link"
@@ -111,13 +111,13 @@ cat > trel.s <<'END'
 .text
 .globl get
 .type get, @function
-get: movabs $value, %rax
- mov (%rax), %eax
- ret
+get: GET
 .section .note.GNU-stack,"",@progbits
 END
 echo 'int value = 42;' > tval.c; echo '#include <stdio.h>
 int get(void); int main(void) { printf("%d\n", get()); }' > tuse.c
+case $arch in aarch64) get='ldr x0, =value; ldr w0, [x0]; ret' ;; *) get='movabs $value, %rax; mov (%rax), %eax; ret' ;; esac
+sed -i "s/GET/$get/; s/@function/%function/" trel.s
 gcc -fPIC -c trel.s tval.c tuse.c
 gcc "${nfld[@]}" -shared -o libt.so trel.o tval.o 2> err; says "DT_TEXTREL: a warning" "1" grep -c 'warning: trel.o(.text): .*DT_TEXTREL' err
 gcc "${nfld[@]}" -shared -Wl,-z,notext -o libt.so trel.o tval.o 2> err; says "-z notext: none" "" cat err
@@ -137,10 +137,56 @@ gcc "${or[@]}" -no-pie -o new tuse.o trel.o tval.o && says "nfld-or-ld: nfld's" 
 gcc "${or[@]}" -o new tuse.o 2> err; says "nfld-or-ld: an error is one" "1 nfld: undefined symbol get, used in tuse.o(.text)" sh -c 'echo "$(grep -c "undefined symbol get" err) $(grep nfld: err)"'
 says "nfld-or-ld: an error has no other linker" "" cat log
 gcc -O2 -flto -c tval.c tuse.c && gcc "${or[@]}" -flto -O2 -no-pie -o new tuse.o tval.o trel.o && says "nfld-or-ld -flto" "42" ./new || bad "nfld-or-ld -flto: the link"
-says "nfld-or-ld -flto: the reason" "1" sh -c 'grep -c "link-time optimization" log | sed "s/[1-9][0-9]*/1/"'
-gcc -c tval.c tuse.c; echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
-gcc "${or[@]}" -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -T" "42" ./new || bad "nfld-or-ld -T: the link"
-says "nfld-or-ld -T: the reason" "nfld: -T: not supported yet" cat log
+says "nfld-or-ld -flto: no other linker" "" cat log
+
+# link-time optimization: the program does what the one of GNU ld does, whatever is optimized and wherever it is
+mkdir lto; cd lto || exit 1
+cat > a.cpp <<'END'
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <vector>
+inline int counted(int x) { static int n = 0; return n += x; }
+int f(int); int g(int); extern int table[4]; __attribute__((weak)) int maybe();
+int w(int x) { return x + 1; }
+int main() {
+  std::map<int, std::vector<int>> m; m[f(2)].push_back(g(3));
+  try { m.at(77); } catch (const std::out_of_range &) { std::cout << "caught "; }
+  std::cout << m.begin()->first << " " << m.begin()->second[0] << " " << counted(1) << " " << table[2] << " " << (maybe ? 1 : 0) << "\n";
+}
+END
+cat > b.cpp <<'END'
+inline int counted(int x) { static int n = 0; return n += x; }
+int plain(int); int table[4] = {1, 2, 3, 4}; __attribute__((weak)) int w(int x) { return x + 50; }
+int f(int x) { return plain(x) + counted(1); } int g(int x) { return w(x) * 2; }
+END
+cat > c.cpp <<'END'
+inline int counted(int x) { static int n = 0; return n += x; }
+int used_by_plain(int); int plain(int x) { return used_by_plain(x) + counted(1); }
+END
+echo 'int used_by_plain(int x) { return x * 10; } int never(int x) { return x; }' > d.cpp
+printf '#include <cstdio>\nstruct S { S() { puts("constructed"); } } s; int only_trees_ask() { return 3; }\n' > e.cpp
+echo 'int only_trees_ask(); static int unused() { return only_trees_ask(); } int (*volatile fp)(); int other() { if (0) fp = unused; return 0; }' > g.cpp
+g++ -flto -O2 -fPIC -c a.cpp b.cpp d.cpp g.cpp; g++ -O2 -fPIC -c c.cpp e.cpp; g++ -flto -ffat-lto-objects -O2 -fPIC -c -o fat.o b.cpp; gcc-ar rcs libx.a b.o c.o d.o e.o
+for mode in "" "-no-pie" "-static" "-g -flto=2" "-Wl,--gc-sections"; do
+  for how in "a.o b.o c.o d.o" "c.o a.o -L. -lx" "a.o -Wl,--whole-archive libx.a -Wl,--no-whole-archive g.o" "a.o g.o libx.a" "a.o fat.o c.o d.o"; do
+    g++ -flto -O2 $mode -o ref $how && ./ref > ref.out; rm -f new
+    g++ "${nfld[@]}" -flto -O2 $mode -o new $how && says "-flto $mode $how" "$(cat ref.out)" ./new || bad "-flto $mode $how: the link"
+  done
+done
+says "-flto: what is not used is gone" "0" sh -c "nm new | grep -c never"
+g++ "${nfld[@]}" -flto -O2 -shared -o libs.so b.o c.o d.o && g++ "${nfld[@]}" -flto -O2 -o new a.o -L. -ls -Wl,-rpath,. && says "-flto: a library" "caught 23 8 3 3 0" ./new
+echo '{ global: _Z1fi; local: *; };' > v.map
+g++ "${nfld[@]}" -flto -O2 -shared -Wl,--version-script=v.map -o libv.so b.o c.o d.o; says "-flto: a version script" "_Z1fi" sh -c "nm -D --defined-only libv.so | cut -d' ' -f3"
+says "-flto: nothing is left over" "" sh -c 'ls | grep "ltrans\|\.res\|args\|objects"'
+g++ "${nfld[@]}" -flto -O2 -o e a.o b.o d.o 2> err; says "-flto: an undefined name" "1" sh -c 'grep "undefined symbol _Z5plaini" err | wc -l | tr -d " "'
+cd ..
+echo 'SECTIONS { .mine : { *(.mine) } } INSERT AFTER .data;' > ins.ld; : > log
+gcc "${or[@]}" -flto -O2 -no-pie -Wl,-T,ins.ld -o new tuse.o tval.o trel.o && says "nfld-or-ld -flto -T" "42" ./new || bad "nfld-or-ld -flto -T: the link"
+says "nfld-or-ld -flto -T: the reason" "nfld: -T with link-time optimization" cat log
+gcc -c tval.c tuse.c; : > log
+gcc "${or[@]}" -no-pie -Wl,--emit-relocs -o new tuse.o tval.o trel.o && says "nfld-or-ld --emit-relocs" "42" ./new || bad "nfld-or-ld --emit-relocs: the link"
+says "nfld-or-ld --emit-relocs: the reason" "nfld: --emit-relocs: not supported yet" cat log
 says "nfld-or-ld --version" "1" sh -c "'$repo/scripts/nfld-or-ld/ld' --version | grep -c '^GNU ld'"
 PATH=$repo/scripts/nfld-or-ld:$PATH "$repo/scripts/nfld-or-ld/ld" --version > out 2>&1 && ok || bad "nfld-or-ld first in PATH: $(head -1 out)"
 unset NFLD_FALLBACK_LOG

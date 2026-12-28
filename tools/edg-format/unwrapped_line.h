@@ -9,6 +9,11 @@
 
 namespace edgfmt {
 
+/* What the trailing `{` of a line opens (None: the line doesn't open a block). */
+enum class OpenKind { None, Function, Lambda, Record, Enum, Control, Block };
+/* Control header whose unbraced body is on the following line(s). */
+enum class BodyKind { None, If, ElseIf, Else, Loop, Other };
+
 struct UnwrappedLine {
   int level = 0;                 /* logical indent level */
   int pp_level = 0;              /* preprocessor #if nesting depth */
@@ -24,6 +29,9 @@ struct UnwrappedLine {
   bool is_case_or_default = false;
   bool is_label = false;
   bool is_initializer_item = false;
+  bool in_record = false;        /* directly inside a class/struct/union body */
+  OpenKind opens = OpenKind::None;
+  BodyKind body = BodyKind::None;
   std::string verbatim_text;     /* populated when is_verbatim == true */
   std::vector<FormatToken> tokens;
 };

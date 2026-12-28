@@ -4161,12 +4161,13 @@ end
 
     def float_type?(t) = Qbe.float?(t)
 
-    # The type of an operand: a literal's own type, or the type of a register or an expression.
+    # The type of an operand, without its qualifiers (a parameter may be a `const float`): a literal's own type, or the type of a
+    # register or an expression.
     def source_type(x)
-      return x[1] if x.is_a?(Array) && head(x) == "const"
-      return switch_operand_type(x) if expression?(x) || x.is_a?(Array)
+      return unqual(x[1]) if x.is_a?(Array) && head(x) == "const"
+      return unqual(switch_operand_type(x)) if expression?(x) || x.is_a?(Array)
 
-      @types.fetch(x) { raise QbeUnsupported, "untyped operand #{sx(x)}" }
+      unqual(@types.fetch(x) { raise QbeUnsupported, "untyped operand #{sx(x)}" })
     end
 
     # An integer to a float: the IEEE conversion of the integer, rounded once to the target (as the interpreter's
@@ -4194,7 +4195,7 @@ end
 
     # A float to a float of another precision: a rounding to single (truncd) or an exact widening (exts).
     def float_conv_lines(dst, t, x)
-      src = unqual(source_type(x))
+      src = source_type(x)
       t = unqual(t)
       raise QbeUnsupported, "float conversion of an integer" unless float_type?(src) || Qbe.f16?(src)
 

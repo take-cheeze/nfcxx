@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# nfld as the linker of a compiler driver, and the system's linker for what nfld does not do (its exit status 3: linker scripts,
-# link-time optimization, other machines, ...): gcc -B scripts/nfld-or-ld ..., which is what NFCXX_LD=nfld gives gcc.
+# nfld as the linker of a compiler driver, and the system's linker for what nfld does not do (its exit status 3: --emit-relocs,
+# clang's link-time optimization, other machines, ...; on macOS Apple's ld): gcc -B scripts/nfld-or-ld ..., which is what NFCXX_LD=nfld gives gcc.
 # NFLD_FALLBACK_LOG=FILE: a line is added to FILE for each link that the system's linker made, with nfld's reason.
 here=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 case " $* " in
-  *" -flto"* | *" --version "* | *" -v "* | *" -V "* | *" --help "*) reason="$*" ;;
+  *" --version "* | *" -v "* | *" -V "* | *" --help "*) reason="$*" ;;
   *)
     { reason=$("$here/../nfld-bin/ld" "$@" 2>&1 >&3 3>&-); } 3>&1
     status=$?

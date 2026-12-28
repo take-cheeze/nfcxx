@@ -2,6 +2,8 @@
 #define EDG_TIDY_DIAGNOSTIC_H
 
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -51,6 +53,25 @@ inline bool glob_match(std::string_view pat, std::string_view str) {
 struct NolintRule {
   bool all = false;
   std::vector<std::string> checks;
+
+  bool matches(const std::string &check) const {
+    if (all) return true;
+    for (const auto &pat : checks) {
+      if (glob_match(pat, check)) return true;
+    }
+    return false;
+  }
+};
+
+/* A BEGIN..END block of suppressions, both lines included. */
+struct NolintBlock {
+  uint32_t begin = 0, end = 0;
+  NolintRule rule;
+};
+
+struct NolintError {
+  uint32_t line = 0, col = 0;
+  std::string message;
 };
 
 class SourceBuffer {
@@ -59,6 +80,8 @@ class SourceBuffer {
   std::string text;
   std::vector<size_t> line_offsets; /* 0-indexed: line_offsets[line-1] */
   std::unordered_map<uint32_t, std::vector<NolintRule>> nolints;
+  std::vector<NolintBlock> nolint_blocks;
+  std::vector<NolintError> nolint_errors; /* unmatched BEGIN / END directives */
 
   bool load(const std::string &file_path) {
     path = file_path;
@@ -109,122 +132,86 @@ class SourceBuffer {
 
   bool is_suppressed(uint32_t line, const std::string &check) const {
     auto it = nolints.find(line);
-    if (it == nolints.end()) return false;
-    for (const auto &rule : it->second) {
-      if (rule.all) return true;
-      for (const auto &pat : rule.checks) {
-        if (pat == "*" || glob_match(pat, check)) return true;
+    if (it != nolints.end()) {
+      for (const auto &rule : it->second) {
+        if (rule.matches(check)) return true;
       }
+    }
+    for (const auto &block : nolint_blocks) {
+      if (line >= block.begin && line <= block.end && block.rule.matches(check)) return true;
     }
     return false;
   }
 
  private:
-  static std::string trim_sv(std::string_view sv) {
-    size_t a = 0, b = sv.size();
-    while (a < b && (sv[a] == ' ' || sv[a] == '\t' || sv[a] == '\r' || sv[a] == '\n')) ++a;
-    while (b > a && (sv[b - 1] == ' ' || sv[b - 1] == '\t' || sv[b - 1] == '\r' || sv[b - 1] == '\n')) --b;
-    return std::string(sv.substr(a, b - a));
-  }
-
-  void parse_nolint_comment(std::string_view comment, uint32_t end_line) {
-    size_t pos = 0;
-    while ((pos = comment.find("NOLINT", pos)) != std::string_view::npos) {
-      /* Ensure word boundary before NOLINT */
-      if (pos > 0 && (std::isalnum(static_cast<unsigned char>(comment[pos - 1])) ||
-                      comment[pos - 1] == '_')) {
-        pos += 6;
-        continue;
-      }
-      size_t after = pos + 6;
-      uint32_t target_line = end_line;
-      if (comment.substr(after, 8) == "NEXTLINE") {
-        target_line = end_line + 1;
-        after += 8;
-      } else if (after < comment.size() &&
-                 (std::isalnum(static_cast<unsigned char>(comment[after])) ||
-                  comment[after] == '_')) {
-        /* e.g. NOLINTBEGIN or unrelated identifier */
-        pos = after;
-        continue;
-      }
-
-      /* Skip optional spaces before '(' */
-      size_t p = after;
-      while (p < comment.size() && (comment[p] == ' ' || comment[p] == '\t')) ++p;
-
-      NolintRule rule;
-      if (p < comment.size() && comment[p] == '(') {
-        size_t close = comment.find(')', p + 1);
-        if (close != std::string_view::npos) {
-          std::string_view inner = comment.substr(p + 1, close - (p + 1));
-          size_t cur = 0;
-          while (cur <= inner.size()) {
-            size_t comma = inner.find(',', cur);
-            std::string_view item =
-                (comma == std::string_view::npos) ? inner.substr(cur) : inner.substr(cur, comma - cur);
-            std::string trimmed = trim_sv(item);
-            if (!trimmed.empty()) {
-              if (trimmed == "*") rule.all = true;
-              else rule.checks.push_back(trimmed);
-            }
-            if (comma == std::string_view::npos) break;
-            cur = comma + 1;
-          }
-          pos = close + 1;
-        } else {
-          rule.all = true;
-          pos = after;
-        }
-      } else {
-        rule.all = true;
-        pos = after;
-      }
-      nolints[target_line].push_back(std::move(rule));
+  /* The check list of a directive; negative globs are ignored, as clang-tidy does. */
+  static NolintRule parse_nolint_list(std::string_view inner) {
+    NolintRule rule;
+    size_t cur = 0;
+    while (cur <= inner.size()) {
+      size_t comma = inner.find(',', cur);
+      if (comma == std::string_view::npos) comma = inner.size();
+      size_t a = cur, b = comma;
+      while (a < b && (inner[a] == ' ' || inner[a] == '\t' || inner[a] == '\r')) ++a;
+      while (b > a && (inner[b - 1] == ' ' || inner[b - 1] == '\t' || inner[b - 1] == '\r')) --b;
+      if (b > a && inner[a] != '-') rule.checks.emplace_back(inner.substr(a, b - a));
+      cur = comma + 1;
     }
+    return rule;
   }
 
+  /* clang-tidy takes NOLINT anywhere in a line, in a comment or not. */
   void scan_nolints() {
     nolints.clear();
+    nolint_blocks.clear();
+    nolint_errors.clear();
+    struct Open {
+      std::string key;
+      uint32_t line, col;
+      NolintRule rule;
+    };
+    std::vector<Open> open;
     uint32_t line = 1;
-    const size_t n = text.size();
-    for (size_t i = 0; i < n; ) {
-      char c = text[i];
-      if (c == '\n') {
-        ++line;
-        ++i;
-      } else if (c == '"' || c == '\'') {
-        /* Skip normal string/char literals */
-        char q = c;
-        ++i;
-        while (i < n && text[i] != q) {
-          if (text[i] == '\\' && i + 1 < n) {
-            if (text[i + 1] == '\n') ++line;
-            i += 2;
-          } else {
-            if (text[i] == '\n') ++line;
-            ++i;
-          }
+    for (size_t pos = text.find("NOLINT"); pos != std::string::npos;
+         pos = text.find("NOLINT", pos + 6)) {
+      while (line < line_offsets.size() && line_offsets[line] <= pos) ++line;
+      size_t p = pos + 6;
+      while (p < text.size() && std::isalpha(static_cast<unsigned char>(text[p]))) ++p;
+      const std::string_view word(text.data() + pos + 6, p - pos - 6);
+      if (!(word.empty() || word == "NEXTLINE" || word == "BEGIN" || word == "END")) continue;
+      NolintRule rule;
+      rule.all = true;
+      std::string key; /* BEGIN and END pair up by the list as written */
+      if (p < text.size() && text[p] == '(') {
+        size_t close = text.find_first_of(")\n", p + 1);
+        if (close != std::string::npos && text[close] == ')') {
+          const std::string_view inner(text.data() + p + 1, close - p - 1);
+          rule = parse_nolint_list(inner);
+          key = "(" + std::string(inner) + ")";
         }
-        if (i < n) ++i;
-      } else if (c == '/' && i + 1 < n && text[i + 1] == '/') {
-        size_t start = i + 2;
-        i += 2;
-        while (i < n && text[i] != '\n') ++i;
-        parse_nolint_comment(std::string_view(text.data() + start, i - start), line);
-      } else if (c == '/' && i + 1 < n && text[i + 1] == '*') {
-        size_t start = i + 2;
-        i += 2;
-        while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/')) {
-          if (text[i] == '\n') ++line;
-          ++i;
-        }
-        size_t end = i;
-        if (i + 1 < n) i += 2;
-        parse_nolint_comment(std::string_view(text.data() + start, end - start), line);
-      } else {
-        ++i;
       }
+      const uint32_t col = static_cast<uint32_t>(pos - line_offsets[line - 1] + 1);
+      if (word.empty()) {
+        nolints[line].push_back(std::move(rule));
+      } else if (word == "NEXTLINE") {
+        nolints[line + 1].push_back(std::move(rule));
+      } else if (word == "BEGIN") {
+        open.push_back({key, line, col, std::move(rule)});
+      } else {
+        size_t i = open.size();
+        while (i > 0 && open[i - 1].key != key) --i;
+        if (i == 0) {
+          nolint_errors.push_back(
+              {line, col, "unmatched 'NOLINT" "END' comment without a previous 'NOLINT" "BEGIN' comment"});
+        } else {
+          nolint_blocks.push_back({open[i - 1].line, line, open[i - 1].rule});
+          open.erase(open.begin() + static_cast<std::ptrdiff_t>(i - 1));
+        }
+      }
+    }
+    for (const auto &o : open) {
+      nolint_errors.push_back(
+          {o.line, o.col, "unmatched 'NOLINT" "BEGIN' comment without a subsequent 'NOLINT" "END' comment"});
     }
   }
 };

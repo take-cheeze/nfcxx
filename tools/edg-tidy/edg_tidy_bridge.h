@@ -124,7 +124,9 @@ typedef enum {
   EDG_SEM_THROW_VAL_CATCH_REF = 44,
   EDG_SEM_DEFAULT_ARGS_VIRTUAL = 45,
   EDG_SEM_SWAPPABLE_PARAMS = 46,
-  EDG_SEM_USE_NODISCARD = 47
+  EDG_SEM_USE_NODISCARD = 47,
+  EDG_SEM_CONST_OR_REF_MEMBER = 48,
+  EDG_SEM_PLAIN = 49          /* wave 6: identified by name alone */
 } EdgSemanticCheckKind;
 
 typedef struct {
@@ -150,6 +152,14 @@ int edg_tidy_analyze_file(int argc, char **argv,
                           EdgSemanticDiag **out_diags, size_t *out_count);
 
 void edg_tidy_free_diags(EdgSemanticDiag *diags, size_t count);
+
+/* CheckOptions, for checks in the EDG tree (defined in config.cc). The string
+   form returns NULL when the option is not set. */
+const char *edg_tidy_option(const char *check, const char *name);
+long long edg_tidy_option_int(const char *check, const char *name, long long def);
+int edg_tidy_option_bool(const char *check, const char *name, int def);
+/* Regex search, for option values (the EDG tree is built without exceptions). */
+int edg_tidy_regex_found(const char *pattern, const char *text);
 
 #ifdef __cplusplus
 }

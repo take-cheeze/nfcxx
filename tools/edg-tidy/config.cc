@@ -1,16 +1,26 @@
 #include "config.h"
+#include "ext.h"
 #include "diagnostic.h"
+#include "edg_tidy_bridge.h"
+#include "yaml.h"
 
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <regex>
 #include <sstream>
 #include <sys/stat.h>
 
 namespace edgtidy {
 
-const std::vector<CheckInfo> &all_checks() {
+std::vector<Extension> &extensions() {
+  static std::vector<Extension> kExtensions;
+  return kExtensions;
+}
+
+static const std::vector<CheckInfo> &builtin_checks() {
   static const std::vector<CheckInfo> kChecks = {
       /* Tier 1 (fast, no headers needed) — 55 checks */
       {"readability-braces-around-statements", 1, true, nullptr},
@@ -239,14 +249,162 @@ const std::vector<CheckInfo> &all_checks() {
       {"hicpp-new-delete-operators", 1, false, "misc-new-delete-overloads"},
       {"hicpp-undelegated-constructor", 2, false, "bugprone-undelegated-constructor"},
       {"cert-oop54-cpp", 1, false, "bugprone-unhandled-self-assignment"},
-      {"cert-dcl50-cpp", 1, false, "cppcoreguidelines-pro-type-vararg"},
+      {"cert-dcl50-cpp", 1, false, "modernize-avoid-variadic-functions"},
       {"cert-dcl59-cpp", 1, false, "google-build-namespaces"},
       {"cert-sig30-c", 1, false, "bugprone-signal-handler"},
       {"cppcoreguidelines-noexcept-move-operations", 2, false, "performance-noexcept-move-constructor"},
       {"cppcoreguidelines-noexcept-destructor", 2, false, "performance-noexcept-destructor"},
       {"cppcoreguidelines-noexcept-swap", 2, false, "performance-noexcept-swap"},
+      /* Wave 5 */
+      {"readability-avoid-nested-conditional-operator", 1, false, nullptr},
+      {"readability-avoid-unconditional-preprocessor-if", 1, false, nullptr},
+      {"readability-avoid-return-with-void-value", 1, false, nullptr},
+      {"readability-misplaced-array-index", 1, false, nullptr},
+      {"readability-simplify-subscript-expr", 1, false, nullptr},
+      {"readability-uniqueptr-delete-release", 1, false, nullptr},
+      {"misc-unused-alias-decls", 1, false, nullptr},
+      {"misc-non-copyable-objects", 1, false, nullptr},
+      {"misc-misleading-bidirectional", 1, false, nullptr},
+      {"bugprone-suspicious-realloc-usage", 1, false, nullptr},
+      {"bugprone-string-literal-with-embedded-nul", 1, false, nullptr},
+      {"bugprone-unique-ptr-array-mismatch", 1, false, nullptr},
+      {"bugprone-shared-ptr-array-mismatch", 1, false, nullptr},
+      {"bugprone-misplaced-operator-in-strlen-in-alloc", 1, false, nullptr},
+      {"bugprone-misplaced-pointer-arithmetic-in-alloc", 1, false, nullptr},
+      {"bugprone-unsafe-functions", 1, false, nullptr},
+      {"cert-err52-cpp", 1, false, nullptr},
+      {"cert-dcl58-cpp", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-capturing-lambda-coroutines", 1, false, nullptr},
+      {"google-readability-namespace-comments", 1, true, nullptr},
+      {"google-readability-avoid-underscore-in-googletest-name", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-const-or-ref-data-members", 2, false, nullptr},
+      {"cert-err09-cpp", 2, false, "misc-throw-by-value-catch-by-reference"},
+      {"cert-err61-cpp", 2, false, "misc-throw-by-value-catch-by-reference"},
+      {"cert-dcl54-cpp", 1, false, "misc-new-delete-overloads"},
+      {"cert-msc30-c", 1, false, "cert-msc50-cpp"},
+      {"cert-msc32-c", 1, false, "cert-msc51-cpp"},
+      {"cert-msc54-cpp", 1, false, "bugprone-signal-handler"},
+      {"cert-exp42-c", 1, false, "bugprone-suspicious-memory-comparison"},
+      {"cert-flp37-c", 1, false, "bugprone-suspicious-memory-comparison"},
+      {"cert-msc24-c", 1, false, "bugprone-unsafe-functions"},
+      {"cert-msc33-c", 1, false, "bugprone-unsafe-functions"},
+      {"cert-fio38-c", 1, false, "misc-non-copyable-objects"},
+      {"cppcoreguidelines-c-copy-assignment-signature", 2, false, "misc-unconventional-assign-operator"},
+      {"cppcoreguidelines-macro-to-enum", 1, false, "modernize-macro-to-enum"},
+      {"cppcoreguidelines-non-private-member-variables-in-classes", 2, false, "misc-non-private-member-variables-in-classes"},
+      /* Wave 6 */
+      {"portability-std-allocator-const", 1, false, nullptr},
+      {"concurrency-mt-unsafe", 1, false, nullptr},
+      {"concurrency-thread-canceltype-asynchronous", 1, false, nullptr},
+      {"readability-static-definition-in-anonymous-namespace", 1, false, nullptr},
+      {"bugprone-parent-virtual-call", 2, false, nullptr},
+      {"cppcoreguidelines-pro-type-union-access", 2, false, nullptr},
+      {"cppcoreguidelines-pro-bounds-pointer-arithmetic", 2, false, nullptr},
+      {"cppcoreguidelines-pro-bounds-array-to-pointer-decay", 2, false, nullptr},
+      {"cppcoreguidelines-pro-bounds-constant-array-index", 2, false, nullptr},
+      {"hicpp-signed-bitwise", 2, false, nullptr},
+      {"hicpp-exception-baseclass", 2, false, nullptr},
+      {"cppcoreguidelines-pro-type-static-cast-downcast", 2, false, nullptr},
+      {"performance-move-constructor-init", 2, false, nullptr},
+      {"cppcoreguidelines-pro-type-member-init", 2, false, nullptr},
+      {"modernize-use-default-member-init", 2, false, nullptr},
+      {"readability-redundant-member-init", 2, false, nullptr},
+      {"cert-pos47-c", 1, false, "concurrency-thread-canceltype-asynchronous"},
+      {"hicpp-no-array-decay", 2, false, "cppcoreguidelines-pro-bounds-array-to-pointer-decay"},
+      {"cert-oop11-cpp", 2, false, "performance-move-constructor-init"},
+      {"hicpp-member-init", 2, false, "cppcoreguidelines-pro-type-member-init"},
+      {"cppcoreguidelines-use-default-member-init", 2, false, "modernize-use-default-member-init"},
+      {"llvm-qualified-auto", 1, false, "readability-qualified-auto"},
+      /* Wave 7: names new or renamed in clang-tidy 23 */
+      {"misc-predictable-rand", 1, false, "cert-msc50-cpp"},
+      {"bugprone-random-generator-seed", 1, false, "cert-msc51-cpp"},
+      {"bugprone-command-processor", 1, false, "cert-env33-c"},
+      {"bugprone-float-loop-counter", 1, false, "cert-flp30-c"},
+      {"bugprone-std-namespace-modification", 1, false, "cert-dcl58-cpp"},
+      {"modernize-avoid-setjmp-longjmp", 1, false, "cert-err52-cpp"},
+      {"bugprone-signed-bitwise", 2, false, "hicpp-signed-bitwise"},
+      {"bugprone-std-exception-baseclass", 2, false, "hicpp-exception-baseclass"},
+      {"misc-explicit-constructor", 2, false, "google-explicit-constructor"},
+      {"cppcoreguidelines-explicit-constructor", 2, false, "google-explicit-constructor"},
+      {"modernize-avoid-c-style-cast", 1, false, "google-readability-casting"},
+      {"bugprone-assignment-in-selection-statement", 1, false, "bugprone-assignment-in-if-condition"},
+      {"cert-exp45-c", 1, false, "bugprone-assignment-in-if-condition"},
+      {"cert-arr39-c", 1, false, "bugprone-sizeof-expression"},
+      {"performance-prefer-single-char-overloads", 1, false, "performance-faster-string-find"},
+      {"cert-int09-c", 1, false, "readability-enum-initial-value"},
+      {"portability-avoid-pragma-once", 1, false, nullptr},
+      {"portability-no-assembler", 1, false, nullptr},
+      {"modernize-avoid-variadic-functions", 1, false, nullptr},
+      {"cppcoreguidelines-use-enum-class", 1, false, nullptr},
+      {"readability-enum-initial-value", 1, false, nullptr},
+      {"readability-trailing-comma", 1, false, nullptr},
+      {"readability-use-concise-preprocessor-directives", 1, false, nullptr},
+      {"readability-redundant-lambda-parameter-list", 1, false, nullptr},
+      {"google-runtime-float", 1, false, nullptr},
+      {"readability-redundant-parentheses", 1, false, nullptr},
+      {"readability-redundant-nested-if", 1, false, nullptr},
+      {"readability-inconsistent-ifelse-braces", 1, false, nullptr},
+      {"readability-redundant-declaration", 1, false, nullptr},
+      {"misc-misplaced-const", 1, false, nullptr},
+      {"readability-math-missing-parentheses", 2, false, nullptr},
+      {"misc-multiple-inheritance", 2, false, nullptr},
+      {"bugprone-derived-method-shadowing-base-method", 2, false, nullptr},
+      {"misc-override-with-different-visibility", 2, false, nullptr},
+      {"modernize-use-integer-sign-comparison", 2, false, nullptr},
+      {"bugprone-unused-raii", 2, false, nullptr},
+      {"readability-identifier-length", 2, false, nullptr},
+      {"modernize-use-trailing-return-type", 2, false, nullptr},
+      /* Wave 8 */
+      {"bugprone-sizeof-container", 1, false, nullptr},
+      {"android-cloexec-accept", 1, false, nullptr},
+      {"android-cloexec-accept4", 1, false, nullptr},
+      {"android-cloexec-creat", 1, false, nullptr},
+      {"android-cloexec-dup", 1, false, nullptr},
+      {"android-cloexec-epoll-create", 1, false, nullptr},
+      {"android-cloexec-epoll-create1", 1, false, nullptr},
+      {"android-cloexec-fopen", 1, false, nullptr},
+      {"android-cloexec-inotify-init", 1, false, nullptr},
+      {"android-cloexec-inotify-init1", 1, false, nullptr},
+      {"android-cloexec-memfd-create", 1, false, nullptr},
+      {"android-cloexec-open", 1, false, nullptr},
+      {"android-cloexec-pipe", 1, false, nullptr},
+      {"android-cloexec-pipe2", 1, false, nullptr},
+      {"android-cloexec-socket", 1, false, nullptr},
+      {"fuchsia-virtual-inheritance", 1, false, nullptr},
+      {"fuchsia-overloaded-operator", 1, false, nullptr},
+      {"fuchsia-default-arguments-declarations", 1, false, nullptr},
+      {"bugprone-use-after-move", 1, false, nullptr},
+      {"readability-trivial-switch", 1, false, nullptr},
+      {"readability-inconsistent-declaration-parameter-name", 1, false, nullptr},
+      {"readability-function-cognitive-complexity", 1, false, nullptr},
+      {"bugprone-incorrect-enable-if", 1, false, nullptr},
+      {"cppcoreguidelines-no-suspend-with-lock", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-reference-coroutine-parameters", 1, false, nullptr},
+      {"modernize-use-ranges", 1, false, nullptr},
+      {"performance-trivially-destructible", 1, false, nullptr},
+      {"misc-anonymous-namespace-in-header", 1, false, nullptr},
+      {"misc-misleading-identifier", 1, false, nullptr},
+      {"bugprone-copy-constructor-mutates-argument", 1, false, nullptr},
+      {"bugprone-non-zero-enum-to-bool-conversion", 2, false, nullptr},
+      {"bugprone-undefined-memory-manipulation", 2, false, nullptr},
+      {"fuchsia-statically-constructed-objects", 2, false, nullptr},
+      {"bugprone-throwing-static-initialization", 2, false, nullptr},
+      {"cert-err58-cpp", 2, false, "bugprone-throwing-static-initialization"},
+      {"cert-oop58-cpp", 1, false, "bugprone-copy-constructor-mutates-argument"},
+      {"hicpp-invalid-access-moved", 1, false, "bugprone-use-after-move"},
+      {"fuchsia-multiple-inheritance", 2, false, "misc-multiple-inheritance"},
+      {"llvm-namespace-comment", 1, false, "google-readability-namespace-comments"},
   };
   return kChecks;
+}
+
+const std::vector<CheckInfo> &all_checks() {
+  static const std::vector<CheckInfo> kAll = [] {
+    std::vector<CheckInfo> all = builtin_checks();
+    for (const Extension &e : extensions()) all.insert(all.end(), e.checks.begin(), e.checks.end());
+    return all;
+  }();
+  return kAll;
 }
 
 static std::string trim(const std::string &s) {
@@ -281,7 +439,58 @@ void CheckFilter::add_rules(const std::string &glob_list) {
   }
 }
 
+/* Style checks that would drown a run that names no checks. */
+static bool is_opt_in(const std::string &name) {
+  for (const Extension &e : extensions()) {
+    for (const char *n : e.opt_in) {
+      if (name == n) return true;
+    }
+  }
+  return name == "readability-identifier-length" || name == "modernize-use-trailing-return-type" ||
+         name == "modernize-use-ranges" || /* C++20 only */
+         name.compare(0, 8, "fuchsia-") == 0 || name.compare(0, 8, "android-") == 0;
+}
+
+static bool renames(const std::string &name) {
+  for (const Extension &e : extensions()) {
+    for (const char *n : e.renames) {
+      if (name == n) return true;
+    }
+  }
+  static const char *const kNames[] = {
+      "misc-predictable-rand", "bugprone-random-generator-seed", "bugprone-command-processor",
+      "bugprone-float-loop-counter", "bugprone-std-namespace-modification",
+      "modernize-avoid-setjmp-longjmp", "bugprone-signed-bitwise", "bugprone-std-exception-baseclass",
+      "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
+      "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
+      "performance-prefer-single-char-overloads", "cert-err58-cpp", "cert-oop58-cpp",
+      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment"};
+  for (const char *n : kNames) {
+    if (name == n) return true;
+  }
+  return false;
+}
+
+std::string CheckFilter::reported_name(const std::string &check) const {
+  auto named = [&](const std::string &name) {
+    bool state = false;
+    for (const auto &r : rules_) {
+      if (glob_match(r.pattern, name)) state = r.enable;
+    }
+    return state;
+  };
+  if (rules_.empty() || named(check)) return check;
+  for (const auto &ci : all_checks()) {
+    /* Only the clang-tidy 23 names; older aliases keep reporting the check's own name. */
+    if (ci.alias_of != nullptr && check == ci.alias_of && renames(ci.name) && named(ci.name)) {
+      return ci.name;
+    }
+  }
+  return check;
+}
+
 bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
+  if (is_opt_in(check_name)) default_state = false;
   auto eval_direct = [&](const std::string &name, bool def) {
     bool state = def;
     for (const auto &r : rules_) {
@@ -326,92 +535,231 @@ static std::string dirname_of(const std::string &p) {
   return p.substr(0, pos);
 }
 
-static std::string unquote_yaml(const std::string &s) {
-  std::string t = trim(s);
-  if (t.size() >= 2 && ((t.front() == '\'' && t.back() == '\'') ||
-                        (t.front() == '"' && t.back() == '"'))) {
-    return t.substr(1, t.size() - 2);
-  }
-  return t;
+static bool yaml_bool(const std::string &v) {
+  return v == "true" || v == "True" || v == "TRUE" || v == "yes" || v == "on" || v == "1";
 }
 
-static ClangTidyConfig parse_clang_tidy_yaml(const std::string &path) {
-  ClangTidyConfig cfg;
-  std::ifstream in(path);
-  if (!in) return cfg;
+static std::vector<std::string> yaml_strings(const yaml::Node &n) {
+  std::vector<std::string> out;
+  for (const auto &item : n.items) out.push_back(item.value);
+  return out;
+}
+
+/* A `Checks`-like value: a string or a list of globs. */
+static std::string yaml_globs(const yaml::Node &n) {
+  if (n.kind != yaml::Node::Seq) return trim(n.value);
+  std::string out;
+  for (const auto &item : n.items) out += (out.empty() ? "" : ",") + item.value;
+  return out;
+}
+
+bool parse_clang_tidy_config(const std::string &text, const std::string &source, bool strict,
+                             ClangTidyConfig &cfg, std::string &error) {
+  yaml::Node root;
+  if (!yaml::parse(text, root) || (root.kind != yaml::Node::Map && root.kind != yaml::Node::Null)) {
+    error = source + ": error: invalid configuration";
+    return false;
+  }
   cfg.found = true;
-
-  std::vector<std::string> lines;
-  std::string line;
-  while (std::getline(in, line)) {
-    lines.push_back(line);
-  }
-
-  for (size_t i = 0; i < lines.size(); ++i) {
-    std::string raw = lines[i];
-    /* Strip trailing comments when not quoted */
-    std::string t = trim(raw);
-    if (t.empty() || t[0] == '#' || t == "---" || t == "...") continue;
-    if (raw[0] == ' ' || raw[0] == '\t') continue; /* top-level keys only */
-
-    size_t colon = t.find(':');
-    if (colon == std::string::npos) continue;
-    std::string key = trim(t.substr(0, colon));
-    std::string val = trim(t.substr(colon + 1));
-
-    if (val == ">" || val == "|" || val == ">-" || val == "|-") {
-      std::string joined;
-      while (i + 1 < lines.size()) {
-        const std::string &nl = lines[i + 1];
-        if (!nl.empty() && (nl[0] == ' ' || nl[0] == '\t')) {
-          std::string nt = trim(nl);
-          if (!nt.empty() && nt[0] != '#') {
-            joined += nt;
-          }
-          ++i;
-        } else {
-          break;
-        }
-      }
-      val = joined;
-    } else {
-      /* Strip inline comment outside quotes */
-      bool in_s = false, in_d = false;
-      for (size_t k = 0; k < val.size(); ++k) {
-        if (val[k] == '\'' && !in_d) in_s = !in_s;
-        else if (val[k] == '"' && !in_s) in_d = !in_d;
-        else if (val[k] == '#' && !in_s && !in_d) {
-          val = trim(val.substr(0, k));
-          break;
-        }
-      }
-      val = unquote_yaml(val);
-    }
-
+  for (const auto &e : root.entries) {
+    const std::string &key = e.first;
+    const yaml::Node &v = e.second;
     if (key == "Checks") {
-      cfg.checks = val;
+      cfg.checks = yaml_globs(v);
+      cfg.check_sources.emplace_back(source, cfg.checks);
     } else if (key == "WarningsAsErrors") {
-      cfg.warnings_as_errors = val;
+      cfg.warnings_as_errors = yaml_globs(v);
     } else if (key == "HeaderFilterRegex") {
-      cfg.header_filter_regex = val;
+      cfg.header_filter = v.value;
+    } else if (key == "ExcludeHeaderFilterRegex") {
+      cfg.exclude_header_filter = v.value;
+    } else if (key == "FormatStyle") {
+      cfg.format_style = v.value;
+    } else if (key == "User") {
+      cfg.user = v.value;
+    } else if (key == "SystemHeaders") {
+      cfg.system_headers = yaml_bool(v.value);
+    } else if (key == "UseColor") {
+      cfg.use_color = yaml_bool(v.value);
+    } else if (key == "InheritParentConfig") {
+      cfg.inherit_parent = yaml_bool(v.value);
+    } else if (key == "ExtraArgs") {
+      cfg.extra_args = yaml_strings(v);
+    } else if (key == "ExtraArgsBefore") {
+      cfg.extra_args_before = yaml_strings(v);
+    } else if (key == "RemovedArgs") {
+      cfg.removed_args = yaml_strings(v);
+    } else if (key == "CheckOptions") {
+      if (v.kind == yaml::Node::Seq) { /* the old `- key: k` / `value: v` form */
+        for (const auto &item : v.items) {
+          const yaml::Node *k = item.get("key"), *val = item.get("value");
+          if (k != nullptr && val != nullptr) cfg.options[k->value] = val->value;
+        }
+      } else {
+        for (const auto &o : v.entries) cfg.options[o.first] = o.second.value;
+      }
+    } else if (key != "HeaderFileExtensions" && key != "ImplementationFileExtensions" &&
+               key != "AnalyzeTemporaryDtors" && key != "CustomChecks") {
+      if (strict) {
+        error = source + ": error: unknown key '" + key + "'";
+        return false;
+      }
+      error += source + ": warning: unknown key '" + key + "'\n";
     }
   }
-  return cfg;
+  return true;
+}
+
+/* `over` on top of `base`: globs are appended, everything else set in `over` wins. */
+static ClangTidyConfig merge_config(ClangTidyConfig base, const ClangTidyConfig &over) {
+  auto append = [](std::string &a, const std::string &b) {
+    if (!b.empty()) a += (a.empty() ? "" : ",") + b;
+  };
+  auto extend = [](std::vector<std::string> &a, const std::vector<std::string> &b) {
+    a.insert(a.end(), b.begin(), b.end());
+  };
+  auto take = [](auto &a, const auto &b) {
+    if (b) a = b;
+  };
+  append(base.checks, over.checks);
+  append(base.warnings_as_errors, over.warnings_as_errors);
+  take(base.header_filter, over.header_filter);
+  take(base.exclude_header_filter, over.exclude_header_filter);
+  take(base.format_style, over.format_style);
+  take(base.user, over.user);
+  take(base.system_headers, over.system_headers);
+  take(base.use_color, over.use_color);
+  extend(base.extra_args, over.extra_args);
+  extend(base.extra_args_before, over.extra_args_before);
+  extend(base.removed_args, over.removed_args);
+  for (const auto &o : over.options) base.options[o.first] = o.second;
+  base.check_sources.insert(base.check_sources.end(), over.check_sources.begin(), over.check_sources.end());
+  base.inherit_parent = over.inherit_parent;
+  base.found = true;
+  return base;
 }
 
 ClangTidyConfig discover_clang_tidy_config(const std::string &file_path) {
-  std::string dir = dirname_of(canonical_path(file_path));
+  std::string path = canonical_path(file_path);
+  if (path == file_path && !path.empty() && path[0] != '/') path = canonical_path(".") + "/" + path;
+  std::string dir = dirname_of(path);
+  std::vector<ClangTidyConfig> chain; /* nearest first */
   for (int depth = 0; depth < 64; ++depth) {
-    std::string candidate = (dir == "/") ? "/.clang-tidy" : (dir + "/.clang-tidy");
+    const std::string candidate = (dir == "/") ? "/.clang-tidy" : (dir + "/.clang-tidy");
     if (file_exists(candidate)) {
-      return parse_clang_tidy_yaml(candidate);
+      std::ifstream in(candidate, std::ios::binary);
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      ClangTidyConfig cfg;
+      std::string error;
+      if (in && parse_clang_tidy_config(ss.str(), candidate, false, cfg, error)) {
+        if (!error.empty()) std::cerr << error;
+        chain.push_back(cfg);
+        if (!cfg.inherit_parent) break;
+      } else {
+        std::cerr << "edg-tidy: error: cannot parse " << candidate << "\n";
+      }
     }
-    if (dir == "/" || dir == "." || dir.empty()) break;
-    std::string parent = dirname_of(dir);
-    if (parent == dir) break;
+    const std::string parent = dirname_of(dir);
+    if (dir == "/" || dir == "." || dir.empty() || parent == dir) break;
     dir = parent;
   }
-  return ClangTidyConfig{};
+  ClangTidyConfig cfg;
+  for (size_t i = chain.size(); i-- > 0;) cfg = merge_config(cfg, chain[i]);
+  return cfg;
+}
+
+static CheckOptionMap g_options;
+static const CheckFilter *g_option_filter = nullptr;
+
+void set_check_options(const CheckOptionMap &options, const CheckFilter &filter) {
+  g_options = options;
+  g_option_filter = &filter;
+}
+
+const std::string *find_option(const std::string &check, const std::string &name) {
+  if (g_options.empty()) return nullptr;
+  auto look = [&](const std::string &c) -> const std::string * {
+    const auto it = g_options.find(c + "." + name);
+    return it == g_options.end() ? nullptr : &it->second;
+  };
+  if (g_option_filter != nullptr) {
+    const std::string shown = g_option_filter->reported_name(check);
+    if (shown != check) {
+      if (const std::string *v = look(shown)) return v;
+    }
+  }
+  if (const std::string *v = look(check)) return v;
+  for (const auto &ci : all_checks()) {
+    if (ci.alias_of != nullptr && check == ci.alias_of) {
+      if (const std::string *v = look(ci.name)) return v;
+    }
+  }
+  return nullptr;
+}
+
+std::string option_string(const std::string &check, const std::string &name, const std::string &def) {
+  const std::string *v = find_option(check, name);
+  return v ? *v : def;
+}
+
+long long option_int(const std::string &check, const std::string &name, long long def) {
+  const std::string *v = find_option(check, name);
+  if (v == nullptr) return def;
+  if (*v == "none") return -1;
+  char *end = nullptr;
+  const long long n = std::strtoll(v->c_str(), &end, 10);
+  return end == v->c_str() ? def : n;
+}
+
+bool option_bool(const std::string &check, const std::string &name, bool def) {
+  const std::string *v = find_option(check, name);
+  return v ? yaml_bool(*v) : def;
+}
+
+std::vector<std::string> option_list(const std::string &check, const std::string &name,
+                                     const std::string &def) {
+  const std::string v = option_string(check, name, def);
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= v.size()) {
+    size_t end = v.find_first_of(";,", pos);
+    if (end == std::string::npos) end = v.size();
+    const std::string item = trim(v.substr(pos, end - pos));
+    if (!item.empty()) out.push_back(item);
+    pos = end + 1;
+  }
+  return out;
+}
+
+const std::vector<KnownOption> &known_options() {
+  static const std::vector<KnownOption> kOptions = {
+      {"bugprone-easily-swappable-parameters", "MinimumLength", "2"},
+      {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctions", "false"},
+      {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctionsWhenCopyIsDeleted", "false"},
+      {"cppcoreguidelines-special-member-functions", "AllowSoleDefaultDtor", "false"},
+      {"google-readability-namespace-comments", "ShortNamespaceLines", "10"},
+      {"google-readability-namespace-comments", "SpacesBeforeComments", "2"},
+      {"modernize-use-nullptr", "NullMacros", "NULL"},
+      {"readability-braces-around-statements", "ShortStatementLines", "0"},
+      {"readability-function-cognitive-complexity", "Threshold", "25"},
+      {"readability-function-size", "LineThreshold", "none"},
+      {"readability-function-size", "ParameterThreshold", "none"},
+      {"readability-function-size", "StatementThreshold", "800"},
+      {"readability-identifier-length", "IgnoredExceptionVariableNames", "^[e]$"},
+      {"readability-identifier-length", "IgnoredLoopCounterNames", "^[ijk_]$"},
+      {"readability-identifier-length", "IgnoredParameterNames", "^[n]$"},
+      {"readability-identifier-length", "IgnoredVariableNames", ""},
+      {"readability-identifier-length", "MinimumExceptionNameLength", "2"},
+      {"readability-identifier-length", "MinimumLoopCounterNameLength", "2"},
+      {"readability-identifier-length", "MinimumParameterNameLength", "3"},
+      {"readability-identifier-length", "MinimumVariableNameLength", "3"},
+      {"readability-magic-numbers", "IgnorePowersOf2IntegerValues", "false"},
+      {"readability-magic-numbers", "IgnoredFloatingPointValues", "1.0;100.0;"},
+      {"readability-magic-numbers", "IgnoredIntegerValues", "1;2;3;4;"},
+      {"readability-uppercase-literal-suffix", "NewSuffixes", ""},
+  };
+  return kOptions;
 }
 
 /* ========================================================================= */
@@ -656,6 +1004,7 @@ CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
       res.directory = e.directory;
       res.file = e.file;
       res.args = extract_compiler_flags(e.raw_args, e.directory);
+      res.raw = e.raw_args;
       res.found = true;
       return res;
     }
@@ -671,6 +1020,7 @@ CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
       res.directory = e.directory;
       res.file = e.file;
       res.args = extract_compiler_flags(e.raw_args, e.directory);
+      res.raw = e.raw_args;
       res.found = true;
       return res;
     }
@@ -679,3 +1029,24 @@ CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
 }
 
 }  // namespace edgtidy
+
+extern "C" const char *edg_tidy_option(const char *check, const char *name) {
+  const std::string *v = edgtidy::find_option(check, name);
+  return v ? v->c_str() : nullptr;
+}
+
+extern "C" long long edg_tidy_option_int(const char *check, const char *name, long long def) {
+  return edgtidy::option_int(check, name, def);
+}
+
+extern "C" int edg_tidy_option_bool(const char *check, const char *name, int def) {
+  return edgtidy::option_bool(check, name, def != 0);
+}
+
+extern "C" int edg_tidy_regex_found(const char *pattern, const char *text) {
+  try {
+    return std::regex_search(text, std::regex(pattern));
+  } catch (const std::regex_error &) {
+    return 0;
+  }
+}

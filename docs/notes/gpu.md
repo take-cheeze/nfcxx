@@ -298,6 +298,9 @@ placeholders, and each device module is registered with the runtime.
   - a load through `cvta.const` is an `ld.const`, and atomics name their state space;
   - an atomic whose result nobody reads is a `red`;
   - 64-bit integers of which only the low half is read are 32-bit; a 64-bit product of widened values is a `mul.wide`, or a shift;
+  - `(j + 6) >> 1`, where j is a multiple of 8, is `(j >> 1) + 3`, and the constant leaves a 32-bit product behind it (`shifts`): the elements
+    of an unrolled loop's chunk are at constant distances from one base. A data-flow analysis over the blocks says what each register is a
+    constant distance from;
   - a signed byte of a word to float is `cvt.rn.f32.s8`;
   - the members of a `float4` or `float2` are one `.v4` or `.v2` access when the pointer's type gives the alignment. Three of the four
     members are enough for a load. A base computed twice counts as one (`value()` numbers the computations).

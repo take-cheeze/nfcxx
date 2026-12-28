@@ -17,7 +17,8 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
 - **Kernels.** One that is a column times a row is two passes. Equal weights are added before they are multiplied.
 - **Rescaling.** `QLinearConv`'s float becomes a shift, or the upper half of a 16-bit product, found by a search and checked on
   every sum the kernel can have. Halves that go to the even neighbour have a form of their own.
-- **Types.** Each value has the range of what it can be, and the narrowest type that holds it: 16 bits for most sums.
+- **Types.** Each value has the range of what it can be, and the narrowest type that holds it: 16 bits for most sums. Sums of int32 and int64 in the
+  model are refused where the range leaves those types.
 - **Tables.** What is around a table is folded into it, and it runs as `vpermi2b` (AVX-512 VBMI), 16 `vpshufb` (AVX2) or a loop.
 - **Fusion.** A value that is read once is computed in its reader's loop. Others keep the last rows that their readers need (the
   plan runs the rows to find how many), so a chain goes through the L1 cache a row at a time. A transposition, or a value read out of order, is a whole image.
@@ -31,12 +32,21 @@ targets, which shares `onnx_model.rb` and `onnx_graph.rb`. It takes the operator
 - **Resampling.** The pixels of a sum that resizing makes lie at uneven distances, which a compiler turns into single loads. For each
   block of 16 results and each two weights a table has a permutation (`vpermb`, or `vpshufb` with AVX2) that brings the pixels to one
   `vpmaddwd`. A block whose pixels are farther apart than a register is done one by one. Weights that change by the row are one number a row.
+- **Computed places.** `Gather` on a plane that was reshaped to one row, at places that are an image of int32, is a load `a[i]` of a plane that is kept
+  whole: this is how warps read. The range of the places must lie in the plane, so the models clamp them. A byte is
+  read as the four around it and a shift, since x86 has gathers of 32 bits and none of 8: `deband` and the warps became 3.5 to 13 times faster.
+  gcc has no gathers in its tuning for Intel's processors before Sapphire Rapids (microcode against Downfall made them slow), so `vision_host.py` turns them on with `-mtune-ctrl=`: on an Ice Lake
+  server `rotate` of a gray 1080p frame takes 7.3 ms instead of 23.2, `deband` 5.6 instead of 7.1; `pp7` is the same.
+- **Planes of numbers.** A constant of the image's size is an array of the program, written as a string, which gcc reads much faster than a list.
 - **Colours.** Packed pixels are loads with a step of 3, and a result of three channels is one loop.
 - **Mirrored windows** are computed from left to right and the row is mirrored: gcc's code for the other way was 4 times slower.
-- **Threads.** OpenMP, a band of rows each. A thread may start at any row, so the plan of the rows to keep is run from each of them until
+- **Threads.** OpenMP, a band of rows each. In images of 256 rows and more a thread starts at a multiple of 8, else at any row; the plan of the rows to keep is run from each of them until
   it meets the one from row 0; without that, small images on the way had wrong rows on some numbers of threads. For video, `twin()` is the
   same code with memory of its own, so that each thread has a frame: bands of one frame wait for the slowest whenever a codec has the cores.
-- **Floats.** float32 operations stay in the order of the graph (no fused multiply-add). Values have ranges here too: a division by what may
+- **One loop, however large.** The function of a pixel is always inlined: gcc left large ones out, and a loop with a call in it has no vectors. `pp7` became 8 times faster, `nlmeans` 2.4 times.
+- **Time to generate.** Steps that need too many rows at once, or go back, are found from the lists of rows before the plan is run, and the others all in one run where one does not depend on another, not one for each run:
+  `owdenoise` at 1080p (one plane) went from more than 38 s to 3 s, `nlmeans` on three planes from 143 s to 21 s.
+- **Floats.** float32 and double operations stay in the order of the graph (no fused multiply-add). Values have ranges here too: a division by what may
   be 0 and a float that may be infinite are refused. So gcc may be told that there are no NaNs, and a clamp is one operation: with
   comparisons in place of `fminf`, clamps one behind another became branches, and `colorbalance` took 32 ms where it takes 4.
 

@@ -11,6 +11,8 @@ on:
     branches: [main]
     paths:
       - "lib/cuda/**"
+      - "lib/stdpar/**"
+      - "scripts/stdpar-build.rb"
       - "tests/cuda/**"
       - "tools/cuda-rewrite/**"
       - "scripts/nfcxx-cuda"
@@ -35,6 +37,8 @@ on:
   pull_request:
     paths:
       - "lib/cuda/**"
+      - "lib/stdpar/**"
+      - "scripts/stdpar-build.rb"
       - "tests/cuda/**"
       - "tools/cuda-rewrite/**"
       - "scripts/nfcxx-cuda"
@@ -103,3 +107,6 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+      - name: std::execution::par_unseq as GPU kernels (build and ptxas; no GPU here)
+        run: tests/cuda/stdpar/run.sh

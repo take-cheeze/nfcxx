@@ -63,6 +63,19 @@ code); without it nfcc, as a `cc`, does not choose for the build. The `-ftrivial
 `CONFIG_INIT_STACK_ALL_ZERO` is honoured by Path B and no longer sends a file to gcc (it was 650 of 914 compiles of the 6.8 tinyconfig
 measurement). `=pattern` (the 0xFE fill) is not: Path B has no pattern fill, so that compile is gcc's.
 
+## Speed and size on mrbbc's C
+
+Start from a profile (`PATHB_SSA_TIMES=1`, `strace -f -tt -e trace=execve` for the stages). Two things to check first:
+
+- The compiled helpers (`scripts/setup-mrbbc-scripts.sh`) must be fresh. A stale one is replaced by its Ruby script without a
+  message, which on the file below took 1.6 times as long.
+- A C initializer's unnamed array elements are one fill (`be/nfcxx_ir.c`, `ir_init_constant`). They were a store each, so
+  mrbbc's `union { unsigned char b[640]; ... } s = {{0}};` was 639 stores, and such stores were half of the object's text.
+
+Measured on one 1.7 MB emitted file, on 2 processors, with fresh helpers: 9.7 s and 568 KB of text before the two changes of
+this section's date (the fill above, and the helper for the parts, docs/notes/mrbbc-pathb-speed.md), 5.4 to 6.6 s and 277 KB
+after. `clang -Os`: 2.6 s and 229 KB.
+
 ## The 32-bit x86 target: `-m16 -march=i386 -mregparm=3 -mpreferred-stack-boundary=2` (the kernel's real-mode boot code)
 
 `scripts/pathb-cc --i386 [--regparm=3] [--m16]` (nfcc gives it for `-m16`, `-mregparm=3`, and drops `-march=i386` and

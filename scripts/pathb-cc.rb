@@ -121,7 +121,7 @@ def built_tool(name, sources)
 end
 
 # The parts of tools/pathb-cg, Path B's own code generator (docs/notes/pathb-cg.md)
-PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp promote.cpp opt.cpp frame.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp promote.cpp opt.cpp frame.cpp fpmath.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
                       r64-isel.cpp r64-emit.cpp long.cpp csky-lower.cpp csky-isel.cpp csky-emit.cpp mips-isel.cpp mips-emit.cpp].freeze
 PATHB_CG_TARGETS = %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
 
@@ -173,7 +173,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -456,10 +456,11 @@ def ssa_build_status(timeout_s, args, err, size)
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   limit = mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", script.size > 1 || LTO[:part] ? 1024 * 1024 : 16 * 1024 * 1024)
   exe = begin
-    # A part of a module (--lto-part) is a few MB of IR, where the helper now takes about a third less time than CRuby
-    # without YJIT (a 3.7 MB part of sqlite3.c: 6.4 s against 9.8 s, 290 MB, the same assembly). Up to 16 parts run at once,
-    # so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free memory.
-    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920 && !ruby_yjit?
+    # A part of a module (--lto-part) is a few MB of IR, where the helper takes less time than CRuby, with YJIT too (eight 2 MB
+    # parts of mrbbc's C: 0.5 to 1.8 s each against 1.8 to 2.7 s, the same assembly; docs/notes/mrbbc-pathb-speed.md). Up to 16
+    # parts run at once, so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free
+    # memory.
+    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920
     NfcxxMrbbc.exe("pathb-ssa-build") if forced || part || size <= limit
   rescue NfcxxMrbbc::Unavailable => e
     die(e.message)
@@ -511,6 +512,8 @@ dsections = 0
 nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: every null check is a test
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
+math = nil
+vec_report = nil
 trapchk = 0
 trapimp = 0
 uchar = 0
@@ -594,6 +597,8 @@ while !args.empty?
   when "--null-faults" then nullfaults = nil   # the default where the target has them
   when "--no-null-faults" then nullfaults = 0
   when "--avx2" then avx2 = 1
+  when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
+  when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
   when "-fno-function-sections" then fsections = 0
   when "-fdata-sections" then dsections = 1
@@ -1035,14 +1040,16 @@ if vectorize.nil?
   vectorize = emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" ? 1 : 0
 end
 ldopt << "--vectorize" if vectorize != 0
-die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
-ldopt << "--vectorize-assoc" if assoc != 0
+# (options of the vectorizer, which say nothing where there is none)
+ldopt << "--vectorize-assoc" if assoc != 0 && vectorize != 0
 if guard
   die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 or arm64 Linux") unless emitter == "ssa" && %w[amd64_sysv arm64].include?(qbe_target) && i386 == 0 && mingw == 0 && csky == 0
   ldopt << "--stack-protector=#{guard}"
 end
-die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0
-ldopt << "--avx2" if avx2 != 0
+ldopt << "--avx2" if avx2 != 0 && vectorize != 0
+math = "--math=lib" if opts.include?("-ffreestanding")
+ldopt << math if math && emitter == "ssa"
+ldopt << vec_report if vec_report && vectorize != 0
 # ELF only (Mach-O's linker drops by symbol, and csky's QBE target already has a section for each); the mruby emitter has no such mode
 if emitter == "ssa" && uname_s == "Linux" && qbe_target != "amd64_win"
   ldopt << "--function-sections" if fsections != 0
@@ -1082,6 +1089,8 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete(math)
+  ldopt.delete(vec_report)
   ldopt.delete("--null-faults")
   ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
@@ -1111,12 +1120,38 @@ end
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
+direct_obj_target = cc32.empty? ? qbe_target : "i386"
+direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only &&
+             csky == 0 && mingw == 0 &&
+             ENV["NFCXX_GCC"].to_s.empty? &&
+             ENV["NFCXX_QBE"].to_s.empty? &&
+             ["", "qbe-as"].include?(ENV["NFCXX_PATHB_AS"].to_s) &&
+             %w[amd64_sysv i386 arm64 rv64].include?(direct_obj_target) &&
+             asopt.empty? && keep.empty? && ir_count.nil? &&
+             safe_on == 0 && nofp == 0 && fsections == 0 && debug_on == 0 &&
+             (ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? || ENV["NFCXX_SSA_CHUNK_MB"].to_f <= 0)
+direct_obj_done = false
 if emitter == "ssa" && !LTO[:parted]
-  rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+  run_ssa = lambda do
+    if direct_obj
+      obj_args = ["--obj", "-o", out, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+      r = ssa_build_status(ssa_timeout, obj_args, emit_err, File.size(ir))
+      if r == 0
+        direct_obj_done = true
+        next 0
+      elsif r == 3 && first_line(emit_err).start_with?("pathb-ssa-build: --obj:")
+        next ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+      end
+      r
+    else
+      ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+    end
+  end
+  rc = run_ssa.call
   if rc != 0 && rc != 124 && rc != 5 && rc != 98 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
     FileUtils.cp("#{ir}.raw", ir)
-    rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
+    rc = run_ssa.call
   end
   if rc != 0
     # a function outside the SSA route's subset refuses the unit (no fallback to the mruby emitter)
@@ -1130,6 +1165,10 @@ if emitter == "ssa" && !LTO[:parted]
       FileUtils.cp(ir, keep)
     end
     exit rc
+  end
+  # the vectorizer's report (--vec-report): tools/pathb-cg's lines, with the unit's name
+  if vec_report
+    File.read(emit_err).each_line { |l| warn("#{src}: #{l.chomp.delete_prefix("pathb-cg: ")}") if l.start_with?("pathb-cg: ") && l.include?(": loop ") }
   end
   if il_only
     File.open(out, "a") { |f| f.write("# pathb-object #{[File.binread(vec_obj)].pack("m0")}\n") } if vec_obj
@@ -1203,8 +1242,8 @@ elsif lto_macho && LTO[:ir] && File.size?("#{LTO[:ir]}.hidden")
   File.open(s_path, "a") { |f| f.write(names.map { |s| "\t.globl #{s}\n\t.private_extern #{s}\n" }.join) }
 end
 
-if LTO[:parted]
-  nil   # the parts' objects are joined already
+if LTO[:parted] || direct_obj_done
+  nil   # the object is written already
 elsif csky == 1
   # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
