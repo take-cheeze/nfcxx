@@ -146,6 +146,8 @@ everything has finished when a call returns.
 - Missing: Direct3D interop. `copy_async` copies before it returns.
 - Tile sizes are not held to AMP's limit of 1024 items; the device's limit applies.
 
+[amp-handoff.md](amp-handoff.md) has how to set this up on another device and what is left to try there.
+
 ## Next
 
 1. Try the book's and other public samples on Vulkan and a real GPU.
