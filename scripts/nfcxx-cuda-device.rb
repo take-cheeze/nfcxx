@@ -1016,8 +1016,8 @@ class CudaDevicePlan
   def cpu_dir = "#{@root}/lib/cuda/cpu"
 
   # The C compiler of the kernels and its options. NFCXX_CPU_CC (default cc) for this processor; NFCXX_HEXAGON_CC (default
-  # hexagon-clang, or the one of HEXAGON_TOOLCHAIN) with NFCXX_HEXAGON_ARCH (default v68) for a DSP. Products and sums are
-  # rounded each on its own unless NFCXX_CUDA_FMAD=1 asks for the other.
+  # hexagon-clang, or the one of HEXAGON_TOOLCHAIN) with NFCXX_HEXAGON_ARCH (default v68) for a DSP. A product and a sum may
+  # be fused, as nvcc does it, unless NFCXX_CUDA_FMAD=0 asks for a rounding each.
   def cpu_cc
     # -fno-math-errno: a fused product and sum, a square root and the like are instructions where the processor has them
     common = ["-std=gnu11", "-O2", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fPIC", "-fvisibility=hidden", "-w", "-I#{cpu_dir}",
@@ -1039,13 +1039,17 @@ class CudaDevicePlan
     ensure_tool(cpu_dir, "#{@root}/build/libnfcxx_cudart_cpu.so")
   end
 
-  # the image IMAGE of the IR: pathb-c-emit's C, compiled with the scheduler to a shared object, and packed
+  # the image IMAGE of the IR: pathb-c-emit's C, a file for each kernel so that they compile at the same time (NFCXX_CPU_CC_JOBS
+  # of them, default 8), with the scheduler a shared object (for a DSP an object, which the runtime links), and packed
   def cpu_image_cmds(ir, opts, image)
-    run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", *opts, "--out=#{@dev}.kernels.c", ir)
+    c = "#{@dev}.kernels.c"
+    run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", "--parts", *opts, "--out=#{c}", ir)
+    run_cmd("bash", "-c", 'xargs -P "$1" -I{} "${@:3}" -c {} -o {}.o < "$2"', "bash", env("NFCXX_CPU_CC_JOBS", "8"), "#{c}.parts", *cpu_cc)
     if hexagon?   # an object: the runtime links the program's modules with the DSP's side of it (lib/cuda/cpu/hexagon)
-      run_cmd(*cpu_cc, "-DNFC_TABLE=static", "-c", "#{@dev}.kernels.c", "-o", "#{@dev}.kernels.so")
+      run_cmd(*cpu_cc, "-DNFC_TABLE=static", "-c", c, "-o", "#{c}.o")
+      run_cmd(cpu_cc[0], "-m#{env("NFCXX_HEXAGON_ARCH", "v68")}", "-nostdlib", "-r", "#{c}.o", "@#{c}.objs", "-o", "#{@dev}.kernels.so")
     else
-      run_cmd(*cpu_cc, "-shared", "#{@dev}.kernels.c", "#{cpu_dir}/kernel_rt.c", "-o", "#{@dev}.kernels.so", "-lm")
+      run_cmd(*cpu_cc, "-shared", c, "@#{c}.objs", "#{cpu_dir}/kernel_rt.c", "-o", "#{@dev}.kernels.so", "-lm")
     end
     run_cmd(cpu_emit, "--pack=#{image}", "--arch=#{cpu_arch}", "#{@dev}.kernels.so")
   end

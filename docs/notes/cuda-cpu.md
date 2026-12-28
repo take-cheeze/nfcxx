@@ -32,7 +32,10 @@ How the model of CUDA maps:
   sum is too unless the exponents are far apart, and then the float's rounding does not change which half is nearest. So each is rounded once.
 - **A tensor-core product** (`mma.sync` m16n8k8 and m16n8k16 of halves) sums the products of pairs of halves in floats, in the order of
   the Vulkan target's shader.
-- **Sums and products are rounded each** (`-ffp-contract=off`) unless `NFCXX_CUDA_FMAD=1`.
+- **A product and a sum may be fused**, as nvcc does it; `NFCXX_CUDA_FMAD=0` rounds each (`-ffp-contract=off`). `-fno-math-errno` makes
+  `fmaf` the processor's instruction: on Hexagon it was a call of the library, and a tenth of a kernel's time.
+- **A module is compiled a kernel a file** (`pathb-c-emit --parts`), `NFCXX_CPU_CC_JOBS` at a time (default 8): one file of a module
+  with twelve large kernels took the Hexagon compiler more than 40 minutes.
 - **The checks of the IR** emit nothing. A division by zero and a shift by the width or more give a value and go on, as on a GPU; a
   trap ends the launch with `cudaErrorLaunchFailure`.
 - **Threads that wait for each other without end** (a shuffle whose mask names a lane that is at a barrier) would hang on a GPU. The
