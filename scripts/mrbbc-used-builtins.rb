@@ -77,8 +77,9 @@ def split_args(s, i, sep)
   [args, j + 1]
 end
 
-literal_respond_to = !ARGV.delete('--literal-respond-to').nil?
-abort "usage: #{$PROGRAM_NAME} [--literal-respond-to] PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
+force_literal = !ARGV.delete('--literal-respond-to').nil?
+no_literal = !ARGV.delete('--no-literal-respond-to').nil?
+abort "usage: #{$PROGRAM_NAME} [--literal-respond-to|--no-literal-respond-to] PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
 ir = File.binread(ARGV[0]) # (split_args reads it a character at a time, which UTF-8 makes slow)
 rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
@@ -258,6 +259,8 @@ by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1
 respond_code = File.read(File.join(rt, 'mrbrt.h'))[/enum mrbbc_reflection \{(.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_R_RESPOND_TO')
 # (`classes.flat_map(&:instance_methods)`: the name goes to the runtime as a Symbol, and its answer is the whole table's.)
 instance_names = %w[instance_methods public_instance_methods private_instance_methods protected_instance_methods]
+has_symtab = ir.include?('&"mrbbc_symtab_init')
+literal_respond_to = !no_literal && (force_literal || has_symtab)
 whole = !(instance_names & symbols).empty? || ir =~ /\(call \S+ &"mrbbc_(?:mod_query|send_fail_dyn|find_no_name)(?:_u)?" / ||
         (!literal_respond_to && (ir =~ /\(call \S+ &"mrbbc_respond_to(?:_u)?" / || by_name['RESPOND_TO'] ||
                                  dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)))
@@ -266,7 +269,7 @@ if File.exist?(lists) && !whole
   rows = File.read(lists).scan(/^    "([^"\\ ]+)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"$/)
   abort "#{lists}: no lines" if rows.empty?
   if literal_respond_to
-    abort "#{ARGV[0]}: --literal-respond-to needs the symbol table of --sym-ids" unless ir.include?('&"mrbbc_symtab_init')
+    abort "#{ARGV[0]}: --literal-respond-to needs the symbol table of --sym-ids" unless has_symtab
     puts '#define MRBBC_LITERAL_RESPOND_TO 1'
   end
   cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }
