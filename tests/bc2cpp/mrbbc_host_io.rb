@@ -76,6 +76,11 @@ REFUSED = {
   "R = Ractor\nRactor.new { }\n" => 'only used as Ractor.name'
 }.freeze
 Dir.mktmpdir('mrbbc-ractor') do |dir|
+  # loading the check does not load prism: a build requires it before bundler/setup picks the Gemfile's prism
+  loaded, _, status = Open3.capture3(RbConfig.ruby, '-e', 'require ARGV[0]; print defined?(Prism).inspect',
+                                     File.join(root, 'bc2cpp/tools/script_world/ractor_check.rb'))
+  raise "ractor_check loads prism (#{loaded})" unless status.success? && loaded == 'nil'
+  checks += 1
   REFUSED.each_with_index do |(source, words), i|
     path = File.join(dir, "#{i}.rb")
     File.write(path, source)

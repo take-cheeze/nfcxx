@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require 'prism'
-
 # What a closed program may do with Ractor (tests/mrbbc/runtime/ractor_prelude.rb, a forked process each). A ractor's block
 # sees its arguments only, as CRuby's does: CRuby raises when the block is made or runs, and the build refuses here. So that
 # no other name reaches Ractor.new unchecked, the constant is only the receiver of a call, the scope of another constant, or
@@ -16,7 +14,11 @@ module RactorCheck
     trees = sources.filter_map do |source|
       # (a part of a file is PATH#LINES, scripts/mrbbc-split-requires.rb's)
       path = File.file?(source) ? source : source.sub(/#[^#]*\z/, '')
-      [path, Prism.parse_file(path).value] if File.binread(path).include?('Ractor')
+      next unless File.binread(path).include?('Ractor')
+
+      # (required here: loading it earlier would activate Ruby's own prism before a caller's bundler/setup asks for another)
+      require 'prism'
+      [path, Prism.parse_file(path).value]
     end
     return false unless trees.any? { |_, tree| any?(tree) { |node| new_call?(node) } }
     return false if trees.any? { |_, tree| any?(tree) { |node| own_definition?(node) } }
