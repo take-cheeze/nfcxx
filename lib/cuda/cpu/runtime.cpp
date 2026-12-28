@@ -16,6 +16,7 @@
 #include "../../vulkan/cuda_runtime.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
@@ -778,8 +779,11 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
     std::fprintf(stderr, "nfcxx: a device image for %s, on %s\n", text.substr(5, text.find('\n') - 5).c_str(), kArch);
     return fail(cudaErrorInvalidKernelImage);
   }
-  // the shared object, loaded from memory
-  const int fd = memfd_create("nfcxx-kernels", MFD_CLOEXEC);
+  // the shared object, loaded from memory; NFCXX_CPU_KEEP=DIR: from a file that stays there, which a profiler can read
+  static int serial = 0;
+  const char *keep = std::getenv("NFCXX_CPU_KEEP");
+  const std::string file = keep && *keep ? std::string(keep) + "/nfcxx-kernels-" + std::to_string(getpid()) + "-" + std::to_string(serial++) + ".so" : "";
+  const int fd = file.empty() ? memfd_create("nfcxx-kernels", MFD_CLOEXEC) : open(file.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0755);
   if (fd < 0) return fail(cudaErrorInvalidKernelImage);
   const char *code = p + 24 + n;
   for (uint64_t done = 0; done < size;) {
@@ -789,7 +793,7 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
   }
   auto lib = std::make_unique<nfcxx_vk_library>();
   // The descriptor stays open: the loader knows a library by its path, and a closed number would be the next image's.
-  lib->handle = dlopen(("/proc/self/fd/" + std::to_string(fd)).c_str(), RTLD_NOW | RTLD_LOCAL);
+  lib->handle = dlopen(file.empty() ? ("/proc/self/fd/" + std::to_string(fd)).c_str() : file.c_str(), RTLD_NOW | RTLD_LOCAL);
   lib->fd = fd;
   if (!lib->handle) { std::fprintf(stderr, "nfcxx: %s\n", dlerror()); return fail(cudaErrorInvalidKernelImage); }
   lib->mod = static_cast<const nfc_module *>(dlsym(lib->handle, "nfc_module_table"));

@@ -244,7 +244,9 @@ NFC_INLINE f32 nfc_fsub_rp(nfc_thr *T, f32 a, f32 b) { return -nfc_fadd_rm(T, -a
 NFC_INLINE f32 nfc_fsqrt_rm(nfc_thr *T, f32 x) { (void)T; const f32 s = __builtin_sqrtf(x); return (f64)s * (f64)s > (f64)x ? nfc_next_down(s) : s; }
 NFC_INLINE f32 nfc_fsqrt_rp(nfc_thr *T, f32 x) { (void)T; const f32 s = __builtin_sqrtf(x); return (f64)s * (f64)s < (f64)x ? -nfc_next_down(-s) : s; }
 
-// ---- halves, as their bits. A half is a double exactly, and so is a sum or a product of two: one rounding, to the half.
+// ---- halves, as their bits. All in floats and integers (a DSP has slow doubles). A half is a float exactly, and so is the product
+// of two. Their sum is too when the exponents are near; when they are far, the small one is below a quarter of the result's last
+// place and the nearest half is the same whether the sum is rounded to a float first or not. So each is rounded once.
 NFC_INLINE f32 nfc_h2f(nfc_thr *T, u16 h) {
   (void)T;
   const u32 s = (u32)(h & 0x8000u) << 16, e = (h >> 10) & 31u;
@@ -256,30 +258,31 @@ NFC_INLINE f32 nfc_h2f(nfc_thr *T, u16 h) {
   m <<= sh;
   return nfc_f32_of(s | ((113u - sh) << 23) | ((m & 0x3ffu) << 13));
 }
-NFC_INLINE u16 nfc_d2h(f64 x) {
-  const u64 b = nfc_u64_of(x), a = b & 0x7fffffffffffffffull;
-  const u16 s = (u16)(b >> 48 & 0x8000u);
-  if (a >= 0x7ff0000000000000ull) return (u16)(s | 0x7c00u | (a > 0x7ff0000000000000ull ? 0x200u | (u32)(a >> 42 & 0x3ffu) : 0u));
-  const int e = (int)(a >> 52) - 1023;
-  if (e < -25) return s;
+NFC_INLINE u16 nfc_f2h_rn(nfc_thr *T, f32 x) {   // to the nearest, ties to even
+  (void)T;
+  const u32 b = nfc_u32_of(x), a = b & 0x7fffffffu;
+  const u32 s = b >> 16 & 0x8000u;
+  if (a >= 0x7f800000u) return (u16)(s | 0x7c00u | (a > 0x7f800000u ? 0x200u | (a >> 13 & 0x3ffu) : 0u));
+  const int e = (int)(a >> 23) - 127;
+  if (e < -25) return (u16)s;
   if (e > 15) return (u16)(s | 0x7c00u);
-  const u64 mant = (a & 0xfffffffffffffull) | 0x10000000000000ull;
-  const int sh = e < -14 ? 28 - e : 42;
-  u32 r = e < -14 ? (u32)(mant >> sh) : ((u32)(e + 15) << 10) | (u32)(mant >> 42 & 0x3ffu);
-  const u64 rem = mant & ((1ull << sh) - 1), half = 1ull << (sh - 1);
+  const u32 mant = (a & 0x7fffffu) | 0x800000u;
+  const int sh = e < -14 ? -1 - e : 13;
+  u32 r = e < -14 ? mant >> sh : ((u32)(e + 15) << 10) | (mant >> 13 & 0x3ffu);
+  const u32 rem = mant & ((1u << sh) - 1), half = 1u << (sh - 1);
   if (rem > half || (rem == half && (r & 1u))) r++;
   return (u16)(s | r);
 }
-NFC_INLINE f64 nfc_h2d(u16 h) { return (f64)nfc_h2f(0, h); }
-NFC_INLINE u16 nfc_f2h_rn(nfc_thr *T, f32 x) { (void)T; return nfc_d2h((f64)x); }
-#define NFC_H2(name, expr) NFC_INLINE u16 nfc_##name(nfc_thr *T, u16 a, u16 b) { (void)T; return expr; }
-NFC_H2(hadd, nfc_d2h(nfc_h2d(a) + nfc_h2d(b))) NFC_H2(hsub, nfc_d2h(nfc_h2d(a) - nfc_h2d(b)))
-NFC_H2(hmul, nfc_d2h(nfc_h2d(a) * nfc_h2d(b))) NFC_H2(hmul_rn, nfc_d2h(nfc_h2d(a) * nfc_h2d(b)))
-NFC_H2(hmax, nfc_h2d(a) >= nfc_h2d(b) || nfc_h2d(b) != nfc_h2d(b) ? a : b) NFC_H2(hmin, nfc_h2d(a) <= nfc_h2d(b) || nfc_h2d(b) != nfc_h2d(b) ? a : b)
-NFC_INLINE u16 nfc_hfma_rn(nfc_thr *T, u16 a, u16 b, u16 c) { (void)T; return nfc_d2h(__builtin_fma(nfc_h2d(a), nfc_h2d(b), nfc_h2d(c))); }
-#define NFC_HC(name, op) NFC_INLINE bool nfc_##name(nfc_thr *T, u16 a, u16 b) { (void)T; return nfc_h2d(a) op nfc_h2d(b); }
+#define NFC_HF(h) nfc_h2f(0, (u16)(h))
+#define NFC_H2(name, expr) NFC_INLINE u16 nfc_##name(nfc_thr *T, u16 a, u16 b) { return expr; }
+NFC_H2(hadd, nfc_f2h_rn(T, NFC_HF(a) + NFC_HF(b))) NFC_H2(hsub, nfc_f2h_rn(T, NFC_HF(a) - NFC_HF(b)))
+NFC_H2(hmul, nfc_f2h_rn(T, NFC_HF(a) * NFC_HF(b))) NFC_H2(hmul_rn, nfc_f2h_rn(T, NFC_HF(a) * NFC_HF(b)))
+NFC_H2(hmax, ((void)T, NFC_HF(a) >= NFC_HF(b) || NFC_HF(b) != NFC_HF(b) ? a : b)) NFC_H2(hmin, ((void)T, NFC_HF(a) <= NFC_HF(b) || NFC_HF(b) != NFC_HF(b) ? a : b))
+// (the float's fused product and sum is rounded before the half: twice, where the exact value needs more than 24 bits)
+NFC_INLINE u16 nfc_hfma_rn(nfc_thr *T, u16 a, u16 b, u16 c) { return nfc_f2h_rn(T, __builtin_fmaf(NFC_HF(a), NFC_HF(b), NFC_HF(c))); }
+#define NFC_HC(name, op) NFC_INLINE bool nfc_##name(nfc_thr *T, u16 a, u16 b) { (void)T; return NFC_HF(a) op NFC_HF(b); }
 NFC_HC(hgt, >) NFC_HC(hlt, <) NFC_HC(hge, >=) NFC_HC(hle, <=) NFC_HC(heq, ==)
-NFC_INLINE bool nfc_hne(nfc_thr *T, u16 a, u16 b) { (void)T; return nfc_h2d(a) < nfc_h2d(b) || nfc_h2d(a) > nfc_h2d(b); }
+NFC_INLINE bool nfc_hne(nfc_thr *T, u16 a, u16 b) { (void)T; return NFC_HF(a) < NFC_HF(b) || NFC_HF(a) > NFC_HF(b); }
 // two halves in a word
 NFC_INLINE u32 nfc_h2neg(nfc_thr *T, u32 a) { (void)T; return a ^ 0x80008000u; }
 NFC_INLINE u32 nfc_h2abs(nfc_thr *T, u32 a) { (void)T; return a & 0x7fff7fffu; }
@@ -294,7 +297,7 @@ NFC_INLINE u32 nfc_h2fma_rn(nfc_thr *T, u32 a, u32 b, u32 c) {
 }
 #define NFC_HM(name, f) NFC_INLINE u32 nfc_##name(nfc_thr *T, u32 a, u32 b) { return (f(T, (u16)a, (u16)b) ? 0xffffu : 0u) | (f(T, (u16)(a >> 16), (u16)(b >> 16)) ? 0xffff0000u : 0u); }
 NFC_HM(hgt2_mask, nfc_hgt) NFC_HM(hlt2_mask, nfc_hlt) NFC_HM(hge2_mask, nfc_hge) NFC_HM(hle2_mask, nfc_hle) NFC_HM(heq2_mask, nfc_heq)
-NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_d2h((f64)__builtin_exp2f(nfc_h2f(0, (u16)a))) | (u32)nfc_d2h((f64)__builtin_exp2f(nfc_h2f(0, (u16)(a >> 16)))) << 16; }
+NFC_INLINE u32 nfc_ex2_h2(u32 a) { return (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a))) | (u32)nfc_f2h_rn(0, __builtin_exp2f(NFC_HF(a >> 16))) << 16; }
 
 // ---- atomics: the old value
 #define NFC_ATOMIC(sfx, TY, UT) \

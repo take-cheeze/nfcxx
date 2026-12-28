@@ -1019,7 +1019,8 @@ class CudaDevicePlan
   # hexagon-clang, or the one of HEXAGON_TOOLCHAIN) with NFCXX_HEXAGON_ARCH (default v68) for a DSP. Products and sums are
   # rounded each on its own unless NFCXX_CUDA_FMAD=1 asks for the other.
   def cpu_cc
-    common = ["-std=gnu11", "-O2", "-fwrapv", "-fno-strict-aliasing", "-fPIC", "-fvisibility=hidden", "-w", "-I#{cpu_dir}",
+    # -fno-math-errno: a fused product and sum, a square root and the like are instructions where the processor has them
+    common = ["-std=gnu11", "-O2", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fPIC", "-fvisibility=hidden", "-w", "-I#{cpu_dir}",
               fmad == "1" ? "-ffp-contract=fast" : "-ffp-contract=off"]
     if hexagon?
       tc = env("HEXAGON_TOOLCHAIN")
