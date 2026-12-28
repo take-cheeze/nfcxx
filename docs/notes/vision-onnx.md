@@ -138,12 +138,14 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
-| frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect` |
+| frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
+| what goes from frame to frame | `lagfun` |
+| frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 176 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 58%, on 17 of its pixel
+That is 181 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 60%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
-`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last four rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
+`vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `front.py`
@@ -184,7 +186,7 @@ odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before (`hqdn3d`, `lagfun`, `estdif`), what drops frames by their pictures (`thumbnail`, `decimate`, `mpdecimate`), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`), and `deblock`: where one
+what the filter made before in a way that needs a loop over the pixels (`hqdn3d`), `estdif`, modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`), and `deblock`: where one
 row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
@@ -317,6 +319,19 @@ says them, and without them they are refused. `fps` and `setpts` only say which 
 model. `fps` is refused behind a filter over time or one that takes frames out, and nothing takes frames out behind it or behind `fade`.
 `setpts=N/FRAME_RATE/TB` is refused where ffmpeg's `double` cuts a frame's time short by half a frame or more, which it does for raw frames.
 
+`lagfun` keeps a float32 for each pixel from one frame to the next. Its model takes that as further inputs `s0`, `s1`, ... (zeros at
+the start) and answers their next values as `s0_new`, ... (`state=n` in the property `window`); `vision_run.py` feeds them back and
+filters such frames one at a time, the rows of each on several threads. The float32 is always a byte that was multiplied by `decay`
+some number of times, so the state is that byte and that number, and the model is exact integers and two tables. A decay that needs
+more than 4096 ages (above about 0.998 and below 1) is refused. Nothing that looks at several frames or takes frames out goes behind it.
+
+`freezeframes` takes the frames of one video (`split`) and is only another order of them. `mpdecimate`, `decimate` and `thumbnail`
+choose frames by their pictures, which is not part of the model: `vision_filters_content.py` does their arithmetic (block sums in
+integers, histograms and their squared errors in double) and `groups(model, n, frames)` asks for the frames it looks at. So each must
+come first: filters that change the pictures go behind it. Behind `mpdecimate` and `thumbnail` the times have gaps, so `vision_run.py`
+wants `setpts=N/FRAME_RATE/TB` there, except for `thumbnail` with `-frames:v 1` to a picture file. `decimate` changes the rate; its
+`ppsrc` and `mixed` are refused.
+
 ## Decoding and encoding
 
 An ONNX model has no files, no streams and no memory from frame to frame, so the codecs stay in ffmpeg and the model is between two of them:
@@ -327,7 +342,7 @@ An ONNX model has no files, no streams and no memory from frame to frame, so the
 
 The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
-Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `untile`, `select` without `setpts=N/FRAME_RATE/TB` behind it, `interleave`
+Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `untile`, `select` or `mpdecimate` without `setpts=N/FRAME_RATE/TB` behind it, `interleave`
 (ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, more than one input, and formats that the models do not have.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the

@@ -30,6 +30,7 @@ import numpy as np
 
 import vision_ffmpeg
 import vision_ffmpeg_text
+import vision_filters_content
 import vision_host
 
 # Known to vision_ffmpeg, but they change times or streams in a way that a pipe does not carry
@@ -168,22 +169,44 @@ class Job:
         self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
         self.window = w = vision_ffmpeg.window(self.model)
         given = next((fractions.Fraction(int(v[5]), int(v[6])) for v in (op.split(":") for op in w["view"]) if v[0] == "fps"), fractions.Fraction(self.rate))
+        cycle = next((int(v.split(":")[1]) for v in w["view"] if v.startswith("decimate:")), None)
+        if cycle:
+            given *= fractions.Fraction(cycle - 1, cycle)
         rate = given * len(w["after"]) / w["step"][0]
         trimmed, gaps = 0, False  # trim keeps the times of the frames, select leaves gaps between them; setpts undoes it
         for name, *args in (op.split(":") for op in w["view"]):
             if name == "trim":
                 trimmed += int(args[0])
-            elif name == "select":
+            elif name in ("select", "mpdecimate", "thumbnail"):
                 gaps = True
             elif name == "setpts":
                 trimmed, gaps = 0, gaps and args[0] != "count"
-        if gaps:
+        still = self.out.lower().endswith((".png", ".ppm", ".bmp")) and any(a in ("-frames:v", "-vframes") and b == "1" for a, b in zip(self.options, self.options[1:]))
+        if gaps and not (still and any(v.startswith("thumbnail:") for v in w["view"])):  # one picture has no times
             raise ValueError("select: its frames keep their times, which need not be equal ones (setpts=N/FRAME_RATE/TB)")
         start = (w["first"][0] + w["late"][0] + trimmed) / given
+        if cycle and self._first_kept(w["view"]):
+            start += 1 / given  # its times begin at the first frame that stays, rounded to one of its own
         pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", f"{rate.numerator}/{rate.denominator}", *(["-itsoffset", f"{float(start):.9f}"] if start else []), "-i", "pipe:0"]
         maps = ["-map", "0:v:0", *(a for s in self.others for a in ("-map", f"1:{s}")), "-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:0", f"1:s:{first}",
                 "-disposition:0", "default" if want.default else "0"]
         self.encode = [self.ffmpeg, "-v", "error", *self.flags, *pipe, *self.input, *maps, "-vf", ",".join(want.marks()), *self.options, self.out]
+
+    def _first_kept(self, view):
+        """The number of the first frame that decimate keeps, which is 0 or 1: what it decides about its first frames."""
+        cycle = int(view[0].split(":")[1])
+        shapes = vision_ffmpeg.Frame(self.have.planar, self.have.w, self.have.h).shape()
+        got = subprocess.run([*self.decode[:-1], "-frames:v", str(cycle), "pipe:1"], capture_output=True)
+        size = len(_frame(shapes)[0])
+        if got.returncode or not got.stdout or len(got.stdout) % size:
+            raise ValueError(f"the first frames: {got.stderr[-500:]}")
+        frames = []
+        for at in range(0, len(got.stdout), size):
+            data, planes = _frame(shapes)
+            data[:] = got.stdout[at:at + size]
+            frames.append(planes)
+        _, source = vision_ffmpeg.view_of(view[:1], lambda i: min(len(frames), i + 1), frames.__getitem__)
+        return source(0)
 
     def _rate(self, pick):
         """(The frame rate as a fraction, (ticks of the time base per frame, ticks per second)), or ValueError if the frames do
@@ -246,7 +269,7 @@ class Job:
                 return min(n, i + 1)
             m = 0
             try:
-                for numbers, count, edges in vision_ffmpeg.groups(self.model, have):
+                for numbers, count, edges in vision_ffmpeg.groups(self.model, have, store.planes, store.release):
                     room.acquire()
                     if stop.is_set():
                         break
@@ -254,7 +277,9 @@ class Job:
                     m += 1
                     w = self.window
                     needed = w["first"][0] + m * w["step"][0] + min(w["frames"])
-                    store.drop(min(vision_ffmpeg.keeps(w["view"], max(0, needed)), n - w["end"][0]))
+                    # what keeps frames by their content is first, and its choices only go forward
+                    by_content = any(v.split(":")[0] in vision_filters_content.NAMES for v in w["view"])
+                    store.drop(min(min(numbers) if by_content else vision_ffmpeg.keeps(w["view"], max(0, needed)), n - w["end"][0]))
             finally:
                 for _ in range(threads):
                     ready.put((m, None))
@@ -341,6 +366,15 @@ class _Store:
             self.frames[n] = f = self.spare.pop() if self.spare else _frame(self.shapes)
             self.users[n] = 0
         return f
+
+    def planes(self, n):
+        return self.frames[n][1]
+
+    def release(self, n):
+        """Nothing will ask for this frame."""
+        with self.lock:
+            if n in self.frames and not self.users[n]:
+                self.spare.append(self.frames.pop(n))
 
     def use(self, numbers):
         with self.lock:

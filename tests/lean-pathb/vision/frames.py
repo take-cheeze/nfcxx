@@ -84,12 +84,36 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
            "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
            "deflicker=mode=gm", "deflicker=mode=median", "deflicker=200", "framestep=2,deflicker", "format=gbrp,deflicker",
-           "lagfun,tmix", "lagfun,framestep=2", "lagfun,reverse", "yadif=1,lagfun", "framestep=2,tile=2x2,lagfun", "lagfun=decay=.9999",
+           "lagfun,tmix", "lagfun,framestep=2", "lagfun,reverse", "yadif=1,lagfun", "framestep=2,tile=2x2,lagfun", "lagfun=decay=.9999", "negate,mpdecimate", "reverse,decimate", "scale=40:32,thumbnail", "mpdecimate,reverse", "decimate,setpts=N/FRAME_RATE/TB", "tmix,mpdecimate", "lagfun,thumbnail",
+           "decimate=ppsrc=1", "decimate=mixed=1", "decimate=blockx=12", "format=gray,mpdecimate", "thumbnail=1001",
            "split[a][b];[b]hflip[c];[a][c]freezeframes", "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
            "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
 
 
+# frames kept by what is in them: longer videos, with frames that are there more than once
+CONTENT = [(f, c, size, n) for fs, size, n, cs in (
+    (("yuv420p", "yuv444p", "gbrp", "yuva420p"), (56, 64), 40, ("mpdecimate", "mpdecimate=max=2", "mpdecimate=max=-2", "mpdecimate=keep=2:frac=1", "mpdecimate=hi=200:lo=100:frac=0", "mpdecimate=hi=0:lo=0",
+                                                                 "mpdecimate,hflip")),
+    (("yuv420p", "gbrp"), (56, 64), 40, ("mpdecimate,setpts=N/(FRAME_RATE*TB),tmix", "mpdecimate,lagfun")),
+    (("gray", "yuv420p", "yuv422p", "yuva444p"), (64, 96), 43, ("decimate", "decimate=2", "decimate=cycle=7:dupthresh=0", "decimate=4:100:0", "decimate=blockx=8:blocky=16:chroma=0", "decimate=scthresh=.5:dupthresh=.1",
+                                                                 "decimate,negate")),
+    (("gray", "yuv420p"), (64, 96), 43, ("decimate,tmix", "decimate=3,lagfun=.7")),
+    (("yuv420p", "gbrp", "rgb24", "argb", "abgr", "rgba", "yuv444p", "gbrap"), (48, 40), 43, ("thumbnail=4", "thumbnail=n=10", "thumbnail=2,hflip")),
+    (("yuv420p", "gbrp", "rgb24"), (48, 40), 43, ("thumbnail=7,setpts=N/(FRAME_RATE*TB)",)),
+    (("yuv420p",), (48, 40), 230, ("thumbnail",)),
+) for f in fs for c in cs]
 TIMING = (1, fractions.Fraction(25))  # of raw frames
+
+
+def repeats(frames, seed):
+    """The same video with frames that are there twice or more, and ones that differ by little from the one before."""
+    r = np.random.default_rng(seed)
+    out = []
+    for f in frames:
+        out.append(f)
+        while r.random() < .5:
+            out.append([np.clip(p + (r.integers(0, 40, p.shape) == 0) * r.integers(-9, 10, p.shape), 0, 255).astype(np.uint8) for p in out[-1]] if r.random() < .6 else out[-1])
+    return out[:len(frames)]
 
 
 def video(fmt, w, h, n, seed):
@@ -146,7 +170,7 @@ def main():
     have = subprocess.run([front.FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True).stdout.split()
     only, seed = os.environ.get("ONLY"), int(os.environ.get("SEED", "4"))
     maybe = [(*c, True) for c in randoms(random.Random(seed))]
-    cases = [(f, c, (56, 64), 12, False) for f, c in CASES] + maybe
+    cases = [(f, c, (56, 64), 12, False) for f, c in CASES] + [(*c, False) for c in CONTENT] + maybe
     left = [c for c in cases if any(f[0] not in have for chain in vision_ffmpeg_text.parse_graph(c[1]) for f in chain)]
     cases = [c for c in cases if c not in left and (not only or re.search(only, c[1]))]
     if left:
@@ -156,9 +180,11 @@ def main():
         fmt, graph, (w, h), n, some = case
         cmd = front.command(fmt, w, h, graph, "-filter_complex" if ";" in graph else "-vf", "-fps_mode passthrough")
         frames = video(fmt, w, h, n, i)
+        if re.search("decimate|thumbnail", graph):
+            frames = repeats(frames, i)
         try:
             models = {(): vision_ffmpeg.to_model(cmd, like=like, timing=TIMING)}
-            runs = list(vision_ffmpeg.groups(models[()], n))
+            runs = list(vision_ffmpeg.groups(models[()], n, frames.__getitem__))
         except ValueError as e:
             return None if some else str(e)
         for _, _, edges in runs:

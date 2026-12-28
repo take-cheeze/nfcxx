@@ -647,6 +647,44 @@ def _lagfun(f, o):
     return f
 
 
+# --- frames taken out by what is in them
+
+def _by_content(f, *op):
+    """The operation is done on the frames as they come in: the filters before it must not have changed them."""
+    f.flush()
+    fmt, w, h = f.first
+    untouched = ["x"] if len(f.sub) == 1 else [f"x{p}" for p in range(len(f.sub))]
+    if f.view or f.states or (f.fmt, f.w, f.h) != ("gray" if fmt == "gray8" else fmt, w, h) or f.names != untouched:
+        raise ValueError("behind a filter: it must be the first one that changes the video or takes frames out")
+    f.reorder(*op)
+    return f
+
+
+def _mpdecimate(f, o):
+    hi, lo = (_int(o, k, 64 * n, -2 ** 31, 2 ** 31 - 1) for k, n in (("hi", 12), ("lo", 5)))
+    most, keep = _int(o, "max", 0, -2 ** 31, 2 ** 31 - 1), _int(o, "keep", 0, 0, 2 ** 31 - 1)
+    return _by_content(f, "mpdecimate", hi, lo, most, keep, float(f32(_float(o, "frac", .33, 0, 1))))
+
+
+def _decimate(f, o):
+    cycle = _int(o, "cycle", 5, 2, 25)
+    bx, by = (_int(o, k, 32, 4, 512) for k in ("blockx", "blocky"))
+    if bx & bx - 1 or by & by - 1:
+        raise ValueError("blockx and blocky must be powers of two")
+    if switch(o.get("ppsrc", "0")) or switch(o.get("mixed", "0")):
+        raise ValueError("ppsrc, or mixed (frames that are not at equal times)")
+    if not f.timing:
+        raise ValueError("the times of the frames are not known here")
+    sw, sh = f.sub[min(1, len(f.sub) - 1)]  # of the chroma, not of an alpha plane
+    return _by_content(f, "decimate", cycle, float(_float(o, "dupthresh", 1.1, 0, 100)), float(_float(o, "scthresh", 15, 0, 100)),
+                       bx, by, int(switch(o.get("chroma", "1"))), sw, sh)
+
+
+def _thumbnail(f, o):
+    n = _int(o, "n", 100, 2, 1000)
+    return _by_content(f, "thumbnail", n, int(f.fmt in ("argb", "abgr")))
+
+
 def _streamselect(fs, o):
     order = o.get("map", "").split()
     if len(order) != 1:
@@ -694,5 +732,8 @@ FILTERS = {
     "interleave": (ALL, ["nb_inputs/n"], _interleave),
     "streamselect": (ALL, ["inputs", "map"], _streamselect),
     "freezeframes": (ALL, ["first", "last", "replace"], _freezeframes),
+    "mpdecimate": ((*P4, "yuva420p", "yuva422p", "yuva444p", "gbrp"), ["max", "keep", "hi", "lo", "frac"], one(_mpdecimate)),
+    "decimate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["cycle", "dupthresh", "scthresh", "blockx", "blocky", "ppsrc", "chroma", "mixed"], one(_decimate)),
+    "thumbnail": ((*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p"), ["n"], one(_thumbnail)),
     "lagfun": (PLANAR, ["decay", "planes"], one(_lagfun)),
 }

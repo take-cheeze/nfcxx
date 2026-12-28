@@ -44,6 +44,7 @@ import vision_ffmpeg_key
 import vision_ffmpeg_time
 import vision_ffmpeg_denoise
 import vision_ffmpeg_warp
+import vision_filters_content
 import vision_onnx
 import vision_swscale
 from vision_ffmpeg_filters import Results
@@ -162,6 +163,10 @@ class Frame:
             raise ValueError("behind a filter that goes from frame to frame")
         if any(v.startswith("fps:") for v in self.view):
             raise ValueError("behind fps")
+        if any(v.startswith("decimate:") for v in self.view):
+            raise ValueError("behind decimate, which changes the rate")
+        if any(v.split(":")[0] in vision_filters_content.NAMES for v in self.view) and op != ("setpts", "count"):
+            raise ValueError("behind a filter that keeps frames by what is in them: only setpts=N/FRAME_RATE/TB")
         if self.numbered():
             raise ValueError("behind a filter that counts the frames")
         self.view = (*self.view, ":".join(map(str, op)))
@@ -930,14 +935,44 @@ def _fps_source(a, b, how, i):
     return i * b // a if how == "up" else -(-(i + 1) * b // a) - 1
 
 
-def view_of(ops, have):
+class _Source:
+    """The frames of the video for scripts/vision_filters_content.py."""
+
+    def __init__(self, get, frames, release):
+        self.get, self.planes, self.done = get, frames, release
+
+    def there(self, j):
+        return self.get(j)[1] is None
+
+
+def _content(name, args, video):
+    made, kept = vision_filters_content.chosen(name, video, args), []
+
+    def get(i):
+        while len(kept) <= i:
+            j = next(made, None)
+            if j is None:
+                return None, len(kept)
+            kept.append(j)
+        return kept[i], None
+    return get
+
+
+def view_of(ops, have, frames=None, release=lambda j: None):
     """For the operations of Frame.reorder on a video that `have` is of (see groups): (that function for the video they make,
     the number that its frame i has in the video)."""
     def get(i):
         n = have(i)
         return (i, None) if n > i else (None, n)
-    for op in ops:
-        get = functools.lru_cache(maxsize=None)(_view(op, get))
+    for k, op in enumerate(ops):
+        name, *args = op.split(":")
+        if name in vision_filters_content.NAMES:
+            if k or frames is None:
+                raise ValueError(f"{name}: it needs the frames, which are not here")
+            get = _content(name, args, _Source(get, frames, release))
+        else:
+            get = _view(op, get)
+        get = functools.lru_cache(maxsize=None)(get)
 
     def has(i):
         got = get(i)
@@ -958,7 +993,7 @@ def keeps(ops, i):
         elif name == "fps":
             a, b = int(args[0]), int(args[1])
             i = max(0, _fps_source(a, b, args[2], i) - b // a - 2)  # the last frame may be taken again
-        elif name not in ("select", "setpts"):  # they go back: all are kept
+        elif name not in ("select", "setpts", *vision_filters_content.NAMES):  # they go back: all are kept
             return 0
     return i  # a frame that select keeps does not come before its number there
 
@@ -968,17 +1003,18 @@ class Numbers(list):
     counted = ()
 
 
-def groups(model, have):
+def groups(model, have, frames=None, release=lambda j: None):
     """How a model runs over a video, for each run: (the numbers of its input frames, how many of its results there are, its edges
     among those that the property names). have: the number of frames, or a function of i that says how many of the first i + 1
-    frames there are. So a video can be read on the way: only frames that `have` was asked for are used."""
+    frames there are. So a video can be read on the way: only frames that `have` was asked for are used. frames(j): the planes
+    of frame j, for the filters that keep frames by what is in them, which call release(j) for those that they drop."""
     if isinstance(have, int):
         have = functools.partial(lambda n, i: min(n, i + 1), have)
     w = window(model)
     first, step, full, least, end = (w[k][0] for k in ("first", "step", "full", "least", "end"))
     source = int
     if w["view"]:
-        have, source = view_of(w["view"], have)
+        have, source = view_of(w["view"], have, frames, release)
     n = have(least - 1)
     if 0 < n < least:
         raise ValueError(f"{n} frames: the filters want {least} or more")
