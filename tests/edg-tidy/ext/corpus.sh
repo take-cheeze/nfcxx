@@ -713,3 +713,26 @@ corpus_expect "corpus long double literals" 'google-runtime-float,google-runtime
 2:220: warning: 'long double' type is not portable and should not be used [google-runtime-float]
 EOF
 )"
+
+echo "=== corpus: long double in macro arguments ==="
+cat > "$TMP/corpus_runtime_float.cpp" <<'EOF'
+long double f(long double x);
+void g(__builtin_va_list ap){ long double a[2] = {1.25L, 2.5l}; auto b = 1.0L; long c = 1L; long long d = 2LL; unsigned long e = 3UL; long double h = __builtin_va_arg(ap, long double); (void)sizeof(long double); (void)(long double)a[0]; }
+#define CHECK(x) (void)(x)
+void h(){ CHECK(1.5L == 1.5L); CHECK(sizeof(long double)); long double d = 2.0L; }
+EOF
+corpus_expect "corpus long double in macro arguments" 'google-runtime-float' "$TMP/corpus_runtime_float.cpp" "$(cat <<'EOF'
+1:1: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+1:15: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:31: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:51: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:58: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:74: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:135: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:172: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:199: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:220: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+4:60: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+4:76: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+EOF
+)"

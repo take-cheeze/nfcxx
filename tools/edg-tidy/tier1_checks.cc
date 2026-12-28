@@ -3791,7 +3791,6 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_comma = filter.is_enabled("readability-trailing-comma");
   const bool do_concise = filter.is_enabled("readability-use-concise-preprocessor-directives");
   const bool do_lambda = is_cpp && filter.is_enabled("readability-redundant-lambda-parameter-list");
-  const bool do_float = filter.is_enabled("google-runtime-float");
   const bool do_parens = filter.is_enabled("readability-redundant-parentheses");
   const bool do_nested = filter.is_enabled("readability-redundant-nested-if");
   const bool do_ifelse = filter.is_enabled("readability-inconsistent-ifelse-braces");
@@ -3896,14 +3895,6 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       report(t, "portability-no-assembler", "do not use inline assembler in safety-critical code");
     }
 
-    if (do_float && t.text == "long" && id(i + 1, "double")) {
-      report(t, "google-runtime-float", "'long double' type is not portable and should not be used");
-    }
-    if (do_float && t.kind == EDG_TOK_NUMBER && (t.text.back() == 'L' || t.text.back() == 'l') &&
-        is_floating_literal(t.text)) {
-      report(t, "google-runtime-float",
-             "'long double' type from literal suffix 'L' is not portable and should not be used");
-    }
 
     if (do_variadic && t.kind == EDG_TOK_ELLIPSIS && kind(i + 1) == EDG_TOK_RPAREN && i > 0 &&
         (kind(i - 1) == EDG_TOK_COMMA || kind(i - 1) == EDG_TOK_LPAREN)) {
@@ -4502,12 +4493,13 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                                const std::unordered_set<std::string> &header_macros, bool is_cpp,
                                const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_magic = filter.is_enabled("readability-magic-numbers");
+  const bool do_float = filter.is_enabled("google-runtime-float");
   const bool do_cast = is_cpp && filter.is_enabled("google-readability-casting");
   const bool do_emplace = is_cpp && filter.is_enabled("modernize-use-emplace");
   const bool do_vector = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
   const bool do_find = is_cpp && filter.is_enabled("performance-faster-string-find");
   const bool do_loop = is_cpp && filter.is_enabled("modernize-loop-convert");
-  if (!(do_magic || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
+  if (!(do_magic || do_float || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
 
   const size_t n = toks.size(), npos = std::string::npos;
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
@@ -4561,16 +4553,18 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   /* clang-tidy says nothing of an integer written in a function-like macro's
      arguments (a floating literal it does report), or of any number in the
      range of a range-based `for`. */
-  std::vector<bool> unnamed(n, false);
-  if (do_magic) {
+  std::vector<bool> unnamed(n, false), in_macro(n, false);
+  if (do_magic || do_float) {
     std::unordered_set<std::string> fn_macros = header_macros;
     for (const MacroDef &m : macros) fn_macros.insert(m.name);
+    fn_macros.insert("va_arg");
     size_t macro_end = 0; /* one past the last token already marked */
     for (size_t i = 0; i + 1 < n; ++i) {
       if (ident(i) && kind(i + 1) == EDG_TOK_LPAREN && i >= macro_end && fn_macros.count(toks[i].text)) {
         const size_t close = find_matching(toks, i + 1);
         if (close == npos) continue;
         for (size_t k = i + 2; k < close; ++k) {
+          in_macro[k] = true;
           if (kind(k) == EDG_TOK_NUMBER && !is_floating_literal(toks[k].text)) unnamed[k] = true;
         }
         macro_end = close;
@@ -4733,6 +4727,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           report(t, "readability-magic-numbers",
                  t.text + " is a magic number; consider replacing it with a named constant");
         }
+      }
+    }
+
+    /* Nothing a function-like macro was given is reported. */
+    if (do_float && !in_macro[i]) {
+      if (t.text == "long" && i + 1 < n && is(i + 1, "double")) {
+        report(t, "google-runtime-float", "'long double' type is not portable and should not be used");
+      } else if (t.kind == EDG_TOK_NUMBER && (t.text.back() == 'L' || t.text.back() == 'l') &&
+                 is_floating_literal(t.text)) {
+        report(t, "google-runtime-float",
+               "'long double' type from literal suffix 'L' is not portable and should not be used");
       }
     }
 
