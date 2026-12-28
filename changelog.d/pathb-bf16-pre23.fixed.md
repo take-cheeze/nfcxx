@@ -1,0 +1,1 @@
+- Path B builds `__bf16` in C and in C++ before 23 itself, instead of refusing it and falling back to the gcc backend.
