@@ -1,0 +1,1 @@
+- `nfcxx nix-build` and `nfcxx nix-instantiate` take `--eval-store DIR`, as `nix build` does.

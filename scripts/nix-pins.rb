@@ -95,9 +95,34 @@ check = ARGV.delete("--check")
 abort "usage: ruby scripts/nix-pins.rb [--check|--remind]" unless ARGV.empty?
 pins = File.file?(PINS) ? JSON.parse(File.read(PINS)) : {}
 bad = false
+# the archives of "nfcxx nix" (nix/stages.nix): the URLs and SHA-256 pins of its setup scripts
+def archives
+  text = ->(f) { File.read("#{ROOT}/scripts/#{f}") }
+  sqlite = text.("setup-sqlite.rb")
+  zstd = text.("setup-zstd.rb")
+  list = { "sqlite" => [sqlite[/^ZIP_URL = "(.*)"$/, 1], sqlite[/^ZIP_SHA256 = "(\h{64})"$/, 1]],
+           "zstd" => [zstd[/^URL = "(.*)"$/, 1]&.gsub('#{VERSION}', zstd[/^VERSION = "(.*)"$/, 1].to_s), zstd[/^SHA256 = "(\h{64})"$/, 1]] }
+  text.("setup-curl.rb").scan(/^  "([\w-]+)" => \["(https:[^"]+)", "(\h{64})"\],$/) { |name, url, sum| list[name] = [url, sum] }
+  abort "nix-pins: the setup scripts do not have the five archives" unless list.size == 5 && list.values.flatten.all?
+  list.to_h { |name, (url, sum)| [name, { "url" => url, "sha256" => sum }] }
+end
+archives.each do |name, pin|
+  want[name] = pin
+end
 want.each do |name, pin|
-  dir = "#{ROOT}/#{checkouts[name]}"
   have = pins[name] || {}
+  unless checkouts[name]
+    next unless check
+
+    if have == pin
+      puts "ok   #{name}: URL and hash"
+    else
+      bad = true
+      puts "FAIL #{name}: nix/pins.json has another URL or hash than its setup script: ruby scripts/nix-pins.rb"
+    end
+    next
+  end
+  dir = "#{ROOT}/#{checkouts[name]}"
   same = have.reject { |k, _| k == "hash" } == pin
   here = File.exist?("#{dir}/.git") && system("git", "-C", dir, "cat-file", "-e", "#{pin['rev']}^{commit}", err: File::NULL)
   pin["hash"] = if here then hash_of(dir, pin["rev"], pin["dirs"])

@@ -234,6 +234,7 @@ void elsewhereCan(const Str &command, const Strs &pos) {
                           "eval", "flake", "hash", "key", "config", "nar", "search", "registry", "repl"};
   const Str c = command == "store" ? "store " + (pos.empty() ? "" : pos[0]) : command;
   if (elsewhere[0] == '/' && StrSet{"run", "shell", "develop", "print-dev-env"}.count(c)) return;   // main.cpp: thereInstead()
+  if (elsewhere[0] == '/' && (c == "nix-build" || c == "nix-instantiate")) return;   // old.cpp
   if (elsewhere[0] == '/' && !can.count(c)) throw Error("'nix " + c + "' does not work with '--eval-store'");
   if (!can.count(c)) throw Error("'nix " + c + "' does not work with '--store " + plainUri(elsewhere) + "': only on a store in a directory");
 }
