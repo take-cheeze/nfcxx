@@ -1394,6 +1394,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ON
   fi
 fi
 
+# CONST_FINAL: a closed-world program calls mrbbc_consts_final (lower/const_final.rb runs what it refuses); a --module image and
+# --no-const-final do not.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_final_calls == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/const_final_calls.rite" "$dir/const_final.rb" > /dev/null 2>&1
+  calls() { "$work/lower" --value="$VALUE" "$@" "$work/const_final_calls.rite" 2> /dev/null | grep -c '&"mrbbc_consts_final"'; }
+  on=$(calls) off=$(calls --no-const-final) module=$(calls --module=100,100)
+  if [ "$on" != 1 ] || [ "$off" != 0 ] || [ "$module" != 0 ]; then
+    echo "FAIL const_final_calls: $on calls (1 expected), $off with --no-const-final and $module with --module (0 expected)"
+    fail=1
+  fi
+fi
+
 # A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
 # one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
 # top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).

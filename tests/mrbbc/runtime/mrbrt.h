@@ -1516,6 +1516,7 @@ void mrbbc_sum_init(MV *dst, const MV *recv, const MV *init, const MV *blk);
 void mrbbc_core_named(MV *dst, const MV *recv, const char *name);
 void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path);
 void mrbbc_autoload_path(MV *dst, const MV *recv, const MV *name);
+void mrbbc_consts_final(void);
 void mrbbc_freeze_constants(MV *dst, const MV *recv);
 /* Float#finite? (which 0), nan? (1) and infinite? (2) */
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
