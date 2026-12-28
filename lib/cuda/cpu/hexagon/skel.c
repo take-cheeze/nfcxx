@@ -14,6 +14,7 @@
 #include "qurt.h"
 #include "AEEStdErr.h"
 #include "HAP_power.h"
+#include "HAP_compute_res.h"
 #include "tg_graph.h"
 #include "kernel_rt.h"
 #include "hexagon_protocol.h"
@@ -24,6 +25,15 @@ extern unsigned long long HAP_perf_get_time_us(void);
 extern const nfc_module *const __start_nfc_modules[] __attribute__((visibility("hidden")));
 extern const nfc_module *const __stop_nfc_modules[] __attribute__((visibility("hidden")));
 static u32 modules(void) { return (u32)(__stop_nfc_modules - __start_nfc_modules); }
+/* The kernels written by hand (NFC_NATIVES): a list for each file of them, if the program has any. */
+extern const nfc_native *const __start_nfc_native_lists[] __attribute__((visibility("hidden"), weak));
+extern const nfc_native *const __stop_nfc_native_lists[] __attribute__((visibility("hidden"), weak));
+static const nfc_native *native_of(const char *name) {
+  for (const nfc_native *const *p = __start_nfc_native_lists; p && p < __stop_nfc_native_lists; p++)
+    for (const nfc_native *n = *p; n && n->name; n++)
+      if (!strcmp(n->name, name)) return n;
+  return 0;
+}
 
 static int g_perf_refs;
 static char g_perf_ctx;
@@ -52,12 +62,18 @@ static void worker(void *a) {
   for (;;) {
     qurt_sem_down(&w->go);
     if (w->quit) break;
+    /* a kernel written by hand may use the vector unit; a worker that gets none of its contexts runs the compiled kernel */
+    nfc_launch own = *g_l;
+    own.worker = (u32)(w - g_w);
+    const int hvx = own.native && qurt_hvx_lock(QURT_HVX_MODE_128B) == 0;
+    if (!hvx) own.native = 0;
     for (;;) {
       const u32 b = __atomic_fetch_add(&g_next, g_step, __ATOMIC_RELAXED);
       if (b >= g_blocks) break;
       const u32 e = g_blocks - b < g_step ? g_blocks : b + g_step;
-      if (nfc_run_blocks(g_l, b, e, w->stack)) __atomic_store_n(&g_bad, 1, __ATOMIC_RELAXED);
+      if (nfc_run_blocks(&own, b, e, w->stack)) __atomic_store_n(&g_bad, 1, __ATOMIC_RELAXED);
     }
+    if (hvx) qurt_hvx_unlock();
     qurt_sem_up(&g_done);
   }
   qurt_thread_exit(0);
@@ -110,22 +126,36 @@ static int launch(const nfc_launch *l, int threads) {
   return g_bad ? AEE_EFAILED : 0;
 }
 
-/* ---- device memory: the heap, each block after a header that says where it starts */
+/* ---- device memory: the heap, each block after a header that says where it starts. The blocks are in a list, so that the memory
+ * of a client that ended without a word (it was killed) can be given back: when the program is closed, and when its next client
+ * starts (NFC_OP_RESET). */
+typedef struct mem { void *raw; struct mem *prev, *next; } mem_t;
+static mem_t *g_mem;
 static void *dev_alloc(u32 size) {
   char *raw = (char *)malloc((size_t)size + 256);
   if (!raw) return 0;
   char *p = (char *)(((uintptr_t)raw + 128 + 127) & ~(uintptr_t)127);
-  ((void **)p)[-1] = raw;
+  mem_t *m = (mem_t *)p - 1;
+  m->raw = raw; m->prev = 0; m->next = g_mem;
+  if (g_mem) g_mem->prev = m;
+  g_mem = m;
   return p;
 }
-static void dev_free(void *p) { if (p) free(((void **)p)[-1]); }
+static void dev_free(void *p) {
+  if (!p) return;
+  mem_t *m = (mem_t *)p - 1;
+  if (m->prev) m->prev->next = m->next; else g_mem = m->next;
+  if (m->next) m->next->prev = m->prev;
+  free(m->raw);
+}
+static void dev_free_all(void) { while (g_mem) dev_free(g_mem + 1); }
 
 /* ---- FastRPC methods */
 static int g_opens;
 int tg_graph_open(const char *uri, remote_handle64 *h) { perf_vote(); g_opens++; *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
 int tg_graph_close(remote_handle64 h) {
   perf_release();
-  if (g_opens > 0 && --g_opens == 0) pool_stop();
+  if (g_opens > 0 && --g_opens == 0) { pool_stop(); dev_free_all(); }
   free((void *)(uintptr_t)h);
   return 0;
 }
@@ -165,6 +195,7 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
       return 0;
     }
     case NFC_OP_FREE: dev_free((void *)(uintptr_t)rd32(r)); return 0;
+    case NFC_OP_RESET: dev_free_all(); return 0;
     case NFC_OP_WRITE: {
       const u32 a = rd32(r), n = rd32(r);
       if (r->p + n > r->end) return AEE_EBADPARM;
@@ -186,7 +217,7 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
       memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n);
       return 0;
     }
-    case NFC_OP_LAUNCH: {   /* module, kernel, grid, block, dynamic shared bytes, argument bytes, the arguments */
+    case NFC_OP_LAUNCH: {   /* module, kernel, grid, block, dynamic shared bytes, argument bytes, the arguments -> microseconds, blocks by hand */
       const u32 m = rd32(r), ki = rd32(r);
       nfc_launch l;
       for (int i = 0; i < 3; i++) l.grid[i] = rd32(r);
@@ -200,10 +231,30 @@ static u32 command(u32 op, rd_t *r, wr_t *w, int threads) {
       if (n > sizeof args) return AEE_EBADPARM;
       memcpy(args, r->p, n);
       l.args = args;
+      l.native = native_of(l.k->name);
+      l.vtcm = 0;
+      u32 by_hand = 0;
+      l.by_hand = &by_hand;
+      unsigned int vtcm_ctx = 0;
+      if (l.native && l.native->vtcm) {   /* VTCM for the launch; without it the compiled kernel runs */
+        compute_res_attr_t attr;
+        void *p = 0;
+        unsigned int got = 0;
+        const unsigned int want = (l.native->vtcm + 0xffffu) & ~0xffffu;
+        HAP_compute_res_attr_init(&attr);
+        HAP_compute_res_attr_set_vtcm_param_v2(&attr, want, 0, 0);
+        if ((vtcm_ctx = HAP_compute_res_acquire(&attr, 100000))) HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &p, &got);
+        if (!p || got < want || ((uintptr_t)p & ((want < 0x10000u ? want : 0x10000u) - 1))) l.native = 0;
+        else l.vtcm = (u8 *)p;
+      }
+      if (l.native && l.native->begin) l.native->begin(&l);
       const unsigned long long t0 = HAP_perf_get_time_us();
       const int rc = launch(&l, threads);
       const unsigned long long us = HAP_perf_get_time_us() - t0;
+      if (vtcm_ctx) HAP_compute_res_release(vtcm_ctx);
       wr(w, &us, 8);
+      wr32(w, by_hand);
+      wr32(w, l.native != 0);
       return (u32)rc;
     }
   }

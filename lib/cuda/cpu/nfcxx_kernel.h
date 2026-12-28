@@ -61,12 +61,30 @@ void nfc_rt_trap(nfc_thr *T);
 // A module: its kernels, its variables in global memory, and its scheduler (kernel_rt.c is part of every module).
 typedef struct { const char *name; void (*fn)(nfc_thr *); u32 args_size, shared_size, flags, stack, nparams; const u32 *params; } nfc_kernel;
 typedef struct { const char *name; u32 off, size; } nfc_var;
+struct nfc_launch;
+// A kernel written by hand for the processor, which runs in place of the compiled kernel of that name (NFCXX_CUDA_NATIVE,
+// docs/notes/cuda-cpu.md). block() does all threads of one block of a launch; 0 leaves that block to the compiled kernel.
+// A kernel that names an amount of `vtcm` gets that much memory for the time of a launch (l->vtcm, at an address of that alignment
+// up to 64 KB): on a Hexagon DSP it is in VTCM, where the vector unit's gathers work. When the DSP has none to give, the launch
+// runs the compiled kernel. begin() is called once before the blocks of a launch, on a thread without the vector unit.
+typedef struct nfc_native {
+  const char *name;
+  int (*block)(const struct nfc_launch *l, const u32 *block3);
+  u32 vtcm;
+  void (*begin)(const struct nfc_launch *l);
+} nfc_native;
 typedef struct nfc_launch {
   const nfc_kernel *k;
   u32 grid[3], block[3];
   const u8 *args;     // packed at the offsets of k->params
   u32 dyn_shared;     // bytes of dynamic shared memory
+  const nfc_native *native;
+  u8 *vtcm;           // the memory that the native kernel asked for
+  u32 *by_hand;       // where the blocks that the native kernel did are counted, or null
+  u32 worker;         // which of the threads that run the launch's blocks this is, from 0
 } nfc_launch;
+// where argument i of a launch is (k->params has the offset and the size of each)
+#define NFC_ARG(l, i) ((l)->args + (l)->k->params[2 * (i)])
 typedef struct {
   u32 magic, nkernels;
   const nfc_kernel *kernels;
@@ -85,6 +103,12 @@ typedef struct {
 #ifndef NFC_TABLE
 #define NFC_TABLE __attribute__((visibility("default")))
 #endif
+// A file of kernels written by hand names them once: NFC_NATIVES({"kernel", block_function}, ...). A shared object gives the list
+// as its symbol nfc_natives; in one program (the Hexagon target) the section nfc_native_lists has a pointer to each list.
+#define NFC_NATIVES(...) \
+  static const nfc_native nfc_natives_list[] = {__VA_ARGS__, {0, 0, 0, 0}}; \
+  static const nfc_native *const nfc_natives_ref __attribute__((section("nfc_native_lists"), used)) = nfc_natives_list; \
+  NFC_TABLE const nfc_native *const nfc_natives __attribute__((unused)) = nfc_natives_list
 enum { NFC_K_SYNC = 1, NFC_K_DYN = 2 };   // the kernel waits somewhere (it needs fibers); it has dynamic shared memory
 
 NFC_INLINE u32 nfc_float_bits(nfc_thr *T, f32 x) { (void)T; union { f32 f; u32 u; } v; v.f = x; return v.u; }

@@ -11,6 +11,8 @@ enum {
   NFC_OP_READ,       /* address, bytes -> the data */
   NFC_OP_FILL,       /* address, value, bytes */
   NFC_OP_COPY,       /* to, from, bytes */
-  NFC_OP_LAUNCH      /* module, kernel, grid x y z, block x y z, dynamic shared bytes, argument bytes, the arguments -> microseconds (u64) */
+  NFC_OP_LAUNCH,     /* module, kernel, grid x y z, block x y z, dynamic shared bytes, argument bytes, the arguments -> microseconds (u64),
+                        the blocks that a kernel written by hand did, 1 when the launch had such a kernel */
+  NFC_OP_RESET       /* all device memory is given back: a client's first word, since the one before it may have been killed */
 };
 #endif

@@ -18,7 +18,21 @@ build() {   # NAME FLAGS...
   fi
   echo "ok   $n.cu builds"
 }
-build target & build fmad NFCXX_CUDA_FMAD=0 & wait
+# Kernels written by hand in place of compiled ones (tests/cuda/native): native.cu's kernel with kernels.c, and the vector
+# operations of lib/cuda/cpu/native/lanes.h (lanes.cu, lanes_kernel.c) against the host's (lanes_expect.c).
+nat=$root/tests/cuda/native
+build_native() {   # NAME OBJECTS...
+  local n=$1; shift
+  if ! NFCXX_BACKEND=gcc "$root/nfcxx" -std=c++17 -I"$root/lib/vulkan" -I"$root/lib/cuda/host" "$nat/$n.cu" "$@" \
+      -L"$root/build" -lnfcxx_cudart_cpu -Wl,-rpath,"$root/build" -lm -o "$out/$n" > "$out/log.$n" 2>&1; then
+    echo "FAIL $n.cu does not build"; tail -n 20 "$out/log.$n"; return 1
+  fi
+  echo "ok   $n.cu builds"
+}
+"${CC:-cc}" -O2 -fno-math-errno -I"$root/lib/cuda/cpu" -c "$nat/lanes_expect.c" -o "$out/lanes_expect.o" || { echo "FAIL lanes_expect.c"; exit 1; }
+"$root/scripts/nfcxx-cuda-native.sh" cpu "$out/kernels.so" "$nat/kernels.c" && "$root/scripts/nfcxx-cuda-native.sh" cpu "$out/lanes.so" "$nat/lanes_kernel.c" ||
+  { echo "FAIL scripts/nfcxx-cuda-native.sh cpu"; exit 1; }
+build target & build fmad NFCXX_CUDA_FMAD=0 & build_native native & build_native lanes "$out/lanes_expect.o" & wait
 for t in target fmad; do
   [ -x "$out/$t" ] || { rc=1; continue; }
   for threads in 1 4; do
@@ -26,4 +40,18 @@ for t in target fmad; do
     [ $s = 0 ] && echo "ok   $t.cu runs on $threads threads" || { cat "$out/run"; echo "FAIL $t.cu on $threads threads: status $s"; rc=1; }
   done
 done
+run() {   # WHAT COMMAND...
+  local what=$1; shift
+  timeout 120 "$@" > "$out/run" 2>&1; local s=$?
+  [ $s = 0 ] && echo "ok   $what" || { cat "$out/run"; echo "FAIL $what: status $s"; rc=1; }
+}
+if [ -x "$out/native" ] && [ -x "$out/lanes" ]; then
+  run "native.cu runs as compiled" "$out/native"
+  for threads in 1 4; do
+    run "native.cu runs with its kernel written by hand on $threads threads" env NFCXX_CPU_THREADS=$threads NFCXX_CUDA_NATIVE="$out/kernels.so" "$out/native" native
+  done
+  run "lanes.cu: the vector operations are the host's" env NFCXX_CUDA_NATIVE="$out/lanes.so" "$out/lanes"
+else
+  rc=1
+fi
 exit $rc

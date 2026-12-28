@@ -234,6 +234,10 @@ int nfc_run_blocks(const nfc_launch *l, u64 first, u64 last, void *work) {
   memset(S->thr, 0, fibers * sizeof(nfc_thr));
   for (u64 b = first; b < last && !S->trapped; b++) {
     const u32 block3[3] = {(u32)(b % l->grid[0]), (u32)(b / l->grid[0] % l->grid[1]), (u32)(b / ((u64)l->grid[0] * l->grid[1]))};
+    if (l->native && l->native->block(l, block3)) {
+      if (l->by_hand) __atomic_fetch_add(l->by_hand, 1, __ATOMIC_RELAXED);
+      continue;
+    }
     if (S->fibers) {
       nfc_block_fibers(S, block3);
     } else if (setjmp(S->trap) == 0) {

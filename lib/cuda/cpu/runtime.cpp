@@ -17,10 +17,15 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -82,6 +87,17 @@ namespace {
 
 struct Ctx;
 Ctx *ctx();
+// NFCXX_CUDA_NATIVE: files of kernels written by hand, with colons between them (shared objects; objects for the Hexagon target)
+std::vector<std::string> native_files() {
+  std::vector<std::string> v;
+  const char *e = std::getenv("NFCXX_CUDA_NATIVE");
+  for (std::string t = e ? e : ""; !t.empty();) {
+    const size_t c = t.find(':');
+    if (c) v.push_back(t.substr(0, c));
+    t = c == std::string::npos ? "" : t.substr(c + 1);
+  }
+  return v;
+}
 std::recursive_mutex g_lock;
 using Lock = std::lock_guard<std::recursive_mutex>;
 cudaError_t g_last = cudaSuccess;
@@ -150,13 +166,22 @@ struct Ctx {
   size_t used = 0;
   int trace = 0;
   std::map<std::string, std::pair<double, uint64_t>> times;
+  std::map<std::string, std::pair<uint64_t, uint64_t>> hand;   // of a kernel written by hand: the blocks it did, and all blocks
+  unsigned char *native_mem = nullptr;
+  size_t native_mem_size = 0;
+  std::map<std::string, const nfc_native *> natives;   // NFCXX_CUDA_NATIVE: kernels written by hand, by the name of the kernel
   void report() const {
     std::vector<std::pair<double, std::string>> v;
     double all = 0;
     for (const auto &t : times) { v.push_back({t.second.first, t.first}); all += t.second.first; }
     std::sort(v.rbegin(), v.rend());
     std::fprintf(stderr, "nfcxx-cpu: %.1f ms in kernels\n", all);
-    for (const auto &t : v) std::fprintf(stderr, "  %10.1f ms %8llu launches  %s\n", t.first, static_cast<unsigned long long>(times.at(t.second).second), t.second.c_str());
+    for (const auto &t : v) {
+      std::fprintf(stderr, "  %10.1f ms %8llu launches  %s", t.first, static_cast<unsigned long long>(times.at(t.second).second), t.second.c_str());
+      auto h = hand.find(t.second);
+      if (h != hand.end()) std::fprintf(stderr, "  (by hand: %llu of %llu blocks)", static_cast<unsigned long long>(h->second.first), static_cast<unsigned long long>(h->second.second));
+      std::fputc('\n', stderr);
+    }
   }
   Ctx() {
     if (const char *t = std::getenv("NFCXX_CPU_TRACE")) trace = std::atoi(t);
@@ -165,6 +190,13 @@ struct Ctx {
     n = std::max(1u, std::min(n, 256u));
     pool = std::make_unique<Pool>(n);
     work.resize(n);
+    for (const std::string &f : native_files()) {
+      if (f.size() > 2 && f.compare(f.size() - 2, 2, ".o") == 0) continue;   // an object: of the Hexagon target's program
+      void *h = dlopen(f.c_str(), RTLD_NOW | RTLD_LOCAL);
+      const nfc_native *const *list = h ? static_cast<const nfc_native *const *>(dlsym(h, "nfc_natives")) : nullptr;
+      if (!list) { std::fprintf(stderr, "nfcxx: NFCXX_CUDA_NATIVE: %s is not a shared object with NFC_NATIVES (%s)\n", f.c_str(), h ? "no nfc_natives" : dlerror()); continue; }
+      for (const nfc_native *x = *list; x && x->name; x++) natives.emplace(x->name, x);
+    }
     std::atexit([] { g_ended = true; if (ctx()->trace) ctx()->report(); });   // as the other runtimes: the device is gone when the program ends
   }
   cudaError_t launch(const Launch &l) {
@@ -174,6 +206,16 @@ struct Ctx {
     nl.block[0] = l.block.x; nl.block[1] = l.block.y; nl.block[2] = l.block.z;
     nl.args = l.args.data();
     nl.dyn_shared = l.smem;
+    if (!natives.empty()) { auto it = natives.find(l.kernel->name); if (it != natives.end()) nl.native = it->second; }
+    if (nl.native && nl.native->vtcm) {   // the memory it asked for: ordinary memory here
+      const size_t want = (static_cast<size_t>(nl.native->vtcm) + 0xffff) & ~static_cast<size_t>(0xffff);
+      if (native_mem_size < want) { std::free(native_mem); native_mem = static_cast<unsigned char *>(std::aligned_alloc(0x10000, want)); native_mem_size = native_mem ? want : 0; }
+      nl.vtcm = native_mem;
+      if (!native_mem) nl.native = nullptr;
+    }
+    if (nl.native && nl.native->begin) nl.native->begin(&nl);
+    uint32_t by_hand = 0;
+    nl.by_hand = &by_hand;
     const uint64_t blocks = static_cast<uint64_t>(l.grid.x) * l.grid.y * l.grid.z, threads = static_cast<uint64_t>(l.block.x) * l.block.y * l.block.z;
     if (!blocks || !threads) return cudaErrorInvalidValue;
     if (threads > 1024) return cudaErrorInvalidValue;
@@ -187,14 +229,17 @@ struct Ctx {
     if (trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %ux%ux%u blocks of %ux%ux%u ...\n", l.kernel->name.c_str(), l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
     pool->run([&](unsigned i) {
       if (work[i].size() < need) work[i].resize(need);
+      nfc_launch own = nl;
+      own.worker = i;
       for (uint64_t b; (b = next.fetch_add(step)) < blocks;)
-        if (mod->run_blocks(&nl, b, std::min(blocks, b + step), work[i].data())) bad = 1;
+        if (mod->run_blocks(&own, b, std::min(blocks, b + step), work[i].data())) bad = 1;
     }, workers);
     if (trace) {   // NFCXX_CPU_TRACE=1: the time of each kernel at the end; 2: each launch as it is made, too
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       auto &e = times[l.kernel->name];
       e.first += ms;
       e.second++;
+      if (nl.native) { auto &h = hand[l.kernel->name]; h.first += by_hand; h.second += blocks; }
       if (trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %.3f ms%s\n", l.kernel->name.c_str(), ms, bad ? " FAILED" : "");
     }
     return bad ? cudaErrorLaunchFailure : cudaSuccess;
@@ -226,12 +271,12 @@ struct Remote {
   static uint32_t get(const std::string &b, size_t at) { uint32_t v = 0; if (at + 4 <= b.size()) std::memcpy(&v, b.data() + at, 4); return v; }
   static cudaError_t status(uint32_t s) { return s == 0 ? cudaSuccess : s == 2 /* AEE_ENOMEMORY */ ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure; }
 
-  bool talk(onnx_remote::Request &rq, onnx_remote::Response &rs) {
+  bool talk(onnx_remote::Request &rq, onnx_remote::Response &rs, bool quiet = false) {
     for (int attempt = 0; attempt < 2; attempt++) {
       std::string err;
       if (fd < 0) fd = onnx_remote::connect_tcp(host, port);
       if (fd >= 0 && onnx_remote::send_request(fd, rq, err) && onnx_remote::receive_response(fd, rs, err)) {
-        if (!rs.ok) std::fprintf(stderr, "nfcxx: the Hexagon worker: %s\n", rs.error.c_str());
+        if (!rs.ok && !quiet) std::fprintf(stderr, "nfcxx: the Hexagon worker: %s\n", rs.error.c_str());
         return rs.ok;
       }
       if (fd >= 0) onnx_remote::close_socket(fd);
@@ -307,6 +352,57 @@ struct Remote {
     for (char c : s) r += c == '\'' ? std::string("'\\''") : std::string(1, c);
     return r + "'";
   }
+  // A process that is killed does not unload its program, and the worker keeps it and its device memory. So each process writes
+  // its program and its number to a file of the worker (in XDG_STATE_HOME or ~/.local/state, nfcxx/hexagon-HOST-PORT), and unloads
+  // the programs that the file has of processes that are gone. add: this process starts; otherwise it ends.
+  void remember(bool add) {
+    const char *x = std::getenv("XDG_STATE_HOME"), *h = std::getenv("HOME");
+    std::string dir = x && *x ? x : h && *h ? std::string(h) + "/.local/state" : "";
+    if (dir.empty()) return;
+    dir += "/nfcxx";
+    std::string safe = host;
+    for (char &c : safe) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') c = '_';
+    const std::string path = dir + "/hexagon-" + safe + "-" + std::to_string(port);
+    mkdir(dir.substr(0, dir.rfind('/')).c_str(), 0700);
+    mkdir(dir.c_str(), 0700);
+    const int f = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (f < 0) return;
+    if (flock(f, LOCK_EX) == 0) {
+      std::string text, keep;
+      char b[4096];
+      for (ssize_t n; (n = ::read(f, b, sizeof b)) > 0;) text.append(b, static_cast<size_t>(n));
+      std::set<std::string> live, gone;
+      for (size_t p = 0; p < text.size();) {
+        const size_t e = std::min(text.find('\n', p), text.size()), sp = text.find(' ', p);
+        if (sp != std::string::npos && sp < e) {
+          const std::string prog = text.substr(p, sp - p);
+          const long pid = std::atol(text.c_str() + sp + 1);
+          if (pid == static_cast<long>(getpid())) {
+          } else if (pid > 0 && (kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)) {
+            live.insert(prog);
+            keep += text.substr(p, e - p) + "\n";
+          } else {
+            gone.insert(prog);
+          }
+        }
+        p = e + 1;
+      }
+      if (add) {
+        for (const std::string &prog : gone) {
+          if (prog == id || live.count(prog)) continue;
+          onnx_remote::Request bye;
+          bye.op = "unload";
+          bye.artifact_id = prog;
+          onnx_remote::Response r;
+          talk(bye, r, true);
+        }
+        keep += id + " " + std::to_string(getpid()) + "\n";
+      }
+      if (ftruncate(f, 0) == 0 && lseek(f, 0, SEEK_SET) == 0 && ::write(f, keep.data(), keep.size()) < 0) {}
+      flock(f, LOCK_UN);
+    }
+    close(f);
+  }
   // The program: the modules linked with the DSP's side, loaded on the worker, and what it says of its kernels.
   cudaError_t connect() {
     if (up) return cudaSuccess;
@@ -332,7 +428,9 @@ struct Remote {
     const char *tmp = std::getenv("TMPDIR");
     std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/nfcxx-hexagon-XXXXXX";
     if (!mkdtemp(&dir[0])) return cudaErrorUnknown;
-    std::string cmd = quoted(tc[0]) + " -Bdynamic -shared -export-dynamic -o " + quoted(dir + "/tg_graph.so") + " " + quoted(skel + "/skel_rpc.o") + " " + quoted(skel + "/skel.o") + " " +
+    // -Bsymbolic: the program's own functions (libm's and libgcc's too) are the ones it calls. The DSP's loader would give it those
+    // of a program that was loaded before it, and they are gone when that one is unloaded.
+    std::string cmd = quoted(tc[0]) + " -Bdynamic -shared -Bsymbolic -export-dynamic -o " + quoted(dir + "/tg_graph.so") + " " + quoted(skel + "/skel_rpc.o") + " " + quoted(skel + "/skel.o") + " " +
                       quoted(skel + "/kernel_rt.o");
     for (size_t i = 0; i < libs.size(); i++) {
       const std::string o = dir + "/m" + std::to_string(i) + ".o";
@@ -342,11 +440,14 @@ struct Remote {
       libs[i]->module = static_cast<uint32_t>(i);
       cmd += " " + quoted(o);
     }
+    for (const std::string &f : native_files()) cmd += " " + quoted(f);
     cmd += " " + quoted(tc[1] + "/libm.a") + " " + quoted(tc[1] + "/libgcc.a") + " " + quoted(tc[1] + "/libgcc.so") + " 1>&2";
     if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "nfcxx: the program for the DSP does not link (%s)\n", dir.c_str()); return cudaErrorInvalidKernelImage; }
     const std::string so = slurp(dir + "/tg_graph.so");
     const std::string io = std::to_string(NFC_IO_BYTES);
-    const std::string program = "ncalls 1\nthreads 4\noutput_bytes " + io + "\noutput_align 128\ninput 0 2 " + io + " 0\noutput 2 " + io + " " + io + "\n";
+    const char *th = std::getenv("NFCXX_HEXAGON_THREADS");   // the DSP's threads for a launch's blocks, 1 to 4
+    const std::string threads = std::to_string(std::max(1, std::min(4, th && *th ? std::atoi(th) : 4)));
+    const std::string program = "ncalls 1\nthreads " + threads + "\noutput_bytes " + io + "\noutput_align 128\ninput 0 2 " + io + " 0\noutput 2 " + io + " " + io + "\n";
     std::string arch = tc[2];
     for (char &c : arch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     std::string art = "TGHX" + arch + std::string(1, '\0');
@@ -369,6 +470,7 @@ struct Remote {
     for (const char *f : {"/tg_graph.so"}) std::remove((dir + f).c_str());
     for (size_t i = 0; i < libs.size(); i++) std::remove((dir + "/m" + std::to_string(i) + ".o").c_str());
     rmdir(dir.c_str());
+    remember(true);   // (before the program is loaded: what it unloads gives the DSP its memory back)
     onnx_remote::Request rq;
     rq.op = "load_compiled";
     rq.artifact_id = id;
@@ -377,6 +479,7 @@ struct Remote {
     if (!talk(rq, rs)) return cudaErrorNoDevice;
     up = true;
     std::atexit(remote_bye);   // the worker keeps a program until it is told otherwise
+    one(NFC_OP_RESET, "", 0);  // the memory of a client of this program that was killed (a program from before the command refuses it)
 
     std::string a;
     std::string all(4, '\xff');
@@ -510,7 +613,8 @@ struct Remote {
     return cudaSuccess;
   }
   // Launches in their order, as one list of commands: the host memory that changed goes first, and all of it is read back last.
-  cudaError_t launch(const std::vector<const Launch *> &ls, std::map<std::string, std::pair<double, uint64_t>> *times) {
+  cudaError_t launch(const std::vector<const Launch *> &ls, std::map<std::string, std::pair<double, uint64_t>> *times,
+                     std::map<std::string, std::pair<uint64_t, uint64_t>> *hand) {
     if (cudaError_t e = connect()) return e;
     std::vector<Cmd> cmds;
     const size_t small = 4096;   // host memory above this is not watched: a copy brings it over
@@ -533,7 +637,7 @@ struct Remote {
       put(q, l->smem);
       put(q, static_cast<uint32_t>(l->args.size()));
       q.append(reinterpret_cast<const char *>(l->args.data()), l->args.size());
-      cmds.push_back({NFC_OP_LAUNCH, q, 8});
+      cmds.push_back({NFC_OP_LAUNCH, q, 16});
     }
     const size_t reads = cmds.size();
     std::vector<Pin *> watched;
@@ -552,6 +656,13 @@ struct Remote {
       uint64_t us = 0;
       if (out[i].body.size() >= 8) std::memcpy(&us, out[i].body.data(), 8);
       if (times) { auto &t = (*times)[ls[i - first]->kernel->name]; t.first += static_cast<double>(us) / 1e3; t.second++; }
+      if (hand && out[i].body.size() >= 16 && get(out[i].body, 12)) {
+        const Launch &l = *ls[i - first];
+        auto &h = (*hand)[l.kernel->name];
+        h.first += get(out[i].body, 8);
+        h.second += static_cast<uint64_t>(l.grid.x) * l.grid.y * l.grid.z;
+      }
+      if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %.3f ms on the DSP%s\n", ls[i - first]->kernel->name.c_str(), static_cast<double>(us) / 1e3, out[i].status ? " FAILED" : "");
     }
     for (size_t i = reads; i < out.size(); i++) {
       Pin &p = *watched[i - reads];
@@ -570,6 +681,7 @@ void remote_bye() {
   bye.artifact_id = g_remote->id;
   onnx_remote::Response r;
   g_remote->talk(bye, r);
+  g_remote->remember(false);
   g_ended = true;
 }
 
@@ -902,7 +1014,7 @@ cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func,
     l.block = cfg->blockDim;
     l.smem = static_cast<uint32_t>(cfg->dynamicSmemBytes);
     pack(l, args);
-    if (g_remote) return fail(g_remote->launch({&l}, ctx()->trace ? &ctx()->times : nullptr));
+    if (g_remote) return fail(g_remote->launch({&l}, ctx()->trace ? &ctx()->times : nullptr, ctx()->trace ? &ctx()->hand : nullptr));
   }
   return fail(ctx()->launch(l));
 }
@@ -960,7 +1072,7 @@ cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t) {
     Lock g(g_lock);
     std::vector<const Launch *> ls;
     for (const Launch &l : exec->launches) ls.push_back(&l);
-    return fail(g_remote->launch(ls, ctx()->trace ? &ctx()->times : nullptr));
+    return fail(g_remote->launch(ls, ctx()->trace ? &ctx()->times : nullptr, ctx()->trace ? &ctx()->hand : nullptr));
   }
   for (const Launch &l : exec->launches)
     if (cudaError_t e = ctx()->launch(l)) return fail(e);
