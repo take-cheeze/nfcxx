@@ -1608,9 +1608,14 @@ does not hide a kind. A send to a proved class then takes the method or the vari
 It is right only while the program's own code is all that calls its methods and stores its variables, so:
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
-- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
-  a `method_missing` or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
+  or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
   `require`, `require_relative` and `autoload`, which may name a file the program lacks;
+- a `method_missing` that an instance method of a class or module declares (`METHOD_MISSING`) costs only what may reach it: a
+  send whose receiver may be an instance of a class that has one and no public method of the name on its ancestors gives
+  anything, takes its arguments' Arrays out of the flow and may keep its block; `method_missing`'s parameters have no kinds.
+  One on a singleton, at the top level, in a core class or a module Object includes, a native's and an alias of the name still
+  turn type flow off;
 - a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
   `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
