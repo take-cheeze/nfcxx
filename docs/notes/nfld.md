@@ -49,6 +49,11 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   (`-z start-stop-gc`: it does not). Debug information does not keep anything; what it says about a dropped function becomes 0.
 - `--version-script`: hidden names, versions with the ones they follow (`.gnu.version_d`), `.symver`'s `name@V` and `name@@V`. Patterns of
   C++ names as they are written (`extern "C++"`) are refused.
+- `--icf=all` and `--icf=safe`, `--print-icf-sections`: functions' sections (`.text*`, best with `-ffunction-sections`) with the
+  same bytes, relocations and unwind information become one, mutually recursive ones too. `safe` keeps apart every function
+  that another file can see by name, that a relocation other than a direct call or jump refers to, or whose code takes an
+  address within itself; gcc marks no address-significance, so this folds less than clang's `.llvm_addrsig` would allow
+  (which is not read), and little on RISC-V. Read-only data is not folded, and nothing is with a linker script or `-r`.
 - `--dynamic-list`, `--export-dynamic-symbol`, `--exclude-libs`.
 - `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
   `--warn-unresolved-symbols` (such a name is 0).
@@ -211,7 +216,7 @@ encoding is per output section, so it needs no second layout. `--pack-dyn-relocs
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
-Accepted and ignored: `-O1` and up, `--compress-debug-sections=zstd` (the output is larger), `--icf=safe`, and
+Accepted and ignored: `-O1` and up, `--compress-debug-sections=zstd` (the output is larger), and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
 
 ## Compressed debug sections

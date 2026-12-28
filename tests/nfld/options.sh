@@ -425,5 +425,52 @@ echo '{ dep_a; };' > dep.list; echo 'INPUT(libdep.a)' > dep.ld
 ruby "$repo/scripts/nfld.rb" -static dep_m.o dep.ld -o dep_out --dynamic-list=dep.list -dependency-file dep.new
 says "--dependency-file: scripts and option files" "4" sh -c "grep -c -E '^(dep_m\.o|dep\.ld|libdep\.a|dep\.list):$' dep.new"
 
+# --icf: equal functions become one; with safe, not those whose addresses are used (by another file, or by their own code)
+cat > icf.cc <<'END'
+#include <cstdio>
+#include <stdexcept>
+#define F __attribute__((noinline))
+extern "C" {
+F int add1(int x) { return x * 7 + 3; }
+F int add2(int x) { return x * 7 + 3; }
+F int taken1(int x) { return x * 9 + 1; }
+F int taken2(int x) { return x * 9 + 1; }
+F int ra(int x) { return x <= 0 ? 0 : ra(x - 1) + 2; }
+F int rb(int x) { return x <= 0 ? 0 : rb(x - 1) + 2; }
+F int d1(int x) { return x + 100; }
+F int d2(int x) { return x + 200; }
+F int e1(int x) { return d1(x) + 1; }
+F int e2(int x) { return d2(x) + 1; }
+}
+F void boom(int x) { if (x > 0) throw std::runtime_error("x"); }
+F int catch1(int x) { try { boom(x); } catch (std::exception &) { return 1; } return 0; }
+F int catch2(int x) { try { boom(x); } catch (std::exception &) { return 2; } return 0; }
+int (*volatile p1)(int) = taken1;
+int (*volatile p2)(int) = taken2;
+void *get1(), *get2();
+int main(int argc, char **) {
+  printf("%d %d %d %d %d %d %d %d %d\n", add1(argc), add2(argc), ra(argc + 3), rb(argc + 3), e1(argc), e2(argc), catch1(argc),
+         catch2(argc), get1() != get2());
+  printf("%d\n", p1 != p2);
+}
+END
+echo 'static __attribute__((noinline)) void *self() { return (void *)&self; } void *get1() { return self(); }' > self1.cc
+sed 's/get1/get2/' self1.cc > self2.cc
+icf_flags="-O2 -ffunction-sections -fno-optimize-sibling-calls -fno-ipa-icf -fno-inline"
+g++ $icf_flags -c icf.cc self1.cc self2.cc || bad "compile icf.cc"
+for mode in -pie -static; do
+  for icf in safe all; do
+    distinct=1; [ $icf = all ] && distinct=0
+    if g++ "${nfld[@]}" $mode -o new icf.o self1.o self2.o -Wl,--icf=$icf,--print-icf-sections 2> icf.said; then
+      says "--icf=$icf $mode" "10 10 8 8 102 202 1 2 $distinct
+$distinct" ./new
+      says "--icf=$icf $mode folds equal functions" "2" sh -c "grep -c -E 'section \.text\.(add2|rb) ' icf.said"
+      says "--icf=$icf $mode keeps unequal ones" "0" sh -c "grep -c -E 'section \.text\.(d2|e2|_Z6catch2i) ' icf.said"
+    else
+      bad "link with --icf=$icf $mode"; head -5 icf.said
+    fi
+  done
+done
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]
