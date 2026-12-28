@@ -111,12 +111,19 @@ module Nfld
       count = 0
       i = from
       stop = to - 4
+      word = 0
+      after = -1 # (where word can be had from the word before)
       while i < to
         length = 0
         if i <= stop
-          b0 = data.getbyte(i)
-          word = b0 | data.getbyte(i + 1) << 8 | data.getbyte(i + 2) << 16 | data.getbyte(i + 3) << 24
-          h = (word * 2654435761 >> 17) & 0x7fff
+          if i == after
+            word = word >> 8 | data.getbyte(i + 3) << 24
+          else
+            word = data.getbyte(i) | data.getbyte(i + 1) << 8 | data.getbyte(i + 2) << 16 | data.getbyte(i + 3) << 24
+          end
+          after = i + 1
+          b0 = word & 255
+          h = (word * 506832829 >> 17) & 0x7fff # (the product stays a small Integer: below 2^62)
           j = head[h]
           head[h] = i
           if j >= 0 && i - j <= 32768 && data.getbyte(j) == b0 && data.getbyte(j + 1) == word >> 8 & 255 &&
@@ -267,8 +274,7 @@ module Nfld
       lc = codes(ll)
       dc = codes(dl)
       tok = @tok
-      out = @out
-      at = @at
+      words = [] # the bits, 32 at a time: one pack writes them
       acc = @acc
       n = @n
       k = 0
@@ -286,11 +292,10 @@ module Nfld
           n += ll[s]
           acc |= (length - LEN_BASE[c]) << n
           n += LEN_BITS[c]
-          while n >= 8
-            out.setbyte(at, acc & 255)
-            at += 1
-            acc >>= 8
-            n -= 8
+          if n >= 32
+            words << (acc & 0xffffffff)
+            acc >>= 32
+            n -= 32
           end
           d = (t & 0xffff) - 1
           c = DIST_CODE[d < 256 ? d : 256 + (d >> 7)]
@@ -299,16 +304,18 @@ module Nfld
           acc |= (d + 1 - DIST_BASE[c]) << n
           n += DIST_BITS[c]
         end
-        while n >= 8
-          out.setbyte(at, acc & 255)
-          at += 1
-          acc >>= 8
-          n -= 8
+        if n >= 32
+          words << (acc & 0xffffffff)
+          acc >>= 32
+          n -= 32
         end
       end
-      @at = at
-      @acc = acc
-      @n = n
+      packed = words.pack("V*")
+      @out[@at, packed.bytesize] = packed
+      @at += packed.bytesize
+      @acc = 0
+      @n = 0
+      bits(acc, n)
       bits(lc[256], ll[256])
     end
   end
