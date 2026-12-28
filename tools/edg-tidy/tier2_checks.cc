@@ -356,6 +356,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
       break;
     }
   }
+  /* Token checks whose remaining cases need types. */
+  any_tier2 |= filter.is_enabled("readability-implicit-bool-conversion");
   if (!any_tier2) return true;
 
   /* Check if user specified -std= */
@@ -469,6 +471,16 @@ bool run_tier2_checks(const SourceBuffer &buf,
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
+    }
+    /* clang-tidy leaves conversions that a macro wrote. */
+    if (d.check == "readability-implicit-bool-conversion") {
+      size_t end = at;
+      while (end < buf.text.size() && (isalnum((unsigned char)buf.text[end]) || buf.text[end] == '_')) ++end;
+      const std::string word = buf.text.substr(at, end - at);
+      if (word == "assert" ||
+          (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
+        continue;
+      }
     }
     if (d.check == "readability-math-missing-parentheses") {
       size_t p = at;

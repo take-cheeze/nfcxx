@@ -424,7 +424,79 @@ static void core_global_initializers(a_scope_ptr s) {
 
 /* ---- hooks ---- */
 
+/* ---- readability-implicit-bool-conversion ---- */
+
+static std::unordered_set<an_expr_node_ptr> core_bool_skip; /* casts clang-tidy lets pass */
+
+static a_boolean core_is_bool(a_type_ptr t) {
+  t = t != NULL ? skip_typerefs(t) : NULL;
+  return t != NULL && t->kind == tk_integer && t->variant.integer.bool_type;
+}
+
+/* A conversion the front end added that takes a bool to something else. */
+static a_boolean core_from_bool(an_expr_node_ptr e) {
+  return e != NULL && e->kind == enk_operation && e->variant.operation.kind == eok_cast &&
+         e->compiler_generated && e->variant.operation.operands != NULL &&
+         core_is_bool(e->variant.operation.operands->type) && !core_is_bool(e->type);
+}
+
+static a_boolean core_one_bit(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL) {
+    const an_expr_operator_kind op = e->variant.operation.kind;
+    an_expr_node_ptr a = e->variant.operation.operands;
+    if (op == eok_dot_field || op == eok_points_to_field) {
+      a_field_ptr f = a->next != NULL && a->next->kind == enk_field ? a->next->variant.field.ptr : NULL;
+      return f != NULL && f->is_bit_field && f->bit_size == 1;
+    }
+    e = a;
+  }
+  return FALSE;
+}
+
+static void core_implicit_bool(an_expr_node_ptr e) {
+  if (e->kind == enk_condition && e->variant.condition != NULL) {
+    /* `if (T v = x)` */
+    an_expr_node_ptr c = e->variant.condition->expr;
+    if (c != NULL && c->kind == enk_object_lifetime) c = c->variant.object_lifetime.expr;
+    if (c != NULL) core_bool_skip.insert(c);
+    return;
+  }
+  if (e->kind != enk_operation) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  an_expr_node_ptr a = e->variant.operation.operands;
+  if (a == NULL) return;
+  /* Comparing two bools, and `b |= c`, convert nothing the source shows. */
+  if ((op == eok_eq || op == eok_ne) && core_from_bool(a) && core_from_bool(a->next)) {
+    core_bool_skip.insert(a);
+    core_bool_skip.insert(a->next);
+  }
+  if ((op == eok_or_assign || op == eok_and_assign || op == eok_xor_assign) && core_is_bool(a->type) &&
+      a->next != NULL) {
+    core_bool_skip.insert(a->next);
+  }
+  if ((op != eok_bool_cast && op != eok_cast) || !e->compiler_generated || core_bool_skip.count(e)) return;
+  const a_boolean to_bool = core_is_bool(e->type);
+  if (to_bool ? core_is_bool(a->type) || core_one_bit(a) : !core_from_bool(e)) return;
+  a_type_ptr from = a->type != NULL ? skip_typerefs(a->type) : NULL;
+  if (from == NULL || from->kind == tk_template_param || from->kind == tk_ptr_to_member) return;
+  /* Each instantiation of a template is left alone. */
+  if (g_curr_routine != NULL && g_curr_routine->is_template_function &&
+      !g_curr_routine->is_specialized && !g_curr_routine->is_prototype_instantiation) return;
+  /* Nor does clang-tidy look inside a lambda. */
+  if (g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member) {
+    a_class_type_supplement_ptr owner = class_type_supp(parent_class_of(g_curr_routine));
+    if (owner != NULL && owner->is_lambda_closure_class) return;
+  }
+  a_source_position pos = e->expr_range.start;
+  if (pos.seq == 0) pos = a->expr_range.start;
+  if (pos.seq == 0) return;
+  std::string msg = "implicit conversion ";
+  msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
+  tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str());
+}
+
 static void core_expr(an_expr_node_ptr e) {
+  core_implicit_bool(e);
   if (e->kind == enk_operation) core_check_call(e);
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
       e->variant.init.dynamic_init->kind == dik_lambda) {
