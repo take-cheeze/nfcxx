@@ -5,11 +5,6 @@
    - an operation with one real operand works on each part, as gcc does, instead of converting the real one to complex first
      (be/nfcxx_complex_lower.h calls these). */
 
-#if defined(__aarch64__) && !defined(__SIZEOF_FLOAT128__)
-typedef long double __float128; /* the IEEE quad */
-#define __SIZEOF_FLOAT128__ 16
-#endif
-
 /* NAME: the name in the symbols; T: the type of the parts; W: the type a product or quotient of two complex values is computed in */
 #define COMPLEX_OPS(NAME, T, W)                                                                                              \
   typedef struct { T v[2]; } NAME##_t;                                                                                       \
@@ -59,4 +54,6 @@ COMPLEX_OPS(float128, __float128, __float128)
 #else
 COMPLEX_OPS(float128, __float128, _Float128) /* gcc C has no __complex__ __float128 */
 #endif
+#elif defined(__aarch64__) && defined(__linux__)
+COMPLEX_OPS(float128, long double, long double) /* the IEEE quad */
 #endif
