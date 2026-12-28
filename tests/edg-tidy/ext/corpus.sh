@@ -105,3 +105,65 @@ corpus_expect "corpus const correctness" 'misc-const-correctness' "$TMP/corpus_c
 71:20: warning: pointee of variable 'argv' of type 'char **' can be declared 'const' [misc-const-correctness]
 EOF
 )"
+
+echo "=== corpus: named parameters ==="
+cat > "$TMP/corpus_np.cpp" <<'EOF'
+void d1(int);
+void d2(int) {}
+template <class T> T d3(T);
+void d4(int) { }
+void d5(const char *, int &, int []) {}
+void d6(int (*)(int), int (&)[3]) {}
+void d7(void (*cb)(int)) {}
+struct E {}; bool operator==(E, E) { return false; }
+struct F { F &operator()(int) { return *this; } F &operator++(int) { return *this; } void m(int) const {} F(const F &) {} F(int, int) {} virtual void v(int) {} };
+struct B { virtual void v(int x) {} };
+struct D : B { void v(int) override {} };
+template <class... T> int pick(T...) { return 0; }
+void d8(int, ...) {}
+void d9(void) {}
+auto l = [](int) { return 0; };
+int main(int argc, char **) { return 0; }
+void operator delete(void *p, unsigned long) noexcept {}
+void d10(int /*unused*/) {}
+void d11(int = 0) {}
+struct G { G() = default; G(const G &) = default; G &operator=(const G &) = delete; void h(int) = delete; };
+void d12(decltype(nullptr)) {}
+void d13(unsigned long int) {}
+template <class T> void d14(T *) {}
+void d15(int) try { } catch (int) { }
+struct H { static void s(H *) {} };
+void d16(int (*fp)(int, int)) {}
+void (*d17(int))(int) { return nullptr; }
+void d18(const int *const) {}
+void d19(int &&) {}
+struct X : B { X(int) : B() {} [[deprecated("x")]] int old() { return 1; } void operator delete[](void *p, unsigned long) noexcept {} };
+EOF
+corpus_expect "corpus named parameters" 'readability-named-parameter' "$TMP/corpus_np.cpp" "$(cat <<'EOF'
+2:12: warning: all parameters should be named in a function [readability-named-parameter]
+4:12: warning: all parameters should be named in a function [readability-named-parameter]
+5:21: warning: all parameters should be named in a function [readability-named-parameter]
+6:15: warning: all parameters should be named in a function [readability-named-parameter]
+8:31: warning: all parameters should be named in a function [readability-named-parameter]
+9:29: warning: all parameters should be named in a function [readability-named-parameter]
+9:96: warning: all parameters should be named in a function [readability-named-parameter]
+9:118: warning: all parameters should be named in a function [readability-named-parameter]
+9:128: warning: all parameters should be named in a function [readability-named-parameter]
+9:156: warning: all parameters should be named in a function [readability-named-parameter]
+11:26: warning: all parameters should be named in a function [readability-named-parameter]
+12:36: warning: all parameters should be named in a function [readability-named-parameter]
+13:12: warning: all parameters should be named in a function [readability-named-parameter]
+16:27: warning: all parameters should be named in a function [readability-named-parameter]
+17:44: warning: all parameters should be named in a function [readability-named-parameter]
+19:14: warning: all parameters should be named in a function [readability-named-parameter]
+22:27: warning: all parameters should be named in a function [readability-named-parameter]
+23:32: warning: all parameters should be named in a function [readability-named-parameter]
+24:13: warning: all parameters should be named in a function [readability-named-parameter]
+25:29: warning: all parameters should be named in a function [readability-named-parameter]
+27:15: warning: all parameters should be named in a function [readability-named-parameter]
+28:26: warning: all parameters should be named in a function [readability-named-parameter]
+29:16: warning: all parameters should be named in a function [readability-named-parameter]
+30:21: warning: all parameters should be named in a function [readability-named-parameter]
+30:121: warning: all parameters should be named in a function [readability-named-parameter]
+EOF
+)"
