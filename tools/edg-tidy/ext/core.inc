@@ -499,6 +499,15 @@ static a_boolean core_from_bool(an_expr_node_ptr e) {
          core_is_bool(e->variant.operation.operands->type) && !core_is_bool(e->type);
 }
 
+/* `true` or `false`, already converted by the front end. */
+static a_boolean core_bool_literal(an_expr_node_ptr e) {
+  a_line_number line = 0;
+  a_source_position pos = e->expr_range.start;
+  if (pos.seq == 0 || !tidy_in_primary(&pos, &line) || line <= 0 || (size_t)line > g_line_starts.size()) return FALSE;
+  const size_t at = g_line_starts[line - 1] + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+  return g_text.compare(at, 4, "true") == 0 || g_text.compare(at, 5, "false") == 0;
+}
+
 static a_boolean core_one_bit(an_expr_node_ptr e) {
   while (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL) {
     const an_expr_operator_kind op = e->variant.operation.kind;
@@ -525,9 +534,16 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   an_expr_node_ptr a = e->variant.operation.operands;
   if (a == NULL) return;
   /* Comparing two bools, and `b |= c`, convert nothing the source shows. */
-  if ((op == eok_eq || op == eok_ne) && core_from_bool(a) && core_from_bool(a->next)) {
-    core_bool_skip.insert(a);
-    core_bool_skip.insert(a->next);
+  if ((op == eok_eq || op == eok_ne) && a->next != NULL &&
+      ((core_from_bool(a) && (core_from_bool(a->next) || core_bool_literal(a->next))) ||
+       (core_from_bool(a->next) && core_bool_literal(a)))) {
+    for (an_expr_node_ptr side : {a, a->next}) {
+      core_bool_skip.insert(side);
+      /* A converted literal is folded, and keeps what it was folded from. */
+      if (side->kind == enk_constant && side->variant.constant.ptr->expr != NULL) {
+        core_bool_skip.insert(side->variant.constant.ptr->expr);
+      }
+    }
   }
   if ((op == eok_or_assign || op == eok_and_assign || op == eok_xor_assign) && core_is_bool(a->type) &&
       a->next != NULL) {

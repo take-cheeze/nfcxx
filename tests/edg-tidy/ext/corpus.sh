@@ -542,3 +542,152 @@ corpus_expect "corpus libc callee namespace" 'llvmlibc-callee-namespace' "$TMP/c
 27:14: warning: 'm' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
 EOF
 )"
+
+echo "=== corpus: narrowing conversions ==="
+cat > "$TMP/corpus_narrow.cpp" <<'EOF'
+typedef unsigned long sz_t;
+enum E1 { A, B };
+void use(int, float, double, unsigned, short, bool, char);
+void f(int i, unsigned u, long l, unsigned long ul, short s, char c, signed char sc, unsigned short us, float x, double d, long double ld, bool b, E1 e, long long ll) {
+  int i1 = u; int i2 = l; int i3 = ul; int i4 = s; int i5 = us; int i6 = ll;
+  short s1 = us; short s2 = i; char c1 = i; signed char c2 = c; char c3 = sc; long l1 = u; long l2 = ul; long long l3 = ul;
+  unsigned u1 = i; unsigned u2 = l;
+  float f1 = i; float f2 = s; float f3 = c; float f4 = us; float f5 = u; float f6 = d; float f7 = ld;
+  double d1 = i; double d2 = l; double d3 = ul; double d4 = ld; double d5 = ll;
+  long double ld1 = ll;
+  int i7 = x; int i8 = d; unsigned u3 = d; bool b1 = d; bool b2 = i;
+  i += u; i -= l; i *= d; i += s; s += i; s -= c; c += i; x += d; x += i; d += l; u += d; u += l; i |= u; i <<= l; i /= ul; i += 1.5; i += 2; s += 1; f1 += 1.0;
+  use(u, i, l, d, ul, d, l);
+  int m1 = b ? l : 0; int m2 = e; float m3 = e; int m4 = c + s; char m5 = c + 1; short m6 = s + s; int m7 = u >> 1;
+}
+int r(long l) { return l; }
+struct S { int a; int b : 3; unsigned cnt : 4; };
+void g(S s, long l) { S t{l, 0, 0}; s.a = l; s.b = l; float q = s.cnt; int arr[2] = {l, 1}; }
+EOF
+corpus_expect "corpus narrowing conversions" 'bugprone-narrowing-conversions' "$TMP/corpus_narrow.cpp" "$(cat <<'EOF'
+5:12: warning: narrowing conversion from 'unsigned int' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+5:24: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+5:36: warning: narrowing conversion from 'unsigned long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+5:74: warning: narrowing conversion from 'long long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+6:14: warning: narrowing conversion from 'unsigned short' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+6:29: warning: narrowing conversion from 'int' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+6:42: warning: narrowing conversion from 'int' to signed type 'char' is implementation-defined [bugprone-narrowing-conversions]
+6:102: warning: narrowing conversion from 'unsigned long' to signed type 'long' is implementation-defined [bugprone-narrowing-conversions]
+6:121: warning: narrowing conversion from 'unsigned long' to signed type 'long long' is implementation-defined [bugprone-narrowing-conversions]
+8:14: warning: narrowing conversion from 'int' to 'float' [bugprone-narrowing-conversions]
+8:71: warning: narrowing conversion from 'unsigned int' to 'float' [bugprone-narrowing-conversions]
+8:85: warning: narrowing conversion from 'double' to 'float' [bugprone-narrowing-conversions]
+8:99: warning: narrowing conversion from 'long double' to 'float' [bugprone-narrowing-conversions]
+9:30: warning: narrowing conversion from 'long' to 'double' [bugprone-narrowing-conversions]
+9:45: warning: narrowing conversion from 'unsigned long' to 'double' [bugprone-narrowing-conversions]
+9:61: warning: narrowing conversion from 'long double' to 'double' [bugprone-narrowing-conversions]
+9:77: warning: narrowing conversion from 'long long' to 'double' [bugprone-narrowing-conversions]
+11:12: warning: narrowing conversion from 'float' to 'int' [bugprone-narrowing-conversions]
+11:24: warning: narrowing conversion from 'double' to 'int' [bugprone-narrowing-conversions]
+11:41: warning: narrowing conversion from 'double' to 'unsigned int' [bugprone-narrowing-conversions]
+11:54: warning: narrowing conversion from 'double' to 'bool' [bugprone-narrowing-conversions]
+12:8: warning: narrowing conversion from 'unsigned int' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+12:16: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+12:24: warning: narrowing conversion from 'double' to 'int' [bugprone-narrowing-conversions]
+12:40: warning: narrowing conversion from 'int' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+12:48: warning: narrowing conversion from 'int' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+12:56: warning: narrowing conversion from 'int' to signed type 'char' is implementation-defined [bugprone-narrowing-conversions]
+12:64: warning: narrowing conversion from 'double' to 'float' [bugprone-narrowing-conversions]
+12:72: warning: narrowing conversion from 'int' to 'float' [bugprone-narrowing-conversions]
+12:80: warning: narrowing conversion from 'long' to 'double' [bugprone-narrowing-conversions]
+12:88: warning: narrowing conversion from 'double' to 'unsigned int' [bugprone-narrowing-conversions]
+12:104: warning: narrowing conversion from 'unsigned int' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+12:113: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+12:121: warning: narrowing conversion from 'unsigned long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+12:130: warning: narrowing conversion from constant 'double' to 'int' [bugprone-narrowing-conversions]
+13:7: warning: narrowing conversion from 'unsigned int' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+13:10: warning: narrowing conversion from 'int' to 'float' [bugprone-narrowing-conversions]
+13:13: warning: narrowing conversion from 'long' to 'double' [bugprone-narrowing-conversions]
+13:16: warning: narrowing conversion from 'double' to 'unsigned int' [bugprone-narrowing-conversions]
+13:19: warning: narrowing conversion from 'unsigned long' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+13:23: warning: narrowing conversion from 'double' to 'bool' [bugprone-narrowing-conversions]
+13:26: warning: narrowing conversion from 'long' to signed type 'char' is implementation-defined [bugprone-narrowing-conversions]
+14:16: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+14:75: warning: narrowing conversion from 'int' to signed type 'char' is implementation-defined [bugprone-narrowing-conversions]
+14:93: warning: narrowing conversion from 'int' to signed type 'short' is implementation-defined [bugprone-narrowing-conversions]
+14:109: warning: narrowing conversion from 'unsigned int' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+16:24: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+18:27: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+18:43: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+18:52: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+18:65: warning: narrowing conversion from 'unsigned int' to 'float' [bugprone-narrowing-conversions]
+18:86: warning: narrowing conversion from 'long' to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+EOF
+)" -Wno-c++11-narrowing
+
+echo "=== corpus: lambdas, literals and arrays: readability-implicit-bool-conversion ==="
+cat > "$TMP/corpus_mm.cpp" <<'EOF'
+bool rv();
+struct A { int v = 7; const int w = 8; static const int x = 9; int arr[3] = {1, 2, 3}; int u{11}; int y = v * 12; A() : v(13) {}
+  int go() { auto f = [this]() { return v; }; return f(); }
+  int go2() { auto f = [*this]() { return v; }; return f(); }
+  void show() { printv("%d", (int)u); } static void printv(const char *, ...); };
+template <class T> struct B { T a; T m2(T x) { return x + a; } };
+B<int> bi;
+int use() { return bi.m2(1); }
+void g(int fails, bool c, int *a, int n) {
+  fails += rv() != false;
+  fails += c != true;
+  fails += c == true;
+  int i = c != false;
+  int vla[n]; vla[0] = 1; int q = vla[n - 1];
+}
+EOF
+corpus_expect "corpus lambdas, literals and arrays: readability-implicit-bool-conversion" 'readability-implicit-bool-conversion' "$TMP/corpus_mm.cpp" "$(cat <<'EOF'
+10:12: warning: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+11:12: warning: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+12:12: warning: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+13:11: warning: implicit conversion 'bool' -> 'int' [readability-implicit-bool-conversion]
+EOF
+)"
+
+echo "=== corpus: lambdas, literals and arrays: readability-make-member-function-const ==="
+cat > "$TMP/corpus_mm.cpp" <<'EOF'
+bool rv();
+struct A { int v = 7; const int w = 8; static const int x = 9; int arr[3] = {1, 2, 3}; int u{11}; int y = v * 12; A() : v(13) {}
+  int go() { auto f = [this]() { return v; }; return f(); }
+  int go2() { auto f = [*this]() { return v; }; return f(); }
+  void show() { printv("%d", (int)u); } static void printv(const char *, ...); };
+template <class T> struct B { T a; T m2(T x) { return x + a; } };
+B<int> bi;
+int use() { return bi.m2(1); }
+void g(int fails, bool c, int *a, int n) {
+  fails += rv() != false;
+  fails += c != true;
+  fails += c == true;
+  int i = c != false;
+  int vla[n]; vla[0] = 1; int q = vla[n - 1];
+}
+EOF
+corpus_expect "corpus lambdas, literals and arrays: readability-make-member-function-const" 'readability-make-member-function-const' "$TMP/corpus_mm.cpp" "$(cat <<'EOF'
+5:8: warning: method 'show' can be made const [readability-make-member-function-const]
+EOF
+)"
+
+echo "=== corpus: lambdas, literals and arrays: cppcoreguidelines-pro-bounds-constant-array-index ==="
+cat > "$TMP/corpus_mm.cpp" <<'EOF'
+bool rv();
+struct A { int v = 7; const int w = 8; static const int x = 9; int arr[3] = {1, 2, 3}; int u{11}; int y = v * 12; A() : v(13) {}
+  int go() { auto f = [this]() { return v; }; return f(); }
+  int go2() { auto f = [*this]() { return v; }; return f(); }
+  void show() { printv("%d", (int)u); } static void printv(const char *, ...); };
+template <class T> struct B { T a; T m2(T x) { return x + a; } };
+B<int> bi;
+int use() { return bi.m2(1); }
+void g(int fails, bool c, int *a, int n) {
+  fails += rv() != false;
+  fails += c != true;
+  fails += c == true;
+  int i = c != false;
+  int vla[n]; vla[0] = 1; int q = vla[n - 1];
+}
+EOF
+corpus_expect "corpus lambdas, literals and arrays: cppcoreguidelines-pro-bounds-constant-array-index" 'cppcoreguidelines-pro-bounds-constant-array-index' "$TMP/corpus_mm.cpp" "$(cat <<'EOF'
+
+EOF
+)"

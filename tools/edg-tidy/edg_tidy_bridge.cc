@@ -474,6 +474,8 @@ struct TidyMutation {
       if (c->is_init_capture) {
         dinit(c->captured.initializer);
       } else if (!c->is_indirect_init_capture && c->captured.variable != NULL) {
+        /* clang-tidy takes a lambda holding `this` to write the object. */
+        if (c->captured.variable->is_this_parameter) g_body_mutates_this = TRUE;
         referenced.insert(c->captured.variable);
         if (c->capture_by_reference) mutated.insert(c->captured.variable);
         pointee.insert(c->captured.variable); /* the body may write through it */
@@ -1156,7 +1158,11 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
                                base->variant.operation.kind == eok_array_to_pointer;
     if (of_array) {
       an_expr_node_ptr index = tidy_as_written(ops->next);
-      if (index != NULL && index->kind != enk_constant) {
+      /* A variable length array has no bound to check an index against. */
+      an_expr_node_ptr decayed = base->variant.operation.operands;
+      a_type_ptr at = decayed != NULL && decayed->type != NULL ? skip_typerefs(decayed->type) : NULL;
+      const a_boolean vla = at != NULL && at->kind == tk_array && at->variant.array.is_vla;
+      if (index != NULL && index->kind != enk_constant && !vla) {
         tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-constant-array-index",
                     "do not use array subscript when the index is not an integer constant expression");
       }
@@ -1703,6 +1709,95 @@ static void tidy_check_function_deref(an_expr_node_ptr e) {
   }
 }
 
+/* Conversions a compound assignment already reports. */
+static std::unordered_set<an_expr_node_ptr> tidy_narrowing_skip;
+
+/* The bits an integer type has for a value, and a floating type for a mantissa. */
+static int tidy_value_bits(a_type_ptr t) {
+  if (t->kind == tk_integer) {
+    return (int)t->size * 8 - (int_kind_is_signed[(int)t->variant.integer.int_kind] ? 1 : 0);
+  }
+  if (t->size <= 2) return 11;
+  if (t->size == 4) return 24;
+  return t->size == 8 ? 53 : 64;
+}
+
+/* A bit-field narrower than int promotes to int, whatever its declared type. */
+static a_boolean tidy_small_bit_field(an_expr_node_ptr e) {
+  e = e != NULL ? tidy_as_written(e) : NULL;
+  if (e == NULL || e->kind != enk_operation) return FALSE;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_dot_field && op != eok_points_to_field) return FALSE;
+  an_expr_node_ptr m = e->variant.operation.operands;
+  m = m != NULL ? m->next : NULL;
+  a_field_ptr f = m != NULL && m->kind == enk_field ? m->variant.field.ptr : NULL;
+  return f != NULL && f->is_bit_field && f->bit_size < targ_sizeof_int * 8;
+}
+
+/* bugprone-narrowing-conversions: `src` is implicitly converted to `dst`. */
+static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst_written, a_type_ptr src_written,
+                                  a_boolean constant, uint32_t line, uint32_t col) {
+  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+      !g_curr_routine->is_prototype_instantiation) {
+    return;
+  }
+  const a_boolean src_int = src->kind == tk_integer && !src->variant.integer.bool_type;
+  const a_boolean dst_int = dst->kind == tk_integer && !dst->variant.integer.bool_type;
+  a_boolean narrows = FALSE, to_signed = FALSE;
+  if (dst_int && src_int) {
+    /* An unsigned destination wraps, which is defined. */
+    to_signed = TRUE;
+    narrows = int_kind_is_signed[(int)dst->variant.integer.int_kind] &&
+              !src->variant.integer.enum_type && tidy_value_bits(src) > tidy_value_bits(dst);
+  } else if (dst_int) {
+    narrows = src->kind == tk_float;
+  } else if (dst->kind == tk_float) {
+    narrows = (src->kind == tk_float && src->size > dst->size) ||
+              (src_int && !src->variant.integer.enum_type && tidy_value_bits(src) > tidy_value_bits(dst));
+  } else if (dst->kind == tk_integer && dst->variant.integer.bool_type) {
+    narrows = src->kind == tk_float;
+  }
+  if (!narrows) return;
+  std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
+                    tidy_quoted_type(src_written) + " to ";
+  if (to_signed) {
+    msg += "signed type " + tidy_quoted_type(dst_written) + " is implementation-defined";
+  } else {
+    msg += tidy_quoted_type(dst_written);
+  }
+  push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
+}
+
+/* `s += wide`: the right operand, as the usual promotions leave it, is what is
+   narrowed to the left one. */
+static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
+  if (expr->kind != enk_operation) return;
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  if (op != eok_add_assign && op != eok_subtract_assign && op != eok_multiply_assign && op != eok_divide_assign &&
+      op != eok_remainder_assign && op != eok_shiftl_assign && op != eok_shiftr_assign && op != eok_and_assign &&
+      op != eok_or_assign && op != eok_xor_assign) {
+    return;
+  }
+  an_expr_node_ptr lhs = expr->variant.operation.operands;
+  if (lhs == NULL || lhs->next == NULL || lhs->type == NULL) return;
+  an_expr_node_ptr rhs = tidy_as_written(lhs->next);
+  if (rhs == NULL || rhs->type == NULL) return;
+  for (an_expr_node_ptr e = lhs->next; e != NULL && e != rhs && e->kind == enk_operation;
+       e = e->variant.operation.operands) {
+    tidy_narrowing_skip.insert(e);
+  }
+  a_type_ptr dst = skip_typerefs(lhs->type), src = skip_typerefs(rhs->type), written = rhs->type;
+  if (src->kind == tk_integer && src->size < 4) src = written = integer_type(ik_int);
+  if (rhs->kind == enk_constant) {
+    a_constant_ptr c = rhs->variant.constant.ptr;
+    if (c == NULL || c->kind != ck_float || dst->kind == tk_float || tidy_fits_integer(c, src, dst)) return;
+  }
+  a_line_number line = 0;
+  if (rhs->expr_range.start.seq == 0 || !tidy_in_primary(&rhs->expr_range.start, &line)) return;
+  tidy_report_narrowing(dst, src, lhs->type, written, rhs->kind == enk_constant, (uint32_t)line,
+                        (uint32_t)rhs->expr_range.start.column);
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
   for (const SemExtension &e : sem_extensions()) {
@@ -1783,6 +1878,16 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     tidy_check_wave6_operation(expr);
     tidy_check_wave7_operation(expr);
     tidy_check_wave8_operation(expr);
+    tidy_check_compound_narrowing(expr);
+    /* `bool b = d;` converts through its own operator. */
+    if (op == eok_bool_cast && expr->compiler_generated && ops != NULL && ops->type != NULL &&
+        skip_typerefs(ops->type)->kind == tk_float) {
+      a_line_number line = 0;
+      if (ops->expr_range.start.seq != 0 && tidy_in_primary(&ops->expr_range.start, &line)) {
+        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type, FALSE,
+                              (uint32_t)line, (uint32_t)ops->expr_range.start.column);
+      }
+    }
 
     /* Cast-based semantic checks:
        - bugprone-narrowing-conversions
@@ -1808,27 +1913,28 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         a_type_ptr dst = skip_typerefs(expr->type);
         a_type_ptr src = skip_typerefs(ops->type);
         if (dst && src) {
-          /* bugprone-narrowing-conversions */
-          const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
-                                     ops->variant.constant.ptr->kind == ck_float;
-          if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-              src->kind == tk_float &&
-              !(constant && tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
-            const std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
-                                    tidy_quoted_type(ops->type) + " to " +
-                                    tidy_quoted_type(expr->type);
-            push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
-                          (uint32_t)nline, ncol,
-                          msg.c_str(), NULL);
-          } else if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-                     src->kind == tk_integer && !src->variant.integer.bool_type &&
-                     ops->kind != enk_constant &&
-                     dst->size < src->size && int_kind_is_signed[(int)dst->variant.integer.int_kind]) {
-            const std::string msg = "narrowing conversion from " + tidy_quoted_type(ops->type) + " to signed type " +
-                                    tidy_quoted_type(expr->type) + " is implementation-defined";
-            push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
-                          (uint32_t)nline, ncol,
-                          msg.c_str(), NULL);
+          if (!tidy_narrowing_skip.count(expr) &&
+              !(dst->kind == tk_integer && tidy_small_bit_field(ops) && dst->size >= targ_sizeof_int)) {
+            const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL;
+            /* Constant integers are checked by value, which is not done here. */
+            if (!constant || (ops->variant.constant.ptr->kind == ck_float && dst->kind != tk_float &&
+                              !tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
+              if (ops->kind == enk_operation && ops->variant.operation.kind == eok_question) {
+                /* clang narrows each branch of `?:` by itself. */
+                an_expr_node_ptr c = ops->variant.operation.operands;
+                for (an_expr_node_ptr b = c != NULL ? c->next : NULL; b != NULL; b = b->next) {
+                  an_expr_node_ptr w = tidy_as_written(b);
+                  a_line_number bline = 0;
+                  if (w != NULL && w->type != NULL && w->kind != enk_constant && w->expr_range.start.seq != 0 &&
+                      tidy_in_primary(&w->expr_range.start, &bline)) {
+                    tidy_report_narrowing(dst, skip_typerefs(w->type), expr->type, w->type, FALSE, (uint32_t)bline,
+                                          (uint32_t)w->expr_range.start.column);
+                  }
+                }
+              } else {
+                tidy_report_narrowing(dst, src, expr->type, ops->type, constant, (uint32_t)nline, ncol);
+              }
+            }
           }
           /* bugprone-integer-division: int / int implicitly converted to float/double */
           if (dst->kind == tk_float && src->kind == tk_integer &&
@@ -3486,7 +3592,9 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
       tidy_check_local_types(fscope);
 
       /* readability-convert-member-functions-to-static / make-member-function-const */
-      a_boolean is_nonstatic_member = (owner != NULL && extra != NULL && extra->this_class != NULL);
+      /* Not for a class template's instantiation, which clang-tidy leaves. */
+      a_boolean is_nonstatic_member = (owner != NULL && extra != NULL && extra->this_class != NULL &&
+                                       !rout->is_template_function);
       if (is_nonstatic_member && !g_body_uses_this &&
           !rout->is_virtual &&
           rout->special_kind == sfk_none && rname && rname[0] &&
