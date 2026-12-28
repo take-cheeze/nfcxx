@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "nfcast_cmake_regex.hpp"
 
 #include "nfcast_cmake.hpp"
 
@@ -141,6 +142,7 @@ struct InstallRule {
   std::string rename;  // FILES, PROGRAMS: RENAME name (one file only): the installed name
   bool files_matching = false;                 // DIRECTORY FILES_MATCHING: only the files of the PATTERNs
   std::vector<std::string> include_patterns, exclude_patterns;  // (PATTERN p, PATTERN p EXCLUDE)
+  std::vector<std::string> include_regexes, exclude_regexes;    // (REGEX r, REGEX r EXCLUDE): against the file's path
   std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
   std::string code;  // CODE: the script text, written to item (the script file) at generate; SCRIPT: empty
 };
@@ -302,6 +304,7 @@ struct Impl {
   struct BuildExport {
     std::string file, ns;
     std::vector<std::string> targets;
+    std::string set;  // export(EXPORT <set>): the targets of the install(TARGETS ... EXPORT <set>) rules
   };
   std::vector<BuildExport> build_exports;
   // file(GENERATE OUTPUT f CONTENT|INPUT ...): the text (genex not yet expanded), written at generation
@@ -377,6 +380,8 @@ struct Impl {
   Dir* find_dir(Dir* from, const std::string& path);
   Target* find_target(const std::string& name);
   std::string abs_path(const std::string& base, const std::string& p) const;
+  // A source file's full path without "." and "..", which is how sources and their properties are matched.
+  std::string source_path(const std::string& base, const std::string& p) const;
   std::optional<std::string> prop_get(int scope, Dir* d, const std::string& obj, const std::string& name, bool inherit);
   bool inherited(int scope, const std::string& name) const;
   std::optional<std::string> dir_prop(Dir* d, const std::string& name);
@@ -418,10 +423,8 @@ void register_process_builtins(Impl& I);
 std::string lower(std::string s);
 std::string upper(std::string s);
 bool is_off(std::string_view v);  // CMake's false constants
+int compare_versions(const std::string& a, const std::string& b);
 std::optional<double> number(const std::string& s);
-// A CMake regular expression in ECMAScript syntax: inside [...] a backslash is an ordinary character, as in CMake's own
-// regex, and a ']' right after '[' or '[^' is a member (std::regex rejects "[/\\]", CMake accepts it).
-std::string regex_syntax(const std::string& re);
 
 }  // namespace cmake
 }  // namespace nfcast

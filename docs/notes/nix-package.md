@@ -50,7 +50,10 @@ code that Path B compiles.
   sparse checkout) and SoftFloat with their hashes. After a submodule moved: `ruby scripts/nix-pins.rb`, which reads the checkouts
   here and needs no Nix. CI checks the revisions (`--check`), and `setup-edg.sh` and
   `setup-pathb.sh` say so when `3rd/edg` is at another one.
-- **Not in it:** the driver's compiled helpers (their scripts run under Ruby), and the tools of CUDA, SYCL, freestanding targets and `nfcxx nix`. A
+- **`nfcxx nix`** is in it: a stage builds `nfcnix` from the archives that `nix/pins.json` names (those of `scripts/setup-{sqlite,zstd,curl}.rb`),
+  and the package has a copy beside the scripts that it runs. `nfcxxHost`, the compiler of `nfcxxStdenv`, does not have it. Installed in the host's
+  `/nix/store` and used with another store, it needs a kernel that mounts overlayfs in a user namespace (5.11) for its Ruby parts.
+- **Not in it:** the driver's compiled helpers (their scripts run under Ruby), and the tools of CUDA, SYCL and freestanding targets. A
   command that needs one says that it cannot be built.
 
 ### Caching
