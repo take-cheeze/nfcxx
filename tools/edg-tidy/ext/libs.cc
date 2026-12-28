@@ -226,6 +226,34 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       move_to(buf, i, d);
       return true;
     }
+    /* `T(x)` in a braced list is reported at T, not at its `(`. */
+    const bool at_literal = buf.text[at] == '"' && at > 0 && (buf.text[at - 1] == '(' || buf.text[at - 1] == '{');
+    if (at_literal || buf.text[at] == '(' || buf.text[at] == '{') {
+      size_t i = at_literal ? at - 1 : at;
+      const size_t open = i;
+      int angle = 0;
+      while (i > 0) {
+        const char p = buf.text[i - 1];
+        if (p == '>') ++angle;
+        else if (p == '<' && angle > 0) --angle;
+        else if (!ident_char(p) && p != ':' && angle == 0) break;
+        --i;
+      }
+      if (i < open) {
+        size_t b = i;
+        while (b > 0 && isspace((unsigned char)buf.text[b - 1])) --b;
+        bool element = b > 0 && buf.text[b - 1] == ',';
+        if (b > 0 && buf.text[b - 1] == '{') {
+          /* The first element: `= {T(x)`, not a block's first statement. */
+          size_t q = b - 1;
+          while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+          element = q > 0 && buf.text[q - 1] == '=';
+        }
+        /* A literal's report is its own unless it is a list element's first argument. */
+        if (element) move_to(buf, i, d);
+      }
+      return true;
+    }
     /* `T v = x;` converts at x, not at v. */
     size_t i = at;
     while (i < buf.text.size() && ident_char(buf.text[i])) ++i;

@@ -736,3 +736,19 @@ corpus_expect "corpus long double in macro arguments" 'google-runtime-float' "$T
 4:76: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
 EOF
 )"
+
+echo "=== corpus: default arguments of list elements ==="
+cat > "$TMP/corpus_default_elem.cpp" <<'EOF'
+struct R { R(const char *p, int f = 0); };
+bool m() {
+  static const R res[] = {
+      R("^.*"),
+      R("^a")};
+  return sizeof res > 0;
+}
+EOF
+corpus_expect "corpus default arguments of list elements" 'fuchsia-default-arguments-calls' "$TMP/corpus_default_elem.cpp" "$(cat <<'EOF'
+4:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+5:7: warning: calling a function that uses a default argument is disallowed [fuchsia-default-arguments-calls]
+EOF
+)"
