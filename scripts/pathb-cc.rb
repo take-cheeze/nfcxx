@@ -518,6 +518,7 @@ trapchk = 0
 trapimp = 0
 uchar = 0
 openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
+fe_preprocess = 0
 borrow_gate = 0   # --borrow-gate
 borrow_in = ""    # --borrow-in=FILE, --borrow-out=FILE: see check_beside
 borrow_out = ""
@@ -554,6 +555,7 @@ while !args.empty?
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
   when "--openmp" then openmp = 1
+  when "--fe-preprocess" then fe_preprocess = 1   # the compile cache: the front end's -E output on stdout, nothing else
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -695,6 +697,11 @@ end
 # (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
 if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
+end
+
+if fe_preprocess == 1
+  omp_opt = openmp == 1 ? ["--openmp"] : []
+  exit tmo_status(timeout_s, *dump_cmd, "--preprocess", *omp_opt, *dump_opts, *opts, src)
 end
 
 # --create-pch=FILE (or NFCXX_PATHB_CREATE_PCH from scripts/nfcxx-pch.rb): front-end only, no IR lowering, borrowck, or codegen.

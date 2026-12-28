@@ -4,7 +4,7 @@
 # tests/nfcxx-cache/run.sh). Without a cache directory nfcxx starts no Ruby.
 #
 #   ruby scripts/nfcxx-cache.rb lookup --cache-dir=DIR [--cache-log=FILE] --out=OUT --src=SRC --cwd=DIR
-#                                      [--cpp=ARG]... [--arg=ARG]... [--var=NAME=VALUE]...
+#                                      [--cpp=ARG]... [--arg=ARG]... [--var=NAME=VALUE]... [--fe=WORD]...
 #   ruby scripts/nfcxx-cache.rb hit --out=OUT --entry=DIR
 #   ruby scripts/nfcxx-cache.rb store --out=OUT --entry=DIR
 #
@@ -13,6 +13,9 @@
 # "$NFCXX_CXX -M ARG... SRC" (--cpp gives the ARGs; stderr is dropped), its header list is hashed with the rest of the key,
 # and the key is the first 40 hex digits of the SHA-256 of the key inputs. stdout is the --cache-log block when --cache-log
 # is given (the text nfcxx's cache_log appends: the key inputs, the key, hit or miss), then one line "hit KEY" or "miss KEY".
+# The host preprocessor is not the front end (__EDG__, the front end's flags, __has_include), so the --fe words, the
+# front end's own preprocessing command for this compile, run too: the key takes its output and every file its line
+# markers name. A unit whose asm has .incbin or .include is not cached: the assembler reads that file, unseen here.
 # Nothing is printed when the compile is not cached or its headers cannot be listed.
 # hit: exit 0 when the entry holds an object: the object goes to OUT, and the entry's .ti and .ii beside it (OUT's own .ti and
 # .ii are removed first). Exit 1 when the entry holds no object, with nothing changed.
@@ -125,7 +128,7 @@ def header_list(deps)
 end
 
 # The key inputs, as the bash's cache_lookup printed them (without the newlines that $(...) drops).
-def key_inputs(opt, deps)
+def key_inputs(opt, deps, fe_lines = [])
   cxx = env_value("NFCXX_CXX", "g++")
   edg = "#{env_value('EDG_BUILD', File.join(ROOT, 'build/edg'))}/bin"
   lines = ["nfcxx-cache-1", "argv:" + opt[:args].map { |a| " #{shell_quote(a)}" }.join,
@@ -145,6 +148,7 @@ def key_inputs(opt, deps)
   header_list(deps).each do |f|
     lines << "#{f} #{File.file?(f) ? sha_line(File.binread(f)) : 'missing'}"
   end
+  lines.concat(fe_lines)
   lines.join("\n").sub(/\n+\z/, "")
 end
 
@@ -205,13 +209,34 @@ rescue SystemCallError
   nil
 end
 
+# The key lines of the front end's preprocessing: its output's hash and each file the line markers name. [] without
+# a command; nil when the unit cannot be cached.
+def frontend_lines(opt)
+  return [] if opt[:fe].empty?
+
+  out, status = Open3.capture2(*opt[:fe], err: File::NULL, binmode: true)
+  return nil unless status.success?
+  return nil if out.match?(/\.incbin\b|\.include\s+\\?"/n)
+
+  files = out.scan(/^# *(?:line )?\d+ "((?:[^"\\\n]|\\.)*)"/n).map { |m| m[0].gsub(/\\(.)/n) { Regexp.last_match(1) } }.uniq
+  ["front end: #{sha_line(out)}"] + files.filter_map do |f|
+    path = File.expand_path(f.dup.force_encoding(Encoding::UTF_8), opt[:cwd])
+    "#{path} #{sha_line(File.binread(path))}" if File.file?(path)
+  end
+rescue SystemCallError
+  nil
+end
+
 def lookup(opt)
   return unless eligible?(opt)
 
   deps = dependency_text(opt)
   return if deps.nil?
 
-  inputs = key_inputs(opt, deps)
+  fe = frontend_lines(opt)
+  return if fe.nil?
+
+  inputs = key_inputs(opt, deps, fe)
   key = Digest::SHA256.hexdigest(inputs + "\n")[0, 40]
   state = File.file?(File.join(opt[:cache_dir], "objects", key, "obj")) ? "hit" : "miss"
   puts "== #{opt[:out]} (#{opt[:src]})\n#{inputs}\nkey #{key}\n#{state}" unless opt[:cache_log].empty?
@@ -256,7 +281,7 @@ end
 
 def parse(argv)
   cmd, *rest = argv
-  opt = { args: [], cpp: [], vars: {}, cache_dir: "", cache_log: "", out: "", src: "", cwd: Dir.pwd, entry: "" }
+  opt = { args: [], cpp: [], fe: [], vars: {}, cache_dir: "", cache_log: "", out: "", src: "", cwd: Dir.pwd, entry: "" }
   rest.each do |a|
     case a
     when /\A--cache-dir=(.*)\z/m then opt[:cache_dir] = Regexp.last_match(1)
@@ -267,6 +292,7 @@ def parse(argv)
     when /\A--entry=(.*)\z/m then opt[:entry] = Regexp.last_match(1)
     when /\A--arg=(.*)\z/m then opt[:args] << Regexp.last_match(1)
     when /\A--cpp=(.*)\z/m then opt[:cpp] << Regexp.last_match(1)
+    when /\A--fe=(.*)\z/m then opt[:fe] << Regexp.last_match(1)
     when /\A--var=([^=]*)=(.*)\z/m then opt[:vars][Regexp.last_match(1)] = Regexp.last_match(2)
     else raise Fatal, "usage: nfcxx-cache.rb lookup|hit|store [options] (got #{a})"
     end

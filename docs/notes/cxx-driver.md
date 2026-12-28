@@ -69,7 +69,12 @@ Opt-in: with `--cache=DIR` (or `NFCXX_CACHE=DIR`; the flag wins), a `-c` compile
 compile later copies the object back with its `<stem>.ti` and `<stem>.ii` (the link reads those records beside the object). The key
 covers the command as given, the absolute output path (the prelinker records it in the `.ti`), the working directory, the source
 and each header the host preprocessor lists (hashed), every `NFCXX_*` variable, the driver and `scripts/` (and `tools/weak-symbols`, `tools/qbe-prep`), the EDG and QBE binaries,
-and the host compilers' versions. Not cached: `.cu` (its device image is, below) and C inputs, `-E`, `-MD`, several sources in one command, and an `-o` without
+and the host compilers' versions.
+The host preprocessor is not the front end (`__EDG__`, flags such as `-funsigned-char`, `__has_include`), so EDG also
+preprocesses the source with the compile's own command (`pathb-cc --fe-preprocess`, or `eccp -E`): the key takes that
+output (which also expands `__TIME__`) and every file its line markers name. A unit whose asm has `.incbin` or
+`.include` is not cached. This costs 0.2 to 0.4 s a compile, hit or miss (a `<vector> <string> <iostream>` unit).
+Not cached: `.cu` (its device image is, below) and C inputs, `-E`, `-MD`, several sources in one command, and an `-o` without
 an extension. A header whose path has a space is not tracked, so its change would not invalidate the key. Test 15 of
 `tests/cxx-driver/run.sh` covers a hit that links, and a changed header.
 The same cache serves the Path B route (the default on x86-64 Linux, `scripts/pathb-cc`): a Path B key adds `backend: pathb` and

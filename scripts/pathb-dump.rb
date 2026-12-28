@@ -45,6 +45,7 @@ idafter = []
 env = {}
 
 args = ARGV.dup
+preprocess = false
 i = 0
 need = lambda do |what|
   i += 1
@@ -56,6 +57,9 @@ while i < args.size
   case arg
   when "--ir" then mode = "ir"
   when "--no-emit" then mode = "none"
+  when "--preprocess"   # EDG's -E on stdout, with the compile's options (the compile cache's key)
+    mode = "none"
+    preprocess = true
   when /\A--create[-_]pch=/ then pch_create = HostSys.abs_path(arg.sub(/\A--create[-_]pch=/, ""))
   when /\A--use[-_]pch=/ then pch_use = HostSys.abs_path(arg.sub(/\A--use[-_]pch=/, ""))
   when "--pch-verbose", "--pch_verbose" then pch_verbose = true
@@ -158,6 +162,11 @@ while i < args.size
   i += 1
 end
 die("pathb-dump: no input files") if files.empty?
+if preprocess   # read the headers, not a precompiled one
+  pch_create = pch_use = nil
+  user_opts.reject! { |o| o.start_with?("--create_pch=", "--use_pch=") }
+  user_opts << "-E"
+end
 
 # The language: C for a C standard, or for .c files without -std; else C++ (C++23 by default).
 std = (files[0].end_with?(".c") ? "--c17" : "--c++23") if std.empty?
@@ -299,7 +308,7 @@ files.each do |file|
     $?
   end
   # the templates this file uses are instantiated (C has none)
-  ran = lang == "c" ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+  ran = lang == "c" || preprocess ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
   unless ran.success?
     status = ran.exitstatus || 1
     # a signal is no exit status: say so, since the front end printed nothing

@@ -41,29 +41,45 @@ edits --target=fncache,objcache --steps=8 --seed=1
 edits --target=cache,pch --steps=2 --seed=2
 edits --target=cache-gcc --steps=1 --seed=3
 
-# 3. Known stale hits of the compile cache: its header list is the host preprocessor's (-M), which is not what the front
-# end reads. Each one is asserted to be still there, so a fix of the key turns this red until the case is moved to a check.
-stale() { # NAME FLAGS SOURCE EDIT
-  rm -rf store log e.h opt.h blob.bin
+# 3. What the front end reads and the host preprocessor's -M list does not: each edit must miss, and an unchanged
+# compile must still hit (both back ends; scripts/nfcxx-cache.rb, --fe).
+fresh() { # NAME FLAGS SOURCE EDIT
+  rm -rf store log e.h opt.h
   echo 'inline int v() { return 1; }' >e.h
-  printf 'AAAA' >blob.bin
   printf '%b' "$3" >s.cpp
   "$nfcxx" --cache="$tmp/store" $2 -c s.cpp -o s.o >/dev/null || fail "$1: compile"
+  "$nfcxx" --cache="$tmp/store" --cache-log=log $2 -c s.cpp -o s.o >/dev/null || fail "$1: compile"
+  grep -qx hit log || fail "$1 ($2): an unchanged compile is not a hit"
   eval "$4"
+  : >log
   "$nfcxx" --cache="$tmp/store" --cache-log=log $2 -c s.cpp -o s.o >/dev/null || fail "$1: compile"
   "$nfcxx" $2 -c s.cpp -o clean.o >/dev/null || fail "$1: clean compile"
-  grep -qx hit log || fail "$1: no longer a hit; make it a check"
-  if objcheck s.o clean.o >/dev/null; then fail "$1: the hit is now the clean object; make it a check"; fi
-  echo "objcheck: KNOWN MISMATCH (stale compile cache hit): $1"
+  grep -qx miss log || fail "$1 ($2): stale hit"
+  objcheck s.o clean.o >/dev/null || fail "$1 ($2): not the clean object"
 }
 edit_header="echo 'inline int v() { return 2; }' >e.h"
 guarded() { printf '#ifdef %s\\n#include "e.h"\\n#else\\nint v() { return 0; }\\n#endif\\nint f() { return v(); }\\n' "$1"; }
-stale "header included under __EDG__" "" "$(guarded __EDG__)" "$edit_header"
-stale "header included under _OPENMP with -fopenmp" -fopenmp "$(guarded _OPENMP)" "$edit_header"
-stale "header included under __CHAR_UNSIGNED__ with -funsigned-char" -funsigned-char "$(guarded __CHAR_UNSIGNED__)" "$edit_header"
-stale "__has_include of a header that appears" "" \
+fresh "header included under __EDG__" "" "$(guarded __EDG__)" "$edit_header"
+fresh "header included under _OPENMP with -fopenmp" -fopenmp "$(guarded _OPENMP)" "$edit_header"
+fresh "header included under __CHAR_UNSIGNED__ with -funsigned-char" -funsigned-char "$(guarded __CHAR_UNSIGNED__)" "$edit_header"
+fresh "__has_include of a header that appears" "" \
   '#if __has_include("opt.h")\nint f() { return 1; }\n#else\nint f() { return 0; }\n#endif\n' "touch opt.h"
-stale ".incbin file edited" "" \
-  'asm(".section .rodata\\n.globl blob\\nblob: .incbin \\"blob.bin\\"\\n.previous\\n");\nint f() { return 1; }\n' "printf BBBB >blob.bin"
-stale "__TIME__ without SOURCE_DATE_EPOCH" "" 'const char *f() { return __TIME__; }\n' "sleep 1.1"
+# __TIME__ changes each second: a later compile misses; SOURCE_DATE_EPOCH fixes it, and the compile hits.
+rm -rf store log
+printf 'const char *f() { return __TIME__; }\n' >s.cpp
+t() { "$nfcxx" --cache="$tmp/store" --cache-log=log -c s.cpp -o s.o >/dev/null || fail "__TIME__ compile"; }
+t; sleep 1.1; : >log; t
+grep -qx miss log || fail "__TIME__: stale hit"
+(export SOURCE_DATE_EPOCH=1000000000; t; sleep 1.1; : >log; t)
+grep -qx hit log || fail "__TIME__ with SOURCE_DATE_EPOCH: no hit"
+echo "objcheck: front-end inputs: ok"
+
+for b in pathb gcc; do
+  fresh "header included under __EDG__" "--backend=$b" "$(guarded __EDG__)" "$edit_header"
+  # .incbin: the assembler reads the file, so such a unit is not cached at all
+  rm -rf store log; printf 'AAAA' >blob.bin
+  printf '%b' 'asm(".section .rodata\\n.globl blob\\nblob: .incbin \\"blob.bin\\"\\n.previous\\n");\nint f() { return 1; }\n' >s.cpp
+  for _ in 1 2; do "$nfcxx" --backend=$b --cache="$tmp/store" --cache-log=log -c s.cpp -o s.o >/dev/null || fail ".incbin compile"; done
+  if grep -qx hit log; then fail ".incbin unit was cached ($b)"; fi
+done
 echo "objcheck: ok"

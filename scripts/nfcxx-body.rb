@@ -929,13 +929,15 @@ module NfcxxBody
     out
   end
 
-  def cache_check
+  # fe: the front end's preprocessing command for this compile (scripts/nfcxx-cache.rb, --fe)
+  def cache_check(fe)
     @cache_entry = nil
     return if v("cache_dir").empty?
 
     records = Tempfile.new("nfcxx-cache-records")
     records.binmode
     records.write(cache_plan_records)
+    fe.each { |w| records.write("x#{w}\0") }
     records.close
     # the statements go to a file, so the children of the lookup (the remote tier's client) write to the driver's own standard output
     statements = Tempfile.new("nfcxx-cache-statements")
@@ -993,13 +995,13 @@ module NfcxxBody
     if !a("cu_inputs").empty? && @v["cudatmp"] && File.size?(File.join(@v["cudatmp"], "#{File.basename(a("cu_inputs")[0], ".cu")}.dev.kernels.unresolved"))
       fail_fallback(a("cu_inputs")[0], 3)
     end
-    cache_check
+    cache_check(pathb_preprocess)
     a("files").each do |f|
       next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
-      prc = pathb_cc(pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
+      prc = pathb_cc(pathb_unit_args + [f, "-o", dst])
       fail_fallback(f, prc) unless prc == 0
     end
     cache_store(v("out")) if @cache_entry && a("srcs").size == 1
@@ -1007,6 +1009,24 @@ module NfcxxBody
     # off for these: scripts/nfcxx-cache.rb)
     depmode(v("out"))
     raise Exit.new(0)
+  end
+
+  def pathb_unit_args
+    pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts")]
+  end
+
+  def pathb_preprocess
+    return [] if v("cache_dir").empty? || a("srcs").size != 1
+
+    program_cmd("pathb-cc.rb") + ["--fe-preprocess"] + pathb_unit_args + [a("srcs")[0]]
+  end
+
+  # eccp's command without its output and with -E
+  def eccp_preprocess(argv)
+    words = argv.dup
+    i = words.rindex("-o")
+    words.slice!(i, 2) if i
+    words.insert(1, "-E")
   end
 
   # -isystem DIR (and -idirafter DIR, which the loop keeps with them) ahead of the -include files, which may be found there
@@ -1223,7 +1243,7 @@ module NfcxxBody
     end
     compile_clean(eccp_out) if flag?("compile_only") && v("ncpp").to_i > 0
     run_cmd(*script_cmd("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
-    cache_check
+    cache_check(v("cache_dir").empty? || cd ? [] : ["env", *envs, *eccp_preprocess(argv)])
     dirs = a("sysdirs") + a("files").grep(/\A-I./).map { |x| x.delete_prefix("-I") }
     envs << "NFCXX_FILE_SPELLING=#{HostSys.file_spelling(a("srcs") + a("preinc").select { |f| File.exist?(f) }, dirs)}"
     st = run_cmd(*script_cmd("nfcxx-eccp-run.rb"), *(cd ? ["--cd=#{cd}"] : []), *envs.map { |e| "--env=#{e}" }, "--", *argv,
