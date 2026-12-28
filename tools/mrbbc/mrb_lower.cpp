@@ -428,6 +428,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> match_uses;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
+  std::map<std::string, bool> no_unwind_name_cache;
   std::map<int, std::string> acc_owners;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.

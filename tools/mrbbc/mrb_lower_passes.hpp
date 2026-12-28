@@ -6445,12 +6445,42 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
 constexpr int kInlineCallMaxInsns = 24;
 bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
 
-// Accessors and leaf methods with no calls, closures, or block-return/break opcodes cannot trigger unwind_pending.
-bool method_cannot_unwind(Shared &sh, int m) {
+// Accessors and methods that only run non-unwinding builtins/binary ops or calls to other non-unwinding program methods
+// cannot trigger unwind_pending (non-local return/break).
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting);
+int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in);
+
+bool send_name_cannot_unwind_rec(Shared &sh, const std::string &name, std::set<int> &visiting) {
+  if (g_module_mode) return false;
+  if (sh.native_names.count(name) != 0) return false;
+  if (runtime_id(sh, name)) return false;
+  if (sh.defined.count("method_missing") != 0 || sh.basic_object) return false;
+  if (mruby_object_method_name(name)) return false;
+  if (const auto it = sh.no_unwind_name_cache.find(name); it != sh.no_unwind_name_cache.end()) return it->second;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.empty()) return false;
+  for (const int cm : named->second) {
+    if (!method_cannot_unwind_rec(sh, cm, visiting)) return false;
+  }
+  if (visiting.empty()) sh.no_unwind_name_cache[name] = true;
+  return true;
+}
+
+bool send_name_cannot_unwind(Shared &sh, const std::string &name) {
+  std::set<int> visiting;
+  return send_name_cannot_unwind_rec(sh, name, visiting);
+}
+
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting) {
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
   if (sh.accessors.count(m) != 0) return true;
   if (const auto it = sh.no_unwind_cache.find(m); it != sh.no_unwind_cache.end()) return it->second;
-  auto cache = [&](bool v) { return sh.no_unwind_cache[m] = v; };
+  if (visiting.count(m) != 0) return false;
+  visiting.insert(m);
+  auto cache = [&](bool v) {
+    visiting.erase(m);
+    return sh.no_unwind_cache[m] = v;
+  };
   const mrb::Irep *body = method_body(sh, m);
   if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
   std::vector<mrb::Insn> insns;
@@ -6463,9 +6493,21 @@ bool method_cannot_unwind(Shared &sh, int m) {
     switch (in.op) {
       case mrb::OP_SEND:
       case mrb::OP_SEND0:
-      case mrb::OP_SENDB:
       case mrb::OP_SSEND:
-      case mrb::OP_SSEND0:
+      case mrb::OP_SSEND0: {
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) {
+          const unsigned argc = in.args.at(2);
+          if ((argc & 0x0fu) == 15u || (argc >> 4) != 0u) return cache(false);
+        }
+        const std::string name = sym_at(*body, in.args.at(1), in.pc);
+        if (in.op == mrb::OP_SEND && inline_binary(sh, *body, in) >= 0 && sh.defined.count("coerce") == 0 &&
+            (name != "!=" || sh.defined.count("==") == 0)) {
+          break;
+        }
+        if (send_name_cannot_unwind_rec(sh, name, visiting)) break;
+        return cache(false);
+      }
+      case mrb::OP_SENDB:
       case mrb::OP_SSENDB:
       case mrb::OP_SUPER:
       case mrb::OP_CALL:
@@ -6477,6 +6519,11 @@ bool method_cannot_unwind(Shared &sh, int m) {
     }
   }
   return cache(true);
+}
+
+bool method_cannot_unwind(Shared &sh, int m) {
+  std::set<int> visiting;
+  return method_cannot_unwind_rec(sh, m, visiting);
 }
 
 // CALL_INLINE: the operator of a send in an inlined body that is the runtime's own as ADD's is (`&`, `|`, `^`, `>>`, `%`, ...:
