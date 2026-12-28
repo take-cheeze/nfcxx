@@ -9,6 +9,9 @@
 
 namespace edgtidy {
 
+/* The message of a semantic diagnostic that only takes back a token finding. */
+inline constexpr const char *kWithdraw = "<withdraw>";
+
 /* Pre-detects host GCC/libstdc++ include paths and version once (call before fork). */
 void warmup_host_toolchain();
 

@@ -705,7 +705,15 @@ FileResult process_single_file(const std::string &file_path,
       for (size_t i = 0; i < header_paths.size(); ++i) {
         if (d.file == header_paths[i]) to = &header_diags[i];
       }
-      to->push_back(std::move(d));
+      if (d.message == kWithdraw) {
+        to->erase(std::remove_if(to->begin(), to->end(),
+                                 [&](const Diagnostic &o) {
+                                   return o.check == d.check && o.line == d.line && o.col == d.col;
+                                 }),
+                  to->end());
+      } else {
+        to->push_back(std::move(d));
+      }
     }
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res);

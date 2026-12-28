@@ -580,11 +580,22 @@ static void rem_instantiated_virtuals(a_scope_ptr scope) {
 
 /* ---- portability-restrict-system-includes ---- */
 
+/* The source file the checks report on: the main file, or the header of this pass. */
+static a_source_file_ptr rem_find_file(a_source_file_ptr f, const char *name) {
+  for (; f != NULL; f = f->next) {
+    if (f->full_name != NULL && strcmp(f->full_name, name) == 0) return f;
+    a_source_file_ptr child = rem_find_file(f->first_child_file, name);
+    if (child != NULL) return child;
+  }
+  return NULL;
+}
+
 /* The system headers the file itself includes; ext/remaining.cc finds the
    directive and applies the Includes option. */
 static void rem_system_includes() {
-  a_source_file_ptr primary = il_header.primary_source_file;
-  for (a_source_file_ptr f = primary != NULL ? primary->first_child_file : NULL; f != NULL; f = f->next) {
+  const char *name = tidy_target_path();
+  a_source_file_ptr target = name != NULL ? rem_find_file(il_header.primary_source_file, name) : NULL;
+  for (a_source_file_ptr f = target != NULL ? target->first_child_file : NULL; f != NULL; f = f->next) {
     if (!f->from_system_include_dir || f->name_as_written == NULL) continue;
     push_sem_diag(EDG_SEM_PLAIN, "portability-restrict-system-includes", 1, 1, f->name_as_written,
                   f->name_as_written);

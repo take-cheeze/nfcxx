@@ -354,13 +354,11 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;
     }
-    /* Not a finding: the token check's one on an enum switch is withdrawn. */
+    /* Not a finding: the token check's one on an enum switch is withdrawn.  The
+       caller has the token findings, so only say which. */
     if (d.check == "bugprone-switch-missing-default-case") {
-      out_diags.erase(std::remove_if(out_diags.begin(), out_diags.end(),
-                                     [&](const Diagnostic &o) {
-                                       return o.check == d.check && o.line == d.line && o.col == d.col;
-                                     }),
-                      out_diags.end());
+      d.message = kWithdraw;
+      out_diags.push_back(d);
       continue;
     }
     if (d.check == "bugprone-parent-virtual-call") {
