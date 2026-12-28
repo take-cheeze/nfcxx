@@ -21228,7 +21228,7 @@ static int kernel_function_scan(const char *key) {
 #ifdef MRBBC_CORE_METHODS_CUT
 static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 #define CORE_LISTS_CUT mrbbc_core_methods_cut
-#ifdef MRBBC_CORE_METHODS_ONLY_CUT
+#if defined(MRBBC_LITERAL_RESPOND_TO) && !defined(MRBBC_CORE_METHODS_FULL)
 #define mrbbc_core_methods mrbbc_core_methods_cut
 #else
 #include "mrbbc_core_methods.inc"

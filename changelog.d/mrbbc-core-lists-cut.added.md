@@ -1,1 +1,1 @@
-- **mrbbc runtime:** Add `-DMRBBC_CORE_METHODS_ONLY_CUT=1` (when `MRBBC_CORE_METHODS_CUT` is defined) to omit the uncut `mrbbc_core_methods` table (`9,538 B` `.rodata` on Cortex-M4) and route the remaining lookups through `mrbbc_core_methods_cut`.
+- **mrbbc runtime:** Under `MRBBC_CORE_METHODS_CUT` + `MRBBC_LITERAL_RESPOND_TO` (`mrbbc-used-builtins.rb --literal-respond-to`), omit the uncut `mrbbc_core_methods` table (`-9.4 KiB` `.rodata` on Cortex-M4) by default and route lookups through `mrbbc_core_methods_cut`; define `-DMRBBC_CORE_METHODS_FULL=1` to opt out.
