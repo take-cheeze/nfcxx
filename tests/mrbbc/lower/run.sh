@@ -1332,8 +1332,8 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
   direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
-  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
-    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (5 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
     fail=1
   fi
 fi
