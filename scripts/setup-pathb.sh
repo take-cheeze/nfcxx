@@ -1463,6 +1463,16 @@ edit.call("exprutil.c", [
      "          if (nfcxx_real[i] && is_constant_operand(nfcxx_operands[i]) && nfcxx_operands[i]->variant.constant.kind == ck_complex) {\n" \
      "            nfcxx_operands[i]->variant.constant.implicit_cast = TRUE;\n          }\n        }\n      }#{m[3]}"
    end, 1]], patched: true)
+# __builtin_bit_cast in a constant expression from or to std::bfloat16_t: the value is a float inside the interpreter, the
+# upper two bytes of which are the target's (little-endian)
+edit.call("interpret.c", [
+  ["           in target layout). */\n        for (unsigned int i = 0; i < tp->size; i++) {\n",
+   "           in target layout). */\n        if (skip_typerefs(tp)->variant.float_kind == fk_std_bfloat16) src_storage += 2;\n" \
+   "        for (unsigned int i = 0; i < tp->size; i++) {\n", 1],
+  ["      case tk_float:\n        for (unsigned int i = 0; i < tp->size; i++) {\n          if (*src_bitmap++ != all_bits_on) {\n",
+   "      case tk_float:\n        if (skip_typerefs(tp)->variant.float_kind == fk_std_bfloat16) {\n" \
+   "          *dest_storage++ = 0;\n          *dest_storage++ = 0;\n        }  /* if */\n" \
+   "        for (unsigned int i = 0; i < tp->size; i++) {\n          if (*src_bitmap++ != all_bits_on) {\n", 1]], patched: true)
 edit.call("pch.c", [
   ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
    "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])
