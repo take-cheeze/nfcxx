@@ -1895,11 +1895,16 @@ class SFn
     [rel, res(176, @spv.t_bool, rel, @spv.c_u64(@mod.wgs_total))]
   end
 
-  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region
+  # the pointer to the 32-bit word that holds the bytes at offset rel + 4 * word_off of the static region. The index is
+  # clamped to the array: an invocation in it never is outside, but lavapipe before Mesa 26 also runs the access for the
+  # lanes that did not take the branch, with whatever offset they hold, and checks no bounds (a use of freed memory, and
+  # a segfault now and then).
   def wgs_word(rel, word_off = 0)
     t64 = @spv.t_int(64)
     r = word_off == 0 ? rel : res(IADD, t64, rel, @spv.c_u64(4 * word_off))
     widx = res(113, @spv.t_int(32), res(194, t64, r, @spv.c_u64(2)))
+    words = @spv.c_u32(@mod.wgs_total / 4)
+    widx = res(169, @spv.t_int(32), res(176, @spv.t_bool, widx, words), widx, @spv.c_u32(0))   # OpSelect
     res(65, @spv.t_ptr(SC_WORKGROUP, @spv.t_int(32)), @mod.wgs_var, widx)
   end
 
