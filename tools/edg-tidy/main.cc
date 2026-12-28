@@ -779,6 +779,8 @@ int dump_config(const CliOptions &opts) {
   if (cfg.user) std::cout << "User:            " << yaml_scalar(*cfg.user) << "\n";
   CheckOptionMap shown;
   for (const auto &k : known_options()) {
+    /* The naming styles have no defaults: only those set are shown. */
+    if (std::string(k.check) == "readability-identifier-naming") continue;
     if (filter.is_enabled(k.check)) shown[std::string(k.check) + "." + k.name] = k.def;
   }
   for (const auto &o : cfg.options) shown[o.first] = o.second;

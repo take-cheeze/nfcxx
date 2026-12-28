@@ -732,8 +732,36 @@ std::vector<std::string> option_list(const std::string &check, const std::string
   return out;
 }
 
+namespace {
+
+/* readability-identifier-naming has the same options for every kind. */
+std::vector<KnownOption> with_naming_options(std::vector<KnownOption> options) {
+  static const char *const kinds[] = {
+      "AbstractClass", "Class", "ClassConstant", "ClassMember", "ClassMethod", "Concept", "Constant",
+      "ConstantMember", "ConstantParameter", "ConstantPointerParameter", "ConstexprFunction",
+      "ConstexprMethod", "ConstexprVariable", "Enum", "EnumConstant", "Function", "GlobalConstant",
+      "GlobalConstantPointer", "GlobalFunction", "GlobalPointer", "GlobalVariable", "InlineNamespace",
+      "LocalConstant", "LocalConstantPointer", "LocalPointer", "LocalVariable", "MacroDefinition",
+      "Member", "Method", "Namespace", "Parameter", "ParameterPack", "PointerParameter", "PrivateMember",
+      "PrivateMethod", "ProtectedMember", "ProtectedMethod", "PublicMember", "PublicMethod",
+      "ScopedEnum", "ScopedEnumConstant", "StaticConstant", "StaticVariable", "Struct",
+      "TemplateParameter", "TemplateTemplateParameter", "TypeAlias", "TypeTemplateParameter",
+      "Typedef", "Union", "ValueTemplateParameter", "Variable", "VirtualMethod"};
+  static std::vector<std::string> names = [] {
+    std::vector<std::string> v;
+    for (const char *k : kinds) {
+      for (const char *part : {"Case", "Prefix", "Suffix", "IgnoredRegexp"}) v.push_back(std::string(k) + part);
+    }
+    return v;
+  }();
+  for (const std::string &n : names) options.push_back({"readability-identifier-naming", n.c_str(), "none"});
+  return options;
+}
+
+}  // namespace
+
 const std::vector<KnownOption> &known_options() {
-  static const std::vector<KnownOption> kOptions = {
+  static const std::vector<KnownOption> kOptions = with_naming_options({
       {"bugprone-easily-swappable-parameters", "MinimumLength", "2"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctions", "false"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctionsWhenCopyIsDeleted", "false"},
@@ -758,7 +786,7 @@ const std::vector<KnownOption> &known_options() {
       {"readability-magic-numbers", "IgnoredFloatingPointValues", "1.0;100.0;"},
       {"readability-magic-numbers", "IgnoredIntegerValues", "1;2;3;4;"},
       {"readability-uppercase-literal-suffix", "NewSuffixes", ""},
-  };
+  });
   return kOptions;
 }
 
