@@ -16,6 +16,10 @@ t build -f d.nix --eval-store es --print-out-paths --cores 3 | grep -v "^buildin
 t build -f d.nix --eval-store es --json --no-link; t eval -f d.nix outPath --eval-store es2; t path-info -r -f d.nix --eval-store es
 t build -f d.nix --eval-store auto --no-link; t run -f d.nix --eval-store es; t eval --expr 1 --eval-store ssh://x; t build -f d.nix --eval-store es --dry-run
 
+# the old commands: the derivations are in es3, the outputs in st
+o() { "$N" "$@" --eval-store es3 </dev/null 2>&1 | grep -v "^building\|^  /nix\|^these\|^copying\|^this" | clean; echo "rc ${PIPESTATUS[0]}"; }
+echo "--- nix-instantiate, nix-build"; o nix-instantiate d.nix; o nix-build d.nix -o old; readlink old | clean; ls es3/nix/store | clean | sort; o nix-build d.nix --dry-run
+
 echo "=== copy --profile"
 P=$("$N" eval --raw -f d.nix outPath)
 t copy --to "file://$d/c" $P; t copy --from "file://$d/c" --no-check-sigs --profile "$d/prof" $P --store s2; readlink prof prof-1-link | clean; t copy --to s3 --profile "$d/p2" $P
