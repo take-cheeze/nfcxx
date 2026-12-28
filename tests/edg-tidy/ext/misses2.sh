@@ -182,3 +182,18 @@ misses2_case 'casts to typedefs' 'google-readability-casting' cast.cpp <<'XEOF'
 6:5 [google-readability-casting]
 6:11 [google-readability-casting]
 XEOF
+
+cat > "$TMP/misses2/fold.cpp" <<'XEOF'
+typedef __int128 i128;
+int id(int);
+void g(i128);
+void f() {
+  g((i128)1 << 64);
+  id(3.0);
+  id(3.5);
+}
+XEOF
+misses2_case 'folded operands' 'bugprone-signed-bitwise,bugprone-narrowing-conversions' fold.cpp <<'XEOF'
+5:5 [bugprone-signed-bitwise]
+7:6 [bugprone-narrowing-conversions]
+XEOF

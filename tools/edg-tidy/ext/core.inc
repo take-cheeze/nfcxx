@@ -172,7 +172,7 @@ static void core_vararg(an_expr_node_ptr e) {
               "do not call c-style vararg functions");
 }
 
-static void core_implicit_bool(an_expr_node_ptr e);
+static void tidy_check_expr(an_expr_node_ptr e, a_boolean is_discarded_top);
 
 static void core_check_variable(a_variable_ptr v) {
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
@@ -186,7 +186,7 @@ static void core_check_variable(a_variable_ptr v) {
   }
   core_check_register(v);
   if (v->init_kind == initk_static && v->initializer.constant != NULL && v->initializer.constant->expr != NULL) {
-    core_walk(v->initializer.constant->expr, core_implicit_bool);
+    tidy_check_expr(v->initializer.constant->expr, FALSE);
   }
   if (core_is_va_list(v->type)) {
     tidy_report(&v->source_corresp.decl_position, core_vararg_name,
@@ -562,10 +562,6 @@ static void core_implicit_bool(an_expr_node_ptr e) {
 static void core_expr(an_expr_node_ptr e) {
   core_vararg(e);
   core_implicit_bool(e);
-  /* A folded operand keeps what was written beside its value. */
-  if (e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL) {
-    core_walk(e->variant.constant.ptr->expr, core_implicit_bool);
-  }
   if (e->kind == enk_operation) core_check_call(e);
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
       e->variant.init.dynamic_init->kind == dik_lambda) {
