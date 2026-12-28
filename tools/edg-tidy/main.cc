@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "include_cleaner.h"
 #include "include_cycle.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
@@ -837,6 +838,38 @@ FileResult process_single_file(const std::string &file_path,
     for (auto &[path, found] : filtered) {
       SourceBuffer hbuf;
       if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
+    }
+  }
+  /* misc-include-cleaner and google-upgrade-googletest-case: what each file
+     declares, as the preprocessor sees it. */
+  const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
+  const bool gtest = check_filter.is_enabled("google-upgrade-googletest-case") && is_cpp && !is_cuda;
+  if (cleaner || gtest) {
+    std::string out;
+    if (capture(host_preprocessor({"-E", "-dD", "-dI"}, file_path, is_cpp, flags), out)) {
+      auto option = [&](const char *name, const char *def) {
+        const auto it = cfg.options.find(std::string("misc-include-cleaner.") + name);
+        return it == cfg.options.end() ? std::string(def) : it->second;
+      };
+      if (cleaner) {
+        for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
+                                             option("MissingIncludes", "true") != "false",
+                                             option("IgnoreHeaders", ""))) {
+          d.file = buf.path;
+          diags.push_back(std::move(d));
+        }
+      }
+      if (gtest) {
+        for (Diagnostic &d : upgrade_googletest_case(file_path, buf.text, out)) {
+          d.file = buf.path;
+          diags.push_back(std::move(d));
+        }
+        for (size_t i = 0; i < header_bufs.size(); ++i) {
+          for (Diagnostic &d : upgrade_googletest_case(header_paths[i], header_bufs[i].text, out)) {
+            header_diags[i].push_back(std::move(d));
+          }
+        }
+      }
     }
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res);
