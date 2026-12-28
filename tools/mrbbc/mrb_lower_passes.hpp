@@ -4185,6 +4185,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_chain_unknown.clear();
   g_chain_unknown_global = false;
   g_reopened.clear();
+  g_reopened_after_call.clear();
   g_visibility_used = false;
   g_loads_code = false;
   g_class_chain.clear();
@@ -4646,6 +4647,70 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
   // Object.include(M) exposes M's unique constants to bare GETCONST anywhere (e.g. `class Object; include RGSS; end`
   // makes Input resolve to RGSS::Input).
+  if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
+    // Reopened classes whose bodies are separated only by pure declarations (no executable send or backward jump)
+    // cannot be observed half-defined by a method call; keep every other reopened class in g_reopened_after_call.
+    static const std::set<std::string> decl_sends = {
+        "attr_reader", "attr_writer", "attr_accessor", "attr", "private", "protected", "public",
+        "module_function", "private_class_method", "public_class_method", "include", "alias_method",
+        "require", "require_relative"};
+    int exec_epoch = 0;
+    std::map<std::string, int> first_body_epoch;
+    std::set<std::string> visited_bodies;
+    std::function<void(const mrb::Irep *, const std::string &, bool)> scan_reopen_order =
+        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop) {
+          const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+          bool has_backedge = false;
+          for (const mrb::Insn &w : insns) {
+            if ((w.op == mrb::OP_JMP || w.op == mrb::OP_JMPUW) && !w.args.empty() && s16(w.args[0]) < 0) {
+              has_backedge = true;
+              break;
+            }
+            if (cond_jump(w.op) && w.args.size() >= 2 && s16(w.args[1]) < 0) {
+              has_backedge = true;
+              break;
+            }
+          }
+          const bool loop = in_loop || has_backedge;
+          for (std::size_t i = 0; i < insns.size(); ++i) {
+            const mrb::Insn &in = insns[i];
+            if (is_send(in.op)) {
+              const std::string name = sym_at(*irep, in.args[1], in.pc);
+              const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+              if (has_blk || decl_sends.count(name) == 0 || sh.defined.count(name) != 0) ++exec_epoch;
+            } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+              const std::string name = sym_at(*irep, in.args[1], in.pc);
+              std::string full = scope.empty() ? name : scope + "::" + name;
+              bool chain = false;
+              for (std::size_t j = i; j-- > 0;) {
+                if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
+                chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
+                break;
+              }
+              if (chain) {
+                ++exec_epoch;
+                g_reopened_after_call.insert(full);
+              } else {
+                visited_bodies.insert(full);
+                const auto [it, inserted] = first_body_epoch.emplace(full, exec_epoch);
+                if (loop || (!inserted && it->second != exec_epoch)) g_reopened_after_call.insert(full);
+              }
+              if (i + 1 < insns.size() && insns[i + 1].op == mrb::OP_EXEC) {
+                const unsigned idx = insns[i + 1].args[1];
+                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop);
+                ++i;
+              }
+            }
+          }
+          if (has_backedge) ++exec_epoch;
+        };
+    scan_reopen_order(&root, "", false);
+    for (const std::string &cls : g_reopened) {
+      if (visited_bodies.count(cls) == 0) g_reopened_after_call.insert(cls);
+    }
+  } else {
+    g_reopened_after_call = g_reopened;
+  }
   if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
     const auto obj_inc = g_includes.find("Object");
     if (obj_inc != g_includes.end() && !obj_inc->second.empty()) {
@@ -5263,14 +5328,15 @@ bool guard_native_free(const Shared &sh, const std::string &cls, const std::stri
 // allow_native_free: when --native-owners is given, allow a name in sh.native_names if guard_native_free proves no native
 // owner precedes the winning home on scope's chain.
 int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false,
-                    bool allow_native_free = false) {
+                    bool allow_native_free = false, bool allow_reopen = false) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   const bool check_native = !guard && sh.native_names.count(name) != 0;
   if ((check_native && (!allow_native_free || sh.native_owners.empty())) || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
-  if (g_chain_unknown_global || (!guard && g_reopened.count(scope) != 0)) return -1;
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || (!guard && reopen_set.count(scope) != 0)) return -1;
   const auto chain = g_class_chain.find(scope);
   if (chain == g_class_chain.end()) return -1;
   const auto named = sh.methods_named.find(name);
@@ -5298,7 +5364,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
   // so def_at's redefinition refusal covers it.
   for (const std::string &cls : chain->second) {
-    if (g_chain_unknown.count(cls) != 0 || (!guard && g_reopened.count(cls) != 0)) return -1;
+    if (g_chain_unknown.count(cls) != 0 || (!guard && reopen_set.count(cls) != 0)) return -1;
     std::vector<std::string> order;
     if (const auto it = g_prepends.find(cls); it != g_prepends.end())
       order.insert(order.end(), it->second.rbegin(), it->second.rend());
@@ -5323,8 +5389,10 @@ bool is_foreign_singleton(const std::string &name);
 
 // When every class in the program is in g_class_chain (!g_subclass_unknown && !g_chain_unknown_global) and scope's
 // subclasses are all known, return the method m if scope and every subclass of scope resolve name to the exact same m.
-int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
-  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(scope) != 0) return -1;
+int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n,
+                               bool allow_reopen = false) {
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(scope) != 0) return -1;
   if (sh.top.count(name) != 0) return -1;
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
@@ -5337,12 +5405,12 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
     if (!method_bindable(sh, m2, -1)) return -1;
   }
   const bool allow_native = !sh.native_owners.empty();
-  const int m = chain_method_on(sh, scope, name, n, false, allow_native);
+  const int m = chain_method_on(sh, scope, name, n, false, allow_native, allow_reopen);
   if (m < 0) return -1;
   for (const auto &entry : g_class_chain) {
     if (entry.first == scope) continue;
     if (std::find(entry.second.begin(), entry.second.end(), scope) != entry.second.end()) {
-      if (chain_method_on(sh, entry.first, name, n, false, allow_native) != m) return -1;
+      if (chain_method_on(sh, entry.first, name, n, false, allow_native, allow_reopen) != m) return -1;
     }
   }
   return m;
@@ -5939,8 +6007,10 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
 bool may_inherit(const Shared &sh, const std::string &start, const std::string &owner);
 std::string body_cref(const Shared &sh, const mrb::Irep *body);
 
-int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name) {
-  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(caller_scope) != 0) return -1;
+int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name,
+                           bool allow_reopen = false) {
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(caller_scope) != 0) return -1;
   if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
@@ -6147,7 +6217,7 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     }
   }
   if (is_native_name) {
-    return (disabled || sh.direct_disabled) ? -1 : subclass_uniform_method_on(sh, caller_norm, name, -1);
+    return (disabled || sh.direct_disabled) ? -1 : subclass_uniform_method_on(sh, caller_norm, name, -1, true);
   }
   (void)no_subclass;
   // the numbers emit_method_branches tests for the name
@@ -6188,16 +6258,16 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
       for (char &ch : scope) {
         if (ch == '|') ch = ':';
       }
-      int m = subclass_uniform_method_on(sh, scope, name, -1);
-      if (m < 0) m = self_uniform_method_on(sh, scope, name);
+      int m = subclass_uniform_method_on(sh, scope, name, -1, true);
+      if (m < 0) m = self_uniform_method_on(sh, scope, name, true);
       if (m >= 0) return m;
     }
     return -1;
   }
   if (no_subclass.count(last_name_segment(caller->second)) != 0) {
     if (disabled || sh.direct_disabled) return -1;
-    int m = subclass_uniform_method_on(sh, caller_norm, name, -1);
-    if (m < 0) m = self_uniform_method_on(sh, caller_norm, name);
+    int m = subclass_uniform_method_on(sh, caller_norm, name, -1, true);
+    if (m < 0) m = self_uniform_method_on(sh, caller_norm, name, true);
     return m;
   }
   const int m = *ids.begin();

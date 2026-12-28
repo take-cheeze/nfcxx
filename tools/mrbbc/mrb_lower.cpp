@@ -1530,6 +1530,7 @@ bool g_chain_unknown_global = false;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
 bool g_new_exact = false;  // and of exactly that class: neither `new` nor `allocate` is defined, aliased or native anywhere
 std::set<std::string> g_reopened;  // full names defined by more than one class/module body (type_class_prepare)
+std::set<std::string> g_reopened_after_call;  // subset of g_reopened with an executable send between bodies
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).

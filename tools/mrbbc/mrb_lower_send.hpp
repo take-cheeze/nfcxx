@@ -358,21 +358,39 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr);
+bool native_owners_core_free(const Shared &sh, bool exact) {
+  if (sh.native_owners.empty()) return false;
+  if (!exact && (g_chain_unknown_global || g_subclass_unknown)) return false;
+  for (const std::string &owner : sh.native_owners) {
+    if (owner == "Object" || owner == "BasicObject" || owner == "Kernel" || kCoreSuper.count(owner) != 0) return false;
+  }
+  if (!exact) {
+    for (const auto &[cls, chain] : g_class_chain) {
+      if (sh.native_owners.count(last_name_segment(cls)) == 0) continue;
+      for (const std::string &up : chain) {
+        if (up != "Object" && up != "BasicObject" && kCoreSuper.count(up) != 0) return false;
+      }
+    }
+  }
+  return true;
+}
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr,
+                       bool native_free = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
   if (core_first_kinds(name, n).empty() || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
-  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native);
+  const bool native_free = native && native_owners_core_free(sh, false);
+  if (native ? (!native_free && (!g_no_core_natives || g_no_sym_names)) : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native && !native_free, false, nullptr, native_free);
 }
 // Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
 // refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
 // site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
 // lost.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site) {
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
@@ -404,7 +422,7 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
   }
   const auto named = sh.methods_named.find(name);
   const std::vector<int> bodies = named == sh.methods_named.end() ? std::vector<int>() : named->second;
-  if (bodies.empty() && (!native || sh.defined.count(name) != 0)) return false;
+  if (bodies.empty() && (!native || sh.defined.count(name) != 0) && !native_free) return false;
   for (const int m : bodies) {
     if (sh.accessors.count(m) != 0) {
       if (sh.acc_owners.count(m) == 0) {
@@ -549,8 +567,9 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
   if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
   if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
-  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr);
+  const bool native_free = native && native_owners_core_free(sh, true);
+  if (native ? (!native_free && (!g_no_core_natives || g_no_sym_names)) : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native && !native_free, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr, native_free);
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
