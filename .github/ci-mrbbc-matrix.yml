@@ -88,6 +88,15 @@
   run: |
     MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|rterr_fiber*|rterr_int*)' \
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+# scripts/thumb-outline.rb: its own cases, then programs whose assembly went through it (the smoke leg's set, and a
+# program that keeps Time's sends)
+- name: Cortex-M4 (qemu) outlined Thumb-2
+  arm: true
+  cross: true
+  run: |
+    ruby tests/thumb-outline/test.rb
+    MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_THUMB_OUTLINE=1 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|rterr_fiber*|rterr_int*|ary_arg_index_send)' \
+      bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) value cases
   arm: true
   cross: true

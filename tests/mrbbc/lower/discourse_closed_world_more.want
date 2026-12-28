@@ -1,0 +1,1 @@
+[["i", "j", "k", "l", nil], ["discourse-prod", "discourse-prod"], [true, true], [false, false], [true, true, true], true, [nil, nil], true, true, [{}, {}, {a: 1}], "can't convert Integer into Hash", "k=42", "007", "custom:99", [{k: 1}, "{k: 1}\n"], "custom_p:5"]

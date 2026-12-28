@@ -221,6 +221,7 @@ typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrameFull) == 11 * sizeof(void *)
 /* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
  * --source-positions), at most max of them. */
 long mrbbc_source_positions(const char **files, long *lines, long max);
+void mrbbc_cov_hit(int id);
 /* The frame records differ in size with the flag, so the runtime and the lowered code must agree on it: the top level of a
  * program lowered with --source-positions calls this name instead of mrbbc_main_object, and a runtime with the flag
  * defines only this one, so a mismatch fails to link (or to resolve, for nfcast-rb) rather than corrupting the stack. */
@@ -1354,6 +1355,7 @@ void mrbbc_obj_class(MV *dst, const MV *v);
 int mrbbc_obj_is_a_name(const MV *v, const char *cls_name);
 long mrbbc_obj_cls_word(const MV *v);
 void mrbbc_cls_word_set(long *cell, const MV *cls);
+void mrbbc_cls_word_init(long *cell, const char *name);
 /* RECV_GUARD_TABLE: a row is a little-endian meta (4 bytes), selector (the name's symbol index, 2) and count (1), then per arm a class name index
  * and a method number (2 bytes each), or for an accessor 0x8000 | writer << 14 | slot + 1 and its variable's symbol index.
  * names[class name index] is the address the class was named with; bit 15 of the index: the arm waits for *loaded.

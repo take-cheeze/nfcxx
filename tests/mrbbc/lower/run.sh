@@ -259,11 +259,19 @@ build() {
       # that makes a Regexp (NAME.regexp next to it) links the whole runtime instead.
       ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
         || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
-      # shellcheck disable=SC2086
-      cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
-        -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
-        || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
-      rt_obj=$work/$base.rt.o rt_link=()
+      # Cache trimmed mrbrt.o by used.h digest: fixtures reaching the same builtins share one 56k-line compile.
+      mkdir -p "$work/rt_cache"
+      local rt_key
+      rt_key=$(sha256sum "$work/$base.used.h" | cut -d' ' -f1)
+      rt_obj="$work/rt_cache/$rt_key.o"
+      if [ ! -f "$rt_obj" ]; then
+        # shellcheck disable=SC2086
+        cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+          -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
+          || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
+        mv -f "$work/$base.rt.o" "$rt_obj"
+      fi
+      rt_link=()
     fi
     # shellcheck disable=SC2086
     $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "${rt_link[@]}" -lm $RT_LIBS \
@@ -685,7 +693,7 @@ fi
 # the receiver's operand is the vector's.
 printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
 if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-direct-static-sends "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
   awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
        END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
   :
@@ -1449,7 +1457,7 @@ RUBY
   printf 'ForeignNative\n' > "$work/dnf_other.owners"
   printf 'NativeFreeBox\n' > "$work/dnf_box.owners"
   mrbc -o "$work/direct_native_free.rite" "$work/direct_native_free.rb" > /dev/null 2>&1
-  for pair in "1:" "2:--native-owners=$work/dnf_other.owners" "1:--native-owners=$work/dnf_box.owners"; do
+  for pair in "2:" "3:--native-owners=$work/dnf_other.owners" "2:--native-owners=$work/dnf_box.owners"; do
     want=${pair%%:*}
     opt=${pair#*:}
     # shellcheck disable=SC2086
@@ -1492,6 +1500,41 @@ instx:Pt closed none
 none open none
 none closed kernel
 instx:Pt closed own
+TABLE
+fi
+
+# TYPE_FLOW and method_missing: one that an instance method of a class or module of the program declares leaves type flow on
+# (lower/type_flow_method_missing.rb runs such a program). A singleton's, a top-level one, one that every object would
+# answer and an alias of the name turn it off.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_mm == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want definition; do
+    cat > "$work/type_flow_mm.rb" <<RUBY
+$definition
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_mm.rite" "$work/type_flow_mm.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_mm.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_mm $label: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+module|instx:Pt|module F; def method_missing(n) = 1; end; class A; include F; end
+class|instx:Pt|class A; def method_missing(n) = 1; end
+singleton|none|class A; def self.method_missing(n) = 1; end
+singleton_class|none|class A; class << self; def method_missing(n) = 1; end; end
+top_level|none|def method_missing(n) = 1
+object|none|class Object; def method_missing(n) = 1; end
+included_in_object|none|module F; def method_missing(n) = 1; end; class Object; include F; end
+core_class|none|class Integer; def method_missing(n) = 1; end
+alias|none|class A; def go(n) = 1; alias method_missing go; end
 TABLE
 fi
 
