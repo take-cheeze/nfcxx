@@ -1382,6 +1382,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_mixin_count == $MRBBC_LOWER_ONLY 
   fi
 fi
 
+# VERIFIED_DIRECT: with a removal and an alias by name nothing of lower/verified_direct.rb is proved bound, so its self calls
+# are checked against the lookup (the program above runs each way out of the check); --no-direct-static-sends has none.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/verified_direct_count.rite" "$dir/verified_direct.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" --compact --sym-names "$work/verified_direct_count.rite" 2>&1 > /dev/null | sed -n 's/^verified_direct: \([0-9]*\) self.*/\1/p')
+  off=$("$work/lower" --value="$VALUE" --compact --sym-names --no-direct-static-sends "$work/verified_direct_count.rite" 2>&1 > /dev/null | grep -c '^verified_direct')
+  if [ "$on" != 8 ] || [ "$off" != 0 ]; then
+    echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
+    fail=1
+  fi
+fi
+
 # A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
 # one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
 # top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).

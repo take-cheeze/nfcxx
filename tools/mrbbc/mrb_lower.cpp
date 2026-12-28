@@ -1145,6 +1145,7 @@ struct Ctx {
   const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
   const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
+  bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
   bool core_first = false, core_first_rest = false;
   // RECV_GUARD_TABLE: the arms of the send being lowered, which its shared-dispatch call takes through a thunk (guard_thunk)
@@ -1297,6 +1298,7 @@ const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' 
 const std::vector<UntypedNative> *g_untyped_natives = nullptr;  // --untyped-natives' table
 const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_verified_sites;  // the self calls made direct behind a lookup check (counted)
 
 bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
@@ -6721,6 +6723,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -6889,6 +6892,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -7964,6 +7968,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -8477,6 +8482,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (options.direct_static_sends) std::fprintf(stderr, "verified_direct: %zu self calls bound behind a lookup check\n", g_verified_sites.size());
   if (!g_coverage_map.empty()) {
     std::ofstream cov_out(g_coverage_map);
     if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);
