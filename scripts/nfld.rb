@@ -847,7 +847,7 @@ module Nfld
            "-undefined-version", "-no-undefined-version", "-no-rosegment", "-rosegment", "-gdb-index", "-no-gdb-index",
            "-no-warn-symbol-ordering", "-no-call-graph-profile-sort", "-no-demangle", "-demangle", "-Qy", "-no-allow-multiple-definition",
            "-no-mmap-output-file", "-mmap-output-file", "-no-fork", "-fork", "-traditional-format",
-           "-no-omagic", "-error-limit=0"
+           "-error-limit=0"
         nil
       when "-hash-style" then hash_style(o, value.(a))
       when /\A-hash-style=(.*)/ then hash_style(o, $1)
@@ -914,8 +914,12 @@ module Nfld
       when "-T", "-script", /\A-script=(.*)/, /\A-T(.+)/
         o.scripts << ($1 || value.(a))
         o.inputs << [:script, o.scripts.last]
-      when "-q", "-emit-relocs", "-N", "-omagic", "-n", "-nmagic"
-        raise Unsupported, "#{a}: not supported yet"
+      when "-q", "-emit-relocs" then o.emit_relocs = true
+      when "-N", "-omagic" then o.magic = :N
+      when "-n", "-nmagic" then o.magic ||= :n
+      when "-no-omagic", "-no-nmagic" then o.magic = nil
+      when "-oformat" then o.binary = binary_format?(value.(a))
+      when /\A-oformat=(.*)/ then o.binary = binary_format?($1)
       when /\A-./ then raise Unsupported, "unknown option #{a}"
       else o.inputs << [:file, a]
       end
@@ -932,6 +936,7 @@ module Nfld
       o.inputs.reject! { |kind, what| kind == :static && !what }
     end
     o.pie = false if o.shared
+    check_emit(o)
     o
   end
 
@@ -2659,7 +2664,7 @@ module Nfld
                         _TLS_MODULE_BASE_].to_h { |n| [n, true] }.freeze
 
     def linker_symbol?(sym)
-      return false if sym.name.nil?
+      return false if sym.name.nil? || (@o.magic && sym.name == "__ehdr_start")
       return sym.name != "_DYNAMIC" || @dynamic if LINKER_SYMBOLS.key?(sym.name)
       return @riscv if sym.name == "__global_pointer$"
       name = boundary(sym.name)
@@ -3040,18 +3045,19 @@ module Nfld
       loaded = @outs.select { |out| out.flags & SHF_ALLOC != 0 }
       @segments = []
       starts = @o.starts.select { |name, _| loaded.any? { |out| out.name == name } }
-      @loads_max = 3 + starts.size
+      @loads_max = (@o.magic ? 1 : 3) + starts.size
       phnum = @loads_max + 1 + (tls.empty? ? 0 : 1) + 1 + (@hdr_section.nil? ? 0 : 1) + loaded.count { |out| out.type == SHT_NOTE } +
               (@interp.nil? ? 0 : 2) + (@dynamic ? 1 : 0) + (@property.nil? ? 0 : 1)
       pos = 64 + 56 * phnum
       addr = @base + pos
       @segments << [4, 0, @base, pos, pos] # flags, file position, address, bytes in the file, bytes in memory
+      @segments[0] = [7, pos, addr, 0, 0] if @o.magic # (-n, -N: one of all, and the headers are not loaded)
       kind = 0
       relro = false
       relro_start = nil
       relro_end = nil
       loaded.each do |out|
-        if segment(out) != kind || (relro && !relro?(out))
+        if !@o.magic && (segment(out) != kind || (relro && !relro?(out)))
           if segment(out) == kind # (the end of what is read-only after the start: a page's)
             relro_end = Nfld.align(addr, PAGE)
             pos += relro_end - addr
@@ -3066,15 +3072,15 @@ module Nfld
         end
         fixed = starts[out.name]
         unless fixed.nil?
-          if fixed < addr || fixed % out.align != 0 || relro?(out) || out.flags & SHF_TLS != 0
+          if (fixed < addr && !@o.magic) || fixed % out.align != 0 || relro?(out) || out.flags & SHF_TLS != 0
             raise Unsupported, "section #{out.name} at 0x#{fixed.to_s(16)}: not supported there"
           end
           old = @segments.last
           old[4] = relro_end - old[2] if relro_end && relro_end - old[2] > old[4]
           pos += (fixed - pos) % @page
           addr = fixed
-          @segments.pop if @segments.size > 1 && old[4] == 0
-          @segments << [[4, 5, 6][kind], pos, addr, 0, 0]
+          @segments.pop if (@segments.size > 1 || @o.magic) && old[4] == 0
+          @segments << [@o.magic ? 7 : [4, 5, 6][kind], pos, addr, 0, 0]
         end
         start = Nfld.align(addr, out.align)
         pos += start - addr
@@ -3098,6 +3104,7 @@ module Nfld
         seg[4] = relro_end - seg[2] if seg[2] <= relro_start && relro_end - seg[2] > seg[4]
       end
       @end = addr
+      order_magic(loaded) if @o.magic
       @relro = relro_start.nil? ? nil : [relro_start, relro_end]
       @phnum = phnum
       @tls = tls.empty? ? nil : tls
@@ -3131,7 +3138,7 @@ module Nfld
         s.linker = true
         s.value = addr
       end
-      set.("__ehdr_start", @base)
+      set.("__ehdr_start", @base) unless @o.magic
       if @riscv # (what gp is set to: nothing nfld writes is relative to it)
         small = find.(".sdata") || find.(".sbss") || find.(".data")
         set.("__global_pointer$", (small.nil? ? @base : small.addr) + 0x800)
@@ -3199,6 +3206,7 @@ module Nfld
         write_file
         compress_debug
       end
+      flatten_output if @o.binary
       File.chmod(0o755, @o.out) if File.file?(@o.out)
     rescue Error, SystemCallError
       File.delete(@o.out) if File.file?(@o.out)
@@ -3900,6 +3908,14 @@ module Nfld
         tables << [add_string(shstr, ".symtab"), 2, pos, symtab.bytesize, @outs.size + 2, locals, 8, 24]
         tables << [add_string(shstr, ".strtab"), 3, @file_end + tail.bytesize, strtab.bytesize, 0, 0, 1, 0]
         tail << strtab
+        if @o.emit_relocs # (by the numbers that symbol_table has given)
+          emitted_relocations.each do |out, table|
+            at = Nfld.align(@file_end + tail.bytesize, 8)
+            tail << "\0".b * (at - @file_end - tail.bytesize)
+            tables << [add_string(shstr, ".rela#{out.name}"), SHT_RELA, at, table.bytesize, @outs.size + 1, out.index, 8, 24, 0x40]
+            tail << table
+          end
+        end
       end
       name = add_string(shstr, ".shstrtab")
       tables << [name, 3, @file_end + tail.bytesize, shstr.bytesize, 0, 0, 1, 0]
@@ -3910,7 +3926,7 @@ module Nfld
         tail << [names[i], o.type, o.flags, o.addr, o.pos, o.size, o.link.nil? ? 0 : @by_name[o.link].index, o.info, o.align, o.entsize]
                .pack("VVQ<Q<Q<Q<VVQ<Q<")
       end
-      tables.each { |n, type, pos, size, link, info, align, ent| tail << [n, type, 0, 0, pos, size, link, info, align, ent].pack("VVQ<Q<Q<Q<VVQ<Q<") }
+      tables.each { |n, type, pos, size, link, info, align, ent, flags| tail << [n, type, flags || 0, 0, pos, size, link, info, align, ent].pack("VVQ<Q<Q<Q<VVQ<Q<") }
       shnum = 1 + @outs.size + tables.size
       out[0, 64] = "\x7fELF\x02\x01\x01".b + (@gnu_abi ? "\x03".b : "\0".b) + "\0".b * 8 +
                    [@pic ? 3 : 2, @machine, 1, entry_address, 64, shoff, @riscv ? @elf_flags : 0, 64, 56, @phnum, 64, shnum, shnum - 1].pack("vvVQ<Q<Q<Vvvvvvv")
@@ -3938,7 +3954,7 @@ module Nfld
         ph.(6, 4, 64, @base + 64, 56 * @phnum, 56 * @phnum, 8)
         ph.(3, 4, file_pos(@interp), @interp.addr, @interp.size, @interp.size, 1)
       end
-      @segments.each { |flags, pos, addr, filesz, memsz| ph.(1, flags, pos, addr, filesz, memsz, @page) }
+      @segments.each { |flags, pos, addr, filesz, memsz| ph.(1, flags, pos, addr, filesz, memsz, @o.magic ? @magic_align : @page) }
       (@loads_max - @segments.size).times { ph.(0, 0, 0, 0, 0, 0, 0) }
       ph.(2, 6, file_pos(@dynamic_section), @dynamic_section.addr, @dynamic_section.size, @dynamic_section.size, 8) if @dynamic
       @outs.each { |o| ph.(4, 4, o.pos, o.addr, o.size, o.size, o.align) if o.type == SHT_NOTE && o.flags & SHF_ALLOC != 0 }
@@ -3980,6 +3996,7 @@ module Nfld
     def symbol_table
       strtab = "\0".b
       words = [0, 0, 0, 0, 0, 0] # (32-bit ones, six a symbol)
+      emit_section_symbols(words) if @o.emit_relocs
       @objects.each do |obj|
         i = 1
         while i < obj.first_global
@@ -3989,7 +4006,10 @@ module Nfld
             sym = obj.symbol(i)
             if type == STT_FILE || (sym.kind >= WEAK && (sym.section.nil? || !sym.section.out.nil?))
               name = obj.symbol_name(i)
-              add_symbol(words, strtab, name, sym, w >> 32 & 255, 0) unless name.empty? || name.start_with?(".L") || dropped_name?(name)
+              unless name.empty? || name.start_with?(".L") || dropped_name?(name)
+                emit_symbol(sym, words.size / 6) if @o.emit_relocs
+                add_symbol(words, strtab, name, sym, w >> 32 & 255, 0)
+              end
             end
           end
           i += 1
@@ -4000,6 +4020,7 @@ module Nfld
         next if sym.kind == LAZY || (sym.kind == UNDEF && !(sym.weak_ref && !sym.wanted) && sym.dyn < 0)
         next if dropped_name?(sym.name)
         weak = sym.kind == WEAK || (sym.kind < WEAK && sym.weak_ref)
+        emit_symbol(sym, words.size / 6) if @o.emit_relocs
         add_symbol(words, strtab, sym.name, sym, (weak ? 2 : sym.unique && sym.kind == STRONG ? 10 : 1) << 4 | sym.type, sym.other)
       end
       [words.pack("V*"), strtab, locals]
@@ -4305,6 +4326,9 @@ module Nfld
     options = parse(argv)
     raise Error, "no input files" if options.inputs.none? { |kind, _| kind == :file || kind == :lib }
     options.machine ||= machine_of(options)
+    if options.machine != X86_64 && (options.emit_relocs || options.magic)
+      raise Unsupported, "--emit-relocs, -n and -N: x86-64 only"
+    end
     linker_for(options).link
     0
   rescue Unsupported => e
@@ -4325,5 +4349,6 @@ require_relative "nfld-zstd"
 require_relative "nfld-riscv"
 require_relative "nfld-deflate"
 require_relative "nfld-zstd-out"
+require_relative "nfld-emit"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__

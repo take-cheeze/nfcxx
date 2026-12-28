@@ -215,10 +215,27 @@ is an error.
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
 encoding is per output section, so it needs no second layout. `--pack-dyn-relocs=relr` and `none` say the same.
 
+## Relocations kept, unpaged and flat outputs
+
+`scripts/nfld-emit.rb`. `--emit-relocs` and `-n`/`-N` are x86-64 only; none of the three goes with `-r`.
+
+- `-q`, `--emit-relocs`: a `.rela` section for each output section with relocations, against the output's symbol table, which
+  gets a symbol for each section. As GNU ld: a symbol the table does not have is its section's with the place in the addend,
+  a relocation of a dropped function (debug information) is `R_X86_64_NONE`, thread-local ones keep their type, and a load
+  through the GOT that was made direct is `R_X86_64_PC32`. Which instruction nfld makes of such a load differs from GNU ld
+  in a program that does not move (GNU ld: `mov $foo`, `R_X86_64_32S`; nfld: `lea`). Not with `--strip-all`.
+- `-n`, `--nmagic`, `-N`, `--omagic`: static links with one `PT_LOAD` that has every section, packed by their alignments, and
+  neither the ELF header nor the program headers (so `__ehdr_start` is undefined, and a glibc program does not link, as with
+  GNU ld). `-N` marks the code writable too. `-Ttext`, `-Tdata` and `--section-start` may put a section before the ones it
+  follows; it gets a segment of its own. With a linker script the script's segments stay and only the headers are left out.
+  Refused with `-shared` and `-pie`.
+- `--oformat=binary`: what `objcopy -O binary` makes of the output, gaps zero, by load address. With a linker script that is
+  what GNU ld writes; without one, GNU ld's image starts with other sections than nfld's.
+
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
-sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
+sections, a section's address before the ones that precede it (but with `-n` or `-N`), options nfld does not know.
 
 Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).

@@ -1,0 +1,1 @@
+- nfld: `--emit-relocs` (`-q`), `-n`/`--nmagic`, `-N`/`--omagic` (x86-64) and `--oformat=binary`.
