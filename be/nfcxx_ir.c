@@ -802,7 +802,7 @@ static void ir_weak_decl(a_routine_ptr r);
    trailing pointer parameter, under the name __nfcxx_ldr_<symbol> (the real symbol is a thunk that returns the value in
    st(0); docs/notes/pathb-longdouble.md, "Calling convention"). */
 /* The x87 result kind of routine r (ir_x87_kind of its return type). EDG's own runtime (libC.a, the __c99_complex_*
-   routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
+   and __nfcxx_complex_* routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
    for those the kind is 0 and the call is an ordinary (sret ...) call. */
 static int ir_x87_rout_kind(a_routine_ptr r)
 {
@@ -810,7 +810,8 @@ static int ir_x87_rout_kind(a_routine_ptr r)
   int k;
   if (ft->kind != tk_routine || ft->variant.routine.return_type == NULL) return 0;
   k = ir_x87_kind(ft->variant.routine.return_type);
-  if (k == 2 && r->source_corresp.name != NULL && strncmp(r->source_corresp.name, "__c99_", 6) == 0 &&
+  if (k == 2 && r->source_corresp.name != NULL &&
+      (strncmp(r->source_corresp.name, "__c99_", 6) == 0 || strncmp(r->source_corresp.name, "__nfcxx_complex_", 16) == 0) &&
       r->function_def_number == NULL_function_def_number)
     return 0;
   return k;

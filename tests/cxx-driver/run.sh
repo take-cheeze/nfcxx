@@ -7,6 +7,8 @@
 cd "$(dirname "$0")/../.."
 root=$PWD; nfcxx=$root/nfcxx
 export NFCXX_BACKEND=${NFCXX_BACKEND:-gcc}
+# The checks that name the Path B back end, or leave the default one (Path B), run where it is built (scripts/setup-pathb.sh).
+have_pathb=""; [ -x "$root/build/pathb/cmake/bin/cpfe" ] && have_pathb=1
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
@@ -147,7 +149,9 @@ fi
 # the default backend, not named (its own plan, scripts/nfcxx-pathb.rb), and no fallback to gcc: the plan passes the directory on
 printf '#include <sys_only.h>\nint main(void) { return SYS_ONLY - 7; }\n' > "$tmp/src/sysdir.cpp"; cp "$tmp/src/sysdir.cpp" "$tmp/src/sysdir.c"
 printf '#define SYS_ONLY 7\n' > "$tmp/sys/sys_only.h"
+[ -n "$have_pathb" ] || echo "skip default and Path B back ends: Path B is not built"
 for opt in "-isystem $tmp/sys" "-isystem$tmp/sys" "-idirafter $tmp/sys" "-idirafter$tmp/sys" "-iquote $tmp/inc -isystem $tmp/sys"; do
+  [ -n "$have_pathb" ] || break
   for s in cpp c; do
     # shellcheck disable=SC2016,SC2086
     check "default backend: ${opt//$tmp\//} (.$s)" env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none sh -c '"$0" -o "$@" && "$1"' "$nfcxx" "$tmp/sysdir" $opt "$tmp/src/sysdir.$s"
@@ -170,7 +174,7 @@ for cc in "$nfcxx" "$nfcc"; do
 done
 # -pthread defines _REENTRANT (autoconf's AX_PTHREAD looks at it), on every back end
 printf '#ifndef _REENTRANT\n#error no _REENTRANT\n#endif\nint main(void) { return 0; }\n' > "$tmp/src/pt.cpp"; cp "$tmp/src/pt.cpp" "$tmp/src/pt.c"
-for b in "" gcc pathb; do
+for b in ${have_pathb:+"" pathb} gcc; do
   check "-pthread's _REENTRANT (nfcxx, ${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} "$nfcxx" -pthread "$tmp/src/pt.cpp" -o "$tmp/pt"
   check "-pthread's _REENTRANT (nfcc, ${b:-default} backend)" env -u NFCC_BACKEND ${b:+NFCC_BACKEND=$b} "$nfcc" -pthread "$tmp/src/pt.c" -o "$tmp/pt"
 done
@@ -179,7 +183,7 @@ printf '#ifndef PRE\n#define PRE 5\n#endif\ninline int pre(void) { return PRE; }
 printf 'int main() { return pre() - 5; }\n' > "$tmp/src/usepre.cpp"
 # warnings: none about a GCC pragma that the front end does not know (GCC gives none by default), and none at all with -w
 printf '#pragma GCC diagnostic push\n#pragma GCC frob\nint f(void) { return 0; return 1; }\n' > "$tmp/src/warn.c"; cp "$tmp/src/warn.c" "$tmp/src/warn.cpp"
-for b in pathb gcc; do for n in nfcxx nfcc; do
+for b in ${have_pathb:+pathb} gcc; do for n in nfcxx nfcc; do
   [ $n$b = nfccgcc ] && continue   # gcc reads the C there
   cc=$nfcxx x=cpp; [ $n = nfcc ] && { cc=${nfcxx%nfcxx}nfcc; x=c; }
   out=$(NFCXX_BACKEND=$b NFCC_BACKEND=$b "$cc" -c "$tmp/src/warn.$x" -o "$tmp/warn.o" 2>&1)
@@ -190,9 +194,11 @@ for b in pathb gcc; do for n in nfcxx nfcc; do
 done; done
 # an error message is one line, as GCC's: checks of build systems and tests look for its text (not eccp's: its command is EDG's own)
 printf 'static_assert(sizeof(int) == 1, "a message that is longer than the eighty columns of a terminal, all of it on the same line");\n' > "$tmp/src/long.cpp"
-out=$(env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none "$nfcxx" -c "$tmp/src/long.cpp" -o "$tmp/long.o" 2>&1)
-if grep -q 'long.cpp.*static assertion failed.*a message that is longer .* on the same line' <<<"$out"; then ok "an error message is not wrapped"; else bad "an error message is not wrapped" "$out"; fi
-for b in "" gcc; do
+if [ -n "$have_pathb" ]; then
+  out=$(env -u NFCXX_BACKEND NFCXX_PATHB_FALLBACK=none "$nfcxx" -c "$tmp/src/long.cpp" -o "$tmp/long.o" 2>&1)
+  if grep -q 'long.cpp.*static assertion failed.*a message that is longer .* on the same line' <<<"$out"; then ok "an error message is not wrapped"; else bad "an error message is not wrapped" "$out"; fi
+fi
+for b in ${have_pathb:+""} gcc; do
 check "-x c++-header makes X.gch and its dependency file (${b:-default} backend)" env -u NFCXX_BACKEND ${b:+NFCXX_BACKEND=$b} sh -c '"$0" -x c++-header -MD -MF "$1/pre.d" -o "$1/src/pre.hxx.gch" -c "$1/src/pre.hxx" && [ -s "$1/src/pre.hxx.gch" ] && grep -q pre.hxx "$1/pre.d"' "$nfcxx" "$tmp"
 done
 check "a source with -include X, X.gch there" sh -c '"$0" -Winvalid-pch -include "$1/src/pre.hxx" "$1/src/usepre.cpp" -o "$1/usepre" && "$1/usepre"' "$nfcxx" "$tmp"

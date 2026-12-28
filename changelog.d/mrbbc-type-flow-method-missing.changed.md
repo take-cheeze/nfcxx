@@ -1,0 +1,1 @@
+- mrbbc: a `method_missing` that an instance method of a class or module declares no longer turns type flow off for the whole program; only sends that may reach it give an unknown result. This also fixes a wrong static binding of a send that reached `method_missing`.

@@ -32,7 +32,7 @@ MINGW_CXX_MEMBERS = %w[c99_complex error].freeze
 def mingw64_archive(root, out)
   lib = "#{out}/libnfcxxld.a"
   edg = env("PATHB_EDG_SRC") || "#{root}/3rd/edg"
-  srcs = ["#{root}/be/nfcxx_ldrt.c", "#{root}/be/nfcxx_vla.c", "#{root}/be/nfcxx_ompnest.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
+  srcs = ["#{root}/be/nfcxx_ldrt.c", "#{root}/be/nfcxx_vla.c", "#{root}/be/nfcxx_ompnest.c", "#{root}/be/nfcxx_c99_complex.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
   srcs.each { |f| abort "pathb-ldrt: no #{f}" unless File.file?(f) }
   return lib if File.file?(lib) && File.mtime(lib) >= srcs.map { |f| File.mtime(f) }.max
 
@@ -49,11 +49,17 @@ def mingw64_archive(root, out)
   # EDG's runtime.h names ::new_handler, which EDG's own <new> declares; the macros are those of EDG's configuration
   File.write("#{tmp}/pre.h", "#include <new>\nusing std::new_handler;\n")
   defs = %w[LOWER_VARIABLE_LENGTH_ARRAYS FLOAT80_ENABLING_POSSIBLE FLOAT128_ENABLING_POSSIBLE].map { |d| "-D__EDG_#{d}=1" }
+  # complex arithmetic with gcc's results, in place of c99_complex's functions of the same names (scripts/edg-complex.sh)
+  run!(gcc, "-O2", "-ffp-contract=off", "-c", "-o", "#{tmp}/nfcxx_complex.o", "#{root}/be/nfcxx_c99_complex.c")
+  defs += Open3.capture2("x86_64-w64-mingw32-nm", "-g", "--defined-only", "#{tmp}/nfcxx_complex.o")[0].lines.filter_map do |l|
+    name = l.split[2]
+    "-D#{name}=__edg#{name}" if name && name.start_with?("__c99_")
+  end
   MINGW_CXX_MEMBERS.each do |m|
     run!(gxx, "-x", "c++", "-std=gnu++17", "-O2", "-w", "-include", "#{tmp}/pre.h", *defs, "-I#{edg}/lib_src", "-I#{edg}/src",
          "-c", "-o", "#{tmp}/#{m}.o", "#{edg}/lib_src/#{m}.c")
   end
-  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", "#{tmp}/nfcxx_ompnest.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
+  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", "#{tmp}/nfcxx_ompnest.o", "#{tmp}/nfcxx_complex.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
   File.rename("#{tmp}/libnfcxxld.a", lib)
   lib
 end
@@ -119,7 +125,7 @@ end
 # libstdc++'s personality routine calls: a throw in Path B code crashes. Local in the copy, they serve EDG's runtime
 # only. Everything libstdc++ exports comes from libstdc++ (it is searched first), and libC.a itself, after the script,
 # then gives nothing.
-EDG_HELPERS = %w[c99_complex.o error.o].freeze
+EDG_HELPERS = %w[c99_complex.o nfcxx_complex.o error.o].freeze
 
 # the harness's libC.a: EDG_LIB, else EDG_BUILD's lib, else build/edg/lib (each File.join of a value worked out first: the
 # compiled script, scripts/nfcxx-mrbbc.rb, takes the File calls in this form)
