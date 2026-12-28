@@ -358,21 +358,39 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr);
+bool native_owners_core_free(const Shared &sh, bool exact) {
+  if (sh.native_owners.empty()) return false;
+  if (!exact && (g_chain_unknown_global || g_subclass_unknown)) return false;
+  for (const std::string &owner : sh.native_owners) {
+    if (owner == "Object" || owner == "BasicObject" || owner == "Kernel" || kCoreSuper.count(owner) != 0) return false;
+  }
+  if (!exact) {
+    for (const auto &[cls, chain] : g_class_chain) {
+      if (sh.native_owners.count(last_name_segment(cls)) == 0) continue;
+      for (const std::string &up : chain) {
+        if (up != "Object" && up != "BasicObject" && kCoreSuper.count(up) != 0) return false;
+      }
+    }
+  }
+  return true;
+}
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr,
+                       bool native_free = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
   if (core_first_kinds(name, n).empty() || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
-  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native);
+  const bool native_free = native && native_owners_core_free(sh, false);
+  if (native ? (!native_free && (!g_no_core_natives || g_no_sym_names)) : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native && !native_free, false, nullptr, native_free);
 }
 // Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
 // refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
 // site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
 // lost.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site) {
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site, bool native_free) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
@@ -404,7 +422,7 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
   }
   const auto named = sh.methods_named.find(name);
   const std::vector<int> bodies = named == sh.methods_named.end() ? std::vector<int>() : named->second;
-  if (bodies.empty() && (!native || sh.defined.count(name) != 0)) return false;
+  if (bodies.empty() && (!native || sh.defined.count(name) != 0) && !native_free) return false;
   for (const int m : bodies) {
     if (sh.accessors.count(m) != 0) {
       if (sh.acc_owners.count(m) == 0) {
@@ -549,8 +567,9 @@ bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsi
   if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
   if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
-  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr);
+  const bool native_free = native && native_owners_core_free(sh, true);
+  if (native ? (!native_free && (!g_no_core_natives || g_no_sym_names)) : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native && !native_free, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr, native_free);
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
@@ -1751,6 +1770,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
     return;
   }
+  // VERIFIED_DIRECT: a self call that nothing binds is checked against the lookup's answer and then made direct
+  if (dispatch && direct_m < 0 && mode == SendMode::kSelf && !c.no_verified && row == nullptr && core_super_name(sh, name).empty() &&
+      !has_blk && k == 0 && n != 15 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
+      !c.fret_meth && !c.fret_acc && c.spec_name != name) {
+    if (const int m = predicted_self_target(sh, c, name, n); m >= 0) {
+      const std::string done = done_label(c), found = c.fresh(), hit = c.fresh();
+      emit_find_ic(c, found, c.reg(a), sym_ns_arg(sh, name), "(const long " + num(n) + ")", "(const long 0)", send_ic(sh));
+      c.line("(let " + hit + " bool (eq int " + found + " (const int " + num(m) + ")))");
+      c.line("(if " + hit + " (then");
+      const CallArgs ca = emit_call_args(c, "vargv" + pc, c.reg(a), a, n, 0, true);
+      const std::string blk = nil_block(c, "vnil" + pc);
+      c.line(sret_ask(c, m, name) + method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
+      c.line("(goto " + done + ")");
+      c.line("))");
+      c.no_verified = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "v", closed_blk);
+      c.no_verified = false;
+      c.line("(label " + done + ")");
+      g_verified_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   // COMPACT: the lookup, the call and what a miss does are one runtime call (emit_send_ic). A block, an array or an object
   // whose place depends on the method found is made on the heap before it, as at any site another path lowers.
@@ -2302,7 +2344,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
           if (!digits.empty() && digits.size() <= 3 && digits.find_first_not_of("0123456789") == std::string::npos)
             send0 = std::stol(digits);
         }
-        const bool checks = !(c.kind == Kind::Main && !c.sh.top_return);
+        const bool no_unwind_site = fail_kind != 0 && mode != SendMode::kSend && !has_blk && k == 0 && n != 15 &&
+                                    send_name_cannot_unwind(sh, name);
+        const bool checks = !(c.kind == Kind::Main && !c.sh.top_return) && !no_unwind_site;
         nb_unwind = (fail_kind != 0 || send0 >= 0) && checks;
         if (!nb_unwind) send0 = -1;
         // NB_FOUND: a site with other builtins to run when no method is found takes -1 for that, else the unwind flag
@@ -2338,7 +2382,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else if (!(direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode &&
+      } else if (!(mode != SendMode::kSend && k == 0 && n != 15 && send_name_cannot_unwind(sh, name)) &&
+                 !(direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode &&
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }

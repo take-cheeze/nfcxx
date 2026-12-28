@@ -15,6 +15,11 @@ root = File.expand_path('../..', __dir__)
 programs = Dir[File.join(root, 'tests/mrbbc/host_io/*.rb')].sort
 programs.select! { |path| ARGV.include?(File.basename(path, '.rb')) } unless ARGV.empty?
 abort 'no such program' if programs.empty?
+# (their reference is CRuby's own Ractor::Port, which the closed program's prelude follows)
+unless defined?(Ractor::Port)
+  programs.reject! { |path| File.basename(path) == 'ractor_ports.rb' }
+  warn 'host I/O: ractor_ports skipped, its reference needs CRuby 3.5 or later' unless ENV['HOST_IO_BUILD']
+end
 
 run = lambda do |command, dir, env = {}|
   Dir.mkdir(dir)
@@ -25,7 +30,10 @@ end
 # MRBBC_HOST_BACKEND picks the host layer of a build, so the POSIX one is a process of its own
 if ENV['HOST_IO_BUILD']
   source, output, value = ENV['HOST_IO_BUILD'].split("\n")
-  ScriptWorldMrbbcBuild.build(sources: [source], output: output, value: value)
+  # (a program may name a source compiled in front of it: "# with: PATH" on its first line)
+  with = File.open(source, &:gets)[/\A# with: (\S+)/, 1]
+  root = File.expand_path('../..', __dir__)
+  ScriptWorldMrbbcBuild.build(sources: [*(File.join(root, with) if with), source], output: output, value: value)
   exit
 end
 
@@ -54,6 +62,31 @@ Dir.mktmpdir('mrbbc-host-io') do |dir|
       File.write(File.join(dir, 'got'), got.join("\n"))
       raise "#{name}:\n#{Open3.capture2('diff', File.join(dir, 'want'), File.join(dir, 'got')).first}"
     end
+    checks += 1
+  end
+end
+# what the build refuses of a Ractor (bc2cpp/tools/script_world/ractor_check.rb): a program and the words of the refusal
+REFUSED = {
+  "x = 1\nRactor.new { x }\n" => 'outer local variable x',
+  "x = 1\nRactor.new { [1].each { x = 2 } }\n" => 'outer local variable x',
+  "Ractor.new { $g }\n" => 'global variable $g',
+  "Ractor.new { LIMIT = 1 }\n" => 'set a constant',
+  "Ractor.new { @n }\n" => 'cannot use @n',
+  "Ractor.new(&proc { })\n" => 'block written at the call',
+  "R = Ractor\nRactor.new { }\n" => 'only used as Ractor.name'
+}.freeze
+Dir.mktmpdir('mrbbc-ractor') do |dir|
+  # loading the check does not load prism: a build requires it before bundler/setup picks the Gemfile's prism
+  loaded, _, status = Open3.capture3(RbConfig.ruby, '-e', 'require ARGV[0]; print defined?(Prism).inspect',
+                                     File.join(root, 'bc2cpp/tools/script_world/ractor_check.rb'))
+  raise "ractor_check loads prism (#{loaded})" unless status.success? && loaded == 'nil'
+  checks += 1
+  REFUSED.each_with_index do |(source, words), i|
+    path = File.join(dir, "#{i}.rb")
+    File.write(path, source)
+    _, err, status = Open3.capture3(RbConfig.ruby, '-e', 'require ARGV[0]; RactorCheck.uses?([ARGV[1]])',
+                                    File.join(root, 'bc2cpp/tools/script_world/ractor_check.rb'), path)
+    raise "not refused: #{source.inspect} (#{err})" if status.success? || !err.include?(words)
     checks += 1
   end
 end

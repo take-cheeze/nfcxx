@@ -35,7 +35,7 @@ rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 naraku=3rd/naraku/src/encoding/charset/generated/char_prop_range_unicode.h
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp)
+cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp lib/ast/cmake/nfcast_cmake_regex.cpp)
 # The ffi test reads C declarations through the libclang-edg front end (lib/ffi/nfcffi.cpp runs scripts/libclang-cursors.rb):
 # build it once when it is missing, as tests/ffi/run.sh does.
 case " ${POLY_PROGRAMS:-host ops capi sys json ffi protobuf flatbuffers} " in

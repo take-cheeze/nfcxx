@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Build a SYCL program (lib/sycl, docs/notes/sycl-webgpu.md) for the host CPU or for WebGPU.
 #
-#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero|shokado] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
+#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero|shokado] [--amp] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
 #                         [-L dir] [-l lib] [-Wl,...] [-rpath dir] prog.cpp -o prog
 #
 # WebGPU (the default): a device pass compiles prog.cpp with -D__NFCXX_SYCL_DEVICE__ through the Path B front end
@@ -108,6 +108,7 @@ end
 oneapi_env
 
 cxx = ENV["CXX"].to_s
+amp = false
 mode = "webgpu"
 backend = "webgpu"
 out = ""
@@ -131,6 +132,8 @@ while (a = args.shift)
       usage_exit "sycl-build: --backend must be webgpu, vulkan, opencl, level-zero or shokado"
     end
   when "--keep-ir" then keep = 1
+  when "--amp" then amp = true
+    opts << "-I#{File.join(ROOT, 'lib/amp/include')}"   # C++ AMP's <amp.h> (docs/notes/amp.md)
   when "--ndebug"
     ndebug = "-DNDEBUG"
     emitopts << "--no-checks"
@@ -179,8 +182,11 @@ if cxx.empty?
 end
 inc = File.join(ROOT, "lib/sycl/include")
 cxx_words = cxx.split
+# C++ AMP's restrict(...) is this front end's (-fcppamp); another host compiler sees <amp.h>'s empty macro instead
+amp_device = amp ? %w[-fcppamp -D__NFCXX_CPPAMP__] : []
 first_word = cxx[/\A[^ ]*/]
 optflag = File.basename(first_word) == "nfcxx" ? [] : ["-O2"]   # nfcxx optimizes by itself; a plain compiler needs it for the host loops
+opts += amp_device if File.basename(first_word) == "nfcxx"
 
 if mode == "cpu"
   exec_argv(cxx_words + ["-std=#{std}"] + optflag + ["-I#{inc}"] + opts + [src, "-o", out] + link)
@@ -195,7 +201,7 @@ pathb = ->(name) { File.join(ROOT, "scripts", name) }
 rb = envd("RUBY", "ruby")
 
 st = run_status({}, [pathb.call("pathb-dump.rb")] + ["--ir", "-std=#{std}", "-D__NFCXX_SYCL_DEVICE__"] +
-                    (ndebug ? [ndebug] : []) + ["-I#{inc}"] + opts + diag + [src], out: dev_ir)
+                    (ndebug ? [ndebug] : []) + ["-I#{inc}"] + (opts | amp_device) + (amp ? ["-fcppamp-device"] : []) + diag + [src], out: dev_ir)
 exit st unless st.zero?
 
 # NFCXX_IR_OPT (see docs/notes/pathb-ir-passes.md): the IR-to-IR passes before the device emitter.

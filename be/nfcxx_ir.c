@@ -802,7 +802,7 @@ static void ir_weak_decl(a_routine_ptr r);
    trailing pointer parameter, under the name __nfcxx_ldr_<symbol> (the real symbol is a thunk that returns the value in
    st(0); docs/notes/pathb-longdouble.md, "Calling convention"). */
 /* The x87 result kind of routine r (ir_x87_kind of its return type). EDG's own runtime (libC.a, the __c99_complex_*
-   routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
+   and __nfcxx_complex_* routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
    for those the kind is 0 and the call is an ordinary (sret ...) call. */
 static int ir_x87_rout_kind(a_routine_ptr r)
 {
@@ -810,7 +810,8 @@ static int ir_x87_rout_kind(a_routine_ptr r)
   int k;
   if (ft->kind != tk_routine || ft->variant.routine.return_type == NULL) return 0;
   k = ir_x87_kind(ft->variant.routine.return_type);
-  if (k == 2 && r->source_corresp.name != NULL && strncmp(r->source_corresp.name, "__c99_", 6) == 0 &&
+  if (k == 2 && r->source_corresp.name != NULL &&
+      (strncmp(r->source_corresp.name, "__c99_", 6) == 0 || strncmp(r->source_corresp.name, "__nfcxx_complex_", 16) == 0) &&
       r->function_def_number == NULL_function_def_number)
     return 0;
   return k;
@@ -9329,6 +9330,14 @@ static void ir_exit_unless(int d, an_expr_node_ptr cond)
   ir_line(d, ir_fmt("(if %s (then) (else (break)))", cb));
 }
 
+/* RISC-V's asm (NFCXX_IR_RV32, set by scripts/pathb-dump.rb): its constraint letters and register names, no x86 templates. */
+static int ir_asm_riscv(void)
+{
+  static int on = -1;
+  if (on < 0) on = getenv("NFCXX_IR_RV32") != NULL;
+  return on;
+}
+
 /* ---- inline assembly. QBE has no inline asm, so only templates whose effect QBE can express are lowered:
      empty / nop / pause     nothing at the machine level. A memory clobber (and a basic asm, which gcc treats as
                              clobbering memory) is a compiler barrier, (barrier). Operands are allowed (below).
@@ -9369,6 +9378,7 @@ static int ir_asm_class(a_constant_ptr sc, int gnu_form)
   }
   while (m > 0 && key[m - 1] == ';') m--;
   key[m] = '\0';
+  if (ir_asm_riscv()) return m == 0 ? IR_ASM_EMPTY : IR_ASM_NONE; /* a RISC-V nop or pause stays an instruction */
   for (k = 0; empties[k] != NULL; k++) if (strcmp(key, empties[k]) == 0) return IR_ASM_EMPTY;
   for (k = 0; fences[k] != NULL; k++) if (strcmp(key, fences[k]) == 0) return IR_ASM_FENCE;
   if (strcmp(key, "ud2") == 0) return IR_ASM_TRAP;
@@ -9661,10 +9671,22 @@ static int ir_asm_sym_lval(an_expr_node_ptr e, const char **base, long long *off
   }
 }
 
+/* The local register variable (`register int n asm("a7")`) an input or output operand names, as its register's number; else 0. */
+static a_named_register ir_asm_reg_of(an_expr_node_ptr e)
+{
+  a_variable_ptr var;
+  while (e != NULL && e->kind == enk_operation && e->variant.operation.kind == eok_cast) e = ir_operand(e, 0);
+  if (e == NULL || e->kind != enk_variable) return anr_invalid;
+  var = e->variant.variable.ptr;
+  return var->asm_name_is_valid ? anr_invalid : var->asm_name_or_reg.reg;
+}
+
 /* 1 when constant v meets one of the immediate constraints in allow. */
 static int ir_asm_imm_fits(int allow, long long v)
 {
   if (allow & (IR_AO_IMM_INT | IR_AO_IMM_NUM)) return 1;
+  if (ir_asm_riscv()) /* gcc's: I is 12 bits signed, J is zero, K is 5 bits unsigned (csrwi) */
+    return ((allow & IR_AO_I) && v >= -2048 && v <= 2047) || ((allow & IR_AO_J) && v == 0) || ((allow & IR_AO_K) && v >= 0 && v < 32);
   if ((allow & IR_AO_I) && v >= 0 && v < 32) return 1;
   if ((allow & IR_AO_J) && v >= 0 && v < 64) return 1;
   if ((allow & IR_AO_M) && v >= 0 && v < 4) return 1;
@@ -9737,6 +9759,10 @@ static int ir_asm_plan_op(an_asm_operand_ptr op, ir_asm_plan *pl)
     return 1;
   } else if (allow & (IR_AO_REG | IR_AO_ADDR)) {
     pl->code[0] = (allow & IR_AO_REG) ? (reg ? reg : 'r') : 'r'; pl->code[1] = '\0';
+    if (ir_asm_riscv()) {
+      a_named_register r = ir_asm_reg_of(e);
+      if (r >= anr_riscv_x0 && r <= anr_riscv_x31) snprintf(pl->code, sizeof pl->code, "%s", named_register_names[r]);
+    }
   } else if (allow & IR_AO_MEM) {
     pl->code[0] = 'm'; pl->code[1] = '\0';
   } else {
@@ -9776,7 +9802,7 @@ static const char *ir_asm_clobber(a_named_register r, int *ignore)
   if (r == anr_memory || r == anr_flags) { *ignore = 1; return NULL; }
   if (r >= anr_f0 && r <= anr_f15) { *ignore = 1; return NULL; }
   if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15) ||
-      (r >= anr_csky_r0 && r <= anr_csky_r7)) /* (C-SKY's r0 to r7, named only for that target) */
+      (r >= anr_csky_r0 && r <= anr_csky_r7) || (r >= anr_riscv_x0 && r <= anr_riscv_x31)) /* (named only for their targets) */
     return named_register_names[r];
   return NULL;
 }
@@ -9883,8 +9909,8 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
   n = (size_t)ae->asm_string->variant.string.length;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
 #if !defined(__aarch64__)
-  if (ir_asm_vector(ae)) return 1;
-  if (ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
+  if (!ir_asm_riscv() && ir_asm_vector(ae)) return 1;
+  if (!ir_asm_riscv() && ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
 #endif
   if (ae->is_asm_goto) {
     a_label_list_ptr ll;
@@ -9901,7 +9927,7 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
     is_imm = strcmp(plans[nops].kind, "imm") == 0 || strcmp(plans[nops].kind, "sym") == 0 || strcmp(plans[nops].kind, "flag") == 0 ||
              strcmp(plans[nops].kind, "immv") == 0 || strcmp(plans[nops].kind, "symv") == 0;
     if (is_mem || is_imm) continue;
-    if (ir_is_float(ot) != (plans[nops].code[0] == 'x')) { ok = 0; break; }
+    if (ir_is_float(ot) != (strcmp(plans[nops].code, "x") == 0)) { ok = 0; break; } /* (RISC-V's x10 is a register's name) */
     if (ir_is_float(ot) && ir_size_of(ot) != 4 && ir_size_of(ot) != 8) { ok = 0; break; }
     /* a bool takes the byte of an output (the setcc of the kernel's CC_OUT(nz) fallback, `"=qm"(diff)`), not an input: that needs a 0 or 1 */
     if (!ir_is_float(ot) && ((!ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&

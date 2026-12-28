@@ -1,0 +1,1 @@
+- scripts: `ParallelMap` (scripts/parallel_map.rb) replaces the hand-written fork-and-pipe maps of the SSA and IR optimisers, stored_zip and nfld. A worker that fails or cannot start no longer stops the run: its items are done in the parent, where an error of the work is raised as itself. monomir, pathb-c-split and `Ractor.new` handle a failed `fork` too.

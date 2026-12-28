@@ -428,6 +428,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> match_uses;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
+  std::map<std::string, bool> no_unwind_name_cache;
   std::map<int, std::string> acc_owners;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
@@ -538,6 +539,7 @@ struct Shared {
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool static_mixins = false;                    // LowerOptions::static_mixins
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
+  bool direct_mixin_only = false;               // direct_disabled by prepend, extend or a block eval alone (sole_self_target)
   bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
   std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.
@@ -1143,6 +1145,7 @@ struct Ctx {
   const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
   const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
+  bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
   bool core_first = false, core_first_rest = false;
   // RECV_GUARD_TABLE: the arms of the send being lowered, which its shared-dispatch call takes through a thunk (guard_thunk)
@@ -1295,6 +1298,7 @@ const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' 
 const std::vector<UntypedNative> *g_untyped_natives = nullptr;  // --untyped-natives' table
 const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_verified_sites;  // the self calls made direct behind a lookup check (counted)
 
 bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
@@ -1496,6 +1500,8 @@ std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
 // whole program. type_facts_raw reads them; on is false for a program they are not proved for.
 struct TypeFlow {
+  // METHOD_MISSING: each class whose instances may run the program's, with its ancestors (flow_mm_reach)
+  std::vector<std::pair<std::string, std::set<std::string>>> mm_classes;
   bool on = false;
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
   std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
@@ -1528,6 +1534,7 @@ bool g_chain_unknown_global = false;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
 bool g_new_exact = false;  // and of exactly that class: neither `new` nor `allocate` is defined, aliased or native anywhere
 std::set<std::string> g_reopened;  // full names defined by more than one class/module body (type_class_prepare)
+std::set<std::string> g_reopened_after_call;  // subset of g_reopened with an executable send between bodies
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
@@ -6716,6 +6723,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -6884,6 +6892,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -7959,6 +7968,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
+  g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
@@ -8472,6 +8482,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (options.direct_static_sends) std::fprintf(stderr, "verified_direct: %zu self calls bound behind a lookup check\n", g_verified_sites.size());
   if (!g_coverage_map.empty()) {
     std::ofstream cov_out(g_coverage_map);
     if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);

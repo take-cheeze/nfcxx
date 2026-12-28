@@ -22,6 +22,7 @@ Compiled into libedgtidy-fe.a with EDG_MAIN=edg_tidy_edg_main, with:
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,49 @@ static size_t g_token_count = 0;
 static size_t g_token_cap = 0;
 
 static EdgByteColumns g_columns;
+/* The text g_columns was loaded from, and where its lines start. */
+static std::string g_text;
+static std::vector<size_t> g_line_starts;
+
+static void load_source(const char *path) {
+  g_columns.load(path);
+  g_text.clear();
+  g_line_starts.assign(1, 0);
+  if (FILE *f = fopen(path, "rb")) {
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) g_text.append(buf, n);
+    fclose(f);
+  }
+  for (size_t i = 0; i < g_text.size(); ++i) {
+    if (g_text[i] == '\n') g_line_starts.push_back(i + 1);
+  }
+}
+
+/* Whether (to_line, to_col) lies in the arguments of a macro invoked at
+   (line, col).  EDG's original position differs from the position for more
+   than macro text, so the source has to show the invocation. */
+static bool in_macro_arguments(uint32_t line, uint32_t col, uint32_t to_line, uint32_t to_col) {
+  if (line == 0 || to_line < line || to_line > g_line_starts.size() || col == 0) return false;
+  size_t i = g_line_starts[line - 1] + g_columns.byte_col(line, col) - 1;
+  const size_t to = g_line_starts[to_line - 1] + g_columns.byte_col(to_line, to_col) - 1;
+  const size_t name = i;
+  while (i < g_text.size() && (isalnum((unsigned char)g_text[i]) || g_text[i] == '_')) ++i;
+  if (i == name) return false;
+  while (i < g_text.size() && (g_text[i] == ' ' || g_text[i] == '\t')) ++i;
+  if (i >= g_text.size() || g_text[i] != '(' || to <= i || to >= g_text.size()) return false;
+  for (int depth = 0; i <= to; ++i) {
+    const char c = g_text[i];
+    if (c == '(') ++depth;
+    else if (c == ')' && --depth == 0) return false;
+    else if (c == '"' || c == '\'') {
+      for (++i; i < to && g_text[i] != c; ++i) {
+        if (g_text[i] == '\\') ++i;
+      }
+    }
+  }
+  return true;
+}
 
 static void push_token(int kind, uint32_t line, uint32_t col,
                        const char *text, size_t len) {
@@ -175,10 +219,24 @@ static void push_sem_diag(int check_kind, const char *check_name,
   EdgSemanticDiag *d = &g_diags[g_diag_count++];
   d->check_kind = check_kind;
   d->check = check_name;
+  d->header = -1;
   d->line = line;
   d->col = g_columns.byte_col(line, col);
   d->message = msg ? strdup(msg) : strdup("");
   d->entity_name = entity_name ? strdup(entity_name) : NULL;
+}
+
+/* The headers to report, and the one the current pass over the IL is for
+   (NULL: the primary file).  A pass sees its file as "the primary file". */
+static const char *const *g_headers = NULL;
+static size_t g_header_count = 0;
+static const char *g_target = NULL;
+static std::unordered_map<const void *, bool> g_target_files;
+
+/* The file the current pass reports, for the checks that read its text. */
+static const char *tidy_target_path(void) {
+  if (g_target != NULL) return g_target;
+  return il_header.primary_source_file != NULL ? il_header.primary_source_file->full_name : NULL;
 }
 
 static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out) {
@@ -187,7 +245,15 @@ static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out
   if (pos == NULL || pos->seq == 0) return FALSE;
   a_source_file_ptr sfp = conv_seq_to_file_and_line(pos->seq, &file_name, &full_name,
                                                     line_out, &at_end);
-  return sfp == il_header.primary_source_file;
+  if (g_target == NULL) return sfp == il_header.primary_source_file;
+  if (sfp == NULL || sfp == il_header.primary_source_file) return FALSE;
+  auto found = g_target_files.find(sfp);
+  if (found == g_target_files.end()) {
+    char *real = sfp->full_name != NULL ? realpath(sfp->full_name, NULL) : NULL;
+    found = g_target_files.emplace(sfp, real != NULL && strcmp(real, g_target) == 0).first;
+    free(real);
+  }
+  return found->second;
 }
 
 /* Trivial copyability from the IL.  The front end's own
@@ -767,7 +833,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
 static std::string tidy_quoted_type(a_type_ptr t) {
   a_boolean sugared = FALSE;
   std::string s = "'" + tidy_type_str(t, FALSE, &sugared) + "'";
-  if (sugared) {
+  if (sugared && s != "'__float128'") { /* a builtin of its own to clang */
     std::string d = "'" + tidy_type_str(t, TRUE, NULL) + "'";
     if (d != s) s += " (aka " + d + ")";
   }
@@ -775,12 +841,19 @@ static std::string tidy_quoted_type(a_type_ptr t) {
 }
 
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
+static void tidy_ctor_hooks(a_dynamic_init_ptr d);
+
+/* Where the initializer-list element being walked starts. */
+static const a_source_position *g_element_pos = NULL;
 
 /* The run-time parts of a braced initializer. */
 static void tidy_check_constant(a_constant_ptr c) {
   if (c == NULL) return;
   if (c->kind == ck_dynamic_init) {
+    const a_source_position *outer = g_element_pos;
+    g_element_pos = &c->source_corresp.decl_position;
     tidy_check_dynamic_init(c->variant.dynamic_init.ptr);
+    g_element_pos = outer;
   } else if (c->kind == ck_aggregate && c->variant.aggregate.has_dynamic_init_component) {
     for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) tidy_check_constant(e);
   }
@@ -794,6 +867,7 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
       tidy_check_expr(d->variant.expression, FALSE);
       break;
     case dik_constructor: {
+      tidy_ctor_hooks(d);
       /* Check cppcoreguidelines-slicing on Base(derived_obj) copy/move construction */
       a_routine_ptr ctor = d->variant.constructor.ptr;
       a_type_ptr tgt_cls = (ctor && ctor->source_corresp.is_class_member)
@@ -865,6 +939,22 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   a_line_number line = 0;
+  /* What was written in a macro's argument is reported there, as clang does;
+     the macro's own text stays at the invocation.  clang-tidy does not report
+     implicit-bool-conversion in a macro at all; left at the macro's name,
+     tier2_checks.cc drops it. */
+  a_source_position in_arg;
+  if (pos != NULL && strcmp(check, "readability-implicit-bool-conversion") != 0 &&
+      (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
+    a_line_number from = 0, to = 0;
+    in_arg = *pos;
+    in_arg.seq = pos->orig_seq;
+    in_arg.column = pos->orig_column;
+    if (tidy_in_primary(pos, &from) && tidy_in_primary(&in_arg, &to) &&
+        in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg.column)) {
+      pos = &in_arg;
+    }
+  }
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
@@ -916,7 +1006,7 @@ static a_boolean tidy_is_std_exception(a_type_ptr t) {
 static a_boolean tidy_is_signed_char(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
-  return t->kind == tk_integer &&
+  return t->kind == tk_integer && !t->variant.integer.bool_type &&
          (t->variant.integer.int_kind == ik_signed_char ||
           (t->variant.integer.int_kind == ik_char && int_kind_is_signed[(int)ik_char]));
 }
@@ -961,7 +1051,7 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
     if (obj && obj->kind == tk_union && ops->next != NULL) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
-                  "do not access members of unions; use (boost::)variant instead");
+                  "do not access members of unions; consider using (boost::)variant instead");
     }
   }
 
@@ -1454,6 +1544,7 @@ struct SemExtension {
   void (*routine)(a_routine_ptr, a_type_ptr owner) = NULL;
   void (*type)(a_type_ptr) = NULL;
   void (*scope)(a_scope_ptr) = NULL;
+  void (*ctor)(a_dynamic_init_ptr) = NULL; /* every constructor call of an initialization */
 };
 static std::vector<SemExtension> &sem_extensions() {
   static std::vector<SemExtension> v;
@@ -1463,11 +1554,33 @@ struct RegisterSem {
   explicit RegisterSem(const SemExtension &e) { sem_extensions().push_back(e); }
 };
 
+static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.ctor != NULL) e.ctor(d);
+  }
+}
+
 #include "ext/bugprone.inc"
 #include "ext/modern.inc"
 #include "ext/core.inc"
 #include "ext/libs.inc"
 #include "ext/tokfix.inc"
+#include "ext/remaining.inc"
+#include "ext/flow.inc"
+
+/* Whether the floating constant is a whole number `dst` holds. */
+static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr dst) {
+  a_boolean pos = FALSE, neg = FALSE, nan = FALSE;
+  const a_number_buffer text =
+      fp_to_string(src->variant.float_kind, &c->variant.float_value, &pos, &neg, &nan);
+  if (pos || neg || nan) return FALSE;
+  const long double v = strtold(text.as_temp_characters(), NULL);
+  long double limit = 1;
+  for (unsigned i = 0; i < 8 * (unsigned)dst->size && i < 128; ++i) limit *= 2;
+  const a_boolean is_signed = int_kind_is_signed[(int)dst->variant.integer.int_kind];
+  if (is_signed) limit /= 2;
+  return v < limit && v >= (is_signed ? -limit : 0) && v == __builtin_truncl(v);
+}
 
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
@@ -1501,6 +1614,11 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   }
   if (expr->kind == enk_temp_init || expr->kind == enk_lambda) {
     tidy_check_dynamic_init(expr->variant.init.dynamic_init);
+    return;
+  }
+  /* A folded operand keeps what was written beside its value. */
+  if (expr->kind == enk_constant && expr->variant.constant.ptr != NULL && expr->variant.constant.ptr->expr != NULL) {
+    tidy_check_expr(expr->variant.constant.ptr->expr, is_discarded_top);
     return;
   }
   if (expr->kind == enk_new_delete) {
@@ -1568,9 +1686,13 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         a_type_ptr src = skip_typerefs(ops->type);
         if (dst && src) {
           /* bugprone-narrowing-conversions */
+          const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
+                                     ops->variant.constant.ptr->kind == ck_float;
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-              src->kind == tk_float) {
-            const std::string msg = "narrowing conversion from " + tidy_quoted_type(ops->type) + " to " +
+              src->kind == tk_float &&
+              !(constant && tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
+            const std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
+                                    tidy_quoted_type(ops->type) + " to " +
                                     tidy_quoted_type(expr->type);
             push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
                           (uint32_t)nline, ncol,
@@ -2244,7 +2366,14 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         tidy_check_stmt(s->variant.for_loop.statement);
         break;
       case stmk_switch:
-        if (s->expr) tidy_check_expr(s->expr, FALSE);
+        if (s->expr) {
+          an_expr_node_ptr on = tidy_as_written(s->expr);
+          a_type_ptr t = on != NULL && on->type != NULL ? skip_typerefs(on->type) : NULL;
+          if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type) {
+            tidy_report(&s->position, "bugprone-switch-missing-default-case", "enum", NULL);
+          }
+          tidy_check_expr(s->expr, FALSE);
+        }
         tidy_check_stmt(s->variant.switch_stmt.body_statement);
         break;
       case stmk_try_block:
@@ -2299,6 +2428,34 @@ static a_boolean is_empty_block_body(a_statement_ptr body) {
   return FALSE;
 }
 
+/* bugprone-unused-local-non-trivial-variable looks only at these types. */
+static bool tidy_unused_local_type(a_type_ptr t) {
+  std::string name;
+  const char *own = tidy_name(&t->source_corresp);
+  if (own == NULL) return false;
+  name = std::string(own).substr(0, std::string(own).find('<'));
+  for (a_scope_ptr p = t->source_corresp.parent_scope; p != NULL && p->kind == sck_namespace;) {
+    a_namespace_ptr ns = p->variant.assoc_namespace;
+    if (ns == NULL) break;
+    const char *n = tidy_name(&ns->source_corresp);
+    /* The library's inline namespaces, such as __cxx11, are not written. */
+    if (n != NULL && strncmp(n, "__", 2) != 0) name = std::string(n) + "::" + name;
+    p = ns->source_corresp.parent_scope;
+  }
+  name = "::" + name;
+  const char *set = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "IncludeTypes");
+  const std::string list = set != NULL ? set
+      : "::std::.*mutex;::std::future;::std::basic_string;::std::basic_regex;::std::basic_istringstream;"
+        "::std::basic_stringstream;::std::bitset;::std::filesystem::path";
+  for (size_t at = 0; at < list.size();) {
+    size_t end = list.find(';', at);
+    if (end == std::string::npos) end = list.size();
+    if (end > at && edg_tidy_regex_found(("^(" + list.substr(at, end - at) + ")$").c_str(), name.c_str())) return true;
+    at = end + 1;
+  }
+  return false;
+}
+
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {
   for (a_variable_ptr lv : locals) {
     if (lv == NULL || lv->compiler_generated || lv->is_parameter || lv->is_this_parameter) continue;
@@ -2343,7 +2500,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
         !tidy_trivially_copyable(lvt) &&
         !lv->source_corresp.maybe_unused &&
         !lv->used && !lv->address_taken &&
-        lvname && lvname[0]) {
+        lvname && lvname[0] && tidy_unused_local_type(lvt)) {
       char msg[512];
       snprintf(msg, sizeof(msg), "unused local non-trivial variable '%s'", lvname);
       push_sem_diag(EDG_SEM_UNUSED_LOCAL_NON_TRIVIAL,
@@ -2369,6 +2526,15 @@ struct TidyParamUse {
   void calls(an_expr_node_ptr e) {
     if (e == NULL) return;
     if (e->kind == enk_object_lifetime) { calls(e->variant.object_lifetime.expr); return; }
+    if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL) {
+      a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+      if (d->kind == dik_constructor) {
+        for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) calls(a);
+      } else if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+        calls(d->variant.expression);
+      }
+      return;
+    }
     if (e->kind != enk_operation) return;
     const an_expr_operator_kind op = e->variant.operation.kind;
     an_expr_node_ptr ops = e->variant.operation.operands;
@@ -2441,7 +2607,12 @@ struct TidyParamUse {
           full(s->expr);
           stmt(s->variant.for_loop.statement);
           break;
-        case stmk_range_based_for: stmt(s->variant.range_based_for_loop.statement); break;
+        case stmk_range_based_for: {
+          a_range_based_for_loop_ptr x = s->variant.range_based_for_loop.extra_info;
+          if (x != NULL && x->range != NULL && x->range->init_kind == initk_dynamic) init(x->range->initializer.dynamic);
+          stmt(s->variant.range_based_for_loop.statement);
+          break;
+        }
         case stmk_switch: full(s->expr); stmt(s->variant.switch_stmt.body_statement); break;
         case stmk_try_block:
           if (s->variant.try_block != NULL) {
@@ -2817,6 +2988,12 @@ static a_boolean tidy_has_mutable_member(a_type_ptr t) {
   t = skip_typerefs(t);
   for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     if (f->is_mutable) return TRUE;
+    /* clang's hasMutableFields() counts those of a member's class too. */
+    a_type_ptr ft = skip_typerefs(f->type);
+    while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
+    if ((ft->kind == tk_class || ft->kind == tk_struct || ft->kind == tk_union) && tidy_has_mutable_member(ft)) {
+      return TRUE;
+    }
   }
   a_class_type_supplement_ptr supp = class_type_supp(t);
   for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
@@ -3646,8 +3823,7 @@ void cpp_driver(void) {
   exp_system_header_name = FALSE;
 }
 
-void back_end(void) {
-  if (!g_semantic_active) return;
+static void tidy_run_pass(void) {
   std::unordered_set<const void *> visited;
   g_visited = &visited;
   std::vector<a_routine_ptr> order;
@@ -3659,6 +3835,103 @@ void back_end(void) {
   g_graph = NULL;
   g_graph_order = NULL;
   g_visited = NULL;
+}
+
+static bool tidy_write_all(int fd, const void *data, size_t size) {
+  const char *p = (const char *)data;
+  while (size > 0) {
+    const ssize_t n = write(fd, p, size);
+    if (n <= 0) return false;
+    p += n;
+    size -= (size_t)n;
+  }
+  return true;
+}
+
+static bool tidy_read_all(FILE *in, void *data, size_t size) {
+  return fread(data, 1, size, in) == size;
+}
+
+static bool tidy_read_string(FILE *in, char **out) {
+  size_t n = 0;
+  if (!tidy_read_all(in, &n, sizeof(n))) return false;
+  if (n == (size_t)-1) {
+    *out = NULL;
+    return true;
+  }
+  *out = (char *)calloc(n + 1, 1);
+  return *out != NULL && tidy_read_all(in, *out, n);
+}
+
+static void tidy_write_string(int fd, const char *s) {
+  const size_t n = s != NULL ? strlen(s) : (size_t)-1;
+  tidy_write_all(fd, &n, sizeof(n));
+  if (s != NULL) tidy_write_all(fd, s, n);
+}
+
+/* The pass for header `index`, in a child of its own: the checks keep state in
+   statics, which a fresh copy of the process starts without.  The findings come
+   back through a pipe. */
+static void tidy_run_header_pass(size_t index) {
+  int fd[2];
+  FILE *in = NULL;
+  pid_t pid = -1;
+  if (pipe(fd) == 0) {
+    pid = fork();
+    if (pid == 0) {
+      close(fd[0]);
+      g_target = g_headers[index];
+      load_source(g_target);
+      g_diag_count = 0; /* the parent's findings so far are not this header's */
+      tidy_run_pass();
+      for (size_t i = 0; i < g_diag_count; ++i) {
+        const EdgSemanticDiag &d = g_diags[i];
+        tidy_write_all(fd[1], &d, sizeof(d));
+        tidy_write_string(fd[1], d.check);
+        tidy_write_string(fd[1], d.message);
+        tidy_write_string(fd[1], d.entity_name);
+      }
+      const EdgSemanticDiag end = {};
+      tidy_write_all(fd[1], &end, sizeof(end));
+      _exit(0);
+    }
+    close(fd[1]);
+    in = fdopen(fd[0], "rb");
+    if (in == NULL) close(fd[0]);
+  }
+  static std::unordered_set<std::string> names; /* check names outlive the diags */
+  bool complete = false;
+  EdgSemanticDiag d;
+  while (in != NULL && tidy_read_all(in, &d, sizeof(d))) {
+    if (d.check == NULL) {
+      complete = true;
+      break;
+    }
+    char *check = NULL, *message = NULL, *entity = NULL;
+    if (!tidy_read_string(in, &check) || !tidy_read_string(in, &message) ||
+        !tidy_read_string(in, &entity) || check == NULL) {
+      break;
+    }
+    push_sem_diag(d.check_kind, names.insert(check).first->c_str(), d.line, 1, message, entity);
+    g_diags[g_diag_count - 1].col = d.col; /* already a byte column */
+    g_diags[g_diag_count - 1].header = (int)index;
+    free(check);
+    free(message);
+    free(entity);
+  }
+  if (in != NULL) fclose(in);
+  if (pid > 0) waitpid(pid, NULL, 0);
+  if (!complete) {
+    push_sem_diag(EDG_SEM_PLAIN, NULL, 0, 1, "", NULL);
+    g_diags[g_diag_count - 1].header = (int)index;
+  }
+}
+
+void back_end(void) {
+  if (!g_semantic_active) return;
+  /* Before the primary file's pass, so that the children start clean. */
+  for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
+  tidy_run_pass();
 }
 
 END_EDG_NAMESPACE
@@ -3679,7 +3952,7 @@ extern "C" int edg_tidy_lex_file(const char *path, int is_cpp, int is_cuda,
   g_token_count = 0;
   g_token_cap = 0;
   g_semantic_active = 0;
-  g_columns.load(path);
+  load_source(path);
 
   const char *argv_buf[16];
   int argc = 0;
@@ -3739,6 +4012,7 @@ extern "C" void edg_tidy_free_tokens(EdgRawToken *tokens, size_t count) {
 }
 
 extern "C" int edg_tidy_analyze_file(int argc, char **argv,
+                                     const char *const *headers, size_t header_count,
                                      EdgSemanticDiag **out_diags, size_t *out_count) {
   static const int sigs[] = {SIGINT, SIGTERM, SIGXFSZ, SIGSEGV};
   struct sigaction saved[sizeof sigs / sizeof sigs[0]];
@@ -3750,7 +4024,9 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
   g_diag_count = 0;
   g_diag_cap = 0;
   g_semantic_active = 1;
-  g_columns.load(argv[argc - 1]); /* the primary source file is last */
+  g_headers = headers;
+  g_header_count = header_count;
+  load_source(argv[argc - 1]); /* the primary source file is last */
 
   fflush(stdout);
   fflush(stderr);

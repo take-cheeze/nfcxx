@@ -1367,6 +1367,33 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
+# lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
+# may remove or alias, so then nothing binds.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_mixin_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/direct_mixin_count.rite" "$dir/direct_mixin_sole.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/direct_mixin_count.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  { cat "$dir/direct_mixin_sole.rb"; echo 'def poke(o, m) = o.send(m, :kept)'; } > "$work/direct_mixin_hard.rb"
+  mrbc -o "$work/direct_mixin_hard.rite" "$work/direct_mixin_hard.rb" > /dev/null 2>&1
+  off=$("$work/lower" --value="$VALUE" --no-static-mixins "$work/direct_mixin_hard.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ "$on" != 2 ] || [ "$off" != 0 ]; then
+    echo "FAIL direct_mixin_count: $on sends bound direct (2 expected), $off with a computed send and --no-static-mixins (0 expected)"
+    fail=1
+  fi
+fi
+
+# VERIFIED_DIRECT: with a removal and an alias by name nothing of lower/verified_direct.rb is proved bound, so its self calls
+# are checked against the lookup (the program above runs each way out of the check); --no-direct-static-sends has none.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/verified_direct_count.rite" "$dir/verified_direct.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" --compact --sym-names "$work/verified_direct_count.rite" 2>&1 > /dev/null | sed -n 's/^verified_direct: \([0-9]*\) self.*/\1/p')
+  off=$("$work/lower" --value="$VALUE" --compact --sym-names --no-direct-static-sends "$work/verified_direct_count.rite" 2>&1 > /dev/null | grep -c '^verified_direct')
+  if [ "$on" != 8 ] || [ "$off" != 0 ]; then
+    echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
+    fail=1
+  fi
+fi
+
 # A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
 # one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
 # top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).
@@ -1500,6 +1527,41 @@ instx:Pt closed none
 none open none
 none closed kernel
 instx:Pt closed own
+TABLE
+fi
+
+# TYPE_FLOW and method_missing: one that an instance method of a class or module of the program declares leaves type flow on
+# (lower/type_flow_method_missing.rb runs such a program). A singleton's, a top-level one, one that every object would
+# answer and an alias of the name turn it off.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_mm == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want definition; do
+    cat > "$work/type_flow_mm.rb" <<RUBY
+$definition
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_mm.rite" "$work/type_flow_mm.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --report-facts "$work/type_flow_mm.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_mm $label: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<'TABLE'
+module|instx:Pt|module F; def method_missing(n) = 1; end; class A; include F; end
+class|instx:Pt|class A; def method_missing(n) = 1; end
+singleton|none|class A; def self.method_missing(n) = 1; end
+singleton_class|none|class A; class << self; def method_missing(n) = 1; end; end
+top_level|none|def method_missing(n) = 1
+object|none|class Object; def method_missing(n) = 1; end
+included_in_object|none|module F; def method_missing(n) = 1; end; class Object; include F; end
+core_class|none|class Integer; def method_missing(n) = 1; end
+alias|none|class A; def go(n) = 1; alias method_missing go; end
 TABLE
 fi
 

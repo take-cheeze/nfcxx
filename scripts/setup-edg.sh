@@ -90,6 +90,7 @@ DEFS
   fi
   cd "$out"
   ninja bin/cpfe bin/edg_prelink lib/libC.a
+  "$root/scripts/edg-complex.sh" "$([ "${NFCXX_EDG_TARGET:-}" = macos-arm64 ] && echo "${NFCXX_CC:-$root_cc}" || echo "${NFCXX_CC:-gcc}")"
   rm -f "$out/eh-tls"   # macOS: the runtime's EH state is not thread-local (lib_src/config.h, RUNTIME_EH_TLS)
   echo "EDG built: $out/bin/eccp"
   exit 0
@@ -155,6 +156,7 @@ case "$(uname -m)" in
 esac
 cd "$out"
 ninja bin/cpfe bin/edg_prelink lib/libC.a
+"$root/scripts/edg-complex.sh"
 # eh-tls: the runtime defines its exception handling state thread-local (lib_src/config.h, RUNTIME_EH_TLS), so the driver
 # passes --nfcxx_eh_thread_local to the front end and the generated code declares it the same way.
 # (grep -c reads to the end: with -q, readelf could die of SIGPIPE and pipefail would fail the test)

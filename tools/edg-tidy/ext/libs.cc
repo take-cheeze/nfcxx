@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "ext.h"
+#include "tier1_checks.h"
 
 namespace edgtidy {
 namespace {
@@ -219,6 +220,12 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       move_to(buf, i, d);
       return true;
     }
+    if (buf.text.compare(at, 6, "return") == 0 && !ident_char(buf.text[at + 6])) {
+      size_t i = at + 6;
+      while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
+      move_to(buf, i, d);
+      return true;
+    }
     /* `T v = x;` converts at x, not at v. */
     size_t i = at;
     while (i < buf.text.size() && ident_char(buf.text[i])) ++i;
@@ -249,6 +256,19 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       size_t b = a;
       while (b < buf.text.size() && ident_char(buf.text[b])) ++b;
       if (b > a) d.message.replace(anon, 11, buf.text.substr(a, b - a));
+    }
+    return true;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "rangefor") {
+    for (size_t i = at; i > 0;) {
+      --i;
+      if (buf.text[i] != ':') continue;
+      if (i > 0 && buf.text[i - 1] == ':') {
+        --i; /* `::` in the range */
+        continue;
+      }
+      move_to(buf, i, d);
+      return true;
     }
     return true;
   }
@@ -473,8 +493,14 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
   std::unordered_set<size_t> do_tails; /* the `while` closing a do */
   struct Loop { size_t at, end; };
   std::vector<Loop> loops;
+  const auto macros = macro_shapes(pass.buf.text);
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
+    const auto m = macros.find(w);
+    if (m != macros.end() && m->second.loop) { /* a use of a macro that loops */
+      loops.push_back({i, i});
+      continue;
+    }
     if (w != "for" && w != "while" && w != "do") continue;
     if (w == "while" && do_tails.count(i)) continue;
     const size_t end = find_statement_end(k, i);
@@ -509,6 +535,52 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
   }
 }
 
+/* The name of the qualified declarator that starts a top-level declaration at
+   `i` (`int A::f(...)`, `int T<U>::v = 0`), or npos. */
+size_t out_of_line_name(const std::vector<Tok> &k, size_t i) {
+  static const std::unordered_set<std::string> not_declarators = {
+      "using", "typedef", "friend", "class", "struct", "union", "enum", "namespace", "static_assert", "asm"};
+  if (not_declarators.count(k[i].text)) return std::string::npos;
+  if (k[i].text == "template") { /* past the header; `template struct X<int>;` is not one */
+    if (i + 1 >= k.size() || k[i + 1].text != "<") return std::string::npos;
+    while (i + 1 < k.size() && k[i].text == "template" && k[i + 1].text == "<") {
+      int depth = 0;
+      for (++i; i < k.size(); ++i) {
+        if (k[i].text == "<") ++depth;
+        else if (k[i].text == ">") --depth;
+        else if (k[i].text == ">>") depth -= 2;
+        if (depth <= 0) break;
+      }
+      ++i;
+    }
+    if (i >= k.size() || not_declarators.count(k[i].text)) return std::string::npos;
+  }
+  int angles = 0;
+  for (size_t j = i; j < k.size(); ++j) {
+    const std::string &w = k[j].text;
+    if (w == "__attribute__" || w == "decltype" || w == "alignas" || w == "__declspec" || w == "noexcept") {
+      if (j + 1 < k.size() && k[j + 1].kind == EDG_TOK_LPAREN) {
+        const size_t m = find_matching(k, j + 1);
+        if (m == std::string::npos) break;
+        j = m;
+      }
+      continue;
+    }
+    if (w == "operator") return j > i && k[j - 1].text == "::" ? j : std::string::npos;
+    if (w == "<") ++angles;
+    else if (w == ">") --angles;
+    else if (w == ">>") angles -= 2;
+    if (angles > 0 && w != ";" && w != "{") continue;
+    if (w == ";" || w == "{" || w == "=" || w == "(" || w == "[") {
+      if (j < i + 2) break;
+      size_t n = j - 1;
+      const size_t q = k[n - 1].text == "~" ? n - 1 : n;
+      return q > i && k[q - 1].text == "::" && k[n].kind == EDG_TOK_IDENTIFIER ? q : std::string::npos;
+    }
+  }
+  return std::string::npos;
+}
+
 /* ---- token checks ---- */
 
 enum class Brace { Space, Record, Code };
@@ -530,6 +602,19 @@ void check_scopes(const TokenPass &pass) {
   auto in_code = [&] { return !stack.empty() && stack.back() == Brace::Code; };
   for (size_t i = 0; i < k.size(); ++i) {
     const Tok &t = k[i];
+    if (impl && stack.empty()) {
+      /* Declarations the front end's lists do not carry. */
+      const bool start = i == 0 || k[i - 1].kind == EDG_TOK_SEMI || k[i - 1].kind == EDG_TOK_RBRACE;
+      size_t at = std::string::npos;
+      if (start && parens.empty()) {
+        at = t.text == "static_assert" || t.text == "_Static_assert" || t.text == "asm" ? i
+                                                                                     : out_of_line_name(k, i);
+      }
+      if (at != std::string::npos) {
+        pass.report(k[at], "llvmlibc-implementation-in-namespace",
+                    "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
+      }
+    }
     if (t.text == "namespace" && !(i > 0 && k[i - 1].text == "using")) {
       size_t j = i + 1;
       while (j < k.size() && k[j].text == "[") {
@@ -725,7 +810,7 @@ void tokens(const TokenPass &pass) {
   const std::vector<Directive> dirs = directives(pass.buf);
   const bool kernel = f.is_enabled("altera-kernel-name-restriction");
   const bool libc = f.is_enabled("llvmlibc-restrict-system-libc-headers");
-  const bool omp = f.is_enabled("openmp-use-default-none");
+  const bool omp = edg_tidy_openmp && f.is_enabled("openmp-use-default-none");
   const std::string dir = pass.buf.path.substr(0, pass.buf.path.find_last_of('/') + 1);
   for (const Directive &d : dirs) {
     std::string name;

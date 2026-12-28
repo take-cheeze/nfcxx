@@ -3935,6 +3935,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     return !has_blk && (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
            sh.defined.count(name) == 0;
   };
+  // MIXIN_ONLY: these change which of two methods of a name a receiver finds, but give a name no method of their own. A name
+  // with one def in the program keeps it (sole_self_target); every other rule reads direct_disabled and stays off.
+  static const std::set<std::string> mixing = {"prepend", "extend", "instance_eval", "class_eval", "module_eval", "singleton_class"};
+  bool mixes = false;
   bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
   for (const mrb::Irep *irep : irep_tree(root)) {
     const std::vector<mrb::Insn> insns = decode_lowered(*irep);
@@ -4032,7 +4036,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const std::string &name = cs.name;
           const unsigned n = cs.n, k = cs.k, base = cs.base;
           const bool self_call = cs.self_call && in.op != mrb::OP_SSENDB;
-          if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
+          if (disabling.count(name) != 0 && !raising_eval(in, name)) {
+            if (mixing.count(name) != 0) mixes = true;
+            else sh.direct_disabled = true;
+          }
           if (name == "alias_method") {
             // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
             alias_method_call = true;
@@ -4096,6 +4103,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   }
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
   if (alias_method_def && alias_method_call) sh.direct_disabled = true;  // the program's own alias_method may alias any names
+  if (mixes && !sh.direct_disabled) sh.direct_disabled = sh.direct_mixin_only = true;
 }
 
 // Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
@@ -4185,6 +4193,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_chain_unknown.clear();
   g_chain_unknown_global = false;
   g_reopened.clear();
+  g_reopened_after_call.clear();
   g_visibility_used = false;
   g_loads_code = false;
   g_class_chain.clear();
@@ -4646,6 +4655,70 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
   // Object.include(M) exposes M's unique constants to bare GETCONST anywhere (e.g. `class Object; include RGSS; end`
   // makes Input resolve to RGSS::Input).
+  if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
+    // Reopened classes whose bodies are separated only by pure declarations (no executable send or backward jump)
+    // cannot be observed half-defined by a method call; keep every other reopened class in g_reopened_after_call.
+    static const std::set<std::string> decl_sends = {
+        "attr_reader", "attr_writer", "attr_accessor", "attr", "private", "protected", "public",
+        "module_function", "private_class_method", "public_class_method", "include", "alias_method",
+        "require", "require_relative"};
+    int exec_epoch = 0;
+    std::map<std::string, int> first_body_epoch;
+    std::set<std::string> visited_bodies;
+    std::function<void(const mrb::Irep *, const std::string &, bool)> scan_reopen_order =
+        [&](const mrb::Irep *irep, const std::string &scope, bool in_loop) {
+          const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+          bool has_backedge = false;
+          for (const mrb::Insn &w : insns) {
+            if ((w.op == mrb::OP_JMP || w.op == mrb::OP_JMPUW) && !w.args.empty() && s16(w.args[0]) < 0) {
+              has_backedge = true;
+              break;
+            }
+            if (cond_jump(w.op) && w.args.size() >= 2 && s16(w.args[1]) < 0) {
+              has_backedge = true;
+              break;
+            }
+          }
+          const bool loop = in_loop || has_backedge;
+          for (std::size_t i = 0; i < insns.size(); ++i) {
+            const mrb::Insn &in = insns[i];
+            if (is_send(in.op)) {
+              const std::string name = sym_at(*irep, in.args[1], in.pc);
+              const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+              if (has_blk || decl_sends.count(name) == 0 || sh.defined.count(name) != 0) ++exec_epoch;
+            } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+              const std::string name = sym_at(*irep, in.args[1], in.pc);
+              std::string full = scope.empty() ? name : scope + "::" + name;
+              bool chain = false;
+              for (std::size_t j = i; j-- > 0;) {
+                if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
+                chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
+                break;
+              }
+              if (chain) {
+                ++exec_epoch;
+                g_reopened_after_call.insert(full);
+              } else {
+                visited_bodies.insert(full);
+                const auto [it, inserted] = first_body_epoch.emplace(full, exec_epoch);
+                if (loop || (!inserted && it->second != exec_epoch)) g_reopened_after_call.insert(full);
+              }
+              if (i + 1 < insns.size() && insns[i + 1].op == mrb::OP_EXEC) {
+                const unsigned idx = insns[i + 1].args[1];
+                if (idx < irep->reps.size()) scan_reopen_order(&irep->reps[idx], full, loop);
+                ++i;
+              }
+            }
+          }
+          if (has_backedge) ++exec_epoch;
+        };
+    scan_reopen_order(&root, "", false);
+    for (const std::string &cls : g_reopened) {
+      if (visited_bodies.count(cls) == 0) g_reopened_after_call.insert(cls);
+    }
+  } else {
+    g_reopened_after_call = g_reopened;
+  }
   if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
     const auto obj_inc = g_includes.find("Object");
     if (obj_inc != g_includes.end() && !obj_inc->second.empty()) {
@@ -5263,14 +5336,15 @@ bool guard_native_free(const Shared &sh, const std::string &cls, const std::stri
 // allow_native_free: when --native-owners is given, allow a name in sh.native_names if guard_native_free proves no native
 // owner precedes the winning home on scope's chain.
 int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false,
-                    bool allow_native_free = false) {
+                    bool allow_native_free = false, bool allow_reopen = false) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   const bool check_native = !guard && sh.native_names.count(name) != 0;
   if ((check_native && (!allow_native_free || sh.native_owners.empty())) || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
-  if (g_chain_unknown_global || (!guard && g_reopened.count(scope) != 0)) return -1;
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || (!guard && reopen_set.count(scope) != 0)) return -1;
   const auto chain = g_class_chain.find(scope);
   if (chain == g_class_chain.end()) return -1;
   const auto named = sh.methods_named.find(name);
@@ -5298,7 +5372,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
   // so def_at's redefinition refusal covers it.
   for (const std::string &cls : chain->second) {
-    if (g_chain_unknown.count(cls) != 0 || (!guard && g_reopened.count(cls) != 0)) return -1;
+    if (g_chain_unknown.count(cls) != 0 || (!guard && reopen_set.count(cls) != 0)) return -1;
     std::vector<std::string> order;
     if (const auto it = g_prepends.find(cls); it != g_prepends.end())
       order.insert(order.end(), it->second.rbegin(), it->second.rend());
@@ -5323,8 +5397,10 @@ bool is_foreign_singleton(const std::string &name);
 
 // When every class in the program is in g_class_chain (!g_subclass_unknown && !g_chain_unknown_global) and scope's
 // subclasses are all known, return the method m if scope and every subclass of scope resolve name to the exact same m.
-int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
-  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(scope) != 0) return -1;
+int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n,
+                               bool allow_reopen = false) {
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(scope) != 0) return -1;
   if (sh.top.count(name) != 0) return -1;
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
@@ -5337,12 +5413,12 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
     if (!method_bindable(sh, m2, -1)) return -1;
   }
   const bool allow_native = !sh.native_owners.empty();
-  const int m = chain_method_on(sh, scope, name, n, false, allow_native);
+  const int m = chain_method_on(sh, scope, name, n, false, allow_native, allow_reopen);
   if (m < 0) return -1;
   for (const auto &entry : g_class_chain) {
     if (entry.first == scope) continue;
     if (std::find(entry.second.begin(), entry.second.end(), scope) != entry.second.end()) {
-      if (chain_method_on(sh, entry.first, name, n, false, allow_native) != m) return -1;
+      if (chain_method_on(sh, entry.first, name, n, false, allow_native, allow_reopen) != m) return -1;
     }
   }
   return m;
@@ -5939,8 +6015,10 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
 bool may_inherit(const Shared &sh, const std::string &start, const std::string &owner);
 std::string body_cref(const Shared &sh, const mrb::Irep *body);
 
-int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name) {
-  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(caller_scope) != 0) return -1;
+int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name,
+                           bool allow_reopen = false) {
+  const auto &reopen_set = allow_reopen ? g_reopened_after_call : g_reopened;
+  if (g_chain_unknown_global || g_subclass_unknown || reopen_set.count(caller_scope) != 0) return -1;
   if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
@@ -6147,7 +6225,7 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     }
   }
   if (is_native_name) {
-    return (disabled || sh.direct_disabled) ? -1 : subclass_uniform_method_on(sh, caller_norm, name, -1);
+    return (disabled || sh.direct_disabled) ? -1 : subclass_uniform_method_on(sh, caller_norm, name, -1, true);
   }
   (void)no_subclass;
   // the numbers emit_method_branches tests for the name
@@ -6188,16 +6266,16 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
       for (char &ch : scope) {
         if (ch == '|') ch = ':';
       }
-      int m = subclass_uniform_method_on(sh, scope, name, -1);
-      if (m < 0) m = self_uniform_method_on(sh, scope, name);
+      int m = subclass_uniform_method_on(sh, scope, name, -1, true);
+      if (m < 0) m = self_uniform_method_on(sh, scope, name, true);
       if (m >= 0) return m;
     }
     return -1;
   }
   if (no_subclass.count(last_name_segment(caller->second)) != 0) {
     if (disabled || sh.direct_disabled) return -1;
-    int m = subclass_uniform_method_on(sh, caller_norm, name, -1);
-    if (m < 0) m = self_uniform_method_on(sh, caller_norm, name);
+    int m = subclass_uniform_method_on(sh, caller_norm, name, -1, true);
+    if (m < 0) m = self_uniform_method_on(sh, caller_norm, name, true);
     return m;
   }
   const int m = *ids.begin();
@@ -6275,8 +6353,49 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
   return arms;
 }
 
+// MIXIN_ONLY: the target of a self call under a program that prepends, extends or evals a block, or -1. The name has one
+// method in the whole program, written as a def in a class or module body, so whatever a mixin or an eval does to the chain,
+// no other method of the name is there to be found first: a second def (in a block, a module, a singleton) is a second
+// method, a define_method or attr_* outside a class body is dm_id or dyn_reader, and a removal or a computed send keeps
+// direct_disabled. Refused too for a name a builtin module or a native may bring.
+int sole_self_target(const Shared &sh, const Ctx &c, const std::string &name) {
+  if (g_module_mode || sh.dm_id >= 0 || sh.dm_dynamic || sh.dyn_names || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || mruby_builtin_name(name) ||
+      core_extra_method(name, 0) >= 0 || core_extra_method(name, 1) >= 0 || core_extra_method(name, 2) >= 0 || sh.direct_no_bind.count(name) != 0)
+    return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
+      name.rfind("initialize", 0) == 0)
+    return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (sh.block_unsafe.count(&c.irep) != 0 || sh.block_unsafe_all || f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  } else if (c.kind != Kind::Method) {
+    return -1;
+  }
+  if (sh.instance_defs.count(owner) == 0) return -1;
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (caller == sh.lexical.end() || caller->second.empty() || named == sh.methods_named.end()) return -1;
+  const std::set<int> ids(named->second.begin(), named->second.end());
+  if (ids.size() != 1) return -1;
+  const int m = *ids.begin();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, -1))
+    return -1;
+  const std::string home = method_home_raw(sh, m);
+  if (home.empty() || (home != caller->second && !on_caller_chain(sh, caller->second, home))) return -1;
+  return m;
+}
+
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends) return -1;
+  if (sh.direct_mixin_only) return sole_self_target(sh, c, name);
   return direct_target_under(sh, c, name, sh.direct_disabled, sh.direct_no_subclass, sh.direct_no_bind);
 }
 
@@ -6317,6 +6436,40 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   return m;
 }
 
+// VERIFIED_DIRECT: the method a self call of name is predicted to find, for a site that nothing proves (a removal by name, a
+// computed send, define_method and the rest may all rebind it), or -1. A prediction needs no proof: the site asks the
+// runtime's lookup at each call and calls the method direct only when the lookup gives this number (lower_send). The one
+// def of the name in the program; with more than one, the one in the caller's own class or module.
+int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n) {
+  if (!g_direct_static_sends || g_module_mode || g_no_ic || (c.kind != Kind::Method && c.kind != Kind::Block)) return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
+    return -1;
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  }
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  std::set<int> all, own;
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, n)) continue;
+    all.insert(m);
+    if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
+  }
+  const std::set<int> &pick = all.size() == 1 ? all : own;
+  if (pick.size() != 1) return -1;
+  const int m = *pick.begin();
+  Params bp;
+  if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  return m;
+}
+
 // CALL_INLINE (docs/notes/bc2cpp-unported-rules.md, codegen_call_inline.rb): a direct-bound call of a straight-line callee
 // is lowered as its body, in the caller's frame, instead of being called. The callee's registers are mapped into the
 // caller's frame (Ctx::regmap): the receiver and the argument registers are the call's own registers (no copies), the
@@ -6326,12 +6479,42 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
 constexpr int kInlineCallMaxInsns = 24;
 bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
 
-// Accessors and leaf methods with no calls, closures, or block-return/break opcodes cannot trigger unwind_pending.
-bool method_cannot_unwind(Shared &sh, int m) {
+// Accessors and methods that only run non-unwinding builtins/binary ops or calls to other non-unwinding program methods
+// cannot trigger unwind_pending (non-local return/break).
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting);
+int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in);
+
+bool send_name_cannot_unwind_rec(Shared &sh, const std::string &name, std::set<int> &visiting) {
+  if (g_module_mode) return false;
+  if (sh.native_names.count(name) != 0) return false;
+  if (runtime_id(sh, name)) return false;
+  if (sh.defined.count("method_missing") != 0 || sh.basic_object) return false;
+  if (mruby_object_method_name(name)) return false;
+  if (const auto it = sh.no_unwind_name_cache.find(name); it != sh.no_unwind_name_cache.end()) return it->second;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.empty()) return false;
+  for (const int cm : named->second) {
+    if (!method_cannot_unwind_rec(sh, cm, visiting)) return false;
+  }
+  if (visiting.empty()) sh.no_unwind_name_cache[name] = true;
+  return true;
+}
+
+bool send_name_cannot_unwind(Shared &sh, const std::string &name) {
+  std::set<int> visiting;
+  return send_name_cannot_unwind_rec(sh, name, visiting);
+}
+
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting) {
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
   if (sh.accessors.count(m) != 0) return true;
   if (const auto it = sh.no_unwind_cache.find(m); it != sh.no_unwind_cache.end()) return it->second;
-  auto cache = [&](bool v) { return sh.no_unwind_cache[m] = v; };
+  if (visiting.count(m) != 0) return false;
+  visiting.insert(m);
+  auto cache = [&](bool v) {
+    visiting.erase(m);
+    return sh.no_unwind_cache[m] = v;
+  };
   const mrb::Irep *body = method_body(sh, m);
   if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
   std::vector<mrb::Insn> insns;
@@ -6344,9 +6527,21 @@ bool method_cannot_unwind(Shared &sh, int m) {
     switch (in.op) {
       case mrb::OP_SEND:
       case mrb::OP_SEND0:
-      case mrb::OP_SENDB:
       case mrb::OP_SSEND:
-      case mrb::OP_SSEND0:
+      case mrb::OP_SSEND0: {
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) {
+          const unsigned argc = in.args.at(2);
+          if ((argc & 0x0fu) == 15u || (argc >> 4) != 0u) return cache(false);
+        }
+        const std::string name = sym_at(*body, in.args.at(1), in.pc);
+        if (in.op == mrb::OP_SEND && inline_binary(sh, *body, in) >= 0 && sh.defined.count("coerce") == 0 &&
+            (name != "!=" || sh.defined.count("==") == 0)) {
+          break;
+        }
+        if (send_name_cannot_unwind_rec(sh, name, visiting)) break;
+        return cache(false);
+      }
+      case mrb::OP_SENDB:
       case mrb::OP_SSENDB:
       case mrb::OP_SUPER:
       case mrb::OP_CALL:
@@ -6358,6 +6553,11 @@ bool method_cannot_unwind(Shared &sh, int m) {
     }
   }
   return cache(true);
+}
+
+bool method_cannot_unwind(Shared &sh, int m) {
+  std::set<int> visiting;
+  return method_cannot_unwind_rec(sh, m, visiting);
 }
 
 // CALL_INLINE: the operator of a send in an inlined body that is the runtime's own as ADD's is (`&`, `|`, `^`, `>>`, `%`, ...:

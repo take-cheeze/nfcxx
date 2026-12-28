@@ -49,7 +49,7 @@ end
 
 # 3. Archive the objects with the k1om ar, without c99_complex.
 must("mkdir", "-p", "#{root}/build/k1om")
-objs = Dir.glob("*.o", base: "lib_src/edg-cpp-rt-cache").sort.reject { |o| o == "c99_complex.o" }
+objs = Dir.glob("*.o", base: "lib_src/edg-cpp-rt-cache").sort.reject { |o| o == "c99_complex.o" || o == "nfcxx_complex.o" }
 must("rm", "-f", "#{root}/build/k1om/libC.a")
 must("#{k1om}/bin/k1om-mpss-linux-ar", "rcs", "#{root}/build/k1om/libC.a", *objs,
      chdir: "lib_src/edg-cpp-rt-cache")

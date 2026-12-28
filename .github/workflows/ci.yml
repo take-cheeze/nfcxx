@@ -393,7 +393,7 @@ jobs:
       - name: macOS cache keys
         id: mkey
         run: |
-          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
+          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-complex.sh', 'be/nfcxx_c99_complex.c', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
           echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore EDG front end
@@ -422,7 +422,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
+          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-complex.sh', 'be/nfcxx_c99_complex.c', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
           restore-keys: ccache-macos-arm64-
 
       - name: EDG front end
@@ -897,6 +897,8 @@ jobs:
               sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
               "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
+              # C++ AMP (lib/amp) over the same runtimes: host path and lavapipe.
+              tests/amp/run.sh
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
                 tests/uop/wgsl/run.sh

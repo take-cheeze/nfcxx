@@ -1,0 +1,2 @@
+- `nfcxx --target=rv32i` and `rv32` (and `nfcc`) compile C and C++ for bare-metal 32-bit RISC-V, ILP32 with soft float, with GNU inline assembly: `tools/pathb-cg` has the targets, the toolchain (`riscv32-none-elf-gcc`) gives the headers, assembles and links.
+- `3rd/edg`: RISC-V register names and the `A` constraint in inline assembly, and binary128 `long double` literals are right on x86-64 hosts (they were read as x87 80-bit, so `<numbers>` did not compile for `linux_riscv64` either).

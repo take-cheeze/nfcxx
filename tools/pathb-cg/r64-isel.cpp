@@ -9,9 +9,12 @@ namespace {
 
 constexpr int A0 = 10, FA0 = FP0 + 10;
 constexpr Sel::Regs Lp64d{A0, FA0, A0, 30, {A0, A0 + 1}, {5, 6}, bits(5, 7), false, 64, true};
+// soft float: the 8 integer registers alone, and the high half of a long in a1
+constexpr Sel::Regs Ilp32{A0, A0, A0, 30, {A0, A0 + 1}, {5, 6}, bits(5, 7), false, 32, true, 0, A0 + 1};
 
 struct R64Sel : Sel {
-  R64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, &Mr64) { rg = &Lp64d; }
+  const bool rv32;
+  R64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, mod.opt.rv32 ? &Mr32 : &Mr64), rv32(mod.opt.rv32) { rg = rv32 ? &Ilp32 : &Lp64d; }
 
   static bool i12(int64_t v) { return v >= -2048 && v < 2048; }
   bool num(Ref r, uint8_t k, int64_t *v) const {
@@ -36,7 +39,7 @@ struct R64Sel : Sel {
     a.on = true;
     Ref b = r;
     int64_t disp = 0;
-    for (Ins *d; b > 0 && obj[b] < 0 && (d = def(b)) && d->op == Add && d->cls == L && f.isnum(d->b) && d->a;) {
+    for (Ins *d; b > 0 && obj[b] < 0 && (d = def(b)) && d->op == Add && d->cls == (rv32 ? W : L) && f.isnum(d->b) && d->a;) {
       disp += f.num(d->b);
       b = d->a;
     }
@@ -305,7 +308,8 @@ struct R64Sel : Sel {
   void copy(const Mem &d, const Mem &s, uint32_t n, std::vector<MIns> &to, bool) override {
     std::vector<std::pair<uint32_t, uint8_t>> parts;
     for (uint32_t o = 0; o < n;) {
-      uint8_t z = n - o >= 8 ? 8 : n - o >= 4 ? 4 : n - o >= 2 ? 2 : 1;
+      uint8_t z = n - o >= 8 && !rv32 ? 8 : n - o >= 4 ? 4 : n - o >= 2 ? 2 : 1;
+      if (rv32 && z > aligned) z = (uint8_t)aligned;   // (a core need not do unaligned accesses)
       parts.emplace_back(o, z);
       o += z;
     }
@@ -341,13 +345,44 @@ struct R64Sel : Sel {
       if (l.fp) return (int)t.leaves.size();
     return 0;
   }
-  bool inmem(const Type &t) const override { return t.dark || t.size > 16 || !t.size; }
+  bool inmem(const Type &t) const override { return t.dark || t.size > (rv32 ? 8u : 16u) || !t.size; }
   static void numbers(Place &p, const Type &t, int ni, int ns) {
     for (const Type::Leaf &l : t.leaves)
       if (l.fp) p.add(FA0 + ns++, l.size == 8 ? D : S, l.off, l.size);
       else p.add(A0 + ni++, l.size == 8 ? L : W, l.off, l.size);
   }
+  // ILP32: words in a0 to a7 and then on the stack. A long is two of them, which only a variadic one must have in an even register;
+  // on the stack it is on 8 bytes. An aggregate of up to 8 bytes is like that, a larger one a copy of the caller's.
+  std::vector<Place> words(const ArgTypes &args, bool hidden, Taken *tk) {
+    int ni = hidden;
+    uint32_t off = 0;
+    std::vector<Place> out;
+    for (size_t k = 0; k < args.size(); k++) {
+      auto &a = args[k];
+      const bool var = (int32_t)k >= named;
+      Place p;
+      const Type *t = a.second >= 0 ? &m.types[a.second] : nullptr;
+      if (t && inmem(*t)) p.ptr = true, t = nullptr;
+      const uint32_t size = t ? t->size : 4;
+      const bool wide = t ? t->align >= 8 : a.pair && !p.ptr;
+      if (var && wide) ni += ni & 1;
+      for (uint32_t at = 0; at < size; at += 4) {
+        const uint32_t n = std::min(size - at, 4u);
+        if (ni < 8) p.add(A0 + ni++, L, at, n);
+        else {
+          if (!at && wide) off = (off + 7) & ~7u;
+          if (!at) p.off = (int32_t)off, p.rest = 0;
+          else if (p.n) p.off = (int32_t)off, p.rest = at;
+          off += 4;
+        }
+      }
+      out.push_back(p);
+    }
+    *tk = {std::min(ni, 8), 0, off};
+    return out;
+  }
   std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *tk) override {
+    if (rv32) return words(args, hidden, tk);
     int ni = hidden, ns = 0;
     uint32_t off = 0;
     std::vector<Place> out;
@@ -397,6 +432,10 @@ struct R64Sel : Sel {
   }
   Place result(const Type &t) override {
     Place p;
+    if (rv32) {
+      for (uint32_t k = 0; k < t.size; k += 4) p.add(A0 + (int)k / 4, L, k, std::min(t.size - k, 4u));
+      return p;
+    }
     if (floats(t)) return numbers(p, t, 0, 0), p;
     for (uint32_t k = 0; k < t.size; k += 8) p.add(A0 + (int)k / 8, L, k, std::min(t.size - k, 8u));
     return p;
@@ -406,12 +445,12 @@ struct R64Sel : Sel {
     switch (i.op) {
       case Vastart: {
         MIns st = make(MStore, L), la = make(MLea, L, newv(L));
-        st.size = 8;
+        st.size = word;
         st.a = la.d;
-        st.mem = address(i.a, 8);
+        st.mem = address(i.a, word);
         la.mem.on = true;
         la.mem.slot = mf.vaint < 8 ? mf.vaobj : over;
-        la.mem.disp = mf.vaint < 8 ? 8 * mf.vaint : 0;
+        la.mem.disp = mf.vaint < 8 ? word * mf.vaint : 0;
         push(st);
         push(la);
         return flush();
@@ -438,7 +477,7 @@ struct R64Sel : Sel {
         return binary(MShift, i.op, i.cls, i.to, x, y);
       }
       case Mulh: {
-        if (i.cls != L) throw Error{"the high half of a product of words"};
+        if (i.cls != L && !rv32) throw Error{"the high half of a product of words"};
         MIns o = make(MMulh, L, i.to);
         o.sign = i.sign;
         o.b = use(i.b, L);

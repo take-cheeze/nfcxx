@@ -61,7 +61,7 @@ struct Soften {
     return r;
   }
   Ref thread(Ref r) {   // emulated thread-local storage: __emutls_v.NAME says where the value is
-    if (r >= 0 || !f.con[~r].thread) return r;
+    if (r >= 0 || !f.con[~r].thread || !m.opt.emutls()) return r;
     Con c = f.con[~r];
     int64_t off = c.v;
     c.v = 0;
@@ -305,6 +305,51 @@ struct Soften {
 };
 
 }  // namespace
+
+void libmul(Module &m, Fn &f) {
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    std::vector<Ins> out;
+    for (Ins i : b.ins) {
+      const char *name = i.cls != W ? nullptr
+                         : i.op == Mul ? "__mulsi3"
+                         : i.op == Div ? "__divsi3"
+                         : i.op == Rem ? "__modsi3"
+                         : i.op == Udiv ? "__udivsi3"
+                         : i.op == Urem ? "__umodsi3"
+                                        : nullptr;
+      if (!name) {
+        out.push_back(i);
+        continue;
+      }
+      if (i.op == Mul) {
+        if (f.isnum(i.a)) std::swap(i.a, i.b);
+        if (f.isnum(i.b))
+          if (const uint32_t v = (uint32_t)f.num(i.b); v && !(v & (v - 1))) {
+            i.op = Shl;
+            i.b = f.number(__builtin_ctz(v));
+            out.push_back(i);
+            continue;
+          }
+      }
+      Con c;
+      c.sym = m.sym(name);
+      CallInfo ci;
+      ci.eh = EhNever;
+      ci.args = {{W, -1, i.a}, {W, -1, i.b}};
+      f.leaf = false;
+      f.calls.push_back(std::move(ci));
+      i.op = Call;
+      i.a = f.addcon(c);
+      i.b = 0;
+      i.aux = (int32_t)f.calls.size() - 1;
+      out.push_back(i);
+    }
+    b.ins = std::move(out);
+    for (size_t k = 0; k < b.ins.size(); k++)
+      if (Ref r = b.ins[k].to) f.tmp[r].blk = bi, f.tmp[r].ins = (int32_t)k;
+  }
+}
 
 void soften(Module &m, Fn &f) { Soften(m, f).run(); }
 

@@ -19,6 +19,7 @@ fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 mkdir -p "$tmp/res"
+sed() { LC_ALL=C command sed "$@"; }   # (string_bytes.c is not UTF-8, and macOS's sed stops at such a byte)
 pass=0; fail=0; xfail=0
 idx=0; pids=()
 for b in $backends; do
