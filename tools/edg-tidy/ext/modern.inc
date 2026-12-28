@@ -216,9 +216,7 @@ static const std::string &source_text() {
   static bool loaded = false;
   if (!loaded) {
     loaded = true;
-    const char *path = il_header.primary_source_file != NULL
-                           ? il_header.primary_source_file->full_name
-                           : NULL;
+    const char *path = tidy_target_path();
     FILE *f = path != NULL ? fopen(path, "rb") : NULL;
     if (f != NULL) {
       char buf[65536];
@@ -2590,7 +2588,7 @@ static void qualified_alias(a_type_ptr alias) {
 static void redundant_typename() {
   unsigned line = 0, col = 0;
   int needs20 = 0;
-  const char *path = il_header.primary_source_file != NULL ? il_header.primary_source_file->full_name : NULL;
+  const char *path = tidy_target_path();
   for (int i = 0; path != NULL && edgtidy_modern_typename_candidate(path, i, &line, &col, &needs20); ++i) {
     if (needs20 && std_version < 202002) continue;
     push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-typename", line, 1, "redundant 'typename'", NULL);

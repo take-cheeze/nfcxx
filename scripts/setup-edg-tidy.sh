@@ -30,7 +30,7 @@ link_all() {
 }
 
 link_all "$SRC" "$TREE" src cmake
-link_all "$SRC/src" "$TREE/src" CMakeLists.txt preproc.c cp_gen_be.c folding.c
+link_all "$SRC/src" "$TREE/src" CMakeLists.txt preproc.c cp_gen_be.c folding.c interpret.c
 link_all "$SRC/cmake" "$TREE/cmake" macro-conf
 link_all "$SRC/cmake/macro-conf" "$TREE/cmake/macro-conf" nfcxx-tidy
 
@@ -51,6 +51,29 @@ lines = open(sys.argv[1]).read().split('\n')
 anchor = next(i for i, l in enumerate(lines) if 'Conditionally open the "edg" namespace' in l)
 lines.insert(anchor, 'namespace edg { extern char *mangled_typeinfo_string(a_type *type); }  /* nfcxx: setup-edg-tidy.sh */')
 open(sys.argv[2], 'w').write('\n'.join(lines))
+PY
+
+# 4. Fix an EDG interpreter crash: when the constexpr stack grows by a new
+#    block, alloc_constexpr_stack_block() also empties the list of pending
+#    destructions (and of large blocks), and process_ctor_work() then walks off
+#    the end of it.  Seen with a static std::unordered_set<std::string> of about
+#    a hundred elements in C++20.
+python3 - "$SRC/src/interpret.c" "$TREE/src/interpret.c" <<'PY'
+import sys
+text = open(sys.argv[1], encoding='latin-1', newline='').read()
+call = """    /* The current block is the last block: Allocate a new one. */
+    alloc_constexpr_stack_block(sss);
+"""
+kept = """    /* The current block is the last block: Allocate a new one. */
+    a_byte *large_blocks = sss->large_blocks;  /* nfcxx: setup-edg-tidy.sh */
+    a_constexpr_destruction *destructions = sss->destructions;
+    alloc_constexpr_stack_block(sss);
+    sss->large_blocks = large_blocks;
+    sss->destructions = destructions;
+"""
+if text.count(call) != 1:
+    sys.exit('setup-edg-tidy.sh: interpret.c no longer matches the stack block patch')
+open(sys.argv[2], 'w', encoding='latin-1', newline='').write(text.replace(call, kept))
 PY
 
 cp "$ROOT/tools/edg_utf8_column.h" "$TREE/src/"

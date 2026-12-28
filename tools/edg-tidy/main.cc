@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,7 +77,7 @@ const char *const kUsage =
     "  --verify-config                   Report unknown checks and options in the configuration\n"
     "  --list-checks                     List all enabled checks and exit\n"
     "  --allow-no-checks                 Do not fail when no check is enabled\n"
-    "  --header-filter=<regex>           Report headers matching it (default '.*'; token checks only)\n"
+    "  --header-filter=<regex>           Report headers matching it (default '.*')\n"
     "  --exclude-header-filter=<regex>   ...except those matching this\n"
     "  --system-headers                  Report system headers too\n"
     "  --line-filter=<json>              [{\"name\":\"f.cc\",\"lines\":[[1,9]]}]\n"
@@ -168,6 +169,7 @@ struct FileResult {
   std::string errors; /* for stderr */
   bool failed = false;
   bool compile_error = false;
+  bool crashed = false; /* the front end died during the semantic checks */
   size_t nolint_count = 0;
   size_t line_filtered = 0;
 };
@@ -251,6 +253,12 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
   extend(extract(opts.extra_compiler_args, ""));
   extend(extract_compiler_flags(cfg.extra_args, cc.directory));
   return flags;
+}
+
+/* clang-tidy reports these in the main file only, whatever the header filter. */
+bool main_file_only(const Diagnostic &d) {
+  return d.check == "llvmlibc-implementation-in-namespace" || d.check == "misc-unused-using-decls" ||
+         d.check == "misc-use-internal-linkage";
 }
 
 struct Header {
@@ -475,6 +483,150 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   return true;
 }
 
+/* A worker or a child sends results to its parent as length-prefixed fields. */
+void put(std::string &out, const std::string &s) {
+  out += std::to_string(s.size()) + ":" + s;
+}
+void put(std::string &out, size_t n) { put(out, std::to_string(n)); }
+
+struct Reader {
+  const std::string &s;
+  size_t pos = 0;
+  std::string str() {
+    const size_t colon = s.find(':', pos);
+    if (colon == std::string::npos) {
+      pos = s.size();
+      return {};
+    }
+    const size_t n = std::strtoull(s.c_str() + pos, nullptr, 10);
+    pos = colon + 1 + n;
+    return s.substr(colon + 1, n);
+  }
+  size_t num() { return std::strtoull(str().c_str(), nullptr, 10); }
+};
+
+void put_diag(std::string &out, const Diagnostic &d) {
+  put(out, d.file);
+  put(out, d.line);
+  put(out, d.col);
+  put(out, d.check);
+  put(out, d.message);
+  put(out, d.is_error);
+  put(out, d.fixes.size());
+  for (const auto &fix : d.fixes) {
+    put(out, fix.offset);
+    put(out, fix.length);
+    put(out, fix.replacement);
+  }
+}
+
+Diagnostic get_diag(Reader &in) {
+  Diagnostic d;
+  d.file = in.str();
+  d.line = static_cast<uint32_t>(in.num());
+  d.col = static_cast<uint32_t>(in.num());
+  d.check = in.str();
+  d.message = in.str();
+  d.is_error = in.num() != 0;
+  for (size_t m = in.num(), j = 0; j < m; ++j) {
+    FixIt fix;
+    fix.offset = in.num();
+    fix.length = in.num();
+    fix.replacement = in.str();
+    d.fixes.push_back(fix);
+  }
+  return d;
+}
+
+/* Everything written to `fd`. */
+std::string drain(int fd) {
+  std::string data;
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+  return data;
+}
+
+void write_all(int fd, const std::string &data) {
+  const char *p = data.data();
+  size_t rem = data.size();
+  while (rem > 0) {
+    const ssize_t n = write(fd, p, rem);
+    if (n <= 0) break;
+    p += n;
+    rem -= static_cast<size_t>(n);
+  }
+}
+
+std::string how_it_died(int status) {
+  if (WIFSIGNALED(status)) {
+    const int sig = WTERMSIG(status);
+    return "crashed (signal " + std::to_string(sig) + ", " + strsignal(sig) + ")";
+  }
+  return "exited unexpectedly (status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
+}
+
+/* The semantic checks, in a child process: a crash of the front end must not
+   lose the findings made so far. */
+void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
+                         const std::string &edg_base_dir, const CheckFilter &filter,
+                         const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
+  if (!any_semantic_check(filter)) return;
+  warmup_host_toolchain(); /* once, not in every child */
+  auto failed = [&](const std::string &why, const std::string &path) {
+    res.errors += "edg-tidy: error: the EDG front end " + why + " while analyzing " + path +
+                  "; its semantic checks are missing, the token checks are unaffected.\n";
+    res.crashed = res.failed = true;
+  };
+  int fd[2];
+  pid_t pid = -1;
+  if (pipe(fd) == 0) {
+    std::cout.flush();
+    std::cerr.flush();
+    pid = fork();
+    if (pid < 0) {
+      close(fd[0]);
+      close(fd[1]);
+    }
+  }
+  if (pid < 0) {
+    failed("could not be started", absolute_path(buf.path));
+    return;
+  }
+  if (pid == 0) {
+    close(fd[0]);
+    /* For the tests: die as a front-end crash would. */
+    if (std::getenv("EDG_TIDY_TEST_CRASH") != nullptr) std::raise(SIGSEGV);
+    std::vector<Diagnostic> found;
+    std::vector<std::string> crashed;
+    const bool ok = run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, filter, headers, found, crashed);
+    std::string out;
+    put(out, ok);
+    put(out, crashed.size());
+    for (const auto &h : crashed) put(out, h);
+    put(out, found.size());
+    for (const auto &d : found) put_diag(out, d);
+    put(out, "end");
+    write_all(fd[1], out);
+    _exit(0);
+  }
+  close(fd[1]);
+  const std::string data = drain(fd[0]);
+  close(fd[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || data.size() < 5 ||
+      data.compare(data.size() - 5, 5, "3:end") != 0) {
+    failed(how_it_died(status), absolute_path(buf.path));
+    return;
+  }
+  Reader in{data};
+  res.compile_error = in.num() == 0;
+  if (res.compile_error) res.failed = true;
+  for (size_t n = in.num(), i = 0; i < n; ++i) failed("crashed", in.str());
+  for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
+}
+
 FileResult process_single_file(const std::string &file_path,
                                const CliOptions &opts,
                                const CompileDatabase &cdb,
@@ -514,32 +666,52 @@ FileResult process_single_file(const std::string &file_path,
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
-  /* Tier 2: semantic EDG IL checks */
-  if (run_semantic) {
-    res.compile_error = !run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, diags);
-    if (res.compile_error) res.failed = true;
-  }
-  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
 
-  /* Headers: the token checks only; semantic checks report the primary file. */
+  /* The headers to report, the same for both tiers. */
   const bool system_headers = cfg.system_headers.value_or(false);
-  if (any_tier1 && (!cfg.header_filter || !cfg.header_filter->empty() || system_headers)) {
-    std::vector<Header> headers = scan_includes(file_path, flags);
+  std::vector<Header> headers;
+  if ((any_tier1 || any_tier2) && (!cfg.header_filter || !cfg.header_filter->empty() || system_headers)) {
+    headers = scan_includes(file_path, flags);
     headers.erase(std::remove_if(headers.begin(), headers.end(),
                                  [&](const Header &h) {
-                                   if (h.system) return !system_headers;
+                                   if (h.system && !system_headers) return true;
                                    return !regex_found(cfg.header_filter, h.path, true) ||
                                           regex_found(cfg.exclude_header_filter, h.path, false);
                                  }),
                   headers.end());
     if (!headers.empty() && !is_cuda) keep_preprocessed(headers, file_path, is_cpp, flags);
-    for (const Header &h : headers) {
-      SourceBuffer hbuf;
-      if (!hbuf.load(h.path)) continue;
-      std::vector<Diagnostic> hdiags;
-      run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, hdiags);
-      finish_diags(hbuf, hdiags, opts, check_filter, werror_filter, res);
+  }
+  std::vector<std::string> header_paths;
+  std::vector<SourceBuffer> header_bufs;
+  std::vector<std::vector<Diagnostic>> header_diags;
+  for (const Header &h : headers) {
+    SourceBuffer hbuf;
+    if (!hbuf.load(h.path)) continue;
+    header_diags.emplace_back();
+    if (any_tier1) run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, header_diags.back());
+    header_paths.push_back(h.path);
+    header_bufs.push_back(std::move(hbuf));
+  }
+
+  /* Tier 2: semantic EDG IL checks, after the token checks, which leave notes
+     for them. */
+  if (any_tier2) {
+    std::vector<Diagnostic> found;
+    run_semantic_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, header_paths, found, res);
+    for (Diagnostic &d : found) {
+      std::vector<Diagnostic> *to = &diags;
+      for (size_t i = 0; i < header_paths.size(); ++i) {
+        if (d.file == header_paths[i]) to = &header_diags[i];
+      }
+      to->push_back(std::move(d));
     }
+  }
+  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  for (size_t i = 0; i < header_bufs.size(); ++i) {
+    header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
+                          header_diags[i].end());
+    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res);
   }
 
   std::stable_sort(res.findings.begin(), res.findings.end(), [](const Finding &a, const Finding &b) {
@@ -551,52 +723,20 @@ FileResult process_single_file(const std::string &file_path,
   return res;
 }
 
-/* A worker sends its FileResult to the parent as length-prefixed fields. */
-void put(std::string &out, const std::string &s) {
-  out += std::to_string(s.size()) + ":" + s;
-}
-void put(std::string &out, size_t n) { put(out, std::to_string(n)); }
-
-struct Reader {
-  const std::string &s;
-  size_t pos = 0;
-  std::string str() {
-    const size_t colon = s.find(':', pos);
-    if (colon == std::string::npos) {
-      pos = s.size();
-      return {};
-    }
-    const size_t n = std::strtoull(s.c_str() + pos, nullptr, 10);
-    pos = colon + 1 + n;
-    return s.substr(colon + 1, n);
-  }
-  size_t num() { return std::strtoull(str().c_str(), nullptr, 10); }
-};
-
 std::string serialize(const FileResult &r) {
   std::string out;
   put(out, r.errors);
   put(out, r.failed);
   put(out, r.compile_error);
+  put(out, r.crashed);
   put(out, r.nolint_count);
   put(out, r.line_filtered);
   put(out, r.findings.size());
   for (const auto &f : r.findings) {
-    put(out, f.d.file);
-    put(out, f.d.line);
-    put(out, f.d.col);
-    put(out, f.d.check);
-    put(out, f.d.message);
-    put(out, f.d.is_error);
+    put_diag(out, f.d);
     put(out, f.path);
     put(out, f.offset);
     put(out, f.werror);
-    put(out, f.d.fixes.size());
-    for (const auto &fix : f.d.fixes) {
-      put(out, fix.offset);
-      put(out, fix.length);
-      put(out, fix.replacement);
-    }
   }
   return out;
 }
@@ -611,26 +751,15 @@ FileResult deserialize(const std::string &data) {
   r.errors = in.str();
   r.failed = in.num() != 0;
   r.compile_error = in.num() != 0;
+  r.crashed = in.num() != 0;
   r.nolint_count = in.num();
   r.line_filtered = in.num();
   for (size_t n = in.num(), i = 0; i < n; ++i) {
     Finding f;
-    f.d.file = in.str();
-    f.d.line = static_cast<uint32_t>(in.num());
-    f.d.col = static_cast<uint32_t>(in.num());
-    f.d.check = in.str();
-    f.d.message = in.str();
-    f.d.is_error = in.num() != 0;
+    f.d = get_diag(in);
     f.path = in.str();
     f.offset = in.num();
     f.werror = in.num() != 0;
-    for (size_t m = in.num(), j = 0; j < m; ++j) {
-      FixIt fix;
-      fix.offset = in.num();
-      fix.length = in.num();
-      fix.replacement = in.str();
-      f.d.fixes.push_back(fix);
-    }
     r.findings.push_back(std::move(f));
   }
   return r;
@@ -1114,15 +1243,16 @@ int main(int argc, char **argv) {
     auto collect_one = [&](size_t slot) {
       Worker w = active[slot];
       active.erase(active.begin() + static_cast<std::ptrdiff_t>(slot));
-      std::string data;
-      char buf[4096];
-      ssize_t n;
-      while ((n = read(w.read_fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+      const std::string data = drain(w.read_fd);
       close(w.read_fd);
       int status = 0;
       waitpid(w.pid, &status, 0);
       results[w.file_idx] = deserialize(data);
-      if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) results[w.file_idx].failed = true;
+      if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        results[w.file_idx].failed = true;
+        results[w.file_idx].errors += "edg-tidy: error: the worker " + how_it_died(status) + " while analyzing " +
+                                      absolute_path(opts.files[w.file_idx]) + "; its findings are missing.\n";
+      }
     };
 
     while (next_idx < opts.files.size() || !active.empty()) {
@@ -1140,14 +1270,7 @@ int main(int argc, char **argv) {
         if (pid == 0) {
           close(pipefd[0]);
           const std::string data = serialize(process_single_file(opts.files[next_idx], opts, cdb, edg_base_dir));
-          const char *p = data.data();
-          size_t rem = data.size();
-          while (rem > 0) {
-            ssize_t wn = write(pipefd[1], p, rem);
-            if (wn <= 0) break;
-            p += wn;
-            rem -= static_cast<size_t>(wn);
-          }
+          write_all(pipefd[1], data);
           close(pipefd[1]);
           _exit(0);
         } else if (pid > 0) {
@@ -1170,7 +1293,7 @@ int main(int argc, char **argv) {
   /* A header seen from several files is reported once. */
   std::vector<Finding> all;
   std::set<std::tuple<std::string, uint32_t, uint32_t, std::string, std::string>> seen;
-  bool failed = false, compile_error = false;
+  bool failed = false, compile_error = false, crashed = false;
   size_t nolint_count = 0, line_filtered = 0, werrors = 0;
   const bool color = cfg.use_color.value_or(isatty(1) != 0);
   for (size_t i = 0; i < results.size(); ++i) {
@@ -1179,6 +1302,7 @@ int main(int argc, char **argv) {
     std::cerr << r.errors;
     failed |= r.failed;
     compile_error |= r.compile_error;
+    crashed |= r.crashed;
     nolint_count += r.nolint_count;
     line_filtered += r.line_filtered;
     if (r.compile_error) std::cerr << "Error while processing " << absolute_path(opts.files[i]) << ".\n";
@@ -1206,7 +1330,9 @@ int main(int argc, char **argv) {
 
   if (compile_error) std::cerr << "Found compiler error(s).\n";
   if (opts.fix) {
-    if (compile_error && !opts.fix_errors) {
+    if (crashed && !opts.fix_errors) {
+      std::cerr << "The front end crashed, but -fix-errors was not specified.\nFixes have NOT been applied.\n";
+    } else if (compile_error && !opts.fix_errors) {
       std::cerr << "Found compiler errors, but -fix-errors was not specified.\nFixes have NOT been applied.\n";
     } else {
       apply_all_fixes(all, cfg.format_style.value_or("none"));
