@@ -1,0 +1,12 @@
+# Builds build/libnfcxx_cudart_cpu.so, the CUDA runtime on processors that are not GPUs (docs/notes/cuda-cpu.md). Run: ninja -C lib/cuda/cpu.
+ninja_required_version = 1.7
+root = ../../..
+
+rule lib
+  command = $${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers -fPIC -shared -Wl,-Bsymbolic -pthread -MMD -MF $out.d $in -o $out -ldl
+  depfile = $out.d
+  deps = gcc
+  description = LIB $out
+
+build $root/build/libnfcxx_cudart_cpu.so: lib runtime.cpp
+default $root/build/libnfcxx_cudart_cpu.so
