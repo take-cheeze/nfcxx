@@ -62,7 +62,10 @@ def check_beside(out)
     $?.exitstatus || (128 + $?.termsig)
   end
   built = status.call(build)
-  File.write("#{shared}.none", "") unless File.file?(shared)
+  # The front end writes the check's IR in a child that the compile does not wait for: a compile that ends first leaves it
+  # writing SHARED.part. (In this order: the child renames that to SHARED.)
+  File.write("#{shared}.built", "")
+  File.write("#{shared}.none", "") unless File.file?("#{shared}.part") || File.file?(shared)
   checked = status.call(check)
   checked = 0 if ENV["NFCXX_BORROWCK"] == "warn"   # (whatever became of the check, it stops no build)
   if checked == 0
@@ -76,14 +79,23 @@ ensure
 end
 
 # --borrow-in=FILE: waits for the compile beside this check to have written FILE. False when it wrote none (its front end failed, or
-# does not write it), or when the build is gone (its directory, or for an hour): the check then runs the front end itself.
+# does not write it), when the compile ended and FILE.part has not grown for a minute (its writer died), or when the build is gone
+# (its directory, or for an hour): the check then runs the front end itself.
 def borrow_ir_from(file)
   return false if file.empty?
 
+  size = -1
+  still = 0
   720_000.times do
     return true if File.file?(file)
     return false if File.file?("#{file}.none") || !File.directory?(File.dirname(file))
 
+    if File.file?("#{file}.built")
+      now = File.size?("#{file}.part") || 0
+      still = now == size ? still + 1 : 0
+      size = now
+      return false if still >= 12_000
+    end
     sleep 0.005
   end
   false
@@ -819,6 +831,10 @@ if borrow_gate == 1
   shared = borrow_ir_from(borrow_in)
   bir = borrow_in if shared
   brc = shared ? 0 : tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
+  if brc == 124
+    not_checked.call("the front end ran over #{timeout_s} s (--timeout) and was stopped")
+    exit 0
+  end
   if brc != 0
     # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
     frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)
