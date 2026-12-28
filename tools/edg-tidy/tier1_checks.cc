@@ -4237,7 +4237,7 @@ static bool builtin_type_word(const std::string &w) {
       "void", "bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed",
       "wchar_t", "char8_t", "char16_t", "char32_t", "size_t", "ssize_t", "ptrdiff_t", "intptr_t",
       "uintptr_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
-      "uint64_t"};
+      "uint64_t", "__int128", "__float128", "_Float16", "_Float128", "__int64"};
   return kWords.count(w) > 0;
 }
 
@@ -4269,6 +4269,23 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
 
   /* Names that are types here: enums, aliases, classes; and template parameters. */
   std::unordered_set<std::string> types, type_params, constructed;
+  for (size_t i = 0; i < n; ++i) { /* `typedef ... X;`, `typedef R (*X)(A);` */
+    if (!is(i, "typedef")) continue;
+    int depth = 0;
+    size_t name = npos;
+    for (size_t j = i + 1; j < n; ++j) {
+      const int k = kind(j);
+      if (k == EDG_TOK_LPAREN && is(j + 1, "*") && ident(j + 2) && depth == 0) {
+        name = j + 2;
+        break;
+      }
+      if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACE || k == EDG_TOK_LBRACKET) ++depth;
+      else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACE || k == EDG_TOK_RBRACKET) --depth;
+      else if (depth == 0 && k == EDG_TOK_SEMI) break;
+      else if (depth == 0 && k == EDG_TOK_IDENTIFIER) name = j;
+    }
+    if (name != npos && ident(name)) types.insert(toks[name].text);
+  }
   for (size_t i = 1; i < n; ++i) {
     if (!ident(i)) continue;
     if (types.count(toks[i].text) && is(i + 1, "(") &&

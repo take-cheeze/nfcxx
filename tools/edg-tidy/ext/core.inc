@@ -172,6 +172,8 @@ static void core_vararg(an_expr_node_ptr e) {
               "do not call c-style vararg functions");
 }
 
+static void core_implicit_bool(an_expr_node_ptr e);
+
 static void core_check_variable(a_variable_ptr v) {
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
       v->initializer.dynamic->kind == dik_lambda) {
@@ -183,6 +185,9 @@ static void core_check_variable(a_variable_ptr v) {
                 "twine variables are prone to use-after-free bugs");
   }
   core_check_register(v);
+  if (v->init_kind == initk_static && v->initializer.constant != NULL && v->initializer.constant->expr != NULL) {
+    core_walk(v->initializer.constant->expr, core_implicit_bool);
+  }
   if (core_is_va_list(v->type)) {
     tidy_report(&v->source_corresp.decl_position, core_vararg_name,
                 "do not declare variables of type va_list; use variadic templates instead");
@@ -546,12 +551,18 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   if (pos.seq == 0) return;
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
-  tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str());
+  /* tier2 moves a parenthesized operand's report to its `(`. */
+  tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
+              a->is_parenthesized ? "(" : NULL);
 }
 
 static void core_expr(an_expr_node_ptr e) {
   core_vararg(e);
   core_implicit_bool(e);
+  /* A folded operand keeps what was written beside its value. */
+  if (e->kind == enk_constant && e->variant.constant.ptr != NULL && e->variant.constant.ptr->expr != NULL) {
+    core_walk(e->variant.constant.ptr->expr, core_implicit_bool);
+  }
   if (e->kind == enk_operation) core_check_call(e);
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
       e->variant.init.dynamic_init->kind == dik_lambda) {

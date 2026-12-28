@@ -790,7 +790,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
 static std::string tidy_quoted_type(a_type_ptr t) {
   a_boolean sugared = FALSE;
   std::string s = "'" + tidy_type_str(t, FALSE, &sugared) + "'";
-  if (sugared) {
+  if (sugared && s != "'__float128'") { /* a builtin of its own to clang */
     std::string d = "'" + tidy_type_str(t, TRUE, NULL) + "'";
     if (d != s) s += " (aka " + d + ")";
   }
