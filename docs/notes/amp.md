@@ -108,8 +108,10 @@ use. Host code uses the program's memory.
   components; `norm` and `unorm` components are stored as `float`.
 - A texture is a buffer of 32-bit words, `ceil(channels * bits / 32)` to a texel, so launches move it as they move an
   `array_view`. It is not a device image: `sample()` and `gather_*()` filter in the kernel, from the `sampler`'s filter and
-  address mode. There are no mipmaps.
-- No staging textures and no 16-bit floats.
+  address mode.
+- Mipmap levels follow one another in the texture's words; a `texture_view<const T, N>` covers a range of them and
+  `sample()` takes a level of detail. There is one accelerator, so a staging texture only remembers its associated
+  `accelerator_view`, and it has no `data()`, `row_pitch` or `depth_pitch`. 16-bit float texels are converted in software.
 
 [shampoo](https://github.com/wx257osn2/shampoo)'s six shaders render offscreen with `tests/amp/shampoo/run.sh`, on the CPU
 and on Vulkan (lavapipe). shampoo states no licence, so the script takes a checkout and nothing of it is here. The shaders
@@ -145,4 +147,4 @@ everything has finished when a call returns.
 
 ## Next
 
-1. Mipmaps, staging textures, 16-bit floats.
+1. Try the book's and other public samples on Vulkan and a real GPU.
