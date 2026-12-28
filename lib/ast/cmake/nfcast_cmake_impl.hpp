@@ -155,6 +155,7 @@ struct Dir {
   std::vector<Target*> targets;
   std::map<std::string, Props> sources;  // absolute path -> properties
   std::map<std::string, Props> tests;
+  std::vector<std::string> test_order;  // the names, as add_test() added them
   std::vector<CustomCmd> custom;  // add_custom_command(OUTPUT ...)
   std::vector<InstallRule> install;  // install()
   ScopeP scope;  // the directory's variable layer

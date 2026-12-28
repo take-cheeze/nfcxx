@@ -330,14 +330,26 @@ precompiled headers are not built: each header is passed with `-include` instead
 command in script order (`State::sequential`): the dependency graph infers conflicts from the arguments of a process,
 and a script like `ExternalProject`'s git clone steps touches more than its arguments name.
 
+`nfcxx ctest` is `build/nfctest`, a link to the same program. A directory with `enable_testing()` gets a
+`CTestTestfile.cmake` in CMake's format (CMake's `ctest` reads it too), and the build has a `test` target. It takes
+`-N`, `-R`, `-E`, `-L`, `-LE`, `-j`, `-V`, `-Q`, `-C`, `--test-dir`, `--output-on-failure`, `--stop-on-failure`,
+`--rerun-failed`, `--repeat`, `--timeout`, `--no-tests` and `--build-and-test`, and honours the usual test properties: the working
+directory, environment and its modifications, pass, fail and skip expressions, `WILL_FAIL`, `DISABLED`, `TIMEOUT`,
+`DEPENDS`, fixtures, `RESOURCE_LOCK`, `RUN_SERIAL`, `PROCESSORS`, `COST`, `LABELS` and `REQUIRED_FILES`.
+`gtest_discover_tests` works through `TEST_INCLUDE_FILES`. It does no dashboard steps (`-D`, `-S`, `-T`), keeps no
+timing data between runs to order parallel tests by, and writes no JUnit file.
+
+`find_package` searches find modules only, not package configuration files, so a test that configures a second project
+against the build tree (glog's and cxxopts's find-package tests) fails.
+
 Not there, and refused where asked for: other generators, `--preset`, `--workflow`, `--open`, `-L`, `-N`, the other
-`-E` commands, and `ctest` (so no `test` target). A toolchain file is included before the project's `CMakeLists.txt`
+`-E` commands. A toolchain file is included before the project's `CMakeLists.txt`
 rather than by `project()`.
 
 Where what is installed differs from CMake's: an export set is one simplified file (no `-noconfig.cmake` beside it), and
 installed programs and libraries keep the build's RPATH, as nothing rewrites it at install.
 
-`tests/nfcast-cmake/cli.sh` checks it; `CMAKE=cmake cli.sh cmake` holds the same expectations against CMake itself.
+`tests/nfcast-cmake/cli.sh` checks both; `CMAKE=cmake cli.sh cmake` holds the same expectations against CMake itself.
 
 ## Limitations
 

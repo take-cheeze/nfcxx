@@ -2774,22 +2774,38 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
   d->install.push_back(r);
 }
 
+void b_enable_testing(Impl& I, Task& t, const Cmd&, Args&) { I.set_var(t, "CMAKE_TESTING_ENABLED", "1"); }
+
 void b_add_test(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 2, "add_test");
-  std::string name;
-  std::vector<std::string> cmd;
-  if (a[0] == "NAME") {
+  std::string name, wd;
+  std::vector<std::string> cmd, configs;
+  bool expand = false;
+  const bool named = a[0] == "NAME";
+  if (named) {
     name = a[1];
-    for (std::size_t k = 2; k < a.size(); ++k)
-      if (a[k] == "COMMAND")
-        for (++k; k < a.size() && a[k] != "CONFIGURATIONS" && a[k] != "WORKING_DIRECTORY" && a[k] != "COMMAND_EXPAND_LISTS"; ++k)
-          cmd.push_back(a[k]);
+    std::vector<std::string>* into = nullptr;
+    for (std::size_t k = 2; k < a.size(); ++k) {
+      if (a[k] == "COMMAND") into = &cmd;
+      else if (a[k] == "CONFIGURATIONS") into = &configs;
+      else if (a[k] == "WORKING_DIRECTORY" && k + 1 < a.size()) wd = a[++k], into = nullptr;
+      else if (a[k] == "COMMAND_EXPAND_LISTS") expand = true, into = nullptr;
+      else if (into) into->push_back(a[k]);
+    }
   } else {
     name = a[0];
     cmd.assign(a.begin() + 1, a.end());
   }
-  Props& p = I.dir_of(t)->tests[name];
-  p["__COMMAND"] = join(cmd);
+  Dir* d = I.dir_of(t);
+  if (!d->tests.count(name)) d->test_order.push_back(name);
+  Props& p = d->tests[name];
+  std::string joined;  // \x1f keeps empty arguments and the semicolons inside one
+  for (std::size_t k = 0; k < cmd.size(); ++k) joined += (k ? "\x1f" : "") + cmd[k];
+  p["__COMMAND"] = joined;
+  if (named) p["__NAMED"] = "1";
+  if (expand) p["__EXPAND_LISTS"] = "1";
+  if (!configs.empty()) p["__CONFIGURATIONS"] = join(configs);
+  if (!wd.empty()) p["WORKING_DIRECTORY"] = wd;
 }
 
 // An include directory as CMake writes it: a relative one follows the source directory, its "." and ".." kept.
@@ -2993,7 +3009,6 @@ void b_add_definitions(Impl& I, Task& t, const Cmd&, Args& a) {
   dir_define(I, t, "COMPILE_OPTIONS", opts);  // a flag of add_definitions() reaches them too
 }
 void b_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_LIBRARIES", a); }
-void b_noop(Impl&, Task&, const Cmd&, Args&) {}
 
 // ---- files and paths -------------------------------------------------------------------------------------------------
 std::string dirname_of(const std::string& p) {
@@ -3957,7 +3972,7 @@ void register_builtins(Impl& I) {
   b["add_custom_command"] = b_add_custom_command;
   b["add_dependencies"] = b_add_dependencies;
   b["add_test"] = b_add_test;
-  b["enable_testing"] = b_noop;
+  b["enable_testing"] = b_enable_testing;
   b["enable_language"] = b_enable_language;
   b["install"] = b_install;
   b["target_include_directories"] = b_target_include_directories;

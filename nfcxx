@@ -10,8 +10,8 @@ if %w[nix nix-shell nix-build nix-instantiate nix-store nix-prefetch-url nix-col
   load File.join(__dir__, "scripts", "nfcxx-nix.rb")
   exit
 end
-# "nfcxx cmake ...": the cmake command line on nfcast-cmake (tools/cmake, docs/notes/nfcast-cmake.md), no compile
-if ARGV[0] == "cmake"
+# "nfcxx cmake ..." and "nfcxx ctest ...": the cmake and ctest command lines on nfcast-cmake (tools/cmake, docs/notes/nfcast-cmake.md), no compile
+if ARGV[0] == "cmake" || ARGV[0] == "ctest"
   load File.join(__dir__, "scripts", "nfcxx-cmake.rb")
   exit
 end

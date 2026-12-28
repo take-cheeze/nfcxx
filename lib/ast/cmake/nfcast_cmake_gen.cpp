@@ -181,6 +181,12 @@ class Ninja {
       for (Target* tg : I_.target_order) target(tg);
       for (const auto& d : I_.dirs) dir_custom(d.get());
       install_rules();
+      test_files();
+      if (!compile_commands_.empty()) {
+        std::string json = "[\n";
+        for (std::size_t i = 0; i < compile_commands_.size(); ++i) json += (i ? ",\n" : "") + compile_commands_[i];
+        files.push_back({top_bin_ + "/compile_commands.json", json + "\n]\n"});
+      }
       all_and_default();
     } catch (const std::string& e) {
       error = e;
@@ -851,6 +857,21 @@ class Ninja {
     body_ += "build " + path_escape(name) + ": phony" + deps + "\n";
   }
 
+  std::vector<std::string> compile_commands_;  // compile_commands.json's entries (EXPORT_COMPILE_COMMANDS)
+  static std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+      if (c == '"' || c == '\\') out += '\\', out += static_cast<char>(c);
+      else if (c == '\n') out += "\\n";
+      else if (c == '\t') out += "\\t";
+      else if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\u%04x", c);
+        out += buf;
+      } else out += static_cast<char>(c);
+    }
+    return out + "\"";
+  }
   std::set<std::string> joined_;  // the generated sources named both ways
 
   // One compile edge. The flags are the target's, the source's and the usage requirements of what the target links.
@@ -960,6 +981,15 @@ class Ninja {
     body_ += "  DEFINES = " + value_escape(trim(defines)) + "\n";
     body_ += "  INCLUDES = " + value_escape(trim(incs)) + "\n";
     body_ += "  FLAGS = " + value_escape(trim(all)) + "\n";
+    const std::string export_it = prop_or(tg, "EXPORT_COMPILE_COMMANDS");
+    if (truthy(export_it.empty() ? topvar("CMAKE_EXPORT_COMPILE_COMMANDS").value_or("") : export_it)) {
+      std::string line = cmd;
+      for (const std::string& part : {trim(defines), trim(incs), trim(all)})
+        if (!part.empty()) line += " " + part;
+      line += " -o " + shell_word(rel(obj)) + " -c " + shell_word(src);
+      compile_commands_.push_back("{\n  \"directory\": " + json_string(top_bin_) + ",\n  \"command\": " + json_string(line) +
+                                  ",\n  \"file\": " + json_string(src) + ",\n  \"output\": " + json_string(rel(obj)) + "\n}");
+    }
     if (is_generated(src) && rel(src) != src && joined_.insert(src).second) emit_phony(src, " " + path_escape(rel(src)), {});
   }
 
@@ -1473,6 +1503,94 @@ class Ninja {
       std::string cu = "CMakeFiles/install-" + c + ".util";
       emit(cu, list);
       body_ += "build " + path_escape("install/" + c) + ": phony " + path_escape(cu) + "\n";
+    }
+  }
+
+  // ---- tests ----
+  // CTestTestfile.cmake in each directory with testing enabled, as CMake writes it (ctest reads them: CMake's, or
+  // tools/cmake's), and the "test" target that runs it.
+  static std::string test_word(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+      if (c == '\\' || c == '"' || c == '$') out += '\\';
+      out += c;
+    }
+    return out + "\"";
+  }
+  static std::string test_name(const std::string& s) {
+    std::string eq = "=";
+    while (s.find("]" + eq + "]") != std::string::npos) eq += "=";
+    return "[" + eq + "[" + s + "]" + eq + "]";
+  }
+  bool tests_enabled(const Dir* d) { return truthy(dirvar(d, "CMAKE_TESTING_ENABLED").value_or("")); }
+
+  // One test's lines: the command with its target replaced by the program, and the properties.
+  std::string test_lines(const Dir* d, const std::string& name, const Props& props) {
+    auto get = [&](const char* k) {
+      auto it = props.find(k);
+      return it == props.end() ? std::string() : it->second;
+    };
+    const bool named = !get("__NAMED").empty();
+    std::vector<std::string> args;
+    const std::string joined = get("__COMMAND");
+    for (std::size_t from = 0; !joined.empty();) {
+      const std::size_t to = joined.find('\x1f', from);
+      std::string a = joined.substr(from, to == std::string::npos ? std::string::npos : to - from);
+      if (named) {
+        a = genex(a, nullptr, "", false);
+        if (!get("__EXPAND_LISTS").empty()) {
+          for (std::string& x : split(a)) args.push_back(std::move(x));
+        } else
+          args.push_back(a);
+      } else
+        args.push_back(a);
+      if (to == std::string::npos) break;
+      from = to + 1;
+    }
+    if (named && !args.empty()) {
+      Target* tg = I_.find_target(args[0]);
+      if (tg && tg->type == "EXECUTABLE") {
+        args[0] = output(tg);
+        const std::vector<std::string> emulator = split(prop_or(tg, "CROSSCOMPILING_EMULATOR"));
+        args.insert(args.begin(), emulator.begin(), emulator.end());
+      }
+    }
+    std::string text = "add_test(" + test_name(name);
+    for (const std::string& a : args) text += " " + test_word(a);
+    text += ")\n";
+    std::string set;
+    for (const auto& p : props)
+      if (p.first.compare(0, 2, "__") != 0) set += " " + p.first + " " + test_word(genex(p.second, nullptr, "", false));
+    if (!set.empty()) text += "set_tests_properties(" + test_name(name) + " PROPERTIES " + set + ")\n";
+    const std::string configs = get("__CONFIGURATIONS");
+    if (!configs.empty()) {
+      bool on = false;
+      for (const std::string& c : split(configs)) on = on || upper(c) == upper(config_);
+      if (!on) return "";  // one configuration is generated
+    }
+    return text;
+  }
+
+  void test_files() {
+    for (const auto& dp : I_.dirs) {
+      const Dir* d = dp.get();
+      if (!tests_enabled(d)) continue;
+      std::string text = "# written by nfcast-cmake: the tests of this directory\n";
+      auto includes = d->props.find("TEST_INCLUDE_FILES");
+      if (includes != d->props.end())
+        for (const std::string& f : split(includes->second)) text += "include(" + test_word(f) + ")\n";
+      for (const std::string& name : d->test_order) text += test_lines(d, name, d->tests.at(name));
+      for (const Dir* sub : d->subdirs) text += "subdirs(" + test_word(relpath(d->binary, sub->binary)) + ")\n";
+      files.push_back({d->binary + "/CTestTestfile.cmake", text});
+    }
+    if (I_.top_dir && tests_enabled(I_.top_dir) && !I_.find_target("test")) {
+      custom_rule();
+      const std::string util = "CMakeFiles/test.util";
+      body_ += "build " + path_escape(util) + ": CUSTOM_COMMAND\n";
+      body_ += "  COMMAND = " + value_escape("cd " + shell_word(top_bin_) + " && " +
+                                             shell_word(topvar("CMAKE_CTEST_COMMAND").value_or("ctest")) + " --force-new-ctest-process") + "\n";
+      body_ += "  DESC = Running tests...\n  pool = console\n";
+      body_ += "build test: phony " + path_escape(util) + "\n";
     }
   }
 

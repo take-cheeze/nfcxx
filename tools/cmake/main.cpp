@@ -34,6 +34,7 @@ using Args = std::vector<std::string>;
 namespace {
 
 std::string g_self;  // this program: CMAKE_COMMAND, and what build.ninja runs to configure again
+std::string ctest_path() { return g_self.substr(0, g_self.rfind('/') + 1) + "nfctest"; }  // build.ninja links it
 
 struct Error {
   std::string message;
@@ -395,6 +396,7 @@ int configure(const Config& c) {
   for (const auto& [env, var] : env_flags)
     if (const char* v = std::getenv(env); v && *v && !cache.count(var)) S.set_cache(var, v, "STRING", "Flags from the environment.");
   S.set("CMAKE_COMMAND", g_self);
+  S.set("CMAKE_CTEST_COMMAND", ctest_path());
   S.set("CMAKE_MAKE_PROGRAM", cache.count("CMAKE_MAKE_PROGRAM") ? cache["CMAKE_MAKE_PROGRAM"].value : "ninja");
 
   auto exec = [&](const std::string& code, const std::string& file) {
@@ -516,6 +518,7 @@ int script_mode(const Args& all, std::size_t at) {
   S.set("CMAKE_COMMAND", g_self);
   S.set("CMAKE_SCRIPT_MODE_FILE", script);
   S.set("CMAKE_ARGC", std::to_string(all.size() + 1));
+  S.set("CMAKE_CTEST_COMMAND", ctest_path());
   S.set("CMAKE_ARGV0", g_self);
   for (std::size_t k = 0; k < all.size(); ++k) S.set("CMAKE_ARGV" + std::to_string(k + 1), all[k]);
   std::string code;
@@ -604,11 +607,15 @@ int install_mode(const Args& a) {
 
 }  // namespace
 
+int ctest_main(const std::vector<std::string>& args);  // ctest.cpp
+
 int main(int argc, char** argv) {
   std::error_code ec;
   g_self = fs::read_symlink("/proc/self/exe", ec).string();
   if (ec) g_self = absolute(argv[0]);
   const Args a(argv + 1, argv + argc);
+  const std::string called = fs::path(argv[0]).filename().string();
+  if (called.size() >= 5 && called.compare(called.size() - 5, 5, "ctest") == 0) return ctest_main(a);
   try {
     if (a.empty()) fail("usage: nfcxx cmake [options] <path-to-source | path-to-build> | --build <dir> | --install <dir> | -E <command> | -P <script>");
     const Args rest(a.begin() + 1, a.end());

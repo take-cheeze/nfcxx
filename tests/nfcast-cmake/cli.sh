@@ -122,6 +122,57 @@ is "what is installed" "$(cd libstage && find . -type f -o -type l | sort | tr '
   "./bin/libver.so ./bin/libver.so.1 ./bin/libver.so.1.2.3 ./bin/use ./include/x/a.h ./share/again ./share/gen.txt "
 is "links stay links" "$(cd libstage && find . -type l | sort | tr '\n' ' ')" "./bin/libver.so ./bin/libver.so.1 ./share/again "
 
+# ctest: it reads the testfiles in CMake's format; ours is beside the program
+ct=$(dirname "$cm")/nfctest; [ "${CMAKE:-}" = cmake ] && ct=ctest
+mkdir -p t/sub
+cat > t/CMakeLists.txt <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(t C)
+include(CTest)
+set(E ${CMAKE_COMMAND} -E)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/m.c "#include <string.h>\nint main(int c, char** v) { return c > 1 && strcmp(v[1], \"a;b\"); }\n")
+add_executable(m ${CMAKE_CURRENT_BINARY_DIR}/m.c)
+add_test(NAME target COMMAND m "a;b")
+add_test(NAME setup COMMAND ${E} touch made)
+add_test(NAME uses COMMAND ${E} cat made)
+set_tests_properties(setup PROPERTIES FIXTURES_SETUP f)
+set_tests_properties(uses PROPERTIES FIXTURES_REQUIRED f)
+add_test(NAME willfail COMMAND ${E} false)
+set_tests_properties(willfail PROPERTIES WILL_FAIL TRUE)
+add_test(NAME skip COMMAND sh -c "exit 77")
+set_tests_properties(skip PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME off COMMAND ${E} false)
+set_tests_properties(off PROPERTIES DISABLED TRUE)
+add_test(NAME slow COMMAND sleep 5)
+set_tests_properties(slow PROPERTIES TIMEOUT 1 LABELS long)
+add_test(NAME env COMMAND sh -c "echo $A")
+set_tests_properties(env PROPERTIES ENVIRONMENT "A=1" ENVIRONMENT_MODIFICATION "A=string_append:2" PASS_REGULAR_EXPRESSION "^12")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/found.cmake "add_test(discovered \"${CMAKE_COMMAND}\" -E true)\n")
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES ${CMAKE_CURRENT_BINARY_DIR}/found.cmake)
+add_subdirectory(sub)
+EOF
+echo 'add_test(NAME below COMMAND m)' > t/sub/CMakeLists.txt
+"$cm" -S t -B tb -G Ninja > configure.log 2>&1 && "$cm" --build tb > build.log 2>&1 || { cat configure.log build.log; exit 1; }
+results() { grep -a ' Test *#' | sed -e 's/^.* Test *#[0-9]*: //' -e 's/ *[0-9.]* sec$//' -e 's/ \.* */ /' | LC_ALL=C sort | tr '\n' ',' ; }
+(cd tb && "$ct" > ../ct.log 2>&1); is "ctest fails when a test does" $? 8
+is "the results" "$(results < ct.log)" "below Passed,discovered Passed,env Passed,off ***Not Run (Disabled),setup Passed,skip ***Skipped,slow ***Timeout,target Passed,uses Passed,willfail Passed,"
+is "the summary" "$(grep 'tests passed' ct.log)" "89% tests passed, 1 tests failed out of 9"
+is "-R brings the fixture's setup" "$(cd tb && "$ct" -R uses 2>&1 | results)" "setup Passed,uses Passed,"
+is "-LE and -E" "$(cd tb && "$ct" -LE long -E 'skip|off' > ../ct.log 2>&1; echo $? "$(grep 'tests passed' ../ct.log)")" "0 100% tests passed, 0 tests failed out of 7"
+is "--rerun-failed" "$(cd tb && "$ct" > /dev/null 2>&1; "$ct" --rerun-failed 2>&1 | results)" "slow ***Timeout,"
+"$cm" --build tb --target test > ct.log 2>&1; rc=$?
+is "the test target" "$([ $rc != 0 ] && echo failed) $(grep -c 'Test *#' ct.log)" "failed 10"
+
+mkdir -p bt wd
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(bt C)\nadd_executable(say say.c)\n' > bt/CMakeLists.txt
+printf '#include <stdio.h>\nint main(int c, char** v) { puts(c > 1 ? v[1] : "?"); return 0; }\n' > bt/say.c
+is "--build-and-test" "$("$ct" --build-and-test "$tmp/bt" "$tmp/btb" --build-generator Ninja --build-options -DCMAKE_EXPORT_COMPILE_COMMANDS=ON --test-command say done 2>&1 | grep -cx done)" "1"
+is "compile_commands.json" "$(grep -c '"file": ".*/say.c"' btb/compile_commands.json)" "1"
+echo typed > wd/in
+printf 'execute_process(COMMAND cat INPUT_FILE in OUTPUT_FILE out WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/wd)\n' > io.cmake
+"$cm" -P io.cmake
+is "INPUT_FILE and OUTPUT_FILE are in the working directory" "$(cat wd/out)" "typed"
+
 # what is not supported is refused
 "$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1
 [ "${CMAKE:-}" = cmake ] || is "another generator is refused" "$? $(ls other 2>/dev/null)" "1 "

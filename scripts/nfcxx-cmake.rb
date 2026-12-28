@@ -1,10 +1,10 @@
-# "nfcxx cmake ARGS...": builds build/nfcmake (tools/cmake and lib/ast/cmake, docs/notes/nfcast-cmake.md) when it is missing or
+# "nfcxx cmake ARGS..." and "nfcxx ctest ARGS...": builds build/nfcmake (tools/cmake and lib/ast/cmake, docs/notes/nfcast-cmake.md) when it is missing or
 # older than its sources, and becomes it. Loaded by ./nfcxx.
 root = File.expand_path("..", __dir__)
 tool = File.join(root, "build", "nfcmake")
 dir = File.join(root, "tools", "cmake")
 stale = lambda do
-  built = File.file?(tool) && File.mtime(tool)
+  built = File.file?(tool) && File.exist?(File.join(root, "build", "nfctest")) && File.mtime(tool)
   !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(root, "lib/ast/cmake/*.{cpp,hpp}")],
              *Dir[File.join(root, "lib/poly/nfcpoly.{cpp,hpp}")]].any? { |f| File.mtime(f) > built }
 end
@@ -25,4 +25,4 @@ if stale.call
   end
 end
 lock&.close
-exec(tool, *ARGV.drop(1))
+exec(ARGV[0] == "ctest" ? File.join(root, "build", "nfctest") : tool, *ARGV.drop(1))

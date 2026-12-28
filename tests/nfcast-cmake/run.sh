@@ -20,15 +20,15 @@ read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 norm() { sed -E 's#\[/([^]]*/)?([^]/]*)\]#[\2]#g' "$1"; }
 objs=(); pids=()
-for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp tools/cmake/main.cpp; do
+for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp tools/cmake/main.cpp tools/cmake/ctest.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
   ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1 || touch "$o.failed") & pids+=($!)
 done
 wait
 if ls "$tmp"/*.failed > /dev/null 2>&1; then echo "FAIL nfcast-cmake (build)"; cat "$tmp"/*.log | head -40; exit 1; fi
-engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o|main.o) ;; *) engine+=("$o") ;; esac; done
+engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o|main.o|ctest.o) ;; *) engine+=("$o") ;; esac; done
 "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host" &&
-  "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/main.o" -pthread -o "$tmp/nfcmake" ||
+  "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/main.o" "$tmp/ctest.o" -pthread -o "$tmp/nfcmake" && ln -s nfcmake "$tmp/nfctest" ||
   { echo "FAIL nfcast-cmake (link)"; exit 1; }
 n=0
 for d in tests/nfcast-cmake/cases/*/; do
