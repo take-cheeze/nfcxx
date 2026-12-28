@@ -63,3 +63,17 @@ assert_contains "body column" "$FPS2" "args.cpp:5:3: warning: 'g' must resolve"
 printf 'void f() {\n#pragma omp parallel\n  {}\n}\n' > "$TMP/fps2/omp.c"
 assert_not_contains "no -fopenmp" "$($BIN --checks='-*,openmp-use-default-none' "$TMP/fps2/omp.c" -- 2>&1)" "OpenMP"
 assert_contains "-fopenmp" "$($BIN --checks='-*,openmp-use-default-none' "$TMP/fps2/omp.c" -- -fopenmp 2>&1)" "omp.c:2:1: warning"
+
+# A variadic function is reported where it is defined, unless it has C linkage.
+cat > "$TMP/fps2/variadic.cpp" <<'EOT'
+extern "C" int printf(const char *, ...);
+int decl(int, ...);
+int def(int n, ...) { return n; }
+extern "C" int c_def(int n, ...) { return n; }
+extern "C" { int c_block(int n, ...) { return n; } }
+extern "C" { static int internal(int n, ...) { return n; } }
+EOT
+FPS2="$($BIN --checks='-*,modernize-avoid-variadic-functions' "$TMP/fps2/variadic.cpp" -- -std=c++17 2>&1)"
+assert_contains "definition" "$FPS2" "variadic.cpp:3:5: warning"
+assert_contains "static in extern C" "$FPS2" "variadic.cpp:6:25: warning"
+assert_eq "variadic count" "$(grep -c 'variadic-functions\]' <<<"$FPS2")" 2

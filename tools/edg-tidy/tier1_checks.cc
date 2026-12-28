@@ -3869,8 +3869,38 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         if (kind(j) == EDG_TOK_RPAREN) ++depth;
         else if (kind(j) == EDG_TOK_LPAREN && depth-- == 0) break;
       }
-      if (j != npos && j > 0 && kind(j - 1) == EDG_TOK_IDENTIFIER && !id(j - 1, "catch") &&
-          (kind(i + 2) == EDG_TOK_SEMI || kind(i + 2) == EDG_TOK_LBRACE || id(i + 2, "noexcept"))) {
+      /* Only a definition: a body follows the parameters and what qualifies them. */
+      bool defined = false;
+      for (size_t k = i + 2, parens = 0; k < n; ++k) {
+        if (kind(k) == EDG_TOK_LPAREN) ++parens;
+        else if (kind(k) == EDG_TOK_RPAREN) {
+          if (parens == 0) break;
+          --parens;
+        } else if (parens == 0 && (kind(k) == EDG_TOK_SEMI || kind(k) == EDG_TOK_ASSIGN)) {
+          break;
+        } else if (parens == 0 && (kind(k) == EDG_TOK_LBRACE || kind(k) == EDG_TOK_COLON || id(k, "try"))) {
+          defined = true;
+          break;
+        }
+      }
+      /* Nor one with C linkage, which `static` takes away. */
+      bool c_linkage = false, internal = false;
+      size_t start = j;
+      for (; start > 0; --start) {
+        const int kk = kind(start - 1);
+        if (kk == EDG_TOK_SEMI || kk == EDG_TOK_LBRACE || kk == EDG_TOK_RBRACE) break;
+        internal |= id(start - 1, "static");
+        c_linkage |= id(start - 1, "extern") && kind(start) == EDG_TOK_STRING && toks[start].text == "\"C\"";
+      }
+      for (size_t k = start, depth = 0; k-- > 0 && !c_linkage;) {
+        if (kind(k) == EDG_TOK_RBRACE) ++depth;
+        else if (kind(k) == EDG_TOK_LBRACE) {
+          if (depth > 0) --depth;
+          else c_linkage = k > 1 && id(k - 2, "extern") && toks[k - 1].text == "\"C\"";
+        }
+      }
+      if (j != npos && j > 0 && kind(j - 1) == EDG_TOK_IDENTIFIER && !id(j - 1, "catch") && defined &&
+          (internal || !c_linkage)) {
         report(toks[j - 1], "modernize-avoid-variadic-functions",
                "do not define a C-style variadic function; consider using a function parameter pack or currying instead");
       }
