@@ -179,7 +179,7 @@ Inside `cmake_language(CALL execute_process ...)` the process is run to its end 
 | Text and lists | `string` (`APPEND`, `PREPEND`, `CONCAT`, `JOIN`, `LENGTH`, `SUBSTRING`, `FIND`, `REPLACE`, `TOLOWER`, `TOUPPER`, `STRIP`, `REPEAT`, `COMPARE`, `REGEX MATCH/MATCHALL/REPLACE`, `ASCII`, `HEX`, `MAKE_C_IDENTIFIER`, `GENEX_STRIP`, `CONFIGURE`, `JSON` (`GET`, `TYPE`, `LENGTH`, `MEMBER`, `EQUAL`, `ERROR_VARIABLE`, read with `nfcpoly::Json`), `MD5`/`SHA*`, `TIMESTAMP`), `list` (every subcommand, including `SORT`, `FILTER`, `TRANSFORM`), `cmake_parse_arguments` (also `PARSE_ARGV`), `separate_arguments` |
 | Flow | `if`, `foreach` (`RANGE`, `IN LISTS/ITEMS/ZIP_LISTS`), `while`, `break`, `continue`, `function`, `macro`, `block`, `return`, `include`, `add_subdirectory`, `cmake_language` (`CALL`, `EVAL CODE`, `GET_MESSAGE_LOG_LEVEL`), `cmake_minimum_required`, `cmake_policy`, `project` |
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
-| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries`, `target_precompile_headers` (as `-include`), `source_group` (no effect) |
+| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries`, `target_precompile_headers` (a `.gch` per target and language with GCC, `-include` otherwise), `source_group` (no effect) |
 | Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`, `GENERATE`, `COPY`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `find_path`, `find_file`, `find_library`, `site_name`, `cmake_host_system_information` |
 | Processes | `execute_process` (through the graph) |
 | Accepted, no effect | `enable_testing`, `enable_language`, `source_group` |
@@ -311,8 +311,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 
 The source trees of 44 nixpkgs packages that CMake 3.28.3 configures (with no options) were configured with both, and
 the compile commands they plan compared source by source, flags as a set (their order, the link commands' flags and the
-build itself are not compared). All 44 configure and 43 plan the same compile commands. The other one differs because
-precompiled headers are not built: each header is passed with `-include` instead.
+build itself are not compared). All 44 configure and plan the same compile commands.
 
 ## The command line: `nfcxx cmake`
 
@@ -340,8 +339,9 @@ directory, environment and its modifications, pass, fail and skip expressions, `
 timing data between runs to order parallel tests by, and writes no JUnit file.
 
 `find_package` searches find modules and package configuration files (with their version files) under CMake's prefixes.
-It does not read the package registry, and takes no notice of `NO_CMAKE_FIND_ROOT_PATH`-style re-rooting. The files
-`install(EXPORT)` and `export()` write are simplified: one configuration, no per-config files.
+It reads the user package registry (nothing writes it: `export(PACKAGE)` does nothing), and takes no notice of
+`NO_CMAKE_FIND_ROOT_PATH`-style re-rooting. `install(EXPORT)` and `export()` write a main file and one
+`-<config>.cmake` file for the build type, simpler than CMake's.
 
 Not there, and refused where asked for: other generators, `--preset`, `--workflow`, `--open`, `-L`, `-N`, the other
 `-E` commands. A toolchain file is included before the project's `CMakeLists.txt`

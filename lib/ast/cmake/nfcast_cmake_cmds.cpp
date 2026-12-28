@@ -1185,7 +1185,7 @@ void try_library(Impl& I, std::vector<std::string>& out, const std::string& l, i
   if (l.empty() || depth > 8 || l == "debug" || l == "optimized" || l == "general") return;
   if (Target* tg = I.find_target(l)) {
     if (!tg->alias_of.empty()) return try_library(I, out, tg->alias_of, depth + 1);
-    if (auto it = tg->props.find("IMPORTED_LOCATION"); it != tg->props.end()) out.push_back(sh_quote(it->second));
+    if (const std::string at = imported_location(*tg, ""); !at.empty()) out.push_back(sh_quote(at));
     for (const char* p : {"INTERFACE_LINK_OPTIONS", "INTERFACE_LINK_LIBRARIES"})
       if (auto it = tg->props.find(p); it != tg->props.end())
         for (const std::string& x : State::split_list(it->second)) try_library(I, out, x, depth + 1);
@@ -1465,10 +1465,37 @@ void b_cmake_language(Impl& I, Task& t, const Cmd& c, Args& a) {
 }
 
 // ---- policies and project ------------------------------------------------------------------------------------------
-// CMP0128 (how -std is chosen) follows the policy version, "<min>[...<max>]"; kept in a variable, so per directory.
+// A policy the policy version ("<min>[...<max>]") reaches is NEW; a later one is unset. The version is kept in a variable,
+// so per directory, and so is CMP0128 (how -std is chosen).
 void policy_version(Impl& I, Task& t, const std::string& v) {
   const std::size_t dots = v.find("...");
-  I.set_var(t, "__CMP0128", compare_versions(dots == std::string::npos ? v : v.substr(dots + 3), "3.22") >= 0 ? "NEW" : "OLD");
+  const std::string version = dots == std::string::npos ? v : v.substr(dots + 3);
+  I.set_var(t, "__nfcast_policy_version", version);
+  I.set_var(t, "__CMP0128", compare_versions(version, "3.22") >= 0 ? "NEW" : "OLD");
+}
+
+// The CMake version that introduced policy <number>, as `cmake --help-policy` says.
+const char* policy_introduced(int number) {
+  static const struct {
+    int first;
+    const char* version;
+  } table[] = {{0, "2.6"},    {12, "2.8"},   {24, "3.0"},   {51, "3.1"},   {55, "3.2"},   {57, "3.3"},   {64, "3.4"},   {66, "3.7"},
+               {67, "3.8"},   {68, "3.9"},   {70, "3.10"},  {72, "3.11"},  {73, "3.12"},  {76, "3.13"},  {82, "3.14"},  {89, "3.15"},
+               {95, "3.16"},  {98, "3.17"},  {103, "3.18"}, {109, "3.19"}, {115, "3.20"}, {121, "3.21"}, {127, "3.22"}, {129, "3.23"},
+               {130, "3.24"}, {140, "3.25"}, {143, "3.26"}, {144, "3.27"}, {152, "3.28"}};
+  const char* out = table[0].version;
+  for (const auto& row : table)
+    if (number >= row.first) out = row.version;
+  return out;
+}
+
+// cmake_policy(GET): what was SET, else CMAKE_POLICY_DEFAULT_<id>, else NEW if the policy version reaches it, else unset.
+std::string policy_value(Impl& I, Task& t, const std::string& id) {
+  if (auto it = I.policies.find(id); it != I.policies.end()) return it->second;
+  if (std::optional<std::string> d = I.var(t, "CMAKE_POLICY_DEFAULT_" + id); d && (*d == "NEW" || *d == "OLD")) return *d;
+  const std::string version = I.var(t, "__nfcast_policy_version").value_or("");
+  if (version.empty() || id.size() != 7) return "";
+  return compare_versions(version, policy_introduced(std::atoi(id.c_str() + 3))) >= 0 ? "NEW" : "";
 }
 
 void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -1494,9 +1521,19 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
     policy_version(I, t, a[1]);
   } else if (a[0] == "GET") {
     need(a, 3, "cmake_policy");
-    auto it = I.policies.find(a[1]);
-    I.set_var(t, a[2], it == I.policies.end() ? "NEW" : it->second);
-  } else if (a[0] != "PUSH" && a[0] != "POP" && a[0] != "VERSION" && a[0] != "GET_WARNING") {
+    I.set_var(t, a[2], policy_value(I, t, a[1]));
+  } else if (a[0] == "PUSH") {
+    I.policy_stack.push_back({I.policies, I.var(t, "__nfcast_policy_version"), I.var(t, "__CMP0128")});
+  } else if (a[0] == "POP") {
+    if (I.policy_stack.empty()) err("cmake_policy POP without matching PUSH");
+    const Impl::PolicyScope saved = I.policy_stack.back();  // restored as saved: recomputing would undo a SET
+    I.policy_stack.pop_back();
+    I.policies = saved.set;
+    for (const auto& [name, value] : {std::pair{"__nfcast_policy_version", &saved.version}, std::pair{"__CMP0128", &saved.cmp0128}}) {
+      if (*value) I.set_var(t, name, **value);
+      else I.unset_var(t, name);
+    }
+  } else if (a[0] != "VERSION" && a[0] != "GET_WARNING") {
     err("given unknown first argument \"" + a[0] + "\"");
   }
 }
@@ -2086,18 +2123,15 @@ void b_set_tests_properties(Impl& I, Task& t, const Cmd&, Args& a) {
 // source_group() only sorts files in IDE project trees.
 void b_source_group(Impl&, Task&, const Cmd&, Args&) {}
 
-// target_precompile_headers(): the headers are force-included, which is what the sources see with CMake's precompiled
-// header; no header is precompiled. REUSE_FROM takes the other target's headers.
+// target_precompile_headers(): the PRECOMPILE_HEADERS properties, which the generator turns into one header per target and
+// language. REUSE_FROM names the target whose precompiled header this one takes.
 void b_target_precompile_headers(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 3, "target_precompile_headers");
   Target* tg = I.find_target(a[0]);
   if (!tg) err("Cannot specify precompile headers for target \"" + a[0] + "\" which is not built by this project.");
   if (a[1] == "REUSE_FROM") {
-    Target* from = I.find_target(a[2]);
-    if (!from) err("REUSE_FROM target \"" + a[2] + "\" does not exist.");
-    std::string o = from->props["COMPILE_OPTIONS"];
-    for (const std::string& x : State::split_list(o))
-      if (x.compare(0, 8, "-include") == 0) tg->props["COMPILE_OPTIONS"] += (tg->props["COMPILE_OPTIONS"].empty() ? "" : ";") + x;
+    if (!I.find_target(a[2])) err("REUSE_FROM target \"" + a[2] + "\" does not exist.");
+    tg->props["PRECOMPILE_HEADERS_REUSE_FROM"] = a[2];
     return;
   }
   std::string scope;
@@ -2107,12 +2141,11 @@ void b_target_precompile_headers(Impl& I, Task& t, const Cmd&, Args& a) {
       continue;
     }
     if (scope.empty()) err("target_precompile_headers called with invalid arguments");
-    std::string h = a[k];
-    if (h.size() > 2 && (h.front() == '<' || h.front() == '"')) h = h.substr(1, h.size() - 2);
-    else if (h.compare(0, 2, "$<") != 0) h = I.abs_path(cur_source(I, t), h);
-    auto add = [&](const char* prop) { tg->props[prop] += (tg->props[prop].empty() ? "" : ";") + ("-include" + h); };
-    if (scope != "INTERFACE") add("COMPILE_OPTIONS");
-    if (scope != "PRIVATE") add("INTERFACE_COMPILE_OPTIONS");
+    std::string h = a[k];  // <name> and "name" stay as they are; a path is made absolute
+    if (!h.empty() && h.front() != '<' && h.front() != '"' && h.compare(0, 2, "$<") != 0) h = I.abs_path(cur_source(I, t), h);
+    auto add = [&](const char* prop) { tg->props[prop] += (tg->props[prop].empty() ? "" : ";") + h; };
+    if (scope != "INTERFACE") add("PRECOMPILE_HEADERS");
+    if (scope != "PRIVATE") add("INTERFACE_PRECOMPILE_HEADERS");
   }
 }
 
@@ -3734,7 +3767,7 @@ struct PackageSearch {
   std::string name;
   std::vector<std::string> names, configs, hints, paths, suffixes;
   bool config_only = false;  // an argument only config mode has
-  bool no_default = false, no_root = false, no_cmake = false, no_env = false, no_system_env = false, no_system = false;
+  bool no_default = false, no_root = false, no_cmake = false, no_env = false, no_system_env = false, no_system = false, no_registry = false;
 };
 
 std::string lower_of(std::string s) {
@@ -3867,6 +3900,24 @@ std::vector<Candidate> package_candidates(Impl& I, Task& t, const PackageSearch&
       }
       search({d.empty() ? "/" : d});
     }
+  // the user package registry: each file of ~/.cmake/packages/<Name> names a directory (export(PACKAGE) writes them)
+  const std::string use = I.var(t, "CMAKE_FIND_USE_PACKAGE_REGISTRY").value_or("");
+  const char* home = std::getenv("HOME");
+  if (!s.no_default && !s.no_registry && home && (use.empty() || is_true_value(use)) &&
+      !is_true_value(I.var(t, "CMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY").value_or(""))) {
+    std::vector<std::string> files, dirs;
+    std::error_code walk;
+    for (std::filesystem::directory_iterator it(std::string(home) + "/.cmake/packages/" + s.name, walk), end; !walk && it != end;
+         it.increment(walk))
+      files.push_back(it->path().string());
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) {
+      std::ifstream in(f);
+      std::string line;
+      if (std::getline(in, line) && !line.empty() && line[0] == '/') dirs.push_back(line);
+    }
+    search(dirs);
+  }
   if (!s.no_default && !s.no_system) {
     std::vector<std::string> system = list_of(I, t, "CMAKE_SYSTEM_PREFIX_PATH");
     if (system.empty()) system = {"/usr/local", "/usr", "/", "/opt"};
@@ -4037,6 +4088,7 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
       else if (s == "NO_CMAKE_ENVIRONMENT_PATH") search.no_env = true;
       else if (s == "NO_SYSTEM_ENVIRONMENT_PATH") search.no_system_env = true;
       else if (s == "NO_CMAKE_SYSTEM_PATH") search.no_system = true;
+      else if (s == "NO_CMAKE_PACKAGE_REGISTRY") search.no_registry = true;
     } else if (s == "GLOBAL" || s == "NO_POLICY_SCOPE" || s == "UNWIND_INCLUDE" || s == "BYPASS_PROVIDER") list = 0, into = nullptr;
     else if (into) into->push_back(s);
     else if (list == 1) comps.push_back(s);

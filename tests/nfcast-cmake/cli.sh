@@ -216,6 +216,51 @@ mkdir -p gx
 printf 'cmake_minimum_required(VERSION 3.20)\nproject(gx CXX)\nmessage("c=[${CMAKE_COMPILER_IS_GNUCC}]")\n' > gx/CMakeLists.txt
 is "no C compiler id without C" "$("$cm" -S gx -B gxb 2>&1 | grep '^c=')" "c=[]"
 
+# the package as CMake installs one sets only per-configuration locations; a second build type shares the prefix
+mkdir -p cfg/lib/cmake/q
+echo 'int q(void) { return 9; }' > cfg/q.c
+cc -c cfg/q.c -o cfg/q.o && ar rcs cfg/lib/libq.a cfg/q.o
+printf 'add_library(q::q STATIC IMPORTED)\nset_property(TARGET q::q APPEND PROPERTY IMPORTED_CONFIGURATIONS RELEASE)\nset_target_properties(q::q PROPERTIES IMPORTED_LOCATION_RELEASE "%s")\n' "$tmp/cfg/lib/libq.a" > cfg/lib/cmake/q/qConfig.cmake
+mkdir -p useq
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(useq C)\nfind_package(q REQUIRED)\nadd_executable(u u.c)\ntarget_link_libraries(u q::q)\n' > useq/CMakeLists.txt
+printf '#include <stdio.h>\nint q(void);\nint main(void) { printf("%%d\\n", q()); return 0; }\n' > useq/u.c
+for bt in "" Debug; do
+  "$cm" -S useq -B "uq$bt" -DCMAKE_PREFIX_PATH="$tmp/cfg" -DCMAKE_BUILD_TYPE=$bt > useq.log 2>&1
+  "$cm" --build "uq$bt" > /dev/null 2>&1
+  is "an imported location of another configuration ($bt)" "$("uq$bt/u")" "9"
+done
+for bt in Release Debug; do
+  { "$cm" -S pk -B "two$bt" -DCMAKE_BUILD_TYPE=$bt -DCMAKE_INSTALL_PREFIX="$tmp/two" && "$cm" --build "two$bt" && "$cm" --install "two$bt"; } > two.log 2>&1
+done
+is "one export file for each build type" "$(cd two/lib/cmake/pk && ls pkTargets-*.cmake | tr '\n' ' ')" "pkTargets-debug.cmake pkTargets-release.cmake "
+
+# policies: NEW up to the policy version, unset after it
+mkdir -p pol
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(pol NONE)\ncmake_policy(GET CMP0120 a)\ncmake_policy(GET CMP0148 b)\nmessage("p=[${a}][${b}]")\n' > pol/CMakeLists.txt
+printf 'cmake_minimum_required(VERSION 3.10)\nproject(std CXX)\ncmake_policy(SET CMP0128 NEW)\ncmake_policy(PUSH)\ncmake_policy(POP)\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_EXTENSIONS OFF)\nadd_library(s STATIC s.cpp)\n' > std.cmake
+mkdir -p std && mv std.cmake std/CMakeLists.txt && echo 'int s;' > std/s.cpp
+"$cm" -S std -B stdb -G Ninja > std.log 2>&1
+is "POP keeps a policy SET before PUSH" "$(grep -c -- '-std=c++17' stdb/build.ninja)" "1"
+is "cmake_policy(GET)" "$("$cm" -S pol -B polb 2>&1 | grep '^p=')" "p=[NEW][]"
+
+# the user package registry
+mkdir -p home/.cmake/packages/r reg usr
+echo "$tmp/reg" > home/.cmake/packages/r/x
+echo 'set(r_HERE yes)' > reg/rConfig.cmake
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(u NONE)\nfind_package(r QUIET)\nmessage("r=${r_FOUND} ${r_HERE}")\n' > usr/CMakeLists.txt
+is "the package registry" "$(HOME="$tmp/home" "$cm" -S usr -B usrb 2>&1 | grep '^r=')" "r=1 yes"
+
+# precompiled headers: built once, and read by the sources in place of the header
+mkdir -p pch
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(pch C CXX)\nadd_library(p STATIC a.cpp b.c)\ntarget_precompile_headers(p PRIVATE <cstddef> own.h "$<$<COMPILE_LANGUAGE:CXX>:<vector$<ANGLE-R>>")\nadd_library(r STATIC a.cpp)\ntarget_precompile_headers(r REUSE_FROM p)\n' > pch/CMakeLists.txt
+sed -i 's/PRIVATE <cstddef> own.h/PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:<cstddef$<ANGLE-R>>" own.h/' pch/CMakeLists.txt
+echo 'typedef int own_t;' > pch/own.h
+echo 'std::vector<std::size_t> v; own_t o;' > pch/a.cpp
+echo 'own_t c;' > pch/b.c
+"$cm" -S pch -B pchb -G Ninja -DCMAKE_CXX_FLAGS=-H -DCMAKE_C_FLAGS=-H > pch.log 2>&1
+"$cm" --build pchb > pchbuild.log 2>&1; rc=$?
+is "precompiled headers build and are used" "$rc $(grep -c '^! .*cmake_pch\.h.*gch' pchbuild.log)" "0 3"
+
 # what is not supported is refused
 "$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1
 [ "${CMAKE:-}" = cmake ] || is "another generator is refused" "$? $(ls other 2>/dev/null)" "1 "
