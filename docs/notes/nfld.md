@@ -229,12 +229,14 @@ The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrb
 
 | | plain | zlib |
 |---|---|---|
-| nfld (native) | 0.13 s, 64.1 MB | 0.92 s, 25.3 MB |
-| mold 3.1 | 0.08 s, 63.5 MB | 0.13 s, 28.8 MB |
+| nfld (native) | 0.14 s, 64.1 MB | 0.88 s, 25.3 MB |
+| mold 3.1 | 0.07 s, 63.5 MB | 0.13 s, 28.8 MB |
 | GNU ld | 0.41 s | 2.3 s, 21.8 MB |
 
-Nearly all of that time is the compressor's own loops. Their arithmetic is compiled with Float checks, because the type facts
-do not know that `String#getbyte` gives an Integer or nil; teaching them that would be the next thing to try.
+Nearly all of that time is the compressor's own loops (`shard`, `block` and the Adler-32), whose arithmetic is compiled with
+checks of the types: the facts know neither what an Array's items nor what bit operations give, and return types of builtins
+such as `String#getbyte` alone did not make it measurably faster. What did: a hash whose product stays a small Integer, the
+block's bits written 32 at a time with one `pack`, and the 4-byte word rolled from the position before.
 
 ## Speed
 
