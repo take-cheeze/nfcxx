@@ -46,9 +46,12 @@ COMMANDS = [
     "-i sd.mkv -vf phase=t,hflip -c:v ffv1 OUT.mkv", "-i sd.mkv -vf kerndeint -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif=parity=bff -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf trim=start_frame=5:end_frame=17 -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf trim=start_frame=7,hflip -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf reverse -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf trim=start_frame=3,reverse,trim=start_frame=2:end_frame=12 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tpad=start=4:stop=6:start_mode=clone:stop_mode=clone -c:v ffv1 OUT.mkv",
-    "-i sd.mkv -vf loop=loop=3:size=5:start=4,tmix -c:v ffv1 OUT.mkv", "-i sd.mkv -vf random=frames=8:seed=3 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tpad=stop=3:stop_mode=clone,trim=start_frame=20,yadif -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf loop=loop=3:size=5:start=4,tmix -c:v ffv1 OUT.mkv", "-i sd.mkv -vf random=frames=8:seed=3 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tpad=stop=3:stop_mode=clone,trim=start_frame=20,yadif -c:v ffv1 OUT.mkv"
+    ,"-i hd.mp4 -vf fade=t=in:st=0:d=0.5 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fade=t=out:st=0.33:d=0.4 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf fade=in:st=0.1:d=0.5,fade=out:st=0.7:d=0.2 -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -vf fade=in:5:10,fade=out:20:8 -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf fade=in:s=3:d=0.5 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fade=in:st=0.37:n=7 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf trim=start_frame=4,fade=in:0:5 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fade=in:0:5,tmix -c:v ffv1 OUT.mkv",
 ]
-REFUSED = ["-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i hd.mp4 -vf fps=10 OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
+REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i hd.mp4 -vf fps=10 OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
 
 
 def ff(*args):

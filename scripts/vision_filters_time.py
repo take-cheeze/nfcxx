@@ -185,6 +185,27 @@ def _amplify(g, planes, a):
     return [g.above(a["threshold"], size, r, planes[len(planes) // 2])]
 
 
+def _fade(g, planes, a):
+    """A plane, and the number of its frame as four bytes, the least first. In the frames before number `first` the factor is 0, from
+    number `done` on 65535, and between them (n * step - base) * per / over rounded down; turn: the other way around. A pixel p becomes
+    (p - colour) * factor / 65536 and the colour, with `half` to round, unless the factor is 65535."""
+    v, number = planes
+    n = None
+    for i in range(4):
+        byte = g.mul(g.long(g.pick(number, 3, [i])), 1 << 8 * i)
+        n = byte if n is None else g.add(n, byte)
+    n = g.clamp(n, 0, a["done"])
+    f = g.clamp(g.div(g.mul(g.add(g.mul(n, a["step"]), -a["base"]), a["per"]), a["over"]), 0, 65535)
+    f = g.where("Greater", n, a["done"] - 1, 65535, g.where("Greater", n, a["first"] - 1, f, 0))
+    f = g.short(f)
+    if a["turn"]:
+        f = g.add(g.mul(f, -1), 65535)
+    f = g.pick(g.pick(f, 2, [0] * v.h), 3, [0] * v.w)
+    c = a["colour"]
+    made = g.clamp(g.shr(g.add(g.mul(g.add(v, -c), f), c * 65536 + a["half"]), 16))
+    return [g.where("Equal", f, 65535, v, made)]
+
+
 def _atadenoise(g, planes, a):
     """The frames around the one in the middle, in the order of time. It is averaged with those before and after it, up to the first
     that differs by more than thresholds[0], or with which the differences sum to more than thresholds[1]."""
@@ -353,6 +374,7 @@ WRITTEN = {
     "bwdif": ((*_ROWS, "intra"), _bwdif),
     "w3fdif": (("made", "complex"), _w3fdif),
     "kerndeint": (("made", "threshold", "two_way", "all", "alone", "range", "color"), _kerndeint),
+    "fade": (("first", "done", "step", "base", "per", "over", "turn", "colour", "half"), _fade),
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
     "atadenoise": (("thresholds", "serial"), _atadenoise),
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),

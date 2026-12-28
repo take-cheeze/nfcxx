@@ -3,6 +3,7 @@
 FILTERS is as in scripts/vision_ffmpeg_filters.py. Such a filter asks its frame for those of other times (Frame.times), and answers
 the frame that it makes, or Results if one run makes several. The arithmetic is that of scripts/vision_filters_time.py.
 """
+import fractions
 import math
 import re
 
@@ -12,6 +13,8 @@ import vision_ffmpeg_filters as base
 from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
 from vision_ffmpeg_text import Expression, switch
 
+_STUDIO = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")  # black is 16 in these, 0 in the others, yuva too
+_FADED = (*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p")
 _TOP = {"top": 0, "t": 0, "0": 0, "bottom": 1, "b": 1, "1": 1}
 _MARK = ("tff", "bff")
 
@@ -86,6 +89,72 @@ def _dedot(f, o):
             fs[0].on([p], name, others=fs[1:], **a)
             out.names[p] = fs[0].names[p]
     return out
+
+
+# --- by the number of the frame
+
+def _fade(f, o):
+    kind = _choice(o, "type", "in", {"in": 0, "0": 0, "out": 1, "1": 1})
+    start = _int(o, "start_frame", 0, 0, 2 ** 31 - 1)
+    frames = _int(o, "nb_frames", 25, 1, 2 ** 31 - 1)
+    alpha = int(switch(o.get("alpha", "0")))
+    rgba = colour(o.get("color", "black"))
+    black = tuple(rgba) == (0, 0, 0, 255)
+    at, length = (_microseconds(o.get(k, "0")) for k in ("start_time", "duration"))
+    if alpha and "a" not in f.comps:
+        raise ValueError(f"the alpha of {f.fmt}: it would convert")
+    if f.fmt == "gray" or "x" in f.comps or (not black and "r" not in f.comps) or (alpha and not black and f.fmt.startswith("yuva")) or (f.fmt == "gbrap" and not black and not alpha):
+        raise ValueError(f"it would convert {f.fmt}")
+    if "r" not in f.comps and f.full:
+        raise ValueError("frames of the full range: it depends on how they are named")
+    step, per_second = 1, None
+    if at or length:
+        if not f.timing or f.view:
+            raise ValueError("by the time: the times of the frames are not known here")
+        step, per_second = f.timing
+        at, length = (int(v * per_second / 1000000 + fractions.Fraction(1, 2)) for v in (at, length))  # to the nearest, halves up
+        if not length and _microseconds(o.get("duration", "0")):
+            raise ValueError("a duration of no tick")
+    # vf_fade.c: nothing before the frame `start` and the time `at`, from then on the factor grows; a start that is not given is
+    # that of the other kind at the first frame of the fade
+    first = max(start, -(-at // step))
+    base, per_frame = (start or (first if at else 0), (1 << 16) // frames) if not length else (at or (first * step if start else 0), 65535)
+    if length:
+        done = (base + length) // step + 1
+        mul, over = step, length
+    else:
+        done = base + frames + 1
+        mul, over = 1, 1
+    done = max(done, first)
+    if done > 2 ** 30 or done * mul * per_frame >= 2 ** 62:
+        raise ValueError(f"a fade that ends at the frame {done}")
+    number = f.number()
+    n = f.size(0)
+    f.flush()
+    studio = f.fmt in _STUDIO
+    rgb, packed = "r" in f.comps, "r" in f.comps and f.fmt not in ("gbrp", "gbrap")
+    for p, c in enumerate(f.comps):
+        # the alpha alone; the colours alone; or everything but the alpha, which the packed formats have among the others
+        if not (c == "a" if alpha else c != "a" if rgb and not black else c != "a" or packed):
+            continue
+        if rgb and not black and not alpha:
+            value, half = rgba["rgba".index(c)], 1 << 15
+        elif c in "uv":
+            value, half = 128, 8421367 - 128 * 65536
+        else:
+            value, half = 16 if studio and not alpha else 0, 1 << 15
+        out = f._name()
+        f._node("fade", [f.names[p], number], [out], first=first, done=done, step=mul, base=base, per=per_frame, over=over, turn=kind, colour=value, half=half)
+        f.names[p] = out
+    return f
+
+
+def _microseconds(text):
+    """A duration as ffmpeg writes one, of seconds only: [-]S[.m]."""
+    if not re.fullmatch(r"\d+(\.\d*)?", text):
+        raise ValueError(f"the duration {text}: only seconds")
+    whole, _, part = text.partition(".")
+    return int(whole or 0) * 1000000 + int((part + "000000")[:6])
 
 
 # --- interlaced video
@@ -506,6 +575,7 @@ FILTERS = {
     "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
     "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
     "framestep": (ALL, ["step"], one(_framestep)),
+    "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
     "untile": (ALL, ["layout"], one(_untile)),

@@ -63,6 +63,7 @@ RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
 PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
+NUMBER = "n"  # the model's input that has the number of a frame
 STOCK = ("ffmpeg", False, False, False, False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
@@ -81,6 +82,7 @@ class Frame:
         self.window, self.around, self.several, self.view = Window(), False, False, ()
         self.timed = False  # made by a filter over time
         self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
+        self.timing = None  # (ticks of the time base per frame, ticks per second), if the times of the frames are known
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
         self.names = _names("x", len(self.sub))
@@ -152,7 +154,24 @@ class Frame:
         The filters before work on a frame by itself, so it does not matter that they come first."""
         if self.timed or self.several:
             raise ValueError("behind another filter over time")
+        if self.numbered():
+            raise ValueError("behind a filter that counts the frames")
         self.view = (*self.view, ":".join(map(str, op)))
+
+    def number(self):
+        """The name of an input that has the number of the frame among those of the video, as four bytes, the least first."""
+        if self.timed or self.several:
+            raise ValueError("behind another filter over time")
+        return NUMBER
+
+    def numbered(self):
+        """Whether the planes are made of the number of their frame."""
+        self.flush()
+        need = set(self.names)
+        for n in reversed(self.nodes):
+            if need & set(n.output):
+                need |= set(n.input)
+        return any(i.partition("@")[0] == NUMBER for i in need)
 
     def interlaced(self):
         """The field that comes first if the frame is marked as interlaced, else None."""
@@ -518,7 +537,7 @@ def _wanted(steps, link, now):
     return out.pop()
 
 
-def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=()):
+def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None, field=None, edge=(), timing=None):
     """A filter graph's text -> the Frame it answers, or if it makes several of one, a list of them, for frames of w x h in the pixel format fmt.
     after: more filters [(name, arguments)]; flags: -sws_flags; full, matrix, field: how the frames are marked;
     edge: whether it is for the first or the last group of results, see Frame."""
@@ -531,7 +550,7 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
         if fmt is None and name in ("format", "noformat") and sum(None in s[2] for s in steps) == 1:
             fmt = _format(name, args, None)
         if None in ins and None not in frames:
-            frames[None] = Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+            frames[None] = Results([_frame(fmt, w, h, full, matrix, like, field, edge, timing=timing)])
         if name not in KNOWN:
             raise ValueError(f"the filter {name} is not supported (there are {', '.join(sorted(KNOWN))})")
         got = [Results(f.fork() for f in frames[None]) if k is None else frames.pop(k) for k in ins]
@@ -546,7 +565,7 @@ def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full
             frames[outs[0]] = made[0]
         else:
             frames.update((o, Results(m[j] for m in made)) for j, o in enumerate(outs))
-    got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge)])
+    got = frames[end] if steps else Results([_frame(fmt, w, h, full, matrix, like, field, edge, timing=timing)])
     return got if len(got) > 1 else got[0]
 
 
@@ -576,14 +595,16 @@ def _one(name, args, mine, steps, outs, like, flags):
     return f if isinstance(f, list) else [f]
 
 
-def _frame(fmt, w, h, *marks):
+def _frame(fmt, w, h, *marks, timing=None):
     if fmt is None:
         raise ValueError("the pixel format of the frames is not known: begin the filters with format=..., or give -pix_fmt before -i")
     if fmt not in FORMATS:
         raise ValueError(f"the pixel format {fmt} is not supported (there are {', '.join(FORMATS)})")
     if not w:
         raise ValueError("the size of the frames is not known: give --size WxH, or -s before -i")
-    return Frame(fmt, w, h, *marks)
+    frame = Frame(fmt, w, h, *marks)
+    frame.timing = timing
+    return frame
 
 
 # --- The command line.
@@ -699,7 +720,8 @@ def frame_model(frames, custom=False):
             live.append(n)
             need |= set(n.input)
     nodes = live[::-1]
-    times = sorted({int(n.partition("@")[2] or 0) for n in need - made}) or [0]
+    counted = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] == NUMBER})
+    times = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] != NUMBER}) or [0]
     for name, out in zip(names, outs):
         if name in made and name not in new:
             new[name] = out
@@ -718,14 +740,15 @@ def frame_model(frames, custom=False):
         nodes += [n for k in range(len(frames)) for n in (
             helper.make_node("Concat", outs[c * k:c * k + c], [_later("y_planes", k)], axis=1),
             helper.make_node("Transpose", [_later("y_planes", k)], [_later("y", k)], perm=[0, 2, 3, 1]))]
-    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times), ends(frame, "y", range(len(frames))))
+    numbers = [vision_onnx.image(_later(NUMBER, k), (1, 4)) for k in counted]
+    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times) + numbers, ends(frame, "y", range(len(frames))))
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     model = (vision_onnx.define if custom else vision_onnx.lower)(model)
     # For who runs it on frames that say what they are (tools/vision-gst). The matrix is that of ISO/IEC 23091-2, or -1 like the range
     matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
     full = -1 if frame.full is None else int(frame.full)
     props = {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"}
-    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view:
+    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view or counted:
         w = frame.window
         after = ",".join(str(f.window.after) for f in frames)
         props["window"] = f"frames={','.join(map(str, times))} first={w.first} step={w.step} after={after} late={w.late} full={int(w.full)} least={w.least} end={w.end}"
@@ -733,6 +756,8 @@ def frame_model(frames, custom=False):
             props["window"] += f" edges={','.join(sorted(frame.edges))}"
         if frame.view:
             props["window"] += f" view={';'.join(frame.view)}"
+        if counted:
+            props["window"] += f" numbered={','.join(map(str, counted))}"
     helper.set_model_props(model, props)
     return model
 
@@ -745,7 +770,7 @@ def window(model):
     """The property `window` of a model as {name: numbers}; edges: names."""
     text = next((p.value for p in model.metadata_props if p.key == "window"), "frames=0 first=0 step=1 after=0 late=0 full=0 least=1 end=1")
     words = {"edges": lambda v: v.split(","), "view": lambda v: v.split(";")}
-    return {"edges": [], "view": []} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
+    return {"edges": [], "view": [], "numbered": []} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
 
 
 def _lfg(seed, n, size):
@@ -872,6 +897,11 @@ def keeps(ops, i):
     return i  # a frame that select keeps does not come before its number there
 
 
+class Numbers(list):
+    """The frames of the video that a run takes; counted: the further inputs of the model, which say their numbers."""
+    counted = ()
+
+
 def groups(model, have):
     """How a model runs over a video, for each run: (the numbers of its input frames, how many of its results there are, its edges
     among those that the property names). have: the number of frames, or a function of i that says how many of the first i + 1
@@ -896,7 +926,11 @@ def groups(model, have):
             return
         at = [(max(t + k, 0), have(max(t + k, 0))) for k in w["frames"]]
         edges = [e for e in w["edges"] if (t == first if e == "first" else have(t + step + w["after"][0]) <= t + step + w["after"][0])]
-        yield [source(i if i < n else n - end) for i, n in at], count, edges
+        numbers = Numbers(source(i if i < n else n - end) for i, n in at)
+        if w["numbered"]:
+            counted = [(max(t + k, 0), have(max(t + k, 0))) for k in w["numbered"]]
+            numbers.counted = [np.frombuffer(int(i if i < n else n - end).to_bytes(4, "little"), np.uint8).reshape(1, 4) for i, n in counted]
+        yield numbers, count, edges
         t += step
 
 
