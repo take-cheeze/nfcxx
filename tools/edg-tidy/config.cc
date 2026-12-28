@@ -130,7 +130,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"google-readability-todo", 1, false, nullptr},
       {"misc-uniqueptr-reset-release", 1, false, nullptr},
       {"misc-new-delete-overloads", 1, false, nullptr},
-      {"misc-use-anonymous-namespace", 1, false, nullptr},
+      {"misc-use-anonymous-namespace", 2, false, nullptr},
       {"readability-function-size", 1, false, nullptr},
       {"readability-redundant-casting", 1, false, nullptr},
       {"readability-redundant-preprocessor", 1, false, nullptr},

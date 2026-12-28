@@ -2,7 +2,104 @@
 #include "ext.h"
 #include "tier1_checks.h"
 
+#include <cctype>
+
 namespace edgtidy {
+
+std::unordered_map<std::string, MacroShape> macro_shapes(const std::string &text) {
+  std::unordered_map<std::string, MacroShape> out;
+  std::unordered_map<std::string, std::vector<std::string>> mentions;
+  auto word_char = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+  for (size_t line = 0; line < text.size();) {
+    size_t end = text.find('\n', line);
+    std::string l = text.substr(line, end == std::string::npos ? end : end - line);
+    while (end != std::string::npos && !l.empty() && (l.back() == '\\' || (l.back() == '\r'))) {
+      l.pop_back();
+      line = end + 1;
+      end = text.find('\n', line);
+      l += ' ' + text.substr(line, end == std::string::npos ? end : end - line);
+    }
+    line = end == std::string::npos ? text.size() : end + 1;
+    size_t i = l.find_first_not_of(" \t");
+    if (i == std::string::npos || l[i] != '#') continue;
+    i = l.find_first_not_of(" \t", i + 1);
+    if (i == std::string::npos || l.compare(i, 6, "define") != 0) continue;
+    i = l.find_first_not_of(" \t", i + 6);
+    if (i == std::string::npos) continue;
+    /* The tokens of the rest, comments and literals dropped. */
+    std::vector<std::string> t;
+    bool function_like = false;
+    while (i < l.size()) {
+      const char c = l[i];
+      if (std::isspace((unsigned char)c)) {
+        ++i;
+      } else if (l.compare(i, 2, "//") == 0) {
+        break;
+      } else if (l.compare(i, 2, "/*") == 0) {
+        const size_t c_end = l.find("*/", i + 2);
+        i = c_end == std::string::npos ? l.size() : c_end + 2;
+      } else if (c == '"' || c == '\'') {
+        for (++i; i < l.size() && l[i] != c; ++i) {
+          if (l[i] == '\\') ++i;
+        }
+        ++i;
+        t.push_back("\"");
+      } else if (word_char(c)) {
+        const size_t s = i;
+        while (i < l.size() && word_char(l[i])) ++i;
+        t.push_back(l.substr(s, i - s));
+        if (t.size() == 1) function_like = i < l.size() && l[i] == '(';
+      } else {
+        t.push_back(std::string(1, c));
+        ++i;
+      }
+    }
+    if (t.empty()) continue;
+    const std::string name = t[0];
+    size_t body = 1;
+    std::vector<std::string> params;
+    if (function_like) {
+      for (body = 2; body < t.size() && t[body] != ")"; ++body) {
+        if (t[body] != ",") params.push_back(t[body]);
+      }
+      ++body;
+    }
+    MacroShape m;
+    for (size_t j = body; j < t.size(); ++j) {
+      m.do_loop |= t[j] == "do";
+      m.loop |= t[j] == "do" || t[j] == "for" || t[j] == "while";
+      mentions[name].push_back(t[j]);
+      if (t[j] == "!" && j + 3 < t.size() && t[j + 1] == "(") {
+        const bool wrapped = t[j + 2] == "(" && j + 5 < t.size() && t[j + 4] == ")" && t[j + 5] == ")";
+        const std::string &x = t[wrapped ? j + 3 : j + 2];
+        if (!wrapped && t[j + 3] != ")") continue;
+        for (size_t p = 0; p < params.size(); ++p) {
+          if (params[p] == x) m.negated = (int)p;
+        }
+      }
+    }
+    out[name] = m;
+  }
+  /* A macro that uses a looping one loops too. */
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto &entry : out) {
+      for (const std::string &w : mentions[entry.first]) {
+        const auto used = out.find(w);
+        if (used == out.end()) continue;
+        MacroShape &m = entry.second;
+        const MacroShape &u = used->second;
+        if ((u.do_loop && !m.do_loop) || (u.loop && !m.loop)) {
+          m.do_loop |= u.do_loop;
+          m.loop |= u.loop;
+          changed = true;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 namespace {
 
 bool one_of(const std::string &s, std::initializer_list<const char *> list) {
@@ -197,6 +294,42 @@ bool negatable(const std::vector<Tok> &toks, size_t from, size_t to, bool top) {
   return false;
 }
 
+/* Loops and `!(x)` that come out of the file's own macros, reported where the
+   macro is used. */
+void macro_uses(const TokenPass &pass) {
+  const bool do_do = pass.filter.is_enabled("cppcoreguidelines-avoid-do-while");
+  const bool do_not = pass.filter.is_enabled("readability-simplify-boolean-expr");
+  if (!do_do && !do_not) return;
+  const std::vector<Tok> &toks = pass.toks;
+  const auto macros = macro_shapes(pass.buf.text);
+  if (macros.empty()) return;
+  for (size_t i = 0; i < toks.size(); ++i) {
+    const auto m = macros.find(toks[i].text);
+    if (m == macros.end()) continue;
+    if (do_do && m->second.do_loop) pass.report(toks[i], "cppcoreguidelines-avoid-do-while", "avoid do-while loops");
+    if (!do_not || m->second.negated < 0 || i + 1 >= toks.size() || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const size_t close = find_matching(toks, i + 1);
+    if (close == std::string::npos) continue;
+    int param = 0, depth = 0;
+    size_t from = i + 2;
+    for (size_t j = i + 2; j <= close; ++j) {
+      const int k = toks[j].kind;
+      if (j == close || (depth == 0 && k == EDG_TOK_COMMA)) {
+        if (param++ == m->second.negated) {
+          if (negatable(toks, from, j, true)) {
+            pass.report(toks[i], "readability-simplify-boolean-expr",
+                        "boolean expression can be simplified by DeMorgan's theorem");
+          }
+          break;
+        }
+        from = j + 1;
+      }
+      if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++depth;
+      if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) --depth;
+    }
+  }
+}
+
 void de_morgan(const TokenPass &pass) {
   if (!pass.filter.is_enabled("readability-simplify-boolean-expr")) return;
   const std::vector<Tok> &toks = pass.toks;
@@ -350,6 +483,7 @@ void branch_chain(const TokenPass &pass) {
 void misses(const TokenPass &pass) {
   c_arrays(pass);
   de_morgan(pass);
+  macro_uses(pass);
   isolate_declaration(pass);
   branch_chain(pass);
 }

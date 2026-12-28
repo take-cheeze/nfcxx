@@ -492,8 +492,14 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
   std::unordered_set<size_t> do_tails; /* the `while` closing a do */
   struct Loop { size_t at, end; };
   std::vector<Loop> loops;
+  const auto macros = macro_shapes(pass.buf.text);
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
+    const auto m = macros.find(w);
+    if (m != macros.end() && m->second.loop) { /* a use of a macro that loops */
+      loops.push_back({i, i});
+      continue;
+    }
     if (w != "for" && w != "while" && w != "do") continue;
     if (w == "while" && do_tails.count(i)) continue;
     const size_t end = find_statement_end(k, i);

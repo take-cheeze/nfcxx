@@ -571,8 +571,58 @@ static void core_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 }
 
+/* ---- misc-use-anonymous-namespace ---- */
+
+static a_boolean core_in_anonymous_namespace(a_scope_ptr s) {
+  while (s != NULL && s->kind == sck_namespace) {
+    a_namespace_ptr n = s->variant.assoc_namespace;
+    if (n == NULL || n->source_corresp.name == NULL) return TRUE;
+    s = n->source_corresp.parent_scope;
+  }
+  return FALSE;
+}
+
+static void core_report_static(a_source_correspondence *sc, const char *what, const std::string &name) {
+  a_line_number line = 0;
+  if (sc->is_class_member || !tidy_in_primary(&sc->decl_position, &line)) return;
+  a_const_char *file = NULL, *full = NULL;
+  a_boolean at_end = FALSE;
+  conv_seq_to_file_and_line(sc->decl_position.seq, &file, &full, &line, &at_end);
+  if (file != NULL) {
+    const char *dot = strrchr(file, '.');
+    if (dot != NULL && dot[1] == 'h') return;
+  }
+  const std::string msg = what + std::string(" '") + name + "' declared 'static', move to anonymous namespace instead";
+  tidy_report(&sc->decl_position, "misc-use-anonymous-namespace", msg.c_str());
+}
+
+/* The token pass sees function definitions; this sees variables too. */
+static void core_statics(a_scope_ptr s) {
+  if (core_in_anonymous_namespace(s)) return;
+  for (a_variable_ptr v = s->variables; v != NULL; v = v->next) {
+    if (v->compiler_generated || v->storage_class != sc_static || v->type == NULL) continue;
+    const char *n = tidy_name(&v->source_corresp);
+    if (n == NULL) continue;
+    a_type_ptr t = v->type;
+    while (skip_typerefs(t)->kind == tk_array) t = skip_typerefs(t)->variant.array.element_type;
+    if ((f_get_type_qualifiers(t, C_dialect != C_dialect_cplusplus) & TQ_CONST) != 0) continue;
+    core_report_static(&v->source_corresp, "variable", n);
+  }
+  for (a_routine_ptr r = s->routines; r != NULL; r = r->next) {
+    if (r->compiler_generated || r->storage_class != sc_static) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    if (r->special_kind == sfk_operator) {
+      core_report_static(&r->source_corresp, "function",
+                         std::string("operator") + opname_names[(int)r->variant.opname_kind]);
+    } else if (r->special_kind == sfk_none && n != NULL) {
+      core_report_static(&r->source_corresp, "function", n);
+    }
+  }
+}
+
 static void core_scope(a_scope_ptr s) {
   if (s->kind != sck_file && s->kind != sck_namespace) return;
+  core_statics(s);
   for (a_variable_ptr v = s->variables; v != NULL; v = v->next) core_check_variable(v);
   core_global_initializers(s);
 }
