@@ -25,6 +25,12 @@ int add(int, int);
 int main(void) { printf("%d\n", add(1, 1)); return 0; }
 EOF2
 
+# Every parameter is stored into its slot, however many: the IR writer kept the first 256 and passed 0 for the others
+{ printf '#include <stdio.h>\n__attribute__((noinline)) long f('; printf 'int v%d,' $(seq 0 298); printf 'int v299){long h=0;'
+  printf 'h=h*31+v%d;' $(seq 0 299); printf 'return h;}\nvolatile int k=3;\nint main(void){int s=k;long h=0;'
+  printf 'h=h*31+s*%d;' $(seq 1 300); printf 'printf("%%d\\n",f('; printf 's*%d,' $(seq 1 299); printf 's*300)!=h);return 0;}\n'; } > "$tmp/manyp.c"
+check "300 parameters all arrive" bash -c 'NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error "$1" -O2 "$2.c" -o "$2" && [ "$("$2")" = 0 ]' _ "$nfcc" "$tmp/manyp"
+
 check "-c -I -D" pb -c -O2 -g -Wall -fPIC -I"$tmp/inc" -DEXTRA=10 "$tmp/a.c" -o "$tmp/a.o"
 [ -f "$tmp/a.o" ] && ok "object written" || bad "object written" missing
 check "link .o and .c, run" pb "$tmp/a.o" "$tmp/main.c" -lm -o "$tmp/prog"
