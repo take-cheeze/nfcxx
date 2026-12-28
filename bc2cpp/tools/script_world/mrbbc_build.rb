@@ -92,7 +92,7 @@ module ScriptWorldMrbbcBuild
   # CLOSED_NATIVE: the file of the core constants the program reads once at its start, or nil.
   # Aborts (SystemExit) when the lowering fails or refuses the program.
   def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
-                    closed_native: nil, module_natives: nil)
+                    closed_native: nil, module_natives: nil, type_flow_in: nil)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
@@ -101,6 +101,7 @@ module ScriptWorldMrbbcBuild
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     env['BC2CPP_MRBBC_MODULE_NATIVES'] = module_natives if module_natives
+    env['BC2CPP_MRBBC_TYPE_FLOW_IN'] = type_flow_in if type_flow_in
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     sources = [JSON_PRELUDE, *sources] if json?(sources)
@@ -145,7 +146,7 @@ module ScriptWorldMrbbcBuild
 
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
                  ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil,
-                 module_natives: nil)
+                 module_natives: nil, type_flow_in: nil)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -166,7 +167,7 @@ module ScriptWorldMrbbcBuild
       ir = File.join(dir, 'program.ir')
       File.binwrite(ir, lowered ? File.binread(lowered) :
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
-                                   closed_native: closed_native, module_natives: module_natives))
+                                   closed_native: closed_native, module_natives: module_natives, type_flow_in: type_flow_in))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       native = emitter

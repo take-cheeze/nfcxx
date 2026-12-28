@@ -115,6 +115,11 @@ for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lb
   same_bytes $args
 done
 
+# the native build has mrbbc's type flow (tests/nfld/typeflow.rb; the lowering needs the gems of the Gemfile)
+if [ -n "$native" ] && (cd "$repo" && ruby -e 'require "bundler/setup"' > /dev/null 2>&1); then
+  if (cd "$repo" && bundle exec ruby tests/nfld/typeflow.rb); then ok; else bad "type flow of the native build"; fi
+fi
+
 if [ -n "$native" ]; then # (what depends on the backend, but is in no comparison: the machine without -m, and a random build ID)
   echo 'void _start(void) { for (;;) {} }' > alone.c; gcc -c alone.c
   ruby "$repo/scripts/nfld.rb" -o ruby.out alone.o; "$repo/build/mrbbc-scripts/nfld" -o out alone.o

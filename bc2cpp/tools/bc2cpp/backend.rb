@@ -147,6 +147,7 @@ module Bc2cppBackend
       lower_args << "--module-natives=#{table}"
       File.foreach(table) { |line| lower_args << "--native-method=#{line.split[1]}" unless line.start_with?('#') || line.strip.empty? }
     end
+    lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
@@ -155,6 +156,27 @@ module Bc2cppBackend
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty? || rt_cflags.include?('MRBBC_GC_MMTK=1')
     lower_and_emit(lower, lower_args + [bytecode], emit)
+  end
+
+  # BC2CPP_MRBBC_TYPE_FLOW_IN=SCOPE: type flow for the classes under SCOPE (the lowerer's --type-flow-in). Natives turn it off
+  # unless the lowerer is told all that they spell, which only a module-natives TABLE's contract gives: its C functions call
+  # no method and touch no instance variable, so they spell their own names and modules alone. With any other native
+  # (NATIVES) nothing is told, and the flow stays off.
+  def type_flow_args(scope, table, natives)
+    return [] if scope.empty?
+
+    args = ["--type-flow-in=#{scope}"]
+    return args if table.empty? || !natives.empty?
+
+    rows = File.readlines(table).map(&:split).reject { |row| row.empty? || row[0].start_with?('#') }
+    dir = ENV.fetch('OUT_DIR')
+    FileUtils.mkdir_p(dir)
+    { 'native-names' => rows.map { |row| row[1] }, 'native-owners' => rows.map { |row| row[0] } }.each do |option, words|
+      path = File.join(dir, "#{option}.txt")
+      File.write(path, words.uniq.map { |word| "#{word}\n" }.join)
+      args << "--#{option}=#{path}"
+    end
+    args
   end
 
   def compile_ruby(sources)

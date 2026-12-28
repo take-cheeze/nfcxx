@@ -41,13 +41,15 @@ module NfcxxMrbbc
   # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them;
   # map_reads: true, a large file read whole is mapped into memory (for a helper whose inputs do not change while it runs).
   # natives: NAME, the module functions that C does: NAME.c, linked in, and NAME.natives, its --module-natives table.
+  # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
+  # functions must only read their arguments and write their result: they call no method and touch no instance variable.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow
 
     def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false,
-                   map_reads: false, natives: nil)
+                   map_reads: false, natives: nil, type_flow: nil)
       @name = name
       @var = var
       @build = build
@@ -60,6 +62,7 @@ module NfcxxMrbbc
       @small_values = small_values
       @map_reads = map_reads
       @natives = natives
+      @type_flow = type_flow
     end
   end
 
@@ -192,7 +195,7 @@ module NfcxxMrbbc
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
     Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true,
-               natives: "scripts/nfld-codec"),
+               natives: "scripts/nfld-codec", type_flow: "Nfld"),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

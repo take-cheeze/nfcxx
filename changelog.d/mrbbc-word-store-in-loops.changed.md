@@ -1,0 +1,1 @@
+- mrbbc: `s.bytesplice(at, 4, [v].pack("V"))` is one store also in a method that holds Floats unboxed, such as in a loop.
