@@ -11,7 +11,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 fail=0
 tests=(saxpy views array_atomics tiles textures refs math sampler host_api)
-nfcxx_tests=(restrict members)
+nfcxx_tests=(restrict members property)
 have_nfcxx=0
 [ -x "$root/build/edg/bin/eccp" ] && have_nfcxx=1
 
@@ -70,6 +70,7 @@ if [ $have_nfcxx = 1 ]; then
     run "host-nfcxx" "$t" --cpu --cxx="$root/nfcxx" -DAMP_CPU
   done
   refused_lines restrict_body
+  refused_lines restrict_more
   refused kernel_calls_cpu "cannot be called" 'void c() {} int main() { extent<1> e(1); parallel_for_each(e, [](index<1>) restrict(amp) { c(); }); }'
   refused cpu_calls_amp "cannot be called" 'void a() restrict(amp) {} int main() { a(); }'
   refused overlap "nothing in common" 'void v() restrict(amp) {} void v() restrict(cpu, amp) {} int main() {}'

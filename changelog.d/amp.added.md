@@ -3,4 +3,4 @@
   kernels on the CPU or on a Vulkan device. `<amp_graphics.h>` has short vectors with swizzles and textures with samplers, and
   kernels may capture an `array` or `texture` by reference.
   `restrict(cpu|amp)` overloads, call checks and the rules of what `restrict(amp)` code may not contain are in the front end
-  (`-fcppamp`). `tests/amp/run.sh`.
+  (`-fcppamp`), as is MSVC's `__declspec(property)`. `tests/amp/run.sh`.

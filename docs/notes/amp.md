@@ -34,6 +34,12 @@ the tiles do not divide the extent.
   the emitter places a kernel's `thread_local` variables in Workgroup memory (`wgs_layout`), with atomics routed there.
   As in AMP it takes no initializer, and its contents at the start of a tile are unspecified.
 
+## Properties
+
+`--cppamp` also takes MSVC's `__declspec(property(get = f, put = g)) T name;` (with `[]` for an indexed one), which AMP
+code uses, in host and `restrict(amp)` code and in templates (`tests/amp/property.cpp`). No other `__declspec`
+attribute is taken without the front end's Microsoft extensions.
+
 ## restrict
 
 With nfcxx (`--amp` passes `-fcppamp`, the front end's `--cppamp`) `restrict(cpu)`, `restrict(amp)` and
@@ -67,13 +73,19 @@ are instantiated. `tests/amp/restrict_body.cpp` has one line for each.
 - A class needs members of these types, and no pointer member, bit-field, `bool` off a 4-byte boundary, virtual function
   or virtual base. The classes of `<amp.h>` are trusted, and a lambda's captures are checked where its body uses them (so
   a captured pointer or `this` is refused).
-- Virtual functions and calls, direct recursion, variable argument lists, `throw`, `try`, `new`, `delete`, `goto`, labels,
-  `dynamic_cast`, `typeid`, `asm`.
+- Virtual functions and calls, recursion (also through other functions, when the cycle is within one translation unit),
+  variable argument lists, `throw`, `try`, `new`, `delete`, `goto`, labels, `dynamic_cast`, `typeid`, `asm`.
+- `volatile` variables, parameters, members and pointed-to types; character literals.
 - Variables with static or thread storage that are not `const`. `tile_static` and other `thread_local` locals are allowed.
 
-Not checked: recursion through another function; a `volatile` variable; capture by reference; a character literal that
-is converted at once (`return 'a';` from an `int` function); calls of library functions from system headers (`printf`,
-though its string is refused). The signature of a function that is only declared is not looked at.
+A lambda that runs on the accelerator, written in code that does not, captures by reference only `concurrency::array`
+and `concurrency::graphics::texture`. Inside accelerator code a lambda may capture by reference.
+
+`tests/amp/restrict_more.cpp` has the lines for recursion, `volatile`, character literals and captures.
+
+Not checked: recursion through another translation unit, a virtual call or a system header; calls of library functions
+from system headers (`printf`, though its string is refused). The signature of a function that is only declared is
+looked at only through the arguments and result of its calls.
 
 ## Data model
 
@@ -101,8 +113,8 @@ use. Host code uses the program's memory.
 
 [shampoo](https://github.com/wx257osn2/shampoo)'s six shaders render offscreen with `tests/amp/shampoo/run.sh`, on the CPU
 and on Vulkan (lavapipe). shampoo states no licence, so the script takes a checkout and nothing of it is here. The shaders
-use the author's `will` library; `tests/amp/shampoo/will_shim.hpp` stands in for the part they need, and the script
-rewrites uses of an MSVC `__declspec(property)` member to its getter.
+use the author's `will` library; `tests/amp/shampoo/will_shim.hpp` stands in for the part they need. The script still
+rewrites uses of an MSVC `__declspec(property)` member to its getter, for host compilers other than nfcxx.
 
 ## Math
 
@@ -120,7 +132,6 @@ does not ask the device), so `supports_double_precision` is false and `dedicated
 
 ## Differences and limits
 
-- Function pointer and member pointer types do not print their restriction.
 - A kernel may capture an `array` or a `texture` by reference. SYCL has no reference captures, so for the length of the
   launch the closure points to a copy of the object that the accelerator can address.
 - `index` is also a POSIX function. `<amp.h>` hides it only when it comes before any header that includes `<strings.h>`
