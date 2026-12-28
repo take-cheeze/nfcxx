@@ -6366,6 +6366,40 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   return m;
 }
 
+// VERIFIED_DIRECT: the method a self call of name is predicted to find, for a site that nothing proves (a removal by name, a
+// computed send, define_method and the rest may all rebind it), or -1. A prediction needs no proof: the site asks the
+// runtime's lookup at each call and calls the method direct only when the lookup gives this number (lower_send). The one
+// def of the name in the program; with more than one, the one in the caller's own class or module.
+int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n) {
+  if (!g_direct_static_sends || g_module_mode || g_no_ic || (c.kind != Kind::Method && c.kind != Kind::Block)) return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
+    return -1;
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  }
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  std::set<int> all, own;
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, n)) continue;
+    all.insert(m);
+    if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
+  }
+  const std::set<int> &pick = all.size() == 1 ? all : own;
+  if (pick.size() != 1) return -1;
+  const int m = *pick.begin();
+  Params bp;
+  if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  return m;
+}
+
 // CALL_INLINE (docs/notes/bc2cpp-unported-rules.md, codegen_call_inline.rb): a direct-bound call of a straight-line callee
 // is lowered as its body, in the caller's frame, instead of being called. The callee's registers are mapped into the
 // caller's frame (Ctx::regmap): the receiver and the argument registers are the call's own registers (no copies), the
