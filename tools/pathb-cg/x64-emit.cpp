@@ -290,7 +290,7 @@ struct X64Emit : Emit {
         else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
         else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
         else if (i.size >= LaneB) t(i.size == LaneB ? "b " : i.cc == VMul ? "lw " : "w ");
-        else if (i.cc == VMul) t("udq ");
+        else if (i.cc == VMul) t(i.size == L ? "lq " : i.imm ? "dq " : "udq ");
         else t(w ? "d " : "q ");
         src(i, i.b, z), comma(), r(i.a, z);
     }

@@ -54,7 +54,7 @@ enum Op : uint8_t {
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
-  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l (aux 1: with a sign, AVX)
   VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves, or those of both halves of a Y
@@ -250,6 +250,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool avx512 = false;           // -Yq: and products and signed shifts of l lanes (AVX-512 DQ and VL: vpmullq, vpsraq)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions

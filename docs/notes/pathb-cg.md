@@ -305,7 +305,7 @@ Taken:
 
 - elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
   `char` or `short` to `int`, `int` to `double`, and back. Where no value of the loop needs more than 8 or 16 bits, the lanes have 1 or 2 bytes (below);
-- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+- add, sub, mul (of 64 bits with `-Y`, below), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons and signed right shifts (of 64-bit ints with `-Y`),
   the index itself as a value, several inductions;
 - `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
@@ -318,8 +318,14 @@ Left scalar, because the vectors would touch memory that the scalar loop does no
   `vpmaskmov` for elements of 4 and 8 bytes;
 - a store at every other element (QBE writes the ones between back).
 
-And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
+
+**64 bits (`-Y`).** AVX2 multiplies only the low 32 bits of each 64-bit lane: `vpmuludq` without a sign, `vpmuldq` with one. `vec.cpp`
+keeps a range for each 64-bit value too (`wide`: from the 32-bit values it was extended from, through sums, products, masks and shifts; all
+of them where it could wrap) and takes one of the two where both factors are in its 32 bits. Other products are three of `vpmuludq`, and a
+signed shift is a shift, an exclusive or and a subtraction. With `-Yq` (AVX-512 DQ and VL, at 32 bytes) those are `vpmullq` and `vpsraq`.
+`tests/vectorize/wide.sh` has factors that give another result with a wrong choice.
 
 **Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
 loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
@@ -439,6 +445,7 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
 | `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |

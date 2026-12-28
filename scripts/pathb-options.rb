@@ -156,14 +156,44 @@ module PathbOptions
   end
 
   def host_avx2?
-    File.read("/proc/cpuinfo").lines.any? { |l| l.start_with?("flags") && l.split.include?("avx2") }
+    host_flags.include?("avx2")
+  end
+
+  def host_flags
+    File.read("/proc/cpuinfo").lines.find { |l| l.start_with?("flags") }.to_s.split
   rescue SystemCallError
-    false
+    []
+  end
+
+  # Those with AVX-512 DQ and VL.
+  AVX512_ARCH = %w[
+    x86-64-v4 skylake-avx512 cannonlake icelake* cascadelake cooperlake tigerlake rocketlake sapphirerapids emeraldrapids graniterapids*
+    znver4 znver5
+  ].freeze
+
+  # And products and signed shifts of 64-bit lanes (vpmullq, vpsraq at 16 and 32 bytes: AVX-512 DQ and VL), where AVX2 may be used?
+  # -mno-avx512f, -mno-avx512dq and -mno-avx512vl say no; -mavx512dq with -mavx512vl, or a -march= name with them, yes.
+  def avx512?(isa)
+    return false unless avx2?(isa)
+
+    %w[f dq vl].each do |x|
+      said = isa.reverse.find { |o| o == "-mavx512#{x}" || o == "-mno-avx512#{x}" }
+      return false if said == "-mno-avx512#{x}"
+    end
+    return true if isa.include?("-mavx512dq") && isa.include?("-mavx512vl")
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_flags.include?("avx512dq") && host_flags.include?("avx512vl") : match?(AVX512_ARCH, name)
   end
 
   # scripts/pathb-cc.rb's options for the -m options
   def machine_flags(isa)
-    avx2?(isa) ? ["--avx2"] : []
+    return [] unless avx2?(isa)
+
+    avx512?(isa) ? ["--avx2", "--avx512"] : ["--avx2"]
   end
 
   REFUSED = %w[
