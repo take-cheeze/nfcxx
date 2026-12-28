@@ -5162,6 +5162,9 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
   if (k == eok_assign) {
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
+    /* `reinterpret_cast<S &>(*p) = s` with p a float *: the left operand arrives with the pointee's type and the right one is
+       the class. No assignment of a class to a scalar is left in a valid tree otherwise, so the class is what is copied. */
+    if (ir_is_aggregate(rhs.t) && !ir_is_aggregate(lhs.t) && !ir_is_vec(rhs.t)) lhs = ir_mk_addr(lhs.s, rhs.t, lhs.vol);
     if (ir_is_aggregate(lhs.t)) {
       /* A temporary that is made of a constant (`c ? f() : std::vector<int>()`): the copy is what makes the object (see ir_obl). */
       if (ir_borrow && a0->kind == enk_variable && lhs.s[0] == '$' && a0->variant.variable.ptr->source_corresp.name == NULL &&

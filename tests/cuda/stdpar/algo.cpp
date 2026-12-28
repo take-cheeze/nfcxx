@@ -1,7 +1,9 @@
 // Every algorithm of lib/stdpar against its sequential result, on heap, stack and vector memory. Prints "stdpar algo: 0 wrong".
 #include <algorithm>
 #include <cmath>
+#include <cfenv>
 #include <cstdio>
+#include <cstdlib>
 #include <execution>
 #include <numeric>
 #include <vector>
@@ -10,6 +12,7 @@ struct Vec3 { double x, y, z; };
 struct Add3 { Vec3 operator()(const Vec3 &a, const Vec3 &b) const { return {a.x + b.x, a.y + b.y, a.z + b.z}; } };
 static const int table[8] = {3, 1, 4, 1};   // zeros at the end, and only the loop names it
 static int wrong = 0;
+int shadowed = 7;   // a mutable global no loop names: a local of the same name is not it
 #define CHECK(c) do { if (!(c)) wrong++, std::printf("wrong: line %d\n", __LINE__); } while (0)
 
 template <class T> void scale(T *p, std::size_t n, T a) {   // a lambda in a function template: an instance per T
@@ -17,6 +20,7 @@ template <class T> void scale(T *p, std::size_t n, T a) {   // a lambda in a fun
 }
 
 int main() {
+  feenableexcept(FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW);   // as a solver does: loading the kernels must not trap
   const auto par = std::execution::par_unseq;
   const std::size_t n = 100003;
   std::vector<double> x(n), y(n), z(n);
@@ -100,6 +104,28 @@ int main() {
   // the qualifiers nvc++ takes in ordinary C++
   std::transform(par, x.begin(), x.end(), z.begin(), [] __host__ __device__(double v) { return v + 1; });
   CHECK(z[999] == 1000);
+
+  std::transform(par, x.begin(), x.end(), z.begin(), [](double v) {
+    double shadowed = v * 2;
+    return shadowed + 1;
+  });
+  CHECK(z[999] == 1999 && shadowed == 7);
+
+  // a policy passed by value, as a generic lambda gets it: a non-const lvalue, and a temporary
+  auto by_value = [&](auto policy) {
+    std::fill(policy, z.begin(), z.end(), 1.0);
+    std::copy(policy, x.begin(), x.end(), z.begin());
+    return std::transform_reduce(policy, z.begin(), z.end(), 0.0, std::plus<>(), [](double v) { return v; });
+  };
+  double sum = 0;
+  for (double v : x) sum += v;
+  CHECK(by_value(std::execution::par_unseq) == sum);
+  auto temporary = std::execution::par_unseq;
+  CHECK(std::reduce(std::move(temporary), z.begin(), z.end()) == sum);
+
+  std::vector<long> neg(1000, -3);
+  std::for_each(par, neg.begin(), neg.end(), [](long &v) { v = std::abs(v) + std::abs((int)v); });
+  CHECK(neg[999] == 6 && fegetexcept() == (FE_DIVBYZERO | FE_INVALID | FE_OVERFLOW));
 
   std::printf("stdpar algo: %d wrong\n", wrong);
   return wrong != 0;
