@@ -6449,3 +6449,15 @@ loads at the joins. What `MRBBC_FRAME_REGS` gains under QBE (4.5 %) gcc has by i
   program's object, the peak RSS and the runtime's malloc bytes (total and peak, `tests/mrbbc/runtime/count_alloc.c`, linked with
   `--wrap`). `LOWER_FLAGS` and `RT_FLAGS` select a variant. The `gc_*.rb` programs allocate in loops (string building,
   array churn, objects, blocks) and `int_big.rb` crosses the small-integer ranges of the word layouts.
+
+## Constant freeze (`Object.__freeze_constants`)
+
+The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a
+constant, `private_constant`, `autoload`, a `class << self` constant and a new class or module (a new constant, which may shadow an
+outer one) raise `FrozenError`. Reopening a class, `Class.new`, `Module.new` and the runtime's own lazy set-up of built-in classes
+work. The lowering proves nothing more from it: static constant slots need the values at build time.
+
+On the Discourse world (measured with the freeze turned on by a patch, 96 requests over the 32 probed pages): frozen after one
+warm-up round, no constant is touched and the pages are unchanged; frozen at the end of boot, requests fail, because files are still
+required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
+warm up every path before it freezes, and a path it missed raises.
