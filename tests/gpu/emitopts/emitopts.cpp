@@ -1,4 +1,4 @@
-// The SPIR-V emitter's release-build lowerings (scripts/pathb-spirv-emit.rb, tools/pathb-spirv-emit), each checked for its
+// The SPIR-V emitter's release-build lowerings (scripts/pathb-spirv-emit.rb), each checked for its
 // results here and for its module shape by run.sh:
 //   - divisions and remainders by constants (no zero or overflow guard), shifts by constants (no count check);
 //   - a bounds-checked local array and pointer dereferences (the checks that --no-checks, sycl-build.rb --ndebug, drops);

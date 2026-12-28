@@ -14,8 +14,8 @@ f's body:
 - f's ids become fresh ids of the caller; its slots become caller slots named `NAME.iK` (K counts the inlinings of the module),
   hoisted after the caller's header;
 - its parameters are bound to the arguments (the substitution puts the argument operand where the parameter is used);
-- its final `(return X)` becomes `(let %D T X)`; the IR grammar allows a bare operand as an RVALUE, and the two emitters evaluate
-  one (`tools/pathb-spirv-emit/emit.cpp` and `scripts/pathb-spirv-emit.rb`).
+- its final `(return X)` becomes `(let %D T X)`; the IR grammar allows a bare operand as an RVALUE, and the SPIR-V emitter evaluates
+  one (`scripts/pathb-spirv-emit.rb`).
 
 A callee with returns before its end is inlined as a loop that runs once (see "Early returns" below). Refused callees (counted by
 `--report`): constructors and destructors, ellipsis parameters, struct or array results, struct or bool parameters, printf,

@@ -1991,7 +1991,8 @@ class SFn
   end
 
   def heap_store(addr, t, v)
-    # The OpenCL module stores a byte or a halfword with its own width (see tools/pathb-spirv-emit/emit.cpp heap_store)
+    # The OpenCL module stores a byte or a halfword with its own width: C++ makes neighbouring bytes separate memory
+    # locations, and the device orders its stores to them. The Vulkan module has no such store (it updates the word).
     if @mod.kernel_cl && t[0] == "int" && !t[3] && (t[1] == 1 || t[1] == 2)
       @spv.cap(t[1] == 1 ? 39 : 22)   # Int8, Int16
       et = @spv.t_int(t[1] * 8)
@@ -2564,7 +2565,7 @@ class SFn
       return nil
     end
     # dpct::dp4a(int, int, int): c plus the dot product of the four signed bytes of a and b. The OpenCL module uses the packed
-    # integer dot product (OpSDot), which the Intel compiler also lowers to dp4a (see tools/pathb-spirv-emit/emit.cpp)
+    # integer dot product (OpSDot), which the Intel compiler also lowers to dp4a
     return [dp4a(args), ["int", 4, true, false]] if name == DP4A_INT && @mod.kernel_cl
     callee_fn = @wgs_mode ? @mod.fns_wgs[name] : @mod.fns[name]
     raise Refused, "call of #{name}, which has no body in the device unit (a host function, or a declaration)" if callee_fn.nil?
@@ -2846,7 +2847,7 @@ class SFn
 
   def copy_bytes(d, src, n)
     if !@wgs_mode && n % 16 == 0 && n <= 256
-      # 16-byte blocks at constant offsets, one vector load and one store each (the C++ emitter does the same)
+      # 16-byte blocks at constant offsets, one vector load and one store each
       vt = @spv.t_vec(@spv.t_int(32), 4)
       (0...n).step(16) do |off|
         sp = res(120, @spv.t_ptr(psb_sc, vt), res(IADD, @spv.t_int(64), src, @spv.c_u64(off)))
