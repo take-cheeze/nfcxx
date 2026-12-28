@@ -213,7 +213,6 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"hicpp-avoid-goto", 1, false, "cppcoreguidelines-avoid-goto"},
       {"hicpp-uppercase-literal-suffix", 1, true, "readability-uppercase-literal-suffix"},
       {"cert-dcl16-c", 1, true, "readability-uppercase-literal-suffix"},
-      {"cppcoreguidelines-pro-type-cstyle-cast", 1, false, "google-readability-casting"},
       {"hicpp-no-malloc", 1, false, "cppcoreguidelines-no-malloc"},
       {"hicpp-vararg", 2, false, "cppcoreguidelines-pro-type-vararg"},
       {"hicpp-use-auto", 1, false, "modernize-use-auto"},
@@ -478,7 +477,7 @@ static bool joins(const std::string &name) {
   if (name.compare(0, 6, "hicpp-") == 0) return false;
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
-      "cppcoreguidelines-pro-type-cstyle-cast", "google-runtime-operator", "cert-oop57-cpp",
+      "google-runtime-operator", "cert-oop57-cpp",
       "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
       "cppcoreguidelines-non-private-member-variables-in-classes"};
   for (const char *n : kNever) {

@@ -569,7 +569,92 @@ static void core_implicit_bool(an_expr_node_ptr e) {
               a->is_parenthesized ? "(" : NULL);
 }
 
+/* `const int *` and `int *` differ in qualifiers only. */
+static a_boolean core_similar_types(a_type_ptr a, a_type_ptr b) {
+  a = skip_typerefs(a), b = skip_typerefs(b);
+  while (a->kind == tk_pointer && b->kind == tk_pointer) {
+    a = skip_typerefs(a->variant.pointer.type);
+    b = skip_typerefs(b->variant.pointer.type);
+  }
+  if (a->kind == tk_routine && b->kind == tk_routine) {
+    /* `noexcept` is not a difference a cast has to bridge. */
+    std::string x = tidy_type_str(a, TRUE, NULL), y = tidy_type_str(b, TRUE, NULL);
+    for (std::string *s : {&x, &y}) {
+      const size_t at = s->find(" noexcept");
+      if (at != std::string::npos) s->erase(at, 9);
+    }
+    return x == y;
+  }
+  return identical_types(a, b);
+}
+
+/* A `const` of `from` that `to` lacks, at any pointer level. */
+static a_boolean core_drops_const(a_type_ptr to, a_type_ptr from) {
+  while (to != NULL && from != NULL) {
+    if ((f_get_type_qualifiers(from, TRUE) & TQ_CONST) != 0 && (f_get_type_qualifiers(to, TRUE) & TQ_CONST) == 0) {
+      return TRUE;
+    }
+    to = skip_typerefs(to), from = skip_typerefs(from);
+    if (to->kind != tk_pointer || from->kind != tk_pointer) break;
+    to = to->variant.pointer.type, from = from->variant.pointer.type;
+  }
+  return FALSE;
+}
+
+/* cppcoreguidelines-pro-type-cstyle-cast: a written cast that does what a
+   static_cast cannot do safely.  core.cc keeps only those spelled `(T)x`. */
+static void core_cstyle_cast(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->compiler_generated) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_cast && op != eok_lvalue_cast && op != eok_ref_cast && op != eok_base_class_cast &&
+      op != eok_derived_class_cast) {
+    return;
+  }
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || e->type == NULL || o->type == NULL) return;
+  a_type_ptr to = skip_typerefs(e->type), from = skip_typerefs(o->type);
+  a_type_ptr tp = e->type, fp = o->type; /* what is pointed at, or referred to */
+  const char *msg = NULL;
+  std::string text;
+  if (!(e->is_lvalue || e->is_xvalue)) {
+    if (to->kind == tk_pointer && from->kind == tk_pointer) {
+      tp = to->variant.pointer.type;
+      fp = from->variant.pointer.type;
+    } else if ((to->kind == tk_pointer && from->kind == tk_integer && o->kind != enk_constant) ||
+               (to->kind == tk_integer && from->kind == tk_pointer && to->variant.integer.bool_type == 0)) {
+      msg = "do not use C-style cast to convert between unrelated types";
+    } else {
+      return;
+    }
+  }
+  if (msg == NULL) {
+    a_type_ptr t = skip_typerefs(tp), f = skip_typerefs(fp);
+    if (t->kind == tk_template_param || f->kind == tk_template_param) return;
+    const a_boolean classes = (t->kind == tk_class || t->kind == tk_struct) &&
+                              (f->kind == tk_class || f->kind == tk_struct);
+    if (classes && t != f && is_derived_from(t, f)) {
+      text = "do not use C-style cast to downcast from a base to a derived class";
+      if (f->variant.class_struct_union.any_virtual_functions_including_in_base_classes) {
+        text += "; use dynamic_cast instead";
+      }
+      msg = text.c_str();
+    } else if (classes && is_derived_from(f, t)) {
+      return;
+    } else if (t->kind == tk_void) {
+      return;
+    } else if (!core_similar_types(t, f)) {
+      msg = "do not use C-style cast to convert between unrelated types";
+    } else if (core_drops_const(tp, fp)) {
+      msg = "do not use C-style cast to cast away constness";
+    } else {
+      return;
+    }
+  }
+  tidy_report(&e->position, "cppcoreguidelines-pro-type-cstyle-cast", msg);
+}
+
 static void core_expr(an_expr_node_ptr e) {
+  core_cstyle_cast(e);
   core_vararg(e);
   core_implicit_bool(e);
   if (e->kind == enk_operation) core_check_call(e);

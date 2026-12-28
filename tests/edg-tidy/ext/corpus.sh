@@ -318,3 +318,51 @@ corpus_expect "corpus struct alignment" 'altera-struct-pack-align' "$TMP/corpus_
 12:20: warning: accessing fields in struct 'Al' is inefficient due to poor alignment; currently aligned to 16 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
 EOF
 )"
+
+echo "=== corpus: C-style cast kinds ==="
+cat > "$TMP/corpus_cast.cpp" <<'EOF'
+struct B { virtual ~B() {} }; struct D : B {}; struct X {};
+typedef long L;
+void f(void *v, const char *cc, B *b, D *d, int i, double dd, const int *ci, char *c, X *x) {
+  int *a1 = (int *)v;
+  char *a2 = (char *)cc;
+  D *a3 = (D *)b;
+  B *a4 = (B *)d;
+  int a5 = (int)dd;
+  L a6 = (L)i;
+  int *a7 = (int *)ci;
+  const char *a8 = (const char *)c;
+  X *a9 = (X *)b;
+  long a10 = (long)v;
+  int *a11 = (int *)i;
+  void *a12 = (void *)d;
+  (void)i;
+  B &r = (B &)*d; D &r2 = (D &)*b;
+  int a13 = int(dd);
+  auto a14 = (unsigned char *)c;
+  char *a15 = (char *)c;
+  void (*fp)() = (void (*)())v;
+}
+struct P { int x; };
+template <class T> T *tf(void *p) { return (T *)p; }
+void g(void *p) { tf<int>(p); }
+typedef int (*cmp_fn)(const int *);
+int nx(const int *) noexcept;
+cmp_fn pick = (cmp_fn)nx;
+void g2(const int **pp) { int **a = (int **)pp; const int *k = (const int *)pp; }
+EOF
+corpus_expect "corpus C-style cast kinds" 'cppcoreguidelines-pro-type-cstyle-cast' "$TMP/corpus_cast.cpp" "$(cat <<'EOF'
+4:13: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+5:14: warning: do not use C-style cast to cast away constness [cppcoreguidelines-pro-type-cstyle-cast]
+6:11: warning: do not use C-style cast to downcast from a base to a derived class; use dynamic_cast instead [cppcoreguidelines-pro-type-cstyle-cast]
+10:13: warning: do not use C-style cast to cast away constness [cppcoreguidelines-pro-type-cstyle-cast]
+12:11: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+13:14: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+14:14: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+17:27: warning: do not use C-style cast to downcast from a base to a derived class; use dynamic_cast instead [cppcoreguidelines-pro-type-cstyle-cast]
+19:14: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+21:18: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+29:37: warning: do not use C-style cast to cast away constness [cppcoreguidelines-pro-type-cstyle-cast]
+29:64: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
+EOF
+)"
