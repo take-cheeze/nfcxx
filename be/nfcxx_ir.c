@@ -2609,15 +2609,98 @@ typedef struct ir_tmp_use {
   int zeroed; /* its declaration zeroes it before its full expression (ir_tmp_zeroed) */
   int loop;   /* the loop that this is in (ir_loop_cur) */
   int literal; /* a compound literal whose address is stored (ir_tmp_bind): it lives as long as its block */
+  int ix;      /* its place in the list */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
 
+/* Hash tables by text. A large function has tens of thousands of temporaries and a body of megabytes: what ir_tmp_write and
+   the functions below ask of each temporary, object or line is looked up, not searched for. */
+typedef struct ir_map_ent {
+  const char *key; /* not owned: it outlives the table */
+  size_t n;
+  void *val;
+} ir_map_ent;
+typedef struct ir_map {
+  ir_map_ent *e;
+  size_t cap, n;
+} ir_map;
+
+static ir_map_ent *ir_map_find(const ir_map *m, const char *key, size_t n)
+{
+  size_t h = 14695981039346656037ULL, k;
+  for (k = 0; k < n; k++) h = (h ^ (unsigned char)key[k]) * 1099511628211ULL;
+  for (k = h & (m->cap - 1);; k = (k + 1) & (m->cap - 1))
+    if (m->e[k].key == NULL || (m->e[k].n == n && memcmp(m->e[k].key, key, n) == 0)) return &m->e[k];
+}
+
+static void *ir_map_get(const ir_map *m, const char *key, size_t n)
+{
+  return m->cap == 0 ? NULL : ir_map_find(m, key, n)->val;
+}
+
+/* Where KEY's value is kept, NULL until it is set. */
+static void **ir_map_slot(ir_map *m, const char *key, size_t n)
+{
+  ir_map_ent *f;
+  if (2 * (m->n + 1) > m->cap) {
+    ir_map old = *m;
+    size_t k;
+    m->cap = old.cap == 0 ? 64 : old.cap * 2;
+    m->e = (ir_map_ent *)calloc(m->cap, sizeof *m->e);
+    if (m->e == NULL) abort();
+    for (k = 0; k < old.cap; k++)
+      if (old.e[k].key != NULL) *ir_map_find(m, old.e[k].key, old.e[k].n) = old.e[k];
+    free(old.e);
+  }
+  f = ir_map_find(m, key, n);
+  if (f->key == NULL) {
+    f->key = key;
+    f->n = n;
+    m->n++;
+  }
+  return &f->val;
+}
+
+static void ir_map_free(ir_map *m)
+{
+  free(m->e);
+  memset(m, 0, sizeof *m);
+}
+
+static ir_map ir_tmp_map;    /* the temporaries by name */
+static int ir_tmp_count = 0; /* how many there are */
+static int ir_tmp_odd = 0;   /* one is no slot, $"NAME": ir_tmp_named searches them all */
+
+/* The next slot operand, $"NAME", of DATA from *P to END, at *AT and *N bytes long; 0 when there is none. Every string is
+   read whole, so that a quote in one does not start another. */
+static int ir_next_slot(const char *data, size_t *p, size_t end, size_t *at, size_t *n)
+{
+  size_t start = *p, i = start, q;
+  while (i < end) {
+    if (data[i] != '"') {
+      i++;
+      continue;
+    }
+    for (q = i + 1; q < end && data[q] != '"'; q++)
+      if (data[q] == '\\') q++;
+    if (q >= end) break;
+    if (i > start && data[i - 1] == '$') {
+      *at = i - 1;
+      *n = q + 2 - i;
+      *p = q + 1;
+      return 1;
+    }
+    i = q + 1;
+  }
+  *p = end;
+  return 0;
+}
+
 static ir_tmp_use *ir_tmp_use_of(const char *op)
 {
-  ir_tmp_use *u;
-  for (u = ir_tmp_uses; u != NULL; u = u->next)
-    if (strcmp(u->op, op) == 0) return u;
+  ir_tmp_use *u = (ir_tmp_use *)ir_map_get(&ir_tmp_map, op, strlen(op));
+  if (u != NULL) return u;
   u = (ir_tmp_use *)malloc(sizeof *u);
   if (u == NULL) abort();
   u->op = ir_dup(op);
@@ -2627,6 +2710,9 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   u->loop = 0;
   u->literal = 0;
   u->next = NULL;
+  u->ix = ir_tmp_count++;
+  if (strncmp(op, "$\"", 2) != 0) ir_tmp_odd = 1;
+  *ir_map_slot(&ir_tmp_map, u->op, strlen(u->op)) = u;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
   return u;
@@ -2813,11 +2899,7 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   char *def;
   int casts = 0;
   size_t k;
-  if (value[0] != '%') {
-    for (u = ir_tmp_uses; u != NULL; u = u->next)
-      if (strcmp(u->op, value) == 0) val = u;
-    return val;
-  }
+  if (value[0] != '%') return (ir_tmp_use *)ir_map_get(&ir_tmp_map, value, strlen(value));
   def = ir_tmp_let(data, len, p, value); /* the register's definition, which comes before */
   /* a cast of a cast: `const int *p = (int[]){1, 2};` */
   while (def != NULL && casts++ < 4 && strstr(def, ") (bitcast (ptr ") != NULL && strrchr(def, '%') != NULL && strrchr(def, '%') > strstr(def, "(bitcast"))
@@ -2826,8 +2908,20 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   k = strlen(def);
   if (!ir_line_mentions(def, 0, k, ") (bitcast (ptr ") && !ir_line_mentions(def, 0, k, ") (offset $\"")) return NULL;
   if (ir_line_mentions(def, 0, k, ") (bitcast (ptr (const ") || !ir_line_mentions(def, 0, k, ") (bitcast (ptr ")) *literal = 0;
-  for (u = ir_tmp_uses; u != NULL; u = u->next)
-    if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+  if (ir_tmp_odd) {
+    for (u = ir_tmp_uses; u != NULL; u = u->next)
+      if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+  } else { /* the last in the list of those that DEF names, as ` OP)` or `(offset OP ` */
+    size_t q = 0, at, n;
+    while (ir_next_slot(def, &q, k, &at, &n)) {
+      if (at + n >= k) continue;
+      if (!(def[at + n] == ')' && at > 0 && def[at - 1] == ' ') &&
+          !(def[at + n] == ' ' && at >= 8 && strncmp(def + at - 8, "(offset ", 8) == 0))
+        continue;
+      u = (ir_tmp_use *)ir_map_get(&ir_tmp_map, def + at, n);
+      if (u != NULL && (val == NULL || u->ix > val->ix)) val = u;
+    }
+  }
   return val;
 }
 
@@ -2840,6 +2934,24 @@ static int ir_cl_is_array(const char *op)
   return 0;
 }
 
+/* The slots that the function body declares: (decl OP val) and (decl OP ref). */
+static ir_map ir_decls_val, ir_decls_ref;
+
+static void ir_body_decls(const char *data, size_t len)
+{
+  const char *p = data, *end = data + len;
+  while (p < end && (p = (const char *)memchr(p, '(', (size_t)(end - p))) != NULL) {
+    if (end - p > 8 && strncmp(p, "(decl $\"", 8) == 0) {
+      size_t q = (size_t)(p - data) + 6, at, n;
+      if (ir_next_slot(data, &q, len, &at, &n) && len - at - n >= 5) {
+        if (strncmp(data + at + n, " val)", 5) == 0) *ir_map_slot(&ir_decls_val, data + at, n) = (void *)data;
+        if (strncmp(data + at + n, " ref)", 5) == 0) *ir_map_slot(&ir_decls_ref, data + at, n) = (void *)data;
+      }
+    }
+    p++;
+  }
+}
+
 /* Bind the temporary that VALUE names to the scope of DEST, if DEST extends it. */
 static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *value, const char *dest, unsigned long long off, int literal, int ilist)
 {
@@ -2848,9 +2960,9 @@ static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *valu
   int bound;
   if (val == NULL || val->uses != 1 || val->ref != NULL) return;
   if (literal && !ilist) val->literal = 1;
-  bound = (literal || ilist) && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
+  bound = (literal || ilist) && ir_map_get(&ir_decls_val, dest, strlen(dest)) != NULL;
   for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
-  if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
+  if (bound || (off == 0 && ir_map_get(&ir_decls_ref, dest, strlen(dest)) != NULL)) val->ref = ir_dup(dest);
 }
 
 /* `const int &i = n + 1;`: the temporary lives as long as the reference bound to it. Its address, or that of a member of it, is
@@ -2944,6 +3056,7 @@ static void ir_tmp_widen(const char *data, size_t len);
 typedef struct ir_reg_at {
   size_t at;
   const char *op;
+  int j; /* the object's place in ir_obl */
 } ir_reg_at;
 
 /* The destination slots of the whole-object copies of a constant image, `(copy N $"S" @...)`, in the text: spans of it, found in
@@ -2979,56 +3092,103 @@ static ir_image_dest *ir_image_copies(const char *data, size_t len, int *count)
   return out;
 }
 
+typedef struct ir_reg_obl {
+  const char *op;
+  int j, image, live;
+  size_t dropped; /* 1 + where the last line that destroys it starts */
+} ir_reg_obl;
+
+static int ir_reg_cmp(const void *a, const void *b)
+{
+  const ir_reg_at *x = (const ir_reg_at *)a, *y = (const ir_reg_at *)b;
+  if (x->at != y->at) return x->at < y->at ? -1 : 1;
+  return x->j < y->j ? -1 : x->j > y->j;
+}
+
+/* The registrations, in the order of the text and, within a line, of the objects. */
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
   ir_reg_at *regs = NULL;
-  int n = 0, cap = 0, j;
-  int nimages = 0;
+  ir_reg_obl *obls;
+  ir_map by_slot = {0}, by_name = {0}, marked = {0}, copied = {0};
+  int n = 0, cap = 0, j, nimages = 0, k;
   ir_image_dest *images;
+  const char *m, *end = data + len;
+  size_t i = 0;
   *count = 0;
   if (!ir_borrow || ir_obl_n == 0) return NULL;
   images = ir_image_copies(data, len, &nimages);
+  for (k = 0; k < nimages; k++) *ir_map_slot(&copied, images[k].op, images[k].n) = (void *)data;
+  for (m = data; m < end && (m = (const char *)memchr(m, '\005', (size_t)(end - m))) != NULL; m++) { /* \005OP\002 */
+    const char *stop = (const char *)memchr(m + 1, '\002', (size_t)(end - m - 1));
+    if (stop != NULL) *ir_map_slot(&marked, m + 1, (size_t)(stop - m - 1)) = (void *)data;
+  }
+  obls = (ir_reg_obl *)calloc((size_t)ir_obl_n, sizeof *obls);
+  if (obls == NULL) abort();
   for (j = 0; j < ir_obl_n; j++) {
     const char *op = ir_obl[j];
-    char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
-    size_t i = 0;
-    int live = 0, image = 0;
-    if (ir_line_mentions(data, 0, len, mark)) { /* registered by a constructor call or a declaration */
+    size_t ol = strlen(op);
+    ir_reg_obl *o = &obls[j];
+    o->op = op;
+    o->j = j;
+    if (ir_map_get(&marked, op, ol) != NULL) { /* registered by a constructor call or a declaration */
       /* ... but `c ? T{} : f()` can make a temporary by a copy of a constant image too */
-      int k;
-      for (k = 0; k < nimages && !image; k++)
-        image = strlen(op) == images[k].n && strncmp(op, images[k].op, images[k].n) == 0;
-      if (!image || ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
+      o->image = ir_map_get(&copied, op, ol) != NULL;
+      if (!o->image || ir_map_get(&ir_decls_val, op, ol) != NULL) continue;
     }
-    while (i < len) {
-      size_t eol = i, p;
-      while (eol < len && data[eol] != '\n') eol++;
-      p = i;
-      while (p < eol && data[p] == ' ') p++;
-      if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
-      if (image) {
-        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
-        size_t ol = strlen(op);
-        live = to == NULL || (size_t)(data + eol - to) < ol + 4 || strncmp(to + 1, op, ol) != 0 || strncmp(to + 1 + ol, " @", 2) != 0;
-      }
-      if (ir_line_mentions(data, p, eol, drop)) {
-        live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
-                 strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
-                 ir_line_mentions(data, p, eol, op)) {
-        if (n == cap) {
-          cap = cap == 0 ? 4 : cap * 2;
-          regs = (ir_reg_at *)realloc(regs, (size_t)cap * sizeof *regs);
-          if (regs == NULL) abort();
-        }
-        regs[n].at = i;
-        regs[n].op = op;
-        n++;
-        live = 1;
-      }
-      i = eol + 1;
-    }
+    *ir_map_slot(&by_slot, op, ol) = o;
+    *ir_map_slot(&by_name, op + 1, ol - 1) = o;
   }
+  while (i < len) {
+    const char *nl = (const char *)memchr(data + i, '\n', len - i);
+    size_t eol = nl != NULL ? (size_t)(nl - data) : len, p = i, q, at, sn;
+    int uses;
+    ir_reg_obl *o;
+    while (p < eol && data[p] == ' ') p++;
+    if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
+    for (q = p; q + 13 <= eol; q++) { /* (drop-state "NAME") */
+      size_t e;
+      if (data[q] != '(' || strncmp(data + q, "(drop-state \"", 13) != 0) continue;
+      for (e = q + 13; e < eol && data[e] != '"'; e++)
+        if (data[e] == '\\') e++;
+      if (e + 1 >= eol || data[e + 1] != ')') continue;
+      o = (ir_reg_obl *)ir_map_get(&by_name, data + q + 12, e + 1 - (q + 12));
+      if (o != NULL) {
+        o->live = 0;
+        o->dropped = i + 1;
+      }
+    }
+    uses = p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
+           strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0;
+    q = p;
+    while (uses && ir_next_slot(data, &q, eol, &at, &sn)) {
+      o = (ir_reg_obl *)ir_map_get(&by_slot, data + at, sn);
+      if (o == NULL || o->dropped == i + 1) continue;
+      if (o->image) { /* at each copy of the image to it */
+        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
+        if (to == NULL || to + 1 != data + at || (size_t)(data + eol - to) < sn + 4 || strncmp(to + 1 + sn, " @", 2) != 0) continue;
+      } else if (o->live) {
+        continue;
+      }
+      if (n == cap) {
+        cap = cap == 0 ? 4 : cap * 2;
+        regs = (ir_reg_at *)realloc(regs, (size_t)cap * sizeof *regs);
+        if (regs == NULL) abort();
+      }
+      regs[n].at = i;
+      regs[n].op = o->op;
+      regs[n].j = o->j;
+      n++;
+      o->live = o->image ? 0 : 1;
+    }
+    i = eol + 1;
+  }
+  if (n > 1) qsort(regs, (size_t)n, sizeof *regs, ir_reg_cmp);
+  ir_map_free(&by_slot);
+  ir_map_free(&by_name);
+  ir_map_free(&marked);
+  ir_map_free(&copied);
+  free(obls);
   free(images);
   *count = n;
   return regs;
@@ -3038,21 +3198,38 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
 {
   size_t i = 0;
   ir_tmp_use *u, *v;
-  int nregs, r;
+  int nregs, r = 0, k;
   ir_reg_at *regs;
+  ir_tmp_use **kept = NULL, **bound = NULL; /* those of more than one full expression, and those that a reference extends */
+  int nkept = 0, nbound = 0, seen = -1;
+  ir_map obls = {0};
   ir_tmp_widen(data, len);
+  ir_body_decls(data, len);
   ir_tmp_extend(data, len);
   regs = ir_implicit_regs(data, len, &nregs);
+  for (k = 0; k < ir_obl_n; k++) *ir_map_slot(&obls, ir_obl[k], strlen(ir_obl[k])) = (void *)data;
   while (i < len) {
     size_t eol = i, p, rest;
     while (eol < len && data[eol] != '\n') eol++;
     p = i;
-    for (r = 0; r < nregs; r++) {
-      size_t k;
-      if (regs[r].at != i) continue;
+    while (r < nregs && regs[r].at < i) r++;
+    for (; r < nregs && regs[r].at == i; r++) {
+      size_t sp;
       fputc('\n', out);
-      for (k = i; k < len && data[k] == ' '; k++) fputc(' ', out);
+      for (sp = i; sp < len && data[sp] == ' '; sp++) fputc(' ', out);
       fprintf(out, "(drop-live %s)", regs[r].op + 1);
+    }
+    /* (a (block-end) can name a temporary that nothing noted, which the list then gains) */
+    if (seen != ir_tmp_count) {
+      seen = ir_tmp_count;
+      kept = (ir_tmp_use **)realloc(kept, (size_t)(seen + 1) * sizeof *kept);
+      bound = (ir_tmp_use **)realloc(bound, (size_t)(seen + 1) * sizeof *bound);
+      if (kept == NULL || bound == NULL) abort();
+      nkept = nbound = 0;
+      for (u = ir_tmp_uses; u != NULL; u = u->next) {
+        if (u->uses != 1) kept[nkept++] = u;
+        else if (u->ref != NULL) bound[nbound++] = u;
+      }
     }
     while (p < eol && data[p] == ' ') p++;
     if (p < eol && data[p] == '\001') {
@@ -3088,7 +3265,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       while (fact < eol && data[fact] != '\002') fact++;
       end = fact + 1;
       while (end < eol && data[end] != '\002') end++;
-      if (ir_obl_has(ir_fmt("%.*s", (int)(fact - op), data + op))) {
+      if (ir_map_get(&obls, data + op, fact - op) != NULL) {
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -3096,14 +3273,9 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       rest = end + 1;
     } else if (p < eol && (data[p] == '\003' || data[p] == '\004')) {
       int entry = data[p] == '\004';
-      int n = 0, k;
-      for (u = ir_tmp_uses; u != NULL; u = u->next) n++;
       /* the exit ends them most recent first */
-      for (k = 0; k < n; k++) {
-        int j;
-        u = ir_tmp_uses;
-        for (j = 0; j < (entry ? k : n - 1 - k); j++) u = u->next;
-        if (u->uses == 1) continue;
+      for (k = 0; k < nkept; k++) {
+        u = kept[entry ? k : nkept - 1 - k];
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fputs(ir_fmt(entry ? "(decl %s temp)" : "(scope-end %s)", u->op), out);
@@ -3119,8 +3291,8 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       if (i > 0) fputc('\n', out);
       if (eol - p >= 12 && strncmp(data + p, "(scope-end $", 12) == 0) {
         /* the reference's scope ends: the temporary's before it, on lines of their own */
-        for (u = ir_tmp_uses; u != NULL; u = u->next)
-          if (u->uses == 1 && u->ref != NULL && ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
+        for (k = 0; k < nbound; k++)
+          if (u = bound[k], ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
             fwrite(data + i, 1, p - i, out);
             fprintf(out, "(scope-end %s)\n", u->op);
           }
@@ -3133,6 +3305,13 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
     i = eol + 1;
   }
   if (len > 0 && data[len - 1] == '\n') fputc('\n', out);
+  free(kept);
+  free(bound);
+  ir_map_free(&obls);
+  ir_map_free(&ir_decls_val);
+  ir_map_free(&ir_decls_ref);
+  ir_map_free(&ir_tmp_map);
+  ir_tmp_count = ir_tmp_odd = 0;
   for (u = ir_tmp_uses; u != NULL; u = v) {
     v = u->next;
     free(u->op);
