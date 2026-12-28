@@ -621,12 +621,70 @@ struct Scope {
   bool extern_c = false; /* `extern "C"` */
 };
 
+bool is_reserved_spelling(const std::string &s) {
+  if (s.size() < 2 || s.rfind("__builtin_", 0) == 0) return false;
+  /* Spelled like names, but keywords. */
+  static const std::unordered_set<std::string> keywords = {
+      "__func__", "__FUNCTION__", "__PRETTY_FUNCTION__", "__attribute__", "__asm__", "__restrict", "__restrict__",
+      "__global__", "__device__", "__host__", "__shared__", "__constant__", "__inline__", "__inline",
+      "__extension__", "__typeof__", "__volatile__", "__int128", "__launch_bounds__", "__forceinline",
+      "__forceinline__", "__declspec", "__cdecl", "__stdcall", "__thread", "_Alignas", "_Alignof", "_Atomic",
+      "_Bool", "_Complex", "_Noreturn", "_Static_assert", "_Thread_local", "_Generic", "__alignof__", "_Pragma"};
+  return !keywords.count(s) && (s[0] == '_' || s.find("__") != std::string::npos);
+}
+
+/* Is toks[i] the name a declaration introduces?  A guess from its neighbours. */
+bool declares_name(const std::vector<Tok> &toks, size_t i) {
+  if (i == 0) return false;
+  const Tok &prev = toks[i - 1];
+  if (prev.is_id("class") || prev.is_id("struct") || prev.is_id("union") || prev.is_id("enum") ||
+      prev.is_id("namespace") || prev.is_id("typename") || prev.is_id("define") ||
+      (prev.is_id("using") && i + 1 < toks.size() && toks[i + 1].kind == EDG_TOK_ASSIGN)) {
+    return true;
+  }
+  if (i + 1 >= toks.size()) return false;
+  const int next = toks[i + 1].kind;
+  /* An enumerator: back to the brace of an `enum`. */
+  if (prev.kind == EDG_TOK_LBRACE || prev.kind == EDG_TOK_COMMA) {
+    for (size_t k = i; k-- > 0;) {
+      if (toks[k].kind == EDG_TOK_SEMI || toks[k].kind == EDG_TOK_RPAREN) break;
+      if (toks[k].is_id("enum")) return true;
+    }
+  }
+  if (next != EDG_TOK_SEMI && next != EDG_TOK_ASSIGN && next != EDG_TOK_COMMA && next != EDG_TOK_RPAREN &&
+      next != EDG_TOK_LPAREN && next != EDG_TOK_LBRACKET && next != EDG_TOK_LBRACE && next != EDG_TOK_COLON &&
+      next != EDG_TOK_GT) {
+    return false;
+  }
+  /* The type before the name. */
+  size_t k = i - 1;
+  bool declarator = false;
+  while (k > 0 && (toks[k].kind == EDG_TOK_STAR || toks[k].kind == EDG_TOK_AMP)) --k, declarator = true;
+  const Tok &type = toks[k];
+  if (type.kind == EDG_TOK_GT || type.kind == EDG_TOK_RBRACE) return true;
+  static const std::unordered_set<std::string> not_types = {"return", "case",   "goto",  "new",   "delete",
+                                                            "throw",  "sizeof", "else",  "using", "operator",
+                                                            "co_return", "co_await", "co_yield"};
+  /* Keywords such as `int` and `void` are not identifier tokens. */
+  const bool word = !type.text.empty() && (isalpha((unsigned char)type.text[0]) || type.text[0] == '_');
+  if (!word || not_types.count(type.text)) return false;
+  if (!declarator) return true;
+  /* `a * b` is a declaration only where one can start. */
+  if (k == 0) return true;
+  const int before = toks[k - 1].kind;
+  return before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
+         before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || toks[k - 1].is_id("const") ||
+         toks[k - 1].is_id("static") || before == EDG_TOK_COLON_COLON;
+}
+
 std::vector<Scope> token_scopes(const std::vector<Tok> &toks) {
   std::vector<Scope> out(toks.size());
   std::vector<Scope> stack(1);
   size_t head = 0; /* first token after the last `;`, `{` or `}` */
   for (size_t i = 0; i < toks.size(); ++i) {
     out[i] = stack.back();
+    /* `extern "C" int f(void);` has C linkage without braces too. */
+    out[i].extern_c |= head + 1 < toks.size() && toks[head].is_id("extern") && toks[head + 1].text == "\"C\"";
     if (toks[i].kind == EDG_TOK_LBRACE) {
       size_t b = head;
       if (b < i && toks[b].is_id("template") && b + 1 < i && toks[b + 1].kind == EDG_TOK_LT) {
@@ -1062,6 +1120,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_using = is_cpp && filter.is_enabled("modernize-use-using");
   const bool do_bool_lit = is_cpp && filter.is_enabled("modernize-use-bool-literals");
   const bool do_void_arg = is_cpp && filter.is_enabled("modernize-redundant-void-arg");
+  const std::vector<Scope> void_scopes = do_void_arg ? token_scopes(toks) : std::vector<Scope>();
   const bool do_simp_bool = filter.is_enabled("readability-simplify-boolean-expr");
   const bool do_red_cf = filter.is_enabled("readability-redundant-control-flow");
   const bool do_red_acc = is_cpp && filter.is_enabled("readability-redundant-access-specifiers");
@@ -1128,8 +1187,8 @@ void check_extra_token_rules(const SourceBuffer &buf,
       out.push_back(std::move(d));
     }
 
-    /* 5. modernize-redundant-void-arg: `foo(void)` in C++ */
-    if (do_void_arg && t.kind == EDG_TOK_LPAREN && i + 2 < n &&
+    /* 5. modernize-redundant-void-arg: `foo(void)` in C++, not with C linkage */
+    if (do_void_arg && !void_scopes[i].extern_c && t.kind == EDG_TOK_LPAREN && i + 2 < n &&
         toks[i + 1].is_id("void") && toks[i + 2].kind == EDG_TOK_RPAREN &&
         i > 0 && toks[i - 1].kind == EDG_TOK_IDENTIFIER &&
         !toks[i - 1].is_id("sizeof") && !toks[i - 1].is_id("alignof")) {
@@ -2103,21 +2162,21 @@ void check_wave3_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 12. bugprone-reserved-identifier: declaration of `_Upper` or `__name` (excluding builtins) */
-    if (do_reserved && t.kind == EDG_TOK_IDENTIFIER && t.text.size() >= 2 && t.text[0] == '_' &&
-        (t.text[1] == '_' || (t.text[1] >= 'A' && t.text[1] <= 'Z')) &&
-        t.text.rfind("__builtin_", 0) != 0 && t.text != "__func__" &&
-        t.text != "__FUNCTION__" && t.text != "__PRETTY_FUNCTION__" &&
-        t.text != "__attribute__" && t.text != "__asm__" && t.text != "__restrict" &&
-        t.text != "__restrict__" && t.text != "__global__" && t.text != "__device__" &&
-        t.text != "__host__" && t.text != "__shared__" &&
-        i > 0 && (toks[i - 1].is_id("int") || toks[i - 1].is_id("void") ||
-                  toks[i - 1].is_id("class") || toks[i - 1].is_id("struct") ||
-                  toks[i - 1].is_id("double") || toks[i - 1].is_id("char")) &&
-        reported_reserved.insert(t.text).second) {
-      out.push_back({buf.path, t.line, t.col, "bugprone-reserved-identifier",
-                     "declaration uses identifier '" + t.text + "', which is a reserved identifier",
-                     {}, false});
+    /* 12. bugprone-reserved-identifier: a declared `_Upper` or `a__b` name, or `_lower` at global scope */
+    if (do_reserved && t.kind == EDG_TOK_IDENTIFIER && is_reserved_spelling(t.text) &&
+        declares_name(toks, i)) {
+      const bool everywhere = t.text.find("__") != std::string::npos ||
+                              (t.text.size() > 1 && t.text[0] == '_' && t.text[1] >= 'A' && t.text[1] <= 'Z');
+      const bool global_only = !everywhere && t.text[0] == '_' && brace_depth == 0 && i + 1 < n &&
+                               (toks[i + 1].kind == EDG_TOK_SEMI || toks[i + 1].kind == EDG_TOK_ASSIGN ||
+                                toks[i + 1].kind == EDG_TOK_LPAREN || toks[i + 1].kind == EDG_TOK_LBRACKET);
+      if ((everywhere || global_only) && reported_reserved.insert(t.text).second) {
+        out.push_back({buf.path, t.line, t.col, "bugprone-reserved-identifier",
+                       "declaration uses identifier '" + t.text +
+                           (everywhere ? "', which is a reserved identifier"
+                                       : "', which is reserved in the global namespace"),
+                       {}, false});
+      }
     }
 
     /* 13. bugprone-standalone-empty: `v.empty();` as a standalone statement */
@@ -2220,7 +2279,9 @@ void check_wave3_rules(const SourceBuffer &buf,
         ++j;
       }
       if (j + 1 < n && toks[j].kind == EDG_TOK_COLON_COLON && toks[j + 1].is_id("value")) {
-        out.push_back({buf.path, t.line, t.col, "modernize-type-traits",
+        /* clang-tidy reports at the start of the qualified name. */
+        const Tok &first = i >= 3 && toks[i - 3].kind == EDG_TOK_COLON_COLON ? toks[i - 3] : toks[i - 2];
+        out.push_back({buf.path, first.line, first.col, "modernize-type-traits",
                        "use c++17 style variable templates ('" + t.text + "_v')", {}, false});
       }
     }
@@ -5834,6 +5895,18 @@ void run_tier1_checks(const SourceBuffer &buf,
   if (do_macro) check_macro_parentheses(buf, macros, out_diags);
   if (do_macro_rep) check_macro_repeated_side_effects(buf, macros, code, out_diags);
   if (do_macro_use) check_macro_usage(buf, defines, out_diags);
+  if (filter.is_enabled("bugprone-reserved-identifier")) {
+    for (const RawDefine &rd : defines) {
+      const bool upper = rd.name.size() > 1 && rd.name[0] == '_' && rd.name[1] >= 'A' && rd.name[1] <= 'Z';
+      /* A definition of a feature-test macro such as _GNU_SOURCE is meant. */
+      const bool feature = rd.name.size() > 7 && rd.name.compare(rd.name.size() - 7, 7, "_SOURCE") == 0;
+      if (!feature && is_reserved_spelling(rd.name) && (upper || rd.name.find("__") != std::string::npos)) {
+        out_diags.push_back({buf.path, rd.line, rd.col, "bugprone-reserved-identifier",
+                             "declaration uses identifier '" + rd.name + "', which is a reserved identifier",
+                             {}, false});
+      }
+    }
+  }
   if (do_dep_hdr) check_deprecated_headers(buf, includes, out_diags);
   if (do_dup_inc) check_duplicate_include(buf, includes, out_diags);
   if (do_braces || do_semi || do_clone || do_else_after_ret) {
