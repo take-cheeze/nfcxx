@@ -45,9 +45,14 @@
 
 namespace Concurrency {
 
+// MSVC's get_error_code() is an HRESULT; here it is E_FAIL for all of them
 class runtime_exception : public std::runtime_error {
  public:
-  explicit runtime_exception(const char *what) : std::runtime_error(what) {}
+  explicit runtime_exception(const char *what, int code = (int)0x80004005) : std::runtime_error(what), code_(code) {}
+  int get_error_code() const { return code_; }
+
+ private:
+  int code_;
 };
 class invalid_compute_domain : public runtime_exception {
  public:
@@ -61,9 +66,11 @@ class unsupported_feature : public runtime_exception {
  public:
   using runtime_exception::runtime_exception;
 };
+// never thrown: nothing here takes a device away
 class accelerator_view_removed : public runtime_exception {
  public:
   using runtime_exception::runtime_exception;
+  int get_view_removed_reason() const { return get_error_code(); }
 };
 
 enum access_type { access_type_none, access_type_read, access_type_write, access_type_read_write, access_type_auto };
@@ -232,8 +239,8 @@ class accelerator_view {
   accelerator get_accelerator() const;
   bool get_is_debug() const { return false; }
   unsigned get_version() const { return 0x000b0000; }
-  void flush() {}
-  void wait() {}
+  void flush() const {}
+  void wait() const {}
   completion_future create_marker() const;
   friend bool operator==(const accelerator_view &, const accelerator_view &) { return true; }
   friend bool operator!=(const accelerator_view &, const accelerator_view &) { return false; }
@@ -518,6 +525,8 @@ template <class T, int N> class array_view {
   explicit array_view(T (&src)[Size]) : array_view(extent_t(Size), &src[0]) {}
 
   array_view(array<U, N> &a);
+  // MSVC also binds a temporary array here; the view keeps its data alive
+  array_view(array<U, N> &&a) : array_view(static_cast<array<U, N> &>(a)) {}
   template <class V = T, std::enable_if_t<std::is_const<V>::value, int> = 0> array_view(const array<U, N> &a);
   template <class V, std::enable_if_t<std::is_same<const V, T>::value && !std::is_same<V, T>::value, int> = 0>
   array_view(const array_view<V, N> &o) : extent(o.extent) { copy_fields(o); retain(); }
@@ -623,6 +632,8 @@ template <class T, int N> class array_view {
     r.retain();
     return r;
   }
+
+  template <class D> void copy_to(D &&dest) const { copy(*this, static_cast<D &&>(dest)); }
 
   T *data() const {
     static_assert(N == 1, "data() needs a view of rank 1");
@@ -808,11 +819,29 @@ template <class T, int N> class array {
   decltype(auto) operator[](int i) { return view_[i]; }
   decltype(auto) operator()(int i) { return view_[i]; }
   array_view<T, N> section(const index_t &origin, const extent_t &e) { return view_.section(origin, e); }
+  array_view<T, N> section(const index_t &origin) { return view_.section(origin); }
   array_view<T, N> section(const extent_t &e) { return view_.section(e); }
+  array_view<const T, N> section(const index_t &origin, const extent_t &e) const { return const_view().section(origin, e); }
+  array_view<const T, N> section(const index_t &origin) const { return const_view().section(origin); }
+  array_view<const T, N> section(const extent_t &e) const { return const_view().section(e); }
+  template <int M = N, std::enable_if_t<M == 1, int> = 0> array_view<T, N> section(int i0, int e0) {
+    return view_.section(i0, e0);
+  }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> array_view<T, N> section(int i0, int i1, int e0, int e1) {
+    return view_.section(i0, i1, e0, e1);
+  }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0>
+  array_view<T, N> section(int i0, int i1, int i2, int e0, int e1, int e2) { return view_.section(i0, i1, i2, e0, e1, e2); }
+  template <int M = N, std::enable_if_t<M == 2, int> = 0> const T &operator()(int i0, int i1) const { return view_(i0, i1); }
+  template <int M = N, std::enable_if_t<M == 3, int> = 0> const T &operator()(int i0, int i1, int i2) const {
+    return view_(i0, i1, i2);
+  }
+  template <class D> void copy_to(D &&dest) const { copy(*this, static_cast<D &&>(dest)); }
   template <int K> array_view<T, K> view_as(const ::Concurrency::extent<K> &e) { return view_.view_as(e); }
   template <class V> array_view<V, 1> reinterpret_as() { return view_.template reinterpret_as<V>(); }
-  T *data() { return view_.data(); }
-  const T *data() const { return view_.data(); }
+  // an array is contiguous at any rank
+  T *data() { return &view_.at(0); }
+  const T *data() const { return &view_.at(0); }
   operator std::vector<T>() const {
     std::vector<T> r(extent.size());
     for (size_t k = 0; k < r.size(); k++) r[k] = view_.at((int)k);
@@ -821,6 +850,7 @@ template <class T, int N> class array {
 
  private:
   array_view<T, N> view_;
+  array_view<const T, N> const_view() const { return array_view<const T, N>(view_); }
   void track() {
 #ifndef __NFCXX_SYCL_DEVICE__
     std::lock_guard<std::recursive_mutex> lock(details::rt().mutex);
@@ -997,9 +1027,11 @@ inline float atomic_exchange(float *p, float v) { return sycl::atomic_ref<float>
 // ------------------------------------------------------------------------------------------------ math
 
 // the float functions of <amp_math.h>; both namespaces give the same results here
-#define NFCXX_AMP_MATH1(n) inline float n(float x) { return sycl::n(x); } inline float n##f(float x) { return sycl::n(x); }
+#define NFCXX_AMP_MATH1(n) \
+  inline float n(float x) restrict(amp) { return sycl::n(x); } inline float n##f(float x) restrict(amp) { return sycl::n(x); }
 #define NFCXX_AMP_MATH2(n) \
-  inline float n(float x, float y) { return sycl::n(x, y); } inline float n##f(float x, float y) { return sycl::n(x, y); }
+  inline float n(float x, float y) restrict(amp) { return sycl::n(x, y); } \
+  inline float n##f(float x, float y) restrict(amp) { return sycl::n(x, y); }
 #define NFCXX_AMP_MATH                                                                                       \
   NFCXX_AMP_MATH1(sqrt) NFCXX_AMP_MATH1(rsqrt) NFCXX_AMP_MATH1(exp) NFCXX_AMP_MATH1(exp2)                   \
   NFCXX_AMP_MATH1(log) NFCXX_AMP_MATH1(log2) NFCXX_AMP_MATH1(sin) NFCXX_AMP_MATH1(cos)                      \
@@ -1018,33 +1050,33 @@ namespace precise_math { NFCXX_AMP_MATH }
 
 // HLSL's intrinsics. Missing: noise (HLSL no longer has it either) and direct3d_printf and friends.
 namespace direct3d {
-inline float abs(float x) { return sycl::fabs(x); }
-inline int abs(int x) { return x < 0 ? (int)(0u - (unsigned)x) : x; }
-inline float clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
-inline int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
-inline int imax(int a, int b) { return a > b ? a : b; }
-inline int imin(int a, int b) { return a < b ? a : b; }
-inline unsigned umax(unsigned a, unsigned b) { return a > b ? a : b; }
-inline unsigned umin(unsigned a, unsigned b) { return a < b ? a : b; }
-inline float mad(float x, float y, float z) { return x * y + z; }
-inline int mad(int x, int y, int z) { return x * y + z; }
-inline unsigned mad(unsigned x, unsigned y, unsigned z) { return x * y + z; }
-inline float radians(float degrees) { return degrees * 0.01745329251994f; }
-inline float rcp(float x) { return 1.0f / x; }
-inline float saturate(float x) { return x > 1.0f ? 1.0f : x > 0.0f ? x : 0.0f; }
-inline int sign(float x) { return (x > 0.0f) - (x < 0.0f); }
-inline int sign(int x) { return (x > 0) - (x < 0); }
-inline float step(float edge, float x) { return x >= edge ? 1.0f : 0.0f; }
-inline float smoothstep(float lo, float hi, float x) {
+inline float abs(float x) restrict(amp) { return sycl::fabs(x); }
+inline int abs(int x) restrict(amp) { return x < 0 ? (int)(0u - (unsigned)x) : x; }
+inline float clamp(float x, float lo, float hi) restrict(amp) { return x < lo ? lo : x > hi ? hi : x; }
+inline int clamp(int x, int lo, int hi) restrict(amp) { return x < lo ? lo : x > hi ? hi : x; }
+inline int imax(int a, int b) restrict(amp) { return a > b ? a : b; }
+inline int imin(int a, int b) restrict(amp) { return a < b ? a : b; }
+inline unsigned umax(unsigned a, unsigned b) restrict(amp) { return a > b ? a : b; }
+inline unsigned umin(unsigned a, unsigned b) restrict(amp) { return a < b ? a : b; }
+inline float mad(float x, float y, float z) restrict(amp) { return x * y + z; }
+inline int mad(int x, int y, int z) restrict(amp) { return x * y + z; }
+inline unsigned mad(unsigned x, unsigned y, unsigned z) restrict(amp) { return x * y + z; }
+inline float radians(float degrees) restrict(amp) { return degrees * 0.01745329251994f; }
+inline float rcp(float x) restrict(amp) { return 1.0f / x; }
+inline float saturate(float x) restrict(amp) { return x > 1.0f ? 1.0f : x > 0.0f ? x : 0.0f; }
+inline int sign(float x) restrict(amp) { return (x > 0.0f) - (x < 0.0f); }
+inline int sign(int x) restrict(amp) { return (x > 0) - (x < 0); }
+inline float step(float edge, float x) restrict(amp) { return x >= edge ? 1.0f : 0.0f; }
+inline float smoothstep(float lo, float hi, float x) restrict(amp) {
   const float t = saturate((x - lo) / (hi - lo));
   return t * t * (3.0f - 2.0f * t);
 }
-inline unsigned countbits(unsigned x) {
+inline unsigned countbits(unsigned x) restrict(amp) {
   x -= (x >> 1) & 0x55555555u;
   x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
   return (((x + (x >> 4)) & 0x0f0f0f0fu) * 0x01010101u) >> 24;
 }
-inline unsigned reversebits(unsigned x) {
+inline unsigned reversebits(unsigned x) restrict(amp) {
   x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
   x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);
   x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4);
@@ -1052,14 +1084,14 @@ inline unsigned reversebits(unsigned x) {
   return (x >> 16) | (x << 16);
 }
 // the position of the highest or lowest bit that is set (of a negative int, the highest that is clear); -1 for none
-inline int firstbithigh(unsigned x) {
+inline int firstbithigh(unsigned x) restrict(amp) {
   int n = -1;
   for (; x; x >>= 1) n++;
   return n;
 }
-inline int firstbithigh(int x) { return firstbithigh((unsigned)(x < 0 ? ~x : x)); }
-inline int firstbitlow(unsigned x) { return x ? (int)countbits((x & (0u - x)) - 1u) : -1; }
-inline int firstbitlow(int x) { return firstbitlow((unsigned)x); }
+inline int firstbithigh(int x) restrict(amp) { return firstbithigh((unsigned)(x < 0 ? ~x : x)); }
+inline int firstbitlow(unsigned x) restrict(amp) { return x ? (int)countbits((x & (0u - x)) - 1u) : -1; }
+inline int firstbitlow(int x) restrict(amp) { return firstbitlow((unsigned)x); }
 }  // namespace direct3d
 
 }  // namespace Concurrency
