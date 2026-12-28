@@ -129,7 +129,7 @@ jobs:
           path: |
             build/edg-hex
             build/edg-hex-base
-          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
+          key: hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-complex.sh', 'be/nfcxx_c99_complex.c', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/setup-edg-hexagon.sh', 'scripts/hexagon-predef.rb', '3rd/edg/cmake/macro-conf/support/target/linux_riscv32/base.cmakedef') }}
           restore-keys: |
             hexagon-edg-v2-${{ runner.os }}-${{ steps.hexagon-key.outputs.edg }}-
 
