@@ -122,7 +122,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
 | sizes and formats | `scale scale2ref format noformat null copy fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
-| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans`, and `erosion` and `dilation` with thresholds |
+| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
 | alpha, and what is keyed | `alphaextract alphamerge colorkey colorhold chromakey lumakey hsvkey hsvhold despill` |
@@ -130,7 +130,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | wavelets | `vaguedenoiser owdenoise` |
 | pictures of a sphere | `v360` |
 | an expression for each pixel | `geq` |
-| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo stereo3d` |
+| planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il fieldorder drawbox drawgrid delogo removelogo stereo3d` |
 | the whole frame's sum, least and largest | `maskfun normalize` |
 | an element that is a second video | `morpho` |
 | a radius for each pixel from a second video | `varblur` |
@@ -140,7 +140,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect` |
 
-That is 169 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 56%, on 17 of its pixel
+That is 172 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 57%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last three rows `vision_filters_time.py`, `vision_ffmpeg_time.py`), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -194,6 +194,9 @@ frame, and `noise` has no flags `t` and `a` for the same reason. `perspective` i
 floats of all its pixels must be added in ffmpeg's order), `colorspace` with an odd size or error diffusion.
 `nlmeans` is refused with a research window above 15 (its default), `pp7` without `qp`, `vaguedenoiser=type=bayes`, whose thresholds are sums over the frame, and `bitplanenoise` without `filter=1`. So is `owdenoise=cs=0` on subsampled formats: 6.1.1 copies the chroma with the
 luma's size, and aborts. Another build of 6.1.1 was seen to round differently (by up to 2) from yuv420p to rgb24 at widths below 16; the models are what the stock build gives.
+`smartblur` and `sab` blur through swscale (the same columns as `scale`: a 16-bit product each, but the last two rows in C), so they need an x86 build
+of ffmpeg with its assembly; one built with `--disable-x86asm` writes wrong pixels for `smartblur`, not the ones the model gives. `smartblur` and `sab` refuse a plane smaller than a filter. `removelogo`
+takes its mask only as a binary PGM of the frame's size, and even frame sizes: 6.1.1 leaves a chroma column or row of odd ones unwritten.
 Filters that only measure (`blackdetect`, `cropdetect`, `signalstats`, ...) are not counted and not accepted: what they are for is not in the pixels.
 
 Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a

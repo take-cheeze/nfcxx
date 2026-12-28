@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -290,6 +291,30 @@ BRANCHES += [(f, v + ",format=rgb24") for f in ("yuv420p", "gray") for v in ("wa
              if f != "gray" or v != "vectorscope=color"]
 
 
+# The blurs that go by a second picture of the frame, which swscale makes, and what is the mean around a logo
+BRANCHES += [(f, "smartblur" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p")
+             for o in ("", "=2:.8", "=1.5:-.7", "=5:-1:0", "=.1:1", "=1:1:10", "=3:.5:-8", "=2:1:30:1:-1:-30", "=lr=4:ls=1:cr=.5:cs=.3:ct=3")]
+BRANCHES += [(f, "sab" + o) for f in ("yuv420p", "yuv422p", "yuv444p")
+             for o in ("", "=2", "=4:2:100", "=.1:.1:.1", "=1.3:.7:5", "=lr=3:lpfr=2:ls=20:cr=1:cpfr=.3:cs=2")]
+
+
+def logo_masks(folder):
+    """(size, path) of masks for removelogo: boxes, specks, one that is all logo and one that has none."""
+    for i, (w, h) in enumerate(((64, 48), (30, 22), (54, 38), (20, 16), (40, 30), (24, 26))):
+        rng = np.random.default_rng(i)
+        mask = np.zeros((h, w), np.uint8)
+        for y, x in ((0, 0), (h // 2, w // 3), (h // 4, w - 7)):
+            mask[y:y + h // 3 + i, x:x + w // 4 + i] = 17 + 40 * i
+        if i == 1:
+            mask[rng.random((h, w)) < .05] = 200
+        if i in (3, 5):
+            mask[:] = 255 if i == 3 else 16
+        path = os.path.join(folder, f"logo{i}.pgm")
+        with open(path, "wb") as f:
+            f.write(b"P5\n%d %d\n255\n" % (w, h) + mask.tobytes())
+        yield (w, h), path
+
+
 # Conversions and scaling, with what follows the filters on the command line
 SCALES = [(f, c, "") for f, c in (
     ("yuv420p", "scale=97:41"), ("yuv420p", "scale=iw*2:ih*2:flags=bilinear"), ("yuv420p", "scale=20:-2"), ("yuv420p", "scale=w=-4:h=in_h/2"),
@@ -428,6 +453,7 @@ def commands():
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
+    cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
     maybe = list(random_scales(random.Random(int(os.environ.get("SEED", "4")))))
