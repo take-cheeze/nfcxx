@@ -7125,7 +7125,7 @@ std::vector<std::pair<int, std::string>> core_guard_arms(const Shared &sh, const
                                                          bool main_kind = false, bool for_guard = true) {
   std::vector<std::pair<int, std::string>> arms;
   if (!g_recv_guards || !bindable_name(sh, name) || g_chain_unknown_global || g_subclass_unknown ||
-      g_binding.foreign_singletons.count(name) != 0)
+      g_binding.foreign_singletons.count(name) != 0 || mruby_builtin_name(name) || core_extra_method(name, n) >= 0)
     return arms;
   const bool heap_ok = !for_guard || !word_layout() || g_value_bytes == g_pointer_bytes;
   const auto named = sh.methods_named.find(name);
