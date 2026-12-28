@@ -2053,8 +2053,36 @@ struct SFn {
 
 // ------------------------------------------------------------------ the module
 
+namespace {
+// Zero-cost exception tables (the Ruby's strip_eh_tables): nothing unwinds on this target, so a function's landing pads,
+// its table header and its exception states are dropped. A throw is still refused where it is (its __cxa_throw call).
+bool head_in(const Node &x, std::initializer_list<const char *> names) {
+  const std::string *h = head_of(x);
+  return h && std::any_of(names.begin(), names.end(), [&](const char *n) { return *h == n; });
+}
+
+void drop_forms(Node &x, std::initializer_list<const char *> names) {
+  x.items.erase(std::remove_if(x.items.begin(), x.items.end(), [&](const Node &y) { return head_in(y, names); }), x.items.end());
+}
+
+void strip_eh_stmts(Node &x) {
+  if (!x.is_list()) return;
+  drop_forms(x, {"eh-state", "eh-inline-begin", "eh-inline-end", "eh-state-outer"});
+  for (Node &y : x.items) strip_eh_stmts(y);
+}
+
+void strip_eh_tables(std::vector<Node> &forms) {
+  for (Node &f : forms) {
+    if (!head_in(f, {"function"})) continue;
+    drop_forms(f, {"eh-types", "eh-noexcept", "eh-spec", "eh-pad", "eh-spec-pad"});
+    strip_eh_stmts(f);
+  }
+}
+}  // namespace
+
 Emitted emit_module(const std::string &src, bool kernel_cl, bool no_div_trap, bool no_checks) {
   std::vector<Node> forms = read_forms(src);
+  strip_eh_tables(forms);
   Mod mod;
   std::unordered_map<std::string, int64_t> sizes;
   // function name => the sub-group size its [[sycl::reqd_sub_group_size(N)]] asks for (be/nfcxx_ir.c)
