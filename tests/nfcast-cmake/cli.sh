@@ -211,6 +211,11 @@ for from in "-DCMAKE_PREFIX_PATH=$tmp/pki" "-Dpk_DIR=$tmp/pkb"; do
   is "and it links ${from%%=*}" "$("u${from%%=*}/u")" "7"
 done
 
+# a C++ only project names no C compiler: GenerateExportHeader took an unversioned one for too old and exported nothing
+mkdir -p gx
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(gx CXX)\nmessage("c=[${CMAKE_COMPILER_IS_GNUCC}]")\n' > gx/CMakeLists.txt
+is "no C compiler id without C" "$("$cm" -S gx -B gxb 2>&1 | grep '^c=')" "c=[]"
+
 # what is not supported is refused
 "$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1
 [ "${CMAKE:-}" = cmake ] || is "another generator is refused" "$? $(ls other 2>/dev/null)" "1 "

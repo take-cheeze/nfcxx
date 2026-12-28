@@ -1507,6 +1507,9 @@ void enable_library_arch(Impl& I, Task& t, bool c_lang, bool cxx_lang) {
   // CMAKE_<LANG>_COMPILER_LOADED: the language is enabled (the Find modules test it)
   if (c_lang) I.set_var(t, "CMAKE_C_COMPILER_LOADED", "1");
   if (cxx_lang) I.set_var(t, "CMAKE_CXX_COMPILER_LOADED", "1");
+  // only for an enabled language: GenerateExportHeader takes CMAKE_COMPILER_IS_GNUCC with no version for an old GCC
+  if (c_lang && I.var(t, "CMAKE_C_COMPILER_ID").value_or("") == "GNU") I.set_var(t, "CMAKE_COMPILER_IS_GNUCC", "1");
+  if (cxx_lang && I.var(t, "CMAKE_CXX_COMPILER_ID").value_or("") == "GNU") I.set_var(t, "CMAKE_COMPILER_IS_GNUCXX", "1");
   // the GLOBAL property ENABLED_LANGUAGES, which the Check* modules test
   std::string& enabled = I.global_props["ENABLED_LANGUAGES"];
   for (const char* lang : {"C", "CXX"}) {
@@ -4047,17 +4050,19 @@ void b_find_package(Impl& I, Task& t, const Cmd& c, Args& a) {
   if (is_true_value(I.var(t, "CMAKE_REQUIRE_FIND_PACKAGE_" + name).value_or(""))) required = true;
   // the variables the find module reads (set in the caller's scope, as CMake does); a call clears the last call's
   std::string base = name + "_FIND_";
-  for (const char* v : {"REQUIRED", "QUIETLY", "VERSION", "VERSION_EXACT", "COMPONENTS"}) I.unset_var(t, base + v);
+  for (const char* v : {"REQUIRED", "QUIETLY", "VERSION", "VERSION_EXACT", "COMPONENTS", "VERSION_MAJOR", "VERSION_MINOR",
+                        "VERSION_PATCH", "VERSION_TWEAK", "VERSION_COUNT"})
+    I.unset_var(t, base + v);
   if (required) I.set_var(t, base + "REQUIRED", "1");
   if (quiet) I.set_var(t, base + "QUIETLY", "1");
   if (exact) I.set_var(t, base + "VERSION_EXACT", "1");
-  if (!version.empty()) I.set_var(t, base + "VERSION", version);
-  {
+  if (!version.empty()) {
+    I.set_var(t, base + "VERSION", version);
     static const char* const keys[] = {"MAJOR", "MINOR", "PATCH", "TWEAK"};
     std::size_t from = 0, count = 0;
     for (std::size_t k = 0; k < 4; ++k) {
       std::string part = "0";
-      if (!version.empty() && from <= version.size()) {
+      if (from <= version.size()) {
         std::size_t to = std::min(version.find('.', from), version.size());
         part = version.substr(from, to - from);
         from = to + 1, ++count;

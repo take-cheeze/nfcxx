@@ -1489,8 +1489,6 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #elif defined(__GNUC__)
   put("CMAKE_CXX_COMPILER_ID", "GNU");
   put("CMAKE_C_COMPILER_ID", "GNU");
-  put("CMAKE_COMPILER_IS_GNUCC", "1");
-  put("CMAKE_COMPILER_IS_GNUCXX", "1");
 #if !defined(__APPLE__)
   for (const std::string lang : {"C", "CXX"}) {  // what CheckPIESupported tries
     put(("_CMAKE_" + lang + "_PIE_MAY_BE_SUPPORTED_BY_LINKER").c_str(), "1");
