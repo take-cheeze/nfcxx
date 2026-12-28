@@ -99,6 +99,14 @@ struct Ranges {
         const R a = of(d->a, c, depth + 1);
         return {std::floor(a.lo), std::ceil(a.hi), a.nan};
       }
+      case Div: {   // by what is never 0: finite numbers give no NaN
+        const R a = of(d->a, c, depth + 1), b = of(d->b, c, depth + 1);
+        if (a.nan || b.nan || !std::isfinite(a.lo) || !std::isfinite(a.hi) || !std::isfinite(b.lo) || !std::isfinite(b.hi) || (b.lo <= 0 && b.hi >= 0)) return R();
+        const double p[4] = {a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi};
+        R r;
+        r.lo = *std::min_element(p, p + 4), r.hi = *std::max_element(p, p + 4), r.nan = false;
+        return rounded(r, c);
+      }
       case Mul:
         if (d->a == d->b) {
           const R a = of(d->a, c, depth + 1);

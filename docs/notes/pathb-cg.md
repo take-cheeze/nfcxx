@@ -342,14 +342,17 @@ Taken:
   the index itself as a value, several inductions;
 - `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
-- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written;
+- with `-Y`, bytes at every second or third place (rgb24, a halved plane), at 8 pixels a step or more: a load shuffles the bytes it needs
+  out of 8 or 16 bytes at a time (`vpshufb`), none before the first or after the last byte that the loop reads. Stores are written only when every
+  byte of a step is stored, without an access of the same array in between. `tests/vectorize/stride.sh`.
 
 Left scalar, because the vectors would touch memory that the scalar loop does not:
 
 - a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
   thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
   `vpmaskmov` for elements of 4 and 8 bytes;
-- a store at every other element (QBE writes the ones between back).
+- a store at every other element (QBE writes the ones between back), and at some bytes of each two or three.
 
 And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
@@ -369,10 +372,11 @@ for all of the dividend's values when it is chosen. SSE2 has the smaller and lar
 
 **Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a
 float fits its integer goes away behind a clamp, and no longer is a second exit. With `-M` `sqrt`, `fmin` and `fmax` (and the `f` ones) are instructions: `sqrt` where its argument cannot be
-below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
+below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN (a converted integer, or a
+quotient of finite numbers by what is never 0), which is what `minps` gives back. A module that defines one of
 those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
-**Overlap.** Up to 32 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+**Overlap.** Up to 160 pairs of arrays are compared before the loop, and a loop has up to 256 accesses (a window of 11 x 11 of two planes). Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
 Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:

@@ -99,7 +99,15 @@ struct Vectorizer {
     int64_t zero = 0;      // OFF of ROOT, which is the address of the first access with this sum
     int with = -1;         // the access of the other elements, of two in turn
     bool first = false;    // (it is the one behind it)
+    int group = -1;        // of bytes that are each second or third one: groups
   };
+  // Accesses of one kind (packed) that are a step apart at most: they are made together, with pshufb
+  struct Group {
+    std::vector<int> of;   // in the order of the body
+    int low = 0;           // the one of the lowest address
+    std::vector<Ref> got;  // of loads, the bytes at each distance from it
+  };
+  std::vector<Group> groups;
   struct Check {           // an index of 32 bits that has to stay in its range
     Ref r;
     int64_t coef;
@@ -170,11 +178,12 @@ struct Vectorizer {
     return i.k == Out && !in[r] && isfp(f.tmp[r].cls) == isfp(c) && (f.tmp[r].cls == c || c == W);
   }
   bool access(Item &t, Ref at, uint8_t cls, int size, bool store) {
-    if (acc.size() >= 48) return no("more than 48 accesses to memory", t.i.loc);
+    if (acc.size() >= 256) return no("more than 256 accesses to memory", t.i.loc);
     if (at <= 0 || f.tmp[at].cls != L || info[at].k != Lin) return no("an address that does not go on by a constant (an index out of memory)", t.i.loc);
     int64_t c = info[at].coef;
     if (!c) return no(store ? "a store to one place" : "a load from one place, which the loop may write", t.i.loc);
-    if (c != size && c != -size && (c != 2 * size || size != width(cls))) return no("an address that goes on by more than an element", t.i.loc);
+    const bool bytes = size == 1 && (c == 2 || c == 3) && opt.avx && !opt.rvv;   // each second or third byte
+    if (!bytes && c != size && c != -size && (c != 2 * size || size != width(cls))) return no("an address that goes on by more than an element", t.i.loc);
     Acc a{at, at, 0, c, size, store, t.g};
     split(a, at, 1, 0);
     std::sort(a.sum.begin(), a.sum.end());
@@ -967,7 +976,47 @@ struct Vectorizer {
     }
   }
 
-  bool strided(const Acc &a) const { return a.coef == 2 * a.size; }
+  bool strided(const Acc &a) const { return a.size > 1 && a.coef == 2 * a.size; }
+  bool packed(const Acc &a) const { return a.size == 1 && (a.coef == 2 || a.coef == 3); }
+  // The groups of the packed accesses. Loads are made at the first of a group, so no store comes between its loads; stores at the
+  // last, so none of the group's memory does, and all of the bytes of a step are written: what is between is not to be.
+  bool group() {
+    groups.clear();
+    for (size_t x = 0; x < acc.size(); x++) {
+      if (!packed(acc[x])) continue;
+      if (vs != 32) return false;   // (why of the 32-byte attempt stays)
+      if (vf < 8) return no("each second or third byte next to a type of 8 bytes");
+      while (acc[x].group < 0) {
+        const Acc a = acc[x];
+        std::vector<int> may;
+        for (size_t y = x; y < acc.size(); y++) {
+          const Acc &b = acc[y];
+          if (!a.store && b.store) break;
+          if (packed(b) && b.group < 0 && b.root == a.root && b.coef == a.coef && b.store == a.store) may.push_back((int)y);
+        }
+        int low = (int)x;
+        for (int y : may)
+          if (acc[(size_t)y].off < acc[(size_t)low].off) low = y;
+        Group g;
+        g.low = low;
+        for (int y : may)
+          if (acc[(size_t)y].off - acc[(size_t)low].off < a.coef) g.of.push_back(y), acc[(size_t)y].group = (int)groups.size();
+        if (a.store) {
+          unsigned have = 0;
+          for (int y : g.of) {
+            const unsigned bit = 1u << (acc[(size_t)y].off - acc[(size_t)low].off);
+            if (have & bit) return no("two stores to one byte");
+            have |= bit;
+          }
+          if (have != (1u << a.coef) - 1) return no("a store to each second or third byte");
+          for (int z = g.of.front() + 1; z < g.of.back(); z++)
+            if (acc[(size_t)z].root == a.root && acc[(size_t)z].group != (int)groups.size()) return no("stores of each second or third byte with an access of the memory between them");
+        }
+        groups.push_back(std::move(g));
+      }
+    }
+    return true;
+  }
   bool samelane(const Acc &a, const Acc &b) const { return a.root == b.root && a.off == b.off && a.coef == b.coef && a.size == b.size; }
   struct Pair {            // two accesses that are compared in C: the second stands for all with its root, from LO bytes before it to HI behind it
     int first, second;
@@ -997,7 +1046,7 @@ struct Vectorizer {
     if (most > 8) return no("a type without vectors");
     if (f.isnum(from) && f.isnum(bound) && (step > 0 ? f.num(bound) - f.num(from) : f.num(from) - f.num(bound)) / (step > 0 ? step : -step) < vf) return no("fewer iterations than a vector has lanes");
     for (Acc &a : acc) {
-      a.with = -1, a.first = false;
+      a.with = -1, a.first = false, a.group = -1;
       if (a.coef > 0) forward = true;
       if (a.size * vf < 4) return no("elements too small next to the largest type of the loop");
     }
@@ -1028,6 +1077,7 @@ struct Vectorizer {
       if (known && !a.store) a.g = -1;   // (a load like others)
       else if (!avx || (a.size != 4 && a.size != 8) || strided(a)) return no(a.store ? "a store under a condition (4 and 8 bytes: with -mavx2)" : "a load under a condition (4 and 8 bytes: with -mavx2)");
     }
+    if (!group()) return false;
     // X comes before Y in the body. X of a later iteration came behind Y of an earlier one, and is before it now
     for (size_t x = 0; x < acc.size(); x++)
       for (size_t y = x + 1; y < acc.size(); y++) {
@@ -1054,7 +1104,7 @@ struct Vectorizer {
           if (d < b.size && d > -(int64_t)a.size) return no("an iteration that reads what one before it wrote");
         }
       }
-    return pairs.size() <= 32 || no("more than 32 pairs of arrays that could overlap");   // (a window of 11 rows and its output)
+    return pairs.size() <= 160 || no("more than 160 pairs of arrays that could overlap");   // (chromanr: a window of 11 x 11 of two planes)
   }
 
   // ---- what is built
@@ -1340,9 +1390,81 @@ struct Vectorizer {
   };
   std::vector<Two> twos;
   std::vector<Ref> wait;   // of a store that is made with a later one: its value
+  Ref shuffle(Ref v, const uint8_t *m) {   // the bytes of an X at the places M (0x80: 0)
+    uint64_t q[2];
+    for (int h = 0; h < 2; h++) {
+      q[h] = 0;
+      for (int k = 7; k >= 0; k--) q[h] = q[h] << 8 | m[8 * h + k];
+    }
+    return vecx(X, VShufb, W, v, vconst(X, q[0], q[1]));
+  }
+  // The bytes of a group of loads: for each distance from its lowest access, vf of them, coef apart. With 32 lanes, 16 at a time.
+  // What is read lies between the first and the last byte that the steps of this turn read.
+  void deinterleave(Group &g) {
+    const Acc &low = acc[(size_t)g.low];
+    const int s = (int)low.coef, lanes = vf > 16 ? 16 : vf;
+    int span = 0;
+    for (int y : g.of) span = std::max(span, (int)(acc[(size_t)y].off - low.off));
+    const int len = s * (lanes - 1) + span + 1, c = len >= 16 ? 16 : 8, chunks = (len + c - 1) / c;
+    g.got.assign((size_t)span + 1, 0);
+    std::vector<Ref> half((size_t)span + 1, 0);
+    for (int h = 0; h < vf / lanes; h++) {
+      std::vector<Ref> in((size_t)chunks);
+      for (int k = 0; k < chunks; k++) in[(size_t)k] = load(low, s * lanes * h + std::min(c * k, len - c), c);
+      for (int d = 0; d <= span; d++) {
+        bool wanted = false;
+        for (int y : g.of) wanted = wanted || acc[(size_t)y].off - low.off == d;
+        if (!wanted) continue;
+        Ref v = 0;
+        for (int k = 0; k < chunks; k++) {
+          const int from = std::min(c * k, len - c), before = k ? std::min(c * (k - 1), len - c) + c : 0;
+          uint8_t m[16];
+          bool any = false;
+          for (int i = 0; i < 16; i++) {
+            const int at = s * i + d;
+            const bool here = i < lanes && at >= before && at >= from && at < from + c;
+            m[i] = here ? (uint8_t)(at - from) : 0x80;
+            any = any || here;
+          }
+          if (!any) continue;
+          Ref part = shuffle(in[(size_t)k], m);
+          v = v ? vecx(X, VOr, W, v, part) : part;
+        }
+        if (!h) half[(size_t)d] = v;
+        if (vf > 16 && h) v = vecx(Y, VPair, L, half[(size_t)d], v);
+        g.got[(size_t)d] = v;
+      }
+    }
+  }
+  // The stores of a group: V has the bytes of each distance from the lowest, which go into the memory in turn
+  void interleave(const Group &g, const std::vector<Ref> &v) {
+    const Acc &low = acc[(size_t)g.low];
+    const int s = (int)low.coef, lanes = vf > 16 ? 16 : vf;
+    for (int h = 0; h < vf / lanes; h++) {
+      std::vector<Ref> x = v;
+      if (vf > 16)
+        for (Ref &r : x) r = vecx(X, VHalf, L, r, 0, h);
+      for (int from = 0; from < s * lanes; from += 16) {
+        const int c = std::min(16, s * lanes - from);
+        Ref o = 0;
+        for (int d = 0; d < s; d++) {
+          uint8_t m[16];
+          for (int i = 0; i < 16; i++) m[i] = i < c && (from + i) % s == d ? (uint8_t)((from + i) / s) : 0x80;
+          Ref part = shuffle(x[(size_t)d], m);
+          o = o ? vecx(X, VOr, W, o, part) : part;
+        }
+        store(low, s * lanes * h + from, c, o);
+      }
+    }
+  }
   Ref load(const Item &t) {
     const Acc &a = acc[(size_t)t.acc];
     const int w = width(t.i.cls), z = a.size;
+    if (packed(a)) {
+      Group &g = groups[(size_t)a.group];
+      if (t.acc == g.of.front()) deinterleave(g);
+      return widen(g.got[(size_t)(a.off - acc[(size_t)g.low].off)], 1, w, t.i.sign);
+    }
     if (strided(a) && opt.rvv) {
       Ins l;
       l.op = Maskload;
@@ -1413,6 +1535,14 @@ struct Vectorizer {
       s.loc = loc;
       f.blk[at].ins.push_back(s);
       return;
+    }
+    if (packed(a)) {
+      const Group &g = groups[(size_t)a.group];
+      wait[(size_t)t.acc] = narrow(v, w, 1, t.i.cls == W && within(range(t.i.a), 1, false));
+      if (t.acc != g.of.back()) return;
+      std::vector<Ref> of((size_t)a.coef);
+      for (int y : g.of) of[(size_t)(acc[(size_t)y].off - acc[(size_t)g.low].off)] = wait[(size_t)y];
+      return interleave(g, of);
     }
     if (strided(a)) {
       if (a.first) {

@@ -741,7 +741,7 @@ struct X64Sel : Sel {
           o.op = MMov;
           return out(o);
         }
-        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf || (i.cc >= VMulh && i.cc <= VMinmax && i.cc != VSqrt)) {
+        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf || i.cc == VShufb || (i.cc >= VMulh && i.cc <= VMinmax && i.cc != VSqrt)) {
           o.tied = !f.blk[cb].wide;
           o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq || i.cc == VMulh || i.cc == VMinmax;
           if (Ref x = i.a, y = i.b; !o.tied && y) {   // (VEX: from any address)

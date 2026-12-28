@@ -273,6 +273,7 @@ struct X64Emit : Emit {
       case VRound: t(i.size == S ? "\tvroundps $" : "\tvroundpd $"), n(i.imm), comma(), r(i.a, z); break;
       case VFminmax: t(i.imm ? "\tvmax" : "\tvmin"), t(i.size == S ? "ps " : "pd "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMinmax: t("\tvp"), t(Minmax[i.imm]), t(i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VShufb: t("\tvpshufb "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:

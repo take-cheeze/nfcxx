@@ -1493,8 +1493,12 @@ module UopGen
           body << "  fir#{id}_row(c->fir#{id}, d, p0);"
         elsif table
           t = s.expr.arg + [0] * (256 - s.expr.arg.size)
-          body << "  static const uint8_t t[256] __attribute__((aligned(64))) = {#{t.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
-          body << "  image_table(d, p0 + #{cols[0][0]}, t, #{s.w});"
+          if (s.expr.args[0].lo..s.expr.args[0].hi).all? { |v| t[v] == v } # (the pixels as they are)
+            body << "  memcpy(d, p0 + #{cols[0][0]}, #{s.w});"
+          else
+            body << "  static const uint8_t t[256] __attribute__((aligned(64))) = {#{t.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
+            body << "  image_table(d, p0 + #{cols[0][0]}, t, #{s.w});"
+          end
         elsif !s.pack && loads.empty? && ats.empty? && coefs.none? { |k| k.axis == 3 } && s.type == "uint8_t"
           body << "  (void)c; (void)y;"
           body << "  memset(d, #{s.expr.op == :const ? s.expr.arg : "f#{id}_0(#{coefs.each_index.map { |i| "k#{i}" }.join(", ")})"}, #{s.w});"
