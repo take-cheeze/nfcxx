@@ -420,6 +420,33 @@ void f() {
 Base *r() { return new Der; }
 EOF
 
+cat > "$TMP/flow/own3.cpp" <<'EOF'
+namespace gsl { template <class T> using owner = T; }
+typedef unsigned long size_t; extern "C" void *malloc(size_t);
+struct B {}; struct D : B {}; struct S { S(int *); void m(int *); void v(void *); };
+typedef int *pointer;
+void plain(int *); void pv(void *); void pb(B *); void pref(int *const &); void def(pointer); gsl::owner<int *> make();
+template <class T> void tp(T);
+void var(int, ...);
+void f(S s) {
+  plain(new int);
+  plain((int *)malloc(4));
+  pv(malloc(4));
+  pv(new int);
+  pb(new B);
+  pb(new D);
+  pref(new int);
+  def(new int);
+  plain(make());
+  tp(new int);
+  var(1, new int);
+  S t(new int);
+  S *u = new S(new int);
+  s.m(new int);
+  s.v(malloc(1));
+}
+EOF
+
 cat > "$TMP/flow/omp.cpp" <<'EOF'
 struct E {}; struct D : E {};
 void thr() { throw 1; }
@@ -684,6 +711,22 @@ own2.cpp:8:12: warning: assigning newly created 'gsl::owner<>' to non-owner 'Bas
 own2.cpp:11:3: warning: initializing non-owner 'Der *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
 own2.cpp:12:3: warning: initializing non-owner 'Der *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
 own2.cpp:16:13: warning: returning a newly created resource of type 'Base *' or 'gsl::owner<>' from a function whose return type is not 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+EOF
+
+flow_case owning-arguments cppcoreguidelines-owning-memory own3.cpp -std=c++17 <<'EOF'
+own3.cpp:9:9: warning: initializing non-owner argument of type 'int *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:10:16: warning: initializing non-owner argument of type 'int *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:11:6: warning: initializing non-owner argument of type 'void *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:12:6: warning: initializing non-owner argument of type 'void *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:13:6: warning: initializing non-owner argument of type 'B *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:14:6: warning: initializing non-owner argument of type 'B *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:15:8: warning: initializing non-owner argument of type 'int *const &' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:16:7: warning: initializing non-owner argument of type 'pointer' (aka 'int *') with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:17:9: warning: initializing non-owner argument of type 'int *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:18:6: warning: initializing non-owner argument of type 'int *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:21:3: warning: initializing non-owner 'S *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:22:7: warning: initializing non-owner argument of type 'int *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
+own3.cpp:23:7: warning: initializing non-owner argument of type 'void *' with a newly created 'gsl::owner<>' [cppcoreguidelines-owning-memory]
 EOF
 
 flow_case openmp openmp-exception-escape omp.cpp -fopenmp <<'EOF'

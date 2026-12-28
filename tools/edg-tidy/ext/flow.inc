@@ -1471,11 +1471,24 @@ static bool creates(an_expr_node_ptr e) {
   return f->kind == tk_routine && is_owner(f->variant.routine.return_type);
 }
 
+/* A temporary to destroy makes clang wrap the whole initializer. */
+static bool builds_temporaries(a_new_delete_supplement_ptr nd) {
+  a_dynamic_init_ptr d = nd != NULL ? nd->dynamic_init : NULL;
+  if (d == NULL || d->kind != dik_constructor) return false;
+  for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) {
+    if (a->kind == enk_temp_init && a->variant.init.dynamic_init != NULL &&
+        a->variant.init.dynamic_init->destructor != NULL) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /* A declaration initialized with exactly such a value: a conversion of the
    result of `new` is not followed, one of malloc() and the like is. */
 static bool creates_directly(an_expr_node_ptr e) {
-  while (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
-  if (e == NULL) return false;
+  /* Temporaries to clean up wrap the value, for clang too. */
+  if (e == NULL || e->kind == enk_object_lifetime) return false;
   if (e->kind == enk_operation && e->variant.operation.operands != NULL &&
       (e->variant.operation.kind == eok_cast || e->variant.operation.kind == eok_base_class_cast)) {
     an_expr_node_ptr in = e->variant.operation.operands;
@@ -1485,6 +1498,7 @@ static bool creates_directly(an_expr_node_ptr e) {
     flow::Call c;
     return flow::call_of(in, c) && creates(in);
   }
+  if (e->kind == enk_new_delete && builds_temporaries(e->variant.new_delete)) return false;
   return (e->kind == enk_new_delete || e->kind == enk_temp_init || e->kind == enk_operation) && creates(e);
 }
 
@@ -1563,7 +1577,15 @@ static void arguments(a_routine_ptr r, const std::vector<an_expr_node_ptr> &args
   if (f->kind != tk_routine || f->variant.routine.extra_info == NULL) return;
   a_param_type_ptr p = f->variant.routine.extra_info->param_type_list;
   for (size_t i = 0; p != NULL && i < args.size(); p = p->next, ++i) {
-    if (!is_owner(p->type) || args[i]->compiler_generated) continue;
+    if (args[i]->generated_default_arg) continue;
+    if (!is_owner(p->type)) {
+      an_expr_node_ptr made = casts_off(args[i]);
+      if (made != NULL && creates(made)) {
+        report(made->expr_range.start, "initializing non-owner argument of type " + tidy_quoted_type(p->type) +
+                                           " with a newly created 'gsl::owner<>'");
+      }
+      continue;
+    }
     an_expr_node_ptr x = implicit_off(args[i]);
     if (x != NULL && !owner_expr(x)) {
       report(x->expr_range.start, "expected argument of type 'gsl::owner<>'; got " + quoted(x->type));
