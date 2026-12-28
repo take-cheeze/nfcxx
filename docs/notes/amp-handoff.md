@@ -51,16 +51,20 @@ scripts/sycl-build.rb --amp --backend=vulkan --cxx=$PWD/nfcxx tests/amp/saxpy.cp
 ## The C++ AMP book's samples
 
 [AdeMiller/CppAmp](https://github.com/AdeMiller/CppAmp) (MS-PL). Chapters 4, 7, 9 and 12, `CaseStudies/Reduction` and
-ReverseString compiled on the CPU path. **They have not been run.** The stand-ins they were built with are not in this
-repository; on a fresh machine, write:
+ReverseString compiled on the CPU path. **They have not been run.** `tests/amp/samples/stubs` stands in for the Windows and
+PPL headers they include. Each is built as one program from its main source, through a wrapper:
 
-- `windows.h`: `LARGE_INTEGER` and the performance counter, `_tmain`, `min`/`max`, `stdext::checked_array_iterator`
-- `ppl.h` (in `namespace Concurrency`): `parallel_for`, `parallel_for_each`, `parallel_reduce`, `combinable`,
-  `critical_section`; `concurrent_queue.h`, which includes it
-- empty `tchar.h`, `SDKDDKVer.h`, `targetver.h`, `d3d11.h`, `D3Dcommon.h`, `CppUnitTest.h` as the build asks for them
+```sh
+git clone https://github.com/AdeMiller/CppAmp /tmp/CppAmp
+printf '#include <amp.h>\n#include <windows.h>\nusing namespace concurrency;\n#include "%s"\n' \
+  /tmp/CppAmp/Samples/Chapter4/main.cpp > /tmp/wrap.cpp
+scripts/sycl-build.rb --amp --cpu --cxx=$PWD/nfcxx -I$PWD/tests/amp/samples/stubs /tmp/wrap.cpp -o /tmp/chapter4
+```
 
-and in a copy of the samples, what MSVC accepts and this front end does not: `std::exception("...")` to
-`std::runtime_error`, `unsigned int Rank` to `int Rank`, a mixed-type `max` in `Reduction.cpp`. ReverseString has no `main`.
+First make, in your copy of the samples, the changes for what MSVC accepts and this front end does not:
+`std::exception("...")` to `std::runtime_error("...")` and `unsigned int Rank` to `int Rank` in Chapter 12, and
+`max<long>` with a `(long)` argument for the mixed-type `max` in `Reduction.cpp`. ReverseString has no `main`: add an empty
+one to its wrapper.
 
 ## Open
 
