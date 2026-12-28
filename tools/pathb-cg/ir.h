@@ -265,7 +265,9 @@ struct Options {
   bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
   bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
   bool mips = false;             // mips_psp: the PSP's Allegrex (EABI, little endian): words, floats in the FPU's registers, no unaligned access
-  bool words() const { return ia32 || csky || mips; }
+  bool rv32 = false;             // RV32 (ILP32, soft float): words; the arch is R64's, whose selector and emitter have both widths
+  bool nomul = false;            // rv32i: no M extension, so products and quotients are libgcc's
+  bool words() const { return ia32 || csky || mips || rv32; }
   bool emutls() const { return csky || mips; }   // thread-local variables are libgcc's emulated ones
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
@@ -326,6 +328,7 @@ bool returnstwice(const Module &m, const Fn &f, Ref r);
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
 
 // csky-lower.cpp
+void libmul(Module &m, Fn &f);        // rv32i: the products and quotients that are left become calls, after the optimizer
 void soften(Module &m, Fn &f);        // csky, mips: floats as words (mips: doubles), and what the machine has no instructions for as calls
 
 // vec.cpp
@@ -374,6 +377,8 @@ constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+// rv32 has no float registers: the second scratch of the moves is t3
+constexpr Machine Mr32{R64, {Mr64.regs[0] & ~bit(28), 0}, {23, 0}, bit(9) | bits(18, 27), 29, 28, false, bits(8, 15), 4};
 // (with vectors, which are in the v register of a float register's number: v0 is for masks and v1 the emitter's)
 constexpr Machine Mr64v{R64, {Mr64.regs[0], bits(FP0 + 2, FP0 + 30)}, {24, 29}, Mr64.saved, 29, FP0 + 31, false, Mr64.near};
 

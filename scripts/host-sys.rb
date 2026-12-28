@@ -10,6 +10,7 @@ require "fileutils"
 # Globals and not the environment, which a compiled build cannot change.
 $host_sys_cc = "gcc"
 $host_sys_cxx = "g++"
+$host_sys_flags = []   # options that choose the headers, for a cross compiler with several (--target=rv32)
 
 module HostSys
   module_function
@@ -119,7 +120,7 @@ module HostSys
     end
 
     cmd = lang == "c" ? (ENV["NFCXX_CC"].to_s.empty? ? $host_sys_cc : ENV["NFCXX_CC"]) : cxx
-    _out, err, _st = Open3.capture3(cmd, "-E", "-x", lang, "-v", "-", stdin_data: "")
+    _out, err, _st = Open3.capture3(cmd, *$host_sys_flags, "-E", "-x", lang, "-v", "-", stdin_data: "")
     dirs = []
     on = false
     err.each_line do |l|

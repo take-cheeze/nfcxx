@@ -1367,6 +1367,21 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# MIXIN_ONLY: prepend, extend and a block class_eval leave the self calls of a name with one def bound direct (kept and near of
+# lower/direct_mixin_sole.rb, which runs the breaking cases too); a computed send with an argument under --no-static-mixins
+# may remove or alias, so then nothing binds.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_mixin_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/direct_mixin_count.rite" "$dir/direct_mixin_sole.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/direct_mixin_count.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  { cat "$dir/direct_mixin_sole.rb"; echo 'def poke(o, m) = o.send(m, :kept)'; } > "$work/direct_mixin_hard.rb"
+  mrbc -o "$work/direct_mixin_hard.rite" "$work/direct_mixin_hard.rb" > /dev/null 2>&1
+  off=$("$work/lower" --value="$VALUE" --no-static-mixins "$work/direct_mixin_hard.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ "$on" != 2 ] || [ "$off" != 0 ]; then
+    echo "FAIL direct_mixin_count: $on sends bound direct (2 expected), $off with a computed send and --no-static-mixins (0 expected)"
+    fail=1
+  fi
+fi
+
 # A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
 # one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
 # top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).

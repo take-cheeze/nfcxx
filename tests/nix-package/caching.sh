@@ -10,12 +10,12 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 if [ -n "${NIXPKGS:-}" ]; then nixpkgs=$NIXPKGS
 else nixpkgs="(builtins.getFlake \"git+file://$root?shallow=1\").inputs.nixpkgs"; fi
 mkdir "$tmp/tree"
-cp -r --parents nfcxx nfcc LICENSE be lib scripts nix tools/{cuda-rewrite,pathb-cg,qbe-as,weak-symbols} "$tmp/tree"
+cp -r --parents nfcxx nfcc LICENSE be lib scripts nix tools/{cuda-rewrite,nix,pathb-cg,qbe-as,weak-symbols} "$tmp/tree"
 # derivations NAME: the hash of each part's derivation, one a line
 derivations() {
   "$N" eval --impure --raw --expr "let pkgs = import $nixpkgs { system = \"x86_64-linux\"; config = { }; overlays = [ (import $tmp/tree/nix/overlay.nix) ]; };
     s = pkgs.nfcxx.stages; in builtins.concatStringsSep \"\" (map (p: \"\${p.n} \${builtins.unsafeDiscardStringContext p.d.drvPath}\\n\") [
-    { n = \"edg\"; d = s.frontEndC; } { n = \"pathb\"; d = s.frontEndPathB; } { n = \"tools\"; d = s.tools; } { n = \"cuda\"; d = s.cudaTool; } { n = \"nfcxx\"; d = pkgs.nfcxx; }
+    { n = \"edg\"; d = s.frontEndC; } { n = \"pathb\"; d = s.frontEndPathB; } { n = \"tools\"; d = s.tools; } { n = \"cuda\"; d = s.cudaTool; } { n = \"nix\"; d = s.nixTool; } { n = \"nfcxx\"; d = pkgs.nfcxx; }
     { n = \"packages\"; d = pkgs.pugixml.override { stdenv = pkgs.nfcxxStdenv; }; } ])" 2> "$tmp/err" > "$1" || { cat "$tmp/err"; exit 1; }
 }
 derivations "$tmp/before"
@@ -31,6 +31,8 @@ changes() {
 changes scripts/pathb-ssa.rb nfcxx packages
 changes scripts/monomir-to-pathb.rb nfcxx
 changes scripts/nfcxx-nix.rb nfcxx
+changes tools/nix/main.cpp nix nfcxx
+changes scripts/setup-curl.rb nix nfcxx
 changes lib/uop/nfcuop.cpp nfcxx
 changes scripts/uopgen/decide.rb nfcxx
 changes tools/cuda-rewrite/tables.inc cuda nfcxx

@@ -7,6 +7,8 @@
 # The options are those of scripts/pathb-dump (bash), which this ports to Ruby: the same options, the same front-end
 # command line, the same environment settings. Hosted by default, with the host's include directories (scripts/host-sys.rb).
 require "open3"
+require "tmpdir"
+require "fileutils"
 require_relative "host-sys"
 
 ROOT = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
@@ -210,14 +212,26 @@ if csky
   $host_sys_cxx = "#{prefix}g++"
   $host_sys_cc = "#{prefix}gcc"
 end
+# rv32 and rv32i (bare-metal RISC-V, ILP32 soft float): the front end's linux_riscv32 target, hosted with riscv32-none-elf-g++'s
+# (RV32_PREFIX) headers, and with that compiler's predefined macros in place of the front end's
+rv32 = %w[rv32 rv32i].include?(target)
+if rv32
+  require_relative "pathb-rv32"
+  march = target == "rv32i" ? "rv32i" : "rv32im"
+  target = "linux_riscv32"
+  $host_sys_cxx = "#{PathbRv32.prefix}g++"
+  $host_sys_cc = "#{PathbRv32.prefix}gcc"
+  $host_sys_flags = ["-march=#{march}", "-mabi=ilp32"]
+end
 unless target.empty?
-  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky
+  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky || rv32
   die("pathb-dump: no predefined macros for target '#{target}' in #{base}") unless File.directory?("#{base}/lib_#{target}")
   # plain char is signed everywhere but on csky
-  target_opts = ["--target", target, csky ? "--unsigned_chars" : "--signed_chars"]
-  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw || csky   # va_list is a char* (i386, Windows x64, csky)
+  target_opts = ["--target", target, csky || rv32 ? "--unsigned_chars" : "--signed_chars"]
+  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw || csky || rv32   # va_list is a char* (i386, Windows x64, csky)
+  env["NFCXX_IR_RV32"] = "1" if rv32   # inline asm: RISC-V's constraints and register names
   env["NFCXX_IR_CSKY_BUILTINS"] = "1" if csky   # __builtin_setjmp, longjmp and unwind_init (QBE's csky/emit.c)
-  env["NFCXX_IR_STRICT_ALIGN"] = "1" if csky   # a misaligned load or store traps: packed members go byte by byte
+  env["NFCXX_IR_STRICT_ALIGN"] = "1" if csky || rv32   # a misaligned load or store traps: packed members go byte by byte
 end
 
 sys_inc = isys.dup
@@ -230,7 +244,7 @@ env["NFCXX_IR_DEVICE"] = "1" if cuda_device
 # Hosted, or --eh-runtime: the program links EDG's runtime; with per-thread EH state (the eh-tls marker), the EH variables are thread-local
 edg_build = ENV["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : ENV["EDG_BUILD"]
 eh_tls = []
-eh_tls = ["--nfcxx_eh_thread_local"] if !csky && (hosted != "0" || eh_runtime) && File.file?(File.join(edg_build, "eh-tls"))
+eh_tls = ["--nfcxx_eh_thread_local"] if !csky && !rv32 && (hosted != "0" || eh_runtime) && File.file?(File.join(edg_build, "eh-tls"))
 if hosted != "0"
   sys_inc.concat(HostSys.sys_includes(lang).map { |d| "--sys_include=#{d}" }) unless nostdinc
   # CUDA_HOME's include directory (the CUDA runtime headers) after the host's, as nvcc puts it: a .cu file's host copy includes
@@ -264,6 +278,12 @@ posix_def = [] if gnu_std && lang == "c" && uname_s != "Darwin"   # as gcc: glib
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw
 posix_def = [] if csky   # newlib declares POSIX by default, as under csky-elf-gcc
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/csky_macros.h"] if csky
+if rv32
+  macros_dir = Dir.mktmpdir("pathb-rv32")
+  at_exit { FileUtils.rm_rf(macros_dir) }
+  File.write("#{macros_dir}/macros.h", PathbRv32.macros($host_sys_flags, lang))
+  posix_def = ["--preinclude", File.realpath("#{macros_dir}/macros.h")]
+end
 # Hosted on Darwin: the SDK's libc++ needs the Darwin feature-test macros, clang's feature macros and an empty features.h
 darwin_opts = []
 if hosted != "0" && uname_s == "Darwin"
@@ -283,7 +303,7 @@ elsif pch_use
 end
 env["NFCXX_PATHB_MODE"] = mode
 # the front end adds the host's /usr/include last unless USR_INCLUDE names another: a header newlib or MinGW-w64 lacks is missing there
-env["USR_INCLUDE"] = "#{base}/include" if csky || mingw
+env["USR_INCLUDE"] = "#{base}/include" if csky || mingw || rv32
 # The IR back end keeps the module's functions in a file in TMPDIR; the front end runs in the base dir, so make it absolute
 env["TMPDIR"] = HostSys.abs_path(ENV["TMPDIR"]) unless ENV["TMPDIR"].to_s.empty?
 

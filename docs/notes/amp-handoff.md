@@ -71,7 +71,9 @@ one to its wrapper.
 - Direct3D interop, staging `data()` and pitches, `double` precision for the math functions beyond `exp`, `exp2`, `log`,
   `log2`, `sin`, `cos`, `tan` and `pow`.
 - The texture and math API added last follows MSVC's from memory; check it against Microsoft's reference.
-- CI's SYCL leg does not seem to build `build/edg`, so it runs only the g++ tests of `tests/amp`.
+- **Unsolved:** `vulkan tiles` in `tests/amp/run.sh` segfaulted once in CI. Under `valgrind --smc-check=all`, lavapipe's
+  compiled shader reads freed memory in most runs of AMP kernels that use `tile_static` (none with `LP_NUM_THREADS=0`, none
+  seen in a plain SYCL kernel with a `static thread_local`). Whether that is what crashed is not shown.
 - The float `log1p` on Vulkan is probably only absolutely accurate near 0 (seen while writing `lgamma`, not fixed).
 
 ## Updating the front end

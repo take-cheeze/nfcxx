@@ -4560,6 +4560,16 @@ as the runtime never looks one up for it; with `--shared-dispatch` (size builds)
 An instance of a subclass of Array and an Array with singleton methods (`MULTI_SUBCLASS`) may have one of their own, so in
 a program that defines the name the inline code tests that mark and leaves them to the runtime (`ary_index_own`).
 
+MIXIN_ONLY (`--no-direct-static-sends` turns it off): a program that `direct_static_prepare` disables only by `prepend`,
+`extend`, `singleton_class` or a block `class_eval`, `module_eval` or `instance_eval` still binds a self call whose name has
+one method in the whole program, a def in a class or module body. Those change which of two methods a receiver finds, so a
+single one is found either way: a second def (in a module, a block or a singleton) is a second method. It stays off for a
+builtin or native name (a mixin may bring one), an alias, a `define_method` or `attr_*` outside a class body, and in a
+program with `remove_method`, `undef_method`, `refine`, `using`, a superclass that is not a constant, or (under
+`--no-static-mixins`) a computed `send` with an argument. Every other rule that `direct_static_prepare` gates stays off.
+`tests/mrbbc/lower/direct_mixin_sole.rb` has the static path and the breaking cases, `direct_mixin_named.rb` the run-time
+names. It does not help the Discourse world, which has the excluded constructs: 2380 sends bound direct before and after.
+
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
 that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
