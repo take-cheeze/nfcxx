@@ -142,6 +142,7 @@ struct InstallRule {
   std::string rename;  // FILES, PROGRAMS: RENAME name (one file only): the installed name
   bool files_matching = false;                 // DIRECTORY FILES_MATCHING: only the files of the PATTERNs
   std::vector<std::string> include_patterns, exclude_patterns;  // (PATTERN p, PATTERN p EXCLUDE)
+  std::vector<std::string> include_regexes, exclude_regexes;    // (REGEX r, REGEX r EXCLUDE): against the file's path
   std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
   std::string code;  // CODE: the script text, written to item (the script file) at generate; SCRIPT: empty
 };

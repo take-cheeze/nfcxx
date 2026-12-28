@@ -463,6 +463,12 @@ struct Cond {
                                      "STRGREATER", "STREQUAL", "STRLESS_EQUAL", "STRGREATER_EQUAL", "VERSION_LESS",
                                      "VERSION_GREATER", "VERSION_EQUAL", "VERSION_LESS_EQUAL", "VERSION_GREATER_EQUAL",
                                      "IN_LIST", "PATH_EQUAL", "IS_NEWER_THAN"};
+    // if($ENV{UNSET} MATCHES x): nothing is left of "MATCHES", and CMake takes "MATCHES x" for false. (After NOT, AND or
+    // OR that word is the left operand, as for any binary operator.)
+    if (a.size() > 1 && kw(a[0], "MATCHES") && !(a.size() > 2 && kw(a[1], "MATCHES"))) {
+      a.erase(a.begin() + 1);
+      a[0] = res(false);
+    }
     for (std::size_t k = 0; k + 2 < a.size();) {
       const char* op = nullptr;
       for (const char* b : binaries)
@@ -1474,6 +1480,8 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #if defined(__clang__)
   put("CMAKE_CXX_COMPILER_ID", "Clang");
   put("CMAKE_C_COMPILER_ID", "Clang");
+  put("CMAKE_C_COMPILE_FEATURES", "c_std_90;c_std_99;c_std_11;c_std_17");
+  put("CMAKE_CXX_COMPILE_FEATURES", "cxx_std_98;cxx_std_11;cxx_std_14;cxx_std_17;cxx_std_20");
   put("CMAKE_CXX_STANDARD_DEFAULT", __clang_major__ >= 16 ? "17" : "14");
   put("CMAKE_C_STANDARD_DEFAULT", "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__) + "." +
@@ -1491,6 +1499,15 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
     put(("CMAKE_" + lang + "_LINK_OPTIONS_NO_PIE").c_str(), "-no-pie");
   }
 #endif
+  // what the compiler offers (CMake 3.28's list for gcc 13; find modules and projects pick by it)
+  put("CMAKE_C_COMPILE_FEATURES", "c_std_90;c_function_prototypes;c_std_99;c_restrict;c_variadic_macros;c_std_11;c_static_assert;c_std_17;c_std_23");
+  put("CMAKE_CXX_COMPILE_FEATURES",
+      "cxx_std_98;cxx_template_template_parameters;"
+      "cxx_std_11;cxx_alias_templates;cxx_alignas;cxx_alignof;cxx_attributes;cxx_auto_type;cxx_constexpr;cxx_decltype;cxx_decltype_incomplete_return_types;cxx_default_function_template_args;cxx_defaulted_functions;cxx_defaulted_move_initializers;cxx_delegating_constructors;cxx_deleted_functions;cxx_enum_forward_declarations;cxx_explicit_conversions;cxx_extended_friend_declarations;cxx_extern_templates;cxx_final;cxx_func_identifier;cxx_generalized_initializers;cxx_inheriting_constructors;cxx_inline_namespaces;cxx_lambdas;cxx_local_type_template_args;cxx_long_long_type;cxx_noexcept;cxx_nonstatic_member_init;cxx_nullptr;cxx_override;cxx_range_for;cxx_raw_string_literals;cxx_reference_qualified_functions;cxx_right_angle_brackets;cxx_rvalue_references;cxx_sizeof_member;cxx_static_assert;cxx_strong_enums;cxx_thread_local;cxx_trailing_return_types;cxx_unicode_literals;cxx_uniform_initialization;cxx_unrestricted_unions;cxx_user_literals;cxx_variadic_macros;cxx_variadic_templates;"
+      "cxx_std_14;cxx_aggregate_default_initializers;cxx_attribute_deprecated;cxx_binary_literals;cxx_contextual_conversions;cxx_decltype_auto;cxx_digit_separators;cxx_generic_lambdas;cxx_lambda_init_captures;cxx_relaxed_constexpr;cxx_return_type_deduction;cxx_variable_templates;"
+      "cxx_std_17;"
+      "cxx_std_20;"
+      "cxx_std_23");
   put("CMAKE_CXX_STANDARD_DEFAULT", __GNUC__ >= 16 ? "20" : __GNUC__ >= 11 ? "17" : "14");
   put("CMAKE_C_STANDARD_DEFAULT", __GNUC__ >= 15 ? "23" : "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +

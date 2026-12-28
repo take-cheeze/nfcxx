@@ -245,6 +245,11 @@ What it writes:
   - Each step runs every time (its target output file is never created), as CMake's install does.
   - `install(DIRECTORY ... FILES_MATCHING PATTERN p [EXCLUDE])` copies the matching files of the tree with their
     directories; `find` filters when the install runs. `install(FILES ... RENAME name)` renames one file.
+  - `install(DIRECTORY ... REGEX r [EXCLUDE])` matches `r` (POSIX extended) against the path; EXCLUDE leaves files out
+    with or without FILES_MATCHING.
+  - `install(TARGETS ... OBJECTS DESTINATION d)` installs an object library's objects under `d/objects[-<Config>]/<target>`.
+    `FILE_SET <set> DESTINATION d` installs a `target_sources(FILE_SET)` of type HEADERS, keeping each header's place
+    below its base directory (other file set types, CXX_MODULES included, are refused).
   - `install(DIRECTORY dir/)` (with the trailing slash) copies the contents of `dir` into the destination.
   - `install(TARGETS ... EXPORT name)` and `install(EXPORT name NAMESPACE ns DESTINATION d [FILE f])` write an export file
     under `CMakeFiles/Export` at generate time and install it. This is a simplified file, not CMake's: the targets are
@@ -255,7 +260,7 @@ What it writes:
     names a file; each runs as `cmake -P` when the install runs, with `CMAKE_INSTALL_PREFIX`, `CMAKE_INSTALL_CONFIG_NAME`
     and `CMAKE_INSTALL_COMPONENT` set. It is a separate cmake process, not this engine, and it does not see DESTDIR.
   - Not generated, and each fails the generate step with its name:
-    RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS and RESOURCE groups, NAMELINK_ONLY and REGEX. The FRAMEWORK and BUNDLE
+    RUNTIME_DEPENDENCY_SET, the RESOURCE group and NAMELINK_ONLY. The FRAMEWORK and BUNDLE
     groups install nothing off Apple, as in CMake, and fail the generate step on Apple hosts.
   - `file(GENERATE OUTPUT o CONTENT c | INPUT i)` writes its file at generate time, with generator expressions expanded
     (without a target: `TARGET`, `CONDITION` and `NEWLINE_STYLE` are accepted and not applied).
@@ -265,13 +270,14 @@ Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_
 `$<SEMICOLON>`, `$<ANGLE-R>`, `$<TARGET_FILE:...>`, `$<TARGET_FILE_DIR:...>`, `$<TARGET_FILE_NAME:...>` and
 `$<TARGET_LINKER_FILE:...>`, `$<PLATFORM_ID:...>`, `$<STREQUAL:...>`, `$<EQUAL:...>`, the `$<VERSION_*:...>` comparisons,
 `$<IN_LIST:...>`, `$<IF:...>`, `$<C_COMPILER_ID>` and `_VERSION` (and the CXX ones), `$<COMPILE_LANG_AND_ID:...>`,
-`$<TARGET_PROPERTY:...>`, `$<TARGET_FILE_BASE_NAME:...>` and, in a source list, `$<TARGET_OBJECTS:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
+`$<TARGET_PROPERTY:...>`, `$<TARGET_FILE_BASE_NAME:...>` and `$<TARGET_OBJECTS:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
 that evaluates to nothing is dropped, as in CMake.
 
 Compile lines also get, as CMake writes them: `-std` only when the compiler's default does not do (by the CMP0128
 setting of the directory), `-fPIE` or `-fPIC`, `-fvisibility=` and `-fvisibility-inlines-hidden`, `<name>_EXPORTS` for a
 shared library, and `-isystem` for SYSTEM and imported include directories. Object libraries named in
-`target_link_libraries` are linked into the target that names them.
+`target_link_libraries` are linked into the target that names them. Assembly sources are compiled, with the C compiler
+and `CMAKE_ASM_FLAGS`, in a project that enables `ASM`.
 
 Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), a `cmake` command line
 (`-S`/`-B`, `--build`, `--install`, `-E`), and any other generator.
@@ -305,8 +311,8 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 
 The source trees of 44 nixpkgs packages that CMake 3.28.3 configures (with no options) were configured with both, and
 the compile commands they plan compared source by source, flags as a set (their order, the link commands' flags and the
-build itself are not compared). 38 configure and 30 plan the same compile commands. The other six stop at: Eigen's
-`FindBLAS` (an `if()` with no arguments), jsoncpp, glog, a `target_sources` on an INTERFACE library, and two more trees.
+build itself are not compared). All 44 configure and 43 plan the same compile commands. The other one differs because
+precompiled headers are not built: each header is passed with `-include` instead.
 
 ## Limitations
 
