@@ -4889,6 +4889,10 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
         pending.erase(in.args[0]);
       } else if (in.op == mrb::OP_TDEF && sh.sclass_bodies.count(irep) == 0 && irep != &root) {
         method_class[&child_at(*irep, in.args[2], in.pc)] = irep;
+      } else if (sh.sclass_bodies.count(irep) == 0 && irep != &root && wide_def(insns, i) != nullptr &&
+                 !wide_sdef(insns, i)) {
+        // Classes with >= 256 child ireps emit OP_METHOD + OP_DEF instead of OP_TDEF.
+        method_class[&child_at(*irep, in.args[1], in.pc)] = irep;
       }
     }
   }
@@ -4918,6 +4922,13 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
       const std::size_t p = cref.rfind("::");
       const std::string r = resolve(sup->second, p == std::string::npos ? std::string() : cref.substr(0, p));
       if (!r.empty() && classes.count(r) != 0 && r != cref) super_of[cref] = r;
+    }
+    if (super_of.count(cref) == 0) {
+      // Qualified superclass paths (OP_GETMCNST, e.g. `class Sub < A::B::Base`) are already resolved in g_class_chain.
+      if (const auto ch = g_class_chain.find(cref); ch != g_class_chain.end() && ch->second.size() >= 2) {
+        const std::string &r = ch->second[1];
+        if (classes.count(r) != 0 && r != cref) super_of[cref] = r;
+      }
     }
     const std::vector<mrb::Insn> insns = decode_lowered(*body);
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -5169,20 +5180,11 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
 // IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
 // (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
 // all runtime layout checks.
-long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
   if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
   if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
   if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
   if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
-  if (c.kind == Kind::Method) {
-    if (sh.instance_defs.count(&irep) == 0) return -1;
-  } else if (c.kind == Kind::Block) {
-    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
-    const auto f = sh.frame_owner.find(&irep);
-    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
-  } else {
-    return -1;
-  }
   const auto self_cls = g_ivar_self.find(&irep);
   if (self_cls == g_ivar_self.end()) return -1;
   const std::string &cls = self_cls->second;
@@ -5208,6 +5210,19 @@ long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const
       return -1;
   }
   return slot;
+}
+
+long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+  if (c.kind == Kind::Method) {
+    if (sh.instance_defs.count(&irep) == 0) return -1;
+  } else if (c.kind == Kind::Block) {
+    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
+    const auto f = sh.frame_owner.find(&irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else {
+    return -1;
+  }
+  return ivar_flat_slot_body(sh, irep, raw);
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
@@ -6853,6 +6868,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_GETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_getiv_f\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           // IVAR_MODULE: a module's method inlined here reads its slot (mrbbc_getiv_s), as in its own function
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
@@ -6871,6 +6892,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_SETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_setiv_f\" " + c.reg(0) + " " + c.reg(x[0]) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
             c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + sym_iv_arg(sh, raw) + " " + c.reg(x[0]) +
