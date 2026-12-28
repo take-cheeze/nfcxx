@@ -1,7 +1,7 @@
 // C++ AMP's <amp_graphics.h> over <amp.h> (docs/notes/amp.md): short vectors, texture, texture_view and
 // writeonly_texture_view. A texture is a buffer of 32-bit words, ceil(channels * bits / 32) to a texel, so it moves to and
 // from the accelerator as an array_view does; copy() packs the texels tightly, as AMP does.
-// Not supported: sampler and sample(), mipmaps, staging textures, 16-bit floats, Direct3D interop.
+// Not supported: mipmaps, staging textures, 16-bit floats, Direct3D interop.
 #ifndef NFCXX_AMP_GRAPHICS_H
 #define NFCXX_AMP_GRAPHICS_H
 
@@ -111,6 +111,49 @@ template <class T> inline void store(uint *w, int bits, const T &v) {
   }
 }
 
+}  // namespace details
+
+enum filter_mode { filter_point, filter_linear, filter_unknown };
+enum address_mode { address_wrap, address_mirror, address_clamp, address_border, address_unknown };
+
+// how texture_view<const T, N>::sample reads between and outside texels; kernels capture it by value
+class sampler {
+ public:
+  sampler() = default;
+  sampler(filter_mode filter) : filter_(filter) {}
+  sampler(address_mode address, const float_4 &border = float_4()) : address_(address), border_(border) {}
+  sampler(filter_mode filter, address_mode address, const float_4 &border = float_4())
+      : filter_(filter), address_(address), border_(border) {}
+  filter_mode get_filter_mode() const { return filter_; }
+  address_mode get_address_mode() const { return address_; }
+  float_4 get_border_color() const { return border_; }
+
+ private:
+  filter_mode filter_ = filter_linear;
+  address_mode address_ = address_clamp;
+  float_4 border_;
+};
+
+namespace details {
+// texture coordinates are normalized, and x goes along the least significant dimension
+template <int N> struct coordinates { typedef typename short_vector<float, N>::type type; };
+template <int N> inline float coordinate(const typename coordinates<N>::type &c, int d) {
+  if constexpr (N == 1) return c;
+  else return c[N - 1 - d];
+}
+
+// the texel that stands for position i of n; -1 for the border color
+inline int address(int i, int n, address_mode mode) {
+  if (mode == address_wrap) { const int r = i % n; return r < 0 ? r + n : r; }
+  if (mode == address_mirror) {
+    int r = i % (2 * n);
+    if (r < 0) r += 2 * n;
+    return r < n ? r : 2 * n - 1 - r;
+  }
+  if (mode == address_border && (i < 0 || i >= n)) return -1;
+  return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
 // what a texture and its views hold: the words and the shape
 template <class T, int N> struct storage {
   array_view<uint, 1> words;
@@ -123,6 +166,76 @@ template <class T, int N> struct storage {
   }
   T get(const index<N> &i, const extent<N> &e) const { return load<T>(&words[index<1>(linear(i, e))], bits); }
   void set(const index<N> &i, const extent<N> &e, const T &v) const { store<T>(&words[index<1>(linear(i, e))], bits, v); }
+
+  // the channels, as floats, of the texel at position p: the border color outside a texture sampled with address_border
+  void fetch(const int *p, const extent<N> &e, const sampler &s, float *out) const {
+    const int n = texel<T>::size;
+    index<N> i;
+    bool inside = true;
+    for (int d = 0; d < N; d++) {
+      i[d] = address(p[d], e[d], s.get_address_mode());
+      if (i[d] < 0) inside = false;
+    }
+    if (!inside) {
+      const float_4 border = s.get_border_color();
+      for (int k = 0; k < n; k++) out[k] = border[k];
+      return;
+    }
+    const T v = get(i, e);
+    if constexpr (n == 1) out[0] = (float)v;
+    else for (int k = 0; k < n; k++) out[k] = (float)v[k];
+  }
+
+  T sample(const sampler &s, const typename coordinates<N>::type &c, const extent<N> &e) const {
+    typedef typename texel<T>::scalar S;
+    static_assert(texel<T>::kind == kind_float || texel<T>::normalized, "sample needs a float, norm or unorm texture");
+    const int n = texel<T>::size;
+    const bool linear_filter = s.get_filter_mode() == filter_linear;
+    int low[N];
+    float weight[N];
+    for (int d = 0; d < N; d++) {
+      const float t = coordinate<N>(c, d) * (float)e[d] - (linear_filter ? 0.5f : 0.0f);
+      const float f = sycl::floor(t);
+      low[d] = (int)f;
+      weight[d] = linear_filter ? t - f : 0.0f;
+    }
+    float sum[4];
+    for (int k = 0; k < 4; k++) sum[k] = 0.0f;
+    for (int corner = 0; corner < (linear_filter ? 1 << N : 1); corner++) {
+      int p[N];
+      float w = 1.0f;
+      for (int d = 0; d < N; d++) {
+        const int up = (corner >> d) & 1;
+        p[d] = low[d] + up;
+        w *= up ? weight[d] : 1.0f - weight[d];
+      }
+      float v[4];
+      fetch(p, e, s, v);
+      for (int k = 0; k < n; k++) sum[k] += w * v[k];
+    }
+    if constexpr (n == 1) return S(sum[0]);
+    else if constexpr (n == 2) return T(S(sum[0]), S(sum[1]));
+    else if constexpr (n == 3) return T(S(sum[0]), S(sum[1]), S(sum[2]));
+    else return T(S(sum[0]), S(sum[1]), S(sum[2]), S(sum[3]));
+  }
+
+  // the four texels linear filtering would blend, one channel of each: at (x, y) offsets (0,1), (1,1), (1,0) and (0,0)
+  typename short_vector<typename texel<T>::scalar, 4>::type gather(const sampler &s, const float_2 &c, const extent<N> &e,
+                                                                   int channel) const {
+    static_assert(N == 2, "gather needs a texture of rank 2");
+    static_assert(texel<T>::kind == kind_float || texel<T>::normalized, "gather needs a float, norm or unorm texture");
+    typedef typename texel<T>::scalar S;
+    const int row = (int)sycl::floor(c.y * (float)e[0] - 0.5f), col = (int)sycl::floor(c.x * (float)e[1] - 0.5f);
+    float r[4];
+    for (int k = 0; k < 4; k++) {
+      const int p[2] = {row + (k < 2 ? 1 : 0), col + (k == 1 || k == 2 ? 1 : 0)};
+      float v[4];
+      for (int j = 0; j < 4; j++) v[j] = 0.0f;
+      fetch(p, e, s, v);
+      r[k] = v[channel];
+    }
+    return typename short_vector<S, 4>::type(S(r[0]), S(r[1]), S(r[2]), S(r[3]));
+  }
 };
 
 template <class T> inline int check_bits(int bits) {
@@ -299,6 +412,27 @@ template <class T, int N> class texture_view<const T, N> {
   template <int M = N, std::enable_if_t<M == 3, int> = 0> T operator()(int i0, int i1, int i2) const {
     return get(index_t(i0, i1, i2));
   }
+
+
+  typedef typename details::coordinates<N>::type coordinates_type;
+  // only the base level: there are no mipmaps
+  T sample(const sampler &s, const coordinates_type &c, float /*level*/ = 0.0f) const { return data_.sample(s, c, extent); }
+  template <filter_mode Filter = filter_linear, address_mode Address = address_clamp>
+  T sample(const coordinates_type &c, float /*level*/ = 0.0f) const { return data_.sample(sampler(Filter, Address), c, extent); }
+#define NFCXX_AMP_GATHER(name, channel)                                                                            \
+  typename short_vector<typename details::texel<T>::scalar, 4>::type name(const sampler &s, const float_2 &c) const { \
+    static_assert(channel < details::texel<T>::size, "the texture has no such channel");                           \
+    return data_.gather(s, c, extent, channel);                                                                   \
+  }                                                                                                                \
+  template <address_mode Address = address_clamp>                                                                  \
+  typename short_vector<typename details::texel<T>::scalar, 4>::type name(const float_2 &c) const {                \
+    return name(sampler(filter_point, Address), c);                                                                \
+  }
+  NFCXX_AMP_GATHER(gather_red, 0)
+  NFCXX_AMP_GATHER(gather_green, 1)
+  NFCXX_AMP_GATHER(gather_blue, 2)
+  NFCXX_AMP_GATHER(gather_alpha, 3)
+#undef NFCXX_AMP_GATHER
 
  private:
   details::storage<T, N> data_;

@@ -98,7 +98,7 @@ SCALARS.each do |prefix, s|
     end
     out << "  };\n"
     zero = "0"
-    out << "  #{name}() : v_{#{([zero] * n).join(', ')}} {}\n"
+    out << "  #{name}() { for (int i = 0; i < #{n}; i++) v_[i] = #{zero}; }\n"  # not v_{0, ...}: see amp.h's vec_base
     out << "  #{name}(#{s} a) : v_{#{(['a'] * n).join(', ')}} {}\n"
     out << "  #{name}(#{comps.map { |c| "#{s} #{c}_" }.join(', ')}) : v_{#{comps.map { |c| "#{c}_" }.join(', ')}} {}\n"
     out << "  #{name}(const #{name} &o) : v_{#{idx.map { |i| "o.v_[#{i}]" }.join(', ')}} {}\n"

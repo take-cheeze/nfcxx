@@ -19,13 +19,16 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -47,6 +50,18 @@ class runtime_exception : public std::runtime_error {
   explicit runtime_exception(const char *what) : std::runtime_error(what) {}
 };
 class invalid_compute_domain : public runtime_exception {
+ public:
+  using runtime_exception::runtime_exception;
+};
+class out_of_memory : public runtime_exception {
+ public:
+  using runtime_exception::runtime_exception;
+};
+class unsupported_feature : public runtime_exception {
+ public:
+  using runtime_exception::runtime_exception;
+};
+class accelerator_view_removed : public runtime_exception {
  public:
   using runtime_exception::runtime_exception;
 };
@@ -180,6 +195,11 @@ class tile_barrier {
   void wait_with_tile_static_memory_fence() const { wait(); }
 };
 
+// the free functions name the barrier they go through
+inline void all_memory_fence(const tile_barrier &b) { b.wait(); }
+inline void global_memory_fence(const tile_barrier &b) { b.wait(); }
+inline void tile_static_memory_fence(const tile_barrier &b) { b.wait(); }
+
 template <int D0, int D1 = 0, int D2 = 0> class tiled_index {
  public:
   static const int rank = D2 ? 3 : D1 ? 2 : 1;
@@ -202,30 +222,90 @@ template <int D0, int D1 = 0, int D2 = 0> class tiled_index {
 
 // ------------------------------------------------------------------------------------------------ accelerators
 
+// There is one accelerator: the SYCL queue's device (--backend), or the host itself with --cpu. Every accelerator and
+// accelerator_view names it, and everything queued on it has finished when a call returns.
+class accelerator;
+class completion_future;
 class accelerator_view {
  public:
-  queuing_mode get_queuing_mode() const { return queuing_mode_automatic; }
+  queuing_mode get_queuing_mode() const { return mode_; }
+  accelerator get_accelerator() const;
+  bool get_is_debug() const { return false; }
+  unsigned get_version() const { return 0x000b0000; }
   void flush() {}
   void wait() {}
+  completion_future create_marker() const;
+  friend bool operator==(const accelerator_view &, const accelerator_view &) { return true; }
+  friend bool operator!=(const accelerator_view &, const accelerator_view &) { return false; }
+
+ private:
+  friend class accelerator;
+  queuing_mode mode_ = queuing_mode_automatic;
 };
 class accelerator {
  public:
   static constexpr const wchar_t *default_accelerator = L"default";
   static constexpr const wchar_t *cpu_accelerator = L"cpu";
+  static constexpr const wchar_t *direct3d_warp = L"direct3d\\warp";
+  static constexpr const wchar_t *direct3d_ref = L"direct3d\\ref";
   accelerator() = default;
-  explicit accelerator(const wchar_t *) {}
-  accelerator_view get_default_view() const { return accelerator_view(); }
-  accelerator_view create_view(queuing_mode = queuing_mode_automatic) const { return accelerator_view(); }
-  accelerator_view default_view;
-};
+  explicit accelerator(const wchar_t *path) : device_path(path) {}
 
+  // what MSVC has as read-only properties; do not assign to them
+  std::wstring device_path = default_accelerator;
+  std::wstring description = L"nfcxx C++ AMP over SYCL";
+  unsigned version = 0x000b0000;
+  size_t dedicated_memory = 0;  // not known
+  bool is_emulated = false;
+  bool is_debug = false;
+  bool has_display = false;
+  bool supports_double_precision = false;  // ask for double only on a device you know has it
+  bool supports_limited_double_precision = false;
+  bool supports_cpu_shared_memory = false;
+  accelerator_view default_view;
+  access_type default_cpu_access_type = access_type_auto;
+
+  std::wstring get_device_path() const { return device_path; }
+  std::wstring get_description() const { return description; }
+  unsigned get_version() const { return version; }
+  size_t get_dedicated_memory() const { return dedicated_memory; }
+  bool get_is_emulated() const { return is_emulated; }
+  bool get_is_debug() const { return is_debug; }
+  bool get_has_display() const { return has_display; }
+  bool get_supports_double_precision() const { return supports_double_precision; }
+  bool get_supports_limited_double_precision() const { return supports_limited_double_precision; }
+  bool get_supports_cpu_shared_memory() const { return supports_cpu_shared_memory; }
+  access_type get_default_cpu_access_type() const { return default_cpu_access_type; }
+  bool set_default_cpu_access_type(access_type t) { default_cpu_access_type = t; return true; }
+  accelerator_view get_default_view() const { return default_view; }
+  accelerator_view create_view(queuing_mode mode = queuing_mode_automatic) const {
+    accelerator_view v;
+    v.mode_ = mode;
+    return v;
+  }
+  static std::vector<accelerator> get_all() { return std::vector<accelerator>(1); }
+  static bool set_default(const std::wstring &) { return true; }
+  static accelerator_view get_auto_selection_view() { return accelerator_view(); }
+  friend bool operator==(const accelerator &, const accelerator &) { return true; }
+  friend bool operator!=(const accelerator &, const accelerator &) { return false; }
+};
+inline accelerator accelerator_view::get_accelerator() const { return accelerator(); }
+
+// nothing is left to wait for: what made it had finished
 class completion_future {
  public:
   void get() const {}
   void wait() const {}
+  template <class Rep, class Period> std::future_status wait_for(const std::chrono::duration<Rep, Period> &) const {
+    return std::future_status::ready;
+  }
+  template <class Clock, class Duration> std::future_status wait_until(const std::chrono::time_point<Clock, Duration> &) const {
+    return std::future_status::ready;
+  }
   bool valid() const { return true; }
   template <class F> void then(const F &f) const { f(); }
 };
+inline completion_future accelerator_view::create_marker() const { return completion_future(); }
 
 // ------------------------------------------------------------------------------------------------ data sources
 
@@ -272,7 +352,7 @@ inline source *new_source(void *host, size_t bytes) {
     s->host = s->owned_mem.data();
   }
   s->dev = static_cast<char *>(sycl::malloc_shared(bytes ? bytes : 1, r.queue));
-  if (!s->dev) throw runtime_exception("amp: out of accelerator memory");
+  if (!s->dev) throw out_of_memory("amp: out of accelerator memory");
   r.sources.push_back(s);
   return s;
 }
@@ -341,7 +421,7 @@ class launch {
           if (c.first == a.first) copy = c.second;
         if (!copy) {
           copy = static_cast<char *>(sycl::malloc_shared(a.second, r.queue));
-          if (!copy) throw runtime_exception("amp: out of accelerator memory");
+          if (!copy) throw out_of_memory("amp: out of accelerator memory");
           mirrors_.push_back(copy);
           std::memcpy(copy, a.first, a.second);
           copies.push_back({a.first, copy});
@@ -658,6 +738,9 @@ template <class T, int N> class array {
   static const int rank = N;
   typedef T value_type;
   extent_t extent;
+  // the view the array was made on
+  ::Concurrency::accelerator_view accelerator_view;
+  ::Concurrency::accelerator_view get_accelerator_view() const { return accelerator_view; }
 
   explicit array(const extent_t &e) : extent(e), view_(e) { track(); }
   template <int M = N, std::enable_if_t<M == 1, int> = 0> explicit array(int e0) : array(extent_t(e0)) {}
@@ -677,6 +760,29 @@ template <class T, int N> class array {
   array(int e0, It first, It last) : array(extent_t(e0), first, last) {}
   template <class It, int M = N, std::enable_if_t<M == 2, int> = 0, class = typename std::iterator_traits<It>::iterator_category>
   array(int e0, int e1, It first) : array(extent_t(e0, e1), first) {}
+  // With an accelerator_view (and a second, associated one, for a staging array): there is one accelerator.
+  array(const extent_t &e, const ::Concurrency::accelerator_view &v, access_type = access_type_auto) : array(e) { this->accelerator_view = v; }
+  array(const extent_t &e, const ::Concurrency::accelerator_view &v, const ::Concurrency::accelerator_view &) : array(e, v) {}
+  template <int M = N, std::enable_if_t<M == 1, int> = 0>
+  array(int e0, const ::Concurrency::accelerator_view &v, access_type t = access_type_auto) : array(extent_t(e0), v, t) {}
+  template <int M = N, std::enable_if_t<M == 2, int> = 0>
+  array(int e0, int e1, const ::Concurrency::accelerator_view &v, access_type t = access_type_auto) : array(extent_t(e0, e1), v, t) {}
+  template <int M = N, std::enable_if_t<M == 3, int> = 0>
+  array(int e0, int e1, int e2, const ::Concurrency::accelerator_view &v, access_type t = access_type_auto)
+      : array(extent_t(e0, e1, e2), v, t) {}
+  template <class It, class = typename std::iterator_traits<It>::iterator_category>
+  array(const extent_t &e, It first, const ::Concurrency::accelerator_view &v, access_type = access_type_auto) : array(e, first) {
+    accelerator_view = v;
+  }
+  template <class It, class = typename std::iterator_traits<It>::iterator_category>
+  array(const extent_t &e, It first, It last, const ::Concurrency::accelerator_view &v, access_type = access_type_auto) : array(e, first, last) {
+    accelerator_view = v;
+  }
+  template <class It, int M = N, std::enable_if_t<M == 1, int> = 0, class = typename std::iterator_traits<It>::iterator_category>
+  array(int e0, It first, It last, const ::Concurrency::accelerator_view &v) : array(extent_t(e0), first, last, v) {}
+  array(const array_view<const T, N> &src, const ::Concurrency::accelerator_view &v, access_type = access_type_auto) : array(src) {
+    accelerator_view = v;
+  }
   explicit array(const array_view<const T, N> &src) : array(src.extent) { fill_from(src); }
   array(const array &o) : array(o.extent) { fill_from(array_view<const T, N>(o)); }
   array &operator=(const array &o) {

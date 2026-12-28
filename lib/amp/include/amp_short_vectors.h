@@ -106,7 +106,7 @@ struct int_2 {
     details::swizzle<int_2, int, 2, 0, 1> rg;
     details::swizzle<int_2, int, 2, 1, 0> gr;
   };
-  int_2() : v_{0, 0} {}
+  int_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   int_2(int a) : v_{a, a} {}
   int_2(int x_, int y_) : v_{x_, y_} {}
   int_2(const int_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -216,7 +216,7 @@ struct int_3 {
     details::swizzle<int_3, int, 3, 2, 0, 1> brg;
     details::swizzle<int_3, int, 3, 2, 1, 0> bgr;
   };
-  int_3() : v_{0, 0, 0} {}
+  int_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   int_3(int a) : v_{a, a, a} {}
   int_3(int x_, int y_, int z_) : v_{x_, y_, z_} {}
   int_3(const int_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -426,7 +426,7 @@ struct int_4 {
     details::swizzle<int_4, int, 4, 3, 2, 0, 1> abrg;
     details::swizzle<int_4, int, 4, 3, 2, 1, 0> abgr;
   };
-  int_4() : v_{0, 0, 0, 0} {}
+  int_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   int_4(int a) : v_{a, a, a, a} {}
   int_4(int x_, int y_, int z_, int w_) : v_{x_, y_, z_, w_} {}
   int_4(const int_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
@@ -524,7 +524,7 @@ struct uint_2 {
     details::swizzle<uint_2, uint, 2, 0, 1> rg;
     details::swizzle<uint_2, uint, 2, 1, 0> gr;
   };
-  uint_2() : v_{0, 0} {}
+  uint_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   uint_2(uint a) : v_{a, a} {}
   uint_2(uint x_, uint y_) : v_{x_, y_} {}
   uint_2(const uint_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -633,7 +633,7 @@ struct uint_3 {
     details::swizzle<uint_3, uint, 3, 2, 0, 1> brg;
     details::swizzle<uint_3, uint, 3, 2, 1, 0> bgr;
   };
-  uint_3() : v_{0, 0, 0} {}
+  uint_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   uint_3(uint a) : v_{a, a, a} {}
   uint_3(uint x_, uint y_, uint z_) : v_{x_, y_, z_} {}
   uint_3(const uint_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -842,7 +842,7 @@ struct uint_4 {
     details::swizzle<uint_4, uint, 4, 3, 2, 0, 1> abrg;
     details::swizzle<uint_4, uint, 4, 3, 2, 1, 0> abgr;
   };
-  uint_4() : v_{0, 0, 0, 0} {}
+  uint_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   uint_4(uint a) : v_{a, a, a, a} {}
   uint_4(uint x_, uint y_, uint z_, uint w_) : v_{x_, y_, z_, w_} {}
   uint_4(const uint_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
@@ -939,7 +939,7 @@ struct float_2 {
     details::swizzle<float_2, float, 2, 0, 1> rg;
     details::swizzle<float_2, float, 2, 1, 0> gr;
   };
-  float_2() : v_{0, 0} {}
+  float_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   float_2(float a) : v_{a, a} {}
   float_2(float x_, float y_) : v_{x_, y_} {}
   float_2(const float_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -1018,7 +1018,7 @@ struct float_3 {
     details::swizzle<float_3, float, 3, 2, 0, 1> brg;
     details::swizzle<float_3, float, 3, 2, 1, 0> bgr;
   };
-  float_3() : v_{0, 0, 0} {}
+  float_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   float_3(float a) : v_{a, a, a} {}
   float_3(float x_, float y_, float z_) : v_{x_, y_, z_} {}
   float_3(const float_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -1197,7 +1197,7 @@ struct float_4 {
     details::swizzle<float_4, float, 4, 3, 2, 0, 1> abrg;
     details::swizzle<float_4, float, 4, 3, 2, 1, 0> abgr;
   };
-  float_4() : v_{0, 0, 0, 0} {}
+  float_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   float_4(float a) : v_{a, a, a, a} {}
   float_4(float x_, float y_, float z_, float w_) : v_{x_, y_, z_, w_} {}
   float_4(const float_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
@@ -1264,7 +1264,7 @@ struct double_2 {
     details::swizzle<double_2, double, 2, 0, 1> rg;
     details::swizzle<double_2, double, 2, 1, 0> gr;
   };
-  double_2() : v_{0, 0} {}
+  double_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   double_2(double a) : v_{a, a} {}
   double_2(double x_, double y_) : v_{x_, y_} {}
   double_2(const double_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -1343,7 +1343,7 @@ struct double_3 {
     details::swizzle<double_3, double, 3, 2, 0, 1> brg;
     details::swizzle<double_3, double, 3, 2, 1, 0> bgr;
   };
-  double_3() : v_{0, 0, 0} {}
+  double_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   double_3(double a) : v_{a, a, a} {}
   double_3(double x_, double y_, double z_) : v_{x_, y_, z_} {}
   double_3(const double_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -1522,7 +1522,7 @@ struct double_4 {
     details::swizzle<double_4, double, 4, 3, 2, 0, 1> abrg;
     details::swizzle<double_4, double, 4, 3, 2, 1, 0> abgr;
   };
-  double_4() : v_{0, 0, 0, 0} {}
+  double_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   double_4(double a) : v_{a, a, a, a} {}
   double_4(double x_, double y_, double z_, double w_) : v_{x_, y_, z_, w_} {}
   double_4(const double_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
@@ -1589,7 +1589,7 @@ struct norm_2 {
     details::swizzle<norm_2, float, 2, 0, 1> rg;
     details::swizzle<norm_2, float, 2, 1, 0> gr;
   };
-  norm_2() : v_{0, 0} {}
+  norm_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   norm_2(norm a) : v_{a, a} {}
   norm_2(norm x_, norm y_) : v_{x_, y_} {}
   norm_2(const norm_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -1668,7 +1668,7 @@ struct norm_3 {
     details::swizzle<norm_3, float, 3, 2, 0, 1> brg;
     details::swizzle<norm_3, float, 3, 2, 1, 0> bgr;
   };
-  norm_3() : v_{0, 0, 0} {}
+  norm_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   norm_3(norm a) : v_{a, a, a} {}
   norm_3(norm x_, norm y_, norm z_) : v_{x_, y_, z_} {}
   norm_3(const norm_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -1847,7 +1847,7 @@ struct norm_4 {
     details::swizzle<norm_4, float, 4, 3, 2, 0, 1> abrg;
     details::swizzle<norm_4, float, 4, 3, 2, 1, 0> abgr;
   };
-  norm_4() : v_{0, 0, 0, 0} {}
+  norm_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   norm_4(norm a) : v_{a, a, a, a} {}
   norm_4(norm x_, norm y_, norm z_, norm w_) : v_{x_, y_, z_, w_} {}
   norm_4(const norm_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
@@ -1914,7 +1914,7 @@ struct unorm_2 {
     details::swizzle<unorm_2, float, 2, 0, 1> rg;
     details::swizzle<unorm_2, float, 2, 1, 0> gr;
   };
-  unorm_2() : v_{0, 0} {}
+  unorm_2() { for (int i = 0; i < 2; i++) v_[i] = 0; }
   unorm_2(unorm a) : v_{a, a} {}
   unorm_2(unorm x_, unorm y_) : v_{x_, y_} {}
   unorm_2(const unorm_2 &o) : v_{o.v_[0], o.v_[1]} {}
@@ -1992,7 +1992,7 @@ struct unorm_3 {
     details::swizzle<unorm_3, float, 3, 2, 0, 1> brg;
     details::swizzle<unorm_3, float, 3, 2, 1, 0> bgr;
   };
-  unorm_3() : v_{0, 0, 0} {}
+  unorm_3() { for (int i = 0; i < 3; i++) v_[i] = 0; }
   unorm_3(unorm a) : v_{a, a, a} {}
   unorm_3(unorm x_, unorm y_, unorm z_) : v_{x_, y_, z_} {}
   unorm_3(const unorm_3 &o) : v_{o.v_[0], o.v_[1], o.v_[2]} {}
@@ -2170,7 +2170,7 @@ struct unorm_4 {
     details::swizzle<unorm_4, float, 4, 3, 2, 0, 1> abrg;
     details::swizzle<unorm_4, float, 4, 3, 2, 1, 0> abgr;
   };
-  unorm_4() : v_{0, 0, 0, 0} {}
+  unorm_4() { for (int i = 0; i < 4; i++) v_[i] = 0; }
   unorm_4(unorm a) : v_{a, a, a, a} {}
   unorm_4(unorm x_, unorm y_, unorm z_, unorm w_) : v_{x_, y_, z_, w_} {}
   unorm_4(const unorm_4 &o) : v_{o.v_[0], o.v_[1], o.v_[2], o.v_[3]} {}
