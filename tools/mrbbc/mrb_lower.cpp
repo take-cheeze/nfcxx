@@ -902,6 +902,21 @@ constexpr int kNativeIdBase = 1 << 20;  // MRBBC_NATIVE_ID_BASE (mrbrt.h): metho
 // --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
 // its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
 bool g_source_positions = false;
+std::string g_coverage_map;
+std::map<std::pair<std::string, int>, int> g_cov_sites;
+std::vector<std::pair<std::string, int>> g_cov_order;
+int cov_site_id(const Shared &sh, std::uint16_t file_idx, int line) {
+  if (g_coverage_map.empty() || line <= 0 || sh.dbg_filenames == nullptr || file_idx >= sh.dbg_filenames->size()) return -1;
+  const std::string &path = (*sh.dbg_filenames)[file_idx];
+  if (path.empty()) return -1;
+  auto key = std::make_pair(path, line);
+  const auto it = g_cov_sites.find(key);
+  if (it != g_cov_sites.end()) return it->second;
+  const int id = static_cast<int>(g_cov_order.size());
+  g_cov_sites.emplace(key, id);
+  g_cov_order.push_back(std::move(key));
+  return id;
+}
 // The number of the next method or block body (its function is mrb_m<number> or mrb_b<number>), and the body of a number.
 int next_method_id(const Shared &sh) { return g_method_base + static_cast<int>(sh.methods.size()); }
 int next_block_id(const Shared &sh) { return g_block_base + static_cast<int>(sh.blocks.size()); }
@@ -942,6 +957,9 @@ void set_module_options(const LowerOptions &options) {
   }
   g_module_mode = options.module_mode;
   g_source_positions = options.source_positions;
+  g_coverage_map = options.coverage_map;
+  g_cov_sites.clear();
+  g_cov_order.clear();
   g_method_base = options.module_mode ? options.method_base : 0;
   g_block_base = options.module_mode ? options.block_base : 0;
   if (g_method_base < 0 || g_block_base < 0 || g_method_base >= kNativeIdBase)
@@ -1010,6 +1028,7 @@ struct Ctx {
   unsigned nregs;      // the frame's registers: the irep's, and any a TDEF writes past them (see lower_irep)
   std::size_t pc = 0;  // the instruction being lowered
   int bt_label = 0;    // --source-positions: this function's label in Shared::bt_labels (0: none)
+  int last_cov_id = -1;
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
@@ -8360,6 +8379,13 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (!g_coverage_map.empty()) {
+    std::ofstream cov_out(g_coverage_map);
+    if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);
+    for (std::size_t i = 0; i < g_cov_order.size(); ++i) {
+      cov_out << i << '\t' << g_cov_order[i].first << '\t' << g_cov_order[i].second << '\n';
+    }
+  }
   if (std::getenv("MRBBC_FLOW_STATS") != nullptr) std::fprintf(stderr, "call_inline: %ld calls inlined\n", g_inline_sites);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
