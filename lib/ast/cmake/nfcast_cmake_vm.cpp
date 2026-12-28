@@ -1483,6 +1483,14 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   put("CMAKE_C_COMPILER_ID", "GNU");
   put("CMAKE_COMPILER_IS_GNUCC", "1");
   put("CMAKE_COMPILER_IS_GNUCXX", "1");
+#if !defined(__APPLE__)
+  for (const std::string lang : {"C", "CXX"}) {  // what CheckPIESupported tries
+    put(("_CMAKE_" + lang + "_PIE_MAY_BE_SUPPORTED_BY_LINKER").c_str(), "1");
+    put(("CMAKE_" + lang + "_COMPILE_OPTIONS_PIE").c_str(), "-fPIE");
+    put(("CMAKE_" + lang + "_LINK_OPTIONS_PIE").c_str(), "-fPIE;-pie");
+    put(("CMAKE_" + lang + "_LINK_OPTIONS_NO_PIE").c_str(), "-no-pie");
+  }
+#endif
   put("CMAKE_CXX_STANDARD_DEFAULT", __GNUC__ >= 16 ? "20" : __GNUC__ >= 11 ? "17" : "14");
   put("CMAKE_C_STANDARD_DEFAULT", __GNUC__ >= 15 ? "23" : "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +

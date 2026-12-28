@@ -1438,6 +1438,12 @@ void b_cmake_language(Impl& I, Task& t, const Cmd& c, Args& a) {
 }
 
 // ---- policies and project ------------------------------------------------------------------------------------------
+// CMP0128 (how -std is chosen) follows the policy version, "<min>[...<max>]"; kept in a variable, so per directory.
+void policy_version(Impl& I, Task& t, const std::string& v) {
+  const std::size_t dots = v.find("...");
+  I.set_var(t, "__CMP0128", compare_versions(dots == std::string::npos ? v : v.substr(dots + 3), "3.22") >= 0 ? "NEW" : "OLD");
+}
+
 void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
   for (std::size_t k = 0; k + 1 < a.size(); ++k)
     if (a[k] == "VERSION") {
@@ -1445,6 +1451,7 @@ void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
       std::size_t dots = v.find("...");
       std::string min = dots == std::string::npos ? v : v.substr(0, dots);
       I.set_var(t, "CMAKE_MINIMUM_REQUIRED_VERSION", min);
+      policy_version(I, t, v);
       return;
     }
   err("cmake_minimum_required called with incorrect arguments");
@@ -1455,6 +1462,9 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
   if (a[0] == "SET") {
     need(a, 3, "cmake_policy");
     I.policies[a[1]] = a[2];
+    if (a[1] == "CMP0128") I.set_var(t, "__CMP0128", a[2]);
+  } else if (a[0] == "VERSION" && a.size() > 1) {
+    policy_version(I, t, a[1]);
   } else if (a[0] == "GET") {
     need(a, 3, "cmake_policy");
     auto it = I.policies.find(a[1]);

@@ -514,7 +514,10 @@ class Ninja {
     std::string ext = prop_or(tg, (lang + "_EXTENSIONS").c_str());
     if (ext.empty()) ext = topvar("CMAKE_" + lang + "_EXTENSIONS").value_or("ON");
     const std::string def = topvar("CMAKE_" + lang + "_STANDARD_DEFAULT").value_or("");
-    if (truthy(ext) && (std_.empty() || std_ == def)) return "";  // what the compiler does without the flag
+    // before 3.22 (CMP0128 OLD) only a standard that was asked for is named; since then the compiler's own goes unsaid
+    const bool cmp0128 = dirvar(tg->dir, "__CMP0128").value_or("") == "NEW";
+    if (std_.empty() && (!cmp0128 || truthy(ext))) return "";
+    if (std_ == def && truthy(ext) && cmp0128) return "";
     if (std_.empty()) std_ = def;
     if (std_.empty()) return "";
     return std::string("-std=") + (truthy(ext) ? "gnu" : "c") + (lang == "CXX" ? "++" : "") + std_;
@@ -736,6 +739,8 @@ class Ninja {
       for (const std::string& x : split(get("COMPILE_DEFINITIONS"))) add_unique(d, x);
       for (const std::string& x : split(get("COMPILE_OPTIONS"))) add_unique(op, x);
     }
+    for (std::string& x : op)
+      if (x == "-fdiagnostics-color") x += "=always";  // as CMake's Ninja generator: the output is not a terminal
     // a shared library is compiled with <name>_EXPORTS (or DEFINE_SYMBOL, which may be empty for none)
     if (tg->type == "SHARED_LIBRARY" || tg->type == "MODULE_LIBRARY") {
       auto ds = tg->props.find("DEFINE_SYMBOL");
