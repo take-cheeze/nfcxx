@@ -432,6 +432,9 @@ struct Shared {
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
   std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
+  const mrb::Irep *root_irep = nullptr;
+  std::map<std::string, std::size_t> top_def_pc;            // guaranteed-executed top-level TDEF pc in root_irep
+  std::map<const mrb::Irep *, std::size_t> root_block_pc;   // earliest creation pc in root_irep for blocks owned by root_irep
   std::map<std::string, std::vector<std::string>> world_chain;
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
@@ -2221,7 +2224,7 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 // where a word is a pointer (as for the Floats, flt_inline). The 16-byte layout reads the tag byte and the address at
 // offset 8 on an LP64 target, where the C long of the length is as wide as the int64 of the index.
 constexpr int kGcStr = 1, kGcAry = 2;
-constexpr int kTagStr = 4, kTagAry = 5;
+constexpr int kTagStr = 4, kTagAry = 5, kTagSym = 6, kTagHash = 10;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
 // Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
 // the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
@@ -4795,7 +4798,8 @@ std::string reqkw_table(const Shared &sh) {
 bool arity_takes(const mrb::Irep &body, long n) {
   Params p;
   if (!body_params(body, p)) return false;
-  if (p.kd != 0 || p.post != 0 || p.blk || p.noblock) return false;
+  if (p.post != 0 || p.blk || p.noblock) return false;
+  if ((p.kd != 0 || p.kdict) && !required_keywords(body).empty()) return false;
   if (n < p.req) return false;
   if (p.rest == 0 && n > p.req + p.opt) return false;
   return true;

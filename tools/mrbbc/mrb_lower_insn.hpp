@@ -6680,10 +6680,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const std::size_t j = unboxed_reader(i, in.args.at(0), true);
     if (insns[j].op == mrb::OP_MOVE && unbox_local(insns[j].args.at(0))) flt_locals.insert(insns[j].args.at(0));
   }
-  const bool fpin = kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
+  const bool fpin = local_unbox && kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
   if (fpin && !unbox_local(1)) throw std::runtime_error("internal: the accumulator of " + fname + " is not an unboxed local");
   if (fpin) flt_locals.insert(1);
-  const std::vector<unsigned> fparams = spec_farg_params(sh, irep, kind);  // (Float arguments passed unboxed)
+  const std::vector<unsigned> fparams = local_unbox ? spec_farg_params(sh, irep, kind) : std::vector<unsigned>{};  // (Float arguments passed unboxed)
   for (unsigned i : fparams) {
     if (!unbox_local(i)) throw std::runtime_error("internal: parameter " + std::to_string(i) + " of " + fname + " is not unboxed");
     flt_locals.insert(i);

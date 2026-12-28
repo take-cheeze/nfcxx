@@ -1457,7 +1457,7 @@ RUBY
   printf 'ForeignNative\n' > "$work/dnf_other.owners"
   printf 'NativeFreeBox\n' > "$work/dnf_box.owners"
   mrbc -o "$work/direct_native_free.rite" "$work/direct_native_free.rb" > /dev/null 2>&1
-  for pair in "1:" "2:--native-owners=$work/dnf_other.owners" "1:--native-owners=$work/dnf_box.owners"; do
+  for pair in "2:" "3:--native-owners=$work/dnf_other.owners" "2:--native-owners=$work/dnf_box.owners"; do
     want=${pair%%:*}
     opt=${pair#*:}
     # shellcheck disable=SC2086
