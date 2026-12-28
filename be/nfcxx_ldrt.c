@@ -656,8 +656,8 @@ static unsigned half_of_xmm(float x)
 }
 
 /* The operations of a 16-bit format, F: f16 (binary16) or bf16 (std::bfloat16_t; + - * / in float round correctly for it too, 24 >= 2 * 8 + 2).
-   A NaN gives a quiet NaN; its payload is not kept. */
-#define NFCXX_HALF(F, INF, QNAN) \
+   A NaN gives a quiet NaN with the top bits of its payload, as gcc's conversions do. */
+#define NFCXX_HALF(F, INF, QNAN, BITS) \
 static unsigned F##_from_float(float f) \
 { \
   unsigned u, exp, man; \
@@ -665,7 +665,7 @@ static unsigned F##_from_float(float f) \
   exp = u >> 23 & 255; \
   man = u & 0x7fffff; \
   if (exp == 255) \
-    return (u >> 16 & 0x8000) | (man ? QNAN : INF); \
+    return (u >> 16 & 0x8000) | (man ? QNAN | man >> (23 - BITS) : INF); \
   if (exp == 0) \
     return man == 0 ? u >> 16 & 0x8000 : F##_round(u >> 16 & 0x8000, man, -149) & 0xffff; \
   return F##_round(u >> 16 & 0x8000, man | 0x800000, (int)exp - 150) & 0xffff; \
@@ -679,7 +679,7 @@ unsigned __nfcxx_##F##_from_f64(double x) \
   man = u & ((1ull << 52) - 1); \
   sign = (unsigned)(u >> 48 & 0x8000); \
   if (exp == 0x7ff) \
-    return sign | (man ? QNAN : INF); \
+    return sign | (man ? QNAN | (unsigned)(man >> (52 - BITS)) : INF); \
   if (exp == 0) \
     return man == 0 ? sign : F##_round(sign, man, -1074); \
   return F##_round(sign, man | 1ull << 52, (int)exp - 1075); \
@@ -719,8 +719,8 @@ int __nfcxx_##F##_fpclassify(float x) \
   return exp ? FP_NORMAL : man ? FP_SUBNORMAL : FP_ZERO; \
 }
 
-NFCXX_HALF(f16, 0x7c00u, 0x7e00u)
-NFCXX_HALF(bf16, 0x7f80u, 0x7fc0u)
+NFCXX_HALF(f16, 0x7c00u, 0x7e00u, 10)
+NFCXX_HALF(bf16, 0x7f80u, 0x7fc0u, 7)
 
 /* long double to binary16, rounded once from the exact value (x86-64: the 10 x87 bytes, as the other helpers of this file) */
 #if defined(__x86_64__)
@@ -735,7 +735,7 @@ static unsigned half_from_ld(const void *a, int bits, int bias)
   sign = (unsigned)(se & 0x8000);
   e = se & 0x7fff;
   if (e == 0x7fff)
-    return sign | ((m << 1) ? inf | 1u << (bits - 1) : inf);
+    return sign | ((m << 1) ? inf | 1u << (bits - 1) | (unsigned)(m << 1 >> (64 - bits)) : inf);
   if (m == 0)
     return sign;
   /* the x87 significand has an explicit integer bit: value = m * 2^(e - 16383 - 63), e = 0 is the subnormal scale */
@@ -775,7 +775,7 @@ static unsigned half_from_f128(const void *a, int bits, int bias)
   e = (unsigned)(hi >> 48 & 0x7fff);
   frac = hi & ((1ull << 48) - 1);
   if (e == 0x7fff)
-    return sign | ((frac || lo) ? inf | 1u << (bits - 1) : inf);
+    return sign | ((frac || lo) ? inf | 1u << (bits - 1) | (unsigned)(frac >> (48 - bits)) : inf);
   if (e == 0 && frac == 0 && lo == 0)
     return sign;
   /* the significand is (implicit bit, frac, lo): 113 bits. Its top 62 bits, and a sticky bit for the rest. */

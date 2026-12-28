@@ -98,7 +98,7 @@ let
 in
 {
   inherit edg softfloat toolSources cudaSource nixTool;
-  frontEndC = frontEnd "nfcxx-edg" (repro ++ [ ../scripts/setup-edg.sh ]) "scripts/setup-edg.sh" "build/edg/repro-src";
+  frontEndC = frontEnd "nfcxx-edg" (repro ++ [ ../scripts/setup-edg.sh ../scripts/edg-complex.sh ../be/nfcxx_c99_complex.c ]) "scripts/setup-edg.sh" "build/edg/repro-src";
   frontEndPathB = frontEnd "nfcxx-pathb" (repro ++ [ ../scripts/setup-pathb.sh ../be ])
     "PATHB_SOFTFLOAT_SRC=${softfloat} scripts/setup-pathb.sh" "build/pathb/tree build/softfloat-native";
   tools = stage "nfcxx-tools" (
