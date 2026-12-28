@@ -138,6 +138,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | the pixels' values written out | `datascope` |
 | deinterlacing down each column | `pp`, its deinterlacers only (see below) |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
+| one video into another | `xfade` (and `concat` of video, not counted) |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate` |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
@@ -342,7 +343,7 @@ filters such frames one at a time, the rows of each on several threads. The floa
 some number of times, so the state is that byte and that number, and the model is exact integers and two tables. A decay that needs
 more than 4096 ages (above about 0.998 and below 1) is refused. Nothing that looks at several frames or takes frames out goes behind it.
 
-`freezeframes` takes the frames of one video (`split`) and is only another order of them. `mpdecimate`, `decimate` and `thumbnail`
+`freezeframes` of one video (`split`) is only another order of its frames; of two it is one of the graphs below. `mpdecimate`, `decimate` and `thumbnail`
 choose frames by their pictures, which is not part of the model: `vision_filters_content.py` does their arithmetic (block sums in
 integers, histograms and their squared errors in double) and `groups(model, n, frames)` asks for the frames it looks at. So each must
 come first: filters that change the pictures go behind it. Behind `mpdecimate` and `thumbnail` the times have gaps, so `vision_run.py`
@@ -360,7 +361,20 @@ An ONNX model has no files, no streams and no memory from frame to frame, so the
 The file is the one that the command itself makes: pixels, times, sound, title, aspect, range and matrix (`video.py` compares them; for the
 timings below the bytes are the same too). Two runs on one frame tell the formats and marks that the decoder gives and the encoder takes.
 Filters over time work too, with the output's frame rate and first time as ffmpeg has them. Refused: `-ss`, `-r`, `-map`, `untile`, `select` or `mpdecimate` without `setpts=N/FRAME_RATE/TB` behind it, `interleave`
-(ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, more than one input, and formats that the models do not have.
+(ffmpeg gives each part the duration of the whole), results that are marked as interlaced only now and then (`telecine`), frames that are not at equal times, and formats that the models do not have.
+
+**Several inputs** (`-i` more than once): an input that no filter reads only lends its sound and other streams, as in ffmpeg. A graph
+may read the video of up to four inputs, `[1:v]` or without labels in their order, and `vision_run.py` runs a decoder for each. The
+model has the planes of each as its own inputs (`x0`..., `u0`...), and its property `window` says which frames go together (`sync=`,
+`vision_ffmpeg.synced`): what `framesync.c` makes of `overlay`, `blend`, the stacks, `lut2`, the `masked...` filters, `mix`
+and the others of that kind (as long as the longest video with the last frame of each again, or with `shortest=1` as long as the
+shortest; `mergeplanes` and `threshold` end with the first that does, `displace` with the first video, and `premultiply` is refused if
+that ends first), the frames that `xfade` takes while it goes from one video to the other (54 of its 58 named transitions; refused: `custom`,
+`hblur`, `zoomin`, `fadefast`, `fadeslow`, and `slideleft`, `slideup`, `revealleft` and `revealup` when the offset is a whole number
+of frames, for their first frame then reads memory beside the picture), the two halves of `concat` (two videos, no sound), and the
+`replace` of `freezeframes`. All videos must be at equal times of one rate and time base, or be a single picture. Refused too: a
+filter over time or one that counts the frames anywhere in such a graph, `eof_action=pass`, `repeatlast=0`, two ways of
+putting frames together in one graph, `framepack`, `scale2ref` and `streamselect` of two videos. `remap` is not there.
 
 1920x1080, 200 frames of H.264, 4 cores, seconds; the container's own ffmpeg 6.1.1, best of 2. The second number has the start of the
 script, the two probes and the C compiler in it, 1 to 4 s for any length:
