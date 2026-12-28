@@ -1,0 +1,1 @@
+- The Nix package of nfcxx now has `nfcxx nix`, built from the pinned archives of SQLite, zstd, AWS-LC, nghttp2 and curl.

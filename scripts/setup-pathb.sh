@@ -82,7 +82,7 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
 cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
-   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" \
+   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_complex_lower.h" "$root/be/nfcxx_pretty.h" \
    "$root/be/nfcxx_fetched_token.h" "$root/be/nfcxx_region_file.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
@@ -1418,16 +1418,61 @@ edit.call("lower_c99.c", [
    "  rout_name = select_name_from_float_kind(fkind, routine_names);\n  op_node = make_prototyped_runtime_call(\n", 1],
   ["                    return_type, return_type, return_type,\n                    op1_for_argument);\n",
    "                    return_type, return_type, return_type,\n                    op1_for_argument);\n  }\n", 1],
-  ["static void lower_c99_jmultiply(an_expr_node_ptr  expr)\n", %(#include "nfcxx_cint_lower.h"\n\nstatic void lower_c99_jmultiply(an_expr_node_ptr  expr)\n), 1],
+  ["static void lower_c99_jmultiply(an_expr_node_ptr  expr)\n", %(#include "nfcxx_cint_lower.h"\n#include "nfcxx_complex_lower.h"\n\nstatic void lower_c99_jmultiply(an_expr_node_ptr  expr)\n), 1],
   [body["void lower_c99_complex_cast"],
    "  if (!il_identical_types(skip_typerefs(expr->variant.operation.operands->type), skip_typerefs(expr->type)) && nfcxx_cint_lower_cast(expr)) return;\n", 1],
   *%w[c99_xnegate c99_xadd c99_xsubtract c99_xmultiply c99_xdivide c99_xeq c99_xne xconj].map do |f|
-    [body["void lower_#{f}"], "  if (nfcxx_cint_lower(expr)) return;\n", 1]
+    mixed = %w[c99_xadd c99_xsubtract c99_xmultiply c99_xdivide].include?(f) ? "  if (nfcxx_cx_lower_mixed(expr)) return;\n" : ""
+    [body["void lower_#{f}"], "  if (nfcxx_cint_lower(expr)) return;\n#{mixed}", 1]
   end,
+  # complex operations with a real operand (be/nfcxx_complex_lower.h): their routines, and the mark on an implicit conversion
+  ["/* Pointers to lowered versions of complex types, once allocated. */\n",
+   "static a_boolean nfcxx_cx_lower_mixed(an_expr_node_ptr expr);\n/* Pointers to lowered versions of complex types, once allocated. */\n", 1],
+  ["                xdivide_routine[NUM_COMPLEX_FLOAT_KINDS];\n",
+   "                xdivide_routine[NUM_COMPLEX_FLOAT_KINDS];\nSTATIC_THREAD a_routine_ptr\n                nfcxx_cx_routine[7][NUM_COMPLEX_FLOAT_KINDS];\n", 1],
+  ["      pch_array_saved_var_array_elem(xdivide_routine),\n",
+   "      pch_array_saved_var_array_elem(xdivide_routine),\n      pch_array_saved_var_array_elem(nfcxx_cx_routine),\n", 1],
+  ["  register_trans_unit_array(xdivide_routine);\n",
+   "  register_trans_unit_array(xdivide_routine);\n  register_trans_unit_array(nfcxx_cx_routine);\n", 1],
+  ["      xdivide_routine[k] = NULL;\n",
+   "      xdivide_routine[k] = NULL;\n      for (int op = 0; op < 7; ++op) nfcxx_cx_routine[op][k] = NULL;\n", 1],
   ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
 # Precompiled headers via --preinclude (-include X, CMake's target_precompile_headers): a single X.gch built from a
 # stub in a build/temp directory must be reusable by sources in any subdirectory, since preincluded headers resolve
 # their own relative includes against the header's directory rather than primary_source_file_name's directory.
+# (patched: lower_il.c has edits from above)
+edit.call("lower_il.c", [
+  ["      operand_node = expr->variant.operation.operands;\n      op = expr->variant.operation.kind;\n      /* Look for some special cases",
+   "#if LOWER_COMPLEX\n      nfcxx_cx_unconvert(expr);\n#endif\n      operand_node = expr->variant.operation.operands;\n      op = expr->variant.operation.kind;\n      /* Look for some special cases", 1],
+  # a compound assignment to a complex with a real operand (unconverted above): the operation is still a complex one
+  ["  operation_type = compound_assignment_operation_type(expr);\n",
+   "  operation_type = compound_assignment_operation_type(expr);\n#if LOWER_COMPLEX\n" \
+   "  if (is_complex_type(op1->type) && is_real_floating_type(op2->type)) {\n" \
+   "    operation_type = complex_type(skip_typerefs(op2->type)->variant.float_kind);\n  }  /* if */\n#endif\n", 1]], patched: true)
+edit.call("lower_c99.h", [
+  ["void lower_c99_operator(", "void nfcxx_cx_unconvert(an_expr_node_ptr expr);\nvoid lower_c99_operator(", 1]])
+edit.call("exprutil.c", [
+  # a complex constant converted from a real operand of complex arithmetic is marked (be/nfcxx_complex_lower.h)
+  [/(void change_binary_operand_types\(.*?\n  \{\n)(    if \(!is_error_type\(type\)\) \{\n.*?)(\n    \}  \/\* if \*\/\n  \}  \/\* if \*\/\n\}  \/\* change_binary_operand_types \*\/\n)/m,
+   ->(m) do
+     "#{m[1]}    a_boolean nfcxx_real[2] = {operand_1 != NULL && is_arithmetic_or_enum_type(operand_1->type) && !is_nonreal_floating_type(operand_1->type),\n" \
+     "                               is_arithmetic_or_enum_type(operand_2->type) && !is_nonreal_floating_type(operand_2->type)};\n" \
+     "#{m[2]}\n      if (is_complex_type(type) && (op == eok_add || op == eok_subtract || op == eok_multiply || op == eok_divide)) {\n" \
+     "        an_operand *nfcxx_operands[2] = {operand_1, operand_2};\n" \
+     "        for (int i = 0; i < 2; ++i) {\n" \
+     "          if (nfcxx_real[i] && is_constant_operand(nfcxx_operands[i]) && nfcxx_operands[i]->variant.constant.kind == ck_complex) {\n" \
+     "            nfcxx_operands[i]->variant.constant.implicit_cast = TRUE;\n          }\n        }\n      }#{m[3]}"
+   end, 1]], patched: true)
+# __builtin_bit_cast in a constant expression from or to std::bfloat16_t: the value is a float inside the interpreter, the
+# upper two bytes of which are the target's (little-endian)
+edit.call("interpret.c", [
+  ["           in target layout). */\n        for (unsigned int i = 0; i < tp->size; i++) {\n",
+   "           in target layout). */\n        if (skip_typerefs(tp)->variant.float_kind == fk_std_bfloat16) src_storage += 2;\n" \
+   "        for (unsigned int i = 0; i < tp->size; i++) {\n", 1],
+  ["      case tk_float:\n        for (unsigned int i = 0; i < tp->size; i++) {\n          if (*src_bitmap++ != all_bits_on) {\n",
+   "      case tk_float:\n        if (skip_typerefs(tp)->variant.float_kind == fk_std_bfloat16) {\n" \
+   "          *dest_storage++ = 0;\n          *dest_storage++ = 0;\n        }  /* if */\n" \
+   "        for (unsigned int i = 0; i < tp->size; i++) {\n          if (*src_bitmap++ != all_bits_on) {\n", 1]], patched: true)
 edit.call("pch.c", [
   ["  ptr = pch_read_string();\n  if (result) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file. */\n",
    "  ptr = pch_read_string();\n  if (result && preinclude_file_list == NULL) {\n    /* If the current directory matches, check the directory associated\n       with the primary source file (skipped for --preinclude PCHs). */\n", 1]])

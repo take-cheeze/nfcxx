@@ -1,0 +1,1 @@
+- mrbbc: a program that uses `prepend`, `extend` or a block `class_eval` now still binds self calls of methods defined once to their target.

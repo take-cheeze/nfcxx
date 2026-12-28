@@ -41,6 +41,8 @@ nfcast::cmake::Result r = S.exec(code);
 | `nfcast_cmake_cmds.cpp` | the built-in commands |
 | `nfcast_cmake_graph.cpp` | the dependency graph: the effects of each command, the windows, gates, region summaries, frozen reads, failures |
 | `nfcast_cmake_proc.cpp` | `execute_process`: fork/exec pipelines, `poll()` on their pipes, timeouts, path inference |
+| `nfcast_cmake_gen.cpp` | the Ninja generator |
+| `nfcast_cmake_regex.cpp` | CMake's regular expressions: `.` matches a newline, and matching does not recurse (`std::regex` overflows the stack on a long input) |
 
 ## Execution model
 
@@ -177,15 +179,15 @@ Inside `cmake_language(CALL execute_process ...)` the process is run to its end 
 | Text and lists | `string` (`APPEND`, `PREPEND`, `CONCAT`, `JOIN`, `LENGTH`, `SUBSTRING`, `FIND`, `REPLACE`, `TOLOWER`, `TOUPPER`, `STRIP`, `REPEAT`, `COMPARE`, `REGEX MATCH/MATCHALL/REPLACE`, `ASCII`, `HEX`, `MAKE_C_IDENTIFIER`, `GENEX_STRIP`, `CONFIGURE`, `JSON` (`GET`, `TYPE`, `LENGTH`, `MEMBER`, `EQUAL`, `ERROR_VARIABLE`, read with `nfcpoly::Json`), `MD5`/`SHA*`, `TIMESTAMP`), `list` (every subcommand, including `SORT`, `FILTER`, `TRANSFORM`), `cmake_parse_arguments` (also `PARSE_ARGV`), `separate_arguments` |
 | Flow | `if`, `foreach` (`RANGE`, `IN LISTS/ITEMS/ZIP_LISTS`), `while`, `break`, `continue`, `function`, `macro`, `block`, `return`, `include`, `add_subdirectory`, `cmake_language` (`CALL`, `EVAL CODE`, `GET_MESSAGE_LOG_LEVEL`), `cmake_minimum_required`, `cmake_policy`, `project` |
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
-| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries` |
-| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`, `GENERATE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
+| Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries`, `target_precompile_headers` (as `-include`), `source_group` (no effect) |
+| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`, `GENERATE`, `COPY`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `find_path`, `find_file`, `find_library`, `site_name`, `cmake_host_system_information` |
 | Processes | `execute_process` (through the graph) |
-| Accepted, no effect | `add_custom_command`, `add_dependencies`, `enable_testing`, `enable_language`, `install` |
+| Accepted, no effect | `enable_testing`, `enable_language`, `source_group` |
 
 Targets keep the properties CMake gives them. These are the usage requirements and their `INTERFACE_` forms (with
 `$<LINK_ONLY:>` for the private links of a static library), the properties initialized from `CMAKE_<PROP>` variables,
 `define_property(... INITIALIZE_FROM_VARIABLE)`, and the directory's include directories and compile options and
-definitions. Generator expressions are kept as text and never evaluated.
+definitions. Configuring keeps generator expressions as text; the generator evaluates them.
 
 ## Host API
 
@@ -243,6 +245,11 @@ What it writes:
   - Each step runs every time (its target output file is never created), as CMake's install does.
   - `install(DIRECTORY ... FILES_MATCHING PATTERN p [EXCLUDE])` copies the matching files of the tree with their
     directories; `find` filters when the install runs. `install(FILES ... RENAME name)` renames one file.
+  - `install(DIRECTORY ... REGEX r [EXCLUDE])` matches `r` (POSIX extended) against the path; EXCLUDE leaves files out
+    with or without FILES_MATCHING.
+  - `install(TARGETS ... OBJECTS DESTINATION d)` installs an object library's objects under `d/objects[-<Config>]/<target>`.
+    `FILE_SET <set> DESTINATION d` installs a `target_sources(FILE_SET)` of type HEADERS, keeping each header's place
+    below its base directory (other file set types, CXX_MODULES included, are refused).
   - `install(DIRECTORY dir/)` (with the trailing slash) copies the contents of `dir` into the destination.
   - `install(TARGETS ... EXPORT name)` and `install(EXPORT name NAMESPACE ns DESTINATION d [FILE f])` write an export file
     under `CMakeFiles/Export` at generate time and install it. This is a simplified file, not CMake's: the targets are
@@ -253,7 +260,7 @@ What it writes:
     names a file; each runs as `cmake -P` when the install runs, with `CMAKE_INSTALL_PREFIX`, `CMAKE_INSTALL_CONFIG_NAME`
     and `CMAKE_INSTALL_COMPONENT` set. It is a separate cmake process, not this engine, and it does not see DESTDIR.
   - Not generated, and each fails the generate step with its name:
-    RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS and RESOURCE groups, NAMELINK_ONLY and REGEX. The FRAMEWORK and BUNDLE
+    RUNTIME_DEPENDENCY_SET, the RESOURCE group and NAMELINK_ONLY. The FRAMEWORK and BUNDLE
     groups install nothing off Apple, as in CMake, and fail the generate step on Apple hosts.
   - `file(GENERATE OUTPUT o CONTENT c | INPUT i)` writes its file at generate time, with generator expressions expanded
     (without a target: `TARGET`, `CONDITION` and `NEWLINE_STYLE` are accepted and not applied).
@@ -261,11 +268,19 @@ What it writes:
 Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_LANGUAGE:...>`, `$<BOOL:...>`, `$<NOT:...>`,
 `$<AND:...>`, `$<OR:...>`, `$<BUILD_INTERFACE:...>`, `$<INSTALL_INTERFACE:...>`, `$<LINK_ONLY:...>`, `$<COMMA>`,
 `$<SEMICOLON>`, `$<ANGLE-R>`, `$<TARGET_FILE:...>`, `$<TARGET_FILE_DIR:...>`, `$<TARGET_FILE_NAME:...>` and
-`$<TARGET_LINKER_FILE:...>`, `$<PLATFORM_ID:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
+`$<TARGET_LINKER_FILE:...>`, `$<PLATFORM_ID:...>`, `$<STREQUAL:...>`, `$<EQUAL:...>`, the `$<VERSION_*:...>` comparisons,
+`$<IN_LIST:...>`, `$<IF:...>`, `$<C_COMPILER_ID>` and `_VERSION` (and the CXX ones), `$<COMPILE_LANG_AND_ID:...>`,
+`$<TARGET_PROPERTY:...>`, `$<TARGET_FILE_BASE_NAME:...>` and `$<TARGET_OBJECTS:...>`. Any other one fails the generate step rather than being written out wrong. A custom command argument
 that evaluates to nothing is dropped, as in CMake.
 
-Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), `$<TARGET_OBJECTS:...>`, and any
-other generator.
+Compile lines also get, as CMake writes them: `-std` only when the compiler's default does not do (by the CMP0128
+setting of the directory), `-fPIE` or `-fPIC`, `-fvisibility=` and `-fvisibility-inlines-hidden`, `<name>_EXPORTS` for a
+shared library, and `-isystem` for SYSTEM and imported include directories. Object libraries named in
+`target_link_libraries` are linked into the target that names them. Assembly sources are compiled, with the C compiler
+and `CMAKE_ASM_FLAGS`, in a project that enables `ASM`.
+
+Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), a `cmake` command line
+(`-S`/`-B`, `--build`, `--install`, `-E`), and any other generator.
 
 Verified against real CMake 3.28.3: `3rd/edg` configures to the same five files (after path normalization), and `ninja -n all`
 plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake's own generator.
@@ -292,6 +307,13 @@ seeding the cache: a seeded `CMAKE_C_COMPILER_VERSION` makes the generate step f
 tree fails at `mk_errinfo` under node 18 in this environment, with the real build too (the module cannot parse its own
 `.wasm` URL), so the generated commands were compared, not a finished build.
 
+## Compared with CMake on real projects
+
+The source trees of 44 nixpkgs packages that CMake 3.28.3 configures (with no options) were configured with both, and
+the compile commands they plan compared source by source, flags as a set (their order, the link commands' flags and the
+build itself are not compared). All 44 configure and 43 plan the same compile commands. The other one differs because
+precompiled headers are not built: each header is passed with `-include` instead.
+
 ## Limitations
 
 - Only the Ninja generator; `install(EXPORT)` writes the simplified file described above. `project()` sets the
@@ -317,7 +339,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
   set once C or CXX is enabled, from the directories under `/usr/lib` (as CMake does on Linux).
 - Generator expressions are evaluated only by the Ninja generator, and only the forms listed under "Generating build files".
 - A command error ends its task (script mode), where a CMake project would go on to the next command.
-- Policies are accepted and ignored: the behaviour is that of CMake 3.28 with every policy NEW.
+- Policies are accepted and, except CMP0128, ignored: the behaviour is that of CMake 3.28 with every policy NEW.
 - `break()` and `continue()` in a macro body leave only loops inside that macro.
 - Path inference is a heuristic (above): a process whose files are not visible in its arguments can run beside a command that
   uses them.
@@ -333,7 +355,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 `NFCAST_CMAKE_SANITIZE=1` for ASan and UBSan) and runs two programs:
 
 - `driver.cpp` configures each `tests/nfcast-cmake/cases/*/CMakeLists.txt`. Its stderr must equal the `expected.txt` next to
-  it, which real CMake (3.28.3) printed (`tests/nfcast-cmake/regen.sh` rewrites them). There are nine cases:
+  it, which real CMake (3.28.3) printed (`tests/nfcast-cmake/regen.sh` rewrites them). There are these cases, among others:
   - `basics`
   - `flow`: loops, functions, macros, `block`, `return`
   - `props`: every property scope, `INHERITED` across three directories, target usage requirements
@@ -348,7 +370,7 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
 - `generate/*/` projects: the driver writes `build.ninja`, ninja builds it, and the program and the generated file must print
   what `expected.txt` says (skipped when ninja is not installed). With `install-expected.txt` (the files and modes CMake
   installed), `ninja install` and `install/tools` must install the same files.
-- `host.cpp` (117 checks) checks:
+- `host.cpp` checks:
   - the processes of a sequence running at once (three 0.4 s sleeps end in under a second)
   - the order of deferred and committed commands, and what a failure discards
   - the snapshots a spawned task sees
