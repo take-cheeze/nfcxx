@@ -1340,6 +1340,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
                           const std::set<int> *mret = nullptr, const std::string &spread = "",
                           const VargsCall *va = nullptr, const std::set<int> *only = nullptr) {
+  if (g_report != nullptr) return false;
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
   if (named != sh.methods_named.end()) ids = named->second;
@@ -6792,14 +6793,21 @@ bool bindable_name(const Shared &sh, const std::string &name, bool natives_ok = 
 }
 
 // MODULE_SINGLETON: the method a send to the constant module or class `scope` runs: the one `def self.name` of scope's body
-// (for a class, the first of its superclass chain), or -1.
-int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, unsigned n, bool is_class) {
+// (for a class, the first of its superclass chain), or -1. In Kind::Main (main_kind), every owner on the chain must be
+// opened once (not in g_reopened) so the constant load guarantees the single body already ran.
+int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, unsigned n, bool is_class,
+                     bool main_kind = false) {
   if (!bindable_name(sh, name) || g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global) return -1;
   std::vector<std::string> order{scope};
   if (is_class) {
     const auto chain = g_class_chain.find(scope);
     if (chain == g_class_chain.end()) return -1;
     order = chain->second;
+  }
+  if (main_kind) {
+    for (const std::string &owner : order) {
+      if (g_reopened.count(owner) != 0) return -1;
+    }
   }
   for (const std::string &owner : order) {
     if (direct_visibility_blocked(sh, owner, name)) return -1;
@@ -6840,9 +6848,11 @@ bool guard_native_free(const Shared &sh, const std::string &cls, const std::stri
 }
 
 // RECV_GUARD (bc2cpp's MONO_GUARD and POLY_SMALL_N): the program methods of name an unproven receiver can be tested for,
-// each with the classes whose exact instances run it. A receiver of no listed class takes the lookup.
+// each with the classes whose exact instances run it. A receiver of no listed class takes the lookup. In Kind::Main
+// (main_kind), classes whose chain includes a reopened class are skipped (a later opening could override the method).
 constexpr std::size_t kGuardClasses = 4;
-std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shared &sh, const std::string &name, unsigned n) {
+std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shared &sh, const std::string &name, unsigned n,
+                                                                      bool main_kind = false) {
   std::vector<std::pair<int, std::vector<std::string>>> arms;
   // an object's own singleton method leaves its class as it is, so the name must have none
   if (!g_recv_guards || !bindable_name(sh, name, !sh.native_owners.empty()) || g_chain_unknown_global ||
@@ -6862,6 +6872,13 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
     std::vector<std::string> classes;
     for (const auto &[cls, chain] : g_class_chain) {
       if (std::find(chain.begin(), chain.end(), home) == chain.end() || taken.count(cls) != 0) continue;
+      if (main_kind) {
+        bool reopened = false;
+        for (const std::string &anc : chain) {
+          if (g_reopened.count(anc) != 0) { reopened = true; break; }
+        }
+        if (reopened) continue;
+      }
       if (guard_visibility_blocked(sh, cls, name) || !guard_native_free(sh, cls, name, home) ||
           chain_method_on(sh, cls, name, n, true) != m)
         continue;

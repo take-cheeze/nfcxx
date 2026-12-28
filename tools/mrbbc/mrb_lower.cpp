@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cctype>
 #include <cstdint>
@@ -56,6 +57,8 @@
 #include <tuple>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -605,6 +608,20 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> class_super;
   std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
+  // Lazy indices for may_inherit, owner_chain_clear and world_owner_clear (built once after collect).
+  struct OwnerChainIndex {
+    bool built = false;
+    std::unordered_set<std::string> module_crefs;
+    std::unordered_map<std::string, std::pair<std::string, bool>> cref_super;     // cref -> (super, conflict)
+    std::unordered_map<std::string, std::vector<std::string>> crefs_by_last;      // last segment -> unique non-"?" crefs
+    std::unordered_set<std::string> alias_first;
+    std::unordered_map<std::string, std::vector<std::string>> method_name_crefs;  // name -> unique sclass_base(cref)
+    std::unordered_map<std::string, std::vector<std::string>> dm_exact;           // non-wildcard define_method name -> crefs
+    std::vector<std::pair<std::string, std::string>> dm_wildcards;                // wildcard define_method (cref, pattern)
+    std::unordered_map<std::string, std::pair<int, std::string>> super_resolve;   // super -> (0/1/2 matches, single cref)
+    std::unordered_map<std::string, std::unordered_map<std::string, bool>> clear_cache;
+  };
+  mutable OwnerChainIndex owner_idx;
   // whether the program defines a hook that the definition of a method runs
   bool def_hooks() const { return defined.count("method_added") != 0 || defined.count("singleton_method_added") != 0; }
   std::set<std::string> struct_factories, not_factories;  // of type_paths: `class X < Struct`, and those that may be something else
@@ -985,6 +1002,8 @@ constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 long g_max_depth = 16;  // LowerOptions::max_depth
+// report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
+std::vector<std::string> *g_report = nullptr;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
@@ -1169,7 +1188,9 @@ struct Ctx {
   }
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(number()); }
-  void line(const std::string &s) { body << "  " << s << "\n"; }
+  void line(const std::string &s) {
+    if (g_report == nullptr) body << "  " << s << "\n";
+  }
   std::string last_site;  // the text of the last emit_block_site
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
@@ -1330,8 +1351,6 @@ bool g_accessor_slot_hints = true;  // LowerOptions::no_accessor_slot_hints
 bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
-// report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
-std::vector<std::string> *g_report = nullptr;
 // Records a refusal of fname (the method's name when it has one) in report mode, or throws it.
 void refuse_or_record(const std::string &fname, const std::string &name, const std::string &why) {
   if (g_report == nullptr) throw Refused(why);
@@ -3009,7 +3028,32 @@ void thread_jumps(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
 // ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
 // (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
 // SSEND of the same operands, which the lowering runs as the Kernel function.
-std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
+// Cached decode_lowered results per irep for the current lowering/report pass.
+std::unordered_map<const mrb::Irep *, std::vector<mrb::Insn>> g_decode_cache;
+// The set of block ireps in the current program (populated after collect): upvar scans only need to descend into blocks,
+// never into child class or method bodies (which start fresh lexical scopes).
+std::unordered_set<const mrb::Irep *> g_block_ireps;
+
+struct DecodeCacheGuard {
+  DecodeCacheGuard() {
+    g_decode_cache.clear();
+    g_block_ireps.clear();
+  }
+  ~DecodeCacheGuard() {
+    g_decode_cache.clear();
+    g_block_ireps.clear();
+  }
+};
+
+void populate_block_ireps(const Shared &sh) {
+  g_block_ireps.clear();
+  g_block_ireps.reserve(sh.blocks.size());
+  for (const mrb::Irep *b : sh.blocks) g_block_ireps.insert(b);
+}
+
+const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
+  auto it = g_decode_cache.find(&irep);
+  if (it != g_decode_cache.end()) return it->second;
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
   static const char *const fns[] = {"Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "abort", "at_exit",
                                     "catch", "exit", "exit!", "fail", "format", "lambda", "loop", "p", "pp", "print", "printf",
@@ -3048,7 +3092,7 @@ std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
     in.kernel = true;
   }
   if (g_jump_thread) thread_jumps(irep, insns);
-  return insns;
+  return g_decode_cache.emplace(&irep, std::move(insns)).first->second;
 }
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
@@ -6697,6 +6741,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   struct Reset {
     ~Reset() { g_report = nullptr; }
   } reset;
+  DecodeCacheGuard decode_cache_guard;
+  const bool timing = std::getenv("MRBBC_TIMING") != nullptr;
+  auto t_prev = std::chrono::steady_clock::now();
+  auto mark = [&](const char *phase) {
+    if (!timing) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t_prev).count();
+    std::fprintf(stderr, "timing: %-26s %6lld ms\n", phase, static_cast<long long>(ms));
+    t_prev = now;
+  };
   g_report = &out;
   Shared sh;
   load_world(sh, options);
@@ -6712,18 +6766,25 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  populate_block_ireps(sh);
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
+  mark("collect");
   const_scope_prepare(sh, module.root);
+  mark("const_scope_prepare");
   block_self_prepare(sh, module.root);
+  mark("block_self_prepare");
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
+  mark("direct_static_prepare");
   type_class_prepare(sh, module.root);
+  mark("type_class_prepare");
   ivar_layout_prepare(sh, module.root);
+  mark("ivar_layout_prepare");
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
   if (owner_out != nullptr) {
@@ -6774,12 +6835,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     }
   };
   scan(module.root, "mrb_irep_0", Kind::Main);
+  mark("scan_main");
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0)
       scan(*sh.methods[m], "mrb_m" + std::to_string(g_method_base + static_cast<int>(m)), Kind::Method);  // an accessor has no body
   }
+  mark("scan_methods");
   for (std::size_t k = 0; k < sh.classes.size(); ++k) scan(*sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
+  mark("scan_classes");
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
+  mark("scan_blocks");
   if (!options.world_methods.empty()) annotate_world_refusals(options.world_methods, owners != nullptr ? *owners : owner_rows, out);
   if (functions != nullptr) *functions = 1 + sh.methods.size() + sh.classes.size() + sh.blocks.size();
   return out;
@@ -6831,6 +6896,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
+  DecodeCacheGuard decode_cache_guard;
   Shared sh;
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
@@ -7892,6 +7958,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
+  DecodeCacheGuard decode_cache_guard;
   const mrb::Irep &root = module.root;
   Shared sh;
   sh.root = &root;
@@ -7908,6 +7975,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   sh.scope_bodies = !g_module_mode && names_anywhere(root, "remove_const");
   collect(sh, root, Kind::Main, true, true, nullptr);
+  populate_block_ireps(sh);
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);

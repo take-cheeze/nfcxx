@@ -3116,17 +3116,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           break;
         }
-        if (name == "p" && k == 0 && n <= 15 && in.op != mrb::OP_SSENDB) {
+        if (name == "p" && n <= 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const bool dispatch = sh.defined.count(name) != 0 || dm_blocked(name);
           if (dispatch) {
             const std::string id = c.fresh();
             if (g_no_ic) {
-              c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
-                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
+                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
             } else {
-              c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
-                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
+                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "pnil" + std::to_string(in.pc)),
                                  ca.argc, ca.kw);
@@ -3135,7 +3135,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
           }
-          c.line("(eval (call void &\"mrbbc_kernel_p\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          std::string pargc = ca.argc;
+          if (k != 0) {
+            if (n != 15) {
+              pargc = "(const long " + num(n + 1) + ")";
+            } else {
+              pargc = c.fresh();
+              c.line("(let " + pargc + " long (add long " + ca.argc + " (const long 1)))");
+            }
+          }
+          c.line("(eval (call void &\"mrbbc_kernel_p\" " + c.reg(x[0]) + " " + ca.argv + " " + pargc + "))");
           emit_unwind_check(c);
           if (dispatch) c.line("))");
           break;
@@ -4163,8 +4172,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
             name != "$PROGRAM_NAME" && name != "$VERBOSE" && name != "$DEBUG" && name != "$$" &&
-            name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"" && name != "$/" &&
-            name != "$-0")
+            name != "$LOAD_PATH" && name != "$:" && name != "$-I" && name != "$LOADED_FEATURES" && name != "$\"" &&
+            name != "$/" && name != "$-0" && name != "$-w" && name != "$>" && name != "$*" && name != "$@")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         // a name that is none of the runtime's own globals reads its variable with none of their tests
         c.line("(eval (call void &\"" + sym_str_fn(plain_global(name) && name != "$DEBUG" ? "mrbbc_getglobal_plain" : "mrbbc_getglobal") +
@@ -4172,11 +4181,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         break;
       }
       case mrb::OP_SETGV: {
-        // $Syms[b] = R[a]: a program's global, or $stdin, $stdout and $stderr (a value of the program's in place of the
-        // stream, mrbbc_getglobal); $0 and mruby's special globals are refused (plain_global)
+        // $Syms[b] = R[a]: a program's global, or $stdin, $stdout, $stderr, $0, $VERBOSE, $DEBUG and their aliases
         const std::string name = canonical_global(sym_at(irep, x[1], in.pc));
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$VERBOSE" &&
-            name != "$DEBUG")
+            name != "$DEBUG" && name != "$-w" && name != "$>" && name != "$0" && name != "$PROGRAM_NAME")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"mrbbc_setglobal\" @\"" + symbol_data(sh, name) + "\" " + c.reg(x[0]) + "))");
         break;
@@ -4835,7 +4843,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = decode_lowered(irep);
   // loops and runs of arithmetic versioned on their operands' types (copies appended)
-  const VerLoops ver = ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
+  const VerLoops ver = g_report != nullptr ? VerLoops{} : ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
 
   // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
   // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
@@ -6185,15 +6193,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
   TypeFacts tym, tys;
-  const TypeFacts tyf =
-      type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr, &tym, &tys);
+  const TypeFacts tyf = g_report != nullptr
+      ? TypeFacts(insns.size())
+      : type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr, &tym, &tys);
+  if (g_report != nullptr) {
+    tym.resize(insns.size());
+    tys.resize(insns.size());
+  }
   oc.maybe_facts = &tym;
   oc.site_regs = &tys;
   auto ty_of = [&](std::size_t idx, std::uint32_t r) {
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
   };
-  const LiveClears live_nil = live_clears(irep, insns, c.heap || !iter_blocks.empty());
+  const LiveClears live_nil = g_report != nullptr ? LiveClears{} : live_clears(irep, insns, c.heap || !iter_blocks.empty());
   std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
   std::string fused_var;
   const Ctx *fused_ctx = nullptr;
@@ -6357,11 +6370,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // Float operator (move_unbox: the temporary is unboxed for it, as an operator's result is). Every other instruction that
   // may read L boxes it into its slot first (materialize): any instruction but the loads, MOVE, NOP, JMP and the Float and
   // integer operators boxes them all, and those box the locals they read. A load or another MOVE into L clears fL.
-  const bool local_unbox = flt_inline() && (irep.catches.empty() || flt_catch) && kind != Kind::Class;
+  const bool local_unbox = g_report == nullptr && flt_inline() && (irep.catches.empty() || flt_catch) && kind != Kind::Class;
   std::set<std::uint32_t> upvar_regs;  // the registers a nested irep reads or sets
   if (local_unbox) {
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
       for (const mrb::Irep &child : ir.reps) {
+        if (!g_block_ireps.empty() && g_block_ireps.count(&child) == 0) continue;
         for (const mrb::Insn &in : decode_lowered(child)) {
           if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
           if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
@@ -7460,6 +7474,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (host == nullptr) {
     for (Region *r : nest ? std::vector<Region *>() : base_regions) emit_dispatch_base(r);
   }
+  if (g_report != nullptr) return;
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
   close_unwind_exit(c);

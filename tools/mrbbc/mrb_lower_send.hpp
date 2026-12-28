@@ -771,7 +771,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
-                          (c.kind == Kind::Method || c.kind == Kind::Block);
+                          (c.kind == Kind::Method || c.kind == Kind::Block || c.kind == Kind::Main);
   // (recv_direct_prepare's bound sends are the direct call below, except an accessor's, which has no slot of its own there)
   const bool guard_site = arm_site && c.recv_pc != in.pc;
   const bool plain_site = guard_site && !c.fret_meth && !c.fret_acc;
@@ -784,11 +784,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     g_direct_sites.insert({&c.irep, in.pc});
     return;
   }
-  if (plain_recv && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
+  if (plain_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
     const bool is_class = ty_is_cls(c.send_fact);
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class);
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class, c.kind == Kind::Main);
     if (m >= 0) {
+      esc_send_hook(c, "", name, a, n, m);
       const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
@@ -844,7 +845,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
   };
   // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
-  if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
+  if (arm_site && c.kind != Kind::Main && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
     if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
       emit_arm(m, classes, sfx, true);
@@ -854,7 +855,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // PACKED_DIRECT: a member of a Struct.packed class: the receiver's class word tested for the class each site made, then the
   // bytes in place. A receiver of another class, or an access the bytes alone do not do, takes the send as it was.
-  if (guard_site && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
+  if (guard_site && c.kind != Kind::Main && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
       (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     if (const std::vector<int> arms = packed_guard_arms(sh, name, n); !arms.empty()) {
       const std::string word = obj_cls_word(c, c.reg(a)), done = done_label(c);
@@ -881,7 +882,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (an inline arm knows its method, so it tells the site's escape plan and asks for a Float as the dispatched branches do)
   if ((guard_table ? plain_recv : guard_site) && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
       (guard_table || g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
-    const auto arms = recv_guard_arms(sh, name, n);
+    const auto arms = recv_guard_arms(sh, name, n, c.kind == Kind::Main);
     if (guard_table) {
       c.guard_arms = arms;
       if (!arms.empty()) g_direct_sites.insert({&c.irep, in.pc});
