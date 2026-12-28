@@ -1,5 +1,9 @@
 # A fork server for Path B's EDG front end (experiment)
 
+**Not kept.** Re-timed on an idle machine (load about 1, 30 runs), the fork server was 3 to 6 ms faster per file than
+`--use_pch` (for example 147 against 153 ms for basic.cpp with the IR back end), too little to carry a patch to EDG.
+The code and tests described below are not in the tree; they are in commit 01768552.
+
 After [clangwerk](https://github.com/bonninr/clangwerk)'s idea: parse the headers once, then fork for each compilation.
 `be/nfcxx_fork_server.h`, patched into `lexical.c` by `scripts/setup-pathb.sh`. Off unless `NFCXX_FORK_SERVER` is set;
 the driver does not use it. Test: `tests/pathb-fork-server/run.sh`; timing: `tests/pathb-fork-server/bench.py`.

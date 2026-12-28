@@ -83,7 +83,7 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
 cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
    "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" \
-   "$root/be/nfcxx_fetched_token.h" "$root/be/nfcxx_region_file.h" "$root/be/nfcxx_fork_server.h" "$tree/src/"
+   "$root/be/nfcxx_fetched_token.h" "$root/be/nfcxx_region_file.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
 # patched: the file has edits already, and these go on top of them
@@ -130,13 +130,6 @@ edit.call("attribute.c", [
    "    vp->source_corresp.enclosing_routine->is_constexpr = FALSE;\n" \
    "  } else if (vp->source_corresp.enclosing_routine != NULL &&\n             vp->source_corresp.enclosing_routine->is_constexpr) {\n    /* Give a discretionary error on use within a constexpr routine as this\n", 1],
   ["    vp->cleanup_routine = sym->variant.routine.ptr;\n", "    vp->cleanup_routine = sym->variant.routine.ptr;\n    { extern int nfcxx_cleanup_seen; nfcxx_cleanup_seen = 1; }\n", 1]], patched: true)
-# A fork server where the last --preinclude file ends (be/nfcxx_fork_server.h, experiment: docs/notes/pathb-fork-server.md)
-edit.call("lexical.c", [
-  [%(#include "fe_common.h"\n), %(#include "fe_common.h"\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#include "trans_unit.h"\n), 1],
-  ["void pop_input_stack(void)\n/*\nPop the input stack",
-   "#include \"nfcxx_fork_server.h\"\n\nvoid pop_input_stack(void)\n/*\nPop the input stack", 1],
-  ["       file to be preincluded. */\n    push_next_preinclude_file();\n",
-   "       file to be preincluded. */\n    push_next_preinclude_file();\n    if (depth_input_stack == 0) nfcxx_fork_point();\n", 1]], patched: true)
 edit.call("macro.c", [
   # a raw string literal with a suffix (R"(..)"sv) is a tok_ud_literal: its line ends stayed the two characters `\\n` in a macro argument
   ["      curr_token == tok_string_literal && raw_string_literals_enabled &&\n",
