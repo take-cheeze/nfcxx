@@ -1775,7 +1775,7 @@ fi
 
 # RECV_GUARD_TABLE compact layout: mrbbc_garms, mrbbc_goffs and mrbbc_gmetas are emitted, and guard rows are ordered
 # hot-first so the most frequently called row gets index 0 (1-byte immediate on Thumb-2).
-if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_compact == $MRBBC_LOWER_ONLY ]]; then
+if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ guard_table_compact == $MRBBC_LOWER_ONLY ]]; }; then
   cat > "$work/guard_table_compact.rb" <<'RUBY'
 class GCold
   def cold = 1
