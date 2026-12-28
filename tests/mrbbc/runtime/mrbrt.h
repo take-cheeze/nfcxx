@@ -970,6 +970,8 @@ void mrbbc_setiv_i(const MV *self, int name, const MV *v);
 /* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
 void mrbbc_getiv_s(MV *dst, const MV *self, int name, int j);
 void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j);
+void mrbbc_getiv_f(MV *dst, const MV *self, int j);
+void mrbbc_setiv_f(const MV *self, const MV *val, int j);
 /* IVAR_LAYOUT: the layout of a program class's instances, given before its body runs: the n names' strings, or (--sym-ids)
  * their two-byte indexes in the module's symbol table */
 void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);

@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
-[ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
 
 # What two outputs have to have in common: the sections with their addresses, the loaded parts' load addresses, and the names
@@ -30,7 +30,14 @@ native_too() {
   mv new new.ruby; "$repo/build/mrbbc-scripts/nfld" -o new "$@" 2> err; ruby "$repo/scripts/nfld.rb" -o new.ruby "$@" 2> err2
   if cmp -s new new.ruby && cmp -s err err2; then ok; else bad "the native build writes other bytes ($*)"; fi
 }
-plain="-O1 -fno-pic -fcf-protection=none -fno-asynchronous-unwind-tables -fno-stack-protector -mcmodel=small"
+plain="-O1 -fno-pic -fno-asynchronous-unwind-tables -fno-stack-protector -mcmodel=small"
+if [ "$arch" = aarch64 ]; then
+  plain="$plain -mbranch-protection=none -fno-unwind-tables"; page="-z max-page-size=4096"; kernel=""; format='OUTPUT_FORMAT("elf64-littleaarch64", "elf64-bigaarch64", "elf64-littleaarch64") OUTPUT_ARCH(aarch64)'
+  start='adrp x0, kernel_end\n add x0, x0, :lo12:kernel_end'; nops=0x1f2003d5; other=elf64-x86-64
+else
+  plain="$plain -fcf-protection=none"; page=""; kernel=-mcmodel=kernel; format="OUTPUT_FORMAT(elf64-x86-64) OUTPUT_ARCH(i386:x86-64)"
+  start='mov $kernel_end-0xffffffff80000000, %eax'; nops=0x90909090; other=elf64-littleaarch64
+fi
 
 # ---- GNU ld's own scripts, for whole programs
 default() { ld --verbose "$@" | sed '/^=====/,/^=====/!d;/^=====/d'; }
@@ -138,17 +145,17 @@ sed 's/192K/1K/' mcu.ld > small.ld; refuses "section .stack does not fit in regi
 sed 's/end <= heap_limit/end > heap_limit \&\& end == 0/' mcu.ld > assert.ld; refuses "too much data" -T assert.ld mcu.o
 
 # ---- a kernel's: PHDRS, load addresses apart from the others, and -2 GiB
-cat > kernel.c <<'E'
+cat > kernel.c <<E
 extern char kernel_end[], text_start[];
 int data = 3, zero[5000];
 const char *text = "hi";
 int kernel_main(void) { return data + zero[1] + text[0] + (kernel_end - text_start); }
-__attribute__((section(".boot.text"))) void _start(void) { __asm__("mov $kernel_end-0xffffffff80000000, %eax"); kernel_main(); }
+__attribute__((section(".boot.text"))) void _start(void) { __asm__("$start"); kernel_main(); }
 E
 # shellcheck disable=SC2086
-gcc $plain -mcmodel=kernel -c kernel.c || bad "compile kernel.c"
-cat > kernel.ld <<'E'
-OUTPUT_FORMAT(elf64-x86-64) OUTPUT_ARCH(i386:x86-64) ENTRY(_start)
+gcc $plain $kernel -c kernel.c || bad "compile kernel.c"
+cat > kernel.ld <<E
+$format ENTRY(_start)
 BASE = 0xffffffff80000000;
 PHDRS { boot PT_LOAD FLAGS(5); text PT_LOAD FLAGS((1 << 0) | (1 << 2)); data PT_LOAD FLAGS(6); stack PT_GNU_STACK FLAGS(6); }
 SECTIONS
@@ -171,7 +178,7 @@ says "PHDRS: the segments" "$(readelf -lW ref | awk '/^  (LOAD|GNU_STACK)/{print
   "readelf -lW new | awk '/^  (LOAD|GNU_STACK)/{print \$1, \$3, \$4, \$5, \$6, \$7, \$8}'"
 
 # ---- a vDSO's: a library in one segment, whose tables the script places, with its VERSION
-cat > vdso.ld <<'E'
+cat > vdso.ld <<E
 SECTIONS
 {
   . = SIZEOF_HEADERS;
@@ -184,13 +191,13 @@ SECTIONS
   .eh_frame_hdr : { *(.eh_frame_hdr) } :text :eh_frame_hdr
   .eh_frame : { KEEP(*(.eh_frame)) } :text
   . = ALIGN(16);
-  .text : { *(.text*) } :text =0x90909090
+  .text : { *(.text*) } :text =$nops
   /DISCARD/ : { *(.comment) *(.note*) }
 }
 PHDRS { text PT_LOAD FLAGS(5) FILEHDR PHDRS; dynamic PT_DYNAMIC FLAGS(4); eh_frame_hdr 0x6474e550; }
 VERSION { LINUX_2.6 { global: vdso_time; local: *; }; }
 E
-echo 'int vdso_time(void) { return 4; } int vdso_private(void) { return 5; }' > vdso.c; gcc -O1 -fPIC -fcf-protection=none -c vdso.c
+echo 'int vdso_time(void) { return 4; } int vdso_private(void) { return 5; }' > vdso.c; gcc -O1 -fPIC -c vdso.c
 gcc "${nfld[@]}" -shared -nostdlib -Wl,-T,vdso.ld -Wl,--hash-style=both -Wl,--build-id -o vdso.so vdso.o || bad "vdso: the link"
 cat > load.c <<'E'
 #define _GNU_SOURCE
@@ -218,6 +225,7 @@ _start: ret
 .section .e, "aw"; .quad 5
 .section .f, "aw"; .quad 6
 E
+[ "$arch" = aarch64 ] && echo '.section .note.GNU-stack, ""' >> six.s # (GNU ld makes no PT_GNU_STACK there without it, and nfld always does)
 as -o six.o six.s
 cat > lma1.ld <<'E'
 MEMORY { F : ORIGIN = 0x1000, LENGTH = 64K  R (w) : ORIGIN = 0x100000, LENGTH = 64K }
@@ -246,7 +254,8 @@ SECTIONS
 }
 E
 alike "AT> and what follows it" ".a .f" -T lma1.ld six.o
-alike "AT() and what follows it" ".a .f" -T lma2.ld six.o
+# shellcheck disable=SC2086
+alike "AT() and what follows it" ".a .f" $page -T lma2.ld six.o
 
 # ---- expressions: what is relative to a section, in one and outside
 cat > values.ld <<'E'
@@ -346,7 +355,8 @@ E
 gcc $plain -c boundaries.c; echo 'SECTIONS { . = 0x20000; .text : { *(.text*) } }' > small.ld; alike "__start_ of an orphan" ".text names" -T small.ld boundaries.o
 
 # ---- with other options
-alike "--section-start" ".text .a" -T lma2.ld --section-start=.b=0x410000 --defsym=x=4 six.o
+# shellcheck disable=SC2086
+alike "--section-start" ".text .a" $page -T lma2.ld --section-start=.b=0x410000 --defsym=x=4 six.o
 echo 'SECTIONS { . = SEGMENT_START("text-segment", 0x30000) + SIZEOF_HEADERS; .text : { *(.text) } .data : { *(.a .b .c .d .e .f) } }' > start.ld
 alike "SEGMENT_START" ".text .data" -T start.ld six.o
 alike "-Ttext-segment" ".text .data" -T start.ld -Ttext-segment=0x700000 six.o
@@ -378,7 +388,11 @@ static int (*pick(void))(void) { return one; }
 int chosen(void) __attribute__((ifunc("pick")));
 int main(void) {
   printf("%d ", chosen());
+#ifdef __aarch64__
+  __asm__ volatile("adrp x9, :got:chosen\n str %0, [x9, :got_lo12:chosen]" : : "r"(two) : "x9", "memory");
+#else
   __asm__ volatile("mov %0, chosen@GOTPCREL(%%rip)" : : "a"(two));
+#endif
   printf("%d\n", chosen());
   return 0;
 }
@@ -387,7 +401,7 @@ same "an IFUNC's slot written" gcc -static -O1 -fno-pic -Wl,-z,norelro slot.c
 
 # ---- the errors, with their line, and what is left to another linker
 script() { printf '%b' "$1" > t.ld; shift; "$1" "$2" -T t.ld six.o; }
-script 'SECTIONS {\n .text : { *(.text) }\n .a : { *(.a) . = 0x1; }\n}' refuses "section .a: . cannot go back from 0x9 to 0x2"
+script 'SECTIONS {\n .text : { *(.text) }\n .a : { *(.a) . = 0x1; }\n}' refuses "section .a: . cannot go back from 0x$([ "$arch" = aarch64 ] && echo "c to 0x5" || echo "9 to 0x2")"
 script 'SECTIONS { .text : { *(.text) } x = nothing + 1; }' refuses "undefined symbol nothing, used in the linker script"
 script 'SECTIONS { x = 1 / 0; }' refuses "a division by 0"
 script 'SECTIONS { x = ADDR(.nothing); }' refuses "no section .nothing"
@@ -400,11 +414,87 @@ script 'PHDRS { a PT_LOAD; }\nSECTIONS { .text : { *(.text) } :b }' refuses "sec
 script 'INCLUDE nowhere.inc' refuses "t.ld:1: cannot open nowhere.inc"
 refuses "cannot open linker script nowhere.x" -T nowhere.x six.o
 script 'OUTPUT_FORMAT(elf32-i386)' leaves "t.ld:1: OUTPUT_FORMAT(elf32-i386): not supported"
+script "OUTPUT_FORMAT($other)" leaves "OUTPUT_FORMAT($other): not supported"
 script 'SECTIONS {\n OVERLAY 0x1000 : { .a { *(.a) } } }' leaves "t.ld:2: OVERLAY: not supported"
 script 'NOCROSSREFS(.a .b)' leaves "NOCROSSREFS: not supported"
 script 'SECTIONS { .a : { nowhere.o(.a) } }' leaves "the file nowhere.o, which is not in the command line"
 script 'SECTIONS { .a : { *(REVERSE(SORT(.a))) } }' leaves "REVERSE: not supported"
 leaves "-r with -T" -r -T lma1.ld six.o
+
+# ---- AArch64: the linker's own code between the inputs' (nfld-aarch64.rb), and the mark for BTI
+if [ "$arch" = aarch64 ]; then
+  # branches of more than 128 MB in one section, and of more than 4 GB between two: the program runs
+  cat > reach.s <<'E'
+.text
+.globl _start
+_start: bl middle
+  bl high
+  mov x8, #93
+  svc #0
+.section .pad1, "ax"
+  .zero 0x5000000
+.section .text.middle, "ax"
+.globl middle
+middle: mov x0, #40
+  ret
+.section .pad2, "ax"
+  .zero 0x5000000
+.section .high, "ax"
+.globl high
+high: stp x29, x30, [sp, #-16]!
+  bl back
+  add x0, x0, #1
+  ldp x29, x30, [sp], #16
+  ret
+.section .text.back, "ax"
+.globl back
+back: add x0, x0, #1
+  ret
+E
+  as -o reach.o reach.s
+  for far in 0x10000000 0x7000000000; do
+    echo "SECTIONS { . = 0x400000; .text : { *(.text) *(.pad1) *(.pad1x) *(.text.middle) *(.pad2) *(.text.back) after = .; } .high $far : { *(.high) } }" > reach.ld
+    ruby "$repo/scripts/nfld.rb" -o new -T reach.ld reach.o && says "branches to $far" 42 sh -c './new; echo $?' || bad "branches to $far: the link"
+    says "$far: a name after the code is after the linker's" yes sh -c "readelf -sW new | awk -v end=\$(readelf -SW new | sed -n 's/^.*\] \.text *PROGBITS *\([0-9a-f]*\) [0-9a-f]* \([0-9a-f]*\).*/\1 \2/p' | { read -r a s; printf '%016x' \$((0x\$a + 0x\$s)); }) '\$8 == \"after\" && \$2 == end { print \"yes\" }'"
+    native_too -T reach.ld reach.o
+  done
+  # Cortex-A53's two errata
+  cat > errata.s <<'E'
+.text
+.globl _start
+_start: mov x0, #0
+  b site
+.balign 4096
+.zero 4088
+site: adrp x1, value
+  ldr x2, [sp]
+  ldr x0, [x1, :lo12:value]
+  mov x3, #2
+  ldr x4, [sp]
+  madd x0, x0, x3, xzr
+  madd x0, x3, x3, x0
+  mov x8, #93
+  svc #0
+.data
+.balign 8
+value: .quad 19
+E
+  as -o errata.o errata.s
+  echo 'SECTIONS { . = 0x400000; .text : { *(.text) *(.rodata) } . = 0x4000000; .data : { *(.data) } }' > errata.ld
+  for fix in "" --fix-cortex-a53-843419 --fix-cortex-a53-835769 "--fix-cortex-a53-843419 --fix-cortex-a53-835769"; do
+    # shellcheck disable=SC2086
+    ruby "$repo/scripts/nfld.rb" -o new -T errata.ld $fix errata.o && says "a script with $fix" 42 sh -c './new; echo $?' || bad "a script with $fix: the link"
+  done
+  says "no adrp at the end of a page" 0 sh -c "objdump -d new | grep -c 'ff[8c]:.*adrp'"
+  native_too -T errata.ld --fix-cortex-a53-843419 --fix-cortex-a53-835769 errata.o
+  # BTI: its program header, also when the script says nothing of the section, and none when it drops it
+  printf '#include <stdio.h>\nint main(void) { puts("bti"); return 0; }\n' > bti.c; gcc -O1 -fPIC -mbranch-protection=standard -c bti.c
+  gcc "${nfld[@]}" -pie -Wl,-T,pie.ld -Wl,-z,force-bti -o new bti.o 2> /dev/null && says "BTI" bti ./new || bad "BTI: the link"
+  says "BTI: PT_GNU_PROPERTY" "1 1" sh -c 'echo $(readelf -lW new | grep -c "^  GNU_PROPERTY") $(readelf -nW new | grep -c "BTI")'
+  sed 's/\*(.note.GNU-stack)/*(.note.GNU-stack) *(.note.gnu.property)/' pie.ld > noprop.ld
+  gcc "${nfld[@]}" -pie -Wl,-T,noprop.ld -Wl,-z,force-bti -o new bti.o 2> /dev/null && says "BTI, dropped" bti ./new || bad "BTI, dropped: the link"
+  says "BTI, dropped: no PT_GNU_PROPERTY" 0 sh -c 'readelf -lW new | grep -c "GNU_PROPERTY"'
+fi
 
 echo "nfld linker scripts: $pass passed, $fail failed"
 [ "$fail" = 0 ]

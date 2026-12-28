@@ -1,0 +1,1 @@
+- mrbbc's `Digest::SHA256` uses the SHA-256 instructions of arm64 processors, as it did x86-64's.

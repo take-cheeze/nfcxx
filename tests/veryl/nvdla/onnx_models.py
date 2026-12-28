@@ -117,6 +117,20 @@ networks = {
 }
 
 
+# What the module cannot run, which the CPU does, with layers of the module before and behind: each in the formats that have it.
+dilated = lambda k, c: ("Conv", dict(kernel_shape=[3, 3], dilations=[2, 2], pads=[2] * 4), [(k, c, 3, 3), (k,)])
+grouped = ("Conv", dict(kernel_shape=[3, 3], group=4, strides=[2, 2], pads=[1] * 4), [(12, 3, 3, 3), (12,)])
+on_cpu = {
+    # the first on the image, the second between two of the module
+    "dilations": ((2, 13, 11), [dilated(12, 2), ("Relu", {}, []), conv(12, 12, 3, 1, 1), dilated(9, 12), conv(10, 9, 3)]),
+    "groups": ((2, 13, 11), [conv(12, 2, 3, 1, 1), ("Relu", {}, []), grouped, ("Relu", {}, []), conv(10, 12, 3)]),
+    "broadcast": ((2, 9, 9), [conv(12, 2, 3), ("Relu", {}, []), ("GlobalAveragePool", {}, []), ("Add", {}, [], [1, 2]), ("Relu", {}, []), conv(10, 12, 3)]),
+    "padded": ((2, 9, 9), [conv(12, 2, 3, 1, 1), ("Relu", {}, []), ("AveragePool", dict(kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4), []),
+                                    conv(10, 12, 3)]),
+    "sigmoid": ((2, 9, 9), [conv(12, 2, 3), ("Sigmoid", {}, []), conv(12, 12, 3), ("Tanh", {}, []), conv(10, 12, 3)]),
+}
+
+
 class Data(CalibrationDataReader):
     def __init__(self, x):
         self.parts = iter([{"x": part[None]} for part in x])
@@ -149,14 +163,26 @@ for name, (shape, layers) in networks.items():
         onnx.save(quantize(onnx.load(f"{out}/{name}/float.onnx"), x[:40]), f"{out}/{name}-onnxsim/model.onnx")
         answers(f"{out}/{name}-onnxsim/model.onnx", x[40:], f"{out}/{name}-onnxsim")
 
+for name, (shape, layers) in on_cpu.items():
+    rng = np.random.default_rng(list(name.encode()))
+    os.makedirs(f"{out}/{name}")
+    onnx.save(network(shape, layers), f"{out}/{name}/float.onnx")
+    x = images(shape, 60)
+    kinds = [("qdq-u8", QuantFormat.QDQ, QuantType.QUInt8, False), ("qdq-s8-each", QuantFormat.QDQ, QuantType.QInt8, True)]
+    if name != "sigmoid":
+        kinds.append(("qop-u8-each", QuantFormat.QOperator, QuantType.QUInt8, True))
+    for kind, form, activation, each in kinds:
+        d = f"{out}/{name}-{kind}"
+        os.makedirs(d)
+        quantize_static(f"{out}/{name}/float.onnx", f"{d}/model.onnx", Data(x[:40]), quant_format=form, activation_type=activation,
+                        weight_type=QuantType.QInt8, per_channel=each)
+        answers(f"{d}/model.onnx", x[40:], d)
+
 # What cannot be done has to be said.
 os.makedirs(f"{out}/refused")
 x = images((2, 9, 9), 8)
-dilated = ("Conv", dict(kernel_shape=[3, 3], dilations=[2, 2]), [(8, 2, 3, 3), (8,)])
-grouped = ("Conv", dict(kernel_shape=[3, 3], group=2), [(8, 4, 3, 3), (8,)])
-for name, layers in {"dilations": [dilated, relu], "groups": [conv(8, 2, 3), relu, grouped], "sigmoid": [conv(8, 2, 3), ("Sigmoid", {}, [])],
-                     "broadcast": [conv(8, 2, 3), relu, ("GlobalAveragePool", {}, []), ("Add", {}, [], [1, 2])],
-                     "average-padding": [conv(8, 2, 3), relu, pool("AveragePool", 3, 1, pads=[1] * 4)]}.items():
-    onnx.save(network((2, 9, 9), layers), f"{out}/refused/{name}.float")
-    quantize_static(f"{out}/refused/{name}.float", f"{out}/refused/{name}.onnx", Data(x), quant_format=QuantFormat.QDQ)
+sigmoid = ("Sigmoid", {}, [])
+onnx.save(network((2, 9, 9), [conv(8, 2, 3), sigmoid]), f"{out}/refused/sigmoid.float")
+# QLinearSigmoid, which the converter does not take
+quantize_static(f"{out}/refused/sigmoid.float", f"{out}/refused/qlinear-sigmoid.onnx", Data(x), quant_format=QuantFormat.QOperator)
 onnx.save(network((2, 9, 9), [conv(8, 2, 3), relu]), f"{out}/refused/float.onnx")

@@ -4052,6 +4052,15 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         const std::string sym = sym_ns_arg(sh, raw);
         if (g_no_ic) {
+          const long fslot = ivar_flat_slot(sh, c, irep, raw);
+          if (fslot >= 0) {
+            const std::string j = "(const int " + std::to_string(fslot) + ")";
+            if (in.op == mrb::OP_GETIV)
+              c.line("(eval (call void &\"mrbbc_getiv_f\" " + c.reg(x[0]) + " " + c.reg(0) + " " + j + "))");
+            else
+              c.line("(eval (call void &\"mrbbc_setiv_f\" " + c.reg(0) + " " + c.reg(x[0]) + " " + j + "))");
+            break;
+          }
           const std::string name = sym_iv_arg(sh, raw);
           // IVAR_LAYOUT (--ivar-slot-hints): self is an instance of the class the body is a method of, or of a subclass,
           // whose layout most likely has the name where the class's does (mrbbc_getiv_s checks it)

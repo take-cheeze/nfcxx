@@ -1,0 +1,1 @@
+- nfld links objects of gcc's link-time optimization (`-flto`), by gcc's `lto-wrapper` (docs/notes/nfld.md).

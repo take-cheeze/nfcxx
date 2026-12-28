@@ -19,6 +19,7 @@ static int8_t *cube(int i) { return (int8_t *)(uintptr_t)(i == 0 ? IMAGES_AT : C
 int main(int, char **argv) {
     std::vector<Plan> plans(DEPTH);
     for (int i = 0; i < DEPTH; i++) {
+        if (net[i].cpu.op) continue;
         plans[i] = plan(net[i].l);
         if (!plans[i].kernels) return std::printf("FAIL: layer %d does not fit into the module\n", i), 1;
         if (net[i].l.sum && (net[i].from == 0) != (net[i].with == 0)) return std::printf("FAIL: layer %d adds the network's input\n", i), 1; // elsewhere than the rest
@@ -33,7 +34,7 @@ int main(int, char **argv) {
         const Pair p = pair(net[i].l, net[i + 1].l);
         const Stream s = stream(net[i].l, net[i + 1].l);
         const long cost = p.lines ? p.cost : s.cost;
-        if (second[i] || !(p.lines || s.line) || (PAIRS == 1 && cost >= (plans[i].cost + plans[i + 1].cost) * 21 / 20) || net[i].from == 0 || net[i + 1].from != i + 1) continue;
+        if (second[i] || net[i].cpu.op || net[i + 1].cpu.op || !(p.lines || s.line) || (PAIRS == 1 && cost >= (plans[i].cost + plans[i + 1].cost) * 21 / 20) || net[i].from == 0 || net[i + 1].from != i + 1) continue;
         bool alone = true;
         for (int j = i + 2; j < DEPTH; j++) alone &= net[j].from != i + 1 && !(net[j].l.sum && net[j].with == i + 1);
         const int8_t *const in = cube(net[i].from), *const to = cube(i + 2);
@@ -44,7 +45,13 @@ int main(int, char **argv) {
     Run before;
     Chain chain;
     int next = -1, count = 0; // next: where the run before has the next one's writes
+    bool loaded = false; // the weights that stay in the module
     for (int i = 0; i < DEPTH; i++) {
+        // A CPU layer ends the list of runs: cnn.cpp begins another behind it.
+        if (net[i].cpu.op) {
+            next = -1, chain = Chain(), first[i + 1] = runs.size();
+            continue;
+        }
         if (TIMES) next = -1;
         const auto add = [&](const Run &r) {
             Write writes[sizeof(Run) / 4 + 2];
@@ -62,7 +69,7 @@ int main(int, char **argv) {
 #endif
         if (!second[i] && !second[i + 1])
             prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? (const int8_t *)(uintptr_t)WEIGHTS_AT : weights_of(i), operands_of(i), cube(i + 1), add, KEPT, net[i].weight / ROW,
-                    i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with), &chain);
+                    loaded ? 0 : WEIGHT_BYTES, cube(net[i].with), &chain), loaded = true;
         first[i + 1] = runs.size();
     }
     const std::string dir = argv[1];

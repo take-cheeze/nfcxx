@@ -7,6 +7,8 @@
 # Layers: Conv (also depthwise), Gemm and MatMul by constants, MaxPool, AveragePool, GlobalAveragePool and Add, each with what follows of adding a
 # constant, Relu and Clip; as QLinear* or between DequantizeLinear and QuantizeLinear. Flatten and Reshape to a vector are free. A
 # Softmax or ArgMax at the end is left to the CPU.
+# What the module cannot do but the CPU can in integers (tests/veryl/nvdla/cpu.h) is a layer for the CPU, between those of the module: Sigmoid and
+# Tanh, convolutions with dilations or groups, Add with broadcasting and averages that leave the padding out.
 # OUTDIR gets weights.bin, operands.bin and net.h: the layers `net`, each with the bytes where its part of the files begins, and the NET_*
 # sizes. The input is [row][column][channel] of int8: round(x / NET_IN_SCALE) + NET_IN_ZERO; so is the output, by atoms of 8 channels. A uint8
 # tensor is taken for the int8 one of values less by 128.
@@ -71,8 +73,9 @@ def weights(name, scale, zero)
 end
 
 # One layer in the reals: out[k] = sum or maximum of in * weight, + add[k], in low..high; or with `other`, in + other + add.
+# With `cpu` it is for the CPU (tests/veryl/nvdla/cpu.h): w, h and c are then its output's, and the hash says what it does.
 Layer = Struct.new(:name, :from, :w, :h, :c, :k, :kw, :kh, :sx, :sy, :pads, :pad, :depthwise, :max, :input, :other, :weight, :scale, :bias, :add,
-                   :low, :high, :out, :shared, keyword_init: true)
+                   :low, :high, :out, :shared, :cpu, keyword_init: true)
 # A tensor of the graph: what `layer` puts out (nil: the input), stored as `quant` says, which is nil until a layer's output is quantized.
 # `floating`: it is behind a DequantizeLinear, or in front of a QuantizeLinear.
 Value = Struct.new(:layer, :shape, :quant, :flat, :floating, keyword_init: true)
@@ -118,6 +121,17 @@ quantize = ->(v, q) do
   Value.new(layer: v.layer, shape: v.shape, quant: q, flat: v.flat, floating: false)
 end
 
+# A layer the module cannot run, of an output of `shape`. input, scale, bias: as the module's layers have them.
+cpu_layer = ->(node, from, shape, **cpu) do
+  k, h, w = shape
+  q = quant_of.call(from[0]) or refuse "#{node.op_type} #{node.name}: its input is not quantized"
+  l = Layer.new(name: node.name.empty? ? "#{node.op_type}#{layers.size}" : node.name, from: from.map(&:layer), w: w, h: h, c: k, k: k, kw: 1, kh: 1,
+                sx: 1, sy: 1, pads: [0, 0, 0, 0], pad: 0, depthwise: false, max: false, input: q, scale: cpu.delete(:scale) || [1.0],
+                bias: cpu.delete(:bias) || [0] * k, add: [0.0] * k, low: -Float::INFINITY, high: Float::INFINITY, cpu: cpu)
+  refuse "#{l.name}: a kernel larger than its input" if shape.min < 1
+  layers << l
+  Value.new(layer: l, shape: shape, flat: from[0].flat, floating: true)
+end
 window = ->(node, v, kh, kw) do # strides and [top, left, bottom, right]
   refuse "#{node.op_type} with dilations" unless (node["dilations"] || []).all? { |d| d == 1 }
   at = shared { OG.window(node, v.shape[1..], [kh, kw]) }
@@ -129,8 +143,16 @@ convolution = ->(node, v, w, bias) do
   refuse "Conv behind a Flatten" if v.flat
   group, c = node["group"] || 1, v.shape[0]
   depthwise = group > 1
-  refuse "Conv with #{group} groups for #{c} channels and #{k} kernels" if depthwise && !(group == c && k == group)
   refuse "Conv of #{per} channels on #{c}" unless per * group == c
+  refuse "Conv of #{k} kernels in #{group} groups" unless (k % group).zero?
+  if (node["dilations"] || []).any? { |d| d != 1 } || (depthwise && !(group == c && k == group))
+    at = shared { OG.window(node, v.shape[1..], [kh, kw]) }
+    top, left_, bottom, right = at.pads
+    (dy, dx), (sy, sx) = at.dilations, at.strides
+    shape = [k, (v.shape[1] + top + bottom - (kh - 1) * dy - 1) / sy + 1, (v.shape[2] + left_ + right - (kw - 1) * dx - 1) / sx + 1]
+    next cpu_layer.call(node, [v], shape, op: "CPU_CONV", weight: w.values, scale: w.scale, bias: bias || [0] * k, of: v.shape,
+                        window: [kw, kh, sx, sy, dx, dy, left_, top, right, bottom, group])
+  end
   begin_layer.call(node, v, k: k, depthwise: depthwise, weight: w.values, scale: w.scale, bias: bias || [0] * k, **window.call(node, v, kh, kw))
 end
 # inputs * outputs weights, by inputs if `by_input`: a convolution whose kernels are as large as the input.
@@ -156,7 +178,12 @@ pool = ->(node, v, max, global) do
     end
     fields[:pads] = [top, left_, bottom, right]
   end
-  refuse "AveragePool that leaves the padding out" unless max || (node["count_include_pad"] || 0) != 0 || fields[:pads].all?(&:zero?)
+  unless max || (node["count_include_pad"] || 0) != 0 || fields[:pads].all?(&:zero?)
+    top, left_, bottom, right = fields[:pads]
+    sy, sx = fields[:sy] || 1, fields[:sx] || 1
+    shape = [v.shape[0], (h + top + bottom - kh) / sy + 1, (w + left_ + right - kw) / sx + 1]
+    next cpu_layer.call(node, [v], shape, op: "CPU_AVERAGE", of: v.shape, window: [kw, kh, sx, sy, 1, 1, left_, top, right, bottom, 1])
+  end
   part = ->(from, **of) do
     begin_layer.call(node, from, depthwise: true, max: max, scale: [max ? 1.0 : 1.0 / (of[:kh] * of[:kw])], **(max ? { pad: -128 } : {}), **of)
   end
@@ -176,7 +203,14 @@ add_constant = ->(v, c) do
   v
 end
 add_tensors = ->(node, a, b) do
-  refuse "Add of #{a.shape.join('x')} and #{b.shape.join('x')}" unless a.shape == b.shape
+  unless a.shape == b.shape
+    shape = a.shape.zip(b.shape).map(&:max)
+    refuse "Add of #{a.shape.join('x')} and #{b.shape.join('x')}" unless [a, b].all? { |v| v.shape.zip(shape).all? { |d, most| d == 1 || d == most } }
+    a, b = b, a unless a.shape == shape
+    refuse "Add of #{a.shape.join('x')} and #{b.shape.join('x')}: neither has the whole shape" unless a.shape == shape
+    qb = quant_of.call(b) or refuse "#{node.op_type} #{node.name}: the output of #{b.layer&.name || 'the input'} is not quantized"
+    next cpu_layer.call(node, [a, b], shape, op: "CPU_ADD", of: a.shape, other_of: b.shape, other_quant: qb)
+  end
   q = quant_of.call(b) or refuse "#{node.op_type} #{node.name}: the output of #{b.layer&.name || 'the input'} is not quantized"
   begin_layer.call(node, a, depthwise: true, other: q).tap { |y| y.layer.from << b.layer }
 end
@@ -272,6 +306,10 @@ graph.nodes.each do |node|
         refuse "Gemm with transA, alpha or beta" if gemm && ((node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0 || (node["beta"] || 1.0) != 1.0)
         product = dense.call(node, v, quantized_weights.call(ins[1]), !gemm || (node["transB"] || 0) == 0, nil)
         gemm && ins[2] && !ins[2].empty? ? add_constant.call(product, real.call(ins[2])) : product
+      when "Sigmoid", "Tanh" # any function of one value would do: a table of it, made when the output's scale is known
+        refuse "#{op} on a quantized tensor" unless v.floating
+        cpu_layer.call(node, [v], v.shape, op: "CPU_TABLE", of: v.shape,
+                       function: op == "Tanh" ? ->(x) { Math.tanh(x) } : ->(x) { 1.0 / (1.0 + Math.exp(-x)) })
       when "MaxPool"
         refuse "MaxPool with indices" if node.outputs.size > 1
         most = pool.call(node, v, true, false)
@@ -341,8 +379,65 @@ places = layers.each_with_index.map do |l, i|
   at
 end
 
-weight_file, operand_file, text, any_small = "".b, "".b, +"", false
+# A CPU layer's row of `net`, the arrays it points to (in net.h: the module's files are only for the module), and how far off it can be.
+cpu_row = ->(l, i, from) do
+  n = l.cpu
+  image = ->(f) { f.nil? && in_shape[0] <= 4 ? 1 : 0 }
+  c, h, w = n[:of]
+  cb, hb, wb = n[:other_of] || [0, 0, 0]
+  kw, kh, sx, sy, dx, dy, left_, top, right, bottom, group = n[:window] || [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1]
+  out = l.out
+  at = ->(v, unbounded) { v.infinite? ? unbounded : ((v / out.scale).round + out.zero).clamp(-128, 127) }
+  low, high = at.call(l.low, l.low.positive? ? 127 : -128), at.call(l.high, l.high.negative? ? -128 : 127)
+  za, zb = l.input.zero, n[:other_quant]&.zero || 0
+  arrays = +""
+  array = ->(type, name, values) do
+    arrays << "static const #{type} cpu#{i}_#{name}[] = {#{values.join(', ')}};\n"
+    "cpu#{i}_#{name}"
+  end
+  weight, multiplier, offset, shift = "nullptr", "nullptr", "nullptr", 0
+  if n[:op] == "CPU_TABLE"
+    table = (-128..127).map do |x|
+      y = n[:function].call((x - l.input.zero) * l.input.scale) + l.add[0]
+      refuse "#{l.name}: constants for each channel behind it" unless l.add.uniq.size == 1
+      ((y.clamp(l.low, l.high) / out.scale).round(half: :even) + out.zero).clamp(-128, 127)
+    end
+    weight = array.call("int8_t", "table", table)
+  else
+    ratios = case n[:op]
+             when "CPU_ADD" then [l.input.scale / out.scale, n[:other_quant].scale / out.scale]
+             when "CPU_AVERAGE" then [l.input.scale / out.scale]
+             else (0...l.k).map { |k| l.input.scale * l.scale[l.scale.size == 1 ? 0 : k] / out.scale }
+             end
+    refuse "#{l.name}: scale #{ratios.max}" unless ratios.all? { |r| r.positive? && r.finite? }
+    shift = [40, 30 - Math.log2(ratios.max).ceil].min
+    refuse "#{l.name}: scale #{ratios.max}" if shift < 1
+    multiplier = array.call("int32_t", "multiplier", ratios.map { |r| (r * 2.0**shift).round })
+    offsets = (0...l.k).map do |k|
+      steps = l.add[k] / out.scale
+      steps += l.bias[k] * ratios[l.scale.size == 1 ? 0 : k] if n[:op] == "CPU_CONV"
+      refuse "#{l.name}: its biases are too large" if steps.abs >= 2.0**20
+      "#{(steps * 2.0**shift).round}LL"
+    end
+    offset = array.call("int64_t", "offset", offsets)
+    weight = array.call("int8_t", "weight", n[:weight]) if n[:weight]
+  end
+  fields = [n[:op], image.call(l.from[0]), l.from.size > 1 ? image.call(l.from[1]) : 0, c, h, w, cb, hb, wb, kw, kh, sx, sy, dx, dy, left_, top,
+            right, bottom, group, za, zb, out.zero, low, high, shift, weight, multiplier, offset]
+  numbers = [l.w, l.h, l.k, l.k, 1, 1, 1, 1] + [0] * 8 + [false] * 8
+  row = "    {{#{numbers.join(', ')}}, 0, 0, #{from[0]}, #{from[1] || 0}, #{places[i]}, {#{fields.join(', ')}}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  [row, arrays]
+end
+
+weight_file, operand_file, text, any_small, cpu_arrays = "".b, "".b, +"", false, +""
 layers.each_with_index do |l, i|
+  if l.cpu
+    row, arrays = cpu_row.call(l, i, l.from.map { |f| f ? numbers_of[f] : 0 })
+    text << row
+    cpu_arrays << arrays
+    puts format("%-24s %dx%dx%d out, on the CPU", l.name[-24..] || l.name, l.w, l.h, l.k)
+    next
+  end
   image = l.from[0].nil? && in_shape[0] <= 4
   refuse "#{l.name}: an input of #{l.c} channels only for a convolution" if l.depthwise && l.from.any?(&:nil?) && in_shape[0] <= 4
   per_kernel = l.depthwise ? 1 : l.c
@@ -463,8 +558,9 @@ File.write("#{outdir}/net.h", <<~H)
   // By scripts/onnx-nvdla.rb from #{File.basename(model_path)} for #{kernels} kernels at a time: each layer, and where its weights and operands
   // begin in the files, in bytes, and whose output its input is (and for a sum the other one): 0 for the network's input, i for net[i - 1].
   // Its own output is at byte `at` of NET_BYTES for all of them, which later ones take over once nothing needs it any more.
-  static const struct { Layer l; int weight, operand, from, with, at; } net[] = {
+  #{cpu_arrays}static const struct { Layer l; int weight, operand, from, with, at; Cpu cpu; } net[] = {
   #{text}};
+  #define NET_CPU #{layers.count(&:cpu)}
   #define WEIGHT_BYTES #{weight_file.bytesize}
   #define NET_SMALL #{any_small ? 1 : 0}
   // 1: a layer has its weights in 4 bits

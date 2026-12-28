@@ -1,0 +1,1 @@
+- nfld's native build takes `--build-id=uuid`. On macOS the native builds are found fresh by `/bin/bash` 3.2.

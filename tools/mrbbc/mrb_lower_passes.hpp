@@ -4879,14 +4879,27 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     }
     return out;
   };
-  for (const std::string &cls : classes) {
-    if (modules.count(cls) != 0) continue;
+  // Build each class's layout after its superclass so every subclass preserves its superclass's slot indices as a prefix.
+  std::set<std::string> layout_done, layout_visiting;
+  std::function<void(const std::string &)> build_layout = [&](const std::string &cls) {
+    if (modules.count(cls) != 0 || !layout_done.insert(cls).second) return;
+    if (!layout_visiting.insert(cls).second) return;
+    const auto sup = super_of.find(cls);
+    if (sup != super_of.end() && classes.count(sup->second) != 0 && layout_visiting.count(sup->second) == 0) {
+      build_layout(sup->second);
+    }
     const std::vector<std::string> mro = chain(cls, 0);
     std::vector<std::string> order;
     std::set<std::string> seen;
     auto add = [&](const std::string &name) {
       if (seen.insert(name).second) order.push_back(name);
     };
+    if (sup != super_of.end()) {
+      const auto sl = g_ivar_layout.find(sup->second);
+      if (sl != g_ivar_layout.end()) {
+        for (const std::string &n : sl->second) add(n);
+      }
+    }
     // the method of name found from position `from` of the chain on, and its position
     auto find = [&](const std::string &name, std::size_t from, std::size_t &at) -> const mrb::Irep * {
       for (at = from; at < mro.size(); ++at) {
@@ -4934,7 +4947,9 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     }
     if (order.size() > 255) order.resize(255);  // (IVL_MAX: the rest go to each object's list)
     if (!order.empty()) g_ivar_layout[cls] = order;
-  }
+    layout_visiting.erase(cls);
+  };
+  for (const std::string &cls : classes) build_layout(cls);
   // IVAR_DIRECT: the families, a preorder of the classes with layouts under their nearest such ancestor
   std::map<std::string, std::vector<std::string>> below;
   std::vector<std::string> roots;
@@ -5041,6 +5056,50 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
   }
   g_module_slot_memo[{mod, raw}] = result;
   return result;
+}
+
+// IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
+// (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
+// all runtime layout checks.
+long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+  if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
+  if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
+  if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
+  if (c.kind == Kind::Method) {
+    if (sh.instance_defs.count(&irep) == 0) return -1;
+  } else if (c.kind == Kind::Block) {
+    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
+    const auto f = sh.frame_owner.find(&irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else {
+    return -1;
+  }
+  const auto self_cls = g_ivar_self.find(&irep);
+  if (self_cls == g_ivar_self.end()) return -1;
+  const std::string &cls = self_cls->second;
+  const auto ch = g_class_chain.find(cls);
+  if (ch == g_class_chain.end()) return -1;
+  // Every ancestor must be a plain program class (no core C-tag super like Array/String/Exception, no native owner).
+  // Reopened classes are safe: mrbbc_ivl_static installs the full merged layout on the first OP_CLASS.
+  for (const std::string &anc : ch->second) {
+    if (anc == "Object" || anc == "BasicObject") continue;
+    if (kCoreSuper.count(anc) != 0 || anc == "Kernel") return -1;
+    if (sh.native_owners.count(last_name_segment(anc)) != 0) return -1;
+  }
+  const long slot = ivar_family_slot(cls, raw);
+  if (slot < 0) return -1;
+  // Verify every subclass in g_class_chain also has a static layout with `raw` at `slot`.
+  for (const auto &[sub, sub_chain] : g_class_chain) {
+    if (sub == cls) continue;
+    if (std::find(sub_chain.begin(), sub_chain.end(), cls) == sub_chain.end()) continue;
+    if (sh.native_owners.count(last_name_segment(sub)) != 0) return -1;
+    const auto lay = g_ivar_layout.find(sub);
+    if (lay == g_ivar_layout.end() || static_cast<std::size_t>(slot) >= lay->second.size() ||
+        lay->second[static_cast<std::size_t>(slot)] != raw)
+      return -1;
+  }
+  return slot;
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
@@ -5158,15 +5217,21 @@ int unique_method_on(const Shared &sh, const std::string &scope, const std::stri
   return m;
 }
 
+bool guard_native_free(const Shared &sh, const std::string &cls, const std::string &name, const std::string &home);
+
 // The method an exact receiver's send binds to with no lookup: the first definition of the name walking scope's chain
 // (scope, then its superclasses), or -1. Unlike unique_method_on the name may be defined by other classes off the
 // chain; an exact instance of scope never reaches them, and a second definition on the winning home (a redefinition,
 // including an accessor replaced by an explicit def) refuses. The other gates are unique_method_on's.
 // guard: a RECV_GUARD's target, tested by a class word that a reopened class gets only at the end of the program's load (see
-// emit_class_word), so no call binds a method of a body that has not run; guard_native_free has checked its natives
-int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false) {
+// emit_class_word), so no call binds a method of a body that has not run; guard_native_free has checked its natives.
+// allow_native_free: when --native-owners is given, allow a name in sh.native_names if guard_native_free proves no native
+// owner precedes the winning home on scope's chain.
+int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n, bool guard = false,
+                    bool allow_native_free = false) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
-  if ((!guard && sh.native_names.count(name) != 0) || sh.direct_no_bind.count(name) != 0) return -1;
+  const bool check_native = !guard && sh.native_names.count(name) != 0;
+  if ((check_native && (!allow_native_free || sh.native_owners.empty())) || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
@@ -5209,6 +5274,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
       const int m = def_at(anc);
       if (m == -1) return -1;
       if (m == -2) continue;
+      if (check_native && !guard_native_free(sh, scope, name, anc)) return -1;
       return bindable(m) ? m : -1;
     }
   }
@@ -5235,15 +5301,65 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
     }
     if (!method_bindable(sh, m2, -1)) return -1;
   }
-  const int m = chain_method_on(sh, scope, name, n);
+  const bool allow_native = !sh.native_owners.empty();
+  const int m = chain_method_on(sh, scope, name, n, false, allow_native);
   if (m < 0) return -1;
   for (const auto &entry : g_class_chain) {
     if (entry.first == scope) continue;
     if (std::find(entry.second.begin(), entry.second.end(), scope) != entry.second.end()) {
-      if (chain_method_on(sh, entry.first, name, n) != m) return -1;
+      if (chain_method_on(sh, entry.first, name, n, false, allow_native) != m) return -1;
     }
   }
   return m;
+}
+
+// MODULE_UNIFORM: when a self-call inside a module `mod` has every class in the closed world that includes `mod`
+// resolving `name` to the exact same method `m` (and no core/unknown class includes `mod`), bind it directly.
+int module_uniform_method_on(const Shared &sh, const std::string &mod, const std::string &name) {
+  if (g_chain_unknown_global || g_subclass_unknown || !g_chain_unknown.empty() || sh.direct_disabled ||
+      sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.top.count(name) != 0)
+    return -1;
+  if (sh.visibility_all || sh.visibility_scopes.count(mod) != 0 || sh.visibility_names.count(name) != 0) return -1;
+  if (sh.native_names.count(name) != 0 && sh.native_owners.empty()) return -1;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  for (const int m2 : named->second) {
+    if (m2 >= 0 && static_cast<std::size_t>(m2) < sh.methods.size()) {
+      const mrb::Irep *body2 = sh.methods[static_cast<std::size_t>(m2)];
+      if (body2 != nullptr && sh.singleton_bodies.count(body2) != 0 && !is_foreign_singleton(name))
+        continue;
+    }
+    if (!method_bindable(sh, m2, -1)) return -1;
+  }
+  std::function<void(const std::string &, std::set<std::string> &, int)> expand = [&](const std::string &anc,
+                                                                                      std::set<std::string> &out, int depth) {
+    if (depth > 64 || !out.insert(anc).second) return;
+    if (const auto p = g_prepends.find(anc); p != g_prepends.end())
+      for (const std::string &pm : p->second) expand(pm, out, depth + 1);
+    if (const auto inc = g_includes.find(anc); inc != g_includes.end())
+      for (const std::string &im : inc->second) expand(im, out, depth + 1);
+  };
+  for (const auto *lists : {&g_includes, &g_prepends}) {
+    for (const auto &[target, mods] : *lists) {
+      if (g_ivar_module_names.count(target) != 0 || g_ivar_program_classes.count(target) != 0) continue;
+      std::set<std::string> anc;
+      expand(target, anc, 0);
+      if (anc.count(mod) != 0) return -1;
+    }
+  }
+  const bool allow_native = !sh.native_owners.empty();
+  int found = -1;
+  for (const auto &[cls, chain] : g_class_chain) {
+    if (g_ivar_module_names.count(cls) != 0) continue;
+    std::set<std::string> anc;
+    for (const std::string &up : chain) expand(up, anc, 0);
+    if (anc.count(mod) == 0) continue;
+    const int m = chain_method_on(sh, cls, name, -1, false, allow_native);
+    if (m < 0) return -1;
+    if (found < 0) found = m;
+    else if (found != m) return -1;
+  }
+  return found;
 }
 
 bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const std::string &name) {
@@ -5263,7 +5379,6 @@ int recv_direct_target(const Shared &sh, const std::string &scope, const std::st
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
   const int u = unique_method_on(sh, scope, name, n);
   if (u >= 0) return u;
-  if (sh.direct_no_subclass.count(last_name_segment(scope)) != 0) return -1;
   return subclass_uniform_method_on(sh, scope, name, n);
 }
 
@@ -5905,7 +6020,8 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
   } else if (c.kind != Kind::Method) return -1;
   else if (sh.instance_defs.count(&c.irep) == 0) return -1;
-  if (sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
+  const bool is_native_name = sh.native_names.count(name) != 0;
+  if ((is_native_name && sh.native_owners.empty()) || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
   std::string caller_norm = caller->second;
@@ -5916,7 +6032,12 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
       caller_norm == "Kernel")
     return -1;
   for (const mrb::Irep *mb : sh.module_bodies) {
-    if (body_cref(sh, mb) == caller_norm) return -1;
+    if (body_cref(sh, mb) == caller_norm) {
+      return (disabled || sh.direct_disabled) ? -1 : module_uniform_method_on(sh, caller_norm, name);
+    }
+  }
+  if (is_native_name) {
+    return (disabled || sh.direct_disabled) ? -1 : subclass_uniform_method_on(sh, caller_norm, name, -1);
   }
   (void)no_subclass;
   // the numbers emit_method_branches tests for the name
@@ -5963,7 +6084,12 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     }
     return -1;
   }
-  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  if (no_subclass.count(last_name_segment(caller->second)) != 0) {
+    if (disabled || sh.direct_disabled) return -1;
+    int m = subclass_uniform_method_on(sh, caller_norm, name, -1);
+    if (m < 0) m = self_uniform_method_on(sh, caller_norm, name);
+    return m;
+  }
   const int m = *ids.begin();
   if (m == sh.dm_id || !method_bindable(sh, m, -1)) return -1;
   const std::string home_raw = method_home_raw(sh, m);

@@ -133,7 +133,10 @@ ok "library crate"
 
 # A changed library file ends the image's use. The copy has the same content and time, and another inode.
 mkdir libs
-cp -as "$std"/. libs/
+# (without the store beside the libraries, where suites that run at the same time write and remove files)
+for file in "$std"/*; do
+  [ "$file" = "$std/nfcxx-snapshot" ] || cp -as "$file" libs/
+done
 compile mrustc "$tmp/libs" "$tmp/ref" "$src"
 export NFCXX_MRUSTC_SNAPSHOT_DIR=$tmp/images2
 compile mrustc-snapshot "$tmp/libs" "$tmp/snap" "$src" && [ "$(how)" = prepared ] || fail "linked libraries"

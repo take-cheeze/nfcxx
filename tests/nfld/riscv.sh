@@ -184,6 +184,7 @@ echo 'int near = 1; int get(void) { return near; }' > np.c; $cross-gcc -O2 -fno-
 refuses "needs an object compiled with -fPIC" -shared np.o
 gcc -c -o x86.o probe.c
 refuses "an object for another machine" c.o x86.o
+echo "SECTIONS { .text : { *(.text*) } }" > t.ld; leaves "-T: not supported for riscv64" -T t.ld c.o
 # a call that reaches its target is one jal; a far one stays two instructions
 printf 'int f(int);\nint main(void) { return f(1) - 2; }\n' > near.c; printf 'int f(int x) { return x + 1; }\n' > f.c
 $cross-gcc -O2 -static "${nfld[@]}" -o relaxed near.c f.c && $cross-gcc -O2 -static "${nfld[@]}" -Wl,--no-relax -o long near.c f.c || bad "riscv: relax: link"

@@ -9041,7 +9041,7 @@ void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
   cls_x(c)->pk->cell = cell;
   *(MClass **)cell = c;
 }
-#if UINTPTR_MAX > 0xffffffffu
+#if UINTPTR_MAX > 0xffffffffu && MRBBC_IVAR_FLT
 /* (the lowered code's kObjNslot, kObjSlots and kPkRefPtr: the bytes are at o + 1, or where the PkRef there points) */
 typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 &&
                                   (sizeof(MV) != 8 || (offsetof(PkRef, p) == 16 && offsetof(PkRef, elem) == 24 &&
@@ -9908,6 +9908,21 @@ void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j) {
   /* (a new variable takes ivar_set's path, which keeps the order of the slots) */
   if (v == NULL || iv_unset(v) || HDR(obj_of(self))->frozen) mrbbc_setiv_i(self, name, val);
   else rc_set_item(v, *val);
+}
+/* IVAR_FLAT: self is statically proven to be an MObj whose ROM layout has this ivar at slot j. */
+void mrbbc_getiv_f(MV *dst, const MV *self, int j) {
+  MV *v = &obj_of(self)->slot[j].val;
+  rc_fput(dst, iv_unset(v) ? nil_value() : *ivar_val(v));
+}
+void mrbbc_setiv_f(const MV *self, const MV *val, int j) {
+  MObj *o = obj_of(self);
+  MV *v = &o->slot[j].val;
+  if (iv_unset(v) || HDR(o)->frozen) {
+    if (o->cls->ivl_rom) mrbbc_setiv_i(self, ivl_key(o->cls, j), val);
+    else ivar_set(self, NULL, ivl_sym(o->cls, j), val);
+  } else {
+    rc_set_item(v, *val);
+  }
 }
 
 
@@ -25377,8 +25392,15 @@ void mrbbc_world_restore(const unsigned char *image, size_t len, const char *nam
 
 #if defined(__GNUC__) || defined(__clang__)
 /* an image linked into the program (scripts/mrbbc-world-image.rb --embed): its bytes and their count */
+#if defined(__APPLE__) /* (Mach-O's linker wants a definition: an empty image, which the program's own replaces) */
+const unsigned char mrbbc_world_image[1] __attribute__((weak)) = {0};
+const unsigned long mrbbc_world_image_size __attribute__((weak)) = 0;
+#define WORLD_IMAGE_LINKED (mrbbc_world_image_size != 0)
+#else
 extern const unsigned char mrbbc_world_image[] __attribute__((weak));
 extern const unsigned long mrbbc_world_image_size __attribute__((weak));
+#define WORLD_IMAGE_LINKED (&mrbbc_world_image_size != NULL && mrbbc_world_image != NULL)
+#endif
 #endif
 
 /* The start of a program (driver.c): 1 when it ran from a world image, MRBBC_WORLD_RESTORE=FILE's or the one linked into the
@@ -25417,7 +25439,7 @@ int mrbbc_world_start(MV *ret) {
     return 1;
   }
 #if defined(__GNUC__) || defined(__clang__)
-  if (&mrbbc_world_image_size != NULL && mrbbc_world_image != NULL) {
+  if (WORLD_IMAGE_LINKED) {
     mrbbc_world_restore(mrbbc_world_image, (size_t)mrbbc_world_image_size, "(linked into the program)", ret);
     return 1;
   }
@@ -37819,6 +37841,43 @@ static int sha256_has_ni(void) {
   if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 19 & 1) || !(c >> 9 & 1)) return 0; /* SSE4.1, SSSE3 */
   return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1);
 }
+#elif defined(__aarch64__) && !defined(__AARCH64EB__) && !defined(__TINYC__) && \
+    (defined(__ARM_FEATURE_SHA2) || (defined(__linux__) && defined(__GNUC__) && (!defined(__clang__) || __clang_major__ >= 16)))
+#include <arm_neon.h>
+#define MRBBC_SHA_NI 1
+#ifdef __ARM_FEATURE_SHA2 /* (every processor that this is compiled for has them: Apple's) */
+#define SHA_TARGET
+static int sha256_has_ni(void) { return 1; }
+#else
+#include <sys/auxv.h>
+#ifdef __clang__
+#define SHA_TARGET __attribute__((target("sha2")))
+#else
+#define SHA_TARGET __attribute__((target("+crypto")))
+#endif
+static int sha256_has_ni(void) { return (getauxval(AT_HWCAP) >> 6 & 1) != 0; } /* HWCAP_SHA2 */
+#endif
+SHA_TARGET static void sha256_blocks_ni(uint32_t h[8], const unsigned char *p, size_t blocks) {
+  uint32x4_t abcd = vld1q_u32(h), efgh = vld1q_u32(h + 4);
+  for (; blocks > 0; blocks--, p += 64) {
+    const uint32x4_t abcd0 = abcd, efgh0 = efgh;
+    uint32x4_t w[4];
+    int i;
+    for (i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+    for (i = 0; i < 16; i++) {
+      uint32x4_t x, before = abcd;
+      if (i >= 4) w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
+      x = vaddq_u32(w[i % 4], vld1q_u32(sha256_k + i * 4));
+      abcd = vsha256hq_u32(abcd, efgh, x);
+      efgh = vsha256h2q_u32(efgh, before, x);
+    }
+    abcd = vaddq_u32(abcd, abcd0);
+    efgh = vaddq_u32(efgh, efgh0);
+  }
+  vst1q_u32(h, abcd);
+  vst1q_u32(h + 4, efgh);
+}
+#undef SHA_TARGET
 #endif
 
 static void sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) {
@@ -54486,9 +54545,9 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
 
 /* Process.clock_gettime(id, unit) */
 static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
-  MV f;
+  MV f = nil_value();
 #if !MRBBC_HAS_CLOCK_GETTIME
-  /* sys_clock_gettime always raises here; GCC does not see it and warns of an unset f in the conversions */
+  /* sys_clock_gettime always raises here; GCC does not see it and warns of the conversions of f */
   (void)dst, (void)unit;
   sys_clock_gettime(&f, recv, id);
 #else

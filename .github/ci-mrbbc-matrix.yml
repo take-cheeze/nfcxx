@@ -13,13 +13,18 @@
 #
 # The value 8 suites are three legs: together they took 35-59 minutes in one (the runtime suite alone about 19, most of it
 # the native gem test under forced collection with MRBBC_RC), against a 60 minute limit.
-- name: reader and runtime (value 8)
+# The runtime suites of values 4 and 16 run beside value 8's: each of the three ends in one test binary on one core.
+- name: reader and runtime (values 8, 4 and 16)
   run: |
-    tests/mrbbc/reader/run.sh
-    tests/mruby-ninja/run.sh
-    tests/mrbbc/runtime/run.sh
-    tests/mrbbc/overlay/run.sh
-    ruby tests/mrbbc/discovery/run.rb
+    fail=0; other=$(mktemp)
+    (MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh; MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh) > "$other" 2>&1 & pid=$!
+    for suite in tests/mrbbc/reader/run.sh tests/mruby-ninja/run.sh tests/mrbbc/runtime/run.sh tests/mrbbc/overlay/run.sh; do
+      "$suite" || { echo "FAIL $suite"; fail=1; }
+    done
+    ruby tests/mrbbc/discovery/run.rb || { echo 'FAIL tests/mrbbc/discovery/run.rb'; fail=1; }
+    wait "$pid" || { echo 'FAIL tests/mrbbc/runtime/run.sh (value 4 or 16)'; fail=1; }
+    cat "$other"
+    [ "$fail" = 0 ]
 - name: lowering, GC stress, C and nfcast-rb (value 8)
   run: |
     bundle exec tests/mrbbc/lower/run.sh
@@ -47,12 +52,7 @@
     tests/mrbbc/runtime/cruby_compat/test/run.sh
     MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
 # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts");
-# the other values with the one object. The runtime suites of values 4 and 16 share a leg (about 17 minutes and under 1), and
-# so do their lowering suites (about 6 and 1).
-- name: runtime (values 4 and 16)
-  run: |
-    MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
-    MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
+# the other values with the one object. The lowering suites of values 4 and 16 share a leg (about 6 minutes and 1).
 - name: lowering (value 4, separate gem parts, and value 16)
   run: |
     MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
