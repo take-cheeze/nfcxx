@@ -56,6 +56,15 @@ then ok "valid programs with calls that have no contract build"; else bad "opaqu
 if $nfcxx -fborrowck -c "$cases/large_local_error.cpp" -o "$tmp/large.o" 2>"$tmp/err"; then bad "a dangling pointer next to a large local was built"
 elif grep -q 'borrow check error' "$tmp/err"; then ok "a function with a large local is checked"; else bad "large_local_error.cpp"; cat "$tmp/err"; fi
 
+# A test asked twice (a call of a function that writes nothing, a read through a pointer) is one test until something is written.
+if $nfcxx -fborrowck "$cases/paths_again_ok.cpp" -o "$tmp/again" 2>"$tmp/err" && "$tmp/again"; then ok "a test asked twice goes with itself"
+else bad "paths_again_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/paths_again_bad.cpp" -o "$tmp/again.o" 2>"$tmp/err"; then bad "paths_again_bad.cpp was built"
+else
+  n=$(grep -c 'use-after-scope: k' "$tmp/err" || true)
+  if [ "$n" = 11 ]; then ok "a test asked again after a write is another test (11 functions)"; else bad "paths_again_bad.cpp: $n of 11"; cat "$tmp/err"; fi
+fi
+
 # The CI gate (scripts/pathb-borrowck-gate.sh) counts what became of each function: a clean file passes, and an error fails it.
 if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/ok.cpp" > "$tmp/err" 2>&1 && grep -q '^PASS .*checked ([1-9][0-9]* functions, 0 refused' "$tmp/err"
 then ok "the CI gate passes a clean file"; else bad "the CI gate on ok.cpp"; cat "$tmp/err"; fi

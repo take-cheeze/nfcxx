@@ -2405,6 +2405,70 @@ end
 # order of the diagnostics about them). A flag: or drop: entry is a bucket too, as a join looks at the guard flags that
 # differ. The rest (value:, loan:, ...) fill buckets of 16 as they are first named, so those that a stretch of code uses are
 # together.
+# The functions of the module that write nothing, so that a second call with the same arguments gives what the first gave
+# (PathFacts). :value reads no memory but its own locals, :memory reads memory too and gives the same only until something is
+# written. A body counts where every statement and expression of it is one of those listed here, its stores are to its own locals
+# by name, and what it calls counts too. Anything else (a volatile access, a copy of an aggregate, a handler) does not.
+module PureReads
+  BLOCKS = %w[block then else loop body step likely unlikely].to_h { |k| [k, true] }.freeze
+  SIMPLE = %w[decl scope-end nonnull label goto break continue unreachable return].to_h { |k| [k, true] }.freeze
+  HEADS = %w[ret params static system weak eh-noexcept noreturn slot loc].to_h { |k| [k, true] }.freeze
+  OPS = %w[const null bitcast offset index iconv eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u wadd wsub wmul wneg cadd csub cmul
+           cdiv crem cshl cshr and or xor not pdiff].to_h { |k| [k, true] }.freeze
+  # The read-only members of the standard sequences, which by [res.on.data.races] write nothing; the elements' own code is not run.
+  LIBRARY = /\A_ZNKSt(6vector|5array|5deque|7__cxx1112basic_string|17basic_string_view)I\w*E(E(4size|6length|5empty|8capacity|4data|5front|4back)Ev|E(ix|2at)E[mj])\z/.freeze
+
+  def self.build(forms)
+    @bodies = {}
+    @kinds = {}
+    forms.each { |f| @bodies[f[1].to_s] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  end
+
+  # :value, :memory or nil. A function that reaches itself is nil.
+  def self.kind(name)
+    return :memory if name.match?(LIBRARY)
+    return nil unless @bodies
+    return @kinds[name] if @kinds.key?(name)
+    @kinds[name] = nil
+    f = @bodies[name]
+    @kinds[name] = f && body_kind(f)
+  end
+
+  def self.body_kind(f)
+    seen = [:value]
+    f.drop(2).all? { |x| x.is_a?(Array) && (HEADS.key?(bh(x)) || statement(x, seen)) } ? seen[0] : nil
+  end
+
+  def self.statement(x, seen)
+    return true unless x.is_a?(Array) # (a label, or the register that is tested)
+    head = bh(x)
+    return true if SIMPLE.key?(head)
+    return x.drop(1).all? { |y| statement(y, seen) } if head.nil? || BLOCKS.key?(head)
+    case head
+    when 'if' then x.drop(1).all? { |y| statement(y, seen) }
+    when 'let', 'set' then expression(x[-1], seen)
+    when 'eval' then expression(x[1], seen)
+    when 'store' then x[2].is_a?(IRSym) && x[2].sig == '$' && expression(x[3], seen)
+    else false
+    end
+  end
+
+  def self.expression(e, seen)
+    return true unless e.is_a?(Array)
+    case bh(e)
+    when 'load'
+      seen[0] = :memory unless e[2].is_a?(IRSym) && e[2].sig == '$'
+      true
+    when 'call'
+      callee = e[2].is_a?(IRSym) && e[2].sig == '&' ? kind(e[2].name) : nil
+      seen[0] = :memory if callee == :memory
+      !callee.nil?
+    else
+      OPS.key?(bh(e))
+    end
+  end
+end
+
 class BorrowKeys
   attr_reader :ids, :seen, :fresh
 
@@ -10235,6 +10299,10 @@ end
 # its address went anywhere but to a callee that only reads it, by any call or store through a pointer. `?ATOM` is the truth of a
 # comparison, and `=VALUE` the number that a value was found equal to. Where a name has more than a few values at one statement, or a
 # statement more than a few copies, nothing is known of them there. So each path that a run may take is still there.
+#
+# A load through a pointer, and a call of a function that writes nothing (PureReads), give the same again where the same is asked
+# a second time: `~KIND|SHAPE|ARGUMENTS` remembers the value, and a `~m` one, which depends on memory, ends at whatever may
+# write. A variable that holds the value keeps it.
 class PathFacts
   SCALARS = {
     'bool' => [1, false], 'char' => nil, 'signed_char' => [8, true], 'unsigned_char' => [8, false], 'short' => [16, true],
@@ -10243,7 +10311,7 @@ class PathFacts
   }.freeze
   PLAIN = %w[loc join eh-state enter-scopes rref-arg function-exit assume-flag assume-null assume-implied assume-implied-zero return unreachable
              drop-live drop-state drop-state-if-live drop-vacant drop-maybe block-end condition nonnull].to_h { |k| [k, true] }.freeze
-  OPS = %w[const null load bitcast offset eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u wadd wsub and or xor not].to_h { |k| [k, true] }.freeze
+  OPS = %w[const null load bitcast offset index iconv eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u wadd wsub and or xor not].to_h { |k| [k, true] }.freeze
   MAX_VALUES = 4
   MAX_TEXT = 160
 
@@ -10261,6 +10329,12 @@ class PathFacts
     @atoms = {} # a comparison `(eq A B)` => [A, B]
     @escaped = {}
     @mentions = @nodes.map { |x, _| mentioned(x) }
+    count = Hash.new(0)
+    @nodes.each do |x, _|
+      shape = %w[let set].include?(bh(x)) && shape_of(x[-1])
+      count[shape] += 1 if shape
+    end
+    @repeats = count.select { |_k, n| n > 1 }
     @live = live_names
   end
 
@@ -10301,6 +10375,42 @@ class PathFacts
         @types[name] = at[2]
         (@fields[root] ||= []) << name
       end
+    end
+  end
+
+  # What kind of asking E is, where a second one of that kind could be given the first's value.
+  def shape_of(e)
+    case bh(e)
+    when 'load'
+      e.length == 3 && !named(e[2]) && scalar?(unconst(e[1])) ? "load #{form_text([unconst(e[1])])}" : nil
+    when 'call'
+      callee = e[2].is_a?(IRSym) && e[2].sig == '&' ? e[2].name : nil
+      callee && scalar?(unconst(e[1])) && PureReads.kind(callee) ? "call #{callee}" : nil
+    end
+  end
+
+  # The key under which the value of E is remembered in ENV, nil where it is not.
+  def memo_key(e, env)
+    shape = shape_of(e)
+    return nil unless shape && @repeats[shape]
+    args = (bh(e) == 'load' ? [e[2]] : e.drop(3)).map { |a| value(a, env) || (a.is_a?(IRSym) && a.sig == '@' ? '@' + a.name : nil) }
+    return nil unless args.all?
+    kind = bh(e) == 'call' && PureReads.kind(e[2].name) == :value ? '~v' : '~m'
+    key = "#{kind}|#{shape}|#{args.join('|')}"
+    key.length > MAX_TEXT ? nil : key
+  end
+
+  # Whether the statement X may write memory that a load or a call reads again.
+  def writes?(x)
+    case bh(x)
+    when 'decl', 'scope-end' then false
+    when 'store'
+      root = address(x[2])
+      !(root && @types[root[0]] && !@escaped[root[0]])
+    when 'let', 'set'
+      e = x[-1]
+      !(e.is_a?(String) || e.is_a?(IRSym) || OPS.key?(bh(e)) || (bh(e) == 'call' && shape_of(e)))
+    else true
     end
   end
 
@@ -10367,7 +10477,11 @@ class PathFacts
 
   # The names that the pure expression E reads.
   def reads(e, out)
-    if e.is_a?(String)
+    if bh(e) == 'call'
+      e.drop(3).each { |y| reads(y, out) }
+    elsif bh(e) == 'load' && !named(e[2])
+      reads(e[2], out)
+    elsif e.is_a?(String)
       out << e if e.start_with?('%')
     elsif bh(e) == 'load'
       (n = named(e[2])) ? out << '$' + n : nil
@@ -10395,7 +10509,11 @@ class PathFacts
       when 'condition'
         now[x[1]] = true if edges.length > 1 && x[1].is_a?(String) && x[1].start_with?('%')
       when 'let', 'set'
-        reads(x[-1], []).each { |n| now[n] = true } if now.delete(x[1])
+        shape = shape_of(x[-1])
+        shape = nil unless shape && @repeats[shape]
+        now['~' + shape] = true if shape
+        # (what a remembered value is asked with is needed whether or not the result is)
+        reads(x[-1], []).each { |n| now[n] = true } if now.delete(x[1]) || shape
       when 'store'
         n = named(x[2])
         reads(x[3], []).each { |m| now[m] = true } if n && now.delete('$' + n)
@@ -10477,6 +10595,15 @@ class PathFacts
     truth?(v) ? decided(v, env) || v : v
   end
 
+  # The operation E with what is known of its operands, nil where one of them is unknown.
+  def applied(e, env)
+    parts = e.drop(1).map do |y|
+      next value(y, env) if y.is_a?(String) && y.start_with?('%')
+      y.is_a?(IRSym) ? y.sig + y.name : form_text([y])
+    end
+    parts.all? ? "(#{bh(e)} #{parts.join(' ')})" : nil
+  end
+
   def find_value(e, env)
     return e.start_with?('%') ? env[e] : nil if e.is_a?(String)
     return e.sig == '$' ? '&' + e.name : nil if e.is_a?(IRSym)
@@ -10486,7 +10613,8 @@ class PathFacts
     when 'load'
       n = e.length == 3 ? named(e[2]) : nil
       n && @types[n] == unconst(e[1]) ? env['$' + n] : nil
-    when 'offset' then (at = address(e)) && "&#{at[0]}+#{at[1]}"
+    when 'offset' then (at = address(e)) ? "&#{at[0]}+#{at[1]}" : applied(e, env)
+    when 'index', 'iconv' then applied(e, env)
     when 'bitcast' then bh(e[1]) == 'ptr' && e.length == 3 ? value(e[2], env) : nil
     when 'eq', 'ne', 'lt.s', 'lt.u', 'le.s', 'le.u', 'gt.s', 'gt.u', 'ge.s', 'ge.u'
       return nil unless e.length == 4 && scalar?(unconst(e[1]))
@@ -10554,20 +10682,23 @@ class PathFacts
       return env
     end
     return env if PLAIN.key?(head)
+    env.delete_if { |k, _v| k.start_with?('~m') } if writes?(x)
     @mentions[id]&.each_key { |n| env.delete('$' + n) }
     case head
     when 'decl', 'scope-end'
       forget(x[1].name, env) if x[1].is_a?(IRSym)
     when 'let', 'set'
       e = x[-1]
-      v = value(e, env)
+      key = memo_key(e, env)
+      v = value(e, env) || (key && env[key])
       loaded = bh(e) == 'load' && e.length == 3 ? named(e[2]) : nil
       loaded = nil if loaded && @types[loaded] != unconst(e[1])
-      @escaped.each_key { |n| env.delete('$' + n) } unless e.is_a?(String) || e.is_a?(IRSym) || OPS.key?(bh(e))
+      @escaped.each_key { |n| env.delete('$' + n) } unless e.is_a?(String) || e.is_a?(IRSym) || OPS.key?(bh(e)) || (bh(e) == 'call' && shape_of(e))
       old = v && !v.include?("<#{id}.") ? nil : renew(id, env)
       v = old + x[1] + '>' if old
       env[x[1]] = v
       env['$' + loaded] = v if old && loaded
+      env[key] = v if key && !key.include?("<#{id}.")
     when 'store'
       root = address(x[2])
       name = named(x[2])
@@ -10590,10 +10721,12 @@ class PathFacts
   # values of which nothing is known.
   def pruned(env, id)
     live = @live[id]
-    names = env.select { |k, _v| live[k] }
+    names = env.select { |k, _v| live[k.start_with?('~') ? '~' + k.split('|', 3)[1] : k] }
     return names if names.empty?
     parts = {} # an unknown that some name's value is made of => how many names and facts have it
-    names.each_value { |v| unknowns(v).each { |u| parts[u] = (parts[u] || 0) + 1 } }
+    names.each do |k, v|
+      (k.start_with?('~') ? unknowns(v) | unknowns(k) : unknowns(v)).each { |u| parts[u] = (parts[u] || 0) + 1 }
+    end
     facts = env.select { |k, _v| k.start_with?('?', '=') && unknowns(k).any? { |u| parts[u] } }
     facts.each_key { |k| unknowns(k).each { |u| parts[u] = (parts[u] || 0) + 1 } }
     names = names.reject { |_k, v| !(own = unknowns(v)).empty? && own.all? { |u| parts[u] == 1 } }
@@ -10784,6 +10917,8 @@ class BorrowCache
     out << ' ownpos ' << SYSTEM_OWNPOS[name].to_s if SYSTEM_OWNPOS.key?(name)
     out << ' literal ' << SYSTEM_LITERAL[name].join(',') if SYSTEM_LITERAL.key?(name)
     out << ' same ' << SYSTEM_SAME[name].join(',') if SYSTEM_SAME.key?(name)
+    pure = PureReads.kind(name)
+    out << ' pure ' << pure.to_s if pure
     { 'ops' => CLOSURE_OPS[name], 'virtual' => VIRTUAL_CALLS[name] }.each do |what, list|
       next unless list
       out << ' ' << what
@@ -15721,6 +15856,7 @@ def main(argv)
   end
   MayFree.build(forms, SYSTEM_FUNCTIONS)
   TakesBuffer.build(forms)
+  PureReads.build(forms)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
   # Virtual calls whose class is known or closed (Devirtualizer) become calls of a symbol with a summary.

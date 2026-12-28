@@ -4610,9 +4610,15 @@ locals hold, and the outcome of earlier tests of the same values. An arm (or a `
 error that both runs find is reported. What is known of a local ends at each write of it, and, once its address was given away (other
 than to a callee that only reads it and gives no pointer back), at each call and each store through a pointer. Where a statement would get more
 than 24 copies (4 on a second try), a function has over 20,000 statements or the graph 60,000, or the second run is refused, the first
-run's errors stand. So a test of a value in memory that is reached through a pointer is not known to go with another, and
-these valid programs are still reported: a test that calls a function again (`if (big(n)) p = &k; ... if (!big(n)) use(p);`), a flag that is an
-element of an array or of a `vector<bool>`, and `if (v.capacity() == before) use(p);` after a `push_back`.
+run's errors stand. A read through a pointer, or a call of a function that writes nothing, asked a second time of the same operands
+gives the same value again, so `if (big(n)) p = &k; ... if (!big(n)) use(p);` goes together, as do a flag in an array or a
+`vector<bool>`. What depends on memory is forgotten at whatever may write (a store that is not to a scalar local whose address is
+never taken, a call of a function that may write, a copy); a variable that holds the value keeps it. A function writes nothing
+(`PureReads`) where its whole body is loads, operations, stores to its own locals by name and calls of such functions, so one
+that reads `volatile`, copies an aggregate or has a handler does not count; nor does one without a body, except the read-only
+members of the standard sequences (`size`, `empty`, `capacity`, `data`, `front`, `back`, `[]`, `at`, all `const`)
+(`tests/borrowck/cases/paths_again_ok.cpp`, `paths_again_bad.cpp`). These valid programs are still reported:
+`if (v.capacity() == before) use(p);` after a `push_back`, and a test repeated after a write to unrelated memory.
 
 **Storage that is used again.** Placement new in the storage of a local whose object was destroyed (also `std::construct_at`, or another
 function that is given the address and is no other member of the class) gives the local an object again, whose destructor is due at the end of the scope.
