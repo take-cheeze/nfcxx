@@ -1490,11 +1490,13 @@ std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
 // - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
+// - g_global_val_pool: global variable name -> joined TyK when all SETGVs agree and root sets it unconditionally.
 // - g_unique_ret_fact: uniquely defined method name -> joined return TyK.
 // - g_class_ret_fact: (class_fact_id, method_name) -> joined return TyK.
 std::map<std::pair<int, std::string>, int> g_ivar_pool;
 std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
+std::map<std::string, int> g_global_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the

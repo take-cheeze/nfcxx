@@ -2534,6 +2534,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sd) c.line("))");
           break;
         }
+        // proc with no block (Ruby 3+: dispatches if self defines proc, else raises ArgumentError).
+        if (name == "proc" && in.op != mrb::OP_SSENDB && n == 0 && k == 0) {
+          const bool sd = self_dispatch_open(nil_block(c, "prcnil" + std::to_string(in.pc)), false);
+          c.line("(eval (call void &\"mrbbc_raise\" @\"" + symbol_data(sh, "ArgumentError") + "\" @\"" +
+                 symbol_data(sh, "tried to create Proc object without a block") + "\"))");
+          emit_unwind_check(c);
+          if (sd) c.line("))");
+          break;
+        }
         // the same three with a splat of names, or more than 14 (mrbbc_visibility_splat unpacks the Array)
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n == 15 && in.op != mrb::OP_SSENDB) {
           const bool sd = self_dispatch_open(nil_block(c, "visnil" + std::to_string(in.pc)), false);
