@@ -107,5 +107,42 @@ same_bytes -nostdlib -static -Wl,--oformat=binary n.o
 printf 'main\n' > keep.txt; echo 'int main(void) { return 0; }' > kept.c; gcc -c kept.c
 leaves "--retain-symbols-file" --emit-relocs --retain-symbols-file=keep.txt kept.o
 
+# ---- --separate-debug-file ----
+cat > d.c <<'EOF'
+#include <stdio.h>
+__attribute__((visibility("default"))) int counted = 41;
+int main(void) { printf("%d\n", ++counted); return 0; }
+EOF
+gcc -g -O0 -c d.c || bad "compile d.c"
+debug_sections() { readelf -SW "$1" | grep -c -E ' \.(z?debug_[a-z_]+|symtab|strtab) '; }
+for mode in -static -no-pie -pie -static-pie "-pie -Wl,--compress-debug-sections=zlib" "-pie -Wl,--export-dynamic"; do
+  rm -f new new.dbg
+  # shellcheck disable=SC2086
+  gcc "${nfld[@]}" $mode -o new d.o -Wl,--separate-debug-file,--no-detach || { bad "--separate-debug-file $mode: link"; continue; }
+  says "--separate-debug-file $mode: runs" "42" ./new
+  says "--separate-debug-file $mode: nothing of it in the program" "0" debug_sections new
+  says "--separate-debug-file $mode: the debug file has it" "yes" sh -c '[ "$(readelf -SW new.dbg | grep -c -E " \.(debug_info|debug_line|symtab) ")" = 3 ] && echo yes'
+  says "--separate-debug-file $mode: .gnu_debuglink's name and CRC" "ok" python3 -I -c '
+import re, subprocess, zlib
+dump = subprocess.run(["objcopy", "-O", "binary", "--only-section=.gnu_debuglink", "--set-section-flags", ".gnu_debuglink=alloc", "new", "link"], capture_output=True)
+data = open("link", "rb").read()
+name = data[:data.index(0)]
+print("ok" if name == b"new.dbg" and int.from_bytes(data[-4:], "little") == zlib.crc32(open("new.dbg", "rb").read()) else (name, data))'
+  says "--separate-debug-file $mode: the build ID is in both" "yes" sh -c '
+    a=$(readelf -n new | grep "Build ID"); [ -n "$a" ] && [ "$a" = "$(readelf -n new.dbg 2>/dev/null | grep "Build ID")" ] && echo yes'
+  says "--separate-debug-file $mode: readelf has nothing to say" "" sh -c 'readelf -aW new 2>&1 >/dev/null; readelf -aW new.dbg 2>&1 >/dev/null'
+  if command -v gdb > /dev/null; then
+    says "--separate-debug-file $mode: gdb reads it" "1" sh -c \
+      'gdb -batch -nx -iex "set auto-load off" -ex "info line main" -ex "break main" new 2>&1 | grep -c "Line [0-9]* of \"d.c\""'
+  fi
+done
+mkdir -p apart
+gcc "${nfld[@]}" -o new d.o -Wl,--build-id,--separate-debug-file=apart/other.debug || bad "--separate-debug-file=FILE: link"
+says "--separate-debug-file=FILE" "yes" sh -c '[ -f apart/other.debug ] && readelf -p .gnu_debuglink new | grep -q other.debug && echo yes'
+rm -f new.dbg; gcc "${nfld[@]}" -o new d.o -Wl,--separate-debug-file,--no-separate-debug-file || bad "--no-separate-debug-file: link"
+says "--no-separate-debug-file" "no" sh -c '[ -f new.dbg ] && echo yes || echo no'
+leaves "--separate-debug-file" --separate-debug-file --emit-relocs kept.o
+same_bytes -no-pie d.o -Wl,--separate-debug-file=same.dbg
+
 echo "nfld emit-relocs, -n, -N, binary: $pass passed, $fail failed"
 [ "$fail" = 0 ]

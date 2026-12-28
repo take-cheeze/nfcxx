@@ -234,6 +234,14 @@ encoding is per output section, so it needs no second layout. `--pack-dyn-relocs
 - `--oformat=binary`: what `objcopy -O binary` makes of the output, gaps zero, by load address. With a linker script that is
   what GNU ld writes; without one, GNU ld's image starts with other sections than nfld's.
 
+## Separate debug files
+
+`--separate-debug-file[=FILE]` (`scripts/nfld-debugfile.rb`; `OUTPUT.dbg` by default) splits the output after it is written, as mold
+lays it out: the program loses the debug sections and `.symtab`, and `.gnu_debuglink` names the debug file (its base name and its
+CRC), which gdb looks for beside the program. The debug file has all the sections, the program's as `NOBITS` but for the notes, so
+both have the build ID. It is not done with `-r`, `--oformat=binary` or `--emit-relocs`, and nothing runs in the background
+(`--detach` changes nothing).
+
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279

@@ -935,7 +935,7 @@ module Nfld
       # (they ask for nothing that nfld does otherwise: warnings about other things, statistics, how the process ends)
       when "-w", "-no-warnings", "-warn-once", "-no-warn-common", "-warn-textrel", "-warn-shared-textrel", "-sort-section",
            "-dc", "-dp", "-no-color-diagnostics", "-perf", "-stats", "-quick-exit", "-no-quick-exit", "-detach", "-no-detach",
-           "-no-separate-debug-file", "-no-fat-lto-objects", "-apply-dynamic-relocs", "-discard-none", "-no-error-rwx-segments"
+           "-no-fat-lto-objects", "-apply-dynamic-relocs", "-discard-none", "-no-error-rwx-segments"
         nil
       when "-no-icf" then o.icf = nil
       when "-start-lib" then o.inputs << [:lazy, true]
@@ -944,6 +944,8 @@ module Nfld
       when /\A-unique(=(.*))?\z/ then (o.unique ||= Names.new).add($2 || value.(a), nil)
       when "-reverse-sections" then o.reverse = true
       when /\A-shuffle-sections(=(.*))?\z/ then o.shuffle = $2.nil? ? rand(0x40000000) : Integer($2)
+      when /\A-separate-debug-file(=(.*))?\z/ then o.debug_file = $2.to_s
+      when "-no-separate-debug-file" then o.debug_file = nil
       # (zstd is not written: the sections stay as they are)
       when "-compress-debug-sections" then o.compress_debug = compression(value.(a))
       when /\A-compress-debug-sections=(.*)/ then o.compress_debug = compression($1)
@@ -4394,7 +4396,9 @@ module Nfld
     if options.machine != X86_64 && (options.emit_relocs || options.magic)
       raise Unsupported, "--emit-relocs, -n and -N: x86-64 only"
     end
+    check_debug_file(options)
     linker_for(options).link
+    split_debug(options)
     0
   rescue Unsupported => e
     $stderr.puts "nfld: #{e.message}"
@@ -4415,5 +4419,6 @@ require_relative "nfld-riscv"
 require_relative "nfld-deflate"
 require_relative "nfld-zstd-out"
 require_relative "nfld-emit"
+require_relative "nfld-debugfile"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__
