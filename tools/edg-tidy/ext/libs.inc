@@ -493,12 +493,21 @@ static void lib_default_element(a_dynamic_init_ptr d) {
 
 static a_boolean lib_outer_namespace_is_libc(a_source_correspondence *sc, a_boolean *in_class) {
   const char *outer = NULL;
-  for (a_scope_ptr p = sc->parent_scope; p != NULL;) {
+  *in_class = sc->is_class_member;
+  /* Out through classes and, for local entities, the function around them. */
+  for (int depth = 0; sc != NULL && depth < 64; ++depth) {
+    if (sc->enclosing_routine != NULL) {
+      sc = &sc->enclosing_routine->source_corresp;
+      continue;
+    }
+    a_scope_ptr p = sc->parent_scope;
+    if (p == NULL) break;
     if (p->kind == sck_namespace && p->variant.assoc_namespace != NULL) {
-      outer = tidy_name(&p->variant.assoc_namespace->source_corresp);
-      p = p->variant.assoc_namespace->source_corresp.parent_scope;
+      sc = &p->variant.assoc_namespace->source_corresp;
+      outer = tidy_name(sc);
+    } else if (p->kind == sck_class_struct_union && p->variant.assoc_type != NULL) {
+      sc = &p->variant.assoc_type->source_corresp;
     } else {
-      if (p->kind == sck_class_struct_union) *in_class = TRUE;
       break;
     }
   }
