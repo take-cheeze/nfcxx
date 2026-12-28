@@ -376,6 +376,12 @@ void transparent_functors(const TokenPass &pass) {
     /* a template argument, or a temporary: `std::plus<int>()` */
     const bool temporary = t[k].kind == EDG_TOK_LPAREN || t[k].kind == EDG_TOK_LBRACE;
     const bool base = i >= 3 && (t[i - 3].kind == EDG_TOK_COLON || t[i - 3].is_id("public"));
+    /* a variable that the default constructor builds is reported at its name */
+    if (angle == 0 && k + 1 < n && is_word(t[k]) && t[k + 1].kind == EDG_TOK_SEMI &&
+        (i < 3 || (!t[i - 3].is_id("typedef") && !t[i - 3].is_id("using")))) {
+      pass.report(t[k], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
+      continue;
+    }
     if (angle == 0 && (!temporary || base)) continue;
     pass.report(t[i - 2], "modernize-use-transparent-functors", "prefer transparent functors '" + t[i].text + "<>'");
   }

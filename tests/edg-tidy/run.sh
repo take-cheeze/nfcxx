@@ -772,7 +772,11 @@ assert_contains "modernize-replace-auto-ptr" "$out_w3t1" "[modernize-replace-aut
 assert_contains "modernize-replace-random-shuffle" "$out_w3t1" "[modernize-replace-random-shuffle]"
 assert_contains "modernize-type-traits" "$out_w3t1" "[modernize-type-traits]"
 assert_contains "readability-container-data-pointer" "$out_w3t1" "[readability-container-data-pointer]"
-assert_contains "readability-operators-representation" "$out_w3t1" "[readability-operators-representation]"
+# Like clang-tidy, nothing is reported until the options list some operators.
+assert_not_contains "operators-representation needs options" "$out_w3t1" "[readability-operators-representation]"
+assert_contains "readability-operators-representation" \
+  "$("$BIN" --fast --config="{Checks: '-*,readability-operators-representation', CheckOptions: {readability-operators-representation.BinaryOperators: '&&'}}" "$TMP/wave3_t1.cpp")" \
+  "[readability-operators-representation]"
 assert_contains "readability-redundant-string-init" "$out_w3t1" "[readability-redundant-string-init]"
 assert_contains "readability-use-std-min-max" "$out_w3t1" "[readability-use-std-min-max]"
 assert_contains "performance-faster-string-find" "$out_w3t1" "[performance-faster-string-find]"
@@ -909,7 +913,7 @@ void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
   a.reset(b.release());
   bool rc = static_cast<bool>(true);
   auto ptr = &x;
-  (*fp)();
+  (**fp)(); /* one `*` on a pointer is not redundant to clang-tidy */
   bool has = st.find(1) != st.end();
   bool ib = 1;
   if (x > 0) { if (x > 0) { ++x; } }
