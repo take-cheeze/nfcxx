@@ -6,7 +6,7 @@ mkdir -p "$TMP/rem"
 # rem_case LABEL FILE CONFIG STD: the warnings must equal those on stdin.
 rem_case() {
   local label="$1" file="$2" cfg="$3" std="$4" got want
-  got=$("$BIN" "--config-file=$cfg" "$file" -- "-std=$std" 2>&1 | grep -E '(warning|error):' |
+  got=$("$BIN" "--config-file=$cfg" "$file" -- "-std=$std" "-I$TMP/rem" 2>&1 | grep -E '(warning|error):' |
     sed 's|^[^:]*/||' | LC_ALL=C sort || true)
   want=$(LC_ALL=C sort)
   assert_eq "$label" "$got" "$want"
@@ -221,4 +221,165 @@ p.cc:1:5: warning: invalid case style for global variable 'Int' [readability-ide
 p.cc:1:64: warning: invalid case style for global variable 'k_bad_one' [readability-identifier-naming]
 p.cc:1:83: warning: invalid case style for global variable '__reserved_x' [readability-identifier-naming]
 p.cc:2:9: warning: invalid case style for macro definition 'lower_mac' [readability-identifier-naming]
+REM_EOF
+
+# the other checks
+cat > "$TMP/rem/cf_c" <<'REM_EOF'
+Checks: '-*,misc-confusable-identifiers'
+REM_EOF
+cat > "$TMP/rem/c.cc" <<'REM_EOF'
+int l1; int ll; int I0; int lO; int rn_x; int m_x;
+int foo; int fоo;
+void f(int rn, int m) { int O0 = 0; int OO = 1; }
+struct S { int l; int I; void g() { int Il = 0; int ll = 1; } };
+namespace N1 { int ab1; }
+namespace N2 { int abl; }
+int abl2; int ab12;
+REM_EOF
+rem_case "confusable identifiers" "$TMP/rem/c.cc" "$TMP/rem/cf_c" c++17 <<'REM_EOF'
+c.cc:1:13: warning: 'll' is confusable with 'l1' [misc-confusable-identifiers]
+c.cc:1:29: warning: 'lO' is confusable with 'I0' [misc-confusable-identifiers]
+c.cc:1:47: warning: 'm_x' is confusable with 'rn_x' [misc-confusable-identifiers]
+c.cc:2:14: warning: 'fоo' is confusable with 'foo' [misc-confusable-identifiers]
+c.cc:3:20: warning: 'm' is confusable with 'rn' [misc-confusable-identifiers]
+c.cc:3:41: warning: 'OO' is confusable with 'O0' [misc-confusable-identifiers]
+c.cc:4:23: warning: 'I' is confusable with 'l' [misc-confusable-identifiers]
+c.cc:4:41: warning: 'Il' is confusable with 'l1' [misc-confusable-identifiers]
+c.cc:4:41: warning: 'Il' is confusable with 'll' [misc-confusable-identifiers]
+c.cc:4:53: warning: 'll' is confusable with 'Il' [misc-confusable-identifiers]
+c.cc:7:15: warning: 'ab12' is confusable with 'abl2' [misc-confusable-identifiers]
+REM_EOF
+cat > "$TMP/rem/cf_o" <<'REM_EOF'
+Checks: '-*,bugprone-default-operator-new-on-overaligned-type'
+REM_EOF
+cat > "$TMP/rem/o.cc" <<'REM_EOF'
+struct alignas(128) V { int x; };
+struct alignas(128) W { void *operator new(decltype(sizeof 0)); void *operator new[](decltype(sizeof 0)); int x; };
+void f() { new V; new V[4]; new W; new W[2]; V v; new int; }
+REM_EOF
+rem_case "over-aligned new" "$TMP/rem/o.cc" "$TMP/rem/cf_o" c++14 <<'REM_EOF'
+o.cc:3:12: warning: allocation function returns a pointer with alignment 16 but the over-aligned type being allocated requires alignment 128 [bugprone-default-operator-new-on-overaligned-type]
+o.cc:3:19: warning: allocation function returns a pointer with alignment 16 but the over-aligned type being allocated requires alignment 128 [bugprone-default-operator-new-on-overaligned-type]
+REM_EOF
+cat > "$TMP/rem/cf_o2" <<'REM_EOF'
+Checks: '-*,cert-mem57-cpp'
+REM_EOF
+rem_case "over-aligned new, alias" "$TMP/rem/o.cc" "$TMP/rem/cf_o2" c++11 <<'REM_EOF'
+o.cc:3:12: warning: allocation function returns a pointer with alignment 16 but the over-aligned type being allocated requires alignment 128 [cert-mem57-cpp]
+o.cc:3:19: warning: allocation function returns a pointer with alignment 16 but the over-aligned type being allocated requires alignment 128 [cert-mem57-cpp]
+REM_EOF
+rem_case "over-aligned new in C++17" "$TMP/rem/o.cc" "$TMP/rem/cf_o" c++17 <<'REM_EOF'
+REM_EOF
+cat > "$TMP/rem/cf_r" <<'REM_EOF'
+Checks: '-*,bugprone-raw-memory-call-on-non-trivial-type'
+REM_EOF
+cat > "$TMP/rem/r2.cc" <<'REM_EOF'
+extern "C" { void *memcpy(void*,const void*,decltype(sizeof 0)); int memcmp(const void*,const void*,decltype(sizeof 0)); void *memset(void*,int,decltype(sizeof 0)); }
+struct A { int a; private: int b; public: A(); };
+struct B : A { int c; };
+struct C { virtual ~C(); };
+struct D { int x; D(const D&) = default; D(); };
+struct E { int x = 0; };
+struct F { F() = default; int &r; };
+struct G { G &operator=(const G&); };
+union U { int a; float f; };
+struct H { H(H&&); H(); };
+void h() {
+  A a, a2; B b, b2; C c, c2; D d, d2; E e, e2; G g, g2; U u; H hh, hh2;
+  memcmp(&a, &a2, sizeof(a));
+  memcmp(&b, &b2, sizeof(b));
+  memcmp(&c, &c2, sizeof(c));
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  memset(&c, 0, sizeof(c));
+  memset(&e, 0, sizeof(e));
+  memcpy(&g, &g2, sizeof(g));
+  memcpy(&hh, &hh2, sizeof(hh));
+  memcpy(&e, &e2, sizeof(e));
+  memset(&u, 0, sizeof(u));
+}
+REM_EOF
+rem_case "raw memory: copy and move" "$TMP/rem/r2.cc" "$TMP/rem/cf_r" c++17 <<'REM_EOF'
+r2.cc:16:3: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r2.cc:17:3: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r2.cc:18:3: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r2.cc:19:3: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r2.cc:20:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+REM_EOF
+cat > "$TMP/rem/r3.cc" <<'REM_EOF'
+extern "C" { void *memcpy(void*,const void*,decltype(sizeof 0)); void *memset(void*,int,decltype(sizeof 0)); void *memmove(void*,const void*,decltype(sizeof 0)); }
+struct Dt { ~Dt(); int a; };
+struct Vf { virtual void f(); };
+struct NT { NT(const NT&); NT(); };
+struct Mem { NT n; };
+struct Der : NT {};
+struct Cp { Cp(const Cp&); Cp(); };
+struct As { As &operator=(const As&); };
+struct MemAs { As a; };
+struct MoveAs { MoveAs &operator=(MoveAs&&); };
+struct DelC { DelC(const DelC&) = delete; DelC(); };
+struct VB : virtual Dt {};
+struct MemDt { Dt d; };
+struct Ref { int &r; };
+struct CM { const int c = 1; };
+void h(Dt &dt, Vf &v, Mem &m, Der &de, Cp &cp, MemAs &ma, MoveAs &mv, DelC &dc, VB &vb, MemDt &md, Ref &rf) {
+  memcpy(&dt, &dt, sizeof(dt));
+  memcpy(&v, &v, sizeof(v));
+  memcpy(&m, &m, sizeof(m));
+  memcpy(&de, &de, sizeof(de));
+  memcpy(&cp, &cp, sizeof(cp));
+  memcpy(&ma, &ma, sizeof(ma));
+  memcpy(&mv, &mv, sizeof(mv));
+  memcpy(&dc, &dc, sizeof(dc));
+  memcpy(&vb, &vb, sizeof(vb));
+  memcpy(&md, &md, sizeof(md));
+  Dt d1; memset(&d1, 0, sizeof(d1)); Vf v1; memset(&v1, 0, sizeof(v1)); Mem m1; memset(&m1, 0, sizeof(m1)); VB vb1; memset(&vb1, 0, sizeof(vb1)); MemDt md1; memset(&md1, 0, sizeof(md1));
+}
+REM_EOF
+rem_case "raw memory: references" "$TMP/rem/r3.cc" "$TMP/rem/cf_r" c++17 <<'REM_EOF'
+r3.cc:18:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:19:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:20:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:21:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:22:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:25:3: warning: calling 'memcpy' on a non-trivially copyable class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:27:117: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:27:45: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+r3.cc:27:81: warning: calling 'memset' on a non-trivially default constructible class is undefined [bugprone-raw-memory-call-on-non-trivial-type]
+REM_EOF
+cat > "$TMP/rem/cf_v" <<'REM_EOF'
+Checks: '-*,portability-template-virtual-member-function'
+REM_EOF
+cat > "$TMP/rem/v.cc" <<'REM_EOF'
+template <class T> struct A { virtual void foo() {} static void s() {} };
+void f() { A<int>::s(); }
+template <class T> struct B { virtual void a() {} virtual void b() = 0; virtual ~B() {} void c() {} };
+int g = sizeof(B<int>);
+template <class T> struct C { virtual void x(); };
+int h = sizeof(C<int>);
+REM_EOF
+rem_case "template virtual member function" "$TMP/rem/v.cc" "$TMP/rem/cf_v" c++17 <<'REM_EOF'
+v.cc:1:44: warning: unspecified virtual member function instantiation; the virtual member function is not instantiated but it might be with a different compiler [portability-template-virtual-member-function]
+v.cc:3:44: warning: unspecified virtual member function instantiation; the virtual member function is not instantiated but it might be with a different compiler [portability-template-virtual-member-function]
+v.cc:3:81: warning: unspecified virtual member function instantiation; the virtual member function is not instantiated but it might be with a different compiler [portability-template-virtual-member-function]
+v.cc:5:44: warning: unspecified virtual member function instantiation; the virtual member function is not instantiated but it might be with a different compiler [portability-template-virtual-member-function]
+REM_EOF
+: > "$TMP/rem/my.h"
+cat > "$TMP/rem/cf_s" <<'REM_EOF'
+Checks: '-*,portability-restrict-system-includes'
+CheckOptions:
+  portability-restrict-system-includes.Includes: '-*,stdio.h'
+REM_EOF
+cat > "$TMP/rem/s.cc" <<'REM_EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include "my.h"
+#  include <math.h>
+#include <my.h>
+#include <vector>
+REM_EOF
+rem_case "restrict system includes" "$TMP/rem/s.cc" "$TMP/rem/cf_s" c++17 <<'REM_EOF'
+s.cc:2:1: warning: system include stdlib.h not allowed [portability-restrict-system-includes]
+s.cc:4:1: warning: system include math.h not allowed [portability-restrict-system-includes]
+s.cc:6:1: warning: system include vector not allowed [portability-restrict-system-includes]
 REM_EOF

@@ -533,19 +533,101 @@ void naming_macros(const TokenPass &pass) {
   }
 }
 
+/* Does `name` pass the comma-separated globs of `list`? The last match wins. */
+bool glob_allows(const std::string &list, const std::string &name) {
+  CheckFilter f;
+  f.add_rules(list);
+  return f.is_enabled(name, false);
+}
+
+bool restrict_include_post(const SourceBuffer &buf, const char *entity, Diagnostic &d) {
+  const std::string name = entity != nullptr ? entity : "";
+  if (name.empty() || glob_allows(option_string(d.check, "Includes", "*"), name)) return false;
+  const std::string &t = blanked(buf);
+  for (size_t i = 0; i < buf.text.size();) {
+    size_t end = buf.text.find('\n', i);
+    if (end == std::string::npos) end = buf.text.size();
+    size_t p = i;
+    while (p < end && (t[p] == ' ' || t[p] == '\t')) ++p;
+    if (p < end && t[p] == '#') {
+      const std::string line = buf.text.substr(p + 1, end - p - 1);
+      const size_t w = line.find_first_not_of(" \t");
+      if (w != std::string::npos && line.compare(w, 7, "include") == 0 &&
+          (line.find('<' + name + '>') != std::string::npos ||
+           line.find('"' + name + '"') != std::string::npos)) {
+        place(buf, p, d);
+        d.message = "system include " + name + " not allowed";
+        return true;
+      }
+    }
+    i = end + 1;
+  }
+  return false;
+}
+
+/* Is the third argument of the call at `at` a lone `sizeof`? */
+bool sizeof_size(const std::string &t, size_t at) {
+  size_t i = t.find('(', at);
+  if (i == std::string::npos) return false;
+  int depth = 0, commas = 0;
+  size_t third = std::string::npos;
+  for (; i < t.size(); ++i) {
+    if (t[i] == '(' || t[i] == '[' || t[i] == '{') ++depth;
+    if (t[i] == ')' || t[i] == ']' || t[i] == '}') --depth;
+    if (depth == 0) break;
+    if (depth == 1 && t[i] == ',' && ++commas == 2) third = i + 1;
+  }
+  if (third == std::string::npos) return false;
+  std::string a = t.substr(third, i - third);
+  const auto trim = [](std::string &s) {
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    size_t b = 0;
+    while (b < s.size() && isspace((unsigned char)s[b])) ++b;
+    s.erase(0, b);
+  };
+  trim(a);
+  while (a.size() > 1 && a.front() == '(' && a.back() == ')') {
+    a = a.substr(1, a.size() - 2);
+    trim(a);
+  }
+  if (a.compare(0, 6, "sizeof") != 0 || (a.size() > 6 && ident(a[6]))) return false;
+  std::string rest = a.substr(6);
+  trim(rest);
+  if (rest.empty()) return false;
+  if (rest[0] != '(') return rest.find_first_of("+*/-<> ") == std::string::npos;
+  int p = 0;
+  for (size_t k = 0; k < rest.size(); ++k) {
+    if (rest[k] == '(') ++p;
+    if (rest[k] == ')' && --p == 0) return k + 1 == rest.size();
+  }
+  return false;
+}
+
 void tokens(const TokenPass &pass) {
   if (pass.filter.is_enabled(kNaming)) naming_macros(pass);
 }
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (d.check == kNaming) return naming_post(buf, at, entity, d);
+  if (d.check == "portability-restrict-system-includes") return restrict_include_post(buf, entity, d);
+  if (d.check == "bugprone-raw-memory-call-on-non-trivial-type") return sizeof_size(blanked(buf), at);
   return true;
 }
 
+#define REM_SEM(n) {n, 2, false, nullptr}
 static RegisterExtension reg({{{"readability-identifier-naming", 1, false, nullptr},
-                               {"readability-identifier-naming", 2, false, nullptr}},
-                              {"readability-identifier-naming"},
-                              {},
+                               REM_SEM("readability-identifier-naming"),
+                               REM_SEM("bugprone-default-operator-new-on-overaligned-type"),
+                               {"cert-mem57-cpp", 2, false, "bugprone-default-operator-new-on-overaligned-type"},
+                               REM_SEM("bugprone-raw-memory-call-on-non-trivial-type"),
+                               REM_SEM("portability-restrict-system-includes"),
+                               REM_SEM("portability-template-virtual-member-function"),
+                               REM_SEM("misc-confusable-identifiers")},
+                              {"readability-identifier-naming", "portability-restrict-system-includes",
+                               "bugprone-default-operator-new-on-overaligned-type", "cert-mem57-cpp",
+                               "bugprone-raw-memory-call-on-non-trivial-type",
+                               "portability-template-virtual-member-function", "misc-confusable-identifiers"},
+                              {"cert-mem57-cpp"},
                               tokens,
                               post});
 
