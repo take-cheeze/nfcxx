@@ -1,12 +1,10 @@
 class SConstTarget
 end
 
-module SConstHost
-  class << SConstTarget
-    VALUE = 42
-    def get_val
-      VALUE
-    end
+class << SConstTarget
+  VALUE = 42
+  def get_val
+    VALUE
   end
 end
 
