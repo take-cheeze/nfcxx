@@ -4610,9 +4610,15 @@ locals hold, and the outcome of earlier tests of the same values. An arm (or a `
 error that both runs find is reported. What is known of a local ends at each write of it, and, once its address was given away (other
 than to a callee that only reads it and gives no pointer back), at each call and each store through a pointer. Where a statement would get more
 than 24 copies (4 on a second try), a function has over 20,000 statements or the graph 60,000, or the second run is refused, the first
-run's errors stand. So a test of a value in memory that is reached through a pointer is not known to go with another, and
-these valid programs are still reported: a test that calls a function again (`if (big(n)) p = &k; ... if (!big(n)) use(p);`), a flag that is an
-element of an array or of a `vector<bool>`, and `if (v.capacity() == before) use(p);` after a `push_back`.
+run's errors stand. A read through a pointer, or a call of a function that writes nothing, asked a second time of the same operands
+gives the same value again, so `if (big(n)) p = &k; ... if (!big(n)) use(p);` goes together, as do a flag in an array or a
+`vector<bool>`. What depends on memory is forgotten at whatever may write (a store that is not to a scalar local whose address is
+never taken, a call of a function that may write, a copy); a variable that holds the value keeps it. A function writes nothing
+(`PureReads`) where its whole body is loads, operations, stores to its own locals by name and calls of such functions, so one
+that reads `volatile`, copies an aggregate or has a handler does not count; nor does one without a body, except the read-only
+members of the standard sequences (`size`, `empty`, `capacity`, `data`, `front`, `back`, `[]`, `at`, all `const`)
+(`tests/borrowck/cases/paths_again_ok.cpp`, `paths_again_bad.cpp`). These valid programs are still reported:
+`if (v.capacity() == before) use(p);` after a `push_back`, and a test repeated after a write to unrelated memory.
 
 **Storage that is used again.** Placement new in the storage of a local whose object was destroyed (also `std::construct_at`, or another
 function that is given the address and is no other member of the class) gives the local an object again, whose destructor is due at the end of the scope.
@@ -4622,8 +4628,12 @@ References to the storage are good for the new object. Pointers to what the old 
 their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
 that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
 found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
-were found before, when every such pointer counted as dead: a vector moved into an `optional` that dies first, or into an element of
-a `vector<vector<int>>` that grows. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+were found before, when every such pointer counted as dead. Two owners are followed (`tests/borrowck/cases/moved_held_bad.cpp`,
+`moved_held_ok.cpp`): a `std::optional` of a container, which holds the one object its constructor, `emplace` or assignment was
+given (`TakesBuffer.holder?`; `reset()`, `emplace` and `= std::nullopt` end the elements' pointers), and a local vector of
+containers that a container is pushed into (`NEST_PUSH`), whose `clear()` and end release them while growth does not. The
+latter only where the function does nothing with the outer vector that hands out an element (`NEST_USES`), so that none was
+moved out again. Elsewhere, as for a callee's move or an element of a container of containers that is used, the new owner is not known. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
 
 ### What a vector's elements point to
 

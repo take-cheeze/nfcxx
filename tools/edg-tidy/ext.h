@@ -52,6 +52,15 @@ struct TokenPass {
   }
 };
 
+/* What a `#define` of the primary file expands to, as far as the token passes
+   care: a use of the name stands for these at the use. */
+struct MacroShape {
+  bool do_loop = false;
+  bool loop = false; /* any loop, do included */
+  int negated = -1;  /* the parameter the body writes as `!(x)` */
+};
+std::unordered_map<std::string, MacroShape> macro_shapes(const std::string &text);
+
 /* Sees each semantic diagnostic before it is kept; `at` is its byte offset.
    May move or reword `d`; returns false to drop it. */
 using PostFilter = bool (*)(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d);

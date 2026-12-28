@@ -628,6 +628,13 @@ struct SFn {
       return {res(IADD, {t64(), frame_base(), spv->c_u64(off)}), ty_ptr()};
     }
     if (x.is_sym('@')) {
+      if (mod->has_wgs) {
+        auto it = mod->wgs.find({name, "@" + x.text});
+        if (it != mod->wgs.end()) {
+          uint32_t lu = res(IADD, {t64(), local_base(), to_u64(push_load(P_LOCAL_USER), U32)});
+          return {res(IADD, {t64(), lu, spv->c_u64(1024 + it->second)}), ty_ptr()};
+        }
+      }
       int64_t off = mod->irmod->static_offset(x.text);
       return {res(IADD, {t64(), push_load(P_STATICS), spv->c_u64(off)}), ty_ptr()};
     }
@@ -909,15 +916,35 @@ struct SFn {
     ins({62, p, v, 2, align});
   }
 
-  void not_routed() {
-    if (wgs_mode) throw Refused("an atomic on memory in " + name + ", which may be a work-group static (not routed)");
+  // calls f with the 32-bit word pointer of the address for an atomic. A work-group-static clone branches on where the
+  // address lies, as its loads and stores do, and joins the results (of type result; 0: none) with a phi.
+  template <class F> uint32_t atomic_route(uint32_t addr, uint32_t result, F f) {
+    if (!wgs_mode) return f(res(120, {spv->t_ptr(psb_sc(), t32()), addr}));
+    no_wgs_var();
+    auto [rel, inside] = wgs_range(addr);
+    uint32_t b_in = new_label(), b_out = new_label(), merge = new_label();
+    ins({247, merge, 0});
+    cond_branch(inside, b_in, b_out);
+    label(b_in);
+    uint32_t vin = f(wgs_word(rel));
+    branch(merge);
+    label(b_out);
+    uint32_t vout = f(res(120, {spv->t_ptr(psb_sc(), t32()), addr}));
+    branch(merge);
+    label(merge);
+    return result ? res(245, {result, vin, b_in, vout, b_out}) : 0;
   }
 
   // the compare-and-swap loop of a float atomic
   void float_atomic(uint32_t p_addr, uint32_t v, int op) {
-    not_routed();
+    atomic_route(p_addr, 0, [&](uint32_t wp) {
+      float_atomic_on(wp, v, op);
+      return 0u;
+    });
+  }
+
+  void float_atomic_on(uint32_t wp, uint32_t v, int op) {
     uint32_t expected = var_decl(t32());
-    uint32_t wp = res(120, {spv->t_ptr(psb_sc(), t32()), p_addr});
     ins({62, expected, res(61, {t32(), wp, 2, 4})});
     uint32_t hdr = new_label(), bodyl = new_label(), cont = new_label(), merge = new_label(), after = new_label(),
              t1 = new_label();
@@ -1327,14 +1354,19 @@ struct SFn {
       return Opnd{res(169, {sty(a.ty), lt, neg, a.id}), a.ty};
     }
     if (nm == "__nfcxx_sycl_atomic_load") {
-      uint32_t p = atomic_ptr(*args.at(0));
-      return Opnd{res(227, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED)}), U32};
+      uint32_t a = operand(*args.at(0)).id;
+      return Opnd{atomic_route(a, t32(), [&](uint32_t p) {
+                    return res(227, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED)});
+                  }),
+                  U32};
     }
     if (nm == "__nfcxx_sycl_atomic_cas") {
-      uint32_t p = atomic_ptr(*args.at(0));
+      uint32_t a = operand(*args.at(0)).id;
       uint32_t e = u32_of(operand(*args.at(1)).id, U32);
       uint32_t d = u32_of(operand(*args.at(2)).id, U32);
-      return Opnd{res(230, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED), spv->c_u32(SEM_RELAXED), d, e}),
+      return Opnd{atomic_route(a, t32(), [&](uint32_t p) {
+                    return res(230, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED), spv->c_u32(SEM_RELAXED), d, e});
+                  }),
                   U32};
     }
     if (nm == "__nfcxx_sycl_atomic_fadd" || nm == "__nfcxx_sycl_atomic_fmin" || nm == "__nfcxx_sycl_atomic_fmax") {
@@ -1348,9 +1380,12 @@ struct SFn {
                                                                  {"or", 241},  {"xor", 242}, {"xchg", 229}};
     if (starts("__nfcxx_sycl_atomic_") && atomic_codes.count(nm.substr(20))) {
       uint32_t code_ = atomic_codes.at(nm.substr(20));
-      uint32_t p = atomic_ptr(*args.at(0));
+      uint32_t a = operand(*args.at(0)).id;
       uint32_t v = u32_of(operand(*args.at(1)).id, U32);
-      return Opnd{res(code_, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED), v}), U32};
+      return Opnd{atomic_route(a, t32(), [&](uint32_t p) {
+                    return res(code_, {t32(), p, spv->c_u32(SCOPE_DEVICE), spv->c_u32(SEM_RELAXED), v});
+                  }),
+                  U32};
     }
     if (nm == "__nfcxx_sycl_h2f" || nm == "__nfcxx_sycl_f2h") {
       // binary16 bits (the low half of a 32-bit word) to float and back, in the hardware: the OpenCL module converts a half
@@ -1491,12 +1526,6 @@ struct SFn {
     }
     uint32_t c = operand(*args.at(2)).id;
     return res(IADD, {t32(), dot, c});
-  }
-
-  uint32_t atomic_ptr(const Node &x) {
-    not_routed();
-    uint32_t a = operand(x).id;
-    return res(120, {spv->t_ptr(psb_sc(), t32()), a});
   }
 
   uint32_t copysign_bits(uint32_t x, uint32_t y, const Ty &fty) {
@@ -2111,7 +2140,7 @@ Emitted emit_module(const std::string &src, bool kernel_cl, bool no_div_trap, bo
     }
     return outv;
   };
-  if (kernel_cl) {
+  {
     // the layout runs before the functions' setup folds constexpr function-pointer slots into direct calls, so its reach
     // follows every address of a function, not only the calls
     std::unordered_map<std::string, std::vector<std::string>> ref_edges;
@@ -2134,8 +2163,39 @@ Emitted emit_module(const std::string &src, bool kernel_cl, bool no_div_trap, bo
     }
     std::unordered_map<std::string, int64_t> ends;
     int64_t total = 0;
+    // a thread_local global is one object per work-group (see the Ruby's wgs_layout): ahead of the slots
+    std::unordered_map<std::string, int64_t> threads;
+    for (auto &fname : mod.defs.keys) {
+      bool reached = false;  // only what a kernel reaches
+      for (auto &g : groups) reached = reached || g.count(fname);
+      if (!reached) continue;
+      std::vector<std::string> refs;
+      collect_global_refs(**mod.defs.get(fname), refs);
+      for (auto &gname : refs) {
+        Node **g = mod.globals.get(gname);
+        if (!g) continue;
+        const std::vector<Node> &f = (*g)->items;
+        bool thread = false, zero = true;
+        for (size_t k = 5; k < f.size(); k++) {
+          if (head_is(f[k], "thread")) thread = true;
+          if (head_is(f[k], "init"))
+            for (size_t j = 1; j < f[k].items.size(); j++)
+              if (!head_is(f[k].items[j], "zero")) zero = false;
+        }
+        if (!thread) continue;
+        if (!threads.count(gname)) {
+          if (!zero) throw Refused("thread_local @\"" + gname + "\" has an initializer");
+          int64_t align = std::max<int64_t>(as_int(f.at(4)), 16);
+          total = (total + align - 1) / align * align;
+          threads[gname] = total;
+          total += as_int(f.at(3));
+        }
+        smod.wgs[{fname, "@" + gname}] = threads[gname];
+      }
+    }
+    const int64_t base = total;
     for (auto &fname : slots.keys) {
-      int64_t off = 0;
+      int64_t off = base;
       for (auto &g : groups) {
         if (!g.count(fname)) continue;
         for (auto &n : g) {
@@ -2239,6 +2299,7 @@ Emitted emit_module(const std::string &src, bool kernel_cl, bool no_div_trap, bo
   std::vector<uint32_t> iface = kernel_cl ? std::vector<uint32_t>{smod.gid, smod.lid, smod.wid}
                                           : std::vector<uint32_t>{smod.gid, smod.lid, smod.wid, smod.sp, smod.dead, smod.push};
   if (smod.sg_size_var) iface.push_back(smod.sg_size_var);
+  if (smod.wgs_var && !kernel_cl) iface.push_back(smod.wgs_var);   // SPIR-V 1.4+ lists every global an entry point uses
   for (size_t k = 0; k < entries.size(); k++) {
     const std::string &e = entries[k];
     SFn *f = smod.fns_wgs.count(e) ? smod.fns_wgs[e] : fns[e];

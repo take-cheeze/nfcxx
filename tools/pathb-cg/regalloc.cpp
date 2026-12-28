@@ -917,7 +917,7 @@ struct Alloc_ {
       }
       if (any) continue;
       // a cycle: the first one's source aside
-      if (mc.word == 4 || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
+      if ((mc.word == 4 && mc.arch != R64) || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
         Loc d = m[0].d, s = m[0].s;
         MIns i;
         i.op = MXchg;
@@ -965,7 +965,7 @@ struct Alloc_ {
       out->push_back(i);
       return;
     }
-    if (mc.word == 4) {   // (without a register: the emitter's push and pop)
+    if (mc.word == 4 && mc.arch != R64) {   // (without a register: the emitter's push and pop)
       MIns i;
       if (x.s.k == Loc::C) i = made[x.s.n];
       else i.op = MMov, i.a = -(x.s.n + 1);

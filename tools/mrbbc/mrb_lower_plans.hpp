@@ -2637,6 +2637,7 @@ struct VerFacts {
 // that ENTER's next instruction is then reached from it alone.
 int flow_ivar(int id, const std::string &iv);
 int flow_result(const Shared &sh, int recv, const std::string &name);
+bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
 // ARRAY_ELEMS: whether a send of name to an Array itself (a literal's) runs the builtin and nothing of the program's
@@ -3015,7 +3016,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           (in.op == mrb::OP_SEND0 || (in.args.size() > 2 && (in.args.at(2) & 0xff) == 0)) &&
           captured.count(insns[i - 1].args.at(1)) == 0 && g_cf_answer.count(sname) != 0)
         f[insns[i - 1].args.at(1)] = g_cf_answer.at(sname);
-      if (!has_blk && !sname.empty()) {
+      // (METHOD_MISSING: a receiver that answers no method of the name may give anything, whatever the one method of it returns)
+      if (!has_blk && !sname.empty() && (g_flow_sh == nullptr || g_flow_sh->defined.count("method_missing") == 0 ||
+                                         (g_flow.on && !flow_mm_reach(*g_flow_sh, recv_k, sname)))) {
         if (ty_is_inst(recv_k)) {
           const int cid = (recv_k - kTyObj) / 2;
           const auto cr = g_class_ret_fact.find({cid, sname});

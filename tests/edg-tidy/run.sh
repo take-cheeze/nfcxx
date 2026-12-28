@@ -588,7 +588,11 @@ EOF
 out_w2t1="$("$BIN" --fast "$TMP/wave2_t1.cpp")"
 assert_contains "modernize-concat-nested-namespaces" "$out_w2t1" "[modernize-concat-nested-namespaces]"
 assert_contains "readability-avoid-const-params-in-decls" "$out_w2t1" "[readability-avoid-const-params-in-decls]"
-assert_contains "cppcoreguidelines-pro-type-vararg" "$out_w2t1" "[cppcoreguidelines-pro-type-vararg]"
+# clang-tidy reports calls of a variadic function, not its declaration.
+printf 'void vararg_fn(int a, ...);\nvoid call_va() { vararg_fn(1, 2); }\n' > "$TMP/wave2_va.cpp"
+assert_contains "cppcoreguidelines-pro-type-vararg" \
+  "$("$BIN" --checks='-*,cppcoreguidelines-pro-type-vararg' "$TMP/wave2_va.cpp" -- -std=c++17)" \
+  "[cppcoreguidelines-pro-type-vararg]"
 assert_contains "readability-redundant-inline-specifier" "$out_w2t1" "[readability-redundant-inline-specifier]"
 assert_contains "readability-isolate-declaration" "$out_w2t1" "[readability-isolate-declaration]"
 assert_contains "readability-magic-numbers" "$out_w2t1" "[readability-magic-numbers]"

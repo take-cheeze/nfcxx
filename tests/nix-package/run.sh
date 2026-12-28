@@ -15,7 +15,7 @@ ruby scripts/nix-pins.rb --check || fail=1
 [ "${1:-}" != --pins ] || exit $fail
 if [ -n "${NIX:-}" ]; then N=$NIX; export NIX_CONFIG="${NIX_CONFIG:-}"$'\n''extra-experimental-features = nix-command flakes'
 else ./nfcxx nix --version > /dev/null || exit 1; N=$root/build/nfcnix; fi
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT   # (a store's files are read-only)
 if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) ]; }"
 else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.\${builtins.currentSystem}"; fi
 cat > "$tmp/t.nix" <<NIX
@@ -31,6 +31,10 @@ NIX
 build() { "$N" build --impure -f "$tmp/t.nix" "$@" 2>&1; }
 
 out=$(build nfcxx -o "$tmp/nfcxx") && ok "the package" || { bad "the package" "$out"; exit 1; }
+# the package's own "nfcxx nix", which finds its Ruby parts while another store hides the one that it is in
+mkdir "$tmp/flake" && echo '{ outputs = { self }: { x = "flake ok"; }; }' > "$tmp/flake/flake.nix"
+out=$("$N" shell --impure -f "$tmp/t.nix" nfcxx -c env NFCXX_NIX_STORE="$tmp/inner" nfcxx nix eval --raw "path:$tmp/flake#x" 2> "$tmp/err")
+[ "$out" = "flake ok" ] && ok "the package's nfcxx nix" || bad "the package's nfcxx nix" "$out"$'\n'"$(cat "$tmp/err")"
 out=$(build prog -o "$tmp/prog") && ok "a program" || bad "a program" "$out"
 out=$("$N" shell --impure -f "$tmp/t.nix" prog -c x 2> "$tmp/err")
 [ "$out" = $'n.cpp 3\n1 Jan  1 1980' ] && ok "its output" || bad "its output" "$out"$'\n'"$(cat "$tmp/err")"

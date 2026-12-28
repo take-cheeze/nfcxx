@@ -162,10 +162,11 @@ still takes them as keywords. `tests/bc2cpp/mrbbc_native_kwargs.rb` checks both.
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 
-Not supported yet, and refused or raised as NotImplementedError: the `:` specifier of `mrb_get_args`, floats, methods of
-core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
-reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
-variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
+Not supported yet, and refused or raised as NotImplementedError: methods of core classes other than Object (some work via
+`mrb_define_method`), and `Proc` objects made in C. The native methods are not reached by the dynamic `send` of a name the
+program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named `__nfcx_data`.
+`mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks any `malloc`'d
+String copy made for `z` on the native call frame so it is freed when the call returns or raises.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
@@ -1608,9 +1609,14 @@ does not hide a kind. A send to a proved class then takes the method or the vari
 It is right only while the program's own code is all that calls its methods and stores its variables, so:
 
 - a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
-- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
-  a `method_missing` or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...)
+  or loads code has no type flow at all. Loading code is Kernel's `load`, and, without `--closed-requires`,
   `require`, `require_relative` and `autoload`, which may name a file the program lacks;
+- a `method_missing` that an instance method of a class or module declares (`METHOD_MISSING`) costs only what may reach it: a
+  send whose receiver may be an instance of a class that has one and no public method of the name on its ancestors gives
+  anything, takes its arguments' Arrays out of the flow and may keep its block; `method_missing`'s parameters have no kinds.
+  One on a singleton, at the top level, in a core class or a module Object includes, a native's and an alias of the name still
+  turn type flow off;
 - a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
   `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
   no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
@@ -4554,6 +4560,16 @@ An Array with an Integer index is read and written inline at GETIDX and SETIDX a
 as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
 An instance of a subclass of Array and an Array with singleton methods (`MULTI_SUBCLASS`) may have one of their own, so in
 a program that defines the name the inline code tests that mark and leaves them to the runtime (`ary_index_own`).
+
+MIXIN_ONLY (`--no-direct-static-sends` turns it off): a program that `direct_static_prepare` disables only by `prepend`,
+`extend`, `singleton_class` or a block `class_eval`, `module_eval` or `instance_eval` still binds a self call whose name has
+one method in the whole program, a def in a class or module body. Those change which of two methods a receiver finds, so a
+single one is found either way: a second def (in a module, a block or a singleton) is a second method. It stays off for a
+builtin or native name (a mixin may bring one), an alias, a `define_method` or `attr_*` outside a class body, and in a
+program with `remove_method`, `undef_method`, `refine`, `using`, a superclass that is not a constant, or (under
+`--no-static-mixins`) a computed `send` with an argument. Every other rule that `direct_static_prepare` gates stays off.
+`tests/mrbbc/lower/direct_mixin_sole.rb` has the static path and the breaking cases, `direct_mixin_named.rb` the run-time
+names. It does not help the Discourse world, which has the excluded constructs: 2380 sends bound direct before and after.
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on

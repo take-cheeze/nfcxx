@@ -296,6 +296,7 @@ the links name that store. What an evaluation itself has to build is built in `D
 in the same way, and then go on as the same command on the other store: the program sees that store at `/nix`, not `DIR`. Only a content-addressed
 derivation cannot be run like that, as the evaluation does not learn its path. Without it an evaluation always uses the store of this command,
 also when `--store` is another machine: then only what has to be built goes there, which is stock Nix's `--eval-store auto --store ssh-ng://...`.
+`nix-build` and `nix-instantiate` take it too (`nix-build` without `--dry-run`, `--check` or content-addressed derivations); `nix-shell` does not.
 
 ### Stores elsewhere
 
@@ -508,7 +509,10 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
 - **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with
-  the old commands; `copy --profile` to a store that is not a directory; `flake clone` of a specific commit (stock Nix has none either).
+  old commands other than `nix-build` and `nix-instantiate`; `flake clone` of a specific commit (stock Nix has none either).
+  `copy --profile` needs a store that is a directory, as in stock Nix.
+  `recursive-nix` (a builder that asks the store itself) is not there: it needs a daemon that shows a build only its own paths, and
+  what the builder adds has to be mounted into its running sandbox.
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.

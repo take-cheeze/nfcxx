@@ -212,13 +212,14 @@ module Nfld
 
   # What a script says. An expression is an array: [:num, n], [:name, text], [:dot], [:neg, e], [:add, a, b], [:call, name, args].
   class Script
-    attr_reader :statements, :regions, :phdrs, :entry, :externs, :files, :paths, :inserts, :versions, :references
+    attr_reader :statements, :regions, :phdrs, :entry, :externs, :files, :paths, :inserts, :versions, :references, :read_paths
 
     # What OUTPUT_FORMAT, TARGET and OUTPUT_ARCH may say
     FORMATS = { X86_64 => %w[elf64-x86-64], AARCH64 => %w[elf64-littleaarch64 elf64-aarch64] }.freeze
     ARCHITECTURES = { X86_64 => %w[i386:x86-64 x86_64 i386:x86-64:intel], AARCH64 => %w[aarch64] }.freeze
 
     def initialize(paths, machine)
+      @read_paths = [] # (the files the script was read from)
       @search = paths
       @formats = FORMATS[machine] || FORMATS[X86_64]
       @architectures = ARCHITECTURES[machine] || ARCHITECTURES[X86_64]
@@ -243,6 +244,7 @@ module Nfld
       found = @search.map { |d| File.join(d, path) }.find { |f| File.file?(f) } unless File.file?(path)
       raise Error, "cannot open linker script #{path}" if found.nil?
       @from = path
+      @read_paths << found
       read_text(found, File.read(found))
     end
 
@@ -422,6 +424,7 @@ module Nfld
       @depth += 1
       fail_at("INCLUDE within itself") if @depth > 10
       saved = [@path, @text, @at, @size]
+      @read_paths << found
       open_text(found, File.read(found))
       yield
       fail_at("#{peek} is not expected") unless peek == ""
@@ -909,6 +912,7 @@ module Nfld
       @page_mask = @page - 1
       @script = Script.new(options.paths, @machine)
       options.scripts.each { |path| @script.read(path) }
+      @script.read_paths.each { |path| @read_files[path] = true }
       unless @script.inserts.empty?
         unless @script.statements.empty? && @script.phdrs.nil?
           raise Unsupported, "#{options.scripts.last}: commands beside those of an INSERT"

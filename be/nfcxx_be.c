@@ -226,6 +226,10 @@ void nf_put_unqualified_type(a_type_ptr type)
         fputs(type->variant.float_kind == fk_std_float32 ? "float" : "double", nf_out); /* IR mode: the same formats, and the same registers */
         break;
       }
+      if (nf_ld_blob && type->variant.float_kind == fk_std_bfloat16) {
+        nf_put_atom("std::bfloat16_t"); /* IR mode: one name, also where the front end says __bf16 (C, and C++ before 23) */
+        break;
+      }
       nf_put_atom(float_kind_name(type->variant.float_kind, /*use_C_form=*/FALSE));
       break;
     case tk_pointer:

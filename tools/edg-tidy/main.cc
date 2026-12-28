@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "include_cycle.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
 #include "tier2_checks.h"
@@ -8,6 +9,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
@@ -76,7 +79,7 @@ const char *const kUsage =
     "  --verify-config                   Report unknown checks and options in the configuration\n"
     "  --list-checks                     List all enabled checks and exit\n"
     "  --allow-no-checks                 Do not fail when no check is enabled\n"
-    "  --header-filter=<regex>           Report headers matching it (default '.*'; token checks only)\n"
+    "  --header-filter=<regex>           Report headers matching it (default '.*')\n"
     "  --exclude-header-filter=<regex>   ...except those matching this\n"
     "  --system-headers                  Report system headers too\n"
     "  --line-filter=<json>              [{\"name\":\"f.cc\",\"lines\":[[1,9]]}]\n"
@@ -168,6 +171,7 @@ struct FileResult {
   std::string errors; /* for stderr */
   bool failed = false;
   bool compile_error = false;
+  bool crashed = false; /* the front end died during the semantic checks */
   size_t nolint_count = 0;
   size_t line_filtered = 0;
 };
@@ -250,7 +254,19 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
   if (cc.found) extend(extract(cc.raw, cc.directory));
   extend(extract(opts.extra_compiler_args, ""));
   extend(extract_compiler_flags(cfg.extra_args, cc.directory));
+  /* The front end is not told of OpenMP; the pragma check is. */
+  edg_tidy_openmp = false;
+  for (const std::vector<std::string> *args :
+       {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
+    for (const std::string &a : *args) edg_tidy_openmp |= a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0;
+  }
   return flags;
+}
+
+/* clang-tidy reports these in the main file only, whatever the header filter. */
+bool main_file_only(const Diagnostic &d) {
+  return d.check == "llvmlibc-implementation-in-namespace" || d.check == "misc-unused-using-decls" ||
+         d.check == "misc-use-internal-linkage";
 }
 
 struct Header {
@@ -283,9 +299,9 @@ bool capture(const std::vector<std::string> &args, std::string &out) {
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* The headers `file` includes that can be found next to it or on -I/-isystem. */
-std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
-  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+/* The -I and the system directories of the flags, and the --preinclude files. */
+void include_dirs(const std::vector<std::string> &flags, std::vector<std::string> &user_dirs,
+                  std::vector<std::string> &sys_dirs, std::vector<std::string> &preincludes) {
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f == "-I" && i + 1 < flags.size()) user_dirs.push_back(flags[++i]);
@@ -293,6 +309,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
     else if (f.rfind("--sys_include=", 0) == 0) sys_dirs.push_back(f.substr(14));
     else if (f == "--preinclude" && i + 1 < flags.size()) preincludes.push_back(flags[++i]);
   }
+}
+
+/* The headers `file` includes that can be found next to it or on -I/-isystem. */
+std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
+  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+  include_dirs(flags, user_dirs, sys_dirs, preincludes);
   std::vector<Header> found;
   std::set<std::string> seen = {absolute_path(file)};
   std::vector<Header> todo = {{absolute_path(file), false}};
@@ -338,10 +360,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
   return found;
 }
 
-/* The scan ignores #if, so ask the host preprocessor which of them are read. */
-void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
-                       const std::vector<std::string> &flags) {
-  std::vector<std::string> args = {is_cpp ? "g++" : "gcc", "-M", "-MG", "-x", is_cpp ? "c++" : "c"};
+/* The host preprocessor's command line for `file`, with `mode` as what to make. */
+std::vector<std::string> host_preprocessor(const std::vector<std::string> &mode, const std::string &file, bool is_cpp,
+                                           const std::vector<std::string> &flags) {
+  std::vector<std::string> args = {is_cpp ? "g++" : "gcc"};
+  args.insert(args.end(), mode.begin(), mode.end());
+  args.insert(args.end(), {"-x", is_cpp ? "c++" : "c"});
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f.rfind("--sys_include=", 0) == 0) {
@@ -357,6 +381,13 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
     }
   }
   args.push_back(file);
+  return args;
+}
+
+/* The scan ignores #if, so ask the host preprocessor which of them are read. */
+void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
+                       const std::vector<std::string> &flags) {
+  const std::vector<std::string> args = host_preprocessor({"-M", "-MG"}, file, is_cpp, flags);
   std::string out;
   if (!capture(args, out)) return;
   std::set<std::string> deps;
@@ -420,29 +451,71 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     res.findings.push_back(std::move(f));
   };
   for (auto &d : diags) {
-    if (buf.is_suppressed(d.line, d.check)) {
+    std::vector<std::string> names = check_filter.reported_names(d.check);
+    if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
+      d.not_alias = "cert-str34-c"; /* it does not look at comparisons */
+    }
+    if (d.not_alias != nullptr) {
+      names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
+    }
+    if (names.empty()) continue;
+    /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
+    names.erase(std::remove_if(names.begin(), names.end(),
+                               [&](const std::string &n) { return buf.is_suppressed(d.line, n); }),
+                names.end());
+    if (names.empty()) {
       ++res.nolint_count;
       continue;
     }
-    const std::string shown = check_filter.reported_name(d.check);
-    if (shown != d.check) {
-      if (buf.is_suppressed(d.line, shown)) {
-        ++res.nolint_count;
-        continue;
-      }
-      d.check = shown;
-      /* clang-tidy words this one differently under its newer name. */
-      const size_t word = d.message.find("more effective overload");
-      if (shown == "performance-prefer-single-char-overloads" && word != std::string::npos) {
-        d.message.replace(word, 14, "more efficient");
-      }
+    /* clang-tidy words this one differently under its newer name, so it is a diagnostic of its own. */
+    const std::string single = "performance-prefer-single-char-overloads";
+    const size_t word = d.message.find("more effective overload");
+    const auto newer = std::find(names.begin(), names.end(), single);
+    if (word != std::string::npos && newer != names.end()) {
+      names.erase(newer);
+      Diagnostic other = d;
+      other.check = single;
+      other.message.replace(word, 14, "more efficient");
+      const bool werror = !werror_filter.empty() && werror_filter.is_enabled(single, false);
+      keep(other, werror);
+      if (names.empty()) continue;
     }
-    keep(d, !werror_filter.empty() && werror_filter.is_enabled(d.check, false));
+    bool werror = false;
+    std::string joined;
+    for (const std::string &n : names) {
+      werror |= !werror_filter.empty() && werror_filter.is_enabled(n, false);
+      joined += (joined.empty() ? "" : ",") + n;
+    }
+    d.check = joined;
+    keep(d, werror);
   }
   for (const auto &e : buf.nolint_errors) {
     Diagnostic d{buf.path, e.line, e.col, "clang-tidy-nolint", e.message, {}, true};
     keep(d, false);
   }
+}
+
+/* The names of the function-like macros that the headers of `file` define: no
+   number in their arguments is magic.  System headers are not searched. */
+std::unordered_set<std::string> function_macros_of_includes(const std::string &file,
+                                                            const std::vector<std::string> &flags) {
+  std::unordered_set<std::string> names = {"assert"};
+  for (const Header &h : scan_includes(file, flags)) {
+    if (h.system) continue;
+    std::ifstream in(h.path);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t p = line.find_first_not_of(" \t");
+      if (p == std::string::npos || line[p] != '#') continue;
+      p = line.find_first_not_of(" \t", p + 1);
+      if (p == std::string::npos || line.compare(p, 6, "define") != 0) continue;
+      p = line.find_first_not_of(" \t", p + 6);
+      size_t e = p;
+      while (e < line.size() && (std::isalnum(static_cast<unsigned char>(line[e])) || line[e] == '_')) ++e;
+      if (e != p && e < line.size() && line[e] == '(') names.insert(line.substr(p, e - p));
+    }
+  }
+  return names;
 }
 
 bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
@@ -456,7 +529,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
     }
   }
   any |= filter.is_enabled("readability-identifier-length") ||
-         filter.is_enabled("modernize-use-trailing-return-type");
+         filter.is_enabled("modernize-use-trailing-return-type") ||
+         filter.is_enabled("bugprone-switch-missing-default-case");
   if (!any) return false;
   /* The language level decides which token checks apply. */
   edg_tidy_cxx_year = 0;
@@ -470,9 +544,183 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   EdgRawToken *tokens = nullptr;
   size_t tok_count = 0;
   edg_tidy_lex_file(buf.path.c_str(), is_cpp ? 1 : 0, is_cuda ? 1 : 0, &tokens, &tok_count);
-  run_tier1_checks(buf, tokens, tok_count, is_cpp, filter, diags);
+  std::unordered_set<std::string> header_macros;
+  if (filter.is_enabled("readability-magic-numbers")) header_macros = function_macros_of_includes(buf.path, flags);
+  run_tier1_checks(buf, tokens, tok_count, is_cpp, filter, diags, header_macros);
   edg_tidy_free_tokens(tokens, tok_count);
   return true;
+}
+
+/* A worker or a child sends results to its parent as length-prefixed fields. */
+void put(std::string &out, const std::string &s) {
+  out += std::to_string(s.size()) + ":" + s;
+}
+void put(std::string &out, size_t n) { put(out, std::to_string(n)); }
+
+struct Reader {
+  const std::string &s;
+  size_t pos = 0;
+  std::string str() {
+    const size_t colon = s.find(':', pos);
+    if (colon == std::string::npos) {
+      pos = s.size();
+      return {};
+    }
+    const size_t n = std::strtoull(s.c_str() + pos, nullptr, 10);
+    pos = colon + 1 + n;
+    return s.substr(colon + 1, n);
+  }
+  size_t num() { return std::strtoull(str().c_str(), nullptr, 10); }
+};
+
+void put_diag(std::string &out, const Diagnostic &d) {
+  put(out, d.file);
+  put(out, d.line);
+  put(out, d.col);
+  put(out, d.check);
+  put(out, d.message);
+  put(out, d.is_error);
+  put(out, d.fixes.size());
+  for (const auto &fix : d.fixes) {
+    put(out, fix.offset);
+    put(out, fix.length);
+    put(out, fix.replacement);
+  }
+}
+
+Diagnostic get_diag(Reader &in) {
+  Diagnostic d;
+  d.file = in.str();
+  d.line = static_cast<uint32_t>(in.num());
+  d.col = static_cast<uint32_t>(in.num());
+  d.check = in.str();
+  d.message = in.str();
+  d.is_error = in.num() != 0;
+  for (size_t m = in.num(), j = 0; j < m; ++j) {
+    FixIt fix;
+    fix.offset = in.num();
+    fix.length = in.num();
+    fix.replacement = in.str();
+    d.fixes.push_back(fix);
+  }
+  return d;
+}
+
+/* Everything written to `fd`. */
+std::string drain(int fd) {
+  std::string data;
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+  return data;
+}
+
+void write_all(int fd, const std::string &data) {
+  const char *p = data.data();
+  size_t rem = data.size();
+  while (rem > 0) {
+    const ssize_t n = write(fd, p, rem);
+    if (n <= 0) break;
+    p += n;
+    rem -= static_cast<size_t>(n);
+  }
+}
+
+std::string how_it_died(int status) {
+  if (WIFSIGNALED(status)) {
+    const int sig = WTERMSIG(status);
+    return "crashed (signal " + std::to_string(sig) + ", " + strsignal(sig) + ")";
+  }
+  return "exited unexpectedly (status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
+}
+
+/* Seconds of CPU time that the front end may take on one file, so that a loop in
+   it cannot hang edg-tidy; EDG_TIDY_SEMANTIC_TIMEOUT changes it, 0 removes it. */
+rlim_t semantic_cpu_limit() {
+  const char *env = std::getenv("EDG_TIDY_SEMANTIC_TIMEOUT");
+  if (env == nullptr || *env == '\0') return 300;
+  return static_cast<rlim_t>(std::strtoul(env, nullptr, 10));
+}
+
+/* The kernel ends this process at the limit. The soft and hard limits are the
+   same because EDG catches the SIGXCPU of a soft one. */
+void limit_cpu_time(rlim_t seconds) {
+  struct rlimit lim;
+  if (seconds == 0 || getrlimit(RLIMIT_CPU, &lim) != 0) return;
+  if (lim.rlim_max != RLIM_INFINITY) seconds = std::min(seconds, lim.rlim_max);
+  lim.rlim_cur = lim.rlim_max = seconds;
+  setrlimit(RLIMIT_CPU, &lim);
+}
+
+/* The semantic checks, in a child process: a crash or a hang of the front end
+   must not lose the findings made so far. */
+void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
+                         const std::string &edg_base_dir, const CheckFilter &filter,
+                         const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
+  if (!any_semantic_check(filter)) return;
+  warmup_host_toolchain(); /* once, not in every child */
+  auto failed = [&](const std::string &why, const std::string &path) {
+    res.errors += "edg-tidy: error: the EDG front end " + why + " while analyzing " + path +
+                  "; its semantic checks are missing, the token checks are unaffected.\n";
+    res.crashed = res.failed = true;
+  };
+  const rlim_t cpu_limit = semantic_cpu_limit();
+  int fd[2];
+  pid_t pid = -1;
+  if (pipe(fd) == 0) {
+    std::cout.flush();
+    std::cerr.flush();
+    pid = fork();
+    if (pid < 0) {
+      close(fd[0]);
+      close(fd[1]);
+    }
+  }
+  if (pid < 0) {
+    failed("could not be started", absolute_path(buf.path));
+    return;
+  }
+  if (pid == 0) {
+    close(fd[0]);
+    /* For the tests: die as a front-end crash would. */
+    if (std::getenv("EDG_TIDY_TEST_CRASH") != nullptr) std::raise(SIGSEGV);
+    limit_cpu_time(cpu_limit);
+    /* For the tests: loop as a hung front end would. */
+    if (std::getenv("EDG_TIDY_TEST_HANG") != nullptr) {
+      for (volatile bool hang = true; hang;) {}
+    }
+    std::vector<Diagnostic> found;
+    std::vector<std::string> crashed;
+    const bool ok = run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, filter, headers, found, crashed);
+    std::string out;
+    put(out, ok);
+    put(out, crashed.size());
+    for (const auto &h : crashed) put(out, h);
+    put(out, found.size());
+    for (const auto &d : found) put_diag(out, d);
+    put(out, "end");
+    write_all(fd[1], out);
+    _exit(0);
+  }
+  close(fd[1]);
+  const std::string data = drain(fd[0]);
+  close(fd[0]);
+  int status = 0;
+  struct rusage usage = {};
+  wait4(pid, &status, 0, &usage);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || data.size() < 5 ||
+      data.compare(data.size() - 5, 5, "3:end") != 0) {
+    const auto cpu = static_cast<rlim_t>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec);
+    const bool timed_out = cpu_limit != 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && cpu + 1 >= cpu_limit;
+    failed(timed_out ? "did not finish in " + std::to_string(cpu_limit) + " s of CPU time" : how_it_died(status),
+           absolute_path(buf.path));
+    return;
+  }
+  Reader in{data};
+  res.compile_error = in.num() == 0;
+  if (res.compile_error) res.failed = true;
+  for (size_t n = in.num(), i = 0; i < n; ++i) failed("crashed", in.str());
+  for (size_t n = in.num(), i = 0; i < n; ++i) diags.push_back(get_diag(in));
 }
 
 FileResult process_single_file(const std::string &file_path,
@@ -514,32 +762,88 @@ FileResult process_single_file(const std::string &file_path,
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
-  /* Tier 2: semantic EDG IL checks */
-  if (run_semantic) {
-    res.compile_error = !run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, diags);
-    if (res.compile_error) res.failed = true;
-  }
-  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
 
-  /* Headers: the token checks only; semantic checks report the primary file. */
+  /* The headers to report, the same for both tiers. */
   const bool system_headers = cfg.system_headers.value_or(false);
-  if (any_tier1 && (!cfg.header_filter || !cfg.header_filter->empty() || system_headers)) {
-    std::vector<Header> headers = scan_includes(file_path, flags);
+  std::vector<Header> headers;
+  if ((any_tier1 || any_tier2) && (!cfg.header_filter || !cfg.header_filter->empty() || system_headers)) {
+    headers = scan_includes(file_path, flags);
     headers.erase(std::remove_if(headers.begin(), headers.end(),
                                  [&](const Header &h) {
-                                   if (h.system) return !system_headers;
+                                   if (h.system && !system_headers) return true;
                                    return !regex_found(cfg.header_filter, h.path, true) ||
                                           regex_found(cfg.exclude_header_filter, h.path, false);
                                  }),
                   headers.end());
     if (!headers.empty() && !is_cuda) keep_preprocessed(headers, file_path, is_cpp, flags);
-    for (const Header &h : headers) {
-      SourceBuffer hbuf;
-      if (!hbuf.load(h.path)) continue;
-      std::vector<Diagnostic> hdiags;
-      run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, hdiags);
-      finish_diags(hbuf, hdiags, opts, check_filter, werror_filter, res);
+  }
+  std::vector<std::string> header_paths;
+  std::vector<SourceBuffer> header_bufs;
+  std::vector<std::vector<Diagnostic>> header_diags;
+  for (const Header &h : headers) {
+    SourceBuffer hbuf;
+    if (!hbuf.load(h.path)) continue;
+    header_diags.emplace_back();
+    if (any_tier1) run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, header_diags.back());
+    header_paths.push_back(h.path);
+    header_bufs.push_back(std::move(hbuf));
+  }
+
+  /* Tier 2: semantic EDG IL checks, after the token checks, which leave notes
+     for them. */
+  if (any_tier2) {
+    std::vector<Diagnostic> found;
+    run_semantic_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, check_filter, header_paths, found, res);
+    for (Diagnostic &d : found) {
+      std::vector<Diagnostic> *to = &diags;
+      for (size_t i = 0; i < header_paths.size(); ++i) {
+        if (d.file == header_paths[i]) to = &header_diags[i];
+      }
+      if (d.message == kWithdraw) {
+        to->erase(std::remove_if(to->begin(), to->end(),
+                                 [&](const Diagnostic &o) {
+                                   return o.check == d.check && o.line == d.line && o.col == d.col;
+                                 }),
+                  to->end());
+      } else {
+        to->push_back(std::move(d));
+      }
     }
+  }
+  /* misc-header-include-cycle: it needs the order the files are read in. */
+  if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
+    std::vector<std::string> user_dirs, sys_dirs, preincludes;
+    include_dirs(flags, user_dirs, sys_dirs, preincludes);
+    std::string out; /* used even if it fails: an unguarded cycle never ends */
+    capture(host_preprocessor({"-E", "-dI"}, file_path, is_cpp, flags), out);
+    std::map<std::string, std::vector<Diagnostic>> filtered; /* headers not in `header_bufs` */
+    const auto ignored = cfg.options.find("misc-header-include-cycle.IgnoredFilesList");
+    for (const IncludeCycle &c :
+         find_include_cycles(out, file_path, user_dirs, sys_dirs, ignored == cfg.options.end() ? "" : ignored->second)) {
+      Diagnostic d{c.path, c.line, c.col, "misc-header-include-cycle", c.message, {}, false};
+      if (c.path == absolute_path(file_path)) {
+        d.file = buf.path;
+        diags.push_back(std::move(d));
+        continue;
+      }
+      const auto at = std::find(header_paths.begin(), header_paths.end(), c.path);
+      if (at != header_paths.end()) {
+        header_diags[static_cast<size_t>(at - header_paths.begin())].push_back(std::move(d));
+      } else if (c.from_main) {
+        filtered[c.path].push_back(std::move(d));
+      }
+    }
+    for (auto &[path, found] : filtered) {
+      SourceBuffer hbuf;
+      if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
+    }
+  }
+  finish_diags(buf, diags, opts, check_filter, werror_filter, res);
+  for (size_t i = 0; i < header_bufs.size(); ++i) {
+    header_diags[i].erase(std::remove_if(header_diags[i].begin(), header_diags[i].end(), main_file_only),
+                          header_diags[i].end());
+    finish_diags(header_bufs[i], header_diags[i], opts, check_filter, werror_filter, res);
   }
 
   std::stable_sort(res.findings.begin(), res.findings.end(), [](const Finding &a, const Finding &b) {
@@ -551,52 +855,20 @@ FileResult process_single_file(const std::string &file_path,
   return res;
 }
 
-/* A worker sends its FileResult to the parent as length-prefixed fields. */
-void put(std::string &out, const std::string &s) {
-  out += std::to_string(s.size()) + ":" + s;
-}
-void put(std::string &out, size_t n) { put(out, std::to_string(n)); }
-
-struct Reader {
-  const std::string &s;
-  size_t pos = 0;
-  std::string str() {
-    const size_t colon = s.find(':', pos);
-    if (colon == std::string::npos) {
-      pos = s.size();
-      return {};
-    }
-    const size_t n = std::strtoull(s.c_str() + pos, nullptr, 10);
-    pos = colon + 1 + n;
-    return s.substr(colon + 1, n);
-  }
-  size_t num() { return std::strtoull(str().c_str(), nullptr, 10); }
-};
-
 std::string serialize(const FileResult &r) {
   std::string out;
   put(out, r.errors);
   put(out, r.failed);
   put(out, r.compile_error);
+  put(out, r.crashed);
   put(out, r.nolint_count);
   put(out, r.line_filtered);
   put(out, r.findings.size());
   for (const auto &f : r.findings) {
-    put(out, f.d.file);
-    put(out, f.d.line);
-    put(out, f.d.col);
-    put(out, f.d.check);
-    put(out, f.d.message);
-    put(out, f.d.is_error);
+    put_diag(out, f.d);
     put(out, f.path);
     put(out, f.offset);
     put(out, f.werror);
-    put(out, f.d.fixes.size());
-    for (const auto &fix : f.d.fixes) {
-      put(out, fix.offset);
-      put(out, fix.length);
-      put(out, fix.replacement);
-    }
   }
   return out;
 }
@@ -611,26 +883,15 @@ FileResult deserialize(const std::string &data) {
   r.errors = in.str();
   r.failed = in.num() != 0;
   r.compile_error = in.num() != 0;
+  r.crashed = in.num() != 0;
   r.nolint_count = in.num();
   r.line_filtered = in.num();
   for (size_t n = in.num(), i = 0; i < n; ++i) {
     Finding f;
-    f.d.file = in.str();
-    f.d.line = static_cast<uint32_t>(in.num());
-    f.d.col = static_cast<uint32_t>(in.num());
-    f.d.check = in.str();
-    f.d.message = in.str();
-    f.d.is_error = in.num() != 0;
+    f.d = get_diag(in);
     f.path = in.str();
     f.offset = in.num();
     f.werror = in.num() != 0;
-    for (size_t m = in.num(), j = 0; j < m; ++j) {
-      FixIt fix;
-      fix.offset = in.num();
-      fix.length = in.num();
-      fix.replacement = in.str();
-      f.d.fixes.push_back(fix);
-    }
     r.findings.push_back(std::move(f));
   }
   return r;
@@ -779,6 +1040,8 @@ int dump_config(const CliOptions &opts) {
   if (cfg.user) std::cout << "User:            " << yaml_scalar(*cfg.user) << "\n";
   CheckOptionMap shown;
   for (const auto &k : known_options()) {
+    /* The naming styles have no defaults: only those set are shown. */
+    if (std::string(k.check) == "readability-identifier-naming") continue;
     if (filter.is_enabled(k.check)) shown[std::string(k.check) + "." + k.name] = k.def;
   }
   for (const auto &o : cfg.options) shown[o.first] = o.second;
@@ -1114,15 +1377,16 @@ int main(int argc, char **argv) {
     auto collect_one = [&](size_t slot) {
       Worker w = active[slot];
       active.erase(active.begin() + static_cast<std::ptrdiff_t>(slot));
-      std::string data;
-      char buf[4096];
-      ssize_t n;
-      while ((n = read(w.read_fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+      const std::string data = drain(w.read_fd);
       close(w.read_fd);
       int status = 0;
       waitpid(w.pid, &status, 0);
       results[w.file_idx] = deserialize(data);
-      if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) results[w.file_idx].failed = true;
+      if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        results[w.file_idx].failed = true;
+        results[w.file_idx].errors += "edg-tidy: error: the worker " + how_it_died(status) + " while analyzing " +
+                                      absolute_path(opts.files[w.file_idx]) + "; its findings are missing.\n";
+      }
     };
 
     while (next_idx < opts.files.size() || !active.empty()) {
@@ -1140,14 +1404,7 @@ int main(int argc, char **argv) {
         if (pid == 0) {
           close(pipefd[0]);
           const std::string data = serialize(process_single_file(opts.files[next_idx], opts, cdb, edg_base_dir));
-          const char *p = data.data();
-          size_t rem = data.size();
-          while (rem > 0) {
-            ssize_t wn = write(pipefd[1], p, rem);
-            if (wn <= 0) break;
-            p += wn;
-            rem -= static_cast<size_t>(wn);
-          }
+          write_all(pipefd[1], data);
           close(pipefd[1]);
           _exit(0);
         } else if (pid > 0) {
@@ -1170,7 +1427,7 @@ int main(int argc, char **argv) {
   /* A header seen from several files is reported once. */
   std::vector<Finding> all;
   std::set<std::tuple<std::string, uint32_t, uint32_t, std::string, std::string>> seen;
-  bool failed = false, compile_error = false;
+  bool failed = false, compile_error = false, crashed = false;
   size_t nolint_count = 0, line_filtered = 0, werrors = 0;
   const bool color = cfg.use_color.value_or(isatty(1) != 0);
   for (size_t i = 0; i < results.size(); ++i) {
@@ -1179,6 +1436,7 @@ int main(int argc, char **argv) {
     std::cerr << r.errors;
     failed |= r.failed;
     compile_error |= r.compile_error;
+    crashed |= r.crashed;
     nolint_count += r.nolint_count;
     line_filtered += r.line_filtered;
     if (r.compile_error) std::cerr << "Error while processing " << absolute_path(opts.files[i]) << ".\n";
@@ -1206,7 +1464,9 @@ int main(int argc, char **argv) {
 
   if (compile_error) std::cerr << "Found compiler error(s).\n";
   if (opts.fix) {
-    if (compile_error && !opts.fix_errors) {
+    if (crashed && !opts.fix_errors) {
+      std::cerr << "The front end crashed, but -fix-errors was not specified.\nFixes have NOT been applied.\n";
+    } else if (compile_error && !opts.fix_errors) {
       std::cerr << "Found compiler errors, but -fix-errors was not specified.\nFixes have NOT been applied.\n";
     } else {
       apply_all_fixes(all, cfg.format_style.value_or("none"));

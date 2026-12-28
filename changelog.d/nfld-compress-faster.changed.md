@@ -1,0 +1,1 @@
+- nfld: `--compress-debug-sections=zlib` is faster: about 15% less link time on one thread for a 134 MB link.

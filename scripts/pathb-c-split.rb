@@ -196,8 +196,18 @@ def split_main(argv)
       at = running.empty? ? 0 : queue.index { |n, _| used + weight[n] <= budget }
       break if at.nil?
       name, run = queue.delete_at(at)
-      pid = fork do
-        exit!(split_file(emit, path, File.join(dir, name), run, (name.start_with?("big") && opts["big-cc"]) || opts["cc"]))
+      begin
+        pid = fork do
+          exit!(split_file(emit, path, File.join(dir, name), run, (name.start_with?("big") && opts["big-cc"]) || opts["cc"]))
+        end
+      rescue SystemCallError => e
+        # (fewer processes than asked for: the file waits for one of those running to end)
+        if running.empty?
+          warn "error: cannot start a process for #{name}.c: #{e.message}"
+          return 1
+        end
+        queue.unshift([name, run])
+        break
       end
       running[pid] = name
     end
