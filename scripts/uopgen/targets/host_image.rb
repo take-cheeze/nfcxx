@@ -1544,6 +1544,39 @@ module UopGen
       # A row that reads pixels at places that it computes, for a compiler without gathers (nfcc): a part of the row at a time,
       # first the places, then what is there, and the rest of the arithmetic with that, so that the first and the last are
       # vector loops. nil: no such reads, or a place that needs one itself. The block: the arguments for pixel x, k of the part.
+      # What a place needs is often most of what the result needs (the weights of a warp come from the place). So what of e is
+      # not made of the reads, and is made anyway with the places, is made there and kept for the last loop. [] when keeping
+      # it costs about what making it does: fewer than CARRY operations (a division is 10), fewer than 4 for each value, or
+      # more than 8 values.
+      CARRY = 24
+      def carried(e, reads)
+        at = reads.to_h { |r| [r.object_id, true] }
+        args = lambda do |x|
+          w = words(x)
+          w || (x.op == :keep ? x.args[0, 1] : x.args)
+        end
+        dep = {}.compare_by_identity
+        of = ->(x) { dep.fetch(x) { dep[x] = at.key?(x.object_id) || args.(x).map { |y| of.(y) }.any? } }
+        cuts, seen = {}.compare_by_identity, {}.compare_by_identity
+        walk = lambda do |x|
+          next if seen[x] || at.key?(x.object_id)
+
+          seen[x] = true
+          if of.(x) then args.(x).each { |y| walk.(y) }
+          elsif !%i[const coef load].include?(x.op) then cuts[x] = true
+          end
+        end
+        walk.(e)
+        work, todo = {}.compare_by_identity, cuts.keys
+        while (x = todo.pop)
+          next if work[x] || %i[const coef load].include?(x.op)
+
+          work[x] = true
+          todo.concat(args.(x))
+        end
+        cuts.size.between?(1, 8) && work.keys.sum { |x| x.op == :fdiv ? 10 : 1 } >= [CARRY, 4 * cuts.size].max ? cuts.keys : []
+      end
+
       def split(s, id, exprs, loads, coefs, ats, params, a, b)
         gathers = exprs.each_with_index.map do |e, i|
           reads = [e, *e.leaves(:keep)].flat_map { |x| x.leaves(:at) }.uniq(&:object_id)
@@ -1553,7 +1586,7 @@ module UopGen
         end
         return if gathers.all? { |_, _, reads| reads.empty? }
 
-        places, got, values, names = [], {}, [], []
+        places, got, values, names, kept = [], {}, [], [], []
         @words = true # (the loops made here are to be vector loops)
         gathers.each do |e, i, reads|
           @kept, keeps, mine = {}.compare_by_identity, [], {}.compare_by_identity
@@ -1577,11 +1610,33 @@ module UopGen
             places << n
             @got = mine
           end
+          carry = e.op == :load ? [] : carried(e, reads)
+          unless carry.empty?
+            @wide = true
+            @got = nil
+            early = keeps.reject { |late, *| late }.map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" }.join
+            carry = carry.map do |x|
+              t = lane(HostImage.type(x.lo, x.hi, x.wide))
+              value = [t, "{#{"\n" + early + " " unless early.empty?} return (#{t})#{code(x, loads, coefs)}; }"]
+              n = kept.index(value) # (two of the same are kept once)
+              unless n
+                n = kept.size
+                (@helpers ||= []) << "static inline __attribute__((always_inline)) #{t} q#{id}_#{n}(#{params.join(", ")}) #{value[1]}"
+                kept << value
+              end
+              [x, n]
+            end
+            carry.each { |x, n| mine[x] = "c#{n}" }
+            @got = mine
+          end
           @wide = [e, *e.leaves(:keep)].any? { |x| lanes32?(x) }
-          all = keeps.map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" }.join
+          all = keeps.filter_map { |_, t, name, k| "  const #{lane(t)} #{name} = (#{lane(t)})#{code(k.args[0], loads, coefs)};\n" unless mine.key?(k) }.join
           own = reads.map { |r| got[[i, r.object_id]] }
           value = own.map { |n| "#{names[n].type} g#{n}" }
           result = e.op == :load ? "v#{loads.index { |l| key(l) == key(e) }}" : "(#{s.type})#{code(e, loads, coefs)}"
+          used = carry.map(&:last).uniq
+          value += used.map { |n| "#{kept[n][0]} c#{n}" }
+          own = [own, used]
           (@helpers ||= []) << "static inline __attribute__((always_inline)) #{s.type} h#{id}_#{i}(#{(params + value).join(", ")}) {#{"\n" + all + " " unless all.empty?} return #{result}; }"
           values << [i, own]
           @got = nil
@@ -1595,10 +1650,13 @@ module UopGen
         args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
         lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
         names.each_with_index { |g, n| out << "    int32_t o#{n}[256];\n    #{g.type} u#{n}[256];" }
+        kept.each_with_index { |(t, _), n| out << "    #{t} c#{n}[256];" }
         # in one loop, unless it would ask for more tests of overlapping arrays than the vectorizer makes (vec.cpp: 8)
         together = loads.count { |l| l.arg.stage.kind != :given } * places.size <= 8 ? [places] : places.map { |n| [n] }
-        together.each do |some|
-          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }.join(" ")} }"
+        together.each_with_index do |some, g|
+          sets = some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }
+          sets += kept.each_index.map { |n| "c#{n}[k] = q#{id}_#{n}(#{args.join(", ")});" } if g == together.size - 1
+          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{sets.join(" ")} }"
         end
         reads = "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
         if names.all? { |g| g.type == "uint8_t" }
@@ -1606,7 +1664,7 @@ module UopGen
           reads = "#ifdef IMAGE_TAKE\n    #{takes.join(" ")}\n#else\n#{reads}\n#endif"
         end
         out << reads
-        each = values.map { |i, own| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" }).join(", ")});" }
+        each = values.map { |i, (own, carry)| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" } + carry.map { |n| "c#{n}[k]" }).join(", ")});" }
         out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
         out.join("\n")
       end
