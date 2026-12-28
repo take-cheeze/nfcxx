@@ -12,6 +12,7 @@ import numpy as np
 import vision_ffmpeg_filters as base
 from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
 from vision_ffmpeg_text import Expression, switch
+from vision_filters_key import libm
 from vision_filters_time import lagfun_table
 
 _STUDIO = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")  # black is 16 in these, 0 in the others, yuva too
@@ -54,6 +55,28 @@ def _amplify(f, o):
         if bits >> p & 1:
             fs[r] = before
             fs[0].on([p], "amplify", others=fs[1:], **k)
+            out.names[p] = fs[0].names[p]
+    return out
+
+
+def _tmidequalizer(f, o):
+    r = _int(o, "radius", 5, 1, 127)
+    if r > 16:
+        raise ValueError(f"the radius {r}")
+    if f.w * f.h >= 2 ** 24:
+        raise ValueError("2^24 pixels or more, which ffmpeg counts in float")
+    sigma = f32(r) * f32(_float(o, "sigma", .5, 0, 1))
+    with np.errstate(divide="ignore"):
+        exponents = [f32(np.float64(-0.5) * (n + 1) * (n + 1) / np.float64(sigma * sigma)) for n in range(r)]
+    kernel = [float(libm("expf", 1, f32)(float(e))) for e in exponents]
+    # vf_tmidequalizer.c: a video of r frames or fewer ends on copies of its first frame
+    fs = f.times(range(-r, r + 1), least=r + 1)
+    out, bits = fs[r], _int(o, "planes", 15, 0, 15)
+    before = out.fork()
+    for p in range(len(out.sub)):
+        if bits >> p & 1:
+            fs[r] = before
+            fs[0].on([p], "tmidequalizer", others=fs[1:], kernel=kernel)
             out.names[p] = fs[0].names[p]
     return out
 
@@ -703,6 +726,7 @@ FILTERS = {
     "tblend": (PLANAR, base.FILTERS["blend"][1][:-3], one(_with_previous(base._blend))),
     "tlut2": (PLANAR, base.FILTERS["lut2"][1][:4], one(_with_previous(base._lut2))),
     "amplify": (PLANAR, ["radius", "factor", "threshold", "tolerance", "low", "high", "planes"], one(_amplify)),
+    "tmidequalizer": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p", "gbrp", "gbrap"), ["radius", "sigma", "planes"], one(_tmidequalizer)),
     "atadenoise": (PLANAR, ["0a", "0b", "1a", "1b", "2a", "2b", "s", "p", "a", "0s", "1s", "2s"], one(_atadenoise)),
     "deflicker": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["size/s", "mode/m", "bypass"], one(_deflicker)),
     "dedot": (P4, ["m", "lt", "tl", "tc", "ct"], one(_dedot)),

@@ -429,6 +429,30 @@ def _lagfun(g, planes, a):
     return [out, x, g.clamp(g.sub(m, g.mul(high, 256))), high]
 
 
+def _tmidequalizer(g, planes, a):
+    """vf_tmidequalizer.c: the frames around the one in the middle, in the order of time. For each value the table has the mean
+    of it and of the values that the other frames have as often below them, those of the frames before weighted by `kernel` from
+    the farthest on and those behind from the nearest on, in float32. The C's histograms are counts / 256 in float, which are
+    exact, so it compares them as the counts compare."""
+    r = len(planes) // 2
+    cur = planes[r]
+    sums = [g.cumsum(g.counts(p, 256), 3) for p in planes]
+    for s in sums:
+        s.lo, s.hi = 0, cur.h * cur.w
+    values = g.cols(np.arange(256), 1)
+    total, weight = g.real(values), np.float32(1)
+    for j, other in enumerate(sums[:r] + sums[r + 1:]):
+        at = g.cols(np.zeros(256, int), 1)  # how many values of `other` have fewer pixels up to them: up to 255
+        for step in (128, 64, 32, 16, 8, 4, 2, 1):
+            at = g.where("Greater", sums[r], g.taken(other, g.add(at, step - 1)), g.add(at, step), at)
+        k = np.float32(a["kernel"][j % r])
+        weight = weight + k
+        total = total + g.real(at) * k
+    table = (total / weight).lrint()
+    table.lo, table.hi = max(table.lo, 0), min(table.hi, 255)
+    return [g.taken(table, cur)]
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -440,6 +464,7 @@ WRITTEN = {
     "deflicker": (("mode",), _deflicker),
     "fade": (("first", "done", "step", "base", "per", "over", "turn", "colour", "half"), _fade),
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
+    "tmidequalizer": (("kernel",), _tmidequalizer),
     "atadenoise": (("thresholds", "serial"), _atadenoise),
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),
     "rainbows": (("temporal", "least"), _rainbows),

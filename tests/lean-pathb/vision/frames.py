@@ -39,6 +39,8 @@ CASES = [(f, c) for fs, cs in (
         "setfield=tff,bwdif=deint=interlaced", "setfield=tff,separatefields", "setfield=bff,w3fdif", "tile=2x2,avgblur", "avgblur=2,tile=2x1", "framestep=3,framestep=1")),
     (("yuv420p",), ("setfield=tff,tinterlace=6", "framestep=2,scale=40:30", "scale=40:32,yadif=1,format=gbrp", "tmix=2,format=gray", "kerndeint=map=1,negate", "format=gbrp,tmedian,format=yuv420p")),
     (("gray",), ("split[a][b];[a]tmix[c];[b][c]hstack", "split[a][b];[a]tmix[c];[b]tmix=5[d];[c][d]blend=all_mode=difference", "split[a][b];[a]yadif=1[c];[b]yadif=3[d];[c][d]hstack", "split[a][b];[a]tblend=all_mode=average[c];[b]tlut2=x[d];[c][d]vstack")),
+    (("gray", *P4, "gbrp", "gbrap", "yuva420p"), ("tmidequalizer=1", "tmidequalizer", "tmidequalizer=radius=2:sigma=1", "tmidequalizer=3:0:5", "tmidequalizer=7:.9", "tmidequalizer=11")),
+    (("yuv420p",), ("lut=y=val*val/255,tmidequalizer=2", "tmidequalizer=2,hflip", "negate,tmidequalizer=1,framestep=2")),
     # by the number of the frame
     (("gbrp", "yuv420p", "yuv422p", "yuv444p", "rgb24"), ("fade=in:3:5", "fade=t=out:s=2:n=6", "fade=out:0:1", "fade=in:20:5", "fade=in:0:100000", "fade=in:s=2:nb_frames=7")),
     (("rgba", "argb", "bgra"), ("fade=in:3:5", "fade=out:1:6:color=red", "fade=t=in:s=1:n=4:alpha=1", "fade=t=out:n=7:c=navy")),
@@ -79,6 +81,7 @@ CASES = [(f, c) for fs, cs in (
 ) for f in fs for c in cs]
 REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]framestep=2[c];[b][c]hstack", "tmix=99", "tmedian=60", "phase", "phase=A", "atadenoise=0s=3", "telecine=pattern=ab",
            "telecine=pattern=0", "shuffleframes=1 0 -1", "shuffleframes=5", "tile=2x2:overlap=1", "tile=3x3:nb_frames=4", "tile=0x2", "untile=3x3", "kerndeint", "doubleweave,yadif", "weave,yadif=deint=interlaced", "tinterlace=9", "bwdif=3",
+           "tmidequalizer=17", "tmix,tmidequalizer", "framestep=2,tmidequalizer",
            "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack",
            "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
