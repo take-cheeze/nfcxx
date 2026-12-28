@@ -34,7 +34,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # the vision filters' step alone takes over 30 minutes on the 4 cores here: every filter's commands, against ffmpeg
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
