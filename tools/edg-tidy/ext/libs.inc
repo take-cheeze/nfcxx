@@ -421,7 +421,16 @@ static void lib_string_find(an_expr_node_ptr expr) {
                  "starts;" + spec);
     }
   }
-  if (!reverse && (pos_default || pos_const) && (npos || value->kind == enk_constant)) {
+  /* Only a character or a character pointer is looked for: a parameter of
+     class type, or a reference to one, is not. */
+  a_type_ptr ft = skip_typerefs(c.routine->type);
+  a_param_type_ptr first = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
+                               ? ft->variant.routine.extra_info->param_type_list : NULL;
+  a_type_ptr needle = first != NULL ? skip_typerefs(first->type) : NULL;
+  if (!reverse && (pos_default || pos_const) && (npos || value->kind == enk_constant) && needle != NULL &&
+      (needle->kind == tk_integer ||
+       (needle->kind == tk_pointer && !needle->variant.pointer.is_reference &&
+        !needle->variant.pointer.is_rvalue_reference))) {
     lib_report(expr->expr_range.start, "abseil-string-find-str-contains",
                std::string("use ") + (op == eok_eq ? "!" : "") + "absl::StrContains instead of find() " +
                    cmp + " npos",
@@ -494,15 +503,35 @@ static a_boolean lib_outer_namespace_is_libc(a_source_correspondence *sc, a_bool
 /* C library and std functions clang knows as builtins, which it lets pass. */
 static a_boolean lib_is_builtin(a_source_correspondence *sc) {
   static const std::unordered_set<std::string> c = {
-      "abort",   "abs",     "labs",    "llabs",   "calloc",  "malloc",  "realloc", "free",    "exit",
-      "memchr",  "memcmp",  "memcpy",  "memmove", "memset",  "strcat",  "strchr",  "strcmp",  "strcpy",
-      "strcspn", "strdup",  "strlen",  "strncat", "strncmp", "strncpy", "strndup", "strpbrk", "strrchr",
-      "strspn",  "strstr",  "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower",
-      "isprint", "ispunct", "isspace", "isupper", "isxdigit", "tolower", "toupper", "printf", "fprintf",
-      "sprintf", "snprintf", "vprintf", "vfprintf", "vsnprintf", "scanf", "fscanf", "sscanf", "puts",
-      "putchar", "fopen",   "fread",   "fwrite",  "fputs",   "fputc",   "fabs",    "sqrt",    "pow",
-      "exp",     "log",     "sin",     "cos",     "floor",   "ceil",    "round",   "fmod",    "setjmp",
-      "longjmp", "alloca"};
+      "_Exit", "_setjmp", "abort", "abs", "acos", "acosf", "acosh", "acoshf", "acoshl", "acosl",
+      "aligned_alloc", "alloca", "asin", "asinf", "asinh", "asinhf", "asinhl", "asinl", "atan", "atan2",
+      "atan2f", "atan2l", "atanf", "atanh", "atanhf", "atanhl", "atanl", "calloc", "cbrt", "cbrtf",
+      "cbrtl", "ceil", "ceilf", "ceill", "copysign", "copysignf", "copysignl", "cos", "cosf", "cosh",
+      "coshf", "coshl", "cosl", "erf", "erfc", "erfcf", "erfcl", "erff", "erfl", "exit", "exp", "exp2",
+      "exp2f", "exp2l", "expf", "expl", "expm1", "expm1f", "expm1l", "fabs", "fabsf", "fabsl", "fdim",
+      "fdimf", "fdiml", "floor", "floorf", "floorl", "fma", "fmaf", "fmal", "fmax", "fmaxf",
+      "fmaximum_num", "fmaximum_numf", "fmaximum_numl", "fmaxl", "fmin", "fminf", "fminimum_num",
+      "fminimum_numf", "fminimum_numl", "fminl", "fmod", "fmodf", "fmodl", "fopen", "fprintf", "fputc",
+      "fputs", "fread", "free", "frexp", "frexpf", "frexpl", "fscanf", "fwrite", "hypot", "hypotf",
+      "hypotl", "ilogb", "ilogbf", "ilogbl", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit",
+      "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit", "labs", "ldexp",
+      "ldexpf", "ldexpl", "lgamma", "lgammaf", "lgammal", "llabs", "llrint", "llrintf", "llrintl",
+      "llround", "llroundf", "llroundl", "log", "log10", "log10f", "log10l", "log1p", "log1pf", "log1pl",
+      "log2", "log2f", "log2l", "logb", "logbf", "logbl", "logf", "logl", "longjmp", "lrint", "lrintf",
+      "lrintl", "lround", "lroundf", "lroundl", "malloc", "memchr", "memcmp", "memcpy", "memmove",
+      "memset", "modf", "modff", "modfl", "nan", "nanf", "nanl", "nearbyint", "nearbyintf", "nearbyintl",
+      "nextafter", "nextafterf", "nextafterl", "nexttoward", "nexttowardf", "nexttowardl", "pow", "powf",
+      "powl", "printf", "putchar", "puts", "realloc", "remainder", "remainderf", "remainderl", "remquo",
+      "remquof", "remquol", "rint", "rintf", "rintl", "round", "roundeven", "roundevenf", "roundevenl",
+      "roundf", "roundl", "scalbln", "scalblnf", "scalblnl", "scalbn", "scalbnf", "scalbnl", "scanf",
+      "setjmp", "sin", "sinf", "sinh", "sinhf", "sinhl", "sinl", "snprintf", "sprintf", "sqrt", "sqrtf",
+      "sqrtl", "sscanf", "strcat", "strchr", "strcmp", "strcpy", "strcspn", "strdup", "strerror",
+      "strlen", "strncat", "strncmp", "strncpy", "strndup", "strpbrk", "strrchr", "strspn", "strstr",
+      "strtod", "strtof", "strtok", "strtol", "strtold", "strtoll", "strtoul", "strtoull", "strxfrm",
+      "tan", "tanf", "tanh", "tanhf", "tanhl", "tanl", "tgamma", "tgammaf", "tgammal", "tolower",
+      "toupper", "trunc", "truncf", "truncl", "vfork", "vfprintf", "vfscanf", "vprintf", "vscanf",
+      "vsnprintf", "vsprintf", "vsscanf", "wcschr", "wcscmp", "wcslen", "wcsncmp", "wmemchr", "wmemcmp",
+      "wmemcpy", "wmemmove"};
   static const std::unordered_set<std::string> cxx = {"move", "forward", "move_if_noexcept",
                                                       "addressof", "as_const", "__addressof"};
   const std::string q = lib_qname(sc);

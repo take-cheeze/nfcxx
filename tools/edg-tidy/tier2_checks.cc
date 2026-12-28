@@ -456,6 +456,15 @@ bool run_tier2_checks(const SourceBuffer &buf,
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;
     }
+    /* Not a finding: the token check's one on an enum switch is withdrawn. */
+    if (d.check == "bugprone-switch-missing-default-case") {
+      out_diags.erase(std::remove_if(out_diags.begin(), out_diags.end(),
+                                     [&](const Diagnostic &o) {
+                                       return o.check == d.check && o.line == d.line && o.col == d.col;
+                                     }),
+                      out_diags.end());
+      continue;
+    }
     if (d.check == "bugprone-parent-virtual-call") {
       const size_t paren = buf.text.find('(', at);
       if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
@@ -501,7 +510,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
         --p;
         while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
         const size_t stop = code.find(';', at), colon = code.find(" : ", at);
-        counter = p >= 3 && code.compare(p - 3, 3, "for") == 0 && stop < colon;
+        /* The ` : ` of a range-based for, not of a conditional expression. */
+        counter = p >= 3 && code.compare(p - 3, 3, "for") == 0 && (stop < colon || code.find('?', at) < colon);
       }
       if (counter) {
         const std::string name = sd.entity_name;
