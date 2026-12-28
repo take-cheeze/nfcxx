@@ -1122,10 +1122,11 @@ def _overlay(fs, o):
     f, g = fs
     wants = {"yuv420": "yuv420p", "yuv422": "yuv422p", "yuv444": "yuv444p", "gbrp": "gbrp"}
     want = o.get("format", "yuv420")
-    if want not in wants or wants[want] != f.fmt:
+    packed = want == "rgb" and f.fmt in ("rgb24", "bgr24")
+    if not packed and (want not in wants or wants[want] != f.fmt):
         raise ValueError(f"format={want} would convert {f.fmt}")
-    alpha = {"gbrp": "gbrap"}.get(f.fmt, "yuva" + f.fmt[3:])
-    if g.fmt not in (f.fmt, alpha):
+    alpha = RGBA4 if packed else ({"gbrp": "gbrap"}.get(f.fmt, "yuva" + f.fmt[3:]),)
+    if g.fmt not in (f.fmt, *alpha):
         raise ValueError(f"the inputs are {f.fmt} and {g.fmt}")
     premultiplied = {"straight": False, "0": False, "premultiplied": True, "1": True}.get(o.get("alpha", "straight"))
     if premultiplied is None:
@@ -1142,8 +1143,9 @@ def _overlay(fs, o):
             _both(fs, "overlay", p, x=x >> a, y=y >> b)
         else:
             out = f._name()
-            f._node("alphaover", [f.names[p], g.names[p], g.names[3]], [out], x=x >> a, y=y >> b, sub=[b, a],
-                    premultiplied=int(premultiplied), chroma=int(p > 0 and f.fmt != "gbrp"))
+            q, qa = (g.comps.index(f.comps[p]), g.comps.index("a")) if packed else (p, 3)
+            kind = 3 if packed else 2 if p and f.fmt != "gbrp" else 1
+            f._node("alphaover", [f.names[p], g.names[q], g.names[qa]], [out], x=x >> a, y=y >> b, sub=[b, a], premultiplied=kind * premultiplied)
             f.names[p] = out
     return f
 
@@ -1460,7 +1462,7 @@ FILTERS = {
     "split": ((*ALL, *ALPHA, "bgr0"), ["outputs"], one(_split)),
     "hstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _hstack), "vstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _vstack),
     "xstack": (ALL, ["inputs", "layout", "grid", "shortest", "fill"], _xstack),
-    "overlay": ((*ALL, *YUVA, "gbrap"), ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
+    "overlay": ((*ALL, *YUVA, "gbrap", *RGBA4), ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
     "blend": (PLANAR, [*(f"c{i}_mode" for i in range(4)), "all_mode", *(f"c{i}_expr" for i in range(4)), "all_expr", *(f"c{i}_opacity" for i in range(4)), "all_opacity",
                        "eof_action", "shortest", "repeatlast"], _blend),
     "lut2": (PLANAR, ["c0", "c1", "c2", "c3", "d", "eof_action", "shortest", "repeatlast"], _lut2),

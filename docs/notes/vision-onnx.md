@@ -187,8 +187,8 @@ other plane that is not theirs when the number of threads does not divide the he
 what the filter made before (`hqdn3d`, `lagfun`, `estdif`), what drops frames by their pictures (`thumbnail`, `decimate`, `mpdecimate`), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`), and `deblock`: where one
 row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
-`overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap) on a main image without, straight or premultiplied;
-not a main image with alpha, `format=rgb` or `format=auto`, which may choose a format of its own for the output.
+`overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
+not a main image with alpha, or `format=auto`, which may choose a format of its own for the output.
 Also refused: `stereo3d` to or from alternating frames, to `hdmi`, and from rows to a checkerboard (it reads below the frame); `delogo` with
 pixels that are not square, or up to the right or lower edge (6.1.1 fails); `yaepblur` with sums above 32 bits; `lut3d` files other than `.cube`; `normalize` with `smoothing`, which is over the frames before, and `maskfun` on frames
 of 4K and more, whose sum needs more than 32 bits.

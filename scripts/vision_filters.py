@@ -325,20 +325,21 @@ def _alphaover(g, planes, a):
 
     al, o = (cut(p, range(top - y, bottom - y), range(left - x, right - x)) for p in (al, o))
     under = cut(v, range(top, bottom), range(left, right))
-    mid = 128 if a["chroma"] else 0
-    d = g.add(under, -mid) if a["premultiplied"] and mid else under
-    s = g.mul(d, _negative(g, al))
-    if not a["premultiplied"]:
-        s = g.add(s, g.mul(o, al))
-    got = g.shr(g.mul(g.add(s, 128), 257), 16)  # FAST_DIV255
-    if not a["premultiplied"]:
+    kind = a["premultiplied"]  # 0: straight, else the plane is 1: luma or of planar RGB, 2: chroma, 3: of packed RGB
+    d = g.add(under, -128) if kind == 2 else under
+    w = g.mul(d, _negative(g, al))
+    if not kind:
+        w = g.add(w, g.mul(o, al))
+    got = g.shr(g.mul(g.add(w, 128), 257), 16)  # FAST_DIV255
+    if not kind:
         got = g.clamp(got)  # no more than 255, which the range does not say: the two weights add up to 255
+    elif kind == 2:  # av_clip to -128..128, and 256 does not fit in the byte
+        got = g.add(g.clamp(g.add(g.add(got, o), -128), -128, 128), 128)
+        got = g.clamp(g.where("Greater", got, 255, 0, got))
     else:
-        if mid:  # av_clip to -128..128, and 256 does not fit in the byte
-            got = g.add(g.clamp(g.add(g.add(got, o), -128), -128, 128), 128)
-            got = g.clamp(g.where("Greater", got, 255, 0, got))
-        else:
-            got = g.clamp(g.add(g.add(got, o), -16))
+        got = g.clamp(g.add(g.add(got, o), -16 if kind == 1 else 0))
+        if kind == 3:  # a packed pixel of alpha 0 is left as it is
+            got = g.where("Equal", al, 0, under, got)
     band = g.pick(v, 2, range(top, bottom))
     row = ([g.pick(band, 3, range(left))] if left else []) + [got] + ([g.pick(band, 3, range(right, v.w))] if right < v.w else [])
     rows = ([g.pick(v, 2, range(top))] if top else []) + [_join(g, 3, row)] + ([g.pick(v, 2, range(bottom, v.h))] if bottom < v.h else [])
@@ -725,7 +726,7 @@ WRITTEN = {
     "pad": (("x", "y", "width", "height", "value"), _pad),
     "hstack": ((), _stack(3)), "vstack": ((), _stack(2)),
     "overlay": (("x", "y"), _overlay),
-    "alphaover": (("x", "y", "sub", "premultiplied", "chroma"), _alphaover),
+    "alphaover": (("x", "y", "sub", "premultiplied"), _alphaover),
     "chromashift": (("x", "y", "edge"), _shift),
     "fillborders": (("left", "right", "top", "bottom", "mode", "value"), _fillborders),
     "field": (("type",), _field),

@@ -249,6 +249,8 @@ BRANCHES += [(f"yuv{n}p", f"split[a][b];[b]crop=24:20,negate[c];[a][c]overlay={c
 BRANCHES += [(f, f"split=3[a][b][c];[a]crop={size}:exact=1[u];[b]format={'gbrap' if f == 'gbrp' else 'yuva' + f[3:]}[v];[c]vflip,extractplanes={'g' if f == 'gbrp' else 'y'}[m];"
               f"[v][m]alphamerge[o];[u][o]overlay={at}:format={'gbrp' if f == 'gbrp' else f[:6]}{pm}")
              for f in ("yuv420p", "yuv422p", "yuv444p", "gbrp") for size in ("iw:ih", "27:21") for at in ("5:7", "-11:-6", "500:0") for pm in ("", ":alpha=premultiplied")]
+BRANCHES += [(f, f"split=3[a][b][c];[a]crop={size}:exact=1[u];[b]format={over}[v];[c]vflip,extractplanes=g,format=gray[m];[v][m]alphamerge[o];[u][o]overlay={at}:format=rgb{pm}")
+             for f, over in (("rgb24", "rgba"), ("rgb24", "abgr"), ("bgr24", "bgra"), ("bgr24", "argb")) for size, at in (("iw:ih", "3:5"), ("27:21", "-11:-6")) for pm in ("", ":alpha=premultiplied")]
 BRANCHES += [("yuv420p", c) for c in (
     "extractplanes=y", "extractplanes=u+v[a][b];[a][b]hstack", "extractplanes=y+u+v[y][u][v];[v]negate[w];[y][u][w]mergeplanes=0x001020:yuv420p", "split[a][b];[b]swapuv[c];[a][c]mergeplanes=0x000112:yuv420p",
     "split[a][b];[b]scale=iw/2:ih/2,hflip[c];[a][c]overlay=W-w:H-h", "split[a],hflip[b];[b][a]vstack", "format=gbrp,extractplanes=r+g+b[r][g][b];[r][g][b]mergeplanes=0x102000:format=gbrp,format=yuv444p",
