@@ -80,6 +80,6 @@ for b in pathb gcc; do
   rm -rf store log; printf 'AAAA' >blob.bin
   printf '%b' 'asm(".section .rodata\\n.globl blob\\nblob: .incbin \\"blob.bin\\"\\n.previous\\n");\nint f() { return 1; }\n' >s.cpp
   for _ in 1 2; do "$nfcxx" --backend=$b --cache="$tmp/store" --cache-log=log -c s.cpp -o s.o >/dev/null || fail ".incbin compile"; done
-  if grep -qx hit log; then fail ".incbin unit was cached ($b)"; fi
+  if [ -n "$(ls store/objects 2>/dev/null)" ]; then fail ".incbin unit was cached ($b)"; fi
 done
 echo "objcheck: ok"

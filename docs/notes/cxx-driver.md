@@ -98,7 +98,7 @@ With `--cache-log=FILE` (or `NFCXX_CACHE_LOG=FILE`) as well, each lookup appends
 and `objsame.py`): placement, label names and relocation form are tolerated; instructions, references (anonymous data by
 its bytes), data, symbol attributes, `.init_array` and the unwind tables are not. `scripts/objcheck-edits.rb` makes
 scripted random edits of a program and compares, after each, this cache (both back ends), the Path B function and object
-caches and a precompiled header with the clean build. `tests/objcheck/run.sh` runs both (not in CI yet).
+caches and a precompiled header with the clean build. `tests/objcheck/run.sh` runs both (CI: the driver suites leg).
 
 The object cache's output differs from the whole-module build in alignment NOPs inside functions (a split function
 starts its own object, so its `.p2align 6` loops get other padding). `--padding` tolerates that and nothing else, and
