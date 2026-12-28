@@ -2,6 +2,7 @@
    for the things EDG does not parse: blocks and OpenCL. */
 #include <cstdlib>
 #include <set>
+#include <unordered_map>
 
 #include "ext.h"
 
@@ -258,7 +259,122 @@ void no_escape(const TokenPass &pass) {
   }
 }
 
+/* ---- boost-use-ranges ---- */
+
+/* The text of the tokens [from, to) if they only name an object: a, a.b, p->c. */
+std::string object_name(const std::vector<Tok> &t, size_t from, size_t to) {
+  std::string out;
+  for (size_t i = from; i < to; ++i) {
+    const bool id = is_id(t[i]) || is(t[i], "this");
+    if (((i - from) % 2 == 0) != id) return "";
+    if (!id && !is(t[i], ".") && !is(t[i], "->") && !is(t[i], "::")) return "";
+    /* clang-tidy matches `p->v` for a pointer, not an iterator's `->`, so the
+       file has to show `* p`. */
+    if (is(t[i], "->") && !is(t[i - 1], "this")) {
+      bool pointer = false;
+      for (size_t j = 2; j < t.size() && !pointer; ++j) {
+        pointer = t[j].text == t[i - 1].text && is(t[j - 1], "*") &&
+                  (is_id(t[j - 2]) || is(t[j - 2], ">") || is(t[j - 2], "*"));
+      }
+      if (!pointer) return "";
+    }
+    out += t[i].text;
+  }
+  return (to - from) % 2 == 1 ? out : "";
+}
+
+/* `[from, to)` is x.begin(), std::begin(x) and the like (or with "end").
+   Sets `object` to x and `reverse` for rbegin/rend. */
+bool iterator_of(const std::vector<Tok> &t, size_t from, size_t to, const char *which, std::string &object,
+                 bool &reverse) {
+  if (to < from + 4 || t[to - 1].kind != EDG_TOK_RPAREN) return false;
+  const auto name_is = [&](size_t i) {
+    const std::string &n = t[i].text;
+    if (n == which || n == std::string("c") + which) reverse = false;
+    else if (n == std::string("r") + which || n == std::string("cr") + which) reverse = true;
+    else return false;
+    return true;
+  };
+  if (t[to - 2].kind == EDG_TOK_LPAREN) { /* x.begin() */
+    if (to < from + 5 || !name_is(to - 3) || (!is(t[to - 4], ".") && !is(t[to - 4], "->"))) return false;
+    object = object_name(t, from, to - 4);
+    return !object.empty();
+  }
+  size_t i = from; /* std::begin(x) */
+  if (is(t[i], "std") && is(t[i + 1], "::")) i += 2;
+  if (!name_is(i) || t[i + 1].kind != EDG_TOK_LPAREN) return false;
+  object = object_name(t, i + 2, to - 1);
+  return !object.empty();
+}
+
+void boost_use_ranges(const TokenPass &pass) {
+  const char *const check = "boost-use-ranges";
+  if (!pass.is_cpp || !pass.filter.is_enabled(check)) return;
+  /* The number of iterator ranges an algorithm needs for Boost to have it. */
+  static const std::unordered_map<std::string, int> algorithms = [] {
+    std::unordered_map<std::string, int> m;
+    for (const char *n :
+         {"adjacent_find",  "all_of",         "any_of",           "none_of",          "binary_search",
+          "copy",           "copy_backward",  "copy_if",          "count",            "count_if",
+          "equal_range",    "fill",           "find",             "find_if",          "find_if_not",
+          "for_each",       "generate",       "is_partitioned",   "is_permutation",   "is_sorted",
+          "is_sorted_until", "lower_bound",   "max_element",      "min_element",      "next_permutation",
+          "prev_permutation", "partition",    "partition_copy",   "partition_point",  "random_shuffle",
+          "remove",         "remove_if",      "remove_copy",      "remove_copy_if",   "replace",
+          "replace_if",     "replace_copy",   "replace_copy_if",  "reverse",          "reverse_copy",
+          "sort",           "stable_sort",    "stable_partition", "transform",        "unique",
+          "unique_copy",    "upper_bound",    "make_heap",        "push_heap",        "pop_heap",
+          "sort_heap",      "iota",           "accumulate",       "partial_sum",      "adjacent_difference",
+          "reduce",         "transform_reduce"}) {
+      m[n] = 1;
+    }
+    for (const char *n : {"includes", "merge", "search", "find_end", "find_first_of", "set_difference",
+                          "set_intersection", "set_union", "set_symmetric_difference",
+                          "lexicographical_compare", "equal"}) {
+      m[n] = 2;
+    }
+    return m;
+  }();
+  const std::vector<Tok> &t = pass.toks;
+  std::set<std::string> used; /* using std::x */
+  bool all_std = false;
+  for (size_t i = 0; i + 1 < t.size(); ++i) {
+    if (is(t[i], "using") && is(t[i + 1], "namespace") && i + 2 < t.size() && is(t[i + 2], "std")) all_std = true;
+    if (is(t[i], "using") && is(t[i + 1], "std") && i + 3 < t.size()) used.insert(t[i + 3].text);
+    if (!is_id(t[i]) || t[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const auto found = algorithms.find(t[i].text);
+    if (found == algorithms.end()) continue;
+    size_t start = i;
+    if (i >= 2 && is(t[i - 1], "::")) {
+      if (!is(t[i - 2], "std")) continue;
+      start = i - 2;
+      if (start > 0 && is(t[start - 1], "::")) --start;
+    } else if (i == 0 || is(t[i - 1], ".") || is(t[i - 1], "->") || (!all_std && !used.count(t[i].text))) {
+      continue;
+    }
+    const size_t close = find_matching(t, i + 1);
+    if (close == std::string::npos) continue;
+    std::vector<size_t> cuts = {i + 1}; /* the `(`, the commas, the `)` */
+    for (size_t j = i + 2, depth = 0; j < close && cuts.size() < 5; ++j) {
+      if (t[j].kind == EDG_TOK_LPAREN || t[j].kind == EDG_TOK_LBRACE || t[j].kind == EDG_TOK_LBRACKET) ++depth;
+      else if (t[j].kind == EDG_TOK_RPAREN || t[j].kind == EDG_TOK_RBRACE || t[j].kind == EDG_TOK_RBRACKET) --depth;
+      else if (depth == 0 && t[j].kind == EDG_TOK_COMMA) cuts.push_back(j);
+    }
+    cuts.push_back(close);
+    bool ranges = true;
+    for (int r = 0; r < found->second && ranges; ++r) {
+      const size_t a = 2 * r, b = a + 1;
+      std::string x, y;
+      bool xr = false, yr = false;
+      ranges = b + 1 < cuts.size() && iterator_of(t, cuts[a] + 1, cuts[a + 1], "begin", x, xr) &&
+               iterator_of(t, cuts[b] + 1, cuts[b + 1], "end", y, yr) && x == y && xr == yr;
+    }
+    if (ranges) pass.report(t[start], check, "use a boost version of this algorithm");
+  }
+}
+
 void flow_tokens(const TokenPass &pass) {
+  boost_use_ranges(pass);
   single_work_item_barrier(pass);
   no_escape(pass);
 }
@@ -268,8 +384,9 @@ static RegisterExtension reg({{{"bugprone-unchecked-optional-access", 2, false, 
                                {"altera-single-work-item-barrier", 1, false, nullptr},
                                {"bugprone-no-escape", 1, false, nullptr},
                                {"cppcoreguidelines-owning-memory", 2, false, nullptr},
-                               {"openmp-exception-escape", 2, false, nullptr}},
-                              {"abseil-unchecked-statusor-access", "altera-single-work-item-barrier"},
+                               {"openmp-exception-escape", 2, false, nullptr},
+                               {"boost-use-ranges", 1, false, nullptr}},
+                              {"abseil-unchecked-statusor-access", "altera-single-work-item-barrier", "boost-use-ranges"},
                               {},
                               flow_tokens,
                               flow_post});
