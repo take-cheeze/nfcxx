@@ -719,6 +719,14 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
           sclass_const[in.args[1]] = sym_at(irep, obj->args[1], obj->pc);
+        } else if (kind == Kind::Class && obj != nullptr && sh.sclass_bodies.count(&irep) == 0 &&
+                   !obj->args.empty() && obj->args[0] == in.args[0] &&
+                   (obj->op == mrb::OP_GETCONST || obj->op == mrb::OP_GETMCNST)) {
+          // `class << SomeClass` inside a class/module body: treat as a class/module singleton body (mrbbc_setconst_singleton
+          // checks at run time that the target is a class/module).
+          sh.sclass_self.insert(body);
+          sclass_child.insert(in.args[1]);
+          sclass_const[in.args[1]] = sym_at(irep, obj->args[1], obj->pc);
         }
       }
     }
