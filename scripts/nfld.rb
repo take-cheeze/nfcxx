@@ -204,7 +204,7 @@ module Nfld
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
-    attr_accessor :exec_stack, :archive, :features
+    attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
     attr_reader :elf_flags
 
     def initialize(name, data, base, size)
@@ -561,6 +561,7 @@ module Nfld
       end
       obj = ObjectFile.new("#{@name}(#{name})", data, pos, size)
       obj.archive = File.basename(@name)
+      obj.from_path = path if @thin
       obj
     end
   end
@@ -569,7 +570,7 @@ module Nfld
     attr_accessor :relax, :compress_debug, :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
-                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :fix_843419, :fix_835769, :pack_relative,
+                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
 
     def initialize
@@ -606,6 +607,8 @@ module Nfld
       @gnu_hash = true
       @sysv_hash = false
       @map = nil          # -Map's file, "-" for the standard output
+      @dependency_file = nil
+      @option_files = []  # (version scripts and dynamic lists, for --dependency-file)
       @defsyms = []       # [name, expression, after a -T]
       @wraps = {}         # --wrap: the names
       @version_script = nil # a Names
@@ -811,6 +814,8 @@ module Nfld
       when "-gc-sections" then o.gc = true
       when "-no-gc-sections" then o.gc = false
       when "-print-gc-sections" then o.print_gc = true
+      when "-dependency-file" then o.dependency_file = value.(a)
+      when /\A-dependency-file=(.*)/ then o.dependency_file = $1
       when "-Map" then o.map = value.(a)
       when /\A-Map=(.*)/ then o.map = $1
       when "-M", "-print-map" then o.map = "-"
@@ -818,12 +823,12 @@ module Nfld
       when /\A-defsym=(.*)/ then o.defsyms << (defsym($1) << !o.scripts.empty?)
       when "-wrap" then o.wraps[value.(a)] = true
       when /\A-wrap=(.*)/ then o.wraps[$1] = true
-      when "-version-script" then o.version_script = names_file(value.(a), o.version_script)
-      when /\A-version-script=(.*)/ then o.version_script = names_file($1, o.version_script)
+      when "-version-script" then o.version_script = names_file(o.option_files.push(value.(a)).last, o.version_script)
+      when /\A-version-script=(.*)/ then o.version_script = names_file(o.option_files.push($1).last, o.version_script)
       when "-dynamic-list", /\A-dynamic-list=(.*)/
-        o.dynamic_lists = names_file($1 || value.(a), o.dynamic_lists)
+        o.dynamic_lists = names_file(o.option_files.push($1 || value.(a)).last, o.dynamic_lists)
         o.list_binds = true
-      when /\A-export-dynamic-symbol-list=(.*)/ then o.dynamic_lists = names_file($1, o.dynamic_lists)
+      when /\A-export-dynamic-symbol-list=(.*)/ then o.dynamic_lists = names_file(o.option_files.push($1).last, o.dynamic_lists)
       when "-export-dynamic-symbol" then (o.dynamic_lists ||= Names.new).add(value.(a), nil)
       when /\A-export-dynamic-symbol=(.*)/ then (o.dynamic_lists ||= Names.new).add($1, nil)
       when "-exclude-libs" then o.excluded.concat(value.(a).split(/[,:]/))
@@ -1253,6 +1258,7 @@ module Nfld
       @elf_flags = 0
       @riscv_paired = nil
       @objects = []
+      @read_files = {} # (for --dependency-file)
       @globals = {}
       @groups = {}
       @loads = []      # the archive members to read: [archive, place, the name that asks for it]
@@ -1360,6 +1366,18 @@ module Nfld
       check
       write
       write_map unless @o.map.nil?
+      write_dependencies unless @o.dependency_file.nil?
+    end
+
+    # --dependency-file: a rule of make for the output with every file that was read, and an empty one for each, so that
+    # make goes on when one is gone (as GNU ld writes it)
+    def write_dependencies
+      files = (@read_files.keys + @o.option_files).uniq
+      text = "#{@o.out}:".dup
+      files.each { |f| text << " \\\n  " << f }
+      text << "\n"
+      files.each { |f| text << "\n" << f << ":\n" }
+      File.binwrite(@o.dependency_file, text)
     end
 
     # (code of the linker's own between the inputs': AArch64's)
@@ -1450,6 +1468,7 @@ module Nfld
 
     def read_file(path, whole)
       raise Error, "cannot open #{path}" unless File.file?(path)
+      @read_files[path] = true
       data = File.binread(path)
       if data.start_with?("!<arch>\n") || data.start_with?("!<thin>\n")
         add_archive(Archive.new(path, data), whole)
@@ -1564,6 +1583,7 @@ module Nfld
         path = File.join(d, soname)
         next if d.empty? || !File.file?(path)
         data = File.binread(path)
+        @read_files[path] = true
         return SharedFile.new(path, data) if data.start_with?("\x7fELF\x02\x01".b) && data.byteslice(18, 2).unpack1("v") == @machine
       end
       nil
@@ -1649,6 +1669,7 @@ module Nfld
 
     def add_object(obj)
       puts obj.name if @o.trace
+      @read_files[obj.from_path] = true unless obj.from_path.nil?
       check_machine(obj)
       obj.tables = [] unless @o.wrapper.nil? || @o.relocatable
       obj.read(@groups)
@@ -3661,6 +3682,7 @@ module Nfld
       tables = @kept.map { |out| relocation_table(out) }
       check
       write(tables)
+      write_dependencies unless @o.dependency_file.nil?
     end
 
     # The output's sections, in the order in which the inputs have them

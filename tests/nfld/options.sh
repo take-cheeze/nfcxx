@@ -412,5 +412,14 @@ says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_rel
 gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
 says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 
+# --dependency-file: every file that was read, as GNU ld writes them
+echo 'int dep_a(void) { return 3; }' > dep_a.c; echo 'int dep_a(void); void _start(void) { dep_a(); }' > dep_m.c
+gcc -c -fno-pic dep_a.c dep_m.c && ar rcs libdep.a dep_a.o
+ruby "$repo/scripts/nfld.rb" -static dep_m.o libdep.a -o dep_out --dependency-file=dep.new && ld -static dep_m.o libdep.a -o dep_out --dependency-file=dep.ref
+if cmp -s dep.ref dep.new; then ok; else bad "--dependency-file differs from GNU ld's"; diff dep.ref dep.new | head; fi
+echo '{ dep_a; };' > dep.list; echo 'INPUT(libdep.a)' > dep.ld
+ruby "$repo/scripts/nfld.rb" -static dep_m.o dep.ld -o dep_out --dynamic-list=dep.list -dependency-file dep.new
+says "--dependency-file: scripts and option files" "4" sh -c "grep -c -E '^(dep_m\.o|dep\.ld|libdep\.a|dep\.list):$' dep.new"
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

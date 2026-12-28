@@ -54,6 +54,7 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   `--warn-unresolved-symbols` (such a name is 0).
 - `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
+- `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
 
 ## One object of several: `-r`
