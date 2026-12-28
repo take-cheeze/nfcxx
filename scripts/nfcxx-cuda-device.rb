@@ -1041,7 +1041,11 @@ class CudaDevicePlan
   # the image IMAGE of the IR: pathb-c-emit's C, compiled with the scheduler to a shared object, and packed
   def cpu_image_cmds(ir, opts, image)
     run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", *opts, "--out=#{@dev}.kernels.c", ir)
-    run_cmd(*cpu_cc, "-shared", "#{@dev}.kernels.c", "#{cpu_dir}/kernel_rt.c", "-o", "#{@dev}.kernels.so", *(hexagon? ? [] : ["-lm"]))
+    if hexagon?   # an object: the runtime links the program's modules with the DSP's side of it (lib/cuda/cpu/hexagon)
+      run_cmd(*cpu_cc, "-DNFC_TABLE=static", "-c", "#{@dev}.kernels.c", "-o", "#{@dev}.kernels.so")
+    else
+      run_cmd(*cpu_cc, "-shared", "#{@dev}.kernels.c", "#{cpu_dir}/kernel_rt.c", "-o", "#{@dev}.kernels.so", "-lm")
+    end
     run_cmd(cpu_emit, "--pack=#{image}", "--arch=#{cpu_arch}", "#{@dev}.kernels.so")
   end
 

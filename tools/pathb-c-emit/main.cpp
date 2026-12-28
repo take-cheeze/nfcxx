@@ -991,8 +991,10 @@ int run(const Input &in) {
   o << "};\nstatic const nfc_var nfc_v[] = {\n";
   for (const string &v : m.vars) o << "  {" << c_string(v) << ", " << m.data[v].off << ", " << m.data[v].size << "},\n";
   o << "  {0, 0, 0}};\n";
-  o << "__attribute__((visibility(\"default\"))) const nfc_module nfc_module_table = {NFC_MAGIC, " << roots.size() << ", nfc_k, " << m.vars.size() << ", nfc_v, nfc_globals, "
+  o << "NFC_TABLE const nfc_module nfc_module_table = {NFC_MAGIC, " << roots.size() << ", nfc_k, " << m.vars.size() << ", nfc_v, nfc_globals, "
     << m.globals.size() << ", nfc_work_size, nfc_run_blocks};\n";
+  // where several modules are linked into one program, it finds them here
+  o << "static const nfc_module *const nfc_module_ref __attribute__((used, section(\"nfc_modules\"))) = &nfc_module_table;\n";
   return o ? 0 : 1;
 }
 

@@ -80,6 +80,11 @@ typedef struct {
   int (*run_blocks)(const nfc_launch *l, u64 first, u64 last, void *work);
 } nfc_module;
 #define NFC_MAGIC 0x4b43464eu   // "NFCK"
+// A module's table: the symbol nfc_module_table of its shared object. Where modules are linked into one program (-DNFC_TABLE=static,
+// the Hexagon target) the section nfc_modules has a pointer to each.
+#ifndef NFC_TABLE
+#define NFC_TABLE __attribute__((visibility("default")))
+#endif
 enum { NFC_K_SYNC = 1, NFC_K_DYN = 2 };   // the kernel waits somewhere (it needs fibers); it has dynamic shared memory
 
 NFC_INLINE u32 nfc_float_bits(nfc_thr *T, f32 x) { (void)T; union { f32 f; u32 u; } v; v.f = x; return v.u; }

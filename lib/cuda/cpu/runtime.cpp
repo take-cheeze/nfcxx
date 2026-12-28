@@ -6,6 +6,12 @@
 // ("arch NAME", a line) and a shared object that tools/pathb-c-emit's C was compiled to. An image for this processor is loaded
 // here; its kernels run on the threads of this process and device memory is the host's.
 //
+// An image for a Hexagon DSP is an object instead. At the first call that needs the device, the runtime links the objects of all
+// images with the DSP's side (build/cuda-hexagon, scripts/setup-cuda-hexagon.sh) into a program, loads it on the Hexagon worker of
+// tools/onnx-remote-workers (NFCXX_HEXAGON_WORKER=HOST:PORT) and sends it commands (lib/cuda/cpu/hexagon/skel.c). Device memory is
+// the DSP's then: a device pointer is an address there, and only copies read it. Host memory of cudaHostAlloc has a copy on the
+// DSP, which a launch brings up to date before it and reads back after it.
+//
 // Everything is done when its call returns: a launch runs its blocks on the workers and waits for them.
 #include "../../vulkan/cuda_runtime.h"
 
@@ -14,6 +20,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +35,8 @@
 #include <thread>
 #include <vector>
 
+#include "../../../3rd/onnx-remote-transport/remote_transport.h"
+#include "hexagon/hexagon_protocol.h"
 #include "nfcxx_kernel.h"
 
 struct nfcxx_vk_stream { int unused; };
@@ -35,13 +44,23 @@ struct nfcxx_vk_event { int unused; };
 struct nfcxx_vk_library;
 struct nfcxx_vk_kernel {
   std::string name;
-  const nfc_kernel *k = nullptr;
+  const nfc_kernel *k = nullptr;        // on this processor
   nfcxx_vk_library *lib = nullptr;
+  // what a launch needs of it (on the DSP: known once the program is there)
+  bool known = false;
+  uint32_t args_size = 0, shared_size = 0, index = 0;
+  std::vector<uint32_t> params;         // offset and size of each
 };
 struct nfcxx_vk_library {
   void *handle = nullptr;
+  int fd = -1;
   const nfc_module *mod = nullptr;
   std::map<std::string, std::unique_ptr<nfcxx_vk_kernel>> kernels;
+  // a module of the DSP's program
+  bool remote = false;
+  uint32_t module = 0;
+  std::string object;
+  std::map<std::string, std::pair<uint32_t, uint32_t>> vars;   // address and size
 };
 namespace {
 struct Launch {
@@ -60,12 +79,19 @@ struct nfcxx_vk_exec {
 
 namespace {
 
+struct Ctx;
+Ctx *ctx();
 std::recursive_mutex g_lock;
 using Lock = std::lock_guard<std::recursive_mutex>;
 cudaError_t g_last = cudaSuccess;
 std::atomic<bool> g_ended{false};
+int g_trace = [] { const char *t = std::getenv("NFCXX_CPU_TRACE"); return t ? std::atoi(t) : 0; }();
 cudaError_t fail(cudaError_t e) {
-  if (e != cudaSuccess) { Lock g(g_lock); g_last = e; }
+  if (e != cudaSuccess) {
+    Lock g(g_lock);
+    g_last = e;
+    if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: error %d\n", static_cast<int>(e));
+  }
   return e;
 }
 
@@ -121,13 +147,24 @@ struct Ctx {
   std::vector<std::vector<unsigned char>> work;   // a worker's memory for the threads of a block
   std::map<uintptr_t, std::pair<size_t, bool>> buffers;   // address -> (size, of the host)
   size_t used = 0;
+  int trace = 0;
+  std::map<std::string, std::pair<double, uint64_t>> times;
+  void report() const {
+    std::vector<std::pair<double, std::string>> v;
+    double all = 0;
+    for (const auto &t : times) { v.push_back({t.second.first, t.first}); all += t.second.first; }
+    std::sort(v.rbegin(), v.rend());
+    std::fprintf(stderr, "nfcxx-cpu: %.1f ms in kernels\n", all);
+    for (const auto &t : v) std::fprintf(stderr, "  %10.1f ms %8llu launches  %s\n", t.first, static_cast<unsigned long long>(times.at(t.second).second), t.second.c_str());
+  }
   Ctx() {
+    if (const char *t = std::getenv("NFCXX_CPU_TRACE")) trace = std::atoi(t);
     const char *e = std::getenv("NFCXX_CPU_THREADS");
     unsigned n = e && *e ? static_cast<unsigned>(std::atoi(e)) : std::thread::hardware_concurrency();
     n = std::max(1u, std::min(n, 256u));
     pool = std::make_unique<Pool>(n);
     work.resize(n);
-    std::atexit([] { g_ended = true; });   // as the other runtimes: the device is gone when the program ends
+    std::atexit([] { g_ended = true; if (ctx()->trace) ctx()->report(); });   // as the other runtimes: the device is gone when the program ends
   }
   cudaError_t launch(const Launch &l) {
     nfc_launch nl{};
@@ -145,17 +182,394 @@ struct Ctx {
     const uint64_t step = std::max<uint64_t>(1, blocks / (workers * 8ull));
     std::atomic<uint64_t> next{0};
     std::atomic<int> bad{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    if (trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %ux%ux%u blocks of %ux%ux%u ...\n", l.kernel->name.c_str(), l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
     pool->run([&](unsigned i) {
       if (work[i].size() < need) work[i].resize(need);
       for (uint64_t b; (b = next.fetch_add(step)) < blocks;)
         if (mod->run_blocks(&nl, b, std::min(blocks, b + step), work[i].data())) bad = 1;
     }, workers);
+    if (trace) {   // NFCXX_CPU_TRACE=1: the time of each kernel at the end; 2: each launch as it is made, too
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      auto &e = times[l.kernel->name];
+      e.first += ms;
+      e.second++;
+      if (trace > 1) std::fprintf(stderr, "nfcxx-cpu: %s %.3f ms%s\n", l.kernel->name.c_str(), ms, bad ? " FAILED" : "");
+    }
     return bad ? cudaErrorLaunchFailure : cudaSuccess;
   }
 };
 Ctx *ctx() {
   static Ctx *c = new Ctx;
   return c;
+}
+
+// ---- a Hexagon DSP as the device
+struct Remote;
+extern Remote *g_remote;   // not null once an image for a DSP is there
+void remote_bye();
+struct Remote {
+  std::vector<nfcxx_vk_library *> libs;
+  bool up = false;
+  std::string host, id;
+  uint16_t port = 0;
+  int fd = -1;
+  std::map<uintptr_t, size_t> dev;                   // device memory: address -> size
+  struct Pin { char *host; uint32_t dev; size_t n; std::vector<unsigned char> last; };
+  std::map<uintptr_t, Pin> pins;                     // host memory with a copy on the DSP, by its host address
+  size_t used = 0;
+  struct Cmd { uint32_t op; std::string body; size_t answer; };
+  struct Ans { uint32_t status; std::string body; };
+
+  static void put(std::string &b, uint32_t v) { b.append(reinterpret_cast<const char *>(&v), 4); }
+  static uint32_t get(const std::string &b, size_t at) { uint32_t v = 0; if (at + 4 <= b.size()) std::memcpy(&v, b.data() + at, 4); return v; }
+  static cudaError_t status(uint32_t s) { return s == 0 ? cudaSuccess : s == 2 /* AEE_ENOMEMORY */ ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure; }
+
+  bool talk(onnx_remote::Request &rq, onnx_remote::Response &rs) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      std::string err;
+      if (fd < 0) fd = onnx_remote::connect_tcp(host, port);
+      if (fd >= 0 && onnx_remote::send_request(fd, rq, err) && onnx_remote::receive_response(fd, rs, err)) {
+        if (!rs.ok) std::fprintf(stderr, "nfcxx: the Hexagon worker: %s\n", rs.error.c_str());
+        return rs.ok;
+      }
+      if (fd >= 0) onnx_remote::close_socket(fd);
+      fd = -1;
+      if (attempt) std::fprintf(stderr, "nfcxx: the Hexagon worker at %s:%u: %s\n", host.c_str(), port, err.empty() ? "no connection" : err.c_str());
+    }
+    return false;
+  }
+  // The commands in as few runs as their sizes allow; one answer for each that ran. The first that fails ends it.
+  cudaError_t exec(const std::vector<Cmd> &cmds, std::vector<Ans> &out) {
+    size_t at = 0;
+    while (at < cmds.size()) {
+      std::string in(8, 0);
+      size_t answers = 8, n = 0;
+      for (; at + n < cmds.size(); n++) {
+        const Cmd &c = cmds[at + n];
+        const size_t body = (c.body.size() + 7) / 8 * 8, ans = 8 + (c.answer + 7) / 8 * 8;
+        if (in.size() + 8 + body > NFC_IO_BYTES || answers + ans > NFC_IO_BYTES) break;
+        put(in, c.op);
+        put(in, static_cast<uint32_t>(body));
+        in += c.body;
+        in.resize(in.size() + body - c.body.size(), 0);
+        answers += ans;
+      }
+      if (n == 0) return cudaErrorInvalidValue;   // a command that is too long for a run: the callers cut their data
+      const uint32_t magic = NFC_CMD_MAGIC, count = static_cast<uint32_t>(n);
+      std::memcpy(&in[0], &magic, 4);
+      std::memcpy(&in[4], &count, 4);
+      in.resize(NFC_IO_BYTES, 0);
+      onnx_remote::Request rq;
+      rq.op = "run_compiled";
+      rq.artifact_id = id;
+      rq.inputs.resize(1);
+      rq.inputs[0].shape = {static_cast<int64_t>(NFC_IO_BYTES)};
+      rq.inputs[0].dtype = 2;
+      rq.inputs[0].raw_data.assign(in.begin(), in.end());
+      onnx_remote::Response rs;
+      if (!talk(rq, rs) || rs.outputs.empty()) return cudaErrorUnknown;
+      const std::string o(rs.outputs[0].raw_data.begin(), rs.outputs[0].raw_data.end());
+      if (get(o, 0) != NFC_CMD_MAGIC) return cudaErrorUnknown;
+      const uint32_t done = get(o, 4);
+      size_t p = 8;
+      for (uint32_t i = 0; i < done; i++) {
+        const uint32_t st = get(o, p), len = get(o, p + 4);
+        if (p + 8 + len > o.size()) return cudaErrorUnknown;
+        out.push_back({st, o.substr(p + 8, len)});
+        p += 8 + len;
+        if (st) return status(st);
+      }
+      if (done != n) return cudaErrorUnknown;
+      at += n;
+    }
+    return cudaSuccess;
+  }
+  cudaError_t one(uint32_t op, const std::string &body, size_t answer, std::string *ans = nullptr) {
+    std::vector<Ans> out;
+    const cudaError_t e = exec({Cmd{op, body, answer}}, out);
+    if (e == cudaSuccess && ans) *ans = out.at(0).body;
+    return e;
+  }
+
+  static std::string slurp(const std::string &path) {
+    std::string d;
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+      char b[65536];
+      for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;) d.append(b, n);
+      std::fclose(f);
+    }
+    return d;
+  }
+  static std::string quoted(const std::string &s) {
+    std::string r = "'";
+    for (char c : s) r += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return r + "'";
+  }
+  // The program: the modules linked with the DSP's side, loaded on the worker, and what it says of its kernels.
+  cudaError_t connect() {
+    if (up) return cudaSuccess;
+    const char *w = std::getenv("NFCXX_HEXAGON_WORKER");
+    const std::string at = w ? w : "";
+    const size_t colon = at.rfind(':');
+    if (colon == std::string::npos) { std::fprintf(stderr, "nfcxx: NFCXX_HEXAGON_WORKER=HOST:PORT names the Hexagon worker that runs the kernels\n"); return cudaErrorNoDevice; }
+    host = at.substr(0, colon);
+    port = static_cast<uint16_t>(std::atoi(at.c_str() + colon + 1));
+    std::string skel;
+    if (const char *s = std::getenv("NFCXX_CUDA_HEXAGON_SKEL")) skel = s;
+    else {
+      Dl_info info;
+      if (dladdr(reinterpret_cast<void *>(&cudaGetLastError), &info) && info.dli_fname) skel = std::string(info.dli_fname);
+      skel = skel.substr(0, skel.rfind('/') == std::string::npos ? 0 : skel.rfind('/')) + "/cuda-hexagon";
+    }
+    std::vector<std::string> tc;
+    {
+      const std::string t = slurp(skel + "/toolchain.txt");
+      for (size_t p = 0; p < t.size();) { const size_t e = t.find('\n', p); tc.push_back(t.substr(p, e - p)); p = e == std::string::npos ? t.size() : e + 1; }
+    }
+    if (tc.size() < 3) { std::fprintf(stderr, "nfcxx: %s is not there: run scripts/setup-cuda-hexagon.sh (or set NFCXX_CUDA_HEXAGON_SKEL)\n", (skel + "/toolchain.txt").c_str()); return cudaErrorNoDevice; }
+    const char *tmp = std::getenv("TMPDIR");
+    std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/nfcxx-hexagon-XXXXXX";
+    if (!mkdtemp(&dir[0])) return cudaErrorUnknown;
+    std::string cmd = quoted(tc[0]) + " -Bdynamic -shared -export-dynamic -o " + quoted(dir + "/tg_graph.so") + " " + quoted(skel + "/skel_rpc.o") + " " + quoted(skel + "/skel.o") + " " +
+                      quoted(skel + "/kernel_rt.o");
+    for (size_t i = 0; i < libs.size(); i++) {
+      const std::string o = dir + "/m" + std::to_string(i) + ".o";
+      FILE *f = std::fopen(o.c_str(), "wb");
+      if (!f || std::fwrite(libs[i]->object.data(), 1, libs[i]->object.size(), f) != libs[i]->object.size()) return cudaErrorUnknown;
+      std::fclose(f);
+      libs[i]->module = static_cast<uint32_t>(i);
+      cmd += " " + quoted(o);
+    }
+    cmd += " " + quoted(tc[1] + "/libm.a") + " " + quoted(tc[1] + "/libgcc.a") + " " + quoted(tc[1] + "/libgcc.so") + " 1>&2";
+    if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "nfcxx: the program for the DSP does not link (%s)\n", dir.c_str()); return cudaErrorInvalidKernelImage; }
+    const std::string so = slurp(dir + "/tg_graph.so");
+    const std::string io = std::to_string(NFC_IO_BYTES);
+    const std::string program = "ncalls 1\nthreads 4\noutput_bytes " + io + "\noutput_align 128\ninput 0 2 " + io + " 0\noutput 2 " + io + " " + io + "\n";
+    std::string arch = tc[2];
+    for (char &c : arch) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    std::string art = "TGHX" + arch + std::string(1, '\0');
+    auto file = [&](const std::string &name, const std::string &data) {
+      put(art, static_cast<uint32_t>(name.size()));
+      art += name;
+      const uint64_t n = data.size();
+      art.append(reinterpret_cast<const char *>(&n), 8);
+      art += data;
+    };
+    put(art, 3);
+    file("tg_graph.so", so);
+    file("blob.bin", std::string(1, '\0'));
+    file("program.txt", program);
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : art) h = (h ^ c) * 1099511628211ull;
+    char name[32];
+    std::snprintf(name, sizeof name, "cuda%016llx", static_cast<unsigned long long>(h));
+    id = name;
+    for (const char *f : {"/tg_graph.so"}) std::remove((dir + f).c_str());
+    for (size_t i = 0; i < libs.size(); i++) std::remove((dir + "/m" + std::to_string(i) + ".o").c_str());
+    rmdir(dir.c_str());
+    onnx_remote::Request rq;
+    rq.op = "load_compiled";
+    rq.artifact_id = id;
+    rq.artifact.assign(art.begin(), art.end());
+    onnx_remote::Response rs;
+    if (!talk(rq, rs)) return cudaErrorNoDevice;
+    up = true;
+    std::atexit(remote_bye);   // the worker keeps a program until it is told otherwise
+
+    std::string a;
+    std::string all(4, '\xff');
+    if (one(NFC_OP_INFO, all, 8, &a) != cudaSuccess || get(a, 0) != libs.size() || get(a, 4) != NFC_IO_BYTES) { up = false; return cudaErrorInvalidKernelImage; }
+    for (size_t m = 0; m < libs.size(); m++) {
+      std::string q;
+      put(q, static_cast<uint32_t>(m));
+      if (one(NFC_OP_INFO, q, NFC_IO_BYTES - 64, &a) != cudaSuccess) { up = false; return cudaErrorInvalidKernelImage; }
+      size_t p = 0;
+      auto word = [&] { const uint32_t v = get(a, p); p += 4; return v; };
+      auto text = [&] { const uint32_t n = word(); std::string s = a.substr(std::min(p, a.size()), n); p += (n + 3) / 4 * 4; return s; };
+      const uint32_t nk = word();
+      for (uint32_t i = 0; i < nk; i++) {
+        const std::string n = text();
+        auto &k = libs[m]->kernels[n];
+        if (!k) { k = std::make_unique<nfcxx_vk_kernel>(); k->name = n; k->lib = libs[m]; }
+        k->args_size = word();
+        k->shared_size = word();
+        word();
+        const uint32_t np = word();
+        k->params.clear();
+        for (uint32_t j = 0; j < 2 * np; j++) k->params.push_back(word());
+        k->index = i;
+        k->known = true;
+        if (g_trace > 1) std::fprintf(stderr, "nfcxx-cpu: module %zu kernel %u %s\n", m, i, n.c_str());
+      }
+      const uint32_t nv = word();
+      for (uint32_t i = 0; i < nv; i++) { const std::string n = text(); const uint32_t addr = word(), size = word(); libs[m]->vars[n] = {addr, size}; }
+    }
+    return cudaSuccess;
+  }
+
+  bool is_dev(const void *p) const {
+    auto it = dev.upper_bound(reinterpret_cast<uintptr_t>(p));
+    if (it == dev.begin()) return false;
+    --it;
+    return reinterpret_cast<uintptr_t>(p) < it->first + std::max<size_t>(1, it->second);
+  }
+  Pin *pin_of(const void *p) {
+    auto it = pins.upper_bound(reinterpret_cast<uintptr_t>(p));
+    if (it == pins.begin()) return nullptr;
+    --it;
+    return reinterpret_cast<uintptr_t>(p) < it->first + std::max<size_t>(1, it->second.n) ? &it->second : nullptr;
+  }
+  cudaError_t alloc(void **p, size_t size, bool pinned) {
+    if (cudaError_t e = connect()) return e;
+    if (size > 0x7fffffffu) return cudaErrorMemoryAllocation;
+    std::string q, a;
+    put(q, static_cast<uint32_t>(std::max<size_t>(size, 8)));
+    if (cudaError_t e = one(NFC_OP_ALLOC, q, 4, &a)) return e;
+    const uint32_t addr = get(a, 0);
+    used += size;
+    if (!pinned) { dev[addr] = size; *p = reinterpret_cast<void *>(static_cast<uintptr_t>(addr)); return cudaSuccess; }
+    void *m = nullptr;
+    if (posix_memalign(&m, 4096, std::max<size_t>(size, 1))) return cudaErrorMemoryAllocation;
+    std::memset(m, 0, size);
+    pins[reinterpret_cast<uintptr_t>(m)] = Pin{static_cast<char *>(m), addr, size, std::vector<unsigned char>(size, 0)};
+    fill(reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), 0, size);
+    *p = m;
+    return cudaSuccess;
+  }
+  cudaError_t release(void *p) {
+    if (!p) return cudaSuccess;
+    uint32_t addr;
+    if (auto it = pins.find(reinterpret_cast<uintptr_t>(p)); it != pins.end()) {
+      addr = it->second.dev;
+      used -= it->second.n;
+      std::free(it->second.host);
+      pins.erase(it);
+    } else if (auto d = dev.find(reinterpret_cast<uintptr_t>(p)); d != dev.end()) {
+      addr = static_cast<uint32_t>(d->first);
+      used -= d->second;
+      dev.erase(d);
+    } else {
+      return cudaErrorInvalidValue;
+    }
+    std::string q;
+    put(q, addr);
+    return one(NFC_OP_FREE, q, 0);
+  }
+  cudaError_t write(uint32_t addr, const char *src, size_t n) {
+    std::vector<Cmd> cmds;
+    const size_t step = NFC_IO_BYTES - 64;
+    for (size_t o = 0; o < n; o += step) {
+      const size_t k = std::min(step, n - o);
+      std::string q;
+      put(q, addr + static_cast<uint32_t>(o));
+      put(q, static_cast<uint32_t>(k));
+      q.append(src + o, k);
+      cmds.push_back({NFC_OP_WRITE, q, 0});
+    }
+    std::vector<Ans> out;
+    return exec(cmds, out);
+  }
+  cudaError_t read(char *dst, uint32_t addr, size_t n) {
+    std::vector<Cmd> cmds;
+    const size_t step = NFC_IO_BYTES - 64;
+    for (size_t o = 0; o < n; o += step) {
+      std::string q;
+      put(q, addr + static_cast<uint32_t>(o));
+      put(q, static_cast<uint32_t>(std::min(step, n - o)));
+      cmds.push_back({NFC_OP_READ, q, std::min(step, n - o)});
+    }
+    std::vector<Ans> out;
+    if (cudaError_t e = exec(cmds, out)) return e;
+    for (size_t i = 0, o = 0; i < out.size(); i++, o += step) std::memcpy(dst + o, out[i].body.data(), std::min(step, n - o));
+    return cudaSuccess;
+  }
+  cudaError_t fill(void *p, int v, size_t n) {
+    std::string q;
+    put(q, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)));
+    put(q, static_cast<uint32_t>(v));
+    put(q, static_cast<uint32_t>(n));
+    return one(NFC_OP_FILL, q, 0);
+  }
+  cudaError_t copy(void *dst, const void *src, size_t n, cudaMemcpyKind kind) {
+    bool d = kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice, s = kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice;
+    if (kind == cudaMemcpyDefault) { d = is_dev(dst); s = is_dev(src); }
+    if (!n) return cudaSuccess;
+    if (d || s) if (cudaError_t e = connect()) return e;
+    if (d && s) {
+      std::string q;
+      put(q, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)));
+      put(q, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)));
+      put(q, static_cast<uint32_t>(n));
+      return one(NFC_OP_COPY, q, 0);
+    }
+    if (d) return write(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)), static_cast<const char *>(src), n);
+    if (s) return read(static_cast<char *>(dst), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)), n);
+    std::memmove(dst, src, n);
+    return cudaSuccess;
+  }
+  // Launches in their order, as one list of commands: the host memory that changed goes first, and all of it is read back last.
+  cudaError_t launch(const std::vector<const Launch *> &ls, std::map<std::string, std::pair<double, uint64_t>> *times) {
+    if (cudaError_t e = connect()) return e;
+    std::vector<Cmd> cmds;
+    const size_t small = 4096;   // host memory above this is not watched: a copy brings it over
+    for (auto &pp : pins) {
+      Pin &p = pp.second;
+      if (p.n > small || std::memcmp(p.host, p.last.data(), p.n) == 0) continue;
+      std::string q;
+      put(q, p.dev);
+      put(q, static_cast<uint32_t>(p.n));
+      q.append(p.host, p.n);
+      cmds.push_back({NFC_OP_WRITE, q, 0});
+    }
+    const size_t first = cmds.size();
+    for (const Launch *l : ls) {
+      if (!l->kernel->known) return cudaErrorInvalidDeviceFunction;
+      std::string q;
+      put(q, l->kernel->lib->module);
+      put(q, l->kernel->index);
+      for (unsigned v : {l->grid.x, l->grid.y, l->grid.z, l->block.x, l->block.y, l->block.z}) put(q, v);
+      put(q, l->smem);
+      put(q, static_cast<uint32_t>(l->args.size()));
+      q.append(reinterpret_cast<const char *>(l->args.data()), l->args.size());
+      cmds.push_back({NFC_OP_LAUNCH, q, 8});
+    }
+    const size_t reads = cmds.size();
+    std::vector<Pin *> watched;
+    for (auto &pp : pins) {
+      Pin &p = pp.second;
+      if (p.n > small) continue;
+      std::string q;
+      put(q, p.dev);
+      put(q, static_cast<uint32_t>(p.n));
+      cmds.push_back({NFC_OP_READ, q, p.n});
+      watched.push_back(&p);
+    }
+    std::vector<Ans> out;
+    const cudaError_t e = exec(cmds, out);
+    for (size_t i = first; i < reads && i < out.size(); i++) {
+      uint64_t us = 0;
+      if (out[i].body.size() >= 8) std::memcpy(&us, out[i].body.data(), 8);
+      if (times) { auto &t = (*times)[ls[i - first]->kernel->name]; t.first += static_cast<double>(us) / 1e3; t.second++; }
+    }
+    for (size_t i = reads; i < out.size(); i++) {
+      Pin &p = *watched[i - reads];
+      if (out[i].status || out[i].body.size() < p.n) continue;
+      std::memcpy(p.host, out[i].body.data(), p.n);
+      std::memcpy(p.last.data(), out[i].body.data(), p.n);
+    }
+    return e;
+  }
+};
+Remote *g_remote = nullptr;
+void remote_bye() {
+  if (!g_remote || !g_remote->up) return;
+  onnx_remote::Request bye;
+  bye.op = "unload";
+  bye.artifact_id = g_remote->id;
+  onnx_remote::Response r;
+  g_remote->talk(bye, r);
+  g_ended = true;
 }
 
 std::map<const void *, nfcxx_vk_kernel *> &named() {
@@ -167,13 +581,14 @@ nfcxx_vk_kernel *kernel_of(const void *func) {
   return it == named().end() ? nullptr : it->second;
 }
 void pack(Launch &l, void **args) {
-  const nfc_kernel *k = l.kernel->k;
-  l.args.assign(std::max<size_t>(8, k->args_size), 0);
-  for (uint32_t i = 0; i < k->nparams; i++) std::memcpy(l.args.data() + k->params[2 * i], args[i], k->params[2 * i + 1]);
+  const nfcxx_vk_kernel *k = l.kernel;
+  l.args.assign(std::max<size_t>(8, (k->args_size + 7) / 8 * 8), 0);
+  for (size_t i = 0; i < k->params.size() / 2; i++) std::memcpy(l.args.data() + k->params[2 * i], args[i], k->params[2 * i + 1]);
 }
 cudaError_t allocate(void **p, size_t size, bool host) {
   Lock g(g_lock);
   if (g_ended) return fail(cudaErrorInitializationError);
+  if (g_remote) return fail(g_remote->alloc(p, size, host));
   void *m = nullptr;
   if (posix_memalign(&m, 4096, std::max<size_t>(size, 1))) return fail(cudaErrorMemoryAllocation);
   ctx()->buffers[reinterpret_cast<uintptr_t>(m)] = {size, host};
@@ -184,6 +599,7 @@ cudaError_t allocate(void **p, size_t size, bool host) {
 cudaError_t release(void *p) {
   Lock g(g_lock);
   if (g_ended) return fail(cudaErrorInitializationError);
+  if (g_remote) return fail(g_remote->release(p));
   if (!p) return cudaSuccess;
   auto it = ctx()->buffers.find(reinterpret_cast<uintptr_t>(p));
   if (it == ctx()->buffers.end()) return fail(cudaErrorInvalidValue);
@@ -246,13 +662,20 @@ cudaError_t cudaDeviceSynchronize(void) { return cudaSuccess; }
 cudaError_t cudaDeviceGetAttribute(int *v, cudaDeviceAttr a, int) {
   Lock g(g_lock);
   if (a == cudaDevAttrMaxThreadsPerBlock) *v = 1024;
-  else if (a == cudaDevAttrMultiProcessorCount) *v = static_cast<int>(ctx()->pool->size());
+  else if (a == cudaDevAttrMultiProcessorCount) *v = g_remote ? 4 : static_cast<int>(ctx()->pool->size());
   else return fail(cudaErrorInvalidValue);
   return cudaSuccess;
 }
 cudaError_t cudaDeviceGetStreamPriorityRange(int *least, int *greatest) { *least = *greatest = 0; return cudaSuccess; }
 cudaError_t cudaMemGetInfo(size_t *free_bytes, size_t *total) {
   Lock g(g_lock);
+  if (g_remote) {   // the DSP's heap: NFCXX_HEXAGON_MEMORY megabytes (default 1536)
+    const char *m = std::getenv("NFCXX_HEXAGON_MEMORY");
+    const size_t all = static_cast<size_t>(m && *m ? std::atoi(m) : 1536) << 20;
+    if (total) *total = all;
+    if (free_bytes) *free_bytes = all > g_remote->used ? all - g_remote->used : 0;
+    return cudaSuccess;
+  }
   const size_t all = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
   if (total) *total = all;
   if (free_bytes) *free_bytes = all > ctx()->used ? all - ctx()->used : 0;
@@ -261,10 +684,35 @@ cudaError_t cudaMemGetInfo(size_t *free_bytes, size_t *total) {
 
 cudaError_t cudaMalloc(void **p, size_t size) { return allocate(p, size, false); }
 cudaError_t cudaHostAlloc(void **p, size_t size, unsigned int) { return allocate(p, size, true); }
-cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned int) { *device = host; return cudaSuccess; }
+cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned int) {
+  Lock g(g_lock);
+  *device = host;
+  if (!g_remote) return cudaSuccess;
+  Remote::Pin *p = g_remote->pin_of(host);
+  if (!p) return fail(cudaErrorInvalidValue);
+  *device = reinterpret_cast<void *>(static_cast<uintptr_t>(p->dev) + static_cast<uintptr_t>(static_cast<char *>(host) - p->host));
+  return cudaSuccess;
+}
 cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *a, const void *p) {
   Lock g(g_lock);
   *a = {};
+  if (g_remote) {
+    if (g_remote->is_dev(p)) { a->type = cudaMemoryTypeDevice; a->devicePointer = const_cast<void *>(p); return cudaSuccess; }
+    for (auto &pp : g_remote->pins) {   // the DSP's copy of host memory
+      const uintptr_t at = reinterpret_cast<uintptr_t>(p), d = pp.second.dev;
+      if (at < d || at >= d + std::max<size_t>(1, pp.second.n)) continue;
+      a->type = cudaMemoryTypeHost;
+      a->devicePointer = const_cast<void *>(p);
+      a->hostPointer = pp.second.host + (at - d);
+      return cudaSuccess;
+    }
+    if (Remote::Pin *h = g_remote->pin_of(p)) {
+      a->type = cudaMemoryTypeHost;
+      a->hostPointer = const_cast<void *>(p);
+      a->devicePointer = reinterpret_cast<void *>(static_cast<uintptr_t>(h->dev) + static_cast<uintptr_t>(static_cast<const char *>(p) - h->host));
+    }
+    return cudaSuccess;
+  }
   auto &b = ctx()->buffers;
   auto it = b.upper_bound(reinterpret_cast<uintptr_t>(p));
   if (it == b.begin()) return cudaSuccess;
@@ -277,9 +725,17 @@ cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *a, const void *p) {
 }
 cudaError_t cudaFree(void *p) { return release(p); }
 cudaError_t cudaFreeHost(void *p) { return release(p); }
-cudaError_t cudaMemcpy(void *dst, const void *src, size_t n, cudaMemcpyKind) { std::memmove(dst, src, n); return cudaSuccess; }
+cudaError_t cudaMemcpy(void *dst, const void *src, size_t n, cudaMemcpyKind kind) {
+  if (g_remote) { Lock g(g_lock); return fail(g_remote->copy(dst, src, n, kind)); }
+  std::memmove(dst, src, n);
+  return cudaSuccess;
+}
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t n, cudaMemcpyKind k, cudaStream_t) { return cudaMemcpy(dst, src, n, k); }
-cudaError_t cudaMemset(void *p, int v, size_t n) { std::memset(p, v, n); return cudaSuccess; }
+cudaError_t cudaMemset(void *p, int v, size_t n) {
+  if (g_remote) { Lock g(g_lock); return fail(g_remote->fill(p, v, n)); }
+  std::memset(p, v, n);
+  return cudaSuccess;
+}
 cudaError_t cudaMemsetAsync(void *p, int v, size_t n, cudaStream_t) { return cudaMemset(p, v, n); }
 
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned int) { *s = new nfcxx_vk_stream{0}; return cudaSuccess; }
@@ -305,6 +761,19 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
   std::memcpy(&n, p + 8, 8);
   std::memcpy(&size, p + 16, 8);
   const std::string text(p + 24, n);
+  if (text.rfind("arch hexagon\n", 0) == 0) {   // a module of the DSP's program, which is made at the first call that needs it
+    if (!g_remote) g_remote = new Remote;
+    if (g_remote->up) {
+      std::fprintf(stderr, "nfcxx: a device image that is loaded after the first use of the DSP is not part of its program\n");
+      return fail(cudaErrorNotSupported);
+    }
+    auto lib = std::make_unique<nfcxx_vk_library>();
+    lib->remote = true;
+    lib->object.assign(p + 24 + n, size);
+    g_remote->libs.push_back(lib.get());
+    *out = lib.release();
+    return cudaSuccess;
+  }
   if (text.rfind(std::string("arch ") + kArch + "\n", 0) != 0) {
     std::fprintf(stderr, "nfcxx: a device image for %s, on %s\n", text.substr(5, text.find('\n') - 5).c_str(), kArch);
     return fail(cudaErrorInvalidKernelImage);
@@ -319,8 +788,9 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
     done += static_cast<uint64_t>(w);
   }
   auto lib = std::make_unique<nfcxx_vk_library>();
+  // The descriptor stays open: the loader knows a library by its path, and a closed number would be the next image's.
   lib->handle = dlopen(("/proc/self/fd/" + std::to_string(fd)).c_str(), RTLD_NOW | RTLD_LOCAL);
-  close(fd);
+  lib->fd = fd;
   if (!lib->handle) { std::fprintf(stderr, "nfcxx: %s\n", dlerror()); return fail(cudaErrorInvalidKernelImage); }
   lib->mod = static_cast<const nfc_module *>(dlsym(lib->handle, "nfc_module_table"));
   if (!lib->mod || lib->mod->magic != NFC_MAGIC) return fail(cudaErrorInvalidKernelImage);
@@ -328,6 +798,10 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
     auto k = std::make_unique<nfcxx_vk_kernel>();
     k->name = lib->mod->kernels[i].name;
     k->k = &lib->mod->kernels[i];
+    k->known = true;
+    k->args_size = k->k->args_size;
+    k->shared_size = k->k->shared_size;
+    k->params.assign(k->k->params, k->k->params + 2 * k->k->nparams);
     k->lib = lib.get();
     named()[k.get()] = k.get();
     lib->kernels[k->name] = std::move(k);
@@ -347,12 +821,28 @@ const char *nfcxx_vk_kernel_name(const void *func) {
 cudaError_t cudaLibraryGetKernel(cudaKernel_t *k, cudaLibrary_t lib, const char *name) {
   Lock g(g_lock);
   auto it = lib->kernels.find(name);
+  if (it == lib->kernels.end() && lib->remote && !g_remote->up) {   // known when the program is there
+    auto made = std::make_unique<nfcxx_vk_kernel>();
+    made->name = name;
+    made->lib = lib;
+    named()[made.get()] = made.get();
+    it = lib->kernels.emplace(name, std::move(made)).first;
+  }
   if (it == lib->kernels.end()) return fail(cudaErrorInvalidSymbol);
+  named()[it->second.get()] = it->second.get();
   *k = it->second.get();
   return cudaSuccess;
 }
 cudaError_t cudaLibraryGetGlobal(void **address, size_t *bytes, cudaLibrary_t lib, const char *name) {
   Lock g(g_lock);
+  if (lib->remote) {
+    if (cudaError_t e = g_remote->connect()) return fail(e);
+    auto it = lib->vars.find(name);
+    if (it == lib->vars.end()) return fail(cudaErrorInvalidSymbol);
+    if (address) *address = reinterpret_cast<void *>(static_cast<uintptr_t>(it->second.first));
+    if (bytes) *bytes = it->second.second;
+    return cudaSuccess;
+  }
   for (uint32_t i = 0; i < lib->mod->nvars; i++) {
     if (std::strcmp(lib->mod->vars[i].name, name) != 0) continue;
     if (address) *address = lib->mod->globals + lib->mod->vars[i].off;
@@ -364,7 +854,9 @@ cudaError_t cudaLibraryGetGlobal(void **address, size_t *bytes, cudaLibrary_t li
 cudaError_t cudaLibraryUnload(cudaLibrary_t lib) {
   Lock g(g_lock);
   for (auto it = named().begin(); it != named().end();) it = it->second->lib == lib ? named().erase(it) : std::next(it);
+  if (lib->remote) return cudaSuccess;   // the program keeps it
   dlclose(lib->handle);
+  close(lib->fd);
   delete lib;
   return cudaSuccess;
 }
@@ -373,8 +865,10 @@ cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *func) {
   Lock g(g_lock);
   const auto *k = kernel_of(func);
   if (!k) return fail(cudaErrorInvalidDeviceFunction);
+  if (k->lib->remote) if (cudaError_t e = g_remote->connect()) return fail(e);
+  if (!k->known) return fail(cudaErrorInvalidDeviceFunction);
   *a = {};
-  a->sharedSizeBytes = k->k->shared_size;
+  a->sharedSizeBytes = k->shared_size;
   a->maxThreadsPerBlock = 1024;
   a->maxDynamicSharedSizeBytes = 1 << 20;
   return cudaSuccess;
@@ -395,10 +889,16 @@ cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func,
       if (cfg->attrs[i].id == cudaLaunchAttributeCooperative && cfg->attrs[i].val.cooperative) return fail(cudaErrorNotSupported);
     l.kernel = kernel_of(func);
     if (!l.kernel) return fail(cudaErrorInvalidDeviceFunction);
+    if (l.kernel->lib->remote) if (cudaError_t e = g_remote->connect()) return fail(e);
+    if (!l.kernel->known) {
+      std::fprintf(stderr, "nfcxx: no device kernel %s in the program\n", l.kernel->name.c_str());
+      return fail(cudaErrorInvalidDeviceFunction);
+    }
     l.grid = cfg->gridDim;
     l.block = cfg->blockDim;
     l.smem = static_cast<uint32_t>(cfg->dynamicSmemBytes);
     pack(l, args);
+    if (g_remote) return fail(g_remote->launch({&l}, ctx()->trace ? &ctx()->times : nullptr));
   }
   return fail(ctx()->launch(l));
 }
@@ -418,6 +918,8 @@ static cudaError_t node_launch(Launch &l, const cudaKernelNodeParams *p) {
   Lock g(g_lock);
   nfcxx_vk_kernel *k = kernel_of(p->func);
   if (!k) return fail(cudaErrorInvalidDeviceFunction);
+  if (k->lib->remote) if (cudaError_t e = g_remote->connect()) return fail(e);
+  if (!k->known) return fail(cudaErrorInvalidDeviceFunction);
   l.kernel = k;
   l.grid = p->gridDim;
   l.block = p->blockDim;
@@ -450,6 +952,12 @@ cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t exec, cudaGraphNode
   return node_launch(exec->launches[it->second], p);
 }
 cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t) {
+  if (g_remote) {
+    Lock g(g_lock);
+    std::vector<const Launch *> ls;
+    for (const Launch &l : exec->launches) ls.push_back(&l);
+    return fail(g_remote->launch(ls, ctx()->trace ? &ctx()->times : nullptr));
+  }
   for (const Launch &l : exec->launches)
     if (cudaError_t e = ctx()->launch(l)) return fail(e);
   return cudaSuccess;
