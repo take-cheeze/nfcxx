@@ -87,6 +87,23 @@ covers a miss, a hit whose program runs, and a changed kernel.
 
 With `--cache-log=FILE` (or `NFCXX_CACHE_LOG=FILE`) as well, each lookup appends its key inputs (the bytes that are hashed, one block per compile headed by `== OUT (SRC)`), then `key KEY`, then `hit` or `miss`. Diff the input blocks of a miss against the last hit for the same output to see which input changed. The cache and log options (and `--time-log`, `--trace`) are left out of the key, so logging never causes a miss.
 
+#### Checking the caches against a clean build
+
+`scripts/objcheck.rb A.o B.o` compares two x86-64 ELF objects function by function (Clangwerk's `bench/objcheck.cpp`
+and `objsame.py`): placement, label names and relocation form are tolerated; instructions, references (anonymous data by
+its bytes), data, symbol attributes, `.init_array` and the unwind tables are not. `scripts/objcheck-edits.rb` makes
+scripted random edits of a program and compares, after each, this cache (both back ends), the Path B function and object
+caches and a precompiled header with the clean build. `tests/objcheck/run.sh` runs both (not in CI yet).
+
+The object cache's output differs from the whole-module build in alignment NOPs inside functions (a split function
+starts its own object, so its `.p2align 6` loops get other padding). `--padding` tolerates that and nothing else, and
+`objcheck-edits.rb` counts the comparisons that needed it.
+
+Known stale hits of this cache (asserted by the test): the key hashes the headers that `$NFCXX_CXX -M` lists, which are
+not all the front end reads. A header included only under `__EDG__`, `_OPENMP` (`-fopenmp`) or `__CHAR_UNSIGNED__`
+(`-funsigned-char`), a `__has_include` of a header that appears, a file named by `.incbin`, and `__TIME__` without
+`SOURCE_DATE_EPOCH`.
+
 #### Remote tier: the GitHub Actions cache (`NFCXX_CACHE_REMOTE=gha`)
 
 `NFCXX_CACHE_REMOTE=gha` keeps the same objects in the GitHub Actions cache, one entry per key, the way sccache's GHA
