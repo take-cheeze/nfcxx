@@ -903,7 +903,7 @@ struct BodyChecks : Visitor {
     if (e->kind == enk_new_delete) {
       if (routine != NULL && is_throwing_new(e) && !e->variant.new_delete->placement_new &&
           !bad_alloc_caught() && declared_noexcept(routine) != -1 &&
-          (declared_noexcept(routine) == 1 || must_not_throw(routine))) {
+          (declared_noexcept(routine) == 1 || routine->special_kind == sfk_destructor)) {
         report(e, "bugprone-unhandled-exception-at-new",
                "missing exception handler for allocation failure at 'new'");
       }

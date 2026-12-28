@@ -939,7 +939,7 @@ static a_boolean tidy_is_std_exception(a_type_ptr t) {
 static a_boolean tidy_is_signed_char(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
-  return t->kind == tk_integer &&
+  return t->kind == tk_integer && !t->variant.integer.bool_type &&
          (t->variant.integer.int_kind == ik_signed_char ||
           (t->variant.integer.int_kind == ik_char && int_kind_is_signed[(int)ik_char]));
 }
@@ -2267,7 +2267,14 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         tidy_check_stmt(s->variant.for_loop.statement);
         break;
       case stmk_switch:
-        if (s->expr) tidy_check_expr(s->expr, FALSE);
+        if (s->expr) {
+          an_expr_node_ptr on = tidy_as_written(s->expr);
+          a_type_ptr t = on != NULL && on->type != NULL ? skip_typerefs(on->type) : NULL;
+          if (t != NULL && t->kind == tk_integer && t->variant.integer.enum_type) {
+            tidy_report(&s->position, "bugprone-switch-missing-default-case", "enum", NULL);
+          }
+          tidy_check_expr(s->expr, FALSE);
+        }
         tidy_check_stmt(s->variant.switch_stmt.body_statement);
         break;
       case stmk_try_block:
@@ -2322,6 +2329,34 @@ static a_boolean is_empty_block_body(a_statement_ptr body) {
   return FALSE;
 }
 
+/* bugprone-unused-local-non-trivial-variable looks only at these types. */
+static bool tidy_unused_local_type(a_type_ptr t) {
+  std::string name;
+  const char *own = tidy_name(&t->source_corresp);
+  if (own == NULL) return false;
+  name = std::string(own).substr(0, std::string(own).find('<'));
+  for (a_scope_ptr p = t->source_corresp.parent_scope; p != NULL && p->kind == sck_namespace;) {
+    a_namespace_ptr ns = p->variant.assoc_namespace;
+    if (ns == NULL) break;
+    const char *n = tidy_name(&ns->source_corresp);
+    /* The library's inline namespaces, such as __cxx11, are not written. */
+    if (n != NULL && strncmp(n, "__", 2) != 0) name = std::string(n) + "::" + name;
+    p = ns->source_corresp.parent_scope;
+  }
+  name = "::" + name;
+  const char *set = edg_tidy_option("bugprone-unused-local-non-trivial-variable", "IncludeTypes");
+  const std::string list = set != NULL ? set
+      : "::std::.*mutex;::std::future;::std::basic_string;::std::basic_regex;::std::basic_istringstream;"
+        "::std::basic_stringstream;::std::bitset;::std::filesystem::path";
+  for (size_t at = 0; at < list.size();) {
+    size_t end = list.find(';', at);
+    if (end == std::string::npos) end = list.size();
+    if (end > at && edg_tidy_regex_found(("^(" + list.substr(at, end - at) + ")$").c_str(), name.c_str())) return true;
+    at = end + 1;
+  }
+  return false;
+}
+
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {
   for (a_variable_ptr lv : locals) {
     if (lv == NULL || lv->compiler_generated || lv->is_parameter || lv->is_this_parameter) continue;
@@ -2366,7 +2401,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
         !tidy_trivially_copyable(lvt) &&
         !lv->source_corresp.maybe_unused &&
         !lv->used && !lv->address_taken &&
-        lvname && lvname[0]) {
+        lvname && lvname[0] && tidy_unused_local_type(lvt)) {
       char msg[512];
       snprintf(msg, sizeof(msg), "unused local non-trivial variable '%s'", lvname);
       push_sem_diag(EDG_SEM_UNUSED_LOCAL_NON_TRIVIAL,
@@ -2392,6 +2427,15 @@ struct TidyParamUse {
   void calls(an_expr_node_ptr e) {
     if (e == NULL) return;
     if (e->kind == enk_object_lifetime) { calls(e->variant.object_lifetime.expr); return; }
+    if (e->kind == enk_temp_init && e->variant.init.dynamic_init != NULL) {
+      a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+      if (d->kind == dik_constructor) {
+        for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) calls(a);
+      } else if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+        calls(d->variant.expression);
+      }
+      return;
+    }
     if (e->kind != enk_operation) return;
     const an_expr_operator_kind op = e->variant.operation.kind;
     an_expr_node_ptr ops = e->variant.operation.operands;
@@ -2464,7 +2508,12 @@ struct TidyParamUse {
           full(s->expr);
           stmt(s->variant.for_loop.statement);
           break;
-        case stmk_range_based_for: stmt(s->variant.range_based_for_loop.statement); break;
+        case stmk_range_based_for: {
+          a_range_based_for_loop_ptr x = s->variant.range_based_for_loop.extra_info;
+          if (x != NULL && x->range != NULL && x->range->init_kind == initk_dynamic) init(x->range->initializer.dynamic);
+          stmt(s->variant.range_based_for_loop.statement);
+          break;
+        }
         case stmk_switch: full(s->expr); stmt(s->variant.switch_stmt.body_statement); break;
         case stmk_try_block:
           if (s->variant.try_block != NULL) {
@@ -2840,6 +2889,12 @@ static a_boolean tidy_has_mutable_member(a_type_ptr t) {
   t = skip_typerefs(t);
   for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     if (f->is_mutable) return TRUE;
+    /* clang's hasMutableFields() counts those of a member's class too. */
+    a_type_ptr ft = skip_typerefs(f->type);
+    while (ft->kind == tk_array) ft = skip_typerefs(ft->variant.array.element_type);
+    if ((ft->kind == tk_class || ft->kind == tk_struct || ft->kind == tk_union) && tidy_has_mutable_member(ft)) {
+      return TRUE;
+    }
   }
   a_class_type_supplement_ptr supp = class_type_supp(t);
   for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {

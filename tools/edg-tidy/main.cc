@@ -464,7 +464,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
     }
   }
   any |= filter.is_enabled("readability-identifier-length") ||
-         filter.is_enabled("modernize-use-trailing-return-type");
+         filter.is_enabled("modernize-use-trailing-return-type") ||
+         filter.is_enabled("bugprone-switch-missing-default-case");
   if (!any) return false;
   /* The language level decides which token checks apply. */
   edg_tidy_cxx_year = 0;
