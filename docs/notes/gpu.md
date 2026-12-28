@@ -617,7 +617,11 @@ defines a stub at the end of the file, so the embedded table finds it by name. T
 with the explicit arguments substituted. Launches whose arguments depend on an enclosing template parameter fail to
 compile (the stub refers to the parameter).
 
-The CPU interpreter (`tests/gpu/ptx-interp`) runs `.func` and `call` (no recursion), so `helper_kernel` runs in
+Recursion (self and mutual) is lowered: a function in a call cycle is never inlined by `--inline=device`, and has a
+`.func` declaration ahead of the module's functions. ptxas cannot bound such a kernel's stack, so a deep recursion needs
+`cudaLimitStackSize`. The Vulkan emitter refuses recursion (GLSL has none). `tests/gpu/run_recursion.sh`.
+
+The CPU interpreter (`tests/gpu/ptx-interp`) runs `.func` and `call`, so `helper_kernel` runs in
 `tests/gpu/run_interp.sh` with the same check as the GPU run. A struct passed by value follows nvcc's PTX convention
 (`.param .align A .b8 NAME_param_k[S]`), so the interpreter's byte-array parameters carry it; `tests/gpu/device/run_struct_abi.sh`
 checks it against an nvcc build on the GPU.

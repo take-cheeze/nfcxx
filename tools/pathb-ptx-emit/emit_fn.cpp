@@ -1709,7 +1709,7 @@ void Fn::emit_return() {
   emit("ret;");
 }
 
-std::string Fn::text() const {
+std::vector<std::string> Fn::header() const {
   std::vector<std::string> out;
   if (kernel) {
     out.push_back(".visible .entry " + name_ + "(");
@@ -1739,6 +1739,18 @@ std::string Fn::text() const {
   for (size_t i = 0; i < decls.size(); i++)
     out.push_back("  " + decls[i] + (i + 1 < decls.size() ? "," : ""));
   out.push_back(")");
+  return out;
+}
+
+std::string Fn::prototype() const {
+  std::string text;
+  for (const std::string &s : header()) text += s + "\n";
+  text.insert(text.size() - 1, ";");
+  return text;
+}
+
+std::string Fn::text() const {
+  std::vector<std::string> out = header();
   if (kernel && maxntid_ > 0) {
     out.push_back(".maxntid " + std::to_string(maxntid_));  // one number, as nvcc writes it: the block's thread count
     if (minctas_ > 0) out.push_back(".minnctapersm " + std::to_string(minctas_));
@@ -3080,7 +3092,7 @@ bool Fn::keep_big_call(const Fn *callee) const {
 }
 
 bool Fn::inline_ok(const Fn *callee) const {
-  if (callee->kernel) return false;
+  if (callee->kernel || callee->recursive) return false;
   for (size_t k = 0; k < callee->params.size(); k++)
     if (callee->params[k].kind == "int" && callee->params[k].is_bool) return false;
   const Node *form = callee->form_.get();

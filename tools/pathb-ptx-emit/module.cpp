@@ -117,19 +117,6 @@ std::vector<std::string> callees_in(const Node *form, const std::function<bool(c
   return out;
 }
 
-// Raises Refused when a call cycle is reachable from name (PTX has no recursion in our lowering).
-void check_recursion(const std::string &name, const OrderedMap<std::vector<std::string>> &callees,
-                     std::map<std::string, int> &state) {
-  constexpr int kOpen = 1, kDone = 2;
-  auto it = state.find(name);
-  if (it != state.end() && it->second == kDone) return;
-  if (it != state.end() && it->second == kOpen) throw Refused("recursive call of " + name);
-  state[name] = kOpen;
-  if (const std::vector<std::string> *cs = callees.find(name)) {
-    for (const std::string &c : *cs) check_recursion(c, callees, state);
-  }
-  state[name] = kDone;
-}
 
 struct GlobalRec {
   i128 size = 0;
@@ -353,8 +340,6 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
       }
     }
   }
-  std::map<std::string, int> state;
-  for (const FnRec &fn : live_fns) check_recursion(fn.name, callees, state);
 
   for (const auto &entry : byte_inits.items()) {
     const ByteInitRec &bi = entry.second;

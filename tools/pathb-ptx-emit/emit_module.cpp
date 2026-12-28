@@ -77,17 +77,21 @@ std::vector<std::string> callees_among(const std::vector<std::string> &named, co
   return out;
 }
 
-// Raises Refused when a call cycle is reachable from name (PTX has no recursion in our lowering).
-void check_recursion(const std::string &name, const std::map<std::string, std::vector<std::string>> &callees,
-                     std::map<std::string, int> &state) {
-  int s = state.count(name) ? state[name] : 0;  // 0 new, 1 open, 2 done
-  if (s == 2) return;
-  if (s == 1) throw Refused("recursive call of " + name);
-  state[name] = 1;
-  auto it = callees.find(name);
-  if (it != callees.end())
-    for (const std::string &c : it->second) check_recursion(c, callees, state);
-  state[name] = 2;
+// Whether name is in a call cycle: it is reachable from one of its own callees.
+bool in_call_cycle(const std::string &name, const std::map<std::string, std::vector<std::string>> &callees) {
+  std::set<std::string> seen;
+  std::vector<std::string> stack{name};
+  while (!stack.empty()) {
+    const std::string f = stack.back();
+    stack.pop_back();
+    auto it = callees.find(f);
+    if (it == callees.end()) continue;
+    for (const std::string &c : it->second) {
+      if (c == name) return true;
+      if (seen.insert(c).second) stack.push_back(c);
+    }
+  }
+  return false;
 }
 
 // Insertion-ordered map from a key to a value, as the Ruby hash that the callers iterate in order.
@@ -374,8 +378,9 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
       if (by_name[c]->kernel) throw Refused("kernel " + c + " is called by " + caller);
   }
 
-  std::map<std::string, int> state;
-  for (const auto &fn : fns) check_recursion(fn->name(), callees, state);
+  // A function in a call cycle is never inlined (Fn::inline_ok), so its calls stay calls, and it is declared before the
+  // functions that call it (PTX wants the declaration first, and a cycle has no such order).
+  for (const auto &fn : fns) fn->recursive = in_call_cycle(fn->name(), callees);
 
   // The functions of the module, for the calls and the function addresses: their kernel flags are final now.
   std::map<std::string, bool> functions;
@@ -534,6 +539,8 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     for (const auto &r : refs)
       for (size_t d : r) keep[d] = true;
     sink(header + render_data_decls(dd, keep, uses_dynshared, uses_printf));
+    for (const auto &fn : fns)
+      if (fn->recursive && live_fns.count(fn->name())) sink(fn->prototype());
     for (const std::string &name : order_of(nullptr)) {
       std::string &t = texts[text_of[name]];
       sink(t);
@@ -722,6 +729,8 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     for (size_t d : g.data) keep[d] = true;
     std::string &out = outs[gi];
     out = header + render_data_decls(dd, keep, dyn, printf_used);
+    for (size_t k : g.fns)
+      if (fns[k]->recursive && live_fns.count(fns[k]->name())) out += fns[k]->prototype();
     for (const std::string &name : order_of(&members)) {
       out += texts[text_of.at(name)];
       out += "\n";
