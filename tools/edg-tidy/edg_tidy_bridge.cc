@@ -3181,13 +3181,13 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
       bool is_ref = (ret_base->kind == tk_pointer &&
                      (ret_base->variant.pointer.is_reference ||
                       ret_base->variant.pointer.is_rvalue_reference));
-      if (ret_base->kind != tk_void && !is_ref) {
+      if (ret_base->kind != tk_void && !is_ref && rout->defined) {
         a_type_qualifier_set q = f_get_type_qualifiers(ret, /*top_level=*/TRUE);
         if ((q & TQ_CONST) != 0) {
+          const std::string msg = "return type " + tidy_quoted_type(ret) +
+              " is 'const'-qualified at the top level, which may reduce code readability without improving const correctness";
           push_sem_diag(EDG_SEM_CONST_RETURN_TYPE, "readability-const-return-type",
-                        (uint32_t)line, col,
-                        "return type is 'const'-qualified at the top level, which may reduce code readability without improving const correctness",
-                        rname);
+                        (uint32_t)line, col, msg.c_str(), rname);
         }
       }
     }

@@ -1470,7 +1470,7 @@ bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d
     if (p > line) move_to(after_spaces(p));
   } else if (d.check == "performance-no-automatic-move" && text.compare(at, 6, "return") == 0) {
     move_to(after_spaces(at + 6 < text.size() ? at + 6 : at));
-  } else if (d.check == "misc-unconventional-assign-operator") {
+  } else if (d.check == "misc-unconventional-assign-operator" || d.check == "readability-const-return-type") {
     /* where the declaration starts */
     size_t p = text.find_last_of(";{}:\n", at);
     while (p != std::string::npos && p > 0 && text[p] == ':' && (text[p - 1] == ':' || text[p + 1] == ':')) {

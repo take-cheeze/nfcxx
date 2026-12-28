@@ -281,7 +281,7 @@ assert_not_contains "unused-parameters used clean" "$out" "parameter 'used' is u
 assert_not_contains "unused-parameters maybe_unused clean" "$out" "parameter 'ok_unused' is unused"
 # performance-unnecessary-value-param
 assert_contains "value-param NonTrivial" "$out" "the parameter 'nt' of type 'NonTrivial' is copied"
-assert_contains "value-param std::string" "$out" "the parameter 's' of type 'std::string' is copied"
+assert_contains "value-param std::string" "$out" "the parameter 's' of type 'std::string' (aka"
 assert_not_contains "value-param const ref clean" "$out" "the parameter 'ok_ref' is copied"
 assert_not_contains "value-param TrivialPod clean" "$out" "the parameter 'pod' is copied"
 # system headers skipped!
