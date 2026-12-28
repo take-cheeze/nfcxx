@@ -1507,6 +1507,7 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
 #include "ext/libs.inc"
 #include "ext/tokfix.inc"
 #include "ext/remaining.inc"
+#include "ext/flow.inc"
 
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
