@@ -33,6 +33,9 @@ void c_arrays(const TokenPass &pass) {
   const size_t n = toks.size();
   const size_t npos = std::string::npos;
   std::unordered_set<size_t> seen;
+  /* Where the walk back from a comma ended, so that a long list is walked once. */
+  std::unordered_map<size_t, std::pair<size_t, size_t>> walked; /* comma -> {start, paren} */
+  std::vector<size_t> commas;
   auto report = [&](size_t at, bool vector_too) {
     if (!seen.insert(at).second) return;
     pass.report(toks[at], "modernize-avoid-c-arrays",
@@ -58,6 +61,7 @@ void c_arrays(const TokenPass &pass) {
     /* Back to where the declaration, or the parameter, starts. */
     size_t start = 0, comma = npos, paren = npos;
     bool expression = false, passed_comma = false;
+    commas.clear();
     for (size_t j = i - 1; j-- > 0;) {
       const int k = toks[j].kind;
       if (k == EDG_TOK_SEMI || k == EDG_TOK_LBRACE || k == EDG_TOK_COLON) {
@@ -86,9 +90,17 @@ void c_arrays(const TokenPass &pass) {
       if (k == EDG_TOK_COMMA) {
         passed_comma = true;
         if (comma == npos) comma = j;
+        const auto known = walked.find(j);
+        if (known != walked.end()) {
+          paren = known->second.second;
+          start = paren == npos ? known->second.first : comma + 1;
+          break;
+        }
+        commas.push_back(j);
       }
       if (k == EDG_TOK_ASSIGN && !passed_comma) expression = true;
     }
+    for (size_t c : commas) walked[c] = {start, paren};
     if (expression) continue;
     while (start < i && (one_of(toks[start].text, {"static", "const", "constexpr", "constinit", "extern",
                                                    "inline", "mutable", "volatile", "thread_local",
