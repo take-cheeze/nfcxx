@@ -216,14 +216,19 @@ encoding is per output section, so it needs no second layout. `--pack-dyn-relocs
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
-Accepted and ignored: `-O1` and up, `--compress-debug-sections=zstd` (the output is larger), and
+Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
 
 ## Compressed debug sections
 
 `--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
 mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
-processors, in shards of 1 MiB, and what follows the loaded part is written again. `zstd` is taken and ignored.
+processors, in shards of 1 MiB, and what follows the loaded part is written again.
+
+`zstd` (`Nfld::ZstdOut`, `scripts/nfld-zstd-out.rb`) writes a frame per shard: the same matches, a Huffman code of the block's
+own for the literals and others for the sequences. It repeats only the last offset and tries one place for a match, so it
+compresses less than the `zstd` library does. On the 134 MB link below it takes about as long as `zlib` and writes 24.9 MB
+where `zlib` writes 25.3 MB.
 
 The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
 

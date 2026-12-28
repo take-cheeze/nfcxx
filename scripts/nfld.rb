@@ -858,8 +858,8 @@ module Nfld
       when "-no-print-icf-sections" then o.print_icf = false
       when /\A-color-diagnostics/, /\A-sort-section=/ then nil
       # (zstd is not written: the sections stay as they are)
-      when "-compress-debug-sections" then o.compress_debug = zlib?(value.(a))
-      when /\A-compress-debug-sections=(.*)/ then o.compress_debug = zlib?($1)
+      when "-compress-debug-sections" then o.compress_debug = compression(value.(a))
+      when /\A-compress-debug-sections=(.*)/ then o.compress_debug = compression($1)
       when "-r", "-relocatable", "-i" then o.relocatable = true
       when "-check-sections" then o.check_sections = true
       when "-no-check-sections" then o.check_sections = false
@@ -897,7 +897,11 @@ module Nfld
     1
   end
 
-  def self.zlib?(format) = format == "zlib" || format == "zlib-gabi"
+  # --compress-debug-sections' format: :zlib, :zstd or false
+  def self.compression(format)
+    return :zlib if format == "zlib" || format == "zlib-gabi"
+    format == "zstd" ? :zstd : false
+  end
 
   def self.hash_style(o, style)
     raise Unsupported, "--hash-style=#{style}: gnu, sysv or both" unless %w[gnu sysv both].include?(style)
@@ -4175,5 +4179,6 @@ require_relative "nfld-script"
 require_relative "nfld-zstd"
 require_relative "nfld-riscv"
 require_relative "nfld-deflate"
+require_relative "nfld-zstd-out"
 
 exit Nfld.main(ARGV) if $PROGRAM_NAME == __FILE__

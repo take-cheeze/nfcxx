@@ -188,7 +188,7 @@ module NfcxxMrbbc
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
-    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb], stale: [], status: true,
+    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true),
   ].freeze
 

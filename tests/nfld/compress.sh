@@ -33,9 +33,19 @@ inflated packed plain "zlib"
 g++ "${nfld[@]}" -o one t.o big.o $z -Wl,--threads=1 && cmp -s one packed && ok || bad "one process writes other bytes"
 g++ "${nfld[@]}" -o gabi t.o big.o -Wl,--compress-debug-sections,zlib-gabi && cmp -s gabi packed && ok || bad "zlib-gabi"
 g++ "${nfld[@]}" -o none t.o big.o $z -Wl,--compress-debug-sections=none && cmp -s none plain && ok || bad "=none"
+# zstd: a frame per shard
+zs=-Wl,--compress-debug-sections=zstd
+g++ "${nfld[@]}" -o zpacked t.o big.o $zs || bad "link with zstd"
+says "it runs" "11" ./zpacked
+says "readelf's warnings" "" sh -c 'readelf -aW --debug-dump=info zpacked 2>&1 > /dev/null | head -3'
+says "the sections are zstd ones" "yes" sh -c "readelf -SW --section-details zpacked | grep -q ZSTD && echo yes"
+[ "$(stat -c%s zpacked)" -lt $(($(stat -c%s packed) * 11 / 10)) ] && ok || bad "zstd: much larger than zlib"
+inflated zpacked plain "zstd"
+g++ "${nfld[@]}" -o zone t.o big.o $zs -Wl,--threads=1 && cmp -s zone zpacked && ok || bad "zstd: one process writes other bytes"
 # -r, and a link of what it gives
 g++ -g -c -o u.o -x c++ - <<< 'int f() { return 3; }'; g++ -g -c -o v.o -x c++ - <<< 'int f(); int main() { return f() - 3; }'
 ruby "$repo/scripts/nfld.rb" -r -o r.o u.o v.o --compress-debug-sections=zlib && g++ -g "${nfld[@]}" -o from_r r.o && ./from_r && ok || bad "-r with --compress-debug-sections"
 same_bytes t.o big.o $z
+same_bytes t.o big.o $zs
 echo "nfld compressed debug sections: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -340,22 +340,24 @@ module Nfld
       end
       done = deflate_shards(file, shards)
       start = back.map(&:pos).min
+      zstd = @o.compress_debug == :zstd
       out = "".b
       out << file.byteslice(0, start)
       k = 0
       back.each do |o|
         part = file.byteslice(o.pos, o.size)
         if o.name.start_with?(".debug_") && o.size > 0
-          # Elf64_Chdr, zlib's two bytes, the shards, a last empty block and the checksum
+          # Elf64_Chdr; then for zlib its two bytes, the shards, a last empty block and the checksum, for zstd the frames
           packed = "".b
-          packed << [1, 0, o.size, o.align].pack("VVQ<Q<") << "\x78\x01".b
+          packed << [zstd ? 2 : 1, 0, o.size, o.align].pack("VVQ<Q<")
+          packed << "\x78\x01".b unless zstd
           sum = 1
           while k < shards.size && shards[k][0].equal?(o)
             packed << done[k][1]
-            sum = Deflate.adler32_join(sum, done[k][0], shards[k][2] - shards[k][1])
+            sum = Deflate.adler32_join(sum, done[k][0], shards[k][2] - shards[k][1]) unless zstd
             k += 1
           end
-          packed << "\x03\0".b << [sum].pack("N")
+          packed << "\x03\0".b << [sum].pack("N") unless zstd
           if packed.bytesize < o.size
             part = packed
             o.flags |= SHF_COMPRESSED_OUT
@@ -401,17 +403,22 @@ module Nfld
         end
       end
       missing = (0...shards.size).select { |i| done[i].nil? } # (a process that failed, or none to be had)
-      z = Deflate.new
-      missing.each { |i| done[i] = [Deflate.adler32(file, shards[i][1], shards[i][2]), z.shard(file, shards[i][1], shards[i][2])] }
+      z = compressor
+      missing.each { |i| done[i] = [checksum(file, shards[i]), z.shard(file, shards[i][1], shards[i][2])] }
       done
     end
 
+    def compressor = @o.compress_debug == :zstd ? ZstdOut.new : Deflate.new
+
+    # zlib's Adler-32 of a shard; a zstd frame has no checksum here
+    def checksum(file, shard) = @o.compress_debug == :zstd ? 0 : Deflate.adler32(file, shard[1], shard[2])
+
     def deflate_some(file, shards, first, step)
-      z = Deflate.new
+      z = compressor
       i = first
       while i < shards.size
-        _, from, to = shards[i]
-        yield i, Deflate.adler32(file, from, to), z.shard(file, from, to)
+        shard = shards[i]
+        yield i, checksum(file, shard), z.shard(file, shard[1], shard[2])
         i += step
       end
     end
