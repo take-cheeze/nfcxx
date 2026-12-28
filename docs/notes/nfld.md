@@ -264,6 +264,10 @@ pages where they are given on request (`transparent_hugepage` `madvise`). The 13
 (31 alternating runs) with 18,000 page faults rather than 44,000, and 6 MB more memory at most. Running the executable
 itself does not set it.
 
+It also sets `UV_USE_IO_URING=0`. libuv 1.48 starts an io_uring for each process of a link, with a kernel thread that polls
+it on a processor the other processes want. Without it the same link took 134 ms rather than 141 ms, with zstd 259 ms
+rather than 268 ms (medians of 61 alternating runs, 4 processors).
+
 ## Several processes
 
 mrbbc's threads are green ones, which take turns on one processor, so nfld forks (`write_with_others`). When every address is known, the
