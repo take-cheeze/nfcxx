@@ -8,6 +8,7 @@
 #
 #   NfcxxBody.run(argv, env) -> status         (raises NfcxxBody::Fallback when the gcc backend must build the program)
 
+require "digest"
 require "etc"
 require "fileutils"
 require "open3"
@@ -973,10 +974,18 @@ module NfcxxBody
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
       backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }
     elsif v("backend") == "pathb"
+      patch_note
       backend_span("pathb", "pathb") { pathb_link_route }
     else
+      patch_note
       backend_span("gcc", "gcc") { gcc_route }
     end
+  end
+
+  def patch_note
+    return if patch_state.empty? || a("srcs").empty?
+
+    $stderr.puts("nfcxx: --patch-state is for -c compiles on Path B; not used here")
   end
 
   # One span for the backend's whole route, so a trace shows each backend's share next to its
@@ -995,12 +1004,14 @@ module NfcxxBody
     if !a("cu_inputs").empty? && @v["cudatmp"] && File.size?(File.join(@v["cudatmp"], "#{File.basename(a("cu_inputs")[0], ".cu")}.dev.kernels.unresolved"))
       fail_fallback(a("cu_inputs")[0], 3)
     end
-    cache_check(pathb_preprocess)
+    # (a patched object depends on the builds before it: it is neither taken from the cache nor stored there)
+    cache_check(pathb_preprocess) if patch_state.empty?
     a("files").each do |f|
       next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
+      next if patched(f, dst)
       prc = pathb_cc(pathb_unit_args + [f, "-o", dst])
       fail_fallback(f, prc) unless prc == 0
     end
@@ -1009,6 +1020,24 @@ module NfcxxBody
     # off for these: scripts/nfcxx-cache.rb)
     depmode(v("out"))
     raise Exit.new(0)
+  end
+
+  def patch_state
+    @env["NFCXX_PATCH_STATE"].to_s
+  end
+
+  # --patch-state: scripts/pathb-fpatch.rb builds the object; false when it cannot and the usual build is to be made
+  def patched(source, object)
+    return false if patch_state.empty?
+
+    unit = Digest::SHA256.hexdigest([File.absolute_path(source), File.absolute_path(object)].join("\0"))[0, 16]
+    st = run_cmd(ruby_cmd, script("pathb-fpatch.rb"), "--state=#{File.join(patch_state, unit)}", *pathb_unit_args,
+                 source, "-o", object, env: @env)
+    return true if st == 0
+
+    fail_fallback(source, st) if st == 1
+    $stderr.puts("nfcxx: --patch-state: building #{source} in full without it")
+    false
   end
 
   def pathb_unit_args

@@ -60,4 +60,28 @@ step chain-1 patch 's/return mul(add(2));/return mul(add(3));/'
 step chain-2 patch 's/return mul(add(3));/return mul(add(4)) + rarely(0);/'
 # (static and inline change the object's linkage, which the kept assembly's marks would not follow)
 step linkage full 's/^double real() {/inline double real() {/'
+
+# Through the driver: nfcxx --patch-state=DIR -c (scripts/nfcxx-body.rb, patched).
+cp "$here/unit.cpp" "$here/main.cpp" .
+nfcxx=$root/nfcxx
+dbuild() { "$nfcxx" --patch-state="$work/ps" "$@" -std=c++17 -c unit.cpp -o unit.o 2> log; }
+dcheck() { # NAME WANTED-LOG-TEXT: the program with unit.o prints what g++'s prints, and the log has the text
+  g++ main.o unit.o -o patched && g++ -std=c++17 -O0 main.cpp unit.cpp -o clean
+  if ! cmp -s <(./patched) <(./clean) || ! grep -q -- "$2" log; then echo "FAIL driver $1"; cat log; fail=1; else echo "ok driver $1"; fi
+}
+dbuild; dcheck first "full build (no earlier build)"
+sed -i 's/return x + 1;/return x + 41;/' unit.cpp
+dbuild; dcheck edit "1 to compile"
+sed -i 's/return x + 41;/return x + 43;/' unit.cpp
+dbuild -MMD; dcheck dep-file "1 to compile"
+grep -q unit.cpp unit.d || { echo "FAIL driver: no dependency file"; fail=1; }
+dbuild -g; dcheck unsupported-option "in full without it"
+dbuild --cache="$work/store"; dcheck with-cache "pathb-fpatch: "
+if [ -n "$(ls "$work/store/objects" 2>/dev/null)" ]; then echo "FAIL driver: a patched object was cached"; fail=1; fi
+# a source error is reported once, by the front end
+cp unit.cpp good.cpp; echo 'int broken(' >> unit.cpp
+if "$nfcxx" --backend=pathb --patch-state="$work/ps" -std=c++17 -c unit.cpp -o unit.o 2> log; then echo "FAIL driver: an error compiled"; fail=1
+elif [ "$(grep -cE 'errors? detected' log)" != 1 ]; then echo "FAIL driver: error not reported once"; cat log; fail=1; else echo "ok driver error"; fi
+cp good.cpp unit.cpp
+dbuild; dcheck after-error "pathb-fpatch: "
 exit $fail

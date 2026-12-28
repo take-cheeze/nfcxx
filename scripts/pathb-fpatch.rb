@@ -5,9 +5,12 @@
 # front end's IR and the assembly in DIR. A later build runs the front end again, compiles only the functions whose IR
 # changed, and puts their text in the kept assembly in place of the old, which is assembled into a whole object: no
 # jump, no second object, no stale code. Anything it cannot prove safe is built in full (the reason is printed).
+# nfcxx runs it for --patch-state=DIR. Exit status: 0 done; 1 the front end failed (it said why); 3 the tool cannot do
+# this unit; 4 an option it does not take. After 3 and 4 the driver builds as it does without the tool.
 require "digest"
 require "fileutils"
 require "rbconfig"
+require_relative "nfcxx-cache"   # nfcxx_env_lines
 require_relative "pathb-nothrow"
 
 class PathbFpatch
@@ -24,6 +27,15 @@ class PathbFpatch
   end
 
   def build(full)
+    File.open(file("lock"), "w") do |lock|
+      lock.flock(File::LOCK_EX)
+      build_locked(full)
+    end
+  end
+
+  private
+
+  def build_locked(full)
     t = clock
     new_ir = front_end
     say "front end #{since(t)}"
@@ -38,7 +50,10 @@ class PathbFpatch
     full_build(new_ir, reason)
   end
 
-  private
+  def die(text, status = 3)
+    warn "pathb-fpatch: #{text}"
+    exit status
+  end
 
   def say(text) = warn("pathb-fpatch: #{text}")
   def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -46,13 +61,13 @@ class PathbFpatch
   def file(name) = File.join(@state, name)
 
   def run(*cmd, **io)
-    system(*cmd, **io) or abort("pathb-fpatch: #{cmd.join(' ')[0, 200]} failed (#{$?.exitstatus})")
+    system(*cmd, **io) or die("#{cmd.join(' ')[0, 200]} failed (#{$?.exitstatus})")
   end
 
   # What the kept state was made with: the options, the source's name and the code generator.
   def stamp
     d = Digest::SHA256.new
-    d << Marshal.dump([@opts, @src, Dir.pwd])
+    d << Marshal.dump([@opts, @src, Dir.pwd, nfcxx_env_lines])
     GEN.each { |f| p = File.join(ROOT, f); d << (File.file?(p) ? Digest::SHA256.file(p).hexdigest : "-") }
     d.hexdigest
   end
@@ -67,9 +82,9 @@ class PathbFpatch
     ir = file("new.ir")
     vec = file("vec")
     FileUtils.rm_f(vec)
-    run({ "NFCXX_IR_VEC_HELPERS" => vec }, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", "--ir-noinline",
-        "--ir-fresh", *@opts, @src, out: ir)
-    abort("pathb-fpatch: GNU vector helpers are not supported") if File.size?(vec)
+    system({ "NFCXX_IR_VEC_HELPERS" => vec }, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", "--ir-noinline",
+           "--ir-fresh", *@opts, @src, out: ir) or exit(1)
+    die("GNU vector helpers are not supported") if File.size?(vec)
     name_constants(ir)
     ir
   end
@@ -109,6 +124,7 @@ class PathbFpatch
   def full_build(new_ir, reason)
     say "full build (#{reason})"
     t = clock
+    FileUtils.rm_f(file("stamp"))
     nothrow = codegen(new_ir, file("unit.s"))
     assemble(file("unit.s"), @out)
     keep(new_ir, nothrow)
@@ -152,7 +168,7 @@ class PathbFpatch
   def read_asm(path)
     parts = File.binread(path).split("\n\n", -1)
     last = parts.rindex { |p| p.end_with?("*/") && p.match?(%r{/\* end (?:function \S+|data) \*/\z}) }
-    abort("pathb-fpatch: unexpected assembly in #{path}") unless last
+    die("unexpected assembly in #{path}") unless last
     blocks = parts[0..last].map do |text|
       names = text.scan(/^"?([^\s":]+)"?:$/).flatten
       if text.match?(%r{/\* end function \S+ \*/\z})
@@ -160,7 +176,7 @@ class PathbFpatch
       elsif text.end_with?("/* end data */")
         [:data, names, text]
       else
-        abort("pathb-fpatch: unexpected block in #{path}: #{text[0, 80].inspect}")
+        die("unexpected block in #{path}: #{text[0, 80].inspect}")
       end
     end
     Asm.new(blocks, parts[(last + 1)..].join("\n\n"))
@@ -238,6 +254,7 @@ class PathbFpatch
     out = splice(base, read_asm(file("patch.s")), set.keys, globals, needed, defined)
     File.binwrite(file("spliced.s"), out)
     assemble(file("spliced.s"), @out)
+    FileUtils.rm_f(file("stamp"))
     File.rename(file("spliced.s"), file("unit.s"))
     keep(new_path, (nothrow.keys + found).uniq)
     say "splice and assemble #{since(t)}"
@@ -335,18 +352,31 @@ if $PROGRAM_NAME == __FILE__
   full = false
   opts = []
   args = ARGV.dup
+  # the front end's options (what nfcxx passes for a plain compile); the code generator's (-g, --pic, --avx2) are not taken
   until args.empty?
     case (a = args.shift)
     when /\A--state=/ then state = a.delete_prefix("--state=")
     when "-o" then out = args.shift
     when "--full" then full = true
     when "-I", "-D", "-U" then opts << "#{a}#{args.shift}"
-    when /\A-[IDU]./, /\A-std=/ then opts << a
-    when /\A-/ then abort("pathb-fpatch: unsupported option #{a}")
+    when "-include", "-isystem", "-idirafter" then opts.push(a, args.shift.to_s)
+    when /\A-[IDU]./, /\A-std=/, /\A-isystem./, /\A-idirafter./, /\A--diag_/, "-w", "--no_rtti", "--no_exceptions", "--short_enums",
+         "--unsigned_bit_fields", "--no_char8_t", "--char8_t", "-funsigned-char", "-fsigned-char" then opts << a
+    when /\A-/
+      warn "pathb-fpatch: unsupported option #{a}"
+      exit 4
     else src = a
     end
   end
   abort("usage: pathb-fpatch.rb --state=DIR [-std= -I -D -U] file.cpp -o out.o [--full]") unless state && src && out
-  abort("pathb-fpatch: x86-64 Linux only") unless RUBY_PLATFORM.match?(/x86_64.*linux/)
-  PathbFpatch.new(state, opts, src, out).build(full)
+  unless RUBY_PLATFORM.match?(/x86_64.*linux/)
+    warn "pathb-fpatch: x86-64 Linux only"
+    exit 3
+  end
+  begin
+    PathbFpatch.new(state, opts, src, out).build(full)
+  rescue StandardError => e
+    warn "pathb-fpatch: #{e.class}: #{e.message}"
+    exit 3
+  end
 end

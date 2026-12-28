@@ -44,6 +44,7 @@ once), and the flag wins when both are given. Tool and host locations stay varia
 | `--ir-opt=LIST` | `NFCXX_IR_OPT` | the Path B IR passes (`docs/notes/pathb-ir-passes.md`); `--ir-opt=off` turns the .cu device passes off |
 | `--eh-unwind`, `--no-eh-unwind` | `NFCXX_EH_UNWIND=1` | cleanups of unwound frames run in the system unwinder (gcc and qbe backends) |
 | `--no-eh-shim` | `NFCXX_EHSHIM=0` | link without the EH shim |
+| `--patch-state=DIR` | `NFCXX_PATCH_STATE` | experimental: unoptimized `-c` objects, only changed functions recompiled (`docs/notes/pathb-function-patch.md`) |
 | `--instantiate=used\|auto` | `NFCXX_INSTANTIATE` | where templates are instantiated |
 | `--cache=DIR`, `--cache-log=FILE` | `NFCXX_CACHE`, `NFCXX_CACHE_LOG` | the compile cache, below |
 | `--keep-intermediates` | `NFCXX_KEEP_INTERMEDIATES=1` | keep the temporary directory of a compile and link |

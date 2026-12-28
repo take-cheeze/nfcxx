@@ -2,7 +2,18 @@
 
 The idea is from [Clangwerk](https://github.com/bonninr/clangwerk) (`src/part.h`, `docs/how-it-works.md`): after an edit
 of a function body, compile only that function, and do the full rebuild later. `scripts/pathb-fpatch.rb` does this for
-one C++ unit on x86-64 Linux. It is not part of any driver.
+one C++ unit on x86-64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimental, opt-in):
+
+    nfcxx --patch-state=DIR -c file.cpp -o file.o      # or NFCXX_PATCH_STATE=DIR
+
+It applies to Path B `-c` compiles of C++ sources; one DIR serves a whole build (the state is kept per source and output).
+The objects are unoptimised, and the compile cache is neither read nor written. The tool takes the front end's options
+(`-std`, `-I`, `-D`, `-U`, `-include`, `-isystem`, `-fno-exceptions`, `-fno-rtti` and the like); with a code generation
+option (`-g`, `-fPIC`, `-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
+`-O` flags are not passed on by the driver to Path B and do not turn patching off.
+
+Through the driver on an idle 4-core machine (`opt.cpp`, one function edited): 2.1 s, against 5.9 to 6.2 s for a normal
+build; the first build with the flag takes 9.4 s.
 
     ruby scripts/pathb-fpatch.rb --state=DIR [-std= -I -D -U] file.cpp -o out.o [--full]
     tests/pathb-fpatch/run.sh
@@ -84,7 +95,7 @@ data is built in full. The lowering itself must still run on the whole program e
   seen in the IR of the units tried.
 - Tested with the small unit of `tests/pathb-fpatch` (run results compared with g++), and on `opt.cpp` by comparing the
   symbol table of a patched object with a full build's. The patched `opt.o` was not run.
-- The test is not wired into CI. arm64 is not handled.
+- arm64 is not handled.
 
 ## The patched object linked and run
 
