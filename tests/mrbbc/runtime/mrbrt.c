@@ -5720,8 +5720,11 @@ static int core_lacks(const MV *recv, const char *name);
 static int module_op_call(MV *ret, MV *argv, long argc, long kw, const char *name);
 /* attr_reader, attr_writer and attr_accessor: 0, 1 and 2 (attr: 0), or -1 for another name */
 static int attr_call_kind(const char *name) {
+  if (!(BY_NAME_KEPT(ATTR) || BY_NAME_KEPT(ATTR_READER) || BY_NAME_KEPT(ATTR_WRITER) || BY_NAME_KEPT(ATTR_ACCESSOR))) return -1;
   if (strncmp(name, "attr", 4) != 0) return -1;
-  return name[4] == '\0' || strcmp(name + 4, "_reader") == 0 ? 0 : strcmp(name + 4, "_writer") == 0 ? 1 : strcmp(name + 4, "_accessor") == 0 ? 2 : -1;
+  return (BY_NAME_KEPT(ATTR) && name[4] == '\0') || (BY_NAME_KEPT(ATTR_READER) && strcmp(name + 4, "_reader") == 0) ? 0
+       : (BY_NAME_KEPT(ATTR_WRITER) && strcmp(name + 4, "_writer") == 0) ? 1
+       : (BY_NAME_KEPT(ATTR_ACCESSOR) && strcmp(name + 4, "_accessor") == 0) ? 2 : -1;
 }
 /* The method that a super of name goes on to from the owner's (of the kind) on self, or NULL: the program's tables only */
 static const MDef *super_def(const MV *self, MClass *owner, int kind, const char *name, MDef *buf) {
@@ -5877,8 +5880,10 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
   }
   /* Module#instance_methods and its public and private kin: `super(all)` in a singleton method of that name (delegate.rb's
    * Delegator.public_instance_methods) */
-  if ((strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
-       strcmp(name, "private_instance_methods") == 0 || strcmp(name, "protected_instance_methods") == 0) && tag_of(self) == MRBBC_CLS && argc <= 1 && kw == 0) {
+  if (((BY_NAME_KEPT(INSTANCE_METHODS) && strcmp(name, "instance_methods") == 0) ||
+       (BY_NAME_KEPT(PUBLIC_INSTANCE_METHODS) && strcmp(name, "public_instance_methods") == 0) ||
+       (BY_NAME_KEPT(PRIVATE_INSTANCE_METHODS) && strcmp(name, "private_instance_methods") == 0) ||
+       (BY_NAME_KEPT(PROTECTED_INSTANCE_METHODS) && strcmp(name, "protected_instance_methods") == 0)) && tag_of(self) == MRBBC_CLS && argc <= 1 && kw == 0) {
     super_builtin_name = name;
     return -1;
   }
@@ -5922,7 +5927,7 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     return -1;
   }
   /* super in a program's respond_to?(name[, include_all]): Object's (the builtin: mrbbc_super_builtin) */
-  if (strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
+  if (BY_NAME_KEPT(RESPOND_TO) && strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
     super_builtin_name = name;
     return -1;
   }
@@ -5961,7 +5966,8 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     if ((d = find_core_super_of(self, name, &buf)) != NULL) return check_arity(d, argc, kw);
   }
   /* Kernel#warn, puts and print: `super(*msgs)` of a module of the program that gives its own (prism's polyfill of warn) */
-  if (strcmp(name, "warn") == 0 || (kw == 0 && (strcmp(name, "puts") == 0 || strcmp(name, "print") == 0))) {
+  if ((BY_NAME_KEPT(WARN) && strcmp(name, "warn") == 0) ||
+      (kw == 0 && ((BY_NAME_KEPT(PUTS) && strcmp(name, "puts") == 0) || (BY_NAME_KEPT(PRINT) && strcmp(name, "print") == 0)))) {
     super_builtin_name = name;
     return -1;
   }
@@ -33468,11 +33474,12 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     mrbbc_send0(dst, &argv[0], MRBBC_M_FREEZE);
     return;
   }
-  if (strcmp(name, "warn") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "print") == 0) {
+  if ((BY_NAME_KEPT(WARN) && strcmp(name, "warn") == 0) ||
+      (BY_NAME_KEPT(PUTS) && strcmp(name, "puts") == 0) || (BY_NAME_KEPT(PRINT) && strcmp(name, "print") == 0)) {
     kernel_output_run(dst, argv, argc, kw, name);
     return;
   }
-  if (BY_NAME(name, RESPOND_TO, "respond_to?")) {
+  if (BY_NAME_KEPT(RESPOND_TO) && strcmp(name, "respond_to?") == 0) {
     mrbbc_respond_to(dst, &argv[0], &argv[1], argc >= 2 ? &argv[2] : NULL, argc);
     return;
   }
