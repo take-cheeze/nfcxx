@@ -6009,8 +6009,10 @@ LCP intervals (the structure of llvm/llvm-project#256553). A sequence that leave
 other is reached with `bl`, only where a liveness pass shows lr dead, and never if it moves sp; a call may end it and
 becomes a jump. An IT block, a branch, a label, a literal, a use of lr or pc, inline asm or a directive ends a sequence.
 `MRBBC_THUMB_OUTLINE=1` makes the cortex-m4 leg of `tests/mrbbc/lower/run.sh` compile the program and the trimmed runtime
-through it; `ruby tests/thumb-outline/test.rb` tests what it moves and what it leaves. It is off by default. Each call to an
-outlined sequence costs two branches at run time.
+through it; `ruby tests/thumb-outline/test.rb` tests what it moves and what it leaves, and CI runs it with a set of outlined programs
+(the "Cortex-M4 (qemu) outlined Thumb-2" leg). It is off by default: it trades time for flash. On four small programs under qemu (`-icount shift=0`, CMSDK
+timer; instructions, not Cortex-M4 cycles), the outlined builds ran 2.4% (recursive calls), 2.8% (Strings and a Hash), 4.0%
+(object allocation) and 5.3% (Array loops and blocks) more instructions, for linked text 2.4% to 2.5% smaller.
 
 ### Running the suite through C
 
