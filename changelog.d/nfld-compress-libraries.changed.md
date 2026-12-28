@@ -1,0 +1,1 @@
+- nfld: compressed debug sections are made by the system's zlib and libzstd when they are there, as mold does: about twice (zlib) and three times (zstd) as fast as nfld's own compressors on a 134 MB link.

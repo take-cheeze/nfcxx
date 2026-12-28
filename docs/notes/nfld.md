@@ -49,11 +49,17 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
   (`-z start-stop-gc`: it does not). Debug information does not keep anything; what it says about a dropped function becomes 0.
 - `--version-script`: hidden names, versions with the ones they follow (`.gnu.version_d`), `.symver`'s `name@V` and `name@@V`. Patterns of
   C++ names as they are written (`extern "C++"`) are refused.
+- `--icf=all` and `--icf=safe`, `--print-icf-sections`: functions' sections (`.text*`, best with `-ffunction-sections`) with the
+  same bytes, relocations and unwind information become one, mutually recursive ones too. `safe` keeps apart every function
+  that another file can see by name, that a relocation other than a direct call or jump refers to, or whose code takes an
+  address within itself; gcc marks no address-significance, so this folds less than clang's `.llvm_addrsig` would allow
+  (which is not read), and little on RISC-V. Read-only data is not folded, and nothing is with a linker script or `-r`.
 - `--dynamic-list`, `--export-dynamic-symbol`, `--exclude-libs`.
 - `--wrap`, `--defsym` (a number, or a symbol and numbers added), `-z muldefs`, `--unresolved-symbols=ignore-all`,
   `--warn-unresolved-symbols` (such a name is 0).
 - `--build-id`: the first bytes of a SHA-256 of the output, as many as the hash that was asked for has; also `uuid`, `0xHEX`.
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
+- `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
 
 ## One object of several: `-r`
@@ -203,32 +209,35 @@ is an error.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
-encoding is per output section, so it needs no second layout.
+encoding is per output section, so it needs no second layout. `--pack-dyn-relocs=relr` and `none` say the same.
 
 ## What it does not do
 
 An error with exit status 3: some commands of linker scripts (above), other machines, clang's LTO objects, a `-r` output of more than 65279
 sections, `--emit-relocs`, `-N`, `-n`, a section's address before the ones that precede it, options nfld does not know.
 
-Accepted and ignored: `-O1` and up, `--compress-debug-sections=zstd` (the output is larger), `--icf=safe`, and
+Accepted and ignored: `-O1` and up, and
 `-z cet-report=error` (nfld does not look at the objects' CET marks).
 
 ## Compressed debug sections
 
-`--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
-mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
-processors, in shards of 1 MiB, and what follows the loaded part is written again. `zstd` is taken and ignored.
+The processes that write the output compress the debug sections they relocate, a slice of about 2 MiB at a time in shards of
+1 MiB, so that their bytes are never written as they are; the parent puts the shards together and writes what follows the
+loaded part again. (A section below 64 KiB is written first and compressed after; when a large one does not get smaller, the
+output is written again, whole.) The build ID is thus not the one of the same link without compression. As mold does, `zlib` (and `zlib-gabi`) is the system's zlib at
+level 1 and `zstd` its libzstd at level 3: the compiled linker opens them with `dlopen` (`scripts/nfld-codec.c`, called
+through mrbbc's `--module-natives`), CRuby through `zlib` and `fiddle` (`scripts/nfld-codec-ruby.rb`), so both write the
+same bytes. A zlib shard ends with a sync flush; a zstd shard is a frame.
 
-The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
+Without the library (or with `NFLD_BUILTIN_CODEC` set) nfld compresses by itself, slower and larger for `zstd`, smaller for
+`zlib`: a DEFLATE compressor (`scripts/nfld-deflate.rb`) and a Zstandard one (`Nfld::ZstdOut`, `scripts/nfld-zstd-out.rb`).
+Under Bundler, CRuby has no `fiddle` unless the Gemfile names it, and then its `zstd` output is that one.
 
-| | plain | zlib |
-|---|---|---|
-| nfld (native) | 0.13 s, 64.1 MB | 0.92 s, 25.3 MB |
-| mold 3.1 | 0.08 s, 63.5 MB | 0.13 s, 28.8 MB |
-| GNU ld | 0.41 s | 2.3 s, 21.8 MB |
-
-Nearly all of that time is the compressor's own loops. Their arithmetic is compiled with Float checks, because the type facts
-do not know that `String#getbyte` gives an Integer or nil; teaching them that would be the next thing to try.
+| 134 MB link, 4 processors | plain | zlib | zstd |
+|---|---|---|---|
+| nfld (native) | 0.15 s, 64.1 MB | 0.44 s, 24.1 MB | 0.33 s, 20.5 MB |
+| mold 3.1 | 0.09 s, 63.5 MB | 0.14 s, 28.8 MB | 0.14 s, 20.4 MB |
+| GNU ld | 0.41 s | 2.3 s, 21.8 MB | |
 
 ## Speed
 
@@ -249,6 +258,11 @@ million relocations, 64 MB of output. Both are PIE.
 The table is without `--build-id`, whose hash costs nfld another 0.02 s for the large program. Three things made it this fast (it was 0.48
 s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
 docs/notes/mrbbc-pathb.md), and the output is written by several processes.
+
+`scripts/nfld-bin/ld` starts the native build with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that malloc asks for huge
+pages where they are given on request (`transparent_hugepage` `madvise`). The 134 MB link took 144 ms rather than 155 ms
+(31 alternating runs) with 18,000 page faults rather than 44,000, and 6 MB more memory at most. Running the executable
+itself does not set it.
 
 ## Several processes
 

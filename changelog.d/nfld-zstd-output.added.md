@@ -1,0 +1,1 @@
+- nfld: `--compress-debug-sections=zstd` compresses; it was accepted and ignored.

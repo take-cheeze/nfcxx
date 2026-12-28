@@ -40,13 +40,14 @@ module NfcxxMrbbc
   # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
   # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them;
   # map_reads: true, a large file read whole is mapped into memory (for a helper whose inputs do not change while it runs).
+  # natives: NAME, the module functions that C does: NAME.c, linked in, and NAME.natives, its --module-natives table.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives
 
     def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false,
-                   map_reads: false)
+                   map_reads: false, natives: nil)
       @name = name
       @var = var
       @build = build
@@ -58,6 +59,7 @@ module NfcxxMrbbc
       @gc_max = gc_max
       @small_values = small_values
       @map_reads = map_reads
+      @natives = natives
     end
   end
 
@@ -188,8 +190,9 @@ module NfcxxMrbbc
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
-    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb], stale: [], status: true,
-               script: "nfld.rb", gc_first: 256, map_reads: true),
+    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-main.rb], stale: [], status: true,
+               script: "nfld.rb", gc_first: 256, map_reads: true,
+               natives: "scripts/nfld-codec"),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze
