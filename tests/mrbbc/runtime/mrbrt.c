@@ -21225,17 +21225,16 @@ static int kernel_function_scan(const char *key) {
   return 0;
 }
 
-#include "mrbbc_core_methods.inc"
-
-/* CORE_LISTS: the header of scripts/mrbbc-used-builtins.rb has MRBBC_CORE_METHODS_CUT, the table with only the names the
- * program has as symbols. A name of the program's own (a Symbol block's, an inject's, a send's that the lowering wrote) is
- * looked up there, and respond_to?'s (without the script's --literal-respond-to, a program with one has no cut table);
- * only what asks by a name made at run time (method_defined?, instance_methods, a send of a computed name) reads the whole
- * table, so a program without those links the cut one alone. */
 #ifdef MRBBC_CORE_METHODS_CUT
 static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 #define CORE_LISTS_CUT mrbbc_core_methods_cut
+#ifdef MRBBC_CORE_METHODS_ONLY_CUT
+#define mrbbc_core_methods mrbbc_core_methods_cut
 #else
+#include "mrbbc_core_methods.inc"
+#endif
+#else
+#include "mrbbc_core_methods.inc"
 #define CORE_LISTS_CUT mrbbc_core_methods
 #endif
 

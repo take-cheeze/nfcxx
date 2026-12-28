@@ -1,0 +1,1 @@
+- **mrbbc runtime:** Add `-DMRBBC_CORE_METHODS_ONLY_CUT=1` (when `MRBBC_CORE_METHODS_CUT` is defined) to omit the uncut `mrbbc_core_methods` table (`9,538 B` `.rodata` on Cortex-M4) and route the remaining lookups through `mrbbc_core_methods_cut`.
