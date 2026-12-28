@@ -1356,12 +1356,14 @@ class Ninja {
   }
 
   // One item of an INTERFACE_ property, as the export file writes it.
-  static std::vector<std::string> export_items(const std::string& list, bool include_dirs) {
+  // BUILD: the file of export(), read in the build tree, so $<BUILD_INTERFACE:> is kept and $<INSTALL_INTERFACE:> dropped
+  static std::vector<std::string> export_items(const std::string& list, bool include_dirs, bool build) {
     std::vector<std::string> out;
     for (const std::string& x : split(list)) {
-      if (x.rfind("$<BUILD_INTERFACE:", 0) == 0) continue;
+      if (x.rfind(build ? "$<INSTALL_INTERFACE:" : "$<BUILD_INTERFACE:", 0) == 0) continue;
       std::string v = x;
-      if (v.rfind("$<INSTALL_INTERFACE:", 0) == 0 && v.back() == '>') {
+      if (build && v.rfind("$<BUILD_INTERFACE:", 0) == 0 && v.back() == '>') v = v.substr(18, v.size() - 19);
+      else if (v.rfind("$<INSTALL_INTERFACE:", 0) == 0 && v.back() == '>') {
         v = v.substr(20, v.size() - 21);
         if (include_dirs) v = relocated(v);
       }
@@ -1370,7 +1372,7 @@ class Ninja {
     return out;
   }
 
-  std::string export_text(const InstallRule& ex, const std::vector<const InstallRule*>& every) {
+  std::string export_text(const InstallRule& ex, const std::vector<const InstallRule*>& every, bool build = false) {
     std::vector<std::string> members;  // the targets of the set, in order
     std::set<std::string> names;
     for (const InstallRule* r : every)
@@ -1397,19 +1399,21 @@ class Ninja {
       else if (tg->type == "INTERFACE_LIBRARY" || tg->type == "OBJECT_LIBRARY") { kind = "INTERFACE"; }  // no file is installed
       else fail("install(EXPORT \"" + ex.item + "\") given target \"" + name + "\" which cannot be exported.");
       const std::string full = ns + name;
+      text += "if(NOT TARGET " + full + ")\n";  // the package may be found again
       text += exe ? "add_executable(" + full + " IMPORTED)\n" : "add_library(" + full + " " + kind + " IMPORTED)\n";
       std::vector<std::pair<std::string, std::string>> props;
-      std::vector<std::string> incs = export_items(prop_or(tg, "INTERFACE_INCLUDE_DIRECTORIES"), true);
+      std::vector<std::string> incs = export_items(prop_or(tg, "INTERFACE_INCLUDE_DIRECTORIES"), true, build);
       if (!incs.empty()) props.push_back({"INTERFACE_INCLUDE_DIRECTORIES", quoted_list(incs)});
-      std::vector<std::string> defs = export_items(prop_or(tg, "INTERFACE_COMPILE_DEFINITIONS"), false);
+      std::vector<std::string> defs = export_items(prop_or(tg, "INTERFACE_COMPILE_DEFINITIONS"), false, build);
       if (!defs.empty()) props.push_back({"INTERFACE_COMPILE_DEFINITIONS", quoted_list(defs)});
-      std::vector<std::string> opts = export_items(prop_or(tg, "INTERFACE_COMPILE_OPTIONS"), false);
+      std::vector<std::string> opts = export_items(prop_or(tg, "INTERFACE_COMPILE_OPTIONS"), false, build);
       if (!opts.empty()) props.push_back({"INTERFACE_COMPILE_OPTIONS", quoted_list(opts)});
-      std::vector<std::string> links = export_items(prop_or(tg, "INTERFACE_LINK_LIBRARIES"), false);
+      std::vector<std::string> links = export_items(prop_or(tg, "INTERFACE_LINK_LIBRARIES"), false, build);
       for (std::string& x : links)
         if (names.count(x)) x = ns + x;  // a target of the set: its name in the namespace
       if (!links.empty()) props.push_back({"INTERFACE_LINK_LIBRARIES", quoted_list(links)});
-      if (!artifact.empty()) {  // where the artifact is installed, if it is
+      if (build && !artifact.empty()) props.push_back({"IMPORTED_LOCATION", "\"" + output(tg) + "\""});
+      else if (!artifact.empty()) {  // where the artifact is installed, if it is
         for (const InstallRule* r : every) {
           if (r->kind == "TARGET" && r->item == name && r->artifact == artifact) {
             props.push_back({"IMPORTED_LOCATION", "\"" + relocated(r->destination) + "/" + basename_of(output(tg)) + "\""});
@@ -1422,7 +1426,7 @@ class Ninja {
         for (const auto& p : props) text += "  " + p.first + " " + p.second + "\n";
         text += ")\n";
       }
-      text += "\n";
+      text += "endif()\n\n";
     }
     return text;
   }
@@ -1459,7 +1463,7 @@ class Ninja {
       }
       std::vector<const InstallRule*> members;
       for (const InstallRule& r : rules) members.push_back(&r);
-      files.push_back({be.file, export_text(ex, members)});
+      files.push_back({be.file, export_text(ex, members, true)});
     }
     for (const auto& gf : I_.generated_files) files.push_back({gf.file, genex(gf.content, nullptr, "", false)});
     for (const auto& dp : I_.dirs)  // install(CODE): the script text, written where install_steps will run it

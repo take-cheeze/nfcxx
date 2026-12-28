@@ -339,8 +339,9 @@ directory, environment and its modifications, pass, fail and skip expressions, `
 `gtest_discover_tests` works through `TEST_INCLUDE_FILES`. It does no dashboard steps (`-D`, `-S`, `-T`), keeps no
 timing data between runs to order parallel tests by, and writes no JUnit file.
 
-`find_package` searches find modules only, not package configuration files, so a test that configures a second project
-against the build tree (glog's and cxxopts's find-package tests) fails.
+`find_package` searches find modules and package configuration files (with their version files) under CMake's prefixes.
+It does not read the package registry, and takes no notice of `NO_CMAKE_FIND_ROOT_PATH`-style re-rooting. The files
+`install(EXPORT)` and `export()` write are simplified: one configuration, no per-config files.
 
 Not there, and refused where asked for: other generators, `--preset`, `--workflow`, `--open`, `-L`, `-N`, the other
 `-E` commands. A toolchain file is included before the project's `CMakeLists.txt`

@@ -173,6 +173,44 @@ printf 'execute_process(COMMAND cat INPUT_FILE in OUTPUT_FILE out WORKING_DIRECT
 "$cm" -P io.cmake
 is "INPUT_FILE and OUTPUT_FILE are in the working directory" "$(cat wd/out)" "typed"
 
+# find_package's config mode: a package from its build tree (export()) and from its install prefix
+mkdir -p pk use
+cat > pk/CMakeLists.txt <<'EOT'
+cmake_minimum_required(VERSION 3.20)
+project(pk VERSION 2.3.1 LANGUAGES C)
+include(CMakePackageConfigHelpers)
+add_library(pk pk.c)
+target_include_directories(pk PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<INSTALL_INTERFACE:include>)
+install(TARGETS pk EXPORT pkT DESTINATION lib)
+install(FILES pk.h DESTINATION include)
+install(EXPORT pkT NAMESPACE pk:: FILE pkTargets.cmake DESTINATION lib/cmake/pk)
+export(EXPORT pkT NAMESPACE pk:: FILE ${CMAKE_CURRENT_BINARY_DIR}/pkTargets.cmake)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/pkConfig.cmake "include(\"\${CMAKE_CURRENT_LIST_DIR}/pkTargets.cmake\")\n")
+write_basic_package_version_file(pkConfigVersion.cmake COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/pkConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/pkConfigVersion.cmake DESTINATION lib/cmake/pk)
+EOT
+echo 'int pk(void);' > pk/pk.h
+echo 'int pk(void) { return 7; }' > pk/pk.c
+cat > use/CMakeLists.txt <<'EOT'
+cmake_minimum_required(VERSION 3.20)
+project(use C)
+find_package(pk 2.1 REQUIRED)
+find_package(pk REQUIRED)
+message("${pk_FOUND} ${pk_VERSION}")
+find_package(pk 3 QUIET)
+message("3: ${pk_FOUND}")
+add_executable(u u.c)
+target_link_libraries(u pk::pk)
+EOT
+printf '#include <stdio.h>\n#include "pk.h"\nint main(void) { printf("%%d\\n", pk()); return 0; }\n' > use/u.c
+{ "$cm" -S pk -B pkb -DCMAKE_INSTALL_PREFIX="$tmp/pki" && "$cm" --build pkb && "$cm" --install pkb; } > pk.log 2>&1
+for from in "-DCMAKE_PREFIX_PATH=$tmp/pki" "-Dpk_DIR=$tmp/pkb"; do
+  "$cm" -S use -B "u${from%%=*}" "$from" > use.log 2>&1
+  is "find_package ${from%%=*}" "$(grep -x -e '3: 0' -e '1 2.3.1' use.log | tr '\n' ' ')" "1 2.3.1 3: 0 "
+  "$cm" --build "u${from%%=*}" > /dev/null 2>&1
+  is "and it links ${from%%=*}" "$("u${from%%=*}/u")" "7"
+done
+
 # what is not supported is refused
 "$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1
 [ "${CMAKE:-}" = cmake ] || is "another generator is refused" "$? $(ls other 2>/dev/null)" "1 "

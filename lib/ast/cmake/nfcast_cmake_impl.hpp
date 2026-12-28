@@ -31,6 +31,7 @@ struct Arg {
 struct Cmd {
   std::string name;  // lower case
   std::string orig;  // as written
+  std::string shown;  // the name messages give, if not orig (a command of a script a builtin wrote)
   std::vector<Arg> args;
   int line = 0;
   // Flow control, resolved by the parser: if/elseif/else -> the next branch of the chain; foreach/while/function/macro/

@@ -639,7 +639,7 @@ std::string Impl::where(const Task& t) const {
       f[top_dir->source.size()] == '/')
     f = f.substr(top_dir->source.size() + 1);
   const Cmd& c = t.cur_code->cmds[static_cast<std::size_t>(t.cur_idx)];
-  return f + ":" + std::to_string(c.line) + " (" + c.orig + ")";
+  return f + ":" + std::to_string(c.line) + " (" + (c.shown.empty() ? c.orig : c.shown) + ")";
 }
 
 std::string Impl::stack_lines(const Task& t) const {
