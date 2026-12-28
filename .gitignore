@@ -12,6 +12,8 @@ tools/*/.ninja_log
 tools/*/.ninja_deps
 lib/vulkan/.ninja_log
 lib/vulkan/.ninja_deps
+lib/cuda/cpu/.ninja_log
+lib/cuda/cpu/.ninja_deps
 
 # bc2cpp check caches and generated output (written by the scripts, not sources)
 /bc2cpp/build/
