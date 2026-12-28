@@ -1742,7 +1742,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_UNDEF: {
         // (a block of no method, as ALIAS's: self's method when self is a class at run time)
         const bool loose_block = kind == Kind::Block && sh.class_blocks.count(&irep) == 0 && sh.block_method.count(&irep) == 0;
-        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0) && !loose_block)
+        if (kind != Kind::Main && kind != Kind::Class && kind != Kind::Block)
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
         const int singleton = sh.sclass_bodies.count(&irep) != 0 || (loose_block && sh.instance_blocks.count(&irep) != 0) ? 1 : 0;
@@ -4320,16 +4320,14 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (kind == Kind::Main) {
           c.line("(eval (call void &\"mrbbc_setconst_object\" " + sym_cstr(sh, sym_at(irep, x[1], in.pc)) + " " +
                  c.reg(x[0]) + "))");
-        } else if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
-          // in a `class << self` body of a class: a constant of the class's singleton class (self, R0, is the class)
+        } else if (kind == Kind::Class && sh.sclass_bodies.count(&irep) != 0) {
+          // in a `class <<` body: a constant of the target's singleton class (mrbbc_setconst_singleton raises
+          // NotImplementedError at run time if self is not a class or module).
           c.line("(eval (call void &\"mrbbc_setconst_singleton\" " + c.reg(0) + " " +
                  sym_cstr(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
-        } else if (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
+        } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_setconst") + "\" " + c.reg(0) + " " + sym_str_arg(sh, sym_at(irep, x[1], in.pc)) +
                  " " + c.reg(x[0]) + "))");
-        } else if (kind == Kind::Class) {
-          throw Refused("refused: SETCONST in the class << body of a value other than a class body's self is not lowered yet (pc " +
-                        std::to_string(in.pc) + ")");
         } else if (kind == Kind::Block) {
           // in a block (a Class.new or class_eval block, an each in a class body): a constant of the block's lexical scope
           // (its cref), not of its self, as CRuby's; a block in a `class << obj` body is not lowered
@@ -4894,7 +4892,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if ((kn == "require" || kn == "require_relative" || kn == "raise" || kn == "fail") && sh.defined.count(kn) == 0) continue;
       }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
-      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_bodies.count(&irep) != 0) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sym_at(irep, in.args[1], in.pc).find('#') != std::string::npos)
         continue;
       // in a `class << self` body of a class: an instance variable is the singleton class's, a class variable the class's own

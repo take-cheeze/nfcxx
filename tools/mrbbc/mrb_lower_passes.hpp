@@ -708,7 +708,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         // (or `class << Time` in `class Time`: GETCONST of the class's own name, the same class)
         if (kind == Kind::Class && obj != nullptr && sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() &&
             sh.sclass_bodies.count(&irep) == 0 && !obj->args.empty() && obj->args[0] == in.args[0] &&
-            (obj->op == mrb::OP_LOADSELF ||
+            (obj->op == mrb::OP_LOADSELF || (obj->op == mrb::OP_MOVE && obj->args.size() >= 2 && obj->args[1] == 0) ||
              (obj->op == mrb::OP_GETCONST && sym_at(irep, obj->args[1], obj->pc) == cref_last(sh.lexical.at(&irep))))) {
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
