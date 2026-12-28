@@ -88,3 +88,7 @@ EOT
 FPS2="$($BIN --checks='-*,modernize-avoid-c-style-cast' "$TMP/fps2/casts.cpp" -- -std=c++17 2>&1)"
 assert_contains "cast outside" "$FPS2" "casts.cpp:4:24: warning"
 assert_eq "cast count" "$(grep -c 'c-style-cast\]' <<<"$FPS2")" 1
+
+# A parenthesized operand is reported at its parenthesis.
+printf 'int f(int a, int b) { return (a < b) + 2; }\n' > "$TMP/fps2/paren.cpp"
+assert_contains "paren column" "$($BIN --checks='-*,readability-implicit-bool-conversion' "$TMP/fps2/paren.cpp" -- -std=c++17 2>&1)" "paren.cpp:1:30: warning"

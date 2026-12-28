@@ -490,6 +490,16 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   a_source_position pos = e->expr_range.start;
   if (pos.seq == 0) pos = a->expr_range.start;
   if (pos.seq == 0) return;
+  /* A parenthesized operand begins at its `(`, as clang has it. */
+  a_line_number line = 0;
+  if ((a->is_parenthesized || e->is_parenthesized) && tidy_in_primary(&pos, &line) &&
+      (size_t)line <= g_line_starts.size() && line > 0) {
+    const size_t start = g_line_starts[line - 1];
+    size_t i = start + g_columns.byte_col((uint32_t)line, (uint32_t)pos.column) - 1;
+    size_t back = 1;
+    while (i >= start + back && (g_text[i - back] == ' ' || g_text[i - back] == '\t')) ++back;
+    if (i >= start + back && g_text[i - back] == '(') pos.column -= (a_column_number)back;
+  }
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
   tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str());
