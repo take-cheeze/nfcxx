@@ -3899,6 +3899,11 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
     if (do_float && t.text == "long" && id(i + 1, "double")) {
       report(t, "google-runtime-float", "'long double' type is not portable and should not be used");
     }
+    if (do_float && t.kind == EDG_TOK_NUMBER && (t.text.back() == 'L' || t.text.back() == 'l') &&
+        is_floating_literal(t.text)) {
+      report(t, "google-runtime-float",
+             "'long double' type from literal suffix 'L' is not portable and should not be used");
+    }
 
     if (do_variadic && t.kind == EDG_TOK_ELLIPSIS && kind(i + 1) == EDG_TOK_RPAREN && i > 0 &&
         (kind(i - 1) == EDG_TOK_COMMA || kind(i - 1) == EDG_TOK_LPAREN)) {

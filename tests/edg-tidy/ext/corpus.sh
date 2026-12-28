@@ -691,3 +691,25 @@ corpus_expect "corpus lambdas, literals and arrays: cppcoreguidelines-pro-bounds
 
 EOF
 )"
+
+echo "=== corpus: long double literals ==="
+cat > "$TMP/corpus_runtime_float.cpp" <<'EOF'
+long double f(long double x);
+void g(__builtin_va_list ap){ long double a[2] = {1.25L, 2.5l}; auto b = 1.0L; long c = 1L; long long d = 2LL; unsigned long e = 3UL; long double h = __builtin_va_arg(ap, long double); (void)sizeof(long double); (void)(long double)a[0]; }
+EOF
+corpus_expect "corpus long double literals" 'google-runtime-float,google-runtime-int' "$TMP/corpus_runtime_float.cpp" "$(cat <<'EOF'
+1:1: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+1:15: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:31: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:51: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:58: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:74: warning: 'long double' type from literal suffix 'L' is not portable and should not be used [google-runtime-float]
+2:80: warning: consider replacing 'long' with 'int64' [google-runtime-int]
+2:93: warning: consider replacing 'long long' with 'int64' [google-runtime-int]
+2:112: warning: consider replacing 'unsigned long' with 'uint64' [google-runtime-int]
+2:135: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:172: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:199: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+2:220: warning: 'long double' type is not portable and should not be used [google-runtime-float]
+EOF
+)"
