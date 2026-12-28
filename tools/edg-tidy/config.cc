@@ -141,7 +141,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"bugprone-redundant-branch-condition", 1, false, nullptr},
       {"bugprone-signal-handler", 1, false, nullptr},
       {"bugprone-suspicious-memory-comparison", 1, false, nullptr},
-      {"bugprone-switch-missing-default-case", 1, false, nullptr},
+      {"bugprone-switch-missing-default-case", 2, false, nullptr},
       {"bugprone-unhandled-self-assignment", 1, false, nullptr},
       {"cppcoreguidelines-avoid-do-while", 1, false, nullptr},
       {"hicpp-no-assembler", 1, false, nullptr},

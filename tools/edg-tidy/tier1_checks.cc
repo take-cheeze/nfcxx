@@ -533,6 +533,21 @@ void check_control_flow(const SourceBuffer &buf,
   }
 }
 
+/* Whether the `<` at `at` opens a template argument list: a `>` closes it
+   before the statement ends. */
+bool template_opens(const std::vector<Tok> &toks, size_t at) {
+  if (toks[at].kind != EDG_TOK_LT) return false;
+  int depth = 0;
+  for (size_t i = at; i < toks.size(); ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_SEMI || k == EDG_TOK_LBRACE || k == EDG_TOK_RBRACE) break;
+    if (k == EDG_TOK_LT) ++depth;
+    else if (k == EDG_TOK_GT || k == EDG_TOK_GT_GT) depth -= k == EDG_TOK_GT ? 1 : 2;
+    if (depth <= 0) return true;
+  }
+  return false;
+}
+
 bool is_builtin_type_kw(const Tok &t) {
   return t.is_id("int") || t.is_id("char") || t.is_id("short") || t.is_id("long") ||
          t.is_id("float") || t.is_id("double") || t.is_id("bool") || t.is_id("void") ||
@@ -1438,7 +1453,12 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     if (do_no_malloc && (t.is_id("malloc") || t.is_id("calloc") || t.is_id("realloc") || t.is_id("free")) &&
         i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN &&
         (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW))) {
-      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-no-malloc",
+      /* The call starts at its qualifier: `std::free`. */
+      size_t start = i;
+      if (start >= 1 && toks[start - 1].kind == EDG_TOK_COLON_COLON) {
+        start -= start >= 2 && toks[start - 2].is_id("std") ? 2 : 1;
+      }
+      out.push_back({buf.path, toks[start].line, toks[start].col, "cppcoreguidelines-no-malloc",
                      "do not manage memory manually; consider a container or a smart pointer",
                      {}, false});
     }
@@ -1980,7 +2000,8 @@ void check_wave3_rules(const SourceBuffer &buf,
         (toks[i + 1].kind == EDG_TOK_IDENTIFIER || toks[i + 1].kind == EDG_TOK_NUMBER) &&
         is_rel_op(toks[i + 2].kind) &&
         !(toks[i].kind == EDG_TOK_LT && (toks[i + 2].kind == EDG_TOK_GT || toks[i + 2].kind == EDG_TOK_GT_GT)) &&
-        (toks[i + 3].kind == EDG_TOK_IDENTIFIER || toks[i + 3].kind == EDG_TOK_NUMBER)) {
+        (toks[i + 3].kind == EDG_TOK_IDENTIFIER || toks[i + 3].kind == EDG_TOK_NUMBER) &&
+        !template_opens(toks, i)) {
       out.push_back({buf.path, toks[i + 2].line, toks[i + 2].col, "bugprone-chained-comparison",
                      "chained comparison may generate unintended results; use '&&' to combine comparisons",
                      {}, false});
@@ -2299,7 +2320,8 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_use_noexc = is_cpp && filter.is_enabled("modernize-use-noexcept");
   bool do_scoped_lk = is_cpp && filter.is_enabled("modernize-use-scoped-lock");
   bool do_std_nums = is_cpp && filter.is_enabled("modernize-use-std-numbers");
-  bool do_std_print = is_cpp && filter.is_enabled("modernize-use-std-print");
+  bool do_std_print = is_cpp && filter.is_enabled("modernize-use-std-print") &&
+                      (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2023);
   bool do_uncaught = is_cpp && filter.is_enabled("modernize-use-uncaught-exceptions");
   bool do_make_pair = is_cpp && filter.is_enabled("google-build-explicit-make-pair");
   bool do_build_ns = is_cpp && filter.is_enabled("google-build-namespaces");
@@ -2464,6 +2486,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   /* Brace depth for top-level checks */
   int brace_depth = 0;
 
+  size_t literal_params_end = 0;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2636,7 +2659,16 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
 
     /* 16. google-runtime-int: short / long in C++ */
-    if (do_rt_int && (t.is_id("short") || t.is_id("long"))) {
+    /* The parameters of a literal operator have the types they must have. */
+    if (do_rt_int && t.is_id("operator") && i + 1 < n && toks[i + 1].kind == EDG_TOK_STRING) {
+      for (size_t k = i + 2; k < n && toks[k].kind != EDG_TOK_LBRACE && toks[k].kind != EDG_TOK_SEMI; ++k) {
+        if (toks[k].kind == EDG_TOK_RPAREN) {
+          literal_params_end = k;
+          break;
+        }
+      }
+    }
+    if (do_rt_int && i > literal_params_end && (t.is_id("short") || t.is_id("long"))) {
       const bool prev_long = i > 0 && toks[i - 1].is_id("long");
       const bool long_double = i + 1 < n && toks[i + 1].is_id("double");
       if (!prev_long && !long_double) {
@@ -2692,7 +2724,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       if (j < n && toks[j].kind == EDG_TOK_LPAREN) {
         size_t rp = find_matching(toks, j);
         if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_LBRACE) {
-          out.push_back({buf.path, t.line, t.col, "misc-use-anonymous-namespace",
+          out.push_back({buf.path, toks[j - 1].line, toks[j - 1].col, "misc-use-anonymous-namespace",
                          "function declared 'static' at file scope; consider using an anonymous namespace instead",
                          {}, false});
         }
@@ -5768,7 +5800,8 @@ void run_tier1_checks(const SourceBuffer &buf,
   }
   /* two semantic checks also have a token part, for what EDG does not visit */
   any_tier1 |= filter.is_enabled("readability-identifier-length") ||
-               filter.is_enabled("modernize-use-trailing-return-type");
+               filter.is_enabled("modernize-use-trailing-return-type") ||
+               filter.is_enabled("bugprone-switch-missing-default-case");
   if (!any_tier1) return;
 
   std::vector<Tok> code;
