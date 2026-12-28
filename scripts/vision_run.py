@@ -167,11 +167,12 @@ class Job:
         self.model = vision_ffmpeg.frame_model(frames)
         self.edge = lambda edge: vision_ffmpeg.frame_model(make(edge=edge))  # the model for the first or the last frames
         self.window = w = vision_ffmpeg.window(self.model)
-        rate = fractions.Fraction(self.rate) * len(w["after"]) / w["step"][0]
+        given = next((fractions.Fraction(int(v[5]), int(v[6])) for v in (op.split(":") for op in w["view"]) if v[0] == "fps"), fractions.Fraction(self.rate))
+        rate = given * len(w["after"]) / w["step"][0]
         if any(op.startswith("select:") for op in w["view"]):
             raise ValueError("select: its frames keep their times, which need not be equal ones")
         trimmed = sum(int(op.split(":")[1]) for op in w["view"] if op.startswith("trim:"))  # these keep their times
-        start = (w["first"][0] + w["late"][0] + trimmed) / fractions.Fraction(self.rate)
+        start = (w["first"][0] + w["late"][0] + trimmed) / given
         pipe = ["-f", "rawvideo", "-pix_fmt", frame.fmt if want.fmt in PADDED else want.fmt, "-s", f"{want.w}x{want.h}", "-framerate", f"{rate.numerator}/{rate.denominator}", *(["-itsoffset", f"{float(start):.9f}"] if start else []), "-i", "pipe:0"]
         maps = ["-map", "0:v:0", *(a for s in self.others for a in ("-map", f"1:{s}")), "-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:0", f"1:s:{first}",
                 "-disposition:0", "default" if want.default else "0"]

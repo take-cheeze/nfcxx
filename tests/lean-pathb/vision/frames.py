@@ -4,6 +4,7 @@
 FFMPEG, ONLY, SEED and KEEP are as in front.py; CHAINS is the number of random commands. Each model runs in ONNX Runtime, with
 custom operators there, and as compiled code, on the frames that vision_ffmpeg.groups names.
 """
+import fractions
 import os
 import random
 import re
@@ -44,6 +45,10 @@ CASES = [(f, c) for fs, cs in (
     (("gbrap", "yuva420p", "yuva444p"), ("fade=out:2:6", "fade=in:1:9:alpha=1")),
     (("yuv420p", "gbrp"), ("fade=in:2:3,tmix", "fade=out:1:9,yadif=1", "fade=in:2:4,framestep=2", "fade=in:2:6,tile=2x2", "reverse,fade=in:1:4", "trim=start_frame=3,fade=in:1:5",
                            "split[a][b];[a]fade=in:2:5[c];[b][c]hstack", "fade=in:0:4,tblend=all_mode=average", "fade=out:3:4,fade=in:0:3")),
+    # at another rate: the videos are of 25 frames a second
+    (("gray", "yuv420p", "gbrp"), ("fps=10", "fps=50", "fps=30000/1001", "fps=7:round=up", "fps=7:round=down", "fps=12.5:round=zero", "fps=40:eof_action=pass", "fps=3", "fps=200", "fps=ntsc",
+                                    "fps=10,tmix", "negate,fps=15,hflip")),
+    (("yuv420p", "gbrp"), ("fps=30,fade=in:2:8",)),
     # frames taken out, again or in another order, and frames that one of the pattern's is made of
     (("gray", *P4, "rgb24"), (
         "trim=start_frame=3", "trim=end_frame=5", "trim=start_frame=2:end_frame=9", "reverse", "tpad=start=3:start_mode=clone", "tpad=stop=4:stop_mode=clone",
@@ -63,7 +68,11 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "format=yuv420p,tile=2x2:padding=1", "split[a][b];[a]tmedian[c];[b][c]hstack",
            "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
+           "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
            "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
+
+
+TIMING = (1, fractions.Fraction(25))  # of raw frames
 
 
 def video(fmt, w, h, n, seed):
@@ -131,16 +140,16 @@ def main():
         cmd = front.command(fmt, w, h, graph, "-filter_complex" if ";" in graph else "-vf", "-fps_mode passthrough")
         frames = video(fmt, w, h, n, i)
         try:
-            models = {(): vision_ffmpeg.to_model(cmd, like=like)}
+            models = {(): vision_ffmpeg.to_model(cmd, like=like, timing=TIMING)}
             runs = list(vision_ffmpeg.groups(models[()], n))
         except ValueError as e:
             return None if some else str(e)
         for _, _, edges in runs:
             if tuple(edges) not in models:
-                models[tuple(edges)] = vision_ffmpeg.to_model(cmd, like=like, edge=edges)
+                models[tuple(edges)] = vision_ffmpeg.to_model(cmd, like=like, edge=edges, timing=TIMING)
         run = subprocess.run([front.FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for f in frames for p in f), capture_output=True, timeout=60)
         kernels = {k: vision_host.load(m, i % 3 + 1, list(front.BUILDS.values())[i % 3] if os.uname().machine == "x86_64" else None) for k, m in models.items()}
-        custom = {k: vision_ffmpeg.to_model(cmd, like=like, edge=k, custom=True) for k in models}
+        custom = {k: vision_ffmpeg.to_model(cmd, like=like, edge=k, custom=True, timing=TIMING) for k in models}
         if not all(front.standard(m) for m in models.values()):
             return "custom operators"
         size, got = len(vision_ffmpeg.window(models[()])["after"]), []
@@ -174,7 +183,7 @@ def main():
     print(f"{no} of {len(maybe)} random commands have no model")
     if not only:
         for text in REFUSED:
-            front.refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(front.command("gray", 56, 64, t), like=like))
+            front.refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(front.command("gray", 56, 64, t), like=like, timing=TIMING))
         front.refused("frames whose field order is not known", lambda: vision_ffmpeg.filters("yadif", 56, 64, "gray", field="?"))
         model = vision_ffmpeg.to_model(front.command("gray", 56, 64, "tile=2x2"), like=like)
         front.refused("a rest of the video", lambda: list(vision_ffmpeg.groups(model, 7)))

@@ -154,6 +154,8 @@ class Frame:
         The filters before work on a frame by itself, so it does not matter that they come first."""
         if self.timed or self.several:
             raise ValueError("behind another filter over time")
+        if any(v.startswith("fps:") for v in self.view):
+            raise ValueError("behind fps")
         if self.numbered():
             raise ValueError("behind a filter that counts the frames")
         self.view = (*self.view, ":".join(map(str, op)))
@@ -688,13 +690,13 @@ def parse_command(command):
     return got | {"after": after + ([("format", out_fmt)] if out_fmt else [])}
 
 
-def to_model(command, size=None, custom=False, like=STOCK, edge=()):
+def to_model(command, size=None, custom=False, like=STOCK, edge=(), timing=None):
     """The model of a command's filters. size: (W, H), if the command does not say. edge: see Frame."""
     c = parse_command(command)
     if size and c["size"] and tuple(size) != c["size"]:
         raise ValueError(f"the command's size is {c['size'][0]}x{c['size'][1]}")
     w, h = c["size"] or size or (None, None)
-    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"], edge=edge), custom)
+    return frame_model(filters(c["graph"], w, h, c["pix_fmt"], like, c["after"], c["flags"], edge=edge, timing=timing), custom)
 
 
 def frame_model(frames, custom=False):
@@ -835,6 +837,17 @@ def _view(op, get):
             got = get(i - kept * times)
             return got if got[1] is None else (None, got[1] + kept * times)
         return loop
+    if name == "fps":
+        def fps(i):
+            a, b = int(args[0]), int(args[1])
+            want = _fps_source(a, b, args[2], i)
+            got = get(want)
+            if got[1] is None:
+                return got
+            n = got[1]
+            count = _rounded(n * a, b, args[3]) if n else 0
+            return get(n - 1) if i < count else (None, count)
+        return fps
     if name == "select":
         head, period = int(args[0]), int(args[1])
         prefix, rest = ([int(v) for v in a.split(".") if v] for a in args[2:])
@@ -869,6 +882,18 @@ def _view(op, get):
     return shuffled
 
 
+def _rounded(a, b, how):
+    """a / b rounded to a whole number, both from 0 on: down, up, or near, with halves up."""
+    return (2 * a + b) // (2 * b) if how == "near" else (a + (b - 1) * (how == "up")) // b
+
+
+def _fps_source(a, b, how, i):
+    """The last frame whose number times a / b is rounded to i or less."""
+    if how == "near":
+        return -(-(2 * i + 1) * b // (2 * a)) - 1
+    return i * b // a if how == "up" else -(-(i + 1) * b // a) - 1
+
+
 def view_of(ops, have):
     """For the operations of Frame.reorder on a video that `have` is of (see groups): (that function for the video they make,
     the number that its frame i has in the video)."""
@@ -892,6 +917,9 @@ def keeps(ops, i):
             i += int(args[0])
         elif name == "tpad":
             i = max(0, i - int(args[0]))
+        elif name == "fps":
+            a, b = int(args[0]), int(args[1])
+            i = max(0, _fps_source(a, b, args[2], i) - b // a - 2)  # the last frame may be taken again
         elif name != "select":  # they go back: all are kept
             return 0
     return i  # a frame that select keeps does not come before its number there

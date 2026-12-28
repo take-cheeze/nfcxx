@@ -352,6 +352,36 @@ def _telecine(f, o):
 
 # --- other numbers of frames
 
+_RATES = {"ntsc": fractions.Fraction(30000, 1001), "pal": fractions.Fraction(25), "film": fractions.Fraction(24), "ntsc_film": fractions.Fraction(24000, 1001)}
+_ROUND = {"zero": "down", "0": "down", "down": "down", "2": "down", "inf": "up", "1": "up", "up": "up", "3": "up", "near": "near", "5": "near"}  # of numbers from 0 on
+
+
+def _fps(f, o):
+    if o.get("start_time") is not None:
+        raise ValueError("start_time")
+    rounding = _choice(o, "round", "near", _ROUND)
+    ends = _choice(o, "eof_action", "round", {"round": rounding, "0": rounding, "pass": "up", "1": "up"})
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    text = o.get("fps", "25")
+    number = r"\d+(\.\d{1,6})?"
+    if text == "source_fps":
+        rate = source
+    elif text in _RATES:
+        rate = _RATES[text]
+    elif re.fullmatch(f"{number}(/{number})?", text):
+        top, _, below = text.partition("/")
+        rate = fractions.Fraction(top) / fractions.Fraction(below or 1)
+    else:
+        raise ValueError(f"the rate {text}")
+    if not 0 < rate < 2 ** 20 or max(rate.numerator, rate.denominator) >= 2 ** 31:
+        raise ValueError(f"the rate {text}")
+    ratio = rate / source
+    f.reorder("fps", ratio.numerator, ratio.denominator, rounding, ends, rate.numerator, rate.denominator)
+    return f
+
 def _framestep(f, o):
     step = _int(o, "step", 1, 1, 2 ** 31 - 1)
     return f.times([0], False, step=step)[0] if step > 1 else f
@@ -575,6 +605,7 @@ FILTERS = {
     "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
     "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
     "framestep": (ALL, ["step"], one(_framestep)),
+    "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
     "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),
