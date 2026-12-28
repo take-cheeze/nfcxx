@@ -288,3 +288,33 @@ corpus_expect "corpus identifier length" 'readability-identifier-length' "$TMP/c
 36:38: warning: variable name 'vv' is too short, expected at least 3 characters [readability-identifier-length]
 EOF
 )" -std=c++20
+
+echo "=== corpus: struct alignment ==="
+cat > "$TMP/corpus_align.cpp" <<'EOF'
+struct Em {};
+struct V { virtual void f() {} };
+struct B { int a; };
+struct D : B {};
+struct D2 : B { int b; };
+struct C : V { char c; };
+class K { virtual void f() {} };
+union U { int a; };
+template <class T> struct Tm { virtual ~Tm() {} };
+Tm<int> ti;
+template <int N> struct Tn { int x; char y; };
+struct alignas(16) Al { char c; };
+EOF
+corpus_expect "corpus struct alignment" 'altera-struct-pack-align' "$TMP/corpus_align.cpp" "$(cat <<'EOF'
+2:8: warning: accessing fields in struct 'V' is inefficient due to padding; only needs 1 bytes but is using 8 bytes [altera-struct-pack-align]
+2:8: warning: accessing fields in struct 'V' is inefficient due to poor alignment; currently aligned to 8 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
+4:8: warning: accessing fields in struct 'D' is inefficient due to padding; only needs 1 bytes but is using 4 bytes [altera-struct-pack-align]
+4:8: warning: accessing fields in struct 'D' is inefficient due to poor alignment; currently aligned to 4 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
+5:8: warning: accessing fields in struct 'D2' is inefficient due to padding; only needs 4 bytes but is using 8 bytes [altera-struct-pack-align]
+6:8: warning: accessing fields in struct 'C' is inefficient due to padding; only needs 1 bytes but is using 16 bytes [altera-struct-pack-align]
+6:8: warning: accessing fields in struct 'C' is inefficient due to poor alignment; currently aligned to 8 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
+9:27: warning: accessing fields in struct 'Tm<int>' is inefficient due to padding; only needs 1 bytes but is using 8 bytes [altera-struct-pack-align]
+9:27: warning: accessing fields in struct 'Tm<int>' is inefficient due to poor alignment; currently aligned to 8 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
+12:20: warning: accessing fields in struct 'Al' is inefficient due to padding; only needs 1 bytes but is using 16 bytes [altera-struct-pack-align]
+12:20: warning: accessing fields in struct 'Al' is inefficient due to poor alignment; currently aligned to 16 bytes, but recommended alignment is 1 bytes [altera-struct-pack-align]
+EOF
+)"

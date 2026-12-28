@@ -1004,6 +1004,9 @@ static void lib_routine(a_routine_ptr r, a_type_ptr owner) {
 
 static void lib_type(a_type_ptr t) {
   if (t->kind != tk_struct || t->incomplete || t->alignment == 0) return;
+  if (t->variant.class_struct_union.is_prototype_instantiation || t->variant.class_struct_union.is_nonreal_class) {
+    return; /* a template: only what it is instantiated with has a layout */
+  }
   a_line_number line = 0;
   if (!tidy_in_primary(&t->source_corresp.decl_position, &line)) return;
   unsigned long bits = 0;
@@ -1011,15 +1014,16 @@ static void lib_type(a_type_ptr t) {
     /* A bit-field counts as its whole type, as in clang-tidy. */
     if (f->type != NULL) bits += (unsigned long)skip_typerefs(f->type)->size * 8;
   }
-  const unsigned long need = (bits + 7) / 8, size = (unsigned long)t->size,
+  /* A class of bases and vptr alone still needs one byte. */
+  const unsigned long need = bits == 0 ? 1 : (bits + 7) / 8, size = (unsigned long)t->size,
                       align = (unsigned long)t->alignment;
-  if (need == 0) return;
   unsigned long best = 128;
   if (need <= 128) {
     for (best = 1; best < need;) best *= 2;
   }
   const char *tn = tidy_name(&t->source_corresp);
-  const std::string name = tn != NULL ? tn : "(anonymous)";
+  std::string name = tn != NULL ? tn : "(anonymous)";
+  if (t->variant.class_struct_union.is_template_class) name = tidy_type_str(t, FALSE, NULL);
   if (need < size && size != best) {
     lib_report(t->source_corresp.decl_position, "altera-struct-pack-align",
                "accessing fields in struct '" + name + "' is inefficient due to padding; only needs " +
