@@ -1,0 +1,1 @@
+- **mrbbc runtime:** Initialize `f` in `time_clock_gettime` (`mrbrt.c`) to fix `-Werror=maybe-uninitialized` on Cortex-M4 trimmed runtime builds.
