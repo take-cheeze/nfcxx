@@ -537,6 +537,8 @@ struct Opt {
         return 0;
       case Shl: case Shr: case Sar:
         if (nb && (k & (i.cls == W ? 31 : 63)) == 0) return width(i, i.a);
+        // every bit that could be set is shifted out (the sign that a signed division by a constant adds, of a value that is not negative)
+        if (nb && i.op != Shl && i.cls == W && ((bits(i.a) & 0xffffffffull) >> (k & 31)) == 0) return f.number(0);
         return 0;
       case And: {
         if (!nb) return i.a == i.b ? width(i, i.a) : 0;

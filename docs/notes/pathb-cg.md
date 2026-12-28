@@ -338,7 +338,7 @@ float fits its integer goes away behind a clamp, and no longer is a second exit.
 below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
 those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
-**Overlap.** Up to 8 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+**Overlap.** Up to 32 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
 Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:
@@ -375,7 +375,7 @@ The last two read computed places in loops that stay scalar.
 such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
 check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
 
-The vectorizer compares two arrays in C where they could overlap, at most 8 pairs a loop. Two local arrays, or a local array and a
+The vectorizer compares two arrays in C where they could overlap, at most 32 pairs a loop. Two local arrays, or a local array and a
 symbol's, need no comparison (`object`, `vec.cpp`): nothing else is known to be apart.
 
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,

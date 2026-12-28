@@ -162,7 +162,8 @@ struct Vectorizer {
     if (r == 0) return false;
     const Info &i = info[r];
     if (i.k == Mask) return c == W;
-    if (i.k == Lane) return f.tmp[r].cls == c || (c == W && f.tmp[r].cls == L);
+    // (a w value in an operation of l: its high half is 0, or not read, as opt.cpp leaves it; widened() says whether that can be built)
+    if (i.k == Lane) return f.tmp[r].cls == c || (c == W && f.tmp[r].cls == L) || (c == L && f.tmp[r].cls == W);
     if (i.k == Lin) return !isfp(c) && !isfp(f.tmp[r].cls) && (f.tmp[r].cls == c || c == W);
     return i.k == Out && !in[r] && isfp(f.tmp[r].cls) == isfp(c) && (f.tmp[r].cls == c || c == W);
   }
@@ -575,8 +576,10 @@ struct Vectorizer {
     const Ins *p = i.a > 0 && in[i.a] ? def(i.a) : nullptr;
     if (k < 32 || k > 48 || !p || p->op != Mul || p->cls != L || !f.isnum(p->b) || p->a <= 0) return false;
     const Ins *e = in[p->a] ? def(p->a) : nullptr;
-    if (!e || e->op != Ext || e->size != 4 || e->a <= 0 || info[e->a].k != Lane) return false;
-    const Rng x = range(e->a);
+    // x is the extension's argument, or the w value itself where promote() and simplify took the extension away (bit31 is known clear)
+    const Ref of = f.tmp[p->a].cls == W ? p->a : e && e->op == Ext && e->size == 4 ? e->a : 0;
+    if (of <= 0 || info[of].k != Lane) return false;
+    const Rng x = range(of);
     if (!within(x, 2, false)) return false;
     const int64_t M = f.num(p->b);
     if (M != (int32_t)M && M != (int64_t)(uint32_t)M) return false;
@@ -590,10 +593,20 @@ struct Vectorizer {
       for (uint64_t v = (uint64_t)x.lo; same && v <= (uint64_t)x.hi; v++) same = (v * c >> 16 >> s) == v * m >> k;
       if (!same) continue;
       t.high = (int)highs.size();
-      highs.push_back({e->a, (int)c, 0, s, true, false, less});
+      highs.push_back({of, (int)c, 0, s, true, false, less});
       const int64_t lo = (int64_t)((uint64_t)x.lo * m >> k), hi = (int64_t)((uint64_t)x.hi * m >> k);
       rng[i.to] = less ? Rng{-x.hi, 0} : Rng{lo, hi};
       return true;
+    }
+    return false;
+  }
+  // Is a lane of w an operand of an operation of l that stays one? (There is no vector of 8 bytes made of it; the two bytes of `divided` need none.)
+  bool widened() const {
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      if (i.cls != L || i.to <= 0 || (i.op != Add && i.op != Sub && i.op != Mul && i.op != And && i.op != Or && i.op != Xor && i.op != Sar && i.op != Shr && i.op != Shl && i.op != Neg && i.op != Select) || info[i.to].k == Lin) continue;
+      for (Ref r : {i.a, i.b})
+        if (r > 0 && info[r].k == Lane && f.tmp[r].cls == W) return true;
     }
     return false;
   }
@@ -602,7 +615,7 @@ struct Vectorizer {
   bool narrows(int z) {
     highs.clear();
     for (Item &t : items) t.skip = false, t.high = -1;
-    if (z == 4) return wides();
+    if (z == 4) return !widened() && wides();
     if (opt.rvv || !red.empty()) return false;
     bool any = false;
     std::vector<char> gone(f.tmp.size(), 0);   // l values: without a vector
@@ -1022,7 +1035,7 @@ struct Vectorizer {
           if (d < b.size && d > -(int64_t)a.size) return no("an iteration that reads what one before it wrote");
         }
       }
-    return pairs.size() <= 8 || no("more than 8 pairs of arrays that could overlap");
+    return pairs.size() <= 32 || no("more than 32 pairs of arrays that could overlap");   // (a window of 11 rows and its output)
   }
 
   // ---- what is built
