@@ -13668,6 +13668,8 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
     case MRBBC_INT: c = (uint64_t)int_of(x); break;
     /* a Symbol key is eql? to the same symbol only (hash_index_linear compares the indexes) */
     case MRBBC_SYM: c = (uint64_t)sym_index(x); break;
+    /* without a code a Bignum key, or an Array holding one, turned the index off for good */
+    case MRBBC_BIG: c = value_hash(x, depth); break;
     case MRBBC_STR: c = str_key_code(str_of(x)->p, (size_t)str_of(x)->len); break;
     case MRBBC_FLT: {
       double d = flt_of(x);
