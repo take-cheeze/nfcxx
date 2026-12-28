@@ -54530,7 +54530,7 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
 
 /* Process.clock_gettime(id, unit) */
 static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
-  MV f;
+  MV f = nil_value();
   const char *u = tag_of(unit) == MRBBC_SYM ? sym_of(unit) : "";
   char msg[160];
   sys_clock_gettime(&f, recv, id);
