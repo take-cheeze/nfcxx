@@ -55,7 +55,8 @@ end
 # what the build of HELPER depends on besides its input files
 settings = lambda do |helper|
   NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}",
-                            *("type-flow-in #{helper.type_flow}" if helper.type_flow)],
+                            *("type-flow-in #{helper.type_flow}" if helper.type_flow),
+                            *("no-flt-inline" unless helper.float_inline)],
                            runtime: NfcxxMrbbcBuild.runtime(helper))
 end
 
@@ -91,7 +92,7 @@ build = lambda do |exe, helper|
                         runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS,
                         extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
                         module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"),
-                        type_flow_in: helper.type_flow)
+                        type_flow_in: helper.type_flow, float_inline: helper.float_inline)
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

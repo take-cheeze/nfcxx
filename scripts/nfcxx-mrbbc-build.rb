@@ -62,13 +62,13 @@ module NfcxxMrbbcBuild
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
   # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
   def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
-            core_consts: nil, extra_c: [], module_natives: nil, type_flow_in: nil)
+            core_consts: nil, extra_c: [], module_natives: nil, type_flow_in: nil, float_inline: true)
     inputs = inputs.dup
     inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
                                         ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
                                         closed_native: core_consts, extra_c: extra_c, module_natives: module_natives,
-                                        type_flow_in: type_flow_in)
+                                        type_flow_in: type_flow_in, float_inline: float_inline)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

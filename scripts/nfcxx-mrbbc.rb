@@ -41,15 +41,17 @@ module NfcxxMrbbc
   # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them;
   # map_reads: true, a large file read whole is mapped into memory (for a helper whose inputs do not change while it runs).
   # natives: NAME, the module functions that C does: NAME.c, linked in, and NAME.natives, its --module-natives table.
+  # float_inline: false, no Float fast paths and no Floats held unboxed (--no-flt-inline): for a helper that computes with
+  # Integers, whose code then tests for no Float; a Float it does meet goes the runtime's way.
   # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
   # functions must only read their arguments and write their result: they call no method and touch no instance variable.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow, :float_inline
 
     def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false,
-                   map_reads: false, natives: nil, type_flow: nil)
+                   map_reads: false, natives: nil, type_flow: nil, float_inline: true)
       @name = name
       @var = var
       @build = build
@@ -63,6 +65,7 @@ module NfcxxMrbbc
       @map_reads = map_reads
       @natives = natives
       @type_flow = type_flow
+      @float_inline = float_inline
     end
   end
 
@@ -195,7 +198,7 @@ module NfcxxMrbbc
     # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
     Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-main.rb], stale: [], status: true,
                script: "nfld.rb", gc_first: 256, map_reads: true,
-               natives: "scripts/nfld-codec", type_flow: "Nfld"),
+               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze
