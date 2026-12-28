@@ -131,6 +131,11 @@ void named_parameter(const TokenPass &pass) {
       ++k;
     }
     if (k >= n || (t[k].kind != EDG_TOK_LBRACE && t[k].kind != EDG_TOK_COLON)) continue;
+    /* only a constructor goes on with `:`; `? std::string(p) : q` does not */
+    if (t[k].kind == EDG_TOK_COLON && !classes.count(name.text) &&
+        !(i >= 3 && t[i - 2].kind == EDG_TOK_COLON_COLON && t[i - 3].text == name.text)) {
+      continue;
+    }
     size_t first = i + 1;
     int depth = 0;
     for (size_t p = i + 1; p <= close; ++p) {
@@ -703,6 +708,11 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
         return op == "<" ? std::string(">") : op == ">" ? std::string("<") : op == "<=" ? std::string(">=")
                : op == ">=" ? std::string("<=") : op;
       };
+      /* `m[1].length()`: a sub_match has no empty() */
+      const Decl *base = decls.var(t[from].text);
+      if (base && (base->type == "smatch" || base->type == "cmatch" || base->type == "match_results") && from != i - 2) {
+        continue;
+      }
       size_t last = to;
       if (to + 2 < n && test(t[to + 1].text, t[to + 2].text)) {
         hit = true, fix = t[to + 1].text == "==";
