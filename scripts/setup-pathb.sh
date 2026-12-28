@@ -1232,14 +1232,6 @@ edit.call("class_decl.c", [
    "    }  /* if */\n" \
    "  }  /* if */\n" \
    "  if (is_copy_or_move_ctor) {\n    /* Copy/move constructors can only be inherited", 1]], patched: true)
-edit.call("scope_stk.c", [
-  # The body of a generic lambda in a block with `using namespace r;`, instantiated from a template of r: the block was entered
-  # again with r's scope before it, and only then set to follow the file's. A namespace in r that is visible with r (unnamed,
-  # inline) stayed attached to r's scope, which the lookup does not pass (range-v3's `next` in a lambda given to split_when)
-  ["      if (set_value) {\n        new_depth = audp->scope_depth_at_which_using_directive_applies;\n",
-   "      if (set_value) {\n        new_depth = determine_scope_at_which_using_directive_applies(\n" \
-   "                                                          nssp->symbol, ssep);\n" \
-   "        audp->scope_depth_at_which_using_directive_applies = new_depth;\n", 1]], patched: true)
 edit.call("il_to_str.c", [
   [/^void form_a_template_arg\(/, "#{pretty}extern \"C\" { int nfcxx_gcc_text; }\n\
 static a_boolean is_enum_constant_equivalent(a_constant_ptr constant, a_constant_ptr *equiv_constant);\n\
