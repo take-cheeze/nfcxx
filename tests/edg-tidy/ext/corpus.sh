@@ -497,3 +497,48 @@ corpus_expect "corpus discarded values, unused-return-value" 'bugprone-unused-re
 43:18: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
 EOF
 )"
+
+echo "=== corpus: libc callee namespace ==="
+cat > "$TMP/corpus_callee.cpp" <<'EOF'
+#include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <cstdlib>
+void f(double y, float g, int i, const char *s) {
+  puts("a");
+  std::puts("a");
+  printf("a");
+  std::printf("a");
+  putchar('a');
+  std::sqrt(y);
+  std::sqrt(g);
+  sqrt(y);
+  std::pow(y, 2.0f);
+  std::fmin(y, 1.0f);
+  std::strstr(s, s);
+  strstr(s, s);
+  strlen(s);
+  std::abs(i);
+  memcpy(0, 0, 0);
+  exit(1);
+}
+int run(int x) { return x; }
+struct S { void m() {} };
+void g() {
+  int (*q)(int) = run;
+  auto mp = &S::m;
+}
+EOF
+corpus_expect "corpus libc callee namespace" 'llvmlibc-callee-namespace' "$TMP/corpus_callee.cpp" "$(cat <<'EOF'
+6:3: warning: 'puts' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+7:3: warning: 'puts' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+10:3: warning: 'putchar' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+12:3: warning: 'sqrt' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+14:3: warning: 'pow<double, float>' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+15:3: warning: 'fmin<double, float>' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+16:3: warning: 'strstr' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+17:3: warning: 'strstr' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+26:19: warning: 'run' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+27:14: warning: 'm' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro [llvmlibc-callee-namespace]
+EOF
+)"

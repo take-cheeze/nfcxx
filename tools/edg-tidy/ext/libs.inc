@@ -526,44 +526,42 @@ static a_boolean lib_outer_namespace_is_libc(a_source_correspondence *sc, a_bool
 /* C library and std functions clang knows as builtins, which it lets pass. */
 static a_boolean lib_is_builtin(a_source_correspondence *sc) {
   static const std::unordered_set<std::string> c = {
-      "_Exit", "_setjmp", "abort", "abs", "acos", "acosf", "acosh", "acoshf", "acoshl", "acosl",
-      "aligned_alloc", "alloca", "asin", "asinf", "asinh", "asinhf", "asinhl", "asinl", "atan", "atan2",
-      "atan2f", "atan2l", "atanf", "atanh", "atanhf", "atanhl", "atanl", "calloc", "cbrt", "cbrtf",
-      "cbrtl", "ceil", "ceilf", "ceill", "copysign", "copysignf", "copysignl", "cos", "cosf", "cosh",
-      "coshf", "coshl", "cosl", "erf", "erfc", "erfcf", "erfcl", "erff", "erfl", "exit", "exp", "exp2",
-      "exp2f", "exp2l", "expf", "expl", "expm1", "expm1f", "expm1l", "fabs", "fabsf", "fabsl", "fdim",
-      "fdimf", "fdiml", "floor", "floorf", "floorl", "fma", "fmaf", "fmal", "fmax", "fmaxf",
-      "fmaximum_num", "fmaximum_numf", "fmaximum_numl", "fmaxl", "fmin", "fminf", "fminimum_num",
-      "fminimum_numf", "fminimum_numl", "fminl", "fmod", "fmodf", "fmodl", "fopen", "fprintf", "fputc",
-      "fputs", "fread", "free", "frexp", "frexpf", "frexpl", "fscanf", "fwrite", "hypot", "hypotf",
-      "hypotl", "ilogb", "ilogbf", "ilogbl", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit",
-      "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit", "labs", "ldexp",
-      "ldexpf", "ldexpl", "lgamma", "lgammaf", "lgammal", "llabs", "llrint", "llrintf", "llrintl",
-      "llround", "llroundf", "llroundl", "log", "log10", "log10f", "log10l", "log1p", "log1pf", "log1pl",
-      "log2", "log2f", "log2l", "logb", "logbf", "logbl", "logf", "logl", "longjmp", "lrint", "lrintf",
-      "lrintl", "lround", "lroundf", "lroundl", "malloc", "memchr", "memcmp", "memcpy", "memmove",
-      "memset", "modf", "modff", "modfl", "nan", "nanf", "nanl", "nearbyint", "nearbyintf", "nearbyintl",
-      "nextafter", "nextafterf", "nextafterl", "nexttoward", "nexttowardf", "nexttowardl", "pow", "powf",
-      "powl", "printf", "putchar", "puts", "realloc", "remainder", "remainderf", "remainderl", "remquo",
-      "remquof", "remquol", "rint", "rintf", "rintl", "round", "roundeven", "roundevenf", "roundevenl",
-      "roundf", "roundl", "scalbln", "scalblnf", "scalblnl", "scalbn", "scalbnf", "scalbnl", "scanf",
-      "setjmp", "sin", "sinf", "sinh", "sinhf", "sinhl", "sinl", "snprintf", "sprintf", "sqrt", "sqrtf",
-      "sqrtl", "sscanf", "strcat", "strchr", "strcmp", "strcpy", "strcspn", "strdup", "strerror",
-      "strlen", "strncat", "strncmp", "strncpy", "strndup", "strpbrk", "strrchr", "strspn", "strstr",
-      "strtod", "strtof", "strtok", "strtol", "strtold", "strtoll", "strtoul", "strtoull", "strxfrm",
-      "tan", "tanf", "tanh", "tanhf", "tanhl", "tanl", "tgamma", "tgammaf", "tgammal", "tolower",
-      "toupper", "trunc", "truncf", "truncl", "vfork", "vfprintf", "vfscanf", "vprintf", "vscanf",
-      "vsnprintf", "vsprintf", "vsscanf", "wcschr", "wcscmp", "wcslen", "wcsncmp", "wmemchr", "wmemcmp",
-      "wmemcpy", "wmemmove"};
+      "_Exit", "_setjmp", "abort", "abs", "acos", "acosf", "acosh", "acoshf", "acoshl", "acosl", "aligned_alloc",
+      "asin", "asinf", "asinh", "asinhf", "asinhl", "asinl", "atan", "atan2", "atan2f", "atan2l", "atanf", "atanh",
+      "atanhf", "atanhl", "atanl", "calloc", "cbrt", "cbrtf", "cbrtl", "ceil", "ceilf", "ceill", "copysign",
+      "copysignf", "copysignl", "cos", "cosf", "cosh", "coshf", "coshl", "cosl", "erf", "erfc", "erfcf", "erfcl",
+      "erff", "erfl", "exit", "exp", "exp2", "exp2f", "exp2l", "expf", "expl", "expm1", "expm1f", "expm1l", "fabs",
+      "fabsf", "fabsl", "fdim", "fdimf", "fdiml", "floor", "floorf", "floorl", "fma", "fmaf", "fmal", "fmax",
+      "fmaxf", "fmaximum_num", "fmaximum_numf", "fmaximum_numl", "fmaxl", "fmin", "fminf", "fminimum_num",
+      "fminimum_numf", "fminimum_numl", "fminl", "fmod", "fmodf", "fmodl", "fopen", "fprintf", "fread", "free",
+      "frexp", "frexpf", "frexpl", "fscanf", "fwrite", "hypot", "hypotf", "hypotl", "ilogb", "ilogbf", "ilogbl",
+      "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower", "isprint", "ispunct", "isspace",
+      "isupper", "isxdigit", "labs", "ldexp", "ldexpf", "ldexpl", "lgamma", "lgammaf", "lgammal", "llabs", "llrint",
+      "llrintf", "llrintl", "llround", "llroundf", "llroundl", "log", "log10", "log10f", "log10l", "log1p", "log1pf",
+      "log1pl", "log2", "log2f", "log2l", "logb", "logbf", "logbl", "logf", "logl", "longjmp", "lrint", "lrintf",
+      "lrintl", "lround", "lroundf", "lroundl", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset", "modf",
+      "modff", "modfl", "nan", "nanf", "nanl", "nearbyint", "nearbyintf", "nearbyintl", "nextafter", "nextafterf",
+      "nextafterl", "nexttoward", "nexttowardf", "nexttowardl", "pow", "powf", "powl", "printf", "realloc",
+      "remainder", "remainderf", "remainderl", "remquo", "remquof", "remquol", "rint", "rintf", "rintl", "round",
+      "roundeven", "roundevenf", "roundevenl", "roundf", "roundl", "scalbln", "scalblnf", "scalblnl", "scalbn",
+      "scalbnf", "scalbnl", "scanf", "setjmp", "sin", "sinf", "sinh", "sinhf", "sinhl", "sinl", "snprintf",
+      "sprintf", "sqrt", "sqrtf", "sqrtl", "sscanf", "strcat", "strchr", "strcmp", "strcpy", "strcspn", "strerror",
+      "strlen", "strncat", "strncmp", "strncpy", "strpbrk", "strrchr", "strspn", "strstr", "strtod", "strtof",
+      "strtok", "strtol", "strtold", "strtoll", "strtoul", "strtoull", "strxfrm", "tan", "tanf", "tanh", "tanhf",
+      "tanhl", "tanl", "tgamma", "tgammaf", "tgammal", "tolower", "toupper", "trunc", "truncf", "truncl", "vfork",
+      "vfprintf", "vfscanf", "vprintf", "vscanf", "vsnprintf", "vsprintf", "vsscanf", "wcschr", "wcscmp", "wcslen",
+      "wcsncmp", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove"};
   static const std::unordered_set<std::string> cxx = {"move", "forward", "move_if_noexcept",
                                                       "addressof", "as_const", "__addressof"};
   const std::string q = lib_qname(sc);
+  /* The C++ overloads, such as `std::sqrt(float)`, are not builtins. */
+  const a_boolean c_linkage = sc->name_linkage != nlk_cplusplus_external;
   if (q.compare(0, 5, "std::") == 0) {
     /* std::move(first, last, out) is the algorithm, not the builtin. */
     const std::string rest = q.substr(5);
-    return c.count(rest) != 0 || cxx.count(rest) != 0;
+    return (c.count(rest) != 0 && c_linkage) || cxx.count(rest) != 0;
   }
-  return c.count(q) != 0;
+  return c.count(q) != 0 && c_linkage;
 }
 
 static void lib_callee_namespace(an_expr_node_ptr e) {
@@ -580,8 +578,18 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
   if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || in_class) return;
+  /* clang names an instantiation with its arguments: `pow<double, float>`. */
+  std::string shown = n;
+  if (r->is_template_function) {
+    std::string args;
+    for (a_template_arg_ptr a = r->template_arg_list; a != NULL; a = a->next) {
+      if (a->kind != tak_type || a->variant.type == NULL) continue;
+      args += (args.empty() ? "" : ", ") + tidy_type_str(a->variant.type, TRUE, NULL);
+    }
+    if (!args.empty()) shown += "<" + args + ">";
+  }
   lib_report(e->expr_range.start, "llvmlibc-callee-namespace",
-             std::string("'") + n +
+             std::string("'") + shown +
                  "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
              "callee");
 }
@@ -911,7 +919,41 @@ static void lib_expr(an_expr_node_ptr expr) {
   }
 }
 
+/* The functions a local's constant initializer names, which no expression
+   holds: `void (*f)() = run;`.  tier2 moves each from the variable to the name. */
+static void lib_constant_callees(a_variable_ptr v, a_constant_ptr c, int depth) {
+  if (c == NULL || depth > 8) return;
+  a_routine_ptr r = NULL;
+  if (c->kind == ck_aggregate) {
+    for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) {
+      lib_constant_callees(v, e, depth + 1);
+    }
+  } else if (c->kind == ck_address && c->variant.address.kind == abk_routine) {
+    r = c->variant.address.variant.routine;
+  } else if (c->kind == ck_ptr_to_member && c->variant.ptr_to_member.is_function_ptr) {
+    r = c->variant.ptr_to_member.variant.routine;
+  }
+  if (r == NULL || r->compiler_generated || r->special_kind != sfk_none) return;
+  const char *n = tidy_name(&r->source_corresp);
+  a_boolean in_class = FALSE;
+  if (n == NULL || lib_is_builtin(&r->source_corresp) || lib_outer_namespace_is_libc(&r->source_corresp, &in_class) ||
+      (in_class && c->kind != ck_ptr_to_member)) {
+    return;
+  }
+  lib_report(v->source_corresp.decl_position, "llvmlibc-callee-namespace",
+             std::string("'") + n +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "funcref");
+}
+
 static void lib_statement(a_statement_ptr s) {
+  if (s->kind == stmk_decl) {
+    for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
+      if (en->entity.kind != iek_variable || en->entity.ptr == NULL) continue;
+      a_variable_ptr v = (a_variable_ptr)en->entity.ptr;
+      if (v->init_kind == initk_static) lib_constant_callees(v, v->initializer.constant, 0);
+    }
+  }
   if (s->kind == stmk_range_based_for && !s->compiler_generated) lib_range_for_namespace(s);
   if (s->kind == stmk_return && s->expr == NULL && !s->compiler_generated) {
     /* `return x;` converting through a constructor; tier2 moves it past `return`. */
@@ -923,6 +965,9 @@ static void lib_statement(a_statement_ptr s) {
   if (s->kind == stmk_init && s->variant.dynamic_init != NULL) {
     a_dynamic_init_ptr di = s->variant.dynamic_init;
     lib_id_init(di->variable, di, NULL);
+    if (di->variable != NULL && (di->kind == dik_constant || di->kind == dik_nonconstant_aggregate)) {
+      lib_constant_callees(di->variable, di->variant.constant.ptr, 0);
+    }
     if (di->variable != NULL && !di->variable->compiler_generated) {
       lib_default_ctor(di, di->variable->source_corresp.decl_position);
     }
