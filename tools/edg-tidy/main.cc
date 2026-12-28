@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "include_cycle.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
 #include "tier2_checks.h"
@@ -292,9 +293,9 @@ bool capture(const std::vector<std::string> &args, std::string &out) {
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* The headers `file` includes that can be found next to it or on -I/-isystem. */
-std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
-  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+/* The -I and the system directories of the flags, and the --preinclude files. */
+void include_dirs(const std::vector<std::string> &flags, std::vector<std::string> &user_dirs,
+                  std::vector<std::string> &sys_dirs, std::vector<std::string> &preincludes) {
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f == "-I" && i + 1 < flags.size()) user_dirs.push_back(flags[++i]);
@@ -302,6 +303,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
     else if (f.rfind("--sys_include=", 0) == 0) sys_dirs.push_back(f.substr(14));
     else if (f == "--preinclude" && i + 1 < flags.size()) preincludes.push_back(flags[++i]);
   }
+}
+
+/* The headers `file` includes that can be found next to it or on -I/-isystem. */
+std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
+  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+  include_dirs(flags, user_dirs, sys_dirs, preincludes);
   std::vector<Header> found;
   std::set<std::string> seen = {absolute_path(file)};
   std::vector<Header> todo = {{absolute_path(file), false}};
@@ -347,10 +354,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
   return found;
 }
 
-/* The scan ignores #if, so ask the host preprocessor which of them are read. */
-void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
-                       const std::vector<std::string> &flags) {
-  std::vector<std::string> args = {is_cpp ? "g++" : "gcc", "-M", "-MG", "-x", is_cpp ? "c++" : "c"};
+/* The host preprocessor's command line for `file`, with `mode` as what to make. */
+std::vector<std::string> host_preprocessor(const std::vector<std::string> &mode, const std::string &file, bool is_cpp,
+                                           const std::vector<std::string> &flags) {
+  std::vector<std::string> args = {is_cpp ? "g++" : "gcc"};
+  args.insert(args.end(), mode.begin(), mode.end());
+  args.insert(args.end(), {"-x", is_cpp ? "c++" : "c"});
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f.rfind("--sys_include=", 0) == 0) {
@@ -366,6 +375,13 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
     }
   }
   args.push_back(file);
+  return args;
+}
+
+/* The scan ignores #if, so ask the host preprocessor which of them are read. */
+void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
+                       const std::vector<std::string> &flags) {
+  const std::vector<std::string> args = host_preprocessor({"-M", "-MG"}, file, is_cpp, flags);
   std::string out;
   if (!capture(args, out)) return;
   std::set<std::string> deps;
@@ -762,6 +778,34 @@ FileResult process_single_file(const std::string &file_path,
       } else {
         to->push_back(std::move(d));
       }
+    }
+  }
+  /* misc-header-include-cycle: it needs the order the files are read in. */
+  if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
+    std::vector<std::string> user_dirs, sys_dirs, preincludes;
+    include_dirs(flags, user_dirs, sys_dirs, preincludes);
+    std::string out; /* used even if it fails: an unguarded cycle never ends */
+    capture(host_preprocessor({"-E", "-dI"}, file_path, is_cpp, flags), out);
+    std::map<std::string, std::vector<Diagnostic>> filtered; /* headers not in `header_bufs` */
+    const auto ignored = cfg.options.find("misc-header-include-cycle.IgnoredFilesList");
+    for (const IncludeCycle &c :
+         find_include_cycles(out, file_path, user_dirs, sys_dirs, ignored == cfg.options.end() ? "" : ignored->second)) {
+      Diagnostic d{c.path, c.line, c.col, "misc-header-include-cycle", c.message, {}, false};
+      if (c.path == absolute_path(file_path)) {
+        d.file = buf.path;
+        diags.push_back(std::move(d));
+        continue;
+      }
+      const auto at = std::find(header_paths.begin(), header_paths.end(), c.path);
+      if (at != header_paths.end()) {
+        header_diags[static_cast<size_t>(at - header_paths.begin())].push_back(std::move(d));
+      } else if (c.from_main) {
+        filtered[c.path].push_back(std::move(d));
+      }
+    }
+    for (auto &[path, found] : filtered) {
+      SourceBuffer hbuf;
+      if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
     }
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res);
