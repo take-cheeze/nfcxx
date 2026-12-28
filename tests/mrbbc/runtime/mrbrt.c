@@ -23479,6 +23479,9 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
  * layer: the builtin classes appear only where the program added to them, and the layers below it (the core and each gem)
  * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
  * first, as its lists keep them. */
+#ifndef MRBBC_NO_WORLD_DUMP
+#define MRBBC_NO_WORLD_DUMP MRBBC_SMALL_SYMBOLS
+#endif
 static const char *world_path, *world_at;
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
@@ -23488,11 +23491,37 @@ static unsigned char *world_entered;  /* by method number: entered before the en
 static long world_nentered;
 static long *world_order;  /* the method numbers in the order of their first entry */
 static long world_norder, world_caporder;
+#if !MRBBC_NO_WORLD_DUMP
 /* MRBBC_WORLD_DUMP_UNTIL=exit: the world is written when the entry starts, as without it, but the program runs on to its end
  * and the reflective sites are traced (and written, world_file) until then */
 static int world_until_exit;
+#endif
 static FILE *world_file;
 
+/* the name a method number is defined by in its owner (the entry that is not an alias first) */
+static const char *world_def_name(int id, MClass **owner, int *kind) {
+  const MDef *d, *at, *alias = NULL; /* alias: an MDef of the list, never a row (which has no alias owner) */
+  MDef buf;
+  int done = 0;
+  *owner = owner_of(id, kind);
+  if (*owner == NULL) return NULL;
+  at = *kind == OWNER_CLASS_SINGLETON ? (*owner)->sdefs : (*owner)->defs;
+  while ((d = def_step(&at, &done, &buf)) != NULL) {
+    if (d->id != id) continue;
+    if (d->alias_owner == NULL) return d->name;
+    if (alias == NULL) alias = d;
+  }
+  return alias != NULL ? alias->name : NULL;
+}
+/* id is a __super__ method: a core method in the program's eyes */
+static int core_super_id(int id) {
+  MClass *owner;
+  int kind;
+  const char *name = world_def_name(id, &owner, &kind);
+  return name != NULL && strncmp(name, "__super__", 9) == 0;
+}
+
+#if !MRBBC_NO_WORLD_DUMP
 /* The reflective sites (mrbbc_world_site; the lowering's --trace-reflection): each call site of send, public_send, method,
  * respond_to? and the others with a name argument, in a method body, and the names it was called with while the dump traced
  * (the boot, and after the entry under MRBBC_WORLD_DUMP_UNTIL=exit). A site is its body's method number, the path from the
@@ -23572,29 +23601,6 @@ static void world_refs(FILE *f, WorldSet *s, MClass **v, long n) {
     world_ref(f, s, v[i]);
   }
   fputc(']', f);
-}
-/* the name a method number is defined by in its owner (the entry that is not an alias first) */
-static const char *world_def_name(int id, MClass **owner, int *kind);
-/* id is a __super__ method: a core method in the program's eyes */
-static int core_super_id(int id) {
-  MClass *owner;
-  int kind;
-  const char *name = world_def_name(id, &owner, &kind);
-  return name != NULL && strncmp(name, "__super__", 9) == 0;
-}
-static const char *world_def_name(int id, MClass **owner, int *kind) {
-  const MDef *d, *at, *alias = NULL; /* alias: an MDef of the list, never a row (which has no alias owner) */
-  MDef buf;
-  int done = 0;
-  *owner = owner_of(id, kind);
-  if (*owner == NULL) return NULL;
-  at = *kind == OWNER_CLASS_SINGLETON ? (*owner)->sdefs : (*owner)->defs;
-  while ((d = def_step(&at, &done, &buf)) != NULL) {
-    if (d->id != id) continue;
-    if (d->alias_owner == NULL) return d->name;
-    if (alias == NULL) alias = d;
-  }
-  return alias != NULL ? alias->name : NULL;
 }
 static void world_defs(FILE *f, WorldSet *s, const MDef *list) {
   int first = 1, done = 0;
@@ -23914,15 +23920,36 @@ void mrbbc_world_dump_setup(const char *path, const char *at) {
   world_entry_id = world_at != NULL ? -2 : -1;
   atexit(world_at_exit);
 }
+#else
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat) {
+  (void)id;
+  (void)path;
+  (void)pc;
+  (void)sym;
+  (void)name;
+  (void)splat;
+}
+int mrbbc_world_dump(const char *path) {
+  (void)path;
+  return 0;
+}
+void mrbbc_world_dump_setup(const char *path, const char *at) {
+  (void)path;
+  (void)at;
+}
+#endif
 
 /* the method number of world_at once it is defined, else -2 */
 static int world_resolve(void) {
   char owner[256];
-  const char *sep = strpbrk(world_at, "#."), *name = sep != NULL ? sep + 1 : world_at;
+  const char *sep, *name;
   MClass *c;
   const MDef *d;
   MDef buf;
   long sym = -2;
+  if (world_at == NULL) return -2;
+  sep = strpbrk(world_at, "#.");
+  name = sep != NULL ? sep + 1 : world_at;
   if (sep == NULL) {
     c = object_cls();
   } else {
