@@ -14,7 +14,14 @@ int main() {
   };
   std::vector<accelerator> all = accelerator::get_all();
   accelerator acc(accelerator::default_accelerator);
-  check("one accelerator", all.size() == 1 && all[0] == acc && !acc.description.empty() && !acc.is_emulated);
+  check("one accelerator", all.size() == 1 && all[0] == acc && !acc.description.empty());
+#ifdef AMP_CPU
+  check("the host", acc.is_emulated && acc.supports_double_precision && acc.dedicated_memory == 0);
+#else
+  std::printf("accelerator: %ls, %zu KB, double %d\n", acc.description.c_str(), acc.dedicated_memory,
+              (int)acc.supports_double_precision);
+  check("a device", !acc.is_emulated && acc.dedicated_memory > 0);
+#endif
   accelerator_view av = acc.create_view(queuing_mode_immediate);
   check("view", av.get_queuing_mode() == queuing_mode_immediate && av.get_accelerator() == acc && av == acc.default_view);
 

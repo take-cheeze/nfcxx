@@ -126,9 +126,10 @@ of `precise_math`; in a kernel on a GPU, `exp`, `log`, `sin`, `cos`, `tan` and `
 
 ## Accelerators
 
-There is one `accelerator`: the SYCL queue's device (`--backend`), or the host with `--cpu`. Its properties are fixed (it
-does not ask the device), so `supports_double_precision` is false and `dedicated_memory` 0. `accelerator_view`,
-`completion_future` and the constructors that take them are there; everything has finished when a call returns.
+There is one `accelerator`: the SYCL queue's device (`--backend`), or the host with `--cpu`, which says it is emulated.
+`description`, `dedicated_memory` and `supports_double_precision` come from the device; the last is false where the SYCL
+layer cannot tell, as on Vulkan. `accelerator_view`, `completion_future` and the constructors that take them are there;
+everything has finished when a call returns.
 
 ## Differences and limits
 
@@ -145,4 +146,3 @@ does not ask the device), so `supports_double_precision` is false and `dedicated
 ## Next
 
 1. Mipmaps, staging textures, 16-bit floats.
-2. The device's own properties in `accelerator`.

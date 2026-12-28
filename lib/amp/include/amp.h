@@ -229,6 +229,12 @@ template <int D0, int D1 = 0, int D2 = 0> class tiled_index {
 
 // ------------------------------------------------------------------------------------------------ accelerators
 
+#ifndef __NFCXX_SYCL_DEVICE__
+namespace details {
+inline sycl::device accelerator_device();
+}
+#endif
+
 // There is one accelerator: the SYCL queue's device (--backend), or the host itself with --cpu. Every accelerator and
 // accelerator_view names it, and everything queued on it has finished when a call returns.
 class accelerator;
@@ -255,18 +261,29 @@ class accelerator {
   static constexpr const wchar_t *cpu_accelerator = L"cpu";
   static constexpr const wchar_t *direct3d_warp = L"direct3d\\warp";
   static constexpr const wchar_t *direct3d_ref = L"direct3d\\ref";
-  accelerator() = default;
-  explicit accelerator(const wchar_t *path) : device_path(path) {}
+  // asks the device (starting its runtime) for what it can say
+  accelerator() {
+#ifndef __NFCXX_SYCL_DEVICE__
+    const sycl::device d = details::accelerator_device();
+    const std::string name = d.get_info<sycl::info::device::name>();
+    description.assign(name.begin(), name.end());
+    dedicated_memory = d.is_gpu() ? (size_t)(d.get_info<sycl::info::device::global_mem_size>() / 1024) : 0;
+    is_emulated = !d.is_gpu();
+    supports_double_precision = supports_limited_double_precision = d.has(sycl::aspect::fp64);
+    supports_cpu_shared_memory = !d.is_gpu();
+#endif
+  }
+  explicit accelerator(const wchar_t *path) : accelerator() { device_path = path; }
 
   // what MSVC has as read-only properties; do not assign to them
   std::wstring device_path = default_accelerator;
-  std::wstring description = L"nfcxx C++ AMP over SYCL";
+  std::wstring description;
   unsigned version = 0x000b0000;
-  size_t dedicated_memory = 0;  // not known
+  size_t dedicated_memory = 0;  // in KB; 0 for the host
   bool is_emulated = false;
   bool is_debug = false;
   bool has_display = false;
-  bool supports_double_precision = false;  // ask for double only on a device you know has it
+  bool supports_double_precision = false;  // false where the SYCL layer cannot tell, as on Vulkan
   bool supports_limited_double_precision = false;
   bool supports_cpu_shared_memory = false;
   accelerator_view default_view;
@@ -339,6 +356,7 @@ struct runtime {
 // never destroyed: views with static storage may die after any other static object
 inline runtime &rt() { static runtime *r = new runtime; return *r; }
 inline bool &in_kernel() { static thread_local bool b = false; return b; }
+inline sycl::device accelerator_device() { return rt().queue.get_device(); }
 
 inline void download(source *s) {
   if (!s->host_valid) {
