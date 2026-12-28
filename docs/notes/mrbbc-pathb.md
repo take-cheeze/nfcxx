@@ -162,10 +162,11 @@ still takes them as keywords. `tests/bc2cpp/mrbbc_native_kwargs.rb` checks both.
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 
-Not supported yet, and refused or raised as NotImplementedError: the `:` specifier of `mrb_get_args`, floats, methods of
-core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
-reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
-variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
+Not supported yet, and refused or raised as NotImplementedError: methods of core classes other than Object (some work via
+`mrb_define_method`), and `Proc` objects made in C. The native methods are not reached by the dynamic `send` of a name the
+program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named `__nfcx_data`.
+`mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks any `malloc`'d
+String copy made for `z` on the native call frame so it is freed when the call returns or raises.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
