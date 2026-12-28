@@ -78,7 +78,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cppcoreguidelines-macro-usage", 1, false, nullptr},
       {"cppcoreguidelines-pro-type-const-cast", 1, false, nullptr},
       {"cppcoreguidelines-pro-type-reinterpret-cast", 1, false, nullptr},
-      {"cppcoreguidelines-pro-type-vararg", 1, false, nullptr},
+      {"cppcoreguidelines-pro-type-vararg", 2, false, nullptr},
       {"cppcoreguidelines-no-malloc", 1, false, nullptr},
       /* Wave 3 Tier 1 checks (+28 -> 85 total) */
       {"bugprone-bad-signal-to-kill-thread", 1, false, nullptr},
@@ -214,7 +214,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cert-dcl16-c", 1, true, "readability-uppercase-literal-suffix"},
       {"cppcoreguidelines-pro-type-cstyle-cast", 1, false, "google-readability-casting"},
       {"hicpp-no-malloc", 1, false, "cppcoreguidelines-no-malloc"},
-      {"hicpp-vararg", 1, false, "cppcoreguidelines-pro-type-vararg"},
+      {"hicpp-vararg", 2, false, "cppcoreguidelines-pro-type-vararg"},
       {"hicpp-use-auto", 1, false, "modernize-use-auto"},
       {"hicpp-use-emplace", 1, false, "modernize-use-emplace"},
       {"cppcoreguidelines-avoid-magic-numbers", 1, false, "readability-magic-numbers"},

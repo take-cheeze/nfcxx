@@ -1440,7 +1440,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_str_concat = is_cpp && filter.is_enabled("performance-inefficient-string-concatenation");
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
-  const bool do_vararg = filter.is_enabled("cppcoreguidelines-pro-type-vararg");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
 
   const size_t n = toks.size();
@@ -1501,14 +1500,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     if (do_reinterp && t.is_id("reinterpret_cast")) {
       out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-reinterpret-cast",
                      "do not use reinterpret_cast", {}, false});
-    }
-
-    /* 3. cppcoreguidelines-pro-type-vararg: C-style `...` parameter (not parameter pack `T...` or `catch (...)`) */
-    if (do_vararg && t.kind == EDG_TOK_ELLIPSIS && i > 0 && toks[i - 1].kind == EDG_TOK_COMMA &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_RPAREN) {
-      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-vararg",
-                     "do not define a C-style variadic function; consider using a function parameter pack or currying instead",
-                     {}, false});
     }
 
     /* 4. cppcoreguidelines-no-malloc */

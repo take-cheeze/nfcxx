@@ -492,7 +492,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       }
     }
     if (d.check == "fuchsia-statically-constructed-objects" ||
-        d.check == "bugprone-derived-method-shadowing-base-method") {
+        d.check == "bugprone-derived-method-shadowing-base-method" ||
+        (d.check == "cppcoreguidelines-pro-type-vararg" &&
+         d.message.compare(0, 14, "do not declare") == 0)) {
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;

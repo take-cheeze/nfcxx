@@ -896,6 +896,19 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   a_line_number line = 0;
+  a_source_position spelled;
+#if FULLY_RESOLVED_MACRO_POSITIONS
+  /* clang-tidy reports text written as a macro's argument where it is written,
+     and the text of a definition at the invocation.  An argument lies at or
+     after the invocation, a definition before it. */
+  if (pos != NULL && pos->seq != 0 &&
+      (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
+    spelled = *pos;
+    spelled.seq = pos->orig_seq;
+    spelled.column = pos->orig_column;
+    pos = &spelled;
+  }
+#endif
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
@@ -992,7 +1005,7 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
     if (obj && obj->kind == tk_union && ops->next != NULL) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
-                  "do not access members of unions; use (boost::)variant instead");
+                  "do not access members of unions; consider using (boost::)variant instead");
     }
   }
 

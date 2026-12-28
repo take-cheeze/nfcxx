@@ -106,6 +106,7 @@ import <linux-gcc-release/cpfe-cp>
 MAINTAIN_CLASS_MEMBER_LIST=1
 DO_IL_LOWERING=0
 IA64_ABI=1
+FULLY_RESOLVED_MACRO_POSITIONS=1
 EOF
 cat > "$TREE/cmake/macro-conf/nfcxx-tidy/cpfe-cp.cmakedef" <<'EOF'
 import <linux-gcc-release/cpfe-cp>

@@ -122,6 +122,56 @@ static void core_check_register(a_variable_ptr v) {
   tidy_report(&v->source_corresp.decl_position, "llvm-prefer-register-over-unsigned", msg);
 }
 
+/* ---- cppcoreguidelines-pro-type-vararg ---- */
+
+static const char *const core_vararg_name = "cppcoreguidelines-pro-type-vararg";
+
+/* __builtin_va_list itself: an array of one tag on x86-64, not an array of those. */
+static a_boolean core_is_va_list(a_type_ptr t) {
+  t = skip_typerefs(t);
+  if (t->kind == tk_array && t->variant.array.variant.number_of_elements == 1) {
+    t = skip_typerefs(t->variant.array.element_type);
+  }
+  return (t->kind == tk_class || t->kind == tk_struct) && class_type_supp(t) != NULL && class_type_supp(t)->is_va_list_tag;
+}
+
+/* A call of a function declared with `...`, or a va_arg. */
+static void core_vararg(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->compiler_generated) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op == eok_va_arg) {
+    tidy_report(&e->expr_range.start, core_vararg_name,
+                "do not use va_arg to define c-style vararg functions; use variadic templates instead");
+    return;
+  }
+  if (op != eok_call && op != eok_dot_member_call && op != eok_points_to_member_call) return;
+  an_expr_node_ptr f = e->variant.operation.operands;
+  while (f != NULL && f->kind == enk_operation && f->variant.operation.operands != NULL) {
+    f = f->variant.operation.operands;
+  }
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return;
+  a_routine_ptr r = f->variant.routine.ptr;
+  if (r->special_kind == sfk_constructor) return;
+  a_type_ptr ft = skip_typerefs(r->type);
+  if (ft->kind != tk_routine || ft->variant.routine.extra_info == NULL ||
+      !ft->variant.routine.extra_info->has_ellipsis) return;
+  /* The type-generic builtins take anything, but are not C varargs. */
+  static const char *const allowed[] = {
+      "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered",
+      "fpclassify", "isfinite", "isinf", "isinf_sign", "isnan", "isnormal", "signbit", "constant_p",
+      "classify_type", "va_start", "va_end", "va_copy", "add_overflow", "sub_overflow", "mul_overflow"};
+  const char *n = tidy_name(&r->source_corresp);
+  if (n != NULL && strncmp(n, "__builtin_", 10) == 0) {
+    for (const char *a : allowed) {
+      if (strcmp(n + 10, a) == 0) return;
+    }
+  }
+  /* `obj.f(...)` is reported at the member's name. */
+  const a_boolean member = op != eok_call && r->special_kind != sfk_operator && f->expr_range.start.seq != 0;
+  tidy_report(member ? &f->expr_range.start : &e->expr_range.start, core_vararg_name,
+              "do not call c-style vararg functions");
+}
+
 static void core_check_variable(a_variable_ptr v) {
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
       v->initializer.dynamic->kind == dik_lambda) {
@@ -133,6 +183,10 @@ static void core_check_variable(a_variable_ptr v) {
                 "twine variables are prone to use-after-free bugs");
   }
   core_check_register(v);
+  if (core_is_va_list(v->type)) {
+    tidy_report(&v->source_corresp.decl_position, core_vararg_name,
+                "do not declare variables of type va_list; use variadic templates instead");
+  }
 }
 
 static void core_block_variables(a_scope_ptr s, int depth) {
@@ -496,6 +550,7 @@ static void core_implicit_bool(an_expr_node_ptr e) {
 }
 
 static void core_expr(an_expr_node_ptr e) {
+  core_vararg(e);
   core_implicit_bool(e);
   if (e->kind == enk_operation) core_check_call(e);
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
