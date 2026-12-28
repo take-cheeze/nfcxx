@@ -136,7 +136,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"readability-redundant-casting", 1, false, nullptr},
       {"readability-redundant-preprocessor", 1, false, nullptr},
       {"readability-qualified-auto", 1, false, nullptr},
-      {"readability-redundant-function-ptr-dereference", 1, false, nullptr},
+      {"readability-redundant-function-ptr-dereference", 2, false, nullptr},
       {"readability-container-contains", 1, false, nullptr},
       {"readability-implicit-bool-conversion", 1, false, nullptr},
       {"bugprone-redundant-branch-condition", 1, false, nullptr},

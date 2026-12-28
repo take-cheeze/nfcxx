@@ -957,7 +957,8 @@ assert_contains "readability-function-size" "$out_w4t1" "[readability-function-s
 assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
 assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
 assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"
-assert_contains "readability-redundant-function-ptr-dereference" "$out_w4t1" "[readability-redundant-function-ptr-dereference]"
+# clang-tidy 18 and 23 accept `(*fp)()`: only a repeated `*` is redundant.
+assert_not_contains "readability-redundant-function-ptr-dereference" "$out_w4t1" "[readability-redundant-function-ptr-dereference]"
 assert_contains "readability-container-contains" "$out_w4t1" "[readability-container-contains]"
 assert_contains "readability-implicit-bool-conversion" "$out_w4t1" "[readability-implicit-bool-conversion]"
 assert_contains "bugprone-redundant-branch-condition" "$out_w4t1" "[bugprone-redundant-branch-condition]"

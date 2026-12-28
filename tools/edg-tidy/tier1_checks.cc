@@ -2511,7 +2511,6 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_red_cast = is_cpp && filter.is_enabled("readability-redundant-casting");
   bool do_red_pp = filter.is_enabled("readability-redundant-preprocessor");
   bool do_qual_auto = is_cpp && filter.is_enabled("readability-qualified-auto");
-  bool do_fn_deref = filter.is_enabled("readability-redundant-function-ptr-dereference");
   bool do_contains = is_cpp && filter.is_enabled("readability-container-contains");
   bool do_imp_bool = is_cpp && filter.is_enabled("readability-implicit-bool-conversion");
   bool do_red_br = filter.is_enabled("bugprone-redundant-branch-condition");
@@ -2968,15 +2967,6 @@ void check_wave4_rules(const SourceBuffer &buf,
       out.push_back({buf.path, t.line, t.col, "readability-qualified-auto",
                      "'auto " + toks[i + 1].text + "' can be declared as 'auto *" + toks[i + 1].text + "'",
                      {}, false});
-    }
-
-    /* 23. readability-redundant-function-ptr-dereference: `(*fn)(...)` */
-    if (do_fn_deref && t.kind == EDG_TOK_LPAREN && i + 4 < n &&
-        toks[i + 1].kind == EDG_TOK_STAR && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
-        toks[i + 3].kind == EDG_TOK_RPAREN && toks[i + 4].kind == EDG_TOK_LPAREN) {
-      out.push_back({buf.path, toks[i + 1].line, toks[i + 1].col,
-                     "readability-redundant-function-ptr-dereference",
-                     "redundant function pointer dereference", {}, false});
     }
 
     /* 24. readability-container-contains: `c.find(x) != c.end()` or `c.count(x) > 0` */

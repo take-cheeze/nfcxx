@@ -1668,11 +1668,48 @@ static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr 
   return v < limit && v >= (is_signed ? -limit : 0) && v == __builtin_truncl(v);
 }
 
+/* The `*` of `*X`, where X is a function pointer, or NULL. */
+static an_expr_node_ptr tidy_function_deref_operand(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_operation && e->variant.operation.kind == eok_parens) {
+    e = e->variant.operation.operands;
+  }
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_indirect) return NULL;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  a_type_ptr t = o ? skip_typerefs(o->type) : NULL;
+  return t != NULL && t->kind == tk_pointer && skip_typerefs(t->variant.pointer.type)->kind == tk_routine ? o : NULL;
+}
+
+/* readability-redundant-function-ptr-dereference: `*` of what a function
+   decayed to, as in `**fp` or `*name`; `(*fp)()` is fine. */
+static void tidy_check_function_deref(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_indirect) return;
+  an_expr_node_ptr o = tidy_function_deref_operand(e);
+  while (o != NULL && o->kind == enk_operation && o->variant.operation.kind == eok_parens) {
+    o = o->variant.operation.operands;
+  }
+  if (o == NULL) return;
+  a_boolean decayed = tidy_function_deref_operand(o) != NULL || o->kind == enk_routine ||
+                      (o->kind == enk_operation && o->variant.operation.operands != NULL &&
+                       (o->variant.operation.kind == eok_address_of && o->compiler_generated));
+  if (o->kind == enk_operation && o->variant.operation.kind == eok_ref_indirect) {
+    /* A reference to a function. */
+    an_expr_node_ptr r = o->variant.operation.operands;
+    a_type_ptr t = r ? skip_typerefs(r->type) : NULL;
+    decayed = t != NULL && t->kind == tk_pointer && skip_typerefs(t->variant.pointer.type)->kind == tk_routine;
+  }
+  if (decayed) {
+    tidy_report(&e->position, "readability-redundant-function-ptr-dereference",
+                "redundant repeated dereference of function pointer");
+  }
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
   for (const SemExtension &e : sem_extensions()) {
     if (e.expr != NULL) e.expr(expr);
   }
+
+  tidy_check_function_deref(expr);
 
   if (expr->kind == enk_throw && expr->variant.throw_info != NULL) {
     a_throw_supplement_ptr ts = expr->variant.throw_info;

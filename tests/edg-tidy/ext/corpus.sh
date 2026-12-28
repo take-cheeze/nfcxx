@@ -167,3 +167,47 @@ corpus_expect "corpus named parameters" 'readability-named-parameter' "$TMP/corp
 30:121: warning: all parameters should be named in a function [readability-named-parameter]
 EOF
 )"
+
+echo "=== corpus: redundant function pointer dereference ==="
+cat > "$TMP/corpus_63.cpp" <<'EOF'
+
+EOF
+corpus_expect "corpus redundant function pointer dereference" 'readability-redundant-function-ptr-dereference' "$TMP/corpus_63.cpp" "$(cat <<'EOF'
+
+EOF
+)"
+
+echo "=== corpus: redundant function pointer dereference ==="
+cat > "$TMP/corpus_fptr.cpp" <<'EOF'
+int g(int x) { return x; }
+void h(int (*fp)(int), int (**pp)(int), int (&r)(int)) {
+  (*fp)(1);
+  (**fp)(2);
+  (***fp)(3);
+  (**pp)(4);
+  (***pp)(4);
+  (*g)(5);
+  (**g)(6);
+  (*r)(1);
+  int (*b)(int) = **fp;
+  (fp)(1);
+  (*&g)(1);
+}
+struct S { void (*f)(); };
+void k(S s, S *p) { (*s.f)(); (**p->f)(); (*(s.f))(); }
+void (*arr[3])();
+void l() { (*arr[0])(); (**arr)(); }
+EOF
+corpus_expect "corpus redundant function pointer dereference" 'readability-redundant-function-ptr-dereference' "$TMP/corpus_fptr.cpp" "$(cat <<'EOF'
+4:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+5:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+5:5: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+7:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+8:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+9:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+9:5: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+10:4: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+11:19: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+16:32: warning: redundant repeated dereference of function pointer [readability-redundant-function-ptr-dereference]
+EOF
+)"
