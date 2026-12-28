@@ -9750,7 +9750,11 @@ static MIvar *gvar_find(const char *name) {
 }
 
 void mrbbc_setglobal(const char *name, const MV *val) {
-  MIvar *g = gvar_find(name);
+  MIvar *g;
+  if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
+  else if (strcmp(name, "$>") == 0) name = "$stdout";
+  else if (strcmp(name, "$PROGRAM_NAME") == 0) name = "$0";
+  g = gvar_find(name);
   if (g == NULL) {
     g = gc_alloc(GC_IVAR, sizeof *g);
     g->name = name;
@@ -12246,8 +12250,24 @@ void mrbbc_kernel_p(MV *dst, MV *argv, long argc) {
       return;
     }
     if (tag_of(&roots[0]) == MRBBC_STR) {
-      fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
-      fputc('\n', stdout);
+      MIvar *g = gvar_find("$stdout");
+      if (g != NULL && host_stream_fd(&g->val) != 1) {
+        Buf b = BUF_INIT;
+        MV wargv[2];
+        buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
+        buf_char(&b, '\n');
+        wargv[0] = nil_value();
+        wargv[1] = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+        stream_redirect("$stdout", 1, wargv, 1, "write");
+        if (mrbbc_unwinding()) {
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+      } else {
+        fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
+        fputc('\n', stdout);
+      }
     }
   }
   if (argc == 1) {
@@ -18228,6 +18248,22 @@ void mrbbc_strcat(MV *dst, const MV *src) {
         return;
       }
       case MRBBC_NIL: return;
+      case MRBBC_FALSE: {
+        MDef dbuf;
+        if (core_override(src, "to_s", &dbuf) == NULL) {
+          strcat_bytes(s, "false", 5, s->enc, 1);
+          return;
+        }
+        break;
+      }
+      case MRBBC_TRUE: {
+        MDef dbuf;
+        if (core_override(src, "to_s", &dbuf) == NULL) {
+          strcat_bytes(s, "true", 4, s->enc, 1);
+          return;
+        }
+        break;
+      }
       case MRBBC_SYM: {
         const char *n = sym_of(src);
         strcat_bytes(s, n, (long)strlen(n), sym_encoding(sym_index(src)), 0);
@@ -22540,7 +22576,17 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
  * A to_s that gives no string falls back to mruby's default one, which prints an address: not lowered. */
 RT_SHARED MV to_s_string(const MV *v) {
   MV r;
+  MDef dbuf;
+  const MDef *d;
   if (tag_of(v) == MRBBC_STR) return *v;
+  if (tag_of(v) != MRBBC_OBJ && (d = core_override(v, "to_s", &dbuf)) != NULL) {
+    MV argv[1], nil = nil_value();
+    argv[0] = *v;
+    mrbbc_user_call(d->id, &r, argv, &nil, 0);
+    if (mrbbc_unwinding()) return nil_value();
+    if (tag_of(&r) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_s of an instance that gives no string is not lowered yet");
+    return r;
+  }
   mrbbc_send0(&r, v, MRBBC_M_TO_S);
   if (tag_of(&r) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_s of an instance that gives no string is not lowered yet");
   return r;
@@ -35557,6 +35603,9 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
   fd = -1;
+  if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
+  else if (strcmp(name, "$>") == 0) name = "$stdout";
+  else if (strcmp(name, "$PROGRAM_NAME") == 0) name = "$0";
   if (strcmp(name, "$$") == 0) {
 #if MRBBC_LIBUV
     rc_fput(dst, int_value(mrbbc_uv_getpid()));
@@ -35567,7 +35616,20 @@ void mrbbc_getglobal(MV *dst, const char *name) {
 #endif
     return;
   }
-  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0) {
+  if (strcmp(name, "$*") == 0) {
+    host_constant(dst, "ARGV");
+    return;
+  }
+  if (strcmp(name, "$@") == 0) {
+    errinfo_setup();
+    if (tag_of(&errinfo_cur) == MRBBC_NIL) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_core_more(dst, &errinfo_cur, &errinfo_cur, NULL, 0, MRBBC_CM_BACKTRACE);
+    return;
+  }
+  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0 || strcmp(name, "$-I") == 0) {
     if (tag_of(&load_path_v) != MRBBC_ARY) rc_fput(&load_path_v, new_ary_value(0));
     rc_fput(dst, load_path_v);
     return;
@@ -35577,16 +35639,16 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     rc_fput(dst, loaded_features_v);
     return;
   }
-  if (name[0] == '$' && (name[1] == '0' || name[1] == 'P' || name[1] == 's')) {
-    if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
-      rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
-      return;
-    }
+  if (name[0] == '$' && name[1] == 's') {
     fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
   }
   g = gvar_find(name);
   if (g != NULL) {
     rc_fput(dst, g->val);
+    return;
+  }
+  if (strcmp(name, "$0") == 0) {
+    rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
     return;
   }
   if (strcmp(name, "$VERBOSE") == 0 || strcmp(name, "$DEBUG") == 0) {
@@ -45383,6 +45445,25 @@ int mrbbc_obj_is_a_name(const MV *v, const char *cls_name) {
 long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(uintptr_t)obj_of(v)->cls : -1; }
 void mrbbc_cls_word_set(long *cell, const MV *cls) {
   if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
+}
+void mrbbc_cls_word_init(long *cell, const char *name) {
+  MClass *cur = object_cls();
+  const char *p = name;
+  if (name == NULL || *name == '\0') return;
+  for (;;) {
+    const char *sep = strstr(p, "::");
+    char seg[256];
+    size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
+    MV v = MRBBC_NIL_INIT;
+    if (len == 0 || len >= sizeof(seg)) return;
+    memcpy(seg, p, len);
+    seg[len] = '\0';
+    if (!const_lookup(&v, cur, seg) || tag_of(&v) != MRBBC_CLS) return;
+    cur = cls_of(&v);
+    if (sep == NULL) break;
+    p = sep + 2;
+  }
+  *cell = (long)(uintptr_t)cur;
 }
 int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
   const unsigned char *row = (const unsigned char *)rows;

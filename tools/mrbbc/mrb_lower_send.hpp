@@ -747,10 +747,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // module mode (no class words), and where another object's singleton or a visibility could answer the name.
     const std::string owner = c.typed_guard;
     c.typed_guard.clear();
+    const bool known_owner = g_class_chain.count(owner) != 0;
+    const bool native_owner = !known_owner && !owner.empty() && owner != "?" && kCoreSuper.count(owner) == 0 &&
+                              owner != "Object" && owner != "BasicObject" && owner != "Kernel";
     const bool guarded = g_recv_guards && (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0) && !g_module_mode &&
-                         g_class_chain.count(owner) != 0 && g_binding.foreign_singletons.count(name) == 0 &&
+                         (known_owner || native_owner) && g_binding.foreign_singletons.count(name) == 0 &&
                          !g_chain_unknown_global && !direct_visibility_blocked(sh, owner, name);
     if (guarded) {
+      if (native_owner) g_binding.native_cells.insert(owner);
       const std::string word = obj_cls_word(c, c.reg(a));
       const std::string p = class_cell(c, owner), w = c.fresh(), eq = c.fresh();
       c.line("(let " + w + " long (load long " + p + "))");
@@ -771,7 +775,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
-                          (c.kind == Kind::Method || c.kind == Kind::Block);
+                          (c.kind == Kind::Method || c.kind == Kind::Block || c.kind == Kind::Main);
   // (recv_direct_prepare's bound sends are the direct call below, except an accessor's, which has no slot of its own there)
   const bool guard_site = arm_site && c.recv_pc != in.pc;
   const bool plain_site = guard_site && !c.fret_meth && !c.fret_acc;
@@ -784,11 +788,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     g_direct_sites.insert({&c.irep, in.pc});
     return;
   }
-  if (plain_recv && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
+  if (plain_site && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
     const bool is_class = ty_is_cls(c.send_fact);
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class);
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class, c.kind == Kind::Main);
     if (m >= 0) {
+      esc_send_hook(c, "", name, a, n, m);
       const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
@@ -846,15 +851,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
   if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
-    if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
+    if (const int m = proven_arm(sh, c.send_fact, name, n, classes, c.kind == Kind::Main); m >= 0) {
       emit_arm(m, classes, sfx, true);
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+    std::string core_cls;
+    if (const int m = core_proven_arm(sh, c.send_fact, name, n, core_cls, c.kind == Kind::Main); m >= 0) {
+      emit_arm(m, {core_cls}, sfx, true);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
   }
   // PACKED_DIRECT: a member of a Struct.packed class: the receiver's class word tested for the class each site made, then the
   // bytes in place. A receiver of another class, or an access the bytes alone do not do, takes the send as it was.
-  if (guard_site && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
+  if (guard_site && c.kind != Kind::Main && !c.packed_tested && c.send_fact == kTyNone && n <= 1 &&
       (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     if (const std::vector<int> arms = packed_guard_arms(sh, name, n); !arms.empty()) {
       const std::string word = obj_cls_word(c, c.reg(a)), done = done_label(c);
@@ -879,34 +890,82 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // only the listed functions pay
   const bool guard_table = guard_table_mode();
   // (an inline arm knows its method, so it tells the site's escape plan and asks for a Float as the dispatched branches do)
-  if ((guard_table ? plain_recv : guard_site) && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
+  if ((guard_table ? plain_recv : guard_site) && (c.send_fact == kTyNone || ty_is_inst(c.send_fact) || ty_is_inst_x(c.send_fact)) &&
       (guard_table || g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
-    const auto arms = recv_guard_arms(sh, name, n);
+    const auto arms = recv_guard_arms(sh, name, n, c.kind == Kind::Main);
+    const auto core_arms = (!guard_table && c.send_fact == kTyNone)
+                               ? core_guard_arms(sh, name, n, c.kind == Kind::Main)
+                               : std::vector<std::pair<int, std::string>>{};
     if (guard_table) {
       c.guard_arms = arms;
       if (!arms.empty()) g_direct_sites.insert({&c.irep, in.pc});
-    } else if (!arms.empty()) {
-      const std::string word = obj_cls_word(c, c.reg(a));
-      for (std::size_t i = 0; i < arms.size(); ++i) {
-        std::string hit;
-        for (const std::string &cls : arms[i].second) {
-          const std::string p = class_cell(c, cls), w = c.fresh(), eq = c.fresh();
-          c.line("(let " + w + " long (load long " + p + "))");
-          if (hit.empty()) {
-            c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
-            hit = eq;
+    } else if (!arms.empty() || !core_arms.empty()) {
+      const std::string done = done_label(c);
+      for (std::size_t i = 0; i < core_arms.size(); ++i) {
+        const std::string &cls = core_arms[i].second;
+        const std::string r = c.reg(a);
+        int opened = 0;
+        if (cls == "NilClass" || cls == "FalseClass" || cls == "TrueClass") {
+          const int tag = cls == "NilClass" ? kTagNil : cls == "FalseClass" ? kTagFalse : kTagTrue;
+          std::string hit;
+          if (!word_layout()) {
+            hit = tag_is(c, load_tag(c, r), tag);
           } else {
-            c.line("(if " + hit + " (then) (else (let " + eq + " bool (eq long " + word + " " + w + ")) (set " + hit + " " + eq + ")))");
+            const std::string w = load_word(c, r);
+            hit = c.fresh();
+            c.line("(let " + hit + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(tag)) + "))");
           }
+          c.line("(if " + hit + " (then");
+          opened = 1;
+        } else if (cls == "Symbol") {
+          std::string hit;
+          if (!word_layout()) {
+            hit = tag_is(c, load_tag(c, r), kTagSym);
+          } else {
+            const std::string w = load_word(c, r), m = c.fresh();
+            hit = c.fresh();
+            c.line("(let " + m + " " + wty() + " (and " + wty() + " " + w + " " + wconst(3) + "))");
+            c.line("(let " + hit + " bool (eq " + wty() + " " + m + " " + wconst(2) + "))");
+          }
+          c.line("(if " + hit + " (then");
+          opened = 1;
+        } else if (cls == "String") {
+          (void)open_if_kind(c, r, kGcStr, kTagStr, opened);
+        } else if (cls == "Array") {
+          (void)open_if_kind(c, r, kGcAry, kTagAry, opened);
+        } else if (cls == "Hash") {
+          (void)open_if_kind(c, r, kGcHash, kTagHash, opened);
         }
-        c.line("(if " + hit + " (then");
-        emit_arm(arms[i].first, arms[i].second, sfx + std::to_string(i));
-        c.line(") (else");
+        if (opened > 0) {
+          emit_arm(core_arms[i].first, {cls}, sfx + "c" + std::to_string(i));
+          c.line("(goto " + done + ")");
+          for (int k = 0; k < opened; ++k) c.line("))");
+        }
+      }
+      if (!arms.empty()) {
+        const std::string word = obj_cls_word(c, c.reg(a));
+        for (std::size_t i = 0; i < arms.size(); ++i) {
+          std::string hit;
+          for (const std::string &cls : arms[i].second) {
+            const std::string p = class_cell(c, cls), w = c.fresh(), eq = c.fresh();
+            c.line("(let " + w + " long (load long " + p + "))");
+            if (hit.empty()) {
+              c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+              hit = eq;
+            } else {
+              c.line("(if " + hit + " (then) (else (let " + eq + " bool (eq long " + word + " " + w + ")) (set " + hit + " " + eq + ")))");
+            }
+          }
+          c.line("(if " + hit + " (then");
+          emit_arm(arms[i].first, arms[i].second, sfx + std::to_string(i));
+          c.line("(goto " + done + ")");
+          c.line("))");
+        }
       }
       c.no_recv_guard = true;
       lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "g", closed_blk);
       c.no_recv_guard = false;
-      for (std::size_t i = 0; i < arms.size(); ++i) c.line("))");
+      c.line("(label " + done + ")");
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }

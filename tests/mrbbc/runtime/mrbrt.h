@@ -1355,6 +1355,7 @@ void mrbbc_obj_class(MV *dst, const MV *v);
 int mrbbc_obj_is_a_name(const MV *v, const char *cls_name);
 long mrbbc_obj_cls_word(const MV *v);
 void mrbbc_cls_word_set(long *cell, const MV *cls);
+void mrbbc_cls_word_init(long *cell, const char *name);
 /* RECV_GUARD_TABLE: a row is a little-endian meta (4 bytes), selector (the name's symbol index, 2) and count (1), then per arm a class name index
  * and a method number (2 bytes each), or for an accessor 0x8000 | writer << 14 | slot + 1 and its variable's symbol index.
  * names[class name index] is the address the class was named with; bit 15 of the index: the arm waits for *loaded.
