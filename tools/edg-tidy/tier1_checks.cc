@@ -1586,13 +1586,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_use_auto = is_cpp && filter.is_enabled("modernize-use-auto");
   const std::vector<Scope> auto_scopes = do_use_auto ? token_scopes(toks) : std::vector<Scope>();
   const long long auto_min = option_int("modernize-use-auto", "MinTypeNameLength", 5);
-  const bool do_mk_uniq = is_cpp && filter.is_enabled("modernize-make-unique");
-  const bool do_mk_shr = is_cpp && filter.is_enabled("modernize-make-shared");
-  const bool do_size_empty = is_cpp && filter.is_enabled("readability-container-size-empty");
-  const bool do_smartptr_get = is_cpp && filter.is_enabled("readability-redundant-smartptr-get");
-  const bool do_cstr = is_cpp && filter.is_enabled("readability-redundant-string-cstr");
-  const bool do_str_cmp = is_cpp && filter.is_enabled("readability-string-compare");
-  const bool do_del_null = is_cpp && filter.is_enabled("readability-delete-null-pointer");
   const bool do_const_param_decl = filter.is_enabled("readability-avoid-const-params-in-decls");
   const bool do_isolate = filter.is_enabled("readability-isolate-declaration");
   /* Only the declaration statements of functions, not members or globals. */
@@ -1812,116 +1805,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
         out.push_back({buf.path, t.line, t.col, "modernize-use-auto",
                        "use auto when initializing with a cast to avoid duplicating the type name",
                        {}, false});
-      }
-    }
-
-    /* 16 & 17. modernize-make-unique / modernize-make-shared */
-    if ((do_mk_uniq && t.is_id("unique_ptr")) || (do_mk_shr && t.is_id("shared_ptr"))) {
-      size_t j = i + 1;
-      if (j < n && toks[j].kind == EDG_TOK_LT) {
-        int ad = 1;
-        ++j;
-        while (j < n && ad > 0) {
-          if (toks[j].kind == EDG_TOK_LT) ++ad;
-          else if (toks[j].kind == EDG_TOK_GT) --ad;
-          ++j;
-        }
-        /* Match `unique_ptr<T>(new T...)` or `unique_ptr<T> p(new T...)` */
-        if (j < n && toks[j].kind == EDG_TOK_IDENTIFIER) ++j;
-        if (j + 1 < n && toks[j].kind == EDG_TOK_LPAREN && toks[j + 1].is_id("new")) {
-          bool is_u = t.is_id("unique_ptr");
-          out.push_back({buf.path, t.line, t.col,
-                         is_u ? "modernize-make-unique" : "modernize-make-shared",
-                         is_u ? "use std::make_unique instead" : "use std::make_shared instead",
-                         {}, false});
-        }
-      }
-    }
-
-    /* 18. readability-container-size-empty: `.size() == 0` / `.size() != 0` / `.size() > 0` */
-    if (do_size_empty && t.is_id("size") && i > 0 &&
-        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
-        i + 4 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
-        (toks[i + 3].kind == EDG_TOK_EQ_EQ || toks[i + 3].kind == EDG_TOK_EXCLAIM_EQ ||
-         toks[i + 3].kind == EDG_TOK_GT) &&
-        toks[i + 4].kind == EDG_TOK_NUMBER && toks[i + 4].text == "0") {
-      bool is_eq = (toks[i + 3].kind == EDG_TOK_EQ_EQ);
-      Diagnostic d{buf.path, t.line, t.col, "readability-container-size-empty",
-                   "the 'empty' method should be used to check for emptiness instead of 'size'",
-                   {}, false};
-      if (is_eq) {
-        size_t span_end = toks[i + 4].offset + toks[i + 4].len;
-        if (span_end > t.offset) {
-          d.fixes.push_back({t.offset, span_end - t.offset, "empty()"});
-        }
-      }
-      out.push_back(std::move(d));
-    }
-
-    /* 19. readability-redundant-smartptr-get: `.get()->` */
-    if (do_smartptr_get && t.is_id("get") && i > 0 && toks[i - 1].kind == EDG_TOK_DOT &&
-        i + 3 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
-        toks[i + 3].kind == EDG_TOK_ARROW) {
-      size_t start_off = toks[i - 1].offset;
-      size_t end_off = toks[i + 2].offset + toks[i + 2].len;
-      Diagnostic d{buf.path, t.line, t.col, "readability-redundant-smartptr-get",
-                   "redundant get() call on smart pointer", {}, false};
-      if (end_off > start_off) {
-        d.fixes.push_back({start_off, end_off - start_off, ""});
-      }
-      out.push_back(std::move(d));
-    }
-
-    /* 20. readability-redundant-string-cstr: `std::string(x.c_str())` */
-    if (do_cstr && t.is_id("c_str") && i >= 3 && toks[i - 1].kind == EDG_TOK_DOT &&
-        i + 2 < n && toks[i + 1].kind == EDG_TOK_LPAREN && toks[i + 2].kind == EDG_TOK_RPAREN &&
-        toks[i - 3].kind == EDG_TOK_LPAREN && i >= 4 && toks[i - 4].is_id("string")) {
-      out.push_back({buf.path, t.line, t.col, "readability-redundant-string-cstr",
-                     "redundant call to 'c_str'", {}, false});
-    }
-
-    /* 21. readability-string-compare: `.compare(...) == 0` / `!= 0` */
-    if (do_str_cmp && t.is_id("compare") && i > 0 &&
-        (toks[i - 1].kind == EDG_TOK_DOT || toks[i - 1].kind == EDG_TOK_ARROW) &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      int extra_args = 0;
-      for (size_t k = i + 2, depth = 0; rp != std::string::npos && k < rp; ++k) {
-        if (toks[k].kind == EDG_TOK_LPAREN) ++depth;
-        else if (toks[k].kind == EDG_TOK_RPAREN && depth > 0) --depth;
-        else if (toks[k].kind == EDG_TOK_COMMA && depth == 0) ++extra_args;
-      }
-      if (rp != std::string::npos && rp + 2 < n && extra_args == 0 &&
-          (toks[rp + 1].kind == EDG_TOK_EQ_EQ || toks[rp + 1].kind == EDG_TOK_EXCLAIM_EQ) &&
-          toks[rp + 2].kind == EDG_TOK_NUMBER && toks[rp + 2].text == "0") {
-        out.push_back({buf.path, t.line, t.col, "readability-string-compare",
-                       "do not use 'compare' to test equality of strings; use the string equality operator instead",
-                       {}, false});
-      }
-    }
-
-    /* 22. readability-delete-null-pointer: `if (p) delete p;` / `if (p != nullptr) delete p;` */
-    if (do_del_null && t.is_id("if") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos && rp + 2 < n) {
-        std::string cond_var;
-        if (rp == i + 3 && toks[i + 2].kind == EDG_TOK_IDENTIFIER) {
-          cond_var = toks[i + 2].text;
-        } else if (rp == i + 5 && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
-                   toks[i + 3].kind == EDG_TOK_EXCLAIM_EQ &&
-                   (toks[i + 4].is_id("nullptr") || toks[i + 4].is_id("NULL"))) {
-          cond_var = toks[i + 2].text;
-        }
-        if (!cond_var.empty()) {
-          size_t body = rp + 1;
-          if (toks[body].kind == EDG_TOK_LBRACE && body + 1 < n) ++body;
-          if (body + 1 < n && toks[body].is_id("delete") &&
-              toks[body + 1].text == cond_var) {
-            out.push_back({buf.path, t.line, t.col, "readability-delete-null-pointer",
-                           "'if' statement is unnecessary; deleting null pointer has no effect",
-                           {}, false});
-          }
-        }
       }
     }
 
@@ -2504,9 +2387,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_new_del = is_cpp && filter.is_enabled("misc-new-delete-overloads");
   bool do_anon_ns = is_cpp && filter.is_enabled("misc-use-anonymous-namespace");
   bool do_fn_size = filter.is_enabled("readability-function-size");
-  bool do_red_cast = is_cpp && filter.is_enabled("readability-redundant-casting");
   bool do_red_pp = filter.is_enabled("readability-redundant-preprocessor");
-  bool do_qual_auto = is_cpp && filter.is_enabled("readability-qualified-auto");
   bool do_contains = is_cpp && filter.is_enabled("readability-container-contains");
   bool do_imp_bool = is_cpp && filter.is_enabled("readability-implicit-bool-conversion");
   bool do_red_br = filter.is_enabled("bugprone-redundant-branch-condition");
@@ -2919,35 +2800,6 @@ void check_wave4_rules(const SourceBuffer &buf,
           }
         }
       }
-    }
-
-    /* 21. readability-redundant-casting: static_cast<T>(static_cast<T>(x)) or static_cast<bool>(true/false) */
-    if (do_red_cast && t.is_id("static_cast") && i + 4 < n && toks[i + 1].kind == EDG_TOK_LT) {
-      size_t gt = find_matching(toks, i + 1);
-      if (gt != std::string::npos && gt + 3 < n && toks[gt + 1].kind == EDG_TOK_LPAREN) {
-        if (gt == i + 3 && toks[i + 2].is_id("bool") &&
-            (toks[gt + 2].is_id("true") || toks[gt + 2].is_id("false")) &&
-            toks[gt + 3].kind == EDG_TOK_RPAREN) {
-          out.push_back({buf.path, t.line, t.col, "readability-redundant-casting",
-                         "redundant explicit casting to the same type 'bool' as the sub-expression",
-                         {}, false});
-        } else if (toks[gt + 2].is_id("static_cast") && gt + 4 < n &&
-                   toks[gt + 3].kind == EDG_TOK_LT &&
-                   gt == i + 3 && toks[gt + 4].text == toks[i + 2].text) {
-          out.push_back({buf.path, t.line, t.col, "readability-redundant-casting",
-                         "redundant explicit casting to the same type '" + toks[i + 2].text + "'",
-                         {}, false});
-        }
-      }
-    }
-
-    /* 22. readability-qualified-auto: `auto p = &x;` or `auto p = new T;` */
-    if (do_qual_auto && t.is_id("auto") && i + 4 < n &&
-        toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_ASSIGN &&
-        (toks[i + 3].kind == EDG_TOK_AMP || toks[i + 3].is_id("new"))) {
-      out.push_back({buf.path, t.line, t.col, "readability-qualified-auto",
-                     "'auto " + toks[i + 1].text + "' can be declared as 'auto *" + toks[i + 1].text + "'",
-                     {}, false});
     }
 
     /* 24. readability-container-contains: `c.find(x) != c.end()` or `c.count(x) > 0` */
