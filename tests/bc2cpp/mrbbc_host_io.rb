@@ -15,6 +15,11 @@ root = File.expand_path('../..', __dir__)
 programs = Dir[File.join(root, 'tests/mrbbc/host_io/*.rb')].sort
 programs.select! { |path| ARGV.include?(File.basename(path, '.rb')) } unless ARGV.empty?
 abort 'no such program' if programs.empty?
+# (their reference is CRuby's own Ractor::Port, which the closed program's prelude follows)
+unless defined?(Ractor::Port)
+  programs.reject! { |path| File.basename(path) == 'ractor_ports.rb' }
+  warn 'host I/O: ractor_ports skipped, its reference needs CRuby 3.5 or later'
+end
 
 run = lambda do |command, dir, env = {}|
   Dir.mkdir(dir)

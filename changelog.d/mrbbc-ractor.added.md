@@ -1,1 +1,1 @@
-- mrbbc: `Ractor` (a forked process each): `new` with a block the build checks for isolation, `value`, `join`, `send`, `receive`. See docs/notes/mrbbc-ractor.md.
+- mrbbc: `Ractor` (a forked process each): `new` with a block the build checks for isolation, `value`, `join`, `send`, `receive`, `Ractor::Port`, `Ractor.select`. See docs/notes/mrbbc-ractor.md.

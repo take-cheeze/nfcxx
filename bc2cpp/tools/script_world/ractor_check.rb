@@ -10,7 +10,7 @@ module RactorCheck
   # Globals CRuby lets a ractor use (its own standard streams and what a match sets)
   OWN_GLOBALS = %i[$stdin $stdout $stderr $~ $_].freeze
 
-  # Whether SOURCES get the prelude: one of them calls Ractor.new and none defines a Ractor of its own. Aborts, naming the
+  # Whether SOURCES get the prelude: one of them calls Ractor.new or Ractor::Port.new and none defines a Ractor of its own. Aborts, naming the
   # place, when a use of Ractor is one that the build refuses.
   def self.uses?(sources)
     trees = sources.filter_map do |source|
@@ -39,7 +39,12 @@ module RactorCheck
     end
   end
 
-  def self.new_call?(node) = node.is_a?(Prism::CallNode) && node.name == :new && !node.receiver.nil? && ractor?(node.receiver)
+  # Ractor.new or Ractor::Port.new
+  def self.new_call?(node)
+    return false unless node.is_a?(Prism::CallNode) && node.name == :new && !node.receiver.nil?
+
+    ractor?(node.receiver) || node.receiver.slice.delete_prefix('::') == 'Ractor::Port'
+  end
 
   def self.own_definition?(node)
     case node
