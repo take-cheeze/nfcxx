@@ -92,3 +92,23 @@ DEF(_Bool, nf_cas, "__atomic_compare_exchange", size_t n, volatile void *p, void
 }
 DEF(_Bool, nf_is_lock_free, "__atomic_is_lock_free", size_t n, const volatile void *p)
 { (void)p; return n == 1 || n == 2 || n == 4; }
+
+/* What the other helpers of the archive (be/nfcxx_ldrt.c) take from the C library, under names of their own: the archive is behind
+   the program's libraries in the link. abort() is the program's when it has one. */
+__attribute__((weak, optimize("no-tree-loop-distribute-patterns"))) void *__nfcxx_rt_memcpy(void *to, const void *from, __SIZE_TYPE__ n)
+{
+	unsigned char *d = to;
+	const unsigned char *s = from;
+	while (n--)
+		*d++ = *s++;
+	return to;
+}
+
+extern void abort(void) __attribute__((weak, noreturn));
+
+__attribute__((weak, noreturn)) void __nfcxx_rt_abort(void)
+{
+	if (abort)
+		abort();
+	__builtin_trap();
+}

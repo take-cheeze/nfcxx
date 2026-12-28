@@ -25,6 +25,8 @@ def runtime(target, tmp)
     ok = system(cc, "-march=#{PathbRv32.march(target)}_zicsr", "-mabi=#{PathbRv32.abi(target)}", "-O2", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
                 "-c", File.join(__dir__, "..", "be", "#{name}.c"), "-o", obj)
     warn("nfcxx: #{name}.c did not compile: the link goes on without it") unless ok
+    # (the archive is behind the program's libraries in the link, too late for the C library to serve it: it has its own)
+    ok = system("#{PathbRv32.prefix}objcopy", "--redefine-sym", "memcpy=__nfcxx_rt_memcpy", "--redefine-sym", "abort=__nfcxx_rt_abort", obj) if ok
     ok ? obj : nil
   end
   return nil if objs.empty?

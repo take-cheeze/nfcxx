@@ -323,6 +323,8 @@ dependency files with its preprocessor.
   operation masks interrupts (`mstatus.MIE`) for its duration. That is enough for one hart in machine mode. Code that runs
   elsewhere (user mode, several harts) defines `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` itself; the runtime's are weak.
 - `long double` is binary128, and its values are computed by the functions of `be/nfcxx_ldrt.c` and libgcc.
+  They need the toolchain's `libgcc` for the arch and ABI. LiteX's firmware links its own `compiler-rt` helpers first, and gcc's
+  quad division is wrong with them (with gcc's own code too): link `-lgcc` ahead of them.
 - A toolchain whose gcc emulates thread-local storage (xPack's) does not share `thread_local` variables between its own objects and
   the ones that `nfcxx` compiles.
 
