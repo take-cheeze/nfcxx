@@ -4395,6 +4395,18 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
 static int const_rom_link(MClass *c, MV *val, long k);
+/* Object.__freeze_constants (mrbbc_freeze_constants): the program says it has booted, and no constant is set, reassigned or removed
+ * again. consts_of_runtime counts the runtime's own lazy set-up (a built-in class made at its first use), which still sets its
+ * constants. */
+static int consts_frozen;
+static int consts_of_runtime;
+static void const_frozen_check(const MClass *c, const char *name) {
+  char msg[400];
+  if (!consts_frozen || consts_of_runtime != 0) return;
+  snprintf(msg, sizeof msg, "can't modify constant %.200s::%.60s: constants are frozen",
+           c->name != NULL && !c->anon ? c->name : "#<anonymous>", name);
+  mrbbc_raise("FrozenError", msg);
+}
 static void const_rom_set(MClass *c, long k, const MV *val);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
@@ -6854,7 +6866,7 @@ static int const_rom_link(MClass *c, MV *val, long k) {
   long sym;
   int obj;
 #if !MRBBC_NO_SYMTAB
-  if (crom == NULL || k < 0 || k >= crom_n) return 0;
+  if (crom == NULL || k < 0 || k >= crom_n || (consts_frozen && consts_of_runtime == 0)) return 0;  /* (frozen: the setconst raises) */
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
   obj = !same_value(val, &e->val);
   if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_total) return 0;
@@ -7015,6 +7027,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (c == NULL) {
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
+    const_frozen_check(outer, name);
     /* Enumerable is loaded from Ruby; the other core types remain runtime-owned, except the class of a gem the build leaves
      * out (mrbgem layers), which the program defines as its own */
     if (outer == object_cls() && core_name(name) && !(native && strcmp(name, "IO") == 0) &&
@@ -7518,6 +7531,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
+  const_frozen_check(c, name);
   MConst *e = const_find(c, name);
   const_put(c, e != NULL ? 0 : intern(name), e, e == NULL && autoload_private(c, name), val);
   const_note(c, name);
@@ -7558,6 +7572,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     mrbbc_raise("NotImplementedError", "a constant of the singleton class of an object is not lowered yet");
   c = cls_of(target);
   check_mutable(target);
+  const_frozen_check(c, name);
   e = const_find_in(cls_xr(c)->sconsts, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
@@ -7579,6 +7594,7 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
   char held[256];
   const char *key = name_cstr(name, held, sizeof held);
   if (tag_of(recv) != MRBBC_CLS) no_method("autoload", recv);
+  const_frozen_check(cls_of(recv), key);
   const int undefined = const_find(cls_of(recv), key) == NULL && (cls_of(recv) == object_cls() ? find_full(key) : find_nested(cls_of(recv), key)) == NULL;
   if (const_find(cls_of(recv), key) == NULL && const_find_in(cls_xr(cls_of(recv))->autoloads, key) == NULL) {
     MConst *e = const_alloc();
@@ -7791,10 +7807,12 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
       {
         MV v;
         set_obj(&v, MRBBC_CLS, nested);
+        const_frozen_check(c, name);
         mrbbc_setconst(recv, persist_name(name), &v);
       }
       e = const_find(c, name);
     }
+    const_frozen_check(c, name);
     meth_epoch++;
     if (e->rom) e = const_own(&c->consts, e);
     e->priv = 1;
@@ -7819,6 +7837,7 @@ void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
 static void const_rom_set(MClass *c, long k, const MV *val) {
 #if !MRBBC_NO_SYMTAB
   if (crom != NULL && k >= 0 && k < crom_n) {
+    const_frozen_check(c, "(literal)");
     const long sym = sym_static_id((long)((const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride))->sym);
     const_put(c, sym, const_find_sym(c->consts, sym), 0, val);
     return;
@@ -7835,6 +7854,14 @@ void mrbbc_setconst_object(const char *name, const MV *val) {
 }
 
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
+
+/* Object.__freeze_constants: from here on a constant set, reassigned, removed, made private or added (a new class or module, an
+ * autoload) raises FrozenError. There is no way back. */
+void mrbbc_freeze_constants(MV *dst, const MV *recv) {
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != object_cls()) no_method("__freeze_constants", recv);
+  consts_frozen = 1;
+  rc_fput(dst, nil_value());
+}
 
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
  * the top level (mrbbc_getconst). A scope that names no class is skipped. The walk reads the scope string in place, by its
@@ -18563,6 +18590,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "ClosedQueueError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
+  consts_of_runtime++;
 #if GC_TENURE
   if (gc_sweeping) abort(); /* an allocation here would take a cell from a free list the sweep has half made */
 #endif
@@ -18611,6 +18639,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_MONITOR_MIXIN || k == BC_SIGNAL) c->is_module = 1;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
+  consts_of_runtime--;
   return c;
 }
 
@@ -50234,6 +50263,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         if (const_sym(*pp) == sym) {
           MConst *e;
           check_mutable(recv);
+          const_frozen_check(cls_of(recv), key);
           /* a static node's predecessors are static too: unlinking it needs the run up to it on the heap */
           e = const_own(&cls_of(recv)->consts, *pp);
           for (pp = &cls_of(recv)->consts; *pp != e; pp = &(*pp)->next) {
@@ -53179,6 +53209,7 @@ static void uri_init(void) {
   int k;
   size_t i;
   if (uri_ready) return;
+  consts_of_runtime++;
   for (k = 0; k < UC_COUNT; k++) {
     MClass *sup = defs[k].super == -2 ? builtin_cls(BC_STANDARD_ERROR) : defs[k].super >= 0 ? uri_cls[defs[k].super]
                                                                                              : object_cls();
@@ -53206,6 +53237,7 @@ static void uri_init(void) {
     mrbbc_setconst(&roots[0], "RFC3986_PARSER", &roots[1]);
   }
   mrbbc_gc_leave(&frame);
+  consts_of_runtime--;
 }
 
 static MClass *uri_module_cls(void) {
