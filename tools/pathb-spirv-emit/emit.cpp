@@ -830,6 +830,10 @@ struct SFn {
     t64();
     uint32_t r = word_off == 0 ? rel : res(IADD, {t64(), rel, spv->c_u64(4 * word_off)});
     uint32_t widx = res(113, {t32(), res(194, {t64(), r, spv->c_u64(2)})});
+    // clamped to the array, for the lanes lavapipe runs outside the branch (see the Ruby's wgs_word)
+    uint32_t words = spv->c_u32((uint32_t)(mod->wgs_total / 4));
+    uint32_t in_array = res(176, {tbool(), widx, words});
+    widx = res(169, {t32(), in_array, widx, spv->c_u32(0)});   // OpSelect
     return res(65, {spv->t_ptr(SC_WORKGROUP, t32()), mod->wgs_var, widx});
   }
 
