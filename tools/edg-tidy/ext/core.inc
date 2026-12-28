@@ -122,6 +122,58 @@ static void core_check_register(a_variable_ptr v) {
   tidy_report(&v->source_corresp.decl_position, "llvm-prefer-register-over-unsigned", msg);
 }
 
+/* ---- cppcoreguidelines-pro-type-vararg ---- */
+
+static const char *const core_vararg_name = "cppcoreguidelines-pro-type-vararg";
+
+/* __builtin_va_list itself: an array of one tag on x86-64, not an array of those. */
+static a_boolean core_is_va_list(a_type_ptr t) {
+  t = skip_typerefs(t);
+  if (t->kind == tk_array && t->variant.array.variant.number_of_elements == 1) {
+    t = skip_typerefs(t->variant.array.element_type);
+  }
+  return (t->kind == tk_class || t->kind == tk_struct) && class_type_supp(t) != NULL && class_type_supp(t)->is_va_list_tag;
+}
+
+/* A call of a function declared with `...`, or a va_arg. */
+static void core_vararg(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->compiler_generated) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op == eok_va_arg) {
+    tidy_report(&e->expr_range.start, core_vararg_name,
+                "do not use va_arg to define c-style vararg functions; use variadic templates instead");
+    return;
+  }
+  if (op != eok_call && op != eok_dot_member_call && op != eok_points_to_member_call) return;
+  an_expr_node_ptr f = e->variant.operation.operands;
+  while (f != NULL && f->kind == enk_operation && f->variant.operation.operands != NULL) {
+    f = f->variant.operation.operands;
+  }
+  if (f == NULL || f->kind != enk_routine || f->variant.routine.ptr == NULL) return;
+  a_routine_ptr r = f->variant.routine.ptr;
+  if (r->special_kind == sfk_constructor) return;
+  a_type_ptr ft = skip_typerefs(r->type);
+  if (ft->kind != tk_routine || ft->variant.routine.extra_info == NULL ||
+      !ft->variant.routine.extra_info->has_ellipsis) return;
+  /* The type-generic builtins take anything, but are not C varargs. */
+  static const char *const allowed[] = {
+      "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered",
+      "fpclassify", "isfinite", "isinf", "isinf_sign", "isnan", "isnormal", "signbit", "constant_p",
+      "classify_type", "va_start", "va_end", "va_copy", "add_overflow", "sub_overflow", "mul_overflow"};
+  const char *n = tidy_name(&r->source_corresp);
+  if (n != NULL && strncmp(n, "__builtin_", 10) == 0) {
+    for (const char *a : allowed) {
+      if (strcmp(n + 10, a) == 0) return;
+    }
+  }
+  /* `obj.f(...)` is reported at the member's name. */
+  const a_boolean member = op != eok_call && r->special_kind != sfk_operator && f->expr_range.start.seq != 0;
+  tidy_report(member ? &f->expr_range.start : &e->expr_range.start, core_vararg_name,
+              "do not call c-style vararg functions");
+}
+
+static void tidy_check_expr(an_expr_node_ptr e, a_boolean is_discarded_top);
+
 static void core_check_variable(a_variable_ptr v) {
   if (v->init_kind == initk_dynamic && v->initializer.dynamic != NULL &&
       v->initializer.dynamic->kind == dik_lambda) {
@@ -133,6 +185,13 @@ static void core_check_variable(a_variable_ptr v) {
                 "twine variables are prone to use-after-free bugs");
   }
   core_check_register(v);
+  if (v->init_kind == initk_static && v->initializer.constant != NULL && v->initializer.constant->expr != NULL) {
+    tidy_check_expr(v->initializer.constant->expr, FALSE);
+  }
+  if (core_is_va_list(v->type)) {
+    tidy_report(&v->source_corresp.decl_position, core_vararg_name,
+                "do not declare variables of type va_list; use variadic templates instead");
+  }
 }
 
 static void core_block_variables(a_scope_ptr s, int depth) {
@@ -490,6 +549,9 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   a_source_position pos = e->expr_range.start;
   if (pos.seq == 0) pos = a->expr_range.start;
   if (pos.seq == 0) return;
+#if RECORD_MACRO_INVOCATIONS
+  if (pos.macro_context != 0) return; /* clang-tidy leaves what a macro wrote or was given */
+#endif
   /* A parenthesized operand begins at its `(`, as clang has it. */
   a_line_number line = 0;
   if ((a->is_parenthesized || e->is_parenthesized) && tidy_in_primary(&pos, &line) &&
@@ -502,10 +564,13 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   }
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
-  tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str());
+  /* tier2 moves a parenthesized operand's report to its `(`. */
+  tidy_report(&pos, "readability-implicit-bool-conversion", msg.c_str(),
+              a->is_parenthesized ? "(" : NULL);
 }
 
 static void core_expr(an_expr_node_ptr e) {
+  core_vararg(e);
   core_implicit_bool(e);
   if (e->kind == enk_operation) core_check_call(e);
   if ((e->kind == enk_lambda || e->kind == enk_temp_init) && e->variant.init.dynamic_init != NULL &&
@@ -526,8 +591,58 @@ static void core_routine(a_routine_ptr rout, a_type_ptr owner) {
   }
 }
 
+/* ---- misc-use-anonymous-namespace ---- */
+
+static a_boolean core_in_anonymous_namespace(a_scope_ptr s) {
+  while (s != NULL && s->kind == sck_namespace) {
+    a_namespace_ptr n = s->variant.assoc_namespace;
+    if (n == NULL || n->source_corresp.name == NULL) return TRUE;
+    s = n->source_corresp.parent_scope;
+  }
+  return FALSE;
+}
+
+static void core_report_static(a_source_correspondence *sc, const char *what, const std::string &name) {
+  a_line_number line = 0;
+  if (sc->is_class_member || !tidy_in_primary(&sc->decl_position, &line)) return;
+  a_const_char *file = NULL, *full = NULL;
+  a_boolean at_end = FALSE;
+  conv_seq_to_file_and_line(sc->decl_position.seq, &file, &full, &line, &at_end);
+  if (file != NULL) {
+    const char *dot = strrchr(file, '.');
+    if (dot != NULL && dot[1] == 'h') return;
+  }
+  const std::string msg = what + std::string(" '") + name + "' declared 'static', move to anonymous namespace instead";
+  tidy_report(&sc->decl_position, "misc-use-anonymous-namespace", msg.c_str());
+}
+
+/* The token pass sees function definitions; this sees variables too. */
+static void core_statics(a_scope_ptr s) {
+  if (core_in_anonymous_namespace(s)) return;
+  for (a_variable_ptr v = s->variables; v != NULL; v = v->next) {
+    if (v->compiler_generated || v->storage_class != sc_static || v->type == NULL) continue;
+    const char *n = tidy_name(&v->source_corresp);
+    if (n == NULL) continue;
+    a_type_ptr t = v->type;
+    while (skip_typerefs(t)->kind == tk_array) t = skip_typerefs(t)->variant.array.element_type;
+    if ((f_get_type_qualifiers(t, C_dialect != C_dialect_cplusplus) & TQ_CONST) != 0) continue;
+    core_report_static(&v->source_corresp, "variable", n);
+  }
+  for (a_routine_ptr r = s->routines; r != NULL; r = r->next) {
+    if (r->compiler_generated || r->storage_class != sc_static) continue;
+    const char *n = tidy_name(&r->source_corresp);
+    if (r->special_kind == sfk_operator) {
+      core_report_static(&r->source_corresp, "function",
+                         std::string("operator") + opname_names[(int)r->variant.opname_kind]);
+    } else if (r->special_kind == sfk_none && n != NULL) {
+      core_report_static(&r->source_corresp, "function", n);
+    }
+  }
+}
+
 static void core_scope(a_scope_ptr s) {
   if (s->kind != sck_file && s->kind != sck_namespace) return;
+  core_statics(s);
   for (a_variable_ptr v = s->variables; v != NULL; v = v->next) core_check_variable(v);
   core_global_initializers(s);
 }

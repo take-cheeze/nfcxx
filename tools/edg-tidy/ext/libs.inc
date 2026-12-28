@@ -966,7 +966,6 @@ static void lib_scope(a_scope_ptr scope) {
   for (a_routine_ptr r = scope->routines; r != NULL; r = r->next) {
     if (r->compiler_generated || r->source_corresp.name_linkage == nlk_external) continue;
     const char *n = tidy_name(&r->source_corresp);
-    if (n != NULL && strcmp(n, "main") == 0) continue;
     lib_outside(&r->source_corresp);
   }
   for (a_type_ptr t = scope->types; t != NULL; t = t->next) lib_outside(&t->source_corresp);

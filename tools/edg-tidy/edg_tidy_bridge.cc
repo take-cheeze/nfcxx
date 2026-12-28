@@ -833,7 +833,7 @@ static std::string tidy_type_str(a_type_ptr t, a_boolean desugar, a_boolean *sug
 static std::string tidy_quoted_type(a_type_ptr t) {
   a_boolean sugared = FALSE;
   std::string s = "'" + tidy_type_str(t, FALSE, &sugared) + "'";
-  if (sugared) {
+  if (sugared && s != "'__float128'") { /* a builtin of its own to clang */
     std::string d = "'" + tidy_type_str(t, TRUE, NULL) + "'";
     if (d != s) s += " (aka " + d + ")";
   }
@@ -1051,7 +1051,7 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
     if (obj && obj->kind == tk_union && ops->next != NULL) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
-                  "do not access members of unions; use (boost::)variant instead");
+                  "do not access members of unions; consider using (boost::)variant instead");
     }
   }
 
@@ -1567,6 +1567,20 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
 #include "ext/tokfix.inc"
 #include "ext/remaining.inc"
 
+/* Whether the floating constant is a whole number `dst` holds. */
+static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr dst) {
+  a_boolean pos = FALSE, neg = FALSE, nan = FALSE;
+  const a_number_buffer text =
+      fp_to_string(src->variant.float_kind, &c->variant.float_value, &pos, &neg, &nan);
+  if (pos || neg || nan) return FALSE;
+  const long double v = strtold(text.as_temp_characters(), NULL);
+  long double limit = 1;
+  for (unsigned i = 0; i < 8 * (unsigned)dst->size && i < 128; ++i) limit *= 2;
+  const a_boolean is_signed = int_kind_is_signed[(int)dst->variant.integer.int_kind];
+  if (is_signed) limit /= 2;
+  return v < limit && v >= (is_signed ? -limit : 0) && v == __builtin_truncl(v);
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
   for (const SemExtension &e : sem_extensions()) {
@@ -1599,6 +1613,11 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   }
   if (expr->kind == enk_temp_init || expr->kind == enk_lambda) {
     tidy_check_dynamic_init(expr->variant.init.dynamic_init);
+    return;
+  }
+  /* A folded operand keeps what was written beside its value. */
+  if (expr->kind == enk_constant && expr->variant.constant.ptr != NULL && expr->variant.constant.ptr->expr != NULL) {
+    tidy_check_expr(expr->variant.constant.ptr->expr, is_discarded_top);
     return;
   }
   if (expr->kind == enk_new_delete) {
@@ -1666,9 +1685,13 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         a_type_ptr src = skip_typerefs(ops->type);
         if (dst && src) {
           /* bugprone-narrowing-conversions */
+          const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
+                                     ops->variant.constant.ptr->kind == ck_float;
           if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-              src->kind == tk_float) {
-            const std::string msg = "narrowing conversion from " + tidy_quoted_type(ops->type) + " to " +
+              src->kind == tk_float &&
+              !(constant && tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
+            const std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
+                                    tidy_quoted_type(ops->type) + " to " +
                                     tidy_quoted_type(expr->type);
             push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
                           (uint32_t)nline, ncol,

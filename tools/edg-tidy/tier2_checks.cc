@@ -349,7 +349,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
     d.col = sd.col;
     d.check = sd.check;
     d.message = sd.message ? sd.message : "";
-    const size_t at = buf.offset_of(sd.line, sd.col);
+    size_t at = buf.offset_of(sd.line, sd.col);
     if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;
@@ -374,6 +374,14 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
+    }
+    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(') {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+      if (p > 0 && buf.text[p - 1] == '(') {
+        d.col -= static_cast<uint32_t>(at - (p - 1));
+        at = p - 1;
+      }
     }
     /* clang-tidy leaves conversions that a macro wrote. */
     if (d.check == "readability-implicit-bool-conversion") {
@@ -492,7 +500,9 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       }
     }
     if (d.check == "fuchsia-statically-constructed-objects" ||
-        d.check == "bugprone-derived-method-shadowing-base-method") {
+        d.check == "bugprone-derived-method-shadowing-base-method" ||
+        (d.check == "cppcoreguidelines-pro-type-vararg" &&
+         d.message.compare(0, 14, "do not declare") == 0)) {
       size_t s = buf.text.find_last_of(";{}(\n", at);
       s = s == std::string::npos ? 0 : s + 1;
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;

@@ -8,6 +8,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,6 +78,8 @@ struct RawDefine {
   bool literal_body = true;   /* nothing but literals */
   bool variadic = false;
   bool uses_hash = false;     /* `#`, `##` or `__attribute__` */
+  /* An integer constant expression in no conditional block (include guard aside). */
+  bool enumerable = false;
 };
 
 /* Split raw EDG token stream into:
@@ -84,6 +87,25 @@ struct RawDefine {
    2. `macros`: function-like `#define` macros for bugprone-macro-parentheses / repeated-side-effects
    3. `includes`: `#include` directives for deprecated-headers / duplicate-include
    4. `defines`: all `#define` directives for cppcoreguidelines-macro-usage */
+/* Integer and character literals joined by operators and parentheses. */
+bool is_int_expression(const std::vector<Tok> &dir, size_t from) {
+  int operands = 0;
+  for (size_t i = from; i < dir.size(); ++i) {
+    const std::string &t = dir[i].text;
+    if (t.empty()) return false;
+    const bool hex = t.size() > 1 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
+    if (std::isdigit((unsigned char)t[0]) || t[0] == '.') {
+      if (t.find('.') != std::string::npos || t.find_first_of(hex ? "pP" : "eE") != std::string::npos) return false;
+      ++operands;
+    } else if (t[0] == '\'') {
+      ++operands;
+    } else if (t.find_first_not_of("()+-*/%<>&|^~!") != std::string::npos) {
+      return false;
+    }
+  }
+  return operands > 0;
+}
+
 void partition_tokens(const SourceBuffer &buf,
                       const EdgRawToken *raw,
                       size_t count,
@@ -93,7 +115,8 @@ void partition_tokens(const SourceBuffer &buf,
                       std::vector<RawDefine> &defines) {
   size_t i = 0;
   bool at_line_start = true;
-  int if_depth = 0;
+  int if_depth = 0, guard_depth = 0, directives = 0;
+  std::string guard_name;
   while (i < count) {
     const EdgRawToken &r = raw[i];
     if (r.kind == EDG_TOK_NEWLINE) {
@@ -127,6 +150,7 @@ void partition_tokens(const SourceBuffer &buf,
 
       if (dir.size() >= 2 && dir[1].kind == EDG_TOK_IDENTIFIER) {
         const std::string &dn = dir[1].text;
+        if (++directives == 1 && dn == "ifndef" && dir.size() == 3) guard_name = dir[2].text;
         if (dn == "if" || dn == "ifdef" || dn == "ifndef") {
           ++if_depth;
         } else if (dn == "endif" && if_depth > 0) {
@@ -141,7 +165,9 @@ void partition_tokens(const SourceBuffer &buf,
           inc.len = dir[2].len;
           inc.if_depth = if_depth;
           includes.push_back(std::move(inc));
-        } else if (dn == "define" && dir.size() >= 3 && dir[2].kind == EDG_TOK_IDENTIFIER) {
+        } else if (dn == "define" && dir.size() >= 3 && !dir[2].text.empty() &&
+                   /* a name the lexer takes for a keyword is defined all the same */
+                   (isalpha((unsigned char)dir[2].text[0]) || dir[2].text[0] == '_')) {
           bool is_fn = (dir.size() >= 4 && dir[3].kind == EDG_TOK_LPAREN &&
                         dir[3].line == dir[2].line &&
                         dir[3].col == dir[2].col + dir[2].len);
@@ -167,6 +193,8 @@ void partition_tokens(const SourceBuffer &buf,
                                (!b.text.empty() && b.text.back() == '\'');
             rd.uses_hash |= b.text == "#" || b.text == "##" || b.text == "__attribute__";
           }
+          rd.enumerable = !is_fn && if_depth <= guard_depth && is_int_expression(dir, 3);
+          if (guard_depth == 0 && if_depth == 1 && rd.name == guard_name) guard_depth = 1;
           defines.push_back(std::move(rd));
 
           if (is_fn) {
@@ -666,6 +694,21 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
       (prev.is_id("using") && i + 1 < toks.size() && toks[i + 1].kind == EDG_TOK_ASSIGN)) {
     return true;
   }
+  /* `struct alignas(4) X`, `class __attribute__((packed)) X` */
+  if (prev.kind == EDG_TOK_RPAREN) {
+    int depth = 0;
+    for (size_t k = i - 1; k > 1; --k) {
+      if (toks[k].kind == EDG_TOK_RPAREN) ++depth;
+      else if (toks[k].kind == EDG_TOK_LPAREN && --depth == 0) {
+        if ((toks[k - 1].text == "alignas" || toks[k - 1].text == "__attribute__" ||
+             toks[k - 1].text == "__declspec") &&
+            (toks[k - 2].text == "struct" || toks[k - 2].text == "class" || toks[k - 2].text == "union")) {
+          return true;
+        }
+        break;
+      }
+    }
+  }
   if (i + 1 >= toks.size()) return false;
   const int next = toks[i + 1].kind;
   /* An enumerator: back to the brace of an `enum`. */
@@ -698,7 +741,8 @@ bool declares_name(const std::vector<Tok> &toks, size_t i) {
   const int before = toks[k - 1].kind;
   return before == EDG_TOK_SEMI || before == EDG_TOK_LBRACE || before == EDG_TOK_RBRACE ||
          before == EDG_TOK_LPAREN || before == EDG_TOK_COMMA || toks[k - 1].is_id("const") ||
-         toks[k - 1].is_id("static") || before == EDG_TOK_COLON_COLON;
+         toks[k - 1].is_id("static") || toks[k - 1].is_id("extern") || before == EDG_TOK_STRING /* extern "C" */ ||
+         before == EDG_TOK_COLON_COLON;
 }
 
 std::vector<Scope> token_scopes(const std::vector<Tok> &toks) {
@@ -1142,6 +1186,70 @@ void check_macro_usage(const SourceBuffer &buf,
   }
 }
 
+/* clang-tidy takes the `#define`s between blank lines as one group, and leaves
+   a group that runs straight into an #include or a conditional. */
+void check_macro_to_enum(const SourceBuffer &buf,
+                         const std::vector<RawDefine> &defines,
+                         std::vector<Diagnostic> &out) {
+  /* What each line starts: blank, comment, or the directive's name. */
+  std::vector<std::string> lines(1);
+  std::unordered_set<std::string> undefined;
+  for (size_t pos = 0; pos <= buf.text.size();) {
+    size_t end = buf.text.find('\n', pos);
+    if (end == std::string::npos) end = buf.text.size();
+    const std::string l = buf.text.substr(pos, end - pos);
+    pos = end + 1;
+    size_t i = l.find_first_not_of(" \t\r");
+    if (i == std::string::npos) {
+      lines.push_back("");
+    } else if (pos - l.size() > 2 && buf.text[pos - l.size() - 3] == '\\') {
+      lines.push_back("//"); /* a continued line */
+    } else if (l.compare(i, 2, "//") == 0 || l.compare(i, 2, "/*") == 0) {
+      lines.push_back("//");
+    } else if (l[i] != '#') {
+      lines.push_back("code");
+    } else {
+      i = l.find_first_not_of(" \t", i + 1);
+      size_t j = i;
+      while (j < l.size() && std::isalpha((unsigned char)l[j])) ++j;
+      lines.push_back(i == std::string::npos ? "#" : l.substr(i, j - i));
+      if (lines.back() == "undef") {
+        std::istringstream rest(l.substr(j));
+        std::string name;
+        rest >> name;
+        undefined.insert(name);
+      }
+    }
+  }
+  auto blank_between = [&](uint32_t a, uint32_t b) {
+    for (uint32_t l = a + 1; l < b && l < lines.size(); ++l) {
+      if (lines[l].empty() || lines[l] == "include" || lines[l].compare(0, 2, "if") == 0 || lines[l] == "endif" || lines[l] == "code") return true;
+    }
+    return false;
+  };
+  for (size_t i = 0; i < defines.size();) {
+    size_t end = i + 1;
+    while (end < defines.size() && !blank_between(defines[end - 1].line, defines[end].line)) ++end;
+    size_t next = defines[end - 1].line + 1;
+    while (next < lines.size() && lines[next] == "//") ++next;
+    const std::string after = next < lines.size() ? lines[next] : std::string();
+    if (after != "include" && after != "if" && after != "ifdef" && after != "ifndef") {
+      bool first = true;
+      for (size_t k = i; k < end; ++k) {
+        const RawDefine &rd = defines[k];
+        if (!rd.enumerable || undefined.count(rd.name)) continue;
+        if (first) {
+          out.push_back({buf.path, rd.line, 1, "modernize-macro-to-enum", "replace macro with enum", {}, false});
+          first = false;
+        }
+        out.push_back({buf.path, rd.line, rd.col, "modernize-macro-to-enum",
+                       "macro '" + rd.name + "' defines an integral constant; prefer an enum instead", {}, false});
+      }
+    }
+    i = end;
+  }
+}
+
 void check_extra_token_rules(const SourceBuffer &buf,
                              const std::vector<Tok> &toks,
                              bool is_cpp,
@@ -1470,7 +1578,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_str_concat = is_cpp && filter.is_enabled("performance-inefficient-string-concatenation");
   const bool do_const_cast = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-const-cast");
   const bool do_reinterp = is_cpp && filter.is_enabled("cppcoreguidelines-pro-type-reinterpret-cast");
-  const bool do_vararg = filter.is_enabled("cppcoreguidelines-pro-type-vararg");
   const bool do_no_malloc = is_cpp && filter.is_enabled("cppcoreguidelines-no-malloc");
 
   const size_t n = toks.size();
@@ -1531,14 +1638,6 @@ void check_wave2_token_rules(const SourceBuffer &buf,
     if (do_reinterp && t.is_id("reinterpret_cast")) {
       out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-reinterpret-cast",
                      "do not use reinterpret_cast", {}, false});
-    }
-
-    /* 3. cppcoreguidelines-pro-type-vararg: C-style `...` parameter (not parameter pack `T...` or `catch (...)`) */
-    if (do_vararg && t.kind == EDG_TOK_ELLIPSIS && i > 0 && toks[i - 1].kind == EDG_TOK_COMMA &&
-        i + 1 < n && toks[i + 1].kind == EDG_TOK_RPAREN) {
-      out.push_back({buf.path, t.line, t.col, "cppcoreguidelines-pro-type-vararg",
-                     "do not define a C-style variadic function; consider using a function parameter pack or currying instead",
-                     {}, false});
     }
 
     /* 4. cppcoreguidelines-no-malloc */
@@ -2477,40 +2576,7 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
   }
 
-  /* modernize-macro-to-enum: 2+ consecutive `#define NAME <int>` macros */
-  if (do_macro_enum && defines.size() >= 2) {
-    size_t run = 0;
-    uint32_t prev_line = 0;
-    size_t run_start = 0;
-    for (size_t i = 0; i < defines.size(); ++i) {
-      if (defines[i].is_int_const) {
-        if (run > 0 && defines[i].line <= prev_line + 1) {
-          ++run;
-        } else {
-          if (run >= 2) {
-            out.push_back({buf.path, defines[run_start].line, defines[run_start].col,
-                           "modernize-macro-to-enum",
-                           "replace macro with enum", {}, false});
-          }
-          run = 1;
-          run_start = i;
-        }
-        prev_line = defines[i].line;
-      } else {
-        if (run >= 2) {
-          out.push_back({buf.path, defines[run_start].line, defines[run_start].col,
-                         "modernize-macro-to-enum",
-                         "replace macro with enum", {}, false});
-        }
-        run = 0;
-      }
-    }
-    if (run >= 2) {
-      out.push_back({buf.path, defines[run_start].line, defines[run_start].col,
-                     "modernize-macro-to-enum",
-                     "replace macro with enum", {}, false});
-    }
-  }
+  if (do_macro_enum) check_macro_to_enum(buf, defines, out);
 
   /* Line-based checks: google-readability-todo and readability-redundant-preprocessor */
   if (do_todo || do_red_pp) {
@@ -4306,7 +4372,7 @@ static bool builtin_type_word(const std::string &w) {
       "void", "bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed",
       "wchar_t", "char8_t", "char16_t", "char32_t", "size_t", "ssize_t", "ptrdiff_t", "intptr_t",
       "uintptr_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
-      "uint64_t"};
+      "uint64_t", "__int128", "__float128", "_Float16", "_Float128", "__int64"};
   return kWords.count(w) > 0;
 }
 
@@ -4340,6 +4406,23 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
 
   /* Names that are types here: enums, aliases, classes; and template parameters. */
   std::unordered_set<std::string> types, type_params, constructed;
+  for (size_t i = 0; i < n; ++i) { /* `typedef ... X;`, `typedef R (*X)(A);` */
+    if (!is(i, "typedef")) continue;
+    int depth = 0;
+    size_t name = npos;
+    for (size_t j = i + 1; j < n; ++j) {
+      const int k = kind(j);
+      if (k == EDG_TOK_LPAREN && is(j + 1, "*") && ident(j + 2) && depth == 0) {
+        name = j + 2;
+        break;
+      }
+      if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACE || k == EDG_TOK_LBRACKET) ++depth;
+      else if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACE || k == EDG_TOK_RBRACKET) --depth;
+      else if (depth == 0 && k == EDG_TOK_SEMI) break;
+      else if (depth == 0 && k == EDG_TOK_IDENTIFIER) name = j;
+    }
+    if (name != npos && ident(name)) types.insert(toks[name].text);
+  }
   for (size_t i = 1; i < n; ++i) {
     if (!ident(i)) continue;
     if (types.count(toks[i].text) && is(i + 1, "(") &&
@@ -6028,7 +6111,8 @@ void run_tier1_checks(const SourceBuffer &buf,
       const bool upper = rd.name.size() > 1 && rd.name[0] == '_' && rd.name[1] >= 'A' && rd.name[1] <= 'Z';
       /* A definition of a feature-test macro such as _GNU_SOURCE is meant. */
       const bool feature = rd.name.size() > 7 && rd.name.compare(rd.name.size() - 7, 7, "_SOURCE") == 0;
-      if (!feature && is_reserved_spelling(rd.name) && (upper || rd.name.find("__") != std::string::npos)) {
+      /* Keywords too: defining one is what the rule is about. */
+      if (!feature && (upper || rd.name.find("__") != std::string::npos)) {
         out_diags.push_back({buf.path, rd.line, rd.col, "bugprone-reserved-identifier",
                              "declaration uses identifier '" + rd.name + "', which is a reserved identifier",
                              {}, false});
