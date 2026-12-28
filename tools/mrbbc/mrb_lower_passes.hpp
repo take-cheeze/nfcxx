@@ -4879,14 +4879,27 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     }
     return out;
   };
-  for (const std::string &cls : classes) {
-    if (modules.count(cls) != 0) continue;
+  // Build each class's layout after its superclass so every subclass preserves its superclass's slot indices as a prefix.
+  std::set<std::string> layout_done, layout_visiting;
+  std::function<void(const std::string &)> build_layout = [&](const std::string &cls) {
+    if (modules.count(cls) != 0 || !layout_done.insert(cls).second) return;
+    if (!layout_visiting.insert(cls).second) return;
+    const auto sup = super_of.find(cls);
+    if (sup != super_of.end() && classes.count(sup->second) != 0 && layout_visiting.count(sup->second) == 0) {
+      build_layout(sup->second);
+    }
     const std::vector<std::string> mro = chain(cls, 0);
     std::vector<std::string> order;
     std::set<std::string> seen;
     auto add = [&](const std::string &name) {
       if (seen.insert(name).second) order.push_back(name);
     };
+    if (sup != super_of.end()) {
+      const auto sl = g_ivar_layout.find(sup->second);
+      if (sl != g_ivar_layout.end()) {
+        for (const std::string &n : sl->second) add(n);
+      }
+    }
     // the method of name found from position `from` of the chain on, and its position
     auto find = [&](const std::string &name, std::size_t from, std::size_t &at) -> const mrb::Irep * {
       for (at = from; at < mro.size(); ++at) {
@@ -4934,7 +4947,9 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     }
     if (order.size() > 255) order.resize(255);  // (IVL_MAX: the rest go to each object's list)
     if (!order.empty()) g_ivar_layout[cls] = order;
-  }
+    layout_visiting.erase(cls);
+  };
+  for (const std::string &cls : classes) build_layout(cls);
   // IVAR_DIRECT: the families, a preorder of the classes with layouts under their nearest such ancestor
   std::map<std::string, std::vector<std::string>> below;
   std::vector<std::string> roots;
@@ -5041,6 +5056,50 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
   }
   g_module_slot_memo[{mod, raw}] = result;
   return result;
+}
+
+// IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
+// (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
+// all runtime layout checks.
+long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+  if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
+  if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
+  if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
+  if (c.kind == Kind::Method) {
+    if (sh.instance_defs.count(&irep) == 0) return -1;
+  } else if (c.kind == Kind::Block) {
+    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
+    const auto f = sh.frame_owner.find(&irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else {
+    return -1;
+  }
+  const auto self_cls = g_ivar_self.find(&irep);
+  if (self_cls == g_ivar_self.end()) return -1;
+  const std::string &cls = self_cls->second;
+  const auto ch = g_class_chain.find(cls);
+  if (ch == g_class_chain.end()) return -1;
+  // Every ancestor must be a plain program class (no core C-tag super like Array/String/Exception, no native owner).
+  // Reopened classes are safe: mrbbc_ivl_static installs the full merged layout on the first OP_CLASS.
+  for (const std::string &anc : ch->second) {
+    if (anc == "Object" || anc == "BasicObject") continue;
+    if (kCoreSuper.count(anc) != 0 || anc == "Kernel") return -1;
+    if (sh.native_owners.count(last_name_segment(anc)) != 0) return -1;
+  }
+  const long slot = ivar_family_slot(cls, raw);
+  if (slot < 0) return -1;
+  // Verify every subclass in g_class_chain also has a static layout with `raw` at `slot`.
+  for (const auto &[sub, sub_chain] : g_class_chain) {
+    if (sub == cls) continue;
+    if (std::find(sub_chain.begin(), sub_chain.end(), cls) == sub_chain.end()) continue;
+    if (sh.native_owners.count(last_name_segment(sub)) != 0) return -1;
+    const auto lay = g_ivar_layout.find(sub);
+    if (lay == g_ivar_layout.end() || static_cast<std::size_t>(slot) >= lay->second.size() ||
+        lay->second[static_cast<std::size_t>(slot)] != raw)
+      return -1;
+  }
+  return slot;
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered

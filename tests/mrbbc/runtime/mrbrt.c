@@ -9909,6 +9909,21 @@ void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j) {
   if (v == NULL || iv_unset(v) || HDR(obj_of(self))->frozen) mrbbc_setiv_i(self, name, val);
   else rc_set_item(v, *val);
 }
+/* IVAR_FLAT: self is statically proven to be an MObj whose ROM layout has this ivar at slot j. */
+void mrbbc_getiv_f(MV *dst, const MV *self, int j) {
+  MV *v = &obj_of(self)->slot[j].val;
+  rc_fput(dst, iv_unset(v) ? nil_value() : *ivar_val(v));
+}
+void mrbbc_setiv_f(const MV *self, const MV *val, int j) {
+  MObj *o = obj_of(self);
+  MV *v = &o->slot[j].val;
+  if (iv_unset(v) || HDR(o)->frozen) {
+    if (o->cls->ivl_rom) mrbbc_setiv_i(self, ivl_key(o->cls, j), val);
+    else ivar_set(self, NULL, ivl_sym(o->cls, j), val);
+  } else {
+    rc_set_item(v, *val);
+  }
+}
 
 
 /* A block value (MRBBC_BLK) points to the Clo that mrbbc_block makes, a collected object (the clo argument, the slot the
