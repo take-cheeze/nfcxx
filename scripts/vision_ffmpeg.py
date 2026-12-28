@@ -848,6 +848,8 @@ def _view(op, get):
             count = _rounded(n * a, b, args[3]) if n else 0
             return get(n - 1) if i < count else (None, count)
         return fps
+    if name == "setpts":
+        return get
     if name == "select":
         head, period = int(args[0]), int(args[1])
         prefix, rest = ([int(v) for v in a.split(".") if v] for a in args[2:])
@@ -920,7 +922,7 @@ def keeps(ops, i):
         elif name == "fps":
             a, b = int(args[0]), int(args[1])
             i = max(0, _fps_source(a, b, args[2], i) - b // a - 2)  # the last frame may be taken again
-        elif name != "select":  # they go back: all are kept
+        elif name not in ("select", "setpts"):  # they go back: all are kept
             return 0
     return i  # a frame that select keeps does not come before its number there
 

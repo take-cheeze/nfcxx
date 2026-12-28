@@ -53,6 +53,10 @@ COMMANDS = [
     "-i hd.mp4 -vf fps=10 -c:v ffv1 -an OUT.mkv", "-i hd.mp4 -vf fps=60,hflip -c:v libx264 OUT.mp4", "-i sd.mkv -vf fps=30000/1001 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=7:round=up -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf fps=fps=12.5:round=down,tmix -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=40:eof_action=pass -c:v ffv1 OUT.mkv", "-i sd.mkv -vf fps=film,fade=out:3:9 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf deflicker -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf deflicker=s=8:m=qm -c:v libx264 OUT.mp4",
+    "-i sd.mkv -vf trim=start_frame=5:end_frame=20,setpts=PTS-STARTPTS -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf trim=start_frame=7,setpts=PTS-STARTPTS,hflip -c:v ffv1 -an OUT.mkv",
+    "-i sd.mkv -vf select=not(mod(n\\,3)),setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf select=gt(n\\,4),setpts=N/FRAME_RATE/TB -c:v libx264 -an OUT.mp4",
+    "-i sd.mkv -vf trim=start_frame=4,setpts=PTS -c:v ffv1 OUT.mkv", "-i sd.mkv -vf trim=start_frame=4,setpts=PTS-STARTPTS,trim=start_frame=2 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -vf select=lt(n\\,9),setpts=N/FRAME_RATE/TB,fade=in:0:5 -c:v ffv1 OUT.mkv",
 ]
 REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
 

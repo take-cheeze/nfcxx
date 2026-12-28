@@ -364,6 +364,35 @@ def _telecine(f, o):
 
 # --- other numbers of frames
 
+def _setpts(f, o):
+    """The times are those that the frames are at already (PTS), or those from 0 on again: after trim (PTS-STARTPTS), or after
+    frames were taken out (N/FRAME_RATE/TB)."""
+    text = re.sub(r"\s", "", o.get("expr", "PTS"))
+    if text == "PTS":
+        return f
+    if text == "PTS-STARTPTS":
+        how = "start"
+    elif text in ("N/FRAME_RATE/TB", "N/(FRAME_RATE*TB)"):
+        how = "count"
+    else:
+        raise ValueError(f"the expression {text}: only PTS, PTS-STARTPTS, N/FRAME_RATE/TB")
+    if how == "start" and any(v.startswith("select:") for v in f.view):
+        raise ValueError("behind select: PTS-STARTPTS leaves the gaps")
+    if how == "count":
+        if not f.timing:
+            raise ValueError("the times of the frames are not known here")
+        step, per_second = f.timing
+        rate, base = per_second / step, 1 / per_second
+        rate, base = rate.numerator / rate.denominator, base.numerator / base.denominator
+        # ffmpeg computes it in double and cuts it off. The encoder rounds the time to a whole number of frames again, so it is
+        # the frame's own if less than half a frame is missing; where a frame has one tick, nothing may be. For over an hour
+        times = (int(n / (rate * base) if "/(" in text else n / rate / base) for n in range(1 << 17))
+        if any(2 * abs(t - n * step) >= step for n, t in enumerate(times)):
+            raise ValueError("cut off, this is not the time of every frame at this rate")
+    f.reorder("setpts", how)
+    return f
+
+
 _RATES = {"ntsc": fractions.Fraction(30000, 1001), "pal": fractions.Fraction(25), "film": fractions.Fraction(24), "ntsc_film": fractions.Fraction(24000, 1001)}
 _ROUND = {"zero": "down", "0": "down", "down": "down", "2": "down", "inf": "up", "1": "up", "up": "up", "3": "up", "near": "near", "5": "near"}  # of numbers from 0 on
 
@@ -618,6 +647,7 @@ FILTERS = {
     "interlace": (("gray", *P4), ["scan", "lowpass"], one(_interlace)),
     "telecine": (ALL, ["first_field", "pattern"], one(_telecine)),
     "framestep": (ALL, ["step"], one(_framestep)),
+    "setpts": (ALL, ["expr"], one(_setpts)),
     "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
     "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
