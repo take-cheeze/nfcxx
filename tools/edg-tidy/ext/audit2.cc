@@ -654,7 +654,10 @@ bool used_as_bool(const Toks &t, size_t from, size_t to) {
     return true;
   }
   if (before && joins(*before)) return after.kind == EDG_TOK_RPAREN || after.kind == EDG_TOK_SEMI || joins(after);
-  return joins(after) || after.kind == EDG_TOK_QUESTION;
+  /* the whole operand: `j < v.size() &&` compares, it does not test */
+  const bool starts = before && (before->kind == EDG_TOK_LPAREN || before->kind == EDG_TOK_ASSIGN ||
+                                 before->kind == EDG_TOK_SEMI || before->kind == EDG_TOK_LBRACE || before->is_id("return"));
+  return starts && (joins(after) || after.kind == EDG_TOK_QUESTION);
 }
 
 bool is_null(const Tok &t) { return t.is_id("nullptr") || t.is_id("NULL") || (t.kind == EDG_TOK_NUMBER && t.text == "0"); }
@@ -1193,7 +1196,11 @@ void more_bool_literals(const TokenPass &pass, const Decls &decls) {
     if (b.kind == EDG_TOK_QUESTION || b.kind == EDG_TOK_COLON) {
       size_t p = start;
       while (p > 1 && t[p].kind != EDG_TOK_ASSIGN && t[p].kind != EDG_TOK_SEMI && t[p].kind != EDG_TOK_LBRACE) --p;
-      if (t[p].kind == EDG_TOK_ASSIGN && boolean(t[p - 1].text)) report(at);
+      int depth = 0;
+      for (size_t k = p; k < at; ++k) {
+        depth += t[k].kind == EDG_TOK_LPAREN ? 1 : t[k].kind == EDG_TOK_RPAREN ? -1 : 0;
+      }
+      if (depth == 0 && ends(at + 1) && t[p].kind == EDG_TOK_ASSIGN && boolean(t[p - 1].text)) report(at);
     }
   }
 }
@@ -1469,7 +1476,9 @@ bool audit2_post(const SourceBuffer &buf, size_t at, const char *, Diagnostic &d
     }
     if (p > line) move_to(after_spaces(p));
   } else if (d.check == "performance-no-automatic-move" && text.compare(at, 6, "return") == 0) {
-    move_to(after_spaces(at + 6 < text.size() ? at + 6 : at));
+    size_t p = at + 6;
+    while (p < text.size() && text[p] == ' ') ++p;
+    move_to(p);
   } else if (d.check == "misc-unconventional-assign-operator" || d.check == "readability-const-return-type") {
     /* where the declaration starts */
     size_t p = text.find_last_of(";{}:\n", at);

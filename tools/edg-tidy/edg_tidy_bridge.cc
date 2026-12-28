@@ -2765,6 +2765,20 @@ static a_boolean tidy_is_class(a_type_ptr t) {
   return t != NULL && (t->kind == tk_class || t->kind == tk_struct);
 }
 
+/* modernize-pass-by-value: the one use of `p` copies it into a member or a base. */
+static void tidy_check_copied_parameter(a_variable_ptr p, a_type_ptr base, a_scope_ptr fscope) {
+  for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+    a_dynamic_init_ptr d = ci->initializer;
+    if (ci->compiler_generated || d == NULL || d->kind != dik_constructor) continue;
+    an_expr_node_ptr a = d->variant.constructor.args;
+    a_routine_ptr used = d->variant.constructor.ptr;
+    if (a == NULL || used == NULL || tidy_variable_of(a) != p) continue;
+    if (skip_typerefs((a_type_ptr)parent_class_of(used)) == base && (a->next == NULL || a->next->compiler_generated)) {
+      tidy_report(&p->source_corresp.decl_position, "modernize-pass-by-value", "pass by value and use std::move");
+    }
+  }
+}
+
 /* performance-unnecessary-value-param and modernize-pass-by-value. */
 static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fscope,
                                     const TidyMutation &m) {
@@ -2776,6 +2790,10 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
     char msg[512];
     const auto uses = m.uses.find(p);
     if (tidy_is_class(t)) {
+      if (rout->special_kind == sfk_constructor && owner != NULL && t != skip_typerefs(owner) && uses != m.uses.end() &&
+          uses->second == 1 && !is_trivially_copyable_type(t) && tidy_class_has_move_ctor(t)) {
+        tidy_check_copied_parameter(p, t, fscope);
+      }
       if (is_trivially_copyable_type(t) || m.mutated.count(p) || rout->is_virtual) continue;
       /* A type that can only be moved has to be passed by value. */
       a_boolean copyable = TRUE;
@@ -2804,28 +2822,17 @@ static void tidy_check_value_params(a_routine_ptr rout, a_type_ptr owner, a_scop
       tidy_report(&p->source_corresp.decl_position, "performance-unnecessary-value-param", msg, name);
       continue;
     }
-    const bool by_value = tidy_is_class(t);
-    if (rout->special_kind != sfk_constructor || owner == NULL || uses == m.uses.end() || uses->second != 1 ||
-        (!by_value && (t->kind != tk_pointer || !t->variant.pointer.is_reference ||
-                       t->variant.pointer.is_rvalue_reference))) {
+    if (rout->special_kind != sfk_constructor || owner == NULL || t->kind != tk_pointer ||
+        !t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
+        uses == m.uses.end() || uses->second != 1) {
       continue;
     }
-    a_type_ptr ref = by_value ? p->type : t->variant.pointer.type, base = skip_typerefs(ref);
-    if ((!by_value && (f_get_type_qualifiers(ref, TRUE) & TQ_CONST) == 0) || !tidy_is_class(base) ||
+    a_type_ptr ref = t->variant.pointer.type, base = skip_typerefs(ref);
+    if ((f_get_type_qualifiers(ref, TRUE) & TQ_CONST) == 0 || !tidy_is_class(base) ||
         base == skip_typerefs(owner) || is_trivially_copyable_type(base) || !tidy_class_has_move_ctor(base)) {
       continue;
     }
-    /* The one use copies it into a member or a base. */
-    for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
-      a_dynamic_init_ptr d = ci->initializer;
-      if (ci->compiler_generated || d == NULL || d->kind != dik_constructor) continue;
-      an_expr_node_ptr a = d->variant.constructor.args;
-      a_routine_ptr used = d->variant.constructor.ptr;
-      if (a == NULL || used == NULL || tidy_variable_of(a) != p) continue;
-      if (skip_typerefs((a_type_ptr)parent_class_of(used)) == base && (a->next == NULL || a->next->compiler_generated)) {
-        tidy_report(&p->source_corresp.decl_position, "modernize-pass-by-value", "pass by value and use std::move");
-      }
-    }
+    tidy_check_copied_parameter(p, base, fscope);
   }
 }
 
@@ -3059,6 +3066,38 @@ static void tidy_check_nodiscard(a_routine_ptr rout, a_type_ptr owner) {
   tidy_report(&rout->source_corresp.decl_position, "modernize-use-nodiscard", msg, name);
 }
 
+static bool tidy_parts_may_throw(a_type_ptr t, int depth);
+
+/* Whether destroying a `t` may throw. */
+static bool tidy_destructor_may_throw(a_type_ptr t, int depth) {
+  t = skip_typerefs(t);
+  while (t != NULL && t->kind == tk_array) t = skip_typerefs(t->variant.array.element_type);
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct) || depth > 8) return false;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)e->entity.ptr;
+    if (r == NULL || r->special_kind != sfk_destructor) continue;
+    a_type_ptr f = skip_typerefs(r->type);
+    an_exception_specification_ptr spec = f->variant.routine.extra_info->exception_specification;
+    if (spec != NULL && !spec->compiler_generated) return spec->throw_any;
+  }
+  return tidy_parts_may_throw(t, depth + 1);
+}
+
+static bool tidy_parts_may_throw(a_type_ptr t, int depth) {
+  t = skip_typerefs(t);
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct)) return false;
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    if (tidy_destructor_may_throw(f->type, depth)) return true;
+  }
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  for (a_base_class_ptr b = supp ? supp->base_classes : NULL; b != NULL; b = b->next) {
+    if (b->direct && tidy_destructor_may_throw(b->type, depth)) return true;
+  }
+  return false;
+}
+
 static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   for (const SemExtension &e : sem_extensions()) {
     if (e.routine != NULL && rout != NULL) e.routine(rout, owner);
@@ -3216,11 +3255,11 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
     }
   }
 
-  /* performance-noexcept-destructor */
-  if (rout->special_kind == sfk_destructor && !rout->is_deleted && extra != NULL &&
-      extra->exception_specification != NULL &&
-      extra->exception_specification->throw_any &&
-      extra->exception_specification->compiler_generated) {
+  /* performance-noexcept-destructor: nothing written, and a base or member
+     destructor may throw. An explicit noexcept(false) is meant. */
+  if (rout->special_kind == sfk_destructor && !rout->is_deleted && owner != NULL && extra != NULL &&
+      (extra->exception_specification == NULL || extra->exception_specification->compiler_generated) &&
+      tidy_parts_may_throw(owner, 0)) {
     push_sem_diag(EDG_SEM_NOEXCEPT_DTOR, "performance-noexcept-destructor",
                   (uint32_t)line, col,
                   "destructors should be marked noexcept", rname);
@@ -3257,15 +3296,15 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
     a_param_type_ptr fp = extra != NULL ? extra->param_type_list : NULL;
     a_type_ptr pt = fp != NULL ? skip_typerefs(fp->type) : NULL;
     if (pt != NULL) {
-      const bool reference = pt->kind == tk_pointer && pt->variant.pointer.is_reference;
       const bool rvalue = pt->kind == tk_pointer && pt->variant.pointer.is_rvalue_reference;
+      const bool reference = !rvalue && pt->kind == tk_pointer && pt->variant.pointer.is_reference;
       a_type_ptr to = reference || rvalue ? pt->variant.pointer.type : fp->type;
       if (skip_typerefs(to) == skip_typerefs(owner) && (reference || rvalue)) {
         const bool is_const = (f_get_type_qualifiers(to, TRUE) & TQ_CONST) != 0;
         if (reference != is_const) say("operator=() should take '" + name + " const&', '" + name + "&&' or '" + name + "'");
       }
     }
-    if ((extra->this_qualifiers & TQ_CONST) != 0) say("operator=() should not be marked 'const'");
+    if (((extra->this_qualifiers | extra->qualifiers) & TQ_CONST) != 0) say("operator=() should not be marked 'const'");
     if (rout->is_virtual) say("operator=() should not be marked 'virtual'");
   }
 

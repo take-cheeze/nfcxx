@@ -1049,6 +1049,12 @@ void check_redundant_expression(const SourceBuffer &buf,
                 a.kind == EDG_TOK_ASSIGN_OP || a.is_id("new");
     }
     /* `0 - 0`-like constants of one token are still reported; calls repeat their effect to clang too */
+    /* `std::vector<std::vector<int>>` is not a comparison, nor are two constructions of a template equal for it */
+    for (size_t t = lhs_start; same && t < i; ++t) {
+      if (toks[t].kind == EDG_TOK_LT) same = false;
+      if (k == EDG_TOK_LT && toks[t].kind == EDG_TOK_COLON_COLON) same = false;
+    }
+    if (k == EDG_TOK_LT && rhs_end + 1 < n && toks[rhs_end + 1].kind == EDG_TOK_LT) same = false;
     if (!same || effect) continue;
     out.push_back({buf.path, toks[i].line, toks[i].col, "misc-redundant-expression",
                    ternary ? "'true' and 'false' expressions are equivalent" : "both sides of operator are equivalent",
