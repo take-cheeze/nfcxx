@@ -65,6 +65,15 @@ else
   if [ "$n" = 11 ]; then ok "a test asked again after a write is another test (11 functions)"; else bad "paths_again_bad.cpp: $n of 11"; cat "$tmp/err"; fi
 fi
 
+# A container moved into a std::optional has it as the new owner of its elements.
+if $nfcxx -fborrowck "$cases/moved_optional_ok.cpp" -o "$tmp/opt" 2>"$tmp/err" && "$tmp/opt"; then ok "elements moved into a living optional"
+else bad "moved_optional_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/moved_optional_bad.cpp" -o "$tmp/opt.o" 2>"$tmp/err"; then bad "moved_optional_bad.cpp was built"
+else
+  n=$(grep -cE '^_Z[^:]*: (use-after[a-z-]*|inactive-loan):' "$tmp/err" || true)
+  if [ "$n" = 2 ]; then ok "a pointer into an optional that ended (2 functions)"; else bad "moved_optional_bad.cpp: $n of 2"; cat "$tmp/err"; fi
+fi
+
 # The CI gate (scripts/pathb-borrowck-gate.sh) counts what became of each function: a clean file passes, and an error fails it.
 if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/ok.cpp" > "$tmp/err" 2>&1 && grep -q '^PASS .*checked ([1-9][0-9]* functions, 0 refused' "$tmp/err"
 then ok "the CI gate passes a clean file"; else bad "the CI gate on ok.cpp"; cat "$tmp/err"; fi

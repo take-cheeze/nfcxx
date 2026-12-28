@@ -4628,8 +4628,10 @@ References to the storage are good for the new object. Pointers to what the old 
 their kin move the elements' memory, so a pointer to an element goes with it: it is of a loan of the new owner from there on, and an error when
 that dies or grows. Where the container is moved inside a callee (`take()`, `push_back(std::move(v))`, a class with a vector member),
 found over the bodies in the module, the new owner is not known, and only `HeapWalk` may still find an error. That loses real errors that
-were found before, when every such pointer counted as dead: a vector moved into an `optional` that dies first, or into an element of
-a `vector<vector<int>>` that grows. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
+were found before, when every such pointer counted as dead: a vector moved into an element of a `vector<vector<int>>` that is
+cleared or ends. A `std::optional` of a container is the one exception (`TakesBuffer.holder?`): it holds the one object its
+constructor, `emplace` or assignment was given, so it is the new owner (`tests/borrowck/cases/moved_optional_bad.cpp`,
+`moved_optional_ok.cpp`). A `clear()` or `reset()` of a new owner is not yet found to end the pointers, after any move. `std::string` is left out, as the characters of a short string are in the string itself, and so are `std::pmr` containers.
 
 ### What a vector's elements point to
 

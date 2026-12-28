@@ -2273,6 +2273,13 @@ module TakesBuffer
   CONTAINERS = /\A_ZNSt(6vector|5deque|4list|3map|3set|8multimap|8multiset|13unordered_map|13unordered_set)I/.freeze
   NONE = {}.freeze
   MAX_REACHED = 3000
+  # A std::optional of a container holds the one object it was given by its constructor, emplace or assignment, so it is the new
+  # owner of what that took. (A container of containers moves its elements about, which their own elements do not feel.)
+  HOLDERS = /\A_ZNSt8optionalI(St6vector|St5deque|NSt7__cxx114list|St3map|St3set|St8multimap|St8multiset|St13unordered_)\w*?E(C[12]I|7emplaceI|aSI)/.freeze
+
+  def self.holder?(name)
+    name.match?(HOLDERS)
+  end
 
   def self.build(forms)
     @bodies = {}
@@ -3030,7 +3037,7 @@ class LocalLifetime
         end
       end
       if bh(x) == 'call' && x.length == 5 && @infer_loan_ends && @layouts.lenient_init && !@layouts.rust && x[2].is_a?(IRSym) && x[2].sig == '&' &&
-         (kind = TakesBuffer.kind(x[2].name))
+         ((kind = TakesBuffer.kind(x[2].name)) || TakesBuffer.holder?(x[2].name))
         # What had pointers into the source's elements has them into the new owner's: a loan of that, for take_buffers.
         [0, 1].each do |i|
           next if i == 1 && kind != 'swap'
@@ -9100,7 +9107,8 @@ class LocalLifetime
       end
       next if ids.empty?
       to = kind == 'swap' ? 1 - i : 0
-      id = kind && (@moved_to[x.object_id] || {})[to]
+      holds = !kind && i == 1 && TakesBuffer.holder?(name)
+      id = (kind || holds) && (@moved_to[x.object_id] || {})[to]
       id = nil unless id && args[to] && args[to].length == 1 && args[to][0][0] == @loans[id][0] && args[to][0][1] == @loans[id][3]
       gone = lambda { |p| ids[owned_loan(base_origin(p))] }
       buckets_holding(ids.keys.map { |l| 'loan:' + l }).each do |bucket|
