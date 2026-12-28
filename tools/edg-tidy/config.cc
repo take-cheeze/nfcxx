@@ -467,7 +467,7 @@ static bool renames(const std::string &name) {
       "misc-explicit-constructor", "cppcoreguidelines-explicit-constructor",
       "modernize-avoid-c-style-cast", "bugprone-assignment-in-selection-statement",
       "performance-prefer-single-char-overloads", "cert-err58-cpp", "cert-oop58-cpp",
-      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment"};
+      "hicpp-invalid-access-moved", "fuchsia-multiple-inheritance", "llvm-namespace-comment", "llvm-qualified-auto"};
   for (const char *n : kNames) {
     if (name == n) return true;
   }
