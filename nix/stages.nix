@@ -74,7 +74,12 @@ let
         test -x build/nfcnix
       '';
     in
-    attrs // { nativeBuildInputs = attrs.nativeBuildInputs ++ [ unzip ]; buildInputs = [ xz ]; }
+    attrs // {
+      nativeBuildInputs = attrs.nativeBuildInputs ++ [ unzip ];
+      buildInputs = [ xz ];
+      # AWS-LC builds with -Werror, and a newer gcc with nixpkgs' _FORTIFY_SOURCE warns about its memcpy calls
+      env.NIX_CFLAGS_COMPILE = "-Wno-error=stringop-overflow";
+    }
   );
   # a front end: SCRIPT builds it from 3rd/edg, of which its tables stay
   frontEnd = name: files: script: clean: stage name files ''
