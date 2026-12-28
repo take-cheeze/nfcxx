@@ -1495,7 +1495,7 @@ module UopGen
           t = s.expr.arg + [0] * (256 - s.expr.arg.size)
           body << "  static const uint8_t t[256] __attribute__((aligned(64))) = {#{t.join(",").gsub(/(.{100,}?),/, "\\1,\n    ")}};"
           body << "  image_table(d, p0 + #{cols[0][0]}, t, #{s.w});"
-        elsif loads.empty? && ats.empty? && coefs.none? { |k| k.axis == 3 } && s.type == "uint8_t"
+        elsif !s.pack && loads.empty? && ats.empty? && coefs.none? { |k| k.axis == 3 } && s.type == "uint8_t"
           body << "  (void)c; (void)y;"
           body << "  memset(d, #{s.expr.op == :const ? s.expr.arg : "f#{id}_0(#{coefs.each_index.map { |i| "k#{i}" }.join(", ")})"}, #{s.w});"
         else

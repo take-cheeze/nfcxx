@@ -297,6 +297,14 @@ BRANCHES += [(f, v + ",format=rgb24") for f in ("yuv420p", "gray") for v in ("wa
              if f != "gray" or v != "vectorscope=color"]
 
 
+# datascope: the numbers of the pixels, in every mode and pixel format, with the axes and part of a picture
+BRANCHES += [(f, "datascope=s=" + o) for f in ("gray", "gbrp", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "rgb24", "bgr24", "rgba", "bgra", "argb",
+                                             "abgr", "bgr0", "gbrap", "yuva420p", "yuva422p", "yuva444p")
+             for o in ("96x61", "101x72:mode=color:axis=1", "99x70:mode=color2:format=dec", "120x80:x=3:y=2:mode=color2:axis=1:opacity=.3",
+                       "64x48:components=10:format=dec:mode=color")]
+BRANCHES += [("yuv420p", "datascope=s=11x134:mode=color2"), ("rgba", "datascope=s=24x30:mode=color:axis=1"),
+             ("yuv444p", "datascope=s=640x360:x=50:y=60"), ("rgb24", "datascope=s=200x100:components=4:opacity=1")]
+
 # The blurs that go by a second picture of the frame, which swscale makes, and what is the mean around a logo
 BRANCHES += [(f, "smartblur" + o) for f in ("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p")
              for o in ("", "=2:.8", "=1.5:-.7", "=5:-1:0", "=.1:1", "=1:1:10", "=3:.5:-8", "=2:1:30:1:-1:-30", "=lr=4:ls=1:cr=.5:cs=.3:ct=3")]
@@ -516,7 +524,7 @@ def commands():
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
                  "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
-                 "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "datascope=s=5000x20", "datascope=s=12x8:axis=1", "datascope=s=0x20", "datascope=mode=3", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)",
                  "format=rgb24,colorkey", "alphaextract", "alphamerge", "split[a][b];[a][b]alphamerge", "format=bgra,format=yuva420p", "format=bgra,scale=20:20", "format=bgra,format=gbrap", "hqx=5",
                  "format=bgra,hqx=5", "delogo", "delogo=0:5:9:9", "delogo=9:9:44:9", "delogo=t:5:9:9", "setsar=2,delogo=9:9:9:9", "edgedetect=low=.5:high=.4", "stereo3d", "format=rgb24,stereo3d", "format=yuv444p,stereo3d=sbsl:abl",

@@ -135,6 +135,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | an element that is a second video | `morpho` |
 | a radius for each pixel from a second video | `varblur` |
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope` |
+| the pixels' values written out | `datascope` |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine` |
@@ -143,12 +144,14 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what goes from frame to frame | `lagfun` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 181 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 60%, on 17 of its pixel
+That is 182 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 60%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
-graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `front.py`
+graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `datascope` (every mode, both formats of numbers, the axes) is in `vision_filters_scope.py`: each number has a fixed
+place, so a byte of the picture is a table of the pixel's value; a picture above 4096 pixels across or down is refused,
+as are axes that do not fit, and one-row packed frames (which the C generator does not take at all). `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 `maskfun` and `normalize` need the sum, the least and the largest of a whole plane. The models get them from `Add`, `Min` and `Max` of the
@@ -186,7 +189,8 @@ odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before in a way that needs a loop over the pixels (`hqdn3d`), `estdif`, modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`), and `deblock`: where one
+what the filter made before in a way that needs a loop over the pixels (`hqdn3d`), `estdif`, modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
+the arithmetic, so they do not give what the C gives), and `deblock`: where one
 row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;

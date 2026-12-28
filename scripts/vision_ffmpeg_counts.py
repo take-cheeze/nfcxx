@@ -1,5 +1,7 @@
 """The options of the filters of scripts/vision_filters_counts.py. FILTERS is as in scripts/vision_ffmpeg_filters.py."""
-from vision_ffmpeg_filters import RGBS, _alike, _choice, _float, _int, _planes, one
+import numpy as np
+
+from vision_ffmpeg_filters import ALL, ALPHA, RGBA4, RGBS, _alike, _choice, _float, _int, _planes, one
 from vision_ffmpeg_text import switch
 
 PACKED_RGB = ("rgb24", "bgr24", "argb", "rgba", "abgr", "bgra")
@@ -132,7 +134,57 @@ def _histogram(f, o):
              fg=[v for c in fg for v in c], bg=[v for c in bg for v in c], mid=0 if rgb else 127)
 
 
+def _drawn_colour(f, rgba):
+    """ff_draw_color: the bytes of a colour for each plane. A yuv format without a marked range is limited."""
+    named = dict(zip("rgba", rgba))
+    if "r" in f.comps:
+        return [named.get(c, 0) for c in f.comps]
+    v = [c / 255. for c in rgba[:3]]
+    kr, kg, kb = .299, .587, .114
+    bscale, rscale = .5 / (kb - 1.0), .5 / (kr - 1.0)
+    matrix = (kr, kg, kb), (bscale * kr, bscale * kg, .5), (.5, rscale * kg, rscale * kb)
+    yuv = []
+    for i, m in enumerate(matrix):
+        y = v[0] * m[0] + v[1] * m[1] + v[2] * m[2]
+        y *= (224. if i else 219.) / 255.
+        y += (128. if i else 16.) / 255.
+        yuv.append(int(y * 255 + .5))
+    return [rgba[3] if c == "a" else yuv["yuv".index(c)] if c in "yuv" else yuv[0] for c in f.comps]
+
+
+def _datascope(f, o):
+    text = o.get("size", "hd720")
+    named = {"qcif": (176, 144), "cif": (352, 288), "vga": (640, 480), "svga": (800, 600), "xga": (1024, 768),
+             "hd480": (852, 480), "hd720": (1280, 720), "hd1080": (1920, 1080)}
+    if text in named:
+        w, h = named[text]
+    elif len(text.split("x")) == 2 and all(t.isdigit() and int(t) for t in text.split("x")):
+        w, h = (int(t) for t in text.split("x"))
+    else:
+        raise ValueError(f"datascope: the size {text}")
+    if w > 4096 or h > 4096:
+        raise ValueError("datascope: a picture above 4096 pixels across or down")
+    x, y = _int(o, "x", 0, 0, 2 ** 31 - 1), _int(o, "y", 0, 0, 2 ** 31 - 1)
+    mode = _choice(o, "mode", "mono", {"mono": 0, "0": 0, "color": 1, "1": 1, "color2": 2, "2": 2})
+    dec = _choice(o, "format", "hex", {"hex": 0, "0": 0, "dec": 1, "1": 1})
+    axis = int(switch(o.get("axis", "0")))
+    components = _int(o, "components", 15, 1, 15)
+    background = int(np.float32(_float(o, "opacity", .75, 0, 1)) * np.float32(255))
+    f.flush()
+    comps = "y" if f.fmt == "gray" else f.comps
+    sub = f.sub
+    colours = {name: _drawn_colour(f, rgba) for name, rgba in
+               (("black", (0, 0, 0, background)), ("white", (255,) * 4), ("yellow", (255, 255, 0, 255)), ("gray", (77, 77, 77, 255)))}
+    outs = [f._name() for _ in sub]
+    f._node("datascope", f.names, outs, w=w, h=h, x=min(x, f.w), y=min(y, f.h), mode=mode, axis=axis,
+            components=components, dec=dec, comps=comps, packed=int(f.fmt in RGBA4), shift_h=[s for _, s in sub], shift_w=[s for s, _ in sub], **colours)
+    f.names = outs
+    f._be(f.fmt, w, h)
+    f.square = True
+
+
 FILTERS = {
+    "datascope": ((*ALL, "yuv440p", *ALPHA, "bgr0"), ["size/s", "x", "y", "mode", "axis", "opacity", "format", "components"], one(_datascope)),
     "histeq": (PACKED_RGB, ["strength", "intensity", "antibanding"], one(_histeq)),
     "midequalizer": (SHOWN, ["planes"], _midequalizer),
     "waveform": (SHOWN, ["mode/m", "intensity/i", "mirror/r", "display/d", "components/c", "envelope/e", "filter/f", "graticule/g", "opacity/o",
