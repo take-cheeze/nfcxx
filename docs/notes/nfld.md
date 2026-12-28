@@ -204,7 +204,7 @@ is an error.
 
 `-z pack-relative-relocs` puts the relative relocations at even addresses in `.relr.dyn` (with the version
 `GLIBC_ABI_DT_RELR` needed of `libc.so`); a `libc.so` that does not define that version keeps them in `.rela.dyn`. The
-encoding is per output section, so it needs no second layout.
+encoding is per output section, so it needs no second layout. `--pack-dyn-relocs=relr` and `none` say the same.
 
 ## What it does not do
 

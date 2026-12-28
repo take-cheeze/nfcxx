@@ -411,6 +411,10 @@ gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
 says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
 says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,--pack-dyn-relocs=relr -o new relr.o
+says "--pack-dyn-relocs=relr" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -Wl,--pack-dyn-relocs=none -o new relr.o
+says "--pack-dyn-relocs=none" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 
 # --dependency-file: every file that was read, as GNU ld writes them
 echo 'int dep_a(void) { return 3; }' > dep_a.c; echo 'int dep_a(void); void _start(void) { dep_a(); }' > dep_m.c

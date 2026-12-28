@@ -814,6 +814,7 @@ module Nfld
       when "-gc-sections" then o.gc = true
       when "-no-gc-sections" then o.gc = false
       when "-print-gc-sections" then o.print_gc = true
+      when /\A-pack-dyn-relocs=(relr|none)\z/ then o.pack_relative = $1 == "relr" # (lld's and mold's -z pack-relative-relocs)
       when "-dependency-file" then o.dependency_file = value.(a)
       when /\A-dependency-file=(.*)/ then o.dependency_file = $1
       when "-Map" then o.map = value.(a)
