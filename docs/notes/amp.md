@@ -120,11 +120,12 @@ rewrites uses of an MSVC `__declspec(property)` member to its getter, for host c
 
 ## Math
 
-`fast_math` and `precise_math` give the same `float` results. `<amp_math.h>` has the rest of them and the `double` overloads
-of `precise_math`; in a kernel on a GPU, `exp`, `log`, `sin`, `cos`, `tan` and `pow` of a `double` are only as precise as
-`float`; `concurrency::direct3d` has HLSL's intrinsics. Vulkan has no `log1p`, `expm1` or
-`erf`, so those are computed from `log` and `exp`; `erf` and `erfc` are good to a few millionths. Missing: `lgamma`,
-`tgamma`, `erfinv`, `erfcinv`, `remquo` and `noise`.
+`fast_math` and `precise_math` give the same `float` results. `<amp_math.h>` has the rest of MSVC's scalar functions, with
+their `f` suffixes, and `concurrency::direct3d` has HLSL's intrinsics; `direct3d::noise` is a gradient noise whose values
+differ from Direct3D's. In `precise_math`, `double` `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `tan` and `pow` are
+accurate to `double` precision in kernels (1 to 3 ULP on lavapipe); the other transcendental functions work at `float`
+precision. Vulkan has no `log1p`, `expm1` or `erf`, so those are computed from `log` and `exp`; `erf` and `erfc` are good to
+a few millionths.
 
 ## Accelerators
 
