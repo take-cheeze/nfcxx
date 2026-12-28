@@ -375,6 +375,16 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       while (s < at && isspace((unsigned char)buf.text[s])) ++s;
       d.col -= static_cast<uint32_t>(at - s);
     }
+    /* clang-tidy leaves conversions that a macro wrote. */
+    if (d.check == "readability-implicit-bool-conversion") {
+      size_t end = at;
+      while (end < buf.text.size() && (isalnum((unsigned char)buf.text[end]) || buf.text[end] == '_')) ++end;
+      const std::string word = buf.text.substr(at, end - at);
+      if (word == "assert" ||
+          (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
+        continue;
+      }
+    }
     if (d.check == "readability-math-missing-parentheses") {
       size_t p = at;
       while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
@@ -519,7 +529,8 @@ bool any_semantic_check(const CheckFilter &filter) {
   for (const auto &ci : all_checks()) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
-  return false;
+  /* Token checks whose remaining cases need types. */
+  return filter.is_enabled("readability-implicit-bool-conversion");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,

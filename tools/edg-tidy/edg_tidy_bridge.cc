@@ -798,12 +798,19 @@ static std::string tidy_quoted_type(a_type_ptr t) {
 }
 
 static void tidy_check_dynamic_init(a_dynamic_init_ptr d);
+static void tidy_ctor_hooks(a_dynamic_init_ptr d);
+
+/* Where the initializer-list element being walked starts. */
+static const a_source_position *g_element_pos = NULL;
 
 /* The run-time parts of a braced initializer. */
 static void tidy_check_constant(a_constant_ptr c) {
   if (c == NULL) return;
   if (c->kind == ck_dynamic_init) {
+    const a_source_position *outer = g_element_pos;
+    g_element_pos = &c->source_corresp.decl_position;
     tidy_check_dynamic_init(c->variant.dynamic_init.ptr);
+    g_element_pos = outer;
   } else if (c->kind == ck_aggregate && c->variant.aggregate.has_dynamic_init_component) {
     for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) tidy_check_constant(e);
   }
@@ -817,6 +824,7 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
       tidy_check_expr(d->variant.expression, FALSE);
       break;
     case dik_constructor: {
+      tidy_ctor_hooks(d);
       /* Check cppcoreguidelines-slicing on Base(derived_obj) copy/move construction */
       a_routine_ptr ctor = d->variant.constructor.ptr;
       a_type_ptr tgt_cls = (ctor && ctor->source_corresp.is_class_member)
@@ -1477,6 +1485,7 @@ struct SemExtension {
   void (*routine)(a_routine_ptr, a_type_ptr owner) = NULL;
   void (*type)(a_type_ptr) = NULL;
   void (*scope)(a_scope_ptr) = NULL;
+  void (*ctor)(a_dynamic_init_ptr) = NULL; /* every constructor call of an initialization */
 };
 static std::vector<SemExtension> &sem_extensions() {
   static std::vector<SemExtension> v;
@@ -1485,6 +1494,12 @@ static std::vector<SemExtension> &sem_extensions() {
 struct RegisterSem {
   explicit RegisterSem(const SemExtension &e) { sem_extensions().push_back(e); }
 };
+
+static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
+  for (const SemExtension &e : sem_extensions()) {
+    if (e.ctor != NULL) e.ctor(d);
+  }
+}
 
 #include "ext/bugprone.inc"
 #include "ext/modern.inc"

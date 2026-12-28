@@ -219,6 +219,12 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       move_to(buf, i, d);
       return true;
     }
+    if (buf.text.compare(at, 6, "return") == 0 && !ident_char(buf.text[at + 6])) {
+      size_t i = at + 6;
+      while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
+      move_to(buf, i, d);
+      return true;
+    }
     /* `T v = x;` converts at x, not at v. */
     size_t i = at;
     while (i < buf.text.size() && ident_char(buf.text[i])) ++i;
@@ -249,6 +255,19 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       size_t b = a;
       while (b < buf.text.size() && ident_char(buf.text[b])) ++b;
       if (b > a) d.message.replace(anon, 11, buf.text.substr(a, b - a));
+    }
+    return true;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "rangefor") {
+    for (size_t i = at; i > 0;) {
+      --i;
+      if (buf.text[i] != ':') continue;
+      if (i > 0 && buf.text[i - 1] == ':') {
+        --i; /* `::` in the range */
+        continue;
+      }
+      move_to(buf, i, d);
+      return true;
     }
     return true;
   }

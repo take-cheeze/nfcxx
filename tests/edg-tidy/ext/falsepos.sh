@@ -197,9 +197,8 @@ assert_eq "falsepos google-runtime-int" "$(fp_positions google-runtime-int)" \
   "68:3 73:9 74:9 105:1 174:1"
 assert_eq "falsepos modernize-use-nodiscard" "$(fp_positions modernize-use-nodiscard)" \
   "84:3"
-# clang-tidy also reports 120:17, the range-for's implicit call, which edg-tidy misses.
 assert_eq "falsepos llvmlibc-callee-namespace" "$(fp_positions llvmlibc-callee-namespace)" \
-  "90:3 94:3 108:34 109:44 120:19 126:29 127:10 149:41"
+  "90:3 94:3 108:34 109:44 120:17 120:19 126:29 127:10 149:41"
 assert_eq "falsepos modernize-use-ranges" "$(fp_positions modernize-use-ranges)" \
   ""
 assert_eq "falsepos abseil-string-find-str-contains" "$(fp_positions abseil-string-find-str-contains)" \

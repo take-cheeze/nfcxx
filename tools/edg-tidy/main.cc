@@ -428,24 +428,43 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
     res.findings.push_back(std::move(f));
   };
   for (auto &d : diags) {
-    if (buf.is_suppressed(d.line, d.check)) {
+    std::vector<std::string> names = check_filter.reported_names(d.check);
+    if (d.check == "bugprone-signed-char-misuse" && d.message.find("comparison between") != std::string::npos) {
+      d.not_alias = "cert-str34-c"; /* it does not look at comparisons */
+    }
+    if (d.not_alias != nullptr) {
+      names.erase(std::remove(names.begin(), names.end(), d.not_alias), names.end());
+    }
+    if (names.empty()) continue;
+    /* NOLINT takes out the names it lists; the diagnostic goes when none is left. */
+    names.erase(std::remove_if(names.begin(), names.end(),
+                               [&](const std::string &n) { return buf.is_suppressed(d.line, n); }),
+                names.end());
+    if (names.empty()) {
       ++res.nolint_count;
       continue;
     }
-    const std::string shown = check_filter.reported_name(d.check);
-    if (shown != d.check) {
-      if (buf.is_suppressed(d.line, shown)) {
-        ++res.nolint_count;
-        continue;
-      }
-      d.check = shown;
-      /* clang-tidy words this one differently under its newer name. */
-      const size_t word = d.message.find("more effective overload");
-      if (shown == "performance-prefer-single-char-overloads" && word != std::string::npos) {
-        d.message.replace(word, 14, "more efficient");
-      }
+    /* clang-tidy words this one differently under its newer name, so it is a diagnostic of its own. */
+    const std::string single = "performance-prefer-single-char-overloads";
+    const size_t word = d.message.find("more effective overload");
+    const auto newer = std::find(names.begin(), names.end(), single);
+    if (word != std::string::npos && newer != names.end()) {
+      names.erase(newer);
+      Diagnostic other = d;
+      other.check = single;
+      other.message.replace(word, 14, "more efficient");
+      const bool werror = !werror_filter.empty() && werror_filter.is_enabled(single, false);
+      keep(other, werror);
+      if (names.empty()) continue;
     }
-    keep(d, !werror_filter.empty() && werror_filter.is_enabled(d.check, false));
+    bool werror = false;
+    std::string joined;
+    for (const std::string &n : names) {
+      werror |= !werror_filter.empty() && werror_filter.is_enabled(n, false);
+      joined += (joined.empty() ? "" : ",") + n;
+    }
+    d.check = joined;
+    keep(d, werror);
   }
   for (const auto &e : buf.nolint_errors) {
     Diagnostic d{buf.path, e.line, e.col, "clang-tidy-nolint", e.message, {}, true};

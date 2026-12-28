@@ -471,6 +471,46 @@ static bool renames(const std::string &name) {
   return false;
 }
 
+/* Names clang-tidy 23 does not have, and aliases whose diagnostics are not the check's own (other
+   options, or another check upstream): none of these joins the `[a,b]` list of a diagnostic. */
+static bool joins(const std::string &name) {
+  if (name.compare(0, 6, "hicpp-") == 0) return false;
+  static const char *const kNever[] = {
+      "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
+      "cppcoreguidelines-pro-type-cstyle-cast", "google-runtime-operator", "cert-oop57-cpp",
+      "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
+      "cppcoreguidelines-non-private-member-variables-in-classes"};
+  for (const char *n : kNever) {
+    if (name == n) return false;
+  }
+  return true;
+}
+
+std::vector<std::string> CheckFilter::reported_names(const std::string &check) const {
+  std::vector<std::string> names;
+  auto named = [&](const std::string &name) {
+    bool state = false;
+    for (const auto &r : rules_) {
+      if (glob_match(r.pattern, name)) state = r.enable;
+    }
+    return state;
+  };
+  if (rules_.empty()) return {check};
+  /* These two are hicpp names upstream only under the other spelling. */
+  const bool primary = named(check) && check != "hicpp-signed-bitwise" && check != "hicpp-exception-baseclass";
+  if (primary) names.push_back(check);
+  for (const auto &ci : all_checks()) {
+    if (ci.alias_of == nullptr || check != ci.alias_of || !named(ci.name)) continue;
+    const std::string name = ci.name;
+    /* Alone, these two keep the check's own name, as they did before. */
+    if (!primary && (name == "cert-dcl16-c" || name == "cert-dcl59-cpp")) continue;
+    if (joins(name) || (!primary && renames(name))) names.push_back(name);
+  }
+  if (names.empty()) return {check};
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 std::string CheckFilter::reported_name(const std::string &check) const {
   auto named = [&](const std::string &name) {
     bool state = false;

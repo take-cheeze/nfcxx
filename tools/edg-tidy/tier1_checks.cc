@@ -421,6 +421,7 @@ void check_control_flow(const SourceBuffer &buf,
                         bool do_else_after_ret,
                         std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
+  std::set<size_t> forced_primary, forced_google; /* bodies an earlier branch forces */
   for (size_t i = 0; i < n; ++i) {
     bool is_if = toks[i].is_id("if");
     bool is_for = toks[i].is_id("for");
@@ -463,8 +464,32 @@ void check_control_flow(const SourceBuffer &buf,
     }
 
     /* 2. readability-braces-around-statements */
+    bool keep_primary = true, keep_google = true;
+    if (do_braces && toks[body_start].kind != EDG_TOK_SEMI) {
+      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE;
+      const size_t body_end = find_statement_end(toks, body_start);
+      long long span = 0;
+      bool before_else = false;
+      if (body_end != std::string::npos) {
+        before_else = is_if && body_end + 1 < n && toks[body_end + 1].is_id("else");
+        /* clang-tidy measures a then branch up to its `else`. */
+        span = static_cast<long long>(toks[before_else ? body_end + 1 : body_end].line) -
+               static_cast<long long>(toks[head_end].line);
+      }
+      /* A branch with braces, its own or asked for, asks for them in the branches after it. */
+      auto wanted = [&](long long limit, std::set<size_t> &forced) {
+        const bool inherited = forced.count(is_if ? i : body_start) != 0;
+        const bool report = !braced && (inherited || body_end == std::string::npos || span >= limit);
+        if (before_else && (braced || report || inherited)) forced.insert(body_end + 2);
+        return report;
+      };
+      keep_primary = wanted(option_int("readability-braces-around-statements", "ShortStatementLines", 0),
+                            forced_primary);
+      keep_google = wanted(
+          option_int("google-readability-braces-around-statements", "ShortStatementLines", 1), forced_google);
+    }
     if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE &&
-        toks[body_start].kind != EDG_TOK_SEMI) {
+        toks[body_start].kind != EDG_TOK_SEMI && keep_primary) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
       d.file = buf.path;
@@ -472,11 +497,7 @@ void check_control_flow(const SourceBuffer &buf,
       d.col = toks[head_end].col + toks[head_end].len;
       d.check = "readability-braces-around-statements";
       d.message = "statement should be inside braces";
-      if (body_end != std::string::npos &&
-          static_cast<long long>(toks[body_end].line) - static_cast<long long>(toks[head_end].line) <
-              option_int("readability-braces-around-statements", "ShortStatementLines", 0)) {
-        continue;
-      }
+      if (!keep_google) d.not_alias = "google-readability-braces-around-statements";
       if (body_end != std::string::npos) {
         size_t open_ins = toks[head_end].offset + toks[head_end].len;
         size_t close_ins = toks[body_end].offset + toks[body_end].len;
@@ -515,7 +536,8 @@ void check_control_flow(const SourceBuffer &buf,
         }
 
         /* bugprone-branch-clone (skip `else if`) */
-        if (do_clone && else_idx + 1 < n && !toks[else_idx + 1].is_id("if")) {
+        if (do_clone && else_idx + 1 < n && !toks[else_idx + 1].is_id("if") &&
+            !(i > 0 && toks[i - 1].is_id("else"))) { /* a chain is ext/misses.cc's */
           size_t else_end = find_statement_end(toks, else_idx + 1);
           if (else_end != std::string::npos &&
               branches_equal(toks, body_start, then_end, else_idx + 1, else_end)) {
@@ -1040,8 +1062,6 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_using = is_cpp && filter.is_enabled("modernize-use-using");
   const bool do_bool_lit = is_cpp && filter.is_enabled("modernize-use-bool-literals");
   const bool do_void_arg = is_cpp && filter.is_enabled("modernize-redundant-void-arg");
-  const bool do_c_arrays = is_cpp && filter.is_enabled("modernize-avoid-c-arrays");
-  const std::vector<Scope> array_scopes = do_c_arrays ? token_scopes(toks) : std::vector<Scope>();
   const bool do_simp_bool = filter.is_enabled("readability-simplify-boolean-expr");
   const bool do_red_cf = filter.is_enabled("readability-redundant-control-flow");
   const bool do_red_acc = is_cpp && filter.is_enabled("readability-redundant-access-specifiers");
@@ -1118,26 +1138,6 @@ void check_extra_token_rules(const SourceBuffer &buf,
                    "redundant void argument list in function declaration",
                    {{toks[i + 1].offset, toks[i + 1].len, ""}}, false};
       out.push_back(std::move(d));
-    }
-
-    /* 6. modernize-avoid-c-arrays: `T name[N];` */
-    if (do_c_arrays && is_builtin_type_kw(t) && i + 4 < n && !array_scopes[i].extern_c &&
-        toks[i + 1].kind == EDG_TOK_IDENTIFIER &&
-        toks[i + 2].kind == EDG_TOK_LBRACKET &&
-        toks[i + 3].kind != EDG_TOK_RBRACKET) {
-      size_t rb = find_matching(toks, i + 2);
-      if (rb != std::string::npos && rb + 1 < n &&
-          (toks[rb + 1].kind == EDG_TOK_SEMI || toks[rb + 1].kind == EDG_TOK_ASSIGN) &&
-          !(t.is_id("char") && rb + 2 < n && toks[rb + 1].kind == EDG_TOK_ASSIGN &&
-            toks[rb + 2].kind == EDG_TOK_STRING)) {
-        size_t type = i;
-        while (type > 0 && is_builtin_type_kw(toks[type - 1])) --type;
-        Diagnostic d{buf.path, toks[type].line, toks[type].col,
-                     "modernize-avoid-c-arrays",
-                     "do not declare C-style arrays, use 'std::array' instead",
-                     {}, false};
-        out.push_back(std::move(d));
-      }
     }
 
     /* 7. readability-simplify-boolean-expr: `== true`, `== false`, `!= true`, `!= false`, `!true`, `!false` */
@@ -1219,6 +1219,9 @@ void check_extra_token_rules(const SourceBuffer &buf,
           Diagnostic d{buf.path, t.line, t.col, "readability-uppercase-literal-suffix",
                        "literal has suffix '" + orig_suf + "', which is not uppercase",
                        {{t.offset + suf, orig_suf.size(), upper_suf}}, false};
+          std::string up = orig_suf;
+          for (char &c : up) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+          if (up != "L" && up != "LL" && up != "LU" && up != "LLU") d.not_alias = "cert-dcl16-c";
           out.push_back(std::move(d));
         }
       }
@@ -2488,6 +2491,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   int brace_depth = 0;
 
   size_t literal_params_end = 0;
+  std::vector<bool> scopes; /* per open brace: is it a namespace */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2714,19 +2718,34 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
 
     /* 19. misc-use-anonymous-namespace: static free function in .cc/.cpp */
-    if (do_anon_ns && !is_header && brace_depth == 0 && t.is_id("static") && i + 3 < n) {
+    if (t.kind == EDG_TOK_LBRACE) { /* `namespace a::b {` keeps file scope */
+      size_t p = i;
+      while (p > 0 && (toks[p - 1].kind == EDG_TOK_COLON_COLON ||
+                       (toks[p - 1].kind == EDG_TOK_IDENTIFIER && !toks[p - 1].is_id("namespace")))) {
+        --p;
+      }
+      /* An anonymous namespace is where the check wants them. */
+      scopes.push_back(p > 0 && p < i && toks[p - 1].is_id("namespace"));
+    } else if (t.kind == EDG_TOK_RBRACE && !scopes.empty()) {
+      scopes.pop_back();
+    }
+    if (do_anon_ns && !is_header && t.is_id("static") && i + 3 < n &&
+        std::find(scopes.begin(), scopes.end(), false) == scopes.end()) {
       size_t j = i + 1;
-      while (j < n && (toks[j].is_id("inline") || toks[j].is_id("constexpr") ||
+      while (j < n && (toks[j].kind == EDG_TOK_LT || toks[j].kind == EDG_TOK_GT ||
+                       toks[j].kind == EDG_TOK_GT_GT || toks[j].kind == EDG_TOK_COMMA ||
+                       toks[j].is_id("inline") || toks[j].is_id("constexpr") ||
                        toks[j].is_id("const") || toks[j].kind == EDG_TOK_IDENTIFIER ||
                        toks[j].kind == EDG_TOK_STAR || toks[j].kind == EDG_TOK_AMP ||
                        toks[j].kind == EDG_TOK_COLON_COLON)) {
         ++j;
       }
-      if (j < n && toks[j].kind == EDG_TOK_LPAREN) {
+      if (j < n && toks[j].kind == EDG_TOK_LPAREN && toks[j - 1].kind == EDG_TOK_IDENTIFIER) {
         size_t rp = find_matching(toks, j);
         if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_LBRACE) {
           out.push_back({buf.path, toks[j - 1].line, toks[j - 1].col, "misc-use-anonymous-namespace",
-                         "function declared 'static' at file scope; consider using an anonymous namespace instead",
+                         "function '" + toks[j - 1].text +
+                             "' declared 'static', move to anonymous namespace instead",
                          {}, false});
         }
       }
