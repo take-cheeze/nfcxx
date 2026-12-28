@@ -2002,7 +2002,8 @@ void check_wave3_rules(const SourceBuffer &buf,
         !(toks[i].kind == EDG_TOK_LT && (toks[i + 2].kind == EDG_TOK_GT || toks[i + 2].kind == EDG_TOK_GT_GT)) &&
         (toks[i + 3].kind == EDG_TOK_IDENTIFIER || toks[i + 3].kind == EDG_TOK_NUMBER) &&
         !template_opens(toks, i)) {
-      out.push_back({buf.path, toks[i + 2].line, toks[i + 2].col, "bugprone-chained-comparison",
+      /* Reported where the whole comparison starts. */
+      out.push_back({buf.path, toks[i - 1].line, toks[i - 1].col, "bugprone-chained-comparison",
                      "chained comparison may generate unintended results; use '&&' to combine comparisons",
                      {}, false});
     }
@@ -2660,7 +2661,7 @@ void check_wave4_rules(const SourceBuffer &buf,
 
     /* 16. google-runtime-int: short / long in C++ */
     /* The parameters of a literal operator have the types they must have. */
-    if (do_rt_int && t.is_id("operator") && i + 1 < n && toks[i + 1].kind == EDG_TOK_STRING) {
+    if (do_rt_int && t.is_id("operator") && i + 1 < n && toks[i + 1].text.compare(0, 1, "\"") == 0) {
       for (size_t k = i + 2; k < n && toks[k].kind != EDG_TOK_LBRACE && toks[k].kind != EDG_TOK_SEMI; ++k) {
         if (toks[k].kind == EDG_TOK_RPAREN) {
           literal_params_end = k;
