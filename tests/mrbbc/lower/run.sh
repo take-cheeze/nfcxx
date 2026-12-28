@@ -1783,10 +1783,10 @@ end
 class GHot
   def hot = 2
 end
-def go(x, y)
-  x.cold + y.hot + y.hot + y.hot
+def go(x, y1, y2, y3)
+  x.cold + y1.hot + y2.hot + y3.hot
 end
-go(GCold.new, GHot.new)
+go(GCold.new, GHot.new, GHot.new, GHot.new)
 RUBY
   mrbc -o "$work/guard_table_compact.rite" "$work/guard_table_compact.rb" > /dev/null 2>&1
   if "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --shared-dispatch \
