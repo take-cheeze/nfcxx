@@ -801,7 +801,7 @@ void Fn::addr_facts() {
   // parameter, below); a let, set or slot store of an offset, element address or cast of a value with a root has that
   // root, when every definition agrees
   std::unordered_map<std::string, std::string> root_val;
-  if (inline_depth_ == 0 && kernel) {
+  if ((inline_depth_ == 0 && kernel) || inline_depth_ > 0) {
     std::unordered_set<std::string> set_regs;
     for (const auto &[k, e] : defs)
       if (!tracked.count(k)) set_regs.insert(k);   // a set of a register no let defines (a parameter)
@@ -815,12 +815,17 @@ void Fn::addr_facts() {
     for (const std::string &k : tracked) root_val.emplace(k, "");
     for (size_t k = 0; k < params.size(); k++) {
       const std::string r = "%" + std::to_string(k);
-      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k]) && !set_regs.count(r)) root_val[r] = r;
+      if (inline_depth_ == 0 && params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k]) && !set_regs.count(r))
+        root_val[r] = r;
     }
+    // an inlined callee's parameters: the root of each pointer argument, "^" and the register that holds it (call_site)
+    if (inline_depth_ > 0)
+      for (const auto &[k, v] : param_roots_)
+        if (!set_regs.count(k)) root_val[k] = v;
     // a let of a pointer field of a byval kernel parameter read in place (the fusion args' gate): the same value wherever
     // it is read, so its register is a root as a parameter is
     for (const auto &[k, e] : defs)
-      if (k[0] == '%' && tracked.count(k) && !set_regs.count(k) && head_of(*e) == "load" && e->items.size() == 3 &&
+      if (inline_depth_ == 0 && k[0] == '%' && tracked.count(k) && !set_regs.count(k) && head_of(*e) == "load" && e->items.size() == 3 &&
           parse_type(&e->items[1]).kind == "ptr" && in_kernel_byval(e->items[2], 0, false))
         root_val[k] = k;
     std::function<std::string(const Node &)> root = [&](const Node &e) -> std::string {
@@ -963,10 +968,11 @@ std::vector<const Node *> Fn::hoist_loop_checks(const Node &body) {
     if (h == "nonnull") {
       if (x.items.size() == 2 && x.items[1].kind == Node::Atom) {
         const std::string r = null_root(x.items[1].text);
+        const bool caller_s = r.size() > 1 && r[0] == '^';  // a caller's register: set before this body
         const bool fixed = r.size() > 1 && r[0] == '%' &&
                            ((std::all_of(r.begin() + 1, r.end(), ::isdigit) && std::stoul(r.substr(1)) < params.size()) ||
                             top_lets_->count(r));
-        if (fixed && regs.count(r)) {
+        if (caller_s || (fixed && regs.count(r))) {
           hits.push_back(&x);
           if (std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
         }
@@ -994,9 +1000,8 @@ std::vector<const Node *> Fn::hoist_loop_checks(const Node &body) {
   }
   std::string q;
   for (const std::string &r : roots) {
-    const RegInfo &ri = regs.at(r);
     std::string t = fresh("p");
-    emit("setp.eq.u64 " + t + ", " + ri.ptx + ", 0;");
+    emit("setp.eq.u64 " + t + ", " + (r[0] == '^' ? r.substr(1) : regs.at(r).ptx) + ", 0;");
     if (!q.empty()) {
       std::string o = fresh("p");
       emit("or.pred " + o + ", " + q + ", " + t + ";");
@@ -2311,6 +2316,13 @@ void Fn::stmt(const Node &s) {
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
     if (at(s, 1).kind == Node::Atom && g_addr_space)
+      if (const std::string r = null_root(at(s, 1).text); r.size() > 1 && r[0] == '^') {
+        const std::string q = fresh("p");
+        emit("setp.eq.u64 " + q + ", " + r.substr(1) + ", 0;");
+        emit("@" + q + " trap;");
+        return;
+      }
+    if (at(s, 1).kind == Node::Atom && g_addr_space)
       if (const std::string r = null_root(at(s, 1).text); !r.empty() && r != at(s, 1).text && regs.count(r)) {
         Node rn = at(s, 1);
         rn.text = r;
@@ -3177,6 +3189,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   }
   // the spaces of the pointer arguments (Fn::addr_space): the callee's parameters point where they do
   std::map<std::string, char> callee_spaces, callee_nonnull;
+  std::map<std::string, std::string> callee_roots;  // Fn::null_root of the arguments, as registers
   for (size_t k = 0; k < args.size() && k < callee->params.size(); k++) {
     const std::string pk = "%" + std::to_string(k);
     auto r = callee_regs.find(pk);
@@ -3191,11 +3204,24 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
     const bool nn = (a.kind == Node::Sym && (a.sig == '$' || a.sig == '@' || a.sig == '&')) ||
                     (a.kind == Node::Atom && addr_nonnull(a.text)) || nonnull_regs.count(r->second.ptx);
     callee_nonnull[pk] = nn ? 'N' : 'X';
+    if (a.kind == Node::Atom && g_addr_space && g_device_checks)
+      if (const std::string root = null_root(a.text); !root.empty()) {
+        if (root[0] == '^') {
+          callee_roots[pk] = root;
+        } else if (regs.count(root)) {
+          Node rn = a;
+          rn.text = root;
+          const Operand o = operand(rn);
+          if (o.ty.kind == "ptr" && o.text != "0") callee_roots[pk] = "^" + reg_of(o.text, o.ty);
+        }
+      }
   }
   auto caller_spaces = std::exchange(addr_spaces_, std::nullopt);
   auto caller_nonnull = std::exchange(addr_nonnull_, {});
   auto caller_param_spaces = std::exchange(param_spaces_, std::move(callee_spaces));
   auto caller_param_nonnull = std::exchange(param_nonnull_, std::move(callee_nonnull));
+  auto caller_param_roots = std::exchange(param_roots_, std::move(callee_roots));
+  auto caller_null_root = std::exchange(null_root_, {});
   auto caller_twins = std::exchange(stable_twins_, {});
   std::map<std::string, int> callee_slots;
   {
@@ -3286,6 +3312,8 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   addr_spaces_ = std::move(caller_spaces);
   addr_nonnull_ = std::move(caller_nonnull);
   param_nonnull_ = std::move(caller_param_nonnull);
+  param_roots_ = std::move(caller_param_roots);
+  null_root_ = std::move(caller_null_root);
   inline_callee_ = caller_callee;
   param_spaces_ = std::move(caller_param_spaces);
   stable_twins_ = std::move(caller_twins);

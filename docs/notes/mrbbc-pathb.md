@@ -162,10 +162,11 @@ still takes them as keywords. `tests/bc2cpp/mrbbc_native_kwargs.rb` checks both.
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 
-Not supported yet, and refused or raised as NotImplementedError: the `:` specifier of `mrb_get_args`, floats, methods of
-core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
-reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
-variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
+Not supported yet, and refused or raised as NotImplementedError: methods of core classes other than Object (some work via
+`mrb_define_method`), and `Proc` objects made in C. The native methods are not reached by the dynamic `send` of a name the
+program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named `__nfcx_data`.
+`mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks any `malloc`'d
+String copy made for `z` on the native call frame so it is freed when the call returns or raises.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
@@ -4569,6 +4570,15 @@ program with `remove_method`, `undef_method`, `refine`, `using`, a superclass th
 `--no-static-mixins`) a computed `send` with an argument. Every other rule that `direct_static_prepare` gates stays off.
 `tests/mrbbc/lower/direct_mixin_sole.rb` has the static path and the breaking cases, `direct_mixin_named.rb` the run-time
 names. It does not help the Discourse world, which has the excluded constructs: 2380 sends bound direct before and after.
+
+VERIFIED_DIRECT (`--no-direct-static-sends` turns it off; not with `--no-ic` or `--module`): a self call that no rule proves
+(no block, keywords or splat) still has a predicted target: the one `def` of the name in the program, else the one in the
+caller's own class or module. The site runs the runtime's cached lookup (`mrbbc_find_ic`, as a send does) and calls the
+prediction directly only when the lookup gives its number; anything else (an override, a singleton or mixed-in method, a
+removal, an alias, a `define_method`, `method_missing`) takes the ordinary send. It proves nothing about the program, so
+the closed world's assumptions do not matter to it, and the count is apart from `direct_static_sends` (stderr:
+`verified_direct`). It saves the dispatcher's switch on a hit, not the lookup. On the Discourse world it covers 61,826
+self calls, against 2,380 sends bound direct.
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on

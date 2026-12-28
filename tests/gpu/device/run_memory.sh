@@ -174,6 +174,22 @@ else
   echo "hoisted checks, overwritten null: FAIL"; fail=1
 fi
 
+# 5b. a helper's check tests its argument's root (hoist3.cpp): x is tested once, for the two helpers' read and the kernel's
+# own after them. Mutant: a helper that may set its parameter to null keeps the test of what it reads.
+lower_sm hoist3.cpp "$out/hoist3" || fail=1
+sed 's/^static inline float load_at(const float \*p) { return \*p; }/static inline float load_at(const float *p) { if ((unsigned long)p == 1) p = nullptr; return *p; }/' \
+  hoist3.cpp > "$out/mut_hoist3.cpp"
+lower_sm "$out/mut_hoist3.cpp" "$out/mut_hoist3" || fail=1
+if [ "$(grep -c 'setp.eq.u64 .*, 0;' "$out/hoist3.ptx")" = 1 ] && [ "$(grep -c 'setp.eq.u64 .*, 0;' "$out/mut_hoist3.ptx")" -ge 2 ]; then
+  echo "checks of helpers' arguments: ok"
+else
+  echo "checks of helpers' arguments: FAIL"; fail=1
+fi
+k=_Z11sum_column3PKfPfi
+if "$out/launch_hoist" "$out/hoist3.cubin" $k ok 2; then echo "run hoist3: ok"; else echo "run hoist3: FAIL"; fail=1; fi
+st=0; "$out/launch_hoist" "$out/hoist3.cubin" $k null 2 >/dev/null 2>&1 || st=$?
+if [ $st = 3 ]; then echo "run hoist3, null x traps: ok"; else echo "run hoist3, null x traps: FAIL ($st)"; fail=1; fi
+
 # 6. dominated checks (pathb-ptx-emit --check-prove): dominated.cpp checks tile[y - 1][x] at each access; a check of the
 # same thread-invariant value as a passed check that dominates it, against no larger a bound, goes: one check of y - 1
 # and two of x (the y == 0 branch keeps its first); with --check-prove=off five of each (the tile[0], tile[1] and tile[2]
