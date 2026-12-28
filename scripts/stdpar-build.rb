@@ -16,6 +16,10 @@ HEADER = File.join(ROOT, "lib/stdpar/nfcxx_stdpar.hpp")
 # The C library's math functions that have a device instruction with the same result: the host code calls them by these names.
 MATH = %w[sqrt fabs floor ceil trunc rint fma fmin fmax sqrtf fabsf floorf ceilf truncf rintf fmaf fminf fmaxf].freeze
 
+# A loop body is a functor the kernel holds: every call that takes its address and stays a call keeps it in memory, and each
+# member is loaded from there at every use. So the kernels' callees are inlined whatever their size.
+INLINE_ALL = ["--max-callee=100000", "--max-growth=100"].freeze
+
 def run(env, *argv, out: nil)
   opts = out ? { out: out } : {}
   return if system(env, *argv, **opts)
@@ -102,7 +106,7 @@ def device_image(work, src, std, front, sm, fallback)
   roots = File.join(work, "kernels")
   File.write(roots, kernels.map { |k| "#{k}\n" }.join)
   unless pass_ok(ruby, "#{ROOT}/scripts/pathb-ir-opt.rb", "--strip-eh", "--inline", "--sroa", "--device-module", "--unswitch",
-                "--runtime-unroll", "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
+                "--runtime-unroll", *INLINE_ALL, "--kernel-roots=#{roots}", "#{ir}.kernels", out: "#{ir}.opt")
     refuse("#{src}: the IR passes failed", fallback)
     return none
   end
@@ -147,7 +151,9 @@ def device_image(work, src, std, front, sm, fallback)
     end.join
     MATH.each { |m| text.gsub!(%(&"#{m}"), %(&"__nfcxx_#{m}")) unless functions[m] }
     File.write("#{ptx_out}.ir", text)
-    pass_ok(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
+    # NFCXX_CUDA_CHECKS=0: no null-pointer and array-bounds traps in device code, as for .cu files
+    checks = ENV["NFCXX_CUDA_CHECKS"] == "0" ? ["--checks=off"] : []
+    pass_ok(emit, "--emit", "--sm=#{sm}", "--f2i=convert", "--int=gpu", *checks, *names.map { |k| "--kernel=#{k}" }, "#{ptx_out}.ir",
            out: ptx_out, **(err ? { err: err } : {}))
   end
   return none if kernels.empty?
