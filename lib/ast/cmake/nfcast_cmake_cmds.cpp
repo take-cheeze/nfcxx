@@ -1308,10 +1308,30 @@ void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
 
 void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 4, "try_run");
-  TryOpts o = try_options(I, t, a, a[3] == "SOURCES" ? 3 : 4, "try_run");
-  if (a[3] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[3]));
-  o.bindir = a[2];
-  std::string dir = try_dir(I, t, o.bindir);
+  // try_run(<run> <compile> [<bindir>] <srcfile> | SOURCES ... | SOURCE_FROM_VAR <name> <var> | ...)
+  auto from = [](const std::string& x) { return x == "SOURCE_FROM_VAR" || x == "SOURCE_FROM_CONTENT" || x == "SOURCE_FROM_FILE"; };
+  const std::size_t at = a[2] == "SOURCES" || from(a[2]) ? 2 : 3;
+  const std::string bindir = at == 3 ? a[2] : I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or(".");
+  TryOpts o;
+  std::string dir;
+  if (from(a[at])) {
+    need(a, at + 3, "try_run");
+    o = try_options(I, t, a, at + 3, "try_run");
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+    std::string text;
+    if (a[at] == "SOURCE_FROM_VAR") text = I.var(t, a[at + 2]).value_or("");
+    else if (a[at] == "SOURCE_FROM_CONTENT") text = a[at + 2];
+    else if (!read_text(I, I.abs_path(cur_source(I, t), a[at + 2]), text)) err("try_run cannot read " + a[at + 2]);
+    const std::string file = dir + "/" + a[at + 1];
+    std::ofstream(file, std::ios::binary) << text;
+    o.srcs.insert(o.srcs.begin(), file);
+  } else {
+    o = try_options(I, t, a, a[at] == "SOURCES" ? at : at + 1, "try_run");
+    if (a[at] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[at]));
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+  }
   std::string exe = dir + "/cmTC_exe";
   ShellRun c = try_build(I, t, o, exe);
   bool compiled = c.status == 0;

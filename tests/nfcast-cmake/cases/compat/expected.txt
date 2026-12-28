@@ -9,3 +9,5 @@ flags TRUE
 dependent OFF
 lrintf 1
 mark seen
+runs [1] []
+try_run 3 TRUE
