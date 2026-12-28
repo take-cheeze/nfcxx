@@ -54556,7 +54556,7 @@ static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *
   sys_clock_gettime(&f, recv, id);
   if (strcmp(u, "float_second") == 0) { rc_fput(dst, f); return; }
   {
-    double s = flt_of(&f);
+    double s = tag_of(&f) == MRBBC_FLT ? flt_of(&f) : 0.0;
     if (strcmp(u, "float_millisecond") == 0) rc_fput(dst, flt_value(s * 1e3));
     else if (strcmp(u, "float_microsecond") == 0) rc_fput(dst, flt_value(s * 1e6));
     else if (strcmp(u, "second") == 0) rc_fput(dst, int_value((int64_t)floor(s)));

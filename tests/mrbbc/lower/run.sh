@@ -259,11 +259,19 @@ build() {
       # that makes a Regexp (NAME.regexp next to it) links the whole runtime instead.
       ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
         || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
-      # shellcheck disable=SC2086
-      cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
-        -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
-        || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
-      rt_obj=$work/$base.rt.o rt_link=()
+      # Cache trimmed mrbrt.o by used.h digest: fixtures reaching the same builtins share one 56k-line compile.
+      mkdir -p "$work/rt_cache"
+      local rt_key
+      rt_key=$(sha256sum "$work/$base.used.h" | cut -d' ' -f1)
+      rt_obj="$work/rt_cache/$rt_key.o"
+      if [ ! -f "$rt_obj" ]; then
+        # shellcheck disable=SC2086
+        cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+          -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
+          || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
+        mv -f "$work/$base.rt.o" "$rt_obj"
+      fi
+      rt_link=()
     fi
     # shellcheck disable=SC2086
     $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "${rt_link[@]}" -lm $RT_LIBS \

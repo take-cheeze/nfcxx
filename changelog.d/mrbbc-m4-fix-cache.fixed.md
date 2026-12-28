@@ -1,0 +1,1 @@
+- **mrbbc runtime / CI:** Check `tag_of(&f) == MRBBC_FLT` before `flt_of(&f)` in `time_clock_gettime` (`mrbrt.c`) to fix Cortex-M4 `-Werror=array-bounds=`, and cache Cortex-M4 trimmed `mrbrt.o` objects by `sha256sum(used.h)` in `tests/mrbbc/lower/run.sh`.
