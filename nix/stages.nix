@@ -4,12 +4,15 @@
   lib,
   stdenv,
   fetchgit,
+  fetchurl,
   cmake,
   git,
   glibc,
   ninja,
   python3,
   ruby,
+  unzip,
+  xz,
 }:
 let
   pins = lib.importJSON ./pins.json; # scripts/nix-pins.rb
@@ -25,7 +28,9 @@ let
   # it is built where it stays.
   stage =
     name: files: commands:
-    stdenv.mkDerivation {
+    stdenv.mkDerivation (stageAttrs name files commands);
+  stageAttrs =
+    name: files: commands: {
       inherit name;
       src = lib.fileset.toSource {
         root = ../.;
@@ -50,6 +55,27 @@ let
         runHook postBuild
       '';
     };
+  archive = name: fetchurl { inherit (pins.${name}) url sha256; };
+  # "nfcxx nix": SQLite, zstd, AWS-LC, nghttp2 and curl are put where their setup scripts look before they download
+  nixTool = stdenv.mkDerivation (
+    let
+      attrs = stageAttrs "nfcxx-nix-tool" [ ../tools/nix ../lib/ast/nix ../scripts/setup-sqlite.rb ../scripts/setup-zstd.rb ../scripts/setup-curl.rb ] ''
+        mkdir -p build/sqlite/src build/zstd build/curl-src
+        unzip -q -j ${archive "sqlite"} '*/sqlite3.c' '*/sqlite3.h' -d build/sqlite/src
+        cp ${archive "zstd"} build/zstd/${baseNameOf pins.zstd.url}
+        ${lib.concatMapStrings (n: "cp ${archive n} build/curl-src/${baseNameOf pins.${n}.url}\n") [ "aws-lc" "nghttp2" "curl" ]}
+        # the bundles' scripts call nfcc with its gcc backend: here that is the stdenv's compiler, so that no file of nfcxx is an input
+        printf '#!%s\nexec cc -fwrapv -fno-strict-aliasing "$@"\n' "$(command -v bash)" > nfcc
+        chmod +x nfcc
+        patchShebangs --build scripts
+        ninja -j$NIX_BUILD_CORES -C tools/nix
+        cp build/curl/LICENSE.* build/
+        rm -r build/nfcnix.o build/sqlite build/zstd build/curl build/curl-src nfcc
+        test -x build/nfcnix
+      '';
+    in
+    attrs // { nativeBuildInputs = attrs.nativeBuildInputs ++ [ unzip ]; buildInputs = [ xz ]; }
+  );
   # a front end: SCRIPT builds it from 3rd/edg, of which its tables stay
   frontEnd = name: files: script: clean: stage name files ''
     mkdir 3rd
@@ -66,7 +92,7 @@ let
   repro = [ ../scripts/edg-repro.rb ../scripts/edg-repro.cmake ../be/nfcxx_repro.h ];
 in
 {
-  inherit edg softfloat toolSources cudaSource;
+  inherit edg softfloat toolSources cudaSource nixTool;
   frontEndC = frontEnd "nfcxx-edg" (repro ++ [ ../scripts/setup-edg.sh ]) "scripts/setup-edg.sh" "build/edg/repro-src";
   frontEndPathB = frontEnd "nfcxx-pathb" (repro ++ [ ../scripts/setup-pathb.sh ../be ])
     "PATHB_SOFTFLOAT_SRC=${softfloat} scripts/setup-pathb.sh" "build/pathb/tree build/softfloat-native";

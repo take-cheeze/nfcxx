@@ -49,6 +49,10 @@ stdenv.mkDerivation {
     for stage in ${stages.frontEndC} ${stages.frontEndPathB} ${stages.tools} ${lib.optionalString (!hostOnly) stages.cudaTool}; do
       ln -s $stage/share/nfcxx/build/* $root/build/
     done
+    ${lib.optionalString (!hostOnly) ''
+      # copied: "nfcxx nix" finds its Ruby parts in the scripts/ beside the build/ that it is in
+      cp ${stages.nixTool}/share/nfcxx/build/nfcnix ${stages.nixTool}/share/nfcxx/build/LICENSE.* $root/build/
+    ''}
     find $root -exec touch -h -d @1 {} + # as in the store: a tool that is older than its sources would be built again
     export HOME=$TMPDIR
     cd $root
@@ -81,6 +85,10 @@ stdenv.mkDerivation {
     $out/bin/nfcxx -g -fsanitize=address,undefined t.cpp -o t && [ "$(./t)" = caught ]
     $out/bin/nfcxx -shared -fPIC t.cpp -o t.so
     $out/bin/nfcxx -fopenmp -pthread t.cpp -o t && [ "$(./t)" = caught ]
+    ${lib.optionalString (!hostOnly) ''
+      # (no user namespace in the sandbox: only that it is there and needs no building)
+      HOME=$TMPDIR $out/bin/nfcxx nix --version
+    ''}
     runHook postInstallCheck
   '';
 
