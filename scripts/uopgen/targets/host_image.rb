@@ -471,9 +471,10 @@ module UopGen
         @uses = OnnxGraph.uses(graph)
         @stages, @inputs, @values, @planes = [], [], {}, {}
         graph.inputs.each do |v|
-          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3 or 4]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || colours?(v.dims))
+          packed = row_of_colours?(v) || (!plane?(v.dims) && colours?(v.dims))
+          raise Error, "the input #{v.name} is no uint8 image [1, 1, H, W] or [1, H, W, 3 or 4]" unless v.dtype == OM::UINT8 && (plane?(v.dims) || packed)
 
-          h, w, c = plane?(v.dims) ? v.dims[2, 2] : v.dims[1, 3]
+          h, w, c = packed ? v.dims[1, 3] : v.dims[2, 2]
           @inputs << add(:input, h, w * (c || 1))
           (@packed ||= []) << @inputs[-1] if c
           @values[v.name] = c ? Value.new(v.dims, nil, nil, nil, unpacked(@inputs[-1], c)) : Value.new(v.dims, whole(@inputs[-1]))
@@ -487,6 +488,16 @@ module UopGen
       def plane?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] == 1 && d.min.positive?
 
       def colours?(d) = d.size == 4 && d.all?(Integer) && d[0] == 1 && d[1] > 1 && d[3].between?(3, 4)
+
+      # One row of colours, [1, 1, W, 3 or 4], has the shape of a plane of 3 or 4 columns: it is the one that its readers
+      # take apart as colours
+      def row_of_colours?(v)
+        d = v.dims
+        return false unless plane?(d) && d[3].between?(3, 4)
+
+        readers = @g.nodes.select { |n| n.inputs.include?(v.name) }
+        !readers.empty? && readers.all? { |n| n.op_type == "Transpose" && n["perm"] == [0, 3, 1, 2] }
+      end
 
       def unpacked(stage, n)
         Array.new(n) { |c| Value.new([1, 1, stage.h, stage.w / n], HostImage.load(stage, (0...stage.h).to_a, (c...stage.w).step(n).to_a)) }
@@ -763,7 +774,7 @@ module UopGen
         s = list(n.inputs[1]).dup
         return Value.new([v.rows * v.cols], v.expr, flat: [v.rows, v.cols]) if [[-1], [v.rows * v.cols]].include?(s) && v.expr && v.shape.size == 4
         # all pixels in one row, for ScatterElements
-        return Value.new([1, 1, 1, v.rows * v.cols], v.expr, flat: [v.rows, v.cols], long: v.long) if s[0, 3] == [1, 1, 1] && [-1, v.rows * v.cols].include?(s[3]) && v.rows > 1 && v.expr && v.shape.size == 4
+        return Value.new([1, 1, 1, v.rows * v.cols], v.expr, flat: [v.rows, v.cols], long: v.long) if s[0, 3] == [1, 1, 1] && [-1, v.rows * v.cols].include?(s[3]) && v.expr && v.shape.size == 4
 
         ok = s.size == 4 && s.all?(&:positive?) && s[0] == 1 && s[3] == v.shape[3] && s[1] * s[2] == v.rows
         raise Error, "Reshape of #{v.shape} to #{s}" unless ok

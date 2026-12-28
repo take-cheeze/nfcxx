@@ -76,7 +76,9 @@ def by_ort(model, images):
     opts.log_severity_level, opts.intra_op_num_threads = 3, 1
     s = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
     got = s.run(None, {i.name: x[None, None] if x.ndim == 2 else x[None] for i, x in zip(s.get_inputs(), images)})
-    return [v[0, 0] if v.shape[1] == 1 else v[0] for v in got]
+    # [1, 1, W, 3 or 4] is one row of colours if the image was, not a plane of 3 or 4 columns
+    row = any(x.ndim == 3 and x.shape[0] == 1 for x in images)
+    return [v[0, 0] if v.shape[1] == 1 and not (row and v.shape[3] in (3, 4)) else v[0] for v in got]
 
 
 def by_code(model, images, threads=None):
@@ -468,6 +470,8 @@ def commands():
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
+    # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
+    cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]

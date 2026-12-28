@@ -151,7 +151,7 @@ counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (i
 logarithmic levels; `waveform`'s other filters than lowpass, its envelope, graticule and tints; `vectorscope`'s mode `color4`, envelope,
 graticule, thresholds, tints and gray frames; `midequalizer` over 2^24 pixels. `datascope` (every mode, both formats of numbers, the axes) is in `vision_filters_scope.py`: each number has a fixed
 place, so a byte of the picture is a table of the pixel's value; a picture above 4096 pixels across or down is refused,
-as are axes that do not fit, and one-row packed frames (which the C generator does not take at all). `front.py`
+as are axes that do not fit. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
 
 `maskfun` and `normalize` need the sum, the least and the largest of a whole plane. The models get them from `Add`, `Min` and `Max` of the
