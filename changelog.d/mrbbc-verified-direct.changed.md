@@ -1,0 +1,1 @@
+- mrbbc: a self call that cannot be proven bound is now called directly when the runtime's lookup finds the predicted method, and sent as before otherwise.

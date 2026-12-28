@@ -49,6 +49,10 @@ printf '#!/bin/sh\ncase "$*" in *pathb-borrowck.rb*) kill -9 $$;; esac\nexec "%s
 chmod +x "$tmp/shim/timeout"
 if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/killed.o" 2>"$tmp/err" && grep -q 'borrow check not run: the checker was killed' "$tmp/err"
 then ok "a checker that is killed is a note and the program builds"; else bad "a killed checker"; cat "$tmp/err"; fi
+# A front end that runs over --timeout for the check alone: a note too. (-fopenmp: the check parses by itself.)
+printf '#!/bin/sh\ncase "$*" in *"--borrow --ir-loc"*) exit 124;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -fopenmp -c "$cases/ok.cpp" -o "$tmp/slow.o" 2>"$tmp/err" && grep -q 'borrow check not run: the front end ran over' "$tmp/err"
+then ok "a front end over the time limit is a note and the program builds"; else bad "a slow front end"; cat "$tmp/err"; fi
 if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/refused.o" 2>"$tmp/err" && grep -q 'borrow check not run (refused)' "$tmp/err"
 then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"

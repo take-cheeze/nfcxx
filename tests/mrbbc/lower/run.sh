@@ -562,7 +562,7 @@ fi
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
 if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
   if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
     ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
@@ -764,7 +764,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
        /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
@@ -1378,6 +1378,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_mixin_count == $MRBBC_LOWER_ONLY 
   off=$("$work/lower" --value="$VALUE" --no-static-mixins "$work/direct_mixin_hard.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
   if [ "$on" != 2 ] || [ "$off" != 0 ]; then
     echo "FAIL direct_mixin_count: $on sends bound direct (2 expected), $off with a computed send and --no-static-mixins (0 expected)"
+    fail=1
+  fi
+fi
+
+# VERIFIED_DIRECT: with a removal and an alias by name nothing of lower/verified_direct.rb is proved bound, so its self calls
+# are checked against the lookup (the program above runs each way out of the check); --no-direct-static-sends has none.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ verified_direct_count == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/verified_direct_count.rite" "$dir/verified_direct.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" --compact --sym-names "$work/verified_direct_count.rite" 2>&1 > /dev/null | sed -n 's/^verified_direct: \([0-9]*\) self.*/\1/p')
+  off=$("$work/lower" --value="$VALUE" --compact --sym-names --no-direct-static-sends "$work/verified_direct_count.rite" 2>&1 > /dev/null | grep -c '^verified_direct')
+  if [ "$on" != 8 ] || [ "$off" != 0 ]; then
+    echo "FAIL verified_direct_count: $on self calls behind a check (8 expected), $off with --no-direct-static-sends"
     fail=1
   fi
 fi

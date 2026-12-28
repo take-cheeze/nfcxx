@@ -225,6 +225,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // runs (a root's register that a loop's preheader may test)
   std::optional<std::unordered_set<std::string>> top_lets_;
   std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
+  std::map<std::string, std::string> param_roots_;   // ... and the root of each pointer argument (Fn::null_root)
   std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
   // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
   // and the spaces of its parameters (a callee's: those of the arguments of the call it is inlined at).

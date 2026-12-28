@@ -4889,6 +4889,10 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
         pending.erase(in.args[0]);
       } else if (in.op == mrb::OP_TDEF && sh.sclass_bodies.count(irep) == 0 && irep != &root) {
         method_class[&child_at(*irep, in.args[2], in.pc)] = irep;
+      } else if (sh.sclass_bodies.count(irep) == 0 && irep != &root && wide_def(insns, i) != nullptr &&
+                 !wide_sdef(insns, i)) {
+        // Classes with >= 256 child ireps emit OP_METHOD + OP_DEF instead of OP_TDEF.
+        method_class[&child_at(*irep, in.args[1], in.pc)] = irep;
       }
     }
   }
@@ -4918,6 +4922,13 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
       const std::size_t p = cref.rfind("::");
       const std::string r = resolve(sup->second, p == std::string::npos ? std::string() : cref.substr(0, p));
       if (!r.empty() && classes.count(r) != 0 && r != cref) super_of[cref] = r;
+    }
+    if (super_of.count(cref) == 0) {
+      // Qualified superclass paths (OP_GETMCNST, e.g. `class Sub < A::B::Base`) are already resolved in g_class_chain.
+      if (const auto ch = g_class_chain.find(cref); ch != g_class_chain.end() && ch->second.size() >= 2) {
+        const std::string &r = ch->second[1];
+        if (classes.count(r) != 0 && r != cref) super_of[cref] = r;
+      }
     }
     const std::vector<mrb::Insn> insns = decode_lowered(*body);
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -5169,20 +5180,11 @@ long module_slot_hint(const Shared &sh, const std::string &mod, const std::strin
 // IVAR_FLAT: when self in `irep` is statically guaranteed to be an MObj whose ROM layout has `raw` at slot `j`
 // (for `cls` and every subclass in the closed world), return `j` so mrbbc_getiv_f/mrbbc_setiv_f can omit `name` and
 // all runtime layout checks.
-long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+long ivar_flat_slot_body(const Shared &sh, const mrb::Irep &irep, const std::string &raw) {
   if (!g_no_ic || g_module_mode || !g_sym_ids || !g_ivar_slot_hints) return -1;
   if (g_chain_unknown_global || g_subclass_unknown || sh.direct_disabled || sh.dm_id >= 0) return -1;
   if (sh.defined.count("allocate") != 0 || sh.native_names.count("allocate") != 0) return -1;
   if (g_strip_symtab && sh.keep_names.count(raw) != 0) return -1;
-  if (c.kind == Kind::Method) {
-    if (sh.instance_defs.count(&irep) == 0) return -1;
-  } else if (c.kind == Kind::Block) {
-    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
-    const auto f = sh.frame_owner.find(&irep);
-    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
-  } else {
-    return -1;
-  }
   const auto self_cls = g_ivar_self.find(&irep);
   if (self_cls == g_ivar_self.end()) return -1;
   const std::string &cls = self_cls->second;
@@ -5208,6 +5210,19 @@ long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const
       return -1;
   }
   return slot;
+}
+
+long ivar_flat_slot(const Shared &sh, const Ctx &c, const mrb::Irep &irep, const std::string &raw) {
+  if (c.kind == Kind::Method) {
+    if (sh.instance_defs.count(&irep) == 0) return -1;
+  } else if (c.kind == Kind::Block) {
+    if (sh.block_unsafe_all || sh.block_unsafe.count(&irep) != 0) return -1;
+    const auto f = sh.frame_owner.find(&irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else {
+    return -1;
+  }
+  return ivar_flat_slot_body(sh, irep, raw);
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
@@ -6436,6 +6451,40 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   return m;
 }
 
+// VERIFIED_DIRECT: the method a self call of name is predicted to find, for a site that nothing proves (a removal by name, a
+// computed send, define_method and the rest may all rebind it), or -1. A prediction needs no proof: the site asks the
+// runtime's lookup at each call and calls the method direct only when the lookup gives this number (lower_send). The one
+// def of the name in the program; with more than one, the one in the caller's own class or module.
+int predicted_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n) {
+  if (!g_direct_static_sends || g_module_mode || g_no_ic || (c.kind != Kind::Method && c.kind != Kind::Block)) return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
+    return -1;
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  }
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  std::set<int> all, own;
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) continue;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, n)) continue;
+    all.insert(m);
+    if (caller != sh.lexical.end() && !caller->second.empty() && method_home_raw(sh, m) == caller->second) own.insert(m);
+  }
+  const std::set<int> &pick = all.size() == 1 ? all : own;
+  if (pick.size() != 1) return -1;
+  const int m = *pick.begin();
+  Params bp;
+  if (!body_params(*sh.methods[static_cast<std::size_t>(m)], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  return m;
+}
+
 // CALL_INLINE (docs/notes/bc2cpp-unported-rules.md, codegen_call_inline.rb): a direct-bound call of a straight-line callee
 // is lowered as its body, in the caller's frame, instead of being called. The callee's registers are mapped into the
 // caller's frame (Ctx::regmap): the receiver and the argument registers are the call's own registers (no copies), the
@@ -6445,12 +6494,42 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
 constexpr int kInlineCallMaxInsns = 24;
 bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
 
-// Accessors and leaf methods with no calls, closures, or block-return/break opcodes cannot trigger unwind_pending.
-bool method_cannot_unwind(Shared &sh, int m) {
+// Accessors and methods that only run non-unwinding builtins/binary ops or calls to other non-unwinding program methods
+// cannot trigger unwind_pending (non-local return/break).
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting);
+int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in);
+
+bool send_name_cannot_unwind_rec(Shared &sh, const std::string &name, std::set<int> &visiting) {
+  if (g_module_mode) return false;
+  if (sh.native_names.count(name) != 0) return false;
+  if (runtime_id(sh, name)) return false;
+  if (sh.defined.count("method_missing") != 0 || sh.basic_object) return false;
+  if (mruby_object_method_name(name)) return false;
+  if (const auto it = sh.no_unwind_name_cache.find(name); it != sh.no_unwind_name_cache.end()) return it->second;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.empty()) return false;
+  for (const int cm : named->second) {
+    if (!method_cannot_unwind_rec(sh, cm, visiting)) return false;
+  }
+  if (visiting.empty()) sh.no_unwind_name_cache[name] = true;
+  return true;
+}
+
+bool send_name_cannot_unwind(Shared &sh, const std::string &name) {
+  std::set<int> visiting;
+  return send_name_cannot_unwind_rec(sh, name, visiting);
+}
+
+bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting) {
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
   if (sh.accessors.count(m) != 0) return true;
   if (const auto it = sh.no_unwind_cache.find(m); it != sh.no_unwind_cache.end()) return it->second;
-  auto cache = [&](bool v) { return sh.no_unwind_cache[m] = v; };
+  if (visiting.count(m) != 0) return false;
+  visiting.insert(m);
+  auto cache = [&](bool v) {
+    visiting.erase(m);
+    return sh.no_unwind_cache[m] = v;
+  };
   const mrb::Irep *body = method_body(sh, m);
   if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
   std::vector<mrb::Insn> insns;
@@ -6463,9 +6542,21 @@ bool method_cannot_unwind(Shared &sh, int m) {
     switch (in.op) {
       case mrb::OP_SEND:
       case mrb::OP_SEND0:
-      case mrb::OP_SENDB:
       case mrb::OP_SSEND:
-      case mrb::OP_SSEND0:
+      case mrb::OP_SSEND0: {
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) {
+          const unsigned argc = in.args.at(2);
+          if ((argc & 0x0fu) == 15u || (argc >> 4) != 0u) return cache(false);
+        }
+        const std::string name = sym_at(*body, in.args.at(1), in.pc);
+        if (in.op == mrb::OP_SEND && inline_binary(sh, *body, in) >= 0 && sh.defined.count("coerce") == 0 &&
+            (name != "!=" || sh.defined.count("==") == 0)) {
+          break;
+        }
+        if (send_name_cannot_unwind_rec(sh, name, visiting)) break;
+        return cache(false);
+      }
+      case mrb::OP_SENDB:
       case mrb::OP_SSENDB:
       case mrb::OP_SUPER:
       case mrb::OP_CALL:
@@ -6477,6 +6568,11 @@ bool method_cannot_unwind(Shared &sh, int m) {
     }
   }
   return cache(true);
+}
+
+bool method_cannot_unwind(Shared &sh, int m) {
+  std::set<int> visiting;
+  return method_cannot_unwind_rec(sh, m, visiting);
 }
 
 // CALL_INLINE: the operator of a send in an inlined body that is the runtime's own as ADD's is (`&`, `|`, `^`, `>>`, `%`, ...:
@@ -6772,6 +6868,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_GETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_getiv_f\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           // IVAR_MODULE: a module's method inlined here reads its slot (mrbbc_getiv_s), as in its own function
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
@@ -6790,6 +6892,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_SETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
+          const long fslot = sh.instance_defs.count(&body) != 0 ? ivar_flat_slot_body(sh, body, raw) : -1;
+          if (fslot >= 0) {
+            c.line("(eval (call void &\"mrbbc_setiv_f\" " + c.reg(0) + " " + c.reg(x[0]) + " (const int " +
+                   std::to_string(fslot) + ")))");
+            break;
+          }
           const long slot = module_slot_hint(sh, module_of_body(&body), raw);
           if (slot >= 0)
             c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + sym_iv_arg(sh, raw) + " " + c.reg(x[0]) +

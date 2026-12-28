@@ -4395,6 +4395,18 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
 static int const_rom_link(MClass *c, MV *val, long k);
+/* Object.__freeze_constants (mrbbc_freeze_constants): the program says it has booted, and no constant is set, reassigned or removed
+ * again. consts_of_runtime counts the runtime's own lazy set-up (a built-in class made at its first use), which still sets its
+ * constants. */
+static int consts_frozen;
+static int consts_of_runtime;
+static void const_frozen_check(const MClass *c, const char *name) {
+  char msg[400];
+  if (!consts_frozen || consts_of_runtime != 0) return;
+  snprintf(msg, sizeof msg, "can't modify constant %.200s::%.60s: constants are frozen",
+           c->name != NULL && !c->anon ? c->name : "#<anonymous>", name);
+  mrbbc_raise("FrozenError", msg);
+}
 static void const_rom_set(MClass *c, long k, const MV *val);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
@@ -6854,7 +6866,7 @@ static int const_rom_link(MClass *c, MV *val, long k) {
   long sym;
   int obj;
 #if !MRBBC_NO_SYMTAB
-  if (crom == NULL || k < 0 || k >= crom_n) return 0;
+  if (crom == NULL || k < 0 || k >= crom_n || (consts_frozen && consts_of_runtime == 0)) return 0;  /* (frozen: the setconst raises) */
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
   obj = !same_value(val, &e->val);
   if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_total) return 0;
@@ -7015,6 +7027,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (c == NULL) {
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
+    const_frozen_check(outer, name);
     /* Enumerable is loaded from Ruby; the other core types remain runtime-owned, except the class of a gem the build leaves
      * out (mrbgem layers), which the program defines as its own */
     if (outer == object_cls() && core_name(name) && !(native && strcmp(name, "IO") == 0) &&
@@ -7518,6 +7531,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
+  const_frozen_check(c, name);
   MConst *e = const_find(c, name);
   const_put(c, e != NULL ? 0 : intern(name), e, e == NULL && autoload_private(c, name), val);
   const_note(c, name);
@@ -7558,6 +7572,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     mrbbc_raise("NotImplementedError", "a constant of the singleton class of an object is not lowered yet");
   c = cls_of(target);
   check_mutable(target);
+  const_frozen_check(c, name);
   e = const_find_in(cls_xr(c)->sconsts, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
@@ -7579,6 +7594,7 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
   char held[256];
   const char *key = name_cstr(name, held, sizeof held);
   if (tag_of(recv) != MRBBC_CLS) no_method("autoload", recv);
+  const_frozen_check(cls_of(recv), key);
   const int undefined = const_find(cls_of(recv), key) == NULL && (cls_of(recv) == object_cls() ? find_full(key) : find_nested(cls_of(recv), key)) == NULL;
   if (const_find(cls_of(recv), key) == NULL && const_find_in(cls_xr(cls_of(recv))->autoloads, key) == NULL) {
     MConst *e = const_alloc();
@@ -7791,10 +7807,12 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
       {
         MV v;
         set_obj(&v, MRBBC_CLS, nested);
+        const_frozen_check(c, name);
         mrbbc_setconst(recv, persist_name(name), &v);
       }
       e = const_find(c, name);
     }
+    const_frozen_check(c, name);
     meth_epoch++;
     if (e->rom) e = const_own(&c->consts, e);
     e->priv = 1;
@@ -7819,6 +7837,7 @@ void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
 static void const_rom_set(MClass *c, long k, const MV *val) {
 #if !MRBBC_NO_SYMTAB
   if (crom != NULL && k >= 0 && k < crom_n) {
+    const_frozen_check(c, "(literal)");
     const long sym = sym_static_id((long)((const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride))->sym);
     const_put(c, sym, const_find_sym(c->consts, sym), 0, val);
     return;
@@ -7835,6 +7854,14 @@ void mrbbc_setconst_object(const char *name, const MV *val) {
 }
 
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
+
+/* Object.__freeze_constants: from here on a constant set, reassigned, removed, made private or added (a new class or module, an
+ * autoload) raises FrozenError. There is no way back. */
+void mrbbc_freeze_constants(MV *dst, const MV *recv) {
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != object_cls()) no_method("__freeze_constants", recv);
+  consts_frozen = 1;
+  rc_fput(dst, nil_value());
+}
 
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
  * the top level (mrbbc_getconst). A scope that names no class is skipped. The walk reads the scope string in place, by its
@@ -18563,6 +18590,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "ClosedQueueError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
+  consts_of_runtime++;
 #if GC_TENURE
   if (gc_sweeping) abort(); /* an allocation here would take a cell from a free list the sweep has half made */
 #endif
@@ -18611,6 +18639,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_MONITOR_MIXIN || k == BC_SIGNAL) c->is_module = 1;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
+  consts_of_runtime--;
   return c;
 }
 
@@ -23479,6 +23508,9 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
  * layer: the builtin classes appear only where the program added to them, and the layers below it (the core and each gem)
  * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
  * first, as its lists keep them. */
+#ifndef MRBBC_NO_WORLD_DUMP
+#define MRBBC_NO_WORLD_DUMP MRBBC_SMALL_SYMBOLS
+#endif
 static const char *world_path, *world_at;
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
@@ -23488,11 +23520,37 @@ static unsigned char *world_entered;  /* by method number: entered before the en
 static long world_nentered;
 static long *world_order;  /* the method numbers in the order of their first entry */
 static long world_norder, world_caporder;
+#if !MRBBC_NO_WORLD_DUMP
 /* MRBBC_WORLD_DUMP_UNTIL=exit: the world is written when the entry starts, as without it, but the program runs on to its end
  * and the reflective sites are traced (and written, world_file) until then */
 static int world_until_exit;
+#endif
 static FILE *world_file;
 
+/* the name a method number is defined by in its owner (the entry that is not an alias first) */
+static const char *world_def_name(int id, MClass **owner, int *kind) {
+  const MDef *d, *at, *alias = NULL; /* alias: an MDef of the list, never a row (which has no alias owner) */
+  MDef buf;
+  int done = 0;
+  *owner = owner_of(id, kind);
+  if (*owner == NULL) return NULL;
+  at = *kind == OWNER_CLASS_SINGLETON ? (*owner)->sdefs : (*owner)->defs;
+  while ((d = def_step(&at, &done, &buf)) != NULL) {
+    if (d->id != id) continue;
+    if (d->alias_owner == NULL) return d->name;
+    if (alias == NULL) alias = d;
+  }
+  return alias != NULL ? alias->name : NULL;
+}
+/* id is a __super__ method: a core method in the program's eyes */
+static int core_super_id(int id) {
+  MClass *owner;
+  int kind;
+  const char *name = world_def_name(id, &owner, &kind);
+  return name != NULL && strncmp(name, "__super__", 9) == 0;
+}
+
+#if !MRBBC_NO_WORLD_DUMP
 /* The reflective sites (mrbbc_world_site; the lowering's --trace-reflection): each call site of send, public_send, method,
  * respond_to? and the others with a name argument, in a method body, and the names it was called with while the dump traced
  * (the boot, and after the entry under MRBBC_WORLD_DUMP_UNTIL=exit). A site is its body's method number, the path from the
@@ -23572,29 +23630,6 @@ static void world_refs(FILE *f, WorldSet *s, MClass **v, long n) {
     world_ref(f, s, v[i]);
   }
   fputc(']', f);
-}
-/* the name a method number is defined by in its owner (the entry that is not an alias first) */
-static const char *world_def_name(int id, MClass **owner, int *kind);
-/* id is a __super__ method: a core method in the program's eyes */
-static int core_super_id(int id) {
-  MClass *owner;
-  int kind;
-  const char *name = world_def_name(id, &owner, &kind);
-  return name != NULL && strncmp(name, "__super__", 9) == 0;
-}
-static const char *world_def_name(int id, MClass **owner, int *kind) {
-  const MDef *d, *at, *alias = NULL; /* alias: an MDef of the list, never a row (which has no alias owner) */
-  MDef buf;
-  int done = 0;
-  *owner = owner_of(id, kind);
-  if (*owner == NULL) return NULL;
-  at = *kind == OWNER_CLASS_SINGLETON ? (*owner)->sdefs : (*owner)->defs;
-  while ((d = def_step(&at, &done, &buf)) != NULL) {
-    if (d->id != id) continue;
-    if (d->alias_owner == NULL) return d->name;
-    if (alias == NULL) alias = d;
-  }
-  return alias != NULL ? alias->name : NULL;
 }
 static void world_defs(FILE *f, WorldSet *s, const MDef *list) {
   int first = 1, done = 0;
@@ -23914,15 +23949,36 @@ void mrbbc_world_dump_setup(const char *path, const char *at) {
   world_entry_id = world_at != NULL ? -2 : -1;
   atexit(world_at_exit);
 }
+#else
+void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat) {
+  (void)id;
+  (void)path;
+  (void)pc;
+  (void)sym;
+  (void)name;
+  (void)splat;
+}
+int mrbbc_world_dump(const char *path) {
+  (void)path;
+  return 0;
+}
+void mrbbc_world_dump_setup(const char *path, const char *at) {
+  (void)path;
+  (void)at;
+}
+#endif
 
 /* the method number of world_at once it is defined, else -2 */
 static int world_resolve(void) {
   char owner[256];
-  const char *sep = strpbrk(world_at, "#."), *name = sep != NULL ? sep + 1 : world_at;
+  const char *sep, *name;
   MClass *c;
   const MDef *d;
   MDef buf;
   long sym = -2;
+  if (world_at == NULL) return -2;
+  sep = strpbrk(world_at, "#.");
+  name = sep != NULL ? sep + 1 : world_at;
   if (sep == NULL) {
     c = object_cls();
   } else {
@@ -50234,6 +50290,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         if (const_sym(*pp) == sym) {
           MConst *e;
           check_mutable(recv);
+          const_frozen_check(cls_of(recv), key);
           /* a static node's predecessors are static too: unlinking it needs the run up to it on the heap */
           e = const_own(&cls_of(recv)->consts, *pp);
           for (pp = &cls_of(recv)->consts; *pp != e; pp = &(*pp)->next) {
@@ -53179,6 +53236,7 @@ static void uri_init(void) {
   int k;
   size_t i;
   if (uri_ready) return;
+  consts_of_runtime++;
   for (k = 0; k < UC_COUNT; k++) {
     MClass *sup = defs[k].super == -2 ? builtin_cls(BC_STANDARD_ERROR) : defs[k].super >= 0 ? uri_cls[defs[k].super]
                                                                                              : object_cls();
@@ -53206,6 +53264,7 @@ static void uri_init(void) {
     mrbbc_setconst(&roots[0], "RFC3986_PARSER", &roots[1]);
   }
   mrbbc_gc_leave(&frame);
+  consts_of_runtime--;
 }
 
 static MClass *uri_module_cls(void) {
