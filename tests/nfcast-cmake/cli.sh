@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# The command line, build/nfcmake ("nfcxx cmake", tools/cmake): configure with -D and the cache, --build (which configures
+# again after a change), --install with --prefix and --component, -E and -P. run.sh runs this with the program it built.
+#   cli.sh PROGRAM      (CMAKE=cmake cli.sh cmake checks the expectations against CMake itself)
+[ $# = 1 ] || { echo "usage: cli.sh PROGRAM" >&2; exit 2; }
+cm=$(command -v "$1") || { echo "no such program: $1" >&2; exit 2; }
+case $cm in /*) ;; *) cm=$PWD/$cm ;; esac
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+cd "$tmp" || exit 2
+unset CFLAGS CXXFLAGS LDFLAGS CMAKE_GENERATOR CMAKE_BUILD_PARALLEL_LEVEL DESTDIR
+fail=0; n=0
+is() {   # NAME GOT WANT
+  n=$((n + 1))
+  [ "$2" = "$3" ] || { echo "FAIL nfcast-cmake cli: $1"; printf '  got  %s\n  want %s\n' "$2" "$3"; fail=1; }
+}
+
+mkdir -p src/cmake
+cat > src/CMakeLists.txt <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(cli C)
+include(cmake/words.cmake)
+set(WHERE "" CACHE PATH "a path given on the command line")
+option(LOUD "an option" OFF)
+add_custom_command(OUTPUT stamp.h
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/stamp.h.in ${CMAKE_CURRENT_BINARY_DIR}/stamp.h
+  DEPENDS stamp.h.in)
+configure_file(config.h.in config.h)
+add_executable(app main.c stamp.h)
+target_include_directories(app PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+install(TARGETS app DESTINATION bin)
+install(FILES readme DESTINATION share/doc COMPONENT docs)
+EOF
+echo 'set(WORD one)' > src/cmake/words.cmake
+echo '#define STAMP 7' > src/stamp.h.in
+printf '#define WORD "@WORD@"\n#define WHERE "@WHERE@"\n#cmakedefine01 LOUD\n' > src/config.h.in
+printf '#include <stdio.h>\n#include "config.h"\n#include "stamp.h"\nint main(void) { printf("%%s %%d %%d %%d\\n", WORD, LOUD, STAMP, MORE); return 0; }\n' > src/main.c
+echo hello > src/readme
+
+# configure: -D before the project's own cache variables, a relative PATH, flags that the compile and the link both get
+mkdir given
+"$cm" -S src -B b -G Ninja -DWHERE=given -D LOUD:BOOL=ON "-DCMAKE_C_FLAGS=-DMORE=3" > configure.log 2>&1 || { cat configure.log; exit 1; }
+is "the last line of configure" "$(tail -1 configure.log)" "-- Build files have been written to: $tmp/b"
+is "a relative -D path" "$(grep '^WHERE:' b/CMakeCache.txt)" "WHERE:PATH=$tmp/given"
+"$cm" --build b > build.log 2>&1 || { cat build.log; exit 1; }
+is "the program" "$(b/app)" "one 1 7 3"
+
+# the cache keeps what -D said
+"$cm" b > /dev/null 2>&1
+is "a second configure, of the build directory" "$(grep '^LOUD:' b/CMakeCache.txt)" "LOUD:BOOL=ON"
+"$cm" -ULOU* b > /dev/null 2>&1
+is "-U takes a glob" "$(grep '^LOUD:' b/CMakeCache.txt)" "LOUD:BOOL=OFF"
+
+# a change to a file the configure read configures again in --build
+sleep 1
+echo 'set(WORD two)' > src/cmake/words.cmake
+"$cm" --build b > build.log 2>&1 || { cat build.log; exit 1; }
+is "after a change to an included file" "$(b/app)" "two 0 7 3"
+is "nothing left to do" "$("$cm" --build b 2>&1 | tail -1)" "ninja: no work to do."
+"$cm" --build b --target clean > /dev/null 2>&1
+is "--target clean" "$(ls b/app 2>/dev/null)" ""
+"$cm" --build b --clean-first -j 2 -t app > build.log 2>&1 || cat build.log
+is "--clean-first" "$(b/app)" "two 0 7 3"
+
+# --install builds nothing and takes a prefix
+"$cm" --install b --prefix "$tmp/stage with space" > /dev/null 2>&1
+is "--install --prefix" "$(cd "$tmp/stage with space" && find . -type f | sort | tr '\n' ' ')" "./bin/app ./share/doc/readme "
+"$cm" --install b --prefix only --component docs > /dev/null 2>&1
+is "--install --component" "$(cd only && find . -type f | sort | tr '\n' ' ')" "./share/doc/readme "
+"$cm" -S src -B b --install-prefix "$tmp/configured" > /dev/null 2>&1
+"$cm" --build b --target install > /dev/null 2>&1
+is "--install-prefix and --target install" "$(cd configured && find . -type f | sort | tr '\n' ' ')" "./bin/app ./share/doc/readme "
+
+# -P and -E
+printf 'message("${A} ${CMAKE_SCRIPT_MODE_FILE}")\nexecute_process(COMMAND ${CMAKE_COMMAND} -E echo from echo)\n' > s.cmake
+is "-P with -D" "$("$cm" -DA=b -P s.cmake 2>&1)" "b $tmp/s.cmake
+from echo"
+"$cm" -E make_directory d/e && "$cm" -E touch d/e/f && "$cm" -E copy_directory d g
+is "-E copy_directory" "$(find g -type f)" "g/e/f"
+is "-E env and chdir" "$("$cm" -E env K=v "$cm" -E chdir d sh -c 'echo $K $(basename $PWD)')" "v d"
+"$cm" -E rm d/none > /dev/null 2>&1; is "-E rm of a missing file" $? 1
+"$cm" -E rm -f d/none; is "-E rm -f of a missing file" $? 0
+"$cm" -E compare_files src/readme src/stamp.h.in > /dev/null 2>&1; is "-E compare_files" $? 1
+
+# what real projects configure, build and install with
+mkdir -p lib/src lib/include/x lib/include/skip lib/extra
+cat > lib/CMakeLists.txt <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(lib C CXX)
+add_library(ver SHARED src/ver.c)
+set_target_properties(ver PROPERTIES VERSION 1.2.3 SOVERSION 1)
+add_library(cxx STATIC src/cxx.cpp)
+add_executable(use src/use.c)
+target_link_libraries(use ver cxx)
+target_include_directories(use PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+set_source_files_properties(src/use.c PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/late.h)
+add_custom_command(OUTPUT late.h COMMAND ${CMAKE_COMMAND} -E echo "#define LATE 1" > late.h VERBATIM)
+add_custom_command(OUTPUT late.h APPEND COMMAND ${CMAKE_COMMAND} -E touch appended VERBATIM)
+add_custom_target(late DEPENDS late.h)
+add_dependencies(use late)
+add_custom_target(alias ALL ${CMAKE_COMMAND} -E create_symlink use again DEPENDS use)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/w.txt hello)
+file(SHA256 ${CMAKE_CURRENT_BINARY_DIR}/w.txt sum)
+file(RENAME ${CMAKE_CURRENT_BINARY_DIR}/w.txt ${CMAKE_CURRENT_BINARY_DIR}/${sum})
+file(GENERATE OUTPUT gen.txt CONTENT "made")
+add_subdirectory(extra EXCLUDE_FROM_ALL)
+install(TARGETS ver use DESTINATION bin)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/again ${CMAKE_CURRENT_BINARY_DIR}/gen.txt DESTINATION "share$<$<BOOL:0>:/no>")
+install(DIRECTORY include/ DESTINATION include PATTERN skip EXCLUDE)
+EOF
+echo 'install(FILES CMakeLists.txt DESTINATION never)' > lib/extra/CMakeLists.txt
+echo 'int ver(void) { return 3; }' > lib/src/ver.c
+echo 'extern "C" int cxx(void) { return *new int(4); }' > lib/src/cxx.cpp
+printf '#include <stdio.h>\n#include "late.h"\nint ver(void); int cxx(void);\nint main(void) { printf("%%d\\n", ver() + cxx() + LATE); return 0; }\n' > lib/src/use.c
+echo h > lib/include/x/a.h; echo h > lib/include/skip/b.h
+"$cm" -S lib -B lb -G Ninja > configure.log 2>&1 && "$cm" --build lb > build.log 2>&1 || { cat configure.log build.log; exit 1; }
+is "a versioned shared library and a C++ static one, from C" "$(lb/use)" "8"
+is "the soname" "$(cd lb && ls -d libver.so* | tr '\n' ' ')" "libver.so libver.so.1 libver.so.1.2.3 "
+is "add_custom_command(APPEND)" "$(ls lb/appended)" "lb/appended"
+is "file(SHA256) and file(RENAME)" "$(ls lb | grep -c '^2cf24dba')" "1"
+"$cm" --install lb --prefix "$tmp/libstage" > /dev/null 2>&1
+is "what is installed" "$(cd libstage && find . -type f -o -type l | sort | tr '\n' ' ')" \
+  "./bin/libver.so ./bin/libver.so.1 ./bin/libver.so.1.2.3 ./bin/use ./include/x/a.h ./share/again ./share/gen.txt "
+is "links stay links" "$(cd libstage && find . -type l | sort | tr '\n' ' ')" "./bin/libver.so ./bin/libver.so.1 ./share/again "
+
+# what is not supported is refused
+"$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1
+[ "${CMAKE:-}" = cmake ] || is "another generator is refused" "$? $(ls other 2>/dev/null)" "1 "
+
+[ $fail = 0 ] && echo "ok   nfcast-cmake cli: $n checks passed"
+exit $fail

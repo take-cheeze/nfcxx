@@ -1033,7 +1033,7 @@ bool Impl::step(Task& t) {
   const Cmd& c = code->cmds[static_cast<std::size_t>(pc)];
   t.cur_code = code;
   t.cur_idx = pc;
-  if (!t.window.empty() || c.name == "execute_process") {
+  if (!t.window.empty() || (c.name == "execute_process" && !st->sequential)) {
     switch (gate(t, c, pc)) {
       case Gate::Run: break;
       case Gate::Done: return t.st == Task::Ready;

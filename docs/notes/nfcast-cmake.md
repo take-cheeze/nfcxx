@@ -279,8 +279,8 @@ shared library, and `-isystem` for SYSTEM and imported include directories. Obje
 `target_link_libraries` are linked into the target that names them. Assembly sources are compiled, with the C compiler
 and `CMAKE_ASM_FLAGS`, in a project that enables `ASM`.
 
-Not yet: `cmake_install.cmake` (the install steps are written into build.ninja instead), a `cmake` command line
-(`-S`/`-B`, `--build`, `--install`, `-E`), and any other generator.
+Not yet: `cmake_install.cmake` (the install steps are written into build.ninja and `CMakeFiles/nfcast_install.sh`
+instead), and any other generator.
 
 Verified against real CMake 3.28.3: `3rd/edg` configures to the same five files (after path normalization), and `ninja -n all`
 plans the same 660 steps (642 compiles, 650 links including 9 archives) as CMake's own generator.
@@ -313,6 +313,31 @@ The source trees of 44 nixpkgs packages that CMake 3.28.3 configures (with no op
 the compile commands they plan compared source by source, flags as a set (their order, the link commands' flags and the
 build itself are not compared). All 44 configure and 43 plan the same compile commands. The other one differs because
 precompiled headers are not built: each header is passed with `-include` instead.
+
+## The command line: `nfcxx cmake`
+
+`tools/cmake` builds `build/nfcmake` (`ninja -C tools/cmake`; `nfcxx cmake ...` does it on first use), which takes:
+
+| Form | What it does |
+| --- | --- |
+| `[-S src] [-B build] [-D var[:type]=v] [-U glob] [-C script] [-G Ninja] [--toolchain f] [--install-prefix d] [--fresh]`, or one path (a source or a build directory) | configures and generates, keeping the cache in `CMakeCache.txt`; `CFLAGS`, `CXXFLAGS`, `ASMFLAGS` and `LDFLAGS` seed the flags the first time |
+| `--build dir [-t target...] [-j N] [-v] [--clean-first] [--config c] [-- ninja arguments]` | runs ninja, which configures again first when a file the configure read has changed |
+| `--install dir [--prefix d] [--component c]` | installs what is built (`CMakeFiles/nfcast_install.sh`); it builds nothing, as CMake |
+| `-E <command>` | `echo`, `echo_append`, `copy`, `copy_if_different`, `copy_directory`, `make_directory`, `rm`, `remove`, `remove_directory`, `rename`, `touch`, `touch_nocreate`, `create_symlink`, `create_hardlink`, `cat`, `compare_files`, `chdir`, `env`, `sleep`, `time`, `true`, `false`, `tar` and the `*sum` commands (the last two by the host's tools) |
+| `[-D ...] -P script` | runs a script |
+
+`CMAKE_COMMAND` is this program, so custom commands, `ExternalProject` and `FetchContent` run it too. It runs every
+command in script order (`State::sequential`): the dependency graph infers conflicts from the arguments of a process,
+and a script like `ExternalProject`'s git clone steps touches more than its arguments name.
+
+Not there, and refused where asked for: other generators, `--preset`, `--workflow`, `--open`, `-L`, `-N`, the other
+`-E` commands, and `ctest` (so no `test` target). A toolchain file is included before the project's `CMakeLists.txt`
+rather than by `project()`.
+
+Where what is installed differs from CMake's: an export set is one simplified file (no `-noconfig.cmake` beside it), and
+installed programs and libraries keep the build's RPATH, as nothing rewrites it at install.
+
+`tests/nfcast-cmake/cli.sh` checks it; `CMAKE=cmake cli.sh cmake` holds the same expectations against CMake itself.
 
 ## Limitations
 

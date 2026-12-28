@@ -135,6 +135,13 @@ void b_set(Impl& I, Task& t, const Cmd&, Args& a) {
       e.type = type;
       e.doc = doc;
     } else if (it->second.type == "UNINITIALIZED") {
+      // a -D value without a type: a relative path is taken from where cmake runs
+      if ((type == "PATH" || type == "FILEPATH") && !it->second.value.empty() && it->second.value[0] != '/' &&
+          it->second.value.find(';') == std::string::npos) {
+        std::error_code ec;
+        const std::string cwd = std::filesystem::current_path(ec).string();
+        if (!ec && std::filesystem::exists(it->second.value, ec)) it->second.value = I.abs_path(cwd, it->second.value);
+      }
       it->second.type = type;
       it->second.doc = doc;
     }
@@ -2418,7 +2425,12 @@ void b_add_custom_target(Impl& I, Task& t, const Cmd&, Args& a) {
       for (++k; k < a.size(); ++k) srcs.push_back(a[k]);
   if (!srcs.empty()) tg->props["SOURCES"] = join(srcs);
   CustomCmd c;
-  parse_custom(a, 1, c);
+  std::size_t from = a.size() > 1 && a[1] == "ALL" ? 2 : 1;
+  static const std::set<std::string> keys = {"COMMAND", "DEPENDS", "BYPRODUCTS", "WORKING_DIRECTORY", "COMMENT", "JOB_POOL",
+                                             "JOB_SERVER_AWARE", "VERBATIM", "USES_TERMINAL", "COMMAND_EXPAND_LISTS", "SOURCES"};
+  Args spelled(a.begin() + static_cast<std::ptrdiff_t>(from), a.end());
+  if (!spelled.empty() && !keys.count(spelled[0])) spelled.insert(spelled.begin(), "COMMAND");
+  parse_custom(spelled, 0, c);
   if (!c.commands.empty() || !c.deps.empty() || !c.comment.empty()) tg->custom.push_back(std::move(c));
 }
 
@@ -2436,6 +2448,17 @@ void b_add_custom_command(Impl& I, Task& t, const Cmd&, Args& a) {
   }
   parse_custom(a, 0, c);
   if (c.outputs.empty()) err("add_custom_command called with no OUTPUT or TARGET");
+  if (std::find(a.begin(), a.end(), "APPEND") != a.end()) {  // more commands and dependencies for the rule of that output
+    Dir* d = I.dir_of(t);
+    const std::string out = I.abs_path(d->binary, c.outputs[0]);
+    for (CustomCmd& had : d->custom)
+      if (had.when.empty() && !had.outputs.empty() && I.abs_path(d->binary, had.outputs[0]) == out) {
+        for (auto& cmd : c.commands) had.commands.push_back(std::move(cmd));
+        for (auto& dep : c.deps) had.deps.push_back(std::move(dep));
+        return;
+      }
+    err("given APPEND option with output\n\n  " + out + "\n\n  which is not already a custom command output.");
+  }
   I.dir_of(t)->custom.push_back(std::move(c));
 }
 
@@ -3128,7 +3151,37 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "file");
   const std::string& sub = a[0];
   std::string base = cur_source(I, t);
-  if (sub == "DOWNLOAD") {
+  if (sub == "MD5" || sub == "SHA1" || sub == "SHA224" || sub == "SHA256" || sub == "SHA384" || sub == "SHA512") {
+    // file(<HASH> <file> <out>): the digest, from the host's <hash>sum tool
+    need(a, 3, "file");
+    const std::string path = I.abs_path(base, a[1]);
+    const std::string tool = sub == "MD5" ? "md5sum" : sub == "SHA1" ? "sha1sum" : "sha" + sub.substr(3) + "sum";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) err("file " + sub + " failed to read file \"" + path + "\"");
+    ShellRun r = run_shell(tool + " < " + sh_quote(path) + " | cut -d' ' -f1");
+    if (r.status != 0) err("file " + sub + " failed: " + r.out);
+    while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
+    I.set_var(t, a[2], r.out);
+  } else if (sub == "RENAME") {  // file(RENAME <old> <new> [RESULT <v>] [NO_REPLACE])
+    need(a, 3, "file");
+    const std::string from = I.abs_path(base, a[1]), to = I.abs_path(base, a[2]);
+    std::string result_var;
+    bool no_replace = false;
+    for (std::size_t k = 3; k < a.size(); ++k) {
+      if (a[k] == "NO_REPLACE") no_replace = true;
+      else if (a[k] == "RESULT" && k + 1 < a.size()) result_var = a[++k];
+      else err("file RENAME given unknown argument \"" + a[k] + "\"");
+    }
+    std::error_code ec;
+    std::string why;
+    if (no_replace && std::filesystem::exists(to, ec)) why = "NO_REPLACE";
+    else {
+      std::filesystem::rename(from, to, ec);
+      if (ec) why = ec.message();
+    }
+    if (!result_var.empty()) I.set_var(t, result_var, why.empty() ? "0" : why);
+    else if (!why.empty()) err("file RENAME failed to rename\n\n  " + from + "\n\nto\n\n  " + to + "\n\nbecause: " + why + "\n");
+  } else if (sub == "DOWNLOAD") {
     file_download(I, t, a);
   } else if (sub == "COPY") {
     file_copy(I, t, a);
@@ -3198,7 +3251,7 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
       if (!read_text(I, src, data)) err("file(GENERATE) cannot read INPUT:\n  " + src);
       content = data;
     }
-    I.generated_files.push_back({I.abs_path(base, out), content});
+    I.generated_files.push_back({I.abs_path(I.dir_of(t)->binary, out), content});
   } else if (sub == "WRITE" || sub == "APPEND") {
     need(a, 2, "file");
     std::string p = I.abs_path(I.dir_of(t)->binary, a[1]);
