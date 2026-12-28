@@ -10,8 +10,63 @@ namespace {
 
 /* An access through an implicit `this->` is found at the operator; clang-tidy
    names the member after it. */
+/* Moves `d`, found at `at`, to `to` in the same file. */
+void move_back(const SourceBuffer &buf, size_t at, size_t to, Diagnostic &d) {
+  size_t line_start = to == 0 ? 0 : buf.text.rfind('\n', to - 1);
+  line_start = line_start == std::string::npos || to == 0 ? 0 : line_start + 1;
+  for (size_t i = to; i < at; ++i) {
+    if (buf.text[i] == '\n') --d.line;
+  }
+  d.col = static_cast<uint32_t>(to - line_start + 1);
+}
+
+/* Where the declaration that names something at `at` starts. */
+size_t declaration_start(const std::string &t, size_t at) {
+  int parens = 0;
+  size_t p = at;
+  for (; p > 0; --p) {
+    const char c = t[p - 1];
+    if (c == ')') ++parens;
+    if (c == '(') {
+      if (parens == 0) break;
+      --parens;
+    }
+    if (parens == 0 && (c == ';' || c == '{' || c == '}')) break;
+    if (parens == 0 && c == ':' && p > 1 && t[p - 2] != ':' && t[p] != ':') break;
+  }
+  while (p < at) {
+    if (isspace(static_cast<unsigned char>(t[p]))) {
+      ++p;
+    } else if (t.compare(p, 2, "//") == 0 || t[p] == '#') {
+      p = t.find('\n', p);
+    } else if (t.compare(p, 2, "/*") == 0) {
+      p = t.find("*/", p + 2) + 2;
+    } else {
+      break;
+    }
+  }
+  return p < at ? p : at;
+}
+
 bool flow_post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
-  if (d.check != "bugprone-unchecked-optional-access" || entity == nullptr) return true;
+  if (entity == nullptr) return true;
+  if (d.check == "cppcoreguidelines-owning-memory") {
+    if (std::string(entity) == "init") {
+      /* `T *p{new T}` is not such an initialization. */
+      size_t p = at;
+      while (p < buf.text.size() && (isalnum(static_cast<unsigned char>(buf.text[p])) || buf.text[p] == '_')) ++p;
+      while (p < buf.text.size() && isspace(static_cast<unsigned char>(buf.text[p]))) ++p;
+      if (p < buf.text.size() && buf.text[p] == '{') return false;
+      static const std::regex parenthesized("^=?\\s*\\(\\s*new\\b");
+      if (p < buf.text.size() && buf.text[p] == '=' &&
+          std::regex_search(buf.text.substr(p, 16), parenthesized)) {
+        return false;
+      }
+    }
+    move_back(buf, at, declaration_start(buf.text, at), d);
+    return true;
+  }
+  if (d.check != "bugprone-unchecked-optional-access") return true;
   size_t p = at;
   while (p < buf.text.size() && (buf.text[p] == '*' || buf.text[p] == ' ' || buf.text[p] == '(')) ++p;
   d.col += static_cast<uint32_t>(p - at);
@@ -211,7 +266,8 @@ void flow_tokens(const TokenPass &pass) {
 static RegisterExtension reg({{{"bugprone-unchecked-optional-access", 2, false, nullptr},
                                {"abseil-unchecked-statusor-access", 2, false, nullptr},
                                {"altera-single-work-item-barrier", 1, false, nullptr},
-                               {"bugprone-no-escape", 1, false, nullptr}},
+                               {"bugprone-no-escape", 1, false, nullptr},
+                               {"cppcoreguidelines-owning-memory", 2, false, nullptr}},
                               {"abseil-unchecked-statusor-access", "altera-single-work-item-barrier"},
                               {},
                               flow_tokens,

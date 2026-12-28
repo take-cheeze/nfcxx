@@ -1390,3 +1390,491 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace flow
+
+/* cppcoreguidelines-owning-memory: what gsl::owner<> marks. */
+namespace own {
+
+static const char *const check = "cppcoreguidelines-owning-memory";
+
+static bool is_owner(a_type_ptr t) {
+  for (int guard = 0; t != NULL && guard < 32; ++guard) {
+    if (t->kind == tk_typeref) {
+      const char *n = tidy_name(&t->source_corresp);
+      if (n != NULL && strncmp(n, "owner", 5) == 0 && (n[5] == '\0' || n[5] == '<')) {
+        a_scope_ptr p = t->source_corresp.parent_scope;
+        if (p != NULL && p->kind == sck_namespace && p->variant.assoc_namespace != NULL) {
+          const char *ns = tidy_name(&p->variant.assoc_namespace->source_corresp);
+          if (ns != NULL && strcmp(ns, "gsl") == 0) return true;
+        }
+      }
+      t = t->variant.typeref.type;
+      continue;
+    }
+    /* A reference to an owner. */
+    if (t->kind == tk_pointer && (t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference)) {
+      t = t->variant.pointer.type;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+static bool is_null_type(a_type_ptr t) { return t != NULL && skip_typerefs(t)->kind == tk_nullptr; }
+
+static std::string quoted(a_type_ptr t) {
+  if (is_null_type(t)) return "'std::nullptr_t'";
+  /* The owner alias itself is not named. */
+  while (t != NULL && t->kind == tk_typeref && is_owner(t) && t->source_corresp.name != NULL) {
+    t = t->variant.typeref.type;
+  }
+  return tidy_quoted_type(t);
+}
+
+/* Without the conversions nobody wrote. */
+static an_expr_node_ptr implicit_off(an_expr_node_ptr e) { return tidy_as_written(flow::strip(e)); }
+
+static an_expr_node_ptr casts_off(an_expr_node_ptr e) {
+  for (int guard = 0; e != NULL && guard < 16; ++guard) {
+    e = flow::strip(e);
+    if (e == NULL || e->kind != enk_operation || e->variant.operation.operands == NULL) break;
+    const an_expr_operator_kind op = e->variant.operation.kind;
+    if (op != eok_cast && op != eok_parens && op != eok_base_class_cast && op != eok_derived_class_cast) break;
+    e = e->variant.operation.operands;
+  }
+  return e;
+}
+
+static bool creates(an_expr_node_ptr e);
+
+static bool is_global_c(a_routine_ptr r) {
+  a_scope_ptr p = r->source_corresp.parent_scope;
+  return p == NULL || p->kind == sck_file;
+}
+
+static bool creates(an_expr_node_ptr e) {
+  e = casts_off(e);
+  if (e == NULL) return false;
+  if (e->kind == enk_new_delete) return e->variant.new_delete != NULL && e->variant.new_delete->is_new;
+  if (e->kind == enk_temp_init) {
+    a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+    return d != NULL && d->kind == dik_expression && creates(d->variant.expression);
+  }
+  flow::Call c;
+  if (!flow::call_of(e, c)) return false;
+  if (is_global_c(c.routine) && (c.name == "malloc" || c.name == "aligned_alloc" || c.name == "realloc" ||
+                                 c.name == "calloc" || c.name == "fopen" || c.name == "freopen" ||
+                                 c.name == "tmpfile")) {
+    return true;
+  }
+  a_type_ptr f = skip_typerefs(c.routine->type);
+  return f->kind == tk_routine && is_owner(f->variant.routine.return_type);
+}
+
+/* A declaration initialized with exactly such a value: a conversion of the
+   result of `new` is not followed, one of malloc() and the like is. */
+static bool creates_directly(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
+  if (e == NULL) return false;
+  if (e->kind == enk_operation && e->variant.operation.operands != NULL &&
+      (e->variant.operation.kind == eok_cast || e->variant.operation.kind == eok_base_class_cast)) {
+    an_expr_node_ptr in = e->variant.operation.operands;
+    while (in->kind == enk_operation && in->variant.operation.kind == eok_cast && in->variant.operation.operands != NULL) {
+      in = in->variant.operation.operands;
+    }
+    flow::Call c;
+    return flow::call_of(in, c) && creates(in);
+  }
+  return (e->kind == enk_new_delete || e->kind == enk_temp_init || e->kind == enk_operation) && creates(e);
+}
+
+static bool owner_expr(an_expr_node_ptr e) {
+  e = implicit_off(e);
+  if (e == NULL) return false;
+  if (creates(e)) return true;
+  if (e->kind == enk_variable && e->variant.variable.ptr != NULL) return is_owner(e->variant.variable.ptr->type);
+  if (e->kind == enk_operation && e->variant.operation.operands != NULL) {
+    an_expr_node_ptr a = e->variant.operation.operands;
+    const an_expr_operator_kind op = e->variant.operation.kind;
+    if ((op == eok_dot_field || op == eok_points_to_field) && a->next != NULL && a->next->kind == enk_field) {
+      return is_owner(a->next->variant.field.ptr->type);
+    }
+    if ((op == eok_ref_indirect || op == eok_reference_to) && a->next == NULL) return owner_expr(a);
+    if (op == eok_question && a->next != NULL && a->next->next != NULL) {
+      an_expr_node_ptr x = implicit_off(a->next), y = implicit_off(a->next->next);
+      if (x == NULL || y == NULL) return false;
+      const bool xo = owner_expr(x) && !creates(x), yo = owner_expr(y) && !creates(y);
+      return (xo || is_null_type(x->type)) && (yo || is_null_type(y->type)) && (xo || yo);
+    }
+  }
+  return is_owner(e->type);
+}
+
+static bool deref(a_type_ptr t) { return t != NULL && skip_typerefs(t)->kind == tk_pointer; }
+
+static void report(const a_source_position &at, const std::string &msg, const char *move = NULL) {
+  a_source_position p = at;
+  tidy_report(&p, check, msg.c_str(), move);
+}
+
+/* A variable of type `t` starts out as `e`. */
+static void init_of(a_type_ptr t, an_expr_node_ptr e, const a_source_position &decl) {
+  if (e == NULL) return;
+  if (is_owner(t)) {
+    an_expr_node_ptr x = implicit_off(e);
+    if (x != NULL && !owner_expr(x) && !is_null_type(x->type) &&
+        !(x->kind == enk_constant && skip_typerefs(t)->kind == tk_pointer && x->variant.constant.ptr != NULL &&
+          x->variant.constant.ptr->kind == ck_integer)) {
+      report(decl, "expected initialization with value of type 'gsl::owner<>'; got " + quoted(x->type), "decl");
+    }
+  } else if (deref(t) && creates_directly(e)) {
+    report(decl, "initializing non-owner " + quoted(t) + " with a newly created 'gsl::owner<>'", "init");
+  }
+}
+
+static void variable_from(a_variable_ptr v, an_init_kind kind, const an_initializer &init) {
+  if (v == NULL || v->compiler_generated || v->is_parameter || v->type == NULL) return;
+  a_line_number line = 0;
+  if (!tidy_in_primary(&v->source_corresp.decl_position, &line)) return;
+  if (skip_typerefs(v->type)->kind != tk_pointer ||
+      skip_typerefs(v->type)->variant.pointer.is_reference ||
+      skip_typerefs(v->type)->variant.pointer.is_rvalue_reference) {
+    return;
+  }
+  if (kind == initk_dynamic && init.dynamic != NULL) {
+    a_dynamic_init_ptr d = init.dynamic;
+    if (d->kind == dik_expression || d->kind == dik_class_result_via_ctor) {
+      init_of(v->type, d->variant.expression, v->source_corresp.decl_position);
+    }
+  } else if (kind == initk_static && is_owner(v->type) && init.constant != NULL &&
+             init.constant->kind == ck_address) {
+    a_type_ptr from = init.constant->type;
+    report(v->source_corresp.decl_position,
+           "expected initialization with value of type 'gsl::owner<>'; got " + quoted(from), "decl");
+  }
+}
+
+static void variable(a_variable_ptr v) {
+  if (v != NULL && v->init_kind != initk_function_local) variable_from(v, v->init_kind, v->initializer);
+}
+
+static void arguments(a_routine_ptr r, const std::vector<an_expr_node_ptr> &args) {
+  a_type_ptr f = skip_typerefs(r->type);
+  if (f->kind != tk_routine || f->variant.routine.extra_info == NULL) return;
+  a_param_type_ptr p = f->variant.routine.extra_info->param_type_list;
+  for (size_t i = 0; p != NULL && i < args.size(); p = p->next, ++i) {
+    if (!is_owner(p->type) || args[i]->compiler_generated) continue;
+    an_expr_node_ptr x = implicit_off(args[i]);
+    if (x != NULL && !owner_expr(x)) {
+      report(x->expr_range.start, "expected argument of type 'gsl::owner<>'; got " + quoted(x->type));
+    }
+  }
+}
+
+/* The first name in `e` that does not stand for an owner. */
+static bool names_non_owner(an_expr_node_ptr e) {
+  if (e == NULL) return false;
+  if (e->kind == enk_variable) {
+    a_variable_ptr v = e->variant.variable.ptr;
+    return v != NULL && !v->is_this_parameter && !is_owner(v->type);
+  }
+  if (e->kind == enk_routine) return true;
+  if (e->kind == enk_object_lifetime) return names_non_owner(e->variant.object_lifetime.expr);
+  if (e->kind == enk_temp_init) {
+    a_dynamic_init_ptr d = e->variant.init.dynamic_init;
+    return d != NULL && d->kind == dik_expression && names_non_owner(d->variant.expression);
+  }
+  if (e->kind != enk_operation) return false;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+    if (names_non_owner(o)) return true;
+  }
+  return false;
+}
+
+static void expression(an_expr_node_ptr e) {
+  if (e->kind == enk_new_delete) {
+    a_new_delete_supplement_ptr nd = e->variant.new_delete;
+    if (nd != NULL && !nd->is_new && !e->compiler_generated && names_non_owner(nd->arg)) {
+      report(e->expr_range.start,
+             "deleting a pointer through a type that is not marked 'gsl::owner<>'; consider using a smart pointer "
+             "instead");
+    }
+    return;
+  }
+  if (e->kind != enk_operation || e->compiler_generated) return;
+  an_expr_node_ptr a = e->variant.operation.operands;
+  if (e->variant.operation.kind == eok_assign && a != NULL && a->next != NULL) {
+    a_type_ptr t = a->type;
+    if (a->kind == enk_variable && a->variant.variable.ptr != NULL) t = a->variant.variable.ptr->type;
+    an_expr_node_ptr lhs = flow::strip(a);
+    const bool owner = owner_expr(lhs) && !creates(lhs);
+    if (owner) {
+      an_expr_node_ptr x = implicit_off(a->next);
+      if (x != NULL && !owner_expr(x) && !is_null_type(x->type) && x->kind != enk_constant) {
+        report(e->expr_range.start,
+               "expected assignment source to be of type 'gsl::owner<>'; got " + quoted(x->type));
+      }
+    } else if (t != NULL && skip_typerefs(t)->kind == tk_pointer && creates(a->next)) {
+      report(e->expr_range.start,
+             "assigning newly created 'gsl::owner<>' to non-owner " + quoted(t));
+    }
+    return;
+  }
+  flow::Call c;
+  if (!flow::call_of(e, c)) return;
+  arguments(c.routine, c.args);
+  if (is_global_c(c.routine) &&
+      (c.name == "free" || c.name == "realloc" || c.name == "freopen" || c.name == "fclose")) {
+    for (an_expr_node_ptr arg : c.args) {
+      an_expr_node_ptr x = implicit_off(arg);
+      if (x == NULL || x->type == NULL || skip_typerefs(x->type)->kind != tk_pointer || owner_expr(x)) continue;
+      report(e->expr_range.start, "calling legacy resource function without passing a 'gsl::owner<>'");
+      break;
+    }
+  }
+}
+
+/* Walks one routine body. */
+struct Walk {
+  a_routine_ptr routine;
+
+  void constant(a_constant_ptr c) {
+    if (c == NULL) return;
+    if (c->kind == ck_dynamic_init) {
+      dinit(c->variant.dynamic_init.ptr);
+    } else if (c->kind == ck_aggregate) {
+      for (a_constant_ptr e = c->variant.aggregate.first_constant; e != NULL; e = e->next) constant(e);
+    }
+  }
+  void dinit(a_dynamic_init_ptr d) {
+    if (d == NULL) return;
+    switch (d->kind) {
+      case dik_expression:
+      case dik_class_result_via_ctor:
+        expr(d->variant.expression);
+        break;
+      case dik_constructor: {
+        std::vector<an_expr_node_ptr> args;
+        for (an_expr_node_ptr a = d->variant.constructor.args; a != NULL; a = a->next) {
+          args.push_back(a);
+          expr(a);
+        }
+        break;
+      }
+      case dik_lambda:
+      case dik_constant:
+      case dik_nonconstant_aggregate:
+        if (d->variant.constant.lambda != NULL && !d->variant.constant.lambda->is_generic) {
+          walk(d->variant.constant.lambda->lambda_routine);
+        }
+        if (d->kind != dik_lambda) constant(d->variant.constant.ptr);
+        break;
+      default:
+        break;
+    }
+  }
+  static void walk(a_routine_ptr r);
+  void expr(an_expr_node_ptr e) {
+    if (e == NULL) return;
+    expression(e);
+    switch (e->kind) {
+      case enk_temp_init:
+      case enk_lambda:
+        dinit(e->variant.init.dynamic_init);
+        break;
+      case enk_object_lifetime:
+        expr(e->variant.object_lifetime.expr);
+        break;
+      case enk_new_delete:
+        if (e->variant.new_delete != NULL) {
+          for (an_expr_node_ptr a = e->variant.new_delete->arg; a != NULL; a = a->next) expr(a);
+          dinit(e->variant.new_delete->dynamic_init);
+          expr(e->variant.new_delete->number_of_elements);
+        }
+        break;
+      case enk_throw:
+        if (e->variant.throw_info != NULL) dinit(e->variant.throw_info->dynamic_init);
+        break;
+      case enk_condition:
+        if (e->variant.condition != NULL) {
+          if (e->variant.condition->dynamic_init != NULL) variable(e->variant.condition->dynamic_init->variable);
+          dinit(e->variant.condition->dynamic_init);
+          expr(e->variant.condition->expr);
+        }
+        break;
+      case enk_statement:
+        stmts(e->variant.statement);
+        break;
+      case enk_operation:
+        for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) expr(o);
+        break;
+      default:
+        break;
+    }
+  }
+  void returned(a_statement_ptr s) {
+    a_dynamic_init_ptr d = s->variant.return_dynamic_init;
+    an_expr_node_ptr e = s->expr;
+    if (e == NULL && d != NULL && d->kind == dik_expression) e = d->variant.expression;
+    a_type_ptr f = skip_typerefs(routine->type);
+    if (e == NULL || f->kind != tk_routine) return;
+    an_expr_node_ptr x = implicit_off(e);
+    if (x == NULL || !owner_expr(x)) return;
+    a_type_ptr r = f->variant.routine.return_type;
+    if (r == NULL || is_owner(r) || skip_typerefs(r)->kind != tk_pointer) return;
+    const bool lambda = flow::is_lambda_member(routine);
+    report(s->position, "returning a newly created resource of type " + quoted(r) +
+                            " or 'gsl::owner<>' from a " + (lambda ? "lambda" : "function") +
+                            " whose return type is not 'gsl::owner<>'");
+  }
+  void stmts(a_statement_ptr s) {
+    for (; s != NULL; s = s->next) one(s);
+  }
+  void one(a_statement_ptr s) {
+    switch (s->kind) {
+      case stmk_block:
+        stmts(s->variant.block.statements);
+        break;
+      case stmk_decl:
+        for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
+          if (en->entity.kind != iek_variable || en->entity.ptr == NULL) continue;
+          a_variable_ptr v = (a_variable_ptr)en->entity.ptr;
+          variable(v);
+        }
+        break;
+      case stmk_init:
+        if (s->variant.dynamic_init != NULL) {
+          variable(s->variant.dynamic_init->variable);
+          dinit(s->variant.dynamic_init);
+        }
+        break;
+      case stmk_return:
+        returned(s);
+        expr(s->expr);
+        dinit(s->variant.return_dynamic_init);
+        break;
+      case stmk_if:
+        expr(s->expr);
+        stmts(s->variant.if_stmt.then_statement);
+        stmts(s->variant.if_stmt.else_statement);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        expr(s->expr);
+        stmts(s->variant.loop_statement);
+        break;
+      case stmk_for:
+        if (s->variant.for_loop.extra_info != NULL) {
+          stmts(s->variant.for_loop.extra_info->initialization);
+          expr(s->variant.for_loop.extra_info->increment);
+        }
+        expr(s->expr);
+        stmts(s->variant.for_loop.statement);
+        break;
+      case stmk_range_based_for:
+        stmts(s->variant.range_based_for_loop.statement);
+        break;
+      case stmk_switch:
+        expr(s->expr);
+        stmts(s->variant.switch_stmt.body_statement);
+        break;
+      case stmk_try_block:
+        if (s->variant.try_block != NULL) {
+          stmts(s->variant.try_block->statement);
+          for (a_handler_ptr h = s->variant.try_block->handlers; h != NULL; h = h->next) stmts(h->statement);
+        }
+        break;
+      case stmk_expr:
+        expr(s->expr);
+        break;
+      default:
+        break;
+    }
+  }
+};
+
+static std::set<a_routine_ptr> g_walked;
+
+/* Static locals, and the closures the body declares. */
+static void scope_members(a_scope_ptr s) {
+  for (a_local_static_variable_init_ptr i = s->local_static_variable_inits; i != NULL; i = i->next) {
+    variable_from(i->variable, i->init_kind, i->initializer);
+  }
+  for (a_type_ptr t = s->types; t != NULL; t = t->next) {
+    if ((t->kind != tk_class && t->kind != tk_struct) || !tidy_is_lambda_class(t)) continue;
+    a_class_type_supplement_ptr supp = class_type_supp(t);
+    for (an_il_entity_list_entry_ptr e = supp ? supp->member_declarations : NULL; e != NULL; e = e->next) {
+      if (e->entity.kind == iek_routine) Walk::walk((a_routine_ptr)e->entity.ptr);
+    }
+  }
+  for (a_scope_ptr in = s->scopes; in != NULL; in = in->next) {
+    if (in->kind == sck_block) scope_members(in);
+  }
+}
+
+void Walk::walk(a_routine_ptr r) {
+  if (r == NULL || r->compiler_generated || r->is_defaulted || r->is_deleted || !r->defined ||
+      r->is_prototype_instantiation || r->function_def_number == NULL_function_def_number) {
+    return;
+  }
+  a_line_number line = 0;
+  if (!flow::is_lambda_member(r) && !tidy_in_primary(&r->source_corresp.decl_position, &line)) return;
+  if (!g_walked.insert(r).second) return;
+  a_scope_ptr fscope = scope_for_routine_or_null(r);
+  if (fscope == NULL) return;
+  Walk w;
+  w.routine = r;
+  for (a_constructor_init_ptr ci = fscope->variant.routine.constructor_inits; ci != NULL; ci = ci->next) {
+    if (ci->compiler_generated || ci->use_field_initializer || ci->initializer == NULL) continue;
+    w.dinit(ci->initializer);
+    if (ci->kind != cik_field || !is_owner(ci->variant.field->type) || ci->initializer->kind != dik_expression) continue;
+    an_expr_node_ptr x = implicit_off(ci->initializer->variant.expression);
+    if (x != NULL && !owner_expr(x) && !is_null_type(x->type) && x->kind != enk_constant) {
+      report(ci->ctor_init_range.start,
+             "expected initialization of owner member variable with value of type 'gsl::owner<>'; got " +
+                 quoted(x->type));
+    }
+  }
+  w.stmts(fscope->assoc_block);
+  scope_members(fscope);
+}
+
+static void routine_hook(a_routine_ptr r, a_type_ptr) { Walk::walk(r); }
+
+static void type_hook(a_type_ptr t) {
+  if (t->kind != tk_class && t->kind != tk_struct) return;
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (supp == NULL) return;
+  for (an_il_entity_list_entry_ptr e = supp->member_declarations; e != NULL; e = e->next) {
+    if (e->entity.kind == iek_routine && ((a_routine_ptr)e->entity.ptr)->special_kind == sfk_destructor &&
+        !((a_routine_ptr)e->entity.ptr)->compiler_generated) {
+      return;
+    }
+  }
+  const char *n = tidy_name(&t->source_corresp);
+  std::string name = n != NULL ? n : "";
+  name = name.substr(0, name.find('<'));
+  for (a_field_ptr f = t->variant.class_struct_union.field_list; f != NULL; f = f->next) {
+    a_line_number line = 0;
+    if (!is_owner(f->type) || !tidy_in_primary(&f->source_corresp.decl_position, &line)) continue;
+    report(f->source_corresp.decl_position,
+           "member variable of type 'gsl::owner<>' requires the class '" + name +
+               "' to implement a destructor to release the owned resource",
+           "decl");
+  }
+}
+
+static void scope_hook(a_scope_ptr s) {
+  if (s->kind != sck_file && s->kind != sck_namespace) return;
+  for (a_variable_ptr v = s->variables; v != NULL; v = v->next) variable(v);
+}
+
+static RegisterSem reg([] {
+  SemExtension e;
+  e.routine = routine_hook;
+  e.type = type_hook;
+  e.scope = scope_hook;
+  return e;
+}());
+
+}  // namespace own
