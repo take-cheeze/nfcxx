@@ -469,10 +469,24 @@ static a_boolean lib_has_default(an_expr_node_ptr args) {
   return FALSE;
 }
 
+/* The initializations already reported, at the position their context gives. */
+static std::unordered_set<a_dynamic_init_ptr> lib_default_seen;
+
 static void lib_default_ctor(a_dynamic_init_ptr d, const a_source_position &pos) {
-  if (d != NULL && d->kind == dik_constructor && lib_has_default(d->variant.constructor.args)) {
+  if (d != NULL && d->kind == dik_constructor && lib_has_default(d->variant.constructor.args) &&
+      lib_default_seen.insert(d).second) {
     lib_report(pos, "fuchsia-default-arguments-calls", lib_default_msg);
   }
+}
+
+/* A conversion inside a braced list or a `return` is reported at its argument. */
+static void lib_default_element(a_dynamic_init_ptr d) {
+  an_expr_node_ptr a = d->variant.constructor.args;
+  /* A member initializer is reported at the member, which is not recorded. */
+  if (a == NULL || a->generated_default_arg || d->is_constructor_init) return;
+  a_source_position pos = a->expr_range.start;
+  if (pos.seq == 0 && g_element_pos != NULL) pos = *g_element_pos;
+  if (pos.seq != 0) lib_default_ctor(d, pos);
 }
 
 /* ---- llvmlibc ---- */
@@ -534,18 +548,74 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
              "callee");
 }
 
-/* An overloaded operator names its function too; the call has the position. */
+static void lib_report_callee(const a_source_position &pos, const char *n) {
+  lib_report(pos, "llvmlibc-callee-namespace",
+             std::string("'") + n +
+                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+             "callee");
+}
+
+/* An overloaded operator names its function too, at the operator. */
 static void lib_operator_namespace(an_expr_node_ptr expr, const LibCall &c) {
   a_routine_ptr r = c.routine;
-  if (r->special_kind != sfk_operator || r->compiler_generated || c.fn->expr_range.start.seq != 0) return;
+  if (r->special_kind != sfk_operator || expr->compiler_generated) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class)) return;
   const char *n = tidy_name(&r->source_corresp);
   if (n == NULL) return;
-  lib_report(expr->position, "llvmlibc-callee-namespace",
-             std::string("'") + n +
-                 "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
-             "callee");
+  lib_report_callee(expr->position.seq != 0 ? expr->position : expr->expr_range.start, n);
+}
+
+/* A static member function called by name; `obj.f()` is not. */
+static void lib_static_member_namespace(an_expr_node_ptr expr, const LibCall &c) {
+  a_routine_ptr r = c.routine;
+  if (expr->variant.operation.kind != eok_call || expr->variant.operation.operands != c.fn ||
+      r->special_kind != sfk_none || r->compiler_generated || !r->source_corresp.is_class_member) return;
+  a_boolean in_class = FALSE;
+  const char *n = tidy_name(&r->source_corresp);
+  if (n == NULL || lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || !in_class) return;
+  lib_report_callee(c.fn->expr_range.start, n);
+}
+
+/* A trivial copy assignment of a class is a call of its `operator=` too. */
+static void lib_class_assignment(an_expr_node_ptr expr) {
+  if (C_dialect != C_dialect_cplusplus || expr->compiler_generated ||
+      expr->variant.operation.kind != eok_assign) return;
+  a_type_ptr t = expr->type != NULL ? skip_typerefs(expr->type) : NULL;
+  if (t == NULL || (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union)) return;
+  a_boolean in_class = FALSE;
+  if (lib_outer_namespace_is_libc(&t->source_corresp, &in_class)) return;
+  lib_report_callee(expr->position, "operator=");
+}
+
+/* The calls of a range-based for are all at its `:`. */
+static void lib_range_for_namespace(a_statement_ptr s) {
+  a_range_based_for_loop_ptr x = s->variant.range_based_for_loop.extra_info;
+  if (x == NULL || x->ne_call_expr == NULL) return;
+  /* tier2 moves them back from the range to the `:`. */
+  const a_source_position range = x->ne_call_expr->position;
+  an_expr_node_ptr parts[3] = {x->ne_call_expr, x->incr_call_expr, NULL};
+  a_dynamic_init_ptr di = x->iterator != NULL && x->iterator->init_kind == initk_dynamic
+                              ? x->iterator->initializer.dynamic : NULL;
+  if (di != NULL && di->kind == dik_expression) parts[2] = di->variant.expression;
+  if (di != NULL && di->kind == dik_constructor) parts[2] = di->variant.constructor.args;
+  for (an_expr_node_ptr part : parts) {
+    if (part == NULL) continue;
+    lib_mentions(part, [&](an_expr_node_ptr n) {
+      const LibCall c = lib_call_at(n);
+      if (c && c.routine->special_kind == sfk_operator) {
+        a_boolean in_class = FALSE;
+        const char *name = tidy_name(&c.routine->source_corresp);
+        if (name != NULL && !lib_outer_namespace_is_libc(&c.routine->source_corresp, &in_class)) {
+          lib_report(range, "llvmlibc-callee-namespace",
+                     std::string("'") + name +
+                         "' must resolve to a function declared within the namespace defined by the 'LIBC_NAMESPACE' macro",
+                     "rangefor");
+        }
+      }
+      return (a_boolean)FALSE;
+    });
+  }
 }
 
 static void lib_outside(a_source_correspondence *sc) {
@@ -745,6 +815,7 @@ static void lib_expr(an_expr_node_ptr expr) {
   if (expr->kind != enk_operation) return;
   lib_abseil_operation(expr);
   lib_string_find(expr);
+  lib_class_assignment(expr);
   const an_expr_operator_kind op = expr->variant.operation.kind;
   an_expr_node_ptr ops = expr->variant.operation.operands;
   if (op == eok_assign && ops != NULL && ops->next != NULL) {
@@ -770,6 +841,7 @@ static void lib_expr(an_expr_node_ptr expr) {
   const LibCall c = lib_call_at(expr);
   if (!c) return;
   lib_operator_namespace(expr, c);
+  lib_static_member_namespace(expr, c);
   if (lib_has_default(c.args)) {
     lib_report(c.object != NULL ? c.fn->expr_range.start : expr->expr_range.start,
                "fuchsia-default-arguments-calls", lib_default_msg);
@@ -802,6 +874,14 @@ static void lib_expr(an_expr_node_ptr expr) {
 }
 
 static void lib_statement(a_statement_ptr s) {
+  if (s->kind == stmk_range_based_for && !s->compiler_generated) lib_range_for_namespace(s);
+  if (s->kind == stmk_return && s->expr == NULL && !s->compiler_generated) {
+    /* `return x;` converting through a constructor; tier2 moves it past `return`. */
+    a_dynamic_init_ptr r = s->variant.return_dynamic_init;
+    if (r != NULL && r->kind == dik_constructor) {
+      lib_default_ctor(r, s->position);
+    }
+  }
   if (s->kind == stmk_init && s->variant.dynamic_init != NULL) {
     a_dynamic_init_ptr di = s->variant.dynamic_init;
     lib_id_init(di->variable, di, NULL);
@@ -925,5 +1005,6 @@ static RegisterSem lib_reg([] {
   e.routine = lib_routine;
   e.type = lib_type;
   e.scope = lib_scope;
+  e.ctor = lib_default_element;
   return e;
 }());

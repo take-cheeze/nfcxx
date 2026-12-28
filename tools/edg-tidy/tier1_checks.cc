@@ -421,6 +421,7 @@ void check_control_flow(const SourceBuffer &buf,
                         bool do_else_after_ret,
                         std::vector<Diagnostic> &out) {
   const size_t n = toks.size();
+  std::set<size_t> forced_primary, forced_google; /* bodies an earlier branch forces */
   for (size_t i = 0; i < n; ++i) {
     bool is_if = toks[i].is_id("if");
     bool is_for = toks[i].is_id("for");
@@ -463,8 +464,32 @@ void check_control_flow(const SourceBuffer &buf,
     }
 
     /* 2. readability-braces-around-statements */
+    bool keep_primary = true, keep_google = true;
+    if (do_braces && toks[body_start].kind != EDG_TOK_SEMI) {
+      const bool braced = toks[body_start].kind == EDG_TOK_LBRACE;
+      const size_t body_end = find_statement_end(toks, body_start);
+      long long span = 0;
+      bool before_else = false;
+      if (body_end != std::string::npos) {
+        before_else = is_if && body_end + 1 < n && toks[body_end + 1].is_id("else");
+        /* clang-tidy measures a then branch up to its `else`. */
+        span = static_cast<long long>(toks[before_else ? body_end + 1 : body_end].line) -
+               static_cast<long long>(toks[head_end].line);
+      }
+      /* A branch with braces, its own or asked for, asks for them in the branches after it. */
+      auto wanted = [&](long long limit, std::set<size_t> &forced) {
+        const bool inherited = forced.count(is_if ? i : body_start) != 0;
+        const bool report = !braced && (inherited || body_end == std::string::npos || span >= limit);
+        if (before_else && (braced || report || inherited)) forced.insert(body_end + 2);
+        return report;
+      };
+      keep_primary = wanted(option_int("readability-braces-around-statements", "ShortStatementLines", 0),
+                            forced_primary);
+      keep_google = wanted(
+          option_int("google-readability-braces-around-statements", "ShortStatementLines", 1), forced_google);
+    }
     if (do_braces && toks[body_start].kind != EDG_TOK_LBRACE &&
-        toks[body_start].kind != EDG_TOK_SEMI) {
+        toks[body_start].kind != EDG_TOK_SEMI && keep_primary) {
       size_t body_end = find_statement_end(toks, body_start);
       Diagnostic d;
       d.file = buf.path;
@@ -472,11 +497,7 @@ void check_control_flow(const SourceBuffer &buf,
       d.col = toks[head_end].col + toks[head_end].len;
       d.check = "readability-braces-around-statements";
       d.message = "statement should be inside braces";
-      if (body_end != std::string::npos &&
-          static_cast<long long>(toks[body_end].line) - static_cast<long long>(toks[head_end].line) <
-              option_int("readability-braces-around-statements", "ShortStatementLines", 0)) {
-        continue;
-      }
+      if (!keep_google) d.not_alias = "google-readability-braces-around-statements";
       if (body_end != std::string::npos) {
         size_t open_ins = toks[head_end].offset + toks[head_end].len;
         size_t close_ins = toks[body_end].offset + toks[body_end].len;
@@ -1023,6 +1044,9 @@ void check_extra_token_rules(const SourceBuffer &buf,
           Diagnostic d{buf.path, t.line, t.col, "readability-uppercase-literal-suffix",
                        "literal has suffix '" + orig_suf + "', which is not uppercase",
                        {{t.offset + suf, orig_suf.size(), upper_suf}}, false};
+          std::string up = orig_suf;
+          for (char &c : up) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+          if (up != "L" && up != "LL" && up != "LU" && up != "LLU") d.not_alias = "cert-dcl16-c";
           out.push_back(std::move(d));
         }
       }
