@@ -1173,6 +1173,21 @@ bool try_keyword(const std::string& k) {
 }
 
 // The keyword sections of try_compile / try_run, from a[first].
+// One item of try_compile's LINK_LIBRARIES on the compiler's command line.
+void try_library(Impl& I, std::vector<std::string>& out, const std::string& l, int depth) {
+  if (l.empty() || depth > 8 || l == "debug" || l == "optimized" || l == "general") return;
+  if (Target* tg = I.find_target(l)) {
+    if (!tg->alias_of.empty()) return try_library(I, out, tg->alias_of, depth + 1);
+    if (auto it = tg->props.find("IMPORTED_LOCATION"); it != tg->props.end()) out.push_back(sh_quote(it->second));
+    for (const char* p : {"INTERFACE_LINK_OPTIONS", "INTERFACE_LINK_LIBRARIES"})
+      if (auto it = tg->props.find(p); it != tg->props.end())
+        for (const std::string& x : State::split_list(it->second)) try_library(I, out, x, depth + 1);
+    return;
+  }
+  if (l.compare(0, 2, "$<") == 0 || l.find("::") != std::string::npos) return;
+  out.push_back(sh_quote(l[0] == '-' || l.find('/') != std::string::npos ? l : "-l" + l));
+}
+
 TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cmd) {
   TryOpts o;
   std::string section;
@@ -1195,14 +1210,16 @@ TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cm
       } else if (name == "COMPILE_DEFINITIONS") {
         for (const std::string& d : State::split_list(value)) o.defs.push_back(sh_quote(d));  // flags, as written
       } else if (name == "LINK_LIBRARIES") {
-        for (const std::string& l : State::split_list(value)) o.libs.push_back(sh_quote(l));
+        for (const std::string& l : State::split_list(value)) try_library(I, o.libs, l, 0);
       } else if (name.size() > 6 && name.compare(0, 5, "CMAKE") == 0 && name.find("FLAGS") != std::string::npos) {
         o.flags.push_back(value);
       }
     } else if (section == "COMPILE_DEFINITIONS") {
       for (const std::string& d : State::split_list(x)) o.defs.push_back(sh_quote(d));
     }
-    else if (section == "LINK_LIBRARIES") o.libs.push_back(sh_quote(x));
+    else if (section == "LINK_LIBRARIES") {
+      for (const std::string& l : State::split_list(x)) try_library(I, o.libs, l, 0);
+    }
     else if (section == "LINK_OPTIONS") o.link_opts.push_back(sh_quote(x));
     else if (section == "ARGS") o.run_args.push_back(sh_quote(x));
     else if (section == "OUTPUT_VARIABLE") o.out_var = x, section.clear();
@@ -1560,7 +1577,7 @@ Props* props_for(Impl& I, Task* t, int scope, const std::string& obj, Dir* dir, 
       return &tg->props;
     }
     case SS: {
-      std::string p = I.abs_path(t ? cur_source(I, *t) : dir->source, obj);
+      std::string p = I.source_path(t ? cur_source(I, *t) : dir->source, obj);
       if (!create && !dir->sources.count(p)) return nullptr;
       return &dir->sources[p];
     }
@@ -1766,7 +1783,7 @@ std::optional<std::string> Impl::prop_get(int scope, Dir* d, const std::string& 
       return from_dirs(tg->dir);
     }
     case SS: {
-      auto it = d->sources.find(abs_path(d->source, obj));
+      auto it = d->sources.find(source_path(d->source, obj));
       if (it != d->sources.end()) {
         auto p = it->second.find(name);
         if (p != it->second.end()) return p->second;
@@ -1982,7 +1999,7 @@ void b_set_source_files_properties(Impl& I, Task& t, const Cmd&, Args& a) {
   if (dirs.empty()) dirs.push_back(I.dir_of(t));
   for (Dir* d : dirs)
     for (auto& f : files) {
-      Props& pr = d->sources[I.abs_path(cur_source(I, t), f)];
+      Props& pr = d->sources[I.source_path(cur_source(I, t), f)];
       for (auto k = p + 1; k != a.end(); k += 2) pr[*k] = *(k + 1);
     }
 }

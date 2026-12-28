@@ -552,7 +552,7 @@ class Ninja {
     std::vector<std::string> out;
     std::set<std::string> seen;
     for (const std::string& s : split(prop_or(tg, "SOURCES"))) {
-      const std::string src = I_.abs_path(tg->dir->source, genex(s, tg, "", false));
+      const std::string src = I_.source_path(tg->dir->source, genex(s, tg, "", false));
       std::string sl = lang_of(src);
       auto sp = tg->dir->sources.find(src);
       if (sp != tg->dir->sources.end()) {
@@ -595,10 +595,10 @@ class Ninja {
         continue;
       }
       for (std::string& v : split(genex(s, tg, "", false)))
-        if (!v.empty() && listed.insert(I_.abs_path(tg->dir->source, v)).second) src_list.push_back(std::move(v));
+        if (!v.empty() && listed.insert(I_.source_path(tg->dir->source, v)).second) src_list.push_back(std::move(v));
     }
     for (const std::string& s : src_list) {
-      std::string src = I_.abs_path(tg->dir->source, s);
+      std::string src = I_.source_path(tg->dir->source, s);
       std::string sl = lang_of(src);
       auto sp = tg->dir->sources.find(src);
       if (sp != tg->dir->sources.end()) {
@@ -610,7 +610,7 @@ class Ninja {
       if (sl == "CXX") any_cxx = true;
     }
     for (const std::string& s : src_list) {
-      std::string src = I_.abs_path(tg->dir->source, s);
+      std::string src = I_.source_path(tg->dir->source, s);
       if (is_object(src)) {
         objects.push_back(src);
         continue;
@@ -780,6 +780,7 @@ class Ninja {
     else if (truthy(prop_or(tg, "POSITION_INDEPENDENT_CODE"))) put(tg->type == "EXECUTABLE" ? "-fPIE" : "-fPIC");
     if (const std::string vis = prop_or(tg, (lang + "_VISIBILITY_PRESET").c_str()); !vis.empty()) put("-fvisibility=" + vis);
     if (lang == "CXX" && truthy(prop_or(tg, "VISIBILITY_INLINES_HIDDEN"))) put("-fvisibility-inlines-hidden");
+    if (const std::string cf = prop_or(tg, "COMPILE_FLAGS"); !cf.empty()) put(cf);
     for (const std::string& x : op) put(shell_word(x));
     if (sprops) {
       auto it = sprops->find("COMPILE_FLAGS");

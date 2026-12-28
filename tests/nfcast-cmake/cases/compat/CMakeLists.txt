@@ -50,3 +50,14 @@ message("flags ${ok2}")
 include(CMakeDependentOption)
 cmake_dependent_option(DEP "d" ON "BUILD_TESTING;CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR" OFF)
 message("dependent ${DEP}")
+
+# LINK_LIBRARIES names get -l
+include(CheckSymbolExists)
+set(CMAKE_REQUIRED_LIBRARIES m)
+check_symbol_exists(lrintf "math.h" HAVE_LRINTF)
+message("lrintf ${HAVE_LRINTF}")
+
+# a property set on a path with ".." belongs to the same source
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/from/../a.c" PROPERTIES MARK seen)
+get_source_file_property(mark "${CMAKE_CURRENT_BINARY_DIR}/a.c" MARK)
+message("mark ${mark}")

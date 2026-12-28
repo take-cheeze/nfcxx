@@ -1337,6 +1337,12 @@ void Impl::reap_tasks() {
 }
 
 // ---- paths, directories, targets ----------------------------------------------------------------------------------
+std::string Impl::source_path(const std::string& base, const std::string& p) const {
+  std::string r = abs_path(base, p);
+  if (r.size() > 1 && r[0] == '/' && r.find("/.") != std::string::npos) r = abs_path("/", r.substr(1));
+  return r;
+}
+
 std::string Impl::abs_path(const std::string& base, const std::string& p) const {
   if (!p.empty() && (p[0] == '/' || (p.size() > 2 && p[1] == ':'))) return p;
   std::string r = base;

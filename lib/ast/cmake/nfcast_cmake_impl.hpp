@@ -379,6 +379,8 @@ struct Impl {
   Dir* find_dir(Dir* from, const std::string& path);
   Target* find_target(const std::string& name);
   std::string abs_path(const std::string& base, const std::string& p) const;
+  // A source file's full path without "." and "..", which is how sources and their properties are matched.
+  std::string source_path(const std::string& base, const std::string& p) const;
   std::optional<std::string> prop_get(int scope, Dir* d, const std::string& obj, const std::string& name, bool inherit);
   bool inherited(int scope, const std::string& name) const;
   std::optional<std::string> dir_prop(Dir* d, const std::string& name);
