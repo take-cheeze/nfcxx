@@ -69,6 +69,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"readability-magic-numbers", 1, false, nullptr},
       {"misc-redundant-expression", 1, false, nullptr},
       {"misc-definitions-in-headers", 1, false, nullptr},
+      {"misc-header-include-cycle", 1, false, nullptr},
       {"performance-inefficient-string-concatenation", 1, false, nullptr},
       {"performance-inefficient-vector-operation", 1, false, nullptr},
       {"google-build-using-namespace", 1, false, nullptr},

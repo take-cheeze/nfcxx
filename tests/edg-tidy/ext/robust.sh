@@ -40,6 +40,19 @@ out=$(EDG_TIDY_TEST_CRASH=1 "$BIN" --fix --semantic --checks="$C" "$D/c.cc" -- -
 assert_contains "robust: crash, no fixes" "$out" "Fixes have NOT been applied"
 assert_eq "robust: crash, file unchanged" "$(cat "$D/c.cc")" "$(cat "$D/c.orig")"
 
+# A front end that hangs is stopped, with the same result.
+rc=0
+out=$(EDG_TIDY_TEST_HANG=1 EDG_TIDY_SEMANTIC_TIMEOUT=1 "$BIN" --semantic --checks="$C" "$D/c.cc" -- -std=c++20 2>&1) || rc=$?
+assert_eq "robust: hang, exit status" "$rc" 1
+assert_contains "robust: hang, token finding kept" "$out" "c.cc:1:22: warning: $BRACES"
+assert_contains "robust: hang, reported" "$out" "edg-tidy: error: the EDG front end did not finish in 1 s of CPU time"
+
+# A generic lambda under a block-scope using-directive made the front end loop.
+rc=0
+out=$(EDG_TIDY_SEMANTIC_TIMEOUT=60 "$BIN" --semantic --checks='*' "$ROOT/tests/cases/using_directive_nested_namespace.cpp" -- -std=c++17 2>&1) || rc=$?
+assert_eq "robust: using-directive and generic lambda, exit status" "$rc" 0
+assert_not_contains "robust: using-directive and generic lambda, compiles" "$out" "Found compiler error"
+
 # Semantic findings in headers follow the header filter and system headers.
 cat > "$D/inc/own.h" <<'EOF'
 #pragma once

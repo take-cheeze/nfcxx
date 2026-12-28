@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "include_cycle.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
 #include "tier2_checks.h"
@@ -20,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
@@ -291,9 +293,9 @@ bool capture(const std::vector<std::string> &args, std::string &out) {
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* The headers `file` includes that can be found next to it or on -I/-isystem. */
-std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
-  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+/* The -I and the system directories of the flags, and the --preinclude files. */
+void include_dirs(const std::vector<std::string> &flags, std::vector<std::string> &user_dirs,
+                  std::vector<std::string> &sys_dirs, std::vector<std::string> &preincludes) {
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f == "-I" && i + 1 < flags.size()) user_dirs.push_back(flags[++i]);
@@ -301,6 +303,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
     else if (f.rfind("--sys_include=", 0) == 0) sys_dirs.push_back(f.substr(14));
     else if (f == "--preinclude" && i + 1 < flags.size()) preincludes.push_back(flags[++i]);
   }
+}
+
+/* The headers `file` includes that can be found next to it or on -I/-isystem. */
+std::vector<Header> scan_includes(const std::string &file, const std::vector<std::string> &flags) {
+  std::vector<std::string> user_dirs, sys_dirs, preincludes;
+  include_dirs(flags, user_dirs, sys_dirs, preincludes);
   std::vector<Header> found;
   std::set<std::string> seen = {absolute_path(file)};
   std::vector<Header> todo = {{absolute_path(file), false}};
@@ -346,10 +354,12 @@ std::vector<Header> scan_includes(const std::string &file, const std::vector<std
   return found;
 }
 
-/* The scan ignores #if, so ask the host preprocessor which of them are read. */
-void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
-                       const std::vector<std::string> &flags) {
-  std::vector<std::string> args = {is_cpp ? "g++" : "gcc", "-M", "-MG", "-x", is_cpp ? "c++" : "c"};
+/* The host preprocessor's command line for `file`, with `mode` as what to make. */
+std::vector<std::string> host_preprocessor(const std::vector<std::string> &mode, const std::string &file, bool is_cpp,
+                                           const std::vector<std::string> &flags) {
+  std::vector<std::string> args = {is_cpp ? "g++" : "gcc"};
+  args.insert(args.end(), mode.begin(), mode.end());
+  args.insert(args.end(), {"-x", is_cpp ? "c++" : "c"});
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string &f = flags[i];
     if (f.rfind("--sys_include=", 0) == 0) {
@@ -365,6 +375,13 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
     }
   }
   args.push_back(file);
+  return args;
+}
+
+/* The scan ignores #if, so ask the host preprocessor which of them are read. */
+void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bool is_cpp,
+                       const std::vector<std::string> &flags) {
+  const std::vector<std::string> args = host_preprocessor({"-M", "-MG"}, file, is_cpp, flags);
   std::string out;
   if (!capture(args, out)) return;
   std::set<std::string> deps;
@@ -586,8 +603,26 @@ std::string how_it_died(int status) {
   return "exited unexpectedly (status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
 }
 
-/* The semantic checks, in a child process: a crash of the front end must not
-   lose the findings made so far. */
+/* Seconds of CPU time that the front end may take on one file, so that a loop in
+   it cannot hang edg-tidy; EDG_TIDY_SEMANTIC_TIMEOUT changes it, 0 removes it. */
+rlim_t semantic_cpu_limit() {
+  const char *env = std::getenv("EDG_TIDY_SEMANTIC_TIMEOUT");
+  if (env == nullptr || *env == '\0') return 300;
+  return static_cast<rlim_t>(std::strtoul(env, nullptr, 10));
+}
+
+/* The kernel ends this process at the limit. The soft and hard limits are the
+   same because EDG catches the SIGXCPU of a soft one. */
+void limit_cpu_time(rlim_t seconds) {
+  struct rlimit lim;
+  if (seconds == 0 || getrlimit(RLIMIT_CPU, &lim) != 0) return;
+  if (lim.rlim_max != RLIM_INFINITY) seconds = std::min(seconds, lim.rlim_max);
+  lim.rlim_cur = lim.rlim_max = seconds;
+  setrlimit(RLIMIT_CPU, &lim);
+}
+
+/* The semantic checks, in a child process: a crash or a hang of the front end
+   must not lose the findings made so far. */
 void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, const std::vector<std::string> &flags,
                          const std::string &edg_base_dir, const CheckFilter &filter,
                          const std::vector<std::string> &headers, std::vector<Diagnostic> &diags, FileResult &res) {
@@ -598,6 +633,7 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
                   "; its semantic checks are missing, the token checks are unaffected.\n";
     res.crashed = res.failed = true;
   };
+  const rlim_t cpu_limit = semantic_cpu_limit();
   int fd[2];
   pid_t pid = -1;
   if (pipe(fd) == 0) {
@@ -617,6 +653,11 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
     close(fd[0]);
     /* For the tests: die as a front-end crash would. */
     if (std::getenv("EDG_TIDY_TEST_CRASH") != nullptr) std::raise(SIGSEGV);
+    limit_cpu_time(cpu_limit);
+    /* For the tests: loop as a hung front end would. */
+    if (std::getenv("EDG_TIDY_TEST_HANG") != nullptr) {
+      for (volatile bool hang = true; hang;) {}
+    }
     std::vector<Diagnostic> found;
     std::vector<std::string> crashed;
     const bool ok = run_tier2_checks(buf, is_cpp, is_cuda, flags, edg_base_dir, filter, headers, found, crashed);
@@ -634,10 +675,14 @@ void run_semantic_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda, con
   const std::string data = drain(fd[0]);
   close(fd[0]);
   int status = 0;
-  waitpid(pid, &status, 0);
+  struct rusage usage = {};
+  wait4(pid, &status, 0, &usage);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || data.size() < 5 ||
       data.compare(data.size() - 5, 5, "3:end") != 0) {
-    failed(how_it_died(status), absolute_path(buf.path));
+    const auto cpu = static_cast<rlim_t>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec);
+    const bool timed_out = cpu_limit != 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && cpu + 1 >= cpu_limit;
+    failed(timed_out ? "did not finish in " + std::to_string(cpu_limit) + " s of CPU time" : how_it_died(status),
+           absolute_path(buf.path));
     return;
   }
   Reader in{data};
@@ -733,6 +778,34 @@ FileResult process_single_file(const std::string &file_path,
       } else {
         to->push_back(std::move(d));
       }
+    }
+  }
+  /* misc-header-include-cycle: it needs the order the files are read in. */
+  if (check_filter.is_enabled("misc-header-include-cycle") && !is_cuda) {
+    std::vector<std::string> user_dirs, sys_dirs, preincludes;
+    include_dirs(flags, user_dirs, sys_dirs, preincludes);
+    std::string out; /* used even if it fails: an unguarded cycle never ends */
+    capture(host_preprocessor({"-E", "-dI"}, file_path, is_cpp, flags), out);
+    std::map<std::string, std::vector<Diagnostic>> filtered; /* headers not in `header_bufs` */
+    const auto ignored = cfg.options.find("misc-header-include-cycle.IgnoredFilesList");
+    for (const IncludeCycle &c :
+         find_include_cycles(out, file_path, user_dirs, sys_dirs, ignored == cfg.options.end() ? "" : ignored->second)) {
+      Diagnostic d{c.path, c.line, c.col, "misc-header-include-cycle", c.message, {}, false};
+      if (c.path == absolute_path(file_path)) {
+        d.file = buf.path;
+        diags.push_back(std::move(d));
+        continue;
+      }
+      const auto at = std::find(header_paths.begin(), header_paths.end(), c.path);
+      if (at != header_paths.end()) {
+        header_diags[static_cast<size_t>(at - header_paths.begin())].push_back(std::move(d));
+      } else if (c.from_main) {
+        filtered[c.path].push_back(std::move(d));
+      }
+    }
+    for (auto &[path, found] : filtered) {
+      SourceBuffer hbuf;
+      if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
     }
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res);
