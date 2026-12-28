@@ -23,6 +23,11 @@ and the caches) and `nfcxx-nix-build` (mounted over the tree's `build/`, so that
 touch the Mac's). A volume is a disk of the VM: only one command at a time can use them. `container volume delete
 nfcxx-nix nfcxx-nix-build` starts over. What Nix builds is Linux software.
 
+A flake in the current directory is the Mac's own files: `flake.lock` and `result` are written there. In a git repository
+the top of the tree and, for a worktree, the repository's `.git` are mounted read-only as well. A flake elsewhere needs
+`-v DIR:DIR`. `result` points into the store on the
+volume (`/nix-data/store/nix/store/...`): a later command in the VM can follow it, the Mac cannot.
+
 ## Windows
 
 `container` has no display support, and a VM cannot connect to a Unix socket on the Mac (a socket file in a mounted

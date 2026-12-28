@@ -100,6 +100,12 @@ if NIX_COMMANDS.include?(command[0]) || command[0] == "nfcxx"
       mounts += ["-v", "#{volume}:#{path}"]
     end
     env += ["-e", "NFCXX_NIX_STORE=/nix-data/store", "-e", "XDG_CACHE_HOME=/nix-data/cache"]
+    # A flake in a git repository is read through git: from below the top, and in a worktree (whose .git is elsewhere),
+    # git needs directories outside the current one.
+    git = IO.popen(%w[git rev-parse --path-format=absolute --show-toplevel --git-common-dir], err: File::NULL, &:read)
+    git.lines(chomp: true).each do |dir|
+      mounts += ["-v", "#{dir}:#{dir}:ro"] unless "#{dir}/".start_with?("#{cwd}/") || "#{root}/".start_with?("#{dir}/")
+    end
   end
 end
 options[:volumes].each { |v| mounts += ["-v", v] }
