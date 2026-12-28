@@ -6332,11 +6332,11 @@ bool method_cannot_unwind_rec(Shared &sh, int m, std::set<int> &visiting);
 int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in);
 
 bool send_name_cannot_unwind_rec(Shared &sh, const std::string &name, std::set<int> &visiting) {
-  if (g_module_mode) { if (std::getenv("DBG_UW")) std::cerr << "UW name " << name << ": module\n"; return false; }
-  if (sh.native_names.count(name) != 0) { if (std::getenv("DBG_UW")) std::cerr << "UW name " << name << ": native\n"; return false; }
-  if (runtime_id(sh, name)) { if (std::getenv("DBG_UW")) std::cerr << "UW name " << name << ": rtid\n"; return false; }
-  if (sh.defined.count("method_missing") != 0 || sh.basic_object) { if (std::getenv("DBG_UW")) std::cerr << "UW name " << name << ": mm/bo\n"; return false; }
-  if (mruby_object_method_name(name)) { if (std::getenv("DBG_UW")) std::cerr << "UW name " << name << ": obj\n"; return false; }
+  if (g_module_mode) return false;
+  if (sh.native_names.count(name) != 0) return false;
+  if (runtime_id(sh, name)) return false;
+  if (sh.defined.count("method_missing") != 0 || sh.basic_object) return false;
+  if (mruby_object_method_name(name)) return false;
   if (const auto it = sh.no_unwind_name_cache.find(name); it != sh.no_unwind_name_cache.end()) return it->second;
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end() || named->second.empty()) return false;
