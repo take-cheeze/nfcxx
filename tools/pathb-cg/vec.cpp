@@ -408,15 +408,22 @@ struct Vectorizer {
     const Rng t = i.sign ? Rng{-(top / 2), top / 2 - 1} : Rng{0, top - 1};
     return a.lo >= t.lo && a.hi <= t.hi ? a : t;
   }
+  static Rng loaded64(const Ins &i) {   // a load into an l of fewer than 8 bytes: what those bytes, so extended, can be
+    if (i.size < 1 || i.size > 4) return any64();
+    const int64_t top = 1ll << (8 * i.size);
+    return i.sign ? Rng{-(top / 2), top / 2 - 1} : Rng{0, top - 1};
+  }
   Rng range64(Ref r) {
     if (r < 0) return f.isnum(r) ? Rng{f.num(r), f.num(r)} : any64();
     if (r == 0) return any64();
     if (info[r].k == Lane && f.tmp[r].cls == L) return wide[(size_t)r];
     const Ins *d = info[r].k == Lin ? nullptr : def(r);
+    if (d && d->op == Load && d->cls == L) return loaded64(*d);
     return d && d->op == Ext && d->cls == L && d->size <= 4 ? extended(*d) : any64();
   }
   Rng wider(const Ins &i) {
     if (i.op == Ext) return i.size <= 4 ? extended(i) : any64();
+    if (i.op == Load && i.cls == L) return loaded64(i);
     if (i.op != Add && i.op != Sub && i.op != Neg && i.op != Mul && i.op != And && i.op != Shl && i.op != Shr && i.op != Sar && i.op != Select) return any64();
     const Rng a = range64(i.a), b = i.b ? range64(i.b) : any64();
     const int k = f.isnum(i.b) ? (int)(f.num(i.b) & 63) : -1;
