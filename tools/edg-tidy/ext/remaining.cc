@@ -603,8 +603,182 @@ bool sizeof_size(const std::string &t, size_t at) {
   return false;
 }
 
+/* ---- fuchsia-temporary-objects, zircon-temporary-objects ---- */
+
+struct FileClass {
+  std::string qualified;
+  bool constructor = false, destructor = false;
+};
+
+/* Is the brace at `i` of a namespace (1), a class (2) or anything else (0)? */
+int brace_kind(const std::vector<Tok> &k, size_t i, std::string *name) {
+  size_t j = i;
+  while (j > 0 && k[j - 1].text != ";" && k[j - 1].text != "{" && k[j - 1].text != "}" && k[j - 1].text != ")" &&
+         k[j - 1].text != "(" && k[j - 1].text != "=") {
+    --j;
+    const std::string &w = k[j].text;
+    if (w == "namespace" || w == "class" || w == "struct" || w == "union") {
+      if (j > 0 && k[j - 1].text == "enum") return 0;
+      size_t n = j + 1;
+      while (n < i && k[n].kind == EDG_TOK_IDENTIFIER && n + 1 < i && k[n + 1].text == "::") n += 2;
+      if (n < i && k[n].kind == EDG_TOK_IDENTIFIER) *name = k[n].text;
+      return w == "namespace" ? 1 : 2;
+    }
+  }
+  return 0;
+}
+
+struct Scopes {
+  std::vector<std::pair<int, std::string>> stack;
+  bool code() const {
+    for (const auto &s : stack) {
+      if (s.first == 0) return true;
+    }
+    return false;
+  }
+  void step(const std::vector<Tok> &k, size_t i) {
+    if (k[i].text == "{") {
+      std::string name;
+      const int kind = brace_kind(k, i, &name);
+      stack.push_back({kind, name});
+    } else if (k[i].text == "}" && !stack.empty()) {
+      stack.pop_back();
+    }
+  }
+};
+
+std::unordered_map<std::string, FileClass> file_classes(const std::vector<Tok> &k) {
+  std::unordered_map<std::string, FileClass> out;
+  Scopes sc;
+  for (size_t i = 0; i < k.size(); ++i) {
+    sc.step(k, i);
+    if (k[i].text == "{" && !sc.stack.empty() && sc.stack.back().first == 2 && !sc.stack.back().second.empty()) {
+      std::string q;
+      for (const auto &s : sc.stack) {
+        if (s.first != 0 && !s.second.empty()) q += (q.empty() ? "" : "::") + s.second;
+      }
+      out[sc.stack.back().second].qualified = q;
+    } else if (!sc.stack.empty() && sc.stack.back().first == 2 && i + 1 < k.size() && k[i + 1].text == "(" &&
+               k[i].text == sc.stack.back().second && i > 0) {
+      const std::string &p = k[i - 1].text;
+      if (p == "~") out[k[i].text].destructor = true;
+      else if (p == "{" || p == ";" || p == "}" || p == ":" || p == "explicit" || p == "constexpr" ||
+               p == "inline") {
+        out[k[i].text].constructor = true;
+      }
+    }
+  }
+  return out;
+}
+
+/* Is the `:` or `,` before `i` part of a constructor's initializer list? */
+bool in_mem_init(const std::vector<Tok> &k, size_t i) {
+  int depth = 0, questions = 0;
+  for (size_t j = i; j > 0; --j) {
+    const std::string &w = k[j - 1].text;
+    if (w == ")" || w == "}" || w == "]") ++depth;
+    else if (w == "(" || w == "{" || w == "[") {
+      if (depth == 0) return false;
+      --depth;
+    } else if (depth != 0) {
+      continue;
+    } else if (w == ";") {
+      return false;
+    } else if (w == "?") {
+      ++questions;
+    } else if (w == ":") {
+      if (questions-- > 0) return false;
+      return j > 1 && (k[j - 2].text == ")" || k[j - 2].text == "noexcept" || k[j - 2].text == "try");
+    }
+  }
+  return false;
+}
+
+void temporary_objects(const TokenPass &pass, const char *check) {
+  const std::vector<std::string> names = option_list(check, "Names", "");
+  if (names.empty()) return;
+  const std::vector<Tok> &k = pass.toks;
+  const auto classes = file_classes(k);
+  Scopes sc;
+  for (size_t i = 0; i < k.size(); ++i) {
+    sc.step(k, i);
+    if (k[i].kind != EDG_TOK_IDENTIFIER) continue;
+    const std::string &w = k[i].text;
+    for (const std::string &n : names) {
+      const size_t c = n.rfind("::");
+      if (w != (c == std::string::npos ? n : n.substr(c + 2))) continue;
+      /* The qualifiers written before the name must be the pattern's. */
+      size_t start = i;
+      std::string written = w;
+      while (start >= 2 && k[start - 1].text == "::" && k[start - 2].kind == EDG_TOK_IDENTIFIER) {
+        start -= 2;
+        written = k[start].text + "::" + written;
+      }
+      if (start != i && k[i - 2].text == w) break; /* a constructor's definition */
+      const std::string &longer = written.size() > n.size() ? written : n;
+      const std::string &shorter = written.size() > n.size() ? n : written;
+      if (longer.size() != shorter.size() &&
+          longer.compare(longer.size() - shorter.size() - 2, std::string::npos, "::" + shorter) != 0) {
+        break;
+      }
+      if (start > 0 && k[start - 1].text == "::") --start;
+      size_t open = i + 1;
+      std::string targs;
+      if (open < k.size() && k[open].text == "<") {
+        int depth = 0;
+        for (; open < k.size(); ++open) {
+          const std::string &t = k[open].text;
+          targs += (t == "," ? ", " : t);
+          if (t == "<") ++depth;
+          if (t == ">") --depth;
+          if (t == ">>") depth -= 2;
+          if (depth <= 0 || t == ";") break;
+        }
+        ++open;
+      }
+      if (open >= k.size() || (k[open].text != "(" && k[open].text != "{") || start == 0) break;
+      const size_t close = find_matching(k, open);
+      if (close == std::string::npos) break;
+      const std::string &p = k[start - 1].text;
+      const bool statement = p == "{" || p == ";" || p == "}" || p == ")" || p == "else" || p == "do";
+      bool expression = p == "=" || p == "(" || p == "return" || p == "?" || p == "throw" || p == "+" ||
+                        p == "[" || p == "&&" || p == "||" || p == "==" || p == "<<";
+      if (p == "," || p == ":") expression = !in_mem_init(k, start) && (p == "," || sc.code());
+      /* `T(x);` declares x, but `T(1);` cannot. */
+      const bool literal = open + 1 < close && k[open + 1].kind != EDG_TOK_IDENTIFIER &&
+                           !k[open + 1].text.empty() &&
+                           (isdigit((unsigned char)k[open + 1].text[0]) || k[open + 1].text[0] == '"');
+      if (statement) expression = sc.code() && (close == open + 1 || k[open].text == "{" || literal ||
+                                                (close + 1 < k.size() && k[close + 1].text == "."));
+      if (p == "{" && !sc.stack.empty() && sc.stack.back().first == 2) expression = false;
+      if (!expression) break;
+      /* `T(x)` is a cast, which clang-tidy misses when T has a destructor. */
+      int depth = 0;
+      size_t commas = 0;
+      for (size_t j = open + 1; j < close; ++j) {
+        if (k[j].text == "(" || k[j].text == "{" || k[j].text == "[") ++depth;
+        if (k[j].text == ")" || k[j].text == "}" || k[j].text == "]") --depth;
+        if (depth == 0 && k[j].text == ",") ++commas;
+      }
+      const auto it = classes.find(w);
+      const bool single = k[open].text == "(" && close > open + 1 && commas == 0;
+      if (single && it != classes.end() && it->second.destructor) break;
+      /* Braces around values of an aggregate construct nothing. */
+      if (it != classes.end() && !it->second.constructor && k[open].text == "{") break;
+      std::string type = it != classes.end() && targs.empty() ? it->second.qualified : written;
+      if (c != std::string::npos && written.size() < n.size() && it == classes.end()) type = n;
+      pass.report(k[start], check, "creating a temporary object of type '" + type + targs + "' is prohibited");
+      break;
+    }
+  }
+}
+
 void tokens(const TokenPass &pass) {
   if (pass.filter.is_enabled(kNaming)) naming_macros(pass);
+  if (!pass.is_cpp) return;
+  if (pass.filter.is_enabled("fuchsia-temporary-objects") || pass.filter.is_enabled("zircon-temporary-objects")) {
+    temporary_objects(pass, "fuchsia-temporary-objects");
+  }
 }
 
 bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
@@ -622,12 +796,15 @@ static RegisterExtension reg({{{"readability-identifier-naming", 1, false, nullp
                                REM_SEM("bugprone-raw-memory-call-on-non-trivial-type"),
                                REM_SEM("portability-restrict-system-includes"),
                                REM_SEM("portability-template-virtual-member-function"),
-                               REM_SEM("misc-confusable-identifiers")},
+                               REM_SEM("misc-confusable-identifiers"),
+                               {"fuchsia-temporary-objects", 1, false, nullptr},
+                               {"zircon-temporary-objects", 1, false, "fuchsia-temporary-objects"}},
                               {"readability-identifier-naming", "portability-restrict-system-includes",
                                "bugprone-default-operator-new-on-overaligned-type", "cert-mem57-cpp",
                                "bugprone-raw-memory-call-on-non-trivial-type",
-                               "portability-template-virtual-member-function", "misc-confusable-identifiers"},
-                              {"cert-mem57-cpp"},
+                               "portability-template-virtual-member-function", "misc-confusable-identifiers",
+                               "fuchsia-temporary-objects", "zircon-temporary-objects"},
+                              {"cert-mem57-cpp", "zircon-temporary-objects"},
                               tokens,
                               post});
 

@@ -223,6 +223,7 @@ p.cc:1:83: warning: invalid case style for global variable '__reserved_x' [reada
 p.cc:2:9: warning: invalid case style for macro definition 'lower_mac' [readability-identifier-naming]
 REM_EOF
 
+
 # the other checks
 cat > "$TMP/rem/cf_c" <<'REM_EOF'
 Checks: '-*,misc-confusable-identifiers'
@@ -382,4 +383,88 @@ rem_case "restrict system includes" "$TMP/rem/s.cc" "$TMP/rem/cf_s" c++17 <<'REM
 s.cc:2:1: warning: system include stdlib.h not allowed [portability-restrict-system-includes]
 s.cc:4:1: warning: system include math.h not allowed [portability-restrict-system-includes]
 s.cc:6:1: warning: system include vector not allowed [portability-restrict-system-includes]
+REM_EOF
+cat > "$TMP/rem/cf_t" <<'REM_EOF'
+Checks: '-*,fuchsia-temporary-objects'
+CheckOptions:
+  fuchsia-temporary-objects.Names: 'NS::Foo;Bar;Agg;Tm'
+REM_EOF
+cat > "$TMP/rem/t.cc" <<'REM_EOF'
+namespace NS { struct Foo { Foo(); Foo(int); void m(); int v; }; }
+struct Bar { Bar(); ~Bar(); };
+struct Agg { int a; };
+void take(const NS::Foo &);
+NS::Foo make() { return NS::Foo(1); }
+NS::Foo glob = NS::Foo(2);
+void f() {
+  NS::Foo a;
+  NS::Foo b(1);
+  NS::Foo c = NS::Foo(3);
+  take(NS::Foo(4));
+  NS::Foo();
+  NS::Foo{}.m();
+  take(5);
+  auto *p = new NS::Foo(6);
+  Bar();
+  int x = Agg{1}.a;
+  const NS::Foo &r = NS::Foo(7);
+  make();
+}
+REM_EOF
+rem_case "temporary objects" "$TMP/rem/t.cc" "$TMP/rem/cf_t" c++17 <<'REM_EOF'
+t.cc:10:15: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:11:8: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:12:3: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:13:3: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:16:3: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t.cc:18:22: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:5:25: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t.cc:6:16: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+REM_EOF
+cat > "$TMP/rem/t2.cc" <<'REM_EOF'
+namespace NS { struct Foo { Foo(); Foo(int); void m(); int v; }; 
+Foo mk() { Foo(1).m(); return Foo(); } }
+struct Bar { Bar(); Bar(int); ~Bar(); Bar(const Bar&); static Bar s(); };
+// a
+// b
+struct Der : Bar { Der() : Bar(1) {} Der(int) : Bar{}, m(Bar(2)) {} Bar m; Bar operator()(); };
+using NS::Foo;
+template <class T> struct Tm { Tm(); Tm(int); };
+void take(const Bar &);
+void f(bool c) {
+  Bar(); Bar{};
+  Bar a = Bar(), b = Bar{1};
+  Bar d(Bar(3));
+  take(c ? Bar(1) : Bar(2));
+  auto l = [] { return Bar(); };
+  throw Bar();
+  Tm<int>(); Tm<int> t; Tm<int>(1); 
+  (void)sizeof(Bar(1));
+  Bar *p = new Bar(); delete p;
+  (void)Bar();
+  if (c) Bar(); else Bar();
+  for (;;) Bar(4);
+}
+struct Zed : Tm<int> { Zed() : Tm<int>() {} };
+struct Agg { int a; }; int g = Agg{1}.a + Agg().a + Agg{}.a;
+decltype(Bar()) *dd;
+Bar h(Bar (x), int);
+typedef Bar Fn(Bar(int));
+REM_EOF
+rem_case "temporary object forms" "$TMP/rem/t2.cc" "$TMP/rem/cf_t" c++17 <<'REM_EOF'
+t2.cc:11:10: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:11:3: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:12:11: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:12:22: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:15:24: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:16:9: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:17:25: warning: creating a temporary object of type 'Tm<int>' is prohibited [fuchsia-temporary-objects]
+t2.cc:17:3: warning: creating a temporary object of type 'Tm<int>' is prohibited [fuchsia-temporary-objects]
+t2.cc:20:9: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:21:10: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:21:22: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:25:43: warning: creating a temporary object of type 'Agg' is prohibited [fuchsia-temporary-objects]
+t2.cc:26:10: warning: creating a temporary object of type 'Bar' is prohibited [fuchsia-temporary-objects]
+t2.cc:2:12: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
+t2.cc:2:31: warning: creating a temporary object of type 'NS::Foo' is prohibited [fuchsia-temporary-objects]
 REM_EOF

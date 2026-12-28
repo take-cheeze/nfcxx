@@ -762,6 +762,9 @@ std::vector<KnownOption> with_naming_options(std::vector<KnownOption> options) {
 
 const std::vector<KnownOption> &known_options() {
   static const std::vector<KnownOption> kOptions = with_naming_options({
+      {"fuchsia-temporary-objects", "Names", ""},
+      {"portability-restrict-system-includes", "Includes", "*"},
+      {"zircon-temporary-objects", "Names", ""},
       {"bugprone-easily-swappable-parameters", "MinimumLength", "2"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctions", "false"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctionsWhenCopyIsDeleted", "false"},
