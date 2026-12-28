@@ -1,6 +1,9 @@
 #ifndef EDG_TIDY_TIER1_CHECKS_H
 #define EDG_TIDY_TIER1_CHECKS_H
 
+#include <string>
+#include <unordered_set>
+#include <vector>
 #include "config.h"
 #include "diagnostic.h"
 #include "edg_tidy_bridge.h"
@@ -18,7 +21,8 @@ void run_tier1_checks(const SourceBuffer &buf,
                       size_t count,
                       bool is_cpp,
                       const CheckFilter &filter,
-                      std::vector<Diagnostic> &out_diags);
+                      std::vector<Diagnostic> &out_diags,
+                      const std::unordered_set<std::string> &header_macros = {});
 
 }  // namespace edgtidy
 
