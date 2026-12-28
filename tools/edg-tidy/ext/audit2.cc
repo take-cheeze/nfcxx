@@ -1172,8 +1172,17 @@ void more_bool_literals(const TokenPass &pass, const Decls &decls) {
                      t[i].kind == EDG_TOK_RBRACE);
   };
   int braces = 0, bool_body = 0;
+  /* the open brackets, with the commas seen in each: no walking back over long lists */
+  std::vector<std::pair<size_t, size_t>> open;
+  /* the last `=`, `;` or `{` */
+  size_t anchor = 0;
   for (size_t i = 1; i < n; ++i) {
     decls.at = i;
+    const int kind = t[i - 1].kind;
+    if (kind == EDG_TOK_LPAREN || kind == EDG_TOK_LBRACE || kind == EDG_TOK_LBRACKET) open.push_back({i - 1, 0});
+    else if ((kind == EDG_TOK_RPAREN || kind == EDG_TOK_RBRACE || kind == EDG_TOK_RBRACKET) && !open.empty()) open.pop_back();
+    else if (kind == EDG_TOK_COMMA && !open.empty()) ++open.back().second;
+    if (kind == EDG_TOK_ASSIGN || kind == EDG_TOK_SEMI || kind == EDG_TOK_LBRACE) anchor = i - 1;
     if (t[i].kind == EDG_TOK_LBRACE) {
       ++braces;
       if (!bool_body && t[i - 1].kind == EDG_TOK_RPAREN) {
@@ -1192,8 +1201,8 @@ void more_bool_literals(const TokenPass &pass, const Decls &decls) {
     if (b.kind == EDG_TOK_ASSIGN && start >= 1 && boolean(t[start - 1].text) && ends(at + 1)) report(at);
     if (b.kind == EDG_TOK_LBRACE && start >= 1 && boolean(t[start - 1].text) && ends(at + 1)) report(at);
     if ((b.kind == EDG_TOK_LPAREN || b.kind == EDG_TOK_COMMA) && start >= 1 && ends(at + 1)) {
-      size_t p = start, arg = 0;
-      while (p > 0 && t[p].kind != EDG_TOK_LPAREN) arg += t[p--].kind == EDG_TOK_COMMA;
+      if (open.empty() || t[open.back().first].kind != EDG_TOK_LPAREN) continue;
+      const size_t p = open.back().first, arg = open.back().second;
       if (p == 0) continue;
       const auto f = decls.params.find(t[p - 1].text);
       if (f != decls.params.end() && arg < f->second.size() && f->second[arg] == "bool") report(at);
@@ -1204,8 +1213,8 @@ void more_bool_literals(const TokenPass &pass, const Decls &decls) {
     if (b.kind == EDG_TOK_RPAREN && start >= 2 && t[start - 1].is_id("bool") && t[start - 2].kind == EDG_TOK_LPAREN) report(start - 2);
     /* `bool d = c ? 1 : 0;` */
     if (b.kind == EDG_TOK_QUESTION || b.kind == EDG_TOK_COLON) {
-      size_t p = start;
-      while (p > 1 && t[p].kind != EDG_TOK_ASSIGN && t[p].kind != EDG_TOK_SEMI && t[p].kind != EDG_TOK_LBRACE) --p;
+      const size_t p = anchor;
+      if (p == 0 || start - p > 64) continue;
       int depth = 0;
       for (size_t k = p; k < at; ++k) {
         depth += t[k].kind == EDG_TOK_LPAREN ? 1 : t[k].kind == EDG_TOK_RPAREN ? -1 : 0;
