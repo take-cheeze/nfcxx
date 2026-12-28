@@ -77,3 +77,14 @@ FPS2="$($BIN --checks='-*,modernize-avoid-variadic-functions' "$TMP/fps2/variadi
 assert_contains "definition" "$FPS2" "variadic.cpp:3:5: warning"
 assert_contains "static in extern C" "$FPS2" "variadic.cpp:6:25: warning"
 assert_eq "variadic count" "$(grep -c 'variadic-functions\]' <<<"$FPS2")" 2
+
+# No C-style cast is reported inside a linkage specification.
+cat > "$TMP/fps2/casts.cpp" <<'EOT'
+extern "C" long a(int x) { return (long)x; }
+extern "C" { long g = (long)3.5; struct S { long m(int x) { return (long)x; } }; }
+extern "C++" { long i(int x) { return (long)x; } }
+long f(int x) { return (long)x; }
+EOT
+FPS2="$($BIN --checks='-*,modernize-avoid-c-style-cast' "$TMP/fps2/casts.cpp" -- -std=c++17 2>&1)"
+assert_contains "cast outside" "$FPS2" "casts.cpp:4:24: warning"
+assert_eq "cast count" "$(grep -c 'c-style-cast\]' <<<"$FPS2")" 1

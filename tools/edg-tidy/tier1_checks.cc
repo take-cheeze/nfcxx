@@ -4388,6 +4388,21 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
     }
   }
 
+  /* Nor of a C-style cast inside a linkage specification. */
+  std::vector<bool> c_linkage(n, false);
+  for (size_t i = 0; do_cast && i + 2 < n; ++i) {
+    if (c_linkage[i] || !is(i, "extern") || kind(i + 1) != EDG_TOK_STRING) continue;
+    size_t end = i + 2;
+    for (int depth = 0; end < n; ++end) {
+      const int k = kind(end);
+      if (k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN) ++depth;
+      else if (k == EDG_TOK_RPAREN) --depth;
+      else if (k == EDG_TOK_RBRACE && --depth == 0 && !is(end + 1, ";")) break; /* a block or a body */
+      else if (k == EDG_TOK_SEMI && depth == 0) break;
+    }
+    for (size_t k = i; k <= end && k < n; ++k) c_linkage[k] = true;
+  }
+
   std::vector<bool> enum_brace;
   size_t const_until = 0;
 
@@ -4519,7 +4534,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
     }
 
     /* `(T)x` */
-    if (do_cast && t.kind == EDG_TOK_LPAREN && i > 0) {
+    if (do_cast && !c_linkage[i] && t.kind == EDG_TOK_LPAREN && i > 0) {
       const Tok &prev = toks[i - 1];
       const bool after_operator =
           prev.kind == EDG_TOK_IDENTIFIER ? (prev.text == "return" || prev.text == "throw" ||
