@@ -582,6 +582,16 @@ if grep -qw avx2 /proc/cpuinfo; then
   if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
   else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
 fi
+# rint, floor, ceil and trunc as instructions, and the conversions of the image filters' generator (host_image.rb) in vector
+# loops; one that is not held in its range still ends the program
+if grep -qw avx2 /proc/cpuinfo; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -fopt-info-vec-all -I "$work" tests/pathb-cg/rounds.c -lm -o "$work/rounds" 2>"$work/rounds.log" && "$work/rounds")
+  n=$(grep -cE "(v_[a-z]+|heldf?): loop vectorized" "$work/rounds.log")
+  for x in nan inf 2147483648 -2147483649; do ("$work/rounds" trap "$x") >/dev/null 2>&1 && got="$got, no trap for $x"; done
+  [ "$("$work/rounds" trap -2147483648.5)" = -2147483648 ] || got="$got, -2147483648.5"
+  if [ "$got" = ok ] && [ "$n" = 10 ] && objdump -d "$work/rounds" | grep -q vroundpd; then echo "ok rounding and held conversions"
+  else echo "FAIL rounding and held conversions: $got ($n loops)"; fail=1; grep -E "v_|held" "$work/rounds.log"; fi
+fi
 # local arrays are apart without a test, and one whose address goes nowhere else also from what parameters point into (own:
 # more pairs than are tested, so it is a vector loop only with that); pointers into one of them from memory are still compared
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then

@@ -1,4 +1,4 @@
-// Floats: the C library's fmin, fmax and sqrt as instructions (-M), and comparisons whose result the values' ranges give, as those of the
+// Floats: the C library's fmin, fmax, sqrt and (with AVX) rint, floor, ceil and trunc as instructions (-M), and comparisons whose result the values' ranges give, as those of the
 // check in front of a conversion to an integer (scripts/pathb-ssa-qbe.rb, float_to_int_lines) when the value was clamped before. Without
 // the calls and the branches the loop vectorizer can take such a body.
 //
@@ -95,6 +95,10 @@ struct Ranges {
         const R a = of(d->a, c, depth + 1);
         return {0, INFINITY, a.nan || a.lo < 0};
       }
+      case Fround: {
+        const R a = of(d->a, c, depth + 1);
+        return {std::floor(a.lo), std::ceil(a.hi), a.nan};
+      }
       case Mul:
         if (d->a == d->b) {
           const R a = of(d->a, c, depth + 1);
@@ -170,6 +174,10 @@ bool fpmath(const Module &m, Fn &f) {
           continue;
         }
         op = Fsqrt;
+      } else if (!b && opt.avx && (n == "rint" || n == "floor" || n == "ceil" || n == "trunc")) {   // (these set no errno)
+        i.op = Fround, i.acls = i.cls, i.a = a, i.b = 0, i.aux = 0, i.cc = n == "rint" ? 4 : n == "floor" ? 9 : n == "ceil" ? 10 : 11;
+        any = true;
+        continue;
       } else if (b && (n == "fmin" || n == "fmax")) {
         if (g.of(b, i.cls).nan) {
           if (g.of(a, i.cls).nan) continue;

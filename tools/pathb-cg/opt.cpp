@@ -1534,7 +1534,7 @@ bool hoist(Fn &f) {
     for (Ins &i : b.ins) {
       switch (i.op) {
         case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor: case Sar: case Shr: case Shl: case Ext: case Exts: case Truncd:
-        case Sitof: case Uitof: case Cast: case Mulh: case Fsqrt: case Fmin: case Fmax: break;   // (not a comparison: it is one instruction with the jump that it is for)
+        case Sitof: case Uitof: case Cast: case Mulh: case Fsqrt: case Fround: case Fmin: case Fmax: break;   // (not a comparison: it is one instruction with the jump that it is for)
         default: continue;
       }
       if (i.to <= 0 || i.cls >= X || (i.a <= 0 && i.b <= 0) || !before(i.a) || !before(i.b)) continue;

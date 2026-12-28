@@ -694,8 +694,9 @@ struct X64Sel : Sel {
         return extend(i.to, i.a, i.cls, i.size, i.sign);
       }
       case Fmin: case Fmax: return binary(i, p, i.op == Fmin ? AluFmin : AluFmax, false);
-      case Fsqrt: {
-        MIns o = make(MSqrt, i.cls, i.to);
+      case Fsqrt: case Fround: {
+        MIns o = make(i.op == Fsqrt ? MSqrt : MRound, i.cls, i.to);
+        if (i.op == Fround) o.imm = i.cc;
         o.afp = true;
         o.size = i.cls == D ? 8 : 4;
         if (Ins *l = loaded(i.a, p, i.cls)) o.mem = address(l->a);

@@ -270,6 +270,7 @@ struct X64Emit : Emit {
         break;
       case VMulh: t(i.imm ? "\tvpmulhuw " : "\tvpmulhw "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VSqrt: t(i.size == S ? "\tvsqrtps " : "\tvsqrtpd "), r(i.a, z); break;
+      case VRound: t(i.size == S ? "\tvroundps $" : "\tvroundpd $"), n(i.imm), comma(), r(i.a, z); break;
       case VFminmax: t(i.imm ? "\tvmax" : "\tvmin"), t(i.size == S ? "ps " : "pd "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMinmax: t("\tvp"), t(Minmax[i.imm]), t(i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
@@ -597,6 +598,7 @@ struct X64Emit : Emit {
           case VGt: name = "pcmpgt"; break;
           case VMulh: o += '\t', t(i.imm ? "pmulhuw " : "pmulhw "), r(i.b, 16); break;
           case VSqrt: t(ps ? "\tsqrtps " : "\tsqrtpd "), r(i.a, 16); break;
+          case VRound: t(ps ? "\troundps $" : "\troundpd $"), n(i.imm), comma(), r(i.a, 16); break;
           case VFminmax: t(i.imm ? "\tmax" : "\tmin"), t(ps ? "ps " : "pd "), r(i.b, 16); break;
           case VMinmax: t("\tp"), t(Minmax[i.imm]), t(lane), r(i.b, 16); break;   // (SSE2: maxub, minub, maxsw, minsw)
           case VUnpk: t("\tpunpck"), t(Unpk[i.imm >> 4][i.imm & 15]), r(i.b, 16); break;
@@ -660,6 +662,11 @@ struct X64Emit : Emit {
         if (vex) throw Error{"a square root among vectors of 32 bytes"};
         if (i.d != i.a) t("\txorps "), r(i.d, 16), comma(), r(i.d, 16), nl();   // (it would wait for what the register had)
         t(i.sz == 4 ? "\tsqrtss " : "\tsqrtsd "), src(i, i.a, 16), comma(), r(i.d, 16);
+        return nl();
+      case MRound:
+        if (vex) throw Error{"a rounding among vectors of 32 bytes"};
+        if (i.d != i.a) t("\txorps "), r(i.d, 16), comma(), r(i.d, 16), nl();
+        t(i.sz == 4 ? "\troundss $" : "\troundsd $"), n(i.imm), comma(), src(i, i.a, 16), comma(), r(i.d, 16);
         return nl();
       case MCvt:
         if (vex) throw Error{"a conversion among vectors of 32 bytes"};
@@ -879,7 +886,7 @@ struct X64Emit : Emit {
       case MSet: return n + 6 + prefix;
       case MCmov: return n + 3 + rex;
       case MFmov: return n + 4 + rex;
-      case MCvt: case MSqrt: return n + 7 + rex;
+      case MCvt: case MSqrt: case MRound: return n + 7 + rex;
       case MVec: return n + 5 + prefix;
       default: return 0;
     }

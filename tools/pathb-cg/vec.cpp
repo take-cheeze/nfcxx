@@ -382,7 +382,7 @@ struct Vectorizer {
       case Ftosi: return i.cls == W && operand(i.a, i.acls);
       case Exts: return operand(i.a, S);
       case Truncd: return operand(i.a, D);
-      case Fsqrt: return operand(i.a, i.cls);
+      case Fsqrt: case Fround: return operand(i.a, i.cls);
       case Fmin: case Fmax: return operand(i.a, i.cls) && operand(i.b, i.cls);
       case Cmp:
         r.k = Mask;
@@ -1513,6 +1513,7 @@ struct Vectorizer {
       case Ftosi: r = vec(VCvt, e, value(i.a, i.acls), 0, i.acls == S ? 3 : 2 | (holds(8) == Y ? 16 : 0)); break;
       case Exts: r = vec(VCvt, e, value(i.a, S), 0, 4); break;
       case Fsqrt: r = vec(VSqrt, e, value(i.a, e)); break;
+      case Fround: r = vec(VRound, e, value(i.a, e), 0, i.cc); break;
       case Fmin: case Fmax: r = vec(VFminmax, e, value(i.a, e), value(i.b, e), i.op == Fmax); break;
       case Truncd: r = vec(VCvt, e, value(i.a, D), 0, 5 | (holds(8) == Y ? 16 : 0)); break;
       case Cmp: {

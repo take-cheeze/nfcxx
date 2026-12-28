@@ -1591,11 +1591,14 @@ module UopGen
         args, place = yield("k", "(at + k)") # in parentheses: an index may be 33 - x, or 2 * x
         out = ["  for (int at = #{a}; at < #{b}; at += 256) {", "    const int n = #{b} - at < 256 ? #{b} - at : 256;"]
         coefs.each_with_index { |c, i| out << "    const #{number(c)} *restrict x#{i} = w#{i} + at;" unless c.axis == 2 }
+        # each column's numbers are loaded once an iteration, so that what is made of them is made once
+        args = args.map { |x| x.sub(/\Ax(\d+)\[k\]\z/, 'y\1') }
+        lets = coefs.each_with_index.filter_map { |c, i| "const #{number(c)} y#{i} = x#{i}[k]; " unless c.axis == 2 }.join
         names.each_with_index { |g, n| out << "    int32_t o#{n}[256];\n    #{g.type} u#{n}[256];" }
         # in one loop, unless it would ask for more tests of overlapping arrays than the vectorizer makes (vec.cpp: 8)
         together = loads.count { |l| l.arg.stage.kind != :given } * places.size <= 8 ? [places] : places.map { |n| [n] }
         together.each do |some|
-          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }.join(" ")} }"
+          out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{some.map { |n| "o#{n}[k] = j#{id}_#{n}(#{args.join(", ")});" }.join(" ")} }"
         end
         reads = "    for (int k = 0; k < n; k++) { #{names.each_with_index.map { |g, n| "u#{n}[k] = a#{g.id}[o#{n}[k]];" }.join(" ")} }"
         if names.all? { |g| g.type == "uint8_t" }
@@ -1604,7 +1607,7 @@ module UopGen
         end
         out << reads
         each = values.map { |i, own| "d[#{s.pack ? "#{place} + #{i}" : place}] = h#{id}_#{i}(#{(args + own.map { |n| "u#{n}[k]" }).join(", ")});" }
-        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{each.join(" ")} }" << "  }"
+        out << "    #pragma GCC ivdep\n    for (int k = 0; k < n; k++) { #{lets}#{each.join(" ")} }" << "  }"
         out.join("\n")
       end
 
@@ -1777,10 +1780,13 @@ module UopGen
         a = e.args.map { |x| code(x, loads, coefs) }
         t = lane(HostImage.type([e.lo, *e.args.map(&:lo)].min, [e.hi, *e.args.map(&:hi)].max)) unless [e, *e.args].any? { |x| HostImage.float?(x) }
         case e.op
-        when :float, :double # (in lanes of 32 bits, from int32_t: the vectorizer converts no unsigned)
+        when :float, :double # (from int32_t where that holds it: the vectorizer converts no unsigned)
           from = e.args[0]
-          "((#{e.op})#{@wide && !HostImage.float?(from) && from.lo >= -2**31 && from.hi < 2**31 ? "(int32_t)#{a[0]}" : a[0]})"
-        when :trunc then "((#{e.lo < -2**31 || e.hi >= 2**31 ? "int64_t" : "int32_t"})#{a[0]})"
+          "((#{e.op})#{!HostImage.float?(from) && from.lo >= -2**31 && from.hi < 2**31 ? "(int32_t)#{a[0]}" : a[0]})"
+        when :trunc
+          wide = e.lo < -2**31 || e.hi >= 2**31
+          from = e.args[0] # (in range: lo and hi are those of the float; image_held_* says so to the compiler)
+          "((#{wide ? "int64_t" : "int32_t"})#{wide || !HostImage.float?(from) ? a[0] : "image_held_#{from.wide ? "double" : "float"}(#{a[0]})"})"
         when :fsqrt, :ffloor, :fround then "__builtin_#{{ fsqrt: "sqrt", ffloor: "floor", fround: "rint" }[e.op]}#{"f" unless e.wide}(#{a[0]})"
         when :fmin, :fmax then "image_#{e.op.to_s[1..]}_#{e.wide ? "double" : "float"}(#{a.join(", ")})"
         when :fadd, :fsub, :fmul, :fdiv then "(#{a.join(" #{SIGN[e.op.to_s[1..].to_sym]} ")})"
@@ -1975,6 +1981,15 @@ module UopGen
       static inline float image_max_float(float a, float b) { return __builtin_fmaxf(a, b); }
       static inline double image_min_double(double a, double b) { return __builtin_fmin(a, b); }
       static inline double image_max_double(double a, double b) { return __builtin_fmax(a, b); }
+      // A float whose conversion to int32_t is in range. nfcc checks each conversion, and the check keeps a loop from being a
+      // vector loop unless the value is seen to be in range.
+      #ifdef __EDG__
+      static inline float image_held_float(float x) { return __builtin_fminf(__builtin_fmaxf(x, -0x1p31f), 0x1.fffffep30f); }
+      static inline double image_held_double(double x) { return __builtin_fmin(__builtin_fmax(x, -0x1p31), 0x1.fffffffcp30); }
+      #else
+      #define image_held_float(x) (x)
+      #define image_held_double(x) (x)
+      #endif
 
       // Sums of products of pairs. A block is the 16-bit numbers of one register; lo and hi: the sums of its halves, as unpack makes them
       #if defined(__AVX512BW__)
