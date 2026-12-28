@@ -1,0 +1,9 @@
+== install
+644 ./usr/local/doc/data/a.h
+644 ./usr/local/doc/data/c.txt
+644 ./usr/local/include/x/parts/hdr.h
+644 ./usr/local/lib/objects/obj/obj.cpp.o
+644 ./usr/local/share/data/a.h
+644 ./usr/local/share/data/hdr/b.hpp
+== install/tools
+644 ./usr/local/lib/objects/obj/obj.cpp.o

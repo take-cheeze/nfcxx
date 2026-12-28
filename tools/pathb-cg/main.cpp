@@ -44,7 +44,7 @@ bool writeall(int fd, const std::string &s) {
   return true;
 }
 
-constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "csky", "csky_fpu", "mips_psp"};
+constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "rv32", "rv32i", "csky", "csky_fpu", "mips_psp"};
 
 // QBE's name for this host, the target without -t.
 const char *host_target() {
@@ -223,7 +223,9 @@ bool target(const std::string &t, Options &o) {
   for (const char *x : targets) known = known || t == x;
   o.apple = t == "arm64_apple" || t == "amd64_apple";
   o.mips = t == "mips_psp";
-  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
+  o.nomul = t == "rv32i";
+  o.rv32 = t == "rv32" || o.nomul;
+  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" || o.rv32 ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
   o.win = t == "amd64_win";
   o.regparm = t == "i386_regparm3";
   o.ia32 = t == "i386" || o.regparm;
@@ -302,14 +304,14 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
-  if (emit_obj && (m.opt.csky || m.opt.mips))
+  if (emit_obj && (m.opt.csky || m.opt.mips || m.opt.rv32))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
-  m.opt.avx = m.opt.avx && (m.opt.arch == X64 || m.opt.arch == R64);
+  m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
   m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
-  if (m.opt.csky || m.opt.mips) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
+  if (m.opt.csky || m.opt.mips || m.opt.rv32) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string in;
   if (files.empty()) files.push_back({"-", 0});
@@ -350,9 +352,10 @@ int main(int argc, char **argv) {
         build_cfg(f);
         make_ssa(f);
         promote(f, m.opt.ptr());
-        if (m.opt.csky || m.opt.mips) soften(m, f);
+        if (m.opt.csky || m.opt.mips || m.opt.rv32) soften(m, f);
         if (m.opt.words()) split_longs(m, f);
         optimize(m, f);
+        if (m.opt.nomul) libmul(m, f);
         MFn mf = select(m, f, pool);
         vectors = vectors || mf.vector;
         allocate(mf);
@@ -404,9 +407,10 @@ int main(int argc, char **argv) {
           build_cfg(j.fn);
           make_ssa(j.fn);
           promote(j.fn, wm.opt.ptr());
-          if (wm.opt.csky || wm.opt.mips) soften(wm, j.fn);
+          if (wm.opt.csky || wm.opt.mips || wm.opt.rv32) soften(wm, j.fn);
           if (wm.opt.words()) split_longs(wm, j.fn);
           optimize(wm, j.fn);
+          if (wm.opt.nomul) libmul(wm, j.fn);
           j.mf = select(wm, j.fn, j.pool);
           allocate(j.mf);
         } catch (const Error &e) {

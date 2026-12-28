@@ -26,6 +26,8 @@ class CheckFilter {
   bool empty() const { return rules_.empty(); }
   /* The name to report `check` under: an alias of it, when only the alias was asked for. */
   std::string reported_name(const std::string &check) const;
+  /* Every enabled name one diagnostic of `check` is listed under, sorted, as clang-tidy joins them. */
+  std::vector<std::string> reported_names(const std::string &check) const;
 
  private:
   struct Rule {

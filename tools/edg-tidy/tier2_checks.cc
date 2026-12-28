@@ -336,10 +336,211 @@ void qualify_as_written(const std::string &head, Diagnostic &d) {
   }
 }
 
+/* Filters and places the diagnostics of the file in `buf`, by its text. */
+void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDiag *> &sem_diags,
+                 const CheckFilter &filter, std::vector<Diagnostic> &out_diags) {
+  const std::string code = code_only(buf.text);
+  for (const EdgSemanticDiag *one : sem_diags) {
+    const EdgSemanticDiag &sd = *one;
+    if (!sd.check || !filter.is_enabled(sd.check)) continue;
+    Diagnostic d;
+    d.file = buf.path;
+    d.line = sd.line;
+    d.col = sd.col;
+    d.check = sd.check;
+    d.message = sd.message ? sd.message : "";
+    size_t at = buf.offset_of(sd.line, sd.col);
+    if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
+        buf.text.compare(at, 11, "static_cast") != 0) {
+      continue;
+    }
+    /* Not a finding: the token check's one on an enum switch is withdrawn.  The
+       caller has the token findings, so only say which. */
+    if (d.check == "bugprone-switch-missing-default-case") {
+      d.message = kWithdraw;
+      out_diags.push_back(d);
+      continue;
+    }
+    if (d.check == "bugprone-parent-virtual-call") {
+      const size_t paren = buf.text.find('(', at);
+      if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
+        continue;
+      }
+    }
+    /* Reported at the variable's name: move to where its declaration starts. */
+    if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&
+        strcmp(sd.entity_name, "record") == 0) {
+      size_t s = buf.text.find_last_of(";{}\n", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
+      d.col -= static_cast<uint32_t>(at - s);
+    }
+    if (d.check == "readability-implicit-bool-conversion" && sd.entity_name && sd.entity_name[0] == '(') {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+      if (p > 0 && buf.text[p - 1] == '(') {
+        d.col -= static_cast<uint32_t>(at - (p - 1));
+        at = p - 1;
+      }
+    }
+    /* clang-tidy leaves conversions that a macro wrote. */
+    if (d.check == "readability-implicit-bool-conversion") {
+      size_t end = at;
+      while (end < buf.text.size() && (isalnum((unsigned char)buf.text[end]) || buf.text[end] == '_')) ++end;
+      const std::string word = buf.text.substr(at, end - at);
+      if (word == "assert" ||
+          (!word.empty() && std::regex_search(buf.text, std::regex("#[ \\t]*define[ \\t]+" + word + "\\b")))) {
+        continue;
+      }
+    }
+    if (d.check == "readability-math-missing-parentheses") {
+      size_t p = at;
+      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
+      if (p > 0 && buf.text[p - 1] == '(') continue;
+    }
+    if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
+      const size_t body = code.find('{', at);
+      if (body == std::string::npos || code.substr(at, body - at).find("->") != std::string::npos) continue;
+    } else if (d.check == "modernize-use-trailing-return-type") {
+      size_t s = buf.text.find_last_of(";{}", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      const std::string head = buf.text.substr(s, at - s);
+      if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
+    }
+    bool keep = true;
+    for (const Extension &e : extensions()) {
+      if (keep && e.post != nullptr) keep = e.post(buf, at, sd.entity_name, d);
+    }
+    if (!keep) continue;
+    /* clang reports these at the start of the declaration. */
+    /* A counter declared by `for (...;...;...)` only needs two characters. */
+    if (d.check == "readability-identifier-length" && d.message.compare(0, 14, "variable name ") == 0 &&
+        sd.entity_name && !find_option(d.check, "IgnoredLoopCounterNames")) {
+      const size_t s0 = start_of_declaration(code, at, false);
+      size_t p = s0;
+      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+      bool counter = false;
+      if (p > 0 && code[p - 1] == '(') {
+        --p;
+        while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
+        const size_t stop = code.find(';', at), colon = code.find(" : ", at);
+        /* The ` : ` of a range-based for, not of a conditional expression. */
+        counter = p >= 3 && code.compare(p - 3, 3, "for") == 0 && (stop < colon || code.find('?', at) < colon);
+      }
+      if (counter) {
+        const std::string name = sd.entity_name;
+        if (name.size() >= 2 || std::string("ijk_").find(name) != std::string::npos) continue;
+        d.message = "loop variable name '" + name + "' is too short, expected at least 2 characters";
+      }
+    }
+    if (d.check == "google-explicit-constructor" &&
+        d.message.compare(0, 19, "conversion operator") == 0 &&
+        buf.text.compare(at, 8, "operator") == 0) {
+      size_t paren = buf.text.find('(', at);
+      if (paren != std::string::npos) {
+        while (paren > at && isspace((unsigned char)buf.text[paren - 1])) --paren;
+        d.message.replace(0, 19, "'" + buf.text.substr(at, paren - at) + "'");
+      }
+    }
+    if (d.check == "misc-multiple-inheritance") {
+      const size_t st = buf.text.rfind("struct", at);
+      const size_t cl = buf.text.rfind("class", at);
+      size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
+      if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
+    }
+    /* Named again below the using declaration, so used. */
+    if (d.check == "misc-unused-using-decls" && sd.entity_name &&
+        std::regex_search(code.substr(std::min(code.size(), code.find(';', at))),
+                          std::regex(std::string("\\b") + sd.entity_name + "\\b"))) {
+      continue;
+    }
+    /* What a system macro such as WIFEXITED expands to is not reported. */
+    if (d.check == "hicpp-signed-bitwise" &&
+        std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
+      continue;
+    }
+    /* clang reports these on the declaration in the class, not on an
+       out-of-line definition. */
+    if ((d.check == "modernize-use-nodiscard" || d.check == "google-explicit-constructor" ||
+         d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
+      continue;
+    }
+    if (d.check == "misc-const-correctness") {
+      const size_t s = start_of_declaration(code, at, false);
+      qualify_as_written(buf.text.substr(s, at - s), d);
+      move_to(buf.text, s, d);
+      /* One per declaration. */
+      if (!out_diags.empty() && out_diags.back().file == d.file && out_diags.back().check == d.check &&
+          out_diags.back().line == d.line &&
+          out_diags.back().col == d.col) {
+        continue;
+      }
+    }
+    if (d.check == "bugprone-easily-swappable-parameters") {
+      const size_t s = start_of_declaration(code, at, true);
+      qualify_as_written(buf.text.substr(s, at - s), d);
+      move_to(buf.text, s, d);
+    }
+    if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
+    if (d.check == "performance-enum-size" && at > 0) {
+      /* An enum without a name of its own is reported at `enum`. */
+      const size_t before = code.find_last_not_of(" \t\r\n", at - 1);
+      const size_t key = code.rfind("enum", at);
+      const bool named = code[at] != '{' && before != std::string::npos &&
+                         (code.compare(before >= 3 ? before - 3 : 0, 4, "enum") == 0 ||
+                          code.compare(before >= 4 ? before - 4 : 0, 5, "class") == 0 ||
+                          code.compare(before >= 5 ? before - 5 : 0, 6, "struct") == 0 || code[before] == ']');
+      if (!named && key != std::string::npos) {
+        const std::string was = ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'";
+        move_to(buf.text, key, d);
+        const size_t p = d.message.find(was);
+        if (p != std::string::npos) {
+          d.message.replace(p, was.size(), ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'");
+        }
+      }
+    }
+    if (d.check == "fuchsia-statically-constructed-objects" ||
+        d.check == "bugprone-derived-method-shadowing-base-method" ||
+        (d.check == "cppcoreguidelines-pro-type-vararg" &&
+         d.message.compare(0, 14, "do not declare") == 0)) {
+      size_t s = buf.text.find_last_of(";{}(\n", at);
+      s = s == std::string::npos ? 0 : s + 1;
+      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
+      d.col -= static_cast<uint32_t>(at - s);
+    }
+    /* Only `return Type(...)` repeating the declared return type. */
+    if (d.check == "modernize-return-braced-init-list" &&
+        !place_at_repeated_return_type(buf, at, d)) {
+      continue;
+    }
+    /* Reported at the constructor: move to the member's initializer. */
+    if (sd.entity_name && (d.check == "performance-move-constructor-init" ||
+                           d.check == "readability-redundant-member-init")) {
+      place_at_initializer(buf, at, sd.entity_name, d);
+    }
+    if (sd.check_kind == EDG_SEM_USE_OVERRIDE) {
+      FixIt fix;
+      if (compute_override_fixit(buf, sd.line, sd.col, fix)) {
+        d.fixes.push_back(std::move(fix));
+      }
+    }
+    out_diags.push_back(std::move(d));
+  }
+
+}
+
 }  // namespace
 
 void warmup_host_toolchain() {
   (void)get_host_toolchain();
+}
+
+bool any_semantic_check(const CheckFilter &filter) {
+  for (const auto &ci : all_checks()) {
+    if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
+  }
+  /* Token checks whose remaining cases need types. */
+  return filter.is_enabled("readability-implicit-bool-conversion");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
@@ -348,15 +549,10 @@ bool run_tier2_checks(const SourceBuffer &buf,
                       const std::vector<std::string> &extra_flags,
                       const std::string &edg_base_dir,
                       const CheckFilter &filter,
-                      std::vector<Diagnostic> &out_diags) {
-  bool any_tier2 = false;
-  for (const auto &ci : all_checks()) {
-    if (ci.tier == 2 && filter.is_enabled(ci.name)) {
-      any_tier2 = true;
-      break;
-    }
-  }
-  if (!any_tier2) return true;
+                      const std::vector<std::string> &headers,
+                      std::vector<Diagnostic> &out_diags,
+                      std::vector<std::string> &crashed) {
+  if (!any_semantic_check(filter)) return true;
 
   /* Check if user specified -std= */
   std::string std_flag;
@@ -410,9 +606,17 @@ bool run_tier2_checks(const SourceBuffer &buf,
   }
 
   /* User / compile_commands flags */
+  unsetenv("EDG_TIDY_OPENMP");
   for (size_t i = 0; i < extra_flags.size(); ++i) {
     const std::string &f = extra_flags[i];
     if (f.rfind("-std=", 0) == 0) continue; /* already mapped */
+    /* EDG has no OpenMP and rejects the option: openmp-exception-escape
+       reads the pragmas itself. */
+    if (f.rfind("-fopenmp", 0) == 0) {
+      setenv("EDG_TIDY_OPENMP", "1", 1);
+      args.push_back("-D_OPENMP=201511");
+      continue;
+    }
     if (f == "-x" && i + 1 < extra_flags.size()) {
       ++i;
       continue;
@@ -438,166 +642,24 @@ bool run_tier2_checks(const SourceBuffer &buf,
 
   EdgSemanticDiag *sem_diags = nullptr;
   size_t sem_count = 0;
-  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
-                                           &sem_diags, &sem_count);
+  std::vector<const char *> header_paths;
+  for (const std::string &h : headers) header_paths.push_back(h.c_str());
+  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(), header_paths.data(),
+                                           header_paths.size(), &sem_diags, &sem_count);
 
-  const std::string code = sem_count != 0 ? code_only(buf.text) : std::string();
+  std::vector<std::vector<const EdgSemanticDiag *>> per_file(headers.size() + 1);
   for (size_t i = 0; i < sem_count; ++i) {
-    const EdgSemanticDiag &sd = sem_diags[i];
-    if (!sd.check || !filter.is_enabled(sd.check)) continue;
-    Diagnostic d;
-    d.file = buf.path;
-    d.line = sd.line;
-    d.col = sd.col;
-    d.check = sd.check;
-    d.message = sd.message ? sd.message : "";
-    const size_t at = buf.offset_of(sd.line, sd.col);
-    if (d.check == "cppcoreguidelines-pro-type-static-cast-downcast" &&
-        buf.text.compare(at, 11, "static_cast") != 0) {
-      continue;
+    const size_t file = static_cast<size_t>(sem_diags[i].header + 1);
+    if (sem_diags[i].check == nullptr) {
+      crashed.push_back(headers[file - 1]);
+    } else {
+      per_file[file].push_back(&sem_diags[i]);
     }
-    if (d.check == "bugprone-parent-virtual-call") {
-      const size_t paren = buf.text.find('(', at);
-      if (paren == std::string::npos || buf.text.substr(at, paren - at).find("::") == std::string::npos) {
-        continue;
-      }
-    }
-    /* Reported at the variable's name: move to where its declaration starts. */
-    if (sd.entity_name && d.check == "cppcoreguidelines-pro-type-member-init" &&
-        strcmp(sd.entity_name, "record") == 0) {
-      size_t s = buf.text.find_last_of(";{}\n", at);
-      s = s == std::string::npos ? 0 : s + 1;
-      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
-      d.col -= static_cast<uint32_t>(at - s);
-    }
-    if (d.check == "readability-math-missing-parentheses") {
-      size_t p = at;
-      while (p > 0 && isspace((unsigned char)buf.text[p - 1])) --p;
-      if (p > 0 && buf.text[p - 1] == '(') continue;
-    }
-    if (d.check == "modernize-use-trailing-return-type" && buf.text[at] == '[') {
-      const size_t body = code.find('{', at);
-      if (body == std::string::npos || code.substr(at, body - at).find("->") != std::string::npos) continue;
-    } else if (d.check == "modernize-use-trailing-return-type") {
-      size_t s = buf.text.find_last_of(";{}", at);
-      s = s == std::string::npos ? 0 : s + 1;
-      const std::string head = buf.text.substr(s, at - s);
-      if (std::regex_search(head, std::regex("\\bauto\\b"))) continue;
-    }
-    bool keep = true;
-    for (const Extension &e : extensions()) {
-      if (keep && e.post != nullptr) keep = e.post(buf, at, sd.entity_name, d);
-    }
-    if (!keep) continue;
-    /* clang reports these at the start of the declaration. */
-    /* A counter declared by `for (...;...;...)` only needs two characters. */
-    if (d.check == "readability-identifier-length" && d.message.compare(0, 14, "variable name ") == 0 &&
-        sd.entity_name && !find_option(d.check, "IgnoredLoopCounterNames")) {
-      const size_t s0 = start_of_declaration(code, at, false);
-      size_t p = s0;
-      while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
-      bool counter = false;
-      if (p > 0 && code[p - 1] == '(') {
-        --p;
-        while (p > 0 && isspace((unsigned char)code[p - 1])) --p;
-        const size_t stop = code.find(';', at), colon = code.find(" : ", at);
-        counter = p >= 3 && code.compare(p - 3, 3, "for") == 0 && stop < colon;
-      }
-      if (counter) {
-        const std::string name = sd.entity_name;
-        if (name.size() >= 2 || std::string("ijk_").find(name) != std::string::npos) continue;
-        d.message = "loop variable name '" + name + "' is too short, expected at least 2 characters";
-      }
-    }
-    if (d.check == "google-explicit-constructor" &&
-        d.message.compare(0, 19, "conversion operator") == 0 &&
-        buf.text.compare(at, 8, "operator") == 0) {
-      size_t paren = buf.text.find('(', at);
-      if (paren != std::string::npos) {
-        while (paren > at && isspace((unsigned char)buf.text[paren - 1])) --paren;
-        d.message.replace(0, 19, "'" + buf.text.substr(at, paren - at) + "'");
-      }
-    }
-    if (d.check == "misc-multiple-inheritance") {
-      const size_t st = buf.text.rfind("struct", at);
-      const size_t cl = buf.text.rfind("class", at);
-      size_t key = st == std::string::npos ? cl : cl == std::string::npos ? st : std::max(st, cl);
-      if (key != std::string::npos) d.col -= static_cast<uint32_t>(at - key);
-    }
-    /* Named again below the using declaration, so used. */
-    if (d.check == "misc-unused-using-decls" && sd.entity_name &&
-        std::regex_search(code.substr(std::min(code.size(), code.find(';', at))),
-                          std::regex(std::string("\\b") + sd.entity_name + "\\b"))) {
-      continue;
-    }
-    /* What a system macro such as WIFEXITED expands to is not reported. */
-    if (d.check == "hicpp-signed-bitwise" &&
-        std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
-      continue;
-    }
-    /* clang reports these on the declaration in the class, not on an
-       out-of-line definition. */
-    if ((d.check == "modernize-use-nodiscard" || d.check == "google-explicit-constructor" ||
-         d.check == "modernize-use-override") && at >= 2 && code.compare(at - 2, 2, "::") == 0) {
-      continue;
-    }
-    if (d.check == "misc-const-correctness") {
-      const size_t s = start_of_declaration(code, at, false);
-      qualify_as_written(buf.text.substr(s, at - s), d);
-      move_to(buf.text, s, d);
-      /* One per declaration. */
-      if (!out_diags.empty() && out_diags.back().check == d.check && out_diags.back().line == d.line &&
-          out_diags.back().col == d.col) {
-        continue;
-      }
-    }
-    if (d.check == "bugprone-easily-swappable-parameters") {
-      const size_t s = start_of_declaration(code, at, true);
-      qualify_as_written(buf.text.substr(s, at - s), d);
-      move_to(buf.text, s, d);
-    }
-    if (d.check == "modernize-use-nodiscard") move_to(buf.text, start_of_declaration(code, at, false), d);
-    if (d.check == "performance-enum-size" && at > 0) {
-      /* An enum without a name of its own is reported at `enum`. */
-      const size_t before = code.find_last_not_of(" \t\r\n", at - 1);
-      const size_t key = code.rfind("enum", at);
-      const bool named = code[at] != '{' && before != std::string::npos &&
-                         (code.compare(before >= 3 ? before - 3 : 0, 4, "enum") == 0 ||
-                          code.compare(before >= 4 ? before - 4 : 0, 5, "class") == 0 ||
-                          code.compare(before >= 5 ? before - 5 : 0, 6, "struct") == 0 || code[before] == ']');
-      if (!named && key != std::string::npos) {
-        const std::string was = ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'";
-        move_to(buf.text, key, d);
-        const size_t p = d.message.find(was);
-        if (p != std::string::npos) {
-          d.message.replace(p, was.size(), ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ")'");
-        }
-      }
-    }
-    if (d.check == "fuchsia-statically-constructed-objects" ||
-        d.check == "bugprone-derived-method-shadowing-base-method") {
-      size_t s = buf.text.find_last_of(";{}(\n", at);
-      s = s == std::string::npos ? 0 : s + 1;
-      while (s < at && isspace((unsigned char)buf.text[s])) ++s;
-      d.col -= static_cast<uint32_t>(at - s);
-    }
-    /* Only `return Type(...)` repeating the declared return type. */
-    if (d.check == "modernize-return-braced-init-list" &&
-        !place_at_repeated_return_type(buf, at, d)) {
-      continue;
-    }
-    /* Reported at the constructor: move to the member's initializer. */
-    if (sd.entity_name && (d.check == "performance-move-constructor-init" ||
-                           d.check == "readability-redundant-member-init")) {
-      place_at_initializer(buf, at, sd.entity_name, d);
-    }
-    if (sd.check_kind == EDG_SEM_USE_OVERRIDE) {
-      FixIt fix;
-      if (compute_override_fixit(buf, sd.line, sd.col, fix)) {
-        d.fixes.push_back(std::move(fix));
-      }
-    }
-    out_diags.push_back(std::move(d));
+  }
+  if (!per_file[0].empty()) place_diags(buf, per_file[0], filter, out_diags);
+  for (size_t i = 0; i < headers.size(); ++i) {
+    SourceBuffer header;
+    if (!per_file[i + 1].empty() && header.load(headers[i])) place_diags(header, per_file[i + 1], filter, out_diags);
   }
 
   edg_tidy_free_diags(sem_diags, sem_count);

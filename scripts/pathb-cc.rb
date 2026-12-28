@@ -532,6 +532,7 @@ timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TI
 timeout_given = !ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty?   # an explicit limit is kept for every stage (see the SSA route)
 dump_opts = []
 csky = 0    # --target=csky: bare-metal CK803
+rv32 = nil  # --target=rv32 or rv32i: bare-metal 32-bit RISC-V, with or without the M extension
 csky_cpu = "ck803" # --csky-cpu: ck803e has DSP, ck803f an FPU, ck803ef both
 csky_fp = "soft"   # --csky-float-abi=softfp: the FPU computes floats, which calls still pass in general registers
 mingw = 0   # --target=mingw64: Windows x64 (docs/notes/pathb-windows.md)
@@ -567,6 +568,7 @@ while !args.empty?
   when "--i386", "--target=linux_i686" then i386 = 1
   when "--target=mingw64" then mingw = 1
   when "--target=csky" then csky = 1
+  when /\A--target=(rv32i?)\z/ then rv32 = Regexp.last_match(1)
   when /\A--csky-cpu=(ck803e?f?)\z/ then csky_cpu = Regexp.last_match(1)
   when /\A--csky-float-abi=(soft|softfp)\z/ then csky_fp = Regexp.last_match(1)
   when "--regparm=3" then regparm = 1
@@ -576,7 +578,7 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/, "-w" then opts << x
-  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", /\A--pack_alignment=/
+  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", "--cppamp", /\A--pack_alignment=/
     opts << x   # nfcxx -fno-rtti, -fno-exceptions, -fshort-enums, ... (scripts/pathb-options.rb), for pathb-dump
   when "--overflow=trap" then dump_opts << x   # nfcxx -ftrapv
   when /\A--stack-protector=(strong|all)\z/ then guard = Regexp.last_match(1)
@@ -669,6 +671,21 @@ if csky == 1
   pic = []
   nopie = []
 end
+# Bare-metal 32-bit RISC-V (docs/notes/pathb-cg.md, "riscv32"): the front end's linux_riscv32 target, pathb-cg's rv32 or rv32i,
+# and the toolchain's assembler. Plain char is unsigned; C has no unwind tables, as under gcc.
+if rv32
+  die("pathb-cc: --target=#{rv32} needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
+  die("pathb-cc: --target=#{rv32} is a target of its own") if i386 == 1 || mingw == 1 || csky == 1
+  die("pathb-cc: --target=#{rv32}: no --asan, --safe-pointers, --profile, --openmp or --stack-protector") if asan_on == 1 || safe_on == 1 || prof_on == 1 || openmp == 1 || !guard.to_s.empty?
+  require_relative "pathb-rv32"
+  dump_opts << "--target=#{rv32}"
+  i386opt = ["--target=#{rv32}"]
+  uchar = 1 unless opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char")
+  nounwind = 1 if File.extname(src) == ".c"
+  vectorize = 0
+  pic = []
+  nopie = []
+end
 # Windows x64 (MinGW-w64, docs/notes/pathb-windows.md): the front end's mingw64 target (LLP64, MinGW's headers), QBE's
 # amd64_win, and MinGW's assembler. The loop vectorizer's QBE pass is amd64_sysv only, so it is off.
 if mingw == 1
@@ -710,7 +727,7 @@ end
 # What makes the assembly (docs/notes/pathb-cg.md); NFCXX_PATHB_IL stops at the IL
 need_codegen(qbe_target) unless ENV["NFCXX_PATHB_IL"] == "1"
 
-exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
+exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !rv32 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
 
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
@@ -739,7 +756,7 @@ if debug_on == 1
   dump_opts << "--ir-loc" unless dump_opts.include?("--ir-loc")
 end
 ubsan_on = dump_opts.any? { |x| x.start_with?("--sanitize=") }
-debug += ["--ubsan"] if ubsan_on && emitter == "ssa" && i386 == 0 && csky == 0 # (the other emitter reads the locations)
+debug += ["--ubsan"] if ubsan_on && emitter == "ssa" && i386 == 0 && csky == 0 && !rv32 # (the other emitter reads the locations)
 
 # The GNU vector helpers the front end writes (docs/notes/pathb-vectors.md), compiled and linked into the object below
 vec_list = File.join(tmp, "#{n}.vh")
@@ -772,7 +789,7 @@ elsif ENV["PATHB_IR"].to_s.empty?
       FileUtils.mv(omp_ir, ir)
     end
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : rv32 ? "#{PathbRv32.prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
@@ -923,7 +940,7 @@ uname_s = Open3.capture2("uname", "-s")[0].chomp
 uname_m = Open3.capture2("uname", "-m")[0].chomp
 # Whether the code of a large unit is generated in parts, and the least function text of such a unit (see "A large unit" below)
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
-in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 &&
+in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && !rv32 && mingw == 0 && i386 == 0 &&
            ENV["NFCXX_PATHB_IL"] != "1" && keep.empty? && ir_count.nil? && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
            ENV["NFCXX_GCC"].to_s.empty? && lto_elf
 cut = 0   # the number of parts that the IR passes wrote themselves (tmp/parts/u.p0.ir ...), in place of the module
@@ -1065,7 +1082,7 @@ ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
 # process. Not for a unit without an operating system (its checks are trap instructions), not next to the checks that report an
 # error, and not in a Rust build that keeps functions' assembly between builds (its keys do not have the option).
 if nullfaults.nil? && emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" && qbe_target == "amd64_sysv" && i386 == 0 &&
-   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ubsan_on && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
+   mingw == 0 && csky == 0 && !rv32 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ubsan_on && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
   ldopt << "--null-faults"
 end
 if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1
@@ -1126,7 +1143,7 @@ end
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 direct_obj_target = cc32.empty? ? qbe_target : "i386"
 direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only &&
-             csky == 0 && mingw == 0 &&
+             csky == 0 && !rv32 && mingw == 0 &&
              ENV["NFCXX_GCC"].to_s.empty? &&
              ENV["NFCXX_QBE"].to_s.empty? &&
              ["", "qbe-as"].include?(ENV["NFCXX_PATHB_AS"].to_s) &&
@@ -1257,6 +1274,8 @@ elsif csky == 1
     s_path = merged
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
+elsif rv32
+  run!("#{PathbRv32.prefix}as", "-march=#{PathbRv32.march(rv32)}_zicsr_zifencei", "-mabi=ilp32", *asopt, "-o", out, s_path)
 elsif mingw == 1
   # NFCXX_MINGW_AS: another assembler with GNU as's command line
   other = ENV["NFCXX_MINGW_AS"].to_s
