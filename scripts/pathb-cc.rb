@@ -935,13 +935,17 @@ irpasses = nil
 raw = 0
 # -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
 thin_drop = LTO[:ir] && File.size?("#{LTO[:ir]}.imported") ? "--drop-imported=#{LTO[:ir]}.imported" : nil
+# PATHB_DROP_LIST=FILE: functions another unit defines, one name a line: inlined here as usual, then dropped, as thin LTO's copies are
+# (scripts/shared-instantiation.rb, the cost of a cross-file claim table)
+thin_drop ||= "--drop-imported=#{ENV["PATHB_DROP_LIST"]}" if File.size?(ENV["PATHB_DROP_LIST"].to_s)
 if thin_drop && (passes.empty? || passes == "none" || passes == "off")
   # no passes: the copies go all the same
   plain_ir = File.join(tmp, "#{n}.plain.ir")
   if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), thin_drop, ir, out: plain_ir, err: File::NULL).zero?
     FileUtils.mv(plain_ir, ir)
   end
-elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
+elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].to_s.empty? || ENV["PATHB_IR_PASSES"] == "1")
+  # (PATHB_IR_PASSES=1: a given IR file goes through the passes too, so that scripts/shared-instantiation.rb times the same back end)
   size = File.size(ir)
   if size > ir_opt_max.to_i
     warn("pathb-cc: #{src}: IR is #{size} bytes, over --ir-opt-max: not optimized")
