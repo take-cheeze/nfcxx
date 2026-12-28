@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "nfcast_cmake_regex.hpp"
 
 #include "nfcast_cmake.hpp"
 
@@ -302,6 +303,7 @@ struct Impl {
   struct BuildExport {
     std::string file, ns;
     std::vector<std::string> targets;
+    std::string set;  // export(EXPORT <set>): the targets of the install(TARGETS ... EXPORT <set>) rules
   };
   std::vector<BuildExport> build_exports;
   // file(GENERATE OUTPUT f CONTENT|INPUT ...): the text (genex not yet expanded), written at generation
@@ -418,10 +420,8 @@ void register_process_builtins(Impl& I);
 std::string lower(std::string s);
 std::string upper(std::string s);
 bool is_off(std::string_view v);  // CMake's false constants
+int compare_versions(const std::string& a, const std::string& b);
 std::optional<double> number(const std::string& s);
-// A CMake regular expression in ECMAScript syntax: inside [...] a backslash is an ordinary character, as in CMake's own
-// regex, and a ']' right after '[' or '[^' is a member (std::regex rejects "[/\\]", CMake accepts it).
-std::string regex_syntax(const std::string& re);
 
 }  // namespace cmake
 }  // namespace nfcast

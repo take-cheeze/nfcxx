@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 3.20)
+project(compat C CXX)
+
+# '.' matches a newline, and a long input does not overflow the matcher
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/long.h" "#define MAJOR 1\n")
+foreach(i RANGE 9999)
+  file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/long.h" "// padding line\n")
+endforeach()
+file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/long.h" "#define MINOR 2\n")
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/long.h" text)
+string(REGEX MATCH ".*define MAJOR *([0-9]+).*define MINOR *([0-9]+)" m "${text}")
+message("version ${CMAKE_MATCH_1}.${CMAKE_MATCH_2} of ${CMAKE_MATCH_COUNT}")
+string(REGEX MATCHALL "[a-z]+[0-9]?" all "ab1 cd; ef2")
+string(REGEX REPLACE "(a|ab)(c?)([^;]*)" "<\\1,\\2,\\3>" r "abcd;acd;abd")
+string(REGEX REPLACE "^x+" "-" s "xxaxx")
+message("${all} | ${r} | ${s}")
+if("a.b/c[1]" MATCHES "^(.*)\\.(.*)/[a-z]\\[([^]]+)\\]$")
+  message("${CMAKE_MATCH_1} ${CMAKE_MATCH_2} ${CMAKE_MATCH_3}")
+endif()
+
+# the arguments of cmake_parse_arguments are lists
+set(multi LANGUAGES)
+cmake_parse_arguments(P "" "" "${multi}" "LANGUAGES;C;CXX")
+message("languages ${P_LANGUAGES}; unparsed ${P_UNPARSED_ARGUMENTS}")
+
+# try_compile(<result> <dir> SOURCES ...), with the compiler's message in the output
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/probe.cpp" "#error found \"here\"\n")
+try_compile(ok "${CMAKE_CURRENT_BINARY_DIR}" SOURCES "${CMAKE_CURRENT_BINARY_DIR}/probe.cpp" OUTPUT_VARIABLE out)
+string(REGEX REPLACE ".*#error found \"([^\"]*)\".*" "\\1" found "${out}")
+message("compiled ${ok}, ${found}")
+
+# file(COPY)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/from/a.txt" a)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/from/b.dat" b)
+file(COPY "${CMAKE_CURRENT_BINARY_DIR}/from" DESTINATION to)
+file(COPY "${CMAKE_CURRENT_BINARY_DIR}/from/" DESTINATION flat FILES_MATCHING PATTERN "*.txt")
+file(GLOB_RECURSE copied RELATIVE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/to/*" "${CMAKE_CURRENT_BINARY_DIR}/flat/*")
+list(SORT copied)
+message("copied ${copied}")
+
+message("${CMAKE_GENERATOR} ${CMAKE_COMPILER_IS_GNUCXX}")
+source_group(nothing FILES none)

@@ -5,7 +5,6 @@
 #include <string>
 #include <cstring>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 #include "nfcast_cmake_impl.hpp"
@@ -381,20 +380,16 @@ struct Cond {
   bool binary(const std::string& op, const ExpandedArg& a, const ExpandedArg& b) {
     if (op == "MATCHES") {
       std::string l = deref(a);
-      std::regex re;
-      try {
-        re = std::regex(regex_syntax(b.v), std::regex::ECMAScript);
-      } catch (const std::regex_error&) {
-        throw CmdError{"Regular expression \"" + b.v + "\" cannot compile"};
-      }
-      std::smatch m;
-      bool ok = std::regex_search(l, m, re);
-      for (int k = 0; k < 10; ++k) {
+      Regex re;
+      if (!re.compile(b.v)) throw CmdError{"Regular expression \"" + b.v + "\" cannot compile"};
+      Regex::Match m;
+      bool ok = re.search(l, m);
+      for (int k = 0; k < Regex::max_groups; ++k) {
         std::string n = "CMAKE_MATCH_" + std::to_string(k);
-        if (ok && k < static_cast<int>(m.size()) && m[k].matched) I.set_var(t, n, m[k].str());
+        if (ok && m.matched(k)) I.set_var(t, n, m.str(l, k));
         else if (var(n)) I.unset_var(t, n);
       }
-      I.set_var(t, "CMAKE_MATCH_COUNT", ok ? std::to_string(m.size() - 1) : "0");
+      I.set_var(t, "CMAKE_MATCH_COUNT", ok ? std::to_string(m.groups - 1) : "0");
       return ok;
     }
     if (op == "IN_LIST") {
@@ -508,6 +503,8 @@ struct Cond {
 };
 
 }  // namespace
+
+int compare_versions(const std::string& a, const std::string& b) { return version_cmp(a, b); }
 
 bool Impl::condition(Task& t, std::vector<ExpandedArg> args) {
   Cond c{*this, t};
@@ -1447,6 +1444,7 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   if (std::string root = cmake_root(); !root.empty()) put("CMAKE_ROOT", root);
   put("CMAKE_ROLE", "PROJECT");
   put("NFCAST_CMAKE", "1");
+  put("CMAKE_GENERATOR", "Ninja");
 #if defined(__APPLE__)
   put("APPLE", "1");
   put("UNIX", "1");
@@ -1470,11 +1468,17 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #if defined(__clang__)
   put("CMAKE_CXX_COMPILER_ID", "Clang");
   put("CMAKE_C_COMPILER_ID", "Clang");
+  put("CMAKE_CXX_STANDARD_DEFAULT", __clang_major__ >= 16 ? "17" : "14");
+  put("CMAKE_C_STANDARD_DEFAULT", "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__) + "." +
                                         std::to_string(__clang_patchlevel__));
 #elif defined(__GNUC__)
   put("CMAKE_CXX_COMPILER_ID", "GNU");
   put("CMAKE_C_COMPILER_ID", "GNU");
+  put("CMAKE_COMPILER_IS_GNUCC", "1");
+  put("CMAKE_COMPILER_IS_GNUCXX", "1");
+  put("CMAKE_CXX_STANDARD_DEFAULT", __GNUC__ >= 16 ? "20" : __GNUC__ >= 11 ? "17" : "14");
+  put("CMAKE_C_STANDARD_DEFAULT", __GNUC__ >= 15 ? "23" : "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +
                                         std::to_string(__GNUC_PATCHLEVEL__));
 #elif defined(_MSC_VER)
@@ -1710,40 +1714,6 @@ void State::task_set(TaskId id, const std::string& var, const std::string& value
   auto it = impl_->tasks.find(id);
   if (it == impl_->tasks.end() || it->second->frames.empty()) return;
   impl_->set_var(*it->second, var, value);
-}
-
-std::string regex_syntax(const std::string& re) {
-  std::string out;
-  bool in_set = false;
-  for (std::size_t k = 0; k < re.size(); ++k) {
-    char c = re[k];
-    if (in_set) {
-      if (c == ']') {
-        in_set = false;
-        out += ']';
-      } else if (c == '\\') {
-        out += "\\\\";  // a literal backslash inside a set
-      } else {
-        out += c;
-      }
-      continue;
-    }
-    if (c == '\\' && k + 1 < re.size()) {
-      out += c;
-      out += re[++k];
-    } else if (c == '[') {
-      in_set = true;
-      out += c;
-      if (k + 1 < re.size() && re[k + 1] == '^') out += re[++k];
-      if (k + 1 < re.size() && re[k + 1] == ']') {  // a leading ']' is a member, not the end of the set
-        out += "\\]";
-        ++k;
-      }
-    } else {
-      out += c;
-    }
-  }
-  return out;
 }
 
 std::vector<std::string> State::split_list(std::string_view list, bool keep_empty) {

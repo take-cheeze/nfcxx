@@ -1,0 +1,7 @@
+version 1.2 of 2
+ab1;cd;ef2 | <a,,bcd>;<a,c,d>;<a,,bd> | -axx
+a b 1
+languages C;CXX; unparsed 
+compiled FALSE, here
+copied flat/a.txt;to/from/a.txt;to/from/b.dat
+Ninja 1
