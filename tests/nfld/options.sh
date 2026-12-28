@@ -472,5 +472,42 @@ $distinct" ./new
   done
 done
 
+# ---- smaller options that builds pass ----
+cat > small.c <<'END'
+#include <stdio.h>
+int kept_data = 3;
+void myinit(void) { puts("init"); }
+void myfini(void) { puts("fini"); }
+int visible(void) { return 1; }
+__attribute__((weak)) int soft(void) { return 2; }
+int caller(void) { return visible() + soft(); }
+int main(void) { printf("%d\n", caller() + kept_data); return 0; }
+END
+gcc -O2 -fPIC -fno-inline -c small.c || bad "compile small.c"
+same "--init and --fini" gcc -no-pie small.o -Wl,--init=myinit,--fini=myfini
+says "--require-defined, present" "" gcc "${nfld[@]}" -o small small.o -Wl,--require-defined=visible
+says "--require-defined, missing" "" sh -c "! gcc ${nfld[*]} -o small small.o -Wl,--require-defined=nowhere 2> said && grep -q 'nfld: .*nowhere' said"
+says "--trace-symbol" "1" sh -c "gcc ${nfld[*]} -o small small.o -Wl,-y,caller | grep -c 'small.o: definition of caller'"
+printf 'main\n' > keep.txt
+says "--retain-symbols-file" "main" sh -c "gcc ${nfld[*]} -o small small.o -Wl,--retain-symbols-file=keep.txt && nm small | awk '{print \$3}'"
+gcc "${nfld[@]}" -shared -o small.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so,--spare-dynamic-tags=3 || bad "link with auxiliary and audit entries"
+says "auxiliary, audit and depaudit entries" "3" sh -c "readelf -dW small.so | grep -c -E '(AUXILIARY|AUDIT|DEPAUDIT).*(aux|a|d)\.so'"
+dynamic_size() { echo $((16#$(readelf -SW "$1" | grep ' \.dynamic ' | sed 's/.*DYNAMIC *//' | awk '{print $3}'))); }
+gcc "${nfld[@]}" -shared -o plain.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so || bad "link without spare tags"
+says "--spare-dynamic-tags" "48" echo $(($(dynamic_size small.so) - $(dynamic_size plain.so)))
+gcc "${nfld[@]}" -shared -o filter.so small.o -Wl,-F,real.so || bad "link with -F"
+says "-F" "1" sh -c "readelf -dW filter.so | grep -c 'FILTER.*real.so'"
+gcc "${nfld[@]}" -o small small.o "-Wl,--package-metadata=%7B%22type%22:%22deb%22%7D" || bad "link with --package-metadata"
+says "--package-metadata" "1" sh -c "readelf -nW small | grep -c -E 'FDO|7b2274797065223a2264656222'"
+says "--package-metadata's text" "1" sh -c "grep -a -c '{\"type\":\"deb\"}' small"
+for flag in -Bsymbolic-non-weak -Bsymbolic-non-weak-functions; do
+  gcc "${nfld[@]}" -shared -o small.so small.o "-Wl,$flag" || bad "link with $flag"
+  says "$flag keeps only the weak name interposable" "soft" sh -c "readelf -rW small.so | grep -o -E ' (visible|soft) ' | tr -d ' '"
+done
+gcc "${nfld[@]}" -o small small.o -Wl,--dynamic-list-data || bad "link with --dynamic-list-data"
+says "--dynamic-list-data exports data" "1" sh -c "nm -D small | grep -c ' kept_data'"
+gcc "${nfld[@]}" -no-pie -o small small.o -Wl,-w,--no-icf,--stats,--perf,--no-color-diagnostics,--no-warn-common,--warn-once,--sort-section,-z,nodump,-z,norewrite-endbr || bad "options that ask for nothing else"
+says "the program linked with them" "6" ./small
+
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

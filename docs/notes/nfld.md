@@ -61,6 +61,10 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--hash-style=sysv`, `gnu` and `both`; `-Map`; `-z stack-size`; `--sysroot`.
 - `--dependency-file`: a rule of `make` for the output with every file that was read, as GNU ld writes it.
 - TLS descriptors (`-mtls-dialect=gnu2`): direct in a program, kept in a shared library.
+- `--require-defined`, `--init`, `--fini`, `-y`, `--retain-symbols-file` (for `.symtab`), `--package-metadata`.
+- `-f`, `-F`, `--audit`, `-P`, `--spare-dynamic-tags`, `--dynamic-list-data`, `--Bsymbolic-non-weak`,
+  `--Bsymbolic-non-weak-functions`, `--Bno-symbolic`, `--no-icf`, `-z nodump`.
+- Options about warnings, statistics and how the process ends (`-w`, `--stats`, `--perf`, `--quick-exit`, ...) are accepted.
 
 ## One object of several: `-r`
 
