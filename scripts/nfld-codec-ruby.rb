@@ -13,6 +13,7 @@ module NfldCodec
     return nil unless library?("zlib")
     z = Zlib::Deflate.new(level, -15)
     out = z.deflate(data.byteslice(from, to - from), Zlib::SYNC_FLUSH)
+    z.finish # (the last block is dropped; zlib before 1.3 says an unfinished stream is damaged when it is closed)
     z.close
     out
   end
