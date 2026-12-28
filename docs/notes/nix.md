@@ -511,6 +511,8 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
 - **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with
   old commands other than `nix-build` and `nix-instantiate`; `flake clone` of a specific commit (stock Nix has none either).
   `copy --profile` needs a store that is a directory, as in stock Nix.
+  `recursive-nix` (a builder that asks the store itself) is not there: it needs a daemon that shows a build only its own paths, and
+  what the builder adds has to be mounted into its running sandbox.
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
