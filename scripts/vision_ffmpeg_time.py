@@ -430,7 +430,13 @@ def _fps(f, o):
         raise ValueError("the times of the frames are not known here")
     step, per_second = f.timing
     source = per_second / step
-    text = o.get("fps", "25")
+    rate = _rate(o.get("fps", "25"), source)
+    ratio = rate / source
+    f.reorder("fps", ratio.numerator, ratio.denominator, rounding, ends, rate.numerator, rate.denominator)
+    return f
+
+
+def _rate(text, source):
     number = r"\d+(\.\d{1,6})?"
     if text == "source_fps":
         rate = source
@@ -443,9 +449,55 @@ def _fps(f, o):
         raise ValueError(f"the rate {text}")
     if not 0 < rate < 2 ** 20 or max(rate.numerator, rate.denominator) >= 2 ** 31:
         raise ValueError(f"the rate {text}")
+    return rate
+
+
+def _framerate(f, o):
+    """vf_framerate.c: output frame i is at i * s / r frames of the input. It is the frame before that, the one behind, or a mix
+    of the two."""
+    if not f.timing or f.view:
+        raise ValueError("the times of the frames are not known here")
+    step, per_second = f.timing
+    source = per_second / step
+    rate = _rate(o.get("fps", "50"), source)
     ratio = rate / source
-    f.reorder("fps", ratio.numerator, ratio.denominator, rounding, ends, rate.numerator, rate.denominator)
-    return f
+    r, s = ratio.numerator, ratio.denominator
+    if r > 64 or s > 64:
+        raise ValueError(f"from the rate {source} to {rate}: the frames would repeat only after {s}")
+    first, last = _int(o, "interp_start", 15, 0, 255), _int(o, "interp_end", 240, 0, 255)
+    scene = _float(o, "scene", 8.2, 0, 100)
+    scd = _choice(o, "flags", "scd", {"scd": True, "scene_change_detect": True, "1": True, "0": False})
+    if f.h % (f.h // f.shape()[-1][0] if len(f.shape()) > 1 else 1):
+        raise ValueError("an odd height, of which ffmpeg leaves the last row of chroma as it was")
+    if scd and f.w < 32:  # its x86 sum of differences then takes bytes behind the row, and the row once more
+        raise ValueError("a width below 32 with the scene score")
+    plan = []  # of each frame: (the frame before, 128ths of the one behind that are mixed in, or 0 or 128 for one of the two)
+    for i in range(r):
+        k, m = divmod(i * s, r)
+        x, x8 = (2 * 128 * m + r) // (2 * r), (2 * 256 * m + r) // (2 * r)
+        mix = x < 128 and x8 <= last and x > 0 and x8 >= first
+        if mix and not scd and scene == 0:  # no score is below 0: the nearer of the two
+            x, mix = 128 * (x > 64), False
+        plan.append((k, x if mix else 128 if x >= 128 or x8 > last else 0))
+    scored = sorted({k for k, x in plan if 0 < x < 128})
+    out = Results()
+    for k, x in plan:
+        # the pair that was scored last: before the first one there is none, and two times the first frame differ by 0
+        j = max((n for n in [v - s for v in scored] + scored if n < k), default=0) if 0 < x < 128 else 0
+        fs = f.times([k, k + 1, j, j + 1] if 0 < x < 128 else [k, k + 1], step=s, after=k, least=2)
+        if x in (0, 128):
+            out.append(fs[x // 128])
+            continue
+        for g in fs:
+            g.flush()
+        got = fs[0].fork()
+        for p in range(len(got.sub)):
+            name = got._name()
+            inp = [fs[0].names[p], fs[1].names[p]] + ([g.names[0] for g in fs] if scd else [])
+            got._node("framerate", inp, [name], factor=x, scene=float(scene))
+            got.names[p] = name
+        out.append(got)
+    return out if len(out) > 1 else out[0]
 
 def _framestep(f, o):
     step = _int(o, "step", 1, 1, 2 ** 31 - 1)
@@ -727,6 +779,7 @@ FILTERS = {
     "tlut2": (PLANAR, base.FILTERS["lut2"][1][:4], one(_with_previous(base._lut2))),
     "amplify": (PLANAR, ["radius", "factor", "threshold", "tolerance", "low", "high", "planes"], one(_amplify)),
     "tmidequalizer": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p", "gbrp", "gbrap"), ["radius", "sigma", "planes"], one(_tmidequalizer)),
+    "framerate": (("yuv420p", "yuv422p", "yuv440p", "yuv444p"), ["fps", "interp_start", "interp_end", "scene", "flags"], one(_framerate)),
     "atadenoise": (PLANAR, ["0a", "0b", "1a", "1b", "2a", "2b", "s", "p", "a", "0s", "1s", "2s"], one(_atadenoise)),
     "deflicker": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["size/s", "mode/m", "bypass"], one(_deflicker)),
     "dedot": (P4, ["m", "lt", "tl", "tc", "ct"], one(_dedot)),

@@ -453,6 +453,27 @@ def _tmidequalizer(g, planes, a):
     return [g.taken(table, cur)]
 
 
+def _framerate(g, planes, a):
+    """vf_framerate.c: this plane of two frames, mixed by factor / 128 with halves up, as the x86 code does. With the scene
+    score: also the luma of the two, and of the two that the score was last taken of. Where the score is `scene` or more, the
+    nearer of the two is taken. The score is the mean difference of the two, in percent, or how far it is from that mean of
+    the two before, if that is less; in double, rounded to float."""
+    x, y = planes[:2]
+    mixed = g.shr(g.sum([(x, 128 - a["factor"]), (y, a["factor"])], 64), 7)
+    if len(planes) == 2:
+        return [mixed]
+    h, w = planes[2].size
+
+    def mafd(u, v):
+        sad = g.pick(g.pick(g.cumsum(g.cumsum(_distance(g, u, v), 3), 2), 2, [h - 1]), 3, [w - 1])
+        return g.real(sad, np.float64) * np.float64(100) / np.float64(w * h) / np.float64(256)
+
+    now, before = mafd(*planes[2:4]), mafd(*planes[4:6])
+    score = now.min((now - before).max(before - now)).to(np.float32).to(np.float64)
+    score = g.pick(g.pick(score, 2, [0] * x.h), 3, [0] * x.w)
+    return [g.above(np.float64(a["scene"]), score, mixed, y if a["factor"] > 64 else x)]
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -465,6 +486,7 @@ WRITTEN = {
     "fade": (("first", "done", "step", "base", "per", "over", "turn", "colour", "half"), _fade),
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
     "tmidequalizer": (("kernel",), _tmidequalizer),
+    "framerate": (("factor", "scene"), _framerate),
     "atadenoise": (("thresholds", "serial"), _atadenoise),
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),
     "rainbows": (("temporal", "least"), _rainbows),
