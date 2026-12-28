@@ -2826,6 +2826,14 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit(cname == "__nfcxx_pdl_wait" ? "griddepcontrol.wait;" : "griddepcontrol.launch_dependents;");
     return;
   }
+  if (cname == "__nfcxx_clock64") {
+    // clock64(): the SM's 64-bit cycle counter
+    if (n != 3) throw Refused("__nfcxx_clock64 takes no arguments");
+    if (dest.empty()) return;
+    if (!(ty && ty->kind == "int" && type_size(*ty) == 8)) throw Refused("__nfcxx_clock64 returns a 64-bit integer");
+    emit("mov.u64 " + dest + ", %clock64;");
+    return;
+  }
   if (cname == "__nfcxx_nanosleep") {
     // nanosleep.u32: suspend the thread for about the given number of nanoseconds (a hint)
     if (n != 4) throw Refused("__nfcxx_nanosleep takes (ns)");

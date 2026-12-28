@@ -158,6 +158,58 @@ extern "C" unsigned __nfcxx_bfind_shiftamt(unsigned);
 // bfind.shiftamt of 0 is 0xffffffff, so __ffs(0) is 0
 static inline int __ffs(int x) { return (int)(__nfcxx_bfind_shiftamt(__nfcxx_brev((unsigned)x)) + 1u); }
 )NFCXX"},
+{"__clzll", R"NFCXX(extern "C" unsigned __nfcxx_clz(unsigned);
+static inline int __clzll(long long x) {
+  unsigned hi = (unsigned)((unsigned long long)x >> 32);
+  return hi ? (int)__nfcxx_clz(hi) : 32 + (int)__nfcxx_clz((unsigned)x);
+}
+)NFCXX"},
+{"__ffsll", R"NFCXX(extern "C" unsigned __nfcxx_brev(unsigned);
+extern "C" unsigned __nfcxx_bfind_shiftamt(unsigned);
+static inline int __ffsll(long long x) {
+  unsigned lo = (unsigned)x, hi = (unsigned)((unsigned long long)x >> 32);
+  if (lo) return (int)__nfcxx_bfind_shiftamt(__nfcxx_brev(lo)) + 1;
+  return hi ? (int)__nfcxx_bfind_shiftamt(__nfcxx_brev(hi)) + 33 : 0;
+}
+)NFCXX"},
+{"__funnelshift_r", R"NFCXX(static inline unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned s) {
+  return (unsigned)((((unsigned long long)hi << 32) | lo) >> (s & 31u));
+}
+)NFCXX"},
+{"__funnelshift_l", R"NFCXX(static inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned s) {
+  return (unsigned)(((((unsigned long long)hi << 32) | lo) << (s & 31u)) >> 32);
+}
+)NFCXX"},
+{"clock64", R"NFCXX(extern "C" long long __nfcxx_clock64(void);
+static inline long long clock64(void) { return __nfcxx_clock64(); }
+)NFCXX"},
+{"ldexp", R"NFCXX(static inline double __nfcxx_two_to(int e) {
+  union { unsigned long long u; double d; } v;
+  v.u = (unsigned long long)(1023 + e) << 52;
+  return v.d;
+}
+static inline double ldexp(double x, int n) {
+  if (n > 1023) {
+    x *= __nfcxx_two_to(1023); n -= 1023;
+    if (n > 1023) { x *= __nfcxx_two_to(1023); n -= 1023; if (n > 1023) n = 1023; }
+  } else if (n < -1022) {
+    // 2^-969 = 2^-1022 * 2^53: the last factor rounds once into the subnormals
+    x *= __nfcxx_two_to(-969); n += 969;
+    if (n < -1022) { x *= __nfcxx_two_to(-969); n += 969; if (n < -1022) n = -1022; }
+  }
+  return x * __nfcxx_two_to(n);
+}
+)NFCXX"},
+{"atomicSub", R"NFCXX(extern "C" int __nfcxx_atomic_add_i(int *, int);
+static inline int atomicSub(int *p, int v) { return __nfcxx_atomic_add_i(p, (int)(0u - (unsigned)v)); }
+static inline unsigned atomicSub(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_add_i((int *)p, (int)(0u - v)); }
+)NFCXX"},
+{"ulonglong2 make_ulonglong2", R"NFCXX(#ifndef __NFCXX_ULONGLONG2
+#define __NFCXX_ULONGLONG2
+struct __align__(16) ulonglong2 { unsigned long long x, y; };
+static inline ulonglong2 make_ulonglong2(unsigned long long x, unsigned long long y) { ulonglong2 r = {x, y}; return r; }
+#endif
+)NFCXX"},
 {"__sincosf", R"NFCXX(static inline void __sincosf(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
 )NFCXX"},
 {"atomicMin", R"NFCXX(extern "C" int __nfcxx_atomic_min_i(int *, int);
@@ -193,6 +245,10 @@ static inline unsigned long atomicAnd(unsigned long *p, unsigned long v) { retur
 {"atomicCAS", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
 static inline int atomicCAS(int *p, int c, int v) { return __nfcxx_atomic_cas_i(p, c, v); }
 static inline unsigned atomicCAS(unsigned *p, unsigned c, unsigned v) { return (unsigned)__nfcxx_atomic_cas_i((int *)p, (int)c, (int)v); }
+extern "C" long long __nfcxx_atomic_cas_l(long long *, long long, long long);
+static inline long long atomicCAS(long long *p, long long c, long long v) { return __nfcxx_atomic_cas_l(p, c, v); }
+static inline unsigned long long atomicCAS(unsigned long long *p, unsigned long long c, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_cas_l((long long *)p, (long long)c, (long long)v); }
+static inline unsigned long atomicCAS(unsigned long *p, unsigned long c, unsigned long v) { return (unsigned long)__nfcxx_atomic_cas_l((long long *)p, (long long)c, (long long)v); }
 )NFCXX"},
 {"__ldg", R"NFCXX(static inline float __ldg(const float *p) { return *p; }
 static inline int __ldg(const int *p) { return *p; }

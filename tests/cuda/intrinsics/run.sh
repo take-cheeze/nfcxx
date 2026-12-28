@@ -18,6 +18,8 @@
 #   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
+#   pass:    wide_bits.cu (64-bit bit scans, funnel shifts, ldexp, atomicSub, 64-bit atomicCAS, clock64, ulonglong2,
+#            const tables), against host results.
 #   pass:    choice.cu (choices between two values, shifts that combine) and fp8x2.cu (cuda_fp8.h's pair conversions).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
 set -euo pipefail
@@ -56,6 +58,7 @@ refuse() {  # refuse FILE.cu MESSAGE-SUBSTRING
 }
 
 pass int.cu "intrinsics: no error, 0 mismatches"
+pass wide_bits.cu "wide bits: no error, 0 mismatches"
 pass half.cu "half: no error, 0 mismatches"
 pass half_arith.cu "half arith: no error, 0 mismatches"
 pass half_native.cu "half native: no error, 0 mismatches"

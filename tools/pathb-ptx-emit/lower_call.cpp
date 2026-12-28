@@ -201,7 +201,7 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     const KvAtomic *at_ = find_atomic(name);
     std::string want = ends_with(name, "_f") ? "float" : "int";
     const int bytes = ends_with(name, "_l") ? 8 : 4;
-    if (nargs != (name == "__nfcxx_atomic_cas_i" ? 3u : 2u)) throw Refused(name + " takes (pointer, value)");
+    if (nargs != (name == "__nfcxx_atomic_cas_i" || name == "__nfcxx_atomic_cas_l" ? 3u : 2u)) throw Refused(name + " takes (pointer, value)");
     Operand pv = operand(arg(0));
     if (pv.ty.kind != "ptr") throw Refused(name + ": first operand is a " + pv.ty.kind + ", not a pointer");
     if (!(ty.kind == want && type_size(ty) == bytes)) throw Refused(name + " returns " + ty.kind);

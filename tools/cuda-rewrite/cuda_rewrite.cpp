@@ -308,7 +308,7 @@ std::string sl_n(const std::string &s, long a, long count) { return sl(s, a, a +
 
 // Ruby: s.split("=")[0] (the text before the first "="; the text itself when there is none).
 std::string ruby_split_eq0(const std::string &s) {
-  size_t p = s.find('=');
+  size_t p = blank_comments(s).find('=');  // not an `=` of a comment (`uint32_t phase, // 0=skeletons`)
   return p == std::string::npos ? s : s.substr(0, p);
 }
 
@@ -5870,6 +5870,9 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         pc.keep = true;
         seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
       }
+    } else if (scalar_device_const(pc.text)) {
+      // a const table (`static __device__ __constant__ const uint8_t t[256] = {...};`): the prelude has no __constant__
+      pc.text = remove_words(pc.text, {"__constant__"});
     }
   }
 

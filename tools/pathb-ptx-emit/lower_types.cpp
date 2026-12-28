@@ -426,8 +426,9 @@ bool all_zero_init(const Node *init, i128 size) {
       i128 cnt = null ? 8 : t.size;
       if (!(cnt > 0) || !(off + cnt <= size)) return false;
       if (off < 0) return false;   // not modeled, see byte_const_init
-      // the text is zero when it has only the characters of a zero literal (0, ., -, +, e, E)
-      for (char c : null ? std::string() : to_s(at(at(f, 3), 2)))
+      // the text is zero when it has only the characters of a zero literal (0, ., -, +, e, E); a bool is written 0x0 or 0x1
+      if (!null && t.is_bool && ends_with(to_s(at(at(f, 3), 2)), "1")) return false;
+      for (char c : null || t.is_bool ? std::string() : to_s(at(at(f, 3), 2)))
         if (c != '0' && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E') return false;
       for (i128 k = 0; k < cnt; k++) covered[static_cast<size_t>(off + k)] = true;
     } else if (h && *h == "zero") {
