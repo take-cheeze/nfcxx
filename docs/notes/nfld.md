@@ -64,6 +64,8 @@ rustc (programs and cdylibs), Go's external linking with cgo, gcc's and clang's 
 - `--require-defined`, `--init`, `--fini`, `-y`, `--retain-symbols-file` (for `.symtab`), `--package-metadata`.
 - `-f`, `-F`, `--audit`, `-P`, `--spare-dynamic-tags`, `--dynamic-list-data`, `--Bsymbolic-non-weak`,
   `--Bsymbolic-non-weak-functions`, `--Bno-symbolic`, `--no-icf`, `-z nodump`.
+- `--start-lib`/`--end-lib`, `--undefined-glob`, `--unique`, `--reverse-sections`, `--shuffle-sections`, `-z nocopyreloc`.
+  `-C` is not taken: the native build cannot change directory.
 - Options about warnings, statistics and how the process ends (`-w`, `--stats`, `--perf`, `--quick-exit`, ...) are accepted.
 
 ## One object of several: `-r`

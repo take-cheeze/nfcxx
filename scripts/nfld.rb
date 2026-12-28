@@ -490,6 +490,33 @@ module Nfld
     end
   end
 
+  # An object between --start-lib and --end-lib: read when a name that it defines is needed, as an archive's member is
+  class LazyObject
+    attr_reader :name
+
+    def initialize(name, data)
+      @name = name
+      @data = data
+      @read = false
+    end
+
+    def each_name
+      object = ObjectFile.new(@name, @data, 0, @data.bytesize)
+      object.read({})
+      i = object.first_global
+      while i < object.nsyms
+        yield object.symbol_name(i), 0 unless object.symtab[3 * i] >> 48 == 0
+        i += 1
+      end
+    end
+
+    def member(_at)
+      return nil if @read
+      @read = true
+      ObjectFile.new(@name, @data, 0, @data.bytesize)
+    end
+  end
+
   class Archive
     attr_reader :name, :data
 
@@ -569,7 +596,7 @@ module Nfld
   class Options
     attr_accessor :relax, :compress_debug, :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script, :required, :init_name, :fini_name, :traced, :retain_file, :retained, :auxiliaries, :filter, :audits, :depaudits, :spare_tags,
-                  :package_metadata, :nonweak, :nonweak_functions, :dynamic_data,
+                  :package_metadata, :undefined_globs, :reverse, :shuffle, :unique, :nocopyreloc, :nonweak, :nonweak_functions, :dynamic_data,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
                   :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
@@ -611,6 +638,11 @@ module Nfld
       @depaudits = []
       @spare_tags = 0
       @package_metadata = nil
+      @undefined_globs = nil  # --undefined-glob
+      @reverse = false        # --reverse-sections
+      @shuffle = nil          # --shuffle-sections: the seed
+      @unique = nil           # --unique
+      @nocopyreloc = false
       @nonweak = false
       @nonweak_functions = false
       @dynamic_data = false
@@ -747,6 +779,7 @@ module Nfld
         when "undefs" then o.defs = false
         when "nodelete" then o.flags1 |= 8
         when "nodump" then o.flags1 |= 0x1000
+        when "nocopyreloc" then o.nocopyreloc = true
         when "initfirst" then o.flags1 |= 0x20
         when "origin" then o.flags1 |= 0x80
         when "muldefs" then o.muldefs = true
@@ -762,7 +795,8 @@ module Nfld
         when "text" then o.textrel = false
         when "notext", "textoff" then o.textrel = true
         when /\Amax-page-size=(.+)/ then o.page = page_size($1)
-        when "combreloc", "nocombreloc", "copyreloc", "keep-text-section-prefix", "nokeep-text-section-prefix", "ibt", "shstk",
+        when "copyreloc" then o.nocopyreloc = false
+        when "combreloc", "nocombreloc", "keep-text-section-prefix", "nokeep-text-section-prefix", "ibt", "shstk",
              "unique-symbol",
              "nounique-symbol", "memory-seal", "nomemory-seal", "ibtplt", "noextern-protected-data", "extern-protected-data",
              "sectionheader", "nomark-plt", "call-nop=prefix-addr", "norewrite-endbr"
@@ -904,6 +938,12 @@ module Nfld
            "-no-separate-debug-file", "-no-fat-lto-objects", "-apply-dynamic-relocs", "-discard-none", "-no-error-rwx-segments"
         nil
       when "-no-icf" then o.icf = nil
+      when "-start-lib" then o.inputs << [:lazy, true]
+      when "-end-lib" then o.inputs << [:lazy, false]
+      when /\A-undefined-glob(=(.*))?\z/ then (o.undefined_globs ||= Names.new).add($2 || value.(a), nil)
+      when /\A-unique(=(.*))?\z/ then (o.unique ||= Names.new).add($2 || value.(a), nil)
+      when "-reverse-sections" then o.reverse = true
+      when /\A-shuffle-sections(=(.*))?\z/ then o.shuffle = $2.nil? ? rand(0x40000000) : Integer($2)
       # (zstd is not written: the sections stay as they are)
       when "-compress-debug-sections" then o.compress_debug = compression(value.(a))
       when /\A-compress-debug-sections=(.*)/ then o.compress_debug = compression($1)
@@ -1504,6 +1544,7 @@ module Nfld
       @o.inputs.each do |kind, what|
         case kind
         when :whole then whole = what
+        when :lazy then @lazy = what
         when :static then @static = what
         when :as_needed then @as_needed = what
         when :push then saved << [whole, @static, @as_needed]
@@ -1542,6 +1583,8 @@ module Nfld
           file = SharedFile.new(path, data)
           check_machine(file)
           add_library(file)
+        elsif @lazy && !whole
+          add_archive(LazyObject.new(path, data), false)
         else
           add_object(ObjectFile.new(path, data, 0, data.bytesize))
         end
@@ -1688,6 +1731,8 @@ module Nfld
       end
       archive.each_name do |name, at|
         s = global(name)
+        @o.undefined << name if !@o.undefined_globs.nil? && s.kind < SHARED && @o.undefined_globs.match?(name) && !@o.undefined.include?(name)
+        reference(s, false) if @o.undefined.include?(name)
         next unless s.kind == UNDEF
         if s.weak_ref && !s.wanted
           s.kind = LAZY
@@ -2227,8 +2272,26 @@ module Nfld
       out
     end
 
+    # --reverse-sections, --shuffle-sections: the order of the files' sections, but where the order is what they mean
+    def reorder
+      seed = @o.shuffle
+      @outs.each do |out|
+        next if out.name.start_with?(".init", ".fini", ".ctors", ".dtors", ".preinit_array", ".eh_frame", ".note")
+        out.inputs.reverse! if @o.reverse
+        next if seed.nil?
+        i = out.inputs.size - 1
+        while i > 0
+          seed = (seed * 1103515245 + 12345) & 0x3fffffff
+          j = (seed >> 8) % (i + 1)
+          out.inputs[i], out.inputs[j] = out.inputs[j], out.inputs[i]
+          i -= 1
+        end
+      end
+    end
+
     def add_input(s)
-      s.out = out_section(Nfld.out_name(s.name), s.type == SHT_UNWIND ? SHT_PROGBITS : s.type, s.flags)
+      name = !@o.unique.nil? && @o.unique.match?(s.name) ? s.name : Nfld.out_name(s.name)
+      s.out = out_section(name, s.type == SHT_UNWIND ? SHT_PROGBITS : s.type, s.flags)
       s.out.inputs << s
       s.out.align = s.align if s.align > s.out.align
     end
@@ -2252,6 +2315,7 @@ module Nfld
         keyed = out.inputs.each_with_index.map { |s, i| [s.name.count(".") > 1 ? s.name[/\d+\z/].to_i : 65536, i, s] }
         out.inputs = keyed.sort_by { |k, i, _| k * 0x1000000 + i }.map(&:last)
       end
+      reorder if @o.reverse || !@o.shuffle.nil?
       eh = @by_name[".eh_frame"]
       @eh_sections = eh.nil? ? [] : eh.inputs
       @eh_sections.each do |s|
@@ -2562,6 +2626,7 @@ module Nfld
 
     def copy(obj, sym)
       raise Error, "#{obj.name}: the size of #{sym.name} in #{sym.file.name} is not known" if sym.size == 0
+      raise Error, "#{obj.name}: #{sym.name} needs a copy relocation (-z nocopyreloc); recompile with -fPIC" if @o.nocopyreloc
       file = sym.file
       value = sym.value
       size = sym.size
