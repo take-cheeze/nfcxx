@@ -300,7 +300,7 @@ std::optional<std::vector<std::string>> scalar_const_init(const Node *init, cons
   if (!is_int(t)) throw Refused("global " + name + ": constant is not lowered");
   if (static_cast<i128>(t.size) != size) throw Refused("global " + name + ": initializer size differs from the global");
   if (t.is_bool) return std::vector<std::string>{"u8", ends_with(text, "1") ? "1" : "0"};
-  if (!(t.size == 4 || t.size == 8)) throw Refused("global " + name + ": integer constant is not lowered");
+  if (!(t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) throw Refused("global " + name + ": integer constant is not lowered");
   return std::vector<std::string>{ptx_type(t), i128_text(as_int(at(at(s, 3), 2)))};
 }
 

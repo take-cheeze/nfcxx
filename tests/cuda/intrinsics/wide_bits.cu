@@ -1,5 +1,6 @@
 // What gpucc (a compiler written in CUDA) needs of the device side: __clzll, __ffsll, the funnel shifts, ldexp,
-// atomicSub, the 64-bit atomicCAS, clock64, ulonglong2, a `static __device__ __constant__ const` table, a static const
+// atomicSub, the 64-bit atomicCAS, clock64, ulonglong2, a `static __device__ __constant__ const` table, 8- and
+// 16-bit constants, a static const
 // aggregate whose zero fields include a bool, and a template kernel whose parameter list has a `=` in a comment.
 // Prints "wide bits: no error, 0 mismatches".
 #include <cmath>
@@ -23,7 +24,9 @@ __device__ Value pick(int i) {
 }
 
 static const int N = 64;
-static const int COLS = 9;
+static constexpr uint16_t EMPTY16 = 0xFFFFu;
+static constexpr int8_t MINUS8 = -8;
+static const int COLS = 10;
 
 template <int K>
 __global__ void kern(const unsigned long long *in, long long *out, double *scaled, unsigned long long *slots, int *count,
@@ -44,6 +47,10 @@ __global__ void kern(const unsigned long long *in, long long *out, double *scale
   o[6] = (long long)(pair.x ^ pair.y);
   o[7] = (long long)atomicCAS(&slots[i], 0ULL, v);
   o[8] = atomicSub(count, 1) >= -N;
+  // the address is taken, so the constants are loaded from their globals
+  const uint16_t *e = &EMPTY16;
+  const int8_t *m = &MINUS8;
+  o[9] = (long long)e[phase - 1] * 100 + m[phase - 1];
   scaled[i] = ldexp(1.5, (i - 32) * 40);
   ticks[i] = (unsigned long long)clock64();
 }
@@ -92,7 +99,8 @@ int main() {
                                   i & 1 ? 7 : 0,
                                   (long long)~0ULL,
                                   0,
-                                  1};
+                                  1,
+                                  6553492};
     for (int c = 0; c < COLS; c++) bad += o[c] != want[c];
     bad += slots[i] != v;
     bad += scaled[i] != std::ldexp(1.5, (i - 32) * 40);
