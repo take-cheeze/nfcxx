@@ -1,7 +1,7 @@
 {
   "edg": {
     "url": "https://github.com/take-cheeze/edg-compiler",
-    "rev": "33055b2fed7ae76028abf53ba8765ef0d71f19c3",
+    "rev": "738dcb68bbc7d6fad8195d5ec27b1fb2734637e2",
     "dirs": [
       "bases",
       "cmake",
@@ -12,7 +12,7 @@
       "src",
       "util"
     ],
-    "hash": "sha256-JJij86H14yLN59y2ddWtDK/mSXi6adwuvyFkVApSCHI="
+    "hash": "sha256-DCyNMjH/LhBl6ziCOhT/IAmRpm2WckUr/9UkHmJ9K0w="
   },
   "softfloat": {
     "url": "https://github.com/ucb-bar/berkeley-softfloat-3",

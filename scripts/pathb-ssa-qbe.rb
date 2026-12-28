@@ -1674,8 +1674,7 @@ end
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
       raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
-      raise QbeUnsupported, "an asm block on rv32" if Qbe.rv32
-      name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
+      name, text = Qbe.rv32 ? Qbe.asm_block_rv32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       # `%=` is a number of the helper's own: two templates of a unit can define labels of one name with it (gmp's asm_%=_top)
       text = text.split(Qbe::ASM_UNIQUE, -1).join(name[-12..].to_i(16).to_s) if text.include?(Qbe::ASM_UNIQUE)
       (@link[:asm_texts] ||= {})[name] ||= text
@@ -4796,6 +4795,139 @@ end
     lines << "\taddi sp, sp, #{frame}" << "\trts"
     labels.each_with_index do |_, n|
       lines << ".L#{sym}_#{n + 1}:" << "\tmovi #{regs[gi]}, #{n + 1}" << "\tjbr .L#{sym}_exit"
+    end
+    lines << ".size #{sym}, .-#{sym}"
+    [sym, lines.join("\n") + "\n"]
+  end
+
+  RV32_ABI = %w[zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6].freeze
+  RV32_ASM_POOL = %w[t0 t1 t2 t3 t4 t5 t6 a1 a2 a3 a4 a5 a6 a7 a0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s0].freeze
+  RV32_SAVED = %w[s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11].freeze
+
+  # The rv32 helper of an asm block: a0 has the operand block (a word each). The block's address is kept on the stack, so that
+  # every register but ra, sp, gp and tp can hold an operand; after the template ra reads it back. An "x10"-style code is a
+  # register variable's register (be/nfcxx_ir.c), "m" (and "A") an address in a register.
+  def self.asm_block_rv32(hex, ops, clobbers = [], labels = [])
+    tpl = [hex].pack("H*")
+    abi = ->(c) { c =~ /\Ax(\d+)\z/ ? RV32_ABI[$1.to_i] : c }
+    clob = {}
+    clobbers.each do |c|
+      r = abi.call(c)
+      raise QbeUnsupported, "asm: clobber of #{r}" if %w[sp gp tp].include?(r)
+
+      clob[r] = true unless r == "zero" || r == "ra" # (the helper saves ra itself)
+    end
+    regs = Array.new(ops.size)
+    used = {}
+    fixed = ops.map { |o| o[:code] =~ /\Ax\d+\z/ ? abi.call(o[:code]) : nil }
+    fixed.each_with_index do |r, i|
+      next if r.nil?
+      raise QbeUnsupported, "asm: an operand in #{r}" if %w[zero ra sp gp tp].include?(r)
+
+      regs[i] = r
+      used[r] = true
+    end
+    ops.each_with_index do |o, i|
+      raise QbeUnsupported, "asm: a flag output on rv32" if o[:kind] == "flag"
+      next if regs[i] || tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on rv32" unless %w[mem gsel].include?(o[:kind]) || o[:code] == "r"
+
+      regs[i] = RV32_ASM_POOL.find { |r| !used[r] && !clob[r] }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      used[regs[i]] = true
+    end
+    ops.each_with_index do |o, i|
+      next unless tied_code?(o[:code])
+
+      src = o[:code].to_i
+      raise QbeUnsupported, "asm: a tied operand names an operand with no register" if src >= ops.size || regs[src].nil?
+
+      regs[i] = regs[src]
+    end
+    nreal = ops.count { |o| o[:kind] != "gsel" }
+    parts = []
+    body = +""
+    i = 0
+    while i < tpl.size
+      if tpl[i] != "%"
+        body << tpl[i]
+        i += 1
+        next
+      end
+      if tpl[i + 1] == "%" || tpl[i + 1] == "="
+        body << (tpl[i + 1] == "%" ? "%" : ASM_UNIQUE)
+        i += 2
+        next
+      end
+      mod = %w[l z i c n].include?(tpl[i + 1]) ? tpl[i + 1] : nil
+      j = mod ? i + 2 : i + 1
+      if tpl[j] == "["
+        close = tpl.index("]", j + 1)
+        raise QbeUnsupported, "asm template: an unterminated %[name]" if close.nil?
+
+        name = tpl[(j + 1)...close]
+        idx = mod == "l" ? labels.index(name)&.+(nreal) : ops.index { |o| o[:name] == name }
+        k = close + 1
+      else
+        k = j
+        k += 1 while k < tpl.size && DIGITS.include?(tpl[k])
+        idx = k > j ? tpl[j...k].to_i : nil
+      end
+      if mod == "l"
+        raise QbeUnsupported, "asm template: a %l that names no label" if idx.nil? || idx < nreal || idx - nreal >= labels.size
+
+        parts << body << (idx - nreal + 1)
+        body = +""
+        i = k
+        next
+      end
+      raise QbeUnsupported, "asm template: a % that is not an operand (#{tpl[i, 3].inspect})" if idx.nil? || idx >= ops.size
+
+      o = ops[idx]
+      imm = o[:kind] == "imm"
+      body << case mod
+              when "i" then imm ? "i" : ""
+              when "c", "n"
+                raise QbeUnsupported, "asm template: %#{mod} of an operand that is not an immediate" unless imm
+
+                (mod == "n" ? -o[:imm] : o[:imm]).to_s
+              else
+                case o[:kind]
+                when "imm" then mod == "z" && o[:imm] == 0 ? "zero" : o[:imm].to_s
+                when "sym", "msym" then o[:off] && o[:off] != 0 ? "#{o[:sym]}+#{o[:off]}" : o[:sym].to_s
+                when "mem" then "0(#{regs[idx]})"
+                else regs[idx]
+                end
+              end
+      i = k
+    end
+    parts << body
+    saved = ["ra"] + RV32_SAVED.select { |r| used[r] || clob[r] }
+    slot = 4 * saved.size # the operand block's address
+    frame = (slot + 4 + 15) / 16 * 16
+    digest = sha1_hex("rv32|#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size], o[:sym], o[:off], o[:imm]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}")[0, 12]
+    sym = "__pathb_asm_#{digest}"
+    body = parts.map { |x| x.is_a?(Integer) ? ".L#{sym}_#{x}" : x }.join
+    lines = [".section .text.#{sym},\"axG\",@progbits,#{sym},comdat", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:",
+             "\taddi sp, sp, -#{frame}"]
+    saved.each_with_index { |r, n| lines << "\tsw #{r}, #{4 * n}(sp)" }
+    lines << "\tsw a0, #{slot}(sp)"
+    loads = ops.each_index.select { |n| %w[in inout mem].include?(ops[n][:kind]) }
+    # (a0 last: it is the base of the others)
+    loads.sort_by { |n| regs[n] == "a0" ? 1 : 0 }.each { |n| lines << "\tlw #{regs[n]}, #{4 * n}(a0)" }
+    gi = ops.index { |o| o[:kind] == "gsel" }
+    lines << "\tli #{regs[gi]}, 0" if gi
+    lines << body.chomp
+    lines << ".L#{sym}_exit:" unless labels.empty?
+    lines << "\tlw ra, #{slot}(sp)"
+    ops.each_with_index do |o, n|
+      lines << "\tsw #{regs[n]}, #{4 * n}(ra)" if %w[out inout gsel].include?(o[:kind])
+    end
+    saved.each_with_index { |r, n| lines << "\tlw #{r}, #{4 * n}(sp)" }
+    lines << "\taddi sp, sp, #{frame}" << "\tret"
+    labels.each_with_index do |_, n|
+      lines << ".L#{sym}_#{n + 1}:" << "\tli #{regs[gi]}, #{n + 1}" << "\tj .L#{sym}_exit"
     end
     lines << ".size #{sym}, .-#{sym}"
     [sym, lines.join("\n") + "\n"]

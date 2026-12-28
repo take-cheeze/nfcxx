@@ -210,7 +210,7 @@ case $arch in rv32*) if [ -x build/pathb/cmake/bin/cpfe ]; then
   for f in tests/pathb-cg/rv32/*.c tests/pathb-cg/rv32/*.cpp; do
     case $f in *.c) ref="${tc}gcc -std=gnu11"; ours=./nfcc ;; *) ref="${tc}g++ -std=gnu++17"; ours=./nfcxx ;; esac
     p=$work/drv.$(basename "$f" | tr . -)
-    if $ref -march=$RV32_ARCH -mabi=ilp32 -O2 -static "$f" "$work/tp.o" -o "$p.ref" -lm && RV32_PREFIX=$tc $ours --target=$arch -O2 "$f" "$work/tp.o" -o "$p" -lm > "$p.log" 2>&1 &&
+    if $ref -march=${RV32_ARCH}_zicsr_zifencei -mabi=ilp32 -O2 -static "$f" "$work/tp.o" -o "$p.ref" -lm && RV32_PREFIX=$tc $ours --target=$arch -O2 "$f" "$work/tp.o" -o "$p" -lm > "$p.log" 2>&1 &&
       timeout 60 $run "$p.ref" > "$p.want" && timeout 60 $run "$p" > "$p.got" && cmp -s "$p.want" "$p.got"; then echo "ok $f"
     else echo "FAIL $f"; head -5 "$p.log"; diff "$p.want" "$p.got" | head -5; fi >> "$work/drv"
   done

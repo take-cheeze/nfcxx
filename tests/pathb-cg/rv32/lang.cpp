@@ -26,6 +26,10 @@ __attribute__((noinline)) Big big(Big b, int k) { for (int &x : b.v) x = x * k +
 __attribute__((noinline)) int sw(int i) { switch (i) { case 0: return 7; case 1: return 11; case 2: return 13; case 3: return 17; case 4: return 19; case 5: return 23; case 7: return 29; default: return -1; } }
 __attribute__((noinline)) int sw64(long long i) { switch (i) { case 10000000000LL: return 1; case 10000000001LL: return 2; case 10000000002LL: return 3; case 10000000003LL: return 4; case 10000000004LL: return 5; default: return 0; } }
 static std::jmp_buf jb;
+// long double is binary128 here: its literals are read and rounded as that (the arithmetic is not compiled on the 32-bit targets)
+static_assert(__LDBL_MANT_DIG__ == 113 && 2.5L > 2 && 2.5L < 3, "literals");
+static_assert(double(2.718281828459045235360287471352662498L) == 2.718281828459045, "rounding");
+
 int main() {
   for (int i = 0; i < 9; i++) {
     try { thrower(i); }

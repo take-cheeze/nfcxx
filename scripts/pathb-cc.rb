@@ -1271,7 +1271,7 @@ elsif csky == 1
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif rv32
-  run!("#{PathbRv32.prefix}as", "-march=#{PathbRv32.march(rv32)}", "-mabi=ilp32", *asopt, "-o", out, s_path)
+  run!("#{PathbRv32.prefix}as", "-march=#{PathbRv32.march(rv32)}_zicsr_zifencei", "-mabi=ilp32", *asopt, "-o", out, s_path)
 elsif mingw == 1
   # NFCXX_MINGW_AS: another assembler with GNU as's command line
   other = ENV["NFCXX_MINGW_AS"].to_s

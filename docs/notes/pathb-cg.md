@@ -299,8 +299,8 @@ selector and emitter have both widths; floats become words in `soften` and longs
 - Thread-local variables are relative to `tp`, as gcc's are. Atomics are libatomic's and libgcc's calls (no A extension is used).
 - `rv32i`: the products and quotients that the optimizer leaves become `__mulsi3`, `__divsi3` and the rest (`libmul`), after it has run.
 - Copies of aggregates make no access wider than their alignment.
-- Not done: the F and D extensions, `--obj`, `-flto`, inline assembly, and a runtime for `std::atomic` (the calls are libatomic's,
-  as gcc's are).
+- Not done: the F and D extensions, `long double` values, `--obj`, `-flto`, and a runtime for `std::atomic` (the calls are
+  libatomic's, as gcc's are).
 
 ### C and C++
 
@@ -308,10 +308,16 @@ selector and emitter have both widths; floats become words in `soften` and longs
 (`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` with its rv32 libraries) gives the headers, assembles and links.
 `pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined macros in place of the front end's
 (`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves `tp` unset, which `thread_local` needs.
+`-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write dependency files with its preprocessor.
 
-C++ defaults to C++17. From C++20, libstdc++'s containers include `<numbers>`, whose `long double` constants EDG refuses on
-`linux_riscv32` (and `linux_riscv64`) on an x86-64 host: it emulates the 128-bit format, and the conversion to `double` fails
-(`conv_float_to_float`, `folding.c`). Firmware with inline assembly, as LiteX's `irq.h` has, does not compile yet.
+`long double` is binary128. Its constants compile, so the headers that have them do (`<numbers>`, and with it C++20's containers),
+but no code for its values is made on the 32-bit targets: C++23's `<print>` is refused for that.
+
+Inline assembly: `r`, `m`, `A`, `I`, `J`, `K`, `i` and tied operands, `%z`, `%i`, local register variables (`asm("a7")`), clobbers,
+and `asm goto`. An operand of 8 bytes and a flag output are refused. As on the other targets, the statement is a call of a helper
+that has the template (`Qbe.asm_block_rv32` in `scripts/pathb-ssa-qbe.rb`): the template cannot name the caller's frame or registers.
+
+`NFCXX=1 tests/veryl/litex/run.sh` builds that script's LiteX firmware with these drivers.
 
 `RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`) runs the tests under `qemu-riscv32`, the drivers' too when
 the front end is built. The compiler has to have `rv32i`/`ilp32` libraries (newlib); CI has none, so it is run by hand.

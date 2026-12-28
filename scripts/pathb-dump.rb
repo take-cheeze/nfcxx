@@ -227,6 +227,7 @@ unless target.empty?
   # plain char is signed everywhere but on csky
   target_opts = ["--target", target, csky || rv32 ? "--unsigned_chars" : "--signed_chars"]
   env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw || csky || rv32   # va_list is a char* (i386, Windows x64, csky)
+  env["NFCXX_IR_RV32"] = "1" if rv32   # inline asm: RISC-V's constraints and register names
   env["NFCXX_IR_CSKY_BUILTINS"] = "1" if csky   # __builtin_setjmp, longjmp and unwind_init (QBE's csky/emit.c)
   env["NFCXX_IR_STRICT_ALIGN"] = "1" if csky || rv32   # a misaligned load or store traps: packed members go byte by byte
 end
