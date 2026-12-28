@@ -17,7 +17,9 @@ FAIL=0
 
 assert_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  # No pipe: grep -q exits at the first match, and under pipefail the writer's
+  # SIGPIPE would turn that match into a failure.
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     PASS=$((PASS + 1))
   else
     echo "FAIL [$label]: expected to contain: $needle" >&2
@@ -29,7 +31,7 @@ assert_contains() {
 
 assert_not_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     echo "FAIL [$label]: expected NOT to contain: $needle" >&2
     echo "  actual output:" >&2
     printf '%s\n' "$haystack" | sed 's/^/    /' >&2
