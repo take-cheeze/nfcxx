@@ -257,6 +257,11 @@ The table is without `--build-id`, whose hash costs nfld another 0.02 s for the 
 s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
 docs/notes/mrbbc-pathb.md), and the output is written by several processes.
 
+`scripts/nfld-bin/ld` starts the native build with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that malloc asks for huge
+pages where they are given on request (`transparent_hugepage` `madvise`). The 134 MB link took 144 ms rather than 155 ms
+(31 alternating runs) with 18,000 page faults rather than 44,000, and 6 MB more memory at most. Running the executable
+itself does not set it.
+
 ## Several processes
 
 mrbbc's threads are green ones, which take turns on one processor, so nfld forks (`write_with_others`). When every address is known, the
