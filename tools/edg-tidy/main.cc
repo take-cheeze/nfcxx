@@ -252,6 +252,12 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
   if (cc.found) extend(extract(cc.raw, cc.directory));
   extend(extract(opts.extra_compiler_args, ""));
   extend(extract_compiler_flags(cfg.extra_args, cc.directory));
+  /* The front end is not told of OpenMP; the pragma check is. */
+  edg_tidy_openmp = false;
+  for (const std::vector<std::string> *args :
+       {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
+    for (const std::string &a : *args) edg_tidy_openmp |= a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0;
+  }
   return flags;
 }
 

@@ -48,6 +48,49 @@ static size_t g_token_count = 0;
 static size_t g_token_cap = 0;
 
 static EdgByteColumns g_columns;
+/* The text g_columns was loaded from, and where its lines start. */
+static std::string g_text;
+static std::vector<size_t> g_line_starts;
+
+static void load_source(const char *path) {
+  g_columns.load(path);
+  g_text.clear();
+  g_line_starts.assign(1, 0);
+  if (FILE *f = fopen(path, "rb")) {
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) g_text.append(buf, n);
+    fclose(f);
+  }
+  for (size_t i = 0; i < g_text.size(); ++i) {
+    if (g_text[i] == '\n') g_line_starts.push_back(i + 1);
+  }
+}
+
+/* Whether (to_line, to_col) lies in the arguments of a macro invoked at
+   (line, col).  EDG's original position differs from the position for more
+   than macro text, so the source has to show the invocation. */
+static bool in_macro_arguments(uint32_t line, uint32_t col, uint32_t to_line, uint32_t to_col) {
+  if (line == 0 || to_line < line || to_line > g_line_starts.size() || col == 0) return false;
+  size_t i = g_line_starts[line - 1] + g_columns.byte_col(line, col) - 1;
+  const size_t to = g_line_starts[to_line - 1] + g_columns.byte_col(to_line, to_col) - 1;
+  const size_t name = i;
+  while (i < g_text.size() && (isalnum((unsigned char)g_text[i]) || g_text[i] == '_')) ++i;
+  if (i == name) return false;
+  while (i < g_text.size() && (g_text[i] == ' ' || g_text[i] == '\t')) ++i;
+  if (i >= g_text.size() || g_text[i] != '(' || to <= i || to >= g_text.size()) return false;
+  for (int depth = 0; i <= to; ++i) {
+    const char c = g_text[i];
+    if (c == '(') ++depth;
+    else if (c == ')' && --depth == 0) return false;
+    else if (c == '"' || c == '\'') {
+      for (++i; i < to && g_text[i] != c; ++i) {
+        if (g_text[i] == '\\') ++i;
+      }
+    }
+  }
+  return true;
+}
 
 static void push_token(int kind, uint32_t line, uint32_t col,
                        const char *text, size_t len) {
@@ -896,6 +939,22 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   a_line_number line = 0;
+  /* What was written in a macro's argument is reported there, as clang does;
+     the macro's own text stays at the invocation.  clang-tidy does not report
+     implicit-bool-conversion in a macro at all; left at the macro's name,
+     tier2_checks.cc drops it. */
+  a_source_position in_arg;
+  if (pos != NULL && strcmp(check, "readability-implicit-bool-conversion") != 0 &&
+      (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
+    a_line_number from = 0, to = 0;
+    in_arg = *pos;
+    in_arg.seq = pos->orig_seq;
+    in_arg.column = pos->orig_column;
+    if (tidy_in_primary(pos, &from) && tidy_in_primary(&in_arg, &to) &&
+        in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg.column)) {
+      pos = &in_arg;
+    }
+  }
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
@@ -3798,7 +3857,7 @@ static void tidy_run_header_pass(size_t index) {
     if (pid == 0) {
       close(fd[0]);
       g_target = g_headers[index];
-      g_columns.load(g_target);
+      load_source(g_target);
       g_diag_count = 0; /* the parent's findings so far are not this header's */
       tidy_run_pass();
       for (size_t i = 0; i < g_diag_count; ++i) {
@@ -3869,7 +3928,7 @@ extern "C" int edg_tidy_lex_file(const char *path, int is_cpp, int is_cuda,
   g_token_count = 0;
   g_token_cap = 0;
   g_semantic_active = 0;
-  g_columns.load(path);
+  load_source(path);
 
   const char *argv_buf[16];
   int argc = 0;
@@ -3943,7 +4002,7 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
   g_semantic_active = 1;
   g_headers = headers;
   g_header_count = header_count;
-  g_columns.load(argv[argc - 1]); /* the primary source file is last */
+  load_source(argv[argc - 1]); /* the primary source file is last */
 
   fflush(stdout);
   fflush(stderr);

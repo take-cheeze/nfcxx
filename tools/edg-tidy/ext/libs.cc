@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "ext.h"
+#include "tier1_checks.h"
 
 namespace edgtidy {
 namespace {
@@ -744,7 +745,7 @@ void tokens(const TokenPass &pass) {
   const std::vector<Directive> dirs = directives(pass.buf);
   const bool kernel = f.is_enabled("altera-kernel-name-restriction");
   const bool libc = f.is_enabled("llvmlibc-restrict-system-libc-headers");
-  const bool omp = f.is_enabled("openmp-use-default-none");
+  const bool omp = edg_tidy_openmp && f.is_enabled("openmp-use-default-none");
   const std::string dir = pass.buf.path.substr(0, pass.buf.path.find_last_of('/') + 1);
   for (const Directive &d : dirs) {
     std::string name;

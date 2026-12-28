@@ -45,3 +45,21 @@ assert_contains "variadic" "$FPS2" "macros.cpp:9:9: warning: variadic macro 'V' 
 assert_contains "function" "$FPS2" "macros.cpp:10:9: warning: function-like macro 'F' used"
 assert_contains "call constant" "$FPS2" "macros.cpp:11:9: warning: macro 'K' used to declare a constant"
 assert_eq "macro count" "$(grep -c 'macro-usage\]' <<<"$FPS2")" 4
+
+# What is written in a macro's argument is reported there, not at the macro.
+cat > "$TMP/fps2/args.cpp" <<'EOT'
+#define CHECK(c) do { if (!(c)) g(0); } while (0)
+void g(int);
+int id(int);
+void f() {
+  CHECK(id(1) == 1);
+}
+EOT
+FPS2="$($BIN --checks='-*,llvmlibc-callee-namespace' "$TMP/fps2/args.cpp" -- -std=c++17 2>&1)"
+assert_contains "argument column" "$FPS2" "args.cpp:5:9: warning: 'id' must resolve"
+assert_contains "body column" "$FPS2" "args.cpp:5:3: warning: 'g' must resolve"
+
+# Without -fopenmp there are no OpenMP directives.
+printf 'void f() {\n#pragma omp parallel\n  {}\n}\n' > "$TMP/fps2/omp.c"
+assert_not_contains "no -fopenmp" "$($BIN --checks='-*,openmp-use-default-none' "$TMP/fps2/omp.c" -- 2>&1)" "OpenMP"
+assert_contains "-fopenmp" "$($BIN --checks='-*,openmp-use-default-none' "$TMP/fps2/omp.c" -- -fopenmp 2>&1)" "omp.c:2:1: warning"
