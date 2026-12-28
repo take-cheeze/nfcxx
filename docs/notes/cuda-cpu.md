@@ -62,6 +62,24 @@ the runtime), `NFCXX_HEXAGON_ARCH` (default v68), `NFCXX_HEXAGON_MEMORY` (megaby
 `NFCXX_CPU_THREADS` (the host's workers), `NFCXX_CPU_TRACE` (1: the time of each kernel at the end, measured on the DSP for that
 target; 2: each launch and each error as it happens).
 
+## InstantGS
+
+InstantGS (3D Gaussian splatting, docs/notes/cuda-vulkan.md) trains through both targets, with the Vulkan port's host side unchanged:
+its 14 device files give 152 kernels, and none is refused.
+
+| playroom | steps | SSIM | PSNR | training |
+|---|---|---|---|---|
+| RTX 5050, CUDA (nfcxx) | 999 | 0.9129 | 30.80 | 2.0 s |
+| this processor, 16 threads of a machine that was busy | 999 | 0.9128 | 30.73 | 88 min |
+| this processor, 4 threads, images an eighth as wide | 30 | 0.5639 | 15.51 | 23 s |
+| V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5638 | 15.51 | 133 s |
+
+- The two render kernels are 85 % of the time on a processor. A profile of them is flat: the fibers' scheduler is 5 %, the rest is
+  the lanes' own arithmetic, one lane after another. The way on is a kernel's lanes as vectors (x86), and kernels written for the DSP in
+  place of the two (HVX has no IEEE floats, so a compiler cannot make them).
+- On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
+  DSP's 32 bits of addresses. The run above keeps 200,000 Gaussians at most.
+
 ## Limits
 
 - The blocks of a launch do not run at the same time on one worker, so an algorithm that waits for another block hangs, and
