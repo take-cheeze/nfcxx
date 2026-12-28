@@ -179,10 +179,20 @@ class Ractor
     ::Ractor.main
     @default_port = ::Ractor::Port.new
     @from, out = ::IO.pipe
-    @pid = Process.fork do
-      @from.close
-      ::Ractor.__enter(self)
-      __run(out, args, &block)
+    begin
+      @pid = Process.fork do
+        @from.close
+        ::Ractor.__enter(self)
+        __run(out, args, &block)
+      end
+    rescue ::SystemCallError, ::NotImplementedError
+      # (no process to be had: its pipes go, and the error is the caller's)
+      out.close
+      __forget
+      @default_port.__disown
+      @default_port.__release
+      ::Ractor.__drop(@default_port)
+      raise
     end
     out.close
     @default_port.__disown

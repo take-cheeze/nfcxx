@@ -1,6 +1,7 @@
 # --compress-debug-sections=zlib (docs/notes/nfld.md, "Compressed debug sections"): mrbbc's runtime has no Zlib, so this is a
 # DEFLATE compressor (RFC 1951) in Ruby: one place tried for a match, as zlib's fastest level, and Huffman codes of the block's own.
 # The system's zlib and zstd: the compiled linker's calls are C (nfld-codec.c, nfld-codec.natives), CRuby's are Ruby.
+require_relative "parallel_map"
 module NfldCodec; end
 require_relative "nfld-codec-ruby" if defined?(RubyVM)
 
@@ -429,31 +430,8 @@ module Nfld
 
     # [checksum, bytes] of each shard, by as many processes as there are processors
     def deflate_shards(file, shards)
-      done = Array.new(shards.size)
-      jobs = [@o.jobs || Nfld.processors, shards.size].min
-      others = []
-      (1...jobs).each do |j|
-        other = deflate_elsewhere(file, shards, j, jobs)
-        break if other.nil?
-        others << other
-      end
-      deflate_some(file, shards, 0, jobs) { |i, sum, bytes| done[i] = [sum, bytes] }
-      others.each do |pid, pipe|
-        text = pipe.read.b
-        pipe.close
-        Process.wait(pid)
-        next unless $?.success?
-        at = 0
-        while at < text.bytesize
-          i, sum, size = text.byteslice(at, 12).unpack("VVV")
-          done[i] = [sum, text.byteslice(at + 12, size)]
-          at += 12 + size
-        end
-      end
-      missing = (0...shards.size).select { |i| done[i].nil? } # (a process that failed, or none to be had)
-      z = compressor
-      missing.each { |i| done[i] = packed(z, file, shards[i]) }
-      done
+      z = nil
+      ParallelMap.map(shards, @o.jobs || Nfld.processors) { |shard| packed(z ||= compressor, file, shard) }
     end
 
     def compressor = @o.compress_debug == :zstd ? ZstdOut.new : Deflate.new
@@ -469,34 +447,5 @@ module Nfld
       [sum, bytes.nil? ? z.shard(file, from, to) : bytes.b]
     end
 
-    def deflate_some(file, shards, first, step)
-      z = compressor
-      i = first
-      while i < shards.size
-        sum, bytes = packed(z, file, shards[i])
-        yield i, sum, bytes
-        i += step
-      end
-    end
-
-    def deflate_elsewhere(file, shards, first, step)
-      pipe, answer = IO.pipe
-      pid = fork do
-        done = false
-        begin
-          text = "".b
-          deflate_some(file, shards, first, step) { |i, sum, bytes| text << [i, sum, bytes.bytesize].pack("VVV") << bytes }
-          answer.write(text)
-          done = true
-        rescue Error, SystemCallError
-          done = false
-        end
-        exit!(done ? 0 : 1)
-      end
-      answer.close
-      [pid, pipe]
-    rescue SystemCallError, NotImplementedError
-      nil
-    end
   end
 end

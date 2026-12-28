@@ -18,7 +18,7 @@ abort 'no such program' if programs.empty?
 # (their reference is CRuby's own Ractor::Port, which the closed program's prelude follows)
 unless defined?(Ractor::Port)
   programs.reject! { |path| File.basename(path) == 'ractor_ports.rb' }
-  warn 'host I/O: ractor_ports skipped, its reference needs CRuby 3.5 or later'
+  warn 'host I/O: ractor_ports skipped, its reference needs CRuby 3.5 or later' unless ENV['HOST_IO_BUILD']
 end
 
 run = lambda do |command, dir, env = {}|
@@ -30,7 +30,10 @@ end
 # MRBBC_HOST_BACKEND picks the host layer of a build, so the POSIX one is a process of its own
 if ENV['HOST_IO_BUILD']
   source, output, value = ENV['HOST_IO_BUILD'].split("\n")
-  ScriptWorldMrbbcBuild.build(sources: [source], output: output, value: value)
+  # (a program may name a source compiled in front of it: "# with: PATH" on its first line)
+  with = File.open(source, &:gets)[/\A# with: (\S+)/, 1]
+  root = File.expand_path('../..', __dir__)
+  ScriptWorldMrbbcBuild.build(sources: [*(File.join(root, with) if with), source], output: output, value: value)
   exit
 end
 
