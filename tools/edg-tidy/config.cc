@@ -137,7 +137,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"readability-redundant-casting", 1, false, nullptr},
       {"readability-redundant-preprocessor", 1, false, nullptr},
       {"readability-qualified-auto", 1, false, nullptr},
-      {"readability-redundant-function-ptr-dereference", 1, false, nullptr},
+      {"readability-redundant-function-ptr-dereference", 2, false, nullptr},
       {"readability-container-contains", 1, false, nullptr},
       {"readability-implicit-bool-conversion", 1, false, nullptr},
       {"bugprone-redundant-branch-condition", 2, false, nullptr},
@@ -214,7 +214,6 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"hicpp-avoid-goto", 1, false, "cppcoreguidelines-avoid-goto"},
       {"hicpp-uppercase-literal-suffix", 1, true, "readability-uppercase-literal-suffix"},
       {"cert-dcl16-c", 1, true, "readability-uppercase-literal-suffix"},
-      {"cppcoreguidelines-pro-type-cstyle-cast", 2, false, nullptr},
       {"hicpp-no-malloc", 1, false, "cppcoreguidelines-no-malloc"},
       {"hicpp-vararg", 2, false, "cppcoreguidelines-pro-type-vararg"},
       {"hicpp-use-auto", 1, false, "modernize-use-auto"},
@@ -236,7 +235,6 @@ static const std::vector<CheckInfo> &builtin_checks() {
       /* Wave 3 exact upstream aliases (+9 -> 37 aliases, 159 total check names) */
       {"cert-dcl51-cpp", 1, false, "bugprone-reserved-identifier"},
       {"cert-dcl37-c", 1, false, "bugprone-reserved-identifier"},
-      {"cert-err33-c", 2, false, nullptr},
       {"cert-pos44-c", 1, false, "bugprone-bad-signal-to-kill-thread"},
       {"cert-oop57-cpp", 1, false, "bugprone-suspicious-memset-usage"},
       {"hicpp-named-parameter", 1, false, "readability-named-parameter"},
@@ -480,7 +478,7 @@ static bool joins(const std::string &name) {
   if (name.compare(0, 6, "hicpp-") == 0) return false;
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
-      "cppcoreguidelines-pro-type-cstyle-cast", "google-runtime-operator", "cert-oop57-cpp",
+      "google-runtime-operator", "cert-oop57-cpp",
       "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
       "cppcoreguidelines-non-private-member-variables-in-classes"};
   for (const char *n : kNever) {

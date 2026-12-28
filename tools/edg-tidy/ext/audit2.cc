@@ -95,81 +95,6 @@ void concat_namespaces(const TokenPass &pass) {
   }
 }
 
-/* ---- readability-named-parameter ---- */
-void named_parameter(const TokenPass &pass) {
-  if (!pass.filter.is_enabled("readability-named-parameter")) return;
-  const Toks &t = pass.toks;
-  const size_t n = t.size();
-  static const std::unordered_set<std::string> builtin = {
-      "void", "bool", "char", "short", "int", "long", "float", "double", "unsigned", "signed", "wchar_t",
-      "char8_t", "char16_t", "char32_t", "auto", "const", "volatile"};
-  std::unordered_set<std::string> classes;
-  for (size_t i = 0; i + 1 < n; ++i) {
-    if ((t[i].is_id("class") || t[i].is_id("struct")) && is_word(t[i + 1])) classes.insert(t[i + 1].text);
-  }
-  for (size_t i = 1; i < n; ++i) {
-    if (t[i].kind != EDG_TOK_LPAREN) continue;
-    const Tok &name = t[i - 1];
-    bool declarator = false;
-    if (is_word(name) && !is_keyword_before_paren(name.text) && !builtin.count(name.text) && i >= 2) {
-      const Tok &before = t[i - 2];
-      declarator = (is_word(before) && !is_keyword_before_paren(before.text)) || before.kind == EDG_TOK_STAR ||
-                   before.kind == EDG_TOK_AMP || before.kind == EDG_TOK_AMP_AMP || before.kind == EDG_TOK_GT ||
-                   before.kind == EDG_TOK_COLON_COLON || before.kind == EDG_TOK_TILDE || classes.count(name.text);
-    }
-    bool postfix = false;
-    for (size_t b = 1; b <= 3 && b <= i; ++b) {
-      if (t[i - b].is_id("operator")) declarator = true, postfix = t[i - 1].text == "++" || t[i - 1].text == "--";
-    }
-    if (!declarator || postfix) continue;
-    const size_t close = find_matching(t, i);
-    if (close == std::string::npos || close + 1 >= n || close == i + 1) continue;
-    /* a definition: a body, maybe behind qualifiers and member initializers */
-    size_t k = close + 1;
-    while (k < n && (t[k].is_id("const") || t[k].is_id("noexcept") || t[k].is_id("override") || t[k].is_id("final") ||
-                     t[k].kind == EDG_TOK_AMP || t[k].kind == EDG_TOK_AMP_AMP)) {
-      ++k;
-    }
-    if (k >= n || (t[k].kind != EDG_TOK_LBRACE && t[k].kind != EDG_TOK_COLON)) continue;
-    /* only a constructor goes on with `:`; `? std::string(p) : q` does not */
-    if (t[k].kind == EDG_TOK_COLON && !classes.count(name.text) &&
-        !(i >= 3 && t[i - 2].kind == EDG_TOK_COLON_COLON && t[i - 3].text == name.text)) {
-      continue;
-    }
-    size_t first = i + 1;
-    int depth = 0;
-    for (size_t p = i + 1; p <= close; ++p) {
-      const int kind = t[p].kind;
-      if (kind == EDG_TOK_LPAREN || kind == EDG_TOK_LT || kind == EDG_TOK_LBRACKET || kind == EDG_TOK_LBRACE) ++depth;
-      else if (kind == EDG_TOK_RPAREN && p != close) --depth;
-      else if (kind == EDG_TOK_GT || kind == EDG_TOK_RBRACKET || kind == EDG_TOK_RBRACE) --depth;
-      else if (kind == EDG_TOK_GT_GT) depth -= 2;
-      if (p != close && (kind != EDG_TOK_COMMA || depth != 0)) continue;
-      size_t end = first; /* one past the declarator: before `= default value` */
-      while (end < p && t[end].kind != EDG_TOK_ASSIGN) ++end;
-      const size_t from = first;
-      first = p + 1;
-      if (end == from) continue;
-      const Tok &last = t[end - 1];
-      bool unnamed = last.kind == EDG_TOK_STAR || last.kind == EDG_TOK_AMP || last.kind == EDG_TOK_AMP_AMP ||
-                     last.kind == EDG_TOK_GT || last.kind == EDG_TOK_GT_GT ||
-                     (is_word(last) && builtin.count(last.text));
-      if (is_word(last) && !unnamed) {
-        /* a lone type name, or `ns::Type` */
-        size_t q = end - 1;
-        while (q > from && t[q - 1].kind == EDG_TOK_COLON_COLON) q -= q >= from + 2 ? 2 : 1;
-        unnamed = q == from || (q == from + 1 && t[from].is_id("const"));
-      }
-      if (!unnamed || last.is_id("void")) continue;
-      const size_t after = last.offset + last.len;
-      if (pass.buf.text.substr(after, t[p].offset - after).find("/*") != std::string::npos) continue;
-      pass.report(last.line, last.col + last.len, "readability-named-parameter",
-                  "all parameters should be named in a function");
-      break;
-    }
-  }
-}
-
 /* ---- modernize-use-std-numbers ---- */
 void std_numbers(const TokenPass &pass) {
   if (!pass.is_cpp || !pass.filter.is_enabled("modernize-use-std-numbers")) return;
@@ -1450,7 +1375,6 @@ void new_delete_overloads(const TokenPass &pass) {
 void audit2_tokens(const TokenPass &pass) {
   void_arg(pass);
   concat_namespaces(pass);
-  named_parameter(pass);
   std_numbers(pass);
   std_print(pass);
   starts_ends_with(pass);

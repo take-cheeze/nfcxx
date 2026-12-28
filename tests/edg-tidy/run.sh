@@ -17,7 +17,9 @@ FAIL=0
 
 assert_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  # No pipe: grep -q exits at the first match, and under pipefail the writer's
+  # SIGPIPE would turn that match into a failure.
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     PASS=$((PASS + 1))
   else
     echo "FAIL [$label]: expected to contain: $needle" >&2
@@ -29,7 +31,7 @@ assert_contains() {
 
 assert_not_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     echo "FAIL [$label]: expected NOT to contain: $needle" >&2
     echo "  actual output:" >&2
     printf '%s\n' "$haystack" | sed 's/^/    /' >&2
@@ -508,7 +510,8 @@ assert_contains "readability-convert-member-functions-to-static" "$out_t2x" "[re
 assert_contains "modernize-use-equals-default" "$out_t2x" "[modernize-use-equals-default]"
 assert_contains "cppcoreguidelines-special-member-functions" "$out_t2x" "[cppcoreguidelines-special-member-functions]"
 assert_contains "bugprone-narrowing-conversions" "$out_t2x" "[bugprone-narrowing-conversions]"
-assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
+# Only `cs.empty()`: [[nodiscard]] is not on the list of clang-tidy 18 or 23.
+assert_eq "bugprone-unused-return-value once" "$(grep -cF "[bugprone-unused-return-value]" <<<"$out_t2x")" 1
 assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
 assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
 
@@ -960,6 +963,7 @@ assert_contains "readability-function-size" "$out_w4t1" "[readability-function-s
 assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
 assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
 assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"
+# Only a repeated `*` is redundant to clang-tidy 18 and 23: the fixture has `(**fp)()`.
 assert_contains "readability-redundant-function-ptr-dereference" "$out_w4t1" "[readability-redundant-function-ptr-dereference]"
 assert_contains "readability-container-contains" "$out_w4t1" "[readability-container-contains]"
 assert_contains "readability-implicit-bool-conversion" "$out_w4t1" "[readability-implicit-bool-conversion]"

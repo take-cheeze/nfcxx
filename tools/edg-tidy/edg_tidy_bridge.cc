@@ -376,6 +376,9 @@ static a_variable_ptr tidy_variable_of(an_expr_node_ptr e) {
 
 /* Variables that may be written, moved from, or bound to something that can
    write them.  Anything not understood counts as a modification. */
+static a_boolean tidy_is_class(a_type_ptr t);
+static a_boolean tidy_class_has_move_ctor(a_type_ptr type);
+
 struct TidyMutation {
   std::unordered_set<const void *> mutated;
   std::unordered_set<const void *> referenced; /* every variable named */
@@ -383,7 +386,10 @@ struct TidyMutation {
   std::vector<a_variable_ptr> declared;
   std::unordered_set<const void *> initialized; /* by a statement */
   std::unordered_map<const void *, int> uses;
+  std::unordered_set<const void *> pointee;    /* pointers written through */
+  std::unordered_set<const void *> later_decl; /* not the first of `int a, b;` */
   a_boolean leaves = FALSE; /* return, break, goto, throw */
+  a_boolean has_lambda = FALSE;
 
   /* A pointer or reference through which the caller can write. */
   static a_boolean mutable_indirection(a_type_ptr t) {
@@ -410,12 +416,16 @@ struct TidyMutation {
 
   void lambda(a_lambda_ptr l) {
     if (l == NULL) return;
+    has_lambda = TRUE;
     for (a_lambda_capture_ptr c = l->capture_list; c != NULL; c = c->next) {
       if (c->is_init_capture) {
         dinit(c->captured.initializer);
       } else if (!c->is_indirect_init_capture && c->captured.variable != NULL) {
+        /* clang-tidy takes a lambda holding `this` to write the object. */
+        if (c->captured.variable->is_this_parameter) g_body_mutates_this = TRUE;
         referenced.insert(c->captured.variable);
         if (c->capture_by_reference) mutated.insert(c->captured.variable);
+        pointee.insert(c->captured.variable); /* the body may write through it */
       }
     }
   }
@@ -461,6 +471,7 @@ struct TidyMutation {
         const a_boolean is_ref = t->kind == tk_pointer && (t->variant.pointer.is_reference ||
                                                           t->variant.pointer.is_rvalue_reference);
         if (w && (e->is_lvalue || e->is_xvalue || is_ref)) mutated.insert(v);
+        if (w && !is_ref && t->kind == tk_pointer) pointee.insert(v);
         return;
       }
       case enk_temp_init:
@@ -475,7 +486,7 @@ struct TidyMutation {
       case enk_new_delete: {
         a_new_delete_supplement_ptr nd = e->variant.new_delete;
         if (nd == NULL) return;
-        for (an_expr_node_ptr a = nd->arg; a != NULL; a = a->next) expr(a, TRUE);
+        for (an_expr_node_ptr a = nd->arg; a != NULL; a = a->next) expr(a, nd->is_new);
         dinit(nd->dynamic_init);
         expr(nd->number_of_elements, FALSE);
         return;
@@ -504,15 +515,62 @@ struct TidyMutation {
     if ((op == eok_call || op == eok_dot_member_call || op == eok_points_to_member_call) &&
         ops->kind == enk_routine && ops->variant.routine.ptr != NULL) {
       callees.push_back(ops->variant.routine.ptr);
+      /* clang-tidy takes any `->` through a unique_ptr as a write to it. */
+      a_routine_ptr r = ops->variant.routine.ptr;
+      if (r->special_kind == sfk_operator && r->variant.opname_kind == onk_arrow && r->source_corresp.is_class_member &&
+          ops->next != NULL) {
+        const char *cls = tidy_name(&parent_class_of(r)->source_corresp);
+        an_expr_node_ptr o = ops->next;
+        while (o != NULL && o->kind == enk_operation && o->variant.operation.operands != NULL &&
+               (tidy_is_conversion(o->variant.operation.kind) || o->variant.operation.kind == eok_address_of ||
+                o->variant.operation.kind == eok_reference_to || o->variant.operation.kind == eok_ref_indirect)) {
+          o = o->variant.operation.operands;
+        }
+        if (cls != NULL && strcmp(cls, "unique_ptr") == 0 && o != NULL && o->kind == enk_variable) {
+          mutated.insert(o->variant.variable.ptr);
+        }
+      }
     }
     const a_boolean through = w && (e->is_lvalue || e->is_xvalue);
     a_type_ptr rt = e->type ? skip_typerefs(e->type) : NULL;
     const a_boolean ptr_result = rt != NULL && rt->kind == tk_pointer;
+    /* `p++`, `p = q` and `p += n` change the pointer, not what it points at. */
+    if ((op == eok_assign || op == eok_padd_assign || op == eok_psubtract_assign || op == eok_post_incr ||
+         op == eok_post_decr || op == eok_pre_incr || op == eok_pre_decr) &&
+        ops->kind == enk_variable && ops->variant.variable.ptr != NULL &&
+        skip_typerefs(ops->variant.variable.ptr->type)->kind == tk_pointer &&
+        !skip_typerefs(ops->variant.variable.ptr->type)->variant.pointer.is_reference &&
+        !skip_typerefs(ops->variant.variable.ptr->type)->variant.pointer.is_rvalue_reference) {
+      a_variable_ptr v = ops->variant.variable.ptr;
+      referenced.insert(v);
+      ++uses[v];
+      mutated.insert(v);
+      if (w) pointee.insert(v);
+      for (an_expr_node_ptr o = ops->next; o != NULL; o = o->next) expr(o, TRUE);
+      return;
+    }
     switch (op) {
       case eok_reference_to:
       case eok_address_of:
-      case eok_array_to_pointer:
         expr(ops, w && !const_target(e->type));
+        return;
+      case eok_array_to_pointer:
+        /* A decayed array can be written through, whatever it is used for. */
+        expr(ops, !const_target(e->type));
+        return;
+      case eok_eq:
+      case eok_ne:
+      case eok_gt:
+      case eok_lt:
+      case eok_ge:
+      case eok_le:
+      case eok_pdiff:
+      case eok_bool_cast:
+        for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, FALSE);
+        return;
+      case eok_padd:
+      case eok_psubtract:
+        for (an_expr_node_ptr o = ops; o != NULL; o = o->next) expr(o, w && !const_target(e->type));
         return;
       case eok_cast:
       case eok_lvalue_cast:
@@ -528,12 +586,23 @@ struct TidyMutation {
         if ((e->is_lvalue || e->is_xvalue) &&
             (f_get_type_qualifiers(e->type, FALSE) & TQ_CONST) != 0) cw = FALSE;
         if (rt != NULL && rt->kind == tk_void) cw = FALSE;
+        /* `&x` turned into `const void *`: clang-tidy gives up on it. */
+        if (ptr_result && skip_typerefs(rt->variant.pointer.type)->kind == tk_void && ops->kind == enk_operation &&
+            ops->variant.operation.kind == eok_address_of) {
+          cw = TRUE;
+        }
         expr(ops, cw);
         return;
       }
+      case eok_subscript:
+        /* `a[i]` reaches into the array without letting it decay. */
+        for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
+          const a_boolean decayed = o->kind == enk_operation && o->variant.operation.kind == eok_array_to_pointer;
+          expr(decayed ? o->variant.operation.operands : o, through);
+        }
+        return;
       case eok_dot_field:
       case eok_points_to_field:
-      case eok_subscript:
       case eok_indirect:
       case eok_ref_indirect:
       case eok_pm_field:
@@ -566,24 +635,43 @@ struct TidyMutation {
       case stmk_expr:
         expr(s->expr, FALSE);
         break;
-      case stmk_decl:
+      case stmk_decl: {
+        a_boolean first = TRUE;
         for (an_il_entity_list_entry_ptr en = s->variant.decl.entities; en != NULL; en = en->next) {
           if (en->entity.kind == iek_variable && en->entity.ptr != NULL) {
             declared.push_back((a_variable_ptr)en->entity.ptr);
+            if (!first) later_decl.insert(en->entity.ptr);
+            first = FALSE;
           }
         }
         break;
+      }
       case stmk_init:
         if (s->variant.dynamic_init != NULL && s->variant.dynamic_init->variable != NULL) {
           initialized.insert(s->variant.dynamic_init->variable);
         }
         dinit(s->variant.dynamic_init);
         break;
-      case stmk_return:
+      case stmk_return: {
         leaves = TRUE;
+        /* `return local;` moves from a class that can be moved. */
+        a_dynamic_init_ptr rd = s->variant.return_dynamic_init;
+        an_expr_node_ptr re = s->expr;
+        if (rd != NULL && rd->kind == dik_constructor) re = rd->variant.constructor.args;
+        if (rd != NULL && rd->kind == dik_bitwise_copy) re = rd->variant.bitwise_copy.source;
+        while (re != NULL && re->kind == enk_operation && re->variant.operation.operands != NULL &&
+               (tidy_is_conversion(re->variant.operation.kind) || re->variant.operation.kind == eok_reference_to ||
+                re->variant.operation.kind == eok_address_of || re->variant.operation.kind == eok_ref_indirect)) {
+          re = re->variant.operation.operands;
+        }
+        if (re != NULL && re->kind == enk_variable && re->variant.variable.ptr != NULL) {
+          a_type_ptr rt = skip_typerefs(re->variant.variable.ptr->type);
+          if (tidy_is_class(rt) && (is_trivially_copyable_type(rt) || tidy_class_has_move_ctor(rt))) mutated.insert(re->variant.variable.ptr);
+        }
         expr(s->expr, TRUE);
         dinit(s->variant.return_dynamic_init);
         break;
+      }
       case stmk_goto:
         leaves = TRUE; /* also break and continue */
         break;
@@ -1017,7 +1105,11 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
                                base->variant.operation.kind == eok_array_to_pointer;
     if (of_array) {
       an_expr_node_ptr index = tidy_as_written(ops->next);
-      if (index != NULL && index->kind != enk_constant) {
+      /* A variable length array has no bound to check an index against. */
+      an_expr_node_ptr decayed = base->variant.operation.operands;
+      a_type_ptr at = decayed != NULL && decayed->type != NULL ? skip_typerefs(decayed->type) : NULL;
+      const a_boolean vla = at != NULL && at->kind == tk_array && at->variant.array.is_vla;
+      if (index != NULL && index->kind != enk_constant && !vla) {
         tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-constant-array-index",
                     "do not use array subscript when the index is not an integer constant expression");
       }
@@ -1530,11 +1622,137 @@ static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr 
   return v < limit && v >= (is_signed ? -limit : 0) && v == __builtin_truncl(v);
 }
 
+/* The `*` of `*X`, where X is a function pointer, or NULL. */
+static an_expr_node_ptr tidy_function_deref_operand(an_expr_node_ptr e) {
+  while (e != NULL && e->kind == enk_operation && e->variant.operation.kind == eok_parens) {
+    e = e->variant.operation.operands;
+  }
+  if (e == NULL || e->kind != enk_operation || e->variant.operation.kind != eok_indirect) return NULL;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  a_type_ptr t = o ? skip_typerefs(o->type) : NULL;
+  return t != NULL && t->kind == tk_pointer && skip_typerefs(t->variant.pointer.type)->kind == tk_routine ? o : NULL;
+}
+
+/* readability-redundant-function-ptr-dereference: `*` of what a function
+   decayed to, as in `**fp` or `*name`; `(*fp)()` is fine. */
+static void tidy_check_function_deref(an_expr_node_ptr e) {
+  if (e->kind != enk_operation || e->variant.operation.kind != eok_indirect) return;
+  an_expr_node_ptr o = tidy_function_deref_operand(e);
+  while (o != NULL && o->kind == enk_operation && o->variant.operation.kind == eok_parens) {
+    o = o->variant.operation.operands;
+  }
+  if (o == NULL) return;
+  a_boolean decayed = tidy_function_deref_operand(o) != NULL || o->kind == enk_routine ||
+                      (o->kind == enk_operation && o->variant.operation.operands != NULL &&
+                       (o->variant.operation.kind == eok_address_of && o->compiler_generated));
+  if (o->kind == enk_operation && o->variant.operation.kind == eok_ref_indirect) {
+    /* A reference to a function. */
+    an_expr_node_ptr r = o->variant.operation.operands;
+    a_type_ptr t = r ? skip_typerefs(r->type) : NULL;
+    decayed = t != NULL && t->kind == tk_pointer && skip_typerefs(t->variant.pointer.type)->kind == tk_routine;
+  }
+  if (decayed) {
+    tidy_report(&e->position, "readability-redundant-function-ptr-dereference",
+                "redundant repeated dereference of function pointer");
+  }
+}
+
+/* Conversions a compound assignment already reports. */
+static std::unordered_set<an_expr_node_ptr> tidy_narrowing_skip;
+
+/* The bits an integer type has for a value, and a floating type for a mantissa. */
+static int tidy_value_bits(a_type_ptr t) {
+  if (t->kind == tk_integer) {
+    return (int)t->size * 8 - (int_kind_is_signed[(int)t->variant.integer.int_kind] ? 1 : 0);
+  }
+  if (t->size <= 2) return 11;
+  if (t->size == 4) return 24;
+  return t->size == 8 ? 53 : 64;
+}
+
+/* A bit-field narrower than int promotes to int, whatever its declared type. */
+static a_boolean tidy_small_bit_field(an_expr_node_ptr e) {
+  e = e != NULL ? tidy_as_written(e) : NULL;
+  if (e == NULL || e->kind != enk_operation) return FALSE;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  if (op != eok_dot_field && op != eok_points_to_field) return FALSE;
+  an_expr_node_ptr m = e->variant.operation.operands;
+  m = m != NULL ? m->next : NULL;
+  a_field_ptr f = m != NULL && m->kind == enk_field ? m->variant.field.ptr : NULL;
+  return f != NULL && f->is_bit_field && f->bit_size < targ_sizeof_int * 8;
+}
+
+/* bugprone-narrowing-conversions: `src` is implicitly converted to `dst`. */
+static void tidy_report_narrowing(a_type_ptr dst, a_type_ptr src, a_type_ptr dst_written, a_type_ptr src_written,
+                                  a_boolean constant, uint32_t line, uint32_t col) {
+  if (g_curr_routine != NULL && g_curr_routine->is_template_function && !g_curr_routine->is_specialized &&
+      !g_curr_routine->is_prototype_instantiation) {
+    return;
+  }
+  const a_boolean src_int = src->kind == tk_integer && !src->variant.integer.bool_type;
+  const a_boolean dst_int = dst->kind == tk_integer && !dst->variant.integer.bool_type;
+  a_boolean narrows = FALSE, to_signed = FALSE;
+  if (dst_int && src_int) {
+    /* An unsigned destination wraps, which is defined. */
+    to_signed = TRUE;
+    narrows = int_kind_is_signed[(int)dst->variant.integer.int_kind] &&
+              !src->variant.integer.enum_type && tidy_value_bits(src) > tidy_value_bits(dst);
+  } else if (dst_int) {
+    narrows = src->kind == tk_float;
+  } else if (dst->kind == tk_float) {
+    narrows = (src->kind == tk_float && src->size > dst->size) ||
+              (src_int && !src->variant.integer.enum_type && tidy_value_bits(src) > tidy_value_bits(dst));
+  } else if (dst->kind == tk_integer && dst->variant.integer.bool_type) {
+    narrows = src->kind == tk_float;
+  }
+  if (!narrows) return;
+  std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
+                    tidy_quoted_type(src_written) + " to ";
+  if (to_signed) {
+    msg += "signed type " + tidy_quoted_type(dst_written) + " is implementation-defined";
+  } else {
+    msg += tidy_quoted_type(dst_written);
+  }
+  push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions", line, col, msg.c_str(), NULL);
+}
+
+/* `s += wide`: the right operand, as the usual promotions leave it, is what is
+   narrowed to the left one. */
+static void tidy_check_compound_narrowing(an_expr_node_ptr expr) {
+  if (expr->kind != enk_operation) return;
+  const an_expr_operator_kind op = expr->variant.operation.kind;
+  if (op != eok_add_assign && op != eok_subtract_assign && op != eok_multiply_assign && op != eok_divide_assign &&
+      op != eok_remainder_assign && op != eok_shiftl_assign && op != eok_shiftr_assign && op != eok_and_assign &&
+      op != eok_or_assign && op != eok_xor_assign) {
+    return;
+  }
+  an_expr_node_ptr lhs = expr->variant.operation.operands;
+  if (lhs == NULL || lhs->next == NULL || lhs->type == NULL) return;
+  an_expr_node_ptr rhs = tidy_as_written(lhs->next);
+  if (rhs == NULL || rhs->type == NULL) return;
+  for (an_expr_node_ptr e = lhs->next; e != NULL && e != rhs && e->kind == enk_operation;
+       e = e->variant.operation.operands) {
+    tidy_narrowing_skip.insert(e);
+  }
+  a_type_ptr dst = skip_typerefs(lhs->type), src = skip_typerefs(rhs->type), written = rhs->type;
+  if (src->kind == tk_integer && src->size < 4) src = written = integer_type(ik_int);
+  if (rhs->kind == enk_constant) {
+    a_constant_ptr c = rhs->variant.constant.ptr;
+    if (c == NULL || c->kind != ck_float || dst->kind == tk_float || tidy_fits_integer(c, src, dst)) return;
+  }
+  a_line_number line = 0;
+  if (rhs->expr_range.start.seq == 0 || !tidy_in_primary(&rhs->expr_range.start, &line)) return;
+  tidy_report_narrowing(dst, src, lhs->type, written, rhs->kind == enk_constant, (uint32_t)line,
+                        (uint32_t)rhs->expr_range.start.column);
+}
+
 static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
   if (expr == NULL) return;
   for (const SemExtension &e : sem_extensions()) {
     if (e.expr != NULL) e.expr(expr);
   }
+
+  tidy_check_function_deref(expr);
 
   if (expr->kind == enk_throw && expr->variant.throw_info != NULL) {
     a_throw_supplement_ptr ts = expr->variant.throw_info;
@@ -1627,6 +1845,16 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     tidy_check_wave6_operation(expr);
     tidy_check_wave7_operation(expr);
     tidy_check_wave8_operation(expr);
+    tidy_check_compound_narrowing(expr);
+    /* `bool b = d;` converts through its own operator. */
+    if (op == eok_bool_cast && expr->compiler_generated && ops != NULL && ops->type != NULL &&
+        skip_typerefs(ops->type)->kind == tk_float) {
+      a_line_number line = 0;
+      if (ops->expr_range.start.seq != 0 && tidy_in_primary(&ops->expr_range.start, &line)) {
+        tidy_report_narrowing(skip_typerefs(expr->type), skip_typerefs(ops->type), expr->type, ops->type, FALSE,
+                              (uint32_t)line, (uint32_t)ops->expr_range.start.column);
+      }
+    }
 
     /* Cast-based semantic checks:
        - bugprone-narrowing-conversions
@@ -1652,27 +1880,28 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
         a_type_ptr dst = skip_typerefs(expr->type);
         a_type_ptr src = skip_typerefs(ops->type);
         if (dst && src) {
-          /* bugprone-narrowing-conversions */
-          const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL &&
-                                     ops->variant.constant.ptr->kind == ck_float;
-          if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-              src->kind == tk_float &&
-              !(constant && tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
-            const std::string msg = std::string("narrowing conversion from ") + (constant ? "constant " : "") +
-                                    tidy_quoted_type(ops->type) + " to " +
-                                    tidy_quoted_type(expr->type);
-            push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
-                          (uint32_t)nline, ncol,
-                          msg.c_str(), NULL);
-          } else if (dst->kind == tk_integer && !dst->variant.integer.bool_type &&
-                     src->kind == tk_integer && !src->variant.integer.bool_type &&
-                     ops->kind != enk_constant &&
-                     dst->size < src->size && int_kind_is_signed[(int)dst->variant.integer.int_kind]) {
-            const std::string msg = "narrowing conversion from " + tidy_quoted_type(ops->type) + " to signed type " +
-                                    tidy_quoted_type(expr->type) + " is implementation-defined";
-            push_sem_diag(EDG_SEM_NARROWING_CONVERSION, "bugprone-narrowing-conversions",
-                          (uint32_t)nline, ncol,
-                          msg.c_str(), NULL);
+          if (!tidy_narrowing_skip.count(expr) &&
+              !(dst->kind == tk_integer && tidy_small_bit_field(ops) && dst->size >= targ_sizeof_int)) {
+            const a_boolean constant = ops->kind == enk_constant && ops->variant.constant.ptr != NULL;
+            /* Constant integers are checked by value, which is not done here. */
+            if (!constant || (ops->variant.constant.ptr->kind == ck_float && dst->kind != tk_float &&
+                              !tidy_fits_integer(ops->variant.constant.ptr, src, dst))) {
+              if (ops->kind == enk_operation && ops->variant.operation.kind == eok_question) {
+                /* clang narrows each branch of `?:` by itself. */
+                an_expr_node_ptr c = ops->variant.operation.operands;
+                for (an_expr_node_ptr b = c != NULL ? c->next : NULL; b != NULL; b = b->next) {
+                  an_expr_node_ptr w = tidy_as_written(b);
+                  a_line_number bline = 0;
+                  if (w != NULL && w->type != NULL && w->kind != enk_constant && w->expr_range.start.seq != 0 &&
+                      tidy_in_primary(&w->expr_range.start, &bline)) {
+                    tidy_report_narrowing(dst, skip_typerefs(w->type), expr->type, w->type, FALSE, (uint32_t)bline,
+                                          (uint32_t)w->expr_range.start.column);
+                  }
+                }
+              } else {
+                tidy_report_narrowing(dst, src, expr->type, ops->type, constant, (uint32_t)nline, ncol);
+              }
+            }
           }
           /* bugprone-integer-division: int / int implicitly converted to float/double */
           if (dst->kind == tk_float && src->kind == tk_integer &&
@@ -2276,6 +2505,10 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         if (s->variant.try_block != NULL) {
           tidy_check_stmt(s->variant.try_block->statement);
           for (a_handler_ptr h = s->variant.try_block->handlers; h != NULL; h = h->next) {
+            a_line_number pline = 0;
+            if (h->parameter != NULL && tidy_in_primary(&h->parameter->source_corresp.decl_position, &pline)) {
+              tidy_check_length(&h->parameter->source_corresp, "exception variable");
+            }
             if (h->parameter != NULL && h->parameter->type != NULL) {
               a_type_ptr ht = skip_typerefs(h->parameter->type);
               a_line_number hline = 0;
@@ -2355,7 +2588,13 @@ static bool tidy_unused_local_type(a_type_ptr t) {
 static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals) {
   for (a_variable_ptr lv : locals) {
     if (lv == NULL || lv->compiler_generated || lv->is_parameter || lv->is_this_parameter) continue;
-    if (lv->storage_class == sc_extern || lv->storage_class == sc_static) continue;
+    if (lv->storage_class == sc_extern || lv->storage_class == sc_static) {
+      a_line_number line = 0;
+      if (tidy_in_primary(&lv->source_corresp.decl_position, &line)) {
+        tidy_check_length(&lv->source_corresp, "variable");
+      }
+      continue;
+    }
     a_line_number lvline = 0;
     if (!tidy_in_primary(&lv->source_corresp.decl_position, &lvline)) continue;
     uint32_t lvcol = (uint32_t)lv->source_corresp.decl_position.column;
@@ -2763,53 +3002,105 @@ static void tidy_check_copies(const TidyMutation &m) {
   }
 }
 
-/* misc-const-correctness */
+/* The type as clang-tidy spells it in misc-const-correctness. */
+static std::string tidy_const_type_text(a_variable_ptr v, a_type_ptr u) {
+  std::string type_text;
+  if (tidy_is_lambda_class(u)) {
+    a_line_number l = 0;
+    a_const_char *file = NULL, *full = NULL;
+    a_boolean at_end = FALSE;
+    if (u->source_corresp.decl_position.seq != 0) {
+      (void)conv_seq_to_file_and_line(u->source_corresp.decl_position.seq, &file, &full, &l, &at_end);
+    }
+    char *real = full != NULL ? realpath(full, NULL) : NULL;
+    char buf[4200];
+    snprintf(buf, sizeof(buf), "'(lambda at %s:%lu:%u)'", real ? real : (full ? full : "?"), (unsigned long)l,
+             g_columns.byte_col((uint32_t)l, (uint32_t)u->source_corresp.decl_position.column));
+    free(real);
+    type_text = buf;
+  } else {
+    type_text = tidy_quoted_type(v->type);
+  }
+  return type_text;
+}
+
+/* misc-const-correctness: the variable's own value, or a reference's target. */
+static void tidy_check_const_value(a_variable_ptr v, const TidyMutation &m) {
+  if (m.mutated.count(v)) return;
+  const char *name = tidy_name(&v->source_corresp);
+  a_type_ptr t = skip_typerefs(v->type), u = t;
+  if (t->kind == tk_pointer) {
+    /* Only references: pointers are not asked to be const themselves. */
+    if (!t->variant.pointer.is_reference && !t->variant.pointer.is_rvalue_reference) return;
+    u = skip_typerefs(t->variant.pointer.type);
+    if (u->kind == tk_pointer || TidyMutation::const_target(t)) return;
+  } else {
+    if ((f_get_type_qualifiers(v->type, FALSE) & TQ_CONST) != 0) return;
+    while (u->kind == tk_array) {
+      if ((f_get_type_qualifiers(u->variant.array.element_type, FALSE) & TQ_CONST) != 0) break;
+      u = skip_typerefs(u->variant.array.element_type);
+    }
+    if (u->kind == tk_array || u->kind == tk_pointer) return;
+    /* Left uninitialized (a class without a constructor to run). */
+    if (v->init_kind == initk_none && !v->is_parameter && !m.initialized.count(v)) return;
+  }
+  if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
+  if (v->is_parameter && u->kind == tk_array) return; /* spelled `T (&)[n]` */
+  const std::string msg =
+      std::string("variable '") + name + "' of type " + tidy_const_type_text(v, u) + " can be declared 'const'";
+  /* tier2_checks.cc moves this to the start of the declaration. */
+  tidy_report(&v->source_corresp.decl_position, "misc-const-correctness", msg.c_str(), name);
+}
+
+/* ... and what a pointer points at. */
+static void tidy_check_const_pointee(a_variable_ptr v, const TidyMutation &m) {
+  a_type_ptr t = skip_typerefs(v->type);
+  if (t->kind != tk_pointer || t->variant.pointer.is_reference || t->variant.pointer.is_rvalue_reference ||
+      TidyMutation::const_target(t) || m.pointee.count(v) || (!v->is_parameter && v->init_kind == initk_none)) {
+    return;
+  }
+  a_type_ptr u = skip_typerefs(t->variant.pointer.type);
+  if (u->kind == tk_routine || u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) return;
+  const char *name = tidy_name(&v->source_corresp);
+  std::string type_text = tidy_quoted_type(v->type);
+  if ((f_get_type_qualifiers(v->type, TRUE) & TQ_RESTRICT) != 0 && type_text.find("__restrict") == std::string::npos) {
+    type_text.insert(type_text.find('\'', 1), " __restrict");
+  }
+  const std::string msg = std::string("pointee of variable '") + name + "' of type " + type_text +
+                          " can be declared 'const'";
+  tidy_report(&v->source_corresp.decl_position, "misc-const-correctness", msg.c_str(), name);
+}
+
 static void tidy_check_const_locals(const TidyMutation &m) {
   for (a_variable_ptr v : m.declared) {
     if (v == NULL || v->compiler_generated || v->is_parameter || v->is_this_parameter || v->is_constexpr) continue;
-    if (v->storage_class == sc_extern || v->storage_class == sc_static || v->is_struct_binding ||
-        v->is_struct_binding_container || m.mutated.count(v)) {
+    if (v->storage_class == sc_extern || v->is_struct_binding || v->is_struct_binding_container ||
+        m.later_decl.count(v) ||
+        /* A lambda's body may write a static without capturing it. */
+        (v->storage_class == sc_static && (m.has_lambda || v->init_kind == initk_none))) {
       continue;
     }
     const char *name = tidy_name(&v->source_corresp);
     if (name == NULL || !name[0]) continue;
-    a_type_ptr t = skip_typerefs(v->type), u = t;
-    if (t->kind == tk_pointer) {
-      /* Only references: pointers are not asked to be const themselves. */
-      if (!t->variant.pointer.is_reference && !t->variant.pointer.is_rvalue_reference) continue;
-      u = skip_typerefs(t->variant.pointer.type);
-      if (u->kind == tk_pointer || TidyMutation::const_target(t)) continue;
+    tidy_check_const_value(v, m);
+    tidy_check_const_pointee(v, m);
+  }
+}
+
+/* Parameters: only a free function's, as clang-tidy does. */
+static void tidy_check_const_params(a_routine_ptr rout, a_scope_ptr fscope, const TidyMutation &m) {
+  if (rout->source_corresp.is_class_member || rout->is_template_function) return;
+  for (a_variable_ptr p = fscope->variant.routine.parameters; p != NULL; p = p->next) {
+    if (p->compiler_generated || p->is_this_parameter) continue;
+    const char *name = tidy_name(&p->source_corresp);
+    if (name == NULL || !name[0]) continue;
+    a_type_ptr t = skip_typerefs(p->type);
+    if (t->kind != tk_pointer || t->variant.pointer.is_rvalue_reference) continue;
+    if (t->variant.pointer.is_reference) {
+      tidy_check_const_value(p, m);
     } else {
-      if ((f_get_type_qualifiers(v->type, FALSE) & TQ_CONST) != 0) continue;
-      while (u->kind == tk_array) {
-        if ((f_get_type_qualifiers(u->variant.array.element_type, FALSE) & TQ_CONST) != 0) break;
-        u = skip_typerefs(u->variant.array.element_type);
-      }
-      if (u->kind == tk_array || u->kind == tk_pointer) continue;
-      /* Left uninitialized (a class without a constructor to run). */
-      if (v->init_kind == initk_none && !m.initialized.count(v)) continue;
+      tidy_check_const_pointee(p, m);
     }
-    if (u->kind == tk_template_param || u->kind == tk_unknown || u->kind == tk_error) continue;
-    std::string type_text;
-    if (tidy_is_lambda_class(u)) {
-      a_line_number l = 0;
-      a_const_char *file = NULL, *full = NULL;
-      a_boolean at_end = FALSE;
-      if (u->source_corresp.decl_position.seq != 0) {
-        (void)conv_seq_to_file_and_line(u->source_corresp.decl_position.seq, &file, &full, &l, &at_end);
-      }
-      char *real = full != NULL ? realpath(full, NULL) : NULL;
-      char buf[4200];
-      snprintf(buf, sizeof(buf), "'(lambda at %s:%lu:%u)'", real ? real : (full ? full : "?"), (unsigned long)l,
-               g_columns.byte_col((uint32_t)l, (uint32_t)u->source_corresp.decl_position.column));
-      free(real);
-      type_text = buf;
-    } else {
-      type_text = tidy_quoted_type(v->type);
-    }
-    const std::string msg = std::string("variable '") + name + "' of type " + type_text + " can be declared 'const'";
-    /* tier2_checks.cc moves this to the start of the declaration. */
-    tidy_report(&v->source_corresp.decl_position, "misc-const-correctness", msg.c_str(), name);
   }
 }
 
@@ -2825,6 +3116,7 @@ static void tidy_check_body(a_routine_ptr rout, a_type_ptr owner, a_scope_ptr fs
     (*g_graph)[rout] = m.callees;
   }
   tidy_check_const_locals(m);
+  tidy_check_const_params(rout, fscope, m);
   tidy_check_copies(m);
   tidy_check_value_params(rout, owner, fscope, m);
   if (!(rout->source_corresp.is_class_member && tidy_is_lambda_class((a_type_ptr)parent_class_of(rout)))) {
@@ -3257,7 +3549,9 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
       tidy_check_local_types(fscope);
 
       /* readability-convert-member-functions-to-static / make-member-function-const */
-      a_boolean is_nonstatic_member = (owner != NULL && extra != NULL && extra->this_class != NULL);
+      /* Not for a class template's instantiation, which clang-tidy leaves. */
+      a_boolean is_nonstatic_member = (owner != NULL && extra != NULL && extra->this_class != NULL &&
+                                       !rout->is_template_function);
       if (is_nonstatic_member && !g_body_uses_this &&
           !rout->is_virtual &&
           rout->special_kind == sfk_none && rname && rname[0] &&

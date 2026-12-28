@@ -3397,7 +3397,6 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_comma = filter.is_enabled("readability-trailing-comma");
   const bool do_concise = filter.is_enabled("readability-use-concise-preprocessor-directives");
   const bool do_lambda = is_cpp && filter.is_enabled("readability-redundant-lambda-parameter-list");
-  const bool do_float = filter.is_enabled("google-runtime-float");
   const bool do_parens = filter.is_enabled("readability-redundant-parentheses");
   const bool do_nested = filter.is_enabled("readability-redundant-nested-if");
   const bool do_ifelse = filter.is_enabled("readability-inconsistent-ifelse-braces");
@@ -3502,9 +3501,6 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       report(t, "portability-no-assembler", "do not use inline assembler in safety-critical code");
     }
 
-    if (do_float && t.text == "long" && id(i + 1, "double")) {
-      report(t, "google-runtime-float", "'long double' type is not portable and should not be used");
-    }
 
     if (do_variadic && t.kind == EDG_TOK_ELLIPSIS && kind(i + 1) == EDG_TOK_RPAREN && i > 0 &&
         (kind(i - 1) == EDG_TOK_COMMA || kind(i - 1) == EDG_TOK_LPAREN)) {
@@ -3751,6 +3747,148 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
 
 /* ---- Wave 8: Android, Fuchsia and function-body checks, from the tokens ---- */
 
+/* readability-named-parameter: the first parameter without a name of each
+   function that has a body, where the name would be. */
+static bool builtin_type_word(const std::string &w);
+static void check_named_parameters(const SourceBuffer &buf, const std::vector<Tok> &toks,
+                                   const CheckFilter &filter, std::vector<Diagnostic> &out) {
+  if (!filter.is_enabled("readability-named-parameter")) return;
+  static const std::unordered_set<std::string> kNot = {
+      "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "noexcept",
+      "alignof", "static_assert", "defined", "__attribute__", "alignas", "__declspec", "asm"};
+  static const std::unordered_set<std::string> kQualifier = {
+      "const", "volatile", "struct", "class", "enum", "union", "typename", "restrict", "__restrict",
+      "__restrict__", "register"};
+  const size_t n = toks.size(), npos = std::string::npos;
+  std::unordered_set<std::string> classes;
+  for (size_t i = 0; i + 1 < n; ++i) {
+    if ((toks[i].text == "struct" || toks[i].text == "class") && toks[i + 1].kind == EDG_TOK_IDENTIFIER) {
+      classes.insert(toks[i + 1].text);
+    }
+  }
+
+  /* Whether the parameter in [from, to) lacks a name, and the token there. */
+  const auto unnamed = [&](size_t from, size_t to, size_t &at) {
+    size_t end = from;
+    while (end < to && toks[end].kind != EDG_TOK_ASSIGN) ++end;
+    if (end == from || toks[end - 1].text == "..." ) {
+      at = end;
+      return end > from + 1;
+    }
+    /* `int (*name)(int)` and `int (&name)[3]` */
+    for (size_t k = from; k + 2 < end; ++k) {
+      if (toks[k].kind != EDG_TOK_LPAREN || (toks[k + 1].text != "*" && toks[k + 1].text != "&")) continue;
+      size_t m = k + 2;
+      while (m < end && (toks[m].text == "*" || toks[m].text == "const")) ++m;
+      at = m;
+      return m < end && toks[m].kind == EDG_TOK_RPAREN;
+    }
+    while (end > from && toks[end - 1].kind == EDG_TOK_RBRACKET) {
+      size_t k = end - 1;
+      while (k > from && toks[k].kind != EDG_TOK_LBRACKET) --k;
+      end = k;
+    }
+    at = end;
+    if (end == from) return false;
+    const Tok &last = toks[end - 1];
+    if (end - from == 1 && (last.text == "void" || last.text == "nullptr_t")) return false;
+    if (last.kind == EDG_TOK_RPAREN && end - from >= 2 && toks[end - 2].text == "nullptr") return false;
+    if (last.kind != EDG_TOK_IDENTIFIER || builtin_type_word(last.text) || kQualifier.count(last.text)) return true;
+    size_t k = end - 1;
+    while (k > from && kQualifier.count(toks[k - 1].text)) --k;
+    return k == from || toks[k - 1].text == "::";
+  };
+
+  for (size_t i = 1; i < n; ++i) {
+    if (toks[i].kind != EDG_TOK_LPAREN) continue;
+    /* The name: `f(`, `f<int>(`, or `operator` and its symbol. */
+    size_t name = i - 1;
+    bool is_operator = false;
+    for (size_t back = 1; back <= 4 && back <= i; ++back) {
+      if (toks[i - back].text == "operator") {
+        is_operator = true;
+        name = i - back;
+      }
+    }
+    if (!is_operator && (toks[name].kind != EDG_TOK_IDENTIFIER || kNot.count(toks[name].text))) continue;
+    size_t open = i;
+    if (is_operator && i == name + 1) { /* `operator()(` */
+      if (i + 2 >= n || toks[i + 1].kind != EDG_TOK_RPAREN) continue;
+      open = i + 2;
+    }
+    const size_t close = find_matching(toks, open);
+    if (close == npos || close == open + 1) continue;
+    /* A postfix `operator++(int)`'s parameter only tells it apart. */
+    if (is_operator && name + 1 < n && (toks[name + 1].text == "++" || toks[name + 1].text == "--")) continue;
+    /* A macro's invocation has no return type before it. */
+    size_t before = name;
+    while (before >= 2 && toks[before - 1].text == "::") before -= 2;
+    if (!is_operator) {
+      const std::string t = before == 0 ? std::string() : toks[before - 1].text;
+      /* A member initializer, an attribute or a macro's argument. */
+      if (t == ":" && before >= 2 && toks[before - 2].text != "public" && toks[before - 2].text != "private" &&
+          toks[before - 2].text != "protected") {
+        continue;
+      }
+      if (t == "," || t == "(" || t == "=" || t == "[") continue;
+      if (before == name && !classes.count(toks[name].text) &&
+          (t.empty() || t == ";" || t == "{" || t == "}" || t == ")")) {
+        continue;
+      }
+    }
+    size_t j = close + 1;
+    if (j + 1 < n && toks[j].kind == EDG_TOK_RPAREN && toks[j + 1].kind == EDG_TOK_LPAREN) {
+      j = find_matching(toks, j + 1); /* `void (*f(int))(int) {` */
+      if (j == npos) continue;
+      ++j;
+    }
+    bool inits = false, body = false;
+    for (; j < n; ++j) {
+      const int k = toks[j].kind;
+      if (k == EDG_TOK_LBRACE) {
+        if (inits && toks[j - 1].kind == EDG_TOK_IDENTIFIER) {
+          j = find_matching(toks, j);
+          if (j == npos) break;
+          continue;
+        }
+        body = true;
+        break;
+      }
+      if (k == EDG_TOK_LPAREN) {
+        j = find_matching(toks, j);
+        if (j == npos) break;
+        continue;
+      }
+      if (toks[j].text == ":") inits = true;
+      else if (k == EDG_TOK_SEMI || k == EDG_TOK_RBRACE || k == EDG_TOK_ASSIGN || k == EDG_TOK_RPAREN ||
+               (!inits && k == EDG_TOK_COMMA)) {
+        break;
+      }
+    }
+    if (!body) continue;
+    int depth = 0;
+    size_t from = open + 1;
+    for (size_t k = open + 1; k <= close; ++k) {
+      const std::string &t = toks[k].text;
+      if (k < close && (t == "(" || t == "<" || t == "[" || t == "{")) ++depth;
+      else if (k < close && (t == ")" || t == ">" || t == "]" || t == "}")) --depth;
+      else if (k < close && t == ">>") depth -= 2;
+      if (k != close && (depth != 0 || t != ",")) continue;
+      size_t at = k;
+      if (unnamed(from, k, at)) {
+        /* A comment in the name's place counts as one. */
+        const size_t lo = toks[at - 1].offset + toks[at - 1].text.size(), hi = toks[at].offset;
+        if (hi <= lo || buf.text.substr(lo, hi - lo).find("/*") == std::string::npos) {
+          out.push_back({buf.path, toks[at].line, toks[at].col, "readability-named-parameter",
+                         "all parameters should be named in a function", {}, false});
+          break;
+        }
+      }
+      from = k + 1;
+    }
+  }
+}
+
 /* A function definition: its name, parameter list and body. */
 struct FunctionSpan {
   size_t name, open, close, body, end;
@@ -3961,12 +4099,13 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
                                const std::unordered_set<std::string> &header_macros, bool is_cpp,
                                const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_magic = filter.is_enabled("readability-magic-numbers");
+  const bool do_float = filter.is_enabled("google-runtime-float");
   const bool do_cast = is_cpp && filter.is_enabled("google-readability-casting");
   const bool do_emplace = is_cpp && filter.is_enabled("modernize-use-emplace");
   const bool do_vector = is_cpp && filter.is_enabled("performance-inefficient-vector-operation");
   const bool do_find = is_cpp && filter.is_enabled("performance-faster-string-find");
   const bool do_loop = is_cpp && filter.is_enabled("modernize-loop-convert");
-  if (!(do_magic || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
+  if (!(do_magic || do_float || do_cast || do_emplace || do_vector || do_find || do_loop)) return;
 
   const size_t n = toks.size(), npos = std::string::npos;
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
@@ -4020,16 +4159,18 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
   /* clang-tidy says nothing of an integer written in a function-like macro's
      arguments (a floating literal it does report), or of any number in the
      range of a range-based `for`. */
-  std::vector<bool> unnamed(n, false);
-  if (do_magic) {
+  std::vector<bool> unnamed(n, false), in_macro(n, false);
+  if (do_magic || do_float) {
     std::unordered_set<std::string> fn_macros = header_macros;
     for (const MacroDef &m : macros) fn_macros.insert(m.name);
+    fn_macros.insert("va_arg");
     size_t macro_end = 0; /* one past the last token already marked */
     for (size_t i = 0; i + 1 < n; ++i) {
       if (ident(i) && kind(i + 1) == EDG_TOK_LPAREN && i >= macro_end && fn_macros.count(toks[i].text)) {
         const size_t close = find_matching(toks, i + 1);
         if (close == npos) continue;
         for (size_t k = i + 2; k < close; ++k) {
+          in_macro[k] = true;
           if (kind(k) == EDG_TOK_NUMBER && !is_floating_literal(toks[k].text)) unnamed[k] = true;
         }
         macro_end = close;
@@ -4192,6 +4333,17 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
           report(t, "readability-magic-numbers",
                  t.text + " is a magic number; consider replacing it with a named constant");
         }
+      }
+    }
+
+    /* Nothing a function-like macro was given is reported. */
+    if (do_float && !in_macro[i]) {
+      if (t.text == "long" && i + 1 < n && is(i + 1, "double")) {
+        report(t, "google-runtime-float", "'long double' type is not portable and should not be used");
+      } else if (t.kind == EDG_TOK_NUMBER && (t.text.back() == 'L' || t.text.back() == 'l') &&
+                 is_floating_literal(t.text)) {
+        report(t, "google-runtime-float",
+               "'long double' type from literal suffix 'L' is not portable and should not be used");
       }
     }
 
@@ -5583,7 +5735,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
         const bool named = ident(i + 2) && close == i + 3;
         int open = 0;
         for (size_t k = head; k < i; ++k) open += is(k, "(") ? 1 : is(k, ")") ? -1 : 0;
-        if (named && !in_function[i]) length_report(i + 2, open > 0 ? "parameter" : "variable", 3);
+        if (named && !in_function[i] && !is(head, "typedef") && !is(head, "using")) {
+          length_report(i + 2, open > 0 ? "parameter" : "variable", 3);
+        }
         if (close == i + 2 || named) {
           const size_t end = find_matching(toks, close + 1);
           if (end != npos) parameters(close + 1, end);
@@ -5636,7 +5790,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
     }
 
     /* Globals and static data members */
-    if (ident(i) && i > head && declaring && (ident(i - 1) || is(i - 1, "*") || is(i - 1, "&") || is(i - 1, ">")) &&
+    const size_t typed = i >= 3 && is(i - 1, "::") ? i - 3 : i - 1; /* `int S::q = 0;` */
+    if (ident(i) && i > head && typed >= head && declaring &&
+        (ident(typed) || is(typed, "*") || is(typed, "&") || is(typed, ">")) &&
         (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, "{") || is(i + 1, "[") || is(i + 1, ","))) {
       bool is_static = false, other = false;
       int depth = 0;
@@ -5737,6 +5893,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave7_rules(buf, code, is_cpp, filter, out_diags);
   check_wave8_rules(buf, code, is_cpp, filter, out_diags);
   check_declared_type_rules(buf, code, macros, header_macros, is_cpp, filter, out_diags);
+  check_named_parameters(buf, code, filter, out_diags);
   check_unvisited_declarations(buf, code, is_cpp, filter, out_diags);
   const TokenPass pass{buf, code, is_cpp, filter, out_diags};
   for (const Extension &e : extensions()) {

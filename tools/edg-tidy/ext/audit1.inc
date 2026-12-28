@@ -823,45 +823,6 @@ static void unary_ampersand(a_routine_ptr r) {
 
 static bool is_const_type(a_type_ptr t) { return (f_get_type_qualifiers(t, TRUE) & TQ_CONST) != 0; }
 
-static void c_style_cast(an_expr_node_ptr e) {
-  if (!explicit_cast(e) || e->is_static_cast || e->is_functional_notation_cast || C_mode()) return;
-  const size_t at = offset_of(&e->expr_range.start);
-  if (at == std::string::npos || g_text[at] != '(') return;
-  a_type_ptr to = skip(e->type);
-  if (to->kind == tk_void) return;
-  an_expr_node_ptr in = operands(e);
-  while (in != NULL && implicit_conversion(in)) in = operands(in);
-  if (in == NULL) return;
-  a_type_ptr from = skip(in->type);
-  a_type_ptr tp = pointee_of(e->type), fp = pointee_of(in->type);
-  if (tp == NULL && e->is_lvalue) { /* a cast to a reference */
-    tp = e->type;
-    fp = in->type;
-  }
-  const char *what = NULL;
-  if (tp != NULL && fp != NULL) {
-    a_type_ptr a = skip(tp), b = skip(fp);
-    if (is_const_type(fp) && !is_const_type(tp)) {
-      what = "to cast away constness";
-    } else if (a == b || type_str(a) == type_str(b)) {
-      return;
-    } else if (bp::is_class(a) && bp::is_class(b) && is_derived_from(a, b)) {
-      what = "to downcast from a base to a derived class; use dynamic_cast instead";
-    } else if (bp::is_class(a) && bp::is_class(b) && is_derived_from(b, a)) {
-      return;
-    } else if (a->kind == tk_void) {
-      return;
-    } else {
-      what = "to convert between unrelated types";
-    }
-  } else if ((tp != NULL && from->kind == tk_integer) || (fp != NULL && to->kind == tk_integer)) {
-    what = "to convert between unrelated types";
-  } else {
-    return;
-  }
-  report(&e->expr_range.start, "cppcoreguidelines-pro-type-cstyle-cast",
-         std::string("do not use C-style cast ") + what);
-}
 
 /* ---- C++ signal handlers before C++17 ---- */
 
@@ -1157,20 +1118,6 @@ static void unused_result(an_expr_node_ptr e) {
     listed = kStd.count(n) != 0 && !(n == "remove" && call_args(e).size() == 1);
   }
   if (listed) report(&p, "bugprone-unused-return-value", msg);
-  /* CERT leaves a cast to void as the way to say it was meant. */
-  if (cast_away || f->source_corresp.is_class_member || !global_or_std(f) ||
-      (f->defined && !bp::in_std(&f->source_corresp))) {
-    return;
-  }
-  static const std::unordered_set<std::string> kCert = {
-      "aligned_alloc", "at_quick_exit", "atexit",  "bsearch",  "btowc",    "calloc",   "clock",    "fclose",
-      "fflush",        "fgetc",         "fgetpos", "fgets",    "fopen",    "fprintf",  "fputc",    "fputs",
-      "fread",         "freopen",       "fscanf",  "fseek",    "fsetpos",  "ftell",    "fwrite",   "getc",
-      "getchar",       "getenv",        "malloc",  "mbrtowc",  "mbstowcs", "mktime",   "realloc",  "remove",
-      "rename",        "scanf",         "setlocale", "setvbuf", "signal",  "snprintf", "sprintf",  "sscanf",
-      "strtod",        "strtof",        "strtol",  "strtoll",  "strtoul",  "strtoull", "time",     "tmpfile",
-      "tmpnam",        "ungetc",        "vfprintf", "vsnprintf", "wcrtomb", "wcstombs"};
-  if (kCert.count(n) != 0 && !(n == "remove" && call_args(e).size() != 1)) report(&p, "cert-err33-c", msg);
 }
 
 /* ---- sizes scaled twice by pointer arithmetic ---- */
@@ -1286,7 +1233,6 @@ struct Checks : bp::Visitor {
     inaccurate_erase(e);
     cloexec(e);
     string_integer(e);
-    c_style_cast(e);
     signal_call(e);
     dangling_call(e);
     if (is_op(e, eok_assign) && bp::std_class(e->type, "basic_string_view") &&
