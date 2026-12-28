@@ -23,6 +23,18 @@ __device__ Value pick(int i) {
   return i & 1 ? some : none;
 }
 
+// three bytes of padding after `c`, which the initializer does not name
+struct Padded {
+  unsigned kind;
+  unsigned char c;
+};
+
+__device__ Padded padded(int i) {
+  static const Padded a = {6, 1};
+  static const Padded b = {9, 2};
+  return i & 1 ? a : b;
+}
+
 static const int N = 64;
 static constexpr uint16_t EMPTY16 = 0xFFFFu;
 static constexpr int8_t MINUS8 = -8;
@@ -42,7 +54,8 @@ __global__ void kern(const unsigned long long *in, long long *out, double *scale
   o[3] = __funnelshift_l(lo, hi, (unsigned)i);
   o[4] = TABLE[i & 3] + K + phase;
   Value x = pick(i);
-  o[5] = x.kind + (x.known ? 1 : 0);
+  Padded p = padded(i);
+  o[5] = x.kind + (x.known ? 1 : 0) + p.kind * 100 + p.c * 1000;
   ulonglong2 pair = make_ulonglong2(v, ~v);
   o[6] = (long long)(pair.x ^ pair.y);
   o[7] = (long long)atomicCAS(&slots[i], 0ULL, v);
@@ -96,7 +109,7 @@ int main() {
                                   (long long)(unsigned)(v >> s),
                                   (long long)(unsigned)((v << s) >> 32),
                                   (long long)(table[i & 3] + 101),
-                                  i & 1 ? 7 : 0,
+                                  i & 1 ? 1607 : 2900,
                                   (long long)~0ULL,
                                   0,
                                   1,

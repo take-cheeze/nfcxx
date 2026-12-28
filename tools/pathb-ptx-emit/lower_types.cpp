@@ -395,8 +395,7 @@ std::optional<ByteInit> byte_const_init(const Node *init, const std::string &nam
       return std::nullopt;
     }
   }
-  for (bool c : covered)
-    if (!c) return std::nullopt;
+  // (a byte no field names is padding, which a static initialization zeroes)
   bool all_zero = true;
   for (unsigned b : bytes)
     if (b != 0) all_zero = false;
@@ -440,8 +439,6 @@ bool all_zero_init(const Node *init, i128 size) {
       return false;
     }
   }
-  for (bool c : covered)
-    if (!c) return false;
   return true;
 }
 
