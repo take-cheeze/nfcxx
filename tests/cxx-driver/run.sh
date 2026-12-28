@@ -696,8 +696,8 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
   check "flags: -fuse-ld=nfld, NFCXX_LD=nfld" sh -c "export NFLD_FALLBACK_LOG='$f16/nfld.log'
     '$nfcxx' -fuse-ld=nfld '$f16/m.cpp' -o '$f16/m4' && '$f16/m4' && NFCXX_LD=nfld '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m5' && '$f16/m5' &&
     NFCXX_LD=nfld '$nfcxx' --backend=gcc -shared -fPIC '$f16/m.cpp' -o '$f16/m.so' && test ! -s '$f16/nfld.log'"
-  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--emit-relocs -o '$f16/m6' && '$f16/m6' &&
-    grep -q 'emit-relocs' '$f16/nfld.log'"
+  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--accept-unknown-input-arch -o '$f16/m6' && '$f16/m6' &&
+    grep -q 'accept-unknown-input-arch' '$f16/nfld.log'"
 fi
 
 # 17. An option that ends like a source is an option: a directory named NAME.c, the output NAME.cpp.
