@@ -136,6 +136,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | a radius for each pixel from a second video | `varblur` |
 | counts of the pixels of each value | `histeq midequalizer histogram waveform vectorscope` |
 | the pixels' values written out | `datascope` |
+| deinterlacing down each column | `pp`, its deinterlacers only (see below) |
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
 | other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate` |
@@ -144,7 +145,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what goes from frame to frame | `lagfun` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 184 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 61%, on 17 of its pixel
+That is 185 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 61%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -190,6 +191,10 @@ is the eight reads at computed places for each pixel, not the sums (about 2.5 ms
 
 `morpho` reads its element from the second input anew for every frame, so the element's pixels are data of the model and the
 work grows with its size: above 121 pixels it is refused, as is `structure=first`.
+
+`pp` is libpostproc as built for SSE2, whose averages round up: `li ci md fd l5 lb`, each alone, also with `|y` (not on the chroma) or `|n`
+(not on the luma). The deblocking and denoising subfilters (and so the default, `de`) are refused, as are frames of fewer than 16 rows and `l5`
+on subsampled chroma whose columns are not a multiple of 8 (the library's two line buffers overlap there).
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the

@@ -745,6 +745,34 @@ def _il(f, o):
             f.on([p], "il", mode=mode, swap=int(swap))
 
 
+_PP = {"lb": "linblenddeint", "li": "linipoldeint", "ci": "cubicipoldeint", "md": "mediandeint", "fd": "ffmpegdeint", "l5": "lowpass5"}
+
+
+def _pp(f, o):
+    """The deinterlacers of libpostproc, as in "li", "fd|y" (not on the chroma) or "md|n" (not on the luma)."""
+    text = o.get("subfilters", "de")
+    chosen = [set(), set()]  # on the luma, on the chroma
+    for token in filter(None, re.split("[,/]", text)):
+        name, *options = [t for t in re.split("[|:]", token) if t]
+        on, name = not name.startswith("-"), name.removeprefix("-")
+        kind = next((k for k, long in _PP.items() if name in (k, long)), None)
+        if kind is None or not set(options) <= {"a", "autoq", "c", "chrom", "y", "nochrom", "n", "noluma"}:
+            raise ValueError(f"subfilters={text}: of libpostproc only the deinterlacers ({', '.join(_PP)}) are supported")
+        for k, off in enumerate((("n", "noluma"), ("y", "nochrom"))):
+            chosen[k].discard(kind)
+            if on and not set(options) & set(off):
+                chosen[k].add(kind)
+    if max(map(len, chosen)) > 1:
+        raise ValueError(f"subfilters={text}: one deinterlacer at a time")
+    if f.h < 16 or f.h % (1 << f.sub[-1][1]):
+        raise ValueError(f"{f.h} rows of {f.fmt}: fewer than 16, or a last row of the chroma that is not written")
+    for p in range(len(f.sub)):
+        for kind in chosen[p > 0]:
+            if kind == "l5" and p and ((f.w + 7) // 8 * 8 >> f.sub[p][0]) % 8:
+                raise ValueError(f"lowpass5 of {f.fmt} {f.w} wide: the buffers of the chroma columns overlap")
+            f.on([p], "pp", kind=kind)
+
+
 def _drawn(f, o, name):
     """x, y, w, h and the thickness: each may depend on the others, so they are worked out six times."""
     sw, sh = f.sub[-1]
@@ -1450,6 +1478,7 @@ FILTERS = {
     "mergeplanes": (ALL, ["mapping", "format", *(f"map{i}{k}" for i in range(4) for k in "sp")], _mergeplanes),
     "field": (ALL, ["type"], one(_field)),
     "il": (ALL, ["luma_mode/l", "chroma_mode/c", "alpha_mode/a", "luma_swap/ls", "chroma_swap/cs", "alpha_swap/as"], one(_il)),
+    "pp": (("gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp"), ["subfilters"], one(_pp)),
     "drawbox": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawbox"))),
     "drawgrid": ((*P4, "rgb24", "bgr24"), _DRAW, one(_draw("drawgrid"))),
     "hue": (P4, ["h", "s", "H", "b"], one(_hue)),

@@ -472,6 +472,10 @@ def commands():
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
     # one row of colours has the shape of a plane of 3 or 4 columns: the generated code once took it for that
     cases += [(f, c, "-vf", "", (40, 1)) for f, c in (("rgb24", "negate"), ("rgb24", "histeq"), ("rgba", "hflip"), ("bgr24", "datascope=s=40x1"))]
+    # pp's deinterlacers: at heights of 6 or 7 past a multiple of 8 the library reads lines left over from the block before
+    cases += [(f, f"pp={k}", "-vf", "", size) for k in ("li", "md", "fd", "lb", "l5", "ci") for f, size in (
+        ("gray", (33, 16)), ("gray", (24, 22)), ("yuv420p", (48, 30)), ("yuv422p", (48, 23)), ("yuv440p", (19, 38)), ("gbrp", (27, 31)), ("yuv444p", (48, 68)))]
+    cases += [("yuv420p", c, "-vf", "", (48, 46)) for c in ("pp=subfilters=linblenddeint|y", "pp=fd|n", "pp=li|nochrom/-li/md|c", "pp=-ci")]
     cases += [("yuv420p", f"removelogo={path}", "-vf", "", size) for size, path in logo_masks(tempfile.mkdtemp())]
     cases += [(f, c, "-vf", "", SIZE) for f, c in WRITTEN + WARPED] + [(f, c, "-filter_complex", "", SIZE) for f, c in BRANCHES]
     cases += [(f, c, "-filter_complex", "", (256, 256)) for f, c in PAIRS] + [(f, c, "-vf", "", (200, 150)) for f, c in FEW]
@@ -524,7 +528,7 @@ def commands():
                 expect(f"{fmt} {size} {graph} {after}", not why, why)
     print(f"{no} of {len(maybe)} random chains have no model")
 
-    for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
+    for text in ("crop=10:10:n:0", "pp", "pp=hb", "pp=li/md", "pp=fd|x", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
                  "format=rgb24,limiter=9", "format=nv12", "noformat=gray|yuv420p", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
                  "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]hstack", "format=yuv420p,format=yuva420p,split[a][b];[a][b]vstack", "boxblur=99", "shufflepixels", "shufflepixels=2:s=1", "shufflepixels=1:h=5:s=1", "pseudocolor=preset=viridis", "pseudocolor=i=1", "lut1d=none.cube", "format=yuv420p,setfield=tff,fieldorder=bff", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
