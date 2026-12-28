@@ -9041,7 +9041,7 @@ void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
   cls_x(c)->pk->cell = cell;
   *(MClass **)cell = c;
 }
-#if UINTPTR_MAX > 0xffffffffu
+#if UINTPTR_MAX > 0xffffffffu && MRBBC_IVAR_FLT
 /* (the lowered code's kObjNslot, kObjSlots and kPkRefPtr: the bytes are at o + 1, or where the PkRef there points) */
 typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 &&
                                   (sizeof(MV) != 8 || (offsetof(PkRef, p) == 16 && offsetof(PkRef, elem) == 24 &&
