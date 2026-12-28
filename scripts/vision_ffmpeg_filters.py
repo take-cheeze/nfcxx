@@ -34,6 +34,11 @@ def pads(name, args):
         if "grid" in o:
             n = math.prod(_grid(o["grid"]))
         return (1, n) if name == "split" else (n, 1)
+    if name == "concat":
+        o = options(name, args, ["n", "v", "a", "unsafe"])
+        if o.get("v", "1") != "1" or o.get("a", "0") != "0":
+            raise ValueError("concat: of one video and no sound")
+        return int(number(o.get("n", "2"))), 1
     if name == "interleave":
         o = options(name, args, ["nb_inputs/n"])
         return int(number(o.get("nb_inputs", "2"))), 1
@@ -51,7 +56,7 @@ def pads(name, args):
         return 1 + (options(name, args, FILTERS[name][1]).get("guidance", "off") in ("on", "1")), 1
     if name == "scale2ref":
         return 2, 2
-    return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
+    return {"xfade": 2, "blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
             "framepack": 2, "freezeframes": 2, "alphamerge": 2, "premultiply": 2, "unpremultiply": 2, "displace": 3, "haldclut": 2, "morpho": 2, "varblur": 2, "midequalizer": 2}.get(name, 1), 1
 
 

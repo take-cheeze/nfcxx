@@ -10,6 +10,7 @@ import re
 import numpy as np
 
 import vision_ffmpeg_filters as base
+import vision_filters_xfade as xfade
 from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
 from vision_ffmpeg_text import Expression, switch
 from vision_filters_key import libm
@@ -691,11 +692,89 @@ def _interleave(fs, o):
     return Results(f.fork() for f in fs)
 
 
+# The transitions of xfade by their numbers
+_XFADES = """fade wipeleft wiperight wipeup wipedown slideleft slideright slideup slidedown circlecrop rectcrop distance fadeblack fadewhite
+radial smoothleft smoothright smoothup smoothdown circleopen circleclose vertopen vertclose horzopen horzclose dissolve pixelize diagtl diagtr
+diagbl diagbr hlslice hrslice vuslice vdslice hblur fadegrays wipetl wipetr wipebl wipebr squeezeh squeezev zoomin fadefast fadeslow hlwind
+hrwind vuwind vdwind coverleft coverright coverup coverdown revealleft revealright revealup revealdown""".split()
+
+
+def _duration(o, key, default):
+    """A duration as ffmpeg writes it: seconds, or with s, ms or us."""
+    m = re.fullmatch(r"(-?(?:\d+(?:\.\d*)?|\.\d+))(s|ms|us)?", o.get(key, default))
+    if not m:
+        raise ValueError(f"the {key} {o[key]}: seconds, or a number with s, ms or us")
+    return int(fractions.Fraction(m[1]) * {"ms": 1000, "us": 1}.get(m[2], 10 ** 6))
+
+
+def _two(fs):
+    """Two frames of two videos, of one size and format."""
+    if len(fs) != 2:
+        raise ValueError("two inputs")
+    a, b = fs
+    if a.sources == b.sources:
+        raise ValueError("its inputs must be two videos (-i), not one that is split")
+    _alike(fs)
+    for f in fs:
+        f.flush()
+    return a, b
+
+
+def _either(a, b):
+    """A frame of the second video where the model's number is not 0, else of the first."""
+    out = a.fork()
+    outs = [out._name() for _ in out.names]
+    out._node("either", [*a.names, *b.names, "n"], outs)
+    out.names = outs
+    return out
+
+
+def _xfade(fs, o):
+    name, expr = o.get("transition", "fade"), o.get("expr")
+    name = {str(i): v for i, v in enumerate(_XFADES)}.get(name, "custom" if name == "-1" else name)
+    if name in xfade.REFUSED or expr is not None:
+        raise ValueError(f"the transition {name}: {xfade.REFUSED.get(name, 'an expression')}")
+    if name not in xfade.TRANSITIONS:
+        raise ValueError(f"the transition {name}: there is no such one")
+    a, b = _two(fs)
+    if not a.timing:
+        raise ValueError("the times of the frames are not known")
+    step, tps = a.timing
+    offset, duration = (_duration(o, k, d) * tps / 10 ** 6 for k, d in (("offset", "0"), ("duration", "1")))
+    # av_rescale_q: halves away from 0
+    offset, duration = (int(math.floor(abs(v) + fractions.Fraction(1, 2))) * (-1 if v < 0 else 1) for v in (offset, duration))
+    if duration <= 0:
+        raise ValueError("a duration of no time")
+    first = max(0, -(-offset // step))
+    last = (offset + duration) // step + 1
+    if last - first >= 4096:
+        raise ValueError("a transition of more than 4096 frames")
+    progress = [float(np.clip(f32(1) - f32(n * step - offset) / f32(duration), 0, 1)) for n in range(first, last + 1)]
+    if xfade.reads_outside(name, progress, (a.h, a.w)):
+        raise ValueError(f"{name}: its first frame, at progress 1, reads memory beside the frame (the offset is a whole number of frames)")
+    a.syncs.append(("xfade", first, last))
+    out = a.fork()
+    outs = [out._name() for _ in out.names]
+    out._node("xfade", [*a.names, *b.names, "n"], outs, transition=name, first=first, last=last, progress=progress, rgb=int("r" in a.comps))
+    out.names = outs
+    return out
+
+
+def _concat(fs, o):
+    a, b = _two(fs)
+    a.syncs.append(("concat",))
+    return _either(a, b)
+
+
 def _freezeframes(fs, o):
-    """Frames `first` to `last` are the frame `replace` of the second input, which here is the same video (split)."""
+    """Frames `first` to `last` are the frame `replace` of the second input: of another video, or of the same one (split)."""
     first, last, replace = (_int(o, k, 0, 0, 2 ** 31 - 1) for k in ("first", "last", "replace"))
     if len(fs) != 2:
         raise ValueError("two inputs")
+    if fs[0].sources != fs[1].sources:
+        a, b = _two(fs)
+        a.syncs.append(("freeze", first, last, replace))
+        return _either(a, b)
     for f in fs:
         f.flush()
     a, b = fs
@@ -809,6 +888,8 @@ FILTERS = {
     "interleave": (ALL, ["nb_inputs/n"], _interleave),
     "streamselect": (ALL, ["inputs", "map"], _streamselect),
     "freezeframes": (ALL, ["first", "last", "replace"], _freezeframes),
+    "xfade": (("yuv444p", "yuva444p", "gbrp", "gbrap", "gray"), ["transition", "duration", "offset", "expr"], _xfade),
+    "concat": (ALL, ["n", "v", "a", "unsafe"], _concat),
     "mpdecimate": ((*P4, "yuva420p", "yuva422p", "yuva444p", "gbrp"), ["max", "keep", "hi", "lo", "frac"], one(_mpdecimate)),
     "decimate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["cycle", "dupthresh", "scthresh", "blockx", "blocky", "ppsrc", "chroma", "mixed"], one(_decimate)),
     "thumbnail": ((*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p"), ["n"], one(_thumbnail)),

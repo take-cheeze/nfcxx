@@ -24,6 +24,9 @@ SOURCES = {
     "vfr.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -vf setpts=PTS+gt(N\\,5)*3/25/TB -fps_mode passthrough -c:v ffv1 -pix_fmt yuv420p",
     "alpha.mkv": "-f lavfi -i testsrc=s=160x120:r=10 -t 1 -vf format=rgba,colorkey=red:.4:.2 -c:v ffv1 -pix_fmt bgra", "yuva.mkv": "-f lavfi -i testsrc2=s=160x120:r=10 -t 1 -c:v ffv1 -pix_fmt yuva420p",
     "dup.mkv": "-f lavfi -i testsrc2=s=160x120:r=10 -t 4 -vf fps=50 -c:v ffv1 -pix_fmt yuv420p",
+    # for graphs of several videos: another one of the size of sd.mkv, and longer; one picture; sound alone
+    "other.mkv": "-f lavfi -i testsrc=s=176x144:r=25 -t 1.4 -c:v ffv1 -pix_fmt yuv420p -vf setsar=12/11", "logo.mkv": "-f lavfi -i testsrc=s=40x30:r=25 -frames:v 1 -c:v ffv1 -pix_fmt yuva420p",
+    "tone.mka": "-f lavfi -i sine=880 -t 1.2 -c:a aac",
     "field.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -c:v ffv1 -pix_fmt yuv420p -vf setfield=bff -field_order bb",
 }
 COMMANDS = [
@@ -64,9 +67,19 @@ COMMANDS = [
     # frames kept by what is in them
     "-i dup.mkv -vf decimate -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf decimate=cycle=3,hflip -c:v libx264 OUT.mp4", "-i dup.mkv -vf decimate=4,tmix -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf mpdecimate,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf mpdecimate=keep=1,setpts=N/FRAME_RATE/TB,negate -c:v ffv1 -an OUT.mkv",
+    # several inputs
+    "-i sd.mkv -i other.mkv -filter_complex blend=all_mode=difference -c:v ffv1 OUT.mkv", "-i other.mkv -i sd.mkv -filter_complex hstack -c:v libx264 OUT.mp4",
+    "-i sd.mkv -i other.mkv -filter_complex blend=all_mode=average:shortest=1 -c:v ffv1 OUT.mkv", "-i hd.mp4 -i logo.mkv -filter_complex [0:v][1:v]overlay=W-w-8:8 -c:v ffv1 OUT.mkv",
+    "-i hd.mp4 -i hd.mp4 -filter_complex [1:v]hflip[b];[0:v][b]vstack,scale=160:180 -c:v libx264 -c:a copy OUT.mp4", "-i sd.mkv -i tone.mka -vf hflip -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v]format=yuv444p[a];[1:v]format=yuv444p[b];[a][b]xfade=transition=wiperight:duration=0.4:offset=0.3 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v]format=gbrp[a];[1:v]format=gbrp[b];[a][b]xfade=smoothleft:offset=0.1:duration=0.5,format=yuv420p -c:v libx264 OUT.mp4",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]concat=n=2:v=1:a=0 -c:v ffv1 OUT.mkv", "-i hd.mp4 -i hd.mp4 -filter_complex [0:v][1:v]concat -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]freezeframes=first=5:last=15:replace=30 -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
 ]
-REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
+REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",
+           "-i sd.mkv -i hd.mp4 -filter_complex vstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex overlay=eof_action=pass -c:v ffv1 OUT.mkv",
+           "-i sd.mkv -i other.mkv -filter_complex [0:v]tmix[a];[a][1:v]hstack -c:v ffv1 OUT.mkv", "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]xfade -c:v ffv1 OUT.mkv"]
 
 
 def ff(*args):
