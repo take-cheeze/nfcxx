@@ -9,6 +9,7 @@
 # --jobs=N sets the workers (default NFCXX_IR_OPT_JOBS, or the processors up to 16); the pass is serial with --unroll-limit (a count across
 # functions), for a single function, or when a worker fails. The CUDA driver runs this (scripts/nfcxx-cuda-device.rb).
 
+require_relative "parallel_map"
 require "etc"
 require "rbconfig"
 
@@ -125,75 +126,13 @@ def default_jobs
   n.positive? ? n : [Etc.nprocessors, 16].min
 end
 
-# fork_map(items, jobs) { |item| result }: the results of the block for items, in their order, computed by up to jobs forked
-# workers, or nil when a worker fails. The items are dealt out as the workers ask for them, first come first served (put
-# the heaviest first): the parent writes their positions to one pipe that every worker reads, four bytes a read (a read of a
-# pipe is atomic, so no two workers take the same item), and each worker sends its results back in Marshal form.
-FORK_MAP_MAX_ITEMS = 16_000   # positions that fit in a pipe's buffer (64 KiB), so the parent never blocks writing them
-
-# gc: false turns the garbage collector off in the workers, for a block that allocates little: a collection marks the whole
-# heap the worker shares with the parent, and so copies every page of it.
+# fork_map(items, jobs) { |item| result }: ParallelMap's results for items, all computed by up to jobs other processes (this
+# one's memory is as it was), or nil when one is missing: the caller then does the work itself, or goes without.
 def fork_map(items, jobs, gc: true)
-  return nil if jobs <= 1 || items.size < 2 || items.size > FORK_MAP_MAX_ITEMS
+  return nil if jobs <= 1 || items.size < 2
 
-  jobs = items.size if jobs > items.size
-  qr, qw = IO.pipe
-  qw.binmode
-  qw.write(Array.new(items.size) { |k| k }.pack("N*"))
-  qw.close
-  workers = []
-  jobs.times do
-    rd, wr = IO.pipe
-    pid = Process.fork
-    if pid.nil?
-      # a worker never returns: a failure is its exit status (the parent then does the work itself)
-      begin
-        GC.disable unless gc
-        rd.close
-        wr.binmode
-        res = []
-        while true
-          b = begin
-            qr.sysread(4)
-          rescue EOFError
-            nil
-          end
-          break unless b
-
-          k = b.unpack1("N")
-          res << k << yield(items[k])
-        end
-        wr.write(Marshal.dump(res))
-        wr.close
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        $stderr.write("pathb-ir-opt-par: worker: #{e.class}: #{e.message}\n")
-        exit!(1)
-      end
-      exit!(0)
-    end
-    wr.close
-    workers << [pid, rd]
-  end
-  qr.close
-  out = Array.new(items.size)
-  ok = true
-  workers.each do |pid, rd|
-    rd.binmode
-    data = rd.read
-    rd.close
-    st = Process.wait2(pid)[1]
-    if st.success? && !data.empty?
-      res = Marshal.load(data)
-      j = 0
-      while j < res.size
-        out[res[j]] = res[j + 1]
-        j += 2
-      end
-    else
-      ok = false
-    end
-  end
-  ok ? out : nil
+  done, missing = ParallelMap.run(items, jobs, here: false, gc: gc) { |item| yield(item) }
+  missing.empty? ? done : nil
 end
 
 # The functions of forms by position, heaviest first (form_weight; the first of equal weight first).

@@ -1,0 +1,1 @@
+- nfld: compressed debug sections are compressed as they are relocated: a 134 MB link writes 29 MB to disk in place of 88 MB.

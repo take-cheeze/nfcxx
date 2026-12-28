@@ -3648,7 +3648,7 @@ void optimize(Module &m, Fn &f) {
   }
   {
     Opt o(f, opt.ptr(), &m);
-    if (!opt.csky) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)
+    if (!opt.csky && !opt.nomul) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.sink();
     o.gvn();
@@ -3734,7 +3734,7 @@ void optimize(Module &m, Fn &f) {
       loops = has_loops(f);
     }
   }
-  if (opt.arch == R64) {
+  if (opt.arch == R64 && !opt.rv32) {
     place(f);
     Opt(f, L).widths();
   }

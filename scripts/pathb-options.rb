@@ -20,11 +20,12 @@ module PathbOptions
     "-fsigned-bitfields" => [nil, ["--unsigned_bit_fields"]], "-fno-unsigned-bitfields" => [nil, ["--unsigned_bit_fields"]],
     "-fno-char8_t" => ["--no_char8_t", ["--no_char8_t", "--char8_t"]], "-fchar8_t" => ["--char8_t", ["--no_char8_t", "--char8_t"]],
     "-fno-pack-struct" => [nil, ["--pack_alignment="]],
+    "-fcppamp" => ["--cppamp", ["--cppamp"]], "-fno-cppamp" => [nil, ["--cppamp"]],
     "-w" => ["-w", ["-w"]]
   }.freeze
 
   # the EDG options that pathb-cc and pathb-dump pass on, those of C++ alone, and GCC's spelling of the ones a C input needs too
-  CXX_ONLY = %w[--no_rtti --no_exceptions --no_char8_t --char8_t].freeze
+  CXX_ONLY = %w[--no_rtti --no_exceptions --no_char8_t --char8_t --cppamp].freeze
   C_SPELLING = { "--short_enums" => "-fshort-enums", "--unsigned_bit_fields" => "-funsigned-bitfields" }.freeze
 
   # changes DIAG (the EDG options of the compile) for OPTION; false when it is not one of these

@@ -58,12 +58,6 @@ edit.call("macro.c", [
    "          if (macro_symbol == file_macro_symbol) {\n#{physical.call("start_pos.seq").gsub(/^/, "        ")}" \
    "            result_name = nfcxx_macro_name(file_name, physical == NULL ? NULL : physical->file_name);\n"]])
 edit.call("interpret.c", [
-  # constant evaluation: a scope that fills its storage block goes on in a new one, and keeps its pending destructions and its large
-  # blocks. EDG dropped both: destructors did not run, and a constructor whose objects they were ended in a crash.
-  ["    /* The current block is the last block: Allocate a new one. */\n    alloc_constexpr_stack_block(sss);\n",
-   "    /* The current block is the last block: Allocate a new one. */\n    a_byte                   *large_blocks = sss->large_blocks;\n" \
-   "    a_constexpr_destruction  *destructions = sss->destructions;\n    alloc_constexpr_stack_block(sss);\n" \
-   "    sss->large_blocks = large_blocks;\n    sss->destructions = destructions;\n"],
   ["  do_constexpr_write_cstring(ips, full_name, result_storage, p_result);\n",
    "  {\n#{physical.call("use_pos->seq")}" \
    "    a_const_char *own = physical == NULL ? NULL : physical->full_name != NULL ? physical->full_name : physical->file_name;\n" \

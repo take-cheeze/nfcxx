@@ -203,8 +203,8 @@ edit.call("declarator.c", [
   # (a name that was looked past has them already)
   [/(?<=^    curr_construct_end_position = end_pos_curr_token;\n#endif \/\* EXTRA_SOURCE_POSITIONS_IN_IL \*\/\n)(?=    \(void\)get_token\(\);\n  \} else \{\n    if \(!\(input_flags & DI_IS_FRIEND_DECL\)\))/, "    nfcxx_omp_declarator();\n", 1],
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n\nBEGIN_EDG_NAMESPACE\nvoid nfcxx_omp_declarator(void);\nEND_EDG_NAMESPACE\n), 1],
-  ["        } else {\n          done = !loop_token(tok_comma);\n        }  /* if */\n        remove_stop_token(tok_comma);\n        /* If this was actually a pack",
-   "        } else {\n          done = !loop_token(tok_comma);\n        }  /* if */\n        remove_stop_token(tok_comma);\n" \
+  ["        remove_stop_token(tok_comma);\n        /* If this was actually a pack",
+   "        remove_stop_token(tok_comma);\n" \
    "        if (done && curr_token == tok_semicolon && C_mode() && gnu_mode) {\n" \
    "          nfcxx_forward_params(func_info->param_id_list);\n" \
    "          pop_scope();\n" \
@@ -316,11 +316,6 @@ edit.call("lower_init.c", [
   # an initialization in part of what is no whole variable is not zeroed by anything else. An arm of ?:, `b ? A{v} : A{v, w}`: zero the object
   ["  if (ipdp->indirect_through_variable || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n",
    "  if (ipdp->indirect_through_variable || dip->master_entry != NULL || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n", 1],
-  # ... an element or a member, `A x[2] = {A{v}, A{w}};`: the rest is part of the constant that the whole variable starts with
-  ["                                              &keep_constant,\n                                              options);\ndo_keep_constant:\n",
-   "                                              &keep_constant,\n                                              options);\n" \
-   "        if (dip->is_partially_initialized && variable == NULL && constant_to_keep != NULL && !ipdp->indirect_through_variable) keep_constant = TRUE;\n" \
-   "do_keep_constant:\n", 1],
   # ... and a null pointer to data member in the rest is -1, not 0
   ["    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n  if (!array_or_vector) {\n    ipdp->not_this_candidate = FALSE;\n",
    "    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n" \
@@ -444,7 +439,6 @@ edit.call("lower_il.c", [
    "      an_init_pos_descr ipd;\n      an_insert_location nfcxx_block_start;\n      temp_var = NULL;\n      if (rtsp->value_returned_as_parameter) {\n", 1],
   ["      turn_branch_into_block(statement, &insert_location, &return_statement);\n      make_block = FALSE;\n      lower_dynamic_init(dip, &ipd,\n",
    "      turn_branch_into_block(statement, &insert_location, &return_statement);\n      nfcxx_block_start = insert_location;\n      make_block = FALSE;\n      lower_dynamic_init(dip, &ipd,\n", 1],
-  ["static void fill_out_aggregate_ptr_to_data_member_initialization(\n", "void fill_out_aggregate_ptr_to_data_member_initialization(\n", 1],
   # `return T();`: a temporary that ends up initialized to zero, or in part, has code for it, as in lower_temp_init. It was returned with what the stack had.
   ["          add_stmk_init_for_temp_init(temp_var, dip);\n        }  /* if */\n      }  /* if */\n    }  /* if */\n  } else if (!rtsp->value_returned_by_cctor &&\n",
    "          add_stmk_init_for_temp_init(temp_var, dip);\n        }  /* if */\n" \

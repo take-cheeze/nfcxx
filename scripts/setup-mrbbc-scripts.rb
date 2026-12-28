@@ -87,7 +87,9 @@ end
 build = lambda do |exe, helper|
   NfcxxMrbbcBuild.build(exe, sources: helper.build.map { |path| File.join(root, path) }, settings: settings.call(helper),
                         return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)],
-                        runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS)
+                        runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS,
+                        extra_c: helper.natives ? [File.join(root, "#{helper.natives}.c")] : [],
+                        module_natives: helper.natives && File.join(root, "#{helper.natives}.natives"))
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

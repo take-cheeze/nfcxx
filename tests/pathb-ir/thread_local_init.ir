@@ -2827,13 +2827,13 @@
     (scalar 0 bool (const bool 0))))
 (global "_ZN43_INTERNAL_21_thread_local_init_cpp_f9e4772fSt12__is_ratio_vISt5ratioILl1000ELl1EEEE" (const bool) 1 1 (static) (init
     (scalar 0 bool (const bool 0x1))))
-(global "_ZSt15is_assignable_vIRKPNSt6thread6_StateES2_E" (const bool) 1 1 (weak) (init
-    (scalar 0 bool (const bool 0))))
 (global "_ZSt20is_copy_assignable_vIKPNSt6thread6_StateEE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
-(global "_ZSt15is_assignable_vIRKZ4mainEUlvE_S0_E" (const bool) 1 1 (weak) (init
+(global "_ZSt15is_assignable_vIRKPNSt6thread6_StateES2_E" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
 (global "_ZSt20is_copy_assignable_vIKZ4mainEUlvE_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRKZ4mainEUlvE_S0_E" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
 (global "_ZSt15is_assignable_vIRKZ4mainEUlvE_S2_E" (const bool) 1 1 (extern))
 (global "tmp" unsigned_long 8 8 (static) (thread) (init (zero 0 8)))

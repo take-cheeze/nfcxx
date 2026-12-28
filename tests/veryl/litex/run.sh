@@ -5,6 +5,8 @@
 #                                                 minute), once with matmul's copies over the bus and once over the SDRAM's port
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
+# NFCXX=1 with CPU=1 or TTY=: the firmware's C and C++ compiled by nfcc and nfcxx --target=rv32 (rv32i for the minimal CPU,
+# docs/notes/pathb-cg.md) instead of gcc. LiteX's own libraries and BIOS stay gcc's.
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
 # nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
@@ -144,6 +146,13 @@ for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   kernels+=("$dma$tmp/$name.veryl")
 done
 
+fwmake=()
+if [ -n "${NFCXX:-}" ]; then
+  target=$([ "${CPU_VARIANT:-}" = minimal ] && echo rv32i || echo rv32)
+  export RV32_PREFIX=${RV32_PREFIX:-riscv64-unknown-elf-}
+  fwmake=("CC=$root/nfcc --target=$target -std=gnu99" "CX=$root/nfcxx --target=$target")
+fi
+
 # firmware SOC DIR: DIR/demo/demo.bin for the SoC built in SOC
 firmware() {
   (
@@ -151,7 +160,7 @@ firmware() {
     "$python" -m litex.soc.software.demo.demo --build-path "$1" --with-cxx # for its Makefile and linker script
     cp "$here/main.c" demo/main.c
     printf '#define RUN "%s"\n%s\n' "${run:-}" "$run_firmware" >demo/hellocpp.cpp
-    make -C demo BUILD_DIR="$1" WITH_CXX=1
+    make -C demo BUILD_DIR="$1" WITH_CXX=1 ${fwmake[@]+"${fwmake[@]}"}
   ) >"$2/log" 2>&1 || { tail -20 "$2/log"; return 1; }
 }
 

@@ -7,7 +7,12 @@ backend=${NFCXX_NFLD_BACKEND:-auto}
 case $backend in auto|ruby|mrbbc) ;; *) echo 'nfld: NFCXX_NFLD_BACKEND must be auto, ruby or mrbbc' >&2; exit 2 ;; esac
 if [ "$backend" != ruby ]; then
   . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-  if nfcxx_mrbbc_fresh "$root" "$exe"; then exec "$exe" "$@"; fi
+  if nfcxx_mrbbc_fresh "$root" "$exe"; then
+    # malloc asks for transparent huge pages: a large link then takes less than half the page faults (glibc 2.35 and later;
+    # docs/notes/nfld.md). What GLIBC_TUNABLES already says comes after, and so wins.
+    export GLIBC_TUNABLES="glibc.malloc.hugetlb=1${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}"
+    exec "$exe" "$@"
+  fi
   if [ "$backend" = mrbbc ]; then
     echo 'nfld: the native build is missing or stale; run bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfld' >&2
     exit 1

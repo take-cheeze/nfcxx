@@ -897,6 +897,8 @@ jobs:
               sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
               "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
+              # C++ AMP (lib/amp) over the same runtimes: host path and lavapipe.
+              tests/amp/run.sh
               # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
                 tests/uop/wgsl/run.sh

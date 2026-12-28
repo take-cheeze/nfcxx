@@ -9,7 +9,6 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
-#include <regex>
 #include <filesystem>
 #include <set>
 #include <sstream>
@@ -22,7 +21,9 @@
 #include <dirent.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <fnmatch.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 
@@ -80,21 +81,19 @@ std::vector<std::string> list_of(Impl& I, Task& t, const std::string& var) {
   return v ? State::split_list(*v, true) : std::vector<std::string>();
 }
 
-std::regex make_regex(const std::string& re) {
-  try {
-    return std::regex(regex_syntax(re), std::regex::ECMAScript);
-  } catch (const std::regex_error&) {
-    err("Regular expression \"" + re + "\" cannot compile");
-  }
+Regex make_regex(const std::string& re) {
+  Regex r;
+  if (!r.compile(re)) err("Regular expression \"" + re + "\" cannot compile");
+  return r;
 }
 
-void set_matches(Impl& I, Task& t, const std::smatch* m) {
-  for (int k = 0; k < 10; ++k) {
+void set_matches(Impl& I, Task& t, const std::string& in, const Regex::Match* m) {
+  for (int k = 0; k < Regex::max_groups; ++k) {
     std::string n = "CMAKE_MATCH_" + std::to_string(k);
-    if (m && k < static_cast<int>(m->size()) && (*m)[k].matched) I.set_var(t, n, (*m)[k].str());
+    if (m && m->matched(k)) I.set_var(t, n, m->str(in, k));
     else if (I.var(t, n)) I.unset_var(t, n);
   }
-  I.set_var(t, "CMAKE_MATCH_COUNT", m ? std::to_string(m->size() - 1) : "0");
+  I.set_var(t, "CMAKE_MATCH_COUNT", m ? std::to_string(m->groups - 1) : "0");
 }
 
 std::string cur_source(Impl& I, Task& t) {
@@ -357,20 +356,18 @@ void b_math(Impl& I, Task& t, const Cmd&, Args& a) {
 }
 
 // ---- string -----------------------------------------------------------------------------------------------------------
-std::string regex_replace_cmake(const std::string& in, const std::regex& re, const std::string& repl) {
+std::string regex_replace_cmake(const std::string& in, const Regex& re, const std::string& repl) {
   std::string out;
-  auto b = in.cbegin();
-  std::smatch m;
-  bool first = true;
-  while (std::regex_search(b, in.cend(), m, re, first ? std::regex_constants::match_default : std::regex_constants::match_prev_avail)) {
-    first = false;
-    out.append(b, m[0].first);
+  std::size_t b = 0;
+  Regex::Match m;
+  while (re.search(in, m, b)) {
+    out.append(in, b, m.begin() - b);
     for (std::size_t k = 0; k < repl.size(); ++k) {
       if (repl[k] == '\\' && k + 1 < repl.size()) {
         char d = repl[k + 1];
         if (std::isdigit(static_cast<unsigned char>(d))) {
           std::size_t g = static_cast<std::size_t>(d - '0');
-          if (g < m.size()) out += m[g].str();
+          if (g < Regex::max_groups) out += m.str(in, static_cast<int>(g));
           ++k;
           continue;
         }
@@ -382,18 +379,18 @@ std::string regex_replace_cmake(const std::string& in, const std::regex& re, con
       }
       out += repl[k];
     }
-    if (m[0].length() == 0) {
-      if (m[0].second == in.cend()) {
-        b = in.cend();
+    if (m.end() == m.begin()) {
+      if (m.end() == in.size()) {
+        b = in.size();
         break;
       }
-      out += *m[0].second;
-      b = m[0].second + 1;
+      out += in[m.end()];
+      b = m.end() + 1;
     } else {
-      b = m[0].second;
+      b = m.end();
     }
   }
-  out.append(b, in.cend());
+  out.append(in, b, std::string::npos);
   return out;
 }
 
@@ -679,27 +676,27 @@ void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
   } else if (sub == "REGEX") {
     need(a, 4, "string");
     const std::string& mode = a[1];
-    std::regex re = make_regex(a[2]);
+    Regex re = make_regex(a[2]);
     if (mode == "MATCH") {
       std::string in = join(a, 4, std::string::npos, "");
-      std::smatch m;
-      if (std::regex_search(in, m, re)) {
-        set_matches(I, t, &m);
-        out(a[3], m[0].str());
+      Regex::Match m;
+      if (re.search(in, m)) {
+        set_matches(I, t, in, &m);
+        out(a[3], m.str(in));
       } else {
-        set_matches(I, t, nullptr);
+        set_matches(I, t, in, nullptr);
         out(a[3], "");
       }
     } else if (mode == "MATCHALL") {
       std::string in = join(a, 4, std::string::npos, "");
       std::vector<std::string> all;
-      std::smatch last;
-      for (auto it = std::sregex_iterator(in.begin(), in.end(), re); it != std::sregex_iterator(); ++it) {
-        if (it->length(0) == 0) err("string sub-command REGEX, mode MATCHALL regex \"" + a[2] + "\" matched an empty string.");
-        all.push_back(it->str());
-        last = *it;
+      Regex::Match m, last;
+      for (std::size_t from = 0; re.search(in, m, from); from = m.end()) {
+        if (m.end() == m.begin()) err("string sub-command REGEX, mode MATCHALL regex \"" + a[2] + "\" matched an empty string.");
+        all.push_back(m.str(in));
+        last = m;
       }
-      set_matches(I, t, all.empty() ? nullptr : &last);
+      set_matches(I, t, in, all.empty() ? nullptr : &last);
       out(a[3], join(all));
     } else if (mode == "REPLACE") {
       need(a, 5, "string");
@@ -935,11 +932,11 @@ void b_list(Impl& I, Task& t, const Cmd&, Args& a) {
     if (I.var(t, var)) store(L);
   } else if (sub == "FILTER") {
     if (a.size() != 5 || a[3] != "REGEX" || (a[2] != "INCLUDE" && a[2] != "EXCLUDE")) err("list sub-command FILTER requires INCLUDE|EXCLUDE REGEX <regex>");
-    std::regex re = make_regex(a[4]);
+    Regex re = make_regex(a[4]);
     bool inc = a[2] == "INCLUDE";
     std::vector<std::string> r;
     for (auto& e : L)
-      if (std::regex_search(e, re) == inc) r.push_back(e);
+      if (re.search(e) == inc) r.push_back(e);
     if (I.var(t, var)) store(r);
   } else if (sub == "TRANSFORM") {
     need(a, 3, "list");
@@ -971,14 +968,14 @@ void b_list(Impl& I, Task& t, const Cmd&, Args& a) {
         std::fill(sel.begin(), sel.end(), false);
         for (long long i = n[0]; i <= n[1] && i < sz; i += step) sel[static_cast<std::size_t>(i)] = true;
       } else if (a[k] == "REGEX" && k + 1 < a.size()) {
-        std::regex re = make_regex(a[k + 1]);
-        for (std::size_t i = 0; i < L.size(); ++i) sel[i] = std::regex_search(L[i], re);
+        Regex re = make_regex(a[k + 1]);
+        for (std::size_t i = 0; i < L.size(); ++i) sel[i] = re.search(L[i]);
         k += 2;
       } else {
         err("list sub-command TRANSFORM, '" + a[k] + "': unexpected argument(s).");
       }
     }
-    std::regex rre;
+    Regex rre;
     if (action == "REPLACE") rre = make_regex(aa[0]);
     for (std::size_t i = 0; i < L.size(); ++i) {
       if (!sel[i]) continue;
@@ -1029,7 +1026,8 @@ void b_cmake_parse_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
       in.push_back(v ? *v : "");
     }
   } else {
-    in.assign(a.begin() + static_cast<long>(k) + 4, a.end());
+    for (std::size_t i = k + 4; i < a.size(); ++i)
+      for (std::string& item : State::split_list(a[i])) in.push_back(std::move(item));
   }
   std::map<std::string, std::vector<std::string>> vals;
   std::map<std::string, bool> seen;
@@ -1175,6 +1173,21 @@ bool try_keyword(const std::string& k) {
 }
 
 // The keyword sections of try_compile / try_run, from a[first].
+// One item of try_compile's LINK_LIBRARIES on the compiler's command line.
+void try_library(Impl& I, std::vector<std::string>& out, const std::string& l, int depth) {
+  if (l.empty() || depth > 8 || l == "debug" || l == "optimized" || l == "general") return;
+  if (Target* tg = I.find_target(l)) {
+    if (!tg->alias_of.empty()) return try_library(I, out, tg->alias_of, depth + 1);
+    if (auto it = tg->props.find("IMPORTED_LOCATION"); it != tg->props.end()) out.push_back(sh_quote(it->second));
+    for (const char* p : {"INTERFACE_LINK_OPTIONS", "INTERFACE_LINK_LIBRARIES"})
+      if (auto it = tg->props.find(p); it != tg->props.end())
+        for (const std::string& x : State::split_list(it->second)) try_library(I, out, x, depth + 1);
+    return;
+  }
+  if (l.compare(0, 2, "$<") == 0 || l.find("::") != std::string::npos) return;
+  out.push_back(sh_quote(l[0] == '-' || l.find('/') != std::string::npos ? l : "-l" + l));
+}
+
 TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cmd) {
   TryOpts o;
   std::string section;
@@ -1195,14 +1208,18 @@ TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cm
       if (name == "INCLUDE_DIRECTORIES") {
         for (const std::string& d : State::split_list(value)) o.flags.push_back("-I" + sh_quote(d));
       } else if (name == "COMPILE_DEFINITIONS") {
-        for (const std::string& d : State::split_list(value)) o.defs.push_back(d.compare(0, 2, "-D") == 0 ? d : "-D" + d);
+        for (const std::string& d : State::split_list(value)) o.defs.push_back(sh_quote(d));  // flags, as written
       } else if (name == "LINK_LIBRARIES") {
-        for (const std::string& l : State::split_list(value)) o.libs.push_back(sh_quote(l));
+        for (const std::string& l : State::split_list(value)) try_library(I, o.libs, l, 0);
       } else if (name.size() > 6 && name.compare(0, 5, "CMAKE") == 0 && name.find("FLAGS") != std::string::npos) {
         o.flags.push_back(value);
       }
-    } else if (section == "COMPILE_DEFINITIONS") o.defs.push_back(x.compare(0, 2, "-D") == 0 ? x : "-D" + x);
-    else if (section == "LINK_LIBRARIES") o.libs.push_back(sh_quote(x));
+    } else if (section == "COMPILE_DEFINITIONS") {
+      for (const std::string& d : State::split_list(x)) o.defs.push_back(sh_quote(d));
+    }
+    else if (section == "LINK_LIBRARIES") {
+      for (const std::string& l : State::split_list(x)) try_library(I, o.libs, l, 0);
+    }
     else if (section == "LINK_OPTIONS") o.link_opts.push_back(sh_quote(x));
     else if (section == "ARGS") o.run_args.push_back(sh_quote(x));
     else if (section == "OUTPUT_VARIABLE") o.out_var = x, section.clear();
@@ -1277,7 +1294,8 @@ void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
     std::ofstream(file, std::ios::binary) << text;
     o.srcs.insert(o.srcs.begin(), file);
   } else {
-    o = try_options(I, t, a, 3, "try_compile");
+    // SOURCES is itself a keyword section, so it is read with the others
+    o = try_options(I, t, a, a[2] == "SOURCES" ? 2 : 3, "try_compile");
     if (a[2] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[2]));
     dir = try_dir(I, t, a[1]);
   }
@@ -1290,10 +1308,30 @@ void b_try_compile(Impl& I, Task& t, const Cmd&, Args& a) {
 
 void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 4, "try_run");
-  TryOpts o = try_options(I, t, a, 4, "try_run");
-  o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[3]));
-  o.bindir = a[2];
-  std::string dir = try_dir(I, t, o.bindir);
+  // try_run(<run> <compile> [<bindir>] <srcfile> | SOURCES ... | SOURCE_FROM_VAR <name> <var> | ...)
+  auto from = [](const std::string& x) { return x == "SOURCE_FROM_VAR" || x == "SOURCE_FROM_CONTENT" || x == "SOURCE_FROM_FILE"; };
+  const std::size_t at = a[2] == "SOURCES" || from(a[2]) ? 2 : 3;
+  const std::string bindir = at == 3 ? a[2] : I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or(".");
+  TryOpts o;
+  std::string dir;
+  if (from(a[at])) {
+    need(a, at + 3, "try_run");
+    o = try_options(I, t, a, at + 3, "try_run");
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+    std::string text;
+    if (a[at] == "SOURCE_FROM_VAR") text = I.var(t, a[at + 2]).value_or("");
+    else if (a[at] == "SOURCE_FROM_CONTENT") text = a[at + 2];
+    else if (!read_text(I, I.abs_path(cur_source(I, t), a[at + 2]), text)) err("try_run cannot read " + a[at + 2]);
+    const std::string file = dir + "/" + a[at + 1];
+    std::ofstream(file, std::ios::binary) << text;
+    o.srcs.insert(o.srcs.begin(), file);
+  } else {
+    o = try_options(I, t, a, a[at] == "SOURCES" ? at : at + 1, "try_run");
+    if (a[at] != "SOURCES") o.srcs.insert(o.srcs.begin(), I.abs_path(cur_source(I, t), a[at]));
+    o.bindir = bindir;
+    dir = try_dir(I, t, bindir);
+  }
   std::string exe = dir + "/cmTC_exe";
   ShellRun c = try_build(I, t, o, exe);
   bool compiled = c.status == 0;
@@ -1319,15 +1357,17 @@ void b_try_run(Impl& I, Task& t, const Cmd&, Args& a) {
 void b_export(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "export");
   if (a[0] == "PACKAGE") return;
-  if (a[0] != "TARGETS") err("export given no EXPORT option");
+  if (a[0] != "TARGETS" && a[0] != "EXPORT") err("export given no EXPORT option");
   Impl::BuildExport be;
   std::string file;
   for (std::size_t k = 1; k < a.size(); ++k) {
     if (a[k] == "NAMESPACE" && k + 1 < a.size()) be.ns = a[++k];
     else if (a[k] == "FILE" && k + 1 < a.size()) file = a[++k];
+    else if (a[0] == "EXPORT" && k == 1) be.set = a[k];
     else if (a[k] == "APPEND" || a[k] == "EXPORT_LINK_INTERFACE_LIBRARIES") {
     } else be.targets.push_back(a[k]);
   }
+  if (file.empty() && !be.set.empty()) file = be.set + ".cmake";
   if (file.empty()) err("export TARGETS requires FILE");
   be.file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), file);
   I.build_exports.push_back(std::move(be));
@@ -1364,7 +1404,10 @@ void b_add_subdirectory(Impl& I, Task& t, const Cmd& c, Args& a) {
   d->source = src;
   d->binary = bin;
   d->parent = parent;
-  for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
+  if (std::find(a.begin() + 1, a.end(), "EXCLUDE_FROM_ALL") != a.end() || parent->props.count("EXCLUDE_FROM_ALL"))
+    d->props["EXCLUDE_FROM_ALL"] = "1";
+  for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
+                        "LINK_DIRECTORIES"}) {
     auto it = parent->props.find(p);
     if (it != parent->props.end()) d->props[p] = it->second;
   }
@@ -1415,6 +1458,12 @@ void b_cmake_language(Impl& I, Task& t, const Cmd& c, Args& a) {
 }
 
 // ---- policies and project ------------------------------------------------------------------------------------------
+// CMP0128 (how -std is chosen) follows the policy version, "<min>[...<max>]"; kept in a variable, so per directory.
+void policy_version(Impl& I, Task& t, const std::string& v) {
+  const std::size_t dots = v.find("...");
+  I.set_var(t, "__CMP0128", compare_versions(dots == std::string::npos ? v : v.substr(dots + 3), "3.22") >= 0 ? "NEW" : "OLD");
+}
+
 void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
   for (std::size_t k = 0; k + 1 < a.size(); ++k)
     if (a[k] == "VERSION") {
@@ -1422,6 +1471,7 @@ void b_cmake_minimum_required(Impl& I, Task& t, const Cmd&, Args& a) {
       std::size_t dots = v.find("...");
       std::string min = dots == std::string::npos ? v : v.substr(0, dots);
       I.set_var(t, "CMAKE_MINIMUM_REQUIRED_VERSION", min);
+      policy_version(I, t, v);
       return;
     }
   err("cmake_minimum_required called with incorrect arguments");
@@ -1432,6 +1482,9 @@ void b_cmake_policy(Impl& I, Task& t, const Cmd&, Args& a) {
   if (a[0] == "SET") {
     need(a, 3, "cmake_policy");
     I.policies[a[1]] = a[2];
+    if (a[1] == "CMP0128") I.set_var(t, "__CMP0128", a[2]);
+  } else if (a[0] == "VERSION" && a.size() > 1) {
+    policy_version(I, t, a[1]);
   } else if (a[0] == "GET") {
     need(a, 3, "cmake_policy");
     auto it = I.policies.find(a[1]);
@@ -1479,16 +1532,29 @@ void enable_library_arch(Impl& I, Task& t, bool c_lang, bool cxx_lang) {
 #endif
 }
 
+// ASM: the C compiler assembles (CMake's default), and projects compare the two variables to see that it does
+void enable_asm(Impl& I, Task& t) {
+  auto put = [&](const char* name, const std::string& v) {
+    if (!I.cache.count(name)) I.cache[name] = CacheEntry{v, "INTERNAL", "ASM", {}};
+  };
+  put("CMAKE_ASM_COMPILER", I.var(t, "CMAKE_C_COMPILER").value_or("cc"));
+  put("CMAKE_ASM_COMPILER_ARG1", I.var(t, "CMAKE_C_COMPILER_ARG1").value_or(""));
+  put("CMAKE_ASM_COMPILER_ID", I.var(t, "CMAKE_C_COMPILER_ID").value_or(""));
+  put("__ASM_ENABLED", "1");
+}
+
 void b_enable_language(Impl& I, Task& t, const Cmd&, Args& a) {
-  for (const std::string& l : a)
+  for (const std::string& l : a) {
     if (l == "C" || l == "CXX") enable_library_arch(I, t, l == "C", l == "CXX");
+    if (l == "ASM") enable_asm(I, t);
+  }
 }
 
 void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "project");
   std::string name = a[0], version, desc, url;
   // the languages: the words after the name that are not keywords (LANGUAGES may precede them), C and CXX by default
-  bool c_lang = false, cxx_lang = false, any_lang = false;
+  bool c_lang = false, cxx_lang = false, any_lang = false, asm_lang = false;
   for (std::size_t k = 1; k < a.size(); ++k) {
     if ((a[k] == "VERSION" || a[k] == "DESCRIPTION" || a[k] == "HOMEPAGE_URL") && k + 1 < a.size()) {
       if (a[k] == "VERSION") version = a[k + 1];
@@ -1500,10 +1566,12 @@ void b_project(Impl& I, Task& t, const Cmd&, Args& a) {
       any_lang = true;
       if (a[k] == "C") c_lang = true;
       if (a[k] == "CXX") cxx_lang = true;
+      if (a[k] == "ASM") asm_lang = true;
     }
   }
   if (!any_lang) c_lang = cxx_lang = true;  // CMake enables C and CXX by default
   if (c_lang || cxx_lang) enable_library_arch(I, t, c_lang, cxx_lang);
+  if (asm_lang) enable_asm(I, t);
   Dir* d = I.dir_of(t);
   bool top = d == I.top_dir;
   auto both = [&](const std::string& suffix, const std::string& v) {
@@ -1554,7 +1622,7 @@ Props* props_for(Impl& I, Task* t, int scope, const std::string& obj, Dir* dir, 
       return &tg->props;
     }
     case SS: {
-      std::string p = I.abs_path(t ? cur_source(I, *t) : dir->source, obj);
+      std::string p = I.source_path(t ? cur_source(I, *t) : dir->source, obj);
       if (!create && !dir->sources.count(p)) return nullptr;
       return &dir->sources[p];
     }
@@ -1760,7 +1828,7 @@ std::optional<std::string> Impl::prop_get(int scope, Dir* d, const std::string& 
       return from_dirs(tg->dir);
     }
     case SS: {
-      auto it = d->sources.find(abs_path(d->source, obj));
+      auto it = d->sources.find(source_path(d->source, obj));
       if (it != d->sources.end()) {
         auto p = it->second.find(name);
         if (p != it->second.end()) return p->second;
@@ -1976,7 +2044,7 @@ void b_set_source_files_properties(Impl& I, Task& t, const Cmd&, Args& a) {
   if (dirs.empty()) dirs.push_back(I.dir_of(t));
   for (Dir* d : dirs)
     for (auto& f : files) {
-      Props& pr = d->sources[I.abs_path(cur_source(I, t), f)];
+      Props& pr = d->sources[I.source_path(cur_source(I, t), f)];
       for (auto k = p + 1; k != a.end(); k += 2) pr[*k] = *(k + 1);
     }
 }
@@ -2002,6 +2070,184 @@ void b_set_tests_properties(Impl& I, Task& t, const Cmd&, Args& a) {
     auto it = d->tests.find(*o);
     if (it == d->tests.end()) err("Can not find test to add properties to: " + *o);
     for (auto k = p + 1; k != a.end(); k += 2) it->second[*k] = *(k + 1);
+  }
+}
+
+// source_group() only sorts files in IDE project trees.
+void b_source_group(Impl&, Task&, const Cmd&, Args&) {}
+
+// target_precompile_headers(): the headers are force-included, which is what the sources see with CMake's precompiled
+// header; no header is precompiled. REUSE_FROM takes the other target's headers.
+void b_target_precompile_headers(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 3, "target_precompile_headers");
+  Target* tg = I.find_target(a[0]);
+  if (!tg) err("Cannot specify precompile headers for target \"" + a[0] + "\" which is not built by this project.");
+  if (a[1] == "REUSE_FROM") {
+    Target* from = I.find_target(a[2]);
+    if (!from) err("REUSE_FROM target \"" + a[2] + "\" does not exist.");
+    std::string o = from->props["COMPILE_OPTIONS"];
+    for (const std::string& x : State::split_list(o))
+      if (x.compare(0, 8, "-include") == 0) tg->props["COMPILE_OPTIONS"] += (tg->props["COMPILE_OPTIONS"].empty() ? "" : ";") + x;
+    return;
+  }
+  std::string scope;
+  for (std::size_t k = 1; k < a.size(); ++k) {
+    if (a[k] == "PUBLIC" || a[k] == "PRIVATE" || a[k] == "INTERFACE") {
+      scope = a[k];
+      continue;
+    }
+    if (scope.empty()) err("target_precompile_headers called with invalid arguments");
+    std::string h = a[k];
+    if (h.size() > 2 && (h.front() == '<' || h.front() == '"')) h = h.substr(1, h.size() - 2);
+    else if (h.compare(0, 2, "$<") != 0) h = I.abs_path(cur_source(I, t), h);
+    auto add = [&](const char* prop) { tg->props[prop] += (tg->props[prop].empty() ? "" : ";") + ("-include" + h); };
+    if (scope != "INTERFACE") add("COMPILE_OPTIONS");
+    if (scope != "PRIVATE") add("INTERFACE_COMPILE_OPTIONS");
+  }
+}
+
+// cmake_host_system_information(RESULT <var> QUERY <key>...): the keys that configure scripts ask for.
+void b_cmake_host_system_information(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 4, "cmake_host_system_information");
+  if (a[0] != "RESULT" || a[2] != "QUERY") err("cmake_host_system_information: expected RESULT <variable> QUERY <key>...");
+  std::string out;
+  for (std::size_t k = 3; k < a.size(); ++k) {
+    const std::string& q = a[k];
+    std::string v;
+#if defined(__unix__) || defined(__APPLE__)
+    struct utsname u;
+    bool have = uname(&u) == 0;
+    if (q == "NUMBER_OF_LOGICAL_CORES" || q == "NUMBER_OF_PHYSICAL_CORES") v = std::to_string(sysconf(_SC_NPROCESSORS_ONLN));
+    else if (q == "HOSTNAME" || q == "FQDN") v = have ? u.nodename : "";
+    else if (q == "OS_NAME") v = have ? u.sysname : "";
+    else if (q == "OS_RELEASE") v = have ? u.release : "";
+    else if (q == "OS_VERSION") v = have ? u.version : "";
+    else if (q == "OS_PLATFORM") v = have ? u.machine : "";
+    else if (q == "TOTAL_PHYSICAL_MEMORY" || q == "AVAILABLE_PHYSICAL_MEMORY")
+      v = std::to_string(static_cast<long long>(sysconf(q[0] == 'T' ? _SC_PHYS_PAGES : _SC_AVPHYS_PAGES)) * sysconf(_SC_PAGESIZE) >> 20);
+    else
+#endif
+    if (q == "IS_64BIT") v = sizeof(void*) == 8 ? "1" : "0";
+    else err("cmake_host_system_information does not recognize <key> " + q);
+    out += (k > 3 ? ";" : "") + v;
+  }
+  I.set_var(t, a[1], out);
+}
+
+// file(DOWNLOAD <url> [<file>] [STATUS v] [LOG v] [EXPECTED_HASH ALGO=hex] ...): the host's curl fetches it (no network
+// code of our own). The server's certificate is always checked, also where the script says TLS_VERIFY OFF.
+void file_download(Impl& I, Task& t, Args& a) {
+  need(a, 2, "file");
+  const std::string url = a[1];
+  std::string file, status_var, log_var, tool, expected, timeout;
+  std::size_t k = 2;
+  auto keyword = [](const std::string& x) {
+    static const std::set<std::string> kw = {"STATUS", "LOG", "EXPECTED_HASH", "EXPECTED_MD5", "SHOW_PROGRESS", "TIMEOUT",
+                                             "INACTIVITY_TIMEOUT", "TLS_VERIFY", "TLS_CAINFO", "HTTPHEADER", "USERPWD", "NETRC",
+                                             "NETRC_FILE", "RANGE_START", "RANGE_END", "TLS_VERSION"};
+    return kw.count(x) != 0;
+  };
+  if (k < a.size() && !keyword(a[k])) file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), a[k++]);
+  for (; k < a.size(); ++k) {
+    const std::string& s = a[k];
+    if (s == "SHOW_PROGRESS") continue;
+    if (!keyword(s) || k + 1 >= a.size()) err("file DOWNLOAD given unknown argument \"" + s + "\"");
+    const std::string& v = a[++k];
+    if (s == "STATUS") status_var = v;
+    else if (s == "LOG") log_var = v;
+    else if (s == "TIMEOUT") timeout = v;
+    else if (s == "INACTIVITY_TIMEOUT" || s == "TLS_VERIFY" || s == "TLS_VERSION") continue;
+    else if (s == "EXPECTED_MD5") tool = "md5sum", expected = lower(v);
+    else if (s == "EXPECTED_HASH") {
+      const std::size_t eq = v.find('=');
+      const std::string algo = v.substr(0, eq);
+      if (eq == std::string::npos || (algo != "MD5" && algo != "SHA1" && algo != "SHA224" && algo != "SHA256" && algo != "SHA384" && algo != "SHA512"))
+        err("file DOWNLOAD given unsupported EXPECTED_HASH \"" + v + "\"");
+      tool = lower(algo) + "sum";
+      expected = lower(v.substr(eq + 1));
+    } else err("file DOWNLOAD does not support " + s);
+  }
+  auto digest = [&](const std::string& path) {
+    ShellRun r = run_shell(tool + " < " + sh_quote(path) + " | cut -d' ' -f1");
+    while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
+    return r.out;
+  };
+  auto finish = [&](int code, const std::string& message) {
+    if (!status_var.empty()) I.set_var(t, status_var, std::to_string(code) + ";\"" + message + "\"");
+    else if (code != 0) err("file DOWNLOAD of " + url + " failed: " + message);
+  };
+  std::error_code ec;
+  if (!file.empty() && !expected.empty() && std::filesystem::is_regular_file(file, ec) && digest(file) == expected) {
+    finish(0, "returning early; file already exists with expected " + tool.substr(0, tool.size() - 3) + " hash");
+    return;
+  }
+  std::string cmd = "curl -fsSL --proto =http,https,file --proto-redir =http,https";
+  if (!timeout.empty()) cmd += " --max-time " + sh_quote(timeout);
+  if (!file.empty()) cmd += " --create-dirs -o " + sh_quote(file);
+  else cmd += " -o /dev/null";
+  ShellRun r = run_shell(cmd + " -- " + sh_quote(url));
+  while (!r.out.empty() && r.out.back() == '\n') r.out.pop_back();
+  if (!log_var.empty()) I.set_var(t, log_var, r.out);
+  if (r.status != 0) return finish(r.status, r.out);
+  if (!expected.empty() && !file.empty()) {
+    const std::string got = digest(file);
+    if (got != expected) {
+      std::remove(file.c_str());
+      if (status_var.empty()) err("file DOWNLOAD HASH mismatch\n\n    for file: [" + file + "]\n      expected hash: [" + expected + "]\n        actual hash: [" + got + "]");
+      return finish(1, "HASH mismatch");
+    }
+  }
+  finish(0, "No error");
+}
+
+// file(COPY <file>... DESTINATION <dir> [FILES_MATCHING] [PATTERN <p> [EXCLUDE]]... [NO_SOURCE_PERMISSIONS]): a directory
+// is copied with its contents (with a trailing slash, the contents only).
+void file_copy(Impl& I, Task& t, Args& a) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> items, include, exclude;
+  std::string dest;
+  bool matching = false;
+  std::size_t k = 1;
+  for (; k < a.size() && a[k] != "DESTINATION" && a[k] != "FILES_MATCHING" && a[k] != "PATTERN"; ++k) items.push_back(a[k]);
+  for (; k < a.size(); ++k) {
+    if (a[k] == "DESTINATION" && k + 1 < a.size()) dest = a[++k];
+    else if (a[k] == "FILES_MATCHING") matching = true;
+    else if (a[k] == "PATTERN" && k + 1 < a.size()) {
+      std::string p = a[++k];
+      if (k + 1 < a.size() && a[k + 1] == "EXCLUDE") { exclude.push_back(p); ++k; }
+      else include.push_back(p);
+    } else if (a[k] == "FOLLOW_SYMLINK_CHAIN" || a[k] == "NO_SOURCE_PERMISSIONS" || a[k] == "USE_SOURCE_PERMISSIONS") {
+    } else err("file COPY option " + a[k] + " is not supported");
+  }
+  if (dest.empty()) err("file COPY given no DESTINATION");
+  fs::path to = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), dest);
+  auto hit = [](const std::vector<std::string>& pats, const fs::path& p) {
+#if defined(__unix__) || defined(__APPLE__)
+    for (const std::string& x : pats)
+      if (fnmatch(x.c_str(), p.filename().c_str(), 0) == 0) return true;
+#endif
+    return false;
+  };
+  std::error_code ec;
+  std::function<void(const fs::path&, const fs::path&)> copy = [&](const fs::path& from, const fs::path& into) {
+    if (hit(exclude, from)) return;
+    if (fs::is_directory(from)) {
+      if (!matching) fs::create_directories(into, ec);
+      for (const auto& e : fs::directory_iterator(from)) copy(e.path(), into / e.path().filename());
+      return;
+    }
+    if (matching && !hit(include, from)) return;
+    fs::create_directories(into.parent_path(), ec);
+    fs::copy_file(from, into, fs::copy_options::overwrite_existing, ec);
+    if (ec) err("file COPY cannot copy \"" + from.string() + "\" to \"" + into.string() + "\": " + ec.message() + ".");
+    fs::last_write_time(into, fs::last_write_time(from), ec);
+  };
+  for (const std::string& item : items) {
+    std::string p = I.abs_path(cur_source(I, t), item);
+    bool contents = !p.empty() && p.back() == '/';
+    if (contents) p.pop_back();
+    if (!fs::exists(p)) err("file COPY cannot find \"" + p + "\": No such file or directory.");
+    copy(p, contents ? to : to / fs::path(p).filename());
   }
 }
 
@@ -2036,8 +2282,10 @@ Target* Impl::add_target(Task& t, const std::string& name, const std::string& ty
   tg->name = name;
   tg->type = type;
   tg->dir = dir_of(t);
+  if (tg->dir->props.count("EXCLUDE_FROM_ALL")) tg->props["EXCLUDE_FROM_ALL"] = "1";
   if (type != "INTERFACE_LIBRARY" && type != "UTILITY") {
-    for (const char* p : {"INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS", "LINK_DIRECTORIES"}) {
+    for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
+                          "LINK_DIRECTORIES"}) {
       auto it = tg->dir->props.find(p);
       if (it != tg->dir->props.end() && !it->second.empty()) tg->props[p] = it->second;
     }
@@ -2231,7 +2479,7 @@ struct InstallOpts {
   std::string component;
   bool exclude = false, optional = false;
   bool files_matching = false;
-  std::vector<std::string> include_patterns, exclude_patterns;
+  std::vector<std::string> include_patterns, exclude_patterns, include_regexes, exclude_regexes;
   std::string rename;
 };
 
@@ -2258,9 +2506,14 @@ std::size_t install_options(const Args& a, std::size_t k, InstallOpts& o, bool& 
       (ex ? o.exclude_patterns : o.include_patterns).push_back(a[k + 1]);
       k += ex ? 3 : 2;
     }
+    else if (s == "REGEX" && k + 1 < a.size()) {  // REGEX r [EXCLUDE]
+      bool ex = k + 2 < a.size() && a[k + 2] == "EXCLUDE";
+      (ex ? o.exclude_regexes : o.include_regexes).push_back(a[k + 1]);
+      k += ex ? 3 : 2;
+    }
     else if (s == "RENAME" && k + 1 < a.size()) { o.rename = a[k + 1]; k += 2; }
     else if (s == "NAMELINK_ONLY" || s == "FILE_PERMISSIONS" || s == "DIRECTORY_PERMISSIONS" || s == "RENAME" ||
-             s == "PATTERN" || s == "REGEX" || s == "EXCLUDE") {
+             s == "PATTERN" || s == "EXCLUDE") {
       if (why.empty()) why = s;
       std::vector<std::string> skipped;
       k = install_values(a, k + 1, skipped);
@@ -2292,8 +2545,22 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       const std::string& s = a[k];
       if (is_install_group(s)) {
         group = s;
-        if (!groups.count(s)) { groups[s]; named.push_back(s); }
         ++k;
+        if (s == "INCLUDES") {  // INCLUDES DESTINATION dir...: what the installed target's users include
+          if (k < a.size() && a[k] == "DESTINATION") {
+            std::vector<std::string> dirs;
+            k = install_values(a, k + 1, dirs);
+            for (const std::string& name : targets)
+              if (Target* tg = I.find_target(name))
+                for (const std::string& dir : dirs) {
+                  std::string& p = tg->props["INTERFACE_INCLUDE_DIRECTORIES"];
+                  p += (p.empty() ? "" : ";") + ("$<INSTALL_INTERFACE:" + dir + ">");
+                }
+          }
+          group.clear();
+          continue;
+        }
+        if (!groups.count(s)) { groups[s]; named.push_back(s); }
         continue;
       }
       if (s == "EXPORT" && k + 1 < a.size()) {
@@ -2301,7 +2568,13 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
         k += 2;
         continue;
       }
-      if (s == "FILE_SET" || s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
+      if (s == "FILE_SET" && k + 1 < a.size()) {  // FILE_SET <name> [DESTINATION d] ...: a group of its own
+        group = "FILE_SET:" + a[k + 1];
+        k += 2;
+        if (!groups.count(group)) { groups[group]; named.push_back(group); }
+        continue;
+      }
+      if (s == "RUNTIME_DEPENDENCY_SET" || s == "NAMELINK_ONLY") {
         if (why.empty()) why = s;
         std::vector<std::string> skipped;
         k = install_values(a, k + 1, skipped);
@@ -2318,7 +2591,9 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       d->install.push_back(r);
       return;
     }
-    if (named.empty()) named = {"RUNTIME", "LIBRARY", "ARCHIVE"};
+    // a file set alone leaves the artifacts their defaults
+    if (std::all_of(named.begin(), named.end(), [](const std::string& g) { return g.compare(0, 9, "FILE_SET:") == 0; }))
+      for (const char* g : {"RUNTIME", "LIBRARY", "ARCHIVE"}) named.push_back(g);
     for (const std::string& g : named) {
       InstallOpts o = groups.count(g) ? groups[g] : InstallOpts();
       if (!o.has_destination) { o.destination = common.destination; o.has_destination = common.has_destination; }
@@ -2328,12 +2603,19 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       o.exclude = o.exclude || common.exclude;
       o.optional = o.optional || common.optional;
       if (!o.has_destination) {  // as CMake: the default directory of the artifact type
-        o.destination = g == "RUNTIME" ? "bin" : g == "PUBLIC_HEADER" || g == "PRIVATE_HEADER" ? "include" : "lib";
+        o.destination = g == "RUNTIME" ? "bin" : g == "PUBLIC_HEADER" || g == "PRIVATE_HEADER" || g.compare(0, 9, "FILE_SET:") == 0 ? "include" : "lib";
         o.has_destination = true;
       }
       // BUNDLE and FRAMEWORK are Apple-only artifacts: elsewhere CMake installs nothing for them
       if ((g == "BUNDLE" || g == "FRAMEWORK") && I.var(t, "CMAKE_SYSTEM_NAME").value_or("") != "Darwin") continue;
-      if (g != "RUNTIME" && g != "LIBRARY" && g != "ARCHIVE" && g != "PUBLIC_HEADER" && g != "PRIVATE_HEADER") {
+      if (g.compare(0, 9, "FILE_SET:") == 0)  // what the installed target's users include
+        for (const std::string& name : targets)
+          if (Target* tg = I.find_target(name)) {
+            std::string& p = tg->props["INTERFACE_INCLUDE_DIRECTORIES"];
+            p += (p.empty() ? "" : ";") + ("$<INSTALL_INTERFACE:" + o.destination + ">");
+          }
+      if (g != "RUNTIME" && g != "LIBRARY" && g != "ARCHIVE" && g != "PUBLIC_HEADER" && g != "PRIVATE_HEADER" && g != "OBJECTS" &&
+          g.compare(0, 9, "FILE_SET:") != 0) {
         InstallRule r;
         r.unsupported = "install(TARGETS) " + g + " is not generated by the Ninja generator";
         d->install.push_back(r);
@@ -2383,8 +2665,27 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
     InstallOpts o;
     bool src_perms = false;
     std::string why;
-    std::size_t k = install_values(a, 1, items);
+    std::size_t k = 1;
+    for (; k < a.size() && !is_install_keyword(a[k]) && a[k] != "TYPE"; ++k) items.push_back(a[k]);
+    std::string type;
+    if (k + 1 < a.size() && a[k] == "TYPE") {
+      type = a[k + 1];
+      k += 2;
+    }
     k = install_options(a, k, o, src_perms, why);
+    if (!type.empty()) {  // the GNUInstallDirs variable of the type, else its default
+      static const std::map<std::string, std::string> dirs = {
+          {"BIN", "bin"}, {"SBIN", "sbin"}, {"LIB", "lib"}, {"INCLUDE", "include"}, {"SYSCONF", "etc"},
+          {"SHAREDSTATE", "com"}, {"LOCALSTATE", "var"}, {"RUNSTATE", "var/run"}, {"DATA", "share"},
+          {"INFO", "share/info"}, {"LOCALE", "share/locale"}, {"MAN", "share/man"}, {"DOC", "share/doc"},
+          {"LIBEXEC", "libexec"}};
+      auto it = dirs.find(type);
+      if (it == dirs.end()) err("install " + mode + " given non-type \"" + type + "\" with TYPE argument.");
+      if (o.has_destination) err("install " + mode + " given both TYPE and DESTINATION arguments.  You may only specify one.");
+      std::string dir = I.var(t, "CMAKE_INSTALL_" + type + "DIR").value_or("");
+      o.destination = dir.empty() ? it->second : dir;
+      o.has_destination = true;
+    }
     if (k < a.size()) err("install " + mode + " given unknown argument \"" + a[k] + "\"");
     if (!o.has_destination) err("install " + mode + " given no DESTINATION");
     if (!o.rename.empty() && (mode == "DIRECTORY" || items.size() != 1))
@@ -2412,6 +2713,8 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       r.files_matching = o.files_matching;
       r.include_patterns = o.include_patterns;
       r.exclude_patterns = o.exclude_patterns;
+      r.include_regexes = o.include_regexes;
+      r.exclude_regexes = o.exclude_regexes;
       d->install.push_back(r);
     }
     return;
@@ -2466,6 +2769,11 @@ void b_add_test(Impl& I, Task& t, const Cmd&, Args& a) {
   p["__COMMAND"] = join(cmd);
 }
 
+// An include directory as CMake writes it: a relative one follows the source directory, its "." and ".." kept.
+std::string include_path(const std::string& base, const std::string& p) {
+  return p.empty() || p[0] == '/' ? p : base + "/" + p;
+}
+
 // target_* commands: keyword sections (PRIVATE / PUBLIC / INTERFACE) to the property and its INTERFACE_ twin.
 void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d, const char* what) {
   need(a, 1, what);
@@ -2473,10 +2781,11 @@ void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d
   if (!tg) err("Cannot specify " + std::string(what + 7) + " for target \"" + a[0] + "\" which is not built by this project.");
   if (!tg->alias_of.empty()) err("can not be used on an ALIAS target.");
   std::string iface = std::string("INTERFACE_") + prop;
-  bool before = false;
+  bool before = false, system = false;
   std::size_t k = 1;
   while (k < a.size() && (a[k] == "BEFORE" || a[k] == "AFTER" || a[k] == "SYSTEM")) {
     if (a[k] == "BEFORE") before = true;
+    if (a[k] == "SYSTEM") system = true;
     ++k;
   }
   std::string mode;
@@ -2490,15 +2799,26 @@ void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d
     std::string v = s;
     if (strip_d && v.compare(0, 2, "-D") == 0) v = v.substr(2);
     if (strip_d && v.empty()) continue;
-    if (paths && v.compare(0, 2, "$<") != 0) v = I.abs_path(cur_source(I, t), v);
+    if (paths && v.compare(0, 2, "$<") != 0) v = std::string(what) == "target_include_directories" ? include_path(cur_source(I, t), v) : I.abs_path(cur_source(I, t), v);
+    if (system) {  // the generator writes these with -isystem
+      auto mark = [&](const char* p) { tg->props[p] += (tg->props[p].empty() ? "" : ";") + v; };
+      if (mode != "INTERFACE") mark("SYSTEM_INCLUDE_DIRECTORIES");
+      if (mode != "PRIVATE") mark("INTERFACE_SYSTEM_INCLUDE_DIRECTORIES");
+    }
+    // A source added from the target's own directory keeps its name (CMP0076): a relative one may be what a custom
+    // command there generates.
+    const bool own_source = std::string(prop) == "SOURCES" && tg->dir == I.dir_of(t) && s.compare(0, 2, "$<") != 0;
     auto add = [&](const std::string& p) {
+      const std::string& item = own_source && p == prop ? s : v;
       std::string& cur = tg->props[p];
-      if (cur.empty()) cur = v;
-      else if (before) cur = v + ";" + cur;
-      else cur += ";" + v;
+      if (cur.empty()) cur = item;
+      else if (before) cur = item + ";" + cur;
+      else cur += ";" + item;
     };
     if (mode != "INTERFACE") {
-      if (tg->type == "INTERFACE_LIBRARY") err("INTERFACE library can only be used with the INTERFACE keyword of " + std::string(what) + " and the PUBLIC keyword is not allowed.");
+      // (target_sources also takes PRIVATE there, for what an IDE shows)
+      if (tg->type == "INTERFACE_LIBRARY" && !(mode == "PRIVATE" && std::string(prop) == "SOURCES"))
+        err("INTERFACE library can only be used with the INTERFACE keyword of " + std::string(what) + " and the PUBLIC keyword is not allowed.");
       add(prop);
     }
     if (mode != "PRIVATE") add(iface);
@@ -2512,8 +2832,43 @@ void b_target_compile_features(Impl& I, Task& t, const Cmd&, Args& a) { usage(I,
 void b_target_link_options(Impl& I, Task& t, const Cmd&, Args& a) { usage(I, t, a, "LINK_OPTIONS", false, false, "target_link_options"); }
 void b_target_link_directories(Impl& I, Task& t, const Cmd&, Args& a) { usage(I, t, a, "LINK_DIRECTORIES", true, false, "target_link_directories"); }
 void b_target_sources(Impl& I, Task& t, const Cmd&, Args& a) {
-  // FILE_SET is not modelled: its arguments go to the sources
-  usage(I, t, a, "SOURCES", true, false, "target_sources");
+  // FILE_SET HEADERS: the base directories are include directories, and the files are what install() copies
+  Args plain;
+  std::string mode;
+  for (std::size_t k = 0; k < a.size(); ++k) {
+    if (a[k] == "PRIVATE" || a[k] == "PUBLIC" || a[k] == "INTERFACE") mode = a[k];
+    if (a[k] != "FILE_SET" || k + 1 >= a.size()) {
+      plain.push_back(a[k]);
+      continue;
+    }
+    need(a, 1, "target_sources");
+    Target* tg = I.find_target(a[0]);
+    if (!tg) err("Cannot specify sources for target \"" + a[0] + "\" which is not built by this project.");
+    const std::string set = a[++k];
+    std::string type = set, section;
+    std::vector<std::string> bases, files;
+    for (++k; k < a.size() && a[k] != "PRIVATE" && a[k] != "PUBLIC" && a[k] != "INTERFACE" && a[k] != "FILE_SET"; ++k) {
+      if (a[k] == "TYPE" || a[k] == "BASE_DIRS" || a[k] == "FILES") section = a[k];
+      else if (section == "TYPE") type = a[k];
+      else if (section == "BASE_DIRS") bases.push_back(I.source_path(cur_source(I, t), a[k]));
+      else if (section == "FILES") files.push_back(I.source_path(cur_source(I, t), a[k]));
+      else err("target_sources FILE_SET given unknown argument \"" + a[k] + "\"");
+    }
+    --k;
+    if (type != "HEADERS") err("target_sources FILE_SET of type " + type + " is not supported");
+    if (bases.empty()) bases.push_back(cur_source(I, t));
+    auto add = [&](const std::string& p, const std::string& v) {
+      std::string& cur = tg->props[p];
+      cur += (cur.empty() ? "" : ";") + v;
+    };
+    for (const std::string& f : files) add("__FILE_SET_FILES_" + set, f);
+    for (const std::string& b : bases) {
+      add("__FILE_SET_BASES_" + set, b);
+      if (mode != "INTERFACE") add("INCLUDE_DIRECTORIES", "$<BUILD_INTERFACE:" + b + ">");
+      if (mode != "PRIVATE") add("INTERFACE_INCLUDE_DIRECTORIES", "$<BUILD_INTERFACE:" + b + ">");
+    }
+  }
+  usage(I, t, plain, "SOURCES", true, false, "target_sources");
 }
 
 void b_target_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2557,15 +2912,34 @@ void dir_append(Impl& I, Task& t, const char* prop, const std::vector<std::strin
   else cur = before ? v + ";" + cur : cur + ";" + v;
 }
 
+// The directory's definitions are those at its end: the targets it has already get them too.
+void dir_define(Impl& I, Task& t, const char* prop, const std::vector<std::string>& vals) {
+  dir_append(I, t, prop, vals);
+  const std::string add = join(vals);
+  if (add.empty()) return;
+  for (Target* tg : I.dir_of(t)->targets) {
+    if (tg->imported || !tg->alias_of.empty() || tg->type == "INTERFACE_LIBRARY" || tg->type == "UTILITY") continue;
+    std::string& cur = tg->props[prop];
+    cur += (cur.empty() ? "" : ";") + add;
+  }
+}
+
 void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
-  bool before = false;
+  bool before = false, system = false;
   std::vector<std::string> v;
   for (auto& s : a) {
     if (s == "BEFORE") before = true;
-    else if (s == "AFTER" || s == "SYSTEM") {
-    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : I.abs_path(cur_source(I, t), s));
+    else if (s == "SYSTEM") system = true;
+    else if (s == "AFTER") {
+    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : include_path(cur_source(I, t), s));
   }
   dir_append(I, t, "INCLUDE_DIRECTORIES", v, before);
+  if (system) {
+    dir_append(I, t, "SYSTEM_INCLUDE_DIRECTORIES", v);
+    for (Target* tg : I.dir_of(t)->targets)
+      if (!tg->imported && tg->alias_of.empty())
+        tg->props["SYSTEM_INCLUDE_DIRECTORIES"] += (tg->props["SYSTEM_INCLUDE_DIRECTORIES"].empty() ? "" : ";") + join(v);
+  }
   // the targets of this directory get them too
   std::string add = join(v);
   if (add.empty()) return;
@@ -2575,7 +2949,7 @@ void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
     cur = cur.empty() ? add : before ? add + ";" + cur : cur + ";" + add;
   }
 }
-void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_DEFINITIONS", a); }
+void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_define(I, t, "COMPILE_DEFINITIONS", a); }
 void b_add_compile_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_OPTIONS", a); }
 void b_add_link_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_OPTIONS", a); }
 void b_link_directories(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2592,8 +2966,8 @@ void b_add_definitions(Impl& I, Task& t, const Cmd&, Args& a) {
       defs.push_back(s.substr(2));
     else opts.push_back(s);
   }
-  dir_append(I, t, "COMPILE_DEFINITIONS", defs);
-  dir_append(I, t, "COMPILE_OPTIONS", opts);
+  dir_define(I, t, "COMPILE_DEFINITIONS", defs);
+  dir_define(I, t, "COMPILE_OPTIONS", opts);  // a flag of add_definitions() reaches them too
 }
 void b_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_LIBRARIES", a); }
 void b_noop(Impl&, Task&, const Cmd&, Args&) {}
@@ -2754,7 +3128,11 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "file");
   const std::string& sub = a[0];
   std::string base = cur_source(I, t);
-  if (sub == "READ") {
+  if (sub == "DOWNLOAD") {
+    file_download(I, t, a);
+  } else if (sub == "COPY") {
+    file_copy(I, t, a);
+  } else if (sub == "READ") {
     need(a, 3, "file");
     std::string data;
     if (!read_text(I, I.abs_path(base, a[1]), data)) err("file failed to open for reading (" + std::string(std::strerror(errno)) + "):\n  " + I.abs_path(base, a[1]));
@@ -2787,12 +3165,12 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
     std::vector<std::string> lines;
     std::stringstream ss(data);
     std::string line;
-    std::regex re;
+    Regex re;
     if (!regex.empty()) re = make_regex(regex);
     while (std::getline(ss, line)) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty()) continue;
-      if (!regex.empty() && !std::regex_search(line, re)) continue;
+      if (!regex.empty() && !re.search(line)) continue;
       std::string e;
       for (char c : line) {
         if (c == ';') e += '\\';
@@ -3243,7 +3621,7 @@ void find_into_cache(Impl& I, Task& t, Args& a, const char* what, bool library) 
         }
         if (found.empty() && n.find('.') != std::string::npos && is_regular_file(d + "/" + n)) found = d + "/" + n;
       } else if (is_regular_file(d + "/" + n) || is_directory(d + "/" + n)) {
-        found = d;  // find_path gives the directory that holds the header
+        found = std::string(what) == "find_file" ? d + "/" + n : d;  // find_path gives the directory that holds the header
       }
       if (!found.empty()) break;
     }
@@ -3261,6 +3639,7 @@ void find_into_cache(Impl& I, Task& t, Args& a, const char* what, bool library) 
 
 void b_find_library(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_library", true); }
 void b_find_path(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_path", false); }
+void b_find_file(Impl& I, Task& t, const Cmd&, Args& a) { find_into_cache(I, t, a, "find_file", false); }
 
 // find_package() in module mode: the Find<Name>.cmake on CMAKE_MODULE_PATH is included in the caller's scope, and a
 // check command appended to it reads <Name>_FOUND once it has run (REQUIRED fails there). CONFIG mode (<Name>Config.cmake
@@ -3374,6 +3753,16 @@ void b_find_package_check(Impl& I, Task& t, const Cmd&, Args& a) {
   if (!found && a[1] == "1") err("Could not find " + name + " (the Find" + name + ".cmake module did not set " + name + "_FOUND).");
 }
 
+// cmake_initialize_per_config_variable(<PREFIX> <doc>): the cache entries <PREFIX> and <PREFIX>_<CONFIG> from <PREFIX>_INIT
+// (CMake's own modules call it; FindCUDA does).
+void b_initialize_per_config(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 2, "cmake_initialize_per_config_variable");
+  for (const char* config : {"", "_DEBUG", "_RELEASE", "_MINSIZEREL", "_RELWITHDEBINFO"}) {
+    const std::string name = a[0] + config;
+    if (!I.cache.count(name)) I.set_var(t, name, I.var(t, name + "_INIT").value_or(""));
+  }
+}
+
 void b_separate_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "separate_arguments");
   if (a.size() == 1) {
@@ -3383,6 +3772,10 @@ void b_separate_arguments(Impl& I, Task& t, const Cmd&, Args& a) {
       std::replace(s.begin(), s.end(), ' ', ';');
       I.set_var(t, a[0], s);
     }
+    return;
+  }
+  if (a.size() == 2 && (a[1] == "UNIX_COMMAND" || a[1] == "WINDOWS_COMMAND" || a[1] == "NATIVE_COMMAND")) {
+    I.set_var(t, a[0], "");  // the arguments to separate were empty
     return;
   }
   need(a, 3, "separate_arguments");
@@ -3480,6 +3873,9 @@ void register_builtins(Impl& I) {
   b["string"] = b_string;
   b["list"] = b_list;
   b["cmake_parse_arguments"] = b_cmake_parse_arguments;
+  b["source_group"] = b_source_group;
+  b["target_precompile_headers"] = b_target_precompile_headers;
+  b["cmake_host_system_information"] = b_cmake_host_system_information;
   b["include"] = b_include;
   b["try_compile"] = b_try_compile;
   b["export"] = b_export;
@@ -3532,9 +3928,11 @@ void register_builtins(Impl& I) {
   b["find_program"] = b_find_program;
   b["find_library"] = b_find_library;
   b["find_path"] = b_find_path;
+  b["find_file"] = b_find_file;
   b["find_package"] = b_find_package;
   b["_nfcast_find_package_check"] = b_find_package_check;
   b["separate_arguments"] = b_separate_arguments;
+  b["cmake_initialize_per_config_variable"] = b_initialize_per_config;
   b["site_name"] = b_site_name;
   register_process_builtins(I);
 }

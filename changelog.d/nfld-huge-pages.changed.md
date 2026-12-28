@@ -1,0 +1,1 @@
+- nfld: `scripts/nfld-bin/ld` runs the native linker with transparent huge pages for its memory, about 7% faster on a 134 MB link.

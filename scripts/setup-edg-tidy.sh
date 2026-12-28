@@ -30,7 +30,7 @@ link_all() {
 }
 
 link_all "$SRC" "$TREE" src cmake
-link_all "$SRC/src" "$TREE/src" CMakeLists.txt preproc.c cp_gen_be.c folding.c
+link_all "$SRC/src" "$TREE/src" CMakeLists.txt preproc.c cp_gen_be.c folding.c interpret.c scope_stk.c
 link_all "$SRC/cmake" "$TREE/cmake" macro-conf
 link_all "$SRC/cmake/macro-conf" "$TREE/cmake/macro-conf" nfcxx-tidy
 
@@ -51,6 +51,50 @@ lines = open(sys.argv[1]).read().split('\n')
 anchor = next(i for i, l in enumerate(lines) if 'Conditionally open the "edg" namespace' in l)
 lines.insert(anchor, 'namespace edg { extern char *mangled_typeinfo_string(a_type *type); }  /* nfcxx: setup-edg-tidy.sh */')
 open(sys.argv[2], 'w').write('\n'.join(lines))
+PY
+
+# 4. Fix an EDG interpreter crash: when the constexpr stack grows by a new
+#    block, alloc_constexpr_stack_block() also empties the list of pending
+#    destructions (and of large blocks), and process_ctor_work() then walks off
+#    the end of it.  Seen with a static std::unordered_set<std::string> of about
+#    a hundred elements in C++20.
+python3 - "$SRC/src/interpret.c" "$TREE/src/interpret.c" <<'PY'
+import sys
+text = open(sys.argv[1], encoding='latin-1', newline='').read()
+call = """    /* The current block is the last block: Allocate a new one. */
+    alloc_constexpr_stack_block(sss);
+"""
+kept = """    /* The current block is the last block: Allocate a new one. */
+    a_byte *large_blocks = sss->large_blocks;  /* nfcxx: setup-edg-tidy.sh */
+    a_constexpr_destruction *destructions = sss->destructions;
+    alloc_constexpr_stack_block(sss);
+    sss->large_blocks = large_blocks;
+    sss->destructions = destructions;
+"""
+if text.count(call) != 1:
+    sys.exit('setup-edg-tidy.sh: interpret.c no longer matches the stack block patch')
+open(sys.argv[2], 'w', encoding='latin-1', newline='').write(text.replace(call, kept))
+PY
+
+# 5. Fix an EDG front-end loop (as scripts/setup-pathb.sh does).  A generic
+#    lambda under a block-scope `using namespace` is instantiated with the
+#    block's scopes entered again, and a using-directive entry then stays at a
+#    scope off the lookup chain: names are not found, and the list of such
+#    entries becomes cyclic, so a later lookup never ends.
+python3 - "$SRC/src/scope_stk.c" "$TREE/src/scope_stk.c" <<'PY'
+import sys
+text = open(sys.argv[1], encoding='latin-1', newline='').read()
+old = """      if (set_value) {
+        new_depth = audp->scope_depth_at_which_using_directive_applies;
+"""
+new = """      if (set_value) {
+        new_depth = determine_scope_at_which_using_directive_applies(  /* nfcxx: setup-edg-tidy.sh */
+                                                          nssp->symbol, ssep);
+        audp->scope_depth_at_which_using_directive_applies = new_depth;
+"""
+if text.count(old) != 1:
+    sys.exit('setup-edg-tidy.sh: scope_stk.c no longer matches the using-directive patch')
+open(sys.argv[2], 'w', encoding='latin-1', newline='').write(text.replace(old, new))
 PY
 
 cp "$ROOT/tools/edg_utf8_column.h" "$TREE/src/"
@@ -83,6 +127,8 @@ import <linux-gcc-release/cpfe-cp>
 MAINTAIN_CLASS_MEMBER_LIST=1
 DO_IL_LOWERING=0
 IA64_ABI=1
+RECORD_MACRO_INVOCATIONS=1
+FULLY_RESOLVED_MACRO_POSITIONS=1
 EOF
 cat > "$TREE/cmake/macro-conf/nfcxx-tidy/cpfe-cp.cmakedef" <<'EOF'
 import <linux-gcc-release/cpfe-cp>

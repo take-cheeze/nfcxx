@@ -141,6 +141,12 @@ module Bc2cppBackend
     # mrbgem layers (docs/notes/mrbbc-pathb.md): BC2CPP_MRBBC_GEMS=gem,gem the build's gems (set, even empty: only those and
     # their dependencies), BC2CPP_MRBBC_WITHOUT_GEMS=gem,gem the gems taken out (the lowerer's --gems and --without-gem)
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
+    # BC2CPP_MRBBC_MODULE_NATIVES=FILE: module functions that C does (the lowerer's --module-natives)
+    table = ENV['BC2CPP_MRBBC_MODULE_NATIVES'].to_s
+    unless table.empty?
+      lower_args << "--module-natives=#{table}"
+      File.foreach(table) { |line| lower_args << "--native-method=#{line.split[1]}" unless line.start_with?('#') || line.strip.empty? }
+    end
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
