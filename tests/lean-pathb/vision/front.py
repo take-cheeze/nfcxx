@@ -245,6 +245,10 @@ PAIRS += [("gray", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premulti
 PAIRS += [("yuv444p", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premultiply", "unpremultiply")]
 BRANCHES += [("yuv420p", "split=4[a][b][c][d];[b]vflip[e];[c]lut=val/2[f];[d]negate[g];[a][e][f][g]" + c) for c in ("threshold", "xstack=inputs=4:grid=2x2")]
 BRANCHES += [(f"yuv{n}p", f"split[a][b];[b]crop=24:20,negate[c];[a][c]overlay={c}:format=yuv{n}") for n in (420, 422, 444) for c in ("5:7", "x=W-w-3:y=(H-h)/2", "-10:-3", "W-9:H-7", "500:0")]
+# overlay with alpha: the alpha is the luma, turned over, and the main image a corner of the frame
+BRANCHES += [(f, f"split=3[a][b][c];[a]crop={size}:exact=1[u];[b]format={'gbrap' if f == 'gbrp' else 'yuva' + f[3:]}[v];[c]vflip,extractplanes={'g' if f == 'gbrp' else 'y'}[m];"
+              f"[v][m]alphamerge[o];[u][o]overlay={at}:format={'gbrp' if f == 'gbrp' else f[:6]}{pm}")
+             for f in ("yuv420p", "yuv422p", "yuv444p", "gbrp") for size in ("iw:ih", "27:21") for at in ("5:7", "-11:-6", "500:0") for pm in ("", ":alpha=premultiplied")]
 BRANCHES += [("yuv420p", c) for c in (
     "extractplanes=y", "extractplanes=u+v[a][b];[a][b]hstack", "extractplanes=y+u+v[y][u][v];[v]negate[w];[y][u][w]mergeplanes=0x001020:yuv420p", "split[a][b];[b]swapuv[c];[a][c]mergeplanes=0x000112:yuv420p",
     "split[a][b];[b]scale=iw/2:ih/2,hflip[c];[a][c]overlay=W-w:H-h", "split[a],hflip[b];[b][a]vstack", "format=gbrp,extractplanes=r+g+b[r][g][b];[r][g][b]mergeplanes=0x102000:format=gbrp,format=yuv444p",

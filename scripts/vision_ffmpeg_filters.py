@@ -1117,21 +1117,34 @@ def _xstack(fs, o):
 
 
 def _overlay(fs, o):
-    """Of frames without alpha, which ffmpeg gives one that is opaque."""
-    _alike(fs, False)
+    """An overlay with alpha is blended as vf_overlay.c blends it on a main image without (its x86 rows give the same);
+    of one without alpha, which ffmpeg gives one that is opaque, the pixels replace the main image's."""
     f, g = fs
     wants = {"yuv420": "yuv420p", "yuv422": "yuv422p", "yuv444": "yuv444p", "gbrp": "gbrp"}
-    if o.get("format", "yuv420") not in wants or wants[o.get("format", "yuv420")] != f.fmt:
-        raise ValueError(f"format={o.get('format', 'yuv420')} would convert {f.fmt}")
-    if o.get("alpha", "straight") not in ("straight", "0"):
-        raise ValueError("alpha=premultiplied")
+    want = o.get("format", "yuv420")
+    if want not in wants or wants[want] != f.fmt:
+        raise ValueError(f"format={want} would convert {f.fmt}")
+    alpha = {"gbrp": "gbrap"}.get(f.fmt, "yuva" + f.fmt[3:])
+    if g.fmt not in (f.fmt, alpha):
+        raise ValueError(f"the inputs are {f.fmt} and {g.fmt}")
+    premultiplied = {"straight": False, "0": False, "premultiplied": True, "1": True}.get(o.get("alpha", "straight"))
+    if premultiplied is None:
+        raise ValueError(f"alpha={o['alpha']}")
     sw, sh = f.sub[-1]
     env = {"main_w": f.w, "W": f.w, "main_h": f.h, "H": f.h, "overlay_w": g.w, "w": g.w, "overlay_h": g.h, "h": g.h, "hsub": 1 << sw, "vsub": 1 << sh, "x": math.nan, "y": math.nan}
     for k in "xyx":
         env[k] = evaluate("overlay", o.get(k, "0"), env, ("n", "t", "pos"))
     x, y = whole(env["x"], "x") >> sw << sw, whole(env["y"], "y") >> sh << sh
+    for h in fs:
+        h.flush()
     for p, (a, b) in enumerate(f.sub):
-        _both(fs, "overlay", p, x=x >> a, y=y >> b)
+        if g.fmt == f.fmt:
+            _both(fs, "overlay", p, x=x >> a, y=y >> b)
+        else:
+            out = f._name()
+            f._node("alphaover", [f.names[p], g.names[p], g.names[3]], [out], x=x >> a, y=y >> b, sub=[b, a],
+                    premultiplied=int(premultiplied), chroma=int(p > 0 and f.fmt != "gbrp"))
+            f.names[p] = out
     return f
 
 
@@ -1447,7 +1460,7 @@ FILTERS = {
     "split": ((*ALL, *ALPHA, "bgr0"), ["outputs"], one(_split)),
     "hstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _hstack), "vstack": ((*ALL, *ALPHA), ["inputs", "shortest"], _vstack),
     "xstack": (ALL, ["inputs", "layout", "grid", "shortest", "fill"], _xstack),
-    "overlay": (ALL, ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
+    "overlay": ((*ALL, *YUVA, "gbrap"), ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha"], _overlay),
     "blend": (PLANAR, [*(f"c{i}_mode" for i in range(4)), "all_mode", *(f"c{i}_expr" for i in range(4)), "all_expr", *(f"c{i}_opacity" for i in range(4)), "all_opacity",
                        "eof_action", "shortest", "repeatlast"], _blend),
     "lut2": (PLANAR, ["c0", "c1", "c2", "c3", "d", "eof_action", "shortest", "repeatlast"], _lut2),
