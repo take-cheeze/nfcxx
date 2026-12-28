@@ -141,7 +141,7 @@ class vk_rt {
     // a grid with more groups in a dimension than the device takes is submitted in slices, each starting at its first group
     uint32_t lim[3];
     for (int d = 0; d < 3; d++) lim[d] = limits_.maxComputeWorkGroupCount[d];
-    uint64_t stride = (uint64_t(lmem) + 1024 + 15) & ~uint64_t(15);
+    uint64_t stride = (uint64_t(lmem) + 1024 + wgs_bytes_ + 15) & ~uint64_t(15);
     // the stacks and the work-group memory of the grid: one slab when they fit the heap's largest free block, otherwise
     // several launches. A slab is a run of groups along the outermost dimension with more than one group (sd), with
     // every group below sd and one group of each dimension above it: consecutive groups in the linear group index (x
@@ -284,6 +284,8 @@ class vk_rt {
         kernels_[key] = kernel_info{s.substr(0, a), (uint32_t)std::strtoul(s.c_str() + b + 1, nullptr, 10)};
       } else if (s.size() > 2 && s[0] == 'T' && s[1] == '\t') {
         stack_bytes_ = (uint32_t)std::strtoul(s.c_str() + 2, nullptr, 10);
+      } else if (s.size() > 2 && s[0] == 'L' && s[1] == '\t') {
+        wgs_bytes_ = (uint32_t)std::strtoul(s.c_str() + 2, nullptr, 10);   // the work-group statics of a group
       } else if (s.size() > 2 && s[0] == 'S' && s[1] == '\t') {
         size_t a = s.find('\t', 2);
         static_size_ = std::strtoull(s.c_str() + 2, nullptr, 10);
@@ -434,8 +436,8 @@ class vk_rt {
     }
     if (total > limits_.maxComputeWorkGroupInvocations)
       fail("a work-group of " + std::to_string(total) + " work-items; the device allows " + std::to_string(limits_.maxComputeWorkGroupInvocations) + " (device::get_info<max_work_group_size>)");
-    if (lmem + 1024 > limits_.maxComputeSharedMemorySize && lmem > 0)
-      fail(std::to_string(lmem) + " bytes of local memory; the device allows " + std::to_string(limits_.maxComputeSharedMemorySize));
+    if (uint64_t(lmem) + 1024 + wgs_bytes_ > limits_.maxComputeSharedMemorySize && (lmem > 0 || wgs_bytes_ > 0))
+      fail(std::to_string(uint64_t(lmem) + wgs_bytes_) + " bytes of local memory and work-group statics; the device allows " + std::to_string(limits_.maxComputeSharedMemorySize));
   }
 
   uint64_t closure_addr() const { return dev_base_ + 256; }
@@ -530,6 +532,7 @@ class vk_rt {
   std::map<std::string, kernel_info> kernels_;
   std::map<std::string, VkPipeline> pipes_;
   uint32_t stack_bytes_ = 0;
+  uint32_t wgs_bytes_ = 0;   // per work-group, manifest line L
   uint64_t static_size_ = 0, statics_ = 0;
   std::string static_hex_;
   std::vector<std::pair<uint64_t, uint64_t>> relocs_;

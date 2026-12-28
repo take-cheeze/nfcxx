@@ -577,7 +577,7 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/, "-w" then opts << x
-  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", /\A--pack_alignment=/
+  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", "--cppamp", /\A--pack_alignment=/
     opts << x   # nfcxx -fno-rtti, -fno-exceptions, -fshort-enums, ... (scripts/pathb-options.rb), for pathb-dump
   when "--overflow=trap" then dump_opts << x   # nfcxx -ftrapv
   when /\A--stack-protector=(strong|all)\z/ then guard = Regexp.last_match(1)

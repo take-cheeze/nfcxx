@@ -1,8 +1,7 @@
 // sycl::ext::oneapi::experimental::work_group_static (sycl_ext_oneapi_work_group_static): work-group local storage declared
-// in a kernel. The shim declares the type so that ggml-sycl's sources compile; it does NOT yet give the storage work-group
-// scope. The object below is ordinary storage of each work-item, so a kernel that shares it through the address of the
-// object (as ggml's fattn-vec.hpp does, (float *) &lsm) sees per-item copies. The device emitter has no lowering that places
-// a kernel-scope object in local memory; a kernel that depends on sharing through work_group_static gives wrong values.
+// in a kernel. The class here only gives the type: the SPIR-V emitters (wgs_layout) see a local object of this type and put
+// it in the work-group's Workgroup memory, on Vulkan and OpenCL. On the host it is an ordinary object of the running
+// work-item, so kernels that share through it do not work there.
 #ifndef NFCXX_SYCL_EXT_ONEAPI_WORK_GROUP_STATIC_HPP
 #define NFCXX_SYCL_EXT_ONEAPI_WORK_GROUP_STATIC_HPP
 

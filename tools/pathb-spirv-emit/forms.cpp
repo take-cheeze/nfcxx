@@ -73,6 +73,15 @@ void collect_calls(const Node &x, std::vector<std::string> &acc) {
   for (const Node &y : x.items) collect_calls(y, acc);
 }
 
+void collect_global_refs(const Node &x, std::vector<std::string> &acc) {
+  if (x.kind == Node::Sym) {
+    if (x.sig == '@') acc.push_back(x.text);
+    return;
+  }
+  if (x.kind != Node::List) return;
+  for (const Node &y : x.items) collect_global_refs(y, acc);
+}
+
 void collect_fn_refs(const Node &x, std::vector<std::string> &acc) {
   if (x.kind == Node::Sym) {
     if (x.sig == '&') acc.push_back(x.text);
