@@ -14,20 +14,81 @@ module Nfld
     end
   end
 
-  # The CRC of zlib, which .gnu_debuglink holds
-  def self.crc32(data)
-    table = Array.new(256) do |n|
-      8.times { n = n & 1 == 0 ? n >> 1 : 0xedb88320 ^ n >> 1 }
+  CRC_POLY = 0xedb88320
+  CRC_PIECE = 1 << 22 # (a smaller file is not worth other processes)
+
+  # Four tables, so that a step takes four bytes
+  def self.crc_tables
+    first = Array.new(256) do |n|
+      8.times { n = n & 1 == 0 ? n >> 1 : CRC_POLY ^ n >> 1 }
       n
     end
+    tables = [first]
+    3.times { tables << tables.last.map { |c| first[c & 255] ^ c >> 8 } }
+    tables
+  end
+
+  def self.crc_of(tables, data, from, size)
+    t0, t1, t2, t3 = tables
     crc = 0xffffffff
-    i = 0
-    size = data.bytesize
-    while i < size
-      crc = table[(crc ^ data.getbyte(i)) & 255] ^ crc >> 8
-      i += 1
+    at = from
+    words_end = from + (size & ~3)
+    while at < words_end
+      n = words_end - at < 65536 ? words_end - at : 65536
+      words = data.byteslice(at, n).unpack("V*")
+      i = 0
+      count = words.size
+      while i < count
+        c = crc ^ words[i]
+        crc = t3[c & 255] ^ t2[c >> 8 & 255] ^ t1[c >> 16 & 255] ^ t0[c >> 24]
+        i += 1
+      end
+      at += n
+    end
+    stop = from + size
+    while at < stop
+      crc = t0[(crc ^ data.getbyte(at)) & 255] ^ crc >> 8
+      at += 1
     end
     crc ^ 0xffffffff
+  end
+
+  # a times b modulo the CRC's polynomial (zlib's multmodp: the top bit is x^0)
+  def self.crc_times(a, b)
+    m = 0x80000000
+    p = 0
+    while m != 0
+      p ^= b if a & m != 0
+      m >>= 1
+      b = b & 1 == 0 ? b >> 1 : CRC_POLY ^ b >> 1
+    end
+    p
+  end
+
+  # The CRC of two pieces from theirs and the second's length: the first one's times x^(8 * size), and the second's
+  def self.crc_join(first, second, size)
+    power = 0x80000000 # x^0
+    step = 0x00800000  # x^8
+    while size > 0
+      power = crc_times(step, power) if size & 1 == 1
+      step = crc_times(step, step)
+      size >>= 1
+    end
+    crc_times(power, first) ^ second
+  end
+
+  # The CRC of zlib, which .gnu_debuglink holds: a large file's in pieces, by several processes
+  def self.crc32(data, jobs)
+    tables = crc_tables
+    count = data.bytesize / CRC_PIECE
+    count = jobs if count > jobs
+    return crc_of(tables, data, 0, data.bytesize) if count < 2
+    size = data.bytesize / count
+    pieces = Array.new(count) { |i| [i * size, i == count - 1 ? data.bytesize - i * size : size] }
+    crcs = ParallelMap.map(pieces, count) { |from, n| crc_of(tables, data, from, n) }
+    crc = crcs[0]
+    (1...count).each { |i| crc = crc_join(crc, crcs[i], pieces[i][1]) }
+    crc
   end
 
   # A section header's ten numbers: name, type, flags, address, offset, size, link, info, alignment, entry size
@@ -60,7 +121,7 @@ module Nfld
     sections = Array.new(shnum) { |i| file.byteslice(shoff + 64 * i, 64).unpack(SHDR) }
     debug = debug_part(file, sections, shstrndx)
     File.binwrite(path, debug)
-    File.binwrite(o.out, program_part(file, sections, shstrndx, File.basename(path), crc32(debug)))
+    File.binwrite(o.out, program_part(file, sections, shstrndx, File.basename(path), crc32(debug, o.jobs || Nfld.processors)))
   end
 
   def self.debug_part(file, sections, shstrndx)
