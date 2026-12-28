@@ -363,7 +363,8 @@ signed shift is a shift, an exclusive or and a subtraction. With `-Yq` (AVX-512 
 **Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
 loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
 elements that may be smaller still: 8 or 16 pixels in a vector in place of 4 or 8. A 3x3 dilation has lanes of bytes, a box blur of 16 bits. Two forms need the high half
-of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on, and a division by a constant, whose 16-bit inverse is tried
+of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on (and `x * y` of two values of 16 bits with the same sign, with
+no `r` below the high half: `tests/vectorize/mulh.c`), and a division by a constant, whose 16-bit inverse is tried
 for all of the dividend's values when it is chosen. SSE2 has the smaller and larger only of unsigned bytes and signed shorts; for the other two a comparison and masks do.
 
 **Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a

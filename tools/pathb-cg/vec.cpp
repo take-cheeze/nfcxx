@@ -120,10 +120,12 @@ struct Vectorizer {
   };
   std::vector<Off> offs;
   // With lanes of 2 bytes: ((x * c + round) >> 16) >> sh, less x with LESS, of an x that has 16 bits (UNS: without a sign).
+  // With Y, in place of c: another value of 16 bits with the same sign.
   struct High {
     Ref x;
     int c, round, sh;
     bool uns, half, less;  // half: 0x8000 is added as well
+    Ref y = 0;
   };
   std::vector<High> highs;
   struct Rng {             // the signed numbers that a w value can be
@@ -557,7 +559,24 @@ struct Vectorizer {
     int64_t r = 0;
     if (k < 16 || !p) return false;
     if (p->op == Add && f.isnum(p->b)) r = (int32_t)f.num(p->b), p = p->a > 0 && in[p->a] ? def(p->a) : nullptr;
-    if (!p || p->op != Mul || p->cls != W || !f.isnum(p->b) || p->a <= 0 || info[p->a].k != Lane) return false;
+    if (!p || p->op != Mul || p->cls != W) return false;
+    if (!f.isnum(p->b)) {
+      // x * y of two values of 16 bits, one of them of each lane: the same pmulh, with no rounding but of whole high halves
+      const Ref x = p->a, y = p->b;
+      if (x <= 0 || y <= 0 || (info[x].k != Lane && info[y].k != Lane)) return false;
+      for (Ref v : {x, y})
+        if (info[v].k != Lane && info[v].k != Out) return false;
+      const Rng a = range(x), b = range(y);
+      const bool uns = within(a, 2, false) && within(b, 2, false);
+      if (!uns && !(within(a, 2, true) && within(b, 2, true))) return false;
+      const int64_t ends[] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
+      const int64_t lo = *std::min_element(ends, ends + 4), hi = *std::max_element(ends, ends + 4);
+      if (lo < INT32_MIN || hi > INT32_MAX || lo + r < INT32_MIN || hi + r > INT32_MAX || (i.op == Shr && lo + r < 0) || (r & 0xffff) != 0) return false;
+      t.high = (int)highs.size();
+      highs.push_back({x, 0, (int)(r >> 16), k - 16, uns, false, false, y});
+      return true;
+    }
+    if (p->a <= 0 || info[p->a].k != Lane) return false;
     const int64_t c = (int32_t)f.num(p->b);
     const Rng x = range(p->a);
     const bool uns = within(x, 2, false) && c >= 0 && c < 65536;
@@ -1465,7 +1484,7 @@ struct Vectorizer {
     if (info[i.to].k == Lin || t.skip) return;   // (made where it is used)
     if (t.high >= 0) {
       const High h = highs[(size_t)t.high];
-      Ref x = value(h.x, W), c = fixed(2, (uint64_t)h.c), v = vec(VMulh, W, x, c, h.uns);
+      Ref x = value(h.x, W), c = h.y ? value(h.y, W) : fixed(2, (uint64_t)h.c), v = vec(VMulh, W, x, c, h.uns);
       if (h.half) v = vec(VAdd, W, v, vec(VShr, W, vec(VMul, W, x, c), 0, 15));
       if (h.round) v = vec(VAdd, W, v, fixed(2, (uint64_t)(int64_t)h.round));
       if (h.sh) v = vec(h.half || h.round || !h.uns ? VSar : VShr, W, v, 0, h.sh);

@@ -175,6 +175,13 @@ loop behind does not get forwarded, and that was slower than the scalar reads (d
 32 bytes and storing them at once takes `deband` from 7.33 to 6.38 ms and `rotate` from 8.62 to 7.91 on one thread of a
 Sapphire Rapids Xeon. Where gathers are microcode (Intel before it, with the Downfall mitigation) they may well lose.
 
+The loops that resample a row (`scale`, `smartblur`) bring the pixels from a window of the row with a permutation of bytes and
+multiply them with `vpmaddwd`, which the vectorizer makes neither of. With `-mavx2` (or AVX-512 VBMI) `nfcc` gets them as asm over
+the same tables of windows as gcc's intrinsics (`IMAGE_FIR_ASM`; `-DNFCXX_NO_FIR_ASM` turns them off), and its rows down the
+columns are `pmulhw` since the vectorizer takes a product of two 16-bit values. 1080p, one thread, `-march=native` on a busy
+4-core Xeon with AVX-512, `nfcc` before and after, then gcc: yuv420p lanczos to 4K 43, 4.6, 3.6 ms; yuv420p to 720p 13, 1.5,
+0.8; gray `smartblur` 7.5, 0.72, 0.55; gray lanczos to 720p 21, 1.1, 0.8. Without AVX2 the rows stay scalar.
+
 `varblur` makes its integral image with ONNX's `CumSum`, along the rows and then down the columns. In the C each is a
 pass of its own over a whole plane; the one down the columns adds to the row above, and divides the columns among the
 threads, not the rows. At 1080p gray on one thread a frame takes 11 to 14 ms with gcc and 13 to 16 ms with `nfcc`

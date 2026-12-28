@@ -86,7 +86,8 @@ def by_code(model, images, threads=None):
     f = vision_host.load(model, threads, BUILDS[how])
     got = f(*images)
     got = list(got) if isinstance(got, tuple) else [got]
-    if "#ifdef __EDG__\n  for (" in f.source:  # the rows that are written another way for nfcc, by the same compiler
+    # the rows that are written another way for nfcc, and the resampling loops in asm (which need AVX2), by the same compiler
+    if "#ifdef __EDG__\n  for (" in f.source or "\n  IMAGE_FIR(" in f.source or "\n  IMAGE_PICK(" in f.source:
         edg = vision_host.load(model, threads, [*(BUILDS.get(how) or vision_host.FLAGS), "-D__EDG__"])(*images)
         for i, e in enumerate(edg if isinstance(edg, tuple) else [edg]):
             if not np.array_equal(e, got[i]):

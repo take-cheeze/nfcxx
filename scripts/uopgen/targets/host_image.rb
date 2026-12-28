@@ -1977,6 +1977,15 @@ module UopGen
       #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_GATHER)
       #define IMAGE_TAKE 1 // the byte reads at computed places are gathers (below)
       #endif
+      // the loops that resample a row are in asm for them: their instructions (permutations of bytes, vpmaddwd) are none that
+      // the vectorizer makes. The value: the bits of a register
+      #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_FIR_ASM)
+      #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+      #define IMAGE_FIR_ASM 512
+      #else
+      #define IMAGE_FIR_ASM 256
+      #endif
+      #endif
       #ifdef __EDG__
       #undef __SSE2__
       #undef __AVX2__
@@ -2140,11 +2149,11 @@ module UopGen
     # Resampling a row. A block is the numbers of one vector of 32 bits; for each two of the sum's pixels a permutation brings them
     # from a window of the row to where one product takes them. A block whose pixels are too far apart for that is done one by one
     FIR = <<~'C'
-      #if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+      #if defined(IMAGE_FIR_ASM) ? IMAGE_FIR_ASM == 512 : defined(__AVX512VBMI__) && defined(__AVX512BW__)
       #define IMAGE_LANES 16
       #define IMAGE_WINDOW 64
       #define IMAGE_REACH 128
-      #elif defined(__AVX2__)
+      #elif defined(IMAGE_FIR_ASM) || defined(__AVX2__)
       #define IMAGE_LANES 4
       #define IMAGE_WINDOW 16
       #define IMAGE_REACH 16
@@ -2205,7 +2214,84 @@ module UopGen
           for (int j = 0; j < (N); j++) v += (int32_t)(K)[j * (W) + x] * s[(X)[j * (W) + x]]; \
           v >>= (SHIFT); v = v < (LO) ? (LO) : v; d[x] = (D)(v > (HI) ? (HI) : v); }
 
-      #if defined(IMAGE_LANES) && IMAGE_LANES == 16
+      #ifdef IMAGE_FIR_ASM
+      // What a run of blocks takes, read by the asm at these offsets. to, at, which, k: of the next block, advanced by it
+      typedef struct {
+        void *to; const int32_t *at; const uint8_t *which; const int16_t *k; const void *from;
+        long blocks, pairs, out; // out: the bytes of a number that is written
+        int32_t bias, shift, lo, hi, keep, unused;
+        long scale; // the bytes of a number that is read: at counts numbers
+        uint8_t low[32]; // 256: where pshufb takes the written bytes of each 32-bit number from
+      } image_run_of;
+      // Blocks in a row that have windows: 16 pixels each (512), or two blocks of 4 pixels, one in each half of a register (256)
+      static void image_fir_asm(image_run_of *r) {
+      #if IMAGE_FIR_ASM == 512
+        __asm__ volatile(
+          "movq 0(%0), %%rdi\n\t" "movq 8(%0), %%rsi\n\t" "movq 16(%0), %%r8\n\t" "movq 24(%0), %%r9\n\t" "movq 32(%0), %%r10\n\t"
+          "movq 40(%0), %%r11\n\t" "movq 48(%0), %%rdx\n\t"
+          "vpbroadcastd 64(%0), %%zmm2\n\t" "vmovd 68(%0), %%xmm3\n\t" "vpbroadcastd 72(%0), %%zmm4\n\t"
+          "vpbroadcastd 76(%0), %%zmm5\n\t" "vpbroadcastd 80(%0), %%zmm6\n\t"
+          "1:\n\t" "vmovdqa64 %%zmm2, %%zmm0\n\t" "xorq %%rcx, %%rcx\n\t"
+          "2:\n\t" "movslq (%%rsi,%%rcx,4), %%rax\n\t" "imulq 88(%0), %%rax\n\t" "vmovdqu64 (%%r10,%%rax), %%zmm7\n\t"
+          "vmovdqa64 (%%r8), %%zmm1\n\t" "vpermb %%zmm7, %%zmm1, %%zmm1\n\t" "vpandd %%zmm6, %%zmm1, %%zmm1\n\t"
+          "vpmaddwd (%%r9), %%zmm1, %%zmm1\n\t" "vpaddd %%zmm1, %%zmm0, %%zmm0\n\t"
+          "addq $64, %%r8\n\t" "addq $64, %%r9\n\t" "incq %%rcx\n\t" "cmpq %%rdx, %%rcx\n\t" "jl 2b\n\t"
+          "vpsrad %%xmm3, %%zmm0, %%zmm0\n\t" "vpmaxsd %%zmm4, %%zmm0, %%zmm0\n\t" "vpminsd %%zmm5, %%zmm0, %%zmm0\n\t"
+          "cmpq $2, 56(%0)\n\t" "je 4f\n\t" "jg 5f\n\t"
+          "vpmovdb %%zmm0, (%%rdi)\n\t" "addq $16, %%rdi\n\t" "jmp 6f\n\t"
+          "4:\n\t" "vpmovdw %%zmm0, (%%rdi)\n\t" "addq $32, %%rdi\n\t" "jmp 6f\n\t"
+          "5:\n\t" "vmovdqu64 %%zmm0, (%%rdi)\n\t" "addq $64, %%rdi\n\t"
+          "6:\n\t" "leaq (%%rsi,%%rdx,4), %%rsi\n\t" "decq %%r11\n\t" "jnz 1b\n\t" "vzeroupper"
+          : : "r"(r) : "memory", "cc", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      #else
+        __asm__ volatile(
+          "movq 0(%0), %%rdi\n\t" "movq 8(%0), %%rsi\n\t" "movq 16(%0), %%r8\n\t" "movq 24(%0), %%r9\n\t" "movq 32(%0), %%r10\n\t"
+          "movq 40(%0), %%r11\n\t" "movq 48(%0), %%rdx\n\t"
+          "vpbroadcastd 64(%0), %%ymm2\n\t" "vmovd 68(%0), %%xmm3\n\t" "vpbroadcastd 72(%0), %%ymm4\n\t"
+          "vpbroadcastd 76(%0), %%ymm5\n\t" "vmovdqu 96(%0), %%ymm6\n\t"
+          "1:\n\t" "vmovdqa %%ymm2, %%ymm0\n\t" "xorq %%rcx, %%rcx\n\t"
+          // the second block's window, permutation and weights are pairs numbers, windows and 16-byte rows further
+          "2:\n\t" "movslq (%%rsi,%%rcx,4), %%rax\n\t" "imulq 88(%0), %%rax\n\t" "vmovdqu (%%r10,%%rax), %%xmm7\n\t"
+          "leaq (%%rsi,%%rdx,4), %%rax\n\t" "movslq (%%rax,%%rcx,4), %%rax\n\t" "imulq 88(%0), %%rax\n\t" "vinserti128 $1, (%%r10,%%rax), %%ymm7, %%ymm7\n\t"
+          "movq %%rdx, %%rax\n\t" "shlq $4, %%rax\n\t"
+          "vmovdqa (%%r8), %%xmm1\n\t" "vinserti128 $1, (%%r8,%%rax), %%ymm1, %%ymm1\n\t" "vpshufb %%ymm1, %%ymm7, %%ymm7\n\t"
+          "vmovdqa (%%r9), %%xmm1\n\t" "vinserti128 $1, (%%r9,%%rax), %%ymm1, %%ymm1\n\t"
+          "vpmaddwd %%ymm1, %%ymm7, %%ymm7\n\t" "vpaddd %%ymm7, %%ymm0, %%ymm0\n\t"
+          "addq $16, %%r8\n\t" "addq $16, %%r9\n\t" "incq %%rcx\n\t" "cmpq %%rdx, %%rcx\n\t" "jl 2b\n\t"
+          "vpsrad %%xmm3, %%ymm0, %%ymm0\n\t" "vpmaxsd %%ymm4, %%ymm0, %%ymm0\n\t" "vpminsd %%ymm5, %%ymm0, %%ymm0\n\t"
+          "cmpq $2, 56(%0)\n\t" "je 4f\n\t" "jg 5f\n\t"
+          "vpshufb %%ymm6, %%ymm0, %%ymm0\n\t" "vextracti128 $1, %%ymm0, %%xmm1\n\t" "vpunpckldq %%xmm1, %%xmm0, %%xmm0\n\t"
+          "vmovq %%xmm0, (%%rdi)\n\t" "addq $8, %%rdi\n\t" "jmp 6f\n\t"
+          "4:\n\t" "vpshufb %%ymm6, %%ymm0, %%ymm0\n\t" "vpermq $8, %%ymm0, %%ymm0\n\t" "vmovdqu %%xmm0, (%%rdi)\n\t"
+          "addq $16, %%rdi\n\t" "jmp 6f\n\t"
+          "5:\n\t" "vmovdqu %%ymm0, (%%rdi)\n\t" "addq $32, %%rdi\n\t"
+          // the pointers are at the second block's rows now: past them
+          "6:\n\t" "movq %%rdx, %%rax\n\t" "shlq $4, %%rax\n\t" "addq %%rax, %%r8\n\t" "addq %%rax, %%r9\n\t"
+          "leaq (%%rsi,%%rdx,8), %%rsi\n\t" "decq %%r11\n\t" "jnz 1b\n\t" "vzeroupper"
+          : : "r"(r) : "memory", "cc", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      #endif
+      }
+      // whether the pixels from x on, step of them, are a run's: all are in the row, and each of their blocks has windows
+      static inline int image_fir_has(const int32_t *at, int q, int x, int w, int step) {
+        return x + step <= w && at[0] >= 0 && (step != 8 || IMAGE_LANES == 16 || at[q] >= 0);
+      }
+      #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { \
+          const int q = f->pairs, step = IMAGE_LANES == 16 ? 16 : 8, parts = step / IMAGE_LANES * q; \
+          image_run_of r = { 0, 0, 0, 0, s, 0, q, sizeof(D), (BIAS), (SHIFT), (LO), (HI), sizeof(S) == 1 ? 0x00ff00ff : -1, 0, sizeof(S), {0} }; \
+          for (int i = 0; i < 32; i++) r.low[i] = sizeof(D) == 1 ? (i % 16 < 4 ? i % 16 * 4 : 0x80) : (i % 16 < 8 ? i % 16 / 2 * 4 + i % 2 : 0x80); \
+          for (int x = 0, p = 0; x < (W);) { \
+            int n = 0; \
+            while (sizeof(S) <= 2 && sizeof(D) <= 4 && image_fir_has(f->at + p + (size_t)n * parts, q, x + n * step, (W), step)) n++; \
+            if (!n) { const int e = x + step < (W) ? x + step : (W); for (; x < e; x++) IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) p += parts; continue; } \
+            r.to = d + x; r.at = f->at + p; r.which = f->which + (size_t)p * IMAGE_WINDOW; r.k = f->k + (size_t)p * (IMAGE_WINDOW / 2); r.blocks = n; \
+            image_fir_asm(&r); \
+            x += n * step; p += n * parts; \
+          } }
+      #elif defined(IMAGE_LANES) && IMAGE_LANES == 16
       #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { \
           const int32_t *at = f->at; const uint8_t *which = f->which; const int16_t *k = f->k; \
           const __mmask64 m = sizeof(S) == 1 ? 0x5555555555555555ull : ~0ull; \
@@ -2243,7 +2329,33 @@ module UopGen
       #define IMAGE_FIR(D, S, W, FROM, N, BIAS, SHIFT, LO, HI, X, K) { (void)f; for (int x = 0; x < (W); x++) IMAGE_ONE(D, W, N, BIAS, SHIFT, LO, HI, X, K) }
       #endif
 
-      #if defined(IMAGE_LANES)
+      #if defined(IMAGE_FIR_ASM)
+      // to[b] = the window at s + at[b], permuted by which[b], for the n blocks. n > 0
+      static void image_pick_asm(void *to, const void *from, const int32_t *at, const uint8_t *which, long n, long scale) {
+        __asm__ volatile(
+          "1:\n\t" "movslq (%2), %%rax\n\t" "imulq %5, %%rax\n\t"
+      #if IMAGE_FIR_ASM == 512
+          "vmovdqu64 (%1,%%rax), %%zmm0\n\t" "vmovdqa64 (%3), %%zmm1\n\t" "vpermt2b 64(%1,%%rax), %%zmm1, %%zmm0\n\t"
+          "vmovdqu64 %%zmm0, (%0)\n\t" "addq $64, %0\n\t" "addq $64, %3\n\t"
+      #else
+          "vmovdqu (%1,%%rax), %%xmm0\n\t" "vpshufb (%3), %%xmm0, %%xmm0\n\t"
+          "vmovdqu %%xmm0, (%0)\n\t" "addq $16, %0\n\t" "addq $16, %3\n\t"
+      #endif
+          "addq $4, %2\n\t" "decq %4\n\t" "jnz 1b\n\t" "vzeroupper"
+          : "+r"(to), "+r"(from), "+r"(at), "+r"(which), "+r"(n) : "r"(scale) : "memory", "cc", "rax", "xmm0", "xmm1",
+            // (vzeroupper clears the upper halves of all 16, which a gcc build with -D__EDG__ may have values in)
+            "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+      }
+      #define IMAGE_PICK(D, W, X) { \
+          const int step = IMAGE_WINDOW / (int)sizeof(D); \
+          for (int x = 0, b = 0; x < (W);) { \
+            int n = 0; \
+            while (x + (n + 1) * step <= (W) && f->at[b + n] >= 0) n++; \
+            if (!n) { const int e = x + step < (W) ? x + step : (W); for (; x < e; x++) d[x] = s[(X)[x]]; b++; continue; } \
+            image_pick_asm(d + x, s, f->at + b, f->which + (size_t)b * IMAGE_WINDOW, n, sizeof d[0]); \
+            x += n * step; b += n; \
+          } }
+      #elif defined(IMAGE_LANES)
       #if IMAGE_LANES == 16
       #define IMAGE_MOVE(D, A, I) _mm512_storeu_si512(D, _mm512_permutex2var_epi8(_mm512_loadu_si512(A), _mm512_load_si512(I), _mm512_loadu_si512((const char *)(A) + 64)))
       #else
