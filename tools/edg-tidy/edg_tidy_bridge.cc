@@ -18,6 +18,8 @@ Compiled into libedgtidy-fe.a with EDG_MAIN=edg_tidy_edg_main, with:
 #include "const_ints.h"
 
 #include "edg_tidy_bridge.h"
+
+bool edg_tidy_threadsafe_statics = true;
 #include "edg_utf8_column.h"
 
 #include <fcntl.h>
@@ -301,39 +303,6 @@ static const char *tidy_name(a_source_correspondence *corr) {
   return corr->name;
 }
 
-static int edit_distance_1(const char *a, const char *b) {
-  if (!a || !b) return 0;
-  size_t la = strlen(a), lb = strlen(b);
-  if (la < 3 || lb < 3) return 0;
-  if (la == lb) {
-    size_t diff = 0;
-    for (size_t i = 0; i < la; i++) {
-      if (a[i] != b[i]) {
-        diff++;
-        if (diff > 1) return 0;
-      }
-    }
-    return diff == 1;
-  }
-  if (la + 1 == lb || lb + 1 == la) {
-    const char *sh = la < lb ? a : b;
-    const char *lg = la < lb ? b : a;
-    size_t i = 0, j = 0, diff = 0;
-    while (sh[i] && lg[j]) {
-      if (sh[i] == lg[j]) {
-        i++;
-        j++;
-      } else {
-        diff++;
-        if (diff > 1) return 0;
-        j++;
-      }
-    }
-    return 1;
-  }
-  return 0;
-}
-
 static a_boolean tidy_base_has_virtual_dtor(a_type_ptr cls) {
   a_class_type_supplement_ptr supp = class_type_supp(cls);
   for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL; bc = bc->next) {
@@ -348,28 +317,6 @@ static a_boolean tidy_base_has_virtual_dtor(a_type_ptr cls) {
     if (tidy_base_has_virtual_dtor(base)) return TRUE;
   }
   return FALSE;
-}
-
-static const char *find_base_virtual_near_miss(a_type_ptr cls, const char *name) {
-  if (!cls || !name || !name[0]) return NULL;
-  a_class_type_supplement_ptr supp = class_type_supp(cls);
-  if (!supp) return NULL;
-  for (a_base_class_ptr bc = supp->base_classes; bc != NULL; bc = bc->next) {
-    a_type_ptr base = skip_typerefs(bc->type);
-    if (!base || (base->kind != tk_class && base->kind != tk_struct)) continue;
-    a_class_type_supplement_ptr bsupp = class_type_supp(base);
-    if (!bsupp) continue;
-    for (an_il_entity_list_entry_ptr e = bsupp->member_declarations; e != NULL; e = e->next) {
-      if (e->entity.kind != iek_routine) continue;
-      a_routine_ptr br = (a_routine_ptr)e->entity.ptr;
-      if (!br || !br->is_virtual || br->special_kind != sfk_none) continue;
-      const char *bname = tidy_name(&br->source_corresp);
-      if (bname && edit_distance_1(name, bname)) return bname;
-    }
-    const char *rec = find_base_virtual_near_miss(base, name);
-    if (rec) return rec;
-  }
-  return NULL;
 }
 
 static a_boolean is_derived_from(a_type_ptr derived, a_type_ptr base) {
@@ -1567,6 +1514,7 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d) {
 #include "ext/tokfix.inc"
 #include "ext/remaining.inc"
 #include "ext/flow.inc"
+#include "ext/audit1.inc"
 
 /* Whether the floating constant is a whole number `dst` holds. */
 static a_boolean tidy_fits_integer(a_constant_ptr c, a_type_ptr src, a_type_ptr dst) {
@@ -1888,32 +1836,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
               (crt_m->variant.routine.extra_info->qualifiers & TQ_CONST) == 0) {
             g_body_mutates_this = TRUE;
           }
-          /* bugprone-string-integer-assignment: std::basic_string::operator=(char) called with int */
-          if (callee->special_kind == sfk_operator &&
-              (callee->variant.opname_kind == onk_assign ||
-               callee->variant.opname_kind == onk_plus_assign) &&
-              ops->next != NULL) {
-            a_type_ptr owner_t = parent_class_of(callee);
-            const char *oname = owner_t ? tidy_name(&owner_t->source_corresp) : NULL;
-            if (oname && strstr(oname, "basic_string") != NULL) {
-              an_expr_node_ptr rhs = ops->next->next ? ops->next->next : ops->next;
-              while (rhs && rhs->kind == enk_operation && rhs->variant.operation.kind != eok_call &&
-                     rhs->variant.operation.operands != NULL) {
-                rhs = rhs->variant.operation.operands;
-              }
-              a_type_ptr rt_rhs = rhs ? skip_typerefs(rhs->type) : NULL;
-              if (rt_rhs && rt_rhs->kind == tk_integer &&
-                  rt_rhs->variant.integer.int_kind != ik_char &&
-                  rt_rhs->variant.integer.int_kind != ik_signed_char &&
-                  rt_rhs->variant.integer.int_kind != ik_unsigned_char &&
-                  !rt_rhs->variant.integer.bool_type) {
-                push_sem_diag(EDG_SEM_STRING_INT_ASSIGN, "bugprone-string-integer-assignment",
-                              (uint32_t)eline, ecol,
-                              "an integer is interpreted as a character code when assigning it to a string; if this is intended, cast the integer to the appropriate character type; if you want a string representation, use the appropriate conversion facility",
-                              NULL);
-              }
-            }
-          }
         }
         /* readability-static-accessed-through-instance: obj.static_fn() */
         if (ops->kind == enk_operation &&
@@ -1925,31 +1847,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                         "static member accessed through instance; use class name instead", NULL);
         }
         const char *cname = tidy_name(&callee->source_corresp);
-        /* bugprone-unused-return-value */
-        if (is_discarded_top) {
-          a_type_ptr rt = skip_typerefs(callee->type);
-          a_type_ptr ret_t = (rt && rt->kind == tk_routine)
-                                 ? skip_typerefs(rt->variant.routine.return_type)
-                                 : NULL;
-          if (ret_t && ret_t->kind != tk_void) {
-            bool must_use = false;
-            /* The library's own [[nodiscard]] is not on clang's list. */
-            a_line_number decl_line = 0;
-            must_use = callee->has_nodiscard_attribute != 0 &&
-                       tidy_in_primary(&callee->source_corresp.decl_position, &decl_line);
-            if (!must_use && cname) {
-              must_use = (strcmp(cname, "malloc") == 0 || strcmp(cname, "calloc") == 0 ||
-                          strcmp(cname, "realloc") == 0 || strcmp(cname, "empty") == 0);
-            }
-            if (must_use) {
-              push_sem_diag(EDG_SEM_UNUSED_RETURN_VALUE, "bugprone-unused-return-value",
-                            (uint32_t)eline, ecol,
-                            "the value returned by this function should not be disregarded; neglecting it may lead to errors",
-                            cname);
-            }
-          }
-        }
-
         /* performance-move-const-arg: std::move(const_or_trivial) */
         if (cname && strcmp(cname, "move") == 0 && ops->next != NULL) {
           a_namespace_ptr ns = (!callee->source_corresp.is_class_member &&
@@ -2203,28 +2100,6 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         }
         if (inner && inner->kind == enk_variable && inner->variant.variable.ptr != NULL) {
           a_variable_ptr lv = inner->variant.variable.ptr;
-          /* bugprone-return-const-ref-from-parameter */
-          if (lv->is_parameter && g_curr_routine != NULL) {
-            a_type_ptr rft = skip_typerefs(g_curr_routine->type);
-            a_type_ptr rret = (rft && rft->kind == tk_routine)
-                                  ? skip_typerefs(rft->variant.routine.return_type)
-                                  : NULL;
-            a_type_ptr lpt = skip_typerefs(lv->type);
-            if (rret && rret->kind == tk_pointer && rret->variant.pointer.is_reference &&
-                (f_get_type_qualifiers(rret->variant.pointer.type, TRUE) & TQ_CONST) != 0 &&
-                lpt && lpt->kind == tk_pointer && lpt->variant.pointer.is_reference &&
-                (f_get_type_qualifiers(lpt->variant.pointer.type, TRUE) & TQ_CONST) != 0) {
-              a_line_number rline = 0;
-              if (tidy_in_primary(&s->position, &rline)) {
-                push_sem_diag(EDG_SEM_RETURN_CONST_REF_PARAM,
-                              "bugprone-return-const-ref-from-parameter",
-                              (uint32_t)rline,
-                              (uint32_t)(s->expr && s->expr->expr_range.start.seq ? s->expr->expr_range.start.column : s->position.column),
-                              "returning a constant reference parameter may cause use-after-free when the parameter is constructed from a temporary",
-                              tidy_name(&lv->source_corresp));
-              }
-            }
-          }
           if (!lv->is_parameter && !lv->is_this_parameter &&
               lv->storage_class != sc_static && lv->type != NULL) {
             a_type_qualifier_set lq = f_get_type_qualifiers(lv->type, /*top_level=*/TRUE);
@@ -3145,30 +3020,13 @@ static void tidy_check_routine(a_routine_ptr rout, a_type_ptr owner) {
   line = declared_line;
   col = (uint32_t)declared->column;
 
-  /* 1. modernize-use-override & bugprone-virtual-near-miss */
+  /* 1. modernize-use-override */
   if (rout->is_virtual && rout->overrides_base_member &&
       !rout->override && !rout->final) {
     push_sem_diag(EDG_SEM_USE_OVERRIDE, "modernize-use-override",
                   (uint32_t)line, col,
                   "annotate this function with 'override' or (rarely) 'final'",
                   rname);
-  } else if (owner != NULL && !rout->is_virtual && rout->special_kind == sfk_none &&
-             rname && rname[0]) {
-    const char *near_base = find_base_virtual_near_miss(owner, rname);
-    a_class_type_supplement_ptr os = class_type_supp(owner);
-    for (an_il_entity_list_entry_ptr e = os ? os->member_declarations : NULL; e != NULL && near_base != NULL; e = e->next) {
-      if (e->entity.kind != iek_routine) continue;
-      const char *on = tidy_name(&((a_routine_ptr)e->entity.ptr)->source_corresp);
-      if (on != NULL && strcmp(on, near_base) == 0) near_base = NULL;
-    }
-    if (near_base != NULL) {
-      char msg[512];
-      snprintf(msg, sizeof(msg),
-               "method '%s' has a similar name to base virtual method '%s'; did you mean to override it?",
-               rname, near_base);
-      push_sem_diag(EDG_SEM_VIRTUAL_NEAR_MISS, "bugprone-virtual-near-miss",
-                    (uint32_t)line, col, msg, rname);
-    }
   }
 
   /* 2. google-explicit-constructor */

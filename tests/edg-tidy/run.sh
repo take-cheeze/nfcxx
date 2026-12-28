@@ -377,7 +377,7 @@ int foo(void) {
   int arr[4];
   bool flag = 1;
   unsigned long v = 123ul;
-  int c = (int)3.14;
+  int c = (int)3.14; c = SQ(c++);
   if (flag == true) {
     goto done;
   }
@@ -483,7 +483,7 @@ void sem_body(double d, long long big) {
   (void)i;
   (void)j;
   important_val();
-  const std::string cs = "hi";
+  const std::string cs = "hi"; cs.empty();
   std::string moved = std::move(cs);
   (void)moved;
   DerivedNear dn;
@@ -715,7 +715,7 @@ class _ReservedName {
 
 void wave3_fn(int a, int b, int c, double d, char *dst, const char *src,
               std::vector<int> &v, std::string &s, void *vp) {
-  pthread_kill(0, SIGKILL);
+  pthread_kill(0, SIGTERM); if (a) MULTI_STMT(a);
   int *ip = static_cast<int *>(static_cast<void *>(vp));
   (void)ip;
   if (a < b < c) {}

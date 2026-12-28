@@ -261,6 +261,13 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
        {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
     for (const std::string &a : *args) edg_tidy_openmp |= a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0;
   }
+  edg_tidy_threadsafe_statics = true;
+  for (const std::vector<std::string> *args :
+       {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
+    for (const std::string &a : *args) {
+      if (a == "-fno-threadsafe-statics") ::edg_tidy_threadsafe_statics = false;
+    }
+  }
   return flags;
 }
 
@@ -531,7 +538,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   }
   any |= filter.is_enabled("readability-identifier-length") ||
          filter.is_enabled("modernize-use-trailing-return-type") ||
-         filter.is_enabled("bugprone-switch-missing-default-case");
+         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+  any |= token_fallback(filter);
   if (!any) return false;
   /* The language level decides which token checks apply. */
   edg_tidy_cxx_year = 0;
@@ -763,6 +771,7 @@ FileResult process_single_file(const std::string &file_path,
     run_semantic = true;
   }
 
+  edg_tidy_semantic_run = run_semantic;
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);

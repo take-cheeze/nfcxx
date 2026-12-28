@@ -673,6 +673,12 @@ struct Scope {
   bool extern_c = false; /* `extern "C"` */
 };
 
+/* A check the semantic pass does better keeps its token form for the runs
+   without one. */
+static bool by_token(const CheckFilter &filter, const char *check) {
+  return !edg_tidy_semantic_run && filter.is_enabled(check);
+}
+
 bool is_reserved_spelling(const std::string &s) {
   if (s.size() < 2 || s.rfind("__builtin_", 0) == 0) return false;
   /* Spelled like names, but keywords. */
@@ -1146,55 +1152,6 @@ void check_duplicate_include(const SourceBuffer &buf,
   }
 }
 
-/* Whether the file uses `name` and no invocation of it has an argument with a
-   side effect, so there is nothing to repeat. */
-bool only_harmless_uses(const std::vector<Tok> &toks, const std::string &name) {
-  bool used = false;
-  for (size_t i = 0; i < toks.size(); ++i) {
-    if (toks[i].text != name) continue;
-    used = true;
-    if (i + 1 >= toks.size() || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
-    const size_t close = find_matching(toks, i + 1);
-    for (size_t k = i + 2; close != std::string::npos && k < close; ++k) {
-      const std::string &t = toks[k].text;
-      if (t == "++" || t == "--" || toks[k].kind == EDG_TOK_ASSIGN) return false;
-    }
-  }
-  return used;
-}
-
-void check_macro_repeated_side_effects(const SourceBuffer &buf,
-                                       const std::vector<MacroDef> &macros,
-                                       const std::vector<Tok> &toks,
-                                       std::vector<Diagnostic> &out) {
-  for (const auto &m : macros) {
-    std::unordered_map<std::string, int> counts;
-    for (size_t i = 0; i < m.body.size(); ++i) {
-      if (m.body[i].kind != EDG_TOK_IDENTIFIER) continue;
-      if (i > 0 && (m.body[i - 1].kind == EDG_TOK_SHARP || m.body[i - 1].kind == EDG_TOK_PASTE))
-        continue;
-      if (i + 1 < m.body.size() && m.body[i + 1].kind == EDG_TOK_PASTE) continue;
-      /* A parameter that names what is called is not evaluated. */
-      if (i + 1 < m.body.size() && m.body[i + 1].kind == EDG_TOK_LPAREN) continue;
-      if (m.params.count(m.body[i].text)) {
-        counts[m.body[i].text]++;
-      }
-    }
-    for (const auto &kv : counts) {
-      if (kv.second >= 2 && !only_harmless_uses(toks, m.name)) {
-        Diagnostic d;
-        d.file = buf.path;
-        d.line = m.line;
-        d.col = 1;
-        d.check = "bugprone-macro-repeated-side-effects";
-        d.message = "side effects in the argument '" + kv.first +
-                    "' of macro '" + m.name + "' are repeated in macro expansion";
-        out.push_back(std::move(d));
-      }
-    }
-  }
-}
-
 void check_macro_usage(const SourceBuffer &buf,
                        const std::vector<RawDefine> &defines,
                        std::vector<Diagnostic> &out) {
@@ -1320,7 +1277,7 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_upper_lit = filter.is_enabled("readability-uppercase-literal-suffix");
   const bool do_mislead = filter.is_enabled("readability-misleading-indentation");
   const bool do_empty_catch = is_cpp && filter.is_enabled("bugprone-empty-catch");
-  const bool do_assign_if = filter.is_enabled("bugprone-assignment-in-if-condition");
+  const bool do_assign_if = by_token(filter, "bugprone-assignment-in-if-condition");
   const bool do_miss_comma = filter.is_enabled("bugprone-suspicious-missing-comma");
   const bool do_using_ns = is_cpp && filter.is_enabled("google-build-using-namespace");
   const bool do_goto = filter.is_enabled("cppcoreguidelines-avoid-goto");
@@ -1576,9 +1533,9 @@ void check_wave2_token_rules(const SourceBuffer &buf,
   const bool do_assert_se = filter.is_enabled("bugprone-assert-side-effect");
   const bool do_memset = filter.is_enabled("bugprone-suspicious-memset-usage");
   const bool do_sizeof = filter.is_enabled("bugprone-sizeof-expression");
-  const bool do_dangling = is_cpp && filter.is_enabled("bugprone-dangling-handle");
-  const bool do_str_ctor = is_cpp && filter.is_enabled("bugprone-string-constructor");
-  const bool do_inc_cond = filter.is_enabled("bugprone-inc-dec-in-conditions");
+  const bool do_dangling = is_cpp && by_token(filter, "bugprone-dangling-handle");
+  const bool do_str_ctor = is_cpp && by_token(filter, "bugprone-string-constructor");
+  const bool do_inc_cond = by_token(filter, "bugprone-inc-dec-in-conditions");
   const bool do_use_auto = is_cpp && filter.is_enabled("modernize-use-auto");
   const std::vector<Scope> auto_scopes = do_use_auto ? token_scopes(toks) : std::vector<Scope>();
   const long long auto_min = option_int("modernize-use-auto", "MinTypeNameLength", 5);
@@ -1915,55 +1872,19 @@ void check_wave3_rules(const SourceBuffer &buf,
                        bool is_cpp,
                        const CheckFilter &filter,
                        std::vector<Diagnostic> &out) {
-  /* 1. bugprone-suspicious-include: `#include "foo.cpp"` / `.c` / `.cc` */
-  if (filter.is_enabled("bugprone-suspicious-include")) {
-    for (const auto &inc : includes) {
-      const std::string &h = inc.header;
-      auto ends = [&](const char *s) {
-        size_t sl = std::strlen(s);
-        return h.size() > sl + 1 && h.compare(h.size() - sl - 1, sl, s) == 0;
-      };
-      if (ends(".c") || ends(".cc") || ends(".cpp") || ends(".cxx") || ends(".c++")) {
-        out.push_back({buf.path, inc.line, inc.col, "bugprone-suspicious-include",
-                       "suspicious #include of file with source extension " + h, {}, false});
-      }
-    }
-  }
 
-  /* 2. bugprone-multiple-statement-macro: `#define M(...) a; b;` not wrapped in `do { ... } while (0)` */
-  if (filter.is_enabled("bugprone-multiple-statement-macro")) {
-    for (const auto &m : macros) {
-      if (m.body.empty()) continue;
-      if (m.body[0].is_id("do") || m.body[0].kind == EDG_TOK_LBRACE) continue;
-      int bd = 0;
-      int top_semis = 0;
-      for (const auto &bt : m.body) {
-        if (bt.kind == EDG_TOK_LBRACE || bt.kind == EDG_TOK_LPAREN) ++bd;
-        else if ((bt.kind == EDG_TOK_RBRACE || bt.kind == EDG_TOK_RPAREN) && bd > 0) --bd;
-        else if (bd == 0 && bt.kind == EDG_TOK_SEMI) ++top_semis;
-      }
-      if (top_semis >= 2 || (top_semis == 1 && m.body.back().kind != EDG_TOK_SEMI)) {
-        out.push_back({buf.path, m.line, 1, "bugprone-multiple-statement-macro",
-                       "multiple statement macro '" + m.name + "' used without do { ... } while (0) wrapper",
-                       {}, false});
-      }
-    }
-  }
-
-  const bool do_bad_sig = filter.is_enabled("bugprone-bad-signal-to-kill-thread");
-  const bool do_cast_void = is_cpp && filter.is_enabled("bugprone-casting-through-void");
+  const bool do_cast_void = is_cpp && by_token(filter, "bugprone-casting-through-void");
   const bool do_chained = filter.is_enabled("bugprone-chained-comparison");
-  const bool do_dyn_stat = is_header_path(buf.path) && filter.is_enabled("bugprone-dynamic-static-initializers");
-  const bool do_inacc_erase = is_cpp && filter.is_enabled("bugprone-inaccurate-erase");
-  const bool do_inc_round = filter.is_enabled("bugprone-incorrect-roundings");
-  const bool do_lambda_fn = is_cpp && filter.is_enabled("bugprone-lambda-function-name");
+  const bool do_dyn_stat = is_header_path(buf.path) && by_token(filter, "bugprone-dynamic-static-initializers");
+  const bool do_inacc_erase = is_cpp && by_token(filter, "bugprone-inaccurate-erase");
+  const bool do_inc_round = by_token(filter, "bugprone-incorrect-roundings");
   const bool do_not_null = filter.is_enabled("bugprone-not-null-terminated-result");
-  const bool do_posix_ret = filter.is_enabled("bugprone-posix-return");
+  const bool do_posix_ret = by_token(filter, "bugprone-posix-return");
   const bool do_reserved = filter.is_enabled("bugprone-reserved-identifier");
-  const bool do_stand_empty = is_cpp && filter.is_enabled("bugprone-standalone-empty");
+  const bool do_stand_empty = is_cpp && by_token(filter, "bugprone-standalone-empty");
   const bool do_susp_strcmp = filter.is_enabled("bugprone-suspicious-string-compare");
   const bool do_term_cont = filter.is_enabled("bugprone-terminating-continue");
-  const bool do_throw_miss = is_cpp && filter.is_enabled("bugprone-throw-keyword-missing");
+  const bool do_throw_miss = is_cpp && by_token(filter, "bugprone-throw-keyword-missing");
   const bool do_avoid_bind = is_cpp && filter.is_enabled("modernize-avoid-bind");
   const bool do_auto_ptr = is_cpp && filter.is_enabled("modernize-replace-auto-ptr");
   const bool do_disallow = is_cpp && filter.is_enabled("modernize-replace-disallow-copy-and-assign-macro");
@@ -1975,9 +1896,6 @@ void check_wave3_rules(const SourceBuffer &buf,
 
   const size_t n = toks.size();
   int brace_depth = 0;
-  int lambda_depth = 0;
-  std::vector<bool> is_lambda_brace;
-  bool next_brace_is_lambda = false;
   std::unordered_set<std::string> reported_reserved;
 
   auto is_rel_op = [](int k) {
@@ -1987,52 +1905,10 @@ void check_wave3_rules(const SourceBuffer &buf,
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
-    /* Detect lambda `[...] (...) {` */
-    if (t.kind == EDG_TOK_LBRACKET &&
-        (i == 0 || toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].kind == EDG_TOK_LPAREN ||
-         toks[i - 1].kind == EDG_TOK_COMMA || toks[i - 1].is_id("return"))) {
-      size_t rb = find_matching(toks, i);
-      if (rb != std::string::npos && rb + 1 < n) {
-        size_t after = rb + 1;
-        if (toks[after].kind == EDG_TOK_LPAREN) {
-          size_t rp = find_matching(toks, after);
-          if (rp != std::string::npos) after = rp + 1;
-        }
-        while (after < n && (toks[after].is_id("mutable") || toks[after].is_id("noexcept") ||
-                             toks[after].is_id("constexpr"))) {
-          ++after;
-        }
-        if (after < n && toks[after].kind == EDG_TOK_LBRACE) {
-          next_brace_is_lambda = true;
-        }
-      }
-    }
     if (t.kind == EDG_TOK_LBRACE) {
       ++brace_depth;
-      is_lambda_brace.push_back(next_brace_is_lambda);
-      if (next_brace_is_lambda) ++lambda_depth;
-      next_brace_is_lambda = false;
     } else if (t.kind == EDG_TOK_RBRACE) {
       if (brace_depth > 0) --brace_depth;
-      if (!is_lambda_brace.empty()) {
-        if (is_lambda_brace.back() && lambda_depth > 0) --lambda_depth;
-        is_lambda_brace.pop_back();
-      }
-    }
-
-    /* 3. bugprone-bad-signal-to-kill-thread: `pthread_kill(t, SIGKILL)` */
-    if (do_bad_sig && t.is_id("pthread_kill") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LPAREN) {
-      size_t rp = find_matching(toks, i + 1);
-      if (rp != std::string::npos) {
-        for (size_t k = i + 2; k < rp; ++k) {
-          if (toks[k].is_id("SIGKILL") || toks[k].is_id("SIGSTOP")) {
-            out.push_back({buf.path, t.line, t.col, "bugprone-bad-signal-to-kill-thread",
-                           "thread should not be terminated by raising the 'SIGKILL' signal",
-                           {}, false});
-            break;
-          }
-        }
-      }
     }
 
     /* 4. bugprone-casting-through-void: `static_cast<T*>(static_cast<void*>(...))` */
@@ -2117,14 +1993,6 @@ void check_wave3_rules(const SourceBuffer &buf,
                        "casting (double + 0.5) to integer leads to incorrect rounding; consider using lround (#include <cmath>) instead",
                        {}, false});
       }
-    }
-
-    /* 9. bugprone-lambda-function-name: `__func__` inside lambda */
-    if (do_lambda_fn && lambda_depth > 0 &&
-        (t.is_id("__func__") || t.is_id("__FUNCTION__") || t.is_id("__PRETTY_FUNCTION__"))) {
-      out.push_back({buf.path, t.line, t.col, "bugprone-lambda-function-name",
-                     "inside a lambda, '" + t.text + "' expands to the name of the function call operator; consider capturing the name of the enclosing function explicitly",
-                     {}, false});
     }
 
     /* 10. bugprone-not-null-terminated-result: `memcpy(dst, src, strlen(src))` */
@@ -2345,26 +2213,23 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_use_noexc = is_cpp && filter.is_enabled("modernize-use-noexcept");
   bool do_scoped_lk = is_cpp && filter.is_enabled("modernize-use-scoped-lock");
   bool do_uncaught = is_cpp && filter.is_enabled("modernize-use-uncaught-exceptions");
-  bool do_make_pair = is_cpp && filter.is_enabled("google-build-explicit-make-pair");
   bool do_build_ns = is_cpp && filter.is_enabled("google-build-namespaces");
   bool do_rt_int = is_cpp && filter.is_enabled("google-runtime-int");
-  bool do_todo = filter.is_enabled("google-readability-todo");
   bool do_uptr_rr = is_cpp && filter.is_enabled("misc-uniqueptr-reset-release");
   bool do_anon_ns = is_cpp && filter.is_enabled("misc-use-anonymous-namespace");
   bool do_fn_size = filter.is_enabled("readability-function-size");
   bool do_red_pp = filter.is_enabled("readability-redundant-preprocessor");
   bool do_contains = is_cpp && filter.is_enabled("readability-container-contains");
   bool do_imp_bool = is_cpp && filter.is_enabled("readability-implicit-bool-conversion");
-  bool do_red_br = filter.is_enabled("bugprone-redundant-branch-condition");
-  bool do_sig_hdl = filter.is_enabled("bugprone-signal-handler");
+  bool do_red_br = by_token(filter, "bugprone-redundant-branch-condition");
+  bool do_sig_hdl = (!is_cpp || !edg_tidy_semantic_run) && filter.is_enabled("bugprone-signal-handler");
   bool do_memcmp = filter.is_enabled("bugprone-suspicious-memory-comparison");
-  bool do_sw_def = filter.is_enabled("bugprone-switch-missing-default-case");
+  bool do_sw_def = filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
   bool do_self_asgn = is_cpp && filter.is_enabled("bugprone-unhandled-self-assignment");
   bool do_do_while = filter.is_enabled("cppcoreguidelines-avoid-do-while");
   bool do_no_asm = filter.is_enabled("hicpp-no-assembler");
   bool do_msc50 = is_cpp && filter.is_enabled("cert-msc50-cpp");
-  bool do_msc51 = is_cpp && filter.is_enabled("cert-msc51-cpp");
-  bool do_env33 = filter.is_enabled("cert-env33-c");
+  bool do_msc51 = is_cpp && by_token(filter, "cert-msc51-cpp");
   bool do_err34 = filter.is_enabled("cert-err34-c");
   bool do_flp30 = filter.is_enabled("cert-flp30-c");
 
@@ -2402,8 +2267,8 @@ void check_wave4_rules(const SourceBuffer &buf,
 
   if (do_macro_enum) check_macro_to_enum(buf, defines, out);
 
-  /* Line-based checks: google-readability-todo and readability-redundant-preprocessor */
-  if (do_todo || do_red_pp) {
+  /* Line-based checks: readability-redundant-preprocessor */
+  if (do_red_pp) {
     std::vector<std::string> ifdef_stack;
     const std::string &src = buf.text;
     size_t pos = 0;
@@ -2412,21 +2277,6 @@ void check_wave4_rules(const SourceBuffer &buf,
       size_t nl = src.find('\n', pos);
       size_t end = (nl == std::string::npos) ? src.size() : nl;
       std::string line = src.substr(pos, end - pos);
-
-      if (do_todo) {
-        size_t sl = line.find("//");
-        if (sl != std::string::npos) {
-          size_t td = line.find("TODO", sl + 2);
-          if (td != std::string::npos) {
-            size_t after = td + 4;
-            if (after >= line.size() || line[after] != '(') {
-              out.push_back({buf.path, lineno, static_cast<uint32_t>(td + 1),
-                             "google-readability-todo",
-                             "missing username/bug in TODO", {}, false});
-            }
-          }
-        }
-      }
 
       if (do_red_pp) {
         size_t p = 0;
@@ -2610,13 +2460,6 @@ void check_wave4_rules(const SourceBuffer &buf,
       out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "modernize-use-uncaught-exceptions",
                      "'std::uncaught_exception' is deprecated, use 'std::uncaught_exceptions' instead",
                      {{t.offset, t.len, "uncaught_exceptions"}}, false});
-    }
-
-    /* 14. google-build-explicit-make-pair: std::make_pair<T1, T2>(...) */
-    if (do_make_pair && t.is_id("make_pair") && i + 1 < n && toks[i + 1].kind == EDG_TOK_LT) {
-      out.push_back({buf.path, t.line, t.col, "google-build-explicit-make-pair",
-                     "for C++11-compatibility, omit template arguments from make_pair OR use pair directly",
-                     {}, false});
     }
 
     /* 15. google-build-namespaces: anonymous namespace in header */
@@ -2942,15 +2785,6 @@ void check_wave4_rules(const SourceBuffer &buf,
                        "random number generator seeded with a constant value will generate a predictable sequence of values",
                        {}, false});
       }
-    }
-
-    /* 35. cert-env33-c: system(...) */
-    if (do_env33 && (t.is_id("system") || t.is_id("popen") || t.is_id("_popen")) && i + 1 < n &&
-        toks[i + 1].kind == EDG_TOK_LPAREN &&
-        (i == 0 || (toks[i - 1].kind != EDG_TOK_DOT && toks[i - 1].kind != EDG_TOK_ARROW &&
-                    toks[i - 1].kind != EDG_TOK_IDENTIFIER))) {
-      out.push_back({buf.path, t.line, t.col, "cert-env33-c",
-                     "calling '" + t.text + "' uses a command processor", {}, false});
     }
 
     /* 36. cert-err34-c: atoi / atol / atoll / atof */
@@ -5309,6 +5143,8 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         const std::string check = std::string("android-cloexec-") + c.check;
         const size_t close = find_matching(toks, i + 1);
         if (close == npos || !filter.is_enabled(check)) break;
+        /* The semantic pass reads the flag arguments where it runs. */
+        if (c.instead == nullptr && edg_tidy_semantic_run) break;
         if (c.instead != nullptr) {
           bool fine = false;
           if (t.text == "fopen") {
@@ -5817,6 +5653,21 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
   }
 }
 
+bool token_fallback(const CheckFilter &filter) {
+  if (edg_tidy_semantic_run) return false;
+  for (const char *check : {"bugprone-casting-through-void", "bugprone-incorrect-roundings", "bugprone-posix-return",
+                            "bugprone-throw-keyword-missing", "bugprone-standalone-empty", "bugprone-inaccurate-erase",
+                            "bugprone-inc-dec-in-conditions", "bugprone-dangling-handle", "bugprone-string-constructor",
+                            "bugprone-dynamic-static-initializers", "bugprone-signal-handler", "bugprone-assignment-in-if-condition",
+                            "bugprone-redundant-branch-condition", "cert-msc51-cpp", "android-cloexec-accept4",
+                            "android-cloexec-epoll-create1", "android-cloexec-inotify-init1",
+                            "android-cloexec-memfd-create", "android-cloexec-open", "android-cloexec-pipe2",
+                            "android-cloexec-socket"}) {
+    if (filter.is_enabled(check)) return true;
+  }
+  return false;
+}
+
 void run_tier1_checks(const SourceBuffer &buf,
                       const EdgRawToken *tokens,
                       size_t count,
@@ -5827,7 +5678,6 @@ void run_tier1_checks(const SourceBuffer &buf,
   bool do_braces = filter.is_enabled("readability-braces-around-statements");
   bool do_semi = filter.is_enabled("bugprone-suspicious-semicolon");
   bool do_macro = filter.is_enabled("bugprone-macro-parentheses");
-  bool do_macro_rep = filter.is_enabled("bugprone-macro-repeated-side-effects");
   bool do_macro_use = is_cpp && filter.is_enabled("cppcoreguidelines-macro-usage");
   bool do_clone = filter.is_enabled("bugprone-branch-clone");
   bool do_nullptr = is_cpp && filter.is_enabled("modernize-use-nullptr");
@@ -5846,7 +5696,8 @@ void run_tier1_checks(const SourceBuffer &buf,
   /* two semantic checks also have a token part, for what EDG does not visit */
   any_tier1 |= filter.is_enabled("readability-identifier-length") ||
                filter.is_enabled("modernize-use-trailing-return-type") ||
-               filter.is_enabled("bugprone-switch-missing-default-case");
+               filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+  any_tier1 |= token_fallback(filter);
   if (!any_tier1) return;
 
   std::vector<Tok> code;
@@ -5857,7 +5708,6 @@ void run_tier1_checks(const SourceBuffer &buf,
   partition_tokens(buf, tokens, count, code, macros, includes, defines);
 
   if (do_macro) check_macro_parentheses(buf, macros, out_diags);
-  if (do_macro_rep) check_macro_repeated_side_effects(buf, macros, code, out_diags);
   if (do_macro_use) check_macro_usage(buf, defines, out_diags);
   if (filter.is_enabled("bugprone-reserved-identifier")) {
     for (const RawDefine &rd : defines) {
