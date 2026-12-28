@@ -510,7 +510,8 @@ assert_contains "readability-convert-member-functions-to-static" "$out_t2x" "[re
 assert_contains "modernize-use-equals-default" "$out_t2x" "[modernize-use-equals-default]"
 assert_contains "cppcoreguidelines-special-member-functions" "$out_t2x" "[cppcoreguidelines-special-member-functions]"
 assert_contains "bugprone-narrowing-conversions" "$out_t2x" "[bugprone-narrowing-conversions]"
-assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
+# [[nodiscard]] is not on the list of clang-tidy 18 or 23.
+assert_not_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
 assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
 assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
 

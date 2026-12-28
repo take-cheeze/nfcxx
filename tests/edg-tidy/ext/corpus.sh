@@ -366,3 +366,134 @@ corpus_expect "corpus C-style cast kinds" 'cppcoreguidelines-pro-type-cstyle-cas
 29:64: warning: do not use C-style cast to convert between unrelated types [cppcoreguidelines-pro-type-cstyle-cast]
 EOF
 )"
+
+echo "=== corpus: discarded values, cert-err33-c ==="
+cat > "$TMP/corpus_dropped.cpp" <<'EOF'
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <memory>
+#include <system_error>
+void h(int);
+std::error_code ec();
+[[nodiscard]] int nd();
+void f(FILE *fp, char *b, std::vector<int> &v, std::unique_ptr<int> &u, int c) {
+  std::fprintf(stderr, "x");
+  fprintf(stderr, "x");
+  snprintf(b, 4, "x");
+  printf("x");
+  std::printf("x");
+  if (c) fclose(fp);
+  if (c) c++; else fclose(fp);
+  while (c--) fflush(fp);
+  for (fflush(fp); c > 0; fflush(fp)) fflush(fp);
+  switch (c) { case 1: fclose(fp); break; default: fclose(fp); }
+  (void)fclose(fp);
+  static_cast<void>(fclose(fp));
+  fclose(fp), c++;
+  std::signal(SIGINT, h);
+  fread(b, 1, 4, stdin);
+  std::strcmp(b, b);
+  strlen(b);
+  memchr(b, 0, 4);
+  malloc(1);
+  v.empty();
+  std::find(v.begin(), v.end(), 1);
+  std::remove(v.begin(), v.end(), 1);
+  std::remove("f");
+  remove("f");
+  u.release();
+  ec();
+  nd();
+  (void)v.empty();
+  (void)nd();
+  std::string s; s.empty();
+  strchr(b, 'a');
+}
+EOF
+corpus_expect "corpus discarded values, cert-err33-c" 'cert-err33-c' "$TMP/corpus_dropped.cpp" "$(cat <<'EOF'
+14:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+15:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+16:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+19:10: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+20:20: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+21:15: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+22:8: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+22:27: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+22:39: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+23:24: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+23:52: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+27:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+28:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+31:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+32:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+36:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+37:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+44:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [cert-err33-c]
+EOF
+)"
+
+echo "=== corpus: discarded values, unused-return-value ==="
+cat > "$TMP/corpus_unused.cpp" <<'EOF'
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <memory>
+#include <system_error>
+void h(int);
+std::error_code ec();
+[[nodiscard]] int nd();
+void f(FILE *fp, char *b, std::vector<int> &v, std::unique_ptr<int> &u, int c) {
+  std::fprintf(stderr, "x");
+  fprintf(stderr, "x");
+  snprintf(b, 4, "x");
+  printf("x");
+  std::printf("x");
+  if (c) fclose(fp);
+  if (c) c++; else fclose(fp);
+  while (c--) fflush(fp);
+  for (fflush(fp); c > 0; fflush(fp)) fflush(fp);
+  switch (c) { case 1: fclose(fp); break; default: fclose(fp); }
+  (void)fclose(fp);
+  static_cast<void>(fclose(fp));
+  fclose(fp), c++;
+  std::signal(SIGINT, h);
+  fread(b, 1, 4, stdin);
+  std::strcmp(b, b);
+  strlen(b);
+  memchr(b, 0, 4);
+  malloc(1);
+  v.empty();
+  std::find(v.begin(), v.end(), 1);
+  std::remove(v.begin(), v.end(), 1);
+  std::remove("f");
+  remove("f");
+  u.release();
+  ec();
+  nd();
+  (void)v.empty();
+  (void)nd();
+  std::string s; s.empty();
+  strchr(b, 'a');
+}
+EOF
+corpus_expect "corpus discarded values, unused-return-value" 'bugprone-unused-return-value' "$TMP/corpus_unused.cpp" "$(cat <<'EOF'
+29:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+31:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+33:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+34:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+35:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+38:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+39:3: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+41:9: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+43:18: warning: the value returned by this function should not be disregarded; neglecting it may lead to errors [bugprone-unused-return-value]
+EOF
+)"

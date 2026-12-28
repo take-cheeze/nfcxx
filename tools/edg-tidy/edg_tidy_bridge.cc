@@ -2029,31 +2029,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
                         "static member accessed through instance; use class name instead", NULL);
         }
         const char *cname = tidy_name(&callee->source_corresp);
-        /* bugprone-unused-return-value */
-        if (is_discarded_top) {
-          a_type_ptr rt = skip_typerefs(callee->type);
-          a_type_ptr ret_t = (rt && rt->kind == tk_routine)
-                                 ? skip_typerefs(rt->variant.routine.return_type)
-                                 : NULL;
-          if (ret_t && ret_t->kind != tk_void) {
-            bool must_use = false;
-            /* The library's own [[nodiscard]] is not on clang's list. */
-            a_line_number decl_line = 0;
-            must_use = callee->has_nodiscard_attribute != 0 &&
-                       tidy_in_primary(&callee->source_corresp.decl_position, &decl_line);
-            if (!must_use && cname) {
-              must_use = (strcmp(cname, "malloc") == 0 || strcmp(cname, "calloc") == 0 ||
-                          strcmp(cname, "realloc") == 0 || strcmp(cname, "empty") == 0);
-            }
-            if (must_use) {
-              push_sem_diag(EDG_SEM_UNUSED_RETURN_VALUE, "bugprone-unused-return-value",
-                            (uint32_t)eline, ecol,
-                            "the value returned by this function should not be disregarded; neglecting it may lead to errors",
-                            cname);
-            }
-          }
-        }
-
         /* performance-move-const-arg: std::move(const_or_trivial) */
         if (cname && strcmp(cname, "move") == 0 && ops->next != NULL) {
           a_namespace_ptr ns = (!callee->source_corresp.is_class_member &&

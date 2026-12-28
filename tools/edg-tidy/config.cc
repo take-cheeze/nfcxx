@@ -234,7 +234,6 @@ static const std::vector<CheckInfo> &builtin_checks() {
       /* Wave 3 exact upstream aliases (+9 -> 37 aliases, 159 total check names) */
       {"cert-dcl51-cpp", 1, false, "bugprone-reserved-identifier"},
       {"cert-dcl37-c", 1, false, "bugprone-reserved-identifier"},
-      {"cert-err33-c", 2, false, "bugprone-unused-return-value"},
       {"cert-pos44-c", 1, false, "bugprone-bad-signal-to-kill-thread"},
       {"cert-oop57-cpp", 1, false, "bugprone-suspicious-memset-usage"},
       {"hicpp-named-parameter", 1, false, "readability-named-parameter"},
