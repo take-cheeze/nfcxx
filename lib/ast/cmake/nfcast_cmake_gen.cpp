@@ -465,7 +465,16 @@ class Ninja {
         std::string v = genex(e, x, "", true);
         if (v.empty() || v == "debug" || v == "optimized" || v == "general") continue;
         Target* y = linked(v);
-        if (y && y->type != "UTILITY" && y->type != "INTERFACE_LIBRARY") {
+        // an object library linked directly: its objects, ahead of the libraries they use
+        if (y && y->type == "OBJECT_LIBRARY" && direct) {
+          std::size_t at = 0;
+          for (const std::string& o : object_files(y))
+            if (seen.insert(o).second) {
+              items.insert(items.begin() + static_cast<std::ptrdiff_t>(at++), o);
+              implicit.push_back(rel(o));
+            }
+        }
+        if (y && y->type != "UTILITY" && y->type != "OBJECT_LIBRARY" && y->type != "INTERFACE_LIBRARY") {
           std::string f = output(y);
           if (f.empty() || !seen.insert(f).second) continue;
           items.push_back(f);
@@ -786,6 +795,7 @@ class Ninja {
     if (const std::string vis = prop_or(tg, (lang + "_VISIBILITY_PRESET").c_str()); !vis.empty()) put("-fvisibility=" + vis);
     if (lang == "CXX" && truthy(prop_or(tg, "VISIBILITY_INLINES_HIDDEN"))) put("-fvisibility-inlines-hidden");
     if (const std::string cf = prop_or(tg, "COMPILE_FLAGS"); !cf.empty()) put(cf);
+    if (truthy(dirvar(tg->dir, "CMAKE_COLOR_DIAGNOSTICS").value_or(""))) put("-fdiagnostics-color=always");
     for (const std::string& x : op) put(shell_word(x));
     if (sprops) {
       auto it = sprops->find("COMPILE_FLAGS");

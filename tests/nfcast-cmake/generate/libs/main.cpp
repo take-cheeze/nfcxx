@@ -3,4 +3,5 @@
 #error the alias target's definitions are missing
 #endif
 // <cstdio> comes from the precompiled header
-int main() { std::printf("value %d\n", shared_value()); }
+extern "C" int extra_value();
+int main() { std::printf("value %d\n", shared_value() + extra_value() - 1); }

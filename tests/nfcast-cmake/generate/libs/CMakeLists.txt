@@ -29,3 +29,7 @@ add_library(iface INTERFACE)
 target_compile_definitions(iface INTERFACE FROM_ALIAS)
 add_library(libs::iface ALIAS iface)
 target_link_libraries(app PRIVATE libs::iface)
+
+# an object library in a link list: its objects are linked, after they are built
+add_library(extra OBJECT extra.cpp)
+target_link_libraries(app PRIVATE extra)

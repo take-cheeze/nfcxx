@@ -2646,6 +2646,11 @@ void b_add_test(Impl& I, Task& t, const Cmd&, Args& a) {
   p["__COMMAND"] = join(cmd);
 }
 
+// An include directory as CMake writes it: a relative one follows the source directory, its "." and ".." kept.
+std::string include_path(const std::string& base, const std::string& p) {
+  return p.empty() || p[0] == '/' ? p : base + "/" + p;
+}
+
 // target_* commands: keyword sections (PRIVATE / PUBLIC / INTERFACE) to the property and its INTERFACE_ twin.
 void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d, const char* what) {
   need(a, 1, what);
@@ -2671,7 +2676,7 @@ void usage(Impl& I, Task& t, Args& a, const char* prop, bool paths, bool strip_d
     std::string v = s;
     if (strip_d && v.compare(0, 2, "-D") == 0) v = v.substr(2);
     if (strip_d && v.empty()) continue;
-    if (paths && v.compare(0, 2, "$<") != 0) v = I.abs_path(cur_source(I, t), v);
+    if (paths && v.compare(0, 2, "$<") != 0) v = std::string(what) == "target_include_directories" ? include_path(cur_source(I, t), v) : I.abs_path(cur_source(I, t), v);
     if (system) {  // the generator writes these with -isystem
       auto mark = [&](const char* p) { tg->props[p] += (tg->props[p].empty() ? "" : ";") + v; };
       if (mode != "INTERFACE") mark("SYSTEM_INCLUDE_DIRECTORIES");
@@ -2762,7 +2767,7 @@ void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
     if (s == "BEFORE") before = true;
     else if (s == "SYSTEM") system = true;
     else if (s == "AFTER") {
-    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : I.abs_path(cur_source(I, t), s));
+    } else v.push_back(s.compare(0, 2, "$<") == 0 ? s : include_path(cur_source(I, t), s));
   }
   dir_append(I, t, "INCLUDE_DIRECTORIES", v, before);
   if (system) {
