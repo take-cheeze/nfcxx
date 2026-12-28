@@ -1,0 +1,1 @@
+- `nfcxx --patch-state=DIR -c` (experimental, x86-64 Linux, unoptimized objects, `-g` line tables kept): after an edit of a function body, only the changed functions are recompiled.
