@@ -393,6 +393,42 @@ def _super2xsai(g, planes, a):
     return out
 
 
+def lagfun_table(decay):
+    """vf_lagfun.c keeps for each pixel the float32 v = max(p, v * decay) and answers it rounded. v is a byte x that was multiplied
+    by decay m times, or so small that it is rounded to 0 and every byte from 1 on takes its place: (m and x -> v rounded;
+    m and x -> the least byte that takes its place in the next frame), for m from 0 to the last whose values are not all of that kind."""
+    d = np.float32(decay)
+    rows = [np.arange(256, dtype=np.float32)]
+    while d != 1 and rows[-1][255] * d > np.float32(.5) and len(rows) <= 4096:
+        rows.append(rows[-1] * d)
+    made = np.array(rows)
+    after = made * d
+    return np.rint(made).astype(np.int32), np.where(after > np.float32(.5), np.ceil(after), 0).astype(np.int32)
+
+
+def _lagfun(g, planes, a):
+    """A plane, then for each of its pixels: the byte that v was made of, and how many frames ago, as a low byte and if need be
+    a high one. Those three are answered again, for the next frame, behind the result."""
+    p, x, *age = planes
+    made, least = lagfun_table(a["decay"])
+    ages = len(made)
+    if len(age) != (ages > 1) + (ages > 256):
+        raise ValueError(f"lagfun: {len(age)} planes of ages for {ages} ages")
+    if ages == 1:  # decay 1: the greatest so far. decay near 0: the pixel itself
+        kept = g.where("Greater", p, g.add(g.table(least[0], x), -1), p, x)
+        return [kept, kept]
+    m = age[0] if len(age) == 1 else g.add(age[0], g.mul(age[1], 256))
+    m = g.clamp(m, 0, ages - 1)
+    threshold = g.add(g.table(least.ravel(), g.add(g.mul(m, 256), x)), -1)
+    x = g.where("Greater", p, threshold, p, x)
+    m = g.where("Greater", p, threshold, 0, g.clamp(g.add(m, 1), 0, ages - 1))
+    out = g.table(made.ravel(), g.add(g.mul(m, 256), x))
+    if len(age) == 1:
+        return [out, x, m]
+    high = g.shr(m, 8)
+    return [out, x, g.clamp(g.sub(m, g.mul(high, 256))), high]
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -408,5 +444,6 @@ WRITTEN = {
     "dotcrawl": (("spatial", "temporal"), _dotcrawl),
     "rainbows": (("temporal", "least"), _rainbows),
     "lowpass": (("first", "complex"), _lowpass),
+    "lagfun": (("decay",), _lagfun),
     "super2xsai": ((), _super2xsai),
 }

@@ -12,6 +12,7 @@ import numpy as np
 import vision_ffmpeg_filters as base
 from vision_ffmpeg_filters import ALL, P4, PLANAR, Results, _alike, _choice, _float, _int, _is, _planes, colour, f32, one, pick
 from vision_ffmpeg_text import Expression, switch
+from vision_filters_time import lagfun_table
 
 _STUDIO = ("yuv420p", "yuv422p", "yuv444p", "yuv440p")  # black is 16 in these, 0 in the others, yuva too
 _FADED = (*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p")
@@ -615,6 +616,37 @@ def _interleave(fs, o):
     return Results(f.fork() for f in fs)
 
 
+def _freezeframes(fs, o):
+    """Frames `first` to `last` are the frame `replace` of the second input, which here is the same video (split)."""
+    first, last, replace = (_int(o, k, 0, 0, 2 ** 31 - 1) for k in ("first", "last", "replace"))
+    if len(fs) != 2:
+        raise ValueError("two inputs")
+    for f in fs:
+        f.flush()
+    a, b = fs
+    if (a.fmt, a.w, a.h, a.names, a.full, a.matrix) != (b.fmt, b.w, b.h, b.names, b.full, b.matrix):
+        raise ValueError("its inputs must be the same video (split), with no filter between")
+    out = a.fork()
+    out.reorder("freeze", first, last, replace)
+    return out
+
+
+def _lagfun(f, o):
+    decay = float(f32(_float(o, "decay", .95, 0, 1)))
+    bits = _int(o, "planes", 15, 0, 15)
+    ages = len(lagfun_table(decay)[0])
+    if ages > 4096:
+        raise ValueError(f"decay={decay:.6g}: more than 4096 ages of a pixel to tell apart")
+    for p in range(len(f.sub)):
+        if bits >> p & 1:
+            states = [f.state(f.size(p)) for _ in range(1 + (ages > 1) + (ages > 256))]
+            f.flush()
+            out = f._name()
+            f._node("lagfun", [f.names[p], *(a for a, _ in states)], [out, *(b for _, b in states)], decay=decay)
+            f.names[p] = out
+    return f
+
+
 def _streamselect(fs, o):
     order = o.get("map", "").split()
     if len(order) != 1:
@@ -661,4 +693,6 @@ FILTERS = {
     "select": (ALL, ["expr/e", "outputs/n"], one(_select)),
     "interleave": (ALL, ["nb_inputs/n"], _interleave),
     "streamselect": (ALL, ["inputs", "map"], _streamselect),
+    "freezeframes": (ALL, ["first", "last", "replace"], _freezeframes),
+    "lagfun": (PLANAR, ["decay", "planes"], one(_lagfun)),
 }

@@ -57,8 +57,11 @@ COMMANDS = [
     "-i sd.mkv -vf select=not(mod(n\\,3)),setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf select=gt(n\\,4),setpts=N/FRAME_RATE/TB -c:v libx264 -an OUT.mp4",
     "-i sd.mkv -vf trim=start_frame=4,setpts=PTS -c:v ffv1 OUT.mkv", "-i sd.mkv -vf trim=start_frame=4,setpts=PTS-STARTPTS,trim=start_frame=2 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf select=lt(n\\,9),setpts=N/FRAME_RATE/TB,fade=in:0:5 -c:v ffv1 OUT.mkv",
+    # from frame to frame
+    "-i hd.mp4 -vf lagfun -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf lagfun=decay=.99:planes=1,hflip -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf tmix,lagfun=.8 -c:v libx264 OUT.mp4",
+    "-i sd.mkv -vf split[a][b];[a][b]freezeframes=first=5:last=15:replace=3 -c:v ffv1 OUT.mkv",
 ]
-REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
+REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv"]
 
 
 def ff(*args):

@@ -55,6 +55,14 @@ CASES = [(f, c) for fs, cs in (
     (("gray", "yuv420p", "gbrp"), ("fps=10", "fps=50", "fps=30000/1001", "fps=7:round=up", "fps=7:round=down", "fps=12.5:round=zero", "fps=40:eof_action=pass", "fps=3", "fps=200", "fps=ntsc",
                                     "fps=10,tmix", "negate,fps=15,hflip")),
     (("yuv420p", "gbrp"), ("fps=30,fade=in:2:8",)),
+    # from frame to frame
+    (("gray", "gbrp", "yuv420p", "yuv422p"), ("lagfun", "lagfun=decay=1", "lagfun=decay=0", "lagfun=.5:planes=5", "lagfun=decay=.99", "lagfun=.001")),
+    (("yuv420p",), ("negate,lagfun,hflip", "tmix,lagfun", "reverse,lagfun=.9", "lagfun,lagfun=.8:planes=1", "lagfun,fade=in:2:5", "trim=start_frame=3,lagfun",
+                    "split[a][b];[a]lagfun[c];[b][c]hstack", "fps=10,lagfun")),
+    (("gray", *P4, "rgb24"), ("split[a][b];[a][b]freezeframes=first=2:last=5:replace=8", "split[a][b];[a][b]freezeframes=first=4:last=9:replace=1",
+                              "split[a][b];[a][b]freezeframes=first=3:last=3:replace=3", "split[a][b];[a][b]freezeframes", "split[a][b];[a][b]freezeframes=first=9:last=30:replace=2",
+                              "split[a][b];[a][b]freezeframes=first=4:last=2:replace=0", "split[a][b];[a][b]freezeframes=first=2:last=4:replace=12",
+                              "split[a][b];[a][b]freezeframes=first=2:last=4:replace=99")),
     # frames taken out, again or in another order, and frames that one of the pattern's is made of
     (("gray", *P4, "rgb24"), (
         "trim=start_frame=3", "trim=end_frame=5", "trim=start_frame=2:end_frame=9", "reverse", "tpad=start=3:start_mode=clone", "tpad=stop=4:stop_mode=clone",
@@ -76,7 +84,8 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
            "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
            "deflicker=mode=gm", "deflicker=mode=median", "deflicker=200", "framestep=2,deflicker", "format=gbrp,deflicker",
-           "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
+           "lagfun,tmix", "lagfun,framestep=2", "lagfun,reverse", "yadif=1,lagfun", "framestep=2,tile=2x2,lagfun", "lagfun=decay=.9999",
+           "split[a][b];[b]hflip[c];[a][c]freezeframes", "setpts=2*PTS", "setpts=N/FRAME_RATE/TB", "setpts=PTS/TB", "select='not(mod(n,2))',setpts=PTS-STARTPTS", "tmix,setpts=PTS-STARTPTS",
            "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
 
 
@@ -161,15 +170,18 @@ def main():
         if not all(front.standard(m) for m in models.values()):
             return "custom operators"
         size, got = len(vision_ffmpeg.window(models[()])["after"]), []
+        kept = vision_ffmpeg.window(models[()])["state"][0]  # planes that go from each frame to the next
+        state = [np.zeros(s, np.uint8) for s in kernels[()].inputs[len(kernels[()].inputs) - kept:]]
         for j, (numbers, count, edges) in enumerate(runs):
             k = tuple(edges)
-            x = [p for t in numbers for p in frames[t]] + list(numbers.counted)
+            x = [p for t in numbers for p in frames[t]] + list(numbers.counted) + state
             y = kernels[k](*x)
             y = list(y) if isinstance(y, tuple) else [y]
             if j < 2 or edges:
                 for m, how in ((models[k], "ONNX Runtime"), (custom[k], "custom operators")):
                     if not front.same(front.by_ort(m, x), y):
                         return f"the code of run {j} against {how}"
+            y, state = y[:len(y) - kept], y[len(y) - kept:]
             got += [p.tobytes() for p in y[:len(y) // size * count]]
         got = b"".join(got)
         if run.returncode or got != run.stdout:

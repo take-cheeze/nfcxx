@@ -209,8 +209,15 @@ class Job:
         kernels = {(): vision_host.load(self.model, 1)}
         kernels |= {(e,): vision_host.load(self.edge((e,)), 1) for e in self.window["edges"]}
         inputs, outputs, making = kernels[()].inputs, kernels[()].outputs, threading.Lock()
+        # what goes from each frame to the next one: the last inputs and outputs. The frames are then filtered one by one
+        kept = self.window["state"][0]
+        state = [[np.zeros(s, np.uint8) for s in inputs[len(inputs) - kept:]], [np.empty(s, np.uint8) for s in inputs[len(inputs) - kept:]]]
+        outputs = outputs[:len(outputs) - kept]
+        if kept:
+            kernels = {k: v.twin(threads) for k, v in kernels.items()}  # the rows of one frame at the same time
+            rows, threads = threads, 1
         size = len(_frame(outputs)[0]) // len(self.window["after"])  # of one result
-        per = (len(inputs) - len(self.window["numbered"])) // len(self.window["frames"])  # planes of one frame
+        per = (len(inputs) - kept - len(self.window["numbered"])) // len(self.window["frames"])  # planes of one frame
         start, spent = time.time(), [0.0] * threads
         dec = subprocess.Popen(self.decode, stdout=subprocess.PIPE, bufsize=0)
         enc = subprocess.Popen(self.encode, stdin=subprocess.PIPE, bufsize=0)
@@ -253,7 +260,7 @@ class Job:
                     ready.put((m, None))
 
         def work(i):
-            own = {k: v.twin() for k, v in kernels.items()}
+            own = dict(kernels) if kept else {k: v.twin() for k, v in kernels.items()}
             while not stop.is_set():
                 g = free.get()  # first: so the frame whose turn it is always has memory for its result
                 n, group = ready.get()
@@ -262,9 +269,10 @@ class Job:
                     numbers, planes, counted, count, edges = group
                     if edges not in own:  # of a video so short that its first frame is its last one
                         with making:
-                            own[edges] = vision_host.load(self.edge(edges), 1)
+                            own[edges] = vision_host.load(self.edge(edges), rows if kept else 1)
                     t = time.time()
-                    own[edges](*(p for f in planes for p in f), *counted, out=g[1])
+                    own[edges](*(p for f in planes for p in f), *counted, *state[0], out=[*g[1], *state[1]] if kept else g[1])
+                    state.reverse()
                     spent[i] += time.time() - t
                     store.done(numbers)
                 with news:

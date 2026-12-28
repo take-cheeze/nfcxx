@@ -64,6 +64,7 @@ PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
 NUMBER = "n"  # the model's input that has the number of a frame
+STATE = "s"  # s0, s1, ...: inputs that have what a run on the frame before made as s0_new, s1_new, ...
 STOCK = ("ffmpeg", False, False, False, False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
@@ -82,6 +83,7 @@ class Frame:
         self.window, self.around, self.several, self.view = Window(), False, False, ()
         self.timed = False  # made by a filter over time
         self.field, self.edge, self.edges, self.square = field, frozenset(edge), set(), True
+        self.states = []  # their sizes; one list for all frames of a graph, like nodes
         self.timing = None  # (ticks of the time base per frame, ticks per second), if the times of the frames are known
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
@@ -139,6 +141,8 @@ class Frame:
         """The frames that come this much later, for a filter over time. repeat: before the first frame and behind the last one
         the filter takes these again; else it makes no frames there, as `window` (see Window) says."""
         w = self.window
+        if self.states:
+            raise ValueError("behind a filter that goes from frame to frame")
         if w.step != 1 or w.full or self.edges or self.several or repeat and (self.around or w != Window()):
             raise ValueError("behind another filter over time")
         w = w._replace(first=w.first + window.get("first", 0), after=w.after + window.get("after", 0), late=w.late + window.get("late", 0),
@@ -154,6 +158,8 @@ class Frame:
         The filters before work on a frame by itself, so it does not matter that they come first."""
         if self.timed or self.several:
             raise ValueError("behind another filter over time")
+        if self.states:
+            raise ValueError("behind a filter that goes from frame to frame")
         if any(v.startswith("fps:") for v in self.view):
             raise ValueError("behind fps")
         if self.numbered():
@@ -165,6 +171,15 @@ class Frame:
         if self.timed or self.several:
             raise ValueError("behind another filter over time")
         return NUMBER
+
+    def state(self, size):
+        """(name of an input, name of the output that is its value for the next frame): an image of this size that goes from each
+        frame of the video to the one behind it. Before the first frame it is zeros. The frames must come one after the other."""
+        if self.several or self.window.step != 1 or self.window.full:
+            raise ValueError("behind a filter that does not make one frame after the other")
+        name = f"{STATE}{len(self.states)}"
+        self.states.append(tuple(size))
+        return name, f"{name}_new"
 
     def numbered(self):
         """Whether the planes are made of the number of their frame."""
@@ -716,14 +731,15 @@ def frame_model(frames, custom=False):
     names, nodes = [n for f in frames for n in f.names], list(frame.nodes)
     outs = [_later(n, k) for k in range(len(frames)) for n in _names("y", len(frame.sub))]
     made, new = {o for n in nodes for o in n.output}, {}
-    need, live = set(names), []
+    states = [f"{STATE}{i}" for i in range(len(frame.states))]
+    need, live = set(names) | {f"{s}_new" for s in states}, []
     for n in reversed(nodes):  # what a plane that is not used was made by
         if need & set(n.output):
             live.append(n)
             need |= set(n.input)
     nodes = live[::-1]
     counted = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] == NUMBER})
-    times = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] != NUMBER}) or [0]
+    times = sorted({int(n.partition("@")[2] or 0) for n in need - made if n.partition("@")[0] not in (NUMBER, *states)}) or [0]
     for name, out in zip(names, outs):
         if name in made and name not in new:
             new[name] = out
@@ -743,14 +759,16 @@ def frame_model(frames, custom=False):
             helper.make_node("Concat", outs[c * k:c * k + c], [_later("y_planes", k)], axis=1),
             helper.make_node("Transpose", [_later("y_planes", k)], [_later("y", k)], perm=[0, 2, 3, 1]))]
     numbers = [vision_onnx.image(_later(NUMBER, k), (1, 4)) for k in counted]
-    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times) + numbers, ends(frame, "y", range(len(frames))))
+    kept_in = [vision_onnx.image(s, size) for s, size in zip(states, frame.states)]
+    kept_out = [vision_onnx.image(f"{s}_new", size) for s, size in zip(states, frame.states)]
+    graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x", times) + numbers + kept_in, ends(frame, "y", range(len(frames))) + kept_out)
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
     model = (vision_onnx.define if custom else vision_onnx.lower)(model)
     # For who runs it on frames that say what they are (tools/vision-gst). The matrix is that of ISO/IEC 23091-2, or -1 like the range
     matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
     full = -1 if frame.full is None else int(frame.full)
     props = {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"}
-    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view or counted:
+    if times != [0] or len(frames) > 1 or frame.window != Window() or frame.view or counted or states:
         w = frame.window
         after = ",".join(str(f.window.after) for f in frames)
         props["window"] = f"frames={','.join(map(str, times))} first={w.first} step={w.step} after={after} late={w.late} full={int(w.full)} least={w.least} end={w.end}"
@@ -760,6 +778,8 @@ def frame_model(frames, custom=False):
             props["window"] += f" view={';'.join(frame.view)}"
         if counted:
             props["window"] += f" numbered={','.join(map(str, counted))}"
+        if states:
+            props["window"] += f" state={len(states)}"
     helper.set_model_props(model, props)
     return model
 
@@ -772,7 +792,7 @@ def window(model):
     """The property `window` of a model as {name: numbers}; edges: names."""
     text = next((p.value for p in model.metadata_props if p.key == "window"), "frames=0 first=0 step=1 after=0 late=0 full=0 least=1 end=1")
     words = {"edges": lambda v: v.split(","), "view": lambda v: v.split(";")}
-    return {"edges": [], "view": [], "numbered": []} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
+    return {"edges": [], "view": [], "numbered": [], "state": [0]} | {k: words.get(k, lambda v: [int(x) for x in v.split(",")])(v) for k, v in (p.split("=") for p in text.split())}
 
 
 def _lfg(seed, n, size):
@@ -837,6 +857,20 @@ def _view(op, get):
             got = get(i - kept * times)
             return got if got[1] is None else (None, got[1] + kept * times)
         return loop
+    if name == "freeze":  # frames first..last are frame `source`
+        first, last, source = (int(v) for v in args)
+
+        def freeze(i):
+            got = get(i)
+            if not first <= i:
+                return got
+            taken = get(source)
+            if taken[1] is not None and first <= last:  # there is no such frame: the video ends where it is wanted
+                if taken[1] > first:
+                    return None, first
+                return got
+            return taken if i <= last and got[1] is None else got
+        return freeze
     if name == "fps":
         def fps(i):
             a, b = int(args[0]), int(args[1])
@@ -919,6 +953,8 @@ def keeps(ops, i):
             i += int(args[0])
         elif name == "tpad":
             i = max(0, i - int(args[0]))
+        elif name == "freeze":
+            i = min(i, int(args[2]))
         elif name == "fps":
             a, b = int(args[0]), int(args[1])
             i = max(0, _fps_source(a, b, args[2], i) - b // a - 2)  # the last frame may be taken again
