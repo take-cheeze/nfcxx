@@ -549,6 +549,9 @@ static void core_implicit_bool(an_expr_node_ptr e) {
   a_source_position pos = e->expr_range.start;
   if (pos.seq == 0) pos = a->expr_range.start;
   if (pos.seq == 0) return;
+#if RECORD_MACRO_INVOCATIONS
+  if (pos.macro_context != 0) return; /* clang-tidy leaves what a macro wrote or was given */
+#endif
   std::string msg = "implicit conversion ";
   msg += to_bool ? tidy_quoted_type(a->type) + " -> 'bool'" : "'bool' -> " + tidy_quoted_type(e->type);
   /* tier2 moves a parenthesized operand's report to its `(`. */

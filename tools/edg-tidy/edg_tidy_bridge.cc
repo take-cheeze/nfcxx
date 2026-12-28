@@ -901,7 +901,7 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
   /* clang-tidy reports text written as a macro's argument where it is written,
      and the text of a definition at the invocation.  An argument lies at or
      after the invocation, a definition before it. */
-  if (pos != NULL && pos->seq != 0 &&
+  if (pos != NULL && pos->seq != 0 && pos->macro_context != 0 &&
       (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
     spelled = *pos;
     spelled.seq = pos->orig_seq;
