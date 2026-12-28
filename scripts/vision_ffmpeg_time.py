@@ -76,6 +76,18 @@ def _atadenoise(f, o):
     return out
 
 
+def _deflicker(f, o):
+    n = _int(o, "size", 5, 2, 129)
+    mode = _choice(o, "mode", "am", {"am": "am", "0": "am", "hm": "hm", "2": "hm", "qm": "qm", "3": "qm"})  # the others are by libm
+    if switch(o.get("bypass", "0")):
+        return f
+    if 255 * f.w * f.h >= 2 ** 31:
+        raise ValueError(f"{f.w}x{f.h}: sums of more than 31 bits")
+    fs = f.times(range(n), least=n)
+    fs[0].on([0], "deflicker", others=fs[1:], mode=mode)
+    return fs[0]
+
+
 def _dedot(f, o):
     what = o.get("m", "dotcrawl+rainbows").split("+")
     if any(w not in ("dotcrawl", "rainbows", "0", "1", "2", "3") for w in what):
@@ -593,6 +605,7 @@ FILTERS = {
     "tlut2": (PLANAR, base.FILTERS["lut2"][1][:4], one(_with_previous(base._lut2))),
     "amplify": (PLANAR, ["radius", "factor", "threshold", "tolerance", "low", "high", "planes"], one(_amplify)),
     "atadenoise": (PLANAR, ["0a", "0b", "1a", "1b", "2a", "2b", "s", "p", "a", "0s", "1s", "2s"], one(_atadenoise)),
+    "deflicker": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["size/s", "mode/m", "bypass"], one(_deflicker)),
     "dedot": (P4, ["m", "lt", "tl", "tc", "ct"], one(_dedot)),
     "yadif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("yadif", _YADIF, "0"))),
     "bwdif": (PLANAR, ["mode", "parity", "deint"], one(_deinterlace("bwdif", _BWDIF, "1"))),

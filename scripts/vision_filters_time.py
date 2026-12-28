@@ -4,6 +4,8 @@ Their inputs are the same plane of frames that come one after the other. scripts
 what that has to do with the frames of a video. Each is what libavfilter 6.1.1 computes for 8 bits; nothing here is proved:
 tests/lean-pathb/vision/front.py compares it with ffmpeg.
 """
+import functools
+
 import numpy as np
 
 from vision_filters import _clip, _distance, _join, _overlay
@@ -206,6 +208,31 @@ def _fade(g, planes, a):
     return [g.where("Equal", f, 65535, v, made)]
 
 
+def _deflicker(g, planes, a):
+    """The luma of this frame and of those after it. This one is multiplied by the mean of their mean levels over its own, in
+    float32 and in their order: the arithmetic mean, the harmonic or the quadratic one. A frame of zeros stays one."""
+    h, w = planes[0].size
+    n = len(planes)
+    sums = [g.pick(g.pick(g.cumsum(g.cumsum(p, 3), 2), 2, [h - 1]), 3, [w - 1]) for p in planes]
+    first = g.real(g.max(sums[0], g.flat(1, 1, 1))) / (w * h)
+    level = [g.real(s) / (w * h) for s in sums]
+    if a["mode"] == "hm":
+        least = functools.reduce(g.min, sums)
+        level = [g.real(g.max(s, g.flat(1, 1, 1))) / (w * h) for s in sums]
+        level = [(v * 0 + 1) / v for v in level]
+    elif a["mode"] == "qm":
+        level = [v.square() for v in level]
+    total = functools.reduce(lambda s, v: s + v, level)
+    if a["mode"] == "hm":
+        total = g.real_above(g.real(least), 0.5, (total * 0 + n) / total, 0)
+    else:
+        total = total / n
+        if a["mode"] == "qm":
+            total = total.sqrt()
+    f = g.pick(g.pick(total / first, 2, [0] * h), 3, [0] * w)
+    return [(g.real(planes[0]) * f).byte()]
+
+
 def _atadenoise(g, planes, a):
     """The frames around the one in the middle, in the order of time. It is averaged with those before and after it, up to the first
     that differs by more than thresholds[0], or with which the differences sum to more than thresholds[1]."""
@@ -374,6 +401,7 @@ WRITTEN = {
     "bwdif": ((*_ROWS, "intra"), _bwdif),
     "w3fdif": (("made", "complex"), _w3fdif),
     "kerndeint": (("made", "threshold", "two_way", "all", "alone", "range", "color"), _kerndeint),
+    "deflicker": (("mode",), _deflicker),
     "fade": (("first", "done", "step", "base", "per", "over", "turn", "colour", "half"), _fade),
     "amplify": (("factor", "threshold", "tolerance", "low", "high"), _amplify),
     "atadenoise": (("thresholds", "serial"), _atadenoise),

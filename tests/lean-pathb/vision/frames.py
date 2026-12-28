@@ -45,6 +45,9 @@ CASES = [(f, c) for fs, cs in (
     (("gbrap", "yuva420p", "yuva444p"), ("fade=out:2:6", "fade=in:1:9:alpha=1")),
     (("yuv420p", "gbrp"), ("fade=in:2:3,tmix", "fade=out:1:9,yadif=1", "fade=in:2:4,framestep=2", "fade=in:2:6,tile=2x2", "reverse,fade=in:1:4", "trim=start_frame=3,fade=in:1:5",
                            "split[a][b];[a]fade=in:2:5[c];[b][c]hstack", "fade=in:0:4,tblend=all_mode=average", "fade=out:3:4,fade=in:0:3")),
+    # by the levels of this frame and of those after it
+    (("gray", "yuv420p", "yuv422p", "yuva420p"), ("deflicker", "deflicker=s=2", "deflicker=7:hm", "deflicker=size=3:mode=qm", "deflicker=12")),
+    (("yuv420p",), ("lut=y=val*val/255,deflicker=4", "deflicker=3,hflip", "negate,deflicker", "deflicker,framestep=2")),
     # at another rate: the videos are of 25 frames a second
     (("gray", "yuv420p", "gbrp"), ("fps=10", "fps=50", "fps=30000/1001", "fps=7:round=up", "fps=7:round=down", "fps=12.5:round=zero", "fps=40:eof_action=pass", "fps=3", "fps=200", "fps=ntsc",
                                     "fps=10,tmix", "negate,fps=15,hflip")),
@@ -69,6 +72,7 @@ REFUSED = ["tmix,tmix", "framestep=2,tmix", "yadif=1,tmedian", "split[a][b];[a]f
            "trim=start=1", "trim=duration=1", "tpad=start=2", "tpad=stop=2", "tpad=stop=-1:stop_mode=clone", "loop=-1:3", "random", "select='n'", "select='mod(n,3)+n'", "select='gt(t,1)'", "select='not(mod(n,2))':n=2",
            "fade=in:st=1", "fade=out:d=1", "tmix,fade", "yadif=1,fade", "framestep=2,fade", "fade,reverse", "fade=in:0:5,trim=end_frame=3", "fade=alpha=1", "format=gray,fade",
            "fps=10,reverse,fps=5", "fps=60,reverse", "yadif,fps=15", "trim=start_frame=2,fps=10", "fps=10,trim=end_frame=3", "tmix,fps=10", "fps=10:start_time=1", "fps=0",
+           "deflicker=mode=gm", "deflicker=mode=median", "deflicker=200", "framestep=2,deflicker", "format=gbrp,deflicker",
            "tmix,reverse", "framestep=2,trim=start_frame=1", "yadif,tpad=stop=1:stop_mode=clone", "split[a][b];[a]reverse[c];[b][c]hstack", "streamselect=map=2", "streamselect=map=1 0", "detelecine"]
 
 
