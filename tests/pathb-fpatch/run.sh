@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# scripts/pathb-fpatch.rb: after each edit of unit.cpp, the program with the patched object prints what a clean build of
+# the edited source by g++ prints; edits it cannot patch are built in full. x86-64 Linux; needs scripts/setup-pathb.sh
+# (or PATHB_CPFE and PATHB_BASE).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+if [ "$(uname -sm)" != "Linux x86_64" ]; then echo "skip: x86-64 Linux only"; exit 0; fi
+cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
+if [ ! -x "$cpfe" ]; then echo "skip: no Path B harness"; exit 0; fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$here/unit.cpp" "$here/main.cpp" "$work"
+cd "$work"
+g++ -std=c++17 -c main.cpp -o main.o
+fail=0
+
+# step NAME EXPECT SED...: applies the edit (to the source of the step before), builds, and compares.
+step() {
+  local name=$1 expect=$2
+  shift 2
+  if [ $# -gt 0 ]; then
+    cp unit.cpp before.cpp
+    sed -i "$@" unit.cpp
+    if cmp -s before.cpp unit.cpp; then echo "FAIL $name: the edit changed nothing"; fail=1; return; fi
+  fi
+  ruby "$root/scripts/pathb-fpatch.rb" --state=state -std=c++17 unit.cpp -o unit.o 2> log
+  g++ main.o unit.o -o patched
+  g++ -std=c++17 -O0 main.cpp unit.cpp -o clean
+  ./patched > patched.out
+  ./clean > clean.out
+  local how=patch
+  if grep -q 'full build' log; then how=full; fi
+  if ! cmp -s patched.out clean.out; then
+    echo "FAIL $name: output"; diff clean.out patched.out || true; cat log; fail=1
+  elif [ "$how" != "$expect" ]; then
+    echo "FAIL $name: expected $expect, got $how"; cat log; fail=1
+  else
+    echo "ok $name ($how)"
+  fi
+}
+
+step first full
+step unchanged patch
+step plain-body patch 's/return x + 1;/return x + 41;/'
+step statics patch 's/counter += x;/counter += 2 * x;/'
+step pruned-callee patch 's/return x + 41;/return rarely(x);/'
+step template patch 's/return rarely(x);/return twice(rarely(x)) + (int)twice(1.25);/'
+step add-lambda patch 's/return add(2);/auto mul = [](int y) { return y * 9; }; return mul(add(2));/'
+step literals patch 's/std::string s = "base";/std::string s = "a longer literal that is new"; s += "!";/'
+step constants patch 's/return 1.5;/volatile double v = 2.75; return v * 3.25;/'
+step virtual patch 's/return 2; }/return 22; }/'
+step catch-body patch 's/return -e;/Trace u{"handler"}; return -e * 2;/'
+# (quiet could not throw, and through() has no unwind entry for it: a patch would skip through's destructor)
+step now-throws full 's/return x ^ 5;/if (x == 1) throw 9; return x ^ 5;/'
+step after-full patch 's/throw 9;/throw 11;/'
+step data-changed full 's/table\[3\] = {1, 2, 3}/table[3] = {4, 5, 6}/'
+step new-static patch 's/calls++;/static int twice_calls = 5; calls += ++twice_calls;/'
+step chain-1 patch 's/return mul(add(2));/return mul(add(3));/'
+step chain-2 patch 's/return mul(add(3));/return mul(add(4)) + rarely(0);/'
+# (static and inline change the object's linkage, which the kept assembly's marks would not follow)
+step linkage full 's/^double real() {/inline double real() {/'
+exit $fail
