@@ -792,7 +792,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
       const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
-      emit_unwind_check(c);
+      if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -841,7 +841,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::string call = sret_ask(c, m, name) + ask + spec;
     // (FAST_ENTRY: the method's fast code first, for the plain call)
     c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
-    emit_unwind_check(c);
+    if (!method_cannot_unwind(sh, m)) emit_unwind_check(c);
   };
   // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
   if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
