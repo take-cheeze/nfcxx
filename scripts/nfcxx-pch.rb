@@ -118,9 +118,20 @@ module NfcxxPch
       return status
     end
 
-    # Path B's front end where it is built: eccp (NFCXX_BACKEND=gcc, the default on macOS) takes no source named X.hxx
-    system(File.executable?(cpfe) ? { "NFCXX_BACKEND" => "pathb", "NFCC_BACKEND" => "pathb" } : {}, *driver, *args)
-    status = $?.exitstatus || 128 + $?.termsig
+    # Path B's front end where it is built. Else the driver may use eccp (NFCXX_BACKEND=gcc), which takes no source named
+    # X.hxx: the header is then what an empty source includes.
+    if File.executable?(cpfe)
+      system({ "NFCXX_BACKEND" => "pathb", "NFCC_BACKEND" => "pathb" }, *driver, *args)
+      status = $?.exitstatus || 128 + $?.termsig
+    else
+      status = nil
+      Dir.mktmpdir("nfcxx-pch") do |tmp|
+        stub_src = File.join(tmp, "pch_stub#{lang == "c" ? ".c" : ".cpp"}")
+        File.write(stub_src, "")
+        system(*driver, *rewrite_for_pch(args, input, out, stub_src, File.join(tmp, "pch_stub.o")))
+        status = $?.exitstatus || 128 + $?.termsig
+      end
+    end
     File.write(out, TEXT) if status.zero?
     status
   end
