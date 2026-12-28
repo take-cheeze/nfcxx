@@ -20,20 +20,7 @@ inline unsigned to_bits(float x) { float_bits b; b.f = x; return b.u; }
 inline float from_bits(unsigned u) { float_bits b; b.u = u; return b.f; }
 // 2^n for n in [-126, 127]
 inline float pow2i(int n) { return from_bits((unsigned)(n + 127) << 23); }
-// Vulkan has no expm1, log1p or erf. The rounding error of exp(x) - 1 and 1 + x cancels against that of their logarithm.
-inline float expm1_(float x) {
-  const float u = sycl::exp(x);
-  if (u == 1.0f) return x;
-  if (u - 1.0f == -1.0f) return -1.0f;
-  const float l = sycl::log(u);
-  return u == l ? u : (u - 1.0f) * (x / l);  // u == l: both are infinity
-}
-inline float log1p_(float x) {
-  const float u = 1.0f + x;
-  if (u == 1.0f) return x;
-  const float l = sycl::log(u);
-  return u == l ? u : l * (x / (u - 1.0f));
-}
+// Vulkan has no erf.
 // Abramowitz and Stegun 7.1.26: erfc of x >= 0 with an absolute error below 1.5e-7
 inline float erfc_positive(float x) {
   const float t = 1.0f / (1.0f + 0.3275911f * x);
@@ -57,12 +44,6 @@ inline float lgamma2_(float t) {
   return t * (0.422784335f + t * (0.322467033f + t * (-0.0673523011f + t * (0.0205808084f + t * (-0.00738555103f +
          t * (0.00289051033f + t * (-0.00119275391f + t * (0.000509669524f + t * (-0.000223154758f +
          t * (0.0000994575127f + t * (-0.0000449262367f + t * 0.0000205072127f)))))))))));
-}
-// log(1 + t) for -0.5 <= t <= 0.5, as 2 atanh(t / (2 + t)); Vulkan's log is only absolutely accurate near 1
-inline float lg1p(float t) {
-  const float s = t / (2.0f + t), z = s * s;
-  return s * (2.0f + z * (0.666666667f + z * (0.4f + z * (0.285714286f + z * (0.222222222f + z * (0.181818182f +
-         z * (0.153846154f + z * 0.133333333f)))))));
 }
 inline float lgamma_positive(float x) {
   if (x >= 8.0f) {  // Stirling
@@ -131,7 +112,7 @@ inline float erfinv_ratio(float w) {
 inline float erfinv_(float x) {
   const float a = sycl::fabs(x);
   if (!(a < 1.0f)) return a == 1.0f ? from_bits((to_bits(x) & 0x80000000u) | 0x7f800000u) : from_bits(0x7fc00000u);
-  return x * erfinv_ratio(-sycl::log((1.0f - a) * (1.0f + a)));
+  return x * erfinv_ratio(-details::log1p_(-a * a));
 }
 inline float erfcinv_(float y) {
   if (!(y > 0.0f && y < 2.0f))
@@ -146,7 +127,7 @@ inline float erfcinv_(float y) {
     }
     return z;
   }
-  return (1.0f - y) * erfinv_ratio(-sycl::log(y * (2.0f - y)));
+  return (1.0f - y) * erfinv_ratio(-details::log_(y * (2.0f - y)));
 }
 // x - n y, n the integer nearest x / y (even on a tie), computed exactly by shifting and subtracting; *quo gets the low
 // 31 bits of |n| with the sign of x / y
@@ -445,7 +426,7 @@ inline double dtan(double x) {
   inline float copysign(float x, float y) restrict(amp) {                                                                            \
     return details::from_bits((details::to_bits(x) & 0x7fffffffu) | (details::to_bits(y) & 0x80000000u));              \
   }                                                                                                                    \
-  inline float log10(float x) restrict(amp) { return sycl::log2(x) * 0.30102999566f; }                                               \
+  inline float log10(float x) restrict(amp) { return details::log2_(x) * 0.30102999566f; }                                           \
   inline float exp10(float x) restrict(amp) { return sycl::exp2(x * 3.32192809489f); }                                               \
   inline float expm1(float x) restrict(amp) { return details::expm1_(x); }                                                          \
   inline float log1p(float x) restrict(amp) { return details::log1p_(x); }                                                           \
