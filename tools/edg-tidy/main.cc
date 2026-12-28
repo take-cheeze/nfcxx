@@ -855,7 +855,11 @@ FileResult process_single_file(const std::string &file_path,
   /* misc-include-cleaner and google-upgrade-googletest-case: what each file
      declares, as the preprocessor sees it. */
   const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
-  const bool gtest = check_filter.is_enabled("google-upgrade-googletest-case") && is_cpp && !is_cuda;
+  bool gtest = check_filter.is_enabled("google-upgrade-googletest-case") && is_cpp && !is_cuda;
+  if (gtest) {
+    gtest = may_use_test_case(buf.text);
+    for (const SourceBuffer &h : header_bufs) gtest = gtest || may_use_test_case(h.text);
+  }
   if (cleaner || gtest) {
     std::string out;
     if (capture(host_preprocessor({"-E", "-dD", "-dI"}, file_path, is_cpp, flags), out)) {

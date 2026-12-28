@@ -1091,10 +1091,17 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
   return out;
 }
 
+bool may_use_test_case(const std::string &text) {
+  for (const char *part : {"TestCase", "test_case", "TEST_CASE"}) {
+    if (text.find(part) != std::string::npos) return true;
+  }
+  return false;
+}
+
 std::vector<Diagnostic> upgrade_googletest_case(const std::string &path, const std::string &text,
                                                 const std::string &preprocessed) {
   std::vector<Diagnostic> out;
-  if (text.find("ase") == std::string::npos && text.find("CASE") == std::string::npos) return out;
+  if (!may_use_test_case(text)) return out;
   Unit u = read_unit(path, preprocessed);
   auto declared = [&](const char *q) { return u.decls.symbols.count(q) != 0; };
   auto report = [&](const Token &t) {

@@ -14,6 +14,9 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
                                         bool unused_includes, bool missing_includes,
                                         const std::string &ignore_headers);
 
+/* Whether `text` spells any of the names that check is about. */
+bool may_use_test_case(const std::string &text);
+
 /* google-upgrade-googletest-case, from the same preprocessor output: the
    macros, the type testing::TestCase and the members named with `case`. */
 std::vector<Diagnostic> upgrade_googletest_case(const std::string &path, const std::string &text,
