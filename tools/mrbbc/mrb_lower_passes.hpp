@@ -5893,7 +5893,9 @@ void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const
     if (rows != 1) row = nullptr;
   }
   if (row == nullptr || row->visibility != "public" || row->arity < 0 || static_cast<unsigned>(row->arity) != n) return;
-  if (row->symbol.empty() || g_class_chain.count(row->owner) == 0 || !name_is_builtin_only(sh, name)) return;
+  const bool owner_ok = !row->owner.empty() && row->owner != "?" && kCoreSuper.count(row->owner) == 0 &&
+                        row->owner != "Object" && row->owner != "BasicObject" && row->owner != "Kernel";
+  if (row->symbol.empty() || !owner_ok || !name_is_builtin_only(sh, name)) return;
   if (direct_visibility_blocked(sh, row->owner, name)) return;  // the program makes the name private or protected somewhere
   for (unsigned i = 1; i <= n; ++i) {
     const auto f = facts.find(in.args.at(0) + i);
@@ -6762,6 +6764,7 @@ struct SendBinding {
   // a CLASS instruction -> the class it makes (not the `class A::B` form)
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> classes;
   std::map<std::string, std::size_t> cells;  // class -> its index in mrbbc_clsw
+  std::set<std::string> native_cells;        // C++-defined gem classes (no Ruby OP_CLASS) whose cells mrbbc_cls_word_init fills
   std::set<const mrb::Irep *> guarded;       // with LowerOptions::recv_guards_in, the bodies and blocks that may guard
 };
 SendBinding g_binding;

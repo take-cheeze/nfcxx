@@ -747,10 +747,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // module mode (no class words), and where another object's singleton or a visibility could answer the name.
     const std::string owner = c.typed_guard;
     c.typed_guard.clear();
+    const bool known_owner = g_class_chain.count(owner) != 0;
+    const bool native_owner = !known_owner && !owner.empty() && owner != "?" && kCoreSuper.count(owner) == 0 &&
+                              owner != "Object" && owner != "BasicObject" && owner != "Kernel";
     const bool guarded = g_recv_guards && (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0) && !g_module_mode &&
-                         g_class_chain.count(owner) != 0 && g_binding.foreign_singletons.count(name) == 0 &&
+                         (known_owner || native_owner) && g_binding.foreign_singletons.count(name) == 0 &&
                          !g_chain_unknown_global && !direct_visibility_blocked(sh, owner, name);
     if (guarded) {
+      if (native_owner) g_binding.native_cells.insert(owner);
       const std::string word = obj_cls_word(c, c.reg(a));
       const std::string p = class_cell(c, owner), w = c.fresh(), eq = c.fresh();
       c.line("(let " + w + " long (load long " + p + "))");

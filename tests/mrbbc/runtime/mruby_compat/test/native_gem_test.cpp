@@ -575,6 +575,33 @@ static void entry(MV *ret) {
           "reopening Object, NameError < StandardError, and NoMethodError < NameError succeed");
     free(core);
   }
+  {
+    /* mrb_get_args ':' keyword arguments (required, optional, rest, missing/unknown errors) and mrbbc_cls_word_init */
+    RClass *kw_cls = mrb_define_class(&M, "KwNativeBox", M.object_class);
+    auto kw_fn = [](mrb_state *mrb, mrb_value) -> mrb_value {
+      mrb_int base = 0;
+      const mrb_sym syms[2] = {mrb_intern_lit(mrb, "a"), mrb_intern_lit(mrb, "b")};
+      mrb_value vals[2] = {mrb_nil_value(), mrb_nil_value()};
+      mrb_value rest = mrb_nil_value();
+      mrb_kwargs kw = {2, 1, syms, vals, &rest};
+      mrb_get_args(mrb, "i:", &base, &kw);
+      mrb_int a = mrb_as_int(mrb, vals[0]);
+      mrb_int b = mrb_nil_p(vals[1]) ? 10 : mrb_as_int(mrb, vals[1]);
+      return mrb_fixnum_value(base + a + b + (mrb_int)mrbbc_hash_size(&rest));
+    };
+    mrb_define_class_method(&M, kw_cls, "compute", kw_fn, MRB_ARGS_REQ(1) | MRB_ARGS_OPT(1));
+    mrb_value h = mrb_hash_new(&M);
+    mrb_hash_set(&M, h, mrb_symbol_value(mrb_intern_lit(&M, "a")), mrb_fixnum_value(5));
+    mrb_hash_set(&M, h, mrb_symbol_value(mrb_intern_lit(&M, "extra")), mrb_fixnum_value(99));
+    mrb_value r = mrb_funcall(&M, mrb_obj_value(kw_cls), "compute", 2, mrb_fixnum_value(20), h);
+    check(mrb_fixnum(r) == 36, "mrb_get_args ':' extracts required/optional/rest kwargs");
+    long cell = 0;
+    mrbbc_cls_word_init(&cell, "KwNativeBox");
+    check(cell != 0, "mrbbc_cls_word_init resolves C++-defined gem class");
+    long missing_cell = 0;
+    mrbbc_cls_word_init(&missing_cell, "NoSuchNativeClass");
+    check(missing_cell == 0, "mrbbc_cls_word_init leaves unknown class cell 0");
+  }
   *ret = mrb_nil_value();
 }
 

@@ -7012,6 +7012,26 @@ void check_core_natives(Shared &sh) {
   text.insert(body, calls);
 }
 
+// NATIVE_WRAPPER for C++-defined gem classes (mrb_define_class, no Ruby OP_CLASS): look up each class word once at the
+// start of mrb_irep_0 (after gem registration, before Ruby code runs).
+void init_native_class_words(Shared &sh) {
+  if (g_binding.native_cells.empty()) return;
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  for (const std::string &cls : g_binding.native_cells) {
+    const auto it = g_binding.cells.find(cls);
+    if (it == g_binding.cells.end()) continue;
+    const std::string p = "%_ncw" + std::to_string(it->second);
+    calls += "  (let " + p + " (ptr long) (offset @\"mrbbc_clsw\" " + std::to_string(it->second * g_pointer_bytes) + "))\n";
+    calls += "  (eval (call void &\"mrbbc_cls_word_init\" " + p + " @\"" + symbol_data(sh, cls) + "\"))\n";
+  }
+  text.insert(body, calls);
+}
+
 // A program that calls ObjectSpace.each_object: the runtime's walk needs every object listed (under MMTk only the ones its
 // sweep frees something of are), so mrb_irep_0 says so before it allocates.
 void list_all_objects(Shared &sh) {
@@ -8353,6 +8373,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);
+  if (!g_binding.native_cells.empty()) init_native_class_words(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);

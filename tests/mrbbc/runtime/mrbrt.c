@@ -45439,6 +45439,25 @@ long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(ui
 void mrbbc_cls_word_set(long *cell, const MV *cls) {
   if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
 }
+void mrbbc_cls_word_init(long *cell, const char *name) {
+  MClass *cur = object_cls();
+  const char *p = name;
+  if (name == NULL || *name == '\0') return;
+  for (;;) {
+    const char *sep = strstr(p, "::");
+    char seg[256];
+    size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
+    MV v = MRBBC_NIL_INIT;
+    if (len == 0 || len >= sizeof(seg)) return;
+    memcpy(seg, p, len);
+    seg[len] = '\0';
+    if (!const_lookup(&v, cur, seg) || tag_of(&v) != MRBBC_CLS) return;
+    cur = cls_of(&v);
+    if (sep == NULL) break;
+    p = sep + 2;
+  }
+  *cell = (long)(uintptr_t)cur;
+}
 int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
   const unsigned char *row = (const unsigned char *)rows;
   const unsigned char *arm = row + 7;
