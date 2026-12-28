@@ -8,7 +8,7 @@
 #   fuzz.rb SEED COUNT PREFIX [TARGET]
 # Not for x86-64 Linux, and its form for the other targets: arm64, rv64: no floats as unsigned numbers that these cannot hold. i386,
 # i386_regparm3: addresses are words, and there are no floats, nor landing pads. csky, csky_fpu: addresses are words, and there are no landing pads (tests/csky has them).
-# mips_psp: as csky, and a float that is not finite becomes 0 where it is made (the driver's fin): a NaN's bits are libgcc's and the
+# rv32, rv32i: as csky. mips_psp: as csky, and a float that is not finite becomes 0 where it is made (the driver's fin): a NaN's bits are libgcc's and the
 # emulator's there, not what il-c.rb's reference has.
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
@@ -25,7 +25,7 @@ class Fuzz
     @x86 = arch.nil?
     @ia32 = arch.to_s.start_with?("i386")
     @mips = arch.to_s.start_with?("mips")
-    @csky = arch.to_s.start_with?("csky") || @mips
+    @csky = arch.to_s.start_with?("csky", "rv32") || @mips
     @words = @ia32 || @csky
     @pads = !@words
     @p = @words ? "w" : "l"   # the class of an address
@@ -489,7 +489,7 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  il = (arch.to_s.start_with?("i386", "csky", "mips") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il = (arch.to_s.start_with?("i386", "csky", "mips", "rv32") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
   il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch.to_s.start_with?("arm64")   # (they are in a shared library, which the linker has to know, also for a PIE)
   File.write("#{prefix}.il", il)
   c = Fuzz.driver(count)

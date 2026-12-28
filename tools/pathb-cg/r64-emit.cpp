@@ -10,6 +10,11 @@ constexpr int RA = 1, SP = 2, S0 = 8, A0 = 10, Itmp = 29, T6 = 31;
 
 struct R64Emit : Emit {
   using Emit::Emit;
+  // rv32: a register is a word, so there is no instruction of a w form, and what would move 8 bytes moves 4
+  const bool rv32 = m.opt.rv32;
+  const int xlen = rv32 ? 32 : 64, xbytes = xlen / 8;
+  const char *lx() const { return rv32 ? "lw" : "ld"; }
+  const char *sx() const { return rv32 ? "sw" : "sd"; }
   void r(int g) {   // a register + 1, or 0: zero
     static const char *const Int[32] = {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
                                         "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"};
@@ -41,15 +46,15 @@ struct R64Emit : Emit {
   }
   void number(int d, int64_t v) { op("li"), r(d), comma(), n(v), nl(); }
   void sum(int d, int a, int64_t v, int size = 8) {   // d = a + v; of a itself only once d has a part of it
-    const char *s = size == 4 ? "addiw" : "addi";
-    if (!v && size == 8) return move(d, a, 8);
+    const char *s = size == 4 && !rv32 ? "addiw" : "addi";
+    if (!v && (size == 8 || rv32)) return move(d, a, 8);
     if (i12(v)) return threei(s, d, a, v);
     if (v >= -4096 && v <= 4094 && !(d == SP + 1 && v % 16)) {
       int64_t h = v < 0 ? -2048 : d == SP + 1 ? 2032 : 2047;
       if (i12(v - h)) return threei("addi", d, a, h), threei(s, d, d, v - h);
     }
     number(T6 + 1, v);
-    three(size == 4 ? "addw" : "add", d, a, T6 + 1);
+    three(size == 4 && !rv32 ? "addw" : "add", d, a, T6 + 1);
   }
 
   void at(int base) { t(", ("), r(base), o += ')'; }
@@ -83,7 +88,7 @@ struct R64Emit : Emit {
     At a = at(m);
     if (!i12(a.disp)) {
       int64_t low = (int64_t)((uint64_t)a.disp << 52) >> 52;
-      number(T6 + 1, a.disp - low);
+      number(T6 + 1, rv32 ? (int64_t)(int32_t)(a.disp - low) : a.disp - low);
       three("add", T6 + 1, T6 + 1, a.base);
       a = {T6 + 1, low};
     }
@@ -91,11 +96,11 @@ struct R64Emit : Emit {
   }
   void load(int d, const Mem &m, int size, bool sign, int sz) {
     if (isfreg(d - 1)) return access(size == 8 ? "fld" : "flw", d, m, false);
-    access(size == 8 ? "ld" : size == 4 ? sign || sz == 4 ? "lw" : "lwu" : size == 2 ? sign ? "lh" : "lhu" : sign ? "lb" : "lbu", d, m, true);
+    access(size == 8 ? lx() : size == 4 ? sign || sz == 4 || rv32 ? "lw" : "lwu" : size == 2 ? sign ? "lh" : "lhu" : sign ? "lb" : "lbu", d, m, true);
   }
   void store(int s, const Mem &m, int size) {
     if (s && isfreg(s - 1)) return access(size == 8 ? "fsd" : "fsw", s, m, false);
-    access(size == 8 ? "sd" : size == 4 ? "sw" : size == 2 ? "sh" : "sb", s, m, false);
+    access(size == 8 ? sx() : size == 4 ? "sw" : size == 2 ? "sh" : "sb", s, m, false);
   }
 
   int guards = 0;
@@ -106,13 +111,13 @@ struct R64Emit : Emit {
     if (!keep.empty() && keep.back().second > 2040) from = keep[0].second, sum(T6 + 1, SP + 1, from);
     for (auto &x : keep) {
       bool fp = isfreg(x.first);
-      op(store ? fp ? "fsd" : "sd" : fp ? "fld" : "ld"), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
+      op(store ? fp ? "fsd" : sx() : fp ? "fld" : lx()), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
     }
   }
   void epilogue(bool state) {
     if (f.guard) {
       std::string l = ".Lxsg" + std::to_string(label) + "_" + std::to_string(guards++);
-      t("\tlga\tt4, __stack_chk_guard\n\tld\tt4, 0(t4)\n");
+      t("\tlga\tt4, __stack_chk_guard\n\t"), t(lx()), t("\tt4, 0(t4)\n");
       load(6, guard, 8, false, 8);   // (t0)
       t("\tbeq\tt0, t4, "), o += l, t("\n\tcall\t__stack_chk_fail\n\tebreak\n"), o += l, t(":\n");
     }
@@ -303,7 +308,7 @@ struct R64Emit : Emit {
     throw Error{"a condition"};
   }
   void ins(const MIns &i, bool last) {
-    const char *w = i.sz == 4 ? "w" : "", *fs = i.sz == 4 ? ".s" : ".d";
+    const char *w = i.sz == 4 && !rv32 ? "w" : "", *fs = i.sz == 4 ? ".s" : ".d";
     switch (i.op) {
       case MMov: return move(i.d, i.a, i.sz);
       case MFmov: return two(i.fp ? i.sz == 8 ? "fmv.d.x" : "fmv.w.x" : i.sz == 8 ? "fmv.x.d" : "fmv.x.w", i.d, i.a);
@@ -345,7 +350,7 @@ struct R64Emit : Emit {
         return store(i.hasimm ? 0 : i.a, i.mem, i.size);
       case MAdd:
         if (i.hasimm) return sum(i.d, i.a, i.imm, i.sz);
-        return three(i.sz == 4 ? "addw" : "add", i.d, i.a, i.b);
+        return three(i.sz == 4 && !rv32 ? "addw" : "add", i.d, i.a, i.b);
       case MAlu: {
         const char *s = nullptr;
         bool logic = false;
@@ -367,25 +372,26 @@ struct R64Emit : Emit {
         return nl();
       }
       case MBfx:
-        threei("slli", i.d, i.a, 64 - i.imm - i.size);
-        return threei(i.sign ? "srai" : "srli", i.d, i.d, 64 - i.size);
+        threei("slli", i.d, i.a, xlen - i.imm - i.size);
+        return threei(i.sign ? "srai" : "srli", i.d, i.d, xlen - i.size);
       case MShift: {
         const char *s = i.alu == Shl ? "sll" : i.alu == Shr ? "srl" : "sra";
-        op(s, i.hasimm ? i.sz == 4 ? "iw" : "i" : w), r(i.d), comma(), r(i.a), comma();
+        op(s, i.hasimm ? i.sz == 4 && !rv32 ? "iw" : "i" : w), r(i.d), comma(), r(i.a), comma();
         if (i.hasimm) n(i.imm);
         else r(i.b);
         return nl();
       }
       case MUn:
         if (isfreg(i.d - 1)) return two(i.sz == 8 ? "fneg.d" : "fneg.s", i.d, i.a);
-        return two(i.sz == 4 ? "negw" : "neg", i.d, i.a);
+        return two(i.sz == 4 && !rv32 ? "negw" : "neg", i.d, i.a);
       case MExt:
+        if (rv32 && i.size >= 4) return move(i.d, i.a, 8);
         if (i.size == 4 && (i.sign || i.sz == 4)) return two("sext.w", i.d, i.a);
         if (i.size == 1 && !i.sign) return threei("andi", i.d, i.a, 255);
-        threei("slli", i.d, i.a, 64 - 8 * i.size);
-        return threei(i.sign ? "srai" : "srli", i.d, i.d, 64 - 8 * i.size);
+        threei("slli", i.d, i.a, xlen - 8 * i.size);
+        return threei(i.sign ? "srai" : "srli", i.d, i.d, xlen - 8 * i.size);
       case MDiv:
-        op(i.alu ? "rem" : "div", i.sign ? w : i.sz == 4 ? "uw" : "u"), r(i.d), comma(), r(i.a), comma(), r(i.b);
+        op(i.alu ? "rem" : "div", i.sign ? w : i.sz == 4 && !rv32 ? "uw" : "u"), r(i.d), comma(), r(i.a), comma(), r(i.b);
         return nl();
       case MMulh: return three(i.sign ? "mulh" : "mulhu", i.d, i.a, i.b);
       case MSet: return set(i);
@@ -409,8 +415,8 @@ struct R64Emit : Emit {
         if (c.sym >= 0 && !c.tail && !m.syms[c.sym].compare(0, 8, "__pathb_")) {   // the driver's helpers for the frame, which need one with s0
           const std::string &s = m.syms[c.sym];
           if (s == "__pathb_retaddr") {
-            if (!i12(f.outsize)) return sum(A0 + 1, base, f.outsize), t("\tld\ta0, 0(a0)\n");
-            return op("ld"), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
+            if (!i12(f.outsize)) return sum(A0 + 1, base, f.outsize), t("\t"), t(lx()), t("\ta0, 0(a0)\n");
+            return op(lx()), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
           }
           if (s == "__pathb_frameaddr") return sum(A0 + 1, base, whole);
         }
@@ -443,11 +449,11 @@ struct R64Emit : Emit {
           int g = x == 6 ? 7 : 6;
           Mem v = slot(y), u = x < 0 ? slot(x) : v;
           if (base == SP + 1) u.disp += 16, v.disp += 16;
-          t("\taddi\tsp, sp, -16\n\tsd\tt0, 0(sp)\n\tsd\tt1, 8(sp)\n");
+          t("\taddi\tsp, sp, -16\n\t"), t(sx()), t("\tt0, 0(sp)\n\t"), t(sx()), t("\tt1, 8(sp)\n");
           if (x < 0) load(6, u, 8, false, 8), load(7, v, 8, false, 8), store(6, v, 8), store(7, u, 8);
           else move(g, x, 8), load(x, v, 8, false, 8), store(g, v, 8);
-          if (x != 6) t("\tld\tt0, 0(sp)\n");
-          if (x != 7) t("\tld\tt1, 8(sp)\n");
+          if (x != 6) t("\t"), t(lx()), t("\tt0, 0(sp)\n");
+          if (x != 7) t("\t"), t(lx()), t("\tt1, 8(sp)\n");
           t("\taddi\tsp, sp, 16\n");
           return;
         }
@@ -480,7 +486,8 @@ struct R64Emit : Emit {
         std::string l = ".Lxcp" + std::to_string(label) + "_" + std::to_string(copies++);
         sum(8, 7, i.imm & ~7ll);
         o += l;
-        t(":\n\tld\tt6, 0(t1)\n\taddi\tt1, t1, 8\n\tsd\tt6, 0(t0)\n\taddi\tt0, t0, 8\n\tbne\tt1, t2, "), o += l, nl();
+        if (rv32) t(":\n\tlw\tt6, 0(t1)\n\tsw\tt6, 0(t0)\n\tlw\tt6, 4(t1)\n\taddi\tt1, t1, 8\n\tsw\tt6, 4(t0)\n\taddi\tt0, t0, 8\n\tbne\tt1, t2, "), o += l, nl();
+        else t(":\n\tld\tt6, 0(t1)\n\taddi\tt1, t1, 8\n\tsd\tt6, 0(t0)\n\taddi\tt0, t0, 8\n\tbne\tt1, t2, "), o += l, nl();
         int at = 0;
         for (int z : {4, 2, 1})
           if (i.imm & z) {
@@ -526,7 +533,7 @@ struct R64Emit : Emit {
       guard.slot = (int32_t)f.objs.size();
       f.objs.push_back(x);
     }
-    if (f.vaobj >= 0) to += 8 * (8 - std::min(f.vaint, 8));
+    if (f.vaobj >= 0) to += xbytes * (8 - std::min(f.vaint, 8));
     whole = (to + 15) & ~15;
   }
 
@@ -559,14 +566,14 @@ struct R64Emit : Emit {
       if (cfi) t("\t.cfi_def_cfa s0, "), n(whole), nl();
     }
     if (f.guard) {
-      t("\tlga\tt4, __stack_chk_guard\n\tld\tt4, 0(t4)\n");
+      t("\tlga\tt4, __stack_chk_guard\n\t"), t(lx()), t("\tt4, 0(t4)\n");
       store(Itmp + 1, guard, 8);
     }
     if (f.vaobj >= 0) {
       Mem a;
       a.on = true;
       a.slot = f.vaobj;
-      for (int k = f.vaint; k < 8; k++) a.disp = 8 * k, store(A0 + k + 1, a, 8);
+      for (int k = f.vaint; k < 8; k++) a.disp = xbytes * k, store(A0 + k + 1, a, xbytes);
     }
     blocks();
     for (size_t q = 0; q < ord.size(); q++) {
@@ -609,11 +616,11 @@ struct R64Emit : Emit {
           if (many < 2048) t("\tsltiu\tt6, "), r(b.jreg), comma(), n(many), t("\n\tbeqz\tt6, "), lab(b.s1), nl();
           else number(T6 + 1, many), t("\tbgeu\t"), r(b.jreg), t(", t6, "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
-          t("\tlla\tt4, "), o += l, t("\n\tslli\tt6, "), r(b.jreg), t(", 3\n\tadd\tt6, t6, t4\n\tld\tt6, 0(t6)\n\tjr\tt6\n");
+          t("\tlla\tt4, "), o += l, t("\n\tslli\tt6, "), r(b.jreg), t(rv32 ? ", 2\n\tadd\tt6, t6, t4\n\tlw\tt6, 0(t6)\n\tjr\tt6\n" : ", 3\n\tadd\tt6, t6, t4\n\tld\tt6, 0(t6)\n\tjr\tt6\n");
           Text save;
           save.swap(o);
           t(".p2align 3\n"), o += l, t(":\n");
-          for (int32_t x : b.tab) t("\t.quad "), lab(x), nl();
+          for (int32_t x : b.tab) t(rv32 ? "\t.word " : "\t.quad "), lab(x), nl();
           jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
