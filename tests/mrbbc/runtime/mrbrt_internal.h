@@ -1016,7 +1016,12 @@ RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
+#if !MRBBC_NO_WORLD_IMAGE
 RT_SHARED int random_default_used(void);
+#endif
 RT_SHARED long str_char_span(const MStr *s, long i);
 RT_SHARED int str_by_char(const MStr *s);
 #if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS

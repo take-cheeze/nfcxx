@@ -454,7 +454,12 @@ static MClass *class_registry = NULL;
 static MClass **class_index; /* open addressing, cix_size entries (a power of two); NULL until it is built */
 static size_t cix_size, cix_used, nclasses;
 static void class_index_add(MClass *c);
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void);
+#endif
 /* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
 static void register_class(MClass *c) {
   c->next = class_registry;
@@ -23480,9 +23485,6 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
  * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
  * first, as its lists keep them. */
 static const char *world_path, *world_at;
-#ifndef MRBBC_NO_WORLD_IMAGE
-#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
-#endif
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
 #if !MRBBC_NO_WORLD_IMAGE
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
@@ -23965,6 +23967,11 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
       }
 #if !MRBBC_NO_WORLD_IMAGE
       if (world_image_path != NULL) exit(world_image_write(world_image_path, id, argv, blk, argc, kw) ? 0 : 3);
+#else
+      (void)argv;
+      (void)blk;
+      (void)argc;
+      (void)kw;
 #endif
       if (world_file == NULL) exit(0);
       return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
@@ -29594,6 +29601,7 @@ static SubclassList *subclass_slot(SubclassList *t, size_t cap, const MClass *c)
   while (t[i].super != NULL && t[i].super != c) i = (i + 1) & (cap - 1);
   return &t[i];
 }
+#if !MRBBC_NO_WORLD_IMAGE
 static void subclass_forget(void) { /* the registry was put in another order (a world image's) */
   size_t i;
   for (i = 0; i < subclass_cap; i++) free(subclass_tbl[i].v);
@@ -29602,6 +29610,7 @@ static void subclass_forget(void) { /* the registry was put in another order (a 
   subclass_cap = subclass_used = 0;
   subclass_seen = NULL;
 }
+#endif
 static void subclass_add(MClass *c) {
   SubclassList *e;
   if (c->is_module || c->super == NULL) return;
@@ -44376,7 +44385,9 @@ typedef struct Fiber {
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
 /* the world image refuses an entry called in a fiber */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_in_fiber(void) { return cur_ctx != &root_ctx; }
+#endif
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -55643,7 +55654,9 @@ __attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args,
   gem_absent("mruby-random");
 }
 RT_ABSENT void random_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; gem_absent("mruby-random"); }
+#if !MRBBC_NO_WORLD_IMAGE
 RT_ABSENT int random_default_used(void) { return 0; }
+#endif
 RT_ABSENT int lazy_value(const MV *v) { (void)v; return 0; }
 RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
   (void)dst, (void)lz, (void)limit, (void)each_blk, (void)one;
