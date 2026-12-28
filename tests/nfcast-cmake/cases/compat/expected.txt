@@ -5,3 +5,5 @@ languages C;CXX; unparsed
 compiled FALSE, here
 copied flat/a.txt;to/from/a.txt;to/from/b.dat
 Ninja 1
+flags TRUE
+dependent OFF

@@ -40,3 +40,13 @@ message("copied ${copied}")
 
 message("${CMAKE_GENERATOR} ${CMAKE_COMPILER_IS_GNUCXX}")
 source_group(nothing FILES none)
+
+# COMPILE_DEFINITIONS are flags, passed as written
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/def.c" "#ifndef WANTED\n#error no\n#endif\nint main(void) { return 0; }\n")
+try_compile(ok2 "${CMAKE_CURRENT_BINARY_DIR}" SOURCES "${CMAKE_CURRENT_BINARY_DIR}/def.c" COMPILE_DEFINITIONS -DWANTED -pedantic)
+message("flags ${ok2}")
+
+# an unset variable in a list of conditions is false
+include(CMakeDependentOption)
+cmake_dependent_option(DEP "d" ON "BUILD_TESTING;CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR" OFF)
+message("dependent ${DEP}")

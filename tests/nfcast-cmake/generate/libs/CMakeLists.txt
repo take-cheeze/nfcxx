@@ -20,3 +20,12 @@ add_custom_command(TARGET app POST_BUILD COMMAND app > gen.txt COMMENT "running 
 install(TARGETS shared EXPORT libs INCLUDES DESTINATION include)
 install(FILES shared.h TYPE INCLUDE)
 export(EXPORT libs FILE libs-targets.cmake NAMESPACE libs::)
+
+# left out of "all": this source does not compile
+add_library(broken STATIC EXCLUDE_FROM_ALL broken.cpp)
+
+# an ALIAS in a link list carries its target's usage requirements
+add_library(iface INTERFACE)
+target_compile_definitions(iface INTERFACE FROM_ALIAS)
+add_library(libs::iface ALIAS iface)
+target_link_libraries(app PRIVATE libs::iface)

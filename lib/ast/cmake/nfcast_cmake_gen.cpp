@@ -205,7 +205,9 @@ class Ninja {
 
   std::optional<std::string> topvar(const std::string& name) { return I_.get(*I_.top, name); }
 
-  // A variable of the target's scope or the top one, when the target's own property is not set.
+  // A variable as its directory left it: CMake builds a directory's targets with the value at the end of the directory.
+  std::optional<std::string> dirvar(const Dir* d, const std::string& name) { return I_.get(*d->scope, name); }
+
   std::string prop(const Target* tg, const std::string& name) const {
     auto it = tg->props.find(name);
     return it == tg->props.end() ? std::string() : it->second;
@@ -429,10 +431,15 @@ class Ninja {
   }
 
   // ---- usage requirements ----
+  // The target a link item names; an ALIAS stands for its target, which has the properties.
+  Target* linked(const std::string& name) {
+    Target* x = I_.find_target(name);
+    return x && !x->alias_of.empty() ? I_.find_target(x->alias_of) : x;
+  }
   // The targets a target uses: its direct link libraries, and through their INTERFACE_LINK_LIBRARIES, the ones they publish.
   void usage_targets(const Target* tg, std::vector<const Target*>& out) {
     for (const std::string& e : split(prop_or(tg, "LINK_LIBRARIES"))) {
-      Target* x = I_.find_target(genex(e, tg, "", false));
+      Target* x = linked(genex(e, tg, "", false));
       if (!x) continue;
       if (std::find(out.begin(), out.end(), x) != out.end()) continue;
       out.push_back(x);
@@ -441,7 +448,7 @@ class Ninja {
   }
   void interface_closure(const Target* x, std::vector<const Target*>& out) {
     for (const std::string& e : split(prop_or(x, "INTERFACE_LINK_LIBRARIES"))) {
-      Target* y = I_.find_target(genex(e, x, "", true));
+      Target* y = linked(genex(e, x, "", true));
       if (!y || std::find(out.begin(), out.end(), y) != out.end()) continue;
       out.push_back(y);
       interface_closure(y, out);
@@ -457,7 +464,7 @@ class Ninja {
       for (const std::string& e : split(list)) {
         std::string v = genex(e, x, "", true);
         if (v.empty() || v == "debug" || v == "optimized" || v == "general") continue;
-        Target* y = I_.find_target(v);
+        Target* y = linked(v);
         if (y && y->type != "UTILITY" && y->type != "INTERFACE_LIBRARY") {
           std::string f = output(y);
           if (f.empty() || !seen.insert(f).second) continue;
@@ -512,11 +519,11 @@ class Ninja {
     if (std_.empty()) return "";
     return std::string("-std=") + (truthy(ext) ? "gnu" : "c") + (lang == "CXX" ? "++" : "") + std_;
   }
-  std::string build_type_flags(const std::string& lang) {
+  std::string build_type_flags(const Dir* d, const std::string& lang) {
     std::string cfg = upper(config_);
     if (cfg.empty()) return "";
-    std::string v = topvar("CMAKE_" + lang + "_FLAGS_" + cfg).value_or("");
-    if (!topvar("CMAKE_" + lang + "_FLAGS_" + cfg)) {
+    std::string v = dirvar(d, "CMAKE_" + lang + "_FLAGS_" + cfg).value_or("");
+    if (!dirvar(d, "CMAKE_" + lang + "_FLAGS_" + cfg)) {
       if (cfg == "DEBUG") v = "-g";
       else if (cfg == "RELEASE") v = "-O3 -DNDEBUG";
       else if (cfg == "MINSIZEREL") v = "-Os -DNDEBUG";
@@ -631,7 +638,7 @@ class Ninja {
     // link (or archive) edge
     std::vector<std::string> items, implicit;
     if (tg->type != "STATIC_LIBRARY") link_items(tg, items, implicit);
-    std::string flags = build_type_flags(lang);
+    std::string flags = build_type_flags(tg->dir, lang);
     std::string lf;
     for (const Target* u : uses) {
       for (const std::string& o : values(prop_or(u, "INTERFACE_LINK_OPTIONS"), u, lang, true)) lf += " " + o;
@@ -667,8 +674,10 @@ class Ninja {
     // the target's name, then "all"
     if (rel(file) != tg->name) emit_phony(tg->name, " " + path_escape(rel(file)), {});  // the file is its own name
     // the POST_BUILD stamps run after the link, and "all" builds them with it
-    for (const std::string& p : post_build) all_add(tg->dir, path_escape(p));
-    all_add(tg->dir, path_escape(rel(file)));
+    if (!truthy(prop_or(tg, "EXCLUDE_FROM_ALL"))) {  // else built only as what another target needs
+      for (const std::string& p : post_build) all_add(tg->dir, path_escape(p));
+      all_add(tg->dir, path_escape(rel(file)));
+    }
   }
 
   static std::string trim(const std::string& s) {
@@ -758,8 +767,8 @@ class Ninja {
     for (const std::string& p : plain) incs += " " + shell_word("-I" + p);
     for (const std::string& p : sys) incs += " -isystem " + shell_word(p);
     std::string flags = std_flag(tg, lang);
-    std::string bt = build_type_flags(lang);
-    std::string user = topvar("CMAKE_" + lang + "_FLAGS").value_or("");
+    std::string bt = build_type_flags(tg->dir, lang);
+    std::string user = dirvar(tg->dir, "CMAKE_" + lang + "_FLAGS").value_or("");
     std::string all;
     auto put = [&](const std::string& s) {
       if (!s.empty()) all += (all.empty() ? "" : " ") + s;
@@ -906,7 +915,7 @@ class Ninja {
     };
     for (Target* tg : I_.target_order) {
       if (tg->dir != d || !tg->alias_of.empty() || tg->imported || tg->type == "UTILITY" || tg->type == "INTERFACE_LIBRARY") continue;
-      if (!prop_or(tg, "EXCLUDE_FROM_ALL").empty()) continue;  // built by name only
+      if (truthy(prop_or(tg, "EXCLUDE_FROM_ALL"))) continue;  // built by name only
       std::string f = output(tg);
       if (!f.empty()) add(path_escape(rel(f)));
     }

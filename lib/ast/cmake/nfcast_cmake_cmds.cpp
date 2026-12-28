@@ -1193,13 +1193,15 @@ TryOpts try_options(Impl& I, Task& t, Args& a, std::size_t first, const char* cm
       if (name == "INCLUDE_DIRECTORIES") {
         for (const std::string& d : State::split_list(value)) o.flags.push_back("-I" + sh_quote(d));
       } else if (name == "COMPILE_DEFINITIONS") {
-        for (const std::string& d : State::split_list(value)) o.defs.push_back(d.compare(0, 2, "-D") == 0 ? d : "-D" + d);
+        for (const std::string& d : State::split_list(value)) o.defs.push_back(sh_quote(d));  // flags, as written
       } else if (name == "LINK_LIBRARIES") {
         for (const std::string& l : State::split_list(value)) o.libs.push_back(sh_quote(l));
       } else if (name.size() > 6 && name.compare(0, 5, "CMAKE") == 0 && name.find("FLAGS") != std::string::npos) {
         o.flags.push_back(value);
       }
-    } else if (section == "COMPILE_DEFINITIONS") o.defs.push_back(x.compare(0, 2, "-D") == 0 ? x : "-D" + x);
+    } else if (section == "COMPILE_DEFINITIONS") {
+      for (const std::string& d : State::split_list(x)) o.defs.push_back(sh_quote(d));
+    }
     else if (section == "LINK_LIBRARIES") o.libs.push_back(sh_quote(x));
     else if (section == "LINK_OPTIONS") o.link_opts.push_back(sh_quote(x));
     else if (section == "ARGS") o.run_args.push_back(sh_quote(x));
@@ -1365,6 +1367,8 @@ void b_add_subdirectory(Impl& I, Task& t, const Cmd& c, Args& a) {
   d->source = src;
   d->binary = bin;
   d->parent = parent;
+  if (std::find(a.begin() + 1, a.end(), "EXCLUDE_FROM_ALL") != a.end() || parent->props.count("EXCLUDE_FROM_ALL"))
+    d->props["EXCLUDE_FROM_ALL"] = "1";
   for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
                         "LINK_DIRECTORIES"}) {
     auto it = parent->props.find(p);
@@ -2150,6 +2154,7 @@ Target* Impl::add_target(Task& t, const std::string& name, const std::string& ty
   tg->name = name;
   tg->type = type;
   tg->dir = dir_of(t);
+  if (tg->dir->props.count("EXCLUDE_FROM_ALL")) tg->props["EXCLUDE_FROM_ALL"] = "1";
   if (type != "INTERFACE_LIBRARY" && type != "UTILITY") {
     for (const char* p : {"INCLUDE_DIRECTORIES", "SYSTEM_INCLUDE_DIRECTORIES", "COMPILE_DEFINITIONS", "COMPILE_OPTIONS", "LINK_OPTIONS",
                           "LINK_DIRECTORIES"}) {
@@ -2711,6 +2716,18 @@ void dir_append(Impl& I, Task& t, const char* prop, const std::vector<std::strin
   else cur = before ? v + ";" + cur : cur + ";" + v;
 }
 
+// The directory's definitions are those at its end: the targets it has already get them too.
+void dir_define(Impl& I, Task& t, const char* prop, const std::vector<std::string>& vals) {
+  dir_append(I, t, prop, vals);
+  const std::string add = join(vals);
+  if (add.empty()) return;
+  for (Target* tg : I.dir_of(t)->targets) {
+    if (tg->imported || !tg->alias_of.empty() || tg->type == "INTERFACE_LIBRARY" || tg->type == "UTILITY") continue;
+    std::string& cur = tg->props[prop];
+    cur += (cur.empty() ? "" : ";") + add;
+  }
+}
+
 void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
   bool before = false, system = false;
   std::vector<std::string> v;
@@ -2736,7 +2753,7 @@ void b_include_directories(Impl& I, Task& t, const Cmd&, Args& a) {
     cur = cur.empty() ? add : before ? add + ";" + cur : cur + ";" + add;
   }
 }
-void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_DEFINITIONS", a); }
+void b_add_compile_definitions(Impl& I, Task& t, const Cmd&, Args& a) { dir_define(I, t, "COMPILE_DEFINITIONS", a); }
 void b_add_compile_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "COMPILE_OPTIONS", a); }
 void b_add_link_options(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_OPTIONS", a); }
 void b_link_directories(Impl& I, Task& t, const Cmd&, Args& a) {
@@ -2753,8 +2770,8 @@ void b_add_definitions(Impl& I, Task& t, const Cmd&, Args& a) {
       defs.push_back(s.substr(2));
     else opts.push_back(s);
   }
-  dir_append(I, t, "COMPILE_DEFINITIONS", defs);
-  dir_append(I, t, "COMPILE_OPTIONS", opts);
+  dir_define(I, t, "COMPILE_DEFINITIONS", defs);
+  dir_define(I, t, "COMPILE_OPTIONS", opts);  // a flag of add_definitions() reaches them too
 }
 void b_link_libraries(Impl& I, Task& t, const Cmd&, Args& a) { dir_append(I, t, "LINK_LIBRARIES", a); }
 void b_noop(Impl&, Task&, const Cmd&, Args&) {}
