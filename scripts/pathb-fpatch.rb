@@ -21,8 +21,9 @@ class PathbFpatch
   GEN = %w[scripts/pathb-fpatch.rb scripts/pathb-ssa-build scripts/pathb-ssa.rb scripts/pathb-ssa-qbe.rb
            scripts/pathb-egraph.rb scripts/pathb-nothrow.rb build/pathb-cg/pathb-cg].freeze
 
-  def initialize(state, opts, src, out)
-    @state, @opts, @src, @out = state, opts, src, out
+  # debug: -g, a line table (pathb-cc's: the IR's (loc ...) statements, and pathb-ssa-build --debug-lines)
+  def initialize(state, opts, src, out, debug: false)
+    @state, @opts, @src, @out, @debug = state, opts, src, out, debug
     FileUtils.mkdir_p(state)
   end
 
@@ -67,7 +68,7 @@ class PathbFpatch
   # What the kept state was made with: the options, the source's name and the code generator.
   def stamp
     d = Digest::SHA256.new
-    d << Marshal.dump([@opts, @src, Dir.pwd, nfcxx_env_lines])
+    d << Marshal.dump([@opts, @debug, @src, Dir.pwd, nfcxx_env_lines])
     GEN.each { |f| p = File.join(ROOT, f); d << (File.file?(p) ? Digest::SHA256.file(p).hexdigest : "-") }
     d.hexdigest
   end
@@ -83,7 +84,7 @@ class PathbFpatch
     vec = file("vec")
     FileUtils.rm_f(vec)
     system({ "NFCXX_IR_VEC_HELPERS" => vec }, File.join(ROOT, "scripts", "pathb-dump.rb"), "--ir", "--ir-noinline",
-           "--ir-fresh", *@opts, @src, out: ir) or exit(1)
+           "--ir-fresh", *(@debug ? ["--ir-loc"] : []), *@opts, @src, out: ir) or exit(1)
     die("GNU vector helpers are not supported") if File.size?(vec)
     name_constants(ir)
     ir
@@ -110,7 +111,7 @@ class PathbFpatch
     FileUtils.rm_f(nothrow)
     hook = File.join(ROOT, "scripts", "pathb-fpatch-hook.rb")
     run({ "NFCXX_FPATCH_NOTHROW" => nothrow }, RbConfig.ruby, "-r", hook, File.join(ROOT, "scripts", "pathb-ssa-build"),
-        *SSA_FLAGS, *extra, "-o", asm, ir)
+        *SSA_FLAGS, *(@debug ? ["--debug-lines"] : []), *extra, "-o", asm, ir)
     File.readlines(nothrow, chomp: true)
   end
 
@@ -162,11 +163,15 @@ class PathbFpatch
 
   # ---- the assembly
 
-  Asm = Struct.new(:blocks, :tail)
+  # files: the line table's source files (-g), name => number; their .file lines are taken out of the blocks and tail
+  Asm = Struct.new(:blocks, :tail, :files)
+  FILE_LINE = /^\.file (\d+) ("(?:[^"\\\n]|\\.)*")\n/
 
   # A block: [kind, names, text]; kind :function or :data. The tail is what follows the last definition.
   def read_asm(path)
-    parts = File.binread(path).split("\n\n", -1)
+    text = File.binread(path)
+    files = text.scan(FILE_LINE).to_h { |n, name| [name, n.to_i] }
+    parts = text.gsub(FILE_LINE, "").split("\n\n", -1)
     last = parts.rindex { |p| p.end_with?("*/") && p.match?(%r{/\* end (?:function \S+|data) \*/\z}) }
     die("unexpected assembly in #{path}") unless last
     blocks = parts[0..last].map do |text|
@@ -179,7 +184,7 @@ class PathbFpatch
         die("unexpected block in #{path}: #{text[0, 80].inspect}")
       end
     end
-    Asm.new(blocks, parts[(last + 1)..].join("\n\n"))
+    Asm.new(blocks, parts[(last + 1)..].join("\n\n"), files)
   end
 
   # ---- the patch
@@ -211,10 +216,13 @@ class PathbFpatch
     changed = new.functions.keys.reject { |n| old.functions[n] == new.functions[n] }
     # (what the full build left out as unused, and the changed code now uses, is compiled with it)
     globals = new.named.keys.grep(/\A(?:global|data) /).to_h { |k| [k.split(" ", 2).last, new.named[k]] }
-    set = changed.to_h { |n| [n, true] }
+    moved = relocate(base, old, new, changed)
+    changed -= moved
+    # (not a static or weak one that the kept code left out as unused, unless what is compiled now uses it: found below)
+    work = changed.select { |n| defined[sym(n)] || !new.functions[n].match?(/\((?:static|weak)\)/) }
+    set = work.to_h { |n| [n, true] }
     seen = {}
     needed = {}   # the globals among them
-    work = changed.dup
     until work.empty?
       n = work.pop
       refs(new.functions[n] || globals[n]).each do |r|
@@ -230,8 +238,13 @@ class PathbFpatch
         end
       end
     end
+    say "#{moved.size} moved: line numbers rewritten" unless moved.empty?
     if set.empty?
       say "no function changed (#{since(t)})"
+      unless moved.empty?
+        File.binwrite(file("spliced.s"), text_of(base.files, base.blocks.map(&:last), base.tail))
+        replace_unit
+      end
       assemble(file("unit.s"), @out)
       return keep(new_path, nothrow.keys)
     end
@@ -254,13 +267,50 @@ class PathbFpatch
     out = splice(base, read_asm(file("patch.s")), set.keys, globals, needed, defined)
     File.binwrite(file("spliced.s"), out)
     assemble(file("spliced.s"), @out)
-    FileUtils.rm_f(file("stamp"))
-    File.rename(file("spliced.s"), file("unit.s"))
+    replace_unit
     keep(new_path, (nothrow.keys + found).uniq)
     say "splice and assemble #{since(t)}"
   end
 
   def refuse(why) = raise(Refuse, why)
+
+  # (the kept state is invalid from here until keep has written the stamp again)
+  def replace_unit
+    FileUtils.rm_f(file("stamp"))
+    File.rename(file("spliced.s"), file("unit.s"))
+  end
+
+  LOC = /\(loc ("(?:[^"\\\n]|\\.)*") (\d+)\)/
+
+  # -g: the functions of CHANGED that differ in line numbers only. Their .loc lines in BASE are rewritten, so they are not
+  # compiled again. One that has a .loc the IR's lines do not explain stays in CHANGED.
+  def relocate(base, old, new, changed)
+    return [] unless @debug
+
+    names = base.files.invert
+    blocks = base.blocks.select { |b| b[0] == :function }.to_h { |b| [b[1].first, b] }
+    changed.select do |n|
+      from = old.functions[n]
+      to = new.functions[n]
+      block = blocks[sym(n)]
+      next false unless from && block && from.gsub(LOC) { "(loc #{$1})" } == to.gsub(LOC) { "(loc #{$1})" }
+
+      map = {}
+      ok = from.scan(LOC).zip(to.scan(LOC)).all? { |(f, a), (_, b)| (map[[f, a.to_i]] ||= b.to_i) == b.to_i }
+      text = block[2].gsub(/^(\t\.loc (\d+) )(\d+)$/) do
+        line = map[[names[$2.to_i], $3.to_i]]
+        ok &&= !line.nil?
+        "#{$1}#{line}"
+      end
+      block[2] = text if ok && block[2].scan(/^\t\.loc /).size == block[2].scan(/^\t\.loc \d+ \d+$/).size
+      block[2].equal?(text)
+    end
+  end
+
+  def text_of(files, blocks, tail)
+    head = files.map { |name, n| ".file #{n} #{name}\n" }.join
+    "#{head}#{blocks.join("\n\n")}\n\n#{tail}"
+  end
 
   # The kept code has no unwind entries around calls of the functions in NOTHROW. A changed one of them must still let no
   # exception out: noexcept, or calling only functions that do not (the others that changed are checked the same way).
@@ -290,7 +340,11 @@ class PathbFpatch
       labels.each { |l| rename[l] = "#{l}.#{tag}" unless globals.key?(l.gsub("_x24_", "$")) }
     end
     literal = rename.empty? ? nil : /(?<![\w.$"])(?:#{rename.keys.sort_by { |k| -k.size }.map { |k| Regexp.escape(k) }.join("|")})(?![\w.$])/
+    # the patch numbers its source files on its own: .loc takes the kept assembly's number, a new file gets the next
+    files = base.files.dup
+    number = patch.files.to_h { |name, n| [n, files[name] ||= files.values.max.to_i + 1] }
     fix = lambda do |text|
+      text = text.gsub(/^(\t\.loc )(\d+)(?= )/) { "#{$1}#{number.fetch($2.to_i) { refuse("a .loc with no .file") }}" }
       text = text.gsub(/(?<![\w$.])\.L[A-Za-z_]+[\w]*/) { "#{$&}_#{tag}" }
       literal ? text.gsub(literal) { rename[$&] } : text
     end
@@ -325,7 +379,7 @@ class PathbFpatch
     end
     blocks.concat(data).concat(helpers).concat(text.values)
     body = blocks.join("\n\n")
-    "#{body}\n\n#{merge_tail(body, base.tail, fix.call(patch.tail))}"
+    text_of(files, blocks, merge_tail(body, base.tail, fix.call(patch.tail)))
   end
 
   # The tail of the kept assembly, with what only the patch's tail has: constants, weak marks, DW.ref cells.
@@ -349,15 +403,17 @@ end
 
 if $PROGRAM_NAME == __FILE__
   state = out = src = nil
-  full = false
+  full = debug = false
   opts = []
   args = ARGV.dup
-  # the front end's options (what nfcxx passes for a plain compile); the code generator's (-g, --pic, --avx2) are not taken
+  # the front end's options (what nfcxx passes for a plain compile); of the code generator's only -g (--pic and --avx2 are not)
   until args.empty?
     case (a = args.shift)
     when /\A--state=/ then state = a.delete_prefix("--state=")
     when "-o" then out = args.shift
     when "--full" then full = true
+    when "-g", /\A-g[1-3]\z/, "-ggdb", /\A-ggdb[1-3]\z/ then debug = true
+    when "-g0", "-ggdb0" then debug = false
     when "-I", "-D", "-U" then opts << "#{a}#{args.shift}"
     when "-include", "-isystem", "-idirafter" then opts.push(a, args.shift.to_s)
     when /\A-[IDU]./, /\A-std=/, /\A-isystem./, /\A-idirafter./, /\A--diag_/, "-w", "--no_rtti", "--no_exceptions", "--short_enums",
@@ -374,7 +430,7 @@ if $PROGRAM_NAME == __FILE__
     exit 3
   end
   begin
-    PathbFpatch.new(state, opts, src, out).build(full)
+    PathbFpatch.new(state, opts, src, out, debug: debug).build(full)
   rescue StandardError => e
     warn "pathb-fpatch: #{e.class}: #{e.message}"
     exit 3

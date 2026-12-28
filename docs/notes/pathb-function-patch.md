@@ -9,7 +9,7 @@ one C++ unit on x86-64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimen
 It applies to Path B `-c` compiles of C++ sources; one DIR serves a whole build (the state is kept per source and output).
 The objects are unoptimised, and the compile cache is neither read nor written. The tool takes the front end's options
 (`-std`, `-I`, `-D`, `-U`, `-include`, `-isystem`, `-fno-exceptions`, `-fno-rtti` and the like); with a code generation
-option (`-g`, `-fPIC`, `-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
+option (`-fPIC`, `-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
 `-O` flags are not passed on by the driver to Path B and do not turn patching off.
 
 Through the driver on an idle 4-core machine (`opt.cpp`, one function edited): 2.1 s, against 5.9 to 6.2 s for a normal
@@ -63,6 +63,16 @@ The patch run is about 1.5 s of front end, 0.25 s of comparing, 0.2 s of code ge
 assembling. The front end is what is left to speed up. The first (full) run of `pathb-fpatch.rb` took 9.5 to 12 s.
 With the compiled helpers or YJIT the full builds would be faster and the gap smaller; this was not measured.
 
+## `-g`
+
+`-g` gives the line table `pathb-cc` gives (the IR's `(loc ...)` statements and `pathb-ssa-build --debug-lines`). A patch
+numbers its source files on its own, so its `.loc` lines take the kept assembly's file numbers. A function whose IR
+differs in line numbers only is not compiled again: its `.loc` lines are rewritten (one with a `.loc` the IR's lines do
+not explain is compiled). `tests/pathb-fpatch/run.sh` compares the patched line table with a full build's.
+
+On `opt.cpp` with `-g`: a normal build 6.9 s, the first with `--patch-state` 11.2 s, a same-line edit 2.2 s, and a line
+added at line 265 (163 functions move) 2.2 s (5.9 s when they were compiled again).
+
 ## What is refused or handled
 
 | case | what happens |
@@ -77,7 +87,7 @@ With the compiled helpers or YJIT the full builds would be faster and the gap sm
 | changed linkage, an external function removed | full build |
 | `asm`, `section`, `constructor`, `destructor`, `alias` on a changed function | full build |
 | GNU vector types that need helpers | the tool stops |
-| `-g`, sanitizers, `--profile`, `-fPIC`, other targets | not offered |
+| sanitizers, `--profile`, `-fPIC`, other targets | not offered |
 
 ## Closed world (mrbbc, bc2cpp)
 

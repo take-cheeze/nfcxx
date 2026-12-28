@@ -75,7 +75,7 @@ dbuild; dcheck edit "1 to compile"
 sed -i 's/return x + 41;/return x + 43;/' unit.cpp
 dbuild -MMD; dcheck dep-file "1 to compile"
 grep -q unit.cpp unit.d || { echo "FAIL driver: no dependency file"; fail=1; }
-dbuild -g; dcheck unsupported-option "in full without it"
+dbuild -fPIC; dcheck unsupported-option "in full without it"
 dbuild --cache="$work/store"; dcheck with-cache "pathb-fpatch: "
 if [ -n "$(ls "$work/store/objects" 2>/dev/null)" ]; then echo "FAIL driver: a patched object was cached"; fail=1; fi
 # a source error is reported once, by the front end
@@ -84,4 +84,18 @@ if "$nfcxx" --backend=pathb --patch-state="$work/ps" -std=c++17 -c unit.cpp -o u
 elif [ "$(grep -cE 'errors? detected' log)" != 1 ]; then echo "FAIL driver: error not reported once"; cat log; fail=1; else echo "ok driver error"; fi
 cp good.cpp unit.cpp
 dbuild; dcheck after-error "pathb-fpatch: "
+# -g: after patches the line table is a clean build's, also for the functions that only moved down
+lines() { readelf --debug-dump=decodedline "$1" | awk '$2 ~ /^[0-9]+$/ && $3 ~ /^(0x)?[0-9a-f]+$/ { print $1 ":" $2 }' | sort -u; }
+gcheck() { # NAME WANTED-LOG-TEXT
+  dcheck "$1" "$2"
+  "$nfcxx" --patch-state="$work/fresh-$1" -g -std=c++17 -c unit.cpp -o full.o 2> /dev/null
+  if [ -z "$(lines full.o)" ] || ! diff <(lines full.o) <(lines unit.o) > lines.diff; then echo "FAIL driver $1: line table"; head lines.diff; fail=1; else echo "ok driver $1 line table"; fi
+}
+dbuild -g; gcheck g-first "full build"
+sed -i 's/return x + 43;/return x + 47;/' unit.cpp
+dbuild -g; gcheck g-edit "1 to compile"
+sed -i '0,/^struct/s//\n\n\nstruct/' unit.cpp
+dbuild -g; gcheck g-moved "moved: line numbers rewritten"
+sed -i 's/return x + 47;/\n    return x + 53;/' unit.cpp
+dbuild -g; gcheck g-moved-and-edited "1 to compile"
 exit $fail
