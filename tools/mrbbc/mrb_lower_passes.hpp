@@ -3935,6 +3935,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     return !has_blk && (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
            sh.defined.count(name) == 0;
   };
+  // MIXIN_ONLY: these change which of two methods of a name a receiver finds, but give a name no method of their own. A name
+  // with one def in the program keeps it (sole_self_target); every other rule reads direct_disabled and stays off.
+  static const std::set<std::string> mixing = {"prepend", "extend", "instance_eval", "class_eval", "module_eval", "singleton_class"};
+  bool mixes = false;
   bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
   for (const mrb::Irep *irep : irep_tree(root)) {
     const std::vector<mrb::Insn> insns = decode_lowered(*irep);
@@ -4032,7 +4036,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const std::string &name = cs.name;
           const unsigned n = cs.n, k = cs.k, base = cs.base;
           const bool self_call = cs.self_call && in.op != mrb::OP_SSENDB;
-          if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
+          if (disabling.count(name) != 0 && !raising_eval(in, name)) {
+            if (mixing.count(name) != 0) mixes = true;
+            else sh.direct_disabled = true;
+          }
           if (name == "alias_method") {
             // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
             alias_method_call = true;
@@ -4096,6 +4103,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   }
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
   if (alias_method_def && alias_method_call) sh.direct_disabled = true;  // the program's own alias_method may alias any names
+  if (mixes && !sh.direct_disabled) sh.direct_disabled = sh.direct_mixin_only = true;
 }
 
 // Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
@@ -6275,8 +6283,49 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
   return arms;
 }
 
+// MIXIN_ONLY: the target of a self call under a program that prepends, extends or evals a block, or -1. The name has one
+// method in the whole program, written as a def in a class or module body, so whatever a mixin or an eval does to the chain,
+// no other method of the name is there to be found first: a second def (in a block, a module, a singleton) is a second
+// method, a define_method or attr_* outside a class body is dm_id or dyn_reader, and a removal or a computed send keeps
+// direct_disabled. Refused too for a name a builtin module or a native may bring.
+int sole_self_target(const Shared &sh, const Ctx &c, const std::string &name) {
+  if (g_module_mode || sh.dm_id >= 0 || sh.dm_dynamic || sh.dyn_names || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || mruby_builtin_name(name) ||
+      core_extra_method(name, 0) >= 0 || core_extra_method(name, 1) >= 0 || core_extra_method(name, 2) >= 0 || sh.direct_no_bind.count(name) != 0)
+    return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
+      name.rfind("initialize", 0) == 0)
+    return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  const mrb::Irep *owner = &c.irep;
+  if (c.kind == Kind::Block) {
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (sh.block_unsafe.count(&c.irep) != 0 || sh.block_unsafe_all || f == sh.frame_owner.end()) return -1;
+    owner = f->second;
+  } else if (c.kind != Kind::Method) {
+    return -1;
+  }
+  if (sh.instance_defs.count(owner) == 0) return -1;
+  const auto caller = sh.lexical.find(owner);
+  const auto named = sh.methods_named.find(name);
+  if (caller == sh.lexical.end() || caller->second.empty() || named == sh.methods_named.end()) return -1;
+  const std::set<int> ids(named->second.begin(), named->second.end());
+  if (ids.size() != 1) return -1;
+  const int m = *ids.begin();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0 || !method_bindable(sh, m, -1))
+    return -1;
+  const std::string home = method_home_raw(sh, m);
+  if (home.empty() || (home != caller->second && !on_caller_chain(sh, caller->second, home))) return -1;
+  return m;
+}
+
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends) return -1;
+  if (sh.direct_mixin_only) return sole_self_target(sh, c, name);
   return direct_target_under(sh, c, name, sh.direct_disabled, sh.direct_no_subclass, sh.direct_no_bind);
 }
 
