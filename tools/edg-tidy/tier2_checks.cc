@@ -336,114 +336,12 @@ void qualify_as_written(const std::string &head, Diagnostic &d) {
   }
 }
 
-}  // namespace
-
-void warmup_host_toolchain() {
-  (void)get_host_toolchain();
-}
-
-bool run_tier2_checks(const SourceBuffer &buf,
-                      bool is_cpp,
-                      bool is_cuda,
-                      const std::vector<std::string> &extra_flags,
-                      const std::string &edg_base_dir,
-                      const CheckFilter &filter,
-                      std::vector<Diagnostic> &out_diags) {
-  bool any_tier2 = false;
-  for (const auto &ci : all_checks()) {
-    if (ci.tier == 2 && filter.is_enabled(ci.name)) {
-      any_tier2 = true;
-      break;
-    }
-  }
-  if (!any_tier2) return true;
-
-  /* Check if user specified -std= */
-  std::string std_flag;
-  bool effective_cpp = is_cpp;
-  for (const auto &f : extra_flags) {
-    bool cpp_ov = effective_cpp;
-    std::string mapped = map_std_flag(f, cpp_ov);
-    if (!mapped.empty()) {
-      std_flag = mapped;
-      effective_cpp = cpp_ov;
-    }
-  }
-
-  const auto &tc = get_host_toolchain();
-
-  std::vector<std::string> args;
-  args.push_back("edg-tidy");
-  args.push_back("-w"); /* suppress EDG's own compiler warnings */
-  /* Keep unreferenced entities in the IL: they are checked too. */
-  args.push_back("--no_remove_unneeded_entities");
-  args.push_back("-D_POSIX_SOURCE");
-  args.push_back("-D__CHAR_BIT__=8");
-
-  /* Set EDG_BASE if we have an edg-base directory; else disable predefined macro file */
-  bool have_base = false;
-  if (!edg_base_dir.empty()) {
-    struct stat st;
-    if (stat(edg_base_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-      setenv("EDG_BASE", edg_base_dir.c_str(), 1);
-      have_base = true;
-    }
-  }
-  if (!have_base) {
-    args.push_back("--clear_flag=use_predefined_macro_file");
-  }
-
-  if (effective_cpp) {
-    args.push_back(std_flag.empty() ? "--c++23" : std_flag);
-    args.push_back("--g++");
-    args.push_back("-tused");
-  } else {
-    args.push_back("--c");
-    args.push_back(std_flag.empty() ? "--c23" : std_flag);
-    args.push_back("--gcc");
-  }
-  if (is_cuda) {
-    args.push_back("--cuda");
-  }
-  if (!tc.gnu_version.empty()) {
-    args.push_back("--gnu_version=" + tc.gnu_version);
-  }
-
-  /* User / compile_commands flags */
-  for (size_t i = 0; i < extra_flags.size(); ++i) {
-    const std::string &f = extra_flags[i];
-    if (f.rfind("-std=", 0) == 0) continue; /* already mapped */
-    if (f == "-x" && i + 1 < extra_flags.size()) {
-      ++i;
-      continue;
-    }
-    args.push_back(f);
-  }
-
-  /* Host GCC/libstdc++ system include paths */
-  const auto &sys_incs = effective_cpp ? tc.cxx_sys_includes : tc.c_sys_includes;
-  for (const auto &d : sys_incs) {
-    args.push_back("--sys_include=" + d);
-  }
-  if (have_base) {
-    args.push_back("--sys_include=" + edg_base_dir + "/include");
-  }
-
-  args.push_back(buf.path);
-
-  std::vector<char *> argv;
-  argv.reserve(args.size() + 1);
-  for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
-  argv.push_back(nullptr);
-
-  EdgSemanticDiag *sem_diags = nullptr;
-  size_t sem_count = 0;
-  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(),
-                                           &sem_diags, &sem_count);
-
-  const std::string code = sem_count != 0 ? code_only(buf.text) : std::string();
-  for (size_t i = 0; i < sem_count; ++i) {
-    const EdgSemanticDiag &sd = sem_diags[i];
+/* Filters and places the diagnostics of the file in `buf`, by its text. */
+void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDiag *> &sem_diags,
+                 const CheckFilter &filter, std::vector<Diagnostic> &out_diags) {
+  const std::string code = code_only(buf.text);
+  for (const EdgSemanticDiag *one : sem_diags) {
+    const EdgSemanticDiag &sd = *one;
     if (!sd.check || !filter.is_enabled(sd.check)) continue;
     Diagnostic d;
     d.file = buf.path;
@@ -546,7 +444,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
       qualify_as_written(buf.text.substr(s, at - s), d);
       move_to(buf.text, s, d);
       /* One per declaration. */
-      if (!out_diags.empty() && out_diags.back().check == d.check && out_diags.back().line == d.line &&
+      if (!out_diags.empty() && out_diags.back().file == d.file && out_diags.back().check == d.check &&
+          out_diags.back().line == d.line &&
           out_diags.back().col == d.col) {
         continue;
       }
@@ -598,6 +497,132 @@ bool run_tier2_checks(const SourceBuffer &buf,
       }
     }
     out_diags.push_back(std::move(d));
+  }
+
+}
+
+}  // namespace
+
+void warmup_host_toolchain() {
+  (void)get_host_toolchain();
+}
+
+bool any_semantic_check(const CheckFilter &filter) {
+  for (const auto &ci : all_checks()) {
+    if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
+  }
+  return false;
+}
+
+bool run_tier2_checks(const SourceBuffer &buf,
+                      bool is_cpp,
+                      bool is_cuda,
+                      const std::vector<std::string> &extra_flags,
+                      const std::string &edg_base_dir,
+                      const CheckFilter &filter,
+                      const std::vector<std::string> &headers,
+                      std::vector<Diagnostic> &out_diags,
+                      std::vector<std::string> &crashed) {
+  if (!any_semantic_check(filter)) return true;
+
+  /* Check if user specified -std= */
+  std::string std_flag;
+  bool effective_cpp = is_cpp;
+  for (const auto &f : extra_flags) {
+    bool cpp_ov = effective_cpp;
+    std::string mapped = map_std_flag(f, cpp_ov);
+    if (!mapped.empty()) {
+      std_flag = mapped;
+      effective_cpp = cpp_ov;
+    }
+  }
+
+  const auto &tc = get_host_toolchain();
+
+  std::vector<std::string> args;
+  args.push_back("edg-tidy");
+  args.push_back("-w"); /* suppress EDG's own compiler warnings */
+  /* Keep unreferenced entities in the IL: they are checked too. */
+  args.push_back("--no_remove_unneeded_entities");
+  args.push_back("-D_POSIX_SOURCE");
+  args.push_back("-D__CHAR_BIT__=8");
+
+  /* Set EDG_BASE if we have an edg-base directory; else disable predefined macro file */
+  bool have_base = false;
+  if (!edg_base_dir.empty()) {
+    struct stat st;
+    if (stat(edg_base_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+      setenv("EDG_BASE", edg_base_dir.c_str(), 1);
+      have_base = true;
+    }
+  }
+  if (!have_base) {
+    args.push_back("--clear_flag=use_predefined_macro_file");
+  }
+
+  if (effective_cpp) {
+    args.push_back(std_flag.empty() ? "--c++23" : std_flag);
+    args.push_back("--g++");
+    args.push_back("-tused");
+  } else {
+    args.push_back("--c");
+    args.push_back(std_flag.empty() ? "--c23" : std_flag);
+    args.push_back("--gcc");
+  }
+  if (is_cuda) {
+    args.push_back("--cuda");
+  }
+  if (!tc.gnu_version.empty()) {
+    args.push_back("--gnu_version=" + tc.gnu_version);
+  }
+
+  /* User / compile_commands flags */
+  for (size_t i = 0; i < extra_flags.size(); ++i) {
+    const std::string &f = extra_flags[i];
+    if (f.rfind("-std=", 0) == 0) continue; /* already mapped */
+    if (f == "-x" && i + 1 < extra_flags.size()) {
+      ++i;
+      continue;
+    }
+    args.push_back(f);
+  }
+
+  /* Host GCC/libstdc++ system include paths */
+  const auto &sys_incs = effective_cpp ? tc.cxx_sys_includes : tc.c_sys_includes;
+  for (const auto &d : sys_incs) {
+    args.push_back("--sys_include=" + d);
+  }
+  if (have_base) {
+    args.push_back("--sys_include=" + edg_base_dir + "/include");
+  }
+
+  args.push_back(buf.path);
+
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+
+  EdgSemanticDiag *sem_diags = nullptr;
+  size_t sem_count = 0;
+  std::vector<const char *> header_paths;
+  for (const std::string &h : headers) header_paths.push_back(h.c_str());
+  const int status = edg_tidy_analyze_file(static_cast<int>(args.size()), argv.data(), header_paths.data(),
+                                           header_paths.size(), &sem_diags, &sem_count);
+
+  std::vector<std::vector<const EdgSemanticDiag *>> per_file(headers.size() + 1);
+  for (size_t i = 0; i < sem_count; ++i) {
+    const size_t file = static_cast<size_t>(sem_diags[i].header + 1);
+    if (sem_diags[i].check == nullptr) {
+      crashed.push_back(headers[file - 1]);
+    } else {
+      per_file[file].push_back(&sem_diags[i]);
+    }
+  }
+  if (!per_file[0].empty()) place_diags(buf, per_file[0], filter, out_diags);
+  for (size_t i = 0; i < headers.size(); ++i) {
+    SourceBuffer header;
+    if (!per_file[i + 1].empty() && header.load(headers[i])) place_diags(header, per_file[i + 1], filter, out_diags);
   }
 
   edg_tidy_free_diags(sem_diags, sem_count);

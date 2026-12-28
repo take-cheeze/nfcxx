@@ -22,6 +22,7 @@ Compiled into libedgtidy-fe.a with EDG_MAIN=edg_tidy_edg_main, with:
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,10 +176,24 @@ static void push_sem_diag(int check_kind, const char *check_name,
   EdgSemanticDiag *d = &g_diags[g_diag_count++];
   d->check_kind = check_kind;
   d->check = check_name;
+  d->header = -1;
   d->line = line;
   d->col = g_columns.byte_col(line, col);
   d->message = msg ? strdup(msg) : strdup("");
   d->entity_name = entity_name ? strdup(entity_name) : NULL;
+}
+
+/* The headers to report, and the one the current pass over the IL is for
+   (NULL: the primary file).  A pass sees its file as "the primary file". */
+static const char *const *g_headers = NULL;
+static size_t g_header_count = 0;
+static const char *g_target = NULL;
+static std::unordered_map<const void *, bool> g_target_files;
+
+/* The file the current pass reports, for the checks that read its text. */
+static const char *tidy_target_path(void) {
+  if (g_target != NULL) return g_target;
+  return il_header.primary_source_file != NULL ? il_header.primary_source_file->full_name : NULL;
 }
 
 static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out) {
@@ -187,7 +202,15 @@ static a_boolean tidy_in_primary(a_source_position *pos, a_line_number *line_out
   if (pos == NULL || pos->seq == 0) return FALSE;
   a_source_file_ptr sfp = conv_seq_to_file_and_line(pos->seq, &file_name, &full_name,
                                                     line_out, &at_end);
-  return sfp == il_header.primary_source_file;
+  if (g_target == NULL) return sfp == il_header.primary_source_file;
+  if (sfp == NULL || sfp == il_header.primary_source_file) return FALSE;
+  auto found = g_target_files.find(sfp);
+  if (found == g_target_files.end()) {
+    char *real = sfp->full_name != NULL ? realpath(sfp->full_name, NULL) : NULL;
+    found = g_target_files.emplace(sfp, real != NULL && strcmp(real, g_target) == 0).first;
+    free(real);
+  }
+  return found->second;
 }
 
 /* Trivial copyability from the IL.  The front end's own
@@ -3646,8 +3669,7 @@ void cpp_driver(void) {
   exp_system_header_name = FALSE;
 }
 
-void back_end(void) {
-  if (!g_semantic_active) return;
+static void tidy_run_pass(void) {
   std::unordered_set<const void *> visited;
   g_visited = &visited;
   std::vector<a_routine_ptr> order;
@@ -3659,6 +3681,103 @@ void back_end(void) {
   g_graph = NULL;
   g_graph_order = NULL;
   g_visited = NULL;
+}
+
+static bool tidy_write_all(int fd, const void *data, size_t size) {
+  const char *p = (const char *)data;
+  while (size > 0) {
+    const ssize_t n = write(fd, p, size);
+    if (n <= 0) return false;
+    p += n;
+    size -= (size_t)n;
+  }
+  return true;
+}
+
+static bool tidy_read_all(FILE *in, void *data, size_t size) {
+  return fread(data, 1, size, in) == size;
+}
+
+static bool tidy_read_string(FILE *in, char **out) {
+  size_t n = 0;
+  if (!tidy_read_all(in, &n, sizeof(n))) return false;
+  if (n == (size_t)-1) {
+    *out = NULL;
+    return true;
+  }
+  *out = (char *)calloc(n + 1, 1);
+  return *out != NULL && tidy_read_all(in, *out, n);
+}
+
+static void tidy_write_string(int fd, const char *s) {
+  const size_t n = s != NULL ? strlen(s) : (size_t)-1;
+  tidy_write_all(fd, &n, sizeof(n));
+  if (s != NULL) tidy_write_all(fd, s, n);
+}
+
+/* The pass for header `index`, in a child of its own: the checks keep state in
+   statics, which a fresh copy of the process starts without.  The findings come
+   back through a pipe. */
+static void tidy_run_header_pass(size_t index) {
+  int fd[2];
+  FILE *in = NULL;
+  pid_t pid = -1;
+  if (pipe(fd) == 0) {
+    pid = fork();
+    if (pid == 0) {
+      close(fd[0]);
+      g_target = g_headers[index];
+      g_columns.load(g_target);
+      g_diag_count = 0; /* the parent's findings so far are not this header's */
+      tidy_run_pass();
+      for (size_t i = 0; i < g_diag_count; ++i) {
+        const EdgSemanticDiag &d = g_diags[i];
+        tidy_write_all(fd[1], &d, sizeof(d));
+        tidy_write_string(fd[1], d.check);
+        tidy_write_string(fd[1], d.message);
+        tidy_write_string(fd[1], d.entity_name);
+      }
+      const EdgSemanticDiag end = {};
+      tidy_write_all(fd[1], &end, sizeof(end));
+      _exit(0);
+    }
+    close(fd[1]);
+    in = fdopen(fd[0], "rb");
+    if (in == NULL) close(fd[0]);
+  }
+  static std::unordered_set<std::string> names; /* check names outlive the diags */
+  bool complete = false;
+  EdgSemanticDiag d;
+  while (in != NULL && tidy_read_all(in, &d, sizeof(d))) {
+    if (d.check == NULL) {
+      complete = true;
+      break;
+    }
+    char *check = NULL, *message = NULL, *entity = NULL;
+    if (!tidy_read_string(in, &check) || !tidy_read_string(in, &message) ||
+        !tidy_read_string(in, &entity) || check == NULL) {
+      break;
+    }
+    push_sem_diag(d.check_kind, names.insert(check).first->c_str(), d.line, 1, message, entity);
+    g_diags[g_diag_count - 1].col = d.col; /* already a byte column */
+    g_diags[g_diag_count - 1].header = (int)index;
+    free(check);
+    free(message);
+    free(entity);
+  }
+  if (in != NULL) fclose(in);
+  if (pid > 0) waitpid(pid, NULL, 0);
+  if (!complete) {
+    push_sem_diag(EDG_SEM_PLAIN, NULL, 0, 1, "", NULL);
+    g_diags[g_diag_count - 1].header = (int)index;
+  }
+}
+
+void back_end(void) {
+  if (!g_semantic_active) return;
+  /* Before the primary file's pass, so that the children start clean. */
+  for (size_t i = 0; i < g_header_count; ++i) tidy_run_header_pass(i);
+  tidy_run_pass();
 }
 
 END_EDG_NAMESPACE
@@ -3739,6 +3858,7 @@ extern "C" void edg_tidy_free_tokens(EdgRawToken *tokens, size_t count) {
 }
 
 extern "C" int edg_tidy_analyze_file(int argc, char **argv,
+                                     const char *const *headers, size_t header_count,
                                      EdgSemanticDiag **out_diags, size_t *out_count) {
   static const int sigs[] = {SIGINT, SIGTERM, SIGXFSZ, SIGSEGV};
   struct sigaction saved[sizeof sigs / sizeof sigs[0]];
@@ -3750,6 +3870,8 @@ extern "C" int edg_tidy_analyze_file(int argc, char **argv,
   g_diag_count = 0;
   g_diag_cap = 0;
   g_semantic_active = 1;
+  g_headers = headers;
+  g_header_count = header_count;
   g_columns.load(argv[argc - 1]); /* the primary source file is last */
 
   fflush(stdout);
