@@ -85,3 +85,10 @@ data is built in full. The lowering itself must still run on the whole program e
 - Tested with the small unit of `tests/pathb-fpatch` (run results compared with g++), and on `opt.cpp` by comparing the
   symbol table of a patched object with a full build's. The patched `opt.o` was not run.
 - The test is not wired into CI. arm64 is not handled.
+
+## The patched object linked and run
+
+`tools/pathb-cg/opt.cpp` with a body edit in `count_uses` (patched: 1 function of 4902 compiled), linked with the rest of
+`pathb-cg` and `scripts/pathb-ldrt.rb`'s runtime: the edited code runs, and the output and status on the 25 inputs of
+`tests/pathb-cg/cases` are those of a g++ build (24 give assembly, one is refused by both).
+An edit that adds a call that may throw (`fputc`) to a function the kept code takes not to throw is built in full.
