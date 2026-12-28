@@ -79,23 +79,19 @@ ensure
 end
 
 # --borrow-in=FILE: waits for the compile beside this check to have written FILE. False when it wrote none (its front end failed, or
-# does not write it), when the compile ended and FILE.part has not grown for a minute (its writer died), or when the build is gone
-# (its directory, or for an hour): the check then runs the front end itself.
+# does not write it), ten minutes after the compile ended (its writer died), or when the build is gone (its directory, or for an
+# hour): the check then runs the front end itself.
 def borrow_ir_from(file)
   return false if file.empty?
 
-  size = -1
-  still = 0
+  after = 0
   720_000.times do
     return true if File.file?(file)
     return false if File.file?("#{file}.none") || !File.directory?(File.dirname(file))
 
-    if File.file?("#{file}.built")
-      now = File.size?("#{file}.part") || 0
-      still = now == size ? still + 1 : 0
-      size = now
-      return false if still >= 12_000
-    end
+    # (the printer may write nothing for minutes, so a FILE.part that does not grow says nothing about its writer)
+    after += 1 if File.file?("#{file}.built")
+    return false if after >= 120_000
     sleep 0.005
   end
   false
