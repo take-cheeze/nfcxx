@@ -69,6 +69,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"readability-magic-numbers", 1, false, nullptr},
       {"misc-redundant-expression", 1, false, nullptr},
       {"misc-definitions-in-headers", 1, false, nullptr},
+      {"misc-header-include-cycle", 1, false, nullptr},
       {"performance-inefficient-string-concatenation", 1, false, nullptr},
       {"performance-inefficient-vector-operation", 1, false, nullptr},
       {"google-build-using-namespace", 1, false, nullptr},
@@ -78,7 +79,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cppcoreguidelines-macro-usage", 1, false, nullptr},
       {"cppcoreguidelines-pro-type-const-cast", 1, false, nullptr},
       {"cppcoreguidelines-pro-type-reinterpret-cast", 1, false, nullptr},
-      {"cppcoreguidelines-pro-type-vararg", 1, false, nullptr},
+      {"cppcoreguidelines-pro-type-vararg", 2, false, nullptr},
       {"cppcoreguidelines-no-malloc", 1, false, nullptr},
       /* Wave 3 Tier 1 checks (+28 -> 85 total) */
       {"bugprone-bad-signal-to-kill-thread", 1, false, nullptr},
@@ -130,7 +131,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"google-readability-todo", 1, false, nullptr},
       {"misc-uniqueptr-reset-release", 1, false, nullptr},
       {"misc-new-delete-overloads", 1, false, nullptr},
-      {"misc-use-anonymous-namespace", 1, false, nullptr},
+      {"misc-use-anonymous-namespace", 2, false, nullptr},
       {"readability-function-size", 1, false, nullptr},
       {"readability-redundant-casting", 1, false, nullptr},
       {"readability-redundant-preprocessor", 1, false, nullptr},
@@ -141,7 +142,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"bugprone-redundant-branch-condition", 1, false, nullptr},
       {"bugprone-signal-handler", 1, false, nullptr},
       {"bugprone-suspicious-memory-comparison", 1, false, nullptr},
-      {"bugprone-switch-missing-default-case", 1, false, nullptr},
+      {"bugprone-switch-missing-default-case", 2, false, nullptr},
       {"bugprone-unhandled-self-assignment", 1, false, nullptr},
       {"cppcoreguidelines-avoid-do-while", 1, false, nullptr},
       {"hicpp-no-assembler", 1, false, nullptr},
@@ -214,7 +215,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"cert-dcl16-c", 1, true, "readability-uppercase-literal-suffix"},
       {"cppcoreguidelines-pro-type-cstyle-cast", 1, false, "google-readability-casting"},
       {"hicpp-no-malloc", 1, false, "cppcoreguidelines-no-malloc"},
-      {"hicpp-vararg", 1, false, "cppcoreguidelines-pro-type-vararg"},
+      {"hicpp-vararg", 2, false, "cppcoreguidelines-pro-type-vararg"},
       {"hicpp-use-auto", 1, false, "modernize-use-auto"},
       {"hicpp-use-emplace", 1, false, "modernize-use-emplace"},
       {"cppcoreguidelines-avoid-magic-numbers", 1, false, "readability-magic-numbers"},
@@ -469,6 +470,46 @@ static bool renames(const std::string &name) {
     if (name == n) return true;
   }
   return false;
+}
+
+/* Names clang-tidy 23 does not have, and aliases whose diagnostics are not the check's own (other
+   options, or another check upstream): none of these joins the `[a,b]` list of a diagnostic. */
+static bool joins(const std::string &name) {
+  if (name.compare(0, 6, "hicpp-") == 0) return false;
+  static const char *const kNever[] = {
+      "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
+      "cppcoreguidelines-pro-type-cstyle-cast", "google-runtime-operator", "cert-oop57-cpp",
+      "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
+      "cppcoreguidelines-non-private-member-variables-in-classes"};
+  for (const char *n : kNever) {
+    if (name == n) return false;
+  }
+  return true;
+}
+
+std::vector<std::string> CheckFilter::reported_names(const std::string &check) const {
+  std::vector<std::string> names;
+  auto named = [&](const std::string &name) {
+    bool state = false;
+    for (const auto &r : rules_) {
+      if (glob_match(r.pattern, name)) state = r.enable;
+    }
+    return state;
+  };
+  if (rules_.empty()) return {check};
+  /* These two are hicpp names upstream only under the other spelling. */
+  const bool primary = named(check) && check != "hicpp-signed-bitwise" && check != "hicpp-exception-baseclass";
+  if (primary) names.push_back(check);
+  for (const auto &ci : all_checks()) {
+    if (ci.alias_of == nullptr || check != ci.alias_of || !named(ci.name)) continue;
+    const std::string name = ci.name;
+    /* Alone, these two keep the check's own name, as they did before. */
+    if (!primary && (name == "cert-dcl16-c" || name == "cert-dcl59-cpp")) continue;
+    if (joins(name) || (!primary && renames(name))) names.push_back(name);
+  }
+  if (names.empty()) return {check};
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 std::string CheckFilter::reported_name(const std::string &check) const {
@@ -732,8 +773,39 @@ std::vector<std::string> option_list(const std::string &check, const std::string
   return out;
 }
 
+namespace {
+
+/* readability-identifier-naming has the same options for every kind. */
+std::vector<KnownOption> with_naming_options(std::vector<KnownOption> options) {
+  static const char *const kinds[] = {
+      "AbstractClass", "Class", "ClassConstant", "ClassMember", "ClassMethod", "Concept", "Constant",
+      "ConstantMember", "ConstantParameter", "ConstantPointerParameter", "ConstexprFunction",
+      "ConstexprMethod", "ConstexprVariable", "Enum", "EnumConstant", "Function", "GlobalConstant",
+      "GlobalConstantPointer", "GlobalFunction", "GlobalPointer", "GlobalVariable", "InlineNamespace",
+      "LocalConstant", "LocalConstantPointer", "LocalPointer", "LocalVariable", "MacroDefinition",
+      "Member", "Method", "Namespace", "Parameter", "ParameterPack", "PointerParameter", "PrivateMember",
+      "PrivateMethod", "ProtectedMember", "ProtectedMethod", "PublicMember", "PublicMethod",
+      "ScopedEnum", "ScopedEnumConstant", "StaticConstant", "StaticVariable", "Struct",
+      "TemplateParameter", "TemplateTemplateParameter", "TypeAlias", "TypeTemplateParameter",
+      "Typedef", "Union", "ValueTemplateParameter", "Variable", "VirtualMethod"};
+  static std::vector<std::string> names = [] {
+    std::vector<std::string> v;
+    for (const char *k : kinds) {
+      for (const char *part : {"Case", "Prefix", "Suffix", "IgnoredRegexp"}) v.push_back(std::string(k) + part);
+    }
+    return v;
+  }();
+  for (const std::string &n : names) options.push_back({"readability-identifier-naming", n.c_str(), "none"});
+  return options;
+}
+
+}  // namespace
+
 const std::vector<KnownOption> &known_options() {
-  static const std::vector<KnownOption> kOptions = {
+  static const std::vector<KnownOption> kOptions = with_naming_options({
+      {"fuchsia-temporary-objects", "Names", ""},
+      {"portability-restrict-system-includes", "Includes", "*"},
+      {"zircon-temporary-objects", "Names", ""},
       {"bugprone-easily-swappable-parameters", "MinimumLength", "2"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctions", "false"},
       {"cppcoreguidelines-special-member-functions", "AllowMissingMoveFunctionsWhenCopyIsDeleted", "false"},
@@ -758,7 +830,7 @@ const std::vector<KnownOption> &known_options() {
       {"readability-magic-numbers", "IgnoredFloatingPointValues", "1.0;100.0;"},
       {"readability-magic-numbers", "IgnoredIntegerValues", "1;2;3;4;"},
       {"readability-uppercase-literal-suffix", "NewSuffixes", ""},
-  };
+  });
   return kOptions;
 }
 
@@ -928,6 +1000,8 @@ std::vector<std::string> extract_compiler_flags(const std::vector<std::string> &
     } else if (a == "-x" && i + 1 < raw_args.size()) {
       out.push_back(a);
       out.push_back(raw_args[++i]);
+    } else if (a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0) {
+      out.push_back("-fopenmp"); /* tier2_checks.cc: openmp-exception-escape */
     }
   }
   return out;
