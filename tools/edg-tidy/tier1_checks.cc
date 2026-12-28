@@ -533,7 +533,8 @@ void check_control_flow(const SourceBuffer &buf,
         }
 
         /* bugprone-branch-clone (skip `else if`) */
-        if (do_clone && else_idx + 1 < n && !toks[else_idx + 1].is_id("if")) {
+        if (do_clone && else_idx + 1 < n && !toks[else_idx + 1].is_id("if") &&
+            !(i > 0 && toks[i - 1].is_id("else"))) { /* a chain is ext/misses.cc's */
           size_t else_end = find_statement_end(toks, else_idx + 1);
           if (else_end != std::string::npos &&
               branches_equal(toks, body_start, then_end, else_idx + 1, else_end)) {
@@ -860,7 +861,6 @@ void check_extra_token_rules(const SourceBuffer &buf,
   const bool do_using = is_cpp && filter.is_enabled("modernize-use-using");
   const bool do_bool_lit = is_cpp && filter.is_enabled("modernize-use-bool-literals");
   const bool do_void_arg = is_cpp && filter.is_enabled("modernize-redundant-void-arg");
-  const bool do_c_arrays = is_cpp && filter.is_enabled("modernize-avoid-c-arrays");
   const bool do_simp_bool = filter.is_enabled("readability-simplify-boolean-expr");
   const bool do_red_cf = filter.is_enabled("readability-redundant-control-flow");
   const bool do_red_acc = is_cpp && filter.is_enabled("readability-redundant-access-specifiers");
@@ -945,24 +945,6 @@ void check_extra_token_rules(const SourceBuffer &buf,
                    "redundant void argument list in function declaration",
                    {{toks[i + 1].offset, toks[i + 1].len, ""}}, false};
       out.push_back(std::move(d));
-    }
-
-    /* 6. modernize-avoid-c-arrays: `T name[N];` */
-    if (do_c_arrays && is_builtin_type_kw(t) && i + 4 < n &&
-        toks[i + 1].kind == EDG_TOK_IDENTIFIER &&
-        toks[i + 2].kind == EDG_TOK_LBRACKET &&
-        toks[i + 3].kind != EDG_TOK_RBRACKET) {
-      size_t rb = find_matching(toks, i + 2);
-      if (rb != std::string::npos && rb + 1 < n &&
-          (toks[rb + 1].kind == EDG_TOK_SEMI || toks[rb + 1].kind == EDG_TOK_ASSIGN) &&
-          !(t.is_id("char") && rb + 2 < n && toks[rb + 1].kind == EDG_TOK_ASSIGN &&
-            toks[rb + 2].kind == EDG_TOK_STRING)) {
-        Diagnostic d{buf.path, toks[i + 1].line, toks[i + 1].col,
-                     "modernize-avoid-c-arrays",
-                     "do not declare C-style arrays, use std::array<> instead",
-                     {}, false};
-        out.push_back(std::move(d));
-      }
     }
 
     /* 7. readability-simplify-boolean-expr: `== true`, `== false`, `!= true`, `!= false`, `!true`, `!false` */
@@ -2296,6 +2278,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   /* Brace depth for top-level checks */
   int brace_depth = 0;
 
+  std::vector<bool> scopes; /* per open brace: is it a namespace */
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
 
@@ -2501,19 +2484,34 @@ void check_wave4_rules(const SourceBuffer &buf,
     }
 
     /* 19. misc-use-anonymous-namespace: static free function in .cc/.cpp */
-    if (do_anon_ns && !is_header && brace_depth == 0 && t.is_id("static") && i + 3 < n) {
+    if (t.kind == EDG_TOK_LBRACE) { /* `namespace a::b {` keeps file scope */
+      size_t p = i;
+      while (p > 0 && (toks[p - 1].kind == EDG_TOK_COLON_COLON ||
+                       (toks[p - 1].kind == EDG_TOK_IDENTIFIER && !toks[p - 1].is_id("namespace")))) {
+        --p;
+      }
+      /* An anonymous namespace is where the check wants them. */
+      scopes.push_back(p > 0 && p < i && toks[p - 1].is_id("namespace"));
+    } else if (t.kind == EDG_TOK_RBRACE && !scopes.empty()) {
+      scopes.pop_back();
+    }
+    if (do_anon_ns && !is_header && t.is_id("static") && i + 3 < n &&
+        std::find(scopes.begin(), scopes.end(), false) == scopes.end()) {
       size_t j = i + 1;
-      while (j < n && (toks[j].is_id("inline") || toks[j].is_id("constexpr") ||
+      while (j < n && (toks[j].kind == EDG_TOK_LT || toks[j].kind == EDG_TOK_GT ||
+                       toks[j].kind == EDG_TOK_GT_GT || toks[j].kind == EDG_TOK_COMMA ||
+                       toks[j].is_id("inline") || toks[j].is_id("constexpr") ||
                        toks[j].is_id("const") || toks[j].kind == EDG_TOK_IDENTIFIER ||
                        toks[j].kind == EDG_TOK_STAR || toks[j].kind == EDG_TOK_AMP ||
                        toks[j].kind == EDG_TOK_COLON_COLON)) {
         ++j;
       }
-      if (j < n && toks[j].kind == EDG_TOK_LPAREN) {
+      if (j < n && toks[j].kind == EDG_TOK_LPAREN && toks[j - 1].kind == EDG_TOK_IDENTIFIER) {
         size_t rp = find_matching(toks, j);
         if (rp != std::string::npos && rp + 1 < n && toks[rp + 1].kind == EDG_TOK_LBRACE) {
-          out.push_back({buf.path, t.line, t.col, "misc-use-anonymous-namespace",
-                         "function declared 'static' at file scope; consider using an anonymous namespace instead",
+          out.push_back({buf.path, toks[j - 1].line, toks[j - 1].col, "misc-use-anonymous-namespace",
+                         "function '" + toks[j - 1].text +
+                             "' declared 'static', move to anonymous namespace instead",
                          {}, false});
         }
       }

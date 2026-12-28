@@ -1,0 +1,337 @@
+/* Cases the older token checks miss: see ext.h. */
+#include "ext.h"
+#include "tier1_checks.h"
+
+namespace edgtidy {
+namespace {
+
+bool one_of(const std::string &s, std::initializer_list<const char *> list) {
+  for (const char *w : list) {
+    if (s == w) return true;
+  }
+  return false;
+}
+
+bool is_word(const Tok &t) { return t.kind == EDG_TOK_IDENTIFIER; }
+
+/* The opening bracket of the one closing at `close`, or npos. */
+size_t opener(const std::vector<Tok> &toks, size_t close, int open_kind) {
+  const int close_kind = toks[close].kind;
+  int depth = 0;
+  for (size_t i = close + 1; i-- > 0;) {
+    if (toks[i].kind == close_kind) ++depth;
+    if (toks[i].kind == open_kind && --depth == 0) return i;
+    if (open_kind == EDG_TOK_LT && toks[i].kind == EDG_TOK_SEMI) break;
+  }
+  return std::string::npos;
+}
+
+/* modernize-avoid-c-arrays: one report a declaration, where its type starts. */
+void c_arrays(const TokenPass &pass) {
+  if (!pass.is_cpp || !pass.filter.is_enabled("modernize-avoid-c-arrays")) return;
+  const std::vector<Tok> &toks = pass.toks;
+  const size_t n = toks.size();
+  const size_t npos = std::string::npos;
+  std::unordered_set<size_t> seen;
+  auto report = [&](size_t at, bool vector_too) {
+    if (!seen.insert(at).second) return;
+    pass.report(toks[at], "modernize-avoid-c-arrays",
+                vector_too ? "do not declare C-style arrays, use 'std::array' or 'std::vector' instead"
+                           : "do not declare C-style arrays, use 'std::array' instead");
+  };
+  for (size_t i = 2; i + 1 < n; ++i) {
+    if (toks[i].kind != EDG_TOK_LBRACKET || !is_word(toks[i - 1])) continue;
+    if (toks[i - 2].is_id("new") || toks[i - 1].is_id("operator") || toks[i - 1].is_id("delete") ||
+        toks[i - 1].is_id("return") || toks[i + 1].kind == EDG_TOK_LBRACKET) {
+      continue;
+    }
+    /* `using A = T[N];` */
+    if (toks[i - 2].kind == EDG_TOK_ASSIGN && i >= 4 && toks[i - 4].is_id("using")) {
+      report(i - 1, false);
+      continue;
+    }
+    const Tok &before = toks[i - 2];
+    if (!(is_word(before) || before.kind == EDG_TOK_STAR || before.kind == EDG_TOK_AMP ||
+          before.kind == EDG_TOK_GT || before.kind == EDG_TOK_RBRACE || before.kind == EDG_TOK_COMMA)) {
+      continue;
+    }
+    /* Back to where the declaration, or the parameter, starts. */
+    size_t start = 0, comma = npos, paren = npos;
+    bool expression = false, passed_comma = false;
+    for (size_t j = i - 1; j-- > 0;) {
+      const int k = toks[j].kind;
+      if (k == EDG_TOK_SEMI || k == EDG_TOK_LBRACE || k == EDG_TOK_COLON) {
+        start = j + 1;
+        break;
+      }
+      if (k == EDG_TOK_LPAREN) {
+        paren = j;
+        start = (comma == npos ? j : comma) + 1;
+        break;
+      }
+      if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_GT || k == EDG_TOK_RBRACE) {
+        const size_t o = opener(toks, j, k == EDG_TOK_RPAREN ? EDG_TOK_LPAREN
+                                         : k == EDG_TOK_RBRACKET ? EDG_TOK_LBRACKET
+                                         : k == EDG_TOK_GT ? EDG_TOK_LT : EDG_TOK_LBRACE);
+        const bool body = k == EDG_TOK_RBRACE && o != npos && o > 0 &&
+                          !(passed_comma || toks[o - 1].is_id("struct") || toks[o - 1].is_id("union") ||
+                            (o > 1 && (toks[o - 2].is_id("struct") || toks[o - 2].is_id("union"))));
+        if (o == npos || body || (k == EDG_TOK_RPAREN && !passed_comma)) {
+          start = j + 1;
+          break;
+        }
+        j = o;
+        continue;
+      }
+      if (k == EDG_TOK_COMMA) {
+        passed_comma = true;
+        if (comma == npos) comma = j;
+      }
+      if (k == EDG_TOK_ASSIGN && !passed_comma) expression = true;
+    }
+    if (expression) continue;
+    while (start < i && (one_of(toks[start].text, {"static", "const", "constexpr", "constinit", "extern",
+                                                   "inline", "mutable", "volatile", "thread_local",
+                                                   "register", "typedef", "public", "private",
+                                                   "protected"}) ||
+                         toks[start].kind == EDG_TOK_COLON)) {
+      ++start;
+    }
+    if (start + 1 >= i || !is_word(toks[start]) ||
+        one_of(toks[start].text, {"return", "delete", "new", "throw", "sizeof", "case", "goto", "auto",
+                                  "co_return", "co_yield", "else", "do", "using"})) {
+      continue;
+    }
+    /* Only type words may stand before the first declarator: `a.b[i] += x[j]` is no declaration. */
+    bool type_like = true;
+    for (size_t j = start; j < i && type_like; ++j) {
+      const int k = toks[j].kind;
+      if (k == EDG_TOK_LT || k == EDG_TOK_LBRACE) {
+        j = find_matching(toks, j);
+        if (j == npos) break;
+        continue;
+      }
+      if ((k == EDG_TOK_COMMA || k == EDG_TOK_LBRACKET) && j < start + 2) type_like = false; /* `{a[i], b[i]}` */
+      if (k == EDG_TOK_ASSIGN || k == EDG_TOK_LBRACKET || k == EDG_TOK_COMMA) break;
+      type_like = is_word(toks[j]) || k == EDG_TOK_COLON_COLON || k == EDG_TOK_STAR || k == EDG_TOK_AMP;
+    }
+    if (!type_like) continue;
+    if (paren != npos) {
+      if (paren > 0 && toks[paren - 1].is_id("main")) continue;
+      /* `f(x * y[1])` is a product. */
+      const bool builtin = one_of(toks[start].text, {"char", "int", "unsigned", "signed", "long", "short",
+                                                     "float", "double", "bool", "void", "wchar_t"});
+      if (!builtin && !is_word(toks[i - 2])) continue;
+    }
+    report(start, paren != npos && toks[i + 1].kind == EDG_TOK_RBRACKET);
+  }
+}
+
+/* readability-simplify-boolean-expr: `!(a == b || !c)`. clang-tidy wants a comparison or a negation
+   among the operands, so that applying DeMorgan's theorem does not only add negations. */
+bool negatable(const std::vector<Tok> &toks, size_t from, size_t to, bool top) {
+  std::vector<std::pair<size_t, size_t>> parts;
+  size_t begin = from;
+  int depth = 0;
+  for (size_t i = from; i < to; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++depth;
+    if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) --depth;
+    if (depth != 0) continue;
+    if (k == EDG_TOK_QUESTION || k == EDG_TOK_ASSIGN || k == EDG_TOK_COMMA) return false;
+    if (k == EDG_TOK_AMP_AMP || k == EDG_TOK_PIPE_PIPE) {
+      parts.emplace_back(begin, i);
+      begin = i + 1;
+    }
+  }
+  if (parts.empty() && top) return false;
+  parts.emplace_back(begin, to);
+  for (const auto &p : parts) {
+    if (p.first >= p.second) return false;
+    if (toks[p.first].kind == EDG_TOK_EXCLAIM) return true;
+    if (toks[p.first].kind == EDG_TOK_LPAREN && find_matching(toks, p.first) == p.second - 1) {
+      if (negatable(toks, p.first + 1, p.second - 1, false)) return true;
+      continue;
+    }
+    int inner = 0;
+    bool less = false, greater = false;
+    for (size_t i = p.first; i < p.second; ++i) {
+      const int k = toks[i].kind;
+      if (k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET || k == EDG_TOK_LBRACE) ++inner;
+      if (k == EDG_TOK_RPAREN || k == EDG_TOK_RBRACKET || k == EDG_TOK_RBRACE) --inner;
+      if (inner != 0) continue;
+      /* A comparison with a string literal is an overloaded operator, which does not count. */
+      if (i > p.first && i + 1 < p.second &&
+          (toks[i - 1].kind == EDG_TOK_STRING || toks[i + 1].kind == EDG_TOK_STRING)) {
+        continue;
+      }
+      if (k == EDG_TOK_EQ_EQ || k == EDG_TOK_EXCLAIM_EQ || k == EDG_TOK_LE || k == EDG_TOK_GE) return true;
+      less |= k == EDG_TOK_LT;
+      greater |= k == EDG_TOK_GT;
+    }
+    if (less != greater) return true; /* both: template arguments */
+  }
+  return false;
+}
+
+void de_morgan(const TokenPass &pass) {
+  if (!pass.filter.is_enabled("readability-simplify-boolean-expr")) return;
+  const std::vector<Tok> &toks = pass.toks;
+  for (size_t i = 0; i + 1 < toks.size(); ++i) {
+    if (toks[i].kind != EDG_TOK_EXCLAIM || toks[i + 1].kind != EDG_TOK_LPAREN) continue;
+    const size_t end = find_matching(toks, i + 1);
+    if (end != std::string::npos && negatable(toks, i + 2, end, true)) {
+      pass.report(toks[i], "readability-simplify-boolean-expr",
+                  "boolean expression can be simplified by DeMorgan's theorem");
+    }
+  }
+}
+
+/* readability-isolate-declaration for class types and qualified declarations. */
+void isolate_declaration(const TokenPass &pass) {
+  if (!pass.filter.is_enabled("readability-isolate-declaration")) return;
+  const std::vector<Tok> &toks = pass.toks;
+  const size_t n = toks.size();
+  const size_t npos = std::string::npos;
+  std::unordered_set<size_t> done;
+  for (const Diagnostic &d : pass.out) {
+    if (d.check == "readability-isolate-declaration") done.insert((size_t)d.line << 16 | d.col);
+  }
+  /* `[*&const]* name` then what may follow a declarator; the index after the name, or npos. */
+  auto declarator = [&](size_t i) {
+    while (i < n && (toks[i].kind == EDG_TOK_STAR || toks[i].kind == EDG_TOK_AMP || toks[i].is_id("const"))) ++i;
+    if (i + 1 >= n || !is_word(toks[i])) return npos;
+    const int k = toks[i + 1].kind;
+    return k == EDG_TOK_ASSIGN || k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN || k == EDG_TOK_LBRACKET ||
+                   k == EDG_TOK_COMMA || k == EDG_TOK_SEMI
+               ? i + 1
+               : npos;
+  };
+  std::vector<bool> code; /* per open brace: is it a function's body or a block in one */
+  for (size_t i = 0; i < n; ++i) {
+    const int k = toks[i].kind;
+    if (k == EDG_TOK_LBRACE) {
+      const bool record = (i > 0 && one_of(toks[i - 1].text, {"struct", "class", "union"})) ||
+                          (i > 1 && one_of(toks[i - 2].text, {"struct", "class", "union"}));
+      code.push_back((!record && !code.empty() && code.back()) ||
+                     (i > 0 && (toks[i - 1].kind == EDG_TOK_RPAREN ||
+                                one_of(toks[i - 1].text, {"const", "noexcept", "override"}))));
+    } else if (k == EDG_TOK_RBRACE && !code.empty()) {
+      code.pop_back();
+    }
+    if (!(k == EDG_TOK_LBRACE || k == EDG_TOK_RBRACE || k == EDG_TOK_SEMI) || code.empty() || !code.back()) {
+      continue;
+    }
+    const size_t start = i + 1;
+    size_t j = start;
+    while (j < n && one_of(toks[j].text, {"static", "const", "constexpr", "volatile", "thread_local"})) ++j;
+    if (j >= n || !is_word(toks[j]) ||
+        one_of(toks[j].text, {"return", "delete", "throw", "goto", "case", "using", "typedef", "co_return",
+                              "co_yield", "else", "do"})) {
+      continue;
+    }
+    /* The type: a qualified name or several keywords, with template arguments. */
+    ++j;
+    while (j < n) {
+      if (toks[j].kind == EDG_TOK_COLON_COLON && j + 1 < n) {
+        j += 2;
+      } else if (toks[j].kind == EDG_TOK_LT) {
+        int depth = 0;
+        for (; j < n && toks[j].kind != EDG_TOK_SEMI; ++j) {
+          if (toks[j].kind == EDG_TOK_LT) ++depth;
+          if (toks[j].kind == EDG_TOK_GT) --depth;
+          if (toks[j].kind == EDG_TOK_GT_GT) depth -= 2;
+          if (depth <= 0) break;
+        }
+        ++j;
+      } else if (one_of(toks[j - 1].text, {"unsigned", "signed", "long", "short"}) && declarator(j) == npos) {
+        ++j;
+      } else {
+        break;
+      }
+    }
+    size_t after = declarator(j);
+    if (after == npos) continue;
+    bool several = false;
+    for (int depth = 0; after < n; ++after) {
+      const int a = toks[after].kind;
+      if (a == EDG_TOK_LPAREN || a == EDG_TOK_LBRACKET || a == EDG_TOK_LBRACE) ++depth;
+      if (a == EDG_TOK_RPAREN || a == EDG_TOK_RBRACKET || a == EDG_TOK_RBRACE) --depth;
+      if (depth < 0 || (depth == 0 && a == EDG_TOK_SEMI)) break;
+      if (depth == 0 && a == EDG_TOK_COMMA) {
+        if (declarator(after + 1) == npos) {
+          several = false;
+          break;
+        }
+        several = true;
+      }
+    }
+    if (several && !done.count((size_t)toks[start].line << 16 | toks[start].col)) {
+      pass.report(toks[start], "readability-isolate-declaration",
+                  "multiple declarations in a single statement reduces readability");
+    }
+  }
+}
+
+/* bugprone-branch-clone over an `if` / `else if` chain. */
+void branch_chain(const TokenPass &pass) {
+  if (!pass.filter.is_enabled("bugprone-branch-clone")) return;
+  const std::vector<Tok> &toks = pass.toks;
+  const size_t n = toks.size();
+  for (size_t i = 0; i < n; ++i) {
+    if (!toks[i].is_id("if") || (i > 0 && toks[i - 1].is_id("else"))) continue;
+    std::vector<size_t> starts;
+    std::vector<std::string> bodies;
+    bool chained = false;
+    for (size_t at = i; at < n;) {
+      size_t p = at + 1;
+      if (p < n && toks[p].is_id("constexpr")) ++p;
+      if (p >= n || toks[p].kind != EDG_TOK_LPAREN) break;
+      size_t body = find_matching(toks, p);
+      if (body == std::string::npos) break;
+      auto add = [&](size_t from) {
+        const size_t end = find_statement_end(toks, from);
+        if (end == std::string::npos) return end;
+        std::string text;
+        const bool braced = toks[from].kind == EDG_TOK_LBRACE;
+        for (size_t k = from + braced; k + braced <= end; ++k) text += toks[k].text + ' ';
+        starts.push_back(from);
+        bodies.push_back(text);
+        return end;
+      };
+      const size_t end = add(body + 1);
+      if (end == std::string::npos || end + 2 >= n || !toks[end + 1].is_id("else")) break;
+      if (toks[end + 2].is_id("if")) {
+        chained = true;
+        at = end + 2;
+      } else {
+        add(end + 2);
+        break;
+      }
+    }
+    if (!chained) continue;
+    std::vector<bool> used(bodies.size());
+    for (size_t a = 0; a < bodies.size(); ++a) {
+      if (used[a] || bodies[a].empty()) continue;
+      bool cloned = false;
+      for (size_t b = a + 1; b < bodies.size(); ++b) {
+        if (bodies[b] == bodies[a]) used[b] = cloned = true;
+      }
+      if (cloned) {
+        pass.report(toks[starts[a]], "bugprone-branch-clone", "repeated branch body in conditional chain");
+      }
+    }
+  }
+}
+
+void misses(const TokenPass &pass) {
+  c_arrays(pass);
+  de_morgan(pass);
+  isolate_declaration(pass);
+  branch_chain(pass);
+}
+
+RegisterExtension reg({{}, {}, {}, misses});
+
+}  // namespace
+}  // namespace edgtidy
