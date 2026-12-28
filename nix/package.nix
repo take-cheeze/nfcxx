@@ -52,6 +52,8 @@ stdenv.mkDerivation {
     ${lib.optionalString (!hostOnly) ''
       # copied: "nfcxx nix" finds its Ruby parts in the scripts/ beside the build/ that it is in
       cp ${stages.nixTool}/share/nfcxx/build/nfcnix ${stages.nixTool}/share/nfcxx/build/LICENSE.* $root/build/
+      # (by its path: whoever runs this may have no ruby)
+      substituteInPlace $root/scripts/nfcxx-nix-helper --replace-fail 'RUBY:-ruby' "RUBY:-$(command -v ruby)"
     ''}
     find $root -exec touch -h -d @1 {} + # as in the store: a tool that is older than its sources would be built again
     export HOME=$TMPDIR
