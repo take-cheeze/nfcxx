@@ -3,7 +3,7 @@
 # writes.   bash tests/nfld/compress.sh (run.sh runs it)
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
-[ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
 z=-Wl,--compress-debug-sections=zlib
 

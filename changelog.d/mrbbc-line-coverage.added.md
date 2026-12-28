@@ -1,0 +1,1 @@
+- **mrbbc:** Add `--coverage-map=FILE` to `mrbbc_lower` and `mrbbc_cov_hit(int id)` to `mrbrt.c` to record executed Ruby source lines inside compiled `mrbbc` binaries and dump hit site IDs to `MRBBC_COVERAGE_OUT` at process exit.

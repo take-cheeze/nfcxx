@@ -5,18 +5,20 @@
 # NFLD_REQUIRE_NATIVE=1: a missing native build is a failure.
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
-[ "$(uname -sm)" = "Linux x86_64" ] || { echo "nfld: skipped (Linux x86-64 only)"; exit 0; }
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) echo "nfld: skipped (Linux x86-64 and arm64 only)"; exit 0 ;; esac
 . "$here/lib.sh"
 # the options' tests, those of what GNU ld does and the linker scripts' at the same time (options.sh, gnu.sh, script.sh, riscv.sh, compress.sh)
 bash "$here/options.sh" > options.log 2>&1 & options=$!
 bash "$here/gnu.sh" > gnu.log 2>&1 & gnu=$!
+own=""; if [ "$arch" = aarch64 ]; then bash "$here/aarch64.sh" > own.log 2>&1 & own=$!; fi # (what is AArch64's only)
 bash "$here/script.sh" > script.log 2>&1 & script=$!
 bash "$here/riscv.sh" > riscv.log 2>&1 & riscv=$!
 bash "$here/compress.sh" > compress.log 2>&1 & compress=$!
 
 compilers=(g++); command -v clang++ > /dev/null && compilers+=(clang++)
 for cxx in "${compilers[@]}"; do
-  for flags in "-O0" "-O2 -g" "-O2 -fPIC -ffunction-sections -fdata-sections" "-O1 -fno-pic -mcmodel=medium"; do
+  for flags in "-O0" "-O2 -g" "-O2 -fPIC -ffunction-sections -fdata-sections" "-O1 -fno-pic -mcmodel=$model"; do
+    [ "$cxx $arch ${flags##*=}" != "clang++ aarch64 large" ] || continue # (clang 18 crashes on exceptions there)
     # shellcheck disable=SC2086
     "$cxx" $flags -c -o main.o "$here/main.cpp" && "$cxx" $flags -c -o other.o "$here/other.cpp" || { bad "$cxx $flags: compile"; continue; }
     same "$cxx $flags" "$cxx" -static main.o other.o
@@ -112,10 +114,21 @@ for args in "-static main.o other.o" "-pie main.o other.o" "-no-pie shmain.o -Lb
   same_bytes $args
 done
 
+if [ -n "$native" ]; then # (what depends on the backend, but is in no comparison: the machine without -m, and a random build ID)
+  echo 'void _start(void) { for (;;) {} }' > alone.c; gcc -c alone.c
+  ruby "$repo/scripts/nfld.rb" -o ruby.out alone.o; "$repo/build/mrbbc-scripts/nfld" -o out alone.o
+  if cmp ruby.out out; then ok; else bad "the native build without -m"; fi
+  "$repo/build/mrbbc-scripts/nfld" --build-id=uuid -o out alone.o; "$repo/build/mrbbc-scripts/nfld" --build-id=uuid -o out2 alone.o
+  if cmp -s out out2; then bad "a random build ID: the same twice"; else ok; fi
+  says "a random build ID by the native build" "32" sh -c "readelf -nW out | awk '/Build ID/ { print length(\$NF) }'"
+fi
+
 echo 'extern int missing(void); void _start(void) { missing(); }' > u.c; gcc -c u.c
 echo 'int twice = 1; void _start(void) {}' > t1.c; echo 'int twice = 2;' > t2.c; gcc -c t1.c t2.c
 gcc -shared -fPIC -o s.so t2.c; echo 'VERSION { x; }' > script; ar rcS noindex.a t2.o; head -c 200 t1.o > cut.o
-gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian x86-64" t1.o m32.o
+gcc -m32 -c -o m32.o t2.c 2> /dev/null && leaves "not a file for little-endian $machine" t1.o m32.o
+cp t2.o alien.o; printf '\025' | dd of=alien.o bs=1 seek=18 conv=notrunc 2> /dev/null # (64-bit PowerPC, 21)
+leaves "alien.o: not a file for little-endian $machine" t1.o alien.o
 refuses "undefined symbol missing, used in u.o(.text)" u.o
 refuses "duplicate symbol twice: t1.o and t2.o" t1.o t2.o
 refuses "a shared library in a -static link" -static t1.o s.so
@@ -128,7 +141,7 @@ refuses "missing is not defined in an object" -shared --defsym=a=missing t1.o
 gcc -flto -c -o lto.o t2.c && leaves "lto.o: an object of link-time optimization" lto.o
 refuses "undefined symbol missing" -pie u.o s.so
 refuses "undefined symbol missing" -shared -z defs u.o
-echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -c np2.c
+echo 'int near = 1; int get(void) { return near; }' > np2.c; gcc -O2 -fno-pic -fno-section-anchors -c np2.c
 refuses "needs an object compiled with -fPIC" -shared np2.o
 ruby "$repo/scripts/nfld.rb" -shared -o undef.so u.o && ok || bad "an undefined name in a shared library"
 leaves "unknown option --frobnicate" --frobnicate t1.o
@@ -149,6 +162,7 @@ wait $options; rc=$?; cat options.log
 [ $rc = 0 ] || bad "options.sh"
 wait $gnu; rc=$?; cat gnu.log
 [ $rc = 0 ] || bad "gnu.sh"
+if [ -n "$own" ]; then wait "$own"; rc=$?; cat own.log; [ $rc = 0 ] || bad "aarch64.sh"; fi
 wait $script; rc=$?; cat script.log
 [ $rc = 0 ] || bad "script.sh"
 wait $riscv; rc=$?; cat riscv.log

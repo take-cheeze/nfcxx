@@ -9,6 +9,9 @@
 
 namespace edgtidy {
 
+/* The C++ standard of `-std=`: some checks only apply from C++20 on. 0: none given. */
+inline int edg_tidy_cxx_year = 0;
+
 /* Runs all enabled Tier 1 (fast raw-lexer) checks on the EDG token stream. */
 void run_tier1_checks(const SourceBuffer &buf,
                       const EdgRawToken *tokens,

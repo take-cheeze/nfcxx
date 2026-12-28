@@ -62,6 +62,11 @@ static int apart(const int8_t *expected, int &best) {
     return count;
 }
 
+static void run_on_cpu(int i, int image) {
+    const auto at = [&](int j) { return j == 0 ? images + image * NET_IN : cube(j); };
+    cpu_run(net[i].cpu, net[i].l.k, net[i].l.ow(), net[i].l.oh(), at(net[i].from), at(net[i].with), cube(i + 1));
+}
+
 static uint32_t now() { // counts down at the system clock
     timer0_update_value_write(1);
     return timer0_value_read();
@@ -85,7 +90,9 @@ void hellocpp(void) {
     for (int i = 0; i < DEPTH; i++) cycles[i] = steps[i] = 0;
     long products = 0;
     bool ok = true;
-    for (int i = 0; i < DEPTH; i++) products += net[i].l.macs();
+    for (int i = 0; i < DEPTH; i++) products += net[i].cpu.op ? 0 : net[i].l.macs();
+    int kept_at = 0; // the run that loads the weights that stay in the module: the first of the module's first layer
+    while (net[kept_at].cpu.op) kept_at++;
     // The real addresses, of the registers and of what is in the SDRAM.
 #define ADDRESS(_, R) (uint32_t)CSR_CONV_##R##_ADDR,
     static const uint32_t registers[] = {(uint32_t)CSR_CONV_START_ADDR, CONV_REGISTERS(ADDRESS)};
@@ -104,8 +111,16 @@ void hellocpp(void) {
     for (int pass = 0; ok && pass < PASSES; pass++) for (int n = 0; n < IMAGES; n++) {
         const uint32_t t0 = now();
         uint32_t t = t0;
-        for (int i = 0; i < (TIMES ? DEPTH : 1); i++) {
-            if (TIMES && second[i + 1]) continue; // its runs are with the next one's
+        for (int i = 0; i < DEPTH; i++) {
+            if (net[i].cpu.op) {
+                flush_cpu_dcache(); // what the copier wrote
+                run_on_cpu(i, n);
+                flush_cpu_dcache();
+                const uint32_t end = now();
+                cycles[i] += t - end, t = end;
+                continue;
+            }
+            if (TIMES ? second[i + 1] : i > 0 && !net[i - 1].cpu.op) continue; // its runs are with the next one's, or in the list begun before
             Ran ran;
             conv_list_base_write((uint32_t)&runs[first[i]] / 4);
             conv_list_pairs_write(pairs[i]);
@@ -116,7 +131,7 @@ void hellocpp(void) {
         all += t0 - t;
         for (int i = 0; i < DEPTH; i++) for (int w = first[i]; net[i].from == 0 && w < first[i + 1]; w++)
             if (runs[w].address == CSR_CONV_DMA_FEATURE_BASE_ADDR) runs[w].value += n < IMAGES - 1 ? NET_IN : -(NET_IN) * (IMAGES - 1); // the next image
-        for (int w = 0; KEPT && w < pairs[0]; w++)
+        for (int w = first[kept_at]; KEPT && w < first[kept_at] + pairs[kept_at]; w++)
             if (runs[w].address == CSR_CONV_DMA_WEIGHT_LOAD_ADDR) runs[w].value = 0;
         flush_cpu_dcache();
         int best = 0;
@@ -134,7 +149,8 @@ void hellocpp(void) {
         uart_sync();
         const uint32_t t = now();
         for (int i = 0; i < DEPTH; i++)
-            plain(net[i].l, cube(net[i].from), weights + net[i].weight, (const int16_t *)(operands + net[i].operand), cube(i + 1), cube(net[i].with));
+            if (net[i].cpu.op) run_on_cpu(i, 0);
+            else plain(net[i].l, cube(net[i].from), weights + net[i].weight, (const int16_t *)(operands + net[i].operand), cube(i + 1), cube(net[i].with));
         const uint32_t cpu = t - now();
         int best;
         const int bad = apart(expected, best);

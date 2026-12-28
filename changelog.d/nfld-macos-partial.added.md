@@ -1,0 +1,1 @@
+- nfld for macOS takes `-r`, `-order_file`, `-dependency_info` and calls of more than 128 MB (docs/notes/nfld.md).

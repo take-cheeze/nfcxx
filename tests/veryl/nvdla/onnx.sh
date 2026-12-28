@@ -34,6 +34,7 @@ status=0 pids=() names=()
 for model in "$tmp"/models/*-*/; do
   for n in 1 2 4; do
     names+=("$(basename "$model") $n")
+    while [ "$(jobs -rp | wc -l)" -ge 16 ]; do sleep 0.2; done # each takes a compiler's memory
     one "${model%/}" $n >"$tmp/${#pids[@]}.out" 2>&1 &
     pids+=($!)
   done

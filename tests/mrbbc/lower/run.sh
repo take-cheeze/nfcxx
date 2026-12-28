@@ -259,11 +259,19 @@ build() {
       # that makes a Regexp (NAME.regexp next to it) links the whole runtime instead.
       ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
         || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
-      # shellcheck disable=SC2086
-      cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
-        -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
-        || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
-      rt_obj=$work/$base.rt.o rt_link=()
+      # Cache trimmed mrbrt.o by used.h digest: fixtures reaching the same builtins share one 56k-line compile.
+      mkdir -p "$work/rt_cache"
+      local rt_key
+      rt_key=$(sha256sum "$work/$base.used.h" | cut -d' ' -f1)
+      rt_obj="$work/rt_cache/$rt_key.o"
+      if [ ! -f "$rt_obj" ]; then
+        # shellcheck disable=SC2086
+        cc_obj "$work/$base.rt.o" $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+          -include "$work/$base.used.h" -I"$rt" "$rt/mrbrt.c" 2> "$work/$base.err" \
+          || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
+        mv -f "$work/$base.rt.o" "$rt_obj"
+      fi
+      rt_link=()
     fi
     # shellcheck disable=SC2086
     $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "${rt_link[@]}" -lm $RT_LIBS \
@@ -536,7 +544,7 @@ if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
     ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
-      grep -q '&"mrbbc_getiv_s" %[0-9]* %[0-9]* (const int 1) (const int 1))' ||
+      grep -q '&"mrbbc_getiv_\(s" %[0-9]* %[0-9]* (const int 1)\|f" %[0-9]* %[0-9]*\) (const int 1))' ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
     ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
@@ -578,7 +586,7 @@ if "$MRBC" -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
   "$MRBC" -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
   static_dyn=$(ivar_dyn "$work/ivmod.rite") break_dyn=$(ivar_dyn "$work/ivmod_break.rite")
   static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
-    grep -c '&"mrbbc_\(getiv\|setiv\)_s"')
+    grep -c '&"mrbbc_\(getiv\|setiv\)_[sf]"')
   if [ "$static_dyn" != 0 ] || [ "$static_s" -lt 10 ] || [ "$break_dyn" != 1 ]; then
     echo "FAIL module slots: dynamic ivar sites [$static_dyn static, $break_dyn with a receiver that lacks the name], expected 0 and 1; static sites $static_s"
     fail=1
@@ -685,7 +693,7 @@ fi
 # the receiver's operand is the vector's.
 printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
 if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-direct-static-sends "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
   awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
        END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
   :
@@ -1332,8 +1340,8 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
   direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
-  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
-    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (5 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
     fail=1
   fi
 fi
@@ -1424,6 +1432,74 @@ none $named --type-flow-in=In
 instx:In::Pt $named --type-flow-in=In --type-flow-apart=Away
 none $named --type-flow-in=In --type-flow-apart=Away --no-type-flow
 none --type-flow-in=In --type-flow-apart=Away
+TABLE
+fi
+
+# --native-owners + direct self-calls: a pure-Ruby class chain binds a name in --native-method directly when
+# --native-owners proves no native owner can intercept it, and refuses when an owner is on the chain.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_native_free == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/direct_native_free.rb" <<'RUBY'
+class NativeFreeBox
+  def initialize(w)
+    @w = w
+  end
+  def width
+    @w
+  end
+  def area
+    width * 2
+  end
+end
+class NativeFreeSub < NativeFreeBox
+end
+[NativeFreeSub.new(7)].first.area
+RUBY
+  printf 'ForeignNative\n' > "$work/dnf_other.owners"
+  printf 'NativeFreeBox\n' > "$work/dnf_box.owners"
+  mrbc -o "$work/direct_native_free.rite" "$work/direct_native_free.rb" > /dev/null 2>&1
+  for pair in "2:" "3:--native-owners=$work/dnf_other.owners" "2:--native-owners=$work/dnf_box.owners"; do
+    want=${pair%%:*}
+    opt=${pair#*:}
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" --native-method=width $opt "$work/direct_native_free.rite" 2>&1 >/dev/null | sed -n 's/.*direct_static_sends: \([0-9]*\) sends.*/\1/p')
+    if [ "${got:-0}" != "$want" ]; then
+      echo "FAIL direct_native_free ($opt): got ${got:-0} direct sends, want $want"
+      fail=1
+    fi
+  done
+fi
+
+# TYPE_FLOW and require: with --closed-requires every file a require names is compiled in, so a require leaves type flow on; Kernel's
+# load still turns it off (a program's own load is not Kernel's).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
+  while read -r want closed loader; do
+    cat > "$work/type_flow_require.rb" <<RUBY
+require "digest"
+require_relative "other"
+class Pt
+  def tag = 1
+end
+class H
+  def initialize(p) = @p = p
+  def go = @p.tag
+end
+$([ "$loader" = own ] && echo 'def load(x) = x')
+$([ "$loader" = none ] || echo 'load "more.rb"')
+H.new(Pt.new).go
+RUBY
+    mrbc -o "$work/type_flow_require.rite" "$work/type_flow_require.rb" > /dev/null 2>&1
+    opts=""; if [ "$closed" = closed ]; then opts=--closed-requires; fi
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" $opts --report-facts "$work/type_flow_require.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_require $closed $loader: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<TABLE
+instx:Pt closed none
+none open none
+none closed kernel
+instx:Pt closed own
 TABLE
 fi
 

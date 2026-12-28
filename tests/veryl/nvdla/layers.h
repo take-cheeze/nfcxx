@@ -1,5 +1,6 @@
 // The layers layers.cpp runs, their data, and a plain convolution of them. The host computes the answers with this too
 // (-DEXPECTED: a program that writes them), so that the board gets only those.
+#include "cpu.h"
 #include "driver.h"
 
 static uint32_t random_state = 1;

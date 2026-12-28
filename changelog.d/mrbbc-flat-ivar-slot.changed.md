@@ -1,0 +1,1 @@
+- **mrbbc:** Preserve superclass ivar slot prefixes in subclass layouts (`ivar_layout_prepare`) and emit 3-argument zero-lookup `mrbbc_getiv_f`/`mrbbc_setiv_f` (omitting the symbol index and runtime layout checks) under `--no-ic --ivar-slot-hints` for proven closed-world program classes.

@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cctype>
 #include <cstdint>
@@ -56,6 +57,8 @@
 #include <tuple>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -429,6 +432,9 @@ struct Shared {
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
   std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
+  const mrb::Irep *root_irep = nullptr;
+  std::map<std::string, std::size_t> top_def_pc;            // guaranteed-executed top-level TDEF pc in root_irep
+  std::map<const mrb::Irep *, std::size_t> root_block_pc;   // earliest creation pc in root_irep for blocks owned by root_irep
   std::map<std::string, std::vector<std::string>> world_chain;
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
@@ -605,6 +611,20 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> class_super;
   std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
+  // Lazy indices for may_inherit, owner_chain_clear and world_owner_clear (built once after collect).
+  struct OwnerChainIndex {
+    bool built = false;
+    std::unordered_set<std::string> module_crefs;
+    std::unordered_map<std::string, std::pair<std::string, bool>> cref_super;     // cref -> (super, conflict)
+    std::unordered_map<std::string, std::vector<std::string>> crefs_by_last;      // last segment -> unique non-"?" crefs
+    std::unordered_set<std::string> alias_first;
+    std::unordered_map<std::string, std::vector<std::string>> method_name_crefs;  // name -> unique sclass_base(cref)
+    std::unordered_map<std::string, std::vector<std::string>> dm_exact;           // non-wildcard define_method name -> crefs
+    std::vector<std::pair<std::string, std::string>> dm_wildcards;                // wildcard define_method (cref, pattern)
+    std::unordered_map<std::string, std::pair<int, std::string>> super_resolve;   // super -> (0/1/2 matches, single cref)
+    std::unordered_map<std::string, std::unordered_map<std::string, bool>> clear_cache;
+  };
+  mutable OwnerChainIndex owner_idx;
   // whether the program defines a hook that the definition of a method runs
   bool def_hooks() const { return defined.count("method_added") != 0 || defined.count("singleton_method_added") != 0; }
   std::set<std::string> struct_factories, not_factories;  // of type_paths: `class X < Struct`, and those that may be something else
@@ -902,6 +922,21 @@ constexpr int kNativeIdBase = 1 << 20;  // MRBBC_NATIVE_ID_BASE (mrbrt.h): metho
 // --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
 // its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
 bool g_source_positions = false;
+std::string g_coverage_map;
+std::map<std::pair<std::string, int>, int> g_cov_sites;
+std::vector<std::pair<std::string, int>> g_cov_order;
+int cov_site_id(const Shared &sh, std::uint16_t file_idx, int line) {
+  if (g_coverage_map.empty() || line <= 0 || sh.dbg_filenames == nullptr || file_idx >= sh.dbg_filenames->size()) return -1;
+  const std::string &path = (*sh.dbg_filenames)[file_idx];
+  if (path.empty()) return -1;
+  auto key = std::make_pair(path, line);
+  const auto it = g_cov_sites.find(key);
+  if (it != g_cov_sites.end()) return it->second;
+  const int id = static_cast<int>(g_cov_order.size());
+  g_cov_sites.emplace(key, id);
+  g_cov_order.push_back(std::move(key));
+  return id;
+}
 // The number of the next method or block body (its function is mrb_m<number> or mrb_b<number>), and the body of a number.
 int next_method_id(const Shared &sh) { return g_method_base + static_cast<int>(sh.methods.size()); }
 int next_block_id(const Shared &sh) { return g_block_base + static_cast<int>(sh.blocks.size()); }
@@ -942,6 +977,9 @@ void set_module_options(const LowerOptions &options) {
   }
   g_module_mode = options.module_mode;
   g_source_positions = options.source_positions;
+  g_coverage_map = options.coverage_map;
+  g_cov_sites.clear();
+  g_cov_order.clear();
   g_method_base = options.module_mode ? options.method_base : 0;
   g_block_base = options.module_mode ? options.block_base : 0;
   if (g_method_base < 0 || g_block_base < 0 || g_method_base >= kNativeIdBase)
@@ -967,6 +1005,8 @@ constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 long g_max_depth = 16;  // LowerOptions::max_depth
+// report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
+std::vector<std::string> *g_report = nullptr;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
@@ -1010,6 +1050,7 @@ struct Ctx {
   unsigned nregs;      // the frame's registers: the irep's, and any a TDEF writes past them (see lower_irep)
   std::size_t pc = 0;  // the instruction being lowered
   int bt_label = 0;    // --source-positions: this function's label in Shared::bt_labels (0: none)
+  int last_cov_id = -1;
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
@@ -1150,7 +1191,9 @@ struct Ctx {
   }
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(number()); }
-  void line(const std::string &s) { body << "  " << s << "\n"; }
+  void line(const std::string &s) {
+    if (g_report == nullptr) body << "  " << s << "\n";
+  }
   std::string last_site;  // the text of the last emit_block_site
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
@@ -1311,8 +1354,6 @@ bool g_accessor_slot_hints = true;  // LowerOptions::no_accessor_slot_hints
 bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
-// report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
-std::vector<std::string> *g_report = nullptr;
 // Records a refusal of fname (the method's name when it has one) in report mode, or throws it.
 void refuse_or_record(const std::string &fname, const std::string &name, const std::string &why) {
   if (g_report == nullptr) throw Refused(why);
@@ -2183,7 +2224,7 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 // where a word is a pointer (as for the Floats, flt_inline). The 16-byte layout reads the tag byte and the address at
 // offset 8 on an LP64 target, where the C long of the length is as wide as the int64 of the index.
 constexpr int kGcStr = 1, kGcAry = 2;
-constexpr int kTagStr = 4, kTagAry = 5;
+constexpr int kTagStr = 4, kTagAry = 5, kTagSym = 6, kTagHash = 10;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
 // Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
 // the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
@@ -2990,7 +3031,32 @@ void thread_jumps(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
 // ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
 // (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
 // SSEND of the same operands, which the lowering runs as the Kernel function.
-std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
+// Cached decode_lowered results per irep for the current lowering/report pass.
+std::unordered_map<const mrb::Irep *, std::vector<mrb::Insn>> g_decode_cache;
+// The set of block ireps in the current program (populated after collect): upvar scans only need to descend into blocks,
+// never into child class or method bodies (which start fresh lexical scopes).
+std::unordered_set<const mrb::Irep *> g_block_ireps;
+
+struct DecodeCacheGuard {
+  DecodeCacheGuard() {
+    g_decode_cache.clear();
+    g_block_ireps.clear();
+  }
+  ~DecodeCacheGuard() {
+    g_decode_cache.clear();
+    g_block_ireps.clear();
+  }
+};
+
+void populate_block_ireps(const Shared &sh) {
+  g_block_ireps.clear();
+  g_block_ireps.reserve(sh.blocks.size());
+  for (const mrb::Irep *b : sh.blocks) g_block_ireps.insert(b);
+}
+
+const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
+  auto it = g_decode_cache.find(&irep);
+  if (it != g_decode_cache.end()) return it->second;
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
   static const char *const fns[] = {"Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "abort", "at_exit",
                                     "catch", "exit", "exit!", "fail", "format", "lambda", "loop", "p", "pp", "print", "printf",
@@ -3029,7 +3095,7 @@ std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
     in.kernel = true;
   }
   if (g_jump_thread) thread_jumps(irep, insns);
-  return insns;
+  return g_decode_cache.emplace(&irep, std::move(insns)).first->second;
 }
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
@@ -4732,7 +4798,8 @@ std::string reqkw_table(const Shared &sh) {
 bool arity_takes(const mrb::Irep &body, long n) {
   Params p;
   if (!body_params(body, p)) return false;
-  if (p.kd != 0 || p.post != 0 || p.blk || p.noblock) return false;
+  if (p.post != 0 || p.blk || p.noblock) return false;
+  if ((p.kd != 0 || p.kdict) && !required_keywords(body).empty()) return false;
   if (n < p.req) return false;
   if (p.rest == 0 && n > p.req + p.opt) return false;
   return true;
@@ -6678,6 +6745,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   struct Reset {
     ~Reset() { g_report = nullptr; }
   } reset;
+  DecodeCacheGuard decode_cache_guard;
+  const bool timing = std::getenv("MRBBC_TIMING") != nullptr;
+  auto t_prev = std::chrono::steady_clock::now();
+  auto mark = [&](const char *phase) {
+    if (!timing) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t_prev).count();
+    std::fprintf(stderr, "timing: %-26s %6lld ms\n", phase, static_cast<long long>(ms));
+    t_prev = now;
+  };
   g_report = &out;
   Shared sh;
   load_world(sh, options);
@@ -6693,18 +6770,25 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  populate_block_ireps(sh);
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
+  mark("collect");
   const_scope_prepare(sh, module.root);
+  mark("const_scope_prepare");
   block_self_prepare(sh, module.root);
+  mark("block_self_prepare");
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
+  mark("direct_static_prepare");
   type_class_prepare(sh, module.root);
+  mark("type_class_prepare");
   ivar_layout_prepare(sh, module.root);
+  mark("ivar_layout_prepare");
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
   if (owner_out != nullptr) {
@@ -6755,12 +6839,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     }
   };
   scan(module.root, "mrb_irep_0", Kind::Main);
+  mark("scan_main");
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (sh.methods[m] != nullptr && sh.pruned.count(sh.methods[m]) == 0)
       scan(*sh.methods[m], "mrb_m" + std::to_string(g_method_base + static_cast<int>(m)), Kind::Method);  // an accessor has no body
   }
+  mark("scan_methods");
   for (std::size_t k = 0; k < sh.classes.size(); ++k) scan(*sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
+  mark("scan_classes");
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
+  mark("scan_blocks");
   if (!options.world_methods.empty()) annotate_world_refusals(options.world_methods, owners != nullptr ? *owners : owner_rows, out);
   if (functions != nullptr) *functions = 1 + sh.methods.size() + sh.classes.size() + sh.blocks.size();
   return out;
@@ -6812,6 +6900,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
+  DecodeCacheGuard decode_cache_guard;
   Shared sh;
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
@@ -6920,6 +7009,26 @@ void check_core_natives(Shared &sh) {
   std::string calls;
   for (const std::string &name : g_core_first_natives)
     calls += "  (eval (call void &\"mrbbc_core_first_name\" @\"" + symbol_data(sh, name) + "\"))\n";
+  text.insert(body, calls);
+}
+
+// NATIVE_WRAPPER for C++-defined gem classes (mrb_define_class, no Ruby OP_CLASS): look up each class word once at the
+// start of mrb_irep_0 (after gem registration, before Ruby code runs).
+void init_native_class_words(Shared &sh) {
+  if (g_binding.native_cells.empty()) return;
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  for (const std::string &cls : g_binding.native_cells) {
+    const auto it = g_binding.cells.find(cls);
+    if (it == g_binding.cells.end()) continue;
+    const std::string p = "%_ncw" + std::to_string(it->second);
+    calls += "  (let " + p + " (ptr long) (offset @\"mrbbc_clsw\" " + std::to_string(it->second * g_pointer_bytes) + "))\n";
+    calls += "  (eval (call void &\"mrbbc_cls_word_init\" " + p + " @\"" + symbol_data(sh, cls) + "\"))\n";
+  }
   text.insert(body, calls);
 }
 
@@ -7873,6 +7982,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
+  DecodeCacheGuard decode_cache_guard;
   const mrb::Irep &root = module.root;
   Shared sh;
   sh.root = &root;
@@ -7889,6 +7999,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   sh.scope_bodies = !g_module_mode && names_anywhere(root, "remove_const");
   collect(sh, root, Kind::Main, true, true, nullptr);
+  populate_block_ireps(sh);
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
@@ -8262,6 +8373,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);
+  if (!g_binding.native_cells.empty()) init_native_class_words(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
@@ -8360,6 +8472,13 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = pack_method_calls(sh.functions);
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
+  if (!g_coverage_map.empty()) {
+    std::ofstream cov_out(g_coverage_map);
+    if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);
+    for (std::size_t i = 0; i < g_cov_order.size(); ++i) {
+      cov_out << i << '\t' << g_cov_order[i].first << '\t' << g_cov_order[i].second << '\n';
+    }
+  }
   if (std::getenv("MRBBC_FLOW_STATS") != nullptr) std::fprintf(stderr, "call_inline: %ld calls inlined\n", g_inline_sites);
   std::ostringstream out;
   out << "(ir-module \"" << source_name

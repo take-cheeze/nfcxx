@@ -353,6 +353,28 @@ if NfcxxMrbbc.fresh?("pathb-ssa-build")
   end
 end
 
+# The parts of a large unit (scripts/pathb-lto.rb --parts) go to the helper past its 1 MiB limit for a merged module too,
+# under a Ruby with YJIT: a module of two parts of over 1 MiB of IR each runs no scripts/pathb-ssa-build (a -r file logs
+# the name of every Ruby script that starts).
+if NfcxxMrbbc.fresh?("pathb-ssa-build") && File.executable?(File.join(root, "build/pathb/cmake/bin/cpfe"))
+  Dir.mktmpdir("driver-mrbbc-parts") do |dir|
+    c, ir, log, mark = %w[p.c p.ir log mark.rb].map { |f| File.join(dir, f) }
+    File.write(c, "long g[64];\n" + (0...1200).map do |i|
+      "long f#{i}(long a, long b) { long s = 0; for (long j = 0; j < a; j++) { s += g[(j + #{i}) & 63] * b; " \
+      "if (s > #{i}) s -= b; g[j & 63] = s; } return s + a * #{i} + b; }\n"
+    end.join)
+    File.write(mark, "File.write(#{log.dump}, File.basename($0) + \"\\n\", mode: \"a\")\n")
+    dumped = system(RbConfig.ruby, File.join(root, "scripts/pathb-dump.rb"), "--ir", c, out: ir)
+    env = { "RUBYOPT" => "-r#{mark}", "NFCXX_LTO_JOBS" => "2", "NFCXX_LTO_PARTITIONS" => "2", "NFCXX_RUBY_YJIT" => "1",
+            "NFCXX_SSA_BUILD_MRBBC_MAX" => nil, "NFCXX_PATHB_SSA_BUILD_BACKEND" => nil }
+    made = dumped && system(env, RbConfig.ruby, File.join(root, "scripts/pathb-lto.rb"), "--parts=#{ir}",
+                            "--obj=#{File.join(dir, 'p.o')}", "--dir=#{File.join(dir, 'parts')}", "--")
+    ran = File.exist?(log) ? File.readlines(log, chomp: true) : []
+    sizes = Dir[File.join(dir, "parts/*.p[01].ir")].map { |f| File.size(f) }
+    expect("parts of over 1 MiB of IR are compiled", made && sizes.size == 2 && sizes.min > 1024 * 1024, "parts #{sizes}")
+    expect("... by the pathb-ssa-build helper", ran.include?("pathb-lto.rb") && !ran.include?("pathb-ssa-build"), ran.tally.inspect)
+  end
+end
 
-puts "driver-mrbbc: #{$pass} passed, #{$fail} failed"
+puts "driver-mrbbc:#{$pass} passed, #{$fail} failed"
 exit($fail.zero? ? 0 : 1)

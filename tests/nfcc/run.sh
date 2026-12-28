@@ -799,6 +799,28 @@ ncalls() { objdump -dr "$tmp/ss.o" | awk -v fn="<$1>:" '$2 == fn {f=1; next} /^$
 [ "$(ncalls in_head)" = 1 ] && ok "a callee of the caller's own section is inlined (one call left: ext)" || bad "a callee of the caller's own section is inlined" "in_head has $(ncalls in_head) calls"
 [ "$(ncalls outside)" = 1 ] && ok "a callee of another section is not inlined" || bad "a callee of another section is not inlined" "outside has $(ncalls outside) calls"
 
+# The elements an array initializer does not name are zero on a dirtied stack, and a long tail is one fill, not a store a byte
+# (a union's `unsigned char b[640] = {0}`, which mrbbc's C has in hundreds of functions, was 639 stores).
+cat > "$tmp/zt.c" <<'EOF2'
+typedef union { unsigned char b[640]; long l; } U;
+struct S { int x; char c; long y; unsigned bf : 3; };
+__attribute__((noinline)) static void dirty(void) { volatile unsigned char g[8192]; for (int i = 0; i < 8192; i++) g[i] = 0xa5; }
+__attribute__((noinline)) static long sum(const void *p, unsigned long n) { const unsigned char *b = p; long s = 0; for (unsigned long i = 0; i < n; i++) s += b[i]; return s; }
+__attribute__((noinline)) static int u(void) { U x = {{0}}; return sum(&x, sizeof x) != 0; }
+__attribute__((noinline)) static int c(void) { char a[100] = {1, 2}; unsigned char s[33] = {7}; return sum(a, sizeof a) != 3 || sum(s, sizeof s) != 7; }
+__attribute__((noinline)) static int w(void) { int a[300] = {5}; long l[5] = {9}; return sum(a, sizeof a) != 5 || sum(l, sizeof l) != 9; }
+__attribute__((noinline)) static int f(void) { double d[6] = {1.0}; void *p[40] = {0}; int bad = 0; for (int i = 1; i < 6; i++) bad |= d[i] != 0; for (int i = 0; i < 40; i++) bad |= p[i] != 0; return bad; }
+__attribute__((noinline)) static int t(void) { struct S s[20] = {{1, 2, 3, 4}}; int bad = s[0].x != 1 || s[0].c != 2 || s[0].y != 3 || s[0].bf != 4; for (int i = 1; i < 20; i++) bad |= s[i].x || s[i].c || s[i].y || s[i].bf; return bad; }
+__attribute__((noinline)) static int m(void) { char g[8][40] = {{1}, {0, 2}}; int q[4][4] = {{1}}; volatile char v[64] = {1}; long s = 0; for (int i = 0; i < 64; i++) s += v[i]; return sum(g, sizeof g) != 3 || sum(q, sizeof q) != 1 || s != 1; }
+int main(void) { int r = 0; dirty(); r |= u(); dirty(); r |= c() << 1; dirty(); r |= w() << 2; dirty(); r |= f() << 3; dirty(); r |= t() << 4; dirty(); r |= m() << 5; return r; }
+EOF2
+check "partly initialized arrays build" pb "$tmp/zt.c" -o "$tmp/zt"
+"$tmp/zt"; rc=$?; [ $rc = 0 ] && ok "their unnamed elements are zero" || bad "their unnamed elements are zero" "exit $rc"
+printf 'typedef union { unsigned char b[640]; long l; } U;\nvoid use(U *);\nvoid h(void) { U x = {{0}}; use(&x); }\n' > "$tmp/zu.c"
+check "a union's byte array builds" pb -c "$tmp/zu.c" -o "$tmp/zu.o"
+[ "$(objdump -dr "$tmp/zu.o" | grep -c memset)" = 1 ] && [ "$(objdump -d "$tmp/zu.o" | grep -c movb)" = 1 ] &&
+  ok "its zero tail is one memset" || bad "its zero tail is one memset" "$(objdump -d "$tmp/zu.o" | grep -c movb) byte moves"
+
 # The default backend: Path B on x86-64 Linux when the harness is built (a unit it cannot take goes to gcc), qbe otherwise; NFCXX_BACKEND chooses.
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   out=$(env -u NFCXX_BACKEND -u NFCXX_PATHB_FALLBACK "$nfcc" --version)

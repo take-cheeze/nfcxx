@@ -126,35 +126,82 @@ bool class_chain(const Shared &sh, const std::string &start, std::vector<std::st
   }
 }
 
+std::string sclass_base(const std::string &cref);
+
+void ensure_owner_chain_index(const Shared &sh) {
+  auto &idx = sh.owner_idx;
+  if (idx.built) return;
+  idx.built = true;
+  for (const mrb::Irep *body : sh.module_bodies) idx.module_crefs.insert(body_cref(sh, body));
+  std::unordered_set<std::string> seen_crefs;
+  for (const auto &entry : sh.class_super) {
+    const std::string c = body_cref(sh, entry.first);
+    auto it = idx.cref_super.find(c);
+    if (it == idx.cref_super.end()) {
+      idx.cref_super.emplace(c, std::make_pair(entry.second, false));
+    } else if (it->second.first != entry.second) {
+      it->second.second = true;
+    }
+    if (c != "?" && seen_crefs.insert(c).second) {
+      idx.crefs_by_last[cref_last(c)].push_back(c);
+    }
+  }
+  for (const auto &alias : sh.aliases) idx.alias_first.insert(alias.first);
+  std::unordered_map<std::string, std::unordered_set<std::string>> seen_method_crefs;
+  for (const auto &[body, cls] : sh.method_class) {
+    const std::string &mname = sh.method_names.at(body);
+    const std::string base = sclass_base(body_cref(sh, cls));
+    if (seen_method_crefs[mname].insert(base).second) idx.method_name_crefs[mname].push_back(base);
+  }
+  for (const auto &site : sh.dm_names) {
+    if (site.second.find('*') == std::string::npos && site.second.find('\\') == std::string::npos) {
+      idx.dm_exact[site.second].push_back(site.first);
+    } else {
+      idx.dm_wildcards.push_back(site);
+    }
+  }
+}
+
+std::pair<int, std::string> resolve_super_cref(const Shared &sh, const std::string &super) {
+  auto &idx = sh.owner_idx;
+  auto cached = idx.super_resolve.find(super);
+  if (cached != idx.super_resolve.end()) return cached->second;
+  const std::string last = cref_last(super);
+  auto bucket = idx.crefs_by_last.find(last);
+  int count = 0;
+  std::string single;
+  if (bucket != idx.crefs_by_last.end()) {
+    for (const std::string &c : bucket->second) {
+      if (super_matches(c, super)) {
+        if (++count == 1) single = c;
+        else break;
+      }
+    }
+  }
+  const std::pair<int, std::string> res{count, count == 1 ? single : std::string()};
+  idx.super_resolve.emplace(super, res);
+  return res;
+}
+
 // may_inherit: whether a class could have the owner among its superclasses. A walk up the program's classes that ends at Object
 // or at a superclass no program class has (an external class: it cannot be a subclass of a program class's chain) does not
 // reach the owner. An expression superclass, an ambiguous name or an unknown body could be the owner, so it may.
 bool may_inherit(const Shared &sh, const std::string &start, const std::string &owner) {
+  ensure_owner_chain_index(sh);
+  const auto &idx = sh.owner_idx;
   std::string cref = start;
-  std::set<std::string> seen;
+  std::unordered_set<std::string> seen;
   for (;;) {
     if (cref == owner || cref == "?" || !seen.insert(cref).second) return true;
-    for (const mrb::Irep *body : sh.module_bodies) {
-      if (body_cref(sh, body) == cref) return false;  // a module is in no superclass chain (its mixins are checked apart)
-    }
-    std::string super;
-    bool have_super = false;
-    for (const auto &entry : sh.class_super) {
-      if (body_cref(sh, entry.first) != cref) continue;
-      if (have_super && entry.second != super) return true;
-      super = entry.second;
-      have_super = true;
-    }
-    if (!have_super || super == "?") return true;
+    if (idx.module_crefs.count(cref) != 0) return false;  // a module is in no superclass chain (its mixins are checked apart)
+    const auto sit = idx.cref_super.find(cref);
+    if (sit == idx.cref_super.end() || sit->second.second || sit->second.first == "?") return true;
+    const std::string &super = sit->second.first;
     if (super.empty()) return false;  // no superclass: Object
-    std::set<std::string> matches;
-    for (const auto &entry : sh.class_super) {
-      const std::string c = body_cref(sh, entry.first);
-      if (c != "?" && super_matches(c, super)) matches.insert(c);
-    }
-    if (matches.empty()) return false;  // an external superclass
-    if (matches.size() != 1) return true;
-    cref = *matches.begin();
+    const auto resolved = resolve_super_cref(sh, super);
+    if (resolved.first == 0) return false;  // an external superclass
+    if (resolved.first != 1) return true;
+    cref = resolved.second;
   }
 }
 
@@ -298,17 +345,25 @@ void load_world(Shared &sh, const LowerOptions &options) {
 // has the owner on its own recorded chain (a subclass's override would be the method self finds). A class the table does not
 // record blocks it, as a class that could be anywhere does.
 bool world_owner_clear(const Shared &sh, const std::string &owner_cref, const std::string &name) {
+  ensure_owner_chain_index(sh);
+  const auto &idx = sh.owner_idx;
   const std::string owner = world_name(owner_cref);
   const auto chain = sh.world_chain.find(owner);
   if (chain == sh.world_chain.end()) return false;
-  std::set<std::string> defining;  // the classes that define the name, in the table's spelling
-  for (const auto &site : sh.dm_names) {
+  std::unordered_set<std::string> defining;  // the classes that define the name, in the table's spelling
+  if (auto dit = idx.dm_exact.find(name); dit != idx.dm_exact.end()) {
+    for (const std::string &cref : dit->second) {
+      if (cref == "?" || cref.empty()) return false;
+      defining.insert(world_name(sclass_base(cref)));
+    }
+  }
+  for (const auto &site : idx.dm_wildcards) {
     if (!glob_match(site.second, name)) continue;
     if (site.first == "?" || site.first.empty()) return false;
     defining.insert(world_name(sclass_base(site.first)));
   }
-  for (const auto &[body, cls] : sh.method_class) {
-    if (sh.method_names.at(body) == name) defining.insert(world_name(sclass_base(body_cref(sh, cls))));
+  if (auto mit = idx.method_name_crefs.find(name); mit != idx.method_name_crefs.end()) {
+    for (const std::string &base : mit->second) defining.insert(world_name(base));
   }
   if (defining.empty() && sh.defined.count(name) != 0) return false;
   for (const std::string &c : chain->second) {
@@ -330,9 +385,9 @@ bool world_owner_clear(const Shared &sh, const std::string &owner_cref, const st
 // find). A name defined by a means other than a def (an alias, a dynamic definition) is not known, so it is not clear.
 bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::string &name) {
   if (g_module_mode || method == nullptr || sh.top.count(name) != 0) return false;
-  for (const auto &alias : sh.aliases) {
-    if (alias.first == name) return false;
-  }
+  ensure_owner_chain_index(sh);
+  auto &idx = sh.owner_idx;
+  if (idx.alias_first.count(name) != 0) return false;
   const auto first = sh.method_class.find(method);
   if (first == sh.method_class.end()) return false;
   const std::string owner = body_cref(sh, first->second);
@@ -341,29 +396,47 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   if (sh.has_world && name != "new") {
     // the recorded chain is an instance's: a singleton method (def self.name, a def in a class << self body) runs with self = its class
     if (sh.singleton_bodies.count(method) != 0 || (owner.size() >= 4 && owner.compare(owner.size() - 4, 4, "::<<") == 0)) return false;
-    return world_owner_clear(sh, sclass_base(owner), name);
+    const std::string base = sclass_base(owner);
+    auto &cmap = idx.clear_cache[base];
+    if (auto it = cmap.find(name); it != cmap.end()) return it->second;
+    const bool ans = world_owner_clear(sh, base, name);
+    cmap.emplace(name, ans);
+    return ans;
   }
-  std::vector<std::string> chain;
-  if (!class_chain(sh, owner, chain)) return false;
-  // a define_method whose name may be this one defines it on the class its call runs in (and that class's subclasses): a call
-  // at top level defines it on Object, and a call whose class is unknown could be anywhere
-  std::set<std::string> defining;  // the classes that define the name
-  for (const auto &site : sh.dm_names) {
-    if (!glob_match(site.second, name)) continue;
-    if (site.first == "?" || site.first.empty()) return false;
-    defining.insert(sclass_base(site.first));
-  }
-  for (const auto &[body, cls] : sh.method_class) {
-    if (sh.method_names.at(body) == name) defining.insert(sclass_base(body_cref(sh, cls)));
-  }
-  if (defining.empty() && sh.defined.count(name) != 0) return false;
-  for (const std::string &cref : chain) {
-    if (defining.count(cref) != 0) return false;
-  }
-  for (const std::string &cref : defining) {
-    if (may_inherit(sh, cref, owner)) return false;  // a class defining the name that may be a subclass of the owner
-  }
-  return true;
+  auto &cmap = idx.clear_cache[owner];
+  if (auto it = cmap.find(name); it != cmap.end()) return it->second;
+  auto compute = [&]() -> bool {
+    std::vector<std::string> chain;
+    if (!class_chain(sh, owner, chain)) return false;
+    // a define_method whose name may be this one defines it on the class its call runs in (and that class's subclasses): a call
+    // at top level defines it on Object, and a call whose class is unknown could be anywhere
+    std::unordered_set<std::string> defining;  // the classes that define the name
+    if (auto dit = idx.dm_exact.find(name); dit != idx.dm_exact.end()) {
+      for (const std::string &cref : dit->second) {
+        if (cref == "?" || cref.empty()) return false;
+        defining.insert(sclass_base(cref));
+      }
+    }
+    for (const auto &site : idx.dm_wildcards) {
+      if (!glob_match(site.second, name)) continue;
+      if (site.first == "?" || site.first.empty()) return false;
+      defining.insert(sclass_base(site.first));
+    }
+    if (auto mit = idx.method_name_crefs.find(name); mit != idx.method_name_crefs.end()) {
+      for (const std::string &base : mit->second) defining.insert(base);
+    }
+    if (defining.empty() && sh.defined.count(name) != 0) return false;
+    for (const std::string &cref : chain) {
+      if (defining.count(cref) != 0) return false;
+    }
+    for (const std::string &cref : defining) {
+      if (may_inherit(sh, cref, owner)) return false;  // a class defining the name that may be a subclass of the owner
+    }
+    return true;
+  };
+  const bool ans = compute();
+  cmap.emplace(name, ans);
+  return ans;
 }
 
 // whether method is an instance method of a core class whose instances are no objects of the program (Array, String, Integer, ...),
@@ -2179,6 +2252,7 @@ bool iter_open_whole(const Shared &sh, const mrb::Irep &body) {
 // then closes its frame (mrbbc_gc_leave_open), which costs nothing when nothing was opened.
 bool iter_open_below(const Shared &sh, const mrb::Irep &irep) {
   for (const mrb::Irep &child : irep.reps) {
+    if (!g_block_ireps.empty() && g_block_ireps.count(&child) == 0) continue;
     if (iter_open_block(sh, child) || iter_open_below(sh, child)) return true;
   }
   return false;
@@ -6771,6 +6845,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     for (long r = 1; r <= last && r < static_cast<long>(N); ++r) clearable[r] = false;
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &body) {
       for (const mrb::Irep &child : body.reps) {
+        if (!g_block_ireps.empty() && g_block_ireps.count(&child) == 0) continue;
         for (const mrb::Insn &in : decode_lowered(child)) {
           if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
           if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
