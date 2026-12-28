@@ -72,6 +72,11 @@ struct RawDefine {
   bool is_func_like = false;
   bool has_value = false;
   bool is_int_const = false;
+  /* for cppcoreguidelines-macro-usage */
+  bool empty_body = true;
+  bool literal_body = true;   /* nothing but literals */
+  bool variadic = false;
+  bool uses_hash = false;     /* `#`, `##` or `__attribute__` */
 };
 
 /* Split raw EDG token stream into:
@@ -148,6 +153,20 @@ void partition_tokens(const SourceBuffer &buf,
           rd.has_value = (dir.size() > 3);
           rd.is_int_const = (!is_fn && dir.size() == 4 && dir[3].kind == EDG_TOK_NUMBER &&
                              dir[3].text.find('.') == std::string::npos);
+          size_t body = 3;
+          if (is_fn) {
+            for (body = 4; body < dir.size() && dir[body].kind != EDG_TOK_RPAREN; ++body) {
+              rd.variadic |= dir[body].text == "...";
+            }
+            ++body;
+          }
+          for (; body < dir.size(); ++body) {
+            const Tok &b = dir[body];
+            rd.empty_body = false;
+            rd.literal_body &= b.kind == EDG_TOK_NUMBER || b.kind == EDG_TOK_STRING ||
+                               (!b.text.empty() && b.text.back() == '\'');
+            rd.uses_hash |= b.text == "#" || b.text == "##" || b.text == "__attribute__";
+          }
           defines.push_back(std::move(rd));
 
           if (is_fn) {
@@ -1104,15 +1123,21 @@ void check_macro_usage(const SourceBuffer &buf,
                        const std::vector<RawDefine> &defines,
                        std::vector<Diagnostic> &out) {
   for (const auto &rd : defines) {
-    if (!rd.has_value && !rd.is_func_like) continue; /* include guard / feature flag */
+    /* A constant is a macro of literals alone; DEBUG* is allowed. */
+    if (rd.empty_body || rd.name.rfind("DEBUG", 0) == 0) continue;
+    if (!rd.literal_body && (!rd.is_func_like || rd.uses_hash)) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = rd.line;
     d.col = rd.col;
     d.check = "cppcoreguidelines-macro-usage";
-    d.message = rd.is_func_like
-                    ? ("function-like macro '" + rd.name + "' used; consider a 'constexpr' template function")
-                    : ("macro '" + rd.name + "' used to declare a constant; consider using a 'constexpr' constant");
+    if (rd.literal_body) {
+      d.message = "macro '" + rd.name + "' used to declare a constant; consider using a 'constexpr' constant";
+    } else if (rd.variadic) {
+      d.message = "variadic macro '" + rd.name + "' used; consider using a 'constexpr' variadic template function";
+    } else {
+      d.message = "function-like macro '" + rd.name + "' used; consider a 'constexpr' template function";
+    }
     out.push_back(std::move(d));
   }
 }

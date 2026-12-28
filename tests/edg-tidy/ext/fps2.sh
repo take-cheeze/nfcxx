@@ -24,3 +24,24 @@ for want in 8:19:9.5 11:37:51 12:16:55 12:24:56; do
   assert_contains "magic $want" "$FPS2" "magic.cpp:${want%:*}: warning: ${want##*:} is a magic number"
 done
 assert_eq "magic count" "$(grep -c 'is a magic number' <<<"$FPS2")" 4
+
+# Only a macro of literals is a constant; one using # or __attribute__ is left alone.
+cat > "$TMP/fps2/macros.cpp" <<'EOT'
+#define SUM (1 + 2)
+#define PTR ((void *)0)
+#define SPEC static
+#define ONE 1
+#define GUARD
+#define STR(x) #x
+#define ALIGN(n) __attribute__((aligned(n)))
+#define NOP()
+#define V(...) f(__VA_ARGS__)
+#define F(x) (x)
+#define K() 1
+EOT
+FPS2="$($BIN --checks='-*,cppcoreguidelines-macro-usage' "$TMP/fps2/macros.cpp" -- -std=c++17 2>&1)"
+assert_contains "constant" "$FPS2" "macros.cpp:4:9: warning: macro 'ONE' used to declare a constant"
+assert_contains "variadic" "$FPS2" "macros.cpp:9:9: warning: variadic macro 'V' used"
+assert_contains "function" "$FPS2" "macros.cpp:10:9: warning: function-like macro 'F' used"
+assert_contains "call constant" "$FPS2" "macros.cpp:11:9: warning: macro 'K' used to declare a constant"
+assert_eq "macro count" "$(grep -c 'macro-usage\]' <<<"$FPS2")" 4
