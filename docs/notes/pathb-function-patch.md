@@ -9,7 +9,7 @@ one C++ unit on x86-64 Linux. `nfcxx` uses it for `--patch-state=DIR` (experimen
 It applies to Path B `-c` compiles of C++ sources; one DIR serves a whole build (the state is kept per source and output).
 The objects are unoptimised, and the compile cache is neither read nor written. The tool takes the front end's options
 (`-std`, `-I`, `-D`, `-U`, `-include`, `-isystem`, `-fno-exceptions`, `-fno-rtti` and the like); with a code generation
-option (`-fPIC`, `-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
+option (`-mavx2`, ...), or whatever else it cannot do, `nfcxx` says so and builds as without the flag.
 `-O` flags are not passed on by the driver to Path B and do not turn patching off.
 
 Through the driver on an idle 4-core machine (`opt.cpp`, one function edited): 2.1 s, against 5.9 to 6.2 s for a normal
@@ -73,6 +73,18 @@ not explain is compiled). `tests/pathb-fpatch/run.sh` compares the patched line 
 On `opt.cpp` with `-g`: a normal build 6.9 s, the first with `--patch-state` 11.2 s, a same-line edit 2.2 s, and a line
 added at line 265 (163 functions move) 2.2 s (5.9 s when they were compiled again).
 
+## `-fPIC`
+
+Only the code generator differs (`pathb-ssa-build --pic`; the front end is run the same). The test links the patched
+object into a shared library with `-z text`.
+
+## Precompiled headers for the patch front end (measured, not used)
+
+On `opt.cpp`, cpfe takes 1.25 s for the IR: 0.17 s preprocessing alone, 0.83 s without IR output. EDG's automatic PCH
+(`--pch`) gives the same IR in 1.03 s. It saves 0.23 s of a 2.2 s rebuild for a 93 MB file per unit, and EDG judges a
+header's staleness by its time stamp, which would need a guard of its own. Not used; a `.h.gch` beside an `-include`
+header is still picked up as in any build.
+
 ## What is refused or handled
 
 | case | what happens |
@@ -87,7 +99,7 @@ added at line 265 (163 functions move) 2.2 s (5.9 s when they were compiled agai
 | changed linkage, an external function removed | full build |
 | `asm`, `section`, `constructor`, `destructor`, `alias` on a changed function | full build |
 | GNU vector types that need helpers | the tool stops |
-| sanitizers, `--profile`, `-fPIC`, other targets | not offered |
+| sanitizers, `--profile`, `-mavx2`, other targets | not offered |
 
 ## Closed world (mrbbc, bc2cpp)
 

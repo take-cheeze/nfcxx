@@ -22,8 +22,9 @@ class PathbFpatch
            scripts/pathb-egraph.rb scripts/pathb-nothrow.rb build/pathb-cg/pathb-cg].freeze
 
   # debug: -g, a line table (pathb-cc's: the IR's (loc ...) statements, and pathb-ssa-build --debug-lines)
-  def initialize(state, opts, src, out, debug: false)
-    @state, @opts, @src, @out, @debug = state, opts, src, out, debug
+  # pic: -fPIC (pathb-ssa-build --pic; the front end is not told, as pathb-cc does not)
+  def initialize(state, opts, src, out, debug: false, pic: false)
+    @state, @opts, @src, @out, @debug, @pic = state, opts, src, out, debug, pic
     FileUtils.mkdir_p(state)
   end
 
@@ -68,7 +69,7 @@ class PathbFpatch
   # What the kept state was made with: the options, the source's name and the code generator.
   def stamp
     d = Digest::SHA256.new
-    d << Marshal.dump([@opts, @debug, @src, Dir.pwd, nfcxx_env_lines])
+    d << Marshal.dump([@opts, @debug, @pic, @src, Dir.pwd, nfcxx_env_lines])
     GEN.each { |f| p = File.join(ROOT, f); d << (File.file?(p) ? Digest::SHA256.file(p).hexdigest : "-") }
     d.hexdigest
   end
@@ -111,7 +112,7 @@ class PathbFpatch
     FileUtils.rm_f(nothrow)
     hook = File.join(ROOT, "scripts", "pathb-fpatch-hook.rb")
     run({ "NFCXX_FPATCH_NOTHROW" => nothrow }, RbConfig.ruby, "-r", hook, File.join(ROOT, "scripts", "pathb-ssa-build"),
-        *SSA_FLAGS, *(@debug ? ["--debug-lines"] : []), *extra, "-o", asm, ir)
+        *SSA_FLAGS, *(@debug ? ["--debug-lines"] : []), *(@pic ? ["--pic"] : []), *extra, "-o", asm, ir)
     File.readlines(nothrow, chomp: true)
   end
 
@@ -403,10 +404,10 @@ end
 
 if $PROGRAM_NAME == __FILE__
   state = out = src = nil
-  full = debug = false
+  full = debug = pic = false
   opts = []
   args = ARGV.dup
-  # the front end's options (what nfcxx passes for a plain compile); of the code generator's only -g (--pic and --avx2 are not)
+  # the front end's options (what nfcxx passes for a plain compile); of the code generator's only -g and --pic (--avx2 is not)
   until args.empty?
     case (a = args.shift)
     when /\A--state=/ then state = a.delete_prefix("--state=")
@@ -414,6 +415,7 @@ if $PROGRAM_NAME == __FILE__
     when "--full" then full = true
     when "-g", /\A-g[1-3]\z/, "-ggdb", /\A-ggdb[1-3]\z/ then debug = true
     when "-g0", "-ggdb0" then debug = false
+    when "--pic" then pic = true
     when "-I", "-D", "-U" then opts << "#{a}#{args.shift}"
     when "-include", "-isystem", "-idirafter" then opts.push(a, args.shift.to_s)
     when /\A-[IDU]./, /\A-std=/, /\A-isystem./, /\A-idirafter./, /\A--diag_/, "-w", "--no_rtti", "--no_exceptions", "--short_enums",
@@ -430,7 +432,7 @@ if $PROGRAM_NAME == __FILE__
     exit 3
   end
   begin
-    PathbFpatch.new(state, opts, src, out, debug: debug).build(full)
+    PathbFpatch.new(state, opts, src, out, debug: debug, pic: pic).build(full)
   rescue StandardError => e
     warn "pathb-fpatch: #{e.class}: #{e.message}"
     exit 3
