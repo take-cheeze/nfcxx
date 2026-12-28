@@ -23480,8 +23480,13 @@ static int gem_removed_dyn(const MV *recv, const char *name) {
  * are dumped from the lowering's gem table (mrbbc_lower --dump-layer). A class's methods and constants are listed newest
  * first, as its lists keep them. */
 static const char *world_path, *world_at;
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
 static const char *world_image_path; /* the world image's file (mrbbc_world_image_setup), written when the entry starts */
+#if !MRBBC_NO_WORLD_IMAGE
 static int world_image_write(const char *path, int id, const MV *argv, const MV *blk, long argc, long kw);
+#endif
 static int world_entry_id = -2;  /* the entry's method number once it is defined, -2 before (-1: no entry, dump at exit) */
 static int world_done;
 static unsigned char *world_entered;  /* by method number: entered before the entry (mrbbc_world_enter) */
@@ -23958,7 +23963,9 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
         fprintf(stderr, "mrbbc: cannot write the world dump %s\n", world_path);
         exit(1);
       }
+#if !MRBBC_NO_WORLD_IMAGE
       if (world_image_path != NULL) exit(world_image_write(world_image_path, id, argv, blk, argc, kw) ? 0 : 3);
+#endif
       if (world_file == NULL) exit(0);
       return; /* MRBBC_WORLD_DUMP_UNTIL=exit: the program runs on, its reflective sites traced */
     }
@@ -23985,6 +23992,7 @@ void mrbbc_world_enter_call(int id, const MV *argv, const MV *blk, long argc, lo
   world_order[world_norder++] = id;
 }
 
+#if !MRBBC_NO_WORLD_IMAGE
 /* ---- the world image (docs/notes/mrbbc-world-image.md) ----
  * The world dump describes the world the boot made; the image is that world itself, to be restored. When the entry starts
  * (the dump's MRBBC_WORLD_DUMP_AT), world_image_write writes the object model and the heap reachable from it: the classes and
@@ -25497,6 +25505,21 @@ int mrbbc_world_start(MV *ret) {
 #endif
   return 0;
 }
+#else
+void mrbbc_world_image_setup(const char *path) { (void)path; }
+void mrbbc_world_restore(const unsigned char *image, size_t len, const char *name, MV *ret) {
+  (void)image;
+  (void)len;
+  (void)name;
+  (void)ret;
+  fprintf(stderr, "mrbbc: world image support is disabled (MRBBC_NO_WORLD_IMAGE)\n");
+  exit(1);
+}
+int mrbbc_world_start(MV *ret) {
+  (void)ret;
+  return 0;
+}
+#endif
 
 /* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
  * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
@@ -42112,7 +42135,9 @@ static void mark_root_set(void) {
   for (i = 0; i < tenure_rem_n; i++) mark_obj(tenure_rem[i]);
 #endif
   /* the objects of a world image being restored (and the frame of the values it is setting) */
+#if !MRBBC_NO_WORLD_IMAGE
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
+#endif
   mark_error_roots(gc_top);
   cc_mark();
 #if MRBBC_GC_CONSERVATIVE
