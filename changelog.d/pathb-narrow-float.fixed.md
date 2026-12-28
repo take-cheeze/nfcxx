@@ -1,0 +1,1 @@
+Path B: a conversion of a NaN to `_Float16` or `std::bfloat16_t` keeps the top bits of its payload, and a constant evaluated `__builtin_bit_cast` from or to `std::bfloat16_t` no longer gives zero or an indeterminate value.

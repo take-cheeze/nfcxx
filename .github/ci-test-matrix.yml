@@ -29,7 +29,7 @@
     tests/determinism/run.sh
     tests/determinism/reproducible.sh
     tests/float-to-int/run.sh
-- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested, tests/pathb-memory, tests/pathb-cint; Path B and gcc options)
+- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested, tests/pathb-memory, tests/pathb-float, tests/pathb-cint; Path B and gcc options)
   pathb: true
   mrbbc: true   # the driver as it is installed: with its compiled helpers
   run: |
@@ -38,6 +38,7 @@
     bash tests/pathb-omp/run.sh
     bash tests/pathb-nested/run.sh
     bash tests/pathb-memory/run.sh
+    bash tests/pathb-float/run.sh
     bash tests/pathb-cint/run.sh
     NFCXX_BACKEND=pathb tests/cxx-driver/run.sh
 - name: "mruby scripts and lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
