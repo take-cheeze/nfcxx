@@ -281,7 +281,7 @@ struct Sel {
       made.push_back(ld);
       return ld.d;
     }
-    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && (mf.mc->arch == CK || mf.mc->arch == MP)))) {   // (no unaligned loads: of 4, 2 and 1)
+    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && mf.mc->arch != X64))) {   // (no unaligned loads: of 4, 2 and 1)
       int32_t v = 0;
       std::vector<MIns> seq;
       for (uint32_t at = 0; at < n;) {
@@ -580,7 +580,7 @@ struct Sel {
       ci.plt = f.con[~i.a].ext;
     } else if ((mf.mc->arch == CK || mf.mc->arch == MP) && !c.env)
       ci.uses.emplace_back(use(i.a, L), rg->env);
-    else if (word == 4)
+    else if (word == 4 && mf.mc->arch == X64)
       o.a = use(i.a, L), o.amem = true;
     else
       ci.uses.emplace_back(use(i.a, L), mf.mc->itmp);
@@ -730,7 +730,7 @@ struct Sel {
     for (Param &p : f.params)
       if (p.env) env = p.r;
       else ps.push_back(p), at.push_back({p.cls, p.type, p.narrow, p.pair});
-    if (word == 4 && f.variadic) named = 0;
+    if (word == 4 && f.variadic && mf.mc->arch != R64) named = 0;
     std::vector<Place> pl = places(at, hidden, &tk);
     named = INT32_MAX;
     for (size_t k = 0; k < ps.size(); k++)

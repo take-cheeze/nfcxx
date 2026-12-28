@@ -281,7 +281,7 @@ struct Parser {
     lx.p++;
     k.sym = m.sym(lx.name());
     if (m.opt.words()) {
-      if (k.thread && !m.opt.emutls()) lx.fail("thread-local symbols are not supported on i386", at);
+      if (k.thread && m.opt.ia32 && !m.opt.csky) lx.fail("thread-local symbols are not supported on i386", at);
       k.ext = false;   // (the linker has it)
     }
     if (k.thread && m.opt.pic) k.ext = true;
@@ -469,7 +469,7 @@ struct Parser {
     if (m.opt.words()) {
       int n = c == L || c == D ? 8 : 4;
       Ref p = read(W, ap, 4);
-      if (m.opt.mips && n == 8) p = op(And, W, op(Add, W, p, f.number(7)), f.number(-8));   // (the EABI aligns them)
+      if ((m.opt.mips || m.opt.rv32) && n == 8) p = op(And, W, op(Add, W, p, f.number(7)), f.number(-8));   // (the EABI aligns them)
       write(op(Add, W, p, f.number(n)), ap, 4);
       read(c, p, n, to);
       return;
@@ -998,7 +998,7 @@ struct Parser {
   void one_pad() {
     if (lp < 0) return;
     if (f.ehtab) lx.fail("@eh.lp together with the directives of exception tables", first[lp]);
-    if (m.opt.apple || m.opt.words()) lx.fail("@eh.lp is not supported on this target", first[lp]);
+    if (m.opt.apple || (m.opt.words() && !m.opt.rv32)) lx.fail("@eh.lp is not supported on this target", first[lp]);
     bool jump = false;
     for (const Blk &b : f.blk) b.succs([&](int32_t s) { jump = jump || s == lp; });
     int32_t to = lp;

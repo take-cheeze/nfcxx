@@ -1,0 +1,1 @@
+- `nfcxx --target=rv32i` and `rv32` (and `nfcc`) compile C and C++ for bare-metal 32-bit RISC-V, ILP32 with soft float: `tools/pathb-cg` has the targets, the toolchain (`riscv32-none-elf-gcc`) gives the headers, assembles and links. C++ defaults to C++17; inline assembly is not supported yet.

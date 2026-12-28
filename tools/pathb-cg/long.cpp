@@ -154,7 +154,12 @@ struct Split {
     if (i.op == Call) {
       CallInfo &c = f.calls[i.aux];
       std::vector<Arg> v;
-      for (const Arg &a : c.args) args(v, a);
+      int32_t named = 0;   // (of a variadic call: the words that the named arguments are)
+      for (size_t k = 0; k < c.args.size(); k++) {
+        args(v, c.args[k]);
+        if ((int32_t)k + 1 == c.named) named = (int32_t)v.size();
+      }
+      c.named = named;
       c.args = std::move(v);
       i.a = low(i.a);
       bool two = i.cls == L && c.rettype < 0;
@@ -202,7 +207,7 @@ struct Split {
         return set(i.to, l, op(i.op, half(i.a, true), half(i.b, true)));
       }
       case Mul: {
-        if (m.opt.csky) {   // (no instruction has the high half of a product)
+        if (m.opt.csky || m.opt.nomul) {   // (no instruction has the high half of a product)
           if (f.isnum(i.b) || f.isnum(i.a))
             if (int64_t v = f.num(f.isnum(i.b) ? i.b : i.a); v > 0 && !(v & (v - 1))) {
               Ins j = i;
@@ -265,7 +270,7 @@ struct Split {
       for (const Arg &a : c.args)
         if (a.type < 0 && isfp(a.cls) && !single(a.cls)) throw Error{"floating point is not supported on i386"};
     if (isfp(f.ret) && f.ret != None && !single(f.ret)) throw Error{"floating point is not supported on i386"};
-    if (f.ehtab && !m.opt.emutls()) throw Error{"landing pads are not supported on i386"};
+    if (f.ehtab && !m.opt.emutls() && !m.opt.rv32) throw Error{"landing pads are not supported on i386"};
     for (size_t r = 1; r < n; r++)
       if (f.tmp[r].cls == L) {
         Ref a = f.newtmp(W), b = f.newtmp(W);

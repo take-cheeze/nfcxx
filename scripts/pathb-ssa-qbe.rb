@@ -194,7 +194,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :mips, :rv32, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :ubsan, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
@@ -219,7 +219,8 @@ module Qbe
   self.mips = false      # the PSP's Allegrex (--target=mips_psp): as csky, but a long long and a double are aligned on 8
   # csky and mips_psp: a 32-bit target of tools/pathb-cg that traps an access off its alignment, and has exception tables, jump tables
   # and emulated thread-local storage
-  def self.strict = csky || mips
+  def self.strict = csky || mips || rv32
+  self.rv32 = false      # bare-metal 32-bit RISC-V (--target=rv32, rv32i): aligned as mips_psp, with native thread-local objects
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
@@ -1673,6 +1674,7 @@ end
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
       raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
+      raise QbeUnsupported, "an asm block on rv32" if Qbe.rv32
       name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       # `%=` is a number of the helper's own: two templates of a unit can define labels of one name with it (gmp's asm_%=_top)
       text = text.split(Qbe::ASM_UNIQUE, -1).join(name[-12..].to_i(16).to_s) if text.include?(Qbe::ASM_UNIQUE)

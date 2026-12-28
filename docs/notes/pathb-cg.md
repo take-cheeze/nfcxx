@@ -1,4 +1,4 @@
-# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, C-SKY and the PSP
+# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, riscv32, C-SKY and the PSP
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well), bare-metal C-SKY and the PSP's Allegrex ([pathb-psp.md](pathb-psp.md)). `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile. `tools/pathb-jit` has its sources built in, to compile in process ([pathb-jit.md](pathb-jit.md)).
@@ -288,6 +288,33 @@ the directives without a look at the offsets.
 - `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
+
+## riscv32
+
+`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float and little endian. The arch is riscv64's, whose
+selector and emitter have both widths; floats become words in `soften` and longs pairs of words in `split_longs`, as for C-SKY.
+
+- The calls are gcc's ILP32: words in `a0` to `a7`, then the stack; a long is two words, in an even register only when it is variadic, and on
+  8 bytes on the stack; an aggregate over 8 bytes is passed by the address of the caller's copy.
+- Thread-local variables are relative to `tp`, as gcc's are. Atomics are libatomic's and libgcc's calls (no A extension is used).
+- `rv32i`: the products and quotients that the optimizer leaves become `__mulsi3`, `__divsi3` and the rest (`libmul`), after it has run.
+- Copies of aggregates make no access wider than their alignment.
+- Not done: the F and D extensions, `--obj`, `-flto`, inline assembly, and a runtime for `std::atomic` (the calls are libatomic's,
+  as gcc's are).
+
+### C and C++
+
+`nfcxx --target=rv32i` (and `rv32`), and `nfcc` of the same, compile with `scripts/nfcxx-rv32.rb`; the toolchain
+(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` with its rv32 libraries) gives the headers, assembles and links.
+`pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined macros in place of the front end's
+(`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves `tp` unset, which `thread_local` needs.
+
+C++ defaults to C++17. From C++20, libstdc++'s containers include `<numbers>`, whose `long double` constants EDG refuses on
+`linux_riscv32` (and `linux_riscv64`) on an x86-64 host: it emulates the 128-bit format, and the conversion to `double` fails
+(`conv_float_to_float`, `folding.c`). Firmware with inline assembly, as LiteX's `irq.h` has, does not compile yet.
+
+`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`) runs the tests under `qemu-riscv32`, the drivers' too when
+the front end is built. The compiler has to have `rv32i`/`ilp32` libraries (newlib); CI has none, so it is run by hand.
 
 ## Loops of vectors
 
