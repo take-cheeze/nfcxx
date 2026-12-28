@@ -1,0 +1,1 @@
+- **mrbbc runtime:** Guard `pk_offsets_check` in `mrbrt.c` with `&& MRBBC_IVAR_FLT` so 64-bit bare-metal targets (where `MRBBC_IVAR_FLT == 0` and `sizeof(IvSlot) == 8`) compile cleanly.

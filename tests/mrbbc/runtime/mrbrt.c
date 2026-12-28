@@ -5720,8 +5720,11 @@ static int core_lacks(const MV *recv, const char *name);
 static int module_op_call(MV *ret, MV *argv, long argc, long kw, const char *name);
 /* attr_reader, attr_writer and attr_accessor: 0, 1 and 2 (attr: 0), or -1 for another name */
 static int attr_call_kind(const char *name) {
+  if (!(BY_NAME_KEPT(ATTR) || BY_NAME_KEPT(ATTR_READER) || BY_NAME_KEPT(ATTR_WRITER) || BY_NAME_KEPT(ATTR_ACCESSOR))) return -1;
   if (strncmp(name, "attr", 4) != 0) return -1;
-  return name[4] == '\0' || strcmp(name + 4, "_reader") == 0 ? 0 : strcmp(name + 4, "_writer") == 0 ? 1 : strcmp(name + 4, "_accessor") == 0 ? 2 : -1;
+  return (BY_NAME_KEPT(ATTR) && name[4] == '\0') || (BY_NAME_KEPT(ATTR_READER) && strcmp(name + 4, "_reader") == 0) ? 0
+       : (BY_NAME_KEPT(ATTR_WRITER) && strcmp(name + 4, "_writer") == 0) ? 1
+       : (BY_NAME_KEPT(ATTR_ACCESSOR) && strcmp(name + 4, "_accessor") == 0) ? 2 : -1;
 }
 /* The method that a super of name goes on to from the owner's (of the kind) on self, or NULL: the program's tables only */
 static const MDef *super_def(const MV *self, MClass *owner, int kind, const char *name, MDef *buf) {
@@ -5877,8 +5880,10 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
   }
   /* Module#instance_methods and its public and private kin: `super(all)` in a singleton method of that name (delegate.rb's
    * Delegator.public_instance_methods) */
-  if ((strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
-       strcmp(name, "private_instance_methods") == 0 || strcmp(name, "protected_instance_methods") == 0) && tag_of(self) == MRBBC_CLS && argc <= 1 && kw == 0) {
+  if (((BY_NAME_KEPT(INSTANCE_METHODS) && strcmp(name, "instance_methods") == 0) ||
+       (BY_NAME_KEPT(PUBLIC_INSTANCE_METHODS) && strcmp(name, "public_instance_methods") == 0) ||
+       (BY_NAME_KEPT(PRIVATE_INSTANCE_METHODS) && strcmp(name, "private_instance_methods") == 0) ||
+       (BY_NAME_KEPT(PROTECTED_INSTANCE_METHODS) && strcmp(name, "protected_instance_methods") == 0)) && tag_of(self) == MRBBC_CLS && argc <= 1 && kw == 0) {
     super_builtin_name = name;
     return -1;
   }
@@ -5922,7 +5927,7 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     return -1;
   }
   /* super in a program's respond_to?(name[, include_all]): Object's (the builtin: mrbbc_super_builtin) */
-  if (strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
+  if (BY_NAME_KEPT(RESPOND_TO) && strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
     super_builtin_name = name;
     return -1;
   }
@@ -5961,7 +5966,8 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     if ((d = find_core_super_of(self, name, &buf)) != NULL) return check_arity(d, argc, kw);
   }
   /* Kernel#warn, puts and print: `super(*msgs)` of a module of the program that gives its own (prism's polyfill of warn) */
-  if (strcmp(name, "warn") == 0 || (kw == 0 && (strcmp(name, "puts") == 0 || strcmp(name, "print") == 0))) {
+  if ((BY_NAME_KEPT(WARN) && strcmp(name, "warn") == 0) ||
+      (kw == 0 && ((BY_NAME_KEPT(PUTS) && strcmp(name, "puts") == 0) || (BY_NAME_KEPT(PRINT) && strcmp(name, "print") == 0)))) {
     super_builtin_name = name;
     return -1;
   }
@@ -9041,7 +9047,7 @@ void mrbbc_struct_pack_cell(const MV *cls, void *cell) {
   cls_x(c)->pk->cell = cell;
   *(MClass **)cell = c;
 }
-#if UINTPTR_MAX > 0xffffffffu
+#if UINTPTR_MAX > 0xffffffffu && MRBBC_IVAR_FLT
 /* (the lowered code's kObjNslot, kObjSlots and kPkRefPtr: the bytes are at o + 1, or where the PkRef there points) */
 typedef char pk_offsets_check[offsetof(MObj, nslot) == 16 && sizeof(MObj) == 24 && GC_OBJ == 5 &&
                                   (sizeof(MV) != 8 || (offsetof(PkRef, p) == 16 && offsetof(PkRef, elem) == 24 &&
@@ -9744,7 +9750,11 @@ static MIvar *gvar_find(const char *name) {
 }
 
 void mrbbc_setglobal(const char *name, const MV *val) {
-  MIvar *g = gvar_find(name);
+  MIvar *g;
+  if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
+  else if (strcmp(name, "$>") == 0) name = "$stdout";
+  else if (strcmp(name, "$PROGRAM_NAME") == 0) name = "$0";
+  g = gvar_find(name);
   if (g == NULL) {
     g = gc_alloc(GC_IVAR, sizeof *g);
     g->name = name;
@@ -9908,6 +9918,21 @@ void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j) {
   /* (a new variable takes ivar_set's path, which keeps the order of the slots) */
   if (v == NULL || iv_unset(v) || HDR(obj_of(self))->frozen) mrbbc_setiv_i(self, name, val);
   else rc_set_item(v, *val);
+}
+/* IVAR_FLAT: self is statically proven to be an MObj whose ROM layout has this ivar at slot j. */
+void mrbbc_getiv_f(MV *dst, const MV *self, int j) {
+  MV *v = &obj_of(self)->slot[j].val;
+  rc_fput(dst, iv_unset(v) ? nil_value() : *ivar_val(v));
+}
+void mrbbc_setiv_f(const MV *self, const MV *val, int j) {
+  MObj *o = obj_of(self);
+  MV *v = &o->slot[j].val;
+  if (iv_unset(v) || HDR(o)->frozen) {
+    if (o->cls->ivl_rom) mrbbc_setiv_i(self, ivl_key(o->cls, j), val);
+    else ivar_set(self, NULL, ivl_sym(o->cls, j), val);
+  } else {
+    rc_set_item(v, *val);
+  }
 }
 
 
@@ -12225,8 +12250,24 @@ void mrbbc_kernel_p(MV *dst, MV *argv, long argc) {
       return;
     }
     if (tag_of(&roots[0]) == MRBBC_STR) {
-      fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
-      fputc('\n', stdout);
+      MIvar *g = gvar_find("$stdout");
+      if (g != NULL && host_stream_fd(&g->val) != 1) {
+        Buf b = BUF_INIT;
+        MV wargv[2];
+        buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
+        buf_char(&b, '\n');
+        wargv[0] = nil_value();
+        wargv[1] = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+        stream_redirect("$stdout", 1, wargv, 1, "write");
+        if (mrbbc_unwinding()) {
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+      } else {
+        fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
+        fputc('\n', stdout);
+      }
     }
   }
   if (argc == 1) {
@@ -18207,6 +18248,22 @@ void mrbbc_strcat(MV *dst, const MV *src) {
         return;
       }
       case MRBBC_NIL: return;
+      case MRBBC_FALSE: {
+        MDef dbuf;
+        if (core_override(src, "to_s", &dbuf) == NULL) {
+          strcat_bytes(s, "false", 5, s->enc, 1);
+          return;
+        }
+        break;
+      }
+      case MRBBC_TRUE: {
+        MDef dbuf;
+        if (core_override(src, "to_s", &dbuf) == NULL) {
+          strcat_bytes(s, "true", 4, s->enc, 1);
+          return;
+        }
+        break;
+      }
       case MRBBC_SYM: {
         const char *n = sym_of(src);
         strcat_bytes(s, n, (long)strlen(n), sym_encoding(sym_index(src)), 0);
@@ -21210,17 +21267,16 @@ static int kernel_function_scan(const char *key) {
   return 0;
 }
 
-#include "mrbbc_core_methods.inc"
-
-/* CORE_LISTS: the header of scripts/mrbbc-used-builtins.rb has MRBBC_CORE_METHODS_CUT, the table with only the names the
- * program has as symbols. A name of the program's own (a Symbol block's, an inject's, a send's that the lowering wrote) is
- * looked up there, and respond_to?'s (without the script's --literal-respond-to, a program with one has no cut table);
- * only what asks by a name made at run time (method_defined?, instance_methods, a send of a computed name) reads the whole
- * table, so a program without those links the cut one alone. */
 #ifdef MRBBC_CORE_METHODS_CUT
 static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 #define CORE_LISTS_CUT mrbbc_core_methods_cut
+#if defined(MRBBC_LITERAL_RESPOND_TO) && !defined(MRBBC_CORE_METHODS_FULL)
+#define mrbbc_core_methods mrbbc_core_methods_cut
 #else
+#include "mrbbc_core_methods.inc"
+#endif
+#else
+#include "mrbbc_core_methods.inc"
 #define CORE_LISTS_CUT mrbbc_core_methods
 #endif
 
@@ -22520,7 +22576,17 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
  * A to_s that gives no string falls back to mruby's default one, which prints an address: not lowered. */
 RT_SHARED MV to_s_string(const MV *v) {
   MV r;
+  MDef dbuf;
+  const MDef *d;
   if (tag_of(v) == MRBBC_STR) return *v;
+  if (tag_of(v) != MRBBC_OBJ && (d = core_override(v, "to_s", &dbuf)) != NULL) {
+    MV argv[1], nil = nil_value();
+    argv[0] = *v;
+    mrbbc_user_call(d->id, &r, argv, &nil, 0);
+    if (mrbbc_unwinding()) return nil_value();
+    if (tag_of(&r) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_s of an instance that gives no string is not lowered yet");
+    return r;
+  }
   mrbbc_send0(&r, v, MRBBC_M_TO_S);
   if (tag_of(&r) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_s of an instance that gives no string is not lowered yet");
   return r;
@@ -33454,11 +33520,12 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     mrbbc_send0(dst, &argv[0], MRBBC_M_FREEZE);
     return;
   }
-  if (strcmp(name, "warn") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "print") == 0) {
+  if ((BY_NAME_KEPT(WARN) && strcmp(name, "warn") == 0) ||
+      (BY_NAME_KEPT(PUTS) && strcmp(name, "puts") == 0) || (BY_NAME_KEPT(PRINT) && strcmp(name, "print") == 0)) {
     kernel_output_run(dst, argv, argc, kw, name);
     return;
   }
-  if (BY_NAME(name, RESPOND_TO, "respond_to?")) {
+  if (BY_NAME_KEPT(RESPOND_TO) && strcmp(name, "respond_to?") == 0) {
     mrbbc_respond_to(dst, &argv[0], &argv[1], argc >= 2 ? &argv[2] : NULL, argc);
     return;
   }
@@ -35536,6 +35603,9 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
   fd = -1;
+  if (strcmp(name, "$-w") == 0) name = "$VERBOSE";
+  else if (strcmp(name, "$>") == 0) name = "$stdout";
+  else if (strcmp(name, "$PROGRAM_NAME") == 0) name = "$0";
   if (strcmp(name, "$$") == 0) {
 #if MRBBC_LIBUV
     rc_fput(dst, int_value(mrbbc_uv_getpid()));
@@ -35546,7 +35616,20 @@ void mrbbc_getglobal(MV *dst, const char *name) {
 #endif
     return;
   }
-  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0) {
+  if (strcmp(name, "$*") == 0) {
+    host_constant(dst, "ARGV");
+    return;
+  }
+  if (strcmp(name, "$@") == 0) {
+    errinfo_setup();
+    if (tag_of(&errinfo_cur) == MRBBC_NIL) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_core_more(dst, &errinfo_cur, &errinfo_cur, NULL, 0, MRBBC_CM_BACKTRACE);
+    return;
+  }
+  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0 || strcmp(name, "$-I") == 0) {
     if (tag_of(&load_path_v) != MRBBC_ARY) rc_fput(&load_path_v, new_ary_value(0));
     rc_fput(dst, load_path_v);
     return;
@@ -35556,16 +35639,16 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     rc_fput(dst, loaded_features_v);
     return;
   }
-  if (name[0] == '$' && (name[1] == '0' || name[1] == 'P' || name[1] == 's')) {
-    if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
-      rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
-      return;
-    }
+  if (name[0] == '$' && name[1] == 's') {
     fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
   }
   g = gvar_find(name);
   if (g != NULL) {
     rc_fput(dst, g->val);
+    return;
+  }
+  if (strcmp(name, "$0") == 0) {
+    rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
     return;
   }
   if (strcmp(name, "$VERBOSE") == 0 || strcmp(name, "$DEBUG") == 0) {
@@ -40396,6 +40479,42 @@ long mrbbc_source_positions(const char **files, long *lines, long max) {
     n++;
   }
   return n;
+}
+
+/* Line-coverage hook emitted by mrbbc_lower --coverage-map=FILE. Writes hit site IDs (one per line) to
+ * MRBBC_COVERAGE_OUT at process exit; inert when the env var is unset. */
+static unsigned char *cov_hits;
+static int cov_cap;
+static int cov_atexit_set;
+static void cov_dump(void) {
+  const char *path = getenv("MRBBC_COVERAGE_OUT");
+  FILE *fp;
+  int i;
+  if (path == NULL || path[0] == '\0' || cov_hits == NULL) return;
+  fp = fopen(path, "wb");
+  if (fp == NULL) return;
+  for (i = 0; i < cov_cap; i++) {
+    if (cov_hits[i]) fprintf(fp, "%d\n", i);
+  }
+  fclose(fp);
+}
+void mrbbc_cov_hit(int id) {
+  if (id < 0) return;
+  if (!cov_atexit_set) {
+    cov_atexit_set = 1;
+    atexit(cov_dump);
+  }
+  if (id >= cov_cap) {
+    int ncap = cov_cap ? cov_cap : 1024;
+    unsigned char *next;
+    while (ncap <= id) ncap *= 2;
+    next = (unsigned char *)realloc(cov_hits, (size_t)ncap);
+    if (next == NULL) return;
+    memset(next + cov_cap, 0, (size_t)(ncap - cov_cap));
+    cov_hits = next;
+    cov_cap = ncap;
+  }
+  cov_hits[id] = 1;
 }
 
 /* The live program frames, innermost first, kept raw (no formatting: the raise that records them may be rescued): the
@@ -45326,6 +45445,25 @@ int mrbbc_obj_is_a_name(const MV *v, const char *cls_name) {
 long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(uintptr_t)obj_of(v)->cls : -1; }
 void mrbbc_cls_word_set(long *cell, const MV *cls) {
   if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
+}
+void mrbbc_cls_word_init(long *cell, const char *name) {
+  MClass *cur = object_cls();
+  const char *p = name;
+  if (name == NULL || *name == '\0') return;
+  for (;;) {
+    const char *sep = strstr(p, "::");
+    char seg[256];
+    size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
+    MV v = MRBBC_NIL_INIT;
+    if (len == 0 || len >= sizeof(seg)) return;
+    memcpy(seg, p, len);
+    seg[len] = '\0';
+    if (!const_lookup(&v, cur, seg) || tag_of(&v) != MRBBC_CLS) return;
+    cur = cls_of(&v);
+    if (sep == NULL) break;
+    p = sep + 2;
+  }
+  *cell = (long)(uintptr_t)cur;
 }
 int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
   const unsigned char *row = (const unsigned char *)rows;
@@ -54530,13 +54668,18 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
 
 /* Process.clock_gettime(id, unit) */
 static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
-  MV f;
+  MV f = nil_value();
+#if !MRBBC_HAS_CLOCK_GETTIME
+  /* sys_clock_gettime always raises here; GCC does not see it and warns of the conversions of f */
+  (void)dst, (void)unit;
+  sys_clock_gettime(&f, recv, id);
+#else
   const char *u = tag_of(unit) == MRBBC_SYM ? sym_of(unit) : "";
   char msg[160];
   sys_clock_gettime(&f, recv, id);
   if (strcmp(u, "float_second") == 0) { rc_fput(dst, f); return; }
   {
-    double s = flt_of(&f);
+    double s = tag_of(&f) == MRBBC_FLT ? flt_of(&f) : 0.0;
     if (strcmp(u, "float_millisecond") == 0) rc_fput(dst, flt_value(s * 1e3));
     else if (strcmp(u, "float_microsecond") == 0) rc_fput(dst, flt_value(s * 1e6));
     else if (strcmp(u, "second") == 0) rc_fput(dst, int_value((int64_t)floor(s)));
@@ -54551,6 +54694,7 @@ static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *
       mrbbc_raise("ArgumentError", msg);
     }
   }
+#endif
 }
 
 /* Time's methods by name (mrbbc_time_send): argv is the receiver then argc arguments, and the keyword hash after them when

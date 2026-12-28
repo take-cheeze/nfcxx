@@ -153,6 +153,14 @@ int edg_tidy_analyze_file(int argc, char **argv,
 
 void edg_tidy_free_diags(EdgSemanticDiag *diags, size_t count);
 
+/* CheckOptions, for checks in the EDG tree (defined in config.cc). The string
+   form returns NULL when the option is not set. */
+const char *edg_tidy_option(const char *check, const char *name);
+long long edg_tidy_option_int(const char *check, const char *name, long long def);
+int edg_tidy_option_bool(const char *check, const char *name, int def);
+/* Regex search, for option values (the EDG tree is built without exceptions). */
+int edg_tidy_regex_found(const char *pattern, const char *text);
+
 #ifdef __cplusplus
 }
 #endif

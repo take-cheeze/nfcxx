@@ -82,7 +82,8 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
 cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
-   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" "$tree/src/"
+   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$root/be/nfcxx_pretty.h" \
+   "$root/be/nfcxx_fetched_token.h" "$root/be/nfcxx_region_file.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
 # patched: the file has edits already, and these go on top of them
@@ -860,6 +861,40 @@ edit.call("lexical.c", [
   ["        if (err) {\n          /* conv_string_literal will replace an erroneous multibyte\n",
    "        if (err && literal_kind != SCLK_ORDINARY_LITERAL && literal_kind != SCLK_UTF8_LITERAL) {\n" \
    "          /* conv_string_literal will replace an erroneous multibyte\n", 1]], patched: true)
+# The memory of a very large unit. A token that comes out of a cache and is saved in another is the same token (be/nfcxx_fetched_token.h)
+edit.call("lexical.c", [
+  ["a_shared_token a_token_factory::copy_curr_token()\n/*\nConstruct and return a shared token representing the current token.\n*/\n{\n",
+   "#include \"nfcxx_fetched_token.h\"\n\na_shared_token a_token_factory::copy_curr_token()\n/*\nConstruct and return a shared token representing the current token.\n*/\n{\n  if (curr_token_is_fetched_token()) return *fetched_token;\n", 1],
+  ["  }  /* if */\n  return result;\n}  /* a_token_factory::copy_curr_token */",
+   "  }  /* if */\n  *fetched_token = result;\n  return result;\n}  /* a_token_factory::copy_curr_token */", 1],
+  # (get_token_from_cached_token_rescan_stack, once it has one that is no flush)
+  [%r{cached_token_rescan_stack->pop_back\(\);\n    \}  /\* while \*/\n    check_assertion_str2.*?\n  /\* Entry is for a token \(normal case\)\. \*/\n}m,
+   ->(m) { m[0] + "  *detail::fetched_token = token;\n" }, 1],
+  ["    /* Remove the first entry from the list. */\n    token = (*(reusable_cache_stack->next_token)).ptr();\n",
+   "    /* Remove the first entry from the list. */\n    *detail::fetched_token = *(reusable_cache_stack->next_token);\n    token = detail::fetched_token->ptr();\n", 1],
+  ["      pch_saved_var_array_elem(cached_token_rescan_stack),\n",
+   "      pch_saved_var_array_elem(cached_token_rescan_stack),\n      pch_saved_var_array_elem(detail::fetched_token),\n", 1],
+  ["  avail_scanning_token_caches = new_fe<Dyn_array<a_token_cache*>>(\n",
+   "  detail::fetched_token = new_fe<a_shared_token>();\n  avail_scanning_token_caches = new_fe<Dyn_array<a_token_cache*>>(\n", 1]], patched: true)
+# (a routine's flag that nothing set to FALSE: whether a constructor that does nothing was called depended on what the memory had been)
+edit.call("il_alloc.c", [
+  ["  rp->has_no_effect               = FALSE;\n",
+   "  rp->has_no_effect               = FALSE;\n  rp->eh_frame_elided             = FALSE;\n", 1]])
+# When memory is short, the program's own data goes to a mapped file, which the kernel can write out (be/nfcxx_region_file.h)
+edit.call("mem_manage.c", [
+  [%(#include "direct_allocator.h"\n), %(#include "direct_allocator.h"\n#include "nfcxx_region_file.h"\n), 1],
+  ["  } else {\n    alloc_addr = malloc_with_check(alloc_size);\n  }  /* if */\n",
+   "  } else {\n" \
+   "    /* (the blocks of ordinary size, which are kept to the end: a larger one can be freed) */\n" \
+   "    alloc_addr = alloc_size == HOST_ALLOCATION_INCREMENT ? nfcxx_region_block((int)region_number, alloc_size) : NULL;\n" \
+   "    if (alloc_addr != NULL) {\n      in_chunk = TRUE;\n    } else {\n" \
+   "      alloc_addr = malloc_with_check(alloc_size);\n    }  /* if */\n  }  /* if */\n", 1],
+  ["  a_mem_block_header_ptr prev_hdr_found = NULL;\n\n  db_enter(5, \"alloc_mem_block\");\n",
+   "  a_mem_block_header_ptr prev_hdr_found = NULL;\n  a_boolean              in_chunk = FALSE;\n\n  db_enter(5, \"alloc_mem_block\");\n", 1],
+  ["  hdr->malloc_size = alloc_size;\n  hdr->start_of_block", "  hdr->malloc_size = in_chunk ? 0 : alloc_size;\n  hdr->start_of_block", 1],
+  ["    available_local_constants = NULL;\n  }  /* if */\n  db_exit();\n}  /* free_memory_region */\n",
+   "    available_local_constants = NULL;\n  }  /* if */\n" \
+   "  if (region_number == FRONT_END_REGION_NUMBER) nfcxx_region_front_end_done();\n  db_exit();\n}  /* free_memory_region */\n", 1]])
 # __PRETTY_FUNCTION__ in GCC's words (be/nfcxx_pretty.h): the types, and a parameter pack as `E ...V = {A, B}`
 pretty = %(#include "nfcxx_pretty.h"\n)
 # (an enum of a class template that is declared and not defined has no enumerators to instantiate: it is an assertion there)
