@@ -6,6 +6,7 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
+require_relative 'ractor_check'
 require_relative 'reference_ruby'
 require_relative '../../../scripts/pathb-cg'
 
@@ -70,6 +71,7 @@ module ScriptWorldMrbbcBuild
 
   # The json library of a compiled program: its Ruby half is compiled before the program (JSON_PRELUDE), and the parser and
   # the string quoting are nfcpoly's, linked from JSON_HOST (tests/mrbbc/runtime/mrbrt_json.h).
+  RACTOR_PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/ractor_prelude.rb')
   JSON_PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/json_prelude.rb')
   JSON_HOST = File.join(ROOT, 'tests/mrbbc/runtime/mrbrt_json.cpp')
   JSON_CXXFLAGS = ['-std=c++17', '-O2'].freeze
@@ -102,6 +104,8 @@ module ScriptWorldMrbbcBuild
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     sources = [JSON_PRELUDE, *sources] if json?(sources)
+    # (aborts on a block that a ractor cannot run in isolation)
+    sources = [RACTOR_PRELUDE, *sources] if RactorCheck.uses?(sources)
     ruby_env, ruby = self.ruby
     # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
     input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
@@ -211,7 +215,7 @@ module ScriptWorldMrbbcBuild
         # without the list (a step that left through exit!), every Ruby file of the compiler counts
         loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), emitter]
         inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
-                                                File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
+                                                File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb'), File.join(__dir__, 'ractor_check.rb')],
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),

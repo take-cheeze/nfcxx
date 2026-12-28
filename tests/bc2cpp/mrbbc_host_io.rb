@@ -57,4 +57,24 @@ Dir.mktmpdir('mrbbc-host-io') do |dir|
     checks += 1
   end
 end
+# what the build refuses of a Ractor (bc2cpp/tools/script_world/ractor_check.rb): a program and the words of the refusal
+REFUSED = {
+  "x = 1\nRactor.new { x }\n" => 'outer local variable x',
+  "x = 1\nRactor.new { [1].each { x = 2 } }\n" => 'outer local variable x',
+  "Ractor.new { $g }\n" => 'global variable $g',
+  "Ractor.new { LIMIT = 1 }\n" => 'set a constant',
+  "Ractor.new { @n }\n" => 'cannot use @n',
+  "Ractor.new(&proc { })\n" => 'block written at the call',
+  "R = Ractor\nRactor.new { }\n" => 'only used as Ractor.name'
+}.freeze
+Dir.mktmpdir('mrbbc-ractor') do |dir|
+  REFUSED.each_with_index do |(source, words), i|
+    path = File.join(dir, "#{i}.rb")
+    File.write(path, source)
+    _, err, status = Open3.capture3(RbConfig.ruby, '-e', 'require ARGV[0]; RactorCheck.uses?([ARGV[1]])',
+                                    File.join(root, 'bc2cpp/tools/script_world/ractor_check.rb'), path)
+    raise "not refused: #{source.inspect} (#{err})" if status.success? || !err.include?(words)
+    checks += 1
+  end
+end
 puts "host I/O: #{checks} checks passed (#{programs.size} programs)"
