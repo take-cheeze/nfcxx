@@ -204,7 +204,7 @@ module Nfld
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
     attr_reader :name, :data, :base, :machine, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses, :groups
-    attr_accessor :exec_stack, :archive, :features
+    attr_accessor :exec_stack, :archive, :features, :from_path # (a thin archive's member's file)
     attr_reader :elf_flags
 
     def initialize(name, data, base, size)
@@ -561,6 +561,7 @@ module Nfld
       end
       obj = ObjectFile.new("#{@name}(#{name})", data, pos, size)
       obj.archive = File.basename(@name)
+      obj.from_path = path if @thin
       obj
     end
   end
@@ -569,7 +570,7 @@ module Nfld
     attr_accessor :relax, :compress_debug, :wrapper, :resolution, :pac_plt, :force_bti, :jobs, :merge, :out, :entry, :strip, :eh_hdr, :paths, :inputs, :undefined, :relro, :exec_stack, :trace, :static, :pie, :shared,
                   :interp, :no_interp, :export, :soname, :runpaths, :old_rpath, :symbolic, :symbolic_functions, :defs, :flags1, :gc, :print_gc, :build_id, :gnu_hash, :sysv_hash, :map, :defsyms, :wraps, :version_script,
                   :dynamic_lists, :list_binds, :excluded, :unresolved, :muldefs, :relocatable, :stack_size, :sysroot, :keep_boundaries,
-                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :fix_843419, :fix_835769, :pack_relative,
+                  :now, :textrel, :page, :image_base, :starts, :check_shlibs, :link_paths, :machine, :dependency_file, :option_files, :icf, :print_icf, :fix_843419, :fix_835769, :pack_relative,
                   :scripts, :entry_given, :check_sections
 
     def initialize
@@ -606,6 +607,10 @@ module Nfld
       @gnu_hash = true
       @sysv_hash = false
       @map = nil          # -Map's file, "-" for the standard output
+      @dependency_file = nil
+      @icf = nil          # --icf: nil, :safe or :all
+      @print_icf = false
+      @option_files = []  # (version scripts and dynamic lists, for --dependency-file)
       @defsyms = []       # [name, expression, after a -T]
       @wraps = {}         # --wrap: the names
       @version_script = nil # a Names
@@ -811,6 +816,9 @@ module Nfld
       when "-gc-sections" then o.gc = true
       when "-no-gc-sections" then o.gc = false
       when "-print-gc-sections" then o.print_gc = true
+      when /\A-pack-dyn-relocs=(relr|none)\z/ then o.pack_relative = $1 == "relr" # (lld's and mold's -z pack-relative-relocs)
+      when "-dependency-file" then o.dependency_file = value.(a)
+      when /\A-dependency-file=(.*)/ then o.dependency_file = $1
       when "-Map" then o.map = value.(a)
       when /\A-Map=(.*)/ then o.map = $1
       when "-M", "-print-map" then o.map = "-"
@@ -818,12 +826,12 @@ module Nfld
       when /\A-defsym=(.*)/ then o.defsyms << (defsym($1) << !o.scripts.empty?)
       when "-wrap" then o.wraps[value.(a)] = true
       when /\A-wrap=(.*)/ then o.wraps[$1] = true
-      when "-version-script" then o.version_script = names_file(value.(a), o.version_script)
-      when /\A-version-script=(.*)/ then o.version_script = names_file($1, o.version_script)
+      when "-version-script" then o.version_script = names_file(o.option_files.push(value.(a)).last, o.version_script)
+      when /\A-version-script=(.*)/ then o.version_script = names_file(o.option_files.push($1).last, o.version_script)
       when "-dynamic-list", /\A-dynamic-list=(.*)/
-        o.dynamic_lists = names_file($1 || value.(a), o.dynamic_lists)
+        o.dynamic_lists = names_file(o.option_files.push($1 || value.(a)).last, o.dynamic_lists)
         o.list_binds = true
-      when /\A-export-dynamic-symbol-list=(.*)/ then o.dynamic_lists = names_file($1, o.dynamic_lists)
+      when /\A-export-dynamic-symbol-list=(.*)/ then o.dynamic_lists = names_file(o.option_files.push($1).last, o.dynamic_lists)
       when "-export-dynamic-symbol" then (o.dynamic_lists ||= Names.new).add(value.(a), nil)
       when /\A-export-dynamic-symbol=(.*)/ then (o.dynamic_lists ||= Names.new).add($1, nil)
       when "-exclude-libs" then o.excluded.concat(value.(a).split(/[,:]/))
@@ -845,7 +853,10 @@ module Nfld
         elsif File.basename(text) == "lto-wrapper" then o.wrapper = text
         end
       when /\A-flto(=.*)?\z/ then nil
-      when /\A-icf=(none|safe)\z/, /\A-color-diagnostics/, /\A-sort-section=/ then nil
+      when /\A-icf=(none|safe|all)\z/ then o.icf = $1 == "none" ? nil : $1.to_sym
+      when "-print-icf-sections" then o.print_icf = true
+      when "-no-print-icf-sections" then o.print_icf = false
+      when /\A-color-diagnostics/, /\A-sort-section=/ then nil
       # (zstd is not written: the sections stay as they are)
       when "-compress-debug-sections" then o.compress_debug = zlib?(value.(a))
       when /\A-compress-debug-sections=(.*)/ then o.compress_debug = zlib?($1)
@@ -1253,6 +1264,7 @@ module Nfld
       @elf_flags = 0
       @riscv_paired = nil
       @objects = []
+      @read_files = {} # (for --dependency-file)
       @globals = {}
       @groups = {}
       @loads = []      # the archive members to read: [archive, place, the name that asks for it]
@@ -1346,6 +1358,7 @@ module Nfld
       raise Error, "#{other.name}: a shared library for another machine" unless other.nil?
       name_versions
       collect_garbage if @o.gc
+      fold_identical unless @o.icf.nil? || !@o.scripts.empty? # (a linker script says where each section goes)
       assign
       merge_strings if @o.merge
       scan
@@ -1360,6 +1373,18 @@ module Nfld
       check
       write
       write_map unless @o.map.nil?
+      write_dependencies unless @o.dependency_file.nil?
+    end
+
+    # --dependency-file: a rule of make for the output with every file that was read, and an empty one for each, so that
+    # make goes on when one is gone (as GNU ld writes it)
+    def write_dependencies
+      files = (@read_files.keys + @o.option_files).uniq
+      text = "#{@o.out}:".dup
+      files.each { |f| text << " \\\n  " << f }
+      text << "\n"
+      files.each { |f| text << "\n" << f << ":\n" }
+      File.binwrite(@o.dependency_file, text)
     end
 
     # (code of the linker's own between the inputs': AArch64's)
@@ -1450,6 +1475,7 @@ module Nfld
 
     def read_file(path, whole)
       raise Error, "cannot open #{path}" unless File.file?(path)
+      @read_files[path] = true
       data = File.binread(path)
       if data.start_with?("!<arch>\n") || data.start_with?("!<thin>\n")
         add_archive(Archive.new(path, data), whole)
@@ -1564,6 +1590,7 @@ module Nfld
         path = File.join(d, soname)
         next if d.empty? || !File.file?(path)
         data = File.binread(path)
+        @read_files[path] = true
         return SharedFile.new(path, data) if data.start_with?("\x7fELF\x02\x01".b) && data.byteslice(18, 2).unpack1("v") == @machine
       end
       nil
@@ -1649,6 +1676,7 @@ module Nfld
 
     def add_object(obj)
       puts obj.name if @o.trace
+      @read_files[obj.from_path] = true unless obj.from_path.nil?
       check_machine(obj)
       obj.tables = [] unless @o.wrapper.nil? || @o.relocatable
       obj.read(@groups)
@@ -1878,6 +1906,212 @@ module Nfld
       sym.kind = UNDEF
       sym.section = nil
       sym.weak_ref = false
+    end
+
+    # ---- identical code folding (--icf)
+
+    # Functions' sections with the same bytes, relocations and unwind information become one. What they refer to is compared by
+    # the classes of equal sections, which are split until nothing changes, so functions that call each other fold too.
+    # With --icf=safe a function whose address is used as a value stays apart (address_taken).
+    def fold_identical
+      list = []
+      place = {} # a candidate section -> its number
+      @objects.each do |obj|
+        obj.sections.each do |s|
+          next if s.nil? || !foldable?(s)
+          place[s] = list.size
+          list << s
+        end
+      end
+      return if list.size < 2
+      unwind = unwind_records(place)
+      taken = @o.icf == :safe ? address_taken(place) : {}
+      ids = {}
+      kinds = {}
+      classes = []
+      refs = [] # by section: the candidates that it refers to
+      list.each_with_index do |s, n|
+        if taken.key?(s)
+          refs << []
+          classes << (kinds["own #{n}"] ||= kinds.size)
+          next
+        end
+        uses = []
+        key = "#{Nfld.out_name(s.name)} #{s.flags} #{s.size} ".b
+        key << fold_targets(s.obj, relocations(s), 0, nil, 0, place, ids, uses)
+        unwind[n]&.each do |eh, rec|
+          rels = relocations(eh)
+          key << "|" << fold_record(eh, rec.cie, rels, rec.cie.rel_from, place, ids, uses)
+          key << "|" << fold_record(eh, rec, rels, rec.rel_from + 3, place, ids, uses) # (without the function's address)
+        end
+        key << " " << s.obj.bytes(s)
+        refs << uses
+        classes << (kinds[key] ||= kinds.size)
+      end
+      count = kinds.size
+      loop do
+        kinds = {}
+        split = classes.each_with_index.map do |c, n|
+          key = "#{c}".dup
+          refs[n].each { |m| key << " " << classes[m].to_s }
+          kinds[key] ||= kinds.size
+        end
+        classes = split
+        break if kinds.size == count
+        count = kinds.size
+      end
+      fold(list, classes, unwind)
+    end
+
+    # A function's section: not one that is reached by its name or its place
+    def foldable?(s)
+      s.live && s.type == SHT_PROGBITS && s.flags & (SHF_ALLOC | SHF_EXEC | SHF_WRITE) == (SHF_ALLOC | SHF_EXEC) && s.size > 0 &&
+        s.flags & SHF_GNU_RETAIN == 0 && s.followers.nil? && s.name.start_with?(".text")
+    end
+
+    # By candidate: its .eh_frame records, [section, record]
+    def unwind_records(place)
+      found = {}
+      @objects.each do |obj|
+        obj.sections.each do |eh|
+          next if eh.nil? || !eh.live || eh.name != ".eh_frame"
+          split_eh_frame(eh) if eh.records.nil?
+          rels = relocations(eh)
+          eh.records.each do |rec|
+            next if rec.cie.nil? || !rec.live || rec.rel_from == rec.rel_to
+            of = place[eh.obj.symbol(rels[rec.rel_from + 1] >> 32).section]
+            (found[of] ||= []) << [eh, rec] unless of.nil?
+          end
+        end
+      end
+      found
+    end
+
+    # The candidates whose address may be told from another's: a name that other files see, or a use that is no direct call
+    def address_taken(place)
+      taken = {}
+      mark = ->(sym) { taken[sym.section] = true if !sym.nil? && !sym.section.nil? && place.key?(sym.section) }
+      place.each_key { |s| taken[s] = true if own_address?(s) }
+      kept_names.each { |name| mark.(@globals[name]) }
+      @globals.each_value { |s| mark.(s) if s.kind >= WEAK && (s.assigned || visible?(s)) }
+      @o.defsyms.each { |_, text| text.scan(DEFSYM_NAME) { |name| mark.(@globals[name]) } }
+      @objects.each do |obj|
+        obj.sections.each do |s|
+          next if s.nil? || !s.live || s.rela.nil? || s.flags & SHF_ALLOC == 0 || s.name == ".eh_frame"
+          rels = relocations(s)
+          i = 0
+          while i < rels.size
+            mark.(obj.symbol(rels[i + 1] >> 32)) unless call?(s, rels[i], rels[i + 1] & 0xffffffff)
+            i += 3
+          end
+        end
+      end
+      taken
+    end
+
+    # Whether a section's code may take the address of its own code: that needs no relocation (x86-64's lea and AArch64's adr
+    # relative to the instruction; RISC-V's auipc always has one). Bytes that only look like them keep a section apart too.
+    def own_address?(s)
+      return false if @riscv
+      data = s.obj.bytes(s)
+      if @machine == AARCH64
+        data.unpack("V*").each_with_index do |word, i|
+          next unless word & 0x9f000000 == 0x10000000
+          off = (word >> 5 & 0x7ffff) << 2 | (word >> 29 & 3)
+          off -= 0x200000 if off >= 0x100000
+          to = 4 * i + off
+          return true if to >= 0 && to < s.size
+        end
+        return false
+      end
+      at = data.index("\x8d".b)
+      until at.nil?
+        if at + 6 <= s.size && data.getbyte(at + 1) & 0xc7 == 5
+          to = at + 6 + data.byteslice(at + 2, 4).unpack1("l<")
+          return true if to >= 0 && to < s.size && !relocated?(s, at + 2)
+        end
+        at = data.index("\x8d".b, at + 1)
+      end
+      false
+    end
+
+    def relocated?(s, off)
+      rels = relocations(s)
+      i = 0
+      i += 3 while i < rels.size && rels[i] != off
+      i < rels.size
+    end
+
+    # Whether a relocation is a call's or a jump's
+    def call?(s, off, type)
+      return false if s.flags & SHF_EXEC == 0
+      return type == 282 || type == 283 if @machine == AARCH64 # JUMP26, CALL26
+      return (type >= 16 && type <= 19) || type == 44 || type == 45 || type == 51 || type == 43 if @riscv # (and RELAX, ALIGN)
+      return false unless (type == 2 || type == 4) && off > 0 # PC32, PLT32
+      data = s.obj.bytes(s)
+      op = data.getbyte(off - 1)
+      op == 0xe8 || op == 0xe9 || (off > 1 && data.getbyte(off - 2) == 0x0f && op & 0xf0 == 0x80) # call, jmp, jCC
+    end
+
+    # An .eh_frame record's bytes and what it refers to, from the relocation number `from`
+    def fold_record(eh, rec, rels, from, place, ids, uses)
+      bytes = eh.obj.data.byteslice(eh.pos + rec.pos, rec.size)
+      bytes[4, 4] = "" # (the CIE's id, or where an FDE's CIE is)
+      fold_targets(eh.obj, rels, from, rec.rel_to, rec.pos, place, ids, uses) << " " << bytes
+    end
+
+    # The relocations rels[from...to] as words that are equal for equal references; the candidates referred to go to uses.
+    def fold_targets(obj, rels, from, to, base, place, ids, uses)
+      to ||= rels.size
+      text = "".b
+      while from < to
+        info = rels[from + 1]
+        text << "#{rels[from] - base} #{info & 0xffffffff} #{rels[from + 2]} "
+        if info >> 32 == 0
+          text << "- "
+        else
+          sym = obj.symbol(info >> 32)
+          if sym.kind < WEAK || sym.kind == SHARED || sym.type == STT_IFUNC || preemptible?(sym)
+            text << "n#{ids[sym] ||= ids.size} "
+          elsif sym.section.nil?
+            text << "a#{sym.value} "
+          elsif place.key?(sym.section)
+            uses << place[sym.section]
+            text << "c#{sym.value} "
+          else
+            text << "s#{ids[sym.section] ||= ids.size}+#{sym.value} "
+          end
+        end
+        from += 3
+      end
+      text
+    end
+
+    # Each class's first section stays; the symbols of the others go to it, and their unwind information goes.
+    def fold(list, classes, unwind)
+      first = {}
+      into = {} # a section that goes -> the one that stays
+      files = {}
+      list.each_with_index do |s, n|
+        keep = (first[classes[n]] ||= s)
+        next if keep.equal?(s)
+        into[s] = keep
+        files[s.obj] = true
+        keep.align = s.align if s.align > keep.align
+        unwind[n]&.each { |_, rec| rec.live = false }
+        $stderr.puts "nfld: folding section #{s.name} of #{s.obj.name} into #{keep.name} of #{keep.obj.name}" if @o.print_icf
+      end
+      return if into.empty?
+      files.each_key do |obj|
+        i = 1
+        while i < obj.first_global
+          obj.symbol(i)
+          i += 1
+        end
+        obj.symbols.each { |sym| sym.section = into[sym.section] if !sym.nil? && into.key?(sym.section) }
+      end
+      @globals.each_value { |sym| sym.section = into[sym.section] if into.key?(sym.section) }
+      into.each_key { |s| s.live = false }
     end
 
     def make_common
@@ -3661,6 +3895,7 @@ module Nfld
       tables = @kept.map { |out| relocation_table(out) }
       check
       write(tables)
+      write_dependencies unless @o.dependency_file.nil?
     end
 
     # The output's sections, in the order in which the inputs have them
