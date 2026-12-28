@@ -17,6 +17,12 @@ namespace edgtidy {
 
 namespace {
 
+bool is_floating_literal(const std::string &text) {
+  const bool hex = text.size() > 1 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+  const bool binary = text.size() > 1 && text[0] == '0' && (text[1] == 'b' || text[1] == 'B');
+  return !binary && text.find_first_of(hex ? ".pP" : ".eE") != std::string::npos;
+}
+
 /* readability-magic-numbers' IgnoredIntegerValues / IgnoredFloatingPointValues /
    IgnorePowersOf2IntegerValues; zero is always ignored. */
 bool is_ignored_number(const std::string &text) {
@@ -25,9 +31,8 @@ bool is_ignored_number(const std::string &text) {
   for (char c : text) {
     if (c != '\'') digits += c;
   }
-  const bool hex = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
   const bool binary = digits.size() > 1 && digits[0] == '0' && (digits[1] == 'b' || digits[1] == 'B');
-  if (!binary && digits.find_first_of(hex ? ".pP" : ".eE") != std::string::npos) {
+  if (is_floating_literal(digits)) {
     const double v = std::strtod(digits.c_str(), nullptr);
     if (v == 0.0) return true;
     for (const std::string &s : option_list(check, "IgnoredFloatingPointValues", "1.0;100.0;")) {
@@ -67,6 +72,11 @@ struct RawDefine {
   bool is_func_like = false;
   bool has_value = false;
   bool is_int_const = false;
+  /* for cppcoreguidelines-macro-usage */
+  bool empty_body = true;
+  bool literal_body = true;   /* nothing but literals */
+  bool variadic = false;
+  bool uses_hash = false;     /* `#`, `##` or `__attribute__` */
 };
 
 /* Split raw EDG token stream into:
@@ -143,6 +153,20 @@ void partition_tokens(const SourceBuffer &buf,
           rd.has_value = (dir.size() > 3);
           rd.is_int_const = (!is_fn && dir.size() == 4 && dir[3].kind == EDG_TOK_NUMBER &&
                              dir[3].text.find('.') == std::string::npos);
+          size_t body = 3;
+          if (is_fn) {
+            for (body = 4; body < dir.size() && dir[body].kind != EDG_TOK_RPAREN; ++body) {
+              rd.variadic |= dir[body].text == "...";
+            }
+            ++body;
+          }
+          for (; body < dir.size(); ++body) {
+            const Tok &b = dir[body];
+            rd.empty_body = false;
+            rd.literal_body &= b.kind == EDG_TOK_NUMBER || b.kind == EDG_TOK_STRING ||
+                               (!b.text.empty() && b.text.back() == '\'');
+            rd.uses_hash |= b.text == "#" || b.text == "##" || b.text == "__attribute__";
+          }
           defines.push_back(std::move(rd));
 
           if (is_fn) {
@@ -1099,15 +1123,21 @@ void check_macro_usage(const SourceBuffer &buf,
                        const std::vector<RawDefine> &defines,
                        std::vector<Diagnostic> &out) {
   for (const auto &rd : defines) {
-    if (!rd.has_value && !rd.is_func_like) continue; /* include guard / feature flag */
+    /* A constant is a macro of literals alone; DEBUG* is allowed. */
+    if (rd.empty_body || rd.name.rfind("DEBUG", 0) == 0) continue;
+    if (!rd.literal_body && (!rd.is_func_like || rd.uses_hash)) continue;
     Diagnostic d;
     d.file = buf.path;
     d.line = rd.line;
     d.col = rd.col;
     d.check = "cppcoreguidelines-macro-usage";
-    d.message = rd.is_func_like
-                    ? ("function-like macro '" + rd.name + "' used; consider a 'constexpr' template function")
-                    : ("macro '" + rd.name + "' used to declare a constant; consider using a 'constexpr' constant");
+    if (rd.literal_body) {
+      d.message = "macro '" + rd.name + "' used to declare a constant; consider using a 'constexpr' constant";
+    } else if (rd.variadic) {
+      d.message = "variadic macro '" + rd.name + "' used; consider using a 'constexpr' variadic template function";
+    } else {
+      d.message = "function-like macro '" + rd.name + "' used; consider a 'constexpr' template function";
+    }
     out.push_back(std::move(d));
   }
 }
@@ -3839,8 +3869,38 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
         if (kind(j) == EDG_TOK_RPAREN) ++depth;
         else if (kind(j) == EDG_TOK_LPAREN && depth-- == 0) break;
       }
-      if (j != npos && j > 0 && kind(j - 1) == EDG_TOK_IDENTIFIER && !id(j - 1, "catch") &&
-          (kind(i + 2) == EDG_TOK_SEMI || kind(i + 2) == EDG_TOK_LBRACE || id(i + 2, "noexcept"))) {
+      /* Only a definition: a body follows the parameters and what qualifies them. */
+      bool defined = false;
+      for (size_t k = i + 2, parens = 0; k < n; ++k) {
+        if (kind(k) == EDG_TOK_LPAREN) ++parens;
+        else if (kind(k) == EDG_TOK_RPAREN) {
+          if (parens == 0) break;
+          --parens;
+        } else if (parens == 0 && (kind(k) == EDG_TOK_SEMI || kind(k) == EDG_TOK_ASSIGN)) {
+          break;
+        } else if (parens == 0 && (kind(k) == EDG_TOK_LBRACE || kind(k) == EDG_TOK_COLON || id(k, "try"))) {
+          defined = true;
+          break;
+        }
+      }
+      /* Nor one with C linkage, which `static` takes away. */
+      bool c_linkage = false, internal = false;
+      size_t start = j;
+      for (; start > 0; --start) {
+        const int kk = kind(start - 1);
+        if (kk == EDG_TOK_SEMI || kk == EDG_TOK_LBRACE || kk == EDG_TOK_RBRACE) break;
+        internal |= id(start - 1, "static");
+        c_linkage |= id(start - 1, "extern") && kind(start) == EDG_TOK_STRING && toks[start].text == "\"C\"";
+      }
+      for (size_t k = start, depth = 0; k-- > 0 && !c_linkage;) {
+        if (kind(k) == EDG_TOK_RBRACE) ++depth;
+        else if (kind(k) == EDG_TOK_LBRACE) {
+          if (depth > 0) --depth;
+          else c_linkage = k > 1 && id(k - 2, "extern") && toks[k - 1].text == "\"C\"";
+        }
+      }
+      if (j != npos && j > 0 && kind(j - 1) == EDG_TOK_IDENTIFIER && !id(j - 1, "catch") && defined &&
+          (internal || !c_linkage)) {
         report(toks[j - 1], "modernize-avoid-variadic-functions",
                "do not define a C-style variadic function; consider using a function parameter pack or currying instead");
       }
@@ -4251,7 +4311,9 @@ static bool builtin_type_word(const std::string &w) {
 }
 
 /* The value of a numeric literal is one clang-tidy does not call magic. */
-void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
+void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &toks,
+                               const std::vector<MacroDef> &macros,
+                               const std::unordered_set<std::string> &header_macros, bool is_cpp,
                                const CheckFilter &filter, std::vector<Diagnostic> &out) {
   const bool do_magic = filter.is_enabled("readability-magic-numbers");
   const bool do_cast = is_cpp && filter.is_enabled("google-readability-casting");
@@ -4293,7 +4355,54 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
     }
   }
 
-  std::vector<size_t> const_ends; /* ends of the initializers of constants */
+  /* clang-tidy says nothing of an integer written in a function-like macro's
+     arguments (a floating literal it does report), or of any number in the
+     range of a range-based `for`. */
+  std::vector<bool> unnamed(n, false);
+  if (do_magic) {
+    std::unordered_set<std::string> fn_macros = header_macros;
+    for (const MacroDef &m : macros) fn_macros.insert(m.name);
+    size_t macro_end = 0; /* one past the last token already marked */
+    for (size_t i = 0; i + 1 < n; ++i) {
+      if (ident(i) && kind(i + 1) == EDG_TOK_LPAREN && i >= macro_end && fn_macros.count(toks[i].text)) {
+        const size_t close = find_matching(toks, i + 1);
+        if (close == npos) continue;
+        for (size_t k = i + 2; k < close; ++k) {
+          if (kind(k) == EDG_TOK_NUMBER && !is_floating_literal(toks[k].text)) unnamed[k] = true;
+        }
+        macro_end = close;
+      } else if (is(i, "for") && kind(i + 1) == EDG_TOK_LPAREN) {
+        const size_t close = find_matching(toks, i + 1);
+        if (close == npos) continue;
+        int depth = 0;
+        size_t colon = npos;
+        for (size_t k = i + 2; k < close; ++k) {
+          const int kk = kind(k);
+          if (kk == EDG_TOK_LPAREN || kk == EDG_TOK_LBRACE || kk == EDG_TOK_LBRACKET) ++depth;
+          else if (kk == EDG_TOK_RPAREN || kk == EDG_TOK_RBRACE || kk == EDG_TOK_RBRACKET) --depth;
+          else if (depth == 0 && is(k, "?")) break;
+          else if (depth == 0 && kk == EDG_TOK_COLON) { colon = k; break; }
+        }
+        for (size_t k = colon; colon != npos && k < close; ++k) unnamed[k] = true;
+      }
+    }
+  }
+
+  /* Nor of a C-style cast inside a linkage specification. */
+  std::vector<bool> c_linkage(n, false);
+  for (size_t i = 0; do_cast && i + 2 < n; ++i) {
+    if (c_linkage[i] || !is(i, "extern") || kind(i + 1) != EDG_TOK_STRING) continue;
+    size_t end = i + 2;
+    for (int depth = 0; end < n; ++end) {
+      const int k = kind(end);
+      if (k == EDG_TOK_LBRACE || k == EDG_TOK_LPAREN) ++depth;
+      else if (k == EDG_TOK_RPAREN) --depth;
+      else if (k == EDG_TOK_RBRACE && --depth == 0 && !is(end + 1, ";")) break; /* a block or a body */
+      else if (k == EDG_TOK_SEMI && depth == 0) break;
+    }
+    for (size_t k = i; k <= end && k < n; ++k) c_linkage[k] = true;
+  }
+
   std::vector<bool> enum_brace;
   size_t const_until = 0;
 
@@ -4391,14 +4500,32 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
               break;
             }
           }
+          /* `const int a = 5, b[] = {6};`: the later declarators too. */
+          while (kind(k) == EDG_TOK_COMMA && ident(k + 1)) {
+            size_t e = k + 2;
+            while (e < n && kind(e) == EDG_TOK_LBRACKET && find_matching(toks, e) != npos) {
+              e = find_matching(toks, e) + 1;
+            }
+            if (!(kind(e) == EDG_TOK_ASSIGN || kind(e) == EDG_TOK_LBRACE)) break;
+            for (k = e, nest = 0; k < n; ++k) {
+              const int kk = kind(k);
+              if (kk == EDG_TOK_LPAREN || kk == EDG_TOK_LBRACE || kk == EDG_TOK_LBRACKET) ++nest;
+              else if (kk == EDG_TOK_RPAREN || kk == EDG_TOK_RBRACE || kk == EDG_TOK_RBRACKET) {
+                if (--nest < 0) break;
+              } else if (nest == 0 && (kk == EDG_TOK_SEMI || kk == EDG_TOK_COMMA)) {
+                break;
+              }
+            }
+          }
           const_until = k;
         }
       }
-      if (t.kind == EDG_TOK_NUMBER && i >= const_until && !is_ignored_number(t.text) &&
+      if (t.kind == EDG_TOK_NUMBER && i >= const_until && !unnamed[i] && !is_ignored_number(t.text) &&
           !(!enum_brace.empty() && enum_brace.back())) {
         /* `int a : 5;` */
-        const bool bit_field = i > 2 && kind(i - 1) == EDG_TOK_COLON && ident(i - 2) && ident(i - 3) &&
-                               !is(i - 3, "case") && (is(i + 1, ";") || is(i + 1, "="));
+        const bool bit_field = i > 2 && kind(i - 1) == EDG_TOK_COLON && ident(i - 2) &&
+                               (ident(i - 3) || is(i - 3, ",")) && !is(i - 3, "case") &&
+                               (is(i + 1, ";") || is(i + 1, "=") || is(i + 1, ","));
         if (!bit_field) {
           report(t, "readability-magic-numbers",
                  t.text + " is a magic number; consider replacing it with a named constant");
@@ -4407,7 +4534,7 @@ void check_declared_type_rules(const SourceBuffer &buf, const std::vector<Tok> &
     }
 
     /* `(T)x` */
-    if (do_cast && t.kind == EDG_TOK_LPAREN && i > 0) {
+    if (do_cast && !c_linkage[i] && t.kind == EDG_TOK_LPAREN && i > 0) {
       const Tok &prev = toks[i - 1];
       const bool after_operator =
           prev.kind == EDG_TOK_IDENTIFIER ? (prev.text == "return" || prev.text == "throw" ||
@@ -5859,7 +5986,8 @@ void run_tier1_checks(const SourceBuffer &buf,
                       size_t count,
                       bool is_cpp,
                       const CheckFilter &filter,
-                      std::vector<Diagnostic> &out_diags) {
+                      std::vector<Diagnostic> &out_diags,
+                      const std::unordered_set<std::string> &header_macros) {
   bool do_braces = filter.is_enabled("readability-braces-around-statements");
   bool do_semi = filter.is_enabled("bugprone-suspicious-semicolon");
   bool do_macro = filter.is_enabled("bugprone-macro-parentheses");
@@ -5921,7 +6049,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave5_rules(buf, code, is_cpp, filter, out_diags);
   check_wave7_rules(buf, code, is_cpp, filter, out_diags);
   check_wave8_rules(buf, code, is_cpp, filter, out_diags);
-  check_declared_type_rules(buf, code, is_cpp, filter, out_diags);
+  check_declared_type_rules(buf, code, macros, header_macros, is_cpp, filter, out_diags);
   check_unvisited_declarations(buf, code, is_cpp, filter, out_diags);
   const TokenPass pass{buf, code, is_cpp, filter, out_diags};
   for (const Extension &e : extensions()) {

@@ -254,6 +254,12 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
   if (cc.found) extend(extract(cc.raw, cc.directory));
   extend(extract(opts.extra_compiler_args, ""));
   extend(extract_compiler_flags(cfg.extra_args, cc.directory));
+  /* The front end is not told of OpenMP; the pragma check is. */
+  edg_tidy_openmp = false;
+  for (const std::vector<std::string> *args :
+       {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
+    for (const std::string &a : *args) edg_tidy_openmp |= a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0;
+  }
   return flags;
 }
 
@@ -489,6 +495,29 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
   }
 }
 
+/* The names of the function-like macros that the headers of `file` define: no
+   number in their arguments is magic.  System headers are not searched. */
+std::unordered_set<std::string> function_macros_of_includes(const std::string &file,
+                                                            const std::vector<std::string> &flags) {
+  std::unordered_set<std::string> names = {"assert"};
+  for (const Header &h : scan_includes(file, flags)) {
+    if (h.system) continue;
+    std::ifstream in(h.path);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t p = line.find_first_not_of(" \t");
+      if (p == std::string::npos || line[p] != '#') continue;
+      p = line.find_first_not_of(" \t", p + 1);
+      if (p == std::string::npos || line.compare(p, 6, "define") != 0) continue;
+      p = line.find_first_not_of(" \t", p + 6);
+      size_t e = p;
+      while (e < line.size() && (std::isalnum(static_cast<unsigned char>(line[e])) || line[e] == '_')) ++e;
+      if (e != p && e < line.size() && line[e] == '(') names.insert(line.substr(p, e - p));
+    }
+  }
+  return names;
+}
+
 bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
                       const std::vector<std::string> &flags, const CheckFilter &filter,
                       std::vector<Diagnostic> &diags) {
@@ -515,7 +544,9 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   EdgRawToken *tokens = nullptr;
   size_t tok_count = 0;
   edg_tidy_lex_file(buf.path.c_str(), is_cpp ? 1 : 0, is_cuda ? 1 : 0, &tokens, &tok_count);
-  run_tier1_checks(buf, tokens, tok_count, is_cpp, filter, diags);
+  std::unordered_set<std::string> header_macros;
+  if (filter.is_enabled("readability-magic-numbers")) header_macros = function_macros_of_includes(buf.path, flags);
+  run_tier1_checks(buf, tokens, tok_count, is_cpp, filter, diags, header_macros);
   edg_tidy_free_tokens(tokens, tok_count);
   return true;
 }
