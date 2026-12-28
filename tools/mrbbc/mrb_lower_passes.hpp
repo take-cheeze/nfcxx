@@ -6376,7 +6376,7 @@ long g_inline_sites = 0;
 const char *g_inline_why = std::getenv("MRBBC_INLINE_WHY");
 bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsigned a, unsigned recv, unsigned n,
                       const mrb::Insn &in) {
-  if (!g_inline_calls || m < 0) return false;
+  if (!g_inline_calls || !g_coverage_map.empty() || m < 0) return false;
   if (const char *skip = std::getenv("MRBBC_INLINE_SKIP"); skip != nullptr && (" " + std::string(skip) + " ").find(" " + name + " ") != std::string::npos) return false;
   const Shared::InlCallee *e = inline_callee(sh, m);
   auto why = [&](const char *reason) {

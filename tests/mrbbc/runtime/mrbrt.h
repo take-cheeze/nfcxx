@@ -221,6 +221,7 @@ typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrameFull) == 11 * sizeof(void *)
 /* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
  * --source-positions), at most max of them. */
 long mrbbc_source_positions(const char **files, long *lines, long max);
+void mrbbc_cov_hit(int id);
 /* The frame records differ in size with the flag, so the runtime and the lowered code must agree on it: the top level of a
  * program lowered with --source-positions calls this name instead of mrbbc_main_object, and a runtime with the flag
  * defines only this one, so a mismatch fails to link (or to resolve, for nfcast-rb) rather than corrupting the stack. */

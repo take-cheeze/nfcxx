@@ -488,6 +488,10 @@ int main(int argc, char** argv) {
       options.no_accessor_slot_hints = true;
     } else if (arg == "--source-positions") {
       options.source_positions = true;
+    } else if (arg.rfind("--coverage-map=", 0) == 0) {
+      options.coverage_map = arg.substr(15);
+      options.no_inline_calls = true;
+      options.fast_entry = false;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg == "--report-owners") {

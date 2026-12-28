@@ -424,6 +424,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
     if (ext_prefix(in)) return;
+    if (!g_coverage_map.empty()) {
+      std::uint16_t cov_file = 0;
+      const int cov_line = mrb::dbg_line(irep, in.pc, &cov_file);
+      const int cov_id = cov_site_id(sh, cov_file, cov_line);
+      if (cov_id >= 0 && cov_id != c.last_cov_id) {
+        c.last_cov_id = cov_id;
+        c.line("(eval (call void &\"mrbbc_cov_hit\" (const int " + std::to_string(cov_id) + ")))");
+      }
+    }
     if (g_source_positions) {
       // the line of a call, in the function's line register (see root_frame), before the callee can ask where it is
       const int op = in.op;

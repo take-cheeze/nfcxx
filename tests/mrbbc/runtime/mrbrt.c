@@ -40413,6 +40413,42 @@ long mrbbc_source_positions(const char **files, long *lines, long max) {
   return n;
 }
 
+/* Line-coverage hook emitted by mrbbc_lower --coverage-map=FILE. Writes hit site IDs (one per line) to
+ * MRBBC_COVERAGE_OUT at process exit; inert when the env var is unset. */
+static unsigned char *cov_hits;
+static int cov_cap;
+static int cov_atexit_set;
+static void cov_dump(void) {
+  const char *path = getenv("MRBBC_COVERAGE_OUT");
+  FILE *fp;
+  int i;
+  if (path == NULL || path[0] == '\0' || cov_hits == NULL) return;
+  fp = fopen(path, "wb");
+  if (fp == NULL) return;
+  for (i = 0; i < cov_cap; i++) {
+    if (cov_hits[i]) fprintf(fp, "%d\n", i);
+  }
+  fclose(fp);
+}
+void mrbbc_cov_hit(int id) {
+  if (id < 0) return;
+  if (!cov_atexit_set) {
+    cov_atexit_set = 1;
+    atexit(cov_dump);
+  }
+  if (id >= cov_cap) {
+    int ncap = cov_cap ? cov_cap : 1024;
+    unsigned char *next;
+    while (ncap <= id) ncap *= 2;
+    next = (unsigned char *)realloc(cov_hits, (size_t)ncap);
+    if (next == NULL) return;
+    memset(next + cov_cap, 0, (size_t)(ncap - cov_cap));
+    cov_hits = next;
+    cov_cap = ncap;
+  }
+  cov_hits[id] = 1;
+}
+
 /* The live program frames, innermost first, kept raw (no formatting: the raise that records them may be rescued): the
  * position, the label's blob and index, and the class of the frame's self (self_is_class: it is that class itself). */
 typedef struct BtFrame {
