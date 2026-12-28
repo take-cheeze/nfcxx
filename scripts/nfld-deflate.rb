@@ -1,5 +1,9 @@
 # --compress-debug-sections=zlib (docs/notes/nfld.md, "Compressed debug sections"): mrbbc's runtime has no Zlib, so this is a
 # DEFLATE compressor (RFC 1951) in Ruby: one place tried for a match, as zlib's fastest level, and Huffman codes of the block's own.
+# The system's zlib and zstd: the compiled linker's calls are C (nfld-codec.c, nfld-codec.natives), CRuby's are Ruby.
+module NfldCodec; end
+require_relative "nfld-codec-ruby" if defined?(RubyVM)
+
 module Nfld
   class Deflate
     SHARD = 1 << 20 # bytes compressed on their own, so that processes can share them
@@ -404,21 +408,29 @@ module Nfld
       end
       missing = (0...shards.size).select { |i| done[i].nil? } # (a process that failed, or none to be had)
       z = compressor
-      missing.each { |i| done[i] = [checksum(file, shards[i]), z.shard(file, shards[i][1], shards[i][2])] }
+      missing.each { |i| done[i] = packed(z, file, shards[i]) }
       done
     end
 
     def compressor = @o.compress_debug == :zstd ? ZstdOut.new : Deflate.new
 
-    # zlib's Adler-32 of a shard; a zstd frame has no checksum here
-    def checksum(file, shard) = @o.compress_debug == :zstd ? 0 : Deflate.adler32(file, shard[1], shard[2])
+    # [checksum, bytes] of a shard, by the system's library as mold does, at its levels; by z, this linker's own compressor,
+    # when there is none. A zstd frame has no checksum here.
+    def packed(z, file, shard)
+      from = shard[1]
+      to = shard[2]
+      zstd = @o.compress_debug == :zstd
+      bytes = zstd ? NfldCodec.z_zstd(file, from, to, 3) : NfldCodec.z_deflate(file, from, to, 1)
+      sum = zstd ? 0 : NfldCodec.z_adler32(file, from, to) || Deflate.adler32(file, from, to)
+      [sum, bytes.nil? ? z.shard(file, from, to) : bytes.b]
+    end
 
     def deflate_some(file, shards, first, step)
       z = compressor
       i = first
       while i < shards.size
-        shard = shards[i]
-        yield i, checksum(file, shard), z.shard(file, shard[1], shard[2])
+        sum, bytes = packed(z, file, shards[i])
+        yield i, sum, bytes
         i += step
       end
     end

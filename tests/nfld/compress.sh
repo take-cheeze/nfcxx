@@ -37,11 +37,22 @@ g++ "${nfld[@]}" -o none t.o big.o $z -Wl,--compress-debug-sections=none && cmp 
 zs=-Wl,--compress-debug-sections=zstd
 g++ "${nfld[@]}" -o zpacked t.o big.o $zs || bad "link with zstd"
 says "it runs" "11" ./zpacked
-says "readelf's warnings" "" sh -c 'readelf -aW --debug-dump=info zpacked 2>&1 > /dev/null | head -3'
-says "the sections are zstd ones" "yes" sh -c "readelf -SW --section-details zpacked | grep -q ZSTD && echo yes"
+# binutils reads zstd sections from 2.40 (Ubuntu 22.04's is older)
+if objcopy --help 2>&1 | grep -q zstd; then reads_zstd=1; else reads_zstd=""; fi
+if [ -n "$reads_zstd" ]; then
+  says "readelf's warnings" "" sh -c 'readelf -aW --debug-dump=info zpacked 2>&1 > /dev/null | head -3'
+  says "the sections are zstd ones" "yes" sh -c "readelf -SW --section-details zpacked | grep -q ZSTD && echo yes"
+  inflated zpacked plain "zstd"
+fi
 [ "$(stat -c%s zpacked)" -lt $(($(stat -c%s packed) * 11 / 10)) ] && ok || bad "zstd: much larger than zlib"
-inflated zpacked plain "zstd"
 g++ "${nfld[@]}" -o zone t.o big.o $zs -Wl,--threads=1 && cmp -s zone zpacked && ok || bad "zstd: one process writes other bytes"
+# without the system's libraries nfld compresses by itself
+NFLD_BUILTIN_CODEC=1 g++ "${nfld[@]}" -o own t.o big.o $z && ! cmp -s own packed && ok || bad "own zlib: not used"
+inflated own plain "own zlib"
+NFLD_BUILTIN_CODEC=1 g++ "${nfld[@]}" -o zown t.o big.o $zs || bad "own zstd: link"
+[ -z "$reads_zstd" ] || inflated zown plain "own zstd"
+NFLD_BUILTIN_CODEC=1 same_bytes t.o big.o $z
+NFLD_BUILTIN_CODEC=1 same_bytes t.o big.o $zs
 # -r, and a link of what it gives
 g++ -g -c -o u.o -x c++ - <<< 'int f() { return 3; }'; g++ -g -c -o v.o -x c++ - <<< 'int f(); int main() { return f() - 3; }'
 ruby "$repo/scripts/nfld.rb" -r -o r.o u.o v.o --compress-debug-sections=zlib && g++ -g "${nfld[@]}" -o from_r r.o && ./from_r && ok || bad "-r with --compress-debug-sections"

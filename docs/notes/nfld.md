@@ -221,27 +221,21 @@ Accepted and ignored: `-O1` and up, and
 
 ## Compressed debug sections
 
-`--compress-debug-sections=zlib` (and `zlib-gabi`) is done by a DEFLATE compressor of its own (`scripts/nfld-deflate.rb`;
-mrbbc's runtime has no Zlib): the output is written, then its debug sections are compressed by as many processes as there are
-processors, in shards of 1 MiB, and what follows the loaded part is written again.
+The output is written, then its debug sections are compressed by as many processes as there are processors, in shards of
+1 MiB, and what follows the loaded part is written again. As mold does, `zlib` (and `zlib-gabi`) is the system's zlib at
+level 1 and `zstd` its libzstd at level 3: the compiled linker opens them with `dlopen` (`scripts/nfld-codec.c`, called
+through mrbbc's `--module-natives`), CRuby through `zlib` and `fiddle` (`scripts/nfld-codec-ruby.rb`), so both write the
+same bytes. A zlib shard ends with a sync flush; a zstd shard is a frame.
 
-`zstd` (`Nfld::ZstdOut`, `scripts/nfld-zstd-out.rb`) writes a frame per shard: the same matches, a Huffman code of the block's
-own for the literals and others for the sequences. It repeats only the last offset and tries one place for a match, so it
-compresses less than the `zstd` library does. On the 134 MB link below it takes about as long as `zlib` and writes 24.9 MB
-where `zlib` writes 25.3 MB.
+Without the library (or with `NFLD_BUILTIN_CODEC` set) nfld compresses by itself, slower and larger for `zstd`, smaller for
+`zlib`: a DEFLATE compressor (`scripts/nfld-deflate.rb`) and a Zstandard one (`Nfld::ZstdOut`, `scripts/nfld-zstd-out.rb`).
+Under Bundler, CRuby has no `fiddle` unless the Gemfile names it, and then its `zstd` output is that one.
 
-The sizes are between mold's and GNU ld's, and the time is far from mold's (`mrbbc_lower` with `-g`, 4 processors):
-
-| | plain | zlib |
-|---|---|---|
-| nfld (native) | 0.14 s, 64.1 MB | 0.88 s, 25.3 MB |
-| mold 3.1 | 0.07 s, 63.5 MB | 0.13 s, 28.8 MB |
-| GNU ld | 0.41 s | 2.3 s, 21.8 MB |
-
-Nearly all of that time is the compressor's own loops (`shard`, `block` and the Adler-32), whose arithmetic is compiled with
-checks of the types: the facts know neither what an Array's items nor what bit operations give, and return types of builtins
-such as `String#getbyte` alone did not make it measurably faster. What did: a hash whose product stays a small Integer, the
-block's bits written 32 at a time with one `pack`, and the 4-byte word rolled from the position before.
+| 134 MB link, 4 processors | plain | zlib | zstd |
+|---|---|---|---|
+| nfld (native) | 0.15 s, 64.1 MB | 0.44 s, 24.1 MB | 0.33 s, 20.5 MB |
+| mold 3.1 | 0.09 s, 63.5 MB | 0.14 s, 28.8 MB | 0.14 s, 20.4 MB |
+| GNU ld | 0.41 s | 2.3 s, 21.8 MB | |
 
 ## Speed
 
