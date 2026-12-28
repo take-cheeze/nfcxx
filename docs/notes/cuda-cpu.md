@@ -54,13 +54,52 @@ The host's part of the program runs where it is built; the kernels run on the DS
 - Memory of `cudaHostAlloc` is the host's, with a copy on the DSP that `cudaHostGetDevicePointer` names. A launch sends it when the
   host changed it and reads it back afterwards, up to 4 KB each: the counts that a program watches.
 - The fibers' stacks are inside the stack of the worker thread that runs them. QuRT traps a frame below a thread's stack limit.
-- Everything of the program but the skel's entry is hidden: the DSP's loader binds a program's symbols to those of programs that were
-  loaded before it, and a second program found the first one's kernels.
+- Everything of the program but the skel's entry is hidden, and it is linked with `-Bsymbolic`: the DSP's loader binds a program's
+  symbols to those of programs that were loaded before it. A second program found the first one's kernels, and called the first
+  one's `sqrtf`, which was gone when that one was unloaded.
+- A process that is killed does not unload its program, and the worker keeps it with its device memory. The runtime writes its
+  program and its process to a file for the worker (`nfcxx/hexagon-HOST-PORT` in `XDG_STATE_HOME` or `~/.local/state`) and unloads
+  the programs of processes that are gone before it loads its own. The DSP's side gives all device memory back when its program is
+  closed, and when the next client of the same program starts. So one process at a time uses a program.
 
 Variables: `NFCXX_HEXAGON_WORKER` (HOST:PORT), `NFCXX_CUDA_HEXAGON_SKEL` (the directory of the DSP's side; default `cuda-hexagon` next to
 the runtime), `NFCXX_HEXAGON_ARCH` (default v68), `NFCXX_HEXAGON_MEMORY` (megabytes that `cudaMemGetInfo` reports, default 1536),
-`NFCXX_CPU_THREADS` (the host's workers), `NFCXX_CPU_TRACE` (1: the time of each kernel at the end, measured on the DSP for that
+`NFCXX_HEXAGON_THREADS` (the DSP's threads for the blocks of a launch, 1 to 4, default 4), `NFCXX_CPU_THREADS` (the host's
+workers), `NFCXX_CPU_TRACE` (1: the time of each kernel at the end, measured on the DSP for that
 target; 2: each launch and each error as it happens).
+
+## Kernels written by hand
+
+Compiled code runs a block one thread after another. Where a kernel takes most of a program's time, it can be written by hand for the
+processor, with the threads of a block as the lanes of vectors, and run in place of the compiled kernel:
+
+    scripts/nfcxx-cuda-native.sh hexagon render.o lib/cuda/cpu/native/instantgs_forward.c    # (cpu: a shared object)
+    NFCXX_CUDA_NATIVE=render.o NFCXX_HEXAGON_WORKER=board:39520 ./prog
+
+- `NFCXX_CUDA_NATIVE` names the files, with colons between them: shared objects for the cpu target, objects for the hexagon target,
+  which become part of the DSP's program. `scripts/nfcxx-cuda-native.sh` builds them with the flags of the compiled kernels.
+- A file names its kernels with `NFC_NATIVES({"kernel", block}, ...)` (`lib/cuda/cpu/nfcxx_kernel.h`); the name is the one that
+  `NFCXX_CPU_TRACE=2` prints. `block(launch, block)` does all threads of one block: the arguments are at `NFC_ARG(launch, i)`, as
+  the host passed them (a pointer takes 8 bytes). When it returns 0, the compiled kernel runs that block, so a kernel written by
+  hand needs only the common case. It has no shared memory and no barriers: it is one function.
+- On the DSP the threads that run blocks have the vector unit (HVX, 128 bytes) for such a launch; a thread that gets none runs the
+  compiled kernel. A kernel may ask for memory for the time of a launch (`vtcm` in its entry; `begin` fills it once before the blocks):
+  on the DSP it is VTCM, the only memory the vector unit gathers from and into. Without it the launch runs the compiled kernel.
+- `NFCXX_CPU_TRACE=1` says how many blocks of a kernel's launches its hand-written form did.
+- What the runtime gives a module for a launch (`nfc_launch`) only grew: a module of the cpu target that was built before this still
+  runs, without hand-written kernels.
+
+`lib/cuda/cpu/native/lanes.h` has the lanes: an `hv` is a half (`__half`) or a mask for each of 128 threads, an `fv` a float. On the
+DSP they are HVX vectors and the operations are the vector unit's IEEE ones; elsewhere they are arrays and loops. The operations
+round as the compiled kernel's do: a product of halves is exact as a float, a sum is rounded to a float and then to a half. On a V68
+that is what HVX gives (`Wsf = vmpy(Vhf, Vhf)`, `Vsf = vadd(Vsf, Vsf)`, `Vhf = vcvt(Vsf, Vsf)`, `Vhf = vsub(Vhf, Vhf)` and the
+comparisons: no difference from `nfcxx_kernel.h` in 65,536 cases each), so a kernel written with them gives the compiled kernel's
+bits. `2^x` of a half (`ex2.approx.f16x2`) is a table of the 18,433 halves from 0 down to -8, made with the compiled kernel's own
+function and gathered from VTCM; other arguments are done one by one. `tests/cuda/native/lanes.cu` checks every operation on the
+device against the host.
+
+Costs on the V68, for 128 lanes: a fused product and sum of halves 9 ns, a product 6 ns, a difference or a comparison 3 ns, a select
+1.5 ns, `2^x` 190 ns (two gathers).
 
 ## InstantGS
 
@@ -75,8 +114,25 @@ its 14 device files give 152 kernels, and none is refused.
 | V68 cDSP of a Radxa Dragon Q8B, the same | 30 | 0.5638 | 15.51 | 133 s |
 
 - The two render kernels are 85 % of the time on a processor. A profile of them is flat: the fibers' scheduler is 5 %, the rest is
-  the lanes' own arithmetic, one lane after another. The way on is a kernel's lanes as vectors (x86), and kernels written for the DSP in
-  place of the two (HVX has no IEEE floats, so a compiler cannot make them).
+  the lanes' own arithmetic, one lane after another.
+- `lib/cuda/cpu/native/instantgs_forward.c` is the forward render kernel (`renderCUDA<Variant>` of `rasterizer/forward.cu`) written
+  by hand with `lanes.h`: a tile's 128 pixels are the lanes, and a splat is blended for all of them at a time, in the kernel's order
+  and with its stops, checkpoints and counts. Tiles that are split among blocks stay with the compiled kernel. With one thread the
+  Gaussians after the training steps are the compiled kernel's bit for bit, on this processor (8 steps, and the test renders'
+  SSIM and PSNR to every digit) and on the DSP (3 steps).
+
+| V68 cDSP, the 30 steps above, 4 threads | compiled | forward render by hand |
+|---|---|---|
+| forward render of the training steps (29 launches) | 17.3 s | 3.1 s |
+| forward render of the test images (29 launches) | 5.7 s | 0.3 s |
+| backward render (29 launches) | 74.9 s | 73.8 s |
+| all kernels | 144.3 s | 121.7 s |
+| the 30 training steps | 133 s | 116 s |
+| SSIM, PSNR | 0.5638, 15.51 | 0.5639, 15.51 |
+
+- What is left of the forward render is mostly the split tiles, which are the deep ones. The backward render kernel is 60 % of the
+  DSP's time now. It is built around a warp (a warp is a bucket of splats, its lanes are pixel pairs of a column, and its sums go
+  through shuffles), so its hand-written form is not this one's.
 - On the DSP the program is one shared object of all modules; device memory is its heap, so a scene has to fit beside it in the
   DSP's 32 bits of addresses. The run above keeps 200,000 Gaussians at most.
 
@@ -91,4 +147,5 @@ its 14 device files give 152 kernels, and none is refused.
 ## Tests
 
 `tests/cuda/cpu/run.sh` and `tests/cuda/hexagon/run.sh` build the programs of `tests/cuda/vulkan` for the two targets and run them; the
-second one needs the Hexagon SDK to build and a worker to run.
+second one needs the Hexagon SDK to build and a worker to run. Both also run `tests/cuda/native`: a kernel that is replaced by one
+written by hand for half of its blocks, and the vector operations of `lanes.h` against the host's.
