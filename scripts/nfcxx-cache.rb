@@ -35,6 +35,7 @@ require "digest"
 require "fileutils"
 require "find"
 require "open3"
+require "tempfile"
 
 ROOT = File.expand_path("..", __dir__)
 
@@ -128,7 +129,7 @@ def header_list(deps)
 end
 
 # The key inputs, as the bash's cache_lookup printed them (without the newlines that $(...) drops).
-def key_inputs(opt, deps, fe_lines = [])
+def key_inputs(opt, deps)
   cxx = env_value("NFCXX_CXX", "g++")
   edg = "#{env_value('EDG_BUILD', File.join(ROOT, 'build/edg'))}/bin"
   lines = ["nfcxx-cache-1", "argv:" + opt[:args].map { |a| " #{shell_quote(a)}" }.join,
@@ -148,7 +149,6 @@ def key_inputs(opt, deps, fe_lines = [])
   header_list(deps).each do |f|
     lines << "#{f} #{File.file?(f) ? sha_line(File.binread(f)) : 'missing'}"
   end
-  lines.concat(fe_lines)
   lines.join("\n").sub(/\n+\z/, "")
 end
 
@@ -209,13 +209,27 @@ rescue SystemCallError
   nil
 end
 
+# The front end's preprocessing command started, its stdout in a file, so that it runs while the lookup hashes:
+# [pid, file], or nil without a command or when it cannot run.
+def frontend_start(opt)
+  return nil if opt[:fe].empty?
+
+  out = Tempfile.new("nfcxx-fe")
+  [Process.spawn(*opt[:fe], out: out.path, err: File::NULL), out]
+rescue SystemCallError
+  nil
+end
+
 # The key lines of the front end's preprocessing: its output's hash and each file the line markers name. [] without
 # a command; nil when the unit cannot be cached.
-def frontend_lines(opt)
+def frontend_lines(opt, job)
   return [] if opt[:fe].empty?
+  return nil unless job
 
-  out, status = Open3.capture2(*opt[:fe], err: File::NULL, binmode: true)
-  return nil unless status.success?
+  pid, file = job
+  return nil unless Process.wait2(pid)[1].success?
+
+  out = File.binread(file.path)
   return nil if out.match?(/\.incbin\b|\.include\s+\\?"/n)
 
   files = out.scan(/^# *(?:line )?\d+ "((?:[^"\\\n]|\\.)*)"/n).map { |m| m[0].gsub(/\\(.)/n) { Regexp.last_match(1) } }.uniq
@@ -230,13 +244,13 @@ end
 def lookup(opt)
   return unless eligible?(opt)
 
+  job = frontend_start(opt)
   deps = dependency_text(opt)
-  return if deps.nil?
+  inputs = deps && key_inputs(opt, deps)
+  fe = frontend_lines(opt, job)
+  return if inputs.nil? || fe.nil?
 
-  fe = frontend_lines(opt)
-  return if fe.nil?
-
-  inputs = key_inputs(opt, deps, fe)
+  inputs = [inputs, *fe].join("\n")
   key = Digest::SHA256.hexdigest(inputs + "\n")[0, 40]
   state = File.file?(File.join(opt[:cache_dir], "objects", key, "obj")) ? "hit" : "miss"
   puts "== #{opt[:out]} (#{opt[:src]})\n#{inputs}\nkey #{key}\n#{state}" unless opt[:cache_log].empty?

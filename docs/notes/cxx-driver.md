@@ -73,7 +73,7 @@ and the host compilers' versions.
 The host preprocessor is not the front end (`__EDG__`, flags such as `-funsigned-char`, `__has_include`), so EDG also
 preprocesses the source with the compile's own command (`pathb-cc --fe-preprocess`, or `eccp -E`): the key takes that
 output (which also expands `__TIME__`) and every file its line markers name. A unit whose asm has `.incbin` or
-`.include` is not cached. This costs 0.2 to 0.4 s a compile, hit or miss (a `<vector> <string> <iostream>` unit).
+`.include` is not cached. It runs while the lookup hashes the toolchain, so on a multi-core machine it adds no measurable time.
 Not cached: `.cu` (its device image is, below) and C inputs, `-E`, `-MD`, several sources in one command, and an `-o` without
 an extension. A header whose path has a space is not tracked, so its change would not invalidate the key. Test 15 of
 `tests/cxx-driver/run.sh` covers a hit that links, and a changed header.
