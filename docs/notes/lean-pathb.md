@@ -875,17 +875,65 @@ profiled (`valgrind --tool=callgrind`: the cases of `tests/lean-pathb/autograd/c
 - **Text.** `leanrt_string_get` and `leanrt_string_next` take an ASCII byte without `utf8_len_at` (it is its own
   character and always a boundary). With the `Int` paths: autograd 2.575 to 2.548 billion (-1%), 100,000 varied
   calls into `lean/Arith` 8.08 to 7.45 billion (-8%), 100,000 repeated ones 5.06 to 4.68 billion (-7%).
-- **Autograd: not fixed, and not in the frontend.** About 60% of a call on the test cases is the name tables of
-  `lean/Autograd`: `emptyTens`, `emptyIndex` and `emptyNames` each build an array of `nameBuckets` = 4096 empty
-  lists by 4096 pushes, about three such tables a request (39% with `leanrt_array_push`), which are then freed (10%);
-  and an array of 4096 or more elements is copied about 18 times a request because something else still holds it
-  when it is updated (11%; `parseLine`, `addSet`, `internMono`, `internSym`, `addInputs`, `translateAll`, `mark`,
-  `setTens`, by a breakpoint on the copying branch of `arr_unshare`). A request of a few lines pays for tables sized
-  for thousands of names. That is a change to the proved library, not to how it is compiled.
+- **Autograd: the name tables**, about 60% of a call on the test cases. See the next section.
 
 Fixture: `runIntEdges` in `tests/lean-pathb/proofs` (every pair of values at and beside 2^63, of both signs, through
 the eight `Int` operations; powers that just fit a word and just do not; `String.get`/`next` over characters of 1 to
 4 bytes), with the value Lean's `#eval` gives.
+
+### Tables of 4096 buckets (2026-12-29)
+
+`lean/Autograd` keeps its names in arrays of `nameBuckets` = 4096 lists. On the test cases (slices of one node, as
+onnxsim sends them) a request spent about 60% of its instructions making, copying and freeing such arrays. Three
+causes in the route, one in the source; 20 rounds over the 57 cases, same answers at every step, peak memory 71 MB
+throughout:
+
+| step | instructions | copies of a table (57 cases) |
+| --- | --- | --- |
+| before | 2.548 billion | 429 |
+| `mkArray` in one allocation | 1.605 billion | 429 |
+| projections brought together | 1.436 billion | 286 |
+| a set per function (`lean/Autograd/Onnx.lean`) | 1.274 billion | 148 |
+| `List.foldl` hands its accumulator over | 1.160 billion | 60 |
+
+- **`mkArray n v`** was not lowered, so the library built an empty table by 4096 pushes (`emptyIndex`, `emptyTens`,
+  `emptyNames`). It is `leanrt_array_mk` now: one allocation, the slots share `v`. A table made once per process
+  would not help: the first write to a shared array copies it, and a copy costs what making one does.
+- **Projections are brought together** (`hoistProjs` in Export.lean, on every declaration; `LEAN_PATHB_NOHOIST=1`
+  turns it off). The LCNF passes leave each projection where its value is first needed, so
+  `{ p with ox := { p.ox with tens := p.ox.tens.set! h v } }` read `p.ox` and `tens`, updated the array, and only
+  then read the other fields of `p.ox` and `p`: both were alive at the update and held the array, which was copied
+  on every `tensor` line however exclusive `p` was. Lean's own code generator does not have this (its
+  `struct_cases_on` pass takes the structure apart first). With all projections of a structure at the first one, the
+  structure is dead after them and gives its fields up when exclusive (the deferred projection counts), and the
+  update is in place.
+- **`List.foldl` with a function value** (`__wrap_List.foldl`) was a `loop` in the dump. A body with a loop is
+  released the old way, without liveness, so the accumulator was passed to the closure with a count of its own and
+  released after the call: a function that updates an array it is folded over copied it at every step. The wrapper
+  is now a call of itself in tail position, in a `switch` whose arms all end, which the lowering turns into a jump
+  with liveness; the accumulator moves into the `apply`. The wrappers that are still loops
+  (`__wrap_List.forIn_Except`, the `mapM` and `forIn` ones) pass their state the same old way.
+- **In the source:** `translateAll` wrote `mkArray nameBuckets []` for three sets, the compiler made them one value,
+  and each use began with a copy; one of the sets answered a single question. Two sets are now each made in a
+  function of its own that is not inlined (`madeNames`, `inputNames`), and the question is asked of the two lists.
+  This is the glue (no theorem is about it); `#print axioms` of `backward_correct`, `backward_correct_sym` and
+  `bwd_eq_bwdTR` is unchanged.
+- **Left:** about one copy a request, all where the source holds two states that share a table: `translateOpen`
+  runs the slice's state `p` and the program's state `q` side by side, starts them as the same value
+  (`translateOpen known p p`), and gives `q` the tables of `p` at each node (`{ q with ox := p1.ox, .. }`), so
+  `setTens` (in `learnShapes`) and `indexName` (in `addInputs`) write to arrays that the other state still holds.
+  That is a copy of a shared value on its first write. What remains of the tables is 15% of a call (`free_obj` of
+  them 8%, `arr_unshare` 4%, `leanrt_array_mk` 3%): a request still makes three tables of 4096 for a slice of a
+  few names.
+
+On the other libraries the grouping of projections changes little: the vision requests 11.473 to 11.505 billion
+(+0.3%), the arithmetic the same to four digits.
+
+Fixture: `runTables` in `tests/lean-pathb/proofs`.
+
+`scripts/lean-pathb-run.sh` keeps `lean_lower` and the runtime's objects between runs. They were keyed by
+modification time, in a directory all checkouts share, so a run could link the runtime of another worktree if that
+object was the newer file. The names now carry a hash of the sources, their headers, the flags and the compiler.
 
 ### Lambdas of the first export (2026-12-29)
 

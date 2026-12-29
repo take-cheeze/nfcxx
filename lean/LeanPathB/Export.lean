@@ -350,7 +350,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``panicCore || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
-  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
+  n == ``Array.mkEmpty || n == ``mkArray || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
   n == ``Nat.add || n == ``Nat.sub || n == ``Nat.mul || n == ``Nat.div || n == ``Nat.mod ||
@@ -523,14 +523,16 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "  (proj 10 2 1)\n  (copy 2 10)\n" ++
     ") (step)))"),
   (``List.foldl, 3,
-    "(fun __wrap_List.foldl (params 0 1 2) (locals 9)\n" ++
-    "(copy 3 1)\n(copy 4 2)\n" ++
-    "(loop (body\n" ++
-    "  (ctag 5 4)\n" ++
-    "  (if 5 (then) (else (return 3)))\n" ++
-    "  (proj 6 4 0)\n  (apply 7 0 3 6)\n" ++
-    "  (copy 3 7)\n  (proj 8 4 1)\n  (copy 4 8)\n" ++
-    ") (step)))"),
+    -- A call of itself in tail position (`@SELF` is its own index, filled in when the dump is written), not a
+    -- `loop`, and a `switch` whose arms all end, not an `if` with code after it: the lowering turns the call into a
+    -- jump and, in a body of that shape only, releases by liveness, so it sees that the accumulator dies at the
+    -- `apply` and hands it to the closure without a second reference. The closure may then update an Array or a
+    -- String in place. As a loop, every step of a fold over an array copied the array.
+    "(fun __wrap_List.foldl (params 0 1 2) (locals 8)\n" ++
+    "(ctag 3 2)\n" ++
+    "(switch 3 (body\n(case (const long 0)\n(return 1)\n)\n(case (const long 1)\n" ++
+    "(proj 4 2 0)\n(proj 5 2 1)\n(apply 6 0 1 4)\n" ++
+    "(call 7 @SELF 0 6 5)\n(return 7)\n)\n(default (unreachable))\n)))"),
   (``instForInOfForIn', 3,
     "(fun __wrap_List.forIn_Except (params 0 1 2) (locals 11)\n" ++
     "(copy 3 0)\n(copy 4 1)\n" ++
@@ -1824,6 +1826,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_array_mk_empty\" {sc})"]
     | _ => throwError "refused: malformed Array.mkEmpty application not lowered yet"
+  -- `mkArray n v`: one allocation of n slots holding v (the runtime shares v among them).
+  else if n == ``mkArray then
+    match fvarArgs with
+    | #[c, v] =>
+      let sc ← useSlot c "mkArray size"
+      let sv ← useSlot v "mkArray element"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_mk\" {sc} {sv})"]
+    | _ => throwError "refused: malformed mkArray application not lowered yet"
   else if n == ``Array.push then
     match fvarArgs with
     | #[a, x] =>
@@ -2875,6 +2887,36 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
+/-- The projections of a structure, brought together at the first of them (what `struct_cases_on` does in Lean's own
+code generator; the LCNF passes leave each projection where its value is first needed). `{ p with ox := { p.ox with
+tens := p.ox.tens.set! i v } }` reads `p.ox`, then `tens`, updates the array, and only then reads the other fields of
+`p.ox` and of `p`: at the update `p` and `p.ox` are still alive and hold the array, so it is copied, however
+exclusive `p` was. With the projections together, `p` is dead after them and gives its fields up when it is
+exclusive (the lowering's deferred projection counts), then `p.ox` likewise, and the array is updated in place.
+A projection has no effect and its structure is bound before the first one, so moving it up changes no value. -/
+private partial def hoistProjs : Code → Code
+  | .let d k =>
+    match d.value with
+    | .proj _ _ x =>
+      let (same, rest) := pull x k
+      .let d (same.foldr (fun ld acc => .let ld acc) (hoistProjs rest))
+    | _ => .let d (hoistProjs k)
+  | .fun d k => .fun { d with value := hoistProjs d.value } (hoistProjs k)
+  | .jp d k => .jp { d with value := hoistProjs d.value } (hoistProjs k)
+  | .cases c => .cases { c with alts := c.alts.map fun
+      | .alt ctor ps k => .alt ctor ps (hoistProjs k)
+      | .default k => .default (hoistProjs k) }
+  | c => c
+where
+  /-- The later projections of `x` in the run of `let`s at the head of the code, and the code without them. -/
+  pull (x : FVarId) : Code → Array LetDecl × Code
+    | .let d k =>
+      let (same, rest) := pull x k
+      match d.value with
+      | .proj _ _ y => if y == x then (#[d] ++ same, rest) else (same, .let d rest)
+      | _ => (same, .let d rest)
+    | c => (#[], c)
+
 /-- Calls of a constant with a `@[csimp]` replacement go to the replacement (`List.map` to `List.mapTR`), as Lean's
 own code generator has them. The LCNF pipeline of this toolchain does not apply the attribute, so without this the
 structurally recursive originals are compiled, one stack frame per list element: a list of 10^5 elements then needs
@@ -2896,9 +2938,12 @@ private partial def csimpCode (m : Name → Option Name) : Code → Code
   | c => c
 
 private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
-  if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then return decls
   let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
-  return decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+  let decls := if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then decls
+    else decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+  -- Every declaration of the unit comes through here, so this is also where its projections are grouped.
+  if (← IO.getEnv "LEAN_PATHB_NOHOIST").isSome then return decls
+  return decls.map fun d => { d with value := hoistProjs d.value }
 
 /-- Compile declarations that take instance arguments, keeping those as ordinary parameters.
 
@@ -3136,8 +3181,10 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
   for w in allWrappers do
     forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
+  let mut si := wrapBase + allWrappers.size
   for (_, _, body) in customWrappers do
-    forms := forms.push body
+    forms := forms.push (body.replace "@SELF" (toString si))
+    si := si + 1
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 
 end Export

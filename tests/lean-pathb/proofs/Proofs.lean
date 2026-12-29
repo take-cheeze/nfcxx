@@ -321,3 +321,41 @@ def runIntEdges : Nat :=
     natPow 0 5, natPow 1 100, natPow 3037000499 2, natPow 3037000500 2, natPow 2097152 3, natPow 2097151 3, natPow 10 0]
   let ph := pows.foldl (fun acc p => (acc * 31 + p) % 1000000007) 0
   (edgeFold (edgeInts 2)).toNat + ph * 3 + scanChars "a€b𝔸é-z" 9 0 0 * 7 + scanChars "a€b𝔸é-z" 3 ⟨2⟩ 0
+
+-- Tables. `mkArray n v` is one allocation whose slots share `v` (a list here, so it is counted n times, and not at
+-- all for n = 0); a fold whose accumulator is an array, updated by the folded function; and a structure inside a
+-- structure whose array is updated through `{ s with .. }`, where the exporter brings the projections together so
+-- that the outer structures are given up before the update. The answers are what they are with or without the
+-- updates in place; the autograd suite's instruction counts are what holds those.
+structure TabInner where
+  cells : Array (List Nat)
+  tag : Nat
+  note : String
+
+structure TabOuter where
+  name : String
+  inner : TabInner
+  count : Nat
+
+def tabPut (t : TabOuter) (k v : Nat) : TabOuter :=
+  let h := k % t.inner.cells.size
+  let old := t.inner.cells.getD h []
+  { t with inner := { t.inner with cells := t.inner.cells.set! h (v :: old) }, count := t.count + 1 }
+
+def tabAdd (cells : Array (List Nat)) (k : Nat) : Array (List Nat) :=
+  let h := k % cells.size
+  let old := cells.getD h []
+  (cells.set! h []).set! h (k :: old)
+
+def runTables : Nat :=
+  let shared : List Nat := [7, 8]
+  let a := mkArray 5 shared
+  let b := a.set! 2 (1 :: a.getD 2 [])
+  let none : Array (List Nat) := mkArray 0 shared
+  let t0 : TabOuter := { name := "t", inner := { cells := mkArray 16 [], tag := 3, note := "n" }, count := 0 }
+  let t1 := (List.range 40).foldl (fun t k => tabPut t (k * 7) k) t0
+  let c := (List.range 50).foldl tabAdd (mkArray 8 [])
+  let sizes := c.toList.map List.length
+  let sum (l : List (List Nat)) := l.foldl (fun acc x => acc * 3 + x.foldl (· + ·) x.length) 0
+  (sum a.toList + sum b.toList * 5 + none.size + sum t1.inner.cells.toList % 1000003 + t1.count * 11 + t1.inner.tag +
+    t1.name.length + t1.inner.note.length + sum c.toList % 1000003 + sizes.foldl (· + ·) 0 + shared.length) % 1000000007

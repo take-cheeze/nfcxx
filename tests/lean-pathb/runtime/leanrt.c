@@ -1161,6 +1161,20 @@ void leanrt_array_mk_empty(LO *dst, LO *argv) {
   *dst = (LO)(uintptr_t)arr_new(cap);
 }
 
+/* mkArray n v: n slots that all hold v, in one allocation. v comes owned (one reference): the slots share it, so
+ * it gets n - 1 more, or is released when n is 0. */
+void leanrt_array_mk(LO *dst, LO *argv) {
+  lrt_word n = arr_index(argv[0]);
+  if (n < 0 || (uint64_t)n > (SIZE_MAX - sizeof(Arr)) / sizeof(LO)) leanrt_panic("mkArray: the size is too large");
+  LO v = argv[1];
+  Arr *a = arr_new(n < 8 ? 8 : n);
+  for (lrt_word i = 0; i < n; i++) a->data[i] = v;
+  a->size = n;
+  if (n == 0) leanrt_dec(&v);
+  else if (LEANRT_IS_HEAP(v)) hdr_of(v)->rc += n - 1;
+  *dst = (LO)(uintptr_t)a;
+}
+
 /* Fin.instOfNat bound value (argv): the Nat value modulo the bound (a Fin is its value). */
 void leanrt_fin_ofnat(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[1], &argv[0]); }
 
