@@ -1,5 +1,6 @@
 #include "config.h"
 #include "diagnostic.h"
+#include "include_cleaner.h"
 #include "include_cycle.h"
 #include "edg_tidy_bridge.h"
 #include "tier1_checks.h"
@@ -259,6 +260,13 @@ std::vector<std::string> compiler_flags(const CliOptions &opts, const ClangTidyC
   for (const std::vector<std::string> *args :
        {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
     for (const std::string &a : *args) edg_tidy_openmp |= a == "-fopenmp" || a.rfind("-fopenmp=", 0) == 0;
+  }
+  edg_tidy_threadsafe_statics = true;
+  for (const std::vector<std::string> *args :
+       {&cfg.extra_args_before, &cc.raw, &opts.extra_compiler_args, &cfg.extra_args}) {
+    for (const std::string &a : *args) {
+      if (a == "-fno-threadsafe-statics") ::edg_tidy_threadsafe_statics = false;
+    }
   }
   return flags;
 }
@@ -530,7 +538,8 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
   }
   any |= filter.is_enabled("readability-identifier-length") ||
          filter.is_enabled("modernize-use-trailing-return-type") ||
-         filter.is_enabled("bugprone-switch-missing-default-case");
+         filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+  any |= token_fallback(filter);
   if (!any) return false;
   /* The language level decides which token checks apply. */
   edg_tidy_cxx_year = 0;
@@ -539,6 +548,9 @@ bool run_token_checks(const SourceBuffer &buf, bool is_cpp, bool is_cuda,
     edg_tidy_cxx_year = 2017;
     for (const char *later : {"2a", "20", "2b", "23", "2c", "26"}) {
       if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2020;
+    }
+    for (const char *later : {"2b", "23", "2c", "26"}) {
+      if (f.find(std::string("++") + later) != std::string::npos) edg_tidy_cxx_year = 2023;
     }
   }
   EdgRawToken *tokens = nullptr;
@@ -759,6 +771,7 @@ FileResult process_single_file(const std::string &file_path,
     run_semantic = true;
   }
 
+  edg_tidy_semantic_run = run_semantic;
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
@@ -837,6 +850,42 @@ FileResult process_single_file(const std::string &file_path,
     for (auto &[path, found] : filtered) {
       SourceBuffer hbuf;
       if (hbuf.load(path)) finish_diags(hbuf, found, opts, check_filter, werror_filter, res);
+    }
+  }
+  /* misc-include-cleaner and google-upgrade-googletest-case: what each file
+     declares, as the preprocessor sees it. */
+  const bool cleaner = check_filter.is_enabled("misc-include-cleaner") && !is_cuda;
+  bool gtest = check_filter.is_enabled("google-upgrade-googletest-case") && is_cpp && !is_cuda;
+  if (gtest) {
+    gtest = may_use_test_case(buf.text);
+    for (const SourceBuffer &h : header_bufs) gtest = gtest || may_use_test_case(h.text);
+  }
+  if (cleaner || gtest) {
+    std::string out;
+    if (capture(host_preprocessor({"-E", "-dD", "-dI"}, file_path, is_cpp, flags), out)) {
+      auto option = [&](const char *name, const char *def) {
+        const auto it = cfg.options.find(std::string("misc-include-cleaner.") + name);
+        return it == cfg.options.end() ? std::string(def) : it->second;
+      };
+      if (cleaner) {
+        for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
+                                             option("MissingIncludes", "true") != "false",
+                                             option("IgnoreHeaders", ""))) {
+          d.file = buf.path;
+          diags.push_back(std::move(d));
+        }
+      }
+      if (gtest) {
+        for (Diagnostic &d : upgrade_googletest_case(file_path, buf.text, out)) {
+          d.file = buf.path;
+          diags.push_back(std::move(d));
+        }
+        for (size_t i = 0; i < header_bufs.size(); ++i) {
+          for (Diagnostic &d : upgrade_googletest_case(header_paths[i], header_bufs[i].text, out)) {
+            header_diags[i].push_back(std::move(d));
+          }
+        }
+      }
     }
   }
   finish_diags(buf, diags, opts, check_filter, werror_filter, res);

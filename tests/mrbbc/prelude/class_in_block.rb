@@ -15,7 +15,7 @@ end
 p Shop::Item.new.who, Shop::Item.new.limit, Shop::Item.superclass
 make = lambda do |n|
   class Shop::Order < Base
-    SIZE = 4
+    SIZE = 4 unless const_defined?(:SIZE, false) # (the lambda runs twice; a constant is set once)
     class Line < Base; def size = [SIZE, self.class.name]; end
     def line = Line.new.size
   end

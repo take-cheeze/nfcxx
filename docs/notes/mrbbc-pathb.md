@@ -6450,6 +6450,17 @@ loads at the joins. What `MRBBC_FRAME_REGS` gains under QBE (4.5 %) gcc has by i
   `--wrap`). `LOWER_FLAGS` and `RT_FLAGS` select a variant. The `gc_*.rb` programs allocate in loops (string building,
   array churn, objects, blocks) and `int_big.rb` crosses the small-integer ranges of the word layouts.
 
+## Final constants (on by default; `--no-const-final`)
+
+A closed-world program calls `mrbbc_consts_final` first: reassigning or removing a constant that exists, a class or module
+included, raises `FrozenError` and changes nothing. New constants, classes and modules, reopening one, and removing an autoload
+that has not loaded stay allowed. `--module` images never make the call. The lowering proves nothing more from it.
+
+The Discourse world does not boot under it as it is: ActiveSupport moves `Enumerable::SoleItemExpectedError` with `remove_const`
+(core_ext/enumerable.rb), and ActionView replaces `ActionView::Template::Types` the same way (template.rb,
+`mime_types_implementation=`). A patch that logged instead of raising found no other site over boot and one round of the 32
+probed pages. Build that world with `BC2CPP_MRBBC_NO_CONST_FINAL=1` (`--no-const-final`); the same goes for any program that loads ActiveSupport's Enumerable.
+
 ## Constant freeze (`Object.__freeze_constants`)
 
 The closed world's rule that a booted program redefines no constant, as an opt-in call: after it, setting, reassigning or removing a
