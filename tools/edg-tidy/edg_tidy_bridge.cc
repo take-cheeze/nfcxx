@@ -1017,14 +1017,6 @@ static an_expr_node_ptr tidy_as_written(an_expr_node_ptr e) {
   return e;
 }
 
-static a_boolean tidy_is_signed_int(a_type_ptr t) {
-  if (t == NULL) return FALSE;
-  t = skip_typerefs(t);
-  return t->kind == tk_integer && !t->variant.integer.bool_type &&
-         !t->variant.integer.enum_type &&
-         int_kind_is_signed[(int)t->variant.integer.int_kind];
-}
-
 static a_boolean tidy_is_std_exception(a_type_ptr t) {
   if (t == NULL) return FALSE;
   t = skip_typerefs(t);
@@ -1123,22 +1115,6 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       }
     } else {
       tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
-    }
-  }
-
-  const a_boolean unary_bit = op == eok_complement;
-  if (unary_bit || op == eok_and || op == eok_or || op == eok_xor || op == eok_shiftl ||
-      op == eok_shiftr || op == eok_and_assign || op == eok_or_assign ||
-      op == eok_xor_assign || op == eok_shiftl_assign || op == eok_shiftr_assign) {
-    for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
-      an_expr_node_ptr w = tidy_as_written(o);
-      if (w != NULL && tidy_is_signed_int(w->type)) {
-        a_source_position at = o->expr_range.start;
-        tidy_report(&at, "hicpp-signed-bitwise",
-                    unary_bit ? "use of a signed integer operand with a unary bitwise operator"
-                              : "use of a signed integer operand with a binary bitwise operator");
-        break;
-      }
     }
   }
 

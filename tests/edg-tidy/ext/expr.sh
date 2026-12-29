@@ -236,3 +236,56 @@ void g2(std::string s, int k, long n, int *a) { int h = k > (long)s.size(); auto
 EXPR_EOF
 expr_case google-readability-casting "$TMP/casts.cpp" \
   "9:11 10:12 11:12 12:12 13:12 16:12 17:15 18:12 22:8 23:11 24:12 25:12 26:12 28:27 29:61 29:86 29:116"
+
+# Operands count by their type before the usual conversions.
+cat > "$TMP/bitwise.cpp" <<'EXPR_EOF'
+#include <cstdint>
+enum U1 { P_A = 1, P_B = 2 };
+enum : std::uint8_t { P_C = 1, P_D = 2 };
+enum class E : int { X = 1 };
+const int K = 5; constexpr unsigned M = 3;
+void f(char *s, int i, int c, unsigned u, std::uint8_t fl, std::uint32_t w, U1 un, long long q, bool b) {
+  int a = s[i] | 0x20;
+  a = c >> 6;
+  a = c & 63;
+  unsigned long long z = 1ULL << (c & 63);
+  a = fl & P_A;
+  a = fl & P_C;
+  a = u & 1;
+  a = u & i;
+  a = ~c;
+  a = ~fl;
+  a = ~5;
+  a = fl | 8;
+  a = P_A | P_B;
+  a = P_A | 8;
+  a = K & 3;
+  a = un & 1;
+  a = b & 1;
+  a = w >> 3;
+  a = w << i;
+  a = i << u;
+  a |= c;
+  a &= 1;
+  u |= 1;
+  u <<= 2;
+  a = fl >> 2;
+  a = 1 << 2;
+  a = s[0] & 1;
+  a = c >> u;
+  a = sizeof(int) | 3;
+}
+#include <array>
+#include <vector>
+struct C { int v[3]; };
+int f(std::vector<std::array<int, 4>> &lits, std::vector<char> &in, const std::vector<char> &small, std::vector<C> &f2, int r, int k, const char *s) {
+  int a = lits[k][0] >> 8;
+  in[0] &= small[0];
+  lits[0][1] |= r << 8;
+  C c = f2[~r];
+  if (a > 0) { a = k >> 2; }
+  return a + c.v[0] + static_cast<char>(s[k] | 0x20);
+}
+EXPR_EOF
+expr_case bugprone-signed-bitwise "$TMP/bitwise.cpp" \
+  "7:11 8:7 9:7 10:34 10:35 13:11 14:11 15:8 17:8 18:12 20:13 21:7 22:12 23:11 24:12 25:12 26:7 27:3 28:3 29:8 30:9 31:13 32:7 33:7 34:7 35:21 41:11 42:3 43:3 43:17 44:13 45:20 46:41"

@@ -260,7 +260,88 @@ static void scope_variables(a_scope_ptr s) {
   for (a_variable_ptr v = s->variables; v != NULL; v = v->next) qualified_auto(v);
 }
 
-static void expression(an_expr_node_ptr e) { chained_comparison(e); }
+/* ---- hicpp-signed-bitwise ---- */
+
+/* An operand before the usual conversions, or NULL. */
+static an_expr_node_ptr unconverted(an_expr_node_ptr e) {
+  for (int guard = 0; e != NULL && guard < 32; ++guard) {
+    an_expr_node_ptr w = bp::unfold(e);
+    if (w->kind == enk_operation &&
+        ((w->variant.operation.kind == eok_cast && w->compiler_generated) ||
+         w->variant.operation.kind == eok_parens)) {
+      w = w->variant.operation.operands;
+    }
+    if (w == e) break;
+    e = w;
+  }
+  return e;
+}
+
+/* Whether a system header's macro begins at `pos`, past any `(`: clang-tidy
+   says nothing about what one expands to. Taken to be an ALL_CAPS name, with
+   an underscore or arguments, that the file does not define. */
+static bool system_macro(const a_source_position &pos) {
+  size_t at = a1::offset_of(&pos);
+  if (at == std::string::npos) return false;
+  while (at < g_text.size() && (g_text[at] == '(' || g_text[at] == ' ' || g_text[at] == '!')) ++at;
+  size_t end = at;
+  while (end < g_text.size() && a1::word_char(g_text[end])) ++end;
+  const std::string name = g_text.substr(at, end - at);
+  if (name.size() < 4 || (name.find('_') == std::string::npos && (end >= g_text.size() || g_text[end] != '('))) {
+    return false;
+  }
+  for (char c : name) {
+    if (!(isupper((unsigned char)c) || isdigit((unsigned char)c) || c == '_')) return false;
+  }
+  return g_text.find("define " + name) == std::string::npos && g_text.find(name + " =") == std::string::npos;
+}
+
+static bool signed_type(a_type_ptr t) {
+  if (t == NULL) return false;
+  t = skip_typerefs(t);
+  if (t->kind != tk_integer || t->variant.integer.bool_type || t->variant.integer.enum_type) return false;
+  const an_integer_kind k = t->variant.integer.int_kind;
+  return k == ik_char ? targ_has_signed_chars : int_kind_is_signed[(int)k];
+}
+
+/* The operand itself, past the implicit dereference of a returned reference. */
+static an_expr_node_ptr written_operand(an_expr_node_ptr e) {
+  while (e != NULL && e->expr_range.start.seq == 0 && e->kind == enk_operation) {
+    an_expr_node_ptr in = e->variant.operation.operands;
+    e = a1::is_call(e) && in != NULL ? in->next : in;
+  }
+  return e;
+}
+
+static void signed_bitwise(an_expr_node_ptr e) {
+  if (e->kind != enk_operation) return;
+  bool unary = false;
+  switch (e->variant.operation.kind) {
+    case eok_complement: unary = true; break;
+    case eok_and: case eok_or: case eok_xor: case eok_shiftl: case eok_shiftr: case eok_and_assign:
+    case eok_or_assign: case eok_xor_assign: case eok_shiftl_assign: case eok_shiftr_assign: break;
+    default: return;
+  }
+  /* A `<<` still waiting on a template argument may be a stream's. */
+  if (e->type == NULL || skip_typerefs(e->type)->kind != tk_integer) return;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+    an_expr_node_ptr w = unconverted(o);
+    if (w == NULL || !signed_type(w->type)) continue;
+    an_expr_node_ptr spelled = written_operand(w);
+    if (spelled == NULL) return;
+    const a_source_position at = a1::begin_of(spelled);
+    if (system_macro(at)) return;
+    a1::report(&at, "hicpp-signed-bitwise",
+               unary ? "use of a signed integer operand with a unary bitwise operator"
+                     : "use of a signed integer operand with a binary bitwise operator");
+    return;
+  }
+}
+
+static void expression(an_expr_node_ptr e) {
+  chained_comparison(e);
+  signed_bitwise(e);
+}
 
 static RegisterSem reg([] {
   SemExtension e;

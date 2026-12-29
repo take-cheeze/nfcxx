@@ -455,7 +455,7 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       continue;
     }
     /* What a system macro such as WIFEXITED expands to is not reported. */
-    if (d.check == "hicpp-signed-bitwise" &&
+    if ((d.check == "hicpp-signed-bitwise" || d.check == "bugprone-signed-bitwise") &&
         std::regex_search(code.substr(at, 40), std::regex("^[A-Z][A-Z_0-9]{2,}\\s*\\("))) {
       continue;
     }
