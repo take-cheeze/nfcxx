@@ -3536,18 +3536,35 @@ void check_wave5_rules(const SourceBuffer &buf,
         }
       }
     }
-    if (do_alloc_arith && is_alloc_call) {
-      size_t close = find_matching(toks, i + 1);
-      if (close != std::string::npos &&
-          (kind(close + 1) == EDG_TOK_PLUS || kind(close + 1) == EDG_TOK_MINUS)) {
+    if (do_alloc_arith && (is_alloc_call || (t.is_id("new") && !(i > 0 && toks[i - 1].is_id("operator"))))) {
+      size_t close = std::string::npos;
+      size_t s = i;
+      if (is_alloc_call) {
+        close = find_matching(toks, i + 1);
+        if (s >= 2 && kind(s - 1) == EDG_TOK_COLON_COLON && toks[s - 2].is_id("std")) s -= 2;
+      } else {
+        /* `new T[n]`, not inside parentheses of its own. */
+        size_t j = i + 1;
+        while (kind(j) == EDG_TOK_IDENTIFIER || kind(j) == EDG_TOK_COLON_COLON || kind(j) == EDG_TOK_STAR) ++j;
+        if (kind(j) == EDG_TOK_LBRACKET) close = find_matching(toks, j);
+      }
+      if (close != std::string::npos) {
         /* The diagnostic starts at the cast in front of the call, if any. */
-        size_t s = i;
         if (s >= 2 && kind(s - 1) == EDG_TOK_RPAREN && kind(s - 2) == EDG_TOK_STAR) {
           while (s > 0 && kind(s) != EDG_TOK_LPAREN) --s;
+        } else if (s >= 4 && kind(s - 1) == EDG_TOK_LPAREN && kind(s - 2) == EDG_TOK_GT) {
+          size_t c = s - 2;
+          while (c > 0 && kind(c) != EDG_TOK_LT) --c;
+          if (c > 0 && (toks[c - 1].is_id("static_cast") || toks[c - 1].is_id("reinterpret_cast"))) {
+            s = c - 1;
+            ++close; /* the cast's own parenthesis */
+          }
         }
-        report(toks[s], "bugprone-misplaced-pointer-arithmetic-in-alloc",
-               "arithmetic operation is applied to the result of " + t.text +
-                   "() instead of its size-like argument");
+        if (kind(close + 1) == EDG_TOK_PLUS || kind(close + 1) == EDG_TOK_MINUS) {
+          report(toks[s], "bugprone-misplaced-pointer-arithmetic-in-alloc",
+                 "arithmetic operation is applied to the result of " + (is_alloc_call ? t.text : "operator new[]") +
+                     "() instead of its size-like argument");
+        }
       }
     }
 
