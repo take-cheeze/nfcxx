@@ -2216,7 +2216,8 @@ void check_wave2_token_rules(const SourceBuffer &buf,
           message = "suspicious usage of 'sizeof(sizeof(...))'";
         } else if (alone && toks[first].is_id("this")) {
           message = "suspicious usage of 'sizeof(this)'; did you mean 'sizeof(*this)'";
-        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text))) {
+        } else if (alone && (toks[first].kind == EDG_TOK_NUMBER || integer_macros.count(toks[first].text)) &&
+                   option_bool("bugprone-sizeof-expression", "WarnOnSizeOfConstant", true)) {
           message = "suspicious usage of 'sizeof(K)'; did you mean 'K'?";
         } else if (paren && toks[first].kind == EDG_TOK_AMP) {
           message = "suspicious usage of 'sizeof()' on an expression of pointer type";
@@ -4450,19 +4451,39 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
                "enum '" + toks[name].text + "' is unscoped, use 'enum class' instead");
       }
       size_t count = 0, initialized = 0;
-      bool first_initialized = false;
+      bool first_initialized = false, sequential = true;
+      size_t first_value = 0;
+      long long previous = 0;
       for (size_t k = j + 1; k < end;) {
         bool init = false;
         int depth = 0;
         for (; k < end && !(depth == 0 && kind(k) == EDG_TOK_COMMA); ++k) {
           if (kind(k) == EDG_TOK_LPAREN) ++depth;
           else if (kind(k) == EDG_TOK_RPAREN) --depth;
-          else if (depth == 0 && kind(k) == EDG_TOK_ASSIGN) init = true;
+          else if (depth == 0 && kind(k) == EDG_TOK_ASSIGN) {
+            init = true;
+            if (count == 0) first_value = k + 1;
+            const bool literal = kind(k + 1) == EDG_TOK_NUMBER && (k + 2 == end || kind(k + 2) == EDG_TOK_COMMA);
+            const long long value = literal ? std::strtoll(toks[k + 1].text.c_str(), nullptr, 0) : 0;
+            sequential = sequential && literal && (count == 0 || value == previous + 1);
+            previous = value;
+          }
         }
         if (count == 0) first_initialized = init;
         initialized += init;
         ++count;
         ++k;
+      }
+      if (do_enum_init && name != npos && initialized == 1 && first_initialized &&
+          kind(first_value) == EDG_TOK_NUMBER && toks[first_value].text == "0" &&
+          !option_bool("readability-enum-initial-value", "AllowExplicitZeroFirstInitialValue", true)) {
+        report(toks[first_value - 2], "readability-enum-initial-value",
+               "zero initial value for the first enumerator in '" + toks[name].text + "' can be disregarded");
+      }
+      if (do_enum_init && name != npos && count > 1 && initialized == count && sequential &&
+          !option_bool("readability-enum-initial-value", "AllowExplicitSequentialInitialValues", true)) {
+        report(t, "readability-enum-initial-value",
+               "sequential initial value in '" + toks[name].text + "' can be ignored");
       }
       if (do_enum_init && name != npos && initialized > 0 && initialized < count &&
           !(initialized == 1 && first_initialized)) {

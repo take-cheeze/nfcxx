@@ -716,8 +716,17 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
       /* One per declaration. */
       if (!out_diags.empty() && out_diags.back().file == d.file && out_diags.back().check == d.check &&
           out_diags.back().line == d.line &&
-          out_diags.back().col == d.col) {
+          out_diags.back().col == d.col && out_diags.back().message == d.message) {
         continue;
+      }
+    }
+    /* IgnoreMacros: a class a macro writes does not have its name here. */
+    if (d.check == "cppcoreguidelines-special-member-functions" && sd.entity_name &&
+        buf.text.compare(at, strlen(sd.entity_name), sd.entity_name) != 0 &&
+        option_bool(d.check, "IgnoreMacros", true)) {
+      const size_t word = buf.text.find_first_not_of(" \t", at);
+      if (word == std::string::npos || buf.text.compare(word, 6, "class ") != 0) {
+        if (buf.text.compare(word, 7, "struct ") != 0) continue;
       }
     }
     if (d.check == "bugprone-easily-swappable-parameters") {

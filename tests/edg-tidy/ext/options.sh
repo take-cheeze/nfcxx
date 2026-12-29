@@ -835,3 +835,180 @@ XEOF
 options_case "105" bugprone-suspicious-missing-comma b2.cc '{CheckOptions: {bugprone-suspicious-missing-comma.SizeThreshold: 3, bugprone-suspicious-missing-comma.RatioThreshold: 1}}' <<'XEOF'
 31:39: suspicious string literal, probably missing a comma [bugprone-suspicious-missing-comma]
 XEOF
+cat > "$TMP/options/b3.cc" <<'XEOF'
+typedef __SIZE_TYPE__ size_t;
+namespace std {
+template <class T> struct unique_ptr { unique_ptr(T *p = nullptr); };
+}
+void use(int *); void use(const int &);
+void cc(int param) {
+  int v = 1; use(v);
+  int *p = &v; *p = 2;
+  int arr[3] = {}; use(arr[0]);
+  int &r = v; use(r);
+}
+struct SM { ~SM(); };
+struct SM2 { SM2(const SM2 &) = delete; SM2 &operator=(const SM2 &) = delete; ~SM2() = default; };
+#define DTOR(n) struct n { ~n() {} };
+DTOR(SM3)
+bool sbe(bool a, bool b) { bool x = !(!a || b); return !(a && b); }
+void throws() { try {} catch (int &e) {} throw new int(1); }
+struct Big { char d[100]; };
+void tbv() { try {} catch (Big b) {} }
+struct En { int a; };
+enum E1 { e1_a = 0, e1_b, e1_c };
+enum E2 { e2_a = 1, e2_b = 2, e2_c = 3 };
+struct [[nodiscard]] ND {};
+struct Get { int get() const; int x; };
+struct Mem { int a[3]; int b; Mem() {} };
+void uu(int (&)[3]);
+template <class T> void sz() {}
+void so(int *ip) { int a = sizeof(3); int b = sizeof(int *); int c = sizeof(sizeof(int)); int d = sizeof ip; (void)a; }
+struct Sc { bool f(signed char c, char d) { int i = c; unsigned char u = 1; return c == u; } };
+typedef signed char int8_t;
+int sc2(int8_t v) { int i = v; return i; }
+XEOF
+
+options_case "106" misc-const-correctness b3.cc '{}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+28:9: pointee of variable 'ip' of type 'int *' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "107" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.AnalyzeValues: false}}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+28:9: pointee of variable 'ip' of type 'int *' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "108" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.AnalyzeReferences: false}}' <<'XEOF'
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+28:9: pointee of variable 'ip' of type 'int *' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "109" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.AnalyzeParameters: false}}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "110" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.AnalyzePointers: false}}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "111" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.WarnPointersAsValues: true}}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+28:9: pointee of variable 'ip' of type 'int *' can be declared 'const' [misc-const-correctness]
+28:9: variable 'ip' of type 'int *' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+8:3: variable 'p' of type 'int *' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "112" misc-const-correctness b3.cc '{CheckOptions: {misc-const-correctness.WarnPointersAsPointers: false}}' <<'XEOF'
+10:3: variable 'r' of type 'int &' can be declared 'const' [misc-const-correctness]
+16:28: variable 'x' of type 'bool' can be declared 'const' [misc-const-correctness]
+28:20: variable 'a' of type 'int' can be declared 'const' [misc-const-correctness]
+28:39: variable 'b' of type 'int' can be declared 'const' [misc-const-correctness]
+28:62: variable 'c' of type 'int' can be declared 'const' [misc-const-correctness]
+28:91: variable 'd' of type 'int' can be declared 'const' [misc-const-correctness]
+29:45: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+29:56: variable 'u' of type 'unsigned char' can be declared 'const' [misc-const-correctness]
+31:21: variable 'i' of type 'int' can be declared 'const' [misc-const-correctness]
+9:3: variable 'arr' of type 'int[3]' can be declared 'const' [misc-const-correctness]
+XEOF
+options_case "113" cppcoreguidelines-special-member-functions b3.cc '{}' <<'XEOF'
+12:8: class 'SM' defines a destructor but does not define a copy constructor, a copy assignment operator, a move constructor or a move assignment operator [cppcoreguidelines-special-member-functions]
+13:8: class 'SM2' defines a default destructor, a copy constructor and a copy assignment operator but does not define a move constructor or a move assignment operator [cppcoreguidelines-special-member-functions]
+XEOF
+options_case "114" readability-simplify-boolean-expr b3.cc '{}' <<'XEOF'
+16:37: boolean expression can be simplified by DeMorgan's theorem [readability-simplify-boolean-expr]
+XEOF
+options_case "115" readability-simplify-boolean-expr b3.cc '{CheckOptions: {readability-simplify-boolean-expr.SimplifyDeMorgan: false}}' <<'XEOF'
+XEOF
+options_case "116" readability-enum-initial-value b3.cc '{}' <<'XEOF'
+XEOF
+options_case "117" readability-enum-initial-value b3.cc '{CheckOptions: {readability-enum-initial-value.AllowExplicitZeroFirstInitialValue: false}}' <<'XEOF'
+21:11: zero initial value for the first enumerator in 'E1' can be disregarded [readability-enum-initial-value]
+XEOF
+options_case "118" readability-enum-initial-value b3.cc '{CheckOptions: {readability-enum-initial-value.AllowExplicitSequentialInitialValues: false}}' <<'XEOF'
+22:1: sequential initial value in 'E2' can be ignored [readability-enum-initial-value]
+XEOF
+options_case "119" cppcoreguidelines-pro-type-member-init b3.cc '{}' <<'XEOF'
+25:31: constructor does not initialize these fields: a, b [cppcoreguidelines-pro-type-member-init]
+XEOF
+options_case "120" cppcoreguidelines-pro-type-member-init b3.cc '{CheckOptions: {cppcoreguidelines-pro-type-member-init.IgnoreArrays: true}}' <<'XEOF'
+25:31: constructor does not initialize these fields: b [cppcoreguidelines-pro-type-member-init]
+XEOF
+options_case "121" bugprone-sizeof-expression b3.cc '{}' <<'XEOF'
+28:28: suspicious usage of 'sizeof(K)'; did you mean 'K'? [bugprone-sizeof-expression]
+28:70: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+XEOF
+options_case "122" bugprone-sizeof-expression b3.cc '{CheckOptions: {bugprone-sizeof-expression.WarnOnSizeOfConstant: false}}' <<'XEOF'
+28:70: suspicious usage of 'sizeof(sizeof(...))' [bugprone-sizeof-expression]
+XEOF
+options_case "123" bugprone-signed-char-misuse b3.cc '{}' <<'XEOF'
+29:53: 'signed char' to 'int' conversion; consider casting to 'unsigned char' first. [bugprone-signed-char-misuse]
+29:84: comparison between 'signed char' and 'unsigned char' [bugprone-signed-char-misuse]
+31:29: 'signed char' to 'int' conversion; consider casting to 'unsigned char' first. [bugprone-signed-char-misuse]
+XEOF
+options_case "124" bugprone-signed-char-misuse b3.cc '{CheckOptions: {bugprone-signed-char-misuse.DiagnoseSignedUnsignedCharComparisons: false}}' <<'XEOF'
+29:53: 'signed char' to 'int' conversion; consider casting to 'unsigned char' first. [bugprone-signed-char-misuse]
+31:29: 'signed char' to 'int' conversion; consider casting to 'unsigned char' first. [bugprone-signed-char-misuse]
+XEOF
+options_case "125" bugprone-signed-char-misuse b3.cc '{CheckOptions: {bugprone-signed-char-misuse.CharTypedefsToIgnore: int8_t}}' <<'XEOF'
+29:53: 'signed char' to 'int' conversion; consider casting to 'unsigned char' first. [bugprone-signed-char-misuse]
+29:84: comparison between 'signed char' and 'unsigned char' [bugprone-signed-char-misuse]
+XEOF
+cat > "$TMP/options/tb.cc" <<'XEOF'
+struct Big { char d[100]; };
+struct Small { int d; };
+void t() { try {} catch (Big b) {} try {} catch (Small s) {} Big g; try {} catch (const Big &r) {} throw g; }
+XEOF
+
+options_case "126" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: {}}' <<'XEOF'
+3:106: throw expression should throw anonymous temporary values instead [misc-throw-by-value-catch-by-reference]
+XEOF
+options_case "127" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: {misc-throw-by-value-catch-by-reference.WarnOnLargeObject: true}}' <<'XEOF'
+3:106: throw expression should throw anonymous temporary values instead [misc-throw-by-value-catch-by-reference]
+3:26: catch handler catches by value; should catch by reference instead [misc-throw-by-value-catch-by-reference]
+XEOF
+options_case "128" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: {misc-throw-by-value-catch-by-reference.WarnOnLargeObject: true, misc-throw-by-value-catch-by-reference.MaxSize: 3}}' <<'XEOF'
+3:106: throw expression should throw anonymous temporary values instead [misc-throw-by-value-catch-by-reference]
+3:26: catch handler catches by value; should catch by reference instead [misc-throw-by-value-catch-by-reference]
+3:50: catch handler catches by value; should catch by reference instead [misc-throw-by-value-catch-by-reference]
+XEOF
+options_case "129" misc-throw-by-value-catch-by-reference tb.cc '{CheckOptions: {misc-throw-by-value-catch-by-reference.CheckThrowTemporaries: false}}' <<'XEOF'
+XEOF
