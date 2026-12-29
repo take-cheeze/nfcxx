@@ -1820,6 +1820,13 @@ struct Vectorizer {
         break;
       }
       case Neg: {
+        // -(a condition, as 0 or 1) is the comparison's own mask (a choice made with bits: b ^ ((a ^ b) & -c))
+        Ref c = i.a;
+        if (const Ins *d = e == W && c > 0 && info[c].k == Lane ? def(c) : nullptr; d && d->op == Ext && d->a > 0) c = d->a;
+        if (e == W && c > 0 && info[c].k == Mask && !info[c].flip) {
+          r = narrow(lane[c], info[c].mw, nb);
+          break;
+        }
         Ref a = value(i.a, e);
         if (isfp(e)) r = vec(VXor, e, a, fixed(width(e), e == S ? 0x80000000u : 1ull << 63));
         else r = vec(VSub, e, steady(f.number(0), e), a);

@@ -16,7 +16,7 @@ for o in "-fno-tree-vectorize" "" "-mavx2"; do
   if [ "$got" = "$want" ]; then echo "ok   $name"; else echo "FAIL $name: $got, not $want"; fail=1; fi
 done
 # (of the last build, -mavx2)
-for f in pick wraps sign twice; do
+for f in pick wraps sign twice choose; do
   grep -q "$f: .*loop vectorized" "$tmp/log" || { echo "FAIL $f: not vectorized"; grep "$f:" "$tmp/log" | head -3; fail=1; }
 done
 exit $fail

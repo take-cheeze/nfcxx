@@ -26,9 +26,14 @@ NI void twice(float *d, const uint8_t *a, const uint8_t *b, int n) {   // a cast
 NI void bytes(uint8_t *d, const uint8_t *a, const uint8_t *b, int n) {
   for (int x = 0; x < n; x++) d[x] = (uint8_t)hi8(a[x], (uint8_t)(a[x] + b[x]));
 }
+static inline uint8_t chosen(int c, uint8_t a, uint8_t b) { return (uint8_t)(b ^ ((a ^ b) & -(uint8_t)c)); }
+NI void choose(float *d, const int *k, const uint8_t *a, const uint8_t *b, int n) {   // -(a comparison) is its mask
+  for (int x = 0; x < n; x++) d[x] = (float)(int)chosen(k[x] > 26, a[x], chosen(k[x] > -1, b[x], 7)) + (float)-(k[x] == 3) * 1000.f;
+}
 static unsigned long long h(const void *p, size_t n) { const unsigned char *c = p; unsigned long long r = 1; while (n--) r = r * 131 + *c++; return r; }
 int main(void) {
-  static uint8_t a[600], b[600], c[600], du[600]; static float d[600];
+  static uint8_t a[600], b[600], c[600], du[600]; static float d[600]; static int k[600];
+  for (int i = 0; i < 600; i++) k[i] = i * 7 % 61 - 20;
   for (int i = 0; i < 600; i++) a[i] = i * 37 + 11, b[i] = i * 91 + i / 7, c[i] = i * 201 + 5;
   unsigned long long r = 0;
   for (int n = 0; n <= 70; n++) {
@@ -36,6 +41,7 @@ int main(void) {
     wraps(d, a, b, n); r = r * 31 + h(d, n * 4 + 16);
     sign(d, (const int8_t *)a, (const int8_t *)b, n); r = r * 31 + h(d, n * 4 + 16);
     twice(d, a, b, n); r = r * 31 + h(d, n * 4 + 16);
+    choose(d, k, a, b, n); r = r * 31 + h(d, n * 4 + 16);
     bytes(du, a, b, n); r = r * 31 + h(du, n + 16);
   }
   pick(d, a, b, c, 600); r = r * 31 + h(d, sizeof d);
