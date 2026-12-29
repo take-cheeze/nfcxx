@@ -43,6 +43,9 @@ CASES = [(f, c) for fs, cs in (
     (("yuv420p",), ("lut=y=val*val/255,tmidequalizer=2", "tmidequalizer=2,hflip", "negate,tmidequalizer=1,framestep=2")),
     (("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ("framerate", "framerate=60", "framerate=fps=30:scene=3", "framerate=10", "framerate=100:interp_start=64:interp_end=200:flags=0",
                                                     "framerate=75:scene=0", "framerate=fps=40:scene=100", "negate,framerate=50,hflip")),
+    # from frame to frame: the last frame and how much it changed
+    (("rgb24", "bgr24"), ("photosensitivity", "photosensitivity=frames=4:t=3:skip=3", "photosensitivity=f=2:threshold=.1", "photosensitivity=bypass=1,negate", "photosensitivity=f=6:t=20")),
+    (P4, ("signalstats=out=brng", "signalstats=out=tout:c=red", "signalstats=stat=tout+vrep:out=vrep:color=blue")),
     # by the number of the frame
     (("gbrp", "yuv420p", "yuv422p", "yuv444p", "rgb24"), ("fade=in:3:5", "fade=t=out:s=2:n=6", "fade=out:0:1", "fade=in:20:5", "fade=in:0:100000", "fade=in:s=2:nb_frames=7")),
     (("rgba", "argb", "bgra"), ("fade=in:3:5", "fade=out:1:6:color=red", "fade=t=in:s=1:n=4:alpha=1", "fade=t=out:n=7:c=navy")),

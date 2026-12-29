@@ -62,8 +62,10 @@ FORMATS |= {name: ([(0, 0)] * 4, comps, False) for name, comps in vision_ffmpeg_
 FORMATS |= {f"yuva{n}p": ([*FORMATS[f"yuv{n}p"][0], (0, 0)], "yuva", True) for n in (420, 422, 444)}
 RGB = tuple(f for f in FORMATS if "r" in FORMATS[f][1])
 PACKED = tuple(f for f in RGB if f not in ("gbrp", "gbrap"))
+# The maps of remap: its one plane here has the two bytes of each pixel, the low one first, so it is twice as wide
+FORMATS["gray16le"] = ([(0, 0)], "w", False)
 FORMATS["gray8"] = FORMATS["gray"]
-ALIAS = {"gray8": "gray"}
+ALIAS = {"gray8": "gray", "gray16": "gray16le"}
 NUMBER = "n"  # the model's input that has the number of a frame
 STATE = "s"  # s0, s1, ...: inputs that have what a run on the frame before made as s0_new, s1_new, ...
 STOCK = ("ffmpeg", False, False, False, False, False)  # what probe() says of the source of 6.1.1
@@ -99,7 +101,7 @@ class Frame:
 
     def size(self, p):
         sw, sh = self.sub[p]
-        return -(-self.h >> sh), -(-self.w >> sw)
+        return -(-self.h >> sh), -(-self.w >> sw) * (2 if self.fmt == "gray16le" else 1)
 
     def shape(self):
         """The shape of a frame as an array, for a packed format; else one for each plane."""
@@ -232,6 +234,8 @@ class Frame:
         o = {"in_range": None, "out_range": None, "in_matrix": "auto", "out_matrix": None, "params": [math.nan] * 2} | more
         if (fmt, w, h) == (self.fmt, self.w, self.h) and o["out_matrix"] is None and o["in_range"] == o["out_range"]:
             return
+        if "gray16le" in (self.fmt, fmt):
+            raise ValueError("scale: gray16le frames are only the maps of remap, in that format from the start")
         self.flush()
         if {"a", "x"} & {*self.comps, *FORMATS[fmt][1]}:
             return self._alpha(fmt, w, h, flags, **more)
@@ -567,7 +571,7 @@ PREFIX = "uvw"
 # again; up to the end of the shortest; or as many as the first has. main: as longest, but the first must not end first
 SYNC = dict.fromkeys("""overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
 alphamerge midequalizer haldclut morpho varblur""".split(), "longest") | {"mergeplanes": "shortest", "threshold": "shortest", "displace": "first",
-                                                          "premultiply": "main", "unpremultiply": "main"}
+                                                          "premultiply": "main", "unpremultiply": "main", "remap": "first"}
 # These say it themselves (vision_ffmpeg_time)
 OWN_SYNC = ("xfade", "concat", "freezeframes")
 
@@ -677,6 +681,8 @@ def _together(got):
 def _one(name, args, mine, steps, outs, like, flags):
     """What a filter makes of the frames of its inputs: a list with a frame for each output, or Results. steps: the filters behind it."""
     f = mine[0]
+    if name != "remap" and any(g.fmt == "gray16le" for g in mine):
+        raise ValueError(f"{name} of gray16le frames: they are only the maps of remap")
     try:
         if name in ("format", "noformat"):
             f.scale(_format(name, args, f.fmt), f.w, f.h, flags)

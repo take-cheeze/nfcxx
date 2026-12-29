@@ -801,6 +801,85 @@ def _lagfun(f, o):
     return f
 
 
+def _photosensitivity(f, o):
+    n = _int(o, "frames", 30, 2, 240)
+    skip = _int(o, "skip", 1, 1, 1024)
+    mult = float(f32(_float(o, "threshold", 1, .1, 3.4e38)))
+    bypass = int(switch(o.get("bypass", "0")))
+    # vf_photosensitivity.c: int * float, / 128, cut off
+    threshold = f32(8 * 8 * 4 * 256 * n) * f32(mult) / f32(128)
+    if not threshold < 2 ** 30:
+        raise ValueError(f"a threshold of {float(threshold):g}: 2^30 or more")
+    h, w = f.size(0)
+    if w * h >= 2 ** 23:
+        raise ValueError(f"{w}x{h}: 2^23 pixels or more")
+    last = [f.state((h, w)) for _ in range(3)]
+    ages = [f.state((1, n - 1)) for _ in range(2)]
+    seen = f.state((1, 1))
+    states = [*last, *ages, seen]
+    f.flush()
+    outs = [f._name() for _ in range(3)]
+    f._node("photosensitivity", [*f.names, *(a for a, _ in states)], [*outs, *(b for _, b in states)],
+            frames=n, threshold=int(threshold), skip=skip, bypass=bypass)
+    f.names = outs
+    return f
+
+
+_CHECKS = {"tout": 0, "0": 0, "vrep": 1, "1": 1, "brng": 2, "2": 2}
+
+
+def _signalstats(f, o):
+    if "out" not in o or o["out"] == "-1":
+        raise ValueError("without out it only measures, and the pixels stay as they are")
+    out = _choice(o, "out", "brng", _CHECKS)
+    r, g, b, _ = colour(o.get("c", "yellow"))
+    paint = [(66 * r + 129 * g + 25 * b + 128 >> 8) + 16, (-38 * r - 74 * g + 112 * b + 128 >> 8) + 128, (112 * r - 94 * g - 18 * b + 128 >> 8) + 128]
+    f.flush()
+    outs = [f._name() for _ in range(3)]
+    f._node("signalstats", f.names, outs, check=out, shift=list(f.sub[1]), colour=paint)
+    f.names = outs
+    return f
+
+
+def _remap_fill(f, rgba):
+    """vf_remap.c: the colour of the pixels that are not mapped, for each component."""
+    r, g, b, a = rgba
+    if "r" in f.comps:
+        return [dict(zip("rgba", rgba))[c] for c in f.comps]
+
+    def fix(x):
+        return int(x * 1024 + .5)
+    yuv = [fix(.21260 * 219 / 255) * r + fix(.71520 * 219 / 255) * g + fix(.07220 * 219 / 255) * b + 512 + (16 << 10) >> 10,
+           (-fix(.11457 * 224 / 255) * r - fix(.38543 * 224 / 255) * g + fix(.5 * 224 / 255) * b + 511 >> 10) + 128,
+           (fix(.5 * 224 / 255) * r - fix(.45415 * 224 / 255) * g - fix(.04585 * 224 / 255) * b + 511 >> 10) + 128]
+    return [*yuv, a][:len(f.comps)]
+
+
+def _remap(fs, o):
+    if len(fs) != 3:
+        raise ValueError("three inputs")
+    source, x, y = fs
+    gray = _choice(o, "format", "color", {"color": 0, "0": 0, "gray": 1, "1": 1})
+    wanted = ("gray",) if gray else ("yuv444p", "yuva444p", "rgb24", "bgr24", "argb", "abgr", "rgba", "bgra", "gbrp", "gbrap")
+    if source.fmt not in wanted:
+        raise ValueError(f"remap would convert {source.fmt}")
+    if x.fmt != "gray16le" or y.fmt != "gray16le":
+        raise ValueError(f"the maps must be gray16le, not {x.fmt} and {y.fmt}")
+    if (x.w, x.h) != (y.w, y.h):
+        raise ValueError("the two maps must be of one size")
+    if x.sources != source.sources or y.sources != source.sources:
+        if source.sources != frozenset({0}):
+            raise ValueError("the source must be of the first input")
+    for f in fs:
+        f.flush()
+    out = source.fork()
+    out._be(source.fmt, x.w, x.h)
+    outs = [out._name() for _ in source.names]
+    out._node("remap", [*source.names, *x.names, *y.names], outs, fill=_remap_fill(source, colour(o.get("fill", "black"))))
+    out.names = outs
+    return out
+
+
 # --- frames taken out by what is in them
 
 def _by_content(f, *op):
@@ -894,4 +973,7 @@ FILTERS = {
     "decimate": (("gray", *P4, "yuva420p", "yuva422p", "yuva444p"), ["cycle", "dupthresh", "scthresh", "blockx", "blocky", "ppsrc", "chroma", "mixed"], one(_decimate)),
     "thumbnail": ((*(f for f in ALL if f != "gray"), *base.RGBA, "yuva420p", "yuva422p", "yuva444p"), ["n"], one(_thumbnail)),
     "lagfun": (PLANAR, ["decay", "planes"], one(_lagfun)),
+    "photosensitivity": (("rgb24", "bgr24"), ["frames/f", "threshold/t", "skip", "bypass"], one(_photosensitivity)),
+    "signalstats": (("yuv420p", "yuv422p", "yuv444p", "yuv440p"), ["stat", "out", "c/color"], one(_signalstats)),
+    "remap": ((*base.RGBA, "rgb24", "bgr24", "gbrp", "gbrap", "gray", "yuv444p", "yuva444p", "gray16le"), ["format", "fill"], _remap),
 }

@@ -26,6 +26,9 @@ SOURCES = {
     "dup.mkv": "-f lavfi -i testsrc2=s=160x120:r=10 -t 4 -vf fps=50 -c:v ffv1 -pix_fmt yuv420p",
     # for graphs of several videos: another one of the size of sd.mkv, and longer; one picture; sound alone
     "other.mkv": "-f lavfi -i testsrc=s=176x144:r=25 -t 1.4 -c:v ffv1 -pix_fmt yuv420p -vf setsar=12/11", "logo.mkv": "-f lavfi -i testsrc=s=40x30:r=25 -frames:v 1 -c:v ffv1 -pix_fmt yuva420p",
+    # the maps of remap, one that moves and one that stands still; some of their places are outside of sd.mkv
+    "mapx.mkv": "-f lavfi -i nullsrc=s=120x90:r=25 -t 0.6 -vf format=gray16le,geq=lum='mod(X*2+Y+5*N\\,200)' -c:v ffv1 -pix_fmt gray16le",
+    "mapy.mkv": "-f lavfi -i nullsrc=s=120x90:r=25 -frames:v 1 -vf format=gray16le,geq=lum='Y*7/4+X/16' -c:v ffv1 -pix_fmt gray16le",
     "tone.mka": "-f lavfi -i sine=880 -t 1.2 -c:a aac",
     "field.mkv": "-f lavfi -i testsrc2=s=160x120:r=25 -t 1 -c:v ffv1 -pix_fmt yuv420p -vf setfield=bff -field_order bb",
 }
@@ -75,6 +78,9 @@ COMMANDS = [
     "-i sd.mkv -i other.mkv -filter_complex [0:v]format=gbrp[a];[1:v]format=gbrp[b];[a][b]xfade=smoothleft:offset=0.1:duration=0.5,format=yuv420p -c:v libx264 OUT.mp4",
     "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]concat=n=2:v=1:a=0 -c:v ffv1 OUT.mkv", "-i hd.mp4 -i hd.mp4 -filter_complex [0:v][1:v]concat -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]freezeframes=first=5:last=15:replace=30 -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -i mapx.mkv -i mapy.mkv -filter_complex [0:v]format=yuv444p[a];[a][1:v][2:v]remap=fill=orange -c:v ffv1 OUT.mkv",
+    "-i sd.mkv -i mapx.mkv -i mapy.mkv -filter_complex [0:v]format=rgb24[a];[a][1:v][2:v]remap -c:v ffv1 -pix_fmt bgr0 OUT.mkv",
+    "-i sd.mkv -i mapx.mkv -i mapy.mkv -filter_complex [0:v]format=gray[a];[a][1:v][2:v]remap=format=gray:fill=white -c:v ffv1 OUT.mkv",
     "-i dup.mkv -vf thumbnail=12,setpts=N/FRAME_RATE/TB -c:v ffv1 -an OUT.mkv", "-i dup.mkv -vf thumbnail -frames:v 1 OUT.png", "-i hd.mp4 -vf thumbnail=10,scale=80:45 -frames:v 1 OUT.png",
 ]
 REFUSED = ["-i sd.mkv -vf trim=start_frame=3,fade=st=1 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf yadif=1,lagfun -c:v ffv1 OUT.mkv", "-i sd.mkv -vf lagfun,framestep=2 -c:v ffv1 OUT.mkv", "-i dup.mkv -vf mpdecimate -c:v ffv1 OUT.mkv", "-i dup.mkv -vf thumbnail -c:v ffv1 OUT.mkv", "-i dup.mkv -vf decimate,setpts=N/FRAME_RATE/TB -c:v ffv1 OUT.mkv", "-i sd.mkv -vf select=not(mod(n\\,3)) -c:v ffv1 OUT.mkv", "-i sd.mkv -vf split[a][b];[a][b]interleave -c:v ffv1 OUT.mkv", "-i sd.mkv -vf delogo=20:20:30:20 -c:v ffv1 OUT.mkv", "-i sd.mkv -vf telecine -c:v ffv1 OUT.mkv", "-i sd.mkv -vf untile=2x2 -c:v ffv1 OUT.mkv", "-i field.mkv -vf yadif -c:v ffv1 OUT.mkv", "-i sd.mkv -vf tinterlace=6 -c:v ffv1 OUT.mkv", "-i rgb.mkv -vf crop=160:120,negate -c:v libx264 OUT.mp4", "-i hd.mp4 -vf hflip -c:v mjpeg -pix_fmt yuvj420p OUT.avi", "-i vfr.mkv -vf hflip OUT.mkv", "-i hd.mp4 -vf hflip -r 10 OUT.mkv", "-ss 1 -i hd.mp4 -vf hflip OUT.mkv", "-i none.mp4 -vf hflip OUT.mkv",

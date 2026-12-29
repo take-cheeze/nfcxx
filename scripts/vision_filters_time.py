@@ -474,6 +474,161 @@ def _framerate(g, planes, a):
     return [g.above(np.float64(a["scene"]), score, mixed, y if a["factor"] > 64 else x)]
 
 
+def _cells(g, v, n, axis, skip):
+    """The sums along this axis of every skip-th pixel of each of the n-th parts of it, from the first of the part on."""
+    size = v.size[axis - 2]
+    ends = [size * k // n for k in range(n + 1)]
+    mask = np.zeros(size, int)
+    for a, b in zip(ends, ends[1:]):
+        mask[a:b:skip] = 1
+    if skip > 1:
+        v = g.mul(v, g.cols(mask, v.h) if axis == 3 else g.rows(mask, v.w))
+    sums = g.cumsum(v, axis)
+
+    def upto(places):
+        got = g.pick(sums, axis, [max(x - 1, 0) for x in places])
+        if all(places):
+            return got
+        some = [int(x > 0) for x in places]
+        return g.mul(got, g.cols(some, got.h) if axis == 3 else g.rows(some, got.w))
+    return g.sub(upto(ends[1:]), upto(ends[:-1])), [len(range(a, b, skip)) for a, b in zip(ends, ends[1:])]
+
+
+def _grid(g, v, skip):
+    """vf_photosensitivity.c: of each cell of 8x8 the mean of the pixels that it looks at, rounded down; 0 if there is none."""
+    sums, across = _cells(g, v, 8, 3, skip)
+    sums, down = _cells(g, sums, 8, 2, skip)
+    area = g.plane(np.maximum(np.outer(down, across), 1))
+    return g.over(g.clamp(sums, 0, sums.hi), area, 255)
+
+
+def _whole(g, v):
+    """The sum of an image, as one pixel."""
+    return g.pick(g.pick(g.cumsum(g.cumsum(v, 3), 2), 2, [v.h - 1]), 3, [v.w - 1])
+
+
+def _photosensitivity(g, planes, a):
+    """Three planes; the three that the last run made; how much the frame changed from the one before in each of the last
+    frames - 1 runs, the oldest first, as a low and a high byte; and whether there was a run. Those are answered again, behind
+    the result, which is also the last frame of the next run. The change is the sum of the differences of the cells of _grid. If
+    it and the changes before, weighted by their age, reach the threshold, the frame is blended into the last one only as far
+    as stays below it."""
+    new, last, (low, high, seen) = planes[:3], planes[3:6], planes[6:]
+    n, skip = a["frames"], a["skip"]
+    grids = [_grid(g, v, skip) for v in new]
+    old = [_grid(g, v, skip) for v in last]
+
+    def change(these):
+        total = None
+        for x, y in zip(these, old):
+            d = g.sub(x, y)
+            d = _whole(g, g.max(d, g.mul(d, -1)))
+            total = d if total is None else g.add(total, d)
+        return total
+
+    this = change(grids)
+    ages = g.cols(np.arange(1, n), 1)
+    parts = []
+    for byte in (low, high):
+        s = g.pick(g.cumsum(g.mul(byte, ages), 3), 3, [n - 2])
+        s.lo, s.hi = 0, min(s.hi, (191 if byte is high else 255) * n * (n - 1) // 2)
+        parts.append(s)
+    current = g.div(g.add(g.mul(parts[1], 256), parts[0]), n)
+    threshold = a["threshold"]
+    made, kept = new, this
+    if not a["bypass"]:
+        taken = g.where("Greater", g.add(current, this), threshold - 1, g.where("Greater", seen, 0, 0, 1), 1)
+        # (threshold - current) / this, of floats, times 256 and cut off; nothing if that is not above 0
+        over = g.add(g.mul(current, -1), threshold)
+        part = (g.real(over) / g.real(this).max(np.float32(1))).max(np.float32(0)).min(np.float32(1)) * np.float32(256)
+        mix = part.int()
+        mix.lo, mix.hi = 0, 256
+        mix = g.where("Greater", taken, 0, 256, mix)
+        h, w = new[0].size
+        by = g.pick(g.pick(mix, 2, [0] * h), 3, [0] * w)
+        made = [g.shr(g.add(g.mul(y, g.add(g.mul(by, -1), 256)), g.mul(x, by)), 8) for x, y in zip(new, last)]
+        made = [g.clamp(v) for v in made]
+        kept = g.where("Greater", taken, 0, this, change([_grid(g, v, skip) for v in made]))
+    kept = g.clamp(kept, 0, 48960)
+    bytes_ = [g.clamp(v) for v in (g.sub(kept, g.mul(g.shr(kept, 8), 256)), g.shr(kept, 8))]
+    shifted = [g.beside(g.pick(old_, 3, range(1, n - 1)), new_) if n > 2 else new_ for old_, new_ in zip((low, high), bytes_)]
+    return [*made, *made, *shifted, g.flat(1, 1, 1)]
+
+
+def _signalstats(g, planes, a):
+    """Y, U and V, of which the chroma is smaller by the two shifts. vf_signalstats.c marks in the colour `colour` the pixels
+    that the check `check` finds, and the chroma pixel of each. brng: a luma or chroma value beyond the range of studio video.
+    tout: inside the frame, a pixel and its two neighbours of the line that stand out from the lines above and below, one away,
+    and two away too if there are two. vrep: a line, from the fifth on, whose mean difference from the line four above is
+    below 1."""
+    luma, u, v = planes
+    sw, sh = a["shift"]
+    h, w = luma.size
+    yes, no = g.flat(h, w, 1), g.flat(h, w, 0)
+
+    def above(x, k):
+        return g.where("Greater", x, k, 1, 0)
+
+    def below(x, k):
+        return g.where("Greater", x, k - 1, 0, 1)
+    if a["check"] == 2:
+        back = [c >> sw for c in range(w)], [r >> sh for r in range(h)]
+        found = g.max(below(luma, 16), above(luma, 235))
+        for c in (u, v):
+            full = g.pick(g.pick(c, 2, back[1]), 3, back[0])
+            found = g.max(found, g.max(below(full, 16), above(full, 240)))
+    elif a["check"] == 0:
+        found = no
+        if h >= 3 and w >= 3:
+            def outlier(j):
+                up = g.pick(luma, 2, [max(r - j, 0) for r in range(h)])
+                down = g.pick(luma, 2, [min(r + j, h - 1) for r in range(h)])
+                d = [g.sub(x, y) for x, y in ((up, luma), (down, luma), (down, up))]
+                d = [g.max(x, g.mul(x, -1)) for x in d]
+                one = above(g.sub(g.shr(g.add(d[0], d[1]), 1), d[2]), 4)
+                three = one
+                for dx in (-1, 1):
+                    three = g.mul(three, g.pick(one, 3, [min(max(c + dx, 0), w - 1) for c in range(w)]))
+                return three
+            near = g.rows([int(1 <= r < h - 1) for r in range(h)], w)
+            two = g.rows([int(2 <= r < h - 2) for r in range(h)], w)
+            found = g.where("Greater", two, 0, g.mul(outlier(1), outlier(2)), outlier(1))
+            found = g.mul(g.mul(found, near), g.cols([int(1 <= c < w - 1) for c in range(w)], h))
+    else:
+        found = no
+        if h > 4:
+            d = g.sub(g.pick(luma, 2, [max(r - 4, 0) for r in range(h)]), luma)
+            total = g.pick(g.cumsum(g.max(d, g.mul(d, -1)), 3), 3, [w - 1])
+            line = g.mul(below(total, w), g.rows([int(r >= 4) for r in range(h)], 1))
+            found = g.pick(line, 3, [0] * w)
+    found = g.clamp(found, 0, 1)
+    colour = a["colour"]
+    out = [g.where("Greater", found, 0, colour[0], luma)]
+    ch, cw = u.size
+    least = found
+    if sh:
+        rows = [g.pick(least, 2, [min((r << sh) + k, h - 1) for r in range(ch)]) for k in range(1 << sh)]
+        least = g.max(rows[0], rows[1])
+    if sw:
+        cols = [g.pick(least, 3, [min((c << sw) + k, w - 1) for c in range(cw)]) for k in range(1 << sw)]
+        least = g.max(cols[0], cols[1])
+    return [*out, *(g.where("Greater", least, 0, colour[p], x) for p, x in ((1, u), (2, v)))]
+
+
+def _remap(g, planes, a):
+    """The planes of the source, then the x and the y map, of the result's size with two bytes a pixel, the low one first.
+    vf_remap.c: each pixel is the source's at (x, y) of the maps, or `fill`'s where that is outside of it."""
+    *source, xs, ys = planes
+    x, y = (g.add(g.mul(g.pick(m, 3, range(1, m.w, 2)), 256), g.pick(m, 3, range(0, m.w, 2))) for m in (xs, ys))
+    h, w = source[0].size
+    index = g.add(g.mul(g.clamp(y, 0, h - 1), w), g.clamp(x, 0, w - 1))
+    out = []
+    for p, value in zip(source, a["fill"]):
+        got = g.taken(p, index)
+        out.append(g.where("Greater", x, w - 1, value, g.where("Greater", y, h - 1, value, got)))
+    return out
+
+
 _ROWS = ("made", "second")
 WRITTEN = {
     "mean": ((), _mean),
@@ -492,5 +647,8 @@ WRITTEN = {
     "rainbows": (("temporal", "least"), _rainbows),
     "lowpass": (("first", "complex"), _lowpass),
     "lagfun": (("decay",), _lagfun),
+    "photosensitivity": (("frames", "threshold", "skip", "bypass"), _photosensitivity),
+    "signalstats": (("check", "shift", "colour"), _signalstats),
+    "remap": (("fill",), _remap),
     "super2xsai": ((), _super2xsai),
 }
