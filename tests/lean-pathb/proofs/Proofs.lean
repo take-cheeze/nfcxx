@@ -359,3 +359,78 @@ def runTables : Nat :=
   let sum (l : List (List Nat)) := l.foldl (fun acc x => acc * 3 + x.foldl (· + ·) x.length) 0
   (sum a.toList + sum b.toList * 5 + none.size + sum t1.inner.cells.toList % 1000003 + t1.count * 11 + t1.inner.tag +
     t1.name.length + t1.inner.note.length + sum c.toList % 1000003 + sizes.foldl (· + ·) 0 + shared.length) % 1000000007
+
+-- A function that is generic in its monad, run in `StateM`: it reads the `Monad` dictionary it is handed (its
+-- `bind`, `pure`, `map`, `<*>`, `<*`, `*>`), so the caller builds that dictionary as a value. `tickTwice` is a
+-- `modify` applied to the state at once (the function takes the state as its last parameter).
+@[noinline] def genStep {m : Type → Type} [Monad m] (tick : Nat → m Nat) (k : Nat) : m Nat := do
+  let a ← tick k
+  let b ← (· * 3) <$> tick (a + 1)
+  let c ← (fun x y => x * 5 + y) <$> tick b <*> tick (b + 2)
+  let d ← tick c <* tick 1
+  let e ← tick 2 *> tick d
+  pure (a + b + c + d + e)
+
+@[noinline] def genLoop {m : Type → Type} [Monad m] (tick : Nat → m Nat) : Nat → Nat → m Nat
+  | 0, acc => pure acc
+  | n + 1, acc => do
+    let v ← genStep tick n
+    genLoop tick n ((acc * 31 + v) % 1000003)
+
+@[noinline] def tickState (k : Nat) : StateM Nat Nat := fun s => ((s + k) % 1009, (s * 7 + k + 1) % 100003)
+
+@[noinline] def tickTwice (k : Nat) : StateM Nat Unit := modify fun s => (s * 3 + k) % 100003
+
+def runGenericMonad : Nat :=
+  let act : StateM Nat Nat := do
+    tickTwice 5
+    let r ← genLoop tickState 6 0
+    tickTwice r
+    pure r
+  let (r, s) := act 11
+  r * 100003 + s
+
+-- `==` and `!=` on `String.Pos` (a position is its byte index): the scan stops where two positions are equal.
+def posScan (s : String) : Nat → String.Pos → Nat → Nat
+  | 0, _, acc => acc
+  | fuel + 1, p, acc =>
+    if p == s.endPos then acc * 2 + 1
+    else if p != s.posOf 'b' then posScan s fuel (s.next p) (acc * 3 + 1)
+    else posScan s fuel (s.next p) (acc * 5 + 2)
+
+-- `++` at an `Append` instance of the program, applied and as a function (folded over a list): the instance is
+-- its `append` function.
+structure Tally where
+  n : Nat
+  log : String
+
+instance : Append Tally := ⟨fun a b => ⟨a.n * 10 + b.n, a.log ++ "+" ++ b.log⟩⟩
+
+@[noinline] def tallyOf (k : Nat) : Tally := ⟨k % 10, toString k⟩
+
+@[noinline] def tallyAll {α : Type} [Append α] (xs : List α) (z : α) : α := xs.foldl (· ++ ·) z
+
+def runAppendInst : Nat :=
+  let a := tallyOf 3 ++ tallyOf 14 ++ tallyOf 159
+  let b := tallyAll ((List.range 5).map tallyOf) (tallyOf 7)
+  a.n * 1000000 + b.n * 100 + a.log.length * 10 + b.log.length + posScan "aé€b𝔸c" 20 0 0 % 1000 * 1000000000
+
+-- `repr`: Lean's own `Std.Format` and its pretty printer, lowered (the `MonadPrettyFormat` dictionary of `StateM`,
+-- `Std.Format.be` generic in its monad, `++` on `Format`). The text is hashed; the differential suite compares it.
+structure RPt where
+  x : Nat
+  y : Int
+  deriving Repr
+
+inductive RKind where
+  | plain | wide (w : Nat) | boxed (inner : RKind)
+  deriving Repr
+
+def strHash (s : String) : Nat := s.foldl (fun acc c => (acc * 131 + c.toNat) % 1000000007) 7
+
+def runRepr : Nat :=
+  let pts := (List.range 30).map (fun k => RPt.mk (k * 1000003) ((k : Int) - 15))
+  let parts := [reprStr 42, reprStr (-42 : Int), reprStr true, reprStr 'c', reprStr "a\"b\n", reprStr (some 3),
+    reprStr (3, "x", false), reprStr [1, 2, 3], reprStr pts, reprStr (RKind.boxed (RKind.wide 9)), reprStr RKind.plain,
+    (repr pts).pretty 50, reprStr ([] : List Nat), reprStr [some (-1 : Int), none]]
+  parts.foldl (fun acc p => (acc * 1009 + strHash p + p.length) % 1000000007) 0
