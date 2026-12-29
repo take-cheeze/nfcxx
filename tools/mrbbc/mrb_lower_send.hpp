@@ -272,9 +272,11 @@ const SendRow *send_row(const std::string &name, unsigned n, bool has_blk) {
 std::string emit_kw_hash(Ctx &c, const std::string &name, unsigned first, unsigned k) {
   const std::string h = "$\"" + name + "\"";
   c.add_slot(name, kV());
-  c.line("(eval (call void &\"mrbbc_hash_new\" " + h + " (const long " + num(k) + ")))");
-  for (unsigned i = 0; i < k; ++i) {
-    c.line("(eval (call void &\"mrbbc_hash_set\" " + h + " " + c.reg(first + 2 * i) + " " + c.reg(first + 2 * i + 1) + "))");
+  if (k == 0) {
+    c.line("(eval (call void &\"mrbbc_hash_new\" " + h + " (const long 0)))");
+  } else {
+    c.reg(first + 2 * k - 1);  // (checks the last register is in the frame)
+    c.line("(eval (call void &\"mrbbc_hash_lit\" " + h + " " + h + " " + c.reg(first) + " (const long " + num(k) + ")))");
   }
   return h;
 }
@@ -2491,12 +2493,7 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
     // R[a+1] is the Array [name, args...]; the keywords follow it (a hash of their pairs, or the `**h` hash itself)
     std::string kw = c.reg(a + 2);
     if (k != 15) {
-      const std::string h = slot + "_kw";
-      c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i)
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 2 + 2 * i) + " " + c.reg(a + 3 + 2 * i) + "))");
-      kw = "$\"" + h + "\"";
+      kw = emit_kw_hash(c, slot + "_kw", a + 2, k);
     }
     ca.kw = kw_flag(c, k, a + 2);
     ca.argv = c.fresh();
