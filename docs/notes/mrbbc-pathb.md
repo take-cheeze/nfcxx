@@ -163,10 +163,11 @@ before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_
 program calls a native class, and its output is checked.
 
 Not supported yet, and refused or raised as NotImplementedError: methods of core classes other than Object (some work via
-`mrb_define_method`), and `Proc` objects made in C. The native methods are not reached by the dynamic `send` of a name the
-program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named `__nfcx_data`.
-`mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks any `malloc`'d
-String copy made for `z` on the native call frame so it is freed when the call returns or raises.
+`mrb_define_method`). C-function `Proc` methods are supported via `mrb_proc_new_cfunc`, `mrb_proc_new_cfunc_with_env`,
+`mrb_proc_cfunc_env_get`, and `mrb_define_method_raw` (`mruby_host.h`). The native methods are not reached by the dynamic
+`send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance variable named
+`__nfcx_data`. `mrb_get_args` supports `:`, floats, post-rest arguments (`*` followed by trailing specifiers), and tracks
+any `malloc`'d String copy made for `z` on the native call frame so it is freed when the call returns or raises.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
