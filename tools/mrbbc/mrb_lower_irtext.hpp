@@ -81,3 +81,19 @@ class IrText {
   std::string s_;
   std::size_t pos_ = 0;
 };
+
+// The start of a text built by a chain of + (`"(let " + name + " " + type + ...`, the lowering's idiom for a line of IR):
+// the string the first + makes has room for the rest of a line, so the appends that follow do not allocate again, where
+// the standard operator's result has room for its two operands alone and grows two or three times over a line. The
+// text is the same. (These are better matches than the standard templates when no operand is a temporary string; a
+// chain that starts with one goes on as before.)
+inline std::string cat_start(const char *a, std::size_t an, const char *b, std::size_t bn) {
+  std::string out;
+  out.reserve(std::max<std::size_t>(an + bn + 64, 120));
+  out.append(a, an);
+  out.append(b, bn);
+  return out;
+}
+inline std::string operator+(const char *a, const std::string &b) { return cat_start(a, std::strlen(a), b.data(), b.size()); }
+inline std::string operator+(const std::string &a, const char *b) { return cat_start(a.data(), a.size(), b, std::strlen(b)); }
+inline std::string operator+(const std::string &a, const std::string &b) { return cat_start(a.data(), a.size(), b.data(), b.size()); }
