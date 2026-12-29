@@ -119,4 +119,8 @@ Of the 11.7 s, the GPU has 11.1 (`NFCXX_METAL_PROFILE=1`): the backward render 4
 the optimizer's step 1.6, the sort 1.7; the host's part of a launch is 12 microseconds. The backward render launches as many
 blocks as the device holds at once, which it asks the runtime: with one "multiprocessor" it had 32 blocks and the same
 training took 66 s. `cudaDevAttrMultiProcessorCount` is 32 now (`NFCXX_METAL_SMS` is another); 8 gave 15.7 s, and 64, 256
-and 1024 the same as 32. The viewer is not built.
+and 1024 the same as 32.
+
+`tests/cuda/metal/instantgs/viewer.sh` builds the viewer's kernel file and its loader beside that build, without its window
+(`viewer_headless.cpp`): each test view it draws is, byte for byte, render.py's image of it, and a frame of playroom
+(1264x832, 680,000 Gaussians) takes 3 ms. The viewer's window is Vulkan with CUDA's external memory, which is not done.
