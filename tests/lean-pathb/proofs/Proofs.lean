@@ -278,3 +278,34 @@ def runStrPos : Nat :=
   let step := ((⟨3⟩ : String.Pos) + 'é' + '€' + '𝔸' + 'a').byteIdx
   lens + parts.length * 1000000 + pre * 100000 + step * 1000 + posDiff 9 4 + posDiff 4 9 +
     posFold (· - ·) [30, 50, 40]
+
+-- Int and Nat arithmetic around 2^63, where the runtime's word form of a number ends: sums, differences, products,
+-- quotients, remainders and comparisons of every pair of values at and beside that edge (negative ones too, and a
+-- divisor of 0), powers that just fit a word and just do not, and a scan of text of 1 to 4 byte characters by
+-- `String.get` and `String.next`.
+def intMix (acc x : Int) : Int := (acc * 31 + x) % 1000000007
+
+@[noinline] def natPow (a b : Nat) : Nat := a ^ b
+
+def edgeInts (k : Int) : List Int :=
+  let b : Int := 2147483648 * 2147483648 * k  -- 2^63 when k = 2
+  [0, 1, 5, b - 1, b, b - 2, b + 1, -1, -5, -b, 1 - b, 3037000499, 3037000500, 4294967296, b / 2, b / 2 - 1, -7]
+
+def edgeFold (xs : List Int) : Int :=
+  xs.foldl (fun acc x => xs.foldl (fun acc y =>
+    let acc := intMix acc (x + y)
+    let acc := intMix acc (x - y)
+    let acc := intMix acc (x * y)
+    let acc := intMix acc (x / y)
+    let acc := intMix acc (x % y)
+    intMix acc ((if x < y then 1 else 0) + (if x ≤ y then 2 else 0) + (if x = y then 4 else 0))) acc) 0
+
+def scanChars (s : String) : Nat → String.Pos → Nat → Nat
+  | 0, _, acc => acc
+  | fuel + 1, p, acc => scanChars s fuel (s.next p) ((acc * 33 + (s.get p).toNat + p.byteIdx) % 1000003)
+
+def runIntEdges : Nat :=
+  let pows := [natPow 2 62, natPow 2 63, natPow 2 64, natPow 3 39, natPow 3 40, natPow 7 22, natPow 7 23, natPow 0 0,
+    natPow 0 5, natPow 1 100, natPow 3037000499 2, natPow 3037000500 2, natPow 2097152 3, natPow 2097151 3, natPow 10 0]
+  let ph := pows.foldl (fun acc p => (acc * 31 + p) % 1000000007) 0
+  (edgeFold (edgeInts 2)).toNat + ph * 3 + scanChars "a€b𝔸é-z" 9 0 0 * 7 + scanChars "a€b𝔸é-z" 3 ⟨2⟩ 0

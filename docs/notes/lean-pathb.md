@@ -852,3 +852,37 @@ differentiate, as before.
 - `f` as a bare function value is not lowered for a primitive such as `Int.toNat`: write `fun j => j.toNat`.
 
 Test: `tests/lean-pathb/arith/run.sh`.
+
+## Where a call into the libraries spends its instructions (2026-12-29)
+
+The exporter had been found to emit `String.Pos` arithmetic as a closure built and applied per character (fixed for
+`instHSubPos` and `instHAddPosChar`, 35-38% of a call into `lean/Arith`). The dumps of the other two libraries were
+then scanned for the same shape, a `pap` whose only use is an `apply` in the same function, and real requests were
+profiled (`valgrind --tool=callgrind`: the cases of `tests/lean-pathb/autograd/cases` and the requests of
+`tests/lean-pathb/vision/cases.txt`, each 20 times through `leanrt_call_string_here`).
+
+- **No more of that shape.** The autograd dump has none; the vision dump has two (`instHAddPos` in `Substring.next`
+  and `Substring.take`), which the requests hardly run. `leanrt_apply_own` is 1.8% of the autograd run and 0.8% of
+  the vision run, most of it functions that are passed on (`List.map`, `foldl`). The exporter was left as it was.
+- **Vision: `Int` arithmetic.** 65% of the run was `int_binop`, `small_int`, `set_int` and `int_cmp`: the check of
+  a quantized kernel (`Arith.Requant.ulp`, `rnd`) does a few hundred million operations on small non-negative
+  `Int`s, and each went through the general path (about 60 instructions for a sum). `leanrt_int_add`, `sub`, `mul`,
+  `lt`, `le`, `eq`, `ediv` and `emod` now start with the case of two scalar words. A scalar is a value from 0 to
+  2^63-1 (a negative `Int` is always a bignum), so the result is taken directly when it is such a value again, and
+  is the word the general path gives; everything else goes there as before. `leanrt_nat_pow` does its squarings in
+  64 bits instead of 128 (the bound tests are the same; `__divti3` was 2% of the run). 29.35 to 11.47 billion
+  instructions (-61%), with the same answers.
+- **Text.** `leanrt_string_get` and `leanrt_string_next` take an ASCII byte without `utf8_len_at` (it is its own
+  character and always a boundary). With the `Int` paths: autograd 2.575 to 2.548 billion (-1%), 100,000 varied
+  calls into `lean/Arith` 8.08 to 7.45 billion (-8%), 100,000 repeated ones 5.06 to 4.68 billion (-7%).
+- **Autograd: not fixed, and not in the frontend.** About 60% of a call on the test cases is the name tables of
+  `lean/Autograd`: `emptyTens`, `emptyIndex` and `emptyNames` each build an array of `nameBuckets` = 4096 empty
+  lists by 4096 pushes, about three such tables a request (39% with `leanrt_array_push`), which are then freed (10%);
+  and an array of 4096 or more elements is copied about 18 times a request because something else still holds it
+  when it is updated (11%; `parseLine`, `addSet`, `internMono`, `internSym`, `addInputs`, `translateAll`, `mark`,
+  `setTens`, by a breakpoint on the copying branch of `arr_unshare`). A request of a few lines pays for tables sized
+  for thousands of names. That is a change to the proved library, not to how it is compiled.
+
+Fixture: `runIntEdges` in `tests/lean-pathb/proofs` (every pair of values at and beside 2^63, of both signs, through
+the eight `Int` operations; powers that just fit a word and just do not; `String.get`/`next` over characters of 1 to
+4 bytes), with the value Lean's `#eval` gives.

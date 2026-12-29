@@ -939,7 +939,12 @@ void leanrt_string_get(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.get of a non-String value");
   int64_t p = 0;
   uint32_t cp = 'A';
-  if (small_nat(&argv[1], &p)) utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp);
+  if (small_nat(&argv[1], &p)) {
+    const char *c = str_chars(argv[0]);
+    int64_t n = str_len(argv[0]);
+    if (p < n && (unsigned char)c[p] < 0x80) cp = (unsigned char)c[p];  /* ASCII: its own character, and a boundary */
+    else utf8_len_at(c, n, p, &cp);
+  }
   set_small(dst, (int64_t)cp);
 }
 
@@ -948,7 +953,10 @@ void leanrt_string_next(LO *dst, LO *argv) {
   int64_t p = 0;
   uint32_t cp;
   if (!small_nat(&argv[1], &p)) leanrt_panic("String.next at a non-Nat position");
-  set_small(dst, p + utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp));
+  const char *c = str_chars(argv[0]);
+  int64_t n = str_len(argv[0]);
+  if (p < n && (unsigned char)c[p] < 0x80) { set_small(dst, p + 1); return; }  /* ASCII: one byte */
+  set_small(dst, p + utf8_len_at(c, n, p, &cp));
 }
 
 void leanrt_string_prev(LO *dst, LO *argv) {
@@ -2648,18 +2656,49 @@ static void int_natabs(LO *dst, const LO *a) {
   mpz_clear(p);
 }
 
-void leanrt_int_add(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '+'); }
-void leanrt_int_sub(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '-'); }
-void leanrt_int_mul(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '*'); }
+/* Two scalars are two non-negative values below 2^63 (a negative Int is never a scalar): their sum, difference
+ * and product are taken directly when the result is such a value again, which is the word int_binop gives for it.
+ * Everything else (a bignum operand, a negative or larger result, a non-Int) goes to int_binop. */
+void leanrt_int_add(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) {
+    uint64_t r = (uint64_t)LEANRT_UNBOX(argv[0]) + (uint64_t)LEANRT_UNBOX(argv[1]);
+    if (r <= (uint64_t)INT64_MAX) { *dst = LEANRT_BOX(r); return; }
+  }
+  int_binop(dst, &argv[0], &argv[1], '+');
+}
+void leanrt_int_sub(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && (LO)argv[0] >= (LO)argv[1]) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) - (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_binop(dst, &argv[0], &argv[1], '-');
+}
+void leanrt_int_mul(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) {
+    int64_t r;
+    if (!__builtin_mul_overflow(LEANRT_UNBOX(argv[0]), LEANRT_UNBOX(argv[1]), &r)) { *dst = LEANRT_BOX(r); return; }
+  }
+  int_binop(dst, &argv[0], &argv[1], '*');
+}
 
 void leanrt_int_neg(LO *dst, LO *argv) {
   LO zero = LEANRT_BOX(0);
   int_binop(dst, &zero, &argv[0], '-');
 }
 
-void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
-void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
-void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+/* Two scalars compare as their words do (the tag bit is the same in both). */
+void leanrt_int_lt(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, (LO)argv[0] < (LO)argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) < 0);
+}
+void leanrt_int_le(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, (LO)argv[0] <= (LO)argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0);
+}
+void leanrt_int_eq(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1])) { set_small(dst, argv[0] == argv[1]); return; }
+  set_small(dst, int_cmp(&argv[0], &argv[1]) == 0);
+}
 
 /* Nat bitwise & gcd helpers: small-Nat fast path, else bignums. */
 static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
@@ -2723,21 +2762,22 @@ void leanrt_nat_pow(LO *dst, LO *argv) {
     if (b == 0) { set_small(dst, 1); return; }
     if (a == 0) { set_small(dst, 0); return; }
     if (a == 1) { set_small(dst, 1); return; }
-    __int128 res = 1, base = a;
+    /* 64 bits are enough: res stays at most LEANRT_SMALL_MAX, and base is only squared when the square is. */
+    uint64_t res = 1, base = (uint64_t)a;
     int64_t exp = b;
     int ok = 1;
     while (exp > 0) {
       if (exp & 1) {
-        if (res > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        if (res > (uint64_t)LEANRT_SMALL_MAX / base) { ok = 0; break; }
         res *= base;
       }
       exp >>= 1;
       if (exp > 0) {
-        if (base > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        if (base > (uint64_t)LEANRT_SMALL_MAX / base) { ok = 0; break; }
         base *= base;
       }
     }
-    if (ok && res <= LEANRT_SMALL_MAX) { set_small(dst, (int64_t)res); return; }
+    if (ok) { set_small(dst, (int64_t)res); return; }
   }
   int64_t eb = 0;
   if (!small_nat(&argv[1], &eb)) leanrt_panic("Nat.pow exponent too large");
@@ -2808,8 +2848,21 @@ DEFINE_UINT_HELPERS(u16, 0xffffULL)
 DEFINE_UINT_HELPERS(u32, 0xffffffffULL)
 #undef DEFINE_UINT_HELPERS
 void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
-void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
-void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
+/* Two scalars, the divisor not 0: both are non-negative, so the Euclidean quotient and remainder are C's. */
+void leanrt_int_ediv(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && argv[1] != LEANRT_BOX(0)) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) / (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_divmod(dst, &argv[0], &argv[1], 0);
+}
+void leanrt_int_emod(LO *dst, LO *argv) {
+  if (LEANRT_IS_SCALAR(argv[0] & argv[1]) && argv[1] != LEANRT_BOX(0)) {
+    *dst = LEANRT_BOX((uint64_t)LEANRT_UNBOX(argv[0]) % (uint64_t)LEANRT_UNBOX(argv[1]));
+    return;
+  }
+  int_divmod(dst, &argv[0], &argv[1], 1);
+}
 void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
 void leanrt_int_natabs(LO *dst, LO *argv) { int_natabs(dst, &argv[0]); }
 
