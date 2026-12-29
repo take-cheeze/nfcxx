@@ -8726,7 +8726,8 @@ static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
  * ivar_direct_guard): a runtime laid out otherwise gives no class a family, so every guard fails. */
 #if UINTPTR_MAX > 0xffffffffu
 #define IVL_DIRECT_OK                                                                                                    \
-  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, nslot) == 16 &&                 \
+  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, iv) == 8 &&                     \
+   offsetof(MObj, nslot) == 16 && offsetof(MObj, hi) == 17 && offsetof(MObj, ordered) == 18 &&                          \
    offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
    GC_OBJ == 5)
 #endif
