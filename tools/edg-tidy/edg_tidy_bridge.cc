@@ -2298,6 +2298,24 @@ static void tidy_check_bindings(a_variable_ptr container) {
   }
 }
 
+/* cppcoreguidelines-avoid-goto: the token check has each `goto` written here.
+   This says which of them only jump forward out of a nested loop, and finds
+   the ones a macro wrote; tier2_checks.cc sorts them out. */
+static void tidy_check_goto(a_statement_ptr s) {
+  a_label_ptr l = s->variant.label.ptr;
+  if (l == NULL || l->break_label || l->continue_label || tidy_name(&l->source_corresp) == NULL) return;
+  int loops = 0;
+  for (a_statement_ptr p = s->parent; p != NULL; p = p->parent) {
+    if (p->kind == stmk_for || p->kind == stmk_while || p->kind == stmk_end_test_while ||
+        p->kind == stmk_range_based_for) ++loops;
+  }
+  const a_source_position &to = l->source_corresp.decl_position;
+  const a_boolean forward = to.seq > s->position.seq ||
+                            (to.seq == s->position.seq && to.column > s->position.column);
+  tidy_report(&s->position, "cppcoreguidelines-avoid-goto", "avoid using 'goto' for flow control",
+              forward && loops >= 2 ? "exempt" : "goto");
+}
+
 static void tidy_check_stmt(a_statement_ptr stmt) {
   for (a_statement_ptr s = stmt; s != NULL; s = s->next) {
     for (const SemExtension &e : sem_extensions()) {
@@ -2344,6 +2362,9 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
           a_variable_ptr v = en->entity.kind == iek_variable ? (a_variable_ptr)en->entity.ptr : NULL;
           if (v != NULL && v->is_struct_binding_container) tidy_check_bindings(v);
         }
+        break;
+      case stmk_goto:
+        tidy_check_goto(s);
         break;
       case stmk_switch_case:
         if (s->variant.switch_case.extra_info != NULL) {
