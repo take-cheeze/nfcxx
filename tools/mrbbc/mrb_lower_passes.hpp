@@ -6195,11 +6195,14 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
-  // constant load itself fails first when the class is not yet defined; in a method body (and blocks inside one) the class is complete.
+  // constant load itself fails first when the class is not yet defined; in a method body (and its blocks) the class is complete.
   if (c.kind == Kind::Class) return;
   if (c.kind == Kind::Block) {
-    const auto f = sh.frame_owner.find(&c.irep);
-    if (f == sh.frame_owner.end() || sh.method_ids.count(f->second) == 0) return;
+    for (const mrb::Irep *p = &c.irep; p != nullptr;) {
+      if (sh.class_ids.count(p) != 0) return;
+      auto it = sh.creator.find(p);
+      p = it == sh.creator.end() ? nullptr : it->second;
+    }
   }
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
@@ -7869,7 +7872,7 @@ int singleton_self_target_impl(const Shared &sh, const std::string &scope, const
 // MODULE_SINGLETON: the method a send to the constant module or class `scope` runs: the one `def self.name` of scope's body
 // (for a class, the first of its superclass chain), or -1. In Kind::Main (main_kind), every owner on the chain must be
 // opened once (not in g_reopened) so the constant load guarantees the single body already ran.
-int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, unsigned n, bool is_class,
+int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, long n, bool is_class,
                      bool main_kind = false) {
   if (!bindable_name(sh, name) || g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global) return -1;
   std::vector<std::string> order{scope};
@@ -7890,7 +7893,7 @@ int singleton_target(const Shared &sh, const std::string &scope, const std::stri
     if (it->second.size() != 1) return -1;
     const mrb::Irep *body = it->second.front();
     const auto id = sh.method_ids.find(body);
-    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || !arity_takes(*body, n)) return -1;
+    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || (n >= 0 && !arity_takes(*body, n))) return -1;
     return id->second;
   }
   return -1;
