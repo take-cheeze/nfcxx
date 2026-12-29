@@ -116,3 +116,84 @@ void g2(S *ps) { for (auto &z : ps->items) { auto &zz = z; } auto &r = *ps; }
 EXPR_EOF
 expr_case readability-qualified-auto "$TMP/qauto.cpp" \
   "6:3 7:3 8:3 9:3 10:3 11:3 12:3 13:3 14:3 15:3 16:8 24:3 25:3 29:3 33:3 34:3 35:3"
+
+cat > "$TMP/use_auto.cpp" <<'EXPR_EOF'
+#include <vector>
+#include <string>
+#include <map>
+#include <cstddef>
+namespace ns { struct Widget { int x; }; template <class T> struct Box {}; }
+struct Cell {}; struct Array { int n; };
+typedef long long wide_t;
+ns::Widget *gw = static_cast<ns::Widget *>(nullptr);
+struct M { Array *a = new Array; };
+void f(void *v, int i, std::vector<int> &vec, const void *cv, std::map<int,int> &m) {
+  Array *a = static_cast<Array *>(v);
+  const Array *b = static_cast<const Array *>(cv);
+  const Array *b2 = static_cast<Array *>(v);
+  Array *const b3 = reinterpret_cast<Array *>(v);
+  ns::Widget *w = static_cast<ns::Widget*>(v);
+  ns::Box<int> *bx = new ns::Box<int>();
+  ns::Widget *w2 = new ns::Widget;
+  Cell *c = new Cell;
+  Array *d = new Array[3];
+  double len = static_cast<double>(i), e = 0;
+  double x = static_cast<double>(i), y = static_cast<double>(i);
+  double z = static_cast<double>(i) / 2;
+  float fl = static_cast<float>(i);
+  std::size_t n = static_cast<std::size_t>(i);
+  for (std::size_t k = static_cast<std::size_t>(i); k < n; ++k) {}
+  unsigned u = static_cast<unsigned>(i);
+  unsigned char uc = static_cast<unsigned char>(i);
+  wide_t wt = static_cast<wide_t>(i);
+  long long ll = static_cast<long long>(i);
+  Array *g = (Array *)v;
+  double h = double(i);
+  double h2 = (double)i;
+  Array *j(static_cast<Array *>(v));
+  Array *j2{static_cast<Array *>(v)};
+  Array *k2 = static_cast<Array *>(v), *k3 = static_cast<Array *>(v);
+  static Array *st = new Array;
+  Array &r = static_cast<Array &>(*a);
+  Array r2 = static_cast<Array &>(*a);
+  std::string str = std::string("x");
+  std::vector<int>::iterator it = vec.begin();
+  std::vector<int>::const_iterator ci = vec.begin();
+  std::map<int,int>::iterator mi = m.find(1);
+  for (std::vector<int>::iterator q = vec.begin(); q != vec.end(); ++q) {}
+  std::vector<int>::iterator a1 = vec.begin(), a2 = vec.end();
+  std::vector<int>::iterator a3;
+  auto ok = static_cast<Array *>(v);
+  if (Array *q = static_cast<Array *>(v)) {}
+  switch (i) { case 1: Array *s = static_cast<Array *>(v); }
+  Array *t = i ? static_cast<Array *>(v) : nullptr;
+  Array *tt = static_cast<Array *>(v)->n ? a : a;
+  volatile double vd = static_cast<double>(i);
+}
+EXPR_EOF
+expr_case modernize-use-auto "$TMP/use_auto.cpp" \
+  "11:3 12:9 14:3 15:3 16:3 17:3 19:3 21:3 23:3 24:3 25:8 26:3 27:3 28:3 29:3 30:3 31:3 32:3 33:3 35:3 36:10 37:3 40:3 41:3 42:3 43:8 44:3 47:7 48:24 51:12"
+
+cat > "$TMP/use_auto_template.cpp" <<'EXPR_EOF'
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+struct Range { int a; };
+template <class T> T *alloc(int);
+template <class T> T alloc2(int);
+struct I { template <class T> T *alloc(int); } *ip;
+void f(int k, int n, char *s) {
+  Range *r = ip->alloc<Range>(1);
+  Range *r2 = alloc<Range>(1);
+  std::size_t size2 = static_cast<std::size_t>(std::max(k, n));
+  const std::size_t size3 = static_cast<std::size_t>(k);
+  Range r3 = alloc2<Range>(1);
+  unsigned long r4 = alloc2<unsigned long>(1);
+  std::shared_ptr<Range> sp = std::make_shared<Range>();
+  const char *b = (const char *)&s[k];
+  Range *r5 = ::alloc<Range>(1);
+  Range *r6 = alloc<Range>(1)->a ? r : r2;
+}
+EXPR_EOF
+expr_case modernize-use-auto "$TMP/use_auto_template.cpp" \
+  "9:3 10:3 11:3 12:9 13:3 14:3 17:3"

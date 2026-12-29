@@ -667,6 +667,245 @@ size_t direct_operand_start(const std::vector<Tok> &toks, size_t q) {
   return before == EDG_TOK_QUESTION || before == EDG_TOK_COLON ? s : std::string::npos;
 }
 
+/* ---- modernize-use-auto ---- */
+
+/* A type as a declaration or a cast spells it. */
+struct SpelledType {
+  std::string name; /* without qualifiers, `*` and `&` */
+  bool constant = false;
+  int stars = 0;
+  bool reference = false;
+  size_t at = 0; /* the first token of the name */
+};
+
+static bool is_builtin_word(const Tok &t) {
+  return t.is_id("int") || t.is_id("char") || t.is_id("short") || t.is_id("long") || t.is_id("float") ||
+         t.is_id("double") || t.is_id("bool") || t.is_id("unsigned") || t.is_id("signed") || t.is_id("wchar_t");
+}
+
+/* Reads the type starting at `k`; returns the token after it, or `k` if none. */
+static size_t read_spelled_type(const std::vector<Tok> &toks, size_t k, SpelledType &type) {
+  const size_t n = toks.size(), from = k;
+  const auto qualifier = [&]() {
+    for (; k < n && (toks[k].is_id("const") || toks[k].is_id("volatile")); ++k) type.constant |= toks[k].is_id("const");
+  };
+  qualifier();
+  if (k >= n || toks[k].kind != EDG_TOK_IDENTIFIER) {
+    if (k >= n || toks[k].kind != EDG_TOK_COLON_COLON) return from;
+  }
+  type.at = k;
+  if (is_builtin_word(toks[k])) {
+    for (; k < n && is_builtin_word(toks[k]); ++k) type.name += (type.name.empty() ? "" : " ") + toks[k].text;
+  } else {
+    if (toks[k].kind == EDG_TOK_COLON_COLON) type.name += toks[k++].text;
+    while (k < n && toks[k].kind == EDG_TOK_IDENTIFIER) {
+      type.name += toks[k++].text;
+      if (k < n && toks[k].kind == EDG_TOK_LT) {
+        int depth = 0;
+        for (; k < n; ++k) {
+          if (toks[k].kind == EDG_TOK_LT) ++depth;
+          else if (toks[k].kind == EDG_TOK_GT) --depth;
+          else if (toks[k].kind == EDG_TOK_GT_GT) depth -= 2;
+          else if (toks[k].kind == EDG_TOK_SEMI || toks[k].kind == EDG_TOK_LBRACE) return from;
+          type.name += toks[k].text;
+          if (depth <= 0) break;
+        }
+        if (k >= n || depth < 0) return from;
+        ++k;
+      }
+      if (k + 1 >= n || toks[k].kind != EDG_TOK_COLON_COLON) break;
+      type.name += toks[k++].text;
+    }
+  }
+  qualifier();
+  for (; k < n; ++k) {
+    if (toks[k].kind == EDG_TOK_STAR) ++type.stars;
+    else if (toks[k].kind == EDG_TOK_AMP) type.reference = true;
+    else if (!toks[k].is_id("const")) break; /* a const pointer itself */
+  }
+  return k;
+}
+
+static bool is_iterator_name(const std::string &name) {
+  if (name.rfind("std::", 0) != 0 && name.rfind("::std::", 0) != 0) return false;
+  for (const char *last : {"::iterator", "::const_iterator", "::reverse_iterator", "::const_reverse_iterator"}) {
+    const size_t len = std::strlen(last);
+    if (name.size() > len && name.compare(name.size() - len, len, last) == 0) return true;
+  }
+  return false;
+}
+
+/* `f<T>(...)` of a function template, maybe through an object or namespace:
+   sets `to` to `T`. The library's own (`std::max<T>`) return references or
+   wrappers, not a `T` or a `T *`. */
+static bool is_template_call(const std::vector<Tok> &toks, size_t k, size_t end, SpelledType &to) {
+  if (k < end && toks[k].is_id("std")) return false;
+  if (k < end && toks[k].kind == EDG_TOK_COLON_COLON) ++k;
+  while (k + 2 < end && toks[k].kind == EDG_TOK_IDENTIFIER && toks[k + 1].kind != EDG_TOK_LT) {
+    const std::string &sep = toks[k + 1].text;
+    if (sep != "." && sep != "->" && sep != "::") return false;
+    k += 2;
+  }
+  if (k + 3 >= end || toks[k].kind != EDG_TOK_IDENTIFIER || toks[k + 1].kind != EDG_TOK_LT) return false;
+  if (toks[k].text.find("_cast") != std::string::npos && toks[k].text.compare(0, 4, "dyn_") != 0) return false;
+  const size_t m = read_spelled_type(toks, k + 2, to);
+  return m != k + 2 && m + 1 < end && toks[m].kind == EDG_TOK_GT && toks[m + 1].kind == EDG_TOK_LPAREN &&
+         find_matching(toks, m + 1) == end - 1;
+}
+
+/* The token ending the initializer that starts at `k`: `;`, `,` or an unmatched
+   `)`. `plain` is cleared by an operator that would apply to a C-style cast. */
+static size_t initializer_end(const std::vector<Tok> &toks, size_t k, bool &plain) {
+  int depth = 0;
+  plain = true;
+  for (size_t first = k; k < toks.size(); ++k) {
+    const int kind = toks[k].kind;
+    if (kind == EDG_TOK_LPAREN || kind == EDG_TOK_LBRACKET || kind == EDG_TOK_LBRACE) {
+      ++depth;
+    } else if (kind == EDG_TOK_RPAREN || kind == EDG_TOK_RBRACKET || kind == EDG_TOK_RBRACE) {
+      if (depth-- == 0) return k;
+    } else if (depth == 0) {
+      if (kind == EDG_TOK_SEMI || kind == EDG_TOK_COMMA) return k;
+      const std::string &o = toks[k].text;
+      if (k != first && (o == "+" || o == "-" || o == "*" || o == "/" || o == "%" || o == "?" || o == "|" ||
+                         o == "&" || o == "^" || o == "<<" || o == ">>" || o == "&&" || o == "||" || o == "==" ||
+                         o == "!=" || o == "<" || o == ">" || o == "<=" || o == ">=")) {
+        plain = false;
+      }
+    }
+  }
+  return k;
+}
+
+enum class Initialized { cast, made, templated };
+
+/* Whether `toks[k..end)` creates or casts to the declared type; `how` tells which. */
+static bool repeats_type(const std::vector<Tok> &toks, size_t k, const SpelledType &declared, Initialized &how) {
+  bool plain = true;
+  const size_t end = initializer_end(toks, k, plain);
+  if (k + 1 >= end) return false;
+  const auto closes_at_end = [&](size_t open) {
+    return open < end && toks[open].kind == EDG_TOK_LPAREN && find_matching(toks, open) == end - 1;
+  };
+  SpelledType to;
+  how = toks[k].is_id("new") ? Initialized::made : Initialized::cast;
+  if (how == Initialized::made) {
+    size_t m = k + 1;
+    if (m < end && toks[m].kind == EDG_TOK_LPAREN) {
+      m = find_matching(toks, m);
+      if (m == std::string::npos) return false;
+      ++m;
+    }
+    if (read_spelled_type(toks, m, to) == m) return false;
+    return declared.stars == to.stars + 1 && !declared.reference && declared.name == to.name &&
+           declared.constant == to.constant;
+  }
+  const bool named = toks[k].is_id("static_cast") || toks[k].is_id("reinterpret_cast") ||
+                     toks[k].is_id("dynamic_cast") || toks[k].is_id("const_cast");
+  if (named) {
+    if (toks[k + 1].kind != EDG_TOK_LT) return false;
+    const size_t m = read_spelled_type(toks, k + 2, to);
+    if (m == k + 2 || m >= end || toks[m].text[0] != '>' || !closes_at_end(m + 1)) return false;
+  } else if (toks[k].kind == EDG_TOK_LPAREN) {
+    const size_t m = read_spelled_type(toks, k + 1, to);
+    if (m == k + 1 || m + 1 >= end || toks[m].kind != EDG_TOK_RPAREN) return false;
+    initializer_end(toks, m + 1, plain); /* a leading `&` or `*` of the operand is unary */
+    if (!plain) return false;
+  } else if (is_template_call(toks, k, end, to)) {
+    how = Initialized::templated;
+    return declared.name == to.name && to.stars == 0 && declared.stars <= 1 && !declared.reference;
+  } else {
+    /* Only a cast when the type is a built-in one; `T(x)` of a class constructs. */
+    if (!is_builtin_word(toks[k]) || read_spelled_type(toks, k, to) == k || !closes_at_end(k + to.name.empty() + 1)) {
+      size_t m = k;
+      while (m < end && is_builtin_word(toks[m])) ++m;
+      if (m == k || !closes_at_end(m)) return false;
+      to = SpelledType{};
+      for (size_t w = k; w < m; ++w) to.name += (to.name.empty() ? "" : " ") + toks[w].text;
+    }
+  }
+  const bool qualifies_pointee = declared.stars > 0 || declared.reference;
+  return declared.name == to.name && declared.stars == to.stars && declared.reference == to.reference &&
+         (!qualifies_pointee || declared.constant == to.constant);
+}
+
+static void use_auto(const SourceBuffer &buf, const std::vector<Tok> &toks, size_t i, long long min_length,
+                     std::vector<Diagnostic> &out) {
+  const size_t n = toks.size();
+  if (i > 0) {
+    const int before = toks[i - 1].kind;
+    const bool opens = before == EDG_TOK_LPAREN && i > 1 &&
+                       (toks[i - 2].is_id("for") || toks[i - 2].is_id("if") || toks[i - 2].is_id("while") ||
+                        toks[i - 2].is_id("switch"));
+    if (!opens && before != EDG_TOK_SEMI && before != EDG_TOK_LBRACE && before != EDG_TOK_RBRACE &&
+        toks[i - 1].text != ":") {
+      return;
+    }
+  }
+  size_t k = i;
+  while (k < n && (toks[k].is_id("static") || toks[k].is_id("constexpr") || toks[k].is_id("thread_local") ||
+                   toks[k].is_id("register"))) {
+    ++k;
+  }
+  if (k >= n || toks[k].is_id("auto") || toks[k].is_id("return") || toks[k].is_id("delete") ||
+      toks[k].is_id("using") || toks[k].is_id("typedef")) {
+    return;
+  }
+  SpelledType declared;
+  size_t m = read_spelled_type(toks, k, declared);
+  if (m == k || declared.name.empty()) return;
+  const bool iterator = is_iterator_name(declared.name) && declared.stars == 0 && !declared.reference;
+  Initialized how = Initialized::cast, first_how = Initialized::cast;
+  bool first = true;
+  for (;;) {
+    /* the name of a declarator, then `=` or `(` */
+    if (m + 2 >= n || toks[m].kind != EDG_TOK_IDENTIFIER) return;
+    const bool parens = toks[m + 1].kind == EDG_TOK_LPAREN;
+    if (!parens && toks[m + 1].kind != EDG_TOK_ASSIGN) return;
+    bool plain = true;
+    const size_t value = m + 2;
+    size_t end = 0;
+    if (parens) {
+      const size_t close = find_matching(toks, m + 1);
+      if (close == std::string::npos || close + 1 >= n || close == value) return;
+      end = close + 1;
+      if (toks[end].kind != EDG_TOK_SEMI && toks[end].kind != EDG_TOK_COMMA) return;
+    } else {
+      end = initializer_end(toks, value, plain);
+      if (end >= n) return;
+    }
+    if (!iterator) {
+      /* A parenthesized initializer ends one token early. */
+      if (parens ? !(toks[value].text.find("_cast") != std::string::npos && repeats_type(toks, value, declared, how))
+                 : !repeats_type(toks, value, declared, how)) {
+        return;
+      }
+      if (first) first_how = how;
+    }
+    first = false;
+    if (toks[end].kind != EDG_TOK_COMMA) break;
+    SpelledType next = declared;
+    next.stars = 0;
+    next.reference = false;
+    for (m = end + 1; m < n && (toks[m].kind == EDG_TOK_STAR || toks[m].kind == EDG_TOK_AMP); ++m) {
+      if (toks[m].kind == EDG_TOK_STAR) ++next.stars;
+      else next.reference = true;
+    }
+    if (next.stars != declared.stars || next.reference != declared.reference) return;
+  }
+  const Tok &at = toks[declared.at];
+  if (iterator) {
+    out.push_back({buf.path, at.line, at.col, "modernize-use-auto", "use auto when declaring iterators", {}, false});
+  } else if (static_cast<long long>(declared.name.size()) >= min_length) {
+    out.push_back({buf.path, at.line, at.col, "modernize-use-auto",
+                   first_how == Initialized::made ? "use auto when initializing with new to avoid duplicating the type name"
+                   : first_how == Initialized::templated
+                       ? "use auto when initializing with a template cast to avoid duplicating the type name"
+                       : "use auto when initializing with a cast to avoid duplicating the type name",
+                   {}, false});
+  }
+}
+
 /* What encloses each token. */
 struct Scope {
   bool code = false;     /* a function body or a block in one */
@@ -1741,25 +1980,8 @@ void check_wave2_token_rules(const SourceBuffer &buf,
       }
     }
 
-    /* 14. modernize-use-auto: `Foo *p = new Foo(...)` or `int x = static_cast<int>(...)` */
-    /* Declaration statements only, of a type long enough to be worth it. */
-    if (do_use_auto && t.kind == EDG_TOK_IDENTIFIER && i + 4 < n && auto_scopes[i].code) {
-      if (toks[i + 1].kind == EDG_TOK_STAR && toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
-          toks[i + 3].kind == EDG_TOK_ASSIGN && toks[i + 4].is_id("new") &&
-          i + 5 < n && toks[i + 5].text == t.text) {
-        out.push_back({buf.path, t.line, t.col, "modernize-use-auto",
-                       "use auto when initializing with new to avoid duplicating the type name",
-                       {}, false});
-      } else if (toks[i + 1].kind == EDG_TOK_IDENTIFIER && toks[i + 2].kind == EDG_TOK_ASSIGN &&
-                 (toks[i + 3].is_id("static_cast") || toks[i + 3].is_id("reinterpret_cast") ||
-                  toks[i + 3].is_id("dynamic_cast") || toks[i + 3].is_id("const_cast")) &&
-                 i + 5 < n && toks[i + 4].kind == EDG_TOK_LT && toks[i + 5].text == t.text &&
-                 static_cast<long long>(t.text.size()) >= auto_min) {
-        out.push_back({buf.path, t.line, t.col, "modernize-use-auto",
-                       "use auto when initializing with a cast to avoid duplicating the type name",
-                       {}, false});
-      }
-    }
+    /* 14. modernize-use-auto, in declaration statements. */
+    if (do_use_auto && t.kind == EDG_TOK_IDENTIFIER && auto_scopes[i].code) use_auto(buf, toks, i, auto_min, out);
 
     /* 23. readability-avoid-const-params-in-decls: `void f(const int x);` */
     if (do_const_param_decl && t.kind == EDG_TOK_LPAREN && i > 0 &&
