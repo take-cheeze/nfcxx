@@ -852,3 +852,111 @@ differentiate, as before.
 - `f` as a bare function value is not lowered for a primitive such as `Int.toNat`: write `fun j => j.toNat`.
 
 Test: `tests/lean-pathb/arith/run.sh`.
+
+## A proved lowering (2026-12-29)
+
+The proofs under `lean/` are about Lean definitions; what runs is what the exporter, `lean_lower`, the code generator
+and the runtime make of them. `lean/ProvedCode` tried the far end (theorems about the emitted instructions) and found
+it too costly beyond leaf functions. This is the near end: the step from Lean's compiled code (LCNF) to the dump, where
+the `ToString` instance of `IO.println` was lost. It covers a first fragment and nothing else.
+
+**The fragment.** A function whose parameters and result are `Nat` or `Bool`, and whose LCNF uses only: `Nat` literals
+up to 2^62, `Bool.true`/`Bool.false`, `Nat.zero`, `Nat.succ`, `+`, truncated `-`, `*`, `/`, `%` on `Nat` (through
+`instHAdd _ instAddNat` and the like, or `Nat.add` and the like), `Nat.decLt`, `==` on `Nat` and on `Bool`, `decide`,
+`cases` on `Bool` (both arms) and on `Nat` (`zero` and `succ`), `return`, and calls, on all their arguments, of
+functions of the module that take and return `Nat` and `Bool` (themselves and each other included; a callee need not
+be in the fragment). Not in it, and written by the exporter as before: join points (a `let` of an `if` whose result
+is used after), `≤` (`Nat.decLe` is a runtime helper), `!=`, `Nat.pred`, anything with a structure, a string, a
+closure that is called, `Int`, a literal past 2^62.
+
+**What is in `lean/PathBProved`** (a library of its own, no meta code, core Lean only):
+
+- `IR.lean`: the dump for the fragment as data (`IR.Op`: `const`, the two-operand operations, `call`, `pap`,
+  `switch`, `return`), the text it is written as (`IR.Fun.text`, line for line what `Export.lean` writes), and what it
+  means (`IR.Ops.exec`, `IR.Prog.run`): slots hold unbounded naturals or nothing, reading nothing is stuck, an arm that
+  does not return is stuck. This meaning is a definition. It says what everything after the dump is trusted to do.
+- `Src.lean`: LCNF for the fragment as data (`Src.Code`: `let`, the two `cases`, `return`) and what it means
+  (`Src.Code.eval`, `Src.Prog.run`).
+- `Compile.lean`: `compileCode : Src.Code → Slots → Nat → Option (IR.Ops × Nat)`, `compileFun`, `compileProg`. A plain
+  function, with the exporter's slot numbering.
+- `Correct.lean`: the proofs.
+
+**The theorems.** `ext` is what the functions outside the fragment return; everything holds for every `ext`.
+
+```lean
+theorem compileCode_correct (ext : Nat → List Nat → Option Nat) :
+    ∀ (c : Src.Code) (m : Slots) (next : Nat) (e : Src.Env) (r : Regs) (ops : Ops) (n : Nat),
+      compileCode c m next = some (ops, n) → Inv m next e r → ops.exec ext r = c.eval ext e
+
+theorem compileFun_correct (ext : Nat → List Nat → Option Nat) {f : Src.Fun} {g : IR.Fun}
+    (h : compileFun f = some g) (args : List Nat) : g.run ext args = f.run ext args
+
+theorem compileProg_correct (ext : Nat → List Nat → Option Nat) {sp : Src.Prog} {ip : IR.Prog}
+    (h : Compiled sp ip) : ∀ (fuel i : Nat) (args : List Nat),
+      IR.Prog.run ext ip fuel i args = Src.Prog.run ext sp fuel i args
+```
+
+`Inv m next e r` says the slots `r` hold the variables `e` in scope; `Compiled sp ip` says `ip` holds `compileFun` of
+each function of `sp` at its index; `fuel` bounds how deep calls nest. Equality is of `Option Nat`: the same number,
+or both stuck. `#print axioms compileProg_correct`: `propext`, `Classical.choice`, `Quot.sound`. No `sorry`.
+
+What the proof is about is small and is where this lowering can go wrong: which slot a variable gets, that a later
+slot never overwrites a live one, aliases (`instOfNatNat x` and `decide` share the slot of `x`), the two extra slots
+of `Nat.succ` and of the `succ` arm, which arm of a `switch` runs, and the argument slots of a call.
+
+**How the exporter uses it** (`lean/LeanPathB/Proved.lean`, not proved). For every function it writes,
+`exportLeanPathB` calls `Proved.viaProved`: `reifyDecl` reads the LCNF declaration into a `Src.Fun` or says why it is
+outside the fragment. Inside, the text written to the dump is `(compileFun src).text`, and the exporter's own text for
+the function must be the same string; if not, the export fails with both texts (two lowerings disagree, one is wrong).
+Outside, the exporter's text is written as before. So the dump of an existing program does not change, and
+`LEANPATHB_PROVED=off` gives the same bytes. `LEANPATHB_PROVED_REPORT=FILE` lists, a function a line, `proved` or `own`
+and why. On the checker's own semantics (`runSemSelfhost`, 415 functions) 5 are `proved`: 403 of the others take or
+return something that is not a `Nat` or a `Bool`. Of the 194 of the vision filters' entry, 11. The fragment is a
+beginning.
+
+**From the Lean definition to the dump, for a function** (`tests/lean-pathb/proved/Proved.lean`).
+`pathb_proved_prog ENTRY as NAME` (`LeanPathB/ProvedCmd.lean`) runs the export and defines `NAME` as the list of the
+`Src.Fun`s that were written by the proved lowering, with their indices. The fixture then proves, for each of its nine
+functions, first that `NAME` evaluates to the Lean definition and then, by `compileProg_correct`, that the lowered
+module does:
+
+```lean
+theorem fact_emitted (n fuel : Nat) (h : n < fuel) :
+    IR.Prog.run ext (compileProg prog) fuel 7 [n] = some (fact n)
+theorem entry_emitted (fuel : Nat) (h : 11 < fuel) :
+    IR.Prog.run ext (compileProg prog) fuel 0 [] = some entry
+```
+
+Same three axioms. These are statements about the Lean definition (the kernel's `fact`), so for these functions
+neither Lean's compilation to LCNF nor `reifyDecl` is trusted: a wrong reading would make the first half unprovable.
+The proofs are by hand (`simp` with the evaluators, an induction for a recursive function); nothing generates them.
+`tests/lean-pathb/proved/run.sh` checks the rest: the dump `scripts/lean-pathb-run.sh` writes holds, at each index,
+exactly `(compileFun f).text`; the exporter reports each function as `proved`; the program prints what Lean evaluates
+the entry to; `off` gives the same dump; and a function outside the fragment is still written and called.
+
+One thing that check found: what `Lean.Compiler.LCNF.compile` gives for a definition depends on what was compiled
+before in the same process. A second export of the same entry in one file inlines a callee the first one called. So a
+theorem is about one dump, and the comparison of texts is what ties it to the dump that is built.
+
+**What is still trusted.**
+
+- For a function without such a theorem (every one outside the fixture): that the LCNF of Lean's compiler means what
+  the kernel term means, and that `reifyDecl` reads it right: that `instHAdd _ instAddNat a b` is `a + b`, that a
+  `Bool` and a `Decidable` are 0 or 1, that `decide` and `instOfNatNat` are the identity. About 150 lines.
+- `IR.Fun.text`, and that `lean_lower.cpp` reads that text as the `IR.Op`s it was printed from. There is no proved
+  parser.
+- That `lean_lower.cpp`, `scripts/pathb-qbe-emit.rb` or the C emitter, the code generator or C compiler, and
+  `leanrt.c` implement `IR.Ops.exec`: among them that `add`, `sub`, `mul`, `div`, `mod` are Lean's `Nat` operations
+  at every size (the unboxed entry, its bail-out to the boxed one on overflow, the runtime's and GMP's big numbers),
+  that a call passes its arguments to slots 0, 1, ... of the callee, reference counts, and the tier.
+- The `(unboxed)` mark has no meaning in `IR.lean`; that it is a safe hint is `lean_lower.cpp`'s business.
+- `ext`: a callee outside the fragment is taken to be a function of its arguments. That holds for a Lean function
+  from `Nat`s to a `Nat`; what it returns is not said.
+- Termination and resources. `IR.Prog.run` with enough `fuel` is the claim; that the machine's stack is deep enough
+  is not.
+
+**Next.** In the order the report asks for them: structures and inductive types (`ctor`, `proj`, `ctag`: the value
+domain becomes a tree, and the 403 open up), join points (`label`/`goto`/`copy`: the meaning of the dump needs a
+continuation for a label, and the proof that the copies at a jump do not overwrite each other), `Nat.decLe` and the
+other helpers as operations, strings. Generating the per-function proof from the definition is separate work, and so
+is a proved reader of the dump on the C++ side.

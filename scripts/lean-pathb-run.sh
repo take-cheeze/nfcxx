@@ -74,12 +74,14 @@ if ! grep -q '^import LeanPathB' "$work/Run.lean"; then
   sed -i '1i import LeanPathB' "$work/Run.lean"
 fi
 
+# The exporter's shared library needs those of the modules it imports (the proved lowering, lean/PathBProved), which
+# are beside it: the dynamic linker finds them by name.
 dynlib_flag=()
 if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
   dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
 fi
 # Lean reports its errors on stdout (a refusal of the exporter among them): show them when it fails.
-if ! LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
+if ! LD_LIBRARY_PATH="$lean_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
   cat "$work/lean.log" >&2
   exit 1
 fi

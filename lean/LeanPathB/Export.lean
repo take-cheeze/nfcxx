@@ -53,6 +53,7 @@ import Lean.Compiler.LCNF.Main
 import Lean.Compiler.CSimpAttr
 import Lean.CoreM
 import Lean.Elab.Command
+import LeanPathB.Proved
 
 namespace LeanPathB
 
@@ -3074,7 +3075,8 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     | some d =>
       try
         let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run {}
-        forms := forms.push r.1
+        -- A function of the first-order Nat/Bool fragment is written by the proved lowering (LeanPathB/Proved.lean).
+        forms := forms.push (← Proved.viaProved calls (unit.decls[·]?) d r.1)
       catch e =>
         throwError "in {m}: {e.toMessageData}"
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).

@@ -8,6 +8,11 @@ package nfcxx_lean where
 lean_lib NfcxxIR where
   roots := #[`NfcxxIR]
 
+-- The proved lowering of the first-order Nat/Bool fragment (docs/notes/lean-pathb.md, "A proved lowering"): no
+-- meta code. LeanPathB imports it, so Lake builds its modules as shared libraries too.
+lean_lib PathBProved where
+  roots := #[`PathBProved]
+
 lean_lib LeanPathB where
   roots := #[`LeanPathB]
   precompileModules := true

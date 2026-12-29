@@ -45,6 +45,12 @@ run is fuel-bounded, and so is the nesting of calls.
 The checker also builds with nfcxx itself (LeanPathB -> Path B -> QBE) and must agree with the lake build on every
 golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md, "Self-hosting the IR checker").
 
+## A proved lowering (`PathBProved/`)
+
+The step from Lean's compiled code to the dump of the Lean front end, for functions on `Nat` and `Bool`: the lowering
+as a plain function, a meaning for both sides, and `compileProg_correct`. The exporter writes those functions with it.
+What it says, what stays trusted and the test are in `docs/notes/lean-pathb.md`, "A proved lowering".
+
 ## Reorderings (`NfcxxIR/Poly.lean`)
 
 A verified validator for reordered instances, after PolCert (arXiv 2612.08368; `docs/notes/uop-validate.md`). `valid src tgt`
