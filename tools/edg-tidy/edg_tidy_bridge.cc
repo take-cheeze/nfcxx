@@ -1071,6 +1071,10 @@ static a_boolean tidy_is_rangefor(const char *entity) {
   return entity != NULL && strcmp(entity, "rangefor") == 0;
 }
 
+static std::string tidy_list_entity(const char *entity) {
+  return entity != NULL && strncmp(entity, "list;", 5) == 0 ? entity : "";
+}
+
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
@@ -1097,6 +1101,8 @@ static void tidy_report(a_source_position *pos, const char *check, const char *m
     for (size_t i = 0; i < g_diag_count; ++i) {
       if (g_diags[i].line == (uint32_t)line && g_diags[i].col == col &&
           strcmp(g_diags[i].check, check) == 0 && (g_in_instance > 0 || strcmp(g_diags[i].message, msg) == 0) &&
+          /* A construction found by its argument moves back from it later. */
+          tidy_list_entity(g_diags[i].entity_name) == tidy_list_entity(entity) &&
           /* A range-based for's own calls move to its `:` later: not the same. */
           tidy_is_rangefor(g_diags[i].entity_name) == tidy_is_rangefor(entity)) return;
     }

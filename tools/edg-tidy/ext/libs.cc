@@ -214,6 +214,48 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     return word == "npos" || (word.size() > 6 && word.compare(word.size() - 6, 6, "::npos") == 0);
   }
   if (c == "fuchsia-default-arguments-calls") {
+    if (e.compare(0, 5, "list;") == 0) {
+      const std::vector<std::string> p = split(e);
+      /* The `{` or `(` before `i`, else `i` itself. */
+      auto open_before = [&](size_t i) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        return q > 0 && (buf.text[q - 1] == '{' || buf.text[q - 1] == '(') ? q - 1 : i;
+      };
+      bool explicit_cast = false, temporary = false, braced = false;
+      for (size_t k = 2; k < p.size(); ++k) {
+        explicit_cast |= p[k] == "x";
+        temporary |= p[k] == "t";
+        braced |= p[k] == "b";
+      }
+      const int lists = atoi(p[1].c_str());
+      size_t i = at;
+      for (int k = 0; k < lists; ++k) {
+        size_t q = i;
+        /* `{Arg{1}}`: past the element's written type. */
+        while (k > 0 && q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        while (k > 0 && q > 0 && (ident_char(buf.text[q - 1]) || buf.text[q - 1] == ':')) --q;
+        i = open_before(q);
+      }
+      const bool named = explicit_cast || !temporary;
+      if (lists == 0 && (named || braced)) i = open_before(i);
+      if (named && (buf.text[i] == '{' || buf.text[i] == '(')) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        const size_t name_end = q;
+        int angle = 0;
+        while (q > 0) {
+          const char ch = buf.text[q - 1];
+          if (ch == '>') ++angle;
+          else if (ch == '<' && angle > 0) --angle;
+          else if (!ident_char(ch) && ch != ':' && angle == 0) break;
+          --q;
+        }
+        if (q < name_end && buf.text.compare(q, name_end - q, "return") != 0) i = q;
+      }
+      if (i != at) move_to(buf, i, d);
+      return true;
+    }
     if (buf.text.compare(at, 4, "new ") == 0) {
       size_t i = at + 4;
       while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
@@ -227,9 +269,8 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       return true;
     }
     /* `T(x)` in a braced list is reported at T, not at its `(`. */
-    const bool at_literal = buf.text[at] == '"' && at > 0 && (buf.text[at - 1] == '(' || buf.text[at - 1] == '{');
-    if (at_literal || buf.text[at] == '(' || buf.text[at] == '{') {
-      size_t i = at_literal ? at - 1 : at;
+    if (buf.text[at] == '(' || buf.text[at] == '{') {
+      size_t i = at;
       const size_t open = i;
       int angle = 0;
       while (i > 0) {
@@ -249,7 +290,6 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
           while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
           element = q > 0 && buf.text[q - 1] == '=';
         }
-        /* A literal's report is its own unless it is a list element's first argument. */
         if (element) move_to(buf, i, d);
       }
       return true;
