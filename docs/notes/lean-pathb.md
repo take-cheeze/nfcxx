@@ -1165,9 +1165,10 @@ written again in C, so the text, the escapes of `Char` and `String`, and the pla
   first time and does not return them, and what `compileKeepInst` had returned was not remembered. It is put in
   the lambda cache now, and lambdas of the `_redArg` form are taken from it too.
 
-What is not covered: `repr` of a `Float` (refused at export, `UInt64.toFloat`); `Id.instMonad` handed to a generic
-callee still has no value (no program here does it; it would stop at run time with the same projection message,
-not at export); and a `Format` with tags or `fill` groups is lowered like the rest but no fixture prints one.
+What was not covered then: `repr` of a `Float` (refused at export, `UInt64.toFloat`) and `Id.instMonad` handed to a
+generic callee (no value; the program stopped at run time with the same projection message, not at export). Both
+are done in the section "Monad dictionaries a callee reads; `Float` as text" below. A `Format` with tags or `fill`
+groups is lowered like the rest but no fixture prints one.
 
 Fixtures: `tests/lean-pathb/diff/Show.lean` prints `repr` of Nat (also a bignum), Int (negative too), Bool, Unit,
 Char and String with escapes and non-ASCII, Option, pairs and triples, lists (short, nested, and long enough to be
@@ -1181,3 +1182,62 @@ instance of the program, applied and folded, and `==`/`!=` on positions) and `ru
 Instructions (callgrind, same drivers and answers as above), before and after: autograd 1,160,173,358 and
 1,160,173,412; vision 11,504,595,746 and 11,504,598,513; arithmetic 7,451,351,874 and 7,451,349,852 (varied),
 4,681,873,539 and 4,681,871,512 (repeated).
+
+## Monad dictionaries a callee reads; `Float` as text (2026-12-29)
+
+**`Id`.** `Id.instMonad` handed to a function that is generic in its monad (`@[nospecialize]`, or one the compiler
+does not specialize) is a value now: `__dict.Id.instMonad`, eight functions of the dump in the shape of the
+`StateT` ones (over `Id`, `bind x f` is `f x`, `pure x` is `x`, `f <$> x` is `f x`; the thunk of `<*>`, `<*` and
+`*>` is run even where its value is dropped). It is built where it is needed and nowhere else: at a projection of
+the instance in the function that binds it (`pure` taken out and captured by a lambda; this was refused as "use of
+an erased or skipped value"), as an argument of a callee that reads the parameter, and as an argument of a closure.
+A function that only knows `Id` emits what it did. The ten new functions (these and two `Float` wrappers) are the
+last of the dump, so no index of an existing function moves.
+
+**Does the callee read it?** `paramRead` answers for a function of the unit and a parameter: it does when it
+projects a field out of it, applies it, returns it, or hands it to a closure or a join point; it does not when it
+ignores it, tracks it by its type, or only hands it on to a function that does not read it (a recursive call hands
+it to itself). An argument of a constant the exporter lowers itself is not a read: there the parameter is an
+ordinary variable, and the exporter refuses what it cannot do with it.
+
+**`Except` and `Option`: refused at export.** Their dictionaries (`Monad`, `Applicative`, `Functor`, `bind`,
+`pure`, `map`, `MonadExcept`, `throw`) have no value and no function of the dump builds one. Passed to a callee
+that reads the parameter, the export stops with `refused: the Monad dictionary of Except/Option is passed to F,
+which reads it (parameter i)`, where it used to write a program that stopped with "projection of a non-constructor".
+The same for one handed to the closure an over-applied call returns. Building them like the `Id` one is the next
+step (their `bind` and `pure` exist as wrappers); it was left because no program here needs it.
+
+**`Float` as text.** `Float.toString` wrote `%g`; Lean's runtime writes `std::to_string`, which is `%f` (six digits
+after the point, every digit before it: 309 for the largest double), and `NaN`, `inf`, `-inf` whatever the sign and
+payload of a NaN. The runtime does the same now, with the C library's `%f` (exact in glibc, which is what was compared, and in musl;
+other C libraries were not run). `repr` of a `Float` is Lean's own instance (`if x < 0 then (text in parentheses when an argument) else text`)
+and needed three small things: `UInt64.toFloat` of a literal (the `0` it compares with: the Nat word; a `UInt64`
+that is not a literal is still refused, the route has no `UInt64` arithmetic), and `Float.toString` and `Float.neg`
+as values (`instToStringFloat` and `instNegFloat` are them). Compared with `lean --run` over 18,672 values
+(five texts each; the fixture keeps about 4,700 of them per argument): every power of two from 2^-1100 to 2^1100 (subnormals, zero, overflow), the same for 3 and
+12345678901, both zeros, both infinities, NaN and its negation, scrambled 53-bit numbers at scrambled exponents,
+decimal fractions, and `j / 128` and odd `j / 2000000` (halfway between two texts as often as not): the same bytes.
+Lean prints `some -0.000000` and `some (-inf)` (its test is `x < 0`), and so does the route. Not compared: literals
+with many digits (`Float.ofScientific` is `m * 10^e` or `m / 10^e` in the runtime, Lean scales by powers of 5 and 2
+with a 64-bit mantissa, so a last bit can differ; six printed digits rarely show it) and a `Nat` above 2^64
+converted to a `Float` (Lean truncates to 64 bits and then rounds, the runtime rounds once).
+
+**An IO action is never `(unboxed)`.** Found by the `Float` fixture, older than it: an IO action that is only calls
+and Nat arithmetic (`pows m (k + 1) = do show ..; pows m k`, whose lifted lambda is `call pows; return`) was
+marked `(unboxed)`. The raw twin of such a function runs the call, sees a result that is not a small Nat (an
+`EStateM.Result` never is one), and starts the function again on the boxed path: correct for a pure callee, but
+here every line was written twice at each level, 2^k times at depth k, and a loop of 1100 steps did not end. A
+function whose type ends in `EStateM.Result` is not marked now, and `Proved.reifyDecl` leaves such a function out
+of the proved fragment (it marks as the exporter does, and the texts are compared). In the dumps of `lean/Main.lean`
+and `lean/AutogradMain.lean` one function changes (`EStateM.instMonad._elam_2._redArg._lam_0` loses the mark);
+nothing else differs but the ten functions at the end.
+
+Fixtures: `tests/lean-pathb/diff/Show.lean` (the `Float` texts through IO actions that call themselves, a structure
+with `Float` fields and `deriving Repr`, and `genLoop`/`genStep` run in `Id` by two callers, one of which takes
+`pure` out of the dictionary) and `tests/lean-pathb/diff/Refused.lean`, whose entries `run.sh` expects to be refused
+with the reason above while Lean runs them.
+
+Instructions (callgrind), before and after: `nfcxx_ir check` on the largest golden 1,992,582,898 and 1,992,576,349;
+`onnx_autograd` on `onnx_conv3d` 3,673,883 and 3,672,845. `Show.lean` with argument 998 is 5.06 billion (0.75 s),
+most of it Lean's pretty printer measuring lines of 300 digits (`spaceUptoLine` by `String.get`/`next`), then the C
+library's `%f` and big-number division for those digits.

@@ -2932,9 +2932,16 @@ void leanrt_float_ofscientific(LO *dst, LO *argv) {
 void leanrt_float_beq(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) == flt_of_lo(argv[1])); }
 void leanrt_float_lt(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) < flt_of_lo(argv[1])); }
 void leanrt_float_le(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) <= flt_of_lo(argv[1])); }
+/* Float.toString, as Lean's runtime writes it (lean_float_to_string): "NaN" whatever the sign and payload, "inf" or
+ * "-inf", and otherwise std::to_string, which is "%f": six digits after the point and every digit before it, so the
+ * largest double takes 309 digits, a sign and ".000000". */
 void leanrt_float_tostring(LO *dst, LO *argv) {
-  char buf[64];
-  int n = snprintf(buf, sizeof buf, "%g", flt_of_lo(argv[0]));
+  char buf[352];
+  double v = flt_of_lo(argv[0]);
+  int n;
+  if (v != v) n = snprintf(buf, sizeof buf, "NaN");
+  else if (v - v != 0) n = snprintf(buf, sizeof buf, v > 0 ? "inf" : "-inf");
+  else n = snprintf(buf, sizeof buf, "%f", v);
   *dst = new_str(buf, n < 0 ? 0 : (n >= (int)sizeof buf ? (int)sizeof buf - 1 : n), "", 0);
 }
 
