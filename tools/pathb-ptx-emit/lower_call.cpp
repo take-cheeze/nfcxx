@@ -289,7 +289,11 @@ void FnCtx::asm_stmt(const Node &s) {
   }
   std::string text;
   for (size_t i = 0; i < tmpl.size();) {
-    if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] >= '0' && tmpl[i + 1] <= '9') {
+    // in an asm with operands, %% is a literal % (a special register: "mov.u32 %0, %%smid;")
+    if (s.items.size() > 2 && tmpl.compare(i, 2, "%%") == 0) {
+      text += '%';
+      i += 2;
+    } else if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] >= '0' && tmpl[i + 1] <= '9') {
       size_t j = i + 1;
       size_t n = 0;
       while (j < tmpl.size() && tmpl[j] >= '0' && tmpl[j] <= '9') {

@@ -64,6 +64,10 @@ __global__ void kern(const unsigned long long *in, long long *out, double *scale
   const uint16_t *e = &EMPTY16;
   const int8_t *m = &MINUS8;
   o[9] = (long long)e[phase - 1] * 100 + m[phase - 1];
+  // a special register in an asm with operands (%% is a literal %): an SM id is a small number
+  unsigned smid;
+  asm("mov.u32 %0, %%smid;" : "=r"(smid));
+  if (smid >= 1024) o[9] = -1;
   scaled[i] = ldexp(1.5, (i - 32) * 40);
   ticks[i] = (unsigned long long)clock64();
 }
