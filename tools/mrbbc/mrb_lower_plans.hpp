@@ -2972,10 +2972,12 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   auto stays_small = [&](std::size_t i, int A, int B) {
     return ver != nullptr && A == kTySmall && B == kTySmall && ver->exits.count(i) != 0;
   };
+  // (with no ensure, no pc is in a range: ranges gives nothing for every pc)
+  const bool has_ensure = std::any_of(irep.catches.begin(), irep.catches.end(), [](const mrb::Catch &h) { return h.type != 0; });
   auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
     const std::size_t j = index.find(to_pc);
     if (j == PcIndex::npos) return;
-    const bool force = forced[j] || ranges(from_pc) != ranges(to_pc);
+    const bool force = forced[j] || (has_ensure && ranges(from_pc) != ranges(to_pc));
     if (arrs) {
       // (what the join below does not see: a kind of f the target drops, or never had)
       for (const auto &e : f) {
@@ -2992,17 +2994,41 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       work.push_back(j);
       return;
     }
-    Facts joined = force ? entry0 : Facts();
-    if (!force) {
-      joined.reserve(in_facts[j].size());
-      for (const auto &e : in_facts[j]) {
-        // (a site's kind in a register nothing reads again is dropped, not joined: the join would lose the site)
-        if (arrs && !arrs_live(j, e.first) && (arrs_class(e.second) >= 0 || arrs_class(kind_of(f, e.first)) >= 0)) continue;
-        const int k = join(e.second, kind_of(f, e.first));
-        if (k != kTyNone) joined[e.first] = k;
+    if (force) {
+      if (entry0 != in_facts[j]) {
+        in_facts[j] = entry0;
+        work.push_back(j);
       }
+      return;
     }
-    if (joined != in_facts[j]) {
+    // The join with what the target has, register by register in the target's order (the same joins as ever, in the same
+    // order: one of two sites' kinds changes the sites). Both are in register order, so f is read along with the target,
+    // and nothing is copied while the join leaves the target's facts as they are, as most arrivals after the first do:
+    // joined is made from the first register whose fact changes or goes.
+    const Facts &cur = in_facts[j];
+    Facts joined;
+    bool differs = false;
+    auto fi = f.begin();
+    for (auto ci = cur.begin(); ci != cur.end(); ++ci) {
+      const auto &e = *ci;
+      while (fi != f.end() && fi->first < e.first) ++fi;
+      const int fk = fi != f.end() && fi->first == e.first ? fi->second : static_cast<int>(kTyNone);  // (kind_of(f, e.first))
+      bool keep = false;
+      int k = kTyNone;
+      // (a site's kind in a register nothing reads again is dropped, not joined: the join would lose the site)
+      if (!(arrs && !arrs_live(j, e.first) && (arrs_class(e.second) >= 0 || arrs_class(fk) >= 0))) {
+        k = join(e.second, fk);
+        keep = k != kTyNone;
+      }
+      if (!differs) {
+        if (keep && k == e.second) continue;
+        differs = true;
+        joined.reserve(cur.size());
+        joined.insert(cur.begin(), ci);
+      }
+      if (keep) joined[e.first] = k;
+    }
+    if (differs) {
       in_facts[j] = std::move(joined);
       work.push_back(j);
     }
