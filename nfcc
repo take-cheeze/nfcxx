@@ -1,7 +1,9 @@
-#!/usr/bin/env ruby
+#!/usr/bin/env -S ruby --disable-gems
 # nfcc: the C driver, the Ruby driver (scripts/nfcc.rb). This file only starts it, so callers that run ./nfcc keep working.
 # The driver runs in this process, as if Ruby had been started on it ($0 is its path), rather than in a second Ruby started
 # here (a Ruby start with RubyGems, about 40 ms). A RUBY other than this Ruby still runs it.
+# This Ruby starts without RubyGems too (the first line): the driver uses the standard library only, and loading RubyGems
+# was about 30 ms of every compile. Its children have had --disable=gems from RUBYOPT (scripts/nfcxx.rb).
 require "rbconfig"
 # --target=csky (bare-metal CK803, docs/notes/pathb-csky.md) has a driver of its own
 rv32 = ARGV.any? { |a| a.match?(/\A--target=rv32[ifd]?\z/) }   # and bare-metal 32-bit RISC-V (docs/notes/pathb-cg.md)

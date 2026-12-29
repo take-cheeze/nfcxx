@@ -134,7 +134,7 @@ class NfccEffects
   def run(argv, environment)
     $stdout.flush
     $stderr.flush
-    argv = gcc_lto(argv)
+    argv = compiled_stage(gcc_lto(argv))
     ok = environment ? system(environment, *argv) : system(*argv)
     return 0 if ok
 
@@ -181,6 +181,19 @@ class NfccEffects
 
   def lto_slim_off
     ENV["NFCXX_LTO_SLIM"] = "0"
+  end
+
+  # scripts/pathb-cc.rb as its compiled helper (scripts/nfcxx-mrbbc.rb), when one is built and fresh: the same compile without
+  # a second Ruby start (about 65 ms a file). Otherwise the script, as given.
+  PATHB_CC_SCRIPT = File.join(ROOT, "scripts", "pathb-cc.rb")
+  def compiled_stage(argv)
+    return argv unless argv[0] == PATHB_CC_SCRIPT
+    require_relative "nfcxx-mrbbc"
+    exe = NfcxxMrbbc.exe("pathb-cc")
+    exe ? [exe, *argv.drop(1)] : argv
+  rescue NfcxxMrbbc::Unavailable => e
+    raise unless ENV["NFCXX_PATHB_CC_BACKEND"].to_s == "auto" || ENV["NFCXX_PATHB_CC_BACKEND"].to_s.empty?
+    argv
   end
 
   # -flto on the gcc backend (docs/notes/pathb-lto.md, "The gcc backend"): the C is gcc's to compile, so the option is gcc's
