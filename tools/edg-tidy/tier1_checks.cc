@@ -1290,6 +1290,18 @@ static size_t list_elements(const std::vector<Tok> &toks, size_t i) {
   return elements;
 }
 
+/* Whether the last declaration of `name` before `at` is associative. */
+static bool nearest_is_assoc(const std::unordered_map<std::string, std::vector<std::pair<size_t, bool>>> &decls,
+                             const std::string &name, size_t at) {
+  const auto it = decls.find(name);
+  if (it == decls.end()) return false;
+  bool assoc = it->second.front().second; /* a member declared below its use */
+  for (const auto &d : it->second) {
+    if (d.first < at) assoc = d.second;
+  }
+  return assoc;
+}
+
 static size_t statement_start(const std::vector<Tok> &toks, size_t i) {
   while (i > 0 && toks[i - 1].kind != EDG_TOK_SEMI && toks[i - 1].kind != EDG_TOK_LBRACE &&
          toks[i - 1].kind != EDG_TOK_RBRACE) {
@@ -2375,7 +2387,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_imp_bool = is_cpp && filter.is_enabled("readability-implicit-bool-conversion");
   bool do_red_br = by_token(filter, "bugprone-redundant-branch-condition");
   bool do_sig_hdl = (!is_cpp || !edg_tidy_semantic_run) && filter.is_enabled("bugprone-signal-handler");
-  bool do_sw_def = filter.is_enabled("bugprone-switch-missing-default-case") || filter.is_enabled("bugprone-sizeof-expression");
+  bool do_sw_def = filter.is_enabled("bugprone-switch-missing-default-case");
   bool do_self_asgn = is_cpp && filter.is_enabled("bugprone-unhandled-self-assignment");
   bool do_do_while = filter.is_enabled("cppcoreguidelines-avoid-do-while");
   bool do_no_asm = filter.is_enabled("hicpp-no-assembler");
@@ -2388,12 +2400,16 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool is_header = is_header_path(buf.path);
 
   /* Collect associative container variable names for performance-inefficient-algorithm */
-  std::unordered_set<std::string> assoc_vars;
+  /* Each declaration of a container: where, and whether it is associative. */
+  std::unordered_map<std::string, std::vector<std::pair<size_t, bool>>> assoc_vars;
   if (do_ineff_algo) {
     for (size_t i = 0; i + 3 < n; ++i) {
       if (toks[i].is_id("set") || toks[i].is_id("multiset") || toks[i].is_id("map") ||
           toks[i].is_id("multimap") || toks[i].is_id("unordered_set") ||
-          toks[i].is_id("unordered_map")) {
+          toks[i].is_id("unordered_map") || toks[i].is_id("vector") || toks[i].is_id("deque") ||
+          toks[i].is_id("list") || toks[i].is_id("array")) {
+        const bool assoc = !(toks[i].is_id("vector") || toks[i].is_id("deque") || toks[i].is_id("list") ||
+                             toks[i].is_id("array"));
         size_t j = i + 1;
         if (j < n && toks[j].kind == EDG_TOK_LT) {
           int depth = 0;
@@ -2401,6 +2417,8 @@ void check_wave4_rules(const SourceBuffer &buf,
             if (toks[j].kind == EDG_TOK_LT) ++depth;
             else if (toks[j].kind == EDG_TOK_GT) {
               if (--depth <= 0) { ++j; break; }
+            } else if (toks[j].kind == EDG_TOK_GT_GT) {
+              if ((depth -= 2) <= 0) { ++j; break; }
             }
             ++j;
           }
@@ -2409,7 +2427,7 @@ void check_wave4_rules(const SourceBuffer &buf,
             ++j;
           }
           if (j < n && toks[j].kind == EDG_TOK_IDENTIFIER) {
-            assoc_vars.insert(toks[j].text);
+            assoc_vars[toks[j].text].push_back({j, assoc});
           }
         }
       }
@@ -2510,7 +2528,7 @@ void check_wave4_rules(const SourceBuffer &buf,
         toks[i + 2].kind == EDG_TOK_IDENTIFIER &&
         (toks[i + 3].kind == EDG_TOK_DOT || toks[i + 3].kind == EDG_TOK_ARROW) &&
         toks[i + 4].is_id("begin") &&
-        assoc_vars.count(toks[i + 2].text)) {
+        nearest_is_assoc(assoc_vars, toks[i + 2].text, i)) {
       out.push_back({buf.path, toks[qualified_start(toks, i)].line, toks[qualified_start(toks, i)].col, "performance-inefficient-algorithm",
                      "this STL algorithm call should be replaced with a container method",
                      {}, false});
