@@ -411,6 +411,7 @@ static bool tidy_reports_in_instance(const char *check) {
   static const char *const checks[] = {
       "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
       "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length",
+      "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
       "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function"};
   for (const char *c : checks) {
     if (strcmp(c, check) == 0) return true;
@@ -1176,10 +1177,52 @@ static void tidy_ctor_hooks(a_dynamic_init_ptr d);
 static const a_source_position *g_element_pos = NULL;
 
 /* The run-time parts of a braced initializer. */
+static void tidy_report(a_source_position *pos, const char *check, const char *msg, const char *entity = NULL);
+/* The array size every arm of a (nested) conditional's literals has, else 0. */
+static a_targ_size_t tidy_literal_size(an_expr_node_ptr e) {
+  e = tidy_as_written(e);
+  if (e == NULL || e->kind != enk_operation) return 0;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (e->variant.operation.kind == eok_array_to_pointer) {
+    return o != NULL && o->kind == enk_constant ? skip_typerefs(o->type)->size : 0;
+  }
+  if (e->variant.operation.kind != eok_question || o == NULL || o->next == NULL || o->next->next == NULL) return 0;
+  const a_targ_size_t a = tidy_literal_size(o->next);
+  return a == tidy_literal_size(o->next->next) ? a : 0;
+}
+
+/* An array that turns into a pointer, other than to be subscripted or cast. */
+static void tidy_report_decay(an_expr_node_ptr o) {
+  an_expr_node_ptr w = tidy_as_written(o);
+  /* Arms of one type stay arrays, so clang decays a whole conditional where
+     EDG decays each literal; it excuses one of two plain literals. */
+  if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_question &&
+      tidy_literal_size(w) != 0) {
+    an_expr_node_ptr arm = w->variant.operation.operands->next;
+    for (; arm != NULL; arm = arm->next) {
+      an_expr_node_ptr a = tidy_as_written(arm);
+      if (a != NULL && a->kind == enk_operation && a->variant.operation.kind == eok_question) {
+        tidy_report(&w->expr_range.start, "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
+                    "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
+        break;
+      }
+    }
+  }
+  if (w != NULL && w->kind == enk_operation && w->variant.operation.kind == eok_array_to_pointer &&
+      w->variant.operation.operands != NULL && w->variant.operation.operands->kind != enk_constant) {
+    an_expr_node_ptr a = w->variant.operation.operands;
+    /* A member named without `this->` has no range of its own. */
+    tidy_report(a->expr_range.start.seq != 0 ? &a->expr_range.start : &a->position,
+                "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
+                "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
+  }
+}
+
 static void tidy_check_constant(a_constant_ptr c) {
   if (c == NULL) return;
   /* A folded constexpr call keeps what was written as its backing expression. */
   if (c->expr != NULL && c->expr->kind != enk_constant && c->expr->kind != enk_temp_init) {
+    tidy_report_decay(c->expr);
     tidy_check_expr(c->expr, FALSE);
   }
   if (c->kind == ck_dynamic_init) {
@@ -1197,6 +1240,7 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
   switch (d->kind) {
     case dik_expression:
     case dik_class_result_via_ctor:
+      tidy_report_decay(d->variant.expression);
       tidy_check_expr(d->variant.expression, FALSE);
       break;
     case dik_constructor: {
@@ -1241,6 +1285,7 @@ static void tidy_check_dynamic_init(a_dynamic_init_ptr d) {
             }
           }
         }
+        tidy_report_decay(a);
         tidy_check_expr(a, FALSE);
       }
       break;
@@ -1294,7 +1339,7 @@ static a_source_position *tidy_in_argument(a_source_position *pos, a_source_posi
 }
 
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
-                        const char *entity = NULL) {
+                        const char *entity) {
   if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
   a_line_number line = 0;
   /* clang-tidy does not report implicit-bool-conversion in a macro at all;
@@ -2586,16 +2631,13 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       }
     }
 
+    /* A written cast of the array is what the message asks for. */
+    const a_boolean cast = (op == eok_cast || op == eok_ref_cast || op == eok_lvalue_cast) && ops != NULL &&
+                           expr->expr_range.start.seq != 0 &&
+                           (expr->expr_range.start.seq != ops->expr_range.start.seq ||
+                            expr->expr_range.start.column != ops->expr_range.start.column);
     for (an_expr_node_ptr o = ops; o != NULL; o = o->next) {
-      an_expr_node_ptr w = tidy_as_written(o);
-      if (op != eok_subscript && w != NULL && w->kind == enk_operation &&
-          w->variant.operation.kind == eok_array_to_pointer &&
-          w->variant.operation.operands != NULL &&
-          w->variant.operation.operands->kind != enk_constant) {
-        tidy_report(&w->variant.operation.operands->expr_range.start,
-                    "cppcoreguidelines-pro-bounds-array-to-pointer-decay",
-                    "do not implicitly decay an array into a pointer; consider using gsl::array_view or an explicit cast instead");
-      }
+      if (op != eok_subscript && !cast) tidy_report_decay(o);
       tidy_check_expr(o, FALSE);
     }
   }
@@ -2865,6 +2907,7 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
             }
           }
         }
+        tidy_report_decay(s->expr);
         if (s->expr) tidy_check_expr(s->expr, FALSE);
         if (s->variant.return_dynamic_init) tidy_check_dynamic_init(s->variant.return_dynamic_init);
         break;
