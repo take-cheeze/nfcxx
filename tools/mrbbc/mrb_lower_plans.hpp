@@ -7407,9 +7407,8 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
   const unsigned N = irep.nregs;
   f.N = N;
   if (n == 0 || N == 0) return f;
-  std::map<std::size_t, std::size_t> at;
-  for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
-  at[irep.iseq.size()] = n;
+  const PcIndex index(insns);  // (the end of the code, irep.iseq.size(), is index n: edge)
+  std::vector<RegUse> uses(n);  // reg_use of each instruction, made once (the loops below ask it on every round)
   f.succ.assign(n, {});
   f.bit.assign(n, -1);
   f.call.assign(n, EscCall{});
@@ -7426,9 +7425,9 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
     if (f.bit[i] >= 0 && opsend_name(in.op) != nullptr) opbits |= std::uint64_t{1} << f.bit[i];  // (an operator's: opsend_*)
     auto edge = [&](std::size_t pc) {
-      const auto it = at.find(pc);
-      if (it == at.end()) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
-      f.succ[i].push_back(it->second);
+      const std::size_t to = pc == irep.iseq.size() ? n : index.find(pc);
+      if (to == PcIndex::npos) throw std::runtime_error("malformed: an edge to pc " + std::to_string(pc) + ", not an instruction");
+      f.succ[i].push_back(to);
     };
     const std::size_t next = i + 1 < n ? insns[i + 1].pc : irep.iseq.size();
     switch (in.op) {
@@ -7447,7 +7446,8 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
         break;
       default: edge(next); break;
     }
-    for (std::uint32_t r : reg_use(in).use) {
+    uses[i] = reg_use(in);
+    for (std::uint32_t r : uses[i].use) {
       if (r >= N) return f;
     }
   }
@@ -7456,11 +7456,12 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
   for (unsigned r = 0; r < N && r < 16; ++r) {
     if ((params >> r) & 1) f.in[0][r] = std::uint64_t{1} << r;
   }
+  std::vector<std::uint64_t> s(N);  // (one array for every instruction: the copy reuses its room)
   for (bool changed = true; changed;) {
     changed = false;
     for (std::size_t i = 0; i < n; ++i) {
       const mrb::Insn &in = insns[i];
-      std::vector<std::uint64_t> s = f.in[i];
+      s.assign(f.in[i].begin(), f.in[i].end());
       const std::vector<std::uint32_t> &x = in.args;
       if (in.op == mrb::OP_MOVE) {
         if (x[0] < N && x[1] < N) s[x[0]] = f.in[i][x[1]];
@@ -7473,7 +7474,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
       } else if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
         s[x[0]] = 0;
       } else {
-        for (unsigned r : reg_use(in).def) {
+        for (unsigned r : uses[i].def) {
           if (r < N) s[r] = 0;
         }
       }
@@ -7489,22 +7490,35 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     }
   }
   // liveness, backward (reg_use's reads; a call reads its block register too, to be safe)
-  f.live.assign(n + 1, std::vector<bool>(N, false));
+  // (computed in one array of bytes, a row an instruction, and stored as f.live afterwards)
+  std::vector<unsigned char> live((n + 1) * N, 0), ls(N);
   for (bool changed = true; changed;) {
     changed = false;
     for (std::size_t i = n; i-- > 0;) {
-      std::vector<bool> s = f.live_out(i);
-      const RegUse u = reg_use(insns[i]);
-      for (unsigned r : u.def) {
-        if (r < N) s[r] = false;
+      std::fill(ls.begin(), ls.end(), 0);  // (live_out(i))
+      for (std::size_t j : f.succ[i]) {
+        const unsigned char *const row = &live[j * N];
+        for (unsigned r = 0; r < N; ++r) ls[r] |= row[r];
       }
-      for (unsigned r : u.use) s[r] = true;
+      const RegUse &u = uses[i];
+      for (unsigned r : u.def) {
+        if (r < N) ls[r] = 0;
+      }
+      for (unsigned r : u.use) ls[r] = 1;
+      unsigned char *const mine = &live[i * N];
       for (unsigned r = 0; r < N; ++r) {
-        if (s[r] && !f.live[i][r]) {
-          f.live[i][r] = true;
+        if (ls[r] != 0 && mine[r] == 0) {
+          mine[r] = 1;
           changed = true;
         }
       }
+    }
+  }
+  f.live.assign(n + 1, std::vector<bool>(N, false));
+  for (std::size_t i = 0; i < n; ++i) {
+    const unsigned char *const row = &live[i * N];
+    for (unsigned r = 0; r < N; ++r) {
+      if (row[r] != 0) f.live[i][r] = true;
     }
   }
   // what the uses let out, and what the returns give
