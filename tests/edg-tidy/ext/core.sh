@@ -1074,7 +1074,7 @@ X
   assert_eq "static calls through a reference or an implicit member" "$out" "4:3 5:3 6:3 "
 }
 
-# A typedef name hides a union from the rule; a container's element typedef does not.
+# A typedef name hides a union from the rule; an anonymous member is none.
 {
   cat >"$TMP/unions.cpp" <<'X'
 #include <vector>
@@ -1088,11 +1088,12 @@ int a(W &w, V &v, Vt &x, Ct &c, std::vector<C> &cs, std::vector<V> &vs) {
   r += v.i;
   r += x.i;
   r += c.n;
+  r += cs[0].n;
   r += vs[0].i;
   return r;
 }
 X
   out=$("$BIN" --semantic --checks='-*,cppcoreguidelines-pro-type-union-access' "$TMP/unions.cpp" -- -std=c++17 2>&1 |
     grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
-  assert_eq "union access through typedefs" "$out" "9:10 11:10 "
+  assert_eq "union access through typedefs" "$out" "9:10 11:10 12:14 "
 }

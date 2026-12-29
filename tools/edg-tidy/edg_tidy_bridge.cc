@@ -1367,12 +1367,11 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       cls = skip_typerefs(parent_class_of(cls));
     }
     /* Nor through a typedef's name, which clang's matcher stops at. The object
-       of an anonymous union's member has none, and clang looks through the
-       member typedefs of templates, such as a container's `reference`. */
+       of an anonymous union's member has none. */
     const a_boolean direct = cls == skip_typerefs(parent_class_of(ops->next->variant.field.ptr));
     for (a_type_ptr t = ops->type; direct && through_union && t != NULL && t->kind == tk_typeref;
          t = t->variant.typeref.type) {
-      if (t->source_corresp.name != NULL && !t->source_corresp.is_class_member) through_union = FALSE;
+      if (t->source_corresp.name != NULL) through_union = FALSE;
     }
     if (through_union) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
