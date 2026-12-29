@@ -562,7 +562,7 @@ fi
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
 if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints "$work/attr.rite" > "$work/attr_plain.ir" &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
   if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
     ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
@@ -764,7 +764,7 @@ printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def co
   'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-ivar-slot-hints --no-rt-direct --no-enter-inline --shared-dispatch \
     --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
   awk -v value="$VALUE" '
        /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }

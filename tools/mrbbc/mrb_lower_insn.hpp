@@ -1742,7 +1742,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_UNDEF: {
         // (a block of no method, as ALIAS's: self's method when self is a class at run time)
         const bool loose_block = kind == Kind::Block && sh.class_blocks.count(&irep) == 0 && sh.block_method.count(&irep) == 0;
-        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0) && !loose_block)
+        if (kind != Kind::Main && kind != Kind::Class && kind != Kind::Block)
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
         const int singleton = sh.sclass_bodies.count(&irep) != 0 || (loose_block && sh.instance_blocks.count(&irep) != 0) ? 1 : 0;
@@ -2531,6 +2531,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(breg) + ")");
+          if (sd) c.line("))");
+          break;
+        }
+        // proc with no block (Ruby 3+: dispatches if self defines proc, else raises ArgumentError).
+        if (name == "proc" && in.op != mrb::OP_SSENDB && n == 0 && k == 0) {
+          const bool sd = self_dispatch_open(nil_block(c, "prcnil" + std::to_string(in.pc)), false);
+          c.line("(eval (call void &\"mrbbc_raise\" @\"" + symbol_data(sh, "ArgumentError") + "\" @\"" +
+                 symbol_data(sh, "tried to create Proc object without a block") + "\"))");
+          emit_unwind_check(c);
           if (sd) c.line("))");
           break;
         }

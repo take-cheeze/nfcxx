@@ -206,7 +206,7 @@ def apply_system_paths(state, env)
     rocm = "/opt/rocm" if rocm.empty?
     sys = "ROOT/lib/hip:#{rocm}/include" + (sys.empty? ? "" : ":#{sys}")
   end
-  sys = "ROOT/lib/vulkan" + (sys.empty? ? "" : ":#{sys}") if target == "vulkan"
+  sys = "ROOT/lib/vulkan" + (sys.empty? ? "" : ":#{sys}") if %w[vulkan cpu hexagon].include?(target)
   state.system_paths = sys
 end
 
