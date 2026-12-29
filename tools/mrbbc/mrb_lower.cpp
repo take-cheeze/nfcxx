@@ -2803,6 +2803,11 @@ Unboxed unboxed_pair(Ctx &c) {
 // (the address is the data name itself, an operand of the load or store: a register made of it QBE would compute once at
 // the function's entry and keep in a register throughout)
 std::string rt_sym(const char *name) { return std::string("@\"") + name + "\""; }
+// The alias owner a lookup left is dropped before a call that binds no method by a lookup: the store by name, or the
+// runtime's call (--no-rt-direct, the form of a runtime whose state is a thread's own).
+std::string alias_owner_clear_ir() {
+  return g_rt_direct ? "(store long @\"mrbbc_rt_alias_owner\" (const long 0))" : "(eval (call void &\"mrbbc_alias_owner_clear\"))";
+}
 std::string fret_ask_ir() {
   if (!g_rt_direct) return "(eval (call void &\"mrbbc_fret_ask\"))";
   const std::string rq = rt_sym("mrbbc_rt_fret_req"), gv = rt_sym("mrbbc_rt_fret_given");

@@ -6032,7 +6032,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (id >= 0) {
       const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0, true);
       const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
-      c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
+      c.line(alias_owner_clear_ir());
       const std::string target = "(const int " + num(id) + ")";
       esc_send_hook(c, target, name, reg, n);
       stk_send_hook(c, target, name, reg, n, ca.argv);
@@ -7815,7 +7815,7 @@ void emit_entry_points(Shared &sh, const LowerOptions &options) {
     out << "(function \"" << symbol << "\" (ret void)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"blk\" (ptr (struct \"MV\"))))\n"
-        << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n"
+        << "  " << alias_owner_clear_ir() << "\n"
         << "  " << method_call(sh, target, "%1", "%0 %1 %2 " + argc + " (const long 0)")
         << "\n  (return))\n";
     sh.functions += out.str();
