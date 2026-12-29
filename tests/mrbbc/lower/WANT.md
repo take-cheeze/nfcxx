@@ -170,3 +170,4 @@ string_bytesplice, word_store, word_store_redefined, word_store_own_splice, word
 bytesplice counts characters in its errors, and its pack refuses an Integer past 64 bits.
 word_load is CRuby's: mruby's unpack1 refuses an unsigned 64-bit Integer past 2^63 (RangeError).
 sort_large and sym_block_kept are CRuby's: mruby has no tally or each_cons in this build, and its sort is not stable.
+attr_link is CRuby's run (the pinned mruby has no `instance_method`).

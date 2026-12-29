@@ -205,6 +205,15 @@ struct LowerOptions {
   std::string static_const_list;  // --static-const-list=FILE
   std::string sym_map;            // --sym-map=FILE: write "<index>\t<name>" for every entry of mrbbc_symtab (for offline tools under --strip-symtab)
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
+  // UM_PLAIN (--no-um-plain turns it off): in a closed-world program that gives define_method a value as the body and calls
+  // instance_method, the runtime makes define_method of an UnboundMethod of a plain def an entry of the def's own number
+  // (mrbbc_um_plain), and every call runs whatever number its lookup gives
+  bool no_um_plain = false;
+  // --attr-link=FILE (ATTR_LINK): the classes whose self calls of the listed names are predicted to find the one method of that
+  // name a class_eval block defines (Rails' shared attribute methods), behind VERIFIED_DIRECT's lookup check. Lines:
+  // "reader NAME" / "writer NAME" (a name the def's body calls, which tells it from other defs of the name), "class NAME attr...".
+  std::string attr_link;
+  bool attr_link_count = false;  // --attr-link-count: each predicted call tells the runtime whether its lookup agreed (MRBBC_ATTR_LINK_STATS)
   bool no_const_final = false;     // --no-const-final: a closed-world program may reassign and remove constants (mrbbc_consts_final)
   bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the

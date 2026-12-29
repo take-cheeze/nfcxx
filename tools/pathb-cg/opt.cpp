@@ -3668,6 +3668,101 @@ static bool boundschecks(Fn &f) {
   return any;
 }
 
+// A long block of vector code whose values all come first (the loads of a row's many inputs, as the arguments of an inline
+// function do) keeps each of them on the stack until it is used. A value of one use in the same block is made just before
+// that use instead. Only loads and pure values go later, and a load not beyond anything that may write.
+static void late_values(Fn &f) {
+  std::vector<int32_t> uses(f.tmp.size(), 0);
+  auto use = [&](Ref r) { if (r > 0) uses[r]++; };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    for (const Phi &p : b.phi)
+      for (Ref r : p.arg) use(r);
+    for (const Ins &i : b.ins) {
+      if (i.op == Nop) continue;
+      use(i.a), use(i.b);
+      if (i.op == Select || i.op == Maskstore) use(i.aux);
+      if (i.op == Call) {
+        use(f.calls[i.aux].env);
+        for (const Arg &a : f.calls[i.aux].args) use(a.r);
+      }
+    }
+    use(b.jarg);
+  }
+  std::vector<int32_t> at(f.tmp.size(), -1);   // where in the block a value that waits is made
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    int n = (int)b.ins.size();
+    if (n < 64 || std::none_of(b.ins.begin(), b.ins.end(), [](const Ins &i) { return i.op == Vec && (i.cls == X || i.cls == Y); })) continue;
+    std::vector<uint8_t> later(n, 0);
+    for (int k = 0; k < n; k++) {
+      const Ins &i = b.ins[k];
+      if (i.to > 0 && uses[i.to] == 1 && (i.op == Load || (Opt::pure(i.op) && i.op != Alloc))) at[i.to] = k;
+    }
+    for (const Ins &i : b.ins) {   // (only those an instruction of the block uses: not a phi's, not the jump's)
+      if (i.op == Nop) continue;
+      auto wait = [&](Ref r) { if (r > 0 && at[r] >= 0) later[at[r]] = 1; };
+      wait(i.a), wait(i.b);
+      if (i.op == Select || i.op == Maskstore) wait(i.aux);
+    }
+    std::vector<Ins> out;
+    out.reserve(n);
+    std::vector<std::pair<int, bool>> todo;   // (an instruction, and whether what it uses is made)
+    std::vector<int> loads;                   // those that wait
+    auto emit = [&](int first) {
+      todo.push_back({first, false});
+      while (!todo.empty()) {
+        auto [k, ready] = todo.back();
+        todo.pop_back();
+        const Ins &i = b.ins[k];
+        if (ready) {
+          out.push_back(i);
+          continue;
+        }
+        todo.push_back({k, true});
+        auto need = [&](Ref r) {   // (pushed last first: a is made before b)
+          if (r > 0 && at[r] >= 0 && later[at[r]] == 1) later[at[r]] = 2, todo.push_back({at[r], false});
+        };
+        if (i.op == Nop) continue;
+        if (i.op == Select || i.op == Maskstore) need(i.aux);
+        need(i.b), need(i.a);
+        if (i.op == Call) {
+          need(f.calls[i.aux].env);
+          for (const Arg &a : f.calls[i.aux].args) need(a.r);
+        }
+      }
+    };
+    for (int k = 0; k < n; k++) {
+      const Ins &i = b.ins[k];
+      if (later[k]) {
+        if (i.op == Load && later[k] == 1) loads.push_back(k);
+        continue;
+      }
+      if (i.op != Nop && i.op != Load && i.op != Maskload && !Opt::pure(i.op)) {   // (may write)
+        auto need = [&](Ref r) {   // what it uses first, in its place; then the loads that still wait
+          if (r > 0 && at[r] >= 0 && later[at[r]] == 1) later[at[r]] = 2, emit(at[r]);
+        };
+        need(i.a), need(i.b);
+        if (i.op == Call) {
+          need(f.calls[i.aux].env);
+          for (const Arg &a : f.calls[i.aux].args) need(a.r);
+        }
+        if (i.op == Maskstore) need(i.aux);
+        for (int l : loads)
+          if (later[l] == 1) later[l] = 2, emit(l);
+        loads.clear();
+      }
+      emit(k);
+    }
+    for (int k = 0; k < n; k++)
+      if (later[k] == 1) later[k] = 2, emit(k);
+    for (const Ins &i : b.ins)
+      if (i.to > 0) at[i.to] = -1;
+    b.ins = std::move(out);
+  }
+  place(f);
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -3819,6 +3914,7 @@ void optimize(Module &m, Fn &f) {
     if (!hascall) f.leaf = true;
   }
   if (opt.mips) merge(f, opt.ptr());
+  if (opt.vec && opt.arch == X64 && !opt.ia32) late_values(f);
   frame(m, f);
   count_uses(f);
   unused(f);

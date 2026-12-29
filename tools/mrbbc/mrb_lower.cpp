@@ -656,6 +656,10 @@ struct Shared {
   // the other calls on such a singleton class (singleton_alias_site's kind, kSclRemove, kSclEval, kSclDefine), by their sites
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> singleton_calls;
   bool singleton_alias_dyn = false;
+  // UM_PLAIN: the program gives define_method a value as the body (dm_value_body) and calls instance_method (um_source), so the
+  // body may be an UnboundMethod of a def: the runtime gives the new name the def's number (mrbbc_um_plain), which makes any
+  // number a name's, as singleton_alias_dyn (set with it) says
+  bool dm_value_body = false, um_source = false, um_plain = false;
   // the with_index and each_with_index calls (with a block) that a blockless map, each, select, ... is fused into, by their
   // site: the kind of the blockless call (kWiMap, ...; see the fusion at its SEND0)
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> with_index_sites;
@@ -919,6 +923,16 @@ struct Shared {
 // finds outside its own is another module's (or a native method's), which the runtime's dispatch runs
 // (mrbbc_native_user_call). A closed program has both bases 0.
 bool g_module_mode = false;
+// UM_PLAIN and ATTR_LINK (Options::no_um_plain, attr_link)
+bool g_um_plain = true;
+struct AttrLink {
+  std::string reader, writer;                             // a name the shared def's body calls ("" for any body)
+  std::map<std::string, std::set<std::string>> classes;   // a class's full name -> its attributes
+};
+AttrLink g_attr_link;
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_attr_link_sites;  // the self calls ATTR_LINK predicted (counted)
+bool g_attr_link_count = false;  // --attr-link-count
+bool g_attr_link_pick = false;  // predicted_self_target's last answer was ATTR_LINK's
 bool g_const_census_on = false;  // --static-const-report
 bool g_static_const = false;     // --static-const (static_const_prepare)
 bool g_closed_consts = false;    // --closed-consts (closed_const_prepare)
@@ -997,6 +1011,27 @@ void set_module_options(const LowerOptions &options) {
     }
   }
   g_module_mode = options.module_mode;
+  g_um_plain = !options.no_um_plain && !options.module_mode;
+  g_attr_link = AttrLink{};
+  g_attr_link_sites.clear();
+  g_attr_link_count = options.attr_link_count;
+  if (!options.attr_link.empty() && g_um_plain) {
+    std::ifstream in(options.attr_link);
+    if (!in) throw std::runtime_error("cannot read " + options.attr_link);
+    for (std::string line; std::getline(in, line);) {
+      std::istringstream words(line);
+      std::string kind, name;
+      if (!(words >> kind >> name) || kind[0] == '#') continue;
+      if (kind == "reader") g_attr_link.reader = name;
+      else if (kind == "writer") g_attr_link.writer = name;
+      else if (kind == "class") {
+        std::set<std::string> &attrs = g_attr_link.classes[name];
+        for (std::string attr; words >> attr;) attrs.insert(attr);
+      } else {
+        throw std::runtime_error(options.attr_link + ": a line that is no reader, writer or class: " + line);
+      }
+    }
+  }
   g_source_positions = options.source_positions;
   g_coverage_map = options.coverage_map;
   g_cov_sites.clear();
@@ -7262,6 +7297,7 @@ void definition_hooks(Shared &sh) {
   if (sh.defined.count("inherited") != 0) text.insert(body, "  (eval (call void &\"mrbbc_inherit_hooks\"))\n");
   if (sh.defined.count("const_added") != 0) text.insert(body, "  (eval (call void &\"mrbbc_const_hooks\"))\n");
   if (sh.defined.count("__super__subclasses") != 0) text.insert(body, "  (eval (call void &\"mrbbc_alias_supers\"))\n");
+  if (sh.um_plain) text.insert(body, "  (eval (call void &\"mrbbc_um_plain\"))\n");
 }
 
 // The nearest instruction before the call insns[idx] that sets R[reg] (literal_name's search), or null.
@@ -8726,6 +8762,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   if (options.direct_static_sends) std::fprintf(stderr, "verified_direct: %zu self calls bound behind a lookup check\n", g_verified_sites.size());
+  if (!g_attr_link.classes.empty())
+    std::fprintf(stderr, "attr_link: %zu of them predicted from the attribute link%s\n", g_attr_link_sites.size(),
+                 sh.um_plain ? "" : " (UM_PLAIN is off: no define_method of a value with an instance_method in the program)");
   if (!g_coverage_map.empty()) {
     std::ofstream cov_out(g_coverage_map);
     if (!cov_out) throw std::runtime_error("cannot write " + g_coverage_map);

@@ -650,7 +650,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     recv_direct_prepare(c, sh, in, tyf[idx]);
     c.site_facts = &tyf[idx];
     c.send_maybe = kTyNone;
-    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !x.empty()) {
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && !x.empty()) {
       const auto &tym = *oc.maybe_facts;
       if (const auto mb = tym[idx].find(x[0]); mb != tym[idx].end()) c.send_maybe = mb->second;
       const auto &tys = *oc.site_regs;
@@ -3763,8 +3763,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(goto " + opnd_done + ")))");
         }
         if (enumerable_call(sh, name)) {
-          c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
-          emit_unwind_check(c);
+          const auto rf = tyf[idx].find(x[0]);
+          const bool core_recv = rf != tyf[idx].end() &&
+              (rf->second == kTyArr || rf->second == kTyHsh || rf->second == kTyStr || rf->second == kTyRng ||
+               ty_is_arrs(rf->second));
+          if (!core_recv) {
+            c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+            emit_unwind_check(c);
+          }
         }
         SendMode by_name = SendMode::kDirect;
         if (g_enumerable_mixin && (sh.enumerable || sh.structs) && sh.defined.count(name) == 0 && send_family(name, by_name) && n >= 1 &&

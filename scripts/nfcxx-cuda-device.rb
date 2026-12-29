@@ -1029,7 +1029,18 @@ class CudaDevicePlan
       tc = env("HEXAGON_TOOLCHAIN")
       [env("NFCXX_HEXAGON_CC", tc ? "#{tc}/bin/hexagon-clang" : "hexagon-clang"), "-m#{env("NFCXX_HEXAGON_ARCH", "v68")}", "-G0", *common]
     else
-      [env("NFCXX_CPU_CC", "cc"), *common]
+      [env("NFCXX_CPU_CC", "cc"), *common, *native_half]
+    end
+  end
+
+  # The processor's own conversion of halves (x86: F16C, which the kernels then need where they run; AArch64 has it always).
+  # NFCXX_CPU_NATIVE_HALF=1 asks for it, 0 for the conversion in software; the default is what this processor has.
+  def native_half
+    x86 = RbConfig::CONFIG["host_cpu"] =~ /\A(x86_64|amd64)\z/
+    case env("NFCXX_CPU_NATIVE_HALF", "auto")
+    when "0" then ["-DNFC_NATIVE_HALF=0"]
+    when "1" then x86 ? ["-mf16c"] : []
+    else x86 && (File.read("/proc/cpuinfo") rescue "") =~ /^flags\s*:.*\bf16c\b/ ? ["-mf16c"] : []
     end
   end
 
@@ -1046,7 +1057,8 @@ class CudaDevicePlan
   # of them, default 8), with the scheduler a shared object (for a DSP an object, which the runtime links), and packed
   def cpu_image_cmds(ir, opts, image)
     c = "#{@dev}.kernels.c"
-    run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", "--parts", *opts, "--out=#{c}", ir)
+    half = env("NFCXX_CPU_HALF_FLOATS", "1") == "0" ? ["--half-bits"] : []   # 0: an operation on halves takes and gives bits only
+    run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", "--parts", *half, *opts, "--out=#{c}", ir)
     run_cmd("bash", "-c", 'xargs -P "$1" -I{} "${@:3}" -c {} -o {}.o < "$2"', "bash", env("NFCXX_CPU_CC_JOBS", "8"), "#{c}.parts", *cpu_cc)
     if hexagon?   # an object: the runtime links the program's modules with the DSP's side of it (lib/cuda/cpu/hexagon)
       run_cmd(*cpu_cc, "-DNFC_TABLE=static", "-c", c, "-o", "#{c}.o")

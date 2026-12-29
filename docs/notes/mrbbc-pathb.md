@@ -4649,6 +4649,37 @@ the closed world's assumptions do not matter to it, and the count is apart from 
 `verified_direct`). It saves the dispatcher's switch on a hit, not the lookup. On the Discourse world it covers 61,826
 self calls, against 2,380 sends bound direct.
 
+UM_PLAIN (`--no-um-plain` turns it off; not with `--module`): `owner.define_method(as, mod.instance_method(name))` is how
+ActiveSupport's `CodeGenerator` gives each model its attribute methods: the method is compiled once into a shared module
+and every model gets it by its UnboundMethod. The runtime used to make that a `define_method` entry (the one
+`define_method` number, a Method bound to the receiver at each call), so no lookup of the name ever gave the def's own
+number. Now, when the body is the UnboundMethod of a plain `def` that sits in a module's own table, the entry keeps the
+def's number, as an alias's does, with the owner as `alias_owner` and `DM_UM_PLAIN` in `dm_kind`
+(`mrbbc_define_method`, `um_plain_body`). What Ruby shows is the new owner's method: `Method#owner` and `name`, the
+arity, the default visibility, `method_added`, and a `super` in the body goes on after the owner (`mrbbc_find_super`
+asks `um_plain_in`). The cases kept on the old path: a class's method (it binds to its own instances only, checked at
+each call), a module that is already an ancestor of the owner, an alias, a `define_method` body, an accessor made at run
+time, a native or builtin method, a singleton target. The entry makes any method number a name's, which is what an
+`alias_method` of computed names does, so the lowering sets `singleton_alias_dyn` (every call runs whatever number its
+lookup gives, `mrbbc_user_call_kw`) and tells the runtime with `mrbbc_um_plain` at the program's start; without that
+call the runtime keeps the old path. The lowering turns it on only for a program that gives `define_method` a value as
+the body (two arguments, no literal lambda) and calls `instance_method`: a body the scan misses (a computed send) finds
+the flag unset or set by another site, and both are sound, since the flag says what the whole program's calls do.
+
+ATTR_LINK (`--attr-link=FILE`; off without the file, with `--no-um-plain` and with `--module`): VERIFIED_DIRECT's
+prediction for those shared methods. The file (`scripts/mrbbc-attr-link.rb` writes it from a `structure.sql` and the
+model directories) lists each model class with its table's columns, and the names a shared reader's and writer's body
+calls (`_read_attribute`, `_write_attribute`), which tell the shared def from another block's def of the same name. In
+a method (or its block) of a listed class that has no def of the name itself, a self call of a column (no argument) or
+of its writer (one) is predicted to be the one such def a block defines (`block_defs`: a `class_eval` or `module_eval`
+block's, which is how the recorded eval units compile the shared module). It is only a prediction: the site still asks
+the lookup and calls the def directly when the lookup gives its number, so the model's own def, a prepended or included
+module's, a redefinition, a removal or a class that never got the method take the ordinary send
+(`tests/mrbbc/lower/attr_link.rb` runs each). A wrong line costs a second lookup at that site. `--attr-link-count` makes
+each predicted call report to the runtime, which prints the hits and misses at exit under `MRBBC_ATTR_LINK_STATS`.
+Like VERIFIED_DIRECT, the sites exist only where a self call is lowered as a lookup (a program with `method_missing`,
+`--compact`, no `--no-ic`).
+
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
 that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no

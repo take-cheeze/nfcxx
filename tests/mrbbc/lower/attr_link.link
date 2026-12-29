@@ -1,0 +1,10 @@
+# mrbbc_lower --attr-link (scripts/mrbbc-attr-link.rb writes one from a schema): the names the shared defs' bodies call, then
+# each class with its attributes
+reader _read_attribute
+writer _write_attribute
+class Post title body rank
+class Draft title body rank
+class Note title body rank
+class Memo title body rank
+class Bare title body rank
+class Late title body rank
