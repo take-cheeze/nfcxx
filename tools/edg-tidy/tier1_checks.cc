@@ -16,6 +16,15 @@
 
 namespace edgtidy {
 
+static bool matches_any(const std::vector<std::string> &patterns, const std::string &text) {
+  for (const std::string &p : patterns) {
+    if (edg_tidy_regex_found(p.c_str(), text.c_str())) return true;
+  }
+  return false;
+}
+
+
+
 namespace {
 
 bool is_floating_literal(const std::string &text) {
@@ -2624,7 +2633,12 @@ void check_wave3_rules(const SourceBuffer &buf,
   const bool do_disallow = is_cpp && filter.is_enabled("modernize-replace-disallow-copy-and-assign-macro");
   const bool do_rand_shuf = is_cpp && filter.is_enabled("modernize-replace-random-shuffle");
   const bool do_data_ptr = is_cpp && filter.is_enabled("readability-container-data-pointer");
+  const std::vector<std::string> ignored_containers =
+      do_data_ptr ? option_list("readability-container-data-pointer", "IgnoredContainers", "")
+                  : std::vector<std::string>();
   const bool do_red_str_init = is_cpp && filter.is_enabled("readability-redundant-string-init");
+  const std::vector<std::string> string_names =
+      do_red_str_init ? option_list("readability-redundant-string-init", "StringNames", "") : std::vector<std::string>();
   const bool do_std_minmax = is_cpp && filter.is_enabled("readability-use-std-min-max");
   const bool do_avoid_endl = is_cpp && filter.is_enabled("performance-avoid-endl");
 
@@ -2917,6 +2931,34 @@ void check_wave3_rules(const SourceBuffer &buf,
         toks[i + 4].kind == EDG_TOK_RBRACKET &&
         (i == 0 || toks[i - 1].kind == EDG_TOK_LPAREN || toks[i - 1].kind == EDG_TOK_COMMA ||
          toks[i - 1].kind == EDG_TOK_ASSIGN || toks[i - 1].is_id("return"))) {
+      if (!ignored_containers.empty()) {
+        /* The type its declaration names, as `std::vector` or `Name`. */
+        std::string type;
+        for (size_t k = 0; k + 1 < i && type.empty(); ++k) {
+          size_t j = k + 1;
+          if (toks[k].kind != EDG_TOK_IDENTIFIER) continue;
+          if (toks[j].kind == EDG_TOK_LT) {
+            for (int depth = 0; j < i && toks[j].kind != EDG_TOK_SEMI; ++j) {
+              if (toks[j].kind == EDG_TOK_LT) ++depth;
+              else if (toks[j].kind == EDG_TOK_GT) --depth;
+              else if (toks[j].kind == EDG_TOK_GT_GT) depth -= 2;
+              if (depth <= 0) break;
+            }
+            ++j;
+          }
+          while (toks[j].kind == EDG_TOK_AMP || toks[j].kind == EDG_TOK_STAR) ++j;
+          if (j < i && toks[j].text == toks[i + 1].text && toks[j - 1].kind != EDG_TOK_DOT && toks[k].text != "return") {
+            size_t from = k;
+            type = toks[k].text;
+            while (from >= 2 && toks[from - 1].kind == EDG_TOK_COLON_COLON) {
+              from -= 2;
+              type = toks[from].text + "::" + type;
+            }
+          }
+        }
+        if (type.compare(0, 5, "std::") == 0 && type == "std::string") type = "std::basic_string";
+        if (!type.empty() && matches_any(ignored_containers, "::" + type)) continue;
+      }
       size_t end_off = toks[i + 4].offset + toks[i + 4].len;
       Diagnostic d{buf.path, t.line, t.col, "readability-container-data-pointer",
                    "'data' should be used for accessing the data pointer instead of taking the address of the 0-th element",
@@ -2928,7 +2970,9 @@ void check_wave3_rules(const SourceBuffer &buf,
     }
 
     /* 24. readability-redundant-string-init: `std::string s = "";` or `std::string s("");` */
-    if (do_red_str_init && t.is_id("string") && i + 3 < n &&
+    if (do_red_str_init && (string_names.empty() ? t.is_id("string")
+                                                 : t.kind == EDG_TOK_IDENTIFIER && names_class(string_names, t.text)) &&
+        i + 3 < n &&
         toks[i + 1].kind == EDG_TOK_IDENTIFIER) {
       if (toks[i + 2].kind == EDG_TOK_ASSIGN && toks[i + 3].kind == EDG_TOK_STRING &&
           toks[i + 3].text == "\"\"") {
@@ -3062,6 +3106,7 @@ void check_wave4_rules(const SourceBuffer &buf,
   bool do_macro_enum = is_cpp && filter.is_enabled("modernize-macro-to-enum");
   bool do_minmax_il = is_cpp && filter.is_enabled("modernize-min-max-use-initializer-list");
   bool do_raw_str = is_cpp && filter.is_enabled("modernize-raw-string-literal");
+  const bool shorter_raw = do_raw_str && option_bool("modernize-raw-string-literal", "ReplaceShorterLiterals", false);
   bool do_shrink = is_cpp && filter.is_enabled("modernize-shrink-to-fit");
   bool do_unary_sa = is_cpp && filter.is_enabled("modernize-unary-static-assert");
   bool do_use_noexc = is_cpp && filter.is_enabled("modernize-use-noexcept");
@@ -3305,7 +3350,7 @@ void check_wave4_rules(const SourceBuffer &buf,
       }
       /* R"(...)", or R"lit(...)lit" when the text closes the former. */
       const size_t delimiters = value.find(")\"") == std::string::npos ? 0 : 6;
-      if (escaped && !other && value.size() + 5 + delimiters <= t.text.size()) {
+      if (escaped && !other && (shorter_raw || value.size() + 5 + delimiters <= t.text.size())) {
         const std::string mark = delimiters ? "lit" : "";
         out.push_back({buf.path, t.line, t.col, "modernize-raw-string-literal",
                        "escaped string literal can be written as a raw string literal",
@@ -3891,6 +3936,43 @@ bool has_unbalanced_bidi(const std::string &line) {
   return embed > 0 || isolate > 0;
 }
 
+/* The functions clang-tidy's concurrency-mt-unsafe knows, by FunctionSet. */
+static std::unordered_set<std::string> thread_unsafe_functions(const std::string &set) {
+  static const char *const kPosix =
+      "asctime basename catgets ctime dirname dlerror drand48 endgrent endpwent endutxent ftw getc_unlocked "
+      "getchar_unlocked getdate getenv getgrent getgrgid getgrnam gethostent getlogin getnetbyaddr "
+      "getnetbyname getnetent getopt getprotobyname getprotobynumber getprotoent getpwent getpwnam getpwuid "
+      "getservbyname getservbyport getservent getutxent getutxid getutxline gmtime hcreate hdestroy hsearch "
+      "inet_ntoa l64a localeconv localtime lrand48 mrand48 nftw nl_langinfo ptsname putc_unlocked "
+      "putchar_unlocked putenv pututxline rand readdir setenv setgrent setpwent setutxent strerror "
+      "strsignal strtok system ttyname unsetenv wcstombs wctomb ";
+  static const char *const kGlibc =
+      "exit "
+      "argp_error argp_help argp_parse argp_state_help argp_usage asctime clearenv ctime cuserid drand48 "
+      "ecvt endfsent endgrent endhostent endnetent endnetgrent endprotoent endpwent endservent endutent "
+      "endutxent erand48 error_at_line fcloseall fcvt fgetgrent fgetpwent getchar_unlocked getdate getfsent "
+      "getfsfile getfsspec getgrent getgrent_r getgrgid getgrnam gethostbyaddr gethostbyname gethostbyname2 "
+      "gethostent getlogin getmntent getnetbyaddr getnetbyname getnetent getnetgrent getnetgrent_r getopt "
+      "getopt_long getopt_long_only getpass getprotobyname getprotobynumber getprotoent getpwent getpwent_r "
+      "getpwnam getpwuid getservbyname getservbyport getservent getutent getutent_r getutid getutid_r "
+      "getutline getutline_r getutxent getutxid getutxline getwchar_unlocked glob glob64 gmtime hcreate "
+      "hdestroy hsearch innetgr jrand48 l64a lcong48 localeconv localtime login login_tty logout logwtmp "
+      "lrand48 mallinfo mallopt mblen mbrlen mbrtowc mbsnrtowcs mbsrtowcs mbtowc mcheck mprobe mrand48 "
+      "mtrace muntrace nrand48 ptsname putchar_unlocked putenv pututline pututxline putwchar_unlocked qecvt "
+      "qfcvt register_printf_function seed48 setenv setfsent setgrent sethostent sethostid setlocale "
+      "setlogmask setnetent setnetgrent setprotoent setpwent setservent setutent setutxent siginterrupt "
+      "sigpause sigprocmask sigsuspend sleep srand48 strsignal strtok tcflow tcsendbreak tmpnam ttyname "
+      "unsetenv updwtmp utmpname utmpxname valloc vlimit wcrtomb wcsnrtombs wcsrtombs wctomb wordexp ";
+  std::unordered_set<std::string> out;
+  auto add = [&](const char *list) {
+    std::istringstream in(list);
+    for (std::string name; in >> name;) out.insert(name);
+  };
+  if (set != "glibc") add(kPosix);
+  if (set != "posix") add(kGlibc);
+  return out;
+}
+
 void check_wave5_rules(const SourceBuffer &buf,
                        const std::vector<Tok> &toks,
                        bool is_cpp,
@@ -3922,6 +4004,9 @@ void check_wave5_rules(const SourceBuffer &buf,
   const bool do_mt = filter.is_enabled("concurrency-mt-unsafe");
   const bool do_cancel = filter.is_enabled("concurrency-thread-canceltype-asynchronous");
   const bool do_anon_static = is_cpp && filter.is_enabled("readability-static-definition-in-anonymous-namespace");
+  const std::unordered_set<std::string> thread_unsafe =
+      do_mt ? thread_unsafe_functions(option_string("concurrency-mt-unsafe", "FunctionSet", "any"))
+            : std::unordered_set<std::string>();
 
   const size_t n = toks.size();
   const bool default_unsafe = !do_unsafe || option_bool("bugprone-unsafe-functions", "ReportDefaultFunctions", true);
@@ -3968,12 +4053,15 @@ void check_wave5_rules(const SourceBuffer &buf,
 
   /* Names of variables declared with one of the given standard class templates
      or plain types: `name<...> [*&] var` and `name [*&] var`. */
-  std::unordered_set<std::string> containers, unique_ptrs, files;
+  std::unordered_set<std::string> containers, unique_ptrs, files, subscriptable;
+  const std::vector<std::string> subscript_types =
+      do_subscript ? option_list("readability-simplify-subscript-expr", "Types", "") : std::vector<std::string>();
   for (size_t i = 0; i + 1 < n; ++i) {
     if (kind(i) != EDG_TOK_IDENTIFIER) continue;
     const std::string &s = toks[i].text;
     std::unordered_set<std::string> *set = nullptr;
-    if (s == "string" || s == "wstring" || s == "string_view" || s == "vector" ||
+    if (!subscript_types.empty() && names_class(subscript_types, s)) set = &subscriptable;
+    else if (s == "string" || s == "wstring" || s == "string_view" || s == "vector" ||
         s == "array" || s == "span") set = &containers;
     else if (s == "unique_ptr") set = &unique_ptrs;
     else if (s == "FILE") set = &files;
@@ -4080,17 +4168,13 @@ void check_wave5_rules(const SourceBuffer &buf,
     }
 
     if (do_mt && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
-      static const std::unordered_set<std::string> kUnsafe = {
-          "asctime", "ctime", "exit", "getenv", "getgrgid", "getgrnam", "getlogin", "getpwnam",
-          "getpwuid", "gmtime", "localtime", "rand", "readdir", "setenv", "setlocale", "strerror",
-          "strsignal", "strtok", "system", "tmpnam", "unsetenv"};
       size_t s = i;
       if (s >= 1 && kind(s - 1) == EDG_TOK_COLON_COLON) s -= (s >= 2 && id(s - 2, "std")) ? 2 : 1;
       const bool member_or_decl =
           s > 0 && (kind(s - 1) == EDG_TOK_DOT || kind(s - 1) == EDG_TOK_ARROW ||
                     kind(s - 1) == EDG_TOK_STAR ||
                     (kind(s - 1) == EDG_TOK_IDENTIFIER && !id(s - 1, "return")));
-      if (!member_or_decl && kUnsafe.count(t.text) && !(s == i && own(t.text))) {
+      if (!member_or_decl && thread_unsafe.count(t.text) && !(s == i && own(t.text))) {
         report(toks[s], "concurrency-mt-unsafe", "function is not thread safe");
       }
     }
@@ -4186,7 +4270,8 @@ void check_wave5_rules(const SourceBuffer &buf,
              "confusing array subscript expression, usually the index is inside the []");
     }
 
-    if (do_subscript && t.kind == EDG_TOK_IDENTIFIER && containers.count(t.text) &&
+    if (do_subscript && t.kind == EDG_TOK_IDENTIFIER &&
+        (subscript_types.empty() ? containers : subscriptable).count(t.text) &&
         kind(i + 1) == EDG_TOK_DOT && id(i + 2, "data") && kind(i + 3) == EDG_TOK_LPAREN &&
         kind(i + 4) == EDG_TOK_RPAREN && kind(i + 5) == EDG_TOK_LBRACKET) {
       report(toks[i + 2], "readability-simplify-subscript-expr",
@@ -4747,7 +4832,23 @@ void check_wave7_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       if (kind(j) != EDG_TOK_LBRACE) continue;
       const size_t end = find_matching(toks, j);
       if (end == npos) continue;
-      if (do_enum_class && !scoped && name != npos) {
+      bool in_class = false;
+      if (do_enum_class && !scoped && name != npos &&
+          option_bool("cppcoreguidelines-use-enum-class", "IgnoreUnscopedEnumsInClasses", false)) {
+        /* The head of the braces around: a class's, not a function's. */
+        int depth = 0;
+        for (size_t k = i; k-- > 0;) {
+          if (kind(k) == EDG_TOK_RBRACE) ++depth;
+          if (kind(k) != EDG_TOK_LBRACE || depth-- > 0) continue;
+          for (size_t h = k; h-- > 0 && !in_class;) {
+            const int kk = kind(h);
+            if (kk == EDG_TOK_SEMI || kk == EDG_TOK_LBRACE || kk == EDG_TOK_RBRACE || kk == EDG_TOK_RPAREN) break;
+            in_class = id(h, "class") || id(h, "struct") || id(h, "union");
+          }
+          break;
+        }
+      }
+      if (do_enum_class && !scoped && name != npos && !in_class) {
         report(toks[name], "cppcoreguidelines-use-enum-class",
                "enum '" + toks[name].text + "' is unscoped, use 'enum class' instead");
       }
@@ -7264,6 +7365,10 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
   const auto ident = [&](size_t i) { return kind(i) == EDG_TOK_IDENTIFIER; };
+  const size_t binding_length = static_cast<size_t>(
+      option_int("readability-identifier-length", "MinimumBindingNameLength", 2));
+  const std::string ignored_bindings =
+      option_string("readability-identifier-length", "IgnoredBindingNames", "^[_]$");
   const auto length_report = [&](size_t i, const char *what, size_t minimum) {
     const std::string &name = toks[i].text;
     if (!do_length || name.size() >= minimum || builtin_type_word(name)) return;
@@ -7441,7 +7546,9 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
     if (t.kind == EDG_TOK_LBRACKET && i > 0 &&
         (is(i - 1, "auto") || ((is(i - 1, "&") || is(i - 1, "&&")) && i > 1 && is(i - 2, "auto")))) {
       for (size_t k = i + 1; k < n && !is(k, "]"); ++k) {
-        if (ident(k)) length_report(k, "binding variable", 2);
+        if (ident(k) && !(!ignored_bindings.empty() && edg_tidy_regex_found(ignored_bindings.c_str(), toks[k].text.c_str()))) {
+          length_report(k, "binding variable", binding_length);
+        }
       }
       continue;
     }

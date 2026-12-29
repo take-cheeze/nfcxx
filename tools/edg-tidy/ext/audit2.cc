@@ -648,6 +648,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
     const Decl *d = decls.var(name);
     return d && containers.count(d->type);
   };
+  /* ExcludedComparisonTypes: not compared to an empty object. */
+  const std::vector<std::string> excluded = option_list(check, "ExcludedComparisonTypes", "::std::array");
   const auto report = [&](size_t at, const std::string &how, std::vector<FixIt> fix = {}) {
     report_once(pass, t[at].line, t[at].col, check,
                 "the 'empty' method should be used to check for emptiness instead of " + how, std::move(fix));
@@ -716,7 +718,8 @@ void size_empty(const TokenPass &pass, const Decls &decls) {
           t[e + 1].kind == EDG_TOK_RPAREN) {
         empty = true;
       }
-      if (empty) report(i, "comparing to an empty object");
+      const Decl *object = decls.var(t[i].text);
+      if (empty && !(object && names_class(excluded, object->type))) report(i, "comparing to an empty object");
     }
   }
 }

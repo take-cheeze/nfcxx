@@ -4613,6 +4613,10 @@ static void tidy_check_scope(a_scope_ptr scope) {
       while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
       a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
       if ((gq & TQ_CONST) != 0) continue;
+      if (gv->source_corresp.name_linkage == (a_name_linkage_kind)nlk_internal &&
+          edg_tidy_option_bool("cppcoreguidelines-avoid-non-const-global-variables", "AllowInternalLinkage", FALSE)) {
+        continue;
+      }
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
       const char *gname = tidy_name(&gv->source_corresp);

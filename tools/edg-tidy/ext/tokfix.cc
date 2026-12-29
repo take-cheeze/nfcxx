@@ -51,8 +51,10 @@ void ambiguous_reset(const TokenPass &pass) {
   }
   if (resettable.empty()) return;
   std::unordered_map<std::string, bool> pointers; /* name -> is itself a raw pointer */
+  const std::vector<std::string> smart = option_list("readability-ambiguous-smartptr-reset-call", "SmartPointers",
+                                                     "::std::shared_ptr;::std::unique_ptr;::boost::shared_ptr");
   for (size_t i = 0; i + 4 < n; ++i) {
-    if (!(is(i, "unique_ptr") || is(i, "shared_ptr")) || !is(i + 1, "<") || !resettable.count(toks[i + 2].text) ||
+    if (!(toks[i].kind == EDG_TOK_IDENTIFIER && names_class(smart, toks[i].text)) || !is(i + 1, "<") || !resettable.count(toks[i + 2].text) ||
         !is(i + 3, ">")) {
       continue;
     }
