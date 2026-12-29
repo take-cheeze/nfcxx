@@ -47,3 +47,33 @@ A theorem whose hypotheses cannot hold is true of nothing. The hypotheses in `st
 
 That a hypothesis can be met does not make it reasonable: `backward_correct` is over a ring, and floating point is not
 one. That is in `lean/README.md`, and is a judgement no check makes.
+
+## Seeded bugs (`tests/lean/mutants`)
+
+Does a wrong definition get caught, and by what? `tests/lean/mutants/run.py` makes one wrong edit at a time
+(`mutants.py`: 22 of them, the kind of slip a change makes, such as a swapped operand, a dropped check or a wrong
+default), rebuilds, and records what notices: a proof that no longer goes through, a locked statement that differs, an
+answer of the suites that differs, or nothing. Unute did this with the fixed bugs of wasm2c; of its 11, the proofs
+refuted 7 and three were not caught, each one a limit of its theorems.
+
+As of 2026-12-29:
+
+| Where | Mutants | Caught by |
+|---|---|---|
+| Proved definitions: `NfcxxIR/{Semantics,Poly,JitInt}`, `Autograd/Graph`, `Arith/{Poly,Requant,Accum,View}`, `Vision/Lower` | 16 | the proof, all 16 |
+| Text layers: `Autograd/{Text,Emit,Onnx}`, `Arith/Text`, `Vision/Text` | 6 | the suites' written answers, all 6 |
+
+"The proof" here means that lake stops building, which is weaker than Unute's count (a proof in the prover that the
+theorem is false for the mutant): a proof script can break for a reason that has nothing to do with the bug.
+
+The first run left three of the six text-layer mutants uncaught, and showed that a fourth was caught by luck:
+
+- `Gemm`'s `transB` read from `transA`, and `keepdims` defaulting to 0: no case of `tests/lean-pathb/autograd/cases`
+  gave an ONNX node an attribute at all. Two cases do now (`onnx_gemm_transb`, `onnx_reducemean_keepdims_default`).
+- `hflip` read as `vflip`: the one case with `hflip` ran `hflip, vflip, hflip`, which is `vflip` either way.
+  `tests/lean-pathb/vision/cases.txt` has each alone now. (The comparison with ffmpeg in `check.py` was not run here.)
+- The arith and vision suites compared nfcxx's build with Lean's build of the same sources, so a wrong text layer
+  changed both alike. Both now also compare Lean's build with answers written down (`cases.want`).
+
+The harness is not in the `lean` workflow: a run rebuilds the libraries 22 times, about 15 minutes. Run it after
+adding a theorem or a text-layer rule, with a mutant for the new code; a mutant that survives names the missing case.

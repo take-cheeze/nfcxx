@@ -7,7 +7,8 @@ libraries and tools are rebuilt, and the outcome is one of
   proof     lake no longer builds: a proof does not go through for the wrong definition
   statement lake builds, and a locked statement or the axioms under a proof differ (never expected: the edits are
             to definitions)
-  cases     lake builds, and the tool built by lake answers a case file of the suites differently
+  cases     lake builds, and the tool built by lake answers a case of the suites differently from what the suite
+            has written down (the .want files of tests/lean-pathb, the outcomes of tests/lean/run.sh)
   survives  none of them: the wrong code builds and every answer the suites look at is the same
 
 and is compared with the outcome mutants.py expects. A mutant in proved code must end in `proof`; one in the text
@@ -38,30 +39,31 @@ def build():
 
 
 def answers():
-    """What the suites compare, from the tools lake built: one string per suite."""
+    """What the suites compare, from the tools lake built: for each suite, whether it is what the suite wants."""
     out = {}
     bin_ = os.path.join(lean, ".lake", "build", "bin")
-    cases = os.path.join(root, "tests", "lean-pathb", "autograd", "cases")
-    acc = []
+    suites = os.path.join(root, "tests", "lean-pathb")
+    cases = os.path.join(suites, "autograd", "cases")
+    good = True
     for f in sorted(os.listdir(cases)):
         if f.endswith(".txt"):
             r = sh([os.path.join(bin_, "onnx_autograd"), f], cwd=cases)
-            acc.append(f"{f}\n{r.stdout}exit {r.returncode}\n")
-    out["autograd"] = "".join(acc)
+            with open(os.path.join(cases, f[:-4] + ".want")) as fh:
+                good = good and (r.stdout + f"exit {r.returncode}\n").rstrip("\n") == fh.read().rstrip("\n")
+    out["autograd"] = good
     acc = []
-    with open(os.path.join(root, "tests", "lean-pathb", "arith", "cases.txt")) as fh:
-        for line in fh.read().split("\n"):
-            if line:
-                acc.append(sh([os.path.join(bin_, "proved_arith"), line]).stdout)
-    out["arith"] = "".join(acc)
+    with open(os.path.join(suites, "arith", "cases.txt")) as fh:
+        for line in fh.read().split("\n")[:-1]:
+            acc.append(sh([os.path.join(bin_, "proved_arith"), line]).stdout.replace("\n", "/") + "\n")
+    with open(os.path.join(suites, "arith", "cases.want")) as fh:
+        out["arith"] = "".join(acc) == fh.read()
     acc = []
-    with open(os.path.join(root, "tests", "lean-pathb", "vision", "cases.txt")) as fh:
-        for line in fh.read().split("\n"):
-            if line:
-                acc.append(sh([os.path.join(bin_, "vision_onnx")] + line.split("/")).stdout)
-    out["vision"] = "".join(acc)
-    r = sh(["bash", os.path.join(root, "tests", "lean", "run.sh")])
-    out["ir"] = "\n".join(l for l in r.stdout.split("\n") if l.startswith(("ok", "FAIL"))) + f"\nexit {r.returncode}"
+    with open(os.path.join(suites, "vision", "cases.txt")) as fh:
+        for line in fh.read().split("\n")[:-1]:
+            acc.append(sh([os.path.join(bin_, "vision_onnx")] + line.split("/")).stdout)
+    with open(os.path.join(suites, "vision", "cases.want")) as fh:
+        out["vision"] = "".join(acc) == fh.read()
+    out["ir"] = sh(["bash", os.path.join(root, "tests", "lean", "run.sh")]).returncode == 0
     return out
 
 
@@ -86,6 +88,9 @@ def main():
         print(r.stdout[-2000:]); print("FAIL tests/lean/mutants: the unchanged tree does not build")
         return 1
     base = answers()
+    if not all(base.values()):
+        print("FAIL tests/lean/mutants: the unchanged tree fails " + ", ".join(k for k in base if not base[k]))
+        return 1
     fail = 0
     tally = {}
     try:
@@ -106,7 +111,7 @@ def main():
                     outcome = "statement"
                 else:
                     now = answers()
-                    differ = [k for k in base if base[k] != now[k]]
+                    differ = [k for k in now if not now[k]]
                     outcome = "cases" if differ else "survives"
             finally:
                 with open(path, "w") as fh:

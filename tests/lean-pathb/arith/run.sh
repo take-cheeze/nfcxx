@@ -44,6 +44,14 @@ mapfile -t requests < "$here/cases.txt"
 for r in "${requests[@]}"; do
   "$root/lean/.lake/build/bin/proved_arith" "$r" | tr '\n' '/'; echo
 done > "$work/want"
+# Lean's build is what the other builds are compared with, so it is compared with answers written down: without that,
+# a wrong edit of the text layer (Arith/Text.lean, which no theorem covers) changes every build alike and nothing fails.
+# After a change that is meant: cp the file this names over tests/lean-pathb/arith/cases.want.
+if ! cmp -s "$work/want" "$here/cases.want"; then
+  diff "$here/cases.want" "$work/want" | head -n 12
+  cp "$work/want" "${TMPDIR:-/tmp}/arith-cases.want"
+  echo "FAIL: Lean's build answers differently from cases.want (the answers now: ${TMPDIR:-/tmp}/arith-cases.want)"; fail=1
+fi
 
 export LEANPATHB_SKIP_LAKE=1 LEANPATHB_GMP=0 QBE="$qbe"
 run="$root/scripts/lean-pathb-run.sh"
