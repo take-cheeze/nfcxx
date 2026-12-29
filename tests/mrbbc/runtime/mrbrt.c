@@ -1459,6 +1459,10 @@ typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2
 /* and String#setbyte (emit_str_setbyte) reads cap, clears ascii_len and tests frozen and stack (0x22 of the flags) */
 typedef char mrbbc_str_set_fields[offsetof(MStr, cap) == sizeof(long) && offsetof(MStr, ascii_len) == 4 * sizeof(long) ? 1 : -1];
 typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
+/* WORD_LOAD: the lowered code reads a little-endian word of a String in one load, unless it was lowered with --big-endian */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ && !defined(MRBBC_BIG_ENDIAN)
+#error "a big-endian target: lower the program with --big-endian and define MRBBC_BIG_ENDIAN"
+#endif
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
@@ -9593,16 +9597,16 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
     if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
       o->hi = (unsigned char)(j + 1);
       GC_REMEMBER(o);
@@ -9610,7 +9614,7 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
       rc_push_item(&o->slot[j].val, *val);
       return;
     }
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    v = obj_ivar_add_at(self, -1, j);
     rc_push_item(v, *val);
     return;
   }
@@ -9750,16 +9754,16 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
-    return;
-  }
-  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
-   * variable is added there by the layout's symbol, with no lookup of the name */
   if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     MObj *o = obj_of(self);
     const long j = (long)((IvSlot *)(void *)v - o->slot);
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* a first set (an initialize's): the slot the cell's class names is self's too and not set yet, so the variable is added
+     * there, with no lookup of the name (obj_ivar_add_at asks for the symbol only of a variable without a slot) */
     if (!HDR(o)->stack && !o->ordered && o->hi <= j && o->iv == NULL) {
       o->hi = (unsigned char)(j + 1);
       GC_REMEMBER(o);
@@ -9767,7 +9771,7 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
       rc_push_item(&o->slot[j].val, *val);
       return;
     }
-    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    v = obj_ivar_add_at(self, -1, j);
     rc_push_item(v, *val);
     return;
   }
