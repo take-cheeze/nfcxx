@@ -121,7 +121,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale scale2ref zoompan format noformat null copy pixdesctest fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
+| sizes and formats | `scale scale2ref zoompan format noformat null copy pixdesctest realtime cue fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
 | windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
@@ -142,14 +142,15 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack remap` (maps in gray16le) |
 | one video into another | `xfade` (and `concat` of video, not counted) |
 | frames around each one | `tmix tmedian tblend tlut2 amplify atadenoise dedot tmidequalizer`, and for interlaced video `yadif bwdif w3fdif kerndeint phase` |
-| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate` |
+| other numbers of frames | `framestep shuffleframes tile untile weave doubleweave separatefields tinterlace interlace telecine framerate minterpolate` (`mi_mode` `dup` and `blend`) |
+| fields of the frames around | `fieldhint` (`mode=pattern`) `fieldmatch` (`combmatch=none`) |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
 | what goes from frame to frame | `lagfun photosensitivity backgroundkey` |
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 196 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 65%, on 18 of its pixel
+That is 201 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 67%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -215,6 +216,11 @@ are refused too. A frame makes a model of some 6000 nodes, whose C takes gcc mos
 `pp` is libpostproc as built for SSE2, whose averages round up: `li ci md fd l5 lb`, each alone, also with `|y` (not on the chroma) or `|n`
 (not on the luma). The deblocking and denoising subfilters (and so the default, `de`) are refused, as are frames of fewer than 16 rows and `l5`
 on subsampled chroma whose columns are not a multiple of 8 (the library's two line buffers overlap there).
+
+`minterpolate` in its default mode searches for motion, and `combmatch` of `fieldmatch` looks for combs in what it made; both are
+refused, as are `fieldhint`'s modes `absolute` and `relative` (they end the video where the file of hints does) and its hint `+`, and
+`pullup`, whose choice of fields goes from field to field with what it chose before. `realtime` and `cue` only wait. For planes of 4:4:4
+chroma `fieldmatch` compares what 6.1.1 does, whose rows of differences are shorter than the plane and overlap.
 
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
