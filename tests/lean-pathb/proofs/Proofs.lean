@@ -260,3 +260,21 @@ def runListIndex : Nat :=
 def runListIndexPanic : Nat := ([5, 6] : List Nat)[2]! + 3
 
 def runHeadPanic : Nat := headId [] + 5 + ([] : List Nat).head!
+
+-- Arithmetic on `String.Pos`, which the exporter lowers to Nat operations where the instance is applied
+-- (`instHSubPos`, `instHAddPosChar`): the scans of `splitOn` (a separator of several characters steps back by
+-- `i - j` after a partial match) and `isPrefixOf`, over text with characters of 1 to 4 bytes; a difference that
+-- truncates at 0; and the subtraction inside a lambda that is passed on.
+def posDiff (a b : Nat) : Nat := ((⟨a⟩ : String.Pos) - (⟨b⟩ : String.Pos)).byteIdx
+
+def posFold (f : String.Pos → String.Pos → String.Pos) (l : List Nat) : Nat :=
+  (l.foldl (fun acc n => f acc ⟨n⟩) ⟨100⟩).byteIdx
+
+def runStrPos : Nat :=
+  let parts := "aab-aaab€aab𝔸ab--aabé".splitOn "aab"
+  let lens := parts.foldl (fun acc p => acc * 7 + p.length + p.utf8ByteSize) 0
+  let pre := (if "é€".isPrefixOf "é€𝔸x" then 1 else 0) + (if "é€x".isPrefixOf "é€𝔸x" then 10 else 0) +
+    (if "abc".isPrefixOf "ab" then 100 else 0)
+  let step := ((⟨3⟩ : String.Pos) + 'é' + '€' + '𝔸' + 'a').byteIdx
+  lens + parts.length * 1000000 + pre * 100000 + step * 1000 + posDiff 9 4 + posDiff 4 9 +
+    posFold (· - ·) [30, 50, 40]

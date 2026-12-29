@@ -20,6 +20,8 @@ Lowering map (verified against `ppDecl'` on 4.14.0):
 - `instHAdd [_, instAddNat, a, b]` and friends map to `add`/`sub`/`mul`/`div`/`mod`, picked by the
   instance constant (any other instance refuses); `Nat.decLt [a, b]` to `lt`;
   `instBEqOfDecidableEq`/`instDecidableEqBool` to `eq`.
+- `String.Pos`: `instHSubPos [a, b]` is `sub` and `instHAddPosChar [p, c]` is `add` of `Char.utf8Size c` (a
+  position is its `byteIdx`); unapplied, either is compiled like any other definition.
 - Int: `instHAdd [_, Int.instAdd, a, b]` (also sub/mul), `Int.neg`/`Int.instNegInt`, `Int.decLt`,
   `Int.decEq`/`Int.instDecidableEq` become runtime helpers (`leanrt_int_*`); `Int.ofNat n` and
   `instOfNat n` (literals) are the Nat word; `Int.negSucc` and `cases` on Int refuse; `Int` div/mod refuse.
@@ -948,6 +950,26 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       return #[s!"(ctor {d} {cidx} {" ".intercalate (slots.toList.map toString)})"]
   | none => pure ()
+  -- Arithmetic on `String.Pos`, applied to both operands (every string scan of the library steps this way:
+  -- `String.splitOnAux` takes `i - j` for each character, `String.substrEq.loop` `p + c` twice). A `String.Pos` is
+  -- its `byteIdx`, a Nat, so `instHSubPos a b` is the truncated Nat subtraction and `instHAddPosChar p c` is
+  -- `p + c.utf8Size`: the same operations the instances' own compiled bodies reach, without building the closure
+  -- of the instance and applying it. Any other use (the instance as a value, an erased operand) takes the generic
+  -- path below, as before.
+  if (n == ``instHSubPos || n == ``instHAddPosChar) && args.size == 2 && fvarArgs.size == 2 &&
+      !(← get).erased.contains fvarArgs[0]! && !(← get).erased.contains fvarArgs[1]! then
+    if n == ``instHSubPos then
+      let sa ← useSlot fvarArgs[0]! "operand"
+      let sb ← useSlot fvarArgs[1]! "operand"
+      let d ← slotOf fvar
+      return #[s!"(sub {d} {sa} {sb})"]
+    else if let some (ui, 1) := calls ``Char.utf8Size then
+      let sa ← useSlot fvarArgs[0]! "operand"
+      let sc ← useSlot fvarArgs[1]! "operand"
+      let t ← freshSlot
+      let d ← slotOf fvar
+      notNat  -- as the applied closure was: the scan reads strings, it has no small-Nat form
+      return #[s!"(call {t} {ui} {sc})", s!"(add {d} {sa} {t})"]
   -- Binary arithmetic `instHOp ◾ inst a b`: the instance constant (an FVar bound by its erased const) picks
   -- the Nat op or the Int helper. Any other instance refuses, so no type is lowered as another.
   if n == ``instHAdd || n == ``instHSub || n == ``instHMul || n == ``instHDiv || n == ``instHMod then
