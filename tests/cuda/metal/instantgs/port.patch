@@ -1,0 +1,135 @@
+Changes to InstantGS (github.com/jonggul2/InstantGS at e2a14b9, Apache-2.0) for Metal, docs/notes/cuda-metal.md.
+
+diff --git a/instantgs/rasterizer/binning.cu b/instantgs/rasterizer/binning.cu
+index 63f49b0..25279e5 100644
+--- a/instantgs/rasterizer/binning.cu
++++ b/instantgs/rasterizer/binning.cu
+@@ -314,6 +314,37 @@ static unsigned int identifyTileRangesGrid(int cap, int sms)
+ 	return blocks < limit ? blocks : limit;
+ }
+ 
++// Each block's bucket count, for countTileBucketsCUDA<true> to add up: a launch of its own, so that no block waits for
++// another (a lookback needs forward progress between blocks, which Apple's GPUs do not promise).
++__global__ void __launch_bounds__(kBucketOffsetThreads) sumTileBucketsCUDA(
++	const int T, const uint2* __restrict__ ranges, const ImageTileSplitRule rule, unsigned long long* __restrict__ status)
++{
++	using BlockScan = cub::BlockScan<uint32_t, kBucketOffsetThreads>;
++	__shared__ typename BlockScan::TempStorage scan_storage;
++	__shared__ int shift_s;
++	if (threadIdx.x == 0)
++	{
++		const unsigned int count = rule.d_count == nullptr ? rule.cap : clampedCount(rule.d_count, rule.cap);
++		shift_s = imageTileSplitPlan(count, rule).bucket_shift;
++	}
++	__syncthreads();
++	const uint32_t first = blockIdx.x * kBucketOffsetTiles + threadIdx.x * kBucketOffsetItems;
++	uint32_t run = 0;
++	#pragma unroll
++	for (int k = 0; k < kBucketOffsetItems; ++k)
++	{
++		const uint32_t idx = first + k;
++		if (idx >= (uint32_t)T)
++			break;
++		const uint2 range = ranges[idx];
++		run += (range.y - range.x + FORWARD::bucketSpan<uint32_t>(shift_s) - 1u) >> shift_s;
++	}
++	uint32_t offset, aggregate;
++	BlockScan(scan_storage).ExclusiveSum(run, offset, aggregate);
++	if (threadIdx.x == 0)
++		status[blockIdx.x] = aggregate;
++}
++
+ template <bool OFFSETS>
+ __global__ void __launch_bounds__(kBucketOffsetThreads) countTileBucketsCUDA(
+ 	const int T, const uint2* __restrict__ ranges, uint32_t* __restrict__ bucket_offsets,
+@@ -321,11 +352,9 @@ __global__ void __launch_bounds__(kBucketOffsetThreads) countTileBucketsCUDA(
+ {
+ 	using BlockScan = cub::BlockScan<uint32_t, kBucketOffsetThreads>;
+ 	__shared__ typename BlockScan::TempStorage scan_storage;
+-	__shared__ uint32_t block_s, before_s, tile_split_len_s, tile_split_depth_s;
++	__shared__ uint32_t before_s, tile_split_len_s, tile_split_depth_s;
+ 	__shared__ int shift_s;
+-	if (OFFSETS && threadIdx.x == 0)
+-		block_s = atomicAdd(reinterpret_cast<unsigned int*>(status + gridDim.x), 1u);
+-	else if (threadIdx.x == 32)
++	if (threadIdx.x == 32)
+ 	{
+ 		const unsigned int count = rule.d_count == nullptr ? rule.cap : clampedCount(rule.d_count, rule.cap);
+ 		const ImageTileSplitPlan image_plan = imageTileSplitPlan(count, rule);
+@@ -336,7 +365,7 @@ __global__ void __launch_bounds__(kBucketOffsetThreads) countTileBucketsCUDA(
+ 			*plan.image_plan = make_uint2(image_plan.tile_split_len, (uint32_t)image_plan.bucket_shift);
+ 	}
+ 	__syncthreads();
+-	const uint32_t block = OFFSETS ? block_s : blockIdx.x;
++	const uint32_t block = blockIdx.x;
+ 	const int bucket_shift = shift_s;
+ 	const uint32_t tile_split_len = tile_split_len_s;
+ 	const uint32_t tile_split_depth = tile_split_depth_s;
+@@ -378,24 +407,9 @@ __global__ void __launch_bounds__(kBucketOffsetThreads) countTileBucketsCUDA(
+ 	BlockScan(scan_storage).ExclusiveSum(run, offset, aggregate);
+ 	if (threadIdx.x == 0)
+ 	{
+-		constexpr unsigned long long empty = 0ull, partial = 1ull, inclusive = 2ull;
+-		constexpr int status_shift = 32;
+ 		uint32_t before = 0;
+-		if (block > 0)
+-		{
+-			atomicExch(status + block, (partial << status_shift) | aggregate);
+-			for (int j = (int)block - 1; j >= 0; --j)
+-			{
+-				unsigned long long word;
+-				do
+-					word = *reinterpret_cast<volatile unsigned long long*>(status + j);
+-				while ((word >> status_shift) == empty);
+-				before += (uint32_t)word;
+-				if ((word >> status_shift) == inclusive)
+-					break;
+-			}
+-		}
+-		atomicExch(status + block, (inclusive << status_shift) | (before + aggregate));
++		for (uint32_t j = 0; j < block; ++j)
++			before += (uint32_t)status[j];
+ 		before_s = before;
+ 	}
+ 	__syncthreads();
+@@ -582,6 +596,9 @@ void CudaRasterizer::recordTileRanges(launch_graph::List& list, const BinningSta
+ void CudaRasterizer::recordBucketOffsets(launch_graph::List& list, int num_tiles, const ImageState& image,
+ 	const ImageTileSplitRule& rule, const TileSplitPlan& tile_split, bool offsets)
+ {
++	if (offsets)
++		list.add(sumTileBucketsCUDA, dim3(bucketOffsetBlocks(num_tiles)), dim3(kBucketOffsetThreads), 0u, num_tiles,
++			image.ranges, rule, image.bucket_scan_status);
+ 	list.add(offsets ? countTileBucketsCUDA<true> : countTileBucketsCUDA<false>, dim3(bucketOffsetBlocks(num_tiles)),
+ 		dim3(kBucketOffsetThreads), 0u, num_tiles, image.ranges, image.bucket_offsets, rule, tile_split,
+ 		image.bucket_scan_status);
+@@ -620,7 +637,7 @@ void CudaRasterizer::recordBucketWorkOrder(launch_graph::List& list, const Image
+ void CudaRasterizer::loadTrainingKernels(int B, const LoadScratch& scratch)
+ {
+ 	constexpr const char* kLoad = "rasterizer kernel load";
+-	loadKernels(kLoad, fillPrologueCUDA, identifyTileRangesAndRankTies, countTileBucketsCUDA<true>,
++	loadKernels(kLoad, fillPrologueCUDA, identifyTileRangesAndRankTies, sumTileBucketsCUDA, countTileBucketsCUDA<true>,
+ 		publishPairCountCUDA, bucketWorkOrderCUDA);
+ 	dispatchBatch<1>(B, [](auto b) {
+ 		constexpr int batch = decltype(b)::value;
+diff --git a/instantgs/rasterizer/kernels.h b/instantgs/rasterizer/kernels.h
+index 0a4242f..b2077dc 100644
+--- a/instantgs/rasterizer/kernels.h
++++ b/instantgs/rasterizer/kernels.h
+@@ -249,7 +249,7 @@ struct ImageTileSplitRule
+ 	unsigned int cap;
+ 	uint32_t tile_split_min;
+ 	uint32_t pairs_per_tile_split;
+-	double depth_factor;
++	float depth_factor;   // Metal has no double
+ 	uint32_t light_pairs;
+ 	uint32_t heavy_pairs;
+ };
+@@ -268,7 +268,7 @@ __host__ __device__ __forceinline__ ImageTileSplitPlan imageTileSplitPlan(const
+ 	const uint32_t blocks = pairs / m + (pairs % m + (uint32_t)(BLOCK_SIZE - 1) * r.pairs_per_tile_split) / m;
+ 	const uint32_t len = blocks * (uint32_t)BLOCK_SIZE;
+ 	p.tile_split_len = len > r.tile_split_min ? len : r.tile_split_min;
+-	p.tile_split_depth = (uint32_t)(r.depth_factor * (double)p.tile_split_len);
++	p.tile_split_depth = (uint32_t)(r.depth_factor * (float)p.tile_split_len);
+ 	p.bucket_shift = pairs < r.light_pairs ? kMinBucketShift : pairs >= r.heavy_pairs ? kMaxBucketShift
+ 		: kMidBucketShift;
+ 	return p;

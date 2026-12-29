@@ -45,14 +45,17 @@ How the model of CUDA maps:
 
 ## InstantGS
 
-Upstream InstantGS (jonggul2/InstantGS at e2a14b9) was compiled file by file, and its kernels' shaders compiled on an M4,
-without running anything (`tests/cuda/metal/instantgs.sh`, which CI runs). 11 of the 13 device files of the trainer build (the viewer's was not tried). The others:
+Upstream InstantGS (jonggul2/InstantGS at e2a14b9) with `tests/cuda/metal/instantgs/port.patch` has all 13 device files of
+the trainer building for Metal, and their kernels' shaders compiling on an M4 (the viewer's file was not tried).
+`tests/cuda/metal/instantgs.sh` checks this, and CI runs it.
 
-- `rasterizer/binning.cu`: a lookback over blocks in 64-bit words (`atomicExch`), and `double` in `imageTileSplitPlan`
-  (`rasterizer/kernels.h`). Apple's GPUs also promise no forward progress between threadgroups, which a lookback's wait needs.
-- `common/radix_sort.cu`: CUB's onesweep agents, refused on every target. `tests/cuda/metal/instantgs/radix_sort.cu` replaces
-  it, behind the same header: a stable sort without a lookback, three launches a pass, checked against `std::stable_sort` on an
-  M4. Its speed has not been measured, and the trainer has not been run with it.
+What the port changes:
 
-The Vulkan port of InstantGS has its own sort without lookback and its own host side (PyTorch on a `PrivateUse1` device); it has not
-been tried here.
+- `common/radix_sort.cu` is replaced by `tests/cuda/metal/instantgs/radix_sort.cu`: upstream's uses CUB's onesweep agents,
+  which no target lowers. A stable sort without a lookback, three launches a pass.
+- `rasterizer/binning.cu`: the lookback that gives each block the buckets before it is a launch of each block's total and a
+  sum of them. Apple's GPUs promise no forward progress between threadgroups, which a lookback's wait needs.
+- `ImageTileSplitRule::depth_factor` is a `float`.
+
+The sort and the bucket offsets are run and checked against the CPU; nothing else of InstantGS has been run. Their speed has
+not been measured. Training needs InstantGS's host side on PyTorch's MPS device, which is not done.
