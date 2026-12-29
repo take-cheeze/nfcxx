@@ -542,7 +542,8 @@ void finish_diags(const SourceBuffer &buf, std::vector<Diagnostic> &diags, const
                   const CheckFilter &check_filter, const CheckFilter &werror_filter, FileResult &res) {
   const std::string path = absolute_path(buf.path);
   auto keep = [&](Diagnostic &d, bool werror) {
-    if (!line_passes(opts.line_filter, path, d.line)) {
+    /* --line-filter does not hide a broken NOLINT block. */
+    if (d.check != "clang-tidy-nolint" && !line_passes(opts.line_filter, path, d.line)) {
       ++res.line_filtered;
       return;
     }
