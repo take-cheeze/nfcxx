@@ -916,9 +916,13 @@ FileResult process_single_file(const std::string &file_path,
       if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
-                                   /* use-auto's finding is at the type before the name. */
-                                   return o.check == d.check && o.line == d.line &&
-                                          (d.check == "modernize-use-auto" ? o.col <= d.col : o.col == d.col);
+                                   /* use-auto's finding is at the type before the name, and only
+                                      the one about a cast is withdrawn. */
+                                   if (d.check == "modernize-use-auto") {
+                                     return o.check == d.check && o.line == d.line && o.col <= d.col &&
+                                            o.message.find(" cast ") != std::string::npos;
+                                   }
+                                   return o.check == d.check && o.line == d.line && o.col == d.col;
                                  }),
                   to->end());
       } else {

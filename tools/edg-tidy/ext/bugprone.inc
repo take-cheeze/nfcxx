@@ -285,6 +285,10 @@ struct Walker {
   void constant(a_constant_ptr c) {
     if (c == NULL) return;
     if (c->expr != NULL && (c->expr->kind == enk_operation || c->expr->kind == enk_temp_init)) expr(c->expr);
+    /* A folded cast keeps what was written one constant down. */
+    if (c->expr != NULL && c->expr->kind == enk_constant && c->expr->variant.constant.ptr != c) {
+      constant(c->expr->variant.constant.ptr);
+    }
     if (c->kind == ck_aggregate) {
       for (a_constant_ptr m = c->variant.aggregate.first_constant; m != NULL; m = m->next) {
         if (m->kind == ck_dynamic_init) v.element(m->variant.dynamic_init.ptr);

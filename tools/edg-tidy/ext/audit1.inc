@@ -1537,6 +1537,13 @@ struct Checks : bp::Visitor {
     if (routine != NULL && !var->is_parameter) g_locals.insert(var);
     if (!here(&var->source_corresp.decl_position)) return;
     header_static(var);
+    /* A constructor call folded at compile time, as a constexpr one is. */
+    a_constant_ptr c = d != NULL ? (d->kind == dik_constant ? d->variant.constant.ptr : NULL)
+                                 : (var->init_kind == initk_static ? var->initializer.constant : NULL);
+    if (c != NULL && c->expr != NULL && c->expr->kind == enk_initializer) {
+      a_dynamic_init_ptr folded = c->expr->variant.initializer.dyn_init;
+      if (folded != NULL && folded->kind == dik_constructor) string_ctor(folded, &var->source_corresp.decl_position);
+    }
     if (d == NULL) return;
     if (d->kind == dik_constructor && is_engine(var->type)) {
       a_source_position at = var->source_corresp.decl_position;

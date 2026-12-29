@@ -929,6 +929,19 @@ static void check_enum_inits(a_routine_ptr r) {
   }
 }
 
+/* performance-no-int-to-ptr in a constant initializer, which the bridge's own
+   walk does not enter: a named constant is not a literal address. */
+static void check_named_address(an_expr_node_ptr e) {
+  if (!is_op(e, eok_cast)) return;
+  a_type_ptr to = skip(e->type);
+  an_expr_node_ptr in = operands(e);
+  if (to == NULL || to->kind != tk_pointer || to->variant.pointer.is_reference || in == NULL) return;
+  if (in->kind == enk_constant && in->variant.constant.ptr != NULL) in = in->variant.constant.ptr->expr;
+  if (in == NULL || in->kind != enk_variable || skip(in->type)->kind != tk_integer) return;
+  a_source_position pos = e->expr_range.start;
+  tidy_report(&pos, "performance-no-int-to-ptr", "integer to pointer cast pessimizes optimization opportunities");
+}
+
 /* ---- the visitor ---- */
 
 struct BodyChecks : Visitor {
@@ -1009,6 +1022,7 @@ struct BodyChecks : Visitor {
     }
     if (e->kind != enk_operation) return;
     an_expr_node_ptr l = operands(e), r = l != NULL ? l->next : NULL;
+    check_named_address(e);
     check_enum_or(e);
     check_poly_arithmetic(e);
     check_pmf_compare(e);

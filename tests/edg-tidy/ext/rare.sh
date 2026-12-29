@@ -86,9 +86,11 @@ struct A {
 struct B { int x; std::function<void()> f = [this] { x++; }; B(const B&) = delete; B(B&&) = delete; };
 struct C { int x; std::function<void()> f; C() { f = [this]{ x = 1; }; } };
 struct D { int x; int y = [this] { return x; }(); };
+class E { int x; std::function<void()> f = [=] { x = 2; }; };
 EOF
 rare_case bugprone-capturing-this-in-member-variable c++17 <<'EOF'
 6:11 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+11:44 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
 EOF
 
 cat > "$TMP/rare/bugprone-casting-through-void.cpp" <<'EOF'
@@ -102,7 +104,7 @@ void f(A* a) {
   auto* g = static_cast<B*>(v);
   auto* h = static_cast<const B*>(static_cast<const void*>(a));
   typedef void V;
-
+  auto* i = static_cast<B*>(static_cast<V*>(a));
 }
 EOF
 rare_case bugprone-casting-through-void c++17 <<'EOF'
@@ -111,6 +113,7 @@ rare_case bugprone-casting-through-void c++17 <<'EOF'
 5:17 do not cast 'A *' to 'B *' through 'void *'; use reinterpret_cast instead
 6:29 do not cast 'A *' to 'B *' through 'void *'; use reinterpret_cast instead
 9:35 do not cast 'A *' to 'const B *' through 'const void *'; use reinterpret_cast instead
+11:29 do not cast 'A *' to 'B *' through 'V *' (aka 'void *'); use reinterpret_cast instead
 EOF
 
 cat > "$TMP/rare/bugprone-chained-comparison.cpp" <<'EOF'
@@ -347,6 +350,7 @@ void f(std::vector<int>& v, std::deque<int>& d, std::string& s, std::vector<int>
 template <class T> void g(T& v) { v.erase(std::remove(v.begin(), v.end(), 1)); }
 void h(std::vector<int>& v) { g(v); }
 #define ERASE(v) v.erase(std::remove(v.begin(), v.end(), 1))
+void i(std::vector<int>& v) { ERASE(v); }
 EOF
 rare_case bugprone-inaccurate-erase c++17 <<'EOF'
 6:3 this call will remove at most one item even when multiple items should be removed
@@ -354,6 +358,7 @@ rare_case bugprone-inaccurate-erase c++17 <<'EOF'
 8:3 this call will remove at most one item even when multiple items should be removed
 10:3 this call will remove at most one item even when multiple items should be removed
 11:3 this call will remove at most one item even when multiple items should be removed
+16:37 this call will remove at most one item even when multiple items should be removed
 EOF
 
 cat > "$TMP/rare/bugprone-inc-dec-in-conditions.cpp" <<'EOF'
@@ -442,7 +447,7 @@ void f(int n, int* p) {
   int e = 0;
   while (e < 10) { if (g()) return; }
   const int lim = 5; int m = 0;
-
+  while (m < lim) {}
 }
 EOF
 rare_case bugprone-infinite-loop c++17 <<'EOF'
@@ -451,6 +456,7 @@ rare_case bugprone-infinite-loop c++17 <<'EOF'
 8:3 this loop is infinite; none of its condition variables (k) are updated in the loop body
 10:3 this loop is infinite; none of its condition variables (a) are updated in the loop body
 18:3 this loop is infinite; none of its condition variables (s) are updated in the loop body
+25:3 this loop is infinite; none of its condition variables (m, lim) are updated in the loop body
 EOF
 
 cat > "$TMP/rare/bugprone-integer-division.cpp" <<'EOF'
@@ -807,12 +813,12 @@ void f(std::optional<int> o, std::optional<long> p) {
   take(*o);
   take(o.value_or(0));
   std::optional<int> a = *o;
-
+  std::optional<int> b{o.value()};
   a = *o;
   take2(*o);
   std::optional<long> c = *o;
   take(*p);
-
+  if (o) take(std::move(*o));
 }
 std::optional<int> g(std::optional<int> o) { return *o; }
 EOF
@@ -820,7 +826,9 @@ rare_case bugprone-optional-value-conversion c++17 <<'EOF'
 5:8 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
 6:8 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
 8:26 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
+9:22 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
 10:7 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
+14:15 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
 16:53 conversion from 'std::optional<int>' into 'int' and back into 'std::optional<int>', remove potentially error-prone optional dereference
 EOF
 
@@ -1001,7 +1009,7 @@ void f(signed char s, char c, unsigned char u) {
   int e = u;
   int t[10]; t[s] = 1;
   long g = s + 1;
-
+  int h{s};
 }
 EOF
 rare_case bugprone-signed-char-misuse c++17 <<'EOF'
@@ -1056,7 +1064,7 @@ void f(std::vector<int>& v, std::string s, C c, N n, std::array<int,2> a) {
   s.empty();
   c.empty();
   n.empty();
-
+  a.empty();
   std::empty(v);
   bool b = v.empty();
   (void)v.empty();
@@ -1071,6 +1079,7 @@ rare_case bugprone-standalone-empty c++17 <<'EOF'
 8:3 ignoring the result of 'empty()'
 9:3 ignoring the result of 'empty()'
 10:3 ignoring the result of 'empty()'
+11:3 ignoring the result of 'empty()'
 12:3 ignoring the result of 'std::empty'
 17:11 ignoring the result of 'empty()'
 19:95 ignoring the result of 'q::empty'; did you mean 'clear()'?
@@ -1092,8 +1101,8 @@ void f(const char* p, int n) {
   std::string j("abc", 3);
   std::string k(p, 0);
   std::string_view l(p, 0);
-
-
+  std::string_view m("abc", -1);
+  std::string_view o("abc", 100);
   std::string q(n, 'x');
   std::string r(40, '\0');
   const char* z = nullptr;
@@ -1113,6 +1122,8 @@ rare_case bugprone-string-constructor c++17 <<'EOF'
 11:15 length is bigger than string literal size
 13:15 constructor creating an empty string
 14:20 constructor creating an empty string
+15:20 negative value used as length parameter
+16:20 length is bigger than string literal size
 21:15 constructing string from nullptr is undefined behaviour
 22:15 constructing string from nullptr is undefined behaviour
 25:28 constructing string from nullptr is undefined behaviour
@@ -1165,7 +1176,7 @@ void f(std::string_view p) {
   bool x = nullptr < p;
   auto y = static_cast<std::string_view>(nullptr);
   auto z = std::string_view(nullptr);
-
+  std::string_view arr[] = {nullptr, ""};
   g({nullptr});
 }
 EOF
@@ -1303,12 +1314,13 @@ void f(int n, long m, unsigned long u) {
   for (int i = 0; i < n; ++i) {}
   for (unsigned i = 0; i < u; i++) {}
   for (char c = 0; c < 100; ++c) {}
-
+  for (short s = 0; s < sizeof(int); ++s) {}
   for (short i = 10; i >= -n; --i) {}
 }
 EOF
 rare_case bugprone-too-small-loop-variable c++17 <<'EOF'
 2:21 loop variable has narrower type 'short' than iteration's upper bound 'int'
+7:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
 EOF
 
 cat > "$TMP/rare/bugprone-undelegated-constructor.cpp" <<'EOF'
@@ -1318,10 +1330,12 @@ struct A { A(); A(int); int x;
 A::A() { A(1); }
 A::A(int v) { x = v; A a(); }
 struct B { B(); B(int) { B(); } void f() { B(2); B b = B(); } static B make() { B(); return B(); } };
+struct C : B { C() { B(1); } };
 EOF
 rare_case bugprone-undelegated-constructor c++17 <<'EOF'
 4:10 did you intend to call a delegated constructor? A temporary object is created here instead
 6:26 did you intend to call a delegated constructor? A temporary object is created here instead
+7:22 did you intend to call a delegated constructor? A temporary object is created here instead
 EOF
 
 cat > "$TMP/rare/bugprone-unhandled-exception-at-new.cpp" <<'EOF'
@@ -1476,11 +1490,13 @@ EOF
 cat > "$TMP/rare/bugprone-virtual-near-miss.cpp" <<'EOF'
 struct B { virtual void func(); virtual void func(int); virtual void compute() const; };
 struct D : B { void funk(); void fun(); void compute(); void Func(); };
+struct E : B { virtual void funk(int); };
 EOF
 rare_case bugprone-virtual-near-miss c++17 <<'EOF'
 2:16 method 'D::funk' has a similar name and the same signature as virtual method 'B::func'; did you mean to override it?
 2:29 method 'D::fun' has a similar name and the same signature as virtual method 'B::func'; did you mean to override it?
 2:57 method 'D::Func' has a similar name and the same signature as virtual method 'B::func'; did you mean to override it?
+3:16 method 'E::funk' has a similar name and the same signature as virtual method 'B::func'; did you mean to override it?
 EOF
 
 cat > "$TMP/rare/cert-err33-c.cpp" <<'EOF'
@@ -1571,7 +1587,7 @@ int i = g();
 int j = 1;
 void f() { static A local; static std::string t = "x"; }
 struct D { static std::string m; };
-
+std::string D::m = "q";
 std::string* p = new std::string;
 auto l = []{};
 constexpr int z = 3;
@@ -1585,6 +1601,7 @@ rare_case cert-err58-cpp c++17 <<'EOF'
 14:17 initialization of 'a4' with static storage duration may throw an exception that cannot be caught
 14:39 initialization of 'k' with static storage duration may throw an exception that cannot be caught
 16:5 initialization of 'i' with static storage duration may throw an exception that cannot be caught
+20:16 initialization of 'm' with static storage duration may throw an exception that cannot be caught
 21:14 initialization of 'p' with static storage duration may throw an exception that cannot be caught
 EOF
 
@@ -1674,11 +1691,12 @@ struct A { int x; int* p;
   A& operator=(const A& o) { const_cast<A&>(o).p = nullptr; return *this; }
 };
 struct B { int x; B(B& o) : x(o.x) { o.x = 0; } B& operator=(B& o) { o.x++; return *this; } };
-
+struct C { mutable int m; int x; C(const C& o) { o.m = 1; } };
 struct D { int x; D(D& o) { ++o.x; o.reset(); } void reset(); };
 EOF
 rare_case cert-oop58-cpp c++17 <<'EOF'
 5:38 mutating copied object
+6:50 mutating copied object
 EOF
 
 cat > "$TMP/rare/cert-str34-c.cpp" <<'EOF'
@@ -1691,7 +1709,7 @@ void f(signed char s, char c, unsigned char u) {
   int e = u;
   int t[10]; t[s] = 1;
   long g = s + 1;
-
+  int h{s};
 }
 EOF
 rare_case cert-str34-c c++17 <<'EOF'
@@ -1717,6 +1735,7 @@ void f(S s, char* p) {
   auto fp = &std::rand;
   strerror(1);
 }
+namespace n { int rand(); void g() { rand(); } }
 EOF
 rare_case concurrency-mt-unsafe c++17 <<'EOF'
 6:3 function is not thread safe
@@ -1835,7 +1854,7 @@ cat > "$TMP/rare/modernize-macro-to-enum.cpp" <<'EOF'
 
 #define STR "x"
 
-
+#define F 0x10
 #define G 1.5
 #define H 'c'
 #ifdef Z
@@ -1856,6 +1875,8 @@ rare_case modernize-macro-to-enum c++17 <<'EOF'
 5:1 replace macro with enum
 5:9 macro 'D' defines an integral constant; prefer an enum instead
 6:9 macro 'E' defines an integral constant; prefer an enum instead
+10:1 replace macro with enum
+10:9 macro 'F' defines an integral constant; prefer an enum instead
 19:1 replace macro with enum
 19:9 macro 'L' defines an integral constant; prefer an enum instead
 20:9 macro 'M' defines an integral constant; prefer an enum instead
@@ -2002,9 +2023,9 @@ cat > "$TMP/rare/modernize-replace-auto-ptr.cpp" <<'EOF'
 void take(std::auto_ptr<int>);
 std::auto_ptr<int> make();
 void f(std::auto_ptr<int> a) {
-
-
-
+  std::auto_ptr<int> b = a;
+  b = a;
+  take(a);
   typedef std::auto_ptr<int> T;
   std::auto_ptr<int> c(make());
   using std::auto_ptr;
@@ -2015,6 +2036,10 @@ rare_case modernize-replace-auto-ptr c++14 <<'EOF'
 4:16 auto_ptr is deprecated, use unique_ptr instead
 5:6 auto_ptr is deprecated, use unique_ptr instead
 6:13 auto_ptr is deprecated, use unique_ptr instead
+7:8 auto_ptr is deprecated, use unique_ptr instead
+7:26 use std::move to transfer ownership
+8:7 use std::move to transfer ownership
+9:8 use std::move to transfer ownership
 10:16 auto_ptr is deprecated, use unique_ptr instead
 11:8 auto_ptr is deprecated, use unique_ptr instead
 12:14 auto_ptr is deprecated, use unique_ptr instead
@@ -2494,8 +2519,7 @@ EOF
 rare_case performance-use-std-move c++17 <<'EOF'
 EOF
 
-# A literal address is accepted, a computed one is not. (clang-tidy also reports
-# line 6, a named constant, which edg-tidy misses.)
+# A literal address is accepted, a computed one or a named constant is not.
 cat > "$TMP/rare/int-to-ptr-constants.cpp" <<'CPP'
 constexpr long K = 64;
 #define ADDR 0x2000
@@ -2510,4 +2534,361 @@ void f(long y) {
   void* z = (void*)0;
 }
 CPP
-assert_eq "no-int-to-ptr on constant operands" "$("$BIN" --semantic --checks='-*,performance-no-int-to-ptr' "$TMP/rare/int-to-ptr-constants.cpp" -- -std=c++17 | cut -d: -f2 | tr '\n' ' ')" "5 8 9 10 "
+assert_eq "no-int-to-ptr on constant operands" "$("$BIN" --semantic --checks='-*,performance-no-int-to-ptr' "$TMP/rare/int-to-ptr-constants.cpp" -- -std=c++17 | cut -d: -f2 | tr '\n' ' ')" "5 6 8 9 10 "
+
+cat > "$TMP/rare/bugprone-compare-pointer-to-member-virtual-function.cpp" <<'EOF'
+struct A { virtual void f(); void g(); virtual ~A(); };
+struct B : A { void h(); void f() override; };
+struct C : A { };
+using P = void (A::*)();
+bool t1(P p) { return p == &A::f; }
+bool t2(P p) { return &A::f != p; }
+bool t3(P p) { return p == &A::g; }
+bool t4() { return &A::g == &A::f; }
+bool t5(void (B::*p)()) { return p == &B::f; }
+bool t6(void (C::*p)()) { return p == &C::f; }
+bool t7(P p) { return p == nullptr; }
+template <class T> bool t8(P p) { return p == &T::f; }
+bool u(P p) { return t8<A>(p); }
+EOF
+rare_case bugprone-compare-pointer-to-member-virtual-function c++17 <<'EOF'
+5:25 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+6:29 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+7:25 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+8:26 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+9:36 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+10:36 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+12:44 comparing a pointer to member virtual function with other pointer is unspecified behavior, only compare it with a null-pointer constant for equality.
+EOF
+
+cat > "$TMP/rare/bugprone-incorrect-enable-shared-from-this.cpp" <<'EOF'
+#include <memory>
+struct A : std::enable_shared_from_this<A> {};
+class B : private std::enable_shared_from_this<B> {};
+class C : std::enable_shared_from_this<C> {};
+struct D : protected std::enable_shared_from_this<D> {};
+struct E : public B {};
+template <class T> struct F : private std::enable_shared_from_this<T> {};
+class G : virtual std::enable_shared_from_this<G> {};
+struct H : private A {};
+F<int> f;
+EOF
+rare_case bugprone-incorrect-enable-shared-from-this c++17 <<'EOF'
+3:7 'B' is not publicly inheriting from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+4:7 'C' is not publicly inheriting from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+5:8 'D' is not publicly inheriting from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+7:27 'F<int>' is not publicly inheriting from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+8:7 'G' is not publicly inheriting from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+9:8 'H' is not publicly inheriting from 'A' which inherits from 'std::enable_shared_from_this', which will cause unintended behaviour when using 'shared_from_this'; make the inheritance public
+EOF
+
+cat > "$TMP/rare/bugprone-invalid-enum-default-initialization.cpp" <<'EOF'
+enum A { A1 = 1, A2 };
+enum class B { X = 5 };
+enum C { C0, C1 };
+struct S { A a; B b{}; C c; };
+void f() {
+  A a{};
+  B b = B();
+  C c{};
+  S s{};
+  A arr[3] = {};
+  B x = static_cast<B>(0);
+  A y = A();
+  B z{};
+  A u;
+}
+struct T { A a = A(); B b; T() : b() {} };
+EOF
+rare_case bugprone-invalid-enum-default-initialization c++17 <<'EOF'
+4:20 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+6:6 enum value of type 'A' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+7:9 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+9:6 enum value of type 'A' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+10:14 enum value of type 'A' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+12:9 enum value of type 'A' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+13:6 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+16:18 enum value of type 'A' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+16:35 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+EOF
+
+cat > "$TMP/rare/bugprone-parent-virtual-call.cpp" <<'EOF'
+struct A { virtual void f(); void g(); };
+struct B : A { void f() override; };
+struct C : B { void f() override { A::f(); B::f(); A::g(); this->A::f(); } };
+namespace n { struct X { virtual int v(int); }; struct Y : X { int v(int) override; }; struct Z : Y { int v(int i) override { return X::v(i) + Y::v(i); } }; }
+
+
+typedef A AA;
+struct D : B { void h() { AA::f(); } };
+EOF
+rare_case bugprone-parent-virtual-call c++17 <<'EOF'
+3:36 qualified name 'A::f' refers to a member overridden in subclass; did you mean 'B'?
+3:66 qualified name 'this->A::f' refers to a member overridden in subclass; did you mean 'B'?
+4:134 qualified name 'X::v' refers to a member overridden in subclass; did you mean 'n::Y'?
+8:27 qualified name 'AA::f' refers to a member overridden in subclass; did you mean 'B'?
+EOF
+
+# Only an instantiated body is there to look at.
+cat > "$TMP/rare/bugprone-parent-virtual-call.cpp" <<'EOF'
+struct A { virtual void f(); };
+struct B : A { void f() override; };
+template <class T> struct TB : T { void g() { A::f(); this->A::f(); } };
+void use(TB<B>& t) { t.g(); }
+EOF
+rare_case bugprone-parent-virtual-call c++17 <<'EOF'
+3:47 qualified name 'A::f' refers to a member overridden in subclass; did you mean 'B'?
+3:61 qualified name 'this->A::f' refers to a member overridden in subclass; did you mean 'B'?
+EOF
+
+cat > "$TMP/rare/bugprone-invalid-enum-default-initialization.cpp" <<'EOF'
+enum class B { X = 5 };
+struct S { B a = {}; B b{B()}; B c = B{}; B d = static_cast<B>(0); B e[2] = {}; B f = B::X; B g; };
+struct T { B b; B c; T() : b{}, c(B()) {} };
+struct U { B b; B c[3]; U() : b(), c{} {} };
+struct V { B b; V(int) : b(B::X) {} V() : b{} {} };
+template <class X> struct W { B b{}; W() : b() {} };
+W<int> w;
+struct P { B m; }; struct Q { P p{}; P q = P(); P r; Q() : r() {} };
+EOF
+rare_case bugprone-invalid-enum-default-initialization c++17 <<'EOF'
+2:18 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+2:26 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+2:39 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+2:77 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+3:29 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+3:35 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+4:32 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+4:37 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+5:44 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+6:34 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+6:45 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+8:34 enum value of type 'B' initialized with invalid value of 0, enum doesn't have a zero-value enumerator
+EOF
+
+cat > "$TMP/rare/bugprone-capturing-this-in-member-variable.cpp" <<'EOF'
+#include <functional>
+struct A { int x; std::function<void()> f = [this] { x++; }; A() {} };
+struct B { int x; std::function<void()> f = [this] { x++; }; };
+struct C { int x; std::function<void()> f = [this] { x++; }; C(int) {} };
+struct D { int x; std::function<void()> f = [this] { x++; }; D() = default; };
+struct E { int x; std::function<void()> f{[this] { x++; }}; };
+struct F { int x; std::function<void()> f = [this] { x++; }; F& operator=(const F&) = delete; };
+struct G { int x; std::function<void()> f = [this] { x++; }; G(const G&) = delete; };
+struct H { int x; std::function<void()> f = [=] { x++; }; std::function<void()> g = [&] { x++; }; };
+struct I { int x; std::function<void()> f = std::function<void()>([this] { x++; }); };
+struct J { int x; static std::function<void()> f; };
+template <class T> struct K { int x; std::function<void()> f = [this] { x++; }; };
+K<int> k;
+struct L { int x; decltype([] {}) m; };
+void g() { B b; H h; E e; }
+EOF
+rare_case bugprone-capturing-this-in-member-variable c++20 <<'EOF'
+2:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+3:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+4:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+5:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+6:43 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+7:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+8:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+9:45 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+10:67 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+12:64 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+EOF
+
+cat > "$TMP/rare/bugprone-capturing-this-in-member-variable.cpp" <<'EOF'
+#include <functional>
+struct X1 { int x; std::function<void()> f = [this] { x++; }; X1(const X1&) = delete; };
+struct X2 { int x; std::function<void()> f = [this] { x++; }; X2(X2&&) = delete; };
+struct X3 { int x; std::function<void()> f = [this] { x++; }; X3(const X3&); X3(X3&&); };
+struct X4 { int x; std::function<void()> f = [this] { x++; }; X4(const X4&) = delete; X4(X4&&) = delete; };
+struct X5 { int x; std::function<void()> f = [this] { x++; }; X5(const X5&) = default; X5(X5&&) = default; };
+struct X6 { int x; std::function<void()> f = [this] { x++; }; X6(const X6&) = delete; X6(X6&&) = default; };
+struct X7 { int x; std::function<void()> f = [this] { x++; }; X7& operator=(const X7&) = delete; X7& operator=(X7&&) = delete; };
+struct X8 { int x; std::function<void()> f = [this] { x++; }; X8(const X8&) = delete; X8& operator=(X8&&) = delete; };
+struct X9 { int x; std::function<void()> f = [this] { x++; }; X9(const X9&);  };
+struct X10 { int x; std::function<void()> f = [this] { x++; }; X10(X10&&); X10(const X10&) = delete; };
+EOF
+rare_case bugprone-capturing-this-in-member-variable c++20 <<'EOF'
+2:46 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+6:46 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+7:46 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+10:46 'this' captured by a lambda and stored in a class member variable; disable implicit class copying/moving to prevent potential use-after-free
+EOF
+
+cat > "$TMP/rare/bugprone-stringview-nullptr.cpp" <<'EOF'
+#include <string_view>
+#include <vector>
+struct S { std::string_view a; std::string_view b; };
+void g(S);
+void f() {
+  std::string_view arr[] = {nullptr, ""};
+  std::string_view arr2[2] = {std::string_view(nullptr)};
+  S s{nullptr, nullptr};
+  S t = {"", nullptr};
+  std::vector<std::string_view> v{nullptr};
+  std::string_view arr3[1][1] = {{nullptr}};
+  S u[] = {{nullptr}};
+  g({nullptr});
+  auto* p = new std::string_view[1]{nullptr};
+}
+EOF
+rare_case bugprone-stringview-nullptr c++17 <<'EOF'
+7:48 constructing basic_string_view from null is undefined; replace with the default constructor
+EOF
+
+cat > "$TMP/rare/bugprone-too-small-loop-variable.cpp" <<'EOF'
+int a[10]; long arr[5];
+constexpr long K = 5; const int L = 100000; constexpr unsigned long Big = 100;
+enum E { e1 = 3 };
+void f(int n) {
+  for (short s = 0; s < sizeof(int); ++s) {}
+  for (short s = 0; s < sizeof(a) / sizeof(a[0]); ++s) {}
+  for (short s = 0; s < K; ++s) {}
+  for (short s = 0; s < L; ++s) {}
+  for (short s = 0; s < 100L; ++s) {}
+  for (short s = 0; s < 10 * 10L; ++s) {}
+  for (short s = 0; s < sizeof(int) * 2; ++s) {}
+  for (short s = 0; s < n + sizeof(int); ++s) {}
+  for (short s = 0; s < 100000; ++s) {}
+  for (short s = 0; s < alignof(long); ++s) {}
+  for (short s = 0; s < (long)5; ++s) {}
+  for (short s = 0; s < Big; ++s) {}
+  for (short s = 0; s <= n - 1; ++s) {}
+  for (short s = 0; s < e1; ++s) {}
+}
+EOF
+rare_case bugprone-too-small-loop-variable c++17 <<'EOF'
+5:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+6:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+11:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+12:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+14:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+15:21 loop variable has narrower type 'short' than iteration's upper bound 'long'
+17:21 loop variable has narrower type 'short' than iteration's upper bound 'int'
+EOF
+
+cat > "$TMP/rare/bugprone-too-small-loop-variable.cpp" <<'EOF'
+constexpr int L = 100000; constexpr long M = 40000; enum E { big = 100000, small = 3 };
+void f(int n) {
+  for (short s = 0; s < L; ++s) {}
+  for (short s = 0; s < 100000; ++s) {}
+  for (short s = 0; s < big; ++s) {}
+  for (short s = 0; s < M; ++s) {}
+  for (short s = 0; s < (int)100000; ++s) {}
+  for (short s = 0; s < L + 1; ++s) {}
+  for (short s = 0; s < n + 1; ++s) {}
+  for (short s = 0; s < small + 1; ++s) {}
+  for (short s = 0; s < 3L + sizeof(int); ++s) {}
+  for (short s = 0; s <= 32767; ++s) {}
+  for (short s = 0; s <= 32768; ++s) {}
+  for (unsigned char s = 0; s < 256; ++s) {}
+  for (short s = 0; s < sizeof(short); ++s) {}
+  for (short s = 0; s < __SIZEOF_INT__; ++s) {}
+}
+EOF
+rare_case bugprone-too-small-loop-variable c++17 <<'EOF'
+7:21 loop variable has narrower type 'short' than iteration's upper bound 'int'
+9:21 loop variable has narrower type 'short' than iteration's upper bound 'int'
+11:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+15:21 loop variable has narrower type 'short' than iteration's upper bound '__size_t'
+EOF
+
+cat > "$TMP/rare/bugprone-string-constructor.cpp" <<'EOF'
+#include <string_view>
+#include <string>
+void f() {
+  std::string_view m("abc", -1);
+  std::string_view o("abc", 100);
+}
+std::string_view g("abc", 100);
+EOF
+rare_case bugprone-string-constructor c++17 <<'EOF'
+4:20 negative value used as length parameter
+5:20 length is bigger than string literal size
+7:18 length is bigger than string literal size
+EOF
+
+cat > "$TMP/rare/readability-qualified-auto.cpp" <<'EOF'
+int* p();
+void f() {
+  auto a = p(), b = p();
+  auto c = p();
+  auto* d = p(), *e = p();
+  const auto f = p(), g = p();
+  for (auto h = p(), i = p(); h != i; ++h) {}
+  auto& j = a, &k = b;
+  auto l = 1, m = 2;
+}
+EOF
+rare_case readability-qualified-auto c++17 <<'EOF'
+4:3 'auto c' can be declared as 'auto *c'
+EOF
+
+cat > "$TMP/rare/modernize-use-auto.cpp" <<'EOF'
+#include <string>
+#include <algorithm>
+struct S { S(int); S(const char*); };
+typedef long Lng;
+void f(int a, double d) {
+  std::string s = static_cast<std::string>("x");
+  std::string t = static_cast<std::string>(std::string("x"));
+  S u = static_cast<S>(1);
+  const std::string& v = static_cast<std::string>("x");
+  unsigned long w = static_cast<unsigned long>(std::clamp(a, 0, 10));
+  long long w2 = static_cast<long long>(std::max(a, 0));
+  unsigned long w3 = static_cast<unsigned long>(a);
+  long long w4 = static_cast<long long>(std::min(d, 0.0));
+  unsigned long w5 = static_cast<unsigned long>(std::clamp(d, 0.0, 10.0));
+  unsigned long w6 = static_cast<unsigned long>(std::clamp<int>(a, 0, 10));
+  std::string s2 = static_cast<const char*>("x");
+}
+EOF
+rare_case modernize-use-auto c++17 <<'EOF'
+12:3 use auto when initializing with a cast to avoid duplicating the type name
+EOF
+
+cat > "$TMP/rare/modernize-use-auto.cpp" <<'EOF'
+#include <algorithm>
+const int& r(const int&);
+int v(int);
+int& r2();
+template <class T> const T& tr(const T&);
+void f(int a, const int* p, long q) {
+  long long x = static_cast<long long>(r(a));
+  long long y = static_cast<long long>(v(a));
+  long long z = static_cast<long long>(r2());
+  long long w = static_cast<long long>(*p);
+  long long m = static_cast<long long>(tr(a));
+  long long n = static_cast<long long>(std::max(a, 0));
+  long long o = static_cast<long long>(a + 1);
+  unsigned b = static_cast<unsigned>(q);
+  long long k = static_cast<long long>(r(1));
+}
+EOF
+rare_case modernize-use-auto c++17 <<'EOF'
+7:3 use auto when initializing with a cast to avoid duplicating the type name
+8:3 use auto when initializing with a cast to avoid duplicating the type name
+9:3 use auto when initializing with a cast to avoid duplicating the type name
+10:3 use auto when initializing with a cast to avoid duplicating the type name
+11:3 use auto when initializing with a cast to avoid duplicating the type name
+13:3 use auto when initializing with a cast to avoid duplicating the type name
+14:3 use auto when initializing with a cast to avoid duplicating the type name
+EOF
+
+cat > "$TMP/rare/modernize-use-auto.cpp" <<'EOF'
+struct Plain { int a; };
+struct Derived : Plain {};
+void f(Plain p, Derived d, Plain* q) {
+  Plain x = static_cast<Plain>(p);
+  Plain y = static_cast<Plain>(d);
+  Plain z = static_cast<Plain>(*q);
+  Plain& r = static_cast<Plain&>(d);
+}
+EOF
+rare_case modernize-use-auto c++17 <<'EOF'
+4:3 use auto when initializing with a cast to avoid duplicating the type name
+5:3 use auto when initializing with a cast to avoid duplicating the type name
+6:3 use auto when initializing with a cast to avoid duplicating the type name
+7:3 use auto when initializing with a cast to avoid duplicating the type name
+EOF
