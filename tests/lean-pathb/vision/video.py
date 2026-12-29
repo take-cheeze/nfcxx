@@ -69,6 +69,7 @@ COMMANDS = [
     "-i sd.mkv -vf select=lt(n\\,9),setpts=N/FRAME_RATE/TB,fade=in:0:5 -c:v ffv1 OUT.mkv",
     # from frame to frame
     "-i hd.mp4 -vf lagfun -c:v ffv1 -an OUT.mkv", "-i sd.mkv -vf lagfun=decay=.99:planes=1,hflip -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf tmix,lagfun=.8 -c:v libx264 OUT.mp4",
+    "-i hd.mp4 -vf hqdn3d -c:v libx264 OUT.mp4", "-i sd.mkv -vf hqdn3d=8:6:12:9,hflip -c:v ffv1 OUT.mkv",
     "-i sd.mkv -vf split[a][b];[a][b]freezeframes=first=5:last=15:replace=3 -c:v ffv1 OUT.mkv",
     # frames kept by what is in them
     "-i dup.mkv -vf decimate -c:v ffv1 OUT.mkv", "-i hd.mp4 -vf decimate=cycle=3,hflip -c:v libx264 OUT.mp4", "-i dup.mkv -vf decimate=4,tmix -c:v ffv1 OUT.mkv",

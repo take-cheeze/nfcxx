@@ -60,7 +60,7 @@ module UopGen
     # Of rows, in place of expr: stack, Stages one above the other, or [part, its row] for each row in at; beside, Stages next to each other; pack, the Expr of
     # each colour of [1, H, W, C]; fir, a Fir. All of them have w numbers in a row
     class Stage
-      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat, :before
+      attr_accessor :id, :kind, :expr, :src, :h, :w, :lo, :hi, :full, :ring, :out, :stack, :at, :beside, :pack, :fir, :wide, :flat, :before, :table
 
       def initialize(id, kind, h, w, expr: nil, src: nil, stack: nil, beside: nil, pack: nil, fir: nil, lo: 0, hi: 255)
         @id, @kind, @h, @w, @expr, @src, @stack, @beside, @pack, @fir = id, kind, h, w, expr, src, stack, beside, pack, fir
@@ -904,6 +904,45 @@ module UopGen
         sums = add(axis == 3 ? :along : :down, h, w, src: s, lo: lo, hi: hi)
         sums.before = !(n["exclusive"] || 0).zero?
         Value.new(v.shape, whole(sums))
+      end
+
+      # The one ONNX Scan that there is (vision_ints.recur): along the rows (axis 3) or down the columns (2), r = x at the first
+      # place, then r = x + table[(r before - x + 65536) / 16], x and r in 0 to 65535. The state is -1 before the first place
+      def on_Scan(n)
+        start = list(n.inputs[0])
+        v = value(n.inputs[1])
+        body = n["body"]
+        axis = n["scan_input_axes"]&.first
+        ok = [2, 3].include?(axis) && n["scan_output_axes"] == [axis] && n["num_scan_inputs"] == 1 && n.inputs.size == 2 &&
+             body.nodes.map(&:op_type) == %w[Less Sub Add Div Gather Add Where Identity] && recurrence?(body) &&
+             start.all?(-1) && v.shape.size == 4 && plane?(v.shape) && !v.long && image(v) && !v.flat &&
+             !HostImage.float?(v.expr)
+        raise Error, "Scan of another kind" unless ok
+
+        table = body.initializers.values.find { |t| t.dims == [8192] }.data.unpack("l<*")
+        lo, hi = v.expr.lo + table.min, v.expr.hi + table.max
+        lo, hi = [lo, 0].max, [hi, 65_535].min
+        raise Error, "a recursion outside of 0 to 65535" unless v.expr.lo >= 0 && v.expr.hi <= 65_535
+
+        h, w = v.shape[2, 2]
+        l = v.expr.op == :load && v.expr.arg
+        s = l && [l.stage.h, l.stage.w] == [h, w] && l.rows == (0...h).to_a && l.cols == (0...w).to_a ? l.stage : rows_of(v.expr, h, w)
+        s.full = true
+        made = add(axis == 3 ? :recur_along : :recur_down, h, w, src: s, lo: lo, hi: hi)
+        made.table = table
+        [nil, Value.new(v.shape, whole(made))]
+      end
+
+      # the names of the body's nodes: state, x -> the new state, twice
+      def recurrence?(body)
+        state, x = body.inputs.map(&:name)
+        less, sub, add, div, gather, sum, where, same = body.nodes
+        of = ->(name) { (t = body.initializers[name]) && t.dtype == OM::INT32 && t.data.unpack("l<*") }
+        state && x && less.inputs[0] == state && of.(less.inputs[1]) == [0] && sub.inputs == [state, x] &&
+          add.inputs[0] == sub.outputs[0] && of.(add.inputs[1]) == [65_536] && div.inputs[0] == add.outputs[0] && of.(div.inputs[1]) == [16] &&
+          gather.inputs[1] == div.outputs[0] && of.(gather.inputs[0])&.size == 8192 && sum.inputs == [x, gather.outputs[0]] &&
+          where.inputs == [less.outputs[0], x, sum.outputs[0]] && same.inputs == where.outputs &&
+          body.outputs.map(&:name) == [where.outputs[0], same.outputs[0]]
       end
 
       # the type of the result must hold it, or the operator wraps
@@ -2066,6 +2105,11 @@ module UopGen
             group.each { |s| down(s) }
           elsif group[0].kind == :counts
             group.each { |s| counts(s) }
+          elsif group[0].kind == :recur_along
+            @c << "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
+            group.each { |s| recur_along(s) }
+          elsif group[0].kind == :recur_down
+            group.each { |s| recur_down(s) }
           else
             @c << if (k = Plan.starts(h)) == 1 then "  const int from = (int)((int64_t)#{h} * t / n), to = (int)((int64_t)#{h} * (t + 1) / n);"
                   else "  const int from = (int)((int64_t)#{h} * t / n) / #{k} * #{k}, to = t + 1 < n ? (int)((int64_t)#{h} * (t + 1) / n) / #{k} * #{k} : #{h};"
@@ -2105,6 +2149,38 @@ module UopGen
         @c << "      const #{s.type} *restrict p = #{row(s, "y - 1")};"
         @c << "      const #{s.src.type} *restrict q = #{row(s.src, s.before ? "y - 1" : "y")};"
         @c << "      for (int x = from; x < to; x++) e[x] = p[x] + q[x];"
+        @c << "    }"
+        @c << "  }"
+      end
+
+      def recur_table(s) = "  static const int16_t table#{s.id}[8192] = { #{s.table.join(",")} };"
+
+      # each row on its own, a pixel from the one before it
+      def recur_along(s)
+        @c << recur_table(s)
+        @c << "  for (int y = from; y < to; y++) {"
+        @c << "    const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "    #{s.type} *restrict d = #{row(s, "y")};"
+        @c << "    int32_t a = q[0];"
+        @c << "    d[0] = a;"
+        @c << "    for (int x = 1; x < #{s.w}; x++) { const int32_t v = q[x]; a = v + table#{s.id}[(a - v + 65536) >> 4]; d[x] = a; }"
+        @c << "  }"
+      end
+
+      # a row from the one above it, the columns divided among the threads
+      def recur_down(s)
+        blocks = (s.w + 15) / 16
+        @c << "  {"
+        @c << recur_table(s)
+        @c << "    const int from = (int)((int64_t)#{blocks} * t / n) * 16, end = (int)((int64_t)#{blocks} * (t + 1) / n) * 16, to = end < #{s.w} ? end : #{s.w};"
+        @c << "    #{s.type} *restrict d = #{row(s, "0")};"
+        @c << "    const #{s.src.type} *restrict s = #{row(s.src, "0")};"
+        @c << "    for (int x = from; x < to; x++) d[x] = s[x];"
+        @c << "    for (int y = 1; y < #{s.h}; y++) {"
+        @c << "      #{s.type} *restrict e = #{row(s, "y")};"
+        @c << "      const #{s.type} *restrict p = #{row(s, "y - 1")};"
+        @c << "      const #{s.src.type} *restrict q = #{row(s.src, "y")};"
+        @c << "      for (int x = from; x < to; x++) { const int32_t v = q[x]; e[x] = v + table#{s.id}[((int32_t)p[x] - v + 65536) >> 4]; }"
         @c << "    }"
         @c << "  }"
       end

@@ -262,7 +262,37 @@ def _v360(f, o):
 
 
 assert set(_INTERP.values()) == set(KERNELS)
+def hqdn3d_table(strength):
+    """precalc_coefs of vf_hqdn3d.c, for 8 bits: 8192 numbers, for differences of -4096 to 4095 sixteenths of a byte."""
+    gamma = math.log(.25) / math.log(1 - min(strength, 252) / 255 - .00001)
+    table = []
+    for i in range(-4096, 4096):
+        f = (i * 32 + 15) / 512
+        table.append(round(math.pow(max(0.0, 1 - abs(f) / 255), gamma) * 256 * f))
+    if not all(-32768 <= v <= 32767 for v in table):
+        raise ValueError(f"hqdn3d: a strength of {strength:g} makes a table that 16 bits do not hold")
+    return table
+
+
+def _hqdn3d(f, o):
+    names = ("luma_spatial", "chroma_spatial", "luma_tmp", "chroma_tmp")
+    ls, cs, lt, ct = (float(_float(o, k, 0, 0, 1.7976931348623157e308)) for k in names)
+    ls = ls or 4.0
+    cs = cs or 3.0 * ls / 4.0
+    lt = lt or 6.0 * ls / 4.0
+    ct = ct or lt * cs / ls
+    for p in range(len(f.sub)):
+        spatial, temporal = (hqdn3d_table(v) for v in ((cs, ct) if p else (ls, lt)))
+        states = [f.state(f.size(p)) for _ in range(2)]
+        f.flush()
+        out = f._name()
+        f._node("hqdn3d", [f.names[p], *(a for a, _ in states)], [out, *(b for _, b in states)], spatial=spatial, temporal=temporal)
+        f.names[p] = out
+    return f
+
+
 FILTERS = {
+    "hqdn3d": (P4, ["luma_spatial", "chroma_spatial", "luma_tmp", "chroma_tmp"], one(_hqdn3d)),
     "bitplanenoise": (PLANAR, ["bitplane", "filter"], one(_bitplanenoise)),
     "pp7": (PLANAR, ["qp", "mode"], one(_pp7)),
     "smartblur": (("gray", *P4), ["luma_radius/lr", "luma_strength/ls", "luma_threshold/lt", "chroma_radius/cr", "chroma_strength/cs",
