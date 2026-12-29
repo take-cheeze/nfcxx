@@ -168,8 +168,8 @@ static void through_void(an_expr_node_ptr e) {
   if (src == NULL || pointee_of(src->type) == NULL || is_void_ptr(src->type)) return;
   const a_source_position p = begin_of(in);
   report(&p, "bugprone-casting-through-void",
-         "do not cast " + bp::quoted(src->type) + " to " + bp::quoted(e->type) + " through " +
-             bp::quoted(in->type) + "; use reinterpret_cast instead");
+         "do not cast " + tidy_quoted_type(src->type) + " to " + tidy_quoted_type(e->type) + " through " +
+             tidy_quoted_type(in->type) + "; use reinterpret_cast instead");
 }
 
 /* ---- incorrect roundings ---- */
@@ -273,6 +273,11 @@ static void discarded_exception(an_expr_node_ptr e) {
 
 static void discarded_empty(an_expr_node_ptr e) {
   e = unwrap(e);
+  /* A constexpr call, folded: `std::array<T, N>::empty()`. */
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr != NULL &&
+      e->variant.constant.ptr->expr != NULL) {
+    e = unwrap(e->variant.constant.ptr->expr);
+  }
   if (!is_call(e)) return;
   a_routine_ptr f = callee_of(e);
   if (plain_name(f) != "empty" || f == NULL) return;
@@ -314,7 +319,12 @@ static void inaccurate_erase(an_expr_node_ptr e) {
   a_routine_ptr g = callee_of(in);
   const std::string n = plain_name(g);
   if ((n != "remove" && n != "remove_if" && n != "unique") || !bp::in_std(&g->source_corresp)) return;
-  report(&e->expr_range.start, "bugprone-inaccurate-erase",
+  /* In a macro's argument the object is where clang puts the call; EDG's
+     position for the call itself stays at the invocation. */
+  an_expr_node_ptr object = bp::object_of(e);
+  a_source_position p = e->expr_range.start;
+  if (object != NULL && object->position.seq == p.seq && object->position.column == p.column) p = object->position;
+  report(&p, "bugprone-inaccurate-erase",
          "this call will remove at most one item even when multiple items should be removed");
 }
 
@@ -1007,13 +1017,28 @@ static a_source_position declaration_start(const a_source_position &name) {
   return pos;
 }
 
+/* Whether a base has a virtual method that `m` overrides. */
+static bool overrides(a_routine_ptr m, a_type_ptr cls, int depth) {
+  a_class_type_supplement_ptr supp = class_type_supp(skip(cls));
+  for (a_base_class_ptr bc = supp ? supp->base_classes : NULL; bc != NULL && depth < 8; bc = bc->next) {
+    if (!bc->direct) continue;
+    a_class_type_supplement_ptr bs = class_type_supp(skip(bc->type));
+    a_scope_ptr sc = bs ? bs->assoc_scope : NULL;
+    for (a_routine_ptr b = sc ? sc->routines : NULL; b != NULL; b = b->next) {
+      if (b->is_virtual && plain_name(b) == plain_name(m) && same_shape(m, b)) return true;
+    }
+    if (overrides(m, bc->type, depth + 1)) return true;
+  }
+  return false;
+}
+
 static void near_misses(a_type_ptr t) {
   a_class_type_supplement_ptr supp = class_type_supp(skip(t));
   if (supp == NULL || supp->assoc_scope == NULL || supp->base_classes == NULL) return;
   static std::unordered_set<const void *> done;
   if (!done.insert(skip(t)).second) return;
   for (a_routine_ptr m = supp->assoc_scope->routines; m != NULL; m = m->next) {
-    if (m->is_virtual || !plain_method(m) || !here(&m->source_corresp.decl_position)) continue;
+    if (!plain_method(m) || !here(&m->source_corresp.decl_position) || overrides(m, t, 0)) continue;
     a_routine_ptr b = near_base(m, t, t, 0);
     if (b == NULL) continue;
     const a_source_position start = declaration_start(m->source_corresp.decl_position);

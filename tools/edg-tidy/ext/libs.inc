@@ -1118,6 +1118,8 @@ static void lib_instantiation(a_routine_ptr r) {
   if (scope != NULL && scope->assoc_block != NULL) {
     const a_routine_ptr cur = g_curr_routine, outer = lib_instance_routine;
     g_curr_routine = lib_instance_routine = r;
+    const a_type_ptr outer_owner = g_curr_owner_class;
+    g_curr_owner_class = r->source_corresp.is_class_member ? (a_type_ptr)parent_class_of(r) : NULL;
     ++g_in_instance;
     tidy_check_stmt(scope->assoc_block);
     /* Lambdas, constructor initializers and folded calls, for this family. */
@@ -1149,6 +1151,7 @@ static void lib_instantiation(a_routine_ptr r) {
     tidymod::walk_body(r, v);
     --g_in_instance;
     g_curr_routine = cur;
+    g_curr_owner_class = outer_owner;
     lib_instance_routine = outer;
   }
 }

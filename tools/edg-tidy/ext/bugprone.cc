@@ -95,7 +95,11 @@ long list_length(const std::string &s, size_t open) {
 /* `at` is a variable's name; `entity` is "array bound:enum name". */
 bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d) {
   if (entity == nullptr) return false;
-  const std::string e = entity;
+  std::string e = entity;
+  /* A member's initializer may also be `name()` or `name{}`. */
+  const bool member = !e.empty() && (e[0] == 'm' || e[0] == 'n');
+  const bool parens = member && e[0] == 'm'; /* a struct needs braces */
+  if (member) e.erase(0, 1);
   const size_t colon = e.find(':');
   const std::string bound = e.substr(0, colon), type = e.substr(colon + 1);
   const std::string &s = buf.text;
@@ -110,15 +114,21 @@ bool enum_initializer(const SourceBuffer &buf, size_t at, const char *entity, Di
   const bool assigned = p < s.size() && s[p] == '=';
   if (assigned) p = skip_space(s, p + 1);
   if (p >= s.size()) return false;
-  if (s[p] == '{') {
+  if (member && ((s[p] == '(' && parens) || (s[p] == '{' && !assigned))) {
+    /* `name(Enum())` and `name{Enum{}}` are reported at the inner value. */
+    const size_t q = skip_space(s, p + 1);
+    if (s.compare(q, type.size(), type) == 0) p = q;
+  }
+  if (s[p] == '{' || (parens && s[p] == '(')) {
     const long n = list_length(s, p);
     if (n < 0 || (bound.empty() ? n != 0 : n >= atol(bound.c_str()))) return false;
-  } else if (assigned && s.compare(p, type.size(), type) == 0) {
+  } else if ((assigned || member) && s.compare(p, type.size(), type) == 0) {
     const size_t q = skip_space(s, p + type.size());
     const size_t r = q < s.size() ? skip_space(s, q + 1) : q;
     if (r >= s.size() || !((s[q] == '(' && s[r] == ')') || (s[q] == '{' && s[r] == '}'))) {
       return false;
     }
+    if (s[q] == '{') p = q; /* `Enum{}` is at its brace */
   } else {
     return false;
   }

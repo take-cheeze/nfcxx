@@ -202,6 +202,34 @@ static bool word_before(size_t &i, const char *word) {
   return true;
 }
 
+/* Whether `, name` follows the declarator at `at` in the same statement.
+   clang-tidy looks at declarations of one name only. */
+static bool declares_more(size_t at) {
+  int depth = 0;
+  for (size_t p = at; p < g_text.size(); ++p) {
+    const char c = g_text[p];
+    if (c == '(' || c == '[' || c == '{') ++depth;
+    else if (c == ')' || c == ']' || c == '}') {
+      if (--depth < 0) return false;
+    } else if (c == '"' || c == '\'') {
+      for (++p; p < g_text.size() && g_text[p] != c; ++p) {
+        if (g_text[p] == '\\') ++p;
+      }
+    } else if (c == ';' && depth == 0) {
+      return false;
+    } else if (c == ',' && depth == 0) {
+      size_t q = p + 1;
+      while (q < g_text.size() && (isspace((unsigned char)g_text[q]) || g_text[q] == '*' || g_text[q] == '&')) ++q;
+      const size_t word = q;
+      while (q < g_text.size() && a1::word_char(g_text[q])) ++q;
+      while (q < g_text.size() && isspace((unsigned char)g_text[q])) ++q;
+      /* `, g>(1)` closes a template argument list instead. */
+      if (q > word && q < g_text.size() && strchr("=({;,", g_text[q]) != NULL) return true;
+    }
+  }
+  return false;
+}
+
 static void qualified_auto(a_variable_ptr v) {
   if (v == NULL || !v->declared_with_auto_type_specifier || v->is_parameter || v->compiler_generated) return;
   const size_t name = a1::offset_of(&v->source_corresp.decl_position);
@@ -234,6 +262,7 @@ static void qualified_auto(a_variable_ptr v) {
     was = std::string(constant ? "const " : "") + "auto " + written;
     now = std::string(pointee_const ? "const " : "") + "auto *" + (constant ? "const " : "") + written;
   }
+  if (declares_more(name)) return;
   a_source_position at = v->source_corresp.decl_position;
   a_line_number line = 0;
   if (!tidy_in_primary(&at, &line) || i < g_line_starts[line - 1]) return;

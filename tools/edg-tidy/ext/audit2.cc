@@ -976,6 +976,19 @@ void qualified_auto(const TokenPass &pass, const Decls &decls) {
       }
     }
     if (!pointer) continue;
+    /* A declaration of several names is left alone. */
+    bool more = false;
+    int depth = 0;
+    for (size_t j = v; j < n && !(depth == 0 && t[j].kind == EDG_TOK_SEMI); ++j) {
+      if (t[j].kind == EDG_TOK_LPAREN || t[j].kind == EDG_TOK_LBRACE || t[j].kind == EDG_TOK_LBRACKET) ++depth;
+      else if (t[j].kind == EDG_TOK_RPAREN || t[j].kind == EDG_TOK_RBRACE || t[j].kind == EDG_TOK_RBRACKET) {
+        if (--depth < 0) break;
+      } else if (depth == 0 && t[j].kind == EDG_TOK_COMMA) {
+        more = true;
+        break;
+      }
+    }
+    if (more) continue;
     const bool top = constant || east;
     const std::string was = std::string(top ? "const " : "") + "auto " + t[k].text;
     const std::string now = std::string(pointee_const ? "const " : "") + "auto *" + (top ? "const " : "") + t[k].text;

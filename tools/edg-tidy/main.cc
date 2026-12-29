@@ -916,7 +916,9 @@ FileResult process_single_file(const std::string &file_path,
       if (d.message == kWithdraw) {
         to->erase(std::remove_if(to->begin(), to->end(),
                                  [&](const Diagnostic &o) {
-                                   return o.check == d.check && o.line == d.line && o.col == d.col;
+                                   /* use-auto's finding is at the type before the name. */
+                                   return o.check == d.check && o.line == d.line &&
+                                          (d.check == "modernize-use-auto" ? o.col <= d.col : o.col == d.col);
                                  }),
                   to->end());
       } else {

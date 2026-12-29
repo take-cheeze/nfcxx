@@ -240,7 +240,7 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"hicpp-named-parameter", 1, false, "readability-named-parameter"},
       {"hicpp-static-assert", 1, false, "misc-static-assert"},
       {"cert-dcl03-c-static-assert", 1, false, "misc-static-assert"},
-      {"google-runtime-operator", 2, false, "bugprone-chained-comparison"},
+      {"google-runtime-operator", 2, false, nullptr},
       /* Wave 4 exact upstream aliases (+13 -> 50 aliases, 222 total check names) */
       {"google-readability-function-size", 1, false, "readability-function-size"},
       {"hicpp-function-size", 1, false, "readability-function-size"},
@@ -478,7 +478,7 @@ static bool joins(const std::string &name) {
   if (name.compare(0, 6, "hicpp-") == 0) return false;
   static const char *const kNever[] = {
       "misc-misleading-indentation", "cert-dcl21-cpp", "cert-dcl03-c-static-assert", "cert-dcl03-c",
-      "google-runtime-operator", "cert-oop57-cpp",
+      "cert-oop57-cpp",
       "cert-arr39-c", "cert-err33-c", "llvm-qualified-auto", "llvm-namespace-comment",
       "cppcoreguidelines-non-private-member-variables-in-classes"};
   for (const char *n : kNever) {

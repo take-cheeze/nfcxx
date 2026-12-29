@@ -1462,21 +1462,27 @@ void check_macro_to_enum(const SourceBuffer &buf,
   }
   auto blank_between = [&](uint32_t a, uint32_t b) {
     for (uint32_t l = a + 1; l < b && l < lines.size(); ++l) {
-      if (lines[l].empty() || lines[l] == "include" || lines[l].compare(0, 2, "if") == 0 || lines[l] == "endif" || lines[l] == "code") return true;
+      if (lines[l].empty() || lines[l] == "include" || lines[l].compare(0, 2, "if") == 0 || lines[l] == "endif" || lines[l] == "code" ||
+          lines[l] == "define") return true;
     }
     return false;
   };
-  for (size_t i = 0; i < defines.size();) {
+  /* A macro that is no integer constant ends the group before it. */
+  std::vector<const RawDefine *> constants;
+  for (const auto &rd : defines) {
+    if (rd.enumerable) constants.push_back(&rd);
+  }
+  for (size_t i = 0; i < constants.size();) {
     size_t end = i + 1;
-    while (end < defines.size() && !blank_between(defines[end - 1].line, defines[end].line)) ++end;
-    size_t next = defines[end - 1].line + 1;
+    while (end < constants.size() && !blank_between(constants[end - 1]->line, constants[end]->line)) ++end;
+    size_t next = constants[end - 1]->line + 1;
     while (next < lines.size() && lines[next] == "//") ++next;
     const std::string after = next < lines.size() ? lines[next] : std::string();
     if (after != "include" && after != "if" && after != "ifdef" && after != "ifndef") {
       bool first = true;
       for (size_t k = i; k < end; ++k) {
-        const RawDefine &rd = defines[k];
-        if (!rd.enumerable || undefined.count(rd.name)) continue;
+        const RawDefine &rd = *constants[k];
+        if (undefined.count(rd.name)) continue;
         if (first) {
           out.push_back({buf.path, rd.line, 1, "modernize-macro-to-enum", "replace macro with enum", {}, false});
           first = false;
@@ -3506,8 +3512,38 @@ void check_wave5_rules(const SourceBuffer &buf,
            std::string(unique ? "unique" : "shared") + " pointer to non-array is initialized with array");
   };
   std::unordered_set<size_t> nested_reported;
+  /* The namespaces and classes around each token, and what they declare. */
+  std::vector<std::string> scopes;
+  std::unordered_set<std::string> own_functions;
+  const auto own = [&](const std::string &name) {
+    for (const std::string &scope : scopes) {
+      if (!scope.empty() && own_functions.count(scope + "::" + name)) return true;
+    }
+    return false;
+  };
+  std::string opening;
   for (size_t i = 0; i < n; ++i) {
     const Tok &t = toks[i];
+
+    if (do_mt) {
+      if ((t.text == "namespace" || t.text == "class" || t.text == "struct") && kind(i + 1) == EDG_TOK_IDENTIFIER &&
+          (kind(i + 2) == EDG_TOK_LBRACE || kind(i + 2) == EDG_TOK_COLON)) {
+        opening = toks[i + 1].text;
+      } else if (t.kind == EDG_TOK_LBRACE) {
+        scopes.push_back(opening);
+        opening.clear();
+      } else if (t.kind == EDG_TOK_RBRACE && !scopes.empty()) {
+        scopes.pop_back();
+      } else if (t.kind == EDG_TOK_SEMI) {
+        opening.clear();
+      }
+      /* `type name(` directly in such a block declares it. */
+      if (t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN && i > 0 && !scopes.empty() &&
+          !scopes.back().empty() && !id(i - 1, "return") &&
+          (kind(i - 1) == EDG_TOK_IDENTIFIER || kind(i - 1) == EDG_TOK_STAR || kind(i - 1) == EDG_TOK_AMP)) {
+        own_functions.insert(scopes.back() + "::" + t.text);
+      }
+    }
 
     if (do_alloc_const && (t.is_id("vector") || t.is_id("deque") || t.is_id("list") || t.is_id("set") || t.is_id("multiset") ||
                            t.is_id("unordered_set")) &&
@@ -3538,7 +3574,7 @@ void check_wave5_rules(const SourceBuffer &buf,
           s > 0 && (kind(s - 1) == EDG_TOK_DOT || kind(s - 1) == EDG_TOK_ARROW ||
                     kind(s - 1) == EDG_TOK_STAR ||
                     (kind(s - 1) == EDG_TOK_IDENTIFIER && !id(s - 1, "return")));
-      if (!member_or_decl && kUnsafe.count(t.text)) {
+      if (!member_or_decl && kUnsafe.count(t.text) && !(s == i && own(t.text))) {
         report(toks[s], "concurrency-mt-unsafe", "function is not thread safe");
       }
     }
@@ -5947,6 +5983,17 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
   const bool do_mutates = is_cpp && filter.is_enabled("bugprone-copy-constructor-mutates-argument");
 
   const size_t n = toks.size(), npos = std::string::npos;
+  /* Members a `const T &` can still be written through. */
+  std::unordered_set<std::string> mutables;
+  for (size_t i = 0; do_mutates && i < n; ++i) {
+    if (toks[i].text != "mutable") continue;
+    size_t j = i + 1;
+    while (j < n && toks[j].kind != EDG_TOK_SEMI && toks[j].kind != EDG_TOK_ASSIGN &&
+           toks[j].kind != EDG_TOK_LBRACE && toks[j].kind != EDG_TOK_LBRACKET && toks[j].kind != EDG_TOK_RPAREN) {
+      ++j;
+    }
+    if (j < n && toks[j].kind != EDG_TOK_RPAREN && toks[j - 1].kind == EDG_TOK_IDENTIFIER) mutables.insert(toks[j - 1].text);
+  }
   const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
   const auto id = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
   const auto report = [&](const Tok &t, const char *check, const std::string &msg) {
@@ -6146,17 +6193,21 @@ void check_wave8_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bo
       }
     }
 
-    /* `T(T &o)` that writes to `o`. */
-    if (do_mutates && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN &&
-        id(i + 2, t.text.c_str()) && id(i + 3, "&") && kind(i + 4) == EDG_TOK_IDENTIFIER &&
-        kind(i + 5) == EDG_TOK_RPAREN) {
-      size_t body = i + 6;
-      while (body < n && kind(body) != EDG_TOK_LBRACE && kind(body) != EDG_TOK_SEMI) ++body;
-      if (kind(body) == EDG_TOK_LBRACE) {
-        const size_t end = find_matching(toks, body);
-        for (size_t j = body + 1; end != npos && j + 3 < end; ++j) {
-          if (id(j, toks[i + 4].text.c_str()) && id(j + 1, ".") && kind(j + 3) == EDG_TOK_ASSIGN) {
-            report(toks[j], "bugprone-copy-constructor-mutates-argument", "mutating copied object");
+    /* `T(T &o)` that writes to `o`, or `T(const T &o)` to a mutable member. */
+    if (do_mutates && t.kind == EDG_TOK_IDENTIFIER && kind(i + 1) == EDG_TOK_LPAREN) {
+      const bool constant = id(i + 2, "const");
+      const size_t type = i + (constant ? 3 : 2);
+      if (id(type, t.text.c_str()) && id(type + 1, "&") && kind(type + 2) == EDG_TOK_IDENTIFIER &&
+          kind(type + 3) == EDG_TOK_RPAREN) {
+        size_t body = type + 4;
+        while (body < n && kind(body) != EDG_TOK_LBRACE && kind(body) != EDG_TOK_SEMI) ++body;
+        if (kind(body) == EDG_TOK_LBRACE) {
+          const size_t end = find_matching(toks, body);
+          for (size_t j = body + 1; end != npos && j + 3 < end; ++j) {
+            if (id(j, toks[type + 2].text.c_str()) && id(j + 1, ".") && kind(j + 3) == EDG_TOK_ASSIGN &&
+                (!constant || mutables.count(toks[j + 2].text))) {
+              report(toks[j], "bugprone-copy-constructor-mutates-argument", "mutating copied object");
+            }
           }
         }
       }

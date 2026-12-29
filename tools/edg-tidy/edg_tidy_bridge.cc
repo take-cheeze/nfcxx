@@ -376,7 +376,8 @@ static int g_in_instance = 0;
 static bool tidy_reports_in_instance(const char *check) {
   static const char *const checks[] = {
       "bugprone-signed-bitwise", "hicpp-signed-bitwise", "cppcoreguidelines-pro-bounds-avoid-unchecked-container-access",
-      "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length"};
+      "fuchsia-default-arguments-calls", "llvmlibc-callee-namespace", "readability-identifier-length",
+      "bugprone-parent-virtual-call", "bugprone-compare-pointer-to-member-virtual-function"};
   for (const char *c : checks) {
     if (strcmp(c, check) == 0) return true;
   }
@@ -2099,7 +2100,8 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
           !src->variant.integer.enum_type) {
         /* A literal address is left alone; anything computed is not. */
         a_constant_ptr c = ops->kind == enk_constant ? ops->variant.constant.ptr : NULL;
-        const a_boolean literal = c != NULL && c->kind == ck_integer && c->expr == NULL;
+        const a_boolean literal = c != NULL && c->kind == ck_integer &&
+                                  (c->expr == NULL || c->expr->kind != enk_variable);
         if (!literal) {
           push_sem_diag(EDG_SEM_NO_INT_TO_PTR, "performance-no-int-to-ptr",
                         (uint32_t)eline, ecol,
@@ -2345,6 +2347,17 @@ static void tidy_named_variables(an_expr_node_ptr e, std::vector<a_variable_ptr>
     if (std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
   } else if (e->kind == enk_operation) {
     for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) tidy_named_variables(o, out);
+  } else if (e->kind == enk_constant && e->variant.constant.ptr != NULL) {
+    /* A local constant folded into the condition; a global one would count as
+       something a call might change. */
+    an_expr_node_ptr from = e->variant.constant.ptr->expr;
+    if (from == NULL || from->kind != enk_variable) return;
+    a_scope_ptr scope = from->variant.variable.ptr->source_corresp.parent_scope;
+    if (scope != NULL && (scope->kind == sck_file || scope->kind == sck_namespace ||
+                          scope->kind == sck_class_struct_union)) {
+      return;
+    }
+    tidy_named_variables(from, out);
   }
 }
 
@@ -2441,7 +2454,8 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
               e->variant.init.dynamic_init->kind == dik_constructor) {
             a_routine_ptr tc = e->variant.init.dynamic_init->variant.constructor.ptr;
             if (tc && tc->source_corresp.is_class_member &&
-                parent_class_of(tc) == g_curr_owner_class) {
+                (parent_class_of(tc) == g_curr_owner_class ||
+                 is_derived_from(g_curr_owner_class, (a_type_ptr)parent_class_of(tc)))) {
               a_line_number uline = 0;
               if (tidy_in_primary(&s->position, &uline)) {
                 push_sem_diag(EDG_SEM_UNDELEGATED_CTOR, "bugprone-undelegated-constructor",
@@ -2479,7 +2493,8 @@ static void tidy_check_stmt(a_statement_ptr stmt) {
         break;
       case stmk_init: {
         a_dynamic_init_ptr di = s->variant.dynamic_init;
-        if (di != NULL && di->kind == dik_expression) {
+        if (di != NULL && di->kind == dik_expression && !di->is_braced_initializer &&
+            !(di->variable != NULL && di->variable->has_direct_braced_initializer)) {
           tidy_check_signed_char_store(di->variant.expression);
         }
         tidy_check_dynamic_init(s->variant.dynamic_init);

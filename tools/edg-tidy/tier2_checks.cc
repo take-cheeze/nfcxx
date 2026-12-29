@@ -354,6 +354,12 @@ void place_diags(const SourceBuffer &buf, const std::vector<const EdgSemanticDia
         buf.text.compare(at, 11, "static_cast") != 0) {
       continue;
     }
+    /* Likewise the token check's `modernize-use-auto`, at the variable's name. */
+    if (d.check == "modernize-use-auto") {
+      d.message = kWithdraw;
+      out_diags.push_back(d);
+      continue;
+    }
     /* Not a finding: the token check's one on an enum switch is withdrawn.  The
        caller has the token findings, so only say which. */
     if (d.check == "bugprone-switch-missing-default-case") {
@@ -586,7 +592,8 @@ bool any_semantic_check(const CheckFilter &filter) {
     if (ci.tier == 2 && filter.is_enabled(ci.name)) return true;
   }
   /* Token checks whose remaining cases need types. */
-  return filter.is_enabled("readability-implicit-bool-conversion") ||
+  return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
+         filter.is_enabled("modernize-replace-auto-ptr") ||
          filter.is_enabled("cppcoreguidelines-avoid-goto");
 }
 

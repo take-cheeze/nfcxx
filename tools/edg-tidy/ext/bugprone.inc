@@ -268,6 +268,8 @@ struct Visitor {
   virtual void stmt(a_statement_ptr) {}
   virtual void init(a_variable_ptr, a_dynamic_init_ptr) {}
   virtual void construct(a_dynamic_init_ptr) {}
+  /* An element of a braced aggregate, before it is walked. */
+  virtual void element(a_dynamic_init_ptr) {}
   virtual void enter_try(a_try_supplement_ptr) {}
   virtual void leave_try() {}
   virtual ~Visitor() {}
@@ -282,9 +284,10 @@ struct Walker {
 
   void constant(a_constant_ptr c) {
     if (c == NULL) return;
-    if (c->expr != NULL && c->expr->kind == enk_operation) expr(c->expr);
+    if (c->expr != NULL && (c->expr->kind == enk_operation || c->expr->kind == enk_temp_init)) expr(c->expr);
     if (c->kind == ck_aggregate) {
       for (a_constant_ptr m = c->variant.aggregate.first_constant; m != NULL; m = m->next) {
+        if (m->kind == ck_dynamic_init) v.element(m->variant.dynamic_init.ptr);
         constant(m);
       }
     } else if (c->kind == ck_dynamic_init) {
@@ -679,17 +682,37 @@ static void check_exception_escape(a_routine_ptr r) {
   tidy_report(&r->source_corresp.decl_position, "bugprone-exception-escape", msg.c_str());
 }
 
+static void enum_member(a_type_ptr t, const a_source_position &name);
+static void check_captured_this(a_type_ptr t);
 #include "bugprone_types.inc"
 #include "bugprone_body.inc"
 
+/* A comparison that depends on a template argument is seen only here. */
+struct InstanceChecks : Visitor {
+  void expr(an_expr_node_ptr e) override {
+    if (e->kind == enk_operation) check_pmf_compare(e);
+  }
+};
+
 static void on_routine(a_routine_ptr r, a_type_ptr owner) {
-  if (r->compiler_generated || is_instance(r)) return;
+  if (r->compiler_generated) return;
+  if (is_instance(r)) {
+    a_line_number at_line = 0;
+    static std::unordered_set<const void *> walked;
+    if (!tidy_in_primary(&r->source_corresp.decl_position, &at_line) || !walked.insert(r).second) return;
+    InstanceChecks c;
+    Walker w(c);
+    ++g_in_instance;
+    w.body(r);
+    --g_in_instance;
+    return;
+  }
   a_line_number line = 0;
   if (!tidy_in_primary(&r->source_corresp.decl_position, &line)) return;
   static std::unordered_set<const void *> done;
   if (!done.insert(r).second) return;
   check_exception_escape(r);
-  check_captured_this(r);
+  check_enum_inits(r);
   check_setter(r);
   BodyChecks c;
   c.routine = r;
