@@ -1079,12 +1079,20 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
     }
   }
 
-  if (op == eok_dot_field || op == eok_points_to_field) {
-    a_type_ptr obj = first;
-    if (op == eok_points_to_field && obj && obj->kind == tk_pointer) {
-      obj = skip_typerefs(obj->variant.pointer.type);
+  if ((op == eok_dot_field || op == eok_points_to_field) && ops->next != NULL &&
+      ops->next->kind == enk_field && ops->next->position.seq != 0) {
+    /* clang spells a member of an anonymous union as two accesses, the second
+       on an object of union type however the first was written. A named union
+       counts only through `.`: through `->` the object is a pointer. */
+    a_type_ptr cls = skip_typerefs(parent_class_of(ops->next->variant.field.ptr));
+    a_boolean through_union = op == eok_dot_field && cls->kind == tk_union;
+    while (cls->source_corresp.is_class_member &&
+           (class_type_supp(cls)->anonymous_union_kind == auk_field ||
+            cls->variant.class_struct_union.is_nonstd_anonymous_union_type)) {
+      if (cls->kind == tk_union) through_union = TRUE;
+      cls = skip_typerefs(parent_class_of(cls));
     }
-    if (obj && obj->kind == tk_union && ops->next != NULL) {
+    if (through_union) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
                   "do not access members of unions; consider using (boost::)variant instead");
     }
