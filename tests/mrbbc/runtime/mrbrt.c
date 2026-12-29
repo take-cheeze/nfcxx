@@ -10,6 +10,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #endif
 #if !(defined(__unix__) || defined(__APPLE__)) && defined(__has_include)
 #if __has_include(<unistd.h>) /* isatty, for the host's files: a newlib that is no __unix__ (a bare board, the PSP) has it there */
@@ -1784,7 +1787,8 @@ static long sym_static_find(const char *name) {
   if (name == sel_name && name != NULL) return sel_idx;
   if (symtab_sorted == NULL) return -1;
 #ifndef MRBBC_NO_SYM_CACHE
-  SymStaticCache *e = &sym_static_cache[((uintptr_t)name >> 3) & (SYM_STATIC_CACHE_SIZE - 1)];
+  /* the names of a program's table are packed, so neighbours share all but the low address bits */
+  SymStaticCache *e = &sym_static_cache[((uintptr_t)name ^ (uintptr_t)name >> 12) & (SYM_STATIC_CACHE_SIZE - 1)];
   if (e->name == name && e->idx >= 0 && e->idx < symtab_n) {
     const char *at = sym_at_hot(e->idx);
     if (at[0] == name[0] && strcmp(at, name) == 0) return e->idx;
@@ -1793,8 +1797,16 @@ static long sym_static_find(const char *name) {
 #if SYM_TEXT_CACHE
   while (name[n] != '\0' && n < sizeof sym_text_cache[0].key) h = h * 33 + (unsigned char)name[n++];
   h = (h ^ h >> 12) & 4095;
-  if (n < sizeof sym_text_cache[0].key && sym_text_cache[h].at != 0 && memcmp(sym_text_cache[h].key, name, n + 1) == 0)
-    return (long)sym_text_cache[h].at - 2;
+  if (n < sizeof sym_text_cache[0].key && sym_text_cache[h].at != 0 && memcmp(sym_text_cache[h].key, name, n + 1) == 0) {
+    const long at = (long)sym_text_cache[h].at - 2;
+#ifndef MRBBC_NO_SYM_CACHE
+    if (at >= 0) { /* back into the address cache, which another name may have taken */
+      e->name = name;
+      e->idx = at;
+    }
+#endif
+    return at;
+  }
 #endif
   head = symtab_runs && symtab_n > MRBBC_SYMTAB_HEAD ? MRBBC_SYMTAB_HEAD : symtab_n;
   k = sym_run_find(name, 0, head);
@@ -3430,6 +3442,20 @@ static void def_note(const MV *recv, MV name, int singleton) {
   if (def_hook != NULL && !def_hook_held) def_hook(recv, name, singleton);
 }
 
+/* Object.__end_boot (mrbbc_end_boot): the program says it has booted, and from here on a method that exists is not redefined,
+ * removed or undefined (a new one is as ever, one that overrides an inherited method of a program class included), nor is a
+ * constant (consts_final). methods_as_is counts a change of visibility, which puts the same method back. */
+static int methods_final;
+static int methods_as_is;
+static void method_final_raise(const char *name) {
+  char msg[300];
+  snprintf(msg, sizeof msg, "can't redefine method '%.200s': methods are final after boot",
+           name != NULL && name != sym_placeholder ? name : "(unnamed)");
+  mrbbc_raise("FrozenError", msg);
+}
+/* a definition on a core class of a name that class has a builtin for is a redefinition too */
+static void core_method_final_check(const MClass *c, const char *name);
+
 /* Defines the name on the list (a redefinition takes the place of the name's entry, a run's row included, so the list holds
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
@@ -3446,6 +3472,7 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
   if (name != NULL) METH_NAME_CHANGED(name);
   else METH_TABLES_CHANGED();
   h = find_hit(*head, name, &look);
+  if (methods_final && methods_as_is == 0 && (h.node != NULL || id == -1)) method_final_raise(name); /* (-1: undef) */
   if (h.node != NULL && h.row < 0) {
     d = h.node;
   } else {
@@ -3916,6 +3943,7 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   MV owner = ptr_value(MRBBC_CLS, c);
   MDef buf;
   def_mutable(&owner, 0);
+  core_method_final_check(c, name);
   const MDef *d = find_chain(c, old, NULL, &buf);
   if (d == NULL) d = find_core_super(c, old, &buf);
   if (d == NULL) {
@@ -3947,6 +3975,7 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
 void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   MV owner = ptr_value(MRBBC_CLS, object_cls());
   def_mutable(&owner, 0);
+  core_method_final_check(object_cls(), name);
   add_def(&object_cls()->defs, name, id, min, max, flags)->visibility = 1;
   set_owner(id, object_cls(), OWNER_INSTANCE);
   def_note(&owner, hook_name(name), 0);
@@ -3993,6 +4022,7 @@ static MDef *def_in(const MV *cls, const char *name, int id, long min, long max,
   MDef *d;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
   def_mutable(cls, 0);
+  core_method_final_check(cls_of(cls), name);
   d = add_def(&cls_of(cls)->defs, name, id, min, max, flags);
   set_owner(id, cls_of(cls), OWNER_INSTANCE);
   if (core_first_n > 0 && is_native_id(id)) core_first_check(cls_of(cls));
@@ -4013,6 +4043,7 @@ static void set_def_mode(MDef *d, const MV *mode) {
 void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode) {
   MV owner = ptr_value(MRBBC_CLS, object_cls());
   def_mutable(&owner, 0);
+  core_method_final_check(object_cls(), name);
   set_def_mode(add_def(&object_cls()->defs, name, id, min, max, flags), mode);
   set_owner(id, object_cls(), OWNER_INSTANCE);
   def_note(&owner, hook_name(name), 0);
@@ -4193,6 +4224,8 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   } else {
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
+  if (methods_final && kind == OWNER_INSTANCE)
+    for (i = 0; i < n; i++) core_method_final_check(owner, drow_name(names, info, i));
   add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner(drow_read(names, info + rb * (size_t)i).w & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
@@ -4295,6 +4328,8 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
     return;
   }
   def_mutable(target, !(how == 0 || how == 2 || how == 3));
+  if (methods_final && kind == OWNER_INSTANCE)
+    for (i = 0; i < r->n; i++) core_method_final_check(owner, mrun_name(r, (int)i));
   meth_epoch++;
   *at = (MDef *)(uintptr_t)r;
   names_changed(*at, 0);
@@ -4409,7 +4444,8 @@ static int const_rom_link(MClass *c, MV *val, long k);
  * constants. */
 static int consts_frozen;
 static int consts_of_runtime;
-/* consts_final (mrbbc_consts_final, called first by a closed-world program unless --no-const-final): a constant that exists is not
+/* consts_final (mrbbc_consts_final, called first by a closed-world program that never calls Object.__end_boot, unless
+ * --no-const-final; else set at that call): a constant that exists is not
  * reassigned or removed. A new one, and a class or module reopened, are as ever. */
 static int consts_final;
 void mrbbc_consts_final(void) { consts_final = 1; }
@@ -4611,6 +4647,7 @@ static int remove_def(MDef **head, const char *name) {
   MHit h = find_hit(*head, name, &sym);
   MDef **at = head;
   if (h.node == NULL) return 0;
+  if (methods_final) method_final_raise(name);
   METH_TABLES_CHANGED();
   if (h.row >= 0) {
     if (rom_run(h.node)) h.node = list_own(head, h.node);
@@ -7903,6 +7940,19 @@ void mrbbc_freeze_constants(MV *dst, const MV *recv) {
   rc_fput(dst, nil_value());
 }
 
+static void core_method_final_check(const MClass *c, const char *name) {
+  if (methods_final && name != NULL && name != sym_placeholder && builtin_class_p(c) && core_method_known(c, name))
+    method_final_raise(name);
+}
+
+/* Object.__end_boot: see methods_final. There is no way back. */
+void mrbbc_end_boot(MV *dst, const MV *recv) {
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != object_cls()) no_method("__end_boot", recv);
+  consts_final = 1;
+  methods_final = 1;
+  rc_fput(dst, nil_value());
+}
+
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
  * the top level (mrbbc_getconst). A scope that names no class is skipped. The walk reads the scope string in place, by its
  * length: it nests (a scope's const_missing, a `class << self` scope) and takes no name buffer of the C stack. */
@@ -10826,7 +10876,9 @@ static void def_visibility(MClass *c, const char *name, int visibility) {
   /* a row of c's own list with the visibility already: nothing changes (a static run's row stays in place) */
   if (where == c && found == &buf && found->visibility == visibility) return;
   saved = *found;
+  methods_as_is++;
   d = add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+  methods_as_is--;
   dm_copy(d, &saved);
   d->visibility = visibility;
   d->alias_owner = where == c ? saved.alias_owner : c;
@@ -10900,7 +10952,9 @@ void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, in
       mrbbc_raise("NameError", msg);
     }
     saved = *found;
+    methods_as_is++;
     d = add_def(list, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+    methods_as_is--;
     dm_copy(d, &saved);
     d->visibility = visibility;
     d->alias_owner = tag_of(self) == MRBBC_CLS ? cls_of(self) : obj_of(self)->cls;
@@ -37963,11 +38017,22 @@ static MV b64_decode(const char *p, long len, int mode) {
 
 static void sr_fill_bytes(unsigned char *buf, size_t n) {
   size_t got = 0;
+#if defined(__linux__)
+  /* one system call, where a stdio read of /dev/urandom opens the file and fills a buffer of 4 KiB each time */
+  while (got < n) {
+    const ssize_t r = getrandom(buf + got, n - got, 0);
+    if (r > 0) got += (size_t)r;
+    else if (r == 0 || errno != EINTR) break;
+  }
+#endif
 #if defined(__unix__) || defined(__APPLE__)
-  FILE *f = fopen("/dev/urandom", "rb");
-  if (f != NULL) {
-    got = fread(buf, 1, n, f);
-    fclose(f);
+  if (got < n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f != NULL) {
+      setvbuf(f, NULL, _IONBF, 0);
+      got += fread(buf + got, 1, n - got, f);
+      fclose(f);
+    }
   }
 #endif
   while (got < n) {
@@ -56555,3 +56620,47 @@ void mrbbc_super_builtin_blk(MV *dst, MV *argv, long argc, long kw, const MV *bl
   mrbbc_super_builtin(dst, argv, argc, kw);
   super_block_given = NULL;
 }
+
+/* MRBBC_HUGE_TEXT=1 (Linux, off by default): before main, the program's code is moved onto transparent huge pages, so a large
+ * program's instruction fetches miss the TLB less. The code is copied to anonymous memory advised for huge pages and mremap'ed
+ * over its own addresses, which replaces the mapping in one step, so the code running it does not move. Only the whole 2 MiB
+ * pages inside the code's mapping move. It costs a copy at each start and memory that other processes of the same file no longer
+ * share, and tools that symbolise by the file's mapping (perf) no longer do. MRBBC_HUGE_TEXT=0 in the environment leaves it. */
+#if defined(MRBBC_HUGE_TEXT) && MRBBC_HUGE_TEXT && defined(__linux__) && defined(MADV_HUGEPAGE)
+#include <sys/syscall.h>
+__attribute__((constructor)) static void huge_text(void) {
+  const uintptr_t huge = (uintptr_t)2 << 20, here = (uintptr_t)&huge_text;
+  const char *env = getenv("MRBBC_HUGE_TEXT");
+  uintptr_t from = 0, to = 0, lo, hi;
+  unsigned long a, b;
+  char line[512], perms[8], *room, *copy;
+  FILE *maps;
+  if (env != NULL && env[0] == '0') return;
+  maps = fopen("/proc/self/maps", "r");
+  if (maps == NULL) return;
+  while (fgets(line, sizeof line, maps) != NULL) {
+    if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3 && here >= a && here < b && perms[0] == 'r' && perms[1] == '-' &&
+        perms[2] == 'x') {
+      from = a;
+      to = b;
+    }
+  }
+  fclose(maps);
+  lo = (from + huge - 1) & ~(huge - 1);
+  hi = to & ~(huge - 1);
+  if (from == 0 || hi <= lo) return;
+  /* (one huge page more, to cut an aligned piece out of) */
+  room = mmap(NULL, hi - lo + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (room == MAP_FAILED) return;
+  copy = (char *)(((uintptr_t)room + huge - 1) & ~(huge - 1));
+  if (copy > room) munmap(room, (size_t)(copy - room));
+  munmap(copy + (hi - lo), (size_t)(room + (hi - lo + huge) - (copy + (hi - lo))));
+  (void)madvise(copy, hi - lo, MADV_HUGEPAGE);
+  memcpy(copy, (const void *)lo, hi - lo);
+  __builtin___clear_cache(copy, copy + (hi - lo));
+  /* (1 | 2: MREMAP_MAYMOVE | MREMAP_FIXED) */
+  if (mprotect(copy, hi - lo, PROT_READ | PROT_EXEC) != 0 ||
+      (uintptr_t)syscall(SYS_mremap, copy, hi - lo, hi - lo, 1 | 2, (void *)lo) != lo)
+    munmap(copy, hi - lo);
+}
+#endif

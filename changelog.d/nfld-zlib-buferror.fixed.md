@@ -1,0 +1,1 @@
+- nfld under CRuby: `--compress-debug-sections=zlib` no longer fails now and then with `Zlib::BufError` when a signal interrupts the compression; the shard is compressed again.
