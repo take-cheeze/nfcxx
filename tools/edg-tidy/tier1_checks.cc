@@ -4597,21 +4597,93 @@ static std::vector<FunctionSpan> function_definitions(const std::vector<Tok> &to
   return found;
 }
 
+static bool word_char(char c) { return c == '_' || isalnum(static_cast<unsigned char>(c)); }
+
+/* One `#define` in a file's text: std::regex over a whole file costs too much. */
+struct Define {
+  std::string name, params, body; /* the body keeps its continuations */
+  bool function_like = false;
+};
+
+/* The next `#define` at or after `at`, which moves past it. */
+static bool next_define(const std::string &text, size_t &at, Define &d) {
+  const size_t n = text.size();
+  auto blanks = [&](size_t p) {
+    while (p < n && (text[p] == ' ' || text[p] == '\t')) ++p;
+    return p;
+  };
+  for (size_t hash = text.find('#', at); hash != std::string::npos; hash = text.find('#', hash + 1)) {
+    size_t p = blanks(hash + 1);
+    if (text.compare(p, 6, "define") != 0) continue;
+    const size_t name = blanks(p + 6);
+    if (name == p + 6 || name >= n || !word_char(text[name]) || isdigit(static_cast<unsigned char>(text[name]))) {
+      continue;
+    }
+    for (p = name; p < n && word_char(text[p]);) ++p;
+    d.name = text.substr(name, p - name);
+    d.params.clear();
+    d.function_like = false;
+    if (p < n && text[p] == '(') {
+      const size_t close = text.find_first_of(")\n", p + 1);
+      if (close != std::string::npos && text[close] == ')') {
+        d.params = text.substr(p + 1, close - p - 1);
+        d.function_like = true;
+        p = close + 1;
+      }
+    }
+    size_t end = p;
+    for (;;) {
+      size_t eol = text.find('\n', end);
+      if (eol == std::string::npos) {
+        end = n;
+        break;
+      }
+      size_t last = eol;
+      if (last > p && text[last - 1] == '\r') --last;
+      if (last > p && text[last - 1] == '\\') {
+        end = eol + 1;
+        continue;
+      }
+      end = last;
+      break;
+    }
+    d.body = text.substr(p, end - p);
+    at = end;
+    return true;
+  }
+  at = n;
+  return false;
+}
+
+/* Whether `body` calls `name`: the word, blanks, `(`. */
+static bool calls_word(const std::string &body, const std::string &name) {
+  for (size_t p = body.find(name); p != std::string::npos; p = body.find(name, p + 1)) {
+    if (p > 0 && word_char(body[p - 1])) continue;
+    size_t q = p + name.size();
+    while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) ++q;
+    if (q < body.size() && body[q] == '(') return true;
+  }
+  return false;
+}
+
 /* The token a definition written through a macro of this file, `FN(name)`, is
    named by: the argument for the parameter the macro's text calls.  `name`
    where it is no such macro. */
 static size_t macro_named(const std::string &text, const std::vector<Tok> &toks, const FunctionSpan &f) {
-  const std::regex define("#[ \\t]*define[ \\t]+" + toks[f.name].text + "\\(([^)\n]*)\\)((?:.*\\\\\r?\n)*.*)");
-  std::smatch m;
-  if (!std::regex_search(text, m, define)) return f.name;
-  const std::string params = m.str(1), body = m.str(2);
+  Define d;
+  size_t at = 0;
+  for (;;) {
+    if (!next_define(text, at, d)) return f.name;
+    if (d.function_like && d.name == toks[f.name].text) break;
+  }
+  const std::string &params = d.params, &body = d.body;
   size_t arg = f.open + 1;
   for (size_t b = 0; b <= params.size() && arg < f.close;) {
     size_t e = params.find(',', b);
     if (e == std::string::npos) e = params.size();
     std::string param = params.substr(b, e - b);
     param.erase(std::remove(param.begin(), param.end(), ' '), param.end());
-    if (!param.empty() && std::regex_search(body, std::regex("\\b" + param + "[ \\t]*\\("))) return arg;
+    if (!param.empty() && calls_word(body, param)) return arg;
     while (arg < f.close && toks[arg].kind != EDG_TOK_COMMA) ++arg;
     ++arg;
     b = e + 1;
@@ -4625,27 +4697,54 @@ struct Macro {
 };
 typedef std::unordered_map<std::string, Macro> Macros;
 
+/* The words and punctuation of a macro's text that the complexity reads. */
+static void body_tokens(const std::string &body, std::vector<Tok> &out) {
+  const size_t n = body.size();
+  for (size_t p = 0; p < n;) {
+    const char c = body[p];
+    size_t q = p + 1;
+    if (c == '/' && q < n && body[q] == '/') {
+      q = body.find('\n', q);
+      p = q == std::string::npos ? n : q;
+      continue;
+    }
+    if (c == '/' && q < n && body[q] == '*') {
+      q = body.find("*/", q + 1);
+      p = q == std::string::npos ? p + 1 : q + 2;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      while (q < n && body[q] != c && body[q] != '\n') q += body[q] == '\\' ? 2 : 1;
+      p = q < n && body[q] == c ? q + 1 : p + 1;
+      continue;
+    }
+    if (word_char(c) && !isdigit(static_cast<unsigned char>(c))) {
+      while (q < n && word_char(body[q])) ++q;
+    } else if ((c == '&' || c == '|') && q < n && body[q] == c) {
+      ++q;
+    } else if (c == '\0' || !strchr("{}()[];?,=", c)) {
+      p = q;
+      continue;
+    }
+    Tok tok;
+    tok.text = body.substr(p, q - p);
+    tok.kind = c == '{' ? EDG_TOK_LBRACE : c == '}' ? EDG_TOK_RBRACE : c == '(' ? EDG_TOK_LPAREN
+               : c == ')' ? EDG_TOK_RPAREN : c == '[' ? EDG_TOK_LBRACKET : c == ';' ? EDG_TOK_SEMI
+               : c == ',' ? EDG_TOK_COMMA : c == '=' ? EDG_TOK_ASSIGN : EDG_TOK_IDENTIFIER;
+    out.push_back(tok);
+    p = q;
+  }
+}
+
 /* The macros `text` defines: clang-tidy counts what they expand to. */
 static Macros defined_macros(const std::string &text) {
   Macros macros;
-  static const std::regex define("#[ \\t]*define[ \\t]+([A-Za-z_]\\w*)(\\([^)\n]*\\))?((?:.*\\\\\r?\n)*.*)");
-  static const std::regex token("//[^\n]*|/\\*[^*]*\\*+(?:[^/*][^*]*\\*+)*/|\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*'|"
-                                "[A-Za-z_]\\w*|&&|\\|\\||[{}()\\[\\];?,=]");
-  for (std::sregex_iterator d(text.begin(), text.end(), define), none; d != none; ++d) {
-    Macro &m = macros[d->str(1)];
-    m.function_like = (*d)[2].matched;
-    const std::string body = d->str(3);
+  Define d;
+  for (size_t at = 0; next_define(text, at, d);) {
+    Macro &m = macros[d.name];
+    m.function_like = d.function_like;
     m.body.assign(1, Tok());
-    for (std::sregex_iterator t(body.begin(), body.end(), token); t != none; ++t) {
-      Tok tok;
-      tok.text = t->str();
-      const char c = tok.text[0];
-      if (c == '/' || c == '"' || c == '\'') continue;
-      tok.kind = c == '{' ? EDG_TOK_LBRACE : c == '}' ? EDG_TOK_RBRACE : c == '(' ? EDG_TOK_LPAREN
-                 : c == ')' ? EDG_TOK_RPAREN : c == '[' ? EDG_TOK_LBRACKET : c == ';' ? EDG_TOK_SEMI
-                 : c == ',' ? EDG_TOK_COMMA : c == '=' ? EDG_TOK_ASSIGN : EDG_TOK_IDENTIFIER;
-      m.body.push_back(tok);
-    }
+    body_tokens(d.body, m.body);
     Tok end;
     end.kind = EDG_TOK_SEMI; /* `do {} while (0)` wants one */
     end.text = ";";
