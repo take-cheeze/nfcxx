@@ -146,7 +146,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | fields of the frames around | `fieldhint` (`mode=pattern`) `fieldmatch` (`combmatch=none`) |
 | frames taken out, again or in another order | `trim` (by frame numbers) `tpad` (copies of the first or last frame) `loop reverse random` (with a seed) `select` (expressions of `n` that repeat) `interleave streamselect freezeframes` |
 | the frame's number or time, and the rate | `fade` `fps` `setpts` (`PTS`, `PTS-STARTPTS`, `N/FRAME_RATE/TB`) `deflicker` (the am, hm and qm means) |
-| what goes from frame to frame | `lagfun photosensitivity backgroundkey` |
+| what goes from frame to frame | `lagfun photosensitivity backgroundkey hqdn3d` (below) |
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 | measured and printed, the picture going through (below) | `psnr identity msad ssim blackdetect bbox cropdetect scdet freezedetect vmafmotion` |
@@ -160,7 +160,7 @@ several formats. Refused: `nullsrc` (memory that was not written), sources that 
 sierpinski gradients mptestsrc`), `zoneplate` with a phase that changes with time, `allrgb` and `allyuv` (16 million pixels of
 constants), `colorspectrum`, a picture over 2^20 pixels, and patches of `colorchart` that are not square.
 
-That is 221 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 73%, on 18 of its pixel
+That is 222 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 74%, on 18 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise, wavelets and `dctdnoiz` `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the rows over time `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -249,9 +249,10 @@ frame that it has already handed on. `zoompan` takes `d=1`, expressions that are
 video's. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
-what the filter made before in a way that needs a loop over the pixels (`hqdn3d`; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
+what the filter made before in a way that needs a loop over the pixels (but for `hqdn3d`, below; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of
 the arithmetic, so they do not give what the C gives), and `deblock`: where one
-row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. `grayworld` is not there: it takes the logarithm and the exponential of every pixel by the maths library, which ONNX Runtime's are not.
+row of an edge does not fit its limits, 6.1.1 looks at that row again and again and leaves the rows below it, so each block depends on all above it. `grayworld` is not there: it takes the logarithm and the exponential of every pixel by the maths library, which ONNX Runtime's are not. `greyedge` is not there: 6.1.1 writes its result as if the rows had no gaps between them, and with its default `minknorm=1` adds floats in an order that depends on the threads.
+`hqdn3d` denoises along each row, then down the columns, then from frame to frame. The first two are each an ONNX `Scan` whose body is one step, `r = x + table[(r before - x) >> 4]`; the C generator knows that one body (`Ints.recur`) and makes a loop of it, the rows divided among the threads in the first pass and the columns in the second. No other `Scan` is compiled. What a pixel keeps for the next frame is 16 bits, two planes of bytes, so the frames must come one after the other, as for the other filters here. A strength whose table does not fit 16 bits is refused.
 `chromakey` is, like `pseudocolor`, what one filter thread gives: behind the frame's edge it takes what its thread had last.
 `overlay` takes an overlay with alpha (yuva420p, yuva422p, yuva444p or gbrap; with `format=rgb` rgba, bgra, argb or abgr over rgb24 or bgr24) on a main image without, straight or premultiplied;
 not a main image with alpha, or `format=auto`, which may choose a format of its own for the output.
