@@ -3046,13 +3046,38 @@ std::unordered_map<const mrb::Irep *, std::vector<mrb::Insn>> g_decode_cache;
 // never into child class or method bodies (which start fresh lexical scopes).
 std::unordered_set<const mrb::Irep *> g_block_ireps;
 
+// BODY_NOTES: what a body holds, noted once when it is decoded (decode_lowered), so that a pass over the whole program
+// that asks one thing of every body leaves out the bodies that cannot answer it. A note may say more than the body holds
+// and never less: a clear bit proves that the body has no such instruction, a set bit only tells the pass to look. A note
+// decides nothing: the pass that reads one does for a body with the bit what it did before, and for one without what the
+// whole scan of that body came to (nothing).
+struct BodyNotes {
+  std::uint64_t ops[4] = {0, 0, 0, 0};  // the opcodes of its instructions, as decode_lowered gives them
+  // the names its sends call, and those of its ADD, SUB, MUL and DIV (+ - * /: opsend_name), one bit a name (name_note)
+  std::uint64_t sends = 0;
+  std::uint64_t consts = 0;  // the names its GETCONST and GETMCNST read, the same way
+  bool has(int op) const { return ((ops[(static_cast<unsigned>(op) >> 6) & 3] >> (static_cast<unsigned>(op) & 63)) & 1) != 0; }
+};
+// The bit of a name in BodyNotes::sends (several names share a bit).
+std::uint64_t name_note(const std::string &name) {
+  std::uint32_t h = 2166136261u;
+  for (const char ch : name) h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+  return std::uint64_t{1} << ((h ^ (h >> 16)) & 63);
+}
+std::unordered_map<const mrb::Irep *, BodyNotes> g_body_notes;  // by body, as g_decode_cache
+// (MRBBC_NO_BODY_NOTES: every body has every note, so no pass leaves one out; the IR is the same with it, which
+// tests/mrbbc/lower/run.sh checks)
+const bool g_body_notes_on = std::getenv("MRBBC_NO_BODY_NOTES") == nullptr;
+
 struct DecodeCacheGuard {
   DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
   ~DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
 };
@@ -3104,7 +3129,26 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.kernel = true;
   }
   if (g_jump_thread) thread_jumps(irep, insns);
+  BodyNotes notes;
+  for (const mrb::Insn &in : insns) {
+    notes.ops[(static_cast<unsigned>(in.op) >> 6) & 3] |= std::uint64_t{1} << (static_cast<unsigned>(in.op) & 63);
+    const char *const op = in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : in.op == mrb::OP_MUL ? "*" : in.op == mrb::OP_DIV ? "/" : nullptr;
+    if (op != nullptr) notes.sends |= name_note(op);
+    const bool cnst = in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST;
+    if (!cnst && !is_send(in.op)) continue;
+    std::uint64_t &names = cnst ? notes.consts : notes.sends;
+    if (in.args.size() >= 2 && in.args[1] < irep.syms.size()) names |= name_note(irep.syms[in.args[1]]);
+    else notes.sends = notes.consts = ~std::uint64_t{0};  // (a name that does not read: any)
+  }
+  if (!g_body_notes_on) notes.ops[0] = notes.ops[1] = notes.ops[2] = notes.ops[3] = notes.sends = notes.consts = ~std::uint64_t{0};
+  g_body_notes[&irep] = notes;
   return g_decode_cache.emplace(&irep, std::move(insns)).first->second;
+}
+
+// The notes of a body (BODY_NOTES).
+const BodyNotes &body_notes(const mrb::Irep &irep) {
+  decode_lowered(irep);
+  return g_body_notes.at(&irep);
 }
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
@@ -4029,19 +4073,17 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::string out;
   out.reserve(t.size());
   std::size_t from = 0;
-  // (the next marker byte from a place: one pass over the text, where find_first_of asks memchr of every byte)
-  auto marker = [&t](std::size_t at) {
-    const char *const s = t.data();
-    const std::size_t size = t.size();
-    while (at < size && s[at] != '\002' && s[at] != '\003') ++at;
-    return at < size ? at : std::string::npos;
-  };
-  for (std::size_t m = marker(0); m != std::string::npos; m = marker(from)) {
+  // (the next marker of each kind at or after `from`, found by two searches for one byte: find_first_of tests every byte
+  // of the text against both, which took more instructions than any pass before the lowering)
+  std::size_t head_at = t.find('\002'), offset_at = t.find('\003');
+  for (std::size_t m = std::min(head_at, offset_at); m != std::string::npos; m = std::min(head_at, offset_at)) {
     const std::size_t end = t.find(t[m], m + 1);
     const std::size_t i = std::stoul(t.substr(m + 1, end - m - 1));
     out.append(t, from, m - from);
     out += std::to_string(t[m] == '\002' ? groups[group_of[i]].head : offset[i]);
     from = end + 1;
+    if (head_at < from) head_at = t.find('\002', from);
+    if (offset_at < from) offset_at = t.find('\003', from);
   }
   out.append(t, from, std::string::npos);
   t = std::move(out);
