@@ -8021,15 +8021,37 @@ std::vector<unsigned> stk_leaks(const mrb::Insn &in, const EscCall &cl) {
 
 std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, std::uint64_t params);
 
+// The flows of the bodies while stk_prepare runs: esc_flow(sh, body, esc_param_bits(body)), made once a body. stk_prepare's
+// steps each asked esc_flow for it again (stk_deep_sealed on every round of its fixpoint). What esc_flow reads of the
+// program is settled before stk_prepare starts and is not written by it: the pruned bodies, the methods and their names,
+// the accessors, the operators (op_sends), the simple initializers (sinits) and the summaries (esc; esc_named is null
+// again), all of esc_prepare or before it. stk_main is the exception: stk_blocks sets it, and it matters to the flow of the
+// main program only, which is therefore never kept here.
+struct StkFlows {
+  const Shared &sh;
+  const mrb::Irep &root;
+  std::unordered_map<const mrb::Irep *, EscFlow> made;
+  EscFlow main;  // the main program's, made at every call
+  const EscFlow &of(const mrb::Irep &body) {
+    if (&body == &root) {
+      main = esc_flow(sh, body, esc_param_bits(body));
+      return main;
+    }
+    auto it = made.find(&body);
+    if (it == made.end()) it = made.emplace(&body, esc_flow(sh, body, esc_param_bits(body))).first;
+    return it->second;
+  }
+};
+
 // The parameter positions of a body (0 is self) that a stack object may be passed at: no use lets the value out (a store,
 // an operator, an index, a return, an argument of any call), and every call it is passed to has it as the receiver and a
 // name some accessor of the program has (the body escapes it there for any other method).
-std::set<unsigned> stk_sealed_of(const Shared &sh, const mrb::Irep &body) {
+std::set<unsigned> stk_sealed_of(const Shared &sh, const mrb::Irep &body, StkFlows &flows) {
   std::set<unsigned> out;
   const auto e = sh.esc.find(&body);
   if (e == sh.esc.end() || !e->second.ok || sh.pruned.count(&body) != 0) return out;
   const std::uint64_t params = esc_param_bits(body);
-  const EscFlow f = esc_flow(sh, body, params);
+  const EscFlow &f = flows.of(body);
   if (!f.ok) return out;
   std::uint64_t bad = 0;
   for (std::size_t i = 0; i < f.insns.size(); ++i) {
@@ -8088,13 +8110,13 @@ void stk_safe(const Shared &sh, const std::string &name, const std::set<unsigned
 
 // The news of a body that are its last act: a new of a simple initializer's arity (esc_flow's source) followed only by
 // MOVEs of its value and the RETURN of it.
-std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body) {
+std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body, StkFlows &flows) {
   std::set<std::size_t> out;
   const auto e = sh.esc.find(&body);
   if (e == sh.esc.end() || !e->second.ok || sh.pruned.count(&body) != 0 || sh.dm_bodies.count(&body) != 0 ||
       !body.reps.empty())
     return out;
-  const EscFlow f = esc_flow(sh, body, esc_param_bits(body));
+  const EscFlow &f = flows.of(body);
   if (!f.ok) return out;
   for (std::size_t i = 0; i < f.insns.size(); ++i) {
     const EscCall &cl = f.call[i];
@@ -8107,9 +8129,9 @@ std::set<std::size_t> sret_body_news(Shared &sh, const mrb::Irep &body) {
   return out;
 }
 
-void sret_prepare(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+void sret_prepare(Shared &sh, const std::set<const mrb::Irep *> &bodies, StkFlows &flows) {
   for (const mrb::Irep *b : bodies) {
-    std::set<std::size_t> n = sret_body_news(sh, *b);
+    std::set<std::size_t> n = sret_body_news(sh, *b, flows);
     if (!n.empty()) sh.sret_news[b] = std::move(n);
   }
 }
@@ -8157,7 +8179,7 @@ std::uint64_t stk_deep_bad(const Shared &sh, const EscFlow &f, std::size_t i, st
   return safe.empty() ? bits : 0;
 }
 
-void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
+void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies, StkFlows &flows) {
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok) continue;
@@ -8171,7 +8193,7 @@ void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
     for (const mrb::Irep *b : bodies) {
       const auto it = sh.stk_sealed.find(b);
       if (it == sh.stk_sealed.end()) continue;
-      std::set<unsigned> s = stk_sealed_of(sh, *b);
+      std::set<unsigned> s = stk_sealed_of(sh, *b, flows);
       if (s != it->second) {
         it->second = std::move(s);
         changed = true;
@@ -8185,7 +8207,7 @@ void stk_deep_sealed(Shared &sh, const std::set<const mrb::Irep *> &bodies) {
 }
 
 // The callees' own callees: the bodies a callee may pass its sealed parameters to, to a fixpoint.
-void stk_deep_callees(Shared &sh) {
+void stk_deep_callees(Shared &sh, StkFlows &flows) {
   std::vector<const mrb::Irep *> work(sh.stk_callees.begin(), sh.stk_callees.end());
   while (!work.empty()) {
     const mrb::Irep *b = work.back();
@@ -8194,7 +8216,7 @@ void stk_deep_callees(Shared &sh) {
     if (sl == sh.stk_sealed.end()) continue;
     std::uint64_t cb = 0;
     for (unsigned p : sl->second) cb |= std::uint64_t{1} << p;
-    const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    const EscFlow &f = flows.of(*b);
     if (!f.ok) continue;
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
       if (!f.call[i].guarded) continue;
@@ -8217,8 +8239,8 @@ void stk_deep_callees(Shared &sh) {
 // Before the lowering: the sealed positions of every body, then the new sites of each body that keep their instance on the
 // stack (some call it is passed to has a method that keeps it, and no register live after the site may hold the instance
 // made before), and the bodies those calls may pass it to.
-void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root);
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &made);
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &flows);
 
 void stk_prepare(Shared &sh, const mrb::Irep &root) {
   if (g_module_mode || (g_value_bytes == 4 && g_pointer_bytes == 8)) return;  // (a 4-byte value holds no stack address)
@@ -8233,10 +8255,11 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
   for (const mrb::Irep *b : sh.methods) {
     if (b != nullptr && sh.pruned.count(b) == 0) bodies.insert(b);
   }
-  sret_prepare(sh, bodies);
-  stk_deep_sealed(sh, bodies);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
-  sret_more(sh, bodies, root);  // (news used before their return, and calls that pass the slot on)
-  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root);  // (and the blocks' news: stk_blocks)
+  StkFlows flows{sh, root, {}, {}};
+  sret_prepare(sh, bodies, flows);
+  stk_deep_sealed(sh, bodies, flows);  // (the sealed positions, to a fixpoint over the calls that pass parameters on)
+  sret_more(sh, bodies, root, flows);  // (news used before their return, and calls that pass the slot on)
+  const std::set<const mrb::Irep *> all = stk_blocks(sh, bodies, root, flows);  // (and the blocks' news: stk_blocks)
   // BODY_NOTES: a site below is a `new` or a call of a name that sret_site takes, so a body whose sends name neither has
   // none and its flow is not made
   std::uint64_t site_names = name_note("new");
@@ -8247,7 +8270,7 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
     const auto e = sh.esc.find(b);
     if ((e == sh.esc.end() || !e->second.ok) && sh.stk_blocks.count(b) == 0) continue;
     if ((body_notes(*b).sends & site_names) == 0) continue;
-    const EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
+    const EscFlow &f = flows.of(*b);
     if (!f.ok) continue;
     std::vector<std::pair<std::size_t, std::size_t>> loops;  // the instructions from a back edge's target to its source
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
@@ -8284,7 +8307,7 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
       sh.stk_callees.insert(callees.begin(), callees.end());
     }
   }
-  stk_deep_callees(sh);  // (the bodies the callees pass them on to)
+  stk_deep_callees(sh, flows);  // (the bodies the callees pass them on to)
 }
 
 // A call site of a body's plan: the methods that keep what it passes, the registers escaped for any other method and the
@@ -8540,20 +8563,20 @@ bool sret_late_ok(const EscFlow &f, std::size_t i, const std::vector<unsigned> &
   return false;
 }
 
-void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
+void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &made) {
   bool prot = false;
   for (const mrb::Irep *r : irep_tree(root))
     for (const std::string &sym : r->syms) prot = prot || sym == "protected";
-  std::map<const mrb::Irep *, EscFlow> flows;
+  std::vector<std::pair<const mrb::Irep *, const EscFlow *>> flows;  // (in the order of bodies, a map's by body)
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
     if (e == sh.esc.end() || !e->second.ok || sh.dm_bodies.count(b) != 0 || !b->reps.empty()) continue;
-    EscFlow f = esc_flow(sh, *b, esc_param_bits(*b));
-    if (f.ok) flows.emplace(b, std::move(f));
+    const EscFlow &f = made.of(*b);
+    if (f.ok) flows.emplace_back(b, &f);
   }
   for (const auto &bf : flows) {
     const mrb::Irep *b = bf.first;
-    const EscFlow &f = bf.second;
+    const EscFlow &f = *bf.second;
     std::vector<unsigned> preds(f.insns.size() + 1, 0);
     for (std::size_t i = 0; i < f.insns.size(); ++i) {
       for (std::size_t k : f.succ[i]) ++preds[k];
@@ -8584,7 +8607,7 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
     changed = false;
     for (const auto &bf : flows) {
       const mrb::Irep *b = bf.first;
-      const EscFlow &f = bf.second;
+      const EscFlow &f = *bf.second;
       for (std::size_t i = 0; i < f.insns.size(); ++i) {
         if (!sret_site(sh, f.call[i]) || f.bit[i] < 0) continue;
         if (sh.sret_news.count(b) != 0 && sh.sret_news.at(b).count(f.insns[i].pc) != 0) continue;
@@ -8605,7 +8628,7 @@ void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb:
 // closure), and its plan escapes the objects before any use that might keep them, a store into an upvar (SETUPVAR), a
 // return to its yielder (`next`) and a call that does not keep them included. A block is analyzed when it has no nested
 // block and no catch table (esc_flow), and is not a class body's, a define_method's body or a Class.new block.
-std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
+std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root, StkFlows &flows) {
   std::set<const mrb::Irep *> all = bodies;
   // the main program: its reps are the methods and classes it defines, which do not see its registers; it makes no closure
   // (BLOCK, LAMBDA and METHOD are not modeled), and its class bodies (EXEC) are passed only the class
@@ -8621,7 +8644,7 @@ std::set<const mrb::Irep *> stk_blocks(Shared &sh, const std::set<const mrb::Ire
     if (b == nullptr || !b->reps.empty() || !b->catches.empty() || sh.class_blocks.count(b) != 0 ||
         sh.dm_bodies.count(b) != 0 || sh.pruned.count(b) != 0 || all.count(b) != 0)
       continue;
-    if (!esc_flow(sh, *b, esc_param_bits(*b)).ok) continue;
+    if (!flows.of(*b).ok) continue;
     sh.stk_blocks.insert(b);
     all.insert(b);
   }
