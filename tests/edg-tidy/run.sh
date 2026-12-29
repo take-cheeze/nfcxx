@@ -17,7 +17,9 @@ FAIL=0
 
 assert_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  # No pipe: grep -q exits at the first match, and under pipefail the writer's
+  # SIGPIPE would turn that match into a failure.
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     PASS=$((PASS + 1))
   else
     echo "FAIL [$label]: expected to contain: $needle" >&2
@@ -29,7 +31,7 @@ assert_contains() {
 
 assert_not_contains() {
   local label="$1" haystack="$2" needle="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     echo "FAIL [$label]: expected NOT to contain: $needle" >&2
     echo "  actual output:" >&2
     printf '%s\n' "$haystack" | sed 's/^/    /' >&2
@@ -280,8 +282,8 @@ assert_contains "unused-parameters unused_x" "$out" "parameter 'unused_x' is unu
 assert_not_contains "unused-parameters used clean" "$out" "parameter 'used' is unused"
 assert_not_contains "unused-parameters maybe_unused clean" "$out" "parameter 'ok_unused' is unused"
 # performance-unnecessary-value-param
-assert_contains "value-param NonTrivial" "$out" "the parameter 'nt' is copied"
-assert_contains "value-param std::string" "$out" "the parameter 's' is copied"
+assert_contains "value-param NonTrivial" "$out" "the parameter 'nt' of type 'NonTrivial' is copied"
+assert_contains "value-param std::string" "$out" "the parameter 's' of type 'std::string' (aka"
 assert_not_contains "value-param const ref clean" "$out" "the parameter 'ok_ref' is copied"
 assert_not_contains "value-param TrivialPod clean" "$out" "the parameter 'pod' is copied"
 # system headers skipped!
@@ -377,7 +379,7 @@ int foo(void) {
   int arr[4];
   bool flag = 1;
   unsigned long v = 123ul;
-  int c = (int)3.14;
+  int c = (int)3.14; c = SQ(c++);
   if (flag == true) {
     goto done;
   }
@@ -483,7 +485,7 @@ void sem_body(double d, long long big) {
   (void)i;
   (void)j;
   important_val();
-  const std::string cs = "hi";
+  const std::string cs = "hi"; cs.empty();
   std::string moved = std::move(cs);
   (void)moved;
   DerivedNear dn;
@@ -508,7 +510,8 @@ assert_contains "readability-convert-member-functions-to-static" "$out_t2x" "[re
 assert_contains "modernize-use-equals-default" "$out_t2x" "[modernize-use-equals-default]"
 assert_contains "cppcoreguidelines-special-member-functions" "$out_t2x" "[cppcoreguidelines-special-member-functions]"
 assert_contains "bugprone-narrowing-conversions" "$out_t2x" "[bugprone-narrowing-conversions]"
-assert_contains "bugprone-unused-return-value" "$out_t2x" "[bugprone-unused-return-value]"
+# Only `cs.empty()`: [[nodiscard]] is not on the list of clang-tidy 18 or 23.
+assert_eq "bugprone-unused-return-value once" "$(grep -cF "[bugprone-unused-return-value]" <<<"$out_t2x")" 1
 assert_contains "performance-move-const-arg" "$out_t2x" "[performance-move-const-arg]"
 assert_contains "cppcoreguidelines-slicing" "$out_t2x" "[cppcoreguidelines-slicing]"
 
@@ -684,7 +687,8 @@ out_w2t2="$("$BIN" --semantic "$TMP/wave2_t2.cpp")"
 assert_contains "misc-unused-using-decls" "$out_w2t2" "[misc-unused-using-decls]"
 assert_contains "modernize-use-equals-delete" "$out_w2t2" "[modernize-use-equals-delete]"
 assert_contains "readability-make-member-function-const" "$out_w2t2" "[readability-make-member-function-const]"
-assert_contains "performance-no-automatic-move" "$out_w2t2" "[performance-no-automatic-move]"
+# clang-tidy 23: a returned local of the return type itself is elided (positives: ext/audit2.sh)
+assert_not_contains "performance-no-automatic-move" "$out_w2t2" "[performance-no-automatic-move]"
 assert_contains "performance-for-range-copy" "$out_w2t2" "[performance-for-range-copy]"
 assert_contains "bugprone-integer-division" "$out_w2t2" "[bugprone-integer-division]"
 assert_contains "bugprone-implicit-widening-of-multiplication-result" "$out_w2t2" "[bugprone-implicit-widening-of-multiplication-result]"
@@ -714,7 +718,7 @@ class _ReservedName {
 
 void wave3_fn(int a, int b, int c, double d, char *dst, const char *src,
               std::vector<int> &v, std::string &s, void *vp) {
-  pthread_kill(0, SIGKILL);
+  pthread_kill(0, SIGTERM); if (a) MULTI_STMT(a);
   int *ip = static_cast<int *>(static_cast<void *>(vp));
   (void)ip;
   if (a < b < c) {}
@@ -747,7 +751,7 @@ void wave3_fn(int a, int b, int c, double d, char *dst, const char *src,
   auto pos = s.find("x");
   (void)pos;
   std::cout << "hi" << std::endl;
-  assert(false);
+  assert(sizeof(int) > 0);
 }
 EOF
 out_w3t1="$("$BIN" --fast "$TMP/wave3_t1.cpp")"
@@ -772,7 +776,11 @@ assert_contains "modernize-replace-auto-ptr" "$out_w3t1" "[modernize-replace-aut
 assert_contains "modernize-replace-random-shuffle" "$out_w3t1" "[modernize-replace-random-shuffle]"
 assert_contains "modernize-type-traits" "$out_w3t1" "[modernize-type-traits]"
 assert_contains "readability-container-data-pointer" "$out_w3t1" "[readability-container-data-pointer]"
-assert_contains "readability-operators-representation" "$out_w3t1" "[readability-operators-representation]"
+# Like clang-tidy, nothing is reported until the options list some operators.
+assert_not_contains "operators-representation needs options" "$out_w3t1" "[readability-operators-representation]"
+assert_contains "readability-operators-representation" \
+  "$("$BIN" --fast --config="{Checks: '-*,readability-operators-representation', CheckOptions: {readability-operators-representation.BinaryOperators: '&&'}}" "$TMP/wave3_t1.cpp")" \
+  "[readability-operators-representation]"
 assert_contains "readability-redundant-string-init" "$out_w3t1" "[readability-redundant-string-init]"
 assert_contains "readability-use-std-min-max" "$out_w3t1" "[readability-use-std-min-max]"
 assert_contains "performance-faster-string-find" "$out_w3t1" "[performance-faster-string-find]"
@@ -909,7 +917,7 @@ void wave4_fn(std::vector<int> &v, std::set<int> &st, std::unique_ptr<int> &a,
   a.reset(b.release());
   bool rc = static_cast<bool>(true);
   auto ptr = &x;
-  (*fp)();
+  (**fp)(); /* one `*` on a pointer is not redundant to clang-tidy */
   bool has = st.find(1) != st.end();
   bool ib = 1;
   if (x > 0) { if (x > 0) { ++x; } }
@@ -955,6 +963,7 @@ assert_contains "readability-function-size" "$out_w4t1" "[readability-function-s
 assert_contains "readability-redundant-casting" "$out_w4t1" "[readability-redundant-casting]"
 assert_contains "readability-redundant-preprocessor" "$out_w4t1" "[readability-redundant-preprocessor]"
 assert_contains "readability-qualified-auto" "$out_w4t1" "[readability-qualified-auto]"
+# Only a repeated `*` is redundant to clang-tidy 18 and 23: the fixture has `(**fp)()`.
 assert_contains "readability-redundant-function-ptr-dereference" "$out_w4t1" "[readability-redundant-function-ptr-dereference]"
 assert_contains "readability-container-contains" "$out_w4t1" "[readability-container-contains]"
 assert_contains "readability-implicit-bool-conversion" "$out_w4t1" "[readability-implicit-bool-conversion]"
@@ -1046,12 +1055,14 @@ void two_ints(int width, int depth) {
 EOF
 out_w4t2="$("$BIN" --semantic "$TMP/wave4_t2.cpp")"
 assert_contains "performance-noexcept-move-constructor" "$out_w4t2" "[performance-noexcept-move-constructor]"
-assert_contains "performance-noexcept-destructor" "$out_w4t2" "[performance-noexcept-destructor]"
+# clang-tidy 23: an explicit noexcept(false) is meant (positives: ext/audit2.sh)
+assert_not_contains "performance-noexcept-destructor" "$out_w4t2" "[performance-noexcept-destructor]"
 assert_contains "performance-noexcept-swap" "$out_w4t2" "[performance-noexcept-swap]"
 assert_contains "performance-no-int-to-ptr" "$out_w4t2" "[performance-no-int-to-ptr]"
 assert_contains "misc-unconventional-assign-operator" "$out_w4t2" "[misc-unconventional-assign-operator]"
 assert_contains "misc-no-recursion" "$out_w4t2" "[misc-no-recursion]"
-assert_contains "misc-throw-by-value-catch-by-reference" "$out_w4t2" "[misc-throw-by-value-catch-by-reference]"
+# clang-tidy 23: a trivial type may be caught by value (positives: ext/audit2.sh)
+assert_not_contains "misc-throw-by-value-catch-by-reference" "$out_w4t2" "[misc-throw-by-value-catch-by-reference]"
 assert_contains "google-default-arguments" "$out_w4t2" "[google-default-arguments]"
 assert_contains "bugprone-easily-swappable-parameters" "$out_w4t2" "[bugprone-easily-swappable-parameters]"
 assert_contains "modernize-use-nodiscard" "$out_w4t2" "[modernize-use-nodiscard]"
@@ -1315,7 +1326,7 @@ assert_eq "cppcoreguidelines-pro-type-member-init at 19:43" "$(grep -F "w6.cpp:1
 assert_eq "modernize-use-default-member-init at 20:19" "$(grep -F "w6.cpp:20:19: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
 assert_eq "modernize-use-default-member-init at 20:26" "$(grep -F "w6.cpp:20:26: " <<<"$out_w6" | grep -cF "[modernize-use-default-member-init]")" 1
 assert_eq "readability-redundant-member-init at 21:29" "$(grep -F "w6.cpp:21:29: " <<<"$out_w6" | grep -cF "[readability-redundant-member-init]")" 1
-assert_eq "portability-std-allocator-const at 9:6" "$(grep -F "w6tok.cpp:9:6: " <<<"$out_w6t" | grep -cF "[portability-std-allocator-const]")" 1
+assert_eq "portability-std-allocator-const at 9:1" "$(grep -F "w6tok.cpp:9:1: " <<<"$out_w6t" | grep -cF "[portability-std-allocator-const]")" 1
 assert_eq "concurrency-mt-unsafe at 10:28" "$(grep -F "w6tok.cpp:10:28: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
 assert_eq "concurrency-mt-unsafe at 10:47" "$(grep -F "w6tok.cpp:10:47: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
 assert_eq "concurrency-mt-unsafe at 10:55" "$(grep -F "w6tok.cpp:10:55: " <<<"$out_w6t" | grep -cF "[concurrency-mt-unsafe]")" 1
