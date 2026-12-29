@@ -323,8 +323,12 @@ dependency files with its preprocessor.
   operation masks interrupts (`mstatus.MIE`) for its duration. That is enough for one hart in machine mode. Code that runs
   elsewhere (user mode, several harts) defines `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` itself; the runtime's are weak.
 - `long double` is binary128, and its values are computed by the functions of `be/nfcxx_ldrt.c` and libgcc.
-  They need the toolchain's `libgcc` for the arch and ABI. LiteX's firmware links its own `compiler-rt` helpers first, and gcc's
-  quad division is wrong with them (with gcc's own code too): link `-lgcc` ahead of them.
+  They need the toolchain's `libgcc` for the arch and ABI, and take their own copy of what they call from it: gcc's quad routines
+  are wrong with other integer helpers linked ahead of them, as a LiteX firmware links its `compiler-rt` (gcc's own code there still
+  wants `-lgcc` first).
+- `CHECKS=1 NFCXX=1 tests/veryl/litex/run.sh` runs `features.cpp` on a Tang Nano 20K: atomics against a timer interrupt, `long
+  double` and float arithmetic. With `CPU_TYPE=femtorv CPU_VARIANT=petitbateau` the CPU has an FPU for `float`, which rounds
+  toward zero and whose division is not exactly rounded: the test has gcc's answers there.
 - A toolchain whose gcc emulates thread-local storage (xPack's) does not share `thread_local` variables between its own objects and
   the ones that `nfcxx` compiles.
 

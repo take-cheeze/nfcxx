@@ -2,7 +2,7 @@
 
 Status: **first step**. `lib/amp/include/amp.h` maps a part of C++ AMP onto the SYCL subset, so a kernel is a SYCL kernel
 and needs no back end of its own. Tested on the CPU path (g++ and nfcxx) and on Vulkan with lavapipe
-(`tests/amp/run.sh`). Not tested on a real GPU.
+(`tests/amp/run.sh`), where an NVIDIA GeForce RTX 5050 passes all of it (see "On a GPU").
 
 ```
 scripts/sycl-build.rb --amp --cpu prog.cpp -o prog                          # kernels are C++ loops
@@ -15,6 +15,21 @@ The interest is in running existing AMP code: Microsoft deprecated AMP in Visual
 Windows and Direct3D there is [nanoha](https://github.com/tanikaze-project/nanoha) with the
 [otoha](https://github.com/tanikaze-project/otoha) runtime, which this header takes as the reference where the
 specification is unclear.
+
+## On a GPU
+
+Run `tests/amp/run.sh` with the GPU's Vulkan driver (`VK_ICD_FILENAMES`). On NVIDIA:
+
+- `--amp` asks the kernels to keep NaN and infinity (`SignedZeroInfNanPreserve`); without it the driver folded
+  `0 / (v - v)` to a number. The runtime drops the request on lavapipe, which keeps them anyway and whose 25.2 release does the
+  folding only when asked.
+- Everything a kernel calls is inlined. A call left in place keeps values in the invocation's stack, which was then memory
+  across the bus: a 16M-element saxpy took 1371 ms a launch instead of 38 ms.
+- Views' and arrays' data, the captured values, the statics and a launch's stacks are in device-local memory
+  (`rt_vulkan.hpp`, "Device memory"), which the runtime copies to and from through the host-visible heap: the 16M-element
+  saxpy runs at 225 GB/s, against 5 GB/s with the data in system memory. A copy back to the host then crosses the bus
+  (64 MB in 21 ms, not 3). `NFCXX_SYCL_DEVICE_MEMORY=0` keeps everything in the heap.
+- NVIDIA cannot be asked to keep `float` denormals, so a math function may flush them.
 
 ## Supported
 
@@ -89,8 +104,8 @@ looked at only through the arguments and result of its calls.
 
 ## Data model
 
-A data source (the memory under `array_view`s, or what an `array` owns) has a shadow in USM shared memory, which kernels
-use. Host code uses the program's memory.
+A data source (the memory under `array_view`s, or what an `array` owns) has a shadow, which kernels use: device-local
+memory on Vulkan, USM shared memory elsewhere. Host code uses the program's memory.
 
 - A launch looks through the bytes of the kernel object for pointers to shadows. Only those sources are uploaded (when the
   host copy is newer), and all of them count as written, also through `array_view<const T>`.

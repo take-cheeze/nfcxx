@@ -11,8 +11,12 @@ lake build nfcxx_ir || { echo "FAIL tests/lean: build"; exit 1; }
 # The speculation model (NfcxxIR/Speculation.lean): its theorems and worked examples are checked by the build.
 lake build NfcxxIR || { echo "FAIL tests/lean: speculation model does not check"; exit 1; }
 echo "ok: the speculation model (NfcxxIR/Speculation.lean) checks: guard soundness, equivalence, never stuck"
-exe=.lake/build/bin/nfcxx_ir
 fail=0
+# The integer operators against the C++ draft (NfcxxIR/CxxInt.lean): the theorems are checked by the same build, and
+# none of them may rest on sorry or an axiom of its own.
+if grep -nE '\b(sorry|axiom|native_decide)\b' NfcxxIR/CxxInt.lean; then echo "FAIL tests/lean: CxxInt.lean is not fully proved"; fail=1; fi
+echo "ok: the integer operators agree with the C++ draft (NfcxxIR/CxxInt.lean): conversion, + - *, / %, shifts, unary, bitwise"
+exe=.lake/build/bin/nfcxx_ir
 if ! "$exe" check ../tests/pathb-ir/*.ir > /dev/null; then
   echo "FAIL tests/lean: goldens in tests/pathb-ir"; fail=1
 else
@@ -36,6 +40,9 @@ expect() {
 expect tests/sem/sum_loop.ir "value 55"
 expect tests/sem/wrap_add.ir "value -2147483648"
 expect tests/sem/div_zero.ir "trap: division by zero"
+# cneg is a checked form for signed types: the smallest value traps, and an unsigned type is stuck (-a is not a value of it)
+expect tests/sem/cneg_min.ir "trap: negation overflow"
+expect tests/sem/cneg_unsigned.ir "stuck: cneg on the unsigned type unsigned_int: the checked forms are for signed types"
 expect tests/sem/slot_store.ir "value 42"
 expect tests/sem/slot_uninit.ir "stuck: slot \$\"x\" is read before it is written"
 expect tests/sem/float_add.ir "stuck: constant of type double is not an integer literal: 1.5"

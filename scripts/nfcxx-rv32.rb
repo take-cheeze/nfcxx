@@ -15,6 +15,20 @@ end
 # set by ./nfcc: .c sources are C, and a program of C only links with gcc
 cc_driver = ENV["NFCXX_CSKY_C"] == "1"
 
+# long double's helpers call the toolchain's libgcc, whose routines call one another by more than the ABI says (__umodsi3 takes
+# the remainder that __udivsi3 leaves). A program may link others ahead of it (LiteX's compiler-rt), and then quad division is
+# wrong: the helpers get their own copy of what they call, with local names. Without a libgcc for the target they stay as they are.
+def seal_libgcc(cc, target, obj)
+  own = IO.popen(["#{PathbRv32.prefix}nm", "-g", "--defined-only", obj], &:read).lines.map { |l| l.split.last }
+  whole = "#{obj}.whole"
+  unless system(cc, "-march=#{PathbRv32.march(target)}_zicsr", "-mabi=#{PathbRv32.abi(target)}", "-nostdlib", "-r", "-o", whole, obj, "-lgcc")
+    warn("nfcxx: no libgcc for this target: long double takes the program's")
+    return true
+  end
+  File.write("#{obj}.syms", own.join("\n") + "\n")
+  system("#{PathbRv32.prefix}objcopy", "--keep-global-symbols=#{obj}.syms", whole, obj)
+end
+
 # The archive that every link gets: the helpers of long double (be/nfcxx_ldrt.c) and of the atomic calls (be/nfcxx_atomic32.c),
 # compiled by the toolchain. A link takes only what it calls. A source that the toolchain cannot compile (no C library headers)
 # is left out, with a message.
@@ -25,6 +39,7 @@ def runtime(target, tmp)
     ok = system(cc, "-march=#{PathbRv32.march(target)}_zicsr", "-mabi=#{PathbRv32.abi(target)}", "-O2", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
                 "-c", File.join(__dir__, "..", "be", "#{name}.c"), "-o", obj)
     warn("nfcxx: #{name}.c did not compile: the link goes on without it") unless ok
+    ok = seal_libgcc(cc, target, obj) if ok && name == "nfcxx_ldrt"
     # (the archive is behind the program's libraries in the link, too late for the C library to serve it: it has its own)
     ok = system("#{PathbRv32.prefix}objcopy", "--redefine-sym", "memcpy=__nfcxx_rt_memcpy", "--redefine-sym", "abort=__nfcxx_rt_abort", obj) if ok
     ok ? obj : nil

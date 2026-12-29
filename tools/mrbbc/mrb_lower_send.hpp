@@ -1705,9 +1705,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
     else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
-             // (not another builtin's name: a socket call the runtime lacks stays refused. div is Integer's, which takes neither
-             // a block nor keywords, so such a call is a program object's: Builder's, through method_missing)
-             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n) && (!mruby_builtin_name(name) || name == "div")) &&
+             // (not another builtin's name: a socket call the runtime lacks stays refused. div is Integer's and rotate! is
+             // Array's, neither of which takes keywords, so such a call is a program object's: Builder's div or
+             // UserAuthToken#rotate!, through method_missing)
+             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n) &&
+               (!mruby_builtin_name(name) || name == "div" || (name == "rotate!" && k != 0))) &&
              // MRBBC_LOWER_UNKNOWN_SENDS=1 (scripts/mrbbc-eval-units.rb discover --interp): the program of a round that has
              // not seen every string of its eval yet calls methods those strings define; the call is looked up at run time
              // (a NoMethodError) instead of refused, and the next round has the methods
