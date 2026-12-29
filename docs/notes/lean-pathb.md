@@ -886,3 +886,31 @@ profiled (`valgrind --tool=callgrind`: the cases of `tests/lean-pathb/autograd/c
 Fixture: `runIntEdges` in `tests/lean-pathb/proofs` (every pair of values at and beside 2^63, of both signs, through
 the eight `Int` operations; powers that just fit a word and just do not; `String.get`/`next` over characters of 1 to
 4 bytes), with the value Lean's `#eval` gives.
+
+### Lambdas of the first export (2026-12-29)
+
+`++` and `+` inside the lambdas of a `do` block, or of any function that also calls a generic definition of its own
+module, were refused ("non-String/List HAppend", "an instance that is not a known constant"). The instance was not
+the cause. A generic definition makes the exporter run twice (`attempt` 1: once the definition has been compiled, the
+compiler specializes its callers). The second run compiles the entry again and gets new lifted lambdas; the cache
+then hands back those of the first run with their parent, since the compiler sometimes reuses a lambda without
+returning it again. Nothing refers to the old ones any more, so no call site names the instances they take as
+parameters (`instParams` had nothing to ask), and they were refused: code that never runs. A lifted lambda that
+nothing refers to is now left out before emission. Other declarations are kept whether referred to or not, because
+the emission looks some of them up by name.
+
+`instParams` itself is now a fixed point with three states for a parameter (nothing known yet, one constant, not a
+constant) instead of six rounds over two. A parameter that some reference gives a run-time value, or leaves open in a
+partial application, is not a constant even if every other reference passes the same instance (before, such a
+reference was not counted); one that stops being a constant takes those it is passed on to with it; and the
+parameters of the entries are unknown. The dumps of `lean/Arith`, `lean/Autograd` and `lean/Vision` are the same
+under the new rule, byte for byte (before the dead lambdas are dropped, which removes two from the arithmetic).
+
+Fixtures: `runLamAppend` in `tests/lean-pathb/proofs`; `tests/lean-pathb/diff/Show.lean` builds its strings in the
+`do` block of `main` too.
+
+`repr` is still refused. `Std.Format` needs `++` at an instance that is neither String nor List (`Format.append`, in
+`Prod.repr` and `List.repr'`), and then the pretty printer itself: `Std.Format.prettyM` over `StateM` with a
+`MonadPrettyFormat` dictionary, whose `modify` the exporter does not recognize
+(`Std.Format.instMonadPrettyFormatStateMState._lam_0`). Either that code is lowered, or `Format.pretty` becomes a
+runtime helper that lays out groups and indentation exactly as Lean does. Neither is small.

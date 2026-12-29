@@ -2613,9 +2613,15 @@ Which instance each parameter of a function is, where every call passes the same
 An instance bound outside a lambda is hoisted, and when the lambda is lifted it reaches it as a parameter. In the
 caller it was a constant (`instMulNat`), which is never a value at run time: an operation on it is lowered directly.
 In the lifted function nothing says which constant it was, so its call sites are asked.
+
+`instArgs` lists what each reference to a function of the unit says about its parameters: `some c` where the argument
+is the constant `c` (bound in the caller, or a parameter of the caller that is known to be `c`), `none` where it is
+anything else that exists at run time (a value computed in the caller, or a parameter the reference leaves for a later
+application). An argument that is a parameter of the caller nothing is known about yet (`pending`) says nothing in
+this round, and neither does an erased one.
 -/
-private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name × Nat × Name)) :
-    Code → Array (Name × Nat × Name)
+private partial def instArgs (arity : Name → Option Nat) (pending : Std.HashSet FVarId) (env : Std.HashMap FVarId Name)
+    (out : Array (Name × Nat × Option Name)) : Code → Array (Name × Nat × Option Name)
   | .let decl k =>
     match decl.value with
     | .const n _ args =>
@@ -2623,35 +2629,63 @@ private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name 
         let mut o := out
         for h : i in [0:args.size] do
           if let .fvar f := args[i] then
-            if let some c := env[f]? then o := o.push (n, i, c)
+            if let some c := env[f]? then o := o.push (n, i, some c)
+            else if !pending.contains f then o := o.push (n, i, none)
+        -- A partial application: the parameters it leaves open are given by whoever applies the closure.
+        if let some a := arity n then
+          for i in [args.size:a] do
+            o := o.push (n, i, none)
         return o
       -- Any constant without arguments: an instance is one, and what else is one is only ever looked up where an
       -- instance is expected. The decision procedures are named as the instances they are.
       let n' := if n == ``Nat.decEq then ``instDecidableEqNat else if n == ``String.decEq then ``instDecidableEqString else n
       let env := if args.isEmpty then env.insert decl.fvarId n' else env
-      instArgs env out k
-    | _ => instArgs env out k
-  | .fun d k | .jp d k => instArgs env (instArgs env out d.value) k
+      instArgs arity pending env out k
+    | _ => instArgs arity pending env out k
+  | .fun d k | .jp d k => instArgs arity pending env (instArgs arity pending env out d.value) k
   | .cases c => c.alts.foldl (fun o alt =>
       match alt with
-      | .alt _ _ k => instArgs env o k
-      | .default k => instArgs env o k) out
+      | .alt _ _ k => instArgs arity pending env o k
+      | .default k => instArgs arity pending env o k) out
   | _ => out
 
-/-- A few rounds are a fixpoint here: an instance goes down one lifted lambda a round. A parameter that different
-calls give different instances is left unknown. -/
-private def instParams (decls : Array Decl) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
+/-- The table of `instArgs`' answers, joined over all references: no entry while nothing is known, `some c` while
+every reference seen gives `c`, `none` once two differ or one gives a run-time value. An entry only ever moves in that
+direction, and a parameter's entry feeds those of the functions it is passed on to, so the rounds are repeated until
+one changes nothing: an instance goes down one lifted lambda a round at worst, and a long `do` block nests its lambdas
+as deep as it has statements. A parameter that was `some c` and becomes `none` takes the parameters it was passed on
+to with it in the next round (its argument is then no longer `pending` and not in `env`). The roots are called from
+outside the unit, so nothing is known of their parameters. -/
+private def instParams (decls : Array Decl) (roots : Array Name) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
   let mut table : Std.HashMap (Name × Nat) (Option Name) := {}
-  for _ in [0:6] do
+  let mut arities : Std.HashMap Name Nat := {}
+  for d in decls do
+    arities := arities.insert d.name d.params.size
+  for d in decls do
+    if roots.contains d.name then
+      for i in [0:d.params.size] do
+        table := table.insert (d.name, i) none
+  let mut changed := true
+  let mut fuel := 2 * decls.foldl (fun n d => n + d.params.size) 0 + 4
+  while changed && fuel > 0 do
+    changed := false
+    fuel := fuel - 1
     for d in decls do
       let mut env : Std.HashMap FVarId Name := {}
+      let mut pending : Std.HashSet FVarId := {}
       for h : i in [0:d.params.size] do
-        if let some (some c) := table[(d.name, i)]? then env := env.insert d.params[i].fvarId c
-      for (callee, i, c) in instArgs env #[] d.value do
-        match table[(callee, i)]? with
-        | none => table := table.insert (callee, i) (some c)
-        | some (some c') => if c' != c then table := table.insert (callee, i) none
+        match table[(d.name, i)]? with
+        | some (some c) => env := env.insert d.params[i].fvarId c
         | some none => pure ()
+        | none => pending := pending.insert d.params[i].fvarId
+      for (callee, i, c) in instArgs (arities[·]?) pending env #[] d.value do
+        match table[(callee, i)]?, c with
+        | none, _ => table := table.insert (callee, i) c; changed := true
+        | some (some c'), some c => if c' != c then table := table.insert (callee, i) none; changed := true
+        | some (some _), none => table := table.insert (callee, i) none; changed := true
+        | some none, _ => pure ()
+  -- Not settled (cannot happen: each entry changes at most twice): claim nothing.
+  if changed then return {}
   return table
 
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
@@ -2997,6 +3031,28 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
             if !isMappedPrimitive p && !isErasedInstance p && !natOpNames.contains p && !unit.decls.contains p
                 && !seen.contains p && !todo.contains p then
               todo := p :: todo
+  -- A lifted lambda nothing refers to is left out. The second export (`attempt` 1) compiles the entry again, now
+  -- with its generic callees specialized, and gets new lambdas for it; those of the first attempt come back from the
+  -- cache with their parent (`extra` above) although nothing calls them any more. They are the unspecialized
+  -- bodies: an instance reaches them as a parameter no call site names, so `++` or `+` in one was refused, in code
+  -- that never runs. Every other declaration is kept, referred to or not (the emission looks some up by name).
+  let mut live : Std.HashSet Name := {}
+  let mut work : List Name := []
+  for n in unit.order do
+    if !isLiftedName n || names.contains n then
+      live := live.insert n
+      work := n :: work
+  while !work.isEmpty do
+    match work with
+    | [] => break
+    | n :: rest =>
+      work := rest
+      if let some d := unit.decls[n]? then
+        for r in codeRefs d.value do
+          if !live.contains r && unit.decls.contains r then
+            live := live.insert r
+            work := r :: work
+  unit := { unit with order := unit.order.filter live.contains }
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
   -- targets resolve without a pre-scan (three tiny dead functions when unused).
@@ -3052,7 +3108,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     callsMap := callsMap.insert wn (wrapBase + allWrappers.size + ci, wa)
     ci := ci + 1
   let calls (n : Name) : Option (Nat × Nat) := callsMap[n]?
-  let instTable := instParams (order.filterMap (unit.decls[·]?))
+  let instTable := instParams (order.filterMap (unit.decls[·]?)) names
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
     if m == `__entry_io then

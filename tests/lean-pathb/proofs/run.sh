@@ -62,6 +62,7 @@ check_entry runStateMSelfhost 46
 check_entry runHeadBang 22
 check_entry runListIndex 277
 check_entry runStrPos 5114667
+check_entry runLamAppend 242012
 check_entry runIntEdges 2489662094
 check_entry runListIndexPanic "Error: index out of bounds
 3"

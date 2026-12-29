@@ -279,6 +279,18 @@ def runStrPos : Nat :=
   lens + parts.length * 1000000 + pre * 100000 + step * 1000 + posDiff 9 4 + posDiff 4 9 +
     posFold (· - ·) [30, 50, 40]
 
+-- `++` and `+` inside lambdas, with a generic definition of this module beside them. The generic definition makes
+-- the exporter compile the entry a second time (then with it specialized); the lambdas lifted the first time come
+-- back with their parent although nothing refers to them, and are left out: the instances reach them as parameters
+-- no call names, so each was refused. The second function hands an instance down through nested lambdas.
+@[noinline] def showTwice {α : Type} [ToString α] (x : α) : String := toString x ++ toString x
+
+def runLamAppend : Nat :=
+  let parts := [3, 14, 159].map (fun n => showTwice n ++ "-" ++ toString (n + 1))
+  let all := parts.foldl (fun acc p => acc ++ p ++ ";") ""
+  let sums := [1, 2, 3].map (fun a => ([10, 20].map (fun b => ([100, 200].map (fun c => a + b + c)).foldl (· + ·) 0)).foldl (· + ·) a)
+  all.length * 10000 + sums.foldl (· + ·) 0 + (showTwice (parts.length + 4)).length
+
 -- Int and Nat arithmetic around 2^63, where the runtime's word form of a number ends: sums, differences, products,
 -- quotients, remainders and comparisons of every pair of values at and beside that edge (negative ones too, and a
 -- divisor of 0), powers that just fit a word and just do not, and a scan of text of 1 to 4 byte characters by
