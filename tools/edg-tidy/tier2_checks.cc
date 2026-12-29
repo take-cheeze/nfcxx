@@ -599,7 +599,7 @@ bool run_tier2_checks(const SourceBuffer &buf,
                       const std::vector<std::string> &headers,
                       std::vector<Diagnostic> &out_diags,
                       std::vector<std::string> &crashed) {
-  if (!any_semantic_check(filter)) return true;
+  if (!any_semantic_check(filter) && !filter.is_enabled("misc-include-cleaner")) return true;
 
   /* Check if user specified -std= */
   std::string std_flag;

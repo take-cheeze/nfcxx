@@ -701,6 +701,14 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
   for (a_param_type_ptr p = ft->kind == tk_routine && ft->variant.routine.extra_info != NULL
                                 ? ft->variant.routine.extra_info->param_type_list : NULL;
        p != NULL; p = p->next) ++params;
+  /* For misc-include-cleaner: which function the name written here is. */
+  a_line_number line = 0;
+  a_source_position written = e->expr_range.start;
+  if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&written, &line)) {
+    char id[32];
+    snprintf(id, sizeof(id), "ref %p", (void *)r);
+    push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)written.column, id, NULL);
+  }
   if (lib_is_builtin(&r->source_corresp) && !(strcmp(n, "move") == 0 && params > 1)) return;
   a_boolean in_class = FALSE;
   if (lib_outer_namespace_is_libc(&r->source_corresp, &in_class) || in_class) return;

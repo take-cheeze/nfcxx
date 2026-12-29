@@ -670,7 +670,8 @@ std::vector<std::string> header_names(const std::string &path) {
 
 std::vector<Diagnostic> include_cleaner(const std::string &path, const std::string &text, const std::string &preprocessed,
                                         bool unused_includes, bool missing_includes,
-                                        const std::string &ignore_headers) {
+                                        const std::string &ignore_headers,
+                                        std::vector<IncludeRepeat> *uses) {
   static const char *const kCheck = "misc-include-cleaner";
   std::vector<Diagnostic> out;
   if (preprocessed.empty()) return out;
@@ -992,9 +993,15 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       /* A std name the table lacks could come from several headers. */
       const bool unsure = library && table == nullptr;
       if (!provided && !in_main && !local && !unsure && (table != nullptr || !files.empty()) &&
-          reported.insert(symbol).second && missing_includes) {
-        out.push_back({path, name.line, name.col, kCheck,
-                       "no header providing \"" + symbol + "\" is directly included", {}, false});
+          missing_includes) {
+        const bool fresh = reported.insert(symbol).second;
+        Diagnostic d{path, name.line, name.col, kCheck,
+                     "no header providing \"" + symbol + "\" is directly included", {}, false};
+        if (fresh) out.push_back(d);
+        /* `T::make()` names T, not a function. */
+        if (uses != nullptr && k + 1 == chain.size()) {
+          uses->push_back({symbol, first.line, first.col, std::move(d), fresh});
+        }
       }
       break;
     }
