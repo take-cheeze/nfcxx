@@ -4563,12 +4563,12 @@ microcontroller), linked into the class's lists in place instead of being built 
     (`const_rom_strings_splat_first.rb`: one constant static, two not), and a send of a computed name answers no by
     itself.
 
-  A program that defines `each` in Array, Hash or Range themselves is refused (`CORE_EACH`, `core_each_refused`): the
-  pinned mruby builds `map`, `select`, `inject`, `include?` and most of the rest on `each`, the runtime's builtins
-  iterate the value themselves, and the two would differ without a word. The each of a subclass or of a class of the
-  program is the program's own (`core_each_subclass.rb`; `err/core_each_redefined.rb` is the refusal). Still different
-  from mruby, and not refused: `map` and the like of an instance of a *subclass* of Array with an each of its own, which
-  the runtime does not run through that each.
+  A program that defines `each` in Array, Hash or Range themselves is lowered, and a send of `each` calls it
+  (`tests/mrbbc/prelude/iter_guards.rb`). Different from mruby, and not refused: the pinned mruby builds `map`,
+  `select`, `inject`, `include?` and most of the rest on `each`, and the runtime's builtins iterate the value themselves,
+  so they do not run the program's each (nor that of a subclass of Array). A refusal of the redefinition was tried and
+  taken back: it broke `iter_guards.rb`. The each of a subclass or of a class of the program is the program's own
+  (`core_each_subclass.rb`).
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
