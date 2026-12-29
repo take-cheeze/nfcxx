@@ -24,8 +24,8 @@ touch the Mac's). A volume is a disk of the VM: only one command at a time can u
 nfcxx-nix nfcxx-nix-build` starts over. What Nix builds is Linux software.
 
 A flake in the current directory is the Mac's own files: `flake.lock` and `result` are written there. In a git repository
-the top of the tree and, for a worktree, the repository's `.git` are mounted read-only as well. A flake elsewhere needs
-`-v DIR:DIR`. `result` points into the store on the
+the top of the tree and, for a worktree, the repository's `.git` are mounted too, writable: Nix writes `flake.lock` at
+the top and records it in the index. A flake elsewhere, or a `path:` input outside those, needs `-v DIR:DIR`. `result` points into the store on the
 volume (`/nix-data/store/nix/store/...`): a later command in the VM can follow it, the Mac cannot.
 
 ## Windows
