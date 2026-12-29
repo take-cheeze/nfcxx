@@ -121,7 +121,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale scale2ref format noformat null copy fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
+| sizes and formats | `scale scale2ref zoompan format noformat null copy pixdesctest fifo perms pad fillborders setsar setdar setfield setrange setparams scroll swaprect shufflepixels super2xsai hqx xbr epx` |
 | windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize chromanr yaepblur deband gradfun guided noise bitplanenoise pp7 nlmeans smartblur sab`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch edgedetect` |
 | colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold lut1d lut3d haldclut colorspace pseudocolor monochrome vignette` |
@@ -147,7 +147,7 @@ not see a file's metadata: a rotation, or a mark that the frames have the full r
 | what a measuring filter marks on the picture | `signalstats` with `out=` |
 | frames kept by what is in them | `mpdecimate decimate thumbnail` |
 
-That is 190 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 63%, on 17 of its pixel
+That is 192 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 64%, on 17 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`; for warps, `geq` and what else is new with them `vision_filters_warp.py`, `vision_filters_geq.py`, `vision_ffmpeg_warp.py`; for noise and wavelets `vision_filters_denoise.py`, for `v360` `vision_filters_360.py`, their options in `vision_ffmpeg_denoise.py`; for alpha and the others of that batch `vision_filters_key.py`, `vision_ffmpeg_key.py`; for the last six rows `vision_filters_time.py`, `vision_ffmpeg_time.py`, and `vision_filters_content.py` for the choice of frames), in exact integers, or in float32 or double with the same operations in the same order: tested, not proved. The filters that count pixels are in `vision_filters_counts.py` and `vision_ffmpeg_counts.py`; their
 counts come from `ScatterElements` that adds. Refused: `histeq`'s antibanding (it draws numbers one pixel after the other); `histogram`'s
@@ -201,7 +201,9 @@ on subsampled chroma whose columns are not a multiple of 8 (the library's two li
 Refused, because ffmpeg itself does not give one answer: `unsharp` on an image too low for its threads (nothing is written), `il` with an
 odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv420p with an odd number of rows (it writes behind the
 image; 6.1.1 aborts). `detelecine` of 6.1.1 hands on frames that are its own memory, which it
-writes again for the next one, so its output differs from run to run. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
+writes again for the next one, so its output differs from run to run. So does `thistogram`, which draws each column into the
+frame that it has already handed on. `zoompan` takes `d=1`, expressions that are the same for every frame and `fps` equal to the
+video's. `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Parts of `pseudocolor` on subsampled formats start at a row of the
 other plane that is not theirs when the number of threads does not divide the height. Not there: what depends on
 what the filter made before in a way that needs a loop over the pixels (`hqdn3d`; `estdif`, which carries the slope that it found along each line), modes that choose by looking at the picture (`phase=A`), recursive float filters (`gblur`, whose x86 passes of 6.1.1 use fused multiply-add and, with SSE4, another order of

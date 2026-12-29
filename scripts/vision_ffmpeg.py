@@ -527,7 +527,7 @@ def _scale(f, args, flags, fmt, ref=None):
 
 FILTERS = {"negate": _negate, "lut": _lut, "lutyuv": _lut, "lutrgb": _lut, "limiter": _limiter, "hflip": _plain("hflip"),
            "vflip": _plain("vflip"), "transpose": _transpose, "crop": _crop, "convolution": _convolution,
-           "null": _plain(), "copy": _plain()}
+           "null": _plain(), "copy": _plain(), "pixdesctest": _plain()}
 
 
 def _format(name, args, now):
