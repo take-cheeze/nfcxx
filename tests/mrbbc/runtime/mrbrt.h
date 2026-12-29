@@ -321,6 +321,17 @@ extern int mrbbc_rt_case_eq;
 extern RT_TLS long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
 extern RT_TLS double mrbbc_rt_fret_d;
 
+#if MRBBC_THREADS
+/* Worker threads (mrbrt.c, "Worker threads"): fn runs on a thread of its own with data, and leaves its value in *ret.
+ * mrbbc_worker_join waits for it: 1 with the value, 0 with the error it raised. mrbbc_workers_available: whether this build's
+ * collector has them. */
+typedef struct MrbbcWorker MrbbcWorker;
+typedef void (*MrbbcWorkerFn)(MV *ret, void *data);
+int mrbbc_workers_available(void);
+MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data);
+int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error);
+#endif
+
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
  * -1 with a rest parameter), and flags (bit 0: it has keyword parameters; bit 1: it has only required parameters, the fast

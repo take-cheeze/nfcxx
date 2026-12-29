@@ -40931,6 +40931,12 @@ static size_t pk_live = 0;            /* of those, the packed arrays' records (P
 static RT_TLS size_t gc_peak = 0;            /* the most bytes of objects at once (MRBBC_GC_STATS) */
 static RT_TLS size_t gc_total = 0;           /* every byte allocated (MRBBC_GC_STATS) */
 static RT_TLS long gc_runs = 0;              /* the collections (MRBBC_GC_STATS) */
+#if MRBBC_THREADS && MRBBC_GC_WALK && !MRBBC_RC_COUNTING && !MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK
+#define WORKERS_ON 1
+static int workers_live; /* the workers started and not joined yet (the starting thread's alone: starts and joins are its) */
+#else
+#define WORKERS_ON 0
+#endif
 static RT_TLS size_t gc_threshold = GC_MIN_THRESHOLD;
 static RT_TLS int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRESHOLD, mrbbc_gc_set_threshold) */
 static RT_TLS int gc_busy = 0;               /* a collection is running */
@@ -43528,6 +43534,9 @@ static void rc_drain(void) {
 static void gc_collect(void) {
 #endif
   unsigned long freed = rc_freed;
+#if WORKERS_ON
+  if (workers_live > 0) return; /* (their roots are theirs: "Worker threads") */
+#endif
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
   gc_runs++;
@@ -44033,6 +44042,9 @@ static void gc_collect(void) {
 #endif
 #if MRBBC_STABLE_LOOKUP
   size_t stable_freed;
+#endif
+#if WORKERS_ON
+  if (workers_live > 0) return; /* (their roots are theirs: "Worker threads") */
 #endif
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -57015,4 +57027,183 @@ __attribute__((constructor)) static void huge_text(void) {
       (uintptr_t)syscall(SYS_mremap, copy, hi - lo, hi - lo, 1 | 2, (void *)lo) != lo)
     munmap(copy, hi - lo);
 }
+#endif
+
+/* Worker threads (MRBBC_THREADS=1, the walking pool: the 8-byte layout's default collector).
+ *
+ * A worker is a thread that runs a function of the program beside the thread that started it. Its state of execution, its
+ * caches and its heap are its own (RT_TLS); what it makes it allocates in chunks of its own, and it never collects (its
+ * stack_base stays NULL, which every start of a collection asks for). mrbbc_worker_join waits for it and takes its heap over:
+ * the chunks join the caller's pool and the big objects its list, so the caller's collector marks and sweeps them from then
+ * on. The result (or the error the function raised) is the caller's to root.
+ *
+ * Between a start and the last join the starting thread does not collect either (workers_live): a worker's roots are in its
+ * own storage, where that collection would not look, and the objects it reads must stay where they are.
+ *
+ * What is not here yet: a worker may read the program's objects, and may not change the program (define a class, a method
+ * or a constant, make a new Symbol) nor an object it did not make; nothing checks that. */
+#if MRBBC_THREADS
+#if !WORKERS_ON
+int mrbbc_workers_available(void) { return 0; }
+MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
+  (void)fn; (void)data;
+  mrbbc_raise("NotImplementedError", "worker threads need the walking pool (MRBBC_VALUE 8)");
+}
+int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
+  (void)w; (void)ret; (void)error;
+  return 0;
+}
+#else
+#include <pthread.h>
+struct MrbbcWorker {
+  pthread_t thread;
+  MrbbcWorkerFn fn;
+  void *data;
+  MV result;
+  int failed;
+  MrbbcCallError error;
+  /* the heap it leaves */
+  char **chunks;
+  size_t nchunks;
+  BigLink *big;
+  long count;
+  size_t allocated, allocs[GC_KIND_LIMIT];
+  void **rem;
+  size_t rem_n;
+  MV *registered;
+  size_t registered_n;
+};
+int mrbbc_workers_available(void) { return 1; }
+
+typedef struct WorkerCall { MrbbcWorker *w; } WorkerCall;
+static void worker_body(void *data) {
+  MrbbcWorker *w = ((WorkerCall *)data)->w;
+  w->fn(&w->result, w->data);
+}
+
+static void *worker_main(void *arg) {
+  MrbbcWorker *w = arg;
+  MV roots[2];
+  MrbbcGCFrameFull frame;
+  WorkerCall call;
+  thread_state_init();
+  gc_threshold = (size_t)-1 / 2; /* (no collection is ever due: the allocation's fast path stays) */
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, roots, 2);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &w->error, &w->error);
+  call.w = w;
+  w->failed = !mrbbc_protect(worker_body, &call, &w->error);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
+  /* the rest of the current chunk as free cells (as raw_alloc leaves a chunk it is done with): every chunk is then one the
+   * sweep walks to its end */
+  while ((size_t)(pool_end - pool_next) >= POOL_G) {
+    size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
+    GCHdr *cell = (GCHdr *)(void *)pool_next;
+    memset(cell, 0, sizeof(GCHdr));
+    cell->block = (uint16_t)j;
+    pool_next += j * POOL_G;
+  }
+  w->chunks = pool_chunks;
+  w->nchunks = pool_nchunks;
+  w->big = big_objects;
+  w->count = gc_count;
+  w->allocated = gc_allocated;
+  memcpy(w->allocs, kind_allocs, sizeof w->allocs);
+#if GC_TENURE
+  w->rem = tenure_rem;
+  w->rem_n = tenure_rem_n;
+#endif
+  w->registered = gc_registered;
+  w->registered_n = gc_registered_n;
+  free(errinfo_stack);
+  free(gray);
+  return NULL;
+}
+
+MrbbcWorker *mrbbc_worker_start(MrbbcWorkerFn fn, void *data) {
+  MrbbcWorker *w = calloc(1, sizeof *w);
+  if (w == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  w->fn = fn;
+  w->data = data;
+  w->result = nil_value();
+  w->error.exception = nil_value();
+  workers_live++;
+  if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+    workers_live--;
+    free(w);
+    mrbbc_raise("ThreadError", "can't create a worker thread");
+  }
+  return w;
+}
+
+/* the worker's heap becomes the calling thread's */
+static void worker_adopt(MrbbcWorker *w) {
+  size_t i;
+  if (w->nchunks > 0) {
+    /* every chunk of the worker is full to its end: they go before the caller's current chunk, which stays the last */
+    while (pool_cap < pool_nchunks + w->nchunks) {
+      size_t cap = pool_cap ? pool_cap * 2 : 16;
+      char **n = realloc(pool_chunks, cap * sizeof *n);
+      if (n == NULL) abort(); /* (the objects are reachable already: there is no way back) */
+      pool_chunks = n;
+      pool_cap = cap;
+    }
+    if (pool_nchunks == 0) {
+      memcpy(pool_chunks, w->chunks, w->nchunks * sizeof *pool_chunks);
+      pool_nchunks = w->nchunks;
+      pool_next = pool_end = pool_chunks[pool_nchunks - 1] + POOL_CHUNK; /* (the current chunk, with no room left) */
+    } else {
+      char *current = pool_chunks[pool_nchunks - 1];
+      memcpy(pool_chunks + pool_nchunks - 1, w->chunks, w->nchunks * sizeof *pool_chunks);
+      pool_nchunks += w->nchunks;
+      pool_chunks[pool_nchunks - 1] = current;
+    }
+  }
+  free(w->chunks);
+  if (w->big != NULL) {
+    BigLink *last = w->big;
+    while (last->next != NULL) last = last->next;
+    last->next = big_objects;
+#if MRBBC_RC_FREEING
+    if (big_objects != NULL) big_objects->prev = last;
+#endif
+    big_objects = w->big;
+  }
+  gc_count += w->count;
+  gc_allocated += w->allocated;
+  for (i = 0; i < GC_KIND_LIMIT; i++) kind_allocs[i] += w->allocs[i];
+#if GC_TENURE
+  /* what the worker stored into tenured objects: they are traced again, as in the thread that stored */
+  for (i = 0; i < w->rem_n; i++) {
+    if (tenure_rem_n == tenure_rem_cap) {
+      size_t cap = tenure_rem_cap ? tenure_rem_cap * 2 : 64;
+      void **n = realloc(tenure_rem, cap * sizeof *n);
+      if (n == NULL) abort();
+      tenure_rem = n;
+      tenure_rem_cap = cap;
+    }
+    tenure_rem[tenure_rem_n++] = w->rem[i];
+  }
+  free(w->rem);
+#endif
+  for (i = 0; i < w->registered_n; i++) mrbbc_gc_register(&w->registered[i]);
+  free(w->registered);
+}
+
+/* Waits for the worker and takes its heap. 1 with its result in *ret, or 0 with what it raised in *error (for
+ * mrbbc_reraise). ret and error->exception must be roots of the caller. The worker is gone after this. */
+int mrbbc_worker_join(MrbbcWorker *w, MV *ret, MrbbcCallError *error) {
+  int ok;
+  pthread_join(w->thread, NULL);
+  workers_live--;
+  /* (rooted before anything allocates: the registered values below can grow a table, which collects nothing while it does) */
+  gc_busy++;
+  rc_fput(ret, w->result);
+  if (w->failed) *error = w->error;
+  worker_adopt(w);
+  gc_busy--;
+  ok = !w->failed;
+  free(w);
+  return ok;
+}
+#endif
 #endif
