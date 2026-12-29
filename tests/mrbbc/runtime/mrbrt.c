@@ -1456,6 +1456,10 @@ typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2
 /* and String#setbyte (emit_str_setbyte) reads cap, clears ascii_len and tests frozen and stack (0x22 of the flags) */
 typedef char mrbbc_str_set_fields[offsetof(MStr, cap) == sizeof(long) && offsetof(MStr, ascii_len) == 4 * sizeof(long) ? 1 : -1];
 typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
+/* WORD_LOAD: the lowered code reads a little-endian word of a String in one load, unless it was lowered with --big-endian */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ && !defined(MRBBC_BIG_ENDIAN)
+#error "a big-endian target: lower the program with --big-endian and define MRBBC_BIG_ENDIAN"
+#endif
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }

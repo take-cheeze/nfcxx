@@ -676,6 +676,43 @@ RUBY
     echo "FAIL word store: [$got], expected 3 0 0 0 0"
     fail=$((fail + 1))
   fi
+  # WORD_LOAD: byteslice and unpack1 of one little-endian Integer is a read in place (--big-endian: byte by byte, the fourth
+  # one shifted by 24), for the formats of 4 and 8 bytes; not in a size build, nor when the program has an unpack1 or a
+  # byteslice of its own
+  load_uses() { "$work/lower" --value=8 --pointer=8 --big-endian "$@" "$work/wload.rite" 2> /dev/null | grep -c 'wshl long %[0-9]* (const long 24)'; }
+  cat > "$work/wload.rb" << 'RUBY'
+def get(s, i) = s.byteslice(i, 4).unpack1("V")
+def get8(s, i) = s.byteslice(i, 8).unpack1("q<")
+def other(s, i) = s.byteslice(i, 4).unpack1("N")
+def two(s, i) = s.byteslice(i, 4).unpack("V")
+def kept(s, i)
+  part = s.byteslice(i, 4)
+  [part, part.unpack1("V")]
+end
+def looped(s)
+  i = 0
+  f = 0.5
+  while i < 2
+    f = f * 1.5 + s.byteslice(i * 4, 4).unpack1("l<")
+    i += 1
+  end
+  f
+end
+looped("a".b * 8)
+get("a".b * 4, 0); get8("a".b * 8, 0); other("a".b * 4, 0); two("a".b * 4, 0); kept("a".b * 4, 0)
+RUBY
+  "$MRBC" -o "$work/wload.rite" "$work/wload.rb" > /dev/null 2>&1
+  got="$(load_uses) $(load_uses --compact) $(load_uses --module=0,0)"
+  for own in 'class String; def unpack1(f) = "mine"; end' 'class String; alias byteslice slice; end' 'String.define_method(:byteslice) { |*a| a }' \
+    'module Kernel; def unpack1(f) = 1; end' '[:unpack1].each { |n| String.define_method(n) { |f| 1 } }'; do
+    { echo "$own"; cat "$work/wload.rb"; } > "$work/wload2.rb"
+    "$MRBC" -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
+    got="$got $(load_uses)"
+  done
+  if [ "$got" != "3 0 0 0 0 0 0 0" ]; then
+    echo "FAIL word load: [$got], expected 3 0 0 0 0 0 0 0"
+    fail=$((fail + 1))
+  fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
   setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
   printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"

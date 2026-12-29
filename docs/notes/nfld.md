@@ -42,6 +42,9 @@ threads, iostreams, thread-local variables, IFUNCs, `dlopen`.
   ends with room for twice as much). Debug information's references to functions that went with their groups, which are more
   than a third of a C++ program's relocations, are answered from the table of addresses like the others (`DROPPED`). Together
   that took the write of the same link from 719 to 511 ms of processor time.
+  An x86-64 relocation's three words are read from the table where they are (`relocate_words`; WORD_LOAD), not from an
+  Array of a piece's words: the same link went from 224 to 206 ms and a large one without debug information from 122 to 108.
+  CRuby keeps the Array (`IN_PLACE`), which is quicker there.
 - Thin archives, and debug sections compressed with zlib or zstd (`Nfld::Inflate`, `Nfld::Zstd` in `scripts/nfld-zstd.rb`, as
   mrbbc's runtime has neither library). Matches of the zstd text are copied in slices below 128 bytes: the runtime shares a longer
   slice of a String, and appending to the String then copies all of it, which made one link take a second more.
@@ -325,8 +328,8 @@ million relocations, 64 MB of output. Both are PIE.
 | GNU ld | 0.41 s | 0.046 s |
 
 The table is without `--build-id`, whose hash costs nfld another 0.02 s for the large program. Three things made it this fast (it was 0.48
-s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store (WORD_STORE in
-docs/notes/mrbbc-pathb.md), and the output is written by several processes.
+s): the inputs are mapped into memory (`map_reads` in scripts/nfcxx-mrbbc.rb), a relocation's word is one store and its table is read in place (WORD_STORE
+and WORD_LOAD in docs/notes/mrbbc-pathb.md), and the output is written by several processes.
 
 `scripts/nfld-bin/ld` starts the native build with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so that malloc asks for huge
 pages where they are given on request (`transparent_hugepage` `madvise`). The 134 MB link took 144 ms rather than 155 ms

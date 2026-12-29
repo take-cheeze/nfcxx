@@ -2280,6 +2280,18 @@ which are lowered as anywhere, so an error is the calls' own. The rule holds whe
 (`ary_operand_core`: no method of these names on a core class, no alias, `define_method` or name made at run time that could be one;
 never in module mode); another class may have its own `bytesplice`, as only a String is stored into. Not in size builds.
 
+**A packed Integer read in place** (WORD_LOAD, `word_load`, `emit_str_word`). In `s.byteslice(at, 4).unpack1("V")` the `byteslice`, the STRING
+and the `unpack1` are three instructions in a row whose temporaries nothing else sees. Before the `byteslice`, the code reads the
+little-endian word (`v`: 2 bytes; `V`, `L<`, `l<`: 4; `Q<`, `q<`: 8) where it is and goes past the `unpack1`: neither the piece nor the
+format is made. It reads only from a String of no program class (`MStr.sub`: a subclass may have its own `byteslice`), with an
+Integer place that is wholly inside and not negative, and a length equal to the format's size; a 64-bit word that the layout does
+not hold inline (past the small range in a word layout, an unsigned one past 2^63) is left too. Anything else is left to the three
+instructions, which are lowered as anywhere, so nil for a short piece and every error are the calls' own. The rule holds when
+`byteslice` and `unpack1` are the core's (`ary_operand_core`, as for WORD_STORE; never in module mode). Not in size builds, nor
+where a word is 4 bytes. A word of 4 or 8 bytes is one load, for a little-endian target; `--big-endian` reads byte by byte, and
+`mrbrt.c` refuses to compile for a big-endian target without `MRBBC_BIG_ENDIAN`. nfld reads a relocation's three words so: its
+writers made an Array of each piece of a table before (a tenth of their time).
+
 A large file read whole can be mapped rather than read (`-DMRBBC_MAP_READS=1`, `map_reads: true` of a helper in
 scripts/nfcxx-mrbbc.rb): the String borrows the mapping, which stays until the end. Only for a program whose inputs do not change
 while it runs, as a mapping would show the change (or fault past the end of a file that was cut).

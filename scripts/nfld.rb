@@ -3815,6 +3815,7 @@ module Nfld
 
     # Applies s's relocations from ... to (bytes of its table) to its copy, whose start is or would be out[base]
     def relocate(out, base, s, from, to)
+      return relocate_words(out, base, s, from, to) if words_in_place?
       data = s.obj.data
       at = s.rela[0] + from
       stop = s.rela[0] + to
@@ -3844,25 +3845,58 @@ module Nfld
       last
     end
 
-    def relocate_piece(out, base, s, rels, skip)
-      return riscv_relocate(out, base, s, rels, skip) if @riscv
+    def relocate_piece(out, base, s, rels, skip) = riscv_relocate(out, base, s, rels, skip)
+
+    def words_in_place? = !@riscv
+
+    # Compiled by mrbbc, a word of a table is read in place (WORD_LOAD), so no Array of them is made; in CRuby an Array of a
+    # piece's words is quicker than three calls a relocation.
+    IN_PLACE = !defined?(RubyVM)
+
+    # relocate for x86-64, which reads the table itself (at: the relocation's place in the file). The places of a part of a
+    # table are to be in order (in_order).
+    def relocate_words(out, base, s, from, to)
+      data = s.obj.data
+      at = s.rela[0] + from
+      stop = s.rela[0] + to
+      sorted = to - from != s.rela[1]
+      last = 0
+      direct = IN_PLACE
+      rels = nil
+      first = at # (rels are the words of first ... upto)
+      upto = at
       obj = s.obj
       alloc = s.flags & SHF_ALLOC != 0
       addresses = alloc ? obj.addresses : obj.debug_addresses
       dropped = alloc ? 0 : dropped_value(s)
       delta = base - s.addr
-      n = rels.size
-      i = 3 * skip
       strings = nil # the merged section that the last 32-bit relocation against one was about: how it is written there,
       strings_info = -1
       strings_addr = 0
-      while i < n
-        off = rels[i]
-        info = rels[i + 1]
-        addend = rels[i + 2]
+      while at < stop
+        if direct
+          off = data.byteslice(at, 8).unpack1("q<")
+          info = data.byteslice(at + 8, 8).unpack1("q<")
+          addend = data.byteslice(at + 16, 8).unpack1("q<")
+        else
+          if at >= upto
+            first = at
+            upto = at + 24 * RELOCATIONS_AT_ONCE
+            upto = stop if upto > stop
+            rels = data.byteslice(first, upto - first).unpack("q<*")
+          end
+          k = (at - first) >> 3
+          off = rels[k]
+          info = rels[k + 1]
+          addend = rels[k + 2]
+        end
+        if sorted
+          raise Unsorted if off < last
+          last = off
+        end
         if info == strings_info && !strings.nil?
           put32(out, base + off, strings[addend] + strings_addr)
-          i += 3
+          at += 24
           next
         end
         type = info & 0xffffffff
@@ -3877,7 +3911,7 @@ module Nfld
               fits(v, 0, 0xffffffff, obj, s, obj.symbol(info >> 32), type) if v < 0 || v > 0xffffffff
               put32(out, base + off, v)
             end
-            i += 3
+            at += 24
             next
           end
         end
@@ -3894,7 +3928,7 @@ module Nfld
               strings_info = info
               strings_addr = address(sym)
             end
-            i += 3
+            at += 24
             next
           end
         end
@@ -3913,11 +3947,10 @@ module Nfld
           addresses[info >> 32] = address(sym)
           next # (now with the address)
         elsif type != 0
-          i += 3 * apply(out, place + delta, place, type, sym, addend, s, alloc)
+          at += 24 * apply(out, place + delta, place, type, sym, addend, s, alloc)
         end
-        i += 3
+        at += 24
       end
-      (i - n) / 3
     end
 
     DROPPED = -(1 << 61) # (no address)

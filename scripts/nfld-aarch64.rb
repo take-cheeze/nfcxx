@@ -479,6 +479,8 @@ module Nfld
       put32(out, at, word(out, at) & 0xfc000000 | v >> 2 & 0x3ffffff)
     end
 
+    def words_in_place? = false
+
     def relocate_piece(out, base, s, rels, _skip)
       obj = s.obj
       addresses = obj.addresses

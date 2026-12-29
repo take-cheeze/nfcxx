@@ -218,6 +218,9 @@ struct LowerOptions {
   // --compact, --no-compact: the sites are runtime calls instead of inline fast paths (COMPACT in mrb_lower.cpp): a much
   // smaller output, slower code. -1: on for a program of 20000 bodies or more.
   int compact = -1;
+  // --big-endian: the target is big-endian (the code otherwise reads a little-endian word of a String in one load, WORD_LOAD;
+  // mrbrt.c refuses a big-endian target without MRBBC_BIG_ENDIAN).
+  bool big_endian = false;
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
