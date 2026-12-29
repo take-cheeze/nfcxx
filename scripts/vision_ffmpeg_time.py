@@ -437,6 +437,51 @@ def _fps(f, o):
     return f
 
 
+_PER_FRAME = {"in", "on", "duration", "pduration", "in_time", "it", "out_time", "time", "ot", "frame", "pzoom", "px", "py"}
+
+
+def _zoompan(f, o):
+    """vf_zoompan.c with d=1 and expressions that are the same for every frame: a part of the frame, resized by swscale's bicubic."""
+    if not f.timing or f.view or f.several:
+        raise ValueError("zoompan: the times of the frames are not known here")
+    source = fractions.Fraction(f.timing[1], f.timing[0])
+    if _rate(o.get("fps", "25"), source) != source:
+        raise ValueError("zoompan: fps other than the video's, which would give the frames other times")
+    size = o.get("s", "hd720")
+    named = {"qcif": (176, 144), "cif": (352, 288), "vga": (640, 480), "svga": (800, 600), "hd480": (852, 480), "hd720": (1280, 720),
+             "hd1080": (1920, 1080)}
+    got = named.get(size) or tuple(int(t) for t in size.split("x") if re.fullmatch(r"\d+", t))
+    if len(got) != 2 or len(size.split("x")) != 2 and size not in named:
+        raise ValueError(f"zoompan: the size {size}")
+    w, h = got
+    if not (0 < w <= 4096 and 0 < h <= 4096):
+        raise ValueError(f"zoompan: the size {w}x{h}")
+    sw, sh = max(s[0] for s in f.sub), max(s[1] for s in f.sub)
+    # before a frame's first picture: zoom is 1, x and y are 0; sar is that of the input, which is not known here
+    env = dict.fromkeys(_PER_FRAME, math.nan) | dict.fromkeys(("sar", "dar"), math.nan)
+    env |= {"in_w": f.w, "iw": f.w, "in_h": f.h, "ih": f.h, "out_w": w, "ow": w, "out_h": h, "oh": h, "a": f.w / f.h,
+            "hsub": 1 << sw, "vsub": 1 << sh, "zoom": 1.0, "x": 0.0, "y": 0.0}
+    e = {k: Expression(o.get(k, o.get(long, d)), env) for k, long, d in (("z", "zoom", "1"), ("x", "x", "0"), ("y", "y", "0"), ("d", "d", "90"))}
+    used = set().union(*(x.used for x in e.values()))
+    if used & (_PER_FRAME | {"sar", "dar"}):
+        raise ValueError(f"zoompan: {', '.join(sorted(used & (_PER_FRAME | {'sar', 'dar'})))}, which is not the same for every frame")
+    if not 1 <= e["d"](env) < 2:
+        raise ValueError("zoompan: d other than 1")
+    zoom = min(max(e["z"](env), 1.0), 10.0)
+    env["zoom"] = zoom
+    cw, ch = int(f.w * (1.0 / zoom)), int(f.h * (1.0 / zoom))
+    dx = min(max(e["x"](env), 0.0), float(max(f.w - cw, 0)))
+    env["x"] = dx
+    dy = min(max(e["y"](env), 0.0), float(max(f.h - ch, 0)))
+    if e["x"].used & {"y"} or e["z"].used & {"x", "y"}:
+        raise ValueError("zoompan: an expression of a value that is not set yet")
+    x, y = int(dx) & ~((1 << sw) - 1), int(dy) & ~((1 << sh) - 1)
+    for own, (a, b) in zip(f.lines, f.sub):
+        own.append(f"crop {y >> b} {x >> a} {-(-ch >> b)} {-(-cw >> a)}")
+    f.w, f.h = cw, ch
+    f.scale(f.fmt, w, h, "bicubic")
+
+
 def _rate(text, source):
     number = r"\d+(\.\d{1,6})?"
     if text == "source_fps":
@@ -969,6 +1014,7 @@ FILTERS = {
     "framestep": (ALL, ["step"], one(_framestep)),
     "setpts": (ALL, ["expr"], one(_setpts)),
     "fps": (ALL, ["fps", "start_time", "round", "eof_action"], one(_fps)),
+    "zoompan": (("gray", *P4, "gbrp"), ["zoom/z", "x", "y", "d", "s", "fps"], one(_zoompan)),
     "fade": (_FADED, ["type/t", "start_frame/s", "nb_frames/n", "alpha", "start_time/st", "duration/d", "color/c"], one(_fade)),
     "shuffleframes": (ALL, ["mapping"], one(_shuffleframes)),
     "tile": (ALL, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"], one(_tile)),

@@ -47,6 +47,9 @@ CASES = [(f, c) for fs, cs in (
     (("rgb24", "bgr24"), ("photosensitivity", "photosensitivity=frames=4:t=3:skip=3", "photosensitivity=f=2:threshold=.1", "photosensitivity=bypass=1,negate", "photosensitivity=f=6:t=20")),
     (("yuva420p", "yuva422p", "yuva444p", "gbrap"), ("backgroundkey", "backgroundkey=threshold=0:similarity=.4", "backgroundkey=.3:.3:.2", "backgroundkey=1:.05:1")),
     (P4, ("signalstats=out=brng", "signalstats=out=tout:c=red", "signalstats=stat=tout+vrep:out=vrep:color=blue")),
+    # a part of each frame, resized
+    (("gray", "yuv420p", "yuv444p", "gbrp"), ("zoompan=z=1.5:x=iw/4:y=ih/4:d=1:s=80x60", "zoompan=z=zoom+0.7:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):d=1:s=56x64",
+                                              "zoompan=d=1:s=33x25")),
     # by the number of the frame
     (("gbrp", "yuv420p", "yuv422p", "yuv444p", "rgb24"), ("fade=in:3:5", "fade=t=out:s=2:n=6", "fade=out:0:1", "fade=in:20:5", "fade=in:0:100000", "fade=in:s=2:nb_frames=7")),
     (("rgba", "argb", "bgra"), ("fade=in:3:5", "fade=out:1:6:color=red", "fade=t=in:s=1:n=4:alpha=1", "fade=t=out:n=7:c=navy")),
