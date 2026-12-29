@@ -1303,10 +1303,20 @@ int gc_frame_words(bool tail = true) { return g_gc_split && !tail ? gc_header_wo
 // Whether a function's body (root_frame's output) uses the record's tail: a heap frame keeps its owner there, an open frame its
 // closures, a rescue its errors.
 bool frame_needs_tail(const std::string &body) {
-  for (const char *call : {"mrbbc_gc_enter_heap", "mrbbc_gc_enter_block", "mrbbc_error_roots", "mrbbc_gc_tail", "mrbbc_gc_leave_open"}) {
-    if (body.find(call) != std::string::npos) return true;
+  // the names are mrbbc_gc_enter_heap, mrbbc_gc_enter_block, mrbbc_gc_tail, mrbbc_gc_leave_open and mrbbc_error_roots: the
+  // body is searched twice, for the four names' common start and for the fifth, and not once for each (a search that skips
+  // by the last character's place in the name, where find stops at every 'm' of a body that calls mrbbc_ functions on each line)
+  static const std::string_view gc = "mrbbc_gc_", roots = "mrbbc_error_roots";
+  static const std::boyer_moore_horspool_searcher<const char *> find_gc(gc.data(), gc.data() + gc.size()),
+      find_roots(roots.data(), roots.data() + roots.size());
+  const char *const end = body.data() + body.size();
+  for (const char *at = body.data(); (at = std::search(at, end, find_gc)) != end; ++at) {
+    const std::string_view rest(at + gc.size(), static_cast<std::size_t>(end - at) - gc.size());
+    for (const std::string_view name : {std::string_view("enter_heap"), std::string_view("enter_block"), std::string_view("tail"), std::string_view("leave_open")}) {
+      if (rest.compare(0, name.size(), name) == 0) return true;
+    }
   }
-  return false;
+  return std::search(body.data(), end, find_roots) != end;
 }
 std::string gc_frame_slot(std::size_t frame_bytes = 0, bool tail = true) {
   if (frame_bytes != 0) {

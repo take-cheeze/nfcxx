@@ -981,6 +981,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     off += s.second;
   }
   IrText out;
+  out.reserve(body.size() + body.size() / 8 + 1024);  // (the body with its slots' addresses, and the entry and exit code)
   // a multi_ret method takes the caller's request first, before anything can raise or call (and clears it)
   if (c.kind == Kind::Method && !c.mret.empty() && region_data.empty()) {
     out << "  (let " << c.mret << " long (call long &\"mrbbc_mret_take\"))\n";
@@ -2455,7 +2456,7 @@ std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::
 
 // The small integer constant a LOADI instruction gives, if it is one the layout holds unboxed.
 bool loadi_value(const mrb::Insn &in, long long &v) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_LOADI__1: v = -1; break;
     case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
@@ -2861,8 +2862,12 @@ ArrUse arrs_use(const Shared &sh, const std::string &name, unsigned n, unsigned 
 }
 const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
 
+// from: the facts of the instructions from that index on alone, for a tail of insns that only ver's seeds enter (a copy
+// ver_version appended: no instruction before it jumps or falls into it). The instructions of the tail are taken in the
+// order the whole body's pass takes them, so their facts are the same; the others have none. insns may then be that tail
+// after one instruction that stands for the others: a jump out of it has no target here, and an edge to none is dropped.
 TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex, const VerFacts *ver,
-                         const RegFacts *seed, std::vector<bool> *reached_out) {
+                         const RegFacts *seed, std::vector<bool> *reached_out, std::size_t from = 0) {
   using Facts = RegFacts;
   const std::size_t n = insns.size();
   if (n == 0) return {};
@@ -2965,12 +2970,15 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   std::vector<Facts> in_facts(n);
   // the entries: the first instruction and every pc that starts with nothing proved (a handler, an entry ENTER picks),
   // so that what follows them is joined in even where no modeled edge reaches them
-  std::vector<std::size_t> work = {0};
-  reached[0] = true;
-  in_facts[0] = entry0;
+  std::vector<std::size_t> work;
+  if (from == 0) {
+    work.push_back(0);
+    reached[0] = true;
+    in_facts[0] = entry0;
+  }
   for (std::size_t i = 0; i < n; ++i) {
     forced[i] = top.count(insns[i].pc) != 0;
-    if (forced[i] && !reached[i]) {
+    if (forced[i] && !reached[i] && i >= from) {
       reached[i] = true;
       in_facts[i] = entry0;
       work.push_back(i);
@@ -2978,7 +2986,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   }
   if (ver != nullptr) {
     for (const auto &e : ver->seeds) {
-      if (e.first >= n || reached[e.first]) continue;
+      if (e.first >= n || e.first < from || reached[e.first]) continue;
       reached[e.first] = true;
       in_facts[e.first] = e.second;
       work.push_back(e.first);
@@ -2992,7 +3000,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   const bool has_ensure = std::any_of(irep.catches.begin(), irep.catches.end(), [](const mrb::Catch &h) { return h.type != 0; });
   auto merge = [&](std::size_t from_pc, std::size_t to_pc, const Facts &f) {
     const std::size_t j = index.find(to_pc);
-    if (j == PcIndex::npos) return;
+    if (j == PcIndex::npos || j < from) return;
     const bool force = forced[j] || (has_ensure && ranges(from_pc) != ranges(to_pc));
     if (arrs) {
       // (what the join below does not see: a kind of f the target drops, or never had)
@@ -3408,8 +3416,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 // sites: the registers that hold (or nil) an Array (1) or a Hash (2) of a site none of whose values left the flow's view
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
                      const VerFacts *ver = nullptr, const RegFacts *seed = nullptr,
-                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr) {
-  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
+                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr, std::size_t from = 0) {
+  TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr, from);
   if (raw != nullptr) *raw = out;  // (as type_facts_raw has them: seed_extras)
   if (maybe != nullptr) maybe->assign(out.size(), {});
   if (sites != nullptr) {
@@ -4579,13 +4587,13 @@ bool g_live_roots = true;
 // longer), and whether it may put an object into def (ptr; the loads of immediates, the comparisons and ADDI/SUBI do not).
 // all: it reads every register (an opcode this table does not model).
 struct RegUse {
-  std::vector<unsigned> use, def;
+  mrb::SmallVec<unsigned, 6> use, def;
   bool all = false, ptr = true;
 };
 
 RegUse reg_use(const mrb::Insn &in) {
   RegUse u;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   auto range = [&](unsigned lo, unsigned hi) {
     for (unsigned r = lo; r <= hi; ++r) u.use.push_back(r);
   };
@@ -5390,7 +5398,8 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 }
 
 // whether r is among the registers of list
-bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+template <class List>
+bool reg_in(const List &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
 
 // Puts `text` before everything the body holds so far: the function-wide variables of values kept out of their registers
 void prepend_body(Ctx &c, const std::string &text) {
@@ -5600,23 +5609,55 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       }
     }
   }
-  std::vector<mrb::Insn> trial = insns;
-  trial.insert(trial.end(), copy.begin(), copy.end());
   VerFacts vf = out.facts;
   for (std::size_t k = p; k <= e; ++k) {
     if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
   }
+  // The trials read the facts of the copy alone, and only its seed enters it: nothing before it jumps there, and the
+  // instruction before it is a jump or an end. So each trial computes the copy's facts and no others (type_facts_raw's
+  // from), unless the facts' pass still changes what it reads (ARRAY_ELEMS before its sites are final): then, and in a
+  // body of so many registers that the pass's rules depend on its length, the trial is the whole body with the copy.
+  // Otherwise it is `part`: the copy after a NOP in the gap before it (which stands for the instruction before the copy:
+  // a first instruction would be an entry of the pass), with the copy's exits and seed at its indices (part_vf).
+  const mrb::Insn &before_copy = insns.back();
+  const bool copy_alone = !(g_arrs.on && !g_arrs.frozen) && irep.nregs <= 256 &&
+                          (before_copy.op == mrb::OP_JMP || before_copy.op == mrb::OP_JMPUW || ends_op(before_copy.op));
+  std::vector<mrb::Insn> trial, part;
+  VerFacts part_vf;
+  if (copy_alone) {
+    part.reserve(copy.size() + 1);
+    mrb::Insn gap;
+    gap.op = mrb::OP_NOP;
+    gap.name = "NOP";
+    gap.len = 1;
+    gap.pc = copy.front().pc - 1;
+    part.push_back(gap);
+    part.insert(part.end(), copy.begin(), copy.end());
+    for (std::size_t k = p; k <= e; ++k) {
+      if (ver_math(insns[k].op)) part_vf.exits.insert(1 + (k - p));
+    }
+  } else {
+    trial = insns;
+    trial.insert(trial.end(), copy.begin(), copy.end());
+  }
+  // the index of the copy of insns[k] in a trial's facts
+  auto fidx = [&](std::size_t k) { return copy_alone ? 1 + (k - p) : cidx(k); };
   TypeFacts tf, tf_raw;
   auto gain_of = [&](const RegFacts &cand) {
     RegFacts seed = gen[p];
     for (const auto &g : cand) seed[g.first] = g.second;
     if (p < vp.gen_raw.size()) seed_extras(seed, vp.gen_raw[p]);
     vf.seeds[c0] = seed;
-    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    if (copy_alone) {
+      part_vf.seeds[1] = seed;
+      tf = type_facts(irep, part, vp.no_complex, &part_vf, vp.pseed, nullptr, nullptr, &tf_raw, 1);
+    } else {
+      tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
+    }
     int gain = 0;
     for (std::size_t k = p; k <= e; ++k) {
       for (std::uint32_t r : ver_operands(insns[k])) {
-        const int g = fact(gen[k], r), v = fact(tf[cidx(k)], r);
+        const int g = fact(gen[k], r), v = fact(tf[fidx(k)], r);
         if ((v == kTySmall || v == kTyFlt) && v != g) ++gain;
       }
     }
@@ -5675,7 +5716,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       const bool mul = in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
       if (ops.size() == 2 && !mul) {
         for (int s = 0; s < 2; ++s) {
-          const int other = fact(tf[cidx(k)], ops[s]);
+          const int other = fact(tf[fidx(k)], ops[s]);
           for (std::uint32_t r : from[ops[1 - s]]) {
             if (other == kTyFlt && flt_inline()) {
               if (cand[r] != kTyFlt) changed = true;
@@ -5691,7 +5732,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       std::set<std::uint32_t> got;
       for (std::uint32_t r : ops) got.insert(from[r].begin(), from[r].end());
       if (in.op == mrb::OP_MOVE) got = from[in.args.at(1)];
-      if (ops.size() == 2 && mul && (fact(tf[cidx(k)], ops[0]) == kTyFlt || fact(tf[cidx(k)], ops[1]) == kTyFlt)) got.clear();
+      if (ops.size() == 2 && mul && (fact(tf[fidx(k)], ops[0]) == kTyFlt || fact(tf[fidx(k)], ops[1]) == kTyFlt)) got.clear();
       const RegUse u = reg_use(in);
       for (unsigned r : u.def) {
         from[r] = (ops.empty() && in.op != mrb::OP_MOVE) ? std::set<std::uint32_t>() : got;
@@ -5715,7 +5756,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     changed = false;
     gain_of(cand);
     for (auto it = cand.begin(); it != cand.end();) {
-      if (fact(tf[c0], it->first) != it->second) {
+      if (fact(tf[fidx(p)], it->first) != it->second) {
         it = cand.erase(it);
         changed = true;
       } else {
@@ -5726,7 +5767,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   if (cand.empty()) return 0;
   auto stable = [&](const RegFacts &m) {
     for (const auto &g : m) {
-      if (fact(tf[c0], g.first) != g.second) return false;
+      if (fact(tf[fidx(p)], g.first) != g.second) return false;
     }
     return true;
   };
@@ -5754,7 +5795,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
     const mrb::Insn &in = insns[k];
     for (std::uint32_t r : ver_reads(in)) {
       if (cond_jump(in.op) && k > p && comparison_op(insns[k - 1].op) && insns[k - 1].args.at(0) == r) continue;
-      if (ty_num(fact(tf[cidx(k)], r))) continue;
+      if (ty_num(fact(tf[fidx(k)], r))) continue;
       if (loop || k <= p + 1) return 0;
       e = k - 1;
       return -1;
@@ -5769,12 +5810,12 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   for (std::size_t k = p; k <= e; ++k) {
     if (!ver_math(insns[k].op)) continue;
     bool both = true;
-    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[cidx(k)], r) == kTySmall;
+    for (std::uint32_t r : ver_operands(insns[k])) both = both && fact(tf[fidx(k)], r) == kTySmall;
     if (both) {
       out.exit_to[cidx(k)] = slow[k + 1 - p].pc;
       out.exit_pcs.insert(slow[k + 1 - p].pc);
-      RegFacts fs = tf[cidx(k)];
-      seed_extras(fs, tf_raw[cidx(k)]);
+      RegFacts fs = tf[fidx(k)];
+      seed_extras(fs, tf_raw[fidx(k)]);
       fs[insns[k].args.at(0)] = kTyInt;
       if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) fs.erase(insns[k].args.at(1));
       vf.seeds[s0 + (k + 1 - p)] = std::move(fs);
@@ -5787,7 +5828,8 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   VerLoop l{p, c0, std::vector<std::pair<std::uint32_t, int>>(cand.begin(), cand.end())};
   l.region = !loop;
   out.loops.push_back(l);
-  insns = std::move(trial);
+  if (copy_alone) insns.insert(insns.end(), copy.begin(), copy.end());
+  else insns = std::move(trial);
   insns.insert(insns.end(), slow.begin(), slow.end());
   vp.copied += copy.size() + slow.size();
   return 1;
@@ -6180,7 +6222,7 @@ bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
 // operand).
 bool vrest_writes(const mrb::Insn &in, unsigned r) {
   if (in.args.empty() || ext_prefix(in)) return false;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
@@ -6361,7 +6403,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   auto builtin = [&](const std::string &name) {
     return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
   };
-  auto has = [](const std::vector<unsigned> &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
+  auto has = [](const auto &regs, unsigned r) { return std::find(regs.begin(), regs.end(), r) != regs.end(); };
   // the instructions between a copy of R(rest) into d and its use: no jump lands on them, and they neither touch d nor read
   // R(rest)
   auto quiet = [&](const mrb::Insn &m, unsigned d) {
@@ -6441,7 +6483,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
 // as an Array makes it first; a forwarding call whose lowering read the splat register another way (failed) makes the
 // splat's Array instead.
 bool emit_vrest(Ctx &c, const VrestPlan &v, const mrb::Insn &in, bool failed) {
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   const std::string ext = c.reg(v.ext);
   if (v.force.count(in.pc) != 0) {
     c.line("(eval (call void &\"mrbbc_vrest_force\" " + c.reg(v.reg) + " " + ext + "))");
@@ -7010,7 +7052,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     const mrb::Insn &in = insns[i];
     uses[i] = reg_use(in);
     // the registers past nregs are never cleared, so their liveness is not needed
-    auto inside = [N](std::vector<unsigned> &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
+    auto inside = [N](auto &v) { v.erase(std::remove_if(v.begin(), v.end(), [N](unsigned r) { return r >= N; }), v.end()); };
     inside(uses[i].use);
     inside(uses[i].def);
     auto edge = [&](std::size_t pc, int kind) {
@@ -7367,7 +7409,7 @@ struct EscFlow {
 // guarded calls, the moves and the reads of self's ivars or of a truth value let nothing out.
 std::vector<unsigned> esc_leaks(const mrb::Insn &in, const EscCall &call) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_MOVE: case mrb::OP_LOADSELF: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
     case mrb::OP_RETURN: case mrb::OP_RETSELF:
@@ -7427,7 +7469,7 @@ bool esc_modeled(int op) {
 // working space too; the others their one destination (reg_use's).
 std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
   std::vector<unsigned> out;
-  const std::vector<std::uint32_t> &x = in.args;
+  const auto &x = in.args;
   switch (in.op) {
     case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB:
     case mrb::OP_SUPER:
@@ -7438,8 +7480,11 @@ std::vector<unsigned> esc_writes(const mrb::Insn &in, unsigned N) {
       out.push_back(x[1]);
       out.push_back(x[1] + 1);
       return out;
-    default:
-      return reg_use(in).def;
+    default: {
+      const RegUse u = reg_use(in);
+      out.assign(u.def.begin(), u.def.end());
+      return out;
+    }
   }
 }
 
@@ -7532,7 +7577,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     for (std::size_t i = 0; i < n; ++i) {
       const mrb::Insn &in = insns[i];
       s.assign(f.in[i].begin(), f.in[i].end());
-      const std::vector<std::uint32_t> &x = in.args;
+      const auto &x = in.args;
       if (in.op == mrb::OP_MOVE) {
         if (x[0] < N && x[1] < N) s[x[0]] = f.in[i][x[1]];
       } else if (in.op == mrb::OP_LOADSELF) {
@@ -7822,7 +7867,7 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   bool any = false;
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = f.insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     const EscCall &cl = f.call[i];
     std::string pre, post;
     // a use that may let a value out: its flags go first
@@ -8840,7 +8885,7 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
   std::set<std::size_t> yields, calls;
   for (std::size_t i = 1; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
-    const std::vector<std::uint32_t> &x = in.args;
+    const auto &x = in.args;
     if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) return pb;
     if (in.op == mrb::OP_BLKPUSH) {
       if (in.ext != 0 || (x[1] & 0xf) != 0 || i + 1 >= insns.size() || insns[i + 1].op != mrb::OP_BLKCALL ||
