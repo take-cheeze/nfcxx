@@ -662,3 +662,30 @@ struct S {
 EXPR_EOF
 expr_case readability-make-member-function-const "$TMP/member-const.cpp" \
   "7:8 8:7 9:8 10:7 11:8 12:8 13:8 14:8 19:7 23:7 24:8"
+
+# readability-function-cognitive-complexity: macro expansions, lambdas, unbraced
+# bodies.  Scores are clang-tidy 23's.
+cat > "$TMP/cognitive.cpp" <<'EXPR_EOF'
+#define TRY(x) do { if (!(x)) return 1; } while (0)
+#define FN(name) static int name(int a, int b)
+FN(deep) {
+  if (a) TRY(b);
+  for (int i = 0; i < a; ++i)
+    if (i && b) continue;
+    else if (b) break;
+    else return a ? (b ? 1 : 2) : 3;
+  do { TRY(a); } while (a && b);
+  auto l = [&](int x) {
+    switch (x) { case 1: if (x > 1 || x < -1 || (a && b)) return 1; default: break; }
+    return x ? 1 : 0;
+  };
+  try { l(a); } catch (...) { if (a) goto out; }
+out:
+  if (a) TRY(b); else TRY(a);
+  return l(a);
+}
+EXPR_EOF
+got=$("$BIN" '-checks=-*,readability-function-cognitive-complexity' \
+  --config='{CheckOptions: {readability-function-cognitive-complexity.Threshold: 0}}' "$TMP/cognitive.cpp" -- -std=c++17 2>&1 |
+  sed -nE 's/^[^:]*:([0-9]+:[0-9]+): warning: .* complexity of ([0-9]+) .*/\1=\2/p' | tr '\n' ' ' || true)
+assert_eq "cognitive complexity scores" "${got% }" "3:4=41 10:12=6"
