@@ -102,13 +102,37 @@ def ir_data(ir, name)
   end
 end
 if (rows = ir_data(ir, 'mrbbc_garms'))
-  # a row: meta (32 bits), selector (16), the count of arms (8); an arm: a class and a method, and an accessor's variable
+  gmetas = ir_data(ir, 'mrbbc_gmetas')
+  # Compact format (with mrbbc_gmetas): 3-byte header (meta_idx:5 | (count-1):3, selector u16 LE) or 8-byte escape
+  # header (0xff, meta u32 LE, selector u16 LE, count u8). Legacy format: 7-byte header (meta u32, selector u16, count u8).
   i = 0
-  while i < rows.bytesize && rows.bytesize - i >= 7
-    meta, _, count = rows.byteslice(i, 7).unpack('VvC')
+  while i < rows.bytesize
+    if gmetas
+      break if rows.bytesize - i < 3
+      tag = rows.getbyte(i)
+      if tag == 0xff
+        break if rows.bytesize - i < 8
+        _, meta, _, count = rows.byteslice(i, 8).unpack('CVvC')
+        i += 8
+      else
+        meta_idx = tag & 0x1f
+        count = (tag >> 5) + 1
+        meta_bytes = gmetas.byteslice(meta_idx * 4, 4)
+        abort "#{ARGV[0]}: mrbbc_gmetas index #{meta_idx} out of range" unless meta_bytes && meta_bytes.bytesize == 4
+        meta = meta_bytes.unpack1('V')
+        i += 3
+      end
+    else
+      break if rows.bytesize - i < 7
+      meta, _, count = rows.byteslice(i, 7).unpack('VvC')
+      i += 7
+    end
     note_meta.call(meta)
-    i += 7
-    count.times { i += rows.byteslice(i + 2, 2).unpack1('v') >= 0x8000 ? 6 : 4 }
+    count.times do
+      arm_flag = rows.byteslice(i + 2, 2)
+      abort "#{ARGV[0]}: mrbbc_garms truncated arm at #{i}/#{rows.bytesize}" unless arm_flag && arm_flag.bytesize == 2
+      i += arm_flag.unpack1('v') >= 0x8000 ? 6 : 4
+    end
   end
   abort "#{ARGV[0]}: mrbbc_garms is not whole rows (#{i} of #{rows.bytesize} bytes)" unless [i, i + 1].include?(rows.bytesize)
 end
