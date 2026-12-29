@@ -749,6 +749,12 @@ std::string rc_overwrites(Ctx &c, const std::string &text) {
   return out.str();
 }
 
+// (a text that is not rewritten is passed on, not copied)
+std::string rc_overwrites(Ctx &c, std::string &&text) {
+  if (!g_rc_counts || g_value_bytes == 16) return std::move(text);
+  return rc_overwrites(c, static_cast<const std::string &>(text));
+}
+
 // The values of a function's slots (argument vectors, temporaries; every slot holds values).
 std::size_t slot_values(const Ctx &c) {
   std::size_t n = 0;
@@ -1238,12 +1244,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (region_data.empty() && leave_takes_unwind(c)) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_take\" $\"gcf\" %0))\n  (return" << (flag ? " " + u : "") << ")\n";
-    return out.str();
+    return out.take();
   }
   if (flag && !g_rt_direct && !c.open_frame) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_u\" $\"gcf\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   if (g_rt_direct && !c.open_frame) {
     out << frame_unlink_ir(c);
@@ -1254,15 +1260,15 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     // (mrbbc_unwinding's flag, read in place, as emit_unwind_check does)
     const std::string u = c.fresh();
     out << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   if (flag) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_unwinding\"))\n  (return " << u << ")\n";
-    return out.str();
+    return out.take();
   }
   out << "  (return)\n";
-  return out.str();
+  return out.take();
 }
 
 // A method, the main program or a block whose catch table is one `rescue` (type 0) or `ensure` (type 1) handler is lowered

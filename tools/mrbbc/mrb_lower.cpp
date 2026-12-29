@@ -1063,9 +1063,15 @@ struct ClassTest {
 // nearly every line it writes.
 std::string percent_name(int n) {
   char text[16];
-  text[0] = '%';
-  const auto end = std::to_chars(text + 1, text + sizeof text, n);
-  return std::string(text, static_cast<std::size_t>(end.ptr - text));
+  char *const end = text + sizeof text, *at = end;
+  unsigned rest = n < 0 ? 0u - static_cast<unsigned>(n) : static_cast<unsigned>(n);
+  do {
+    *--at = static_cast<char>('0' + rest % 10);
+    rest /= 10;
+  } while (rest != 0);
+  if (n < 0) *--at = '-';
+  *--at = '%';
+  return std::string(at, static_cast<std::size_t>(end - at));
 }
 
 struct Ctx {
@@ -1219,7 +1225,7 @@ struct Ctx {
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(number()); }
   void line(const std::string &s) {
-    if (g_report == nullptr) body << "  " << s << "\n";
+    if (g_report == nullptr) body.line(s);
   }
   std::string last_site;  // the text of the last emit_block_site
 

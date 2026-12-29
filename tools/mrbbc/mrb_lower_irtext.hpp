@@ -30,7 +30,28 @@ class IrText {
 
   IrText &write(const char *s, std::streamsize n) { return put(s, static_cast<std::size_t>(n)); }
 
+  // "  ", the text and a newline, as one append (Ctx::line)
+  IrText &line(const std::string &s) {
+    if (pos_ != s_.size()) return *this << "  " << s << "\n";
+    const std::size_t at = s_.size();
+    s_.resize(at + s.size() + 3);
+    char *const to = &s_[at];
+    to[0] = ' ';
+    to[1] = ' ';
+    std::memcpy(to + 2, s.data(), s.size());
+    to[2 + s.size()] = '\n';
+    pos_ = s_.size();
+    return *this;
+  }
+
   std::string str() const { return s_; }
+  // the text, moved out: the IrText is empty afterwards
+  std::string take() {
+    std::string out = std::move(s_);
+    s_.clear();
+    pos_ = 0;
+    return out;
+  }
   void str(std::string s) {
     s_ = std::move(s);
     pos_ = 0;
