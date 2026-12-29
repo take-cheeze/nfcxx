@@ -3326,7 +3326,8 @@ std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
 bool g_fe_counted = false;  // the entry being made needs no test of the count (a specialized entry: fast_entry_ir)
 // FE_INLINE: the fast code being made is a call site's own copy (fe_inline): its registers are the words of the call's vector
 // at argv, its value goes to ret and it goes on at the label done
-struct FeInline { std::string argv, ret, done; };
+// (ok, self, cref, need: the caller's IVAR_DIRECT guard, the word of its self, its class and the slots the guard counted)
+struct FeInline { std::string argv, ret, done, ok, self, cref; long need = 0; };
 const FeInline *g_fe_inline = nullptr;
 // --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
@@ -3370,6 +3371,12 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
   return g_fe_fns[m] = name;
 }
 
+struct RegUse {
+  std::vector<unsigned> use, def;
+  bool all = false, ptr = true;
+};
+
+RegUse reg_use(const mrb::Insn &in);  // (below)
 constexpr long long kFeBudget = 256, kFeLeave = 1;  // (fast_body's budget)
 constexpr int kFeLog = 16;  // the writes one call of fast code may make (its undo log's entries)
 int g_fe_budgets = 0;  // (the fast codes' budget cells, mrbbc_febN)
@@ -3399,6 +3406,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   std::vector<std::string> names;  // the registers: a temporary each
   for (std::uint32_t r = 0; r < irep.nregs; ++r) names.push_back(fresh());
   auto reg = [&](std::uint32_t r) { return names.at(r); };
+  std::vector<char> rawreg(irep.nregs, 0);  // (RAW_SLOT, below)
   auto to_bail = [&](const std::string &ok) { o << "  (if " << ok << " (then) (else " << bail << "))\n"; };
   auto let = [&](const std::string &type, const std::string &expr) {
     const std::string t = fresh();
@@ -3432,7 +3440,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   auto obj = [&](const std::string &w, int kind) {
     const std::string m = let("long", "(and long " + w + " (const long 7))");
     to_bail(let("bool", "(eq long " + m + " (const long 0))"));
-    to_bail(let("bool", "(ne long " + w + " (const long 0))"));
+    to_bail(let("bool", "(lt.u long (const long 8) " + w + ")"));  // (not null, nor a slot's word for a Float kept unboxed)
     const std::string p = deref(w), kp = let(P, "(offset " + p + " -" + std::to_string(kKindBeforeObject) + ")");
     const std::string k = let("unsigned_char", "(load unsigned_char " + kp + ")");
     to_bail(let("bool", "(eq unsigned_char " + k + " (const unsigned_char " + num(kind) + "))"));
@@ -3446,9 +3454,18 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       o << "  (set " << names.at(dst) << " " << val << ")\n";
       return;
     }
-    to_bail(let("bool", "(ne long " + val + " (const long 8))"));
-    const std::string un = let("bool", "(eq long " + val + " (const long 12))");
-    o << "  (if " << un << " (then (set " << reg(dst) << " (const long 4))) (else (set " << reg(dst) << " " << val << ")))\n";
+    // RAW_SLOT: the register takes the slot's word as it is, 8 (a Float kept unboxed) and 12 (unset) too. A use that tests
+    // for a small integer or for an object leaves on both, as it would on the Float and on nil; before any other use, a
+    // jump or a label, `settle` makes it the value (below).
+    o << "  (set " << reg(dst) << " " << val << ")\n";
+    rawreg.at(dst) = 1;
+  };
+  auto settle = [&](std::uint32_t r) {
+    if (!rawreg.at(r)) return;
+    rawreg[r] = 0;
+    to_bail(let("bool", "(ne long " + names.at(r) + " (const long 8))"));
+    const std::string un = let("bool", "(eq long " + names.at(r) + " (const long 12))");
+    o << "  (if " << un << " (then (set " << names.at(r) << " (const long 4))))\n";
   };
   auto plain_op = [&](const std::string &name) { return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0; };
   // The type facts of the body. They hold here as in the body's own code: the fast code keeps each register as the body would,
@@ -3554,13 +3571,31 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   std::string self;
   if (need > 0) {
     const IvarFam &f = g_ivar_fam.at(self_cls->second);
-    self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
+    // (a call site's own copy, FE_INLINE: where the receiver is the caller's self and the caller's guard holds for a family
+    // inside this one's and as many slots, the tests below have been made)
+    std::string tested;
+    if (inl != nullptr && !inl->ok.empty() && inl->need >= need && g_ivar_fam.count(inl->cref) != 0 &&
+        f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi && !fe_self_object(irep)) {
+      tested = new_label();
+      const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
+      o << "  (if " << inl->ok << " (then (if " << same << " (then (goto " << tested << ")))))\n";
+    }
+    if (!tested.empty()) {
+      obj(reg(0), kGcObj);
+      self = deref(reg(0));
+    } else {
+      self = fe_self_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
+    }
     const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
     const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
     to_bail(let("bool", "(le.s int (const int " + num(f.id) + ") " + fam + ")"));
     to_bail(let("bool", "(le.s int " + fam + " (const int " + num(f.hi) + "))"));
     const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
     to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
+    if (!tested.empty()) {
+      o << "  (label " << tested << ")\n";
+      self = deref(reg(0));
+    }
   }
   auto leave = [&](const std::string &value) {
     const std::string less = let("long", "(wsub long " + spent + " (const long 1))");
@@ -3997,8 +4032,11 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         std::string cnd;
         if (in.op == mrb::OP_JMPNIL) {
           cnd = let("bool", "(eq long " + reg(a) + " (const long 4))");
-        } else {  // (nil is 4 and false 0)
-          const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
+        } else {  // (nil is 4 and false 0; a slot's word that nothing reads again, RAW_SLOT: unset is 12, and a Float leaves)
+          const bool rawa = rawreg.at(a) != 0;
+          if (rawa) to_bail(let("bool", "(ne long " + reg(a) + " (const long 8))"));
+          rawreg[a] = 0;
+          const std::string t = let("long", "(and long " + reg(a) + " (const long " + (rawa ? "-13" : "-5") + "))");
           cnd = let("bool", std::string("(") + (in.op == mrb::OP_JMPIF ? "ne" : "eq") + " long " + t + " (const long 0))");
         }
         o << "  (if " << cnd << " (then (goto " << l << ")))\n";
@@ -4017,16 +4055,99 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     }
     return true;
   };
+  // RAW_SLOT: before instruction i, the registers that hold a slot's word and are read later are settled, but where the
+  // instruction's own use is a test that leaves on 8 and 12 (a small integer's, an object's) or, for a jump on a register
+  // nothing reads again, the truth of the word. A jump and an instruction with reads not listed here settle them all.
+  const std::vector<std::vector<bool>> &raw_live = arrs_liveness(irep, insns);
+  std::map<std::size_t, std::size_t> raw_at;
+  for (std::size_t i = 0; i < insns.size(); ++i) raw_at[insns[i].pc] = i;
+  auto raw_use = [&](const mrb::Insn &in) {
+    RegUse u = reg_use(in);
+    if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0) u.use.erase(std::remove(u.use.begin(), u.use.end(), in.args.at(0)), u.use.end());
+    return u;
+  };
+  auto raw_prep = [&](std::size_t i) {
+    if (std::find(rawreg.begin(), rawreg.end(), 1) == rawreg.end()) return;
+    const mrb::Insn &in = insns[i];
+    const auto &x = in.args;
+    const std::uint32_t a = x.empty() ? 0 : x[0];
+    small_fact = [&, i](std::uint32_t r) { return kind(i, r) == kTySmall; };
+    long long lv = 0;
+    bool listed = loadi_value(in, lv), jump = false;
+    std::set<std::uint32_t> safe;
+    auto int_use = [&](std::uint32_t r) {
+      if (r < irep.nregs && !small_fact(r)) safe.insert(r);
+    };
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADL: case mrb::OP_LOADNIL:
+      case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_LOADSELF: case mrb::OP_GETCONST: case mrb::OP_GETIV:
+      case mrb::OP_MOVE: case mrb::OP_SETIV:
+        listed = true;
+        break;
+      case mrb::OP_SSEND0:
+        listed = self_slot.count(in.pc) != 0;  // (a reader of self)
+        break;
+      case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ADD: case mrb::OP_SUB:
+      case mrb::OP_MUL: case mrb::OP_DIV:
+        listed = true;
+        int_use(a);
+        int_use(a + 1);
+        break;
+      case mrb::OP_ADDI: case mrb::OP_SUBI:
+        listed = true;
+        int_use(a);
+        break;
+      case mrb::OP_GETIDX:
+        listed = true;
+        if (kind(i, a) == kTyNone && !(i < maybe.size() && maybe[i].count(a) != 0)) safe.insert(a);
+        int_use(a + 1);
+        break;
+      case mrb::OP_AREF:
+        listed = true;
+        safe.insert(x.at(1));
+        break;
+      case mrb::OP_JMPIF: case mrb::OP_JMPNOT: {
+        listed = jump = true;
+        const auto to = raw_at.find(jump_target(in, s16(x.at(1))));
+        if (to != raw_at.end() && a < irep.nregs && !raw_live[i + 1][a] && !raw_live[to->second][a]) safe.insert(a);
+        break;
+      }
+      default:
+        if (!listed) jump = true;  // (a jump, a return, or reads not listed: all are settled)
+        break;
+    }
+    const RegUse u = raw_use(in);
+    if (u.all) jump = true;
+    for (std::uint32_t r = 0; r < irep.nregs; ++r) {
+      if (!rawreg[r]) continue;
+      const bool read = std::find(u.use.begin(), u.use.end(), r) != u.use.end();
+      if (!raw_live[i][r] && !read) rawreg[r] = 0;  // (nothing reads it again)
+      else if (safe.count(r) != 0) continue;
+      else if (jump || read) settle(r);
+    }
+  };
   for (std::size_t i = 1; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (targets.count(in.pc) != 0) {
+      // (RAW_SLOT: every way to a label has the values; the one that falls in settles them here)
+      for (std::uint32_t r = 0; r < irep.nregs; ++r) {
+        if (open && raw_live[i][r]) settle(r);
+        rawreg[r] = 0;
+      }
       o << "  (label " << label(in.pc) << ")\n";
       open = true;
     }
     if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
     const std::streampos mark = o.tellp();
     const bool was = writes;
-    if (!step(i)) {
+    raw_prep(i);
+    const bool stepped = step(i);
+    if (stepped && !(in.op == mrb::OP_GETIV || self_slot.count(in.pc) != 0)) {
+      for (const std::uint32_t r : raw_use(in).def) {
+        if (r < irep.nregs) rawreg[r] = 0;
+      }
+    }
+    if (!stepped) {
       std::string kept = o.str();
       kept.resize(static_cast<std::size_t>(mark));
       o.str(kept);
@@ -4140,7 +4261,17 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
       static_cast<int>(head.size()) > kFeInlineInsns)
     return {};
   const std::string tag = c.fresh().substr(1), logp = c.fresh();
-  const FeInline fi{argv, ret, "\"fe" + tag + "d\""};
+  FeInline fi{argv, ret, "\"fe" + tag + "d\"", {}, {}, {}, 0};
+  std::string pre;
+  if (!c.ivar_ok.empty()) {
+    // (the function's own self, R(0): the guard is about it, whatever register an inlined body calls its self)
+    const std::string sp = c.fresh(), sw = c.fresh();
+    pre = "(let " + sp + " (ptr long) (offset %" + std::to_string(kFirstReg) + " 0))\n  (let " + sw + " long (load long " + sp + "))\n";
+    fi.ok = c.ivar_ok;
+    fi.self = sw;
+    fi.cref = c.ivar_cref;
+    fi.need = c.ivar_need;
+  }
   const std::string left = "\"fe" + tag + "b\"";
   Ctx fc(sh, *body, Kind::Method, body->nregs);
   fc.next = c.next;
@@ -4153,7 +4284,7 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
   c.next = fc.next;
   if (text.empty()) return {};
   ++c.fe_inlines;
-  std::string s, undo;
+  std::string s = pre, undo;
   if (writes) {
     fe_log_slot(c);
     const std::string cp = c.fresh();
@@ -4635,11 +4766,6 @@ bool g_live_roots = true;
 // The registers an instruction reads (use) and writes (def; a subset is enough, a missed write only keeps a register live
 // longer), and whether it may put an object into def (ptr; the loads of immediates, the comparisons and ADDI/SUBI do not).
 // all: it reads every register (an opcode this table does not model).
-struct RegUse {
-  std::vector<unsigned> use, def;
-  bool all = false, ptr = true;
-};
-
 RegUse reg_use(const mrb::Insn &in) {
   RegUse u;
   const std::vector<std::uint32_t> &x = in.args;

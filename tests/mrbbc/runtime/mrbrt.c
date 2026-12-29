@@ -2841,6 +2841,7 @@ void mrbbc_sym_cells(MV *cells, const char *ids, long n) {
 }
 void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, sym_at(name)); }
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name)); }
+void mrbbc_getconst_lex_c_i(MV *dst, int scope, int name, void *cell) { mrbbc_getconst_lex_c(dst, sym_at(scope), sym_at(name), cell); }
 void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, sym_at(name)); }
 void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, sym_at(name), val); }
 void mrbbc_setmcnst_i(const MV *target, int name, const MV *val) { mrbbc_setmcnst(target, sym_at(name), val); }
@@ -7926,6 +7927,24 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   e->val = v;
   cc_stamp(e);
   rc_fput(dst, v);
+}
+
+/* CONST_SITE: a lowered read's own cell, which names the table's entry that answered it and the method epoch it did so in.
+ * The lowered code takes the entry's value itself while the epoch is the cell's and the entry still has the cell's keys: an
+ * entry is live in the epoch it was filled in, and one filled again with the same keys was filled in this epoch. */
+typedef struct ConstSite { unsigned long epoch; const ConstCache *e; const void *scope; const char *name; } ConstSite;
+typedef char const_site_fits[sizeof(ConstSite) <= 32 && (sizeof(MV) != 8 || sizeof(void *) != 8 || offsetof(ConstCache, val) == 16) ? 1 : -1];
+void mrbbc_getconst_lex_c(MV *dst, const char *scope, const char *name, void *cell) {
+  ConstSite *s = cell;
+  ConstCache *e;
+  mrbbc_getconst_lex(dst, scope, name);
+  e = cc_slot(scope, name);
+  if (e->scope == scope && e->name == name && cc_live(e)) {
+    s->e = e;
+    s->scope = scope;
+    s->name = name;
+    s->epoch = meth_epoch;
+  }
 }
 
 /* the first s in p[0..n), or NULL */

@@ -4268,7 +4268,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, const_scope(sh, irep)) + " " + name + "))");
+          emit_getconst_lex(c, sh, c.reg(x[0]), sym_str_arg(sh, const_scope(sh, irep)), name);
         }
         break;
       }

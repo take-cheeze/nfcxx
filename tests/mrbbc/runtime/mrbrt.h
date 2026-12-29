@@ -537,6 +537,8 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+/* CONST_SITE: the same read with the site's cell (32 zero bytes), which the lowered code tests before it calls */
+void mrbbc_getconst_lex_c(MV *dst, const char *scope, const char *name, void *cell);
 /* SCOPE_BODY: the class body number id of the program opens the class (a scope "Outer::Item#3,1" reads the classes of the
  * bodies 3 and 1 by them, whatever class has the name now; "^3" is the singleton class of body 3's) */
 void mrbbc_scope_body(const MV *cls, int id);
@@ -982,6 +984,7 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
 void mrbbc_getconst_i(MV *dst, int name);
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getconst_lex_c_i(MV *dst, int scope, int name, void *cell);
 void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name);
 void mrbbc_getconst_ds0_i(MV *dst, int slot, int name);
 void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name);

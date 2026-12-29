@@ -1260,6 +1260,48 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   return ok;
 }
 
+// CONST_SITE: a constant read in a lexical scope (mrbbc_getconst_lex) with a cell of the site: the runtime's table entry
+// that answered the read last, taken here while the method epoch is the cell's and the entry still has the cell's keys
+// (mrbbc_getconst_lex_c fills the cell; every change of a constant moves the epoch, as the table itself needs).
+int g_const_sites = 0;
+void emit_getconst_lex(Ctx &c, Shared &sh, const std::string &dst, const std::string &scope, const std::string &name) {
+  if (!g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) {
+    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + dst + " " + scope + " " + name + "))");
+    return;
+  }
+  const std::string item = "mrbbc_csite" + std::to_string(g_const_sites++), cell = "@\"" + item + "\"";
+  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  const std::string done = done_label(c), ep = c.fresh(), cur = c.fresh(), now = c.fresh(), epp = c.fresh(), e = c.fresh(), ee = c.fresh(),
+                    ks = c.fresh(), ksp = c.fresh(), es = c.fresh(), esp = c.fresh(), same_s = c.fresh(), kn = c.fresh(), knp = c.fresh(),
+                    en = c.fresh(), enp = c.fresh(), same_n = c.fresh(), vp = c.fresh(), v = c.fresh(), dp = c.fresh();
+  c.line("(let " + epp + " (ptr long) (offset " + cell + " 0))");
+  c.line("(let " + ep + " long (load long " + epp + "))");
+  c.line("(let " + cur + " long (load long @\"mrbbc_rt_meth_epoch\"))");
+  c.line("(let " + now + " bool (eq long " + ep + " " + cur + "))");
+  c.line("(if " + now + " (then");
+  c.line("  (let " + ee + " (ptr (ptr unsigned_char)) (offset " + cell + " 8))");
+  c.line("  (let " + e + " (ptr unsigned_char) (load (ptr unsigned_char) " + ee + "))");
+  c.line("  (let " + esp + " (ptr long) (offset " + e + " 0))");
+  c.line("  (let " + es + " long (load long " + esp + "))");
+  c.line("  (let " + ksp + " (ptr long) (offset " + cell + " 16))");
+  c.line("  (let " + ks + " long (load long " + ksp + "))");
+  c.line("  (let " + same_s + " bool (eq long " + es + " " + ks + "))");
+  c.line("  (if " + same_s + " (then");
+  c.line("    (let " + enp + " (ptr long) (offset " + e + " 8))");
+  c.line("    (let " + en + " long (load long " + enp + "))");
+  c.line("    (let " + knp + " (ptr long) (offset " + cell + " 24))");
+  c.line("    (let " + kn + " long (load long " + knp + "))");
+  c.line("    (let " + same_n + " bool (eq long " + en + " " + kn + "))");
+  c.line("    (if " + same_n + " (then");
+  c.line("      (let " + vp + " (ptr long) (offset " + e + " 16))");
+  c.line("      (let " + v + " long (load long " + vp + "))");
+  c.line("      (let " + dp + " (ptr long) (offset " + dst + " 0))");
+  c.line("      (store long " + dp + " " + v + ")");
+  c.line("      (goto " + done + ")))))))");
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex_c") + "\" " + dst + " " + scope + " " + name + " " + cell + "))");
+  c.line("(label " + done + ")");
+}
+
 std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
                     const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
