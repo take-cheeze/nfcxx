@@ -197,3 +197,7 @@ void f(int k, int n, char *s) {
 EXPR_EOF
 expr_case modernize-use-auto "$TMP/use_auto_template.cpp" \
   "9:3 10:3 11:3 12:9 13:3 14:3 17:3"
+
+# The length limit (5, stars not counted) holds for `new` too.
+printf 'struct Cell {};\nvoid f() {\n  int *p = new int(3);\n  int s = static_cast<int>(3.5);\n  Cell *c = new Cell;\n}\n' > "$TMP/use_auto_short.cpp"
+expr_case modernize-use-auto "$TMP/use_auto_short.cpp" ""
