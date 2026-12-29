@@ -115,7 +115,9 @@ static void tokfix_casting(an_expr_node_ptr e) {
     const bool drops = tokfix_needs_const_cast(s, d, &same_unqualified);
     const bool pointers = s->kind == tk_pointer && d->kind == tk_pointer && !s->variant.pointer.is_reference &&
                           !d->variant.pointer.is_reference;
-    if (tidy_quoted_type(written_from) == tidy_quoted_type(written_to)) {
+    /* A folded number may already carry the cast's type. */
+    const bool folded = in->kind == enk_constant && s->kind != tk_pointer;
+    if (!folded && tidy_quoted_type(written_from) == tidy_quoted_type(written_to)) {
       tidy_report(&e->expr_range.start, "google-readability-casting", "redundant cast to the same type");
       return;
     }

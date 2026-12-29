@@ -668,6 +668,69 @@ bool signed_type(const std::string &t) {
   return starts(t, "int") && ends(t, "_t");
 }
 
+/* The end of the `bool` expression converted at `i`: where the value is used
+   as a whole (after `=`, `(`, `return`...), the comparisons, logical operators
+   and `?:` that start here belong to it. */
+size_t bool_expression_end(const Source &s, size_t i) {
+  size_t e = s.unary_end(i);
+  if (e == npos) return npos;
+  const std::string prior = i > 0 ? s.text(i - 1) : std::string();
+  const bool starts_value = prior == "=" || prior == "return" || prior == "(" || prior == "," || prior == "{" ||
+                            prior == "?" || prior == ":" || prior == "+=" || prior == "-=";
+  const size_t all = s.binary_end(i, 0);
+  if (all == npos) return npos;
+  bool boolean = s.is(all + 1, "?");
+  size_t last_compare = npos; /* the first comparison's right side */
+  for (size_t j = i; j < all && j != npos; ++j) {
+    if (s.is(j, "(") || s.is(j, "[")) {
+      j = s.close(j);
+      continue;
+    }
+    const int p = Source::precedence(s.text(j));
+    if (j == i || p < 0 || s.is(j, "<") || s.is(j, ">")) {
+      /* `<` and `>` may close template arguments: only between operands. */
+      if (!(j > i && (s.is(j, "<") || s.is(j, ">")) && j > e)) continue;
+    }
+    if (p == 5 || p == 6) {
+      boolean = true;
+      if (last_compare == npos) last_compare = s.binary_end(j + 1, 7);
+    }
+    boolean |= s.is(j, "&&") || s.is(j, "||");
+  }
+  if (!boolean) return e;
+  if (!starts_value) return last_compare != npos && last_compare > e ? last_compare : e;
+  size_t end = all;
+  while (s.is(end + 1, "?")) {
+    size_t j = end + 2;
+    int depth = 0;
+    for (; j < s.n; ++j) {
+      if (s.is(j, "(") || s.is(j, "[") || s.is(j, "{")) {
+        j = s.close(j);
+        if (j == npos) return npos;
+      } else if (s.is(j, "?")) {
+        ++depth;
+      } else if (s.is(j, ":") && depth-- == 0) {
+        break;
+      }
+    }
+    end = s.binary_end(j + 1, 0);
+    if (end == npos) return npos;
+  }
+  return end;
+}
+
+/* `std::int64_t` where the file writes the typedef only that way. */
+std::string std_spelling(const Source &s, const std::string &type) {
+  if (!ends(type, "_t") || type.find(':') != npos || type.find(' ') != npos) return type;
+  bool written = false;
+  for (size_t k = 0; k < s.n; ++k) {
+    if (!s.is(k, type.c_str())) continue;
+    if (k < 2 || !s.is(k - 1, "::") || !s.is(k - 2, "std")) return type;
+    written = true;
+  }
+  return written ? "std::" + type : type;
+}
+
 void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
   const auto q = quoted(d.message);
   if (q.size() < 2) return;
@@ -685,10 +748,30 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     compound |= s.is(e, "++") || s.is(e, "--");
     /* The operand is the whole of an arithmetic or assignment expression that starts here. */
     const std::string prior = i > 0 ? s.text(i - 1) : std::string();
-    const bool first = Source::precedence(prior) < 0 && prior != "!" && prior != "~";
+    const int before = Source::precedence(prior);
+    const bool first = before < 0 && prior != "!" && prior != "~";
     const int p = Source::precedence(s.text(e + 1));
-    if (!negated && first && (p >= 7 || (p >= 2 && p <= 4))) {
-      e = s.binary_end(i, 2);
+    /* `b.t == T ? x : y` converted: a compared value is no condition by itself. */
+    const size_t whole = prior == "=" || prior == "return" || prior == "(" || prior == "," || prior == "{"
+                             ? bool_expression_end(s, i)
+                             : npos;
+    size_t question = npos;
+    for (size_t j = i; whole != npos && j < whole && j != npos; ++j) {
+      if (s.is(j, "(") || s.is(j, "[")) j = s.close(j);
+      else if (s.is(j, "?")) question = j;
+      if (question != npos) break;
+    }
+    bool compared = false;
+    for (size_t j = i; question != npos && j < question; ++j) {
+      const int level = Source::precedence(s.text(j));
+      compared |= level == 5 || level == 6;
+    }
+    if (!negated && compared) {
+      e = whole;
+      compound = true;
+    } else if (!negated && prior != "!" && prior != "~" && p > before && (p >= 7 || (p >= 2 && p <= 4))) {
+      /* It binds tighter than what comes before it. */
+      e = s.binary_end(i, before < 2 ? 2 : before + 1);
       compound = true;
     } else if (!negated && first && assignment_at(s, e + 1)) {
       while (e + 1 < s.n && !s.is(e + 1, ")") && !s.is(e + 1, ";")) {
@@ -722,24 +805,18 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
     else if (!open.empty()) out.push_back({s.begin(i), 0, open});
     out.push_back({s.end(e), 0, close});
   } else if (from == "bool" || (q.size() > 2 && q[1] == "bool")) {
-    size_t e = s.unary_end(i);
+    const size_t e = bool_expression_end(s, i);
     if (e == npos) return;
-    /* A comparison or a logical expression that starts here is what is converted. */
-    const size_t whole = s.binary_end(i, 5);
-    const std::string &joined = s.text(e + 1);
-    if ((joined == "&&" || joined == "||") && i > 0 && (s.is(i - 1, "=") || s.is(i - 1, "return"))) {
-      e = s.binary_end(i, 0);
-      if (e == npos) return;
+    /* The type as the code names it, not what it stands for. */
+    const size_t arrow = d.message.find(" -> '");
+    std::string named = to;
+    if (arrow != npos) {
+      const size_t at = arrow + 5, end = d.message.find('\'', at);
+      if (end != npos) named = d.message.substr(at, end - at);
     }
-    for (size_t j = i; e < whole && whole != npos && j < whole; ++j) {
-      if (s.is(j, "(") || s.is(j, "[")) j = s.close(j);
-      else if (Source::precedence(s.text(j)) == 5 || Source::precedence(s.text(j)) == 6) {
-        e = s.binary_end(j + 1, 7);
-        if (e == npos) return;
-        break;
-      }
-      if (j == npos) return;
-    }
+    /* A container's member typedef means nothing here (clang writes it). */
+    if (named == "value_type" || named == "mapped_type" || named == "key_type") named = to;
+    named = std_spelling(s, named);
     if (e == i && (s.is(i, "true") || s.is(i, "false"))) {
       std::string v = s.is(i, "true") ? "1" : "0";
       if (to == "float") v += ".0f";
@@ -750,9 +827,9 @@ void implicit_bool(const Source &s, size_t i, const Diagnostic &d, Fixes &out) {
       return;
     }
     if (s.is(i, "(") && s.close(i) == e) {
-      out.push_back({s.begin(i), 0, "static_cast<" + to + ">"});
+      out.push_back({s.begin(i), 0, "static_cast<" + named + ">"});
     } else {
-      out.push_back({s.begin(i), 0, "static_cast<" + to + ">("});
+      out.push_back({s.begin(i), 0, "static_cast<" + named + ">("});
       out.push_back({s.end(e), 0, ")"});
     }
   }
