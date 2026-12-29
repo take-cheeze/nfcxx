@@ -771,8 +771,8 @@ void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
   if (!c.sh.gems) return;
   const std::string &tokens = c.sh.gems->tokens(name);
   if (tokens.empty()) return;
-  c.line("(eval (call void &\"mrbbc_gem_guard\" " + recv + " @\"" + symbol_data(c.sh, name) + "\" @\"" +
-         symbol_data(c.sh, " " + tokens + " ") + "\"))");
+  const std::string toks = symbol_data(c.sh, " " + tokens + " "), sym = symbol_data(c.sh, name);  // (in this order: EVAL_ORDER)
+  c.line("(eval (call void &\"mrbbc_gem_guard\" " + recv + " @\"" + sym + "\" @\"" + toks + "\"))");
 }
 
 // Jumps to the function's unwind exit when pending (a bool) holds; close_unwind_exit places the exit.
@@ -7460,8 +7460,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         } else if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + sym_str_arg(sh, cname) + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
-                 sym_str_arg(sh, const_scope(sh, body)) + " " + sym_str_arg(sh, cname) + "))");
+          const std::string sym = sym_str_arg(sh, cname), lex = sym_str_arg(sh, const_scope(sh, body));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " + lex + " " + sym + "))");
         }
         emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
         c.line("(label " + ok + ")");
@@ -7601,14 +7601,23 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         c.line("(goto " + label_of(jump_target(q, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
-        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_JMPNOT:
-        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_JMPNIL:
-        c.line("(if " + is_nil(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+      {
+        const std::string to = label_of(jump_target(q, s16(x[1])));  // (before the test: EVAL_ORDER)
+        c.line("(if " + is_nil(c, c.reg(x[0])) + " (then (goto " + to + ")))");
         break;
+      }
       case mrb::OP_RETURN:
         c.line("(copy " + vsize() + " " + dst + " " + c.reg(x[0]) + ")");
         c.line("(goto " + done + ")");

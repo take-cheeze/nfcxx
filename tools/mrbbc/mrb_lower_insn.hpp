@@ -1742,8 +1742,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // in a `class << obj` body (self is obj): an alias among obj's singleton methods
         const bool singleton_alias = sh.sclass_bodies.count(&irep) != 0 || (loose_block && sh.instance_blocks.count(&irep) != 0);
         const char *fn = singleton_alias ? "mrbbc_alias_singleton" : "mrbbc_alias";
-        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " +
-               sym_cstr(sh, old) + "))");
+        const std::string old_sym = sym_cstr(sh, old), name_sym = sym_cstr(sh, name);  // (in this order: EVAL_ORDER)
+        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " " + name_sym + " " + old_sym + "))");
         break;
       }
       case mrb::OP_UNDEF: {
@@ -2322,8 +2322,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + rcv + " " +
                    sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
           } else {
+            const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + rcv + " " +
-                   sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                   sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
           }
           const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
           // the method found may be a native one or, for a module, another module's (a World's Kernel#sleep, called from a
@@ -2556,8 +2557,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // proc with no block (Ruby 3+: dispatches if self defines proc, else raises ArgumentError).
         if (name == "proc" && in.op != mrb::OP_SSENDB && n == 0 && k == 0) {
           const bool sd = self_dispatch_open(nil_block(c, "prcnil" + std::to_string(in.pc)), false);
-          c.line("(eval (call void &\"mrbbc_raise\" @\"" + symbol_data(sh, "ArgumentError") + "\" @\"" +
-                 symbol_data(sh, "tried to create Proc object without a block") + "\"))");
+          const std::string msg = symbol_data(sh, "tried to create Proc object without a block");  // (the first: EVAL_ORDER)
+          c.line("(eval (call void &\"mrbbc_raise\" @\"" + symbol_data(sh, "ArgumentError") + "\" @\"" + msg + "\"))");
           emit_unwind_check(c);
           if (sd) c.line("))");
           break;
@@ -2595,8 +2596,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           std::size_t first = idx;
           std::string fresh, old;
           if (sclass_call(sh, irep, insns, idx, first) && alias_method_names(irep, insns, idx, fresh, old)) {
-            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " " + sym_cstr(sh, fresh) + " " +
-                   sym_cstr(sh, old) + "))");
+            const std::string old_sym = sym_cstr(sh, old), fresh_sym = sym_cstr(sh, fresh);  // (in this order: EVAL_ORDER)
+            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " " + fresh_sym + " " + old_sym + "))");
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, fresh) + "))");
             break;
           }
@@ -2799,8 +2800,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn(in.kernel ? "mrbbc_find_send" : "mrbbc_find_any") + "\" " + recv + " " +
                      sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
             } else {
+              const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + (in.kernel ? "\" (const int 1) " : "\" (const int 2) ") + recv + " " +
-                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                     sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "outnil" + std::to_string(in.pc)), ca.argc, ca.kw);
             emit_unwind_check(c);
@@ -3154,8 +3156,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
                      sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
             } else {
+              const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
-                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                     sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "pnil" + std::to_string(in.pc)),
                                  ca.argc, ca.kw);
@@ -3644,7 +3647,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                      "\" " + ca.argc + " " + ca.kw + "))");
             }
           } else {
-            emit_find_ic(c, id, c.reg(0), sym_ns_arg(sh, name), ca.argc, ca.kw, send_ic(sh), 0);
+            const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
+            emit_find_ic(c, id, c.reg(0), sym, ca.argc, ca.kw, ic, 0);
           }
           // the values of a multi_ret method destructured right after (mret_site): spread tells whether the method gave
           // them in R[a] .. R[a+n-1]; any other value is destructured there by mrbbc_aref_spread
@@ -4048,8 +4052,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_send_self") + "\" " + c.reg(0) + " " + c.reg(x[0]) + " " + sym_ns_arg(sh, name) +
                      " " + ca.argc + " " + ca.kw + "))");
             } else {
+              const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 1) " + c.reg(x[0]) + " " +
-                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+                     sym + " " + ca.argc + " " + ca.kw + " " + ic + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
             if (in.op == mrb::OP_SENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
@@ -4361,8 +4366,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           } else if (scope->second.find("<<") != std::string::npos) {
             throw Refused("refused: SETCONST in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
           } else {
-            c.line("(eval (call void &\"mrbbc_setconst_lex\" @\"" + symbol_data(sh, const_scope(sh, irep)) + "\" @\"" +
-                   symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
+            const std::string sym = symbol_data(sh, sym_at(irep, x[1], in.pc)), scope = symbol_data(sh, const_scope(sh, irep));  // (in this order: EVAL_ORDER)
+            c.line("(eval (call void &\"mrbbc_setconst_lex\" @\"" + scope + "\" @\"" + sym + "\" " + c.reg(x[0]) + "))");
           }
         } else {
           throw Refused("refused: SETCONST in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
@@ -4378,8 +4383,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const std::string lex = scope == sh.lexical.end() ? std::string() : scope->second;
           if (lex.find("<<") != std::string::npos)
             throw Refused("refused: MODULE in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          c.line("(eval (call void &\"mrbbc_module_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
-                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" @\"" + symbol_data(sh, lex) + "\"))");
+          const std::string lex_sym = symbol_data(sh, lex), sym = symbol_data(sh, sym_at(irep, x[1], in.pc));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"mrbbc_module_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" + sym + "\" @\"" + lex_sym + "\"))");
           break;
         }
         if (kind != Kind::Main && kind != Kind::Class) {
@@ -4395,8 +4400,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
         if (!full.empty()) {
-          c.line("(eval (call void &\"mrbbc_module_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
-                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
+          const std::string full_sym = symbol_data(sh, full), sym = symbol_data(sh, sym_at(irep, x[1], in.pc));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"mrbbc_module_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" + sym + "\" " + target + " @\"" + full_sym + "\"))");
           break;
         }
         c.line("(eval (call void &\"mrbbc_module\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
@@ -4412,8 +4417,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const std::string lex = scope == sh.lexical.end() ? std::string() : scope->second;
           if (lex.find("<<") != std::string::npos)
             throw Refused("refused: CLASS in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          c.line("(eval (call void &\"mrbbc_class_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
-                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" @\"" + symbol_data(sh, lex) + "\"))");
+          const std::string lex_sym = symbol_data(sh, lex), sym = symbol_data(sh, sym_at(irep, x[1], in.pc));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"mrbbc_class_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + sym + "\" @\"" + lex_sym + "\"))");
           emit_class_word(c, irep, in.pc, x[0]);
           break;
         }
@@ -4429,8 +4434,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
         if (!full.empty()) {
-          c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
-                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
+          const std::string full_sym = symbol_data(sh, full), sym = symbol_data(sh, sym_at(irep, x[1], in.pc));  // (in this order: EVAL_ORDER)
+          c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + sym + "\" " + target +
+                 " @\"" + full_sym + "\"))");
           emit_class_word(c, irep, in.pc, x[0]);
           break;
         }

@@ -3637,7 +3637,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     writes = true;
     const std::string cp = let("(ptr long)", "(offset " + logp + " 0)"), n = let("long", "(load long " + cp + ")");
     to_bail(let("bool", "(lt.u long " + n + " (const long " + num(kFeLog) + "))"));
-    const std::string e = let(P, "(offset " + let(P, "(offset " + logp + " 8)") + " " + let("long", "(wmul long " + n + " (const long 16))") + ")");
+    const std::string off = let("long", "(wmul long " + n + " (const long 16))"), base = let(P, "(offset " + logp + " 8)");  // (in this order: EVAL_ORDER)
+    const std::string e = let(P, "(offset " + base + " " + off + ")");
     const std::string ea = let("(ptr (ptr long))", "(offset " + e + " 0)");
     o << "  (store (ptr long) " << ea << " " << addr << ")\n";
     const std::string old = let("long", "(load long " + addr + ")"), eo = let("(ptr long)", "(offset " + e + " 8)");
@@ -7254,10 +7255,9 @@ void emit_reflect_site(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Ins
   auto it = sh.reflect_sites.find({&irep, in.pc});
   if (it == sh.reflect_sites.end()) return;
   const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0fu;
-  c.line("(eval (call void &\"mrbbc_world_site\" (const int " + num(it->second.first) + ") @\"" +
-         symbol_data(sh, it->second.second) + "\" (const long " + num(static_cast<long long>(in.pc)) + ") @\"" +
-         symbol_data(sh, sym_at(irep, in.args.at(1), in.pc)) + "\" " + c.reg(a + 1) + " (const int " + num(n == 15 ? 1 : 0) +
-         ")))");
+  const std::string sym = symbol_data(sh, sym_at(irep, in.args.at(1), in.pc)), site = symbol_data(sh, it->second.second);  // (in this order: EVAL_ORDER)
+  c.line("(eval (call void &\"mrbbc_world_site\" (const int " + num(it->second.first) + ") @\"" + site + "\" (const long " +
+         num(static_cast<long long>(in.pc)) + ") @\"" + sym + "\" " + c.reg(a + 1) + " (const int " + num(n == 15 ? 1 : 0) + ")))");
 }
 
 // Objects that do not escape (docs/notes/mrbbc-pathb.md, "Objects that do not escape"; MMC's escape analysis, plan item 3 of
@@ -9503,9 +9503,10 @@ void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, c
       if (spec_farg_takes(c.sh, m, spec_pick(c, m, c.spec_tys, c.pc), f.pos)) takes.push_back(m);
     }
     emit_id_in(c, id, takes, "(set " + hit + " (const bool 1))");
-    c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + spec_farg_box(c, f) + " (let " + p +
+    const std::string copy = spec_word_copy(c, p, c.reg(f.reg)), box = spec_farg_box(c, f);  // (in this order: EVAL_ORDER)
+    c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + box + " (let " + p +
            " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * f.pos)) + ")) " +
-           spec_word_copy(c, p, c.reg(f.reg)) + " (set " + f.flag + " (const bool 0))))))");
+           copy + " (set " + f.flag + " (const bool 0))))))");
   }
 }
 
