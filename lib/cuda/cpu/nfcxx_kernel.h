@@ -45,29 +45,32 @@ NFC_MEM(u8); NFC_MEM(u16); NFC_MEM(u32); NFC_MEM(u64); NFC_MEM(i8); NFC_MEM(i16)
 #define NFC_STP(p, v) NFC_ST(u64, p, (u64)(uintptr_t)(v))
 #define NFC_INLINE static inline __attribute__((always_inline, unused))
 
+// A thread and its warp. What an operation of the warp touches comes first and close together: on a DSP every lane's switch
+// was a few lines of the cache more, and four workers' lanes did not fit it.
 struct nfc_warp;
 typedef struct nfc_thr {
+  u32 lane;                  // the thread's place in its warp
+  struct nfc_warp *warp;
+  void *rt;
+  void *sp;                  // the fiber's stack pointer while it does not run
+  u32 state;
+  u32 x_mask, x_n;           // the lanes it waits for, and how many words it gives
+  u32 x_nz, x_group;         // after it: the lanes whose first word is not zero, and the lanes that took part
+  u32 pub[12];               // what the thread gives at an operation of the warp
   u32 tid[3], ctaid[3], ntid[3], nctaid[3];
   u8 *shared;                // the block's __shared__ memory
   u32 dyn;                   // where its dynamic part starts
-  u32 lane;                  // the thread's place in its warp
   const u8 *args;            // the kernel's arguments, packed as the module's table says
-  struct nfc_warp *warp;
-  u32 pub[12];               // what the thread gives at an operation of the warp
-  u32 x_mask, x_n;           // the lanes it waits for, and how many words it gives
-  u32 x_nz, x_group;         // after it: the lanes whose first word is not zero, and the lanes that took part
-  u32 state;
-  void *sp;                  // the fiber's stack pointer while it does not run
-  void *rt;
-} nfc_thr;
+} __attribute__((aligned(64))) nfc_thr;
 typedef struct nfc_warp {
-  u32 snap[32][12];          // the words of the lanes at the operation that was last resolved
-  nfc_thr *lane[32];
-  u32 n;
-  u32 red_group, red_op, red_val;   // a reduction of the last operation: its lanes, which one, and its value (no lanes: none yet)
   u32 ready, alive, waiting, nz;    // the scheduler's: lanes that can run, that have not ended, that wait at an operation, and
                                     // of those the ones whose first word is not zero
-} nfc_warp;
+  u32 red_group, red_op, red_val;   // a reduction of the last operation: its lanes, which one, and its value (no lanes: none yet)
+  u32 n;
+  nfc_thr *lane[32];
+  u32 first[32];             // the first word of each lane at the operation that was last resolved,
+  u32 snap[32][12];          // and all the words of a lane that gave more than one
+} __attribute__((aligned(64))) nfc_warp;
 
 // kernel_rt.c
 void nfc_rt_barrier(nfc_thr *T);
@@ -178,7 +181,7 @@ NFC_INLINE u32 nfc_shfl(nfc_thr *T, int kind, u32 mask, u32 v, u32 b, u32 c) {
     case NFC_SHFL_XOR: j = lane ^ bval; p = j <= maxl; break;
     default: j = minl | (bval & ~seg); p = j <= maxl; break;
   }
-  return p ? NFC_SNAP(T, j)[0] : v;
+  return p ? T->warp->first[j & 31u] : v;
 }
 NFC_INLINE u32 nfc_ballot_sync(nfc_thr *T, u32 mask, bool p) { T->pub[0] = p; nfc_x(T, mask, 1); return T->x_nz & mask; }
 NFC_INLINE u32 nfc_any_sync(nfc_thr *T, u32 mask, bool p) { return nfc_ballot_sync(T, mask, p) != 0; }
@@ -187,7 +190,7 @@ NFC_INLINE u32 nfc_match_any_sync(nfc_thr *T, u32 mask, u32 v) {
   T->pub[0] = v;
   nfc_x(T, mask, 1);
   u32 r = 0;
-  for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && NFC_SNAP(T, l)[0] == v) r |= 1u << l;
+  for (u32 l = 0; l < 32; l++) if ((T->x_group >> l & 1) && T->warp->first[l] == v) r |= 1u << l;
   return r & mask;
 }
 // A reduction is the same value for every lane of its group: the first lane to go on works it out, the others take it.
@@ -198,7 +201,7 @@ NFC_INLINE u32 nfc_match_any_sync(nfc_thr *T, u32 mask, u32 v) {
     nfc_warp *const W = T->warp; \
     if (W->red_group == T->x_group && W->red_op == id) return (TY)W->red_val; \
     TY r = v; \
-    for (u32 g = T->x_group & ~(1u << T->lane); g; g &= g - 1) { const TY o = get(W->snap[__builtin_ctz(g)][0]); r = op; } \
+    for (u32 g = T->x_group & ~(1u << T->lane); g; g &= g - 1) { const TY o = get(W->first[__builtin_ctz(g)]); r = op; } \
     W->red_group = T->x_group; W->red_op = id; W->red_val = (u32)r; \
     return r; \
   }

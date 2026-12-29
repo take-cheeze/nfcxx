@@ -75,14 +75,17 @@ static void *nfc_fiber_init(u8 *top, void (*fn)(nfc_thr *), nfc_thr *T) {
   return s;
 }
 #elif defined(__hexagon__)
-__asm__(".text\n.globl nfc_switch\n.type nfc_switch,@function\n.p2align 2\nnfc_switch:\n"
-        "  r29 = add(r29,#-56)\n"
-        "  memd(r29+#0) = r17:16\n  memd(r29+#8) = r19:18\n  memd(r29+#16) = r21:20\n  memd(r29+#24) = r23:22\n"
-        "  memd(r29+#32) = r25:24\n  memd(r29+#40) = r27:26\n  memd(r29+#48) = r31:30\n"
-        "  memw(r0+#0) = r29\n  r29 = r1\n"
-        "  r17:16 = memd(r29+#0)\n  r19:18 = memd(r29+#8)\n  r21:20 = memd(r29+#16)\n  r23:22 = memd(r29+#24)\n"
-        "  r25:24 = memd(r29+#32)\n  r27:26 = memd(r29+#40)\n  r31:30 = memd(r29+#48)\n"
-        "  r29 = add(r29,#56)\n  jumpr r31\n"
+// (two stores or two loads to a packet: an operation of a warp is this switch once for every lane)
+__asm__(".text\n.globl nfc_switch\n.type nfc_switch,@function\n.p2align 4\nnfc_switch:\n"
+        "  { r29 = add(r29,#-56); memd(r29+#-56) = r17:16; memd(r29+#-48) = r19:18 }\n"
+        "  { memd(r29+#16) = r21:20; memd(r29+#24) = r23:22 }\n"
+        "  { memd(r29+#32) = r25:24; memd(r29+#40) = r27:26 }\n"
+        "  { memd(r29+#48) = r31:30; memw(r0+#0) = r29 }\n"
+        "  { r17:16 = memd(r1+#0); r19:18 = memd(r1+#8) }\n"
+        "  { r21:20 = memd(r1+#16); r23:22 = memd(r1+#24) }\n"
+        "  { r25:24 = memd(r1+#32); r27:26 = memd(r1+#40) }\n"
+        "  { r31:30 = memd(r1+#48); r29 = add(r1,#56) }\n"
+        "  { jumpr r31 }\n"
         ".size nfc_switch,.-nfc_switch\n"
         ".globl nfc_fiber_start\n.type nfc_fiber_start,@function\n.p2align 2\nnfc_fiber_start:\n  r0 = r16\n  callr r17\n"
         ".size nfc_fiber_start,.-nfc_fiber_start\n");
@@ -152,8 +155,8 @@ static int nfc_resolve(nfc_warp *W, u32 absent) {
   for (u32 g = ok; g; g &= g - 1) {
     const u32 l = (u32)__builtin_ctz(g);
     nfc_thr *T = W->lane[l];
-    if (T->x_n == 1) W->snap[l][0] = T->pub[0];   // the words it gives
-    else memcpy(W->snap[l], T->pub, 4 * (T->x_n < 12 ? T->x_n : 12));
+    W->first[l] = T->pub[0];   // the words it gives
+    if (T->x_n > 1) memcpy(W->snap[l], T->pub, 4 * (T->x_n < 12 ? T->x_n : 12));
     T->x_group = ((T->x_mask & alive) | 1u << l) & waiting;
     T->x_nz = nz & T->x_group;
     T->state = NFC_READY;
