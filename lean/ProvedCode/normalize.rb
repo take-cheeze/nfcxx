@@ -11,6 +11,7 @@ lines = File.readlines(src, chomp: true)
 first = lines.index("#{label}:") or abort "normalize.rb: no label #{label} in #{src}"
 last = (first...lines.size).find { |i| lines[i].start_with?(".size #{label},") } or abort "normalize.rb: no .size for #{label}"
 out = [".text", ".globl #{label}", "#{label}:"]
+names = {}
 lines[(first + 1)...last].each do |l|
   s = l.strip
   next if s.empty?
@@ -19,7 +20,9 @@ lines[(first + 1)...last].each do |l|
   next if s == "endbr64"                   # not in Kraken's model: REMOVED (changes the bytes)
   next if s == "ud2"                       # not in Kraken's model: REMOVED (changes the bytes; it follows a call that does not return)
   next if s.start_with?("/*")
-  s = s.gsub(/\.L(\w+)/) { "#{label}__#{$1}" } # local labels: the reader wants <function>__<name>
+  # Local labels: the reader wants <function>__<name>. QBE numbers them through the whole module (.Lxbb342), so a
+  # change anywhere in the module would move them: they are renamed b0, b1, ... in the order the function names them.
+  s = s.gsub(/\.L(\w+)/) { "#{label}__b#{names[$1] ||= names.size}" }
   if s.end_with?(":")
     out << s
   elsif s == "ret"

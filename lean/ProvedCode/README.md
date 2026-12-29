@@ -47,7 +47,7 @@ unchanged, and every memory access on the way lies in the bytes the contract nam
   | `ud2` after `callq abort` | removed (Kraken has no `ud2`) | yes |
   | `ret` | `retq` | no |
   | `.cfi_*` | removed (the reader allows no such directive) | no instruction bytes; no unwind tables |
-  | `.Lxbb342` | `leanf_3_ub__xbb342` (the reader wants `<function>__<name>`) | no |
+  | `.Lxbb342` | `leanf_3_ub__b1` (the reader wants `<function>__<name>`; numbered within the function) | no |
   | `/* end function */` | removed (only `#` comments are read) | no |
 
   So a program that wants the proved code must assemble the files of `asm/` in the place of the module's own two
@@ -77,9 +77,10 @@ modules; the largest single `lean` process 1.5 GB). The two proofs take 1 s and 
     ./regen.sh --write  # replace asm/ instead (then update the sha256 in ProvedCode/Text.lean and rebuild)
     ./test.sh         # assemble asm/*.s and run them on a few inputs
 
-`regen.sh` needs what `scripts/lean-pathb-run.sh` needs (Lean 4.14 for `lean/`, Ruby, QBE). The label numbers
-(`leanf_10_ub`, `xbb342`) are positions in the lowered module: a change of the fixture or of the lowering moves them,
-and `regen.sh` then reports a difference.
+`regen.sh` needs what `scripts/lean-pathb-run.sh` needs (Lean 4.14 for `lean/`, Ruby, QBE). The function numbers
+(`leanf_10_ub`) are positions in the lowered module: a change of the fixture or of what the lowering compiles for it
+can move them, and `regen.sh` then reports a difference. The labels inside a function are numbered by `normalize.rb`
+within the function, so they do not move.
 
 ## Files
 
