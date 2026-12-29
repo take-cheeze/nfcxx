@@ -139,6 +139,8 @@ class Job:
         where = [(int(k), int(s), to) for k, s, to in where]
         steps = vision_ffmpeg_text.link(c["graph"], vision_ffmpeg_filters.pads)[0] if c["graph"] else []
         pads = sorted({int(str(i or "#0")[1:]) for st in steps for i in st[2] if i is None or str(i).startswith("#")})
+        if steps and not pads:
+            raise ValueError("the filters read no video: give a source as an input, with -f lavfi -i")
         if len(pads) < 2:  # the video that ffmpeg takes by itself, which may be of any input
             video = next(((k, s) for k, s, to in where if to in ("", "0")), None)
             if video is None:

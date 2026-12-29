@@ -10,6 +10,7 @@ import re
 
 import numpy as np
 
+import vision_ffmpeg_sources
 import vision_filters
 from vision_ffmpeg_text import Expression, colour, number, options, switch
 
@@ -28,6 +29,8 @@ class Results(list):
 
 def pads(name, args):
     """How many inputs and outputs a filter has."""
+    if name in vision_ffmpeg_sources.SOURCES:
+        return 0, 1
     if name in ("split", "hstack", "vstack", "xstack", "xmedian", "mix"):
         o = options(name, args, ["outputs"] if name == "split" else FILTERS[name][1])
         n = int(number(o.get("outputs", o.get("inputs", "3" if name == "xmedian" else "2"))))
