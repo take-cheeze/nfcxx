@@ -961,3 +961,10 @@ echo "=== macro static inside anonymous namespaces ==="
 out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/q.cpp" -- -std=c++17 |
   sed -n 's#^.*/q.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "macro static inside anonymous namespaces" "$out" '4:12 7:5 '
+
+# A declaration that a macro starts is passed over; a name in its argument is not.
+printf '#define FN(n) int n()\n#define T int\n#define ARG(n) n\nnamespace {\nFN(b) { return 0; }\nT c() { return 0; }\nint ARG(d)() { return 0; }\n}\n' > "$TMP/anonmem/r.cpp"
+echo "=== macros starting declarations inside anonymous namespaces ==="
+out="$("$BIN" --checks='-*,llvm-prefer-static-over-anonymous-namespace' "$TMP/anonmem/r.cpp" -- -std=c++17 |
+  sed -n 's#^.*/r.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | tr '\n' ' ')"
+assert_eq "macro-started declarations" "$out" '7:9 '

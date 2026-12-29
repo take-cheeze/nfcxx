@@ -1109,13 +1109,28 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
       d.col = col;
     }
   } else if (d.check == "llvm-prefer-static-over-anonymous-namespace") {
-    /* A function whose `static` a macro wrote is not reported at all. */
+    /* clang-tidy passes over a declaration that starts in a macro.  Its first
+       word is past the directives and comments before it. */
     const std::string before = head();
-    const std::regex word("[A-Za-z_]\\w*");
-    for (std::sregex_iterator it(before.begin(), before.end(), word), end; it != end; ++it) {
-      const std::string name = it->str();
-      if (name != "static" && t.find(name) != std::string::npos &&
-          std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + name + "\\b[^\\n]*\\bstatic\\b"))) {
+    size_t p = 0;
+    for (;;) {
+      p = before.find_first_not_of(" \t\r\n", p);
+      if (p == std::string::npos) break;
+      if (before.compare(p, 2, "/*") == 0) {
+        p = before.find("*/", p + 2);
+        if (p != std::string::npos) p += 2;
+      } else if (before.compare(p, 2, "//") == 0 || before[p] == '#') {
+        p = before.find('\n', p);
+        while (p != std::string::npos && before[p - 1] == '\\') p = before.find('\n', p + 1);
+      } else {
+        break;
+      }
+      if (p == std::string::npos) break;
+    }
+    if (p != std::string::npos) {
+      size_t q = p;
+      while (q < before.size() && (isalnum((unsigned char)before[q]) || before[q] == '_')) ++q;
+      if (q > p && std::regex_search(t, std::regex("#[ \\t]*define[ \\t]+" + before.substr(p, q - p) + "\\b"))) {
         return false;
       }
     }
