@@ -81,3 +81,38 @@ want='3:6 no header providing "n::id"
 14:18 no header providing "std::move"
 15:18 no header providing "std::move"'
 assert_eq "includes once per declaration" "$out" "$want"
+
+# What clang-tidy 23 says of these: a member access uses a class up for the
+# rest of the file, a `#define x x` name is never reported, `a && f()` and
+# `a > X` declare nothing, and <fstream> does not provide std::ios.
+{
+  d="$TMP/inc7"
+  mkdir -p "$d"
+  cat >"$d/x.h" <<'X'
+#pragma once
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <string>
+namespace a { struct T { int x; }; }
+extern int q1;
+#define q1 q1
+struct N { std::string s; a::T t; };
+X
+  cat >"$d/m.cpp" <<'X'
+#include <fstream>
+
+#include "x.h"
+void g(N &n) { n.t.x = static_cast<int>(n.s.size()) + q1; }
+void h() { a::T t; std::string w; }
+bool k(unsigned long v, const char *s) { return v > UINT32_MAX || (v && strchr(s, 1)) || v > INT32_MAX; }
+void o(const char *p) { std::ifstream in(p, std::ios::binary); }
+X
+  out=$("$BIN" --semantic --checks='-*,misc-include-cleaner' "$d/m.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning: no header providing "[^"]*"' | sed 's/: warning: no header providing//')
+  assert_eq "include-cleaner: used-up classes, self macros, operators" "$out" \
+    '6:53 "UINT32_MAX"
+6:73 "strchr"
+6:94 "INT32_MAX"
+7:50 "std::ios"'
+}

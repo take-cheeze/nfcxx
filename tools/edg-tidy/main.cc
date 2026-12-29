@@ -997,12 +997,20 @@ FileResult process_single_file(const std::string &file_path,
   }
   /* The front end's notes of which function each name in the file is. */
   std::map<std::pair<uint32_t, uint32_t>, std::string> refs;
+  /* ...and where a member of each class is first accessed. */
+  std::map<std::string, std::pair<uint32_t, uint32_t>> members;
   diags.erase(std::remove_if(diags.begin(), diags.end(),
                              [&](const Diagnostic &d) {
-                               if (d.check != "misc-include-cleaner" || d.message.compare(0, 4, "ref ") != 0) {
+                               if (d.check != "misc-include-cleaner") return false;
+                               const std::pair<uint32_t, uint32_t> at(d.line, d.col);
+                               if (d.message.compare(0, 4, "ref ") == 0) {
+                                 refs.emplace(at, d.message);
+                               } else if (d.message.compare(0, 4, "use ") == 0) {
+                                 const auto it = members.emplace(d.message.substr(4), at).first;
+                                 it->second = std::min(it->second, at);
+                               } else {
                                  return false;
                                }
-                               refs.emplace(std::make_pair(d.line, d.col), d.message);
                                return true;
                              }),
               diags.end());
@@ -1022,6 +1030,7 @@ FileResult process_single_file(const std::string &file_path,
         return it == cfg.options.end() ? std::string(def) : it->second;
       };
       if (cleaner) {
+        const size_t before = diags.size();
         std::vector<IncludeRepeat> uses;
         for (Diagnostic &d : include_cleaner(file_path, buf.text, out, option("UnusedIncludes", "true") != "false",
                                              option("MissingIncludes", "true") != "false",
@@ -1039,6 +1048,15 @@ FileResult process_single_file(const std::string &file_path,
             diags.push_back(std::move(u.diag));
           }
         }
+        /* A member accessed earlier has used the class up, as in clang. */
+        auto used_up = [&](const Diagnostic &d) {
+          const size_t open = d.message.find('"'), close = d.message.rfind('"');
+          if (open == std::string::npos) return false;
+          const auto it = members.find(d.message.substr(open + 1, close - open - 1));
+          return it != members.end() && it->second < std::make_pair(d.line, d.col);
+        };
+        diags.erase(std::remove_if(diags.begin() + static_cast<std::ptrdiff_t>(before), diags.end(), used_up),
+                    diags.end());
       }
       if (gtest) {
         for (Diagnostic &d : upgrade_googletest_case(file_path, buf.text, out)) {

@@ -795,7 +795,7 @@ bool any_semantic_check(const CheckFilter &filter) {
   /* Token checks whose remaining cases need types. */
   return filter.is_enabled("readability-implicit-bool-conversion") || filter.is_enabled("modernize-use-auto") ||
          filter.is_enabled("modernize-replace-auto-ptr") ||
-         filter.is_enabled("cppcoreguidelines-avoid-goto");
+         filter.is_enabled("cppcoreguidelines-avoid-goto") || filter.is_enabled("cert-flp30-c");
 }
 
 bool run_tier2_checks(const SourceBuffer &buf,
@@ -848,6 +848,8 @@ bool run_tier2_checks(const SourceBuffer &buf,
     args.push_back(std_flag.empty() ? "--c++23" : std_flag);
     args.push_back("--g++");
     args.push_back("-tused");
+    /* clang's template depth: EDG's 64 stops a std::tie of many values. */
+    args.push_back("--pending_instantiations=1024");
   } else {
     args.push_back("--c");
     args.push_back(std_flag.empty() ? "--c23" : std_flag);

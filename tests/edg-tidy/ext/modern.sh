@@ -822,3 +822,20 @@ assert_eq "fuchsia-default-arguments-declarations" "$out" '5:22 5:38 6:12 9:25 1
 out="$("$BIN" --checks='-*,modernize-return-braced-init-list' "$TMP/retdef/t.cpp" -- -std=c++17 |
   sed -n 's#^.*/t.cpp:\([0-9]*:[0-9]*\): warning: .*#\1#p' | LC_ALL=C sort -u -t: -k1n -k2n | tr '\n' ' ')"
 assert_eq "modernize-return-braced-init-list" "$out" '12:22 13:27 14:44 16:27 18:17 '
+
+# A variable of an alias of lock_guard is a lock too.
+{
+  cat >"$TMP/lock.cpp" <<'X'
+#include <mutex>
+using Lock = std::lock_guard<std::mutex>;
+typedef std::lock_guard<std::mutex> L2;
+std::mutex m, m2;
+void f() { Lock g(m); }
+void h() { L2 g{m}; }
+void i() { Lock g(m); Lock g2(m2); }
+struct S { Lock *p; void k(Lock &l); };
+X
+  out=$("$BIN" --checks='-*,modernize-use-scoped-lock' "$TMP/lock.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "scoped lock through an alias" "$out" "2:14 3:9 5:12 6:12 7:12 "
+}

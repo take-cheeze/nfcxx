@@ -703,8 +703,10 @@ static void lib_callee_namespace(an_expr_node_ptr e) {
        p != NULL; p = p->next) ++params;
   /* For misc-include-cleaner: which function the name written here is. */
   a_line_number line = 0;
-  a_source_position written = e->expr_range.start;
-  if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&written, &line)) {
+  a_source_position start = e->expr_range.start, in_arg;
+  const a_source_position written = *tidy_in_argument(&start, &in_arg);
+  in_arg = written;
+  if (g_in_instance == 0 && g_target == NULL && tidy_in_primary(&in_arg, &line)) {
     char id[32];
     snprintf(id, sizeof(id), "ref %p", (void *)r);
     push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)written.column, id, NULL);
@@ -829,11 +831,19 @@ static void lib_range_for_namespace(a_statement_ptr s) {
   }
 }
 
+static std::vector<const a_linkage_spec_block *> g_lib_linkage_blocks;
+
 static void lib_outside(a_source_correspondence *sc) {
   a_line_number line = 0;
   if (sc->is_class_member || sc->decl_position.seq == 0 || !tidy_in_primary(&sc->decl_position, &line) ||
       tidy_name(sc) == NULL) return;
   if (sc->parent_scope != NULL && sc->parent_scope->kind != sck_file) return;
+  /* What is written inside `extern "C" { }` belongs to the block. */
+  for (const a_linkage_spec_block *b : g_lib_linkage_blocks) {
+    if (sc->decl_position.seq >= b->position.seq && sc->decl_position.seq <= b->end_position.seq &&
+        (sc->decl_position.seq != b->position.seq || sc->decl_position.column > b->position.column) &&
+        (sc->decl_position.seq != b->end_position.seq || sc->decl_position.column < b->end_position.column)) return;
+  }
   lib_report(sc->decl_position, "llvmlibc-implementation-in-namespace",
              "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace", "outside");
 }
@@ -1170,16 +1180,28 @@ static void lib_scope(a_scope_ptr scope) {
     }
   }
   if (scope->kind != sck_file) return;
+  g_lib_linkage_blocks.clear();
+  for (a_source_sequence_entry_ptr e = scope->source_sequence_list; e != NULL; e = e->next) {
+    if (e->entity.kind == iek_linkage_spec_block) {
+      g_lib_linkage_blocks.push_back((const a_linkage_spec_block *)e->entity.ptr);
+    }
+  }
+  /* A declaration with C linkage has its `extern "C"` here; a definition of
+     what a header declared so does not. */
   for (a_variable_ptr v = scope->variables; v != NULL; v = v->next) {
-    if (!v->compiler_generated && v->source_corresp.name_linkage != nlk_external) lib_outside(&v->source_corresp);
-    if (!v->compiler_generated && v->storage_class == sc_extern) lib_outside(&v->source_corresp);
+    if (!v->compiler_generated && (v->source_corresp.name_linkage != nlk_external || v->storage_class != sc_extern)) {
+      lib_outside(&v->source_corresp);
+    }
   }
   for (a_routine_ptr r = scope->routines; r != NULL; r = r->next) {
-    if (r->compiler_generated || r->source_corresp.name_linkage == nlk_external) continue;
-    const char *n = tidy_name(&r->source_corresp);
+    if (r->compiler_generated) continue;
+    if (r->source_corresp.name_linkage == nlk_external &&
+        (!r->defined || r->definition_C_name_linkage_specified)) continue;
     lib_outside(&r->source_corresp);
   }
-  for (a_type_ptr t = scope->types; t != NULL; t = t->next) lib_outside(&t->source_corresp);
+  for (a_type_ptr t = scope->types; t != NULL; t = t->next) {
+    if (t->kind != tk_template_param) lib_outside(&t->source_corresp);
+  }
   for (a_namespace_ptr n = scope->namespaces; n != NULL; n = n->next) {
     /* Namespaces themselves are seen by the token pass, at each opening. */
     if (n->is_namespace_alias) lib_outside(&n->source_corresp);
@@ -1315,9 +1337,67 @@ static void lib_default_members(a_routine_ptr r) {
   }
 }
 
+/* The class as a name in the source would have it, for misc-include-cleaner. */
+static std::string lib_used_class(a_type_ptr t) {
+  if (t == NULL) return "";
+  t = skip_typerefs(t);
+  if (t->kind != tk_class && t->kind != tk_struct && t->kind != tk_union) return "";
+  if (tidy_name(&t->source_corresp) == NULL) return "";
+  const std::string name = lib_qname(&t->source_corresp);
+  a_class_type_supplement_ptr supp = class_type_supp(t);
+  if (name.compare(0, 5, "std::") != 0 || supp == NULL || supp->template_arg_list == NULL) return name;
+  /* A member of another library template hides nothing; the strings, which
+     are written through their typedefs, do. */
+  a_template_arg_ptr a = supp->template_arg_list;
+  if (a->kind != tak_type || a->variant.type == NULL) return "";
+  a_type_ptr c = skip_typerefs(a->variant.type);
+  if (c->kind != tk_integer || c->variant.integer.int_kind != ik_char) return "";
+  const std::string plain = name.substr(name.rfind(':') + 1);
+  return plain == "basic_string" ? "std::string" : plain == "basic_string_view" ? "std::string_view" : "";
+}
+
+/* clang's include cleaner counts a member access as a use of the class that
+   it reports only once: what is written later is not reported. */
+static void lib_member_use(an_expr_node_ptr e) {
+  if (g_target != NULL || g_in_instance > 0 || e->kind != enk_operation || e->compiler_generated) return;
+  const an_expr_operator_kind op = e->variant.operation.kind;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL) return;
+  a_source_correspondence *member = NULL;
+  an_expr_node_ptr object = NULL;
+  if ((op == eok_dot_field || op == eok_points_to_field) && o->next != NULL && o->next->kind == enk_field) {
+    member = &o->next->variant.field.ptr->source_corresp;
+    object = o;
+  } else if (o->kind == enk_routine && o->variant.routine.ptr != NULL && o->next != NULL) {
+    a_routine_ptr r = o->variant.routine.ptr;
+    if (r->compiler_generated || r->special_kind == sfk_constructor || r->special_kind == sfk_destructor ||
+        (op != eok_dot_member_call && op != eok_points_to_member_call && r->special_kind != sfk_operator)) return;
+    member = &r->source_corresp;
+    object = o->next;
+  }
+  if (member == NULL || !member->is_class_member || object->type == NULL) return;
+  a_line_number line = 0;
+  a_source_position at = e->position;
+  if (at.seq == 0 || !tidy_in_primary(&at, &line)) return;
+  a_type_ptr t = skip_typerefs(object->type);
+  if (t->kind == tk_pointer) t = skip_typerefs(t->variant.pointer.type);
+  const std::string names[] = {lib_used_class(t), lib_used_class((a_type_ptr)member->parent_scope->variant.assoc_type)};
+  for (const std::string &n : names) {
+    static std::unordered_set<std::string> noted;
+    if (n.empty()) continue;
+    const std::string key = n + "@" + std::to_string((long long)line);
+    if (!noted.insert(key).second) continue;
+    const std::string msg = "use " + n;
+    push_sem_diag(EDG_SEM_PLAIN, "misc-include-cleaner", (uint32_t)line, (uint32_t)at.column, msg.c_str(), NULL);
+  }
+}
+
 static RegisterSem lib_reg([] {
   SemExtension e;
-  e.expr = lib_expr;
+  e.expr = [](an_expr_node_ptr x) {
+    lib_member_use(x);
+    lib_expr(x);
+  };
   e.statement = lib_statement;
   e.routine = [](a_routine_ptr r, a_type_ptr owner) {
     lib_routine(r, owner);

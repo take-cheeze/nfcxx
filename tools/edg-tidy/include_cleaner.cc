@@ -458,6 +458,7 @@ struct Unit {
   std::vector<File> files; /* 0 is the main file */
   Declarations decls;
   std::unordered_map<std::string, FileSet> macros;
+  Names self_macros; /* `#define x x`: clang reports no use of one */
   std::set<uint32_t> active; /* lines of the main file the preprocessor kept */
 };
 
@@ -532,7 +533,9 @@ Unit read_unit(const std::string &main_path, const std::string &preprocessed) {
       if (builtin) continue;
       size_t e = 8;
       while (e < l.size() && word_char(l[e])) ++e;
-      u.macros[l.substr(8, e - 8)].insert(current);
+      const std::string name = l.substr(8, e - 8);
+      u.macros[name].insert(current);
+      if (l.compare(e, std::string::npos, " " + name) == 0) u.self_macros.insert(name);
       continue;
     }
     if (l.empty() || l[0] == '#' || builtin) continue;
@@ -841,7 +844,16 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
                                before.text == "long" || before.text == "double" || before.text == "float" ||
                                before.text == "class" || before.text == "struct" || before.text == "enum";
       const std::string next = at(i + 1);
-      if (type_before && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
+      /* `a && f(x)` and `a > X` declare nothing: `&&` is two tokens, and a
+         `>` ends a type only when a `<` opened it. */
+      const bool logical = before.text == "&" && i > 1 && raw[i - 2].text == "&" && (next == "(" || next == ")");
+      bool comparison = before.text == ">";
+      for (size_t k = i - 1; comparison && k > 0; --k) {
+        const std::string &s = raw[k - 1].text;
+        if (s == ";" || s == "{" || s == "}" || s == "(") break;
+        if (s == "<") comparison = false;
+      }
+      if (type_before && !logical && !comparison && (next == "=" || next == ";" || next == "(" || next == "{" || next == "[" || next == ")" ||
                           next == "," || next == ":")) {
         own.insert(t.text);
       }
@@ -912,7 +924,8 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
     if (macro != u.macros.end() && !macro->second.count(0)) {
       const auto t = standard.headers.find(first.text);
       const bool provided = use(t == standard.headers.end() ? nullptr : &t->second, macro->second);
-      if (!provided && !own.count(first.text) && reported.insert(first.text).second && missing_includes) {
+      if (!provided && !own.count(first.text) && !u.self_macros.count(first.text) &&
+          reported.insert(first.text).second && missing_includes) {
         out.push_back({path, first.line, first.col, kCheck,
                        "no header providing \"" + first.text + "\" is directly included", {}, false});
       }
@@ -967,12 +980,6 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       }
       if (symbol.empty()) continue;
       if (within != nullptr && table == nullptr) table = within;
-      /* A member of a std type names no header of its own. */
-      if (symbol.compare(0, 5, "std::") == 0 && k + 1 < chain.size() && u.decls.symbols.count(symbol) != 0) {
-        const FileSet declared = u.decls.symbols[symbol];
-        use(table, declared);
-        break;
-      }
       /* std::move over a range is <algorithm>'s. */
       static const std::set<std::string> kAlgorithm = {"algorithm"};
       if (symbol == "std::move" && chain[k] + 1 < raw.size() && raw[chain[k] + 1].text == "(") {
@@ -994,7 +1001,10 @@ std::vector<Diagnostic> include_cleaner(const std::string &path, const std::stri
       const bool unsure = library && table == nullptr;
       if (!provided && !in_main && !local && !unsure && (table != nullptr || !files.empty()) &&
           missing_includes) {
-        const bool fresh = reported.insert(symbol).second;
+        /* A specialization the library declares apart is another declaration. */
+        const bool vector_bool = symbol == "std::vector" && chain[k] + 2 < raw.size() &&
+                                 raw[chain[k] + 1].text == "<" && raw[chain[k] + 2].text == "bool";
+        const bool fresh = reported.insert(vector_bool ? "std::vector<bool>" : symbol).second;
         Diagnostic d{path, name.line, name.col, kCheck,
                      "no header providing \"" + symbol + "\" is directly included", {}, false};
         if (fresh) out.push_back(d);

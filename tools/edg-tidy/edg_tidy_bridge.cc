@@ -1273,26 +1273,30 @@ static std::string tidy_list_entity(const char *entity) {
   return entity != NULL && strncmp(entity, "list;", 5) == 0 ? entity : "";
 }
 
+/* What was written in a macro's argument is reported there, as clang does (in
+   `in_arg`); the macro's own text stays at the invocation. */
+static a_source_position *tidy_in_argument(a_source_position *pos, a_source_position *in_arg) {
+  if (pos == NULL ||
+      !(pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) return pos;
+  a_line_number from = 0, to = 0;
+  *in_arg = *pos;
+  in_arg->seq = pos->orig_seq;
+  in_arg->column = pos->orig_column;
+  if (tidy_in_primary(pos, &from) && tidy_in_primary(in_arg, &to) &&
+      in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg->column)) {
+    return in_arg;
+  }
+  return pos;
+}
+
 static void tidy_report(a_source_position *pos, const char *check, const char *msg,
                         const char *entity = NULL) {
   if (g_in_instance > 0 && !tidy_reports_in_instance(check)) return;
   a_line_number line = 0;
-  /* What was written in a macro's argument is reported there, as clang does;
-     the macro's own text stays at the invocation.  clang-tidy does not report
-     implicit-bool-conversion in a macro at all; left at the macro's name,
-     tier2_checks.cc drops it. */
+  /* clang-tidy does not report implicit-bool-conversion in a macro at all;
+     left at the macro's name, tier2_checks.cc drops it. */
   a_source_position in_arg;
-  if (pos != NULL && strcmp(check, "readability-implicit-bool-conversion") != 0 &&
-      (pos->orig_seq > pos->seq || (pos->orig_seq == pos->seq && pos->orig_column > pos->column))) {
-    a_line_number from = 0, to = 0;
-    in_arg = *pos;
-    in_arg.seq = pos->orig_seq;
-    in_arg.column = pos->orig_column;
-    if (tidy_in_primary(pos, &from) && tidy_in_primary(&in_arg, &to) &&
-        in_macro_arguments((uint32_t)from, (uint32_t)pos->column, (uint32_t)to, (uint32_t)in_arg.column)) {
-      pos = &in_arg;
-    }
-  }
+  if (strcmp(check, "readability-implicit-bool-conversion") != 0) pos = tidy_in_argument(pos, &in_arg);
   if (tidy_in_primary(pos, &line)) {
     /* An operand can be reached twice; say it once. */
     const uint32_t col = g_columns.byte_col((uint32_t)line, (uint32_t)pos->column);
@@ -1400,6 +1404,13 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       if (cls->kind == tk_union) through_union = TRUE;
       cls = skip_typerefs(parent_class_of(cls));
     }
+    /* Nor through a typedef's name, which clang's matcher stops at. The object
+       of an anonymous union's member has none. */
+    const a_boolean direct = cls == skip_typerefs(parent_class_of(ops->next->variant.field.ptr));
+    for (a_type_ptr t = ops->type; direct && through_union && t != NULL && t->kind == tk_typeref;
+         t = t->variant.typeref.type) {
+      if (t->source_corresp.name != NULL) through_union = FALSE;
+    }
     if (through_union) {
       tidy_report(&ops->next->expr_range.start, "cppcoreguidelines-pro-type-union-access",
                   "do not access members of unions; consider using (boost::)variant instead");
@@ -1425,13 +1436,39 @@ static void tidy_check_wave6_operation(an_expr_node_ptr expr) {
       an_expr_node_ptr decayed = base->variant.operation.operands;
       a_type_ptr at = decayed != NULL && decayed->type != NULL ? skip_typerefs(decayed->type) : NULL;
       const a_boolean vla = at != NULL && at->kind == tk_array && at->variant.array.is_vla;
-      if (index != NULL && index->kind != enk_constant && !vla) {
+      /* A reference to an array is not an array to the check. */
+      const a_boolean through_reference =
+          decayed != NULL && decayed->kind == enk_operation && decayed->variant.operation.kind == eok_ref_indirect;
+      /* The check passes over implicit code, which a lambda's body is in. */
+      const a_boolean in_lambda = g_curr_routine != NULL && g_curr_routine->source_corresp.is_class_member &&
+                                  tidy_is_lambda_class((a_type_ptr)parent_class_of(g_curr_routine));
+      if (index != NULL && index->kind != enk_constant && !vla && !in_lambda && !through_reference) {
         tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-constant-array-index",
                     "do not use array subscript when the index is not an integer constant expression");
       }
     } else {
       tidy_report(&expr->expr_range.start, "cppcoreguidelines-pro-bounds-pointer-arithmetic", arith);
     }
+  }
+
+  /* `obj.static_member`, data or function.  In a template the member may be
+     anything yet. */
+  if ((op == eok_dot_static || op == eok_points_to_static) && ops != NULL && ops->next != NULL &&
+      (ops->next->kind == enk_variable ||
+       (ops->next->kind == enk_routine && ops->next->variant.routine.ptr != NULL)) &&
+      ops->type != NULL && skip_typerefs(ops->type)->kind != tk_template_param) {
+    /* At the object; a call's expression starts at the member name. */
+    /* The indirection through a reference has no position of its own, and
+       `this->m` written `m` has it on the member. */
+    an_expr_node_ptr object = ops;
+    while (object->expr_range.start.seq == 0 && object->kind == enk_operation &&
+           object->variant.operation.operands != NULL) {
+      an_expr_node_ptr inner = object->variant.operation.operands;
+      object = inner->next != NULL && inner->next->expr_range.start.seq != 0 ? inner->next : inner;
+    }
+    tidy_report(object->expr_range.start.seq != 0 ? &object->expr_range.start : &expr->expr_range.start,
+                "readability-static-accessed-through-instance",
+                "static member accessed through instance");
   }
 
   if (op == eok_derived_class_cast) {
@@ -1785,11 +1822,10 @@ static void tidy_check_unused_raii(a_statement_ptr s) {
   if (s->next == NULL || s->compiler_generated || (s->next->kind == stmk_return && s->next->compiler_generated)) return;
   an_expr_node_ptr e = s->expr;
   if (e != NULL && e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;
-  if (e != NULL && e->kind == enk_operation && e->variant.operation.operands != NULL &&
-      e->variant.operation.kind == eok_cast) {
-    e = e->variant.operation.operands;
-  }
   if (e == NULL || e->kind != enk_temp_init || e->variant.init.dynamic_init == NULL) return;
+  /* Only a construction written here: not a call's result, nor a cast. */
+  const a_dynamic_init_kind made = e->variant.init.dynamic_init->kind;
+  if (made != dik_constructor && made != dik_zero) return;
   a_type_ptr t = e->type ? skip_typerefs(e->type) : NULL;
   if (t == NULL || (t->kind != tk_class && t->kind != tk_struct)) return;
   a_class_type_supplement_ptr supp = class_type_supp(t);
@@ -2421,14 +2457,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
     /* Call-site checks: bugprone-unused-return-value, performance-move-const-arg, slicing, static-through-instance, string-integer-assignment */
     if ((op == eok_call || op == eok_dot_member_call || op == eok_points_to_member_call) &&
         ops != NULL) {
-      if (in_prim && ops->kind == enk_operation &&
-          (ops->variant.operation.kind == eok_dot_static ||
-           ops->variant.operation.kind == eok_points_to_static)) {
-        push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
-                      "readability-static-accessed-through-instance",
-                      (uint32_t)eline, ecol,
-                      "static member accessed through instance", NULL);
-      }
       an_expr_node_ptr fn_expr = ops;
       while (fn_expr && fn_expr->kind == enk_operation &&
              (fn_expr->variant.operation.kind == eok_parens ||
@@ -2452,15 +2480,6 @@ static void tidy_check_expr(an_expr_node_ptr expr, a_boolean is_discarded_top) {
       if (c_in_prim && callee != NULL) {
         eline = cline;
         ecol = ccol;
-        /* readability-static-accessed-through-instance: obj.static_fn() */
-        if (ops->kind == enk_operation &&
-            (ops->variant.operation.kind == eok_dot_static ||
-             ops->variant.operation.kind == eok_points_to_static)) {
-          push_sem_diag(EDG_SEM_STATIC_THROUGH_INSTANCE,
-                        "readability-static-accessed-through-instance",
-                        (uint32_t)eline, ecol,
-                        "static member accessed through instance; use class name instead", NULL);
-        }
         const char *cname = tidy_name(&callee->source_corresp);
         /* performance-move-const-arg: std::move(const_or_trivial) */
         if (cname && strcmp(cname, "move") == 0 && ops->next != NULL) {
@@ -3097,7 +3116,7 @@ static void tidy_check_local_var_list(const std::vector<a_variable_ptr> &locals)
     }
 
     /* cppcoreguidelines-init-variables: uninitialized scalar/pointer local */
-    if (lv->init_kind == initk_none &&
+    if (lv->init_kind == initk_none && lv->source_corresp.decl_position.macro_context == 0 &&
         (lvt->kind == tk_integer || lvt->kind == tk_float ||
          (lvt->kind == tk_pointer && !lvt->variant.pointer.is_reference))) {
       char msg[512];
@@ -4575,7 +4594,10 @@ static void tidy_check_scope(a_scope_ptr scope) {
     for (a_variable_ptr gv = scope->variables; gv != NULL; gv = gv->next) {
       if (gv->compiler_generated || gv->storage_class == sc_extern) continue;
       if (gv->type == NULL) continue;
-      a_type_qualifier_set gq = f_get_type_qualifiers(gv->type, /*top_level=*/TRUE);
+      /* An array is as const as its elements. */
+      a_type_ptr gt = gv->type;
+      while (skip_typerefs(gt)->kind == tk_array) gt = skip_typerefs(gt)->variant.array.element_type;
+      a_type_qualifier_set gq = f_get_type_qualifiers(gt, /*top_level=*/TRUE);
       if ((gq & TQ_CONST) != 0) continue;
       a_line_number gline = 0;
       if (!tidy_in_primary(&gv->source_corresp.decl_position, &gline)) continue;
