@@ -43,7 +43,9 @@ How the model of CUDA maps:
 - An exception thrown by the host code of a `.cu` file does not pass through frames of the system's compiler (below).
 - Not supported: cooperative launches, `printf` in a kernel, function pointers, and inline PTX beyond what the Vulkan target takes.
 - An event's time is taken by waiting for the GPU when the event is recorded.
-- One launch per command buffer is simple and not fast; nothing has been measured.
+- One launch per command buffer; the host's part of a launch is about 12 microseconds with 66 buffers declared.
+- `cudaDevAttrMultiProcessorCount` is 32 and the occupancy of a kernel is 1024 threads' worth of blocks: Metal says
+  neither ("InstantGS end to end").
 
 ## Memory of another API
 
@@ -60,6 +62,8 @@ the one before), and runs them.
 
 `NFCXX_METAL_DUMP=DIR` writes each kernel's Metal source as `DIR/<kernel>.metal` when it is compiled, and
 `NFCXX_METAL_SYNC=1` waits for each launch, which tells a fault of timing from one within a kernel.
+`NFCXX_METAL_PROFILE=1` writes, at the end or at `nfcxxMetalProfile()` (`lib/metal/nfcxx_metal.h`), each kernel's launches
+and the GPU's time in them, and the host's time in launches and waits.
 
 ## A program of two compilers
 
@@ -105,9 +109,14 @@ M4 (10 GPU cores, 16 GB), the same 999 steps as `docs/notes/gpu.md`:
 
 | scene | Gaussians | training | PSNR | SSIM |
 |---|---|---|---|---|
-| synthetic | about 10,700 | 7 to 9 s | 34.6 | 0.969 |
-| playroom (`--compact_box_mult 0.25 --lambda_dssim 0.65`) | about 680,000 | 66 s | 30.9 | 0.913 |
+| synthetic | about 10,700 | 1.7 s | 34.7 | 0.969 |
+| playroom (`--compact_box_mult 0.25 --lambda_dssim 0.65`) | about 680,000 | 11.7 s | 30.8 | 0.913 |
 
-nvcc's playroom is 677,705 Gaussians at 30.93 dB and 0.913, in 1.6 s on its GPU: the result is the same and this is 40
-times slower, on another machine. Nothing has been tuned: each launch is a command buffer, every buffer is declared to each
-launch, the operations PyTorch runs go through the CPU, and a readback waits for all launches. The viewer is not built.
+nvcc's playroom is 677,705 Gaussians at 30.93 dB and 0.913, in 1.6 s on its GPU, and nfcxx's CUDA target 30.83 dB in 2.0 s:
+the result is the same and this is 6 to 7 times slower, on another machine. The test views render at 270 frames a second.
+
+Of the 11.7 s, the GPU has 11.1 (`NFCXX_METAL_PROFILE=1`): the backward render 4.7, the forward 1.3, the projection with
+the optimizer's step 1.6, the sort 1.7; the host's part of a launch is 12 microseconds. The backward render launches as many
+blocks as the device holds at once, which it asks the runtime: with one "multiprocessor" it had 32 blocks and the same
+training took 66 s. `cudaDevAttrMultiProcessorCount` is 32 now (`NFCXX_METAL_SMS` is another); 8 gave 15.7 s, and 64, 256
+and 1024 the same as 32. The viewer is not built.

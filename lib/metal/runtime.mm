@@ -37,6 +37,7 @@ struct nfcxx_vk_kernel {
 };
 struct nfcxx_vk_stream { int unused; };
 struct nfcxx_vk_event { bool recorded = false; std::chrono::steady_clock::time_point time; };
+void profile_wait(double);
 
 namespace {
 
@@ -63,6 +64,7 @@ struct Ctx {
   bool lost = false;
 
   bool sync() {
+    const double t0 = pending.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     for (id<MTLCommandBuffer> cb : pending) {
       [cb waitUntilCompleted];
       if (cb.status == MTLCommandBufferStatusError) {
@@ -70,6 +72,7 @@ struct Ctx {
         lost = true;
       }
     }
+    if (t0 != 0) ::profile_wait(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0);
     pending.clear();
     return !lost;
   }
@@ -94,6 +97,37 @@ struct Ctx {
 
 bool g_ended = false;
 // At the program's end: what was launched is waited for, and a later call (of a destructor) is refused.
+// NFCXX_METAL_PROFILE=1: at the end, each kernel's launches and the GPU's time in them, and the host's time in launches and waits
+struct Profile {
+  std::mutex lock;
+  std::map<std::string, std::pair<long, double>> kernels;   // launches, GPU seconds
+  double launch = 0, wait = 0, declare = 0;
+  long waits = 0, buffers = 0, launches = 0;
+};
+Profile *profile() {
+  static Profile *p = std::getenv("NFCXX_METAL_PROFILE") ? new Profile : nullptr;
+  return p;
+}
+}
+void profile_wait(double);
+namespace {
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+}
+void profile_wait(double t) { if (Profile *p = profile()) { std::lock_guard<std::mutex> g(p->lock); p->wait += t; p->waits++; } }
+namespace {
+void profile_print() {
+  Profile *p = profile();
+  if (!p) return;
+  std::lock_guard<std::mutex> g(p->lock);
+  std::vector<std::pair<double, std::string>> rows;
+  double gpu = 0;
+  for (auto &k : p->kernels) rows.push_back({k.second.second, k.first}), gpu += k.second.second;
+  std::sort(rows.rbegin(), rows.rend());
+  std::fprintf(stderr, "nfcxx metal: %ld launches, GPU %.3f s; host: %.3f s in launches (%.3f s declaring %.0f buffers a launch), %.3f s in %ld waits\n",
+               p->launches, gpu, p->launch, p->declare, p->launches ? double(p->buffers) / p->launches : 0.0, p->wait, p->waits);
+  for (size_t i = 0; i < rows.size() && i < 25; i++)
+    std::fprintf(stderr, "  %8.3f s %7ld  %s\n", rows[i].first, p->kernels[rows[i].second].first, rows[i].second.substr(0, 100).c_str());
+}
 void at_exit();
 Ctx *context() {
   static Ctx *c = [] {
@@ -104,10 +138,21 @@ Ctx *context() {
   }();
   return c->device && !g_ended ? c : nullptr;
 }
+}
+// lib/metal/nfcxx_metal.h
+extern "C" void nfcxxMetalProfile() {
+  {
+    Lock guard(g_lock);
+    if (Ctx *c = context()) c->sync();
+  }
+  profile_print();
+}
+namespace {
 void at_exit() {
   Lock guard(g_lock);
   if (Ctx *c = context()) c->sync();
   g_ended = true;
+  profile_print();
 }
 #define CTX(c)              \
   Lock guard(g_lock);       \
@@ -179,6 +224,8 @@ cudaError_t launch(Ctx &c, const Launch &l) {
                  shared, static_cast<unsigned long>(c.device.maxThreadgroupMemoryLength));
     return cudaErrorInvalidValue;
   }
+  Profile *const prof = profile();
+  const double t_launch = prof ? now() : 0;
   @autoreleasepool {
     id<MTLComputePipelineState> p = pipeline(c, k, l.block);
     if (!p) return cudaErrorInvalidKernelImage;
@@ -214,17 +261,37 @@ cudaError_t launch(Ctx &c, const Launch &l) {
     [e setBytes:pc.data() length:pc.size() atIndex:0];
     [e setThreadgroupMemoryLength:shared atIndex:0];
     // the kernel reaches memory by addresses, so each buffer is declared as used
+    const double t_declare = prof ? now() : 0;
     std::vector<id<MTLResource>> all;
     for (auto &b : c.buffers) all.push_back(b.second.buffer);
     if (args) all.push_back(args);
     if (!all.empty()) [e useResources:all.data() count:all.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    if (prof) {
+      std::lock_guard<std::mutex> g(prof->lock);
+      prof->declare += now() - t_declare;
+      prof->buffers += all.size();
+      prof->launches++;
+    }
     [e dispatchThreadgroups:MTLSizeMake(l.grid.x, l.grid.y, l.grid.z) threadsPerThreadgroup:MTLSizeMake(l.block.x, l.block.y, l.block.z)];
     [e endEncoding];
+    if (prof) {
+      const std::string name = k.name;
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        std::lock_guard<std::mutex> g(prof->lock);
+        auto &row = prof->kernels[name];
+        row.first++;
+        row.second += done.GPUEndTime - done.GPUStartTime;
+      }];
+    }
     [cb commit];
     c.pending.push_back(cb);
     // NFCXX_METAL_SYNC=1: each launch is waited for, to tell a fault of the order of launches from one within a kernel
     static const bool wait = std::getenv("NFCXX_METAL_SYNC") != nullptr;
     if (wait) [cb waitUntilCompleted];
+  }
+  if (prof) {
+    std::lock_guard<std::mutex> g(prof->lock);
+    prof->launch += now() - t_launch;
   }
   if (c.pending.size() > 256 && !c.sync()) return cudaErrorLaunchFailure;
   return cudaSuccess;
@@ -280,7 +347,14 @@ cudaError_t cudaGetDevice(int *d) { *d = 0; return cudaSuccess; }
 cudaError_t cudaSetDevice(int d) { return d == 0 ? cudaSuccess : fail(cudaErrorInvalidDevice); }
 cudaError_t cudaDeviceSynchronize(void) { CTX(c); return c->sync() ? cudaSuccess : fail(cudaErrorLaunchFailure); }
 cudaError_t cudaDeviceGetAttribute(int *v, cudaDeviceAttr a, int) {
-  *v = a == cudaDevAttrMaxThreadsPerBlock ? 1024 : 1;
+  // Metal does not say how many threadgroups run at once. A program that launches as many blocks as fit the device (the
+  // multiprocessors times the occupancy) and has them claim work stopped gaining at 32 on an M4; NFCXX_METAL_SMS is another.
+  static const int sms = [] {
+    const char *e = std::getenv("NFCXX_METAL_SMS");
+    const int n = e ? std::atoi(e) : 0;
+    return n > 0 ? n : 32;
+  }();
+  *v = a == cudaDevAttrMaxThreadsPerBlock ? 1024 : a == cudaDevAttrMultiProcessorCount ? sms : 1;
   return cudaSuccess;
 }
 cudaError_t cudaDeviceGetStreamPriorityRange(int *lo, int *hi) { *lo = *hi = 0; return cudaSuccess; }

@@ -6,3 +6,7 @@
 // buffer is held until cudaFree of the address. The other API's work on it must be done before a launch
 // (torch.mps.synchronize()), and the launch's before the other API reads it (cudaDeviceSynchronize()).
 extern "C" void *nfcxxMetalImportBuffer(void *mtl_buffer);
+
+// With NFCXX_METAL_PROFILE=1 in the environment: waits for the launches and writes each kernel's launches and GPU time, and the
+// host's time in launches and waits, to stderr (also done at exit).
+extern "C" void nfcxxMetalProfile(void);
