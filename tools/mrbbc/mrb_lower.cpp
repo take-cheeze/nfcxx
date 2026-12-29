@@ -57,6 +57,7 @@
 #include <tuple>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -7872,10 +7873,19 @@ static std::string pack_method_calls(const std::string &text) {
   };
   long reg = 95000;
   std::string out;
-  out.reserve(text.size());
-  std::istringstream in(text);
-  std::string line;
-  while (std::getline(in, line)) {
+  out.reserve(text.size() + text.size() / 16);
+  // Only the lines with such a call are read: the text between two of them is written as one piece.
+  const std::string_view tv(text);
+  const std::boyer_moore_horspool_searcher<const char *> find_head(head.data(), head.data() + head.size());
+  std::size_t done = 0;  // the text before it is written
+  for (std::size_t at = 0; at < tv.size();) {
+    const char *const hit = std::search(tv.data() + at, tv.data() + tv.size(), find_head);
+    if (hit == tv.data() + tv.size()) break;
+    const std::size_t h = static_cast<std::size_t>(hit - tv.data());
+    const std::size_t bol = tv.rfind('\n', h) + 1, eol = line_end(tv, h);  // (npos + 1 is 0)
+    out.append(tv.substr(done, bol - done));
+    done = at = eol < tv.size() ? eol + 1 : eol;
+    std::string line(tv.substr(bol, eol - bol));
     std::string pre;
     for (std::size_t at = line.find(head); at != std::string::npos; at = line.find(head, at + 1)) {
       const std::size_t name_at = at + head.size() - 5, name_end = line.find('"', name_at);
@@ -7917,11 +7927,12 @@ static std::string pack_method_calls(const std::string &text) {
     out += line;
     out += '\n';
   }
+  append_rest(out, tv, done);
   return out;
 }
 
 // Whether an IR line is `  (let NAME TYPE VALUE`, VALUE its end.
-static bool lets_value(const std::string &l, const std::string &value) {
+static bool lets_value(std::string_view l, const std::string &value) {
   return l.compare(0, 7, "  (let ") == 0 && l.size() > value.size() && l.compare(l.size() - value.size(), value.size(), value) == 0;
 }
 
@@ -7931,25 +7942,40 @@ static bool lets_value(const std::string &l, const std::string &value) {
 static std::string fold_direct_unwind(const std::string &text) {
   static const std::string call = "(eval (call void &\"mrb_m", check = "(call bool &\"mrbbc_unwinding\"))";
   long reg = 96000;
-  std::vector<std::string> lines;
-  {
-    std::istringstream in(text);
-    std::string l;
-    while (std::getline(in, l)) lines.push_back(l);
-  }
   std::string out;
-  out.reserve(text.size());
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    const std::string l = std::move(lines[i]);  // (no reference into lines: a fold writes the next one)
-    const std::size_t at = l.find(call);
-    const bool next_checks = i + 1 < lines.size() && lets_value(lines[i + 1], check);
-    if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
-      out += l;
-      out += '\n';
+  out.reserve(text.size() + text.size() / 16);
+  // Only the lines with such a call are read (and the line a fold wrote, which stands for the text's line after the call's):
+  // the text between two of them is written as one piece.
+  const std::string_view tv(text);
+  const std::boyer_moore_horspool_searcher<const char *> find_call(call.data(), call.data() + call.size());
+  std::size_t done = 0;  // the text before it is written
+  std::string folded;    // the line a fold wrote in place of the text's line at `at`
+  bool has_folded = false;
+  for (std::size_t at = 0; at < tv.size();) {
+    std::size_t bol = at;
+    if (!has_folded) {
+      const char *const hit = std::search(tv.data() + at, tv.data() + tv.size(), find_call);
+      if (hit == tv.data() + tv.size()) break;
+      bol = tv.rfind('\n', static_cast<std::size_t>(hit - tv.data())) + 1;  // (npos + 1 is 0)
+    }
+    const std::size_t eol = line_end(tv, bol), next = eol < tv.size() ? eol + 1 : eol;
+    const bool own = has_folded;  // l is not the text's line, which is passed over
+    const std::string l = own ? std::move(folded) : std::string(tv.substr(bol, eol - bol));
+    has_folded = false;
+    at = next;
+    if (own) done = next;
+    const std::size_t at_call = l.find(call);
+    const std::string_view after = next < tv.size() ? tv.substr(next, line_end(tv, next) - next) : std::string_view();
+    const bool next_checks = next < tv.size() && lets_value(after, check);
+    if (at_call == std::string::npos || !next_checks || l.find(call, at_call + 1) != std::string::npos) {
+      if (own) {
+        out += l;
+        out += '\n';
+      }
       continue;
     }
     // the name: mrb_m<digits>, _y or _t<digits> (not a region's _r)
-    const std::size_t name_at = at + call.size(), name_end = l.find('"', name_at);
+    const std::size_t name_at = at_call + call.size(), name_end = l.find('"', name_at);
     std::size_t d = name_at;
     while (d < name_end && std::isdigit(static_cast<unsigned char>(l[d]))) ++d;
     const std::string sfx = l.substr(d, name_end - d);
@@ -7957,34 +7983,43 @@ static std::string fold_direct_unwind(const std::string &text) {
                                                          sfx.find_first_not_of("0123456789", 2) == std::string::npos);
     // the eval's end: its parentheses balanced from at
     int depth = 0;
-    std::size_t end = at;
+    std::size_t end = at_call;
     for (; end < l.size(); ++end) {
       if (l[end] == '(') ++depth;
       else if (l[end] == ')' && --depth == 0) break;
     }
-    const bool alone = at == 2 && end + 1 == l.size();
+    const bool alone = at_call == 2 && end + 1 == l.size();
     const bool in_then = l.compare(0, 6, "  (if ") == 0 && l.find(" (then ") != std::string::npos &&
                          l.compare(end + 1, std::string::npos, "))") == 0 && l.find("(else") == std::string::npos;
     if (d == name_at || !tail_ok || end >= l.size() || (!alone && !in_then)) {
-      out += l;
-      out += '\n';
+      if (own) {
+        out += l;
+        out += '\n';
+      }
       continue;
     }
-    const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
+    if (!own) {  // (the text up to this line, which the fold writes anew)
+      out.append(tv.substr(done, bol - done));
+      done = next;
+    }
+    const std::string inner = l.substr(at_call + 6, end - at_call - 6);  // (call void &"mrb_m..." ...)
     const std::string called = "(call int " + inner.substr(11);
-    const std::size_t p_end = lines[i + 1].find(" bool ");
-    const std::string p = lines[i + 1].substr(7, p_end - 7);
+    const std::string checked(after);
+    const std::size_t p_end = checked.find(" bool ");
+    const std::string p = checked.substr(7, p_end - 7);
     const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
-      lines[i + 1] = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+      folded = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
     } else {
       const std::string r = "%" + std::to_string(reg_after(reg, 100000, 4000000));
       out += "  (let " + r + " int (const int 0))\n";
-      out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
-      lines[i + 1] = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+      out += l.substr(0, at_call) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
+      folded = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
     }
+    has_folded = true;
   }
+  append_rest(out, tv, done);
   return out;
 }
 

@@ -516,39 +516,94 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   return (name == "start_with?" || name == "end_with?");
 }
 
+// The passes below read a body's IR again, a line at a time. They take the lines as views of the text (no stream, no string
+// per line) and write the lines they leave alone a run at a time. The text they return is the one a getline loop that
+// writes each line and a newline returns: a last line with no newline gets one.
+namespace {
+// the end of the line that starts at `at`: its newline, or the text's end
+std::size_t line_end(std::string_view text, std::size_t at) {
+  const std::size_t e = text.find('\n', at);
+  return e == std::string_view::npos ? text.size() : e;
+}
+// the first line at or after the line start `at` that begins with head, npos when there is none; nl_head is "\n" + head
+std::size_t line_starting(std::string_view text, std::size_t at, std::string_view nl_head) {
+  if (text.compare(at, nl_head.size() - 1, nl_head.substr(1)) == 0) return at;
+  const std::size_t hit = text.find(nl_head, at);
+  return hit == std::string_view::npos ? hit : hit + 1;
+}
+// the rest of the text from `done`, as the lines of a getline loop
+void append_rest(std::string &out, std::string_view text, std::size_t done) {
+  if (done >= text.size()) return;
+  out.append(text.substr(done));
+  if (out.back() != '\n') out += '\n';
+}
+// Lines of a text written as they are: adjacent ones are appended as one run.
+struct LineRun {
+  std::string_view text;
+  std::string &out;
+  std::size_t from = 0, to = 0;  // the run not written yet
+  void flush() {
+    out.append(text.substr(from, to - from));
+    from = to;
+  }
+  // the line [bol, eol), eol its newline or the text's end
+  void keep(std::size_t bol, std::size_t eol) {
+    if (from == to) {
+      from = bol;
+    } else if (to != bol) {
+      flush();
+      from = bol;
+    }
+    if (eol < text.size()) {
+      to = eol + 1;
+    } else {
+      to = eol;
+      flush();
+      out += '\n';
+    }
+  }
+};
+}  // namespace
+
 // A copy of one value, `(copy N DST SRC)` on a line of its own, becomes loads and stores of its words: the emitter makes a
 // memmove call of a copy, and a value is one word (two for the 16-byte layout).
 std::string expand_copies(Ctx &c, const std::string &body) {
-  std::istringstream in(body);
-  std::ostringstream out;
-  std::string line;
-  const std::string head = "  (copy " + vsize() + " ";
+  const std::string head = "  (copy " + vsize() + " ", nl_head = "\n" + head;
   const int words = word_layout() ? 1 : 2;
   const std::string ty = word_layout() ? wty() : i64ty();
-  while (std::getline(in, line)) {
-    std::size_t sp = line.find(' ', head.size());
-    if (line.compare(0, head.size(), head) != 0 || line.empty() || line.back() != ')' || sp == std::string::npos ||
-        line.find(' ', sp + 1) != std::string::npos) {
-      out << line << "\n";
-      continue;
-    }
-    const std::string dst = line.substr(head.size(), sp - head.size());
-    const std::string src = line.substr(sp + 1, line.size() - sp - 2);
+  const std::string_view text(body);
+  std::string out;
+  out.reserve(body.size() + body.size() / 8);
+  std::size_t done = 0;  // the text before it is written
+  for (std::size_t at = 0; at < text.size();) {
+    const std::size_t bol = line_starting(text, at, nl_head);
+    if (bol == std::string_view::npos) break;
+    const std::size_t eol = line_end(text, bol);
+    const std::string_view line = text.substr(bol, eol - bol);
+    at = eol < text.size() ? eol + 1 : eol;
+    const std::size_t sp = line.find(' ', head.size());
+    if (line.back() != ')' || sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) continue;
+    out.append(text.substr(done, bol - done));
+    done = at;
+    const std::string_view dst = line.substr(head.size(), sp - head.size());
+    const std::string_view src = line.substr(sp + 1, line.size() - sp - 2);
     std::vector<std::string> vals;
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh(), v = c.fresh();
-      out << "  (let " << p << " (ptr " << ty << ") (offset " << src << " " << 8 * k << "))\n";
-      out << "  (let " << v << " " << ty << " (load " << ty << " " << p << "))\n";
+      out.append("  (let ").append(p).append(" (ptr ").append(ty).append(") (offset ").append(src).append(" ").append(std::to_string(8 * k)).append("))\n");
+      out.append("  (let ").append(v).append(" ").append(ty).append(" (load ").append(ty).append(" ").append(p).append("))\n");
       vals.push_back(v);
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
-      if (g_rc_counts && g_value_bytes != 16) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
-      out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
-      out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
+      const std::string &v = vals[static_cast<std::size_t>(k)];
+      if (g_rc_counts && g_value_bytes != 16) out.append("  (eval (call void &\"mrbbc_rc_inc_word\" ").append(v).append("))\n");
+      out.append("  (let ").append(p).append(" (ptr ").append(ty).append(") (offset ").append(dst).append(" ").append(std::to_string(8 * k)).append("))\n");
+      out.append("  (store ").append(ty).append(" ").append(p).append(" ").append(v).append(")\n");
     }
   }
-  return out.str();
+  append_rest(out, text, done);
+  return out;
 }
 
 // Register overwrites under --rc-counts: the frame's registers hold counted values (mrbbc_rc_leave releases what they hold
@@ -759,39 +814,54 @@ std::string frame_unlink_ir(Ctx &c) {
 std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
   const std::string load = "  (eval (call void &\"mrbbc_sym_i\" ", idx = "  (eval (call void &\"mrbbc_getidx_at\" ",
                     eq = "  (eval (call void &\"mrbbc_binop_at\" (const int " + num(kOpEq) + ") ", label = "  (label ", flag = " bool (const bool 0))";
-  std::istringstream in(body);
-  std::ostringstream out;
-  std::string line, held;  // held: a load not written yet
-  while (std::getline(in, line)) {
-    if (line.find_first_not_of(' ') == std::string::npos) continue;  // (between two instructions)
+  const std::string_view text(body);
+  auto starts = [](std::string_view l, const std::string &what) { return l.compare(0, what.size(), what) == 0; };
+  std::string out;
+  out.reserve(body.size());
+  LineRun run{text, out};
+  bool held = false;  // a load not written yet: the line [held_bol, held_eol)
+  std::size_t held_bol = 0, held_eol = 0, next = 0;
+  for (std::size_t bol = 0; bol < text.size(); bol = next) {
+    const std::size_t eol = line_end(text, bol);
+    next = eol < text.size() ? eol + 1 : eol;
+    const std::string_view line = text.substr(bol, eol - bol);
+    if (line.find_first_not_of(' ') == std::string_view::npos) continue;  // (between two instructions)
     // the label of an instruction that no jump lands on is no way past the load
-    if (!held.empty() && line.compare(0, label.size(), label) == 0 &&
-        body.find("(goto " + line.substr(label.size(), line.size() - label.size() - 1) + ")") == std::string::npos)
+    if (held && starts(line, label) &&
+        body.find("(goto " + std::string(line.substr(label.size(), line.size() - label.size() - 1)) + ")") == std::string::npos)
       continue;
     // a comparison's flag (Fused) starts before the load as well as after it
-    if (!held.empty() && line.compare(0, 7, "  (let ") == 0 && line.size() > flag.size() &&
+    if (held && line.compare(0, 7, "  (let ") == 0 && line.size() > flag.size() &&
         line.compare(line.size() - flag.size(), flag.size(), flag) == 0) {
-      out << line << "\n";
+      run.keep(bol, eol);
       continue;
     }
-    const std::string *call = line.compare(0, idx.size(), idx) == 0 ? &idx : line.compare(0, eq.size(), eq) == 0 ? &eq : nullptr;
-    if (!held.empty() && call != nullptr) {
-      const std::string a = line.substr(call->size(), line.size() - call->size() - 2);  // (the line ends "))")
-      const std::size_t sp = held.find(' ', load.size());
+    const std::string *call = starts(line, idx) ? &idx : starts(line, eq) ? &eq : nullptr;
+    if (held && call != nullptr) {
+      const std::string a(line.substr(call->size(), line.size() - call->size() - 2));  // (the line ends "))")
+      const std::string held_line(text.substr(held_bol, held_eol - held_bol));
+      const std::size_t sp = held_line.find(' ', load.size());
       const int ra = c.reg_index(a);
-      if (ra >= 0 && c.reg_index(held.substr(load.size(), sp - load.size())) == ra + 1) {
-        out << "  (eval (call void &\"" << (call == &idx ? "mrbbc_getidx_sym_i" : "mrbbc_eq_sym_i") << "\" " << a << held.substr(sp) << "\n";
-        held.clear();
+      if (ra >= 0 && c.reg_index(held_line.substr(load.size(), sp - load.size())) == ra + 1) {
+        run.flush();
+        out.append("  (eval (call void &\"").append(call == &idx ? "mrbbc_getidx_sym_i" : "mrbbc_eq_sym_i").append("\" ").append(a).append(held_line.substr(sp)).append("\n");
+        held = false;
         continue;
       }
     }
-    if (!held.empty()) out << held << "\n";
-    held.clear();
-    if (line.compare(0, load.size(), load) == 0) held = line;
-    else out << line << "\n";
+    if (held) run.keep(held_bol, held_eol);
+    held = false;
+    if (starts(line, load)) {
+      held = true;
+      held_bol = bol;
+      held_eol = eol;
+    } else {
+      run.keep(bol, eol);
+    }
   }
-  if (!held.empty()) out << held << "\n";
-  return out.str();
+  if (held) run.keep(held_bol, held_eol);
+  run.flush();
+  return out;
 }
 
 // LINE_ONCE: a function's body without the stores of its line register (lower_code's store of a call's line) that write the
@@ -1056,11 +1126,27 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
   std::string code = g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body;
   if (g_source_positions && word_layout() && !g_rc_counts) code = drop_same_lines(code, c.reg(c.nregs - 1));
-  std::istringstream in(code);
-  std::string line;
-  const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
-  while (std::getline(in, line)) {
-    if (block_bind && line == std::string("  ") + kBlockBindMark) {
+  const std::string ret = "(return)", leave = "(goto \"gc_leave\")", bind_mark = std::string("  ") + kBlockBindMark;
+  // Only a line that names a slot (or the frame), returns, or is the block's bind mark changes: the others between two of
+  // those are written as one piece.
+  const std::string_view text(code);
+  std::size_t kept = 0, next = 0;  // kept: the text from there to the line read is not written yet
+  for (std::size_t bol = 0; bol < text.size(); bol = next) {
+    const std::size_t eol = line_end(text, bol);
+    next = eol < text.size() ? eol + 1 : eol;
+    const std::string_view as_is = text.substr(bol, eol - bol);
+    if (as_is.find("$\"") == std::string_view::npos && as_is.find(ret) == std::string_view::npos && !(block_bind && as_is == bind_mark)) {
+      if (eol == text.size()) {  // (the last line, with no newline)
+        out.write(text.data() + kept, static_cast<std::streamsize>(eol - kept));
+        out << "\n";
+        kept = eol;
+      }
+      continue;
+    }
+    out.write(text.data() + kept, static_cast<std::streamsize>(bol - kept));
+    kept = next;
+    std::string line(as_is);
+    if (block_bind && line == bind_mark) {
       if (c.frame_in_gcf) continue;  // (bound at the entry)
       out << "  (copy " << vsize() << " " << c.reg(0) << " %1)\n  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << c.reg(1)
           << " %1 %2 (const long 0) (const long " << c.enter_shape << ")))\n";
@@ -1087,6 +1173,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     }
     out << line << "\n";
   }
+  out.write(text.data() + kept, static_cast<std::streamsize>(text.size() - kept));
   out << "  (label \"gc_leave\")\n";
   if (region_data.empty()) {
     std::string leave_fargs = spec_farg_leave(c);  // (Float arguments passed unboxed)
