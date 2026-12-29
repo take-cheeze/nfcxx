@@ -1,0 +1,1 @@
+- nfld: `--build-id` with no hash named (and `fast`, `tree`) is made from a CRC-32 and an Adler-32 of each slice of the output and no longer from a SHA-256 of all its bytes, which makes a debug link about 4% faster; the IDs of such links change. `--build-id=sha1`, `sha256` and `md5` are as before.

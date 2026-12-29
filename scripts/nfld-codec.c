@@ -3,8 +3,14 @@
  * each call gives nil when its library is not there, and nfld then compresses by itself. scripts/nfld-codec-ruby.rb does the
  * same calls under CRuby, so both linkers write the same bytes. */
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include "mrbrt.h"
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(__TINYC__)
+#include <cpuid.h>
+#include <immintrin.h>
+#define ZCK_VECTORS 1
+#endif
 
 /* zlib's z_stream (its ABI has been this since 1.0) */
 typedef struct {
@@ -124,5 +130,133 @@ int nfcx_modfn_nfld_zstd(MV *ret, MV *data, MV *from, MV *to, MV *level) {
   if (out && !zstd_is_error(size)) mrbbc_str_new(ret, (const char *)out, (long)size);
   else mrbbc_set_nil(ret);
   free(out);
+  return 1;
+}
+
+/* The build ID's checksums of data[from...to] (Linker#digest): zlib's CRC-32 and Adler-32 (RFC 1952, RFC 1950), which
+ * CRuby's Zlib gives nfld-codec-ruby.rb, as eight bytes. Not through the system's zlib, which may not be there: with
+ * carry-less multiplication and byte sums in vectors where the compiler and the processor have them, several times as fast
+ * as SHA-256 is with the processor's instructions, and both over a piece that stays in the cache. */
+static uint32_t zck_crc_table[8][256];
+static void zck_crc_init(void) {
+  uint32_t i, k;
+  if (zck_crc_table[0][1] != 0) return;
+  for (i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (k = 0; k < 8; k++) c = c & 1 ? 0xedb88320u ^ c >> 1 : c >> 1;
+    zck_crc_table[0][i] = c;
+  }
+  for (i = 0; i < 256; i++)
+    for (k = 1; k < 8; k++) zck_crc_table[k][i] = zck_crc_table[0][zck_crc_table[k - 1][i] & 0xff] ^ zck_crc_table[k - 1][i] >> 8;
+}
+/* (c is the register, the complement of the CRC) */
+static uint32_t zck_crc_bytes(uint32_t c, const unsigned char *p, size_t n) {
+  zck_crc_init();
+  for (; n >= 8; n -= 8, p += 8) {
+    const uint32_t a = c ^ ((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+    c = zck_crc_table[7][a & 0xff] ^ zck_crc_table[6][a >> 8 & 0xff] ^ zck_crc_table[5][a >> 16 & 0xff] ^ zck_crc_table[4][a >> 24] ^
+        zck_crc_table[3][p[4]] ^ zck_crc_table[2][p[5]] ^ zck_crc_table[1][p[6]] ^ zck_crc_table[0][p[7]];
+  }
+  for (; n > 0; n--, p++) c = zck_crc_table[0][(c ^ *p) & 0xff] ^ c >> 8;
+  return c;
+}
+static uint32_t zck_adler_bytes(uint32_t a, const unsigned char *p, size_t n) {
+  uint32_t s1 = a & 0xffff, s2 = a >> 16;
+  while (n > 0) {
+    size_t k = n < 5552 ? n : 5552; /* (the most bytes whose sums fit in 32 bits) */
+    n -= k;
+    for (; k > 0; k--, p++) {
+      s1 += *p;
+      s2 += s1;
+    }
+    s1 %= 65521;
+    s2 %= 65521;
+  }
+  return s2 << 16 | s1;
+}
+#ifdef ZCK_VECTORS
+static int zck_has_vectors(void) {
+  static int has = -1;
+  if (has < 0) {
+    unsigned a, b, c, d;
+    has = __get_cpuid(1, &a, &b, &c, &d) && (c >> 1 & 1) && (c >> 9 & 1) && (c >> 19 & 1); /* PCLMULQDQ, SSSE3, SSE4.1 */
+  }
+  return has;
+}
+/* n is a multiple of 16, 64 or more: four 128-bit parts are folded onto the next four, then onto one, and that one is 16
+ * bytes whose CRC, from a register of 0, is the whole's (Gopal and others, "Fast CRC Computation for Generic Polynomials
+ * Using PCLMULQDQ Instruction") */
+__attribute__((target("pclmul,sse4.1"))) static uint32_t zck_crc_fold(uint32_t c, const unsigned char *p, size_t n) {
+  const __m128i k12 = _mm_set_epi64x(0x01c6e41596LL, 0x0154442bd4LL), k34 = _mm_set_epi64x(0x00ccaa009eLL, 0x01751997d0LL);
+  __m128i x1 = _mm_loadu_si128((const __m128i *)(const void *)p), x2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+  __m128i x3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32)), x4 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+  unsigned char last[16];
+  x1 = _mm_xor_si128(x1, _mm_cvtsi32_si128((int)c));
+  for (p += 64, n -= 64; n >= 64; p += 64, n -= 64) {
+#define ZCK_FOLD(x, k, next) \
+  x = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11)), next)
+    ZCK_FOLD(x1, k12, _mm_loadu_si128((const __m128i *)(const void *)p));
+    ZCK_FOLD(x2, k12, _mm_loadu_si128((const __m128i *)(const void *)(p + 16)));
+    ZCK_FOLD(x3, k12, _mm_loadu_si128((const __m128i *)(const void *)(p + 32)));
+    ZCK_FOLD(x4, k12, _mm_loadu_si128((const __m128i *)(const void *)(p + 48)));
+  }
+  ZCK_FOLD(x1, k34, x2);
+  ZCK_FOLD(x1, k34, x3);
+  ZCK_FOLD(x1, k34, x4);
+  for (; n >= 16; p += 16, n -= 16) ZCK_FOLD(x1, k34, _mm_loadu_si128((const __m128i *)(const void *)p));
+#undef ZCK_FOLD
+  _mm_storeu_si128((__m128i *)(void *)last, x1);
+  return zck_crc_bytes(0, last, 16);
+}
+/* n is a multiple of 16: the sums of 16 bytes at a time, the second with each byte's weight */
+__attribute__((target("ssse3"))) static uint32_t zck_adler_vec(uint32_t a, const unsigned char *p, size_t n) {
+  const __m128i tap = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1), zero = _mm_setzero_si128();
+  uint32_t s1 = a & 0xffff, s2 = a >> 16;
+  while (n > 0) {
+    size_t k = n < 5552 ? n / 16 : 5552 / 16;
+    __m128i v1 = zero, v2 = _mm_cvtsi32_si128((int)s2), before = _mm_cvtsi32_si128((int)(s1 * (uint32_t)k));
+    unsigned sums[4];
+    n -= 16 * k;
+    for (; k > 0; k--, p += 16) {
+      const __m128i b = _mm_loadu_si128((const __m128i *)(const void *)p);
+      before = _mm_add_epi32(before, v1);
+      v1 = _mm_add_epi32(v1, _mm_sad_epu8(b, zero));
+      v2 = _mm_add_epi32(v2, _mm_madd_epi16(_mm_maddubs_epi16(b, tap), _mm_set1_epi16(1)));
+    }
+    v2 = _mm_add_epi32(v2, _mm_slli_epi32(before, 4));
+    _mm_storeu_si128((__m128i *)(void *)sums, v1);
+    s1 = (s1 + sums[0] + sums[1] + sums[2] + sums[3]) % 65521;
+    _mm_storeu_si128((__m128i *)(void *)sums, v2);
+    s2 = (uint32_t)(((uint64_t)sums[0] + sums[1] + sums[2] + sums[3]) % 65521);
+  }
+  return s2 << 16 | s1;
+}
+#endif
+int nfcx_modfn_nfld_sums(MV *ret, MV *data, MV *from, MV *to) {
+  const char *s;
+  long size;
+  int64_t a, b;
+  const unsigned char *p;
+  size_t n;
+  uint32_t c = 0xffffffffu, adler = 1;
+  unsigned char out[8];
+  if (!mrbbc_str_view(data, &s, &size) || !mrbbc_int_read(from, &a) || !mrbbc_int_read(to, &b)) return 0;
+  if (a < 0 || b < a || b > size) return 0;
+  p = (const unsigned char *)s + a;
+  n = (size_t)(b - a);
+#ifdef ZCK_VECTORS
+  while (n >= 64 && zck_has_vectors()) {
+    const size_t piece = n < 32768 ? n & ~(size_t)15 : 32768;
+    c = zck_crc_fold(c, p, piece);
+    adler = zck_adler_vec(adler, p, piece);
+    p += piece;
+    n -= piece;
+  }
+#endif
+  c = ~zck_crc_bytes(c, p, n);
+  adler = zck_adler_bytes(adler, p, n);
+  out[0] = (unsigned char)c, out[1] = (unsigned char)(c >> 8), out[2] = (unsigned char)(c >> 16), out[3] = (unsigned char)(c >> 24);
+  out[4] = (unsigned char)adler, out[5] = (unsigned char)(adler >> 8), out[6] = (unsigned char)(adler >> 16), out[7] = (unsigned char)(adler >> 24);
+  mrbbc_str_new(ret, (const char *)out, 8);
   return 1;
 }
