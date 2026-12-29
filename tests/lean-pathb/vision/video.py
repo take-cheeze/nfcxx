@@ -76,6 +76,8 @@ COMMANDS = [
     "-i hd.mp4 -i hd.mp4 -filter_complex [1:v]hflip[b];[0:v][b]vstack,scale=160:180 -c:v libx264 -c:a copy OUT.mp4", "-i sd.mkv -i tone.mka -vf hflip -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i other.mkv -filter_complex [0:v]format=yuv444p[a];[1:v]format=yuv444p[b];[a][b]xfade=transition=wiperight:duration=0.4:offset=0.3 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i other.mkv -filter_complex [0:v]format=gbrp[a];[1:v]format=gbrp[b];[a][b]xfade=smoothleft:offset=0.1:duration=0.5,format=yuv420p -c:v libx264 OUT.mp4",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v]format=gbrp[a];[1:v]format=gbrp[b];[a][b]xfade=hblur:offset=0.1:duration=0.3,format=yuv420p -c:v libx264 OUT.mp4",
+    "-i sd.mkv -i other.mkv -filter_complex [0:v]format=yuv444p[a];[1:v]format=yuv444p[b];[a][b]xfade=fadeslow:offset=0.3:duration=0.3 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]concat=n=2:v=1:a=0 -c:v ffv1 OUT.mkv", "-i hd.mp4 -i hd.mp4 -filter_complex [0:v][1:v]concat -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i other.mkv -filter_complex [0:v][1:v]freezeframes=first=5:last=15:replace=30 -c:v ffv1 OUT.mkv",
     "-i sd.mkv -i mapx.mkv -i mapy.mkv -filter_complex [0:v]format=yuv444p[a];[a][1:v][2:v]remap=fill=orange -c:v ffv1 OUT.mkv",

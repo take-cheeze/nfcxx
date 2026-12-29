@@ -43,15 +43,15 @@ def _either(g, planes, a):
 
 
 # Those that take pixels of one place from either frame or the background: the frames' own numbers, at other places
-REFUSED = {"custom": "an expression", "hblur": "a running sum whose rounding is that of its order", "zoomin": "not written here",
-           "fadefast": "powf of every pixel", "fadeslow": "powf of every pixel"}
+REFUSED = {"custom": "an expression"}
 WIPES = ("wipeleft", "wiperight", "wipeup", "wipedown", "wipetl", "wipetr", "wipebl", "wipebr")
 MOVES = tuple(f"{k}{d}" for k in ("slide", "cover", "reveal") for d in ("left", "right", "up", "down"))
 SMOOTH = ("smoothleft", "smoothright", "smoothup", "smoothdown", "vertopen", "vertclose", "horzopen", "horzclose",
           "diagtl", "diagtr", "diagbl", "diagbr", "circleopen", "circleclose", "radial")
 SLICES = ("hlslice", "hrslice", "vuslice", "vdslice")
 WINDS = ("hlwind", "hrwind", "vuwind", "vdwind")
-OTHERS = ("fade", "fadeblack", "fadewhite", "fadegrays", "distance", "dissolve", "pixelize", "circlecrop", "rectcrop", "squeezeh", "squeezev")
+OTHERS = ("fade", "fadeblack", "fadewhite", "fadegrays", "distance", "dissolve", "pixelize", "circlecrop", "rectcrop", "squeezeh", "squeezev",
+          "hblur", "zoomin", "fadefast", "fadeslow")
 TRANSITIONS = (*WIPES, *MOVES, *SMOOTH, *SLICES, *WINDS, *OTHERS)
 
 
@@ -312,6 +312,45 @@ def _transition(g, t, name, va, vb, rgb):
         inside = g.mul(rows, columns)
         half = t.scalar((p < F(.5)).astype(np.int64))
         return [g.where("Greater", inside, 0, g.where("Greater", half, 0, b, a), black[i]) for i, (a, b) in enumerate(zip(va, vb))]
+    if name == "hblur":
+        # the mean of the pixels from a place to `size` behind it, as far as there are; the float32 sums of bytes are exact
+        prog = np.where(p <= F(.5), p * two, (one - p) * two)
+        size = (one + F(w // 2) * prog).astype(np.int64)
+        places = np.arange(w)[None]
+        last = t.along(np.minimum(places + size[:, None], w) - 1, 3)
+        count = g.real(t.along(np.minimum(size[:, None], w - places), 3))
+        before = g.cols(np.maximum(np.arange(w) - 1, 0), h)
+
+        def blurred(v):
+            sums = g.cumsum(v, 3)
+            left = g.mul(g.at(sums, y, before), g.cols([int(c > 0) for c in range(w)], h))
+            total = g.sub(g.at(sums, y, last), left)
+            total.lo = max(total.lo, 0)
+            return g.real(total) / count
+        m = t.scalar(p)
+        return [_mix(blurred(a), blurred(b), m).byte() for a, b in zip(va, vb)]
+    if name == "zoomin":
+        zf = _edge(.5, 1, p)[:, None]
+
+        def places(n):
+            u = np.arange(n).astype(F) / F(n)
+            u = F(.5) + (u[None] - F(.5)) * zf
+            return np.clip(np.ceil(u * F(n - 1)), 0, n - 1).astype(np.int64)
+        sx, sy = t.along(places(w), 3), t.along(places(h), 2)
+        m = t.scalar(_edge(0, .5, p))
+        return [_mix(g.real(g.at(a, sy, sx)), g.real(b), m).byte() for a, b in zip(va, vb)]
+    if name in ("fadefast", "fadeslow"):
+        # progress to a power that the difference of the two pixels gives
+        d = np.arange(256).astype(F) * (one / F(255))
+        power = one + _libm_f("logf", one + d if name == "fadefast" else two - d)
+        weights = _libm_f("powf", p[:, None], power[None]).ravel()
+        base = g.mul(_spread(g, t.k, (h, w)), 256)
+        out = []
+        for a, b in zip(va, vb):
+            far = g.sub(a, b)
+            m = g.real_table(weights, g.add(base, g.clamp(g.max(far, g.mul(far, -1)))))
+            out.append(_mix(g.real(a), g.real(b), m).byte())
+        return out
     assert name in ("squeezeh", "squeezev"), name
     down = name == "squeezeh"
     n = h if down else w
