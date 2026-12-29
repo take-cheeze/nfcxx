@@ -415,6 +415,102 @@ void keep_preprocessed(std::vector<Header> &headers, const std::string &file, bo
                 headers.end());
 }
 
+/* clang has no code in a conditional branch the preprocessor leaves out, so
+   the token checks' findings there are not reported.  The host preprocessor is
+   run only when a finding lies inside some `#if`. */
+class InactiveBranches {
+ public:
+  InactiveBranches(const std::string &file, bool is_cpp, const std::vector<std::string> &flags)
+      : file_(file), is_cpp_(is_cpp), flags_(flags) {}
+
+  void drop(const SourceBuffer &buf, std::vector<Diagnostic> &diags) {
+    const std::vector<std::pair<uint32_t, uint32_t>> found = branches(buf.text);
+    if (found.empty()) return;
+    const std::string path = absolute_path(buf.path);
+    const auto dead = [&](const Diagnostic &d) {
+      if (d.check == "misc-misleading-bidirectional") return false; /* it reads comments */
+      for (const auto &[first, last] : found) {
+        if (d.line < first || d.line > last || !load()) continue;
+        const std::set<uint32_t> &live = active_[path];
+        const auto it = live.lower_bound(first);
+        if (it == live.end() || *it > last) return true;
+      }
+      return false;
+    };
+    diags.erase(std::remove_if(diags.begin(), diags.end(), dead), diags.end());
+  }
+
+ private:
+  /* The first and last lines of each branch of a conditional. */
+  static std::vector<std::pair<uint32_t, uint32_t>> branches(const std::string &text) {
+    std::vector<std::pair<uint32_t, uint32_t>> found;
+    std::vector<uint32_t> open;
+    uint32_t line = 0;
+    bool comment = false;
+    for (size_t p = 0; p < text.size();) {
+      size_t e = text.find('\n', p);
+      if (e == std::string::npos) e = text.size();
+      ++line;
+      size_t i = p;
+      while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+      if (!comment && i < e && text[i] == '#') {
+        ++i;
+        while (i < e && (text[i] == ' ' || text[i] == '\t')) ++i;
+        const bool closes = text.compare(i, 5, "endif") == 0 || text.compare(i, 4, "else") == 0 ||
+                            text.compare(i, 4, "elif") == 0;
+        if (closes && !open.empty()) {
+          if (line > open.back() + 1) found.emplace_back(open.back() + 1, line - 1);
+          open.pop_back();
+        }
+        if (text.compare(i, 2, "if") == 0 || (closes && text.compare(i, 5, "endif") != 0)) open.push_back(line);
+      }
+      for (size_t k = p; k + 1 < e; ++k) {
+        if (comment && text[k] == '*' && text[k + 1] == '/') comment = false, ++k;
+        else if (!comment && text[k] == '/' && text[k + 1] == '/') break;
+        else if (!comment && text[k] == '/' && text[k + 1] == '*') comment = true, ++k;
+      }
+      p = e + 1;
+    }
+    return found;
+  }
+
+  /* The lines of each file that the preprocessed text has something from. */
+  bool load() {
+    if (loaded_) return ok_;
+    loaded_ = true;
+    std::string out;
+    ok_ = capture(host_preprocessor({"-E", "-dD", "-dI"}, file_, is_cpp_, flags_), out);
+    std::map<std::string, std::string> names;
+    std::set<uint32_t> *lines = nullptr;
+    uint32_t line = 0;
+    for (size_t p = 0; ok_ && p < out.size();) {
+      size_t e = out.find('\n', p);
+      if (e == std::string::npos) e = out.size();
+      if (out.compare(p, 2, "# ") == 0 && p + 2 < e && std::isdigit(static_cast<unsigned char>(out[p + 2]))) {
+        line = static_cast<uint32_t>(std::strtoul(out.c_str() + p + 2, nullptr, 10));
+        const size_t a = out.find('"', p), b = a < e ? out.find('"', a + 1) : std::string::npos;
+        if (b != std::string::npos && b < e) {
+          const std::string name = out.substr(a + 1, b - a - 1);
+          auto it = names.find(name);
+          if (it == names.end()) it = names.emplace(name, absolute_path(name)).first;
+          lines = &active_[it->second];
+        }
+      } else {
+        if (lines != nullptr && out.find_first_not_of(" \t\r", p) < e) lines->insert(line);
+        ++line;
+      }
+      p = e + 1;
+    }
+    return ok_;
+  }
+
+  const std::string file_;
+  const bool is_cpp_;
+  const std::vector<std::string> flags_;
+  bool loaded_ = false, ok_ = false;
+  std::map<std::string, std::set<uint32_t>> active_;
+};
+
 bool regex_found(const std::optional<std::string> &pattern, const std::string &path, bool def) {
   if (!pattern) return def;
   if (pattern->empty()) return false;
@@ -775,6 +871,8 @@ FileResult process_single_file(const std::string &file_path,
   std::vector<Diagnostic> diags;
   /* Tier 1: fast raw-lexer checks */
   const bool any_tier1 = run_token_checks(buf, is_cpp, is_cuda, flags, check_filter, diags);
+  InactiveBranches inactive(file_path, is_cpp, flags);
+  if (!is_cuda) inactive.drop(buf, diags);
   const bool any_tier2 = run_semantic && any_semantic_check(check_filter);
 
   /* The headers to report, the same for both tiers. */
@@ -799,6 +897,7 @@ FileResult process_single_file(const std::string &file_path,
     if (!hbuf.load(h.path)) continue;
     header_diags.emplace_back();
     if (any_tier1) run_token_checks(hbuf, is_cpp, is_cuda, flags, check_filter, header_diags.back());
+    if (!is_cuda) inactive.drop(hbuf, header_diags.back());
     header_paths.push_back(h.path);
     header_bufs.push_back(std::move(hbuf));
   }
