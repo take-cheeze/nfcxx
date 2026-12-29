@@ -14,6 +14,11 @@ is() {   # NAME GOT WANT
   [ "$2" = "$3" ] || { echo "FAIL nfcast-cmake cli: $1"; printf '  got  %s\n  want %s\n' "$2" "$3"; fail=1; }
 }
 
+has() {  # NAME FILE TEXT
+  n=$((n + 1))
+  grep -qF -- "$3" "$2" || { echo "FAIL nfcast-cmake cli: $1"; printf '  no %s in:\n' "$3"; sed 's/^/    /' "$2"; fail=1; }
+}
+
 mkdir -p src/cmake
 cat > src/CMakeLists.txt <<'EOF'
 cmake_minimum_required(VERSION 3.20)
@@ -260,6 +265,48 @@ echo 'own_t c;' > pch/b.c
 "$cm" -S pch -B pchb -G Ninja -DCMAKE_CXX_FLAGS=-H -DCMAKE_C_FLAGS=-H > pch.log 2>&1
 "$cm" --build pchb > pchbuild.log 2>&1; rc=$?
 is "precompiled headers build and are used" "$rc $(grep -c '^! .*cmake_pch\.h.*gch' pchbuild.log)" "0 3"
+
+# the installed files have INSTALL_RPATH, not the build tree's directories
+mkdir -p rp/ext
+echo 'int e(void) { return 1; }' > rp/ext/e.c
+cc -shared -fPIC rp/ext/e.c -o rp/ext/libe.so
+printf 'int e(void);\nint main(void) { return e() - 1; }\n' > rp/m.c
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(rp C)\nadd_executable(m m.c)\ntarget_link_libraries(m ${CMAKE_CURRENT_SOURCE_DIR}/ext/libe.so)\nadd_executable(w m.c)\ntarget_link_libraries(w ${CMAKE_CURRENT_SOURCE_DIR}/ext/libe.so)\nset_target_properties(w PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")\ninstall(TARGETS m w)\n' > rp/CMakeLists.txt
+"$cm" -S rp -B rpb -DCMAKE_INSTALL_PREFIX="$tmp/rpi" > rp.log 2>&1
+"$cm" --build rpb >> rp.log 2>&1; "$cm" --install rpb >> rp.log 2>&1
+rpath() { readelf -d "$1" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\].*/\1/p' | sed 's/:*$//'; }
+is "the build tree's RPATH" "$(rpath rpb/m) $(rpath rpb/w)" "$tmp/rp/ext $tmp/rp/ext"
+is "the installed RPATH" "[$(rpath rpi/bin/m)] [$(rpath rpi/bin/w)]" '[] [$ORIGIN/../lib]'
+
+# ctest --output-junit
+"$ct" --test-dir tb --output-junit "$tmp/junit.xml" > junit.log 2>&1
+is "--output-junit" "$(grep -c '<testcase ' junit.xml) $(sed -n 's/^\ttests="\([0-9]*\)"/\1/p' junit.xml)" "10 10"
+
+# --preset, --list-presets, -N and -L
+mkdir pre
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(pre C)\nset(SHOWN s CACHE STRING "shown")\nset(HIDDEN h CACHE STRING "advanced")\nmark_as_advanced(HIDDEN)\nmessage(STATUS "A=${A} env=$ENV{FOO}")\nadd_executable(m m.c)\nenable_testing()\nadd_test(NAME one COMMAND m)\nadd_test(NAME two COMMAND m)\n' > pre/CMakeLists.txt
+echo 'int main(void) { return 0; }' > pre/m.c
+cat > pre/CMakePresets.json <<'JSON'
+{"version": 6,
+ "configurePresets": [
+  {"name": "base", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/out/${presetName}",
+   "environment": {"FOO": "f-$penv{NOT_SET}x"}, "cacheVariables": {"A": "from-base"}},
+  {"name": "dev", "displayName": "Developer", "inherits": "base", "cacheVariables": {"A": "$env{FOO}"}},
+  {"name": "off", "inherits": "base", "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"}}],
+ "buildPresets": [{"name": "dev", "configurePreset": "dev", "targets": ["m"]}],
+ "testPresets": [{"name": "dev", "configurePreset": "dev", "filter": {"include": {"name": "tw"}}}]}
+JSON
+(cd pre && "$cm" --list-presets) > list.log 2>&1
+is "--list-presets" "$(grep '"' list.log)" '  "dev" - Developer'
+(cd pre && "$cm" --preset dev && "$cm" --build --preset dev && "$ct" --preset dev) > preset.log 2>&1
+has "a configure preset's variables and environment" preset.log "A=f-x env=f-x"
+has "a test preset's filter" preset.log "out of 1"
+(cd pre && "$cm" --preset off) > off.log 2>&1
+has "a disabled preset" off.log 'Could not use disabled preset "off"'
+"$cm" -N -L pre/out/dev > l.log 2>&1
+is "-L leaves out the advanced" "$(grep -c '^SHOWN:STRING=s\|^HIDDEN' l.log)" 1
+"$cm" -N -LAH pre/out/dev > lah.log 2>&1
+is "-LAH has the advanced and the help" "$(grep -B1 '^HIDDEN' lah.log | tr '\n' ' ')" "// advanced HIDDEN:STRING=h "
 
 # what is not supported is refused
 "$cm" -S src -B other -G "Unix Makefiles" > refused.log 2>&1

@@ -144,13 +144,27 @@ inline std::string demangle(const char *name) {
   return r;
 }
 
-// The kernel of closure type `type` (typeid(F).name()), in whichever image has it.
+// Where each kernel of the registered images is, by demangled entry name. The names are demangled once per image: a large
+// program has thousands, and a pass over all of them at each new kernel costs tens of milliseconds.
+struct entry {
+  image *im;
+  const char *name;
+};
+inline const entry *find_entry(const std::string &want) {
+  static std::unordered_map<std::string, entry> index;
+  static image *indexed = nullptr;  // images are prepended: those from here on are in the index
+  for (image *im = images; im != indexed; im = im->next)
+    for (int i = 0; i < im->count; i++) index.emplace(demangle(im->names[i]), entry{im, im->names[i]});
+  indexed = images;
+  const auto hit = index.find(want);
+  return hit == index.end() ? nullptr : &hit->second;
+}
+
+// The kernel of closure type `type` (typeid(F).name()), in whichever image has it; null when none has. launch_gpu keeps the
+// answer for each closure type.
 inline void *find_kernel(const char *type) {
   static std::mutex lock;
-  static std::unordered_map<std::string, void *> found;
   std::lock_guard<std::mutex> guard(lock);
-  const auto hit = found.find(type);
-  if (hit != found.end()) return hit->second;
   // The driver compiles the image with floating-point operations that may trap, when the program has enabled the traps.
   struct hold {
     std::fenv_t env;
@@ -160,33 +174,30 @@ inline void *find_kernel(const char *type) {
   driver &d = the_driver();
   const std::string t = demangle(type);
   const std::string want = "void nfcxx_stdpar::__nfcxx_range_kernel<" + t + (t.back() == '>' ? " " : "") + ">(" + t + ", unsigned long)";
-  for (image *im = images; im; im = im->next)
-    for (int i = 0; i < im->count; i++) {
-      if (demangle(im->names[i]) != want) continue;
-      if (int e = d.set_current(d.context)) die("cuCtxSetCurrent", e);
-      if (!im->module) {
-        static char log[8192];
-        int options[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* its size */};
-        void *values[2] = {log, reinterpret_cast<void *>(sizeof log)};
-        const int e = d.load(&im->module, im->ptx, 2, options, values);
-        if (e) {
-          std::fprintf(stderr, "%s\n", log);
-          die("the device image does not load", e);
-        }
-      }
-      void *fn = nullptr;
-      const int e = d.function(&fn, im->module, im->names[i]);
-      if (e) die("the device image has no such entry", e);
-      return found[type] = fn;
+  const entry *hit = find_entry(want);
+  if (!hit) return nullptr;  // not lowered (the build said why), or an object built without the device pass
+  image *im = hit->im;
+  if (int e = d.set_current(d.context)) die("cuCtxSetCurrent", e);
+  if (!im->module) {
+    static char log[8192];
+    int options[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* its size */};
+    void *values[2] = {log, reinterpret_cast<void *>(sizeof log)};
+    const int e = d.load(&im->module, im->ptx, 2, options, values);
+    if (e) {
+      std::fprintf(stderr, "%s\n", log);
+      die("the device image does not load", e);
     }
-  return found[type] = nullptr;  // not lowered (the build said why), or an object built without the device pass
+  }
+  void *fn = nullptr;
+  if (int e = d.function(&fn, im->module, hit->name)) die("the device image has no such entry", e);
+  return fn;
 }
 }  // namespace rt
 
 template <class F> inline bool launch_gpu(F f, std::size_t n) {
   if constexpr (std::is_trivially_copyable_v<F>) {
     rt::driver &d = rt::the_driver();
-    void *kernel = d.ok ? rt::find_kernel(typeid(F).name()) : nullptr;
+    static void *const kernel = d.ok ? rt::find_kernel(typeid(F).name()) : nullptr;
     if (kernel) {
       if (int e = d.set_current(d.context)) rt::die("cuCtxSetCurrent", e);
       const std::size_t blocks = std::min<std::size_t>((n + 255) / 256, 256);

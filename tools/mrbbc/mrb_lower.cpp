@@ -66,6 +66,8 @@ namespace mrbbc {
 
 namespace {
 
+#include "mrb_lower_regfacts.hpp"
+
 // Tags and operator numbers of the runtime (tests/mrbbc/runtime/mrbrt.h; the string, array, symbol and block tags are
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
@@ -381,7 +383,7 @@ struct SpecState {
   std::map<int, std::vector<std::vector<int>>> variants;  // a method -> its entries' facts, by k
   std::vector<std::pair<int, int>> pending;               // the entries (method, k) to lower
   const mrb::Irep *seed_irep = nullptr;                   // the body being lowered as an entry, and its parameters' facts
-  std::map<std::uint32_t, int> seed;
+  RegFacts seed;
   std::map<const mrb::Irep *, std::vector<std::pair<std::size_t, std::size_t>>> loops;  // spec_loops' answers
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
@@ -1151,9 +1153,9 @@ struct Ctx {
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
   int send_site = 0;               // ARRAY_ELEMS: 1 when the receiver is an Array the flow follows everywhere, 2 a Hash (type_facts)
-  const std::vector<std::map<std::uint32_t, int>> *site_regs = nullptr;  // type_facts' sites, by instruction
-  const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
-  const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
+  const std::vector<RegFacts> *site_regs = nullptr;  // type_facts' sites, by instruction
+  const RegFacts *site_facts = nullptr;  // the facts at the current send
+  const std::vector<RegFacts> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   bool no_verified = false;        // VERIFIED_DIRECT: lowering the fallback of a checked direct call
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
@@ -1220,9 +1222,11 @@ struct Ctx {
     }
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
-  // i when name is reg(i), else -1
+  // i when name is reg(i), else -1. (With a register map, i is a callee's register: only those the map has are asked,
+  // where a caller with more registers than the callee read past the map's end for a name that is no register.)
   int reg_index(const std::string &name) const {
-    for (unsigned i = 0; i < nregs; ++i) {
+    const unsigned n = regmap != nullptr && regmap->size() < nregs ? static_cast<unsigned>(regmap->size()) : nregs;
+    for (unsigned i = 0; i < n; ++i) {
       if (name == reg(i)) return static_cast<int>(i);
     }
     return -1;
@@ -3056,13 +3060,38 @@ std::unordered_map<const mrb::Irep *, std::vector<mrb::Insn>> g_decode_cache;
 // never into child class or method bodies (which start fresh lexical scopes).
 std::unordered_set<const mrb::Irep *> g_block_ireps;
 
+// BODY_NOTES: what a body holds, noted once when it is decoded (decode_lowered), so that a pass over the whole program
+// that asks one thing of every body leaves out the bodies that cannot answer it. A note may say more than the body holds
+// and never less: a clear bit proves that the body has no such instruction, a set bit only tells the pass to look. A note
+// decides nothing: the pass that reads one does for a body with the bit what it did before, and for one without what the
+// whole scan of that body came to (nothing).
+struct BodyNotes {
+  std::uint64_t ops[4] = {0, 0, 0, 0};  // the opcodes of its instructions, as decode_lowered gives them
+  // the names its sends call, and those of its ADD, SUB, MUL and DIV (+ - * /: opsend_name), one bit a name (name_note)
+  std::uint64_t sends = 0;
+  std::uint64_t consts = 0;  // the names its GETCONST and GETMCNST read, the same way
+  bool has(int op) const { return ((ops[(static_cast<unsigned>(op) >> 6) & 3] >> (static_cast<unsigned>(op) & 63)) & 1) != 0; }
+};
+// The bit of a name in BodyNotes::sends (several names share a bit).
+std::uint64_t name_note(const std::string &name) {
+  std::uint32_t h = 2166136261u;
+  for (const char ch : name) h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+  return std::uint64_t{1} << ((h ^ (h >> 16)) & 63);
+}
+std::unordered_map<const mrb::Irep *, BodyNotes> g_body_notes;  // by body, as g_decode_cache
+// (MRBBC_NO_BODY_NOTES: every body has every note, so no pass leaves one out; the IR is the same with it, which
+// tests/mrbbc/lower/run.sh checks)
+const bool g_body_notes_on = std::getenv("MRBBC_NO_BODY_NOTES") == nullptr;
+
 struct DecodeCacheGuard {
   DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
   ~DecodeCacheGuard() {
     g_decode_cache.clear();
+    g_body_notes.clear();
     g_block_ireps.clear();
   }
 };
@@ -3114,7 +3143,26 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.kernel = true;
   }
   if (g_jump_thread) thread_jumps(irep, insns);
+  BodyNotes notes;
+  for (const mrb::Insn &in : insns) {
+    notes.ops[(static_cast<unsigned>(in.op) >> 6) & 3] |= std::uint64_t{1} << (static_cast<unsigned>(in.op) & 63);
+    const char *const op = in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : in.op == mrb::OP_MUL ? "*" : in.op == mrb::OP_DIV ? "/" : nullptr;
+    if (op != nullptr) notes.sends |= name_note(op);
+    const bool cnst = in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST;
+    if (!cnst && !is_send(in.op)) continue;
+    std::uint64_t &names = cnst ? notes.consts : notes.sends;
+    if (in.args.size() >= 2 && in.args[1] < irep.syms.size()) names |= name_note(irep.syms[in.args[1]]);
+    else notes.sends = notes.consts = ~std::uint64_t{0};  // (a name that does not read: any)
+  }
+  if (!g_body_notes_on) notes.ops[0] = notes.ops[1] = notes.ops[2] = notes.ops[3] = notes.sends = notes.consts = ~std::uint64_t{0};
+  g_body_notes[&irep] = notes;
   return g_decode_cache.emplace(&irep, std::move(insns)).first->second;
+}
+
+// The notes of a body (BODY_NOTES).
+const BodyNotes &body_notes(const mrb::Irep &irep) {
+  decode_lowered(irep);
+  return g_body_notes.at(&irep);
 }
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
@@ -4039,12 +4087,17 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::string out;
   out.reserve(t.size());
   std::size_t from = 0;
-  for (std::size_t m = t.find_first_of("\002\003"); m != std::string::npos; m = t.find_first_of("\002\003", from)) {
+  // (the next marker of each kind at or after `from`, found by two searches for one byte: find_first_of tests every byte
+  // of the text against both, which took more instructions than any pass before the lowering)
+  std::size_t head_at = t.find('\002'), offset_at = t.find('\003');
+  for (std::size_t m = std::min(head_at, offset_at); m != std::string::npos; m = std::min(head_at, offset_at)) {
     const std::size_t end = t.find(t[m], m + 1);
     const std::size_t i = std::stoul(t.substr(m + 1, end - m - 1));
     out.append(t, from, m - from);
     out += std::to_string(t[m] == '\002' ? groups[group_of[i]].head : offset[i]);
     from = end + 1;
+    if (head_at < from) head_at = t.find('\002', from);
+    if (offset_at < from) offset_at = t.find('\003', from);
   }
   out.append(t, from, std::string::npos);
   t = std::move(out);

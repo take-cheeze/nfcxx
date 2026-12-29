@@ -652,6 +652,17 @@ def put(s, i, v) = s.bytesplice(i, 4, [v].pack("V"))
 def put8(s, i, v) = s.bytesplice(i, 8, [v].pack("Q<"))
 def other(s, i, v) = s.bytesplice(i, 4, [v].pack("N"))
 def two(s, i, v) = s.bytesplice(i, 4, [v, v].pack("vv"))
+def looped(s)
+  i = 0
+  f = 0.5
+  while i < 2
+    s.bytesplice(i * 4, 4, [i].pack("V"))
+    f = f * 1.5
+    i += 1
+  end
+  f
+end
+looped("a".b * 8)
 put("a".b * 4, 0, 1); put8("a".b * 8, 0, 1); other("a".b * 4, 0, 1); two("a".b * 4, 0, 1)
 RUBY
   "$MRBC" -o "$work/word.rite" "$work/word.rb" > /dev/null 2>&1
@@ -661,8 +672,8 @@ RUBY
     "$MRBC" -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
     got="$got $(word_uses)"
   done
-  if [ "$got" != "2 0 0 0 0" ]; then
-    echo "FAIL word store: [$got], expected 2 0 0 0 0"
+  if [ "$got" != "3 0 0 0 0" ]; then
+    echo "FAIL word store: [$got], expected 3 0 0 0 0"
     fail=$((fail + 1))
   fi
   # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
@@ -1364,6 +1375,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   if [ -z "$on" ] || [ "$on" = 0 ] || [ "$off" != 0 ]; then
     echo "FAIL direct_static_optout: $on sends bound direct by default (more than 0 expected), $off counts with --no-direct-static-sends (0 expected)"
     fail=1
+  fi
+fi
+
+# BODY_NOTES: a body's notes only leave it out of a pass that asks one thing of every body, so the IR is the same when every
+# body is noted as holding everything (MRBBC_NO_BODY_NOTES), with the static paths on, off, and as a module. In
+# lower/body_notes.rb one frozen Array's Strings are changed nowhere, so it is a static object, and one instance is kept by
+# no callee, so it is made on the stack; the Arrays whose Strings a far body changes and the kept instance are the heap's,
+# and with a const_get (body_notes_dyn.rb) no Array is static.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
+  for t in body_notes body_notes_dyn; do
+    mrbc -o "$work/bn_$t.rite" "$dir/$t.rb" > /dev/null 2>&1
+    for opts in "" --no-direct-static-sends --no-const-rom --no-recv-guards "--module=100,100"; do
+      # shellcheck disable=SC2086
+      "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.ir" 2> /dev/null
+      # shellcheck disable=SC2086
+      MRBBC_NO_BODY_NOTES=1 "$work/lower" --value="$VALUE" $opts "$work/bn_$t.rite" > "$work/bn_$t.all.ir" 2> /dev/null
+      if [ ! -s "$work/bn_$t.ir" ] || ! cmp -s "$work/bn_$t.ir" "$work/bn_$t.all.ir"; then
+        echo "FAIL body_notes: the IR of $t.rb $opts is not the one with every body noted (MRBBC_NO_BODY_NOTES=1)"
+        fail=1
+      fi
+    done
+  done
+  if [ "$VALUE" = 8 ] && [ "$TARGET" = host ]; then
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes.rite" > "$work/bn_body_notes.ir" 2> /dev/null
+    "$work/lower" --value="$VALUE" "$work/bn_body_notes_dyn.rite" > "$work/bn_body_notes_dyn.ir" 2> /dev/null
+    static=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes.ir")
+    dyn=$(grep -c '^(global "mrbbc_cobj[0-9]*" ' "$work/bn_body_notes_dyn.ir")
+    stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
+    if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
+      echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: NotePen#near's)"
+      fail=1
+    fi
   fi
 fi
 

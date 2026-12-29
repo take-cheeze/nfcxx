@@ -33,6 +33,6 @@ begin
 rescue Ractor::RemoteError => e
   p e.message, e.cause.message.end_with?("boom")
 end
-big = Ractor.new { (0...100_000).map { |i| i.to_s } }
-p result(big).size
+big = Ractor.new { (0...3000).map { |i| i.to_s.rjust(100, "0") } } # (more than a pipe holds)
+p result(big).size, result(big).last.to_i
 p "end"

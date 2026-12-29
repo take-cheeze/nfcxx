@@ -11,6 +11,9 @@ if [ "$backend" != ruby ]; then
     # malloc asks for transparent huge pages: a large link then takes less than half the page faults (glibc 2.35 and later;
     # docs/notes/nfld.md). What GLIBC_TUNABLES already says comes after, and so wins.
     export GLIBC_TUNABLES="glibc.malloc.hugetlb=1${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}"
+    # no io_uring in libuv: the kernel thread that polls its queue (libuv 1.45 to 1.48) takes a processor the link's
+    # processes want
+    export UV_USE_IO_URING="${UV_USE_IO_URING:-0}"
     exec "$exe" "$@"
   fi
   if [ "$backend" = mrbbc ]; then
