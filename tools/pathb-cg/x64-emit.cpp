@@ -274,6 +274,12 @@ struct X64Emit : Emit {
       case VFminmax: t(i.imm ? "\tvmax" : "\tvmin"), t(i.size == S ? "ps " : "pd "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMinmax: t("\tvp"), t(Minmax[i.imm]), t(i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShufb: t("\tvpshufb "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VGather: {   // (its mask, which it clears, in the moves' own register: xmm15, on Windows xmm5)
+        const int mask = XMM0 + (win ? 5 : 15) + 1;
+        t("\tvpcmpeqd "), r(mask, z), comma(), r(mask, z), comma(), r(mask, z), nl();
+        t("\tvpgatherdd "), r(mask, z), comma(), t("("), r(i.b, 8), comma(), r(i.a, z), t(",4)"), comma(), r(i.d, z);
+        return nl();
+      }
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:
@@ -888,7 +894,7 @@ struct X64Emit : Emit {
       case MCmov: return n + 3 + rex;
       case MFmov: return n + 4 + rex;
       case MCvt: case MSqrt: case MRound: return n + 7 + rex;
-      case MVec: return n + 5 + prefix;
+      case MVec: return n + (i.cc == VGather ? 11 : 5) + prefix;
       default: return 0;
     }
   }

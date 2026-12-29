@@ -324,7 +324,7 @@ struct Opt {
       case Maskstore: return second ? P : X;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
-      case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
+      case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : i.cc == VGather && second ? P : (uint8_t)X;
       case Cmp: case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return i.acls;
     }
     return i.cls;
@@ -3764,6 +3764,15 @@ static void late_values(Fn &f) {
 }
 
 void optimize(Module &m, Fn &f) {
+  {
+    const auto &sizes = m.sizes ? *m.sizes : m.symsize;
+    if (!sizes.empty())
+      for (const Con &c : f.con)
+        if (c.sym >= 0 && !c.thread) {
+          const auto it = sizes.find(m.syms[(size_t)c.sym]);
+          if (it != sizes.end() && it->second.second < m.known) f.symsize[c.sym] = it->second.first;
+        }
+  }
   const Options &opt = m.opt;
   {
     fpmath(m, f);

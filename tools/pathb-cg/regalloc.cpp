@@ -1033,7 +1033,7 @@ struct Alloc_ {
       if (!tied) {
         if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
         else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
-        else dr = pick(d, 0);
+        else dr = pick(d, x.early && x.a > 0 ? bit(x.a - 1) : 0);
       }
       set(d, dr);
       x.d = dr + 1;

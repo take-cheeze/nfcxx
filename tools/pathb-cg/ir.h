@@ -77,6 +77,7 @@ enum VOp : uint8_t {
   VSlide,                // the lanes of a from the one of number aux on
   VRound,                // as Fround (aux: the mode)
   VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X; or on each half of a Y)
+  VGather,               // AVX2: the 4 bytes at b + 4 * each lane of a (a lane of w with a sign; b: an address)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
@@ -213,6 +214,7 @@ struct Fn {
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+  std::unordered_map<int32_t, int64_t> symsize;   // of the symbols that have one (Module::symsize)
 
   bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
   int64_t num(Ref r) const { return con[~r].v; }
@@ -298,6 +300,10 @@ struct Module {
   std::vector<std::string> syms;
   std::vector<Type> types;
   Options opt;
+  // The bytes of the variables of this file alone, by their names, and how many came before each (main.cpp's workers read functions in modules of their own: SIZES is the whole file's, of which the first KNOWN came before the function)
+  std::unordered_map<std::string, std::pair<int64_t, size_t>> symsize;
+  const std::unordered_map<std::string, std::pair<int64_t, size_t>> *sizes = nullptr;
+  size_t known = SIZE_MAX;
   int32_t sym(std::string_view s);
   int32_t findtype(std::string_view s) const;   // or -1
 

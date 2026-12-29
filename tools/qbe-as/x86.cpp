@@ -207,8 +207,16 @@ struct TextEncoder : Encoder<Asm> {
 		if (*as.p != ',' && *as.p != ')')
 			o.base = address_reg();
 		if (as.eat(',')) {
-			o.index = address_reg();
-			if (o.rip || o.index == 4)
+			as.ws();
+			if (*as.p == '%' && (as.p[1] == 'x' || as.p[1] == 'y') && as.p[2] == 'm') { // a vector of places: vpgatherdd (encode)
+				const Op r = reg_operand();
+				if (r.cls != XMM && r.cls != YMM)
+					refuse("address register not supported");
+				o.index = (int8_t)r.num;
+				o.vindex = r.cls;
+			} else
+				o.index = address_reg();
+			if (o.rip || (o.index == 4 && !o.vindex))
 				refuse("bad index register");
 			if (as.eat(',')) {
 				int64_t s = as.constant();
@@ -263,6 +271,9 @@ struct TextEncoder : Encoder<Asm> {
 				decorations(o);
 			n++;
 		} while (as.eat(','));
+		for (int k = 0; k < n; k++)
+			if (ops[k].vindex && name != "vpgatherdd")
+				refuse("address register not supported");
 	}
 };
 

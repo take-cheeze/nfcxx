@@ -1548,8 +1548,12 @@ module UopGen
               [loads.each_index.map { |i| "p#{of[i]}[#{at(cols[i], a, slope[i], x)}]" } + coefs.each_with_index.map { |c, i| c.axis == 2 ? "k#{i}" : "x#{i}[#{k}]" } +
                  ats.map { |g| "a#{g.id}" }, s.pack ? "#{exprs.size} * (#{x})" : x]
             end
-            apart = !pairs && (split(s, id, exprs, loads, coefs, ats, params, a, b, &args) || looked(s, id, exprs, loads, coefs, ats, params, a, b, &args) || mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
-            body << (apart ? "#ifdef __EDG__\n#{apart}\n#else\n#{loop}\n#endif" : loop)
+            apart = !pairs && split(s, id, exprs, loads, coefs, ats, params, a, b, &args)
+            tables = !pairs && !apart && looked(s, id, exprs, loads, coefs, ats, params, a, b, &args)
+            apart ||= tables || (!pairs && mixed(s, id, exprs, loads, coefs, ats, params, a, b, &args))
+            # (with AVX2, nfcc makes gathers of the reads of tables in one loop, as gcc does)
+            when_apart = tables ? "#if defined(__EDG__) && !defined(IMAGE_TAKE)" : "#ifdef __EDG__"
+            body << (apart ? "#{when_apart}\n#{apart}\n#else\n#{loop}\n#endif" : loop)
           end
         end
         @c.insert(top, *@helpers.shift(@helpers.size)) if @helpers
@@ -2022,7 +2026,7 @@ module UopGen
           elsif (n % 4).zero? then "image_at(a#{e.arg.id}, #{a[0]})"
           else "image_near(a#{e.arg.id}, #{a[0]}, #{n - 4})"
           end
-        when :table then "#{@luts[e.arg]}[#{a[0]}]"
+        when :table then "IMAGE_LUT(#{@luts[e.arg]})[#{a[0]}]" # (PRELUDE)
         when :mulh then "((int16_t)(((int32_t)(int16_t)#{a[0]} * (int16_t)#{a[1]}) >> 16))"
         when :sel then chosen(e, a)
         when :high then "((uint16_t)(((uint32_t)(uint16_t)#{a[0]} * #{e.arg}u) >> 16))"
@@ -2141,6 +2145,14 @@ module UopGen
       // themselves, are far faster (a 5x5 box blur was 200 times). So the intrinsics below are left out for them
       #if defined(__EDG__) && defined(__x86_64__) && defined(__AVX2__) && !defined(NFCXX_NO_GATHER)
       #define IMAGE_TAKE 1 // the byte reads at computed places are gathers (below)
+      #endif
+      // A table that is read at computed places. nfcc tests a subscript of an array against its length, and such a test keeps
+      // a loop from being a vector loop, so for it the read is through a pointer (the places are within the table, as the
+      // graph says). Not for gcc, whose loops of such reads were half as fast
+      #ifdef __EDG__
+      #define IMAGE_LUT(t) ((t) + 0)
+      #else
+      #define IMAGE_LUT(t) t
       #endif
       // the loops that resample a row are in asm for them: their instructions (permutations of bytes, vpmaddwd) are none that
       // the vectorizer makes. The value: the bits of a register

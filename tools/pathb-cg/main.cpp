@@ -189,6 +189,7 @@ struct Job {
   const char *fn_pos = nullptr;
   Pool pool;
   MFn mf;
+  size_t known = 0;   // Module::known
   int label_base = 0;
   std::string code;
   std::vector<std::string> refs;
@@ -371,6 +372,7 @@ int main(int argc, char **argv) {
           Job j;
           j.text = it.text;
           j.dbg_file = src.file;
+          j.known = m.symsize.size();
           jobs.push_back(std::move(j));
         } else {
           Input piece;
@@ -397,6 +399,7 @@ int main(int argc, char **argv) {
         Job &j = jobs[order[idx]];
         j.worker_id = wid;
         Module &wm = wmods[(size_t)wid];
+        wm.sizes = &m.symsize, wm.known = j.known;
         Input slice;
         slice.text = j.text;
         slice.file = j.dbg_file;
