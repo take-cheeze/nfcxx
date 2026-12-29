@@ -1339,10 +1339,11 @@ prune_fns() {
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
-# fast_entry_direct.rb a body's own code calls fast code (fe_wrap).
+# fast_entry_direct.rb a body's own code has a small method's fast code at the call (fe_inline: a label "feNd" each) or calls
+# its function (fe_wrap).
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
   fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct fast_entry_inline const_site; do
     mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
   done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
@@ -1350,7 +1351,15 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
-  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"\|(label "fe[0-9]*d")')
+  # fast_entry_inline.rb's step has the fast code of its four small methods in place, with no test of self again where the
+  # caller's guard holds (a word compared with the caller's self); const_site.rb's reads have cells (CONST_SITE)
+  inl=$(fe_count fe_fast_entry_inline '(label "fe[0-9]*d")')
+  csites=$(fe_count fe_const_site 'call void &"mrbbc_getconst_lex_c' --no-const-final)
+  if [ "$inl" -lt 4 ] || [ "$csites" -lt 4 ]; then
+    echo "FAIL fast_entry: $inl call sites with fast code in place in fast_entry_inline (4 or more expected), $csites constant sites with a cell in const_site (4 or more expected)"
+    fail=1
+  fi
   if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 5 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
     echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (5 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
     fail=1

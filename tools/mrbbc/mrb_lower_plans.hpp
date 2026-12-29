@@ -3574,7 +3574,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     // (a call site's own copy, FE_INLINE: where the receiver is the caller's self and the caller's guard holds for a family
     // inside this one's and as many slots, the tests below have been made)
     std::string tested;
-    if (inl != nullptr && !inl->ok.empty() && inl->need >= need && g_ivar_fam.count(inl->cref) != 0 &&
+    if (inl != nullptr && !inl->ok.empty() && g_ivar_fam.count(inl->cref) != 0 &&
         f.id <= g_ivar_fam.at(inl->cref).id && g_ivar_fam.at(inl->cref).hi <= f.hi && !fe_self_object(irep)) {
       tested = new_label();
       const std::string same = let("bool", "(eq long " + reg(0) + " " + inl->self + ")");
@@ -3595,6 +3595,10 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     if (!tested.empty()) {
       o << "  (label " << tested << ")\n";
       self = deref(reg(0));
+      if (inl->need < need) {  // (more slots than the caller's guard counted)
+        const std::string ns2 = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+        to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns2 + ")"));
+      }
     }
   }
   auto leave = [&](const std::string &value) {
@@ -4106,6 +4110,19 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         listed = true;
         safe.insert(x.at(1));
         break;
+      case mrb::OP_SEND: {
+        // the operators of two small integers; `ary << v` tells its receiver by the word and tests it as an object
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        if (x.at(2) != 1 || !(name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>" || name == "<<" || name == "%")) break;
+        listed = true;
+        if (name == "<<" && a + 1 < irep.nregs && !small_fact(a) && ary_index_plain(sh, "<<")) {
+          if (!is_ary(kind(i, a))) safe.insert(a);
+        } else {
+          int_use(a);
+          int_use(a + 1);
+        }
+        break;
+      }
       case mrb::OP_JMPIF: case mrb::OP_JMPNOT: {
         listed = jump = true;
         const auto to = raw_at.find(jump_target(in, s16(x.at(1))));
@@ -4141,13 +4158,11 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     const std::streampos mark = o.tellp();
     const bool was = writes;
     raw_prep(i);
-    const bool stepped = step(i);
-    if (stepped && !(in.op == mrb::OP_GETIV || self_slot.count(in.pc) != 0)) {
-      for (const std::uint32_t r : raw_use(in).def) {
-        if (r < irep.nregs) rawreg[r] = 0;
-      }
+    // (what the instruction writes is a value, but a slot's word that its own code reads: slot marks it)
+    for (const std::uint32_t r : raw_use(in).def) {
+      if (r < irep.nregs && !(cond_jump(in.op) && r == (in.args.empty() ? 0 : in.args[0]))) rawreg[r] = 0;
     }
-    if (!stepped) {
+    if (!step(i)) {
       std::string kept = o.str();
       kept.resize(static_cast<std::size_t>(mark));
       o.str(kept);
@@ -4266,7 +4281,7 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
   if (!c.ivar_ok.empty()) {
     // (the function's own self, R(0): the guard is about it, whatever register an inlined body calls its self)
     const std::string sp = c.fresh(), sw = c.fresh();
-    pre = "(let " + sp + " (ptr long) (offset %" + std::to_string(kFirstReg) + " 0))\n  (let " + sw + " long (load long " + sp + "))\n";
+    pre = "(let " + sp + " (ptr long) (offset %" + std::to_string(kFirstReg) + " 0))\n  (let " + sw + " long (load long " + sp + "))\n  ";
     fi.ok = c.ivar_ok;
     fi.self = sw;
     fi.cref = c.ivar_cref;
@@ -4289,10 +4304,11 @@ std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &
     fe_log_slot(c);
     const std::string cp = c.fresh();
     s += "(let " + logp + " (ptr unsigned_char) (offset $\"felog\" 0))\n  (let " + cp + " (ptr long) (offset " + logp + " 0))\n  (store long " + cp +
-         " (const long 0))\n";
+         " (const long 0))\n  ";
     undo = "(eval (call void &\"mrbbc_fe_undo\" " + logp + ")) ";
   }
-  return s + text + "  (label " + left + ")\n  " + undo + call + "\n  (label " + fi.done + ")";
+  // (the text's lines are indented but the first, which follows what is here or the caller's own indent)
+  return s + text.substr(text.compare(0, 2, "  ") == 0 ? 2 : 0) + "  (label " + left + ")\n  " + undo + call + "\n  (label " + fi.done + ")";
 }
 
 std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted) {
