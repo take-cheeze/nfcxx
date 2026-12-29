@@ -3324,6 +3324,10 @@ bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes);
 std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
 bool g_fe_counted = false;  // the entry being made needs no test of the count (a specialized entry: fast_entry_ir)
+// FE_INLINE: the fast code being made is a call site's own copy (fe_inline): its registers are the words of the call's vector
+// at argv, its value goes to ret and it goes on at the label done
+struct FeInline { std::string argv, ret, done; };
+const FeInline *g_fe_inline = nullptr;
 // --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
   if (!g_fe_calls) return {};
@@ -3370,6 +3374,8 @@ constexpr long long kFeBudget = 256, kFeLeave = 1;  // (fast_body's budget)
 constexpr int kFeLog = 16;  // the writes one call of fast code may make (its undo log's entries)
 int g_fe_budgets = 0;  // (the fast codes' budget cells, mrbbc_febN)
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail_out, const std::string &logp, bool &writes) {
+  const FeInline *const inl = g_fe_inline;  // (this body's alone: the fast code of the methods it calls is their functions')
+  g_fe_inline = nullptr;
   // Leaving goes through `bail`, which charges the body's budget cell before it leaves by bail_out (below)
   const std::string bail_tag = c.fresh().substr(1);
   const std::string bail = "(goto \"fe" + bail_tag + "x\")";
@@ -3534,14 +3540,14 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   const std::string spent = let("long", "(load long " + budget + ")");
   const std::string over = let("bool", "(lt.s long (const long " + num(kFeBudget) + ") " + spent + ")");
   o << "  (if " << over << " (then (goto \"fe" << bail_tag << "o\")))\n";
-  if (!standalone && !g_fe_counted) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
+  if (!standalone && !g_fe_counted && inl == nullptr) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
       o << "  (let " << reg(r) << " long (const long 4))\n";
     } else if (standalone) {
       o << "  (let " << reg(r) << " long (and long %" << r << " %" << r << "))\n";
     } else {
-      const std::string p = let("(ptr long)", "(offset %1 " + num(r * 8) + ")");
+      const std::string p = let("(ptr long)", "(offset " + (inl != nullptr ? inl->argv : std::string("%1")) + " " + num(r * 8) + ")");
       o << "  (let " << reg(r) << " long (load long " << p << "))\n";
     }
   }
@@ -3561,6 +3567,11 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     o << "  (store long " << budget << " " << less << ")\n";
     if (standalone) {
       o << "  (return " << value << ")\n";
+      return;
+    }
+    if (inl != nullptr) {
+      const std::string rp = let("(ptr long)", "(offset " + inl->ret + " 0)");
+      o << "  (store long " << rp << " " << value << ")\n  (goto " << inl->done << ")\n";
       return;
     }
     o << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n";  // (as the frame's record takes it: frame_link_ir)
@@ -3699,6 +3710,18 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
         const std::string val = let("long", "(load long " + e + ")");
         if (!plain_items(i, ar)) to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
+        o << "  (set " << reg(a) << " " << val << ")\n";
+        break;
+      }
+      case mrb::OP_AREF: {
+        // item c of the Array in R[b] (`a, b = ary`), in range: the bytecode's own read, whatever [] the Array's class has
+        if (x.at(1) >= irep.nregs) return false;
+        const std::string p = obj(reg(x[1]), kGcAry);
+        const std::string len = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
+        to_bail(let("bool", "(lt.s long (const long " + num(static_cast<long long>(x.at(2))) + ") " + len + ")"));
+        const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
+        const std::string val = let("long", "(load long " + let("(ptr long)", "(offset " + items + " " + num(static_cast<long long>(x.at(2)) * 8) + ")") + ")");
+        to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
         o << "  (set " << reg(a) << " " << val << ")\n";
         break;
       }
@@ -4054,6 +4077,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   return o.str();
 }
 
+std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &argv, long n, const std::string &call);
 // the function's undo log (a slot outside the frame), made once
 void fe_log_slot(Ctx &c) {
   if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [](const auto &r) { return r.first == "felog"; }) == c.raw_slots.end())
@@ -4068,6 +4092,7 @@ std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &ar
   if (!g_fast_entry || kw != "(const long 0)" || argc.compare(0, 12, "(const long ") != 0 || c.sh.accessors.count(m) != 0) return call;
   const long n = std::atol(argc.c_str() + 12);
   if (n < 0 || n > 8 || argc != "(const long " + num(n) + ")") return call;
+  if (const std::string own = fe_inline(c, m, ret, argv, n, call); !own.empty()) return own;
   const std::string fn = fe_function(c.sh, m, static_cast<unsigned>(n));
   if (fn.empty()) return call;
   std::string s, args, undo;
@@ -4090,6 +4115,53 @@ std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &ar
   s += "(let " + r + " long (call long &\"" + fn + "\"" + args + "))\n  (let " + ok + " bool (ne long " + r + " (const long 8)))\n  ";
   s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + undo + call + "))";
   return s;
+}
+
+// FE_INLINE: the fast code of method m at a call of it from a body's own code, in place of a call of its function (fe_wrap):
+// the same code on the words of the call's vector, with the call as it was where it leaves (after mrbbc_fe_undo, when it
+// writes). Small bodies only, and so many a function. "" where the call keeps the function.
+constexpr int kFeInlineInsns = 100, kFeInlineSites = 32;
+bool g_fe_inline_on = true;
+std::string fe_inline(Ctx &c, int m, const std::string &ret, const std::string &argv, long n, const std::string &call) {
+  Shared &sh = c.sh;
+  if (!g_fe_inline_on || !g_fe_calls || c.fe_inlines >= kFeInlineSites || m < g_method_base ||
+      static_cast<std::size_t>(m - g_method_base) >= sh.methods.size() || g_fe_open.count(m) != 0)
+    return {};
+  if (const auto it = g_fe_fns.find(m); it != g_fe_fns.end() && it->second.empty()) return {};  // (it has no fast code)
+  const mrb::Irep *body = method_body(sh, m);
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return {};
+  std::vector<mrb::Insn> head;
+  try {
+    head = decode_lowered(*body);
+  } catch (const std::exception &) {
+    return {};
+  }
+  if (head.empty() || head[0].op != mrb::OP_ENTER || head[0].args.at(0) != static_cast<std::uint32_t>(n) << 18 ||
+      static_cast<int>(head.size()) > kFeInlineInsns)
+    return {};
+  const std::string tag = c.fresh().substr(1), logp = c.fresh();
+  const FeInline fi{argv, ret, "\"fe" + tag + "d\""};
+  const std::string left = "\"fe" + tag + "b\"";
+  Ctx fc(sh, *body, Kind::Method, body->nregs);
+  fc.next = c.next;
+  bool writes = false;
+  g_fe_open.insert(m);
+  g_fe_inline = &fi;
+  const std::string text = fast_body(fc, static_cast<unsigned long>(n), false, "(goto " + left + ")", logp, writes);
+  g_fe_inline = nullptr;
+  g_fe_open.erase(m);
+  c.next = fc.next;
+  if (text.empty()) return {};
+  ++c.fe_inlines;
+  std::string s, undo;
+  if (writes) {
+    fe_log_slot(c);
+    const std::string cp = c.fresh();
+    s += "(let " + logp + " (ptr unsigned_char) (offset $\"felog\" 0))\n  (let " + cp + " (ptr long) (offset " + logp + " 0))\n  (store long " + cp +
+         " (const long 0))\n";
+    undo = "(eval (call void &\"mrbbc_fe_undo\" " + logp + ")) ";
+  }
+  return s + text + "  (label " + left + ")\n  " + undo + call + "\n  (label " + fi.done + ")";
 }
 
 std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted) {

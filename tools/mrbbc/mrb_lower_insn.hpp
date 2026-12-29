@@ -5216,7 +5216,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (in.op != mrb::OP_GETIV && in.op != mrb::OP_SETIV) continue;
         need = std::max(need, ivar_family_slot(self_cls->second, sym_at(irep, in.args[1], in.pc)) + 1);
       }
+      // (and the variables of the small methods its sends may inline, CALL_INLINE: their self may be this one)
+      if (g_inline_calls && g_coverage_map.empty()) {
+        for (const mrb::Insn &in : insns) {
+          if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) continue;
+          const auto named = sh.methods_named.find(sym_at(irep, in.args[1], in.pc));
+          if (named == sh.methods_named.end()) continue;
+          for (const int m : named->second) {
+            const Shared::InlCallee *e = inline_callee(sh, m);
+            if (e == nullptr) continue;
+            for (const mrb::Insn &q : e->insns) {
+              if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
+              need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*e->body, q.args[1], q.pc)) + 1);
+            }
+          }
+        }
+      }
       if (need > 0) {
+        c.ivar_need = need;
         c.ivar_cref = self_cls->second;
         c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need);
       }

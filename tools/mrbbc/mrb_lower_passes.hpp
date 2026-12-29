@@ -1274,8 +1274,9 @@ std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::strin
 
 // IVAR_DIRECT's GETIV of slot j of self into dst, under the guard ok: the slot's word, nil for an unset one; an unboxed Float
 // is given to a Float reader (give), else left to `call`, which boxes it.
-void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
-                       const std::string &call, bool give) {
+// (getiv_direct_open: the slot's read alone; the caller puts the slow read and the label it returns after it)
+std::string getiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
+                              bool give) {
   const std::string done = done_label(c), w = wty();
   std::string o;
   c.line("(if " + ok + " (then");
@@ -1293,14 +1294,18 @@ void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   c.line("(if " + un + " (then (store " + w + " " + dp + " " + wconst(word_of_tag(kTagNil)) + ")) (else (store " + w + " " + dp +
          " " + v + ")))");
   c.line("(goto " + done + ")))))");
+  return done;
+}
+void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
+                       const std::string &call, bool give) {
+  const std::string done = getiv_direct_open(c, ok, self, j, dst, give);
   c.line(call);
   c.line("(label " + done + ")");
 }
 
 // IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and the slot is set already (the first set of a
 // variable keeps the object's order, which `call` does).
-void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
-                       const std::string &call) {
+std::string setiv_direct_open(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val) {
   const std::string done = done_label(c), w = wty();
   std::string o;
   c.line("(if " + ok + " (then");
@@ -1317,6 +1322,11 @@ void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, l
   const std::string vw = load_word(c, val);
   c.line("(store " + w + " " + vp + " " + vw + ")");
   c.line("(goto " + done + ")))))))");
+  return done;
+}
+void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
+                       const std::string &call) {
+  const std::string done = setiv_direct_open(c, ok, self, j, val);
   c.line(call);
   c.line("(label " + done + ")");
 }
@@ -6919,9 +6929,14 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
             c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
                    sym_iv_arg(sh, raw) + "))");
         } else {
-          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
+          const std::string raw = sym_at(body, x[1], q.pc);
+          const std::string sym = sym_ns_arg(sh, raw);
           const std::string ic = ivar_ic(sh);
+          // IVAR_DIRECT in an inlined body whose self is the caller's: the caller's guard is about that object
+          const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? getiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]), false) : "";
           emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+          if (!direct.empty()) c.line("(label " + direct + ")");
         }
         break;
       }
@@ -6942,8 +6957,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
             c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
                    sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
-          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
+          const std::string raw = sym_at(body, x[1], q.pc);
+          const std::string sym = sym_ns_arg(sh, raw);
+          const long dj = map[0] == 0 && !c.ivar_ok.empty() ? ivar_family_slot(c.ivar_cref, raw) : -1;
+          const std::string direct = dj >= 0 && dj < c.ivar_need ? setiv_direct_open(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0])) : "";
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+          if (!direct.empty()) c.line("(label " + direct + ")");
         }
         break;
       }

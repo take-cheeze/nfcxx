@@ -26559,6 +26559,18 @@ void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer) {
   pending_dyn_ivar = NULL;
   if (ivar == NULL) mrbbc_raise("NotImplementedError", "a run-time accessor was called without its lookup");
   if (writer) mrbbc_setiv(&argv[0], ivar, &argv[1]);
+  else {
+    /* DYN_ATTR_IC: a reader's variable through an inline cache cell of its own, as a lowered @x has (mrbbc_getiv_ic): the
+     * cells are by the name's text, which a definition keeps for as long as it lives (a cell another name takes starts anew) */
+    static struct { const char *name; IvarIC ic; } cells[64];
+    const size_t h = (size_t)(((uintptr_t)ivar >> 3) * 0x9E3779B1u) >> 8 & 63;
+    if (cells[h].name != ivar) {
+      memset(&cells[h].ic, 0, sizeof cells[h].ic);
+      cells[h].name = ivar;
+    }
+    mrbbc_getiv_ic(ret, &argv[0], ivar, &cells[h].ic);
+    return;
+  }
   mrbbc_getiv(ret, &argv[0], ivar);
 }
 
@@ -47849,6 +47861,26 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     }
     for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);  /* (an unregistered C array: counted, as a default proc may change the Array) */
     args = spread;
+  }
+  if (which == MRBBC_X_ROTATE_BANG && nargs == 1 && tag_of(recv) == MRBBC_ARY && ary_of(recv)->len <= 32) {
+    /* rotate!(n) of a short Array (optcarrot's sixteen pixels, once a tile): the head goes round by a copy on this stack
+     * (the general case below reverses three times) */
+    MV head[32];
+    const int64_t by = int_arg(&args[0]);
+    MAry *a;
+    check_mutable(recv);
+    a = ary_of(recv);
+    n = a->len;
+    if (n > 1) {
+      const long k = (long)(((by % n) + n) % n);
+      if (k != 0) {
+        memcpy(head, a->items, (size_t)k * sizeof(MV));
+        memmove(a->items, a->items + k, (size_t)(n - k) * sizeof(MV));
+        memcpy(a->items + (n - k), head, (size_t)k * sizeof(MV));
+      }
+    }
+    rc_fput(dst, *recv);
+    return;
   }
   if (is_set(recv)) {
     if (which == MRBBC_X_MEMBER) {
