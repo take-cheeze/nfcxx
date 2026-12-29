@@ -614,8 +614,9 @@ IwyuNotes notes_of(const std::string &path) {
     if (close != std::string::npos) n.private_to = text.substr(open + 1, close - open - 1);
   }
   /* Guarded as clang sees it: nothing but pragmas comes before the guard. */
-  std::vector<Token> t;
-  lex(text.substr(0, 40000), 0, t);
+  std::vector<Token> lexed;
+  lex(text.substr(0, 40000), 0, lexed);
+  const std::vector<Token> &t = lexed; /* read-only: `d` and `macro` refer into it */
   for (size_t i = 0; i + 2 < t.size(); ++i) {
     if (t[i].text != "#") continue;
     const std::string &d = t[i + 1].text;
